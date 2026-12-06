@@ -913,6 +913,8 @@ fn get_parts(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
             membership.insert(root.to_owned(), true);
             let mut root_work = 0usize;
             let mut matched: Vec<&str> = Vec::new();
+            RayCache::refresh(&world);
+            let cache = world.ray_cache.borrow();
 
             for candidate in world.nodes.ids() {
                 if candidate == root || candidate == id || !world.nodes.is_live(candidate) {
@@ -928,18 +930,7 @@ fn get_parts(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
                 let cull = if force_fallback_for_group {
                     FastCull::Fallback
                 } else {
-                    fast_cull_part(
-                        &world,
-                        candidate,
-                        class_name,
-                        part_class,
-                        query_aabb,
-                        ShapeMode::Strict,
-                        false,
-                        false,
-                        true,
-                        check_default_group,
-                    )
+                    cache.strict_cull(&world, candidate, class_name, part_class, query_aabb, check_default_group)
                 };
                 match cull {
                     FastCull::Culled => continue,
@@ -1116,6 +1107,8 @@ fn are_parts_touching_others(
         return Err(err("ray query geometry work limit exceeded"));
     }
     let mut root_work = 0usize;
+    RayCache::refresh(&world);
+    let cache = world.ray_cache.borrow();
     for candidate in world.nodes.ids() {
         if candidate == root || part_set.contains(candidate) || !world.nodes.is_live(candidate) {
             continue;
@@ -1127,18 +1120,7 @@ fn are_parts_touching_others(
         if matches!(part_class, PartClass::NotPart | PartClass::Terrain) {
             continue;
         }
-        let cull = fast_cull_part(
-            &world,
-            candidate,
-            class_name,
-            part_class,
-            union_aabb,
-            ShapeMode::Strict,
-            false,
-            false,
-            true,
-            false,
-        );
+        let cull = cache.strict_cull(&world, candidate, class_name, part_class, union_aabb, false);
         let (cand_size, cand_unshrunk) = match cull {
             FastCull::Culled => continue,
             FastCull::Candidate(pose) => {
@@ -1433,6 +1415,8 @@ fn sweep_world(
             membership.insert(root.to_owned(), true);
             let mut root_work = 0usize;
             let mut best: Option<(ConvexHit, &str, Json)> = None;
+            RayCache::refresh(&world);
+            let cache = world.ray_cache.borrow();
             let better =
                 |distance: f64, id: &str, best: &Option<(ConvexHit, &str, Json)>| -> bool {
                     match best {
@@ -1462,18 +1446,7 @@ fn sweep_world(
                 let cull = if force_fallback_for_group {
                     FastCull::Fallback
                 } else {
-                    fast_cull_part(
-                        &world,
-                        candidate,
-                        class_name,
-                        part_class,
-                        swept_aabb,
-                        ShapeMode::Strict,
-                        false,
-                        false,
-                        true,
-                        check_default_group,
-                    )
+                    cache.strict_cull(&world, candidate, class_name, part_class, swept_aabb, check_default_group)
                 };
 
                 match cull {
