@@ -1104,7 +1104,7 @@ fn encode_table(
     Ok(result)
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(super) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = vec![0u8; bytes.len() * 2];
     for (pair, &byte) in out.chunks_exact_mut(2).zip(bytes) {

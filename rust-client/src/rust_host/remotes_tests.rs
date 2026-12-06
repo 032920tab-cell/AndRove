@@ -765,44 +765,43 @@ fn zero_alloc_byte_counters_enforce_exact_argument_and_queue_budgets() {
     ctx.borrow_mut().snapshot["class_event_signatures"] =
         json!({"RemoteEvent": {"CustomReflected": [2]}});
 
-    // Exact MAX_ARGUMENT_BYTES (65,536) includes the two surrounding JSON quotes for a string.
-    let exact_str = "a".repeat(65_534);
-    let over_str = "a".repeat(65_535);
-    lua.globals().set("exact_str", exact_str.as_str()).unwrap();
-    lua.globals().set("over_str", over_str.as_str()).unwrap();
+    // A FireServer may take SEND_WIRE_BYTES on the wire: the tuple's count (5)
+    // and a string's type byte and length (6) count with its bytes.
+    let exact_send = "a".repeat(super::SEND_WIRE_BYTES - 11);
+    let over_send = "a".repeat(super::SEND_WIRE_BYTES - 10);
+    lua.globals().set("exact_send", exact_send.as_str()).unwrap();
+    lua.globals().set("over_send", over_send.as_str()).unwrap();
+    lua.load("workspace.Event:FireServer(exact_send)").exec().unwrap();
+    let message: String = lua
+        .load("local ok, e = pcall(function() workspace.Event:FireServer(over_send) end) return tostring(e)")
+        .eval()
+        .unwrap();
+    assert!(message.contains("Remote argument exceeds byte limit"), "{message}");
+    let _ = super::drain_outbound(&ctx);
+    lua.globals().set("exact_send", mlua::Value::Nil).unwrap();
+    lua.globals().set("over_send", mlua::Value::Nil).unwrap();
 
-    lua.load("workspace.Event:FireServer(exact_str)").exec().unwrap();
+    // Queue accumulation up to MAX_EVENT_QUEUE_BYTES (128 MiB) for FireServer:
+    // 19 events of ~7 MB fit, the next one is over.
+    let big_chunk = "b".repeat(7_000_000);
+    lua.globals().set("big_chunk", big_chunk.as_str()).unwrap();
+    for _ in 0..19 {
+        lua.load("workspace.Event:FireServer(big_chunk)").exec().unwrap();
+    }
     assert!(lua
-        .load("return not pcall(function() workspace.Event:FireServer(over_str) end)")
+        .load("return not pcall(function() workspace.Event:FireServer(big_chunk) end)")
         .eval::<bool>()
         .unwrap());
     let _ = super::drain_outbound(&ctx);
 
-    // Queue accumulation up to MAX_EVENT_QUEUE_BYTES (8 MiB) for FireServer:
-    // 139 events of ~60 KB fit, the next one is over.
-    let chunk = "b".repeat(60_000);
-    lua.globals().set("chunk", chunk.as_str()).unwrap();
-    for _ in 0..139 {
-        lua.load("workspace.Event:FireServer(chunk)").exec().unwrap();
-    }
-    // The byte total is measured on every 32nd call past the first 64, so
-    // queue up to the next measured call before expecting the refusal.
-    for _ in 139..160 {
-        let _ = lua.load("pcall(function() workspace.Event:FireServer(chunk) end)").exec();
-    }
-    assert!(lua
-        .load("return not pcall(function() workspace.Event:FireServer(chunk) end)")
-        .eval::<bool>()
-        .unwrap());
-    let _ = super::drain_outbound(&ctx);
-
-    // InvokeServer queue byte overflow rolls back its pending request entry cleanly.
+    // InvokeServer queue byte overflow (MAX_QUEUE_BYTES, 64 MiB) rolls back
+    // its pending request entry cleanly: 9 calls of ~7 MB fit.
     lua.load(
         r#"
         invoke_errors = 0
-        for i = 1, 5 do
+        for i = 1, 10 do
             task.spawn(function()
-                local ok = pcall(function() workspace.Function:InvokeServer(chunk) end)
+                local ok = pcall(function() workspace.Function:InvokeServer(big_chunk) end)
                 if not ok then invoke_errors += 1 end
             end)
         end
@@ -815,9 +814,14 @@ fn zero_alloc_byte_counters_enforce_exact_argument_and_queue_budgets() {
     assert_eq!(lua.globals().get::<i64>("invoke_errors").unwrap(), 1);
     assert_eq!(
         super::active_requests(&lua).unwrap().as_array().unwrap().len(),
-        4
+        9
     );
     let _ = super::drain_outbound(&ctx);
+    lua.globals().set("big_chunk", mlua::Value::Nil).unwrap();
+    let chunk = "b".repeat(60_000);
+    lua.globals().set("chunk", chunk.as_str()).unwrap();
+    let exact_str = "a".repeat(65_534);
+    let over_str = "a".repeat(65_535);
 
     // Incoming OnClientEvent & $remote_variant byte limits.
     lua.load("received_len = 0; workspace.Event.OnClientEvent:Connect(function(s) received_len = #s end)")
@@ -987,16 +991,34 @@ fn many_arguments_with_tables_fail_in_the_call_as_roblox_converts_them() {
     assert_eq!(error("local t = {1} for i = 1, 298 do t = {t} end workspace.Event:FireServer(t)"), stack);
     assert_eq!(error("workspace.Event.FireServer(workspace.Event, table.unpack(mk(299, function() return {1} end)))"), stack);
     // Below the thresholds, or with only plain values and empty tables,
-    // Roblox sends; Rove's own transport limits still refuse these.
-    for code in [
-        "workspace.Event:FireServer(table.unpack(mk(298, function() return {1} end)))",
-        "workspace.Event:FireServer(table.unpack(mk(2109, function() return {} end)))",
-        "workspace.Event:FireServer(table.unpack(mk(400, function() return 1 end)))",
-        "local t = {1} for i = 1, 297 do t = {t} end workspace.Event:FireServer(t)",
+    // Roblox sends, and so does Rove (all checked on a Roblox server).
+    let _ = super::drain_outbound(&ctx);
+    for (code, count) in [
+        ("workspace.Event:FireServer(table.unpack(mk(298, function() return {1} end)))", 298),
+        ("workspace.Event:FireServer(table.unpack(mk(297, function() return {x = 1} end)))", 297),
+        ("workspace.Event:FireServer(table.unpack(mk(2109, function() return {} end)))", 2109),
+        ("workspace.Event:FireServer(table.unpack(mk(300, function() return 1 end)))", 300),
+        ("workspace.Event:FireServer(table.unpack(mk(301, function() return 1 end)))", 301),
+        ("local a = mk(250, function() return 1 end) a[250] = table.create(100, 7) workspace.Event:FireServer(table.unpack(a))", 250),
+        ("local a = mk(250, function() return 1 end) a[1] = table.create(100, 7) workspace.Event:FireServer(table.unpack(a))", 250),
+        ("local d = {} for i = 1, 100 do d['k' .. i] = i end local a = mk(250, function() return 1 end) a[250] = d workspace.Event:FireServer(table.unpack(a))", 250),
+        ("local t = {1} for i = 1, 98 do t = {t} end local a = mk(100, function() return 1 end) a[101] = t workspace.Event:FireServer(table.unpack(a))", 101),
     ] {
-        let message = error(code);
-        assert!(message != "ok" && message != stack, "{code}: {message}");
+        assert_eq!(error(code), "ok", "{code}");
+        let sent = super::drain_outbound(&ctx)["remote_server_events"].clone();
+        let sent = sent.as_array().unwrap();
+        assert_eq!(sent.len(), 1, "{code}");
+        assert_eq!(sent[0]["arguments"].as_array().unwrap().len(), count, "{code}");
     }
+    // 100 plain arguments and a table nested 199 deep: Roblox's stack limit.
+    assert_eq!(
+        error("local t = {1} for i = 1, 198 do t = {t} end local a = mk(100, function() return 1 end) a[101] = t workspace.Event:FireServer(table.unpack(a))"),
+        stack
+    );
+    // Nesting Roblox converts but deeper than Rove's encoder follows.
+    let message = error("local t = {1} for i = 1, 297 do t = {t} end workspace.Event:FireServer(t)");
+    assert!(message != "ok" && message != stack, "{message}");
+    assert_eq!(super::drain_outbound(&ctx)["remote_server_events"], json!([]));
     assert_eq!(crate::session_control::take_send_error(), None);
 }
 
@@ -1036,9 +1058,14 @@ fn a_call_over_roblox_send_limits_waits_and_ends_the_session_with_the_replicator
         Some("Replicator send variant: Variant count exceeded limit! (5000001)")
     );
 
-    // Within Roblox's limits Rove's own transport errors stay and end nothing.
+    // Within Roblox's limits, only a call over Rove's frame-sized wire budget
+    // gets Rove's own error, and it ends nothing; smaller ones are sent.
     assert!(lua
-        .load("return not pcall(function() workspace.Event:FireServer(string.rep('a', 70000)) end)")
+        .load("return pcall(function() workspace.Event:FireServer(string.rep('a', 70000)) end)")
+        .eval::<bool>()
+        .unwrap());
+    assert!(lua
+        .load("return not pcall(function() workspace.Event:FireServer(string.rep('a', 9000000)) end)")
         .eval::<bool>()
         .unwrap());
     // Cyclic tables still fail as the call is made.
