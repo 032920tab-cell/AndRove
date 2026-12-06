@@ -30,6 +30,10 @@ const MAX_LIVE_PATHS: usize = 512;
 const PRUNE_THRESHOLD_PATHS: usize = 128;
 
 const STEP_CLIMB: f64 = 2.5;
+/// The tallest rise a path walks up without a Jump waypoint. On a Roblox
+/// server a box 1.0 stud tall is walked onto and one 1.1 to 5 studs tall
+/// needs a Jump (NoPath with AgentCanJump false).
+const MAX_STEP_UP: f64 = 1.05;
 const MAX_JUMP_HEIGHT: f64 = 7.2;
 const MAX_SAFE_DROP: f64 = 48.0;
 const BUCKET_SIZE: f64 = 8.0;
@@ -2216,6 +2220,7 @@ fn check_walk_step(
 
     if dy >= -STEP_CLIMB - 1e-4 {
         // Walk on flat, ramp, or stairs (`|dy| <= 2.5`).
+        let mut support = p1[1];
         for i in 1..samples {
             let t = i as f64 / samples as f64;
             let sx = p1[0] + t * (p2[0] - p1[0]);
@@ -2240,8 +2245,21 @@ fn check_walk_step(
             if !supported {
                 return false;
             }
+            // The surface the feet are on here: the highest within a step of
+            // the last one. Rising more than MAX_STEP_UP at once is a ledge
+            // to jump onto, not a step.
+            let here = (0..layers.len as usize)
+                .map(|li| layers.items[li].y as f64)
+                .filter(|ly| *ly <= support + STEP_CLIMB + 0.35)
+                .fold(f64::NEG_INFINITY, f64::max);
+            if here.is_finite() {
+                if here - support > MAX_STEP_UP {
+                    return false;
+                }
+                support = here;
+            }
         }
-        true
+        p2[1] - support <= MAX_STEP_UP
     } else {
         // Safe ledge drop-down (`-48 <= dy < -2.5`): translate horizontally at `p1.y` then drop at `p2`.
         for i in 1..=samples {

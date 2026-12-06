@@ -298,7 +298,9 @@ fn climbs_stairs_and_wedges_and_drops_down_safe_ledges() -> mlua::Result<()> {
         ground.Position = Vector3.new(0, -1, 0)
         ground.Parent = workspace
 
-        -- Full-width stairs rising by 2.0 studs per step (<= 2.5 step height) up to Y = 6, then a ledge drop back to Y = 0
+        -- Full-width stairs rising by 2.0 studs per step up to Y = 6, then a ledge drop back to Y = 0.
+        -- On a Roblox server these are NoPath without AgentCanJump and Success with 4 Jump waypoints
+        -- with it: a 2-stud rise is a ledge to jump onto, not a step.
         for s = 1, 3 do
             local step = Instance.new("Part")
             step.Anchored = true
@@ -310,15 +312,21 @@ fn climbs_stairs_and_wedges_and_drops_down_safe_ledges() -> mlua::Result<()> {
         local pfs = game:GetService("PathfindingService")
         local walker = pfs:CreatePath({ AgentRadius = 1.5, AgentHeight = 5, AgentCanJump = false, WaypointSpacing = 3 })
         walker:ComputeAsync(Vector3.new(-14, 2, 0), Vector3.new(18, 2, 0))
-        assert(walker.Status == Enum.PathStatus.Success, "expected stairs + drop Success without jump, got " .. tostring(walker.Status))
+        assert(walker.Status == Enum.PathStatus.NoPath, "expected 2-stud stairs NoPath without jump, got " .. tostring(walker.Status))
 
-        local wps = walker:GetWaypoints()
-        local peak_y = 0
+        local jumper = pfs:CreatePath({ AgentRadius = 1.5, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 3 })
+        jumper:ComputeAsync(Vector3.new(-14, 2, 0), Vector3.new(18, 2, 0))
+        assert(jumper.Status == Enum.PathStatus.Success, "expected stairs + drop Success with jump, got " .. tostring(jumper.Status))
+        local wps = jumper:GetWaypoints()
+        local peak_y, jumps = 0, 0
         for _, wp in ipairs(wps) do
-            assert(wp.Action == Enum.PathWaypointAction.Walk)
+            if wp.Action == Enum.PathWaypointAction.Jump then jumps += 1 end
             peak_y = math.max(peak_y, wp.Position.Y)
         end
-        assert(peak_y >= 5.9, "expected walker to ascend stairs to Y = 6, peak was " .. tostring(peak_y))
+        assert(jumps >= 1, "expected Jump waypoints up the steps, got " .. jumps)
+        -- (Roblox's path tops out on the 6-stud step; this one may jump from the second step
+        -- straight past it, so only the climb itself is checked)
+        assert(peak_y >= 3.9, "expected the path to climb the steps, peak was " .. tostring(peak_y))
         assert(math.abs(wps[#wps].Position.Y - 0) < 0.1)
 
         -- Also test WedgePart ramp ascent onto an elevated platform
@@ -1058,6 +1066,49 @@ fn a_start_against_a_wall_stays_on_its_own_floor_like_roblox() -> mlua::Result<(
                 end
                 wall:Destroy()
             end
+        end
+        "#,
+    )
+    .exec()
+}
+
+/// Roblox (checked on a server): a box up to 1.0 stud tall is walked onto,
+/// one 1.1 studs or taller needs a Jump waypoint, and without AgentCanJump
+/// the path is NoPath.
+#[test]
+fn a_ledge_over_a_stud_needs_a_jump_like_roblox() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(
+        r#"
+        local pfs = game:GetService("PathfindingService")
+        local function part(size, cf)
+            local p = Instance.new("Part")
+            p.Anchored = true
+            p.Size = size
+            p.CFrame = cf
+            p.Parent = workspace
+            return p
+        end
+        part(Vector3.new(100, 1, 100), CFrame.new(0, -0.5, 0))
+        for _, h in { 0.5, 1, 1.1, 1.5, 2, 2.5, 2.8, 4 } do
+            local box = part(Vector3.new(12, h, 7), CFrame.new(0, h / 2, 0))
+            for _, jump in { false, true } do
+                local path = pfs:CreatePath({ AgentRadius = 2, AgentHeight = 5, AgentCanJump = jump })
+                path:ComputeAsync(Vector3.new(0, 3, 15), Vector3.new(0, h + 0.15, 0))
+                local jumps = 0
+                for _, w in path:GetWaypoints() do
+                    if w.Action == Enum.PathWaypointAction.Jump then jumps += 1 end
+                end
+                local what = string.format("h %.1f jump %s", h, tostring(jump))
+                if h <= 1 then
+                    assert(path.Status == Enum.PathStatus.Success and jumps == 0, what .. ": " .. tostring(path.Status) .. " jumps " .. jumps)
+                elseif jump then
+                    assert(path.Status == Enum.PathStatus.Success and jumps >= 1, what .. ": " .. tostring(path.Status) .. " jumps " .. jumps)
+                else
+                    assert(path.Status == Enum.PathStatus.NoPath, what .. ": " .. tostring(path.Status))
+                end
+            end
+            box:Destroy()
         end
         "#,
     )
