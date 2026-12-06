@@ -84,6 +84,72 @@ impl MemoryState {
     }
 }
 
+/// Rove: hand the memory of freed Luau GC pages back to the OS.
+///
+/// Luau keeps small objects in 16 KB and 32 KB pages and frees a page as soon
+/// as its last object dies. The allocator keeps such a block for reuse, but in
+/// a big game Luau's heap shrinks after loading and the freed pages are spread
+/// over thousands of allocator pages that also hold live ones, so the memory
+/// stays resident (26 MB of freed 16 KB pages in a Brookhaven client). Before
+/// a Luau page is freed, the whole OS pages inside it are discarded; the first
+/// one, where the allocator keeps its free-list link, is kept. A reused block
+/// reads zeros there, which a fresh allocation may hold anyway.
+/// `ROVE_LUAU_PAGE_RELEASE=0` turns this off.
+#[cfg(all(feature = "luau", target_os = "linux"))]
+pub mod luau_pages {
+    use std::os::raw::c_void;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    /// lmem.cpp's kSmallPageSize and kLargePageSize.
+    pub const PAGE_SIZES: [usize; 2] = [16 * 1024 - 24, 32 * 1024 - 24];
+    /// Bytes at the block's start the allocator may write after the free.
+    pub const KEEP: usize = 64;
+
+    static OS_PAGE: AtomicUsize = AtomicUsize::new(0);
+    static RELEASED: AtomicU64 = AtomicU64::new(0);
+
+    /// The OS page size, or usize::MAX when releasing is off.
+    pub fn os_page() -> usize {
+        let cached = OS_PAGE.load(Ordering::Relaxed);
+        if cached != 0 {
+            return cached;
+        }
+        let off = std::env::var("ROVE_LUAU_PAGE_RELEASE").is_ok_and(|v| v == "0");
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page = if off || size <= 0 { usize::MAX } else { size as usize };
+        OS_PAGE.store(page, Ordering::Relaxed);
+        page
+    }
+
+    /// The OS pages inside the block `[ptr, ptr + size)` past its first `KEEP`
+    /// bytes, when it is a Luau page.
+    pub fn interior(ptr: usize, size: usize, page: usize) -> Option<(usize, usize)> {
+        if !PAGE_SIZES.contains(&size) || page == usize::MAX || !page.is_power_of_two() {
+            return None;
+        }
+        let start = ptr.checked_add(KEEP)?.checked_add(page - 1)? & !(page - 1);
+        let end = ptr.checked_add(size)? & !(page - 1);
+        (end > start).then(|| (start, end - start))
+    }
+
+    #[inline]
+    pub unsafe fn release_interior(ptr: *mut c_void, size: usize) {
+        if !PAGE_SIZES.contains(&size) {
+            return;
+        }
+        if let Some((start, len)) = interior(ptr as usize, size, os_page()) {
+            if libc::madvise(start as *mut c_void, len, libc::MADV_DONTNEED) == 0 {
+                RELEASED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Luau pages whose memory was handed back so far (all threads).
+    pub fn released() -> u64 {
+        RELEASED.load(Ordering::Relaxed)
+    }
+}
+
 unsafe extern "C" fn allocator(
     extra: *mut c_void,
     ptr: *mut c_void,
@@ -100,6 +166,8 @@ unsafe extern "C" fn allocator(
     if nsize == 0 {
         // Free memory
         if !ptr.is_null() {
+            #[cfg(all(feature = "luau", target_os = "linux"))]
+            luau_pages::release_interior(ptr, osize);
             let layout = Layout::from_size_align_unchecked(osize, ffi::SYS_MIN_ALIGN);
             alloc::dealloc(ptr as *mut u8, layout);
             mem_state.used_memory -= osize as isize;

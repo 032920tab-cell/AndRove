@@ -385,4 +385,49 @@ Anonymous:             0 kB
             block[0] = i as u8;
         }
     }
+
+    /// See `mlua::luau_pages` (Rove's patch to the vendored mlua allocator).
+    #[cfg(all(target_os = "linux", feature = "rust-host"))]
+    mod luau_pages {
+        use mlua::luau_pages::*;
+
+        #[test]
+        fn luau_page_release_takes_only_whole_os_pages_inside_past_the_start() {
+            let page = 4096;
+            assert_eq!(interior(0x10000, 16 * 1024 - 24, page), Some((0x11000, 0x2000)));
+            assert_eq!(interior(0x10000, 32 * 1024 - 24, page), Some((0x11000, 0x6000)));
+            assert_eq!(interior(0x10010, 16 * 1024 - 24, page), Some((0x11000, 0x2000)));
+            assert_eq!(interior(0x10fd0, 16 * 1024 - 24, page), Some((0x12000, 0x2000)));
+            assert_eq!(interior(0x10000, 16 * 1024, page), None, "not a Luau page size");
+            assert_eq!(interior(0x10000, 16 * 1024 - 24, 16384), None, "no whole page inside");
+            assert_eq!(interior(0x10000, 16 * 1024 - 24, usize::MAX), None, "turned off");
+            for start in (0x10000..0x12000).step_by(8) {
+                for size in PAGE_SIZES {
+                    if let Some((at, len)) = interior(start, size, page) {
+                        assert!(at >= start + KEEP && at + len <= start + size && at % page == 0 && len % page == 0);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_released_luau_page_is_reusable_and_keeps_its_start() {
+            let page = os_page();
+            if page == usize::MAX {
+                return;
+            }
+            let layout = std::alloc::Layout::from_size_align(PAGE_SIZES[0], 16).unwrap();
+            unsafe {
+                let block = std::alloc::alloc(layout);
+                std::ptr::write_bytes(block, 0xab, PAGE_SIZES[0]);
+                release_interior(block.cast(), PAGE_SIZES[0]);
+                let (at, len) = interior(block as usize, PAGE_SIZES[0], page).unwrap();
+                assert!((0..KEEP).all(|i| *block.add(i) == 0xab));
+                assert!((at..at + len).all(|a| *(a as *const u8) == 0));
+                std::ptr::write_bytes(block, 0xcd, PAGE_SIZES[0]);
+                assert!((0..PAGE_SIZES[0]).all(|i| *block.add(i) == 0xcd));
+                std::alloc::dealloc(block, layout);
+            }
+        }
+    }
 }
