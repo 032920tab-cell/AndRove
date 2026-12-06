@@ -23,6 +23,12 @@
 //! the expected price, so Roblox refuses the sale if it changed. The game's
 //! server hears of the sale from Roblox (ProcessReceipt); the client only
 //! reports the prompt's outcome, as Roblox's own client does.
+//!
+//! Checked for real on 6 Dec 2026 (one 5 Robux developer product): Roblox
+//! answered 200 `{"transactionStatus":"Success","success":true,"productId",
+//! "price","receiptType":"DeveloperProduct","purchased":true,"receipt"}` and
+//! the balance dropped by the price. An account short of Robux gets 400
+//! `{"errorCode":"BadRequest","errorMessage":"... Insufficient funds ..."}`.
 use crate::allocation::{HttpReply, RobloxSession};
 use crate::dashboard::DashboardControl;
 use serde_json::{json, Value as Json};
@@ -283,11 +289,23 @@ impl SessionWeb {
         Self { session, user_id, place_id }
     }
 
+    /// A read-only GET. Roblox's product details endpoint now and then
+    /// answers a burst with 429 or a bare 5xx, so those (and transport
+    /// errors) are tried again twice; nothing here spends anything.
     fn get(&mut self, host: &str, path: &str) -> Result<Json, String> {
-        let reply = self
-            .session
-            .request(host, path, "GET", None, false)
-            .map_err(|e| e.to_string())?;
+        let mut tries = 0;
+        let reply = loop {
+            tries += 1;
+            let reply = self.session.request(host, path, "GET", None, false);
+            let again = match &reply {
+                Ok(r) => r.http_status == 429 || r.http_status >= 500,
+                Err(_) => true,
+            };
+            if !again || tries >= 3 {
+                break reply.map_err(|e| e.to_string())?;
+            }
+            std::thread::sleep(Duration::from_millis(700 * tries));
+        };
         if reply.challenge_present {
             return Err("Roblox asked for a security check".into());
         }
@@ -429,7 +447,8 @@ pub(crate) fn run_purchase(web: &mut dyn Web, attempt: &Attempt) -> Outcome {
         Err(e) => return finish(record, "failed", format!("could not read the Robux balance: {e}"), false, 0),
     };
     record["balance_before"] = json!(before);
-    if before < info.price {
+    let short = before < info.price;
+    if short && !policy.dry_run {
         return refuse(record, format!("the account has {before} Robux and it costs {}", info.price));
     }
     let request_id = match crate::allocation::new_join_attempt_id() {
@@ -439,7 +458,12 @@ pub(crate) fn run_purchase(web: &mut dyn Web, attempt: &Attempt) -> Outcome {
     record["request_id"] = json!(request_id);
     if policy.dry_run {
         record["dry_run_request"] = web.preview(attempt.kind, &info, &request_id);
-        return finish(record, "dry_run", "dry run: everything checked; the purchase request was not sent".into(), false, 0);
+        let reason = if short {
+            format!("dry run: the purchase request was not sent (and the account has {before} Robux, short of {})", info.price)
+        } else {
+            "dry run: everything checked; the purchase request was not sent".into()
+        };
+        return finish(record, "dry_run", reason, false, 0);
     }
     let reply = web.purchase(attempt.kind, &info, &request_id);
     let after = web.balance().ok();
@@ -453,6 +477,9 @@ pub(crate) fn run_purchase(web: &mut dyn Web, attempt: &Attempt) -> Outcome {
         }
         Ok(reply) => {
             let data = reply.data.clone().unwrap_or(Json::Null);
+            // Roblox's answer as it came (it holds no secrets), for the log.
+            record["http_status"] = json!(reply.http_status);
+            record["response"] = data.clone();
             let purchased = data.get("purchased").and_then(Json::as_bool) == Some(true);
             let reason = data.get("reason").and_then(Json::as_str).unwrap_or("");
             if reply.challenge_present {
@@ -460,6 +487,9 @@ pub(crate) fn run_purchase(web: &mut dyn Web, attempt: &Attempt) -> Outcome {
             } else if reply.http_status == 200 && purchased {
                 let charged = data.get("price").and_then(Json::as_u64).unwrap_or(info.price).max(dropped);
                 finish(record, "bought", "Roblox confirmed the purchase".into(), true, charged)
+            } else if reply.http_status == 200 && data.get("purchased").is_none() && dropped >= info.price {
+                // An answer without the flag, but the Robux left: it went through.
+                finish(record, "bought", "the Robux left the account (Roblox's answer had no purchased flag)".into(), true, dropped)
             } else if reply.http_status == 200 && attempt.kind == Kind::GamePass && reason == "AlreadyOwned" {
                 // Roblox's prompt counts this as done (bought on the web meanwhile).
                 finish(record, "bought", "the account already owns it".into(), true, dropped)
@@ -973,7 +1003,8 @@ mod tests {
             (200, None, details(25)),
             (200, None, r#"{"robux":100}"#.into()),
             (403, Some("csrf-token-1"), r#"{"errors":[{"code":0,"message":"Token Validation Failed"}]}"#.into()),
-            (200, None, r#"{"purchased":true,"reason":"Success","productId":1698495048,"price":25}"#.into()),
+            // The answer Roblox sent for a real 5 Robux purchase on 6 Dec 2026, re-priced.
+            (200, None, r#"{"transactionStatus":"Success","success":true,"productId":1698495048,"price":25,"receiptType":"DeveloperProduct","purchased":true,"receipt":"8dcaa91a9e3447839c06577990365eaa"}"#.into()),
             (200, None, r#"{"robux":75}"#.into()),
         ]);
         let policy = policy();
@@ -983,6 +1014,7 @@ mod tests {
         assert_eq!(out.record["result"], "bought");
         assert_eq!((out.record["balance_before"].as_u64(), out.record["balance_after"].as_u64()), (Some(100), Some(75)));
         assert_eq!(out.record["spent_robux"], 35);
+        assert_eq!((out.record["http_status"].as_u64(), out.record["response"]["purchased"].as_bool()), (Some(200), Some(true)));
         let calls = log.lock().unwrap();
         let summary: Vec<(String, String, String)> = calls.iter().map(|c| (c.0.clone(), c.1.clone(), c.2.clone())).collect();
         assert_eq!(summary, vec![
@@ -1189,6 +1221,55 @@ mod tests {
         let text = preview.to_string();
         assert!(!text.contains("scripted-cookie"), "{text}");
         assert!(text.contains(".ROBLOSECURITY=[redacted]") && text.contains("Roblox-Place-Id"), "{text}");
+    }
+
+    #[test]
+    fn a_dry_run_with_too_few_robux_still_shows_the_request() {
+        let mut policy = policy();
+        policy.dry_run = true;
+        let (mut w, log) = web(vec![(200, None, details(25)), (200, None, r#"{"robux":0}"#.into())]);
+        let out = run_purchase(&mut w, &attempt(&policy, 25, 0));
+        assert_eq!(out.record["result"], "dry_run");
+        assert!(out.record["reason"].as_str().unwrap().contains("has 0 Robux"), "{}", out.record);
+        assert!(out.record["dry_run_request"]["url"].is_string());
+        assert!(log.lock().unwrap().iter().all(|c| c.1 == "GET"));
+    }
+
+    #[test]
+    fn an_answer_without_the_flag_counts_when_the_robux_left() {
+        let policy = policy();
+        let (mut w, _) = web(vec![
+            (200, None, details(25)),
+            (200, None, r#"{"robux":100}"#.into()),
+            (200, None, r#"{}"#.into()),
+            (200, None, r#"{"robux":75}"#.into()),
+        ]);
+        let out = run_purchase(&mut w, &attempt(&policy, 25, 0));
+        assert_eq!((out.bought, out.charged), (true, 25), "{}", out.record);
+        let (mut w, _) = web(vec![
+            (200, None, details(25)),
+            (200, None, r#"{"robux":100}"#.into()),
+            (200, None, r#"{}"#.into()),
+            (200, None, r#"{"robux":100}"#.into()),
+        ]);
+        assert!(!run_purchase(&mut w, &attempt(&policy, 25, 0)).bought);
+    }
+
+    #[test]
+    fn reads_are_tried_again_after_a_rate_limit_but_purchases_never_are() {
+        let policy = policy();
+        let (mut w, log) = web(vec![
+            (429, None, r#"{"errors":[{"code":0,"message":""}]}"#.into()),
+            (200, None, details(25)),
+            (500, None, r#"{"errors":[{"code":0,"message":""}]}"#.into()),
+            (200, None, r#"{"robux":100}"#.into()),
+            (500, None, r#"{"errors":[{"code":0,"message":"boom"}]}"#.into()),
+            (200, None, r#"{"robux":100}"#.into()),
+        ]);
+        let out = run_purchase(&mut w, &attempt(&policy, 25, 0));
+        assert_eq!(out.record["result"], "failed", "{}", out.record);
+        let posts = log.lock().unwrap().iter().filter(|c| c.1 == "POST").count();
+        assert_eq!(posts, 1);
     }
 
     /// The read-only half against Roblox, with a pool account (no Robux) and
