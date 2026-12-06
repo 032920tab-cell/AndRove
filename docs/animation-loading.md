@@ -58,8 +58,11 @@ CurveAnimation retrieval, inventory paging and clip evaluators remain unfinished
 
 `rove join --script ...` gives the animation worker the same authenticated HTTP
 session used for the join. `rbxassetid://123` and Roblox `/asset?id=123` URLs are
-normalized to one asset request. The worker calls Roblox's asset-delivery API,
-then reads the returned HTTPS content URL without forwarding the account cookie.
+normalized to one asset request. The worker calls Roblox's asset-delivery API
+the way Roblox's client does (`POST /v1/assets/batch` with the game's place in
+`Roblox-Place-Id`, which a game's own private animations need; that endpoint
+allows 1200 calls a minute per address, `/v2/assetId/{id}` only 20), then reads
+the returned HTTPS content URL without forwarding the account cookie.
 Only Roblox's content-delivery host and rbxcdn hosts are accepted, including on
 redirects. Account/asset permissions still apply; a challenge or failed request
 becomes a loading error, not a replacement clip.
