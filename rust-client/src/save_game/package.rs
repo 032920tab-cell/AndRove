@@ -247,6 +247,39 @@ fn sniff(bytes: &[u8]) -> (&'static str, &'static str) {
     }
 }
 
+/// Where the asset step's time goes, summed over its threads (microseconds)
+/// and counted per request, for meta/summary.json and the session report.
+#[derive(Default)]
+struct Timing {
+    lookup_us: AtomicU64,
+    wait_429_us: AtomicU64,
+    cdn_us: AtomicU64,
+    batch_calls: AtomicUsize,
+    single_calls: AtomicUsize,
+    rate_limited: AtomicUsize,
+    cdn_calls: AtomicUsize,
+    /// Milliseconds from the start until every asset was located.
+    located_ms: AtomicU64,
+}
+impl Timing {
+    fn add(cell: &AtomicU64, since: Instant) {
+        cell.fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+    fn wait(&self, duration: Duration) {
+        let started = Instant::now();
+        std::thread::sleep(duration);
+        Self::add(&self.wait_429_us, started);
+    }
+    fn json(&self) -> Value {
+        let secs = |cell: &AtomicU64| (cell.load(Ordering::Relaxed) as f64 / 1e4).round() / 100.0;
+        json!({"lookup_busy_seconds": secs(&self.lookup_us), "rate_limit_wait_seconds": secs(&self.wait_429_us),
+               "cdn_busy_seconds": secs(&self.cdn_us), "batch_calls": self.batch_calls.load(Ordering::Relaxed),
+               "single_calls": self.single_calls.load(Ordering::Relaxed), "rate_limited": self.rate_limited.load(Ordering::Relaxed),
+               "cdn_calls": self.cdn_calls.load(Ordering::Relaxed),
+               "located_after_seconds": self.located_ms.load(Ordering::Relaxed) as f64 / 1000.0})
+    }
+}
+
 struct Downloaded {
     file: Option<String>,
     bytes: u64,
@@ -256,19 +289,26 @@ struct Downloaded {
 }
 
 /// Ask asset delivery where an asset is (one id), retrying when rate limited.
-fn locate_one(account: &mut RobloxSession, id: u64) -> Result<(String, Option<i64>), String> {
+fn locate_one(account: &mut RobloxSession, id: u64, timing: &Timing) -> Result<(String, Option<i64>), String> {
     let mut wait = Duration::from_millis(500);
     let mut attempt = 0;
     let reply = loop {
+        let started = Instant::now();
+        timing.single_calls.fetch_add(1, Ordering::Relaxed);
         let reply = account
             .request("assetdelivery.roblox.com", &format!("/v2/assetId/{id}"), "GET", None, false)
-            .map_err(|_| "delivery request failed".to_owned())?;
+            .map_err(|_| "delivery request failed".to_owned());
+        Timing::add(&timing.lookup_us, started);
+        let reply = reply?;
         let retry = reply.http_status == 429 || (500..600).contains(&reply.http_status);
+        if reply.http_status == 429 {
+            timing.rate_limited.fetch_add(1, Ordering::Relaxed);
+        }
         if !retry || attempt >= 6 {
             break reply;
         }
         attempt += 1;
-        std::thread::sleep(wait);
+        timing.wait(wait);
         wait = (wait * 2).min(Duration::from_secs(10));
     };
     if reply.challenge_present {
@@ -285,17 +325,24 @@ fn locate_one(account: &mut RobloxSession, id: u64) -> Result<(String, Option<i6
 
 /// Locate up to 100 assets in one asset-delivery batch call. Ids missing
 /// from the answer are left out (the caller asks for them one by one).
-fn locate_batch(account: &mut RobloxSession, ids: &[u64]) -> Option<HashMap<u64, Result<(String, Option<i64>), String>>> {
+fn locate_batch(account: &mut RobloxSession, ids: &[u64], timing: &Timing) -> Option<HashMap<u64, Result<(String, Option<i64>), String>>> {
     let body = Value::Array(ids.iter().map(|id| json!({"assetId": id, "requestId": id.to_string()})).collect());
     let mut out = HashMap::new();
     let mut wait = Duration::from_millis(1000);
     for attempt in 0..6 {
-        let Ok(reply) = account.request("assetdelivery.roblox.com", "/v2/assets/batch", "POST", Some(&body), true) else {
+        let started = Instant::now();
+        timing.batch_calls.fetch_add(1, Ordering::Relaxed);
+        let reply = account.request("assetdelivery.roblox.com", "/v2/assets/batch", "POST", Some(&body), true);
+        Timing::add(&timing.lookup_us, started);
+        let Ok(reply) = reply else {
             return None;
         };
+        if reply.http_status == 429 {
+            timing.rate_limited.fetch_add(1, Ordering::Relaxed);
+        }
         if reply.http_status == 429 || (500..600).contains(&reply.http_status) {
             if attempt < 5 {
-                std::thread::sleep(wait);
+                timing.wait(wait);
                 wait = (wait * 2).min(Duration::from_secs(15));
                 continue;
             }
@@ -380,7 +427,7 @@ fn maybe_gunzip(bytes: Vec<u8>) -> Vec<u8> {
 /// Download `ids` into `dir/assets` with the account's session: located in
 /// batches of 100, then fetched from the CDN several at a time. Reports
 /// progress; returns the manifest entries.
-fn download_assets(dir: &Path, account: &RobloxSession, ids: &[u64]) -> BTreeMap<u64, Downloaded> {
+fn download_assets(dir: &Path, account: &RobloxSession, ids: &[u64], timing: &Timing) -> BTreeMap<u64, Downloaded> {
     let started = Instant::now();
     let total = ids.len();
     let results = Arc::new(Mutex::new(BTreeMap::new()));
@@ -391,6 +438,7 @@ fn download_assets(dir: &Path, account: &RobloxSession, ids: &[u64]) -> BTreeMap
     let located: Arc<Mutex<Vec<(u64, String, Option<i64>)>>> = Arc::new(Mutex::new(Vec::new()));
     let locating_done = Arc::new(AtomicBool::new(false));
     let batch_failures = AtomicUsize::new(0);
+    let located_after = Mutex::new(None::<Duration>);
     let fail = |id: u64, error: String| {
         results.lock().unwrap().insert(id, Downloaded { file: None, bytes: 0, kind: "unknown", error: Some(error), asset_type: None });
         done.fetch_add(1, Ordering::Relaxed);
@@ -415,7 +463,7 @@ fn download_assets(dir: &Path, account: &RobloxSession, ids: &[u64]) -> BTreeMap
                 // (asset delivery rate-limits it by address); then, and for
                 // ids a batch answer leaves out, assets are located one by one.
                 let mut answers = if batch_failures.load(Ordering::Relaxed) < 3 {
-                    match locate_batch(&mut session, &chunk) {
+                    match locate_batch(&mut session, &chunk, timing) {
                         Some(answers) => answers,
                         None => {
                             batch_failures.fetch_add(1, Ordering::Relaxed);
@@ -432,7 +480,7 @@ fn download_assets(dir: &Path, account: &RobloxSession, ids: &[u64]) -> BTreeMap
                     continue;
                 }
                 for id in chunk {
-                    let answer = answers.remove(&id).unwrap_or_else(|| locate_one(&mut session, id));
+                    let answer = answers.remove(&id).unwrap_or_else(|| locate_one(&mut session, id, timing));
                     match answer {
                         Ok((location, asset_type)) => located.lock().unwrap().push((id, location, asset_type)),
                         Err(error) => fail(id, error),
@@ -441,10 +489,12 @@ fn download_assets(dir: &Path, account: &RobloxSession, ids: &[u64]) -> BTreeMap
             }));
         }
         let all_located = locating_done.clone();
+        let located_after = &located_after;
         scope.spawn(move || {
             for handle in locators {
                 let _ = handle.join();
             }
+            *located_after.lock().unwrap() = Some(started.elapsed());
             all_located.store(true, Ordering::Relaxed);
         });
         // Fetching from the CDN (no cookie).
@@ -469,7 +519,11 @@ fn download_assets(dir: &Path, account: &RobloxSession, ids: &[u64]) -> BTreeMap
                         std::thread::sleep(Duration::from_millis(50));
                         continue;
                     };
-                    let entry = match fetch_cdn(&cdn, id, &location) {
+                    let fetch_started = Instant::now();
+                    let fetched = fetch_cdn(&cdn, id, &location);
+                    Timing::add(&timing.cdn_us, fetch_started);
+                    timing.cdn_calls.fetch_add(1, Ordering::Relaxed);
+                    let entry = match fetched {
                         Ok(bytes) => {
                             let (ext, kind) = sniff(&bytes);
                             let name = format!("{id}.{ext}");
@@ -512,6 +566,9 @@ fn download_assets(dir: &Path, account: &RobloxSession, ids: &[u64]) -> BTreeMap
         }
         stop.store(true, Ordering::Relaxed);
     });
+    if let Some(after) = *located_after.lock().unwrap() {
+        timing.located_ms.store(after.as_millis() as u64, Ordering::Relaxed);
+    }
     Arc::try_unwrap(results).ok().map(|m| m.into_inner().unwrap()).unwrap_or_default()
 }
 
@@ -594,6 +651,8 @@ pub fn finish(inputs: Inputs) -> Value {
     let xml = dir.join("place.rbxlx");
     let rbxl = dir.join("place.rbxl");
     let mut asset_refs = BTreeMap::new();
+    let mut timing = json!({});
+    let phase = Instant::now();
     if xml.exists() {
         set_progress("saving", "Converting the place to .rbxl", json!({}));
         match convert_place(&xml, &rbxl) {
@@ -620,6 +679,8 @@ pub fn finish(inputs: Inputs) -> Value {
         }
     }
 
+    timing["convert_seconds"] = json!(phase.elapsed().as_secs_f64());
+
     // 2. Assets, with the account's own session.
     // Most used first: asset delivery rate-limits, and the time limit may
     // stop the downloads before the end.
@@ -633,7 +694,11 @@ pub fn finish(inputs: Inputs) -> Value {
     if !ids.is_empty() {
         match inputs.account.as_ref() {
             Some(account) => {
-                let results = download_assets(&dir, account, &ids);
+                let phase = Instant::now();
+                let asset_timing = Timing::default();
+                let results = download_assets(&dir, account, &ids, &asset_timing);
+                timing["assets_seconds"] = json!(phase.elapsed().as_secs_f64());
+                timing["assets"] = asset_timing.json();
                 let mut failed = 0;
                 let mut out_of_time = 0;
                 let mut bytes = 0;
@@ -692,6 +757,7 @@ pub fn finish(inputs: Inputs) -> Value {
     }
     summary["missing"] = json!(missing);
     summary["notes"] = json!(notes);
+    summary["timing"] = timing;
     let _ = fs::write(dir.join("meta/summary.json"), serde_json::to_vec_pretty(&summary).unwrap_or_default());
     let _ = fs::write(dir.join("README.txt"), readme(&inputs, &summary, &game, &missing, &notes));
 
@@ -705,7 +771,10 @@ pub fn finish(inputs: Inputs) -> Value {
     };
     let zip_path = dir.join(&name);
     let (raw_bytes, files) = dir_size(&dir);
-    match write_zip(&dir, &zip_path, raw_bytes) {
+    let phase = Instant::now();
+    let written = write_zip(&dir, &zip_path, raw_bytes);
+    summary["timing"]["packaging_seconds"] = json!(phase.elapsed().as_secs_f64());
+    match written {
         Ok(zip_bytes) => {
             remove_except(&dir, &zip_path);
             summary["zip"] = json!(zip_path.to_string_lossy());
@@ -759,7 +828,7 @@ fn report_save(summary: &Value) -> Value {
         "summary": Value::Object(counts),
         "missing": summary["missing"].as_array().map(|m| m.iter().take(100).cloned().collect::<Vec<_>>()).unwrap_or_default(),
     });
-    for key in ["zip", "file_name", "zip_bytes", "error"] {
+    for key in ["zip", "file_name", "zip_bytes", "error", "timing"] {
         if !summary[key].is_null() {
             out[key] = summary[key].clone();
         }
