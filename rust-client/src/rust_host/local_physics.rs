@@ -96,6 +96,150 @@ struct LocalPhysicsState {
     active_humanoids: HashMap<String, HumanoidController>,
     local_owned_humanoids: HashSet<String>,
     active_touches: BTreeSet<(String, String)>,
+    /// The last world root scan (see `WorkspaceScan`).
+    scan: Option<Rc<WorkspaceScan>>,
+    /// What the scan read from each part (see `PartRead`), current at `parts_cursor`.
+    parts: HashMap<Box<str>, PartRead, foldhash::fast::RandomState>,
+    parts_cursor: Option<(u64, u64)>,
+}
+
+/// What the scan reads from a part's own record: whether it is anchored and, if so,
+/// its bounds and touch/collide flags (and surface when it collides). It holds until
+/// the record changes (the node map's change log names it). The part's model
+/// ancestor is not kept: it depends on other records.
+#[derive(Clone, Copy)]
+enum PartRead {
+    /// `Anchored` unreadable.
+    Unknown,
+    /// Unanchored; its touch bounds once a frame with tracked touches read them.
+    Unanchored(Option<TouchRead>),
+    /// Anchored, but its CFrame or Size is unreadable.
+    AnchoredUnplaced,
+    Anchored { bounds: Aabb3, can_touch: bool, collides: Option<SurfaceProps> },
+}
+
+fn read_part(ctx: &world::WorldRef, id: &str) -> PartRead {
+    let Some(anchored) = read_bool(ctx, id, "Anchored") else {
+        return PartRead::Unknown;
+    };
+    if !anchored {
+        return PartRead::Unanchored(None);
+    }
+    let (Some((pos, rot)), Some(size)) = (read_part_frame(ctx, id), read_part_size(ctx, id)) else {
+        return PartRead::AnchoredUnplaced;
+    };
+    let half = [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5];
+    PartRead::Anchored {
+        bounds: Aabb3::from_center_extents(pos, world_extents(&rot, half)),
+        can_touch: read_bool(ctx, id, "CanTouch") != Some(false),
+        collides: (read_bool(ctx, id, "CanCollide") == Some(true)).then(|| read_surface_props(ctx, id)),
+    }
+}
+
+/// Drop the part reads of records changed since the last scan (all of them when
+/// the change log cannot say).
+fn refresh_part_reads(ctx: &world::WorldRef, state: &mut LocalPhysicsState) {
+    let w = ctx.borrow();
+    let parts = &mut state.parts;
+    let current = state.parts_cursor.is_some_and(|cursor| {
+        w.nodes.changes_since(cursor, |id| {
+            parts.remove(id);
+        })
+    });
+    if !current {
+        parts.clear();
+    }
+    state.parts_cursor = Some(w.nodes.sync_cursor());
+}
+
+/// An unanchored part's touch bounds: `None` when it cannot touch (CanTouch false) or
+/// has no readable CFrame and Size.
+#[derive(Clone, Copy)]
+struct TouchRead(Option<Aabb3>);
+
+fn read_touch(ctx: &world::WorldRef, id: &str) -> TouchRead {
+    if read_bool(ctx, id, "CanTouch") == Some(false) {
+        return TouchRead(None);
+    }
+    TouchRead(match (read_part_frame(ctx, id), read_part_size(ctx, id)) {
+        (Some((pos, rot)), Some(size)) => {
+            let half = [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5];
+            Some(Aabb3::from_center_extents(pos, world_extents(&rot, half)))
+        }
+        _ => None,
+    })
+}
+
+fn cached_touch_read(state_rc: &Rc<RefCell<LocalPhysicsState>>, ctx: &world::WorldRef, id: &str) -> TouchRead {
+    if let Some(PartRead::Unanchored(Some(read))) = state_rc.borrow().parts.get(id) {
+        return *read;
+    }
+    let read = read_touch(ctx, id);
+    if let Some(PartRead::Unanchored(slot)) = state_rc.borrow_mut().parts.get_mut(id) {
+        *slot = Some(read);
+    }
+    read
+}
+
+fn cached_part_read(state_rc: &Rc<RefCell<LocalPhysicsState>>, ctx: &world::WorldRef, id: &str) -> PartRead {
+    if let Some(read) = state_rc.borrow().parts.get(id) {
+        return *read;
+    }
+    let read = read_part(ctx, id);
+    state_rc.borrow_mut().parts.insert(id.into(), read);
+    read
+}
+
+/// Frames that ran the local simulation, and world root scans they made, for this
+/// process (diagnostics: the session's end report).
+pub(crate) static LOCAL_SIMULATION_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static LOCAL_SIMULATION_SCANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Parts a constraint or mover may reach: the world root's live descendants.
+type RootSet = HashSet<Box<str>, foldhash::fast::RandomState>;
+
+/// The world root's live descendants in receipt order, with their classes and as a
+/// set. Membership, order and classes change only with a header or membership change
+/// (or a replaced receipt order), so the scan is kept until one of those happens:
+/// walking every record of the world and hashing each descendant's id ran on every
+/// frame while anything was awake (a fifth of a Crossroads client's VM thread).
+struct WorkspaceScan {
+    key: (u64, u64, usize, u64, Box<str>),
+    ids: Vec<String>,
+    classes: Vec<Option<Box<str>>>,
+    set: RootSet,
+}
+
+/// (`LOCAL_SIMULATION_RUNS`, `LOCAL_SIMULATION_SCANS`).
+pub(crate) fn simulation_counts() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (LOCAL_SIMULATION_RUNS.load(Relaxed), LOCAL_SIMULATION_SCANS.load(Relaxed))
+}
+
+fn workspace_scan(
+    ctx: &world::WorldRef,
+    state_rc: &Rc<RefCell<LocalPhysicsState>>,
+    world_root_id: &str,
+) -> Rc<WorkspaceScan> {
+    let key = {
+        let w = ctx.borrow();
+        (w.uid, w.order_epoch, w.order_len(), w.nodes.header_epoch(), Box::<str>::from(world_root_id))
+    };
+    if let Some(scan) = state_rc.borrow().scan.as_ref().filter(|scan| scan.key == key) {
+        return scan.clone();
+    }
+    let ids = collect_world_root_descendants(ctx, world_root_id);
+    let (classes, set) = {
+        let w = ctx.borrow();
+        (
+            ids.iter().map(|id| w.nodes.class_name(id).map(Box::from)).collect(),
+            ids.iter().map(|id| Box::from(id.as_str())).collect(),
+        )
+    };
+    LOCAL_SIMULATION_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let scan = Rc::new(WorkspaceScan { key, ids, classes, set });
+    state_rc.borrow_mut().scan = Some(scan.clone());
+    scan
 }
 
 impl LocalPhysicsState {
@@ -111,6 +255,9 @@ impl LocalPhysicsState {
         self.active_humanoids.clear();
         self.local_owned_humanoids.clear();
         self.active_touches.clear();
+        self.scan = None;
+        self.parts.clear();
+        self.parts_cursor = None;
     }
 }
 
@@ -843,7 +990,7 @@ fn active_mover_target_part(
     if read_bool(ctx, &part_id, "Anchored").unwrap_or(true) {
         return None;
     }
-    let root_set = HashSet::from([part_id.as_str()]);
+    let root_set = RootSet::from_iter([Box::from(part_id.as_str())]);
     build_mover_spec(ctx, mover_id, &class, &root_set)?;
     Some(part_id)
 }
@@ -1295,13 +1442,16 @@ fn run_simulation(
     let graph = joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid)?;
 
     // Gather descendants of `world_root_id` efficiently.
-    let root_descendants = collect_world_root_descendants(ctx, world_root_id);
-    let root_set: HashSet<&str> = root_descendants.iter().map(String::as_str).collect();
+    let scan = workspace_scan(ctx, state_rc, world_root_id);
+    refresh_part_reads(ctx, &mut state_rc.borrow_mut());
+    LOCAL_SIMULATION_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root_descendants = &scan.ids;
+    let root_set = &scan.set;
 
     // Map Humanoids under `world_root_id` by their resolved character root part.
     let mut humanoid_by_root: HashMap<String, (String, String)> = HashMap::new();
-    for id in &root_descendants {
-        if ctx.borrow().nodes.class_name(id) != Some("Humanoid") {
+    for (id, class) in root_descendants.iter().zip(&scan.classes) {
+        if class.as_deref() != Some("Humanoid") {
             continue;
         }
         if excluded_hum == Some(id.as_str()) {
@@ -1333,11 +1483,11 @@ fn run_simulation(
     let mut no_collide: HashMap<String, HashSet<String>> = HashMap::new();
     let mut mech_woken_parts = HashSet::<String>::new();
 
-    for id in &root_descendants {
-        let Some(cls) = ctx.borrow().nodes.class_name(id).map(str::to_owned) else {
+    for (id, cls) in root_descendants.iter().zip(&scan.classes) {
+        let Some(cls) = cls.as_deref() else {
             continue;
         };
-        if MOVER_CLASSES.contains(&cls.as_str()) {
+        if MOVER_CLASSES.contains(&cls) {
             let (server_owned, local_rev) = {
                 let w = ctx.borrow();
                 (
@@ -1346,7 +1496,7 @@ fn run_simulation(
                 )
             };
             if !(server_owned && local_rev == 0) {
-                if let Some((target_part, spec)) = build_mover_spec(ctx, id, &cls, &root_set) {
+                if let Some((target_part, spec)) = build_mover_spec(ctx, id, cls, root_set) {
                     movers_by_part.entry(target_part).or_default().push(spec);
                 }
             }
@@ -1360,7 +1510,7 @@ fn run_simulation(
                     }
                 }
             }
-        } else if MECHANICAL_CONSTRAINT_CLASSES.contains(&cls.as_str()) {
+        } else if MECHANICAL_CONSTRAINT_CLASSES.contains(&cls) {
             let (server_owned, local_rev) = {
                 let w = ctx.borrow();
                 (
@@ -1374,7 +1524,7 @@ fn run_simulation(
                         mech_woken_parts.insert(p);
                     }
                 }
-                constraint_node_ids.push((id.clone(), cls));
+                constraint_node_ids.push((id.clone(), cls.to_owned()));
             }
         }
     }
@@ -1385,8 +1535,8 @@ fn run_simulation(
     let mut unanchored_candidates = Vec::<String>::new();
     let mut sparse_terrain_ids = Vec::<String>::new();
 
-    for id in &root_descendants {
-        let Some(cls) = ctx.borrow().nodes.class_name(id).map(str::to_owned) else {
+    for (id, cls) in root_descendants.iter().zip(&scan.classes) {
+        let Some(cls) = cls.as_deref() else {
             continue;
         };
         if cls == "Terrain" {
@@ -1408,28 +1558,17 @@ fn run_simulation(
             }
             continue;
         }
-        if !world::is_a(ctx, id, "BasePart") {
+        if !world::class_is_a_pub(cls, "BasePart") {
             continue;
         }
-        let Some(anchored) = read_bool(ctx, id, "Anchored") else {
-            continue;
-        };
-        if anchored {
-            let Some((pos, rot)) = read_part_frame(ctx, id) else {
-                continue;
-            };
-            let Some(size) = read_part_size(ctx, id) else {
-                continue;
-            };
-            let half = [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5];
-            let bounds = Aabb3::from_center_extents(pos, world_extents(&rot, half));
-            let can_touch = read_bool(ctx, id, "CanTouch") != Some(false);
-            if colliders.len() < MAX_COLLIDERS && read_bool(ctx, id, "CanCollide") == Some(true) {
+        let read = cached_part_read(state_rc, ctx, id);
+        if let PartRead::Anchored { bounds, can_touch, collides } = read {
+            if let Some(surface) = collides.filter(|_| colliders.len() < MAX_COLLIDERS) {
                 colliders.push(StaticCollider {
                     id: Some(id.clone()),
                     character_ancestor: model_ancestor(ctx, id, world_root_id),
                     bounds,
-                    surface: read_surface_props(ctx, id),
+                    surface,
                     can_touch,
                 });
             }
@@ -1440,7 +1579,7 @@ fn run_simulation(
                     bounds,
                 });
             }
-        } else {
+        } else if matches!(read, PartRead::Unanchored(_)) {
             if excluded_root == Some(id.as_str()) {
                 continue;
             }
@@ -1457,17 +1596,12 @@ fn run_simulation(
                 || part_has_active_local_velocity(ctx, id);
             if wants_step {
                 unanchored_candidates.push(id.clone());
-            } else if !state_rc.borrow().active_touches.is_empty()
-                && read_bool(ctx, id, "CanTouch") != Some(false)
-            {
-                if let (Some((pos, rot)), Some(size)) =
-                    (read_part_frame(ctx, id), read_part_size(ctx, id))
-                {
-                    let half = [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5];
+            } else if !state_rc.borrow().active_touches.is_empty() {
+                if let TouchRead(Some(bounds)) = cached_touch_read(state_rc, ctx, id) {
                     touch_candidates.push(TouchCandidate {
                         id: id.clone(),
                         assembly_idx: None,
-                        bounds: Aabb3::from_center_extents(pos, world_extents(&rot, half)),
+                        bounds,
                     });
                 }
             }
@@ -1794,7 +1928,7 @@ fn run_simulation(
     let mut mech_constraints = Vec::<MechanicalConstraintSpec>::new();
     for (cid, cls) in &constraint_node_ids {
         if let Some(spec) =
-            build_mechanical_constraint_spec(ctx, cid, cls, &root_set, &member_lookup)
+            build_mechanical_constraint_spec(ctx, cid, cls, root_set, &member_lookup)
         {
             mech_constraints.push(spec);
         }
@@ -1990,7 +2124,7 @@ fn run_simulation(
         state_rc,
         &touch_candidates,
         &substep_contacts,
-        &root_set,
+        root_set,
     )?;
 
     Ok(())
@@ -2776,7 +2910,7 @@ fn build_mechanical_constraint_spec(
     ctx: &world::WorldRef,
     id: &str,
     cls: &str,
-    root_set: &HashSet<&str>,
+    root_set: &RootSet,
     member_lookup: &HashMap<String, (usize, [f64; 3], [f64; 9])>,
 ) -> Option<MechanicalConstraintSpec> {
     let att0_id = read_ref(ctx, id, "Attachment0")?;
@@ -3871,7 +4005,7 @@ fn process_touch_events(
     state_rc: &Rc<RefCell<LocalPhysicsState>>,
     candidates: &[TouchCandidate],
     substep_contacts: &BTreeSet<(String, String)>,
-    root_set: &HashSet<&str>,
+    root_set: &RootSet,
 ) -> mlua::Result<()> {
     let mut new_overlaps = BTreeSet::<(String, String)>::new();
     let cand_by_id: HashMap<&str, &TouchCandidate> =
@@ -3989,7 +4123,7 @@ fn build_mover_spec(
     ctx: &world::WorldRef,
     id: &str,
     cls: &str,
-    root_set: &HashSet<&str>,
+    root_set: &RootSet,
 ) -> Option<(String, MoverSpec)> {
     if cls.starts_with("Body") {
         let part_id = ctx.borrow().nodes.live_parent(id)?;
@@ -5089,6 +5223,51 @@ mod tests {
         pump_frames(&lua, &ctx, &sched, 45, 1.0 / 60.0);
         let y_landed: f64 = lua.load("return workspace.FallingBall.Position.Y").eval().unwrap();
         assert!((y_landed - 1.0).abs() < 1e-3, "got {y_landed}");
+    }
+
+    #[test]
+    fn falling_parts_follow_changes_to_the_static_parts_between_frames() {
+        // The scan's per-part reads and the descendant list are kept across frames:
+        // a moved floor, a floor that stops colliding and a new platform must all be
+        // seen by the next frame.
+        let (lua, ctx, sched) = setup_world(vec![]);
+        lua.load(
+            r#"
+            setphysicsenabled(true)
+            local p = Instance.new("Part")
+            p.Name = "Box"
+            p.Anchored = false
+            p.Size = Vector3.new(2, 2, 2)
+            p.CFrame = CFrame.new(5, 12, 0)
+            p.Parent = workspace
+        "#,
+        )
+        .exec()
+        .unwrap();
+        let y = |lua: &Lua| -> f64 { lua.load("return workspace.Box.Position.Y").eval().unwrap() };
+        pump_frames(&lua, &ctx, &sched, 45, 1.0 / 60.0);
+        assert!((y(&lua) - 1.0).abs() < 1e-3, "landed on the Baseplate: {}", y(&lua));
+        lua.load("workspace.Baseplate.CFrame = CFrame.new(0, -12, 0)").exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 45, 1.0 / 60.0);
+        assert!((y(&lua) + 9.0).abs() < 1e-3, "followed the lowered Baseplate: {}", y(&lua));
+        lua.load(
+            r#"
+            local shelf = Instance.new("Part")
+            shelf.Name = "Shelf"
+            shelf.Anchored = true
+            shelf.Size = Vector3.new(20, 2, 20)
+            shelf.CFrame = CFrame.new(5, 20, 0)
+            shelf.Parent = workspace
+            workspace.Box.CFrame = CFrame.new(5, 30, 0)
+        "#,
+        )
+        .exec()
+        .unwrap();
+        pump_frames(&lua, &ctx, &sched, 45, 1.0 / 60.0);
+        assert!((y(&lua) - 22.0).abs() < 1e-3, "landed on the new Shelf: {}", y(&lua));
+        lua.load("workspace.Shelf.CanCollide = false").exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 60, 1.0 / 60.0);
+        assert!((y(&lua) + 9.0).abs() < 1e-3, "fell through the Shelf to the Baseplate: {}", y(&lua));
     }
 
     #[test]

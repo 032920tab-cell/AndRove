@@ -608,9 +608,10 @@ fn join_session(
             for key in ["frame_stage_timings", "actor_stage_timings"] { public[key] = report["engine_runtime"]["runtime"]["diagnostics"][key].clone(); }
             public["host_stage_timings"] = report["engine_runtime"]["runtime"]["diagnostics"]["host_stage_timings"].clone();
             public["vm_stage_timings"] = report["engine_runtime"]["vm_stage_timings"].clone();
-            // AFK mode's frame counts and wake-ups; the animation rig cache.
+            // AFK mode's frame counts and wake-ups; the animation rig cache; local simulation frames.
             public["afk"] = report["engine_runtime"]["afk"].clone();
             public["animation_rig_cache"] = report["engine_runtime"]["animation_rig_cache"].clone();
+            public["local_simulation"] = report["engine_runtime"]["local_simulation"].clone();
             // Which scripts and Luau lines used the VM's time (diagnostics, refreshed once a second).
             for key in ["script_cpu_ms", "lua_hot_lines"] { public[key] = report["engine_runtime"]["runtime"]["diagnostics"][key].clone(); }
             public["script_runtime"] = report["engine_runtime"]["runtime"]["diagnostics"]["script_runtime"].clone();
