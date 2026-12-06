@@ -1005,6 +1005,11 @@ impl NodeMap {
             set.insert(id.into());
         }
     }
+    /// Changes whenever a tracked class gains or loses an entry (or tracking restarts):
+    /// while it holds, `class_ids_unordered` of a tracked class is unchanged.
+    pub fn tracked_version(&self) -> u64 {
+        self.tracked_version.get()
+    }
     /// How many entries are of any of `classes` (the size of `class_ids_unordered`).
     pub fn class_count(&self, classes: &[&str]) -> usize {
         let (at, len, version, count) = self.class_count_memo.get();

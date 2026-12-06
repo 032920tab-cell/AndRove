@@ -527,6 +527,9 @@ impl World {
     pub(crate) fn header_order_from(&self, start: usize) -> impl Iterator<Item = &str> {
         self.node_order[start.min(self.node_order.len())..].iter().map(AsRef::as_ref)
     }
+    pub(crate) fn header_order_shared_from(&self, start: usize) -> impl Iterator<Item = &Arc<str>> {
+        self.node_order[start.min(self.node_order.len())..].iter()
+    }
     pub(crate) fn header_order(&self) -> impl Iterator<Item = &str> {
         self.node_order.iter().map(AsRef::as_ref)
     }
