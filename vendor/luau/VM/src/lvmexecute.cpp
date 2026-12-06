@@ -160,6 +160,11 @@ LUAU_FASTFLAG(LuauRuntimeFeedback)
 // Does VM support native execution via ExecutionCallbacks? We mostly assume it does but keep the define to make it easy to quantify the cost.
 #define VM_HAS_NATIVE 1
 
+// Rove: the C function of the default Instance __namecall (set by
+// rust-runtime-sys vm_closures.cpp). LOP_NAMECALL treats a __namecall closure
+// running this function as absent and dispatches through __index.
+extern "C" lua_CFunction rove_default_namecall = nullptr;
+
 LUAU_NOINLINE void luau_callhook(lua_State* L, lua_Hook hook, void* userdata)
 {
     ptrdiff_t base = savestack(L, L->base);
@@ -443,6 +448,9 @@ reentry:
 
                 if (LUAU_LIKELY(ttisstring(gkey(n)) && tsvalue(gkey(n)) == tsvalue(kv) && !ttisnil(gval(n)) && !h->readonly))
                 {
+                    // Rove: this write skips luaH_set*, which clears the tmcache
+                    if (LUAU_UNLIKELY(h == L->global->rovedefaultnamecallmt))
+                        invalidateTMcache(h);
                     setobj2t(L, gval(n), ra);
                     luaC_barriert(L, h, ra);
                     VM_NEXT();
@@ -712,6 +720,9 @@ reentry:
                     // fast-path: value is in expected slot
                     if (LUAU_LIKELY(ttisstring(gkey(n)) && tsvalue(gkey(n)) == tsvalue(kv) && !ttisnil(gval(n)) && !h->readonly))
                     {
+                        // Rove: this write skips luaH_set*, which clears the tmcache
+                        if (LUAU_UNLIKELY(h == L->global->rovedefaultnamecallmt))
+                            invalidateTMcache(h);
                         setobj2t(L, gval(n), ra);
                         luaC_barriert(L, h, ra);
                         VM_NEXT();
@@ -983,8 +994,25 @@ reentry:
                     LuaTable* mt = ttisuserdata(rb) ? uvalue(rb)->metatable : L->global->mt[ttype(rb)];
                     const TValue* tmi = 0;
 
+                    const TValue* fn = fasttm(L, mt, TM_NAMECALL);
+                    // Rove: an Instance metatable carries a native __namecall, as on
+                    // Roblox (getrawmetatable(game).__namecall is a C function). While it
+                    // is Rove's default dispatcher, the method is looked up exactly as
+                    // without one (the __index paths below), so method calls keep their
+                    // speed and error messages. A hook (any other function) runs as usual.
+                    if (fn && LUAU_UNLIKELY(rove_default_namecall != nullptr) && ttisfunction(fn) && clvalue(fn)->isC &&
+                        clvalue(fn)->c.f == rove_default_namecall)
+                    {
+                        // Cache it as absent, like Luau caches a missing metamethod, so
+                        // the next call skips this lookup. Any write to this metatable
+                        // and any hookfunction/restorefunction clears the bit.
+                        if (mt == L->global->rovedefaultnamecallmt)
+                            mt->tmcache |= cast_byte(1u << TM_NAMECALL);
+                        fn = nullptr;
+                    }
+
                     // fast-path: metatable with __namecall
-                    if (const TValue* fn = fasttm(L, mt, TM_NAMECALL))
+                    if (fn)
                     {
                         // note: order of copies allows rb to alias ra+1 or ra
                         setobj2s(L, ra + 1, rb);
@@ -4068,6 +4096,10 @@ void luau_finishop(lua_State* L)
     L->ci->savedpc = pc;
 }
 
+// Rove: one-shot "hide the next frame" sentinel, set by executor wrappers in
+// vm_closures.cpp (see ldo.cpp). Consumed below onto the new CallInfo flags.
+extern thread_local unsigned rove_stack_hide_pending;
+
 int luau_precall(lua_State* L, StkId func, int nresults)
 {
     if (!ttisfunction(func))
@@ -4094,7 +4126,9 @@ int luau_precall(lua_State* L, StkId func, int nresults)
     ci->base = func + 1;
     ci->top = L->top + ccl->stacksize;
     ci->savedpc = NULL;
-    ci->flags = 0;
+    // Rove: consume the one-shot hide sentinel onto this frame (0 normally).
+    ci->flags = rove_stack_hide_pending;
+    rove_stack_hide_pending = 0;
     ci->nresults = nresults;
 
     L->base = ci->base;
@@ -4121,7 +4155,7 @@ int luau_precall(lua_State* L, StkId func, int nresults)
 
 #if VM_HAS_NATIVE
         if (p->exectarget != 0 && p->execdata)
-            ci->flags = LUA_CALLINFO_NATIVE;
+            ci->flags |= LUA_CALLINFO_NATIVE;
 #endif
 
         return PCRLUA;

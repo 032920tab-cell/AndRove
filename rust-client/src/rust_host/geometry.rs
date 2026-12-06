@@ -4170,7 +4170,11 @@ fn region_query(
     let minmax = args
         .first()
         .and_then(misc_values::region3_bounds)
-        .ok_or_else(|| err("region query requires Region3"))?;
+        .ok_or_else(|| match args.first() {
+            // Roblox's casts (checked: FindPartsInRegion3(nil)).
+            None | Some(Value::Nil) => err("Argument 1 missing or nil"),
+            Some(_) => err("Unable to cast value to Region3"),
+        })?;
     let (mut low, mut high) = minmax;
     if !low.iter().chain(high.iter()).all(|v| v.is_finite()) || (0..3).any(|i| low[i] > high[i]) {
         return Err(err("region query requires finite ordered bounds"));
@@ -4558,6 +4562,9 @@ fn mass_local_center(ctx: &WorldRef, id: &str) -> mlua::Result<[f64; 3]> {
             if !value.is_null() { return part_velocity::motion_vector(&value, "CenterOfMass"); }
         }
     }
+    if let Some(center) = part_mass_properties::mesh_center(ctx, id) {
+        return Ok(center);
+    }
     let size = part_mass_properties::size(ctx, id)?;
     let shape = part_mass_properties::shape(ctx, id)?;
     match shape {
@@ -4713,10 +4720,7 @@ fn mass_assembly_value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json
     component.push(id.to_owned());
     let root = mass_assembly_root(ctx, &members, id)?;
     for part in &component {
-        if world::get_property(ctx, part, "Anchored")?
-            .as_bool()
-            .ok_or_else(|| err("assembly Anchored state is unavailable"))?
-        {
+        if part_mass_properties::anchored(ctx, part)? {
             if is_center {
                 return Ok(json!({"$vector3":mass_world_center(ctx, part)?}));
             }

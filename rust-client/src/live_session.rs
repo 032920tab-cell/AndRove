@@ -1583,6 +1583,7 @@ impl ReceivedWorld {
     fn observe_cluster_packet(&mut self, payload: &[u8]) {
         match decode_received_cluster_packet(payload) {
             Ok(cluster) => {
+                crate::save_game::terrain::observe_cluster(payload);
                 self.received_cluster_packets = self.received_cluster_packets.saturating_add(1);
                 self.received_cluster_bytes =
                     self.received_cluster_bytes.saturating_add(payload.len() as u64);
@@ -1770,6 +1771,14 @@ impl ReceivedWorld {
             .filter(|entry| entry.sequence == sequence)
             .ok_or("world-receipt-order-invalid")?;
         self.observe(&entry.value)?;
+        if crate::save_game::enabled() {
+            crate::save_game::log_replication(
+                sequence,
+                payload.first().copied().unwrap_or(0),
+                entry.value.world_delta.lifecycle_actions().unwrap_or(&[]),
+                &entry.value.events,
+            );
+        }
         let mut note = inbound_note(&entry.value, &self.core, before.as_ref());
         if payload.first() == Some(&161) {
             // Instance state: the server's physics for the parts it simulates.
@@ -2063,7 +2072,13 @@ impl ReceivedWorld {
         if frame.as_ref().is_some_and(|f| f.fixed_steps > 0) {
             self.milestones.mark("first_character_frame");
         }
-        if let (Some(engine), Some(feedback)) = (self.engine.as_mut(), self.prediction.feedback()) {
+        if let (Some(engine), Some(mut feedback)) = (self.engine.as_mut(), self.prediction.feedback()) {
+            // The seats the character touches now: the VM's seats ask the
+            // server to seat it, as a Roblox client's Seat does on its touch.
+            let seats = self.owned_parts.seat_contacts(&view);
+            if !seats.is_empty() {
+                feedback["seat_contacts"] = json!(seats);
+            }
             engine
                 .queue_physics_feedback(view.sequence(), feedback)
                 .map_err(|_| "physics-feedback-queue-failed")?;
@@ -4343,6 +4358,16 @@ pub fn run_with_options(
     let packets = issued
         .game_login_packets(Some((13, 14)))
         .map_err(|e| e.to_string())?;
+    if crate::save_game::enabled() {
+        // A save's packet log keeps these only as zeroed bytes, and never any
+        // ticket or session value anywhere else.
+        for packet in &packets {
+            crate::save_game::redact_exact(packet);
+        }
+        for secret in issued.secret_values() {
+            crate::save_game::add_secret(secret.as_bytes());
+        }
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -6707,8 +6732,9 @@ mod runtime_tests {
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        let mut expected = vec![131, 7, 1, 3, 0, 0, 0, 2, 0, 13, 37];
-        expected.extend(b"persistent-source:1: expected failure");
+        // Executed code is named after its `script` (a nil-parented LocalScript).
+        let mut expected = vec![131, 7, 1, 3, 0, 0, 0, 2, 0, 13, 31];
+        expected.extend(b"LocalScript:1: expected failure");
         expected.push(0);
         assert_eq!(
             world.ready_rpc_outbound,

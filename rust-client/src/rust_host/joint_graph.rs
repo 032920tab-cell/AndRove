@@ -26,8 +26,24 @@ pub(crate) enum Scope {
 pub(crate) fn rigid_class(class: &str) -> bool {
     matches!(
         class,
-        "Weld" | "Snap" | "ManualWeld" | "Motor" | "Motor6D" | "WeldConstraint"
+        "Weld" | "Snap" | "ManualWeld" | "Motor" | "Motor6D" | "WeldConstraint" | "AnimationConstraint"
     )
+}
+/// Rigid joints the pose solver doesn't drive through C0/C1: their offset is
+/// whatever the parts' poses already say (a WeldConstraint's, a kinematic
+/// AnimationConstraint's).
+pub(crate) fn offset_joint(class: &str) -> bool {
+    matches!(class, "WeldConstraint" | "AnimationConstraint")
+}
+/// Whether a joint of a rigid class joins its parts into one assembly. An
+/// AnimationConstraint (the avatar joint upgrade's R15 joints: NDS characters)
+/// does only while IsKinematic is true, as on Roblox (checked on a server:
+/// kinematic, its parts share AssemblyRootPart and a CFrame write on one moves
+/// the other; not kinematic or disabled, they are separate assemblies).
+fn rigid_joint(ctx: &world::World, id: &str, class: &str) -> bool {
+    rigid_class(class)
+        && (class != "AnimationConstraint"
+            || property_in_world(ctx, id, "IsKinematic").ok().and_then(|v| v.as_bool()) == Some(true))
 }
 pub(crate) fn joint_class(class: &str) -> bool {
     matches!(class, "WeldConstraint" | "NoCollisionConstraint")
@@ -483,7 +499,7 @@ fn evaluate(
     let parts = part_endpoints(&class);
     let mut edge = Edge {
         id: id.to_owned(),
-        rigid: rigid_class(&class),
+        rigid: rigid_joint(ctx, id, &class),
         class: class.clone(),
         a: None,
         b: None,
@@ -1109,7 +1125,7 @@ impl Graph {
             let parts = part_endpoints(&class);
             let mut edge = Edge {
                 id: id.clone(),
-                rigid: rigid_class(&class),
+                rigid: rigid_joint(ctx, &id, &class),
                 class: class.clone(),
                 a: None,
                 b: None,
@@ -1363,23 +1379,21 @@ fn query(
     if !world::is_a(ctx, id, "BasePart") {
         return Err(err("connection query requires a BasePart"));
     }
-    if args.len() > if joints { 0 } else { 1 } {
-        return Err(err("connection query received too many arguments"));
-    }
-    let recursive = match args.front() {
-        None | Some(Value::Nil) => false,
-        Some(Value::Boolean(v)) => *v,
-        _ => return Err(err("recursive must be a boolean")),
-    };
+    // Arguments were cast by method_params (extra ones dropped, the flag a bool).
+    let recursive = !joints && matches!(args.front(), Some(Value::Boolean(true)));
     let list = if !ctx.borrow().nodes.is_live(id) {
         Vec::new()
+    } else if joints {
+        Graph::build(ctx, Scope::All)?.joints(id)?
+    } else if world_root(ctx, id).is_none() {
+        // Roblox (checked): GetConnectedParts lists the part itself first;
+        // outside a Workspace or WorldModel no joint acts, so it is the part
+        // alone, or nothing when recursive (the part has no assembly).
+        if recursive { Vec::new() } else { vec![id.to_owned()] }
     } else {
-        let graph = Graph::build(ctx, if joints { Scope::All } else { Scope::Rigid })?;
-        if joints {
-            graph.joints(id)?
-        } else {
-            graph.connected(id, recursive)?
-        }
+        let mut list = vec![id.to_owned()];
+        list.extend(Graph::build(ctx, Scope::Rigid)?.connected(id, recursive)?);
+        list
     };
     let table = lua.create_table_with_capacity(list.len(), 0)?;
     for (i, id) in list.iter().enumerate() {
@@ -1648,19 +1662,48 @@ fn parse_collision_groups(world: &world::World, part_id: &str) -> mlua::Result<(
     Ok((rows, true))
 }
 
+/// The Workspace or WorldModel `id` is in, if any: joints only act there.
+fn world_root(ctx: &WorldRef, id: &str) -> Option<String> {
+    let w = ctx.borrow();
+    let mut current = w.nodes.parent(id).flatten();
+    let mut remaining = w.nodes.len();
+    while let Some(node) = current {
+        if w.nodes.class_name(&node).is_some_and(|class| world::class_is_a_pub(class, "WorldRoot")) {
+            return Some(node);
+        }
+        if remaining == 0 {
+            return None;
+        }
+        remaining -= 1;
+        current = w.nodes.parent(&node).flatten();
+    }
+    None
+}
+
 pub(crate) fn can_collide_with(
     lua: &Lua,
     ctx: &WorldRef,
     id: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
-    let v = args
-        .into_iter()
-        .next()
-        .ok_or_else(|| err("CanCollideWith requires another BasePart"))?;
+    // The argument was cast before this runs (method_params): nil or an
+    // Instance. Roblox's messages (checked on a live server).
+    let v = args.into_iter().next().unwrap_or(Value::Nil);
     let Some(other) = world::instance_id(&v).filter(|_| world::instance_belongs_to(&v, ctx)) else {
-        return Err(err("CanCollideWith requires two live BaseParts"));
+        return Err(err("CanCollideWith expects a BasePart argument."));
     };
+    if !world::is_a(ctx, &other, "BasePart") {
+        return Err(err("CanCollideWith expects a BasePart argument."));
+    }
+    // Both parts must be in the same Workspace or WorldModel.
+    match (world_root(ctx, id), world_root(ctx, &other)) {
+        (Some(a), Some(b)) if a == b => {}
+        _ => {
+            return Err(err(
+                "CanCollideWith expects both parts to be descendants of the same WorldRoot.",
+            ))
+        }
+    }
     if !world::is_a(ctx, id, "BasePart")
         || !world::is_a(ctx, &other, "BasePart")
         || !ctx.borrow().nodes.is_live(id)
@@ -1765,6 +1808,10 @@ pub(crate) fn can_collide_with(
     Ok(MultiValue::from_vec(vec![Value::Boolean(collidable)]))
 }
 
+fn make_joints(_: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
+    Ok(MultiValue::new())
+}
+
 pub(crate) fn install(ctx: &WorldRef) {
     for class in [
         "BasePart",
@@ -1785,6 +1832,10 @@ pub(crate) fn install(ctx: &WorldRef) {
     }
     world::register_method(ctx, "BasePart", "BreakJoints", break_joints);
     world::register_method(ctx, "Model", "BreakJoints", break_joints);
+    // Deprecated surface welding: Roblox (checked) runs MakeJoints without
+    // error. Rove makes no surface joints, so it does nothing here.
+    world::register_method(ctx, "BasePart", "MakeJoints", make_joints);
+    world::register_method(ctx, "Model", "MakeJoints", make_joints);
     if ctx
         .borrow()
         .methods
@@ -2195,24 +2246,24 @@ mod graph_cache_tests {
             local c=Instance.new('Part',workspace)
             local joint=Instance.new('Weld',a)
             joint.Part0=a; joint.Part1=b
-            assert(#a:GetConnectedParts()==1 and a:GetConnectedParts()[1]==b)
+            assert(#a:GetConnectedParts()==2 and a:GetConnectedParts()[2]==b)
             joint.Part1=c
-            assert(#b:GetConnectedParts()==0 and a:GetConnectedParts()[1]==c)
+            assert(#b:GetConnectedParts()==1 and a:GetConnectedParts()[2]==c)
             joint.Enabled=false
-            assert(#a:GetConnectedParts()==0)
+            assert(#a:GetConnectedParts()==1)
             joint.Enabled=true
-            assert(a:GetConnectedParts()[1]==c)
+            assert(a:GetConnectedParts()[2]==c)
             c.Parent=nil
-            assert(#a:GetConnectedParts()==0)
+            assert(#a:GetConnectedParts()==1)
             c.Parent=workspace
-            assert(a:GetConnectedParts()[1]==c)
+            assert(a:GetConnectedParts()[2]==c)
             joint:Destroy()
-            assert(#a:GetConnectedParts()==0)
+            assert(#a:GetConnectedParts()==1)
             local replacement=Instance.new('Weld',a)
             replacement.Part0=a; replacement.Part1=b
-            assert(a:GetConnectedParts()[1]==b)
+            assert(a:GetConnectedParts()[2]==b)
             b:Destroy()
-            assert(#a:GetConnectedParts()==0)
+            assert(#a:GetConnectedParts()==1)
         "#).exec().unwrap();
     }
 
@@ -2508,7 +2559,7 @@ mod graph_cache_tests {
             -- GetJoints includes NoCollisionConstraint without treating it as a rigid edge or touching part
             local aj = a:GetJoints()
             assert(#aj == 1 and aj[1] == ncc)
-            assert(#a:GetConnectedParts() == 0)
+            assert(#a:GetConnectedParts() == 1)
             assert(#a:GetTouchingParts() == 0)
 
             -- CanCollideWith honors NoCollisionConstraint and CollisionGroups
@@ -2535,18 +2586,18 @@ mod graph_cache_tests {
             spring.Attachment0 = att0; spring.Attachment1 = att1
 
             assert(#a:GetJoints() == 3)
-            assert(#a:GetConnectedParts(true) == 2)
+            assert(#a:GetConnectedParts(true) == 3)
 
             a:BreakJoints()
             assert(w1.Parent == nil)
             assert(wc.Parent == workspace.Rig) -- incident to b & d, not a
             assert(ncc.Parent == workspace.Rig and spring.Parent == workspace.Rig)
-            assert(#a:GetConnectedParts(true) == 0)
-            assert(#b:GetConnectedParts(true) == 1)
+            assert(#a:GetConnectedParts(true) == 1)
+            assert(#b:GetConnectedParts(true) == 2)
 
             workspace.Rig:BreakJoints()
             assert(wc.Parent == nil)
-            assert(#b:GetConnectedParts(true) == 0)
+            assert(#b:GetConnectedParts(true) == 1)
             assert(ncc.Parent == workspace.Rig and spring.Parent == workspace.Rig)
 
             local dead = Instance.new("Part")

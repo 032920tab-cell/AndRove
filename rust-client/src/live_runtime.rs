@@ -3089,6 +3089,161 @@ mod tests {
         assert!(intents.iter().any(|i| i["kind"] == "PivotTo" && i["root_id"] == "root"), "{intents:?}");
     }
 
+    /// weird strict dad's Glass of Water: a Handle and a Union joined by a
+    /// WeldConstraint, held by the Right Arm's RightGrip, with nothing animating
+    /// RootJoint (the R6 ToolNoneAnim holds the Torso still). The predicted root
+    /// walks; the Torso, Head, arm and both tool parts keep their offsets from it,
+    /// as on Roblox, where they are one assembly rooted at the HumanoidRootPart.
+    /// A part outside the character welded to the root (a seat) stays put.
+    #[test]
+    fn the_body_and_a_welded_tool_follow_the_predicted_root_without_animation() {
+      for seated in [false, true] {
+        let part = |id: &str, cls: &str, name: &str, parent: &str, p: [f64; 3], size: [f64; 3]| json!({"id": id, "class_name": cls, "name": name, "parent": parent,
+            "received_creation_complete": true, "properties": {
+            "Size": {"$vector3": size}, "NetworkOwnerV3": 227, "CanCollide": name != "HumanoidRootPart",
+            "CFrame": {"$cframe": {"position": p, "rotation_id": 2}}}});
+        let joint = |id: &str, cls: &str, name: &str, parent: &str, p0: &str, p1: &str, c0: [f64; 3], c1: [f64; 3]| json!({"id": id, "class_name": cls, "name": name, "parent": parent,
+            "received_creation_complete": true, "properties": {
+            "Enabled": true, "Part0": {"$ref": p0}, "Part1": {"$ref": p1},
+            "C0": {"$cframe": {"position": c0, "rotation_id": 2}},
+            "C1": {"$cframe": {"position": c1, "rotation_id": 2}}}});
+        let mut snapshot = json!({"version":1,"sequence":10,"local_player":"player",
+            "services":{"Players":"players","Workspace":"workspace"},
+            "nodes":[{"id":"game","class_name":"DataModel","name":"Game","properties":{}},
+                {"id":"players","class_name":"Players","name":"Players","parent":"game","properties":{}},
+                {"id":"workspace","class_name":"Workspace","name":"Workspace","parent":"game","properties":{"Gravity":196.2}},
+                {"id":"player","class_name":"Player","name":"Player","parent":"players","properties":{"Character":{"$ref":"character"}}},
+                {"id":"character","class_name":"Model","name":"Player","parent":"workspace","properties":{"PrimaryPart":{"$ref":"head"}}},
+                {"id":"humanoid","class_name":"Humanoid","name":"Humanoid","parent":"character","properties":{"HipHeight":0,"RigType":0}},
+                part("root", "Part", "HumanoidRootPart", "character", [0., 3., 0.], [2., 2., 1.]),
+                part("torso", "Part", "Torso", "character", [0., 3., 0.], [2., 2., 1.]),
+                part("head", "Part", "Head", "character", [0., 4.5, 0.], [2., 1., 1.]),
+                part("rarm", "Part", "Right Arm", "character", [1.5, 3., 0.], [1., 2., 1.]),
+                joint("rootj", "Motor6D", "RootJoint", "root", "root", "torso", [0., 0., 0.], [0., 0., 0.]),
+                joint("neck", "Motor6D", "Neck", "torso", "torso", "head", [0., 1., 0.], [0., -0.5, 0.]),
+                joint("rsh", "Motor6D", "Right Shoulder", "torso", "torso", "rarm", [1., 0.5, 0.], [-0.5, 0.5, 0.]),
+                {"id":"tool","class_name":"Tool","name":"Glass of Water","parent":"character","received_creation_complete":true,"properties":{}},
+                part("handle", "Part", "Handle", "tool", [1.5, 2., -1.], [0.56, 1.27, 0.56]),
+                part("union", "UnionOperation", "Union", "tool", [1.5, 2.1, -1.], [0.75, 1.5, 0.75]),
+                {"id":"wc","class_name":"WeldConstraint","name":"WeldConstraint","parent":"handle","received_creation_complete":true,"properties":{
+                    "Enabled": true, "Part0": {"$ref":"union"}, "Part1": {"$ref":"handle"}}},
+                joint("grip", "Weld", "RightGrip", "rarm", "rarm", "handle", [0., -1., 0.], [0., 0., 1.]),
+                part("seat", "Seat", "Seat", "workspace", [0., 1.5, 0.], [2., 1., 2.]),
+        ]});
+        if seated {
+            snapshot["nodes"].as_array_mut().unwrap().push(joint("seatweld", "Weld", "SeatWeld", "seat", "seat", "root", [0., 1.5, 0.], [0., 0., 0.]));
+        }
+        let view = fixture_shared_view(&snapshot);
+        std::env::set_var("ROVE_TOLERATE_UNKNOWN_SETS", "1");
+        let vm = Runtime::new_with_shared_world(snapshot, 32, &view);
+        std::env::remove_var("ROVE_TOLERATE_UNKNOWN_SETS");
+        let mut vm = vm.unwrap();
+        let read = "local c=game.Players.LocalPlayer.Character; local t=c['Glass of Water']; local r=c.HumanoidRootPart.CFrame; \
+            local out={} for _,p in {c.Torso,c.Head,c['Right Arm'],t.Handle,t.Union,workspace.Seat} do \
+            local o=r:ToObjectSpace(p.CFrame) table.insert(out, string.format('%s %.3f %.3f %.3f %s', p.Name, o.X, o.Y, o.Z, p.AssemblyRootPart and p.AssemblyRootPart.Name or 'nil')) end \
+            return table.concat(out, '; '), workspace.Seat.Position";
+        let before = vm.execute_control(read.into(), 50).unwrap();
+        let before_offsets = before["values"][0].as_str().unwrap().to_owned();
+        // Roblox (checked): every part of the rig and the tool reads the root as its
+        // assembly root; seated, the seat is the root (a Seat outranks it).
+        assert_eq!(before_offsets.matches(if seated { "Seat;" } else { "HumanoidRootPart;" }).count(), 5, "{before_offsets}");
+        let pending = Arc::new(Mutex::new(PhysicsFeedbackQueue::default()));
+        let turn = std::f64::consts::FRAC_PI_2;
+        for (i, (x, z, yaw)) in [(4.0f64, 0.0f64, 0.0f64), (9.0, 2.0, turn), (15.0, 7.0, turn)].iter().enumerate() {
+            let seq = 10 + i as u64;
+            let (s, c) = yaw.sin_cos();
+            pending.lock().unwrap().push(seq, json!({"humanoid_id":"humanoid",
+                "state":{"name":"Running","value":8},"running_speed":16,
+                "motion":{"root_id":"root","linear_velocity":[16,0,0]},
+                "engine_poses":{"character_id":"character","root_id":"root","frames":[
+                    {"id":"root","cframe":{"$cframe":{"position":[x,3,z],"rotation":[c,0,s,0,1,0,-s,0,c]}}}]}})).unwrap();
+            assert!(deliver_physics_feedback(&mut vm, &pending, seq, &mut MotionWatch::default()).unwrap());
+            let after = vm.execute_control(read.into(), 50).unwrap();
+            let offsets = after["values"][0].as_str().unwrap();
+            // Offsets in the root's space are unchanged: Seat aside, nothing was left behind.
+            let body = |text: &str| text.split("; ").filter(|p| !p.starts_with("Seat")).collect::<Vec<_>>().join("; ");
+            assert_eq!(body(offsets), body(&before_offsets), "step {i}: {after}");
+            // The seat is outside the character: it stays where the server put it.
+            assert_eq!(after["values"][1], json!({"$vector3": [0.0, 1.5, 0.0]}), "step {i}: {after}");
+        }
+      }
+    }
+
+    /// An R15 character with the avatar joint upgrade (NDS): kinematic
+    /// AnimationConstraints join the body to the root, with BallSocketConstraints
+    /// beside them and a CollisionPart welded to the root. Checked on a Roblox
+    /// server: the body is one assembly rooted at the HumanoidRootPart; a script's
+    /// HumanoidRootPart.CFrame moves all of it; HumanoidRootPart.Position moves the
+    /// body (carried by the constraints) while the welded part stays (its Weld is
+    /// rebased); UpperTorso.Position moves only the UpperTorso; with IsKinematic
+    /// false the parts are separate assemblies. Only the root's pose goes out.
+    #[test]
+    fn a_script_moving_the_root_moves_an_avatar_joint_upgrade_body() {
+        let part = |id: &str, name: &str, y: f64, size: [f64; 3]| json!({"id": id, "class_name": "Part", "name": name, "parent": "character",
+            "received_creation_complete": true, "properties": {
+            "Size": {"$vector3": size}, "NetworkOwnerV3": 227, "CanCollide": name != "HumanoidRootPart",
+            "CFrame": {"$cframe": {"position": [0., y, 0.], "rotation_id": 2}}}});
+        let att = |id: &str, parent: &str, y: f64| json!({"id": id, "class_name": "Attachment", "name": id, "parent": parent,
+            "received_creation_complete": true, "properties": {"CFrame": {"$cframe": {"position": [0., y, 0.], "rotation_id": 2}}}});
+        let constraint = |id: &str, class: &str, parent: &str, a0: &str, a1: &str| json!({"id": id, "class_name": class, "name": id, "parent": parent,
+            "received_creation_complete": true, "properties": {"Enabled": true, "IsKinematic": true,
+            "Attachment0": {"$ref": a0}, "Attachment1": {"$ref": a1}}});
+        let snapshot = json!({"version":1,"sequence":10,"local_player":"player",
+            "services":{"Players":"players","Workspace":"workspace"},
+            "nodes":[{"id":"game","class_name":"DataModel","name":"Game","properties":{}},
+                {"id":"players","class_name":"Players","name":"Players","parent":"game","properties":{}},
+                {"id":"workspace","class_name":"Workspace","name":"Workspace","parent":"game","properties":{"Gravity":196.2}},
+                {"id":"player","class_name":"Player","name":"Player","parent":"players","properties":{"Character":{"$ref":"character"}}},
+                {"id":"character","class_name":"Model","name":"Player","parent":"workspace","properties":{"PrimaryPart":{"$ref":"root"}}},
+                {"id":"humanoid","class_name":"Humanoid","name":"Humanoid","parent":"character","properties":{"HipHeight":2,"RigType":1}},
+                part("root", "HumanoidRootPart", 3.0, [2., 2., 1.]),
+                part("lt", "LowerTorso", 2.0, [2., 0.4, 1.]),
+                part("ut", "UpperTorso", 2.8, [2., 1.6, 1.]),
+                part("head", "Head", 4.2, [1.2, 1.2, 1.2]),
+                part("cp", "CollisionPart", 3.0, [1., 1., 1.]),
+                att("rootrig", "root", -1.0), att("ltroot", "lt", 0.0),
+                att("ltwaist", "lt", 0.2), att("utwaist", "ut", -0.6),
+                att("utneck", "ut", 0.8), att("headneck", "head", -0.6),
+                constraint("rootj", "AnimationConstraint", "lt", "rootrig", "ltroot"),
+                constraint("rootb", "BallSocketConstraint", "lt", "rootrig", "ltroot"),
+                constraint("waist", "AnimationConstraint", "ut", "ltwaist", "utwaist"),
+                constraint("waistb", "BallSocketConstraint", "ut", "ltwaist", "utwaist"),
+                constraint("neck", "AnimationConstraint", "head", "utneck", "headneck"),
+                {"id":"weld","class_name":"Weld","name":"Weld","parent":"cp","received_creation_complete":true,"properties":{
+                    "Enabled": true, "Part0": {"$ref":"cp"}, "Part1": {"$ref":"root"},
+                    "C0": {"$cframe": {"position": [0., 0., 0.], "rotation_id": 2}}, "C1": {"$cframe": {"position": [0., 0., 0.], "rotation_id": 2}}}},
+        ]});
+        let view = fixture_shared_view(&snapshot);
+        std::env::set_var("ROVE_TOLERATE_UNKNOWN_SETS", "1");
+        let vm = Runtime::new_with_shared_world(snapshot, 32, &view);
+        std::env::remove_var("ROVE_TOLERATE_UNKNOWN_SETS");
+        let mut vm = vm.unwrap();
+        let run = |vm: &mut Runtime, source: &str| -> Value {
+            let reply = vm.execute_control(format!("local c=game.Players.LocalPlayer.Character; \
+                local r,lt,ut,h,cp=c.HumanoidRootPart,c.LowerTorso,c.UpperTorso,c.Head,c.CollisionPart; \
+                local function p(x) return string.format('%.2f,%.2f,%.2f', x.Position.X, x.Position.Y, x.Position.Z) end; {source}"), 50).unwrap();
+            assert!(reply["ok"] == true && reply["task_errors"].as_array().is_none_or(Vec::is_empty), "{reply}");
+            reply["values"].clone()
+        };
+        assert_eq!(run(&mut vm, "return ut.AssemblyRootPart.Name, h.AssemblyRootPart.Name, cp.AssemblyRootPart.Name, #r:GetConnectedParts(true)"),
+            json!(["HumanoidRootPart", "HumanoidRootPart", "HumanoidRootPart", 5.0]));
+        // CFrame: the whole assembly.
+        assert_eq!(run(&mut vm, "r.CFrame = r.CFrame + Vector3.new(12, 0, 0) return p(r), p(lt), p(ut), p(h), p(cp)"),
+            json!(["12.00,3.00,0.00", "12.00,2.00,0.00", "12.00,2.80,0.00", "12.00,4.20,0.00", "12.00,3.00,0.00"]));
+        let intents = vm.take_movement_intents();
+        assert!(intents.iter().any(|i| i["kind"] == "PivotTo" && i["root_id"] == "root"), "{intents:?}");
+        assert!(intents.iter().all(|i| i["kind"] != "OwnedPartCFrame"), "only the root's pose goes out: {intents:?}");
+        // Position: the body is carried, the welded part stays.
+        assert_eq!(run(&mut vm, "r.Position = r.Position + Vector3.new(0, 0, 12) return p(r), p(lt), p(ut), p(h), p(cp)"),
+            json!(["12.00,3.00,12.00", "12.00,2.00,12.00", "12.00,2.80,12.00", "12.00,4.20,12.00", "12.00,3.00,0.00"]));
+        // The Attachment1 side moves alone.
+        assert_eq!(run(&mut vm, "ut.Position = ut.Position + Vector3.new(5, 0, 0) return p(r), p(lt), p(ut), p(h)"),
+            json!(["12.00,3.00,12.00", "12.00,2.00,12.00", "17.00,2.80,12.00", "12.00,4.20,12.00"]));
+        // Not kinematic: no longer one assembly.
+        assert_eq!(run(&mut vm, "c.LowerTorso.rootj.IsKinematic = false return lt.AssemblyRootPart ~= r, #r:GetConnectedParts(true)"),
+            json!([true, 2.0]));
+    }
+
     #[test]
     fn movement_backpressure_preserves_commands_until_physics_drains_them() {
         let snapshot = json!({"version":1,"sequence":0,

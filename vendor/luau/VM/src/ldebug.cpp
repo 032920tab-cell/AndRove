@@ -44,12 +44,40 @@ static Proto* getluaproto(CallInfo* ci)
     return cast_to(Proto*, ci->p);
 }
 
+// Rove: map a positive debug level (as a script sees it) to a real CallInfo
+// distance, skipping frames marked ROVE_CALLINFO_STACKHIDDEN. These are the
+// Lua frames an executor wrapper (newcclosure / a __namecall hook) runs the
+// wrapped function in; native executors keep those frames out of the stack a
+// script can walk with debug.info/getfenv/debug.traceback. The running frame
+// (distance 0) is never hidden, so getfenv(0)/debug.info of the caller behave
+// as before. Returns -1 when the level is past the top of the stack.
+static int rove_level_to_distance(lua_State* L, int level)
+{
+    if (level < 0)
+        return level;
+    int depth = int(L->ci - L->base_ci);
+    int visible = 0;
+    for (int distance = 0; distance < depth; ++distance)
+    {
+        CallInfo* ci = L->ci - distance;
+        bool hidden = distance > 0 && (ci->flags & ROVE_CALLINFO_STACKHIDDEN) != 0;
+        if (!hidden)
+        {
+            if (visible == level)
+                return distance;
+            ++visible;
+        }
+    }
+    return -1;
+}
+
 int lua_getargument(lua_State* L, int level, int n)
 {
-    if (unsigned(level) >= unsigned(L->ci - L->base_ci))
+    int distance = rove_level_to_distance(L, level);
+    if (distance < 0)
         return 0;
 
-    CallInfo* ci = L->ci - level;
+    CallInfo* ci = L->ci - distance;
     // changing tables in native functions externally may invalidate safety contracts wrt table state (metatable/size/readonly)
     if (ci->flags & LUA_CALLINFO_NATIVE)
         return 0;
@@ -99,10 +127,11 @@ int lua_getargument(lua_State* L, int level, int n)
 
 const char* lua_getlocal(lua_State* L, int level, int n)
 {
-    if (unsigned(level) >= unsigned(L->ci - L->base_ci))
+    int distance = rove_level_to_distance(L, level);
+    if (distance < 0)
         return NULL;
 
-    CallInfo* ci = L->ci - level;
+    CallInfo* ci = L->ci - distance;
     // changing tables in native functions externally may invalidate safety contracts wrt table state (metatable/size/readonly)
     if (ci->flags & LUA_CALLINFO_NATIVE)
         return NULL;
@@ -122,10 +151,11 @@ const char* lua_setlocal(lua_State* L, int level, int n)
 {
     api_check(L, L->top - L->base >= 1);
 
-    if (unsigned(level) >= unsigned(L->ci - L->base_ci))
+    int distance = rove_level_to_distance(L, level);
+    if (distance < 0)
         return NULL;
 
-    CallInfo* ci = L->ci - level;
+    CallInfo* ci = L->ci - distance;
     // changing registers in native functions externally may invalidate safety contracts wrt register type tags
     if (ci->flags & LUA_CALLINFO_NATIVE)
         return NULL;
@@ -139,16 +169,33 @@ const char* lua_setlocal(lua_State* L, int level, int n)
     return name;
 }
 
+// Rove: the host's own Luau glue (chunks named "=[C]", and mlua's member
+// helpers "=__mlua_index"/"=__mlua_newindex") stands in for what is C code
+// in Roblox and in a native executor. With the 'h' option, lua_getinfo
+// reports such a function or frame as C, so debug.info, debug.traceback and
+// error positions show "[C]" (or nothing, like a C frame) instead of the
+// helper's chunk and lines.
+bool rove_host_source(const TString* source)
+{
+    if (!source)
+        return false;
+    const char* s = getstr(source);
+    return strcmp(s, "=[C]") == 0 || strncmp(s, "=__mlua_", 8) == 0;
+}
+
 static Closure* auxgetinfo(lua_State* L, const char* what, lua_Debug* ar, Closure* f, CallInfo* ci)
 {
     Closure* cl = NULL;
+    const bool ascmasked = !f->isC && strchr(what, 'h') != nullptr &&
+                           rove_host_source((ci != nullptr && isLua(ci) ? ci->p : f->l.p)->source);
+    const bool asC = f->isC || ascmasked;
     for (; *what; what++)
     {
         switch (*what)
         {
         case 's':
         {
-            if (f->isC)
+            if (asC)
             {
                 ar->source = "=[C]";
                 ar->what = "C";
@@ -167,7 +214,11 @@ static Closure* auxgetinfo(lua_State* L, const char* what, lua_Debug* ar, Closur
         }
         case 'l':
         {
-            if (ci)
+            if (ascmasked)
+            {
+                ar->currentline = -1;
+            }
+            else if (ci)
             {
                 ar->currentline = isLua(ci) ? currentline(L, ci) : -1;
             }
@@ -185,7 +236,7 @@ static Closure* auxgetinfo(lua_State* L, const char* what, lua_Debug* ar, Closur
         }
         case 'a':
         {
-            if (f->isC)
+            if (asC)
             {
                 ar->isvararg = 1;
                 ar->nparams = 0;
@@ -268,11 +319,15 @@ int lua_getinfo(lua_State* L, int level, const char* what, lua_Debug* ar)
 
         f = clvalue(func);
     }
-    else if (unsigned(level) < unsigned(L->ci - L->base_ci))
+    else
     {
-        ci = L->ci - level;
-        LUAU_ASSERT(ttisfunction(ci->func));
-        f = clvalue(ci->func);
+        int distance = rove_level_to_distance(L, level);
+        if (distance >= 0)
+        {
+            ci = L->ci - distance;
+            LUAU_ASSERT(ttisfunction(ci->func));
+            f = clvalue(ci->func);
+        }
     }
     if (f)
     {
@@ -412,7 +467,9 @@ l_noret luaG_readonlyerror(lua_State* L)
 static void pusherror(lua_State* L, const char* msg)
 {
     CallInfo* ci = L->ci;
-    if (isLua(ci))
+    // Rove: an error inside the host's Luau glue has no position, like one
+    // raised by a C function (see rove_host_source).
+    if (isLua(ci) && !rove_host_source(getluaproto(ci)->source))
     {
         TString* source = getluaproto(ci)->source;
         char chunkbuf[LUA_IDSIZE]; // add file:line information

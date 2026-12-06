@@ -12,9 +12,13 @@
 // extra stack space to handle TM calls and some other extras
 #define EXTRA_STACK 5
 
-#define BASIC_CI_SIZE 8
+// Rove: new threads start smaller (Luau: 8 frames, 2 * LUA_MINSTACK slots).
+// Every event handler call and task.spawn makes a thread and most finish
+// within a few frames, so most threads never need more; the arrays still grow
+// on demand. Base frame keeps its LUA_MINSTACK guarantee.
+#define BASIC_CI_SIZE 4
 
-#define BASIC_STACK_SIZE (2 * LUA_MINSTACK)
+#define BASIC_STACK_SIZE (LUA_MINSTACK + 4)
 
 // clang-format off
 typedef struct stringtable
@@ -77,6 +81,13 @@ typedef struct CallInfo
 #define LUA_CALLINFO_NATIVE (1 << 2) // should this function be executed using execution callback for native code
 #define LUA_CALLINFO_OPYIELD (1 << 3) // call frame has yielded on a non-call opcode and requires luau_finishop
 #define LUA_CALLINFO_PCALL (1 << 4)   // call frame was setup by a synthetic protected call and requires luau_pospcallsuccess
+
+// Rove: this call frame is an executor wrapper's invocation of a hooked/wrapped
+// Lua function (newcclosure, hookmetamethod __namecall). The debug level walk
+// (debug.info/getfenv/debug.traceback) skips it so the frame is invisible to a
+// script walking the stack, as in native executors (MacSploit). It never hides
+// the running frame itself (level 0), and never changes what a call returns.
+#define ROVE_CALLINFO_STACKHIDDEN (1u << 6)
 
 #define TAGGED_PAGESET_BASE (LUA_TSTRING)
 #define TAGGED_PAGESET_SIZE (LUA_T_COUNT - TAGGED_PAGESET_BASE)
@@ -296,6 +307,12 @@ typedef struct global_State
     GCStats gcstats;
     uint32_t lastprotoid;
     uint32_t lastclassid;
+
+    // Rove: the Instance metatable whose __namecall is the default native
+    // dispatcher (vm_closures.cpp). It is kept alive in the registry for the
+    // VM's life. LOP_NAMECALL marks __namecall absent in its tmcache while the
+    // default dispatcher is installed; writes to it and hooks clear that bit.
+    struct LuaTable* rovedefaultnamecallmt;
 
 #ifdef LUAI_GCMETRICS
     GCMetrics gcmetrics;

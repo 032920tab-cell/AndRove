@@ -40,7 +40,7 @@ pub(super) fn state(lua: &Lua, ctx: &WorldRef) -> mlua::Result<Rc<RefCell<State>
     let graph = Graph::build(ctx, Scope::Rigid)?;
     let mut value = State::default();
     for e in &graph.edges {
-        if e.active && e.class != "WeldConstraint" {
+        if e.active && !crate::rust_host::joint_graph::offset_joint(&e.class) {
             value
                 .active
                 .insert(e.id.clone(), (e.a.clone().unwrap(), e.b.clone().unwrap()));
@@ -233,7 +233,7 @@ pub(super) fn activations(s: &mut State, graph: &Graph) -> HashSet<String> {
         Default::default(),
     );
     for edge in &graph.edges {
-        if edge.active && edge.class != "WeldConstraint" {
+        if edge.active && !crate::rust_host::joint_graph::offset_joint(&edge.class) {
             let same = s.active.get(&edge.id).is_some_and(|(a, b)| {
                 edge.a.as_ref() == Some(a) && edge.b.as_ref() == Some(b)
             });
@@ -250,7 +250,7 @@ pub(super) fn activations(s: &mut State, graph: &Graph) -> HashSet<String> {
     pending.clear();
     let mut active = HashMap::new();
     for edge in &graph.edges {
-        if edge.active && edge.class != "WeldConstraint" {
+        if edge.active && !crate::rust_host::joint_graph::offset_joint(&edge.class) {
             let pair = (edge.a.clone().unwrap(), edge.b.clone().unwrap());
             if s.active.get(&edge.id) != Some(&pair) {
                 pending.insert(edge.id.clone());

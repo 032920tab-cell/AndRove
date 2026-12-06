@@ -39,7 +39,7 @@ pub(crate) fn before_received(
     let mut previous = graph
         .edges
         .iter()
-        .filter(|e| e.active && e.class != "WeldConstraint")
+        .filter(|e| e.active && !crate::rust_host::joint_graph::offset_joint(&e.class))
         .map(|e| (e.id.clone(), (e.a.clone().unwrap(), e.b.clone().unwrap())))
         .collect::<Registration>();
     for action in actions {
@@ -151,7 +151,7 @@ pub(crate) fn received(
     if topology {
         state.borrow_mut().dirty = true;
         for edge in &graph.edges {
-            if edge.active && edge.class != "WeldConstraint" {
+            if edge.active && !crate::rust_host::joint_graph::offset_joint(&edge.class) {
                 let pair = (edge.a.clone().unwrap(), edge.b.clone().unwrap());
                 if previous.get(&edge.id) != Some(&pair) {
                     edits.entry(edge.id.clone()).or_default();
@@ -217,6 +217,19 @@ fn anchored(ctx: &WorldRef, id: &str) -> bool {
 fn joint_offset(ctx: &WorldRef, edge: &crate::rust_host::joint_graph::Edge) -> mlua::Result<Frame> {
     if edge.class == "WeldConstraint" {
         return frame(ctx, &edge.id, "CFrame0");
+    }
+    if edge.class == "AnimationConstraint" {
+        // Attachment0 * Transform * Attachment1:Inverse(), in the parts' spaces.
+        let attachment = |key: &str| -> mlua::Result<Frame> {
+            let id = world::get_property(ctx, &edge.id, key)?
+                .get("$ref")
+                .and_then(Json::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| err("AnimationConstraint attachment is unavailable"))?;
+            frame(ctx, &id, "CFrame")
+        };
+        let transform = frame(ctx, &edge.id, "Transform").unwrap_or_else(|_| Frame::identity());
+        return attachment("Attachment0")?.mul(transform)?.mul(attachment("Attachment1")?.inv());
     }
     solver::relative(ctx, &edge.id, &edge.class, &serde_json::Map::new(), Transforms::Received)
 }
