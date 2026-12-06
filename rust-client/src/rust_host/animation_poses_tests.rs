@@ -404,3 +404,28 @@ fn rigs_stay_cached_while_other_models_change_and_follow_their_own_changes() {
     step(&lua, &ctx, 0.);
     assert!(RIG_BUILDS.load(Relaxed) > builds, "an ancestor leaving the Workspace kept the rig");
 }
+
+#[test]
+fn a_joint_rebound_to_another_part_between_frames_is_followed_without_a_rebuild_elsewhere() {
+    let (lua, ctx) = setup();
+    complete(&lua, "test", clip(4.));
+    lua.load("track:Play(0,1,0);track.TimePosition=1").exec().unwrap();
+    for _ in 0..3 {
+        step(&lua, &ctx, 0.);
+    }
+    lua.load("assert(joint.Transform.X==2)").exec().unwrap();
+    // Part1 is a property, not a header: only the joint's own record changes.
+    lua.load("leg=Instance.new('Part',rig);leg.Name='Leg';joint.Part1=leg;joint.Transform=CFrame.new()")
+        .exec()
+        .unwrap();
+    step(&lua, &ctx, 0.);
+    step(&lua, &ctx, 0.);
+    lua.load("assert(joint.Transform.X==0, joint.Transform.X)").exec().unwrap();
+    lua.load("joint.Part1=arm").exec().unwrap();
+    step(&lua, &ctx, 0.);
+    lua.load("assert(joint.Transform.X==2, joint.Transform.X)").exec().unwrap();
+    lua.load("joint.Part0=nil;joint.Transform=CFrame.new()").exec().unwrap();
+    step(&lua, &ctx, 0.);
+    step(&lua, &ctx, 0.);
+    lua.load("assert(joint.Transform.X==0, joint.Transform.X)").exec().unwrap();
+}

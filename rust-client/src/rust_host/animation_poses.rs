@@ -3,7 +3,7 @@ use super::*;
 use crate::rust_host::{
     cframe::{self, CFrameValue},
     movement,
-    world::HeaderMark,
+    world::{HeaderMark, SyncCursor},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,6 +14,8 @@ pub(super) struct State {
     last_error: Option<String>,
     /// Each playing Animator's rig from earlier frames (see `CachedRig`).
     rigs: RefCell<HashMap<String, CachedRig>>,
+    /// The node map's sync log position when the last plan began.
+    refs_cursor: std::cell::Cell<Option<SyncCursor>>,
 }
 struct Rig {
     /// Part0's name, then Part1's name, to the joints between them.
@@ -35,6 +37,8 @@ struct CachedRig {
     mark: HeaderMark,
     watch: RigWatch,
     refs: Vec<(String, &'static str, Option<Json>)>,
+    /// The plan start (sync log position) at which `refs` were last read or confirmed.
+    refs_checked: Option<SyncCursor>,
     rig: Option<Rc<Rig>>,
 }
 /// What a rig was built from: the Animator's ancestors it walked (their own headers
@@ -77,10 +81,14 @@ fn stored_ref_is(ctx: &WorldRef, id: &str, key: &str, expected: &Option<Json>) -
 /// rebuilt, for this process (diagnostics: the session's end report).
 pub(crate) static RIG_CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static RIG_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `refs_hold`: the node map's log shows none of the entry's joint references changed
+/// since they were confirmed. `now`: where the log stood when this plan began.
 fn cached_rig(
     ctx: &WorldRef,
     cache: &mut HashMap<String, CachedRig>,
     animator: &str,
+    refs_hold: bool,
+    now: SyncCursor,
 ) -> mlua::Result<Option<Rc<Rig>>> {
     let world_key = Rc::as_ptr(ctx) as usize;
     let workspace = ctx.borrow().services.get("Workspace").cloned();
@@ -93,12 +101,14 @@ fn cached_rig(
                 .nodes
                 .header_changes_since(entry.mark, |id| entry.watch.concerns(ctx, id))
                 == Some(false)
-            && entry
-                .refs
-                .iter()
-                .all(|(id, key, value)| stored_ref_is(ctx, id, key, value))
+            && (refs_hold
+                || entry
+                    .refs
+                    .iter()
+                    .all(|(id, key, value)| stored_ref_is(ctx, id, key, value)))
         {
             entry.mark = mark;
+            entry.refs_checked = Some(now);
             RIG_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(entry.rig.clone());
         }
@@ -111,7 +121,7 @@ fn cached_rig(
     if ctx.borrow().nodes.header_changes_since(mark, |_| true) == Some(false) {
         cache.insert(
             animator.to_owned(),
-            CachedRig { world: world_key, workspace, mark, watch, refs, rig: rig.clone() },
+            CachedRig { world: world_key, workspace, mark, watch, refs, refs_checked: Some(now), rig: rig.clone() },
         );
     } else {
         cache.remove(animator);
@@ -424,6 +434,41 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
     // in this plan writes).
     let mut rigs: FrameMap<String, (Option<Rc<Rig>>, f64)> = FrameMap::default();
     let mut cache = store.animation_poses.rigs.borrow_mut();
+    // Cached rigs whose joint references (Part0/Part1, Attachment0/1) were confirmed at
+    // the last plan and whose joints the node map's change log has not named since: their
+    // references still hold without reading each one again (every joint of every rig
+    // decoded its references on every frame).
+    let now = ctx.borrow().nodes.sync_cursor();
+    let refs_hold: FrameMap<String, ()> = match store.animation_poses.refs_cursor.replace(Some(now)) {
+        Some(prev) if !cache.is_empty() => {
+            let mut watched: FrameMap<&str, Vec<&str>> = FrameMap::default();
+            for (animator, entry) in cache.iter() {
+                if entry.refs_checked == Some(prev) {
+                    for (id, _, _) in &entry.refs {
+                        watched.entry(id.as_str()).or_default().push(animator.as_str());
+                    }
+                }
+            }
+            let mut touched: FrameMap<&str, ()> = FrameMap::default();
+            let known = ctx.borrow().nodes.changes_since(prev, |id| {
+                if let Some(animators) = watched.get(id) {
+                    touched.extend(animators.iter().map(|a| (*a, ())));
+                }
+            });
+            if known {
+                cache
+                    .iter()
+                    .filter(|(animator, entry)| {
+                        entry.refs_checked == Some(prev) && !touched.contains_key(animator.as_str())
+                    })
+                    .map(|(animator, _)| (animator.clone(), ()))
+                    .collect()
+            } else {
+                FrameMap::default()
+            }
+        }
+        _ => FrameMap::default(),
+    };
     let mut contributions: FrameMap<Rc<str>, Vec<Contribution>> = FrameMap::default();
     let mut number_contributions: FrameMap<(Rc<str>, String), Vec<NumberContribution>> =
         FrameMap::default();
@@ -442,7 +487,8 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
             continue;
         }
         if !rigs.contains_key(t.animator.as_str()) {
-            let rig = cached_rig(ctx, &mut cache, &t.animator)?;
+            let hold = refs_hold.contains_key(t.animator.as_str());
+            let rig = cached_rig(ctx, &mut cache, &t.animator, hold, now)?;
             used_rigs.extend(rig.clone());
             let scale = rig.as_ref().map_or(1., |rig| movement::model_scale_or_one(ctx, &rig.model));
             rigs.insert(t.animator.clone(), (rig, scale));
