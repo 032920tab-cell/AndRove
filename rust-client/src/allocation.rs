@@ -181,8 +181,13 @@ impl RobloxSession {
     }
     /// A second session for the same account with its own connection pool
     /// (one for asset delivery while this one keeps joining, after a teleport).
+    /// It keeps the place asset delivery is asked from: a fork used to drop
+    /// it, so Save game's lookups went out without the game and the game's
+    /// private animations, sounds and meshes came back 403.
     pub fn fork(&self) -> Result<Self, SessionError> {
-        Self::new(self.cookie.expose())
+        let mut fork = Self::new(self.cookie.expose())?;
+        fork.asset_place_id = self.asset_place_id;
+        Ok(fork)
     }
     fn with_transport(
         cookie: &str,
@@ -1260,6 +1265,20 @@ mod tests {
             self.0.send(h, m, p, heads, b)
         }
     }
+    #[test]
+    fn asset_place_is_sent_to_asset_delivery_only_and_survives_a_fork() {
+        let (session, mock) = mock_session(vec![wire(200, None, false, "{}"), wire(200, None, false, "{}")]);
+        let mut session = session.with_asset_place(1818);
+        session.request("assetdelivery.roblox.com", "/v1/assets/batch", "POST", Some(&json!([])), true).unwrap();
+        session.request("games.roblox.com", "/v1/games/multiget-place-details?placeIds=1818", "GET", None, false).unwrap();
+        let requests = mock.requests.lock().unwrap();
+        let place = |i: usize| requests[i].3.iter().find(|(k, _)| k == "Roblox-Place-Id").map(|(_, v)| v.clone());
+        assert_eq!(place(0).as_deref(), Some("1818"));
+        assert_eq!(place(1), None);
+        assert_eq!(session.fork().unwrap().asset_place_id, Some(1818));
+        assert_eq!(session.with_asset_place(0).fork().unwrap().asset_place_id, None);
+    }
+
     #[test]
     fn fresh_allocation_preserves_object_join_ticket_for_rust_login() {
         let ticket = format!(
