@@ -239,11 +239,32 @@ impl Columns {
         })
     }
 }
+/// `value` as the float32 that holds it exactly, if one does. Not `value as
+/// f32` alone: the VM thread runs with flush-to-zero on (as Roblox's Luau
+/// does), so that turns a float32 subnormal into 0. Authored poses carry such
+/// values (position noise like -4.2e-40), and one sent a whole channel to
+/// 128-byte keys. Widening a subnormal back is exact (denormal inputs are not
+/// flushed).
+fn narrow(value: f64) -> Option<f32> {
+    let single = value as f32;
+    if f64::from(single) == value {
+        return Some(single);
+    }
+    // Float32 subnormals are the multiples of 2^-149 below 2^-126; scaling by
+    // a power of two is exact in float64.
+    let scaled = value.abs() * 2f64.powi(149);
+    (value.abs() < f64::from(f32::MIN_POSITIVE) && scaled.fract() == 0. && scaled >= 1.)
+        .then(|| f32::from_bits(u32::from(value.is_sign_negative()) << 31 | scaled as u32))
+}
 fn f32_exact(value: f64) -> bool {
-    f64::from(value as f32) == value
+    narrow(value).is_some()
+}
+/// `value` as float32, exactly when `f32_exact(value)`.
+fn to_f32(value: f64) -> f32 {
+    narrow(value).unwrap_or(value as f32)
 }
 fn narrow_rotation(authored: &[f64; 9]) -> [f32; 6] {
-    [0, 1, 3, 4, 6, 7].map(|i| authored[i] as f32)
+    [0, 1, 3, 4, 6, 7].map(|i| to_f32(authored[i]))
 }
 /// A column, unless every value is `default` (compared by bits); a single
 /// value when every value is the same (see `at`).
@@ -283,9 +304,9 @@ impl Keys {
             // the 200-byte-per-key source buffer for 128-byte keys.
             return Self::Wide(keys.iter().map(|(key, _)| key.clone()).collect());
         }
-        let position: Vec<[f32; 3]> = keys.iter().map(|(k, _)| k.frame.position.map(|v| v as f32)).collect();
-        let weight: Vec<[f32; 1]> = keys.iter().map(|(k, _)| [k.weight as f32]).collect();
-        let mask: Vec<[f32; 1]> = keys.iter().map(|(k, _)| [k.mask_weight as f32]).collect();
+        let position: Vec<[f32; 3]> = keys.iter().map(|(k, _)| k.frame.position.map(to_f32)).collect();
+        let weight: Vec<[f32; 1]> = keys.iter().map(|(k, _)| [to_f32(k.weight)]).collect();
+        let mask: Vec<[f32; 1]> = keys.iter().map(|(k, _)| [to_f32(k.mask_weight)]).collect();
         let easing: Vec<u8> = keys.iter().map(|(k, _)| k.style | k.direction << 4).collect();
         Self::Narrow(Columns {
             times: times.clone(),
@@ -791,6 +812,32 @@ impl Clip {
                 false
             }
         }
+    }
+    /// For memory diagnostics: (cold, bytes of channels as encoded, packed
+    /// bytes when cold, keyframes, timeline JSON bytes).
+    pub fn diagnostics(&self) -> (bool, usize, usize, usize, usize) {
+        let timeline = serde_json::to_vec(&self.timeline).map_or(0, |v| v.len());
+        match &*self.poses.borrow() {
+            Poses::Cold { len, bytes } => (true, *len, bytes.len(), self.keyframes.len(), timeline),
+            Poses::Hot(data) => (false, cold::encoded_len(data), 0, self.keyframes.len(), timeline),
+        }
+    }
+    /// For memory diagnostics: (channels, wide channels, narrow keys, wide
+    /// keys, number channels), when hot.
+    pub fn channel_diagnostics(&self) -> Option<[usize; 5]> {
+        let poses = self.poses.borrow();
+        let Poses::Hot(data) = &*poses else { return None };
+        let mut out = [data.channels.len(), 0, 0, 0, data.numbers.len()];
+        for channel in &data.channels {
+            match &channel.keys {
+                Keys::Narrow(c) => out[2] += c.frames.len(),
+                Keys::Wide(k) => {
+                    out[1] += 1;
+                    out[3] += k.len();
+                }
+            }
+        }
+        Some(out)
     }
     #[cfg(test)]
     pub fn is_cold(&self) -> bool {

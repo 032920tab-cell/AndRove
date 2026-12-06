@@ -32,6 +32,12 @@ pub(super) fn pack(data: &PoseData, times: &Rc<[f64]>) -> Option<(usize, Box<[u8
     (bytes.len() < raw.len() / 10 * 9).then(|| (raw.len(), bytes.into_boxed_slice()))
 }
 
+pub(super) fn encoded_len(data: &PoseData) -> usize {
+    let mut raw = Vec::new();
+    encode(data, &mut raw);
+    raw.len()
+}
+
 pub(super) fn decode(bytes: &[u8], len: usize, times: &Rc<[f64]>) -> Option<PoseData> {
     let raw = zstd::bulk::decompress(bytes, len).ok()?;
     (raw.len() == len).then_some(())?;

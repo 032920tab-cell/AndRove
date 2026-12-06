@@ -322,6 +322,7 @@ impl Drop for Vm {
                     "ProjectedNode": std::mem::size_of::<crate::engine_world_projection::ProjectedNode>(),
                 }
             }));
+            eprintln!("MEMORY_DIAG_ANIMATION {}", super::playback::clip_diagnostics(&self.lua));
             eprintln!("MEMORY_DIAG_VM {}", json!({"node_count":w.nodes.len(),"materialized_node_count":w.nodes.materialized_count(),"counts_nodes_data_properties_overrides_attributes_revisions_tags":counts,"map_json_and_header_string_bytes":bytes,"vm_bytes":self.lua.used_memory(),"snapshot_bytes":serde_json::to_vec(&w.snapshot.to_json()).map_or(0,|v|v.len()),"rss":rove_client_core::memory::current_process_rss_bytes().ok()}));
         }
         luau_heap_report(&self.lua, "vm_before_drop");
