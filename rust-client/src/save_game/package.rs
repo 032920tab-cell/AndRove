@@ -25,8 +25,12 @@ pub const ASSET_TIME_LIMIT: Duration = Duration::from_secs(20 * 60);
 /// CDN downloads at once. Roblox's CDN is not account-bound and answered
 /// 64 at once from one address without an error (6 Dec 2026: ~180 files/s);
 /// each file takes ~0.25 s, so the count sets the speed. 32 leaves room for
-/// the game clients sharing the address.
+/// the game clients sharing the address. `ROVE_SAVE_DOWNLOADS` (1-64) changes it.
 const DOWNLOADERS: usize = 32;
+
+fn downloaders() -> usize {
+    std::env::var("ROVE_SAVE_DOWNLOADS").ok().and_then(|v| v.trim().parse().ok()).map_or(DOWNLOADERS, |n: usize| n.clamp(1, 64))
+}
 /// Sessions locating assets at once. One `/v1/assets/batch` call locates
 /// `BATCH` assets in ~0.2 s and asset delivery allows 1200 calls a minute per
 /// address, so two stay far ahead of the downloads.
@@ -618,7 +622,7 @@ fn download_assets(dir: &Path, account: &RobloxSession, ids: &[u64], timing: &Ti
             all_located.store(true, Ordering::Relaxed);
         });
         // Fetching from the CDN (no cookie).
-        for _ in 0..DOWNLOADERS {
+        for _ in 0..downloaders() {
             let located = located.clone();
             let results = results.clone();
             let done = done.clone();
@@ -1401,6 +1405,31 @@ mod tests {
         assert_eq!(left, vec![true, false, true, true, true]);
         assert_eq!(cache.get("ffffffffffffffffffffffffffffffff"), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The asset step alone against Roblox, for timing it: ROVE_SAVE_TEST_ACCOUNT
+    /// (a file holding the cookie), ROVE_SAVE_TEST_IDS (a JSON file with an
+    /// `assets` list of `{id}`, e.g. a save's assets/manifest.json),
+    /// ROVE_SAVE_TEST_PLACE (place id), ROVE_SAVE_TEST_OUT (folder). Prints counts and timing.
+    #[test]
+    #[ignore]
+    fn asset_step_against_roblox() {
+        let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+        let cookie = fs::read_to_string(var("ROVE_SAVE_TEST_ACCOUNT")).unwrap();
+        let account = RobloxSession::new(cookie.trim()).unwrap().with_asset_place(var("ROVE_SAVE_TEST_PLACE").parse().unwrap());
+        let list: Value = serde_json::from_slice(&fs::read(var("ROVE_SAVE_TEST_IDS")).unwrap()).unwrap();
+        let ids: Vec<u64> = list["assets"].as_array().unwrap().iter().filter_map(|a| a["id"].as_u64()).collect();
+        let dir = PathBuf::from(var("ROVE_SAVE_TEST_OUT"));
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        let timing = Timing::default();
+        let started = Instant::now();
+        let results = download_assets(&dir, &account, &ids, &timing);
+        let mut errors = BTreeMap::<String, usize>::new();
+        for d in results.values() {
+            *errors.entry(d.error.clone().unwrap_or_else(|| "ok".into())).or_default() += 1;
+        }
+        println!("{} assets in {:.1} s: {errors:?}", ids.len(), started.elapsed().as_secs_f64());
+        println!("timing {}", timing.json());
     }
 
     #[test]
