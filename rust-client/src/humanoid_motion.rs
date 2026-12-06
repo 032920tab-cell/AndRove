@@ -364,9 +364,12 @@ impl Stepper {
 }
 
 /// How far above the root's bottom a surface under a footprint corner may be
-/// and still hold the root up (float slack: a grounded root's bottom sits
-/// exactly `leg` above its floor).
-const CORNER_FLOOR_SLACK: f64 = 0.01;
+/// and still hold the root up. A round body falling onto a ledge's edge rests
+/// with its bottom a little under the ledge's top (Crossroads, 6 Dec 2026:
+/// 0.06-0.16 under, the root then hung on the edge in Freefall until it slid
+/// off); a quarter stud keeps edges within ~0.56 of the body's axis, while a
+/// wall the body is pressed against, its top 0.6 above the bottom, stays out.
+const CORNER_FLOOR_SLACK: f64 = 0.25;
 
 /// Highest walkable floor hit by the rays under the root (centre first, then
 /// the footprint's corners for edges), within `reach` below the root's bottom.
@@ -881,6 +884,10 @@ mod tests {
         // A ledge edge the centre ray misses still holds the body by a corner.
         let ledge = floor_world(vec![block([0.0, 2.5, 0.0], [10.0, 5.0, 10.0])]);
         let floor = probe_floor(&ledge, [5.5, 8.0, 0.0], &dims, &params(), 2.05, &mut s);
+        assert!(floor.is_some_and(|f| (f.height - 5.0).abs() < 1e-9), "{floor:?}");
+        // A body that fell onto that edge, resting a little under its top,
+        // is held by it too.
+        let floor = probe_floor(&ledge, [5.5, 5.94, 0.0], &dims, &params(), 2.05, &mut s);
         assert!(floor.is_some_and(|f| (f.height - 5.0).abs() < 1e-9), "{floor:?}");
     }
 
