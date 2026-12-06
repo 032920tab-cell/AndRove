@@ -416,12 +416,17 @@ struct Plan {
     owned: BTreeMap<String, CFrameValue>,
     owned_numbers: BTreeMap<(String, String), f64>,
 }
+/// The frame's maps are rebuilt every frame; their order is never used (see the sorts
+/// below), so a fast hasher serves.
+type FrameMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
 fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
-    let mut rigs: HashMap<String, Option<Rc<Rig>>> = HashMap::new();
+    // Each playing Animator's rig and its model's scale (read once a frame: nothing
+    // in this plan writes).
+    let mut rigs: FrameMap<String, (Option<Rc<Rig>>, f64)> = FrameMap::default();
     let mut cache = store.animation_poses.rigs.borrow_mut();
-    let mut contributions: HashMap<Rc<str>, Vec<Contribution>> = HashMap::new();
-    let mut number_contributions: HashMap<(Rc<str>, String), Vec<NumberContribution>> =
-        HashMap::new();
+    let mut contributions: FrameMap<Rc<str>, Vec<Contribution>> = FrameMap::default();
+    let mut number_contributions: FrameMap<(Rc<str>, String), Vec<NumberContribution>> =
+        FrameMap::default();
     let mut used_rigs: Vec<Rc<Rig>> = Vec::new();
     let mut work = 0usize;
     for track in &store.tracks {
@@ -439,12 +444,13 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
         if !rigs.contains_key(t.animator.as_str()) {
             let rig = cached_rig(ctx, &mut cache, &t.animator)?;
             used_rigs.extend(rig.clone());
-            rigs.insert(t.animator.clone(), rig);
+            let scale = rig.as_ref().map_or(1., |rig| movement::model_scale_or_one(ctx, &rig.model));
+            rigs.insert(t.animator.clone(), (rig, scale));
         }
-        let Some(rig) = rigs.get(t.animator.as_str()).and_then(Option::as_ref) else {
+        let Some((Some(rig), scale)) = rigs.get(t.animator.as_str()) else {
             continue;
         };
-        let scale = movement::model_scale_or_one(ctx, &rig.model);
+        let scale = *scale;
         for channel in &poses.channels {
             work += 1;
             if work > 65_536 {
@@ -583,18 +589,23 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let prepared = plan(ctx, &ensure_store(lua));
     // Engine setters may install per-VM state. Release the app-data borrow first.
     let result = prepared.and_then(|plan| {
+        // Each face value as it stands, read once: between here and its write
+        // below only engine code runs (joint poses, derived geometry, signals that
+        // queue their handlers), and none of it writes a FaceControls value; the
+        // writes below each go to a different (FaceControls, property) pair.
+        let mut current = Vec::with_capacity(plan.numbers.len());
         for (id, key, _) in &plan.numbers {
-            let value = world::get_property(ctx, id, key)?;
-            if value.as_f64().is_none() {
+            let Some(value) = world::get_property(ctx, id, key)?.as_f64() else {
                 return Err(err("animated FaceControls property must be numeric"));
-            }
+            };
+            current.push(value);
         }
         movement::apply_animation_poses(lua, ctx, &plan.targets, &guards(ctx, &plan.guard_rigs))?;
         // Face values change nothing derived (attachments, joints, mass), so the
         // derived refresh runs once after them rather than after each one.
         let mut emitted = false;
-        let written = plan.numbers.iter().try_for_each(|(id, key, value)| -> mlua::Result<()> {
-            if world::get_property(ctx, id, key)?.as_f64() != Some(*value) {
+        let written = plan.numbers.iter().zip(&current).try_for_each(|((id, key, value), current)| -> mlua::Result<()> {
+            if *current != *value {
                 world::set_engine_property(ctx, id, key, json!(*value), None)?;
                 emitted = true;
                 world::emit_property_changed_direct(lua, ctx, id, key)?;
