@@ -166,7 +166,7 @@ pub(crate) fn apply_pose_command(
                     "Axis" | "SecondaryAxis" => attachment,
                     "Transform" => matches!(node.class_name.as_str(), "Bone" | "Motor6D" | "AnimationConstraint"),
                     "C0" | "C1" => {
-                        node.class_name != "WeldConstraint"
+                        !super::super::joint_graph::offset_joint(&node.class_name)
                             && super::super::joint_graph::rigid_class(&node.class_name)
                     }
                     "CoordinateFrame"

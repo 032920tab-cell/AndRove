@@ -32,8 +32,13 @@ struct Cause {
     all: u64,
     fields: HashMap<String, u64>,
 }
+/// Rigid joints whose Part0/Part1 the history records. AnimationConstraint joins
+/// parts through attachments and is left out, as it was before it counted as rigid.
+pub(crate) fn history_joint(class: &str) -> bool {
+    joint_graph::rigid_class(class) && class != "AnimationConstraint"
+}
 fn is_assembly_create_class(class: &str) -> bool {
-    joint_graph::rigid_class(class)
+    history_joint(class)
         || matches!(
             class,
             "BasePart" | "WorldRoot" | "Workspace" | "WorldModel" | "JointsService"
@@ -146,7 +151,7 @@ impl Causes {
                 .any(|key| {
                     matches!(key, "Parent" | "Anchored")
                         || (matches!(key, "Part0" | "Part1" | "Enabled")
-                            && w.nodes.class_name(id).is_some_and(joint_graph::rigid_class))
+                            && w.nodes.class_name(id).is_some_and(history_joint))
                 })
         };
         if !rows.iter().any(&mut relevant) {
@@ -279,7 +284,7 @@ pub(crate) fn capture(w: &World, causes: &Causes) -> Snapshot {
         .iter()
         .map(AsRef::as_ref)
         .filter(|id: &&str| {
-            w.nodes.class_name(id).is_some_and(joint_graph::rigid_class)
+            w.nodes.class_name(id).is_some_and(history_joint)
                 && (w.nodes.is_live(id) || !w.assembly_history.received_removed(id))
         })
         .take(MAX_EDGES + 1)

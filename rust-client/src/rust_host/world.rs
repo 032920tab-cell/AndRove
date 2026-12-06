@@ -2152,7 +2152,7 @@ impl World {
                         if self
                             .nodes
                             .class_name(&id)
-                            .is_some_and(super::joint_graph::rigid_class)
+                            .is_some_and(super::assembly_history::history_joint)
                         {
                             let shared = self
                                 .nodes
@@ -2677,7 +2677,7 @@ fn joint_topology_property(key: &str) -> bool {
     matches!(
         key,
         "Parent" | "Anchored" | "Enabled" | "Part0" | "Part1" | "Attachment0"
-            | "Attachment1" | "Mode" | "RelativeTo"
+            | "Attachment1" | "Mode" | "RelativeTo" | "IsKinematic"
     )
 }
 

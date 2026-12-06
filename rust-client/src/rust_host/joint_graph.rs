@@ -26,8 +26,24 @@ pub(crate) enum Scope {
 pub(crate) fn rigid_class(class: &str) -> bool {
     matches!(
         class,
-        "Weld" | "Snap" | "ManualWeld" | "Motor" | "Motor6D" | "WeldConstraint"
+        "Weld" | "Snap" | "ManualWeld" | "Motor" | "Motor6D" | "WeldConstraint" | "AnimationConstraint"
     )
+}
+/// Rigid joints the pose solver doesn't drive through C0/C1: their offset is
+/// whatever the parts' poses already say (a WeldConstraint's, a kinematic
+/// AnimationConstraint's).
+pub(crate) fn offset_joint(class: &str) -> bool {
+    matches!(class, "WeldConstraint" | "AnimationConstraint")
+}
+/// Whether a joint of a rigid class joins its parts into one assembly. An
+/// AnimationConstraint (the avatar joint upgrade's R15 joints: NDS characters)
+/// does only while IsKinematic is true, as on Roblox (checked on a server:
+/// kinematic, its parts share AssemblyRootPart and a CFrame write on one moves
+/// the other; not kinematic or disabled, they are separate assemblies).
+fn rigid_joint(ctx: &world::World, id: &str, class: &str) -> bool {
+    rigid_class(class)
+        && (class != "AnimationConstraint"
+            || property_in_world(ctx, id, "IsKinematic").ok().and_then(|v| v.as_bool()) == Some(true))
 }
 pub(crate) fn joint_class(class: &str) -> bool {
     matches!(class, "WeldConstraint" | "NoCollisionConstraint")
@@ -483,7 +499,7 @@ fn evaluate(
     let parts = part_endpoints(&class);
     let mut edge = Edge {
         id: id.to_owned(),
-        rigid: rigid_class(&class),
+        rigid: rigid_joint(ctx, id, &class),
         class: class.clone(),
         a: None,
         b: None,
@@ -1109,7 +1125,7 @@ impl Graph {
             let parts = part_endpoints(&class);
             let mut edge = Edge {
                 id: id.clone(),
-                rigid: rigid_class(&class),
+                rigid: rigid_joint(ctx, &id, &class),
                 class: class.clone(),
                 a: None,
                 b: None,
