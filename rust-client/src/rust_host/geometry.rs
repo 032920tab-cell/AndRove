@@ -1390,6 +1390,8 @@ struct CachedPart {
     /// None when the rotation is exactly the identity, bit for bit.
     rot: Option<Box<[f64; 9]>>,
     shape: i64,
+    /// The shape `ShapeMode::Strict` reads (0..=4), or -1 when it reads none.
+    strict_shape: i8,
     class: u8,
     flags: u8,
 }
@@ -1447,11 +1449,12 @@ impl CachedPart {
                 self.flags = 0;
                 self.rot = None;
             }
-            RayPrep::Pose { pos, rot, is_identity, size, ext, shape, default_group } => {
+            RayPrep::Pose { pos, rot, is_identity, size, ext, shape, strict_shape, default_group } => {
                 self.pos = pos;
                 self.ext = ext;
                 self.size = size;
                 self.shape = shape.unwrap_or(0);
+                self.strict_shape = strict_shape.and_then(|n| i8::try_from(n).ok()).unwrap_or(-1);
                 self.flags = PREP_POSE
                     | if is_identity { PREP_IDENTITY } else { 0 }
                     | if shape.is_some() { PREP_HAS_SHAPE } else { 0 }
@@ -1480,6 +1483,7 @@ enum RayPrep {
         size: [f64; 3],
         ext: [f64; 3],
         shape: Option<i64>,
+        strict_shape: Option<i64>,
         default_group: bool,
     },
 }
@@ -1523,6 +1527,7 @@ impl RayCache {
                 size,
                 ext,
                 shape: read_part_shape_fast(world, id, part_class, ShapeMode::Lenient),
+                strict_shape: read_part_shape_fast(world, id, part_class, ShapeMode::Strict),
                 default_group: part_has_default_group_fast(world, id),
             },
         ))
@@ -1549,6 +1554,7 @@ impl RayCache {
                     size: [0.; 3],
                     rot: None,
                     shape: 0,
+                    strict_shape: -1,
                     class: 0,
                     flags: 0,
                 };
@@ -1602,6 +1608,64 @@ impl RayCache {
         }
         cache.ready = true;
         cache.epoch = epoch;
+    }
+
+    /// The same answer `fast_cull_part(world, id, class_name, part_class, query_aabb,
+    /// ShapeMode::Strict, false, false, true, check_default_group)` gives (the
+    /// GetPartsInPart, ArePartsTouchingOthers and shapecast form), from the rows a
+    /// `refresh` from `world` just brought up to date.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn strict_cull(
+        &self,
+        world: &world::World,
+        id: &str,
+        class_name: &str,
+        part_class: PartClass,
+        query_aabb: WorldAabb,
+        check_default_group: bool,
+    ) -> FastCull {
+        let Some(part) = self.find(id).map(|row| &self.parts[row]) else {
+            return fast_cull_part(
+                world,
+                id,
+                class_name,
+                part_class,
+                query_aabb,
+                ShapeMode::Strict,
+                false,
+                false,
+                true,
+                check_default_group,
+            );
+        };
+        match part_class {
+            PartClass::NotPart => return FastCull::Culled,
+            PartClass::Terrain | PartClass::TriangleMesh => return FastCull::Fallback,
+            _ => {}
+        }
+        if check_default_group && part.flags & PREP_DEFAULT_GROUP == 0 {
+            return FastCull::Fallback;
+        }
+        if part.flags & PREP_POSE == 0 || part.pos.iter().any(|v| v.abs() > f32::MAX as f64) {
+            return FastCull::Fallback;
+        }
+        if !query_aabb.overlaps_center_extents(part.pos, part.ext) {
+            if part_class == PartClass::Part && part.strict_shape < 0 {
+                return FastCull::Fallback;
+            }
+            return FastCull::Culled;
+        }
+        if part.strict_shape < 0 {
+            return FastCull::Fallback;
+        }
+        FastCull::Candidate(PartPose {
+            pos: part.pos,
+            rot: part.rotation(),
+            is_identity: part.flags & PREP_IDENTITY != 0,
+            size: part.size,
+            ext: part.ext,
+            shape: i64::from(part.strict_shape),
+        })
     }
 
     /// The same answer `fast_cull_part` gives for a ray query, from cache.

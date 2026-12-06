@@ -1934,3 +1934,78 @@ fn received_material_service_without_override_fields_uses_roblox_defaults() {
         assert_eq!(physical["$physical_properties"][0].as_f64().unwrap() as f32, 0.7);
     }
 }
+
+#[test]
+fn cached_strict_cull_gives_fast_cull_parts_answer_before_and_after_changes() {
+    use super::{fast_cull_part, part_class_info, FastCull, RayCache, ShapeMode, WorldAabb};
+    let cf = |x: f64, y: f64, z: f64, r: [f64; 9]| json!({"$cframe":{"position":[x,y,z],"rotation":r}});
+    let id = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+    let tilted = [0.6, -0.8, 0., 0.8, 0.6, 0., 0., 0., 1.];
+    let size = |x: f64, y: f64, z: f64| json!({"$vector3":[x,y,z]});
+    let part = |name: &str, class: &str, props: serde_json::Value| {
+        json!({"id":name,"class_name":class,"name":name,"parent":"ws","properties":props})
+    };
+    let snapshot = json!({"version":1,"sequence":0,"nodes":[
+        {"id":"ws","class_name":"Workspace","name":"Workspace","properties":{}},
+        part("block", "Part", json!({"CFrame":cf(0.,0.,0.,id),"Size":size(4.,4.,4.)})),
+        part("ball", "Part", json!({"CFrame":cf(10.,0.,0.,tilted),"Size":size(2.,2.,2.),"Shape":{"$enum":{"type":"PartType","value":0}}})),
+        part("bad_shape", "Part", json!({"CFrame":cf(20.,0.,0.,id),"Size":size(2.,2.,2.),"Shape":{"$enum":{"type":"PartType","value":9}}})),
+        part("wedge", "WedgePart", json!({"CFrame":cf(0.,10.,0.,tilted),"Size":size(2.,3.,4.)})),
+        part("mesh", "MeshPart", json!({"CFrame":cf(0.,0.,10.,id),"Size":size(2.,2.,2.)})),
+        part("no_size", "Part", json!({"CFrame":cf(0.,-10.,0.,id)})),
+        part("far", "Part", json!({"CFrame":cf(1e39,0.,0.,id),"Size":size(2.,2.,2.)})),
+        part("ghost", "Part", json!({"CFrame":cf(-10.,0.,0.,id),"Size":size(2.,2.,2.),"CollisionGroup":"Ghost"})),
+        {"id":"folder","class_name":"Folder","name":"Folder","parent":"ws","properties":{}},
+    ]});
+    let world = World::from_snapshot(&snapshot, None).unwrap();
+    let mut world = world;
+    let boxes = [
+        WorldAabb { low: [-1., -1., -1.], high: [1., 1., 1.] },
+        WorldAabb { low: [-30., -30., -30.], high: [30., 30., 30.] },
+        WorldAabb { low: [9., -1., -1.], high: [11., 1., 1.] },
+        WorldAabb { low: [100., 100., 100.], high: [101., 101., 101.] },
+    ];
+    let show = |c: FastCull| match c {
+        FastCull::Culled => "culled".to_string(),
+        FastCull::Fallback => "fallback".to_string(),
+        FastCull::Candidate(p) => format!("{:?} {:?} {:?} {:?} {} {}", p.pos, p.rot, p.size, p.ext, p.is_identity, p.shape),
+    };
+    let compare = |world: &World| {
+        RayCache::refresh(world);
+        let cache = world.ray_cache.borrow();
+        let ids: Vec<String> = world.nodes.ids().map(str::to_owned).collect();
+        let mut candidates = 0;
+        for id in &ids {
+            if !world.nodes.is_live(id) {
+                continue;
+            }
+            let class_name = world.nodes.class_name(id).unwrap();
+            let part_class = part_class_info(class_name);
+            for query in boxes {
+                for group in [false, true] {
+                    let expected = show(fast_cull_part(
+                        world, id, class_name, part_class, query, ShapeMode::Strict, false, false, true, group,
+                    ));
+                    let cached = show(cache.strict_cull(world, id, class_name, part_class, query, group));
+                    assert_eq!(cached, expected, "{id} {:?}-{:?} group={group}", query.low, query.high);
+                    candidates += usize::from(expected.len() > 8);
+                }
+            }
+        }
+        assert!(candidates > 0);
+    };
+    compare(&world);
+    world
+        .apply_delta(
+            &json!({"version":1,"delta":true,"sequence":5,"actions":[
+                {"kind":"set","sequence":1,"id":"block","fields":{"CFrame":cf(9.5,0.,0.,tilted),"Size":size(1.,1.,1.)}},
+                {"kind":"set","sequence":2,"id":"bad_shape","fields":{"Shape":{"$enum":{"type":"PartType","value":2}}}},
+                {"kind":"set","sequence":3,"id":"ghost","fields":{"CollisionGroup":"Default"}},
+                {"kind":"create","sequence":4,"id":"late","node":part("late", "Part", json!({"CFrame":cf(0.,0.,0.,id),"Size":size(1.,1.,1.)}))},
+                {"kind":"remove","sequence":5,"id":"ball"}
+            ]}),
+            None,
+        )
+        .unwrap();
+    compare(&world);
+}

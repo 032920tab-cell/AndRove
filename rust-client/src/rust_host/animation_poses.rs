@@ -3,7 +3,7 @@ use super::*;
 use crate::rust_host::{
     cframe::{self, CFrameValue},
     movement,
-    world::HeaderMark,
+    world::{HeaderMark, SyncCursor},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,6 +14,8 @@ pub(super) struct State {
     last_error: Option<String>,
     /// Each playing Animator's rig from earlier frames (see `CachedRig`).
     rigs: RefCell<HashMap<String, CachedRig>>,
+    /// The node map's sync log position when the last plan began.
+    refs_cursor: std::cell::Cell<Option<SyncCursor>>,
 }
 struct Rig {
     /// Part0's name, then Part1's name, to the joints between them.
@@ -35,6 +37,8 @@ struct CachedRig {
     mark: HeaderMark,
     watch: RigWatch,
     refs: Vec<(String, &'static str, Option<Json>)>,
+    /// The plan start (sync log position) at which `refs` were last read or confirmed.
+    refs_checked: Option<SyncCursor>,
     rig: Option<Rc<Rig>>,
 }
 /// What a rig was built from: the Animator's ancestors it walked (their own headers
@@ -77,10 +81,14 @@ fn stored_ref_is(ctx: &WorldRef, id: &str, key: &str, expected: &Option<Json>) -
 /// rebuilt, for this process (diagnostics: the session's end report).
 pub(crate) static RIG_CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static RIG_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `refs_hold`: the node map's log shows none of the entry's joint references changed
+/// since they were confirmed. `now`: where the log stood when this plan began.
 fn cached_rig(
     ctx: &WorldRef,
     cache: &mut HashMap<String, CachedRig>,
     animator: &str,
+    refs_hold: bool,
+    now: SyncCursor,
 ) -> mlua::Result<Option<Rc<Rig>>> {
     let world_key = Rc::as_ptr(ctx) as usize;
     let workspace = ctx.borrow().services.get("Workspace").cloned();
@@ -93,12 +101,14 @@ fn cached_rig(
                 .nodes
                 .header_changes_since(entry.mark, |id| entry.watch.concerns(ctx, id))
                 == Some(false)
-            && entry
-                .refs
-                .iter()
-                .all(|(id, key, value)| stored_ref_is(ctx, id, key, value))
+            && (refs_hold
+                || entry
+                    .refs
+                    .iter()
+                    .all(|(id, key, value)| stored_ref_is(ctx, id, key, value)))
         {
             entry.mark = mark;
+            entry.refs_checked = Some(now);
             RIG_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(entry.rig.clone());
         }
@@ -111,7 +121,7 @@ fn cached_rig(
     if ctx.borrow().nodes.header_changes_since(mark, |_| true) == Some(false) {
         cache.insert(
             animator.to_owned(),
-            CachedRig { world: world_key, workspace, mark, watch, refs, rig: rig.clone() },
+            CachedRig { world: world_key, workspace, mark, watch, refs, refs_checked: Some(now), rig: rig.clone() },
         );
     } else {
         cache.remove(animator);
@@ -416,12 +426,52 @@ struct Plan {
     owned: BTreeMap<String, CFrameValue>,
     owned_numbers: BTreeMap<(String, String), f64>,
 }
+/// The frame's maps are rebuilt every frame; their order is never used (see the sorts
+/// below), so a fast hasher serves.
+type FrameMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
 fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
-    let mut rigs: HashMap<String, Option<Rc<Rig>>> = HashMap::new();
+    // Each playing Animator's rig and its model's scale (read once a frame: nothing
+    // in this plan writes).
+    let mut rigs: FrameMap<String, (Option<Rc<Rig>>, f64)> = FrameMap::default();
     let mut cache = store.animation_poses.rigs.borrow_mut();
-    let mut contributions: HashMap<Rc<str>, Vec<Contribution>> = HashMap::new();
-    let mut number_contributions: HashMap<(Rc<str>, String), Vec<NumberContribution>> =
-        HashMap::new();
+    // Cached rigs whose joint references (Part0/Part1, Attachment0/1) were confirmed at
+    // the last plan and whose joints the node map's change log has not named since: their
+    // references still hold without reading each one again (every joint of every rig
+    // decoded its references on every frame).
+    let now = ctx.borrow().nodes.sync_cursor();
+    let refs_hold: FrameMap<String, ()> = match store.animation_poses.refs_cursor.replace(Some(now)) {
+        Some(prev) if !cache.is_empty() => {
+            let mut watched: FrameMap<&str, Vec<&str>> = FrameMap::default();
+            for (animator, entry) in cache.iter() {
+                if entry.refs_checked == Some(prev) {
+                    for (id, _, _) in &entry.refs {
+                        watched.entry(id.as_str()).or_default().push(animator.as_str());
+                    }
+                }
+            }
+            let mut touched: FrameMap<&str, ()> = FrameMap::default();
+            let known = ctx.borrow().nodes.changes_since(prev, |id| {
+                if let Some(animators) = watched.get(id) {
+                    touched.extend(animators.iter().map(|a| (*a, ())));
+                }
+            });
+            if known {
+                cache
+                    .iter()
+                    .filter(|(animator, entry)| {
+                        entry.refs_checked == Some(prev) && !touched.contains_key(animator.as_str())
+                    })
+                    .map(|(animator, _)| (animator.clone(), ()))
+                    .collect()
+            } else {
+                FrameMap::default()
+            }
+        }
+        _ => FrameMap::default(),
+    };
+    let mut contributions: FrameMap<Rc<str>, Vec<Contribution>> = FrameMap::default();
+    let mut number_contributions: FrameMap<(Rc<str>, String), Vec<NumberContribution>> =
+        FrameMap::default();
     let mut used_rigs: Vec<Rc<Rig>> = Vec::new();
     let mut work = 0usize;
     for track in &store.tracks {
@@ -437,14 +487,16 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
             continue;
         }
         if !rigs.contains_key(t.animator.as_str()) {
-            let rig = cached_rig(ctx, &mut cache, &t.animator)?;
+            let hold = refs_hold.contains_key(t.animator.as_str());
+            let rig = cached_rig(ctx, &mut cache, &t.animator, hold, now)?;
             used_rigs.extend(rig.clone());
-            rigs.insert(t.animator.clone(), rig);
+            let scale = rig.as_ref().map_or(1., |rig| movement::model_scale_or_one(ctx, &rig.model));
+            rigs.insert(t.animator.clone(), (rig, scale));
         }
-        let Some(rig) = rigs.get(t.animator.as_str()).and_then(Option::as_ref) else {
+        let Some((Some(rig), scale)) = rigs.get(t.animator.as_str()) else {
             continue;
         };
-        let scale = movement::model_scale_or_one(ctx, &rig.model);
+        let scale = *scale;
         for channel in &poses.channels {
             work += 1;
             if work > 65_536 {
@@ -583,18 +635,23 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let prepared = plan(ctx, &ensure_store(lua));
     // Engine setters may install per-VM state. Release the app-data borrow first.
     let result = prepared.and_then(|plan| {
+        // Each face value as it stands, read once: between here and its write
+        // below only engine code runs (joint poses, derived geometry, signals that
+        // queue their handlers), and none of it writes a FaceControls value; the
+        // writes below each go to a different (FaceControls, property) pair.
+        let mut current = Vec::with_capacity(plan.numbers.len());
         for (id, key, _) in &plan.numbers {
-            let value = world::get_property(ctx, id, key)?;
-            if value.as_f64().is_none() {
+            let Some(value) = world::get_property(ctx, id, key)?.as_f64() else {
                 return Err(err("animated FaceControls property must be numeric"));
-            }
+            };
+            current.push(value);
         }
         movement::apply_animation_poses(lua, ctx, &plan.targets, &guards(ctx, &plan.guard_rigs))?;
         // Face values change nothing derived (attachments, joints, mass), so the
         // derived refresh runs once after them rather than after each one.
         let mut emitted = false;
-        let written = plan.numbers.iter().try_for_each(|(id, key, value)| -> mlua::Result<()> {
-            if world::get_property(ctx, id, key)?.as_f64() != Some(*value) {
+        let written = plan.numbers.iter().zip(&current).try_for_each(|((id, key, value), current)| -> mlua::Result<()> {
+            if *current != *value {
                 world::set_engine_property(ctx, id, key, json!(*value), None)?;
                 emitted = true;
                 world::emit_property_changed_direct(lua, ctx, id, key)?;

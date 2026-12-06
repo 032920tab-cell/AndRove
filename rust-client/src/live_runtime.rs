@@ -2786,6 +2786,8 @@ fn vm_loop(
     {
         let (hits, builds) = crate::rust_host::playback::animation_rig_cache_stats();
         report["animation_rig_cache"] = json!({"hits":hits,"builds":builds});
+        let (runs, scans) = crate::rust_host::frame_phases::local_physics::simulation_counts();
+        report["local_simulation"] = json!({"frames":runs,"world_scans":scans});
     }
     if let Ok(queue) = physics_feedback.lock() {
         report["physics_feedback_submitted"] = json!(queue.submitted);

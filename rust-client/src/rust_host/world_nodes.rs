@@ -1005,6 +1005,11 @@ impl NodeMap {
             set.insert(id.into());
         }
     }
+    /// Changes whenever a tracked class gains or loses an entry (or tracking restarts):
+    /// while it holds, `class_ids_unordered` of a tracked class is unchanged.
+    pub fn tracked_version(&self) -> u64 {
+        self.tracked_version.get()
+    }
     /// How many entries are of any of `classes` (the size of `class_ids_unordered`).
     pub fn class_count(&self, classes: &[&str]) -> usize {
         let (at, len, version, count) = self.class_count_memo.get();
@@ -1290,6 +1295,20 @@ impl NodeMap {
     pub fn live_ids_with_tag<'a>(&'a self, tag: &'a str) -> impl Iterator<Item = &'a str> + 'a {
         let find = |id: &str| self.records.find(self.hashes.hash_one(id), |entry| entry.id() == id);
         let mut slot = self.tag_index.borrow_mut();
+        let index = self.refreshed_tag_index(&mut slot);
+        let ids = index
+            .tagged
+            .iter()
+            .filter_map(|id| find(id))
+            .filter(|entry| !entry.destroyed() && entry.has_tag(tag))
+            .map(|entry| entry.id())
+            .collect::<Vec<_>>();
+        ids.into_iter()
+    }
+    /// The tag index, built by one pass over every record if missing, with the
+    /// records mutated since its last use checked again.
+    fn refreshed_tag_index<'s>(&self, slot: &'s mut Option<TagIndex>) -> &'s mut TagIndex {
+        let find = |id: &str| self.records.find(self.hashes.hash_one(id), |entry| entry.id() == id);
         let index = slot.get_or_insert_with(|| TagIndex {
             tagged: self
                 .records
@@ -1306,14 +1325,7 @@ impl NodeMap {
                 index.tagged.remove(&id);
             }
         }
-        let ids = index
-            .tagged
-            .iter()
-            .filter_map(|id| find(id))
-            .filter(|entry| !entry.destroyed() && entry.has_tag(tag))
-            .map(|entry| entry.id())
-            .collect::<Vec<_>>();
-        ids.into_iter()
+        index
     }
     pub fn shared_id(&self, id: &str) -> Option<std::sync::Arc<str>> {
         self.records
@@ -1613,9 +1625,16 @@ impl NodeMap {
     /// Live instances with collection tags in their local data (full or
     /// overlay), as `materialized_values` would list them, without expanding
     /// overlays into full wrappers.
+    /// Every live record with known, nonempty tags (in no particular order), read
+    /// through the tag index instead of every record.
     pub fn live_local_tags(&self) -> Vec<(String, Vec<String>)> {
-        self.records
+        let mut slot = self.tag_index.borrow_mut();
+        let index = self.refreshed_tag_index(&mut slot);
+        let find = |id: &str| self.records.find(self.hashes.hash_one(id), |entry| entry.id() == id);
+        index
+            .tagged
             .iter()
+            .filter_map(|id| find(id))
             .filter_map(|entry| {
                 let tags = if let Some(node) = entry.full_node() {
                     &node.collection_tags
@@ -2010,6 +2029,56 @@ mod tests {
             projected: None,
             data: None,
         }
+    }
+
+    #[test]
+    fn live_local_tags_from_the_index_match_a_full_scan_through_changes() {
+        let scan = |map: &NodeMap| {
+            let mut all: Vec<(String, Vec<String>)> = map
+                .records
+                .iter()
+                .filter_map(|entry| {
+                    let tags = if let Some(node) = entry.full_node() {
+                        &node.collection_tags
+                    } else {
+                        &entry.overlay_data()?.collection_tags
+                    };
+                    (!entry.destroyed() && entry.collection_tags_known() && !tags.is_empty())
+                        .then(|| (entry.id().to_owned(), tags.clone()))
+                })
+                .collect();
+            all.sort();
+            all
+        };
+        let indexed = |map: &NodeMap| {
+            let mut all = map.live_local_tags();
+            all.sort();
+            all
+        };
+        let mut map = NodeMap::default();
+        for i in 0..20 {
+            let mut n = node(&format!("n{i}"), "root");
+            if i % 3 == 0 {
+                n.collection_tags.push(format!("t{}", i % 2));
+            }
+            map.insert(format!("n{i}"), n);
+        }
+        assert_eq!(indexed(&map), scan(&map));
+        assert!(!scan(&map).is_empty());
+        map.get_mut("n1").unwrap().collection_tags.push("late".into());
+        map.get_mut("n0").unwrap().collection_tags.clear();
+        map.get_mut("n3").unwrap().destroyed = true;
+        map.remove("n6");
+        let mut fresh = node("fresh", "root");
+        fresh.collection_tags.push("t9".into());
+        map.insert("fresh".into(), fresh);
+        let mut unknown = node("unknown", "root");
+        unknown.collection_tags.push("t9".into());
+        unknown.collection_tags_known = false;
+        map.insert("unknown".into(), unknown);
+        assert_eq!(indexed(&map), scan(&map));
+        assert!(indexed(&map).iter().any(|(id, _)| id == "n1"));
+        assert!(!indexed(&map).iter().any(|(id, _)| id == "n0" || id == "n3" || id == "n6"));
     }
 
     #[test]

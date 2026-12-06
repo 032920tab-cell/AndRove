@@ -500,3 +500,97 @@ fn forks_share_root_script_records_instead_of_copying_them() {
         assert!(fork.nodes.same_entry(id, &root.borrow().nodes), "full refresh copied {id}");
     }
 }
+
+/// Received-data apply under part churn, with and without many Actors in the world
+/// (the sUNC place: ~1,461 Actors, parts added and removed constantly). Run with
+/// `--ignored --nocapture bench_churn_apply`; ROVE_BENCH_ACTORS / ROVE_BENCH_STEPS override.
+#[test]
+#[ignore]
+fn bench_churn_apply() {
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let steps = env("ROVE_BENCH_STEPS", 400);
+    let actor_counts: Vec<usize> = match std::env::var("ROVE_BENCH_ACTORS") {
+        Ok(v) => v.split(',').filter_map(|s| s.parse().ok()).collect(),
+        Err(_) => vec![0, 1461],
+    };
+    for actors in actor_counts {
+        let mut nodes = vec![
+            json!({"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{}}),
+            json!({"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}}),
+            json!({"id":"run","class_name":"RunService","name":"RunService","parent":"game","properties":{}}),
+            json!({"id":"rs","class_name":"ReplicatedStorage","name":"ReplicatedStorage","parent":"game","properties":{}}),
+        ];
+        for a in 0..actors {
+            nodes.push(json!({"id":format!("a{a}"),"class_name":"Actor","name":format!("Actor{a}"),"parent":"ws","properties":{}}));
+            nodes.push(json!({"id":format!("a{a}p"),"class_name":"Part","name":"Handle","parent":format!("a{a}"),
+                "properties":{"Anchored":true,"CFrame":{"$cframe":{"position":[a as f64,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}},"Size":{"$vector3":[1,1,1]}}}));
+        }
+        for i in 0..5000 {
+            nodes.push(json!({"id":format!("s{i}"),"class_name":"Part","name":"Static","parent":"ws",
+                "properties":{"Anchored":true,"CFrame":{"$cframe":{"position":[0,i as f64,0],"rotation":[1,0,0,0,1,0,0,0,1]}},"Size":{"$vector3":[2,1,2]}}}));
+        }
+        let world = Rc::new(RefCell::new(
+            World::from_snapshot(
+                &json!({"version":1,"sequence":1,"services":{"Workspace":"ws","RunService":"run","ReplicatedStorage":"rs"},"nodes":nodes}),
+                None,
+            )
+            .unwrap(),
+        ));
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(crate::rust_host::scheduler::Scheduler::new()));
+        crate::rust_host::scheduler::install(&lua, &scheduler).unwrap();
+        crate::rust_host::install_bindings(&lua, &world).unwrap();
+        // A game script watching the Workspace, as most do.
+        lua.load("n=0;workspace.DescendantAdded:Connect(function() n+=1 end);workspace.ChildRemoved:Connect(function() n+=1 end)")
+            .exec()
+            .unwrap();
+        // Scripts holding connections on many instances (one per Actor's part and per
+        // static part here): ROVE_BENCH_CONNECT=0 leaves them out.
+        if env("ROVE_BENCH_CONNECT", 1) == 1 {
+            lua.load("for _,d in workspace:GetDescendants() do if d:IsA('BasePart') then d.AncestryChanged:Connect(function() n+=1 end);d.Touched:Connect(function() end) end end")
+                .exec()
+                .unwrap();
+        }
+        let mut sequence = 1u64;
+        let mut total = std::time::Duration::ZERO;
+        let mut worst = std::time::Duration::ZERO;
+        for step in 0..steps {
+            let mut actions = Vec::new();
+            for k in 0..8 {
+                sequence += 1;
+                actions.push(json!({"kind":"create","sequence":sequence,"id":format!("c{step}_{k}"),"node":{"id":format!("c{step}_{k}"),
+                    "class_name":"Part","name":"Debris","parent":"ws","properties":{"Anchored":false,
+                    "CFrame":{"$cframe":{"position":[k as f64,50,0],"rotation":[1,0,0,0,1,0,0,0,1]}},"Size":{"$vector3":[1,1,1]}}}}));
+            }
+            if step >= 4 {
+                for k in 0..8 {
+                    sequence += 1;
+                    actions.push(json!({"kind":"remove","sequence":sequence,"id":format!("c{}_{k}", step - 4)}));
+                }
+            }
+            for k in 0..30 {
+                sequence += 1;
+                let live = step - k % (step.min(3) + 1);
+                actions.push(json!({"kind":"set","sequence":sequence,"id":format!("c{live}_{}", k % 8),"property":"CFrame",
+                    "value":{"$cframe":{"position":[k as f64,(step % 50) as f64,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}));
+            }
+            let delta = json!({"version":1,"delta":true,"sequence":sequence,"actions":actions});
+            let started = std::time::Instant::now();
+            apply_delta_with_lua(&lua, &world, &delta, None).unwrap_or_else(|e| panic!("step {step}: {e}"));
+            let took = started.elapsed();
+            total += took;
+            worst = worst.max(took);
+            if (step + 1) % 500 == 0 {
+                let w = world.borrow();
+                eprintln!("  step {}: {:.3} ms this receipt, {} records, order {}", step + 1, took.as_secs_f64() * 1000.0,
+                    w.nodes.len(), w.order_len());
+            }
+            crate::rust_host::scheduler::step(&lua, &scheduler, std::time::Instant::now(), std::time::Duration::from_millis(50));
+        }
+        eprintln!(
+            "churn apply: {actors} actors: {:.3} ms per receipt (worst {:.1} ms) over {steps}",
+            total.as_secs_f64() * 1000.0 / steps as f64,
+            worst.as_secs_f64() * 1000.0
+        );
+    }
+}

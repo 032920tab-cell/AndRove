@@ -3520,6 +3520,12 @@ fn small_may_contain(map: &PackedValue, key: &str) -> bool {
     }
 }
 
+/// Whether an uncompressed overflow map certainly lacks `key`, read without
+/// parsing it (a compressed map is left to its decoded-path cache).
+fn small_lacks(map: &PackedValue, key: &str) -> bool {
+    matches!(map.storage, ValueStorage::Raw(_)) && !small_may_contain(map, key)
+}
+
 fn packed_value(value: &PackedValue) -> Value {
     if let ValueStorage::Compressed(bytes) = &value.storage {
         let decoded = DECODED_PATH_CACHE.with(|cache| {
@@ -4117,7 +4123,7 @@ impl PackedProperties {
         }
         ov.small
             .as_ref()
-            .is_some_and(|(pv, _)| select_packed_path(pv, &[key]).is_some())
+            .is_some_and(|(pv, _)| !small_lacks(pv, key) && select_packed_path(pv, &[key]).is_some())
     }
 
     pub fn get(&self, key: &str) -> Option<Value> {
@@ -4450,6 +4456,10 @@ impl PackedProperties {
             };
         }
         let (small_pv, _) = ov.small.as_ref()?;
+        // A key the map's text cannot hold is answered without parsing the map.
+        if small_lacks(small_pv, key) {
+            return None;
+        }
         if rest.is_empty() {
             select_packed_path(small_pv, &[key])
         } else {

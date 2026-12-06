@@ -65,6 +65,71 @@ fn descendant(ctx: &WorldRef, id: &str, service: &str) -> mlua::Result<bool> {
     }
     Err(error("material variant ancestry exceeds the query limit"))
 }
+/// The MaterialVariant entries of a world's receipt order, kept between queries
+/// (every part with a MaterialVariant name asks while its mass is computed, and
+/// walking the whole order each time cost up to a tenth of a busy client's frame).
+struct VariantOrder {
+    uid: u64,
+    order_epoch: u64,
+    scanned: usize,
+    /// Every MaterialVariant-class id when `ids` was built, sorted.
+    class_ids: Vec<String>,
+    /// The node map's `tracked_version` when `class_ids` was last confirmed.
+    tracked_version: u64,
+    /// `header_order()[..scanned]` filtered to MaterialVariant ids, in order.
+    ids: Vec<std::sync::Arc<str>>,
+}
+thread_local! {
+    static VARIANT_ORDER: std::cell::RefCell<Option<VariantOrder>> = const { std::cell::RefCell::new(None) };
+}
+/// `visit` gets `w.header_order()` filtered to the ids whose class is
+/// MaterialVariant (liveness is left to the caller). The order only grows
+/// within one `order_epoch`, so with an unchanged MaterialVariant class set the
+/// earlier filtered prefix still holds and only the appended part is read.
+fn variants_in_order<R>(w: &world::World, visit: impl FnOnce(&[std::sync::Arc<str>]) -> R) -> R {
+    VARIANT_ORDER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let len = w.order_len();
+        let same_order = slot
+            .as_ref()
+            .is_some_and(|c| c.uid == w.uid && c.order_epoch == w.order_epoch && c.scanned <= len);
+        let class_unchanged = same_order
+            && slot.as_ref().is_some_and(|c| {
+                c.tracked_version == w.nodes.tracked_version()
+                    && w.nodes.class_count(&["MaterialVariant"]) == c.class_ids.len()
+            });
+        if !class_unchanged {
+            let mut class_ids = w.nodes.class_ids_unordered(&["MaterialVariant"]);
+            class_ids.sort_unstable();
+            let tracked_version = w.nodes.tracked_version();
+            match slot.as_mut() {
+                Some(c) if same_order && c.class_ids == class_ids => c.tracked_version = tracked_version,
+                _ => {
+                    *slot = Some(VariantOrder {
+                        uid: w.uid,
+                        order_epoch: w.order_epoch,
+                        scanned: 0,
+                        class_ids,
+                        tracked_version,
+                        ids: Vec::new(),
+                    })
+                }
+            }
+        }
+        let cache = slot.as_mut().expect("variant order");
+        if cache.scanned < len {
+            if !cache.class_ids.is_empty() {
+                cache.ids.extend(
+                    w.header_order_shared_from(cache.scanned)
+                        .filter(|id| w.nodes.class_name(id) == Some("MaterialVariant"))
+                        .cloned(),
+                );
+            }
+            cache.scanned = len;
+        }
+        visit(&cache.ids)
+    })
+}
 pub(crate) fn find_variant(
     ctx: &WorldRef,
     service: &str,
@@ -76,11 +141,14 @@ pub(crate) fn find_variant(
         let w = ctx.borrow();
         // Headers are enough to reject unrelated world objects. Only candidate
         // variants acquire property wrappers, in the existing received order.
-        w.header_order()
-            .filter(|id| w.nodes.class_name(id) == Some("MaterialVariant") && w.nodes.is_live(id))
-            .take(MAX_VARIANTS + 1)
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
+        variants_in_order(&w, |order| {
+            order
+                .iter()
+                .filter(|id| w.nodes.is_live(id))
+                .take(MAX_VARIANTS + 1)
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+        })
     };
     if ids.len() > MAX_VARIANTS {
         return Err(error("material variant query limit exceeded"));
@@ -391,6 +459,56 @@ mod tests {
                 .as_deref(),
             Some("wrong")
         );
+    }
+    #[test]
+    fn variant_lookups_follow_variants_received_and_removed_between_queries() {
+        let mut wrong = node("wrong", "service");
+        wrong["properties"]["BaseMaterial"]["$enum"]["value"] = json!(816);
+        let nodes = vec![
+            json!({"id":"service","class_name":"MaterialService","name":"MaterialService"}),
+            json!({"id":"part","class_name":"Part","name":"Part"}),
+            wrong,
+        ];
+        let ctx = Rc::new(RefCell::new(
+            world::World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":nodes}), None)
+                .unwrap(),
+        ));
+        let dense = |material| find_variant(&ctx, "service", material, "Dense").unwrap();
+        assert_eq!(dense(512), None);
+        assert_eq!(dense(816).as_deref(), Some("wrong"));
+        let mut sequence = 0;
+        let mut apply = |mut action: Json| {
+            sequence += 1;
+            action["sequence"] = json!(sequence);
+            ctx.borrow_mut()
+                .apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":[action]}), None)
+                .unwrap();
+        };
+        // Received after the first queries: found without a full rescan's help.
+        apply(json!({"kind":"create","id":"late","node":node("late", "service")}));
+        assert_eq!(dense(512).as_deref(), Some("late"));
+        // An unrelated object arriving changes nothing.
+        apply(json!({"kind":"create","id":"p2","node":{"id":"p2","class_name":"Part","name":"P"}}));
+        assert_eq!(dense(512).as_deref(), Some("late"));
+        apply(json!({"kind":"create","id":"later","node":node("later", "service")}));
+        assert_eq!(dense(512).as_deref(), Some("late"));
+        apply(json!({"kind":"remove","id":"late"}));
+        assert_eq!(dense(512).as_deref(), Some("later"));
+        apply(json!({"kind":"remove","id":"wrong"}));
+        assert_eq!(dense(816), None);
+        // The same query against a different world is not answered from this one's order.
+        let other = Rc::new(RefCell::new(
+            world::World::from_snapshot(
+                &json!({"version":1,"sequence":0,"nodes":[
+                    {"id":"service","class_name":"MaterialService","name":"MaterialService"},
+                    node("first", "service")
+                ]}),
+                None,
+            )
+            .unwrap(),
+        ));
+        assert_eq!(find_variant(&other, "service", 512, "Dense").unwrap().as_deref(), Some("first"));
+        assert_eq!(dense(512).as_deref(), Some("later"));
     }
     #[test]
     fn oversized_catalog_is_rejected_without_mutations() {
