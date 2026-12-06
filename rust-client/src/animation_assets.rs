@@ -237,6 +237,10 @@ impl AnimationAssetBackend {
         // Delivery answers 429 (and occasionally 5xx) when many assets are
         // asked for at once, e.g. a character's dozen animations on spawn:
         // back off and retry instead of failing the animation for good.
+        // `/v1/assets/batch` (Roblox's client's endpoint) allows 1200 calls a
+        // minute per address; `/v2/assetId/{id}` allowed 20, shared by every
+        // client on the address.
+        let body = json!([{"assetId": id, "requestId": "0"}]);
         let mut wait = Duration::from_millis(500);
         let mut attempt = 0;
         let response = loop {
@@ -245,10 +249,10 @@ impl AnimationAssetBackend {
                 .map_err(|_| AssetError::DeliveryFailed)?
                 .request(
                     "assetdelivery.roblox.com",
-                    &format!("/v2/assetId/{id}"),
-                    "GET",
-                    None,
-                    false,
+                    "/v1/assets/batch",
+                    "POST",
+                    Some(&body),
+                    true,
                 )
                 .map_err(|_| AssetError::DeliveryFailed)?;
             let retry = response.http_status == 429 || (500..600).contains(&response.http_status);
@@ -265,8 +269,12 @@ impl AnimationAssetBackend {
         if response.http_status != 200 {
             return Err(AssetError::Http(response.http_status));
         }
-        let location =
-            delivery_location(response.data.as_ref().ok_or(AssetError::InvalidDelivery)?)?;
+        let answer = response
+            .data
+            .as_ref()
+            .and_then(|data| data.get(0))
+            .ok_or(AssetError::InvalidDelivery)?;
+        let location = delivery_location(answer)?;
         let mut current = cdn_url(&location)?;
         let deadline = std::time::Instant::now() + Duration::from_secs(12);
         for attempt in 0..=3 {

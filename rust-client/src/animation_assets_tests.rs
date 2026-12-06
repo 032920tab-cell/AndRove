@@ -136,3 +136,20 @@ fn local_symlinks_cannot_escape_the_content_root() {
     fs::remove_dir_all(base).unwrap();
     assert_eq!(result, Err(AssetError::InvalidPath));
 }
+
+#[test]
+fn authenticated_downloads_ask_v1_batch_with_the_place() {
+    let (session, log) = crate::allocation::scripted_session(vec![
+        (429, "{}".into()),
+        (200, json!([{"errors":[{"code":403,"message":"User is not authorized to access Asset."}],"requestId":"0"}]).to_string()),
+    ]);
+    let backend = AnimationAssetBackend::authenticated(None, session.with_asset_place(1818));
+    assert_eq!(backend.download(507_771_019), Err(AssetError::InvalidDelivery));
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 2, "a 429 is retried");
+    let (method, path, headers, body) = &log[1];
+    assert_eq!((method.as_str(), path.as_str()), ("POST", "/v1/assets/batch"));
+    assert!(headers.iter().any(|(k, v)| k == "Roblox-Place-Id" && v == "1818"));
+    let body: Value = serde_json::from_slice(body.as_ref().unwrap()).unwrap();
+    assert_eq!(body, json!([{"assetId": 507_771_019u64, "requestId": "0"}]));
+}
