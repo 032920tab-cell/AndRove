@@ -251,15 +251,16 @@ fn inside(
 ) -> bool {
     // Called for every player and character on every removal: one world borrow, and a
     // depth bound instead of a visited set (a cycle just runs out the bound).
+    // Borrowed steps: this walk used to copy every ancestor's id.
     let world = ctx.borrow();
-    let mut current = id.to_owned();
+    let mut current: std::borrow::Cow<'_, str> = std::borrow::Cow::Borrowed(id);
     for _ in 0..4096 {
-        if roots.contains(current.as_str()) {
+        if roots.contains(current.as_ref()) {
             return true;
         }
-        let next = match parents.get(&current) {
-            Some(parent) => parent.clone(),
-            None => world.nodes.parent(&current).flatten(),
+        let next = match parents.get(current.as_ref()) {
+            Some(parent) => parent.as_deref().map(std::borrow::Cow::Borrowed),
+            None => world.nodes.parent_str(&current).flatten(),
         };
         match next {
             Some(next) => current = next,

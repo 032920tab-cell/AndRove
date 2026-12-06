@@ -99,6 +99,15 @@ struct ClosedEntry {
 
 pub struct SignalHub {
     signals: RawHashMap<SignalKey, Vec<ConnectionRecord>, RandomState>,
+    /// Every (world, instance) that has had a key in `signals` since its last
+    /// `cleanup_instance` (a superset: keys removed elsewhere leave theirs here).
+    /// An instance not listed has no keys, so destroying it skips the walk over
+    /// every connection in the game.
+    keyed_instances: RawHashMap<ClosedKey, (), RandomState>,
+    /// For each signal name, every (world, instance) that has had a key of that name
+    /// in `signals` since its last `cleanup_instance` (a superset, like
+    /// `keyed_instances`): `observed_ids` reads these instead of every connection.
+    keys_by_name: RawHashMap<Arc<str>, RawHashMap<ClosedKey, (), RandomState>, RandomState>,
     closed_instances: RawHashMap<ClosedKey, ClosedEntry, RandomState>,
     closed_order: VecDeque<ClosedKey>,
     closed_sweep_at: usize,
@@ -117,6 +126,8 @@ impl Default for SignalHub {
     fn default() -> Self {
         Self {
             signals: RawHashMap::with_hasher(RandomState::new()),
+            keyed_instances: RawHashMap::with_hasher(RandomState::new()),
+            keys_by_name: RawHashMap::with_hasher(RandomState::new()),
             closed_instances: RawHashMap::with_hasher(RandomState::new()),
             closed_order: VecDeque::new(),
             closed_sweep_at: INITIAL_CLOSED_SWEEP,
@@ -234,6 +245,19 @@ impl SignalHub {
     }
 
     fn records_mut(&mut self, key: &SignalKey) -> &mut Vec<ConnectionRecord> {
+        if !self.keyed_instances.contains_key(&ClosedKeyRef(key.0, &key.1)) {
+            self.keyed_instances.insert((key.0, key.1.clone()), ());
+        }
+        let named = match self.keys_by_name.get_mut(key.2.as_ref()) {
+            Some(named) => named,
+            None => self
+                .keys_by_name
+                .entry(key.2.clone())
+                .or_insert_with(|| RawHashMap::with_hasher(RandomState::new())),
+        };
+        if !named.contains_key(&ClosedKeyRef(key.0, &key.1)) {
+            named.insert((key.0, key.1.clone()), ());
+        }
         self.signals.entry(key.clone()).or_default()
     }
 
@@ -302,6 +326,8 @@ impl SignalHub {
         let len = self.signals.len();
         let cap = self.signals.capacity();
         if len == 0 {
+            self.keyed_instances = RawHashMap::with_hasher(RandomState::new());
+            self.keys_by_name = RawHashMap::with_hasher(RandomState::new());
             if cap > 8 {
                 self.signals.shrink_to_fit();
             }
@@ -864,17 +890,29 @@ pub fn cleanup_instance(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<usize> {
         let mut state = hub.borrow_mut();
         state.record_closed_instance(ctx, id);
         let mut waiters = Vec::new();
-        let before = state.signals.len();
-        state.signals.retain(|key, records| {
-            if key.0 == world_id && key.1.as_ref() == id {
-                waiters.extend(records.drain(..).filter_map(|record| record.waiter));
-                false
-            } else {
-                true
+        if state.keyed_instances.remove(&ClosedKeyRef(world_id, id)).is_some() {
+            let before = state.signals.len();
+            let mut names = Vec::new();
+            state.signals.retain(|key, records| {
+                if key.0 == world_id && key.1.as_ref() == id {
+                    waiters.extend(records.drain(..).filter_map(|record| record.waiter));
+                    names.push(key.2.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for name in names {
+                if let Some(named) = state.keys_by_name.get_mut(name.as_ref()) {
+                    named.remove(&ClosedKeyRef(world_id, id));
+                    if named.is_empty() {
+                        state.keys_by_name.remove(name.as_ref());
+                    }
+                }
             }
-        });
-        if state.signals.len() != before {
-            state.maybe_shrink_signals();
+            if state.signals.len() != before {
+                state.maybe_shrink_signals();
+            }
         }
         waiters
     };
@@ -948,8 +986,20 @@ pub(super) fn observed_ids(lua: &Lua, ctx: &WorldRef, names: &[&str]) -> HashMap
     let Some(hub) = lua.app_data_ref::<SignalHubRef>().map(|hub| hub.clone()) else { return HashMap::new() };
     let mut observed = HashMap::<String, HashSet<String>>::new();
     let expected_world = world_key(ctx);
-    for ((owner, id, name), records) in &hub.borrow().signals {
-        if *owner == expected_world && names.contains(&name.as_ref()) && records.iter().any(|record| {
+    let hub = hub.borrow();
+    // Only instances that have had a key of one of these names (see `keys_by_name`),
+    // not every connection in the game.
+    let mut seen = HashSet::<&str>::new();
+    let keys = names
+        .iter()
+        .filter(|name| seen.insert(name))
+        .filter_map(|name| hub.keys_by_name.get_key_value(*name))
+        .flat_map(|(name, keyed)| keyed.keys().map(move |(owner, id)| (owner, id, name)));
+    for (owner, id, name) in keys {
+        let Some(records) = hub.signals.get(&SignalKeyRef(*owner, id, name)) else {
+            continue;
+        };
+        if *owner == expected_world && records.iter().any(|record| {
             record.connected && record.enabled && !record.native && record.is_live(lua)
                 && (record.callback.is_some() || record.waiter.is_some())
         }) {
