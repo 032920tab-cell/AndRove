@@ -308,6 +308,8 @@ fn valid(value: &Json, kind: u64) -> bool {
                         && n <= i32::MAX as f64
                 })
         }
+        // int64 (MarketplaceService's userId / productId arguments).
+        44 => value.as_i64().is_some(),
         11 => value
             .as_f64()
             .is_some_and(|n| n.is_finite() && n.abs() <= f32::MAX as f64),
@@ -473,6 +475,16 @@ pub(super) fn queue_typed(
                 .filter(|n| i32::try_from(*n).is_ok())
                 .ok_or_else(|| error("signal Int32 argument must be an exact integer"))?;
             *value = Json::Number(Number::from(integer));
+        }
+        if kind.as_u64() == Some(44) {
+            // Luau numbers arrive as JSON doubles; int64 goes as an exact integer.
+            if let Some(n) = value.as_f64().filter(|n| {
+                n.is_finite() && n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0
+            }) {
+                if value.as_i64().is_none() {
+                    *value = Json::Number(Number::from(n as i64));
+                }
+            }
         }
         if !valid(value, kind.as_u64().unwrap_or(u64::MAX)) {
             return Err(error("signal argument does not match received signature"));

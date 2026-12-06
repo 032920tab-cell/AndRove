@@ -40,6 +40,9 @@ pub struct Options {
     pub job_id: Option<String>,
     /// Save-game session: record and save everything into this folder.
     pub save_game: Option<PathBuf>,
+    /// Purchase policy (JSON, see headless_luau::purchases): `--purchases`
+    /// or `ROVE_PURCHASES`. Without one, every purchase prompt is declined.
+    pub purchases: Option<String>,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -53,6 +56,7 @@ impl Default for Options {
             afk_fps: None,
             job_id: None,
             save_game: None,
+            purchases: std::env::var("ROVE_PURCHASES").ok().filter(|v| !v.trim().is_empty()),
         }
     }
 }
@@ -519,6 +523,10 @@ fn join_session(
         return Ok(json!({"ok":true,"stopped_by_user":true}));
     }
     let (mut account, _) = account.into_parts();
+    let purchases = match options.purchases.as_deref().map(str::trim) {
+        None | Some("" | "0" | "off" | "false") => None,
+        Some(text) => Some(headless_luau::purchases::PurchasePolicy::parse(text)?),
+    };
     let (target, invite) = match request {
         JoinRequest::Place(place_id) => (
             join_coordinator::lookup_target(&mut account, Some(place_id), options.job_id.as_deref(), user_id)
@@ -562,7 +570,10 @@ fn join_session(
                 let config = RuntimeConfig::interactive(options.memory_mib, control.clone())?.with_animation_backend(assets);
                 let left = options.seconds.saturating_sub(started.elapsed().as_secs()).max(1);
                 let resolver = join_coordinator::TeleportResolver::spawn(account.fork().map_err(|e| e.to_string())?, user_id, cancel.clone());
-                let report = headless_luau::live_session::run_with_options(&allocation, left, Some(config), options.physics)?;
+                headless_luau::purchases::configure(purchases.clone(), account.fork().map_err(|e| e.to_string())?, user_id, allocation.place_id, None, Some(control.clone()));
+                let report = headless_luau::live_session::run_with_options(&allocation, left, Some(config), options.physics);
+                headless_luau::purchases::clear();
+                let report = report?;
                 drop(resolver);
                 // The game server teleported this client (a lobby sending its
                 // players into a round's reserved server): join the
@@ -617,6 +628,9 @@ fn join_session(
             public["engine_runtime_error"] = report["engine_runtime"]["error"].clone();
             if !teleports.is_empty() {
                 public["teleports"] = json!(teleports);
+            }
+            if purchases.is_some() {
+                public["purchases"] = headless_luau::purchases::status();
             }
             Ok(public)
         }
