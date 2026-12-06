@@ -323,6 +323,75 @@ fn jobs() -> &'static Mutex<Jobs> {
     static J: OnceLock<Mutex<Jobs>> = OnceLock::new();
     J.get_or_init(|| Mutex::new(Jobs::default()))
 }
+/// The proxy a script's HTTP requests (`request`, `game:HttpGet` and the
+/// like) go through, if any: the URL in the file named by
+/// `ROVE_CLIENT_HTTP_PROXY_FILE`. Off by default, so they leave from this
+/// machine as Roblox's own HTTP would. A Rove session on a server can set it to
+/// send them from a home connection, as a player's desktop client does. The
+/// URL (which may carry credentials) is read from a file and never logged; a
+/// set but unusable file fails each request rather than silently going direct.
+struct ClientHttpProxy {
+    proxy: ureq::Proxy,
+    /// `Proxy-Authorization` for plain `http://` requests: ureq authenticates
+    /// the CONNECT tunnel of an https request itself, but sends a plain
+    /// request through an HTTP proxy without the credentials (the proxy
+    /// answers 407).
+    plain_authorization: Option<String>,
+}
+
+// Never prints the URL or credentials.
+impl std::fmt::Debug for ClientHttpProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ClientHttpProxy { .. }")
+    }
+}
+
+fn client_http_proxy() -> Result<Option<ClientHttpProxy>, String> {
+    let Some(path) = std::env::var_os("ROVE_CLIENT_HTTP_PROXY_FILE") else {
+        return Ok(None);
+    };
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|_| "client HTTP proxy file is unreadable".to_owned())?;
+    parse_client_http_proxy(&raw).map(Some)
+}
+
+fn percent_decode(text: &str) -> Option<Vec<u8>> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+fn parse_client_http_proxy(raw: &str) -> Result<ClientHttpProxy, String> {
+    let url = raw.lines().map(str::trim).find(|line| !line.is_empty() && !line.starts_with('#'));
+    let url = url.ok_or_else(|| "client HTTP proxy file is empty".to_owned())?;
+    if !(url.starts_with("http://") || url.starts_with("socks5://") || url.starts_with("socks://")) {
+        return Err("client HTTP proxy must be an http:// or socks5:// URL".into());
+    }
+    let invalid = || "client HTTP proxy URL is invalid".to_owned();
+    let proxy = ureq::Proxy::new(url).map_err(|_| invalid())?;
+    let parsed = url::Url::parse(url).map_err(|_| invalid())?;
+    let plain_authorization = if parsed.scheme() == "http" && !parsed.username().is_empty() {
+        let mut pair = percent_decode(parsed.username()).ok_or_else(invalid)?;
+        pair.push(b':');
+        pair.extend(percent_decode(parsed.password().unwrap_or("")).ok_or_else(invalid)?);
+        Some(format!("Basic {}", STANDARD.encode(pair)))
+    } else {
+        None
+    };
+    Ok(ClientHttpProxy { proxy, plain_authorization })
+}
+
 fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
     v[key].as_str().ok_or_else(|| format!("{key} must be text"))
 }
@@ -602,13 +671,19 @@ fn operation_with_ws_timeout(v: Value, websocket_timeout: Duration) -> Result<Va
             if !["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].contains(&method) {
                 return Err("unsupported HTTP method".into());
             }
-            static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-            let agent = AGENT.get_or_init(|| {
-                ureq::AgentBuilder::new()
-                    .timeout(HTTP_REQUEST_TIMEOUT)
-                    .redirects(3)
-                    .build()
-            });
+            static AGENT: OnceLock<Result<(ureq::Agent, Option<String>), String>> = OnceLock::new();
+            let (agent, proxy_authorization) = AGENT
+                .get_or_init(|| {
+                    let builder = ureq::AgentBuilder::new()
+                        .timeout(HTTP_REQUEST_TIMEOUT)
+                        .redirects(3);
+                    Ok(match client_http_proxy()? {
+                        Some(proxy) => (builder.proxy(proxy.proxy).build(), proxy.plain_authorization),
+                        None => (builder.build(), None),
+                    })
+                })
+                .as_ref()
+                .map_err(Clone::clone)?;
             let mut request = agent
                 .request(method, url)
                 // game:HttpGet/HttpPost go through Roblox's HTTP stack on a real
@@ -657,6 +732,11 @@ fn operation_with_ws_timeout(v: Value, websocket_timeout: Duration) -> Result<Va
                 request = request
                     .set(crate::executor_identity::USER_IDENTIFIER_HEADER, crate::executor_identity::user_identifier())
                     .set(crate::executor_identity::FINGERPRINT_HEADER, crate::executor_identity::fingerprint());
+            }
+            if url.starts_with("http://") {
+                if let Some(authorization) = proxy_authorization {
+                    request = request.set("Proxy-Authorization", authorization);
+                }
             }
             let trace = if method == "GET" {
                 response_trace_config()
@@ -1763,6 +1843,50 @@ mod tests {
             b"ok"
         );
         assert!(started.elapsed() >= Duration::from_millis(1400));
+    }
+
+    #[test]
+    fn client_http_proxy_file_takes_its_first_url_and_hides_it_in_errors() {
+        let proxy = parse_client_http_proxy("# comment\n\n  http://us%40er:se%3Acret@127.0.0.1:8080  \n").unwrap();
+        // base64("us@er:se:cret")
+        assert_eq!(proxy.plain_authorization.as_deref(), Some("Basic dXNAZXI6c2U6Y3JldA=="));
+        assert!(parse_client_http_proxy("http://127.0.0.1:8080").unwrap().plain_authorization.is_none());
+        assert!(parse_client_http_proxy("socks5://127.0.0.1:1080").unwrap().plain_authorization.is_none());
+        for bad in ["", "# only a comment", "ftp://user:secret@host:21", "user:secret@host:8080"] {
+            let error = parse_client_http_proxy(bad).unwrap_err();
+            assert!(!error.contains("secret"), "{error}");
+        }
+    }
+
+    #[test]
+    fn http_goes_through_the_client_proxy_when_one_is_set() {
+        use std::io::{BufRead, BufReader, Write};
+        // A plain HTTP proxy receives the absolute URL in the request line.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let mut stream = stream;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nproxied")
+                .unwrap();
+            first
+        });
+        let agent = ureq::AgentBuilder::new()
+            .proxy(parse_client_http_proxy(&format!("http://127.0.0.1:{port}")).unwrap().proxy)
+            .build();
+        let body = agent.get("http://example.invalid/ip").call().unwrap().into_string().unwrap();
+        assert_eq!(body, "proxied");
+        assert!(server.join().unwrap().starts_with("GET http://example.invalid/ip HTTP/1.1"));
     }
 
     fn trace_test_path() -> PathBuf {
