@@ -102,6 +102,10 @@ struct Lifecycle {
     scripts: HashMap<String, ScriptEntry>,
     self_destroyed: HashSet<String>,
     compiled_script_closures: HashMap<String, CompiledScriptClosure>,
+    /// Each compiled script's chunk name (its full name when it was
+    /// compiled), kept after the closure cache drops it: a logged error's
+    /// "Script '...'" lines name the script as it is now.
+    chunk_names: HashMap<String, String>,
     origins: HashMap<String, String>,
     actor_id: Option<String>,
     initial_ready: bool,
@@ -802,6 +806,32 @@ fn has_script_code(item: &Json) -> bool {
         || item.get("bytecode_hex").and_then(Json::as_str).is_some_and(|hex| !hex.is_empty())
 }
 
+/// The full name a logged error's "Script '...'" line gives a frame whose
+/// chunk is `source`: Roblox names the script as it is when the error is
+/// logged (checked on a server: a module renamed and parented to nil after
+/// loading logs `Script 'Second', Line 69`), while the message and
+/// ScriptContext.Error keep the name it had when it was compiled. None when
+/// the chunk is no script's, or when scripts compiled under that name now
+/// have different names.
+pub(crate) fn current_script_name(lua: &Lua, source: &str) -> Option<String> {
+    let state = lua.app_data_ref::<Rc<RefCell<Lifecycle>>>()?.clone();
+    let ctx = lua.app_data_ref::<WorldRef>()?.clone();
+    let lifecycle = state.try_borrow().ok()?;
+    let world = ctx.try_borrow().ok()?;
+    let mut found: Option<String> = None;
+    for (id, chunk) in &lifecycle.chunk_names {
+        if chunk.strip_prefix('=') != Some(source) {
+            continue;
+        }
+        let name = world::instance_full_name(&world, id).ok()?;
+        match &found {
+            Some(other) if *other != name => return None,
+            _ => found = Some(name),
+        }
+    }
+    found
+}
+
 /// Preserve the source lineage for an Instance:Clone() result without changing
 /// whether the original script was admitted by this VM.
 pub(super) fn record_clone(lua: &Lua, source_id: &str, clone_id: &str) -> Result<()> {
@@ -963,6 +993,7 @@ fn compile_for_instance(
     }
     let function_key = lua.create_registry_value(function.clone())?;
     let environment_key = lua.create_registry_value(env.clone())?;
+    state.borrow_mut().chunk_names.insert(id.to_owned(), chunk_name.clone());
     state.borrow_mut().compiled_script_closures.insert(
         id.to_owned(),
         CompiledScriptClosure {
