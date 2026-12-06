@@ -988,15 +988,29 @@ pub(super) fn observed_ids(lua: &Lua, ctx: &WorldRef, names: &[&str]) -> HashMap
     let expected_world = world_key(ctx);
     let hub = hub.borrow();
     // Only instances that have had a key of one of these names (see `keys_by_name`),
-    // not every connection in the game.
+    // not every connection in the game; when those are most of the keys anyway, one
+    // pass over the keys costs less than a lookup per instance.
     let mut seen = HashSet::<&str>::new();
-    let keys = names
+    let named: Vec<_> = names
         .iter()
         .filter(|name| seen.insert(name))
         .filter_map(|name| hub.keys_by_name.get_key_value(*name))
-        .flat_map(|(name, keyed)| keyed.keys().map(move |(owner, id)| (owner, id, name)));
-    for (owner, id, name) in keys {
-        let Some(records) = hub.signals.get(&SignalKeyRef(*owner, id, name)) else {
+        .collect();
+    let by_name = named.iter().map(|(_, keyed)| keyed.len()).sum::<usize>() * 2 < hub.signals.len();
+    let keys: Box<dyn Iterator<Item = (&usize, &Arc<str>, &Arc<str>, Option<&Vec<ConnectionRecord>>)>> = if by_name {
+        Box::new(named.iter().flat_map(|(name, keyed)| {
+            keyed.keys().map(|(owner, id)| (owner, id, *name, hub.signals.get(&SignalKeyRef(*owner, id, name))))
+        }))
+    } else {
+        Box::new(
+            hub.signals
+                .iter()
+                .filter(|((_, _, name), _)| names.contains(&name.as_ref()))
+                .map(|((owner, id, name), records)| (owner, id, name, Some(records))),
+        )
+    };
+    for (owner, id, name, records) in keys {
+        let Some(records) = records else {
             continue;
         };
         if *owner == expected_world && records.iter().any(|record| {
