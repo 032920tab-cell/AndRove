@@ -18,6 +18,9 @@ pub(super) fn prepare(
         // the local move stands and no script sees an error (a real client
         // never fails a CFrame write over its send queue).
         supersede_owned_part_pose(lua, ctx, id);
+        // This client simulates the part, so it finds the part's contacts
+        // and fires Touched locally, as for its own character.
+        crate::rust_host::frame_phases::character_touch::note_owned_mover(lua, id);
         return Ok(validate_intent_queue(lua, ctx).is_ok().then_some(intent));
     };
     prepare_bound(lua, ctx, id, target_frame, player, character).map(Some)

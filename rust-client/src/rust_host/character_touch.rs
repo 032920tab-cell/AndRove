@@ -11,6 +11,14 @@
 //!
 //! Only parts with a local Touched or TouchEnded connection are tested, against
 //! each part of the character (oriented boxes of Size), once a frame.
+//!
+//! The same holds for a received unanchored part this client owns (simulates)
+//! that a script moves by CFrame: the client finds the contact and fires
+//! Touched and TouchEnded locally, besides reporting it to the server (sUNC,
+//! after its list, moves such a part in and out of an anchored part; Rove
+//! reported the touch to the server but a local listener heard nothing). Parts
+//! moved this way are remembered (`note_owned_mover`) and tested like
+//! character parts while they stay live, unanchored BaseParts.
 
 use super::super::{signals, world};
 use super::local_physics;
@@ -22,6 +30,8 @@ use std::rc::Rc;
 const MAX_LISTENERS: usize = 2_048;
 /// Contact pairs kept at once.
 const MAX_PAIRS: usize = 1_024;
+/// Script-moved owned parts remembered at once (the oldest is forgotten first).
+const MAX_OWNED_MOVERS: usize = 256;
 /// Faces that meet count as touching, as Roblox's contact tolerance does.
 const CONTACT_MARGIN: f64 = 1.0e-3;
 
@@ -177,6 +187,44 @@ fn store(lua: &Lua, world: usize, pairs: BTreeSet<(String, String)>) {
     lua.set_app_data(ActiveContacts { world, pairs });
 }
 
+/// Received unanchored parts this client owns that a script moved by CFrame,
+/// oldest first.
+#[derive(Default)]
+struct OwnedMovers(Vec<String>);
+
+/// Remember a received part this client owns that a script just moved, so its
+/// contacts with listening parts fire Touched and TouchEnded locally.
+pub(crate) fn note_owned_mover(lua: &Lua, id: &str) {
+    let mut movers = lua.remove_app_data::<OwnedMovers>().unwrap_or_default();
+    if !movers.0.iter().any(|known| known == id) {
+        if movers.0.len() >= MAX_OWNED_MOVERS {
+            movers.0.remove(0);
+        }
+        movers.0.push(id.to_owned());
+    }
+    lua.set_app_data(movers);
+}
+
+/// The remembered movers that are still live, unanchored, touchable parts in
+/// Workspace and not part of `character`; the rest are forgotten.
+fn owned_movers(lua: &Lua, ctx: &world::WorldRef, workspace: &str, character: Option<&str>) -> Vec<String> {
+    let Some(mut movers) = lua.remove_app_data::<OwnedMovers>() else {
+        return Vec::new();
+    };
+    movers.0.retain(|id| {
+        ctx.borrow().nodes.is_live(id)
+            && can_touch(ctx, id)
+            && local_physics::read_bool(ctx, id, "Anchored") != Some(true)
+            && in_workspace(ctx, id, workspace)
+            && character.is_none_or(|character| !in_workspace(ctx, id, character))
+    });
+    let live = movers.0.clone();
+    if !live.is_empty() {
+        lua.set_app_data(movers);
+    }
+    live
+}
+
 /// Run once a frame after local physics.
 pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
     if world::uses_actor_namespace(ctx) {
@@ -188,10 +236,12 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
         .filter(|active| active.world == world_key)
         .map(|active| active.pairs)
         .unwrap_or_default();
-    let Some(character) = local_physics::live_driven_character(lua, ctx) else {
+    let character = local_physics::live_driven_character(lua, ctx);
+    let has_movers = lua.app_data_ref::<OwnedMovers>().is_some_and(|movers| !movers.0.is_empty());
+    if character.is_none() && !has_movers {
         // No character (or local physics owns it): contacts end silently, as on a respawn.
         return Ok(());
-    };
+    }
     let observed = signals::observed_ids(lua, ctx, &["Touched", "TouchEnded"]);
     if observed.is_empty() && previous.is_empty() {
         return Ok(());
@@ -200,11 +250,19 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
     let Some(workspace) = workspace else {
         return Ok(());
     };
-    let parts: Vec<(String, Box3)> = world::descendants(ctx, &character)
+    let mut parts: Vec<(String, Box3)> = character
+        .as_deref()
+        .map(|character| world::descendants(ctx, character))
+        .unwrap_or_default()
         .into_iter()
         .filter(|id| can_touch(ctx, id))
         .filter_map(|id| Box3::of(ctx, &id).map(|shape| (id, shape)))
         .collect();
+    for id in owned_movers(lua, ctx, &workspace, character.as_deref()) {
+        if let Some(shape) = Box3::of(ctx, &id) {
+            parts.push((id, shape));
+        }
+    }
     let mut current = BTreeSet::new();
     if !parts.is_empty() {
         let mut min = [f64::INFINITY; 3];
@@ -217,7 +275,11 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
         }
         let listeners: BTreeSet<&String> = observed.values().flatten().collect();
         for listener in listeners.into_iter().take(MAX_LISTENERS) {
-            if parts.iter().any(|(id, _)| id == listener)
+            // A character part listening is not tested against the
+            // character; a listening owned mover is still touched by others.
+            let is_character_part = parts.iter().any(|(id, _)| id == listener)
+                && !lua.app_data_ref::<OwnedMovers>().is_some_and(|m| m.0.iter().any(|id| id == listener));
+            if is_character_part
                 || !ctx.borrow().nodes.is_live(listener)
                 || !can_touch(ctx, listener)
                 || !in_workspace(ctx, listener, &workspace)
@@ -230,11 +292,17 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
             }
             let mut hulls = None;
             for (part, part_shape) in &parts {
+                if part == listener {
+                    continue;
+                }
                 if current.len() < MAX_PAIRS
                     && shape.overlaps(part_shape)
                     && within_hulls(ctx, listener, &shape, part_shape, &mut hulls)
                 {
-                    current.insert((listener.clone(), part.clone()));
+                    // Either order names the same contact (two listening
+                    // movers find it twice); fire_pair fires both sides.
+                    let pair = if *listener <= *part { (listener.clone(), part.clone()) } else { (part.clone(), listener.clone()) };
+                    current.insert(pair);
                 }
             }
         }

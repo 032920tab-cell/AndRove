@@ -2,7 +2,7 @@
 #[path = "local_physics.rs"]
 pub(crate) mod local_physics;
 #[path = "character_touch.rs"]
-mod character_touch;
+pub(crate) mod character_touch;
 
 /// The last frame's measured times (seconds), read by Stats.FrameTime, HeartbeatTime
 /// and PhysicsStepTime and their *Ms twins. Roblox measures these every frame (a

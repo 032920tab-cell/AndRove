@@ -20,7 +20,11 @@ fn part(id: &str, name: &str, parent: &str, anchored: bool, size: [f64; 3], pos:
 /// carries the simulator's state feedback), standing still at the origin, and an anchored,
 /// non-colliding part far away.
 fn setup(live_driven: bool) -> (Lua, world::WorldRef, scheduler::SchedulerRef) {
-    let snapshot = json!({
+    setup_with(live_driven, Vec::new())
+}
+
+fn setup_with(live_driven: bool, extra: Vec<Json>) -> (Lua, world::WorldRef, scheduler::SchedulerRef) {
+    let mut snapshot = json!({
         "version": 1,
         "sequence": 0,
         "local_player": "lp",
@@ -41,6 +45,7 @@ fn setup(live_driven: bool) -> (Lua, world::WorldRef, scheduler::SchedulerRef) {
             part("stored", "Stored", "store", true, [4.0, 4.0, 4.0], [0.0, 3.0, 0.0])
         ]
     });
+    snapshot["nodes"].as_array_mut().unwrap().extend(extra);
     let lua = Lua::new();
     let sched = Rc::new(RefCell::new(scheduler::Scheduler::new()));
     scheduler::install(&lua, &sched).unwrap();
@@ -244,4 +249,56 @@ fn a_union_touches_the_character_with_its_replicated_hulls() {
     lua.load("workspace.HouseHitbox.CFrame = CFrame.new(-25, 12, -4)").exec().unwrap();
     pump(&lua, &ctx, &sched, 1);
     assert!(eval::<usize>(&lua, "return #touched") > 0, "inside a hull");
+}
+
+#[test]
+fn an_owned_part_a_script_moves_into_a_listening_part_fires_touched_and_touch_ended_locally() {
+    // sUNC after its list: it moves the server's unanchored FreakyBox part,
+    // which this client owns, into the anchored "fff" and back, and waits for
+    // fff's Touched. A real client simulates its owned part and fires the
+    // touch locally (besides reporting it to the server).
+    let mut hand = part("hand", "Hand", "ws", false, [4.0, 1.2, 2.0], [0.0, -300.0, 255.0]);
+    hand["server_owned"] = json!(true);
+    let (lua, ctx, sched) = setup_with(
+        true,
+        vec![hand, part("fff", "fff", "ws", true, [4.0, 1.0, 2.0], [0.0, -222.0, 450.0])],
+    );
+    lua.load(
+        r#"
+        touched, ended, handTouched = {}, {}, {}
+        workspace.fff.Touched:Connect(function(other) table.insert(touched, other.Name) end)
+        workspace.fff.TouchEnded:Connect(function(other) table.insert(ended, other.Name) end)
+        workspace.Hand.Touched:Connect(function(other) table.insert(handTouched, other.Name) end)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    pump(&lua, &ctx, &sched, 2);
+    // Moving a part nothing marked as owned fires nothing (a part this client
+    // does not simulate is the server's to touch).
+    lua.load("workspace.Hand.CFrame = CFrame.new(0, -221.5235, 451.1351)").exec().unwrap();
+    pump(&lua, &ctx, &sched, 2);
+    assert_eq!(eval::<usize>(&lua, "return #touched"), 0);
+    lua.load("workspace.Hand.CFrame = CFrame.new(0, -255.5215, 450)").exec().unwrap();
+    pump(&lua, &ctx, &sched, 2);
+
+    frame_phases::character_touch::note_owned_mover(&lua, "hand");
+    lua.load("workspace.Hand.CFrame = CFrame.new(0, -221.5235, 451.1351)").exec().unwrap();
+    pump(&lua, &ctx, &sched, 1);
+    assert_eq!(eval::<String>(&lua, "return table.concat(touched, ',')"), "Hand");
+    assert_eq!(eval::<String>(&lua, "return table.concat(handTouched, ',')"), "fff");
+    pump(&lua, &ctx, &sched, 4);
+    assert_eq!(eval::<usize>(&lua, "return #touched"), 1, "a lasting contact fires once");
+    lua.load("workspace.Hand.CFrame = CFrame.new(0, -255.5215, 450)").exec().unwrap();
+    pump(&lua, &ctx, &sched, 1);
+    assert_eq!(eval::<String>(&lua, "return table.concat(ended, ',')"), "Hand");
+    lua.load("workspace.Hand.CFrame = CFrame.new(0, -221.5235, 451.1351)").exec().unwrap();
+    pump(&lua, &ctx, &sched, 1);
+    assert_eq!(eval::<usize>(&lua, "return #touched"), 2, "each entry fires again");
+
+    // Anchored, it is no longer the client's to simulate: the contact ends
+    // silently and no new one starts.
+    lua.load("workspace.Hand.Anchored = true workspace.Hand.CFrame = CFrame.new(0, -255.5215, 450) workspace.Hand.CFrame = CFrame.new(0, -221.5235, 451.1351)").exec().unwrap();
+    pump(&lua, &ctx, &sched, 2);
+    assert_eq!(eval::<usize>(&lua, "return #touched"), 2);
 }
