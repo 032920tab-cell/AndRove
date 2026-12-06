@@ -192,7 +192,7 @@ pub(super) fn remove_instance(ctx: &WorldRef, node: &str) {
 
 /// The received schema's argument types of `class.event`, if it has one.
 fn signature(ctx: &WorldRef, class: &str, event: &str) -> Option<Vec<Json>> {
-    ctx.borrow().snapshot["class_event_signatures"][class][event].as_array().cloned()
+    ctx.borrow().snapshot.event_signature(class, event)
 }
 
 fn in_local_character(ctx: &WorldRef, id: &str) -> bool {

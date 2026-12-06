@@ -281,3 +281,43 @@ fn narrow_keys_keep_the_compiled_rotation() {
     let expected = orthonormalize(rotation).unwrap();
     assert_eq!(poses.channels[0].key_at_frame(1).unwrap().frame.rotation.map(f64::to_bits), expected.map(f64::to_bits));
 }
+
+/// Float32 subnormals (authored poses carry position noise like -4.2e-40) stay
+/// narrow keys and read back exactly with flush-to-zero on, as on the VM thread.
+#[test]
+fn float32_subnormals_stay_narrow_under_flush_to_zero() {
+    let tiny = f64::from(f32::from_bits(303_233)); // about 4.2e-40
+    let smallest = f64::from(f32::from_bits(1));
+    let largest = f64::from(f32::from_bits(0x007f_ffff));
+    for value in [tiny, -tiny, smallest, -largest, 0., -0., 1.5, f64::from(f32::MIN_POSITIVE)] {
+        assert_eq!(narrow(value).map(|v| f64::from(v).to_bits()), Some(value.to_bits()), "{value:e}");
+    }
+    for value in [0.1, 1e-40, smallest / 2., f64::from(f32::MAX) * 2., f64::NAN] {
+        assert!(narrow(value).is_none(), "{value:e}");
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[allow(deprecated)]
+    let saved = unsafe {
+        use std::arch::x86_64::{_mm_getcsr, _mm_setcsr, _MM_FLUSH_ZERO_ON};
+        let saved = _mm_getcsr();
+        _mm_setcsr(saved | _MM_FLUSH_ZERO_ON);
+        saved
+    };
+    let positions = [[2.83325807259871e-8, -tiny, -2.9802320611338473e-8], [smallest, 0.5, -largest]];
+    let rotation = [0.8f32 as f64, -0.6f32 as f64, tiny, 0.6f32 as f64, 0.8f32 as f64, 0., 0., -tiny, 1.];
+    let clip = Clip::compile(&json!({"keyframes":[
+        {"time":0.,"poses":[{"path":["Root","Arm"],"position":positions[0],"rotation":rotation}]},
+        {"time":1.,"poses":[{"path":["Root","Arm"],"position":positions[1],"rotation":rotation}]}
+    ]}))
+    .unwrap();
+    let narrow_keys = matches!(clip.poses().channels[0].keys, Keys::Narrow(_));
+    let read: Vec<[u64; 3]> =
+        (0..2).map(|i| clip.poses().channels[0].key_at_frame(i).unwrap().frame.position.map(f64::to_bits)).collect();
+    #[cfg(target_arch = "x86_64")]
+    #[allow(deprecated)]
+    unsafe {
+        std::arch::x86_64::_mm_setcsr(saved)
+    };
+    assert!(narrow_keys);
+    assert_eq!(read, positions.map(|p| p.map(f64::to_bits)).to_vec());
+}

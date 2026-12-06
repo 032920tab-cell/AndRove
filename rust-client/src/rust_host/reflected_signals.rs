@@ -253,19 +253,19 @@ fn client_may_send(ctx: &WorldRef, id: &str, event: &str) -> bool {
     })
 }
 
-fn validate_signature_slice<'a>(
-    snapshot: &'a super::world::SnapshotMeta,
+fn validate_signature_slice(
+    snapshot: &super::world::SnapshotMeta,
     class: &str,
     event: &str,
-) -> mlua::Result<&'a [Json]> {
+) -> mlua::Result<Vec<Json>> {
     let mut current = class;
     let mut seen = HashSet::new();
     while seen.insert(current) {
-        if let Some(types) = snapshot["class_event_signatures"][current][event].as_array() {
+        if let Some(types) = snapshot.event_signature(current, event) {
             if types.len() > 256 || types.iter().any(|v| !v.as_u64().is_some_and(|n| n <= 255)) {
                 return Err(error("invalid received signal signature"));
             }
-            return Ok(types.as_slice());
+            return Ok(types);
         }
         let Some(parent) = snapshot["class_parents"][current].as_str() else {
             break;
@@ -282,7 +282,7 @@ pub(super) fn has_signature(ctx: &WorldRef, class: &str, event: &str) -> bool {
 
 fn signature(ctx: &WorldRef, class: &str, event: &str) -> mlua::Result<Vec<Json>> {
     let world = ctx.borrow();
-    validate_signature_slice(&world.snapshot, class, event).map(<[Json]>::to_vec)
+    validate_signature_slice(&world.snapshot, class, event)
 }
 
 fn valid(value: &Json, kind: u64) -> bool {
@@ -580,13 +580,7 @@ pub(super) fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             .iter()
             .map(|(class, event)| ((*class).to_owned(), (*event).to_owned()))
             .collect();
-        if let Some(classes) = ctx.borrow().snapshot["class_event_signatures"].as_object() {
-            for (class, events) in classes {
-                for event in events.as_object().into_iter().flat_map(|events| events.keys()) {
-                    entries.insert((class.clone(), event.clone()));
-                }
-            }
-        }
+        entries.extend(ctx.borrow().snapshot.event_signature_names());
         let list = lua.create_table_with_capacity(entries.len(), 0)?;
         for (class, event) in entries {
             let entry = lua.create_table_with_capacity(0, 2)?;

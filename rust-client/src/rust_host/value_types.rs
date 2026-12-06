@@ -201,7 +201,7 @@ impl UserData for FallbackRegion3 {
             ))
         });
         fields.add_field_method_get("CFrame", |lua, v| {
-            lua.create_userdata(super::cframe::CFrameValue::new(
+            super::cframe::new_userdata(lua, super::cframe::CFrameValue::new(
                 [
                     (v.min[0] as f64 + v.max[0] as f64) * 0.5,
                     (v.min[1] as f64 + v.max[1] as f64) * 0.5,

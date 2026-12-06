@@ -378,7 +378,7 @@ pub(super) fn cframe_from_json_lenient(value: &Json) -> mlua::Result<CFrameValue
 }
 fn cframe_arg(value: &Value) -> mlua::Result<CFrameValue> {
     match value {
-        Value::UserData(data) => Ok(data.borrow::<CFrameValue>()?.clone()),
+        Value::UserData(data) => super::cframe::userdata_value(data),
         _ => Err(err("expected a CFrame")),
     }
 }
@@ -1664,7 +1664,7 @@ fn get_tool_property(
         if !raw.is_null() {
             if key == "Grip" {
                 let cf = cframe_from_json_lenient(&raw)?;
-                return Ok(Some(Value::UserData(lua.create_userdata(cf.to_f32())?)));
+                return Ok(Some(Value::UserData(super::cframe::new_userdata(lua, cf.to_f32())?)));
             }
             return world::value_from_json(lua, ctx, &raw).map(Some);
         }
@@ -1672,7 +1672,7 @@ fn get_tool_property(
     match key {
         "Grip" => {
             let cf = read_tool_grip(ctx, id);
-            Ok(Some(Value::UserData(lua.create_userdata(cf.to_f32())?)))
+            Ok(Some(Value::UserData(super::cframe::new_userdata(lua, cf.to_f32())?)))
         }
         "GripPos" => {
             let cf = read_tool_grip(ctx, id);
@@ -2071,7 +2071,7 @@ fn basepart_resize(
         cf.position[i] += 0.5 * delta * sign * world_axis[i];
     }
     size[axis] = next_len.max(0.05);
-    set_cframe(lua, ctx, id, Value::UserData(lua.create_userdata(cf)?))?;
+    set_cframe(lua, ctx, id, Value::UserData(super::cframe::new_userdata(lua, cf)?))?;
     world::set_property(lua, ctx, id, "Size", json!({"$vector3": size}))?;
     Ok(MultiValue::from_vec(vec![Value::Boolean(true)]))
 }

@@ -71,8 +71,8 @@ fn reflected(ctx: &WorldRef, id: &str, event: &str, mut args: Vec<Json>) -> Resu
         let mut seen = HashSet::new();
         let mut result = None;
         while seen.insert(class) {
-            if let Some(types) = world.snapshot["class_event_signatures"][class][event].as_array() {
-                result = Some(types.clone());
+            if let Some(types) = world.snapshot.event_signature(class, event) {
+                result = Some(types);
                 break;
             }
             let Some(parent) = world.snapshot["class_parents"][class].as_str() else {

@@ -736,7 +736,7 @@ fn get_pivot(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Res
         return Err(err("GetPivot expects no arguments"));
     }
     Ok(MultiValue::from_vec(vec![Value::UserData(
-        lua.create_userdata(settled_read(ctx, id, pivot(ctx, id, None))?.value().to_f32())?,
+        crate::rust_host::cframe::new_userdata(lua, settled_read(ctx, id, pivot(ctx, id, None))?.value().to_f32())?,
     )]))
 }
 fn get_bounds(
@@ -758,7 +758,7 @@ fn get_bounds(
         return Ok(MultiValue::from_vec(if size_only {
             vec![size]
         } else {
-            vec![Value::UserData(lua.create_userdata(cf.value().to_f32())?), size]
+            vec![Value::UserData(crate::rust_host::cframe::new_userdata(lua, cf.value().to_f32())?), size]
         }));
     }
     let ids = descendants(ctx, id)?;
@@ -768,7 +768,7 @@ fn get_bounds(
     Ok(MultiValue::from_vec(if size_only {
         vec![size]
     } else {
-        vec![Value::UserData(lua.create_userdata(cf.value().to_f32())?), size]
+        vec![Value::UserData(crate::rust_host::cframe::new_userdata(lua, cf.value().to_f32())?), size]
     }))
 }
 fn pivot_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
@@ -893,7 +893,7 @@ fn get_world_pivot(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<V
     }
     readable(ctx, id)?;
     Ok(Some(Value::UserData(
-        lua.create_userdata(settled_read(ctx, id, world_pivot(ctx, id, None))?.value().to_f32())?,
+        crate::rust_host::cframe::new_userdata(lua, settled_read(ctx, id, world_pivot(ctx, id, None))?.value().to_f32())?,
     )))
 }
 /// A read on an instance the game has since destroyed answers with the origin when its
@@ -1016,7 +1016,7 @@ pub(super) fn install(ctx: &WorldRef) {
             }
             let part = primary(ctx, id)?.ok_or_else(|| err(NO_PRIMARY))?;
             Ok(MultiValue::from_vec(vec![Value::UserData(
-                lua.create_userdata(frame(ctx, &part, "CFrame")?.value().to_f32())?,
+                crate::rust_host::cframe::new_userdata(lua, frame(ctx, &part, "CFrame")?.value().to_f32())?,
             )]))
         },
     );

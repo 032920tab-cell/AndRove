@@ -3874,7 +3874,7 @@ fn overlap_query(
     part_queries::validate_root(ctx, root, "overlap query")?;
     let (shape, half, radius) = if method == "GetPartBoundsInBox" {
         let cf = match &arg0 {
-            Value::UserData(u) => u.borrow::<CFrameValue>()?.clone(),
+            Value::UserData(u) => super::cframe::userdata_value(u)?,
             _ => return Err(err("CFrame expected")),
         };
         // Roblox (checked): a negative or NaN size is no error; the query

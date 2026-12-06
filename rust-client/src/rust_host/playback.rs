@@ -3265,6 +3265,21 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
 
 /// Advance local engine timelines by a deterministic host-frame delta.
 /// (cache hits, rebuilds) of playing Animators' rigs so far in this process.
+/// For memory diagnostics: every loaded clip by reference.
+pub fn clip_diagnostics(lua: &Lua) -> Json {
+    let Some(store) = lua.app_data_ref::<Store>() else { return Json::Null };
+    let mut rows: Vec<Json> = store
+        .animation_clips
+        .iter()
+        .map(|(reference, clip)| {
+            let (cold, encoded, packed, keyframes, timeline) = clip.diagnostics();
+            json!([reference, cold, encoded, packed, keyframes, timeline, Rc::strong_count(clip), clip.channel_diagnostics()])
+        })
+        .collect();
+    rows.sort_by(|a, b| b[2].as_u64().cmp(&a[2].as_u64()));
+    json!({"clips": rows, "tracks": store.tracks.len(), "requested": store.animation_requested.len()})
+}
+
 pub fn animation_rig_cache_stats() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     (animation_poses::RIG_CACHE_HITS.load(Relaxed), animation_poses::RIG_BUILDS.load(Relaxed))

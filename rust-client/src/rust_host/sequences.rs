@@ -820,9 +820,9 @@ impl UserData for RotationCurveKey {
             v.time = n;
             Ok(())
         });
-        f.add_field_method_get("Value", |lua, v| lua.create_userdata(v.frame.clone().to_f32()));
+        f.add_field_method_get("Value", |lua, v| super::cframe::new_userdata(lua, v.frame.clone().to_f32()));
         f.add_field_method_set("Value", |_, v, n: AnyUserData| {
-            v.frame = n.borrow::<super::cframe::CFrameValue>()?.clone();
+            v.frame = super::cframe::userdata_value(&n)?;
             Ok(())
         });
         f.add_field_method_get("Interpolation", |lua, v| {
@@ -887,7 +887,7 @@ fn rotation_key_new(lua: &Lua, args: mlua::Variadic<Value>) -> Result<AnyUserDat
     let Value::UserData(frame) = &args[1] else {
         return Err(err("CFrame expected"));
     };
-    let frame = frame.borrow::<super::cframe::CFrameValue>()?.clone();
+    let frame = super::cframe::userdata_value(&frame)?;
     let interpolation = if args.len() == 3 {
         enum_num(
             &args[2],

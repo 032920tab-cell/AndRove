@@ -275,6 +275,13 @@ struct Vm {
     wrappers_compacted: u64,
 }
 
+fn luau_pages_released() -> u64 {
+    #[cfg(target_os = "linux")]
+    return mlua::luau_pages::released();
+    #[cfg(not(target_os = "linux"))]
+    0
+}
+
 impl Drop for Vm {
     fn drop(&mut self) {
         crate::memory_diagnostics::heap("vm_before_drop");
@@ -322,7 +329,8 @@ impl Drop for Vm {
                     "ProjectedNode": std::mem::size_of::<crate::engine_world_projection::ProjectedNode>(),
                 }
             }));
-            eprintln!("MEMORY_DIAG_VM {}", json!({"node_count":w.nodes.len(),"materialized_node_count":w.nodes.materialized_count(),"counts_nodes_data_properties_overrides_attributes_revisions_tags":counts,"map_json_and_header_string_bytes":bytes,"vm_bytes":self.lua.used_memory(),"snapshot_bytes":serde_json::to_vec(&w.snapshot.to_json()).map_or(0,|v|v.len()),"rss":rove_client_core::memory::current_process_rss_bytes().ok()}));
+            eprintln!("MEMORY_DIAG_ANIMATION {}", super::playback::clip_diagnostics(&self.lua));
+            eprintln!("MEMORY_DIAG_VM {}", json!({"node_count":w.nodes.len(),"materialized_node_count":w.nodes.materialized_count(),"counts_nodes_data_properties_overrides_attributes_revisions_tags":counts,"map_json_and_header_string_bytes":bytes,"vm_bytes":self.lua.used_memory(),"luau_pages_released":luau_pages_released(),"snapshot_bytes":serde_json::to_vec(&w.snapshot.to_json()).map_or(0,|v|v.len()),"rss":rove_client_core::memory::current_process_rss_bytes().ok()}));
         }
         luau_heap_report(&self.lua, "vm_before_drop");
         if std::env::var_os("ROVE_MEMORY_DIAGNOSTICS").is_some() {
@@ -398,6 +406,7 @@ impl Vm {
         super::actors::set_memory_limit(&lua, memory as usize * 1024 * 1024)
             .map_err(|e| e.to_string())?;
         let started = Instant::now();
+        crate::memory_maintenance::start_cold_page_release();
         Ok(Self {
             deferred_receipts: Vec::new(),
             deferred_receipt_bytes: 0,

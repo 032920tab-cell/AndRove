@@ -186,8 +186,7 @@ fn server_authority(ctx: &WorldRef) -> bool {
 
 fn signature_matches(ctx: &WorldRef) -> bool {
     let world = ctx.borrow();
-    world.snapshot["class_event_signatures"]["Animator"][EVENT]
-        .as_array()
+    world.snapshot.event_signature("Animator", EVENT)
         .is_some_and(|types| types.iter().map(Json::as_u64).eq(SIGNATURE.iter().map(|n| Some(*n))))
 }
 

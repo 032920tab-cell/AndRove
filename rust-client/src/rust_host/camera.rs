@@ -561,7 +561,7 @@ fn frame(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<CFrameValue> {
     let Value::UserData(value) = value else {
         return Err(error("camera requires a CFrame"));
     };
-    let cf = value.borrow::<CFrameValue>()?.clone();
+    let cf = super::cframe::userdata_value(&value)?;
     validate_frame(&cf)?;
     Ok(cf)
 }
@@ -922,7 +922,7 @@ fn focus_frame(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<CFrameValue>
             let Value::UserData(ud) = val else {
                 return Err(error("Camera.Focus requires a CFrame"));
             };
-            let cf = ud.borrow::<CFrameValue>()?.clone();
+            let cf = super::cframe::userdata_value(&ud)?;
             validate_frame(&cf)?;
             Ok(cf)
         }
@@ -953,7 +953,7 @@ fn set_camera_cframe(lua: &Lua, ctx: &WorldRef, id: &str, cf: CFrameValue) -> ml
         return Ok(());
     }
     validate_frame(&cf)?;
-    let ud = Value::UserData(lua.create_userdata(cf)?);
+    let ud = Value::UserData(super::cframe::new_userdata(lua, cf)?);
     let encoded = values::to_json(lua, &ud)?;
     // A destroyed camera still takes the write (Roblox, checked), but it is out
     // of the world: store it directly instead of as a live pose change.
@@ -994,10 +994,8 @@ fn cframe_arg(value: Option<&Value>, label: &str) -> mlua::Result<CFrameValue> {
     let Some(Value::UserData(ud)) = value else {
         return Err(error(format!("{label} expects a CFrame")));
     };
-    let cf = ud
-        .borrow::<CFrameValue>()
-        .map_err(|_| error(format!("{label} expects a CFrame")))?
-        .clone();
+    let cf = super::cframe::userdata_value(ud)
+        .map_err(|_| error(format!("{label} expects a CFrame")))?;
     validate_frame(&cf)?;
     Ok(cf)
 }
@@ -1076,7 +1074,7 @@ fn get_render_cframe(
     let cf = frame(lua, ctx, id)?;
     let _scale = head_scale_val(ctx, id);
     Ok(MultiValue::from_vec(vec![Value::UserData(
-        lua.create_userdata(cf)?,
+        super::cframe::new_userdata(lua, cf)?,
     )]))
 }
 
@@ -1236,7 +1234,7 @@ fn interpolate(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::R
     let duration = finite_number_arg(args.get(2), "Interpolate duration")?;
 
     set_camera_cframe(lua, ctx, id, end_pos)?;
-    let focus_ud = Value::UserData(lua.create_userdata(end_focus)?);
+    let focus_ud = Value::UserData(super::cframe::new_userdata(lua, end_focus)?);
     let focus_json = values::to_json(lua, &focus_ud)?;
     world::set_property(lua, ctx, id, "Focus", focus_json)?;
 
@@ -2423,7 +2421,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             let Value::UserData(data) = &value else {
                 return Err(error("camera transform requires a CFrame"));
             };
-            let cf = data.borrow::<CFrameValue>()?.clone();
+            let cf = super::cframe::userdata_value(data)?;
             set_camera_cframe(lua, ctx, id, cf)?;
             Ok(true)
         });
@@ -2442,7 +2440,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             }
             camera(ctx, id)?;
             let cf = focus_frame(lua, ctx, id)?;
-            Ok(Some(Value::UserData(lua.create_userdata(cf)?)))
+            Ok(Some(Value::UserData(super::cframe::new_userdata(lua, cf)?)))
         });
         world::register_setter(ctx, key, |lua, ctx, id, value| {
             if !world::is_a(ctx, id, "Camera") {
@@ -2452,7 +2450,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             let Value::UserData(data) = &value else {
                 return Err(error("Camera.Focus requires a CFrame"));
             };
-            validate_frame(&*data.borrow::<CFrameValue>()?)?;
+            validate_frame(&super::cframe::userdata_value(data)?)?;
             let encoded = values::to_json(lua, &value)?;
             world::set_property(lua, ctx, id, "Focus", encoded)?;
             Ok(true)

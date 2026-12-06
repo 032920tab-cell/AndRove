@@ -7513,7 +7513,7 @@ fn try_luau_property_from_stub(
     if key == "CFrame" && !class_is_a(class_name, "Attachment") {
         if let Some((pos, rot)) = projected.projected_cframe() {
             return Some(
-                lua.create_userdata(super::cframe::CFrameValue::new(pos, rot).to_f32())
+                super::cframe::new_userdata(lua, super::cframe::CFrameValue::new(pos, rot).to_f32())
                     .map(Value::UserData),
             );
         }
@@ -9094,23 +9094,12 @@ fn is_signal_name(key: &str) -> bool {
 
 #[inline]
 fn received_event_signature_in_world(world: &World, class: &str, event: &str) -> bool {
-    let Some(signatures) = world
-        .snapshot
-        .get("class_event_signatures")
-        .and_then(Json::as_object)
-    else {
+    if !world.snapshot.contains_key("class_event_signatures") {
         return false;
-    };
-    for ancestor in class_chain(class).iter() {
-        if signatures
-            .get(ancestor)
-            .and_then(|events| events.get(event))
-            .is_some_and(Json::is_array)
-        {
-            return true;
-        }
     }
-    false
+    class_chain(class)
+        .iter()
+        .any(|ancestor| world.snapshot.has_event_signature(ancestor, event))
 }
 
 fn refresh_globals(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {

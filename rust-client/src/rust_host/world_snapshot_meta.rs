@@ -25,8 +25,119 @@ fn next_generation() -> u64 {
 pub struct SnapshotMeta {
     small: JsonMap<String, Json>,
     large: Rc<JsonMap<String, Json>>,
+    /// `class_event_signatures`, kept compact (see `EventSignatures`); while set,
+    /// the key is in neither map.
+    signatures: Option<Rc<EventSignatures>>,
     /// Changes with every write (see `NEXT_GENERATION`); 0 only when empty and new.
     generation: u64,
+}
+
+const SIGNATURES_KEY: &str = "class_event_signatures";
+
+/// The received schema's argument types of every class's events
+/// (`{class: {event: [type, ...]}}`). As parsed JSON it took ~2 MB in every
+/// live client: each of ~350 classes lists its inherited events again (~17k
+/// entries), each a key string, a map slot and an array of 32-byte numbers.
+/// Here each entry is two indexes into tables of the distinct event names and
+/// signatures (~0.2 MB). Only a value of exactly that shape (type ids are
+/// integers 0..=255) is kept this way, and `json` gives it back exactly; it is
+/// built only for code that reads the key as JSON (diagnostics, tests).
+pub(super) struct EventSignatures {
+    key: String,
+    /// Class names in key order, each with the start of its entries in `events`.
+    classes: Box<[(Box<str>, u32)]>,
+    /// (index in `names`, index in `types`), by event name within a class.
+    events: Box<[(u32, u32)]>,
+    names: Box<[Box<str>]>,
+    types: Box<[Box<[u8]>]>,
+    json: std::cell::OnceCell<Json>,
+}
+
+impl EventSignatures {
+    fn from_json(value: &Json) -> Option<Self> {
+        use std::collections::HashMap;
+        let classes_in = value.as_object()?;
+        let mut names: Vec<Box<str>> = Vec::new();
+        let mut name_index: HashMap<&str, u32> = HashMap::new();
+        let mut types: Vec<Box<[u8]>> = Vec::new();
+        let mut type_index: HashMap<Vec<u8>, u32> = HashMap::new();
+        let mut classes = Vec::with_capacity(classes_in.len());
+        let mut events = Vec::new();
+        for (class, class_events) in classes_in {
+            classes.push((Box::<str>::from(class.as_str()), u32::try_from(events.len()).ok()?));
+            let start = events.len();
+            for (event, signature) in class_events.as_object()? {
+                let ids = signature
+                    .as_array()?
+                    .iter()
+                    .map(|id| id.is_u64().then(|| id.as_u64()).flatten().and_then(|n| u8::try_from(n).ok()))
+                    .collect::<Option<Vec<u8>>>()?;
+                let name = *name_index.entry(event.as_str()).or_insert_with(|| {
+                    names.push(event.as_str().into());
+                    (names.len() - 1) as u32
+                });
+                let next = types.len() as u32;
+                let signature = *type_index.entry(ids).or_insert_with_key(|ids| {
+                    types.push(ids.as_slice().into());
+                    next
+                });
+                events.push((name, signature));
+            }
+            events[start..].sort_by(|a, b| names[a.0 as usize].cmp(&names[b.0 as usize]));
+        }
+        // Lookups binary-search the classes in the map's (sorted) key order.
+        if !classes.windows(2).all(|w| w[0].0 < w[1].0) {
+            return None;
+        }
+        let classes: Box<[(Box<str>, u32)]> = classes.into();
+        Some(Self {
+            key: SIGNATURES_KEY.to_owned(),
+            classes,
+            events: events.into(),
+            names: names.into(),
+            types: types.into(),
+            json: std::cell::OnceCell::new(),
+        })
+    }
+
+    fn class_events(&self, index: usize) -> &[(u32, u32)] {
+        let start = self.classes[index].1 as usize;
+        let end = self.classes.get(index + 1).map_or(self.events.len(), |next| next.1 as usize);
+        &self.events[start..end]
+    }
+
+    fn lookup(&self, class: &str, event: &str) -> Option<&[u8]> {
+        let index = self.classes.binary_search_by(|(name, _)| name.as_ref().cmp(class)).ok()?;
+        let entries = self.class_events(index);
+        let found = entries
+            .binary_search_by(|(name, _)| self.names[*name as usize].as_ref().cmp(event))
+            .ok()?;
+        Some(&self.types[entries[found].1 as usize])
+    }
+
+    fn to_json(&self) -> Json {
+        Json::Object(
+            (0..self.classes.len())
+                .map(|index| {
+                    let events = self
+                        .class_events(index)
+                        .iter()
+                        .map(|(name, signature)| {
+                            (
+                                self.names[*name as usize].to_string(),
+                                Json::Array(self.types[*signature as usize].iter().map(|id| Json::from(*id)).collect()),
+                            )
+                        })
+                        .collect();
+                    (self.classes[index].0.to_string(), Json::Object(events))
+                })
+                .collect(),
+        )
+    }
+
+    fn json(&self) -> &Json {
+        self.json.get_or_init(|| self.to_json())
+    }
 }
 
 /// Values worth sharing between copies instead of cloning.
@@ -48,17 +159,76 @@ impl SnapshotMeta {
     }
 
     pub fn get(&self, key: &str) -> Option<&Json> {
+        if key == SIGNATURES_KEY {
+            if let Some(signatures) = &self.signatures {
+                return Some(signatures.json());
+            }
+        }
         self.small.get(key).or_else(|| self.large.get(key))
     }
 
     pub fn contains_key(&self, key: &str) -> bool {
-        self.small.contains_key(key) || self.large.contains_key(key)
+        (key == SIGNATURES_KEY && self.signatures.is_some())
+            || self.small.contains_key(key)
+            || self.large.contains_key(key)
+    }
+
+    /// The argument types the received schema gives `class.event` (its entry in
+    /// `class_event_signatures` when that is an array), as JSON numbers.
+    pub fn event_signature(&self, class: &str, event: &str) -> Option<Vec<Json>> {
+        if let Some(signatures) = &self.signatures {
+            return signatures.lookup(class, event).map(|ids| ids.iter().map(|id| Json::from(*id)).collect());
+        }
+        self.get(SIGNATURES_KEY)?.get(class)?.get(event)?.as_array().cloned()
+    }
+
+    /// Whether `class.event` has a signature array (see `event_signature`).
+    pub fn has_event_signature(&self, class: &str, event: &str) -> bool {
+        if let Some(signatures) = &self.signatures {
+            return signatures.lookup(class, event).is_some();
+        }
+        self.get(SIGNATURES_KEY)
+            .and_then(|all| all.get(class))
+            .and_then(|events| events.get(event))
+            .is_some_and(Json::is_array)
+    }
+
+    /// Every (class, event) of `class_event_signatures` whose class entry is an object.
+    pub fn event_signature_names(&self) -> Vec<(String, String)> {
+        if let Some(signatures) = &self.signatures {
+            return (0..signatures.classes.len())
+                .flat_map(|index| {
+                    let class = &signatures.classes[index].0;
+                    signatures
+                        .class_events(index)
+                        .iter()
+                        .map(move |(name, _)| (class.to_string(), signatures.names[*name as usize].to_string()))
+                })
+                .collect();
+        }
+        let Some(classes) = self.get(SIGNATURES_KEY).and_then(Json::as_object) else {
+            return Vec::new();
+        };
+        classes
+            .iter()
+            .flat_map(|(class, events)| {
+                events.as_object().into_iter().flat_map(|events| events.keys()).map(move |event| (class.clone(), event.clone()))
+            })
+            .collect()
     }
 
     /// Mutable access to `key`'s value, like `Json`'s `IndexMut` (a missing key
     /// starts as null). A shared large value is copied for this world first.
     pub fn get_mut_or_null(&mut self, key: &str) -> &mut Json {
         self.generation = next_generation();
+        if key == SIGNATURES_KEY {
+            if let Some(signatures) = self.signatures.take() {
+                // A writer gets plain JSON for this world (copies keep theirs).
+                let value = signatures.json().clone();
+                Rc::make_mut(&mut self.large).insert(key.to_owned(), value);
+                return Rc::make_mut(&mut self.large).get_mut(key).unwrap();
+            }
+        }
         if self.large.contains_key(key) {
             return Rc::make_mut(&mut self.large).get_mut(key).unwrap();
         }
@@ -67,6 +237,27 @@ impl SnapshotMeta {
 
     pub fn insert(&mut self, key: String, value: Json) -> Option<Json> {
         self.generation = next_generation();
+        if key == SIGNATURES_KEY {
+            let previous = self.signatures.take().map(|signatures| signatures.json().clone());
+            if let Some(compact) = EventSignatures::from_json(&value) {
+                let old = self.small.remove(&key);
+                let old_large = if self.large.contains_key(&key) {
+                    Rc::make_mut(&mut self.large).remove(&key)
+                } else {
+                    None
+                };
+                self.signatures = Some(Rc::new(compact));
+                return previous.or(old).or(old_large);
+            }
+            if previous.is_some() {
+                self.insert_plain(key, value);
+                return previous;
+            }
+        }
+        self.insert_plain(key, value)
+    }
+
+    fn insert_plain(&mut self, key: String, value: Json) -> Option<Json> {
         if large_value(&value) {
             let old = self.small.remove(&key);
             let previous = Rc::make_mut(&mut self.large).insert(key, value);
@@ -83,6 +274,11 @@ impl SnapshotMeta {
 
     pub fn remove(&mut self, key: &str) -> Option<Json> {
         self.generation = next_generation();
+        if key == SIGNATURES_KEY {
+            if let Some(signatures) = self.signatures.take() {
+                return Some(signatures.json().clone());
+            }
+        }
         let small = self.small.remove(key);
         if self.large.contains_key(key) {
             return Rc::make_mut(&mut self.large).remove(key).or(small);
@@ -91,7 +287,10 @@ impl SnapshotMeta {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&String, &Json)> {
-        self.small.iter().chain(self.large.iter().filter(|(key, _)| !self.small.contains_key(*key)))
+        self.small
+            .iter()
+            .chain(self.large.iter().filter(|(key, _)| !self.small.contains_key(*key)))
+            .chain(self.signatures.iter().map(|signatures| (&signatures.key, signatures.json())))
     }
 
     pub fn len(&self) -> usize {
@@ -100,7 +299,18 @@ impl SnapshotMeta {
 
     /// The whole metadata as one JSON object (copies everything).
     pub fn to_json(&self) -> Json {
-        Json::Object(self.iter().map(|(key, value)| (key.clone(), value.clone())).collect())
+        // Built without keeping the signatures' JSON (diagnostics call this).
+        let mut out: JsonMap<String, Json> = self
+            .small
+            .iter()
+            .chain(self.large.iter().filter(|(key, _)| !self.small.contains_key(*key)))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        if let Some(signatures) = &self.signatures {
+            let value = signatures.json.get().cloned().unwrap_or_else(|| signatures.to_json());
+            out.insert(SIGNATURES_KEY.to_owned(), value);
+        }
+        Json::Object(out)
     }
 
     /// Make this copy equal to `other`, sharing its large values: small values are
@@ -115,6 +325,11 @@ impl SnapshotMeta {
             if self.small.get(key) != Some(value) {
                 self.small.insert(key.clone(), value.clone());
             }
+        }
+        match (&self.signatures, &other.signatures) {
+            (Some(mine), Some(theirs)) if Rc::ptr_eq(mine, theirs) => {}
+            (None, None) => {}
+            _ => self.signatures = other.signatures.clone(),
         }
         if !Rc::ptr_eq(&self.large, &other.large) {
             self.large = other.large.clone();
@@ -197,5 +412,49 @@ mod tests {
         // Writing a key through IndexMut on a missing key starts it as null.
         fork["new"]["nested"] = json!(true);
         assert_eq!(fork["new"], json!({"nested":true}));
+    }
+
+    #[test]
+    fn event_signatures_are_kept_compact_and_read_back_exactly() {
+        let value = json!({
+            "Animator": {"OnCombinedUpdate": [26, 16, 7], "AnimationPlayed": [28]},
+            "BasePart": {"Touched": [28], "TouchEnded": [28]},
+            "Part": {"Touched": [28], "TouchEnded": [28], "Changed": []},
+            "Tool": {}
+        });
+        let mut meta = SnapshotMeta::default();
+        meta.insert("class_event_signatures".into(), value.clone());
+        assert!(meta.signatures.is_some() && !meta.large.contains_key("class_event_signatures"));
+        assert_eq!(meta.event_signature("Animator", "OnCombinedUpdate"), Some(vec![json!(26), json!(16), json!(7)]));
+        assert_eq!(meta.event_signature("Part", "Changed"), Some(vec![]));
+        assert_eq!(meta.event_signature("Part", "Missing"), None);
+        assert_eq!(meta.event_signature("Missing", "Touched"), None);
+        assert!(meta.has_event_signature("BasePart", "TouchEnded"));
+        assert!(!meta.has_event_signature("Tool", "Activated"));
+        assert_eq!(meta.event_signature_names().len(), 7);
+        assert_eq!(meta.to_json()["class_event_signatures"], value);
+        assert!(meta.signatures.as_ref().unwrap().json.get().is_none(), "to_json keeps no JSON copy");
+        assert_eq!(meta["class_event_signatures"], value);
+        assert_eq!(meta.to_json()["class_event_signatures"], value);
+        assert_eq!(meta.signatures.as_ref().unwrap().types.len(), 3);
+        // Not the compact shape: kept as JSON, read the same way.
+        for odd in [json!({"A": {"E": [1.0]}}), json!({"A": {"E": [300]}}), json!({"A": [1]}), json!({"A": {"E": 5}})] {
+            let mut meta = SnapshotMeta::default();
+            meta.insert("class_event_signatures".into(), odd.clone());
+            assert!(meta.signatures.is_none());
+            assert_eq!(meta["class_event_signatures"], odd);
+            assert_eq!(meta.event_signature("A", "E"), odd["A"]["E"].as_array().cloned());
+        }
+        // A write gives the writer JSON; a copy keeps the compact value.
+        let mut fork = meta.clone();
+        meta.insert("class_event_signatures".into(), value.clone());
+        fork.sync_from(&meta);
+        assert!(fork.signatures.is_some());
+        fork["class_event_signatures"]["Tool"] = json!({"Activated": []});
+        assert!(fork.signatures.is_none());
+        assert!(fork.has_event_signature("Tool", "Activated"));
+        assert!(!meta.has_event_signature("Tool", "Activated"));
+        assert_eq!(meta.remove("class_event_signatures"), Some(value));
+        assert!(!meta.contains_key("class_event_signatures"));
     }
 }

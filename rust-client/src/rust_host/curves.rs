@@ -666,7 +666,7 @@ fn sample(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result
             } else {
                 [1., 0., 0., 0., 1., 0., 0., 0., 1.]
             };
-            Value::UserData(lua.create_userdata(CFrameValue::new([0.; 3], rotation).to_f32())?)
+            Value::UserData(super::cframe::new_userdata(lua, CFrameValue::new([0.; 3], rotation).to_f32())?)
         }
         Data::Unknown => return Err(err("curve key data is unavailable in this snapshot")),
     }))
@@ -742,7 +742,8 @@ fn rotation(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
         .filter(|n| *n < 6)
         .ok_or_else(|| err("EulerRotationCurve.RotationOrder is unavailable"))?
         as usize;
-    Ok(one(Value::UserData(lua.create_userdata(
+    Ok(one(Value::UserData(cframe::new_userdata(
+        lua,
         cframe::ordered_euler(values[0], values[1], values[2], index)?,
     )?)))
 }

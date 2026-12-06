@@ -77,6 +77,8 @@ mod macros;
 mod buffer;
 mod conversion;
 mod memory;
+#[cfg(all(feature = "luau", target_os = "linux"))]
+pub use crate::memory::luau_pages;
 mod multi;
 mod scope;
 mod stdlib;
