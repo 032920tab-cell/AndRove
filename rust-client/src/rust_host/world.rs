@@ -4153,6 +4153,12 @@ fn get_property_from_entry(
             return Ok(json!(true));
         }
     }
+    // Terrain is always anchored: Roblox reads true and ignores a script
+    // that sets it false (checked on a Roblox server, 6 Dec 2026). Servers
+    // don't replicate it, so the BasePart default (false) showed instead.
+    if key == "Anchored" && class_name == "Terrain" {
+        return Ok(json!(true));
+    }
     // Humanoid.RootPart is not replicated: Roblox derives it from the
     // character's HumanoidRootPart.
     if key == "RootPart" && class_name == "Humanoid" {

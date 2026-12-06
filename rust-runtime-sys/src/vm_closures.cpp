@@ -190,6 +190,13 @@ int hook_target(lua_State* L) {
         return 0;
     }
     lua_insert(L, 1);
+    // A C function hooked with a Lua function runs the hook the way a native
+    // executor does (as newcclosure would): the hook's Lua frame is hidden
+    // from the debug level walk, so the stack shows only the hooked C
+    // function. sUNC hooks __namecall with hookfunction, and the sUNC place's
+    // AWP trap walks getfenv(1..20) from inside a BindableEvent:Fire call
+    // made through that hook; a visible hook frame is a foreign environment.
+    if (lua_isLfunction(L, 1)) rove_hide_next_frame(L);
     return lua_callyieldable(L, argc, LUA_MULTRET);
 }
 

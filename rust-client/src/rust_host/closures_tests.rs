@@ -1708,3 +1708,63 @@ fn host_glue_chunks_read_as_c_functions() {
     assert_eq!(level, "[C]");
     assert_eq!(getinfo, "C");
 }
+
+#[test]
+fn a_lua_hook_on_a_c_function_hides_its_frame_from_the_stack_walk() {
+    // The sUNC place's AWP trap: a call made through a hooked C function
+    // (sUNC hooks __namecall with hookfunction) reaches a callback that walks
+    // getfenv(1..20) and debug.info looking for any environment but its own.
+    // On a native executor the hook's frame is not on the walkable stack.
+    let lua = runtime();
+    let (seen, result, hooked_calls): (String, String, i64) = lua
+        .load(
+            r#"
+            local native = string.gsub
+            local hookEnv = setmetatable({ native = native }, { __index = _G })
+            local install = loadstring([[
+                calls = 0
+                local old
+                old = hookfunction(native, function(...)
+                    calls = calls + 1
+                    return old(...)
+                end)
+            ]])
+            setfenv(install, hookEnv)
+            install()
+
+            -- C frames and this chunk report the thread's globals (_G here,
+            -- the script environment on Roblox); only a foreign table counts.
+            local trapEnv = setmetatable({ native = native }, { __index = _G })
+            local trap = loadstring([[
+                local own, global = getfenv(1), getfenv(0)
+                return function()
+                    local seen = {}
+                    for level = 1, 20 do
+                        local ok, env = pcall(getfenv, level)
+                        if ok and env and env ~= own and env ~= global then
+                            seen[#seen + 1] = "getfenv " .. level
+                        end
+                        local okS, source = pcall(debug.info, level, "s")
+                        if okS and source and source:find("calls = calls", 1, true) then
+                            seen[#seen + 1] = "debug.info " .. level
+                        end
+                    end
+                    return table.concat(seen, ", ")
+                end
+            ]])
+            setfenv(trap, trapEnv)
+            local walk = trap()
+            local seen
+            local result = native("ab", "%a", function(c)
+                seen = seen or walk()
+                return c:upper()
+            end)
+            return seen, result, hookEnv.calls
+        "#,
+        )
+        .eval()
+        .expect("stack walk through a hooked C function");
+    assert_eq!(seen, "", "a hook frame was visible to the stack walk");
+    assert_eq!(result, "AB");
+    assert_eq!(hooked_calls, 1);
+}

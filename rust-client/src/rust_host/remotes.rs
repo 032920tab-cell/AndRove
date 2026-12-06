@@ -19,15 +19,27 @@ use std::{
 
 const MAX_ARGUMENTS: usize = 256;
 const MAX_QUEUE_ROWS: usize = 64;
-const MAX_QUEUE_BYTES: usize = 256 * 1024;
+const MAX_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 /// FireServer calls one script step may queue. Roblox has no per-frame cap:
 /// a script that reports every console line (sUNC sends its ~85 result lines
 /// in one burst) or batches game events fires far more than 64 at once, and
 /// the ones past the old limit errored, so the server got a partial stream.
 const MAX_EVENT_QUEUE_ROWS: usize = 2048;
-const MAX_EVENT_QUEUE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_ROW_BYTES: usize = 128 * 1024;
+/// FireServer/InvokeServer rows (JSON) the VM hands the session. A row's JSON
+/// can be several times its wire size (a "\n" string doubles, binary goes as
+/// hex), so these sit well above SEND_WIRE_BYTES.
+const MAX_EVENT_QUEUE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_ROW_BYTES: usize = 64 * 1024 * 1024;
+/// Rove's only limit on what a FireServer/InvokeServer carries: its size on
+/// the wire, a little under the transport's frame limit (client-core
+/// channels::MAX_FRAME, 8 MiB; rpc.rs SEND_MAX_BODY). Roblox itself allows
+/// 100,000,000 bytes of strings, so a call between the two fails in Rove with
+/// "Remote argument exceeds byte limit" where Roblox would send it.
+const SEND_WIRE_BYTES: usize = 8 * 1024 * 1024 - 64 * 1024;
 const MAX_ARGUMENT_BYTES: usize = 65_536;
+/// How deep a FireServer/InvokeServer table may nest in Rove (each level is a
+/// few recursive frames on the VM thread's stack). Roblox allows 298.
+const SEND_MAX_DEPTH: usize = 100;
 /// Data the server sends is bounded by the network layer already; Roblox
 /// delivers large tables (inventories, shop data) to clients. These only stop
 /// pathological JSON, measured on the (larger) JSON form.
@@ -370,6 +382,56 @@ struct Budget {
     bytes_left: usize,
     items_left: usize,
     ancestors: HashSet<usize>,
+    /// A FireServer/InvokeServer: Roblox's own conversion rules apply (the
+    /// Lua stack limit, see ROBLOX_BRIDGE_STACK), and `bytes_left` counts the
+    /// bytes the call takes on the wire instead of its JSON size.
+    send: bool,
+}
+impl Budget {
+    fn new() -> Self {
+        Budget {
+            bytes_left: MAX_ARGUMENT_BYTES,
+            items_left: MAX_ITEMS,
+            ancestors: HashSet::new(),
+            send: false,
+        }
+    }
+    fn send() -> Self {
+        Budget {
+            bytes_left: SEND_WIRE_BYTES,
+            items_left: ROBLOX_SEND_VALUES as usize,
+            ancestors: HashSet::new(),
+            send: true,
+        }
+    }
+    fn take_bytes(&mut self, bytes: usize) -> mlua::Result<()> {
+        if bytes > self.bytes_left {
+            return Err(error("Remote argument exceeds byte limit"));
+        }
+        self.bytes_left -= bytes;
+        Ok(())
+    }
+}
+/// What a value other than a table takes in Rove's wire encoding of a remote
+/// call (client-core rpc.rs `variant_with_schema`), rounded up: nil 1 byte, a
+/// boolean 2, a number 9, a string its bytes plus a type byte and a length of
+/// at most 5. Engine datatypes are small and bounded; twice their JSON form
+/// plus 64 covers every one of them.
+fn send_wire_len(value: &Json) -> usize {
+    match value {
+        Json::Null => 1,
+        Json::Bool(_) => 2,
+        Json::Number(_) => 9,
+        Json::String(text) => 6 + text.len(),
+        Json::Object(map) if map.len() == 1 => {
+            let (tag, body) = map.iter().next().unwrap();
+            match (tag.as_str(), body.as_str()) {
+                ("$bytes_hex" | "$buffer_hex", Some(hex)) => 12 + hex.len() / 2,
+                _ => 64 + 2 * json_encoded_len(value),
+            }
+        }
+        _ => 64 + 2 * json_encoded_len(value),
+    }
 }
 // Python's reflection bridge recognizes only Luau's explicit newproxy tag.
 // Unknown engine userdata must not silently turn into nil.
@@ -388,19 +450,32 @@ fn encode_remote(
     ctx: &WorldRef,
     value: &Value,
     depth: usize,
+    height: usize,
     budget: &mut Budget,
 ) -> mlua::Result<Json> {
-    if depth > MAX_DEPTH || budget.items_left == 0 {
+    // Roblox converts a table nested up to 298 deep (the Lua stack limit
+    // stops the next level); Rove's recursive encoder follows SEND_MAX_DEPTH
+    // levels, and a deeper call gets Roblox's outcome from `roblox_send`.
+    let max_depth = if budget.send { SEND_MAX_DEPTH } else { MAX_DEPTH };
+    if depth > max_depth || budget.items_left == 0 {
         return Err(error("Remote value nesting or item limit exceeded"));
     }
     budget.items_left -= 1;
     match value {
-        Value::Table(table) => encode_table(lua, ctx, table, depth, budget),
+        Value::Table(table) => encode_table(lua, ctx, table, depth, height, budget),
         Value::Thread(_) | Value::Function(_) | Value::Error(_) | Value::LightUserData(_) => {
             Err(error("Remote argument datatype is not yet supported"))
         }
-        Value::UserData(_) if is_newproxy(lua, value)? => Ok(Json::Null),
+        Value::UserData(_) if is_newproxy(lua, value)? => {
+            if budget.send {
+                budget.take_bytes(1)?;
+            }
+            Ok(Json::Null)
+        }
         Value::UserData(_) if world::instance_id(value).is_some() => {
+            if budget.send {
+                budget.take_bytes(32)?;
+            }
             if !world::instance_belongs_to(value, ctx) {
                 return Err(error(
                     "Remote argument Instance belongs to a different world",
@@ -414,15 +489,33 @@ fn encode_remote(
             received_instance(ctx, id)?;
             Ok(json)
         }
+        // A send's strings and buffers are bounded by the call's wire bytes
+        // alone (the general value capture stops at 96 KiB).
+        Value::String(text) if budget.send => {
+            let bytes = text.as_bytes();
+            budget.take_bytes(6 + bytes.len())?;
+            Ok(match std::str::from_utf8(&bytes) {
+                Ok(text) => Json::String(text.to_owned()),
+                Err(_) => json!({"$bytes_hex": values::hex_encode(&bytes)}),
+            })
+        }
+        Value::Buffer(buffer) if budget.send => {
+            let bytes = buffer.to_vec();
+            budget.take_bytes(12 + bytes.len())?;
+            Ok(json!({"$buffer_hex": values::hex_encode(&bytes)}))
+        }
         _ => {
             let json = values::to_json(lua, value)?;
             let mut supported_items = MAX_ITEMS;
-            validate_remote_json(&json, depth, &mut supported_items)?;
-            let size = json_encoded_len(&json);
-            if size > budget.bytes_left {
-                return Err(error("Remote argument exceeds byte limit"));
+            if budget.send {
+                // Strings and buffers are bounded by the call's wire bytes.
+                validate_remote_json_detailed(&json, 0, &mut supported_items, "$".to_owned(), true)
+                    .map_err(|failure| error(failure.reason))?;
+                budget.take_bytes(send_wire_len(&json))?;
+            } else {
+                validate_remote_json(&json, depth, &mut supported_items)?;
+                budget.take_bytes(json_encoded_len(&json))?;
             }
-            budget.bytes_left -= size;
             Ok(json)
         }
     }
@@ -432,6 +525,7 @@ fn encode_table(
     ctx: &WorldRef,
     table: &Table,
     depth: usize,
+    height: usize,
     budget: &mut Budget,
 ) -> mlua::Result<Json> {
     #[derive(PartialEq, Eq, Hash)]
@@ -449,7 +543,15 @@ fn encode_table(
         if length > budget.items_left {
             return Err(error("Remote array exceeds item limit"));
         }
+        if budget.send {
+            // The container's type byte and item count.
+            budget.take_bytes(6)?;
+        }
         if length > 0 {
+            // Roblox pushes each item onto the Lua stack before converting it.
+            if budget.send && height + 1 >= ROBLOX_BRIDGE_STACK {
+                return Err(error(ROBLOX_BRIDGE_STACK_ERROR));
+            }
             let mut array = Vec::with_capacity(length);
             for i in 1..=length {
                 array.push(encode_remote(
@@ -457,6 +559,7 @@ fn encode_table(
                     ctx,
                     &table.raw_get::<Value>(i)?,
                     depth + 1,
+                    height + 1,
                     budget,
                 )?);
             }
@@ -469,10 +572,7 @@ fn encode_table(
                 let (unique, encoded_key) = match key {
                     Value::String(s) => {
                         let bytes = s.as_bytes();
-                        if bytes.len() > budget.bytes_left {
-                            return Err(error("Remote argument exceeds byte limit"));
-                        }
-                        budget.bytes_left -= bytes.len();
+                        budget.take_bytes(bytes.len() + if budget.send { 5 } else { 0 })?;
                         match std::str::from_utf8(&bytes) {
                             Ok(text) => {
                                 let owned = text.to_owned();
@@ -505,7 +605,11 @@ fn encode_table(
                         "Remote dictionary keys collide after string conversion",
                     ));
                 }
-                let encoded_value = encode_remote(lua, ctx, &value, depth + 1, budget)?;
+                // Roblox has the key and the value on the Lua stack here.
+                if budget.send && height + 2 >= ROBLOX_BRIDGE_STACK {
+                    return Err(error(ROBLOX_BRIDGE_STACK_ERROR));
+                }
+                let encoded_value = encode_remote(lua, ctx, &value, depth + 1, height + 2, budget)?;
                 entries.push(json!([encoded_key, encoded_value]));
                 if entries.len() > budget.items_left {
                     return Err(error("Remote dictionary exceeds item limit"));
@@ -791,13 +895,23 @@ pub(super) fn encode_args(lua: &Lua, ctx: &WorldRef, args: &MultiValue) -> mlua:
     if args.len() > MAX_ARGUMENTS {
         return Err(error("RemoteEvent argument or queue limit exceeded"));
     }
-    let mut budget = Budget {
-        bytes_left: MAX_ARGUMENT_BYTES,
-        items_left: MAX_ITEMS,
-        ancestors: HashSet::new(),
-    };
+    let mut budget = Budget::new();
     args.iter()
-        .map(|v| encode_remote(lua, ctx, v, 0, &mut budget))
+        .map(|v| encode_remote(lua, ctx, v, 0, 0, &mut budget))
+        .collect()
+}
+/// A FireServer/InvokeServer's arguments, converted as a Roblox client
+/// converts them: any number of arguments, tables as deep and as large as the
+/// Lua stack limit and Roblox's send limits allow, with a table item failing
+/// "Max lua stack size reached" where Roblox's does (`self` and every argument
+/// are on the stack). The only limit of Rove's own is the call's size on the
+/// wire, SEND_WIRE_BYTES.
+fn encode_send_args(lua: &Lua, ctx: &WorldRef, args: &MultiValue) -> mlua::Result<Vec<Json>> {
+    let mut budget = Budget::send();
+    let height = 1 + args.len();
+    budget.take_bytes(5)?;
+    args.iter()
+        .map(|v| encode_remote(lua, ctx, v, 0, height, &mut budget))
         .collect()
 }
 /// What one FireServer/InvokeServer may carry on a Roblox client: Roblox's
@@ -929,30 +1043,19 @@ fn roblox_send(args: &MultiValue) -> RobloxSend {
 }
 
 /// The arguments of a FireServer/InvokeServer: encoded for the transport, or
-/// what a Roblox client does instead of sending them. Rove's own transport
-/// limits (argument count, items, bytes) are far below Roblox's, so only a
-/// call they refuse is checked against Roblox's conversion and send limits;
-/// calls within them take no extra pass (within Rove's limits Roblox's
-/// conversion cannot fail either: at most 257 values plus 2 per level of
-/// MAX_DEPTH are on the stack).
+/// what a Roblox client does instead of sending them. The encoder applies
+/// Roblox's conversion (including the Lua stack limit) itself, so a call it
+/// accepts is one Roblox sends; only a call it refuses is walked again to
+/// tell Roblox's outcome (a conversion error, or a send that disconnects)
+/// from a limit of Rove's own transport.
 enum SendArguments {
     Encoded(Vec<Json>),
     /// Roblox's own error for the call, raised as it is.
     Fails(&'static str),
     Disconnects(String),
 }
-fn send_arguments(
-    lua: &Lua,
-    ctx: &WorldRef,
-    args: &MultiValue,
-    too_many: &str,
-) -> mlua::Result<SendArguments> {
-    let encoded = if args.len() > MAX_ARGUMENTS {
-        Err(error(too_many))
-    } else {
-        encode_args(lua, ctx, args)
-    };
-    match encoded {
+fn send_arguments(lua: &Lua, ctx: &WorldRef, args: &MultiValue) -> mlua::Result<SendArguments> {
+    match encode_send_args(lua, ctx, args) {
         Ok(values) => Ok(SendArguments::Encoded(values)),
         Err(failure) => match roblox_send(args) {
             RobloxSend::Fails(message) => Ok(SendArguments::Fails(message)),
@@ -1001,13 +1104,15 @@ fn log_outgoing(ctx: &WorldRef, method: &str, id: &str, arguments: &Json) {
     };
     crate::save_game::log_remote(json!({"dir": "out", "method": method, "remote": path, "arguments": arguments}));
 }
+
+
 fn fire_server(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     received_node(ctx, id, &["RemoteEvent", "UnreliableRemoteEvent"])?;
     let queued = effect_len(ctx, "remote_server_events");
     if queued >= MAX_EVENT_QUEUE_ROWS {
         return Err(error("RemoteEvent argument or queue limit exceeded"));
     }
-    let arguments = match send_arguments(lua, ctx, &args, "RemoteEvent argument or queue limit exceeded")? {
+    let arguments = match send_arguments(lua, ctx, &args)? {
         SendArguments::Encoded(values) => values,
         SendArguments::Fails(message) => return Err(error(message)),
         SendArguments::Disconnects(message) => {
@@ -1047,7 +1152,7 @@ fn invoke_server(
     if effect_len(ctx, "remote_server_calls") >= MAX_QUEUE_ROWS {
         return Err(error("RemoteFunction argument or pending limit exceeded"));
     }
-    let encoded = match send_arguments(lua, ctx, &args, "RemoteFunction argument or pending limit exceeded") {
+    let encoded = match send_arguments(lua, ctx, &args) {
         Ok(SendArguments::Encoded(values)) => Some(values),
         Ok(SendArguments::Fails(message)) => return Err(error(message)),
         Ok(SendArguments::Disconnects(message)) => {
@@ -1056,7 +1161,6 @@ fn invoke_server(
             crate::session_control::request_send_error(message);
             None
         }
-        Err(e) if args.len() > MAX_ARGUMENTS => return Err(e),
         Err(e) => return Err(error(format!("InvokeServer arguments: {e}"))),
     };
     if crate::save_game::enabled() {
@@ -1654,14 +1758,10 @@ pub fn collect_client_invocations(
                 } else {
                     let mut values_json = Vec::with_capacity(values_out.len());
                     let mut remaining = MAX_ITEMS;
-                    let mut budget = Budget {
-                        bytes_left: MAX_ARGUMENT_BYTES,
-                        items_left: MAX_ITEMS,
-                        ancestors: HashSet::new(),
-                    };
+                    let mut budget = Budget::new();
                     let mut failed = None;
                     for value in values_out.iter() {
-                        match encode_remote(lua, ctx, value, 0, &mut budget) {
+                        match encode_remote(lua, ctx, value, 0, 0, &mut budget) {
                             Ok(v) => {
                                 if let Err(e) = validate_remote_json(&v, 0, &mut remaining) {
                                     failed = Some(e.to_string());

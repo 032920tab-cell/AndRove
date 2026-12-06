@@ -2815,3 +2815,32 @@ fn expanded_received_wrappers_compact_back_to_records_with_the_same_reads() {
     assert_eq!(world.borrow_mut().nodes.compact_wrappers(usize::MAX), 1);
     assert_eq!(reads(&world), before);
 }
+
+#[test]
+fn terrain_is_always_anchored_as_on_roblox() {
+    // Servers send Terrain without Anchored; Roblox reads true and ignores a write.
+    let snapshot = json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{}},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}},
+        {"id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws","properties":{}},
+        {"id":"part","class_name":"Part","name":"Part","parent":"ws","properties":{"Anchored":false}}
+    ]});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    super::signals::install(&lua, &world).unwrap();
+    super::world::install(&lua, &world).unwrap();
+    let result: bool = lua
+        .load(
+            r#"
+        local t=workspace:FindFirstChild("Terrain")
+        assert(t.Anchored==true, "received Terrain reads anchored")
+        local ok=pcall(function() t.Anchored=false end)
+        assert(ok and t.Anchored==true, "a write is ignored")
+        assert(workspace:FindFirstChild("Part").Anchored==false, "other parts keep their value")
+        return true
+    "#,
+        )
+        .eval()
+        .unwrap();
+    assert!(result);
+}
