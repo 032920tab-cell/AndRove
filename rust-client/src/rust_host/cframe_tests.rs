@@ -344,7 +344,7 @@ fn codec_decodes_without_calling_replaceable_constructor_and_round_trips() {
         panic!("decoded CFrame should be userdata")
     };
     assert_eq!(
-        *ud.borrow::<CFrameValue>().unwrap(),
+        userdata_value(&ud).unwrap(),
         CFrameValue::new([2., 3., 4.], [1., 0., 0., 0., 1., 0., 0., 0., 1.])
     );
     assert_json_close(&encode(&ud).unwrap().unwrap(), &input);
@@ -354,7 +354,7 @@ fn codec_decodes_without_calling_replaceable_constructor_and_round_trips() {
     };
     // A compact rotation id is a known rotation (Roblox's table, matched by
     // physics) and encodes back in its received form.
-    let c = partial_ud.borrow::<CFrameValue>().unwrap();
+    let c = userdata_value(&partial_ud).unwrap();
     assert!(c.rotation_known);
     drop(c);
     assert_eq!(encode(&partial_ud).unwrap().unwrap(), partial);
@@ -362,7 +362,7 @@ fn codec_decodes_without_calling_replaceable_constructor_and_round_trips() {
     let Value::UserData(unknown_ud) = decode(&lua, &unknown).unwrap() else {
         panic!()
     };
-    assert!(!unknown_ud.borrow::<CFrameValue>().unwrap().rotation_known);
+    assert!(!userdata_value(&unknown_ud).unwrap().rotation_known);
     assert_eq!(encode(&unknown_ud).unwrap().unwrap(), unknown);
 }
 
@@ -386,4 +386,36 @@ fn assert_json_close(left: &serde_json::Value, right: &serde_json::Value) {
         }
         _ => assert_eq!(left, right),
     }
+}
+
+#[test]
+fn compact_cframe_userdata_gives_back_exactly_what_it_was_made_from() {
+    let lua = mlua::Lua::new();
+    let cases = [
+        // float32 components: the compact form, no extra
+        (CFrameValue::new([1.5, -2.0, 3.25], [1., 0., 0., 0., 1., 0., 0., 0., 1.]), false),
+        (CFrameValue::new([0.1f32 as f64, f64::INFINITY, -0.0], [f64::NAN, 0., 0., 0., 1., 0., 0., 0., 1.]), false),
+        // not float32 values: kept exactly
+        (CFrameValue::new([0.1, 1e300, 3.0], [1., 0., 0., 0., 1., 0., 0., 0., 1.]), true),
+        (CFrameValue::new([1.0, 2.0, 3.0], [0.1, 0., 0., 0., 1., 0., 0., 0., f64::from_bits(0x7ff8_0000_0000_0001)]), true),
+    ];
+    for (value, needs_extra) in cases {
+        let ud = new_userdata(&lua, value.clone()).unwrap();
+        let back = userdata_value(&ud).unwrap();
+        let bits = |c: &CFrameValue| c.position.iter().chain(&c.rotation).map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&back), bits(&value));
+        assert!(back.rotation_known && back.source.is_null());
+        assert_eq!(ud.borrow::<CFrameUd>().unwrap().extra.is_some(), needs_extra);
+    }
+    // Unknown rotation and a received wire form keep their source.
+    let mut unknown = CFrameValue::new([1., 2., 3.], [1., 0., 0., 0., 1., 0., 0., 0., 1.]);
+    unknown.rotation_known = false;
+    unknown.source = json!({"position":[1,2,3],"rotation_id":99});
+    let ud = new_userdata(&lua, unknown.clone()).unwrap();
+    let back = userdata_value(&ud).unwrap();
+    assert!(!back.rotation_known);
+    assert_eq!(back.source, unknown.source);
+    assert_eq!(encode(&ud).unwrap().unwrap(), json!({"$cframe":{"position":[1,2,3],"rotation_id":99}}));
+    // The common value is small: mlua keeps it in its own allocation.
+    assert!(std::mem::size_of::<CFrameUd>() <= 56);
 }

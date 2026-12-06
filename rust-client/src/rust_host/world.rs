@@ -7513,7 +7513,7 @@ fn try_luau_property_from_stub(
     if key == "CFrame" && !class_is_a(class_name, "Attachment") {
         if let Some((pos, rot)) = projected.projected_cframe() {
             return Some(
-                lua.create_userdata(super::cframe::CFrameValue::new(pos, rot).to_f32())
+                super::cframe::new_userdata(lua, super::cframe::CFrameValue::new(pos, rot).to_f32())
                     .map(Value::UserData),
             );
         }

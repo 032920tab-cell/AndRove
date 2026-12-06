@@ -49,6 +49,125 @@ impl CFrameValue {
     }
 }
 
+/// A CFrame as a Luau value holds it. mlua keeps a userdata's value in its own
+/// allocation, which the Luau collector does not count, so scripts that make
+/// CFrames every frame (cameras, character and tween scripts) leave many of
+/// them waiting for a collection: in Natural Disaster Survival they were the
+/// largest item on the VM thread (~16 MB). Every CFrame made for Luau is
+/// rounded to float32 first (`to_f32`), so the twelve components are kept as
+/// float32: 56 bytes instead of 136. Anything that is not exactly that (a
+/// component that is not a float32 value, an unknown rotation, a received wire
+/// form kept for encoding) is kept as is in `extra`, so `value()` always gives
+/// back exactly the `CFrameValue` it was made from.
+pub struct CFrameUd {
+    /// Position, then the rotation matrix row by row.
+    values: [f32; 12],
+    extra: Option<Box<CFrameExtra>>,
+}
+
+struct CFrameExtra {
+    /// The exact components, when one of them is not a float32 value.
+    wide: Option<[f64; 12]>,
+    rotation_known: bool,
+    source: Json,
+}
+
+impl From<CFrameValue> for CFrameUd {
+    fn from(c: CFrameValue) -> Self {
+        let mut values = [0f32; 12];
+        let mut exact = true;
+        for (out, v) in values.iter_mut().zip(c.position.iter().chain(c.rotation.iter())) {
+            *out = *v as f32;
+            exact &= (*out as f64).to_bits() == v.to_bits();
+        }
+        let extra = if exact && c.rotation_known && c.source.is_null() {
+            None
+        } else {
+            let wide = (!exact).then(|| {
+                let mut wide = [0f64; 12];
+                wide[..3].copy_from_slice(&c.position);
+                wide[3..].copy_from_slice(&c.rotation);
+                wide
+            });
+            Some(Box::new(CFrameExtra { wide, rotation_known: c.rotation_known, source: c.source }))
+        };
+        Self { values, extra }
+    }
+}
+
+impl CFrameUd {
+    #[inline]
+    fn component(&self, index: usize) -> f64 {
+        match self.extra.as_deref().and_then(|extra| extra.wide.as_ref()) {
+            Some(wide) => wide[index],
+            None => self.values[index] as f64,
+        }
+    }
+    #[inline]
+    pub fn position(&self) -> [f64; 3] {
+        std::array::from_fn(|i| self.component(i))
+    }
+    #[inline]
+    pub fn rotation(&self) -> [f64; 9] {
+        std::array::from_fn(|i| self.component(3 + i))
+    }
+    #[inline]
+    pub fn rotation_known(&self) -> bool {
+        self.extra.as_deref().is_none_or(|extra| extra.rotation_known)
+    }
+    #[inline]
+    fn source_is_null(&self) -> bool {
+        self.extra.as_deref().is_none_or(|extra| extra.source.is_null())
+    }
+    /// The exact value this was made from.
+    pub fn value(&self) -> CFrameValue {
+        CFrameValue {
+            position: self.position(),
+            rotation: self.rotation(),
+            rotation_known: self.rotation_known(),
+            source: self.extra.as_deref().map_or(Json::Null, |extra| extra.source.clone()),
+        }
+    }
+}
+
+impl PartialEq for CFrameUd {
+    fn eq(&self, other: &Self) -> bool {
+        self.position() == other.position()
+            && self.rotation() == other.rotation()
+            && self.rotation_known() == other.rotation_known()
+    }
+}
+
+/// The CFrame a userdata holds, if it is one.
+pub(crate) fn userdata_value(u: &AnyUserData) -> mlua::Result<CFrameValue> {
+    Ok(u.borrow::<CFrameUd>()?.value())
+}
+
+/// Whether a userdata is a CFrame.
+pub(crate) fn is_cframe(u: &AnyUserData) -> bool {
+    u.borrow::<CFrameUd>().is_ok()
+}
+
+/// A Luau CFrame holding exactly `c` (round it with `to_f32` first where a
+/// script-visible CFrame is made).
+pub(crate) fn new_userdata(lua: &Lua, c: CFrameValue) -> mlua::Result<AnyUserData> {
+    lua.create_userdata(CFrameUd::from(c))
+}
+
+trait KnownRotation {
+    fn known(&self) -> bool;
+}
+impl KnownRotation for CFrameValue {
+    fn known(&self) -> bool {
+        self.rotation_known
+    }
+}
+impl KnownRotation for CFrameUd {
+    fn known(&self) -> bool {
+        self.rotation_known()
+    }
+}
+
 fn err(s: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(s.into())
 }
@@ -58,9 +177,9 @@ const IDENTITY_ROT: [f64; 9] = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
 fn frame_pose(v: &Value) -> mlua::Result<([f64; 3], [f64; 9])> {
     match v {
         Value::UserData(u) => {
-            let c = u.borrow::<CFrameValue>()?;
-            require_rotation(&c)?;
-            Ok((c.position, c.rotation))
+            let c = u.borrow::<CFrameUd>()?;
+            require_rotation(&*c)?;
+            Ok((c.position(), c.rotation()))
         }
         _ => Err(err("CFrame expected")),
     }
@@ -77,8 +196,8 @@ fn native(v: [f64; 3]) -> Value {
     Value::Vector(Vector::new(v[0] as f32, v[1] as f32, v[2] as f32))
 }
 #[inline]
-fn require_rotation(c: &CFrameValue) -> mlua::Result<()> {
-    if c.rotation_known {
+fn require_rotation(c: &impl KnownRotation) -> mlua::Result<()> {
+    if c.known() {
         Ok(())
     } else {
         Err(err("CFrame rotation metadata is unavailable"))
@@ -802,24 +921,24 @@ fn ordered_euler_result(r: [f64; 9], order: usize) -> mlua::Result<(f64, f64, f6
     Ok(ordered_euler_xyz(r, order))
 }
 fn make_userdata(lua: &Lua, c: CFrameValue) -> mlua::Result<Value> {
-    Ok(Value::UserData(lua.create_userdata(c.to_f32())?))
+    Ok(Value::UserData(new_userdata(lua, c.to_f32())?))
 }
 
-impl UserData for CFrameValue {
+impl UserData for CFrameUd {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "CFrame");
-        f.add_field_method_get("Position", |_, c| Ok(native(c.position)));
+        f.add_field_method_get("Position", |_, c| Ok(native(c.position())));
         // Lowercase alias used by builtin camera/poppercam scripts.
-        f.add_field_method_get("p", |_, c| Ok(native(c.position)));
-        f.add_field_method_get("X", |_, c| Ok(c.position[0]));
-        f.add_field_method_get("Y", |_, c| Ok(c.position[1]));
-        f.add_field_method_get("Z", |_, c| Ok(c.position[2]));
-        f.add_field_method_get("x", |_, c| Ok(c.position[0]));
-        f.add_field_method_get("y", |_, c| Ok(c.position[1]));
-        f.add_field_method_get("z", |_, c| Ok(c.position[2]));
+        f.add_field_method_get("p", |_, c| Ok(native(c.position())));
+        f.add_field_method_get("X", |_, c| Ok(c.position()[0]));
+        f.add_field_method_get("Y", |_, c| Ok(c.position()[1]));
+        f.add_field_method_get("Z", |_, c| Ok(c.position()[2]));
+        f.add_field_method_get("x", |_, c| Ok(c.position()[0]));
+        f.add_field_method_get("y", |_, c| Ok(c.position()[1]));
+        f.add_field_method_get("z", |_, c| Ok(c.position()[2]));
         f.add_field_method_get("Rotation", |lua, c| {
             require_rotation(c)?;
-            make_userdata(lua, CFrameValue::new([0.; 3], c.rotation))
+            make_userdata(lua, CFrameValue::new([0.; 3], c.rotation()))
         });
         for (name, axis) in [
             ("XVector", 0usize),
@@ -831,15 +950,15 @@ impl UserData for CFrameValue {
             f.add_field_method_get(name, move |_, c| {
                 require_rotation(c)?;
                 Ok(native([
-                    c.rotation[axis],
-                    c.rotation[3 + axis],
-                    c.rotation[6 + axis],
+                    c.rotation()[axis],
+                    c.rotation()[3 + axis],
+                    c.rotation()[6 + axis],
                 ]))
             });
         }
         f.add_field_method_get("LookVector", |_, c| {
             require_rotation(c)?;
-            Ok(native([-c.rotation[2], -c.rotation[5], -c.rotation[8]]))
+            Ok(native([-c.rotation()[2], -c.rotation()[5], -c.rotation()[8]]))
         });
         // Lowercase aliases used by builtin camera scripts.
         for (name, axis) in [
@@ -852,30 +971,31 @@ impl UserData for CFrameValue {
             f.add_field_method_get(name, move |_, c| {
                 require_rotation(c)?;
                 Ok(native([
-                    c.rotation[axis],
-                    c.rotation[3 + axis],
-                    c.rotation[6 + axis],
+                    c.rotation()[axis],
+                    c.rotation()[3 + axis],
+                    c.rotation()[6 + axis],
                 ]))
             });
         }
         f.add_field_method_get("lookVector", |_, c| {
             require_rotation(c)?;
-            Ok(native([-c.rotation[2], -c.rotation[5], -c.rotation[8]]))
+            Ok(native([-c.rotation()[2], -c.rotation()[5], -c.rotation()[8]]))
         });
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         // Roblox prints all twelve components (position, then the rotation
         // matrix row by row) as 32-bit floats with 9 significant digits.
         m.add_meta_method(MetaMethod::ToString, |_, c, ()| {
-            let r = c.rotation;
+            let r = c.rotation();
+            let p = c.position();
             let parts = [
-                c.position[0], c.position[1], c.position[2],
+                p[0], p[1], p[2],
                 r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8],
             ];
             Ok(parts.iter().map(|v| roblox_float_text(*v)).collect::<Vec<_>>().join(", "))
         });
         m.add_meta_method(MetaMethod::Eq, |_, a, b: AnyUserData| {
-            Ok(b.borrow::<CFrameValue>().map(|b| a == &*b).unwrap_or(false))
+            Ok(b.borrow::<CFrameUd>().map(|b| a == &*b).unwrap_or(false))
         });
         m.add_meta_method(
             MetaMethod::NewIndex,
@@ -891,7 +1011,7 @@ impl UserData for CFrameValue {
                     Ok(native([p[0] + ap[0], p[1] + ap[1], p[2] + ap[2]]))
                 }
                 other => {
-                    let is_cframe = matches!(&other, Value::UserData(u) if u.borrow::<CFrameValue>().is_ok());
+                    let is_cframe = matches!(&other, Value::UserData(u) if is_cframe(u));
                     if !is_cframe {
                         return Err(err(format!(
                             "invalid argument #2 (Vector3 expected, got {})",
@@ -915,7 +1035,7 @@ impl UserData for CFrameValue {
                     )));
                 }
                 let o = vector(&right)?;
-                let a = u.borrow::<CFrameValue>()?;
+                let a = userdata_value(u)?;
                 let pos = [
                     a.position[0] + sign * o[0],
                     a.position[1] + sign * o[1],
@@ -1101,7 +1221,7 @@ impl UserData for CFrameValue {
 
 fn cframe_userdata(value: &Value) -> Option<&AnyUserData> {
     match value {
-        Value::UserData(u) if u.borrow::<CFrameValue>().is_ok() => Some(u),
+        Value::UserData(u) if is_cframe(u) => Some(u),
         _ => None,
     }
 }
@@ -1109,9 +1229,9 @@ fn cframe_userdata(value: &Value) -> Option<&AnyUserData> {
 /// argument #2 to 'ToWorldSpace' (CFrame expected, got number)".
 fn check_cframe(lua: &Lua, args: &MultiValue, index: usize, function: &str) -> mlua::Result<CFrameValue> {
     if let Some(u) = args.get(index).and_then(cframe_userdata) {
-        let c = u.borrow::<CFrameValue>()?;
-        require_rotation(&c)?;
-        return Ok(CFrameValue::new(c.position, c.rotation));
+        let c = u.borrow::<CFrameUd>()?;
+        require_rotation(&*c)?;
+        return Ok(CFrameValue::new(c.position(), c.rotation()));
     }
     Err(super::arg_cast::type_error(lua, args, index, function, "CFrame"))
 }
@@ -1122,9 +1242,9 @@ fn reflect_cframe(lua: &Lua, args: &MultiValue, index: usize) -> mlua::Result<CF
         None | Some(Value::Nil) => Err(err(format!("Argument {} missing or nil", index + 1))),
         Some(value) => match cframe_userdata(value) {
             Some(u) => {
-                let c = u.borrow::<CFrameValue>()?;
-                require_rotation(&c)?;
-                Ok(CFrameValue::new(c.position, c.rotation))
+                let c = u.borrow::<CFrameUd>()?;
+                require_rotation(&*c)?;
+                Ok(CFrameValue::new(c.position(), c.rotation()))
             }
             None => Err(err(format!(
                 "Unable to cast {} to CoordinateFrame",
@@ -1280,7 +1400,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             make_userdata(lua, CFrameValue::new([0.; 3], rotation_between(from, to)))
         })?,
     )?;
-    t.set("identity", lua.create_userdata(CFrameValue::identity())?)?;
+    t.set("identity", new_userdata(lua, CFrameValue::identity())?)?;
     t.set_readonly(true);
     lua.globals().set("CFrame", t)?;
     super::values::register_codec(
@@ -1503,7 +1623,7 @@ fn decode(lua: &Lua, j: &Json) -> mlua::Result<Value> {
             source: raw.clone(),
         }
     };
-    Ok(Value::UserData(lua.create_userdata(c.to_f32())?))
+    Ok(Value::UserData(new_userdata(lua, c.to_f32())?))
 }
 // A property's numeric rotation is a rotation id (36 values), not the physics
 // packets' 24-value selector, so property values are decoded here first.
@@ -1579,24 +1699,24 @@ fn rotation_ids_name_the_axis_aligned_rotations() {
 }
 
 fn encode(u: &AnyUserData) -> mlua::Result<Option<Json>> {
-    let Ok(c) = u.borrow::<CFrameValue>() else {
+    let Ok(c) = u.borrow::<CFrameUd>() else {
         return Ok(None);
     };
     // CFrames are immutable, so a value that still carries its received wire
     // form (compact rotation id or packed quaternion) is unchanged.
-    let raw = if c.rotation_known && c.source.is_null() {
+    let raw = if c.rotation_known() && c.source_is_null() {
         let mut inner = serde_json::Map::new();
         inner.insert(
             "position".to_owned(),
-            Json::Array(c.position.map(json_num_out).to_vec()),
+            Json::Array(c.position().map(json_num_out).to_vec()),
         );
         inner.insert(
             "rotation".to_owned(),
-            Json::Array(c.rotation.map(json_num_out).to_vec()),
+            Json::Array(c.rotation().map(json_num_out).to_vec()),
         );
         Json::Object(inner)
     } else {
-        c.source.clone()
+        c.value().source
     };
     let mut outer = serde_json::Map::new();
     outer.insert("$cframe".to_owned(), raw);

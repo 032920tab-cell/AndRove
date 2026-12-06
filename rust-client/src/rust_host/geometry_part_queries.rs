@@ -200,7 +200,7 @@ pub(super) fn finite_cframe_arg(lua: &Lua, value: &Value) -> mlua::Result<CFrame
     let Value::UserData(ud) = value else {
         return Err(err("CFrame expected"));
     };
-    let Ok(cf) = ud.borrow::<CFrameValue>() else {
+    let Ok(cf) = crate::rust_host::cframe::userdata_value(ud) else {
         return Err(err("CFrame expected"));
     };
     if cf.rotation_known {
@@ -1807,7 +1807,7 @@ fn blockcast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
     validate_root(ctx, root, "Blockcast")?;
     // Roblox's argument rules and messages (checked on a server).
     if let Value::UserData(ud) = &arg0 {
-        if let Ok(cf) = ud.borrow::<CFrameValue>() {
+        if let Ok(cf) = crate::rust_host::cframe::userdata_value(ud) {
             if !cf.position.iter().chain(cf.rotation.iter()).all(|v| v.is_finite()) {
                 return Err(err("Invalid CFrame. Must contain finite values."));
             }
