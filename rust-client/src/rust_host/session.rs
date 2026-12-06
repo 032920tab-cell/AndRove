@@ -398,6 +398,7 @@ impl Vm {
         super::actors::set_memory_limit(&lua, memory as usize * 1024 * 1024)
             .map_err(|e| e.to_string())?;
         let started = Instant::now();
+        crate::memory_maintenance::start_cold_page_release();
         Ok(Self {
             deferred_receipts: Vec::new(),
             deferred_receipt_bytes: 0,
