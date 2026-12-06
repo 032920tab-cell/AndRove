@@ -7537,7 +7537,7 @@ fn service_is_live(ctx: &WorldRef, id: &str, expected_class: &str) -> bool {
     world.nodes.class_name(id) == Some(expected_class) && world.nodes.is_live(id)
 }
 
-fn fire_service_signal(
+pub(super) fn fire_service_signal(
     lua: &Lua,
     ctx: &WorldRef,
     id: &str,
@@ -7640,7 +7640,7 @@ fn validate_optional_purchase_tail(
     Ok(())
 }
 
-fn player_user_id(ctx: &WorldRef, player_id: &str) -> i64 {
+pub(super) fn player_user_id(ctx: &WorldRef, player_id: &str) -> i64 {
     world::get_property(ctx, player_id, "UserId")
         .ok()
         .and_then(|v| {
@@ -7841,18 +7841,8 @@ fn marketplace_service_method(
             }
             let player_id = live_player_arg(ctx, values.first(), method)?;
             let pass_id = nonnegative_i64_arg(values.get(1), method, "gamePassId")?;
-            let player_inst = world::instance(lua, ctx, &player_id)?;
-            fire_service_signal(
-                lua,
-                ctx,
-                id,
-                "PromptGamePassPurchaseFinished",
-                MultiValue::from_vec(vec![
-                    player_inst,
-                    Value::Integer(pass_id),
-                    Value::Boolean(false),
-                ]),
-            )?;
+            // Declined at once unless the session's purchase policy holds it.
+            super::purchase_prompts::handle_prompt(lua, ctx, id, crate::purchases::Kind::GamePass, &player_id, pass_id)?;
         }
         "PromptProductPurchase" => {
             if values.len() < 2 || values.len() > 4 {
@@ -7865,18 +7855,8 @@ fn marketplace_service_method(
             let player_id = live_player_arg(ctx, values.first(), method)?;
             let product_id = nonnegative_i64_arg(values.get(1), method, "productId")?;
             validate_optional_purchase_tail(&values, method)?;
-            let uid = player_user_id(ctx, &player_id);
-            fire_service_signal(
-                lua,
-                ctx,
-                id,
-                "PromptProductPurchaseFinished",
-                MultiValue::from_vec(vec![
-                    Value::Integer(uid),
-                    Value::Integer(product_id),
-                    Value::Boolean(false),
-                ]),
-            )?;
+            // Declined at once unless the session's purchase policy holds it.
+            super::purchase_prompts::handle_prompt(lua, ctx, id, crate::purchases::Kind::Product, &player_id, product_id)?;
         }
         "PromptBundlePurchase" => {
             if values.len() != 2 {

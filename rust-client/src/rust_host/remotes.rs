@@ -1507,6 +1507,10 @@ pub fn process_delta_events(
             report.unresolved += 1;
             continue;
         }
+        if class == "MarketplaceService" {
+            // A purchase prompt the server opened (under a purchase policy).
+            super::purchase_prompts::server_prompt(lua, ctx, id, name, args)?;
+        }
         if class == "RemoteFunction" && name == "RemoteOnInvokeClient" {
             if args.len() != 2 {
                 return Err(error("invalid RemoteOnInvokeClient request"));

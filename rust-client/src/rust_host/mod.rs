@@ -5,6 +5,7 @@ pub use rove_runtime_sys::mlua as lua_api;
 
 pub mod actor_io;
 mod utf8_ext;
+mod purchase_prompts;
 mod smooth_damp;
 pub mod actor_shadow;
 mod actor_movement;
@@ -136,6 +137,7 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     instance_helpers::install(lua, ctx)?;
     interactions::install(lua, ctx)?;
     reflected_signals::install(lua, ctx)?;
+    purchase_prompts::install(lua, ctx)?;
     styling::install(lua, ctx)?;
     text_chat::install(lua, ctx)?;
     reflection::install(lua, ctx)?;

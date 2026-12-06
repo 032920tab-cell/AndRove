@@ -322,6 +322,10 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                         let started = std::time::Instant::now();
                         let resolver = crate::join_coordinator::TeleportResolver::spawn(
                             session.fork().map_err(safe_session_error)?, user_id, cancellation.clone());
+                        // ROVE_PURCHASES: this client may buy developer products within the policy.
+                        let purchases = crate::purchases::PurchasePolicy::from_env()?;
+                        crate::purchases::configure(purchases.clone(), session.fork().map_err(safe_session_error)?,
+                            user_id, allocation.place_id, None, None);
                         let mut live = crate::live_session::run_with_options(
                             &allocation,
                             seconds,
@@ -360,6 +364,8 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                                             crate::engine_services::local_text::default_content_root(), asset_session.with_asset_place(next.place_id)))));
                                     let resolver = crate::join_coordinator::TeleportResolver::spawn(
                                         session.fork().map_err(safe_session_error)?, user_id, cancellation.clone());
+                                    crate::purchases::configure(purchases.clone(), session.fork().map_err(safe_session_error)?,
+                                        user_id, next.place_id, None, None);
                                     let previous = std::mem::replace(&mut live,
                                         crate::live_session::run_with_options(&next, left, config, physics)?);
                                     drop(resolver);
@@ -383,6 +389,10 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                         if !hops.is_empty() {
                             ready["teleports"] = json!(hops);
                         }
+                        if purchases.is_some() {
+                            ready["purchases"] = crate::purchases::status();
+                        }
+                        crate::purchases::clear();
                         ready["ok"] = live["ok"].clone();
                         ready["stage"] = live["stage"].clone();
                         ready["game_authentication_attempted"] =

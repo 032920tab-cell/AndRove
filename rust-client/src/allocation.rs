@@ -218,6 +218,17 @@ impl RobloxSession {
         self
     }
 
+    /// Whether this session's cookie is the one saved in `path` (the
+    /// owner's own account files), compared without exposing either.
+    pub fn cookie_matches_file(&self, path: &std::path::Path) -> bool {
+        let Ok(text) = std::fs::read_to_string(path) else { return false };
+        let mut saved = text.trim();
+        if let Some(value) = saved.strip_prefix(".ROBLOSECURITY=") {
+            saved = value.trim_end_matches(';');
+        }
+        !saved.is_empty() && saved == self.cookie.expose()
+    }
+
     pub fn request(
         &mut self,
         host: &str,
@@ -226,6 +237,69 @@ impl RobloxSession {
         payload: Option<&Value>,
         csrf_retry: bool,
     ) -> Result<HttpReply, SessionError> {
+        self.request_with_headers(host, path, method, payload, csrf_retry, &[])
+    }
+
+    fn headers(&self, host: &str, has_body: bool, extra: &[(&str, String)], redact: bool) -> Vec<(String, String)> {
+        let mut headers = vec![
+            (
+                "Cookie".into(),
+                if redact { ".ROBLOSECURITY=[redacted]".into() } else { format!(".ROBLOSECURITY={}", self.cookie.expose()) },
+            ),
+            ("Accept".into(), "application/json".into()),
+            // gamejoin rejects unknown agents with status 12 ("Game 211"),
+            // so claim the live desktop client identity on every call.
+            ("User-Agent".into(), crate::client_version::user_agent()),
+            ("Origin".into(), "https://www.roblox.com".into()),
+            ("Referer".into(), "https://www.roblox.com/".into()),
+            // Present on real client traffic; some endpoints key off them.
+            ("Accept-Language".into(), "en-US,en;q=0.9".into()),
+            ("Roblox-Browser-Asset-Request".into(), "false".into()),
+        ];
+        if has_body {
+            headers.push(("Content-Type".into(), "application/json".into()));
+        }
+        if let Some(place) = self.asset_place_id.filter(|_| host == "assetdelivery.roblox.com") {
+            headers.push(("Roblox-Place-Id".into(), place.to_string()));
+        }
+        for (key, value) in extra {
+            headers.push(((*key).to_owned(), value.clone()));
+        }
+        if let Some(token) = self.csrf.get(host) {
+            headers.push(("X-CSRF-TOKEN".into(), if redact { "[redacted]".into() } else { token.expose().to_owned() }));
+        } else if redact && host == "apis.roblox.com" {
+            headers.push(("X-CSRF-TOKEN".into(), "[redacted: taken from Roblox's 403 answer to the first try]".into()));
+        }
+        headers
+    }
+
+    /// The request `request_with_headers` would send, with the cookie and
+    /// anti-CSRF token redacted (a purchase's dry run).
+    pub fn preview_request(&self, host: &str, path: &str, method: &str, payload: Option<&Value>, extra: &[(&str, String)]) -> Value {
+        let headers: Vec<Value> = self
+            .headers(host, payload.is_some(), extra, true)
+            .into_iter()
+            .map(|(k, v)| json!([k, v]))
+            .collect();
+        json!({"method": method, "url": format!("https://{host}{path}"), "headers": headers, "body": payload})
+    }
+
+    /// `request` with extra headers the Roblox client sends on some calls
+    /// (`Roblox-Place-Id` on a purchase made in a game).
+    pub fn request_with_headers(
+        &mut self,
+        host: &str,
+        path: &str,
+        method: &str,
+        payload: Option<&Value>,
+        csrf_retry: bool,
+        extra: &[(&str, String)],
+    ) -> Result<HttpReply, SessionError> {
+        if extra.iter().any(|(key, value)| {
+            !key.starts_with("Roblox-") || value.is_empty() || value.len() > 256 || !value.bytes().all(|b| (33..=126).contains(&b))
+        }) {
+            return Err(SessionError::new("Request header is not allowed"));
+        }
         if !ALLOWED_HOSTS.contains(&host) || !valid_path(path) {
             return Err(SessionError::new("Request destination is not allowed"));
         }
@@ -243,30 +317,7 @@ impl RobloxSession {
             return Err(SessionError::new("Request payload exceeded the size limit"));
         }
         for attempt in 0..if csrf_retry { 2 } else { 1 } {
-            let mut headers = vec![
-                (
-                    "Cookie".into(),
-                    format!(".ROBLOSECURITY={}", self.cookie.expose()),
-                ),
-                ("Accept".into(), "application/json".into()),
-                // gamejoin rejects unknown agents with status 12 ("Game 211"),
-                // so claim the live desktop client identity on every call.
-                ("User-Agent".into(), crate::client_version::user_agent()),
-                ("Origin".into(), "https://www.roblox.com".into()),
-                ("Referer".into(), "https://www.roblox.com/".into()),
-                // Present on real client traffic; some endpoints key off them.
-                ("Accept-Language".into(), "en-US,en;q=0.9".into()),
-                ("Roblox-Browser-Asset-Request".into(), "false".into()),
-            ];
-            if body.is_some() {
-                headers.push(("Content-Type".into(), "application/json".into()));
-            }
-            if let Some(place) = self.asset_place_id.filter(|_| host == "assetdelivery.roblox.com") {
-                headers.push(("Roblox-Place-Id".into(), place.to_string()));
-            }
-            if let Some(token) = self.csrf.get(host) {
-                headers.push(("X-CSRF-TOKEN".into(), token.expose().to_owned()));
-            }
+            let headers = self.headers(host, body.is_some(), extra, false);
             let wire = self
                 .transport
                 .send(host, method, path, &headers, body.as_deref())?;
@@ -310,6 +361,35 @@ pub(crate) fn scripted_session(
             }
             let (status, body) = replies.remove(0);
             Ok(WireResponse { status, csrf: None, challenge: false, content_type: "application/json".into(), body: body.into_bytes() })
+        }
+    }
+    let log: Log = Arc::default();
+    let session = RobloxSession::with_transport("scripted-cookie", Box::new(Scripted(Mutex::new(replies), log.clone()))).unwrap();
+    (session, log)
+}
+
+/// One request a `scripted_web_session` saw: host, method, path, headers, body.
+#[cfg(test)]
+pub(crate) type ScriptedCall = (String, String, String, Vec<(String, String)>, Option<Vec<u8>>);
+
+/// Like `scripted_session`, for tests that check the host and Roblox's
+/// anti-CSRF handshake: each reply is (status, x-csrf-token header, body).
+#[cfg(test)]
+pub(crate) fn scripted_web_session(
+    replies: Vec<(u16, Option<String>, String)>,
+) -> (RobloxSession, std::sync::Arc<std::sync::Mutex<Vec<ScriptedCall>>>) {
+    use std::sync::{Arc, Mutex};
+    type Log = Arc<Mutex<Vec<ScriptedCall>>>;
+    struct Scripted(Mutex<Vec<(u16, Option<String>, String)>>, Log);
+    impl HttpTransport for Scripted {
+        fn send(&self, host: &str, method: &str, path: &str, headers: &[(String, String)], body: Option<&[u8]>) -> Result<WireResponse, SessionError> {
+            self.1.lock().unwrap().push((host.into(), method.into(), path.into(), headers.to_vec(), body.map(<[u8]>::to_vec)));
+            let mut replies = self.0.lock().unwrap();
+            if replies.is_empty() {
+                return Err(SessionError::new("no scripted reply"));
+            }
+            let (status, csrf, body) = replies.remove(0);
+            Ok(WireResponse { status, csrf, challenge: false, content_type: "application/json".into(), body: body.into_bytes() })
         }
     }
     let log: Log = Arc::default();
