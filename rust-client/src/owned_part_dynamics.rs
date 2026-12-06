@@ -101,10 +101,17 @@ fn acceleration(
     let Some(s) = servo else {
         return external;
     };
+    // A BodyVelocity is a velocity constraint, not a spring: each step it
+    // applies the force that brings the velocity (after gravity) exactly to
+    // the target, capped per axis by MaxForce. A real client holds sUNC's
+    // stage-2 Hand (a 6.72-mass part, BodyVelocity Velocity 0, MaxForce 4000,
+    // P 1250) at exactly the same position with zero velocity between
+    // CFrame writes (MacSploit capture, 6 Dec 2026: y -255.5215 for 935
+    // frames). A P-gain servo sags at -mass*gravity/P (-1.05 stud/s there),
+    // so P doesn't enter the solve.
     let a = std::array::from_fn(|i| {
         let free = v[i] + external[i] * dt;
-        let ratio = s.gain * dt / s.mass;
-        let required = s.gain / (1. + ratio) * (s.target[i] - free);
+        let required = s.mass * (s.target[i] - free) / dt;
         let end = free + dt / s.mass * required.clamp(-s.max_force[i], s.max_force[i]);
         (end - v[i]) / dt
     });
@@ -297,6 +304,42 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn body_velocity_holds_its_target_exactly_within_max_force() {
+        // sUNC's stage-2 Hand: mass 6.72, Velocity 0, MaxForce 4000, P 1250.
+        let hand = |gain: f64, max_y: f64| Servo {
+            target: [0.; 3],
+            max_force: [4000., max_y, 4000.],
+            gain,
+            mass: 6.72,
+        };
+        let start = PartFrame {
+            id: 1,
+            position: [0., -255.5215, 450.],
+            rotation: rove_client_core::physics::IDENTITY_ROTATION,
+            linear: [0.; 3],
+            angular: [0.; 3],
+        };
+        for gain in [1250., 10., 1e6] {
+            let mut frame = start.clone();
+            for _ in 0..600 {
+                frame = step(&frame, [2.; 3], 1. / 60., 196.2, Some(hand(gain, 4000.)), &[]).unwrap();
+            }
+            assert!((frame.position[1] + 255.5215).abs() < 1e-9, "P {gain}: {:?}", frame.position);
+            assert!(frame.linear.iter().all(|v| v.abs() < 1e-9), "P {gain}: {:?}", frame.linear);
+        }
+        // A slow part is brought to the target within one 1/240 s step when
+        // the force allows it (6.72 * (1 * 240 + 196.2) < 4000).
+        let mut moving = start.clone();
+        moving.linear = [0.3, -1., 0.];
+        let held = step(&moving, [2.; 3], 1. / 60., 196.2, Some(hand(1250., 4000.)), &[]).unwrap();
+        assert!(held.linear.iter().all(|v| v.abs() < 1e-9), "{:?}", held.linear);
+        // Too little force for the weight (6.72 * 196.2 = 1318.464): it sinks
+        // at gravity less MaxForce / mass.
+        let weak = step(&start, [2.; 3], 0.1, 196.2, Some(hand(1250., 1000.)), &[]).unwrap();
+        let expected = -(196.2 - 1000. / 6.72) * 0.1;
+        assert!((weak.linear[1] - expected).abs() < 1e-9, "{:?}", weak.linear);
     }
     #[test]
     fn owned_dynamics_rejects_unsupported_motion_atomically() {

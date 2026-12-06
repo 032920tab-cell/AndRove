@@ -212,12 +212,12 @@
       "mass": 6.72,
       "expected_position": [
         0.0,
-        9.796913649971197,
+        10.0,
         0.0
       ],
       "expected_velocity": [
         0.0,
-        -1.054771199998849,
+        0.0,
         0.0
       ],
       "unsupported_reason": null
