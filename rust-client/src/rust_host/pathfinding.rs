@@ -1730,6 +1730,21 @@ impl NavWorld {
         z: f64,
         params: &AgentParameters,
     ) -> Option<(f64, String)> {
+        self.evaluate_standing_with(x, floor_y, z, params, true)
+    }
+
+    /// `evaluate_standing`, optionally without the checks that keep the
+    /// agent's radius clear of walls and overhangs (`radius_clear` false):
+    /// then only the floor under the center and the center's own column
+    /// count.
+    fn evaluate_standing_with(
+        &self,
+        x: f64,
+        floor_y: f64,
+        z: f64,
+        params: &AgentParameters,
+        radius_clear: bool,
+    ) -> Option<(f64, String)> {
         let Some(bidx) = self.bucket_index(x, z) else {
             return None;
         };
@@ -1766,6 +1781,9 @@ impl NavWorld {
             }
 
             // Full AgentRadius check above `floor_y + step_band` (catches all walls > 2.5 studs & ceilings).
+            if !radius_clear {
+                continue;
+            }
             let upper_lo = floor_y + step_band + 0.02;
             if upper_lo < head_y
                 && obs.bounds.high[1] >= upper_lo
@@ -1935,6 +1953,22 @@ impl NavWorld {
         params: &AgentParameters,
         out: &mut Vec<(f64, f64, String)>,
     ) {
+        self.standing_surfaces_at_with(x, z, y_lo, y_hi, params, true, out)
+    }
+
+    /// `standing_surfaces_at`; with `radius_clear` false, the surfaces the
+    /// agent's center can stand on however close a wall is.
+    #[allow(clippy::too_many_arguments)]
+    fn standing_surfaces_at_with(
+        &self,
+        x: f64,
+        z: f64,
+        y_lo: f64,
+        y_hi: f64,
+        params: &AgentParameters,
+        radius_clear: bool,
+        out: &mut Vec<(f64, f64, String)>,
+    ) {
         out.clear();
         let Some(bidx) = self.bucket_index(x, z) else {
             return;
@@ -1964,7 +1998,7 @@ impl NavWorld {
                 i += 1;
                 y = tops[i];
             }
-            if let Some((cost, label)) = self.evaluate_standing(x, y, z, params) {
+            if let Some((cost, label)) = self.evaluate_standing_with(x, y, z, params, radius_clear) {
                 out.push((y, cost, label));
             }
             i += 1;
@@ -1981,12 +2015,18 @@ impl NavWorld {
     /// - one in the air snaps to the ground below it, one past a floor's
     ///   edge to the edge, within `SNAP_EXTENT` studs on each axis;
     /// - the chosen ground may be unreachable (the top of a tall box), and
-    ///   the path is then NoPath.
+    ///   the path is then NoPath;
+    /// - one beside a wall, closer to it than the agent's radius, stays on
+    ///   the floor under it at its own x and z (Roblox's first waypoint for
+    ///   a start 0.25 to 4 studs from a wall, with the next storey's floor
+    ///   13 studs up). The search leaves from the nearest spot on that
+    ///   floor with the radius clear, returned with the endpoint's own spot
+    ///   as the second value.
     fn snap_endpoint(
         &self,
         p: [f64; 3],
         params: &AgentParameters,
-    ) -> Option<([f64; 3], f64, String)> {
+    ) -> Option<([f64; 3], f64, String, Option<[f64; 3]>)> {
         let (y_lo, y_hi) = (p[1] - SNAP_EXTENT, p[1] + SNAP_EXTENT);
         let mut surfaces = Vec::new();
         let mut best: Option<(f64, [f64; 3], f64, String)> = None;
@@ -2000,7 +2040,21 @@ impl NavWorld {
             }
         }
         if best.as_ref().is_some_and(|b| b.0 == 0.0) {
-            return best.map(|(_, pos, cost, label)| (pos, cost, label));
+            return best.map(|(_, pos, cost, label)| (pos, cost, label, None));
+        }
+
+        // A floor in the column, near enough, that the agent's center stands
+        // on but whose spot is too close to a wall for its radius.
+        self.standing_surfaces_at_with(p[0], p[2], y_lo, y_hi, params, false, &mut surfaces);
+        let column_floor = surfaces
+            .drain(..)
+            .map(|(y, ..)| y)
+            .filter(|y| (p[1] - y).abs() <= SNAP_VERTICAL_ALLOWANCE)
+            .min_by(|a, b| (p[1] - a).abs().total_cmp(&(p[1] - b).abs()));
+        if let Some(floor) = column_floor {
+            if let Some((pos, cost, label)) = self.nearest_standing_on_floor(p, floor, params) {
+                return Some((pos, cost, label, Some([p[0], floor, p[2]])));
+            }
         }
 
         // Then square rings around it, finely near the endpoint and coarser
@@ -2018,7 +2072,7 @@ impl NavWorld {
                 }
                 let bound = (r - radius).max(0.0).powi(2);
                 if best.as_ref().is_some_and(|b| bound >= b.0) {
-                    return best.map(|(_, pos, cost, label)| (pos, cost, label));
+                    return best.map(|(_, pos, cost, label)| (pos, cost, label, None));
                 }
                 for i in -ring..=ring {
                     for j in -ring..=ring {
@@ -2039,6 +2093,42 @@ impl NavWorld {
                 ring += 1;
             }
             reached = limit;
+        }
+        best.map(|(_, pos, cost, label)| (pos, cost, label, None))
+    }
+
+    /// The standing spot nearest `p` (horizontally) on the floor at `floor`
+    /// (within 0.5 studs of it), searched in 0.5-stud square rings out to
+    /// 12 studs.
+    fn nearest_standing_on_floor(
+        &self,
+        p: [f64; 3],
+        floor: f64,
+        params: &AgentParameters,
+    ) -> Option<([f64; 3], f64, String)> {
+        const STEP: f64 = 0.5;
+        let mut surfaces = Vec::new();
+        let mut best: Option<(f64, [f64; 3], f64, String)> = None;
+        for ring in 1..=24i32 {
+            let r = ring as f64 * STEP;
+            if best.as_ref().is_some_and(|b| r > b.0 + 1e-9) {
+                break;
+            }
+            for i in -ring..=ring {
+                for j in -ring..=ring {
+                    if i.abs() != ring && j.abs() != ring {
+                        continue;
+                    }
+                    let (x, z) = (p[0] + i as f64 * STEP, p[2] + j as f64 * STEP);
+                    self.standing_surfaces_at(x, z, floor - 0.5, floor + 0.5, params, &mut surfaces);
+                    let h = (x - p[0]).hypot(z - p[2]);
+                    for (y, cost, label) in surfaces.drain(..) {
+                        if best.as_ref().is_none_or(|b| h < b.0) {
+                            best = Some((h, [x, y, z], cost, label));
+                        }
+                    }
+                }
+            }
         }
         best.map(|(_, pos, cost, label)| (pos, cost, label))
     }
@@ -2333,8 +2423,10 @@ fn run_compute(
         nav = wider;
         snapped = (nav.snap_endpoint(start, params), nav.snap_endpoint(finish, params));
     }
-    let (Some((start_snapped, start_cost, start_label)), Some((finish_snapped, finish_cost, finish_label))) =
-        snapped
+    let (
+        Some((start_snapped, start_cost, start_label, start_column)),
+        Some((finish_snapped, finish_cost, finish_label, finish_column)),
+    ) = snapped
     else {
         return (PathStatusKind::NoPath, Vec::new());
     };
@@ -2786,6 +2878,18 @@ fn run_compute(
                 cost: finish_cost,
                 label: finish_label,
             });
+        }
+    }
+
+    // An endpoint against a wall keeps its own spot on its floor as the
+    // first (or last) waypoint, as on Roblox; the search used the nearest
+    // spot with the agent's radius clear.
+    if let Some(column) = start_column {
+        raw.insert(0, RawNode { pos: column, action: ACTION_WALK, cost: start_cost, label: start_label.clone() });
+    }
+    if let Some(column) = finish_column {
+        if let Some(last) = raw.last() {
+            raw.push(RawNode { pos: column, action: ACTION_WALK, cost: last.cost, label: last.label.clone() });
         }
     }
 

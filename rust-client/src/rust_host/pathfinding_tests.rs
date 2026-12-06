@@ -1013,3 +1013,53 @@ fn welded_parts_follow_a_received_anchored_hinge_and_open_the_doorway() -> mlua:
     )
     .exec()
 }
+
+/// A start beside a wall, closer to it than the agent's radius, with the
+/// floor of the storey above 13 studs over it (a character standing against
+/// a wall indoors). Roblox starts the path on the floor under the start, at
+/// the start's own x and z, for every gap from 0.25 to 4 studs and a wall
+/// turned 0 or 110 degrees (checked on a Roblox server, Dec 2026,
+/// ~/luraph-agents/wsdfix-work/gt/snapwall.lua). Rove used to take the
+/// storey above, 10 studs over the root, and route through the house.
+#[test]
+fn a_start_against_a_wall_stays_on_its_own_floor_like_roblox() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(
+        r#"
+        local pfs = game:GetService("PathfindingService")
+        local function part(size, cf)
+            local p = Instance.new("Part")
+            p.Anchored = true
+            p.Size = size
+            p.CFrame = cf
+            p.Parent = workspace
+            return p
+        end
+        part(Vector3.new(80, 1, 80), CFrame.new(0, -0.5, 0)) -- ground floor, top at 0
+        part(Vector3.new(80, 1, 80), CFrame.new(0, 12.5, 0)) -- the storey above, top at 13
+        for _, rot in { 0, 110 } do
+            for _, gap in { 0.25, 0.75, 1.25, 2.5, 4 } do
+                local wcf = CFrame.new(0, 6, 0) * CFrame.Angles(0, math.rad(rot), 0)
+                local wall = part(Vector3.new(9.5, 12, 2), wcf)
+                local start = (wcf * CFrame.new(0, -3, 1 + gap)).Position -- a root 3 above the floor
+                local goal = (wcf * CFrame.new(0, -6, 20)).Position + Vector3.new(0, 3, 0)
+                for _, params in { { AgentRadius = 2, AgentHeight = 5, AgentCanJump = true }, {} } do
+                    local path = pfs:CreatePath(params)
+                    path:ComputeAsync(start, goal)
+                    local w = path:GetWaypoints()
+                    local what = string.format("rot %d gap %.2f radius %s", rot, gap, tostring(params.AgentRadius))
+                    assert(path.Status == Enum.PathStatus.Success, what .. ": " .. tostring(path.Status))
+                    local first = w[1].Position
+                    assert(math.abs(first.X - start.X) < 0.05 and math.abs(first.Z - start.Z) < 0.05 and math.abs(first.Y) < 0.05,
+                        what .. ": first waypoint " .. tostring(first) .. ", start " .. tostring(start))
+                    for i, p in w do
+                        assert(math.abs(p.Position.Y) < 0.05, what .. ": waypoint " .. i .. " left the floor: " .. tostring(p.Position))
+                    end
+                end
+                wall:Destroy()
+            end
+        end
+        "#,
+    )
+    .exec()
+}
