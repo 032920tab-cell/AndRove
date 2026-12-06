@@ -363,8 +363,26 @@ impl Stepper {
     }
 }
 
+/// How far above the root's bottom a surface under a footprint corner may be
+/// and still hold the root up. A round body falling onto a ledge's edge rests
+/// with its bottom a little under the ledge's top (Crossroads, 6 Dec 2026:
+/// 0.06-0.16 under, the root then hung on the edge in Freefall until it slid
+/// off); a quarter stud keeps edges within ~0.56 of the body's axis, while a
+/// wall the body is pressed against, its top 0.6 above the bottom, stays out.
+const CORNER_FLOOR_SLACK: f64 = 0.25;
+
 /// Highest walkable floor hit by the rays under the root (centre first, then
 /// the footprint's corners for edges), within `reach` below the root's bottom.
+///
+/// A corner counts only where the root could rest on what it finds, as on
+/// Roblox, whose floor rays search under the root part's box, which collides:
+/// the corner's ray must start in free space (the footprint's corners reach
+/// past the round body, into a wall or door frame the body is pressed
+/// against), and the surface must not be above the root's bottom (that is in
+/// front of the body, not under it). Without these a jump against a closed
+/// door landed on the frame's top beside the body: the root was lifted to hip
+/// height above it, into the wall above the doorway, and pushed out through
+/// the ceiling (weird strict dad, 6 Dec 2026).
 pub(crate) fn probe_floor(world: &CollisionWorld, position: Vec3, dims: &Dimensions, params: &Params, reach: f64, scratch: &mut Vec<u32>) -> Option<Floor> {
     let length = dims.root_half[1] + reach.max(0.0);
     let cast = |dx: f64, dz: f64, scratch: &mut Vec<u32>| {
@@ -376,10 +394,14 @@ pub(crate) fn probe_floor(world: &CollisionWorld, position: Vec3, dims: &Dimensi
     if let Some(center) = cast(0.0, 0.0, scratch) {
         return Some(center);
     }
+    let bottom = position[1] - dims.root_half[1];
     let (hx, hz) = (dims.root_half[0] * 0.9, dims.root_half[2] * 0.9);
     let mut best: Option<Floor> = None;
     for (dx, dz) in [(hx, hz), (hx, -hz), (-hx, hz), (-hx, -hz)] {
-        if let Some(hit) = cast(dx, dz, scratch) {
+        if world.point_inside([position[0] + dx, position[1], position[2] + dz], scratch) {
+            continue;
+        }
+        if let Some(hit) = cast(dx, dz, scratch).filter(|hit| hit.height <= bottom + CORNER_FLOOR_SLACK) {
             if best.is_none_or(|b| hit.height > b.height) {
                 best = Some(hit);
             }
@@ -784,6 +806,91 @@ mod tests {
         assert!(m.position[1] < 3.0 && m.state == FREEFALL);
     }
 
+    /// Weird strict dad's BedroomDoor, part for part (sizes and positions
+    /// read in the live round, 6 Dec 2026), moved so the floor top is y=0 and
+    /// the door leaf's face toward the hallway is at x=-0.05: a 2-stud wall
+    /// with a 6x10 doorway, a 3-stud header over it, door frame posts and top
+    /// (1.11 deep, sticking out 0.23 past the leaf), the 0.44-stud leaf
+    /// (9.43 tall, its top 0.55 under the frame's) and the ceiling at y=13.
+    fn wsd_door_world() -> CollisionWorld {
+        let bx = |min: Vec3, max: Vec3| {
+            let center = [(min[0] + max[0]) / 2., (min[1] + max[1]) / 2., (min[2] + max[2]) / 2.];
+            block(center, [max[0] - min[0], max[1] - min[1], max[2] - min[2]])
+        };
+        CollisionWorld::new(vec![
+            bx([-100., -1., -100.], [100., 0., 100.]),
+            bx([-0.25, 0., -60.], [1.75, 13., -3.01]),
+            bx([-0.25, 0., 2.99], [1.75, 13., 60.]),
+            bx([-0.25, 10., -3.01], [1.75, 13., 2.99]),
+            bx([-100., 13., -100.], [100., 14., 100.]),
+            bx([-0.28, 9.485, -3.05], [0.83, 10.035, 3.05]),
+            bx([-0.28, 0.055, -3.045], [0.83, 9.485, -2.495]),
+            bx([-0.28, 0.055, 2.495], [0.83, 9.485, 3.045]),
+            bx([-0.05, 0.055, -2.495], [0.39, 9.485, 2.495]),
+        ])
+    }
+
+    #[test]
+    fn jumping_into_a_closed_door_stops_at_it_and_never_lands_on_its_frame() {
+        // Rove AI walked and jumped into closed doors in weird strict dad and
+        // was left standing 10-11 studs up, above the door, or on the roof: a
+        // footprint corner (0.9 studs out, past the 0.75-stud body) found the
+        // frame's top beside the body, inside the wall above the doorway, and
+        // the airborne root was lifted to hip height above it. On Roblox the
+        // R6 root and Torso are 2x2x1 boxes that collide (legs don't): the
+        // floor under them can't be in front of them, and a jump (6.4 studs at
+        // JumpPower 50, 7.2 at JumpHeight 7.2) can't lift the Torso over the
+        // 9.5-stud leaf, so the character stays in the hallway.
+        let world = wsd_door_world();
+        let dims = Dimensions { root_half: [1.0, 1.0, 0.5], leg: 2.0 };
+        let p = params();
+        let mut s = Vec::new();
+        for speed in [50.0, (2.0f64 * 196.2 * 7.2).sqrt()] {
+            for (z, dir) in [(0.0, [1.0, 0.0, 0.0]), (1.5, [1.0, 0.0, 0.0]), (2.6, [1.0, 0.0, 0.0]), (-2.0, [0.8, 0.0, 0.6]), (2.0, [0.8, 0.0, -0.6])] {
+                let mut m = Motion::new([-4.0, 3.0, z], [0.0; 3], true);
+                let inp = Input { facing: [dir[0], dir[2]], ..input(dir) };
+                for i in 0..(5 * 240) {
+                    if i % 24 == 0 {
+                        m.request_jump(&world, &dims, &p, speed, &mut s);
+                    }
+                    m.step(&world, &dims, &p, &inp, DT, &mut s);
+                    let case = format!("speed {speed:.2} z {z} dir {dir:?} step {i}: {:?} {:?}", m.position, m.floor);
+                    assert!(m.position[0] < -0.79, "went into the doorway: {case}");
+                    assert!(m.position[1] < 12.0, "rose above the door: {case}");
+                    assert!(!m.grounded || m.floor.is_some_and(|f| f.height.abs() < 1e-6), "stood on something above the floor: {case}");
+                }
+                run(&world, &mut m, input([0.0; 3]), 1.5);
+                assert!(m.grounded && (m.position[1] - 3.0).abs() < 1e-6 && m.position[0] < -0.79, "speed {speed} z {z}: {:?}", m.position);
+            }
+        }
+    }
+
+    #[test]
+    fn footprint_corners_inside_a_wall_or_above_the_root_find_no_floor() {
+        let dims = Dimensions { root_half: [1.0, 1.0, 0.5], leg: 2.0 };
+        let mut s = Vec::new();
+        // A lone 9-stud wall, 0.4 thick, the body pressed against it (its
+        // round body 0.75 from the face, the footprint corner 0.15 over it).
+        let wall = floor_world(vec![block([0.2, 4.5, 0.0], [0.4, 9.0, 20.0])]);
+        // At a jump's peak with the root's bottom under the wall's top: the
+        // top is in front of the body, not under it.
+        assert_eq!(probe_floor(&wall, [-0.751, 9.4, 0.0], &dims, &params(), 2.05, &mut s), None);
+        // With the root's bottom above it, the wall's top holds the root.
+        let floor = probe_floor(&wall, [-0.751, 11.5, 0.0], &dims, &params(), 2.05, &mut s);
+        assert!(floor.is_some_and(|f| (f.height - 9.0).abs() < 1e-9), "{floor:?}");
+        // Weird strict dad's door at a jump's peak: the corner starts inside
+        // the wall above the doorway; the frame top it found is inside it.
+        assert_eq!(probe_floor(&wsd_door_world(), [-1.03, 10.2, 0.0], &dims, &params(), 2.05, &mut s), None);
+        // A ledge edge the centre ray misses still holds the body by a corner.
+        let ledge = floor_world(vec![block([0.0, 2.5, 0.0], [10.0, 5.0, 10.0])]);
+        let floor = probe_floor(&ledge, [5.5, 8.0, 0.0], &dims, &params(), 2.05, &mut s);
+        assert!(floor.is_some_and(|f| (f.height - 5.0).abs() < 1e-9), "{floor:?}");
+        // A body that fell onto that edge, resting a little under its top,
+        // is held by it too.
+        let floor = probe_floor(&ledge, [5.5, 5.94, 0.0], &dims, &params(), 2.05, &mut s);
+        assert!(floor.is_some_and(|f| (f.height - 5.0).abs() < 1e-9), "{floor:?}");
+    }
+
     #[test]
     fn steps_are_deterministic_for_replay() {
         let world = floor_world(vec![block([10.0, 0.75, 0.0], [10.0, 1.5, 40.0])]);
@@ -796,3 +903,4 @@ mod tests {
         assert_eq!(a, b);
     }
 }
+
