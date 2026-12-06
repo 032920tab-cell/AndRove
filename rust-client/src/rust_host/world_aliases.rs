@@ -197,3 +197,23 @@ pub(crate) fn is_lightweight_asset(key: &str) -> bool {
             | "VideoContent"
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn received_collision_groups_keep_unregistered_names() {
+        // Wire form: one group-id byte, then the name (FTAP: "\u{3}Players").
+        assert_eq!(from_wire("Part", "CollisionGroupReplicate", &json!("\u{3}Players")).unwrap(), Some(json!("Players")));
+        assert_eq!(from_wire("Part", "CollisionGroupReplicate", &json!("\u{0}")).unwrap(), Some(json!("Default")));
+        // A name no group has (id -1) arrives as non-UTF-8 bytes; the name itself must
+        // survive: the sUNC place hands its result link to the client this way
+        // (CollisionGroup "[uGh7|fNUO" on a FreakyBox part, 6 Dec 2026).
+        let hex: String = std::iter::once(0xffu8).chain(*b"[uGh7|fNUO").map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            from_wire("MeshPart", "CollisionGroupReplicate", &json!({"$bytes_hex": hex})).unwrap(),
+            Some(json!("[uGh7|fNUO"))
+        );
+    }
+}
