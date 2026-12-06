@@ -6,7 +6,7 @@ use crate::allocation::RobloxSession;
 use rbx_dom_weak::{types::Variant, ustr, WeakDom};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs::{self, File},
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -22,9 +22,18 @@ pub const MAX_ASSETS: usize = 20_000;
 pub const MAX_ASSET_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_ASSETS_TOTAL: u64 = 6 * 1024 * 1024 * 1024;
 pub const ASSET_TIME_LIMIT: Duration = Duration::from_secs(20 * 60);
-const DOWNLOADERS: usize = 12;
-/// Sessions locating assets at once (asset delivery rate-limits by address).
-const LOCATORS: usize = 6;
+/// CDN downloads at once. Roblox's CDN is not account-bound and answered
+/// 64 at once from one address without an error (6 Dec 2026: ~180 files/s);
+/// each file takes ~0.25 s, so the count sets the speed. 32 leaves room for
+/// the game clients sharing the address.
+const DOWNLOADERS: usize = 32;
+/// Sessions locating assets at once. One `/v1/assets/batch` call locates
+/// `BATCH` assets in ~0.2 s and asset delivery allows 1200 calls a minute per
+/// address, so two stay far ahead of the downloads.
+const LOCATORS: usize = 2;
+/// Assets per batch call: asset delivery refuses more than ~256 at once
+/// ("Too many assets requested"); a refused batch is split in two.
+const BATCH: usize = 200;
 
 pub struct Inputs {
     pub dir: PathBuf,
@@ -258,6 +267,7 @@ struct Timing {
     single_calls: AtomicUsize,
     rate_limited: AtomicUsize,
     cdn_calls: AtomicUsize,
+    cache_hits: AtomicUsize,
     /// Milliseconds from the start until every asset was located.
     located_ms: AtomicU64,
 }
@@ -275,7 +285,7 @@ impl Timing {
         json!({"lookup_busy_seconds": secs(&self.lookup_us), "rate_limit_wait_seconds": secs(&self.wait_429_us),
                "cdn_busy_seconds": secs(&self.cdn_us), "batch_calls": self.batch_calls.load(Ordering::Relaxed),
                "single_calls": self.single_calls.load(Ordering::Relaxed), "rate_limited": self.rate_limited.load(Ordering::Relaxed),
-               "cdn_calls": self.cdn_calls.load(Ordering::Relaxed),
+               "cdn_calls": self.cdn_calls.load(Ordering::Relaxed), "cache_hits": self.cache_hits.load(Ordering::Relaxed),
                "located_after_seconds": self.located_ms.load(Ordering::Relaxed) as f64 / 1000.0})
     }
 }
@@ -288,7 +298,25 @@ struct Downloaded {
     asset_type: Option<i64>,
 }
 
+/// One asset-delivery answer: where the file is, or why it was refused.
+fn delivery_answer(item: &Value) -> Result<(String, Option<i64>), String> {
+    let asset_type = item.get("assetTypeId").and_then(Value::as_i64);
+    match crate::animation_assets::delivery_location(item) {
+        Ok(location) => Ok((location, asset_type)),
+        Err(_) => {
+            let error = &item["errors"][0];
+            let reason = error["message"].as_str().or(error["Message"].as_str()).filter(|r| !r.is_empty()).unwrap_or("not delivered");
+            Err(match error["code"].as_i64().or(error["Code"].as_i64()) {
+                Some(code) => format!("{reason} ({code})"),
+                None => reason.to_owned(),
+            })
+        }
+    }
+}
+
 /// Ask asset delivery where an asset is (one id), retrying when rate limited.
+/// Only for ids a batch answer left out: this endpoint allows 20 calls a
+/// minute per address.
 fn locate_one(account: &mut RobloxSession, id: u64, timing: &Timing) -> Result<(String, Option<i64>), String> {
     let mut wait = Duration::from_millis(500);
     let mut attempt = 0;
@@ -317,26 +345,24 @@ fn locate_one(account: &mut RobloxSession, id: u64, timing: &Timing) -> Result<(
     if reply.http_status != 200 {
         return Err(format!("HTTP {}", reply.http_status));
     }
-    let data = reply.data.ok_or("empty delivery reply")?;
-    let asset_type = data.get("assetTypeId").and_then(Value::as_i64);
-    let location = crate::animation_assets::delivery_location(&data).map_err(|e| format!("{e:?}"))?;
-    Ok((location, asset_type))
+    delivery_answer(&reply.data.ok_or("empty delivery reply")?)
 }
 
-/// Locate up to 100 assets in one asset-delivery batch call. Ids missing
-/// from the answer are left out (the caller asks for them one by one).
-fn locate_batch(account: &mut RobloxSession, ids: &[u64], timing: &Timing) -> Option<HashMap<u64, Result<(String, Option<i64>), String>>> {
+type Answers = HashMap<u64, Result<(String, Option<i64>), String>>;
+
+/// Locate up to `BATCH` assets in one `/v1/assets/batch` call, the endpoint
+/// Roblox's client uses (`/v2/assets/batch` answers every call with 429: its
+/// rate limit is 0). Ids missing from the answer are left out (the caller
+/// asks for them one by one). Err when asset delivery kept refusing.
+fn locate_batch(account: &mut RobloxSession, ids: &[u64], timing: &Timing) -> Result<Answers, String> {
     let body = Value::Array(ids.iter().map(|id| json!({"assetId": id, "requestId": id.to_string()})).collect());
-    let mut out = HashMap::new();
     let mut wait = Duration::from_millis(1000);
     for attempt in 0..6 {
         let started = Instant::now();
         timing.batch_calls.fetch_add(1, Ordering::Relaxed);
-        let reply = account.request("assetdelivery.roblox.com", "/v2/assets/batch", "POST", Some(&body), true);
+        let reply = account.request("assetdelivery.roblox.com", "/v1/assets/batch", "POST", Some(&body), true);
         Timing::add(&timing.lookup_us, started);
-        let Ok(reply) = reply else {
-            return None;
-        };
+        let reply = reply.map_err(|_| "asset delivery could not be reached".to_owned())?;
         if reply.http_status == 429 {
             timing.rate_limited.fetch_add(1, Ordering::Relaxed);
         }
@@ -346,36 +372,128 @@ fn locate_batch(account: &mut RobloxSession, ids: &[u64], timing: &Timing) -> Op
                 wait = (wait * 2).min(Duration::from_secs(15));
                 continue;
             }
-            return None;
+            return Err(format!("asset delivery kept refusing the lookup (HTTP {})", reply.http_status));
+        }
+        // Too many ids for one call: ask for each half.
+        if reply.http_status == 400 && ids.len() > 1 {
+            let (first, second) = ids.split_at(ids.len() / 2);
+            let mut out = locate_batch(account, first, timing)?;
+            out.extend(locate_batch(account, second, timing)?);
+            return Ok(out);
+        }
+        if reply.challenge_present {
+            return Err("Roblox asked for a challenge".into());
         }
         if reply.http_status != 200 {
-            return None;
+            return Err(format!("asset delivery lookup failed (HTTP {})", reply.http_status));
         }
+        let mut out = HashMap::new();
         for item in reply.data.as_ref().and_then(Value::as_array).into_iter().flatten() {
             let Some(id) = item["requestId"].as_str().and_then(|s| s.parse::<u64>().ok()).filter(|id| ids.contains(id)) else {
                 continue;
             };
-            let asset_type = item.get("assetTypeId").and_then(Value::as_i64);
-            let result = match crate::animation_assets::delivery_location(item) {
-                Ok(location) => Ok((location, asset_type)),
-                Err(_) => {
-                    let reason = item["errors"][0]["message"].as_str().or(item["errors"][0]["Message"].as_str()).unwrap_or("not delivered");
-                    let code = item["errors"][0]["code"].as_i64().or(item["errors"][0]["Code"].as_i64());
-                    Err(match code {
-                        Some(code) => format!("{reason} ({code})"),
-                        None => reason.to_owned(),
-                    })
-                }
-            };
-            out.insert(id, result);
+            out.insert(id, delivery_answer(item));
         }
-        return Some(out);
+        return Ok(out);
     }
-    None
+    unreachable!("the last attempt returns")
 }
 
-/// Fetch an asset from Roblox's CDN (no cookie), decrypting registered ones.
-fn fetch_cdn(cdn: &ureq::Agent, id: u64, location: &str) -> Result<Vec<u8>, String> {
+/// Files downloaded from Roblox's CDN, kept by the content hash in their
+/// address (`https://fts.rbxcdn.com/v2/sc3/<hash>?...`; the hash is the MD5 of
+/// the stored file), so a repeat save, or another game using the same mesh,
+/// texture or sound, does not download it again. Every asset is still looked
+/// up with the account and the game first: only a file asset delivery hands
+/// out is read from here. Kept as received from the CDN (before decryption).
+/// `ROVE_SAVE_CACHE` sets the folder (default `$XDG_CACHE_HOME/rove/save-assets`
+/// or `~/.cache/rove/save-assets`), `ROVE_SAVE_CACHE_MB` its size (default
+/// 2048; `0` turns it off). The oldest files go first when it is full.
+struct AssetCache {
+    dir: PathBuf,
+    limit: u64,
+}
+impl AssetCache {
+    fn open() -> Option<Self> {
+        let megabytes = std::env::var("ROVE_SAVE_CACHE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(2048);
+        if megabytes == 0 {
+            return None;
+        }
+        let dir = match std::env::var_os("ROVE_SAVE_CACHE") {
+            Some(dir) => PathBuf::from(dir),
+            None => std::env::var_os("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?
+                .join("rove")
+                .join("save-assets"),
+        };
+        fs::create_dir_all(&dir).ok()?;
+        Some(Self { dir, limit: megabytes.saturating_mul(1024 * 1024) })
+    }
+    /// The content hash in a CDN address, if it has one.
+    fn key(location: &str) -> Option<String> {
+        let url = url::Url::parse(location).ok()?;
+        let host = url.host_str()?;
+        if !(host == "rbxcdn.com" || host.ends_with(".rbxcdn.com")) {
+            return None;
+        }
+        let hash = url.path_segments()?.next_back()?.to_ascii_lowercase();
+        ((32..=64).contains(&hash.len()) && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hash)
+    }
+    fn path(&self, key: &str) -> PathBuf {
+        self.dir.join(&key[..2]).join(key)
+    }
+    fn get(&self, key: &str) -> Option<Vec<u8>> {
+        let path = self.path(key);
+        let bytes = fs::read(&path).ok().filter(|b| !b.is_empty())?;
+        // Recently used files are the last to go.
+        if let Ok(file) = File::options().write(true).open(&path) {
+            let _ = file.set_modified(std::time::SystemTime::now());
+        }
+        Some(bytes)
+    }
+    fn put(&self, key: &str, bytes: &[u8]) {
+        if bytes.is_empty() || bytes.len() as u64 > self.limit / 4 {
+            return;
+        }
+        let path = self.path(key);
+        let Some(parent) = path.parent() else { return };
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let temp = parent.join(format!(".{key}.{}.{:?}.tmp", std::process::id(), std::thread::current().id()));
+        if fs::write(&temp, bytes).is_ok() && fs::rename(&temp, &path).is_ok() {
+            return;
+        }
+        let _ = fs::remove_file(&temp);
+    }
+    /// Remove the least recently used files until the cache is under 90% of its size.
+    fn trim(&self) {
+        let mut files = Vec::new();
+        for shard in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            for entry in fs::read_dir(shard.path()).into_iter().flatten().flatten() {
+                if let Ok(meta) = entry.metadata() {
+                    files.push((meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len(), entry.path()));
+                }
+            }
+        }
+        let mut total: u64 = files.iter().map(|f| f.1).sum();
+        if total <= self.limit {
+            return;
+        }
+        files.sort_by_key(|f| f.0);
+        for (_, size, path) in files {
+            if total <= self.limit / 10 * 9 {
+                break;
+            }
+            if fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(size);
+            }
+        }
+    }
+}
+
+/// Fetch a file from Roblox's CDN (no cookie), as the CDN stores it.
+fn fetch_cdn(cdn: &ureq::Agent, location: &str) -> Result<Vec<u8>, String> {
     let mut url = url::Url::parse(location).map_err(|_| "bad location")?;
     for _ in 0..4 {
         let host = url.host_str().unwrap_or("");
@@ -398,11 +516,7 @@ fn fetch_cdn(cdn: &ureq::Agent, id: u64, location: &str) -> Result<Vec<u8>, Stri
                 if bytes.len() > MAX_ASSET_BYTES {
                     return Err("over 256 MB".into());
                 }
-                let bytes = match crate::asset_crypto::decrypt_asset(id, bytes) {
-                    Ok((bytes, _)) => bytes,
-                    Err(_) => return Err("encrypted asset could not be decrypted".into()),
-                };
-                return Ok(maybe_gunzip(bytes));
+                return Ok(bytes);
             }
             301 | 302 | 303 | 307 | 308 => {
                 let next = response.header("Location").ok_or("redirect without location")?;
@@ -412,6 +526,14 @@ fn fetch_cdn(cdn: &ureq::Agent, id: u64, location: &str) -> Result<Vec<u8>, Stri
         }
     }
     Err("too many redirects".into())
+}
+
+/// A CDN file as the asset: decrypted when the id is registered, unzipped.
+fn decode_asset(id: u64, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    match crate::asset_crypto::decrypt_asset(id, bytes) {
+        Ok((bytes, _)) => Ok(maybe_gunzip(bytes)),
+        Err(_) => Err("encrypted asset could not be decrypted".into()),
+    }
 }
 
 fn maybe_gunzip(bytes: Vec<u8>) -> Vec<u8> {
@@ -434,20 +556,20 @@ fn download_assets(dir: &Path, account: &RobloxSession, ids: &[u64], timing: &Ti
     let done = Arc::new(AtomicUsize::new(0));
     let total_bytes = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));
-    // Located assets wait here for the CDN fetchers.
-    let located: Arc<Mutex<Vec<(u64, String, Option<i64>)>>> = Arc::new(Mutex::new(Vec::new()));
+    // Located assets wait here for the CDN fetchers, most used first.
+    let located: Arc<Mutex<VecDeque<(u64, String, Option<i64>)>>> = Arc::new(Mutex::new(VecDeque::new()));
     let locating_done = Arc::new(AtomicBool::new(false));
-    let batch_failures = AtomicUsize::new(0);
+    let cache = AssetCache::open();
+    let cache = cache.as_ref();
     let located_after = Mutex::new(None::<Duration>);
     let fail = |id: u64, error: String| {
         results.lock().unwrap().insert(id, Downloaded { file: None, bytes: 0, kind: "unknown", error: Some(error), asset_type: None });
         done.fetch_add(1, Ordering::Relaxed);
     };
     std::thread::scope(|scope| {
-        // Locating: a few sessions, each taking 100 ids at a time.
-        let chunks: Arc<Mutex<Vec<Vec<u64>>>> = Arc::new(Mutex::new(ids.chunks(100).rev().map(<[u64]>::to_vec).collect()));
+        // Locating: a couple of sessions, each taking `BATCH` ids at a time.
+        let chunks: Arc<Mutex<Vec<Vec<u64>>>> = Arc::new(Mutex::new(ids.chunks(BATCH).rev().map(<[u64]>::to_vec).collect()));
         let mut locators = Vec::new();
-        let batch_failures = &batch_failures;
         for _ in 0..LOCATORS {
             let Ok(mut session) = account.fork() else { continue };
             let chunks = chunks.clone();
@@ -459,19 +581,17 @@ fn download_assets(dir: &Path, account: &RobloxSession, ids: &[u64], timing: &Ti
                     break;
                 }
                 let Some(chunk) = chunks.lock().unwrap().pop() else { break };
-                // The batch call is tried until it has failed three times
-                // (asset delivery rate-limits it by address); then, and for
-                // ids a batch answer leaves out, assets are located one by one.
-                let mut answers = if batch_failures.load(Ordering::Relaxed) < 3 {
-                    match locate_batch(&mut session, &chunk, timing) {
-                        Some(answers) => answers,
-                        None => {
-                            batch_failures.fetch_add(1, Ordering::Relaxed);
-                            HashMap::new()
+                // Ids a batch answer leaves out are located one by one (that
+                // endpoint allows 20 calls a minute, so only for those). A batch
+                // asset delivery kept refusing fails its ids with the reason.
+                let mut answers = match locate_batch(&mut session, &chunk, timing) {
+                    Ok(answers) => answers,
+                    Err(error) => {
+                        for id in chunk {
+                            fail(id, error.clone());
                         }
+                        continue;
                     }
-                } else {
-                    HashMap::new()
                 };
                 if started.elapsed() > ASSET_TIME_LIMIT {
                     for id in chunk {
@@ -482,7 +602,7 @@ fn download_assets(dir: &Path, account: &RobloxSession, ids: &[u64], timing: &Ti
                 for id in chunk {
                     let answer = answers.remove(&id).unwrap_or_else(|| locate_one(&mut session, id, timing));
                     match answer {
-                        Ok((location, asset_type)) => located.lock().unwrap().push((id, location, asset_type)),
+                        Ok((location, asset_type)) => located.lock().unwrap().push_back((id, location, asset_type)),
                         Err(error) => fail(id, error),
                     }
                 }
@@ -511,7 +631,7 @@ fn download_assets(dir: &Path, account: &RobloxSession, ids: &[u64], timing: &Ti
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    let next = located.lock().unwrap().pop();
+                    let next = located.lock().unwrap().pop_front();
                     let Some((id, location, asset_type)) = next else {
                         if locating_done.load(Ordering::Relaxed) && located.lock().unwrap().is_empty() {
                             break;
@@ -519,11 +639,25 @@ fn download_assets(dir: &Path, account: &RobloxSession, ids: &[u64], timing: &Ti
                         std::thread::sleep(Duration::from_millis(50));
                         continue;
                     };
-                    let fetch_started = Instant::now();
-                    let fetched = fetch_cdn(&cdn, id, &location);
-                    Timing::add(&timing.cdn_us, fetch_started);
-                    timing.cdn_calls.fetch_add(1, Ordering::Relaxed);
-                    let entry = match fetched {
+                    let key = cache.and_then(|_| AssetCache::key(&location));
+                    let cached = cache.zip(key.as_deref()).and_then(|(cache, key)| cache.get(key));
+                    let fetched = match cached {
+                        Some(bytes) => {
+                            timing.cache_hits.fetch_add(1, Ordering::Relaxed);
+                            Ok(bytes)
+                        }
+                        None => {
+                            let fetch_started = Instant::now();
+                            let fetched = fetch_cdn(&cdn, &location);
+                            Timing::add(&timing.cdn_us, fetch_started);
+                            timing.cdn_calls.fetch_add(1, Ordering::Relaxed);
+                            if let (Ok(bytes), Some(cache), Some(key)) = (&fetched, cache, key.as_deref()) {
+                                cache.put(key, bytes);
+                            }
+                            fetched
+                        }
+                    };
+                    let entry = match fetched.and_then(|raw| decode_asset(id, raw)) {
                         Ok(bytes) => {
                             let (ext, kind) = sniff(&bytes);
                             let name = format!("{id}.{ext}");
@@ -566,6 +700,9 @@ fn download_assets(dir: &Path, account: &RobloxSession, ids: &[u64], timing: &Ti
         }
         stop.store(true, Ordering::Relaxed);
     });
+    if let Some(cache) = cache {
+        cache.trim();
+    }
     if let Some(after) = *located_after.lock().unwrap() {
         timing.located_ms.store(after.as_millis() as u64, Ordering::Relaxed);
     }
@@ -1211,6 +1348,59 @@ mod tests {
         let mut top: Vec<_> = classes.into_iter().collect();
         top.sort_by(|a, b| b.1.cmp(&a.1));
         println!("top classes {:?}", &top[..top.len().min(20)]);
+    }
+
+    #[test]
+    fn assets_are_located_in_v1_batches_with_the_place_and_refused_batches_split() {
+        let cdn = |hash: &str| format!("https://fts.rbxcdn.com/v2/sc3/{hash}?encoding=gzip&version=1");
+        let first = json!([{"location": cdn("a247bc09469e21583d9585ac4fba4d4e"), "requestId": "11", "assetTypeId": 24}]).to_string();
+        let second = json!([{"errors": [{"code": 403, "message": "Asset is not approved for the requester", "customErrorCode": 2}], "requestId": "12", "assetTypeId": 0}]).to_string();
+        let (session, log) = crate::allocation::scripted_session(vec![
+            (400, r#"{"errors":[{"code":429,"message":"Too many assets requested"}]}"#.into()),
+            (200, first),
+            (429, "{}".into()),
+            (200, second),
+        ]);
+        let mut session = session.with_asset_place(1818);
+        let timing = Timing::default();
+        let answers = locate_batch(&mut session, &[11, 12], &timing).unwrap();
+        assert_eq!(answers[&11], Ok((cdn("a247bc09469e21583d9585ac4fba4d4e"), Some(24))));
+        assert_eq!(answers[&12], Err("Asset is not approved for the requester (403)".into()));
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 4);
+        for (method, path, headers, _) in log.iter() {
+            assert_eq!((method.as_str(), path.as_str()), ("POST", "/v1/assets/batch"));
+            assert!(headers.iter().any(|(k, v)| k == "Roblox-Place-Id" && v == "1818"), "{headers:?}");
+        }
+        let body: Value = serde_json::from_slice(log[1].3.as_ref().unwrap()).unwrap();
+        assert_eq!(body, json!([{"assetId": 11, "requestId": "11"}]));
+        assert_eq!(timing.rate_limited.load(Ordering::Relaxed), 1);
+        assert_eq!(timing.batch_calls.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn cdn_files_are_cached_by_content_hash_and_the_oldest_go_first() {
+        assert_eq!(AssetCache::key("https://fts.rbxcdn.com/v2/sc3/A247bc09469e21583d9585ac4fba4d4e?x=1").as_deref(), Some("a247bc09469e21583d9585ac4fba4d4e"));
+        assert_eq!(AssetCache::key("https://c0.rbxcdn.com/0123456789abcdef0123456789abcdef").as_deref(), Some("0123456789abcdef0123456789abcdef"));
+        assert_eq!(AssetCache::key("https://evil.example/v2/sc3/a247bc09469e21583d9585ac4fba4d4e"), None);
+        assert_eq!(AssetCache::key("https://fts.rbxcdn.com/v2/sc3/not-a-hash"), None);
+        let dir = std::env::temp_dir().join(format!("rove-save-cache-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cache = AssetCache { dir: dir.clone(), limit: 4000 };
+        let keys: Vec<String> = (0..5).map(|i| format!("{i:032x}")).collect();
+        for key in &keys {
+            cache.put(key, &[7u8; 900]);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(cache.get(&keys[0]).as_deref(), Some(&[7u8; 900][..]));
+        cache.trim();
+        // 4500 bytes in a 4000-byte cache: the least recently used go (key 1;
+        // key 0 was just read) until it is under 3600.
+        let left: Vec<bool> = keys.iter().map(|k| cache.get(k).is_some()).collect();
+        assert_eq!(left, vec![true, false, true, true, true]);
+        assert_eq!(cache.get("ffffffffffffffffffffffffffffffff"), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

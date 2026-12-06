@@ -392,11 +392,18 @@ pub(crate) fn delivery_location(data: &Value) -> Result<String, AssetError> {
     {
         return Err(AssetError::InvalidDelivery);
     }
-    let locations = data["locations"]
-        .as_array()
-        .filter(|a| !a.is_empty() && a.len() <= 8)
-        .ok_or(AssetError::InvalidDelivery)?;
-    let location = locations[0]["location"]
+    // `/v1/assets/batch` answers one `location`; `/v2/...` a `locations` list.
+    let location = match data.get("location") {
+        Some(location) => location,
+        None => {
+            let locations = data["locations"]
+                .as_array()
+                .filter(|a| !a.is_empty() && a.len() <= 8)
+                .ok_or(AssetError::InvalidDelivery)?;
+            &locations[0]["location"]
+        }
+    };
+    let location = location
         .as_str()
         .filter(|s| s.len() <= 4096)
         .ok_or(AssetError::InvalidDelivery)?;

@@ -291,6 +291,32 @@ impl RobloxSession {
     }
 }
 
+/// A session with scripted replies for other modules' tests: each request
+/// gets the next (status, JSON body); requests are recorded as (method, path,
+/// headers, body).
+#[cfg(test)]
+pub(crate) fn scripted_session(
+    replies: Vec<(u16, String)>,
+) -> (RobloxSession, std::sync::Arc<std::sync::Mutex<Vec<(String, String, Vec<(String, String)>, Option<Vec<u8>>)>>>) {
+    use std::sync::{Arc, Mutex};
+    type Log = Arc<Mutex<Vec<(String, String, Vec<(String, String)>, Option<Vec<u8>>)>>>;
+    struct Scripted(Mutex<Vec<(u16, String)>>, Log);
+    impl HttpTransport for Scripted {
+        fn send(&self, _host: &str, method: &str, path: &str, headers: &[(String, String)], body: Option<&[u8]>) -> Result<WireResponse, SessionError> {
+            self.1.lock().unwrap().push((method.into(), path.into(), headers.to_vec(), body.map(<[u8]>::to_vec)));
+            let mut replies = self.0.lock().unwrap();
+            if replies.is_empty() {
+                return Err(SessionError::new("no scripted reply"));
+            }
+            let (status, body) = replies.remove(0);
+            Ok(WireResponse { status, csrf: None, challenge: false, content_type: "application/json".into(), body: body.into_bytes() })
+        }
+    }
+    let log: Log = Arc::default();
+    let session = RobloxSession::with_transport("scripted-cookie", Box::new(Scripted(Mutex::new(replies), log.clone()))).unwrap();
+    (session, log)
+}
+
 fn valid_path(path: &str) -> bool {
     if !path.starts_with('/')
         || path.contains('\\')

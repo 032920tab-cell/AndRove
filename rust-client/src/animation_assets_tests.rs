@@ -60,6 +60,12 @@ fn delivery_urls_never_accept_an_unrelated_host_or_credentials() {
         delivery_location(&json!({"locations":[{"location":url}]})).unwrap(),
         url
     );
+    // `/v1/assets/batch` answers a single `location`.
+    assert_eq!(delivery_location(&json!({"location":url,"requestId":"1"})).unwrap(), url);
+    assert_eq!(
+        delivery_location(&json!({"location":"https://evil.example/file"})),
+        Err(AssetError::InvalidRedirect)
+    );
     for url in [
         "http://c0.rbxcdn.com/file",
         "https://rbxcdn.com.evil.test/file",
