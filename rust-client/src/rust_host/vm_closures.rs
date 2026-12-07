@@ -12,6 +12,7 @@ unsafe extern "C" {
     fn rove_vm_make_task_wait(state: *mut mlua::ffi::lua_State);
     fn rove_vm_make_register_then_yield(state: *mut mlua::ffi::lua_State, index: i32, name: *const std::ffi::c_char);
     fn rove_vm_wrap_builtin(state: *mut mlua::ffi::lua_State, index: i32, name: *const std::ffi::c_char);
+    fn rove_vm_wrap_builtin_hidden(state: *mut mlua::ffi::lua_State, index: i32, name: *const std::ffi::c_char);
     fn rove_vm_wrap_builtin_checked(state: *mut mlua::ffi::lua_State, index: i32, check: i32, name: *const std::ffi::c_char);
     fn rove_vm_coroutines_wrap(state: *mut mlua::ffi::lua_State);
 }
@@ -62,6 +63,19 @@ pub(super) fn wrap_builtin(lua: &Lua, function: Function, name: &str) -> mlua::R
     unsafe {
         lua.exec_raw::<Function>((function,), |state| {
             rove_vm_wrap_builtin(state, -1, name.as_ptr());
+            mlua::ffi::lua_remove(state, -2);
+        })
+    }
+}
+
+/// wrap_builtin whose Luau frame is hidden from the debug level walk, so a
+/// script callback it runs (an __index on its argument) sees the native frame
+/// as its caller.
+pub(super) fn wrap_builtin_hidden(lua: &Lua, function: Function, name: &str) -> mlua::Result<Function> {
+    let name = std::ffi::CString::new(name).map_err(|_| mlua::Error::RuntimeError("name contains NUL".into()))?;
+    unsafe {
+        lua.exec_raw::<Function>((function,), |state| {
+            rove_vm_wrap_builtin_hidden(state, -1, name.as_ptr());
             mlua::ffi::lua_remove(state, -2);
         })
     }

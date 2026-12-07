@@ -328,6 +328,11 @@ pub(super) fn wrap_builtin(lua: &Lua, function: mlua::Function, name: &str) -> m
     vm_closures::wrap_builtin(lua, function, name)
 }
 
+/// wrap_builtin, with the Luau function's frame hidden from debug levels.
+pub(super) fn wrap_builtin_hidden(lua: &Lua, function: mlua::Function, name: &str) -> mlua::Result<mlua::Function> {
+    vm_closures::wrap_builtin_hidden(lua, function, name)
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum CoroutineHook {
     Create,

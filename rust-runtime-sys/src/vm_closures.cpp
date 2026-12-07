@@ -23,6 +23,7 @@ extern "C" void rove_vm_closures_mark(lua_State* L, int index);
 extern "C" void rove_vm_name_unnamed(lua_State* L, int index);
 extern "C" void rove_vm_name_aliases(lua_State* L, int index);
 extern "C" void rove_vm_wrap_builtin(lua_State* L, int index, const char* name);
+extern "C" void rove_vm_wrap_builtin_hidden(lua_State* L, int index, const char* name);
 extern "C" void rove_vm_set_cname(lua_State* L, int index, const char* name);
 extern "C" void rove_vm_wrap_builtin_checked(lua_State* L, int index, int check, const char* name);
 extern "C" void rove_vm_make_register_then_yield(lua_State* L, int index, const char* name);
@@ -1053,6 +1054,28 @@ extern "C" void rove_vm_wrap_builtin(lua_State* L, int index, const char* name) 
     index = lua_absindex(L, index);
     lua_pushvalue(L, index);
     lua_pushcclosurek(L, call_builtin, name, 1, wrapped_continuation);
+    lua_getfenv(L, index);
+    lua_setfenv(L, -2);
+}
+
+namespace {
+// Like call_builtin, but the Luau function's own frame is hidden from the
+// debug level walk (as newcclosure's is). A script function the built-in
+// calls back, such as an __index on its argument, then finds this native
+// frame directly above it, as under an executor's C function.
+int call_builtin_hidden(lua_State* L) {
+    const int argc = lua_gettop(L);
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_insert(L, 1);
+    rove_hide_next_frame(L);
+    return lua_callyieldable(L, argc, LUA_MULTRET);
+}
+} // namespace
+
+extern "C" void rove_vm_wrap_builtin_hidden(lua_State* L, int index, const char* name) {
+    index = lua_absindex(L, index);
+    lua_pushvalue(L, index);
+    lua_pushcclosurek(L, call_builtin_hidden, name, 1, wrapped_continuation);
     lua_getfenv(L, index);
     lua_setfenv(L, -2);
 }
