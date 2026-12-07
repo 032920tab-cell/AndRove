@@ -748,6 +748,40 @@ fn nested_coroutine_preemption_resumes_transparently_and_preserves_results() {
 }
 
 #[test]
+fn wrapped_coroutine_called_from_a_metamethod_runs_through_slice_ends() {
+    // coroutine.wrap's function zeroes the C-call depth before resuming. It
+    // used to decide only after that whether its own thread could pass a
+    // preemption up, so inside __index (not yieldable) it yielded anyway: the
+    // metamethod returned as if the call had finished and the task went on
+    // with garbage. Roblox doesn't preempt; the call must just complete.
+    let (lua, scheduler) = runtime();
+    let policy = TaskPolicy::new(Duration::from_millis(1), Duration::from_secs(5), true).unwrap();
+    let source = r#"
+        local t = setmetatable({}, {__index = function(_, key)
+            local child = coroutine.wrap(function() local n = 0; for i = 1, 3000000 do n += i end; return n end)
+            return child()
+        end})
+        local tail = 0
+        for i = 1, 1000 do tail += 1 end
+        return t.probe, tail
+    "#;
+    let function = lua.load(source).into_function().unwrap();
+    let thread = scheduler::enqueue_with_policy(&lua, function, MultiValue::new(), policy).unwrap();
+    for _ in 0..1000 {
+        scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(5));
+        if scheduler::diagnostics(&scheduler, &thread).is_some_and(|d| {
+            matches!(d.state, Some(TaskStateKind::Completed | TaskStateKind::Error | TaskStateKind::Cancelled))
+        }) {
+            break;
+        }
+    }
+    let outcome = scheduler::take_outcome(&scheduler, &thread).expect("task should finish");
+    let TaskOutcome::Completed(values) = outcome else { panic!("task did not complete: {outcome:?}") };
+    assert_eq!(values.get(0).and_then(mlua::Value::as_i64), Some(4_500_001_500_000));
+    assert_eq!(values.get(1).and_then(mlua::Value::as_i64), Some(1000));
+}
+
+#[test]
 fn infinite_nested_coroutine_times_out_without_becoming_success() {
     let (lua, scheduler) = runtime();
     let function = lua.load(r#"local co=coroutine.create(function() local n=0; while true do n+=1 end end); return coroutine.resume(co)"#).into_function().unwrap();
