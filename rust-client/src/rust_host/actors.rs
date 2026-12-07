@@ -2198,11 +2198,19 @@ pub(super) fn step_with_received(
     let (live_ids, to_ensure) = {
         let world = root_world.borrow();
         let mut guard = runtime.borrow_mut();
-        let live_ids: Vec<String> = cached_actor_ids_in_order(&mut guard, root_world, &world)
+        // An Actor outside the DataModel runs nothing (as on Roblox), so one with no
+        // VM and no queued message is left out of the frame: games that create Actors
+        // and drop them (thousands over a session in the sUNC place) made every frame
+        // build, send and scan a row for each, and frames slowed as they piled up.
+        let messaged: HashSet<String> = guard.queue.borrow().messages.iter().map(|m| m.target.clone()).collect();
+        let mut live_ids: Vec<String> = cached_actor_ids_in_order(&mut guard, root_world, &world)
             .iter()
             .filter(|id| world.nodes.is_live(id))
             .cloned()
             .collect();
+        live_ids.retain(|id| {
+            guard.actors.contains_key(id) || messaged.contains(id) || world::in_data_model(&world, id)
+        });
         let has_uninstantiated = live_ids.iter().any(|id| !guard.actors.contains_key(id));
         let to_ensure = if has_uninstantiated {
             let _ = cached_runnable_actor_ids(&mut guard, root_world, &world);
@@ -2538,6 +2546,50 @@ pub fn dropped_messages(root_lua: &Lua) -> Result<u64> {
 #[cfg(test)]
 mod fast_path_tests {
     use super::*;
+
+    #[test]
+    fn actors_outside_the_data_model_add_no_rows_to_a_frame() {
+        let snapshot = json!({
+            "version": 1,
+            "sequence": 1,
+            "services": {"Workspace": "workspace"},
+            "nodes": [
+                {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{}},
+                {"id":"workspace","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}},
+                {"id":"worker","class_name":"Actor","name":"Worker","parent":"workspace","properties":{}}
+            ]
+        });
+        let world = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
+        let root = Lua::new();
+        scheduler::install(&root, &Rc::new(RefCell::new(scheduler::Scheduler::new()))).unwrap();
+        super::super::install_bindings(&root, &world).unwrap();
+        let pool = SharedTableRegistry::default();
+        shared_tables::install(&root, &world, pool.clone()).unwrap();
+        install(&root, &world, pool.clone()).unwrap();
+        // A game script that makes Actors and keeps them, unparented or inside an
+        // unparented folder.
+        root.load(r#"
+            _G.kept = {}
+            local folder = Instance.new("Folder")
+            for i = 1, 2000 do
+                local a = Instance.new("Actor")
+                if i % 2 == 0 then a.Parent = folder end
+                table.insert(_G.kept, a)
+            end
+            _G.kept.folder = folder
+        "#).exec().unwrap();
+        let res = step(&root, &world, &pool, Duration::from_millis(10)).unwrap();
+        let rows = res.as_array().unwrap();
+        assert_eq!(rows.len(), 1, "only the Actor in the DataModel has a row");
+        assert_eq!(rows[0]["actor_id"], "worker");
+        // Parenting one into the DataModel gives it a row; unparenting takes it away.
+        root.load("_G.kept[1].Parent = workspace").exec().unwrap();
+        assert_eq!(step(&root, &world, &pool, Duration::from_millis(10)).unwrap().as_array().unwrap().len(), 2);
+        root.load("_G.kept.folder.Parent = workspace").exec().unwrap();
+        assert_eq!(step(&root, &world, &pool, Duration::from_millis(10)).unwrap().as_array().unwrap().len(), 1002);
+        root.load("_G.kept.folder.Parent = nil; _G.kept[1].Parent = nil").exec().unwrap();
+        assert_eq!(step(&root, &world, &pool, Duration::from_millis(10)).unwrap().as_array().unwrap().len(), 1);
+    }
 
     #[test]
     fn actor_pump_skips_topology_and_script_scans_when_world_is_unchanged() {

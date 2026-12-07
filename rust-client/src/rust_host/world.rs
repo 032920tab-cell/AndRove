@@ -10641,3 +10641,16 @@ pub(crate) fn luau_typeof(lua: &Lua, value: &Value) -> String {
     }
 }
 
+
+/// Whether `id` is the DataModel or one of its descendants (an instance parented
+/// to nil, or inside a tree that is, is not).
+pub(crate) fn in_data_model(world: &World, id: &str) -> bool {
+    let mut cursor = id.to_owned();
+    for _ in 0..4096 {
+        match world.nodes.live_parent(&cursor) {
+            Some(parent) => cursor = parent,
+            None => return world.nodes.class_name(&cursor) == Some("DataModel"),
+        }
+    }
+    false
+}
