@@ -172,8 +172,20 @@ struct QueueState {
 struct Mailbox {
     state: Mutex<QueueState>,
     changed: Condvar,
+    /// Set by the world owner while it holds a received message it has not
+    /// pushed yet: more data is on its way, so a drain may wait a moment for
+    /// it instead of running a frame first.
+    producer_backlog: std::sync::atomic::AtomicBool,
 }
 impl Mailbox {
+    fn note_producer_backlog(&self, backlog: bool) {
+        use std::sync::atomic::Ordering;
+        if self.producer_backlog.swap(backlog, Ordering::AcqRel) != backlog && !backlog {
+            // A drain waiting for more ends now; `lock` orders this with its wait.
+            drop(self.state.lock());
+            self.changed.notify_all();
+        }
+    }
     fn push(&self, mut frame: Frame) -> Result<(), String> {
         let charge = frame.charge();
         let record_limit = if frame.shared() {
@@ -270,16 +282,46 @@ impl Mailbox {
         self.changed.notify_all();
         Ok(Some(batch))
     }
+    #[cfg(test)]
     fn next_shared_compatible(&self, delta: &Value) -> Result<bool, String> {
-        let state = self.state.lock().map_err(|_| "VM queue poisoned")?;
-        Ok(!state.failed
-            && delta.get("local_player").is_none()
-            && state.records.front().is_some_and(|next| {
-                next.charge < LARGE_SHARED_BYTES
+        self.next_shared_compatible_within(delta, Duration::ZERO)
+    }
+    /// Whether the next queued record is a shared delta that may be applied
+    /// before the frame runs. With the queue empty while the world owner is
+    /// still turning received messages into deltas, waits up to `wait` for
+    /// the next one: during a slow frame only four shared records fit in the
+    /// queue, and a drain that ended whenever the world owner was a moment
+    /// behind applied only those four per frame (Brookhaven at 8 FPS fell
+    /// seconds behind the server).
+    fn next_shared_compatible_within(&self, delta: &Value, wait: Duration) -> Result<bool, String> {
+        if delta.get("local_player").is_some() {
+            return Ok(false);
+        }
+        let deadline = Instant::now() + wait;
+        let mut state = self.state.lock().map_err(|_| "VM queue poisoned")?;
+        loop {
+            if state.failed {
+                return Ok(false);
+            }
+            if let Some(next) = state.records.front() {
+                return Ok(next.charge < LARGE_SHARED_BYTES
                     && matches!(&next.frame, Frame::SharedDelta(value, _)
                         if value.get("local_player").is_none()
-                            && same_load_barriers(value, delta))
-            }))
+                            && same_load_barriers(value, delta)));
+            }
+            let now = Instant::now();
+            if state.closed
+                || now >= deadline
+                || !self.producer_backlog.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Ok(false);
+            }
+            state = self
+                .changed
+                .wait_timeout(state, deadline - now)
+                .map_err(|_| "VM queue poisoned")?
+                .0;
+        }
     }
 
     fn wait_for_large_update(&self) -> Result<(), String> {
@@ -345,22 +387,49 @@ impl Mailbox {
 // Drain already queued receipts before another expensive Actor/frame step.
 // Only four immutable views remain queued; this does not enlarge that backlog.
 // The host separately bounds deferred notifications to 2048 rows / 4 MiB.
+//
+// A drain may take as long as the last frame did (at least 32 ms, at most
+// 250 ms): when frames are slow (a heavy game, a busy machine) received data
+// gets at least as much of the VM's time as the frames do, so the client keeps
+// up with the server and its frame rate drops instead, as a real client's does.
+// With a fixed 32 ms a frame of 150 ms or more let the received data fall
+// behind for good: the receive thread waited on the VM, the server queued what
+// it sent, and remote round trips grew by tens of seconds while the transport's
+// own RTT stayed low (MM2 coin farms, 6 Dec 2026).
 #[derive(Default)]
 struct SharedDrainBudget {
     started: Option<Instant>,
     deferred: usize,
+    /// How long the last frame took.
+    frame_cost: Duration,
 }
 impl SharedDrainBudget {
+    const MIN_DRAIN: Duration = Duration::from_millis(32);
+    const MAX_DRAIN: Duration = Duration::from_millis(250);
+    fn drain_time(&self) -> Duration {
+        self.frame_cost.clamp(Self::MIN_DRAIN, Self::MAX_DRAIN)
+    }
+    /// How long a drain may wait for the world owner's next delta.
+    fn backlog_wait(&self, now: Instant) -> Duration {
+        let spent = self.started.map_or(Duration::ZERO, |start| now.duration_since(start));
+        self.drain_time().saturating_sub(spent).min(Duration::from_millis(5))
+    }
     fn permits(&self, now: Instant) -> bool {
-        self.deferred < 31 && self.started.is_none_or(|start| now.duration_since(start) < Duration::from_millis(32))
+        // 31 receipts per 32 ms, scaled with the time allowed.
+        let records = 31 * (self.drain_time().as_millis() as usize / 32).max(1);
+        self.deferred < records && self.started.is_none_or(|start| now.duration_since(start) < self.drain_time())
     }
     fn observe(&mut self, deferred: bool, now: Instant) {
         if deferred {
             self.started.get_or_insert(now);
             self.deferred += 1;
         } else {
-            *self = Self::default();
+            *self = Self { frame_cost: self.frame_cost, ..Self::default() };
         }
+    }
+    /// A frame ran from `started` until now.
+    fn frame_ran(&mut self, started: Instant) {
+        self.frame_cost = started.elapsed();
     }
 }
 
@@ -1286,6 +1355,12 @@ impl LiveRuntime {
     /// transactions from overlapping across the world and VM owner threads.
     pub(crate) fn wait_for_update_capacity(&self) -> Result<(), String> {
         self.mailbox.wait_for_large_update()
+    }
+
+    /// The world owner holds a received message it has not turned into an
+    /// update yet (or no longer does); see `Mailbox::producer_backlog`.
+    pub(crate) fn note_receive_backlog(&self, backlog: bool) {
+        self.mailbox.note_producer_backlog(backlog);
     }
 
     /// Whether the next update would block on the VM; see `Mailbox::update_would_wait`.
@@ -2543,12 +2618,14 @@ fn vm_loop(
                         // cadence from the last one.
                         continue;
                     }
+                    let frame_started = Instant::now();
                     let response = vm.poll_with_budget(VM_SLICE_MS)?;
                     let now = Instant::now();
                     afk.stepped(now, &pacing, timer);
                     pacing.stepped(now, afk.interval(now, normal));
                     deferred_pending = false;
                     shared_drain.observe(false, Instant::now());
+                    shared_drain.frame_ran(frame_started);
                     observe_integrity_response(integrity, &response);
                     let forwarded = forward_remote_io(
                         vm,
@@ -2635,8 +2712,10 @@ fn vm_loop(
                     }
                 }
                 let mut command = json!({"op":"update","timeout_ms":VM_SLICE_MS});
+                let drain_permits = shared_drain.permits(Instant::now());
+                let wait = if drain_permits { shared_drain.backlog_wait(Instant::now()) } else { Duration::ZERO };
                 let more_shared = continuable_shared && delta.get("local_player").is_none()
-                    && (!final_frame || queue.next_shared_compatible(&delta)?);
+                    && (!final_frame || queue.next_shared_compatible_within(&delta, wait)?);
                 // Received data between two frames is applied now and seen by
                 // scripts at the next frame, as a Roblox client processes it once
                 // per frame: a delta must not run a frame of its own, however large
@@ -2649,7 +2728,7 @@ fn vm_loop(
                         !pacing.due(now, afk.interval(now, vm.idle_poll_interval()))
                     });
                 if cfg!(feature = "rust-host")
-                    && ((more_shared && shared_drain.permits(Instant::now())) || between_frames)
+                    && ((more_shared && drain_permits) || between_frames)
                 {
                     command["defer_script_step"] = json!(true);
                 }
@@ -2664,6 +2743,9 @@ fn vm_loop(
                 stage_timings.entry("vm_update").or_default().observe(stage);
                 shared_drain.observe(response["script_step_deferred"] == true, stage);
                 deferred_pending = response["script_step_deferred"] == true;
+                if !deferred_pending {
+                    shared_drain.frame_ran(stage);
+                }
                 if !deferred_pending {
                     let runtime = vm.as_ref().unwrap();
                     let now = Instant::now();
@@ -3011,6 +3093,34 @@ mod tests {
         assert!(!budget.permits(now + Duration::from_millis(32)));
         budget.observe(false, now + Duration::from_millis(32));
         assert!(budget.permits(now + Duration::from_millis(32)));
+    }
+
+    #[test]
+    fn a_slow_frame_lets_received_data_drain_as_long_as_the_frame_took() {
+        use super::*;
+        // Frames of 150 ms (a heavy game): a fixed 32 ms drain let the
+        // received data fall further behind every frame.
+        let now = Instant::now();
+        let mut budget = SharedDrainBudget::default();
+        budget.frame_ran(now - Duration::from_millis(150));
+        budget.observe(true, now);
+        assert!(budget.permits(now + Duration::from_millis(140)));
+        assert!(!budget.permits(now + Duration::from_millis(160)));
+        for _ in 0..100 { budget.observe(true, now); }
+        assert!(budget.permits(now + Duration::from_millis(1)));
+        // The frame's cost stays known after the drain ends.
+        budget.observe(false, now);
+        assert!(budget.permits(now + Duration::from_millis(140)));
+        // At most 250 ms however slow the frame.
+        budget.frame_ran(now - Duration::from_secs(2));
+        budget.observe(true, now);
+        assert!(budget.permits(now + Duration::from_millis(240)));
+        assert!(!budget.permits(now + Duration::from_millis(260)));
+        // A fast frame keeps the 32 ms drain.
+        budget.frame_ran(Instant::now());
+        budget.observe(false, now);
+        budget.observe(true, now);
+        assert!(!budget.permits(now + Duration::from_millis(33)));
     }
 
     #[test]
@@ -3434,6 +3544,42 @@ mod tests {
         }
         assert!(merge(vec![delta(1), boundary]).is_err());
     }
+    #[test]
+    fn a_drain_waits_briefly_for_the_world_owners_next_delta_only_while_it_has_one() {
+        let queue = std::sync::Arc::new(Mailbox::default());
+        let view = fixture_shared_view(&json!({"version":1,"sequence":0,"nodes":[]}));
+        let current = json!({"sequence":1,"actions":[]});
+        // Nothing on its way: no wait, the frame runs.
+        let start = Instant::now();
+        assert!(!queue.next_shared_compatible_within(&current, Duration::from_millis(200)).unwrap());
+        assert!(start.elapsed() < Duration::from_millis(100));
+        // The world owner holds a message: the drain waits for its delta.
+        queue.note_producer_backlog(true);
+        let producer = {
+            let queue = queue.clone();
+            let view = view.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                queue.push(Frame::SharedDelta(json!({"sequence":2,"actions":[]}), view)).unwrap();
+            })
+        };
+        assert!(queue.next_shared_compatible_within(&current, Duration::from_secs(5)).unwrap());
+        producer.join().unwrap();
+        queue.next().unwrap();
+        // The owner went idle meanwhile: the wait ends at once.
+        let idle = {
+            let queue = queue.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                queue.note_producer_backlog(false);
+            })
+        };
+        let start = Instant::now();
+        assert!(!queue.next_shared_compatible_within(&current, Duration::from_secs(5)).unwrap());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        idle.join().unwrap();
+    }
+
     #[test]
     fn update_would_wait_reports_exactly_when_a_push_would_block() {
         let queue = Mailbox::default();
