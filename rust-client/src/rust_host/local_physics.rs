@@ -2524,15 +2524,17 @@ fn step_assembly_substep(
         if exclude_char.is_some() && col.character_ancestor.as_deref() == exclude_char {
             continue;
         }
-        if assembly_ignores_part(asm, col.id.as_deref(), no_collide) {
-            continue;
-        }
         let b = &col.bounds;
         if asm.pos[0] + ext[0] - xz_inset <= b.min[0]
             || asm.pos[0] - ext[0] + xz_inset >= b.max[0]
             || asm.pos[2] + ext[2] - xz_inset <= b.min[2]
             || asm.pos[2] - ext[2] + xz_inset >= b.max[2]
         {
+            continue;
+        }
+        // After the bounds test: a lookup per member for every collider in
+        // the world was most of a frame in a big map (Brookhaven: 4 FPS).
+        if assembly_ignores_part(asm, col.id.as_deref(), no_collide) {
             continue;
         }
         let old_foot = old_y - down_ext;
@@ -2603,9 +2605,6 @@ fn step_assembly_substep(
             if exclude_char.is_some() && col.character_ancestor.as_deref() == exclude_char {
                 continue;
             }
-            if assembly_ignores_part(asm, col.id.as_deref(), no_collide) {
-                continue;
-            }
             let b = &col.bounds;
             if asm.pos[2] + ext[2] - xz_inset <= b.min[2]
                 || asm.pos[2] - ext[2] + xz_inset >= b.max[2]
@@ -2615,6 +2614,9 @@ fn step_assembly_substep(
             let foot = asm.pos[1] - down_ext;
             let top = asm.pos[1] + up_ext;
             if top - 1.0e-3 <= b.min[1] || foot + 1.0e-3 >= b.max[1] {
+                continue;
+            }
+            if assembly_ignores_part(asm, col.id.as_deref(), no_collide) {
                 continue;
             }
             if step_up_allowance > 0.0 && b.max[1] - foot <= step_up_allowance && asm.grounded {
@@ -2672,9 +2674,6 @@ fn step_assembly_substep(
             if exclude_char.is_some() && col.character_ancestor.as_deref() == exclude_char {
                 continue;
             }
-            if assembly_ignores_part(asm, col.id.as_deref(), no_collide) {
-                continue;
-            }
             let b = &col.bounds;
             if asm.pos[0] + ext[0] - xz_inset <= b.min[0]
                 || asm.pos[0] - ext[0] + xz_inset >= b.max[0]
@@ -2684,6 +2683,9 @@ fn step_assembly_substep(
             let foot = asm.pos[1] - down_ext;
             let top = asm.pos[1] + up_ext;
             if top - 1.0e-3 <= b.min[1] || foot + 1.0e-3 >= b.max[1] {
+                continue;
+            }
+            if assembly_ignores_part(asm, col.id.as_deref(), no_collide) {
                 continue;
             }
             if step_up_allowance > 0.0 && b.max[1] - foot <= step_up_allowance && asm.grounded {
