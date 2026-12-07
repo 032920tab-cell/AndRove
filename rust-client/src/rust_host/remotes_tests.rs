@@ -865,7 +865,8 @@ fn server_sent_binary_values_are_not_held_to_the_outgoing_argument_limit() {
 #[test]
 fn invoke_server_is_one_native_method_for_every_remote_function() {
     // Roblox: rf.InvokeServer is the same C function for every RemoteFunction
-    // and acts on the self it is given; a hookfunction on it sees every call.
+    // and acts on the self it is given; a hookfunction on it sees every call
+    // made through it (not `rf:InvokeServer()`, see the namecall test below).
     let (lua, ctx, sched) = runtime();
     lua.load(
         r#"
@@ -1074,4 +1075,89 @@ fn a_call_over_roblox_send_limits_waits_and_ends_the_session_with_the_replicator
         .eval::<bool>()
         .unwrap());
     assert_eq!(crate::session_control::take_send_error(), None);
+}
+
+#[test]
+fn a_method_call_never_reaches_a_hookfunction_on_the_method() {
+    // On Roblox an Instance's __namecall finds the member by name and calls its
+    // implementation: `remote:FireServer()` never runs a hookfunction placed on
+    // RemoteEvent.FireServer, only calling that function does, and a
+    // __namecall hook sees the namecall. MacSploit captures (6-7 Dec 2026,
+    // probes v4/v5/v8): the game's FireServer/InvokeServer namecalls reached
+    // the probe's __namecall hook and never its hookfunction on the same
+    // methods, which saw every direct call. Rove ran the hook for both.
+    let (lua, ctx, sched) = runtime();
+    crate::rust_host::closures::install(&lua).unwrap();
+    crate::rust_host::source_helpers::executor_chunk_name(&lua);
+    lua.load(
+        r#"
+        local event, func = workspace.Event, workspace.Function
+        hooked = {}
+        local oldFire
+        oldFire = hookfunction(event.FireServer, function(self, ...)
+            table.insert(hooked, "fire " .. tostring((...)))
+            return oldFire(self, ...)
+        end)
+        local oldInvoke
+        oldInvoke = hookfunction(func.InvokeServer, function(self, ...)
+            table.insert(hooked, "invoke " .. tostring((...)))
+            return oldInvoke(self, ...)
+        end)
+        local oldFind
+        oldFind = hookfunction(workspace.FindFirstChild, function(self, ...)
+            table.insert(hooked, "find " .. tostring((...)))
+            return oldFind(self, ...)
+        end)
+
+        event:FireServer("namecall")
+        event.FireServer(event, "direct")
+        local fire = event.FireServer
+        fire(event, "local")
+        found = workspace:FindFirstChild("Event") == event and workspace.FindFirstChild(workspace, "Function") == func
+        task.spawn(function() pcall(function() return func:InvokeServer("namecall") end) end)
+        task.spawn(function() pcall(func.InvokeServer, func, "direct") end)
+
+        -- a __namecall hook sees the namecall, and its original runs the method
+        -- itself, not the hookfunction on it
+        seen = {}
+        local oldNamecall
+        oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+            local method = getnamecallmethod()
+            if method == "FireServer" or method == "FindFirstChild" then table.insert(seen, method) end
+            return oldNamecall(self, ...)
+        end)
+        event:FireServer("through namecall hook")
+        workspace:FindFirstChild("Event")
+        hookmetamethod(game, "__namecall", oldNamecall)
+
+        -- restored: nothing hooked any more
+        restorefunction(event.FireServer)
+        event.FireServer(event, "restored")
+        "#,
+    )
+    .exec()
+    .unwrap();
+    let report = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(100));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let hooked: Vec<String> = lua.load("return hooked").eval().unwrap();
+    assert_eq!(hooked, ["fire direct", "fire local", "find Function", "invoke direct"]);
+    let seen: Vec<String> = lua.load("return seen").eval().unwrap();
+    assert_eq!(seen, ["FireServer", "FindFirstChild"]);
+    assert!(lua.globals().get::<bool>("found").unwrap());
+    // Every call still reached the server, hooked or not.
+    let queued = super::drain_outbound(&ctx);
+    let fired: Vec<String> = queued["remote_server_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["arguments"][0].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(fired, ["namecall", "direct", "local", "through namecall hook", "restored"]);
+    let invoked: Vec<String> = queued["remote_server_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["arguments"][0].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(invoked, ["namecall", "direct"]);
 }
