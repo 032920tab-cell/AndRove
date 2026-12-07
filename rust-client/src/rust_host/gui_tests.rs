@@ -929,6 +929,68 @@ fn ui_page_layout_navigates_next_previous_jump_to_index_circular_and_fires_signa
 }
 
 #[test]
+fn ui_page_layout_keeps_its_destroyed_only_page_as_current_page() {
+    // Roblox (checked on a server, 7 Dec 2026): destroying the current page
+    // when it is the only one leaves CurrentPage on it (Parent nil) until a
+    // page is added; with another page left, CurrentPage moves to that page.
+    // MM2's EmoteController destroys its template row (Row1, the only page)
+    // and reads CurrentPage.LayoutOrder: nil here raised "attempt to index nil
+    // with 'LayoutOrder'".
+    let (lua, _ctx, sched) = setup_lua_gui_world();
+    lua.load(
+        r#"
+        done = false
+        task.spawn(function()
+            local pg = game:GetService("Players").tester.PlayerGui
+            local sg = Instance.new("ScreenGui", pg)
+            local pages = Instance.new("Frame", sg)
+            local pl = Instance.new("UIPageLayout", pages)
+            pl.SortOrder = Enum.SortOrder.LayoutOrder
+            local row1 = Instance.new("Frame", pages)
+            row1.Name = "Row1"
+            row1.LayoutOrder = 1
+            assert(pl.CurrentPage == row1)
+            row1:Destroy()
+            assert(pl.CurrentPage == row1, tostring(pl.CurrentPage))
+            assert(pl.CurrentPage.LayoutOrder == 1 and pl.CurrentPage.Parent == nil)
+            local row2 = Instance.new("Frame")
+            row2.Name = "Row1"
+            row2.LayoutOrder = 1
+            row2.Parent = pages
+            assert(pl.CurrentPage == row2)
+
+            local other = Instance.new("Frame", sg)
+            local pl2 = Instance.new("UIPageLayout", other)
+            pl2.SortOrder = Enum.SortOrder.LayoutOrder
+            local a = Instance.new("Frame", other)
+            a.LayoutOrder = 1
+            local b = Instance.new("Frame", other)
+            b.LayoutOrder = 2
+            assert(pl2.CurrentPage == a)
+            a:Destroy()
+            assert(pl2.CurrentPage == b)
+            b:Destroy()
+            assert(pl2.CurrentPage == b)
+            done = true
+        end)
+        "#,
+    )
+    .exec()
+    .unwrap();
+    let start = std::time::Instant::now();
+    for step in 0..4 {
+        let report = super::super::scheduler::step(
+            &lua,
+            &sched,
+            start + std::time::Duration::from_millis(step * 20),
+            std::time::Duration::from_millis(100),
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
+    assert!(lua.globals().get::<bool>("done").unwrap());
+}
+
+#[test]
 fn ui_table_layout_aligns_rows_columns_and_fills_empty_space() {
     let (lua, _ctx, _sched) = setup_lua_gui_world();
     lua.load(

@@ -3725,6 +3725,10 @@ fn worker(
             Some(message) => Ok(message),
             None => incoming.try_recv(),
         };
+        if let Some(engine) = world.engine.as_ref() {
+            // A drain on the VM may wait a moment for this message's update.
+            engine.note_receive_backlog(next.is_ok());
+        }
         let message = match next {
             Ok(message) => message,
             Err(mpsc::error::TryRecvError::Empty) => {

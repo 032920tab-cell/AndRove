@@ -526,6 +526,47 @@ fn legacy_ray_apis_return_hit_part_position_and_normal() -> mlua::Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_legacy_ray_longer_than_15000_studs_is_cut_there_without_an_error() -> mlua::Result<()> {
+    // Roblox (checked on a server, 6 Dec 2026): FindPartOnRay with a 20000- or
+    // 40000-stud direction hits a part whose face is at 14988 studs, misses one
+    // at 15008, and a miss reports the ray's full end. MM2 coin farms cast such
+    // rays after a long teleport.
+    let lua = mlua::Lua::new();
+    let snapshot = json!({"version":1,"sequence":0,"services":{"Workspace":"ws"},"nodes":[
+        {"id":"game","class_name":"DataModel","name":"game"},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{},"server_owned":true},
+        {"id":"near","class_name":"Part","name":"Near","parent":"ws","properties":{
+            "CFrame":{"$cframe":{"position":[0,0,-14990],"rotation":[1,0,0,0,1,0,0,0,1]}},
+            "Size":{"$vector3":[4,4,4]}},"server_owned":true},
+        {"id":"far","class_name":"Part","name":"Far","parent":"ws","properties":{
+            "CFrame":{"$cframe":{"position":[50,0,-15010],"rotation":[1,0,0,0,1,0,0,0,1]}},
+            "Size":{"$vector3":[4,4,4]}},"server_owned":true}
+    ]});
+    let world: WorldRef = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    super::super::install_bindings(&lua, &world)?;
+    lua.globals().set("ws", super::world::instance(&lua, &world, "ws")?)?;
+    let result: String = lua
+        .load(
+            r#"
+            local out = {}
+            for _, len in {15500, 20000, 40000} do
+                local hit, pos = ws:FindPartOnRay(Ray.new(Vector3.zero, Vector3.new(0, 0, -len)))
+                table.insert(out, string.format("%s %.0f", hit and hit.Name or "nil", pos.Z))
+                local hit2, pos2 = ws:FindPartOnRayWithIgnoreList(Ray.new(Vector3.new(50, 0, 0), Vector3.new(0, 0, -len)), {})
+                table.insert(out, string.format("%s %.0f", hit2 and hit2.Name or "nil", pos2.Z))
+            end
+            return table.concat(out, ",")
+        "#,
+        )
+        .eval()?;
+    assert_eq!(
+        result,
+        "Near -14988,nil -15500,Near -14988,nil -20000,Near -14988,nil -40000"
+    );
+    Ok(())
+}
+
 fn spatial_test_world(extra_nodes: Vec<serde_json::Value>) -> (mlua::Lua, WorldRef) {
     let mut nodes = vec![
         json!({"id":"game","class_name":"DataModel","name":"game","parent":null}),

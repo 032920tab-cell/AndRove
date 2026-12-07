@@ -21,7 +21,7 @@ pub(super) fn prepare(
         // This client simulates the part, so it finds the part's contacts
         // and fires Touched locally, as for its own character.
         crate::rust_host::frame_phases::character_touch::note_owned_mover(lua, id);
-        return Ok(validate_intent_queue(lua, ctx).is_ok().then_some(intent));
+        return Ok(intent_queue_has_room(lua, ctx).then_some(intent));
     };
     prepare_bound(lua, ctx, id, target_frame, player, character).map(Some)
 }
@@ -79,7 +79,11 @@ pub(super) fn prepare_batch(
                 true
             });
         }
-        if existing.saturating_add(intents.len()) > counter.1.get()
+        // In the main VM the character's own pose rows never fail the write:
+        // `queue_intent` makes room for each by dropping rows that matter less.
+        // An Actor checks the whole batch first (see `validate_intent_queue`).
+        let strict = counter.1.get() == 0 || world::uses_actor_namespace(ctx);
+        if (strict && existing.saturating_add(intents.len()) > counter.1.get())
             || counter.0.get().checked_add(intents.len() as u64).is_none()
         {
             return Err(err("local movement intent batch exceeds queue capacity"));

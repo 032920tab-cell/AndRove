@@ -76,7 +76,7 @@ pub(super) fn context(ctx: &WorldRef, humanoid: &str, change: Override) -> Json 
 /// property write: the next `Move` carries the context again.
 pub(super) fn queue(lua: &Lua, ctx: &WorldRef, humanoid: &str, change: Override) -> mlua::Result<()> {
     let Some((player, character)) = local_target(ctx, humanoid) else { return Ok(()) };
-    if validate_intent_queue(lua, ctx).is_err() {
+    if !intent_queue_has_room(lua, ctx) {
         return Ok(());
     }
     let facing = context(ctx, humanoid, change);

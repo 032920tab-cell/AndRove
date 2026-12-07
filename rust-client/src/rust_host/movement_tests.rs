@@ -120,8 +120,6 @@ fn walk_target_setters_validate_and_preflight_only_changed_local_character_value
         -- MoveTo stored the part-space point; writing the same values back changes nothing
         assert((h.WalkToPoint-Vector3.new(4,0,2)).Magnitude<1e-6)
         h.WalkToPoint=h.WalkToPoint;h.WalkToPart=workspace.Loose
-        assert(not pcall(function() h.WalkToPoint=Vector3.new(10,0,0) end))
-        assert(not pcall(function() h.WalkToPart=nil end))
         assert(not pcall(function() h.WalkToPoint=Vector3.new(0/0,0,0) end))
         assert(not pcall(function() h.WalkToPoint=nil end))
         assert(not pcall(function() h.WalkToPart=workspace end))
@@ -130,12 +128,18 @@ fn walk_target_setters_validate_and_preflight_only_changed_local_character_value
         npc.WalkToPoint=Vector3.new(20,0,0);npc.WalkToPart=workspace.Loose
     "#).exec().unwrap();
     assert_eq!(world.borrow().effects["movement_intents"].as_array().unwrap().len(), 1);
+    // A full queue makes room for the write (Roblox never fails it): the
+    // older row gives way.
+    lua.load("h.WalkToPoint=Vector3.new(5,0,0)").exec().unwrap();
+    assert_eq!(world.borrow().effects["movement_intents"].as_array().unwrap().len(), 1);
+    assert_eq!(world.borrow().effects["movement_intents"][0]["kind"], "CancelMoveTo");
+    world.borrow_mut().effects.remove("movement_intents");
     super::limit_actor_intents(&lua, 256);
-    lua.load("h.WalkToPoint=Vector3.new(5,0,0);h.WalkToPart=nil").exec().unwrap();
+    lua.load("h.WalkToPoint=Vector3.new(6,0,0);h.WalkToPart=nil").exec().unwrap();
     let w = world.borrow();
     let commands = w.effects["movement_intents"].as_array().unwrap();
-    assert_eq!(commands.len(), 3);
-    for (row, key) in commands[1..].iter().zip(["WalkToPoint", "WalkToPart"]) {
+    assert_eq!(commands.len(), 2);
+    for (row, key) in commands.iter().zip(["WalkToPoint", "WalkToPart"]) {
         assert_eq!(row["kind"], "CancelMoveTo");
         assert_eq!(row["property"], key);
         assert_eq!(row["player_id"], "player");
@@ -215,12 +219,16 @@ fn bulk_root_preflight_rejects_the_entire_batch_and_unrelated_moves_need_no_capa
 }
 
 #[test]
-fn full_move_queue_preserves_previous_input_observation() {
+fn full_move_queue_makes_room_for_the_newest_move() {
+    // Roblox never fails Humanoid:Move over a send queue: the newer Move
+    // replaces the older row, and MoveDirection follows it.
     let (lua, world) = runtime();
     lua.load("h=game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid;h:Move(Vector3.new(0.5,0,0));assert(h.MoveDirection==Vector3.new(1,0,0))").exec().unwrap();
     super::limit_actor_intents(&lua, 1);
-    lua.load("assert(not pcall(function()h:Move(Vector3.new(-1,0,0))end));assert(h.MoveDirection==Vector3.new(1,0,0));assert(not pcall(function()h.MoveDirection=Vector3.zero end))").exec().unwrap();
-    assert_eq!(world.borrow().effects["movement_intents"].as_array().unwrap().len(), 1);
+    lua.load("h:Move(Vector3.new(-1,0,0));assert(h.MoveDirection==Vector3.new(-1,0,0));assert(not pcall(function()h.MoveDirection=Vector3.zero end))").exec().unwrap();
+    let rows = world.borrow().effects["movement_intents"].as_array().unwrap().clone();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["vector"], json!([-1.0, 0.0, 0.0]));
 }
 
 #[test]
@@ -426,12 +434,17 @@ fn walk_speed_validation_and_queue_capacity_precede_property_mutation() {
 }
 
 #[test]
-fn root_velocity_write_is_typed_and_queue_limit_precedes_mutation() {
+fn root_velocity_write_is_typed_and_a_full_queue_makes_room() {
     let (lua,world)=runtime();
-    let before=world::get_property(&world,"root","AssemblyLinearVelocity").unwrap();
+    // A full queue: the write still succeeds (Roblox never fails it) and the
+    // oldest row gives way.
     world.borrow_mut().effects.insert("movement_intents".into(),json!((0..256).map(|_|json!({})).collect::<Vec<_>>()));
     let ok:bool=lua.load("return pcall(function() game:GetService('Players'):FindFirstChild('LocalPlayer').Character.HumanoidRootPart.AssemblyLinearVelocity=Vector3.new(3,4,5) end)").eval().unwrap();
-    assert!(!ok);assert_eq!(world::get_property(&world,"root","AssemblyLinearVelocity").unwrap(),before);
+    assert!(ok);
+    {
+        let w=world.borrow();let rows=w.effects["movement_intents"].as_array().unwrap();
+        assert_eq!(rows.len(),256);assert_eq!(rows[255]["kind"],"AssemblyLinearVelocity");
+    }
     world.borrow_mut().effects.remove("movement_intents");
     lua.load("game:GetService('Players'):FindFirstChild('LocalPlayer').Character.HumanoidRootPart.AssemblyLinearVelocity=Vector3.new(3,4,5)").exec().unwrap();
     let w=world.borrow();let rows=w.effects["movement_intents"].as_array().unwrap();
