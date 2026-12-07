@@ -3215,14 +3215,15 @@ fn legacy_ray(
     if length == 0. || !length.is_finite() {
         return if end.iter().all(|v| v.is_finite()) { miss(lua, end) } else { Ok(single_return(Value::Nil)) };
     }
-    if length > MAX_DISTANCE {
-        return Err(err("legacy ray direction exceeds 15000 studs"));
-    }
+    // Roblox (checked on a server): a longer legacy ray is no error. It finds
+    // hits within its first 15000 studs only, and a miss still reports the
+    // ray's full end (a 40000-stud miss ends 40000 studs out).
     let unit = [
         direction[0] / length,
         direction[1] / length,
         direction[2] / length,
     ];
+    let length = length.min(MAX_DISTANCE);
     let pick = {
         let world = ctx.borrow();
         if world.nodes.len() > MAX_CANDIDATES {
