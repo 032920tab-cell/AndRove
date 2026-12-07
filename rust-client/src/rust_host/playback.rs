@@ -3731,6 +3731,26 @@ fn sync_replicated_tracks(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Resu
             let handle = TrackHandle { state: slot.track.clone() };
             stop_track(lua, &handle, Some(0.1))?;
         }
+        release_replicated_animation(lua, &slot.track)?;
+    }
+    Ok(())
+}
+
+/// The Animation this client made to load a replicated track is the engine's,
+/// not the game's: once the server frees the slot, or the Animator is gone,
+/// destroy it, so the session's destroyed-instance sweep can drop it when no
+/// script holds it (on Roblox it is collected then). Each slot used to leave
+/// one parentless Animation behind for good: hundreds a minute in a full
+/// server, as characters respawn and change animations.
+fn release_replicated_animation(lua: &Lua, track: &Rc<RefCell<TrackState>>) -> mlua::Result<()> {
+    let (world, animation) = {
+        let track = track.borrow();
+        (track.world.clone(), track.animation.clone())
+    };
+    let unparented = world.borrow().nodes.live_parent(&animation).is_none()
+        && world.borrow().nodes.class_name(&animation) == Some("Animation");
+    if unparented {
+        world::destroy_instance(lua, &world, &animation)?;
     }
     Ok(())
 }
@@ -3760,8 +3780,9 @@ fn sync_slot(
             // A new asset in this slot: the old track (if any) is done.
             if let Some((_, old, was_playing, _, _)) = other {
                 if was_playing {
-                    stop_track(lua, &TrackHandle { state: old }, Some(0.1))?;
+                    stop_track(lua, &TrackHandle { state: old.clone() }, Some(0.1))?;
                 }
+                release_replicated_animation(lua, &old)?;
             }
             let animation = world::create_instance(lua, ctx, "Animation", None)?;
             let Some(animation_id) = world::instance_id(&animation) else {
