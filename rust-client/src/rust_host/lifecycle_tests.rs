@@ -1314,3 +1314,64 @@ fn logged_error_stack_names_the_script_as_it_is_now() {
     assert!(history[1].starts_with("Holder.First:3: attempt to index nil"), "{history:?}");
     assert!(history[1].contains("\n    Script 'Second', Line 3"), "{history:?}");
 }
+
+#[test]
+fn script_sent_without_code_logs_its_name_once_and_is_not_retried() {
+    // The sUNC game's ReplicatedFirst.poopydoopy."ILOVEBEING########" and four
+    // other LocalScripts arrive with no code. A real client (MacSploit
+    // captures, 7 Dec) logs one MessageError per script that is just its full
+    // name, with no stack; a script whose code Rove couldn't admit stays quiet.
+    let snapshot = json!({
+        "initial_replication_complete":true,
+        "nodes":[
+            {"id":"root","class_name":"DataModel","name":"game","server_owned":true},
+            {"id":"log","class_name":"LogService","name":"LogService","parent":"root","server_owned":true},
+            {"id":"rf","class_name":"ReplicatedFirst","name":"ReplicatedFirst","parent":"root","server_owned":true},
+            {"id":"actor","class_name":"Folder","name":"poopydoopy","parent":"rf","server_owned":true},
+            {"id":"empty","class_name":"LocalScript","name":"ILOVEBEING########","parent":"actor","server_owned":true,"properties":{"Source":{"$bytes_hex":""}}},
+            {"id":"held","class_name":"LocalScript","name":"Held","parent":"rf","server_owned":true},
+            {"id":"ok","class_name":"LocalScript","name":"Fine","parent":"rf","server_owned":true}
+        ],
+        "script_sources":{
+            "empty":{"reason":"code_unavailable"},
+            "held":{"reason":"public_trust_unavailable"},
+            "ok":{"source":"shared.fine_ran=true"}
+        }
+    });
+    let mut snapshot = snapshot;
+    snapshot["version"] = json!(1);
+    snapshot["sequence"] = json!(0);
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    scheduler::install(&lua, &Rc::new(RefCell::new(scheduler::Scheduler::new()))).unwrap();
+    crate::rust_host::install_bindings(&lua, &world).unwrap();
+    let scheduler_ref = lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    for _ in 0..3 {
+        reconcile(&lua, &world).unwrap();
+        scheduler::step(&lua, &scheduler_ref, std::time::Instant::now(), std::time::Duration::from_millis(20));
+    }
+    let errors: Vec<(String, String)> = lua
+        .load(
+            r#"
+            local out = {}
+            for _, entry in game:GetService("LogService"):GetLogHistory() do
+                table.insert(out, {entry.message, tostring(entry.messageType)})
+            end
+            return out
+            "#,
+        )
+        .eval::<Vec<Vec<String>>>()
+        .unwrap()
+        .into_iter()
+        .map(|pair| (pair[0].clone(), pair[1].clone()))
+        .collect();
+    assert_eq!(
+        errors,
+        vec![("ReplicatedFirst.poopydoopy.ILOVEBEING########".to_owned(), "Enum.MessageType.MessageError".to_owned())]
+    );
+    assert!(lua.load("return shared.fine_ran").eval::<bool>().unwrap());
+    let guard = lua.app_data_ref::<Rc<RefCell<Lifecycle>>>().unwrap().clone();
+    let guard = guard.borrow();
+    assert_eq!(guard.scripts["empty"].state, "failed");
+    assert_eq!(guard.scripts["held"].state, "blocked");
+}

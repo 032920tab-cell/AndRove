@@ -677,6 +677,42 @@ fn origin_through_ancestor(ctx: &WorldRef, lifecycle: &Lifecycle, id: &str) -> O
     None
 }
 
+/// Whether the script (or the received script it was copied from, as
+/// StarterPlayerScripts are copied into PlayerScripts) came from the server
+/// with no code at all: its catalog entry is `code_unavailable` (the received
+/// Source/Bytecode held no bytes) and it has no Source text of its own. Code
+/// that Rove holds back or hasn't verified yet carries another reason.
+fn arrived_without_code(lifecycle: &Lifecycle, ctx: &WorldRef, id: &str) -> bool {
+    let mut current = Some(id.to_owned());
+    for hop in 0..64 {
+        let Some(node_id) = current else {
+            return false;
+        };
+        let entry = {
+            let world = ctx.borrow();
+            let Some(node) = world.nodes.get(&node_id) else {
+                return false;
+            };
+            if property(node, "Source").and_then(|v| v.as_str().map(|s| !s.is_empty())) == Some(true) {
+                return false;
+            }
+            let key = node.projected.as_ref().map(|p| p.id().to_owned());
+            key.as_deref()
+                .and_then(|key| world.script_catalog.get(key))
+                .or_else(|| world.script_catalog.get(&node_id))
+                .cloned()
+        };
+        if let Some(entry) = entry {
+            return !entry.has_code()
+                && entry.to_json().get("reason").and_then(Json::as_str) == Some("code_unavailable");
+        }
+        current = lifecycle.origins.get(&node_id).cloned().or_else(|| {
+            if hop == 0 { origin_through_ancestor(ctx, lifecycle, &node_id) } else { None }
+        });
+    }
+    false
+}
+
 fn has_actor_ancestor(world: &world::World, id: &str) -> bool {
     let mut cursor = world.nodes.parent(id).flatten();
     for _ in 0..512 {
@@ -2554,10 +2590,32 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
                         starts += 1;
                     }
                     Err(error) => {
-                        let text = error.to_string();
-                        let unavailable = text.contains("code_unavailable")
+                        let mut text = error.to_string();
+                        let mut unavailable = text.contains("code_unavailable")
                             || text.contains("code unavailable")
                             || text.contains("verification_pending");
+                        // A script the server sent without any code fails to
+                        // load on a real client, once: the console gets one
+                        // MessageError that is just the chunk name (the
+                        // script's full name), with no stack, and the script
+                        // isn't tried again. The sUNC game has five such
+                        // LocalScripts (ReplicatedFirst.bleepbloop."///Inform
+                        // Me pls////" and others); every MacSploit capture
+                        // (7 Dec) logs exactly those five names, and they are
+                        // exactly the scripts Rove received no code for.
+                        let mut load_failure = None;
+                        if text.contains("code_unavailable")
+                            && arrived_without_code(&state.borrow(), ctx, &id)
+                        {
+                            let chunk_name = {
+                                let world = ctx.borrow();
+                                format!("={}", world::instance_full_name(&world, &id)?)
+                            };
+                            let message = super::source_helpers::chunk_id(&chunk_name);
+                            text = message.clone();
+                            unavailable = false;
+                            load_failure = Some(message);
+                        }
                         let classification = if unavailable { "blocked" } else { "failed" };
                         let env_key = lua.create_registry_value(lua.create_table()?)?;
                         let mut guard = state.borrow_mut();
@@ -2574,6 +2632,10 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
                             },
                         );
                         guard.invalidate_status();
+                        drop(guard);
+                        if let Some(message) = load_failure {
+                            super::source_helpers::log_load_error(lua, &message)?;
+                        }
                         if !unavailable {
                             starts += 1;
                         }
