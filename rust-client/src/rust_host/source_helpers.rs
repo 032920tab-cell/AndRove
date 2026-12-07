@@ -512,6 +512,16 @@ pub(crate) fn log_script_error(lua: &Lua, error: &super::scheduler::ScriptError)
     message_out_typed(lua, &world, &text, "MessageError")
 }
 
+/// A script that fails to load (it came with no code) logs one
+/// `MessageError` that is just its chunk name, with no stack, as a real
+/// client does.
+pub(crate) fn log_load_error(lua: &Lua, text: &str) -> mlua::Result<()> {
+    let Some(world) = lua.app_data_ref::<WorldRef>().map(|world| world.clone()) else {
+        return Ok(());
+    };
+    message_out_typed(lua, &world, text.as_bytes(), "MessageError")
+}
+
 /// `ScriptContext.Error` for a game script's uncaught error: (msg,
 /// "X, line 5 - function f\n", script). A thread that died in a native
 /// function alone (task.spawn(error, "x")) has no frames and no script.
@@ -3425,7 +3435,7 @@ fn lz4_decompress(input: &[u8]) -> mlua::Result<Vec<u8>> {
 }
 
 /// Luau's luaO_chunkid: how a chunk name appears in messages.
-fn chunk_id(name: &str) -> String {
+pub(crate) fn chunk_id(name: &str) -> String {
     const IDSIZE: usize = 256;
     let bytes = name.as_bytes();
     match bytes.first() {

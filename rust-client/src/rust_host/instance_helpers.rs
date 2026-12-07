@@ -495,9 +495,19 @@ fn set_scriptability(lua: &Lua, ctx: &WorldRef, args: MultiValue) -> mlua::Resul
     if !property_is_known(ctx, &id, &class, &raw_key)
         && !property_is_known(ctx, &id, &class, &canonical)
     {
-        // Match the native helper: an unknown reflected member has no prior
-        // scriptability value and cannot be enabled by this override.
-        return Ok(Value::Nil);
+        // A property the class doesn't have can't be made scriptable: real
+        // executors raise an error here (MacSploit on the sUNC test's
+        // setscriptable(part, "siz", true), 7 Dec) instead of returning nil.
+        // The text is Roblox's own wording for a missing member.
+        let name = ctx
+            .borrow()
+            .nodes
+            .header_name(&id)
+            .map(|name| name.into_owned())
+            .unwrap_or_default();
+        return Err(mlua::Error::RuntimeError(format!(
+            "{raw_key} is not a valid member of {class} \"{name}\""
+        )));
     }
     let Value::Boolean(enabled) = enabled.expect("three argument property call") else {
         return Err(mlua::Error::RuntimeError(
