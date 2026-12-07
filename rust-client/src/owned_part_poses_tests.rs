@@ -125,7 +125,10 @@ fn owned_part_contacts_require_a_physical_step_and_preserve_the_received_world()
     assert!(first.contacts.is_empty(), "teleport alone cannot touch");
     let next = sender.advance(&store.view(), &parents(), 9, true, 1.02);
     assert_eq!(next.parts.len(), 1);
-    assert_eq!(next.parts[0].position[1], 2.);
+    // Pushed up out of the listener over the step: part of the 1.9-stud
+    // overlap is left (see owned_part_dynamics::step), so it still touches.
+    let y = next.parts[0].position[1];
+    assert!(y > 1.8 && y < 2., "{y}");
     assert_eq!(
         next.contacts,
         [rove_client_core::replication_out::contact_batch(&[((1, 7), (1, 8), true)]).unwrap()]
@@ -484,4 +487,47 @@ fn idle_ticks_skip_topology_scan_share_world_arcs_and_reclaim_burst_capacity() {
     }
     assert_eq!(sender.topology.borrow().connected.capacity(), 0);
     assert_eq!(sender.topology.borrow().characters.capacity(), 0);
+}
+
+/// sUNC's stage 2 moves a 4x1.2x2 owned Hand into fff (a 4x1x2 anchored part with a
+/// TouchInterest) and out again every frame. A real client's physics leaves the Hand
+/// 0.0576 stud inside fff after each in-frame (y -220.9576), so the pose it sends
+/// still overlaps fff, and the touch begins there and ends on the next out-frame.
+#[test]
+fn a_part_written_deep_into_a_listener_keeps_a_real_clients_overlap_and_touches_it() {
+    let mut store = world();
+    store.apply_delta(&json!({"version":1,"delta":true,"sequence":14,"actions":[
+        {"kind":"set","sequence":11,"id":"workspace","fields":{"Gravity":196.2,"TouchesUseCollisionGroups":false}},
+        {"kind":"set","sequence":12,"id":"1:7","fields":{"Size":{"$vector3":[4.,1.2,2.]},"CanTouch":true,"CanCollide":true}},
+        {"kind":"create","sequence":13,"node":{"id":"1:8","class_name":"Part","parent":"workspace","received_creation_complete":true,
+            "properties":{"Anchored":true,"CanCollide":true,"CanTouch":true,"Size":{"$vector3":[4.,1.,2.]},"CFrame":{"$cframe":{"position":[0.,-222.,450.],"rotation":[1.,0.,0.,0.,1.,0.,0.,0.,1.]}}}}},
+        {"kind":"create","sequence":14,"node":{"id":"1:9","class_name":"TouchTransmitter","parent":"1:8","properties":{}}}
+    ]})).unwrap();
+    let mut sender = OwnedPartPoses::default();
+    let pose = |p: [f64; 3]| {
+        let mut c = intent();
+        c["received_sequence"] = json!(14);
+        c["cframe"]["$cframe"]["position"] = json!(p);
+        c
+    };
+    let inside = [0., -221.5235137939453, 451.1351013183594];
+    let outside = [0., -255.52151489257812, 450.];
+    let begin = rove_client_core::replication_out::contact_batch(&[((1, 7), (1, 8), true)]).unwrap();
+    let end = rove_client_core::replication_out::contact_batch(&[((1, 7), (1, 8), false)]).unwrap();
+    let mut t = 1.0;
+    for i in 0..8 {
+        sender.observe(&[pose(if i % 2 == 0 { inside } else { outside })]);
+        let step = sender.advance(&store.view(), &parents(), 9, true, t);
+        t += 1. / 60.;
+        if i == 0 {
+            continue; // a teleport alone cannot touch
+        }
+        if i % 2 == 0 {
+            let y = step.parts[0].position[1];
+            assert!((y - -220.9576).abs() < 1e-3, "{y}");
+            assert_eq!(step.contacts, [begin.clone()]);
+        } else {
+            assert_eq!(step.contacts, if i == 1 { vec![] } else { vec![end.clone()] });
+        }
+    }
 }

@@ -166,7 +166,7 @@
       "mass": 6.72,
       "expected_position": [
         20.0,
-        418.87275,
+        418.9743698877306,
         67.0
       ],
       "expected_velocity": [
@@ -174,7 +174,8 @@
         -3.2699999999999996,
         0.0
       ],
-      "unsupported_reason": null
+      "unsupported_reason": null,
+      "note": "Overlap is removed over the step (0.0924 of it left per 1/60 s, as a Roblox client leaves sUNC's stage-2 Hand inside fff); the Python model projected it away at once (418.87275)."
     },
     {
       "name": "velocity_hold",

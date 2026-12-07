@@ -118,6 +118,9 @@ fn acceleration(
     outward(a, normals)
 }
 
+/// Share of an overlap a step of 1/60 s leaves (see `step`).
+const RESIDUAL_OVERLAP_PER_FRAME: f64 = 0.0576 / 0.6235;
+
 pub(crate) fn step(
     frame: &PartFrame,
     size: [f64; 3],
@@ -150,12 +153,27 @@ pub(crate) fn step(
     let correction_limit = size.into_iter().fold(f64::INFINITY, f64::min).max(1.);
     let mut total_correction = 0.;
     let mut corrected = false;
+    // Overlap is removed over the step, not projected away at once: a Roblox
+    // client's solver leaves part of a deep overlap for the next frames. sUNC's
+    // stage-2 Hand (4x1.2x2, written 0.6235 stud into fff, a 4x1x2 anchored
+    // part) is 0.0576 stud inside it after one 60 Hz frame on a real client
+    // (MacSploit captures, 7 Dec 2026: y -221.5235 -> -220.9576 in every
+    // capture), so 0.0924 of the overlap is left per 1/60 s. A box resting on a
+    // surface keeps no visible overlap (the rest shrinks every step), and a part
+    // that is only face to face with another stays outside it, which Roblox
+    // does not count as touching (GetTouchingParts on a server: overlap under
+    // 0.0001 stud is not touching, 0.001 is).
+    let keep = RESIDUAL_OVERLAP_PER_FRAME.powf(dt * 60.);
+    let mut resting: Vec<usize> = Vec::new();
+    let mut resting_normals: Vec<[f64; 3]> = Vec::new();
     for _ in 0..4 {
         let next = surfaces
             .iter()
-            .filter_map(|s| correction(result.position, half, s.bounds))
-            .min_by(|a, b| a.0.total_cmp(&b.0));
-        let Some((depth, normal)) = next else {
+            .enumerate()
+            .filter(|(index, _)| !resting.contains(index))
+            .filter_map(|(index, s)| correction(result.position, half, s.bounds).map(|c| (index, c)))
+            .min_by(|a, b| a.1 .0.total_cmp(&b.1 .0));
+        let Some((index, (depth, normal))) = next else {
             corrected = true;
             break;
         };
@@ -164,22 +182,41 @@ pub(crate) fn step(
             return Err("overlap_correction_limit");
         }
         for i in 0..3 {
-            result.position[i] += depth * normal[i];
+            result.position[i] += depth * (1. - keep) * normal[i];
         }
         result.linear = outward(result.linear, &[normal]);
+        if correction(result.position, half, surfaces[index].bounds).is_some() {
+            resting.push(index);
+            resting_normals.push(normal);
+        }
     }
     if !corrected
         && surfaces
             .iter()
-            .any(|s| correction(result.position, half, s.bounds).is_some())
+            .enumerate()
+            .any(|(index, s)| !resting.contains(&index) && correction(result.position, half, s.bounds).is_some())
     {
         return Err("overlap_correction_limit");
     }
+    // Surfaces the body is still inside push it out (above) and stop motion into
+    // them; they are not swept against, since a sweep starts outside.
+    let swept: Vec<OrientedSurface>;
+    let surfaces = if resting.is_empty() {
+        surfaces
+    } else {
+        swept = surfaces
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !resting.contains(index))
+            .map(|(_, s)| s.clone())
+            .collect();
+        &swept[..]
+    };
     let mut total = dt;
     while total > 1e-12 {
         let mut left = total.min(1. / 240.);
         total -= left;
-        let mut normals = Vec::new();
+        let mut normals = resting_normals.clone();
         for index in 0..=4 {
             let accel = acceleration(result.linear, servo, left, gravity, &normals);
             let end = std::array::from_fn(|i| result.linear[i] + accel[i] * left);
@@ -191,6 +228,7 @@ pub(crate) fn step(
                 result.linear = end;
                 break;
             }
+            let delta = outward(delta, &resting_normals);
             let hit = sweep_aabb_oriented_records(result.position, half, delta, surfaces, "")
                 .map_err(|_| "invalid_collision_geometry")?;
             let Some(hit) = hit else {
