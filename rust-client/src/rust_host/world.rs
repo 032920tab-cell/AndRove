@@ -5262,6 +5262,24 @@ pub(crate) fn raw_property_origin(ctx: &WorldRef, id: &str, key: &str) -> mlua::
 
 /// Store an engine feedback value without producing a script-authored mutation.
 /// A supplied revision tracks the source receipt used by physics stale fences.
+/// Where a part stood when the server's last physics pose was applied to it
+/// (written with that pose, removed when a script moves the part).
+pub const REMOTE_POSE_META_KEY: &str = "__RemotePhysicsMeta";
+
+/// A script moved this part itself (its CFrame, Position, Orientation or
+/// Rotation): the server pose it last received no longer describes it, and
+/// live_runtime leaves the part where the script put it.
+pub fn forget_remote_pose(ctx: &WorldRef, id: &str) {
+    let has = ctx.borrow().nodes.local_data_matches(id, |data, _| {
+        data.local_overrides.contains_key(REMOTE_POSE_META_KEY)
+    });
+    if has {
+        if let Some(data) = ctx.borrow_mut().nodes.data_mut(id) {
+            data.local_overrides.remove(REMOTE_POSE_META_KEY);
+        }
+    }
+}
+
 pub fn set_engine_property(
     ctx: &WorldRef,
     id: &str,

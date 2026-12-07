@@ -652,6 +652,7 @@ fn set_part_transform(
         return Ok(false);
     }
     frame.rotation = roblox_orthonormalize(frame.rotation);
+    world::forget_remote_pose(ctx, id);
     let handled = if key == "CFrame" {
         if let Some(other_char) = character_velocity::remote_character_for_root(ctx, id) {
             let has_rigid_links = crate::rust_host::joint_graph::Graph::build(

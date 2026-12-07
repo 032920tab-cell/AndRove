@@ -1890,7 +1890,7 @@ mod remote_pose_apply {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     const REMOTE_POSE_REV_KEY: &str = "__RemotePhysicsLocalRevision";
-    const REMOTE_POSE_META_KEY: &str = "__RemotePhysicsMeta";
+    use crate::rust_host::world::REMOTE_POSE_META_KEY;
     const MAX_REBASED_LIMBS: usize = 64;
     const SYNC_KEYS: &[&str] = &[
         "CFrame",
@@ -2075,9 +2075,9 @@ mod remote_pose_apply {
     }
 
     /// True if a script explicitly pinned this part's CFrame (or its parent
-    /// Model's pivot via `PivotTo` / `MoveTo`), while tolerating in-VM
-    /// velocity dead-reckoning steps between network packets.
-    fn is_script_pinned(ctx: &WorldRef, id: &str, now_secs: f64) -> bool {
+    /// Model's pivot via `PivotTo` / `MoveTo`) since the last received pose.
+    /// In-VM physics steps between packets don't count.
+    fn is_script_pinned(ctx: &WorldRef, id: &str, _now_secs: f64) -> bool {
         {
             let w = ctx.borrow();
             if let Some(parent) = w.nodes.live_parent(id) {
@@ -2103,35 +2103,15 @@ mod remote_pose_apply {
                     // CFrame override exists without remote-physics metadata: script-authored!
                     return true;
                 };
-                let mut m = [0.0; 7];
-                for (dst, src) in m.iter_mut().zip(meta) {
-                    let Some(val) = src.as_f64().filter(|n| n.is_finite()) else {
-                        return true;
-                    };
-                    *dst = val;
-                }
-                let [px, py, pz, vx, vy, vz, ts] = m;
-                let speed_sq = vx * vx + vy * vy + vz * vz;
-                if speed_sq < 1e-6 {
-                    // Stationary remote part had its CFrame modified locally -> script teleport!
-                    return true;
-                }
-                let Some((cur_pos, _)) = node
-                    .local_overrides
-                    .get("CFrame")
-                    .and_then(parse_cframe_json)
-                else {
-                    return true;
-                };
-                let dt = (now_secs - ts).clamp(0.0, 0.5);
-                let exp_x = px + vx * dt;
-                let exp_z = pz + vz * dt;
-                let horiz_err = (cur_pos[0] - exp_x).hypot(cur_pos[2] - exp_z);
-                let speed_xz = vx.hypot(vz);
-                if horiz_err > speed_xz * 0.05 + 0.5 || (cur_pos[1] - (py + vy * dt)).abs() > 8.0 {
-                    return true;
-                }
-                false
+                // The pose metadata goes when a script moves the part (see
+                // world::forget_remote_pose); while it is there, any local
+                // write since the last pose was to another property (a game
+                // turning off CanCollide or fading the part), and the part
+                // keeps following the server as on Roblox. This used to be
+                // judged against wall-clock dead reckoning, which pinned a
+                // moving part for good after any gap between packets (weird
+                // strict dad's NPC froze mid-chase for the rest of the night).
+                !meta.iter().all(|v| v.as_f64().is_some_and(f64::is_finite))
             })
             .unwrap_or(false)
     }
@@ -4235,5 +4215,60 @@ mod tests {
             )
             .unwrap();
         assert_eq!(res3["values"], json!([5.0, 5.0]));
+    }
+
+    #[cfg(feature = "rust-host")]
+    #[test]
+    fn a_moving_server_part_keeps_following_the_server_after_a_local_write_to_another_property() {
+        let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let snapshot = json!({
+            "version": 1,
+            "sequence": 5,
+            "services": {"Workspace": "1:4"},
+            "nodes": [
+                {"id": "game", "class_name": "DataModel", "name": "Game", "properties": {}},
+                {"id": "1:4", "class_name": "Workspace", "name": "Workspace", "parent": "game", "properties": {"Gravity": 196.2}},
+                {"id": "1:30", "class_name": "Model", "name": "Npc", "parent": "1:4", "properties": {}},
+                {"id": "1:31", "class_name": "Humanoid", "name": "Humanoid", "parent": "1:30", "properties": {}},
+                {"id": "1:32", "class_name": "Part", "name": "HumanoidRootPart", "parent": "1:30", "received_creation_complete": true, "properties": {
+                    "CFrame": {"$cframe": {"position": [0.0, 4.0, 0.0], "rotation": identity}},
+                    "Size": {"$vector3": [2.0, 2.0, 1.0]},
+                    "Anchored": false
+                }}
+            ]
+        });
+        let view = fixture_shared_view(&snapshot);
+        let mut vm = Runtime::new_with_shared_world(snapshot, 32, &view).unwrap();
+        let pending = Arc::new(Mutex::new(PhysicsFeedbackQueue::default()));
+        let pose = |x: f64, vx: f64| RemotePhysicsPoseUpdate {
+            id: "1:32".into(),
+            position: [x, 4.0, 0.0],
+            rotation: identity,
+            linear_velocity: [vx, 0.0, 0.0],
+            angular_velocity: [0.0; 3],
+            reference_id: None,
+        };
+        // Walking at 24 studs/s; a game script then turns off its collisions.
+        pending.lock().unwrap().push_remote_poses(vec![pose(10.0, 24.0)]);
+        assert_eq!(deliver_remote_physics_poses(&mut vm, &pending).unwrap(), 1);
+        successful(&vm.execute_control("workspace.Npc.HumanoidRootPart.CanCollide = false".into(), 100).unwrap()).unwrap();
+        // The next pose comes after a gap (0.3 s here) and must still apply.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        pending.lock().unwrap().push_remote_poses(vec![pose(17.2, 24.0)]);
+        assert_eq!(deliver_remote_physics_poses(&mut vm, &pending).unwrap(), 1);
+        // The same for a part standing still when the write came.
+        pending.lock().unwrap().push_remote_poses(vec![pose(17.2, 0.0)]);
+        assert_eq!(deliver_remote_physics_poses(&mut vm, &pending).unwrap(), 1);
+        successful(&vm.execute_control("workspace.Npc.HumanoidRootPart.Transparency = 0.5".into(), 100).unwrap()).unwrap();
+        pending.lock().unwrap().push_remote_poses(vec![pose(30.0, 24.0)]);
+        assert_eq!(deliver_remote_physics_poses(&mut vm, &pending).unwrap(), 1);
+        let res = vm
+            .execute_control("local p = workspace.Npc.HumanoidRootPart return p.Position.X, p.CanCollide, p.Transparency".into(), 100)
+            .unwrap();
+        assert_eq!(res["values"], json!([30.0, false, 0.5]));
+        // A local move of the part itself still holds (the pin rule above is unchanged).
+        successful(&vm.execute_control("workspace.Npc.HumanoidRootPart.CFrame = CFrame.new(-50, 4, 0)".into(), 100).unwrap()).unwrap();
+        pending.lock().unwrap().push_remote_poses(vec![pose(40.0, 0.0)]);
+        assert_eq!(deliver_remote_physics_poses(&mut vm, &pending).unwrap(), 0);
     }
 }
