@@ -270,6 +270,8 @@ struct Vm {
     actor_io: super::actor_io::ActorIoRouter,
     last_prune: Instant,
     nodes_pruned: u64,
+    last_destroyed_sweep: Instant,
+    destroyed_forgotten: u64,
     /// When the reply last carried the diagnostic-only fields (see `pump`).
     last_diagnostics: Option<Instant>,
     wrappers_compacted: u64,
@@ -422,6 +424,8 @@ impl Vm {
             memory_limit: memory as usize * 1024 * 1024,
             actor_io: super::actor_io::ActorIoRouter::default(),
             last_prune: Instant::now(),
+            last_destroyed_sweep: Instant::now(),
+            destroyed_forgotten: 0,
             last_diagnostics: None,
             nodes_pruned: 0,
             wrappers_compacted: 0,
@@ -739,6 +743,7 @@ impl Vm {
         let received_changes = pending.iter().chain(received_changes).collect::<Vec<_>>();
         let mut response = self.pump(budget, &received_changes)?;
         response["far_nodes_pruned"] = json!(self.nodes_pruned);
+        response["destroyed_forgotten"] = json!(self.destroyed_forgotten);
         response["wrappers_compacted"] = json!(self.wrappers_compacted);
         if op == "gui_action" {
             let world = self.world.borrow();
@@ -844,10 +849,42 @@ impl Vm {
         // (plus their local data). One that is read again is rebuilt then.
         const COMPACT_PER_CALL: usize = 4096;
         self.wrappers_compacted += self.world.borrow_mut().nodes.compact_wrappers(COMPACT_PER_CALL) as u64;
+        self.forget_unreachable_destroyed(now);
         let Some(origin) = self.own_position() else { return };
         let pruned = self.world.borrow_mut().nodes.prune_far(Some(origin), KEEP_RADIUS, PER_CALL);
 
         self.nodes_pruned += pruned as u64;
+    }
+
+    /// Every few seconds, forget destroyed instances no Luau handle in this VM
+    /// still holds (the instance cache keeps its handles weakly, so a handle a
+    /// script dropped is gone after the next collection). A script that keeps a
+    /// destroyed instance can still read it, as on Roblox.
+    fn forget_unreachable_destroyed(&mut self, now: Instant) {
+        const EVERY: Duration = Duration::from_secs(5);
+        if now.duration_since(self.last_destroyed_sweep) < EVERY {
+            return;
+        }
+        self.last_destroyed_sweep = now;
+        let destroyed = self.world.borrow().nodes.destroyed_ids();
+        if destroyed.is_empty() {
+            return;
+        }
+        let Ok(cache) = super::world::instance_cache_table(&self.lua, &self.world) else {
+            return;
+        };
+        let unreachable: Vec<String> = destroyed
+            .into_iter()
+            .filter(|id| cache.raw_get::<Value>(id.as_str()).is_ok_and(|handle| handle.is_nil()))
+            .collect();
+        // Forgetting renumbers the order, which makes Actor worlds and
+        // order-keyed caches rebuild once: wait for a batch worth it (a map
+        // removed at the end of a round is thousands at once).
+        let records = self.world.borrow().nodes.len();
+        if unreachable.len() < 1024 && unreachable.len() * 8 < records {
+            return;
+        }
+        self.destroyed_forgotten += self.world.borrow_mut().forget_destroyed(&unreachable) as u64;
     }
 
     fn pump(&mut self, budget: u64, received_changes: &[&Json]) -> Result<Json, String> {

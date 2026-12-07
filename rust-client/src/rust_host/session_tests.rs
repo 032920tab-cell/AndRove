@@ -789,3 +789,72 @@ fn loggers_and_prompt_holds_answer_as_roblox_does() {
         "{result}"
     );
 }
+
+#[test]
+fn destroyed_instances_nothing_references_are_forgotten_over_a_long_session() {
+    // A server that loads and removes a map every round (MM2, Natural Disaster
+    // Survival) used to leave every removed instance in the world for the rest
+    // of the session, so the map and order grew by thousands of records a
+    // minute and every full scan of them grew with the session.
+    let mut session = Session::new();
+    command(&mut session, json!({"op":"init","memory_mb":64,"snapshot":{
+        "version":1,"sequence":0,"services":{"Workspace":"ws"},"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}},
+            {"id":"lobby","class_name":"Part","name":"Lobby","parent":"ws","properties":{}}
+        ]}}));
+    let baseline = session.vm.as_ref().unwrap().world.borrow().nodes.len();
+    let mut sequence = 0u64;
+    // Each action takes the next sequence; the envelope carries the last.
+    let mut update = |session: &mut Session, actions: Vec<Json>| {
+        let actions: Vec<Json> = actions.into_iter().map(|mut action| {
+            sequence += 1;
+            action["sequence"] = json!(sequence);
+            action
+        }).collect();
+        let vm = session.vm.as_mut().unwrap();
+        // Let the once-a-second pass and the sweep run on this pump.
+        vm.last_prune = Instant::now() - Duration::from_secs(10);
+        vm.last_destroyed_sweep = Instant::now() - Duration::from_secs(10);
+        let reply = command(session, json!({"op":"update","timeout_ms":50,"delta":
+            {"version":1,"delta":true,"sequence":sequence,"actions":actions}}));
+        assert_eq!(reply["ok"], true, "{reply}");
+    };
+    for round in 0..30 {
+        let mut actions = vec![json!({"kind":"create","node":{"id":format!("map{round}"),
+            "class_name":"Model","name":"Map","parent":"ws","properties":{}}})];
+        for part in 0..50 {
+            actions.push(json!({"kind":"create","node":{"id":format!("map{round}_{part}"),
+                "class_name":"Part","name":format!("P{part}"),"parent":format!("map{round}"),"properties":{}}}));
+        }
+        update(&mut session, actions);
+        if round == 0 {
+            // A script keeps one part of the first map.
+            let kept = command(&mut session, json!({"op":"execute","source":"kept = workspace.Map.P7; return #workspace.Map:GetChildren()"}));
+            assert_eq!(kept["values"], json!([50.0]), "{kept}");
+        }
+        update(&mut session, vec![json!({"kind":"destroy","id":format!("map{round}")})]);
+        session.vm.as_ref().unwrap().lua.gc_collect().unwrap();
+    }
+    update(&mut session, vec![]);
+    let vm = session.vm.as_ref().unwrap();
+    let world = vm.world.borrow();
+    // Only the part the script holds is left of 30 maps of 51 instances.
+    let maps: Vec<&str> = world.nodes.ids().filter(|id| id.starts_with("map")).collect();
+    assert_eq!(maps, ["map0_7"]);
+    let ordered: Vec<&str> = world.header_order().filter(|id| id.starts_with("map")).collect();
+    assert_eq!(ordered, ["map0_7"]);
+    assert!(world.nodes.len() < baseline + 5, "records: {}", world.nodes.len());
+    drop(world);
+    // The held part reads as a destroyed instance does on Roblox.
+    let read = command(&mut session, json!({"op":"execute","source":
+        "local maps = 0 for _, c in workspace:GetChildren() do if c.Name == 'Map' then maps += 1 end end
+         return kept.Name, kept.Parent == nil, maps, workspace.Lobby.Name"}));
+    assert_eq!(read["values"], json!(["P7", true, 0.0, "Lobby"]), "{read}");
+    // An id the server sends again (streamed back in) is a new instance.
+    update(&mut session, vec![json!({"kind":"create","node":{"id":"map3",
+        "class_name":"Model","name":"Again","parent":"ws","properties":{}}})]);
+    let again = command(&mut session, json!({"op":"execute","source":
+        "return workspace.Again.Parent == workspace, #workspace.Again:GetChildren(), workspace:FindFirstChild('Map') == nil"}));
+    assert_eq!(again["values"], json!([true, 0.0, true]), "{again}");
+}
