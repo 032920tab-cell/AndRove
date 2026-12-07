@@ -4125,6 +4125,14 @@ fn input_set_delta(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::R
     set_input(lua, ctx, id, value, "Delta")
 }
 
+/// Whether this client reports a touch screen (UserInputService.TouchEnabled).
+pub fn touch_enabled(lua: &Lua) -> bool {
+    state(lua)
+        .ok()
+        .and_then(|s| s.borrow().capabilities.get("TouchEnabled").copied())
+        .unwrap_or(false)
+}
+
 /// Update device availability from a trusted local host capability snapshot.
 pub fn update_capabilities(lua: &Lua, patch: &Json) -> mlua::Result<()> {
     let object = patch.as_object().filter(|o| o.len() <= 7).ok_or_else(|| {
