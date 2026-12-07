@@ -1319,3 +1319,59 @@ fn tween_goals_follow_roblox_scalar_and_enum_rules() {
     step(&lua, &ctx, 0.5).unwrap();
     lua.load("assert(part.Material == Enum.Material.Neon)").exec().unwrap();
 }
+
+#[test]
+fn replicated_track_animations_are_released_with_their_slot() {
+    // Another player's Animator replicates its tracks as slot properties; the
+    // client makes an Animation to load each. A slot that changes asset or an
+    // Animator that goes away used to leave that Animation parentless and
+    // alive for the rest of the session (hundreds a minute in a full server).
+    let playing = json!({"anim_track_play_state":{"playing":true,"playback_speed":1.0}});
+    let snapshot = json!({
+        "version": 1, "sequence": 0, "services": {"Workspace": "workspace"},
+        "nodes": [
+            {"id": "game", "class_name": "DataModel", "name": "game"},
+            {"id": "workspace", "class_name": "Workspace", "name": "Workspace", "parent": "game"},
+            {"id": "other", "class_name": "Model", "name": "Other", "parent": "workspace"},
+            {"id": "ctrl", "class_name": "AnimationController", "name": "AnimationController", "parent": "other"},
+            {"id": "anim", "class_name": "Animator", "name": "Animator", "parent": "ctrl",
+             "properties": {"AnimationId0": 111, "AnimTrackPlayState0": playing,
+                            "AnimationId1": 333, "AnimTrackPlayState1": playing}}
+        ]
+    });
+    let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    super::super::install_bindings(&lua, &ctx).unwrap();
+    let parentless = |ctx: &WorldRef| {
+        let world = ctx.borrow();
+        world.nodes.class_ids("Animation").into_iter()
+            .filter(|id| world.nodes.is_live(id) && world.nodes.live_parent(id).is_none())
+            .count()
+    };
+    step(&lua, &ctx, 0.2).unwrap();
+    assert_eq!(parentless(&ctx), 2);
+    ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":1,"actions":[
+        {"kind":"set","sequence":1,"id":"anim","property":"AnimationId0","value":222}]}), None).unwrap();
+    step(&lua, &ctx, 0.2).unwrap();
+    assert_eq!(parentless(&ctx), 2, "the replaced asset's Animation is released");
+    ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":[
+        {"kind":"destroy","sequence":2,"id":"other"}]}), None).unwrap();
+    step(&lua, &ctx, 0.2).unwrap();
+    assert_eq!(parentless(&ctx), 0, "an Animator that left releases its slots' Animations");
+}
+
+#[test]
+fn tracks_of_a_forgotten_animator_are_pruned() {
+    // A destroyed Animator that nothing references is forgotten (its record
+    // goes); its tracks must still be dropped, as for a destroyed one.
+    let (lua, ctx) = animation_content_test_world("rbxassetid://12345", "");
+    lua.load("local t = animator:LoadAnimation(workspace.IncomingAnimation) rig:Destroy() rig, controller, animator = nil, nil, nil")
+        .exec()
+        .unwrap();
+    lua.gc_collect().unwrap();
+    lua.gc_collect().unwrap();
+    let destroyed = ctx.borrow().nodes.destroyed_ids();
+    assert!(ctx.borrow_mut().forget_destroyed(&destroyed) >= 3);
+    step(&lua, &ctx, 0.1).unwrap();
+    assert_eq!(ensure_store(&lua).tracks.len(), 0);
+}

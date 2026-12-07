@@ -538,6 +538,26 @@ impl World {
     pub(crate) fn live_children(&self, parent: &str) -> Vec<String> {
         self.nodes.children(parent, &self.node_order)
     }
+    /// Forget destroyed instances nothing can reach any more (the caller
+    /// checks that no Luau handle to them is alive), as Roblox frees a
+    /// destroyed instance once nothing references it. Records and their
+    /// place in the order go; the order is renumbered, so `order_epoch` moves.
+    /// Without this every instance a session ever received stayed in the map
+    /// and the order, and every full scan of them (child lookups while a map
+    /// is removed, the far-part pruner, index rebuilds) grew for the whole
+    /// session: an MM2 or Natural Disaster Survival server loads and removes
+    /// a map every few minutes.
+    pub(crate) fn forget_destroyed(&mut self, ids: &[String]) -> usize {
+        let gone = self.nodes.forget_destroyed(ids);
+        if gone.is_empty() {
+            return 0;
+        }
+        let gone: std::collections::HashSet<&str, foldhash::fast::RandomState> =
+            gone.into_iter().collect();
+        self.node_order.retain(|id| !gone.contains(id.as_ref()));
+        self.order_epoch = self.order_epoch.wrapping_add(1);
+        gone.len()
+    }
     fn record_order(&mut self, id: &str) {
         self.node_order
             .push(self.nodes.shared_id(id).unwrap_or_else(|| Arc::from(id)));

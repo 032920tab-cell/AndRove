@@ -1254,6 +1254,29 @@ impl NodeMap {
         self.remove_entry(id)
             .map(|entry| Rc::unwrap_or_clone(entry).into_node())
     }
+    /// Ids of every destroyed record, in table order.
+    pub(crate) fn destroyed_ids(&self) -> Vec<String> {
+        self.records
+            .iter()
+            .filter(|entry| entry.destroyed())
+            .map(|entry| entry.id().to_owned())
+            .collect()
+    }
+    /// Drop the destroyed records among `ids` (live ones are left alone).
+    /// Returns the ids removed. The caller's order slice no longer matches
+    /// the child index, so it is dropped.
+    pub(crate) fn forget_destroyed<'a>(&mut self, ids: &'a [String]) -> Vec<&'a str> {
+        let mut gone = Vec::new();
+        for id in ids {
+            if self.entry(id).is_some_and(NodeEntry::destroyed) && self.remove_entry(id).is_some() {
+                gone.push(id.as_str());
+            }
+        }
+        if !gone.is_empty() {
+            self.invalidate_child_index();
+        }
+        gone
+    }
     fn remove_entry(&mut self, id: &str) -> Option<Rc<NodeEntry>> {
         self.bump_header_for(id);
         self.bump_epoch_for(id);

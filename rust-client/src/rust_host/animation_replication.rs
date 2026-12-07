@@ -276,29 +276,42 @@ fn received_track(
         lua.set_app_data(Received::default());
     }
     let key = (animator.to_owned(), content.to_owned());
-    {
+    let mut evicted = Vec::new();
+    let full = {
         let mut state = lua.app_data_mut::<Received>().expect("received tracks");
         if let Some(track) = state.tracks.get(&key) {
             return Ok(Some(track.clone()));
         }
         if state.tracks.len() >= MAX_RECEIVED_TRACKS {
             let world = ctx.borrow();
-            state.tracks.retain(|(animator, _), _| world.nodes.is_live(animator));
+            state.tracks.retain(|(animator, _), track| {
+                let live = world.nodes.is_live(animator);
+                if !live {
+                    evicted.push(track.clone());
+                }
+                live
+            });
         }
         let per_animator = state.tracks.keys().filter(|(a, _)| a == animator).count();
-        if state.tracks.len() >= MAX_RECEIVED_TRACKS || per_animator >= MAX_TRACKS_PER_ANIMATOR {
-            return Ok(None);
-        }
+        state.tracks.len() >= MAX_RECEIVED_TRACKS || per_animator >= MAX_TRACKS_PER_ANIMATOR
+    };
+    // Tracks of Animators that left take the Animation made for them along.
+    for track in &evicted {
+        super::release_replicated_animation(lua, track)?;
+    }
+    if full {
+        return Ok(None);
     }
     let animation = world::create_instance(lua, ctx, "Animation", None)?;
     let Some(animation_id) = world::instance_id(&animation) else { return Ok(None) };
     world::set_property(lua, ctx, &animation_id, "AnimationId", json!(content))?;
-    let loaded = match animator_load(lua, ctx, animator, MultiValue::from_vec(vec![animation])) {
-        Ok(v) => v,
-        // An Animator outside the DataModel, or the track limit.
-        Err(_) => return Ok(None),
+    let loaded = animator_load(lua, ctx, animator, MultiValue::from_vec(vec![animation]));
+    // An Animator outside the DataModel, or the track limit: the Animation made
+    // for it goes again, or every later update for the pair made another.
+    let Some(Value::UserData(ud)) = loaded.ok().and_then(|v| v.into_iter().next()) else {
+        world::destroy_instance(lua, ctx, &animation_id)?;
+        return Ok(None);
     };
-    let Some(Value::UserData(ud)) = loaded.into_iter().next() else { return Ok(None) };
     let track = ud.borrow::<TrackHandle>()?.state.clone();
     let mut state = lua.app_data_mut::<Received>().expect("received tracks");
     state.next_id += 1;
@@ -487,6 +500,57 @@ mod tests {
         let (lua, ctx) = world(None, true);
         lua.load(own).exec().unwrap();
         assert_eq!(sent(&ctx).len(), 1);
+    }
+
+    #[test]
+    fn relayed_tracks_of_animators_that_left_release_their_animations() {
+        // Each relayed (Animator, content) pair gets an Animation made by the
+        // client. Characters respawn all session long; once the track table
+        // is full, the tracks of Animators that left are dropped, and their
+        // Animations used to stay parentless and alive for good.
+        let (lua, ctx) = world(Some(1), true);
+        lua.load("animators = {} for i = 1, 20 do
+                    local m = Instance.new('Model', workspace) m.Name = 'Rig' .. i
+                    local h = Instance.new('Humanoid', m)
+                    animators[i] = Instance.new('Animator', h)
+                  end").exec().unwrap();
+        let ids: Vec<String> = (1..=20)
+            .map(|i| world::instance_id(&lua.load(format!("return animators[{i}]")).eval::<Value>().unwrap()).unwrap())
+            .collect();
+        let update = |content: String| [json!(content), json!(true), json!(0.0), json!(1.0), json!(1.0), json!(0.0), json!(1), json!(true), json!(25)];
+        for (n, id) in ids.iter().enumerate() {
+            for k in 0..26 {
+                receive(&lua, &ctx, id, &update(format!("rbxassetid://{}", 1000 + n * 100 + k))).unwrap();
+            }
+        }
+        let parentless = |ctx: &WorldRef| {
+            let world = ctx.borrow();
+            world.nodes.class_ids("Animation").into_iter()
+                .filter(|id| world.nodes.is_live(id) && world.nodes.live_parent(id).is_none())
+                .count()
+        };
+        assert_eq!(parentless(&ctx), MAX_RECEIVED_TRACKS);
+        lua.load("for _, a in animators do a.Parent.Parent:Destroy() end").exec().unwrap();
+        receive(&lua, &ctx, "other_animator", &update(WALK.to_owned())).unwrap();
+        assert_eq!(parentless(&ctx), 1, "only the new track's Animation is left");
+    }
+
+    #[test]
+    fn relayed_updates_that_cannot_load_leave_no_animation_behind() {
+        // An Animator outside the DataModel (or a full track table) refuses
+        // LoadAnimation; the Animation made for the update must not stay.
+        let (lua, ctx) = world(Some(1), true);
+        lua.load("local m = Instance.new('Model') local h = Instance.new('Humanoid', m) loose = Instance.new('Animator', h)")
+            .exec()
+            .unwrap();
+        let id = world::instance_id(&lua.load("return loose").eval::<Value>().unwrap()).unwrap();
+        let update = [json!(WALK), json!(true), json!(0.0), json!(1.0), json!(1.0), json!(0.0), json!(1), json!(true), json!(25)];
+        for _ in 0..50 {
+            receive(&lua, &ctx, &id, &update).unwrap();
+        }
+        let world = ctx.borrow();
+        let live = world.nodes.class_ids("Animation").into_iter().filter(|a| world.nodes.is_live(a) && world.nodes.live_parent(a).is_none()).count();
+        assert_eq!(live, 0);
     }
 
     #[test]
