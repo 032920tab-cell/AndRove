@@ -113,3 +113,44 @@ fn owned_part_later_job_stops_an_already_published_body() {
         assert_eq!(intents[0]["instance_id"], "1:7");
     }
 }
+
+#[test]
+fn a_part_another_machine_owns_moves_locally_without_a_pose_row() {
+    // MM2's client turns every coin's welded, unanchored, server-owned visual
+    // parts each frame. A real client sends no pose for a part it doesn't
+    // simulate; queuing a row for each (the sender refused them later) cost
+    // most of a frame with 200 coins.
+    let mut store=WorldStore::from_snapshot(&json!({"version":1,"nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","properties":{}},
+        {"id":"workspace","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}},
+        {"id":"players","class_name":"Players","name":"Players","parent":"game","properties":{}}
+    ]})).unwrap();
+    let part = |seq: u64, id: &str, name: &str, parent: &str, owner: u64| json!({"kind":"create","sequence":seq,"node":{"id":id,"class_name":"Part","name":name,"parent":parent,
+        "received_creation_complete":true,"properties":{"NetworkOwnerV3":owner,"Anchored":false,
+            "CFrame":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}}});
+    store.apply_delta(&json!({"version":1,"delta":true,"sequence":10,"actions":[
+        {"kind":"create","sequence":6,"node":{"id":"1:2","class_name":"Player","name":"Me","parent":"players",
+            "received_creation_complete":true,"properties":{"Character":{"$ref":"1:3"}}}},
+        {"kind":"create","sequence":7,"node":{"id":"1:3","class_name":"Model","name":"Me","parent":"workspace",
+            "received_creation_complete":true,"properties":{}}},
+        part(8,"1:4","HumanoidRootPart","1:3",9),
+        part(9,"1:7","Mine","workspace",9),
+        part(10,"1:8","Theirs","workspace",12)
+    ]})).unwrap();
+    let schema = Schema {
+        version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![], events: vec![],
+        strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0,
+    };
+    let view = SharedWorldView::projected(store.view(), ProjectionContext::new(&schema, HashMap::new()).unwrap());
+    let mut snapshot = store.to_snapshot();
+    snapshot["services"] = json!({"Workspace":"workspace","Players":"players"});
+    snapshot["local_player"] = json!("1:2");
+    compact_snapshot(&mut snapshot, &view).unwrap();
+    let mut vm = Runtime::new_with_shared_world(snapshot, 32, &view).unwrap();
+    let result=vm.execute_control("for i=1,300 do workspace.Theirs.CFrame=CFrame.new(i,5,0) end; assert(workspace.Theirs.Position==Vector3.new(300,5,0)); workspace.Mine.CFrame=CFrame.new(1,2,3); return true".into(),2000).unwrap();
+    successful(&result).unwrap();
+    let intents = vm.take_movement_intents();
+    assert_eq!(intents.len(), 1, "{intents:?}");
+    assert_eq!(intents[0]["kind"], "OwnedPartCFrame");
+    assert_eq!(intents[0]["instance_id"], "1:7");
+}

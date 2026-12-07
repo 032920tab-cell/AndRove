@@ -26,7 +26,19 @@ struct History {
     overflow: u64,
 }
 #[derive(Default, Clone)]
-pub(crate) struct AssemblyHistory(Rc<History>);
+pub(crate) struct AssemblyHistory(Rc<History>, Rc<std::cell::Cell<CaptureBudget>>);
+/// Capture time spent in the current one-second window. A map streaming in
+/// arrives as hundreds of small deltas a second, each paying for two
+/// captures: when an MM2 round loaded or unloaded its map, that was half of
+/// the VM thread for seconds, and remote replies queued behind it. Past the
+/// budget a delta records overflow instead (the reader computes locally).
+#[derive(Default, Clone, Copy)]
+struct CaptureBudget {
+    window: Option<std::time::Instant>,
+    spent: std::time::Duration,
+}
+const CAPTURE_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+const CAPTURE_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
 #[derive(Default)]
 struct Cause {
     all: u64,
@@ -276,6 +288,34 @@ fn digest(ids: &[Arc<str>]) -> [u8; 32] {
         h.update(id.as_bytes());
     }
     *h.finalize().as_bytes()
+}
+/// `capture`, or overflow once this second's capture budget is spent.
+pub(crate) fn capture_within_budget(w: &World, causes: &Causes) -> Snapshot {
+    let cell = &w.assembly_history.1;
+    let mut budget = cell.get();
+    let now = std::time::Instant::now();
+    if budget.window.is_none_or(|start| now.duration_since(start) >= CAPTURE_WINDOW) {
+        budget = CaptureBudget { window: Some(now), spent: Default::default() };
+    }
+    if budget.spent >= CAPTURE_BUDGET {
+        cell.set(budget);
+        return Snapshot::overflow();
+    }
+    let snapshot = capture(w, causes);
+    budget.spent += now.elapsed();
+    cell.set(budget);
+    snapshot
+}
+/// `capture`, its time counted against the budget (the after-image of a
+/// delta whose before-image was taken).
+pub(crate) fn capture_counted(w: &World, causes: &Causes) -> Snapshot {
+    let start = std::time::Instant::now();
+    let snapshot = capture(w, causes);
+    let cell = &w.assembly_history.1;
+    let mut budget = cell.get();
+    budget.spent += start.elapsed();
+    cell.set(budget);
+    snapshot
 }
 pub(crate) fn capture(w: &World, causes: &Causes) -> Snapshot {
     // The joint graph's candidate list holds the rigid joints in world order already.
@@ -600,6 +640,21 @@ mod tests {
             {"id":"q","class_name":"Part","parent":"ws","properties":{"Anchored":false}},
             {"id":"j","class_name":"WeldConstraint","parent":"ws","properties":{"Part0":{"$ref":"p"},"Part1":{"$ref":"q"},"Enabled":true}}
         ]})
+    }
+    #[test]
+    fn captures_past_the_per_second_budget_record_overflow() {
+        let world = World::from_snapshot(&snapshot(), None).unwrap();
+        let delta = json!({"version":1,"delta":true,"sequence":1,"actions":[{"kind":"set","id":"j","sequence":1,"fields":{"Enabled":false}}]});
+        let causes = Causes::received(&world, &delta).unwrap();
+        assert!(!capture_within_budget(&world, &causes).overflowed());
+        let now = std::time::Instant::now();
+        world.assembly_history.1.set(CaptureBudget { window: Some(now), spent: CAPTURE_BUDGET });
+        assert!(capture_within_budget(&world, &causes).overflowed());
+        // The next window starts with the whole budget again.
+        if let Some(earlier) = now.checked_sub(CAPTURE_WINDOW) {
+            world.assembly_history.1.set(CaptureBudget { window: Some(earlier), spent: CAPTURE_BUDGET });
+            assert!(!capture_within_budget(&world, &causes).overflowed());
+        }
     }
     #[test]
     fn topology_stamps_share_until_written_and_allow_newer_reports() {
