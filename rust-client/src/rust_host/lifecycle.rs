@@ -60,6 +60,9 @@ struct ScriptEntry {
     state: String,
     error: Option<String>,
     active: bool,
+    /// The Actor the script was under when it started, if any. Destroying
+    /// that Actor stops the script even after the script has moved out of it.
+    start_actor: Option<String>,
 }
 
 struct CompiledScriptClosure {
@@ -1160,6 +1163,19 @@ fn local_player_and_character(ctx: &WorldRef) -> (Option<String>, Option<String>
     let player = current_local_player_str(&world).map(str::to_owned);
     let character = current_character_for_player(&world, player.as_deref());
     (player, character)
+}
+
+/// The nearest Actor above `id`, if any.
+fn nearest_actor(world: &world::World, id: &str) -> Option<String> {
+    let mut cursor = world.nodes.parent(id).flatten();
+    for _ in 0..world.nodes.len() {
+        let current = cursor?;
+        if world.nodes.class_name(&current) == Some("Actor") {
+            return Some(current);
+        }
+        cursor = world.nodes.parent(&current).flatten();
+    }
+    None
 }
 
 fn eligible_in(
@@ -2394,8 +2410,22 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
         // Scripts destroyed or disabled in this pass.
         let mut ended_scripts: Vec<String> = Vec::new();
         for id in script_ids {
-            let (should_run, keep_running, reason, disabled) = {
+            let (should_run, keep_running, reason, disabled, actor_gone) = {
                 let world = ctx.borrow();
+                // Roblox ends a script with the Actor it started under: the
+                // sUNC game's ALIVE.NopeFaker moves itself out of its Actor
+                // (Parent = nil), destroys the Actor and then reports on a
+                // remote every second; on a real client it never reports,
+                // while scripts that only set their Parent to nil keep running.
+                let actor_gone = state
+                    .borrow()
+                    .scripts
+                    .get(&id)
+                    .filter(|entry| entry.active)
+                    .and_then(|entry| entry.start_actor.as_deref())
+                    .is_some_and(|actor_id| {
+                        world.nodes.with_node(actor_id, |node| node.destroyed).unwrap_or(true)
+                    });
                 // A real client starts client scripts once the game has loaded,
                 // except those in ReplicatedFirst: they start as soon as
                 // ReplicatedFirst has finished replicating (the client's script
@@ -2440,6 +2470,7 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
                         "initial_replication_incomplete"
                     },
                     disabled,
+                    actor_gone,
                 )
             };
             let (active, self_destroy_continuation) = {
@@ -2449,7 +2480,8 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
                     guard.self_destroyed.contains(&id),
                 )
             };
-            if active && (!keep_running || disabled) && !self_destroy_continuation {
+            // The Actor's end reaches the thread that destroyed it too.
+            if active && (actor_gone || ((!keep_running || disabled) && !self_destroy_continuation)) {
                 if let Some(thread) = state
                     .borrow()
                     .scripts
@@ -2458,16 +2490,21 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
                 {
                     cancel_thread(lua, &thread)?;
                 }
-                if disabled {
+                if disabled || actor_gone {
                     ended_scripts.push(id.clone());
                 }
                 let mut guard = state.borrow_mut();
+                if actor_gone {
+                    guard.self_destroyed.remove(&id);
+                }
                 if let Some(entry) = guard.scripts.get_mut(&id) {
                     entry.active = false;
                     entry.thread = None;
                     entry.state = "stopped".into();
                     entry.error = Some(if disabled {
                         "disabled".into()
+                    } else if actor_gone {
+                        "actor destroyed".into()
                     } else {
                         reason.into()
                     });
@@ -2499,6 +2536,7 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
                             environment.clone(),
                         )?;
                         let key = lua.create_registry_value(environment)?;
+                        let start_actor = nearest_actor(&ctx.borrow(), &id);
                         let mut guard = state.borrow_mut();
                         guard.scripts.insert(
                             id.clone(),
@@ -2509,6 +2547,7 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
                                 state: "running".into(),
                                 error: None,
                                 active: true,
+                                start_actor,
                             },
                         );
                         guard.invalidate_status();
@@ -2531,6 +2570,7 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
                                 state: classification.into(),
                                 error: Some(text),
                                 active: !unavailable,
+                                start_actor: None,
                             },
                         );
                         guard.invalidate_status();

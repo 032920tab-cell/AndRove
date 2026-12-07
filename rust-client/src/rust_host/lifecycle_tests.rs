@@ -699,6 +699,60 @@ fn self_destroy_keeps_current_thread_owned_and_cancels_other_owner_tasks() {
 }
 
 #[test]
+fn destroying_the_actor_a_script_started_under_stops_it_after_it_moved_out() {
+    // The sUNC game's ReplicatedFirst.ALIVE.NopeFaker: it leaves its Actor,
+    // destroys it and then reports every second; a real client never sends
+    // the report. A script that only leaves its Actor keeps running.
+    let body = |key: &str, destroy: bool| format!(r#"
+        local state={{count=0, thread=coroutine.running()}}
+        shared.{key}=state
+        state.child=task.spawn(function() task.wait(60) state.child_after=true end)
+        local parent=script.Parent
+        script.Parent=nil
+        {}
+        script.Name=""
+        state.after_destroy=true
+        while task.wait(1) do state.count+=1 end
+    "#, if destroy { "parent:Destroy()" } else { "" });
+    let snapshot = json!({
+        "initial_replication_complete":true,
+        "nodes":[
+            {"id":"root","class_name":"DataModel","name":"game","server_owned":true},
+            {"id":"rf","class_name":"ReplicatedFirst","name":"ReplicatedFirst","parent":"root","server_owned":true},
+            {"id":"alive","class_name":"Actor","name":"ALIVE","parent":"rf","server_owned":true},
+            {"id":"faker","class_name":"LocalScript","name":"NopeFaker","parent":"alive","server_owned":true},
+            {"id":"kept","class_name":"Actor","name":"Kept","parent":"rf","server_owned":true},
+            {"id":"leaver","class_name":"LocalScript","name":"Leaver","parent":"kept","server_owned":true}
+        ],
+        "script_sources":{
+            "faker":{"source":body("faker_state", true)},
+            "leaver":{"source":body("leaver_state", false)}
+        }
+    });
+    let (lua, world) = session(&snapshot);
+    super::super::script_threads::install(&lua).unwrap();
+    assert_eq!(reconcile(&lua, &world).unwrap()["running"], 2);
+    let scheduler_ref = lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    let start = std::time::Instant::now();
+    let first = scheduler::step(&lua, &scheduler_ref, start, std::time::Duration::from_millis(40));
+    assert!(first.errors.is_empty(), "{:?}", first.errors);
+    reconcile(&lua, &world).unwrap();
+    for seconds in [2, 4, 61] {
+        let later = start + std::time::Duration::from_secs(seconds);
+        let report = scheduler::step(&lua, &scheduler_ref, later, std::time::Duration::from_millis(40));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        reconcile(&lua, &world).unwrap();
+    }
+    lua.load(r#"
+        local faker, leaver = shared.faker_state, shared.leaver_state
+        assert(faker.after_destroy and faker.count == 0 and not faker.child_after, "faker kept running")
+        assert(coroutine.status(faker.thread) == "dead" and coroutine.status(faker.child) == "dead")
+        assert(leaver.after_destroy and leaver.count >= 2 and leaver.child_after, "leaver stopped")
+        assert(coroutine.status(leaver.thread) == "suspended")
+    "#).exec().unwrap();
+}
+
+#[test]
 fn externally_destroyed_waiting_script_is_cancelled() {
     let snapshot = json!({
         "initial_replication_complete":true,
