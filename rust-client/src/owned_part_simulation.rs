@@ -14,6 +14,12 @@ use scene::PosedPrimitive;
 /// face to face) sits down in Roblox; Rove's controller can rest a hair above
 /// the face.
 const SEAT_CONTACT_MARGIN: f64 = 0.1;
+/// How near a character part may come to a collidable part and still touch
+/// it. Walking into a wall presses a Roblox character's parts onto its face
+/// and fires Touched (weird strict dad's lobby gates are solid walls you walk
+/// into); Rove's controller holds the body as a 0.75-stud round column, so a
+/// 1-stud-deep torso or root walking face first stops 0.25 short of the face.
+const COLLIDE_CONTACT_MARGIN: f64 = 0.3;
 
 struct Body {
     intent: Value,
@@ -271,7 +277,7 @@ impl Simulation {
             let Some(bounds) = target.bounds else { continue };
             let d: f64 = (0..3).map(|i| (bounds.center[i] - root[i]).powi(2)).sum();
             let half: f64 = bounds.half_size.iter().map(|v| v * v).sum();
-            if d.sqrt() > reach + half.sqrt() {
+            if d.sqrt() > reach + half.sqrt() + COLLIDE_CONTACT_MARGIN {
                 // Out of reach: a pair that was touching has separated
                 // (TouchEnded), however far the character moved in one step.
                 if let Some(other) = parse_guid(&target.id) {
@@ -295,6 +301,7 @@ impl Simulation {
                 continue;
             }
             let seat = view.class_name(&target.id).is_some_and(scene::is_seat);
+            let solid = scene::field(view, &target.id, "CanCollide") == Some(json!(true));
             for part in parts {
                 if group_filtered
                     && !(defaults_collide
@@ -305,9 +312,16 @@ impl Simulation {
                     continue;
                 }
                 let pair = (part.id.clone(), target.id.clone());
-                let overlap = if seat {
+                let margin = if seat {
+                    SEAT_CONTACT_MARGIN
+                } else if solid {
+                    COLLIDE_CONTACT_MARGIN
+                } else {
+                    0.
+                };
+                let overlap = if margin > 0. {
                     let mut near = part.pose;
-                    near.size = near.size.map(|v| v + 2. * SEAT_CONTACT_MARGIN);
+                    near.size = near.size.map(|v| v + 2. * margin);
                     target.overlaps(&near)
                 } else {
                     target.overlaps(&part.pose)
@@ -745,6 +759,44 @@ mod scene_cache_tests {
         assert_eq!(sim.character_contacts(&view, &parents, "1:1", &[standing(3.0)], 5.).unwrap(),
             rove_client_core::replication_out::contact_batch(&[((2,5),(1,8),false)]).unwrap());
         assert!(sim.seat_contacts(&view).is_empty());
+    }
+
+    #[test]
+    fn walking_into_a_solid_listener_touches_it_where_the_controller_stops() {
+        // weird strict dad's lobby gate: an anchored, CanCollide wall 1.16
+        // studs thick with a Touched listener, walked into face first. The
+        // controller's 0.75-stud column stops a 1-stud-deep torso 0.25 short
+        // of the face; on Roblox the torso presses onto it and Touched fires.
+        // A see-through (CanCollide false) listener as near is not touched.
+        let store = created(json!([
+            {"id":"1:1","class_name":"Workspace","received_creation_complete":true,"properties":{}},
+            {"id":"1:8","class_name":"Part","parent":"1:1","received_creation_complete":true,
+             "properties":{"Anchored":true,"CanTouch":true,"CanCollide":true,"Size":{"$vector3":[24.56,21.23,1.16]},
+                "CFrame":{"$cframe":{"position":[0,12,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}},
+            {"id":"1:9","class_name":"TouchTransmitter","parent":"1:8","properties":{}},
+            {"id":"1:10","class_name":"Part","parent":"1:1","received_creation_complete":true,
+             "properties":{"Anchored":true,"CanTouch":true,"CanCollide":false,"Size":{"$vector3":[24.56,21.23,1.16]},
+                "CFrame":{"$cframe":{"position":[100,12,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}},
+            {"id":"1:11","class_name":"TouchTransmitter","parent":"1:10","properties":{}},
+            {"id":"2:5","class_name":"Part","parent":"1:1","properties":{"Size":{"$vector3":[2,2,1]}}}
+        ]));
+        let parents = HashMap::from([("Part".into(), "BasePart".into())]);
+        let torso = |x: f64, z: f64| crate::character_contacts::CharacterPart {
+            id: "2:5".into(), generation: 4,
+            pose: PosedPrimitive {position:[x,4.5,z],rotation:[1.,0.,0.,0.,1.,0.,0.,0.,1.],size:[2.,2.,1.],shape:1},
+        };
+        let mut sim = Simulation::default();
+        let view = store.view();
+        // Walking up: 2 studs from the face, nothing.
+        assert_eq!(sim.character_contacts(&view, &parents, "1:1", &[torso(0., -3.08)], 1.), None);
+        // Stopped by the wall, the torso's face 0.25 from the gate's (z -0.58).
+        let began = sim.character_contacts(&view, &parents, "1:1", &[torso(0., -1.33)], 2.).unwrap();
+        assert_eq!(began, rove_client_core::replication_out::contact_batch(&[((2,5),(1,8),true)]).unwrap());
+        // Stepping back half a stud ends it.
+        let ended = sim.character_contacts(&view, &parents, "1:1", &[torso(0., -1.83)], 3.).unwrap();
+        assert_eq!(ended, rove_client_core::replication_out::contact_batch(&[((2,5),(1,8),false)]).unwrap());
+        // The same gap from a part you can walk through is no touch.
+        assert_eq!(sim.character_contacts(&view, &parents, "1:1", &[torso(100., -1.33)], 4.), None);
     }
 
     #[test]
