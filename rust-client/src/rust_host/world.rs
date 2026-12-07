@@ -7255,6 +7255,7 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
     if !ctx.borrow().nodes.is_live(root_id) {
         return Ok(());
     }
+    super::gui::note_page_destroying(lua, ctx, root_id);
     let material_before = super::material_history::capture(&ctx.borrow(), None);
     let mut selected = Vec::new();
     let mut pending = vec![root_id.to_owned()];

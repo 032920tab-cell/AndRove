@@ -4276,6 +4276,53 @@ fn transition_page_layout(
     Ok(())
 }
 
+/// Roblox (checked on a server, 7 Dec 2026): destroying a UIPageLayout's
+/// current page when it is the only page leaves CurrentPage on the destroyed
+/// page (Parent nil) until a page is added; with other pages left it moves to
+/// one of them. MM2's EmoteController destroys the template Row1, the only
+/// page of "Game Emotes" for an account that owns no game emotes, then reads
+/// `CurrentPage.LayoutOrder`: Rove's nil raised "attempt to index nil with
+/// 'LayoutOrder'" (EmoteController:198) where Roblox reads 1.
+#[derive(Default)]
+struct StalePages(std::cell::RefCell<std::collections::HashMap<String, String>>);
+
+/// Before `child` is destroyed: remember it on its container's page layouts
+/// when it is their current and only page.
+pub(crate) fn note_page_destroying(lua: &mlua::Lua, ctx: &WorldRef, child: &str) {
+    let Some(container) = parent(ctx, child) else { return };
+    let layouts: Vec<String> = {
+        let world = ctx.borrow();
+        if world.nodes.class_count(&["UIPageLayout"]) == 0 {
+            return;
+        }
+        world
+            .nodes
+            .class_ids("UIPageLayout")
+            .into_iter()
+            .filter(|id| world.nodes.is_live(id) && world.nodes.parent(id).flatten().as_deref() == Some(container.as_str()))
+            .collect()
+    };
+    if layouts.is_empty() {
+        return;
+    }
+    if lua.app_data_ref::<StalePages>().is_none() {
+        lua.set_app_data(StalePages::default());
+    }
+    let Some(stale) = lua.app_data_ref::<StalePages>() else { return };
+    let mut stale = stale.0.borrow_mut();
+    for layout in layouts {
+        let Ok((pages, active)) = resolve_page_layout_pages(ctx, &layout) else { continue };
+        if pages.len() == 1 && active == Some(0) && pages[0] == child {
+            if stale.len() >= 4096 {
+                stale.clear();
+            }
+            stale.insert(layout, child.to_owned());
+        } else {
+            stale.remove(&layout);
+        }
+    }
+}
+
 fn page_layout_current_page(
     lua: &mlua::Lua,
     ctx: &WorldRef,
@@ -4287,7 +4334,19 @@ fn page_layout_current_page(
     let (pages, active) = resolve_page_layout_pages(ctx, id).map_err(err)?;
     match active.and_then(|idx| pages.get(idx)) {
         Some(page_id) => world::instance(lua, ctx, page_id).map(Some),
-        None => Ok(Some(mlua::Value::Nil)),
+        None => {
+            let stale = lua
+                .app_data_ref::<StalePages>()
+                .and_then(|stale| stale.0.borrow().get(id).cloned())
+                .filter(|page| {
+                    let world = ctx.borrow();
+                    world.nodes.contains_key(page) && !world.nodes.is_live(page)
+                });
+            match stale {
+                Some(page) => world::instance(lua, ctx, &page).map(Some),
+                None => Ok(Some(mlua::Value::Nil)),
+            }
+        }
     }
 }
 
