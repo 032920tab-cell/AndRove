@@ -110,3 +110,64 @@ fn legacy_spawn_and_delay_check_only_their_argument_count() {
     assert!(result.2 && result.3 && result.4 && result.5);
     assert_eq!(result.6, "[C]");
 }
+
+#[test]
+fn legacy_wait_spawn_and_delay_never_resume_sooner_than_roblox_s_minimum() {
+    // Roblox (checked with oc-luau): wait() and wait(0.01) both take 0.033 s
+    // (two 60 Hz frames), so `while wait() do` runs 30 times a second; spawn
+    // and delay(0) start their callback 0.033 s later too. task.wait() is
+    // not limited (one frame). Games pace stamina bars and timers with
+    // wait(): at 60 Hz they ran twice as fast.
+    let lua = Lua::new();
+    let scheduler: SchedulerRef = Rc::new(RefCell::new(Scheduler::new()));
+    scheduler::install(&lua, &scheduler).expect("scheduler install");
+    let environment = engine_environment(&lua).expect("engine globals");
+    let function: Function = lua
+        .load(
+            r#"
+            return function()
+                local t0 = os.clock()
+                local spawned, delayed, deferred
+                spawn(function() spawned = os.clock() - t0 end)
+                delay(0, function() delayed = os.clock() - t0 end)
+                task.defer(function() deferred = os.clock() - t0 end)
+                local a = wait()
+                local b = wait(0.01)
+                local c = wait(-1)
+                local d = wait("x")
+                local t = os.clock()
+                task.wait()
+                local e = os.clock() - t
+                return a, b, c, d, spawned, delayed, deferred, e
+            end
+        "#,
+        )
+        .eval()
+        .expect("fixture");
+    function.set_environment(environment).expect("set engine environment");
+    let thread = scheduler::enqueue_with_policy(&lua, function, MultiValue::new(), TaskPolicy::default())
+        .expect("enqueue fixture");
+    let mut completed = None;
+    // step at 240 Hz so a wait that ignored the minimum would end early
+    for _ in 0..200 {
+        let report = scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        if let Some(outcome) = scheduler::take_outcome(&scheduler, &thread) {
+            completed = Some(outcome);
+            break;
+        }
+        thread::sleep(Duration::from_micros(4_166));
+    }
+    let TaskOutcome::Completed(values) = completed.expect("fixture completes") else {
+        panic!("fixture failed");
+    };
+    let v: Vec<f64> = values
+        .into_iter()
+        .map(|value| value.as_f64().or_else(|| value.as_integer().map(|n| n as f64)).expect("number"))
+        .collect();
+    for (name, elapsed) in ["wait()", "wait(0.01)", "wait(-1)", "wait(\"x\")", "spawn", "delay(0)"].iter().zip(&v) {
+        assert!(*elapsed >= 0.029, "{name} resumed after {elapsed} s: {v:?}");
+    }
+    assert!(v[6] < 0.029, "task.defer is not limited: {v:?}");
+    assert!(v[7] < 0.029, "task.wait() is not limited: {v:?}");
+}

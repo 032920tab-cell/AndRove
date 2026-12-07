@@ -24,6 +24,9 @@ pub type SchedulerRef = Rc<RefCell<Scheduler>>;
 const MAX_PENDING: usize = 16_384;
 const MIN_RETAINED_CAPACITY: usize = 32;
 const MAX_WAIT_SECONDS: f64 = 86_400.0;
+/// Shortest wait of the legacy globals wait/spawn/delay (Roblox, checked
+/// with oc-luau: wait(), wait(0.01), spawn and delay(0) all take 0.033 s).
+const LEGACY_MIN_WAIT: f64 = 0.029;
 // Roblox lets a script run about 10 s without yielding before "Script
 // timeout: exhausted allowed execution time". Long work is still split into
 // 5 ms slices across frames, so the client stays responsive meanwhile.
@@ -1734,11 +1737,16 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
     let started = Instant::now();
     let runtime_clock = lua.create_function(move |_, ()| Ok(started.elapsed().as_secs_f64()))?;
     // Roblox (checked): wait("x") and wait({}) wait the default time like
-    // wait(); a numeric string is its number.
+    // wait(); a numeric string is its number. The legacy scheduler never
+    // resumes sooner than LEGACY_MIN_WAIT: wait() and wait(0.01) take two
+    // 60 Hz frames (0.033 s), wait(0.04) three, so a `while wait() do` loop
+    // runs 30 times a second, not 60 like task.wait().
     let legacy_wait_factory: Function = lua
         .load(
-            "return function(task_wait, clock, tonumber) return function(seconds)\n\
-                local elapsed = task_wait(tonumber(seconds))\n\
+            "return function(task_wait, clock, tonumber, min) return function(seconds)\n\
+                local s = tonumber(seconds)\n\
+                if not s or s ~= s or s < min then s = min end\n\
+                local elapsed = task_wait(s)\n\
                 return elapsed, clock()\n\
             end end",
         )
@@ -1748,6 +1756,7 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
         task.get::<Function>("wait")?,
         runtime_clock.clone(),
         lua.globals().get::<Function>("tonumber")?,
+        LEGACY_MIN_WAIT,
     ))?;
     lua.globals().set("wait", legacy_wait)?;
 
@@ -1757,18 +1766,24 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
     // elapsed wait time and the runtime clock, not with extra arguments; a
     // non-function fails only in its own thread ("attempt to call a nil
     // value"). delay takes a number or numeric string; anything else, or a
-    // negative time, waits one step. Spawn/Delay are separate functions.
-    let task_defer: Function = task.get("defer")?;
+    // time under the minimum, waits the minimum. Spawn/Delay are separate functions.
+    // Like wait, both start their callback no sooner than LEGACY_MIN_WAIT
+    // (Roblox: spawn and delay(0) run it 0.033 s later).
     let task_delay: Function = task.get("delay")?;
     for (spawn_name, delay_name) in [("spawn", "delay"), ("Spawn", "Delay")] {
-        let defer = task_defer.clone();
+        let spawn_delay = task_delay.clone();
         let clock = runtime_clock.clone();
         let spawn = lua.create_function(move |lua, args: MultiValue| {
             let Some(callback) = args.into_iter().next() else {
                 return Err(mlua::Error::RuntimeError("Spawn function requires 1 argument".into()));
             };
             let now = clock.call::<f64>(())?;
-            defer.call::<MultiValue>((legacy_callback(lua, callback)?, 0.0, now))?;
+            spawn_delay.call::<MultiValue>((
+                LEGACY_MIN_WAIT,
+                legacy_callback(lua, callback)?,
+                LEGACY_MIN_WAIT,
+                now + LEGACY_MIN_WAIT,
+            ))?;
             Ok(())
         })?;
         let delay = task_delay.clone();
@@ -1784,7 +1799,7 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
                 Some(Value::String(text)) => text.to_str().ok().and_then(|t| t.trim().parse::<f64>().ok()).unwrap_or(0.0),
                 _ => 0.0,
             };
-            let seconds = if seconds.is_nan() || seconds < 0.0 { 0.0 } else { seconds };
+            let seconds = if seconds.is_nan() || seconds < LEGACY_MIN_WAIT { LEGACY_MIN_WAIT } else { seconds };
             let callback = legacy_callback(lua, args.next().unwrap_or(Value::Nil))?;
             let now = clock.call::<f64>(())?;
             delay.call::<MultiValue>((seconds, callback, seconds, now + seconds))?;
