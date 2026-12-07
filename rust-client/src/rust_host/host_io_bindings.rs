@@ -812,31 +812,57 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         return result
       end
       local methods = {GET=true,POST=true,PUT=true,PATCH=true,DELETE=true,HEAD=true,OPTIONS=true}
+      -- Headers and Cookies are read the way a script sees them: own keys, keys
+      -- from a metatable's __iter, then keys inherited through __index tables
+      -- (an own key wins). A plain pairs() saw only the own keys, so a header
+      -- table built on a metatable sent no headers.
+      local function entriesOf(t, what)
+        local out, count, seen, depth = {}, 0, {}, 0
+        local function add(k, v)
+          if v ~= nil and out[k] == nil then
+            count += 1; assert(count <= 128, what .. " exceed limit"); out[k] = v
+          end
+        end
+        while type(t) == "table" and not seen[t] and depth < 8 do
+          seen[t] = true; depth += 1
+          local mt = getmetatable(t)
+          if type(mt) ~= "table" then mt = nil end
+          if mt and type(rawget(mt, "__iter")) == "function" then
+            for k, v in t do add(k, v) end
+          else
+            for k, v in next, t do add(k, v) end
+          end
+          t = mt and rawget(mt, "__index") or nil
+        end
+        return out
+      end
       local function mergeHeaders(headers, cookies)
-        if cookies == nil then return headers end
-        assert(type(cookies)=="table", "request Cookies must be a table")
-        local merged={}; local count=0
         if headers ~= nil then
           assert(type(headers)=="table", "request Headers must be a table")
-          for name,value in pairs(headers) do count+=1; assert(count<=128,"request Headers exceed limit"); merged[name]=value end
+          headers = entriesOf(headers, "request Headers")
         end
-        local values={}; local size=0; count=0
-        for name,value in pairs(cookies) do
-          count+=1; assert(count<=128,"request Cookies exceed limit")
+        if cookies == nil then return headers end
+        assert(type(cookies)=="table", "request Cookies must be a table")
+        local merged={}
+        if headers ~= nil then for name,value in next,headers do merged[name]=value end end
+        local values={}; local size=0
+        for name,value in next,entriesOf(cookies, "request Cookies") do
           assert(type(name)=="string" and type(value)=="string","request Cookies must contain text")
           size += #name+#value+3; assert(size<=8192,"request Cookie header exceeds limit")
           table.insert(values,name.."="..value)
         end
         if #values>0 then
           table.sort(values); local key="Cookie"
-          for name in pairs(merged) do if type(name)=="string" and string.lower(name)=="cookie" then key=name; break end end
+          for name in next,merged do if type(name)=="string" and string.lower(name)=="cookie" then key=name; break end end
           if merged[key]~=nil then assert(type(merged[key])=="string","Cookie header must be text"); table.insert(values,1,merged[key]) end
           merged[key]=table.concat(values,"; ")
         end
         return merged
       end
       local function sendRequest(options, identify, robloxHeaders)
-        assert(type(options)=="table","request options required")
+        -- Fields are read with normal indexing, so options built on a metatable
+        -- (__index) or an indexable userdata work as on an executor.
+        assert(type(options)=="table" or type(options)=="userdata","request options required")
         local method=options.Method or "GET"
         assert(type(method)=="string","HTTP method must be text"); method=string.upper(method)
         assert(methods[method],"Invalid HTTP method")

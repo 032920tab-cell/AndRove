@@ -326,3 +326,69 @@ fn host_io_closures_are_marked_executor_and_excluded_from_getrenv_and_filtergc()
     assert!(ok);
     host::close(&lua);
 }
+
+#[test]
+fn request_reads_options_headers_and_cookies_through_metatables() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/meta", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut input = Vec::new();
+        while !input.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            input.push(byte[0]);
+            assert!(input.len() < 16_384);
+        }
+        let head = String::from_utf8_lossy(&input).to_lowercase();
+        let len: usize = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()))
+            .unwrap_or(0);
+        let mut body = vec![0; len];
+        stream.read_exact(&mut body).unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .unwrap();
+        (head, String::from_utf8(body).unwrap())
+    });
+    let (lua, _world, scheduler) = fixture();
+    let function = lua
+        .load(
+            r#"
+        local url = ...
+        local base = {["X-Inherited"] = "from-index", ["X-Own"] = "shadowed"}
+        local headers = setmetatable({["X-Own"] = "own"}, {__index = base})
+        local iterated = setmetatable({}, {__iter = function()
+            return next, {["X-Iter"] = "from-iter"}
+        end})
+        local merged = setmetatable({}, {__index = setmetatable(iterated, {__iter = getmetatable(iterated).__iter, __index = headers})})
+        local cookies = setmetatable({}, {__index = {session = "abc"}})
+        local defaults = {Url = url, Method = "post", Body = "hi", Headers = merged, Cookies = cookies}
+        local options = setmetatable({}, {__index = function(_, key) return defaults[key] end})
+        local r = request(options)
+        return r.StatusCode, r.Body
+    "#,
+        )
+        .into_function()
+        .unwrap();
+    let task = scheduler::enqueue_with_policy(
+        &lua,
+        function,
+        MultiValue::from_vec(vec![mlua::Value::String(lua.create_string(url).unwrap())]),
+        scheduler::TaskPolicy::default(),
+    )
+    .unwrap();
+    let result = drive(&lua, &scheduler, &task);
+    assert_eq!(result[0].as_i64(), Some(200));
+    assert_eq!(result[1].as_string().unwrap().to_str().unwrap(), "ok");
+    host::close(&lua);
+    let (head, body) = server.join().unwrap();
+    assert!(head.starts_with("post /meta "), "{head}");
+    assert!(head.contains("\r\nx-iter: from-iter"), "{head}");
+    assert!(head.contains("\r\nx-own: own"), "{head}");
+    assert!(head.contains("\r\nx-inherited: from-index"), "{head}");
+    assert!(head.contains("\r\ncookie: session=abc"), "{head}");
+    assert_eq!(body, "hi");
+}
