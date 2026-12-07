@@ -1411,7 +1411,7 @@ impl World {
         let assembly_causes = super::assembly_history::Causes::received(self, delta);
         let assembly_before = assembly_causes
             .as_ref()
-            .map(|causes| super::assembly_history::capture(self, causes));
+            .map(|causes| super::assembly_history::capture_within_budget(self, causes));
         let material_causes = super::material_history::Causes::received(self, delta);
         let material_before = material_causes
             .as_ref()
@@ -1513,7 +1513,7 @@ impl World {
             let after = if before.overflowed() {
                 super::assembly_history::Snapshot::overflow()
             } else {
-                super::assembly_history::capture(self, assembly_causes.as_ref().unwrap())
+                super::assembly_history::capture_counted(self, assembly_causes.as_ref().unwrap())
             };
             self.assembly_history.record(before, after, self.sequence);
         }
