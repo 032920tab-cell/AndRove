@@ -71,7 +71,10 @@ pub(super) fn bytes(lua: &Lua, ctx: &WorldRef, value: Value, normalized: bool) -
 }
 
 fn script_bytecode_value(lua: &Lua, ctx: &WorldRef, value: Value) -> mlua::Result<Value> {
-    let code = match bytes(lua, ctx, value, true) {
+    // The bytes as Roblox sent them, after unpacking only: the module the
+    // real client holds (its own version, opcodes still encoded, signature
+    // trailer kept). The VM runs the decoded copy; nothing here converts.
+    let code = match bytes(lua, ctx, value, false) {
         Err(mlua::Error::RuntimeError(message)) if message == "code_unavailable" => {
             return Ok(Value::Nil);
         }
@@ -84,7 +87,7 @@ pub(super) fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let weak = Rc::downgrade(ctx);
     let get_bytecode = lua.create_function(move |lua, value: Value| {
         let ctx = weak.upgrade().ok_or_else(|| error("world has been released"))?;
-        // `getscriptbytecode` exposes the admitted, VM-ready form.
+        // `getscriptbytecode` returns the received bytes (see script_bytecode_value).
         script_bytecode_value(lua, &ctx, value)
     })?;
     super::closures::mark_executor_closure(lua, &get_bytecode)?;
@@ -169,6 +172,34 @@ mod tests {
         item["normalized_sha256"] = json!("wrong");
         assert!(item_bytes(&item, true).is_err());
         assert!(item_bytes(&json!({"reason":"code_unavailable"}),false).is_err());
+    }
+
+    // getscriptbytecode and dumpstring return a received script's bytes as
+    // Roblox sent them (opcodes still encoded), the same bytes getscripthash
+    // covers; the VM runs the decoded copy.
+    #[test]
+    fn received_script_bytecode_is_returned_as_received() {
+        let normalized = Compiler::new().set_debug_level(1).compile(b"return 42").unwrap();
+        let received = crate::bytecode_format::encode_original(&normalized, 203).unwrap();
+        assert_ne!(received, normalized);
+        let hex: String = received.iter().map(|b| format!("{b:02x}")).collect();
+        let lua = Lua::new();
+        let ctx = Rc::new(RefCell::new(super::super::world::World::from_snapshot(&json!({
+            "version":1,"sequence":0,"nodes":[
+                {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"m","class_name":"ModuleScript","name":"Received","parent":"game",
+                 "server_owned":true,"properties":{"Source":{"$bytes_hex":hex}}}
+            ]}),None).unwrap()));
+        super::super::install_bindings(&lua,&ctx).unwrap();
+        let (code, dumped, hash): (mlua::LuaString, mlua::LuaString, String) = lua
+            .load("return getscriptbytecode(game.Received), dumpstring(game.Received), getscripthash(game.Received)")
+            .eval()
+            .unwrap();
+        assert_eq!(&*code.as_bytes(), received.as_slice());
+        assert_eq!(&*dumped.as_bytes(), received.as_slice());
+        assert_eq!(hash, format!("{:x}", Sha384::digest(&received)));
+        // The script still runs from the decoded copy.
+        assert_eq!(bytes(&lua, &ctx, lua.load("return game.Received").eval().unwrap(), true).unwrap(), normalized);
     }
 
     fn pack_rsb1_uncompressed(body: &[u8]) -> Vec<u8> {
@@ -277,8 +308,9 @@ mod tests {
 
         // Opcode-encoded Luau bytecode (multiplier 227 -> decode multiplier 203)
         // inside a genuine RSB1 container (both single `$bytes_hex` and 2-element
-        // `$bytes_hex` array Source forms) normalizes cleanly for `getscriptbytecode`
-        // and yieldable `require`, while `getscripthash` hashes the unpacked payload.
+        // `$bytes_hex` array Source forms) normalizes cleanly for yieldable
+        // `require`, while `getscriptbytecode`, `dumpstring` and `getscripthash`
+        // all use the unpacked payload as received (opcodes still encoded).
         let v9_plain = include_bytes!("../../../tests/fixtures/luau-v9/tiny.luac");
         let mut v9_encoded = v9_plain.to_vec();
         let normalized_check = crate::bytecode_format::normalize(v9_plain, Some(1)).unwrap();
@@ -325,16 +357,16 @@ mod tests {
         super::super::install_bindings(&lua_enc, &ctx_enc).unwrap();
         let expected_hash = format!("{:x}", Sha384::digest(&v9_encoded));
         for name in ["EncMod", "SplitEncMod", "TupleEncMod"] {
-            let normalized_out: mlua::LuaString = lua_enc
+            let received_out: mlua::LuaString = lua_enc
                 .load(format!("return getscriptbytecode(game.{name})"))
                 .eval()
                 .unwrap();
-            assert_eq!(normalized_out.as_bytes().as_ref(), v9_plain, "bytecode for {name}");
+            assert_eq!(received_out.as_bytes().as_ref(), v9_encoded.as_slice(), "bytecode for {name}");
             let dumped_mod: mlua::LuaString = lua_enc
                 .load(format!("return dumpstring(game.{name})"))
                 .eval()
                 .unwrap();
-            assert_eq!(dumped_mod.as_bytes().as_ref(), v9_plain, "dumpstring for {name}");
+            assert_eq!(dumped_mod.as_bytes().as_ref(), v9_encoded.as_slice(), "dumpstring for {name}");
             let hash_out: String = lua_enc
                 .load(format!("return getscripthash(game.{name})"))
                 .eval()

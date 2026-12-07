@@ -461,10 +461,13 @@ pub(crate) fn thread_frames(state: *mut mlua::ffi::lua_State) -> Vec<(String, i6
 }
 
 /// The " Stack Begin ... Stack End" block Roblox appends to logged errors
-/// and warnings.
-fn stack_block(frames: &[(String, i64, String)]) -> String {
+/// and warnings. A script's frames carry the script's name as it is now,
+/// not the chunk name it was compiled under.
+fn stack_block(lua: &Lua, frames: &[(String, i64, String)]) -> String {
     let mut text = String::from("\n    Stack Begin");
     for (source, line, name) in frames {
+        let source = super::lifecycle::current_script_name(lua, source)
+            .unwrap_or_else(|| source.clone());
         text.push_str(&format!("\n    Script '{source}', Line {line}"));
         if !name.is_empty() {
             text.push_str(&format!(" - function {name}"));
@@ -480,7 +483,7 @@ pub(crate) fn engine_warning_with_stack(lua: &Lua, text: &str) -> mlua::Result<(
     let Some(world) = lua.app_data_ref::<WorldRef>().map(|world| world.clone()) else {
         return Ok(());
     };
-    let text = format!("{text}{}", stack_block(&current_frames(lua)));
+    let text = format!("{text}{}", stack_block(lua, &current_frames(lua)));
     engine_warning(lua, &world, &text)
 }
 
@@ -491,7 +494,7 @@ pub(crate) fn engine_error_with_stack(lua: &Lua, text: &str) -> mlua::Result<()>
     let Some(world) = lua.app_data_ref::<WorldRef>().map(|world| world.clone()) else {
         return Ok(());
     };
-    let text = format!("{text}{}", stack_block(&current_frames(lua)));
+    let text = format!("{text}{}", stack_block(lua, &current_frames(lua)));
     message_out_typed(lua, &world, text.as_bytes(), "MessageError")
 }
 
@@ -505,7 +508,7 @@ pub(crate) fn log_script_error(lua: &Lua, error: &super::scheduler::ScriptError)
         return Ok(());
     };
     let mut text = error.message.clone();
-    text.extend_from_slice(stack_block(&error.frames).as_bytes());
+    text.extend_from_slice(stack_block(lua, &error.frames).as_bytes());
     message_out_typed(lua, &world, &text, "MessageError")
 }
 

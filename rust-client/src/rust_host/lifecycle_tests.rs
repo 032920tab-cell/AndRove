@@ -699,6 +699,60 @@ fn self_destroy_keeps_current_thread_owned_and_cancels_other_owner_tasks() {
 }
 
 #[test]
+fn destroying_the_actor_a_script_started_under_stops_it_after_it_moved_out() {
+    // The sUNC game's ReplicatedFirst.ALIVE.NopeFaker: it leaves its Actor,
+    // destroys it and then reports every second; a real client never sends
+    // the report. A script that only leaves its Actor keeps running.
+    let body = |key: &str, destroy: bool| format!(r#"
+        local state={{count=0, thread=coroutine.running()}}
+        shared.{key}=state
+        state.child=task.spawn(function() task.wait(60) state.child_after=true end)
+        local parent=script.Parent
+        script.Parent=nil
+        {}
+        script.Name=""
+        state.after_destroy=true
+        while task.wait(1) do state.count+=1 end
+    "#, if destroy { "parent:Destroy()" } else { "" });
+    let snapshot = json!({
+        "initial_replication_complete":true,
+        "nodes":[
+            {"id":"root","class_name":"DataModel","name":"game","server_owned":true},
+            {"id":"rf","class_name":"ReplicatedFirst","name":"ReplicatedFirst","parent":"root","server_owned":true},
+            {"id":"alive","class_name":"Actor","name":"ALIVE","parent":"rf","server_owned":true},
+            {"id":"faker","class_name":"LocalScript","name":"NopeFaker","parent":"alive","server_owned":true},
+            {"id":"kept","class_name":"Actor","name":"Kept","parent":"rf","server_owned":true},
+            {"id":"leaver","class_name":"LocalScript","name":"Leaver","parent":"kept","server_owned":true}
+        ],
+        "script_sources":{
+            "faker":{"source":body("faker_state", true)},
+            "leaver":{"source":body("leaver_state", false)}
+        }
+    });
+    let (lua, world) = session(&snapshot);
+    super::super::script_threads::install(&lua).unwrap();
+    assert_eq!(reconcile(&lua, &world).unwrap()["running"], 2);
+    let scheduler_ref = lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    let start = std::time::Instant::now();
+    let first = scheduler::step(&lua, &scheduler_ref, start, std::time::Duration::from_millis(40));
+    assert!(first.errors.is_empty(), "{:?}", first.errors);
+    reconcile(&lua, &world).unwrap();
+    for seconds in [2, 4, 61] {
+        let later = start + std::time::Duration::from_secs(seconds);
+        let report = scheduler::step(&lua, &scheduler_ref, later, std::time::Duration::from_millis(40));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        reconcile(&lua, &world).unwrap();
+    }
+    lua.load(r#"
+        local faker, leaver = shared.faker_state, shared.leaver_state
+        assert(faker.after_destroy and faker.count == 0 and not faker.child_after, "faker kept running")
+        assert(coroutine.status(faker.thread) == "dead" and coroutine.status(faker.child) == "dead")
+        assert(leaver.after_destroy and leaver.count >= 2 and leaver.child_after, "leaver stopped")
+        assert(coroutine.status(leaver.thread) == "suspended")
+    "#).exec().unwrap();
+}
+
+#[test]
 fn externally_destroyed_waiting_script_is_cancelled() {
     let snapshot = json!({
         "initial_replication_complete":true,
@@ -1190,4 +1244,73 @@ fn clones_of_received_instances_read_their_values_from_the_source_record() {
     // The source's values are untouched by the clone's writes.
     assert_eq!(based[names.len() + 1].2.get("Anchored"), Some(&json!(true)));
     assert_eq!(based[1].2.get("Anchored"), Some(&json!(false)));
+}
+
+#[test]
+fn logged_error_stack_names_the_script_as_it_is_now() {
+    // Checked on a Roblox server (6 Dec 2026): a module loaded as
+    // Workspace.Holder.First, renamed Second and parented to nil, logs
+    // "Script 'Second', Line 69" under Stack Begin, while the message and
+    // ScriptContext.Error's trace keep "Workspace.Holder.First".
+    let mut snapshot = json!({
+        "nodes": [
+            {"id":"root","class_name":"DataModel","name":"game","server_owned":true},
+            {"id":"log","class_name":"LogService","name":"LogService","parent":"root","server_owned":true},
+            {"id":"holder","class_name":"Folder","name":"Holder","parent":"root","server_owned":true},
+            {"id":"module","class_name":"ModuleScript","name":"First","parent":"holder","server_owned":true},
+            {"id":"caller","class_name":"LocalScript","name":"Caller","parent":"root","server_owned":true}
+        ],
+        "script_sources": {
+            "module":{"source":"return function()\nlocal t = nil\nreturn t.x\nend"}
+        }
+    });
+    snapshot["version"] = json!(1);
+    snapshot["sequence"] = json!(0);
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    scheduler::install(&lua, &Rc::new(RefCell::new(scheduler::Scheduler::new()))).unwrap();
+    crate::rust_host::install_bindings(&lua, &world).unwrap();
+    lua.globals()
+        .set("module", world::instance(&lua, &world, "module").unwrap())
+        .unwrap();
+    // The errors happen in a game script's threads.
+    let environment = lua.create_table().unwrap();
+    environment.set("script", world::instance(&lua, &world, "caller").unwrap()).unwrap();
+    let metatable = lua.create_table().unwrap();
+    metatable.set("__index", lua.globals()).unwrap();
+    environment.set_metatable(Some(metatable)).unwrap();
+    let caller: Function = lua
+        .load(
+            r#"
+            local f = require(module)
+            task.spawn(f)
+            task.defer(function()
+                module.Name = "Second"
+                module.Parent = nil
+                task.spawn(f)
+            end)
+            "#,
+        )
+        .set_environment(environment)
+        .into_function()
+        .unwrap();
+    scheduler::enqueue_owned(&lua, caller, MultiValue::new(), "script:caller".into()).unwrap();
+    run_scheduler(&lua);
+    let history: Vec<String> = lua
+        .load(
+            r#"
+            local out = {}
+            for _, entry in game:GetService("LogService"):GetLogHistory() do
+                if entry.messageType == Enum.MessageType.MessageError then table.insert(out, entry.message) end
+            end
+            return out
+            "#,
+        )
+        .eval()
+        .unwrap();
+    assert_eq!(history.len(), 2, "{history:?}");
+    assert!(history[0].starts_with("Holder.First:3: attempt to index nil"), "{history:?}");
+    assert!(history[0].contains("\n    Script 'Holder.First', Line 3"), "{history:?}");
+    assert!(history[1].starts_with("Holder.First:3: attempt to index nil"), "{history:?}");
+    assert!(history[1].contains("\n    Script 'Second', Line 3"), "{history:?}");
 }
