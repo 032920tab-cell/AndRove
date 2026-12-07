@@ -1467,6 +1467,41 @@ fn gui_service_exposes_properties_selection_and_menu_signals() {
 }
 
 #[test]
+fn context_action_service_has_no_touch_buttons_without_a_touch_screen() {
+    // weird strict dad's speed script, on a desktop client (Roblox's
+    // StarterScript loads the touch-button core script only on touch screens):
+    //   BindAction("Sprint", handler, true, Enum.KeyCode.LeftShift)
+    //   if cas:GetButton("Sprint") then cas:GetButton("Sprint"):WaitForChild("ActionTitle") ... end
+    //   while wait() do ... end
+    let snapshot = json!({
+        "version": 1,
+        "sequence": 1,
+        "input_capabilities": {"KeyboardEnabled": true, "MouseEnabled": true, "TouchEnabled": false},
+        "services": {"UserInputService": "uis"},
+        "nodes": [
+            {"id": "game", "class_name": "DataModel", "name": "game", "parent": null, "properties": {}, "server_owned": true},
+            {"id": "uis", "class_name": "UserInputService", "name": "UserInputService", "parent": "game", "properties": {}, "server_owned": true}
+        ]
+    });
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &sched).unwrap();
+    crate::rust_host::install_bindings(&lua, &world).unwrap();
+    lua.load(
+        r#"
+        local cas = game:GetService("ContextActionService")
+        assert(game:GetService("UserInputService").TouchEnabled == false)
+        cas:BindAction("Sprint", function() end, true, Enum.KeyCode.LeftShift)
+        assert(cas:GetBoundActionInfo("Sprint").createTouchButton == true)
+        assert(cas:GetButton("Sprint") == nil)
+        "#,
+    )
+    .exec()
+    .unwrap();
+}
+
+#[test]
 fn context_action_service_binds_prioritizes_manages_buttons_and_enforces_bounds() {
     use super::scheduler;
     use std::time::{Duration, Instant};
@@ -1474,7 +1509,7 @@ fn context_action_service_binds_prioritizes_manages_buttons_and_enforces_bounds(
     let snapshot = json!({
         "version": 1,
         "sequence": 1,
-        "input_capabilities": {"KeyboardEnabled": true, "MouseEnabled": true},
+        "input_capabilities": {"KeyboardEnabled": true, "MouseEnabled": true, "TouchEnabled": true},
         "services": {
             "UserInputService": "uis",
             "VirtualInputManager": "vim"
@@ -1570,6 +1605,8 @@ fn context_action_service_binds_prioritizes_manages_buttons_and_enforces_bounds(
         local btn = cas:GetButton("sprint")
         assert(btn ~= nil and btn.ClassName == "ImageButton" and btn.Name == "ContextActionButton")
         assert(cas:GetButton("sprint") == btn)
+        assert(btn:FindFirstChild("ActionTitle").ClassName == "TextLabel")
+        assert(btn:FindFirstChild("ActionIcon").ClassName == "ImageLabel")
         assert(btn.Image == "rbxassetid://12345")
         assert(btn.Position == pos)
 

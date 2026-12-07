@@ -4874,6 +4874,16 @@ fn context_action_service_method(
                     return Ok(out);
                 }
             };
+            // Touch buttons come from Roblox's ContextActionTouch core script,
+            // which StarterScript loads only on a touch screen: on a desktop
+            // client no button exists and GetButton returns nil. Games test
+            // for it (`if cas:GetButton("Sprint") then ... :WaitForChild(
+            // "ActionTitle")`); a button there hung weird strict dad's sprint
+            // and speed loop on that WaitForChild for good.
+            if !super::input::touch_enabled(lua) {
+                out.push_back(Value::Nil);
+                return Ok(out);
+            }
             enum ButtonState {
                 None,
                 Existing(String),
@@ -4910,6 +4920,13 @@ fn context_action_service_method(
                         mlua::Error::RuntimeError("could not create ContextActionButton".into())
                     })?;
                     world::set_property(lua, ctx, &btn_id, "Name", json!("ContextActionButton"))?;
+                    // The core script's button holds its icon and title labels.
+                    for (class, name) in [("ImageLabel", "ActionIcon"), ("TextLabel", "ActionTitle")] {
+                        let label = world::create_instance(lua, ctx, class, Some(&btn_id))?;
+                        if let Some(label_id) = world::instance_id(&label) {
+                            world::set_property(lua, ctx, &label_id, "Name", json!(name))?;
+                        }
+                    }
                     if let Some(img) = image {
                         world::set_property(lua, ctx, &btn_id, "Image", json!(img))?;
                     }
