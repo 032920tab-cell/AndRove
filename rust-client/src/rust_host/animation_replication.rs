@@ -305,12 +305,13 @@ fn received_track(
     let animation = world::create_instance(lua, ctx, "Animation", None)?;
     let Some(animation_id) = world::instance_id(&animation) else { return Ok(None) };
     world::set_property(lua, ctx, &animation_id, "AnimationId", json!(content))?;
-    let loaded = match animator_load(lua, ctx, animator, MultiValue::from_vec(vec![animation])) {
-        Ok(v) => v,
-        // An Animator outside the DataModel, or the track limit.
-        Err(_) => return Ok(None),
+    let loaded = animator_load(lua, ctx, animator, MultiValue::from_vec(vec![animation]));
+    // An Animator outside the DataModel, or the track limit: the Animation made
+    // for it goes again, or every later update for the pair made another.
+    let Some(Value::UserData(ud)) = loaded.ok().and_then(|v| v.into_iter().next()) else {
+        world::destroy_instance(lua, ctx, &animation_id)?;
+        return Ok(None);
     };
-    let Some(Value::UserData(ud)) = loaded.into_iter().next() else { return Ok(None) };
     let track = ud.borrow::<TrackHandle>()?.state.clone();
     let mut state = lua.app_data_mut::<Received>().expect("received tracks");
     state.next_id += 1;
@@ -532,6 +533,24 @@ mod tests {
         lua.load("for _, a in animators do a.Parent.Parent:Destroy() end").exec().unwrap();
         receive(&lua, &ctx, "other_animator", &update(WALK.to_owned())).unwrap();
         assert_eq!(parentless(&ctx), 1, "only the new track's Animation is left");
+    }
+
+    #[test]
+    fn relayed_updates_that_cannot_load_leave_no_animation_behind() {
+        // An Animator outside the DataModel (or a full track table) refuses
+        // LoadAnimation; the Animation made for the update must not stay.
+        let (lua, ctx) = world(Some(1), true);
+        lua.load("local m = Instance.new('Model') local h = Instance.new('Humanoid', m) loose = Instance.new('Animator', h)")
+            .exec()
+            .unwrap();
+        let id = world::instance_id(&lua.load("return loose").eval::<Value>().unwrap()).unwrap();
+        let update = [json!(WALK), json!(true), json!(0.0), json!(1.0), json!(1.0), json!(0.0), json!(1), json!(true), json!(25)];
+        for _ in 0..50 {
+            receive(&lua, &ctx, &id, &update).unwrap();
+        }
+        let world = ctx.borrow();
+        let live = world.nodes.class_ids("Animation").into_iter().filter(|a| world.nodes.is_live(a) && world.nodes.live_parent(a).is_none()).count();
+        assert_eq!(live, 0);
     }
 
     #[test]
