@@ -558,6 +558,12 @@ impl CollisionWorld {
         }
     }
 
+    /// Whether a world point is inside any collider.
+    pub(crate) fn point_inside(&self, point: Vec3, scratch: &mut Vec<u32>) -> bool {
+        self.query(point, point, scratch);
+        scratch.iter().any(|&i| self.colliders[i as usize].contains(point))
+    }
+
     /// Nearest hit along a ray (unit `dir`).
     pub(crate) fn raycast(&self, origin: Vec3, dir: Vec3, max: f64, scratch: &mut Vec<u32>) -> Option<RayHit> {
         let end = [origin[0] + dir[0] * max, origin[1] + dir[1] * max, origin[2] + dir[2] * max];

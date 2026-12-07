@@ -34,6 +34,7 @@ pub(crate) fn changed(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::R
             | "Attachment1"
             | "Mode"
             | "RelativeTo"
+            | "IsKinematic"
     ) {
         // A GUI or effect subtree holds no part or joint (see `leaf_instance`).
         crate::rust_host::joint_graph::invalidate_unless_leaf(ctx, id);
@@ -45,7 +46,7 @@ const LIMIT: usize = 4096;
 
 fn joint(ctx: &WorldRef, id: &str) -> bool {
     ctx.borrow().nodes.get(id).is_some_and(|n| {
-        n.class_name != "WeldConstraint"
+        !crate::rust_host::joint_graph::offset_joint(&n.class_name)
             && crate::rust_host::joint_graph::rigid_class(&n.class_name)
     })
 }
@@ -55,7 +56,7 @@ fn ack_edges(state: &Rc<RefCell<state::State>>, graph: &Graph, ids: &HashSet<Str
         if !ids.contains(&edge.id) {
             continue;
         }
-        if edge.active && edge.class != "WeldConstraint" {
+        if edge.active && !crate::rust_host::joint_graph::offset_joint(&edge.class) {
             state.active.insert(
                 edge.id.clone(),
                 (edge.a.clone().unwrap(), edge.b.clone().unwrap()),
@@ -244,6 +245,52 @@ pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     Ok(())
 }
 
+/// The parts a Position/Orientation write on the assembly root `id` carries:
+/// everything rigidly joined beyond each kinematic AnimationConstraint on it.
+fn carried_by_animation_constraints(ctx: &WorldRef, graph: &Graph, id: &str) -> mlua::Result<Vec<String>> {
+    let mut carried = Vec::new();
+    let mut seen = HashSet::from([id.to_owned()]);
+    let mut queue = VecDeque::new();
+    let kinematic = |edge: &crate::rust_host::joint_graph::Edge| {
+        edge.class == "AnimationConstraint" && edge.active && edge.rigid
+    };
+    if !graph.incident.get(id).into_iter().flatten().any(|index| kinematic(&graph.edges[*index]))
+        || graph.root(ctx, id)?.as_deref() != Some(id)
+    {
+        return Ok(carried);
+    }
+    for index in graph.incident.get(id).into_iter().flatten() {
+        let edge = &graph.edges[*index];
+        if kinematic(edge) {
+            if let Some(b) = [&edge.a, &edge.b].into_iter().flatten().find(|p| p.as_str() != id) {
+                if seen.insert(b.clone()) {
+                    queue.push_back(b.clone());
+                }
+            }
+        }
+    }
+    while let Some(part) = queue.pop_front() {
+        if carried.len() >= LIMIT {
+            return Err(err("joint rebase exceeds 4096 parts"));
+        }
+        let anchored = world::get_property(ctx, &part, "Anchored").ok().and_then(|v| v.as_bool()) != Some(false);
+        if !anchored {
+            carried.push(part.clone());
+        }
+        for index in graph.incident.get(&part).into_iter().flatten() {
+            let edge = &graph.edges[*index];
+            if !edge.active || !edge.rigid {
+                continue;
+            }
+            for other in edge.a.iter().chain(edge.b.iter()) {
+                if seen.insert(other.clone()) {
+                    queue.push_back(other.clone());
+                }
+            }
+        }
+    }
+    Ok(carried)
+}
 /// Position/angle setters move one part and rebase its incident offsets.
 pub(crate) fn rebase(
     lua: &Lua,
@@ -261,12 +308,32 @@ pub(crate) fn rebase(
     }
     let mut ids = Vec::new();
     let mut members = HashSet::from([id.to_owned()]);
+    // Parts held to the assembly root by kinematic AnimationConstraints keep
+    // their place relative to it, so moving the root carries them (and what is
+    // joined to them) instead of rebasing (Roblox, checked on a server:
+    // HumanoidRootPart.Position on an R15 rig with the avatar joint upgrade
+    // moves the whole body; a Weld to the root is rebased and its part stays;
+    // UpperTorso.Position, not the root, moves only the UpperTorso).
+    let carried = carried_by_animation_constraints(ctx, &graph, id)?;
+    if !carried.is_empty() {
+        let delta = next.mul(frame(ctx, id, "CFrame")?.inv())?;
+        for part in &carried {
+            if let Some(write) = solver::part_write(ctx, part, delta.mul(frame(ctx, part, "CFrame")?)?) {
+                writes.push(write);
+            }
+            members.insert(part.clone());
+        }
+    }
     for index in graph.incident.get(id).into_iter().flatten() {
         let edge = &graph.edges[*index];
         if let Some(error) = &edge.error {
             return Err(err(format!("joint rebase unavailable: {error}")));
         }
-        if !edge.active || edge.class == "WeldConstraint" {
+        if !edge.active || crate::rust_host::joint_graph::offset_joint(&edge.class) {
+            continue;
+        }
+        // A joint between the part and a part it carries keeps its offset.
+        if edge.a.iter().chain(edge.b.iter()).any(|p| carried.contains(p)) {
             continue;
         }
         let key = if edge.a.as_deref() == Some(id) {

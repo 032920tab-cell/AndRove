@@ -646,3 +646,40 @@ fn part_render_cframe_is_its_cframe() {
         "#,
     );
 }
+
+#[test]
+fn camera_takes_a_received_parts_cframe_in_its_wire_form() {
+    // weird strict dad's CCTV does `workspace.CurrentCamera.CFrame = cam.CFrame`
+    // with a received MeshPart's CFrame, which carries a rotation id or a packed
+    // quaternion instead of nine numbers; Roblox takes it like any CFrame.
+    let vm = Vm::new(
+        world::World::from_snapshot(
+            &json!({"version":1,"sequence":1,"display":{"size":[800,600]},"services":{"Workspace":"ws"},"nodes":[
+                {"id":"ws","class_name":"Workspace","name":"Workspace","parent":null,"properties":{}},
+                {"id":"axis","class_name":"Part","name":"Axis","parent":"ws","properties":{
+                    "CFrame":{"$cframe":{"position":[1.0,2.0,3.0],"rotation_id":3}}},"received_creation_complete":true},
+                {"id":"quat","class_name":"MeshPart","name":"Quat","parent":"ws","properties":{
+                    "CFrame":{"$cframe":{"position":[-97.0,13.0,33.5],"rotation_id":0,"packed_rotation":"0000000000c0"}}},"received_creation_complete":true}
+            ]}),
+            None,
+        )
+        .unwrap(),
+    );
+    vm.run(
+        r#"
+        local c = Instance.new("Camera", workspace)
+        workspace.CurrentCamera = c
+        c.CameraType = Enum.CameraType.Scriptable
+        for _, name in {"Axis", "Quat"} do
+            local cf = workspace[name].CFrame
+            c.CFrame = cf
+            local got = c.CFrame
+            assert((got.Position - cf.Position).Magnitude < 1e-4, name .. " position " .. tostring(got))
+            for _, axis in {"LookVector", "UpVector", "RightVector"} do
+                assert((got[axis] - cf[axis]).Magnitude < 1e-4, name .. " " .. axis .. " " .. tostring(got))
+            end
+            assert((c.CoordinateFrame.Position - cf.Position).Magnitude < 1e-4, name .. " CoordinateFrame")
+        end
+        "#,
+    );
+}

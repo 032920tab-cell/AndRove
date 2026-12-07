@@ -953,7 +953,10 @@ fn set_camera_cframe(lua: &Lua, ctx: &WorldRef, id: &str, cf: CFrameValue) -> ml
         return Ok(());
     }
     validate_frame(&cf)?;
-    let ud = Value::UserData(super::cframe::new_userdata(lua, cf)?);
+    // A CFrame read from a received part still carries its wire form (a
+    // rotation id or packed quaternion); the camera stores the full matrix, so
+    // `Camera.CFrame = part.CFrame` works as on Roblox (weird strict dad's CCTV).
+    let ud = Value::UserData(super::cframe::new_userdata(lua, CFrameValue::new(cf.position, cf.rotation))?);
     let encoded = values::to_json(lua, &ud)?;
     // A destroyed camera still takes the write (Roblox, checked), but it is out
     // of the world: store it directly instead of as a live pose change.
