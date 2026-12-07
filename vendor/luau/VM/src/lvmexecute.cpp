@@ -165,6 +165,19 @@ LUAU_FASTFLAG(LuauRuntimeFeedback)
 // running this function as absent and dispatches through __index.
 extern "C" lua_CFunction rove_default_namecall = nullptr;
 
+// Rove: the C function a hookfunction'd C closure runs (set by rust-runtime-sys
+// vm_closures.cpp), and the call that swaps a hooked method for its original.
+// On Roblox an Instance's __namecall finds the member by name and calls its
+// implementation, so `obj:Method()` never reaches a hookfunction placed on the
+// function `obj.Method` returns; only calling that function does.
+extern "C" lua_CFunction rove_hook_target = nullptr;
+extern "C" void rove_vm_unhook_method(lua_State* L, ptrdiff_t slot);
+
+static inline bool rove_hooked_method(const Closure* cl)
+{
+    return cl->isC ? (rove_hook_target != nullptr && cl->c.f == rove_hook_target) : (cl->l.p->execflags & PEF_HOOK_FORWARD) != 0;
+}
+
 LUAU_NOINLINE void luau_callhook(lua_State* L, lua_Hook hook, void* userdata)
 {
     ptrdiff_t base = savestack(L, L->base);
@@ -1086,6 +1099,15 @@ reentry:
                             luaG_methoderror(L, ra + 1, tsvalue(kv));
                         else if (!ttisfunction(ra))
                             VM_PROTECT(luaG_rovenamecallcheck(L, ra + 1, tsvalue(kv)));
+                    }
+
+                    // Rove: a method call on an Instance (default __namecall) runs the
+                    // method's own implementation, never a hookfunction placed on it.
+                    if (!fn && mt && mt == L->global->rovedefaultnamecallmt)
+                    {
+                        ra = VM_REG(LUAU_INSN_A(insn));
+                        if (ttisfunction(ra) && rove_hooked_method(clvalue(ra)))
+                            VM_PROTECT(rove_vm_unhook_method(L, savestack(L, ra)));
                     }
                 }
 

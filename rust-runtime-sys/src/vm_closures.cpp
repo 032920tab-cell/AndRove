@@ -36,6 +36,7 @@ extern "C" void rove_hide_next_frame(lua_State* L); // vendor/luau ldo.cpp
 // The default Instance __namecall's C function; LOP_NAMECALL dispatches a
 // closure running it through __index (vendor/luau lvmexecute.cpp).
 extern "C" lua_CFunction rove_default_namecall;
+extern "C" lua_CFunction rove_hook_target;
 
 namespace {
 char executor_prototype;
@@ -419,6 +420,27 @@ int islclosure(lua_State* L) {
 void begin_nonyieldable(lua_State* L) { L->nCcalls++; }
 void end_nonyieldable(lua_State* L) { L->nCcalls--; }
 
+// A method that hookfunction changed runs its original body when it is called
+// as a method (obj:Method()), as on Roblox: there __namecall finds the member
+// by name and calls its implementation, so a hook on the function obj.Method
+// returns is reached only by calling that function (MacSploit captures of
+// 6-7 Dec: FireServer/InvokeServer namecalls never reached a hookfunction on
+// RemoteEvent.FireServer/RemoteFunction.InvokeServer that saw every direct call).
+// Replaces the function at the top of the stack with its original, if hooked.
+void unhook_method_at_top(lua_State* L) {
+    const Closure* method = clvalue(luaA_toobject(L, -1));
+    const bool hooked = method->isC ? method->c.f == hook_target
+                                    : (method->l.p->execflags & PEF_HOOK_FORWARD) != 0;
+    if (!hooked) return;
+    lua_checkstack(L, 2);
+    registry_table(L, kHooks);
+    lua_pushvalue(L, -2);
+    lua_rawget(L, -2);
+    if (lua_isfunction(L, -1)) lua_replace(L, -3);
+    else lua_pop(L, 1);
+    lua_pop(L, 1);
+}
+
 int instance_namecall(lua_State* L) {
     const int argc = lua_gettop(L);
     if (argc < 1) {
@@ -446,6 +468,7 @@ int instance_namecall(lua_State* L) {
         lua_error(L);
         return 0;
     }
+    unhook_method_at_top(L);
     lua_remove(L, method_slot);
     lua_insert(L, 1);
     return lua_callyieldable(L, argc, LUA_MULTRET);
@@ -918,6 +941,16 @@ extern "C" void rove_vm_install_default_namecall(lua_State* L, int index) {
     lua_settop(L, metatable - 1);
 }
 
+// LOP_NAMECALL on an Instance: the method in the frame's slot is hooked; put
+// its original there (see unhook_method_at_top).
+extern "C" void rove_vm_unhook_method(lua_State* L, ptrdiff_t slot) {
+    lua_checkstack(L, 1);
+    luaA_pushvalue(L, restorestack(L, slot));
+    unhook_method_at_top(L);
+    setobj2s(L, restorestack(L, slot), L->top - 1);
+    lua_pop(L, 1);
+}
+
 extern "C" void rove_vm_deoptimize_safe_environments(lua_State* L) {
     deoptimize_safe_environments(L);
 }
@@ -956,6 +989,7 @@ extern "C" void rove_vm_closures_install(lua_State* L) {
         lua_setglobal(L, item.first);
     }
     rove_default_namecall = instance_namecall;
+    rove_hook_target = hook_target;
     // hookfunc is the same function object as hookfunction (alias checks
     // compare them).
     lua_getglobal(L, "hookfunction");
