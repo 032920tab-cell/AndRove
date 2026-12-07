@@ -2844,3 +2844,59 @@ fn terrain_is_always_anchored_as_on_roblox() {
         .unwrap();
     assert!(result);
 }
+
+#[test]
+fn a_received_replication_pv_supersedes_a_local_pose_and_velocity() {
+    // A server NPC moves by instance state replication (ReplicationPV). A local
+    // pose written in between (in-VM physics stepping the part) must not hide
+    // the poses received after it.
+    let world = fixture();
+    for (key, value) in [
+        ("CFrame", json!({"$cframe":{"position":[5.0,25.0,5.0],"rotation":[1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]}})),
+        ("Position", json!({"$vector3":[5.0,25.0,5.0]})),
+        ("AssemblyLinearVelocity", json!({"$vector3":[16.0,-21.0,-6.0]})),
+    ] {
+        super::world::set_engine_property(&world, "p", key, value, None).unwrap();
+    }
+    world.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":[
+        {"kind":"set","sequence":4,"id":"p","fields":{"ReplicationPV":{"$cframe":{"position":[-147.0,5.0,54.0],
+            "rotation":[1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]}}}}
+    ]}), None).unwrap();
+    let w = world.borrow();
+    let overrides = &w.nodes.get("p").unwrap().local_overrides;
+    for key in ["CFrame", "Position", "AssemblyLinearVelocity"] {
+        assert!(!overrides.contains_key(key), "{key} still overrides the received pose");
+    }
+}
+
+#[test]
+fn a_stray_replication_pv_never_replaces_the_clients_own_poses() {
+    // Its own character and parts its peer owns are simulated here: a received
+    // ReplicationPV for one (none should come) keeps the local pose.
+    let snapshot = json!({"version":1,"sequence":3,"services":{"Workspace":"ws"},"local_player":"me","nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{},"server_owned":true},
+        {"id":"players","class_name":"Players","name":"Players","parent":"game","properties":{},"server_owned":true},
+        {"id":"me","class_name":"Player","name":"Me","parent":"players","properties":{"Character":{"$ref":"char"}},"server_owned":true},
+        {"id":"char","class_name":"Model","name":"Me","parent":"ws","properties":{},"server_owned":true},
+        {"id":"root","class_name":"Part","name":"HumanoidRootPart","parent":"char","properties":{"NetworkOwnerV3":5},"server_owned":true},
+        {"id":"crate","class_name":"Part","name":"Crate","parent":"ws","properties":{"NetworkOwnerV3":5},"server_owned":true},
+        {"id":"npc","class_name":"Part","name":"Npc","parent":"ws","properties":{"NetworkOwnerV3":2},"server_owned":true}
+    ]});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let local = json!({"$cframe":{"position":[1.0,2.0,3.0],"rotation":[1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]}});
+    for id in ["root", "crate", "npc"] {
+        super::world::set_engine_property(&world, id, "CFrame", local.clone(), None).unwrap();
+    }
+    let pv = json!({"$cframe":{"position":[9.0,9.0,9.0],"rotation":[1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]}});
+    world.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":6,"actions":[
+        {"kind":"set","sequence":4,"id":"root","fields":{"ReplicationPV":pv}},
+        {"kind":"set","sequence":5,"id":"crate","fields":{"ReplicationPV":pv}},
+        {"kind":"set","sequence":6,"id":"npc","fields":{"ReplicationPV":pv}}
+    ]}), None).unwrap();
+    let w = world.borrow();
+    let has = |id: &str| w.nodes.get(id).unwrap().local_overrides.contains_key("CFrame");
+    assert!(has("root"), "the own character's pose was replaced");
+    assert!(has("crate"), "a part this client owns lost its pose");
+    assert!(!has("npc"), "a server part kept a stale local pose");
+}
