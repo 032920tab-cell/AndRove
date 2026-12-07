@@ -488,17 +488,25 @@ impl FramePacing {
     fn wait(&self, now: Instant, interval: Duration) -> Duration {
         self.next.saturating_duration_since(now).min(interval)
     }
-    /// A frame ran at `now`.
-    fn stepped(&mut self, now: Instant, interval: Duration) {
+    /// A frame that began at `started` finished at `now`.
+    ///
+    /// The cadence is counted from when frames begin, as Roblox's task scheduler
+    /// does: a frame that takes longer than the interval is followed by the next
+    /// one at once (an overloaded client runs at 1 / frame cost, 40 FPS for 25 ms
+    /// frames), never by a further idle interval. Counting from the end of a slow
+    /// frame held every game whose frames cost more than 16.7 ms to 1 / (cost +
+    /// 16.7 ms): 25 FPS in a game whose frames take 24 ms.
+    fn stepped(&mut self, started: Instant, now: Instant, interval: Duration) {
         self.last = now;
-        if !self.due(now, interval) {
+        if !self.due(started, interval) {
             // Ran early (data that could not wait): count the interval from here.
             self.next = now + interval;
         } else {
             self.next += interval;
-            if self.next <= now {
-                // More than a frame behind: restart rather than burst.
-                self.next = now + interval;
+            if self.next <= started {
+                // More than a frame behind: restart from this frame rather than
+                // burst through the missed ones.
+                self.next = started + interval;
             }
         }
     }
@@ -2636,7 +2644,7 @@ fn vm_loop(
                     let response = vm.poll_with_budget(VM_SLICE_MS)?;
                     let now = Instant::now();
                     afk.stepped(now, &pacing, timer);
-                    pacing.stepped(now, afk.interval(now, normal));
+                    pacing.stepped(frame_started, now, afk.interval(now, normal));
                     deferred_pending = false;
                     shared_drain.observe(false, Instant::now());
                     shared_drain.frame_ran(frame_started);
@@ -2769,7 +2777,7 @@ fn vm_loop(
                         *afk.early_frames.entry(why).or_default() += 1;
                     }
                     afk.stepped(now, &pacing, None);
-                    pacing.stepped(now, afk.interval(now, runtime.idle_poll_interval()));
+                    pacing.stepped(stage, now, afk.interval(now, runtime.idle_poll_interval()));
                 }
                 if response["script_runtime"]["local_scripts"].as_u64().is_some_and(|n| n > 0) {
                     milestones.mark("vm_game_scripts_started");
@@ -2925,6 +2933,45 @@ fn vm_loop(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_frame_slower_than_the_interval_is_followed_by_the_next_at_once() {
+        use super::*;
+        let normal = Duration::from_micros(16_667);
+        let mut pacing = FramePacing::new();
+        let start = pacing.last;
+        // A 10 ms frame: the next one comes one interval after this one began.
+        pacing.stepped(start, start + Duration::from_millis(10), normal);
+        assert_eq!(pacing.next, start + normal);
+        assert_eq!(pacing.wait(start + Duration::from_millis(10), normal), normal - Duration::from_millis(10));
+        // A 24 ms frame that began on time: the next one is already due when it
+        // ends, so frames run back to back (about 41 FPS), not 24 + 16.7 ms apart.
+        let began = start + normal;
+        let ended = began + Duration::from_millis(24);
+        pacing.stepped(began, ended, normal);
+        assert_eq!(pacing.next, began + normal);
+        assert!(pacing.due(ended, normal));
+        assert_eq!(pacing.wait(ended, normal), Duration::ZERO);
+        // Far behind (a long stall): no burst of catch-up frames; the cadence
+        // restarts from the frame that ran.
+        let stalled = ended + Duration::from_millis(500);
+        pacing.stepped(stalled, stalled + Duration::from_millis(5), normal);
+        assert_eq!(pacing.next, stalled + normal);
+        // Over many 24 ms frames the rate is 1 / 24 ms.
+        let mut pacing = FramePacing::new();
+        let mut t = pacing.last;
+        let first = t;
+        let mut frames = 0u32;
+        while t < first + Duration::from_secs(1) {
+            t += pacing.wait(t, normal);
+            assert!(pacing.due(t, normal));
+            let end = t + Duration::from_millis(24);
+            pacing.stepped(t, end, normal);
+            t = end;
+            frames += 1;
+        }
+        assert_eq!(frames, 42);
+    }
+
+    #[test]
     fn afk_pacing_sleeps_while_idle_and_wakes_to_the_normal_cadence() {
         use super::*;
         let normal = Duration::from_micros(16_667);
@@ -2937,7 +2984,7 @@ mod tests {
         assert_eq!(off.wait(start, &pacing, normal, Some(start + Duration::from_millis(500))), pacing.wait(start, normal));
         let mut afk = AfkPacing::new(Some(idle));
         assert!(afk.idle(start));
-        pacing.stepped(start, afk.interval(start, normal));
+        pacing.stepped(start, start, afk.interval(start, normal));
         // Idle: the next frame is one idle interval after the last.
         assert_eq!(pacing.next, start + idle);
         assert_eq!(afk.wait(start, &pacing, normal, None), idle);
@@ -2956,7 +3003,7 @@ mod tests {
         assert_eq!(afk.wakes.get("remote_event"), Some(&1));
         let frame = start + normal;
         afk.stepped(frame, &pacing, None);
-        pacing.stepped(frame, afk.interval(frame, normal));
+        pacing.stepped(frame, frame, afk.interval(frame, normal));
         assert_eq!(pacing.next, start + normal * 2);
         assert_eq!(afk.frames_awake, 1);
         // A wake while awake extends the hold without counting a new wake-up.
@@ -2977,7 +3024,7 @@ mod tests {
         let mut pacing = FramePacing::new();
         let start = pacing.last;
         let mut afk = AfkPacing::new(Some(Duration::from_millis(100)));
-        pacing.stepped(start, afk.interval(start, normal));
+        pacing.stepped(start, start, afk.interval(start, normal));
         let event = |id: &str, name: &str| json!({"actions":[{"kind":"event","id":id,"name":name,"sequence":5}]});
         // A broadcast event waits for the next idle frame.
         afk.received(&event("vr", "OnClientEvent"), start, &mut pacing, normal);
@@ -3001,7 +3048,7 @@ mod tests {
         }
         assert!(!afk.answered("vr"));
         let later = start + AfkPacing::HOLD * 2;
-        pacing.stepped(later, afk.interval(later, normal));
+        pacing.stepped(later, later, afk.interval(later, normal));
         assert!(afk.idle(later));
         // ...and its next event gets a frame at the normal cadence.
         afk.received(&event("ping", "OnClientEvent"), later, &mut pacing, normal);
