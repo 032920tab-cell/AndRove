@@ -891,7 +891,14 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
       end
       -- UNC request: also sends the executor's identification headers
       -- (game:HttpGet/HttpPost don't); both send Roblox-Game-Id/Session-Id.
-      local function publicRequest(options) return sendRequest(options, true, true) end
+      -- The options are read here, in request's own frame (hidden from debug
+      -- levels, see wrap_builtin_hidden): an __index on them runs with request
+      -- directly above it, as when an executor's C function reads a field.
+      local function publicRequest(options)
+        assert(type(options)=="table" or type(options)=="userdata","request options required")
+        local method, url, headers, cookies = options.Method, options.Url, options.Headers, options.Cookies
+        return sendRequest({Method=method, Url=url, Headers=headers, Cookies=cookies, Body=options.Body}, true, true)
+      end
       request=publicRequest; http_request=publicRequest; http={request=publicRequest}
       WebSocket = {}
       function WebSocket.connect(url)

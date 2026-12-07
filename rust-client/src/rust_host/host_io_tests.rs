@@ -392,3 +392,61 @@ fn request_reads_options_headers_and_cookies_through_metatables() {
     assert!(head.contains("\r\ncookie: session=abc"), "{head}");
     assert_eq!(body, "hi");
 }
+
+#[test]
+fn request_options_index_sees_request_directly_above_it() {
+    // An executor's request is a C function: an __index on its options runs
+    // with request at debug level 2 and request's caller at level 3. Rove's
+    // Luau glue used to put two extra frames between them.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/levels", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut input = Vec::new();
+        while !input.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            input.push(byte[0]);
+            assert!(input.len() < 16_384);
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .unwrap();
+    });
+    let (lua, _world, scheduler) = fixture();
+    let function = lua
+        .load(
+            r#"
+        local url = ...
+        local fields = {Url = url, Method = "GET"}
+        local seen = {}
+        local caller
+        local options = setmetatable({}, {__index = function(_, key)
+            table.insert(seen, key .. "=" .. tostring(debug.info(2, "f") == request) .. "," .. tostring(debug.info(3, "f") == caller))
+            return fields[key]
+        end})
+        caller = function() return request(options) end
+        local r = caller()
+        return r.StatusCode, table.concat(seen, " ")
+    "#,
+        )
+        .into_function()
+        .unwrap();
+    let task = scheduler::enqueue_with_policy(
+        &lua,
+        function,
+        MultiValue::from_vec(vec![mlua::Value::String(lua.create_string(url).unwrap())]),
+        scheduler::TaskPolicy::default(),
+    )
+    .unwrap();
+    let result = drive(&lua, &scheduler, &task);
+    host::close(&lua);
+    server.join().unwrap();
+    assert_eq!(result[0].as_i64(), Some(200));
+    let seen = result[1].as_string().unwrap().to_str().unwrap().to_string();
+    assert!(!seen.is_empty());
+    for entry in seen.split(' ') {
+        assert!(entry.ends_with("=true,true"), "{seen}");
+    }
+}

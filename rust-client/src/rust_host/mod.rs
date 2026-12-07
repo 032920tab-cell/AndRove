@@ -302,7 +302,14 @@ fn native_executor_globals(lua: &mlua::Lua, globals: &mlua::Table) -> mlua::Resu
         let native = match wrapped.get(&pointer) {
             Some(native) => native.clone(),
             None => {
-                let native = closures::wrap_builtin(lua, f, name)?;
+                // request() reads its options in its own (hidden) Luau frame,
+                // so an __index on them sees request as its caller, as with an
+                // executor's C function.
+                let native = if name == "request" {
+                    closures::wrap_builtin_hidden(lua, f, name)?
+                } else {
+                    closures::wrap_builtin(lua, f, name)?
+                };
                 closures::mark_executor_closure(lua, &native)?;
                 wrapped.insert(pointer, native.clone());
                 native
