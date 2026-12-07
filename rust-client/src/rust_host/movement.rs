@@ -723,27 +723,69 @@ fn compact_superseded_intents(rows: &mut Vec<Json>) {
         k
     });
 }
-fn validate_intent_queue(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
-    if replaying_intents(lua) { return Ok(()); }
-    let mut world=ctx.borrow_mut();
+/// Which queued row gives way first when a write needs room: received parts'
+/// poses (the sender keeps only some of them anyway), then the per-frame
+/// Move and Facing rows a later one restates, then other poses, then the rest.
+fn eviction_rank(row: &Json) -> u8 {
+    match row["kind"].as_str() {
+        Some("OwnedPartCFrame") => 0,
+        Some("Move" | "Facing") => 1,
+        Some(k) if k.contains("CFrame") || k.contains("Pivot") || k.contains("Pose") || k.contains("Velocity") => 2,
+        _ => 3,
+    }
+}
+/// Whether the queue has room for one more row after superseded poses are
+/// dropped. `evict`: make room by dropping the rows that matter least (oldest
+/// first in each rank) instead.
+fn make_intent_room(lua: &Lua, ctx: &WorldRef, evict: bool) -> mlua::Result<bool> {
     let limit=lua.app_data_ref::<IntentSequence>().map_or(0,|s|s.1.get());
+    let mut world=ctx.borrow_mut();
+    let Some(rows) = world.effects.get_mut("movement_intents") else { return Ok(limit != 0) };
+    let Some(rows) = rows.as_array_mut() else { return Ok(false) };
     // A script that moves the same parts many times in one step (Grow a
     // Garden) fills the queue with poses a later row already replaces; drop
-    // those first, as the sender would only send the latest. Roblox never
-    // fails a CFrame write over its send queue.
-    if limit != 0 {
-        if let Some(rows) = world.effects.get_mut("movement_intents").and_then(Json::as_array_mut) {
-            if rows.len() >= limit {
-                compact_superseded_intents(rows);
-            }
-        }
+    // those first, as the sender would only send the latest.
+    if limit != 0 && rows.len() >= limit {
+        compact_superseded_intents(rows);
     }
-    if limit==0 || world.effects.get("movement_intents").is_some_and(|v|v.as_array().is_none_or(|rows|rows.len()>=limit)) {
+    if limit == 0 || rows.len() < limit {
+        return Ok(limit != 0);
+    }
+    if !evict {
+        return Ok(false);
+    }
+    let excess = rows.len() + 1 - limit;
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_by_key(|&index| (eviction_rank(&rows[index]), index));
+    let dropped: std::collections::HashSet<usize> = order.into_iter().take(excess).collect();
+    let mut index = 0;
+    rows.retain(|_| {
+        let keep = !dropped.contains(&index);
+        index += 1;
+        keep
+    });
+    Ok(true)
+}
+/// Make room for a write's movement row. Roblox never fails a property write
+/// or a movement call over its send queue (a coin farm's every CFrame write
+/// failed with "queue is full" once the queue filled): in the main VM the rows
+/// that matter least give way instead. An Actor still fails the write when
+/// the root's queue has no room for it: its rows are replayed in the root,
+/// and one dropped there would leave the Actor's world apart from the root's.
+fn validate_intent_queue(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    if replaying_intents(lua) { return Ok(()); }
+    let evict = !world::uses_actor_namespace(ctx);
+    if !make_intent_room(lua, ctx, evict)? {
         return Err(err("local movement intent queue is full or invalid"));
     }
     let counter=lua.app_data_ref::<IntentSequence>().ok_or_else(||err("movement intent sequence is not installed"))?;
     counter.0.get().checked_add(1).ok_or_else(||err("movement intent sequence exhausted"))?;
     Ok(())
+}
+/// Whether a row that may be left out (a received part's pose, a facing
+/// update) fits without pushing out another.
+fn intent_queue_has_room(lua: &Lua, ctx: &WorldRef) -> bool {
+    replaying_intents(lua) || make_intent_room(lua, ctx, false).unwrap_or(false)
 }
 fn queue_intent(lua: &Lua, ctx: &WorldRef, mut value: Json) -> mlua::Result<()> {
     if replaying_intents(lua) { return Ok(()); }
