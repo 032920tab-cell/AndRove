@@ -112,7 +112,8 @@ fn hidden_property_and_scriptability_helpers_use_real_values_and_instance_scoped
         assert(not pcall(function() return part.NetworkOwnerV3 end))
         local public, public_hidden = gethiddenproperty(part, 'Anchored')
         assert(public == false and public_hidden == false)
-        assert(setscriptable(part, 'missingProperty', true) == nil)
+        local ok, missing = pcall(setscriptable, part, 'missingProperty', true)
+        assert(not ok and tostring(missing):find('missingProperty is not a valid member of Part "Part"', 1, true), tostring(missing))
         assert(not pcall(function() gethiddenproperty(part, 'missingProperty') end))
         local fire = Instance.new('Fire')
         local old, hidden = gethiddenproperty(fire, 'size_xml')
@@ -187,7 +188,9 @@ fn form_factor_raw_scriptability_uses_the_pinned_part_constructor_default() {
             r#"
         local part = Instance.new('Part')
         assert(isscriptable(part, 'formFactorRaw') == false)
-        assert(setscriptable(part, 'siz', true) == nil)
+        local ok, err = pcall(setscriptable, part, 'siz', true)
+        assert(not ok and tostring(err):find('siz is not a valid member of Part "Part"', 1, true), tostring(err))
+        assert(isscriptable(part, 'siz') == nil)
         assert(not pcall(function() return part.siz end))
 
         assert(setscriptable(part, 'formFactorRaw', true) == false)
