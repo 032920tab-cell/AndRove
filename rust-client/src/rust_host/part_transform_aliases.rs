@@ -95,13 +95,24 @@ pub(crate) fn from_frame(cf: &Json, key: &str) -> mlua::Result<Json> {
 }
 
 pub(crate) fn clear_overrides(node: &mut world::Node, key: &str) {
-    if key == "CFrame"
+    // ReplicationPV is the server's pose and velocity of a part it simulates
+    // (instance state replication, the path a server NPC's movement takes): it
+    // supersedes a local pose as a received CFrame does, and its velocities
+    // supersede local ones. Leaving a local CFrame in place (one written by
+    // in-VM physics, say) hid every later pose: weird strict dad's NPC stayed
+    // where that local step left him, mid-air and still "moving", for minutes.
+    if matches!(key, "CFrame" | "ReplicationPV")
         && world::class_chain(&node.class_name)
             .iter()
             .any(|c| c == "BasePart")
     {
         for key in ["CFrame", "Position", "Orientation", "Rotation"] {
             node.local_overrides.remove(key);
+        }
+        if key == "ReplicationPV" {
+            for key in ["AssemblyLinearVelocity", "AssemblyAngularVelocity", "Velocity", "RotVelocity"] {
+                node.local_overrides.remove(key);
+            }
         }
     }
 }

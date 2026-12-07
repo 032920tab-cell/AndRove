@@ -1577,6 +1577,42 @@ impl World {
         Ok(())
     }
 
+    /// Whether this client simulates the part itself: part of its own
+    /// character, or owned by the same network peer as its character's root.
+    fn simulates_locally(&self, id: &str) -> bool {
+        let Some(char_id) = self
+            .snapshot
+            .get("local_player")
+            .and_then(Json::as_str)
+            .and_then(|player| self.nodes.get(player))
+            .and_then(|player| node_property(player, "Character"))
+            .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned))
+        else {
+            return false;
+        };
+        let mut current = Some(id.to_owned());
+        for _ in 0..64 {
+            match current {
+                Some(ref c) if *c == char_id => return true,
+                Some(c) => current = self.nodes.live_parent(&c),
+                None => break,
+            }
+        }
+        let peer = |id: &str| {
+            self.nodes
+                .get(id)
+                .and_then(|n| node_property(n, "NetworkOwnerV3"))
+                .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|n| n.fract() == 0.0 && *n >= 0.0).map(|n| n as u64)))
+        };
+        let own = self
+            .nodes
+            .child_ids(&char_id)
+            .into_iter()
+            .find(|c| self.nodes.get(c).is_some_and(|n| !n.destroyed && n.name == "HumanoidRootPart"))
+            .and_then(|root| peer(&root));
+        own.is_some_and(|own| own >= 4 && peer(id) == Some(own))
+    }
+
     fn apply_delta_in_place(
         &mut self,
         delta: &Json,
@@ -1942,6 +1978,10 @@ impl World {
                         _ => unreachable!(),
                     };
 
+                    // This client's own poses (its character, parts it owns)
+                    // are never replaced by a stray received ReplicationPV.
+                    let keeps_local_pose =
+                        fields.contains_key("ReplicationPV") && self.simulates_locally(&id);
                     remember_node(&self.nodes, before_nodes, &id);
                     let node = self.nodes.get_mut(&id).unwrap();
                     super::movement::clear_received_attachment_overrides(
@@ -1965,7 +2005,9 @@ impl World {
                                 node.name = s.into();
                             }
                         }
-                        clear_received_property_override(node, key);
+                        if !(keeps_local_pose && key == "ReplicationPV") {
+                            clear_received_property_override(node, key);
+                        }
                         if projected.is_some() {
                             if node.data.is_some() {
                                 node.revisions.remove(key);
@@ -2744,7 +2786,7 @@ fn clear_received_property_override(node: &mut Node, key: &str) {
     }
     // Server authority: the own root shows the client's prediction; the
     // server's poses of it reach the prediction, not the scripts directly.
-    if matches!(key, "CFrame" | "AssemblyLinearVelocity" | "Velocity")
+    if matches!(key, "CFrame" | "ReplicationPV" | "AssemblyLinearVelocity" | "Velocity")
         && node.local_overrides.contains_key(super::movement::PREDICTED_POSE)
     {
         return;
