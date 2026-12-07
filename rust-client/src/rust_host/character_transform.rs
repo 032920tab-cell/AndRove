@@ -10,7 +10,7 @@ pub(super) fn prepare(
     let normalized = normalized_frame(frame);
     let target_frame = normalized.as_ref().unwrap_or(frame);
     let Some((player, character)) = character_velocity::binding(ctx, id) else {
-        let Some(intent) = owned_part_transform::prepare(ctx, id, target_frame)? else {
+        let Some(intent) = owned_part_transform::prepare(lua, ctx, id, target_frame)? else {
             return Ok(None);
         };
         // A received part's pose supersedes the one queued before it (the

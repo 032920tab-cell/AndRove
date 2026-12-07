@@ -764,7 +764,7 @@ fn numeric_property(ctx: &WorldRef, id: &str, property: &str) -> mlua::Result<f6
     Ok(number)
 }
 
-fn parse_owner_peer(value: &Json) -> Option<u64> {
+pub(crate) fn parse_owner_peer(value: &Json) -> Option<u64> {
     value
         .as_u64()
         .or_else(|| {
@@ -872,7 +872,7 @@ fn is_part_or_explicit_root_anchored(ctx: &WorldRef, id: &str) -> bool {
         .any(|root_id| world::is_a(ctx, root_id, "BasePart") && is_part_anchored(ctx, root_id))
 }
 
-fn character_peer_for_player(
+pub(crate) fn character_peer_for_player(
     ctx: &WorldRef,
     player_id: &str,
     terrain_peer: Option<u64>,

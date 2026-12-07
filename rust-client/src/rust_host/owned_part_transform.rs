@@ -129,7 +129,51 @@ pub(crate) fn discard_invalid(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     Ok(())
 }
 
-pub(super) fn prepare(ctx: &WorldRef, id: &str, frame: &CFrameValue) -> mlua::Result<Option<Json>> {
+/// This client's network owner id (its character's root's owner), looked up
+/// at most twice a second: finding the character's root scans its children,
+/// and a game can move hundreds of parts a frame. A respawn changes it at most
+/// that late, and the sender checks ownership again anyway.
+struct LocalPeer {
+    at: std::time::Instant,
+    peer: Option<u64>,
+}
+
+fn local_peer(lua: &Lua, ctx: &WorldRef) -> Option<u64> {
+    let now = std::time::Instant::now();
+    if let Some(cached) = lua.app_data_ref::<LocalPeer>() {
+        if now.duration_since(cached.at) < std::time::Duration::from_millis(500) {
+            return cached.peer;
+        }
+    }
+    let (player, terrain_peer) = {
+        let world = ctx.borrow();
+        let player = world.snapshot.get("local_player").and_then(Json::as_str).map(str::to_owned);
+        // The server's own id: a character it simulates (server authority)
+        // says nothing about which parts this client owns.
+        let terrain_peer = world.nodes.class_ids("Terrain").iter().find_map(|id| {
+            world.nodes.with_node(id, |n| {
+                (!n.destroyed)
+                    .then(|| world::node_property(n, "NetworkOwnerV3"))
+                    .flatten()
+                    .and_then(|v| crate::rust_host::instance_helpers::parse_owner_peer(&v))
+            }).flatten()
+        });
+        (player, terrain_peer)
+    };
+    let peer = player.and_then(|player| {
+        crate::rust_host::instance_helpers::character_peer_for_player(ctx, &player, terrain_peer)
+    });
+    lua.set_app_data(LocalPeer { at: now, peer });
+    peer
+}
+
+pub(super) fn prepare(lua: &Lua, ctx: &WorldRef, id: &str, frame: &CFrameValue) -> mlua::Result<Option<Json>> {
+    // A part another machine simulates (the server's, say) only moves
+    // locally, as on a real client: its pose is not this client's to send,
+    // and the sender would refuse the row anyway. MM2's client turns ~200
+    // server-owned coin parts every frame; queuing a row for each, in a queue
+    // already full of them, cost most of a frame (11 FPS at 200 coins).
+    let local = local_peer(lua, ctx);
     let world = ctx.borrow();
     // Read without caching a wrapper: every moved received part comes here.
     let Some((created, owner)) = world.nodes.with_node(id, |node| {
@@ -157,6 +201,9 @@ pub(super) fn prepare(ctx: &WorldRef, id: &str, frame: &CFrameValue) -> mlua::Re
     }).flatten() else {
         return Ok(None);
     };
+    if local.is_some_and(|local| crate::rust_host::instance_helpers::parse_owner_peer(&owner) != Some(local)) {
+        return Ok(None);
+    }
     if !frame.rotation_known
         || !crate::physics_sender::validate_rotation(frame.rotation)
         || frame
