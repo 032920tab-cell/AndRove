@@ -873,8 +873,12 @@ impl Vm {
         let Ok(cache) = super::world::instance_cache_table(&self.lua, &self.world) else {
             return;
         };
+        // A destroyed page a UIPageLayout still reports as CurrentPage stays.
+        let pinned: std::collections::HashSet<String> =
+            super::gui::stale_page_ids(&self.lua).into_iter().collect();
         let unreachable: Vec<String> = destroyed
             .into_iter()
+            .filter(|id| !pinned.contains(id))
             .filter(|id| cache.raw_get::<Value>(id.as_str()).is_ok_and(|handle| handle.is_nil()))
             .collect();
         // Forgetting renumbers the order, which makes Actor worlds and

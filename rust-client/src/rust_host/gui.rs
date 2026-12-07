@@ -4286,6 +4286,14 @@ fn transition_page_layout(
 #[derive(Default)]
 struct StalePages(std::cell::RefCell<std::collections::HashMap<String, String>>);
 
+/// Destroyed pages a page layout may still report as its CurrentPage; the
+/// destroyed-instance sweep keeps their records.
+pub(crate) fn stale_page_ids(lua: &mlua::Lua) -> Vec<String> {
+    lua.app_data_ref::<StalePages>()
+        .map(|stale| stale.0.borrow().values().cloned().collect())
+        .unwrap_or_default()
+}
+
 /// Before `child` is destroyed: remember it on its container's page layouts
 /// when it is their current and only page.
 pub(crate) fn note_page_destroying(lua: &mlua::Lua, ctx: &WorldRef, child: &str) {

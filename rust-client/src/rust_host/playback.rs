@@ -1181,8 +1181,10 @@ fn prune_tracks(tracks: &mut Vec<Rc<RefCell<TrackState>>>) {
         if t.playing || t.active || Rc::strong_count(track) > 1 {
             return true;
         }
+        // A destroyed Animator, or one already forgotten (destroyed and
+        // unreferenced, see `World::forget_destroyed`).
         if let Ok(world) = t.world.try_borrow() {
-            if world.nodes.contains_key(&t.animator) && !world.nodes.is_live(&t.animator) {
+            if !world.nodes.is_live(&t.animator) {
                 return false;
             }
         }

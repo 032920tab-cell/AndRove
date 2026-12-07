@@ -1359,3 +1359,19 @@ fn replicated_track_animations_are_released_with_their_slot() {
     step(&lua, &ctx, 0.2).unwrap();
     assert_eq!(parentless(&ctx), 0, "an Animator that left releases its slots' Animations");
 }
+
+#[test]
+fn tracks_of_a_forgotten_animator_are_pruned() {
+    // A destroyed Animator that nothing references is forgotten (its record
+    // goes); its tracks must still be dropped, as for a destroyed one.
+    let (lua, ctx) = animation_content_test_world("rbxassetid://12345", "");
+    lua.load("local t = animator:LoadAnimation(workspace.IncomingAnimation) rig:Destroy() rig, controller, animator = nil, nil, nil")
+        .exec()
+        .unwrap();
+    lua.gc_collect().unwrap();
+    lua.gc_collect().unwrap();
+    let destroyed = ctx.borrow().nodes.destroyed_ids();
+    assert!(ctx.borrow_mut().forget_destroyed(&destroyed) >= 3);
+    step(&lua, &ctx, 0.1).unwrap();
+    assert_eq!(ensure_store(&lua).tracks.len(), 0);
+}
