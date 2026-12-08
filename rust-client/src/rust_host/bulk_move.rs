@@ -19,6 +19,8 @@ struct Component {
 }
 struct Prepared {
     writes: Vec<world::PoseWrite>,
+    /// Parts written with the pose they already have.
+    unchanged: Vec<world::PoseWrite>,
     fingerprint: Option<String>,
 }
 
@@ -105,6 +107,7 @@ fn prepare(
         components[index].target = r.target;
     }
     let mut writes = Vec::new();
+    let mut unchanged = Vec::new();
     let mut reads = Vec::new();
     for component in &components {
         let delta = if component.members.len() > 1 {
@@ -153,11 +156,14 @@ fn prepare(
                     }
                 })
             });
-            if !same {
-                writes.push(world::PoseWrite {
-                    id: id.clone(),
-                    fields,
-                });
+            let write = world::PoseWrite {
+                id: id.clone(),
+                fields,
+            };
+            if same {
+                unchanged.push(write);
+            } else {
+                writes.push(write);
             }
         }
     }
@@ -175,6 +181,7 @@ fn prepare(
     };
     Ok(Prepared {
         writes,
+        unchanged,
         fingerprint,
     })
 }
@@ -187,6 +194,24 @@ fn commit(
 ) -> mlua::Result<()> {
     let actor = world::uses_actor_namespace(ctx);
     let prepared = prepare(ctx, root, requests, actor)?;
+    // Writing a client-owned part's pose again with the value it has changes
+    // nothing here, but on Roblox the write wakes the part, so it keeps being
+    // sent while a script holds it in place (Sober, observer place, 8 Dec
+    // 2026). Only received parts' poses go out; a character's pose is not
+    // re-sent for it.
+    let held: Vec<world::PoseWrite> = prepared
+        .unchanged
+        .iter()
+        .filter(|w| super::character_velocity::binding(ctx, &w.id).is_none())
+        .cloned()
+        .collect();
+    if !held.is_empty() {
+        for intent in character_transform::prepare_batch(lua, ctx, &held)? {
+            if intent["kind"] == "OwnedPartCFrame" {
+                queue_intent(lua, ctx, intent)?;
+            }
+        }
+    }
     if prepared.writes.is_empty() {
         return Ok(());
     }

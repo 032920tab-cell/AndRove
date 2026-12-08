@@ -73,6 +73,19 @@ fn owned_part_cframe_and_position_writes_preserve_receipt_evidence() {
 }
 
 #[test]
+fn owned_part_written_again_with_the_same_cframe_still_queues_its_pose() {
+    // A script holding an owned part in place writes the same CFrame every
+    // frame. On a real client each write wakes the part, so it keeps being
+    // sent (Sober, observer place, 8 Dec 2026); the sender needs the write.
+    let (mut vm, _) = runtime();
+    let mut write = || {
+        successful(&vm.execute_control("workspace.Loose.CFrame=CFrame.new(20,420,67)".into(), 2000).unwrap()).unwrap();
+        vm.take_movement_intents().len()
+    };
+    assert_eq!((write(), write(), write()), (1, 1, 1));
+}
+
+#[test]
 fn owned_part_later_local_edits_invalidate_pending_network_poses() {
     for later in ["workspace.Loose.Anchored=true", "workspace.Loose.Parent=nil", "workspace.Loose:Destroy()",
         "local p=Instance.new('Part');p.Parent=workspace;local w=Instance.new('WeldConstraint');w.Part0=workspace.Loose;w.Part1=p;w.Parent=workspace"] {
