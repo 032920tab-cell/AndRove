@@ -53,6 +53,18 @@ pub(super) fn fields(action: &Json) -> BTreeMap<&str, &Json> {
     }
     fields
 }
+/// Whether any key `fields(action)` would hold matches, without building the map.
+fn any_field_key(action: &Json, mut matches: impl FnMut(&str) -> bool) -> bool {
+    action["fields"]
+        .as_object()
+        .is_some_and(|fields| fields.keys().any(|key| matches(key)))
+        || action.get("value").is_some()
+            && action
+                .get("property")
+                .or_else(|| action.get("key"))
+                .and_then(Json::as_str)
+                .is_some_and(matches)
+}
 pub(super) fn relevant(action: &Json) -> bool {
     matches!(action["kind"].as_str(), Some("set" | "set_property"))
         && (action["fields"].as_object().is_some_and(|f| !f.is_empty())
@@ -274,7 +286,7 @@ pub(super) fn prepare_for_actor<'a>(
     prepare_where(lua, ctx, actions, None, |action| {
         !relevant(action)
             || action["id"].as_str().is_some_and(|id| listened.contains(id))
-            || fields(action).keys().any(|key| ENGINE_OBSERVED_KEYS.contains(key))
+            || any_field_key(action, |key| ENGINE_OBSERVED_KEYS.contains(&key))
     })
 }
 
@@ -285,17 +297,20 @@ fn prepare_where<'a>(
     previous: Option<u64>,
     keep: impl Fn(&Json) -> bool,
 ) -> Receipt<'a> {
-    let fresh = |a: &Json| {
-        previous.is_none_or(|seq| a["sequence"].as_u64().unwrap_or(0) > seq) && keep(a)
-    };
+    // Each action is classified once: `keep` can build field maps and every lookup
+    // below searched the action's JSON object again (four passes per received row).
+    let fresh: Vec<bool> = actions
+        .iter()
+        .map(|a| previous.is_none_or(|seq| a["sequence"].as_u64().unwrap_or(0) > seq) && keep(a))
+        .collect();
+    let rows: Vec<bool> = actions.iter().zip(&fresh).map(|(a, &f)| f && relevant(a)).collect();
     let mut receipt = Receipt::default();
-    if !actions.iter().any(|a| fresh(a) && relevant(a)) {
+    if !rows.contains(&true) {
         return receipt;
     }
-    let has_colors = actions.iter().any(|action| {
-        fresh(action)
-            && relevant(action)
-            && (action["fields"].get("Color").is_some()
+    let fresh_rows = || actions.iter().zip(&rows).filter(|(_, &row)| row).map(|(a, _)| a);
+    let has_colors = fresh_rows().any(|action| {
+        (action["fields"].get("Color").is_some()
                 || action["fields"].get("Color3uint8").is_some()
                 || matches!(
                     action
@@ -311,10 +326,7 @@ fn prepare_where<'a>(
         HashMap::new()
     };
     let observed_color_ids = observed_union(&observed);
-    let mass_observed = if actions
-        .iter()
-        .any(|action| fresh(action) && relevant(action) && action_has_mass_input(action))
-    {
+    let mass_observed = if fresh_rows().any(action_has_mass_input) {
         super::signals::observed_ids(lua, ctx, &["Changed", "property:Mass"])
     } else {
         HashMap::new()
@@ -326,7 +338,7 @@ fn prepare_where<'a>(
     let mut created = HashMap::<&str, &Json>::new();
     let mut aliases = HashMap::<String, HashMap<&'static str, Alias<'_>>>::new();
     let mut basepart_classes = HashMap::<String, bool>::new();
-    for (index, action) in actions.iter().enumerate().filter(|(_, a)| fresh(a)) {
+    for (index, action) in actions.iter().enumerate().filter(|&(i, _)| fresh[i]) {
         if action["kind"] == "create" {
             if let Some(id) = action["node"]["id"].as_str() {
                 created.insert(id, &action["node"]);
@@ -336,7 +348,7 @@ fn prepare_where<'a>(
             }
             continue;
         }
-        if !relevant(action) {
+        if !rows[index] {
             continue;
         }
         let Some(id) = action["id"].as_str() else {
@@ -546,6 +558,30 @@ mod tests {
     use rove_client_core::{schema::Schema, world::WorldStore};
     use serde_json::json;
     use std::{cell::RefCell, rc::Rc};
+    #[test]
+    fn any_field_key_matches_the_keys_fields_collects() {
+        let actions = [
+            json!({"kind":"set","id":"a","fields":{"Anchored":true,"Size":[1,1,1]}}),
+            json!({"kind":"set","id":"a","property":"Parent","value":"b"}),
+            json!({"kind":"set_property","id":"a","key":"Transform","value":null}),
+            json!({"kind":"set","id":"a","property":"Parent"}),
+            json!({"kind":"set","id":"a","fields":{},"key":"Name","value":"x"}),
+            json!({"kind":"set","id":"a","fields":{"Color":1},"property":"Mode","key":"Parent","value":2}),
+            json!({"kind":"create","node":{"id":"c"}}),
+        ];
+        for action in &actions {
+            let keys: Vec<&str> = fields(action).keys().copied().collect();
+            for probe in ["Anchored", "Size", "Parent", "Transform", "Name", "Color", "Mode", "Missing"] {
+                assert_eq!(any_field_key(action, |key| key == probe), keys.contains(&probe), "{action} {probe}");
+            }
+            assert_eq!(
+                any_field_key(action, |key| ENGINE_OBSERVED_KEYS.contains(&key)),
+                keys.iter().any(|key| ENGINE_OBSERVED_KEYS.contains(key)),
+                "{action}"
+            );
+        }
+    }
+
     #[test]
     fn property_planning_only_materializes_the_touched_record() {
         let mut nodes = vec![
