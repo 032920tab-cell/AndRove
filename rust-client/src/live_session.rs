@@ -3580,6 +3580,31 @@ fn emit_rpc_outbound(
         .map_err(|_| "session-stopped-before-send")
 }
 
+/// When the next physics tick is due after one that took `spent` and ended at
+/// `now`: on cadence (`due`) normally; while messages wait, no sooner than
+/// `spent` from now, so a slow tick leaves them at least half the thread.
+fn physics_next_due(due: Instant, now: Instant, spent: Duration, messages_waiting: bool) -> Instant {
+    if messages_waiting { due.max(now + spent) } else { due }
+}
+
+#[cfg(test)]
+mod physics_due_tests {
+    use super::*;
+    #[test]
+    fn a_slow_physics_tick_leaves_waiting_messages_as_long_again() {
+        let now = Instant::now();
+        let interval = Duration::from_micros(16_667);
+        // On cadence (a 1 ms tick): unchanged, messages or not.
+        let due = now + interval;
+        assert_eq!(physics_next_due(due, now, Duration::from_millis(1), true), due);
+        // A 40 ms tick on a starved machine left the next one already due.
+        let late = now - Duration::from_millis(20);
+        assert_eq!(physics_next_due(late, now, Duration::from_millis(40), true), now + Duration::from_millis(40));
+        // Nothing waiting: the next tick runs at once.
+        assert_eq!(physics_next_due(late, now, Duration::from_millis(40), false), late);
+    }
+}
+
 fn worker(
     mut auth: ProgramAuth,
     user_id: u64,
@@ -3624,6 +3649,7 @@ fn worker(
     let mut held: Option<Incoming> = None;
     loop {
         if physics_enabled && !stop.load(Ordering::Acquire) && Instant::now() >= next_physics {
+            let physics_started = Instant::now();
             // A fixed cadence (not "now + interval"), so the rate holds despite the idle
             // sleep's granularity; after a stall it restarts from now instead of bursting.
             next_physics += physics_interval;
@@ -3720,13 +3746,26 @@ fn worker(
                 let tick = world.input_packets_built;
                 let _ = outgoing.send(Effect::Input { actions, camera, clock, tick });
             }
+            let spent = physics_started.elapsed();
+            crate::receive_lag::note_worker_physics(spent);
+            // A tick that ran past the next one's due time (a starved machine:
+            // collider rebuilds and contacts take tens of ms of wall time) gives
+            // received messages at least as long again before the next tick.
+            // Otherwise a tick was always due and the loop turned one message
+            // into an update per tick, so the VM waited on this thread and the
+            // client fell seconds behind the server. Ticks that keep their
+            // cadence are unaffected; the prediction steps by elapsed time.
+            next_physics = physics_next_due(next_physics, Instant::now(), spent, held.is_some() || !incoming.is_empty());
         }
         let next = match held.take() {
             Some(message) => Ok(message),
             None => incoming.try_recv(),
         };
+        let age = next.as_ref().ok().and_then(|message| crate::receive_lag::note_worker_word(message.received_clock_word));
         if let Some(engine) = world.engine.as_ref() {
-            // A drain on the VM may wait a moment for this message's update.
+            // A drain on the VM may wait a moment for this message's update,
+            // and the rest of its budget when the message is already late.
+            engine.note_receive_age(age.unwrap_or(0));
             engine.note_receive_backlog(next.is_ok());
         }
         let message = match next {
@@ -3776,9 +3815,12 @@ fn worker(
         }
         if physics_enabled && world.engine.as_ref().is_some_and(|engine| engine.update_would_wait()) {
             held = Some(message);
+            let held_started = Instant::now();
             std::thread::sleep(Duration::from_millis(1));
+            crate::receive_lag::note_worker_held(held_started.elapsed());
             continue;
         }
+        let message_started = Instant::now();
         let result = (|| -> Result<(), &'static str> {
             let payload = &message.payload;
             let kind = payload.first().copied().ok_or("empty-game-packet")?;
@@ -3874,6 +3916,7 @@ fn worker(
             emit_rpc_outbound(&mut world, &outgoing, &reply_budget)?;
             Ok(())
         })();
+        crate::receive_lag::note_worker_message(message_started.elapsed());
         if let Err(error) = result {
             failure = Some(error);
             let _ = outgoing.send(Effect::Failed(error));
@@ -4410,6 +4453,7 @@ pub fn run_with_options(
         let server_capabilities=caps.server_advertised();
         let accepted_at=Instant::now();
         let ping_clock=PingClock::new(accepted_at);
+        crate::receive_lag::set_origin(accepted_at);
         let mut ping_telemetry=SessionPingTelemetry::new(ping_clock,negotiated,integrity.clone());
         let mut ping_responder=PingResponder::new(128).map_err(|_| "ping-queue-init-failed")?;
         let mut ping_writer=PingWriter::default();
@@ -4561,6 +4605,7 @@ pub fn run_with_options(
                             if Instant::now()>=dashboard_at {
                                 dashboard_at=Instant::now()+Duration::from_millis(250);
                                 let pings=ping_responder.diagnostics();
+                                let receive_lag=crate::receive_lag::take();
                                 dashboard.update(json!({"phase":"connected","connected_seconds":accepted_at.elapsed().as_secs_f64(),
                                     "rtt_ms":connection.rtt().as_secs_f64()*1000.0,"messages_received":received,
                                     "ping_requests":pings.requests_received,"ping_replies":pings.replies_sent,
@@ -4573,7 +4618,9 @@ pub fn run_with_options(
                                     "unreliable_packets_received":unreliable_packets_received,
                                     "quic_datagram_frames_received":connection.quic_connection().stats().frame_rx.datagram,
                                     "isr_clock_observations":isr_clock.report()["remote_observations"],
-                                    "last_packet_age_seconds":last_received.elapsed().as_secs_f64()}));
+                                    "last_packet_age_seconds":last_received.elapsed().as_secs_f64(),
+                                    "receive_lag_ms":receive_lag.0,"vm_queue_lag_ms":receive_lag.1,
+                                    "worker_busy_ms":crate::receive_lag::take_worker()}));
                             }
                         }
                         ping_writer.flush(&mut ping_responder,&mut ping_telemetry,&sender,&connection).await?;

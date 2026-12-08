@@ -899,7 +899,8 @@ pub(crate) fn character_peer_for_player(
         {
             ids.push(primary);
         }
-        let child_ids = world.nodes.child_ids(&char_id);
+        // Indexed children (receipt order), not a pass over every record.
+        let child_ids = world.children_of(&char_id);
         for child_id in &child_ids {
             if let Some(child) = world.nodes.get(child_id) {
                 if !child.destroyed && child.name == "HumanoidRootPart" {

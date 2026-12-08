@@ -31,6 +31,9 @@ const QUEUE_RECORDS: usize = 256;
 // Shared frames pin immutable COW index versions in addition to their compact
 // JSON. Bound that version backlog independently of the JSON byte allowance.
 const SHARED_QUEUE_RECORDS: usize = 4;
+/// A received message older than this when the world owner turns it into an
+/// update means the client is behind the server (`Mailbox::producer_behind`).
+const PRODUCER_BEHIND: Duration = Duration::from_millis(100);
 const BATCH_BYTES: usize = 4 * 1024 * 1024;
 const LARGE_SHARED_BYTES: usize = 256 * 1024;
 const MAILBOX_SHRINK_MIN_CAPACITY: usize = 16;
@@ -156,6 +159,7 @@ impl Frame {
 struct Queued {
     frame: Frame,
     charge: usize,
+    queued_at: Instant,
 }
 #[derive(Default)]
 struct QueueState {
@@ -176,8 +180,22 @@ struct Mailbox {
     /// pushed yet: more data is on its way, so a drain may wait a moment for
     /// it instead of running a frame first.
     producer_backlog: std::sync::atomic::AtomicBool,
+    /// How long the message the world owner holds has waited since it was
+    /// received (ms); see `producer_behind`.
+    producer_age_ms: std::sync::atomic::AtomicU64,
 }
 impl Mailbox {
+    /// The world owner is behind the server: the message it holds was received
+    /// long enough ago that a drain should wait for its update rather than run
+    /// a frame first (`SharedDrainBudget::backlog_wait`).
+    fn producer_behind(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.producer_backlog.load(Ordering::Acquire)
+            && self.producer_age_ms.load(Ordering::Relaxed) >= PRODUCER_BEHIND.as_millis() as u64
+    }
+    fn note_producer_age(&self, age_ms: u64) {
+        self.producer_age_ms.store(age_ms, std::sync::atomic::Ordering::Relaxed);
+    }
     fn note_producer_backlog(&self, backlog: bool) {
         use std::sync::atomic::Ordering;
         if self.producer_backlog.swap(backlog, Ordering::AcqRel) != backlog && !backlog {
@@ -226,7 +244,7 @@ impl Mailbox {
         }
         state.bytes += charge;
         state.peak_bytes = state.peak_bytes.max(state.bytes);
-        state.records.push_back(Queued { frame, charge });
+        state.records.push_back(Queued { frame, charge, queued_at: Instant::now() });
         self.changed.notify_all();
         Ok(())
     }
@@ -258,6 +276,7 @@ impl Mailbox {
             return Ok(if state.closed { None } else { Some(vec![]) });
         }
         let first = state.records.pop_front().unwrap();
+        crate::receive_lag::note_vm_wait(first.queued_at.elapsed());
         state.large_shared_inflight = first.frame.shared() && first.charge >= LARGE_SHARED_BYTES;
         state.bytes -= first.charge;
         let mut bytes = first.charge;
@@ -409,10 +428,20 @@ impl SharedDrainBudget {
     fn drain_time(&self) -> Duration {
         self.frame_cost.clamp(Self::MIN_DRAIN, Self::MAX_DRAIN)
     }
-    /// How long a drain may wait for the world owner's next delta.
-    fn backlog_wait(&self, now: Instant) -> Duration {
+    /// How long a drain may wait for the world owner's next delta: a moment
+    /// normally, the rest of the drain when the world owner is behind the
+    /// server (`behind`). On a starved machine (an oversubscribed host, a
+    /// heavy game) the world owner can take longer than 5 ms between deltas
+    /// (its physics tick alone does), so every drain ended after the few
+    /// records the mailbox holds, a frame of hundreds of ms ran after each, and
+    /// received data fell further behind every frame: MM2 on a quarter of a
+    /// core had remote calls answered 20-90 s late while the transport RTT
+    /// read 10 ms. The drain still ends at its time budget, so frames keep
+    /// their share.
+    fn backlog_wait(&self, now: Instant, behind: bool) -> Duration {
         let spent = self.started.map_or(Duration::ZERO, |start| now.duration_since(start));
-        self.drain_time().saturating_sub(spent).min(Duration::from_millis(5))
+        let left = self.drain_time().saturating_sub(spent);
+        if behind { left } else { left.min(Duration::from_millis(5)) }
     }
     fn permits(&self, now: Instant) -> bool {
         // 31 receipts per 32 ms, scaled with the time allowed.
@@ -1361,6 +1390,11 @@ impl LiveRuntime {
     /// update yet (or no longer does); see `Mailbox::producer_backlog`.
     pub(crate) fn note_receive_backlog(&self, backlog: bool) {
         self.mailbox.note_producer_backlog(backlog);
+    }
+
+    /// How long ago (ms) the message the world owner holds was received.
+    pub(crate) fn note_receive_age(&self, age_ms: u64) {
+        self.mailbox.note_producer_age(age_ms);
     }
 
     /// Whether the next update would block on the VM; see `Mailbox::update_would_wait`.
@@ -2693,7 +2727,7 @@ fn vm_loop(
                 }
                 let mut command = json!({"op":"update","timeout_ms":VM_SLICE_MS});
                 let drain_permits = shared_drain.permits(Instant::now());
-                let wait = if drain_permits { shared_drain.backlog_wait(Instant::now()) } else { Duration::ZERO };
+                let wait = if drain_permits { shared_drain.backlog_wait(Instant::now(), queue.producer_behind()) } else { Duration::ZERO };
                 let more_shared = continuable_shared && delta.get("local_player").is_none()
                     && (!final_frame || queue.next_shared_compatible_within(&delta, wait)?);
                 // Received data between two frames is applied now and seen by
@@ -3073,6 +3107,36 @@ mod tests {
         assert!(!budget.permits(now + Duration::from_millis(32)));
         budget.observe(false, now + Duration::from_millis(32));
         assert!(budget.permits(now + Duration::from_millis(32)));
+    }
+
+    #[test]
+    fn a_drain_waits_out_its_budget_for_a_world_owner_that_is_behind() {
+        use super::*;
+        // MM2 on a quarter of a core: the world owner took tens of ms per
+        // delta, a 5 ms wait ended each drain after the mailbox's few
+        // records, and remote calls came back 20-90 s late.
+        let now = Instant::now();
+        let mut budget = SharedDrainBudget::default();
+        budget.frame_ran(now - Duration::from_millis(200));
+        budget.observe(true, now);
+        assert_eq!(budget.backlog_wait(now, false), Duration::from_millis(5));
+        // (The frame cost is measured from its start, so a little over 200 ms.)
+        let wait = budget.backlog_wait(now + Duration::from_millis(50), true);
+        assert!(wait >= Duration::from_millis(150) && wait < Duration::from_millis(160), "{wait:?}");
+        assert_eq!(budget.backlog_wait(now + Duration::from_millis(250), true), Duration::ZERO);
+        // A fast frame's drain stays short either way.
+        budget.frame_ran(Instant::now());
+        budget.observe(false, now);
+        budget.observe(true, now);
+        assert!(budget.backlog_wait(now, true) <= Duration::from_millis(32));
+
+        let mailbox = Mailbox::default();
+        mailbox.note_producer_age(500);
+        assert!(!mailbox.producer_behind(), "no message held");
+        mailbox.note_producer_backlog(true);
+        assert!(mailbox.producer_behind());
+        mailbox.note_producer_age(20);
+        assert!(!mailbox.producer_behind(), "a fresh message is not behind");
     }
 
     #[test]
