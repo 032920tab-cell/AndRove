@@ -47,6 +47,7 @@ pub mod live_physics;
 pub(crate) mod collision_world;
 pub(crate) mod humanoid_motion;
 mod live_ping;
+mod receive_lag;
 pub mod live_runtime;
 pub mod live_session;
 pub mod login;

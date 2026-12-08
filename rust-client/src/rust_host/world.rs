@@ -1627,11 +1627,11 @@ impl World {
                 .and_then(|n| node_property(n, "NetworkOwnerV3"))
                 .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|n| n.fract() == 0.0 && *n >= 0.0).map(|n| n as u64)))
         };
+        // The child index's lookup: listing the character's children by
+        // walking every record ran for each received ReplicationPV (a full
+        // pass over the world per pose in MM2).
         let own = self
-            .nodes
-            .child_ids(&char_id)
-            .into_iter()
-            .find(|c| self.nodes.get(c).is_some_and(|n| !n.destroyed && n.name == "HumanoidRootPart"))
+            .first_child_named(&char_id, "HumanoidRootPart")
             .and_then(|root| peer(&root));
         own.is_some_and(|own| own >= 4 && peer(id) == Some(own))
     }
@@ -6729,6 +6729,25 @@ pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Re
         // Prefer the replicated service (a real client sees the server's
         // StarterPlayer, not a copy); fall back to one made locally.
         let game_id = world.nodes.first_live_id_of_class("DataModel");
+        // The service this function chose before, while it is still the kind
+        // it would choose: indexing `game.RunService` and the like every frame
+        // otherwise listed every record of the class by a pass over the world.
+        let container = prefers_replicated_service(class);
+        let remembered = world.services.get(class).cloned().filter(|id| {
+            world.nodes.is_live(id)
+                && world.nodes.class_name(id) == Some(class)
+                && if container {
+                    world.nodes.server_owned(id) == Some(true)
+                        && game_id.is_some()
+                        && world.nodes.parent(id).flatten() == game_id
+                } else {
+                    world.nodes.server_owned(id) == Some(false)
+                }
+        });
+        if let Some(id) = remembered {
+            drop(world);
+            return instance(lua, ctx, &id);
+        }
         let candidates: Vec<String> = world
             .nodes
             .matching_class_ids(|node_class| node_class == class)
@@ -6739,7 +6758,6 @@ pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Re
         // the local node the engine fires events on. Plain containers that
         // the server replicates (StarterPlayer and friends) are the server's
         // instance on a real client, so prefer that over a local copy.
-        let container = prefers_replicated_service(class);
         let local = candidates.iter().find(|id| world.nodes.server_owned(id) == Some(false));
         let replicated = candidates.iter().find(|id| {
             world.nodes.server_owned(id) == Some(true)
