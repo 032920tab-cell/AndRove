@@ -6,7 +6,7 @@ use crate::{
     owned_part_scene::{self as scene, Scene},
 };
 use crate::character_contacts::CharacterPart;
-use rove_client_core::replication_out::contact_step_batch;
+use crate::contact_reports::ContactReports;
 use scene::PosedPrimitive;
 
 /// How near a character part may come to a Seat and still touch it: a
@@ -49,6 +49,8 @@ pub(crate) struct Simulation {
     contact_samples: Vec<Value>,
     character: CharacterContacts,
     listeners: scene::ListenerIndex,
+    /// Touch reports for owned parts (sent about ten times a second).
+    reports: ContactReports,
 }
 /// Own-character touches: (character part, listener) pairs in contact, with
 /// both parts' creation sequences.
@@ -63,6 +65,7 @@ struct CharacterContacts {
     skipped: BTreeMap<&'static str, u64>,
     samples: Vec<Value>,
     listeners: usize,
+    reports: ContactReports,
 }
 impl Default for Simulation {
     fn default() -> Self {
@@ -84,6 +87,7 @@ impl Default for Simulation {
             contact_samples: Vec::new(),
             character: CharacterContacts::default(),
             listeners: scene::ListenerIndex::default(),
+            reports: ContactReports::default(),
         }
     }
 }
@@ -229,12 +233,14 @@ impl Simulation {
         root_workspace: &str,
         parts: &[CharacterPart],
         now: f64,
-    ) -> Option<Vec<u8>> {
+    ) -> Vec<Vec<u8>> {
         let c = &mut self.character;
         c.parts = parts.len();
         if parts.is_empty() {
             c.active.clear();
-            return None;
+            let packets = Self::character_report(c, now);
+            c.reports.forget(|_| false);
+            return packets;
         }
         c.checks += 1;
         let skip = |c: &mut CharacterContacts, reason| *c.skipped.entry(reason).or_default() += 1;
@@ -257,6 +263,8 @@ impl Simulation {
                     || view.class_name(b).is_some_and(scene::is_seat))
                 && scene::field(view, b, "CanTouch") == Some(json!(true))
         });
+        let kept = guid_pairs(&c.active);
+        c.reports.forget(|pair| kept.contains(pair));
         let root = parts[0].pose.position;
         let reach = parts
             .iter()
@@ -341,25 +349,36 @@ impl Simulation {
                 }
             }
         }
-        if transitions.is_empty() {
-            c.active = updated;
-            return None;
-        }
         if transitions.len() > 64 {
             skip(c, "contact_transition_budget");
-            return None;
+            return Self::character_report(c, now);
         }
-        match rove_client_core::replication_out::contact_batch(&transitions) {
-            Ok(packet) => {
-                c.begins += transitions.iter().filter(|v| v.2).count() as u64;
-                c.ends += transitions.iter().filter(|v| !v.2).count() as u64;
-                c.packets += 1;
-                c.active = updated;
-                Some(packet)
+        c.begins += transitions.iter().filter(|v| v.2).count() as u64;
+        c.ends += transitions.iter().filter(|v| !v.2).count() as u64;
+        c.reports.push(&transitions);
+        c.active = updated;
+        Self::character_report(c, now)
+    }
+    /// The character's touch report packets due at `now`.
+    fn character_report(c: &mut CharacterContacts, now: f64) -> Vec<Vec<u8>> {
+        match c.reports.flush(now) {
+            Ok(packets) => {
+                c.packets += packets.len() as u64;
+                packets
             }
             Err(_) => {
-                skip(c, "contact_reference_invalid");
-                None
+                *c.skipped.entry("contact_reference_invalid").or_default() += 1;
+                Vec::new()
+            }
+        }
+    }
+    /// The owned parts' touch report packets due at `now`.
+    fn owned_report(&mut self, now: f64) -> Vec<Vec<u8>> {
+        match self.reports.flush(now) {
+            Ok(packets) => packets,
+            Err(_) => {
+                self.skip("contact_reference_invalid");
+                Vec::new()
             }
         }
     }
@@ -414,6 +433,7 @@ impl Simulation {
             }
         }
         if self.bodies.is_empty() {
+            output.contacts = self.owned_report(now);
             return output;
         }
         self.refresh_scene(view, parents);
@@ -425,6 +445,8 @@ impl Simulation {
                 && scene::field(view, b, "Anchored") == Some(json!(true))
                 && scene::field(view, b, "CanTouch") == Some(json!(true))
         });
+        let kept = guid_pairs(&self.active);
+        self.reports.forget(|pair| kept.contains(pair));
         let mut bodies = std::mem::take(&mut self.bodies);
         let mut transitioned = self.active.clone();
         let mut transitions = Vec::new();
@@ -569,19 +591,13 @@ impl Simulation {
         }
         if transitions.len() > 64 {
             self.skip("contact_transition_budget");
-        } else if !transitions.is_empty() {
-            match contact_step_batch(&transitions) {
-                Ok(packet) => {
-                    self.begins += transitions.iter().filter(|v| v.2).count() as u64;
-                    self.ends += transitions.iter().filter(|v| !v.2).count() as u64;
-                    output.contacts.push(packet);
-                    self.active = transitioned;
-                }
-                Err(_) => self.skip("contact_reference_invalid"),
-            }
         } else {
+            self.begins += transitions.iter().filter(|v| v.2).count() as u64;
+            self.ends += transitions.iter().filter(|v| !v.2).count() as u64;
+            self.reports.push(&transitions);
             self.active = transitioned;
         }
+        output.contacts = self.owned_report(now);
         output
     }
     /// The Seats and VehicleSeats the own character touches (as of the last
@@ -617,6 +633,11 @@ impl Simulation {
             "native_solver_parity":false,"server_acceptance_confirmed":false})
     }
 }
+/// The wire pairs of tracked contacts.
+fn guid_pairs(active: &BTreeMap<(String, String), (u64, u64)>) -> std::collections::BTreeSet<((u32, u32), (u32, u32))> {
+    active.keys().filter_map(|(a, b)| Some((parse_guid(a)?, parse_guid(b)?))).collect()
+}
+
 fn parse_guid(id: &str) -> Option<(u32, u32)> {
     let (a, b) = id.split_once(':')?;
     let (a, b) = (a.parse::<u32>().ok()?, b.parse::<u32>().ok()?);
@@ -697,20 +718,20 @@ mod scene_cache_tests {
         };
         let mut sim = Simulation::default();
         let view = store.view();
-        assert_eq!(sim.character_contacts(&view, &parents, "1:1", &[limb(5., 2.)], 1.), None);
-        let began = sim.character_contacts(&view, &parents, "1:1", &[limb(0.5, 2.)], 2.).unwrap();
+        assert_eq!(sim.character_contacts(&view, &parents, "1:1", &[limb(5., 2.)], 1.), Vec::<Vec<u8>>::new());
+        let began = sim.character_contacts(&view, &parents, "1:1", &[limb(0.5, 2.)], 2.).remove(0);
         assert_eq!(began, rove_client_core::replication_out::contact_batch(&[((2,5),(1,8),true)]).unwrap());
         // Staying inside sends nothing; inside the box corner but off the disc ends it.
-        assert_eq!(sim.character_contacts(&view, &parents, "1:1", &[limb(0.2, 2.)], 3.), None);
-        let ended = sim.character_contacts(&view, &parents, "1:1", &[limb(1.3, 3.3)], 4.).unwrap();
+        assert_eq!(sim.character_contacts(&view, &parents, "1:1", &[limb(0.2, 2.)], 3.), Vec::<Vec<u8>>::new());
+        let ended = sim.character_contacts(&view, &parents, "1:1", &[limb(1.3, 3.3)], 4.).remove(0);
         assert_eq!(ended, rove_client_core::replication_out::contact_batch(&[((2,5),(1,8),false)]).unwrap());
-        assert!(sim.character_contacts(&view, &parents, "1:1", &[limb(0., 2.)], 5.).is_some());
+        assert!(sim.character_contacts(&view, &parents, "1:1", &[limb(0., 2.)], 5.).len() == 1);
         drop(view);
         // The coin is collected (destroyed): no TouchEnded is invented.
         let rows = vec![json!({"kind":"remove","sequence":10,"id":"1:8"})];
         store.apply_delta(&json!({"version":1,"delta":true,"sequence":10,"actions":rows})).unwrap();
         sim.observe_scene_actions(&rows);
-        assert_eq!(sim.character_contacts(&store.view(), &parents, "1:1", &[limb(5., 2.)], 6.), None);
+        assert_eq!(sim.character_contacts(&store.view(), &parents, "1:1", &[limb(5., 2.)], 6.), Vec::<Vec<u8>>::new());
         assert_eq!(sim.report(false)["character_contacts"]["begins"], 2);
         assert_eq!(sim.report(false)["character_contacts"]["ends"], 1);
         assert_eq!(sim.report(false)["character_contacts"]["active"], 0);
@@ -739,12 +760,12 @@ mod scene_cache_tests {
         };
         let mut sim = Simulation::default();
         let view = store.view();
-        let began = sim.character_contacts(&view, &parents, "1:1", &[root(0.)], 1.).unwrap();
+        let began = sim.character_contacts(&view, &parents, "1:1", &[root(0.)], 1.).remove(0);
         assert_eq!(began, rove_client_core::replication_out::contact_batch(&[((2,5),(1,8),true)]).unwrap());
         // Staying on it keeps the touch (the seat is unanchored, still a listener).
-        assert_eq!(sim.character_contacts(&view, &parents, "1:1", &[root(0.)], 2.), None);
+        assert_eq!(sim.character_contacts(&view, &parents, "1:1", &[root(0.)], 2.), Vec::<Vec<u8>>::new());
         // The disabled seat seats no one, so its touch isn't reported.
-        assert_eq!(sim.character_contacts(&view, &parents, "1:1", &[root(10.)], 3.).unwrap(),
+        assert_eq!(sim.character_contacts(&view, &parents, "1:1", &[root(10.)], 3.).remove(0),
             rove_client_core::replication_out::contact_batch(&[((2,5),(1,8),false)]).unwrap());
         // Standing on the seat's top face, a hair above it (a CanCollide seat
         // holds the body on top), still touches it: the seat's top is y 1.5.
@@ -752,11 +773,11 @@ mod scene_cache_tests {
             id: "2:5".into(), generation: 4,
             pose: PosedPrimitive {position:[0.,y,0.],rotation:[1.,0.,0.,0.,1.,0.,0.,0.,1.],size:[2.,2.,1.],shape:1},
         };
-        assert_eq!(sim.character_contacts(&view, &parents, "1:1", &[standing(2.55)], 4.).unwrap(),
+        assert_eq!(sim.character_contacts(&view, &parents, "1:1", &[standing(2.55)], 4.).remove(0),
             rove_client_core::replication_out::contact_batch(&[((2,5),(1,8),true)]).unwrap());
         assert_eq!(sim.seat_contacts(&view), vec!["1:8".to_owned()]);
         // Half a stud above it is off the seat.
-        assert_eq!(sim.character_contacts(&view, &parents, "1:1", &[standing(3.0)], 5.).unwrap(),
+        assert_eq!(sim.character_contacts(&view, &parents, "1:1", &[standing(3.0)], 5.).remove(0),
             rove_client_core::replication_out::contact_batch(&[((2,5),(1,8),false)]).unwrap());
         assert!(sim.seat_contacts(&view).is_empty());
     }

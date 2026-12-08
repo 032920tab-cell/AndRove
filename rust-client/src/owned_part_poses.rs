@@ -361,7 +361,7 @@ impl OwnedPartPoses {
         }
         result
     }
-    /// Contact packet for the own character's touches this tick, if any.
+    /// Touch report packets for the own character due this tick (about ten a second).
     pub fn character_contacts(
         &mut self,
         view: &WorldView,
@@ -369,7 +369,7 @@ impl OwnedPartPoses {
         root_workspace: &str,
         parts: &[crate::character_contacts::CharacterPart],
         now: f64,
-    ) -> Option<Vec<u8>> {
+    ) -> Vec<Vec<u8>> {
         self.simulation
             .character_contacts(view, parents, root_workspace, parts, now)
     }

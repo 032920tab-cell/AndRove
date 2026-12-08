@@ -141,6 +141,8 @@ fn owned_part_contacts_require_a_physical_step_and_preserve_the_received_world()
     away["cframe"]["$cframe"]["position"] = json!([8., 4., 0.]);
     sender.observe(&[away]);
     let next = sender.advance(&store.view(), &parents(), 9, true, 1.06);
+    assert!(next.contacts.is_empty(), "the end waits for the next touch report");
+    let next = sender.advance(&store.view(), &parents(), 9, true, 1.13);
     assert_eq!(
         next.contacts,
         [rove_client_core::replication_out::contact_batch(&[((1, 7), (1, 8), false)]).unwrap()]
@@ -492,7 +494,8 @@ fn idle_ticks_skip_topology_scan_share_world_arcs_and_reclaim_burst_capacity() {
 /// sUNC's stage 2 moves a 4x1.2x2 owned Hand into fff (a 4x1x2 anchored part with a
 /// TouchInterest) and out again every frame. A real client's physics leaves the Hand
 /// 0.0576 stud inside fff after each in-frame (y -220.9576), so the pose it sends
-/// still overlaps fff, and the touch begins there and ends on the next out-frame.
+/// still overlaps fff, and the touch begins there and ends on the next out-frame; the
+/// touch reports carry those flips about ten times a second.
 #[test]
 fn a_part_written_deep_into_a_listener_keeps_a_real_clients_overlap_and_touches_it() {
     let mut store = world();
@@ -512,22 +515,29 @@ fn a_part_written_deep_into_a_listener_keeps_a_real_clients_overlap_and_touches_
     };
     let inside = [0., -221.5235137939453, 451.1351013183594];
     let outside = [0., -255.52151489257812, 450.];
-    let begin = rove_client_core::replication_out::contact_batch(&[((1, 7), (1, 8), true)]).unwrap();
-    let end = rove_client_core::replication_out::contact_batch(&[((1, 7), (1, 8), false)]).unwrap();
     let mut t = 1.0;
-    for i in 0..8 {
+    let mut reports = Vec::new();
+    for i in 0..20 {
         sender.observe(&[pose(if i % 2 == 0 { inside } else { outside })]);
         let step = sender.advance(&store.view(), &parents(), 9, true, t);
         t += 1. / 60.;
-        if i == 0 {
-            continue; // a teleport alone cannot touch
-        }
-        if i % 2 == 0 {
+        if i > 0 && i % 2 == 0 {
             let y = step.parts[0].position[1];
             assert!((y - -220.9576).abs() < 1e-3, "{y}");
-            assert_eq!(step.contacts, [begin.clone()]);
-        } else {
-            assert_eq!(step.contacts, if i == 1 { vec![] } else { vec![end.clone()] });
         }
+        for packet in step.contacts {
+            // 134, (1,7), (1,8), state, null: one record per report.
+            assert_eq!(packet.len(), 13, "{packet:?}");
+            reports.push((i, packet[11]));
+        }
+    }
+    // A teleport alone cannot touch; the first touch (frame 2) is reported at
+    // once, then every 5-7 frames a report summarises the in/out flips since
+    // the last one, like a real client's touch reports.
+    assert_eq!(reports[0], (2, 0), "{reports:?}");
+    assert!(reports.len() >= 3, "{reports:?}");
+    for pair in reports.windows(2) {
+        assert!((5..=7).contains(&(pair[1].0 - pair[0].0)), "{reports:?}");
+        assert!(matches!(pair[1].1, 1 | 2 | 4 | 5), "{reports:?}");
     }
 }

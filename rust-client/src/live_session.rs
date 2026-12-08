@@ -2119,7 +2119,7 @@ impl ReceivedWorld {
                 Some((workspace, parts))
             });
         let (workspace, parts) = posed.unwrap_or_else(|| (Arc::from(""), Vec::new()));
-        if let Some(packet) =
+        for packet in
             self.owned_parts
                 .character_contacts(view, &self.rpc_class_parents, &workspace, &parts,
                     self.prediction_started.elapsed().as_secs_f64())

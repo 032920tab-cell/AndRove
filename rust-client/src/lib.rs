@@ -66,6 +66,7 @@ mod owned_part_poses;
 mod owned_part_dynamics;
 mod owned_part_scene;
 mod character_contacts;
+mod contact_reports;
 mod isr_sender;
 mod input_sender;
 mod isr_clock;
