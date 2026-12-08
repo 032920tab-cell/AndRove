@@ -221,6 +221,19 @@ struct ChildIndex {
     /// may have gained a parent; child queries re-check them individually, and
     /// `reconcile_child_index` drops the ones whose parent did not change.
     dirty: Vec<(Box<str>, Option<Box<str>>)>,
+    /// `hashes.hash_one` of each `dirty` id, in the same order: membership checks
+    /// compare these before the ids (every property write asks, and up to 256 ids of
+    /// similar length made each ask a run of memcmps).
+    dirty_hashes: Vec<u64>,
+}
+
+impl ChildIndex {
+    fn is_dirty(&self, hash: u64, id: &str) -> bool {
+        self.dirty_hashes
+            .iter()
+            .zip(&self.dirty)
+            .any(|(&dirty_hash, (dirty, _))| dirty_hash == hash && dirty.as_ref() == id)
+    }
 }
 
 /// Mutated IDs a `ChildIndex` tolerates before it is rebuilt.
@@ -570,19 +583,19 @@ impl NodeMap {
         if self.child_index.get_mut().is_none() {
             return;
         }
-        let before = self.index_parent(id);
-        let Some(index) = self.child_index.get_mut() else {
-            return;
-        };
-        if index.dirty.iter().any(|(dirty, _)| dirty.as_ref() == id) {
+        let hash = self.hashes.hash_one(id);
+        if self.child_index.get_mut().as_ref().is_none_or(|index| index.is_dirty(hash, id)) {
             return;
         }
-        if index.dirty.len() >= CHILD_INDEX_MAX_DIRTY && !self.reconcile_child_index() {
+        let before = self.index_parent(id);
+        let full = self.child_index.get_mut().as_ref().is_some_and(|index| index.dirty.len() >= CHILD_INDEX_MAX_DIRTY);
+        if full && !self.reconcile_child_index() {
             self.invalidate_child_index();
             return;
         }
         if let Some(index) = self.child_index.get_mut() {
             index.dirty.push((id.into(), before));
+            index.dirty_hashes.push(hash);
         }
     }
     /// The parent `id` is indexed under: none for a destroyed or unknown record.
@@ -605,6 +618,7 @@ impl NodeMap {
         if index.dirty.is_empty() {
             return true;
         }
+        index.dirty_hashes = Vec::new();
         for (id, before) in std::mem::take(&mut index.dirty) {
             let now = self.index_parent(&id);
             if now.as_deref() == before.as_deref() {
@@ -658,6 +672,7 @@ impl NodeMap {
             return false;
         }
         index.dirty = Vec::new();
+        index.dirty_hashes = Vec::new();
         true
     }
     pub fn with_capacity(capacity: usize) -> Self {
@@ -1495,7 +1510,7 @@ impl NodeMap {
         let index = self.child_index.borrow();
         let index_ref = index.as_ref()?;
         let positions = index_ref.parents.get(parent).map_or(&[][..], |positions| &positions[..]);
-        let is_dirty = |id: &str| index_ref.dirty.iter().any(|(dirty, _)| dirty.as_ref() == id);
+        let is_dirty = |id: &str| index_ref.is_dirty(self.hashes.hash_one(id), id);
         let mut best: Option<(usize, &str)> = None;
         for &position in positions {
             let id = order.get(position as usize)?.as_ref();
@@ -1902,6 +1917,7 @@ impl NodeMap {
             order_len: order.len(),
             parents: compact_parents,
             dirty: Vec::new(),
+            dirty_hashes: Vec::new(),
         });
         true
     }
@@ -1923,7 +1939,7 @@ impl NodeMap {
         let index = self.child_index.borrow();
         let index_ref = index.as_ref()?;
         let positions = index_ref.parents.get(parent).map_or(&[][..], |positions| &positions[..]);
-        let is_dirty = |id: &str| index_ref.dirty.iter().any(|(dirty, _)| dirty.as_ref() == id);
+        let is_dirty = |id: &str| index_ref.is_dirty(self.hashes.hash_one(id), id);
         let mut result: Vec<(usize, String)> = Vec::with_capacity(positions.len());
         for &position in positions {
             let id = order.get(position as usize)?.as_ref();
@@ -2333,7 +2349,23 @@ mod tests {
         // Reparent: the index survives and journals the record as dirty.
         nodes.get_mut("a2").unwrap().parent = Some("b".into());
         assert!(nodes.child_index.borrow().as_ref().unwrap().dirty.iter().any(|(id, _)| id.as_ref() == "a2"));
+        // Marking it again journals nothing new; the hash list follows the id list.
+        nodes.get_mut("a2").unwrap().parent = Some("b".into());
+        {
+            let index = nodes.child_index.borrow();
+            let index = index.as_ref().unwrap();
+            assert_eq!(index.dirty.iter().filter(|(id, _)| id.as_ref() == "a2").count(), 1);
+            assert_eq!(index.dirty.len(), index.dirty_hashes.len());
+            for ((id, _), &hash) in index.dirty.iter().zip(&index.dirty_hashes) {
+                assert_eq!(hash, nodes.hashes.hash_one(id.as_ref()));
+            }
+        }
         check(&nodes, &order);
+        {
+            let index = nodes.child_index.borrow();
+            let index = index.as_ref().unwrap();
+            assert_eq!(index.dirty.len(), index.dirty_hashes.len());
+        }
         // Destroy.
         nodes.get_mut("b1").unwrap().destroyed = true;
         check(&nodes, &order);
