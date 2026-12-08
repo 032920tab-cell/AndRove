@@ -266,7 +266,9 @@ struct ActorTopologyCache {
     actor_runnable_revision: u64,
     joint_topology_revision: u64,
     node_count: usize,
-    actor_ids_in_order: Vec<String>,
+    /// Live Actors in the DataModel, in world order: the only ones whose scripts run
+    /// and the only ones a frame looks at, besides Actors that have a VM or a message.
+    in_data_model: Vec<String>,
 }
 
 struct RunnableSourceCache {
@@ -310,9 +312,7 @@ pub fn has_planned_vm(root_lua: &Lua, root_world: &WorldRef) -> bool {
     if runtime.actors.keys().any(|id| world.nodes.is_live(id)) {
         return true;
     }
-    let has_live_actor = cached_actor_ids_in_order(&mut runtime, root_world, &world)
-        .iter()
-        .any(|id| world.nodes.is_live(id));
+    let has_live_actor = !cached_actor_ids_in_order(&mut runtime, root_world, &world).1.is_empty();
     if !has_live_actor {
         return false;
     }
@@ -328,7 +328,7 @@ pub fn has_planned_vm(root_lua: &Lua, root_world: &WorldRef) -> bool {
         .actor_topology_cache
         .as_ref()
         .is_some_and(|topo| {
-            topo.actor_ids_in_order
+            topo.in_data_model
                 .iter()
                 .any(|id| world.nodes.is_live(id) && runnable.actor_ids.contains(id))
         })
@@ -1085,11 +1085,14 @@ fn actor_has_runnable_source_in(world: &world::World, actor_id: &str) -> bool {
     runnable_actor_ids_in(world).contains(actor_id)
 }
 
+/// Every Actor instance (live or not) in world order, and the live ones in the
+/// DataModel. Games can keep thousands of Actors outside the DataModel; the
+/// full list is only read when one of those has a VM or a queued message.
 fn cached_actor_ids_in_order<'a>(
     runtime: &'a mut ActorRuntime,
     root_world: &WorldRef,
     world: &world::World,
-) -> &'a [String] {
+) -> (&'a [String], &'a [String]) {
     let node_count = world.nodes.len();
     let cache_matches = runtime.actor_topology_cache.as_ref().is_some_and(|cache| {
         cache.sequence == world.sequence
@@ -1106,9 +1109,12 @@ fn cached_actor_ids_in_order<'a>(
         {
             runtime.topology_scan_count = runtime.topology_scan_count.saturating_add(1);
         }
-        let actor_ids_in_order = if world.nodes.first_live_id_of_class("Actor").is_none()
+        let in_data_model = if world.nodes.first_live_id_of_class("Actor").is_none()
             && world.nodes.class_ids("Actor").is_empty()
         {
+            if let Some(scan) = runtime.actor_order_scan.as_mut() {
+                scan.3.clear();
+            }
             Vec::new()
         } else {
             let scan = runtime.actor_order_scan.get_or_insert_with(|| (world.uid, world.order_epoch, 0, Vec::new()));
@@ -1124,7 +1130,11 @@ fn cached_actor_ids_in_order<'a>(
             // Same as filtering the whole order by class (entries no longer in the map
             // have no class).
             scan.3.retain(|id| world.nodes.class_name(id) == Some("Actor"));
-            scan.3.clone()
+            scan.3
+                .iter()
+                .filter(|id| world.nodes.is_live(id) && world::in_data_model(world, id))
+                .cloned()
+                .collect()
         };
         runtime.actor_topology_cache = Some(ActorTopologyCache {
             world: Rc::downgrade(root_world),
@@ -1132,14 +1142,11 @@ fn cached_actor_ids_in_order<'a>(
             actor_runnable_revision: world.actor_runnable_revision,
             joint_topology_revision: world.joint_topology_revision,
             node_count,
-            actor_ids_in_order,
+            in_data_model,
         });
     }
-    &runtime
-        .actor_topology_cache
-        .as_ref()
-        .unwrap()
-        .actor_ids_in_order
+    let all = runtime.actor_order_scan.as_ref().map_or(&[][..], |scan| &scan.3[..]);
+    (all, &runtime.actor_topology_cache.as_ref().unwrap().in_data_model)
 }
 
 fn cached_runnable_actor_ids<'a>(
@@ -1147,9 +1154,12 @@ fn cached_runnable_actor_ids<'a>(
     root_world: &WorldRef,
     world: &world::World,
 ) -> &'a HashSet<String> {
-    // Scripts and Actors only: other instances come and go constantly in a live game, and
-    // the revision covers placing them (see `received_action_changes_runnable`).
-    let node_count = world.nodes.class_count(&["LocalScript", "Script", "Actor"]);
+    // Scripts only: other instances come and go constantly in a live game, and the
+    // revision covers placing them (see `received_action_changes_runnable`). A new
+    // Actor holds no script until one is created in it or it is placed with its
+    // scripts (both move the count or the revision); games that keep making
+    // unparented Actors made every frame rescan.
+    let node_count = world.nodes.class_count(&["LocalScript", "Script"]);
     let cache_matches = runtime.runnable_source_cache.as_ref().is_some_and(|cache| {
         cache.revision == world.actor_runnable_revision
             && cache.node_count == node_count
@@ -1276,7 +1286,10 @@ fn scripts_in_live_actors(world: &world::World) -> Option<Vec<String>> {
     let mut seen = HashSet::new();
     let mut scripts = Vec::new();
     for actor in world.nodes.class_ids("Actor") {
-        if !world.nodes.is_live(&actor) {
+        // Scripts in an Actor outside the DataModel do not run (and such an Actor gets
+        // no VM from discovery): games that keep thousands of unparented Actors made
+        // every rescan walk all of them.
+        if !world.nodes.is_live(&actor) || !world::in_data_model(world, &actor) {
             continue;
         }
         for id in world::indexed_subtree(world, &actor, 400_000)? {
@@ -2178,9 +2191,7 @@ pub(super) fn step_with_received(
     {
         let world = root_world.borrow();
         let mut guard = runtime.borrow_mut();
-        let has_any_live_actor = cached_actor_ids_in_order(&mut guard, root_world, &world)
-            .iter()
-            .any(|id| world.nodes.is_live(id));
+        let has_any_live_actor = !cached_actor_ids_in_order(&mut guard, root_world, &world).1.is_empty();
         if !has_any_live_actor
             && guard.actors.is_empty()
             && guard.queue.borrow().messages.is_empty()
@@ -2203,14 +2214,24 @@ pub(super) fn step_with_received(
         // and drop them (thousands over a session in the sUNC place) made every frame
         // build, send and scan a row for each, and frames slowed as they piled up.
         let messaged: HashSet<String> = guard.queue.borrow().messages.iter().map(|m| m.target.clone()).collect();
-        let mut live_ids: Vec<String> = cached_actor_ids_in_order(&mut guard, root_world, &world)
+        let vm_ids: Vec<String> = guard.actors.keys().cloned().collect();
+        let (all, in_data_model) = cached_actor_ids_in_order(&mut guard, root_world, &world);
+        let outside = vm_ids
             .iter()
-            .filter(|id| world.nodes.is_live(id))
-            .cloned()
-            .collect();
-        live_ids.retain(|id| {
-            guard.actors.contains_key(id) || messaged.contains(id) || world::in_data_model(&world, id)
-        });
+            .chain(messaged.iter())
+            .any(|id| !in_data_model.contains(id));
+        let live_ids: Vec<String> = if outside {
+            // An Actor outside the DataModel has a VM or a message: walk them all in order.
+            all.iter()
+                .filter(|id| {
+                    world.nodes.is_live(id)
+                        && (vm_ids.contains(id) || messaged.contains(*id) || world::in_data_model(&world, id))
+                })
+                .cloned()
+                .collect()
+        } else {
+            in_data_model.iter().filter(|id| world.nodes.is_live(id)).cloned().collect()
+        };
         let has_uninstantiated = live_ids.iter().any(|id| !guard.actors.contains_key(id));
         let to_ensure = if has_uninstantiated {
             let _ = cached_runnable_actor_ids(&mut guard, root_world, &world);
@@ -2589,6 +2610,65 @@ mod fast_path_tests {
         assert_eq!(step(&root, &world, &pool, Duration::from_millis(10)).unwrap().as_array().unwrap().len(), 1002);
         root.load("_G.kept.folder.Parent = nil; _G.kept[1].Parent = nil").exec().unwrap();
         assert_eq!(step(&root, &world, &pool, Duration::from_millis(10)).unwrap().as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_discover_with_many_unparented_actors() {
+        let snapshot = json!({
+            "version": 1, "sequence": 1, "services": {"Workspace": "workspace"},
+            "nodes": [
+                {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{}},
+                {"id":"workspace","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}},
+                {"id":"worker","class_name":"Actor","name":"Worker","parent":"workspace","properties":{}}
+            ]
+        });
+        let world = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
+        let root = Lua::new();
+        scheduler::install(&root, &Rc::new(RefCell::new(scheduler::Scheduler::new()))).unwrap();
+        super::super::install_bindings(&root, &world).unwrap();
+        let pool = SharedTableRegistry::default();
+        shared_tables::install(&root, &world, pool.clone()).unwrap();
+        install(&root, &world, pool.clone()).unwrap();
+        root.load("_G.kept = {} for i = 1, 3700 do table.insert(_G.kept, Instance.new('Actor')) end").exec().unwrap();
+        let f = root.load("table.insert(_G.kept, Instance.new('Actor')); local p = Instance.new('Part'); p.Parent = workspace").into_function().unwrap();
+        let t = Instant::now();
+        for _ in 0..200 {
+            f.call::<()>(()).unwrap();
+            step(&root, &world, &pool, Duration::from_millis(10)).unwrap();
+        }
+        let per = t.elapsed() / 200;
+        let rt = runtime_ref(&root).unwrap();
+        eprintln!("BENCH per frame {per:?} stages {:?}", serde_json::to_string(&json!(rt.borrow().stage_timings)).unwrap());
+    }
+
+    #[test]
+    fn a_script_in_an_actor_outside_the_data_model_gets_no_vm() {
+        let snapshot = json!({
+            "version": 1,
+            "sequence": 1,
+            "services": {"Workspace": "workspace"},
+            "nodes": [
+                {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{}},
+                {"id":"workspace","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}},
+                {"id":"loose","class_name":"Actor","name":"Loose","parent":null,"properties":{}},
+                {"id":"loose_ls","class_name":"LocalScript","name":"S","parent":"loose","properties":{"Source":"_G.ran = true"}}
+            ]
+        });
+        let world = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
+        let root = Lua::new();
+        scheduler::install(&root, &Rc::new(RefCell::new(scheduler::Scheduler::new()))).unwrap();
+        super::super::install_bindings(&root, &world).unwrap();
+        let pool = SharedTableRegistry::default();
+        shared_tables::install(&root, &world, pool.clone()).unwrap();
+        install(&root, &world, pool.clone()).unwrap();
+        for _ in 0..4 {
+            let res = step(&root, &world, &pool, Duration::from_millis(10)).unwrap();
+            assert_eq!(res.as_array().unwrap().len(), 0);
+        }
+        assert!(runtime_ref(&root).unwrap().borrow().actors.is_empty());
+        assert!(world::in_data_model(&world.borrow(), "workspace"));
+        assert!(!world::in_data_model(&world.borrow(), "loose_ls"));
     }
 
     #[test]
