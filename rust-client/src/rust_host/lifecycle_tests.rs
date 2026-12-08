@@ -861,6 +861,12 @@ fn catalog_bytecode_is_compressed_at_rest_and_round_trips_exactly() {
     let stored = CatalogEntry::from_json(entry.clone()).unwrap();
     assert_eq!(stored.stored_bytecode_len(), noise.len());
     assert_eq!(stored.to_json(), entry);
+    // Kept in the session's private backing file (paging is on with the
+    // runtime), and read back exactly, more than once.
+    if std::env::var_os("ROVE_PROPERTY_CACHE_MIB").is_none() {
+        assert!(stored.bytecode_is_paged());
+    }
+    assert_eq!(stored.to_json(), entry);
 
     // Empty bytecode is no code.
     assert!(!CatalogEntry::from_json(json!({"bytecode_hex":""})).unwrap().has_code());

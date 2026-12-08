@@ -11,6 +11,7 @@ use mlua::{
     AnyUserData, FromLua, IntoLua, Lua, MetaMethod, MultiValue, ObjectLike, Thread, UserData,
     UserDataFields, UserDataMethods, Value,
 };
+use rove_client_core::property_storage::ColdBytes;
 use rove_client_core::world::ReadOnlyField;
 use super::arg_cast::{RBool, RObject, RString};
 use serde_json::{json, Map as JsonMap, Value as Json};
@@ -166,11 +167,15 @@ pub(crate) struct CatalogEntry {
     bytecode: Option<StoredBytecode>,
 }
 
-/// Script bytecode at rest.
+/// Script bytecode at rest. The bytes (or the zstd frame) live in the
+/// session's private backing file when property paging is on, like cold
+/// property bytes: a script's bytecode is read once when it loads (and by
+/// getscriptbytecode/decompile), so keeping thousands of them in memory for
+/// the whole session bought nothing (~6 MB in Brookhaven).
 enum StoredBytecode {
-    Raw(Box<[u8]>),
+    Raw(ColdBytes),
     /// A zstd frame and the exact decompressed length.
-    Zstd(Box<[u8]>, u32),
+    Zstd(ColdBytes, u32),
 }
 
 /// Bytecode smaller than this is kept as is: a zstd frame has fixed overhead.
@@ -185,11 +190,11 @@ impl StoredBytecode {
             if let Ok(frame) = zstd::bulk::compress(&bytes, COMPRESS_LEVEL) {
                 // Keep the compressed form only when it saves at least a quarter.
                 if frame.len() <= bytes.len() / 4 * 3 {
-                    return Self::Zstd(frame.into_boxed_slice(), bytes.len() as u32);
+                    return Self::Zstd(ColdBytes::new(frame), bytes.len() as u32);
                 }
             }
         }
-        Self::Raw(bytes.into_boxed_slice())
+        Self::Raw(ColdBytes::new(bytes))
     }
     fn is_empty(&self) -> bool {
         match self {
@@ -199,14 +204,14 @@ impl StoredBytecode {
     }
     fn bytes(&self) -> std::borrow::Cow<'_, [u8]> {
         match self {
-            Self::Raw(bytes) => std::borrow::Cow::Borrowed(bytes),
+            Self::Raw(bytes) => bytes.read(),
             Self::Zstd(frame, len) => std::borrow::Cow::Owned(
                 // A frame this process wrote cannot fail to round-trip.
-                zstd::bulk::decompress(frame, *len as usize).expect("stored bytecode decompresses"),
+                zstd::bulk::decompress(&frame.read(), *len as usize).expect("stored bytecode decompresses"),
             ),
         }
     }
-    /// Heap bytes held.
+    /// Bytes held at rest (in memory or in the backing file).
     #[cfg(test)]
     fn stored_len(&self) -> usize {
         match self {
@@ -261,6 +266,13 @@ impl CatalogEntry {
     #[cfg(test)]
     pub(crate) fn stored_bytecode_len(&self) -> usize {
         self.bytecode.as_ref().map_or(0, StoredBytecode::stored_len)
+    }
+    /// The bytecode is in the backing file, not in memory.
+    #[cfg(test)]
+    pub(crate) fn bytecode_is_paged(&self) -> bool {
+        self.bytecode.as_ref().is_some_and(|b| match b {
+            StoredBytecode::Raw(bytes) | StoredBytecode::Zstd(bytes, _) => bytes.is_paged(),
+        })
     }
 }
 
