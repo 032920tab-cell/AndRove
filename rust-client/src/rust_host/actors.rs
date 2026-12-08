@@ -262,9 +262,10 @@ pub struct ActorRuntime {
 
 struct ActorTopologyCache {
     world: Weak<RefCell<world::World>>,
-    sequence: u64,
+    world_uid: u64,
+    order_epoch: u64,
     actor_runnable_revision: u64,
-    joint_topology_revision: u64,
+    /// Actor entries (`class_count`).
     node_count: usize,
     /// Live Actors in the DataModel, in world order: the only ones whose scripts run
     /// and the only ones a frame looks at, besides Actors that have a VM or a message.
@@ -1088,17 +1089,24 @@ fn actor_has_runnable_source_in(world: &world::World, actor_id: &str) -> bool {
 /// Every Actor instance (live or not) in world order, and the live ones in the
 /// DataModel. Games can keep thousands of Actors outside the DataModel; the
 /// full list is only read when one of those has a VM or a queued message.
+const ACTOR_CLASS: &[&str] = &["Actor"];
+
 fn cached_actor_ids_in_order<'a>(
     runtime: &'a mut ActorRuntime,
     root_world: &WorldRef,
     world: &world::World,
 ) -> (&'a [String], &'a [String]) {
-    let node_count = world.nodes.len();
+    // Which Actors exist and which are in the DataModel change only when an Actor is
+    // created (the count) or removed, or an Actor or an instance holding one is
+    // placed (all move the runnable revision). Received poses, new parts and joint
+    // changes do not; keying on them rebuilt the list nearly every frame in games
+    // that keep creating instances, walking every Actor (thousands in the sUNC place).
+    let node_count = world.nodes.class_count(ACTOR_CLASS);
     let cache_matches = runtime.actor_topology_cache.as_ref().is_some_and(|cache| {
-        cache.sequence == world.sequence
-            && cache.actor_runnable_revision == world.actor_runnable_revision
-            && cache.joint_topology_revision == world.joint_topology_revision
+        cache.actor_runnable_revision == world.actor_runnable_revision
             && cache.node_count == node_count
+            && cache.world_uid == world.uid
+            && cache.order_epoch == world.order_epoch
             && cache
                 .world
                 .upgrade()
@@ -1138,9 +1146,9 @@ fn cached_actor_ids_in_order<'a>(
         };
         runtime.actor_topology_cache = Some(ActorTopologyCache {
             world: Rc::downgrade(root_world),
-            sequence: world.sequence,
+            world_uid: world.uid,
+            order_epoch: world.order_epoch,
             actor_runnable_revision: world.actor_runnable_revision,
-            joint_topology_revision: world.joint_topology_revision,
             node_count,
             in_data_model,
         });
@@ -2610,6 +2618,91 @@ mod fast_path_tests {
         assert_eq!(step(&root, &world, &pool, Duration::from_millis(10)).unwrap().as_array().unwrap().len(), 1002);
         root.load("_G.kept.folder.Parent = nil; _G.kept[1].Parent = nil").exec().unwrap();
         assert_eq!(step(&root, &world, &pool, Duration::from_millis(10)).unwrap().as_array().unwrap().len(), 1);
+    }
+
+    fn lua_world_with_worker() -> (Lua, WorldRef, SharedTableRegistry) {
+        let snapshot = json!({
+            "version": 1, "sequence": 1, "services": {"Workspace": "workspace"},
+            "nodes": [
+                {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{}},
+                {"id":"workspace","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}},
+                {"id":"worker","class_name":"Actor","name":"Worker","parent":"workspace","properties":{}}
+            ]
+        });
+        let world = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
+        let root = Lua::new();
+        scheduler::install(&root, &Rc::new(RefCell::new(scheduler::Scheduler::new()))).unwrap();
+        super::super::install_bindings(&root, &world).unwrap();
+        let pool = SharedTableRegistry::default();
+        shared_tables::install(&root, &world, pool.clone()).unwrap();
+        install(&root, &world, pool.clone()).unwrap();
+        (root, world, pool)
+    }
+
+    #[test]
+    fn placing_and_destroying_instances_without_scripts_keeps_the_runnable_revision() {
+        let (root, world, _pool) = lua_world_with_worker();
+        let revision = || world.borrow().actor_runnable_revision;
+        let before = revision();
+        // Parts with attachments and trails made, placed, moved and destroyed every
+        // frame (the sUNC place does this constantly).
+        root.load(
+            "for i = 1, 5 do
+                local p = Instance.new('Part')
+                local a = Instance.new('Attachment') a.Parent = p
+                local t = Instance.new('Trail') t.Parent = p
+                local m = Instance.new('ModuleScript') m.Parent = workspace
+                p.Parent = workspace
+                p:Destroy()
+                m:Destroy()
+            end",
+        )
+        .exec()
+        .unwrap();
+        assert_eq!(revision(), before, "leaves and script-free subtrees do not change which scripts run");
+
+        // A script placed, a container holding one placed, an Actor placed and a
+        // subtree with a script destroyed each do.
+        let mut last = revision();
+        for code in [
+            "_G.ls = Instance.new('LocalScript') _G.ls.Parent = workspace",
+            "_G.f = Instance.new('Folder') _G.ls.Parent = _G.f",
+            "_G.f.Parent = workspace.Worker",
+            "local a = Instance.new('Actor') a.Parent = workspace",
+            "_G.f:Destroy()",
+        ] {
+            root.load(code).exec().unwrap();
+            assert_ne!(revision(), last, "{code}");
+            last = revision();
+        }
+    }
+
+    #[test]
+    fn actor_list_is_kept_across_frames_that_only_create_instances() {
+        let (root, world, pool) = lua_world_with_worker();
+        let scans = || runtime_ref(&root).unwrap().borrow().topology_scan_count;
+        step(&root, &world, &pool, Duration::from_millis(10)).unwrap();
+        let first = scans();
+        let f = root
+            .load("local p = Instance.new('Part'); Instance.new('Attachment').Parent = p; p.Parent = workspace")
+            .into_function()
+            .unwrap();
+        for _ in 0..20 {
+            f.call::<()>(()).unwrap();
+            step(&root, &world, &pool, Duration::from_millis(10)).unwrap();
+        }
+        assert_eq!(scans(), first, "new parts do not rebuild the Actor list");
+
+        // A new Actor (outside the DataModel) is listed; placing it in the DataModel
+        // makes it a frame row; destroying it removes the row.
+        root.load("_G.a = Instance.new('Actor') _G.a.Name = 'Late'").exec().unwrap();
+        let rows = |root: &Lua| step(root, &world, &pool, Duration::from_millis(10)).unwrap().as_array().unwrap().len();
+        assert_eq!(rows(&root), 1);
+        assert_eq!(scans(), first + 1);
+        root.load("_G.a.Parent = workspace").exec().unwrap();
+        assert_eq!(rows(&root), 2);
+        root.load("_G.a:Destroy()").exec().unwrap();
+        assert_eq!(rows(&root), 1);
     }
 
     #[test]

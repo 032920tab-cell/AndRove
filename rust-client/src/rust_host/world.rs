@@ -2581,6 +2581,27 @@ fn action_topology_fields(action: &Json) -> bool {
         .is_some_and(joint_topology_property)
 }
 
+/// Whether a script's local write of `key` on `id` (already applied) can change which
+/// scripts run: only writes to a script or an Actor, or moving a subtree that holds
+/// one. Games that create, decorate and parent parts every frame (the sUNC place)
+/// made every runnable cache and the Actor list rebuild each frame.
+fn local_change_affects_runnable(world: &World, id: &str, key: &str) -> bool {
+    match world.nodes.class_name(id) {
+        None | Some("LocalScript" | "Script" | "Actor") => true,
+        Some(_) if key != "Parent" => false,
+        // A large subtree is assumed to hold one rather than walked on every move.
+        Some(_) => indexed_subtree(world, id, 256).is_none_or(|ids| {
+            ids.iter().any(|child| {
+                child != id
+                    && world
+                        .nodes
+                        .class_name(child)
+                        .is_none_or(|class| matches!(class, "LocalScript" | "Script" | "Actor"))
+            })
+        }),
+    }
+}
+
 fn action_affects_actor_runnable(action: &Json) -> bool {
     if matches!(action["kind"].as_str(), Some("create" | "remove" | "destroy")) {
         return true;
@@ -5673,7 +5694,9 @@ fn set_property_value_watched(
         world.nodes.data_mut(id).unwrap().local_overrides.insert(key.into(), value.clone());
     }
     world.local_revision = world.local_revision.wrapping_add(1).max(1);
-    if matches!(key, "Parent" | "Disabled" | "Enabled" | "RunContext" | "Source") {
+    if matches!(key, "Parent" | "Disabled" | "Enabled" | "RunContext" | "Source")
+        && local_change_affects_runnable(&world, id, key)
+    {
         world.actor_runnable_revision = world.actor_runnable_revision.wrapping_add(1);
     }
     let revision = world.local_revision;
@@ -7404,8 +7427,15 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
         lock_parent(lua, ctx, id);
     }
     {
+        // Only a subtree holding a script or an Actor changes which scripts run (games
+        // that create and destroy parts every frame made every runnable cache rescan).
         let mut world = ctx.borrow_mut();
-        world.actor_runnable_revision = world.actor_runnable_revision.wrapping_add(1);
+        let runnable = selected.iter().any(|id| {
+            world.nodes.class_name(id).is_none_or(|class| matches!(class, "LocalScript" | "Script" | "Actor"))
+        });
+        if runnable {
+            world.actor_runnable_revision = world.actor_runnable_revision.wrapping_add(1);
+        }
     }
     {
         let mut w = ctx.borrow_mut();
