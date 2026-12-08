@@ -1075,6 +1075,12 @@ struct ReceivedWorld {
     server_network_owner: Option<u64>,
     owned_parts: crate::owned_part_poses::OwnedPartPoses,
     ready_owned_parts: Vec<(u64, Vec<u8>, u32)>,
+    /// When the owned parts' poses may next be sent (send_sleep::PHYSICS_SEND_HZ).
+    owned_parts_send_rate: crate::send_sleep::SendRate,
+    /// Which owned parts are still awake (sent) or asleep, by part id.
+    owned_parts_sleep: HashMap<u64, crate::send_sleep::SendSleep>,
+    /// Parts a script wrote since the last send opportunity.
+    owned_parts_written: std::collections::HashSet<u64>,
     ready_physics_contacts: Vec<Vec<u8>>,
     /// Own-character contact packets, sent after the physics frame of their tick.
     ready_character_contacts: Vec<Vec<u8>>,
@@ -1211,6 +1217,9 @@ impl ReceivedWorld {
             server_network_owner: None,
             owned_parts: crate::owned_part_poses::OwnedPartPoses::default(),
             ready_owned_parts: Vec::new(),
+            owned_parts_send_rate: Default::default(),
+            owned_parts_sleep: HashMap::new(),
+            owned_parts_written: std::collections::HashSet::new(),
             ready_physics_contacts: Vec::new(),
             ready_character_contacts: Vec::new(),
             character_contacts_dropped: 0,
@@ -2009,7 +2018,31 @@ impl ReceivedWorld {
             .or_default()
             .observe(stage);
         self.ready_physics_contacts = simulated.contacts;
-        for part in simulated.parts {
+        // A Roblox client's PhysicsSenderS2 sends at DFIntS2PhysicsSenderRate
+        // (15 per second in the live client settings): a part moved every
+        // frame reaches the server every 4 or 5 frames, with its pose at send
+        // time, and a part that stopped changing goes to sleep (send_sleep).
+        // The simulation still steps every tick; only the send waits.
+        let now = self.prediction_started.elapsed().as_secs_f64();
+        self.owned_parts_written.extend(simulated.written.iter().copied());
+        let parts = if simulated.parts.is_empty() {
+            self.owned_parts_sleep.clear();
+            Vec::new()
+        } else if !self.owned_parts_send_rate.ready(now) {
+            Vec::new()
+        } else {
+            let written = std::mem::take(&mut self.owned_parts_written);
+            let present: std::collections::HashSet<u64> = simulated.parts.iter().map(|p| p.id).collect();
+            self.owned_parts_sleep.retain(|id, _| present.contains(id));
+            let sleep = &mut self.owned_parts_sleep;
+            simulated.parts.into_iter().filter(|part| {
+                sleep.entry(part.id).or_default().due(crate::send_sleep::Pose {
+                    position: part.position, rotation: part.rotation,
+                    linear: part.linear, angular: part.angular,
+                }, written.contains(&part.id))
+            }).collect()
+        };
+        for part in parts {
             match crate::isr_sender::record(schema, &view, &part) {
                 Ok(record) => {
                     self.ready_owned_parts

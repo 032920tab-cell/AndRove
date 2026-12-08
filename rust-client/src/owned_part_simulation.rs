@@ -30,7 +30,14 @@ struct Body {
 pub(crate) struct Step {
     pub parts: Vec<PartFrame>,
     pub contacts: Vec<Vec<u8>>,
+    /// Parts a script wrote this tick (a write wakes a sleeping part).
+    pub written: Vec<u64>,
 }
+/// How long a part the client was just given stays awake (at the send rate
+/// that is three sends, as a real client sends it before it sleeps).
+const GRANT_AWAKE_SECONDS: f64 = 0.25;
+const GRANT_LIMIT: usize = 4096;
+const GRANT_RETRY_SECONDS: f64 = 2.;
 pub(crate) struct Simulation {
     bodies: BTreeMap<String, Body>,
     scene: Scene,
@@ -51,6 +58,18 @@ pub(crate) struct Simulation {
     listeners: scene::ListenerIndex,
     /// Touch reports for owned parts (sent about ten times a second).
     reports: ContactReports,
+    /// Parts whose network owner arrived since the last tick.
+    grants: Vec<String>,
+    /// Candidates not (yet) ours, rechecked until the deadline: the owner
+    /// can arrive a moment after the part.
+    grant_retries: BTreeMap<String, f64>,
+    /// Parts given to this client that no script moves: their received pose
+    /// goes out until they sleep, as a real client's do (id -> (intent, until)).
+    waking: BTreeMap<String, (Value, f64)>,
+    granted_parts_sent: u64,
+    grant_candidates: u64,
+    grant_rejected: BTreeMap<&'static str, u64>,
+    grant_samples: Vec<Value>,
 }
 /// Own-character touches: (character part, listener) pairs in contact, with
 /// both parts' creation sequences.
@@ -88,6 +107,13 @@ impl Default for Simulation {
             character: CharacterContacts::default(),
             listeners: scene::ListenerIndex::default(),
             reports: ContactReports::default(),
+            grants: Vec::new(),
+            grant_retries: BTreeMap::new(),
+            waking: BTreeMap::new(),
+            granted_parts_sent: 0,
+            grant_candidates: 0,
+            grant_rejected: BTreeMap::new(),
+            grant_samples: Vec::new(),
         }
     }
 }
@@ -100,7 +126,8 @@ impl Simulation {
         &mut self, owner: &mut OwnedPartPoses, view: &WorldView,
         parents: &HashMap<String,String>, scope: u64, legacy: bool,
     ) -> Step {
-        let mut output = Step {parts:owner.prepare(view,parents,scope,legacy), contacts:vec![]};
+        let parts = owner.prepare(view,parents,scope,legacy);
+        let mut output = Step {written:parts.iter().map(|p| p.id).collect(), parts, contacts:vec![]};
         if !legacy { self.active.clear(); return output; }
         self.active.retain(|(a,b),(ga,gb)| {
             view.read_only_node(a).and_then(|n|n.created_sequence())==Some(*ga)
@@ -190,6 +217,15 @@ impl Simulation {
     }
     fn note_scene_actions(&mut self, rows: &[Value]) {
         for action in rows {
+            // A creation's properties may be packed out of line, so every
+            // created node is a candidate; the owner is read from the world.
+            let owner_set = action["fields"].get("NetworkOwnerV3").is_some()
+                || action["kind"] == "create";
+            if owner_set && self.grants.len() < GRANT_LIMIT {
+                if let Some(id) = action["id"].as_str().or(action["node"]["id"].as_str()) {
+                    self.grants.push(id.to_owned());
+                }
+            }
             if matches!(action["kind"].as_str(), Some("create" | "remove")) {
                 self.dirty = true;
             }
@@ -214,7 +250,83 @@ impl Simulation {
             }
         }
     }
+    /// A part this client was given (its NetworkOwnerV3 became ours) and no
+    /// script moves goes out with its received pose for a moment and then
+    /// sleeps. Only the received pose is sent: nothing is simulated.
+    fn wake_granted(
+        &mut self,
+        owner: &mut OwnedPartPoses,
+        view: &WorldView,
+        parents: &HashMap<String, String>,
+        scope: u64,
+        now: f64,
+        output: &mut Step,
+    ) {
+        self.grant_retries.retain(|_, until| now <= *until);
+        let mut candidates: Vec<(String, bool)> = std::mem::take(&mut self.grants).into_iter().map(|id| (id, true)).collect();
+        candidates.extend(self.grant_retries.keys().map(|id| (id.clone(), false)));
+        for (id, fresh) in candidates {
+            if self.bodies.contains_key(&id) || self.waking.len() >= GRANT_LIMIT {
+                continue;
+            }
+            self.grant_candidates += u64::from(fresh);
+            let Some(node) = view.read_only_node(&id) else {
+                if fresh && self.grant_retries.len() < GRANT_LIMIT {
+                    self.grant_retries.insert(id, now + GRANT_RETRY_SECONDS);
+                }
+                continue;
+            };
+            if !is_a(node.class_name(), "BasePart", parents) {
+                continue;
+            }
+
+            let (Some(created), Some(cframe), Some(received_owner)) = (
+                node.created_sequence(),
+                scene::received_cframe(view, &id),
+                node.property("NetworkOwnerV3"),
+            ) else {
+                *self.grant_rejected.entry("grant_fields_missing").or_default() += 1;
+                continue;
+            };
+            let intent = json!({"kind":"OwnedPartGranted","instance_id":id,
+                "received_sequence":view.sequence(),"created_sequence":created,
+                "received_owner":received_owner,"cframe":cframe});
+            // Not ours, anchored, part of a character or a jointed assembly,
+            // outside Workspace: nothing to send, as before.
+            match owner.frame(view, parents, scope, &id, &intent) {
+                Ok(_) => {
+                    self.grant_retries.remove(&id);
+                    self.waking.insert(id, (intent, now + GRANT_AWAKE_SECONDS));
+                }
+                Err(reason) => {
+                    if fresh {
+                        *self.grant_rejected.entry(reason).or_default() += 1;
+                        if matches!(reason, "ownership_not_current" | "newer_received_state")
+                            && self.grant_retries.len() < GRANT_LIMIT
+                        {
+                            self.grant_retries.insert(id, now + GRANT_RETRY_SECONDS);
+                        }
+                    }
+                }
+            }
+        }
+        let bodies = &self.bodies;
+        self.waking.retain(|id, (_, until)| now <= *until && !bodies.contains_key(id));
+        for (id, (intent, _)) in &self.waking {
+            // Refreshed each tick: a newer received pose or owner wins.
+            let mut intent = intent.clone();
+            intent["received_sequence"] = json!(view.sequence());
+            if let Some(cframe) = scene::received_cframe(view, id) {
+                intent["cframe"] = cframe;
+            }
+            if let Ok((frame, _)) = owner.frame(view, parents, scope, id, &intent) {
+                self.granted_parts_sent += 1;
+                output.parts.push(frame);
+            }
+        }
+    }
     pub fn discard(&mut self, id: &str) {
+        self.waking.remove(id);
         self.bodies.remove(id);
         self.active.retain(|(a, _), _| a != id);
     }
@@ -432,6 +544,8 @@ impl Simulation {
                 }
             }
         }
+        self.wake_granted(owner, view, parents, scope, now, &mut output);
+        output.written = authored.iter().filter_map(|id| self.bodies.get(id)).map(|b| b.frame.id).collect();
         if self.bodies.is_empty() {
             output.contacts = self.owned_report(now);
             return output;
@@ -617,7 +731,7 @@ impl Simulation {
     }
     pub fn report(&self, submitted: bool) -> Value {
         json!({"model":if submitted {"python_submitted_owned_box_overlap"} else {"isolated_boxes_gravity_single_body_velocity_static_contacts"},
-            "scene_builds":self.scene_builds,"scene_pose_refreshes":self.scene_pose_refreshes,"active_bodies":self.bodies.len(),"physical_steps":self.steps,"simulated_body_seconds":self.seconds,
+            "scene_builds":self.scene_builds,"granted_part_frames":self.granted_parts_sent,"grant_candidates":self.grant_candidates,"grant_rejected":self.grant_rejected,"grant_samples":self.grant_samples,"waking_parts":self.waking.len(),"scene_pose_refreshes":self.scene_pose_refreshes,"active_bodies":self.bodies.len(),"physical_steps":self.steps,"simulated_body_seconds":self.seconds,
             "discarded_wall_seconds":self.discarded_seconds,"contact_begins_prepared":self.begins,
             "contact_ends_prepared":self.ends,"active_contacts":self.active.len(),"skipped":self.skipped,
             "last_contact_check":self.last_contact_check,
@@ -698,6 +812,35 @@ mod scene_cache_tests {
             .map(|(i, n)| json!({"kind":"create","sequence":2 + i,"node":n})).collect();
         store.apply_delta(&json!({"version":1,"delta":true,"sequence":1 + actions.len(),"actions":actions})).unwrap();
         store
+    }
+
+    #[test]
+    fn a_part_given_to_this_client_is_sent_with_its_received_pose_for_a_moment() {
+        let nodes = json!([
+            {"id":"1:1","class_name":"Workspace","received_creation_complete":true,"properties":{"Gravity":196.2}},
+            {"id":"1:7","class_name":"Part","parent":"1:1","received_creation_complete":true,
+             "properties":{"NetworkOwnerV3":9,"Anchored":false,"Size":{"$vector3":[4,1.2,2]},
+                "CFrame":{"$cframe":{"position":[0,-255,252],"rotation":[1,0,0,0,1,0,0,0,1]}}}},
+            {"id":"1:8","class_name":"Part","parent":"1:1","received_creation_complete":true,
+             "properties":{"NetworkOwnerV3":2,"Anchored":false,"Size":{"$vector3":[1,1,1]},
+                "CFrame":{"$cframe":{"position":[5,5,5],"rotation":[1,0,0,0,1,0,0,0,1]}}}}
+        ]);
+        let store = created(nodes.clone());
+        let rows: Vec<Value> = nodes.as_array().unwrap()[1..].iter().enumerate()
+            .map(|(i, n)| json!({"kind":"create","sequence":2 + i,"id":n["id"],"node":n})).collect();
+        let parents = HashMap::from([("Part".into(), "BasePart".into())]);
+        let mut sim = Simulation::default();
+        let mut owner = OwnedPartPoses::default();
+        sim.observe_scene_actions(&rows);
+        let sent: Vec<usize> = (0..30).map(|i| {
+            let step = sim.advance(&mut owner, &store.view(), &parents, 9, true, 1. + i as f64 / 60.);
+            assert!(step.parts.iter().all(|p| p.id == 1u64 << 32 | 7 && p.position == [0., -255., 252.] && p.linear == [0.; 3]));
+            step.parts.len()
+        }).collect();
+        // Awake for a quarter second (three sends at 15 Hz), then asleep; the
+        // server's part is never sent.
+        assert_eq!(sent.iter().take_while(|n| **n == 1).count(), 16, "{sent:?}");
+        assert!(sent[16..].iter().all(|n| *n == 0), "{sent:?}");
     }
 
     #[test]

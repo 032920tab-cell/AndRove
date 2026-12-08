@@ -200,6 +200,14 @@ fn node_bounds(view: &WorldView, node: &ReadOnlyNode) -> Option<OrientedBox> {
     .ok()
 }
 
+/// A part's received pose as a `$cframe` (position and 3x3 rotation), with
+/// the precedence node_bounds uses.
+pub(crate) fn received_cframe(view: &WorldView, id: &str) -> Option<serde_json::Value> {
+    let node = view.read_only_node(id)?;
+    let b = node_bounds(view, &node)?;
+    Some(serde_json::json!({"$cframe":{"position":b.center,"rotation":b.rotation}}))
+}
+
 fn bounds(view: &WorldView, id: &str) -> Option<OrientedBox> {
     let node = view.read_only_node(id)?;
     node_bounds(view, &node)
