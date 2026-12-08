@@ -120,6 +120,18 @@ fn cleanup_keys(lua: &Lua, keys: Vec<usize>) -> mlua::Result<()> {
             {
                 finished.push(key)
             }
+            // The scheduler dropped the task without it finishing: cancelled
+            // (task.cancel, a destroyed script), a disconnected handler that
+            // was still queued, or a task stopped for its budget. Nothing
+            // will resume it for the script any more, so the registry must
+            // not keep it (and its function and stack) alive: a game that
+            // disconnects queued handlers leaked one thread per handler.
+            Value::Thread(thread)
+                if thread.status() == mlua::thread::ThreadStatus::Resumable
+                    && scheduler::tracks_thread(lua, key) == Some(false) =>
+            {
+                finished.push(key)
+            }
             Value::Nil => finished.push(key),
             _ => {}
         }

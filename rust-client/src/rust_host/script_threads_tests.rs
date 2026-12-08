@@ -418,3 +418,39 @@ fn full_bindings_keep_nested_resume_preemptible_and_preserve_owner() {
         );
     }
 }
+
+#[test]
+fn dropped_unstarted_script_tasks_leave_the_registry() {
+    // A game that disconnects handlers whose calls are still queued (a
+    // deferred event fire) leaked one registry thread, with its function,
+    // per dropped call: the scheduler dropped the task unrun, and cleanup
+    // only released finished threads.
+    let (lua, scheduler, _world, script) = setup();
+    let environment = lua.create_table().unwrap();
+    let fallback = lua.create_table().unwrap();
+    fallback.set("__index", lua.globals()).unwrap();
+    environment.set_metatable(Some(fallback)).unwrap();
+    environment.set("script", script).unwrap();
+    let make = || {
+        lua.load("task.wait(60)")
+            .set_environment(environment.clone())
+            .into_function()
+            .unwrap()
+    };
+    let parent = scheduler::enqueue_owned(&lua, make(), MultiValue::new(), "script:script".into()).unwrap();
+    let open = Rc::new(std::cell::Cell::new(true));
+    let closed = Rc::new(std::cell::Cell::new(true));
+    let kept = scheduler::enqueue_gated(&lua, make(), MultiValue::new(), Some(&parent), open, 0).unwrap();
+    let dropped = scheduler::enqueue_gated(&lua, make(), MultiValue::new(), Some(&parent), closed.clone(), 0).unwrap();
+    assert!(registry_contains(&lua, &kept));
+    assert!(registry_contains(&lua, &dropped));
+    // Disconnected before its turn: never runs.
+    closed.set(false);
+    scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(25));
+    super::cleanup_finished(&lua).unwrap();
+    assert_eq!(dropped.status(), mlua::thread::ThreadStatus::Resumable);
+    assert!(!registry_contains(&lua, &dropped));
+    // Ran and waits: still the script's.
+    assert!(registry_contains(&lua, &kept));
+    assert!(registry_contains(&lua, &parent));
+}

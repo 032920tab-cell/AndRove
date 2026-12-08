@@ -7,6 +7,7 @@
 #include "lstate.h"
 #include "lobject.h"
 #include "lgc.h"
+#include "ltm.h"
 #include "lmem.h"
 #include "lfunc.h"
 #include "ltable.h"
@@ -679,10 +680,23 @@ bool heap_visit(void* context, lua_Page*, GCObject* o) {
                     line = p->linedefined;
                     break;
                 }
-            char key[240];
-            snprintf(key, sizeof(key), "status=%d ci=%d top=%d stack=%s %s:%d", int(th->status), int(th->ci - th->base_ci),
+            // What the first value above the base is (a thread not started yet holds its function there).
+            const char* held = "none";
+            std::string heldAt;
+            if (th->top > th->base) {
+                const TValue* v = th->base;
+                held = luaT_typenames[ttype(v)];
+                if (ttisfunction(v) && !clvalue(v)->isC) {
+                    Proto* p = clvalue(v)->l.p;
+                    heldAt = std::string(p->source ? clean(getstr(p->source), 100) : "?") + ":" + std::to_string(p->linedefined);
+                } else if (ttisfunction(v)) {
+                    heldAt = clvalue(v)->c.debugname ? getstr(clvalue(v)->c.debugname) : "cfn";
+                }
+            }
+            char key[360];
+            snprintf(key, sizeof(key), "status=%d ci=%d top=%d stack=%s %s:%d held=%s %s", int(th->status), int(th->ci - th->base_ci),
                      int(th->top - th->base), th->stacksize > 1000 ? ">1000" : th->stacksize > 100 ? ">100" : "small",
-                     clean(where, 120).c_str(), line);
+                     clean(where, 120).c_str(), line, held, heldAt.c_str());
             auto& e = t.other_threads[key]; e.first++; e.second += size;
         }
         if (bucket != t.thread_finished) {

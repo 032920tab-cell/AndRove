@@ -689,6 +689,14 @@ fn thread_key(thread: &Thread) -> usize {
     thread.to_pointer() as usize
 }
 
+/// Whether the scheduler still tracks this thread as a task (queued, sleeping,
+/// parked or running). `None` when the scheduler is busy or not installed.
+pub(super) fn tracks_thread(lua: &Lua, key: usize) -> Option<bool> {
+    let scheduler = lua.app_data_ref::<SchedulerRef>()?;
+    let state = scheduler.try_borrow().ok()?;
+    Some(state.tasks.contains_key(&key))
+}
+
 fn lua_number(value: &Value) -> Option<f64> {
     value
         .as_f64()
