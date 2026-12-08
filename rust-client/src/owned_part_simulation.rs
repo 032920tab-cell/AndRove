@@ -952,15 +952,15 @@ mod scene_cache_tests {
         let mut sim = Simulation::default();
         let view = store.view();
         // Walking up: 2 studs from the face, nothing.
-        assert_eq!(sim.character_contacts(&view, &parents, "1:1", &[torso(0., -3.08)], 1.), None);
+        assert_eq!(sim.character_contacts(&view, &parents, "1:1", &[torso(0., -3.08)], 1.), Vec::<Vec<u8>>::new());
         // Stopped by the wall, the torso's face 0.25 from the gate's (z -0.58).
-        let began = sim.character_contacts(&view, &parents, "1:1", &[torso(0., -1.33)], 2.).unwrap();
+        let began = sim.character_contacts(&view, &parents, "1:1", &[torso(0., -1.33)], 2.).remove(0);
         assert_eq!(began, rove_client_core::replication_out::contact_batch(&[((2,5),(1,8),true)]).unwrap());
         // Stepping back half a stud ends it.
-        let ended = sim.character_contacts(&view, &parents, "1:1", &[torso(0., -1.83)], 3.).unwrap();
+        let ended = sim.character_contacts(&view, &parents, "1:1", &[torso(0., -1.83)], 3.).remove(0);
         assert_eq!(ended, rove_client_core::replication_out::contact_batch(&[((2,5),(1,8),false)]).unwrap());
         // The same gap from a part you can walk through is no touch.
-        assert_eq!(sim.character_contacts(&view, &parents, "1:1", &[torso(100., -1.33)], 4.), None);
+        assert_eq!(sim.character_contacts(&view, &parents, "1:1", &[torso(100., -1.33)], 4.), Vec::<Vec<u8>>::new());
     }
 
     #[test]
