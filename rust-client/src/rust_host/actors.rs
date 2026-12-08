@@ -1136,11 +1136,17 @@ fn cached_actor_ids_in_order<'a>(
             }
             scan.2 = world.order_len();
             // Same as filtering the whole order by class (entries no longer in the map
-            // have no class).
-            scan.3.retain(|id| world.nodes.class_name(id) == Some("Actor"));
+            // have no class). Skipped when the list already holds one id per Actor
+            // entry: nothing was removed (thousands of Actors, rebuilt often).
+            if scan.3.len() != node_count {
+                scan.3.retain(|id| world.nodes.class_name(id) == Some("Actor"));
+            }
+            // An Actor with no live parent (most of them, kept unparented) is not in
+            // the DataModel and is answered by one lookup; one with a live parent is
+            // live, so `in_data_model` alone decides it.
             scan.3
                 .iter()
-                .filter(|id| world.nodes.is_live(id) && world::in_data_model(world, id))
+                .filter(|id| world.nodes.live_parent_str(id).is_some() && world::in_data_model(world, id))
                 .cloned()
                 .collect()
         };
@@ -2702,6 +2708,15 @@ mod fast_path_tests {
         root.load("_G.a.Parent = workspace").exec().unwrap();
         assert_eq!(rows(&root), 2);
         root.load("_G.a:Destroy()").exec().unwrap();
+        assert_eq!(rows(&root), 1);
+
+        // Many unparented Actors: still no rows; one placed among them is a row, and
+        // after it is destroyed and the others are too, only the Worker is left.
+        root.load("_G.many = {} for i = 1, 50 do _G.many[i] = Instance.new('Actor') end").exec().unwrap();
+        assert_eq!(rows(&root), 1);
+        root.load("_G.many[25].Parent = workspace").exec().unwrap();
+        assert_eq!(rows(&root), 2);
+        root.load("for _, a in _G.many do a:Destroy() end").exec().unwrap();
         assert_eq!(rows(&root), 1);
     }
 
