@@ -10503,6 +10503,63 @@ fn indexed_by_namecall(lua: &Lua, key: &str) -> bool {
     unsafe { rove_vm_index_by_namecall(lua.current_state_ptr(), key.as_ptr().cast(), key.len()) != 0 }
 }
 
+/// What the pinned API dump says about a script writing `raw_key` (or its canonical
+/// `key`) on `class`, across the class chain. It depends only on the static API
+/// tables, so it is remembered per (class, raw_key, key): every script property write
+/// used to walk the chain four times with two binary searches per class (~8% of the
+/// script thread in a game writing properties every frame).
+#[derive(Clone, Copy)]
+struct AssignmentApiInfo {
+    declared: bool,
+    assignable: bool,
+    read_only: bool,
+    property_type: Option<(&'static str, &'static str)>,
+}
+
+fn assignment_api_info_uncached(class: &str, raw_key: &str, key: &str) -> AssignmentApiInfo {
+    use super::enums::{api_declares, api_member_kind, api_property_type};
+    let chain = class_chain(class);
+    let keys = [raw_key, key];
+    AssignmentApiInfo {
+        declared: chain.iter().any(|c| keys.iter().any(|k| api_declares(c, k))),
+        assignable: chain.iter().any(|c| {
+            keys.iter()
+                .any(|k| matches!(api_member_kind(c, k), Some("Property" | "ReadOnly" | "Callback")))
+        }),
+        read_only: chain
+            .iter()
+            .any(|c| keys.iter().any(|k| api_member_kind(c, k) == Some("ReadOnly"))),
+        property_type: chain.iter().find_map(|c| api_property_type(c, key)),
+    }
+}
+
+fn assignment_api_info(class: &str, raw_key: &str, key: &str) -> AssignmentApiInfo {
+    type ByKey = HashMap<Box<str>, AssignmentApiInfo>;
+    thread_local! {
+        static CACHE: RefCell<(usize, HashMap<Box<str>, HashMap<Box<str>, ByKey>>)> = RefCell::default();
+    }
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(info) = cache.1.get(class).and_then(|m| m.get(raw_key)).and_then(|m| m.get(key)) {
+            return *info;
+        }
+        let info = assignment_api_info_uncached(class, raw_key, key);
+        // Names come from scripts; keep the table bounded.
+        if cache.0 >= 8192 {
+            *cache = Default::default();
+        }
+        cache.0 += 1;
+        cache
+            .1
+            .entry(class.into())
+            .or_default()
+            .entry(raw_key.into())
+            .or_default()
+            .insert(key.into(), info);
+        info
+    })
+}
+
 fn check_roblox_assignment(
     lua: &Lua,
     ctx: &WorldRef,
@@ -10519,13 +10576,10 @@ fn check_roblox_assignment(
     if !super::enums::api_known() {
         return Ok(value);
     }
-    let chain = class_chain(class);
-    let declared = chain
-        .iter()
-        .any(|c| super::enums::api_declares(c, raw_key) || super::enums::api_declares(c, key));
+    let info = assignment_api_info(class, raw_key, key);
     // Roblox (checked): a property its API marks not scriptable is no member for a
     // script's write either, and a secured one needs its capability.
-    if declared
+    if info.declared
         && super::reflection::not_scriptable(class, key)
         && !super::instance_helpers::made_scriptable(lua, ctx, id, key)
     {
@@ -10537,12 +10591,7 @@ fn check_roblox_assignment(
     }
     // Roblox (checked): a method or event is no member a script can assign
     // (`part.Destroy = f` is "Destroy is not a valid member of Part \"Part\"").
-    let assignable = chain.iter().any(|c| {
-        [raw_key, key].iter().any(|k| {
-            matches!(super::enums::api_member_kind(c, k), Some("Property" | "ReadOnly" | "Callback"))
-        })
-    });
-    if declared && !assignable {
+    if info.declared && !info.assignable {
         let world = ctx.borrow();
         let name = instance_full_name(&world, id).unwrap_or_else(|_| class.to_owned());
         return Err(mlua::Error::RuntimeError(format!(
@@ -10552,12 +10601,12 @@ fn check_roblox_assignment(
     super::reflection::check_property_write(lua, class, key)?;
     // Roblox (checked): `part.Mass = 1` is "Unable to assign property Mass.
     // Property is read only", named as the script wrote it.
-    if chain.iter().any(|c| [raw_key, key].iter().any(|k| super::enums::api_member_kind(c, k) == Some("ReadOnly"))) {
+    if info.read_only {
         return Err(mlua::Error::RuntimeError(format!(
             "Unable to assign property {raw_key}. Property is read only"
         )));
     }
-    if !declared {
+    if !info.declared {
         // Rove-registered members (compat setters) count as known.
         let world = ctx.borrow();
         if world.setters.contains_key(key) || world.keyed_setters.contains_key(key) {
@@ -10568,7 +10617,7 @@ fn check_roblox_assignment(
             "{raw_key} is not a valid member of {class} \"{name}\""
         )));
     }
-    let Some((category, expected)) = chain.iter().find_map(|c| super::enums::api_property_type(c, key)) else {
+    let Some((category, expected)) = info.property_type else {
         return Ok(value);
     };
     assign_declared_type(lua, ctx, class, key, category, expected, value)
@@ -10763,4 +10812,42 @@ pub(crate) fn in_data_model(world: &World, id: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod assignment_api_info_tests {
+    use super::*;
+
+    #[test]
+    fn remembered_assignment_checks_match_the_api_walk() {
+        let cases = [
+            ("Part", "Anchored", "Anchored"),
+            ("Part", "Mass", "Mass"),
+            ("Part", "Destroy", "Destroy"),
+            ("Part", "Touched", "Touched"),
+            ("Part", "NotAMember", "NotAMember"),
+            ("Part", "position", "Position"),
+            ("MeshPart", "Size", "Size"),
+            ("Frame", "__window", "__window"),
+            ("BindableFunction", "OnInvoke", "OnInvoke"),
+            ("NoSuchClass", "Name", "Name"),
+        ];
+        for _ in 0..2 {
+            for (class, raw_key, key) in cases {
+                let cached = assignment_api_info(class, raw_key, key);
+                let direct = assignment_api_info_uncached(class, raw_key, key);
+                assert_eq!(
+                    (cached.declared, cached.assignable, cached.read_only, cached.property_type),
+                    (direct.declared, direct.assignable, direct.read_only, direct.property_type),
+                    "{class}.{raw_key}"
+                );
+            }
+        }
+        let mass = assignment_api_info("Part", "Mass", "Mass");
+        assert!(mass.declared && mass.read_only);
+        let destroy = assignment_api_info("Part", "Destroy", "Destroy");
+        assert!(destroy.declared && !destroy.assignable);
+        assert!(!assignment_api_info("Part", "NotAMember", "NotAMember").declared);
+        assert!(assignment_api_info("Part", "Anchored", "Anchored").property_type.is_some());
+    }
 }

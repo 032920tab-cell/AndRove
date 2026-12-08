@@ -808,7 +808,9 @@ pub(crate) fn api_event_parameters(
 
 /// Whether the API dump has been loaded (checks above are meaningful).
 pub(crate) fn api_known() -> bool {
-    api_declares("Instance", "Name")
+    // Static tables: asked on every script property write.
+    static KNOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KNOWN.get_or_init(|| api_declares("Instance", "Name"))
 }
 
 /// Whether the pinned API dump names `class` at all.
