@@ -689,7 +689,20 @@ impl Simulation {
                         }
                     }
                     owner.prepared += 1;
-                    output.parts.push(body.frame.clone());
+                    // A script's write lands after the frame's physics step
+                    // (Heartbeat) and the pose goes out at the end of that
+                    // frame, so a part written this frame is sent exactly where
+                    // the script put it, with the velocity the step gave it;
+                    // the step from there (contacts, a push out of what it
+                    // overlaps) shows in the next frame's send.
+                    // Sober in the observer place: a Hand written into fff every
+                    // other frame reached the server at the written y -221.523,
+                    // Rove's stepped pose at -220.956.
+                    output.parts.push(if authored.contains(&id) {
+                        PartFrame { linear: body.frame.linear, angular: body.frame.angular, ..step_start }
+                    } else {
+                        body.frame.clone()
+                    });
                 }
                 Err(reason) => {
                     if reason != "awaiting_physical_step" {

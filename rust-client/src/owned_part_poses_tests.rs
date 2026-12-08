@@ -492,10 +492,11 @@ fn idle_ticks_skip_topology_scan_share_world_arcs_and_reclaim_burst_capacity() {
 }
 
 /// sUNC's stage 2 moves a 4x1.2x2 owned Hand into fff (a 4x1x2 anchored part with a
-/// TouchInterest) and out again every frame. A real client's physics leaves the Hand
-/// 0.0576 stud inside fff after each in-frame (y -220.9576), so the pose it sends
-/// still overlaps fff, and the touch begins there and ends on the next out-frame; the
-/// touch reports carry those flips about ten times a second.
+/// TouchInterest) and out again every frame. A real client sends the Hand where the
+/// script wrote it (the server saw y -221.523 on a real client, Sober in the observer
+/// place, 8 Dec 2026); the touch begins in the physics step from there and ends on
+/// the next out-frame, and the touch reports carry those flips about ten times a
+/// second.
 #[test]
 fn a_part_written_deep_into_a_listener_keeps_a_real_clients_overlap_and_touches_it() {
     let mut store = world();
@@ -522,8 +523,7 @@ fn a_part_written_deep_into_a_listener_keeps_a_real_clients_overlap_and_touches_
         let step = sender.advance(&store.view(), &parents(), 9, true, t);
         t += 1. / 60.;
         if i > 0 && i % 2 == 0 {
-            let y = step.parts[0].position[1];
-            assert!((y - -220.9576).abs() < 1e-3, "{y}");
+            assert_eq!(step.parts[0].position, inside);
         }
         for packet in step.contacts {
             // 134, (1,7), (1,8), state, null: one record per report.
