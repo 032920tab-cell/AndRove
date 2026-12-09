@@ -153,6 +153,22 @@ fn cap_tolerance(interval: f64) -> f64 {
     (interval * 0.15).min(0.0025)
 }
 
+const PRE_PHYSICS_EVENTS: [&str; 5] = ["PreRender", "RenderStepped", "PreAnimation", "PreSimulation", "Stepped"];
+
+/// The threads the last admitted frame started for its pre-physics phases
+/// (held, so a finished one's address is not reused by a later callback).
+#[derive(Default)]
+struct PrePhysicsThreads(std::collections::HashMap<usize, Thread>);
+
+/// Whether the running script is a callback of a phase a Roblox client runs
+/// before its physics step. Its client steps a part such a callback moves
+/// (a push out of what it overlaps, say) before the pose is sent; a part
+/// moved in Heartbeat goes out where the script put it.
+pub(crate) fn writing_before_physics(lua: &Lua) -> bool {
+    lua.app_data_ref::<PrePhysicsThreads>()
+        .is_some_and(|set| set.0.contains_key(&(lua.current_thread().to_pointer() as usize)))
+}
+
 pub(crate) fn step(
     lua: &Lua,
     ctx: &world::WorldRef,
@@ -191,6 +207,15 @@ pub(crate) fn step(
         super::camera::ensure_current_camera(lua, ctx)?;
     }
     let service = ctx.borrow().services.get("RunService").cloned();
+    // The callbacks of the phases a Roblox client runs before its physics
+    // step (PreRender/RenderStepped and BindToRenderStep, PreAnimation,
+    // PreSimulation/Stepped): a part they move is stepped before it is sent.
+    lua.set_app_data(PrePhysicsThreads::default());
+    let note_pre_physics = |batch: &[(Thread, u64)]| {
+        if let Some(mut set) = lua.app_data_mut::<PrePhysicsThreads>() {
+            set.0.extend(batch.iter().map(|(thread, _)| (thread.to_pointer() as usize, thread.clone())));
+        }
+    };
     let fire = |events: &[&str]| -> mlua::Result<()> {
         if let Some(id) = &service {
             for event in events {
@@ -202,9 +227,13 @@ pub(crate) fn step(
                 } else {
                     MultiValue::from_vec(vec![Value::Number(elapsed)])
                 };
-                callbacks.borrow_mut().extend(scheduler::frame_callback_batch(scheduler, || {
+                let batch = scheduler::frame_callback_batch(scheduler, || {
                     signals::fire(lua, ctx, id, event, args)
-                })?);
+                })?;
+                if PRE_PHYSICS_EVENTS.contains(event) {
+                    note_pre_physics(&batch);
+                }
+                callbacks.borrow_mut().extend(batch);
             }
         }
         Ok(())
@@ -242,7 +271,8 @@ pub(crate) fn step(
     observe(lua, "derived_properties", stage);
     let stage = Instant::now();
     fire(&["PostSimulation", "Heartbeat", "PreRender", "RenderStepped"])?;
-    super::render_steps::replay(lua, elapsed)?;
+    let bound = scheduler::frame_callback_batch(scheduler, || super::render_steps::replay(lua, elapsed))?;
+    note_pre_physics(&bound);
     observe(lua, "post_signals", stage);
     let stage = Instant::now();
     let mut result = scheduler::step(
@@ -405,6 +435,43 @@ mod tests {
         assert_eq!(scheduler::snapshot(&scheduler).active_tasks, 3);
         scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(30));
         lua.load("assert(count==111)").exec().unwrap();
+    }
+
+    #[test]
+    fn render_stepped_and_stepped_callbacks_write_before_physics_and_heartbeat_does_not() {
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+        scheduler::install(&lua, &scheduler).unwrap();
+        let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&serde_json::json!({
+            "version":1,"sequence":0,"services":{"RunService":"run"},"nodes":[
+                {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"run","class_name":"RunService","name":"RunService","parent":"game"}
+            ]
+        }), None).unwrap()));
+        super::super::install_bindings(&lua, &ctx).unwrap();
+        lua.globals().set("before_physics", lua.create_function(|lua, ()| Ok(writing_before_physics(lua))).unwrap()).unwrap();
+        lua.load(r#"
+            seen = {}
+            local run = game:GetService("RunService")
+            for _, name in {"RenderStepped", "PreRender", "Stepped", "PreSimulation", "PreAnimation", "Heartbeat", "PostSimulation"} do
+                run[name]:Connect(function() seen[name] = before_physics() end)
+            end
+            run:BindToRenderStep("bound", 1, function() seen.bound = before_physics() end)
+            task.spawn(function() while true do seen.task = before_physics() task.wait() end end)
+            seen.outside = before_physics()
+        "#).exec().unwrap();
+        let started = Instant::now();
+        for _ in 0..3 {
+            step(&lua, &ctx, &scheduler, started, 1. / 60., Duration::from_millis(50)).unwrap();
+        }
+        lua.load(r#"
+            for _, name in {"RenderStepped", "PreRender", "Stepped", "PreSimulation", "PreAnimation", "bound"} do
+                assert(seen[name] == true, name)
+            end
+            for _, name in {"Heartbeat", "PostSimulation", "task", "outside"} do
+                assert(seen[name] == false, name)
+            end
+        "#).exec().unwrap();
     }
 
     #[test]

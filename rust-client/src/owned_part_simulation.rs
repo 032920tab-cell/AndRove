@@ -700,7 +700,12 @@ impl Simulation {
                     // Sober in the observer place: a Hand written into fff every
                     // other frame reached the server at the written y -221.523,
                     // Rove's stepped pose at -220.956.
-                    output.parts.push(if authored.contains(&id) {
+                    // A write made before the physics step (RenderStepped,
+                    // Stepped) is stepped before it goes out: Sober in the
+                    // observer place, a Hand written into fff in RenderStepped
+                    // every frame, reached the server pushed out to y -220.955
+                    // and turned 0.70 degrees (9 Dec 2026).
+                    output.parts.push(if authored.contains(&id) && body.intent["pre_physics"] != json!(true) {
                         PartFrame { linear: body.frame.linear, angular: body.frame.angular, ..step_start }
                     } else {
                         body.frame.clone()

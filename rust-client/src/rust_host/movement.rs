@@ -803,6 +803,9 @@ fn queue_intent(lua: &Lua, ctx: &WorldRef, mut value: Json) -> mlua::Result<()> 
         .map_or(0, |items| items.len());
     value["sequence"] = json!(sequence);
     value["mutation_cursor"] = json!(mutation_cursor);
+    if value["kind"] == "OwnedPartCFrame" && super::frame_phases::writing_before_physics(lua) {
+        value["pre_physics"] = json!(true);
+    }
     let intents = world
         .effects
         .entry("movement_intents")

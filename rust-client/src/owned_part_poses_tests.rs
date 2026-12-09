@@ -541,3 +541,46 @@ fn a_part_written_deep_into_a_listener_keeps_a_real_clients_overlap_and_touches_
         assert!(matches!(pair[1].1, 1 | 2 | 4 | 5), "{reports:?}");
     }
 }
+
+/// The same Hand written in RenderStepped (before the client's physics step) goes
+/// out stepped: Sober in the observer place, 9 Dec 2026, the server saw it pushed
+/// up to y -220.955 every send. Written in Heartbeat it goes out as written (above).
+#[test]
+fn a_part_written_before_the_physics_step_goes_out_stepped() {
+    let mut store = world();
+    store.apply_delta(&json!({"version":1,"delta":true,"sequence":14,"actions":[
+        {"kind":"set","sequence":11,"id":"workspace","fields":{"Gravity":196.2,"TouchesUseCollisionGroups":false}},
+        {"kind":"set","sequence":12,"id":"1:7","fields":{"Size":{"$vector3":[4.,1.2,2.]},"CanTouch":true,"CanCollide":true}},
+        {"kind":"create","sequence":13,"node":{"id":"1:8","class_name":"Part","parent":"workspace","received_creation_complete":true,
+            "properties":{"Anchored":true,"CanCollide":true,"CanTouch":true,"Size":{"$vector3":[4.,1.,2.]},"CFrame":{"$cframe":{"position":[0.,-222.,450.],"rotation":[1.,0.,0.,0.,1.,0.,0.,0.,1.]}}}}},
+        {"kind":"create","sequence":14,"node":{"id":"1:9","class_name":"TouchTransmitter","parent":"1:8","properties":{}}}
+    ]})).unwrap();
+    let inside = [0., -221.5235137939453, 451.1351013183594];
+    let outside = [0., -255.52151489257812, 450.];
+    for pre_physics in [true, false] {
+        let mut sender = OwnedPartPoses::default();
+        let pose = |p: [f64; 3]| {
+            let mut c = intent();
+            c["received_sequence"] = json!(14);
+            c["cframe"]["$cframe"]["position"] = json!(p);
+            if pre_physics {
+                c["pre_physics"] = json!(true);
+            }
+            c
+        };
+        let mut t = 1.0;
+        for i in 0..8 {
+            sender.observe(&[pose(if i % 2 == 0 { inside } else { outside })]);
+            let step = sender.advance(&store.view(), &parents(), 9, true, t);
+            t += 1. / 60.;
+            if i > 0 && i % 2 == 0 {
+                let y = step.parts[0].position[1];
+                if pre_physics {
+                    assert!(y > inside[1] + 0.5 && y < -220.9, "stepped out of fff: {y}");
+                } else {
+                    assert_eq!(y, inside[1]);
+                }
+            }
+        }
+    }
+}
