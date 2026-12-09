@@ -1371,6 +1371,11 @@ impl World {
         if data_models == 0 {
             // A projected snapshot can arrive before its DataModel record.
             // This local root supplies the host's service lookup surface.
+            // A live session never receives one (Roblox doesn't replicate the
+            // DataModel; services name it only as their parent), so with a
+            // projected view this root is the live client's `game`, which a
+            // real client names "Ugc" (MacSploit captures, 5 and 9 Dec 2026).
+            // Roblox servers and offline snapshots keep "Game".
             let id = "__world_snapshot_datamodel__".to_owned();
             if world.nodes.contains_key(&id) {
                 return Err("reserved local DataModel identity is occupied".into());
@@ -1381,7 +1386,7 @@ impl World {
                 Node {
                     id,
                     class_name: "DataModel".into(),
-                    name: "Game".into(),
+                    name: if shared.is_some() { "Ugc" } else { "Game" }.into(),
                     parent: None,
                     destroyed: false,
                     server_owned: false,
@@ -9985,7 +9990,8 @@ fn distinct_alias(lua: &Lua, value: Value, key: &str) -> mlua::Result<Value> {
 }
 
 /// Roblox's message for a name that is no member of the class:
-/// `Nope is not a valid member of DataModel "Game"`. Detection scripts compare
+/// `Nope is not a valid member of DataModel "Ugc"` (a live client names its
+/// DataModel "Ugc"; a Roblox server says "Game"). Detection scripts compare
 /// it; a property Rove merely lacks a value for keeps Rove's own message.
 fn roblox_member_error(this: &InstanceHandle, key: &str, error: mlua::Error) -> mlua::Error {
     let text = error.to_string();

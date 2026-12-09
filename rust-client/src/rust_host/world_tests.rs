@@ -2900,3 +2900,56 @@ fn a_stray_replication_pv_never_replaces_the_clients_own_poses() {
     assert!(has("crate"), "a part this client owns lost its pose");
     assert!(!has("npc"), "a server part kept a stale local pose");
 }
+
+#[test]
+fn live_client_datamodel_is_named_ugc_and_offline_snapshots_keep_game() {
+    // A live session never receives the DataModel (services name it only as
+    // their parent), so the host's root stands in for `game`. A real client
+    // names it "Ugc" (MacSploit captures, 5 and 9 Dec 2026); a Roblox server
+    // and offline snapshots without a DataModel say "Game".
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    use std::collections::HashMap;
+
+    let received = json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[
+        {"id":"ws","class_name":"Workspace","name":"Workspace","properties":{}}
+    ]});
+    let schema = Schema {
+        version: 3,
+        flags: 0,
+        enums: vec![],
+        classes: vec![],
+        properties: vec![],
+        events: vec![],
+        strings: vec![],
+        names: vec![],
+        lr_types: vec![],
+        parent_property_id: 0,
+        decoded_bytes: 0,
+    };
+    let projection = ProjectionContext::new(&schema, HashMap::new()).unwrap();
+    let store = WorldStore::from_snapshot(&received).unwrap();
+    let view = SharedWorldView::projected(store.view(), projection);
+
+    for (shared, name) in [(true, "Ugc"), (false, "Game")] {
+        let world = Rc::new(RefCell::new(
+            World::from_snapshot(&received, shared.then_some(&view)).unwrap(),
+        ));
+        let lua = Lua::new();
+        super::world::install(&lua, &world).unwrap();
+        lua.globals().set("expected", name).unwrap();
+        lua.load(
+            r#"
+            assert(game.Name == expected, game.Name)
+            assert(tostring(game) == expected, tostring(game))
+            assert(game:GetFullName() == expected, game:GetFullName())
+            assert(workspace:GetFullName() == 'Workspace', workspace:GetFullName())
+            local ok, err = pcall(function() return game.Nope end)
+            assert(not ok)
+            assert(string.find(tostring(err), 'Nope is not a valid member of DataModel "' .. expected .. '"', 1, true), tostring(err))
+            "#,
+        )
+        .exec()
+        .unwrap_or_else(|e| panic!("shared={shared}: {e}"));
+    }
+}
