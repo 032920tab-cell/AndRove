@@ -118,8 +118,15 @@ fn acceleration(
     outward(a, normals)
 }
 
-/// Share of an overlap a step of 1/60 s leaves (see `step`).
-const RESIDUAL_OVERLAP_PER_FRAME: f64 = 0.0576 / 0.6235;
+/// How deep a Roblox client's solver lets a body sit in an anchored part
+/// without pushing it out, and the share of any deeper overlap one step of
+/// 1/60 s leaves (see `step`).
+const ALLOWED_PENETRATION: f64 = 0.05;
+/// What one 1/60 s step leaves of an overlap deeper than ALLOWED_PENETRATION:
+/// EXCESS_LEFT_SCALE * excess^EXCESS_LEFT_POWER, a fit to Sober's 0.0001,
+/// 0.0005 and 0.0054 left of 0.05, 0.25 and 0.5735 (see `step`).
+const EXCESS_LEFT_SCALE: f64 = 0.0264;
+const EXCESS_LEFT_POWER: f64 = 2.86;
 
 pub(crate) fn step(
     frame: &PartFrame,
@@ -153,17 +160,17 @@ pub(crate) fn step(
     let correction_limit = size.into_iter().fold(f64::INFINITY, f64::min).max(1.);
     let mut total_correction = 0.;
     let mut corrected = false;
-    // Overlap is removed over the step, not projected away at once: a Roblox
-    // client's solver leaves part of a deep overlap for the next frames. sUNC's
-    // stage-2 Hand (4x1.2x2, written 0.6235 stud into fff, a 4x1x2 anchored
-    // part) is 0.0576 stud inside it after one 60 Hz frame on a real client
-    // (MacSploit captures, 7 Dec 2026: y -221.5235 -> -220.9576 in every
-    // capture), so 0.0924 of the overlap is left per 1/60 s. A box resting on a
-    // surface keeps no visible overlap (the rest shrinks every step), and a part
-    // that is only face to face with another stays outside it, which Roblox
-    // does not count as touching (GetTouchingParts on a server: overlap under
-    // 0.0001 stud is not touching, 0.001 is).
-    let keep = RESIDUAL_OVERLAP_PER_FRAME.powf(dt * 60.);
+    // A Roblox client's solver leaves a body ALLOWED_PENETRATION inside an
+    // anchored part it overlaps and pushes out only what is deeper, most of
+    // it in one frame (Sober, observer place, 9 Dec 2026: a 4x1.2x2 box with a
+    // zero BodyVelocity placed 0.1, 0.3 and 0.6235 stud into a 4x1x2 anchored
+    // box was 0.0501, 0.0505 and 0.0554 inside it after one 60 Hz frame and
+    // 0.05 from the next frame on, so the share left grows with the depth; one placed 0.05 deep, exactly face to face
+    // or 0.01 away stayed where it was). A part only face to face with
+    // another stays outside it, which Roblox does not count as touching
+    // (GetTouchingParts on a server: overlap under 0.0001 stud is not
+    // touching, 0.001 is).
+    let frames = dt * 60.;
     let mut resting: Vec<usize> = Vec::new();
     let mut resting_normals: Vec<[f64; 3]> = Vec::new();
     for _ in 0..4 {
@@ -177,12 +184,16 @@ pub(crate) fn step(
             corrected = true;
             break;
         };
-        total_correction += depth;
-        if total_correction > correction_limit + 1e-9 {
-            return Err("overlap_correction_limit");
-        }
-        for i in 0..3 {
-            result.position[i] += depth * (1. - keep) * normal[i];
+        let excess = depth - ALLOWED_PENETRATION;
+        if excess > 1e-9 {
+            total_correction += excess;
+            if total_correction > correction_limit + 1e-9 {
+                return Err("overlap_correction_limit");
+            }
+            let keep = (EXCESS_LEFT_SCALE * excess.powf(EXCESS_LEFT_POWER - 1.)).min(1.).powf(frames);
+            for i in 0..3 {
+                result.position[i] += excess * (1. - keep) * normal[i];
+            }
         }
         result.linear = outward(result.linear, &[normal]);
         if correction(result.position, half, surfaces[index].bounds).is_some() {
@@ -343,6 +354,39 @@ mod tests {
             }
         }
     }
+    /// Sober in the observer place (9 Dec 2026): a 4x1.2x2 box with a zero
+    /// BodyVelocity placed into a 4x1x2 anchored box, read after each 60 Hz frame.
+    #[test]
+    fn an_overlap_is_pushed_out_to_a_real_clients_allowed_penetration() {
+        let fff = OrientedSurface {
+            node_id: "1:2".into(),
+            bounds: OrientedBox::new([0., 0., 0.], [2., 0.5, 1.], rove_client_core::physics::IDENTITY_ROTATION).unwrap(),
+        };
+        let servo = Some(Servo { target: [0.; 3], max_force: [4000.; 3], gain: 1250., mass: 6.72 });
+        let placed = |depth: f64| PartFrame {
+            id: 1,
+            position: [0., 1.1 - depth, 0.],
+            rotation: rove_client_core::physics::IDENTITY_ROTATION,
+            linear: [0.; 3],
+            angular: [0.; 3],
+        };
+        let surfaces = [fff];
+        // (depth placed, inside after one frame, inside after the second)
+        for (depth, first, second) in [(0.1, 0.0501, 0.05), (0.3, 0.0505, 0.05), (0.6235, 0.0554, 0.05)] {
+            let one = step(&placed(depth), [4., 1.2, 2.], 1. / 60., 196.2, servo, &surfaces).unwrap();
+            let inside = 1.1 - one.position[1];
+            assert!((inside - first).abs() < 0.0006, "{depth}: {inside}");
+            let two = step(&one, [4., 1.2, 2.], 1. / 60., 196.2, servo, &surfaces).unwrap();
+            let inside = 1.1 - two.position[1];
+            assert!((inside - second).abs() < 0.0006, "{depth}: {inside}");
+        }
+        // Shallower than the allowed penetration, face to face or apart: left alone.
+        for depth in [0.05, 0.02, 0., -0.01] {
+            let out = step(&placed(depth), [4., 1.2, 2.], 1. / 60., 196.2, servo, &surfaces).unwrap();
+            assert!((out.position[1] - (1.1 - depth)).abs() < 1e-6, "{depth}: {:?}", out.position);
+        }
+    }
+
     #[test]
     fn body_velocity_holds_its_target_exactly_within_max_force() {
         // sUNC's stage-2 Hand: mass 6.72, Velocity 0, MaxForce 4000, P 1250.
