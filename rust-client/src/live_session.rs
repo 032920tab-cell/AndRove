@@ -4540,6 +4540,10 @@ pub fn run_with_options(
         let mut ram_sample_at=Instant::now();
         let mut sync_sequence=0;
         let mut physics_sequence=0u64;
+        let mut character_send_rate=crate::send_sleep::SendRate::default();
+        let mut character_sleep=crate::send_sleep::SendSleep::default();
+        let mut character_sent_state:Option<u8>=None;
+        let mut physics_sleeping_frames=0u64;
         let mut physics_announced=false;
         let mut input_announced=false;
         let mut input_sequence=0u64;
@@ -4660,7 +4664,28 @@ pub fn run_with_options(
                         ping_writer.flush(&mut ping_responder,&mut ping_telemetry,&sender,&connection).await?;
                         let (physics_frame,character_contacts) = {
                             let mut output=physics_output.lock().map_err(|_| "physics-output-unavailable")?;
-                            (output.latest.take(),std::mem::take(&mut output.contacts))
+                            // The character goes out at the PhysicsSenderS2 rate too: a
+                            // real client walking (Sober, observer place, 8 Dec 2026)
+                            // updated the server's view of its root every 4-6 server
+                            // frames. Frames stepped in between are coalesced into the
+                            // newest one, which keeps a one-step Humanoid state.
+                            let due=output.latest.is_some() && character_send_rate.ready(accepted_at.elapsed().as_secs_f64());
+                            let mut frame=if due {output.latest.take()} else {None};
+                            // A still character sleeps like any assembly: a few sends
+                            // after it stops, then nothing until it moves (a real
+                            // client's idle character sends nothing).
+                            if let Some((f,_))=frame.as_ref() {
+                                let woken=f.pivoted || f.passed_state.is_some()
+                                    || character_sent_state!=Some(f.humanoid_state);
+                                if !character_sleep.due(crate::send_sleep::Pose{position:f.position,rotation:f.rotation,
+                                    linear:f.velocity,angular:[0.;3]},woken) {
+                                    frame=None;
+                                    physics_sleeping_frames+=1;
+                                } else {
+                                    character_sent_state=Some(f.humanoid_state);
+                                }
+                            }
+                            (frame,std::mem::take(&mut output.contacts))
                         };
                         if let Some((frame,produced_at))=physics_frame {
                             if produced_at.elapsed()>Duration::from_millis(250) {
@@ -5070,6 +5095,7 @@ pub fn run_with_options(
         report["input_lead_steps"]=json!(input_schedule.lead());
         report["input_last_steps"]=json!(input_last_steps);
         physics["stale_frames_dropped"]=json!(physics_stale_frames);
+        physics["sleeping_frames_skipped"]=json!(physics_sleeping_frames);
         physics["application"]=json!(physics_sender::APPLICATION);
         physics["channel"]=json!(physics_sender::CHANNEL);
         physics["rotation_mode"]=json!("identity_selector");
