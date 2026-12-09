@@ -94,7 +94,7 @@ fn reflected(ctx: &WorldRef, id: &str, event: &str, mut args: Vec<Json>) -> Resu
                     *value = json!({"$ref":null});
                 }
             }
-            Some(10 | 11 | 12) if value.as_f64().is_some_and(|v| v.is_finite() && v == 0.) => {}
+            Some(10 | 11 | 12) if value.as_f64().is_some_and(|v| v.is_finite() && v.fract() == 0. && (0. ..=3.).contains(&v)) => {}
             _ => {
                 return Err(error(
                     "interaction argument does not match received signature",
@@ -527,7 +527,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
         let (id, received) = node(&ctx, &value, "ProximityPrompt")?;
         let (player, encoded) = player(lua, &ctx)?;
         if received {
-            reflected(&ctx, &id, "TriggeredActionReplicated", vec![encoded])?;
+            reflected(&ctx, &id, "TriggeredActionReplicated", vec![encoded.clone()])?;
         }
         signals::fire(
             lua,
@@ -537,6 +537,12 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
             MultiValue::from_vec(vec![player.clone()]),
         )?;
         fire_prompt_service_signal(lua, &ctx, &id, "PromptTriggered", player.clone())?;
+        // A real client's trigger ends with the button's release, and the
+        // server hears both (Sober, observer place, 9 Dec 2026: Triggered and
+        // TriggerEnded by the player on the same server frame).
+        if received {
+            reflected(&ctx, &id, "TriggerEndedActionReplicated", vec![encoded])?;
+        }
         signals::fire(
             lua,
             &ctx,
@@ -590,12 +596,18 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
             }
             let (player, encoded) = player(lua, &ctx)?;
             if received {
-                if event != "MouseClick" {
-                    return Err(error(
-                        "server ClickDetector action is not implemented for this event",
-                    ));
-                }
-                reflected(&ctx, &id, "MouseActionReplicated", vec![encoded, json!(0)])?;
+                // MouseActionReplicated's action, as a Roblox server reads it
+                // (checked on a live server, 9 Dec 2026: 0 fired MouseClick,
+                // 1 MouseHoverEnter, 2 MouseHoverLeave, 3 RightMouseClick; a
+                // real client's left click, right click and hover reached the
+                // server as those four events).
+                let action = match event {
+                    "MouseClick" => 0,
+                    "MouseHoverEnter" => 1,
+                    "MouseHoverLeave" => 2,
+                    _ => 3,
+                };
+                reflected(&ctx, &id, "MouseActionReplicated", vec![encoded, json!(action)])?;
             }
             signals::fire(lua, &ctx, &id, event, MultiValue::from_vec(vec![player]))
         },

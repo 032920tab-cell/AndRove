@@ -417,7 +417,7 @@ fn text_service_reply_reaches_the_waiting_persistent_job() {
 fn interaction_effects_require_received_signature_and_keep_local_signals() {
     let mut snapshot = empty_snapshot("interaction-fixture");
     snapshot["class_event_signatures"] =
-        json!({"ProximityPrompt":{"TriggeredActionReplicated":[28]}});
+        json!({"ProximityPrompt":{"TriggeredActionReplicated":[28],"TriggerEndedActionReplicated":[28]}});
     snapshot["nodes"].as_array_mut().unwrap().extend([
         json!({"id":"prompt","class_name":"ProximityPrompt","name":"Prompt","parent":"workspace","properties":{},"received_creation_complete":true,"server_owned":true}),
         json!({"id":"a","class_name":"Part","name":"A","parent":"workspace","properties":{},"server_owned":true}),
@@ -438,6 +438,7 @@ fn interaction_effects_require_received_signature_and_keep_local_signals() {
         fired["remote_server_events"],
         json!([
             {"node":"prompt","event":"TriggeredActionReplicated","argument_types":[28],"arguments":[{"$ref":null}]},
+            {"node":"prompt","event":"TriggerEndedActionReplicated","argument_types":[28],"arguments":[{"$ref":null}]},
             {"touch":{"first":"a","second":"b","began":true}}
         ])
     );
@@ -521,7 +522,7 @@ fn fireclickdetector_fires_local_mouse_signals_without_parenting_the_detector() 
 #[test]
 fn proximity_prompt_hold_is_waited_out_before_the_trigger_replicates() {
     let mut snapshot = empty_snapshot("prompt-hold-fixture");
-    snapshot["class_event_signatures"] = json!({"ProximityPrompt":{"TriggeredActionReplicated":[28]}});
+    snapshot["class_event_signatures"] = json!({"ProximityPrompt":{"TriggeredActionReplicated":[28],"TriggerEndedActionReplicated":[28]}});
     snapshot["nodes"].as_array_mut().unwrap().push(json!({
         "id":"prompt","class_name":"ProximityPrompt","name":"Prompt","parent":"workspace",
         "received_creation_complete":true,"properties":{"HoldDuration":0.06},"server_owned":true
@@ -545,7 +546,8 @@ fn proximity_prompt_hold_is_waited_out_before_the_trigger_replicates() {
     std::thread::sleep(std::time::Duration::from_millis(60));
     let completed = command(&mut session, json!({"op":"poll","timeout_ms":10}));
     assert_eq!(completed["remote_server_events"], json!([
-        {"node":"prompt","event":"TriggeredActionReplicated","argument_types":[28],"arguments":[{"$ref":null}]}
+        {"node":"prompt","event":"TriggeredActionReplicated","argument_types":[28],"arguments":[{"$ref":null}]},
+        {"node":"prompt","event":"TriggerEndedActionReplicated","argument_types":[28],"arguments":[{"$ref":null}]}
     ]), "{completed}");
     let checked = command(&mut session, json!({"op":"execute","source":"assert(prompt_done); return table.concat(prompt_events, ',')"}));
     // The hold is waited out without pressing the button: no hold signals.
@@ -857,4 +859,36 @@ fn destroyed_instances_nothing_references_are_forgotten_over_a_long_session() {
     let again = command(&mut session, json!({"op":"execute","source":
         "return workspace.Again.Parent == workspace, #workspace.Again:GetChildren(), workspace:FindFirstChild('Map') == nil"}));
     assert_eq!(again["values"], json!([true, 0.0, true]), "{again}");
+}
+
+/// fireclickdetector on a server ClickDetector sends each event as the action
+/// a Roblox server reads from MouseActionReplicated (checked on a live server,
+/// 9 Dec 2026: 0 MouseClick, 1 MouseHoverEnter, 2 MouseHoverLeave, 3 RightMouseClick).
+#[test]
+fn fireclickdetector_sends_each_mouse_event_as_its_server_action() {
+    let mut snapshot = empty_snapshot("click-actions-fixture");
+    snapshot["class_event_signatures"] = json!({"ClickDetector":{"MouseActionReplicated":[28,10]}});
+    snapshot["nodes"].as_array_mut().unwrap().extend([
+        json!({"id":"part","class_name":"Part","name":"P","parent":"workspace","properties":{},"server_owned":true}),
+        json!({"id":"cd","class_name":"ClickDetector","name":"ClickDetector","parent":"part","properties":{},"received_creation_complete":true,"server_owned":true}),
+    ]);
+    let mut session = Session::new();
+    let initialized = command(&mut session, json!({"op":"init","snapshot":snapshot,"memory_mb":16}));
+    assert_eq!(initialized["ok"], true, "{initialized}");
+    let fired = command(&mut session, json!({"op":"execute","source":r#"
+        local cd = workspace.P.ClickDetector
+        fireclickdetector(cd)
+        fireclickdetector(cd, 0, "RightMouseClick")
+        fireclickdetector(cd, 0, "MouseHoverEnter")
+        fireclickdetector(cd, 0, "MouseHoverLeave")
+    "#}));
+    assert_eq!(fired["ok"], true, "{fired}");
+    let actions: Vec<_> = fired["remote_server_events"].as_array().unwrap().iter()
+        .map(|row| (row["event"].clone(), row["arguments"][1].clone())).collect();
+    assert_eq!(actions, vec![
+        (json!("MouseActionReplicated"), json!(0)),
+        (json!("MouseActionReplicated"), json!(3)),
+        (json!("MouseActionReplicated"), json!(1)),
+        (json!("MouseActionReplicated"), json!(2)),
+    ]);
 }

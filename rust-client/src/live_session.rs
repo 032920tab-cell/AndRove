@@ -6452,7 +6452,7 @@ mod runtime_tests {
                     id: 5,
                     name: "ProximityPrompt".into(),
                     properties: vec![],
-                    events: vec![6],
+                    events: vec![6, 7],
                     isr_properties: vec![],
                     unknown_u16: 0,
                 },
@@ -6524,6 +6524,12 @@ mod runtime_tests {
                     id: 6,
                     class: 5,
                     name: "TriggeredActionReplicated".into(),
+                    arguments: vec![argument(69)],
+                },
+                EventDesc {
+                    id: 7,
+                    class: 5,
+                    name: "TriggerEndedActionReplicated".into(),
                     arguments: vec![argument(69)],
                 },
             ],
@@ -6648,6 +6654,10 @@ mod runtime_tests {
             reflected.payload,
             vec![131, 7, 1, 6, 0, 0, 0, 6, 0, 1, 2, 0, 0, 0, 0]
         );
+        // The trigger is followed by its end, as a real client's release.
+        assert!(world.ready_rpc_outbound.iter().any(|packet| {
+            packet.kind == RpcOutboundKind::ServerEvent && packet.payload.get(7) == Some(&7)
+        }));
         let touch = world
             .ready_rpc_outbound
             .iter()
@@ -6667,10 +6677,10 @@ mod runtime_tests {
         expected.extend(5f64.to_le_bytes());
         expected.push(0);
         assert_eq!(call.payload, expected);
-        assert_eq!(world.ready_rpc_outbound.len(), 6);
+        assert_eq!(world.ready_rpc_outbound.len(), 7);
         assert_eq!(world.rpc.as_ref().unwrap().pending_len(), 1);
         world.flush_rpc_outbound().unwrap();
-        assert_eq!(world.ready_rpc_outbound.len(), 6);
+        assert_eq!(world.ready_rpc_outbound.len(), 7);
 
         world.ready_rpc_outbound.clear();
         let mut response = vec![131, 7, 1, 3, 0, 0, 0, 1, 0, 2, 3, 2, 6];
@@ -7306,5 +7316,6 @@ mod rejected_packet_reason_tests {
         assert_eq!(reasons.get("other"), Some(&10));
     }
 }
+
 
 
