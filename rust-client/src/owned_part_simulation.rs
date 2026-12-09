@@ -544,7 +544,9 @@ impl Simulation {
                 }
             }
         }
-        self.wake_granted(owner, view, parents, scope, now, &mut output);
+        if owner.legacy_pv_confirmed {
+            self.wake_granted(owner, view, parents, scope, now, &mut output);
+        }
         output.written = authored.iter().filter_map(|id| self.bodies.get(id)).map(|b| b.frame.id).collect();
         if self.bodies.is_empty() {
             output.contacts = self.owned_report(now);
@@ -845,6 +847,11 @@ mod scene_cache_tests {
         let mut sim = Simulation::default();
         let mut owner = OwnedPartPoses::default();
         sim.observe_scene_actions(&rows);
+        // Until the server's own records show legacy PV, nothing it handed
+        // over is sent.
+        let step = sim.advance(&mut owner, &store.view(), &parents, 9, true, 0.99);
+        assert!(step.parts.is_empty());
+        owner.legacy_pv_confirmed = true;
         let sent: Vec<usize> = (0..30).map(|i| {
             let step = sim.advance(&mut owner, &store.view(), &parents, 9, true, 1. + i as f64 / 60.);
             assert!(step.parts.iter().all(|p| p.id == 1u64 << 32 | 7 && p.position == [0., -255., 252.] && p.linear == [0.; 3]));

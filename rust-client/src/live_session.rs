@@ -2006,6 +2006,7 @@ impl ReceivedWorld {
             &mut self.server_network_owner,
         )
         .unwrap_or(u64::MAX);
+        self.owned_parts.legacy_pv_confirmed = self.core.instance_state_legacy_pv_confirmed();
         let simulated = self.owned_parts.advance(
             &view,
             &self.rpc_class_parents,

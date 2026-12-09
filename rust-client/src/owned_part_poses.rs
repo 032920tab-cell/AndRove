@@ -31,6 +31,11 @@ struct TopologyCache {
 #[derive(Default)]
 pub(crate) struct OwnedPartPoses {
     pub python_submitted_model: bool,
+    /// The server's own records show legacy PV: parts it hands over are sent
+    /// only then (an AdaptivePV server such as Crossroads ends the session on
+    /// a legacy record, and a part handed over at spawn would go out before
+    /// any record arrived).
+    pub legacy_pv_confirmed: bool,
     pending: BTreeMap<String, Value>,
     topology: RefCell<TopologyCache>,
     accepted: u64,

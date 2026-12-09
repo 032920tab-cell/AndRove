@@ -1229,8 +1229,10 @@ fn live_receiver_fixes_the_pv_format_and_never_publishes_an_undecodable_pv() {
     let mut receiver = Receiver::default();
     receiver.configure(true);
     receiver.set_lenient(true);
-    // The received config announces legacy PV and nothing contradicts it yet.
+    // The received config announces legacy PV and nothing contradicts it yet,
+    // but nothing confirms it either.
     assert!(receiver.legacy_pv_sendable());
+    assert!(!receiver.legacy_pv_confirmed());
     // Adaptive-only records prove the connection's format.
     for step in 0..3u32 {
         let prepared = receiver
@@ -1245,6 +1247,7 @@ fn live_receiver_fixes_the_pv_format_and_never_publishes_an_undecodable_pv() {
     // Such a server reads this client's PV as AdaptivePV: a legacy record
     // would end the session with DisconnectReceivePacketError (260).
     assert!(!receiver.legacy_pv_sendable());
+    assert!(!receiver.legacy_pv_confirmed());
 
     // A body that only fits the legacy reader (flags 0xe1: no position, no
     // velocities, rotation selector 1) is not a legacy record on an adaptive
