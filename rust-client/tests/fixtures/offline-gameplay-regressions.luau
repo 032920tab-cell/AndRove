@@ -68,7 +68,24 @@ box:Destroy()
 waitFrames(40)
 checksum += height(top, 1000)
 assert(#top:GetTouchingParts() == 1 and top:GetTouchingParts()[1] == floor)
+
+-- A fast trigger crosses the sleeping box between client frame samples.
+local trigger = block(scope, 1000, false, 1)
+trigger.CanCollide = false
+trigger.CFrame = trigger.CFrame - Vector3.new(5,0,0)
+local entered, exited = 0, 0
+trigger.Touched:Connect(function(other)
+    if other == top then entered += 1 end
+end)
+trigger.TouchEnded:Connect(function(other)
+    if other == top then exited += 1 end
+end)
+trigger.AssemblyLinearVelocity = Vector3.new(600,0,0)
+waitFrames(6)
+assert(entered == 1 and exited == 1, "trigger events: "..entered.."/"..exited)
+checksum += height(top, 1000)
+assert(#top:GetTouchingParts() == 1)
 scope:Destroy()
-assert(frames == 212 and checksum == 7037)
+assert(frames == 218 and checksum == 8037)
 print('ROVE_BENCH_WORK {"frames":'..frames..',"checksum":'..checksum..'}')
 return checksum

@@ -182,6 +182,8 @@ enum PartSlot {
 struct Scene {
     slots: Vec<PartSlot>,
     fixed: Vec<StaticCollider>,
+    // Only non-blocking sensors need a second check for a fast crossing.
+    triggers: Vec<usize>,
     dynamic: Vec<DynamicPart>,
     sparse: Vec<Arc<str>>,
 }
@@ -260,6 +262,9 @@ fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut Surfa
                 }
                 Some(true) => if let Some(part) = fixed_part(ctx, scan, id, surfaces) {
                     let slot = PartSlot::Fixed(scene.fixed.len());
+                    if !part.can_collide {
+                        scene.triggers.push(scene.fixed.len());
+                    }
                     scene.fixed.push(part);
                     slot
                 } else { PartSlot::Omitted },
@@ -294,7 +299,15 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
                 }
                 (PartSlot::Fixed(i), Some(true)) => {
                     if let Some(part) = fixed_part(ctx, scan, &scan.parts[index].0, &mut st.surfaces) {
-                        Rc::make_mut(scene).fixed[i] = part;
+                        let scene = Rc::make_mut(scene);
+                        if part.can_collide != scene.fixed[i].can_collide {
+                            if part.can_collide {
+                                scene.triggers.retain(|&index| index != i);
+                            } else {
+                                scene.triggers.push(i);
+                            }
+                        }
+                        scene.fixed[i] = part;
                     } else {
                         rebuild = true;
                     }
@@ -1860,6 +1873,7 @@ struct SimulatedAssembly {
     root_id: String,
     character_id: Option<String>,
     humanoid_id: Option<String>,
+    step_start: [f64; 3],
     pos: [f64; 3],
     rot: [f64; 9],
     lin_vel: [f64; 3],
@@ -2022,6 +2036,11 @@ fn run_simulation(
         let state = state_rc.borrow();
         let paths: Vec<_> = unanchored_candidates.iter().take(MAX_SIMULATED_ASSEMBLIES)
             .filter_map(|id| {
+                // A non-blocking trigger can report overlap without
+                // turning a sleeping stack back into a dynamic load.
+                if read_bool(ctx, id, "CanCollide") == Some(false) {
+                    return None;
+                }
                 let mut bounds = part_world_aabb(ctx, id)?;
                 let mut velocity = read_vec3_prop(ctx, id, "AssemblyLinearVelocity").unwrap_or_default();
                 velocity[1] -= gravity * dt;
@@ -2330,6 +2349,7 @@ fn run_simulation(
             root_id: root_part,
             character_id,
             humanoid_id,
+            step_start: root_pos,
             pos: root_pos,
             rot: root_rot,
             lin_vel: adj_lin_vel,
@@ -2408,6 +2428,7 @@ fn run_simulation(
             apply_constraint_actuators(mc, &mut assemblies, h);
         }
         for asm in &mut assemblies {
+            asm.step_start = asm.pos;
             step_assembly_substep(
                 ctx,
                 asm,
@@ -2425,6 +2446,7 @@ fn run_simulation(
         for mc in &mech_constraints {
             project_mechanical_constraint(mc, &mut assemblies);
         }
+        swept_trigger_contacts(&assemblies, &scene, &touch_candidates, &mut substep_contacts);
     }
 
     let destroy_height = read_fallen_parts_destroy_height(ctx, world_root_id);
@@ -2630,6 +2652,94 @@ fn run_simulation(
     )?;
 
     Ok(())
+}
+
+/// Intersect the three time intervals in which two translating boxes
+/// overlap. A broad swept box by itself would report diagonal near misses.
+fn crosses(start: Aabb3, delta: [f64; 3], other: Aabb3) -> bool {
+    let (mut enter, mut leave) = (0.0_f64, 1.0_f64);
+    for (axis, speed) in delta.into_iter().enumerate() {
+        let low = other.min[axis] - start.max[axis];
+        let high = other.max[axis] - start.min[axis];
+        if low > speed.max(0.) || high < speed.min(0.) {
+            return false;
+        }
+        if speed != 0. {
+            let (a, b) = (low / speed, high / speed);
+            enter = enter.max(a.min(b));
+            leave = leave.min(a.max(b));
+            if enter > leave {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Sweep after solving walls, so an unreachable trigger behind a barrier
+// cannot fire. These pairs produce events but never a collision impulse.
+fn swept_trigger_contacts(
+    bodies: &[SimulatedAssembly],
+    scene: &Scene,
+    passive: &[TouchCandidate],
+    contacts: &mut BTreeSet<(String, String)>,
+) {
+    for (index, body) in bodies.iter().enumerate() {
+        let moved = body.step_start != body.pos;
+        if !body.can_touch || (body.can_collide && (!moved
+            || (scene.triggers.is_empty() && passive.is_empty())))
+        {
+            continue;
+        }
+        let delta = sub3(body.pos, body.step_start);
+        for member in body.members.iter().filter(|m| m.can_touch) {
+            let (pos, rot) = compose_frame(body.step_start, body.rot, member.rel_pos, member.rel_rot);
+            let start = Aabb3::from_center_extents(pos, world_extents(&rot, member.half_size));
+            if !body.can_collide {
+                // Compare moving triggers in the other body's reference
+                // frame. Crossing the same spot at different times is a miss.
+                for (j, other) in bodies.iter().enumerate() {
+                    if !other.can_touch || (!other.can_collide && j <= index) {
+                        continue;
+                    }
+                    let relative = sub3(delta, sub3(other.pos, other.step_start));
+                    if relative == [0.; 3] {
+                        continue;
+                    }
+                    for target in other.members.iter().filter(|m| m.can_touch) {
+                        let (pos, rot) = compose_frame(other.step_start, other.rot,
+                            target.rel_pos, target.rel_rot);
+                        let bounds = Aabb3::from_center_extents(pos, world_extents(&rot, target.half_size));
+                        if crosses(start, relative, bounds) {
+                            insert_ordered_pair(contacts, &member.id, &target.id);
+                        }
+                    }
+                }
+            }
+            if !moved {
+                continue;
+            }
+            let mut test = |col: &StaticCollider| {
+                if col.can_touch && crosses(start, delta, col.bounds) {
+                    insert_ordered_pair(contacts, &member.id, &col.id);
+                }
+            };
+            if body.can_collide {
+                for &index in &scene.triggers {
+                    test(&scene.fixed[index]);
+                }
+            } else {
+                for col in &scene.fixed {
+                    test(col);
+                }
+            }
+            for target in passive {
+                if crosses(start, delta, target.bounds) {
+                    insert_ordered_pair(contacts, &member.id, target.id);
+                }
+            }
+        }
+    }
 }
 
 // A later collider can shorten a sweep, invalidating all tentative hits
@@ -6697,6 +6807,112 @@ mod tests {
     }
 
     #[test]
+    fn fast_contacts_use_the_resolved_path_and_current_sensor_flags() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            function panel(x,z,label,solid)
+                local p = Instance.new("Part",workspace)
+                p.Size = Vector3.new(0.25,3,0.25)
+                p.Anchored, p.CanCollide = true, solid
+                p.CFrame = CFrame.new(x,20,z)
+                p.Touched:Connect(function(other)
+                    if other == box then table.insert(hits,label) end
+                end)
+                return p
+            end
+            hits = {}
+            front = panel(3,0,"front",true)
+            back = panel(7,0,"back",false)
+            wall = panel(5,0,"wall",true)
+            wall.CanTouch = false
+            middle = panel(5,5,"middle",false)
+            offpath = panel(6,1,"offpath",false)
+            box = Instance.new("Part",workspace)
+            box.Size = Vector3.new(1,1,1)
+            box.CFrame = CFrame.new(-10,20,0)
+            workspace:StepPhysics(1/60)
+            front.CanCollide = false
+            box.CFrame = CFrame.new(0,20,0)
+            box.AssemblyLinearVelocity = Vector3.new(600,0,0)
+            workspace:StepPhysics(1/60)
+            assert(box.Position.X > 4 and box.Position.X < 5)
+            box.Anchored = true
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        lua.load(r#"
+            assert(table.concat(hits,",") == "front", "blocked hit "..table.concat(hits,","))
+            hits = {}
+            wall.CFrame = CFrame.new(50,20,0)
+            box.Anchored = false
+            box.CFrame = CFrame.new(0,20,0)
+            box.AssemblyLinearVelocity = Vector3.new(600,0,600)
+            workspace:StepPhysics(1/60)
+            box.Anchored = true
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        lua.load("assert(table.concat(hits,',')=='middle', 'diagonal: '..table.concat(hits,','))")
+            .exec().unwrap();
+    }
+
+    #[test]
+    fn fast_triggers_overlap_only_if_both_arrive_at_the_same_time() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            function moving(x,z,vx,vz)
+                local p = Instance.new("Part", workspace)
+                p.Size = Vector3.new(1,1,1)
+                p.CanCollide = false
+                p.CFrame = CFrame.new(x,50,z)
+                p.AssemblyLinearVelocity = Vector3.new(vx,0,vz)
+                return p
+            end
+            box = moving(-5,0,600,0)
+            ontime = moving(0,-5,0,600)
+            late = moving(0,-9,0,600)
+            hits = {}
+            box.Touched:Connect(function(p) table.insert(hits,p) end)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+        lua.load("assert(#hits == 1 and hits[1] == ontime, 'hits: '..#hits)").exec().unwrap();
+    }
+
+    #[test]
+    fn fast_trigger_crossing_a_resting_box_reports_one_transient_contact() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            box = Instance.new("Part", workspace)
+            box.CFrame = CFrame.new(0,6,0)
+            box.Size = Vector3.new(2,2,2)
+            box.AssemblyLinearVelocity = Vector3.new(0,-1,0)
+            events = {}
+            box.Touched:Connect(function(p)
+                if p == trigger then table.insert(events,"enter") end
+            end)
+            box.TouchEnded:Connect(function(p)
+                if p == trigger then table.insert(events,"exit") end
+            end)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 40, 1./60.);
+        lua.load(r#"
+            trigger = Instance.new("Part", workspace)
+            trigger.Size = Vector3.new(1,1,1)
+            trigger.CanCollide = false
+            trigger.CFrame = CFrame.new(-5,1,0)
+            trigger.AssemblyLinearVelocity = Vector3.new(600,0,0)
+        "#).exec().unwrap();
+        let state = ensure_state(&lua);
+        let sleeping = state.borrow().sleeping.len();
+        pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+        assert_eq!(state.borrow().sleeping.len(), sleeping);
+        lua.load(r#"
+            assert(trigger.Position.X > 10)
+            assert(math.abs(box.Position.Y-1)<0.001)
+            assert(#box:GetTouchingParts()==1)
+            assert(table.concat(events,",")=="enter,exit", "events: "..table.concat(events,","))
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn touched_and_touch_ended_signals_fire_on_collision_and_separation() {
         let (lua, ctx, sched) = setup_world(vec![json!({
             "id":"sensor","class_name":"Part","name":"Sensor","parent":"ws",
@@ -7295,8 +7511,8 @@ mod tests {
             .into_function().unwrap();
         lua.globals().set("test_scene", script).unwrap();
         lua.load("task.spawn(function() completed_checksum = test_scene() end)").exec().unwrap();
-        pump_frames(&lua, &ctx, &sched, 216, 1./60.);
-        lua.load("assert(completed_checksum == 7037)").exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 222, 1./60.);
+        lua.load("assert(completed_checksum == 8037)").exec().unwrap();
     }
 
     #[test]
