@@ -4278,6 +4278,22 @@ fn get_property_from_entry(
     if key == "Anchored" && class_name == "Terrain" {
         return Ok(json!(true));
     }
+    // AnimationConstraint exposes the old Motor6D read API as live views,
+    // never cached copies: attachments may move, change frame or disappear.
+    if class_name == "AnimationConstraint" && matches!(key, "Part0" | "Part1" | "C0" | "C1") {
+        let slot = if matches!(key, "Part0" | "C0") { "Attachment0" } else { "Attachment1" };
+        let attachment = get_property_from_entry(world, id, slot, entry).ok()
+            .and_then(|value| ref_id(&value))
+            .filter(|id| world.nodes.is_live(id) &&
+                world.nodes.class_name(id).is_some_and(|c| class_is_a(c, "Attachment")));
+        if let Some(att) = attachment {
+            if key.starts_with('C') {
+                return get_property_from_world(world, &att, "CFrame");
+            }
+            return Ok(world.nodes.parent(&att).flatten().map_or(Json::Null, |p| json!({"$ref": p})));
+        }
+        return constructor_default(class_name, key).map(|(value, _)| value);
+    }
     // Humanoid.RootPart is not replicated: Roblox derives it from the
     // character's HumanoidRootPart.
     if key == "RootPart" && class_name == "Humanoid" {

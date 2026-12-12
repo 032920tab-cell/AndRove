@@ -16,6 +16,32 @@ fn fixture() -> WorldRef {
 }
 
 #[test]
+fn animation_constraint_views_follow_live_attachments_and_reparenting() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local a, b = Instance.new("Part"), Instance.new("Part")
+        local x, y = Instance.new("Attachment", a), Instance.new("Attachment", b)
+        x.Position, y.Position = Vector3.new(1,2,3), Vector3.new(-3,4,1)
+        local joint = Instance.new("AnimationConstraint", b)
+        assert(joint.Part0 == nil and joint.C0 == CFrame.identity)
+        joint.Attachment0, joint.Attachment1 = x, y
+        assert(joint.Part0 == a and joint.Part1 == b, "parents")
+        assert(joint.C0 == x.CFrame and joint.C1 == y.CFrame, "frames")
+        x.CFrame = CFrame.Angles(0,1,2)
+        y.Parent = a
+        assert(joint.C0 == x.CFrame and joint.Part1 == a, "live update")
+        assert(not pcall(function() joint.C0 = CFrame.identity end), "C0 is read only")
+        assert(not pcall(function() joint.Part1 = b end), "Part1 is read only")
+        joint.Attachment0 = nil
+        y:Destroy()
+        assert(joint.Part0 == nil and joint.C0 == CFrame.identity, "unset")
+        assert(joint.Part1 == nil and joint.C1 == CFrame.identity, "destroyed")
+    "#).exec()
+}
+
+#[test]
 fn drag_reference_uses_pivot_offsets_and_current_attachment_world_pose() -> mlua::Result<()> {
     let lua = Lua::new();
     let world = fixture();
