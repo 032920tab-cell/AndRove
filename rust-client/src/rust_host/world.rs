@@ -41,7 +41,7 @@ pub(crate) use world_pose_batch::{
 };
 #[path = "world_model_scale.rs"]
 mod world_model_scale;
-pub(crate) use world_model_scale::apply_scale_batch;
+pub(crate) use world_model_scale::{apply_scale_batch, commit_mesh};
 #[path = "world_nodes.rs"]
 mod world_nodes;
 #[path = "world_snapshot_meta.rs"]
@@ -4220,6 +4220,11 @@ pub(crate) fn get_property_from_world(world: &World, id: &str, key: &str) -> mlu
         .entry(id)
         .ok_or_else(|| mlua::Error::RuntimeError("instance is not in this world".into()))?;
     let result = get_property_from_entry(world, id, key, entry);
+    // An applied mesh can replace a received triangle set with hulls or
+    // box physics. Treat its null override as absent in all spatial queries.
+    if key == "CollisionGeometry" && matches!(&result, Ok(Json::Null)) {
+        return Err(mlua::Error::RuntimeError("no decoded collision geometry".into()));
+    }
     // One name of an asset address that holds nothing of its own reads through the other
     // (`SoundId` through `AudioContent`), ahead of any class default. Only text, a Content
     // value or a failed read can be an address, so every other read skips the name check.

@@ -324,7 +324,7 @@ impl Body {
                 .ok_or_else(|| err("decoded collision mesh vertex count is invalid"))?;
             charge(work, raw.len())?;
             let mut body = Self::mesh(
-                mesh_world_points(ctx, id, raw)?,
+                mesh_world_points(ctx, id, raw, data["local_scaled"] == true)?,
                 &data,
                 actual_frame.position,
                 work,
@@ -1608,7 +1608,7 @@ fn sweep_world(
                                         .ok_or_else(|| err("Terrain vertex count is invalid"))?;
                                     charge(&mut work, raw.len())?;
                                     let target = Body::mesh(
-                                        mesh_world_points(ctx, candidate, raw)?,
+                                        mesh_world_points(ctx, candidate, raw, false)?,
                                         &data,
                                         [0.; 3],
                                         &mut work,

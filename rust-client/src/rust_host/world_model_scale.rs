@@ -69,6 +69,58 @@ pub(super) fn check_actor_clone_journal(
     Ok(())
 }
 
+/// Commit all validated ApplyMesh fields together. In particular, no
+/// Changed observer can see the new asset with the old collision data.
+pub(crate) fn commit_mesh(
+    ctx: &WorldRef,
+    id: &str,
+    fields: JsonMap<String, Json>,
+) -> mlua::Result<()> {
+    let error = || mlua::Error::RuntimeError("ApplyMesh mutation budget exceeded".into());
+    let mut w = ctx.borrow_mut();
+    let actor = w.local_namespace.starts_with("local:actor:");
+    let existing = match w.effects.get("mutations") {
+        None => None,
+        Some(Json::Array(rows)) => Some(rows),
+        _ => return Err(error()),
+    };
+    if existing.map_or(0, Vec::len) + fields.len() > if actor { 4096 } else { 16_384 } {
+        return Err(error());
+    }
+    let mut budget = Budget {
+        used: 0,
+        limit: if actor { 1024 * 1024 } else { 8 * 1024 * 1024 },
+    };
+    if actor {
+        if let Some(existing) = existing {
+            serde_json::to_writer(&mut budget, existing).map_err(|_| error())?;
+        }
+    }
+    let mut revision = w.local_revision;
+    let mut base = w.nodes.local_revision(id).unwrap_or_default();
+    let mut rows = Vec::with_capacity(fields.len());
+    for (key, value) in &fields {
+        revision = revision.wrapping_add(1).max(1);
+        let mut row = json!({"kind":"set", "id":id, "property":key, "value":value});
+        if actor {
+            row["_base_local_revision"] = json!(base);
+            row["_result_local_revision"] = json!(revision);
+            base = revision;
+        }
+        rows.push(row);
+    }
+    serde_json::to_writer(&mut budget, &rows).map_err(|_| error())?;
+    let data = w.nodes.data_mut(id).ok_or_else(|| mlua::Error::RuntimeError("Missing MeshPart".into()))?;
+    for (key, value) in fields {
+        data.local_overrides.insert(key, value);
+    }
+    data.local_revision = revision;
+    w.local_revision = revision;
+    w.effects.entry("mutations").or_insert_with(|| Json::Array(vec![]))
+        .as_array_mut().unwrap().extend(rows);
+    Ok(())
+}
+
 pub(crate) fn apply_scale_batch(
     ctx: &WorldRef,
     writes: &[PoseWrite],

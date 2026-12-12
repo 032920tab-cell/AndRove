@@ -483,7 +483,7 @@ fn mesh_vertices_follow_local_part_pose_and_size_edits() {
     node.local_overrides
         .insert("Size".into(), json!({"$vector3":[4,2,2]}));
     let world: WorldRef = Rc::new(RefCell::new(world));
-    let points = super::mesh_world_points(&world, "mesh", &[json!([1, 0, 0])]).unwrap();
+    let points = super::mesh_world_points(&world, "mesh", &[json!([1, 0, 0])], false).unwrap();
     assert_eq!(points, vec![[12.0, 0.0, 0.0]]);
 }
 
@@ -1907,6 +1907,122 @@ fn mesh_part(id: &str, name: &str, vertices: &[[f64; 3]], faces: &[[usize; 3]]) 
             "CollisionGeometry":{"kind":"triangle_mesh","vertices":vertices,"triangles":faces}
         }
     })
+}
+
+#[test]
+fn apply_mesh_rejects_invalid_geometry_and_clones_keep_local_shape() -> mlua::Result<()> {
+    let (v, f) = mesh_box([0., 0., 0.], 1., 0, false);
+    let mut source = mesh_part("source", "GoodMesh", &v, &f);
+    source["properties"]["TextureID"] = json!("rbxassetid://5");
+    let mut bad = mesh_part("bad", "BadMesh", &v, &[[0,1,20]]);
+    bad["properties"]["TextureID"] = json!("rbxassetid://6");
+    let (lua, world) = spatial_test_world(vec![source, bad]);
+    lua.load(r#"
+        local active = workspace.GoodMesh
+        local bad = workspace.BadMesh
+        local dst = Instance.new("MeshPart",workspace)
+        dst.Name = "Receiver"
+        dst.Anchored = true
+        dst.Size = Vector3.new(4,4,8)
+        dst.CFrame = CFrame.new(20,0,0)
+        active.CFrame = CFrame.new(0,12,0)*CFrame.Angles(0,0,math.pi/2)
+        active.Size = Vector3.new(10,5,20)
+        dst:ApplyMesh(active)
+        assert(dst.TextureID == "rbxassetid://5")
+        assert(not pcall(function() dst:ApplyMesh(bad) end))
+        assert(dst.TextureID == "rbxassetid://5")
+        bad:Destroy()
+        active:Destroy()
+        local duplicate = dst:Clone()
+        duplicate.CFrame = CFrame.new(30,0,0)*CFrame.Angles(math.pi/2,0,0)
+        duplicate.Parent = workspace
+        local third = Instance.new("MeshPart", workspace)
+        third.Anchored = true
+        third.Size, third.Position = Vector3.new(4,8,4), Vector3.new(40,0,0)
+        third:ApplyMesh(duplicate)
+        local function hit(x, height)
+            local result = workspace:Raycast(Vector3.new(x,10,0),Vector3.new(0,-20,0))
+            assert(result and math.abs(result.Position.Y-height)<0.001, "mesh height at "..x)
+        end
+        hit(20,1)
+        hit(30,2)
+        hit(40,2)
+        duplicate:Destroy()
+        hit(40,2)
+    "#).exec()?;
+    assert!(!world.borrow().nodes.is_live("bad"));
+    Ok(())
+}
+
+#[test]
+fn apply_mesh_transfers_geometry_and_mass_without_changing_target_pose() -> mlua::Result<()> {
+    let (v, f) = mesh_box([0., 0., 0.], 1., 0, false);
+    let mut source = mesh_part("source", "SourceMesh", &v, &f);
+    let props = &mut source["properties"];
+    props["MeshId"] = json!("rbxassetid://1234");
+    props["TextureID"] = json!("rbxassetid://999");
+    props["RenderFidelity"] = json!({"$enum":{"type":"RenderFidelity","value":1}});
+    props["CollisionFidelity"] = json!({"$enum":{"type":"CollisionFidelity","value":1}});
+    props["FluidFidelityInternal"] = json!({"$enum":{"type":"FluidFidelity","value":1}});
+    props["InitialSize"] = json!({"$vector3":[4,4,4]});
+    props["UnscaledVolume"] = json!(8);
+    props["UnscaledCofm"] = json!({"$vector3":[0.25,0,0]});
+    props["AeroMeshData"] = json!({"$bytes_hex":"010203"});
+    let (lua, world) = spatial_test_world(vec![source]);
+    let sched = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &sched)?;
+    lua.load(r#"
+        src = workspace.SourceMesh
+        dst = Instance.new("MeshPart", workspace)
+        dst.Anchored = true
+        dst.CFrame = CFrame.new(30,0,0)
+        dst.Size = Vector3.new(8,4,4)
+        dst.Material = Enum.Material.Plastic
+        dst.TextureID = "rbxassetid://111"
+        dst.Color = Color3.new(1,0,0)
+        local function ray(x)
+            return workspace:Raycast(Vector3.new(x,10,0),Vector3.new(0,-20,0))
+        end
+        local baseMass = dst.Mass
+        assert(math.abs(ray(30).Distance - 8) < 0.001, "original box")
+        events = 0
+        observer = dst:GetPropertyChangedSignal("MeshId"):Connect(function()
+            assert(dst.TextureID == "rbxassetid://999" and dst.MeshSize == Vector3.new(4,4,4))
+            events += 1
+        end)
+        dst:ApplyMesh(src)
+        assert(dst.MeshId == "rbxassetid://1234" and dst.MeshContent.Uri == dst.MeshId, "mesh")
+        assert(dst.TextureID == "rbxassetid://999" and dst.TextureContent.Uri == dst.TextureID, "texture")
+        assert(dst.RenderFidelity == Enum.RenderFidelity.Precise, "render")
+        assert(dst.CollisionFidelity == Enum.CollisionFidelity.Hull, "collision")
+        assert(dst.FluidFidelity == Enum.FluidFidelity.UseCollisionGeometry, "fluid")
+        assert(dst.Size == Vector3.new(8,4,4) and dst.Position == Vector3.new(30,0,0))
+        assert(dst.Color == Color3.new(1,0,0) and dst.Material == Enum.Material.Plastic)
+        assert(math.abs(baseMass / dst.Mass - 8) < 0.001, "mass")
+        assert(math.abs(ray(30).Distance - 9) < 0.001 and ray(33) == nil, "new shape")
+        dst:ApplyMesh(src)
+        dst:ApplyMesh(dst)
+        dst.Position = Vector3.new(50,0,0)
+        dst.Size = Vector3.new(8,8,4)
+        assert(ray(30) == nil and math.abs(ray(50).Distance - 8) < 0.001, "moved mesh")
+        src.TextureID = "rbxassetid://777"
+        assert(dst.TextureID == "rbxassetid://999" and src.TextureID == "rbxassetid://777")
+        assert(not pcall(function() dst:ApplyMesh(Instance.new("Part")) end))
+        assert(dst.TextureID == "rbxassetid://999")
+    "#).exec()?;
+    let value = lua.globals().get::<mlua::Value>("dst")?;
+    let id = super::world::instance_id(&value).unwrap();
+    assert_eq!(super::world::get_property(&world, &id, "AeroMeshData")?, json!({"$bytes_hex":"010203"}));
+    let report = super::super::scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_millis(100));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    lua.load(r#"
+        assert(events == 1, "MeshId change count: "..events)
+        observer:Disconnect()
+        dst:ApplyMesh(Instance.new("MeshPart"))
+        assert(dst.MeshId == "" and dst.TextureID == "" and dst.MeshSize == Vector3.zero)
+        local hit = workspace:Raycast(Vector3.new(53,10,0),Vector3.new(0,-20,0))
+        assert(hit and hit.Instance == dst and math.abs(hit.Distance - 6)<0.001, "reset to box")
+    "#).exec()
 }
 
 #[test]

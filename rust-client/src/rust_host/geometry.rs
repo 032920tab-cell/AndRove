@@ -11,6 +11,8 @@ use super::{
 
 #[path = "geometry_part_queries.rs"]
 mod part_queries;
+#[path = "apply_mesh.rs"]
+mod apply_mesh;
 #[path = "terrain_materials.rs"]
 mod terrain_materials;
 #[path = "assembly_inertia.rs"]
@@ -342,7 +344,7 @@ fn original_property(ctx: &WorldRef, id: &str, key: &str) -> Option<Json> {
         .and_then(|properties| properties.get(key))
         .cloned()
 }
-fn mesh_world_points(ctx: &WorldRef, id: &str, vertices: &[Json]) -> mlua::Result<Vec<[f64; 3]>> {
+fn mesh_world_points(ctx: &WorldRef, id: &str, vertices: &[Json], local_scaled: bool) -> mlua::Result<Vec<[f64; 3]>> {
     let (change_pose, change_size) = {
         let w = ctx.borrow();
         let n = w
@@ -371,16 +373,22 @@ fn mesh_world_points(ctx: &WorldRef, id: &str, vertices: &[Json]) -> mlua::Resul
         }
         points.push(p)
     }
-    if !change_pose && !change_size {
+    if !change_pose && !change_size && !local_scaled {
         return Ok(points);
     }
-    let before = read_frame(
-        &original_property(ctx, id, "CFrame")
-            .ok_or_else(|| err("decoded geometry source pose is unavailable"))?,
-    )?;
+    let before = if local_scaled {
+        CFrameValue::new([0.; 3], IDENTITY_ROT)
+    } else {
+        read_frame(
+            &original_property(ctx, id, "CFrame")
+                .ok_or_else(|| err("decoded geometry source pose is unavailable"))?,
+        )?
+    };
     let after = read_frame(&world::get_property(ctx, id, "CFrame")?)?;
     let mut scale = [1.; 3];
-    if change_size {
+    if local_scaled {
+        scale = point(&world::get_property(ctx, id, "Size")?)?;
+    } else if change_size {
         let old = point(
             &original_property(ctx, id, "Size")
                 .ok_or_else(|| err("decoded geometry source Size is unavailable"))?,
@@ -444,7 +452,7 @@ fn ray_mesh(
     if *work > 1_000_000 {
         return Err(err("ray query geometry work limit exceeded"));
     }
-    let points = mesh_world_points(ctx, id, vertices)?;
+    let points = mesh_world_points(ctx, id, vertices, data["local_scaled"] == true)?;
     let mut tris = Vec::with_capacity(triangles.len());
     for triangle in triangles {
         let a = triangle
@@ -2020,8 +2028,9 @@ fn has_collision_geometry_fast(world: &world::World, id: &str) -> bool {
     }
     if world.nodes.projected(id).is_none() {
         return world.nodes.peek(id).is_some_and(|node| {
-            node.local_overrides.contains_key("CollisionGeometry")
-                || node.properties.contains_key("CollisionGeometry")
+            node.local_overrides.get("CollisionGeometry")
+                .or_else(|| node.properties.get("CollisionGeometry"))
+                .is_some_and(|v| !v.is_null())
         });
     }
     world::get_property_from_world(world, id, "CollisionGeometry").is_ok()
@@ -7233,6 +7242,7 @@ pub(crate) mod terrain_voxels {
 pub(crate) use terrain_voxels::{terrain_has_sparse_voxels, terrain_solid_aabb_near};
 
 pub fn install(_lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    world::register_method(ctx, "MeshPart", "ApplyMesh", apply_mesh::apply);
     part_queries::install(ctx);
     part_velocity::install(ctx);
     assembly_inertia::install(ctx);
