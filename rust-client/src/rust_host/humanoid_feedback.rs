@@ -144,19 +144,18 @@ fn prepare<'a>(ctx: &WorldRef, feedback: &'a Json) -> mlua::Result<Option<Observ
                         })
                 })
                 .ok_or_else(|| err("physics feedback velocity must be finite and bounded"))?;
-            let primary = property(ctx, &character, "PrimaryPart")
-                .ok()
-                .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned));
-            let valid = ctx.borrow().nodes.get(root).is_some_and(|n| {
-                !n.destroyed
-                    && n.parent.as_deref() == Some(character.as_str())
-                    && (n.name == "HumanoidRootPart" || primary.as_deref() == Some(root))
-            });
+            // A live non-part (for example Workspace) could never have been
+            // a character root. Reject the malformed observation atomically.
+            if ctx.borrow().nodes.is_live(root) && !is_basepart(ctx, root) {
+                return Err(err("physics motion root must be a BasePart"));
+            }
             // The simulation can still name a root the game has just removed or
             // destroyed (fallen below FallenPartsDestroyHeight, or a respawn the
             // VM applied first): its velocity has nowhere to go, like a Roblox
             // client's, and the rest of the observation still applies.
-            if !is_basepart(ctx, root) || !valid {
+            if !ctx.borrow().nodes.is_live(root)
+                || character_velocity::character_root_of_model(ctx, &character).as_deref() != Some(root)
+            {
                 return Ok(None);
             }
             Ok::<_, mlua::Error>(Some((root, json!({"$vector3":velocity}))))

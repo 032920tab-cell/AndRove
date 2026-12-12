@@ -306,6 +306,21 @@ fn boolean_state_events_report_enter_and_leave_without_fabricating_speed() {
     assert_eq!(execute(&mut vm,"return table.concat(events,',')"),json!(["FallingDown:true,FallingDown:false,Ragdoll:true,Ragdoll:false,GettingUp:true,GettingUp:false,Jumping:true,Jumping:false,FreeFalling:true,FreeFalling:false,Strafing:true,Strafing:false,PlatformStanding:true,PlatformStanding:false"]));
 }
 #[test]
+fn stale_motion_after_root_removal_keeps_the_rest_of_the_observation() {
+    let mut vm = actor_fixture();
+    execute(&mut vm, "workspace.Character.HumanoidRootPart:Destroy()");
+    feedback(&mut vm, json!({
+        "humanoid_id":"hum","running_speed":4,"state":{"name":"Jumping","value":3},
+        "motion":{"root_id":"root","linear_velocity":[1,2,3]}
+    }));
+    assert_eq!(execute(&mut vm, r#"
+        return workspace.Character.Humanoid:GetState().Value,
+            workspace.Worker.Reader:GetAttribute("Current"),
+            workspace.Worker.Reader:GetAttribute("VelocityChanges")
+    "#), json!([3.,3.,null]));
+}
+
+#[test]
 fn invalid_state_and_motion_feedback_never_change_root_or_actor_observations() {
     let mut vm = actor_fixture();
     for value in [
