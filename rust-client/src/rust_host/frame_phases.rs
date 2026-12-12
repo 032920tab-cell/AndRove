@@ -259,15 +259,17 @@ pub(crate) fn step(
         fire(&["PreSimulation", "Stepped"])
     })?;
     observe(lua, "pre_simulation", stage);
+    // Animator targets and PreSimulation edits are a single batch. Physics
+    // and the same frame's contact tests must see the resulting poses.
+    let stage = Instant::now();
+    movement::flush_joint_poses(lua, ctx)?;
+    observe(lua, "joints", stage);
     let physics_started = Instant::now();
     local_physics::step_auto(lua, ctx, elapsed)?;
     character_touch::step(lua, ctx)?;
     let physics_time = physics_started.elapsed().as_secs_f64();
     let stage = Instant::now();
-    movement::flush_joint_poses(lua, ctx)?;
     world::live_collections::refresh(lua, ctx)?;
-    observe(lua, "joints", stage);
-    let stage = Instant::now();
     world::refresh_derived_properties(lua)?;
     observe(lua, "derived_properties", stage);
     let stage = Instant::now();

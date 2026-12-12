@@ -12,6 +12,31 @@ pub(super) struct Prepared {
     pub writes: Vec<world::PoseWrite>,
     pub members: Vec<String>,
 }
+
+// C0/C1 only expose the attachment's local CFrame. Rig sockets can sit
+// beneath several bones, so the solver needs their offsets in part space.
+fn socket_frame(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Frame> {
+    let mut node = world::ref_id(&world::get_property(ctx, id, key)?)
+        .ok_or_else(|| err("AnimationConstraint attachment is unavailable"))?;
+    let mut result = frame(ctx, &node, "CFrame")?;
+    for _ in 0..256 {
+        let parent = ctx.borrow().nodes.live_parent(&node)
+            .ok_or_else(|| err("AnimationConstraint has no parent part"))?;
+        if world::is_a(ctx, &parent, "BasePart") {
+            return Ok(result);
+        }
+        if world::is_a(ctx, &parent, "Attachment") {
+            let mut offset = frame(ctx, &parent, "CFrame")?;
+            if world::is_a(ctx, &parent, "Bone") {
+                offset = offset.mul(frame(ctx, &parent, "Transform").unwrap_or_else(|_| Frame::identity()))?;
+            }
+            result = offset.mul(result)?;
+        }
+        node = parent;
+    }
+    Err(err("AnimationConstraint attachment chain is too deep"))
+}
+
 pub(super) fn relative(
     ctx: &WorldRef,
     id: &str,
@@ -37,6 +62,11 @@ pub(super) fn relative(
         }
         frame(ctx, id, key)
     };
+    if class == "AnimationConstraint" {
+        let target = get("Transform").unwrap_or_else(|_| Frame::identity());
+        return socket_frame(ctx, id, "Attachment0")?.mul(target)?
+            .mul(socket_frame(ctx, id, "Attachment1")?.inv());
+    }
     let mut c0 = get("C0")?;
     if class == "Motor6D" {
         c0 = c0.mul(get("Transform")?)?;
@@ -222,7 +252,9 @@ pub(super) fn fingerprint(
             let header = world.nodes.header_fields(id).ok_or_else(|| err("joint input is missing"))?;
             put(&mut out, &("node", id, &header))?;
         }
-        let keys: &[&str] = if joint_lookup.contains(id.as_str()) {
+        let keys: &[&str] = if joint_lookup.contains(id.as_str()) && world::is_a(ctx, id, "AnimationConstraint") {
+            &["C0", "C1", "Transform", "Part0", "Part1", "Enabled", "Attachment0", "Attachment1", "IsKinematic"]
+        } else if joint_lookup.contains(id.as_str()) {
             &[
                 "C0",
                 "C1",

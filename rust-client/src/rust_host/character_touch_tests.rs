@@ -72,6 +72,45 @@ fn eval<T: mlua::FromLuaMulti>(lua: &Lua, code: &str) -> T {
 }
 
 #[test]
+fn pre_simulation_joint_targets_move_the_limb_before_contacts() {
+    let (lua, ctx, sched) = setup(true);
+    lua.load(r#"
+        local player = workspace.Tester
+        local zone = workspace.Sensor
+        player.HumanoidRootPart.Anchored = true
+        for _,p in {player.HumanoidRootPart,player.Head} do
+            p.Massless, p.RootPriority = false, 0
+        end
+        zone.CFrame = CFrame.new(12,4.5,0)
+        local origin = Instance.new("Attachment",player.HumanoidRootPart)
+        origin.Position = Vector3.new(0,1.5,0)
+        local socket = Instance.new("Attachment",player.Head)
+        local neck = Instance.new("AnimationConstraint",player.Head)
+        neck.Attachment0, neck.Attachment1, neck.IsKinematic = origin, socket, true
+        assert(neck.Active and player.Head.AssemblyRootPart == player.HumanoidRootPart)
+        hits, ends = 0, 0
+        zone.Touched:Connect(function(part)
+            if part == player.Head then hits += 1 end
+        end)
+        zone.TouchEnded:Connect(function(part)
+            if part == player.Head then ends += 1 end
+        end)
+        goal = CFrame.new(12,0,0)
+        game:GetService("RunService").PreSimulation:Connect(function()
+            neck.Transform = goal
+        end)
+    "#).exec().unwrap();
+    pump(&lua, &ctx, &sched, 1);
+    assert_eq!(eval::<f64>(&lua, "return workspace.Tester.Head.Position.X"), 12.0);
+    assert_eq!(eval::<usize>(&lua, "return hits"), 1, "same-frame contact");
+    pump(&lua, &ctx, &sched, 2);
+    assert_eq!(eval::<usize>(&lua, "return hits"), 1);
+    lua.load("goal = CFrame.identity").exec().unwrap();
+    pump(&lua, &ctx, &sched, 1);
+    assert_eq!(eval::<usize>(&lua, "return ends"), 1, "same-frame separation");
+}
+
+#[test]
 fn an_anchored_part_moved_onto_the_standing_live_character_fires_touched_once_then_touch_ended() {
     let (lua, ctx, sched) = setup(true);
     lua.load(

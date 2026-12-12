@@ -23,14 +23,8 @@ pub(crate) fn apply(
             return Err(err("duplicate animation target"));
         }
         live(ctx, id)?;
-        let motor = ctx
-            .borrow()
-            .nodes
-            .get(id)
-            .is_some_and(|n| n.class_name == "Motor6D");
-        // AnimationConstraint (the avatar joint upgrade) is posed through its
-        // Transform like a Bone.
-        if !motor && !world::is_a(ctx, id, "Bone") && !world::is_a(ctx, id, "AnimationConstraint") {
+        let motor = animated(ctx, id);
+        if !motor && !world::is_a(ctx, id, "Bone") {
             return Err(err("animation target must be Motor6D, Bone or AnimationConstraint"));
         }
         let target = Frame::from_cf(cf)?;

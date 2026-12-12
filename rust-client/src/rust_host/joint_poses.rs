@@ -44,6 +44,22 @@ pub(crate) fn changed(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::R
 
 const LIMIT: usize = 4096;
 
+// These targets share a frame batch. Only Motor6D has writable C0/C1;
+// AnimationConstraint uses live sockets and only drives a kinematic link.
+fn animated(ctx: &WorldRef, id: &str) -> bool {
+    matches!(ctx.borrow().nodes.class_name(id), Some("Motor6D" | "AnimationConstraint"))
+}
+fn drives_pose(ctx: &WorldRef, id: &str) -> bool {
+    let w = ctx.borrow();
+    match w.nodes.class_name(id) {
+        Some("AnimationConstraint") => world::get_property_from_world(&w, id, "IsKinematic")
+            .is_ok_and(|v| v == Json::Bool(true)),
+        Some(class) => !crate::rust_host::joint_graph::offset_joint(class)
+            && crate::rust_host::joint_graph::rigid_class(class),
+        None => false,
+    }
+}
+
 fn joint(ctx: &WorldRef, id: &str) -> bool {
     ctx.borrow().nodes.get(id).is_some_and(|n| {
         !crate::rust_host::joint_graph::offset_joint(&n.class_name)
@@ -169,12 +185,7 @@ fn set(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Value) -> mlua::Re
         }
     }
     if key == "Transform" {
-        if !ctx
-            .borrow()
-            .nodes
-            .get(id)
-            .is_some_and(|n| n.class_name == "Motor6D")
-        {
+        if !animated(ctx, id) {
             return Ok(false);
         }
         target(lua, ctx, id, Frame::from_cf(&cframe_arg(&value)?)?)?;
@@ -204,7 +215,7 @@ fn report(ctx: &WorldRef, ids: &HashSet<String>, error: mlua::Error) {
 fn batch(ctx: &WorldRef, graph: &Graph, ids: &HashSet<String>) -> mlua::Result<Prepared> {
     let edits = ids
         .iter()
-        .filter(|id| joint(ctx, id))
+        .filter(|id| drives_pose(ctx, id))
         .map(|id| (id.clone(), serde_json::Map::new()))
         .collect();
     solver::prepare(ctx, graph, &edits, Transforms::Targets, &HashSet::new())

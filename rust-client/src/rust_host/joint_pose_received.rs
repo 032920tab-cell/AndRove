@@ -121,7 +121,8 @@ pub(crate) fn received(
                     if key == "CFrame" && world::is_a(ctx, id, "BasePart") {
                         authoritative.insert(id.into());
                     }
-                    if matches!(key, "C0" | "C1" | "Transform") && joint(ctx, id) {
+                    if (key == "Transform" && drives_pose(ctx, id))
+                        || (matches!(key, "C0" | "C1") && joint(ctx, id)) {
                         edits.entry(id.into()).or_default();
                     }
                     if topology_key(key)
@@ -217,19 +218,6 @@ fn anchored(ctx: &WorldRef, id: &str) -> bool {
 fn joint_offset(ctx: &WorldRef, edge: &crate::rust_host::joint_graph::Edge) -> mlua::Result<Frame> {
     if edge.class == "WeldConstraint" {
         return frame(ctx, &edge.id, "CFrame0");
-    }
-    if edge.class == "AnimationConstraint" {
-        // Attachment0 * Transform * Attachment1:Inverse(), in the parts' spaces.
-        let attachment = |key: &str| -> mlua::Result<Frame> {
-            let id = world::get_property(ctx, &edge.id, key)?
-                .get("$ref")
-                .and_then(Json::as_str)
-                .map(str::to_owned)
-                .ok_or_else(|| err("AnimationConstraint attachment is unavailable"))?;
-            frame(ctx, &id, "CFrame")
-        };
-        let transform = frame(ctx, &edge.id, "Transform").unwrap_or_else(|_| Frame::identity());
-        return attachment("Attachment0")?.mul(transform)?.mul(attachment("Attachment1")?.inv());
     }
     solver::relative(ctx, &edge.id, &edge.class, &serde_json::Map::new(), Transforms::Received)
 }

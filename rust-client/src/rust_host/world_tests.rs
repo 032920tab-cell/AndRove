@@ -275,6 +275,48 @@ fn humanoid_rig_binds_named_joint_once_and_replaces_a_root() -> mlua::Result<()>
 }
 
 #[test]
+fn humanoid_rig_applies_animation_constraint_targets_once_per_physics_batch() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        a,b,c = Instance.new("Part",workspace), Instance.new("Part",workspace), Instance.new("Part",workspace)
+        a.Anchored = true
+        a.CFrame,b.CFrame,c.CFrame = CFrame.new(1,0,0), CFrame.new(3,0,0), CFrame.new(5,0,0)
+        local function joint(parent, child)
+            local x,y = Instance.new("Attachment",parent),Instance.new("Attachment",child)
+            x.Position, y.Position = Vector3.xAxis, -Vector3.xAxis
+            local j = Instance.new("AnimationConstraint",child)
+            j.Attachment0,j.Attachment1,j.IsKinematic = x,y,true
+            return j
+        end
+        ab,bc = joint(a,b),joint(b,c)
+        assert(ab.Active and bc.Active and c.AssemblyRootPart == a)
+        bc.Transform = CFrame.new(0,9,0)
+        bc.Transform = CFrame.new(0,1,0)
+        ab.Transform = CFrame.new(0,2,0)
+        assert(c.Position == Vector3.new(5,0,0), "deferred")
+    "#).exec()?;
+    super::movement::flush_joint_poses(&lua, &world)?;
+    lua.load(r#"
+        assert(b.Position == Vector3.new(3,2,0), "parent target")
+        assert(c.Position == Vector3.new(5,3,0), "child target")
+    "#).exec()?;
+    let id = instance_id(&lua.globals().get::<Value>("ab")?).unwrap();
+    let target = super::cframe::CFrameValue::new([0.0, -1.0, 0.0], [1.,0.,0.,0.,1.,0.,0.,0.,1.]);
+    super::movement::apply_animation_poses(&lua, &world, &[(id, target)], &[])?;
+    lua.load("assert(c.Position == Vector3.new(5,3,0), 'animator defers')").exec()?;
+    super::movement::flush_joint_poses(&lua, &world)?;
+    lua.load(r#"
+        assert(b.Position == Vector3.new(3,-1,0) and c.Position == Vector3.new(5,0,0), "animation target")
+        bc.IsKinematic = false
+        bc.Transform = CFrame.new(0,15,0)
+    "#).exec()?;
+    super::movement::flush_joint_poses(&lua, &world)?;
+    lua.load("assert(c.Position == Vector3.new(5,0,0), 'no snapping dynamic joints')").exec()
+}
+
+#[test]
 fn animation_constraint_views_follow_live_attachments_and_reparenting() -> mlua::Result<()> {
     let lua = Lua::new();
     let world = fixture();

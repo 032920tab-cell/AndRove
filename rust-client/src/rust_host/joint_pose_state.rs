@@ -81,7 +81,7 @@ pub(crate) fn remember_received_motor(
     fields: &serde_json::Map<String, Json>,
     sequence: u64,
 ) {
-    if node.class_name == "Motor6D" && fields.contains_key("Transform") {
+    if matches!(node.class_name.as_str(), "Motor6D" | "AnimationConstraint") && fields.contains_key("Transform") {
         let applied = node
             .properties
             .get(MOTOR)
