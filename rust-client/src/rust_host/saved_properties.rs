@@ -52,7 +52,7 @@ const ENUM_DEFAULTS: &[(&str, &str, &str, &str, i64)] = &[
     ("FormFactorPart", "formFactorRaw", "FormFactor", "Brick", 1),
 ];
 
-fn bytes_of(value: &Json) -> Option<Vec<u8>> {
+pub(super) fn bytes_of(value: &Json) -> Option<Vec<u8>> {
     match value {
         Json::String(text) => Some(text.as_bytes().to_vec()),
         Json::Object(map) => {

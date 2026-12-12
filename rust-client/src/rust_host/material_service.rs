@@ -571,7 +571,7 @@ mod tests {
     }
 }
 
-pub(super) fn named_custom(ctx: &WorldRef, material: i64, name: &str) -> mlua::Result<bool> {
+pub(super) fn named_variant(ctx: &WorldRef, material: i64, name: &str) -> mlua::Result<Option<String>> {
     let service = {
         let w = ctx.borrow();
         w.services
@@ -585,9 +585,13 @@ pub(super) fn named_custom(ctx: &WorldRef, material: i64, name: &str) -> mlua::R
             })
     };
     let Some(service) = service else {
-        return Ok(false);
+        return Ok(None);
     };
-    let Some(id) = find_variant(ctx, &service, material, name)? else {
+    find_variant(ctx, &service, material, name)
+}
+
+pub(super) fn named_custom(ctx: &WorldRef, material: i64, name: &str) -> mlua::Result<bool> {
+    let Some(id) = named_variant(ctx, material, name)? else {
         return Ok(false);
     };
     Ok(!world::get_property(ctx, &id, "CustomPhysicalProperties")?.is_null())

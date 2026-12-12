@@ -1185,6 +1185,65 @@ fn terrain_coordinate_methods_prefer_solid_and_empty_boundary_cells() -> mlua::R
 }
 
 #[test]
+fn terrain_material_slots_colors_and_variants_use_the_current_world() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![]);
+    lua.load(
+        r#"
+        local t = workspace.Terrain
+        local M = Enum.Material
+        assert(t:CellCornerToWorld(-3, 2, 5) == Vector3.new(-12,8,20))
+        assert(t:CellCenterToWorld(-3,2,5) - t:CellCornerToWorld(-3,2,5) == Vector3.new(2,2,2))
+        for i = 2,22 do
+            local mat, name, tint = t:GetMaterialSlot(i)
+            assert(typeof(mat) == "EnumItem" and name == "" and typeof(tint) == "Color3")
+            assert(t:GetMaterialColor(mat) == tint)
+        end
+        assert(t:GetMaterialSlot(2) == M.Grass and t:GetMaterialSlot(8) == M.Rock)
+        assert(t:GetMaterialSlot(23) == nil and t:GetMaterialSlot(63) == nil)
+        local red = Color3.fromRGB(190,90,60)
+        local blue = Color3.fromRGB(48,63,185)
+        assert(t:GetMaterialColor(M.Grass) == Color3.fromRGB(106,127,63))
+        t:SetMaterialSlot(23, M.Rock, "", red)
+        t:SetMaterialColor(M.Rock, blue)
+        local base, variant, color = t:GetMaterialSlot(23)
+        assert(base == M.Rock and variant == "" and color == red)
+        assert(t:GetMaterialColor(M.Rock) == blue and select(3, t:GetMaterialSlot(8)) == blue)
+        t:Clear()
+        assert(t:GetMaterialSlot(23) == M.Rock)
+        t:ResetMaterialSlot(23)
+        assert(t:GetMaterialSlot(23) == nil)
+        local service = game:GetService("MaterialService")
+        local v = Instance.new("MaterialVariant")
+        v.BaseMaterial = M.Rock
+        v.Name = "PaintedCliff"
+        v.Parent = service
+        t:SetMaterialSlot(63, M.Rock, "PaintedCliff", red)
+        local m, name, tint = t:GetMaterialSlot(63)
+        assert(m == M.Rock and name == "PaintedCliff" and tint == red)
+        assert(not pcall(function() t:SetMaterialSlot(63, M.Grass, "PaintedCliff", blue) end))
+        assert(not pcall(function() t:SetMaterialSlot(63, M.Rock, "Missing", blue) end))
+        v:Destroy()
+        local new = Instance.new("MaterialVariant")
+        new.BaseMaterial, new.Name, new.Parent = M.Rock, "PaintedCliff", service
+        local m2, name2, tint2 = t:GetMaterialSlot(63)
+        assert(m2 == M.Rock and name2 == "" and tint2 == red)
+        for _, i in {-1, 0, 1, 64} do
+            assert(not pcall(function() t:SetMaterialSlot(i, M.Rock, "", red) end))
+            assert(not pcall(function() t:ResetMaterialSlot(i) end))
+        end
+        for _, mat in {M.Water,M.Air,M.Plastic} do
+            assert(not pcall(function() t:GetMaterialColor(mat) end))
+            assert(not pcall(function() t:SetMaterialColor(mat, red) end))
+            assert(not pcall(function() t:SetMaterialSlot(23, mat, "", red) end))
+        end
+        assert(not pcall(function() t:GetMaterialSlot(64) end))
+        assert(not pcall(function() t:GetMaterialSlot(-1) end))
+    "#,
+    )
+    .exec()
+}
+
+#[test]
 fn terrain_fill_shapes_read_write_voxels_replace_material_and_air_carving() -> mlua::Result<()> {
     let (lua, world) = spatial_test_world(vec![]);
     let ok: bool = lua

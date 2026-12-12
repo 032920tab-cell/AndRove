@@ -11,6 +11,8 @@ use super::{
 
 #[path = "geometry_part_queries.rs"]
 mod part_queries;
+#[path = "terrain_materials.rs"]
+mod terrain_materials;
 #[path = "assembly_inertia.rs"]
 mod assembly_inertia;
 #[path = "part_velocity.rs"]
@@ -7159,6 +7161,7 @@ pub(crate) mod terrain_voxels {
     }
 
     pub(super) fn install(ctx: &WorldRef) {
+        terrain_materials::install(ctx);
         world::register_keyed_getter(ctx, "Terrain", terrain_workspace_getter);
         world::register_keyed_setter(ctx, "Terrain", |_, ctx, id, _, _| {
             if world::is_a(ctx, id, "Workspace") {
@@ -7171,6 +7174,7 @@ pub(crate) mod terrain_voxels {
             ("WorldToCellPreferSolid", world_to_cell_prefer_solid),
             ("WorldToCellPreferEmpty", world_to_cell_prefer_empty),
             ("CellToWorld", cell_to_world),
+            ("CellCornerToWorld", cell_to_world),
             ("CellCenterToWorld", cell_center_to_world),
             ("FillBlock", fill_block),
             ("FillBall", fill_ball),
