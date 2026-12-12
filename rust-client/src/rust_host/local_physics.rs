@@ -31,7 +31,9 @@ const MAX_SUBSTEP_DT: f64 = 1.0 / 60.0;
 const MAX_AUTO_SUBSTEPS: usize = 16;
 const MAX_EXPLICIT_SUBSTEPS: usize = 120;
 const MAX_SIMULATED_ASSEMBLIES: usize = 512;
-const MAX_COLLIDERS: usize = 8_192;
+// Sparse terrain generates additional geometry. Existing map parts must never
+// consume that budget or lose collisions because of their creation order.
+const MAX_TERRAIN_CELLS: usize = 8_192;
 const MAX_ACTIVE_TOUCHES: usize = 4_096;
 const MAX_LINEAR_SPEED: f64 = 16_384.0;
 const MAX_ANGULAR_SPEED: f64 = 1_024.0;
@@ -110,7 +112,9 @@ struct LocalPhysicsState {
 /// Interned `SurfaceProps`, exact (compared bit for bit).
 #[derive(Default)]
 struct SurfaceTable {
-    rows: Vec<SurfaceProps>,
+    // An outer step must keep its surface ids valid across a reentrant step
+    // from a state-change callback. Clone rows only if the table changes.
+    rows: Rc<Vec<SurfaceProps>>,
     index: HashMap<[u64; 6], u32, foldhash::fast::RandomState>,
 }
 
@@ -128,15 +132,16 @@ impl SurfaceTable {
             return Some(SurfaceId(id));
         }
         let id = u32::try_from(self.rows.len()).ok()?;
-        self.rows.push(surface);
+        Rc::make_mut(&mut self.rows).push(surface);
         self.index.insert(key, id);
         Some(SurfaceId(id))
     }
-    fn get(&self, id: SurfaceId) -> SurfaceProps {
-        self.rows[id.0 as usize]
-    }
     fn clear(&mut self) {
-        self.rows.clear();
+        if let Some(rows) = Rc::get_mut(&mut self.rows) {
+            rows.clear();
+        } else {
+            self.rows = Rc::default();
+        }
         self.index.clear();
     }
 }
@@ -1300,13 +1305,18 @@ impl Default for SurfaceProps {
     }
 }
 
-#[derive(Clone)]
-struct StaticCollider {
-    id: Option<String>,
-    character_ancestor: Option<String>,
+struct StaticCollider<'a> {
+    id: Option<&'a str>,
+    character_ancestor: Option<&'a str>,
     bounds: Aabb3,
-    surface: SurfaceProps,
+    surface: Option<SurfaceId>,
     can_touch: bool,
+}
+
+impl StaticCollider<'_> {
+    fn surface(&self, rows: &[SurfaceProps]) -> SurfaceProps {
+        self.surface.map(|id| rows[id.0 as usize]).unwrap_or_default()
+    }
 }
 
 #[derive(Clone)]
@@ -1380,8 +1390,8 @@ struct MechanicalConstraintSpec {
 }
 
 #[derive(Clone)]
-struct TouchCandidate {
-    id: String,
+struct TouchCandidate<'a> {
+    id: &'a str,
     assembly_idx: Option<usize>,
     bounds: Aabb3,
 }
@@ -1618,16 +1628,14 @@ fn run_simulation(
                 if geometry::terrain_has_sparse_voxels(ctx, id) {
                     sparse_terrain_ids.push(id.to_string());
                 }
-                if colliders.len() < MAX_COLLIDERS {
-                    if let Some(bounds) = read_terrain_bounds(ctx, id) {
-                        colliders.push(StaticCollider {
-                            id: None,
-                            character_ancestor: None,
-                            bounds,
-                            surface: SurfaceProps::default(),
-                            can_touch: false,
-                        });
-                    }
+                if let Some(bounds) = read_terrain_bounds(ctx, id) {
+                    colliders.push(StaticCollider {
+                        id: None,
+                        character_ancestor: None,
+                        bounds,
+                        surface: None,
+                        can_touch: false,
+                    });
                 }
             }
             continue;
@@ -1637,19 +1645,23 @@ fn run_simulation(
         }
         let read = cached_part_read(state_rc, ctx, id);
         if let PartRead::Anchored { bounds, can_touch, collides } = read {
-            if let Some(surface) = collides.filter(|_| colliders.len() < MAX_COLLIDERS) {
-                let surface = state_rc.borrow().surfaces.get(surface);
+            if collides.is_some() {
                 colliders.push(StaticCollider {
-                    id: Some(id.to_string()),
-                    character_ancestor: model_ancestor(ctx, id, world_root_id),
+                    id: Some(id),
+                    character_ancestor: if humanoid_by_root.is_empty() {
+                        None
+                    } else {
+                        model_ancestor(ctx, id, world_root_id)
+                            .and_then(|model| root_set.get(model.as_str()).map(AsRef::as_ref))
+                    },
                     bounds,
-                    surface,
+                    surface: collides,
                     can_touch,
                 });
             }
             if can_touch {
                 touch_candidates.push(TouchCandidate {
-                    id: id.to_string(),
+                    id,
                     assembly_idx: None,
                     bounds,
                 });
@@ -1674,7 +1686,7 @@ fn run_simulation(
             } else if !state_rc.borrow().active_touches.is_empty() {
                 if let TouchRead(Some(bounds)) = cached_touch_read(state_rc, ctx, id) {
                     touch_candidates.push(TouchCandidate {
-                        id: id.to_string(),
+                        id,
                         assembly_idx: None,
                         bounds,
                     });
@@ -1684,7 +1696,7 @@ fn run_simulation(
     }
 
     // Add nearby solid 4x4x4 sparse Terrain voxels as static colliders when active parts exist.
-    if !unanchored_candidates.is_empty() && colliders.len() < MAX_COLLIDERS {
+    if !unanchored_candidates.is_empty() {
         let terrain_candidates: Vec<String> = {
             let w = ctx.borrow();
             w.nodes
@@ -1705,13 +1717,10 @@ fn run_simulation(
             }
         }
     }
-    if !sparse_terrain_ids.is_empty()
-        && !unanchored_candidates.is_empty()
-        && colliders.len() < MAX_COLLIDERS
-    {
+    if !sparse_terrain_ids.is_empty() && !unanchored_candidates.is_empty() {
         let mut seen_cells = HashSet::<(usize, [i32; 3])>::new();
         for cand_id in &unanchored_candidates {
-            if colliders.len() >= MAX_COLLIDERS {
+            if seen_cells.len() >= MAX_TERRAIN_CELLS {
                 break;
             }
             let Some((pos, rot)) = read_part_frame(ctx, cand_id) else {
@@ -1739,7 +1748,7 @@ fn run_simulation(
                 pos[2].max(pos[2] + disp[2]) + ext[2] + margin,
             ];
             for (t_idx, tid) in sparse_terrain_ids.iter().enumerate() {
-                let budget = MAX_COLLIDERS.saturating_sub(colliders.len()).min(256);
+                let budget = MAX_TERRAIN_CELLS.saturating_sub(seen_cells.len()).min(256);
                 if budget == 0 {
                     break;
                 }
@@ -1759,10 +1768,10 @@ fn run_simulation(
                             id: None,
                             character_ancestor: None,
                             bounds: Aabb3 { min, max },
-                            surface: SurfaceProps::default(),
+                            surface: None,
                             can_touch: false,
                         });
-                        if colliders.len() >= MAX_COLLIDERS {
+                        if seen_cells.len() >= MAX_TERRAIN_CELLS {
                             break;
                         }
                     }
@@ -1772,6 +1781,7 @@ fn run_simulation(
     }
 
     // Group unanchored candidates into rigid welded assemblies.
+    let surface_rows = state_rc.borrow().surfaces.rows.clone();
     let mut visited_members = HashSet::<String>::new();
     let mut assemblies = Vec::<SimulatedAssembly>::new();
 
@@ -2023,6 +2033,7 @@ fn run_simulation(
                 ctx,
                 asm,
                 &colliders,
+                &surface_rows,
                 &no_collide,
                 gravity,
                 h,
@@ -2083,7 +2094,7 @@ fn run_simulation(
             }
             if member.can_touch {
                 touch_candidates.push(TouchCandidate {
-                    id: member.id.clone(),
+                    id: &member.id,
                     assembly_idx: Some(asm_idx),
                     bounds: Aabb3::from_center_extents(
                         m_pos,
@@ -2210,6 +2221,7 @@ fn step_assembly_substep(
     ctx: &world::WorldRef,
     asm: &mut SimulatedAssembly,
     colliders: &[StaticCollider],
+    surface_rows: &[SurfaceProps],
     no_collide: &HashMap<String, HashSet<String>>,
     gravity: f64,
     h: f64,
@@ -2596,7 +2608,7 @@ fn step_assembly_substep(
     let xz_inset = 1.0e-4;
 
     for col in colliders {
-        if exclude_char.is_some() && col.character_ancestor.as_deref() == exclude_char {
+        if exclude_char.is_some() && col.character_ancestor == exclude_char {
             continue;
         }
         let b = &col.bounds;
@@ -2609,7 +2621,7 @@ fn step_assembly_substep(
         }
         // After the bounds test: a lookup per member for every collider in
         // the world was most of a frame in a big map (Brookhaven: 4 FPS).
-        if assembly_ignores_part(asm, col.id.as_deref(), no_collide) {
+        if assembly_ignores_part(asm, col.id, no_collide) {
             continue;
         }
         let old_foot = old_y - down_ext;
@@ -2618,9 +2630,9 @@ fn step_assembly_substep(
             let candidate_y = b.max[1] + down_ext;
             if candidate_y >= next_y - 1.0e-6 {
                 next_y = next_y.max(candidate_y);
-                hit_floor_surface = Some(col.surface);
+                hit_floor_surface = Some(col.surface(surface_rows));
                 if asm.can_touch && col.can_touch {
-                    if let Some(ref cid) = col.id {
+                    if let Some(cid) = col.id {
                         insert_ordered_pair(substep_contacts, &asm.root_id, cid);
                     }
                 }
@@ -2630,9 +2642,9 @@ fn step_assembly_substep(
             let next_top = next_y + up_ext;
             if old_top <= b.min[1] + 0.25 && next_top >= b.min[1] - 1.0e-4 {
                 next_y = next_y.min(b.min[1] - up_ext);
-                hit_ceil_surface = Some(col.surface);
+                hit_ceil_surface = Some(col.surface(surface_rows));
                 if asm.can_touch && col.can_touch {
-                    if let Some(ref cid) = col.id {
+                    if let Some(cid) = col.id {
                         insert_ordered_pair(substep_contacts, &asm.root_id, cid);
                     }
                 }
@@ -2677,7 +2689,7 @@ fn step_assembly_substep(
         let mut next_x = old_x + dx;
         let mut hit_x_surface: Option<SurfaceProps> = None;
         for col in colliders {
-            if exclude_char.is_some() && col.character_ancestor.as_deref() == exclude_char {
+            if exclude_char.is_some() && col.character_ancestor == exclude_char {
                 continue;
             }
             let b = &col.bounds;
@@ -2691,7 +2703,7 @@ fn step_assembly_substep(
             if top - 1.0e-3 <= b.min[1] || foot + 1.0e-3 >= b.max[1] {
                 continue;
             }
-            if assembly_ignores_part(asm, col.id.as_deref(), no_collide) {
+            if assembly_ignores_part(asm, col.id, no_collide) {
                 continue;
             }
             if step_up_allowance > 0.0 && b.max[1] - foot <= step_up_allowance && asm.grounded {
@@ -2702,17 +2714,17 @@ fn step_assembly_substep(
             }
             if dx > 0.0 && old_x + ext[0] <= b.min[0] + 0.15 && next_x + ext[0] > b.min[0] {
                 next_x = next_x.min(b.min[0] - ext[0]);
-                hit_x_surface = Some(col.surface);
+                hit_x_surface = Some(col.surface(surface_rows));
                 if asm.can_touch && col.can_touch {
-                    if let Some(ref cid) = col.id {
+                    if let Some(cid) = col.id {
                         insert_ordered_pair(substep_contacts, &asm.root_id, cid);
                     }
                 }
             } else if dx < 0.0 && old_x - ext[0] >= b.max[0] - 0.15 && next_x - ext[0] < b.max[0] {
                 next_x = next_x.max(b.max[0] + ext[0]);
-                hit_x_surface = Some(col.surface);
+                hit_x_surface = Some(col.surface(surface_rows));
                 if asm.can_touch && col.can_touch {
-                    if let Some(ref cid) = col.id {
+                    if let Some(cid) = col.id {
                         insert_ordered_pair(substep_contacts, &asm.root_id, cid);
                     }
                 }
@@ -2746,7 +2758,7 @@ fn step_assembly_substep(
         let mut next_z = old_z + dz;
         let mut hit_z_surface: Option<SurfaceProps> = None;
         for col in colliders {
-            if exclude_char.is_some() && col.character_ancestor.as_deref() == exclude_char {
+            if exclude_char.is_some() && col.character_ancestor == exclude_char {
                 continue;
             }
             let b = &col.bounds;
@@ -2760,7 +2772,7 @@ fn step_assembly_substep(
             if top - 1.0e-3 <= b.min[1] || foot + 1.0e-3 >= b.max[1] {
                 continue;
             }
-            if assembly_ignores_part(asm, col.id.as_deref(), no_collide) {
+            if assembly_ignores_part(asm, col.id, no_collide) {
                 continue;
             }
             if step_up_allowance > 0.0 && b.max[1] - foot <= step_up_allowance && asm.grounded {
@@ -2771,17 +2783,17 @@ fn step_assembly_substep(
             }
             if dz > 0.0 && old_z + ext[2] <= b.min[2] + 0.15 && next_z + ext[2] > b.min[2] {
                 next_z = next_z.min(b.min[2] - ext[2]);
-                hit_z_surface = Some(col.surface);
+                hit_z_surface = Some(col.surface(surface_rows));
                 if asm.can_touch && col.can_touch {
-                    if let Some(ref cid) = col.id {
+                    if let Some(cid) = col.id {
                         insert_ordered_pair(substep_contacts, &asm.root_id, cid);
                     }
                 }
             } else if dz < 0.0 && old_z - ext[2] >= b.max[2] - 0.15 && next_z - ext[2] < b.max[2] {
                 next_z = next_z.max(b.max[2] + ext[2]);
-                hit_z_surface = Some(col.surface);
+                hit_z_surface = Some(col.surface(surface_rows));
                 if asm.can_touch && col.can_touch {
-                    if let Some(ref cid) = col.id {
+                    if let Some(cid) = col.id {
                         insert_ordered_pair(substep_contacts, &asm.root_id, cid);
                     }
                 }
@@ -4086,7 +4098,7 @@ fn process_touch_events(
 ) -> mlua::Result<()> {
     let mut new_overlaps = BTreeSet::<(String, String)>::new();
     let cand_by_id: HashMap<&str, &TouchCandidate> =
-        candidates.iter().map(|c| (c.id.as_str(), c)).collect();
+        candidates.iter().map(|c| (c.id, c)).collect();
 
     // 1. Re-verify existing active touches first so separations always fire TouchEnded.
     let existing: Vec<(String, String)> = state_rc.borrow().active_touches.iter().cloned().collect();
@@ -4128,12 +4140,7 @@ fn process_touch_events(
                 break;
             }
             if ca.bounds.overlaps(&cb.bounds, TOUCH_MARGIN) {
-                let pair = if ca.id < cb.id {
-                    (ca.id.clone(), cb.id.clone())
-                } else {
-                    (cb.id.clone(), ca.id.clone())
-                };
-                new_overlaps.insert(pair);
+                insert_ordered_pair(&mut new_overlaps, ca.id, cb.id);
             }
         }
     }
@@ -4600,7 +4607,7 @@ fn check_standing_on_ground(
 ) -> bool {
     let foot = pos[1] - ext[1] - foot_clearance;
     colliders.iter().any(|col| {
-        if exclude_char.is_some() && col.character_ancestor.as_deref() == exclude_char {
+        if exclude_char.is_some() && col.character_ancestor == exclude_char {
             return false;
         }
         let b = &col.bounds;
@@ -5204,13 +5211,18 @@ mod tests {
         // Bit for bit: -0.0 and 0.0 are different surfaces.
         let negative = table.intern(SurfaceProps { elasticity: -0.0, ..plastic }).unwrap();
         assert_ne!(negative, a);
-        assert_eq!(table.get(b).friction, 0.02);
-        assert_eq!(table.get(a).density, plastic.density);
+        assert_eq!(table.rows[b.0 as usize].friction, 0.02);
+        assert_eq!(table.rows[a.0 as usize].density, plastic.density);
         assert_eq!(table.rows.len(), 3);
         // A read is a third smaller than one holding the surface itself.
         assert!(std::mem::size_of::<PartRead>() <= 64, "{}", std::mem::size_of::<PartRead>());
+        assert!(std::mem::size_of::<StaticCollider>() <= 96);
+        // A nested step may reset the table without invalidating an outer contact.
+        let outer = table.rows.clone();
         table.clear();
         assert!(table.rows.is_empty() && table.index.is_empty());
+        assert_eq!(outer[b.0 as usize].friction, 0.02);
+        assert_eq!(table.intern(ice), Some(SurfaceId(0)));
     }
 
     fn setup_world(extra_nodes: Vec<Json>) -> (Lua, world::WorldRef, scheduler::SchedulerRef) {
@@ -6107,6 +6119,54 @@ mod tests {
         )
         .exec()
         .unwrap();
+    }
+
+    #[test]
+    fn late_floor_wall_and_voxels_survive_large_scenery() {
+        // Plenty of collidable scenery is loaded before the player's room.
+        // None of these platforms is anywhere near the moving parts.
+        let scenery = (0..8_192)
+            .map(|i| json!({
+                "id":format!("scenery{i}"),"class_name":"Part","name":"Scenery","parent":"ws",
+                "properties":{
+                    "Anchored":true,"CanCollide":true,"CanTouch":true,
+                    "Size":{"$vector3":[2,2,2]},
+                    "CFrame":{"$cframe":{"position":[-1000 - i,0,0],"rotation":IDENTITY_ROT}}
+                }
+            }))
+            .collect();
+        let (lua, _ctx, _sched) = setup_world(scenery);
+        lua.load(r#"
+            local function part(name, anchored, x, y, z, width, height, depth)
+                local p = Instance.new("Part")
+                p.Name, p.Anchored = name, anchored
+                p.Size = Vector3.new(width, height, depth)
+                p.CFrame = CFrame.new(x, y, z)
+                p.Parent = workspace
+                return p
+            end
+            local floor = part("LateFloor", true, 4000, 19, 0, 40, 2, 20)
+            local wall = part("LateWall", true, 4010, 25, 0, 2, 10, 20)
+            local probe = part("Probe", false, 4000, 26, 0, 2, 2, 2)
+            local crate = part("Crate", false, 4050, 28, 0, 2, 2, 2)
+            workspace.Terrain:FillBlock(CFrame.new(4050, 22, 0), Vector3.new(16, 4, 16), Enum.Material.Grass)
+            workspace:StepPhysics(0.4)
+            assert(math.abs(probe.Position.Y - 21) < 0.05, "floor: "..tostring(probe.Position))
+            assert(math.abs(crate.Position.Y - 25) < 0.05, "terrain: "..tostring(crate.Position))
+            workspace.Gravity = 0
+            probe.AssemblyLinearVelocity = Vector3.new(60, 0, 0)
+            workspace:StepPhysics(0.2)
+            assert(math.abs(probe.Position.X - 4008) < 0.05, "wall: "..tostring(probe.Position))
+            wall.CanCollide = false
+            probe.AssemblyLinearVelocity = Vector3.new(60, 0, 0)
+            workspace:StepPhysics(0.1)
+            assert(probe.Position.X > 4012, "disabled wall: "..tostring(probe.Position))
+            workspace.Gravity = 196.2
+            floor:Destroy()
+            workspace.Terrain:Clear()
+            workspace:StepPhysics(0.3)
+            assert(probe.Position.Y < 20 and crate.Position.Y < 24, "removed floors still collide")
+        "#).exec().unwrap();
     }
 
     #[test]
