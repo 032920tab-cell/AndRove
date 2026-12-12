@@ -9,6 +9,9 @@ use serde_json::{json, Map};
 use std::collections::{HashMap, VecDeque};
 #[path = "humanoid_rig_scale.rs"]
 mod scale;
+#[path = "humanoid_accessories.rs"]
+mod accessories;
+pub(super) use accessories::attach_accessory;
 
 fn enum_code(ctx: &WorldRef, id: &str, name: &str) -> Option<i64> {
     let raw = world::get_property(ctx, id, name).ok()?;
@@ -36,13 +39,13 @@ fn collect(ctx: &WorldRef, model: &str, swap: Option<&Swap>) -> Result<Vec<Part>
     let w = ctx.borrow();
     let mut parts = Vec::new();
     let mut count = 0usize;
-    let mut ids = world::world_descendants(&w, model);
+    let mut ids = accessories::body_nodes(&w, model);
     if let Some(s) = swap {
         // Plan against the prospective tree before changing either parent.
         let mut skip = world::world_descendants(&w, &s.old)
             .into_iter()
             .collect::<std::collections::HashSet<_>>();
-        let nested = world::world_descendants(&w, &s.new);
+        let nested = accessories::body_nodes(&w, &s.new);
         skip.insert(s.new.clone());
         skip.extend(nested.iter().cloned());
         ids.retain(|id| !skip.contains(id));
@@ -485,6 +488,7 @@ fn rebuild(
     for joint in joints {
         joint.publish(lua, ctx)?;
     }
+    accessories::reconnect(lua, ctx, model, &parts)?;
     world::pose_events(lua, ctx, changes)?;
     Ok(())
 }

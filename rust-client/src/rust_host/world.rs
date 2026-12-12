@@ -5864,9 +5864,14 @@ pub(crate) fn class_is_a_pub(node_class: &str, class: &str) -> bool {
 
 /// `descendants` for a World already borrowed.
 pub(crate) fn world_descendants(world: &World, id: &str) -> Vec<String> {
+    world_descendants_except(world, id, |_| false)
+}
+
+/// Skip a subtree at its root, with the same traversal order on both paths.
+pub(crate) fn world_descendants_except(world: &World, id: &str, skip: impl Fn(&str) -> bool) -> Vec<String> {
     // The shared child index walks only this subtree; repeated calls on many
     // models (one per character, tool, ...) are no longer O(world) each.
-    if let Some(result) = world.nodes.indexed_descendants(id, &world.node_order, |_| false, 400_000) {
+    if let Some(result) = world.nodes.indexed_descendants(id, &world.node_order, &skip, 400_000) {
         return result;
     }
     // Temporary headers only: one world pass, then breadth-first traversal.
@@ -5890,7 +5895,7 @@ pub(crate) fn world_descendants(world: &World, id: &str) -> Vec<String> {
     while cursor < pending.len() {
         let child = pending[cursor];
         cursor += 1;
-        if !seen.insert(child) {
+        if !seen.insert(child) || skip(child) {
             continue;
         }
         result.push(child.to_owned());

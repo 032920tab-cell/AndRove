@@ -1934,36 +1934,6 @@ fn read_cframe_or_identity(ctx: &WorldRef, id: &str, key: &str) -> CFrameValue {
         })
 }
 
-fn find_matching_character_attachment(
-    ctx: &WorldRef,
-    character: &str,
-    accessory_id: &str,
-    att_name: &str,
-) -> Option<(String, String)> {
-    for desc in world::descendants(ctx, character) {
-        if desc == accessory_id || is_descendant_by_parent(ctx, &desc, accessory_id) {
-            continue;
-        }
-        let is_matching_att = {
-            let w = ctx.borrow();
-            w.nodes.is_live(&desc)
-                && w.nodes.name_matches(&desc, att_name)
-                && w.nodes
-                    .class_name(&desc)
-                    .is_some_and(|c| c == "Attachment" || world::class_chain(c).iter().any(|p| p == "Attachment"))
-        };
-        if !is_matching_att {
-            continue;
-        }
-        if let Some(parent_part) = ctx.borrow().nodes.live_parent(&desc) {
-            if is_basepart(ctx, &parent_part) {
-                return Some((parent_part, desc));
-            }
-        }
-    }
-    None
-}
-
 fn humanoid_add_accessory(
     lua: &Lua,
     ctx: &WorldRef,
@@ -1990,81 +1960,7 @@ fn humanoid_add_accessory(
     if ctx.borrow().nodes.live_parent(&acc_id).as_deref() != Some(character.as_str()) {
         world::set_property(lua, ctx, &acc_id, "Parent", json!({"$ref": character}))?;
     }
-    let handle_id = world::children(ctx, &acc_id).into_iter().find(|cid| {
-        let live_named = {
-            let w = ctx.borrow();
-            w.nodes.is_live(cid) && w.nodes.name_matches(cid, "Handle")
-        };
-        live_named && is_basepart(ctx, cid)
-    });
-    let Some(handle_id) = handle_id else {
-        return Ok(MultiValue::new());
-    };
-    let handle_att = world::children(ctx, &handle_id).into_iter().find(|cid| {
-        ctx.borrow().nodes.is_live(cid) && world::is_a(ctx, cid, "Attachment")
-    });
-    let mut link: Option<(String, CFrameValue, CFrameValue)> = None;
-    if let Some(ref hatt_id) = handle_att {
-        let att_name = ctx
-            .borrow()
-            .nodes
-            .header_name(hatt_id)
-            .map(|n| n.into_owned())
-            .unwrap_or_default();
-        if let Some((char_part, char_att)) =
-            find_matching_character_attachment(ctx, &character, &acc_id, &att_name)
-        {
-            let c0 = read_cframe_or_identity(ctx, hatt_id, "CFrame");
-            let c1 = read_cframe_or_identity(ctx, &char_att, "CFrame");
-            link = Some((char_part, c0, c1));
-        }
-    }
-    if link.is_none() {
-        let head_id = world::children(ctx, &character).into_iter().find(|cid| {
-            let live_head = {
-                let w = ctx.borrow();
-                w.nodes.is_live(cid) && w.nodes.name_matches(cid, "Head")
-            };
-            live_head && is_basepart(ctx, cid)
-        });
-        if let Some(head_id) = head_id {
-            let c0 = read_cframe_or_identity(ctx, &acc_id, "AttachmentPoint");
-            let c1 = CFrameValue::new([0.0, 0.5, 0.0], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
-            link = Some((head_id, c0, c1));
-        }
-    }
-    if let Some((target_part, c0, c1)) = link {
-        let existing_weld = world::children(ctx, &handle_id).into_iter().find(|cid| {
-            let is_named = {
-                let w = ctx.borrow();
-                w.nodes.is_live(cid) && w.nodes.name_matches(cid, "AccessoryWeld")
-            };
-            is_named && world::is_a(ctx, cid, "Weld")
-        });
-        let weld_id = match existing_weld {
-            Some(wid) => wid,
-            None => {
-                let wv = world::create_instance(lua, ctx, "Weld", None)?;
-                world::instance_id(&wv).ok_or_else(|| err("failed to create AccessoryWeld"))?
-            }
-        };
-        world::set_property(lua, ctx, &weld_id, "Name", json!("AccessoryWeld"))?;
-        world::set_property(lua, ctx, &weld_id, "C0", encode_frame(&c0))?;
-        world::set_property(lua, ctx, &weld_id, "C1", encode_frame(&c1))?;
-        world::set_property(lua, ctx, &weld_id, "Part0", json!({"$ref": handle_id}))?;
-        world::set_property(lua, ctx, &weld_id, "Part1", json!({"$ref": target_part}))?;
-        if ctx.borrow().nodes.live_parent(&weld_id).as_deref() != Some(handle_id.as_str()) {
-            world::set_property(lua, ctx, &weld_id, "Parent", json!({"$ref": handle_id}))?;
-        }
-        if let Ok(target_raw) = world::get_property(ctx, &target_part, "CFrame") {
-            if let Ok(target_cf) = cframe_from_json_lenient(&target_raw) {
-                let aligned = compose(&compose(&target_cf, &c1), &inverse(&c0));
-                let _ = store_frame(lua, ctx, &handle_id, aligned);
-            }
-        }
-        super::joint_graph::invalidate_cache(ctx);
-        world::refresh_derived_properties(lua)?;
-    }
+    humanoid_rig::attach_accessory(lua, ctx, &character, &acc_id)?;
     Ok(MultiValue::new())
 }
 
