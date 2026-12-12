@@ -865,6 +865,17 @@ fn sandbox_snapshot_with(animate_source: Option<&str>) -> Result<Value, String> 
         serde_json::from_str(include_str!("../../tools/fixtures/rust-rewrite/compact/snapshot.json"))
             .map_err(|_| "Local sandbox fixture is invalid")?;
     snapshot["initial_replication_complete"] = json!(true);
+    // The compact replication sample predates player UI. PlayerGui is a
+    // per-player engine container, not something a LocalScript can create.
+    if let Some(player) = snapshot["local_player"].as_str().map(str::to_owned) {
+        let nodes = snapshot["nodes"].as_array_mut().ok_or("Sandbox nodes missing")?;
+        if !nodes.iter().any(|node| node["parent"] == player && node["class_name"] == "PlayerGui") {
+            nodes.push(json!({
+                "id": format!("{player}:gui"), "class_name":"PlayerGui", "name":"PlayerGui",
+                "parent":player, "properties":{}
+            }));
+        }
+    }
     let Some(source) = animate_source else {
         return Ok(snapshot);
     };
@@ -930,8 +941,8 @@ mod tests {
         false
     }
 
-    /// Without the content folder's Animate the sandbox world is the fixture,
-    /// loaded: no script of any kind is added.
+    /// Without Animate the sandbox adds only the player's UI container,
+    /// not a script. The compact source fixture stays unchanged.
     #[test]
     fn sandbox_world_without_the_content_folder_is_the_loaded_fixture() {
         assert_eq!(animate_script(None), None);
@@ -939,13 +950,23 @@ mod tests {
         assert_eq!(animate_script(Some(&nowhere)), None);
         let mut expected = fixture();
         expected["initial_replication_complete"] = json!(true);
+        let player = expected["local_player"].as_str().unwrap().to_owned();
+        expected["nodes"].as_array_mut().unwrap().push(json!({
+            "id":format!("{player}:gui"),"class_name":"PlayerGui","name":"PlayerGui",
+            "parent":player,"properties":{}
+        }));
         assert_eq!(sandbox_snapshot_with(None).unwrap(), expected);
         let mut runtime = Runtime::new(sandbox_snapshot_with(None).unwrap(), 64).unwrap();
         runtime.poll().unwrap();
         let probe = runtime
             .call(json!({"op":"execute","timeout_ms":1000,"source":r#"
-                local character = game:GetService("Players").LocalPlayer.Character
-                return game:IsLoaded(), character:FindFirstChild("Animate") == nil
+                local player = game:GetService("Players").LocalPlayer
+                local pg = player.PlayerGui
+                assert(pg:IsA("PlayerGui") and pg.Parent == player)
+                local button = Instance.new("TextButton", Instance.new("ScreenGui", pg))
+                button.Size = UDim2.fromOffset(120, 40)
+                assert(pg:GetGuiObjectsAtPosition(20, 20)[1] == button)
+                return game:IsLoaded(), player.Character:FindFirstChild("Animate") == nil
             "#}))
             .unwrap();
         assert_eq!(probe["values"], json!([true, true]));
