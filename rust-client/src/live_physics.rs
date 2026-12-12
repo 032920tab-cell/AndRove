@@ -2216,6 +2216,71 @@ struct CachedWorldState {
     snapshot: Option<ResolvedSnapshotParts>,
 }
 
+/// A script can place its own character before its first simulation step.
+/// Keep one validated pose, not the raw command (and never process it twice).
+#[derive(Debug)]
+struct SpawnPlacement {
+    binding: OwnBinding,
+    player: Box<str>,
+    position: [f64; 3],
+    rotation: [f64; 9],
+    sequence: u64,
+    received_sequence: u64,
+}
+
+impl SpawnPlacement {
+    fn parse(
+        intent: &serde_json::Value,
+        player_id: &str,
+        character: Option<&str>,
+        user_id: u64,
+        world_generation: u64,
+        received_sequence: u64,
+    ) -> Result<Option<Self>, LivePhysicsError> {
+        let Some(character) = character else { return Ok(None) };
+        if intent["player_id"] != player_id || intent["instance_id"] != character {
+            return Ok(None);
+        }
+        let Some(character_id) = received_instance_key(character) else { return Ok(None) };
+        let root = intent["root_id"].as_str().ok_or(LivePhysicsError::InvalidIntent)?;
+        let Some(root_part_id) = received_instance_key(root) else { return Ok(None) };
+        if StackInstanceKey::new(root_part_id).as_str() != root {
+            return Ok(None);
+        }
+        let frame = &intent["cframe"]["$cframe"];
+        let position = received_vector_ref(frame.get("position")).ok_or(LivePhysicsError::InvalidIntent)?;
+        let raw = frame["rotation"].as_array().filter(|v| v.len() == 9).ok_or(LivePhysicsError::InvalidIntent)?;
+        let mut rotation = [0.; 9];
+        for (to, from) in rotation.iter_mut().zip(raw) {
+            *to = from.as_f64().ok_or(LivePhysicsError::InvalidIntent)?;
+        }
+        if !crate::physics_sender::validate_rotation(rotation) || position.iter().any(|v| v.abs() >= 1e9) {
+            return Err(LivePhysicsError::InvalidIntent);
+        }
+        Ok(Some(Self {
+            binding: OwnBinding { world_generation, user_id, character_id, root_part_id },
+            player: player_id.into(),
+            position,
+            rotation,
+            sequence: intent["sequence"].as_u64().ok_or(LivePhysicsError::InvalidIntent)?,
+            received_sequence: intent["received_sequence"].as_u64().unwrap_or(received_sequence),
+        }))
+    }
+
+    fn can_wait(&self, view: &WorldView, last_binding: Option<OwnBinding>) -> bool {
+        if last_binding == Some(self.binding) || self.received_sequence > view.sequence() {
+            return false;
+        }
+        let root = StackInstanceKey::new(self.binding.root_part_id);
+        let Some(node) = view.read_only_node(root.as_str()) else { return true };
+        // A game may place a spawning body before initial ownership arrives.
+        // Do not replay a blocked move after a newer loss of control.
+        node.property_bool("Anchored") != Some(true)
+            && !node.metadata_u64("property_revisions", "NetworkOwnerV3")
+                .is_some_and(|revision| revision > self.received_sequence)
+    }
+}
+
 #[derive(Debug)]
 pub struct LocalPrediction {
     /// Set by the session when the server sent terrain cluster data.
@@ -2275,7 +2340,9 @@ pub struct LocalPrediction {
     /// The newest character pivot a script made before there was a body to
     /// move (a game's LocalScript places the character as it spawns): it
     /// applies when the body exists, as the move would on a Roblox client.
-    deferred_pivot: Option<serde_json::Value>,
+    deferred_pivot: Option<SpawnPlacement>,
+    /// A temporary loss of control is not a new spawn.
+    last_simulated_binding: Option<OwnBinding>,
     last_rejected: Option<serde_json::Value>,
     /// Welds created since the session began that may be a SeatWeld
     /// (the server's seat holding a root); bounded.
@@ -2378,6 +2445,7 @@ impl Default for LocalPrediction {
             intent_kinds: Default::default(),
             resets: Default::default(),
             deferred_pivot: None,
+            last_simulated_binding: None,
             last_rejected: None,
             seat_welds: Vec::new(),
             seated_on: None,
@@ -2473,8 +2541,8 @@ impl LocalPrediction {
         if intents.len() > crate::movement_queue::BATCH_LIMIT {
             return Err(LivePhysicsError::InvalidIntent);
         }
-        // Consume ordering even before a character exists; only global settings
-        // survive that interval, never delayed motion for an unowned character.
+        // Consume ordering even before a character exists. Only gravity and a
+        // placement for the same spawning character can survive this interval.
         let mut cursor = self.cursor;
         for intent in intents {
             cursor = intent["sequence"].as_u64().filter(|sequence| *sequence > cursor)
@@ -2553,6 +2621,21 @@ impl LocalPrediction {
                 .or_else(|| received_humanoid_id(view, player_id));
             (character, humanoid)
         };
+        let mut pending_pivot = self.deferred_pivot.take().filter(|pivot| {
+            pivot.binding.world_generation == client_scope && pivot.binding.user_id == user_id
+                && pivot.player.as_ref() == player_id
+                && character.as_deref() == Some(StackInstanceKey::new(pivot.binding.character_id).as_str())
+        });
+        for intent in intents.iter().filter(|intent| intent["kind"] == "PivotTo") {
+            pending_pivot = SpawnPlacement::parse(
+                intent, player_id, character.as_deref(), user_id, client_scope, view.sequence(),
+            )?;
+            if pending_pivot.is_none() {
+                self.rejected_intents += 1;
+                self.last_rejected = Some(serde_json::json!({"kind":"PivotTo","instance":intent["instance_id"],
+                    "player_id":intent["player_id"],"player":player_id,"character":character}));
+            }
+        }
         let Some(humanoid) = humanoid else {
             self.move_to_result = None;
             self.simulator = None;
@@ -2564,6 +2647,7 @@ impl LocalPrediction {
             self.humanoid = None;
             self.last_reason = "waiting_for_received_character";
             *self.resets.entry("no_character").or_default() += 1;
+            self.deferred_pivot = pending_pivot.filter(|p| p.can_wait(view, self.last_simulated_binding));
             self.accept_gravity_without_body(view, intents, client_scope)?;
             return Ok(None);
         };
@@ -2583,13 +2667,8 @@ impl LocalPrediction {
             self.humanoid = Some(humanoid.clone());
         }
         self.observed_world_revision = view.sequence();
-        let mut pending_pivot = None;
         let mut controls = Vec::new();
-        let deferred = self
-            .deferred_pivot
-            .take()
-            .filter(|_| !intents.iter().any(|intent| intent["kind"] == "PivotTo"));
-        for intent in deferred.iter().chain(intents) {
+        for intent in intents {
             let sequence = intent["sequence"].as_u64().unwrap();
             let kind = intent.get("kind").and_then(serde_json::Value::as_str);
             let label = kind.unwrap_or("?");
@@ -2634,27 +2713,7 @@ impl LocalPrediction {
                 }
                 continue;
             }
-            if kind == Some("PivotTo") {
-                if intent["instance_id"].as_str()!=character.as_deref()
-                    || intent["player_id"].as_str()!=Some(player_id)
-                {
-                    self.rejected_intents+=1;
-                    self.last_rejected = Some(serde_json::json!({"kind":kind,"instance":intent["instance_id"],
-                        "player_id":intent["player_id"],"player":player_id,"character":character}));
-                    continue;
-                }
-                let frame=&intent["cframe"]["$cframe"];
-                let position=received_vector_ref(frame.get("position")).ok_or(LivePhysicsError::InvalidIntent)?;
-                let rotation=frame["rotation"].as_array().filter(|v|v.len()==9).ok_or(LivePhysicsError::InvalidIntent)?;
-                let mut matrix=[0.;9];
-                for (to,from) in matrix.iter_mut().zip(rotation) { *to=from.as_f64().ok_or(LivePhysicsError::InvalidIntent)?; }
-                if !crate::physics_sender::validate_rotation(matrix) || position.iter().any(|v|v.abs()>=1e9) {
-                    return Err(LivePhysicsError::InvalidIntent);
-                }
-                let root=intent["root_id"].as_str().ok_or(LivePhysicsError::InvalidIntent)?.to_owned();
-                pending_pivot=Some((root,position,matrix,sequence));
-                continue;
-            }
+            if kind == Some("PivotTo") { continue; }
             if kind == Some("AssemblyLinearVelocity") {
                 let valid = intent["player_id"].as_str()==Some(player_id)
                     && intent["character_id"].as_str()==character.as_deref()
@@ -2873,6 +2932,7 @@ impl LocalPrediction {
             self.last_reason = "waiting_for_received_physics_properties";
             *self.resets.entry("no_physics_properties").or_default() += 1;
             self.release_colliders_while_bodiless(now_monotonic);
+            self.deferred_pivot = pending_pivot.filter(|p| p.can_wait(view, self.last_simulated_binding));
             self.accept_gravity_without_body(view, intents, client_scope)?;
             return Ok(None);
         };
@@ -2907,9 +2967,12 @@ impl LocalPrediction {
             } else {
                 "received_authority_incomplete"
             };
+            self.deferred_pivot = pending_pivot.filter(|p| p.binding == snapshot.evidence.binding
+                && p.can_wait(view, self.last_simulated_binding));
             self.accept_gravity_without_body(view, intents, client_scope)?;
             return Ok(None);
         }
+        self.last_simulated_binding = Some(snapshot.evidence.binding);
         let root_key = snapshot.root_id.as_str();
         let workspace = snapshot.workspace_id.as_str();
         let local_gravity = self.gravity_setting.effective(view, workspace, client_scope);
@@ -3020,13 +3083,13 @@ impl LocalPrediction {
         }
         if reset_rotation && !server_authority { if let Some(rotation)=received_rotation { simulator.rotation=rotation; } }
         let mut pivoted = false;
-        if let Some((root,position,rotation,sequence))=pending_pivot {
-            if root==root_key {
-                simulator.apply_pivot(position,rotation,now_monotonic)?;
+        if let Some(pivot) = pending_pivot {
+            if pivot.binding == snapshot.evidence.binding {
+                simulator.apply_pivot(pivot.position, pivot.rotation, now_monotonic)?;
                 self.accepted_pivots+=1;
                 pivoted = true;
                 // A later MoveTo in the same batch belongs to the new pose.
-                if self.move_to.as_ref().is_some_and(|target| target.sequence < sequence) {
+                if self.move_to.as_ref().is_some_and(|target| target.sequence < pivot.sequence) {
                     self.move_to = None;
                     self.intent = MovementIntent { direction: [0.; 3] };
                 }
@@ -3329,9 +3392,6 @@ impl LocalPrediction {
 
     fn accept_gravity_without_body(&mut self, view: &WorldView,
         intents: &[serde_json::Value], scope: u64) -> Result<(), LivePhysicsError> {
-        if let Some(pivot) = intents.iter().rev().find(|intent| intent["kind"] == "PivotTo") {
-            self.deferred_pivot = Some(pivot.clone());
-        }
         for intent in intents.iter().filter(|intent| intent["kind"] == "Gravity") {
             if self.gravity_setting.apply(view, intent, scope, None)?.is_none() {
                 self.rejected_intents += 1;

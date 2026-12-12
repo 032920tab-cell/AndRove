@@ -803,6 +803,10 @@ fn queue_intent(lua: &Lua, ctx: &WorldRef, mut value: Json) -> mlua::Result<()> 
         .map_or(0, |items| items.len());
     value["sequence"] = json!(sequence);
     value["mutation_cursor"] = json!(mutation_cursor);
+    // Retain the Actor's original observation when its row is merged later.
+    if value["kind"] == "PivotTo" && value.get("received_sequence").is_none() {
+        value["received_sequence"] = json!(world.sequence);
+    }
     if value["kind"] == "OwnedPartCFrame" && super::frame_phases::writing_before_physics(lua) {
         value["pre_physics"] = json!(true);
     }

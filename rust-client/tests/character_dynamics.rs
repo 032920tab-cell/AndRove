@@ -451,6 +451,7 @@ fn root_transform_commands_do_not_bypass_received_ownership_or_anchoring() {
         run(&mut vm, "game:GetService('Players').LocalPlayer.Character.HumanoidRootPart.CFrame=CFrame.new(20,12,5)");
         let commands = vm.take_movement_intents();
         assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0]["received_sequence"], 1);
         let mut fields = json!({}); fields[key] = denied;
         world.apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":[{"kind":"set","sequence":2,"id":"1:6","fields":fields}]})).unwrap();
         let mut prediction = LocalPrediction::default();
@@ -458,6 +459,53 @@ fn root_transform_commands_do_not_bypass_received_ownership_or_anchoring() {
         let mut fields = json!({}); fields[key] = allowed;
         world.apply_delta(&json!({"version":1,"delta":true,"sequence":3,"actions":[{"kind":"set","sequence":3,"id":"1:6","fields":fields}]})).unwrap();
         assert_eq!(advance(&mut prediction, &world, &[], 1.1).position, [0.,2.,0.]);
+        assert_eq!(prediction.report()["accepted_pivots"], 0);
+    }
+}
+
+#[test]
+fn only_the_newest_placement_survives_spawn_and_it_applies_once() {
+    let (mut vm, world) = runtime();
+    run(&mut vm, "c=game:GetService('Players').LocalPlayer.Character;c:PivotTo(CFrame.new(5,2,0))");
+    let mut prediction = LocalPrediction::default();
+    let mut spawning = fixture();
+    spawning["nodes"][6]["properties"]["NetworkOwnerV3"] = json!(8);
+    let spawning = WorldStore::from_snapshot(&spawning).unwrap();
+    let mut waiting = |commands: &[Value], now| {
+        assert!(prediction.advance(&spawning.view(), &parents(), "1:2", 42, 7, true, commands, now)
+            .unwrap().is_none());
+    };
+    waiting(&vm.take_movement_intents(), 1.);
+    waiting(&[], 1.1);
+    run(&mut vm, "c:PivotTo(CFrame.new(15,2,0));c:PivotTo(CFrame.new(25,2,0))");
+    waiting(&vm.take_movement_intents(), 1.2);
+    waiting(&[], 1.3);
+    let frame = advance(&mut prediction, &world, &[], 1.4);
+    assert_eq!(frame.position, [25., 2., 0.]);
+    assert!(frame.pivoted);
+    assert!(!advance(&mut prediction, &world, &[], 1.5).pivoted);
+    assert_eq!(prediction.report()["accepted_pivots"], 1);
+    assert_eq!(prediction.report()["intent_kinds"]["PivotTo"], 3);
+}
+
+#[test]
+fn spawn_placement_never_crosses_worlds_or_a_later_control_loss() {
+    let (mut vm, world) = runtime();
+    run(&mut vm, "game:GetService('Players').LocalPlayer.Character:PivotTo(CFrame.new(5,2,0))");
+    let commands = vm.take_movement_intents();
+    for (scope, already_spawned) in [(8, false), (7, true)] {
+        let mut prediction = LocalPrediction::default();
+        if already_spawned {
+            advance(&mut prediction, &world, &[], 1.);
+        }
+        // Incomplete streaming can precede spawn or briefly interrupt play.
+        assert!(prediction.advance(&world.view(), &parents(), "1:2", 42, scope, false,
+            &commands, 1.1).unwrap().is_none());
+        assert!(prediction.advance(&world.view(), &parents(), "1:2", 42, scope, false,
+            &[], 1.2).unwrap().is_none());
+        let frame = advance(&mut prediction, &world, &[], 1.3);
+        assert_eq!(frame.position, [0., 2., 0.]);
+        assert!(!frame.pivoted);
         assert_eq!(prediction.report()["accepted_pivots"], 0);
     }
 }
