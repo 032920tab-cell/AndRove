@@ -1663,7 +1663,7 @@ fn parse_collision_groups(world: &world::World, part_id: &str) -> mlua::Result<(
 }
 
 /// The Workspace or WorldModel `id` is in, if any: joints only act there.
-fn world_root(ctx: &WorldRef, id: &str) -> Option<String> {
+pub(super) fn world_root(ctx: &WorldRef, id: &str) -> Option<String> {
     let w = ctx.borrow();
     let mut current = w.nodes.parent(id).flatten();
     let mut remaining = w.nodes.len();

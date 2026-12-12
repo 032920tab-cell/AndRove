@@ -738,6 +738,33 @@ fn move_to_tracks_local_target_edits_without_restarting_its_deadline() {
 }
 
 #[test]
+fn idle_controls_do_not_stop_a_local_part_from_steering_a_move_to() {
+    let (mut vm, world) = runtime();
+    run(&mut vm, r#"
+        workspace.Gravity = 0
+        h = game:GetService("Players").LocalPlayer.Character.Humanoid
+        t = Instance.new("Part", workspace)
+        t.Anchored = true
+        t.Position = Vector3.new(100, 2, 0)
+        h:MoveTo(t.Position, t)
+        h:Move(Vector3.zero)
+    "#);
+    let mut prediction = LocalPrediction::default();
+    advance(&mut prediction, &world, &vm.take_movement_intents(), 1.);
+    assert!(advance(&mut prediction, &world, &[], 1.1).velocity[0] > 0.);
+    run(&mut vm, "h:Move(Vector3.zero);t.Position=Vector3.new(-100,2,0)");
+    let commands = vm.take_movement_intents();
+    assert_eq!(commands.last().unwrap()["kind"], "MoveToTarget");
+    assert!(advance(&mut prediction, &world, &commands, 1.2).velocity[0] < 0.);
+    assert_eq!(prediction.report()["move_to"]["started_at"], 1.);
+    run(&mut vm, "h:Move(Vector3.new(0,0,1));t.Position=Vector3.new(100,2,0)");
+    let commands = vm.take_movement_intents();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(advance(&mut prediction, &world, &commands, 1.3).velocity[2], 16.);
+    assert!(prediction.report()["move_to"].is_null());
+}
+
+#[test]
 fn local_only_move_to_targets_rotate_disappear_and_complete() {
     let (mut vm, world) = runtime();
     run(&mut vm,"workspace.Gravity=0;h=game:GetService('Players').LocalPlayer.Character.Humanoid;t=Instance.new('Part',workspace);t.Anchored=true;t.CFrame=CFrame.new(100,2,0);h:MoveTo(Vector3.new(110,2,0),t);assert(h.WalkToPoint==Vector3.new(10,0,0))");

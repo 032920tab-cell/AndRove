@@ -817,8 +817,13 @@ fn queue_intent(lua: &Lua, ctx: &WorldRef, mut value: Json) -> mlua::Result<()> 
     let array = intents
         .as_array_mut()
         .ok_or_else(|| err("movement intent channel is invalid"))?;
-    let target_control = matches!(value["kind"].as_str(), Some("MoveTo" | "Move" | "CancelMoveTo"))
-        .then(|| value.clone());
+    // The idle ControlModule sends zero every frame. The predictor continues
+    // walking, so it still needs the target's new pose after this input.
+    let target_control = match value["kind"].as_str() {
+        Some("Move") => observation.as_ref().is_some_and(|(_, input)| *input != [0.; 3]),
+        Some("MoveTo" | "CancelMoveTo") => true,
+        _ => false,
+    }.then(|| value.clone());
     array.push(value);
     drop(world);
     if let Some(value) = target_control {

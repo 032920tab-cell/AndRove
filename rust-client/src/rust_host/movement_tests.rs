@@ -259,6 +259,12 @@ fn target_observation_waits_for_queue_capacity_and_coalesces_pending_edits() {
     lua.load("h:Move(Vector3.zero);t.Position=Vector3.new(60,0,0)").exec().unwrap();
     world.borrow_mut().effects.remove("movement_intents");
     super::flush_move_to_target(&lua,&world).unwrap();
+    let still_walking = world.borrow_mut().effects.remove("movement_intents").unwrap();
+    assert_eq!(still_walking[0]["cframe"]["$cframe"]["position"], json!([60.,0.,0.]));
+    assert_eq!(still_walking[0]["request_sequence"], 1);
+    lua.load("h:Move(Vector3.new(1,0,0));t.Position=Vector3.new(70,0,0)").exec().unwrap();
+    world.borrow_mut().effects.remove("movement_intents");
+    super::flush_move_to_target(&lua,&world).unwrap();
     assert!(!world.borrow().effects.contains_key("movement_intents"));
 }
 

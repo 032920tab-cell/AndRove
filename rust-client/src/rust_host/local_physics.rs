@@ -920,6 +920,8 @@ fn apply_humanoid_intent(
                 });
             }
         }
+        // A zero input from the default controls does not interrupt MoveTo.
+        "Move" if parse_vec3_any(intent.get("vector")) == Some([0.; 3]) => {}
         "Move" | "CancelMoveTo" => {
             entry.move_to = None;
         }
@@ -3864,8 +3866,22 @@ fn prepare_humanoid_controls(
     let health = read_number(ctx, hid, "Health").unwrap_or(100.0);
     let sit = read_bool(ctx, hid, "Sit").unwrap_or(false);
     let platform_stand = read_bool(ctx, hid, "PlatformStand").unwrap_or(false);
+    // Sitting or standing on a platform stops the walking controller. It
+    // does not freeze gravity, BodyMovers or a free-physics character.
+    let controller_stop = (health > 0.0 && !in_physics_state).then_some([0.; 2]);
+    if let Some(goal) = ctrl.move_to.as_mut() {
+        goal.elapsed += dt;
+        if goal.elapsed >= MOVE_TO_TIMEOUT_SECONDS {
+            ctrl.move_to = None;
+            // The time limit still applies when the controller cannot walk.
+            return (controller_stop, None, Some(false));
+        }
+    }
     if health <= 0.0 || sit || platform_stand || in_physics_state {
-        return (None, None, None);
+        if ctrl.move_to.is_some() {
+            clear_walk_input(ctx, hid);
+        }
+        return (controller_stop, None, None);
     }
 
     let walk_speed = read_number(ctx, hid, "WalkSpeed")
@@ -3875,48 +3891,29 @@ fn prepare_humanoid_controls(
     let mut finished: Option<bool> = None;
     let walk_vel;
 
-    if let Some(mut goal) = ctrl.move_to.take() {
-        let world_goal = resolve_move_to_goal(ctx, &goal);
+    if let Some(goal) = ctrl.move_to.as_ref() {
+        let world_goal = resolve_move_to_goal(ctx, hid, goal);
         if let Some(target) = world_goal {
             let dx = target[0] - root_pos[0];
             let dz = target[2] - root_pos[2];
             let dist = dx.hypot(dz);
             if dist <= MOVE_TO_ARRIVAL_RADIUS {
+                ctrl.move_to = None;
                 finished = Some(true);
                 walk_vel = Some([0.0, 0.0]);
             } else {
-                goal.elapsed += dt;
-                if goal.elapsed >= MOVE_TO_TIMEOUT_SECONDS {
-                    finished = Some(false);
-                    walk_vel = Some([0.0, 0.0]);
-                } else {
-                    let ux = dx / dist;
-                    let uz = dz / dist;
-                    let _ = world::set_engine_property(
-                        ctx,
-                        hid,
-                        "MoveDirection",
-                        json!({"$vector3": [ux, 0.0, uz]}),
-                        None,
-                    );
-                    let _ = world::set_engine_property(
-                        ctx,
-                        hid,
-                        "__HumanoidMoveInput",
-                        json!([ux, 0.0, uz]),
-                        None,
-                    );
-                    walk_vel = Some([ux * walk_speed, uz * walk_speed]);
-                    ctrl.move_to = Some(goal);
-                }
+                let ux = dx / dist;
+                let uz = dz / dist;
+                let _ = world::set_engine_property(
+                    ctx, hid, "MoveDirection", json!({"$vector3": [ux, 0.0, uz]}), None,
+                );
+                let _ = world::set_engine_property(
+                    ctx, hid, "__HumanoidMoveInput", json!([ux, 0.0, uz]), None,
+                );
+                walk_vel = Some([ux * walk_speed, uz * walk_speed]);
             }
         } else {
-            goal.elapsed += dt;
-            if goal.elapsed >= MOVE_TO_TIMEOUT_SECONDS {
-                finished = Some(false);
-            } else {
-                ctrl.move_to = Some(goal);
-            }
+            clear_walk_input(ctx, hid);
             walk_vel = Some([0.0, 0.0]);
         }
     } else {
@@ -3960,7 +3957,7 @@ fn finalize_humanoid_step(
         if let Some(ctrl) = st.active_humanoids.get_mut(hid) {
             ctrl.grounded = asm.grounded;
             if let Some(ref goal) = ctrl.move_to {
-                if let Some(target) = resolve_move_to_goal(ctx, goal) {
+                if let Some(target) = resolve_move_to_goal(ctx, hid, goal) {
                     let dist = (target[0] - asm.pos[0]).hypot(target[2] - asm.pos[2]);
                     if dist <= MOVE_TO_ARRIVAL_RADIUS {
                         ctrl.move_to = None;
@@ -3997,7 +3994,10 @@ fn finalize_humanoid_step(
     }
 
     let cur_state = read_humanoid_state(ctx, hid);
-    if !asm.humanoid_flying && !asm.humanoid_physics_state && cur_state != 15 {
+    if !asm.humanoid_flying && !asm.humanoid_physics_state && cur_state != 15
+        && read_bool(ctx, hid, "Sit") != Some(true)
+        && read_bool(ctx, hid, "PlatformStand") != Some(true)
+    {
         if asm.grounded {
             if !asm.was_grounded && matches!(cur_state, 3 | 5) {
                 emit_humanoid_state_change(lua, ctx, hid, 7)?;
@@ -4619,11 +4619,18 @@ fn check_standing_on_ground(
     })
 }
 
-fn resolve_move_to_goal(ctx: &world::WorldRef, goal: &MoveToGoal) -> Option<[f64; 3]> {
+fn clear_walk_input(ctx: &world::WorldRef, hid: &str) {
+    let _ = world::set_engine_property(ctx, hid, "MoveDirection", json!({"$vector3":[0.,0.,0.]}), None);
+    let _ = world::set_engine_property(ctx, hid, "__HumanoidMoveInput", json!([0.,0.,0.]), None);
+}
+
+fn resolve_move_to_goal(ctx: &world::WorldRef, hid: &str, goal: &MoveToGoal) -> Option<[f64; 3]> {
     let Some(ref part_id) = goal.part_id else {
         return Some(goal.point);
     };
-    if !ctx.borrow().nodes.is_live(part_id) {
+    if !ctx.borrow().nodes.is_live(part_id)
+        || joint_graph::world_root(ctx, part_id)? != joint_graph::world_root(ctx, hid)?
+    {
         return None;
     }
     let (p, r) = read_part_frame(ctx, part_id)?;
@@ -5487,9 +5494,8 @@ mod tests {
         .unwrap();
     }
 
-    #[test]
-    fn standalone_humanoid_walks_moves_to_target_jumps_lands_and_flies() {
-        let (lua, ctx, sched) = setup_world(vec![
+    fn hero_world() -> (Lua, world::WorldRef, scheduler::SchedulerRef) {
+        setup_world(vec![
             json!({"id":"char","class_name":"Model","name":"Hero","parent":"ws","properties":{"PrimaryPart":{"$ref":"hrp"}}}),
             json!({
                 "id":"hum","class_name":"Humanoid","name":"Humanoid","parent":"char",
@@ -5504,8 +5510,12 @@ mod tests {
                     "AssemblyLinearVelocity":{"$vector3":[0.0,0.0,0.0]}
                 }
             }),
-        ]);
+        ])
+    }
 
+    #[test]
+    fn standalone_humanoid_walks_moves_to_target_jumps_lands_and_flies() {
+        let (lua, ctx, sched) = hero_world();
         lua.load(
             r#"
             arrived = false
@@ -5550,6 +5560,62 @@ mod tests {
         )
         .exec()
         .unwrap();
+    }
+
+    #[test]
+    fn standalone_walk_pauses_for_detached_target_and_resumes_on_return() {
+        let (lua, ctx, sched) = hero_world();
+        lua.load(r#"
+            h = workspace.Hero.Humanoid
+            root = workspace.Hero.HumanoidRootPart
+            t = Instance.new("Part", workspace)
+            t.Anchored, t.CanCollide = true, false
+            t.Position = Vector3.new(60, 3, 0)
+            finished = {}
+            h.MoveToFinished:Connect(function(ok) table.insert(finished, ok) end)
+            h:MoveTo(t.Position, t)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 4, 0.05);
+        lua.load("x=root.Position.X; assert(x>0);t.Parent=nil").exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 4, 0.05);
+        lua.load(r#"
+            assert(root.Position.X == x, "walk kept steering toward a detached part")
+            assert(h.MoveDirection == Vector3.zero and h:GetMoveVelocity() == Vector3.zero)
+            assert(#finished == 0)
+            t.Position = Vector3.new(-60, 3, 0)
+            t.Parent = workspace
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 3, 0.05);
+        lua.load("assert(root.Position.X<x);t:Destroy()").exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 31, 0.25);
+        lua.load("assert(#finished==1 and not finished[1])").exec().unwrap();
+    }
+
+    #[test]
+    fn standalone_walk_ignores_zero_input_and_times_out_while_seated() {
+        let (lua, ctx, sched) = hero_world();
+        lua.load(r#"
+            h = workspace.Hero.Humanoid
+            finished = {}
+            h.MoveToFinished:Connect(function(ok) table.insert(finished, ok) end)
+            h:MoveTo(Vector3.new(100,3,0))
+            h:Move(Vector3.zero)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 1, 0.25);
+        lua.load(r#"
+            x = workspace.Hero.HumanoidRootPart.Position.X
+            assert(x > 0, "zero input canceled walk")
+            h.Sit = true
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 30, 0.25);
+        lua.load(r#"
+            assert(#finished == 0, "finished before timeout")
+            assert(workspace.Hero.HumanoidRootPart.Position.X == x, "slid while seated")
+            assert(h:GetState() == Enum.HumanoidStateType.Seated)
+            assert(h.MoveDirection == Vector3.zero and h:GetMoveVelocity() == Vector3.zero)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 3, 0.25);
+        lua.load("assert(#finished==1 and not finished[1])").exec().unwrap();
     }
 
     #[test]
