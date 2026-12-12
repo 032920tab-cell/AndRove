@@ -14,7 +14,7 @@ use super::super::{
 use mlua::{Lua, MultiValue, Value};
 use serde_json::{json, Value as Json};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap, HashSet},
     rc::{Rc, Weak},
     sync::Arc,
@@ -173,7 +173,7 @@ struct SurfaceId(u32);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PartSlot {
     Omitted,
-    Dynamic,
+    Dynamic(usize),
     Fixed(usize),
     Terrain,
 }
@@ -182,7 +182,7 @@ enum PartSlot {
 struct Scene {
     slots: Vec<PartSlot>,
     fixed: Vec<StaticCollider>,
-    dynamic: Vec<usize>,
+    dynamic: Vec<DynamicPart>,
     sparse: Vec<Arc<str>>,
 }
 
@@ -205,22 +205,35 @@ fn fixed_part(
     Some(StaticCollider { id: id.clone(), character_ancestor, bounds, surface, can_touch, can_collide })
 }
 
-/// An unanchored part's touch bounds: `None` when it cannot touch (CanTouch false) or
-/// has no readable CFrame and Size.
-#[derive(Clone, Copy)]
-struct TouchRead(Option<Aabb3>);
+/// Keep only lazy property reads here. Positions for stepped assemblies
+/// always come from the solver; passive sensors use the last unchanged pose.
+#[derive(Clone, Default)]
+struct DynamicPart {
+    index: usize,
+    velocity: Cell<Option<bool>>,
+    touch: Cell<Option<Option<Aabb3>>>,
+}
 
-fn read_touch(ctx: &world::WorldRef, id: &str) -> TouchRead {
-    if read_bool(ctx, id, "CanTouch") == Some(false) {
-        return TouchRead(None);
+impl DynamicPart {
+    fn moving(&self, ctx: &world::WorldRef, id: &str) -> bool {
+        self.velocity.get().unwrap_or_else(|| {
+            let active = part_has_active_local_velocity(ctx, id);
+            self.velocity.set(Some(active));
+            active
+        })
     }
-    TouchRead(match (read_part_frame(ctx, id), read_part_size(ctx, id)) {
-        (Some((pos, rot)), Some(size)) => {
-            let half = [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5];
-            Some(Aabb3::from_center_extents(pos, world_extents(&rot, half)))
-        }
-        _ => None,
-    })
+
+    fn touch_bounds(&self, ctx: &world::WorldRef, id: &str) -> Option<Aabb3> {
+        self.touch.get().unwrap_or_else(|| {
+            let bounds = if read_bool(ctx, id, "CanTouch") == Some(false) {
+                None
+            } else {
+                part_world_aabb(ctx, id)
+            };
+            self.touch.set(Some(bounds));
+            bounds
+        })
+    }
 }
 
 fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut SurfaceTable) -> Scene {
@@ -241,8 +254,9 @@ fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut Surfa
         } else {
             match read_bool(ctx, id, "Anchored") {
                 Some(false) => {
-                    scene.dynamic.push(index);
-                    PartSlot::Dynamic
+                    let slot = PartSlot::Dynamic(scene.dynamic.len());
+                    scene.dynamic.push(DynamicPart { index, ..Default::default() });
+                    slot
                 }
                 Some(true) => if let Some(part) = fixed_part(ctx, scan, id, surfaces) {
                     let slot = PartSlot::Fixed(scene.fixed.len());
@@ -274,7 +288,10 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
                 (PartSlot::Omitted, Some(true))
                     if read_bool(ctx, id, "CanCollide") != Some(true)
                         && read_bool(ctx, id, "CanTouch") == Some(false) => {}
-                (PartSlot::Dynamic, Some(false)) => {}
+                (PartSlot::Dynamic(i), Some(false)) => {
+                    scene.dynamic[i].velocity.set(None);
+                    scene.dynamic[i].touch.set(None);
+                }
                 (PartSlot::Fixed(i), Some(true)) => {
                     if let Some(part) = fixed_part(ctx, scan, &scan.parts[index].0, &mut st.surfaces) {
                         Rc::make_mut(scene).fixed[i] = part;
@@ -1975,12 +1992,12 @@ fn run_simulation(
     let mut terrain_cells = Vec::new();
     let mut touch_candidates = Vec::<TouchCandidate>::new();
     let mut unanchored_candidates = Vec::<String>::new();
-    let mut passive_parts = Vec::<&str>::new();
+    let mut passive_parts = Vec::<&DynamicPart>::new();
     let mut sparse_terrain_ids = scene.sparse.clone();
     let has_contacts = state_rc.borrow().active_touches.contains_key(world_root_id);
 
-    for &index in &scene.dynamic {
-        let id = scan.parts[index].0.as_ref();
+    for part in &scene.dynamic {
+        let id = scan.parts[part.index].0.as_ref();
         if excluded_root == Some(id) {
             continue;
         }
@@ -1990,11 +2007,11 @@ fn run_simulation(
                 || movers_by_part.contains_key(id)
                 || mech_woken_parts.contains(id)
                 || humanoid_by_root.contains_key(id)
-                || part_has_active_local_velocity(ctx, id));
+                || part.moving(ctx, id));
         if wants_step {
             unanchored_candidates.push(id.to_owned());
         } else {
-            passive_parts.push(id);
+            passive_parts.push(part);
         }
     }
 
@@ -2015,15 +2032,16 @@ fn run_simulation(
                 Some(bounds)
             }).collect();
         let mut hit = HashSet::new();
-        for &id in &passive_parts {
+        for part in &passive_parts {
+            let id = scan.parts[part.index].0.as_ref();
             let Some(body) = state.sleeping.get(id) else { continue };
             if body.humanoid.is_none() && paths.iter().any(|p| p.overlaps(&body.bounds, TOUCH_MARGIN)) {
                 hit.insert(id.to_owned());
             }
         }
         include_sleeping_stack(&state.sleeping, &mut hit);
-        passive_parts.retain(|&id| {
-            if let Some(id) = hit.take(id) {
+        passive_parts.retain(|part| {
+            if let Some(id) = hit.take(scan.parts[part.index].0.as_ref()) {
                 unanchored_candidates.push(id);
                 false
             } else {
@@ -2350,9 +2368,10 @@ fn run_simulation(
     // touch. Wait for assembly grouping: an unselected welded member may
     // move with its root, and must not also appear at its old pose.
     if !assemblies.is_empty() {
-        for id in passive_parts {
+        for part in passive_parts {
+            let id = scan.parts[part.index].0.as_ref();
             if !visited_members.contains(id) {
-                if let TouchRead(Some(bounds)) = read_touch(ctx, id) {
+                if let Some(bounds) = part.touch_bounds(ctx, id) {
                     touch_candidates.push(TouchCandidate { id, assembly_idx: None, bounds });
                 }
             }
@@ -6637,6 +6656,42 @@ mod tests {
             assert(box:GetTouchingParts()[1] == sensor, "lost existing contact")
             sensor.CFrame = CFrame.new(50,12,3)
             workspace:StepPhysics(0.01, {box})
+            assert(#box:GetTouchingParts() == 0)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn passive_sensors_track_resize_touch_flags_and_velocity_edits() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            sensor = Instance.new("Part", workspace)
+            sensor.CFrame = CFrame.new(5,15,0)
+            sensor.Size = Vector3.new(2,4,4)
+            sensor.CanCollide = false
+            box = Instance.new("Part", workspace)
+            box.Size = Vector3.new(2,2,2)
+            box.CFrame = CFrame.new(0,15,0)
+            box.AssemblyLinearVelocity = Vector3.new(0,-1,0)
+        "#).exec().unwrap();
+        let step = || pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+        step();
+        lua.load(r#"
+            assert(#box:GetTouchingParts() == 0)
+            sensor.Size = Vector3.new(10,4,4)
+        "#).exec().unwrap();
+        step();
+        lua.load("assert(box:GetTouchingParts()[1] == sensor); sensor.CanTouch=false").exec().unwrap();
+        step();
+        lua.load("assert(#box:GetTouchingParts() == 0); sensor.CanTouch=true").exec().unwrap();
+        step();
+        lua.load(r#"
+            assert(box:GetTouchingParts()[1] == sensor)
+            assert(sensor.Position == Vector3.new(5,15,0))
+            sensor.AssemblyLinearVelocity = Vector3.new(180,0,0)
+        "#).exec().unwrap();
+        step();
+        lua.load(r#"
+            assert(sensor.Position.X > 7)
             assert(#box:GetTouchingParts() == 0)
         "#).exec().unwrap();
     }
