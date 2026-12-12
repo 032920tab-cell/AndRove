@@ -419,6 +419,49 @@ fn received_offsets_are_atomic_and_have_received_origin_without_echo() {
 }
 
 #[test]
+fn received_kinematic_socket_motion_respects_explicit_body_poses() {
+    let mut data = snapshot();
+    let nodes = data["nodes"].as_array_mut().unwrap();
+    nodes[4] = json!({"id":"ab","class_name":"AnimationConstraint","name":"AB","parent":"a",
+        "properties":{"Enabled":true,"IsKinematic":true,"Transform":pose(0.,0.,0.),
+        "Attachment0":{"$ref":"out"},"Attachment1":{"$ref":"in"}}});
+    nodes.extend([
+        json!({"id":"out","class_name":"Attachment","name":"Out","parent":"a","properties":{"CFrame":pose(3.,0.,0.)}}),
+        json!({"id":"in","class_name":"Attachment","name":"In","parent":"b","properties":{"CFrame":pose(-1.,0.,0.)}}),
+        json!({"id":"alt","class_name":"Attachment","name":"Alt","parent":"a","properties":{"CFrame":pose(6.,0.,0.)}}),
+    ]);
+    for reverse in [false, true] {
+        let mut r = Runtime::new(data.clone(), 32).unwrap();
+        let mut seq = 1;
+        update(&mut r, &mut seq, vec![
+            json!({"kind":"set","id":"ab","fields":{"Attachment0":{"$ref":"alt"}}}),
+        ], false);
+        execute(&mut r, "vec(workspace.B.Position,Vector3.new(7,0,0))");
+        update(&mut r, &mut seq, vec![
+            json!({"kind":"set","id":"alt","fields":{"CFrame":pose(8.,0.,0.)}}),
+        ], false);
+        execute(&mut r, r#"
+            vec(workspace.B.Position,Vector3.new(9,0,0))
+            vec(workspace.C.Position,Vector3.new(13,0,0))
+            assert(client.propertyOrigin(workspace.B,"CFrame")=="derived_received")
+        "#);
+        let mut actions = vec![
+            json!({"kind":"set","id":"alt","fields":{"CFrame":pose(15.,0.,0.)}}),
+            json!({"kind":"set","id":"b","fields":{"CFrame":pose(40.,0.,0.)}}),
+        ];
+        if reverse {
+            actions.reverse();
+        }
+        update(&mut r, &mut seq, actions, false);
+        execute(&mut r, r#"
+            task.wait()
+            vec(workspace.B.Position,Vector3.new(40,0,0))
+            assert(client.propertyOrigin(workspace.B,"CFrame")=="received")
+        "#);
+    }
+}
+
+#[test]
 fn received_part_pose_wins_in_either_order_and_cuts_inherited_motion() {
     for reverse in [false, true] {
         let mut r = Runtime::new(snapshot(), 32).unwrap();

@@ -202,27 +202,49 @@ fn rig(
                 .push(id.as_str().into());
             continue;
         }
+        let mut body_path = None;
         let (a, b, child) = if class == "AnimationConstraint" {
-            // The avatar joint upgrade's joint: it connects the parents of
-            // Attachment0 and Attachment1 and is posed through Transform.
+            // Retain channels authored against a bone as well as channels
+            // using the original body-part pair on an extended skeleton.
             let mut part_of = |key: &'static str| -> Option<String> {
                 refs.push((id.clone(), key, stored_ref(ctx, id, key)));
-                let attachment = world::get_property(ctx, id, key).ok().and_then(|v| {
-                    v.as_str()
-                        .or_else(|| v.get("$ref").and_then(Json::as_str))
-                        .map(str::to_owned)
-                })?;
-                ctx.borrow()
-                    .nodes
-                    .get(&attachment)
-                    .filter(|n| !n.destroyed)
-                    .and_then(|n| n.parent.clone())
+                let attachment = world::ref_id(&world::get_property(ctx, id, key).ok()?)?;
+                ctx.borrow().nodes.live_parent(&attachment)
             };
             let (Some(a), Some(b)) = (part_of("Attachment0"), part_of("Attachment1")) else {
                 continue;
             };
             if !members.contains(a.as_str()) || !members.contains(b.as_str()) {
                 continue;
+            }
+            let w = ctx.borrow();
+            let owner = |id: &str| -> Option<String> {
+                let mut cursor = id.to_owned();
+                for _ in 0..256 {
+                    let class = w.nodes.class_name(&cursor)?;
+                    if world::class_is_a_pub(class, "BasePart") {
+                        return Some(cursor);
+                    }
+                    if !world::class_is_a_pub(class, "Attachment") {
+                        return None;
+                    }
+                    cursor = w.nodes.live_parent(&cursor)?;
+                    if !members.contains(cursor.as_str()) {
+                        return None;
+                    }
+                }
+                None
+            };
+            if w.nodes.class_name(&a).is_some_and(|c| world::class_is_a_pub(c, "Attachment"))
+                || w.nodes.class_name(&b).is_some_and(|c| world::class_is_a_pub(c, "Attachment"))
+            {
+                if let (Some(left), Some(right)) = (owner(&a), owner(&b)) {
+                    if let (Some(l), Some(r)) = (w.nodes.header_name(&left), w.nodes.header_name(&right)) {
+                        body_path = Some((l.into_owned(), r.into_owned()));
+                        guards.insert(left);
+                        guards.insert(right);
+                    }
+                }
             }
             let Some(child) = ctx
                 .borrow()
@@ -288,12 +310,18 @@ fn rig(
         }
         guards.insert(a);
         guards.insert(b);
+        let target: Rc<str> = id.as_str().into();
+        if let Some((left, right)) = body_path {
+            if left != parent || right != child {
+                bindings.entry(left).or_default().entry(right).or_default().push(target.clone());
+            }
+        }
         bindings
             .entry(parent)
             .or_default()
             .entry(child)
             .or_default()
-            .push(id.as_str().into());
+            .push(target);
     }
     Ok(Some(Rig {
         bindings,

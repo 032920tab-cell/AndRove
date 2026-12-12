@@ -106,10 +106,7 @@ pub(super) fn prepare(
     }
     let mut roots = HashSet::new();
     let mut assembly_roots = HashMap::new();
-    for edge in &graph.edges {
-        if !edits.contains_key(&edge.id) {
-            continue;
-        }
+    for edge in edits.keys().filter_map(|id| graph.edge(id)) {
         if let Some(error) = &edge.error {
             return Err(err(format!("joint pose unavailable: {error}")));
         }

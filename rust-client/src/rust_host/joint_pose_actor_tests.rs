@@ -40,6 +40,39 @@ fn actor_joint_offsets_and_rebases_replay_in_order() {
 }
 
 #[test]
+fn actor_bone_pose_carries_limb_relative_to_the_current_root() {
+    let (lua, root, alua, actor) = setup_worlds();
+    lua.load(r#"
+        local a = Instance.new("Part",workspace)
+        a.Name,a.Anchored = "A",true
+        local b = Instance.new("Part",workspace)
+        b.Name,b.CFrame = "B",CFrame.new(3,1,0)
+        local spine = Instance.new("Bone",a)
+        spine.Name,spine.CFrame = "Spine",CFrame.new(3,0,0)
+        local x,y = Instance.new("Attachment",spine),Instance.new("Attachment",b)
+        x.Position = Vector3.yAxis
+        local j = Instance.new("AnimationConstraint",b)
+        j.Attachment0,j.Attachment1,j.IsKinematic = x,y,true
+    "#).exec().unwrap();
+    movement::flush_joint_poses(&lua, &root).unwrap();
+    actor.borrow_mut().sync_actor_fork(&root.borrow());
+    root.borrow_mut().effects.clear();
+    actor.borrow_mut().effects.clear();
+    alua.load("workspace.A.Spine.Transform = CFrame.new(0,4,0)").exec().unwrap();
+    movement::flush_joint_poses(&alua, &actor).unwrap();
+    alua.load("assert(workspace.B.Position == Vector3.new(3,5,0))").exec().unwrap();
+    lua.load("workspace.A.CFrame = CFrame.new(20,0,0)").exec().unwrap();
+    let report = merge(&lua, &root, &actor);
+    assert_eq!(report.applied, 2, "{report:?}");
+    assert!(report.conflicts.is_empty(), "{report:?}");
+    for vm in [&lua, &alua] {
+        vm.load("assert(workspace.B.Position == Vector3.new(23,5,0))").exec().unwrap();
+    }
+    movement::flush_joint_poses(&lua, &root).unwrap();
+    lua.load("assert(workspace.B.Position == Vector3.new(23,5,0))").exec().unwrap();
+}
+
+#[test]
 fn actor_motor_checkpoint_uses_new_root_pose_and_restores_actor_view() {
     let (lua, root, alua, actor) = setup_worlds();
     rig(&lua, &root, &actor);

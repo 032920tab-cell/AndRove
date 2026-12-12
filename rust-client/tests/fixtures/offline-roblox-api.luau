@@ -390,6 +390,63 @@ do
     track:Stop(0)
     runService.Heartbeat:Wait()
     check(newPart.CFrame == oldPose, "release animation pose")
+    -- Same body-part animation path, with a deeper rig socket on an extended skeleton.
+    local bone = add("Bone","Spine",base)
+    bone.CFrame = CFrame.new(1,0,0)
+    local deep = add("Attachment","RootRigAttachment",bone)
+    deep.Position = Vector3.yAxis
+    h:BuildRigFromAttachments()
+    local boneRest = newPart.CFrame
+    check(newPart.Root.Attachment0 == deep and boneRest == oldPose + Vector3.new(1,1,0), "nested rig attachment")
+    track:Play(0,1,0)
+    track.TimePosition = 1
+    runService.Heartbeat:Wait()
+    check(newPart.CFrame == boneRest + Vector3.yAxis, "extended skeleton animation")
+    track:Stop(0)
+    runService.Heartbeat:Wait()
+    check(newPart.CFrame == boneRest, "extended skeleton release")
+    bone.Transform = CFrame.new(0,2,0)
+    runService.Heartbeat:Wait()
+    check(newPart.CFrame == boneRest + Vector3.yAxis * 2, "animated bone carries connected part")
+    deep.Position = Vector3.zero
+    runService.Heartbeat:Wait()
+    check(newPart.CFrame == boneRest + Vector3.yAxis, "socket offset follows current pose")
+    local joint = newPart.Root
+    local socket = joint.Attachment1
+    socket.Position += Vector3.zAxis
+    runService.Heartbeat:Wait()
+    check(newPart.CFrame == boneRest + Vector3.yAxis - Vector3.zAxis, "child socket pose is inverted")
+    joint.Attachment0 = a
+    runService.Heartbeat:Wait()
+    newPart.Position += Vector3.xAxis * 3
+    local held = newPart.CFrame
+    bone.Transform = CFrame.identity
+    deep.Position = Vector3.yAxis
+    runService.Heartbeat:Wait()
+    check(newPart.CFrame == held, "disconnected bone and socket no longer drive a limb")
+    a.Position = Vector3.yAxis
+    runService.Heartbeat:Wait()
+    check(newPart.CFrame == oldPose + Vector3.yAxis - Vector3.zAxis, "replacement socket drives limb")
+    joint.Enabled = false
+    joint.Transform = CFrame.new(0,2,0)
+    runService.Heartbeat:Wait()
+    check(newPart.CFrame == oldPose + Vector3.yAxis - Vector3.zAxis, "disabled constraint holds position")
+    joint.Enabled = true
+    runService.Heartbeat:Wait()
+    check(newPart.CFrame == oldPose + Vector3.yAxis * 3 - Vector3.zAxis, "re-enabled constraint catches up")
+    joint.IsKinematic = false
+    joint.Transform = CFrame.new(0,3,0)
+    runService.Heartbeat:Wait()
+    check(newPart.CFrame == oldPose + Vector3.yAxis * 3 - Vector3.zAxis, "force-based joint does not snap")
+    joint.IsKinematic = true
+    runService.Heartbeat:Wait()
+    check(newPart.CFrame == oldPose + Vector3.yAxis * 4 - Vector3.zAxis, "returning to kinematic mode applies latest target")
+    joint.Attachment0 = nil
+    joint.Transform = CFrame.new(0,4,0)
+    runService.Heartbeat:Wait()
+    joint.Attachment0 = a
+    runService.Heartbeat:Wait()
+    check(newPart.CFrame == oldPose + Vector3.yAxis * 5 - Vector3.zAxis, "late endpoint uses stored target")
     preview:Destroy()
     clip:Destroy()
     top:Destroy()

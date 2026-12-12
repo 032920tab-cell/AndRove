@@ -40,7 +40,7 @@ fn gameplay_api_fixture_completes_across_heartbeats() {
             successful(&result).unwrap();
             assert_eq!(
                 result["values"],
-                json!([119.0, 98.0]),
+                json!([119.0, 111.0]),
                 "checksum and checks"
             );
             break;

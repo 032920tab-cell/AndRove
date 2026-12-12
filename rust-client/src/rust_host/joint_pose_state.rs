@@ -7,7 +7,11 @@ pub(super) const RECEIVED: &str = "__RoveJointReceivedPose";
 pub(super) struct State {
     pub active: HashMap<String, (String, String)>,
     pub pending: HashSet<String>,
+    pub sockets: HashSet<String>,
+    pub topology: (u64, usize),
     pub dirty: bool,
+    #[cfg(test)]
+    pub activation_scans: usize,
 }
 struct Entry {
     world: Weak<RefCell<world::World>>,
@@ -38,9 +42,12 @@ pub(super) fn state(lua: &Lua, ctx: &WorldRef) -> mlua::Result<Rc<RefCell<State>
         return Err(err("joint pose world limit exceeded"));
     }
     let graph = Graph::build(ctx, Scope::Rigid)?;
-    let mut value = State::default();
+    let mut value = State {
+        topology: Graph::topology_mark(ctx),
+        ..State::default()
+    };
     for e in &graph.edges {
-        if e.active && !crate::rust_host::joint_graph::offset_joint(&e.class) {
+        if registers_pose(e) {
             value
                 .active
                 .insert(e.id.clone(), (e.a.clone().unwrap(), e.b.clone().unwrap()));
@@ -131,11 +138,35 @@ pub(crate) fn preserve_received(
     }
     properties.remove(RECEIVED);
 }
+pub(super) fn socket_change(ctx: &WorldRef, id: &str, key: &str) -> bool {
+    if !matches!(key, "CFrame" | "Transform" | "Parent" | "Position" | "Rotation"
+        | "Orientation" | "Axis" | "SecondaryAxis") {
+        return false;
+    }
+    let w = ctx.borrow();
+    matches!(w.nodes.class_name(id), Some("Attachment" | "Bone"))
+        && w.nodes.class_count(&["AnimationConstraint"]) != 0
+}
+
 pub(crate) fn changed(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<()> {
+    // A bone or socket can move without any change to the joint's Transform.
+    // Resolve its dependents at flush time, after any same-frame rig edits.
+    if matches!(key, "CFrame" | "Transform" | "Parent") && socket_change(ctx, id, key) {
+        state(lua, ctx)?.borrow_mut().sockets.insert(id.into());
+        if key != "Parent" {
+            return Ok(());
+        }
+    }
     if !matches!(
         key,
         "Parent" | "Anchored" | "Enabled" | "Part0" | "Part1" | "Transform"
+            | "Attachment0" | "Attachment1" | "IsKinematic"
     ) {
+        return Ok(());
+    }
+    if matches!(key, "Attachment0" | "Attachment1" | "IsKinematic")
+        && ctx.borrow().nodes.class_name(id) != Some("AnimationConstraint")
+    {
         return Ok(());
     }
     let s = state(lua, ctx)?;
@@ -224,16 +255,19 @@ pub(crate) fn changed(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::R
     Ok(())
 }
 pub(super) fn activations(s: &mut State, graph: &Graph) -> HashSet<String> {
-    // Usually nothing changed (this runs every frame an animated joint moved, over every
-    // edge of a big world): compare first, and only rebuild the map, with its copies of
-    // every id, when some active edge differs or went away.
+    #[cfg(test)]
+    {
+        s.activation_scans += 1;
+    }
+    // A topology edit can leave all active pairs intact. Compare before
+    // rebuilding the map and cloning every id.
     let mut pending = HashSet::new();
     let mut ids = std::collections::HashSet::<&str, foldhash::fast::RandomState>::with_capacity_and_hasher(
         s.active.len(),
         Default::default(),
     );
     for edge in &graph.edges {
-        if edge.active && !crate::rust_host::joint_graph::offset_joint(&edge.class) {
+        if registers_pose(edge) {
             let same = s.active.get(&edge.id).is_some_and(|(a, b)| {
                 edge.a.as_ref() == Some(a) && edge.b.as_ref() == Some(b)
             });
@@ -250,7 +284,7 @@ pub(super) fn activations(s: &mut State, graph: &Graph) -> HashSet<String> {
     pending.clear();
     let mut active = HashMap::new();
     for edge in &graph.edges {
-        if edge.active && !crate::rust_host::joint_graph::offset_joint(&edge.class) {
+        if registers_pose(edge) {
             let pair = (edge.a.clone().unwrap(), edge.b.clone().unwrap());
             if s.active.get(&edge.id) != Some(&pair) {
                 pending.insert(edge.id.clone());

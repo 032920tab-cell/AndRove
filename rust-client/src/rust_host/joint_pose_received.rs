@@ -3,7 +3,8 @@ use super::*;
 
 pub(crate) type Registration = HashMap<String, (String, String)>;
 fn topology_key(key: &str) -> bool {
-    matches!(key, "Parent" | "Anchored" | "Enabled" | "Part0" | "Part1")
+    matches!(key, "Parent" | "Anchored" | "Enabled" | "Part0" | "Part1"
+        | "Attachment0" | "Attachment1" | "IsKinematic")
 }
 fn keys(action: &Json) -> Vec<&str> {
     let mut keys = action["fields"]
@@ -39,7 +40,7 @@ pub(crate) fn before_received(
     let mut previous = graph
         .edges
         .iter()
-        .filter(|e| e.active && !crate::rust_host::joint_graph::offset_joint(&e.class))
+        .filter(|e| registers_pose(e))
         .map(|e| (e.id.clone(), (e.a.clone().unwrap(), e.b.clone().unwrap())))
         .collect::<Registration>();
     for action in actions {
@@ -47,7 +48,7 @@ pub(crate) fn before_received(
         let keys = keys(action);
         if keys
             .iter()
-            .any(|k| matches!(*k, "Enabled" | "Part0" | "Part1"))
+            .any(|k| topology_key(k) && *k != "Parent" && *k != "Anchored")
         {
             previous.remove(id);
         }
@@ -86,6 +87,7 @@ pub(crate) fn received(
 ) -> mlua::Result<()> {
     let mut edits = Edits::new();
     let mut authoritative = HashSet::new();
+    let mut sockets = HashSet::new();
     let mut created = Vec::new();
     let mut topology = false;
     for action in actions {
@@ -120,6 +122,8 @@ pub(crate) fn received(
                 for key in keys(action) {
                     if key == "CFrame" && world::is_a(ctx, id, "BasePart") {
                         authoritative.insert(id.into());
+                    } else if state::socket_change(ctx, id, key) {
+                        sockets.insert(id.to_owned());
                     }
                     if (key == "Transform" && drives_pose(ctx, id))
                         || (matches!(key, "C0" | "C1") && joint(ctx, id)) {
@@ -138,11 +142,24 @@ pub(crate) fn received(
         }
     }
     follow_moved_anchored_parts(lua, ctx, &authoritative)?;
-    if edits.is_empty() && !topology {
+    if edits.is_empty() && !topology && sockets.is_empty() {
         return Ok(());
     }
     let state = state(lua, ctx)?;
     let graph = Graph::build(ctx, Scope::Rigid)?;
+    // Socket poses in this receipt are received inputs, not script writes.
+    // Solve them in the same batch as explicit part poses so those poses win.
+    if !sockets.is_empty() {
+        let mut joints = HashSet::new();
+        graph.add_socket_targets(ctx, &sockets, &mut joints);
+        let mut local = state.borrow_mut();
+        for id in &sockets {
+            local.sockets.remove(id);
+        }
+        for id in joints {
+            edits.entry(id).or_default();
+        }
+    }
     // Unconnected received parts can stay cold in the shared world store.
     for id in created {
         if graph.incident.contains_key(&id) && world::get_property(ctx, &id, "CFrame").is_ok() {
@@ -152,7 +169,7 @@ pub(crate) fn received(
     if topology {
         state.borrow_mut().dirty = true;
         for edge in &graph.edges {
-            if edge.active && !crate::rust_host::joint_graph::offset_joint(&edge.class) {
+            if registers_pose(edge) {
                 let pair = (edge.a.clone().unwrap(), edge.b.clone().unwrap());
                 if previous.get(&edge.id) != Some(&pair) {
                     edits.entry(edge.id.clone()).or_default();

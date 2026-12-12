@@ -1014,12 +1014,14 @@ fn graph_relevant_count(world: &world::World) -> usize {
 }
 
 impl Graph {
+    pub(crate) fn topology_mark(ctx: &WorldRef) -> (u64, usize) {
+        let world = ctx.borrow();
+        (world.joint_topology_revision, graph_relevant_count(&world))
+    }
+
     pub fn build(ctx: &WorldRef, scope: Scope) -> mlua::Result<Rc<Self>> {
         let world_key = Rc::as_ptr(ctx) as usize;
-        let (topology_revision, node_count) = {
-            let world = ctx.borrow();
-            (world.joint_topology_revision, graph_relevant_count(&world))
-        };
+        let (topology_revision, node_count) = Self::topology_mark(ctx);
         let cached = GRAPH_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             cache.retain(|_, entry| entry.world.strong_count() > 0);
@@ -1288,6 +1290,56 @@ impl Graph {
         }
         Ok(result)
     }
+    pub(crate) fn edge(&self, id: &str) -> Option<&Edge> {
+        self.by_id.get(id).map(|slot| &self.edges[*slot])
+    }
+
+    pub(crate) fn add_socket_targets(
+        &self,
+        ctx: &WorldRef,
+        sockets: &HashSet<String>,
+        out: &mut HashSet<String>,
+    ) {
+        let w = ctx.borrow();
+        // The reverse index can retain old dependencies after a rewire. Check
+        // the current paths so editing a detached bone cannot drive its old rig.
+        let mut add = |edge: &Edge| {
+            if !edge.active || !edge.rigid || edge.class != "AnimationConstraint" || out.contains(&edge.id) {
+                return;
+            }
+            for key in ["Attachment0", "Attachment1"] {
+                let Some(id) = property_in_world(&w, &edge.id, key).ok().and_then(|v| world::ref_id(&v)) else {
+                    continue;
+                };
+                let mut node = std::borrow::Cow::Borrowed(id.as_str());
+                for _ in 0..256 {
+                    if sockets.contains(node.as_ref()) {
+                        out.insert(edge.id.clone());
+                        return;
+                    }
+                    let Some(parent) = w.nodes.live_parent_str(&node) else { break };
+                    if edge.a.as_deref() == Some(&parent) || edge.b.as_deref() == Some(&parent) {
+                        break;
+                    }
+                    node = parent;
+                }
+            }
+        };
+        GRAPH_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            let key = (Rc::as_ptr(ctx) as usize, Scope::Rigid);
+            if let Some(entry) = cache.get(&key).filter(|e| std::ptr::eq(self, e.graph.as_ref())) {
+                for socket in sockets {
+                    for slot in entry.state.deps.get(socket.as_str()).into_iter().flatten() {
+                        add(&self.edges[*slot as usize]);
+                    }
+                }
+            } else {
+                self.edges.iter().for_each(add);
+            }
+        });
+    }
+
     pub fn active(&self, id: &str) -> mlua::Result<bool> {
         let Some(index) = self.by_id.get(id) else {
             return Ok(false);

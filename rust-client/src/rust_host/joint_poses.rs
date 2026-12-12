@@ -49,6 +49,11 @@ const LIMIT: usize = 4096;
 fn animated(ctx: &WorldRef, id: &str) -> bool {
     matches!(ctx.borrow().nodes.class_name(id), Some("Motor6D" | "AnimationConstraint"))
 }
+// A constraint has no writable C0/C1 to rebase, but unlike a WeldConstraint
+// it does have a target that must take effect when it becomes kinematic.
+fn registers_pose(edge: &crate::rust_host::joint_graph::Edge) -> bool {
+    edge.active && edge.rigid && edge.class != "WeldConstraint"
+}
 fn drives_pose(ctx: &WorldRef, id: &str) -> bool {
     let w = ctx.borrow();
     match w.nodes.class_name(id) {
@@ -68,11 +73,8 @@ fn joint(ctx: &WorldRef, id: &str) -> bool {
 }
 fn ack_edges(state: &Rc<RefCell<state::State>>, graph: &Graph, ids: &HashSet<String>) {
     let mut state = state.borrow_mut();
-    for edge in &graph.edges {
-        if !ids.contains(&edge.id) {
-            continue;
-        }
-        if edge.active && !crate::rust_host::joint_graph::offset_joint(&edge.class) {
+    for edge in ids.iter().filter_map(|id| graph.edge(id)) {
+        if registers_pose(edge) {
             state.active.insert(
                 edge.id.clone(),
                 (edge.a.clone().unwrap(), edge.b.clone().unwrap()),
@@ -222,12 +224,29 @@ fn batch(ctx: &WorldRef, graph: &Graph, ids: &HashSet<String>) -> mlua::Result<P
 }
 pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let state = state(lua, ctx)?;
-    if !state.borrow().dirty && state.borrow().pending.is_empty() {
-        return Ok(());
+    {
+        let s = state.borrow();
+        if !s.dirty && s.pending.is_empty() && s.sockets.is_empty() {
+            return Ok(());
+        }
     }
     let graph = Graph::build(ctx, Scope::Rigid)?;
-    let mut ids = state.borrow().pending.clone();
-    ids.extend(activations(&mut state.borrow_mut(), &graph));
+    let ids = {
+        let mut s = state.borrow_mut();
+        let mut ids = s.pending.clone();
+        // Poses alone cannot activate a joint. Use the graph cache's own
+        // inputs to also catch changes made outside this VM's event stream.
+        let topology = Graph::topology_mark(ctx);
+        if s.dirty || s.topology != topology {
+            ids.extend(activations(&mut s, &graph));
+            s.topology = topology;
+        }
+        if !s.sockets.is_empty() {
+            graph.add_socket_targets(ctx, &s.sockets, &mut ids);
+            s.sockets.clear();
+        }
+        ids
+    };
     if ids.is_empty() {
         return Ok(());
     }
@@ -253,6 +272,47 @@ pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         finish(ctx, &state, &ids, false);
         report(ctx, &ids, error);
     }
+    Ok(())
+}
+
+#[test]
+fn animation_frames_skip_stable_activation_scans_but_still_see_topology_changes() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let snapshot = json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{}},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}}
+    ]});
+    let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
+    crate::rust_host::install_bindings(&lua, &ctx)?;
+    lua.load(r#"
+        a, b = Instance.new("Part", workspace), Instance.new("Part", workspace)
+        a.Anchored = true
+        for i = 1, 64 do
+            local child = Instance.new("Part", workspace)
+            local w = Instance.new("Weld", child)
+            w.Part0, w.Part1 = Instance.new("Part", workspace), child
+        end
+        j = Instance.new("Motor6D", b)
+        j.Part0, j.Part1 = a, b
+    "#).exec()?;
+    flush(&lua, &ctx)?;
+    let current = state(&lua, &ctx)?;
+    let baseline = current.borrow().activation_scans;
+    let move_joint = lua.load("local i = ...; j.Transform = CFrame.new(i,0,0)").into_function()?;
+    for frame in 1..=32 {
+        move_joint.call::<()>(frame)?;
+        flush(&lua, &ctx)?;
+    }
+    lua.load("assert(b.Position.X == 32)").exec()?;
+    assert_eq!(current.borrow().activation_scans - baseline, 0);
+    lua.load("j.Enabled = false").exec()?;
+    flush(&lua, &ctx)?;
+    move_joint.call::<()>(44)?;
+    flush(&lua, &ctx)?;
+    lua.load("assert(b.Position.X == 32); j.Enabled = true").exec()?;
+    flush(&lua, &ctx)?;
+    lua.load("assert(b.Position.X == 44)").exec()?;
+    assert_eq!(current.borrow().activation_scans - baseline, 2);
     Ok(())
 }
 
