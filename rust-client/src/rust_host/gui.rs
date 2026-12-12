@@ -355,14 +355,25 @@ struct SolvedGridEntry {
     items: Vec<(Arc<str>, usize, usize, usize, usize)>,
 }
 
-#[derive(Clone)]
-struct GuiHit {
+#[derive(Clone, Copy)]
+struct GuiPass {
+    display: DisplayInfo,
+    point: Option<[f64; 2]>, // None builds the preview using the same traversal.
+    clip_rotated: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ScreenLayer {
     display_order: i64,
     screen_order: usize,
     z_behavior: i64,
+}
+
+struct GuiHit {
+    layer: ScreenLayer,
     global_z: i64,
-    dfs_order: usize,
     path_range: (u32, u32),
+    clip: Option<[f64; 4]>,
     id: Arc<str>,
 }
 
@@ -384,6 +395,7 @@ struct LayoutScratch {
     solved_tables: Vec<SolvedTableEntry>,
     grid_occupancy: Vec<bool>,
     hits: Vec<GuiHit>,
+    skipped_gui: usize,
     hit_paths: Vec<(i64, usize)>,
     sibling_path: Vec<(i64, usize)>,
 }
@@ -442,6 +454,7 @@ impl LayoutScratch {
             self.grid_occupancy.shrink_to(512);
         }
         self.hits.clear();
+        self.skipped_gui = 0;
         if self.hits.capacity() > CAP * 2 {
             self.hits.shrink_to(CAP);
         }
@@ -3526,12 +3539,17 @@ pub fn is_visible(ctx: &WorldRef, id: &str) -> bool {
         }
     }
 }
-/// Every node `is_visible` accepts, found top-down from the display roots
-/// (CoreGui, which gethui() returns, and the local player's PlayerGui): a
-/// hidden subtree and the rest of the world (GUI templates in storage) are
-/// never visited, so a frame costs what is on screen.
-fn visible_nodes(ctx: &WorldRef) -> HashSet<String> {
+/// Only descend from the local display roots. GUI templates in storage never
+/// participate in hit testing or drawing.
+fn display_roots(ctx: &WorldRef) -> Vec<String> {
     let mut roots: Vec<String> = Vec::new();
+    if let Some(player) = local_player(ctx) {
+        roots.extend(
+            world::children(ctx, &player)
+                .into_iter()
+                .filter(|child| class_is(ctx, child, "PlayerGui")),
+        );
+    }
     let service = {
         let world = ctx.borrow();
         world
@@ -3546,37 +3564,9 @@ fn visible_nodes(ctx: &WorldRef) -> HashSet<String> {
     {
         roots.push(core);
     }
-    if let Some(player) = local_player(ctx) {
-        roots.extend(
-            world::children(ctx, &player)
-                .into_iter()
-                .filter(|child| class_is(ctx, child, "PlayerGui")),
-        );
-    }
-    let shown = |id: &str| {
-        let world = ctx.borrow();
-        read_prop_parsed(&world, id, "Visible", Json::as_bool).unwrap_or(true)
-            && read_prop_parsed(&world, id, "Enabled", Json::as_bool).unwrap_or(true)
-    };
-    let mut visible = HashSet::new();
-    // (node, depth): `is_visible` gives up on chains longer than MAX_DEPTH.
-    let mut stack: Vec<(String, usize)> = roots
-        .into_iter()
-        .filter(|root| shown(root))
-        .map(|root| (root, 1))
-        .collect();
-    while let Some((id, depth)) = stack.pop() {
-        if depth < MAX_DEPTH {
-            for child in world::children(ctx, &id) {
-                if !visible.contains(&child) && shown(&child) {
-                    stack.push((child, depth + 1));
-                }
-            }
-        }
-        visible.insert(id);
-    }
-    visible
+    roots
 }
+
 pub fn layout_bounds(ctx: &WorldRef, id: &str) -> Result<[f64; 5], String> {
     if !fast_is_gui_object(ctx, id) {
         return Err("target is not a GuiObject".into());
@@ -3917,29 +3907,22 @@ fn box_contains_point(b: Box2, px: f64, py: f64) -> bool {
     lx.abs() <= b.w * 0.5 + 1e-9 && ly.abs() <= b.h * 0.5 + 1e-9
 }
 
-#[allow(clippy::too_many_arguments)]
 fn collect_gui_hits(
     ctx: &WorldRef,
     parent_shared: &Arc<str>,
-    px: f64,
-    py: f64,
-    display: DisplayInfo,
+    pass: GuiPass,
     scratch: &mut LayoutScratch,
-    display_order: i64,
-    screen_order: usize,
-    z_behavior: i64,
-    dfs_counter: &mut usize,
+    layer: ScreenLayer,
     clip_rect: Option<[f64; 4]>,
-    clip_rotated: bool,
     depth: usize,
 ) {
     if depth > MAX_DEPTH {
         return;
     }
-    let clipped = clip_rect.is_some_and(|[l, t, r, bottom]| {
+    let clipped = clip_rect.zip(pass.point).is_some_and(|([l, t, r, bottom], [px, py])| {
         r <= l || bottom <= t || px < l || px > r || py < t || py > bottom
     });
-    if clipped && clip_rotated {
+    if clipped && pass.clip_rotated {
         return;
     }
     ensure_modifiers(ctx, parent_shared, parent_shared, scratch);
@@ -3954,21 +3937,29 @@ fn collect_gui_hits(
         if !props.visible {
             continue;
         }
-        let Ok(b) = box_for_scratch(ctx, &child, display, scratch, None, 0) else {
+        if pass.point.is_none() && scratch.hits.len() >= MAX_GUI {
+            scratch.skipped_gui += 1;
+            continue;
+        }
+        let Ok(b) = box_for_scratch(ctx, &child, pass.display, scratch, None, 0) else {
+            scratch.skipped_gui += 1;
             continue;
         };
         if !b.attached {
             continue;
         }
         let z = props.z_index;
-        let dfs_order = *dfs_counter;
-        *dfs_counter += 1;
-        if z_behavior == 1 {
+        if layer.z_behavior == 1 {
             scratch.sibling_path.push((z, sibling_idx));
         }
         let b = b.screen();
-        if (!clipped || b.rotation != 0.) && box_contains_point(b, px, py) {
-            let path_range = if z_behavior == 1 {
+        let clips = pass.clip_rotated || b.rotation == 0.;
+        let include = match pass.point {
+            Some([x, y]) => (!clipped || !clips) && box_contains_point(b, x, y),
+            None => b.w > 0. && b.h > 0.,
+        };
+        if include {
+            let path_range = if layer.z_behavior == 1 {
                 let start = scratch.hit_paths.len() as u32;
                 scratch.hit_paths.extend_from_slice(&scratch.sibling_path);
                 let end = scratch.hit_paths.len() as u32;
@@ -3977,12 +3968,10 @@ fn collect_gui_hits(
                 (0, 0)
             };
             scratch.hits.push(GuiHit {
-                display_order,
-                screen_order,
-                z_behavior,
+                layer,
                 global_z: z,
-                dfs_order,
                 path_range,
+                clip: if clips { clip_rect } else { None },
                 id: Arc::clone(&child),
             });
         }
@@ -3991,25 +3980,61 @@ fn collect_gui_hits(
         } else {
             clip_rect
         };
-        collect_gui_hits(
-            ctx,
-            &child,
-            px,
-            py,
-            display,
-            scratch,
-            display_order,
-            screen_order,
-            z_behavior,
-            dfs_counter,
-            next_clip,
-            clip_rotated,
-            depth + 1,
-        );
-        if z_behavior == 1 {
+        collect_gui_hits(ctx, &child, pass, scratch, layer, next_clip, depth + 1);
+        if layer.z_behavior == 1 {
             scratch.sibling_path.pop();
         }
     }
+}
+
+/// Stable back-to-front order: a parent's path sorts before its children.
+/// Global ties retain traversal order. Queries iterate this in reverse.
+fn collect_layers(
+    ctx: &WorldRef,
+    roots: &[String],
+    display: DisplayInfo,
+    point: Option<[f64; 2]>,
+    scratch: &mut LayoutScratch,
+) {
+    let pass = GuiPass {
+        display,
+        point,
+        clip_rotated: clips_rotated_children(ctx),
+    };
+    let screens = roots
+        .iter()
+        .filter(|root| read_bool(ctx, root, "Enabled", true) && read_bool(ctx, root, "Visible", true))
+        .flat_map(|root| ctx.borrow().live_children(root));
+    for (screen_order, screen) in screens.enumerate() {
+        if !class_is(ctx, &screen, "ScreenGui") || !read_bool(ctx, &screen, "Enabled", true) {
+            continue;
+        }
+        if !box_for_scratch(ctx, &screen, display, scratch, None, 0).is_ok_and(|b| b.attached) {
+            continue;
+        }
+        let layer = ScreenLayer {
+            display_order: read_f64(ctx, &screen, "DisplayOrder", 0.).floor() as i64,
+            screen_order,
+            z_behavior: read_enum(ctx, &screen, "ZIndexBehavior", 0),
+        };
+        let shared = shared_id_for(ctx, &screen);
+        collect_gui_hits(ctx, &shared, pass, scratch, layer, None, 2);
+    }
+    let paths = &scratch.hit_paths;
+    scratch.hits.sort_by(|a, b| {
+        a.layer.display_order
+            .cmp(&b.layer.display_order)
+            .then_with(|| a.layer.screen_order.cmp(&b.layer.screen_order))
+            .then_with(|| {
+                if a.layer.z_behavior == 1 {
+                    let ap = &paths[a.path_range.0 as usize..a.path_range.1 as usize];
+                    let bp = &paths[b.path_range.0 as usize..b.path_range.1 as usize];
+                    ap.cmp(bp)
+                } else {
+                    a.global_z.cmp(&b.global_z)
+                }
+            })
+    });
 }
 
 /// Overlapping GUI objects at a screen point, topmost first (by display order,
@@ -4040,79 +4065,11 @@ fn gui_objects_at_position(
     };
     let px = coord(&arg0)?;
     let py = coord(&arg1)?;
-    let (disp, root_children) = {
-        let world = ctx.borrow();
-        (DisplayInfo::from_world(&world), world.live_children(id))
-    };
+    let disp = DisplayInfo::from_world(&ctx.borrow());
     let array = lua.create_table()?;
-    let clip_rotated = clips_rotated_children(ctx);
     with_layout_scratch(|scratch| -> mlua::Result<()> {
-        let mut screen_order = 0usize;
-        for screen_gui in root_children {
-            let current_order = screen_order;
-            screen_order += 1;
-            let is_sg = class_is(ctx, &screen_gui, "ScreenGui")
-                || world::is_a(ctx, &screen_gui, "ScreenGui");
-            if !is_sg || !read_bool(ctx, &screen_gui, "Enabled", true) {
-                continue;
-            }
-            let Ok(sg_box) = box_for_scratch(ctx, &screen_gui, disp, scratch, None, 0) else {
-                continue;
-            };
-            if !sg_box.attached {
-                continue;
-            }
-            let (display_order, z_behavior, sg_shared) = {
-                let world = ctx.borrow();
-                let d_order = read_prop_parsed(&world, &screen_gui, "DisplayOrder", |v| {
-                    v.as_f64().filter(|n| n.is_finite())
-                })
-                .unwrap_or(0.)
-                .floor() as i64;
-                let z_beh =
-                    read_prop_parsed(&world, &screen_gui, "ZIndexBehavior", enum_value).unwrap_or(0);
-                let shared = world
-                    .nodes
-                    .shared_id(&screen_gui)
-                    .unwrap_or_else(|| Arc::from(screen_gui.as_str()));
-                (d_order, z_beh, shared)
-            };
-            let mut dfs_counter = 0usize;
-            scratch.sibling_path.clear();
-            collect_gui_hits(
-                ctx,
-                &sg_shared,
-                px,
-                py,
-                disp,
-                scratch,
-                display_order,
-                current_order,
-                z_behavior,
-                &mut dfs_counter,
-                None,
-                clip_rotated,
-                0,
-            );
-        }
-        let hit_paths = &scratch.hit_paths;
-        scratch.hits.sort_by(|a, b| {
-            b.display_order
-                .cmp(&a.display_order)
-                .then_with(|| b.screen_order.cmp(&a.screen_order))
-                .then_with(|| {
-                    if a.z_behavior == 1 {
-                        let bp = &hit_paths[b.path_range.0 as usize..b.path_range.1 as usize];
-                        let ap = &hit_paths[a.path_range.0 as usize..a.path_range.1 as usize];
-                        bp.cmp(ap)
-                    } else {
-                        b.global_z
-                            .cmp(&a.global_z)
-                            .then_with(|| b.dfs_order.cmp(&a.dfs_order))
-                    }
-                })
-        });
-        for (index, hit) in scratch.hits.iter().take(MAX_GUI).enumerate() {
+        collect_layers(ctx, &[id.to_owned()], disp, Some([px, py]), scratch);
+        for (index, hit) in scratch.hits.iter().rev().take(MAX_GUI).enumerate() {
             array.set(index + 1, world::instance(lua, ctx, &hit.id)?)?;
         }
         Ok(())
@@ -5858,31 +5815,19 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
     // GUI has its own byte budget: a large 3D world must not crowd the
     // screen's GUI out of the frame.
     let mut bytes = 512usize;
-    let visible = visible_nodes(ctx);
-    // Visible nodes in world order (the draw order of equal layers).
-    let ids = world::ordered_ids_in(ctx, &visible);
-    let rotation_clips = clips_rotated_children(ctx);
     with_layout_scratch(|scratch| {
-        for id in ids {
-            if !fast_is_gui_object(ctx, &id) {
-                continue;
-            }
-            if frame["gui"].as_array().is_some_and(|a| a.len() >= MAX_GUI) || bytes > MAX_BYTES {
+        collect_layers(ctx, &display_roots(ctx), disp, None, scratch);
+        frame["skippedGui"] = json!(scratch.skipped_gui);
+        for paint_order in 0..scratch.hits.len() {
+            if bytes >= MAX_BYTES {
                 increment(&mut frame, "skippedGui");
                 continue;
             }
+            let hit = &scratch.hits[paint_order];
+            let id = hit.id.to_string();
             let cls = class(ctx, &id);
-            let b = match box_for_scratch(ctx, &id, disp, scratch, None, 0) {
-                Ok(v) => v,
-                Err(_) => {
-                    increment(&mut frame, "skippedGui");
-                    continue;
-                }
-            };
-            if !b.attached || b.w <= 0. || b.h <= 0. {
-                continue;
-            }
-            let b = b.screen();
+            let b = scratch.boxes[id.as_str()].screen();
+            let clip = hit.clip;
             let name = header_name_string(ctx, &id);
             let text = prop(ctx, &id, "Text", json!(""));
             let mut gui = json!({"id":id,"class":cls,"name":name,"box":[b.x,b.y,b.w,b.h,b.rotation],
@@ -5985,39 +5930,8 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
                     gui["cornerRadius"] = json!(radius.clamp(0., b.w.min(b.h) * 0.5));
                 }
             }
-            let mut ancestor = Some(id.clone());
-            let mut display_order = 0;
-            let mut depth = 0;
-            while let Some(node) = ancestor {
-                if depth >= MAX_DEPTH {
-                    break;
-                }
-                depth += 1;
-                if class_is(ctx, &node, "ScreenGui") {
-                    display_order = read_f64(ctx, &node, "DisplayOrder", 0.) as i64;
-                    break;
-                }
-                ancestor = parent(ctx, &node)
-            }
-            gui["displayOrder"] = json!(display_order);
-            let mut p = parent(ctx, &id);
-            let mut clip: Option<[f64; 4]> = None;
-            let mut depth = 0;
-            while b.rotation == 0. || rotation_clips {
-                let Some(parent_id) = p else { break };
-                if depth >= MAX_DEPTH {
-                    break;
-                }
-                depth += 1;
-                if fast_is_gui_object(ctx, &parent_id)
-                    && read_bool(ctx, &parent_id, "ClipsDescendants", false)
-                {
-                    if let Ok(bounds) = box_for_scratch(ctx, &parent_id, disp, scratch, None, 0) {
-                        clip = intersect_clip(clip, bounds.screen());
-                    }
-                }
-                p = parent(ctx, &parent_id);
-            }
+            gui["displayOrder"] = json!(hit.layer.display_order);
+            gui["paintOrder"] = json!(paint_order);
             if let Some([l, t, r, bottom]) = clip {
                 gui["clip"] = json!([l, t, (r - l).max(0.), (bottom - t).max(0.)]);
             }
@@ -6110,10 +6024,12 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
                 ancestor = parent(ctx, &scroll);
             }
             let size = gui.to_string().len();
-            bytes += size;
-            if bytes <= MAX_BYTES {
-                frame["gui"].as_array_mut().unwrap().push(gui)
+            if bytes + size > MAX_BYTES {
+                increment(&mut frame, "skippedGui");
+                continue;
             }
+            bytes += size;
+            frame["gui"].as_array_mut().unwrap().push(gui);
         }
     });
     for drawing in super::drawing::project_legacy_circles(ctx) {

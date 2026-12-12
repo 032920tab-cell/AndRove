@@ -659,7 +659,8 @@ export class GuiScene {
       applyClip(e, g);
       // Background alpha must not fade text or children.
       e.style.borderRadius = `${Math.max(0, Math.min(w / 2, h / 2, finite(g.cornerRadius)))}px`;
-      e.style.zIndex = String(Math.max(-100000, Math.min(100000, finite(g.displayOrder) * 1000 + finite(g.z, 1))));
+      e.style.zIndex = String(Number.isInteger(g.paintOrder) ? g.paintOrder :
+        Math.max(-100000, Math.min(100000, finite(g.displayOrder) * 1000 + finite(g.z, 1))));
       const backgroundAlpha = Math.max(0, Math.min(1, 1 - finite(g.backgroundTransparency)));
       e.style.backgroundColor = this.updateGradientFill(entry, g, backgroundAlpha) ? "transparent" : rgb(g.background, backgroundAlpha);
       this.updateBorderStrokes(entry, g);

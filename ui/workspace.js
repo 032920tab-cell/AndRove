@@ -433,7 +433,9 @@ window.addEventListener("rove:workspace", () => {
             scrolling.update(e,g);
             // Background alpha must not fade text or children.
             e.style.borderRadius=Math.max(0,Math.min(w/2,h/2,finite(g.cornerRadius)))+'px';
-            e.style.zIndex=String(Math.max(-100000,Math.min(100000,finite(g.displayOrder)*1000+finite(g.z,1))));
+            // The host resolves nested sibling layers. Older frames only have the raw indices.
+            e.style.zIndex=String(Number.isInteger(g.paintOrder)?g.paintOrder:
+                Math.max(-100000,Math.min(100000,finite(g.displayOrder)*1000+finite(g.z,1))));
             const backgroundAlpha=Math.max(0,Math.min(1,1-finite(g.backgroundTransparency)));
             e.style.backgroundColor=updateGradientFill(entry,g,backgroundAlpha)?'transparent':rgb(g.background,backgroundAlpha);
             updateBorderStrokes(entry,g);

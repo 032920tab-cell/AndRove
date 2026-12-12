@@ -59,6 +59,8 @@ export interface GuiNode {
   legacyTextStroke?: Stroke;
   z?: number;
   displayOrder?: number;
+  /** Back-to-front rank after resolving ScreenGui and nested sibling layers. */
+  paintOrder?: number;
   text?: string;
   contentText?: string;
   richRuns?: RichRun[] | null;

@@ -16,10 +16,12 @@ class Element {
 const elements=new Map(),events=new Map(),documentEvents=new Map(),timers=[],frames=[],requests=[],moves=[],renderRequests=[];
 const get=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
 let now=10000,online=true;
-const frame={parts:[{id:'part'}],gui:[],players:[],skippedParts:0};
+const layer=(id,z,paintOrder)=>({id,name:id,class:'Frame',box:[0,0,80,40,0],displayOrder:1,z,paintOrder});
+const frame={parts:[{id:'part'}],gui:[layer('nested',2000,0),layer('modal',2,1)],players:[],skippedParts:0};
 const timeout=Object.assign(new Error('signal timed out'),{name:'TimeoutError'});
 const replies=[{ok:true,pending:true},{ok:true,frame,sample:1},timeout,
-               {ok:true,frame:{...frame,parts:[{id:'new-part'}]},sample:2}];
+               {ok:true,frame:{...frame,parts:[{id:'new-part'}],
+                 gui:[layer('nested',2000,1),layer('modal',2,0),layer('old-frame',5)]},sample:2}];
 const context=vm.createContext({
   document:{getElementById:get,querySelector:()=>({content:'test-key'}),createElement:()=>new Element(),
             addEventListener:(name,fn)=>documentEvents.set(name,fn),hidden:false,visibilityState:'visible',activeElement:null},
@@ -55,6 +57,8 @@ const key=(name,code,repeat=false)=>documentEvents.get(name)({code,repeat,isTrus
   context.RoveText=context.window.RoveText;
   vm.runInContext(fs.readFileSync(path.join(__dirname,'../../ui/gui-scroll.js'),'utf8'),context);
   context.RoveGuiScroll=context.window.RoveGuiScroll;
+  vm.runInContext(fs.readFileSync(path.join(__dirname,'../../ui/gui-clip.js'),'utf8'),context);
+  context.RoveGuiClip=context.window.RoveGuiClip;
   vm.runInContext(fs.readFileSync(path.join(__dirname,'../../ui/workspace.js'),'utf8'),context);
   events.get('rove:workspace')();await flush();
   assert.equal(get('game-connection').textContent,'Preparing game view');
@@ -72,6 +76,9 @@ const key=(name,code,repeat=false)=>documentEvents.get(name)({code,repeat,isTrus
   assert.equal(timers[0].delay,50,'Check for frames sooner while a move is in flight');
   assert.equal(get('game-waiting').hidden,true);
   assert.equal(frames.at(-1).parts[0].id,'part');
+  const [nested,modal]=get('game-game-gui').children;
+  assert.equal(nested.style.zIndex,'0','respect a zero paint order even on a high-ZIndex child');
+  assert.equal(modal.style.zIndex,'1');
   moves[0].complete();await flush();
   assert.deepEqual(moves[1].direction,[-1,0,0],'Send the latest direction without waiting for the heartbeat');
   events.get('blur')();
@@ -87,6 +94,9 @@ const key=(name,code,repeat=false)=>documentEvents.get(name)({code,repeat,isTrus
   assert.equal(get('game-waiting').hidden,true);
   assert(!get('game-waiting-text').textContent.includes('signal timed out'));
   await next();assert.equal(frames.at(-1).parts[0].id,'new-part');
+  assert.equal(nested.style.zIndex,'1','an existing element follows the new stacking order');
+  assert.equal(modal.style.zIndex,'0');
+  assert.equal(get('game-game-gui').children[2].style.zIndex,'1005','old frames still use display order and ZIndex');
   assert.equal(get('game-connection').textContent,'● Live · same session');
   online=false;now+=2000;await next();
   assert.equal(frames.at(-1).parts.length,0,'A disconnected session must clear the old world');

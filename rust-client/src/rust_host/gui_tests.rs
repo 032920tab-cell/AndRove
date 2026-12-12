@@ -388,6 +388,74 @@ fn get_gui_objects_at_position_sorts_display_order_zindex_behavior_and_creation_
 }
 
 #[test]
+fn preview_layers_follow_the_same_order_as_hit_queries_when_panels_move() {
+    let (lua, ctx, _) = setup_lua_gui_world();
+    lua.load(r#"
+        pg = game:GetService("Players").tester.PlayerGui
+        back = Instance.new("ScreenGui", pg)
+        back.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+        local panel = Instance.new("Frame", back)
+        panel.Name = "Panel"
+        panel.ZIndex = 2
+        inner = Instance.new("TextButton", panel)
+        inner.Name = "Nested"
+        inner.ZIndex = 2000
+        other = Instance.new("TextButton", back)
+        other.Name = "Sibling"
+        other.ZIndex = 3
+        front = Instance.new("ScreenGui", pg)
+        front.DisplayOrder = 1
+        local modal = Instance.new("TextButton", front)
+        modal.Name = "Modal"
+        for _, obj in {panel, inner, other, modal} do
+            obj.Position = UDim2.fromOffset(0,0)
+            obj.Size = UDim2.fromOffset(120,80)
+        end
+    "#).exec().unwrap();
+    let check = |expected: &[&str]| {
+        let hits = lua.load(r#"
+            local names = {}
+            for i,obj in ipairs(pg:GetGuiObjectsAtPosition(10,10)) do names[i] = obj.Name end
+            return names
+        "#).eval::<Vec<String>>().unwrap();
+        assert_eq!(hits, expected);
+        let frame = render_view(&ctx, false).unwrap();
+        let mut rows: Vec<_> = frame["gui"].as_array().unwrap().iter().collect();
+        rows.sort_by_key(|row| std::cmp::Reverse(row["paintOrder"].as_i64().unwrap()));
+        let drawn: Vec<_> = rows.iter().map(|row| row["name"].as_str().unwrap()).collect();
+        assert_eq!(drawn, expected);
+    };
+    check(&["Modal", "Sibling", "Nested", "Panel"]);
+    lua.load("back.ZIndexBehavior = Enum.ZIndexBehavior.Global").exec().unwrap();
+    check(&["Modal", "Nested", "Sibling", "Panel"]);
+    lua.load("front.DisplayOrder = 0; other.ZIndex = 2000").exec().unwrap();
+    check(&["Modal", "Sibling", "Nested", "Panel"]);
+    lua.load("front.Enabled = false; inner.Parent = other").exec().unwrap();
+    check(&["Nested", "Sibling", "Panel"]);
+}
+
+#[test]
+fn preview_skips_oversized_rows_without_discarding_the_next_control() {
+    let (lua, ctx, _) = setup_lua_gui_world();
+    lua.load(r#"
+        local pg = game:GetService("Players").tester.PlayerGui
+        local screen = Instance.new("ScreenGui", pg)
+        for i = 1, 8 do
+            local label = Instance.new("TextLabel", screen)
+            label.Size = UDim2.fromOffset(100, 40)
+            label.Text = string.rep("W", 92000)
+        end
+        local close = Instance.new("TextButton", screen)
+        close.Name = "Close"
+        close.Size = UDim2.fromOffset(100, 40)
+    "#).exec().unwrap();
+    let frame = render_view(&ctx, false).unwrap();
+    assert_eq!(frame["skippedGui"], 1);
+    assert_eq!(frame["gui"].as_array().unwrap().len(), 8);
+    assert_eq!(frame["gui"][7]["name"], "Close");
+}
+
+#[test]
 fn get_gui_objects_at_position_respects_clips_descendants_and_rotated_local_space() {
     let (lua, _ctx, _sched) = setup_lua_gui_world();
     lua.load(
