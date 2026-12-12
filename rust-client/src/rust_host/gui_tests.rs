@@ -1522,6 +1522,31 @@ fn ui_table_layout_aligns_rows_columns_and_fills_empty_space() {
 }
 
 #[test]
+fn ui_drag_references_use_local_position_and_rotation_and_follow_reparenting() -> mlua::Result<()> {
+    let (lua, _ctx, _sched) = setup_lua_gui_world();
+    lua.load(r#"
+        local screen = Instance.new("ScreenGui",game:GetService("Players").tester.PlayerGui)
+        local panel = Instance.new("Frame",screen)
+        panel.Position, panel.Rotation = UDim2.new(0.5, 17, 0.25, 9), 60
+        local item = Instance.new("Frame",panel)
+        item.Position, item.Rotation = UDim2.fromOffset(18, 14), 15
+        local drag = Instance.new("UIDragDetector",item)
+        assert(drag:GetReferencePosition() == panel.Position and drag:GetReferenceRotation() == 60)
+        local anchor = Instance.new("TextLabel",panel)
+        anchor.Position, anchor.Rotation = UDim2.new(0.25,10,0.5,-20), 10
+        drag.ReferenceUIInstance = anchor
+        assert(drag:GetReferencePosition() == anchor.Position and drag:GetReferenceRotation() == 10)
+        anchor.Position, anchor.Rotation = UDim2.fromScale(0.1,0.2), 90
+        assert(drag:GetReferencePosition() == anchor.Position and drag:GetReferenceRotation() == 90)
+        drag.ReferenceUIInstance = nil
+        item.Parent = screen
+        assert(drag:GetReferencePosition() == item.Position and drag:GetReferenceRotation() == 15)
+        item.Parent = panel
+        assert(drag:GetReferencePosition() == panel.Position and drag:GetReferenceRotation() == 60)
+    "#).exec()
+}
+
+#[test]
 fn gui_service_select_uses_visible_descendants_and_normal_focus_events() -> mlua::Result<()> {
     let (lua, _ctx, sched) = setup_lua_gui_world();
     lua.load(r#"

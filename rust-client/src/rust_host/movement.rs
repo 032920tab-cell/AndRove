@@ -2215,6 +2215,12 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         humanoid_set_state_enabled,
     );
     world::register_method(ctx, "Player", "Move", humanoid_move);
+    // Roblox documents GetLastForce as always returning the zero vector.
+    for key in ["GetLastForce", "lastForce"] {
+        world::register_method(ctx, "BodyVelocity", key, |_, _, _, _| {
+            Ok(MultiValue::from_vec(vec![Value::Vector(mlua::Vector::new(0., 0., 0.))]))
+        });
+    }
     pivots::install(ctx);
     pivots::joint_poses::install(lua, ctx)?;
     world::register_setter(ctx, "Anchored", set_anchored);

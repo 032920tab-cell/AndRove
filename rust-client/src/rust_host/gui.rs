@@ -4259,6 +4259,19 @@ fn gui_objects_at_position(
     Ok(out)
 }
 
+/// UIDragDetector reports local Position/Rotation, not absolute screen
+/// geometry. Resolve on each read so changes and reparenting take effect.
+fn ui_drag_reference(ctx: &WorldRef, id: &str) -> Option<String> {
+    let gui = |node: &String| ctx.borrow().nodes.is_live(node) && world::is_a(ctx, node, "GuiObject");
+    let reference = world::ref_id(&prop(ctx, id, "ReferenceUIInstance", Json::Null));
+    if let Some(node) = reference.filter(gui) {
+        return Some(node);
+    }
+    let item = ctx.borrow().nodes.parent(id).flatten().filter(gui)?;
+    let parent = ctx.borrow().nodes.parent(&item).flatten().filter(gui);
+    parent.or(Some(item))
+}
+
 fn gui_service_noop(
     _lua: &mlua::Lua,
     ctx: &WorldRef,
@@ -5135,6 +5148,16 @@ pub fn install(lua: &mlua::Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_getter(ctx, "SelectedObject", get_gui_service_selected_object);
     world::register_setter(ctx, "SelectedObject", set_gui_service_selected_object);
     world::register_method(ctx, "GuiService", "Select", gui_service_select);
+    for (method, key) in [("GetReferencePosition", "Position"), ("GetReferenceRotation", "Rotation")] {
+        world::register_method_closure(ctx, "UIDragDetector", method, move |lua, ctx, id, _| {
+            let value = ui_drag_reference(ctx, id)
+                .map(|node| prop(ctx, &node, key, Json::Null))
+                .filter(|value| !value.is_null())
+                .or_else(|| world::instance_new_default("Frame", key))
+                .ok_or_else(|| err("Missing drag reference property"))?;
+            Ok(mlua::MultiValue::from_vec(vec![super::values::from_json(lua, &value)?]))
+        });
+    }
     world::register_method(ctx, "GuiService", "GetGuiInset", get_gui_inset);
     world::register_method(ctx, "GuiService", "GetInsetArea", get_inset_area);
     let notify = Rc::new(std::cell::Cell::new(true));

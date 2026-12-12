@@ -16,6 +16,41 @@ fn fixture() -> WorldRef {
 }
 
 #[test]
+fn drag_reference_uses_pivot_offsets_and_current_attachment_world_pose() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local p = Instance.new("Part", workspace)
+        p.CFrame = CFrame.new(10,4,1)
+        p.PivotOffset = CFrame.new(1,2,3)
+        local d = Instance.new("DragDetector", p)
+        assert(d:GetReferenceFrame() == p:GetPivot())
+        local other = Instance.new("Part", workspace)
+        other.CFrame = CFrame.new(-7, 6, 0)
+        other.PivotOffset = CFrame.new(3,0,2)
+        d.ReferenceInstance = other
+        assert(d:GetReferenceFrame() == other:GetPivot())
+        local socket = Instance.new("Attachment", other)
+        socket.CFrame = CFrame.new(1,4,2)
+        d.ReferenceInstance = socket
+        assert(d:GetReferenceFrame() == socket.WorldCFrame)
+        other.Position = Vector3.new(90, 2, 5)
+        assert(d:GetReferenceFrame() == socket.WorldCFrame)
+        d.ReferenceInstance = Instance.new("Folder")
+        assert(d:GetReferenceFrame() == p:GetPivot())
+        d.ReferenceInstance = nil
+        local model = Instance.new("Model", workspace)
+        other.Parent, model.PrimaryPart = model, other
+        d.Parent = model
+        assert(d:GetReferenceFrame() == model:GetPivot())
+        local velocity = Instance.new("BodyVelocity", other)
+        velocity.Velocity = Vector3.new(4, 6, 8)
+        assert(velocity:GetLastForce() == Vector3.zero and velocity:lastForce() == Vector3.zero)
+    "#).exec()
+}
+
+#[test]
 fn deprecated_identity_methods_do_not_move_models() -> mlua::Result<()> {
     let lua = Lua::new();
     let world = fixture();

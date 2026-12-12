@@ -749,6 +749,31 @@ pub(crate) fn spatial_frame(ctx: &WorldRef, id: &str) -> Option<CFrameValue> {
     }
     None
 }
+fn drag_reference_frame(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> mlua::Result<MultiValue> {
+    let reference = world::get_property(ctx, id, "ReferenceInstance")
+        .ok()
+        .and_then(|v| world::ref_id(&v))
+        .filter(|node| ctx.borrow().nodes.is_live(node));
+    let reference = match reference {
+        Some(node) if world::is_a(ctx, &node, "Attachment") => {
+            Frame::decode(&attachments::value(ctx, &node, "WorldCFrame")?)?
+        }
+        Some(node) if world::is_a(ctx, &node, "PVInstance") => pivot(ctx, &node, None)?,
+        _ => {
+            let parent = ctx.borrow().nodes.parent(id).flatten();
+            match parent {
+                Some(node) if model(ctx, &node) || world::is_a(ctx, &node, "BasePart") => {
+                    pivot(ctx, &node, None)?
+                }
+                _ => Frame::identity(),
+            }
+        }
+    };
+    Ok(MultiValue::from_vec(vec![Value::UserData(
+        crate::rust_host::cframe::new_userdata(lua, reference.value().to_f32())?,
+    )]))
+}
+
 fn get_pivot(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     if !args.is_empty() {
         return Err(err("GetPivot expects no arguments"));
@@ -997,6 +1022,7 @@ pub(super) fn install(ctx: &WorldRef) {
     scaling::install(ctx);
     bulk_move::install(ctx);
     attachments::install(ctx);
+    world::register_method(ctx, "DragDetector", "GetReferenceFrame", drag_reference_frame);
     world::register_method(ctx, "PVInstance", "GetPivot", get_pivot);
     // GetOrigin is the legacy alias of GetPivot.
     world::register_method(ctx, "PVInstance", "GetOrigin", get_pivot);
