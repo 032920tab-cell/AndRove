@@ -16,6 +16,172 @@ fn fixture() -> WorldRef {
 }
 
 #[test]
+fn audio_pins_are_directional_fresh_and_support_named_channels() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local function pins(class, inputs, outputs)
+            local obj = Instance.new(class)
+            local a, b = obj:GetInputPins(), obj:GetOutputPins()
+            assert(table.concat(a, ",") == inputs, class .. " inputs")
+            assert(table.concat(b, ",") == outputs, class .. " outputs")
+            table.clear(a)
+            b[1] = "NotAPin"
+            assert(table.concat(obj:GetInputPins(), ",") == inputs)
+            assert(table.concat(obj:GetOutputPins(), ",") == outputs)
+            assert(#obj:GetConnectedWires("Input") == 0)
+        end
+        for _, name in {"DeviceInput", "Listener", "Player", "TextToSpeech"} do
+            pins("Audio" .. name, "", "Output")
+        end
+        for _, name in {"Analyzer", "DeviceOutput", "Emitter", "Recorder", "SpeechToText"} do
+            pins("Audio" .. name, "Input", "")
+        end
+        for _, name in {"Chorus","Distortion","Echo","Equalizer","Fader","Filter","Flanger",
+                         "Gate","Limiter","PitchShifter","Reverb","Tremolo"} do
+            pins("Audio" .. name, "Input", "Output")
+        end
+        pins("AudioCompressor", "Input,Sidechain", "Output")
+        local channels = ",Left,Right,Center,SurroundLeft,SurroundRight,BackLeft,BackRight,Sub,TopLeft,TopRight,TopBackLeft,TopBackRight"
+        pins("AudioChannelMixer", "Input" .. channels, "Output")
+        pins("AudioChannelSplitter", "Input", "Output" .. channels)
+    "#).exec()
+}
+
+#[test]
+fn audio_wire_validation_cycle_recovery_and_endpoint_lifetime() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local a, b, c = Instance.new("AudioFader"), Instance.new("AudioFader"), Instance.new("AudioEcho")
+        local function connect(source, target)
+            local w = Instance.new("Wire")
+            assert(not w.Connected and w.SourceName == "Output" and w.TargetName == "Input")
+            w.SourceInstance = source
+            assert(not w.Connected)
+            w.TargetInstance = target
+            return w
+        end
+        local first = connect(a, b)
+        assert(first.Connected and not pcall(function() first.Connected = false end))
+        local second, third = connect(b, c), connect(c, a)
+        assert(first.Connected and second.Connected and not third.Connected)
+        assert(#a:GetConnectedWires("Input") == 0)
+        first.Name = "unrelated"
+        assert(first.Connected and not third.Connected)
+        first.SourceName = "Input"
+        assert(not first.Connected and third.Connected)
+        assert(a:GetConnectedWires("Input")[1] == third)
+        local self = connect(a, a)
+        assert(not self.Connected)
+        second:Destroy()
+        assert(not second.Connected and #c:GetConnectedWires("Input") == 0)
+        first.SourceName = "Output"
+        assert(first.Connected and third.Connected)
+        local other = connect(a, Instance.new("AudioDeviceOutput"))
+        local wires = a:GetConnectedWires("Output")
+        assert(#wires == 2 and table.find(wires, first) and table.find(wires, other))
+        table.clear(wires)
+        assert(#a:GetConnectedWires("Output") == 2 and #a:GetConnectedWires("missing") == 0)
+        local folder = Instance.new("Folder")
+        a.Parent = folder
+        folder:Destroy()
+        assert(not first.Connected and not third.Connected and not other.Connected)
+        assert(#b:GetConnectedWires("Input") == 0)
+    "#).exec()
+}
+
+#[test]
+fn audio_wiring_events_keep_the_previous_pin_and_peer_on_disconnect() -> mlua::Result<()> {
+    use std::time::{Duration, Instant};
+    let lua = Lua::new();
+    let world = fixture();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        src, dst, w = Instance.new("AudioChannelSplitter"), Instance.new("AudioCompressor"), Instance.new("Wire")
+        left, right, toggles, changed = {}, {}, 0, 0
+        src.WiringChanged:Connect(function(...) table.insert(left, {...}) end)
+        dst.WiringChanged:Connect(function(...) table.insert(right, {...}) end)
+        w:GetPropertyChangedSignal("Connected"):Connect(function() toggles += 1 end)
+        w.Changed:Connect(function(key) if key == "Connected" then changed += 1 end end)
+        w.TargetName, w.SourceName = "Sidechain", "Left"
+        w.SourceInstance, w.TargetInstance = src, dst
+        assert(w.Connected and dst:GetConnectedWires("Sidechain")[1] == w)
+        assert(#dst:GetConnectedWires("Input") == 0 and #src:GetConnectedWires("Output") == 0)
+        w.TargetName = "Sidechain"
+        w.SourceName = "Right"
+        w.TargetName = "NotAPin"
+        assert(not w.Connected and #src:GetConnectedWires("Right") == 0)
+        w.TargetName = "Input"
+        assert(w.Connected)
+        dst:Destroy()
+        assert(not w.Connected)
+    "#).exec()?;
+    let step = super::scheduler::step(&lua, &queue, Instant::now(), Duration::from_secs(1));
+    assert!(step.errors.is_empty(), "{:?}", step.errors);
+    lua.load(r#"
+        assert(toggles == 4 and changed == 4, tostring(toggles) .. ":" .. tostring(changed))
+        assert(#left == 6, #left)
+        for i, pin in {"Left", "Left", "Right", "Right", "Right", "Right"} do
+            local e = left[i]
+            assert(e[1] == (i % 2 == 1) and e[2] == pin and e[3] == w and e[4] == dst)
+        end
+    "#).exec()
+}
+
+#[test]
+fn audio_received_wires_resolve_late_endpoints_and_publish_after_commit() -> mlua::Result<()> {
+    use std::time::{Duration, Instant};
+
+    let lua = Lua::new();
+    let world = fixture();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::install_bindings(&lua, &world)?;
+    let apply = |sequence: u64, actions: Json| super::world::apply_delta_with_lua(
+        &lua, &world, &json!({"version":1,"delta":true,"sequence":sequence,"actions":actions}), None
+    );
+    apply(5, json!([
+        {"sequence":4,"kind":"create","node":{"id":"mic","name":"Source","class_name":"AudioPlayer","parent":"ws"}},
+        {"sequence":5,"kind":"create","node":{"id":"wire","name":"Route","class_name":"Wire","parent":"ws",
+            "properties":{"SourceInstance":{"$ref":"mic"},"TargetInstance":{"$ref":"speaker"}}}}
+    ]))?;
+    lua.load(r#"
+        source, route = workspace.Source, workspace.Route
+        assert(not route.Connected and #source:GetConnectedWires("Output") == 0)
+        transitions = {}
+        source.WiringChanged:Connect(function(...) table.insert(transitions, {...}) end)
+    "#).exec()?;
+    apply(6, json!([
+        {"sequence":6,"kind":"create","node":{"id":"speaker","name":"Speaker","class_name":"AudioEmitter","parent":"ws"}}
+    ]))?;
+    lua.load("speaker = workspace.Speaker; assert(route.Connected and speaker:GetConnectedWires('Input')[1] == route)").exec()?;
+    assert!(apply(8, json!([
+        {"sequence":7,"kind":"set","id":"wire","property":"SourceName","value":"NoOutput"},
+        {"sequence":8,"kind":"create","node":{"name":"MissingId"}}
+    ])).is_err());
+    lua.load("assert(route.Connected)").exec()?;
+    apply(7, json!([{"sequence":7,"kind":"set","id":"wire","fields":{"SourceName":"NoOutput"}}]))?;
+    lua.load("assert(not route.Connected)").exec()?;
+    apply(8, json!([{"sequence":8,"kind":"set","id":"wire","property":"SourceName","value":"Output"}]))?;
+    lua.load("assert(route.Connected)").exec()?;
+    apply(9, json!([{"sequence":9,"kind":"destroy","id":"wire"}]))?;
+    let step = super::scheduler::step(&lua, &queue, Instant::now(), Duration::from_secs(1));
+    assert!(step.errors.is_empty(), "{:?}", step.errors);
+    lua.load(r#"
+        assert(not route.Connected and #source:GetConnectedWires("Output") == 0)
+        assert(#transitions == 4, #transitions)
+        for i, e in transitions do
+            assert(e[1] == (i % 2 == 1) and e[2] == "Output" and e[3] == route and e[4] == speaker)
+        end
+    "#).exec()
+}
+
+#[test]
 fn description_emotes_are_snapshots_and_changed_events_have_normalized_records() -> mlua::Result<()> {
     use std::time::{Duration, Instant};
 

@@ -1,0 +1,337 @@
+//! Script-visible audio routing. Wires carry topology here, never audio samples.
+//! Build only for a graph query or a change that a script can observe.
+use super::{
+    signals,
+    world::{self, World, WorldRef},
+};
+use mlua::{Lua, MultiValue, Result, Value};
+use serde_json::Value as Json;
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap, HashSet},
+    rc::{Rc, Weak},
+};
+
+type Pins = &'static [&'static str];
+const IN: Pins = &["Input"];
+const OUT: Pins = &["Output"];
+macro_rules! channels {
+    ($first:literal) => {
+        &[
+            $first,
+            "Left",
+            "Right",
+            "Center",
+            "SurroundLeft",
+            "SurroundRight",
+            "BackLeft",
+            "BackRight",
+            "Sub",
+            "TopLeft",
+            "TopRight",
+            "TopBackLeft",
+            "TopBackRight",
+        ]
+    };
+}
+const PORTS: &[(&str, Pins, Pins)] = &[
+    ("AudioDeviceInput", &[], OUT),
+    ("AudioListener", &[], OUT),
+    ("AudioPlayer", &[], OUT),
+    ("AudioTextToSpeech", &[], OUT),
+    ("AudioAnalyzer", IN, &[]),
+    ("AudioDeviceOutput", IN, &[]),
+    ("AudioEmitter", IN, &[]),
+    ("AudioRecorder", IN, &[]),
+    ("AudioSpeechToText", IN, &[]),
+    ("AudioChorus", IN, OUT),
+    ("AudioDistortion", IN, OUT),
+    ("AudioEcho", IN, OUT),
+    ("AudioEqualizer", IN, OUT),
+    ("AudioFader", IN, OUT),
+    ("AudioFilter", IN, OUT),
+    ("AudioFlanger", IN, OUT),
+    ("AudioGate", IN, OUT),
+    ("AudioLimiter", IN, OUT),
+    ("AudioPitchShifter", IN, OUT),
+    ("AudioReverb", IN, OUT),
+    ("AudioTremolo", IN, OUT),
+    ("AudioCompressor", &["Input", "Sidechain"], OUT),
+    ("AudioChannelMixer", channels!("Input"), OUT),
+    ("AudioChannelSplitter", IN, channels!("Output")),
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Edge {
+    source: String,
+    output: &'static str,
+    target: String,
+    input: &'static str,
+}
+
+fn endpoint(w: &World, wire: &str, source: bool) -> Option<(String, &'static str)> {
+    let (prop, pin, default) = if source {
+        ("SourceInstance", "SourceName", "Output")
+    } else {
+        ("TargetInstance", "TargetName", "Input")
+    };
+    let id = world::ref_id(&world::get_property_from_world(w, wire, prop).ok()?)?;
+    if !w.nodes.is_live(&id) {
+        return None;
+    }
+    let class = w.nodes.class_name(&id)?;
+    let (_, ins, outs) = PORTS.iter().find(|p| p.0 == class)?;
+    let name = world::get_property_from_world(w, wire, pin).ok();
+    let name = name.as_ref().and_then(Json::as_str).unwrap_or(default);
+    let options = if source { outs } else { ins };
+    Some((id, options.iter().copied().find(|p| *p == name)?))
+}
+
+fn candidate(w: &World, wire: &str) -> Option<Edge> {
+    if !w.nodes.is_live(wire) {
+        return None;
+    }
+    let (source, output) = endpoint(w, wire, true)?;
+    let (target, input) = endpoint(w, wire, false)?;
+    (source != target).then_some(Edge {
+        source,
+        output,
+        target,
+        input,
+    })
+}
+
+type Graph = BTreeMap<String, Edge>;
+pub(super) struct Snapshot(Rc<Graph>);
+struct Cache {
+    owner: Weak<RefCell<World>>,
+    epoch: u64,
+    edges: Rc<Graph>,
+}
+
+// Walk downstream iteratively: in the common case a new wire terminates at
+// a sink or an as-yet unwired effect, so there is nothing to traverse.
+fn closes_cycle<'a>(
+    paths: &HashMap<&'a str, Vec<&'a str>>,
+    edge: &'a Edge,
+    todo: &mut Vec<&'a str>,
+    seen: &mut HashSet<&'a str>,
+) -> bool {
+    if !paths.contains_key(edge.target.as_str()) {
+        return false;
+    }
+    todo.clear();
+    seen.clear();
+    todo.push(&edge.target);
+    while let Some(next) = todo.pop() {
+        if next == edge.source {
+            return true;
+        }
+        if seen.insert(next) {
+            if let Some(children) = paths.get(next) {
+                todo.extend(children.iter().copied());
+            }
+        }
+    }
+    false
+}
+
+fn build(w: &World, previous: Option<&Graph>) -> Graph {
+    let mut edges = w
+        .nodes
+        .class_ids_unordered(&["Wire"])
+        .into_iter()
+        .filter_map(|wire| {
+            let edge = candidate(w, &wire)?;
+            let new = previous.and_then(|old| old.get(&wire)) != Some(&edge);
+            let rev = w.nodes.local_revision(&wire).unwrap_or_default();
+            Some((new, rev, wire, edge))
+        })
+        .collect::<Vec<_>>();
+    // Keep connected paths first, including after unrelated writes to a Wire.
+    // For an initial graph, process received wires deterministically and
+    // then local edits oldest first. Only reject the edge closing each cycle.
+    edges.sort_unstable_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+    let mut paths = HashMap::<&str, Vec<&str>>::new();
+    let mut todo = Vec::new();
+    let mut seen = HashSet::new();
+    let mut accepted = Vec::with_capacity(edges.len());
+    for (_, _, _, edge) in &edges {
+        let valid = !closes_cycle(&paths, edge, &mut todo, &mut seen);
+        if valid {
+            paths.entry(&edge.source).or_default().push(&edge.target);
+        }
+        accepted.push(valid);
+    }
+    edges
+        .into_iter()
+        .zip(accepted)
+        .filter_map(|((_, _, wire, edge), ok)| ok.then_some((wire, edge)))
+        .collect()
+}
+
+fn graph(lua: &Lua, ctx: &WorldRef) -> Rc<Graph> {
+    let w = ctx.borrow();
+    let epoch = w.nodes.epoch();
+    let owner = Rc::downgrade(ctx);
+    let old = lua
+        .app_data_ref::<Cache>()
+        .filter(|cache| cache.owner.ptr_eq(&owner));
+    if let Some(cache) = old.as_ref().filter(|cache| cache.epoch == epoch) {
+        return cache.edges.clone();
+    }
+    let edges = Rc::new(build(&w, old.as_ref().map(|cache| cache.edges.as_ref())));
+    drop(old);
+    lua.set_app_data(Cache {
+        owner,
+        epoch,
+        edges: edges.clone(),
+    });
+    edges
+}
+
+struct Observed;
+pub(super) fn watch_signal(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) {
+    if key == "WiringChanged"
+        || (matches!(key, "Changed" | "property:Connected")
+            && ctx.borrow().nodes.class_name(id) == Some("Wire"))
+    {
+        lua.set_app_data(Observed);
+    }
+}
+
+fn watched(lua: &Lua) -> bool {
+    lua.app_data_ref::<Observed>().is_some()
+}
+fn affects(class: &str) -> bool {
+    class == "Wire" || class.starts_with("Audio") && PORTS.iter().any(|p| p.0 == class)
+}
+pub(super) fn before_edit(
+    lua: &Lua,
+    ctx: &WorldRef,
+    class: Option<&str>,
+    key: &str,
+) -> Option<Snapshot> {
+    (class == Some("Wire")
+        && matches!(
+            key,
+            "SourceName" | "SourceInstance" | "TargetName" | "TargetInstance"
+        )
+        && watched(lua))
+    .then(|| Snapshot(graph(lua, ctx)))
+}
+pub(super) fn before_destroy(lua: &Lua, ctx: &WorldRef, ids: &[String]) -> Option<Snapshot> {
+    if !watched(lua) {
+        return None;
+    }
+    let w = ctx.borrow();
+    ids.iter()
+        .any(|id| w.nodes.class_name(id).is_some_and(affects))
+        .then(|| Snapshot(graph(lua, ctx)))
+}
+pub(super) fn before_delta(
+    lua: &Lua,
+    ctx: &WorldRef,
+    actions: &[Json],
+    seq: u64,
+) -> Option<Snapshot> {
+    if !watched(lua) {
+        return None;
+    }
+    let w = ctx.borrow();
+    actions
+        .iter()
+        .any(|a| {
+            a["sequence"].as_u64().unwrap_or(0) > seq
+                && match a["kind"].as_str() {
+                    Some("remove" | "destroy") => true, // any subtree can contain a wire
+                    Some("create") => a["node"]["class_name"].as_str().is_some_and(affects),
+                    Some("set" | "set_property") => {
+                        a["id"].as_str().and_then(|id| w.nodes.class_name(id)) == Some("Wire")
+                    }
+                    _ => false,
+                }
+        })
+        .then(|| Snapshot(graph(lua, ctx)))
+}
+
+fn notify(lua: &Lua, ctx: &WorldRef, wire: &str, edge: &Edge, connected: bool) -> Result<()> {
+    for (id, pin, other) in [
+        (&edge.source, edge.output, &edge.target),
+        (&edge.target, edge.input, &edge.source),
+    ] {
+        if ctx.borrow().nodes.is_live(id) && signals::has_receivers(lua, ctx, id, "WiringChanged")?
+        {
+            signals::fire(
+                lua,
+                ctx,
+                id,
+                "WiringChanged",
+                MultiValue::from_vec(vec![
+                    Value::Boolean(connected),
+                    Value::String(lua.create_string(pin)?),
+                    world::instance(lua, ctx, wire)?,
+                    world::instance(lua, ctx, other)?,
+                ]),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn publish(lua: &Lua, ctx: &WorldRef, old: Option<Snapshot>) -> Result<()> {
+    let Some(Snapshot(before)) = old else {
+        return Ok(());
+    };
+    let after = graph(lua, ctx);
+    for (wire, edge) in before.iter() {
+        if after.get(wire) != Some(edge) {
+            if !after.contains_key(wire) && ctx.borrow().nodes.is_live(wire) {
+                world::emit_property_changed_direct(lua, ctx, wire, "Connected")?;
+            }
+            notify(lua, ctx, wire, edge, false)?;
+        }
+    }
+    for (wire, edge) in after.iter() {
+        if before.get(wire) != Some(edge) {
+            if !before.contains_key(wire) {
+                world::emit_property_changed_direct(lua, ctx, wire, "Connected")?;
+            }
+            notify(lua, ctx, wire, edge, true)?;
+        }
+    }
+    Ok(())
+}
+
+fn connected_wires(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result<MultiValue> {
+    let Some(Value::String(pin)) = args.front() else {
+        return Err(mlua::Error::RuntimeError(
+            "GetConnectedWires expects a pin name".into(),
+        ));
+    };
+    let pin = pin.as_bytes();
+    let out = lua.create_table()?;
+    for (wire, edge) in graph(lua, ctx).iter() {
+        if edge.source == id && edge.output.as_bytes() == pin.as_ref()
+            || edge.target == id && edge.input.as_bytes() == pin.as_ref()
+        {
+            out.raw_push(world::instance(lua, ctx, wire)?)?;
+        }
+    }
+    Ok(MultiValue::from_vec(vec![Value::Table(out)]))
+}
+
+pub(super) fn install(ctx: &WorldRef) {
+    for &(class, inputs, outputs) in PORTS {
+        for (name, pins) in [("GetInputPins", inputs), ("GetOutputPins", outputs)] {
+            world::register_method_closure(ctx, class, name, move |lua, _, _, _| {
+                let out = lua.create_sequence_from(pins.iter().copied())?;
+                Ok(MultiValue::from_vec(vec![Value::Table(out)]))
+            });
+        }
+        world::register_method(ctx, class, "GetConnectedWires", connected_wires);
+    }
+    world::register_class_keyed_getter(ctx, "Wire", "Connected", |lua, ctx, id, _| {
+        Ok(Some(Value::Boolean(graph(lua, ctx).contains_key(id))))
+    });
+}

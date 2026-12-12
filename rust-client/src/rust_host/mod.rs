@@ -81,6 +81,7 @@ mod encoding_service;
 mod saved_properties;
 mod emotes;
 mod audio_attenuation;
+mod audio_wiring;
 mod authored_budget;
 pub mod standalone;
 pub(crate) mod styling;
@@ -146,6 +147,7 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     saved_properties::install_accessories(ctx);
     emotes::install(ctx);
     audio_attenuation::install(ctx);
+    audio_wiring::install(ctx);
     shared_tables::install(lua, ctx, shared_tables::SharedTableRegistry::default())?;
     lifecycle::install(lua, ctx)?;
     script_bytes::install(lua, ctx)?;

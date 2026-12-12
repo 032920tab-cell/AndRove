@@ -2383,7 +2383,7 @@ fn allocate_local_instance_id(world: &mut World) -> mlua::Result<String> {
     }
 }
 
-fn ref_id(value: &Json) -> Option<String> {
+pub(super) fn ref_id(value: &Json) -> Option<String> {
     value.as_str().map(ToOwned::to_owned).or_else(|| {
         value
             .get("$ref")
@@ -2511,6 +2511,7 @@ pub fn apply_delta_with_lua(
     let mut hierarchy_events =
         super::hierarchy_events::prepare(lua, ctx, actions, Some(starting_sequence))?;
     let seats = super::seats::prepare(ctx, actions, starting_sequence);
+    let wiring = super::audio_wiring::before_delta(lua, ctx, actions, starting_sequence);
     let mut destroyed_nodes = Vec::new();
     ctx.borrow_mut()
         .apply_delta(delta, shared)
@@ -2582,6 +2583,7 @@ pub fn apply_delta_with_lua(
         &joint_registration,
     )?;
     super::seats::after_delta(lua, ctx, actions, starting_sequence, seats)?;
+    super::audio_wiring::publish(lua, ctx, wiring)?;
     let result = refresh_derived_properties(lua);
     for id in &destroyed_nodes {
         ctx.borrow_mut().nodes.compact_destroyed(id);
@@ -5606,6 +5608,7 @@ fn set_property_value_watched(
         super::material_history::affects_property(&w, id, key)
             .then(|| super::material_history::capture(&w, None))
     };
+    let wiring = super::audio_wiring::before_edit(lua, ctx, class.as_deref(), key);
     let old_value = get_property(ctx, id, key).ok();
     let mut world = ctx.borrow_mut();
     if !world.nodes.contains_key(id) {
@@ -5762,6 +5765,7 @@ fn set_property_value_watched(
         derived_changed(lua, true)?;
         emit_property_changed(lua, ctx, id, key)?;
         derived_changed(lua, false)?;
+        super::audio_wiring::publish(lua, ctx, wiring)?;
     }
     if watch_brick {
         let new_brick = super::sequences::closest_brick_json(&value)?;
@@ -5929,6 +5933,7 @@ pub(crate) fn watch_property_signal(
     key: &str,
 ) -> mlua::Result<()> {
     super::movement::watch_attachment_signal(lua, ctx, id, key)?;
+    super::audio_wiring::watch_signal(lua, ctx, id, key);
     super::joint_graph::watch_signal(lua, ctx, id, key)?;
     super::geometry::mass_events::watch_signal(lua, ctx, id, key)
 }
@@ -7422,6 +7427,7 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
             ));
         }
     }
+    let wiring = super::audio_wiring::before_destroy(lua, ctx, &selected);
     let actor_internal_revision = uses_actor_namespace(ctx);
     let base_revisions = if actor_internal_revision {
         let world = ctx.borrow();
@@ -7504,6 +7510,7 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
     emit(ctx, "mutations", mutation);
     resolve_instance_handle_waiters(lua, ctx)?;
     super::movement::joint_pose_changed(lua, ctx, root_id, "Parent")?;
+    super::audio_wiring::publish(lua, ctx, wiring)?;
     Ok(())
 }
 
