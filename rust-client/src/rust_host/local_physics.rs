@@ -17,6 +17,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeSet, HashMap, HashSet},
     rc::{Rc, Weak},
+    sync::Arc,
 };
 
 const DEFAULT_GRAVITY: f64 = 196.2;
@@ -114,12 +115,10 @@ struct LocalPhysicsState {
     active_touches: HashMap<String, BTreeSet<(String, String)>>,
     /// The last world root scan (see `WorkspaceScan`).
     scan: Option<Rc<WorkspaceScan>>,
-    /// What the scan read from each part (see `PartRead`), current at `parts_cursor`.
-    parts: HashMap<Box<str>, PartRead, foldhash::fast::RandomState>,
+    /// Geometry sampled once per step, shared across unchanged frames.
+    scene: Option<Rc<Scene>>,
     parts_cursor: Option<(u64, u64)>,
-    /// The distinct surfaces of the parts in `parts` (a game has a handful:
-    /// one per material and custom setting), so each read holds an index
-    /// instead of a copy (a read was 104 bytes; tens of thousands of parts).
+    /// Keep just one copy of each material and custom surface setting.
     surfaces: SurfaceTable,
 }
 
@@ -168,60 +167,41 @@ impl SurfaceTable {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct SurfaceId(u32);
 
-/// What the scan reads from a part's own record: whether it is anchored and, if so,
-/// its bounds and touch/collide flags (and surface when it collides). It holds until
-/// the record changes (the node map's change log names it). The part's model
-/// ancestor is not kept: it depends on other records.
-#[derive(Clone, Copy)]
-enum PartRead {
-    /// `Anchored` unreadable.
-    Unknown,
-    /// Unanchored; its touch bounds once a frame with tracked touches read them.
-    Unanchored(Option<TouchRead>),
-    /// Anchored, but its CFrame or Size is unreadable.
-    AnchoredUnplaced,
-    /// `collides`: its surface (in `LocalPhysicsState::surfaces`) when it collides.
-    Anchored { bounds: Aabb3, can_touch: bool, collides: Option<SurfaceId> },
+/// The slot vector is parallel to WorkspaceScan::parts. Keep the hot sweep
+/// data contiguous and in scene order; static sensors use the same bounds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PartSlot {
+    Omitted,
+    Dynamic,
+    Fixed(usize),
+    Terrain,
 }
 
-/// The part's read, and its surface when it is anchored and collides (the
-/// read's `collides` is left `None` for the caller to fill in).
-fn read_part(ctx: &world::WorldRef, id: &str) -> (PartRead, Option<SurfaceProps>) {
-    let Some(anchored) = read_bool(ctx, id, "Anchored") else {
-        return (PartRead::Unknown, None);
-    };
-    if !anchored {
-        return (PartRead::Unanchored(None), None);
-    }
-    let (Some((pos, rot)), Some(size)) = (read_part_frame(ctx, id), read_part_size(ctx, id)) else {
-        return (PartRead::AnchoredUnplaced, None);
-    };
-    let half = [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5];
-    let read = PartRead::Anchored {
-        bounds: Aabb3::from_center_extents(pos, world_extents(&rot, half)),
-        can_touch: read_bool(ctx, id, "CanTouch") != Some(false),
-        collides: None,
-    };
-    (read, (read_bool(ctx, id, "CanCollide") == Some(true)).then(|| read_surface_props(ctx, id)))
+#[derive(Default, Clone)]
+struct Scene {
+    slots: Vec<PartSlot>,
+    fixed: Vec<StaticCollider>,
+    dynamic: Vec<usize>,
+    sparse: Vec<Arc<str>>,
 }
 
-/// Drop the part reads of records changed since the last scan (all of them when
-/// the change log cannot say).
-fn refresh_part_reads(ctx: &world::WorldRef, state: &mut LocalPhysicsState) {
-    let w = ctx.borrow();
-    let parts = &mut state.parts;
-    let current = state.parts_cursor.is_some_and(|cursor| {
-        w.nodes.changes_since(cursor, |id| {
-            parts.remove(id);
-        })
-    });
-    // Surfaces of reads that changed stay in the table; start both over when
-    // it holds far more surfaces than reads.
-    if !current || state.surfaces.rows.len() > 1024 + parts.len() {
-        parts.clear();
-        state.surfaces.clear();
+fn fixed_part(
+    ctx: &world::WorldRef, scan: &WorkspaceScan, id: &Arc<str>, surfaces: &mut SurfaceTable,
+) -> Option<StaticCollider> {
+    let can_touch = read_bool(ctx, id, "CanTouch") != Some(false);
+    let can_collide = read_bool(ctx, id, "CanCollide") == Some(true);
+    if !can_collide && !can_touch {
+        return None;
     }
-    state.parts_cursor = Some(w.nodes.sync_cursor());
+    let bounds = part_world_aabb(ctx, id)?;
+    let surface = if can_collide { surfaces.intern(read_surface_props(ctx, id)) } else { None };
+    let character_ancestor = if scan.humanoids.is_empty() {
+        None
+    } else {
+        model_ancestor(ctx, id, &scan.key.4)
+            .and_then(|model| scan.set.get_key_value(model.as_str()).map(|(key, _)| key.clone()))
+    };
+    Some(StaticCollider { id: id.clone(), character_ancestor, bounds, surface, can_touch, can_collide })
 }
 
 /// An unanchored part's touch bounds: `None` when it cannot touch (CanTouch false) or
@@ -242,32 +222,70 @@ fn read_touch(ctx: &world::WorldRef, id: &str) -> TouchRead {
     })
 }
 
-fn cached_touch_read(state_rc: &Rc<RefCell<LocalPhysicsState>>, ctx: &world::WorldRef, id: &str) -> TouchRead {
-    if let Some(PartRead::Unanchored(Some(read))) = state_rc.borrow().parts.get(id) {
-        return *read;
+fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut SurfaceTable) -> Scene {
+    surfaces.clear();
+    let mut scene = Scene::default();
+    scene.slots.reserve_exact(scan.parts.len());
+    for (index, (id, terrain)) in scan.parts.iter().enumerate() {
+        let slot = if *terrain {
+            if read_bool(ctx, id, "CanCollide") != Some(false) {
+                if geometry::terrain_has_sparse_voxels(ctx, id) {
+                    scene.sparse.push(id.clone());
+                }
+                if let Some(bounds) = read_terrain_bounds(ctx, id) {
+                    scene.fixed.push(StaticCollider::terrain(id, bounds));
+                }
+            }
+            PartSlot::Terrain
+        } else {
+            match read_bool(ctx, id, "Anchored") {
+                Some(false) => {
+                    scene.dynamic.push(index);
+                    PartSlot::Dynamic
+                }
+                Some(true) => if let Some(part) = fixed_part(ctx, scan, id, surfaces) {
+                    let slot = PartSlot::Fixed(scene.fixed.len());
+                    scene.fixed.push(part);
+                    slot
+                } else { PartSlot::Omitted },
+                None => PartSlot::Omitted,
+            }
+        };
+        scene.slots.push(slot);
     }
-    let read = read_touch(ctx, id);
-    if let Some(PartRead::Unanchored(slot)) = state_rc.borrow_mut().parts.get_mut(id) {
-        *slot = Some(read);
-    }
-    read
+    scene.fixed.shrink_to_fit();
+    scene.dynamic.shrink_to_fit();
+    scene
 }
 
-fn cached_part_read(state_rc: &Rc<RefCell<LocalPhysicsState>>, ctx: &world::WorldRef, id: &str) -> PartRead {
-    if let Some(read) = state_rc.borrow().parts.get(id) {
-        return *read;
+fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysicsState) -> Rc<Scene> {
+    let w = ctx.borrow();
+    let mut rebuild = st.scene.is_none() || st.surfaces.rows.len() > 1024 + scan.parts.len();
+    if !rebuild {
+        let scene = st.scene.as_mut().unwrap();
+        let known = st.parts_cursor.is_some_and(|cursor| w.nodes.changes_since(cursor, |id| {
+            if rebuild { return; }
+            let Some(&index) = scan.set.get(id) else { return };
+            let Some(&slot) = scene.slots.get(index) else { return };
+            match (slot, read_bool(ctx, id, "Anchored")) {
+                (PartSlot::Dynamic, Some(false)) => {}
+                (PartSlot::Fixed(i), Some(true)) => {
+                    if let Some(part) = fixed_part(ctx, scan, &scan.parts[index].0, &mut st.surfaces) {
+                        Rc::make_mut(scene).fixed[i] = part;
+                    } else {
+                        rebuild = true;
+                    }
+                }
+                _ => rebuild = true,
+            }
+        }));
+        rebuild |= !known;
     }
-    let (mut read, surface) = read_part(ctx, id);
-    let mut state = state_rc.borrow_mut();
-    if let (PartRead::Anchored { collides, .. }, Some(surface)) = (&mut read, surface) {
-        match state.surfaces.intern(surface) {
-            Some(surface) => *collides = Some(surface),
-            // Out of surface ids (not reachable in practice): not cached.
-            None => return PartRead::Unknown,
-        }
+    if rebuild {
+        st.scene = Some(Rc::new(build_scene(ctx, scan, &mut st.surfaces)));
     }
-    state.parts.insert(id.into(), read);
-    read
+    st.parts_cursor = Some(w.nodes.sync_cursor());
+    st.scene.as_ref().unwrap().clone()
 }
 
 /// Frames that ran the local simulation, and world root scans they made, for this
@@ -275,8 +293,9 @@ fn cached_part_read(state_rc: &Rc<RefCell<LocalPhysicsState>>, ctx: &world::Worl
 pub(crate) static LOCAL_SIMULATION_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static LOCAL_SIMULATION_SCANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Parts a constraint or mover may reach: the world root's live descendants.
-type RootSet = HashSet<Rc<str>, foldhash::fast::RandomState>;
+/// Map a part to its scan slot. Models are valid ancestor ids but have
+/// no slot and use usize::MAX. Other descendants need no entry.
+type RootSet = HashMap<Arc<str>, usize, foldhash::fast::RandomState>;
 
 /// Keep only the records the solver visits, in receipt order within each pass.
 /// A header change invalidates membership and class information together.
@@ -284,9 +303,9 @@ type RootSet = HashSet<Rc<str>, foldhash::fast::RandomState>;
 /// a character's own colliders. Folders and arbitrary values need no entry.
 struct WorkspaceScan {
     key: (u64, u64, usize, u64, Box<str>),
-    humanoids: Vec<Rc<str>>,
-    controls: Vec<(Rc<str>, &'static str)>,
-    parts: Vec<(Rc<str>, bool)>, // terrain flag
+    humanoids: Vec<Arc<str>>,
+    controls: Vec<(Arc<str>, &'static str)>,
+    parts: Vec<(Arc<str>, bool)>, // terrain flag
     set: RootSet,
 }
 
@@ -342,7 +361,9 @@ fn workspace_scan(
     collect_world_root_descendants(ctx, world_root_id, &mut scan);
     LOCAL_SIMULATION_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let scan = Rc::new(scan);
-    state_rc.borrow_mut().scan = Some(scan.clone());
+    let mut state = state_rc.borrow_mut();
+    state.scan = Some(scan.clone());
+    state.scene = None;
     scan
 }
 
@@ -365,7 +386,7 @@ impl LocalPhysicsState {
         self.local_owned_humanoids.clear();
         self.active_touches.clear();
         self.scan = None;
-        self.parts.clear();
+        self.scene = None;
         self.parts_cursor = None;
         self.surfaces.clear();
     }
@@ -550,7 +571,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
         return false;
     }
     let w = ctx.borrow();
-    let mut changed: HashSet<std::sync::Arc<str>, foldhash::fast::RandomState> = HashSet::default();
+    let mut changed: HashSet<Arc<str>, foldhash::fast::RandomState> = HashSet::default();
     let mut removed = false;
     let same_hierarchy = state.idle_header_epoch == w.nodes.header_epoch();
     let known = state.sleep_cursor.is_some_and(|cursor| {
@@ -715,7 +736,8 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
             });
             if st.scan.as_ref().is_some_and(|scan| scan.key.3 != header_epoch) {
                 st.scan = None;
-                refresh_part_reads(ctx, &mut st);
+                st.scene = None;
+                st.surfaces.clear();
             }
         }
         let run = st.full_gravity_enabled
@@ -1243,7 +1265,7 @@ fn active_mover_target_part(
     if read_bool(ctx, &part_id, "Anchored").unwrap_or(true) {
         return None;
     }
-    let root_set = RootSet::from_iter([Rc::from(part_id.as_str())]);
+    let root_set = RootSet::from_iter([(Arc::from(part_id.as_str()), 0)]);
     build_mover_spec(ctx, mover_id, &class, &root_set)?;
     Some(part_id)
 }
@@ -1479,17 +1501,50 @@ impl Default for SurfaceProps {
     }
 }
 
-struct StaticCollider<'a> {
-    id: &'a str,
-    character_ancestor: Option<&'a str>,
+#[derive(Clone)]
+struct StaticCollider {
+    id: Arc<str>,
+    character_ancestor: Option<Arc<str>>,
     bounds: Aabb3,
     surface: Option<SurfaceId>,
     can_touch: bool,
+    can_collide: bool,
 }
 
-impl StaticCollider<'_> {
+impl StaticCollider {
+    fn terrain(id: &Arc<str>, bounds: Aabb3) -> Self {
+        Self { id: id.clone(), character_ancestor: None, bounds, surface: None,
+            can_touch: false, can_collide: true }
+    }
+
     fn surface(&self, rows: &[SurfaceProps]) -> SurfaceProps {
         self.surface.map(|id| rows[id.0 as usize]).unwrap_or_default()
+    }
+}
+
+/// Dynamic terrain cells follow the cached static faces. Adding one cell
+/// must not clone all the walls and sensors in the world.
+#[derive(Clone, Copy)]
+struct Colliders<'a> {
+    fixed: &'a [StaticCollider],
+    terrain: &'a [StaticCollider],
+}
+
+impl<'a> Colliders<'a> {
+    fn iter(self) -> impl Iterator<Item = &'a StaticCollider> {
+        self.fixed.iter().chain(self.terrain)
+    }
+
+    fn is_empty(self) -> bool {
+        self.fixed.is_empty() && self.terrain.is_empty()
+    }
+
+    fn get(self, index: usize) -> &'a StaticCollider {
+        if index < self.fixed.len() {
+            &self.fixed[index]
+        } else {
+            &self.terrain[index - self.fixed.len()]
+        }
     }
 }
 
@@ -1702,7 +1757,6 @@ fn run_simulation(
 
     // Gather descendants of `world_root_id` efficiently.
     let scan = workspace_scan(ctx, state_rc, world_root_id);
-    refresh_part_reads(ctx, &mut state_rc.borrow_mut());
     LOCAL_SIMULATION_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(test)]
     { state_rc.borrow_mut().runs += 1; }
@@ -1784,71 +1838,30 @@ fn run_simulation(
         }
     }
 
-    // Collect static colliders, touchable static parts, and candidate unanchored parts.
-    let mut colliders = Vec::<StaticCollider>::new();
+    let scene = sample_scene(ctx, &scan, &mut state_rc.borrow_mut());
+    let mut terrain_cells = Vec::new();
     let mut touch_candidates = Vec::<TouchCandidate>::new();
     let mut unanchored_candidates = Vec::<String>::new();
     let mut passive_parts = Vec::<&str>::new();
-    let mut sparse_terrain_ids = Vec::<String>::new();
+    let mut sparse_terrain_ids = scene.sparse.clone();
     let has_contacts = state_rc.borrow().active_touches.contains_key(world_root_id);
 
-    for (id, terrain) in &scan.parts {
-        if *terrain {
-            if read_bool(ctx, id, "CanCollide") != Some(false) {
-                if geometry::terrain_has_sparse_voxels(ctx, id) {
-                    sparse_terrain_ids.push(id.to_string());
-                }
-                if let Some(bounds) = read_terrain_bounds(ctx, id) {
-                    colliders.push(StaticCollider {
-                        id,
-                        character_ancestor: None,
-                        bounds,
-                        surface: None,
-                        can_touch: false,
-                    });
-                }
-            }
+    for &index in &scene.dynamic {
+        let id = scan.parts[index].0.as_ref();
+        if excluded_root == Some(id) {
             continue;
         }
-        let read = cached_part_read(state_rc, ctx, id);
-        if let PartRead::Anchored { bounds, can_touch, collides } = read {
-            if collides.is_some() {
-                colliders.push(StaticCollider {
-                    id,
-                    character_ancestor: if humanoid_by_root.is_empty() {
-                        None
-                    } else {
-                        model_ancestor(ctx, id, world_root_id)
-                            .and_then(|model| root_set.get(model.as_str()).map(AsRef::as_ref))
-                    },
-                    bounds,
-                    surface: collides,
-                    can_touch,
-                });
-            }
-            if can_touch {
-                touch_candidates.push(TouchCandidate {
-                    id,
-                    assembly_idx: None,
-                    bounds,
-                });
-            }
-        } else if matches!(read, PartRead::Unanchored(_)) {
-            if excluded_root == Some(&**id) {
-                continue;
-            }
-            let wants_step = filter_parts.is_none_or(|filter| filter.contains(&**id))
-                && (full_gravity
-                    || state_rc.borrow().active_roots.contains(&**id)
-                    || movers_by_part.contains_key(&**id)
-                    || mech_woken_parts.contains(&**id)
-                    || humanoid_by_root.contains_key(&**id)
-                    || part_has_active_local_velocity(ctx, id));
-            if wants_step {
-                unanchored_candidates.push(id.to_string());
-            } else {
-                passive_parts.push(id);
-            }
+        let wants_step = filter_parts.is_none_or(|filter| filter.contains(id))
+            && (full_gravity
+                || state_rc.borrow().active_roots.contains(id)
+                || movers_by_part.contains_key(id)
+                || mech_woken_parts.contains(id)
+                || humanoid_by_root.contains_key(id)
+                || part_has_active_local_velocity(ctx, id));
+        if wants_step {
+            unanchored_candidates.push(id.to_owned());
+        } else {
+            passive_parts.push(id);
         }
     }
 
@@ -1866,11 +1879,11 @@ fn run_simulation(
                 .collect()
         };
         for tid in terrain_candidates {
-            if !sparse_terrain_ids.contains(&tid)
+            if !sparse_terrain_ids.iter().any(|id| **id == tid)
                 && read_bool(ctx, &tid, "CanCollide") != Some(false)
                 && geometry::terrain_has_sparse_voxels(ctx, &tid)
             {
-                sparse_terrain_ids.push(tid);
+                sparse_terrain_ids.push(tid.into());
             }
         }
     }
@@ -1921,13 +1934,7 @@ fn run_simulation(
                         ],
                     );
                     if seen_cells.insert(cell_key) {
-                        colliders.push(StaticCollider {
-                            id: tid,
-                            character_ancestor: None,
-                            bounds: Aabb3 { min, max },
-                            surface: None,
-                            can_touch: false,
-                        });
+                        terrain_cells.push(StaticCollider::terrain(tid, Aabb3 { min, max }));
                         if seen_cells.len() >= MAX_TERRAIN_CELLS {
                             break;
                         }
@@ -1938,6 +1945,7 @@ fn run_simulation(
     }
 
     // Group unanchored candidates into rigid welded assemblies.
+    let colliders = Colliders { fixed: &scene.fixed, terrain: &terrain_cells };
     let surface_rows = state_rc.borrow().surfaces.rows.clone();
     let mut visited_members = HashSet::<String>::new();
     let mut assemblies = Vec::<SimulatedAssembly>::new();
@@ -1949,7 +1957,7 @@ fn run_simulation(
         let mut comp = vec![cand_id.clone()];
         if let Ok(connected) = graph.connected(cand_id, true) {
             for m in connected {
-                if root_set.contains(m.as_str()) {
+                if root_set.contains_key(m.as_str()) {
                     comp.push(m);
                 }
             }
@@ -2056,7 +2064,7 @@ fn run_simulation(
                 world_extents(&root_rot, root_half),
                 foot_clearance,
                 Some(&cid),
-                &colliders,
+                colliders,
             );
             let move_finished: Option<(u64, bool)>;
             {
@@ -2126,7 +2134,7 @@ fn run_simulation(
                 world_extents(&root_rot, root_half),
                 0.0,
                 None,
-                &colliders,
+                colliders,
             );
         }
 
@@ -2176,7 +2184,7 @@ fn run_simulation(
     if !assemblies.is_empty() {
         for id in passive_parts {
             if !visited_members.contains(id) {
-                if let TouchRead(Some(bounds)) = cached_touch_read(state_rc, ctx, id) {
+                if let TouchRead(Some(bounds)) = read_touch(ctx, id) {
                     touch_candidates.push(TouchCandidate { id, assembly_idx: None, bounds });
                 }
             }
@@ -2212,7 +2220,7 @@ fn run_simulation(
             step_assembly_substep(
                 ctx,
                 asm,
-                &colliders,
+                colliders,
                 &surface_rows,
                 &no_collide,
                 gravity,
@@ -2387,7 +2395,7 @@ fn run_simulation(
             let mut st = state_rc.borrow_mut();
             let sleeping = asm.grounded && !st.active_roots.contains(&asm.root_id)
                 && asm.humanoid_id.as_ref().is_none_or(|id| !st.active_humanoids.contains_key(id));
-            let floor_id = asm.floor_index.map(|index| colliders[index].id);
+            let floor_id = asm.floor_index.map(|index| colliders.get(index).id.as_ref());
             if let Some(support) = floor_id.filter(|_| sleeping) {
                 if !st.sleeping.get(&asm.root_id).is_some_and(|old| {
                     old.support.as_ref() == support && old.humanoid == asm.humanoid_id
@@ -2419,6 +2427,7 @@ fn run_simulation(
         ctx,
         state_rc,
         world_root_id,
+        &scene.fixed,
         &touch_candidates,
         &substep_contacts,
         root_set,
@@ -2437,16 +2446,16 @@ struct SweepContacts<'a> {
 }
 
 impl<'a> SweepContacts<'a> {
-    fn consider(&mut self, col: &StaticCollider<'a>, closer: bool) {
+    fn consider(&mut self, col: &'a StaticCollider, closer: bool) {
         if closer {
             self.first = None;
             self.ties.clear();
         }
         if col.can_touch {
             if self.first.is_none() {
-                self.first = Some(col.id);
+                self.first = Some(&col.id);
             } else if self.ties.len() < MAX_ACTIVE_TOUCHES - 1 {
-                self.ties.push(col.id);
+                self.ties.push(&col.id);
             }
         }
     }
@@ -2462,7 +2471,7 @@ impl<'a> SweepContacts<'a> {
 fn step_assembly_substep(
     ctx: &world::WorldRef,
     asm: &mut SimulatedAssembly,
-    colliders: &[StaticCollider],
+    colliders: Colliders<'_>,
     surface_rows: &[SurfaceProps],
     no_collide: &HashMap<String, HashSet<String>>,
     gravity: f64,
@@ -2852,7 +2861,7 @@ fn step_assembly_substep(
     let mut sweep = SweepContacts::default();
 
     for (index, col) in colliders.iter().enumerate() {
-        if exclude_char.is_some() && col.character_ancestor == exclude_char {
+        if !col.can_collide || (exclude_char.is_some() && col.character_ancestor.as_deref() == exclude_char) {
             continue;
         }
         let b = &col.bounds;
@@ -2865,7 +2874,7 @@ fn step_assembly_substep(
         }
         // After the bounds test: a lookup per member for every collider in
         // the world was most of a frame in a big map (Brookhaven: 4 FPS).
-        if assembly_ignores_part(asm, col.id, no_collide) {
+        if assembly_ignores_part(asm, &col.id, no_collide) {
             continue;
         }
         let old_foot = old_y - down_ext;
@@ -2930,8 +2939,8 @@ fn step_assembly_substep(
         let old_x = asm.pos[0];
         let mut next_x = old_x + dx;
         let mut hit_x_surface: Option<SurfaceProps> = None;
-        for col in colliders {
-            if exclude_char.is_some() && col.character_ancestor == exclude_char {
+        for col in colliders.iter() {
+            if !col.can_collide || (exclude_char.is_some() && col.character_ancestor.as_deref() == exclude_char) {
                 continue;
             }
             let b = &col.bounds;
@@ -2945,7 +2954,7 @@ fn step_assembly_substep(
             if top - 1.0e-3 <= b.min[1] || foot + 1.0e-3 >= b.max[1] {
                 continue;
             }
-            if assembly_ignores_part(asm, col.id, no_collide) {
+            if assembly_ignores_part(asm, &col.id, no_collide) {
                 continue;
             }
             if step_up_allowance > 0.0 && b.max[1] - foot <= step_up_allowance && asm.grounded {
@@ -2996,8 +3005,8 @@ fn step_assembly_substep(
         let old_z = asm.pos[2];
         let mut next_z = old_z + dz;
         let mut hit_z_surface: Option<SurfaceProps> = None;
-        for col in colliders {
-            if exclude_char.is_some() && col.character_ancestor == exclude_char {
+        for col in colliders.iter() {
+            if !col.can_collide || (exclude_char.is_some() && col.character_ancestor.as_deref() == exclude_char) {
                 continue;
             }
             let b = &col.bounds;
@@ -3011,7 +3020,7 @@ fn step_assembly_substep(
             if top - 1.0e-3 <= b.min[1] || foot + 1.0e-3 >= b.max[1] {
                 continue;
             }
-            if assembly_ignores_part(asm, col.id, no_collide) {
+            if assembly_ignores_part(asm, &col.id, no_collide) {
                 continue;
             }
             if step_up_allowance > 0.0 && b.max[1] - foot <= step_up_allowance && asm.grounded {
@@ -3240,8 +3249,8 @@ fn build_mechanical_constraint_spec(
     let part0_id = resolve_attachment_part(ctx, &att0_id)?;
     let part1_id = resolve_attachment_part(ctx, &att1_id)?;
     if part0_id == part1_id
-        || !root_set.contains(part0_id.as_str())
-        || !root_set.contains(part1_id.as_str())
+        || !root_set.contains_key(part0_id.as_str())
+        || !root_set.contains_key(part1_id.as_str())
     {
         return None;
     }
@@ -4354,6 +4363,7 @@ fn process_touch_events(
     ctx: &world::WorldRef,
     state_rc: &Rc<RefCell<LocalPhysicsState>>,
     world_root_id: &str,
+    fixed: &[StaticCollider],
     candidates: &[TouchCandidate],
     substep_contacts: &BTreeSet<(String, String)>,
     root_set: &RootSet,
@@ -4369,8 +4379,8 @@ fn process_touch_events(
     }
     for (a, b) in existing.into_iter().flatten() {
         if !stepped.contains(a.as_str()) && !stepped.contains(b.as_str())
-            && root_set.contains(a.as_str())
-            && root_set.contains(b.as_str())
+            && root_set.contains_key(a.as_str())
+            && root_set.contains_key(b.as_str())
             && read_bool(ctx, a, "CanTouch") != Some(false)
             && read_bool(ctx, b, "CanTouch") != Some(false)
         {
@@ -4386,6 +4396,14 @@ fn process_touch_events(
     for (i, ca) in candidates.iter().enumerate() {
         if ca.assembly_idx.is_none() {
             continue;
+        }
+        for part in fixed {
+            if new_overlaps.len() >= MAX_ACTIVE_TOUCHES {
+                break;
+            }
+            if part.can_touch && ca.bounds.overlaps(&part.bounds, TOUCH_MARGIN) {
+                insert_ordered_pair(&mut new_overlaps, ca.id, &part.id);
+            }
         }
         for (j, cb) in candidates.iter().enumerate() {
             if i == j {
@@ -4479,7 +4497,7 @@ fn build_mover_spec(
 ) -> Option<(String, MoverSpec)> {
     if cls.starts_with("Body") {
         let part_id = ctx.borrow().nodes.live_parent(id)?;
-        if !root_set.contains(part_id.as_str())
+        if !root_set.contains_key(part_id.as_str())
             || !world::is_a(ctx, &part_id, "BasePart")
             || world::is_a(ctx, &part_id, "Terrain")
         {
@@ -4561,7 +4579,7 @@ fn build_mover_spec(
     }
     let att0_id = read_ref(ctx, id, "Attachment0")?;
     let part0_id = resolve_attachment_part(ctx, &att0_id)?;
-    if !root_set.contains(part0_id.as_str()) {
+    if !root_set.contains_key(part0_id.as_str()) {
         return None;
     }
     let (att0_local_pos, att0_local_rot) = read_attachment_local_frame(ctx, &att0_id);
@@ -4746,7 +4764,8 @@ fn collect_world_root_descendants(ctx: &world::WorldRef, world_root_id: &str, sc
     membership.insert(world_root_id, true);
     let mut roles: HashMap<&str, ScanRole, foldhash::fast::RandomState> = HashMap::default();
 
-    for id in w.header_order() {
+    for shared_id in w.header_order_shared_from(0) {
+        let id = shared_id.as_ref();
         let Some((class, true, _)) = w.nodes.ancestry_header(id) else { continue };
         let role = *roles.entry(class).or_insert_with(|| scan_role(class));
         if matches!(role, ScanRole::Skip) || id == world_root_id {
@@ -4797,15 +4816,15 @@ fn collect_world_root_descendants(ctx: &world::WorldRef, world_root_id: &str, sc
         if !in_root {
             continue;
         }
-        let id = Rc::<str>::from(id);
+        let id = shared_id.clone();
         match role {
             ScanRole::Humanoid => scan.humanoids.push(id),
             ScanRole::Control(class) => scan.controls.push((id, class)),
             ScanRole::Part | ScanRole::Terrain => {
-                scan.set.insert(id.clone());
+                scan.set.insert(id.clone(), scan.parts.len());
                 scan.parts.push((id, matches!(role, ScanRole::Terrain)));
             }
-            ScanRole::Model => { scan.set.insert(id); }
+            ScanRole::Model => { scan.set.insert(id, usize::MAX); }
             ScanRole::Skip => unreachable!(),
         }
     }
@@ -4894,11 +4913,11 @@ fn check_standing_on_ground(
     ext: [f64; 3],
     foot_clearance: f64,
     exclude_char: Option<&str>,
-    colliders: &[StaticCollider],
+    colliders: Colliders<'_>,
 ) -> bool {
     let foot = pos[1] - ext[1] - foot_clearance;
     colliders.iter().any(|col| {
-        if exclude_char.is_some() && col.character_ancestor == exclude_char {
+        if !col.can_collide || (exclude_char.is_some() && col.character_ancestor.as_deref() == exclude_char) {
             return false;
         }
         let b = &col.bounds;
@@ -5512,8 +5531,8 @@ mod tests {
         assert_eq!(table.rows[b.0 as usize].friction, 0.02);
         assert_eq!(table.rows[a.0 as usize].density, plastic.density);
         assert_eq!(table.rows.len(), 3);
-        // A read is a third smaller than one holding the surface itself.
-        assert!(std::mem::size_of::<PartRead>() <= 64, "{}", std::mem::size_of::<PartRead>());
+        // One shared collider replaces a part read plus two per-frame copies.
+        assert!(std::mem::size_of::<PartSlot>() <= 16);
         assert!(std::mem::size_of::<StaticCollider>() <= 96);
         // A nested step may reset the table without invalidating an outer contact.
         let outer = table.rows.clone();
@@ -6237,7 +6256,7 @@ mod tests {
         assert!(state.active_humanoids.is_empty());
         assert!(state.local_owned_humanoids.is_empty());
         assert!(state.active_touches.is_empty());
-        assert!(!state.parts.contains_key("hrp"));
+        assert!(state.scan.as_ref().is_none_or(|scan| !scan.set.contains_key("hrp")));
     }
 
     #[test]
@@ -6888,6 +6907,31 @@ mod tests {
         )
         .exec()
         .unwrap();
+    }
+
+    #[test]
+    fn static_scene_tracks_edits_without_rebuilding_for_moving_parts() {
+        let (lua, _, _) = setup_world(Vec::new());
+        lua.load(r#"
+            box = Instance.new("Part", workspace)
+            box.CFrame = CFrame.new(10,20,0)
+            workspace:StepPhysics(1/60)
+        "#).exec().unwrap();
+        let state = ensure_state(&lua);
+        let sample = || state.borrow().scene.clone().unwrap();
+        let first = sample();
+        lua.load("workspace:StepPhysics(1/60)").exec().unwrap();
+        assert!(Rc::ptr_eq(&first, &sample()));
+        let before = first.fixed[0].bounds.max[1];
+        lua.load("workspace.Baseplate.CFrame = CFrame.new(0,-12,0); workspace:StepPhysics(1/60)").exec().unwrap();
+        assert_eq!(first.fixed[0].bounds.max[1], before, "outer step was mutated");
+        assert_eq!(sample().fixed[0].bounds.max[1], -10.);
+        lua.load("box.Anchored = true; workspace:StepPhysics(1/60)").exec().unwrap();
+        assert_eq!(sample().fixed.len(), 2);
+        assert!(sample().dynamic.is_empty());
+        lua.load("box.Anchored = false; workspace:StepPhysics(1/60)").exec().unwrap();
+        assert_eq!(sample().dynamic.len(), 1);
+        assert_eq!(sample().fixed.len(), 1);
     }
 
     #[test]
