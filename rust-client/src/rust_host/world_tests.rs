@@ -314,6 +314,66 @@ fn sound_listener_round_trips_all_modes_and_rejects_invalid_targets_atomically()
 }
 
 #[test]
+fn instance_query_descendants_compares_numbers_without_coercing_other_types() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local folder = Instance.new("Folder", workspace)
+        local a, b, c = Instance.new("Part",folder), Instance.new("Part",folder), Instance.new("Part",folder)
+        a.Transparency, b.Transparency, c.Transparency = 0.25, 0.5, 1
+        a:SetAttribute("Score", -2)
+        b:SetAttribute("Score", 4)
+        c:SetAttribute("Score", "4")
+        local function only(query, obj)
+            local list = folder:QueryDescendants(query)
+            assert(#list == 1 and list[1] == obj, query)
+        end
+        only("Part[Transparency >= 0.5][Transparency < 1]", b)
+        only("BasePart[$Score <= -2]", a)
+        only("Part[$Score>-1]", b)
+        only("Part:not([$Score < 5])", c)
+        only("Part[$Score = '4']", c)
+        only("Part[Transparency > 5e-1]", c)
+        assert(#folder:QueryDescendants("Part[Anchored>0]") == 0)
+        for _, q in {"Part[$Score >= '4']", "Part[Transparency <]", "Part[$Score => 0]", "Part[Name < true]"} do
+            assert(not pcall(function() folder:QueryDescendants(q) end), q)
+        end
+    "#).exec()
+}
+
+#[test]
+fn instance_query_descendants_radius_uses_root_world_positions_and_current_model_pivots() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local folder = Instance.new("Folder", workspace)
+        local hero = Instance.new("Model", folder)
+        local root = Instance.new("Part", hero)
+        root.Name, root.CFrame = "Root", CFrame.new(-5, 0, -4)
+        hero.PrimaryPart = root
+        local a, b = Instance.new("Part", folder), Instance.new("Part", folder)
+        a:AddTag("Coin")
+        b:AddTag("Coin")
+        a.CFrame, b.CFrame = CFrame.new(-2,4,-4), CFrame.new(2,0,-4)
+        local outside = Instance.new("Part", workspace)
+        outside.Name, outside.CFrame = "Root", b.CFrame
+        local query = "BasePart.Coin:in-radius(5, Model:has(> Part#Root), Part#Root)"
+        local list = folder:QueryDescendants(query)
+        assert(#list == 1 and list[1] == a)
+        root.CFrame = b.CFrame
+        list = folder:QueryDescendants(query)
+        assert(#list == 1 and list[1] == b)
+        assert(#folder:QueryDescendants("Part.Coin:in-radius(0, #Root)") == 1)
+        assert(#folder:QueryDescendants("Part.Coin:in-radius(8, #Missing)") == 0)
+        for _, q in {":in-radius(-1, Part)", ":in-radius(4)", ":in-radius(5,)", ":in-radius(hello, Part)"} do
+            assert(not pcall(function() folder:QueryDescendants(q) end), q)
+        end
+    "#).exec()
+}
+
+#[test]
 fn description_emotes_are_snapshots_and_changed_events_have_normalized_records() -> mlua::Result<()> {
     use std::time::{Duration, Instant};
 

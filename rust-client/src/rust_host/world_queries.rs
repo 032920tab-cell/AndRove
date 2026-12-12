@@ -1,4 +1,4 @@
-//! Bounded, snapshot-only implementation of Instance:QueryDescendants.
+//! Bounded selector evaluation shared by QueryDescendants and live collections.
 use super::{get_property, instance, WorldRef};
 use mlua::{Lua, Table};
 use serde_json::{json, Value as Json};
@@ -9,10 +9,38 @@ enum Filter {
     Class(String),
     Name(String),
     Tag(String),
-    Property(String, Option<Json>),
-    Attribute(String, Option<Json>),
+    Property(String, Comparison),
+    Attribute(String, Comparison),
     Not(Vec<Vec<Step>>),
     Has(Vec<Vec<Step>>),
+    InRadius(f64, Vec<Vec<Step>>),
+}
+
+#[derive(Clone)]
+enum Comparison {
+    Present,
+    Equal(Json),
+    Numeric {
+        limit: f64,
+        greater: bool,
+        inclusive: bool,
+    },
+}
+
+impl Comparison {
+    fn matches(&self, value: &Json) -> bool {
+        match self {
+            Self::Present => true,
+            Self::Equal(expected) => json_equal(value, expected),
+            Self::Numeric {
+                limit,
+                greater,
+                inclusive,
+            } => value.as_f64().is_some_and(|v| {
+                *inclusive && v == *limit || if *greater { v > *limit } else { v < *limit }
+            }),
+        }
+    }
 }
 #[derive(Clone)]
 struct Step {
@@ -160,15 +188,31 @@ impl Parser {
                 };
                 let name = self.identifier()?;
                 self.ws();
-                let val = if self.peek() == Some('=') {
-                    self.at += 1;
-                    self.ws();
-                    Some(self.literal()?)
-                } else {
-                    None
+                let val = match self.peek() {
+                    Some('=') => {
+                        self.at += 1;
+                        self.ws();
+                        Comparison::Equal(self.literal()?)
+                    }
+                    Some(op @ ('>' | '<')) => {
+                        self.at += 1;
+                        let inclusive = self.peek() == Some('=');
+                        self.at += usize::from(inclusive);
+                        self.ws();
+                        let Some(limit) = self.literal()?.as_f64() else {
+                            return self.err();
+                        };
+                        Comparison::Numeric {
+                            limit,
+                            greater: op == '>',
+                            inclusive,
+                        }
+                    }
+                    _ if attr => Comparison::Present,
+                    _ => return self.err(),
                 };
                 self.ws();
-                if self.peek() != Some(']') || (!attr && val.is_none()) {
+                if self.peek() != Some(']') {
                     return self.err();
                 }
                 self.at += 1;
@@ -181,16 +225,33 @@ impl Parser {
             Some(':') => {
                 self.at += 1;
                 let name = self.identifier()?;
-                if !matches!(name.as_str(), "not" | "has") || self.peek() != Some('(') {
+                if !matches!(name.as_str(), "not" | "has" | "in-radius") || self.peek() != Some('(')
+                {
                     return self.err();
                 }
                 self.at += 1;
+                let radius = if name == "in-radius" {
+                    self.ws();
+                    let Some(r) = self.literal()?.as_f64() else {
+                        return self.err();
+                    };
+                    self.ws();
+                    if !(0.0..=f64::from(f32::MAX)).contains(&r) || self.peek() != Some(',') {
+                        return self.err();
+                    }
+                    self.at += 1;
+                    Some(r)
+                } else {
+                    None
+                };
                 let nested = self.list(depth + 1, Some(')'))?;
                 if self.peek() != Some(')') {
                     return self.err();
                 }
                 self.at += 1;
-                Ok(if name == "not" {
+                Ok(if let Some(r) = radius {
+                    Filter::InRadius(r, nested)
+                } else if name == "not" {
                     Filter::Not(nested)
                 } else {
                     Filter::Has(nested)
@@ -279,6 +340,7 @@ struct Eval<'a> {
     ctx: &'a WorldRef,
     work: usize,
     matches: std::collections::HashMap<(String, String, usize, usize), bool>,
+    nearby: std::collections::HashMap<(String, usize), Vec<[f64; 3]>>,
 }
 impl Eval<'_> {
     fn tick(&mut self) -> Result<(), String> {
@@ -323,6 +385,54 @@ impl Eval<'_> {
         }
         Ok(out)
     }
+    // Position is meaningful for parts and models. Build a range index once
+    // per inner selector and scope, not one subtree walk per candidate.
+    fn point(&self, id: &str) -> Option<[f64; 3]> {
+        if !super::is_a(self.ctx, id, "BasePart") && !super::is_a(self.ctx, id, "Model") {
+            return None;
+        }
+        let p = super::super::movement::spatial_frame(self.ctx, id)?.position;
+        p.iter().all(|v| v.is_finite()).then_some(p)
+    }
+    fn in_radius(
+        &mut self,
+        id: &str,
+        radius: f64,
+        list: &[Vec<Step>],
+        scope: &str,
+    ) -> Result<bool, String> {
+        let Some(p) = self.point(id) else {
+            return Ok(false);
+        };
+        let key = (scope.to_owned(), list.as_ptr() as usize);
+        if !self.nearby.contains_key(&key) {
+            let mut points = Vec::new();
+            for other in self.descendants(scope)? {
+                if self.match_list(&other, list, scope)? {
+                    if let Some(q) = self.point(&other) {
+                        points.push(q);
+                    }
+                }
+            }
+            points.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
+            self.nearby.insert(key.clone(), points);
+        }
+        let points = &self.nearby[&key];
+        let start = points.partition_point(|q| q[0] < p[0] - radius);
+        for q in &points[start..] {
+            if q[0] > p[0] + radius {
+                break;
+            }
+            self.work += 1;
+            if self.work > 2_000_000 {
+                return Err("selector work limit exceeded".into());
+            }
+            if (0..3).map(|i| (p[i] - q[i]).powi(2)).sum::<f64>() <= radius * radius {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     fn match_filter(&mut self, id: &str, f: &Filter, scope: &str) -> Result<bool, String> {
         self.tick()?;
         match f {
@@ -349,7 +459,7 @@ impl Eval<'_> {
                 };
                 let key = super::canonical_member(&class, key);
                 match get_property(self.ctx, id, &key) {
-                    Ok(value) => Ok(expected.as_ref().is_none_or(|x| json_equal(&value, x))),
+                    Ok(value) => Ok(expected.matches(&value)),
                     Err(_) if property_is_known(&class, &key) => {
                         Err("query property is unavailable in this snapshot".into())
                     }
@@ -365,15 +475,14 @@ impl Eval<'_> {
                     (w.nodes.attribute(id, key), known)
                 };
                 match attr_val {
-                    Some(v) if !v.is_null() => {
-                        Ok(expected.as_ref().is_none_or(|x| json_equal(&v, x)))
-                    }
+                    Some(v) if !v.is_null() => Ok(expected.matches(&v)),
                     Some(_) | None if !attrs_known => {
                         Err("query attribute state is unavailable in this snapshot".into())
                     }
                     _ => Ok(false),
                 }
             }
+            Filter::InRadius(radius, list) => self.in_radius(id, *radius, list, scope),
             Filter::Not(list) => {
                 if !self.ctx.borrow().nodes.contains_key(id) {
                     return Ok(false);
@@ -404,6 +513,11 @@ impl Eval<'_> {
         scope: &str,
     ) -> Result<bool, String> {
         self.tick()?;
+        // Top-level candidates in a single-filter scan are visited once.
+        // No need to allocate two strings per candidate to remember them.
+        if idx == chain.len() - 1 {
+            return self.evaluate_chain(id, chain, idx, scope);
+        }
         let key = (
             id.to_owned(),
             scope.to_owned(),
@@ -501,40 +615,53 @@ fn property_is_known(class: &str, key: &str) -> bool {
     false
 }
 
-pub(super) fn query(lua: &Lua, ctx: &WorldRef, root: &str, selector: &str) -> mlua::Result<Table> {
-    let list = Parser::new(selector)
-        .and_then(Parser::parse)
-        .map_err(|e| mlua::Error::RuntimeError(format!("QueryDescendants failed: {e}")))?;
-    let (work, root_live) = {
-        let w = ctx.borrow();
-        let root_live = w.nodes.is_live(root);
-        (w.node_order.len(), root_live)
-    };
-    if work > 2_000_000 {
-        return Err(mlua::Error::RuntimeError(
-            "QueryDescendants failed: selector work limit exceeded".into(),
-        ));
+pub(super) struct Selector(Vec<Vec<Step>>);
+
+fn failed(e: String) -> mlua::Error {
+    mlua::Error::RuntimeError(format!("QueryDescendants failed: {e}"))
+}
+
+impl Selector {
+    pub(super) fn parse(text: &str) -> mlua::Result<Self> {
+        Parser::new(text)
+            .and_then(Parser::parse)
+            .map(Self)
+            .map_err(failed)
     }
-    let mut eval = Eval {
-        ctx,
-        work,
-        matches: std::collections::HashMap::new(),
-    };
-    let ids = if root_live {
-        eval.descendants(root)
-            .map_err(|e| mlua::Error::RuntimeError(format!("QueryDescendants failed: {e}")))?
-    } else {
-        Vec::new()
-    };
-    let mut selected = Vec::new();
-    for id in ids {
-        if eval
-            .match_list(&id, &list, root)
-            .map_err(|e| mlua::Error::RuntimeError(format!("QueryDescendants failed: {e}")))?
-        {
-            selected.push(id)
+    pub(super) fn select(&self, ctx: &WorldRef, root: &str) -> mlua::Result<Vec<String>> {
+        let (work, root_live) = {
+            let w = ctx.borrow();
+            let root_live = w.nodes.is_live(root);
+            (w.node_order.len(), root_live)
+        };
+        if work > 2_000_000 {
+            return Err(mlua::Error::RuntimeError(
+                "QueryDescendants failed: selector work limit exceeded".into(),
+            ));
         }
+        let mut eval = Eval {
+            ctx,
+            work,
+            matches: std::collections::HashMap::new(),
+            nearby: std::collections::HashMap::new(),
+        };
+        let ids = if root_live {
+            eval.descendants(root).map_err(failed)?
+        } else {
+            Vec::new()
+        };
+        let mut selected = Vec::new();
+        for id in ids {
+            if eval.match_list(&id, &self.0, root).map_err(failed)? {
+                selected.push(id)
+            }
+        }
+        Ok(selected)
     }
+}
+
+pub(super) fn query(lua: &Lua, ctx: &WorldRef, root: &str, selector: &str) -> mlua::Result<Table> {
+    let selected = Selector::parse(selector)?.select(ctx, root)?;
     let table = lua.create_table_with_capacity(selected.len(), 0)?;
     for (i, id) in selected.iter().enumerate() {
         table.raw_set(i + 1, instance(lua, ctx, id)?)?
