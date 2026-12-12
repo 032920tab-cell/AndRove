@@ -182,10 +182,34 @@ enum PartSlot {
 struct Scene {
     slots: Vec<PartSlot>,
     fixed: Vec<StaticCollider>,
+    // One conservative bound per consecutive run of static parts. Scanning
+    // runs in order preserves tie-breaking and the original floor indices.
+    blocks: Vec<Aabb3>,
     // Only non-blocking sensors need a second check for a fast crossing.
     triggers: Vec<usize>,
     dynamic: Vec<DynamicPart>,
     sparse: Vec<Arc<str>>,
+}
+
+const FIXED_BLOCK: usize = 32;
+
+impl Scene {
+    fn block_bounds(group: &[StaticCollider]) -> Aabb3 {
+        let mut bounds = group[0].bounds;
+        for col in &group[1..] {
+            for i in 0..3 {
+                bounds.min[i] = bounds.min[i].min(col.bounds.min[i]);
+                bounds.max[i] = bounds.max[i].max(col.bounds.max[i]);
+            }
+        }
+        bounds
+    }
+
+    fn nearby(&self, area: Aabb3) -> impl Iterator<Item = (usize, &StaticCollider)> {
+        self.fixed.chunks(FIXED_BLOCK).enumerate()
+            .filter(move |(i, _)| self.blocks.is_empty() || self.blocks[*i].overlaps(&area, TOUCH_MARGIN))
+            .flat_map(|(i, group)| (i * FIXED_BLOCK..).zip(group))
+    }
 }
 
 fn fixed_part(
@@ -274,6 +298,9 @@ fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut Surfa
         scene.slots.push(slot);
     }
     scene.fixed.shrink_to_fit();
+    if scene.fixed.len() > FIXED_BLOCK {
+        scene.blocks = scene.fixed.chunks(FIXED_BLOCK).map(Scene::block_bounds).collect();
+    }
     scene.dynamic.shrink_to_fit();
     scene
 }
@@ -308,6 +335,12 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
                             }
                         }
                         scene.fixed[i] = part;
+                        if !scene.blocks.is_empty() {
+                            let block = i / FIXED_BLOCK;
+                            let start = block * FIXED_BLOCK;
+                            let end = (start + FIXED_BLOCK).min(scene.fixed.len());
+                            scene.blocks[block] = Scene::block_bounds(&scene.fixed[start..end]);
+                        }
                     } else {
                         rebuild = true;
                     }
@@ -1629,6 +1662,14 @@ impl Aabb3 {
         }
     }
 
+    fn swept(mut self, delta: [f64; 3]) -> Self {
+        for (i, d) in delta.into_iter().enumerate() {
+            self.min[i] += d.min(0.);
+            self.max[i] += d.max(0.);
+        }
+        self
+    }
+
     #[inline]
     fn overlaps(&self, other: &Self, margin: f64) -> bool {
         self.min[0] <= other.max[0] + margin
@@ -1688,24 +1729,24 @@ impl StaticCollider {
 /// must not clone all the walls and sensors in the world.
 #[derive(Clone, Copy)]
 struct Colliders<'a> {
-    fixed: &'a [StaticCollider],
+    scene: &'a Scene,
     terrain: &'a [StaticCollider],
 }
 
 impl<'a> Colliders<'a> {
-    fn iter(self) -> impl Iterator<Item = &'a StaticCollider> {
-        self.fixed.iter().chain(self.terrain)
+    fn nearby(self, area: Aabb3) -> impl Iterator<Item = (usize, &'a StaticCollider)> {
+        self.scene.nearby(area).chain((self.scene.fixed.len()..).zip(self.terrain))
     }
 
     fn is_empty(self) -> bool {
-        self.fixed.is_empty() && self.terrain.is_empty()
+        self.scene.fixed.is_empty() && self.terrain.is_empty()
     }
 
     fn get(self, index: usize) -> &'a StaticCollider {
-        if index < self.fixed.len() {
-            &self.fixed[index]
+        if index < self.scene.fixed.len() {
+            &self.scene.fixed[index]
         } else {
-            &self.terrain[index - self.fixed.len()]
+            &self.terrain[index - self.scene.fixed.len()]
         }
     }
 }
@@ -2152,7 +2193,7 @@ fn run_simulation(
     }
 
     // Group unanchored candidates into rigid welded assemblies.
-    let colliders = Colliders { fixed: &scene.fixed, terrain: &terrain_cells };
+    let colliders = Colliders { scene: &scene, terrain: &terrain_cells };
     let surface_rows = state_rc.borrow().surfaces.rows.clone();
     let mut visited_members = HashSet::<String>::new();
     let mut assemblies = Vec::<SimulatedAssembly>::new();
@@ -2652,7 +2693,7 @@ fn run_simulation(
         ctx,
         state_rc,
         world_root_id,
-        &scene.fixed,
+        &scene,
         &touch_candidates,
         &substep_contacts,
         root_set,
@@ -2736,7 +2777,7 @@ fn swept_trigger_contacts(
                     test(&scene.fixed[index]);
                 }
             } else {
-                for col in &scene.fixed {
+                for (_, col) in scene.nearby(start.swept(delta)) {
                     test(col);
                 }
             }
@@ -3175,7 +3216,9 @@ fn step_assembly_substep(
     let xz_inset = 1.0e-4;
     let mut sweep = SweepContacts::default();
 
-    for (index, col) in colliders.iter().enumerate() {
+    let mut area = Aabb3::from_center_extents(asm.pos, ext).swept([0., next_y - old_y, 0.]);
+    area.min[1] -= asm.foot_clearance;
+    for (index, col) in colliders.nearby(area) {
         if !col.can_collide || (exclude_char.is_some() && col.character_ancestor.as_deref() == exclude_char) {
             continue;
         }
@@ -3254,7 +3297,11 @@ fn step_assembly_substep(
         let old_x = asm.pos[0];
         let mut next_x = old_x + dx;
         let mut hit_x_surface: Option<SurfaceProps> = None;
-        for col in colliders.iter() {
+        let mut area = Aabb3::from_center_extents(asm.pos, ext).swept([dx, 0., 0.]);
+        area.min[1] -= asm.foot_clearance;
+        // The step-up code may climb multiple ledges during this sweep.
+        if step_up_allowance > 0.0 { area.max[1] = f64::INFINITY; }
+        for (_, col) in colliders.nearby(area) {
             if !col.can_collide || (exclude_char.is_some() && col.character_ancestor.as_deref() == exclude_char) {
                 continue;
             }
@@ -3320,7 +3367,10 @@ fn step_assembly_substep(
         let old_z = asm.pos[2];
         let mut next_z = old_z + dz;
         let mut hit_z_surface: Option<SurfaceProps> = None;
-        for col in colliders.iter() {
+        let mut area = Aabb3::from_center_extents(asm.pos, ext).swept([0., 0., dz]);
+        area.min[1] -= asm.foot_clearance;
+        if step_up_allowance > 0.0 { area.max[1] = f64::INFINITY; }
+        for (_, col) in colliders.nearby(area) {
             if !col.can_collide || (exclude_char.is_some() && col.character_ancestor.as_deref() == exclude_char) {
                 continue;
             }
@@ -4683,7 +4733,7 @@ fn process_touch_events(
     ctx: &world::WorldRef,
     state_rc: &Rc<RefCell<LocalPhysicsState>>,
     world_root_id: &str,
-    fixed: &[StaticCollider],
+    scene: &Scene,
     candidates: &[TouchCandidate],
     substep_contacts: &BTreeSet<(String, String)>,
     root_set: &RootSet,
@@ -4717,7 +4767,7 @@ fn process_touch_events(
         if ca.assembly_idx.is_none() {
             continue;
         }
-        for part in fixed {
+        for (_, part) in scene.nearby(ca.bounds) {
             if new_overlaps.len() >= MAX_ACTIVE_TOUCHES {
                 break;
             }
@@ -5249,7 +5299,10 @@ fn check_standing_on_ground(
     colliders: Colliders<'_>,
 ) -> bool {
     let foot = pos[1] - ext[1] - foot_clearance;
-    colliders.iter().any(|col| {
+    let mut area = Aabb3::from_center_extents(pos, ext);
+    area.min[1] = foot - 0.25;
+    area.max[1] = foot + 0.25;
+    colliders.nearby(area).any(|(_, col)| {
         if !col.can_collide || (exclude_char.is_some() && col.character_ancestor.as_deref() == exclude_char) {
             return false;
         }
@@ -7677,6 +7730,49 @@ mod tests {
         }
         samples.sort_unstable();
         eprintln!("mixed scene: {samples:?} us/30 steps; median {} us/step", samples[2]/30);
+    }
+
+    #[test]
+    fn scenery_blocks_follow_a_late_floor_into_and_out_of_the_room() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            for i=1,96 do
+                local p = Instance.new("Part", workspace)
+                p.Size = Vector3.new(16,2,16)
+                p.Anchored = true
+                p.CFrame = CFrame.new(1000+i*20,10,0)
+                if i == 65 then platform = p end
+            end
+            box = Instance.new("Part",workspace)
+            box.Size = Vector3.new(2,2,2)
+            box.CFrame = CFrame.new(0,20,0)
+            box.AssemblyLinearVelocity = Vector3.new(0,-1,0)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+        let state = ensure_state(&lua);
+        let nearby = || {
+            let st = state.borrow();
+            let scene = st.scene.as_ref().unwrap();
+            let region = Aabb3::from_center_extents([0., 10., 0.], [1.;3]);
+            let count = scene.nearby(region).count();
+            assert!(count < scene.fixed.len());
+            count
+        };
+        let before = nearby();
+        lua.load("platform.CFrame = CFrame.new(0,10,0)").exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 45, 1./60.);
+        assert_eq!(nearby(), before + FIXED_BLOCK);
+        lua.load(r#"
+            assert(math.abs(box.Position.Y - 12)<0.01)
+            assert(box:GetTouchingParts()[1] == platform)
+            platform.CFrame = CFrame.new(3000,10,0)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 45, 1./60.);
+        assert_eq!(nearby(), before);
+        lua.load(r#"
+            assert(math.abs(box.Position.Y - 1)<0.01)
+            assert(box:GetTouchingParts()[1] == workspace.Baseplate)
+        "#).exec().unwrap();
     }
 
     #[test]
