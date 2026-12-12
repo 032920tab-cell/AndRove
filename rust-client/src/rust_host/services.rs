@@ -960,6 +960,7 @@ fn change_tag(lua: &Lua, ctx: &WorldRef, id: &str, tag: &str, add: bool) -> mlua
             .ok_or_else(|| mlua::Error::RuntimeError("mutation effect list is invalid".into()))?
             .push(mutation);
     }
+    world::live_collections::refresh(lua, ctx)?;
     if is_in_datamodel(ctx, id) {
         fire_tag(lua, ctx, id, tag, add)?;
     }

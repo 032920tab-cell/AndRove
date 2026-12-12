@@ -338,6 +338,9 @@ impl Parser {
 /// children of every node in the world into maps for each query.
 struct Eval<'a> {
     ctx: &'a WorldRef,
+    // A live query may see a partially streamed instance. Treat an unknown
+    // field as not yet matching, without failing an unrelated world edit.
+    live: bool,
     work: usize,
     matches: std::collections::HashMap<(String, String, usize, usize), bool>,
     nearby: std::collections::HashMap<(String, usize), Vec<[f64; 3]>>,
@@ -460,7 +463,7 @@ impl Eval<'_> {
                 let key = super::canonical_member(&class, key);
                 match get_property(self.ctx, id, &key) {
                     Ok(value) => Ok(expected.matches(&value)),
-                    Err(_) if property_is_known(&class, &key) => {
+                    Err(_) if !self.live && property_is_known(&class, &key) => {
                         Err("query property is unavailable in this snapshot".into())
                     }
                     Err(_) => Ok(false),
@@ -476,7 +479,7 @@ impl Eval<'_> {
                 };
                 match attr_val {
                     Some(v) if !v.is_null() => Ok(expected.matches(&v)),
-                    Some(_) | None if !attrs_known => {
+                    Some(_) | None if !attrs_known && !self.live => {
                         Err("query attribute state is unavailable in this snapshot".into())
                     }
                     _ => Ok(false),
@@ -622,13 +625,60 @@ fn failed(e: String) -> mlua::Error {
 }
 
 impl Selector {
+    // A local filter depends only on the candidate. Ancestry, children and
+    // spatial joins can invalidate other candidates, so refresh those in full.
+    pub(super) fn independent(&self) -> bool {
+        self.0.iter().all(|chain| {
+            chain.len() == 1
+                && chain[0]
+                    .filters
+                    .iter()
+                    .all(|f| !matches!(f, Filter::Has(_) | Filter::Not(_) | Filter::InRadius(..)))
+        })
+    }
+
+    pub(super) fn matches_one(&self, ctx: &WorldRef, root: &str, id: &str) -> mlua::Result<bool> {
+        let under = {
+            let w = ctx.borrow();
+            let mut cursor = std::borrow::Cow::Borrowed(id);
+            let mut found = false;
+            for _ in 0..4096 {
+                let Some(parent) = w.nodes.live_parent_str(&cursor) else {
+                    break;
+                };
+                if parent == root {
+                    found = true;
+                    break;
+                }
+                cursor = parent;
+            }
+            found
+        };
+        if !under {
+            return Ok(false);
+        }
+        let mut eval = Eval {
+            ctx,
+            live: true,
+            work: 0,
+            matches: Default::default(),
+            nearby: Default::default(),
+        };
+        eval.match_list(id, &self.0, root).map_err(failed)
+    }
+
     pub(super) fn parse(text: &str) -> mlua::Result<Self> {
         Parser::new(text)
             .and_then(Parser::parse)
             .map(Self)
             .map_err(failed)
     }
-    pub(super) fn select(&self, ctx: &WorldRef, root: &str) -> mlua::Result<Vec<String>> {
+    pub(super) fn select(
+        &self,
+        ctx: &WorldRef,
+        root: &str,
+        live: bool,
+    ) -> mlua::Result<Vec<String>> {
         let (work, root_live) = {
             let w = ctx.borrow();
             let root_live = w.nodes.is_live(root);
@@ -641,6 +691,7 @@ impl Selector {
         }
         let mut eval = Eval {
             ctx,
+            live,
             work,
             matches: std::collections::HashMap::new(),
             nearby: std::collections::HashMap::new(),
@@ -661,7 +712,7 @@ impl Selector {
 }
 
 pub(super) fn query(lua: &Lua, ctx: &WorldRef, root: &str, selector: &str) -> mlua::Result<Table> {
-    let selected = Selector::parse(selector)?.select(ctx, root)?;
+    let selected = Selector::parse(selector)?.select(ctx, root, false)?;
     let table = lua.create_table_with_capacity(selected.len(), 0)?;
     for (i, id) in selected.iter().enumerate() {
         table.raw_set(i + 1, instance(lua, ctx, id)?)?

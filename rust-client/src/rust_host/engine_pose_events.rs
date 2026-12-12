@@ -54,6 +54,7 @@ pub(super) fn apply(
         })
         .collect::<mlua::Result<Vec<_>>>()?;
     world::refresh_derived_properties(lua)?;
+    world::live_collections::refresh(lua, ctx)?;
 
     if actors::has_live_vms(lua) {
         actors::for_each_actor(lua, |_, actor_lua, actor_world, _| {
@@ -66,6 +67,7 @@ pub(super) fn apply(
                     world::set_engine_property(actor_world, row.id, key, value.clone(), revision)?;
                 }
             }
+            world::live_collections::refresh(actor_lua, actor_world)?;
             world::refresh_derived_properties(actor_lua)
         })?;
     }

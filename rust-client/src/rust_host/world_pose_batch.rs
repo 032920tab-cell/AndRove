@@ -346,6 +346,7 @@ pub(crate) fn pose_events(
     ctx: &WorldRef,
     changes: Vec<(String, String)>,
 ) -> mlua::Result<()> {
+    live_collections::refresh(lua, ctx)?;
     for (id, key) in changes {
         emit_property_changed_direct(lua, ctx, &id, &key)?;
     }

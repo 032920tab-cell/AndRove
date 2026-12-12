@@ -683,6 +683,21 @@ pub fn connect_owned(
     owner: impl Into<String>,
     once: bool,
 ) -> Result<u64> {
+    connect_managed(lua, ctx, id, key, callback, owner.into(), once, None)
+}
+
+/// Collections bind after the original script callback was assigned.
+/// Keep its creator and cancel queued deliveries when that membership ends.
+pub(crate) fn connect_managed(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    key: &str,
+    callback: Function,
+    owner: String,
+    once: bool,
+    binding: Option<(Thread, Rc<Cell<bool>>)>,
+) -> Result<u64> {
     world::watch_property_signal(lua, ctx, id, key)?;
     let hub = app_hub(lua)?;
     let mut hub = hub.borrow_mut();
@@ -697,8 +712,10 @@ pub fn connect_owned(
     }
     hub.next_id = hub.next_id.wrapping_add(1).max(1);
     let conn_id = hub.next_id;
-    let owner_str: String = owner.into();
-    let creator = hub.creator(lua);
+    let (creator, gate) = match binding {
+        Some((thread, gate)) => (thread, Some(gate)),
+        None => (hub.creator(lua), None),
+    };
     hub.push_record(&signal_key, ConnectionRecord {
         id: conn_id,
         callback: Some(callback),
@@ -707,9 +724,9 @@ pub fn connect_owned(
         connected: true,
         enabled: true,
         once,
-        owner: Some(owner_str.into_boxed_str()),
+        owner: Some(owner.into_boxed_str()),
         native: false,
-        gate: None,
+        gate,
     });
     Ok(conn_id)
 }

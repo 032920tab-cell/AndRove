@@ -755,6 +755,10 @@ mod api {
         NAMES.binary_search_by(|&packed| text(packed).cmp(name)).is_ok()
     }
 
+    pub(super) fn property_known(name: &str) -> bool {
+        name_known(name) && MEMBERS.iter().any(|m| m[1] <= 1 && text(m[0]) == name)
+    }
+
     pub(super) const KINDS: [&str; 5] = ["Property", "ReadOnly", "Function", "Event", "Callback"];
 }
 
@@ -780,6 +784,10 @@ pub(crate) fn api_declares(class: &str, key: &str) -> bool {
 /// "ReadOnly".
 pub(crate) fn api_member_kind(class: &str, key: &str) -> Option<&'static str> {
     api::member(class, key).map(|member| api::KINDS[member[1] as usize])
+}
+
+pub(super) fn api_property_known(name: &str) -> bool {
+    api::property_known(name)
 }
 
 /// The API dump's declared ValueType (category, name) of `class.key`.

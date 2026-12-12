@@ -29,6 +29,11 @@ use std::{
 mod world_pose_batch;
 #[path = "world_queries.rs"]
 mod world_queries;
+#[path = "live_collections.rs"]
+pub(crate) mod live_collections;
+#[cfg(test)]
+#[path = "live_collection_tests.rs"]
+mod live_collection_tests;
 pub(crate) use world_pose_batch::{
     apply_pose_batch, apply_pose_command, pose_events, PoseWrite, EXPLICIT_PIVOT,
 };
@@ -2517,6 +2522,7 @@ pub fn apply_delta_with_lua(
         .apply_delta(delta, shared)
         .map_err(mlua::Error::RuntimeError)?;
     player_events.commit();
+    live_collections::refresh(lua, ctx)?;
     super::geometry::mass_events::synchronize(lua, ctx, &property_events)?;
     super::curves::cleanup_received(ctx);
     super::camera::refresh_after_delta(lua, ctx, delta, camera_before)?;
@@ -2979,6 +2985,7 @@ pub(super) fn fire_attribute_changed(
     id: &str,
     name: &str,
 ) -> mlua::Result<()> {
+    live_collections::refresh(lua, ctx)?;
     let mut args = MultiValue::new();
     args.push_back(Value::String(lua.create_string(name)?));
     super::signals::fire(lua, ctx, id, "AttributeChanged", args)?;
@@ -5473,6 +5480,7 @@ fn hierarchy_changed(
     old: Option<String>,
     new: Option<String>,
 ) -> mlua::Result<()> {
+    live_collections::refresh(lua, ctx)?;
     super::player_lifecycle::local_parent(lua, ctx, id, old.clone(), new.clone())?;
     super::collection_events::parent_changed(lua, ctx, id, old.clone(), new.clone())?;
     super::styling::parent_changed(lua, ctx, id, old.as_deref(), new.as_deref())?;
@@ -5762,6 +5770,7 @@ fn set_property_value_watched(
     if character_property {
         super::player_lifecycle::local_character(lua, ctx, id, old_value.as_ref(), &value)?;
     } else if changed && key != "Parent" {
+        live_collections::refresh(lua, ctx)?;
         derived_changed(lua, true)?;
         emit_property_changed(lua, ctx, id, key)?;
         derived_changed(lua, false)?;
@@ -7510,6 +7519,7 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
     emit(ctx, "mutations", mutation);
     resolve_instance_handle_waiters(lua, ctx)?;
     super::movement::joint_pose_changed(lua, ctx, root_id, "Parent")?;
+    live_collections::refresh(lua, ctx)?;
     super::audio_wiring::publish(lua, ctx, wiring)?;
     Ok(())
 }
@@ -7838,6 +7848,72 @@ impl InstanceHandle {
             .upgrade()
             .ok_or_else(|| mlua::Error::RuntimeError("world has been released".into()))
     }
+
+    fn set_name(&self, lua: &Lua, name: Value) -> mlua::Result<()> {
+        let ctx = self.ctx()?;
+        // Same conversion as any string property: numbers become their text.
+        let name = match assign_declared_type(lua, &ctx, "", "Name", "Primitive", "string", name)? {
+            // Roblox (checked): 200000 bytes or more fail, more than 100
+            // are cut to 100.
+            Value::String(name) if name.as_bytes().len() >= 200_000 => {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "Unable to assign property Name. Provided string length ({}) is greater than or equal to max length (200000)",
+                    name.as_bytes().len()
+                )))
+            }
+            // Roblox (checked on a server) keeps the bytes up to the first NUL, and
+            // takes bytes that are no UTF-8 (`string.char(200, 255)`) and reads
+            // them back unchanged (checked: Name == the assigned bytes). Rove's
+            // names are text: such bytes are kept as `name_text_from_bytes` marks.
+            Value::String(name) => {
+                let bytes = name.as_bytes();
+                let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
+                name_text_from_bytes(&bytes[..end.min(100)])
+            }
+            other => {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "Unable to assign property Name. string expected, got {}",
+                    luau_typeof(lua, &other)
+                )))
+            }
+        };
+        set_property(lua, &ctx, &self.id, "Name", json!(name))
+    }
+
+    fn set_parent(&self, lua: &Lua, parent: Value) -> mlua::Result<()> {
+        let ctx = self.ctx()?;
+        let parent_id = instance_id(&parent);
+        if !parent.is_nil() && luau_typeof(lua, &parent) != "Instance" {
+            return Err(mlua::Error::RuntimeError(format!(
+                "invalid argument #3 (Instance expected, got {})",
+                luau_typeof(lua, &parent)
+            )));
+        }
+        if !parent.is_nil() && !instance_belongs_to(&parent, &ctx) {
+            return Err(mlua::Error::RuntimeError(
+                "Parent belongs to a different world snapshot".into(),
+            ));
+        }
+        if let Some(ref id) = parent_id {
+            if !ctx.borrow().nodes.contains_key(id) {
+                return Err(mlua::Error::RuntimeError(
+                    "Parent belongs to a different world snapshot".into(),
+                ));
+            }
+        }
+        if let Some(message) =
+            locked_instance_error(&ctx, &self.id, LockedAction::Parent(parent_id.as_deref()))
+        {
+            return Err(mlua::Error::RuntimeError(message));
+        }
+        set_property(
+            lua,
+            &ctx,
+            &self.id,
+            "Parent",
+            parent_id.map(|id| json!({"$ref":id})).unwrap_or(Json::Null),
+        )
+    }
 }
 impl UserData for InstanceHandle {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
@@ -7853,36 +7929,6 @@ impl UserData for InstanceHandle {
                 None => lua.create_string(""),
             }
         });
-        fields.add_field_method_set("Name", |lua, this, name: Value| {
-            let ctx = this.ctx()?;
-            // Same conversion as any string property: numbers become their text.
-            let name = match assign_declared_type(lua, &ctx, "", "Name", "Primitive", "string", name)? {
-                // Roblox (checked): 200000 bytes or more fail, more than 100
-                // are cut to 100.
-                Value::String(name) if name.as_bytes().len() >= 200_000 => {
-                    return Err(mlua::Error::RuntimeError(format!(
-                        "Unable to assign property Name. Provided string length ({}) is greater than or equal to max length (200000)",
-                        name.as_bytes().len()
-                    )))
-                }
-                // Roblox (checked on a server) keeps the bytes up to the first NUL, and
-                // takes bytes that are no UTF-8 (`string.char(200, 255)`) and reads
-                // them back unchanged (checked: Name == the assigned bytes). Rove's
-                // names are text: such bytes are kept as `name_text_from_bytes` marks.
-                Value::String(name) => {
-                    let bytes = name.as_bytes();
-                    let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
-                    name_text_from_bytes(&bytes[..end.min(100)])
-                }
-                other => {
-                    return Err(mlua::Error::RuntimeError(format!(
-                        "Unable to assign property Name. string expected, got {}",
-                        luau_typeof(lua, &other)
-                    )))
-                }
-            };
-            set_property(lua, &ctx, &this.id, "Name", json!(name))
-        });
         fields.add_field_method_get("ClassName", |lua, this| {
             let ctx = this.ctx()?;
             let world = ctx.borrow();
@@ -7895,53 +7941,6 @@ impl UserData for InstanceHandle {
                 Some(parent_id) => instance_with_world(lua, &ctx, &world, parent_id.as_ref()),
                 None => Ok(Value::Nil),
             }
-        });
-        fields.add_field_method_set("Parent", |lua, this, parent: Value| {
-            let ctx = this.ctx()?;
-            let parent_id = instance_id(&parent);
-            if !parent.is_nil() && luau_typeof(lua, &parent) != "Instance" {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "invalid argument #3 (Instance expected, got {})",
-                    luau_typeof(lua, &parent)
-                )));
-            }
-            // `p.Parent = p`: the value is this very handle, which the setter
-            // holds borrowed, so its id cannot be read. Roblox's message (a
-            // service's locked Parent is reported first).
-            if parent_id.is_none() && matches!(&parent, Value::UserData(ud) if ud.borrow::<Self>().is_err()) {
-                if let Some(message) =
-                    locked_instance_error(&ctx, &this.id, LockedAction::Parent(Some(&this.id)))
-                {
-                    return Err(mlua::Error::RuntimeError(message));
-                }
-                let world = ctx.borrow();
-                let own = instance_full_name(&world, &this.id).unwrap_or_default();
-                return Err(mlua::Error::RuntimeError(format!("Attempt to set {own} as its own parent")));
-            }
-            if !parent.is_nil() && !instance_belongs_to(&parent, &ctx) {
-                return Err(mlua::Error::RuntimeError(
-                    "Parent belongs to a different world snapshot".into(),
-                ));
-            }
-            if let Some(ref id) = parent_id {
-                if !ctx.borrow().nodes.contains_key(id) {
-                    return Err(mlua::Error::RuntimeError(
-                        "Parent belongs to a different world snapshot".into(),
-                    ));
-                }
-            }
-            if let Some(message) =
-                locked_instance_error(&ctx, &this.id, LockedAction::Parent(parent_id.as_deref()))
-            {
-                return Err(mlua::Error::RuntimeError(message));
-            }
-            set_property(
-                lua,
-                &ctx,
-                &this.id,
-                "Parent",
-                parent_id.map(|id| json!({"$ref":id})).unwrap_or(Json::Null),
-            )
         });
     }
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
@@ -8407,11 +8406,18 @@ impl UserData for InstanceHandle {
             }
             Ok(value)
         });
-        methods.add_meta_method_mut(
+        // Writes mutate the world, not the handle. Keep the borrow shared:
+        // Collection callbacks can inspect or update this very instance.
+        methods.add_meta_method(
             MetaMethod::NewIndex,
             |lua, this, (raw_key, value): (mlua::LuaString, Value)| {
                 let raw_key = raw_key.to_str()?;
                 let raw_key: &str = &raw_key;
+                match raw_key {
+                    "Parent" => return this.set_parent(lua, value),
+                    "Name" => return this.set_name(lua, value),
+                    _ => {}
+                }
                 let ctx = this.ctx()?;
                 let (class, need_scriptable, setters, keyed_setters, key) = {
                     let world = ctx.borrow();
@@ -9594,6 +9600,7 @@ use super::web_lookup;
 pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     lua.set_app_data(Rc::downgrade(ctx));
     register_effect_methods(ctx);
+    live_collections::install(ctx);
     web_lookup::install(ctx);
     super::player_lifecycle::install(lua, ctx);
     if lua.app_data_ref::<InstanceHandleWaiters>().is_none() {

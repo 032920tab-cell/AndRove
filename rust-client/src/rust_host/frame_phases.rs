@@ -265,6 +265,7 @@ pub(crate) fn step(
     let physics_time = physics_started.elapsed().as_secs_f64();
     let stage = Instant::now();
     movement::flush_joint_poses(lua, ctx)?;
+    world::live_collections::refresh(lua, ctx)?;
     observe(lua, "joints", stage);
     let stage = Instant::now();
     world::refresh_derived_properties(lua)?;

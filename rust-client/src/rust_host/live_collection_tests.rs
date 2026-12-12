@@ -1,0 +1,355 @@
+use super::{World, WorldRef};
+use crate::rust_host::signals;
+use crate::rust_host::{install_bindings, scheduler};
+use mlua::{Lua, MultiValue, Result, Value};
+use serde_json::json;
+use std::time::{Duration, Instant};
+use std::{cell::RefCell, rc::Rc};
+
+fn setup() -> Result<(Lua, WorldRef, scheduler::SchedulerRef)> {
+    let lua = Lua::new();
+    let world = Rc::new(RefCell::new(
+        World::from_snapshot(
+            &json!({
+                "version":1,"sequence":1,"services":{"Workspace":"ws","RunService":"run"},
+                "nodes":[
+                    {"id":"game","class_name":"DataModel","name":"game"},
+                    {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+                    {"id":"run","class_name":"RunService","name":"RunService","parent":"game","server_owned":false}
+                ]
+            }),
+            None,
+        )
+        .unwrap(),
+    ));
+    let queue = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+    scheduler::install(&lua, &queue)?;
+    install_bindings(&lua, &world)?;
+    lua.load(
+        "cs = game:GetService('CollectionService'); folder = Instance.new('Folder',workspace)",
+    )
+    .exec()?;
+    Ok((lua, world, queue))
+}
+
+fn drain(lua: &Lua, queue: &scheduler::SchedulerRef) {
+    let report = scheduler::step(lua, queue, Instant::now(), Duration::from_secs(1));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+}
+
+#[test]
+fn membership_and_reverse_lookup_are_live_and_scoped() -> Result<()> {
+    let (lua, _world, _queue) = setup()?;
+    lua.load(
+        r#"
+        local a, b = Instance.new("Part",folder), Instance.new("Part",workspace)
+        a:AddTag("Quest")
+        b:AddTag("Quest")
+        local all = cs:CreateCollection("BasePart.Quest")
+        local localOnly = cs:CreateCollection("Part.Quest[$Score>=3]", folder)
+        assert(typeof(all) == "Collection")
+        assert(all.Query == "BasePart.Quest" and all.Root == workspace and localOnly.Root == folder)
+        assert(all.Enabled and all:GetCount() == 2 and localOnly:GetCount() == 0)
+        assert(cs:GetCollections(a)[1] == all and #cs:GetCollections(b) == 1)
+        a:SetAttribute("Score", 4)
+        assert(localOnly:GetCount() == 1 and table.find(cs:GetCollections(a),localOnly))
+        local seen = {}
+        function localOnly.OnAdded(p) table.insert(seen,"+" .. p.Name) end
+        function localOnly.OnRemoved(p) table.insert(seen,"-" .. p.Name) end
+        assert(#seen == 1 and seen[1] == "+Part")
+        a:RemoveTag("Quest")
+        assert(localOnly:GetCount() == 0 and all:GetCount() == 1 and #cs:GetCollections(a) == 0)
+        b:SetAttribute("Score", 6)
+        b.Name = "Second"
+        b.Parent = folder
+        b:SetAttribute("Score", 6)
+        assert(#seen == 3 and seen[2] == "-Part" and seen[3] == "+Second",
+            table.concat(seen,",") .. ":" .. tostring(localOnly:GetCount()) .. ":" .. #folder:QueryDescendants(localOnly.Query))
+        localOnly.Enabled = false
+        localOnly.Enabled = false
+        assert(localOnly:GetCount()==0 and #seen == 4 and #cs:GetCollections(b) == 1)
+        localOnly.Enabled = true
+        assert(localOnly:GetCount()==1 and #seen == 5)
+        localOnly:Destroy()
+        localOnly:Destroy()
+        assert(#seen == 6 and #cs:GetCollections(b) == 1)
+        assert(not pcall(function() localOnly:ForEach(function() end) end))
+        folder:Destroy()
+        assert(all:GetCount() == 0 and #cs:GetCollections(b) == 0)
+    "#,
+    )
+    .exec()
+}
+
+#[test]
+fn callbacks_can_read_and_update_the_joining_instance() -> Result<()> {
+    let (lua, _world, queue) = setup()?;
+    lua.load(
+        r#"
+        local entered, exited = 0, 0
+        local c = cs:CreateCollection("Part#Ready[Anchored=true]", folder)
+        function c.OnAdded(p)
+            assert(p.Name == "Ready" and p.Anchored and p.Parent == folder)
+            entered += 1
+            p.Transparency = 0.5
+            p.Name = "Done"
+        end
+        function c.OnRemoved(p)
+            assert(p.Name == "Done" and p.Transparency == 0.5)
+            exited += 1
+        end
+        local part = Instance.new("Part")
+        part.Name, part.Anchored = "Ready",true
+        part.Parent = folder
+        assert(entered == 1 and exited == 1 and c:GetCount() == 0)
+        part.Name = "Ready"
+        assert(entered == 2 and exited == 2 and c:GetCount() == 0)
+        part.Anchored = false
+        part.Name = "Ready"
+        part.Anchored = true
+        assert(entered == 3 and exited == 3 and c:GetCount() == 0)
+    "#,
+    )
+    .exec()?;
+    drain(&lua, &queue);
+    Ok(())
+}
+
+#[test]
+fn radius_motion_callbacks_and_disabled_frame_delivery() -> Result<()> {
+    let (lua, world, queue) = setup()?;
+    lua.load(
+        r#"
+        local anchor = Instance.new("Part",folder)
+        anchor.Name = "Beacon"
+        anchor.CFrame = CFrame.new(0, 0, 0)
+        part = Instance.new("Part",folder)
+        part.Name = "Mover"
+        part.CFrame = CFrame.new(0, 0, 25)
+        nearby = cs:CreateCollection("Part#Mover:in-radius(8,#Beacon)",folder)
+        local hits = {}
+        function nearby.OnAdded(obj) table.insert(hits, "in") end
+        function nearby.OnRemoved(obj) table.insert(hits, "out") end
+        part.Position = Vector3.new(0,0,5)
+        assert(#hits==1 and hits[1]=="in", "Position")
+        anchor.CFrame = CFrame.new(0,0,-10)
+        assert(#hits==2 and hits[2]=="out", "CFrame")
+        anchor.CFrame = CFrame.new()
+        ticks = 0
+        function nearby.OnHeartbeat() ticks += 1 end
+    "#,
+    )
+    .exec()?;
+    signals::fire(
+        &lua,
+        &world,
+        "run",
+        "Heartbeat",
+        MultiValue::from_vec(vec![Value::Number(0.25)]),
+    )?;
+    lua.load("nearby.Enabled=false; nearby.Enabled=true")
+        .exec()?;
+    drain(&lua, &queue);
+    lua.load("assert(ticks==0, 'pending heartbeat survived')")
+        .exec()
+}
+
+#[test]
+fn received_updates_subtree_moves_and_legacy_collection_lookup() -> Result<()> {
+    let (lua, world, queue) = setup()?;
+    lua.load(
+        r#"
+        local item=Instance.new("Configuration",folder)
+        local unparented=Instance.new("Configuration")
+        assert(#cs:GetCollection("Configuration")==1 and cs:GetCollection("Configuration")[1]==item)
+        item:Destroy()
+        assert(#cs:GetCollection("Configuration")==0)
+        local model = Instance.new("Model")
+        local p = Instance.new("Part",model)
+        local byClass=cs:CreateCollection("BasePart", folder)
+        assert(byClass:GetCount()==0)
+        model.Parent=folder
+        assert(byClass:GetCount()==1)
+        model.Parent=nil
+        assert(byClass:GetCount()==0)
+        remote=cs:CreateCollection("Part#Reward")
+        trace=""
+        function remote.OnAdded(p) trace..="+" end
+        function remote.OnRemoved(p) trace..="-" end
+    "#,
+    )
+    .exec()?;
+    let apply = |seq: u64, act: serde_json::Value| {
+        super::apply_delta_with_lua(
+            &lua,
+            &world,
+            &json!({"version":1,"delta":true,"sequence":seq,"actions":act}),
+            None,
+        )
+    };
+    apply(
+        2,
+        json!([{"sequence":2,"kind":"create","node":{"id":"coin","class_name":"Part","name":"Reward","parent":"ws"}}]),
+    )?;
+    assert!(apply(
+        4,
+        json!([
+            {"sequence":3,"kind":"set","id":"coin","property":"Name","value":"Hidden"},
+            {"sequence":4,"kind":"create","node":{"name":"Invalid"}}
+        ])
+    )
+    .is_err());
+    lua.load("assert(trace=='+' and remote:GetCount()==1)")
+        .exec()?;
+    apply(3, json!([{"sequence":3,"kind":"destroy","id":"coin"}]))?;
+    drain(&lua, &queue);
+    lua.load("assert(trace=='+-' and remote:GetCount()==0)")
+        .exec()
+}
+
+#[test]
+fn simple_selectors_track_many_leaf_edits_without_rescanning() -> Result<()> {
+    let (lua, world, _queue) = setup()?;
+    lua.load(
+        r#"
+        local scope=Instance.new("Model",folder)
+        local q=cs:CreateCollection("BasePart.Beacon[$Index>0]",folder)
+        for i=1,256 do
+            local p=Instance.new("Part",scope)
+            p.Name="Item"..i
+            p:AddTag("Beacon")
+            p:SetAttribute("Index", i)
+            assert(q:GetCount()==i)
+        end
+        scope.Parent=workspace
+        assert(q:GetCount()==0)
+        scope.Parent=folder
+        assert(q:GetCount()==256)
+        scope:Destroy()
+        assert(q:GetCount()==0)
+    "#,
+    )
+    .exec()?;
+    assert_eq!(super::live_collections::scan_counts(&lua, &world), vec![1]);
+    Ok(())
+}
+
+#[test]
+fn snapshots_lifetime_and_validation() -> Result<()> {
+    let (lua, _world, _queue) = setup()?;
+    lua.load(
+        r#"
+        a = Instance.new("Part",folder)
+        do
+            local c = cs:CreateCollection("Part",folder)
+            seen = 0
+            function c.OnAdded(item) seen += 1 end
+        end
+    "#,
+    )
+    .exec()?;
+    lua.gc_collect()?;
+    lua.load(
+        r#"
+        local c = cs:GetCollections(a)[1]
+        assert(c and c:GetCount() == 1 and seen == 1)
+        assert(not pcall(function() c.OnAdded=function() end end))
+        assert(not pcall(function() c.Enabled = "no" end))
+        assert(not pcall(function() c.Root = workspace end))
+        assert(not pcall(function() c.Query = "Model" end))
+        assert(not pcall(function() c.OnTuched = function() end end))
+        assert(not pcall(function() c.OnPropertyChanged.NotARealProperty = function() end end))
+        assert(not pcall(function() c.OnRemoved = true end))
+        assert(not pcall(function() c:ForEach(function() coroutine.yield() end) end))
+        assert(not pcall(function() cs:CreateCollection("Part >") end))
+        local b = Instance.new("Part",folder)
+        local n = 0
+        c:ForEach(function(p)
+            assert(p == a or p == b)
+            n += 1
+            p:Destroy()
+            Instance.new("Part",folder)
+        end)
+        assert(n == 2 and seen == 4 and c:GetCount() == 2)
+        local removed = 0
+        function c.OnRemoved() removed += 1 end
+        folder:Destroy()
+        assert(removed == 2 and c:GetCount() == 0)
+    "#,
+    )
+    .exec()
+}
+
+#[test]
+fn member_signals_and_frame_callbacks_skip_departed_members() -> Result<()> {
+    let (lua, world, queue) = setup()?;
+    lua.load(
+        r#"
+        a = Instance.new("Part", folder)
+        b = Instance.new("Folder", folder)
+        c = cs:CreateCollection("Part, Folder",folder)
+        events = {}
+        function c.OnPropertyChanged.Transparency(p)
+            table.insert(events, p == a and "prop" or "wrong")
+        end
+        function c.OnAttributeChanged.State(p)
+            table.insert(events, p == a and "attr" or "wrong")
+        end
+        function c.OnChildAdded(p, child)
+            table.insert(events, p == a and child.Name or "wrong")
+        end
+        ticks = {}
+        function c.OnHeartbeat(p,dt) ticks[p] = (ticks[p] or 0)+dt end
+        a.Transparency = 0.25
+        a:SetAttribute("State",5)
+        Instance.new("StringValue", a).Name = "Payload"
+    "#,
+    )
+    .exec()?;
+    signals::fire(
+        &lua,
+        &world,
+        "run",
+        "Heartbeat",
+        MultiValue::from_vec(vec![Value::Number(0.25)]),
+    )?;
+    drain(&lua, &queue);
+    lua.load(r#"
+        assert(#events == 3 and table.find(events,"attr") and table.find(events,"prop") and table.find(events,"Payload"))
+        assert(ticks[a] == 0.25 and ticks[b] == 0.25, tostring(ticks[a])..":"..tostring(ticks[b]))
+        a.Transparency = 0.5
+        a:SetAttribute("State",6)
+        a.Parent = workspace
+        assert(c:GetCount() == 1)
+        a.Parent = folder
+        a:SetAttribute("State",7)
+        b:Destroy()
+    "#).exec()?;
+    signals::fire(
+        &lua,
+        &world,
+        "run",
+        "Heartbeat",
+        MultiValue::from_vec(vec![Value::Number(0.5)]),
+    )?;
+    drain(&lua, &queue);
+    lua.load(
+        r#"
+        assert(#events == 4 and events[4] == "attr", table.concat(events,","))
+        assert(ticks[a] == 0.75 and ticks[b] == 0.25)
+        c.Enabled = false
+        a.Transparency = 1
+        c:Destroy()
+    "#,
+    )
+    .exec()?;
+    signals::fire(
+        &lua,
+        &world,
+        "run",
+        "Heartbeat",
+        MultiValue::from_vec(vec![Value::Number(1.)]),
+    )?;
+    drain(&lua, &queue);
+    lua.load("assert(#events == 4 and ticks[a] == 0.75)").exec()
+}
