@@ -1788,6 +1788,7 @@ fn run_simulation(
     let mut colliders = Vec::<StaticCollider>::new();
     let mut touch_candidates = Vec::<TouchCandidate>::new();
     let mut unanchored_candidates = Vec::<String>::new();
+    let mut passive_parts = Vec::<&str>::new();
     let mut sparse_terrain_ids = Vec::<String>::new();
     let has_contacts = state_rc.borrow().active_touches.contains_key(world_root_id);
 
@@ -1836,27 +1837,17 @@ fn run_simulation(
             if excluded_root == Some(&**id) {
                 continue;
             }
-            if let Some(filter) = filter_parts {
-                if !filter.contains(&**id) {
-                    continue;
-                }
-            }
-            let wants_step = full_gravity
-                || state_rc.borrow().active_roots.contains(&**id)
-                || movers_by_part.contains_key(&**id)
-                || mech_woken_parts.contains(&**id)
-                || humanoid_by_root.contains_key(&**id)
-                || part_has_active_local_velocity(ctx, id);
+            let wants_step = filter_parts.is_none_or(|filter| filter.contains(&**id))
+                && (full_gravity
+                    || state_rc.borrow().active_roots.contains(&**id)
+                    || movers_by_part.contains_key(&**id)
+                    || mech_woken_parts.contains(&**id)
+                    || humanoid_by_root.contains_key(&**id)
+                    || part_has_active_local_velocity(ctx, id));
             if wants_step {
                 unanchored_candidates.push(id.to_string());
-            } else if has_contacts {
-                if let TouchRead(Some(bounds)) = cached_touch_read(state_rc, ctx, id) {
-                    touch_candidates.push(TouchCandidate {
-                        id,
-                        assembly_idx: None,
-                        bounds,
-                    });
-                }
+            } else {
+                passive_parts.push(id);
             }
         }
     }
@@ -2179,6 +2170,19 @@ fn run_simulation(
         }
     }
 
+    // A filter limits integration, not which sensors a moving part can
+    // touch. Wait for assembly grouping: an unselected welded member may
+    // move with its root, and must not also appear at its old pose.
+    if !assemblies.is_empty() {
+        for id in passive_parts {
+            if !visited_members.contains(id) {
+                if let TouchRead(Some(bounds)) = cached_touch_read(state_rc, ctx, id) {
+                    touch_candidates.push(TouchCandidate { id, assembly_idx: None, bounds });
+                }
+            }
+        }
+    }
+
     // Build mechanical constraint specs bound to simulated assemblies / static endpoints.
     let mut member_lookup: HashMap<String, (usize, [f64; 3], [f64; 9])> = HashMap::new();
     for (asm_idx, asm) in assemblies.iter().enumerate() {
@@ -2421,6 +2425,37 @@ fn run_simulation(
     )?;
 
     Ok(())
+}
+
+// A later collider can shorten a sweep, invalidating all tentative hits
+// beyond it. Preserve ties for adjoining faces, including on a bounce that
+// ends out of contact. The common single-face case needs no allocation.
+#[derive(Default)]
+struct SweepContacts<'a> {
+    first: Option<&'a str>,
+    ties: Vec<&'a str>,
+}
+
+impl<'a> SweepContacts<'a> {
+    fn consider(&mut self, col: &StaticCollider<'a>, closer: bool) {
+        if closer {
+            self.first = None;
+            self.ties.clear();
+        }
+        if let Some(id) = col.id.filter(|_| col.can_touch) {
+            if self.first.is_none() {
+                self.first = Some(id);
+            } else if self.ties.len() < MAX_ACTIVE_TOUCHES - 1 {
+                self.ties.push(id);
+            }
+        }
+    }
+
+    fn finish(&mut self, contacts: &mut BTreeSet<(String, String)>, root: &str) {
+        for id in self.first.take().into_iter().chain(self.ties.drain(..)) {
+            insert_ordered_pair(contacts, root, id);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2814,6 +2849,7 @@ fn step_assembly_substep(
     let mut hit_floor_surface: Option<SurfaceProps> = None;
     let mut hit_ceil_surface: Option<SurfaceProps> = None;
     let xz_inset = 1.0e-4;
+    let mut sweep = SweepContacts::default();
 
     for (index, col) in colliders.iter().enumerate() {
         if exclude_char.is_some() && col.character_ancestor == exclude_char {
@@ -2837,30 +2873,27 @@ fn step_assembly_substep(
         if pre_vy <= 0.0 && old_foot >= b.max[1] - 0.35 && next_foot <= b.max[1] + 1.0e-4 {
             let candidate_y = b.max[1] + down_ext;
             if candidate_y >= next_y - 1.0e-6 {
+                if asm.can_touch {
+                    sweep.consider(col, candidate_y > next_y + 1.0e-6);
+                }
                 next_y = next_y.max(candidate_y);
                 hit_floor_surface = Some(col.surface(surface_rows));
                 asm.floor_index = Some(index);
-                if asm.can_touch && col.can_touch {
-                    if let Some(cid) = col.id {
-                        insert_ordered_pair(substep_contacts, &asm.root_id, cid);
-                    }
-                }
             }
         } else if pre_vy > 0.0 {
             let old_top = old_y + up_ext;
             let next_top = next_y + up_ext;
             if old_top <= b.min[1] + 0.25 && next_top >= b.min[1] - 1.0e-4 {
+                if asm.can_touch {
+                    sweep.consider(col, b.min[1] - up_ext < next_y - 1.0e-6);
+                }
                 next_y = next_y.min(b.min[1] - up_ext);
                 hit_ceil_surface = Some(col.surface(surface_rows));
-                if asm.can_touch && col.can_touch {
-                    if let Some(cid) = col.id {
-                        insert_ordered_pair(substep_contacts, &asm.root_id, cid);
-                    }
-                }
             }
         }
     }
     asm.pos[1] = next_y;
+    sweep.finish(substep_contacts, &asm.root_id);
 
     let mut landed_this_step = false;
     if let Some(floor_surf) = hit_floor_surface {
@@ -2921,25 +2954,22 @@ fn step_assembly_substep(
                     continue;
                 }
             }
-            if dx > 0.0 && old_x + ext[0] <= b.min[0] + 0.15 && next_x + ext[0] > b.min[0] {
+            if dx > 0.0 && old_x + ext[0] <= b.min[0] + 0.15 && next_x + ext[0] >= b.min[0] {
+                if asm.can_touch {
+                    sweep.consider(col, b.min[0] - ext[0] < next_x - 1.0e-6);
+                }
                 next_x = next_x.min(b.min[0] - ext[0]);
                 hit_x_surface = Some(col.surface(surface_rows));
-                if asm.can_touch && col.can_touch {
-                    if let Some(cid) = col.id {
-                        insert_ordered_pair(substep_contacts, &asm.root_id, cid);
-                    }
+            } else if dx < 0.0 && old_x - ext[0] >= b.max[0] - 0.15 && next_x - ext[0] <= b.max[0] {
+                if asm.can_touch {
+                    sweep.consider(col, b.max[0] + ext[0] > next_x + 1.0e-6);
                 }
-            } else if dx < 0.0 && old_x - ext[0] >= b.max[0] - 0.15 && next_x - ext[0] < b.max[0] {
                 next_x = next_x.max(b.max[0] + ext[0]);
                 hit_x_surface = Some(col.surface(surface_rows));
-                if asm.can_touch && col.can_touch {
-                    if let Some(cid) = col.id {
-                        insert_ordered_pair(substep_contacts, &asm.root_id, cid);
-                    }
-                }
             }
         }
         asm.pos[0] = next_x;
+        sweep.finish(substep_contacts, &asm.root_id);
         if let Some(wsurf) = hit_x_surface {
             let (wf, we) = combine_surface_props(asm.surface, wsurf);
             if asm.humanoid_id.is_none() && we > 0.0 && pre_vx.abs() > BOUNCE_VELOCITY_THRESHOLD {
@@ -2990,25 +3020,22 @@ fn step_assembly_substep(
                     continue;
                 }
             }
-            if dz > 0.0 && old_z + ext[2] <= b.min[2] + 0.15 && next_z + ext[2] > b.min[2] {
+            if dz > 0.0 && old_z + ext[2] <= b.min[2] + 0.15 && next_z + ext[2] >= b.min[2] {
+                if asm.can_touch {
+                    sweep.consider(col, b.min[2] - ext[2] < next_z - 1.0e-6);
+                }
                 next_z = next_z.min(b.min[2] - ext[2]);
                 hit_z_surface = Some(col.surface(surface_rows));
-                if asm.can_touch && col.can_touch {
-                    if let Some(cid) = col.id {
-                        insert_ordered_pair(substep_contacts, &asm.root_id, cid);
-                    }
+            } else if dz < 0.0 && old_z - ext[2] >= b.max[2] - 0.15 && next_z - ext[2] <= b.max[2] {
+                if asm.can_touch {
+                    sweep.consider(col, b.max[2] + ext[2] > next_z + 1.0e-6);
                 }
-            } else if dz < 0.0 && old_z - ext[2] >= b.max[2] - 0.15 && next_z - ext[2] < b.max[2] {
                 next_z = next_z.max(b.max[2] + ext[2]);
                 hit_z_surface = Some(col.surface(surface_rows));
-                if asm.can_touch && col.can_touch {
-                    if let Some(cid) = col.id {
-                        insert_ordered_pair(substep_contacts, &asm.root_id, cid);
-                    }
-                }
             }
         }
         asm.pos[2] = next_z;
+        sweep.finish(substep_contacts, &asm.root_id);
         if let Some(wsurf) = hit_z_surface {
             let (wf, we) = combine_surface_props(asm.surface, wsurf);
             if asm.humanoid_id.is_none() && we > 0.0 && pre_vz.abs() > BOUNCE_VELOCITY_THRESHOLD {
@@ -6214,6 +6241,87 @@ mod tests {
         assert!(state.local_owned_humanoids.is_empty());
         assert!(state.active_touches.is_empty());
         assert!(!state.parts.contains_key("hrp"));
+    }
+
+    #[test]
+    fn sweeps_touch_the_first_barrier_not_one_hidden_behind_it() {
+        for direction in ["1,0,0", "-1,0,0", "0,1,0", "0,-1,0", "0,0,1", "0,0,-1"] {
+            let (lua, ctx, sched) = setup_world(Vec::new());
+            lua.load(format!("dir = Vector3.new({direction})")).exec().unwrap();
+            lua.load(r#"
+                local start = Vector3.new(0,50,0)
+                local function part(name, dist)
+                    local p = Instance.new("Part", workspace)
+                    p.Name = name
+                    p.Anchored = dist > 0
+                    p.Size = Vector3.new(2,2,2)
+                    p.CFrame = CFrame.new(start + dir * dist)
+                    return p
+                end
+                local far = part("Far", 9)
+                local near = part("Near", 4)
+                local box = part("Box", 0)
+                hits = {}
+                box.Touched:Connect(function(other) table.insert(hits, other.Name) end)
+                box.AssemblyLinearVelocity = dir * 720
+                workspace:StepPhysics(1/60)
+                assert((box.Position - start):Dot(dir) <= 2.001)
+                box.Anchored = true
+            "#).exec().unwrap();
+            pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+            lua.load(r#"
+                assert(#hits == 1 and hits[1] == "Near", tostring(dir) .. ": " .. table.concat(hits,","))
+            "#).exec().unwrap();
+        }
+    }
+
+    #[test]
+    fn simultaneous_faces_both_receive_transient_touches_during_a_bounce() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            hits = {}
+            local spring = PhysicalProperties.new(1,0,1,1,1)
+            for _, z in ipairs({-1,1}) do
+                local wall = Instance.new("Part", workspace)
+                wall.Anchored = true
+                wall.Size = Vector3.new(2,10,2)
+                wall.CFrame = CFrame.new(5,30,z)
+                wall.CustomPhysicalProperties = spring
+                wall.Touched:Connect(function() hits[z] = true end)
+            end
+            local box = Instance.new("Part", workspace)
+            box.Size = Vector3.new(2,2,2)
+            box.CFrame = CFrame.new(0,30,0)
+            box.AssemblyLinearVelocity = Vector3.new(300,0,0)
+            box.CustomPhysicalProperties = spring
+            workspace:StepPhysics(2/60)
+            assert(box.Position.X < 1 and #box:GetTouchingParts() == 0)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+        lua.load("assert(hits[-1] and hits[1])").exec().unwrap();
+    }
+
+    #[test]
+    fn filtered_step_keeps_touch_with_an_unstepped_part() {
+        let (lua, _, _) = setup_world(Vec::new());
+        lua.load(r#"
+            local sensor = Instance.new("Part", workspace)
+            sensor.CFrame = CFrame.new(5,12,3)
+            sensor.CanCollide = false
+            local box = Instance.new("Part", workspace)
+            box.CFrame = sensor.CFrame
+            workspace:StepPhysics(0.01, {box})
+            assert(box:GetTouchingParts()[1] == sensor, "missed initial contact")
+            workspace:StepPhysics(0.01)
+            assert(sensor:GetTouchingParts()[1] == box)
+            local before = sensor.Position
+            workspace:StepPhysics(0.01, {box})
+            assert(sensor.Position == before, "sensor moved")
+            assert(box:GetTouchingParts()[1] == sensor, "lost existing contact")
+            sensor.CFrame = CFrame.new(50,12,3)
+            workspace:StepPhysics(0.01, {box})
+            assert(#box:GetTouchingParts() == 0)
+        "#).exec().unwrap();
     }
 
     #[test]
