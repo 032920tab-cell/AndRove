@@ -1601,6 +1601,103 @@ fn gui_service_select_uses_visible_descendants_and_normal_focus_events() -> mlua
 }
 
 #[test]
+fn gamepad_destroying_menu_releases_parent_and_tuple_registrations() -> mlua::Result<()> {
+    let (lua, ctx, _) = setup_lua_gui_world();
+    lua.load(r#"
+        local gui = game:GetService("GuiService")
+        local root = game:GetService("Players").tester.PlayerGui
+        for i=1,128 do
+            local menu = Instance.new("ScreenGui",root)
+            local button = Instance.new("TextButton",menu)
+            gui:AddSelectionParent("Menu"..i,menu)
+            gui:AddSelectionTuple("Tab"..i,button)
+            gui.SelectedObject = button
+            menu:Destroy()
+        end
+    "#).exec()?;
+    with_gui_selection_state(&lua,&ctx, |state| {
+        assert!(state.groups.is_empty());
+        assert!(state.selected_object.is_none());
+    });
+    Ok(())
+}
+
+#[test]
+fn gamepad_selection_groups_limit_real_navigation_and_release_on_remove() -> mlua::Result<()> {
+    let (lua, ctx, sched) = setup_lua_gui_world();
+    use crate::rust_host::input;
+    input::update_capabilities(&lua, &json!({"GamepadEnabled":true}))?;
+    lua.load(r#"
+        gs = game:GetService("GuiService")
+        ui = game:GetService("UserInputService")
+        pad = Enum.UserInputType.Gamepad1
+        ui:SetNavigationGamepad(pad, true)
+        local screen = Instance.new("ScreenGui",game:GetService("Players").tester.PlayerGui)
+        menu = Instance.new("Frame",screen)
+        menu.Size = UDim2.fromOffset(560,290)
+        local function button(parent, x)
+            local b = Instance.new("TextButton",parent)
+            b.Size,b.Position = UDim2.fromOffset(40,30),UDim2.fromOffset(x,40)
+            return b
+        end
+        a,b,c,d = button(menu,10),button(screen,100),button(menu,210),button(screen,320)
+        gs.SelectedObject = a
+        assert(select('#',gs:AddSelectionParent("popup",menu)) == 0)
+    "#).exec()?;
+    let press = |key: &str| {
+        input::action(&lua, &ctx, &json!({"events":[
+            {"phase":"begin","input_type":"Gamepad1","key_code":key},
+            {"phase":"end","input_type":"Gamepad1","key_code":key}
+        ]}))
+    };
+    press("DPadRight")?;
+    lua.load(r#"
+        assert(gs.SelectedObject == c, "skip outside")
+        assert(ui.PreferredInput == Enum.PreferredInput.Gamepad)
+        assert(ui:GetLastInputType() == pad)
+        assert(ui:GetGamepadConnected(pad) and #ui:GetNavigationGamepads() == 1)
+        assert(ui:GamepadSupports(pad, Enum.KeyCode.DPadRight))
+        assert(not ui:IsGamepadButtonDown(pad,Enum.KeyCode.DPadRight))
+    "#).exec()?;
+    press("DPadRight")?;
+    lua.load("assert(gs.SelectedObject == c); gs:RemoveSelectionGroup('popup')").exec()?;
+    press("DPadRight")?;
+    lua.load(r#"
+        assert(gs.SelectedObject == d)
+        gs:AddSelectionTuple("custom", a,b,d)
+        assert(not pcall(function() gs:AddSelectionTuple("custom", d,workspace or 123) end))
+    "#).exec()?;
+    press("DPadLeft")?;
+    lua.load("assert(gs.SelectedObject == b); gs:RemoveSelectionGroup('custom'); gs.GuiNavigationEnabled = false").exec()?;
+    press("DPadRight")?;
+    lua.load("assert(not gs.GuiNavigationEnabled and gs.SelectedObject == b); gs.GuiNavigationEnabled = true; b.NextSelectionRight = d").exec()?;
+    press("DPadRight")?;
+    lua.load("assert(gs.SelectedObject == d); ui:SetNavigationGamepad(pad,false)").exec()?;
+    press("DPadLeft")?;
+    lua.load(r#"
+        assert(gs.SelectedObject == d and #ui:GetNavigationGamepads() == 0)
+        ui:SetNavigationGamepad(pad,true)
+        gs.SelectedObject = c
+        menu.SelectionGroup = true
+        menu.SelectionBehaviorRight = Enum.SelectionBehavior.Stop
+        clicks = 0
+        c.Activated:Connect(function(input,count)
+            assert(input.KeyCode == Enum.KeyCode.ButtonA and count == 1)
+            clicks += 1
+        end)
+    "#).exec()?;
+    press("DPadRight")?;
+    press("ButtonA")?;
+    let report = super::super::scheduler::step(
+        &lua, &sched, std::time::Instant::now(), std::time::Duration::from_millis(100),
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    lua.load("assert(gs.SelectedObject == c and clicks == 1); menu.SelectionBehaviorRight = Enum.SelectionBehavior.Escape").exec()?;
+    press("DPadRight")?;
+    lua.load("assert(gs.SelectedObject == d)").exec()
+}
+
+#[test]
 fn gui_service_select_is_not_capped_by_the_render_transport() -> mlua::Result<()> {
     let (lua, _ctx, _sched) = setup_lua_gui_world();
     lua.load(r#"

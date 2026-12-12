@@ -69,6 +69,60 @@ fn gamepad_navigation_permissions_are_local_and_do_not_connect_devices() -> mlua
 }
 
 #[test]
+fn gamepad_state_is_per_device_and_disconnect_cancels_held_buttons() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let ctx = fixture();
+    let sched = install(&lua, &ctx)?;
+    lua.globals().set("uis",world::instance(&lua,&ctx,"uis")?)?;
+    let event = |device:&str, code:&str, phase:&str| input::action(&lua,&ctx,&json!([{
+        "phase":phase,"input_type":device,"key_code":code
+    }]));
+    lua.load(r#"
+        p1,p2 = Enum.UserInputType.Gamepad1,Enum.UserInputType.Gamepad2
+        a,x = Enum.KeyCode.ButtonA,Enum.KeyCode.ButtonX
+        connected,disconnected,cancelled = 0,0,0
+        uis.GamepadConnected:Connect(function() connected+=1 end)
+        uis.GamepadDisconnected:Connect(function() disconnected+=1 end)
+        uis.InputEnded:Connect(function(input)
+            if input.UserInputState == Enum.UserInputState.Cancel then cancelled+=1 end
+        end)
+        uis:SetNavigationGamepad(p1,true)
+        uis:SetNavigationGamepad(p2,false)
+    "#).exec()?;
+    assert!(event("Gamepad1","ButtonA","begin").is_err());
+    input::update_capabilities(&lua,&json!({"GamepadEnabled":true}))?;
+    assert!(event("Gamepad0","ButtonA","begin").is_err());
+    assert!(event("Gamepad1","Space","begin").is_err());
+    event("Gamepad2","ButtonA","begin")?;
+    event("Gamepad1","ButtonX","begin")?;
+    event("Gamepad1","ButtonA","begin")?;
+    event("Gamepad2","ButtonA","end")?;
+    lua.load(r#"
+        local all = uis:GetConnectedGamepads()
+        assert(#all==2 and all[1]==p1 and all[2]==p2)
+        assert(#uis:GetNavigationGamepads()==1 and uis:GetNavigationGamepads()[1]==p1)
+        assert(uis:IsGamepadButtonDown(p1,a) and uis:IsGamepadButtonDown(p1,x))
+        assert(not uis:IsGamepadButtonDown(p2,a) and uis:GamepadSupports(p2,a))
+        assert(not uis:GamepadSupports(p2,x) and not uis:IsKeyDown(a))
+        assert(#uis:GetKeysPressed()==0 and #uis:GetGamepadState(p1)==2)
+        local obj=uis:GetGamepadState(p2)[1]
+        assert(obj.UserInputType==p2 and obj.KeyCode==a and obj.UserInputState==Enum.UserInputState.End)
+    "#).exec()?;
+    input::update_capabilities(&lua,&json!({"GamepadEnabled":false}))?;
+    let report = scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(100));
+    assert!(report.errors.is_empty(),"{:?}",report.errors);
+    lua.load(r#"
+        assert(not uis.GamepadEnabled and #uis:GetConnectedGamepads()==0, "connected slots")
+        assert(#uis:GetGamepadState(p1)==0 and not uis:IsGamepadButtonDown(p1,a))
+        assert(uis.PreferredInput==Enum.PreferredInput.KeyboardAndMouse)
+        assert(connected==2 and disconnected==2 and cancelled==2, connected..":"..disconnected..":"..cancelled)
+    "#).exec()?;
+    input::update_capabilities(&lua,&json!({"GamepadEnabled":true}))?;
+    event("Gamepad1","ButtonA","begin")?;
+    event("Gamepad1","ButtonA","end")
+}
+
+#[test]
 fn device_capability_properties_have_headless_defaults_and_host_updates() -> mlua::Result<()> {
     let lua = Lua::new();
     let ctx = fixture();

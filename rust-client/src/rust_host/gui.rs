@@ -3680,16 +3680,26 @@ pub fn scroll_by(ctx: &WorldRef, id: &str, delta: [f64; 2]) -> Result<[f64; 2], 
     Ok(consumed)
 }
 
+#[path = "gui_navigation.rs"]
+mod navigation;
+pub(super) use navigation::{forget_selection, install_selection, navigate_gamepad};
+
 struct GuiSelectionState {
     auto_select_gui_enabled: bool,
+    navigation_enabled: bool,
     selected_object: Option<String>,
+    groups: Vec<(String, navigation::Group)>,
+    confirm: Option<(u8, String)>,
 }
 
 impl Default for GuiSelectionState {
     fn default() -> Self {
         Self {
             auto_select_gui_enabled: true,
+            navigation_enabled: true,
             selected_object: None,
+            groups: Vec::new(),
+            confirm: None,
         }
     }
 }
@@ -3822,6 +3832,9 @@ fn set_gui_service_selected_object(
             .take()
             .filter(|old_id| ctx.borrow().nodes.is_live(old_id));
         let changed = prev != next;
+        if changed {
+            state.confirm = None;
+        }
         state.selected_object = next.clone();
         (prev, changed)
     });
@@ -3878,7 +3891,6 @@ fn gui_service_property(
         "PreferredTransparency" => json!(0),
         "MenuIsOpen" | "IsModalDialog" | "IsWindows" => Json::Bool(false),
         "TouchControlsEnabled" => Json::Bool(false),
-        "GuiNavigationEnabled" => Json::Bool(true),
         "ReducedMotionEnabled" => Json::Bool(false),
         "SelectedCoreObject" => Json::Null,
         _ => return Ok(None),
@@ -4181,7 +4193,7 @@ fn gui_service_select(
         })
         .ok_or_else(|| err("Select expects PlayerGui or a descendant of it"))?;
     let display = DisplayInfo::from_world(&ctx.borrow());
-    let [x, y, width, height] = display.inset_area(0).map_err(err)?;
+    let viewport = display.inset_area(0).map_err(err)?;
     let selected = with_layout_scratch(|scratch| {
         collect_layers(ctx, &[root], display, None, scratch);
         let mut best = None;
@@ -4191,18 +4203,8 @@ fn gui_service_select(
             if child == parent || !is_descendant(ctx, child, &parent) {
                 continue;
             }
-            let default = matches!(ctx.borrow().nodes.class_name(child),
-                Some("ImageButton" | "TextButton" | "TextBox" | "ScrollingFrame"));
-            if !read_bool(ctx, child, "Selectable", default) {
-                continue;
-            }
             let rank = read_f64(ctx, child, "SelectionOrder", 0.);
-            if rank >= order {
-                continue;
-            }
-            let [l, t, r, b] = hit.clip.rect.unwrap_or([x, y, x + width, y + height]);
-            let visible = [l.max(x), t.max(y), r.min(x + width), b.min(y + height)];
-            if !overlaps_clip(scratch.boxes[child].screen(), Some(visible)) {
+            if rank >= order || !navigation::selectable(ctx, hit, scratch.boxes[child].screen(), viewport) {
                 continue;
             }
             order = rank;
@@ -5143,11 +5145,7 @@ pub fn install(lua: &mlua::Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_setter(ctx, "CanvasPosition", set_canvas_position);
     world::register_getter(ctx, "CurrentPage", page_layout_current_page);
     world::register_setter(ctx, "CurrentPage", readonly_current_page);
-    world::register_getter(ctx, "AutoSelectGuiEnabled", get_gui_service_auto_select);
-    world::register_setter(ctx, "AutoSelectGuiEnabled", set_gui_service_auto_select);
-    world::register_getter(ctx, "SelectedObject", get_gui_service_selected_object);
-    world::register_setter(ctx, "SelectedObject", set_gui_service_selected_object);
-    world::register_method(ctx, "GuiService", "Select", gui_service_select);
+    install_selection(ctx);
     for (method, key) in [("GetReferencePosition", "Position"), ("GetReferenceRotation", "Rotation")] {
         world::register_method_closure(ctx, "UIDragDetector", method, move |lua, ctx, id, _| {
             let value = ui_drag_reference(ctx, id)
@@ -5210,7 +5208,6 @@ pub fn install(lua: &mlua::Lua, ctx: &WorldRef) -> mlua::Result<()> {
     }
     for key in [
         "TouchControlsEnabled",
-        "GuiNavigationEnabled",
         "ReducedMotionEnabled",
         "MenuIsOpen",
         "SelectedCoreObject",

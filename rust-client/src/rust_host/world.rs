@@ -5512,6 +5512,7 @@ fn hierarchy_changed(
 
 fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str) {
     super::player_lifecycle::forget(lua, ctx, id);
+    super::gui::forget_selection(lua, ctx, id);
     let _ = super::bindables::cleanup_instance(lua, ctx, id);
     if ctx.borrow().nodes.class_name(id) == Some("RemoteFunction") {
         let _ = super::remotes::cleanup_instance(lua, ctx, id);

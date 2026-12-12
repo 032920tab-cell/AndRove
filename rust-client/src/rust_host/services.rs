@@ -160,9 +160,6 @@ struct GuiServiceState {
     menu_is_open: bool,
     preferred_transparency: f64,
     reduced_motion_enabled: bool,
-    auto_select_gui_enabled: bool,
-    gui_navigation_enabled: bool,
-    selected_object: Option<String>,
 }
 
 impl Default for GuiServiceState {
@@ -171,9 +168,6 @@ impl Default for GuiServiceState {
             menu_is_open: false,
             preferred_transparency: 1.0,
             reduced_motion_enabled: false,
-            auto_select_gui_enabled: true,
-            gui_navigation_enabled: true,
-            selected_object: None,
         }
     }
 }
@@ -4144,48 +4138,6 @@ fn gui_service_reduced_motion(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Resu
     ))))
 }
 
-fn gui_service_auto_select(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
-    if !gui_service_is_live(ctx, id) {
-        return Ok(None);
-    }
-    Ok(Some(Value::Boolean(with_gui_service_state(
-        lua,
-        ctx,
-        |state| state.auto_select_gui_enabled,
-    ))))
-}
-
-fn gui_service_navigation_enabled(
-    lua: &Lua,
-    ctx: &WorldRef,
-    id: &str,
-) -> mlua::Result<Option<Value>> {
-    if !gui_service_is_live(ctx, id) {
-        return Ok(None);
-    }
-    Ok(Some(Value::Boolean(with_gui_service_state(
-        lua,
-        ctx,
-        |state| state.gui_navigation_enabled,
-    ))))
-}
-
-fn gui_service_selected_object(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
-    if !gui_service_is_live(ctx, id) {
-        return Ok(None);
-    }
-    let selected = with_gui_service_state(lua, ctx, |state| state.selected_object.clone());
-    if let Some(sel_id) = selected {
-        if ctx.borrow().nodes.is_live(&sel_id) {
-            return world::instance(lua, ctx, &sel_id).map(Some);
-        }
-        with_gui_service_state(lua, ctx, |state| {
-            state.selected_object = None;
-        });
-    }
-    Ok(Some(Value::Nil))
-}
-
 fn gui_service_menu_opened_signal(
     lua: &Lua,
     ctx: &WorldRef,
@@ -4209,11 +4161,11 @@ fn gui_service_menu_closed_signal(
 }
 
 fn gui_service_setter(
-    lua: &Lua,
+    _lua: &Lua,
     ctx: &WorldRef,
     id: &str,
     key: &str,
-    value: Value,
+    _value: Value,
 ) -> mlua::Result<bool> {
     if ctx.borrow().nodes.class_name(id) != Some("GuiService") {
         return Ok(false);
@@ -4223,74 +4175,6 @@ fn gui_service_setter(
             Err(mlua::Error::RuntimeError(format!(
                 "property '{key}' is read-only"
             )))
-        }
-        "AutoSelectGuiEnabled" => {
-            let Value::Boolean(enabled) = value else {
-                return Err(mlua::Error::RuntimeError(
-                    "AutoSelectGuiEnabled must be a boolean".into(),
-                ));
-            };
-            let changed = with_gui_service_state(lua, ctx, |state| {
-                let changed = state.auto_select_gui_enabled != enabled;
-                state.auto_select_gui_enabled = enabled;
-                changed
-            });
-            if changed && lua.app_data_ref::<super::signals::SignalHubRef>().is_some() {
-                world::emit_property_changed_direct(lua, ctx, id, "AutoSelectGuiEnabled")?;
-            }
-            Ok(true)
-        }
-        "GuiNavigationEnabled" => {
-            let Value::Boolean(enabled) = value else {
-                return Err(mlua::Error::RuntimeError(
-                    "GuiNavigationEnabled must be a boolean".into(),
-                ));
-            };
-            let changed = with_gui_service_state(lua, ctx, |state| {
-                let changed = state.gui_navigation_enabled != enabled;
-                state.gui_navigation_enabled = enabled;
-                changed
-            });
-            if changed && lua.app_data_ref::<super::signals::SignalHubRef>().is_some() {
-                world::emit_property_changed_direct(lua, ctx, id, "GuiNavigationEnabled")?;
-            }
-            Ok(true)
-        }
-        "SelectedObject" => {
-            let next = match &value {
-                Value::Nil => None,
-                other => {
-                    let Some(target_id) = world::instance_id(other) else {
-                        return Err(mlua::Error::RuntimeError(
-                            "SelectedObject must be a GuiObject or nil".into(),
-                        ));
-                    };
-                    if !world::instance_belongs_to(other, ctx)
-                        || !ctx.borrow().nodes.contains_key(&target_id)
-                    {
-                        return Err(mlua::Error::RuntimeError(
-                            "SelectedObject belongs to a different world".into(),
-                        ));
-                    }
-                    if !ctx.borrow().nodes.is_live(&target_id)
-                        || !world::is_a(ctx, &target_id, "GuiObject")
-                    {
-                        return Err(mlua::Error::RuntimeError(
-                            "SelectedObject must be a live GuiObject or nil".into(),
-                        ));
-                    }
-                    Some(target_id)
-                }
-            };
-            let changed = with_gui_service_state(lua, ctx, |state| {
-                let changed = state.selected_object != next;
-                state.selected_object = next;
-                changed
-            });
-            if changed && lua.app_data_ref::<super::signals::SignalHubRef>().is_some() {
-                world::emit_property_changed_direct(lua, ctx, id, "SelectedObject")?;
-            }
-            Ok(true)
         }
         _ => Ok(false),
     }
@@ -9379,14 +9263,12 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         "GetUserInfosByUserIdsAsync",
         user_get_infos,
     );
+    super::gui::install_selection(ctx);
     world::register_method(ctx, "GuiService", "SetMenuIsOpen", gui_service_set_menu_is_open);
     for (key, getter) in [
         ("MenuIsOpen", gui_service_menu_is_open as world::Getter),
         ("PreferredTransparency", gui_service_preferred_transparency),
         ("ReducedMotionEnabled", gui_service_reduced_motion),
-        ("AutoSelectGuiEnabled", gui_service_auto_select),
-        ("GuiNavigationEnabled", gui_service_navigation_enabled),
-        ("SelectedObject", gui_service_selected_object),
         ("MenuOpened", gui_service_menu_opened_signal),
         ("MenuClosed", gui_service_menu_closed_signal),
     ] {
@@ -9396,9 +9278,6 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         "MenuIsOpen",
         "PreferredTransparency",
         "ReducedMotionEnabled",
-        "AutoSelectGuiEnabled",
-        "GuiNavigationEnabled",
-        "SelectedObject",
     ] {
         world::register_keyed_setter(ctx, key, gui_service_setter);
     }

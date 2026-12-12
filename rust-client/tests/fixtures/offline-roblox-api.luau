@@ -253,6 +253,14 @@ focusB.SelectionGained:Connect(function() table.insert(events, "in") end)
 focusB.SelectionLost:Connect(function() table.insert(events, "out") end)
 gui:Select(menu)
 check(gui.SelectedObject == focusB, "focus by selection order")
+check(select("#", gui:AddSelectionParent("Main",menu)) == 0, "selection parent")
+check(select("#", gui:AddSelectionTuple("Buttons",focusA,focusB)) == 0, "selection tuple")
+check(not pcall(function() gui:AddSelectionTuple("Buttons",focusA,workspace) end), "tuple rejects non-UI instances")
+gui.GuiNavigationEnabled = false
+check(not gui.GuiNavigationEnabled and gui.SelectedObject == focusB, "navigation preference keeps focus")
+gui.GuiNavigationEnabled = true
+gui:RemoveSelectionGroup("Buttons")
+check(select("#", gui:RemoveSelectionGroup("Main")) == 0 and gui.SelectedObject == focusB, "remove navigation groups")
 gui:Select(menu)
 focusB.Visible = false
 gui:Select(menu)

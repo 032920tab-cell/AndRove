@@ -13,6 +13,8 @@ use super::{
 #[cfg(test)]
 #[path = "input_tests.rs"]
 mod tests;
+#[path = "gamepads.rs"]
+mod gamepads;
 
 const MAX_BATCH: usize = 128;
 const MAX_HELD: usize = 128;
@@ -37,6 +39,7 @@ struct Contact {
 struct InputState {
     capabilities: BTreeMap<String, bool>,
     navigation_gamepads: u8,
+    gamepads: BTreeMap<u8, gamepads::Pad>,
     contacts: BTreeMap<String, Contact>,
     continuous: BTreeMap<String, String>,
     last_type: String,
@@ -224,30 +227,10 @@ fn input_method(
     }
     let mut out = MultiValue::new();
     match method {
-        "GetSupportedGamepadKeyCodes" | "IsNavigationGamepad" | "SetNavigationGamepad" => {
-            let input = super::enums::cast_enum_arg(lua, "UserInputType", args.front(), 1)?;
-            // UserInputType.Gamepad1 through Gamepad8 are contiguous (12..=19).
-            // A navigation permission does not imply a connected controller.
-            let bit = match input {
-                12..=19 => 1u8 << (input - 12),
-                _ => 0,
-            };
-            if method == "GetSupportedGamepadKeyCodes" {
-                // Like GetConnectedGamepads, the headless host has no attached pads.
-                out.push_back(Value::Table(lua.create_table()?));
-            } else if method == "IsNavigationGamepad" {
-                let allowed = state(lua)?.borrow().navigation_gamepads & bit != 0;
-                out.push_back(Value::Boolean(allowed));
-            } else {
-                let enabled = super::arg_cast::check_boolean(lua, &args, 1, method)?;
-                let state = state(lua)?;
-                let mut state = state.borrow_mut();
-                if enabled {
-                    state.navigation_gamepads |= bit;
-                } else {
-                    state.navigation_gamepads &= !bit;
-                }
-            }
+        "GetSupportedGamepadKeyCodes" | "IsNavigationGamepad" | "SetNavigationGamepad"
+        | "GetGamepadState" | "GetConnectedGamepads" | "GetNavigationGamepads"
+        | "GetGamepadConnected" | "GamepadSupports" | "IsGamepadButtonDown" => {
+            return gamepads::query(lua, ctx, &args, method);
         }
         "GetLastInputType" => out.push_back(super::values::from_json(
             lua,
@@ -506,7 +489,8 @@ fn action_with_origin(
             .and_then(Json::as_str)
             .ok_or_else(|| mlua::Error::RuntimeError("input type is missing".into()))?;
         let key = e.get("key_code").and_then(Json::as_str).unwrap_or("None");
-        if !matches!(
+        let pad = gamepads::slot(input_type);
+        if pad.is_none() && !matches!(
             input_type,
             "Keyboard"
                 | "MouseButton1"
@@ -537,9 +521,13 @@ fn action_with_origin(
                 "keyboard input requires a KeyCode".into(),
             ));
         }
-        if input_type != "Keyboard" && key != "None" {
+        let controller = match pad {
+            Some(slot) => Some((slot, gamepads::code(lua, key)?)),
+            None => None,
+        };
+        if input_type != "Keyboard" && pad.is_none() && key != "None" {
             return Err(mlua::Error::RuntimeError(
-                "KeyCode is only valid for keyboard input".into(),
+                "KeyCode is only valid for keyboard or gamepad input".into(),
             ));
         }
         if matches!(input_type, "MouseMovement" | "MouseWheel") && event_state != "Change" {
@@ -565,7 +553,9 @@ fn action_with_origin(
         if let Some(v) = e.get("mouse_location") {
             check_vector(v, 2, "mouse_location")?;
         }
-        let cap = if input_type == "Keyboard" {
+        let cap = if pad.is_some() {
+            "GamepadEnabled"
+        } else if input_type == "Keyboard" {
             "KeyboardEnabled"
         } else if input_type == "Touch" {
             "TouchEnabled"
@@ -591,11 +581,12 @@ fn action_with_origin(
             input_type.to_owned(),
             key.to_owned(),
             event_state.to_owned(),
+            controller,
         ));
     }
-    for (event, input_type, key, state_name) in parsed {
+    for (event, input_type, key, state_name, controller) in parsed {
         super::idle::record_activity(lua, &input_type, &state_name, synthetic);
-        let key_name = if input_type == "Keyboard" {
+        let key_name = if input_type == "Keyboard" || controller.is_some() {
             key.as_str()
         } else {
             "None"
@@ -604,6 +595,8 @@ fn action_with_origin(
         let key_tag = enum_json_lua(lua, "KeyCode", key_name)?;
         let id;
         let (old_type, old_preferred);
+        let mut connected = false;
+        let mut stick_direction = None;
         {
             let state = state(lua)?;
             let mut s = state.borrow_mut();
@@ -611,12 +604,15 @@ fn action_with_origin(
             old_preferred = s.preferred.clone();
             let identity = if input_type == "Keyboard" {
                 format!("key:{key}")
+            } else if controller.is_some() {
+                format!("{input_type}:{key}")
             } else if let Some(token) = event_input_id(&event) {
                 format!("{input_type}:{token}")
             } else {
                 input_type.to_owned()
             };
-            let continuous = matches!(input_type.as_str(), "MouseMovement" | "MouseWheel" | "Focus");
+            let stick = controller.is_some_and(|(_, code)| matches!(code, 1016 | 1017));
+            let continuous = stick || matches!(input_type.as_str(), "MouseMovement" | "MouseWheel" | "Focus");
             if !continuous
                 && state_name == "Begin"
                 && !s.contacts.contains_key(&identity)
@@ -634,7 +630,10 @@ fn action_with_origin(
                     "input must begin before change or end".into(),
                 ));
             }
-            let existing = if continuous {
+            let existing = if let Some((slot, code)) = controller {
+                connected = !s.gamepads.contains_key(&slot);
+                s.gamepads.get(&slot).and_then(|p| p.inputs.get(&code)).cloned()
+            } else if continuous {
                 s.continuous.get(&input_type).cloned()
             } else {
                 s.contacts.get(&identity).map(|c| c.id.clone())
@@ -691,12 +690,19 @@ fn action_with_origin(
                     .unwrap_or(json!({"$vector3":[0,0,0]})),
             );
             ctx.borrow_mut().nodes.insert(id.clone(), node);
-            if continuous {
+            if let Some((slot, code)) = controller {
+                let pad = s.gamepads.entry(slot).or_default();
+                pad.inputs.entry(code).or_insert_with(|| id.clone());
+                if code == 1016 {
+                    stick_direction = pad.direction(&event, &state_name);
+                }
+            }
+            if continuous && !stick {
                 s.continuous.insert(input_type.clone(), id.clone());
                 if input_type == "Focus" {
                     s.window_focused = state_name == "Begin";
                 }
-            } else if state_name == "End" || state_name == "Cancel" {
+            } else if stick || state_name == "End" || state_name == "Cancel" {
                 s.contacts.remove(&identity);
             } else {
                 s.contacts.insert(
@@ -709,21 +715,8 @@ fn action_with_origin(
                 );
             }
             s.last_type = input_type.clone();
-            if state_name != "End"
-                && state_name != "Cancel"
-                && matches!(
-                    input_type.as_str(),
-                    "Keyboard"
-                        | "MouseButton1"
-                        | "MouseButton2"
-                        | "MouseButton3"
-                        | "MouseWheel"
-                        | "MouseMovement"
-                )
-                && (s.capabilities.get("KeyboardEnabled") == Some(&true)
-                    || s.capabilities.get("MouseEnabled") == Some(&true))
-            {
-                s.preferred = "KeyboardAndMouse".into();
+            if controller.is_some() && !matches!(state_name.as_str(), "End" | "Cancel") {
+                s.preferred = "Gamepad".into();
             }
             if state_name != "End"
                 && state_name != "Cancel"
@@ -754,7 +747,7 @@ fn action_with_origin(
             if let Some(delta) = event
                 .get("delta")
                 .and_then(Json::as_array)
-                .filter(|a| a.len() >= 2)
+                .filter(|a| controller.is_none() && a.len() >= 2)
             {
                 s.frame_delta = [
                     delta[0].as_f64().unwrap_or(0.) as f32,
@@ -772,6 +765,11 @@ fn action_with_origin(
         ));
         if old_preferred != state(lua)?.borrow().preferred {
             world::emit_property_changed(lua, ctx, &sid, "PreferredInput")?;
+        }
+        if connected {
+            let item = super::enums::enum_item(lua, "UserInputType", &input_type)?;
+            super::signals::fire(lua, ctx, &sid, "GamepadConnected",
+                MultiValue::from_vec(vec![Value::UserData(item)]))?;
         }
         if old_type != input_type {
             let item = super::enums::enum_item(lua, "UserInputType", &input_type)?;
@@ -812,13 +810,29 @@ fn action_with_origin(
             ]);
             super::signals::fire(lua, ctx, &sid, touch_signal, touch_args)?;
         }
-        if input_type == "Keyboard" {
+        let ready = (controller.is_some() || input_type == "Keyboard")
+            && event.get("processed").and_then(Json::as_bool) != Some(true)
+            && ctx.borrow().focused_textbox.is_none();
+        if let Some((slot, _)) = controller {
+            if ready && state(lua)?.borrow().navigation_gamepads & (1 << slot) != 0 {
+                if let Some(direction) = stick_direction {
+                    gui::navigate_gamepad(lua, ctx, slot, direction, "Begin", &id)?;
+                } else if !matches!(key.as_str(), "Thumbstick1" | "Thumbstick2") {
+                    gui::navigate_gamepad(lua, ctx, slot, &key, &state_name, &id)?;
+                }
+            } else if key == "ButtonA" {
+                gui::navigate_gamepad(lua, ctx, slot, &key, "Cancel", &id)?;
+            }
+        } else if input_type == "Keyboard" && ready && matches!(key.as_str(), "BackSlash" | "Up" | "Down" | "Left" | "Right") {
+            gui::navigate_gamepad(lua, ctx, u8::MAX, &key, &state_name, &id)?;
+        }
+        if input_type == "Keyboard" || (controller.is_some() && state_name != "Change") {
             // Drive the new InputAction API (Pressed/Released/StateChanged).
             let held_keys: std::collections::HashSet<String> = state(lua)?
                 .borrow()
                 .contacts
                 .values()
-                .filter(|c| c.input_type == "Keyboard")
+                .filter(|c| c.input_type == input_type)
                 .map(|c| c.key.clone())
                 .collect();
             for (action, value) in super::input_actions::dispatch_key(
@@ -3549,7 +3563,7 @@ fn dispatch_context_actions(
             .inputs
             .iter()
             .any(|(kind, value)| match kind.as_str() {
-                "KeyCode" => input_type == "Keyboard" && value == key,
+                "KeyCode" => (input_type == "Keyboard" || gamepads::slot(input_type).is_some()) && value == key,
                 "UserInputType" => value == input_type,
                 "string" => {
                     input_type == "Keyboard" && value.len() == 1 && value.eq_ignore_ascii_case(key)
@@ -3706,6 +3720,12 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         "GetSupportedGamepadKeyCodes",
         "IsNavigationGamepad",
         "SetNavigationGamepad",
+        "GetGamepadState",
+        "GetConnectedGamepads",
+        "GetNavigationGamepads",
+        "GetGamepadConnected",
+        "GamepadSupports",
+        "IsGamepadButtonDown",
     ] {
         world::register_method_closure(ctx, "UserInputService", key, move |lua, ctx, id, args| {
             input_method(lua, ctx, id, args, key)
@@ -4171,17 +4191,41 @@ pub fn update_capabilities(lua: &Lua, patch: &Json) -> mlua::Result<()> {
     let object = patch.as_object().filter(|o| o.len() <= 7).ok_or_else(|| {
         mlua::Error::RuntimeError("input capabilities must be a bounded object".into())
     })?;
-    let current = state(lua)?;
-    let mut current = current.borrow_mut();
     for (key, value) in object {
         if !INPUT_CAPABILITY_KEYS.contains(&key.as_str()) || !value.is_boolean() {
             return Err(mlua::Error::RuntimeError(
                 "invalid local input capability".into(),
             ));
         }
-        current
-            .capabilities
-            .insert(key.clone(), value.as_bool().unwrap());
+    }
+    let current = state(lua)?;
+    let mut current = current.borrow_mut();
+    let mut changed = Vec::new();
+    for (key, value) in object {
+        let next = value.as_bool().unwrap();
+        if current.capabilities.get(key) != Some(&next) {
+            current.capabilities.insert(key.clone(), next);
+            changed.push(key.as_str());
+        }
+    }
+    let disconnect = object.get("GamepadEnabled") == Some(&Json::Bool(false))
+        && !current.gamepads.is_empty();
+    drop(current);
+    if changed.is_empty() && !disconnect {
+        return Ok(());
+    }
+    let Some(ctx) = lua.app_data_ref::<std::rc::Weak<RefCell<world::World>>>()
+        .and_then(|weak| weak.upgrade()) else {
+        return Ok(());
+    };
+    let Some(service) = ctx.borrow().services.get("UserInputService").cloned() else {
+        return Ok(());
+    };
+    if disconnect {
+        gamepads::disconnect_all(lua, &ctx, &service)?;
+    }
+    for key in changed {
+        world::emit_property_changed_direct(lua, &ctx, &service, key)?;
     }
     Ok(())
 }
