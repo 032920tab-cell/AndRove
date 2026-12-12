@@ -55,7 +55,20 @@ floor.CFrame = floor.CFrame - Vector3.new(0,2,0)
 waitFrames(40)
 checksum += height(box, 1000)
 height(previewBox, 1019)
+
+-- Stack the next box after the first has gone to sleep, then remove its
+-- support without issuing any command to the box on top.
+local top = block(scope, 1009, false, 2)
+top.AssemblyLinearVelocity = Vector3.new(0,-1,0)
+waitFrames(44)
+checksum += height(top, 1002)
+assert(table.find(top:GetTouchingParts(), box))
+assert(table.find(box:GetTouchingParts(), top))
+box:Destroy()
+waitFrames(40)
+checksum += height(top, 1000)
+assert(#top:GetTouchingParts() == 1 and top:GetTouchingParts()[1] == floor)
 scope:Destroy()
-assert(frames == 128 and checksum == 5035)
+assert(frames == 212 and checksum == 7037)
 print('ROVE_BENCH_WORK {"frames":'..frames..',"checksum":'..checksum..'}')
 return checksum

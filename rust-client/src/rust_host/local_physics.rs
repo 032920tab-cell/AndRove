@@ -102,7 +102,7 @@ struct LocalPhysicsState {
     last_mutations_stamp: (usize, usize),
     last_intent_sequence: u64,
     active_roots: HashSet<String>,
-    // The last static support of a sleeping body. CanTouch is independent of
+    // The last support of a sleeping body. CanTouch is independent of
     // collision, so this cannot be inferred from active_touches.
     sleeping: HashMap<String, SleepingBody>,
     sleep_cursor: Option<(u64, u64)>,
@@ -125,6 +125,7 @@ struct LocalPhysicsState {
 struct SleepingBody {
     support: Box<str>,
     humanoid: Option<String>,
+    bounds: Aabb3,
 }
 
 /// Interned `SurfaceProps`, exact (compared bit for bit).
@@ -597,6 +598,38 @@ fn ensure_state(lua: &Lua) -> Rc<RefCell<LocalPhysicsState>> {
     created
 }
 
+/// A load on a sleeping box needs the boxes underneath it, and losing a
+/// support wakes the boxes on top. Never traverse through a shared static
+/// floor: this should only wake the stack that was disturbed.
+fn include_sleeping_stack(sleeping: &HashMap<String, SleepingBody>, wake: &mut HashSet<String>) {
+    if wake.is_empty() || sleeping.len() <= 1 {
+        return;
+    }
+    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (id, body) in sleeping {
+        if sleeping.contains_key(body.support.as_ref()) {
+            children.entry(&body.support).or_default().push(id);
+        }
+    }
+    if children.is_empty() {
+        return;
+    }
+    let mut pending: Vec<&str> = wake.iter().filter_map(|id| {
+        sleeping.get_key_value(id).map(|(key, _)| key.as_str())
+    }).collect();
+    while let Some(id) = pending.pop() {
+        let support = sleeping[id].support.as_ref();
+        if sleeping.contains_key(support) && wake.insert(support.to_owned()) {
+            pending.push(support);
+        }
+        for &child in children.get(id).into_iter().flatten() {
+            if wake.insert(child.to_owned()) {
+                pending.push(child);
+            }
+        }
+    }
+}
+
 /// Sleeping bodies don't run the solver just to discover that their floor
 /// hasn't changed. The node journal also covers engine writes and removals,
 /// which aren't necessarily in the script mutation queue.
@@ -609,7 +642,6 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
     }
     let w = ctx.borrow();
     let mut changed: HashSet<Arc<str>, foldhash::fast::RandomState> = HashSet::default();
-    let mut removed = false;
     let same_hierarchy = state.idle_header_epoch == w.nodes.header_epoch()
         || state.scan.as_ref().is_some_and(|scan| {
             scan.root.as_ref() == workspace && scan.stamp.get().1 == state.idle_header_epoch
@@ -621,7 +653,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
             // their ids. An unavailable header might mean a removed floor.
             if !changed.contains(id) {
                 match w.nodes.class_name(id) {
-                    None => removed = true,
+                    None => { changed.insert(Arc::from(id)); }
                     Some(class) if class == "Terrain" || world::class_is_a_pub(class, "BasePart") => {
                         if let Some(id) = w.nodes.shared_id(id) {
                             changed.insert(id);
@@ -631,30 +663,37 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
                 }
             }
         })
-    }) && !removed;
+    });
     state.sleep_cursor = Some(w.nodes.sync_cursor());
     if known && same_hierarchy && changed.is_empty() {
         return false;
     }
-    state.sleeping.retain(|root, body| {
+    let mut wake = HashSet::new();
+    for (root, body) in &state.sleeping {
         if known && !changed.contains(root.as_str()) && !changed.contains(body.support.as_ref())
             && (same_hierarchy || (in_world_root(&w, root, workspace)
                 && in_world_root(&w, &body.support, workspace)))
         {
-            return true;
+            continue;
         }
-        if w.nodes.is_live(root)
-            && in_world_root(&w, root, workspace)
-            && read_bool(ctx, root, "Anchored") == Some(false)
+        wake.insert(root.clone());
+    }
+    if known {
+        include_sleeping_stack(&state.sleeping, &mut wake);
+    }
+    for root in wake {
+        let Some(body) = state.sleeping.remove(&root) else { continue };
+        if w.nodes.is_live(&root)
+            && in_world_root(&w, &root, workspace)
+            && read_bool(ctx, &root, "Anchored") == Some(false)
         {
-            if let Some(hid) = body.humanoid.as_ref().filter(|id| w.nodes.is_live(id)) {
-                state.active_humanoids.entry(hid.clone()).or_default();
+            if let Some(hid) = body.humanoid.filter(|id| w.nodes.is_live(id)) {
+                state.active_humanoids.entry(hid).or_default();
             } else {
-                state.active_roots.insert(root.clone());
+                state.active_roots.insert(root);
             }
         }
-        false
-    });
+    }
     contacts && (!known || !same_hierarchy || state.active_touches[workspace].iter().any(|(a, b)| {
         changed.contains(a.as_str()) || changed.contains(b.as_str())
     }))
@@ -1811,6 +1850,7 @@ struct SimulatedAssembly {
     can_touch: bool,
     grounded: bool,
     floor_index: Option<usize>,
+    resting_on: Option<usize>,
     was_grounded: bool,
     humanoid_flying: bool,
     humanoid_physics_state: bool,
@@ -1951,6 +1991,40 @@ fn run_simulation(
         } else {
             passive_parts.push(id);
         }
+    }
+
+    // Sleeping boxes are still solid. Include nearby ones in the dynamic
+    // solve (after the active candidates, to keep their priority). Untouched
+    // snapshot parts remain passive, as do bodies omitted by an explicit filter.
+    if !explicit_call && !unanchored_candidates.is_empty() && !state_rc.borrow().sleeping.is_empty() {
+        let state = state_rc.borrow();
+        let paths: Vec<_> = unanchored_candidates.iter().take(MAX_SIMULATED_ASSEMBLIES)
+            .filter_map(|id| {
+                let mut bounds = part_world_aabb(ctx, id)?;
+                let mut velocity = read_vec3_prop(ctx, id, "AssemblyLinearVelocity").unwrap_or_default();
+                velocity[1] -= gravity * dt;
+                for (i, v) in velocity.iter().enumerate() {
+                    bounds.min[i] += (v * dt).min(0.);
+                    bounds.max[i] += (v * dt).max(0.);
+                }
+                Some(bounds)
+            }).collect();
+        let mut hit = HashSet::new();
+        for &id in &passive_parts {
+            let Some(body) = state.sleeping.get(id) else { continue };
+            if body.humanoid.is_none() && paths.iter().any(|p| p.overlaps(&body.bounds, TOUCH_MARGIN)) {
+                hit.insert(id.to_owned());
+            }
+        }
+        include_sleeping_stack(&state.sleeping, &mut hit);
+        passive_parts.retain(|&id| {
+            if let Some(id) = hit.take(id) {
+                unanchored_candidates.push(id);
+                false
+            } else {
+                true
+            }
+        });
     }
 
     // Add nearby solid 4x4x4 sparse Terrain voxels as static colliders when active parts exist.
@@ -2245,6 +2319,7 @@ fn run_simulation(
             can_touch: root_can_touch,
             grounded: was_grounded,
             floor_index: None,
+            resting_on: None,
             was_grounded,
             humanoid_flying,
             humanoid_physics_state,
@@ -2299,6 +2374,10 @@ fn run_simulation(
     let substeps = ((dt / MAX_SUBSTEP_DT).ceil() as usize).clamp(1, max_substeps);
     let h = dt / (substeps as f64);
     let mut substep_contacts = BTreeSet::<(String, String)>::new();
+    let mut contact_order = Vec::new();
+    if assemblies.len() > 1 {
+        contact_order.extend((0..assemblies.len()).filter(|&i| assemblies[i].can_collide));
+    }
 
     for _ in 0..substeps {
         for mc in &mech_constraints {
@@ -2316,8 +2395,8 @@ fn run_simulation(
                 &mut substep_contacts,
             );
         }
-        if assemblies.len() > 1 {
-            solve_dynamic_collisions(&mut assemblies, &no_collide, &mut substep_contacts);
+        if contact_order.len() > 1 {
+            solve_dynamic_collisions(&mut assemblies, &mut contact_order, &no_collide, &mut substep_contacts);
         }
         for mc in &mech_constraints {
             project_mechanical_constraint(mc, &mut assemblies);
@@ -2483,14 +2562,19 @@ fn run_simulation(
             let mut st = state_rc.borrow_mut();
             let sleeping = asm.grounded && !st.active_roots.contains(&asm.root_id)
                 && asm.humanoid_id.as_ref().is_none_or(|id| !st.active_humanoids.contains_key(id));
-            let floor_id = asm.floor_index.map(|index| colliders.get(index).id.as_ref());
+            let floor_id = asm.resting_on.map(|index| assemblies[index].root_id.as_str())
+                .or_else(|| asm.floor_index.map(|index| colliders.get(index).id.as_ref()));
             if let Some(support) = floor_id.filter(|_| sleeping) {
-                if !st.sleeping.get(&asm.root_id).is_some_and(|old| {
+                let bounds = Aabb3::from_center_extents(asm.pos, world_extents(&asm.rot, asm.half_size));
+                if let Some(old) = st.sleeping.get_mut(&asm.root_id).filter(|old| {
                     old.support.as_ref() == support && old.humanoid == asm.humanoid_id
                 }) {
+                    old.bounds = bounds;
+                } else {
                     st.sleeping.insert(asm.root_id.clone(), SleepingBody {
                         support: support.into(),
                         humanoid: asm.humanoid_id.clone(),
+                        bounds,
                     });
                 }
             } else {
@@ -2928,6 +3012,7 @@ fn step_assembly_substep(
     let up_ext = ext[1];
 
     asm.floor_index = None;
+    asm.resting_on = None;
     if !asm.can_collide || colliders.is_empty() {
         asm.pos[0] += asm.lin_vel[0] * h;
         asm.pos[1] += asm.lin_vel[1] * h;
@@ -3214,18 +3299,19 @@ fn assemblies_ignore_collision(
 
 fn solve_dynamic_collisions(
     assemblies: &mut [SimulatedAssembly],
+    order: &mut [usize],
     no_collide: &HashMap<String, HashSet<String>>,
     substep_contacts: &mut BTreeSet<(String, String)>,
 ) {
-    let n = assemblies.len();
-    for i in 0..n {
-        if !assemblies[i].can_collide {
-            continue;
-        }
-        for j in (i + 1)..n {
-            if !assemblies[j].can_collide {
-                continue;
-            }
+    // Resolve supports bottom-up, even when a falling box entered the solver
+    // before the sleeping stack. Keep assembly indices stable for constraints.
+    if order.len() > 2 {
+        order.sort_unstable_by(|&i, &j| assemblies[i].pos[1].total_cmp(&assemblies[j].pos[1])
+            .then(i.cmp(&j)));
+    }
+    for (rank, &first) in order.iter().enumerate() {
+        for &second in &order[rank + 1..] {
+            let (i, j) = (first.min(second), first.max(second));
             if assemblies_ignore_collision(&assemblies[i], &assemblies[j], no_collide) {
                 continue;
             }
@@ -3278,16 +3364,23 @@ fn solve_dynamic_collisions(
             let cb = 0.5 * (min_b[axis] + max_b[axis]);
             let sign = if cb >= ca { 1.0 } else { -1.0 };
 
-            let inv_ma = 1.0 / a.mass;
-            let inv_mb = 1.0 / b.mass;
+            // A lower body supported by the floor cannot absorb a downward
+            // impulse. Reintroducing that velocity each step keeps both
+            // halves of an otherwise stationary stack awake indefinitely.
+            let support_a = axis == 1 && sign > 0.0 && a.grounded;
+            let support_b = axis == 1 && sign < 0.0 && b.grounded;
+            let inv_ma = if support_a { 0. } else { 1.0 / a.mass };
+            let inv_mb = if support_b { 0. } else { 1.0 / b.mass };
             let inv_sum = inv_ma + inv_mb;
 
-            if axis == 1 && sign > 0.0 && a.grounded {
+            if support_a {
                 b.pos[1] += pen;
                 b.grounded = true;
-            } else if axis == 1 && sign < 0.0 && b.grounded {
+                b.resting_on = Some(i);
+            } else if support_b {
                 a.pos[1] += pen;
                 a.grounded = true;
+                a.resting_on = Some(j);
             } else {
                 a.pos[axis] -= sign * pen * (inv_ma / inv_sum);
                 b.pos[axis] += sign * pen * (inv_mb / inv_sum);
@@ -6237,6 +6330,106 @@ mod tests {
     }
 
     #[test]
+    fn falling_box_rests_on_a_sleeping_crate_and_follows_its_removal() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            function crate(y)
+                local p = Instance.new("Part", workspace)
+                p.CanTouch = false
+                p.Size = Vector3.new(2,2,2)
+                p.CFrame = CFrame.new(0,y,0)
+                p.AssemblyLinearVelocity = Vector3.new(0,-1,0)
+                return p
+            end
+            bottom = crate(4)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 35, 1./60.);
+        lua.load("assert(math.abs(bottom.Position.Y-1)<0.01); top = crate(7)").exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 45, 1./60.);
+        lua.load(r#"
+            assert(math.abs(top.Position.Y-3)<0.01, "stack collapsed: "..top.Position.Y)
+            assert(math.abs(bottom.Position.Y-1)<0.01)
+        "#).exec().unwrap();
+        let state = ensure_state(&lua);
+        let before = state.borrow().runs;
+        pump_frames(&lua, &ctx, &sched, 8, 1./60.);
+        assert_eq!(state.borrow().runs, before, "resting stack stayed awake");
+        lua.load("bottom:Destroy()").exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 30, 1./60.);
+        lua.load("assert(math.abs(top.Position.Y-1)<0.01)").exec().unwrap();
+    }
+
+    #[test]
+    fn a_three_crate_stack_sleeps_and_moves_together_when_the_floor_drops() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            crates = {}
+            function add()
+                local b = Instance.new("Part", workspace)
+                b.Size = Vector3.new(2,2,2)
+                b.CFrame = CFrame.new(0,9,0)
+                b.AssemblyLinearVelocity = Vector3.new(0,-1,0)
+                table.insert(crates, b)
+            end
+            function check(y)
+                for index, box in ipairs(crates) do
+                    assert(math.abs(box.Position.Y - (y + 2*(index-1))) < 0.01,
+                        "box "..index.." at "..box.Position.Y)
+                end
+            end
+        "#).exec().unwrap();
+        for _ in 0..3 {
+            lua.load("add()").exec().unwrap();
+            pump_frames(&lua, &ctx, &sched, 50, 1./60.);
+            lua.load("check(1)").exec().unwrap();
+        }
+        let state = ensure_state(&lua);
+        let runs = state.borrow().runs;
+        pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+        assert_eq!(state.borrow().runs, runs);
+        lua.load("workspace.Baseplate.CFrame = CFrame.new(0,-6,0)").exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 50, 1./60.);
+        lua.load("check(-3)").exec().unwrap();
+    }
+
+    #[test]
+    fn disturbing_one_stack_keeps_the_other_asleep_on_the_same_floor() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            function tower(x)
+                local boxes = {}
+                for i = 3, 1, -1 do
+                    local b = Instance.new("Part", workspace)
+                    b.Size = Vector3.new(2,2,2)
+                    b.CFrame = CFrame.new(x,i*2,0)
+                    b.AssemblyLinearVelocity = Vector3.new(0,-1,0)
+                    boxes[i] = b
+                end
+                return boxes
+            end
+            left, right = tower(-8), tower(8)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 40, 1./60.);
+        let state = ensure_state(&lua);
+        assert_eq!(state.borrow().sleeping.len(), 6);
+        lua.load("left[1]:Destroy()").exec().unwrap();
+        refresh_sleepers(&ctx, &mut state.borrow_mut(), "ws");
+        assert_eq!(state.borrow().sleeping.len(), 3, "woke an unrelated stack");
+        assert_eq!(state.borrow().active_roots.len(), 2);
+        pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+        assert_eq!(state.borrow().sleeping.len(), 3);
+        lua.load(r#"
+            assert(left[2].Position.Y < 3 and left[3].Position.Y < 5)
+            for i, box in ipairs(right) do
+                assert(math.abs(box.Position.Y - (i*2-1)) < 0.001)
+            end
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 40, 1./60.);
+        assert_eq!(state.borrow().sleeping.len(), 5);
+        lua.load("assert(math.abs(left[3].Position.Y - 3) < 0.001)").exec().unwrap();
+    }
+
+    #[test]
     fn paused_preview_and_anchored_bodies_do_not_spin_the_workspace() {
         let (lua, ctx, _) = setup_world(Vec::new());
         lua.load(r#"
@@ -7042,8 +7235,8 @@ mod tests {
             .into_function().unwrap();
         lua.globals().set("test_scene", script).unwrap();
         lua.load("task.spawn(function() completed_checksum = test_scene() end)").exec().unwrap();
-        pump_frames(&lua, &ctx, &sched, 132, 1./60.);
-        lua.load("assert(completed_checksum == 5035)").exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 216, 1./60.);
+        lua.load("assert(completed_checksum == 7037)").exec().unwrap();
     }
 
     #[test]
