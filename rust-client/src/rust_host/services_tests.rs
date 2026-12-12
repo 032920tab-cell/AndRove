@@ -40,6 +40,25 @@ fn setup() -> (Lua, WorldRef) {
 }
 
 #[test]
+fn legacy_player_from_character_uses_the_current_character_and_argument_rules() {
+    let (lua, world) = setup();
+    let rig = world::create_instance(&lua, &world, "Model", Some("game")).unwrap();
+    let id = world::instance_id(&rig).unwrap();
+    world::set_property(&lua, &world, "player", "Character", json!({"$ref":id})).unwrap();
+    lua.load(r#"
+        local players = game:GetService("Players")
+        local player = players.Tester
+        local rig = player.Character
+        assert(players:playerFromCharacter(rig) == player)
+        assert(players:playerFromCharacter(nil) == nil)
+        assert(players:playerFromCharacter(game.TaggedPart) == nil)
+        assert(not pcall(players.playerFromCharacter, players, 1))
+        player.Character = nil
+        assert(players:playerFromCharacter(rig) == nil)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn nil_arguments_answer_as_roblox_does() {
     // Roblox (checked): games call GetPlayerFromCharacter(hit.Parent), and a
     // nil target is no error for the tag methods either.

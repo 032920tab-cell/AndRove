@@ -67,6 +67,7 @@ fn create_path_validates_parameters_and_exposes_readonly_members() -> mlua::Resu
         assert(path.ClassName == "Path" and path:IsA("Path") and path:IsA("Instance"))
         assert(path.Status == Enum.PathStatus.NoPath)
         assert(#path:GetWaypoints() == 0)
+        assert(#path:GetPointCoordinates() == 0)
         assert(typeof(path.Blocked) == "RBXScriptSignal")
         assert(typeof(path.Unblocked) == "RBXScriptSignal")
 
@@ -114,8 +115,11 @@ fn straight_walk_subdivides_by_waypoint_spacing_and_supports_helper_methods() ->
 
         local wps = path:GetWaypoints()
         assert(#wps == 6, "expected 6 waypoints (0,4,8,12,16,20), got " .. tostring(#wps))
+        local positions = path:GetPointCoordinates()
+        assert(#positions == #wps)
         for i, wp in ipairs(wps) do
             assert(typeof(wp) == "PathWaypoint")
+            assert(typeof(positions[i]) == "Vector3" and positions[i] == wp.Position)
             assert(wp.Action == Enum.PathWaypointAction.Walk)
             assert(wp.Label == "")
             local expected_x = -10 + (i - 1) * 4
@@ -124,6 +128,8 @@ fn straight_walk_subdivides_by_waypoint_spacing_and_supports_helper_methods() ->
             assert(math.abs(wp.Position.Z - 0) < 0.05)
         end
 
+        table.clear(positions)
+        assert(#path:GetPointCoordinates() == #wps)
         -- WaypointSpacing = math.huge emits only corner/endpoint waypoints
         local unspaced = pfs:CreatePath({ WaypointSpacing = math.huge })
         unspaced:ComputeAsync(Vector3.new(-10, 2, 0), Vector3.new(10, 2, 0))

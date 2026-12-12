@@ -3202,6 +3202,24 @@ fn path_get_waypoints(
     id: &str,
     _args: MultiValue,
 ) -> mlua::Result<MultiValue> {
+    path_points(lua, ctx, id, false)
+}
+
+fn path_get_point_coordinates(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    _args: MultiValue,
+) -> mlua::Result<MultiValue> {
+    path_points(lua, ctx, id, true)
+}
+
+fn path_points(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    positions_only: bool,
+) -> mlua::Result<MultiValue> {
     let reg = registry(lua)?;
     let wkey = world_key(ctx);
     let state = reg.borrow();
@@ -3214,16 +3232,21 @@ fn path_get_waypoints(
     }
     let out = lua.create_table_with_capacity(record.waypoints.len(), 0)?;
     for (idx, wp) in record.waypoints.iter().enumerate() {
-        let ud = lua.create_userdata(PathWaypoint {
-            position: Vector::new(
-                wp.position[0] as f32,
-                wp.position[1] as f32,
-                wp.position[2] as f32,
-            ),
-            action: wp.action,
-            label: wp.label.clone(),
-        })?;
-        out.raw_set(idx + 1, ud)?;
+        let position = Vector::new(
+            wp.position[0] as f32,
+            wp.position[1] as f32,
+            wp.position[2] as f32,
+        );
+        if positions_only {
+            out.raw_set(idx + 1, position)?;
+        } else {
+            let ud = lua.create_userdata(PathWaypoint {
+                position,
+                action: wp.action,
+                label: wp.label.clone(),
+            })?;
+            out.raw_set(idx + 1, ud)?;
+        }
     }
     Ok(MultiValue::from_vec(vec![Value::Table(out)]))
 }
@@ -3407,6 +3430,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     for (name, method) in [
         ("ComputeAsync", path_compute_async as world::Method),
         ("GetWaypoints", path_get_waypoints),
+        ("GetPointCoordinates", path_get_point_coordinates),
         ("CheckOcclusionAsync", path_check_occlusion_async),
     ] {
         world::register_method(ctx, "Path", name, method);

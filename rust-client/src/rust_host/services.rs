@@ -9538,6 +9538,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         ("GetPlayerByUserId", players_by_user_id),
         ("GetUserThumbnailAsync", players_thumbnail),
         ("GetPlayerFromCharacter", players_from_character),
+        ("playerFromCharacter", players_from_character),
     ] {
         world::register_method(ctx, "Players", name, method);
     }
