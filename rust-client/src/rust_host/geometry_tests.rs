@@ -1244,6 +1244,160 @@ fn terrain_material_slots_colors_and_variants_use_the_current_world() -> mlua::R
 }
 
 #[test]
+fn terrain_channel_edits_share_legacy_reads_water_and_collision_state() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![]);
+    lua.load(
+        r#"
+        local t, m = workspace.Terrain, Enum.Material
+        local reg = Region3.new(Vector3.new(-4,0,0),Vector3.new(4,4,8))
+        local channels = {"SolidMaterial","SolidMaterialIndex","SolidOccupancy","LiquidOccupancy"}
+        local empty = t:ReadVoxelChannels(reg,4,{"LiquidOccupancy"})
+        assert(empty.Size == Vector3.new(2,1,2) and empty.SolidMaterial == nil)
+        assert(empty.LiquidOccupancy[2][1][2] == 0 and t:CountCells() == 0)
+        t:WriteVoxelChannels(reg,4,{
+            SolidMaterial = {{{m.Sand,m.Air}},{{m.Rock,m.Air}}},
+            SolidOccupancy = {{{0.5,0}},{{1,0}}},
+            LiquidOccupancy = {{{0.25,0.8}},{{0.5,0}}}
+        })
+        local a = t:ReadVoxelChannels(reg,4,channels)
+        assert(a.Size == Vector3.new(2,1,2) and t:CountCells() == 3)
+        assert(a.SolidMaterial[1][1][1] == m.Sand and a.SolidMaterialIndex[1][1][1] == 6)
+        assert(math.abs(a.SolidOccupancy[1][1][1] - 0.5) < 0.005)
+        assert(math.abs(a.LiquidOccupancy[1][1][1] - 0.25) < 0.005)
+        assert(a.SolidMaterial[1][1][2] == m.Air and a.SolidOccupancy[1][1][2] == 0)
+        assert(math.abs(a.LiquidOccupancy[1][1][2] - 0.8) < 0.005)
+        assert(a.SolidMaterial[2][1][1] == m.Rock and a.LiquidOccupancy[2][1][1] == 0)
+        local mats, occs = t:ReadVoxels(reg,4)
+        assert(mats[1][1][2] == m.Water and math.abs(occs[1][1][2]-0.8) < 0.005)
+        assert(mats[1][1][1] == m.Sand and mats[2][1][1] == m.Rock)
+        local from, dir = Vector3.new(-2,10,6), Vector3.new(0,-12,0)
+        local p = RaycastParams.new()
+        assert(workspace:Raycast(from,dir,p).Material == m.Water)
+        p.IgnoreWater = true
+        assert(workspace:Raycast(from,dir,p) == nil)
+        a.SolidOccupancy[1][1][1] = 1
+        t:WriteVoxelChannels(reg,4,{SolidOccupancy=a.SolidOccupancy})
+        local b = t:ReadVoxelChannels(reg,4,channels)
+        assert(b.LiquidOccupancy[1][1][1] == 0 and b.SolidMaterial[1][1][1] == m.Sand)
+        assert(b.LiquidOccupancy[1][1][2] == a.LiquidOccupancy[1][1][2])
+        b.LiquidOccupancy[1][1][2] = 0
+        t:WriteVoxelChannels(reg,4,{LiquidOccupancy=b.LiquidOccupancy})
+        assert(t:CountCells() == 2 and workspace:Raycast(from,dir) == nil)
+        t:WriteVoxels(reg,4,mats,occs)
+        local c = t:ReadVoxelChannels(reg,4,channels)
+        assert(c.SolidMaterial[1][1][2] == m.Air and c.LiquidOccupancy[1][1][2] > 0.79)
+        t:Clear()
+        assert(t:CountCells() == 0)
+    "#,
+    )
+    .exec()
+}
+
+#[test]
+fn terrain_channel_slots_survive_replacement_and_track_repainting() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![]);
+    lua.load(
+        r#"
+        local t, m = workspace.Terrain, Enum.Material
+        local reg = Region3.new(Vector3.zero,Vector3.new(4,4,8))
+        t:FillRegion(reg, 4, m.Rock)
+        t:SetMaterialSlot(31, m.Rock, "", Color3.new(1,0,0))
+        local channels = {"SolidMaterial","SolidMaterialIndex","SolidOccupancy"}
+        local data = t:ReadVoxelChannels(reg,4,channels)
+        assert(data.SolidMaterialIndex[1][1][1] == 8)
+        data.SolidMaterialIndex[1][1][2] = 31
+        t:WriteVoxelChannels(reg,4,{SolidMaterialIndex=data.SolidMaterialIndex})
+        local b = t:ReadVoxelChannels(reg,4,channels)
+        assert(b.SolidMaterialIndex[1][1][2] == 31 and b.SolidMaterial[1][1][2] == m.Grass)
+        t:ReplaceMaterial(reg,4,m.Rock,m.Slate)
+        t:ReplaceMaterial(reg,4,m.Grass,m.Air)
+        local c = t:ReadVoxelChannels(reg,4,channels)
+        assert(c.SolidMaterialIndex[1][1][1] == 3 and c.SolidMaterialIndex[1][1][2] == 31)
+        local mats = t:ReadVoxels(reg,4)
+        assert(mats[1][1][1] == m.Slate and mats[1][1][2] == m.Grass)
+        t:ResetMaterialSlot(31)
+        assert(t:GetMaterialSlot(31) == nil)
+        assert(t:ReadVoxelChannels(reg,4,channels).SolidMaterialIndex[1][1][2] == 31)
+        t:WriteVoxelChannels(reg,4,{SolidMaterial={{{m.Snow,m.Snow}}}})
+        assert(t:ReadVoxelChannels(reg,4,channels).SolidMaterialIndex[1][1][2] == 10)
+        t:Clear()
+    "#,
+    )
+    .exec()
+}
+
+#[test]
+fn terrain_invalid_channel_edits_are_atomic_and_bounds_must_align() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![]);
+    lua.load(
+        r#"
+        local t, m = workspace.Terrain, Enum.Material
+        local reg = Region3.new(Vector3.zero,Vector3.new(4,4,8))
+        local bad = Region3.new(Vector3.new(1,0,0),Vector3.new(4,4,8))
+        t:FillRegion(reg,4,m.Grass)
+        local mats, occs = t:ReadVoxels(reg,4)
+        assert(not pcall(function() t:ReadVoxels(bad,4) end))
+        assert(not pcall(function() t:WriteVoxels(bad,4,mats,occs) end))
+        assert(not pcall(function() t:FillRegion(bad,4,m.Air) end))
+        assert(not pcall(function() t:ReplaceMaterial(bad,4,m.Grass,m.Air) end))
+        assert(not pcall(function() t:ReadVoxelChannels(bad,4,{"SolidMaterial"}) end))
+        assert(not pcall(function() t:ReadVoxelChannels(reg,2,{"SolidMaterial"}) end))
+        assert(not pcall(function() t:ReadVoxelChannels(reg,4,{"Missing"}) end))
+        assert(not pcall(function() t:WriteVoxelChannels(bad,4,{SolidMaterial=mats}) end))
+        for _, invalid in {
+            {Missing=mats}, {SolidMaterial={{{m.Sand}}}}, {SolidMaterial={{{m.Sand,m.Water}}}},
+            {SolidMaterialIndex={{{3,63}}}}, {SolidMaterialIndex={{{3,64}}}},
+            {SolidMaterialIndex={{{3,2.5}}}}, {SolidOccupancy = {{{0,0/0}}}},
+            {SolidMaterialIndex={{{3,2}}},SolidMaterial=mats},
+            {LiquidOccupancy={{{0,"not a number"}}}},
+        } do
+            assert(not pcall(function() t:WriteVoxelChannels(reg,4,invalid) end))
+        end
+        assert(t:CountCells()==2)
+        local a = t:ReadVoxelChannels(reg,4,{"SolidMaterial","SolidOccupancy"})
+        for i=1,2 do
+            assert(a.SolidMaterial[1][1][i] == m.Grass and a.SolidOccupancy[1][1][i] == 1)
+        end
+        t:Clear()
+    "#,
+    )
+    .exec()
+}
+
+#[test]
+fn terrain_full_grid_rejects_growth_but_allows_in_place_voxel_swaps() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![]);
+    lua.load(
+        r#"
+        local t, m = workspace.Terrain, Enum.Material
+        local all = Region3.new(Vector3.zero, Vector3.new(256,128,128))
+        t:FillRegion(all,4,m.Grass)
+        assert(t:CountCells() == 65536)
+        -- Touch an existing cell first, then overflow on the second update.
+        local overflow = Region3.new(Vector3.new(252,0,0),Vector3.new(260,4,4))
+        local add, full = {{{m.Rock}},{{m.Sand}}}, {{{1}},{{1}}}
+        assert(not pcall(function() t:WriteVoxels(overflow,4,add,full) end))
+        assert(t:ReadVoxels(overflow,4)[1][1][1] == m.Grass)
+        local edge = Region3.new(Vector3.new(-4,0,0),Vector3.new(4,4,4))
+        local mats, occs = {{{m.Rock}},{{m.Sand}}}, {{{1}},{{1}}}
+        assert(not pcall(function() t:WriteVoxels(edge,4,mats,occs) end))
+        assert(not pcall(function()
+            t:WriteVoxelChannels(edge,4,{SolidMaterial=mats,SolidOccupancy=occs})
+        end))
+        local original = t:ReadVoxels(edge,4)
+        assert(original[1][1][1] == m.Air and original[2][1][1] == m.Grass)
+        mats[2][1][1] = m.Air
+        t:WriteVoxelChannels(edge,4,{SolidMaterial=mats,SolidOccupancy=occs})
+        local result = t:ReadVoxels(edge,4)
+        assert(result[1][1][1] == m.Rock and result[2][1][1] == m.Air)
+        assert(t:CountCells() == 65536)
+        t:Clear()
+    "#,
+    )
+    .exec()
+}
+
+#[test]
 fn terrain_fill_shapes_read_write_voxels_replace_material_and_air_carving() -> mlua::Result<()> {
     let (lua, world) = spatial_test_world(vec![]);
     let ok: bool = lua

@@ -60,6 +60,18 @@ fn key(index: u8) -> String {
     format!("__RoveTerrainSlot{index}")
 }
 
+// Reset slots remain addressable; existing voxels retain their index.
+// A custom slot never configured on this Terrain cannot be painted.
+pub(super) fn material_for_write(ctx: &WorldRef, id: &str, index: u8) -> Option<i32> {
+    if let Some(&(material, _)) = DEFAULTS.get(index as usize) {
+        Some(material)
+    } else if index <= LAST_SLOT && world::stored_property(ctx, id, &key(index)).is_some() {
+        Some(GRASS)
+    } else {
+        None
+    }
+}
+
 fn default_slot(ctx: &WorldRef, id: &str, index: u8) -> Option<Slot> {
     let (material, mut rgb) = *DEFAULTS.get(index as usize)?;
     if index >= 2 {

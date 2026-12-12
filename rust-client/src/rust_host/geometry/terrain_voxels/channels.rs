@@ -1,0 +1,326 @@
+//! ReadVoxelChannels / WriteVoxelChannels share the sparse grid with legacy
+//! reads, edits and spatial queries. Only requested planes become Luau tables.
+use super::*;
+use crate::rust_host::enums;
+use mlua::{Result, Table};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Channel {
+    Material,
+    Index,
+    Solid,
+    Liquid,
+}
+
+impl Channel {
+    fn parse(value: &Value) -> Result<Self> {
+        let Value::String(s) = value else {
+            return Err(err("Expected a voxel channel name"));
+        };
+        match s.as_bytes().as_ref() {
+            b"SolidMaterial" => Ok(Self::Material),
+            b"SolidMaterialIndex" => Ok(Self::Index),
+            b"SolidOccupancy" => Ok(Self::Solid),
+            b"LiquidOccupancy" => Ok(Self::Liquid),
+            _ => Err(err("Unknown terrain voxel channel")),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Material => "SolidMaterial",
+            Self::Index => "SolidMaterialIndex",
+            Self::Solid => "SolidOccupancy",
+            Self::Liquid => "LiquidOccupancy",
+        }
+    }
+}
+
+// Keep the two occupancy channels independent until all requested updates
+// have been applied. In particular, updating a solid must not erase water
+// before we know whether the new solid occupancy is 1.
+#[derive(Clone, Copy)]
+struct Cell {
+    material: i32,
+    custom_slot: u8,
+    solid: u8,
+    liquid: u8,
+}
+
+impl Cell {
+    fn from_voxel(voxel: Option<&Voxel>) -> Self {
+        match voxel {
+            Some(v) if v.material != MATERIAL_WATER => Self {
+                material: v.material,
+                custom_slot: v.custom_slot,
+                solid: v.occupancy,
+                liquid: v.liquid,
+            },
+            _ => Self {
+                material: MATERIAL_AIR,
+                custom_slot: 0,
+                solid: 0,
+                liquid: voxel.map_or(0, |v| v.occupancy),
+            },
+        }
+    }
+
+    fn voxel(self) -> Voxel {
+        if self.material == MATERIAL_AIR || self.solid == 0 {
+            return if self.liquid > 0 {
+                Voxel::new(MATERIAL_WATER, self.liquid)
+            } else {
+                Voxel::new(MATERIAL_AIR, 0)
+            };
+        }
+        Voxel {
+            material: self.material,
+            occupancy: self.solid,
+            custom_slot: self.custom_slot,
+            liquid: if self.solid == 255 { 0 } else { self.liquid },
+        }
+    }
+
+    fn index(self) -> u8 {
+        if self.custom_slot != 0 {
+            self.custom_slot
+        } else {
+            terrain_materials::slot_for(self.material).unwrap_or(0)
+        }
+    }
+}
+
+struct Region {
+    start: [i32; 3],
+    size: [usize; 3],
+}
+
+impl Region {
+    fn parse(ctx: &WorldRef, id: &str, args: &MultiValue, method: &str) -> Result<Self> {
+        ensure_terrain_receiver(ctx, id)?;
+        if args.len() != 3 {
+            return Err(err(format!(
+                "{method} expects region, resolution and channels"
+            )));
+        }
+        check_resolution_four(&args[1], method)?;
+        let (start, size) = parse_region_cells(&args[0], method, true, MAX_READ_WRITE_CELLS)?;
+        Ok(Self { start, size })
+    }
+
+    fn at(&self, x: usize, y: usize, z: usize) -> [i32; 3] {
+        [
+            self.start[0] + x as i32,
+            self.start[1] + y as i32,
+            self.start[2] + z as i32,
+        ]
+    }
+
+    fn len(&self) -> usize {
+        self.size.iter().product()
+    }
+}
+
+pub(super) fn read(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result<MultiValue> {
+    let region = Region::parse(ctx, id, &args, "ReadVoxelChannels")?;
+    let Value::Table(names) = &args[2] else {
+        return Err(err("Expected a voxel channel array"));
+    };
+    let mut requested = Vec::with_capacity(4);
+    for i in 1..=names.raw_len() {
+        let channel = Channel::parse(&names.raw_get(i)?)?;
+        if !requested.contains(&channel) {
+            requested.push(channel);
+        }
+    }
+    let [nx, ny, nz] = region.size;
+    let result = lua.create_table_with_capacity(0, requested.len() + 1)?;
+    result.raw_set("Size", Vector::new(nx as f32, ny as f32, nz as f32))?;
+    let mut materials = HashMap::new();
+    with_grid(ctx, id, |grid| -> Result<()> {
+        for channel in requested {
+            let plane = lua.create_table_with_capacity(nx, 0)?;
+            for x in 0..nx {
+                let slab = lua.create_table_with_capacity(ny, 0)?;
+                for y in 0..ny {
+                    let row = lua.create_table_with_capacity(nz, 0)?;
+                    for z in 0..nz {
+                        let cell =
+                            Cell::from_voxel(grid.and_then(|g| g.cells.get(&region.at(x, y, z))));
+                        let value = match channel {
+                            Channel::Material => {
+                                let mat = cell.material;
+                                let cached = match materials.entry(mat) {
+                                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                                    std::collections::hash_map::Entry::Vacant(e) => e.insert(
+                                        enums::enum_item_by_value(lua, "Material", mat)?
+                                            .ok_or_else(|| err("Invalid terrain material"))?,
+                                    ),
+                                };
+                                Value::UserData(cached.clone())
+                            }
+                            Channel::Index => Value::Integer(cell.index().into()),
+                            Channel::Solid => Value::Number(f64::from(cell.solid) / 255.0),
+                            Channel::Liquid => Value::Number(f64::from(cell.liquid) / 255.0),
+                        };
+                        row.raw_set(z + 1, value)?;
+                    }
+                    slab.raw_set(y + 1, row)?;
+                }
+                plane.raw_set(x + 1, slab)?;
+            }
+            result.raw_set(channel.name(), plane)?;
+        }
+        Ok(())
+    })?;
+    Ok(single_return(Value::Table(result)))
+}
+
+fn array(value: Value, expected: usize) -> Result<Table> {
+    if let Value::Table(t) = value {
+        if t.raw_len() == expected {
+            return Ok(t);
+        }
+    }
+    Err(err("Voxel channel array dimension mismatch"))
+}
+
+fn occupancy(value: &Value) -> Result<u8> {
+    Ok((read_num_arg(value, "Voxel occupancy")?.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+pub(super) fn write(_lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result<MultiValue> {
+    let region = Region::parse(ctx, id, &args, "WriteVoxelChannels")?;
+    let Value::Table(input) = &args[2] else {
+        return Err(err("Expected a voxel channel dictionary"));
+    };
+    let [nx, ny, nz] = region.size;
+    let mut channels = Vec::with_capacity(4);
+    input.for_each::<Value, Value>(|key, plane| {
+        if matches!(&key,Value::String(s) if s.as_bytes().as_ref()==b"Size") {
+            return Ok(());
+        }
+        let channel = Channel::parse(&key)?;
+        channels.push((channel, array(plane, nx)?));
+        Ok(())
+    })?;
+    if channels.is_empty() {
+        return Err(err("Expected at least one voxel channel"));
+    }
+    if channels.iter().any(|(c, _)| *c == Channel::Material)
+        && channels.iter().any(|(c, _)| *c == Channel::Index)
+    {
+        return Err(err(
+            "Cannot write both SolidMaterial and SolidMaterialIndex",
+        ));
+    }
+    let mut slots = [None; 64];
+    let mut cells = Vec::with_capacity(region.len());
+    with_grid(ctx, id, |grid| {
+        for x in 0..nx {
+            for y in 0..ny {
+                for z in 0..nz {
+                    let pos = region.at(x, y, z);
+                    cells.push((pos, Cell::from_voxel(grid.and_then(|g| g.cells.get(&pos)))));
+                }
+            }
+        }
+    });
+    // Decode the whole request before editing the grid. A bad value in the
+    // last row must not leave the earlier rows modified.
+    for (channel, plane) in channels {
+        let mut out = cells.iter_mut();
+        for x in 1..=nx {
+            let slab = array(plane.raw_get(x)?, ny)?;
+            for y in 1..=ny {
+                let row = array(slab.raw_get(y)?, nz)?;
+                for z in 1..=nz {
+                    let (_, cell) = out.next().unwrap();
+                    let value: Value = row.raw_get(z)?;
+                    match channel {
+                        Channel::Material => {
+                            let mat = read_material_arg(&value, "SolidMaterial")?;
+                            if mat == MATERIAL_WATER || terrain_materials::slot_for(mat).is_none() {
+                                return Err(err("Expected a solid terrain material or Air"));
+                            }
+                            cell.material = mat;
+                            cell.custom_slot = 0;
+                        }
+                        Channel::Index => {
+                            let n = read_num_arg(&value, "SolidMaterialIndex")?;
+                            if n.fract() != 0.0
+                                || !(0.0..=f64::from(terrain_materials::LAST_SLOT)).contains(&n)
+                            {
+                                return Err(err("Invalid terrain material slot index"));
+                            }
+                            let index = n as u8;
+                            let material = match &mut slots[index as usize] {
+                                Some(m) => *m,
+                                entry @ None => *entry.insert(
+                                    terrain_materials::material_for_write(ctx, id, index)
+                                        .ok_or_else(|| {
+                                            err("Terrain material slot has not been set")
+                                        })?,
+                                ),
+                            };
+                            cell.material = if material == MATERIAL_WATER {
+                                MATERIAL_AIR
+                            } else {
+                                material
+                            };
+                            cell.custom_slot = if index >= terrain_materials::FIRST_CUSTOM {
+                                index
+                            } else {
+                                0
+                            };
+                        }
+                        Channel::Solid => cell.solid = occupancy(&value)?,
+                        Channel::Liquid => cell.liquid = occupancy(&value)?,
+                    }
+                }
+            }
+        }
+    }
+    commit_edits(ctx, id, cells.iter().map(|&(pos, c)| (pos, c.voxel())))?;
+    Ok(MultiValue::new())
+}
+
+// The legacy and channel APIs both update disjoint cells in one region.
+// Near the sparse limit, count removals and apply them before insertions
+// so a replacement can succeed even when the grid starts out full.
+pub(super) fn commit_edits(
+    ctx: &WorldRef,
+    id: &str,
+    edits: impl ExactSizeIterator<Item = ([i32; 3], Voxel)> + Clone,
+) -> Result<()> {
+    let occupied = |v: Voxel| v.material != MATERIAL_AIR && v.occupancy != 0;
+    let create = edits.clone().any(|(_, v)| occupied(v));
+    mutate_grid(ctx, id, create, |grid| {
+        if grid.len() + edits.len() > MAX_TERRAIN_CELLS {
+            let mut len = grid.len();
+            for (pos, v) in edits.clone() {
+                len -= usize::from(grid.cells.contains_key(&pos));
+                len += usize::from(occupied(v));
+            }
+            if len > MAX_TERRAIN_CELLS {
+                return Err(err("Terrain sparse voxel cell limit (65536) exceeded"));
+            }
+            for (pos, v) in edits.clone() {
+                if !occupied(v) {
+                    grid.set_cell(pos, v)?;
+                }
+            }
+            for (pos, v) in edits {
+                if occupied(v) {
+                    grid.set_cell(pos, v)?;
+                }
+            }
+        } else {
+            for (pos, v) in edits {
+                grid.set_cell(pos, v)?;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}

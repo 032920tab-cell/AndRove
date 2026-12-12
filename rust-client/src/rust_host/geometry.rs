@@ -5374,6 +5374,7 @@ group_methods!(
 pub(crate) mod terrain_voxels {
     use super::*;
     use std::collections::HashMap;
+    mod channels;
 
     const CELL_SIZE: f64 = 4.0;
     const HALF_CELL: f64 = 2.0;
@@ -5385,8 +5386,25 @@ pub(crate) mod terrain_voxels {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) struct Voxel {
+        // Material and occupancy are the legacy ReadVoxels / physics view.
+        // A water-only cell stores Water here. Mixed cells additionally
+        // carry liquid, and custom slots read as Grass in the legacy view.
         pub material: i32,
         pub occupancy: u8,
+        liquid: u8,
+        custom_slot: u8,
+    }
+
+    const _: () = assert!(std::mem::size_of::<Voxel>() == 8);
+
+    impl Voxel {
+        fn new(material: i32, occupancy: u8) -> Self {
+            Self { material, occupancy, liquid: 0, custom_slot: 0 }
+        }
+
+        fn matches_default(self, material: i32) -> bool {
+            self.custom_slot == 0 && self.material == material
+        }
     }
 
     #[derive(Default)]
@@ -5417,7 +5435,11 @@ pub(crate) mod terrain_voxels {
         }
 
         fn set_voxel(&mut self, cell: [i32; 3], material: i32, occupancy: u8) -> mlua::Result<()> {
-            if material == MATERIAL_AIR || occupancy == 0 {
+            self.set_cell(cell, Voxel::new(material, occupancy))
+        }
+
+        fn set_cell(&mut self, cell: [i32; 3], voxel: Voxel) -> mlua::Result<()> {
+            if voxel.material == MATERIAL_AIR || voxel.occupancy == 0 {
                 if self.cells.remove(&cell).is_some() {
                     if self.cells.is_empty() {
                         self.bounds_min = [0; 3];
@@ -5433,20 +5455,13 @@ pub(crate) mod terrain_voxels {
             }
             let was_empty = self.cells.is_empty();
             if let Some(existing) = self.cells.get_mut(&cell) {
-                existing.material = material;
-                existing.occupancy = occupancy;
+                *existing = voxel;
                 return Ok(());
             }
             if self.cells.len() >= MAX_TERRAIN_CELLS {
                 return Err(err("Terrain sparse voxel cell limit (65536) exceeded"));
             }
-            self.cells.insert(
-                cell,
-                Voxel {
-                    material,
-                    occupancy,
-                },
-            );
+            self.cells.insert(cell, voxel);
             if was_empty {
                 self.bounds_min = cell;
                 self.bounds_max = cell;
@@ -6737,8 +6752,11 @@ pub(crate) mod terrain_voxels {
         let mut c_min = [0i32; 3];
         let mut dims = [0usize; 3];
         for i in 0..3 {
-            let c0 = (low[i] / CELL_SIZE).floor();
-            let c1 = (high[i] / CELL_SIZE).ceil();
+            let c0 = low[i] / CELL_SIZE;
+            let c1 = high[i] / CELL_SIZE;
+            if c0.fract() != 0.0 || c1.fract() != 0.0 {
+                return Err(err(format!("{label} Region3 must be aligned to the voxel grid")));
+            }
             if !(-1_000_000_000.0..=1_000_000_000.0).contains(&c0)
                 || !(-1_000_000_000.0..=1_000_000_000.0).contains(&c1)
             {
@@ -6854,7 +6872,7 @@ pub(crate) mod terrain_voxels {
                                     c_min[1] + iy as i32,
                                     c_min[2] + iz as i32,
                                 ];
-                                if grid.cells.get(&cell).is_some_and(|v| v.material == src_mat) {
+                                if grid.cells.get(&cell).is_some_and(|v| v.matches_default(src_mat)) {
                                     grid.set_voxel(cell, MATERIAL_AIR, 0)?;
                                 }
                             }
@@ -6865,7 +6883,7 @@ pub(crate) mod terrain_voxels {
                         .cells
                         .iter()
                         .filter(|&(c, v)| {
-                            v.material == src_mat
+                            v.matches_default(src_mat)
                                 && c[0] >= c_min[0]
                                 && c[0] < c_max_excl[0]
                                 && c[1] >= c_min[1]
@@ -6891,7 +6909,7 @@ pub(crate) mod terrain_voxels {
                                     c_min[2] + iz as i32,
                                 ];
                                 if let Some(v) = grid.cells.get_mut(&cell) {
-                                    if v.material == src_mat {
+                                    if v.matches_default(src_mat) {
                                         v.material = dst_mat;
                                     }
                                 }
@@ -6900,7 +6918,7 @@ pub(crate) mod terrain_voxels {
                     }
                 } else {
                     for (c, v) in &mut grid.cells {
-                        if v.material == src_mat
+                        if v.matches_default(src_mat)
                             && c[0] >= c_min[0]
                             && c[0] < c_max_excl[0]
                             && c[1] >= c_min[1]
@@ -7017,7 +7035,6 @@ pub(crate) mod terrain_voxels {
         };
 
         let mut parsed = Vec::with_capacity(nx * ny * nz);
-        let mut any_non_air = false;
         for ix in 0..nx {
             let Value::Table(mx) = mats_tbl.raw_get::<Value>(ix + 1)? else {
                 return Err(err("WriteVoxels materials dimension mismatch"));
@@ -7042,20 +7059,15 @@ pub(crate) mod terrain_voxels {
                     } else {
                         (occ_f * 255.0).round() as u8
                     };
-                    if mat != MATERIAL_AIR && occ > 0 {
-                        any_non_air = true;
-                    }
-                    parsed.push(([c_min[0] + ix as i32, c_min[1] + iy as i32, c_min[2] + iz as i32], mat, occ));
+                    parsed.push((
+                        [c_min[0] + ix as i32, c_min[1] + iy as i32, c_min[2] + iz as i32],
+                        Voxel::new(mat, occ),
+                    ));
                 }
             }
         }
 
-        mutate_grid(ctx, id, any_non_air, |grid| {
-            for (cell, mat, occ) in parsed {
-                grid.set_voxel(cell, mat, occ)?;
-            }
-            Ok(())
-        })?;
+        channels::commit_edits(ctx, id, parsed.iter().copied())?;
         Ok(MultiValue::new())
     }
 
@@ -7182,6 +7194,8 @@ pub(crate) mod terrain_voxels {
             ("FillWedge", fill_wedge),
             ("FillRegion", fill_region),
             ("ReplaceMaterial", replace_material),
+            ("ReadVoxelChannels", channels::read),
+            ("WriteVoxelChannels", channels::write),
             ("ReadVoxels", read_voxels),
             ("WriteVoxels", write_voxels),
             ("Clear", clear_voxels),
