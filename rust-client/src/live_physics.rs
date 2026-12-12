@@ -1606,6 +1606,13 @@ fn is_descendant_memo<'v>(
             resolved = Some(found.map(|rest| step + rest));
             break;
         }
+        // Nested previews have their own physics space. This check comes
+        // after the memo hit so shared containers only need one class read.
+        if matches!(view.class_name(parent), Some("WorldModel" | "Workspace")) {
+            known.insert(parent, None);
+            resolved = Some(None);
+            break;
+        }
         path.push(parent);
         current = view.parent(parent);
     }
@@ -2047,7 +2054,11 @@ fn received_workspace_id<'a>(view: &'a WorldView, root: &str) -> Option<&'a str>
     let mut current = view.parent(root);
     for _ in 0..64 {
         let id = current?;
-        if view.class_name(id) == Some("Workspace") { return Some(id); }
+        match view.class_name(id) {
+            Some("Workspace") => return Some(id),
+            Some("WorldModel") => return None,
+            _ => {}
+        }
         current = view.parent(id);
     }
     None
@@ -3891,6 +3902,25 @@ mod tests {
             ("Part".into(), "BasePart".into()),
             ("SpawnLocation".into(), "Part".into()),
         ])
+    }
+
+    #[test]
+    fn nested_preview_is_not_a_received_floor_or_walk_target() {
+        let mut snapshot = received_world(7.).to_snapshot();
+        let nodes = snapshot["nodes"].as_array_mut().unwrap();
+        nodes.push(serde_json::json!({"id":"1:8","class_name":"WorldModel","parent":"1:4","properties":{}}));
+        nodes.push(serde_json::json!({"id":"1:9","class_name":"Folder","parent":"1:8","properties":{}}));
+        nodes.push(serde_json::json!({"id":"1:10","class_name":"Part","parent":"1:9","properties":{
+            "Anchored":true,"CanCollide":true,"Size":{"$vector3":[10,1,10]},
+            "CFrame":{"position":[0,3,0],"rotation_id":2}
+        }}));
+        let world = rove_client_core::world::WorldStore::from_snapshot(&snapshot).unwrap();
+        let parents = test_parents();
+        let view = world.view();
+        let surfaces = received_surfaces_excluding(&view, &parents, Some("1:3"), Some("1:6"));
+        assert_eq!(surfaces.len(), 1, "preview floor shouldn't collide");
+        let target = MoveToState { target: [0.;3], part: Some("1:10".into()), local: None, started_at: 1., sequence: 1 };
+        assert!(target.resolve(&view, &parents, "1:4").is_none());
     }
 
     #[test]

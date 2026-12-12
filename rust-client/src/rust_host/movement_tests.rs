@@ -846,6 +846,23 @@ fn move_to_reports_its_walking_direction_through_the_per_frame_zero_move() {
 }
 
 #[test]
+fn local_walk_target_inside_a_preview_is_unavailable_until_it_returns() {
+    let (lua, world) = runtime();
+    lua.load("h=game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid
+        t=workspace.Loose; h:MoveTo(Vector3.zero,t)
+        t.Parent=Instance.new('WorldModel',workspace)
+        t.Position=Vector3.new(37,0,0)").exec().unwrap();
+    super::flush_move_to_target(&lua, &world).unwrap();
+    let first = world.borrow_mut().effects.remove("movement_intents").unwrap();
+    assert_eq!(first[1]["kind"], "MoveToTarget");
+    assert!(first[1]["cframe"].is_null());
+    lua.load("t.Parent=workspace").exec().unwrap();
+    super::flush_move_to_target(&lua, &world).unwrap();
+    let resumed = world.borrow_mut().effects.remove("movement_intents").unwrap();
+    assert_eq!(resumed[0]["cframe"]["$cframe"]["position"], json!([37.,0.,0.]));
+}
+
+#[test]
 fn delayed_arrival_does_not_end_a_newer_walk() {
     let (lua, world) = runtime();
     lua.load("h=game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid
@@ -869,7 +886,7 @@ fn pivot_cancels_a_moving_part_watch_but_a_new_walk_survives() {
     lua.load("h=game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid
         t=workspace.Loose; h:MoveTo(Vector3.zero, t)
         h.Parent:PivotTo(CFrame.new(5,3,0))
-        t.Position=Vector3.new(30,0,0)").exec().unwrap();
+        t.Position=Vector3.new(36,0,0)").exec().unwrap();
     let commands = world.borrow_mut().effects.remove("movement_intents").unwrap();
     assert!(commands.as_array().unwrap().iter().any(|c| c["kind"] == "PivotTo"));
     super::flush_move_to_target(&lua, &world).unwrap();

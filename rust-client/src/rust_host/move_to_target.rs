@@ -37,14 +37,8 @@ pub(super) fn accepted(lua: &Lua, ctx: &WorldRef, intent: &Json, sequence: u64) 
 }
 
 fn workspace(ctx: &WorldRef, id: &str) -> Option<String> {
-    let mut at = id.to_owned();
-    for _ in 0..64 {
-        let w = ctx.borrow();
-        let node = w.nodes.get(&at).filter(|node| !node.destroyed)?;
-        if node.class_name == "Workspace" { return Some(at); }
-        at = w.nodes.parent(&at).flatten()?;
-    }
-    None
+    let root = crate::rust_host::joint_graph::world_root(ctx, id)?;
+    (ctx.borrow().nodes.class_name(&root) == Some("Workspace")).then_some(root)
 }
 
 pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
