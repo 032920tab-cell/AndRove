@@ -91,6 +91,7 @@ struct LocalPhysicsState {
     initial_scan_done: bool,
     idle_sequence: u64,
     idle_topology_revision: u64,
+    idle_header_epoch: u64,
     idle_node_count: usize,
     last_mutations_stamp: (usize, usize),
     last_intent_sequence: u64,
@@ -328,6 +329,7 @@ impl LocalPhysicsState {
         self.initial_scan_done = false;
         self.idle_sequence = u64::MAX;
         self.idle_topology_revision = u64::MAX;
+        self.idle_header_epoch = u64::MAX;
         self.idle_node_count = usize::MAX;
         self.last_mutations_stamp = (0, 0);
         self.last_intent_sequence = 0;
@@ -521,7 +523,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
     drop(state_app);
 
     let world_ptr = Rc::as_ptr(ctx) as usize;
-    let (sequence, topology_rev, node_count, mutations_stamp, intents_max_seq) = {
+    let (sequence, topology_rev, node_count, mutations_stamp, intents_max_seq, header_epoch) = {
         let w = ctx.borrow();
         let mut_stamp = w
             .effects
@@ -542,6 +544,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
             w.nodes.len(),
             mut_stamp,
             max_intent,
+            w.nodes.header_epoch(),
         )
     };
 
@@ -559,6 +562,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
                 || ctx.borrow().services.get("Workspace").is_some_and(|id| !st.active_touches.contains_key(id)))
             && st.idle_sequence == sequence
             && st.idle_topology_revision == topology_rev
+            && st.idle_header_epoch == header_epoch
             && st.idle_node_count == node_count
             && st.last_mutations_stamp == mutations_stamp
             && intents_max_seq <= st.last_intent_sequence
@@ -599,7 +603,28 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
     );
 
     let should_run = {
-        let st = state_rc.borrow();
+        let mut st = state_rc.borrow_mut();
+        // Movement queues and the mutation journal can still mention objects
+        // destroyed earlier this frame. Prune after harvesting, before deciding
+        // whether those ids warrant a full sweep of the map.
+        let w = ctx.borrow();
+        st.active_roots.retain(|id| w.nodes.is_live(id));
+        st.active_humanoids.retain(|id, _| w.nodes.is_live(id));
+        if st.idle_header_epoch != header_epoch {
+            st.idle_header_epoch = header_epoch;
+            st.local_owned_humanoids.retain(|id| w.nodes.is_live(id));
+            st.active_touches.retain(|root, pairs| {
+                if !w.nodes.is_live(root) {
+                    return false;
+                }
+                pairs.retain(|(a, b)| w.nodes.is_live(a) && w.nodes.is_live(b));
+                !pairs.is_empty()
+            });
+            if st.scan.as_ref().is_some_and(|scan| scan.key.3 != header_epoch) {
+                st.scan = None;
+                refresh_part_reads(ctx, &mut st);
+            }
+        }
         st.full_gravity_enabled
             || !st.active_roots.is_empty()
             || !st.active_humanoids.is_empty()
@@ -4104,6 +4129,30 @@ fn emit_humanoid_state_change(
     humanoid_state::emit(lua, ctx, hid, old, next)
 }
 
+/// Snapshot of the most recent solver contacts for a live part. Validate
+/// membership again because callbacks can reparent or destroy either end.
+pub(crate) fn touching_parts(lua: &Lua, ctx: &world::WorldRef, id: &str) -> Vec<String> {
+    let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else {
+        return Vec::new();
+    };
+    let state = state.0.borrow();
+    if state.world_ptr != Rc::as_ptr(ctx) as usize || !ctx.borrow().nodes.is_live(id) {
+        return Vec::new();
+    }
+    let Some(root) = joint_graph::world_root(ctx, id) else {
+        return Vec::new();
+    };
+    let Some(pairs) = state.active_touches.get(&root) else {
+        return Vec::new();
+    };
+    pairs.iter().filter_map(|(a, b)| {
+        let other = if a == id { b } else if b == id { a } else { return None };
+        (ctx.borrow().nodes.is_live(other)
+            && joint_graph::world_root(ctx, other).as_deref() == Some(root.as_str()))
+            .then(|| other.clone())
+    }).collect()
+}
+
 fn process_touch_events(
     lua: &Lua,
     ctx: &world::WorldRef,
@@ -5735,6 +5784,59 @@ mod tests {
             assert(table.concat(outside, ",") == "start", "workspace: "..table.concat(outside,","))
             assert(table.concat(inside, ",") == "start", "preview: "..table.concat(inside,","))
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn touching_parts_reads_current_pairs_in_both_directions() {
+        let (lua, _ctx, _sched) = setup_world(Vec::new());
+        lua.load(r#"
+            local a = Instance.new("Part", workspace)
+            a.Name = "Box"
+            a.Size = Vector3.new(2,2,2)
+            a.CFrame = CFrame.new(0,2,0)
+            local floor = workspace.Baseplate
+            assert(#a:GetTouchingParts() == 0)
+            workspace:StepPhysics(0.35)
+            local contacts = a:GetTouchingParts()
+            assert(#contacts == 1 and contacts[1] == floor, "missing floor")
+            assert(#floor:GetTouchingParts() == 1 and floor:GetTouchingParts()[1] == a)
+            contacts[1] = nil
+            assert(#a:GetTouchingParts() == 1, "query must return a copy")
+            a.Parent = Instance.new("WorldModel", workspace)
+            assert(#floor:GetTouchingParts() == 0 and #a:GetTouchingParts() == 0, "cross-world hit")
+            a.Parent = workspace
+            a.CFrame = CFrame.new(0,8,0)
+            workspace:StepPhysics(0.01)
+            assert(#a:GetTouchingParts() == 0 and #floor:GetTouchingParts() == 0)
+            workspace:StepPhysics(0.45)
+            assert(#floor:GetTouchingParts() == 1)
+            a:Destroy()
+            assert(#floor:GetTouchingParts() == 0 and #a:GetTouchingParts() == 0)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn destroyed_bodies_leave_no_awake_controllers_roots_or_contacts() {
+        let (lua, ctx, sched) = hero_world();
+        lua.load(r#"
+            workspace.Hero.Humanoid:MoveTo(Vector3.new(30,3,0))
+            ball = Instance.new("Part", workspace)
+            ball.CFrame = CFrame.new(15,20,0)
+            ball.AssemblyLinearVelocity = Vector3.new(1,2,3)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        let state = ensure_state(&lua);
+        assert!(!state.borrow().active_roots.is_empty());
+        assert!(state.borrow().active_humanoids.contains_key("hum"));
+        assert!(state.borrow().local_owned_humanoids.contains("hum"));
+        lua.load("workspace.Hero:Destroy(); ball:Destroy()").exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        let state = state.borrow();
+        assert!(state.active_roots.is_empty(), "{:?}", state.active_roots);
+        assert!(state.active_humanoids.is_empty());
+        assert!(state.local_owned_humanoids.is_empty());
+        assert!(state.active_touches.is_empty());
+        assert!(!state.parts.contains_key("hrp"));
     }
 
     #[test]

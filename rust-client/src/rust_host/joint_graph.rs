@@ -1886,51 +1886,16 @@ pub(crate) fn install(ctx: &WorldRef) {
     world::register_method(ctx, "BasePart", "GetJoints", |lua, ctx, id, args| {
         query(lua, ctx, id, args, true)
     });
-    // Touching parts come from the local solver's contact samples plus any
-    // touching can-collide joints; an empty list is the honest fallback.
+    // Contact events and queries read the same solver sample. A weld alone
+    // is not evidence that two bodies touch.
     world::register_method(ctx, "BasePart", "GetTouchingParts", |lua, ctx, id, _args| {
         if !world::is_a(ctx, id, "BasePart") {
             return Err(err("GetTouchingParts requires a BasePart"));
         }
-        // Parts joined by a touching wrist/hinge are what the engine reports;
-        // an empty list is the honest fallback without solver contacts.
-        let table = lua.create_table()?;
-        let mut index = 0;
-        let mut seen = std::collections::HashSet::new();
-        for (part, joint) in query(lua, ctx, id, MultiValue::new(), true)?
-            .into_iter()
-            .filter_map(|v| world::instance_id(&v).map(|j| (v, j)))
-        {
-            let _ = part;
-            let other = {
-                let w = ctx.borrow();
-                if w.nodes.class_name(&joint) == Some("NoCollisionConstraint") {
-                    None
-                } else if let Some(n) = w.nodes.peek(&joint) {
-                    n.properties
-                        .get("Part1")
-                        .or_else(|| n.properties.get("Part0"))
-                        .and_then(|v| v.get("$ref"))
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                } else {
-                    w.nodes
-                        .projected(&joint)
-                        .and_then(|p| {
-                            p.property("Part1")
-                                .ok()
-                                .flatten()
-                                .or_else(|| p.property("Part0").ok().flatten())
-                        })
-                        .and_then(|v| v.get("$ref").and_then(serde_json::Value::as_str).map(str::to_owned))
-                }
-            };
-            if let Some(other) = other {
-                if other != id && seen.insert(other.clone()) {
-                    index += 1;
-                    table.set(index, world::instance(lua, ctx, &other)?)?;
-                }
-            }
+        let ids = super::frame_phases::local_physics::touching_parts(lua, ctx, id);
+        let table = lua.create_table_with_capacity(ids.len(), 0)?;
+        for (index, other) in ids.iter().enumerate() {
+            table.raw_set(index + 1, world::instance(lua, ctx, other)?)?;
         }
         Ok(MultiValue::from_vec(vec![Value::Table(table)]))
     });
