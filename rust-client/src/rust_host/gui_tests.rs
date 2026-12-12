@@ -1765,6 +1765,51 @@ fn projected_ui_constraints_and_page_table_layouts_do_not_materialize_node_wrapp
 }
 
 #[test]
+fn gui_inset_areas_are_relative_to_the_core_origin_and_follow_the_display() {
+    let (lua, ctx, _sched) = setup_lua_gui_world();
+    ctx.borrow_mut().snapshot["display"] = json!({
+        "size":[851,392], "device_insets":[59,0,59,21],
+        "core_insets":[59,58,59,21], "topbar_insets":[163,4,62,338]
+    });
+    lua.load(r#"
+        gs = game:GetService("GuiService")
+        mode = Enum.ScreenInsets
+        local function check(kind, x0, y0, x1, y1)
+            local area = gs:GetInsetArea(kind)
+            assert(typeof(area)=="Rect")
+            assert(area.Min == Vector2.new(x0,y0) and area.Max == Vector2.new(x1,y1), tostring(area))
+            local sg = Instance.new("ScreenGui", game:GetService("Players").tester.PlayerGui)
+            sg.ScreenInsets = kind
+            assert(sg.AbsolutePosition == area.Min and sg.AbsoluteSize == area.Max - area.Min)
+        end
+        check(mode.None,-59,-58,792,334)
+        check(mode.DeviceSafeInsets,0,-58,733,313)
+        check(mode.CoreUISafeInsets,0,0,733,313)
+        check(mode.TopbarSafeInsets,104,-54,730,-4)
+        assert(not pcall(function() gs:GetInsetArea(Enum.KeyCode.Space) end))
+    "#).exec().unwrap();
+    ctx.borrow_mut().snapshot["display"] = json!({"size":[900,650],"core_insets":[0,58,0,0]});
+    lua.load(r#"
+        local area = gs:GetInsetArea(mode.TopbarSafeInsets)
+        assert(area.Min == Vector2.new(104,-58) and area.Max == Vector2.new(900,0))
+        assert(gs:GetInsetArea(mode.CoreUISafeInsets).Max == Vector2.new(900,592))
+    "#).exec().unwrap();
+}
+
+#[test]
+fn gui_gameplay_paused_notifications_can_be_disabled_and_reenabled() {
+    let (lua, _ctx, _sched) = setup_lua_gui_world();
+    lua.load(r#"
+        local gs = game:GetService("GuiService")
+        assert(gs:GetGameplayPausedNotificationEnabled() == true)
+        gs:SetGameplayPausedNotificationEnabled(false)
+        assert(game.GuiService:GetGameplayPausedNotificationEnabled() == false)
+        gs:SetGameplayPausedNotificationEnabled(true)
+        assert(gs:GetGameplayPausedNotificationEnabled() == true)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn topbar_safe_insets_use_the_topbar_area_when_the_host_gives_none() {
     // HD Admin's topbar icons (TopbarPlus) size a ScreenGui with
     // ScreenInsets = TopbarSafeInsets; that used to error.

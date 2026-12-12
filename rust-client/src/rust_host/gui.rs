@@ -165,7 +165,9 @@ impl DisplayInfo {
         Self {
             size,
             device_insets: Self::parse_insets(display.get("device_insets")).unwrap_or([0.; 4]),
-            core_insets: Self::parse_insets(display.get("core_insets")).unwrap_or([0.; 4]),
+            core_insets: Self::parse_insets(display.get("core_insets"))
+                .or_else(|| Self::parse_insets(display.get("device_insets")))
+                .unwrap_or([0.; 4]),
             topbar_insets: Self::parse_insets(display.get("topbar_insets")),
         }
     }
@@ -178,6 +180,25 @@ impl DisplayInfo {
         let bar = self.core_insets[1];
         let left = if bar > 0. { TOPBAR_MENU_WIDTH.min(width) } else { 0. };
         [left, 0., 0., (height - bar).max(0.)]
+    }
+
+    /// ScreenGui layout and GuiService:GetInsetArea use the same origin:
+    /// (0, 0) is the top left of the CoreUISafeInsets region.
+    fn inset_area(&self, mode: i64) -> Result<[f64; 4], String> {
+        let m = match mode {
+            0 => [0.; 4],
+            1 => self.device_insets,
+            2 => self.core_insets,
+            3 => self.topbar_insets.unwrap_or_else(|| self.topbar_area_insets()),
+            _ => return Err("unknown ScreenInsets value".into()),
+        };
+        let [w, h] = self.size.unwrap_or([0., 0.]);
+        Ok([
+            m[0] - self.core_insets[0],
+            m[1] - self.core_insets[1],
+            (w - m[0] - m[2]).max(0.),
+            (h - m[1] - m[3]).max(0.),
+        ])
     }
 
     fn from_world(world: &world::World) -> Self {
@@ -1760,19 +1781,9 @@ fn compute_box_uncached(
                         }
                     })
                 };
-                let m = match mode {
-                    0 => [0.; 4],
-                    1 => display.device_insets,
-                    2 => display.core_insets,
-                    3 => display.topbar_insets.unwrap_or_else(|| display.topbar_area_insets()),
-                    _ => return Err("unknown ScreenInsets value".into()),
-                };
-                let c = display.core_insets;
+                let [x, y, width, height] = display.inset_area(mode)?;
                 b = Box2 {
-                    x: m[0] - c[0],
-                    y: m[1] - c[1],
-                    w: (w - m[0] - m[2]).max(0.),
-                    h: (h - m[1] - m[3]).max(0.),
+                    x, y, w: width, h: height,
                     scale: screen_scale,
                     attached: w > 0. && h > 0.,
                     ..Box2::default()
@@ -4227,6 +4238,19 @@ fn is_ten_foot_interface(
 const HEADLESS_CORE_INSETS: [f64; 4] = [0., 58., 0., 0.];
 const TOPBAR_MENU_WIDTH: f64 = 104.;
 
+fn get_inset_area(
+    lua: &mlua::Lua,
+    ctx: &WorldRef,
+    _id: &str,
+    args: mlua::MultiValue,
+) -> mlua::Result<mlua::MultiValue> {
+    let mode = super::enums::cast_enum_arg(lua, "ScreenInsets", args.front(), 1)?;
+    let display = DisplayInfo::from_world(&ctx.borrow());
+    let [x, y, w, h] = display.inset_area(i64::from(mode)).map_err(mlua::Error::RuntimeError)?;
+    let rect = json!({"$rect":[{"$vector2":[x,y]},{"$vector2":[x+w,y+h]}]});
+    Ok(mlua::MultiValue::from_vec(vec![super::values::from_json(lua, &rect)?]))
+}
+
 fn get_gui_inset(
     lua: &mlua::Lua,
     ctx: &WorldRef,
@@ -4236,15 +4260,7 @@ fn get_gui_inset(
     if !class_is(ctx, id, "GuiService") {
         return Err(err("GetGuiInset requires GuiService"));
     }
-    let insets = {
-        let world = ctx.borrow();
-        match world.snapshot.get("display") {
-            Some(d) => DisplayInfo::parse_insets(d.get("core_insets"))
-                .or_else(|| DisplayInfo::parse_insets(d.get("device_insets")))
-                .unwrap_or([0.; 4]),
-            None => HEADLESS_CORE_INSETS,
-        }
-    };
+    let insets = DisplayInfo::from_world(&ctx.borrow()).core_insets;
     Ok(mlua::MultiValue::from_vec(vec![
         super::values::from_json(lua, &json!({"$vector2":[insets[0],insets[1]]}))?,
         super::values::from_json(lua, &json!({"$vector2":[insets[2],insets[3]]}))?,
@@ -5068,6 +5084,19 @@ pub fn install(lua: &mlua::Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_getter(ctx, "SelectedObject", get_gui_service_selected_object);
     world::register_setter(ctx, "SelectedObject", set_gui_service_selected_object);
     world::register_method(ctx, "GuiService", "GetGuiInset", get_gui_inset);
+    world::register_method(ctx, "GuiService", "GetInsetArea", get_inset_area);
+    let notify = Rc::new(std::cell::Cell::new(true));
+    let read_notify = notify.clone();
+    world::register_method_closure(ctx, "GuiService", "GetGameplayPausedNotificationEnabled", move |_, _, _, _| {
+        Ok(mlua::MultiValue::from_vec(vec![mlua::Value::Boolean(read_notify.get())]))
+    });
+    world::register_method_closure(ctx, "GuiService", "SetGameplayPausedNotificationEnabled", move |_, _, _, args| {
+        let Some(mlua::Value::Boolean(value)) = args.front() else {
+            return Err(err("Argument 1 missing or nil"));
+        };
+        notify.set(*value);
+        Ok(mlua::MultiValue::new())
+    });
     world::register_method(
         ctx,
         "GuiService",
@@ -5075,7 +5104,6 @@ pub fn install(lua: &mlua::Lua, ctx: &WorldRef) -> mlua::Result<()> {
         get_screen_resolution,
     );
     for name in [
-        "SetGameplayPausedNotificationEnabled",
         "SetMenuIsOpen",
         "SetEmotesMenuOpen",
         "SetBadgeVisibility",
