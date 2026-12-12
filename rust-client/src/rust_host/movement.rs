@@ -32,6 +32,16 @@ pub(super) mod humanoid_facing;
 #[path = "move_to_target.rs"]
 mod move_to_target;
 pub(crate) use move_to_target::flush as flush_move_to_target;
+
+/// The in-VM solver can drive a local character without a separate feedback
+/// loop. Finish its tracking before invoking MoveToFinished listeners.
+pub(crate) fn finish_local_walk(ctx: &WorldRef, id: &str, sequence: u64) -> mlua::Result<()> {
+    if humanoid_move_observation::active_walk(ctx, id) == Some(sequence) {
+        humanoid_move_observation::end_move_to(ctx, id)?;
+        world::set_engine_property(ctx, id, "__HumanoidMoveToFeedback", json!(sequence), None)?;
+    }
+    Ok(())
+}
 #[path = "model_pivots.rs"]
 mod pivots;
 #[path = "tool_grip.rs"]

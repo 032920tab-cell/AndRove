@@ -37,6 +37,8 @@ fn set(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Json) -> mlua::Res
     if let Some((player, character)) = binding {
         queue_intent(lua, ctx, json!({"kind":"CancelMoveTo","instance_id":id,
             "player_id":player,"character_id":character,"property":key}))?;
+    } else if changed && !world::uses_actor_namespace(ctx) {
+        crate::rust_host::frame_phases::local_physics::cancel_local_walk(lua, ctx, id);
     }
     Ok(true)
 }

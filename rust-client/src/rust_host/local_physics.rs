@@ -70,6 +70,7 @@ struct LocalPhysicsRef(Rc<RefCell<LocalPhysicsState>>);
 
 #[derive(Clone, Debug)]
 struct MoveToGoal {
+    sequence: u64,
     point: [f64; 3],
     part_id: Option<String>,
     elapsed: f64,
@@ -482,10 +483,7 @@ fn step_physics_method(
     let state_ref = ensure_state(lua);
     {
         let mut st = state_ref.borrow_mut();
-        let world_ptr = Rc::as_ptr(ctx) as usize;
-        if st.world_ptr != world_ptr {
-            st.reset_for_world(world_ptr);
-        }
+        prepare_commands(ctx, &mut st);
     }
     run_simulation(
         lua,
@@ -758,37 +756,46 @@ fn resolve_character_root(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
-fn harvest_activity(
+// Explicit steps can run before the first automatic frame. Observe the same
+// ordered command stream in both paths without consuming it for other readers.
+fn prepare_commands(ctx: &world::WorldRef, state: &mut LocalPhysicsState) {
+    let world_ptr = Rc::as_ptr(ctx) as usize;
+    if state.world_ptr != world_ptr {
+        state.reset_for_world(world_ptr);
+    }
+    let excluded = live_detached_character_root(ctx, state);
+    observe_commands(ctx, state, excluded.as_ref());
+}
+
+// Standalone NPCs do not send CancelMoveTo. Apply edits in command order:
+// stop only a walk, leaving a newer manual Move untouched.
+pub(crate) fn cancel_local_walk(lua: &Lua, ctx: &world::WorldRef, id: &str) {
+    let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
+    let mut state = state.0.borrow_mut();
+    prepare_commands(ctx, &mut state);
+    if state.active_humanoids.get_mut(id).and_then(|c| c.move_to.take()).is_some() {
+        clear_walk_input(ctx, id);
+    }
+}
+
+fn observe_commands(
     ctx: &world::WorldRef,
     state: &mut LocalPhysicsState,
-    workspace_id: &str,
     excluded: Option<&ExcludedLiveCharacter>,
-    sequence: u64,
-    topology_rev: u64,
-    node_count: usize,
-    mutations_stamp: (usize, usize),
 ) {
     let excluded_root = excluded.and_then(|e| e.root_id.as_deref());
     let excluded_hum = excluded.and_then(|e| e.humanoid_id.as_deref());
 
-    // 1. Observe new movement_intents without consuming them.
     let new_intents: Vec<Json> = {
         let w = ctx.borrow();
-        w.effects
-            .get("movement_intents")
-            .and_then(Json::as_array)
-            .map(|intents| {
-                intents
-                    .iter()
-                    .filter(|i| {
-                        i.get("sequence").and_then(Json::as_u64).unwrap_or(0)
-                            > state.last_intent_sequence
-                    })
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
+        let Some(rows) = w.effects.get("movement_intents").and_then(Json::as_array) else { return };
+        if rows.last().and_then(|row| row["sequence"].as_u64()).unwrap_or(0) <= state.last_intent_sequence {
+            return;
+        }
+        rows.iter()
+            .filter(|row| row["sequence"].as_u64().unwrap_or(0) > state.last_intent_sequence)
+            .cloned()
+            .collect()
     };
     for intent in &new_intents {
         let seq = intent.get("sequence").and_then(Json::as_u64).unwrap_or(0);
@@ -816,12 +823,37 @@ fn harvest_activity(
         };
         if let Some(hid) = target_hum {
             if excluded_hum != Some(hid.as_str()) {
+                if kind == "CancelMoveTo"
+                    && state.active_humanoids.get(&hid).is_some_and(|c| c.move_to.is_some())
+                    // Move writes input immediately. An older queued cancel
+                    // must not zero the newer command before its turn.
+                    && world::get_property(ctx, &hid, "__HumanoidMoveSequence")
+                        .ok().and_then(|v| v.as_u64()).is_none_or(|newest| newest <= seq)
+                {
+                    clear_walk_input(ctx, &hid);
+                }
                 apply_humanoid_intent(state, &hid, kind, intent);
             }
         } else if kind == "AssemblyLinearVelocity" && excluded_root != Some(inst_id) {
             state.active_roots.insert(inst_id.to_owned());
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn harvest_activity(
+    ctx: &world::WorldRef,
+    state: &mut LocalPhysicsState,
+    workspace_id: &str,
+    excluded: Option<&ExcludedLiveCharacter>,
+    sequence: u64,
+    topology_rev: u64,
+    node_count: usize,
+    mutations_stamp: (usize, usize),
+) {
+    let excluded_root = excluded.and_then(|e| e.root_id.as_deref());
+    let excluded_hum = excluded.and_then(|e| e.humanoid_id.as_deref());
+    observe_commands(ctx, state, excluded);
 
     // 2. Check cached mover/constraint instances (`NodeMap::class_ids_any` is cached!).
     let mover_ids = ctx.borrow().nodes.class_ids_unordered(MOVER_CLASSES);
@@ -949,6 +981,7 @@ fn apply_humanoid_intent(
                     .and_then(Json::as_str)
                     .map(str::to_owned);
                 entry.move_to = Some(MoveToGoal {
+                    sequence: intent["sequence"].as_u64().unwrap_or(0),
                     point: pt,
                     part_id,
                     elapsed: 0.0,
@@ -1939,7 +1972,7 @@ fn run_simulation(
                 Some(&cid),
                 &colliders,
             );
-            let move_finished: Option<bool>;
+            let move_finished: Option<(u64, bool)>;
             {
                 let mut st = state_rc.borrow_mut();
                 st.local_owned_humanoids.insert(hid.clone());
@@ -1970,7 +2003,8 @@ fn run_simulation(
             if read_bool(ctx, &hid, "Jump") == Some(true) {
                 let _ = world::set_engine_property(ctx, &hid, "Jump", json!(false), None);
             }
-            if let Some(reached) = move_finished {
+            if let Some((sequence, reached)) = move_finished {
+                crate::rust_host::movement::finish_local_walk(ctx, &hid, sequence)?;
                 let _ = world::set_engine_property(
                     ctx,
                     &hid,
@@ -3900,7 +3934,7 @@ fn prepare_humanoid_controls(
     dt: f64,
     grounded: bool,
     in_physics_state: bool,
-) -> (Option<[f64; 2]>, Option<f64>, Option<bool>) {
+) -> (Option<[f64; 2]>, Option<f64>, Option<(u64, bool)>) {
     let health = read_number(ctx, hid, "Health").unwrap_or(100.0);
     let sit = read_bool(ctx, hid, "Sit").unwrap_or(false);
     let platform_stand = read_bool(ctx, hid, "PlatformStand").unwrap_or(false);
@@ -3910,9 +3944,10 @@ fn prepare_humanoid_controls(
     if let Some(goal) = ctrl.move_to.as_mut() {
         goal.elapsed += dt;
         if goal.elapsed >= MOVE_TO_TIMEOUT_SECONDS {
+            let sequence = goal.sequence;
             ctrl.move_to = None;
             // The time limit still applies when the controller cannot walk.
-            return (controller_stop, None, Some(false));
+            return (controller_stop, None, Some((sequence, false)));
         }
     }
     if health <= 0.0 || sit || platform_stand || in_physics_state {
@@ -3926,7 +3961,7 @@ fn prepare_humanoid_controls(
         .unwrap_or(DEFAULT_WALK_SPEED)
         .clamp(0.0, 10_000.0);
 
-    let mut finished: Option<bool> = None;
+    let mut finished = None;
     let walk_vel;
 
     if let Some(goal) = ctrl.move_to.as_ref() {
@@ -3936,8 +3971,8 @@ fn prepare_humanoid_controls(
             let dz = target[2] - root_pos[2];
             let dist = dx.hypot(dz);
             if dist <= MOVE_TO_ARRIVAL_RADIUS {
+                finished = Some((goal.sequence, true));
                 ctrl.move_to = None;
-                finished = Some(true);
                 walk_vel = Some([0.0, 0.0]);
             } else {
                 let ux = dx / dist;
@@ -3992,7 +4027,7 @@ fn finalize_humanoid_step(
     hid: &str,
 ) -> mlua::Result<()> {
     // Check if character arrived within 1.5 studs during this step's integration!
-    let mut arrived_after_step = false;
+    let mut arrival = None;
     {
         let mut st = state_rc.borrow_mut();
         if let Some(ctrl) = st.active_humanoids.get_mut(hid) {
@@ -4001,15 +4036,17 @@ fn finalize_humanoid_step(
                 if let Some(target) = resolve_move_to_goal(ctx, hid, goal) {
                     let dist = (target[0] - asm.pos[0]).hypot(target[2] - asm.pos[2]);
                     if dist <= MOVE_TO_ARRIVAL_RADIUS {
+                        arrival = Some(goal.sequence);
                         ctrl.move_to = None;
-                        arrived_after_step = true;
                     }
                 }
             }
         }
     }
 
-    if arrived_after_step {
+    let arrived_after_step = arrival.is_some();
+    if let Some(sequence) = arrival {
+        crate::rust_host::movement::finish_local_walk(ctx, hid, sequence)?;
         world::set_engine_property(
             ctx,
             hid,
@@ -5665,6 +5702,78 @@ mod tests {
             assert((root.Position - Vector3.new(4.5,3,6)).Magnitude < 0.01)
             assert(workspace.Hero.Humanoid.MoveDirection.Magnitude == 0)
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn explicit_step_observes_walk_commands_exactly_once_before_auto() {
+        let (lua, ctx, sched) = hero_world();
+        lua.load(r#"
+            results = {}
+            local h = workspace.Hero.Humanoid
+            local r = workspace.Hero.HumanoidRootPart
+            h.MoveToFinished:Connect(function(ok) table.insert(results, ok) end)
+            h:MoveTo(Vector3.new(4,3,0))
+            workspace:StepPhysics(0.1, {r})
+            assert(math.abs(r.Position.X - 2) < 0.01, tostring(r.Position))
+            workspace:StepPhysics(0.1, {r})
+            assert(math.abs(r.Position.X - 4) < 0.01)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 4, 0.1);
+        lua.load("assert(#results == 1 and results[1])").exec().unwrap();
+    }
+
+    #[test]
+    fn standalone_player_clears_walk_tracking_after_completion_and_cancel() {
+        let (lua, ctx, sched) = hero_world();
+        ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":1,"actions":[
+            {"kind":"create","sequence":1,"node":{"id":"pl","class_name":"Player","name":"HeroPlayer",
+                "parent":"players","properties":{"Character":{"$ref":"char"}}}}
+        ]}), None).unwrap();
+        ctx.borrow_mut().snapshot["local_player"] = json!("pl");
+        lua.load(r#"
+            h = workspace.Hero.Humanoid
+            r = workspace.Hero.HumanoidRootPart
+            h:MoveTo(Vector3.new(4,3,0), workspace.Baseplate)
+            workspace:StepPhysics(0.2)
+            assert(math.abs(r.Position.X-4)<0.01)
+        "#).exec().unwrap();
+        assert_eq!(world::get_property(&ctx, "hum", "__HumanoidMoveToActive").unwrap(), Json::Null);
+        lua.load("h:MoveTo(Vector3.new(50,3,0))").exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 0.1);
+        lua.load("last=r.Position.X; h.WalkToPoint=Vector3.zero; h:Move(-Vector3.xAxis)").exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 1, 0.1);
+        lua.load("assert(r.Position.X < last-1.9 and h.MoveDirection == -Vector3.xAxis)").exec().unwrap();
+    }
+
+    #[test]
+    fn standalone_destination_edits_stop_pending_and_active_walks_but_not_manual_input() {
+        let (lua, ctx, sched) = hero_world();
+        lua.load(r#"
+            h = workspace.Hero.Humanoid
+            r = workspace.Hero.HumanoidRootPart
+            h:MoveTo(Vector3.new(50,3,0))
+            h.WalkToPoint = Vector3.new(20,3,0)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 0.1);
+        lua.load(r#"
+            assert(r.Position.X == 0, "queued walk ignored target edit")
+            h:MoveTo(Vector3.new(50,3,0))
+            h.WalkToPoint = h.WalkToPoint
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 0.1);
+        lua.load(r#"
+            assert(r.Position.X > 3.9)
+            last = r.Position.X
+            h.WalkToPart = workspace.Baseplate
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 0.1);
+        lua.load(r#"
+            assert(r.Position.X == last and h.MoveDirection == Vector3.zero)
+            h:Move(Vector3.xAxis)
+            h.WalkToPart = nil
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 1, 0.1);
+        lua.load("assert(r.Position.X > last + 1.9)").exec().unwrap();
     }
 
     #[test]
