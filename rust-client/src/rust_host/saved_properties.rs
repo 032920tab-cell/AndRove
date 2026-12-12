@@ -283,33 +283,7 @@ pub(super) fn read(
     }
 }
 
-/// `HumanoidDescription:SetEmotes` / `GetEmotes` and their equipped counterparts. The
-/// emotes are kept on the instance for the getters; the stored `EmotesDataInternal` text is
-/// left as it is, since its format is Roblox's own.
-pub(super) fn install_emotes(ctx: &WorldRef) {
-    fn emotes(lua: &Lua, ctx: &WorldRef, id: &str, args: mlua::MultiValue, slot: &str, set: bool) -> mlua::Result<mlua::MultiValue> {
-        if !world::is_a(ctx, id, "HumanoidDescription") {
-            return Err(mlua::Error::RuntimeError("expected a HumanoidDescription".into()));
-        }
-        if set {
-            let value = args.into_iter().next().unwrap_or(Value::Nil);
-            if !matches!(value, Value::Table(_)) {
-                return Err(mlua::Error::RuntimeError("emotes must be a table".into()));
-            }
-            let json = super::values::json_encode_lenient(lua, &value)?;
-            world::set_engine_property(ctx, id, slot, json, None)?;
-            return Ok(mlua::MultiValue::new());
-        }
-        let value = match world::stored_property(ctx, id, slot) {
-            Some(json) => super::values::from_json(lua, &json)?,
-            None => Value::Table(lua.create_table()?),
-        };
-        Ok(mlua::MultiValue::from_vec(vec![value]))
-    }
-    world::register_method(ctx, "HumanoidDescription", "SetEmotes", |lua, ctx, id, args| emotes(lua, ctx, id, args, "__RoveEmotes", true));
-    world::register_method(ctx, "HumanoidDescription", "GetEmotes", |lua, ctx, id, args| emotes(lua, ctx, id, args, "__RoveEmotes", false));
-    world::register_method(ctx, "HumanoidDescription", "SetEquippedEmotes", |lua, ctx, id, args| emotes(lua, ctx, id, args, "__RoveEquippedEmotes", true));
-    world::register_method(ctx, "HumanoidDescription", "GetEquippedEmotes", |lua, ctx, id, args| emotes(lua, ctx, id, args, "__RoveEquippedEmotes", false));
+pub(super) fn install_accessories(ctx: &WorldRef) {
     world::register_method(ctx, "HumanoidDescription", "GetAccessories", get_accessories);
     world::register_method(ctx, "HumanoidDescription", "SetAccessories", set_accessories);
 }

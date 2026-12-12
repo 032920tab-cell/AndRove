@@ -16,6 +16,92 @@ fn fixture() -> WorldRef {
 }
 
 #[test]
+fn description_emotes_are_snapshots_and_changed_events_have_normalized_records() -> mlua::Result<()> {
+    use std::time::{Duration, Instant};
+
+    let lua = Lua::new();
+    let world = fixture();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::install_bindings(&lua, &world)?;
+    lua.load(
+        r#"
+        desc = Instance.new("HumanoidDescription")
+        changes, equipped = {}, {}
+        desc.EmotesChanged:Connect(function(t) table.insert(changes, t) end)
+        desc.EquippedEmotesChanged:Connect(function(t) table.insert(equipped, t) end)
+        assert(next(desc:GetEmotes()) == nil and next(desc:GetEquippedEmotes()) == nil)
+        desc:RemoveEmote("Absent")
+        local source = {Salute = {3360689775}, Agree = {4849487550}}
+        desc:SetEmotes(source)
+        source.Salute[1] = 5
+        desc:AddEmote("Salute", 4849495710)
+        local emotes = desc:GetEmotes()
+        assert(#emotes.Salute == 2 and emotes.Salute[1] == 3360689775 and emotes.Salute[2] == 4849495710)
+        emotes.Salute[1] = 6
+        desc:AddEmote("Agree", 4849487550)
+        desc:SetEquippedEmotes({"Salute", "Agree"})
+        local slots = desc:GetEquippedEmotes()
+        assert(slots[1].Slot == 1 and slots[1].Name == "Salute")
+        assert(slots[2].Slot == 2 and slots[2].Name == "Agree")
+        slots[1].Name = "Other"
+        assert(desc:GetEquippedEmotes()[1].Name == "Salute")
+        desc:SetEquippedEmotes({{Name = "Agree", Slot = 4}})
+        local copy = desc:Clone()
+        desc:RemoveEmote("Salute")
+        desc:RemoveEmote("Salute")
+        assert(desc:GetEmotes().Salute == nil and desc:GetEmotes().Agree[1] == 4849487550)
+        assert(copy:GetEmotes().Salute[1] == 3360689775)
+        assert(copy:GetEquippedEmotes()[1].Slot == 4)
+        desc:SetEquippedEmotes({})
+        assert(next(desc:GetEquippedEmotes()) == nil)
+    "#,
+    )
+    .exec()?;
+    let step = super::scheduler::step(&lua, &queue, Instant::now(), Duration::from_secs(1));
+    assert!(step.errors.is_empty(), "{:?}", step.errors);
+    lua.load(
+        r#"
+        assert(#changes == 4 and #equipped == 3)
+        assert(#changes[1].Salute == 1 and changes[1].Salute[1] == 3360689775)
+        assert(#changes[2].Salute == 2 and changes[2].Salute[1] == 3360689775)
+        assert(changes[3].Agree[1] == 4849487550 and changes[4].Salute == nil)
+        changes[4].Agree[1] = 0
+        assert(desc:GetEmotes().Agree[1] == 4849487550)
+        assert(equipped[1][1].Name == "Salute" and equipped[1][2].Slot == 2)
+        assert(equipped[2][1].Name == "Agree" and equipped[2][1].Slot == 4)
+        assert(next(equipped[3]) == nil)
+    "#,
+    )
+    .exec()
+}
+
+#[test]
+fn description_bad_emote_lists_do_not_partially_replace_existing_entries() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(
+        r#"
+        local desc = Instance.new("HumanoidDescription")
+        desc:SetEmotes({["$vector3"] = {1,2,3}})
+        assert(desc:GetEmotes()["$vector3"][1] == 1)
+        desc:AddEmote("Wave", 1234567890123)
+        desc:SetEquippedEmotes({"Wave"})
+        assert(not pcall(function() desc:AddEmote("Bad") end))
+        assert(not pcall(function() desc:SetEmotes({Wave = {1}, Bad = "no"}) end))
+        assert(not pcall(function() desc:SetEmotes({Bad = {[1] = 1, [3] = 3}}) end))
+        assert(not pcall(function() desc:SetEquippedEmotes({{Name = "Wave"}}) end))
+        assert(desc:GetEmotes().Wave[1] == 1234567890123)
+        assert(desc:GetEquippedEmotes()[1].Name == "Wave")
+        desc:SetEmotes({})
+        assert(next(desc:GetEmotes()) == nil)
+    "#,
+    )
+    .exec()
+}
+
+#[test]
 fn instance_tostring_uses_current_name_independent_of_parent_identity() {
     let lua = Lua::new();
     let ctx = fixture();

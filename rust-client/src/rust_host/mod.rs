@@ -79,6 +79,7 @@ mod callback_members;
 mod method_security;
 mod encoding_service;
 mod saved_properties;
+mod emotes;
 mod audio_attenuation;
 mod authored_budget;
 pub mod standalone;
@@ -142,7 +143,8 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     text_chat::install(lua, ctx)?;
     reflection::install(lua, ctx)?;
     encoding_service::install(ctx);
-    saved_properties::install_emotes(ctx);
+    saved_properties::install_accessories(ctx);
+    emotes::install(ctx);
     audio_attenuation::install(ctx);
     shared_tables::install(lua, ctx, shared_tables::SharedTableRegistry::default())?;
     lifecycle::install(lua, ctx)?;
