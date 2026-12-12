@@ -2383,7 +2383,11 @@ impl LocalPrediction {
     /// per-part memo (every part in the world), which only a body uses.
     fn release_colliders_while_bodiless(&mut self, now: f64) {
         let since = *self.bodiless_since.get_or_insert(now);
-        if !(now - since >= BODILESS_RELEASE_SECONDS) || self.collider_memo.parts.capacity() == 0 && self.cached_colliders.is_none() {
+        if !(now - since >= BODILESS_RELEASE_SECONDS)
+            || (self.collider_memo.parts.capacity() == 0
+                && self.cached_colliders.is_none()
+                && self.geometry.len() == 0)
+        {
             return;
         }
         self.collider_memo = ColliderMemo::default();
@@ -2391,6 +2395,25 @@ impl LocalPrediction {
         if self.geometry.len() != 0 {
             self.geometry = Arc::new(CollisionWorld::default());
         }
+    }
+
+    // A replacement Humanoid can occupy the same moving root. Preserve its
+    // physical pose, but don't replay the old controller's orders or signals.
+    // Sequence counters stay monotonic across the handoff.
+    fn reset_controller(&mut self) {
+        self.intent = MovementIntent { direction: [0.; 3] };
+        self.move_to = None;
+        self.move_to_result = None;
+        self.state_log.clear();
+        self.received_state_dirty = true;
+        self.facing = prediction_facing::Facing::default();
+        self.walk_speed_override = None;
+        self.last_received_walk_speed = None;
+        self.jump_hold = None;
+        self.seated_on = None;
+        self.seat_weld = None;
+        self.released_seat_weld = None;
+        self.jumped_off_seat = false;
     }
 }
 
@@ -2637,33 +2660,26 @@ impl LocalPrediction {
             }
         }
         let Some(humanoid) = humanoid else {
-            self.move_to_result = None;
+            if self.humanoid.take().is_some() {
+                self.reset_controller();
+            }
             self.simulator = None;
             self.frame = None;
             self.last_received_pose = None;
-            self.intent = MovementIntent { direction: [0.; 3] };
-            self.move_to = None;
-            self.received_state_dirty = true;
-            self.humanoid = None;
+            self.release_colliders_while_bodiless(now_monotonic);
             self.last_reason = "waiting_for_received_character";
             *self.resets.entry("no_character").or_default() += 1;
             self.deferred_pivot = pending_pivot.filter(|p| p.can_wait(view, self.last_simulated_binding));
             self.accept_gravity_without_body(view, intents, client_scope)?;
             return Ok(None);
         };
-        if self.simulator.as_ref().is_some_and(|s| {
-            let expected = StackInstanceKey::new(s.binding().character_id);
-            character.as_deref() != Some(expected.as_str())
-        }) {
-            self.intent = MovementIntent { direction: [0.; 3] };
-            self.move_to = None;
-            self.move_to_result = None;
-        }
-        if self.humanoid.as_deref() != Some(humanoid.as_str()) {
-            self.move_to_result = None;
-            self.facing = prediction_facing::Facing::default();
-            self.walk_speed_override = None;
-            self.last_received_walk_speed = None;
+        let changed_character = self.simulator.as_ref().is_some_and(|s| {
+            let binding = s.binding();
+            binding.world_generation != client_scope || binding.user_id != user_id
+                || character.as_deref() != Some(StackInstanceKey::new(binding.character_id).as_str())
+        });
+        if changed_character || self.humanoid.as_deref() != Some(humanoid.as_str()) {
+            self.reset_controller();
             self.humanoid = Some(humanoid.clone());
         }
         self.observed_world_revision = view.sequence();
@@ -3629,6 +3645,61 @@ mod tests {
             ]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn bodiless_character_releases_old_geometry_then_rebuilds_on_respawn() {
+        let mut world = received_world(7.0);
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.).unwrap().unwrap();
+        assert_eq!(p.geometry.len(), 1);
+        let old = Arc::downgrade(&p.geometry);
+        world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":11,"actions":[
+            {"kind":"set","sequence":11,"id":"1:2","fields":{"Character":null}}
+        ]})).unwrap();
+        for now in [2., 11.99] {
+            assert!(p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], now).unwrap().is_none());
+            assert!(old.upgrade().is_some(), "keep geometry through short respawns");
+        }
+        assert!(p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 12.).unwrap().is_none());
+        assert!(old.upgrade().is_none(), "long menus must release collision data");
+        assert_eq!(p.collider_memo.parts.capacity(), 0);
+        assert!(p.cached_colliders.is_none());
+        world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":12,"actions":[
+            {"kind":"set","sequence":12,"id":"1:2","fields":{"Character":{"$ref":"1:3"}}}
+        ]})).unwrap();
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 13.).unwrap().unwrap();
+        assert_eq!(p.geometry.len(), 1);
+        assert!(p.bodiless_since.is_none());
+    }
+
+    #[test]
+    fn replacement_humanoid_does_not_inherit_previous_walk_or_jump_history() {
+        let mut world = received_world(7.);
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.).unwrap();
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.1).unwrap();
+        let actions = [
+            serde_json::json!({"sequence":1,"kind":"MoveTo","instance_id":"1:5","vector":[20,0,0]}),
+            serde_json::json!({"sequence":2,"kind":"Jump","instance_id":"1:5","jump_settings":{"JumpPower":50}}),
+        ];
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &actions, 1.2).unwrap().unwrap();
+        assert!(p.move_to.is_some());
+        assert!(p.state_log.iter().any(|&(_, s)| s == humanoid_motion::JUMPING));
+        let prior_sequence = p.state_sequence;
+        world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":12,"actions":[
+            {"kind":"remove","sequence":11,"id":"1:5"},
+            {"kind":"create","sequence":12,"node":{"id":"1:8","class_name":"Humanoid",
+                "parent":"1:3","properties":{"WalkSpeed":12.0}}}
+        ]})).unwrap();
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.3).unwrap().unwrap();
+        let feedback = p.feedback().unwrap();
+        assert_eq!(feedback["humanoid_id"], "1:8");
+        assert!(p.move_to.is_none());
+        assert_eq!(p.intent.direction, [0.; 3]);
+        assert!(p.state_log.iter().all(|&(seq, _)| seq > prior_sequence));
     }
 
     #[test]
