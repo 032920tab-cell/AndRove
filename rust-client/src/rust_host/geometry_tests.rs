@@ -1398,6 +1398,75 @@ fn terrain_full_grid_rejects_growth_but_allows_in_place_voxel_swaps() -> mlua::R
 }
 
 #[test]
+fn terrain_max_extents_defaults_and_full_sparse_snapshot_restore() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![]);
+    lua.load(
+        r#"
+        local t, m = workspace.Terrain, Enum.Material
+        assert(t.IsSmooth and typeof(t.MaxExtents) == "Region3int16")
+        local bounds = t.MaxExtents
+        assert(bounds.Min == Vector3int16.new(-32000,-32000,-32000))
+        assert(bounds.Max == Vector3int16.new(32000,32000,32000))
+        assert(not pcall(function() t.MaxExtents = bounds end))
+        assert(t.WaterColor == Color3.new(0.05,0.33,0.36))
+        assert(t.WaterReflectance == 1 and math.abs(t.WaterTransparency-0.3)<1e-6)
+        assert(t.WaterWaveSpeed == 10 and math.abs(t.WaterWaveSize-0.15)<1e-6)
+        t:FillRegion(Region3.new(Vector3.zero,Vector3.new(4,4,4)),4,m.Grass)
+        local snapshot = t:CopyRegion(bounds)
+        assert(snapshot:IsA("TerrainRegion") and snapshot.Parent == nil and snapshot.IsSmooth)
+        assert(snapshot.SizeInCells == Vector3.new(64000,64000,64000))
+        assert(not pcall(function() snapshot.SizeInCells = Vector3.one end))
+        t:Clear()
+        t:FillBlock(CFrame.new(10,6,14),Vector3.new(4,4,4),m.Sand)
+        t:PasteRegion(snapshot, bounds.Min, true)
+        assert(t:CountCells() == 1 and workspace:Raycast(Vector3.new(2,6,2),Vector3.new(0,-8,0)).Material == m.Grass)
+        snapshot:Destroy()
+        t:Clear()
+    "#,
+    )
+    .exec()
+}
+
+#[test]
+fn terrain_copy_paste_preserves_mixed_cells_and_ignores_air_when_requested() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![]);
+    lua.load(
+        r#"
+        local t, m, vi = workspace.Terrain, Enum.Material, Vector3int16.new
+        local src = Region3.new(Vector3.new(-8,0,0),Vector3.new(4,4,4))
+        t:SetMaterialSlot(45,m.Mud,"",Color3.new(1,0,0))
+        t:WriteVoxelChannels(src,4,{
+            SolidMaterialIndex={{{45}},{{0}},{{0}}},
+            SolidOccupancy={{{0.5}},{{0}},{{0}}},
+            LiquidOccupancy={{{0.3}},{{0}},{{1}}},
+        })
+        local original = t:CopyRegion(Region3int16.new(vi(-2,0,0),vi(1,1,1)))
+        assert(original.SizeInCells == Vector3.new(3,1,1))
+        local snapshot = original:Clone()
+        original:Destroy()
+        t:Clear()
+        local dst = Region3.new(Vector3.new(12,4,0),Vector3.new(24,8,4))
+        t:FillRegion(dst,4,m.Rock)
+        t:PasteRegion(snapshot,vi(3,1,0),false)
+        local a = t:ReadVoxelChannels(dst,4,{"SolidMaterialIndex","SolidOccupancy","LiquidOccupancy"})
+        assert(a.SolidMaterialIndex[1][1][1] == 45 and math.abs(a.LiquidOccupancy[1][1][1]-0.3)<0.005)
+        assert(math.abs(a.SolidOccupancy[1][1][1]-0.5)<0.005 and a.LiquidOccupancy[3][1][1] == 1)
+        assert(a.SolidMaterialIndex[2][1][1] == 8 and t:CountCells() == 3)
+        t:PasteRegion(snapshot,vi(3,1,0),true)
+        assert(t:CountCells() == 2)
+        local mats = t:ReadVoxels(dst,4)
+        assert(mats[1][1][1] == m.Grass and mats[2][1][1] == m.Air and mats[3][1][1] == m.Water)
+        assert(not pcall(function() t:CopyRegion(src) end))
+        assert(not pcall(function() t:PasteRegion(snapshot,Vector3.zero,true) end))
+        assert(not pcall(function() t:PasteRegion(Instance.new("Folder"),vi(0,0,0),true) end))
+        assert(t:CountCells()==2)
+        t:Clear()
+    "#,
+    )
+    .exec()
+}
+
+#[test]
 fn terrain_fill_shapes_read_write_voxels_replace_material_and_air_carving() -> mlua::Result<()> {
     let (lua, world) = spatial_test_world(vec![]);
     let ok: bool = lua

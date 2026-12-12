@@ -5002,11 +5002,14 @@ fn client_omitted_default(class: &str, key: &str, complete: bool, local: bool) -
             "Position" => Some(json!({"$vector3":[0, 0, 0]})),
             "CFrame" => Some(json!({"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}})),
             "PivotOffset" => Some(json!({"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}})),
-            "WaterColor" => Some(json!({"$color3":[0.12,0.5,0.9]})),
-            "WaterWaveSize" | "WaterWaveSpeed" => Some(json!(0)),
-            "WaterTransparency" => Some(json!(0.1)),
+            "IsSmooth" => Some(json!(true)),
+            "WaterColor" => Some(json!({"$color3":[0.05,0.33,0.36]})),
+            "WaterWaveSize" => Some(json!(0.15_f32 as f64)),
+            "WaterWaveSpeed" => Some(json!(10.0)),
+            "WaterTransparency" => Some(json!(0.3_f32 as f64)),
+            "WaterReflectance" => Some(json!(1.0)),
             "Decoration" => Some(json!(true)),
-            "MaxExtents" => Some(json!({"$vector3":[2048,512,2048]})),
+            "MaxExtents" => Some(json!({"$region3int16":[[-32000,-32000,-32000],[32000,32000,32000]]})),
             _ => None,
         };
     }

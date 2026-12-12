@@ -5375,6 +5375,7 @@ pub(crate) mod terrain_voxels {
     use super::*;
     use std::collections::HashMap;
     mod channels;
+    mod regions;
 
     const CELL_SIZE: f64 = 4.0;
     const HALF_CELL: f64 = 2.0;
@@ -7188,6 +7189,8 @@ pub(crate) mod terrain_voxels {
             ("CellToWorld", cell_to_world),
             ("CellCornerToWorld", cell_to_world),
             ("CellCenterToWorld", cell_center_to_world),
+            ("CopyRegion", regions::copy),
+            ("PasteRegion", regions::paste),
             ("FillBlock", fill_block),
             ("FillBall", fill_ball),
             ("FillCylinder", fill_cylinder),
