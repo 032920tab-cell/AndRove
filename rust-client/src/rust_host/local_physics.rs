@@ -97,7 +97,9 @@ struct LocalPhysicsState {
     active_roots: HashSet<String>,
     active_humanoids: HashMap<String, HumanoidController>,
     local_owned_humanoids: HashSet<String>,
-    active_touches: BTreeSet<(String, String)>,
+    // A preview WorldModel has its own simulation clock. Stepping it cannot
+    // end the Workspace's contacts, or keep the automatic simulation awake.
+    active_touches: HashMap<String, BTreeSet<(String, String)>>,
     /// The last world root scan (see `WorkspaceScan`).
     scan: Option<Rc<WorkspaceScan>>,
     /// What the scan read from each part (see `PartRead`), current at `parts_cursor`.
@@ -476,6 +478,13 @@ fn step_physics_method(
         return Ok(MultiValue::new());
     }
     let state_ref = ensure_state(lua);
+    {
+        let mut st = state_ref.borrow_mut();
+        let world_ptr = Rc::as_ptr(ctx) as usize;
+        if st.world_ptr != world_ptr {
+            st.reset_for_world(world_ptr);
+        }
+    }
     run_simulation(
         lua,
         ctx,
@@ -546,7 +555,8 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
             && st.initial_scan_done
             && st.active_roots.is_empty()
             && st.active_humanoids.is_empty()
-            && st.active_touches.is_empty()
+            && (st.active_touches.is_empty()
+                || ctx.borrow().services.get("Workspace").is_some_and(|id| !st.active_touches.contains_key(id)))
             && st.idle_sequence == sequence
             && st.idle_topology_revision == topology_rev
             && st.idle_node_count == node_count
@@ -593,7 +603,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         st.full_gravity_enabled
             || !st.active_roots.is_empty()
             || !st.active_humanoids.is_empty()
-            || !st.active_touches.is_empty()
+            || st.active_touches.contains_key(&workspace_id)
     };
     if !should_run {
         return Ok(());
@@ -1620,6 +1630,7 @@ fn run_simulation(
     let mut touch_candidates = Vec::<TouchCandidate>::new();
     let mut unanchored_candidates = Vec::<String>::new();
     let mut sparse_terrain_ids = Vec::<String>::new();
+    let has_contacts = state_rc.borrow().active_touches.contains_key(world_root_id);
 
     for (id, cls) in root_descendants.iter().zip(&scan.classes) {
         let Some(cls) = cls.as_deref() else {
@@ -1685,7 +1696,7 @@ fn run_simulation(
                 || part_has_active_local_velocity(ctx, id);
             if wants_step {
                 unanchored_candidates.push(id.to_string());
-            } else if !state_rc.borrow().active_touches.is_empty() {
+            } else if has_contacts {
                 if let TouchRead(Some(bounds)) = cached_touch_read(state_rc, ctx, id) {
                     touch_candidates.push(TouchCandidate {
                         id,
@@ -2001,7 +2012,7 @@ fn run_simulation(
         });
     }
 
-    if assemblies.is_empty() && state_rc.borrow().active_touches.is_empty() {
+    if assemblies.is_empty() && !has_contacts {
         return Ok(());
     }
 
@@ -2117,8 +2128,9 @@ fn run_simulation(
         }
         let mut st = state_rc.borrow_mut();
         st.active_roots.remove(fallen_id);
-        st.active_touches
-            .retain(|(a, b)| a != fallen_id && b != fallen_id);
+        if let Some(contacts) = st.active_touches.get_mut(world_root_id) {
+            contacts.retain(|(a, b)| a != fallen_id && b != fallen_id);
+        }
     }
     if !fallen_to_destroy.is_empty() {
         substep_contacts
@@ -2210,6 +2222,7 @@ fn run_simulation(
         lua,
         ctx,
         state_rc,
+        world_root_id,
         &touch_candidates,
         &substep_contacts,
         root_set,
@@ -4095,23 +4108,23 @@ fn process_touch_events(
     lua: &Lua,
     ctx: &world::WorldRef,
     state_rc: &Rc<RefCell<LocalPhysicsState>>,
+    world_root_id: &str,
     candidates: &[TouchCandidate],
     substep_contacts: &BTreeSet<(String, String)>,
     root_set: &RootSet,
 ) -> mlua::Result<()> {
     let mut new_overlaps = BTreeSet::<(String, String)>::new();
-    let cand_by_id: HashMap<&str, &TouchCandidate> =
-        candidates.iter().map(|c| (c.id, c)).collect();
-
-    // 1. Re-verify existing active touches first so separations always fire TouchEnded.
-    let existing: Vec<(String, String)> = state_rc.borrow().active_touches.iter().cloned().collect();
-    for (a, b) in &existing {
-        if let (Some(ca), Some(cb)) = (cand_by_id.get(a.as_str()), cand_by_id.get(b.as_str())) {
-            let same_asm = ca.assembly_idx.is_some() && ca.assembly_idx == cb.assembly_idx;
-            if !same_asm && ca.bounds.overlaps(&cb.bounds, TOUCH_MARGIN) {
-                new_overlaps.insert((a.clone(), b.clone()));
-            }
-        } else if root_set.contains(a.as_str())
+    // Recheck sleeping pairs. The main pass below already tests every
+    // stepped part; don't build a hash map of all the scenery every frame.
+    let mut st = state_rc.borrow_mut();
+    let existing = st.active_touches.get(world_root_id);
+    let mut stepped = HashSet::<&str, foldhash::fast::RandomState>::default();
+    if existing.is_some() {
+        stepped.extend(candidates.iter().filter(|c| c.assembly_idx.is_some()).map(|c| c.id));
+    }
+    for (a, b) in existing.into_iter().flatten() {
+        if !stepped.contains(a.as_str()) && !stepped.contains(b.as_str())
+            && root_set.contains(a.as_str())
             && root_set.contains(b.as_str())
             && read_bool(ctx, a, "CanTouch") != Some(false)
             && read_bool(ctx, b, "CanTouch") != Some(false)
@@ -4149,25 +4162,32 @@ fn process_touch_events(
     }
 
     let (began, ended) = {
-        let mut st = state_rc.borrow_mut();
+        let empty = BTreeSet::new();
+        let previous = existing.unwrap_or(&empty);
         let mut began: Vec<(String, String)> = new_overlaps
-            .difference(&st.active_touches)
+            .difference(previous)
             .cloned()
             .collect();
-        let mut ended: Vec<(String, String)> = st
-            .active_touches
+        let mut ended: Vec<(String, String)> = previous
             .difference(&new_overlaps)
             .cloned()
             .collect();
         for pair in substep_contacts {
-            if !st.active_touches.contains(pair) && !new_overlaps.contains(pair) {
+            if !previous.contains(pair) && !new_overlaps.contains(pair) {
                 began.push(pair.clone());
                 ended.push(pair.clone());
             }
         }
-        st.active_touches = new_overlaps;
+        if new_overlaps.is_empty() {
+            st.active_touches.remove(world_root_id);
+        } else if let Some(slot) = st.active_touches.get_mut(world_root_id) {
+            *slot = new_overlaps;
+        } else {
+            st.active_touches.insert(world_root_id.to_owned(), new_overlaps);
+        }
         (began, ended)
     };
+    drop(st);
 
     for (a, b) in began {
         fire_pair_touch(lua, ctx, &a, &b, "Touched")?;
@@ -4489,16 +4509,25 @@ fn collect_world_root_descendants(ctx: &world::WorldRef, world_root_id: &str) ->
         let mut depth = 0usize;
         let mut cur = id;
         let mut in_root = false;
-        for _ in 0..64 {
+        for _ in 0..=w.nodes.len() {
             if let Some(&known) = membership.get(cur) {
                 in_root = known;
+                break;
+            }
+            let Some((class, true, parent)) = w.nodes.ancestry_header(cur) else {
+                break;
+            };
+            // A WorldModel can be nested below a Workspace or another
+            // WorldModel. Only the nearest WorldRoot owns these bodies.
+            if matches!(class, "WorldModel" | "Workspace") {
+                membership.insert(cur, false);
                 break;
             }
             if depth < chain.len() {
                 chain[depth] = cur;
                 depth += 1;
             }
-            let Some(parent_cow) = w.nodes.live_parent_str(cur) else {
+            let Some(parent_cow) = parent else {
                 break;
             };
             match parent_cow {
@@ -4530,12 +4559,18 @@ fn is_descendant_slow(w: &world::World, start: &str, ancestor: &str) -> bool {
         return true;
     }
     let mut cur = Some(start.to_owned());
-    for _ in 0..64 {
+    for _ in 0..=w.nodes.len() {
         let Some(id) = cur else { return false };
         if id == ancestor {
             return true;
         }
-        cur = w.nodes.live_parent(&id);
+        let Some((class, true, parent)) = w.nodes.ancestry_header(&id) else {
+            return false;
+        };
+        if matches!(class, "WorldModel" | "Workspace") {
+            return false;
+        }
+        cur = parent.map(|p| p.into_owned());
     }
     false
 }
@@ -5637,6 +5672,69 @@ mod tests {
         "#).exec().unwrap();
         pump_frames(&lua, &ctx, &sched, 3, 0.25);
         lua.load("assert(#finished==1 and not finished[1])").exec().unwrap();
+    }
+
+    #[test]
+    fn nested_world_model_does_not_step_or_collide_with_the_workspace() {
+        let (lua, _, _) = setup_world(Vec::new());
+        lua.load(r#"
+            local preview = Instance.new("WorldModel", workspace)
+            local group = Instance.new("Folder", preview)
+            local function box(parent, x, y, anchored)
+                local p = Instance.new("Part", parent)
+                p.Anchored = anchored
+                p.Size = Vector3.new(2,2,2)
+                p.CFrame = CFrame.new(x,y,0)
+                return p
+            end
+            local platform = box(group, 0, 5, true)
+            local inner = box(group, 0, 10, false)
+            local outer = box(workspace, 0, 10, false)
+            workspace:StepPhysics(0.5)
+            assert(inner.Position.Y == 10, "workspace moved preview: "..inner.Position.Y)
+            assert(math.abs(outer.Position.Y - 1) < 0.05, "landed on preview: "..outer.Position.Y)
+            local old = outer.CFrame
+            preview:StepPhysics(0.5)
+            assert(math.abs(inner.Position.Y - 7) < 0.05, "preview missed platform")
+            assert(outer.CFrame == old)
+            -- Moving a previously cached platform across a root boundary must be visible.
+            platform.Parent = workspace
+            outer.CFrame = CFrame.new(0,10,0)
+            workspace:StepPhysics(0.5)
+            assert(math.abs(outer.Position.Y - 7) < 0.05, "stale world membership")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn manual_and_automatic_steps_share_contacts_across_world_models() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            local preview = Instance.new("WorldModel", workspace)
+            local function pair(parent, x)
+                local sensor = Instance.new("Part", parent)
+                sensor.Anchored = true
+                sensor.CanCollide = false
+                sensor.Size = Vector3.new(8,8,8)
+                sensor.CFrame = CFrame.new(x,10,0)
+                local probe = Instance.new("Part", parent)
+                probe.Size = Vector3.new(1,1,1)
+                probe.CFrame = sensor.CFrame
+                local events = {}
+                sensor.Touched:Connect(function(p) if p == probe then table.insert(events,"start") end end)
+                sensor.TouchEnded:Connect(function(p) if p == probe then table.insert(events,"end") end end)
+                return events
+            end
+            outside = pair(workspace, 10)
+            inside = pair(preview, 40)
+            workspace:StepPhysics(0.01)
+            preview:StepPhysics(0.01)
+            workspace:StepPhysics(0.01)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 0.01);
+        lua.load(r#"
+            assert(table.concat(outside, ",") == "start", "workspace: "..table.concat(outside,","))
+            assert(table.concat(inside, ",") == "start", "preview: "..table.concat(inside,","))
+        "#).exec().unwrap();
     }
 
     #[test]
