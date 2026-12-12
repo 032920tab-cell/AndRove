@@ -147,7 +147,70 @@ fn gain(ctx: &WorldRef, emitter: &str, listener: &str) -> f64 {
     }
 }
 
+// Legacy SoundService has one listener setting, independent of AudioListener.
+// Capture values, not Lua handles: a world can also be read from an actor VM.
+enum Listener {
+    Camera,
+    Frame(CFrameValue),
+    Part(i32, String),
+}
+
+fn install_listener(ctx: &WorldRef) {
+    use crate::rust_host::{cframe, enums};
+    use std::{cell::RefCell, rc::Rc};
+    let state = Rc::new(RefCell::new(Listener::Camera));
+    let read = state.clone();
+    world::register_method_closure(ctx, "SoundService", "GetListener", move |lua, ctx, _, _| {
+        let (kind, value) = match &*read.borrow() {
+            Listener::Camera => (0, Value::Nil),
+            Listener::Frame(frame) => (
+                1,
+                Value::UserData(cframe::new_userdata(lua, frame.clone())?),
+            ),
+            Listener::Part(kind, id) => (*kind, world::instance(lua, ctx, id)?),
+        };
+        let mode = enums::enum_item_by_value(lua, "ListenerType", kind)?
+            .ok_or_else(|| mlua::Error::RuntimeError("Unknown listener type".into()))?;
+        Ok(MultiValue::from_vec(vec![Value::UserData(mode), value]))
+    });
+    world::register_method_closure(
+        ctx,
+        "SoundService",
+        "SetListener",
+        move |lua, ctx, _, args| {
+            let kind = enums::cast_enum_arg(lua, "ListenerType", args.front(), 1)?;
+            let value = args.get(1).unwrap_or(&Value::Nil);
+            let next = match (kind, value) {
+                (0, _) => Listener::Camera,
+                (1, Value::UserData(data)) if cframe::is_cframe(data) => {
+                    Listener::Frame(cframe::userdata_value(data)?)
+                }
+                (1, _) => {
+                    return Err(mlua::Error::RuntimeError(
+                        "SetListener expects a CFrame".into(),
+                    ))
+                }
+                (2 | 3, _) => {
+                    let id = world::instance_id(value)
+                        .filter(|id| {
+                            world::instance_belongs_to(value, ctx)
+                                && world::is_a(ctx, id, "BasePart")
+                        })
+                        .ok_or_else(|| {
+                            mlua::Error::RuntimeError("SetListener expects a BasePart".into())
+                        })?;
+                    Listener::Part(kind, id)
+                }
+                _ => return Err(mlua::Error::RuntimeError("Unknown listener type".into())),
+            };
+            *state.borrow_mut() = next;
+            Ok(MultiValue::new())
+        },
+    );
+}
+
 pub(super) fn install(ctx: &WorldRef) {
+    install_listener(ctx);
     for (class, opposite, method) in [
         ("AudioEmitter", "AudioListener", "GetInteractingListeners"),
         ("AudioListener", "AudioEmitter", "GetInteractingEmitters"),

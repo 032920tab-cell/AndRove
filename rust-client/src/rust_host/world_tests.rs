@@ -283,6 +283,37 @@ fn audio_audibility_presets_respect_bounds_and_explicit_position_instances() -> 
 }
 
 #[test]
+fn sound_listener_round_trips_all_modes_and_rejects_invalid_targets_atomically() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local sound = game:GetService("SoundService")
+        local mode = Enum.ListenerType
+        local function check(kind, target)
+            local k, t = sound:GetListener()
+            assert(k == kind and t == target)
+        end
+        check(mode.Camera, nil)
+        local cf = CFrame.new(7, -10, 5) * CFrame.Angles(1, 2, 3)
+        sound:SetListener(mode.CFrame, cf)
+        check(mode.CFrame, cf)
+        assert(not pcall(function() sound:SetListener(mode.CFrame, workspace.Part) end))
+        assert(not pcall(function() sound:SetListener(mode.ObjectCFrame, Instance.new("Folder")) end))
+        assert(not pcall(function() sound:SetListener(mode.ObjectPosition) end))
+        check(mode.CFrame, cf)
+        for _, kind in {mode.ObjectPosition,mode.ObjectCFrame} do
+            sound:SetListener(kind, workspace.Part)
+            check(kind, workspace.Part)
+        end
+        sound:SetListener(mode.Camera)
+        check(mode.Camera, nil)
+        sound:SetListener(mode.Camera, nil)
+        check(mode.Camera, nil)
+    "#).exec()
+}
+
+#[test]
 fn description_emotes_are_snapshots_and_changed_events_have_normalized_records() -> mlua::Result<()> {
     use std::time::{Duration, Instant};
 

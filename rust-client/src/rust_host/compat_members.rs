@@ -549,7 +549,6 @@ function M.SetInspectMenuEnabled(_, enabled)
     end
     inspectMenuEnabled = enabled and true or false
 end
-function M.GetListener() return Enum.ListenerType.Camera, nil end
 function M.GetCurrentLocalToolIcon()
     local player = game:GetService("Players").LocalPlayer
     local character = player and player.Character
@@ -636,7 +635,6 @@ compat_method!(get_camera_state, "GetCameraState");
 compat_method!(zero_speed, "ZeroSpeed");
 compat_method!(get_inspect_menu_enabled, "GetInspectMenuEnabled");
 compat_method!(set_inspect_menu_enabled, "SetInspectMenuEnabled");
-compat_method!(get_listener, "GetListener");
 compat_method!(get_current_local_tool_icon, "GetCurrentLocalToolIcon");
 
 fn num_players(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
@@ -709,7 +707,6 @@ pub(super) fn install(ctx: &WorldRef) {
     world::register_method(ctx, "Camera", "GetTiltSpeed", zero_speed);
     world::register_method(ctx, "GuiService", "GetInspectMenuEnabled", get_inspect_menu_enabled);
     world::register_method(ctx, "GuiService", "SetInspectMenuEnabled", set_inspect_menu_enabled);
-    world::register_method(ctx, "SoundService", "GetListener", get_listener);
     world::register_method(ctx, "ContextActionService", "GetCurrentLocalToolIcon", get_current_local_tool_icon);
     world::register_method(ctx, "Stats", "GetTotalMemoryUsageMb", stats_total_memory);
     world::register_method(ctx, "Stats", "GetMemoryUsageMbForTag", stats_memory_for_tag);
