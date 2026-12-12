@@ -4158,11 +4158,62 @@ fn collect_layers(
             scratch.hits[first..].sort_by_key(|hit| hit.global_z);
         }
     }
-    if pass.point.is_none() && scratch.hits.len() > MAX_GUI {
-        let excess = scratch.hits.len() - MAX_GUI;
-        scratch.hits.drain(..excess);
-        scratch.skipped_gui += excess;
+}
+
+/// GuiService:Select searches descendants only, using the same visibility,
+/// clipping, rotation, scrolling and inset calculations as the rendered GUI.
+fn gui_service_select(
+    lua: &mlua::Lua,
+    ctx: &WorldRef,
+    id: &str,
+    args: mlua::MultiValue,
+) -> mlua::Result<mlua::MultiValue> {
+    let parent = args.front()
+        .filter(|value| world::instance_belongs_to(value, ctx))
+        .and_then(world::instance_id)
+        .filter(|node| ctx.borrow().nodes.is_live(node))
+        .ok_or_else(|| err("Select expects a live selection parent"))?;
+    let root = local_player(ctx)
+        .and_then(|player| {
+            world::children(ctx, &player).into_iter().find(|gui| {
+                class_is(ctx, gui, "PlayerGui") && is_descendant(ctx, &parent, gui)
+            })
+        })
+        .ok_or_else(|| err("Select expects PlayerGui or a descendant of it"))?;
+    let display = DisplayInfo::from_world(&ctx.borrow());
+    let [x, y, width, height] = display.inset_area(0).map_err(err)?;
+    let selected = with_layout_scratch(|scratch| {
+        collect_layers(ctx, &[root], display, None, scratch);
+        let mut best = None;
+        let mut order = f64::INFINITY;
+        for hit in &scratch.hits {
+            let child = hit.id.as_ref();
+            if child == parent || !is_descendant(ctx, child, &parent) {
+                continue;
+            }
+            let default = matches!(ctx.borrow().nodes.class_name(child),
+                Some("ImageButton" | "TextButton" | "TextBox" | "ScrollingFrame"));
+            if !read_bool(ctx, child, "Selectable", default) {
+                continue;
+            }
+            let rank = read_f64(ctx, child, "SelectionOrder", 0.);
+            if rank >= order {
+                continue;
+            }
+            let [l, t, r, b] = hit.clip.rect.unwrap_or([x, y, x + width, y + height]);
+            let visible = [l.max(x), t.max(y), r.min(x + width), b.min(y + height)];
+            if !overlaps_clip(scratch.boxes[child].screen(), Some(visible)) {
+                continue;
+            }
+            order = rank;
+            best = Some(hit.id.clone());
+        }
+        best
+    });
+    if let Some(selected) = selected {
+        set_gui_service_selected_object(lua, ctx, id, world::instance(lua, ctx, &selected)?)?;
     }
+    Ok(mlua::MultiValue::new())
 }
 
 /// Overlapping GUI objects at a screen point, topmost first (by display order,
@@ -5083,6 +5134,7 @@ pub fn install(lua: &mlua::Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_setter(ctx, "AutoSelectGuiEnabled", set_gui_service_auto_select);
     world::register_getter(ctx, "SelectedObject", get_gui_service_selected_object);
     world::register_setter(ctx, "SelectedObject", set_gui_service_selected_object);
+    world::register_method(ctx, "GuiService", "Select", gui_service_select);
     world::register_method(ctx, "GuiService", "GetGuiInset", get_gui_inset);
     world::register_method(ctx, "GuiService", "GetInsetArea", get_inset_area);
     let notify = Rc::new(std::cell::Cell::new(true));
@@ -5963,6 +6015,12 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
     let mut bytes = 512usize;
     with_layout_scratch(|scratch| {
         collect_layers(ctx, &display_roots(ctx), disp, None, scratch);
+        // MAX_GUI limits only the render transport, never selection or hit testing.
+        if scratch.hits.len() > MAX_GUI {
+            let excess = scratch.hits.len() - MAX_GUI;
+            scratch.hits.drain(..excess);
+            scratch.skipped_gui += excess;
+        }
         frame["skippedGui"] = json!(scratch.skipped_gui);
         // Reserve bytes for foreground controls first; restore paint order
         // before handing the frame to the renderer.

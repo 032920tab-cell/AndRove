@@ -1522,6 +1522,80 @@ fn ui_table_layout_aligns_rows_columns_and_fills_empty_space() {
 }
 
 #[test]
+fn gui_service_select_uses_visible_descendants_and_normal_focus_events() -> mlua::Result<()> {
+    let (lua, _ctx, sched) = setup_lua_gui_world();
+    lua.load(r#"
+        local gui = game:GetService("GuiService")
+        local pg = game:GetService("Players").tester.PlayerGui
+        local screen = Instance.new("ScreenGui", pg)
+        local menu = Instance.new("Frame", screen)
+        menu.Size = UDim2.fromOffset(300,200)
+        menu.Selectable, menu.SelectionOrder = true, -40
+        local function button(parent, order, x)
+            local button = Instance.new("TextButton", parent)
+            button.Size = UDim2.fromOffset(80,30)
+            button.Position = UDim2.fromOffset(x or 0,30)
+            button.SelectionOrder = order
+            return button
+        end
+        local other = button(screen,-50)
+        local a, b = button(menu,5), button(menu,1,100)
+        local hidden = button(menu,-3)
+        hidden.Visible = false
+        local unavailable = button(menu,-4)
+        unavailable.Selectable = false
+        local outside = button(menu,-5,900)
+        local clip = Instance.new("Frame", menu)
+        clip.Size, clip.ClipsDescendants = UDim2.fromOffset(100,100), true
+        local clipped = button(clip,-10,120)
+        local disabled = Instance.new("ScreenGui",pg)
+        disabled.Enabled = false
+        button(disabled,-100)
+        history = {}
+        b.SelectionGained:Connect(function() table.insert(history, "+b") end)
+        b.SelectionLost:Connect(function() table.insert(history, "-b") end)
+        a.SelectionGained:Connect(function() table.insert(history, "+a") end)
+        gui:Select(menu)
+        assert(gui.SelectedObject == b)
+        gui:Select(menu)
+        b.Visible = false
+        gui:Select(menu)
+        assert(gui.SelectedObject == a)
+        clip.ClipsDescendants = false
+        gui:Select(menu)
+        assert(gui.SelectedObject == clipped)
+        gui:Select(pg)
+        assert(gui.SelectedObject == other)
+        assert(not pcall(function() gui:Select("menu") end))
+    "#).exec()?;
+    let report = super::super::scheduler::step(
+        &lua, &sched, std::time::Instant::now(), std::time::Duration::from_millis(100),
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    lua.load("assert(table.concat(history, ',') == '+b,-b,+a', table.concat(history, ','))").exec()
+}
+
+#[test]
+fn gui_service_select_is_not_capped_by_the_render_transport() -> mlua::Result<()> {
+    let (lua, _ctx, _sched) = setup_lua_gui_world();
+    lua.load(r#"
+        local gui = game:GetService("GuiService")
+        local pg = game:GetService("Players").tester.PlayerGui
+        local screen = Instance.new("ScreenGui", pg)
+        local button = Instance.new("ImageButton", screen)
+        button.Size = UDim2.fromOffset(50, 50)
+        button.SelectionOrder = -1
+        for i=1, 605 do
+            local sibling = Instance.new("Frame", screen)
+            sibling.Size = UDim2.fromOffset(50, 50)
+            sibling.Selectable = true
+        end
+        gui:Select(screen)
+        assert(gui.SelectedObject == button)
+    "#).exec()
+}
+
+#[test]
 fn gui_service_screen_resolution_selected_object_and_selection_signals() {
     let (lua, _ctx, sched) = setup_lua_gui_world();
     lua.load(
