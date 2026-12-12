@@ -1247,6 +1247,9 @@ impl Graph {
         Ok(graph)
     }
     pub fn connected(&self, id: &str, recursive: bool) -> mlua::Result<Vec<String>> {
+        if !self.incident.contains_key(id) {
+            return Ok(Vec::new());
+        }
         let mut result = Vec::new();
         let mut seen = HashSet::from([id.to_owned()]);
         let mut queue = VecDeque::from([id.to_owned()]);
