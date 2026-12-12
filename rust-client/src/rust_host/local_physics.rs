@@ -263,19 +263,38 @@ pub(crate) static LOCAL_SIMULATION_SCANS: std::sync::atomic::AtomicU64 = std::sy
 /// Parts a constraint or mover may reach: the world root's live descendants.
 type RootSet = HashSet<Rc<str>, foldhash::fast::RandomState>;
 
-/// The world root's live descendants in receipt order, with their classes and as a
-/// set. Membership, order and classes change only with a header or membership change
-/// (or a replaced receipt order), so the scan is kept until one of those happens:
-/// walking every record of the world and hashing each descendant's id ran on every
-/// frame while anything was awake (a fifth of a Crossroads client's VM thread).
-/// `ids` and `set` share each id's one allocation, and the classes are
-/// interned (a game has a few hundred): a scan of a big world held three
-/// copies of every id and one of its class name (~100 bytes a descendant).
+/// Keep only the records the solver visits, in receipt order within each pass.
+/// A header change invalidates membership and class information together.
+/// The endpoint set shares part ids and includes the model ids used to exclude
+/// a character's own colliders. Folders and arbitrary values need no entry.
 struct WorkspaceScan {
     key: (u64, u64, usize, u64, Box<str>),
-    ids: Vec<Rc<str>>,
-    classes: Vec<Option<Rc<str>>>,
+    humanoids: Vec<Rc<str>>,
+    controls: Vec<(Rc<str>, &'static str)>,
+    parts: Vec<(Rc<str>, bool)>, // terrain flag
     set: RootSet,
+}
+
+#[derive(Clone, Copy)]
+enum ScanRole {
+    Part,
+    Terrain,
+    Humanoid,
+    Model,
+    Control(&'static str),
+    Skip,
+}
+
+fn scan_role(class: &str) -> ScanRole {
+    match class {
+        "Humanoid" => ScanRole::Humanoid,
+        "Terrain" => ScanRole::Terrain,
+        "Model" => ScanRole::Model,
+        "NoCollisionConstraint" => ScanRole::Control("NoCollisionConstraint"),
+        _ if world::class_is_a_pub(class, "BasePart") => ScanRole::Part,
+        _ => MOVER_CLASSES.iter().chain(MECHANICAL_CONSTRAINT_CLASSES)
+            .find(|&&name| name == class).copied().map_or(ScanRole::Skip, ScanRole::Control),
+    }
 }
 
 /// (`LOCAL_SIMULATION_RUNS`, `LOCAL_SIMULATION_SCANS`).
@@ -289,37 +308,25 @@ fn workspace_scan(
     state_rc: &Rc<RefCell<LocalPhysicsState>>,
     world_root_id: &str,
 ) -> Rc<WorkspaceScan> {
-    let key = {
+    let stamp = {
         let w = ctx.borrow();
-        (w.uid, w.order_epoch, w.order_len(), w.nodes.header_epoch(), Box::<str>::from(world_root_id))
+        (w.uid, w.order_epoch, w.order_len(), w.nodes.header_epoch())
     };
-    if let Some(scan) = state_rc.borrow().scan.as_ref().filter(|scan| scan.key == key) {
+    if let Some(scan) = state_rc.borrow().scan.as_ref().filter(|scan| {
+        (scan.key.0, scan.key.1, scan.key.2, scan.key.3) == stamp && scan.key.4.as_ref() == world_root_id
+    }) {
         return scan.clone();
     }
-    let ids: Vec<Rc<str>> = collect_world_root_descendants(ctx, world_root_id)
-        .into_iter()
-        .map(Rc::from)
-        .collect();
-    let (classes, set) = {
-        let w = ctx.borrow();
-        let mut interned: HashSet<Rc<str>, foldhash::fast::RandomState> = HashSet::default();
-        let classes = ids
-            .iter()
-            .map(|id| {
-                w.nodes.class_name(id).map(|class| match interned.get(&*class) {
-                    Some(shared) => shared.clone(),
-                    None => {
-                        let shared: Rc<str> = Rc::from(&*class);
-                        interned.insert(shared.clone());
-                        shared
-                    }
-                })
-            })
-            .collect();
-        (classes, ids.iter().cloned().collect())
+    let mut scan = WorkspaceScan {
+        key: (stamp.0, stamp.1, stamp.2, stamp.3, world_root_id.into()),
+        humanoids: Vec::new(),
+        controls: Vec::new(),
+        parts: Vec::new(),
+        set: RootSet::default(),
     };
+    collect_world_root_descendants(ctx, world_root_id, &mut scan);
     LOCAL_SIMULATION_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let scan = Rc::new(WorkspaceScan { key, ids, classes, set });
+    let scan = Rc::new(scan);
     state_rc.borrow_mut().scan = Some(scan.clone());
     scan
 }
@@ -1599,15 +1606,11 @@ fn run_simulation(
     let scan = workspace_scan(ctx, state_rc, world_root_id);
     refresh_part_reads(ctx, &mut state_rc.borrow_mut());
     LOCAL_SIMULATION_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let root_descendants = &scan.ids;
     let root_set = &scan.set;
 
     // Map Humanoids under `world_root_id` by their resolved character root part.
     let mut humanoid_by_root: HashMap<String, (String, String)> = HashMap::new();
-    for (id, class) in root_descendants.iter().zip(&scan.classes) {
-        if class.as_deref() != Some("Humanoid") {
-            continue;
-        }
+    for id in &scan.humanoids {
         if excluded_hum == Some(&**id) {
             continue;
         }
@@ -1637,10 +1640,8 @@ fn run_simulation(
     let mut no_collide: HashMap<String, HashSet<String>> = HashMap::new();
     let mut mech_woken_parts = HashSet::<String>::new();
 
-    for (id, cls) in root_descendants.iter().zip(&scan.classes) {
-        let Some(cls) = cls.as_deref() else {
-            continue;
-        };
+    for (id, cls) in &scan.controls {
+        let cls = *cls;
         if MOVER_CLASSES.contains(&cls) {
             let (server_owned, local_rev) = {
                 let w = ctx.borrow();
@@ -1690,11 +1691,8 @@ fn run_simulation(
     let mut sparse_terrain_ids = Vec::<String>::new();
     let has_contacts = state_rc.borrow().active_touches.contains_key(world_root_id);
 
-    for (id, cls) in root_descendants.iter().zip(&scan.classes) {
-        let Some(cls) = cls.as_deref() else {
-            continue;
-        };
-        if cls == "Terrain" {
+    for (id, terrain) in &scan.parts {
+        if *terrain {
             if read_bool(ctx, id, "CanCollide") != Some(false) {
                 if geometry::terrain_has_sparse_voxels(ctx, id) {
                     sparse_terrain_ids.push(id.to_string());
@@ -1709,9 +1707,6 @@ fn run_simulation(
                     });
                 }
             }
-            continue;
-        }
-        if !world::class_is_a_pub(cls, "BasePart") {
             continue;
         }
         let read = cached_part_read(state_rc, ctx, id);
@@ -4581,14 +4576,16 @@ fn resolve_actuator_basis(
 
 // --- World & Geometry Helpers ---
 
-fn collect_world_root_descendants(ctx: &world::WorldRef, world_root_id: &str) -> Vec<String> {
+fn collect_world_root_descendants(ctx: &world::WorldRef, world_root_id: &str, scan: &mut WorkspaceScan) {
     let w = ctx.borrow();
-    let mut membership: HashMap<&str, bool> = HashMap::new();
+    let mut membership: HashMap<&str, bool, foldhash::fast::RandomState> = HashMap::default();
     membership.insert(world_root_id, true);
-    let mut out = Vec::new();
+    let mut roles: HashMap<&str, ScanRole, foldhash::fast::RandomState> = HashMap::default();
 
     for id in w.header_order() {
-        if id == world_root_id || !w.nodes.is_live(id) {
+        let Some((class, true, _)) = w.nodes.ancestry_header(id) else { continue };
+        let role = *roles.entry(class).or_insert_with(|| scan_role(class));
+        if matches!(role, ScanRole::Skip) || id == world_root_id {
             continue;
         }
         let mut chain: [&str; 16] = [""; 16];
@@ -4633,11 +4630,21 @@ fn collect_world_root_descendants(ctx: &world::WorldRef, world_root_id: &str) ->
         for cached in &chain[..depth] {
             membership.insert(cached, in_root);
         }
-        if in_root {
-            out.push(id.to_owned());
+        if !in_root {
+            continue;
+        }
+        let id = Rc::<str>::from(id);
+        match role {
+            ScanRole::Humanoid => scan.humanoids.push(id),
+            ScanRole::Control(class) => scan.controls.push((id, class)),
+            ScanRole::Part | ScanRole::Terrain => {
+                scan.set.insert(id.clone());
+                scan.parts.push((id, matches!(role, ScanRole::Terrain)));
+            }
+            ScanRole::Model => { scan.set.insert(id); }
+            ScanRole::Skip => unreachable!(),
         }
     }
-    out
 }
 
 fn is_descendant_slow(w: &world::World, start: &str, ancestor: &str) -> bool {
@@ -6515,6 +6522,74 @@ mod tests {
         )
         .exec()
         .unwrap();
+    }
+
+    #[test]
+    fn scan_ignores_values_but_follows_parts_through_reparented_folders() {
+        let (lua, ctx, _) = setup_world(Vec::new());
+        let state = ensure_state(&lua);
+        lua.load(r#"
+            group = Instance.new("Folder", workspace)
+            preview = Instance.new("WorldModel", workspace)
+            for i=1,256 do Instance.new("NumberValue", group) end
+            body = Instance.new("Part", group)
+            Instance.new("BodyForce", body)
+        "#).exec().unwrap();
+        let scan = workspace_scan(&ctx, &state, "ws");
+        assert_eq!(scan.parts.len(), 2);
+        assert_eq!(scan.controls.len(), 1);
+        assert_eq!(scan.set.len(), 2);
+        assert!(Rc::ptr_eq(&scan, &workspace_scan(&ctx, &state, "ws")));
+        lua.load("group.Parent=preview").exec().unwrap();
+        let moved = workspace_scan(&ctx, &state, "ws");
+        assert_eq!(moved.parts.len(), 1);
+        assert!(moved.controls.is_empty());
+        lua.load("group.Parent=workspace").exec().unwrap();
+        let back = workspace_scan(&ctx, &state, "ws");
+        assert_eq!(back.parts.len(), 2);
+        assert_eq!(back.controls.len(), 1);
+    }
+
+    /// Developer timing probe: run by name with --ignored --nocapture.
+    /// Construction and the cold scene scan are outside the timed samples.
+    #[test]
+    #[ignore = "manual timing probe for large, mostly static scenes"]
+    fn profile_mixed_scene_steps() {
+        let mut nodes = Vec::with_capacity(24_576);
+        for i in 0..8192 {
+            let id = format!("scenery{i}");
+            nodes.push(json!({
+                "id":id,"class_name":"Part","name":"Scenery","parent":"ws",
+                "properties":{"Anchored":true,"CanCollide":true,"CanTouch":true,
+                    "Size":{"$vector3":[2,2,2]},
+                    "CFrame":{"$cframe":{"position":[-1000-i,0,0],"rotation":IDENTITY_ROT}}}
+            }));
+            for class in ["StringValue", "NumberValue"] {
+                nodes.push(json!({"id":format!("{class}{i}"),"class_name":class,"parent":id}));
+            }
+        }
+        let (lua, _ctx, _sched) = setup_world(nodes);
+        lua.load(r#"
+            probe = Instance.new("Part", workspace)
+            probe.Size = Vector3.new(2,2,2)
+            probe.CFrame = CFrame.new(0,12,0)
+            workspace:StepPhysics(0.5)
+        "#).exec().unwrap();
+        let step: mlua::Function = lua.load(r#"
+            return function()
+                for i = 1, 30 do workspace:StepPhysics(1/60) end
+                assert(math.abs(probe.Position.Y-1)<0.01)
+                assert(probe:GetTouchingParts()[1]==workspace.Baseplate)
+            end
+        "#).eval().unwrap();
+        let mut samples = [0u128; 5];
+        for sample in &mut samples {
+            let start = Instant::now();
+            step.call::<()>(()).unwrap();
+            *sample = start.elapsed().as_micros();
+        }
+        samples.sort_unstable();
+        eprintln!("mixed scene: {samples:?} us/30 steps; median {} us/step", samples[2]/30);
     }
 
     #[test]
