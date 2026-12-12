@@ -46,7 +46,8 @@ pub(super) fn apply(lua: &Lua, ctx: &WorldRef, id: &str, input: [f64; 3], sequen
     Ok(())
 }
 
-/// Engine-side marker of a MoveTo the simulation is still walking.
+/// Sequence of the MoveTo still walking. An older completion may arrive
+/// after a script has already requested another walk.
 const MOVE_TO_ACTIVE: &str = "__HumanoidMoveToActive";
 
 /// Roblox's Humanoid.MoveDirection is the direction the Humanoid walks,
@@ -60,7 +61,7 @@ pub(super) fn track_move_to(ctx: &WorldRef, intent: &Json) -> mlua::Result<()> {
         // Humanoids' MoveTo runs in the VM's own physics, which sets their
         // MoveDirection itself.
         Some("MoveTo") if world::is_a(ctx, id, "Humanoid") && local_character_humanoid(ctx, id) => {
-            world::set_engine_property(ctx, id, MOVE_TO_ACTIVE, json!(true), None)?;
+            world::set_engine_property(ctx, id, MOVE_TO_ACTIVE, intent["sequence"].clone(), None)?;
         }
         Some("CancelMoveTo") => end_move_to(ctx, id)?,
         Some("Move") => {
@@ -73,6 +74,20 @@ pub(super) fn track_move_to(ctx: &WorldRef, intent: &Json) -> mlua::Result<()> {
     Ok(())
 }
 
+// The predictor cancels a walk when its character is repositioned.
+// Notify both local observers without adding a second movement command.
+pub(super) fn pivot_cancel(ctx: &WorldRef, intent: &Json) -> Option<Json> {
+    let player = intent["player_id"].as_str()?;
+    let character = intent["instance_id"].as_str()?;
+    if ctx.borrow().snapshot["local_player"] != player
+        || property(ctx, player, "Character").ok()?["$ref"] != character {
+        return None;
+    }
+    let id = world::children(ctx, character).into_iter()
+        .find(|id| world::is_a(ctx, id, "Humanoid") && walking_to(ctx, id))?;
+    Some(json!({"kind":"CancelMoveTo","instance_id":id}))
+}
+
 fn local_character_humanoid(ctx: &WorldRef, id: &str) -> bool {
     let Some(player) = ctx.borrow().snapshot["local_player"].as_str().map(str::to_owned) else { return false };
     let character = property(ctx, &player, "Character").ok()
@@ -82,15 +97,19 @@ fn local_character_humanoid(ctx: &WorldRef, id: &str) -> bool {
 
 pub(super) fn end_move_to(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
     if walking_to(ctx, id) {
-        world::set_engine_property(ctx, id, MOVE_TO_ACTIVE, json!(false), None)?;
+        world::set_engine_property(ctx, id, MOVE_TO_ACTIVE, Json::Null, None)?;
     }
     Ok(())
 }
 
 pub(super) fn walking_to(ctx: &WorldRef, id: &str) -> bool {
+    active_walk(ctx, id).is_some()
+}
+
+pub(super) fn active_walk(ctx: &WorldRef, id: &str) -> Option<u64> {
     ctx.borrow().nodes.get(id)
         .and_then(|node| node.local_overrides.get(MOVE_TO_ACTIVE))
-        .and_then(Json::as_bool) == Some(true)
+        .and_then(Json::as_u64)
 }
 
 fn velocity(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {

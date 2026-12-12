@@ -792,6 +792,11 @@ fn queue_intent(lua: &Lua, ctx: &WorldRef, mut value: Json) -> mlua::Result<()> 
     if replaying_intents(lua) { return Ok(()); }
     validate_intent_queue(lua,ctx)?;
     let observation = humanoid_move_observation::from_intent(ctx, &value)?;
+    let pivot_cancel = if value["kind"] == "PivotTo" {
+        humanoid_move_observation::pivot_cancel(ctx, &value)
+    } else {
+        None
+    };
     let mut world=ctx.borrow_mut();
     let counter=lua.app_data_ref::<IntentSequence>().unwrap();
     let sequence=counter.0.get()+1;
@@ -823,7 +828,7 @@ fn queue_intent(lua: &Lua, ctx: &WorldRef, mut value: Json) -> mlua::Result<()> 
         Some("Move") => observation.as_ref().is_some_and(|(_, input)| *input != [0.; 3]),
         Some("MoveTo" | "CancelMoveTo") => true,
         _ => false,
-    }.then(|| value.clone());
+    }.then(|| value.clone()).or(pivot_cancel);
     array.push(value);
     drop(world);
     if let Some(value) = target_control {

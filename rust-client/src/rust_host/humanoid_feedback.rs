@@ -170,6 +170,7 @@ fn prepare<'a>(ctx: &WorldRef, feedback: &'a Json) -> mlua::Result<Option<Observ
     }).transpose()?.filter(|(_, sequence)| {
         let previous = property(ctx, id, "__HumanoidMoveSequence").ok().and_then(|v| v.as_u64()).unwrap_or(0);
         *sequence >= previous
+            && humanoid_move_observation::active_walk(ctx, id).is_none_or(|walk| *sequence >= walk)
     });
     let mut move_to_finished = Vec::new();
     if let Some(events) = feedback.get("move_to_finished") {
@@ -275,7 +276,9 @@ fn commit(lua: &Lua, ctx: &WorldRef, o: &Observation<'_>) -> mlua::Result<()> {
             .and_then(Json::as_u64).unwrap_or(0);
         if sequence > cursor {
             world::set_engine_property(ctx, o.id, "__HumanoidMoveToFeedback", json!(sequence), None)?;
-            humanoid_move_observation::end_move_to(ctx, o.id)?;
+            if humanoid_move_observation::active_walk(ctx, o.id).is_some_and(|walk| walk <= sequence) {
+                humanoid_move_observation::end_move_to(ctx, o.id)?;
+            }
             signals::fire(lua, ctx, o.id, "MoveToFinished",
                 MultiValue::from_vec(vec![Value::Boolean(reached)]))?;
         }

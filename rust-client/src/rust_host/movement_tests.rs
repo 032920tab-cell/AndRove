@@ -846,6 +846,41 @@ fn move_to_reports_its_walking_direction_through_the_per_frame_zero_move() {
 }
 
 #[test]
+fn delayed_arrival_does_not_end_a_newer_walk() {
+    let (lua, world) = runtime();
+    lua.load("h=game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid
+        h:MoveTo(Vector3.new(0,0,-5))
+        h:MoveTo(Vector3.new(50,0,0))").exec().unwrap();
+    let arrival = json!({"humanoid_id":"hum","move_input":[0.,0.,0.],"move_sequence":1,
+        "move_to_finished":[{"sequence":1,"reached":true}]});
+    super::apply_physics_feedback(&lua, &world, &arrival).unwrap();
+    let walking = json!({"humanoid_id":"hum","move_input":[1.,0.,0.],"move_sequence":2});
+    super::apply_physics_feedback(&lua, &world, &walking).unwrap();
+    lua.load("h:Move(Vector3.zero); assert(h.MoveDirection == Vector3.xAxis)").exec().unwrap();
+    let done = json!({"humanoid_id":"hum","move_input":[0.,0.,0.],"move_sequence":3,
+        "move_to_finished":[{"sequence":2,"reached":true}]});
+    super::apply_physics_feedback(&lua, &world, &done).unwrap();
+    assert!(!super::humanoid_move_observation::walking_to(&world, "hum"));
+}
+
+#[test]
+fn pivot_cancels_a_moving_part_watch_but_a_new_walk_survives() {
+    let (lua, world) = runtime();
+    lua.load("h=game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid
+        t=workspace.Loose; h:MoveTo(Vector3.zero, t)
+        h.Parent:PivotTo(CFrame.new(5,3,0))
+        t.Position=Vector3.new(30,0,0)").exec().unwrap();
+    let commands = world.borrow_mut().effects.remove("movement_intents").unwrap();
+    assert!(commands.as_array().unwrap().iter().any(|c| c["kind"] == "PivotTo"));
+    super::flush_move_to_target(&lua, &world).unwrap();
+    assert!(!world.borrow().effects.contains_key("movement_intents"));
+    assert!(!super::humanoid_move_observation::walking_to(&world, "hum"));
+    lua.load("h:MoveTo(Vector3.zero, t); t.Position=Vector3.new(40,0,0)").exec().unwrap();
+    super::flush_move_to_target(&lua, &world).unwrap();
+    assert_eq!(world.borrow().effects["movement_intents"][1]["kind"], "MoveToTarget");
+}
+
+#[test]
 fn real_move_input_ends_a_move_to_for_move_direction() {
     let (lua, _world) = runtime();
     lua.load("local h=game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid
