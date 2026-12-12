@@ -182,6 +182,107 @@ fn audio_received_wires_resolve_late_endpoints_and_publish_after_commit() -> mlu
 }
 
 #[test]
+fn audio_interaction_queries_are_symmetric_follow_groups_and_exclude_removed_nodes() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local emitter = Instance.new("AudioEmitter", workspace.Part)
+        local listener = Instance.new("AudioListener", workspace.Part)
+        local other = Instance.new("AudioListener", workspace.Part)
+        other.AudioInteractionGroup = "Music"
+        local first = emitter:GetInteractingListeners()
+        assert(#first == 1 and first[1] == listener)
+        assert(listener:GetInteractingEmitters()[1] == emitter and #other:GetInteractingEmitters() == 0)
+        table.clear(first)
+        assert(emitter:GetInteractingListeners()[1] == listener)
+        emitter.AudioInteractionGroup = "Music"
+        assert(emitter:GetInteractingListeners()[1] == other and #listener:GetInteractingEmitters() == 0)
+        listener.AudioInteractionGroup = "Music"
+        assert(#emitter:GetInteractingListeners() == 2)
+        other:Destroy()
+        assert(emitter:GetInteractingListeners()[1] == listener and #emitter:GetInteractingListeners() == 1)
+        emitter:Destroy()
+        assert(#listener:GetInteractingEmitters() == 0)
+    "#).exec()
+}
+
+#[test]
+fn audio_audibility_combines_both_distance_and_angle_curves_in_world_space() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local a, b = Instance.new("Part", workspace), Instance.new("Part", workspace)
+        local offset = Instance.new("Attachment", a)
+        a.CFrame = CFrame.new(0, 0, 2)
+        offset.CFrame = CFrame.new(0, 0, -2)
+        b.CFrame = CFrame.new(0, 0, -8)
+        local emitter, listener = Instance.new("AudioEmitter", offset), Instance.new("AudioListener", b)
+        local function both(expected)
+            local x, y = emitter:GetAudibilityFor(listener), listener:GetAudibilityFor(emitter)
+            assert(x == y and math.abs(x - expected) < 0.00001, tostring(x) .. " vs " .. tostring(expected))
+        end
+        both(0.5)
+        emitter:SetDistanceAttenuation({[2] = 1, [14] = 0})
+        listener:SetDistanceAttenuation({[8] = 0.25})
+        emitter:SetAngleAttenuation({[0] = 1, [180] = 0})
+        listener:SetAngleAttenuation({[0] = 1, [180] = 0.5})
+        both(0.0625)
+        a.CFrame = CFrame.new(0, 0, 0)
+        offset.CFrame = CFrame.Angles(0, math.pi/2, 0)
+        both(0.03125)
+        offset.CFrame = CFrame.Angles(0, math.pi, 0)
+        both(0)
+        offset.CFrame = CFrame.new()
+        b.CFrame = CFrame.new(0, 0, -20)
+        both(0)
+        b.CFrame = CFrame.new(0, 0, -1)
+        both(0.125)
+        listener.AudioInteractionGroup = "Other"
+        both(0)
+        assert(not pcall(function() listener:GetAudibilityFor(b) end))
+        assert(not pcall(function() emitter:GetAudibilityFor(emitter) end))
+    "#).exec()
+}
+
+#[test]
+fn audio_audibility_presets_respect_bounds_and_explicit_position_instances() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local a, b = Instance.new("Part", workspace), Instance.new("Part", workspace)
+        a.CFrame, b.CFrame = CFrame.new(), CFrame.new(0, 0, -10)
+        local e, l = Instance.new("AudioEmitter", workspace), Instance.new("AudioListener", workspace)
+        e.PositionType = Enum.EmitterPositionType.Instance
+        l.PositionType = Enum.ListenerPositionType.Instance
+        e.PositionInstance = a
+        assert(l:GetAudibilityFor(e) == 0)
+        l.PositionInstance = b
+        e:SetDistanceAttenuation({[1] = 0.125})
+        e.DistanceAttenuationBounds = NumberRange.new(4, 16)
+        local function volume(mode,expected)
+            e.DistanceAttenuationMode = Enum.DistanceAttenuationMode[mode]
+            assert(math.abs(l:GetAudibilityFor(e) - expected) < 0.00001, mode)
+        end
+        volume("Custom", 0.125)
+        volume("Linear", 0.5)
+        volume("LinearSquared", 0.25)
+        volume("Inverse", 0.4)
+        volume("InverseTapered", 0.25)
+        b.CFrame = CFrame.new(0,0,-4)
+        volume("Inverse", 1)
+        b.CFrame = CFrame.new(0,0,-16)
+        volume("Inverse", 0)
+        b.CFrame = CFrame.new(0,0,-5)
+        volume("InverseTapered", 0.8)
+        b:Destroy()
+        assert(e:GetAudibilityFor(l) == 0)
+    "#).exec()
+}
+
+#[test]
 fn description_emotes_are_snapshots_and_changed_events_have_normalized_records() -> mlua::Result<()> {
     use std::time::{Duration, Instant};
 

@@ -444,7 +444,7 @@ fn parent_frame(ctx: &WorldRef, id: &str, animated: bool) -> mlua::Result<Frame>
     }
     Ok(result)
 }
-fn value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
+pub(super) fn value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
     readable_attachment(ctx, id)?;
     if key == "Transform" && world::is_a(ctx, id, "Bone") {
         return world::get_property(ctx, id, key);

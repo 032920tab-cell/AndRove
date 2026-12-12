@@ -20,6 +20,9 @@ use super::world::{self, WorldRef};
 
 const MAX_POINTS: usize = 400;
 
+#[path = "audio_spatial.rs"]
+mod spatial;
+
 #[derive(Clone, Copy)]
 enum Curve {
     Distance,
@@ -145,11 +148,15 @@ fn set(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue, curve: Curve) -> m
     Ok(MultiValue::new())
 }
 
-fn get(lua: &Lua, ctx: &WorldRef, id: &str, curve: Curve) -> mlua::Result<MultiValue> {
-    let points = world::stored_property(ctx, id, curve.property())
+fn curve_points(ctx: &WorldRef, id: &str, curve: Curve) -> Vec<(f32, f32)> {
+    world::stored_property(ctx, id, curve.property())
         .and_then(|value| stored_bytes(&value))
         .map(|bytes| decode(&bytes))
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn get(lua: &Lua, ctx: &WorldRef, id: &str, curve: Curve) -> mlua::Result<MultiValue> {
+    let points = curve_points(ctx, id, curve);
     let table = lua.create_table_with_capacity(0, points.len())?;
     for (key, volume) in points {
         table.raw_set(f64::from(key), f64::from(volume))?;
@@ -158,6 +165,7 @@ fn get(lua: &Lua, ctx: &WorldRef, id: &str, curve: Curve) -> mlua::Result<MultiV
 }
 
 pub(super) fn install(ctx: &WorldRef) {
+    spatial::install(ctx);
     for class in ["AudioEmitter", "AudioListener"] {
         world::register_method(ctx, class, "SetDistanceAttenuation", |lua, ctx, id, args| {
             set(lua, ctx, id, args, Curve::Distance)

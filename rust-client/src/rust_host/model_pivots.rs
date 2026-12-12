@@ -731,6 +731,24 @@ fn writes(records: &[Record]) -> Vec<world::PoseWrite> {
         })
         .collect()
 }
+/// World-space pose for spatial objects. A part's PivotOffset moves its
+/// editing pivot, not the point where an emitter parented to it is located.
+pub(crate) fn spatial_frame(ctx: &WorldRef, id: &str) -> Option<CFrameValue> {
+    if !ctx.borrow().nodes.is_live(id) || world::is_a(ctx, id, "WorldRoot") {
+        return None;
+    }
+    if world::is_a(ctx, id, "Attachment") {
+        let raw = attachments::value(ctx, id, "WorldCFrame").ok()?;
+        return Frame::decode(&raw).ok().map(Frame::value);
+    }
+    if world::is_a(ctx, id, "BasePart") || world::is_a(ctx, id, "Camera") {
+        return frame(ctx, id, "CFrame").ok().map(Frame::value);
+    }
+    if model(ctx, id) {
+        return pivot(ctx, id, None).ok().map(Frame::value);
+    }
+    None
+}
 fn get_pivot(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     if !args.is_empty() {
         return Err(err("GetPivot expects no arguments"));
