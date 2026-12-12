@@ -28,3 +28,25 @@ test('fully hidden controls lose focus and recover when clipping is removed',()=
     apply(element,{box:[0,0,100,100,0]});
     assert.equal(element.inert,false);assert.equal(element.style.visibility,'');assert.equal(element.style.clipPath,'');
 });
+test('a group mask clips rotated buttons precisely, including old focused controls',()=>{
+    const diamond=[[50,0],[100,50],[50,100],[0,50]];
+    const square=[0,0,100,100];
+    assert.equal(clipping([0,0,20,20,0],square,diamond).visible,false);
+    assert.equal(clipping([20,20,20,20,0],square,diamond).visible,true);
+    const result=clipping([0,0,100,100,90],null,diamond);
+    assert.equal(result.visible,true);
+    const coords=result.path.match(/-?[\d.]+(?:e[+-]?\d+)?(?=px)/g).map(Number);
+    [0,50,50,0,100,50,50,100].forEach((n,i)=>assert(Math.abs(coords[i]-n)<1e-8));
+    const el={style:{},blur(){document.activeElement=null;}};
+    document.activeElement=el;
+    apply(el,{box:[0,0,20,20,0],clip:square,clipPolygon:diamond});
+    assert.equal(el.inert,true);
+    assert.equal(document.activeElement,null);
+    apply(el,{box:[0,0,20,20,0]});
+    assert.equal(el.inert,false);
+    assert.equal(el.style.clipPath,'');
+});
+test('empty, degenerate and invalid polygons never expose a control',()=>{
+    for(const mask of [[],[[0,0],[1,1]],[[0,0],[1,1],[2,2]],[[0,0],[5,0],[NaN,5]],'bad'])
+        assert.equal(clipping([0,0,20,20,0],null,mask).visible,false);
+});

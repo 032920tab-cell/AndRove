@@ -750,17 +750,26 @@ function conicPaint(gradient: Gradient, origin: string, stops: number[][], color
   return `${name}(from ${gradient.rotation + 90}deg at ${origin}, ${positioned.join(", ")})`;
 }
 
-/** gui-clip.js: ancestor clips are display rectangles; CSS clip paths use the node's unrotated box. */
-export function clipping(box: number[], clip: unknown) {
-  if (!Array.isArray(clip)) return { path: "", visible: true };
-  if (clip.length !== 4 || clip.some((v) => !Number.isFinite(v))) return { path: "polygon(0px 0px, 0px 0px, 0px 0px)", visible: false };
-  const [x, y, w, h, angle] = box, [left, top, width, height] = clip as number[];
+/** gui-clip.js: display-space masks become paths in the node's unrotated box. */
+export function clipping(box: number[], clip: unknown, polygon?: GuiNode["clipPolygon"]) {
+  const hidden = { path: "polygon(0px 0px, 0px 0px, 0px 0px)", visible: false };
+  if (polygon != null) {
+    if (!Array.isArray(polygon) || polygon.length < 3 || polygon.length > 520 ||
+        polygon.some(p => !Array.isArray(p) || p.length !== 2 || !p.every(Number.isFinite))) return hidden;
+  } else {
+    if (!Array.isArray(clip)) return { path: "", visible: true };
+    if (clip.length !== 4 || !clip.every(Number.isFinite)) return hidden;
+    const [left, top, width, height] = clip as number[];
+    if (width <= 0 || height <= 0) return hidden;
+    polygon = [[left, top], [left + width, top], [left + width, top + height], [left, top + height]];
+  }
+  const [x, y, w, h, angle] = box;
   const radians = (-angle * Math.PI) / 180, c = Math.cos(radians), s = Math.sin(radians);
   const local = ([px, py]: number[]) => {
     const dx = px - x - w / 2, dy = py - y - h / 2;
     return [dx * c - dy * s + w / 2, dx * s + dy * c + h / 2];
   };
-  const points = [[left, top], [left + width, top], [left + width, top + height], [left, top + height]].map(local);
+  const points = polygon.map(local);
   // Intersect with the node's own box only to decide visibility; draw with the full polygon so strokes survive.
   let visible = points;
   for (const [axis, bound, sign] of [[0, 0, 1], [0, w, -1], [1, 0, 1], [1, h, -1]]) {
@@ -781,11 +790,11 @@ export function clipping(box: number[], clip: unknown) {
     const a = visible[i], b = visible[(i + 1) % visible.length];
     area += a[0] * b[1] - b[0] * a[1];
   }
-  return { path: `polygon(${points.map((p) => p.map((v) => `${v}px`).join(" ")).join(", ")})`, visible: width > 0 && height > 0 && Math.abs(area) > 1e-8 };
+  return { path: `polygon(${points.map((p) => p.map((v) => `${v}px`).join(" ")).join(", ")})`, visible: Math.abs(area) > 1e-8 };
 }
 
 function applyClip(element: HTMLElement, frame: GuiNode) {
-  const result = clipping(frame.box, frame.clip);
+  const result = clipping(frame.box, frame.clip, frame.clipPolygon);
   element.style.clipPath = result.path;
   element.style.visibility = result.visible ? "" : "hidden";
   element.inert = !result.visible;

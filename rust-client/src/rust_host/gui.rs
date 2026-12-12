@@ -373,7 +373,7 @@ struct GuiHit {
     layer: ScreenLayer,
     global_z: i64,
     path_range: (u32, u32),
-    clip: Option<[f64; 4]>,
+    clip: GuiClip,
     id: Arc<str>,
 }
 
@@ -604,6 +604,7 @@ fn read_gui_object_props(world: &world::World, id: &str) -> GuiObjectLayoutProps
 }
 
 fn read_unstyled_gui_object_props(world: &world::World, id: &str) -> GuiObjectLayoutProps {
+    let clips_default = matches!(world.nodes.class_name(id), Some("ScrollingFrame" | "CanvasGroup"));
     if !world.nodes.is_materialized(id) {
         if let Some(projected) = world.nodes.projected(id) {
             let raw = projected.raw();
@@ -669,7 +670,7 @@ fn read_unstyled_gui_object_props(world: &world::World, id: &str) -> GuiObjectLa
                 automatic_size: get_enum("AutomaticSize", 0),
                 visible: get_bool("Visible", true),
                 z_index: get_f64("ZIndex", 1.).floor() as i64,
-                clips_descendants: get_bool("ClipsDescendants", false),
+                clips_descendants: get_bool("ClipsDescendants", clips_default),
                 layout_order: get_f64("LayoutOrder", 0.),
             };
         }
@@ -719,7 +720,7 @@ fn read_unstyled_gui_object_props(world: &world::World, id: &str) -> GuiObjectLa
                     "ClipsDescendants",
                     Json::as_bool,
                 )
-                .unwrap_or(false),
+                .unwrap_or(clips_default),
                 layout_order: node_prop_in_node(world, id, node, "LayoutOrder", |v| {
                     v.as_f64().filter(|n| n.is_finite())
                 })
@@ -3873,6 +3874,13 @@ fn clips_rotated_children(ctx: &WorldRef) -> bool {
     .unwrap_or(true)
 }
 
+#[derive(Clone, Default)]
+struct GuiClip {
+    rect: Option<[f64; 4]>,
+    // CanvasGroup masks survive even when ordinary rotational clipping is off.
+    group: Option<Rc<[[f64; 2]]>>,
+}
+
 fn intersect_clip(clip: Option<[f64; 4]>, b: Box2) -> Option<[f64; 4]> {
     // Ordinary rotated frames are not rectangular clipping masks.
     if b.rotation != 0. {
@@ -3888,6 +3896,50 @@ fn intersect_clip(clip: Option<[f64; 4]>, b: Box2) -> Option<[f64; 4]> {
         ],
         None => rect,
     })
+}
+
+/// Intersect two clockwise screen-space masks. Ordinary scroll panels stay
+/// on the rectangle fast path; a rotated CanvasGroup needs a polygon.
+fn mask_polygon(b: Box2, outer: Option<&[[f64; 2]]>) -> Rc<[[f64; 2]]> {
+    if b.w <= 0. || b.h <= 0. {
+        return Rc::from([]);
+    }
+    let (s, c) = b.sin_cos();
+    let (w, h) = (b.w * 0.5, b.h * 0.5);
+    let corners = [[-w, -h], [w, -h], [w, h], [-w, h]].map(|[x, y]| {
+        [b.x + w + c * x - s * y, b.y + h + s * x + c * y]
+    });
+    let Some(outer) = outer else {
+        return Rc::from(corners);
+    };
+    let mut polygon = outer.to_vec();
+    let mut clipped = Vec::with_capacity(outer.len() + 4);
+    for (i, [ax, ay]) in corners.into_iter().enumerate() {
+        let [bx, by] = corners[(i + 1) % 4];
+        let side = |[x, y]: [f64; 2]| (bx - ax) * (y - ay) - (by - ay) * (x - ax);
+        let Some(mut prev) = polygon.last().copied() else {
+            break;
+        };
+        let mut d = side(prev);
+        for &p in &polygon {
+            let next = side(p);
+            if (d < 0. && next > 0.) || (d > 0. && next < 0.) {
+                let t = d / (d - next);
+                clipped.push([
+                    prev[0] + t * (p[0] - prev[0]),
+                    prev[1] + t * (p[1] - prev[1]),
+                ]);
+            }
+            if next >= 0. {
+                clipped.push(p);
+            }
+            prev = p;
+            d = next;
+        }
+        std::mem::swap(&mut polygon, &mut clipped);
+        clipped.clear();
+    }
+    Rc::from(polygon)
 }
 
 fn box_contains_point(b: Box2, px: f64, py: f64) -> bool {
@@ -3913,13 +3965,13 @@ fn collect_gui_hits(
     pass: GuiPass,
     scratch: &mut LayoutScratch,
     layer: ScreenLayer,
-    clip_rect: Option<[f64; 4]>,
+    clip: &GuiClip,
     depth: usize,
 ) {
     if depth > MAX_DEPTH {
         return;
     }
-    let clipped = clip_rect.zip(pass.point).is_some_and(|([l, t, r, bottom], [px, py])| {
+    let clipped = clip.rect.zip(pass.point).is_some_and(|([l, t, r, bottom], [px, py])| {
         r <= l || bottom <= t || px < l || px > r || py < t || py > bottom
     });
     if clipped && pass.clip_rotated {
@@ -3971,16 +4023,29 @@ fn collect_gui_hits(
                 layer,
                 global_z: z,
                 path_range,
-                clip: if clips { clip_rect } else { None },
+                clip: GuiClip {
+                    rect: if clips { clip.rect } else { None },
+                    group: clip.group.clone(),
+                },
                 id: Arc::clone(&child),
             });
         }
-        let next_clip = if props.clips_descendants {
-            intersect_clip(clip_rect, b)
-        } else {
-            clip_rect
-        };
-        collect_gui_hits(ctx, &child, pass, scratch, layer, next_clip, depth + 1);
+        let mut next_clip = clip.clone();
+        let mut descend = true;
+        if class_is(ctx, &child, "CanvasGroup") {
+            if let Some([x, y]) = pass.point {
+                descend = box_contains_point(b, x, y);
+            } else if pass.clip_rotated && b.rotation == 0. {
+                next_clip.rect = intersect_clip(clip.rect, b);
+            } else {
+                next_clip.group = Some(mask_polygon(b, clip.group.as_deref()));
+            }
+        } else if props.clips_descendants {
+            next_clip.rect = intersect_clip(clip.rect, b);
+        }
+        if descend {
+            collect_gui_hits(ctx, &child, pass, scratch, layer, &next_clip, depth + 1);
+        }
         if layer.z_behavior == 1 {
             scratch.sibling_path.pop();
         }
@@ -4018,7 +4083,7 @@ fn collect_layers(
             z_behavior: read_enum(ctx, &screen, "ZIndexBehavior", 0),
         };
         let shared = shared_id_for(ctx, &screen);
-        collect_gui_hits(ctx, &shared, pass, scratch, layer, None, 2);
+        collect_gui_hits(ctx, &shared, pass, scratch, layer, &GuiClip::default(), 2);
     }
     let paths = &scratch.hit_paths;
     scratch.hits.sort_by(|a, b| {
@@ -5827,7 +5892,7 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
             let id = hit.id.to_string();
             let cls = class(ctx, &id);
             let b = scratch.boxes[id.as_str()].screen();
-            let clip = hit.clip;
+            let clip = &hit.clip;
             let name = header_name_string(ctx, &id);
             let text = prop(ctx, &id, "Text", json!(""));
             let mut gui = json!({"id":id,"class":cls,"name":name,"box":[b.x,b.y,b.w,b.h,b.rotation],
@@ -5932,8 +5997,15 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
             }
             gui["displayOrder"] = json!(hit.layer.display_order);
             gui["paintOrder"] = json!(paint_order);
-            if let Some([l, t, r, bottom]) = clip {
-                gui["clip"] = json!([l, t, (r - l).max(0.), (bottom - t).max(0.)]);
+            if let Some([l, t, r, bottom]) = clip.rect {
+                let (w, h) = ((r - l).max(0.), (bottom - t).max(0.));
+                gui["clip"] = json!([l, t, w, h]);
+                if let Some(group) = clip.group.as_deref() {
+                    let bounds = Box2 { x: l, y: t, w, h, ..Box2::default() };
+                    gui["clipPolygon"] = json!(&*mask_polygon(bounds, Some(group)));
+                }
+            } else if let Some(group) = clip.group.as_deref() {
+                gui["clipPolygon"] = json!(group);
             }
             if matches!(
                 cls.as_str(),

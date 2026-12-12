@@ -388,6 +388,37 @@ fn get_gui_objects_at_position_sorts_display_order_zindex_behavior_and_creation_
 }
 
 #[test]
+fn scrolling_frame_defaults_clip_in_sparse_snapshots_and_follow_canvas_motion() {
+    let ctx = snapshot();
+    let delta = json!({"version":1,"delta":true,"sequence":9,"actions":[
+        {"kind":"create","sequence":8,"node":{"id":"scroll","class_name":"ScrollingFrame","name":"Scroll","parent":"screen","properties":{
+            "Size":{"$udim2":[{"$udim":[0,100]},{"$udim":[0,60]}]},
+            "CanvasSize":{"$udim2":[{"$udim":[0,100]},{"$udim":[0,200]}]}
+        }}},
+        {"kind":"create","sequence":9,"node":{"id":"item","class_name":"TextButton","name":"Item","parent":"scroll","properties":{
+            "Position":{"$udim2":[{"$udim":[0,10]},{"$udim":[0,80]}]},
+            "Size":{"$udim2":[{"$udim":[0,40]},{"$udim":[0,20]}]}
+        }}}
+    ]});
+    ctx.borrow_mut().apply_delta(&delta, None).unwrap();
+    let hits = |y| with_layout_scratch(|scratch| {
+        let disp = DisplayInfo::from_world(&ctx.borrow());
+        collect_layers(&ctx, &["pg".into()], disp, Some([20., y]), scratch);
+        scratch.hits.iter().any(|hit| &*hit.id == "item")
+    });
+    assert!(!hits(90.), "offscreen menu item was clickable");
+    assert_eq!(scroll_by(&ctx, "scroll", [0., 50.]).unwrap(), [0., 50.]);
+    assert!(hits(40.));
+    let frame = render_view(&ctx, false).unwrap();
+    let item = frame["gui"].as_array().unwrap().iter().find(|row| row["id"] == "item").unwrap();
+    assert_eq!(item["clip"], json!([0., 0., 100., 60.]));
+    assert_eq!(item["box"], json!([10., 30., 40., 20., 0.]));
+    world::set_engine_property(&ctx, "scroll", "ClipsDescendants", json!(false), None).unwrap();
+    scroll_by(&ctx, "scroll", [0., -50.]).unwrap();
+    assert!(hits(90.));
+}
+
+#[test]
 fn preview_layers_follow_the_same_order_as_hit_queries_when_panels_move() {
     let (lua, ctx, _) = setup_lua_gui_world();
     lua.load(r#"
@@ -609,6 +640,65 @@ fn rotated_clippers_do_not_hide_overflow_and_straight_clippers_clip_rotated_chil
         panel.Visible = true
     "#).exec().unwrap();
     assert_eq!(clip(), Json::Null);
+}
+
+#[test]
+fn nested_group_intersection_matches_the_two_independent_hit_regions() {
+    let outer = Box2 { x: 20., y: 10., w: 110., h: 72., rotation: 34., attached: true, ..Box2::default() };
+    let mask = mask_polygon(outer, None);
+    for angle in [-123., -45., 0., 90., 178.] {
+        let inner = Box2 { x: 58., y: 20., w: 85., h: 68., rotation: angle, ..outer };
+        let polygon = mask_polygon(inner, Some(&mask));
+        assert!((3..=8).contains(&polygon.len()));
+        for x in (0..170).step_by(4) {
+            for y in (0..110).step_by(3) {
+                let (x, y) = (x as f64 + 0.13, y as f64 + 0.29);
+                let inside = polygon.iter().enumerate().all(|(i, &[ax, ay])| {
+                    let [bx, by] = polygon[(i + 1) % polygon.len()];
+                    (bx - ax) * (y - ay) >= (by - ay) * (x - ax)
+                });
+                let hit = box_contains_point(outer, x, y) && box_contains_point(inner, x, y);
+                assert_eq!(inside, hit, "angle={angle}, point=({x}, {y})");
+            }
+        }
+    }
+    assert!(mask_polygon(Box2 { x: 500., ..outer }, Some(&mask)).is_empty());
+}
+
+#[test]
+fn canvas_group_masks_follow_rotation_and_intersect_an_outer_clip() {
+    let (lua, ctx, _) = setup_lua_gui_world();
+    lua.load(r#"
+        pg = game:GetService("Players").tester.PlayerGui
+        local screen = Instance.new("ScreenGui", pg)
+        screen.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+        outer = Instance.new("Frame", screen)
+        outer.Size = UDim2.fromOffset(155, 300)
+        outer.ClipsDescendants = true
+        group = Instance.new("CanvasGroup", outer)
+        group.Position = UDim2.fromOffset(100, 125)
+        group.Size = UDim2.fromOffset(100, 50)
+        group.Rotation = 90
+        button = Instance.new("TextButton", group)
+        button.Name = "Masked"
+        button.Position = UDim2.fromOffset(80, 5)
+        button.Size = UDim2.fromOffset(40, 40)
+        assert(pg:GetGuiObjectsAtPosition(150,190)[1] == button)
+        assert(pg:GetGuiObjectsAtPosition(150,210)[1] == outer, "past rotated mask")
+        assert(#pg:GetGuiObjectsAtPosition(160,190) == 0, "past outer clip")
+        group.Rotation = 45
+        outer.ClipsDescendants = false
+        assert(pg:GetGuiObjectsAtPosition(180,180)[1] == button)
+        assert(#pg:GetGuiObjectsAtPosition(191,191) == 0, "outside diamond")
+    "#).exec().unwrap();
+    let frame = render_view(&ctx, false).unwrap();
+    let button = frame["gui"].as_array().unwrap().iter()
+        .find(|row| row["name"] == "Masked").unwrap();
+    let polygon = button["clipPolygon"].as_array().unwrap();
+    assert_eq!(polygon.len(), 4);
+    let first = polygon[0].as_array().unwrap();
+    assert!((first[0].as_f64().unwrap() - (150. - 25. / 2_f64.sqrt())).abs() < 1e-6);
+    assert!((first[1].as_f64().unwrap() - (150. - 75. / 2_f64.sqrt())).abs() < 1e-6);
 }
 
 #[test]

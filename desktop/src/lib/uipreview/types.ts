@@ -47,6 +47,8 @@ export interface GuiNode {
   box: [number, number, number, number, number];
   /** Visible rectangle after ancestor clipping (ScrollingFrame, ClipsDescendants). */
   clip?: [number, number, number, number] | null;
+  /** CanvasGroup mask, already intersected with any rectangular ancestor clip. */
+  clipPolygon?: [number, number][] | null;
   interactive?: boolean;
   pointerTarget?: string | null;
   background?: Color3;
