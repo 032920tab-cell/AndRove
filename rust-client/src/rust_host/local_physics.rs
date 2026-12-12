@@ -893,6 +893,53 @@ fn prepare_commands(ctx: &world::WorldRef, state: &mut LocalPhysicsState) {
     observe_commands(ctx, state, excluded.as_ref());
 }
 
+/// The persistent VM drains effects after Heartbeat, between solver steps.
+/// Preserve late movement locally without removing or duplicating reply rows.
+pub(crate) fn before_frame_reply(lua: &Lua, ctx: &world::WorldRef) {
+    let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
+    let mut st = state.0.borrow_mut();
+    let start = st.last_mutations_stamp.1;
+    st.last_mutations_stamp = (0, 0);
+    let (pending_commands, new_mutations) = {
+        let w = ctx.borrow();
+        let pending_commands = w.effects.get("movement_intents").and_then(Json::as_array)
+            .and_then(|rows| rows.last()).and_then(|row| row["sequence"].as_u64())
+            .is_some_and(|seq| seq > st.last_intent_sequence);
+        let new_mutations = w.effects.get("mutations").and_then(Json::as_array)
+            .is_some_and(|rows| rows.len() > start);
+        (pending_commands, new_mutations)
+    };
+    if !pending_commands && !new_mutations {
+        return;
+    }
+    let world_ptr = Rc::as_ptr(ctx) as usize;
+    if st.world_ptr != world_ptr {
+        st.reset_for_world(world_ptr);
+    }
+    if pending_commands {
+        prepare_commands(ctx, &mut st);
+        st.paused_activity = false;
+    }
+    if new_mutations {
+        let w = ctx.borrow();
+        let Some(rows) = w.effects.get("mutations").and_then(Json::as_array) else { return };
+        for row in rows.iter().skip(start) {
+            if !matches!(row.get("property").and_then(Json::as_str),
+                Some("AssemblyLinearVelocity" | "AssemblyAngularVelocity" | "Velocity" | "RotVelocity"))
+            {
+                continue;
+            }
+            let Some(id) = row.get("id").and_then(Json::as_str) else { continue };
+            if !st.active_roots.contains(id) && w.nodes.is_live(id)
+                && world::is_a(ctx, id, "BasePart") && part_has_active_local_velocity(ctx, id)
+            {
+                st.active_roots.insert(id.to_owned());
+                st.paused_activity = false;
+            }
+        }
+    }
+}
+
 // Standalone NPCs do not send CancelMoveTo. Apply edits in command order:
 // stop only a walk, leaving a newer manual Move untouched.
 pub(crate) fn cancel_local_walk(lua: &Lua, ctx: &world::WorldRef, id: &str) {
@@ -6907,6 +6954,40 @@ mod tests {
         )
         .exec()
         .unwrap();
+    }
+
+    #[test]
+    fn frame_reply_does_not_consume_new_motion_before_the_next_step() {
+        let (lua, ctx, _) = hero_world();
+        step_auto(&lua, &ctx, 1./60.).unwrap();
+        lua.load(r#"
+            local box = Instance.new("Part", workspace)
+            box.Name = "Falling"
+            box.CFrame = CFrame.new(20,15,0)
+            box.AssemblyLinearVelocity = Vector3.new(0,-2,0)
+            workspace.Hero.Humanoid:MoveTo(Vector3.new(30,3,0))
+        "#).exec().unwrap();
+        before_frame_reply(&lua, &ctx);
+        let reply = std::mem::take(&mut ctx.borrow_mut().effects);
+        assert!(!reply["movement_intents"].as_array().unwrap().is_empty());
+        assert!(!reply["mutations"].as_array().unwrap().is_empty());
+        step_auto(&lua, &ctx, 1./60.).unwrap();
+        lua.load(r#"
+            assert(workspace.Falling.Position.Y < 15, "lost velocity")
+            assert(workspace.Hero.HumanoidRootPart.Position.X > 0, "lost walk")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn ordinary_gameplay_fixture_runs_to_completion_on_heartbeat() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        let script = lua.load(include_str!("../../tests/fixtures/offline-gameplay-regressions.luau"))
+            .set_name("offline-gameplay-regressions")
+            .into_function().unwrap();
+        lua.globals().set("test_scene", script).unwrap();
+        lua.load("task.spawn(function() completed_checksum = test_scene() end)").exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 132, 1./60.);
+        lua.load("assert(completed_checksum == 5035)").exec().unwrap();
     }
 
     #[test]

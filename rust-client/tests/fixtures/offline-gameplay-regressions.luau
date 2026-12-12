@@ -1,0 +1,61 @@
+-- Run as an offline client Script. Use a remote corner of the test world
+-- so the scene is independent of any default spawn pad or baseplate.
+local heartbeat = game:GetService("RunService").Heartbeat
+local scope = Instance.new("Folder", workspace)
+local preview = Instance.new("WorldModel", scope)
+local frames = 0
+local function waitFrames(n)
+    for _ = 1,n do
+        heartbeat:Wait()
+        frames += 1
+    end
+end
+local function block(parent, y, anchored, width)
+    local p = Instance.new("Part")
+    p.Anchored = anchored
+    p.Size = Vector3.new(width, 2, width)
+    p.CFrame = CFrame.new(4000, y, 4000)
+    p.Parent = parent
+    return p
+end
+local function height(p, expected)
+    assert(math.abs(p.Position.Y - expected) < 0.01, "expected "..expected.." got "..p.Position.Y)
+    return math.floor(p.Position.Y + 0.5)
+end
+
+local floor = block(scope, 1000, true, 24)
+local shelf = block(scope, 1010, true, 20)
+shelf.CanTouch = false
+local box = block(scope, 1018, false, 2)
+local previewFloor = block(preview, 1014, true, 24)
+local previewBox = block(preview, 1019, false, 2)
+box.AssemblyLinearVelocity = Vector3.new(0,-1,0)
+previewBox.AssemblyLinearVelocity = Vector3.new(0,-1,0)
+waitFrames(40)
+local checksum = height(box, 1012)
+assert(#box:GetTouchingParts() == 0)
+checksum += height(previewBox, 1019)
+assert(#previewFloor:GetTouchingParts() == 0)
+shelf.CanCollide = false
+waitFrames(40)
+checksum += height(box, 1002)
+assert(box:GetTouchingParts()[1] == floor and floor:GetTouchingParts()[1] == box)
+assert(#previewFloor:GetTouchingParts() == 0)
+
+local sensor = block(scope, 1002, false, 2)
+sensor.CanCollide = false
+box.AssemblyLinearVelocity = Vector3.new(0,-1,0)
+waitFrames(4)
+assert(table.find(box:GetTouchingParts(), sensor))
+checksum += height(sensor, 1002)
+sensor:Destroy()
+waitFrames(4)
+assert(#box:GetTouchingParts() == 1)
+floor.CFrame = floor.CFrame - Vector3.new(0,2,0)
+waitFrames(40)
+checksum += height(box, 1000)
+height(previewBox, 1019)
+scope:Destroy()
+assert(frames == 128 and checksum == 5035)
+print('ROVE_BENCH_WORK {"frames":'..frames..',"checksum":'..checksum..'}')
+return checksum

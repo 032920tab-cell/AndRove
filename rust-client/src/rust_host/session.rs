@@ -1052,6 +1052,7 @@ impl Vm {
         let actor_memory = super::actors::memory_used(&self.lua);
         super::movement::flush_move_to_target(&self.lua, &self.world).map_err(|e| e.to_string())?;
         super::movement::discard_invalid_owned_part_intents(&self.lua,&self.world).map_err(|e|e.to_string())?;
+        super::frame_phases::local_physics::before_frame_reply(&self.lua, &self.world);
         let mut effects = std::mem::take(&mut self.world.borrow_mut().effects);
         // Local mutation records exist for external observers only; nothing in
         // the host replays them from a reply. A script that builds thousands of
