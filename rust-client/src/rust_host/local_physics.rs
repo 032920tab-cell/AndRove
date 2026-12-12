@@ -173,9 +173,10 @@ struct SurfaceId(u32);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PartSlot {
     Omitted,
-    Dynamic(usize),
-    Fixed(usize),
-    Terrain,
+    Dynamic(u32),
+    Fixed(u32),
+    // Terrain edits and extremely large unindexable slots resample safely.
+    Resample,
 }
 
 #[derive(Default, Clone)]
@@ -261,8 +262,9 @@ fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut Surfa
     surfaces.clear();
     let mut scene = Scene::default();
     scene.slots.reserve_exact(scan.parts.len());
-    for (index, (id, terrain)) in scan.parts.iter().enumerate() {
-        let slot = if *terrain {
+    let mut terrain = scan.terrain.iter().copied().peekable();
+    for (index, id) in scan.parts.iter().enumerate() {
+        let slot = if terrain.next_if_eq(&index).is_some() {
             if read_bool(ctx, id, "CanCollide") != Some(false) {
                 if geometry::terrain_has_sparse_voxels(ctx, id) {
                     scene.sparse.push(id.clone());
@@ -271,16 +273,18 @@ fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut Surfa
                     scene.fixed.push(StaticCollider::terrain(id, bounds));
                 }
             }
-            PartSlot::Terrain
+            PartSlot::Resample
         } else {
             match read_bool(ctx, id, "Anchored") {
                 Some(false) => {
-                    let slot = PartSlot::Dynamic(scene.dynamic.len());
+                    let slot = u32::try_from(scene.dynamic.len())
+                        .map(PartSlot::Dynamic).unwrap_or(PartSlot::Resample);
                     scene.dynamic.push(DynamicPart { index, ..Default::default() });
                     slot
                 }
                 Some(true) => if let Some(part) = fixed_part(ctx, scan, id, surfaces) {
-                    let slot = PartSlot::Fixed(scene.fixed.len());
+                    let slot = u32::try_from(scene.fixed.len())
+                        .map(PartSlot::Fixed).unwrap_or(PartSlot::Resample);
                     if !part.can_collide {
                         scene.triggers.push(scene.fixed.len());
                     }
@@ -316,11 +320,13 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
                     if read_bool(ctx, id, "CanCollide") != Some(true)
                         && read_bool(ctx, id, "CanTouch") == Some(false) => {}
                 (PartSlot::Dynamic(i), Some(false)) => {
+                    let i = i as usize;
                     scene.dynamic[i].velocity.set(None);
                     scene.dynamic[i].touch.set(None);
                 }
                 (PartSlot::Fixed(i), Some(true)) => {
-                    if let Some(part) = fixed_part(ctx, scan, &scan.parts[index].0, &mut st.surfaces) {
+                    let i = i as usize;
+                    if let Some(part) = fixed_part(ctx, scan, &scan.parts[index], &mut st.surfaces) {
                         let scene = Rc::make_mut(scene);
                         if part.can_collide != scene.fixed[i].can_collide {
                             if part.can_collide {
@@ -380,7 +386,9 @@ struct WorkspaceScan {
     humanoids: Vec<Arc<str>>,
     characters: HashMap<Arc<str>, CharacterId, foldhash::fast::RandomState>,
     controls: Vec<(Arc<str>, &'static str)>,
-    parts: Vec<(Arc<str>, bool)>, // terrain flag
+    parts: Vec<Arc<str>>,
+    // Most maps have zero or one Terrain. Avoid a padded flag on every part.
+    terrain: Vec<usize>,
     set: RootSet,
 }
 
@@ -480,9 +488,11 @@ fn workspace_scan(
         characters: HashMap::default(),
         controls: Vec::new(),
         parts: Vec::new(),
+        terrain: Vec::new(),
         set: RootSet::default(),
     };
     collect_world_root_descendants(ctx, world_root_id, &mut scan);
+    scan.parts.shrink_to_fit();
     for id in &scan.humanoids {
         let Some(model) = w.nodes.live_parent_str(id) else { continue };
         let Some((key, &usize::MAX)) = scan.set.get_key_value(model.as_ref()) else { continue };
@@ -2080,7 +2090,7 @@ fn run_simulation(
     let has_contacts = state_rc.borrow().active_touches.contains_key(world_root_id);
 
     for part in &scene.dynamic {
-        let id = scan.parts[part.index].0.as_ref();
+        let id = scan.parts[part.index].as_ref();
         if excluded_root == Some(id) {
             continue;
         }
@@ -2121,7 +2131,7 @@ fn run_simulation(
             }).collect();
         let mut hit = HashSet::new();
         for part in &passive_parts {
-            let id = scan.parts[part.index].0.as_ref();
+            let id = scan.parts[part.index].as_ref();
             let Some(body) = state.sleeping.get(id) else { continue };
             if body.humanoid.is_none() && paths.iter().any(|p| p.overlaps(&body.bounds, TOUCH_MARGIN)) {
                 hit.insert(id.to_owned());
@@ -2129,7 +2139,7 @@ fn run_simulation(
         }
         include_sleeping_stack(&state.sleeping, &mut hit);
         passive_parts.retain(|part| {
-            if let Some(id) = hit.take(scan.parts[part.index].0.as_ref()) {
+            if let Some(id) = hit.take(scan.parts[part.index].as_ref()) {
                 unanchored_candidates.push(id);
                 false
             } else {
@@ -2462,7 +2472,7 @@ fn run_simulation(
     // move with its root, and must not also appear at its old pose.
     if !assemblies.is_empty() {
         for part in passive_parts {
-            let id = scan.parts[part.index].0.as_ref();
+            let id = scan.parts[part.index].as_ref();
             if !visited_members.contains(id) {
                 if let Some(bounds) = part.touch_bounds(ctx, id) {
                     touch_candidates.push(TouchCandidate { id, assembly_idx: None, bounds });
@@ -5226,8 +5236,11 @@ fn collect_world_root_descendants(ctx: &world::WorldRef, world_root_id: &str, sc
             ScanRole::Humanoid => scan.humanoids.push(id),
             ScanRole::Control(class) => scan.controls.push((id, class)),
             ScanRole::Part | ScanRole::Terrain => {
+                if matches!(role, ScanRole::Terrain) {
+                    scan.terrain.push(scan.parts.len());
+                }
                 scan.set.insert(id.clone(), scan.parts.len());
-                scan.parts.push((id, matches!(role, ScanRole::Terrain)));
+                scan.parts.push(id);
             }
             ScanRole::Model => { scan.set.insert(id, usize::MAX); }
             ScanRole::Skip => unreachable!(),
@@ -5926,7 +5939,7 @@ mod tests {
         assert_eq!(table.rows[a.0 as usize].density, plastic.density);
         assert_eq!(table.rows.len(), 3);
         // One shared collider replaces a part read plus two per-frame copies.
-        assert!(std::mem::size_of::<PartSlot>() <= 16);
+        assert!(std::mem::size_of::<PartSlot>() <= 8);
         assert!(std::mem::size_of::<StaticCollider>() <= 80);
         // A nested step may reset the table without invalidating an outer contact.
         let outer = table.rows.clone();
