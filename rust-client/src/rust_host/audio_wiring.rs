@@ -109,27 +109,44 @@ struct Cache {
     edges: Rc<Graph>,
 }
 
-// Walk downstream iteratively: in the common case a new wire terminates at
-// a sink or an as-yet unwired effect, so there is nothing to traverse.
+#[cfg(test)]
+thread_local! {
+    pub(super) static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Default)]
+struct Junction<'a> {
+    incoming: bool,
+    outgoing: Vec<&'a str>,
+}
+
+// A loop needs both a way out of the target and a way into the source.
+// Check both ends so building a long chain is cheap in either direction.
 fn closes_cycle<'a>(
-    paths: &HashMap<&'a str, Vec<&'a str>>,
+    paths: &HashMap<&'a str, Junction<'a>>,
     edge: &'a Edge,
     todo: &mut Vec<&'a str>,
     seen: &mut HashSet<&'a str>,
 ) -> bool {
-    if !paths.contains_key(edge.target.as_str()) {
+    if !paths.get(edge.source.as_str()).is_some_and(|n| n.incoming)
+        || !paths
+            .get(edge.target.as_str())
+            .is_some_and(|n| !n.outgoing.is_empty())
+    {
         return false;
     }
     todo.clear();
     seen.clear();
     todo.push(&edge.target);
     while let Some(next) = todo.pop() {
+        #[cfg(test)]
+        VISITS.with(|count| count.set(count.get() + 1));
         if next == edge.source {
             return true;
         }
         if seen.insert(next) {
-            if let Some(children) = paths.get(next) {
-                todo.extend(children.iter().copied());
+            if let Some(node) = paths.get(next) {
+                todo.extend(node.outgoing.iter().copied());
             }
         }
     }
@@ -148,18 +165,30 @@ fn build(w: &World, previous: Option<&Graph>) -> Graph {
             Some((new, rev, wire, edge))
         })
         .collect::<Vec<_>>();
+    // A subset of the last accepted graph is acyclic, even after removals.
+    if edges.iter().all(|e| !e.0) {
+        return edges
+            .into_iter()
+            .map(|(_, _, wire, edge)| (wire, edge))
+            .collect();
+    }
     // Keep connected paths first, including after unrelated writes to a Wire.
     // For an initial graph, process received wires deterministically and
     // then local edits oldest first. Only reject the edge closing each cycle.
     edges.sort_unstable_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
-    let mut paths = HashMap::<&str, Vec<&str>>::new();
+    let mut paths = HashMap::<&str, Junction>::new();
     let mut todo = Vec::new();
     let mut seen = HashSet::new();
     let mut accepted = Vec::with_capacity(edges.len());
-    for (_, _, _, edge) in &edges {
-        let valid = !closes_cycle(&paths, edge, &mut todo, &mut seen);
+    for (new, _, _, edge) in &edges {
+        let valid = !new || !closes_cycle(&paths, edge, &mut todo, &mut seen);
         if valid {
-            paths.entry(&edge.source).or_default().push(&edge.target);
+            paths
+                .entry(&edge.source)
+                .or_default()
+                .outgoing
+                .push(&edge.target);
+            paths.entry(&edge.target).or_default().incoming = true;
         }
         accepted.push(valid);
     }

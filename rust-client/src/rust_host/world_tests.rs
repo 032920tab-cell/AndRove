@@ -194,6 +194,42 @@ fn audio_wire_validation_cycle_recovery_and_endpoint_lifetime() -> mlua::Result<
 }
 
 #[test]
+fn audio_reverse_chain_only_walks_paths_for_a_possible_cycle() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    let visits = || super::audio_wiring::VISITS.with(std::cell::Cell::take);
+    visits();
+    lua.load(r#"
+        effects, wires = {}, {}
+        for i = 1, 256 do effects[i] = Instance.new("AudioFader") end
+        for i = 255, 1, -1 do
+            local wire = Instance.new("Wire")
+            wire.SourceInstance = effects[i]
+            wire.TargetInstance = effects[i + 1]
+            wires[i] = wire
+        end
+        for i = 1, 255 do assert(wires[i].Connected) end
+    "#).exec()?;
+    assert_eq!(visits(), 0, "new sources have no incoming path");
+    lua.load(r#"
+        loop = Instance.new("Wire")
+        loop.SourceInstance = effects[256]
+        loop.TargetInstance = effects[1]
+        assert(not loop.Connected and wires[128].Connected)
+    "#).exec()?;
+    assert_eq!(visits(), 256, "only the new edge needs a search");
+    lua.load(r#"
+        wires[128]:Destroy()
+        assert(loop.Connected and not wires[128].Connected)
+        wires[1].Name = "unrelated"
+        assert(loop.Connected)
+    "#).exec()?;
+    assert_eq!(visits(), 128, "the old cycle is broken halfway through");
+    Ok(())
+}
+
+#[test]
 fn audio_wiring_events_keep_the_previous_pin_and_peer_on_disconnect() -> mlua::Result<()> {
     use std::time::{Duration, Instant};
     let lua = Lua::new();
