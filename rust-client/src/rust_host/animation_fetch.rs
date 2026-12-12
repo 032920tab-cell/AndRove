@@ -62,7 +62,7 @@ fn getter(lua: &Lua, ctx: &WorldRef, id: &str, class: &str) -> mlua::Result<Opti
         if state.borrow().pending.len() >= MAX_PENDING {
             return Err(err("too many pending animation results"));
         }
-        {
+        let requested = {
             let mut store = ensure_store(lua);
             if sequence_only && store.local_graphs.contains_key(&reference) {
                 return Err(err("Expected a keyframe sequence, got an animation graph"));
@@ -70,7 +70,10 @@ fn getter(lua: &Lua, ctx: &WorldRef, id: &str, class: &str) -> mlua::Result<Opti
             if let Some(failure) = store.animation_errors.get(&reference) {
                 return Err(err(failure));
             }
-            request_animation(&mut store, &ctx, &reference)?;
+            request_animation(&mut store, &ctx, &reference)
+        };
+        if requested {
+            content_status::publish(lua, &ctx, &reference, content_status::Status::Loading)?;
         }
         let thread = lua.current_thread();
         scheduler::park(lua, &thread)?;

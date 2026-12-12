@@ -5745,15 +5745,6 @@ fn misc_service(lua: &Lua, ctx: &WorldRef, id: &str, method: &str, args: MultiVa
             crate::asset_crypto::unregister_asset(asset_id_arg(&values, 0)?)
         }
         ("ContentProvider", "SetBaseUrl") => {}
-        ("ContentProvider", "GetAssetFetchStatus") => {
-            // 0 = not fetched, 1 = decrypted successfully, 2 = failed.
-            let status = match asset_id_arg(&values, 0) {
-                Ok(id) if crate::asset_crypto::failures().iter().any(|(f, _)| *f == id) => 2,
-                Ok(_) => 1,
-                Err(_) => 0,
-            };
-            out.push_back(Value::Integer(status));
-        }
         _ => return Err(expected(&class, method)),
     }
     Ok(out)
@@ -5811,7 +5802,6 @@ misc_wrapper!(content_preload, "Preload");
 misc_wrapper!(content_preload_async, "PreloadAsync");
 misc_wrapper!(content_failed, "GetFailedRequests");
 misc_wrapper!(content_failed_detailed, "GetDetailedFailedRequests");
-misc_wrapper!(content_status, "GetAssetFetchStatus");
 misc_wrapper!(content_register_default, "RegisterDefaultEncryptionKey");
 misc_wrapper!(content_register_session_asset, "RegisterSessionEncryptedAsset");
 misc_wrapper!(content_register_asset, "RegisterEncryptedAsset");
@@ -9731,7 +9721,8 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         ("PreloadAsync", content_preload_async),
         ("GetFailedRequests", content_failed),
         ("GetDetailedFailedRequests", content_failed_detailed),
-        ("GetAssetFetchStatus", content_status),
+        ("GetAssetFetchStatus", super::playback::content_status::query),
+        ("GetAssetFetchStatusChangedSignal", super::playback::content_status::changed),
         ("RegisterDefaultEncryptionKey", content_register_default),
         ("RegisterSessionEncryptedAsset", content_register_session_asset),
         ("RegisterEncryptedAsset", content_register_asset),

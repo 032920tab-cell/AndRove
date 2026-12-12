@@ -33,6 +33,8 @@ mod animation_clip;
 mod animation_poses;
 #[path = "animation_registration.rs"]
 mod animation_registration;
+#[path = "content_status.rs"]
+pub(super) mod content_status;
 #[path = "animation_parameters.rs"]
 mod animation_parameters;
 #[path = "animation_fetch.rs"]
@@ -1108,6 +1110,7 @@ struct SoundState {
     id: String,
     asset: String,
     attempted: bool,
+    decode_failed: bool,
     position: f64,
     requested_position: f64,
     duration: Option<f64>,
@@ -1261,6 +1264,7 @@ fn sound_state(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<usize> {
         id: id.into(),
         asset,
         attempted: false,
+        decode_failed: false,
         position,
         requested_position: position,
         duration,
@@ -1676,6 +1680,7 @@ fn sound_load(lua: &Lua, ctx: &WorldRef, id: &str, index: usize) -> mlua::Result
                 id: id.into(),
                 asset: uri.clone(),
                 attempted: false,
+                decode_failed: false,
                 position: 0.,
                 requested_position: 0.,
                 duration: None,
@@ -1706,7 +1711,11 @@ fn sound_load(lua: &Lua, ctx: &WorldRef, id: &str, index: usize) -> mlua::Result
     let Some(pending) = queue_audio_decode(bytes) else {
         return Ok(false);
     };
+    let previous = content_status::get(lua, ctx, &uri);
     ensure_store(lua).sounds[index].pending = Some(pending);
+    if matches!(previous, content_status::Status::None | content_status::Status::Failure) {
+        content_status::publish(lua, ctx, &uri, content_status::Status::Loading)?;
+    }
     Ok(false)
 }
 fn sound_play(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
@@ -1983,6 +1992,9 @@ fn sound_setter(
                         s.duration = None;
                         s.loaded = false;
                         s.attempted = false;
+                        s.decode_failed = false;
+                        s.pending = None;
+                        s.pending_action = None;
                         s.playing = false;
                     }
                     _ => {}
@@ -2018,6 +2030,7 @@ fn sound_setter(
                 s.loaded = false;
                 s.asset = new.clone();
                 s.attempted = false;
+                s.decode_failed = false;
                 s.playing = false;
                 s.loops = 0;
                 s.pending = None;
@@ -2702,18 +2715,18 @@ impl UserData for TrackHandle {
         });
     }
 }
-fn request_animation(store: &mut Store, ctx: &WorldRef, reference: &str) -> mlua::Result<()> {
-    if store.animation_requested.contains(reference) { return Ok(()); }
+fn request_animation(store: &mut Store, ctx: &WorldRef, reference: &str) -> bool {
+    if store.animation_requested.contains(reference) { return false; }
     // Roblox has no cap on animations loading at once (Brookhaven preloads
     // hundreds): the bounds here only protect memory, and a request that does
     // not fit is left for a later call rather than failing the script.
-    if store.animation_requested.len() >= 4096 { return Ok(()); }
+    if store.animation_requested.len() >= 4096 { return false; }
     if ctx.borrow().effects.get("animation_requests").and_then(Json::as_array).map_or(0, Vec::len) >= 1024 {
-        return Ok(());
+        return false;
     }
     store.animation_requested.insert(reference.to_owned());
     world::emit(ctx, "animation_requests", json!({"reference":reference}));
-    Ok(())
+    true
 }
 
 fn animation_content_reference(ctx: &WorldRef, animation: &str) -> mlua::Result<String> {
@@ -2790,9 +2803,7 @@ fn animator_load(
     }
     let clip = store.animation_clips.get(&reference).cloned();
     let graph = store.local_graphs.get(&reference).cloned();
-    if !reference.is_empty() {
-        request_animation(&mut store, ctx, &reference)?;
-    }
+    let requested = !reference.is_empty() && request_animation(&mut store, ctx, &reference);
     // A counter, not the live count: ids must stay unique after pruning,
     // since a track's signals are keyed by its id.
     static NEXT_TRACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -2844,6 +2855,9 @@ fn animator_load(
     }));
     store.tracks.push(state.clone());
     drop(store);
+    if requested {
+        content_status::publish(lua, ctx, &reference, content_status::Status::Loading)?;
+    }
     Ok(MultiValue::from_vec(vec![Value::UserData(track_userdata(lua, &state)?)]))
 }
 fn animator_for(lua: &Lua, ctx: &WorldRef, id: &str, create: bool) -> mlua::Result<String> {
@@ -3128,12 +3142,9 @@ fn complete_animation_entries(lua: &Lua, entries: &[Json], loaded: bool) -> mlua
             ));
         }
     }
-    let ctx = lua.app_data_ref::<Store>().and_then(|store| {
-        store
-            .tracks
-            .first()
-            .map(|track| track.borrow().world.clone())
-    });
+    let ctx = lua.app_data_ref::<std::rc::Weak<RefCell<world::World>>>()
+        .and_then(|world| world.upgrade())
+        .or_else(|| lua.app_data_ref::<Store>()?.tracks.first().map(|t| t.borrow().world.clone()));
     let mut store = ensure_store(lua);
     for (reference, clip, failure) in validated {
         if let Some(clip) = clip {
@@ -3173,6 +3184,16 @@ fn complete_animation_entries(lua: &Lua, entries: &[Json], loaded: bool) -> mlua
     }
     // Charge the original bytes, including poses now stored as compact channels.
     store.animation_clip_bytes += total;
+    drop(store);
+    if let Some(ctx) = ctx.filter(|ctx| ctx.borrow().services.contains_key("ContentProvider")) {
+        // Preserve batch order and deliver only after every response has been validated.
+        for entry in entries {
+            if let Some(reference) = entry.get("reference").and_then(Json::as_str) {
+                let state = content_status::get(lua, &ctx, reference);
+                content_status::publish(lua, &ctx, reference, state)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -3383,6 +3404,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
     let wk = world_key(ctx);
     let mut sound_events: Vec<(String, &'static str, Vec<Value>, Option<bool>, Option<f64>, Option<f64>)> =
         Vec::new();
+    let mut decoded_assets = Vec::new();
     for sound in &mut store.sounds {
         if sound.world_key != wk {
             continue;
@@ -3401,6 +3423,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
                 sound.pending = None;
                 sound.loaded = true;
                 sound.duration = Some(duration);
+                decoded_assets.push((sound.asset.clone(), true));
                 sound_events.push((
                     sound.id.clone(),
                     "Loaded",
@@ -3424,6 +3447,8 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
             Some(Ok(None)) | Some(Err(mpsc::TryRecvError::Disconnected)) => {
                 sound.pending = None;
                 sound.loaded = false;
+                sound.decode_failed = true;
+                decoded_assets.push((sound.asset.clone(), false));
                 sound.pending_action = None;
                 if sound.playing {
                     sound.playing = false;
@@ -3621,6 +3646,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
     sweep_clips(&mut store);
     drop(store);
     drain_retired_signals(lua);
+    content_status::decoded(lua, ctx, decoded_assets)?;
     for (sound_id, event_name, args, playing_update, pos_update, loaded_duration) in sound_events {
         if let Some(duration) = loaded_duration {
             let _ = world::set_engine_property(ctx, &sound_id, "IsLoaded", json!(true), None);

@@ -274,6 +274,94 @@ fn animation_content_test_world(animation_id: &str, animation_content: &str) -> 
 }
 
 #[test]
+fn content_status_observes_real_transitions_without_requesting_assets() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("rbxassetid://12345", "");
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler)?;
+    lua.load(r#"
+        provider = game:GetService("ContentProvider")
+        states = Enum.AssetFetchStatus
+        ref = "rbxassetid://12345"
+        failed = {}
+        received = {}
+        assert(provider:GetAssetFetchStatus(ref) == states.None)
+        assert(provider:GetAssetFetchStatus("") == states.None)
+        local signal = provider:GetAssetFetchStatusChangedSignal(ref)
+        assert(typeof(signal) == "RBXScriptSignal")
+        signal:Connect(function(status) table.insert(received, status) end)
+        provider.AssetFetchFailed:Connect(function(asset) table.insert(failed, asset) end)
+    "#).exec()?;
+    assert!(ctx.borrow().effects.get("animation_requests").is_none());
+    lua.load(r#"
+        animator:LoadAnimation(workspace.IncomingAnimation)
+        animator:LoadAnimation(workspace.IncomingAnimation)
+        assert(provider:GetAssetFetchStatus(ref) == states.Loading)
+        for _, id in {"rbxassetid://98", "rbxassetid://99"} do
+            local a = Instance.new("Animation")
+            a.AnimationId = id
+            animator:LoadAnimation(a)
+            assert(provider:GetAssetFetchStatus(id) == states.Loading)
+        end
+    "#).exec()?;
+    assert_eq!(ctx.borrow().effects["animation_requests"].as_array().unwrap().len(), 3);
+    let clip = json!({"version":1, "kind":"KeyframeSequence", "length":1.0,
+        "looped":false, "priority":null, "keyframes":[{"time":0.0,"name":"Keyframe","markers":[]}]});
+    complete_animation_requests(&lua, &json!([
+        {"reference":"rbxassetid://12345","clip":clip},
+        {"reference":"rbxassetid://98","error":"unavailable"},
+        {"reference":"rbxassetid://99","error":"timeout"}
+    ]))?;
+    super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+    lua.load(r#"
+        assert(provider:GetAssetFetchStatus(ref) == states.Success)
+        assert(provider:GetAssetFetchStatus("rbxassetid://98") == states.Failure)
+        assert(provider:GetAssetFetchStatus("rbxassetid://99") == states.TimedOut)
+        assert(#received == 2 and received[1] == states.Loading and received[2] == states.Success)
+        assert(#failed == 2 and failed[1] == "rbxassetid://98" and failed[2] == "rbxassetid://99")
+    "#).exec()
+}
+
+#[test]
+fn content_status_shares_audio_result_across_sounds() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler)?;
+    lua.load(r#"
+        provider = game:GetService("ContentProvider")
+        states = Enum.AssetFetchStatus
+        ref = "rbxasset://workspace/test-tone.mp3"
+        received = {}
+        provider:GetAssetFetchStatusChangedSignal(ref):Connect(function(state)
+            table.insert(received, state)
+        end)
+        for _, name in {"first", "second"} do
+            local sound = Instance.new("Sound", workspace)
+            sound.Name = name
+            sound.SoundId = ref
+        end
+    "#).exec()?;
+    // Feed the two decoder channels in different frames, without file IO.
+    let mut senders = Vec::new();
+    for name in ["first", "second"] {
+        let value: Value = lua.load(format!("return workspace.{name}")).eval()?;
+        let index = sound_state(&lua, &ctx, &world::instance_id(&value).unwrap())?;
+        let (tx, rx) = mpsc::channel();
+        ensure_store(&lua).sounds[index].pending = Some(rx);
+        senders.push(tx);
+    }
+    senders[0].send(None).unwrap();
+    step(&lua, &ctx, 0.01)?;
+    lua.load("assert(provider:GetAssetFetchStatus(ref) == states.Loading)").exec()?;
+    senders[1].send(Some(0.5)).unwrap();
+    step(&lua, &ctx, 0.01)?;
+    super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+    lua.load(r#"
+        assert(provider:GetAssetFetchStatus(ref) == states.Success)
+        assert(#received == 1 and received[1] == states.Success)
+    "#).exec()
+}
+
+#[test]
 fn animation_load_uses_received_content_when_legacy_id_is_empty() {
     let (lua, ctx) = animation_content_test_world("", "rbxassetid://12345");
     lua.load("track=animator:LoadAnimation(workspace.IncomingAnimation)")
@@ -379,6 +467,7 @@ fn local_graph_registration_snapshots_typed_parameter_defaults() -> mlua::Result
         local provider = game:GetService("AnimationClipProvider")
         local a = Instance.new("Animation")
         a.AnimationId = provider:RegisterAnimationClip(graph)
+        assert(game:GetService("ContentProvider"):GetAssetFetchStatus(a.AnimationId) == Enum.AssetFetchStatus.Success)
         graph.Loop = false
         graph.Priority = Enum.AnimationPriority.Idle
         graph:SetAttribute("Speed", 16)

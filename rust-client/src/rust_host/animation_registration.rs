@@ -202,7 +202,8 @@ fn register_graph(lua: &Lua, ctx: &WorldRef, id: &str, active: bool) -> mlua::Re
         Sha256::digest(&bytes)
     );
     let mut store = ensure_store(lua);
-    if !store.local_graphs.contains_key(&reference) {
+    let inserted = !store.local_graphs.contains_key(&reference);
+    if inserted {
         if store.animation_requested.len() >= 4096
             || bytes.len() > ANIMATION_CLIP_BUDGET.saturating_sub(store.animation_clip_bytes)
         {
@@ -213,6 +214,9 @@ fn register_graph(lua: &Lua, ctx: &WorldRef, id: &str, active: bool) -> mlua::Re
         store.local_graphs.insert(reference.clone(), Rc::new(graph));
     }
     drop(store);
+    if inserted {
+        content_status::publish(lua, ctx, &reference, content_status::Status::Success)?;
+    }
     Ok(MultiValue::from_vec(vec![Value::String(lua.create_string(reference)?)]))
 }
 
