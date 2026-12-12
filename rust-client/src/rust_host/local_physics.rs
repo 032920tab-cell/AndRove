@@ -93,10 +93,17 @@ struct LocalPhysicsState {
     idle_sequence: u64,
     idle_topology_revision: u64,
     idle_header_epoch: u64,
+    idle_record_epoch: u64,
     idle_node_count: usize,
     last_mutations_stamp: (usize, usize),
     last_intent_sequence: u64,
     active_roots: HashSet<String>,
+    // The last static support of a sleeping body. CanTouch is independent of
+    // collision, so this cannot be inferred from active_touches.
+    sleeping: HashMap<String, SleepingBody>,
+    sleep_cursor: Option<(u64, u64)>,
+    #[cfg(test)]
+    runs: u64,
     active_humanoids: HashMap<String, HumanoidController>,
     local_owned_humanoids: HashSet<String>,
     // A preview WorldModel has its own simulation clock. Stepping it cannot
@@ -111,6 +118,11 @@ struct LocalPhysicsState {
     /// one per material and custom setting), so each read holds an index
     /// instead of a copy (a read was 104 bytes; tens of thousands of parts).
     surfaces: SurfaceTable,
+}
+
+struct SleepingBody {
+    support: Box<str>,
+    humanoid: Option<String>,
 }
 
 /// Interned `SurfaceProps`, exact (compared bit for bit).
@@ -338,10 +350,13 @@ impl LocalPhysicsState {
         self.idle_sequence = u64::MAX;
         self.idle_topology_revision = u64::MAX;
         self.idle_header_epoch = u64::MAX;
+        self.idle_record_epoch = u64::MAX;
         self.idle_node_count = usize::MAX;
         self.last_mutations_stamp = (0, 0);
         self.last_intent_sequence = 0;
         self.active_roots.clear();
+        self.sleeping.clear();
+        self.sleep_cursor = None;
         self.active_humanoids.clear();
         self.local_owned_humanoids.clear();
         self.active_touches.clear();
@@ -491,6 +506,11 @@ fn step_physics_method(
     {
         let mut st = state_ref.borrow_mut();
         prepare_commands(ctx, &mut st);
+        if ctx.borrow().nodes.class_name(root_id) == Some("Workspace") {
+            // A filtered manual step must not acknowledge a support change
+            // for a sleeping assembly that it is not going to integrate.
+            wake_unsupported(ctx, &mut st, root_id);
+        }
     }
     run_simulation(
         lua,
@@ -514,6 +534,52 @@ fn ensure_state(lua: &Lua) -> Rc<RefCell<LocalPhysicsState>> {
     created
 }
 
+/// Sleeping bodies don't run the solver just to discover that their floor
+/// hasn't changed. The node journal also covers engine writes and removals,
+/// which aren't necessarily in the script mutation queue.
+fn wake_unsupported(ctx: &world::WorldRef, state: &mut LocalPhysicsState, workspace: &str) {
+    if state.sleeping.is_empty() {
+        return;
+    }
+    let w = ctx.borrow();
+    let mut changed: HashSet<Box<str>, foldhash::fast::RandomState> = HashSet::default();
+    let same_hierarchy = state.idle_header_epoch == w.nodes.header_epoch();
+    let known = state.sleep_cursor.is_some_and(|cursor| {
+        w.nodes.changes_since(cursor, |id| {
+            // Ignore GUI, value and other unrelated writes without copying
+            // their ids. An unavailable header might mean a removed floor.
+            if !changed.contains(id)
+                && w.nodes.class_name(id).is_none_or(|class| world::class_is_a_pub(class, "BasePart"))
+            {
+                changed.insert(id.into());
+            }
+        })
+    });
+    state.sleep_cursor = Some(w.nodes.sync_cursor());
+    if known && same_hierarchy && changed.is_empty() {
+        return;
+    }
+    state.sleeping.retain(|root, body| {
+        if known && !changed.contains(root.as_str()) && !changed.contains(&body.support)
+            && (same_hierarchy || (joint_graph::world_root(ctx, root).as_deref() == Some(workspace)
+                && joint_graph::world_root(ctx, &body.support).as_deref() == Some(workspace)))
+        {
+            return true;
+        }
+        if w.nodes.is_live(root)
+            && joint_graph::world_root(ctx, root).as_deref() == Some(workspace)
+            && read_bool(ctx, root, "Anchored") == Some(false)
+        {
+            if let Some(hid) = body.humanoid.as_ref().filter(|id| w.nodes.is_live(id)) {
+                state.active_humanoids.entry(hid.clone()).or_default();
+            } else {
+                state.active_roots.insert(root.clone());
+            }
+        }
+        false
+    });
+}
+
 /// Automatic per-frame simulation hook called by `frame_phases::step`.
 /// Executes in `O(1)` (`0` heap allocations) when no local physics activity exists.
 pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua::Result<()> {
@@ -528,7 +594,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
     drop(state_app);
 
     let world_ptr = Rc::as_ptr(ctx) as usize;
-    let (sequence, topology_rev, node_count, mutations_stamp, intents_max_seq, header_epoch) = {
+    let (sequence, topology_rev, node_count, mutations_stamp, intents_max_seq, header_epoch, record_epoch) = {
         let w = ctx.borrow();
         let mut_stamp = w
             .effects
@@ -550,6 +616,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
             mut_stamp,
             max_intent,
             w.nodes.header_epoch(),
+            w.nodes.epoch(),
         )
     };
 
@@ -563,8 +630,8 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
             && st.initial_scan_done
             && st.active_roots.is_empty()
             && st.active_humanoids.is_empty()
-            && (st.active_touches.is_empty()
-                || ctx.borrow().services.get("Workspace").is_some_and(|id| !st.active_touches.contains_key(id)))
+            && ((st.active_touches.is_empty() && st.sleeping.is_empty())
+                || st.idle_record_epoch == record_epoch)
             && st.idle_sequence == sequence
             && st.idle_topology_revision == topology_rev
             && st.idle_header_epoch == header_epoch
@@ -589,6 +656,8 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         st.initial_scan_done = true;
         st.idle_sequence = sequence;
         st.idle_topology_revision = topology_rev;
+        st.idle_header_epoch = header_epoch;
+        st.idle_record_epoch = record_epoch;
         st.idle_node_count = node_count;
         st.last_mutations_stamp = mutations_stamp;
         st.last_intent_sequence = intents_max_seq;
@@ -613,6 +682,8 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         // destroyed earlier this frame. Prune after harvesting, before deciding
         // whether those ids warrant a full sweep of the map.
         let w = ctx.borrow();
+        st.idle_record_epoch = record_epoch;
+        wake_unsupported(ctx, &mut st, &workspace_id);
         st.active_roots.retain(|id| w.nodes.is_live(id));
         st.active_humanoids.retain(|id, _| w.nodes.is_live(id));
         if st.idle_header_epoch != header_epoch {
@@ -1570,6 +1641,7 @@ struct SimulatedAssembly {
     can_collide: bool,
     can_touch: bool,
     grounded: bool,
+    floor_index: Option<usize>,
     was_grounded: bool,
     humanoid_flying: bool,
     humanoid_physics_state: bool,
@@ -1606,6 +1678,8 @@ fn run_simulation(
     let scan = workspace_scan(ctx, state_rc, world_root_id);
     refresh_part_reads(ctx, &mut state_rc.borrow_mut());
     LOCAL_SIMULATION_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    { state_rc.borrow_mut().runs += 1; }
     let root_set = &scan.set;
 
     // Map Humanoids under `world_root_id` by their resolved character root part.
@@ -2057,6 +2131,7 @@ fn run_simulation(
             can_collide: any_can_collide,
             can_touch: root_can_touch,
             grounded: was_grounded,
+            floor_index: None,
             was_grounded,
             humanoid_flying,
             humanoid_physics_state,
@@ -2235,6 +2310,7 @@ fn run_simulation(
     }
 
     // Update Humanoid states, MoveTo arrival post-step, Running speed, and active sleep sets.
+    let workspace_step = ctx.borrow().nodes.class_name(world_root_id) == Some("Workspace");
     for (asm_idx, asm) in assemblies.iter().enumerate() {
         if !ctx.borrow().nodes.is_live(&asm.root_id) {
             let mut st = state_rc.borrow_mut();
@@ -2268,6 +2344,34 @@ fn run_simulation(
             if awake {
                 st.active_roots.insert(asm.root_id.clone());
             }
+        }
+        if workspace_step {
+            let mut st = state_rc.borrow_mut();
+            let sleeping = asm.grounded && !st.active_roots.contains(&asm.root_id)
+                && asm.humanoid_id.as_ref().is_none_or(|id| !st.active_humanoids.contains_key(id));
+            let floor_id = asm.floor_index.and_then(|index| colliders[index].id);
+            if let Some(support) = floor_id.filter(|_| sleeping) {
+                if !st.sleeping.get(&asm.root_id).is_some_and(|old| {
+                    old.support.as_ref() == support && old.humanoid == asm.humanoid_id
+                }) {
+                    st.sleeping.insert(asm.root_id.clone(), SleepingBody {
+                        support: support.into(),
+                        humanoid: asm.humanoid_id.clone(),
+                    });
+                }
+            } else {
+                st.sleeping.remove(&asm.root_id);
+            }
+        }
+    }
+    if workspace_step {
+        let mut st = state_rc.borrow_mut();
+        let w = ctx.borrow();
+        st.sleep_cursor = (!st.sleeping.is_empty()).then(|| w.nodes.sync_cursor());
+        if !explicit_call {
+            // The solver's own writeback is already reflected in the contacts.
+            // Record this before dispatch so callback edits still wake it.
+            st.idle_record_epoch = w.nodes.epoch();
         }
     }
 
@@ -2657,6 +2761,7 @@ fn step_assembly_substep(
     let down_ext = ext[1] + asm.foot_clearance;
     let up_ext = ext[1];
 
+    asm.floor_index = None;
     if !asm.can_collide || colliders.is_empty() {
         asm.pos[0] += asm.lin_vel[0] * h;
         asm.pos[1] += asm.lin_vel[1] * h;
@@ -2676,7 +2781,7 @@ fn step_assembly_substep(
     let mut hit_ceil_surface: Option<SurfaceProps> = None;
     let xz_inset = 1.0e-4;
 
-    for col in colliders {
+    for (index, col) in colliders.iter().enumerate() {
         if exclude_char.is_some() && col.character_ancestor == exclude_char {
             continue;
         }
@@ -2700,6 +2805,7 @@ fn step_assembly_substep(
             if candidate_y >= next_y - 1.0e-6 {
                 next_y = next_y.max(candidate_y);
                 hit_floor_surface = Some(col.surface(surface_rows));
+                asm.floor_index = Some(index);
                 if asm.can_touch && col.can_touch {
                     if let Some(cid) = col.id {
                         insert_ordered_pair(substep_contacts, &asm.root_id, cid);
@@ -5929,6 +6035,56 @@ mod tests {
             a:Destroy()
             assert(#floor:GetTouchingParts() == 0 and #a:GetTouchingParts() == 0)
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn sleeping_body_wakes_when_its_support_changes_even_without_touch_events() {
+        for can_touch in [true, false] {
+            let (lua, ctx, sched) = setup_world(Vec::new());
+            lua.globals().set("touch", can_touch).unwrap();
+            lua.load(r#"
+                shelf = Instance.new("Part", workspace)
+                shelf.Anchored = true
+                shelf.CanTouch = touch
+                shelf.Size = Vector3.new(12,2,12)
+                shelf.CFrame = CFrame.new(0,8,0)
+                box = Instance.new("Part", workspace)
+                box.Size = Vector3.new(2,2,2)
+                box.CFrame = CFrame.new(0,14,0)
+                box.AssemblyLinearVelocity = Vector3.new(0,-1,0)
+            "#).exec().unwrap();
+            pump_frames(&lua, &ctx, &sched, 35, 1./60.);
+            lua.load("assert(math.abs(box.Position.Y-10)<0.01)").exec().unwrap();
+            assert!(ensure_state(&lua).borrow().active_roots.is_empty());
+            lua.load("shelf.CanCollide=false; workspace:StepPhysics(0.01,{})").exec().unwrap();
+            pump_frames(&lua, &ctx, &sched, 35, 1./60.);
+            lua.load("assert(math.abs(box.Position.Y-1)<0.01, 'hovered at '..box.Position.Y)").exec().unwrap();
+            lua.load("workspace.Baseplate:Destroy()").exec().unwrap();
+            pump_frames(&lua, &ctx, &sched, 8, 1./60.);
+            lua.load("assert(box.Position.Y<0)").exec().unwrap();
+        }
+    }
+
+    #[test]
+    fn stationary_contacts_do_not_rescan_the_map_until_something_changes() {
+        let (lua, ctx, _) = setup_world(Vec::new());
+        lua.load(r#"
+            box = Instance.new("Part", workspace)
+            box.Size = Vector3.new(2,2,2)
+            box.CFrame = CFrame.new(0,4,0)
+            workspace:StepPhysics(0.5)
+            assert(box:GetTouchingParts()[1] == workspace.Baseplate)
+        "#).exec().unwrap();
+        step_auto(&lua, &ctx, 1./60.).unwrap();
+        let state = ensure_state(&lua);
+        let before = state.borrow().runs;
+        for _ in 0..24 {
+            step_auto(&lua, &ctx, 1./60.).unwrap();
+        }
+        assert_eq!(state.borrow().runs, before, "idle contacts repeatedly stepped");
+        lua.load("box.CanTouch=false").exec().unwrap();
+        step_auto(&lua, &ctx, 1./60.).unwrap();
+        lua.load("assert(#box:GetTouchingParts()==0)").exec().unwrap();
     }
 
     #[test]
