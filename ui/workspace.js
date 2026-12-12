@@ -65,8 +65,9 @@ window.addEventListener("rove:workspace", () => {
         if(event.code==='Space'&&!event.repeat)void post('/api/runtime/jump',{action:'jump'}).catch(error=>{$('action-state').textContent=error.message;});
     });
     document.addEventListener('keyup',event=>{if(held.delete(event.code))void sendMovement();});
-    $('surface').addEventListener('blur',resetMovement);window.addEventListener('blur',resetMovement);
-    document.addEventListener('visibilitychange',()=>{if(document.hidden){resetMovement();scrolling.reset();}});
+    $('surface').addEventListener('blur',resetMovement);
+    window.addEventListener('blur',()=>{resetMovement();finishPress(false);});
+    document.addEventListener('visibilitychange',()=>{if(document.hidden){resetMovement();scrolling.reset();finishPress(false);}});
     setInterval(()=>{if(!moveBusy)void sendMovement();},200);
     function requestMessage(error) {
         return ['TimeoutError','AbortError'].includes(error?.name)?'The client is busy. Waiting for the next game frame…':error.message;
@@ -81,7 +82,47 @@ window.addEventListener("rove:workspace", () => {
     }
     const rgb=(value,alpha=1)=>{const c=value?.$color3;return Array.isArray(c)&&c.length===3?'rgba('+c.map(x=>Math.round(Math.max(0,Math.min(1,Number(x)||0))*255)).join(',')+','+alpha+')':'transparent';};
     const finite=(x,fallback=0)=>typeof x==='number'&&Number.isFinite(x)?x:fallback;
-    async function guiAction(data){try{await post('/api/runtime/gui',data);return true;}catch(error){$('action-state').textContent=error.message;return false;}}
+    async function guiAction(data){try{await post('/api/runtime/gui',data,data.kind==='pointer_cancel');return true;}catch(error){$('action-state').textContent=error.message;return false;}}
+    // Input is ordered, including a release that arrives before the down
+    // request finishes. Never send a queued action to a replacement session.
+    let press=null,buttonQueue=Promise.resolve(),buttonEpoch=0;
+    function queueButton(id,kind,started){
+        const epoch=buttonEpoch;
+        buttonQueue=buttonQueue.then(async()=>{
+            if(started&&!(await started))return false;
+            if(epoch!==buttonEpoch||!connected)return false;
+            return guiAction({id,kind});
+        });
+        return buttonQueue;
+    }
+    function finishPress(inside){
+        if(!press)return;
+        const {id,started}=press;
+        press=null;
+        queueButton(id,inside?'pointer_up':'pointer_cancel',started);
+    }
+    function releasePress(event){
+        if(!event.isTrusted||!press||press.pointerId!==event.pointerId)return;
+        const e=press.element;
+        finishPress(event.type==='pointerup'&&!e.disabled&&!e.inert&&e.dataset.pointerTarget===press.id&&
+            e.contains(document.elementFromPoint(event.clientX,event.clientY)));
+    }
+    window.addEventListener('pointerup',releasePress);
+    window.addEventListener('pointercancel',releasePress);
+    function bindButton(element){
+        element.addEventListener('pointerdown',event=>{
+            const id=element.dataset.pointerTarget;
+            if(!event.isTrusted||!connected||!id||press||event.button!==0||element.disabled||element.inert)return;
+            press={id,element,pointerId:event.pointerId,started:queueButton(id,'pointer_down')};
+            try{element.setPointerCapture?.(event.pointerId);}catch{/* already detached */}
+        });
+        element.addEventListener('lostpointercapture',releasePress);
+        element.addEventListener('click',event=>{
+            const id=element.dataset.pointerTarget;
+            // Enter/Space and accessibility activation have no pointer pair.
+            if(event.isTrusted&&event.detail===0&&id&&!element.disabled&&!element.inert)queueButton(id,'click');
+        });
+    }
     const reportImageLoaded=action=>post('/api/runtime/gui',action).then(()=>true,()=>false);
     const freshTextFocus=()=>({revision:-1,pending:0,tail:Promise.resolve(),mirroring:false});
     let textFocus=freshTextFocus();
@@ -415,10 +456,7 @@ window.addEventListener("rove:workspace", () => {
             seen.add(g.id);let entry=nodes.get(g.id);
             if(!entry) {
                 const element=document.createElement(g.class==='TextBox'?'textarea':g.interactive?'button':'div');element.className='game-node'+(g.interactive?' interactive':'');element.dataset.instance=g.id;element.setAttribute('aria-label',String(g.name));
-                element.addEventListener('click',async()=>{
-                    const id=element.dataset.pointerTarget;
-                    if(id&&await guiAction({id,kind:'pointer_down'}))await guiAction({id,kind:'pointer_up'});
-                });
+                if(g.class==='TextButton'||g.class==='ImageButton')bindButton(element);
                 // GUI controls own their input; world movement never steals focus.
                 for(const event of ['pointerdown','keydown','keyup'])element.addEventListener(event,e=>{if(g.interactive)e.stopPropagation();});
                 $('game-gui').append(element);entry={element,image:null};nodes.set(g.id,entry);
@@ -431,6 +469,7 @@ window.addEventListener("rove:workspace", () => {
             e.setAttribute('aria-label',String(g.contentText||g.text||g.name));
             e.style.left=x+'px';e.style.top=y+'px';e.style.width=w+'px';e.style.height=h+'px';e.style.transform='rotate('+angle+'deg)';
             RoveGuiClip.apply(e,g);
+            if(press?.element===e&&(e.inert||e.disabled||e.dataset.pointerTarget!==press.id))finishPress(false);
             scrolling.update(e,g);
             // Background alpha must not fade text or children.
             e.style.borderRadius=Math.max(0,Math.min(w/2,h/2,finite(g.cornerRadius)))+'px';
@@ -453,7 +492,10 @@ window.addEventListener("rove:workspace", () => {
             else if(g.image||g.imageHover||g.imagePressed||entry.image)RoveImage.apply(entry,g,gradientFilter,reportImageLoaded);
             else if(e.textContent!==String(g.text||''))e.textContent=String(g.text||'');
         }
-        for(const [id,entry] of nodes)if(!seen.has(id)){removeGuiEntry(entry);nodes.delete(id);}
+        for(const [id,entry] of nodes)if(!seen.has(id)){
+            if(press?.element===entry.element)finishPress(false);
+            removeGuiEntry(entry);nodes.delete(id);
+        }
         applyTextFocus(frame.textFocus,frame.textEditor);
     }
     function updatePlayers(players) {
@@ -461,6 +503,7 @@ window.addEventListener("rove:workspace", () => {
         for(const player of players){const row=document.createElement('div');row.textContent=player.displayName||player.name;if(player.local){const own=document.createElement('small');own.textContent='You';row.append(own);}$('player-list').append(row);}
     }
     function clearFrame() {
+        press=null;buttonEpoch++;buttonQueue=Promise.resolve();
         scrolling.reset();
         fonts.clear();
         RoveText.clear();
@@ -514,8 +557,8 @@ window.addEventListener("rove:workspace", () => {
         available:()=>connected,submit:data=>post('/api/runtime/user-chat',data),
         onResult:()=>$('chat-state').textContent='Submitted · waiting for server delivery',
         onError:message=>$('chat-state').textContent=message});
-    window.addEventListener('pagehide',()=>{resetMovement();stopped=true;scrolling.destroy();controls.destroy();renderer.dispose();fonts.dispose();RoveText.dispose();});
+    window.addEventListener('pagehide',()=>{resetMovement();finishPress(false);stopped=true;scrolling.destroy();controls.destroy();renderer.dispose();fonts.dispose();RoveText.dispose();});
     $('scripts-toggle').onclick=()=>{const panel=document.getElementById('script-workspace');panel.hidden=!panel.hidden;$('scripts-toggle').setAttribute('aria-expanded',String(!panel.hidden));window.dispatchEvent(new Event('resize'));};
-    window.addEventListener('rove:navigate',()=>{resetMovement();scrolling.reset();controls.setConnected(false);lastSize='';});
+    window.addEventListener('rove:navigate',()=>{resetMovement();finishPress(false);scrolling.reset();controls.setConnected(false);lastSize='';});
     void tick();
 });

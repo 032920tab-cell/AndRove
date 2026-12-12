@@ -9,14 +9,21 @@ class Element {
     this.hidden=false;this.value='follow';this.children=[];this.style={};this.dataset={};
     this.clientWidth=900;this.clientHeight=600;this.textContent='';
     this.classList={add(){},remove(){},toggle(){}};
+    this.listeners={};
   }
-  addEventListener(){} setAttribute(){} append(...items){this.children.push(...items);}
+  addEventListener(kind,listener){(this.listeners[kind]??=[]).push(listener);}
+  fire(type,extra={}){for(const listener of this.listeners[type]||[])listener({type,isTrusted:true,button:0,pointerId:7,stopPropagation(){},...extra});}
+  contains(item){return this===item;}
+  setAttribute(){} append(...items){this.children.push(...items);}
   remove(){} replaceChildren(...items){this.children=items;} querySelector(){return new Element();}
 }
 const elements=new Map(),events=new Map(),documentEvents=new Map(),timers=[],frames=[],requests=[],moves=[],renderRequests=[];
 const get=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
 let now=10000,online=true;
-const layer=(id,z,paintOrder)=>({id,name:id,class:'Frame',box:[0,0,80,40,0],displayOrder:1,z,paintOrder});
+const layer=(id,z,paintOrder)=>({id,name:id,class:'ImageButton',box:[0,0,80,40,0],displayOrder:1,z,paintOrder,
+  pointerTarget:id,interactive:true});
+const guiActions=[];
+let delayedPress;
 const frame={parts:[{id:'part'}],gui:[layer('nested',2000,0),layer('modal',2,1)],players:[],skippedParts:0};
 const timeout=Object.assign(new Error('signal timed out'),{name:'TimeoutError'});
 const replies=[{ok:true,pending:true},{ok:true,frame,sample:1},timeout,
@@ -36,6 +43,12 @@ const context=vm.createContext({
     requests.push(url);
     if(url==='/api/runtime/status')return {ok:true,json:async()=>({connected:online,session:online?'one':null})};
     if(url==='/api/runtime/display')return new Promise(()=>{});
+    if(url==='/api/runtime/gui'){
+      guiActions.push(JSON.parse(options.body));
+      if(guiActions.at(-1).kind==='pointer_cancel')assert.equal(options.keepalive,true);
+      if(delayedPress)await delayedPress;
+      return {ok:true,json:async()=>({ok:true})};
+    }
     if(url==='/api/runtime/move')return new Promise(resolve=>moves.push({
       ...JSON.parse(options.body),keepalive:options.keepalive,complete:()=>resolve({ok:true,json:async()=>({ok:true})})
     }));
@@ -79,10 +92,33 @@ const key=(name,code,repeat=false)=>documentEvents.get(name)({code,repeat,isTrus
   const [nested,modal]=get('game-game-gui').children;
   assert.equal(nested.style.zIndex,'0','respect a zero paint order even on a high-ZIndex child');
   assert.equal(modal.style.zIndex,'1');
+  context.document.elementFromPoint=()=>modal;
+  const release=(type='pointerup')=>events.get(type)({type,isTrusted:true,pointerId:7,clientX:30,clientY:20});
+  modal.fire('pointerdown');
+  await flush();
+  assert.deepEqual(guiActions,[{kind:'pointer_down',id:'modal'}],'press is visible before the mouse is released');
+  release();
+  modal.fire('click',{detail:1});
+  await flush();
+  assert.deepEqual(guiActions.map(a=>a.kind),['pointer_down','pointer_up'],'native click is not sent twice');
+  modal.fire('pointerdown');
+  context.document.elementFromPoint=()=>nested;
+  release();
+  modal.fire('pointerdown');
+  release('pointercancel');
+  modal.fire('click',{detail:0});
+  await flush();
+  assert.deepEqual(guiActions.slice(2).map(a=>a.kind),['pointer_down','pointer_cancel','pointer_down','pointer_cancel','click']);
+  modal.fire('pointerdown',{isTrusted:false});
+  modal.fire('click',{detail:0,isTrusted:false});
+  await flush();
+  assert.equal(guiActions.length,7);
+  modal.fire('pointerdown');
   moves[0].complete();await flush();
   assert.deepEqual(moves[1].direction,[-1,0,0],'Send the latest direction without waiting for the heartbeat');
   events.get('blur')();
   moves[1].complete();await flush();
+  assert.deepEqual(guiActions.slice(7).map(a=>a.kind),['pointer_down','pointer_cancel']);
   assert.deepEqual(moves[2].direction,[0,0,0],'A blur during a request must still stop movement');
   assert.equal(moves[2].keepalive,true);
   assert.deepEqual(moves.map(move=>move.sequence),[1,2,3]);
@@ -98,8 +134,16 @@ const key=(name,code,repeat=false)=>documentEvents.get(name)({code,repeat,isTrus
   assert.equal(modal.style.zIndex,'0');
   assert.equal(get('game-game-gui').children[2].style.zIndex,'1005','old frames still use display order and ZIndex');
   assert.equal(get('game-connection').textContent,'● Live · same session');
+  let completeDown;
+  delayedPress=new Promise(resolve=>{completeDown=resolve;});
+  nested.fire('pointerdown');
+  release();
+  await flush();
+  assert.equal(guiActions.at(-1).kind,'pointer_down');
   online=false;now+=2000;await next();
+  completeDown();await flush();
+  assert.equal(guiActions.length,10,'never deliver a delayed release after a disconnect');
   assert.equal(frames.at(-1).parts.length,0,'A disconnected session must clear the old world');
   assert.equal(get('game-waiting').hidden,false);
-  console.log('Workspace recovery: slow resize, pending frame, timeout, recovery and disconnect passed.');
+  console.log('Workspace: pointer ordering, cancel, keyboard, layers, timeout, recovery and disconnect passed.');
 })().catch(error=>{console.error(error);process.exitCode=1;});
