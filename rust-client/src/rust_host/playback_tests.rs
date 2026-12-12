@@ -300,6 +300,103 @@ fn animation_load_accepts_an_empty_reference_as_an_empty_track() {
 }
 
 #[test]
+fn animation_track_parameters_are_per_track_and_independent_from_attributes() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    lua.load(
+        r#"
+        local first = animator:LoadAnimation(workspace.IncomingAnimation)
+        local other = animator:LoadAnimation(workspace.IncomingAnimation)
+        assert(first:GetParameter("Speed") == nil and next(first:GetParameterDefaults()) == nil)
+        first:SetAttribute("Speed", 11)
+        first:SetParameter("Speed", 6.5)
+        first:SetParameter("Run", false)
+        first:SetParameter("State", "Running")
+        first:SetParameter("Input", Vector3.new(1, 2, 3))
+        assert(first:GetParameter("Speed") == 6.5 and first:GetAttribute("Speed") == 11)
+        assert(first:GetParameter("Run") == false and first:GetParameter("State") == "Running")
+        assert(first:GetParameter("Input") == Vector3.new(1, 2, 3))
+        assert(other:GetParameter("Speed") == nil and next(first:GetParameterDefaults()) == nil)
+        first:Play(0)
+        local active = animator:GetPlayingAnimationTracks()[1]
+        assert(active:GetParameter("Speed") == 6.5)
+        active:SetParameter("Speed", 9)
+        assert(first:GetParameter("Speed") == 9)
+        first:Stop(0)
+        for _, n in {0/0, math.huge, -math.huge} do
+            first:SetParameter("Speed", n)
+            assert(first:GetParameter("Speed") == 0)
+        end
+        assert(not pcall(function() first:SetParameter() end))
+        assert(not pcall(function() first:GetParameter() end))
+    "#,
+    )
+    .exec()?;
+    let messages = super::super::source_helpers::drain_console(&lua);
+    assert_eq!(messages.iter().filter(|(kind, line)| kind == "warn" && line.contains("Speed")).count(), 3);
+    assert!(ctx.borrow().effects.get("animation_requests").is_none());
+    Ok(())
+}
+
+#[test]
+fn animation_track_default_speed_and_weight_restore_after_adjustment() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    lua.load(
+        r#"
+        track = animator:LoadAnimation(workspace.IncomingAnimation)
+        track:Play(0,0.2,0.5)
+        track:AdjustSpeed()
+        track:AdjustWeight()
+        assert(track.Speed == 1 and track.WeightTarget == 1)
+        assert(math.abs(track.WeightCurrent - 0.2) < 1e-5)
+    "#,
+    )
+    .exec()?;
+    step(&lua, &ctx, 0.05)?;
+    lua.load(
+        r#"
+        assert(math.abs(track.WeightCurrent - 0.6) < 1e-5)
+        track:AdjustSpeed(-2)
+        track:AdjustWeight(0.4,0)
+        assert(track.Speed == -2 and math.abs(track.WeightCurrent - 0.4) < 1e-5)
+        track:AdjustWeight(nil, 0)
+        assert(track.WeightCurrent == 1)
+    "#,
+    )
+    .exec()
+}
+
+#[test]
+fn local_graph_registration_snapshots_typed_parameter_defaults() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    lua.load(
+        r#"
+        local graph = Instance.new("AnimationGraphDefinition")
+        graph:SetAttribute("Speed", 8)
+        graph:SetAttribute("Stand", false)
+        graph:SetAttribute("Direction", Vector3.xAxis)
+        local provider = game:GetService("AnimationClipProvider")
+        local a = Instance.new("Animation")
+        a.AnimationId = provider:RegisterAnimationClip(graph)
+        graph:SetAttribute("Speed", 16)
+        local b = Instance.new("Animation")
+        b.AnimationId = provider:RegisterActiveAnimationClip(graph)
+        local first = animator:LoadAnimation(a)
+        local defaults = first:GetParameterDefaults()
+        assert(defaults.Speed == 8 and defaults.Stand == false and defaults.Direction == Vector3.xAxis)
+        defaults.Speed = 0
+        assert(first:GetParameter("Speed") == nil)
+        first:SetParameter("Speed", 2)
+        assert(first:GetParameterDefaults().Speed == 8 and first:GetParameter("Speed") == 2)
+        assert(animator:LoadAnimation(b):GetParameterDefaults().Speed == 16)
+        assert(not pcall(function() game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(graph) end))
+    "#,
+    )
+    .exec()?;
+    assert!(ctx.borrow().effects.get("animation_requests").is_none());
+    Ok(())
+}
+
+#[test]
 fn animation_response_drives_keyframe_and_marker_signals() {
     let lua = Lua::new();
     let ctx = test_world();
@@ -338,6 +435,7 @@ fn animation_response_drives_keyframe_and_marker_signals() {
     complete_animation_requests(&lua, &json!([{"reference":reference,"clip":clip}])).unwrap();
     let track = Rc::new(RefCell::new(TrackState {
         id: "track-test".into(),
+        parameters: None,
         name: "Animation".into(),
         world: ctx.clone(),
         animator: "humanoid".into(),

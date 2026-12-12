@@ -171,10 +171,60 @@ fn sequence(ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
     )
 }
 
-fn register(lua: &Lua, ctx: &WorldRef, args: MultiValue, active: bool) -> mlua::Result<MultiValue> {
+// Local parameter-only graphs have no poses to compile. Keep their defaults
+// separate from the timeline cache; do not advertise support for evaluating
+// animation nodes that this player cannot play.
+fn register_graph(lua: &Lua, ctx: &WorldRef, id: &str, active: bool) -> mlua::Result<MultiValue> {
+    if !world::children(ctx, id).is_empty() {
+        return Err(err("Animation graph node evaluation is not supported"));
+    }
+    let defaults = {
+        let world = ctx.borrow();
+        let graph = world.nodes.get(id).filter(|n| !n.destroyed && n.attributes_known)
+            .ok_or_else(|| err("Animation graph attributes are unavailable"))?;
+        graph.attributes.to_map()
+    };
+    let graph = animation_parameters::LocalGraph {
+        name: name(ctx, id)?,
+        properties: serde_json::Map::from_iter([
+            ("Loop".into(), world::get_property(ctx, id, "Loop")?),
+            ("Priority".into(), world::get_property(ctx, id, "Priority")?),
+        ]),
+        defaults,
+    };
+    let bytes = serde_json::to_vec(&graph).map_err(mlua::Error::external)?;
+    if graph.name.len() > 1024 || bytes.len() > 64 * 1024 {
+        return Err(err("animation graph exceeds local preview limits"));
+    }
+    let reference = format!(
+        "{}://rove-graph-{:x}",
+        if active { "active" } else { "hash" },
+        Sha256::digest(&bytes)
+    );
+    let mut store = ensure_store(lua);
+    if !store.local_graphs.contains_key(&reference) {
+        if store.animation_requested.len() >= 4096
+            || bytes.len() > ANIMATION_CLIP_BUDGET.saturating_sub(store.animation_clip_bytes)
+        {
+            return Err(err("animation graph cache limit exceeded"));
+        }
+        store.animation_requested.insert(reference.clone());
+        store.animation_clip_bytes += bytes.len();
+        store.local_graphs.insert(reference.clone(), Rc::new(graph));
+    }
+    drop(store);
+    Ok(MultiValue::from_vec(vec![Value::String(lua.create_string(reference)?)]))
+}
+
+fn register(lua: &Lua, ctx: &WorldRef, provider: &str, args: MultiValue, active: bool) -> mlua::Result<MultiValue> {
     let arg = args
         .front()
         .ok_or_else(|| err("animation registration expects a KeyframeSequence"))?;
+    if world::is_a(ctx, provider, "AnimationClipProvider") && world::instance_belongs_to(arg, ctx) {
+        if let Some(id) = world::instance_id(arg).filter(|id| world::is_a(ctx,id,"AnimationGraphDefinition")) {
+            return register_graph(lua, ctx, &id, active);
+        }
+    }
     let id = world::instance_id(arg)
         .filter(|id| {
             world::instance_belongs_to(arg, ctx) && world::is_a(ctx, id, "KeyframeSequence")
@@ -212,13 +262,13 @@ fn register(lua: &Lua, ctx: &WorldRef, args: MultiValue, active: bool) -> mlua::
 fn register_active(
     lua: &Lua,
     ctx: &WorldRef,
-    _: &str,
+    provider: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
-    register(lua, ctx, args, true)
+    register(lua, ctx, provider, args, true)
 }
-fn register_hash(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    register(lua, ctx, args, false)
+fn register_hash(lua: &Lua, ctx: &WorldRef, provider: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    register(lua, ctx, provider, args, false)
 }
 
 fn enum_kind(ctx: &WorldRef, id: &str, key: &str) -> Option<(&'static str, i64)> {

@@ -38,6 +38,7 @@ fn getter(lua: &Lua, ctx: &WorldRef, id: &str, class: &str) -> mlua::Result<Opti
     }
     let weak = Rc::downgrade(ctx);
     let iid = id.to_owned();
+    let sequence_only = class == "KeyframeSequenceProvider";
     let begin = lua.create_function(move |lua, (receiver, reference): (Value, Value)| {
         let ctx = weak.upgrade().ok_or_else(|| err("world was released"))?;
         if !world::instance_belongs_to(&receiver, &ctx)
@@ -63,6 +64,9 @@ fn getter(lua: &Lua, ctx: &WorldRef, id: &str, class: &str) -> mlua::Result<Opti
         }
         {
             let mut store = ensure_store(lua);
+            if sequence_only && store.local_graphs.contains_key(&reference) {
+                return Err(err("Expected a keyframe sequence, got an animation graph"));
+            }
             if let Some(failure) = store.animation_errors.get(&reference) {
                 return Err(err(failure));
             }
@@ -151,14 +155,33 @@ pub(super) fn step(lua: &Lua) -> mlua::Result<()> {
                 fail(lua, &mut pending, "animation result timed out")?;
             }
             if pending.thread.is_some() && pending.builder.is_none() {
-                let (clip, failure) = {
+                let (clip, failure, graph) = {
                     let store = ensure_store(lua);
                     (
                         store.animation_clips.get(&pending.reference).cloned(),
                         store.animation_errors.get(&pending.reference).cloned(),
+                        store.local_graphs.get(&pending.reference).cloned(),
                     )
                 };
-                if let Some(failure) = failure {
+                if let Some(graph) = graph {
+                    if bytes + 72 * 1024 > BYTES_PER_FRAME {
+                        queue.push_front(pending);
+                        break;
+                    }
+                    match world::create_animation_graph(
+                        lua, &pending.world, &graph.name, graph.properties.clone(), &graph.defaults,
+                    ) {
+                        Ok(value) => scheduler::resume(
+                            lua,
+                            pending.thread.take().unwrap(),
+                            MultiValue::from_vec(vec![Value::Boolean(true), value]),
+                        )?,
+                        Err(error) => fail(lua, &mut pending, &error.to_string())?,
+                    }
+                    bytes += 72 * 1024;
+                    waiting = 0;
+                    continue;
+                } else if let Some(failure) = failure {
                     fail(lua, &mut pending, &failure)?;
                 } else if let Some(clip) = clip {
                     match animation_tree::Builder::new(clip) {

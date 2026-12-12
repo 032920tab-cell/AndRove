@@ -6235,7 +6235,7 @@ pub fn create_instance(
     class: &str,
     parent: Option<&str>,
 ) -> mlua::Result<Value> {
-    create_initialized_instance(lua, ctx, class, parent, None)
+    create_initialized_instance(lua, ctx, class, parent, None, None)
 }
 
 /// Animation downloads arrive as complete initial state. One create row keeps
@@ -6268,7 +6268,22 @@ pub(crate) fn create_animation_node(
             "animation node exceeds supported limits".into(),
         ));
     }
-    create_initialized_instance(lua, ctx, class, parent, Some((name, properties)))
+    create_initialized_instance(lua, ctx, class, parent, Some((name, properties)), None)
+}
+
+/// Materialize one bounded local animation graph snapshot. As with a
+/// keyframe, its initial state must be visible in the create row itself.
+pub(crate) fn create_animation_graph(
+    lua: &Lua,
+    ctx: &WorldRef,
+    name: &str,
+    properties: JsonMap<String, Json>,
+    attributes: &JsonMap<String, Json>,
+) -> mlua::Result<Value> {
+    create_initialized_instance(
+        lua, ctx, "AnimationGraphDefinition", None,
+        Some((name, properties)), Some(attributes),
+    )
 }
 
 /// The constructor description for `class`, or Instance.new's error for a
@@ -6309,6 +6324,7 @@ fn create_initialized_instance(
     class: &str,
     parent: Option<&str>,
     initial: Option<(&str, JsonMap<String, Json>)>,
+    attributes: Option<&JsonMap<String, Json>>,
 ) -> mlua::Result<Value> {
     let description = creatable_description(lua, class)?;
     let parent = parent.map(ToOwned::to_owned);
@@ -6363,7 +6379,7 @@ fn create_initialized_instance(
         data: crate::rust_host::world::NodeData {
             properties: properties.clone(),
             local_overrides: Default::default(),
-            attributes: JsonMap::new().into(),
+            attributes: attributes.cloned().unwrap_or_default().into(),
             revisions: Default::default(),
             local_revision: 0,
             collection_tags: Vec::new(),
@@ -6382,6 +6398,9 @@ fn create_initialized_instance(
             let mut row = json!({"kind":"create","node":{"id":id,"class_name":class,"name":name,"parent":initial_parent,
                 "attributes":{},"attributes_known":true,"collection_tags":[],"collection_tags_known":true,
                 "destroyed":false,"server_owned":false,"property_revisions":{}}});
+            if let Some(attributes) = attributes {
+                row["node"]["attributes"] = Json::Object(attributes.clone());
+            }
             write_row_properties(row["node"].as_object_mut().unwrap(), &properties);
             row
         },

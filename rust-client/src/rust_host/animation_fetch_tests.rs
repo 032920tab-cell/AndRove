@@ -61,6 +61,35 @@ fn complete(lua: &Lua, clip: Json) {
 }
 
 #[test]
+fn locally_registered_graph_copies_are_editable_and_do_not_request_assets() {
+    let (lua, ctx, scheduler) = setup();
+    start(&lua, &scheduler, r#"
+        local provider = game:GetService("AnimationClipProvider")
+        local graph = Instance.new("AnimationGraphDefinition")
+        graph.Name, graph.Loop, graph.Priority = "Movement", false, Enum.AnimationPriority.Movement
+        graph:SetAttribute("Direction", Vector3.yAxis)
+        graph:SetAttribute("Speed", 3)
+        local id = provider:RegisterAnimationClip(graph)
+        graph:Destroy()
+        local first = provider:GetAnimationClipAsync(id)
+        assert(first:IsA("AnimationGraphDefinition") and first.Parent == nil)
+        assert(first.Name == "Movement" and not first.Loop and first.Priority == Enum.AnimationPriority.Movement)
+        assert(first:GetAttribute("Direction") == Vector3.yAxis)
+        first:SetAttribute("Speed", 8)
+        local second = provider:GetAnimationClipAsync(id)
+        assert(first ~= second and second:GetAttribute("Speed") == 3)
+        assert(provider:RegisterAnimationClip(first) ~= id)
+        assert(not pcall(function()
+            game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync(id)
+        end))
+        completed = true
+    "#);
+    assert!(ctx.borrow().effects.get("animation_requests").is_none());
+    finish(&lua, &ctx, &scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn providers_return_independent_editable_trees_and_register_edits() {
     let (lua, ctx, scheduler) = setup();
     start(

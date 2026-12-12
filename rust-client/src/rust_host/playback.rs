@@ -33,6 +33,8 @@ mod animation_clip;
 mod animation_poses;
 #[path = "animation_registration.rs"]
 mod animation_registration;
+#[path = "animation_parameters.rs"]
+mod animation_parameters;
 #[path = "animation_fetch.rs"]
 mod animation_fetch;
 #[path = "animation_tree.rs"]
@@ -201,6 +203,7 @@ struct Store {
     animation_requested: HashSet<String>,
     animation_errors: HashMap<String, String>,
     animation_clips: HashMap<String, Rc<animation_clip::Clip>>,
+    local_graphs: HashMap<String, Rc<animation_parameters::LocalGraph>>,
     animation_poses: animation_poses::State,
     animation_clip_bytes: usize,
     last_clip_sweep: f64,
@@ -1120,6 +1123,7 @@ struct SoundState {
 #[derive(Clone)]
 struct TrackState {
     id: String,
+    parameters: Option<Rc<mlua::Table>>,
     name: String,
     world: WorldRef,
     animator: String,
@@ -2487,6 +2491,7 @@ impl UserData for TrackHandle {
         });
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        animation_parameters::add_methods(m);
         m.add_method(
             "Play",
             |lua, s, (fade, weight, speed): (Option<f64>, Option<f64>, Option<f64>)| {
@@ -2617,7 +2622,8 @@ impl UserData for TrackHandle {
             }
             Ok(out)
         });
-        m.add_method("AdjustSpeed", |lua, s, speed: f64| {
+        m.add_method("AdjustSpeed", |lua, s, speed: Option<f64>| {
+            let speed = speed.unwrap_or(1.);
             if !speed.is_finite() || speed.abs() > 1e6 {
                 return Err(err("animation speed is out of range"));
             }
@@ -2634,7 +2640,8 @@ impl UserData for TrackHandle {
         });
         m.add_method(
             "AdjustWeight",
-            |lua, s, (weight, fade): (f64, Option<f64>)| {
+            |lua, s, (weight, fade): (Option<f64>, Option<f64>)| {
+                let weight = weight.unwrap_or(1.);
                 if !weight.is_finite() || weight < 0. || weight > 1e6 {
                     return Err(err("animation weight must be finite and nonnegative"));
                 }
@@ -2795,6 +2802,7 @@ fn animator_load(
     let name = ctx.borrow().nodes.peek(&animation).map(|n| n.name.to_string()).unwrap_or_else(|| "Animation".into());
     let state = Rc::new(RefCell::new(TrackState {
         id: track_id,
+        parameters: None,
         name,
         world: ctx.clone(),
         animator,
