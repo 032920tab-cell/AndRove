@@ -6358,7 +6358,7 @@ fn creatable_description(lua: &Lua, class: &str) -> mlua::Result<&'static Json> 
         .ok_or_else(|| mlua::Error::RuntimeError(format!("Unable to create an Instance of type \"{class}\"")))
 }
 
-fn create_initialized_instance(
+pub(super) fn create_initialized_instance(
     lua: &Lua,
     ctx: &WorldRef,
     class: &str,
@@ -6430,6 +6430,9 @@ fn create_initialized_instance(
         let mut world = ctx.borrow_mut();
         world.nodes.insert(id.clone(), node);
         world.record_order(&id);
+        if initial_parent.is_some() && super::joint_graph::joint_class(class) {
+            super::joint_graph::note_topology_ids(&mut world, [id.as_str()]);
+        }
     }
     emit(
         ctx,

@@ -1,0 +1,357 @@
+//! Build the character-local, rooted tree described by matching RigAttachments.
+//! Newly attached limbs are posed in one batch, before observers see new joints.
+use super::{
+    cframe_from_json_lenient, compose, encode_frame, err, inverse, part_fields,
+    read_cframe_or_identity, world, CFrameValue, Json, Lua, MultiValue, WorldRef,
+};
+use mlua::Result;
+use serde_json::{json, Map};
+use std::collections::{HashMap, VecDeque};
+#[path = "humanoid_rig_scale.rs"]
+mod scale;
+
+fn enum_code(ctx: &WorldRef, id: &str, name: &str) -> Option<i64> {
+    let raw = world::get_property(ctx, id, name).ok()?;
+    raw.as_i64()
+        .or_else(|| raw.get("$enum")?.get("value")?.as_i64())
+}
+
+fn child(ctx: &WorldRef, id: &str, name: &str) -> Option<String> {
+    ctx.borrow().first_child_named(id, name)
+}
+
+struct Socket {
+    name: String,
+    id: String,
+    frame: CFrameValue,
+    direct: bool,
+}
+struct Part {
+    id: String,
+    name: String,
+    sockets: Vec<Socket>,
+}
+
+fn collect(ctx: &WorldRef, model: &str) -> Result<Vec<Part>> {
+    let w = ctx.borrow();
+    let mut parts = Vec::new();
+    let mut count = 0usize;
+    for id in world::world_descendants(&w, model) {
+        if !w
+            .nodes
+            .class_name(&id)
+            .is_some_and(|c| world::class_is_a_pub(c, "BasePart"))
+        {
+            continue;
+        }
+        if parts.len() >= 4096 {
+            return Err(err("character exceeds 4096 parts"));
+        }
+        let mut sockets = Vec::new();
+        let mut direct = HashMap::new();
+        let mut bones = VecDeque::new();
+        for att in w.live_children(&id) {
+            let Some(class) = w.nodes.class_name(&att) else {
+                continue;
+            };
+            if class == "Bone" {
+                bones.push_back(att.clone());
+            }
+            if !world::class_is_a_pub(class, "Attachment") {
+                continue;
+            }
+            let Some(name) = w.nodes.header_name(&att) else {
+                continue;
+            };
+            if !name.ends_with("RigAttachment") || direct.contains_key(name.as_ref()) {
+                continue;
+            }
+            let frame = cframe_from_json_lenient(&world::get_property(ctx, &att, "CFrame")?)?;
+            direct.insert(name.to_string(), sockets.len());
+            sockets.push(Socket {
+                name: name.into_owned(),
+                id: att,
+                frame,
+                direct: true,
+            });
+        }
+        // Extended skeletons can put an outgoing socket beneath a bone.
+        // Use its transform relative to the part, not just the last local offset.
+        while let Some(bone) = bones.pop_front() {
+            let mut nested = vec![(bone, None::<CFrameValue>)];
+            while let Some((node, offset)) = nested.pop() {
+                count += 1;
+                if count > 65_536 {
+                    return Err(err("character exceeds rig attachment limit"));
+                }
+                let local = cframe_from_json_lenient(&world::get_property(ctx, &node, "CFrame")?)?;
+                let frame = offset
+                    .as_ref()
+                    .map_or_else(|| local.clone(), |p| compose(p, &local));
+                if offset.is_some() {
+                    if let Some(name) = w
+                        .nodes
+                        .header_name(&node)
+                        .filter(|n| n.ends_with("RigAttachment"))
+                    {
+                        let socket = Socket {
+                            name: name.to_string(),
+                            id: node.clone(),
+                            frame: frame.clone(),
+                            direct: false,
+                        };
+                        if let Some(&i) = direct.get(name.as_ref()) {
+                            sockets[i] = socket;
+                        } else {
+                            direct.insert(name.into_owned(), sockets.len());
+                            sockets.push(socket);
+                        }
+                    }
+                }
+                for att in w.live_children(&node) {
+                    if w.nodes
+                        .class_name(&att)
+                        .is_some_and(|c| world::class_is_a_pub(c, "Attachment"))
+                    {
+                        nested.push((att, Some(frame.clone())));
+                    }
+                }
+            }
+        }
+        count += sockets.len();
+        if count > 65_536 {
+            return Err(err("character exceeds rig attachment limit"));
+        }
+        let name = w.nodes.header_name(&id).unwrap_or_default().into_owned();
+        parts.push(Part { id, name, sockets });
+    }
+    Ok(parts)
+}
+
+fn paint(ctx: &WorldRef, model: &str, parts: &[Part]) -> Vec<(String, Json)> {
+    let w = ctx.borrow();
+    let Some(colors) = w
+        .live_children(model)
+        .into_iter()
+        .find(|id| w.nodes.class_name(id) == Some("BodyColors"))
+    else {
+        return vec![];
+    };
+    parts
+        .iter()
+        .filter_map(|p| {
+            if w.nodes.live_parent(&p.id).as_deref() != Some(model) {
+                return None;
+            }
+            let property = match p.name.as_str() {
+                "Head" => "HeadColor3",
+                "UpperTorso" | "LowerTorso" | "Torso" => "TorsoColor3",
+                "Left Arm" | "LeftUpperArm" | "LeftLowerArm" | "LeftHand" => "LeftArmColor3",
+                "Right Arm" | "RightUpperArm" | "RightLowerArm" | "RightHand" => "RightArmColor3",
+                "Left Leg" | "LeftUpperLeg" | "LeftLowerLeg" | "LeftFoot" => "LeftLegColor3",
+                "Right Leg" | "RightUpperLeg" | "RightLowerLeg" | "RightFoot" => "RightLegColor3",
+                _ => return None,
+            };
+            Some((
+                p.id.clone(),
+                world::get_property(ctx, &colors, property).ok()?,
+            ))
+        })
+        .collect()
+}
+
+struct Link {
+    parent: usize,
+    output: usize,
+    child: usize,
+    input: usize,
+}
+
+fn tree(ctx: &WorldRef, parts: &[Part], root: usize) -> Vec<Link> {
+    // Index incoming sockets once. Each candidate is consumed at most once,
+    // including when a malformed model repeats a socket on many different parts.
+    let mut inputs = HashMap::<&str, VecDeque<(usize, usize)>>::new();
+    for (i, part) in parts.iter().enumerate() {
+        for (j, socket) in part.sockets.iter().enumerate() {
+            if socket.direct {
+                inputs.entry(&socket.name).or_default().push_back((i, j));
+            }
+        }
+    }
+    let mut visited = vec![false; parts.len()];
+    visited[root] = true;
+    let mut stack = vec![(root, 0usize)];
+    let mut links = Vec::new();
+    while let Some((parent, output)) = stack.pop() {
+        let Some(a) = parts[parent].sockets.get(output) else {
+            continue;
+        };
+        stack.push((parent, output + 1));
+        let Some(name) = a.name.strip_suffix("RigAttachment") else {
+            continue;
+        };
+        if name.is_empty() || child(ctx, &parts[parent].id, name).is_some() {
+            continue;
+        }
+        let Some(choices) = inputs.get_mut(a.name.as_str()) else {
+            continue;
+        };
+        while let Some((target, input)) = choices.pop_front() {
+            if visited[target] {
+                continue;
+            }
+            visited[target] = true;
+            links.push(Link {
+                parent,
+                output,
+                child: target,
+                input,
+            });
+            stack.push((target, 0));
+            break;
+        }
+    }
+    links
+}
+
+struct Joint {
+    name: String,
+    parent: String,
+    class: &'static str,
+    fields: Map<String, Json>,
+}
+fn put(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Json) -> Result<()> {
+    if world::get_property(ctx, id, key).ok().as_ref() != Some(&value) {
+        world::set_property(lua, ctx, id, key, value)?;
+    }
+    Ok(())
+}
+impl Joint {
+    fn publish(self, lua: &Lua, ctx: &WorldRef) -> Result<()> {
+        if let Some(old) =
+            child(ctx, &self.parent, &self.name).filter(|j| world::is_a(ctx, j, self.class))
+        {
+            for (key, value) in self.fields {
+                if key != "IsKinematic" {
+                    put(lua, ctx, &old, &key, value)?;
+                }
+            }
+        } else {
+            world::create_initialized_instance(
+                lua,
+                ctx,
+                self.class,
+                Some(&self.parent),
+                Some((&self.name, self.fields)),
+                None,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn build(
+    lua: &Lua,
+    ctx: &WorldRef,
+    humanoid: &str,
+    _: MultiValue,
+) -> Result<MultiValue> {
+    let model = ctx
+        .borrow()
+        .nodes
+        .live_parent(humanoid)
+        .filter(|p| world::is_a(ctx, p, "Model"))
+        .ok_or_else(|| err("Humanoid has no character model"))?;
+    let root = world::ref_id(&world::get_property(ctx, humanoid, "RootPart")?)
+        .ok_or_else(|| err("Humanoid has no HumanoidRootPart"))?;
+    let r15 = enum_code(ctx, humanoid, "RigType") == Some(1);
+    let upgraded = r15
+        && ctx
+            .borrow()
+            .services
+            .get("StarterPlayer")
+            .and_then(|id| enum_code(ctx, id, "AvatarJointUpgrade"))
+            != Some(1);
+    let mut parts = collect(ctx, &model)?;
+    let root = parts
+        .iter()
+        .position(|p| p.id == root)
+        .ok_or_else(|| err("Humanoid root is outside its character"))?;
+    let links = tree(ctx, &parts, root);
+    let colors = paint(ctx, &model, &parts);
+    let mut targets = vec![None; parts.len()];
+    targets[root] = Some(read_cframe_or_identity(ctx, &parts[root].id, "CFrame"));
+    let mut joints = Vec::with_capacity(links.len());
+    let mut writes = Vec::with_capacity(links.len());
+    let scale = if r15 {
+        scale::Plan::prepare(ctx, humanoid, &mut parts, root, &links, &mut writes)?
+    } else {
+        scale::Plan::default()
+    };
+    for link in links {
+        let from = &parts[link.parent];
+        let to = &parts[link.child];
+        let a = &from.sockets[link.output];
+        let b = &to.sockets[link.input];
+        let name = a.name.strip_suffix("RigAttachment").unwrap();
+        let class = if upgraded {
+            "AnimationConstraint"
+        } else {
+            "Motor6D"
+        };
+        let old = child(ctx, &to.id, name).filter(|j| world::is_a(ctx, j, class));
+        let mut pose = compose(targets[link.parent].as_ref().unwrap(), &a.frame);
+        if let Some(j) = old {
+            pose = compose(&pose, &read_cframe_or_identity(ctx, &j, "Transform"));
+        }
+        let target = compose(&pose, &inverse(&b.frame)).to_f32();
+        if !target
+            .position
+            .iter()
+            .chain(target.rotation.iter())
+            .all(|n| n.is_finite())
+        {
+            return Err(err("non-finite rig pose"));
+        }
+        if target != read_cframe_or_identity(ctx, &to.id, "CFrame") {
+            writes.push(world::PoseWrite {
+                id: to.id.clone(),
+                fields: part_fields(&target)
+                    .into_iter()
+                    .map(|(k, v)| (k.to_owned(), v))
+                    .collect(),
+            });
+        }
+        targets[link.child] = Some(target);
+        let fields = if upgraded {
+            Map::from_iter([
+                ("IsKinematic".into(), Json::Bool(true)),
+                ("Attachment0".into(), json!({"$ref":a.id})),
+                ("Attachment1".into(), json!({"$ref":b.id})),
+            ])
+        } else {
+            Map::from_iter([
+                ("Part0".into(), json!({"$ref":from.id})),
+                ("Part1".into(), json!({"$ref":to.id})),
+                ("C0".into(), encode_frame(&a.frame)),
+                ("C1".into(), encode_frame(&b.frame)),
+            ])
+        };
+        joints.push(Joint {
+            name: name.into(),
+            parent: to.id.clone(),
+            class,
+            fields,
+        });
+    }
+    let changes = world::apply_pose_batch(ctx, &writes, false)?;
+    scale.publish(lua, ctx)?;
+    for (id, color) in colors {
+        put(lua, ctx, &id, "Color", color)?;
+    }
+    for joint in joints {
+        joint.publish(lua, ctx)?;
+    }
+    world::pose_events(lua, ctx, changes)?;
+    Ok(MultiValue::new())
+}

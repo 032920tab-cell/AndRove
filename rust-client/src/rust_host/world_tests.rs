@@ -16,6 +16,182 @@ fn fixture() -> WorldRef {
 }
 
 #[test]
+fn humanoid_rig_connects_only_reachable_parts_and_reuses_joints() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local rig = Instance.new("Model", workspace)
+        local h = Instance.new("Humanoid", rig)
+        h.RigType = Enum.HumanoidRigType.R15
+        h.AutomaticScalingEnabled = false
+        assert(not pcall(function() h:BuildRigFromAttachments() end), "no root")
+        local function add(class, name, parent)
+            local obj = Instance.new(class)
+            obj.Name, obj.Parent = name, parent
+            return obj
+        end
+        local root = add("Part", "HumanoidRootPart", rig)
+        root.Anchored, root.CFrame = true, CFrame.new(1,5,3) * CFrame.Angles(0,0.3,0)
+        local torso = add("Part", "LowerTorso", rig)
+        local leg = add("Part", "LeftUpperLeg", rig)
+        local isolated = add("Part", "Unattached", rig)
+        local a = add("Attachment", "RootRigAttachment", root)
+        a.CFrame = CFrame.new(0,1,0) * CFrame.Angles(0.1,0,0)
+        local b = add("Attachment", a.Name, torso)
+        b.Position = Vector3.new(0,-1,0)
+        local c = add("Attachment", "LeftHipRigAttachment", torso)
+        c.Position = Vector3.new(-1,0,0)
+        local d = add("Attachment", c.Name, leg)
+        d.Position = Vector3.new(0,1,0)
+        add("Attachment", "NotRigAttachmentExtra", root)
+        add("Attachment", "NotRigAttachmentExtra", isolated)
+        add("Attachment", "NoRigAttachment", isolated)
+        add("Attachment", "NoRigAttachment", add("Part", "Other", rig))
+        local colors = add("BodyColors","Body Colors", rig)
+        colors.LeftLegColor3 = Color3.fromRGB(32,110,221)
+        assert(select('#', h:BuildRigFromAttachments()) == 0)
+        assert(torso.Root:IsA("AnimationConstraint") and torso.Root.IsKinematic)
+        assert(torso.Root.Attachment0 == a and torso.Root.Attachment1 == b)
+        assert(leg.LeftHip.Attachment0 == c and leg.LeftHip.Attachment1 == d)
+        assert((a.WorldPosition-b.WorldPosition).Magnitude < 0.0001, "root connects")
+        assert((c.WorldPosition-d.WorldPosition).Magnitude < 0.0001, "limb connects")
+        assert(leg.Color == colors.LeftLegColor3 and torso.Color == colors.TorsoColor3)
+        assert(not isolated:FindFirstChildWhichIsA("Constraint"), "unreachable")
+        assert(leg.AssemblyRootPart == root, "assembly follows new links")
+        local hip = leg.LeftHip
+        h:BuildRigFromAttachments()
+        assert(leg.LeftHip == hip and #leg:GetChildren() == 2, "no duplicate")
+        d:Destroy()
+        d = add("Attachment", c.Name, leg)
+        h:BuildRigFromAttachments()
+        assert(leg.LeftHip == hip and hip.Attachment1 == d)
+    "#).exec()
+}
+
+#[test]
+fn humanoid_rig_builds_legacy_motors_without_loops() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local rig = Instance.new("Model")
+        local h = Instance.new("Humanoid", rig)
+        h.RigType = Enum.HumanoidRigType.R6
+        local root, body = Instance.new("Part", rig), Instance.new("Part", rig)
+        root.Name, body.Name = "HumanoidRootPart", "Torso"
+        local function pair(key)
+            local first, second = Instance.new("Attachment", root), Instance.new("Attachment", body)
+            first.Name, second.Name = key.."RigAttachment", key.."RigAttachment"
+            return first, second
+        end
+        local first, second = pair("Root")
+        local x,y = pair("Extra")
+        first.Position = Vector3.new(1,2,3)
+        second.CFrame = CFrame.Angles(0.1,0.3,0.5)
+        h:BuildRigFromAttachments()
+        local motor = body.Root
+        assert(motor:IsA("Motor6D") and motor.Part0 == root and motor.Part1 == body)
+        assert(motor.C0 == first.CFrame and motor.C1 == second.CFrame)
+        assert(not body:FindFirstChild("Extra") and not root:FindFirstChildWhichIsA("Motor6D"))
+        first.Position = Vector3.new(-4,1,0)
+        h:BuildRigFromAttachments()
+        assert(body.Root == motor and motor.C0 == first.CFrame)
+    "#).exec()
+}
+
+#[test]
+fn humanoid_rig_scales_from_baseline_and_aligns_scaled_sockets() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local rig = Instance.new("Model", workspace)
+        local function add(class, name, parent)
+            local obj = Instance.new(class)
+            obj.Name, obj.Parent = name, parent
+            return obj
+        end
+        local h = Instance.new("Humanoid", rig)
+        h.RigType = Enum.HumanoidRigType.R15
+        local root = add("Part", "HumanoidRootPart", rig)
+        root.Anchored = true
+        local torso, head = add("Part", "UpperTorso", rig), add("Part", "Head", rig)
+        torso.Size, head.Size = Vector3.new(2,2,1), Vector3.new(2,1,1)
+        local a = add("Attachment", "RootRigAttachment", root)
+        local b = add("Attachment", a.Name, torso)
+        b.Position = Vector3.new(0,-1,0)
+        local x = add("Attachment", "NeckRigAttachment", torso)
+        local y = add("Attachment", x.Name, head)
+        x.Position, y.Position = Vector3.yAxis, -Vector3.yAxis * 0.5
+        local hat = add("Attachment","HatAttachment",head)
+        hat.Position = Vector3.yAxis
+        local w = add("NumberValue","BodyWidthScale",h)
+        local t = add("NumberValue","BodyHeightScale",h)
+        local s = add("NumberValue","HeadScale",h)
+        w.Value, t.Value, s.Value = 1.5, 2, 0.5
+        h:BuildRigFromAttachments()
+        assert(torso.Size == Vector3.new(3,4,1) and head.Size == Vector3.new(1,0.5,0.5), "scaled sizes")
+        assert(torso.OriginalSize.Value == Vector3.new(2,2,1))
+        assert(x.OriginalPosition.Value == Vector3.yAxis and x.Position == Vector3.yAxis*2)
+        assert(hat.Position == Vector3.yAxis*0.5 and x.WorldPosition == y.WorldPosition)
+        local neck = head.Neck
+        h:BuildRigFromAttachments()
+        assert(head.Neck == neck and torso.Size == Vector3.new(3,4,1), "rebuild")
+        t.Value, w.Value, s.Value = 1, 1, 1
+        h:BuildRigFromAttachments()
+        assert(torso.Size == Vector3.new(2,2,1) and head.Size == Vector3.new(2,1,1), "restore")
+        assert(hat.Position == Vector3.yAxis and x.WorldPosition == y.WorldPosition)
+        local proportions = add("NumberValue","BodyProportionScale",h)
+        proportions.Value = 1
+        h:BuildRigFromAttachments()
+        assert(torso.Size == Vector3.new(2,2,1), "classic unaffected")
+        local body = add("NumberValue","BodyTypeScale",h)
+        body.Value = 1
+        h:BuildRigFromAttachments()
+        assert(torso.Size.Y > 2 and torso.Size.X < 2 and (x.WorldPosition-y.WorldPosition).Magnitude < 0.0001)
+        h.AutomaticScalingEnabled = false
+        local size = torso.Size
+        w.Value = 2
+        h:BuildRigFromAttachments()
+        assert(torso.Size == size, "scaling disabled")
+    "#).exec()
+}
+
+#[test]
+fn humanoid_rig_respects_opt_out_and_extended_skeletons() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local rig = Instance.new("Model", workspace)
+        local h = Instance.new("Humanoid", rig)
+        h.RigType, h.AutomaticScalingEnabled = Enum.HumanoidRigType.R15, false
+        local root, head = Instance.new("Part", rig), Instance.new("Part", rig)
+        root.Name, head.Name = "HumanoidRootPart", "Head"
+        local a,b = Instance.new("Attachment", root), Instance.new("Attachment", head)
+        a.Name, b.Name = "NeckRigAttachment", "NeckRigAttachment"
+        local bone = Instance.new("Bone", root)
+        bone.CFrame = CFrame.new(1,3,1)
+        local socket = Instance.new("Attachment", bone)
+        socket.Name, socket.Position = a.Name, Vector3.yAxis
+        h:BuildRigFromAttachments()
+        assert(head.Neck:IsA("AnimationConstraint") and head.Neck.Attachment0 == socket)
+        assert(head.Position == Vector3.new(1,4,1))
+        head.Neck:Destroy()
+    "#).exec()?;
+    let starter = super::world::ensure_client_service(&lua, &world, "StarterPlayer")?;
+    let starter = instance_id(&starter).unwrap();
+    set_property(&lua, &world, &starter, "AvatarJointUpgrade", json!({"$enum":{"type":"RolloutState","value":1}}))?;
+    lua.load(r#"
+        local rig = workspace.Model
+        rig.Humanoid:BuildRigFromAttachments()
+        local m = rig.Head.Neck
+        assert(m:IsA("Motor6D") and m.C0.Position == Vector3.new(1,4,1))
+    "#).exec()
+}
+
+#[test]
 fn animation_constraint_views_follow_live_attachments_and_reparenting() -> mlua::Result<()> {
     let lua = Lua::new();
     let world = fixture();

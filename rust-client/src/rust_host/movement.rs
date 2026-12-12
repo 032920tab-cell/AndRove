@@ -23,6 +23,8 @@ mod owned_part_transform;
 pub(crate) use owned_part_transform::discard_invalid as discard_invalid_owned_part_intents;
 #[path = "humanoid_walk_speed.rs"]
 mod humanoid_walk_speed;
+#[path = "humanoid_rig.rs"]
+mod humanoid_rig;
 #[path = "humanoid_walk_target.rs"]
 mod humanoid_walk_target;
 #[path = "humanoid_move_observation.rs"]
@@ -2159,6 +2161,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     }
     seed_equipped_tools(lua, ctx);
     world::register_method(ctx, "Humanoid", "Move", humanoid_move);
+    world::register_method(ctx, "Humanoid", "BuildRigFromAttachments", humanoid_rig::build);
     world::register_method(ctx, "Humanoid", "MoveTo", humanoid_move_to);
     world::register_method(ctx, "Humanoid", "EquipTool", humanoid_equip_tool);
     world::register_method(ctx, "Humanoid", "UnequipTools", humanoid_unequip_tools);

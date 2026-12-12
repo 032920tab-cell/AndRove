@@ -54,7 +54,7 @@ fn readable_attachment(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
     }
     Ok(())
 }
-fn vector_json(value: &Json) -> mlua::Result<[f64; 3]> {
+pub(in crate::rust_host::movement) fn vector_json(value: &Json) -> mlua::Result<[f64; 3]> {
     let data = value
         .get("$vector3")
         .and_then(Json::as_array)
@@ -142,7 +142,7 @@ fn local_value(raw: &Json, key: &str) -> mlua::Result<Json> {
     };
     Ok(json!({"$vector3":v}))
 }
-fn local_fields(raw: &Json) -> mlua::Result<Map<String, Json>> {
+pub(in crate::rust_host::movement) fn local_fields(raw: &Json) -> mlua::Result<Map<String, Json>> {
     validate_frame(raw)?;
     let mut fields = Map::new();
     for key in LOCAL {
