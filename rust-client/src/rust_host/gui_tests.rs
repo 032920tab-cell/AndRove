@@ -448,6 +448,123 @@ fn get_gui_objects_at_position_respects_clips_descendants_and_rotated_local_spac
 }
 
 #[test]
+fn rotated_panel_projects_buttons_and_hits_at_their_visual_centers() {
+    let (lua, ctx, _) = setup_lua_gui_world();
+    lua.load(r#"
+        pg = game:GetService("Players").tester.PlayerGui
+        screen = Instance.new("ScreenGui", pg)
+        panel = Instance.new("Frame", screen)
+        panel.Position = UDim2.fromOffset(100, 100)
+        panel.Size = UDim2.fromOffset(200, 100)
+        panel.Rotation = 90
+        button = Instance.new("TextButton", panel)
+        button.Name = "NestedButton"
+        button.Size = UDim2.fromOffset(40, 20)
+        button.Position = UDim2.fromOffset(140, 40)
+        -- Panel center (200,150). Button center (260,150) rotates to (200,210).
+        local hits = pg:GetGuiObjectsAtPosition(200,225)
+        assert(hits[1] == button and hits[2] == panel, "missing rotated child")
+        assert(#pg:GetGuiObjectsAtPosition(260,150) == 0, "hit old position")
+        assert(button.AbsoluteRotation == 90)
+        assert(button.AbsoluteSize == Vector2.new(40,20))
+        icon = Instance.new("ImageLabel", button)
+        icon.Name = "UprightIcon"
+        icon.Size = UDim2.fromOffset(6, 4)
+        icon.AnchorPoint = Vector2.new(0.5, 0.5)
+        icon.Position = UDim2.fromOffset(30, 10)
+        icon.Rotation = -90
+        assert(icon.AbsoluteRotation == 0)
+        assert(pg:GetGuiObjectsAtPosition(202,220)[1] == icon)
+    "#).exec().unwrap();
+    let frame = render_view(&ctx, false).unwrap();
+    let button = frame["gui"].as_array().unwrap().iter()
+        .find(|row| row["name"] == "NestedButton").unwrap();
+    let rect = button["box"].as_array().unwrap();
+    for (value, expected) in rect.iter().zip([180., 200., 40., 20., 90.]) {
+        assert!((value.as_f64().unwrap() - expected).abs() < 1e-6, "{rect:?}");
+    }
+    let icon = frame["gui"].as_array().unwrap().iter()
+        .find(|row| row["name"] == "UprightIcon").unwrap();
+    let bounds = layout_bounds(&ctx, icon["id"].as_str().unwrap()).unwrap();
+    assert_eq!(icon["box"], json!(bounds));
+    for (value, expected) in bounds.into_iter().zip([197., 218., 6., 4., 0.]) {
+        assert!((value - expected).abs() < 1e-6, "{bounds:?}");
+    }
+    lua.load(r#"
+        button.Rotation = -90
+        icon.Rotation = 0
+        assert(button.AbsoluteRotation == 0)
+        assert(pg:GetGuiObjectsAtPosition(210,210)[1] == icon)
+        assert(pg:GetGuiObjectsAtPosition(215,210)[1] == button)
+        assert(pg:GetGuiObjectsAtPosition(200,225)[1] == panel)
+        panel.Rotation = 0
+        assert(pg:GetGuiObjectsAtPosition(260,165)[1] == button)
+        assert(#pg:GetGuiObjectsAtPosition(200,210) == 0)
+    "#).exec().unwrap();
+}
+
+#[test]
+fn rotated_clippers_do_not_hide_overflow_and_straight_clippers_clip_rotated_children() {
+    let (lua, ctx, _) = setup_lua_gui_world();
+    lua.load(r#"
+        pg = game:GetService("Players").tester.PlayerGui
+        screen = Instance.new("ScreenGui", pg)
+        panel = Instance.new("Frame", screen)
+        panel.Position = UDim2.fromOffset(100,100)
+        panel.Size = UDim2.fromOffset(100,100)
+        panel.ClipsDescendants = true
+        button = Instance.new("TextButton", panel)
+        button.Name = "Overflow"
+        button.Position = UDim2.fromOffset(110,40)
+        button.Size = UDim2.fromOffset(40,20)
+        button.Rotation = 90
+        assert(#pg:GetGuiObjectsAtPosition(230,150) == 0)
+    "#).exec().unwrap();
+    let clip = || {
+        render_view(&ctx, false).unwrap()["gui"].as_array().unwrap().iter()
+            .find(|row| row["name"] == "Overflow").unwrap()["clip"].clone()
+    };
+    assert_eq!(clip(), json!([100., 100., 100., 100.]));
+    for (rollout, visible) in [(1, true), (2, false), (0, false)] {
+        world::set_engine_property(&ctx, "starter_gui", "ClipsDescendantsSupportsRotation",
+            json!({"$enum":{"type":"RolloutState","value":rollout}}), None).unwrap();
+        let hit = lua.load("return pg:GetGuiObjectsAtPosition(230,150)[1] == button")
+            .eval::<bool>().unwrap();
+        assert_eq!(hit, visible, "rollout {rollout}");
+        assert_eq!(clip().is_null(), visible, "rollout {rollout}");
+    }
+    lua.load(r#"
+        panel.Rotation = 90
+        assert(pg:GetGuiObjectsAtPosition(150,230)[1] == button)
+        panel.Visible = false
+        assert(#pg:GetGuiObjectsAtPosition(150,230) == 0)
+        panel.Visible = true
+    "#).exec().unwrap();
+    assert_eq!(clip(), Json::Null);
+}
+
+#[test]
+fn rotated_children_measure_in_layout_space_in_an_automatically_sized_frame() {
+    let (lua, _, _) = setup_lua_gui_world();
+    lua.load(r#"
+        local pg = game:GetService("Players").tester.PlayerGui
+        local panel = Instance.new("Frame", Instance.new("ScreenGui", pg))
+        panel.Size = UDim2.fromOffset(0, 0)
+        panel.AutomaticSize = Enum.AutomaticSize.XY
+        panel.Position = UDim2.fromOffset(100, 100)
+        local bar = Instance.new("Frame", panel)
+        bar.Size = UDim2.fromOffset(100, 20)
+        bar.Rotation = 90
+        assert(panel.AbsoluteSize == Vector2.new(100, 20), tostring(panel.AbsoluteSize))
+        assert(pg:GetGuiObjectsAtPosition(150,145)[1] == bar)
+        panel.Rotation = -90
+        assert(bar.AbsoluteRotation == 0)
+        assert(pg:GetGuiObjectsAtPosition(190,110)[1] == bar)
+        assert(pg:GetGuiObjectsAtPosition(150,145)[1] == panel)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn textbox_capture_focus_release_focus_and_is_focused_fire_signals_coherently() {
     let (lua, ctx, sched) = setup_lua_gui_world();
     lua.load(

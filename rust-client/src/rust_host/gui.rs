@@ -31,7 +31,42 @@ struct Box2 {
     h: f64,
     scale: f64,
     rotation: f64,
+    // Layout, wrapping and canvas extents use the original axes. Only the
+    // displayed center moves when an ancestor rotates.
+    screen_offset: [f64; 2],
     attached: bool,
+}
+
+impl Box2 {
+    fn sin_cos(self) -> (f64, f64) {
+        // Keep quarter-turns exact, including on the edges of a clipped child.
+        match self.rotation.rem_euclid(360.) {
+            0. => (0., 1.),
+            90. => (1., 0.),
+            180. => (0., -1.),
+            270. => (-1., 0.),
+            degrees => degrees.to_radians().sin_cos(),
+        }
+    }
+
+    fn inherit_rotation(&mut self, parent: Self) {
+        self.screen_offset = parent.screen_offset;
+        if parent.rotation != 0. {
+            let dx = self.x + self.w * 0.5 - (parent.x + parent.w * 0.5);
+            let dy = self.y + self.h * 0.5 - (parent.y + parent.h * 0.5);
+            let (sin, cos) = parent.sin_cos();
+            self.screen_offset[0] += dx * (cos - 1.) - dy * sin;
+            self.screen_offset[1] += dx * sin + dy * (cos - 1.);
+            self.rotation += parent.rotation;
+        }
+    }
+
+    fn screen(mut self) -> Self {
+        self.x += self.screen_offset[0];
+        self.y += self.screen_offset[1];
+        self.screen_offset = [0.; 2];
+        self
+    }
 }
 
 fn err(s: impl Into<String>) -> mlua::Error {
@@ -1741,6 +1776,8 @@ fn compute_box_uncached(
         if !pb.attached {
             return Ok(b);
         }
+        // Rotate about the actual parent, not its padded or scrolled content.
+        let parent_box = pb;
         let parent_is_gui = fast_is_gui_object(ctx, &p);
         let p_shared = shared_id_for(ctx, &p);
         ensure_modifiers(ctx, &p, &p_shared, scratch);
@@ -1791,9 +1828,6 @@ fn compute_box_uncached(
             }
         } else if layout_count > 1 {
             return Err("multiple content layouts are unsupported".into());
-        }
-        if pb.rotation != 0. {
-            return Err("rotated GUI ancestors are unsupported".into());
         }
         let own_props = ensure_gui_props(ctx, id, shared_id, scratch);
         let (sx, sy) = own_props
@@ -1892,6 +1926,7 @@ fn compute_box_uncached(
                 }
             }
         }
+        b.inherit_rotation(parent_box);
     }
     Ok(b)
 }
@@ -2000,9 +2035,7 @@ fn automatic_size(
                     continue;
                 }
                 let b = box_for_scratch(ctx, &child, display, scratch, Some(&mut local), 0)?;
-                if b.rotation != 0. {
-                    return Err("automatic sizing with rotated content is unsupported".into());
-                }
+                // Measure authored layout, not the rotated screen projection.
                 extent[0] = extent[0].max(b.x - area.x + b.w);
                 extent[1] = extent[1].max(b.y - area.y + b.h);
             }
@@ -3553,6 +3586,7 @@ pub fn layout_bounds(ctx: &WorldRef, id: &str) -> Result<[f64; 5], String> {
     if !b.attached {
         return Err("GUI target is not attached to the local display".into());
     }
+    let b = b.screen();
     Ok([b.x, b.y, b.w, b.h, b.rotation])
 }
 /// Apply physical pixel deltas to a local ScrollingFrame and return the
@@ -3837,6 +3871,35 @@ fn gui_service_property(
     super::values::from_json(lua, &value).map(Some)
 }
 
+fn clips_rotated_children(ctx: &WorldRef) -> bool {
+    let world = ctx.borrow();
+    let Some(starter) = world.services.get("StarterGui") else {
+        return true;
+    };
+    // Current rollout defaults to enabled. Older snapshots used a boolean.
+    read_prop_parsed(&world, starter, "ClipsDescendantsSupportsRotation", |v| {
+        v.as_bool().or_else(|| enum_value(v).map(|state| state != 1))
+    })
+    .unwrap_or(true)
+}
+
+fn intersect_clip(clip: Option<[f64; 4]>, b: Box2) -> Option<[f64; 4]> {
+    // Ordinary rotated frames are not rectangular clipping masks.
+    if b.rotation != 0. {
+        return clip;
+    }
+    let rect = [b.x, b.y, b.x + b.w, b.y + b.h];
+    Some(match clip {
+        Some(old) => [
+            old[0].max(rect[0]),
+            old[1].max(rect[1]),
+            old[2].min(rect[2]),
+            old[3].min(rect[3]),
+        ],
+        None => rect,
+    })
+}
+
 fn box_contains_point(b: Box2, px: f64, py: f64) -> bool {
     if !b.attached || b.w <= 0. || b.h <= 0. {
         return false;
@@ -3848,7 +3911,7 @@ fn box_contains_point(b: Box2, px: f64, py: f64) -> bool {
     let cy = b.y + b.h * 0.5;
     let dx = px - cx;
     let dy = py - cy;
-    let (sin_t, cos_t) = b.rotation.to_radians().sin_cos();
+    let (sin_t, cos_t) = b.sin_cos();
     let lx = dx * cos_t + dy * sin_t;
     let ly = -dx * sin_t + dy * cos_t;
     lx.abs() <= b.w * 0.5 + 1e-9 && ly.abs() <= b.h * 0.5 + 1e-9
@@ -3867,15 +3930,17 @@ fn collect_gui_hits(
     z_behavior: i64,
     dfs_counter: &mut usize,
     clip_rect: Option<[f64; 4]>,
+    clip_rotated: bool,
     depth: usize,
 ) {
     if depth > MAX_DEPTH {
         return;
     }
-    if let Some([l, t, r, b_clip]) = clip_rect {
-        if r <= l || b_clip <= t || px < l || px > r || py < t || py > b_clip {
-            return;
-        }
+    let clipped = clip_rect.is_some_and(|[l, t, r, bottom]| {
+        r <= l || bottom <= t || px < l || px > r || py < t || py > bottom
+    });
+    if clipped && clip_rotated {
+        return;
     }
     ensure_modifiers(ctx, parent_shared, parent_shared, scratch);
     let range = scratch
@@ -3901,8 +3966,8 @@ fn collect_gui_hits(
         if z_behavior == 1 {
             scratch.sibling_path.push((z, sibling_idx));
         }
-        let contains = box_contains_point(b, px, py);
-        if contains {
+        let b = b.screen();
+        if (!clipped || b.rotation != 0.) && box_contains_point(b, px, py) {
             let path_range = if z_behavior == 1 {
                 let start = scratch.hit_paths.len() as u32;
                 scratch.hit_paths.extend_from_slice(&scratch.sibling_path);
@@ -3921,27 +3986,11 @@ fn collect_gui_hits(
                 id: Arc::clone(&child),
             });
         }
-        let mut next_clip = clip_rect;
-        if props.clips_descendants {
-            if !contains {
-                if z_behavior == 1 {
-                    scratch.sibling_path.pop();
-                }
-                continue;
-            }
-            if b.rotation == 0. {
-                let rect = [b.x, b.y, b.x + b.w, b.y + b.h];
-                next_clip = Some(match next_clip {
-                    Some(old) => [
-                        old[0].max(rect[0]),
-                        old[1].max(rect[1]),
-                        old[2].min(rect[2]),
-                        old[3].min(rect[3]),
-                    ],
-                    None => rect,
-                });
-            }
-        }
+        let next_clip = if props.clips_descendants {
+            intersect_clip(clip_rect, b)
+        } else {
+            clip_rect
+        };
         collect_gui_hits(
             ctx,
             &child,
@@ -3954,6 +4003,7 @@ fn collect_gui_hits(
             z_behavior,
             dfs_counter,
             next_clip,
+            clip_rotated,
             depth + 1,
         );
         if z_behavior == 1 {
@@ -3995,6 +4045,7 @@ fn gui_objects_at_position(
         (DisplayInfo::from_world(&world), world.live_children(id))
     };
     let array = lua.create_table()?;
+    let clip_rotated = clips_rotated_children(ctx);
     with_layout_scratch(|scratch| -> mlua::Result<()> {
         let mut screen_order = 0usize;
         for screen_gui in root_children {
@@ -4040,6 +4091,7 @@ fn gui_objects_at_position(
                 z_behavior,
                 &mut dfs_counter,
                 None,
+                clip_rotated,
                 0,
             );
         }
@@ -5809,6 +5861,7 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
     let visible = visible_nodes(ctx);
     // Visible nodes in world order (the draw order of equal layers).
     let ids = world::ordered_ids_in(ctx, &visible);
+    let rotation_clips = clips_rotated_children(ctx);
     with_layout_scratch(|scratch| {
         for id in ids {
             if !fast_is_gui_object(ctx, &id) {
@@ -5829,6 +5882,7 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
             if !b.attached || b.w <= 0. || b.h <= 0. {
                 continue;
             }
+            let b = b.screen();
             let name = header_name_string(ctx, &id);
             let text = prop(ctx, &id, "Text", json!(""));
             let mut gui = json!({"id":id,"class":cls,"name":name,"box":[b.x,b.y,b.w,b.h,b.rotation],
@@ -5949,10 +6003,6 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
             let mut p = parent(ctx, &id);
             let mut clip: Option<[f64; 4]> = None;
             let mut depth = 0;
-            let starter_gui = ctx.borrow().services.get("StarterGui").cloned();
-            let rotation_clips = starter_gui.as_deref().is_some_and(|starter| {
-                read_bool(ctx, starter, "ClipsDescendantsSupportsRotation", false)
-            });
             while b.rotation == 0. || rotation_clips {
                 let Some(parent_id) = p else { break };
                 if depth >= MAX_DEPTH {
@@ -5963,20 +6013,7 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
                     && read_bool(ctx, &parent_id, "ClipsDescendants", false)
                 {
                     if let Ok(bounds) = box_for_scratch(ctx, &parent_id, disp, scratch, None, 0) {
-                        let rect = [bounds.x, bounds.y, bounds.x + bounds.w, bounds.y + bounds.h];
-                        if bounds.rotation != 0. {
-                            p = parent(ctx, &parent_id);
-                            continue;
-                        }
-                        clip = Some(match clip {
-                            Some(old) => [
-                                old[0].max(rect[0]),
-                                old[1].max(rect[1]),
-                                old[2].min(rect[2]),
-                                old[3].min(rect[3]),
-                            ],
-                            None => rect,
-                        });
+                        clip = intersect_clip(clip, bounds.screen());
                     }
                 }
                 p = parent(ctx, &parent_id);
@@ -6209,7 +6246,7 @@ mod perf_invariants {
 /// AnchorPoint against its parent, so an offset-sized Frame reports its
 /// offsets (263x107) as AbsoluteSize.
 fn detached_box(ctx: &WorldRef, id: &str, display: [f64; 2], depth: usize) -> Box2 {
-    let root = Box2 { x: 0., y: 0., w: display[0], h: display[1], scale: 1., rotation: 0., attached: false };
+    let root = Box2 { w: display[0], h: display[1], scale: 1., ..Box2::default() };
     if depth > 256 || !world::is_a(ctx, id, "GuiObject") {
         return root;
     }
@@ -6241,6 +6278,7 @@ fn detached_box(ctx: &WorldRef, id: &str, display: [f64; 2], depth: usize) -> Bo
         h,
         scale: 1.,
         rotation: 0.,
+        screen_offset: [0.; 2],
         attached: false,
     }
 }
