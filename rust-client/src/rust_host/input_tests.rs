@@ -37,6 +37,38 @@ fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<SchedulerRef> {
 }
 
 #[test]
+fn gamepad_navigation_permissions_are_local_and_do_not_connect_devices() -> mlua::Result<()> {
+    for _ in 0..2 {
+        let lua = Lua::new();
+        let ctx = fixture();
+        let _ = install(&lua, &ctx)?;
+        lua.globals().set("uis", world::instance(&lua, &ctx, "uis")?)?;
+        lua.load(r#"
+            local p1, p8 = Enum.UserInputType.Gamepad1, Enum.UserInputType.Gamepad8
+            assert(not uis:IsNavigationGamepad(p8))
+            for i = 1, 8 do
+                local pad = Enum.UserInputType["Gamepad" .. i]
+                assert(select('#', uis:SetNavigationGamepad(pad, true)) == 0)
+                assert(uis:IsNavigationGamepad(pad))
+                local codes = uis:GetSupportedGamepadKeyCodes(pad)
+                assert(#codes == 0)
+                codes[1] = Enum.KeyCode.ButtonA
+                assert(#uis:GetSupportedGamepadKeyCodes(pad) == 0)
+            end
+            uis:SetNavigationGamepad(p1, false)
+            assert(not uis:IsNavigationGamepad(p1) and uis:IsNavigationGamepad(p8))
+            assert(not uis.GamepadEnabled and not uis:GetGamepadConnected(p8))
+            assert(#uis:GetNavigationGamepads() == 0 and #uis:GetConnectedGamepads() == 0)
+            assert(not pcall(function() uis:SetNavigationGamepad(p8, nil) end))
+            assert(not pcall(function() uis:GetSupportedGamepadKeyCodes() end))
+            assert(not pcall(function() uis:IsNavigationGamepad(Enum.KeyCode.A) end))
+            assert(uis:IsNavigationGamepad(p8))
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn device_capability_properties_have_headless_defaults_and_host_updates() -> mlua::Result<()> {
     let lua = Lua::new();
     let ctx = fixture();

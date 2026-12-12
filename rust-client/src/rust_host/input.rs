@@ -36,6 +36,7 @@ struct Contact {
 #[derive(Default)]
 struct InputState {
     capabilities: BTreeMap<String, bool>,
+    navigation_gamepads: u8,
     contacts: BTreeMap<String, Contact>,
     continuous: BTreeMap<String, String>,
     last_type: String,
@@ -223,6 +224,31 @@ fn input_method(
     }
     let mut out = MultiValue::new();
     match method {
+        "GetSupportedGamepadKeyCodes" | "IsNavigationGamepad" | "SetNavigationGamepad" => {
+            let input = super::enums::cast_enum_arg(lua, "UserInputType", args.front(), 1)?;
+            // UserInputType.Gamepad1 through Gamepad8 are contiguous (12..=19).
+            // A navigation permission does not imply a connected controller.
+            let bit = match input {
+                12..=19 => 1u8 << (input - 12),
+                _ => 0,
+            };
+            if method == "GetSupportedGamepadKeyCodes" {
+                // Like GetConnectedGamepads, the headless host has no attached pads.
+                out.push_back(Value::Table(lua.create_table()?));
+            } else if method == "IsNavigationGamepad" {
+                let allowed = state(lua)?.borrow().navigation_gamepads & bit != 0;
+                out.push_back(Value::Boolean(allowed));
+            } else {
+                let enabled = super::arg_cast::check_boolean(lua, &args, 1, method)?;
+                let state = state(lua)?;
+                let mut state = state.borrow_mut();
+                if enabled {
+                    state.navigation_gamepads |= bit;
+                } else {
+                    state.navigation_gamepads &= !bit;
+                }
+            }
+        }
         "GetLastInputType" => out.push_back(super::values::from_json(
             lua,
             &enum_json_lua(
@@ -3675,6 +3701,15 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         ("GetMouseDelta", method_delta),
     ] {
         world::register_method(ctx, "UserInputService", key, func);
+    }
+    for key in [
+        "GetSupportedGamepadKeyCodes",
+        "IsNavigationGamepad",
+        "SetNavigationGamepad",
+    ] {
+        world::register_method_closure(ctx, "UserInputService", key, move |lua, ctx, id, args| {
+            input_method(lua, ctx, id, args, key)
+        });
     }
     for (name, func) in [
         ("BindAction", cas_bind as world::Method),
