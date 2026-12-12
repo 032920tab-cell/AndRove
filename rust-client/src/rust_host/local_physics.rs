@@ -222,12 +222,7 @@ fn fixed_part(
     }
     let bounds = part_world_aabb(ctx, id)?;
     let surface = if can_collide { surfaces.intern(read_surface_props(ctx, id)) } else { None };
-    let character_ancestor = if scan.humanoids.is_empty() {
-        None
-    } else {
-        model_ancestor(ctx, id, &scan.root)
-            .and_then(|model| scan.set.get_key_value(model.as_str()).map(|(key, _)| key.clone()))
-    };
+    let character_ancestor = scan.character_ancestor(ctx, id);
     Some(StaticCollider { id: id.clone(), character_ancestor, bounds, surface, can_touch, can_collide })
 }
 
@@ -366,6 +361,9 @@ pub(crate) static LOCAL_SIMULATION_SCANS: std::sync::atomic::AtomicU64 = std::sy
 /// no slot and use usize::MAX. Other descendants need no entry.
 type RootSet = HashMap<Arc<str>, usize, foldhash::fast::RandomState>;
 
+// A scan-local id, never persisted across hierarchy changes.
+type CharacterId = std::num::NonZeroU32;
+
 /// Keep only the records the solver visits, in receipt order within each pass.
 /// Physics membership and class information follow the header journal.
 /// The endpoint set shares part ids and includes the model ids used to exclude
@@ -380,12 +378,31 @@ struct WorkspaceScan {
     ancestors: HashSet<Arc<str>, foldhash::fast::RandomState>,
     watch_complete: bool,
     humanoids: Vec<Arc<str>>,
+    characters: HashMap<Arc<str>, CharacterId, foldhash::fast::RandomState>,
     controls: Vec<(Arc<str>, &'static str)>,
     parts: Vec<(Arc<str>, bool)>, // terrain flag
     set: RootSet,
 }
 
 impl WorkspaceScan {
+    fn character_ancestor(&self, ctx: &world::WorldRef, id: &str) -> Option<CharacterId> {
+        if self.characters.is_empty() {
+            return None;
+        }
+        let w = ctx.borrow();
+        let mut cur = w.nodes.live_parent_str(id)?;
+        for _ in 0..w.nodes.len() {
+            if cur == self.root.as_ref() {
+                break;
+            }
+            if let Some(&key) = self.characters.get(cur.as_ref()) {
+                return Some(key);
+            }
+            cur = w.nodes.live_parent_str(&cur)?;
+        }
+        None
+    }
+
     fn current(&self, w: &world::World) -> bool {
         if self.world_uid != w.uid || self.order_epoch != w.order_epoch {
             return false;
@@ -460,11 +477,19 @@ fn workspace_scan(
         ancestors: HashSet::default(),
         watch_complete: true,
         humanoids: Vec::new(),
+        characters: HashMap::default(),
         controls: Vec::new(),
         parts: Vec::new(),
         set: RootSet::default(),
     };
     collect_world_root_descendants(ctx, world_root_id, &mut scan);
+    for id in &scan.humanoids {
+        let Some(model) = w.nodes.live_parent_str(id) else { continue };
+        let Some((key, &usize::MAX)) = scan.set.get_key_value(model.as_ref()) else { continue };
+        if let Some(index) = u32::try_from(scan.characters.len() + 1).ok().and_then(CharacterId::new) {
+            scan.characters.entry(key.clone()).or_insert(index);
+        }
+    }
     LOCAL_SIMULATION_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let scan = Rc::new(scan);
     let mut state = state_rc.borrow_mut();
@@ -1707,7 +1732,7 @@ impl Default for SurfaceProps {
 #[derive(Clone)]
 struct StaticCollider {
     id: Arc<str>,
-    character_ancestor: Option<Arc<str>>,
+    character_ancestor: Option<CharacterId>,
     bounds: Aabb3,
     surface: Option<SurfaceId>,
     can_touch: bool,
@@ -1912,7 +1937,7 @@ struct MemberInit {
 
 struct SimulatedAssembly {
     root_id: String,
-    character_id: Option<String>,
+    character_id: Option<CharacterId>,
     humanoid_id: Option<String>,
     step_start: [f64; 3],
     // Recomputed after angular integration, once per substep rather than
@@ -2315,11 +2340,12 @@ fn run_simulation(
             let cur_state = read_humanoid_state(ctx, &hid);
             humanoid_flying = cur_state == 6;
             humanoid_physics_state = cur_state == 16;
+            character_id = scan.characters.get(cid.as_str()).copied();
             let initially_grounded = check_standing_on_ground(
                 root_pos,
                 world_extents(&root_rot, root_half),
                 foot_clearance,
-                Some(&cid),
+                character_id,
                 colliders,
             );
             let move_finished: Option<(u64, bool)>;
@@ -2382,7 +2408,6 @@ fn run_simulation(
             } else if adj_lin_vel[1] > lin_vel[1] && adj_lin_vel[1] > 0.0 {
                 emit_humanoid_state_change(lua, ctx, &hid, 3)?;
             }
-            character_id = Some(cid);
             humanoid_id = Some(hid);
         } else {
             // Only humanoid state transitions need a pre-step floor test.
@@ -3204,7 +3229,7 @@ fn step_assembly_substep(
         return;
     }
 
-    let exclude_char = asm.character_id.as_deref();
+    let exclude_char = asm.character_id;
     let step_up_allowance = if asm.humanoid_id.is_some() { 1.2 } else { 0.0 };
 
     // 5a. Vertical (Y) sweep & floor/ceiling resolution.
@@ -3219,7 +3244,7 @@ fn step_assembly_substep(
     let mut area = Aabb3::from_center_extents(asm.pos, ext).swept([0., next_y - old_y, 0.]);
     area.min[1] -= asm.foot_clearance;
     for (index, col) in colliders.nearby(area) {
-        if !col.can_collide || (exclude_char.is_some() && col.character_ancestor.as_deref() == exclude_char) {
+        if !col.can_collide || (exclude_char.is_some() && col.character_ancestor == exclude_char) {
             continue;
         }
         let b = &col.bounds;
@@ -3302,7 +3327,7 @@ fn step_assembly_substep(
         // The step-up code may climb multiple ledges during this sweep.
         if step_up_allowance > 0.0 { area.max[1] = f64::INFINITY; }
         for (_, col) in colliders.nearby(area) {
-            if !col.can_collide || (exclude_char.is_some() && col.character_ancestor.as_deref() == exclude_char) {
+            if !col.can_collide || (exclude_char.is_some() && col.character_ancestor == exclude_char) {
                 continue;
             }
             let b = &col.bounds;
@@ -3371,7 +3396,7 @@ fn step_assembly_substep(
         area.min[1] -= asm.foot_clearance;
         if step_up_allowance > 0.0 { area.max[1] = f64::INFINITY; }
         for (_, col) in colliders.nearby(area) {
-            if !col.can_collide || (exclude_char.is_some() && col.character_ancestor.as_deref() == exclude_char) {
+            if !col.can_collide || (exclude_char.is_some() && col.character_ancestor == exclude_char) {
                 continue;
             }
             let b = &col.bounds;
@@ -5227,23 +5252,6 @@ fn in_world_root(w: &world::World, start: &str, ancestor: &str) -> bool {
     false
 }
 
-fn model_ancestor(ctx: &world::WorldRef, id: &str, stop_at: &str) -> Option<String> {
-    let w = ctx.borrow();
-    let mut cur = w.nodes.live_parent(id);
-    let mut top_model = None;
-    for _ in 0..32 {
-        let Some(cid) = cur else { break };
-        if cid == stop_at {
-            break;
-        }
-        if w.nodes.class_name(&cid) == Some("Model") {
-            top_model = Some(cid.clone());
-        }
-        cur = w.nodes.live_parent(&cid);
-    }
-    top_model
-}
-
 fn choose_assembly_root(ctx: &world::WorldRef, members: &[String]) -> String {
     if members.len() == 1 {
         return members[0].clone();
@@ -5295,7 +5303,7 @@ fn check_standing_on_ground(
     pos: [f64; 3],
     ext: [f64; 3],
     foot_clearance: f64,
-    exclude_char: Option<&str>,
+    exclude_char: Option<CharacterId>,
     colliders: Colliders<'_>,
 ) -> bool {
     let foot = pos[1] - ext[1] - foot_clearance;
@@ -5303,7 +5311,7 @@ fn check_standing_on_ground(
     area.min[1] = foot - 0.25;
     area.max[1] = foot + 0.25;
     colliders.nearby(area).any(|(_, col)| {
-        if !col.can_collide || (exclude_char.is_some() && col.character_ancestor.as_deref() == exclude_char) {
+        if !col.can_collide || (exclude_char.is_some() && col.character_ancestor == exclude_char) {
             return false;
         }
         let b = &col.bounds;
@@ -5919,7 +5927,7 @@ mod tests {
         assert_eq!(table.rows.len(), 3);
         // One shared collider replaces a part read plus two per-frame copies.
         assert!(std::mem::size_of::<PartSlot>() <= 16);
-        assert!(std::mem::size_of::<StaticCollider>() <= 96);
+        assert!(std::mem::size_of::<StaticCollider>() <= 80);
         // A nested step may reset the table without invalidating an outer contact.
         let outer = table.rows.clone();
         table.clear();
@@ -6207,6 +6215,36 @@ mod tests {
                 }
             }),
         ])
+    }
+
+    #[test]
+    fn nested_character_ignores_its_own_parts_but_not_the_surrounding_map() {
+        let (lua, ctx, sched) = hero_world();
+        lua.load(r#"
+            level = Instance.new("Model", workspace)
+            hero = workspace.Hero
+            hero.Parent = level
+            root = hero.HumanoidRootPart
+            local function wall(parent,x)
+                local p = Instance.new("Part",parent)
+                p.Size = Vector3.new(1,12,10)
+                p.Anchored = true
+                p.CFrame = CFrame.new(x,5,0)
+                return p
+            end
+            prop = wall(Instance.new("Model",hero),4)
+            barrier = wall(level,10)
+            hero.Humanoid:Move(Vector3.xAxis)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 45, 1./60.);
+        lua.load(r#"
+            assert(math.abs(root.Position.X - 8.5) < 0.01, "stopped at "..root.Position.X)
+            prop.Parent = level
+            prop.CFrame = CFrame.new(14,5,0)
+            barrier.Parent = hero
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 24, 1./60.);
+        lua.load("assert(math.abs(root.Position.X - 12.5)<0.01, root.Position.X)").exec().unwrap();
     }
 
     #[test]
