@@ -36,8 +36,13 @@ struct State {
     selector: Selector,
     independent: bool,
     enabled: Cell<bool>,
+    // Defer re-enabling until the previous generation is fully disconnected.
+    disabling: Cell<Option<bool>>,
     destroyed: Cell<bool>,
     syncing: Cell<bool>,
+    // An OnAdded callback can call GetCount, ForEach or GetCollections.
+    // Keep the binding internally for teardown, but do not expose it yet.
+    initializing: RefCell<Option<String>>,
     epoch: Cell<Option<(u64, SyncCursor, HeaderMark)>>,
     // Keep a generation gate per member. Leaving and rejoining must not
     // deliver an event queued for the previous membership.
@@ -68,7 +73,16 @@ fn active(lua: &Lua, ctx: &WorldRef) -> Vec<Collection> {
 
 pub(crate) fn refresh(lua: &Lua, ctx: &WorldRef) -> Result<()> {
     for c in active(lua, ctx) {
-        c.sync(lua, ctx)?;
+        if let Err(error) = c.sync(lua, ctx) {
+            // A callback loop or selector that exceeds the work budget must
+            // not fail an already committed world edit or starve other queries.
+            let _ = c.destroy(lua, ctx);
+            crate::rust_host::source_helpers::engine_warning(
+                lua,
+                ctx,
+                &format!("Stopped Collection after refresh error: {error}"),
+            )?;
+        }
     }
     Ok(())
 }
@@ -103,6 +117,19 @@ impl Collection {
     }
     fn ids(&self) -> Vec<String> {
         self.0.members.borrow().keys().cloned().collect()
+    }
+    fn visible(&self, id: &str) -> bool {
+        self.0.initializing.borrow().as_deref() != Some(id)
+            && self.0.members.borrow().contains_key(id)
+    }
+    fn added(&self, lua: &Lua, ctx: &WorldRef, id: &str) -> Result<()> {
+        if !self.0.callbacks.borrow().contains_key("OnAdded") {
+            return Ok(());
+        }
+        let previous = self.0.initializing.replace(Some(id.to_owned()));
+        let result = self.lifecycle(lua, ctx, "OnAdded", id);
+        self.0.initializing.replace(previous);
+        result
     }
 
     fn bind(&self, lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> Result<()> {
@@ -171,7 +198,7 @@ impl Collection {
                 return Err(e);
             }
         }
-        self.lifecycle(lua, ctx, "OnAdded", id)
+        self.added(lua, ctx, id)
     }
     fn unbind(&self, lua: &Lua, ctx: &WorldRef, id: &str) -> Result<bool> {
         let Some(gate) = self.0.members.borrow_mut().remove(id) else {
@@ -214,6 +241,9 @@ impl Collection {
         s.syncing.set(true);
         let result = self.reconcile(lua, ctx);
         s.syncing.set(false);
+        if result.is_err() {
+            s.epoch.set(None);
+        }
         result
     }
     fn reconcile(&self, lua: &Lua, ctx: &WorldRef) -> Result<()> {
@@ -275,6 +305,9 @@ impl Collection {
                 });
             let next = (epoch, w.nodes.sync_cursor(), w.nodes.header_mark());
             drop(w);
+            // A callback may disable and re-enable this collection. Do not
+            // overwrite the resulting invalidation after delivering events.
+            s.epoch.set(Some(next));
             if incremental {
                 for id in dirty {
                     if s.selector.matches_one(ctx, &s.root, &id)? {
@@ -296,13 +329,21 @@ impl Collection {
                     .cloned()
                     .collect::<Vec<_>>();
                 for id in removed {
-                    self.leave(lua, ctx, &id)?;
+                    if ctx.borrow().nodes.epoch() == epoch
+                        || !s.selector.matches_one(ctx, &s.root, &id)?
+                    {
+                        self.leave(lua, ctx, &id)?;
+                    }
                 }
                 for id in matching {
-                    self.join(lua, ctx, &id)?;
+                    if !s.members.borrow().contains_key(&id)
+                        && (ctx.borrow().nodes.epoch() == epoch
+                            || s.selector.matches_one(ctx, &s.root, &id)?)
+                    {
+                        self.join(lua, ctx, &id)?;
+                    }
                 }
             }
-            s.epoch.set(Some(next));
         }
         Err(err("Collection callback re-entry limit exceeded"))
     }
@@ -333,7 +374,7 @@ impl Collection {
                 return Ok(());
             };
             for member in c.ids() {
-                if c.0.members.borrow().contains_key(&member) {
+                if c.visible(&member) {
                     cb.function
                         .call::<()>((super::instance(lua, &ctx, &member)?, dt))?;
                 }
@@ -362,12 +403,19 @@ impl Collection {
     }
     fn enable(&self, lua: &Lua, ctx: &WorldRef, flag: bool) -> Result<()> {
         let s = &self.0;
+        if s.disabling.get().is_some() {
+            s.disabling.set(Some(flag));
+            return Ok(());
+        }
         if s.enabled.replace(flag) == flag {
             return Ok(());
         }
         s.epoch.set(None);
         if flag {
             self.sync(lua, ctx)?;
+            if !s.enabled.get() || s.destroyed.get() || s.run_service.borrow().is_some() {
+                return Ok(());
+            }
             for step in STEPS {
                 if s.callbacks.borrow().contains_key(*step) {
                     self.bind_step(lua, ctx, step)?;
@@ -380,8 +428,15 @@ impl Collection {
                     signals::disconnect_owned(lua, ctx, &service, key, &self.owner())?;
                 }
             }
-            for id in self.ids() {
-                self.leave(lua, ctx, &id)?;
+            s.disabling.set(Some(false));
+            let removed = self
+                .ids()
+                .into_iter()
+                .try_for_each(|id| self.leave(lua, ctx, &id));
+            let restart = s.disabling.take() == Some(true);
+            removed?;
+            if restart && !s.destroyed.get() {
+                self.enable(lua, ctx, true)?;
             }
         }
         Ok(())
@@ -423,7 +478,7 @@ impl Collection {
         if key == "OnAdded" {
             for id in self.ids() {
                 if self.0.members.borrow().contains_key(&id) {
-                    self.lifecycle(lua, &ctx, &key, &id)?;
+                    self.added(lua, &ctx, &id)?;
                 }
             }
         } else if STEPS.contains(&key.as_str()) {
@@ -496,7 +551,13 @@ impl UserData for Collection {
         );
         m.add_method("GetCount", |lua, c, ()| {
             c.sync(lua, &c.ctx()?)?;
-            Ok(c.0.members.borrow().len())
+            let members = c.0.members.borrow();
+            let hidden =
+                c.0.initializing
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|id| members.contains_key(id));
+            Ok(members.len() - usize::from(hidden))
         });
         m.add_method("ForEach", |lua, c, f: Function| {
             let ctx = c.ctx()?;
@@ -504,7 +565,11 @@ impl UserData for Collection {
             if c.0.destroyed.get() {
                 return Err(err("Collection is destroyed"));
             }
-            for id in c.ids() {
+            let mut snapshot = c.ids();
+            if let Some(hidden) = c.0.initializing.borrow().as_ref() {
+                snapshot.retain(|id| id != hidden);
+            }
+            for id in snapshot {
                 f.call::<()>(super::instance(lua, &ctx, &id)?)?;
             }
             Ok(())
@@ -545,8 +610,10 @@ fn create(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<MultiV
         independent: selector.independent(),
         selector,
         enabled: Cell::new(true),
+        disabling: Cell::new(None),
         destroyed: Cell::new(false),
         syncing: Cell::new(false),
+        initializing: RefCell::new(None),
         epoch: Cell::new(None),
         members: Default::default(),
         callbacks: Default::default(),
@@ -579,7 +646,7 @@ pub(super) fn install(ctx: &WorldRef) {
             if let Some(list) = lua.app_data_ref::<Active>() {
                 let owner = Rc::downgrade(ctx);
                 for (ud, c) in &list.0 {
-                    if c.0.world.ptr_eq(&owner) && c.0.members.borrow().contains_key(&id) {
+                    if c.0.world.ptr_eq(&owner) && c.visible(&id) {
                         out.raw_push(ud.clone())?;
                     }
                 }

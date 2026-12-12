@@ -116,6 +116,114 @@ fn callbacks_can_read_and_update_the_joining_instance() -> Result<()> {
 }
 
 #[test]
+fn collection_callbacks_never_observe_partial_or_stale_joins() -> Result<()> {
+    let (lua, _world, queue) = setup()?;
+    lua.load(
+        r#"
+        local group = Instance.new("Model")
+        local a = Instance.new("Part", group)
+        local b = Instance.new("Part", group)
+        local c = cs:CreateCollection("Model > Part", folder)
+        local added, removed, partial, stale = 0, 0, false, false
+        function c.OnAdded(p)
+            partial = partial or c:GetCount() ~= added or table.find(cs:GetCollections(p),c) ~= nil
+            stale = stale or p.Parent ~= group
+            added += 1
+            local other = p == a and b or a
+            other.Parent = workspace
+        end
+        function c.OnRemoved() removed += 1 end
+        group.Parent = folder
+        assert(not partial, "OnAdded observed itself before finishing")
+        assert(not stale, "OnAdded called after a sibling left")
+        assert(added == 1 and removed == 0 and c:GetCount() == 1)
+        c:Destroy()
+        assert(removed == 1)
+    "#,
+    )
+    .exec()?;
+    drain(&lua, &queue);
+    Ok(())
+}
+
+#[test]
+fn callback_loops_are_isolated_from_other_collections_and_world_edits() -> Result<()> {
+    let (lua, _world, queue) = setup()?;
+    lua.load(
+        r#"
+        local looping = cs:CreateCollection("Part#Loop", folder)
+        local healthy = cs:CreateCollection("Part", folder)
+        function looping.OnAdded(p) p.Name = "Other" end
+        function looping.OnRemoved(p) p.Name = "Loop" end
+        local item = Instance.new("Part", folder)
+        item.Name = "Loop"
+        assert(not looping.Enabled and healthy:GetCount() == 1)
+        item.Name = "Done"
+        assert(#cs:GetCollections(item) == 1 and cs:GetCollections(item)[1] == healthy)
+    "#,
+    )
+    .exec()?;
+    drain(&lua, &queue);
+    Ok(())
+}
+
+#[test]
+fn collection_can_reenable_itself_from_a_removal_callback() -> Result<()> {
+    let (lua, _world, queue) = setup()?;
+    lua.load(
+        r#"
+        for _ = 1, 3 do Instance.new("Part", folder) end
+        local c = cs:CreateCollection("Part", folder)
+        local removed, added = 0, 0
+        function c.OnAdded() added += 1 end
+        function c.OnRemoved()
+            removed += 1
+            if removed == 1 then c.Enabled = true end
+        end
+        c.Enabled = false
+        assert(c.Enabled and c:GetCount() == 3, "lost members during re-enable")
+        assert(added == 6 and removed == 3, "missed transition")
+        c:Destroy()
+        assert(removed == 6)
+    "#,
+    )
+    .exec()?;
+    drain(&lua, &queue);
+    Ok(())
+}
+
+#[test]
+fn a_disabled_collection_does_not_leave_partially_bound_members_on_reentry() -> Result<()> {
+    let (lua, world, queue) = setup()?;
+    lua.load(
+        r#"
+        c = cs:CreateCollection("Part", folder)
+        entered, exited, beats = 0, 0, 0
+        function c.OnAdded(p)
+            entered += 1
+            if entered == 1 then c.Enabled = false end
+        end
+        function c.OnRemoved() exited += 1 end
+        function c.OnHeartbeat() beats += 1 end
+        local p = Instance.new("Part", folder)
+        assert(not c.Enabled and c:GetCount() == 0 and entered == 1 and exited == 1)
+        c.Enabled = true
+        assert(c:GetCount() == 1 and entered == 2)
+    "#,
+    )
+    .exec()?;
+    signals::fire(
+        &lua,
+        &world,
+        "run",
+        "Heartbeat",
+        MultiValue::from_vec(vec![Value::Number(0.1)]),
+    )?;
+    drain(&lua, &queue);
+    lua.load("assert(beats == 1)").exec()
+}
+
+#[test]
 fn radius_motion_callbacks_and_disabled_frame_delivery() -> Result<()> {
     let (lua, world, queue) = setup()?;
     lua.load(
@@ -214,12 +322,18 @@ fn simple_selectors_track_many_leaf_edits_without_rescanning() -> Result<()> {
         r#"
         local scope=Instance.new("Model",folder)
         local q=cs:CreateCollection("BasePart.Beacon[$Index>0]",folder)
+        local alive=cs:CreateCollection("BasePart.Beacon:not([$Dead])",folder)
         for i=1,256 do
             local p=Instance.new("Part",scope)
             p.Name="Item"..i
             p:AddTag("Beacon")
             p:SetAttribute("Index", i)
             assert(q:GetCount()==i)
+            assert(alive:GetCount()==i)
+            p:SetAttribute("Dead", true)
+            assert(alive:GetCount()==i-1)
+            p:SetAttribute("Dead", nil)
+            assert(alive:GetCount()==i)
         end
         scope.Parent=workspace
         assert(q:GetCount()==0)
@@ -230,7 +344,10 @@ fn simple_selectors_track_many_leaf_edits_without_rescanning() -> Result<()> {
     "#,
     )
     .exec()?;
-    assert_eq!(super::live_collections::scan_counts(&lua, &world), vec![1]);
+    assert_eq!(
+        super::live_collections::scan_counts(&lua, &world),
+        vec![1, 1]
+    );
     Ok(())
 }
 

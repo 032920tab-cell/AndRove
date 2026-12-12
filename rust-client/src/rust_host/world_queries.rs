@@ -628,13 +628,16 @@ impl Selector {
     // A local filter depends only on the candidate. Ancestry, children and
     // spatial joins can invalidate other candidates, so refresh those in full.
     pub(super) fn independent(&self) -> bool {
-        self.0.iter().all(|chain| {
-            chain.len() == 1
-                && chain[0]
-                    .filters
-                    .iter()
-                    .all(|f| !matches!(f, Filter::Has(_) | Filter::Not(_) | Filter::InRadius(..)))
-        })
+        fn local(list: &[Vec<Step>]) -> bool {
+            list.iter().all(|chain| {
+                chain.len() == 1 && chain[0].filters.iter().all(|filter| match filter {
+                    Filter::Not(inner) => local(inner),
+                    Filter::Has(_) | Filter::InRadius(..) => false,
+                    _ => true,
+                })
+            })
+        }
+        local(&self.0)
     }
 
     pub(super) fn matches_one(&self, ctx: &WorldRef, root: &str, id: &str) -> mlua::Result<bool> {
