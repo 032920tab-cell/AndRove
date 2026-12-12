@@ -3910,7 +3910,10 @@ fn prepare_humanoid_controls(
                 let _ = world::set_engine_property(
                     ctx, hid, "__HumanoidMoveInput", json!([ux, 0.0, uz]), None,
                 );
-                walk_vel = Some([ux * walk_speed, uz * walk_speed]);
+                // This controller is sampled once for the full frame. Limit
+                // only a MoveTo's final stride, not free movement or movers.
+                let speed = walk_speed.min(dist / dt);
+                walk_vel = Some([ux * speed, uz * speed]);
             }
         } else {
             clear_walk_input(ctx, hid);
@@ -5560,6 +5563,24 @@ mod tests {
         )
         .exec()
         .unwrap();
+    }
+
+    #[test]
+    fn coarse_frames_do_not_oscillate_across_a_diagonal_walk_target() {
+        let (lua, ctx, sched) = hero_world();
+        lua.load(r#"
+            results = {}
+            local h = workspace.Hero.Humanoid
+            h.MoveToFinished:Connect(function(ok) table.insert(results, ok) end)
+            h:MoveTo(Vector3.new(4.5,3,6))
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 5, 0.25);
+        lua.load(r#"
+            local root = workspace.Hero.HumanoidRootPart
+            assert(#results == 1 and results[1], tostring(root.Position))
+            assert((root.Position - Vector3.new(4.5,3,6)).Magnitude < 0.01)
+            assert(workspace.Hero.Humanoid.MoveDirection.Magnitude == 0)
+        "#).exec().unwrap();
     }
 
     #[test]

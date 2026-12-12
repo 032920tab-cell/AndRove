@@ -656,7 +656,7 @@ impl LivePhysicsSimulator {
         now_monotonic: f64,
         intent: MovementIntent,
     ) -> Result<PredictionFrame, LivePhysicsError> {
-        self.advance_with_policy(now_monotonic, intent, false)
+        self.advance_with_policy(now_monotonic, intent, false, None)
     }
 
     fn advance_with_policy(
@@ -664,6 +664,7 @@ impl LivePhysicsSimulator {
         now_monotonic: f64,
         intent: MovementIntent,
         cap_late_frame: bool,
+        walk_remaining: Option<f64>,
     ) -> Result<PredictionFrame, LivePhysicsError> {
         if self.invalidated {
             return Err(LivePhysicsError::Invalidated);
@@ -699,8 +700,19 @@ impl LivePhysicsSimulator {
                 self.stepper.gravity == self.gravity,
             );
         }
-        let input = self.motion_input(intent.direction, None);
+        let mut input = self.motion_input(intent.direction, None);
         let clock = self.stepper.advance(capped_delta);
+        // A single steering decision drives every fixed step in this frame.
+        // Don't walk through a nearby destination and reverse on every tick.
+        // Only limit the commanded walk, never an impulse or a mover.
+        if let Some(remaining) = walk_remaining {
+            let travel = self.walk_speed * clock.simulated_seconds;
+            if travel > remaining {
+                let scale = remaining / travel;
+                input.move_dir[0] *= scale;
+                input.move_dir[2] *= scale;
+            }
+        }
         let dims = self.dimensions();
         let params = self.motion_params();
         self.sync_motion_from_body();
@@ -3248,6 +3260,7 @@ impl LocalPrediction {
             }
         }
         simulator.facing = self.facing;
+        let mut walk_remaining = None;
         if let Some(target) = self.move_to.as_ref() {
             let sequence = target.sequence;
             if now_monotonic - target.started_at >= 8.0 {
@@ -3264,7 +3277,8 @@ impl LocalPrediction {
                     0.0,
                     goal[2] - position[2],
                 ];
-                if direction[0].hypot(direction[2]) <= 1.0 {
+                let distance = direction[0].hypot(direction[2]);
+                if distance <= 1.0 {
                     self.move_to = None;
                     self.intent = MovementIntent {
                         direction: [0.0; 3],
@@ -3272,6 +3286,7 @@ impl LocalPrediction {
                     self.completed_move_to = self.completed_move_to.saturating_add(1);
                     self.move_to_result = Some((sequence, true));
                 } else {
+                    walk_remaining = Some(distance);
                     self.intent = MovementIntent { direction };
                 }
             } else {
@@ -3319,7 +3334,7 @@ impl LocalPrediction {
                 }
             }
         } else {
-            simulator.advance_with_policy(now_monotonic, self.intent, true)?
+            simulator.advance_with_policy(now_monotonic, self.intent, true, walk_remaining)?
         };
         // Seated: the server's SeatWeld holds the root to the seat (Roblox
         // welds the occupant's root to it); the Humanoid neither walks nor
@@ -3830,6 +3845,26 @@ mod tests {
         run(&mut prediction, vec![serde_json::json!({"kind":"Facing","instance_id":"1:9","player_id":"1:2",
             "character_id":"1:3","facing":facing(serde_json::json!({"auto_rotate":false}))})], 1.0 / 120.0);
         assert_eq!(prediction.report()["rejected_intents"].as_u64().unwrap(), before + 1);
+    }
+
+    #[test]
+    fn coarse_frames_reach_walk_target_without_clamping_manual_motion() {
+        let world = received_world(7.);
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        let walk = [serde_json::json!({"sequence":1,"kind":"MoveTo","instance_id":"1:5","vector":[6,0,0]})];
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &walk, 1.).unwrap();
+        for i in 1..=4 {
+            let now = 1. + i as f64 * 0.25;
+            let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], now).unwrap().unwrap();
+            assert!(frame.position[0] <= 6.0001, "overshot goal at {:?}", frame.position);
+        }
+        assert_eq!(p.move_to_result, Some((1, true)));
+        assert_eq!(p.completed_move_to, 1);
+        let manual = [serde_json::json!({"sequence":2,"kind":"Move","instance_id":"1:5",
+            "vector":[-1,0,0],"relative_to_camera":false})];
+        let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &manual, 2.25).unwrap().unwrap();
+        assert!((frame.position[0] - 2.).abs() < 0.001, "{:?}", frame.position);
     }
 
     #[test]
@@ -4972,6 +5007,7 @@ mod tests {
                     direction: [1.0, 0.0, 0.25],
                 },
                 true,
+                None,
             )
             .unwrap();
         assert_eq!(first_cached.position, first_ref.position);
@@ -4993,7 +5029,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let reference = uncached_sim
-                .advance_with_policy(now, MovementIntent { direction: [1.0, 0.0, 0.25] }, true)
+                .advance_with_policy(now, MovementIntent { direction: [1.0, 0.0, 0.25] }, true, None)
                 .unwrap();
             assert_eq!(cached_frame.position, reference.position);
             assert_eq!(cached_frame.velocity, reference.velocity);
