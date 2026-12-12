@@ -29,6 +29,8 @@ use std::{
 mod world_pose_batch;
 #[path = "world_queries.rs"]
 mod world_queries;
+#[path = "humanoid_status.rs"]
+mod humanoid_status;
 #[path = "live_collections.rs"]
 pub(crate) mod live_collections;
 #[cfg(test)]
@@ -6443,6 +6445,7 @@ pub fn create_internal_node(
         class,
         "PlayerMouse"
             | "TextChatMessage"
+            | "Status"
             | "StatsItem"
             | "PlayerScripts"
             | "UserSettings"
@@ -9601,6 +9604,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     lua.set_app_data(Rc::downgrade(ctx));
     register_effect_methods(ctx);
     live_collections::install(ctx);
+    humanoid_status::install(ctx);
     web_lookup::install(ctx);
     super::player_lifecycle::install(lua, ctx);
     if lua.app_data_ref::<InstanceHandleWaiters>().is_none() {

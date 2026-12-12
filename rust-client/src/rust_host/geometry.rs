@@ -6331,6 +6331,24 @@ pub(crate) mod terrain_voxels {
         ))))
     }
 
+    // The old block-terrain wedging engine was removed. Its two entry
+    // points still validate arguments, but never change smooth voxels.
+    fn autowedge_cell(_: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+        ensure_terrain_receiver(ctx, id)?;
+        for (index, name) in ["x", "y", "z"].into_iter().enumerate() {
+            let arg = args.get(index).ok_or_else(|| err("AutowedgeCell expects x, y, z"))?;
+            read_num_arg(arg, name)?;
+        }
+        Ok(single_return(Value::Boolean(true)))
+    }
+
+    fn autowedge_cells(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+        ensure_terrain_receiver(ctx, id)?;
+        use crate::rust_host::{arg_cast, numeric::RegionI};
+        arg_cast::check_userdata::<RegionI>(lua, &args, 0, "AutowedgeCells", "Region3int16")?;
+        Ok(MultiValue::new())
+    }
+
     fn cell_center_to_world(
         _lua: &Lua,
         ctx: &WorldRef,
@@ -7188,6 +7206,8 @@ pub(crate) mod terrain_voxels {
             ("WorldToCellPreferEmpty", world_to_cell_prefer_empty),
             ("CellToWorld", cell_to_world),
             ("CellCornerToWorld", cell_to_world),
+            ("AutowedgeCell", autowedge_cell),
+            ("AutowedgeCells", autowedge_cells),
             ("CellCenterToWorld", cell_center_to_world),
             ("CopyRegion", regions::copy),
             ("PasteRegion", regions::paste),

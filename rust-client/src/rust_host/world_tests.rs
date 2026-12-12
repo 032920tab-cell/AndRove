@@ -16,6 +16,71 @@ fn fixture() -> WorldRef {
 }
 
 #[test]
+fn deprecated_identity_methods_do_not_move_models() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r##"
+        local m = Instance.new("Model", workspace)
+        local p = Instance.new("Part", m)
+        m.PrimaryPart = p
+        assert(select("#", m:SetIdentityOrientation()) == 0)
+        p.CFrame = CFrame.new(3,8,10) * CFrame.Angles(0, 0.5, 0)
+        local current = p.CFrame
+        assert(select("#", m:ResetOrientationToIdentity()) == 0)
+        assert(p.CFrame == current)
+    "##).exec()
+}
+
+#[test]
+fn humanoid_statuses_use_real_shared_children_and_typed_events() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    let scheduler = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &scheduler)?;
+    lua.load(r#"
+        local h = Instance.new("Humanoid", workspace)
+        assert(#h:GetStatuses() == 0 and not h:HasStatus())
+        assert(not h:RemoveCustomStatus("Busy"))
+        changes = {}
+        h.StatusAdded:Connect(function(s) table.insert(changes, s) end)
+        h.CustomStatusAdded:Connect(function(s) table.insert(changes, "+"..s) end)
+        h.StatusRemoved:Connect(function(s) table.insert(changes, s) end)
+        h.CustomStatusRemoved:Connect(function(s) table.insert(changes, "-"..s) end)
+        assert(h:AddStatus() and h:HasStatus(Enum.Status.Poison))
+        assert(not h:AddStatus(Enum.Status.Poison))
+        assert(h:AddCustomStatus("Busy") and not h:AddCustomStatus("Busy"))
+        assert(h:HasCustomStatus("Busy") and h:HasCustomStatus("Poison"))
+        local folder = h:FindFirstChildOfClass("Status")
+        assert(folder and folder.Name == "Status" and folder.Busy:IsA("BoolValue"))
+        assert(#folder:GetChildren() == 2 and folder.Poison:IsA("BoolValue"))
+        local list = h:GetStatuses()
+        assert(#list == 2 and table.find(list, "Busy") and table.find(list, "Poison"))
+        table.clear(list)
+        assert(#h:GetStatuses() == 2)
+        assert(not pcall(function() h:AddStatus(Enum.Material.Grass) end))
+        assert(not pcall(function() Instance.new("Status") end))
+        assert(h:RemoveStatus() and not h:RemoveStatus())
+        assert(h:RemoveCustomStatus("Busy") and not h:HasCustomStatus("Busy"))
+        assert(#h:GetStatuses() == 0)
+        local direct = Instance.new("BoolValue", folder)
+        direct.Name = "Ready"
+        assert(h:HasCustomStatus("Ready") and not h:AddCustomStatus("Ready"))
+        direct:Destroy()
+        assert(not h:HasCustomStatus("Ready"))
+    "#).exec()?;
+    let report = super::scheduler::step(
+        &lua, &scheduler, std::time::Instant::now(), std::time::Duration::from_secs(1),
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    lua.load(r#"
+        assert(#changes == 4 and changes[1] == Enum.Status.Poison and changes[2] == "+Busy")
+        assert(changes[3] == Enum.Status.Poison and changes[4] == "-Busy")
+    "#).exec()
+}
+
+#[test]
 fn audio_pins_are_directional_fresh_and_support_named_channels() -> mlua::Result<()> {
     let lua = Lua::new();
     let world = fixture();

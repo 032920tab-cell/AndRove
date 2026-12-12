@@ -1001,6 +1001,11 @@ pub(super) fn install(ctx: &WorldRef) {
     // GetOrigin is the legacy alias of GetPivot.
     world::register_method(ctx, "PVInstance", "GetOrigin", get_pivot);
     world::register_method(ctx, "PVInstance", "PivotTo", pivot_to);
+    // Retained for legacy scripts: both are documented no-ops, even if
+    // the model has been rotated between calls.
+    for method in ["SetIdentityOrientation", "ResetOrientationToIdentity"] {
+        world::register_method(ctx, "Model", method, |_, _, _, _| Ok(MultiValue::new()));
+    }
     for class in ["Model", "Terrain"] {
         world::register_method(ctx, class, "GetBoundingBox", |lua, ctx, id, args| {
             get_bounds(lua, ctx, id, args, false)

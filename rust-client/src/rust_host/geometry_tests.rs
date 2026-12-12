@@ -1132,6 +1132,22 @@ fn world_model_spatial_queries_are_isolated_across_all_world_root_methods() -> m
 }
 
 #[test]
+fn terrain_legacy_wedging_leaves_the_current_voxels_intact() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![]);
+    lua.load(r##"
+        local t = workspace.Terrain
+        t:FillBlock(CFrame.new(2, 2, 2), Vector3.new(4,4,4), Enum.Material.Grass)
+        assert(t:AutowedgeCell(0, 0, 0) == true)
+        assert(t:AutowedgeCell(2, 2, 2) == true)
+        assert(select("#", t:AutowedgeCells(t.MaxExtents)) == 0)
+        assert(t:CountCells() == 1)
+        local mat,occ = t:ReadVoxels(Region3.new(Vector3.zero,Vector3.new(4,4,4)),4)
+        assert(mat[1][1][1] == Enum.Material.Grass and occ[1][1][1] == 1)
+        assert(not pcall(function() t:AutowedgeCells(Vector3.zero) end))
+    "##).exec()
+}
+
+#[test]
 fn terrain_coordinate_methods_prefer_solid_and_empty_boundary_cells() -> mlua::Result<()> {
     let (lua, world) = spatial_test_world(vec![]);
     let baseline_worlds = super::terrain_voxels::debug_store_world_count();
