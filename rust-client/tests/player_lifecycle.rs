@@ -478,12 +478,14 @@ fn wait_for_child_handles_local_renames_reparents_timeout_and_parent_destruction
         r#"
         parent=Instance.new('Folder'); nested=Instance.new('Folder',parent)
         child=Instance.new('Part',nested); child.Name='wanted'
-        assert(parent:WaitForChild('wanted',0)==nil) -- direct children only
-        assert(nested:WaitForChild('wanted',0)==child)
-        for _,timeout in ipairs({-1,math.huge,0/0}) do
+        assert(parent:FindFirstChild('wanted')==nil) -- direct children only
+        assert(nested:WaitForChild('wanted',math.huge)==child)
+        for _,timeout in ipairs({-1,0,0/0}) do
             assert(not pcall(function() parent:WaitForChild('wanted',timeout) end))
+            assert(not pcall(function() nested:WaitForChild('wanted',timeout) end))
         end
         task.spawn(function() reparented=parent:WaitForChild('wanted',1) end)
+        assert(reparented==nil) -- still nested, the waiter must be suspended
         task.spawn(function() renamed=parent:WaitForChild('renamed',1) end)
         task.spawn(function() timedOut=parent:WaitForChild('missing',0.02)==nil end)
     "#,

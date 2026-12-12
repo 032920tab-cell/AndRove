@@ -362,17 +362,24 @@ fn missing_received_lens_or_pose_does_not_turn_into_constructor_data() {
 }
 
 #[test]
-fn malformed_inputs_and_destroyed_receivers_fail_explicitly() {
+fn invalid_projection_inputs_fail_but_a_destroyed_camera_keeps_its_last_frame() {
     let mut r = setup();
     execute(
         &mut r,
         r#"
         assert(not pcall(function() c:WorldToViewportPoint(Vector3.new(0/0,0,0)) end))
         assert(not pcall(function() c:ViewportPointToRay(math.huge,0) end))
-        assert(not pcall(function() c:ScreenPointToRay('3',0) end))
+        local a,b=c:ScreenPointToRay('3',0),c:ScreenPointToRay(3,0)
+        assert(a.Origin==b.Origin and a.Direction==b.Direction)
+        assert(not pcall(function() c:ScreenPointToRay({},0) end))
         assert(not pcall(function() workspace.CurrentCamera=Instance.new('Part') end))
         assert(workspace.CurrentCamera==c)
-        c:Destroy();assert(not pcall(function() c:WorldToScreenPoint(Vector3.zero) end))
+        local frame=c.CFrame
+        c:Destroy();assert(c.CFrame==frame)
+        local point=c:WorldToScreenPoint(frame.Position+frame.LookVector*5)
+        assert(math.abs(point.Z-5)<1e-4)
+        c.CFrame=CFrame.new(1,2,3)
+        assert(c.CoordinateFrame==CFrame.new(1,2,3))
     "#,
     );
 }
@@ -389,7 +396,9 @@ fn camera_transform_aliases_commit_together_and_reject_invalid_rotations() {
             assert(c.CFrame==next and c.CoordinateFrame==next);seen+=1
         end)
         c.CoordinateFrame=next;task.wait();assert(seen==1)
-        assert(not pcall(function() c.CFrame=CFrame.new(0/0,0,0) end));assert(c.CFrame==next)
+        c.CFrame=CFrame.new(0/0,0,0)
+        c.CoordinateFrame=CFrame.new(0,math.huge,0)
+        task.wait();assert(c.CFrame==next and c.CoordinateFrame==next and seen==1)
         for _,bad in {CFrame.new(0,0,0,-1,0,0,0,1,0,0,0,1),CFrame.new(0,0,0,2,0,0,0,1,0,0,0,1)} do
             assert(not pcall(function() c.CFrame=bad end));assert(c.CFrame==next)
         end

@@ -149,7 +149,7 @@ fn gui_bounds_wrapping_padding_scaling_and_automatic_size_use_real_measurements(
 }
 
 #[test]
-fn disabled_provider_and_missing_glyphs_return_errors_without_poisoning_other_runtimes() {
+fn disabled_provider_is_isolated_and_missing_glyphs_use_the_fallback_box() {
     let source = r#"return game:GetService("TextService"):GetTextSize("Hello",20,Enum.Font.SourceSans,Vector2.zero).X"#;
     let mut good = runtime();
     let width = execute(&mut good, source)["values"][0].clone();
@@ -168,8 +168,11 @@ fn disabled_provider_and_missing_glyphs_return_errors_without_poisoning_other_ru
         &mut good,
         r#"
         local service = game:GetService("TextService")
-        local ok, message = pcall(function() return service:GetTextSize(utf8.char(0x10ffff),20,Enum.Font.SourceSans,Vector2.zero) end)
-        assert(not ok and string.find(tostring(message), "required glyph", 1, true))
+        local function size(s) return service:GetTextSize(s,20,Enum.Font.SourceSans,Vector2.zero) end
+        local missing = utf8.char(0x10ffff)
+        local box = size(missing)
+        assert(box.X > 0 and box.X < math.huge and box.Y == 20)
+        assert(size(missing..missing).X > box.X and size("Hello").X == 49)
         return true
     "#,
     );

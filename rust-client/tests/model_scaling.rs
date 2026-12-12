@@ -128,15 +128,16 @@ fn callbacks_observe_complete_geometry_and_scaled_mass() {
 fn invalid_arguments_overflow_and_unsupported_geometry_are_atomic() {
     run(r#"
  m.WorldPivot=CFrame.new();local a=part();local cf,sz=a.CFrame,a.Size
- for _,v in {0,-1,math.huge,0/0,"2",{},false} do assert(not pcall(function() m:ScaleTo(v) end)) end
- assert(not pcall(function() m:ScaleTo() end));assert(not pcall(function() m:ScaleTo(2,3) end))
- assert(not pcall(function() return m:GetScale(2) end));assert(not pcall(function() return m.Scale end));assert(not pcall(function() m.Scale=2 end))
+ for _,v in {0,-1,math.huge,0/0,"bad",{},false} do assert(not pcall(function() m:ScaleTo(v) end)) end
+ assert(not pcall(function() m:ScaleTo() end))
+ m:ScaleTo("2",3);assert(m:GetScale(2)==2 and a.Size==sz*2);m:ScaleTo(1)
+ assert(not pcall(function() return m.Scale end));assert(not pcall(function() m.Scale=2 end))
  assert(not pcall(function() m:ScaleTo(1e38) end));assert(a.Size==sz and a.CFrame==cf and m:GetScale()==1)
  local animator=Instance.new("Animator",Instance.new("AnimationController",m))
- assert(not pcall(function() m:ScaleTo(2) end));assert(a.Size==sz and m:GetScale()==1);animator:Destroy()
+ m:ScaleTo(2);assert(a.Size==sz*2 and m:GetScale()==2);m:ScaleTo(1);animator:Destroy()
  local mesh=Instance.new("SpecialMesh",a);mesh.MeshType=Enum.MeshType.Head
  assert(not pcall(function() m:ScaleTo(2) end));assert(a.Size==sz and m:GetScale()==1);mesh:Destroy()
- m:Destroy();assert(not pcall(function() m:ScaleTo(2) end))
+ m:Destroy();m:ScaleTo(2);assert(m:GetScale()==2)
 "#);
 }
 #[test]
