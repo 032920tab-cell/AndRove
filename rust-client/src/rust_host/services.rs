@@ -2112,6 +2112,9 @@ fn tp_get_arriving_gui(_: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::R
     Ok(MultiValue::from_vec(vec![Value::Nil]))
 }
 
+#[path = "localization_contents.rs"]
+mod localization_contents;
+
 /// A LocalizationTable's entries as Roblox's GetEntries shape ({Key, Source,
 /// Context, Example, Values}): what SetEntries stored, else the server's
 /// `Contents` JSON (lower-case keys).
@@ -2120,22 +2123,11 @@ fn localization_entries(ctx: &WorldRef, id: &str) -> Vec<Json> {
         return list;
     }
     let contents = world::get_property(ctx, id, "Contents").ok();
-    let parsed = contents
+    contents
         .as_ref()
         .and_then(Json::as_str)
-        .and_then(|text| serde_json::from_str::<Json>(text).ok());
-    let Some(Json::Array(raw)) = parsed else { return Vec::new() };
-    raw.into_iter()
-        .filter_map(|e| {
-            let o = e.as_object()?;
-            let pick = |a: &str, b: &str| o.get(a).or_else(|| o.get(b)).cloned().unwrap_or(json!(""));
-            Some(json!({
-                "Key": pick("key", "Key"), "Source": pick("source", "Source"),
-                "Context": pick("context", "Context"), "Example": pick("examples", "Example"),
-                "Values": o.get("values").or_else(|| o.get("Values")).cloned().unwrap_or(json!({})),
-            }))
-        })
-        .collect()
+        .and_then(|text| localization_contents::decode(text.as_bytes()).ok())
+        .unwrap_or_default()
 }
 
 fn translator_locale(ctx: &WorldRef, id: &str) -> String {
@@ -2324,6 +2316,26 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
             )?;
             out.push_back(translator);
         }
+        ("LocalizationTable", "GetContents") => {
+            let encoded = localization_contents::encode(localization_entries(ctx, id))?;
+            out.push_back(Value::String(lua.create_string(encoded)?));
+        }
+        ("LocalizationTable", "SetContents") => {
+            let Some(Value::String(text)) = values.first() else {
+                return Err(mlua::Error::RuntimeError("Expected LocalizationTable JSON string".into()));
+            };
+            let entries = localization_contents::decode(&text.as_bytes())?;
+            localization_contents::store(ctx, id, entries)?;
+        }
+        ("LocalizationTable", "GetString") => {
+            let locale = text_arg(&values, 0, "targetLocaleId")?;
+            let key = text_arg(&values, 1, "key")?;
+            let value = localization_entries(ctx, id).iter()
+                .find(|e| e["Key"].as_str() == Some(key.as_str()))
+                .and_then(|entry| localized_value(ctx, id, entry, &locale))
+                .ok_or_else(|| mlua::Error::RuntimeError(format!("Key {key} not found for locale {locale}")))?;
+            out.push_back(Value::String(lua.create_string(value)?));
+        }
         ("LocalizationTable", "GetEntries") => {
             out.push_back(values::from_json(lua, &Json::Array(localization_entries(ctx, id)))?);
         }
@@ -2347,7 +2359,7 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
                     for pair in vals.pairs::<Value, Value>() {
                         let (k, v) = pair?;
                         if let (Value::String(k), Value::String(v)) = (k, v) {
-                            translations.insert(k.to_str()?.to_string(), json!(v.to_str()?.to_string()));
+                            translations.insert(k.to_str()?.to_ascii_lowercase(), json!(v.to_str()?.to_string()));
                         }
                     }
                 }
@@ -2356,11 +2368,10 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
                     "Example": text("Example")?, "Values": Json::Object(translations),
                 }));
             }
-            world::set_engine_property(ctx, id, "__LocalizationEntries", Json::Array(list), None)?;
+            localization_contents::store(ctx, id, list)?;
         }
-        // Per-entry editing (Roblox, checked): an entry is identified by
-        // (Key, Source, Context); setters create a missing entry, removers of
-        // a missing entry or locale do nothing.
+        // A non-empty key alone identifies its entry. Without a key the
+        // source/context pair disambiguates otherwise identical strings.
         (
             "LocalizationTable",
             "SetEntryValue" | "RemoveEntryValue" | "SetEntryKey" | "SetEntrySource" | "SetEntryContext"
@@ -2383,7 +2394,11 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
             }
             let mut entries = localization_entries(ctx, id);
             let matches = |e: &Json, key: &str, source: &str, context: &str| {
-                e["Key"] == json!(key) && e["Source"] == json!(source) && e["Context"] == json!(context)
+                if !key.is_empty() {
+                    e["Key"] == key
+                } else {
+                    e["Source"] == source && e["Context"] == context
+                }
             };
             let find_or_create = |entries: &mut Vec<Json>, key: &str, source: &str, context: &str| -> usize {
                 if let Some(i) = entries.iter().position(|e| matches(e, key, source, context)) {
@@ -2393,17 +2408,17 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
                 entries.len() - 1
             };
             match kind {
-                "SetEntryValue" => {
+                "SetEntryValue" if !text[4].is_empty() => {
                     let i = find_or_create(&mut entries, &text[0], &text[1], &text[2]);
                     if !entries[i]["Values"].is_object() {
                         entries[i]["Values"] = json!({});
                     }
-                    entries[i]["Values"][text[3].as_str()] = json!(text[4]);
+                    entries[i]["Values"][text[3].to_ascii_lowercase()] = json!(text[4]);
                 }
-                "RemoveEntryValue" => {
+                "RemoveEntryValue" | "SetEntryValue" => {
                     if let Some(e) = entries.iter_mut().find(|e| matches(e, &text[0], &text[1], &text[2])) {
                         if let Some(values) = e["Values"].as_object_mut() {
-                            values.remove(&text[3]);
+                            values.remove(&text[3].to_ascii_lowercase());
                         }
                     }
                 }
@@ -2412,9 +2427,14 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
                     let i = find_or_create(&mut entries, &text[0], &text[1], &text[2]);
                     entries[i][field] = json!(text[3]);
                 }
-                "RemoveEntry" => entries.retain(|e| !matches(e, &text[0], &text[1], &text[2])),
-                "RemoveKey" => entries.retain(|e| e["Key"] != json!(text[0])),
+                "RemoveEntry" => {
+                    if let Some(i) = entries.iter().position(|e| matches(e, &text[0], &text[1], &text[2])) {
+                        entries.remove(i);
+                    }
+                }
+                "RemoveKey" => entries.retain(|e| e["Key"] != text[0]),
                 _ => {
+                    text[0].make_ascii_lowercase();
                     for e in &mut entries {
                         if let Some(values) = e["Values"].as_object_mut() {
                             values.remove(&text[0]);
@@ -2422,7 +2442,7 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
                     }
                 }
             }
-            world::set_engine_property(ctx, id, "__LocalizationEntries", Json::Array(entries), None)?;
+            localization_contents::store(ctx, id, entries)?;
         }
         ("LocalizationTable", "GetTranslator") => {
             let locale = values.first().map(|v| match v {
@@ -2466,6 +2486,9 @@ localization_wrapper!(translator_translate, "Translate");
 localization_wrapper!(translator_format, "FormatByKey");
 localization_wrapper!(loc_translator_locale, "GetTranslatorForLocaleAsync");
 localization_wrapper!(loctable_get_entries, "GetEntries");
+localization_wrapper!(loctable_get_contents, "GetContents");
+localization_wrapper!(loctable_set_contents, "SetContents");
+localization_wrapper!(loctable_get_string, "GetString");
 localization_wrapper!(loctable_set_entries, "SetEntries");
 localization_wrapper!(loctable_get_translator, "GetTranslator");
 localization_wrapper!(loctable_setentryvalue, "SetEntryValue");
@@ -6379,6 +6402,11 @@ method_wrapper!(
     "PromptGameInvite"
 );
 method_wrapper!(
+    avatar_accessory_type,
+    avatar_editor_service_method,
+    "GetAccessoryType"
+);
+method_wrapper!(
     avatar_search_catalog,
     avatar_editor_service_method,
     "SearchCatalog"
@@ -8628,6 +8656,23 @@ fn avatar_editor_service_method(
     }
     let values = collect_args(args);
     match method {
+        "GetAccessoryType" => {
+            let asset = super::enums::cast_enum_arg(lua, "AvatarAssetType", values.first(), 1)?;
+            // Classic shirts, pants and faces are not accessories. Only Hat
+            // and the rigid/layered *Accessory variants occupy these slots.
+            let slot = match asset {
+                8 => "Hat",
+                41 => "Hair", 42 => "Face", 43 => "Neck", 44 => "Shoulder",
+                45 => "Front", 46 => "Back", 47 => "Waist",
+                64 => "TShirt", 65 => "Shirt", 66 => "Pants", 67 => "Jacket",
+                68 => "Sweater", 69 => "Shorts", 70 => "LeftShoe", 71 => "RightShoe",
+                72 => "DressSkirt", 76 => "Eyebrow", 77 => "Eyelash",
+                _ => "Unknown",
+            };
+            Ok(MultiValue::from_vec(vec![Value::UserData(
+                super::enums::enum_item(lua, "AccessoryType", slot)?,
+            )]))
+        }
         "SearchCatalog" | "SearchCatalogAsync" => {
             if values.len() > 1 {
                 return Err(mlua::Error::RuntimeError(format!(
@@ -9506,6 +9551,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     for (name, method) in [
         ("SearchCatalog", avatar_search_catalog as world::Method),
         ("SearchCatalogAsync", avatar_search_catalog_async),
+        ("GetAccessoryType", avatar_accessory_type),
     ] {
         world::register_method(ctx, "AvatarEditorService", name, method);
     }
@@ -9634,6 +9680,9 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     }
     for (name, method) in [
         ("GetEntries", loctable_get_entries as world::Method),
+        ("GetContents", loctable_get_contents),
+        ("SetContents", loctable_set_contents),
+        ("GetString", loctable_get_string),
         ("SetEntries", loctable_set_entries),
         ("GetTranslator", loctable_get_translator),
     ] {

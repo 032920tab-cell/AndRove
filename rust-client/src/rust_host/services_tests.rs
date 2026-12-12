@@ -547,6 +547,94 @@ fn collection_membership_is_silent_for_detached_tags_and_rejected_transactions()
 }
 
 #[test]
+fn avatar_editor_converts_only_accessory_asset_types() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    crate::rust_host::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local editor = game:GetService("AvatarEditorService")
+        local n = 0
+        for _, asset in Enum.AvatarAssetType:GetEnumItems() do
+            local slot = asset.Name == "Hat" and "Hat" or asset.Name:match("^(.+)Accessory$")
+            local result = editor:GetAccessoryType(asset)
+            if slot then n += 1 end
+            assert(result == Enum.AccessoryType[slot or "Unknown"], asset.Name)
+        end
+        assert(n == 19)
+        assert(editor:GetAccessoryType(Enum.AvatarAssetType.Shirt) == Enum.AccessoryType.Unknown)
+        assert(not pcall(function() editor:GetAccessoryType(Enum.AssetType.Hat) end))
+        assert(not pcall(function() editor:GetAccessoryType() end))
+    "#).exec()
+}
+
+#[test]
+fn localization_table_serialized_entries_work_with_existing_translators() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    crate::rust_host::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local t = Instance.new("LocalizationTable")
+        local tr = t:GetTranslator("fr-fr")
+        local json = game:GetService("HttpService")
+        assert(t:GetContents() == "[]")
+        t:SetContents([=[[
+            {"key":"Play","source":"Play","examples":"Play solo","values":{"fr-fr":"Jouer"}},
+            {"key":"Stop","source":"Stop","context":"Menu","values":{"fr-fr":"Arrêter"}}
+        ]]=])
+        local list = t:GetEntries()
+        assert(#list == 2 and list[1].Key == "Play" and list[1].Example == "Play solo")
+        assert(list[2].Context == "Menu" and list[2].Values["fr-fr"] == "Arrêter")
+        assert(tr:FormatByKey("Play") == "Jouer")
+        assert(t:GetString("fr-fr", "Stop") == "Arrêter")
+        assert(t:GetString("en-us", "Stop") == "Stop")
+        t:SetEntryValue("Play", "Play", "", "fr-fr", "Rejouer")
+        local encoded = t:GetContents()
+        local result = json:JSONDecode(encoded)
+        assert(result[1].examples == "Play solo" and result[1].context == nil)
+        assert(result[1].values["fr-fr"] == "Rejouer")
+        assert(result[2].examples == nil and result[2].key == "Stop")
+        local copy = Instance.new("LocalizationTable")
+        copy:SetContents(encoded)
+        t:SetEntries({})
+        assert(copy:GetString("fr-fr","Play") == "Rejouer" and #t:GetEntries() == 0)
+        for _, invalid in {"", "{", "{}", "[false]", '[{"values":{"fr-fr":5}}]'} do
+            assert(not pcall(function() copy:SetContents(invalid) end))
+            assert(copy:GetString("fr-fr","Play") == "Rejouer")
+        end
+    "#).exec()
+}
+
+#[test]
+fn localization_edits_use_unique_keys_and_case_insensitive_locales() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    crate::rust_host::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local t = Instance.new("LocalizationTable")
+        t:SetEntryValue("K", "Play", "", "fr-FR", "Jouer")
+        t:SetEntryValue("K", "", "other", "FR-fr", "Rejouer")
+        assert(#t:GetEntries() == 1 and t:GetString("fr-fr", "K") == "Rejouer")
+        t:SetEntryValue("K", "", "", "fr-fr", "")
+        assert(next(t:GetEntries()[1].Values) == nil)
+        t:SetEntryValue("K", "", "", "pt-BR", "Jogar")
+        t:RemoveEntryValue("K", "other", "", "PT-br")
+        assert(next(t:GetEntries()[1].Values) == nil)
+        t:SetEntryValue("Q", "Quit", "", "fr-FR", "Quitter")
+        assert(not pcall(function() t:SetEntryKey("K", "", "", "Q") end))
+        assert(not pcall(function() t:SetEntryValue("", "", "", "en", "text") end))
+        assert(#t:GetEntries() == 2)
+        t:RemoveEntry("K", "", "")
+        assert(#t:GetEntries() == 1 and t:GetString("FR-FR", "Q") == "Quitter")
+        t:RemoveTargetLocale("FR-fr")
+        assert(next(t:GetEntries()[1].Values) == nil)
+        t:SetEntries({{Source="Play",Context="A"}, {Source="Play",Context="B"}})
+        assert(not pcall(function() t:SetEntryContext("", "Play", "A", "B") end))
+        t:RemoveEntry("", "Play", "A")
+        assert(#t:GetEntries() == 1 and t:GetEntries()[1].Context == "B")
+    "#).exec()
+}
+
+#[test]
 fn localization_service_returns_a_translator_and_passes_text_through() {
     let snapshot = json!({"version":1,"sequence":0,"services":{"LocalizationService":"loc"},"nodes":[
         {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true},
