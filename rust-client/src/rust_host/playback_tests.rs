@@ -371,16 +371,23 @@ fn local_graph_registration_snapshots_typed_parameter_defaults() -> mlua::Result
     lua.load(
         r#"
         local graph = Instance.new("AnimationGraphDefinition")
+        graph.Loop = true
+        graph.Priority = Enum.AnimationPriority.Action2
         graph:SetAttribute("Speed", 8)
         graph:SetAttribute("Stand", false)
         graph:SetAttribute("Direction", Vector3.xAxis)
         local provider = game:GetService("AnimationClipProvider")
         local a = Instance.new("Animation")
         a.AnimationId = provider:RegisterAnimationClip(graph)
+        graph.Loop = false
+        graph.Priority = Enum.AnimationPriority.Idle
         graph:SetAttribute("Speed", 16)
         local b = Instance.new("Animation")
         b.AnimationId = provider:RegisterActiveAnimationClip(graph)
         local first = animator:LoadAnimation(a)
+        assert(first.Looped and first.Priority == Enum.AnimationPriority.Action2)
+        local other = animator:LoadAnimation(b)
+        assert(not other.Looped and other.Priority == Enum.AnimationPriority.Idle)
         local defaults = first:GetParameterDefaults()
         assert(defaults.Speed == 8 and defaults.Stand == false and defaults.Direction == Vector3.xAxis)
         defaults.Speed = 0

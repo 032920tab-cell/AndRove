@@ -2789,6 +2789,7 @@ fn animator_load(
         return Err(err("animation track limit exceeded"));
     }
     let clip = store.animation_clips.get(&reference).cloned();
+    let graph = store.local_graphs.get(&reference).cloned();
     if !reference.is_empty() {
         request_animation(&mut store, ctx, &reference)?;
     }
@@ -2817,6 +2818,7 @@ fn animator_load(
         looped: clip
             .as_ref()
             .and_then(|clip| clip.get("looped").and_then(Json::as_bool))
+            .or_else(|| graph.as_ref()?.properties.get("Loop")?.as_bool())
             .unwrap_or(false),
         speed: 1.,
         weight: 0.,
@@ -2831,6 +2833,10 @@ fn animator_load(
                 clip.get("priority")
                     .and_then(Json::as_i64)
                     .and_then(|n| i32::try_from(n).ok())
+            })
+            .or_else(|| {
+                let priority = graph.as_ref()?.properties.get("Priority")?;
+                i32::try_from(priority["$enum"]["value"].as_i64()?).ok()
             })
             .unwrap_or(1000),
         priority_override: false,
