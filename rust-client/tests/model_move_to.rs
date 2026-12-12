@@ -104,7 +104,10 @@ fn failed_arguments_or_foreign_primary_do_not_move_any_part() {
         local original=root.CFrame
         assert(not pcall(function() m:MoveTo(CFrame.new()) end))
         assert(not pcall(function() m:MoveTo(Vector3.new(0/0,0,0)) end))
-        assert(not pcall(function() m:MoveTo(Vector3.new(),Vector3.new()) end))
+        same(root.CFrame,original)
+        -- Reflection ignores surplus parameters. The first point is the destination.
+        m:MoveTo(Vector3.new(2,4,5),Vector3.new(100,200,300))
+        same(root.CFrame,CFrame.new(2,4,5));m:MoveTo(original.Position)
         same(root.CFrame,original)
         local outside=part(workspace,CFrame.new(99,99,99));m.PrimaryPart=outside
         assert(not pcall(function() m:MoveTo(Vector3.new(1,2,3)) end))

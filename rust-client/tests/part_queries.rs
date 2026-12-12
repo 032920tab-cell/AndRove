@@ -207,10 +207,17 @@ fn nested_worlds_are_isolated_but_sweep_templates_can_be_unparented() {
     local target=part(Vector3.new(10,0,0))
     assert(workspace:Shapecast(source,Vector3.new(20,0,0))==nil)
     assert(world:Shapecast(source,Vector3.new(20,0,0)).Instance==target)
-    assert(not pcall(function() workspace:GetPartsInPart(source) end))
+    -- A foreign or detached source is a shape template. Only the receiver's
+    -- parts can appear in the result.
+    local outer=part(Vector3.zero);outer.Parent=workspace
+    local inner=part(Vector3.zero)
+    local hits=workspace:GetPartsInPart(source)
+    assert(#hits==1 and hits[1]==outer)
     source.Parent=nil
     assert(world:Shapecast(source,Vector3.new(20,0,0)).Instance==target)
-    assert(not pcall(function() world:GetPartsInPart(source) end))
+    hits=world:GetPartsInPart(source)
+    assert(#hits==1 and hits[1]==inner)
+    inner:Destroy();outer:Destroy()
     source.Parent=world
     local nested=Instance.new("WorldModel",world)
     target.Parent=nested

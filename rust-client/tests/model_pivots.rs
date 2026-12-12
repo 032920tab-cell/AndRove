@@ -240,9 +240,9 @@ fn invalid_transforms_receivers_and_external_primaries_do_not_mutate() {
         function() m:PivotTo(CFrame.new(0/0,0,0)) end,
         function() m.WorldPivot=Vector3.zero end,
         function() p.PivotOffset=CFrame.new(math.huge,0,0) end,
-        function() m:GetPivot(1) end,
         function() m:GetPrimaryPartCFrame() end,
     } do assert(not pcall(call));same(p.CFrame,before) end
+    same(m:GetPivot(1),m:GetPivot());same(p.CFrame,before)
     -- Roblox accepts a scaled rotation (checked on a live server, 2 Dec 2026).
     assert(pcall(function() m:PivotTo(CFrame.new(0,0,0,2,0,0,0,1,0,0,0,1)) end));m:PivotTo(before)
     local outside=part(workspace,CFrame.new(90,0,0));m.PrimaryPart=outside
@@ -356,14 +356,15 @@ fn shipped_pivot_smoke_runs_through_the_official_vm() {
 }
 
 #[test]
-fn destroyed_models_answer_pivot_reads_but_refuse_moves() {
+fn destroyed_models_retain_pivot_writes_without_moving_their_former_parts() {
     run(r#"
-    local d=Instance.new("Model",workspace);part(d,CFrame.new(5,0,0))
+    local d=Instance.new("Model",workspace);local former=part(d,CFrame.new(5,0,0))
     near(d:GetPivot().X,5);d:Destroy()
     local ok,v=pcall(function() return d.WorldPivot end);assert(ok and typeof(v)=="CFrame",tostring(v))
     ok,v=pcall(function() return d:GetPivot() end);assert(ok and typeof(v)=="CFrame",tostring(v))
-    assert(not pcall(function() d:PivotTo(CFrame.new()) end))
-    assert(not pcall(function() d.WorldPivot=CFrame.new() end))
+    d:PivotTo(CFrame.new(8,2,1));same(d:GetPivot(),CFrame.new(8,2,1))
+    d.WorldPivot=CFrame.new(9,3,2);same(d:GetPivot(),CFrame.new(9,3,2))
+    same(former.CFrame,CFrame.new(5,0,0))
     local e=Instance.new("Model",workspace);part(e,CFrame.new(1,0,0));e.WorldPivot=CFrame.new(7,0,0)
     e:Destroy();near(e.WorldPivot.X,7);near(e:GetPivot().X,7)
     local f=Instance.new("Model",workspace);local fp=part(f,CFrame.new(9,0,0));f.PrimaryPart=fp

@@ -168,16 +168,25 @@ fn received_death_uses_ancestry_at_each_transition() {
     assert_eq!(execute(&mut vm,"return table.concat(health,','),deaths,workspace.Worker.Reader:GetAttribute('Health'),workspace.Worker.Reader:GetAttribute('Deaths')"),json!(["0",0.,"0",null]));
 }
 #[test]
+fn damage_uses_method_number_conversion_and_ignores_extra_arguments() {
+    let mut vm = fixture(false);
+    execute(&mut vm, "h:TakeDamage('1');h:TakeDamage(false);h:TakeDamage(true);h:TakeDamage(2,100)");
+    settle(&mut vm);
+    assert_eq!(execute(&mut vm, "return h.Health,table.concat(health,','),deaths"),
+        json!([96., "99,98,96", 0.]));
+}
+
+#[test]
 fn invalid_damage_is_rejected_without_mutation() {
     let mut vm = fixture(false);
     execute(
         &mut vm,
         r#"
-        for _, value in ipairs({'1',false,{},math.huge,-math.huge,0/0}) do
+        for _, value in ipairs({{},math.huge,-math.huge,0/0}) do
             assert(not pcall(function() h:TakeDamage(value) end))
         end
         assert(not pcall(function() h:TakeDamage() end))
-        assert(not pcall(function() h:TakeDamage(1,2) end))
+        assert(not pcall(function() h:TakeDamage(nil) end))
         assert(not pcall(function() h.Health=math.huge end))
     "#,
     );
