@@ -2,8 +2,8 @@
 //! belong to the character, so a clone or a received rig keeps its baseline.
 use super::super::{pivots::attachments, read_part_size};
 use super::{
-    cframe_from_json_lenient, child, encode_frame, err, json, put, world, Json, Link, Lua, Map,
-    Part, Result, WorldRef,
+    cframe_from_json_lenient, child, encode_frame, err, json, put, world, Json, Lua, Map, Part,
+    Result, WorldRef,
 };
 use std::collections::HashMap;
 type Vec3 = [f64; 3];
@@ -156,8 +156,7 @@ impl Plan {
         ctx: &WorldRef,
         h: &str,
         parts: &mut [Part],
-        root: usize,
-        links: &[Link],
+        members: impl Iterator<Item = usize>,
         writes: &mut Vec<world::PoseWrite>,
     ) -> Result<Self> {
         let mut plan = Self::default();
@@ -165,7 +164,7 @@ impl Plan {
             return Ok(plan);
         }
         let scales = Scales::read(ctx, h)?;
-        for i in std::iter::once(root).chain(links.iter().map(|l| l.child)) {
+        for i in members {
             let part = &mut parts[i];
             let Some(factor) = scales.factor(ctx, part) else {
                 continue;

@@ -192,6 +192,89 @@ fn humanoid_rig_respects_opt_out_and_extended_skeletons() -> mlua::Result<()> {
 }
 
 #[test]
+fn humanoid_rig_replace_relinks_neighbors_scales_and_rejects_invalid_swaps() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local rig = Instance.new("Model", workspace)
+        local function add(class, name, parent)
+            local obj = Instance.new(class)
+            obj.Name, obj.Parent = name, parent
+            return obj
+        end
+        local h = Instance.new("Humanoid", rig)
+        local root = add("Part", "HumanoidRootPart", rig)
+        local old = add("Part", "UpperTorso", rig)
+        local head = add("Part", "Head", rig)
+        add("Attachment","RootRigAttachment",root)
+        add("Attachment","RootRigAttachment",old)
+        add("Attachment","NeckRigAttachment",old)
+        add("Attachment","NeckRigAttachment",head)
+        local next = add("MeshPart", "UpperTorso")
+        local a = add("Attachment","RootRigAttachment",next)
+        local b = add("Attachment","NeckRigAttachment",next)
+        next.Size, b.Position = Vector3.new(2,3,1), Vector3.yAxis
+        local kind = Enum.BodyPartR15.UpperTorso
+        h.RigType = Enum.HumanoidRigType.R6
+        assert(not h:ReplaceBodyPartR15(kind,next))
+        h.RigType = Enum.HumanoidRigType.R15
+        add("NumberValue","BodyHeightScale",h).Value = 2
+        h:BuildRigFromAttachments()
+        local neck = head.Neck
+        assert(not h:ReplaceBodyPartR15(Enum.BodyPartR15.Unknown,next))
+        assert(not h:ReplaceBodyPartR15(Enum.BodyPartR15.Head,next))
+        local missing = add("Part","LeftHand")
+        assert(not h:ReplaceBodyPartR15(Enum.BodyPartR15.LeftHand,missing))
+        assert(not pcall(function() h:ReplaceBodyPartR15(kind,rig) end))
+        assert(not pcall(function() h:ReplaceBodyPartR15(Enum.Limb.Head,next) end))
+        local bad = add("Vector3Value","OriginalSize",next)
+        bad.Value = Vector3.new(-4,1,1)
+        assert(not pcall(function() h:ReplaceBodyPartR15(kind,next) end), "reject invalid size")
+        assert(next.Parent == nil and old.Parent == rig and head.Neck == neck, "no partial change")
+        bad:Destroy()
+        rig.PrimaryPart = old
+        assert(h:ReplaceBodyPartR15(kind,next))
+        assert(old.Parent == nil and rig.UpperTorso == next and rig.PrimaryPart == next)
+        assert(h:GetBodyPartR15(next) == kind and h:GetBodyPartR15(old) == Enum.BodyPartR15.Unknown)
+        assert(next.Size == Vector3.new(2,6,1) and next.Root.Attachment1 == a)
+        assert(head.Neck == neck and head.Neck.Attachment0 == b and head.Position == Vector3.yAxis*2)
+        assert(h:ReplaceBodyPartR15(kind,next), "already installed")
+        local clone = next:Clone()
+        assert(h:ReplaceBodyPartR15(kind,clone) and clone.Size == next.Size)
+        assert(head.Neck.Attachment0.Parent == clone and clone.Root.Part0 == root)
+    "#).exec()
+}
+
+#[test]
+fn humanoid_rig_binds_named_joint_once_and_replaces_a_root() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local m = Instance.new("Model", workspace)
+        local h = Instance.new("Humanoid", m)
+        h.RigType, h.AutomaticScalingEnabled = Enum.HumanoidRigType.R15, false
+        local r, p = Instance.new("Part", m), Instance.new("Part", m)
+        r.Name, p.Name = "HumanoidRootPart", "LowerTorso"
+        r.CFrame = CFrame.new(3,4,5)
+        local a,b = Instance.new("Attachment",r), Instance.new("Attachment",p)
+        a.Name, b.Name = "RootRigAttachment", "RootRigAttachment"
+        Instance.new("Folder",p).Name = "Root"
+        h:BuildRigFromAttachments()
+        local j = p:FindFirstChildOfClass("AnimationConstraint")
+        assert(j and j.Part0 == r and j.Part1 == p)
+        h:BuildRigFromAttachments()
+        local n = r:Clone()
+        n.CFrame = CFrame.identity
+        assert(h:ReplaceBodyPartR15(Enum.BodyPartR15.RootPart,n))
+        assert(h.RootPart == n and n.Position == Vector3.new(3,4,5))
+        assert(j.Part0 == n and #p:GetChildren() == 3)
+        assert(p:FindFirstChildOfClass("Folder").Name == "Root")
+    "#).exec()
+}
+
+#[test]
 fn animation_constraint_views_follow_live_attachments_and_reparenting() -> mlua::Result<()> {
     let lua = Lua::new();
     let world = fixture();

@@ -2162,6 +2162,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     seed_equipped_tools(lua, ctx);
     world::register_method(ctx, "Humanoid", "Move", humanoid_move);
     world::register_method(ctx, "Humanoid", "BuildRigFromAttachments", humanoid_rig::build);
+    world::register_method(ctx, "Humanoid", "ReplaceBodyPartR15", humanoid_rig::replace);
     world::register_method(ctx, "Humanoid", "MoveTo", humanoid_move_to);
     world::register_method(ctx, "Humanoid", "EquipTool", humanoid_equip_tool);
     world::register_method(ctx, "Humanoid", "UnequipTools", humanoid_unequip_tools);

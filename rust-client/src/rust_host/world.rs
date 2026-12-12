@@ -9365,7 +9365,7 @@ fn body_part_arg(ctx: &WorldRef, method: &str, args: MultiValue) -> mlua::Result
     Ok(id)
 }
 
-fn is_inside(ctx: &WorldRef, id: &str, ancestor: &str) -> bool {
+pub(super) fn is_inside(ctx: &WorldRef, id: &str, ancestor: &str) -> bool {
     let world = ctx.borrow();
     let mut current = world.nodes.parent(id).flatten();
     let mut hops = 0;
@@ -9409,6 +9409,13 @@ fn humanoid_get_limb(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> m
     enum_value(lua, ctx, "Limb", limb)
 }
 
+/// In Enum.BodyPartR15 order. RootPart has a different Instance name.
+pub(super) const R15_PARTS: [&str; 16] = [
+    "Head", "UpperTorso", "LowerTorso", "LeftFoot", "LeftLowerLeg", "LeftUpperLeg",
+    "RightFoot", "RightLowerLeg", "RightUpperLeg", "LeftHand", "LeftLowerArm", "LeftUpperArm",
+    "RightHand", "RightLowerArm", "RightUpperArm", "HumanoidRootPart",
+];
+
 /// Enum.BodyPartR15 for an R15 body part of this character; Unknown otherwise.
 fn humanoid_get_body_part_r15(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     let part = body_part_arg(ctx, "GetBodyPartR15", args)?;
@@ -9417,25 +9424,7 @@ fn humanoid_get_body_part_r15(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiVa
     let value = if !inside {
         17
     } else {
-        match name.as_str() {
-            "Head" => 0,
-            "UpperTorso" => 1,
-            "LowerTorso" => 2,
-            "LeftFoot" => 3,
-            "LeftLowerLeg" => 4,
-            "LeftUpperLeg" => 5,
-            "RightFoot" => 6,
-            "RightLowerLeg" => 7,
-            "RightUpperLeg" => 8,
-            "LeftHand" => 9,
-            "LeftLowerArm" => 10,
-            "LeftUpperArm" => 11,
-            "RightHand" => 12,
-            "RightLowerArm" => 13,
-            "RightUpperArm" => 14,
-            "HumanoidRootPart" => 15,
-            _ => 17,
-        }
+        R15_PARTS.iter().position(|&n| n == name).map_or(17, |i| i as u32)
     };
     enum_value(lua, ctx, "BodyPartR15", value)
 }

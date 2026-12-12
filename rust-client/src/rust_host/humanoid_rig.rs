@@ -32,11 +32,28 @@ struct Part {
     sockets: Vec<Socket>,
 }
 
-fn collect(ctx: &WorldRef, model: &str) -> Result<Vec<Part>> {
+fn collect(ctx: &WorldRef, model: &str, swap: Option<&Swap>) -> Result<Vec<Part>> {
     let w = ctx.borrow();
     let mut parts = Vec::new();
     let mut count = 0usize;
-    for id in world::world_descendants(&w, model) {
+    let mut ids = world::world_descendants(&w, model);
+    if let Some(s) = swap {
+        // Plan against the prospective tree before changing either parent.
+        let mut skip = world::world_descendants(&w, &s.old)
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
+        let nested = world::world_descendants(&w, &s.new);
+        skip.insert(s.new.clone());
+        skip.extend(nested.iter().cloned());
+        ids.retain(|id| !skip.contains(id));
+        let old = ids
+            .iter_mut()
+            .find(|id| **id == s.old)
+            .ok_or_else(|| err("missing character part"))?;
+        *old = s.new.clone();
+        ids.extend(nested);
+    }
+    for id in ids {
         if !w
             .nodes
             .class_name(&id)
@@ -128,7 +145,7 @@ fn collect(ctx: &WorldRef, model: &str) -> Result<Vec<Part>> {
     Ok(parts)
 }
 
-fn paint(ctx: &WorldRef, model: &str, parts: &[Part]) -> Vec<(String, Json)> {
+fn paint(ctx: &WorldRef, model: &str, parts: &[Part], swap: Option<&Swap>) -> Vec<(String, Json)> {
     let w = ctx.borrow();
     let Some(colors) = w
         .live_children(model)
@@ -140,7 +157,9 @@ fn paint(ctx: &WorldRef, model: &str, parts: &[Part]) -> Vec<(String, Json)> {
     parts
         .iter()
         .filter_map(|p| {
-            if w.nodes.live_parent(&p.id).as_deref() != Some(model) {
+            if w.nodes.live_parent(&p.id).as_deref() != Some(model)
+                && !swap.is_some_and(|s| s.new == p.id)
+            {
                 return None;
             }
             let property = match p.name.as_str() {
@@ -226,11 +245,24 @@ fn put(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Json) -> Result<()
     }
     Ok(())
 }
+fn named_child_of_class(ctx: &WorldRef, parent: &str, name: &str, class: &str) -> Option<String> {
+    let w = ctx.borrow();
+    let matches = |id: &String| {
+        w.nodes.is_live(id)
+            && w.nodes.name_matches(id, name)
+            && w.nodes
+                .class_name(id)
+                .is_some_and(|c| world::class_is_a_pub(c, class))
+    };
+    let first = w.first_child_named(parent, name)?;
+    if matches(&first) {
+        return Some(first);
+    }
+    w.live_children(parent).into_iter().find(matches)
+}
 impl Joint {
     fn publish(self, lua: &Lua, ctx: &WorldRef) -> Result<()> {
-        if let Some(old) =
-            child(ctx, &self.parent, &self.name).filter(|j| world::is_a(ctx, j, self.class))
-        {
+        if let Some(old) = named_child_of_class(ctx, &self.parent, &self.name, self.class) {
             for (key, value) in self.fields {
                 if key != "IsKinematic" {
                     put(lua, ctx, &old, &key, value)?;
@@ -250,6 +282,68 @@ impl Joint {
     }
 }
 
+struct Swap {
+    old: String,
+    new: String,
+    primary: bool,
+}
+
+pub(super) fn replace(
+    lua: &Lua,
+    ctx: &WorldRef,
+    humanoid: &str,
+    args: MultiValue,
+) -> Result<MultiValue> {
+    let slot = crate::rust_host::enums::cast_enum_arg(lua, "BodyPartR15", args.front(), 1)?;
+    let arg = args
+        .get(1)
+        .filter(|v| world::instance_belongs_to(v, ctx))
+        .ok_or_else(|| err("ReplaceBodyPartR15 expects a BasePart"))?;
+    let new = world::instance_id(arg)
+        .filter(|id| world::is_a(ctx, id, "BasePart"))
+        .ok_or_else(|| err("ReplaceBodyPartR15 expects a BasePart"))?;
+    let answer = |ok| Ok(MultiValue::from_vec(vec![mlua::Value::Boolean(ok)]));
+    let Some(&name) = world::R15_PARTS.get(slot as usize) else {
+        return answer(false);
+    };
+    let Some(model) = ctx
+        .borrow()
+        .nodes
+        .live_parent(humanoid)
+        .filter(|p| world::is_a(ctx, p, "Model"))
+    else {
+        return answer(false);
+    };
+    if enum_code(ctx, humanoid, "RigType") != Some(1)
+        || !ctx.borrow().nodes.is_live(&new)
+        || !ctx.borrow().nodes.name_matches(&new, name)
+        || world::parent_is_locked(lua, ctx, &new)
+        || world::is_inside(ctx, &model, &new)
+    {
+        return answer(false);
+    }
+    let Some(old) = named_child_of_class(ctx, &model, name, "BasePart") else {
+        return answer(false);
+    };
+    if old == new {
+        return answer(true);
+    }
+    if world::parent_is_locked(lua, ctx, &old)
+        || world::is_inside(ctx, &new, &old)
+        || world::is_inside(ctx, &old, &new)
+    {
+        return answer(false);
+    }
+    let primary = world::get_property(ctx, &model, "PrimaryPart")
+        .ok()
+        .and_then(|v| world::ref_id(&v))
+        .as_ref()
+        == Some(&old);
+    let swap = Swap { old, new, primary };
+    rebuild(lua, ctx, humanoid, &model, Some(&swap))?;
+    answer(true)
+}
+
 pub(super) fn build(
     lua: &Lua,
     ctx: &WorldRef,
@@ -262,8 +356,23 @@ pub(super) fn build(
         .live_parent(humanoid)
         .filter(|p| world::is_a(ctx, p, "Model"))
         .ok_or_else(|| err("Humanoid has no character model"))?;
+    rebuild(lua, ctx, humanoid, &model, None)?;
+    Ok(MultiValue::new())
+}
+
+fn rebuild(
+    lua: &Lua,
+    ctx: &WorldRef,
+    humanoid: &str,
+    model: &str,
+    swap: Option<&Swap>,
+) -> Result<()> {
     let root = world::ref_id(&world::get_property(ctx, humanoid, "RootPart")?)
+        .or_else(|| swap.map(|s| s.old.clone()))
         .ok_or_else(|| err("Humanoid has no HumanoidRootPart"))?;
+    let root = swap
+        .filter(|s| s.old == root)
+        .map_or(root.as_str(), |s| s.new.as_str());
     let r15 = enum_code(ctx, humanoid, "RigType") == Some(1);
     let upgraded = r15
         && ctx
@@ -272,19 +381,36 @@ pub(super) fn build(
             .get("StarterPlayer")
             .and_then(|id| enum_code(ctx, id, "AvatarJointUpgrade"))
             != Some(1);
-    let mut parts = collect(ctx, &model)?;
+    let mut parts = collect(ctx, model, swap)?;
     let root = parts
         .iter()
         .position(|p| p.id == root)
         .ok_or_else(|| err("Humanoid root is outside its character"))?;
     let links = tree(ctx, &parts, root);
-    let colors = paint(ctx, &model, &parts);
+    let colors = paint(ctx, model, &parts, swap);
     let mut targets = vec![None; parts.len()];
     targets[root] = Some(read_cframe_or_identity(ctx, &parts[root].id, "CFrame"));
     let mut joints = Vec::with_capacity(links.len());
     let mut writes = Vec::with_capacity(links.len());
+    let detached = swap
+        .and_then(|s| parts.iter().position(|p| p.id == s.new))
+        .filter(|i| *i != root && !links.iter().any(|l| l.child == *i));
+    if let Some(s) = swap.filter(|s| parts[root].id == s.new || detached.is_some()) {
+        let pose = read_cframe_or_identity(ctx, &s.old, "CFrame");
+        writes.push(world::PoseWrite {
+            id: s.new.clone(),
+            fields: part_fields(&pose)
+                .into_iter()
+                .map(|(k, v)| (k.into(), v))
+                .collect(),
+        });
+        targets[detached.unwrap_or(root)] = Some(pose);
+    }
     let scale = if r15 {
-        scale::Plan::prepare(ctx, humanoid, &mut parts, root, &links, &mut writes)?
+        let members = std::iter::once(root)
+            .chain(links.iter().map(|l| l.child))
+            .chain(detached);
+        scale::Plan::prepare(ctx, humanoid, &mut parts, members, &mut writes)?
     } else {
         scale::Plan::default()
     };
@@ -299,7 +425,7 @@ pub(super) fn build(
         } else {
             "Motor6D"
         };
-        let old = child(ctx, &to.id, name).filter(|j| world::is_a(ctx, j, class));
+        let old = named_child_of_class(ctx, &to.id, name, class);
         let mut pose = compose(targets[link.parent].as_ref().unwrap(), &a.frame);
         if let Some(j) = old {
             pose = compose(&pose, &read_cframe_or_identity(ctx, &j, "Transform"));
@@ -346,6 +472,13 @@ pub(super) fn build(
     }
     let changes = world::apply_pose_batch(ctx, &writes, false)?;
     scale.publish(lua, ctx)?;
+    if let Some(s) = swap {
+        world::set_property(lua, ctx, &s.new, "Parent", json!({"$ref":model}))?;
+        if s.primary {
+            put(lua, ctx, model, "PrimaryPart", json!({"$ref":s.new}))?;
+        }
+        world::set_property(lua, ctx, &s.old, "Parent", Json::Null)?;
+    }
     for (id, color) in colors {
         put(lua, ctx, &id, "Color", color)?;
     }
@@ -353,5 +486,5 @@ pub(super) fn build(
         joint.publish(lua, ctx)?;
     }
     world::pose_events(lua, ctx, changes)?;
-    Ok(MultiValue::new())
+    Ok(())
 }
