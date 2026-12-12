@@ -5587,6 +5587,9 @@ pub(crate) mod terrain_voxels {
                     guard.shrink_to(0);
                 }
             }
+            // Also notify on a partially completed edit. A failed bulk
+            // write may already have changed the cells under a body.
+            ctx.borrow_mut().nodes.note_terrain_edit(terrain_id);
             res.map(Some)
         })
     }

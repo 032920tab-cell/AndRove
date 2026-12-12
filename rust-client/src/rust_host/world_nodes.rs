@@ -456,6 +456,11 @@ impl NodeMap {
             log.ids.push(id.into());
         }
     }
+    /// Sparse voxels live outside the node payload. Notify readers of their
+    /// new geometry without materializing an overlay or dirtying hierarchy.
+    pub(crate) fn note_terrain_edit(&mut self, id: &str) {
+        self.bump_epoch_for(id);
+    }
     /// A mutation that may touch any node.
     fn bump_epoch_all(&mut self) {
         self.bump_epoch();

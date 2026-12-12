@@ -560,7 +560,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
             if !changed.contains(id) {
                 match w.nodes.class_name(id) {
                     None => removed = true,
-                    Some(class) if world::class_is_a_pub(class, "BasePart") => {
+                    Some(class) if class == "Terrain" || world::class_is_a_pub(class, "BasePart") => {
                         if let Some(id) = w.nodes.shared_id(id) {
                             changed.insert(id);
                         }
@@ -1480,7 +1480,7 @@ impl Default for SurfaceProps {
 }
 
 struct StaticCollider<'a> {
-    id: Option<&'a str>,
+    id: &'a str,
     character_ancestor: Option<&'a str>,
     bounds: Aabb3,
     surface: Option<SurfaceId>,
@@ -1800,7 +1800,7 @@ fn run_simulation(
                 }
                 if let Some(bounds) = read_terrain_bounds(ctx, id) {
                     colliders.push(StaticCollider {
-                        id: None,
+                        id,
                         character_ancestor: None,
                         bounds,
                         surface: None,
@@ -1814,7 +1814,7 @@ fn run_simulation(
         if let PartRead::Anchored { bounds, can_touch, collides } = read {
             if collides.is_some() {
                 colliders.push(StaticCollider {
-                    id: Some(id),
+                    id,
                     character_ancestor: if humanoid_by_root.is_empty() {
                         None
                     } else {
@@ -1922,7 +1922,7 @@ fn run_simulation(
                     );
                     if seen_cells.insert(cell_key) {
                         colliders.push(StaticCollider {
-                            id: None,
+                            id: tid,
                             character_ancestor: None,
                             bounds: Aabb3 { min, max },
                             surface: None,
@@ -2387,7 +2387,7 @@ fn run_simulation(
             let mut st = state_rc.borrow_mut();
             let sleeping = asm.grounded && !st.active_roots.contains(&asm.root_id)
                 && asm.humanoid_id.as_ref().is_none_or(|id| !st.active_humanoids.contains_key(id));
-            let floor_id = asm.floor_index.and_then(|index| colliders[index].id);
+            let floor_id = asm.floor_index.map(|index| colliders[index].id);
             if let Some(support) = floor_id.filter(|_| sleeping) {
                 if !st.sleeping.get(&asm.root_id).is_some_and(|old| {
                     old.support.as_ref() == support && old.humanoid == asm.humanoid_id
@@ -2442,11 +2442,11 @@ impl<'a> SweepContacts<'a> {
             self.first = None;
             self.ties.clear();
         }
-        if let Some(id) = col.id.filter(|_| col.can_touch) {
+        if col.can_touch {
             if self.first.is_none() {
-                self.first = Some(id);
+                self.first = Some(col.id);
             } else if self.ties.len() < MAX_ACTIVE_TOUCHES - 1 {
-                self.ties.push(id);
+                self.ties.push(col.id);
             }
         }
     }
@@ -3089,18 +3089,15 @@ fn insert_ordered_pair(set: &mut BTreeSet<(String, String)>, a: &str, b: &str) {
 
 fn assembly_ignores_part(
     asm: &SimulatedAssembly,
-    other_id: Option<&str>,
+    other_id: &str,
     no_collide: &HashMap<String, HashSet<String>>,
 ) -> bool {
     if no_collide.is_empty() {
         return false;
     }
-    let Some(oid) = other_id else {
-        return false;
-    };
     asm.members
         .iter()
-        .any(|m| no_collide.get(&m.id).is_some_and(|s| s.contains(oid)))
+        .any(|m| no_collide.get(&m.id).is_some_and(|s| s.contains(other_id)))
 }
 
 fn assemblies_ignore_collision(
@@ -7007,6 +7004,31 @@ mod tests {
             workspace:StepPhysics(0.3)
             assert(probe.Position.Y < 20 and crate.Position.Y < 24, "removed floors still collide")
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn sleeping_boxes_drop_on_terrain_removal_without_a_velocity_kick() {
+        for edit in ["workspace.Terrain:Clear()",
+            "workspace.Terrain:FillBlock(CFrame.new(0,22,0), Vector3.new(16,4,16), Enum.Material.Air)"] {
+            let (lua, ctx, sched) = setup_world(Vec::new());
+            lua.load(r#"
+                workspace.Terrain:FillBlock(CFrame.new(0,22,0), Vector3.new(16,4,16), Enum.Material.Grass)
+                box = Instance.new("Part", workspace)
+                box.Size = Vector3.new(2,2,2)
+                box.CFrame = CFrame.new(0,28,0)
+                box.CanTouch = false
+                box.AssemblyLinearVelocity = Vector3.new(0,-5,0)
+            "#).exec().unwrap();
+            pump_frames(&lua, &ctx, &sched, 30, 1./60.);
+            lua.load("assert(math.abs(box.Position.Y - 25) < 0.01)").exec().unwrap();
+            let state = ensure_state(&lua);
+            let before = state.borrow().runs;
+            pump_frames(&lua, &ctx, &sched, 8, 1./60.);
+            assert_eq!(state.borrow().runs, before, "terrain support did not sleep");
+            lua.load(edit).exec().unwrap();
+            pump_frames(&lua, &ctx, &sched, 40, 1./60.);
+            lua.load("assert(math.abs(box.Position.Y - 1) < 0.01, 'hovering at '..box.Position.Y)").exec().unwrap();
+        }
     }
 
     #[test]
