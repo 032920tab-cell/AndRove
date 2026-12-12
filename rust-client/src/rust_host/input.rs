@@ -434,7 +434,7 @@ fn action_with_origin(
     if let Some(kind) = action
         .get("kind")
         .and_then(Json::as_str)
-        .filter(|k| matches!(*k, "click" | "pointer_down" | "pointer_up"))
+        .filter(|k| matches!(*k, "click" | "pointer_down" | "pointer_up" | "pointer_cancel"))
     {
         pointer_action(lua, ctx, action)?;
         let phase = if kind == "pointer_down" {
@@ -1097,13 +1097,32 @@ fn check_vector(value: &Json, n: usize, name: &str) -> mlua::Result<()> {
     Ok(())
 }
 
+fn finish_button_click(lua: &Lua, ctx: &WorldRef, id: &str, input: &str) -> mlua::Result<()> {
+    super::signals::fire(lua, ctx, id, "MouseButton1Click", MultiValue::new())?;
+    // Active controls Activated, not the low-level press/release signals.
+    if gui::button_active(ctx, id) {
+        super::signals::fire(
+            lua,
+            ctx,
+            id,
+            "Activated",
+            MultiValue::from_vec(vec![world::instance(lua, ctx, input)?, Value::Integer(1)]),
+        )?;
+    }
+    Ok(())
+}
+
 fn pointer_action(lua: &Lua, ctx: &WorldRef, payload: &Json) -> mlua::Result<()> {
     let kind = payload.get("kind").and_then(Json::as_str).unwrap_or("");
     let id = payload
         .get("id")
         .and_then(Json::as_str)
         .ok_or_else(|| mlua::Error::RuntimeError("GUI target required".into()))?;
-    if payload.as_object().is_none_or(|o| o.len() != 2) || !world::is_a(ctx, id, "GuiObject") {
+    let cancel = kind == "pointer_cancel";
+    let release = cancel || kind == "pointer_up";
+    if payload.as_object().is_none_or(|o| o.len() != 2)
+        || (!release && !world::is_a(ctx, id, "GuiObject"))
+    {
         return Err(mlua::Error::RuntimeError(
             "invalid local GUI pointer action".into(),
         ));
@@ -1114,11 +1133,7 @@ fn pointer_action(lua: &Lua, ctx: &WorldRef, payload: &Json) -> mlua::Result<()>
                 "GUI target is not an interactable button".into(),
             ));
         }
-        if world::get_property(ctx, id, "Interactable")
-            .ok()
-            .and_then(|v| v.as_bool())
-            == Some(false)
-        {
+        if !gui::interactable(ctx, id) {
             return Err(mlua::Error::RuntimeError("GUI target is disabled".into()));
         }
         let bounds = gui::layout_bounds(ctx, id).map_err(mlua::Error::RuntimeError)?;
@@ -1138,14 +1153,7 @@ fn pointer_action(lua: &Lua, ctx: &WorldRef, payload: &Json) -> mlua::Result<()>
             "MouseButton1Up",
             MultiValue::from_vec(vec![Value::Number(x), Value::Number(y)]),
         )?;
-        super::signals::fire(lua, ctx, id, "MouseButton1Click", MultiValue::new())?;
-        super::signals::fire(
-            lua,
-            ctx,
-            id,
-            "Activated",
-            MultiValue::from_vec(vec![world::instance(lua, ctx, &input)?, Value::Integer(1)]),
-        )?;
+        finish_button_click(lua, ctx, id, &input)?;
         let service = ctx
             .borrow()
             .services
@@ -1165,7 +1173,7 @@ fn pointer_action(lua: &Lua, ctx: &WorldRef, payload: &Json) -> mlua::Result<()>
         return Ok(());
     }
     let down = kind == "pointer_down";
-    if kind != "pointer_down" && kind != "pointer_up" {
+    if !down && !release {
         return Err(mlua::Error::RuntimeError(
             "unsupported GUI pointer action".into(),
         ));
@@ -1176,13 +1184,7 @@ fn pointer_action(lua: &Lua, ctx: &WorldRef, payload: &Json) -> mlua::Result<()>
         state.gui_pointer_target.clone()
     };
     if down {
-        if !gui::is_visible(ctx, id)
-            || current.is_some()
-            || world::get_property(ctx, id, "Interactable")
-                .ok()
-                .and_then(|v| v.as_bool())
-                == Some(false)
-        {
+        if !gui::is_visible(ctx, id) || current.is_some() || !gui::interactable(ctx, id) {
             return Err(mlua::Error::RuntimeError(
                 "GUI target is unavailable for pointer input".into(),
             ));
@@ -1202,7 +1204,13 @@ fn pointer_action(lua: &Lua, ctx: &WorldRef, payload: &Json) -> mlua::Result<()>
         (pos[0], pos[1])
     } else {
         let state = state(lua)?;
-        let state = state.borrow();
+        let mut state = state.borrow_mut();
+        // A validated release consumes the capture even if the control was
+        // removed between frames, or a release callback fails.
+        state.gui_pointer_target = None;
+        if !world::is_a(ctx, id, "GuiObject") {
+            return Ok(());
+        }
         (state.gui_pointer_position[0], state.gui_pointer_position[1])
     };
     if down {
@@ -1212,7 +1220,14 @@ fn pointer_action(lua: &Lua, ctx: &WorldRef, payload: &Json) -> mlua::Result<()>
             release_textbox(lua, ctx, &focused, false)?;
         }
     }
-    let input = write_pointer_input(ctx, if down { "Begin" } else { "End" }, x, y)?;
+    let phase = if down {
+        "Begin"
+    } else if cancel {
+        "Cancel"
+    } else {
+        "End"
+    };
+    let input = write_pointer_input(ctx, phase, x, y)?;
     super::signals::fire(
         lua,
         ctx,
@@ -1232,21 +1247,8 @@ fn pointer_action(lua: &Lua, ctx: &WorldRef, payload: &Json) -> mlua::Result<()>
             },
             MultiValue::from_vec(vec![Value::Number(x), Value::Number(y)]),
         )?;
-        if !down
-            && gui::is_visible(ctx, id)
-            && world::get_property(ctx, id, "Interactable")
-                .ok()
-                .and_then(|v| v.as_bool())
-                != Some(false)
-        {
-            super::signals::fire(lua, ctx, id, "MouseButton1Click", MultiValue::new())?;
-            super::signals::fire(
-                lua,
-                ctx,
-                id,
-                "Activated",
-                MultiValue::from_vec(vec![world::instance(lua, ctx, &input)?, Value::Integer(1)]),
-            )?;
+        if !down && !cancel && gui::is_visible(ctx, id) && gui::interactable(ctx, id) {
+            finish_button_click(lua, ctx, id, &input)?;
         }
     }
     let service = ctx
@@ -1262,13 +1264,9 @@ fn pointer_action(lua: &Lua, ctx: &WorldRef, payload: &Json) -> mlua::Result<()>
         &input,
         "MouseButton1",
         "None",
-        if down { "Begin" } else { "End" },
+        phase,
         false,
     )?;
-    if !down {
-        let state = state(lua)?;
-        state.borrow_mut().gui_pointer_target = None;
-    }
     Ok(())
 }
 

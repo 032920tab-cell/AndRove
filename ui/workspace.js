@@ -425,7 +425,8 @@ window.addEventListener("rove:workspace", () => {
                 if(g.class==='TextBox')bindTextBox(entry);
             }
             const e=entry.element,[x,y,w,h,angle]=g.box;
-            if(g.class==='ImageButton')e.disabled=g.imageButtonEnabled===false;
+            if(g.class==='ImageButton'||g.class==='TextButton')
+                e.disabled=g.buttonEnabled===false||g.imageButtonEnabled===false;
             e.dataset.pointerTarget=g.pointerTarget||'';e.classList.toggle('interactive',!!g.interactive);
             e.setAttribute('aria-label',String(g.contentText||g.text||g.name));
             e.style.left=x+'px';e.style.top=y+'px';e.style.width=w+'px';e.style.height=h+'px';e.style.transform='rotate('+angle+'deg)';

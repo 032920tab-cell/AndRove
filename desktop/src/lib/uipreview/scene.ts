@@ -99,7 +99,7 @@ export class GuiScene {
   private nextGradient = 0;
   private images = new Map<string, Promise<string | null>>();
   private imageUrls = new Set<string>();
-  private pointer: { id: string; target: string; pointerId: number } | null = null;
+  private pointer: { id: string; target: string; pointerId: number; started: Promise<boolean> } | null = null;
   private actionTail: Promise<unknown> = Promise.resolve();
   private wheelQueue: GuiAction[] = [];
   private wheelBusy = false;
@@ -175,15 +175,17 @@ export class GuiScene {
   // ---------- actions ----------
 
   /** Ordered: pointer down/up and clicks must reach the client in the order they happened. */
-  private queueAction(action: GuiAction): Promise<boolean> {
+  private queueAction(action: GuiAction, started?: Promise<boolean>): Promise<boolean> {
     const run = this.actionTail.then(async () => {
-      if (this.disposed) return false;
+      // A successful down needs a matching release even if the scene closes
+      // while its request is in flight. Never release a rejected press.
+      if (started ? !(await started) : this.disposed) return false;
       try {
-        this.o.onAction?.(action);
+        if (!this.disposed) this.o.onAction?.(action);
         await this.o.send(action);
         return true;
       } catch (e) {
-        this.o.onError(errorMessage(e));
+        if (!this.disposed) this.o.onError(errorMessage(e));
         return false;
       }
     });
@@ -195,29 +197,39 @@ export class GuiScene {
 
   private onPointerDown(entry: Entry, event: PointerEvent) {
     const target = entry.element.dataset.pointerTarget;
-    if (!target || event.button !== 0 || this.pointer || !this.o.enabled()) return;
-    this.pointer = { id: entry.frame?.id ?? "", target, pointerId: event.pointerId };
+    if (!target || event.button !== 0 || this.pointer || !this.o.enabled() ||
+        entry.element.inert || entry.element.matches(":disabled")) return;
+    const started = this.queueAction({ id: target, kind: "pointer_down" });
+    this.pointer = { id: entry.frame?.id ?? "", target, pointerId: event.pointerId, started };
     // Capture so the release reaches us even off the button; a TextBox keeps the
     // browser's own caret and selection dragging instead.
     if (entry.element.tagName !== "TEXTAREA") {
       try { entry.element.setPointerCapture(event.pointerId); } catch { /* element detached */ }
     }
-    void this.queueAction({ id: target, kind: "pointer_down" });
   }
 
   private onPointerUp = (event: PointerEvent) => {
     const pointer = this.pointer;
     if (!pointer || pointer.pointerId !== event.pointerId) return;
-    this.pointer = null;
-    void this.queueAction({ id: pointer.target, kind: "pointer_up" });
+    // Pointer capture retargets the event even outside the button. Ask the
+    // browser which visible element (including its clip path) is under it.
+    const element = this.nodes.get(pointer.id)?.element;
+    const inside = event.type === "pointerup" && this.o.enabled() && element &&
+      !element.inert && element.dataset.pointerTarget === pointer.target &&
+      element.contains(document.elementFromPoint(event.clientX, event.clientY));
+    this.finishPointer(!!inside);
   };
 
-  /** Release a held pointer (tab hidden, client switched) so the client's button isn't stuck down. */
-  releasePointer() {
+  private finishPointer(inside: boolean) {
     const pointer = this.pointer;
     this.pointer = null;
-    if (pointer) void this.queueAction({ id: pointer.target, kind: "pointer_up" });
+    if (pointer) void this.queueAction({
+      id: pointer.target, kind: inside ? "pointer_up" : "pointer_cancel",
+    }, pointer.started);
   }
+
+  /** Losing focus or switching clients cancels the press without activating the button. */
+  releasePointer() { this.finishPointer(false); }
 
   // ---------- wheel (gui-scroll.js) ----------
 
@@ -646,7 +658,9 @@ export class GuiScene {
       const entry = this.nodes.get(g.id) ?? this.create(g);
       entry.frame = g;
       const e = entry.element, [x, y, w, h, angle] = g.box;
-      if (g.class === "ImageButton") (e as HTMLButtonElement).disabled = g.imageButtonEnabled === false;
+      if (g.class === "ImageButton" || g.class === "TextButton") {
+        (e as HTMLButtonElement).disabled = g.buttonEnabled === false || g.imageButtonEnabled === false;
+      }
       e.dataset.pointerTarget = g.pointerTarget || "";
       e.classList.toggle("interactive", !!g.interactive);
       e.classList.toggle("scrollable", Boolean(g.scrollTarget || g.wheelTarget));
@@ -657,6 +671,8 @@ export class GuiScene {
       e.style.height = `${h}px`;
       e.style.transform = `rotate(${angle}deg)`;
       applyClip(e, g);
+      if (this.pointer?.id === g.id && (e.inert || e.matches(":disabled") ||
+          this.pointer.target !== e.dataset.pointerTarget)) this.releasePointer();
       // Background alpha must not fade text or children.
       e.style.borderRadius = `${Math.max(0, Math.min(w / 2, h / 2, finite(g.cornerRadius)))}px`;
       e.style.zIndex = String(Number.isInteger(g.paintOrder) ? g.paintOrder :
@@ -679,6 +695,7 @@ export class GuiScene {
     }
     for (const [id, entry] of this.nodes)
       if (!seen.has(id)) {
+        if (this.pointer?.id === id) this.releasePointer();
         if (entry.image) clearImage(entry);
         this.removeEntry(entry);
         this.nodes.delete(id);
@@ -690,7 +707,7 @@ export class GuiScene {
   clear(assets = false) {
     this.generation++;
     this.wheelQueue = [];
-    this.pointer = null;
+    this.releasePointer();
     this.fonts.clear();
     clearMeasurer();
     this.textFocus.mirroring = true;

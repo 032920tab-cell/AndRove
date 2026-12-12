@@ -50,6 +50,7 @@ export interface GuiNode {
   /** CanvasGroup mask, already intersected with any rectangular ancestor clip. */
   clipPolygon?: [number, number][] | null;
   interactive?: boolean;
+  buttonEnabled?: boolean;
   pointerTarget?: string | null;
   background?: Color3;
   backgroundTransparency?: number;

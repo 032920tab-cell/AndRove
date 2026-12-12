@@ -710,7 +710,9 @@ fn validate_gui(value: &Value) -> Result<(), HttpError> {
         "text_blur" => vec!["id", "kind", "revision", "submitted"],
         "wheel" => vec!["id", "kind", "delta", "position", "steps"],
         "scroll" => vec!["id", "kind", "delta"],
-        "click" | "text_focus" | "pointer_down" | "pointer_up" => vec!["id", "kind"],
+        "click" | "text_focus" | "pointer_down" | "pointer_up" | "pointer_cancel" => {
+            vec!["id", "kind"]
+        }
         _ => return Err(HttpError::bad_request("Invalid GUI action")),
     };
     let selection =

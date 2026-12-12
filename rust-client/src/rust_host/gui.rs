@@ -3509,6 +3509,14 @@ fn apply_table_cell_layout(
     Ok(())
 }
 
+pub(super) fn button_active(ctx: &WorldRef, id: &str) -> bool {
+    read_bool(ctx, id, "Active", true)
+}
+
+pub(super) fn interactable(ctx: &WorldRef, id: &str) -> bool {
+    read_bool(ctx, id, "Interactable", true)
+}
+
 pub fn is_visible(ctx: &WorldRef, id: &str) -> bool {
     let world = ctx.borrow();
     let local_player_id = world.snapshot.get("local_player").and_then(Json::as_str);
@@ -5895,14 +5903,19 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
             let clip = &hit.clip;
             let name = header_name_string(ctx, &id);
             let text = prop(ctx, &id, "Text", json!(""));
+            let button = world::is_a(ctx, &id, "GuiButton");
+            let enabled = button && interactable(ctx, &id);
             let mut gui = json!({"id":id,"class":cls,"name":name,"box":[b.x,b.y,b.w,b.h,b.rotation],
                 "background":prop(ctx,&id,"BackgroundColor3",json!({"$color3":[1,1,1]})),
                 "backgroundTransparency":prop(ctx,&id,"BackgroundTransparency",json!(0)),"z":prop(ctx,&id,"ZIndex",json!(1)),
                 "text":text.clone(),"textColor":prop(ctx,&id,"TextColor3",json!({"$color3":[0,0,0]})),
                 "textSize":prop(ctx,&id,"TextSize",json!(14)),"textScaled":prop(ctx,&id,"TextScaled",json!(false)),
                 "textTransparency":prop(ctx,&id,"TextTransparency",json!(0)),"image":prop(ctx,&id,"Image",json!("")),
-                "imageTransparency":prop(ctx,&id,"ImageTransparency",json!(0)),"interactive":cls=="TextBox"||world::is_a(ctx,&id,"GuiButton"),
-                "pointerTarget":if world::is_a(ctx,&id,"GuiButton"){id.clone()}else{String::new()},"textEditable":prop(ctx,&id,"TextEditable",json!(true))});
+                "imageTransparency":prop(ctx,&id,"ImageTransparency",json!(0)),"interactive":cls=="TextBox"||button,
+                "pointerTarget":if enabled {id.as_str()} else {""},"textEditable":prop(ctx,&id,"TextEditable",json!(true))});
+            if button && !enabled {
+                gui["buttonEnabled"] = json!(false);
+            }
             if matches!(cls.as_str(), "TextLabel" | "TextButton" | "TextBox") {
                 gui["textWrapped"] = prop(ctx, &id, "TextWrapped", json!(false));
                 gui["lineHeight"] = prop(ctx, &id, "LineHeight", json!(1));
@@ -5974,7 +5987,7 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
             if cls == "ImageButton" {
                 gui["imageHover"] = prop(ctx, &id, "HoverImage", json!(""));
                 gui["imagePressed"] = prop(ctx, &id, "PressedImage", json!(""));
-                gui["imageButtonEnabled"] = prop(ctx, &id, "Interactable", json!(true));
+                gui["imageButtonEnabled"] = json!(enabled);
                 if !gui["imageHover"].as_str().unwrap_or("").is_empty()
                     || !gui["imagePressed"].as_str().unwrap_or("").is_empty()
                 {

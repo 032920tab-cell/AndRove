@@ -723,6 +723,74 @@ fn rotated_children_measure_in_layout_space_in_an_automatically_sized_frame() {
 }
 
 #[test]
+fn canceling_a_button_releases_the_press_without_clicking_and_active_only_gates_activated() {
+    let (lua, ctx, sched) = setup_lua_gui_world();
+    lua.load(r#"
+        local pg = game:GetService("Players").tester.PlayerGui
+        local screen = Instance.new("ScreenGui", pg)
+        button = Instance.new("TextButton", screen)
+        button.Name = "Press"
+        button.Size = UDim2.fromOffset(120, 40)
+        down, ended, clicks, activated = 0, 0, 0, 0
+        button.InputBegan:Connect(function() down += 1 end)
+        button.InputEnded:Connect(function() ended += 1 end)
+        button.MouseButton1Click:Connect(function() clicks += 1 end)
+        button.Activated:Connect(function() activated += 1 end)
+    "#).exec().unwrap();
+    let frame = render_view(&ctx, false).unwrap();
+    let id = frame["gui"][0]["id"].as_str().unwrap();
+    let send = |kind: &str| {
+        let action = json!({"kind":kind, "id":id});
+        crate::ui_server::validate_request("/api/runtime/gui", action.clone()).unwrap();
+        super::super::input::action(&lua, &ctx, &action)
+    };
+    let drain = || {
+        for _ in 0..4 {
+            let step = super::super::scheduler::step(
+                &lua, &sched, std::time::Instant::now(), std::time::Duration::from_millis(100),
+            );
+            assert!(step.errors.is_empty(), "{:?}", step.errors);
+        }
+        lua.load("return down, ended, clicks, activated").eval::<(i32, i32, i32, i32)>().unwrap()
+    };
+    send("pointer_down").unwrap();
+    assert!(send("pointer_down").is_err());
+    assert!(super::super::input::action(&lua, &ctx, &json!({
+        "kind":"pointer_cancel", "id":"not-the-held-button"
+    })).is_err());
+    assert!(crate::ui_server::validate_request("/api/runtime/gui", json!({
+        "kind":"pointer_cancel", "id":id, "other":true
+    })).is_err());
+    send("pointer_cancel").unwrap();
+    assert_eq!(drain(), (1, 1, 0, 0));
+    assert!(send("pointer_up").is_err());
+    send("pointer_down").unwrap();
+    send("pointer_up").unwrap();
+    assert_eq!(drain(), (2, 2, 1, 1));
+    lua.load("button.Active = false").exec().unwrap();
+    send("pointer_down").unwrap();
+    send("pointer_up").unwrap();
+    send("click").unwrap();
+    assert_eq!(drain(), (3, 3, 3, 1));
+    lua.load("button.Interactable = false").exec().unwrap();
+    assert!(send("pointer_down").is_err());
+    assert!(send("click").is_err());
+    assert_eq!(drain(), (3, 3, 3, 1));
+    let frame = render_view(&ctx, false).unwrap();
+    assert_eq!(frame["gui"][0]["buttonEnabled"], false);
+    assert_eq!(frame["gui"][0]["pointerTarget"], "");
+    lua.load("button.Interactable = true; button.Active = true").exec().unwrap();
+    send("pointer_down").unwrap();
+    lua.load("button.Visible = false").exec().unwrap();
+    send("pointer_up").unwrap();
+    assert_eq!(drain(), (4, 4, 3, 1));
+    lua.load("button.Visible = true").exec().unwrap();
+    send("pointer_down").unwrap();
+    send("pointer_up").unwrap();
+    assert_eq!(drain(), (5, 5, 4, 2));
+}
+
+#[test]
 fn textbox_capture_focus_release_focus_and_is_focused_fire_signals_coherently() {
     let (lua, ctx, sched) = setup_lua_gui_world();
     lua.load(
