@@ -1,7 +1,6 @@
 //! Joint offsets move a rooted branch; motor targets wait for the simulation phase.
 use super::*;
 use crate::rust_host::joint_graph::{Graph, Scope};
-use sha2::Digest;
 
 #[path = "joint_animation.rs"]
 mod animation;
