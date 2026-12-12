@@ -269,6 +269,11 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
             let Some(&index) = scan.set.get(id) else { return };
             let Some(&slot) = scene.slots.get(index) else { return };
             match (slot, read_bool(ctx, id, "Anchored")) {
+                // A moving decoration is still absent from both sweeps.
+                // Sample its new bounds only when it starts participating.
+                (PartSlot::Omitted, Some(true))
+                    if read_bool(ctx, id, "CanCollide") != Some(true)
+                        && read_bool(ctx, id, "CanTouch") == Some(false) => {}
                 (PartSlot::Dynamic, Some(false)) => {}
                 (PartSlot::Fixed(i), Some(true)) => {
                     if let Some(part) = fixed_part(ctx, scan, &scan.parts[index].0, &mut st.surfaces) {
@@ -7262,6 +7267,35 @@ mod tests {
         lua.load("box.Anchored = false; workspace:StepPhysics(1/60)").exec().unwrap();
         assert_eq!(sample().dynamic.len(), 1);
         assert_eq!(sample().fixed.len(), 1);
+    }
+
+    #[test]
+    fn decorative_edits_reuse_scenery_but_a_solid_platform_stops_the_fall() {
+        let (lua, ctx, _) = setup_world(Vec::new());
+        lua.load(r#"
+            prop = Instance.new("Part", workspace)
+            prop.Anchored = true
+            prop.Size = Vector3.new(10,2,10)
+            prop.CanCollide, prop.CanTouch = false, false
+            box = Instance.new("Part", workspace)
+            box.CFrame = CFrame.new(0,18,0)
+            box.Size = Vector3.new(2,2,2)
+            box.AssemblyLinearVelocity = Vector3.new(0,-1,0)
+        "#).exec().unwrap();
+        step_auto(&lua, &ctx, 1./60.).unwrap();
+        let state = ensure_state(&lua);
+        let scene = state.borrow().scene.clone().unwrap();
+        assert_eq!(scene.fixed.len(), 1);
+        lua.load("prop.CFrame = CFrame.new(0,9,0)").exec().unwrap();
+        step_auto(&lua, &ctx, 1./60.).unwrap();
+        assert!(Rc::ptr_eq(&scene, state.borrow().scene.as_ref().unwrap()),
+            "rebuilt scenery for an animated decoration");
+        lua.load("prop.CanCollide = true").exec().unwrap();
+        for _ in 0..40 {
+            step_auto(&lua, &ctx, 1./60.).unwrap();
+        }
+        lua.load("assert(math.abs(box.Position.Y - 11) < 0.01)").exec().unwrap();
+        assert_eq!(state.borrow().scene.as_ref().unwrap().fixed.len(), 2);
     }
 
     #[test]
