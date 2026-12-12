@@ -70,6 +70,31 @@ checksum += #pg:GetGuiObjectsAtPosition(180, 180)
 screen.Enabled = false
 assert(top(180, 180) ~= masked, "disabled screen")
 screen:Destroy()
-assert(frames == 28 and checksum == 307, "workload changed")
+
+local folder = Instance.new("Folder", pg)
+local nested = Instance.new("ScreenGui", Instance.new("Folder", folder))
+local ok = control("TextButton", nested, 45, 15, 60, 30)
+frame()
+assert(top(60, 25) == ok, "screen in nested folders")
+folder.Parent = nil
+assert(top(60, 25) ~= ok, "detached menu")
+folder.Parent = pg
+assert(top(60, 25) == ok, "reattached menu")
+folder:Destroy()
+
+-- A preview frame has a limited row budget; game queries return every match.
+local stack = Instance.new("ScreenGui", pg)
+local bottom, highest
+for i = 1, 605 do
+    local row = control("Frame", stack, 30, 30, 40, 40)
+    if i == 1 then bottom = row end
+    highest = row
+end
+frame()
+local all = pg:GetGuiObjectsAtPosition(50, 50)
+assert(#all == 605 and all[1] == highest and all[605] == bottom, "truncated hit list: "..#all)
+checksum += #all
+stack:Destroy()
+assert(frames == 30 and checksum == 912, "workload changed")
 print('ROVE_BENCH_WORK {"frames":'..frames..',"checksum":'..checksum..'}')
 return checksum

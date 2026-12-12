@@ -1710,6 +1710,24 @@ fn box_for_scratch(
     Ok(b)
 }
 
+// A folder organizes screens without adding a viewport, transform or inset.
+fn screen_is_attached(world: &world::World, id: &str) -> bool {
+    let mut next = world.nodes.parent(id).flatten();
+    for _ in 1..MAX_DEPTH {
+        let Some(parent) = next else { break };
+        match world.nodes.class_name(&parent) {
+            Some("Folder") => next = world.nodes.parent(&parent).flatten(),
+            Some("CoreGui") => return true,
+            Some("PlayerGui") => {
+                let player = world.snapshot.get("local_player").and_then(Json::as_str);
+                return player.is_some() && world.nodes.parent(&parent).flatten().as_deref() == player;
+            }
+            _ => break,
+        }
+    }
+    false
+}
+
 fn compute_box_uncached(
     ctx: &WorldRef,
     id: &str,
@@ -1722,17 +1740,7 @@ fn compute_box_uncached(
     let is_screen_gui = class_is(ctx, id, "ScreenGui");
     let mut b = Box2::default();
     if is_screen_gui {
-        let attached = {
-            let world = ctx.borrow();
-            let p = world.nodes.parent(id).flatten();
-            let lp = world.snapshot.get("local_player").and_then(Json::as_str);
-            p.as_deref().is_some_and(|p| {
-                let p_cls = world.nodes.class_name(p);
-                p_cls == Some("CoreGui")
-                    || (p_cls == Some("PlayerGui")
-                        && world.nodes.parent(p).flatten().as_deref() == lp)
-            })
-        };
+        let attached = screen_is_attached(&ctx.borrow(), id);
         if attached {
             ensure_modifiers(ctx, id, shared_id, scratch);
             let screen_scale = scratch
@@ -4074,11 +4082,23 @@ fn collect_layers(
         point,
         clip_rotated: clips_rotated_children(ctx),
     };
-    let screens = roots
+    let mut stack: Vec<_> = roots
         .iter()
+        .rev()
         .filter(|root| read_bool(ctx, root, "Enabled", true) && read_bool(ctx, root, "Visible", true))
-        .flat_map(|root| ctx.borrow().live_children(root));
-    for (screen_order, screen) in screens.enumerate() {
+        .flat_map(|root| ctx.borrow().live_children(root).into_iter().rev())
+        .map(|child| (child, 2))
+        .collect();
+    let mut screen_order = 0;
+    while let Some((screen, depth)) = stack.pop() {
+        if depth >= MAX_DEPTH {
+            continue;
+        }
+        if class_is(ctx, &screen, "Folder") {
+            let children = ctx.borrow().live_children(&screen);
+            stack.extend(children.into_iter().rev().map(|child| (child, depth + 1)));
+            continue;
+        }
         if !class_is(ctx, &screen, "ScreenGui") || !read_bool(ctx, &screen, "Enabled", true) {
             continue;
         }
@@ -4091,7 +4111,8 @@ fn collect_layers(
             z_behavior: read_enum(ctx, &screen, "ZIndexBehavior", 0),
         };
         let shared = shared_id_for(ctx, &screen);
-        collect_gui_hits(ctx, &shared, pass, scratch, layer, &GuiClip::default(), 2);
+        collect_gui_hits(ctx, &shared, pass, scratch, layer, &GuiClip::default(), depth);
+        screen_order += 1;
     }
     let paths = &scratch.hit_paths;
     scratch.hits.sort_by(|a, b| {
@@ -4139,13 +4160,14 @@ fn gui_objects_at_position(
     let px = coord(&arg0)?;
     let py = coord(&arg1)?;
     let disp = DisplayInfo::from_world(&ctx.borrow());
-    let array = lua.create_table()?;
-    with_layout_scratch(|scratch| -> mlua::Result<()> {
+    let array = with_layout_scratch(|scratch| -> mlua::Result<mlua::Table> {
         collect_layers(ctx, &[id.to_owned()], disp, Some([px, py]), scratch);
-        for (index, hit) in scratch.hits.iter().rev().take(MAX_GUI).enumerate() {
-            array.set(index + 1, world::instance(lua, ctx, &hit.id)?)?;
+        // MAX_GUI is a transport limit, not a limit on the game's query.
+        let array = lua.create_table_with_capacity(scratch.hits.len(), 0)?;
+        for (index, hit) in scratch.hits.iter().rev().enumerate() {
+            array.raw_set(index + 1, world::instance(lua, ctx, &hit.id)?)?;
         }
-        Ok(())
+        Ok(array)
     })?;
     let mut out = mlua::MultiValue::new();
     out.push_back(mlua::Value::Table(array));

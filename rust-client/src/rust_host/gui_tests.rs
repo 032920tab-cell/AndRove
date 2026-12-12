@@ -388,6 +388,60 @@ fn get_gui_objects_at_position_sorts_display_order_zindex_behavior_and_creation_
 }
 
 #[test]
+fn folder_organized_screens_move_in_and_out_of_the_local_display() {
+    let (lua, ctx, _) = setup_lua_gui_world();
+    lua.load(r#"
+        pg = game:GetService("Players").tester.PlayerGui
+        folder = Instance.new("Folder", pg)
+        local category = Instance.new("Folder", folder)
+        screen = Instance.new("ScreenGui", category)
+        button = Instance.new("TextButton", screen)
+        button.Size = UDim2.fromOffset(100, 50)
+        assert(pg:GetGuiObjectsAtPosition(20,20)[1] == button, "folder screen")
+    "#).exec().unwrap();
+    let frame = render_view(&ctx, false).unwrap();
+    let id = frame["gui"][0]["id"].as_str().unwrap();
+    assert_eq!(layout_bounds(&ctx, id).unwrap(), [0., 0., 100., 50., 0.]);
+    lua.load(r#"
+        folder.Parent = game:GetService("StarterGui")
+        assert(#pg:GetGuiObjectsAtPosition(20,20) == 0)
+    "#).exec().unwrap();
+    assert!(layout_bounds(&ctx, id).is_err());
+    assert_eq!(render_view(&ctx, false).unwrap()["gui"], json!([]));
+    lua.load(r#"
+        folder.Parent = pg
+        screen.Enabled = false
+        assert(#pg:GetGuiObjectsAtPosition(20,20) == 0)
+        screen.Enabled = true
+        assert(pg:GetGuiObjectsAtPosition(20,20)[1] == button)
+    "#).exec().unwrap();
+    assert_eq!(render_view(&ctx, false).unwrap()["gui"][0]["id"], id);
+}
+
+#[test]
+fn game_hit_lists_do_not_inherit_the_preview_row_limit() {
+    let (lua, ctx, _) = setup_lua_gui_world();
+    lua.globals().set("count", MAX_GUI + 5).unwrap();
+    lua.load(r#"
+        local pg = game:GetService("Players").tester.PlayerGui
+        local screen = Instance.new("ScreenGui", pg)
+        local bottom, top
+        for i = 1, count do
+            top = Instance.new("Frame", screen)
+            top.Size = UDim2.fromOffset(32, 32)
+            top.Name = tostring(i)
+            if i == 1 then bottom = top end
+        end
+        local all = pg:GetGuiObjectsAtPosition(10, 10)
+        assert(#all == count, "only returned "..#all)
+        assert(all[1] == top and all[count] == bottom)
+    "#).exec().unwrap();
+    let frame = render_view(&ctx, false).unwrap();
+    assert_eq!(frame["gui"].as_array().unwrap().len(), MAX_GUI);
+    assert_eq!(frame["skippedGui"], 5);
+}
+
+#[test]
 fn scrolling_frame_defaults_clip_in_sparse_snapshots_and_follow_canvas_motion() {
     let ctx = snapshot();
     let delta = json!({"version":1,"delta":true,"sequence":9,"actions":[
