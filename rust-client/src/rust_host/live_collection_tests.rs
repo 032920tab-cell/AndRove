@@ -15,7 +15,7 @@ fn setup() -> Result<(Lua, WorldRef, scheduler::SchedulerRef)> {
                 "nodes":[
                     {"id":"game","class_name":"DataModel","name":"game"},
                     {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
-                    {"id":"run","class_name":"RunService","name":"RunService","parent":"game","server_owned":false}
+                    {"id":"run","class_name":"RunService","name":"RunService","parent":"game","server_owned":true}
                 ]
             }),
             None,
@@ -299,7 +299,9 @@ fn member_signals_and_frame_callbacks_skip_departed_members() -> Result<()> {
             table.insert(events, p == a and child.Name or "wrong")
         end
         ticks = {}
+        local original = game:GetService("RunService")
         function c.OnHeartbeat(p,dt) ticks[p] = (ticks[p] or 0)+dt end
+        assert(original == game:GetService("RunService"), "collection replaced RunService")
         a.Transparency = 0.25
         a:SetAttribute("State",5)
         Instance.new("StringValue", a).Name = "Payload"

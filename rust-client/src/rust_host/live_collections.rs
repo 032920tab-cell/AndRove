@@ -308,8 +308,14 @@ impl Collection {
     }
 
     fn bind_step(&self, lua: &Lua, ctx: &WorldRef, key: &str) -> Result<()> {
-        let service = super::ensure_client_service(lua, ctx, "RunService")?;
-        let id = super::instance_id(&service).ok_or_else(|| err("RunService unavailable"))?;
+        // Use the exact service the frame pump and existing Lua waiters use.
+        // Asking for a new client-local service can displace a supplied one.
+        let id = ctx
+            .borrow()
+            .services
+            .get("RunService")
+            .cloned()
+            .ok_or_else(|| err("RunService unavailable"))?;
         let weak = Rc::downgrade(&self.0);
         let step = key.to_owned();
         let cb = self.0.callbacks.borrow()[key].clone();
