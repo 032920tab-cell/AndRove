@@ -46,6 +46,79 @@ fn color3_constructors_hsv_hex_and_wire_round_trip() {
 }
 
 #[test]
+fn color3_relative_luminance_and_contrast_use_clamped_linear_srgb() {
+    runtime()
+        .load(
+            r#"
+            local function near(a, b)
+                assert(math.abs(a-b) < 1e-6, tostring(a) .. " ~= " .. b)
+            end
+            local black, white = Color3.new(), Color3.new(1, 1, 1)
+            local red, green, blue = Color3.new(1), Color3.new(0,1), Color3.new(0,0,1)
+            near(black:GetLuminance(), 0)
+            near(white:GetLuminance(), 1)
+            near(red:GetLuminance(), 0.2126)
+            near(green:GetLuminance(), 0.7152)
+            near(blue:GetLuminance(), 0.0722)
+            near(Color3.fromRGB(128,128,128):GetLuminance(), 0.2158605)
+            near(Color3.new(0.04,0.04,0.04):GetLuminance(), 0.04 / 12.92)
+            near(Color3.new(-2,3,0):GetLuminance(), 0.7152)
+            near(white:GetContrastRatio(black), 21)
+            near(blue:GetContrastRatio(blue), 1)
+            near(red:GetContrastRatio(black), 5.252)
+            assert(red:GetContrastRatio(blue) == blue:GetContrastRatio(red))
+            assert(not pcall(function() return black:GetContrastRatio() end))
+            assert(not pcall(function() return black:GetContrastRatio(Vector3.zero) end))
+            assert(not pcall(white.GetLuminance, false))
+        "#,
+        )
+        .exec()
+        .unwrap();
+}
+
+#[test]
+fn color3_contrasting_color_respects_defaults_order_and_original_candidates() {
+    runtime()
+        .load(
+            r#"
+            local black, white = Color3.new(), Color3.new(1,1,1)
+            local red, blue = Color3.new(1), Color3.new(0,0,1)
+            assert(white:GetContrastingColor() == black)
+            assert(black:GetContrastingColor() == white)
+            assert(Color3.fromHex("777"):GetContrastingColor() == black)
+            assert(Color3.fromHex("757575"):GetContrastingColor() == white)
+            assert(white:GetContrastingColor(white) == white)
+            assert(black:GetContrastingColor(blue, red, black) == red)
+            assert(white:GetContrastingColor(white, red, blue) == blue)
+            local hdr = Color3.new(5,1,2)
+            assert(black:GetContrastingColor(hdr, white) == hdr)
+            assert(black:GetContrastingColor(white, hdr) == white)
+            assert(not pcall(function() return black:GetContrastingColor(white, nil) end))
+            assert(not pcall(function() return black:GetContrastingColor("x") end))
+        "#,
+        )
+        .exec()
+        .unwrap();
+}
+
+#[test]
+fn vector3_legacy_is_close_matches_fuzzy_eq() {
+    runtime()
+        .load(
+            r#"
+            local a, b = Vector3.new(123,2,3), Vector3.new(123.001,2,3)
+            assert(a:isClose(b) and a:FuzzyEq(b))
+            assert(not a:isClose(b,0))
+            assert(a:isClose(b,0.01) == a:FuzzyEq(b,0.01))
+            assert(not a:isClose(Vector3.zero))
+            assert(not pcall(function() return a:isClose(0) end))
+        "#,
+        )
+        .exec()
+        .unwrap();
+}
+
+#[test]
 fn signed_16_bit_vector_constructors_match_float_and_wrap_semantics() {
     let lua = runtime();
     let value: (i32, i32, i32) = lua

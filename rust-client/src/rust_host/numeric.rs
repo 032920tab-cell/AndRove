@@ -297,6 +297,25 @@ impl Color3 {
     fn valid(self) -> bool {
         self.r.is_finite() && self.g.is_finite() && self.b.is_finite()
     }
+    // WCAG 2.1 relative luminance. Clamp the encoded channels for the
+    // calculation only; GetContrastingColor must return the original color.
+    fn luminance(self) -> f64 {
+        fn linear(channel: f64) -> f64 {
+            let v = channel.clamp(0.0, 1.0);
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * linear(self.r) + 0.7152 * linear(self.g) + 0.0722 * linear(self.b)
+    }
+
+    fn contrast(a: f64, b: f64) -> f64 {
+        let (light, dark) = if a > b { (a, b) } else { (b, a) };
+        (light + 0.05) / (dark + 0.05)
+    }
+
     fn hex_bytes(self) -> [u8; 6] {
         let input = crate::engine_color3::Color3Value {
             r: self.r,
@@ -381,6 +400,34 @@ impl UserData for Color3 {
             }
             let clamp = |v: f64| v.clamp(0.0, 1.0);
             lua.create_string(Self { r: clamp(c.r), g: clamp(c.g), b: clamp(c.b) }.hex_bytes())
+        });
+        m.add_function("GetLuminance", |lua, args: mlua::MultiValue| {
+            let c = super::arg_cast::check_userdata::<Self>(lua, &args, 0, "GetLuminance", "Color3")?;
+            Ok(c.luminance())
+        });
+        m.add_function("GetContrastRatio", |lua, args: mlua::MultiValue| {
+            let color = |i| super::arg_cast::check_userdata::<Self>(lua, &args, i, "GetContrastRatio", "Color3");
+            Ok(Self::contrast(color(0)?.luminance(), color(1)?.luminance()))
+        });
+        m.add_function("GetContrastingColor", |lua, args: mlua::MultiValue| {
+            let color = |i| super::arg_cast::check_userdata::<Self>(lua, &args, i, "GetContrastingColor", "Color3");
+            let base = color(0)?.luminance();
+            if args.len() == 1 {
+                // The default pair is black first, then white.
+                let v = if Self::contrast(base, 1.0) > Self::contrast(base, 0.0) { 1.0 } else { 0.0 };
+                return lua.create_userdata(Self { r: v, g: v, b: v });
+            }
+            let mut best = color(1)?;
+            let mut score = Self::contrast(base, best.luminance());
+            for i in 2..args.len() {
+                let candidate = color(i)?;
+                let ratio = Self::contrast(base, candidate.luminance());
+                if ratio > score {
+                    best = candidate;
+                    score = ratio;
+                }
+            }
+            lua.create_userdata(best)
         });
     }
 }
@@ -952,7 +999,7 @@ fn install_vector3(lua: &Lua) -> Result<()> {
                 b"Sign" => fresh(&fn_sign),
                 b"Min" => fresh(&fn_min),
                 b"Max" => fresh(&fn_max),
-                b"FuzzyEq" => fresh(&fn_fuzzy_eq),
+                b"FuzzyEq" | b"isClose" => fresh(&fn_fuzzy_eq),
                 _ => Err(mlua::Error::RuntimeError(format!(
                     "{} is not a valid member of Vector3",
                     s.to_string_lossy()
