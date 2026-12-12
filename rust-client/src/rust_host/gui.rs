@@ -370,10 +370,10 @@ struct ScreenLayer {
 }
 
 struct GuiHit {
-    layer: ScreenLayer,
+    display_order: i64,
     global_z: i64,
-    path_range: (u32, u32),
     clip: GuiClip,
+    scroll: Option<Arc<str>>,
     id: Arc<str>,
 }
 
@@ -396,8 +396,9 @@ struct LayoutScratch {
     grid_occupancy: Vec<bool>,
     hits: Vec<GuiHit>,
     skipped_gui: usize,
-    hit_paths: Vec<(i64, usize)>,
-    sibling_path: Vec<(i64, usize)>,
+    // Per-parent sibling slots in draw order. Do not reorder the layout
+    // arena: list, grid and page layouts depend on its original order.
+    paint_slots: Vec<(i64, u32)>,
 }
 
 impl LayoutScratch {
@@ -458,13 +459,9 @@ impl LayoutScratch {
         if self.hits.capacity() > CAP * 2 {
             self.hits.shrink_to(CAP);
         }
-        self.hit_paths.clear();
-        if self.hit_paths.capacity() > CAP * 4 {
-            self.hit_paths.shrink_to(CAP);
-        }
-        self.sibling_path.clear();
-        if self.sibling_path.capacity() > MAX_DEPTH * 2 {
-            self.sibling_path.shrink_to(MAX_DEPTH);
+        self.paint_slots.clear();
+        if self.paint_slots.capacity() > CAP * 4 {
+            self.paint_slots.shrink_to(CAP);
         }
     }
 }
@@ -3975,6 +3972,29 @@ fn box_contains_point(b: Box2, px: f64, py: f64) -> bool {
     lx.abs() <= b.w * 0.5 + 1e-9 && ly.abs() <= b.h * 0.5 + 1e-9
 }
 
+// Reject only boxes entirely outside their mask, before they consume a
+// preview slot. Still visit their children: an overflowing child can be
+// inside the mask even if its parent is not.
+fn overlaps_clip(b: Box2, clip: Option<[f64; 4]>) -> bool {
+    let Some([l, t, r, bottom]) = clip else { return true };
+    if r <= l || bottom <= t {
+        return false;
+    }
+    if b.rotation == 0. {
+        return b.x < r && b.y < bottom && b.x + b.w > l && b.y + b.h > t;
+    }
+    // Separating axes of a screen rectangle and a rotated rectangle.
+    let (s, c) = b.sin_cos();
+    let (w, h) = (r - l, bottom - t);
+    let dx = 2. * b.x + b.w - l - r;
+    let dy = 2. * b.y + b.h - t - bottom;
+    dx.abs() < w + b.w * c.abs() + b.h * s.abs()
+        && dy.abs() < h + b.w * s.abs() + b.h * c.abs()
+        && (dx * c + dy * s).abs() < b.w + w * c.abs() + h * s.abs()
+        && (dy * c - dx * s).abs() < b.h + w * s.abs() + h * c.abs()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_gui_hits(
     ctx: &WorldRef,
     parent_shared: &Arc<str>,
@@ -3982,9 +4002,10 @@ fn collect_gui_hits(
     scratch: &mut LayoutScratch,
     layer: ScreenLayer,
     clip: &GuiClip,
+    scroll: Option<&Arc<str>>,
     depth: usize,
 ) {
-    if depth > MAX_DEPTH {
+    if depth >= MAX_DEPTH {
         return;
     }
     let clipped = clip.rect.zip(pass.point).is_some_and(|([l, t, r, bottom], [px, py])| {
@@ -3999,14 +4020,25 @@ fn collect_gui_hits(
         .get(parent_shared.as_ref())
         .unwrap()
         .gui_children_range;
-    for (sibling_idx, arena_idx) in (range.0..range.1).enumerate() {
+    let first = scratch.paint_slots.len();
+    let sort_siblings = layer.z_behavior == 1 && range.1 - range.0 > 1;
+    if sort_siblings {
+        for idx in range.0..range.1 {
+            let child = Arc::clone(&scratch.gui_children_arena[idx as usize]);
+            let z = ensure_gui_props(ctx, &child, &child, scratch).z_index;
+            scratch.paint_slots.push((z, idx));
+        }
+        scratch.paint_slots[first..].sort_unstable();
+    }
+    for idx in range.0..range.1 {
+        let arena_idx = if sort_siblings {
+            scratch.paint_slots[first + (idx - range.0) as usize].1
+        } else {
+            idx
+        };
         let child = Arc::clone(&scratch.gui_children_arena[arena_idx as usize]);
         let props = ensure_gui_props(ctx, &child, &child, scratch);
         if !props.visible {
-            continue;
-        }
-        if pass.point.is_none() && scratch.hits.len() >= MAX_GUI {
-            scratch.skipped_gui += 1;
             continue;
         }
         let Ok(b) = box_for_scratch(ctx, &child, pass.display, scratch, None, 0) else {
@@ -4016,33 +4048,30 @@ fn collect_gui_hits(
         if !b.attached {
             continue;
         }
-        let z = props.z_index;
-        if layer.z_behavior == 1 {
-            scratch.sibling_path.push((z, sibling_idx));
-        }
         let b = b.screen();
         let clips = pass.clip_rotated || b.rotation == 0.;
+        let rect = if clips { clip.rect } else { None };
+        let scroll = if pass.point.is_none()
+            && class_is(ctx, &child, "ScrollingFrame")
+            && read_bool(ctx, &child, "ScrollingEnabled", true)
+        {
+            Some(&child)
+        } else {
+            scroll
+        };
         let include = match pass.point {
             Some([x, y]) => (!clipped || !clips) && box_contains_point(b, x, y),
-            None => b.w > 0. && b.h > 0.,
+            None => b.w > 0. && b.h > 0. && overlaps_clip(b, rect),
         };
         if include {
-            let path_range = if layer.z_behavior == 1 {
-                let start = scratch.hit_paths.len() as u32;
-                scratch.hit_paths.extend_from_slice(&scratch.sibling_path);
-                let end = scratch.hit_paths.len() as u32;
-                (start, end)
-            } else {
-                (0, 0)
-            };
             scratch.hits.push(GuiHit {
-                layer,
-                global_z: z,
-                path_range,
+                display_order: layer.display_order,
+                global_z: props.z_index,
                 clip: GuiClip {
-                    rect: if clips { clip.rect } else { None },
+                    rect,
                     group: clip.group.clone(),
                 },
+                scroll: scroll.cloned(),
                 id: Arc::clone(&child),
             });
         }
@@ -4060,16 +4089,14 @@ fn collect_gui_hits(
             next_clip.rect = intersect_clip(clip.rect, b);
         }
         if descend {
-            collect_gui_hits(ctx, &child, pass, scratch, layer, &next_clip, depth + 1);
-        }
-        if layer.z_behavior == 1 {
-            scratch.sibling_path.pop();
+            collect_gui_hits(ctx, &child, pass, scratch, layer, &next_clip, scroll, depth + 1);
         }
     }
+    scratch.paint_slots.truncate(first);
 }
 
-/// Stable back-to-front order: a parent's path sorts before its children.
-/// Global ties retain traversal order. Queries iterate this in reverse.
+/// Back-to-front per screen. Sibling layers use ordered depth-first traversal;
+/// Global layers apply a stable Z sort so ties retain traversal order.
 fn collect_layers(
     ctx: &WorldRef,
     roots: &[String],
@@ -4089,7 +4116,7 @@ fn collect_layers(
         .flat_map(|root| ctx.borrow().live_children(root).into_iter().rev())
         .map(|child| (child, 2))
         .collect();
-    let mut screen_order = 0;
+    let mut screens = Vec::new();
     while let Some((screen, depth)) = stack.pop() {
         if depth >= MAX_DEPTH {
             continue;
@@ -4107,28 +4134,24 @@ fn collect_layers(
         }
         let layer = ScreenLayer {
             display_order: read_f64(ctx, &screen, "DisplayOrder", 0.).floor() as i64,
-            screen_order,
+            screen_order: screens.len(),
             z_behavior: read_enum(ctx, &screen, "ZIndexBehavior", 0),
         };
-        let shared = shared_id_for(ctx, &screen);
-        collect_gui_hits(ctx, &shared, pass, scratch, layer, &GuiClip::default(), depth);
-        screen_order += 1;
+        screens.push((layer, shared_id_for(ctx, &screen), depth));
     }
-    let paths = &scratch.hit_paths;
-    scratch.hits.sort_by(|a, b| {
-        a.layer.display_order
-            .cmp(&b.layer.display_order)
-            .then_with(|| a.layer.screen_order.cmp(&b.layer.screen_order))
-            .then_with(|| {
-                if a.layer.z_behavior == 1 {
-                    let ap = &paths[a.path_range.0 as usize..a.path_range.1 as usize];
-                    let bp = &paths[b.path_range.0 as usize..b.path_range.1 as usize];
-                    ap.cmp(bp)
-                } else {
-                    a.global_z.cmp(&b.global_z)
-                }
-            })
-    });
+    screens.sort_unstable_by_key(|(layer, _, _)| (layer.display_order, layer.screen_order));
+    for (layer, shared, depth) in screens {
+        let first = scratch.hits.len();
+        collect_gui_hits(ctx, &shared, pass, scratch, layer, &GuiClip::default(), None, depth);
+        if layer.z_behavior != 1 {
+            scratch.hits[first..].sort_by_key(|hit| hit.global_z);
+        }
+    }
+    if pass.point.is_none() && scratch.hits.len() > MAX_GUI {
+        let excess = scratch.hits.len() - MAX_GUI;
+        scratch.hits.drain(..excess);
+        scratch.skipped_gui += excess;
+    }
 }
 
 /// Overlapping GUI objects at a screen point, topmost first (by display order,
@@ -5913,7 +5936,9 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
     with_layout_scratch(|scratch| {
         collect_layers(ctx, &display_roots(ctx), disp, None, scratch);
         frame["skippedGui"] = json!(scratch.skipped_gui);
-        for paint_order in 0..scratch.hits.len() {
+        // Reserve bytes for foreground controls first; restore paint order
+        // before handing the frame to the renderer.
+        for paint_order in (0..scratch.hits.len()).rev() {
             if bytes >= MAX_BYTES {
                 increment(&mut frame, "skippedGui");
                 continue;
@@ -6030,7 +6055,7 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
                     gui["cornerRadius"] = json!(radius.clamp(0., b.w.min(b.h) * 0.5));
                 }
             }
-            gui["displayOrder"] = json!(hit.layer.display_order);
+            gui["displayOrder"] = json!(hit.display_order);
             gui["paintOrder"] = json!(paint_order);
             if let Some([l, t, r, bottom]) = clip.rect {
                 let (w, h) = ((r - l).max(0.), (bottom - t).max(0.));
@@ -6109,26 +6134,10 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
                     }
                 }
             }
-            let mut ancestor = parent(ctx, &id);
-            let mut depth = 0;
-            while let Some(scroll) = ancestor {
-                if depth >= MAX_DEPTH {
-                    break;
-                }
-                depth += 1;
-                if class_is(ctx, &scroll, "ScreenGui") {
-                    break;
-                }
-                if class_is(ctx, &scroll, "ScrollingFrame")
-                    && read_bool(ctx, &scroll, "ScrollingEnabled", true)
-                {
-                    if let Ok(view) = box_for_scratch(ctx, &scroll, disp, scratch, None, 0) {
-                        gui["scrollViewport"] = json!([view.w, view.h]);
-                        gui["scrollTarget"] = json!(scroll);
-                        break;
-                    }
-                }
-                ancestor = parent(ctx, &scroll);
+            if let Some(scroll) = hit.scroll.as_deref() {
+                let view = scratch.boxes[scroll];
+                gui["scrollViewport"] = json!([view.w, view.h]);
+                gui["scrollTarget"] = json!(scroll);
             }
             let size = gui.to_string().len();
             if bytes + size > MAX_BYTES {
@@ -6138,6 +6147,7 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
             bytes += size;
             frame["gui"].as_array_mut().unwrap().push(gui);
         }
+        frame["gui"].as_array_mut().unwrap().reverse();
     });
     for drawing in super::drawing::project_legacy_circles(ctx) {
         if frame["gui"].as_array().is_some_and(|a| a.len() < MAX_GUI) {

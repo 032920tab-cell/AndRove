@@ -424,8 +424,8 @@ fn game_hit_lists_do_not_inherit_the_preview_row_limit() {
     lua.globals().set("count", MAX_GUI + 5).unwrap();
     lua.load(r#"
         local pg = game:GetService("Players").tester.PlayerGui
-        local screen = Instance.new("ScreenGui", pg)
-        local bottom, top
+        screen = Instance.new("ScreenGui", pg)
+        local top
         for i = 1, count do
             top = Instance.new("Frame", screen)
             top.Size = UDim2.fromOffset(32, 32)
@@ -439,6 +439,83 @@ fn game_hit_lists_do_not_inherit_the_preview_row_limit() {
     let frame = render_view(&ctx, false).unwrap();
     assert_eq!(frame["gui"].as_array().unwrap().len(), MAX_GUI);
     assert_eq!(frame["skippedGui"], 5);
+    assert_eq!(frame["gui"][MAX_GUI - 1]["name"], (MAX_GUI + 5).to_string());
+    lua.load("bottom.ZIndex = 50; screen.ZIndexBehavior = Enum.ZIndexBehavior.Sibling")
+        .exec().unwrap();
+    let frame = render_view(&ctx, false).unwrap();
+    assert_eq!(frame["gui"][MAX_GUI - 1]["name"], "1");
+    assert_eq!(frame["skippedGui"], 5);
+    lua.load(r#"
+        local modal = Instance.new("ScreenGui", screen.Parent)
+        modal.DisplayOrder = 1
+        local close = Instance.new("TextButton", modal)
+        close.Name = "Close"
+        close.Size = UDim2.fromOffset(50, 50)
+    "#).exec().unwrap();
+    let frame = render_view(&ctx, false).unwrap();
+    assert_eq!(frame["gui"][MAX_GUI - 1]["name"], "Close");
+    assert_eq!(frame["skippedGui"], 6);
+}
+
+#[test]
+fn preview_reserves_room_for_currently_visible_rows_in_a_long_scroll_menu() {
+    let (lua, ctx, _) = setup_lua_gui_world();
+    lua.globals().set("count", MAX_GUI + 20).unwrap();
+    lua.load(r#"
+        pg = game:GetService("Players").tester.PlayerGui
+        menu = Instance.new("ScrollingFrame", Instance.new("ScreenGui", pg))
+        menu.Size = UDim2.fromOffset(80, 60)
+        menu.CanvasSize = UDim2.fromOffset(80, count * 20)
+        for i = 1, count do
+            local row = Instance.new("TextButton", menu)
+            row.Name = tostring(i)
+            row.Size = UDim2.fromOffset(60, 20)
+            row.Position = UDim2.fromOffset(0, (i - 1) * 20)
+        end
+    "#).exec().unwrap();
+    for start in [1, 7, 80, MAX_GUI + 18] {
+        lua.globals().set("first", start).unwrap();
+        lua.load(r#"
+            menu.CanvasPosition = Vector2.new(0, 20 * (first - 1))
+            assert(pg:GetGuiObjectsAtPosition(10,10)[1].Name == tostring(first))
+        "#).exec().unwrap();
+        let frame = render_view(&ctx, false).unwrap();
+        let rows = frame["gui"].as_array().unwrap();
+        assert_eq!(rows.len(), 4, "only the container and three rows fit");
+        assert_eq!(rows[0]["scrollTarget"], rows[0]["id"], "the panel itself accepts wheel input");
+        assert_eq!(rows[0]["scrollViewport"], json!([80., 60.]));
+        for i in 0..3 {
+            assert_eq!(rows[i + 1]["name"], (start + i).to_string());
+            assert_eq!(rows[i + 1]["scrollTarget"], rows[0]["id"]);
+        }
+    }
+}
+
+#[test]
+fn nested_scroll_targets_use_the_nearest_enabled_panel() {
+    let (lua, ctx, _) = setup_lua_gui_world();
+    lua.load(r#"
+        local pg = game:GetService("Players").tester.PlayerGui
+        outer = Instance.new("ScrollingFrame", Instance.new("ScreenGui", pg))
+        outer.Size = UDim2.fromOffset(150,100)
+        inner = Instance.new("ScrollingFrame", outer)
+        inner.Size = UDim2.fromOffset(70,40)
+        local item = Instance.new("TextButton", inner)
+        item.Size = UDim2.fromOffset(25,20)
+    "#).exec().unwrap();
+    for (state, index) in [("inner.ScrollingEnabled = true", 1), ("inner.ScrollingEnabled = false", 0)] {
+        lua.load(state).exec().unwrap();
+        let frame = render_view(&ctx, false).unwrap();
+        let rows = frame["gui"].as_array().unwrap();
+        assert_eq!(rows[0]["scrollTarget"], rows[0]["id"]);
+        for item in &rows[1..] {
+            assert_eq!(item["scrollTarget"], rows[index]["id"]);
+            assert_eq!(item["scrollViewport"], rows[index]["scrollViewport"]);
+        }
+    }
+    lua.load("outer.ScrollingEnabled = false").exec().unwrap();
+    let frame = render_view(&ctx, false).unwrap();
+    assert!(frame["gui"].as_array().unwrap().iter().all(|row| row.get("scrollTarget").is_none()));
 }
 
 #[test]
@@ -668,10 +745,12 @@ fn rotated_clippers_do_not_hide_overflow_and_straight_clippers_clip_rotated_chil
         panel.ClipsDescendants = true
         button = Instance.new("TextButton", panel)
         button.Name = "Overflow"
-        button.Position = UDim2.fromOffset(110,40)
+        -- A five-pixel strip remains visible after rotating the button.
+        button.Position = UDim2.fromOffset(85,40)
         button.Size = UDim2.fromOffset(40,20)
         button.Rotation = 90
-        assert(#pg:GetGuiObjectsAtPosition(230,150) == 0)
+        assert(pg:GetGuiObjectsAtPosition(198,150)[1] == button)
+        assert(#pg:GetGuiObjectsAtPosition(210,150) == 0)
     "#).exec().unwrap();
     let clip = || {
         render_view(&ctx, false).unwrap()["gui"].as_array().unwrap().iter()
@@ -681,16 +760,16 @@ fn rotated_clippers_do_not_hide_overflow_and_straight_clippers_clip_rotated_chil
     for (rollout, visible) in [(1, true), (2, false), (0, false)] {
         world::set_engine_property(&ctx, "starter_gui", "ClipsDescendantsSupportsRotation",
             json!({"$enum":{"type":"RolloutState","value":rollout}}), None).unwrap();
-        let hit = lua.load("return pg:GetGuiObjectsAtPosition(230,150)[1] == button")
+        let hit = lua.load("return pg:GetGuiObjectsAtPosition(210,150)[1] == button")
             .eval::<bool>().unwrap();
         assert_eq!(hit, visible, "rollout {rollout}");
         assert_eq!(clip().is_null(), visible, "rollout {rollout}");
     }
     lua.load(r#"
         panel.Rotation = 90
-        assert(pg:GetGuiObjectsAtPosition(150,230)[1] == button)
+        assert(pg:GetGuiObjectsAtPosition(150,210)[1] == button)
         panel.Visible = false
-        assert(#pg:GetGuiObjectsAtPosition(150,230) == 0)
+        assert(#pg:GetGuiObjectsAtPosition(150,210) == 0)
         panel.Visible = true
     "#).exec().unwrap();
     assert_eq!(clip(), Json::Null);
