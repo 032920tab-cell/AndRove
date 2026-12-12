@@ -198,7 +198,7 @@ fn fixed_part(
     let character_ancestor = if scan.humanoids.is_empty() {
         None
     } else {
-        model_ancestor(ctx, id, &scan.key.4)
+        model_ancestor(ctx, id, &scan.root)
             .and_then(|model| scan.set.get_key_value(model.as_str()).map(|(key, _)| key.clone()))
     };
     Some(StaticCollider { id: id.clone(), character_ancestor, bounds, surface, can_touch, can_collide })
@@ -298,15 +298,50 @@ pub(crate) static LOCAL_SIMULATION_SCANS: std::sync::atomic::AtomicU64 = std::sy
 type RootSet = HashMap<Arc<str>, usize, foldhash::fast::RandomState>;
 
 /// Keep only the records the solver visits, in receipt order within each pass.
-/// A header change invalidates membership and class information together.
+/// Physics membership and class information follow the header journal.
 /// The endpoint set shares part ids and includes the model ids used to exclude
 /// a character's own colliders. Folders and arbitrary values need no entry.
 struct WorkspaceScan {
-    key: (u64, u64, usize, u64, Box<str>),
+    root: Box<str>,
+    world_uid: u64,
+    order_epoch: u64,
+    stamp: std::cell::Cell<(usize, u64, world::HeaderMark)>,
+    // Parents of physics records, including those outside this root. Moving
+    // a folder can bring a whole subtree in without changing any part header.
+    ancestors: HashSet<Arc<str>, foldhash::fast::RandomState>,
+    watch_complete: bool,
     humanoids: Vec<Arc<str>>,
     controls: Vec<(Arc<str>, &'static str)>,
     parts: Vec<(Arc<str>, bool)>, // terrain flag
     set: RootSet,
+}
+
+impl WorkspaceScan {
+    fn current(&self, w: &world::World) -> bool {
+        if self.world_uid != w.uid || self.order_epoch != w.order_epoch {
+            return false;
+        }
+        let (len, epoch, mark) = self.stamp.get();
+        let now = w.nodes.header_epoch();
+        if epoch == now {
+            return len == w.order_len();
+        }
+        if !self.watch_complete || w.order_len() < len {
+            return false;
+        }
+        let changed = w.nodes.header_changes_since(mark, |id| {
+            id == self.root.as_ref() || self.ancestors.contains(id)
+                || self.set.contains_key(id)
+                || w.nodes.class_name(id).is_none_or(|class| !matches!(scan_role(class), ScanRole::Skip))
+                || self.humanoids.iter().any(|old| old.as_ref() == id)
+                || self.controls.iter().any(|(old, _)| old.as_ref() == id)
+        });
+        if changed != Some(false) {
+            return false;
+        }
+        self.stamp.set((w.order_len(), now, w.nodes.header_mark()));
+        true
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -342,17 +377,19 @@ fn workspace_scan(
     state_rc: &Rc<RefCell<LocalPhysicsState>>,
     world_root_id: &str,
 ) -> Rc<WorkspaceScan> {
-    let stamp = {
-        let w = ctx.borrow();
-        (w.uid, w.order_epoch, w.order_len(), w.nodes.header_epoch())
-    };
+    let w = ctx.borrow();
     if let Some(scan) = state_rc.borrow().scan.as_ref().filter(|scan| {
-        (scan.key.0, scan.key.1, scan.key.2, scan.key.3) == stamp && scan.key.4.as_ref() == world_root_id
+        scan.root.as_ref() == world_root_id && scan.current(&w)
     }) {
         return scan.clone();
     }
     let mut scan = WorkspaceScan {
-        key: (stamp.0, stamp.1, stamp.2, stamp.3, world_root_id.into()),
+        root: world_root_id.into(),
+        world_uid: w.uid,
+        order_epoch: w.order_epoch,
+        stamp: std::cell::Cell::new((w.order_len(), w.nodes.header_epoch(), w.nodes.header_mark())),
+        ancestors: HashSet::default(),
+        watch_complete: true,
         humanoids: Vec::new(),
         controls: Vec::new(),
         parts: Vec::new(),
@@ -573,7 +610,11 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
     let w = ctx.borrow();
     let mut changed: HashSet<Arc<str>, foldhash::fast::RandomState> = HashSet::default();
     let mut removed = false;
-    let same_hierarchy = state.idle_header_epoch == w.nodes.header_epoch();
+    let same_hierarchy = state.idle_header_epoch == w.nodes.header_epoch()
+        || state.scan.as_ref().is_some_and(|scan| {
+            scan.root.as_ref() == workspace && scan.stamp.get().1 == state.idle_header_epoch
+                && scan.current(&w)
+        });
     let known = state.sleep_cursor.is_some_and(|cursor| {
         w.nodes.changes_since(cursor, |id| {
             // Ignore GUI, value and other unrelated writes without copying
@@ -734,7 +775,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
                 pairs.retain(|(a, b)| w.nodes.is_live(a) && w.nodes.is_live(b));
                 !pairs.is_empty()
             });
-            if st.scan.as_ref().is_some_and(|scan| scan.key.3 != header_epoch) {
+            if st.scan.as_ref().is_some_and(|scan| !scan.current(&w)) {
                 st.scan = None;
                 st.scene = None;
                 st.surfaces.clear();
@@ -4828,6 +4869,8 @@ fn collect_world_root_descendants(ctx: &world::WorldRef, world_root_id: &str, sc
                 break;
             }
             let Some((class, true, parent)) = w.nodes.ancestry_header(cur) else {
+                // An unresolved parent might arrive in a later update.
+                scan.watch_complete = false;
                 break;
             };
             // A WorldModel can be nested below a Workspace or another
@@ -4835,6 +4878,11 @@ fn collect_world_root_descendants(ctx: &world::WorldRef, world_root_id: &str, sc
             if matches!(class, "WorldModel" | "Workspace") {
                 membership.insert(cur, false);
                 break;
+            }
+            if cur != id && matches!(*roles.entry(class).or_insert_with(|| scan_role(class)), ScanRole::Skip) {
+                if let Some(shared) = w.nodes.shared_id(cur) {
+                    scan.ancestors.insert(shared);
+                }
             }
             if depth < chain.len() {
                 chain[depth] = cur;
@@ -4852,6 +4900,9 @@ fn collect_world_root_descendants(ctx: &world::WorldRef, world_root_id: &str, sc
                     cur = p;
                 }
                 std::borrow::Cow::Owned(ref p) => {
+                    // Synthesized ancestry cannot be borrowed into membership.
+                    // Be conservative if its hierarchy subsequently changes.
+                    scan.watch_complete = false;
                     in_root = in_world_root(&w, p, world_root_id);
                     break;
                 }
@@ -6253,7 +6304,12 @@ mod tests {
         let state = ensure_state(&lua);
         let before = state.borrow().runs;
         for _ in 0..24 {
-            lua.load("score.Value += 1; sign.CFrame = CFrame.new(45,5,score.Value)").exec().unwrap();
+            lua.load(r#"
+                score.Value += 1
+                sign.CFrame = CFrame.new(45,5,score.Value)
+                local temporary = Instance.new("IntValue", workspace)
+                temporary:Destroy()
+            "#).exec().unwrap();
             step_auto(&lua, &ctx, 1./60.).unwrap();
         }
         assert_eq!(state.borrow().runs, before, "score changes repeatedly stepped contacts");
@@ -7013,6 +7069,40 @@ mod tests {
         lua.load("box.Anchored = false; workspace:StepPhysics(1/60)").exec().unwrap();
         assert_eq!(sample().dynamic.len(), 1);
         assert_eq!(sample().fixed.len(), 1);
+    }
+
+    #[test]
+    fn temporary_values_reuse_scenery_but_a_container_move_changes_membership() {
+        let (lua, ctx, _) = setup_world(Vec::new());
+        lua.load(r#"
+            folder = Instance.new("Folder")
+            shelf = Instance.new("Part", folder)
+            shelf.Anchored = true
+            shelf.CFrame = CFrame.new(0,12,0)
+            shelf.Size = Vector3.new(20,2,20)
+            box = Instance.new("Part", workspace)
+            box.Size = Vector3.new(2,2,2)
+            box.CFrame = CFrame.new(0,18,0)
+            box.AssemblyLinearVelocity = Vector3.new(0,-2,0)
+        "#).exec().unwrap();
+        step_auto(&lua, &ctx, 1./60.).unwrap();
+        let state = ensure_state(&lua);
+        let scene = state.borrow().scene.clone().unwrap();
+        for _ in 0..6 {
+            lua.load("local v = Instance.new('IntValue', workspace); v:Destroy()").exec().unwrap();
+            step_auto(&lua, &ctx, 1./60.).unwrap();
+            assert!(Rc::ptr_eq(&scene, state.borrow().scene.as_ref().unwrap()), "reread scenery for a score");
+        }
+        lua.load("folder.Parent = workspace").exec().unwrap();
+        for _ in 0..30 {
+            step_auto(&lua, &ctx, 1./60.).unwrap();
+        }
+        lua.load("assert(math.abs(box.Position.Y-14)<0.01)").exec().unwrap();
+        lua.load("folder.Parent = nil").exec().unwrap();
+        for _ in 0..40 {
+            step_auto(&lua, &ctx, 1./60.).unwrap();
+        }
+        lua.load("assert(math.abs(box.Position.Y-1)<0.01)").exec().unwrap();
     }
 
     #[test]
