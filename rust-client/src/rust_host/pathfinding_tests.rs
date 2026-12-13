@@ -1105,12 +1105,13 @@ fn pathfinding_reports_separate_blockages_and_clears_them_independently() -> mlu
     lua.load(r#"
         assert(#hits==2 and #clears==0 and hits[2]>hits[1], "second wall missed")
         assert(path:CheckOcclusionAsync(1)==hits[1])
+        assert(path:CheckOcclusionAsync(hits[1]+1)==hits[1]+1)
         assert(path:CheckOcclusionAsync(17)==hits[2])
         right:Destroy()
     "#).exec()?;
     frame()?;
     lua.load(r#"
-        assert(#hits==2 and #clears==1 and clears[1]==hits[2])
+        assert(#hits==2 and #clears==1 and clears[1]==hits[2], "polling inside a wall duplicated the event")
         left:Destroy()
     "#).exec()?;
     frame()?;

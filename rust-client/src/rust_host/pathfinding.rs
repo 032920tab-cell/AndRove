@@ -23,7 +23,7 @@ use serde_json::{json, Value as Json};
 use std::{
     cell::RefCell,
     cmp::Ordering,
-    collections::{BTreeSet, BinaryHeap, HashMap, HashSet},
+    collections::{BinaryHeap, HashMap, HashSet},
     rc::{Rc, Weak},
 };
 
@@ -137,7 +137,7 @@ struct PathRecord {
     params: AgentParameters,
     status: PathStatusKind,
     waypoints: Vec<ComputedWaypoint>,
-    occluded: BTreeSet<usize>,
+    occluded: Vec<monitor::Block>,
     checked: u64,
 }
 
@@ -402,7 +402,7 @@ fn create_path_instance(
             params,
             status: PathStatusKind::NoPath,
             waypoints: Vec::new(),
-            occluded: BTreeSet::new(),
+            occluded: Vec::new(),
             checked: 0,
         },
     );
@@ -3369,7 +3369,7 @@ fn blocked_indices(
     params: &AgentParameters,
     waypoints: &[ComputedWaypoint],
     start_index: usize,
-) -> Option<BTreeSet<usize>> {
+) -> Option<Vec<monitor::Block>> {
     // Build tightly bounded NavWorld around the checked slice `[start_index - 1 ..]`.
     let slice = &waypoints[(start_index - 1)..];
     let mut low = slice[0].position;
@@ -3397,7 +3397,8 @@ fn blocked_indices(
         return None;
     };
 
-    let mut currently_blocked: BTreeSet<usize> = BTreeSet::new();
+    let mut currently_blocked = Vec::new();
+    let mut block = |index| monitor::Block::record(&mut currently_blocked, index);
     for i in start_index..=waypoints.len() {
         let cur = &waypoints[i - 1];
         let tight_endpoint = cur.action == LEAVE_COLUMN
@@ -3408,7 +3409,7 @@ fn blocked_indices(
             )
             .is_none()
         {
-            currently_blocked.insert(i);
+            block(i);
             continue;
         }
         if i < waypoints.len() {
@@ -3428,7 +3429,7 @@ fn blocked_indices(
                 _ => check_walk_step(&nav, params, cur.position, next.position),
             };
             if !segment_ok {
-                currently_blocked.insert(i + 1);
+                block(i + 1);
             }
         }
     }

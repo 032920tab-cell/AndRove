@@ -6,6 +6,65 @@ const INTERVAL: f64 = 0.1;
 const CHECKS_PER_FRAME: usize = 2;
 type PathKey = (usize, String);
 
+/// Consecutive blocked samples. A wide wall is one blockage; a later
+/// obstruction beyond a clear stretch must still produce its own event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Block {
+    first: usize,
+    last: usize,
+}
+
+impl Block {
+    pub fn record(list: &mut Vec<Self>, index: usize) {
+        if let Some(prev) = list.last_mut().filter(|b| index <= b.last + 1) {
+            prev.last = index;
+        } else {
+            list.push(Self {
+                first: index,
+                last: index,
+            });
+        }
+    }
+
+    // Only the suffix starting at 'start' was checked. Retain the rest
+    // verbatim, including the original index of a partially checked wall.
+    fn update(old: &mut Vec<Self>, start: usize, mut now: Vec<Self>) -> (Vec<usize>, Vec<usize>) {
+        let cut = old.partition_point(|r| r.first < start);
+        let mut cleared = Vec::new();
+        let mut blocked = Vec::new();
+        let mut index = cut;
+        for current in &now {
+            if current.first == start && cut > 0 && old[cut - 1].last >= start {
+                continue;
+            }
+            while index < old.len() && old[index].first < current.first {
+                cleared.push(old[index].first);
+                index += 1;
+            }
+            if index < old.len() && old[index].first == current.first {
+                index += 1;
+            } else {
+                blocked.push(current.first);
+            }
+        }
+        cleared.extend(old[index..].iter().map(|r| r.first));
+        if cut == 0 {
+            *old = now;
+        } else {
+            old.truncate(cut);
+            let prior = &mut old[cut - 1];
+            if prior.last >= start {
+                prior.last = start - 1;
+                if now.first().is_some_and(|r| r.first == start) {
+                    prior.last = now.remove(0).last;
+                }
+            }
+            old.extend(now);
+        }
+        (blocked, cleared)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Monitor {
     pub requested: bool,
@@ -131,27 +190,8 @@ pub(super) fn check(lua: &Lua, ctx: &WorldRef, key: &PathKey, start: usize) -> m
         if start == 1 {
             record.checked = revision;
         }
-        let first = now.first().copied();
-        let mut cleared = Vec::new();
-        record.occluded.retain(|&i| {
-            if i >= start && !now.contains(&i) {
-                cleared.push(i);
-                false
-            } else {
-                true
-            }
-        });
-        // A wall can cover several consecutive samples. Announce the first
-        // blocked waypoint of each separate stretch, not each sample, and
-        // don't let an obstruction earlier on the path mask a later one.
-        let mut blocked = Vec::new();
-        let mut previous = None;
-        for &i in &now {
-            if previous != Some(i - 1) && record.occluded.insert(i) {
-                blocked.push(i);
-            }
-            previous = Some(i);
-        }
+        let first = now.first().map(|b| b.first);
+        let (blocked, cleared) = Block::update(&mut record.occluded, start, now);
         (first, blocked, cleared)
     };
     for (name, i) in cleared
