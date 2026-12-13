@@ -1,0 +1,225 @@
+//! Conservative bounds over short, consecutive runs. Keep the original
+//! pair order (including ties and touch caps); skipped runs have no possible
+//! contact. Reuse the same scratch for all passes of a physics step.
+use super::{sub3, swept_member_bounds, Aabb3, SimulatedAssembly, TOUCH_MARGIN};
+
+pub(super) const RUN: usize = 8;
+const MIN_BODIES: usize = RUN * 6;
+
+#[derive(Default)]
+pub(super) struct ContactBlocks {
+    boxes: Vec<Aabb3>,
+    #[cfg(test)]
+    exhaustive: bool,
+}
+
+impl Aabb3 {
+    fn include(&mut self, other: Self) {
+        for i in 0..3 {
+            self.min[i] = self.min[i].min(other.min[i]);
+            self.max[i] = self.max[i].max(other.max[i]);
+        }
+    }
+}
+
+impl SimulatedAssembly {
+    #[inline]
+    pub(super) fn contact_bounds(&self) -> Aabb3 {
+        let mut bounds = Aabb3::from_center_extents(self.pos, self.step_extents);
+        bounds.min[1] -= self.foot_clearance;
+        bounds
+    }
+
+    pub(super) fn swept_bounds(&self) -> Aabb3 {
+        // A welded sensor can be far from its assembly root.
+        let mut bounds = Aabb3::from_center_extents(self.step_start, self.step_extents);
+        if self.members.len() != 1 || self.members[0].half_size != self.half_size {
+            for member in self.members.iter().filter(|m| m.can_touch) {
+                bounds.include(swept_member_bounds(self, member));
+            }
+        }
+        bounds.swept(sub3(self.pos, self.step_start))
+    }
+}
+
+impl ContactBlocks {
+    pub(super) fn rebuild<T>(&mut self, rows: &[T], bounds: impl Fn(&T) -> Aabb3) {
+        self.boxes.clear();
+        #[cfg(test)]
+        if self.exhaustive {
+            return;
+        }
+        if rows.len() < MIN_BODIES {
+            return;
+        }
+        self.boxes.reserve(rows.len().div_ceil(RUN));
+        for chunk in rows.chunks(RUN) {
+            let mut block = bounds(&chunk[0]);
+            for row in &chunk[1..] {
+                block.include(bounds(row));
+            }
+            self.boxes.push(block);
+        }
+    }
+
+    #[inline]
+    pub(super) fn misses(&self, block: usize, area: Aabb3) -> bool {
+        !self.boxes.is_empty() && !self.boxes[block].overlaps(&area, TOUCH_MARGIN)
+    }
+
+    // A collision can move either body into a later pair. Keep the previous
+    // and corrected extents until the next pass; never shrink a run in place.
+    pub(super) fn moved(&mut self, rank: usize, body: &SimulatedAssembly) {
+        if let Some(block) = self.boxes.get_mut(rank / RUN) {
+            block.include(body.contact_bounds());
+        }
+    }
+
+    pub(super) fn nearby<'a, T>(
+        &'a self,
+        rows: &'a [T],
+        area: Aabb3,
+    ) -> impl Iterator<Item = (usize, &'a T)> {
+        rows.chunks(RUN)
+            .enumerate()
+            .filter(move |(block, _)| !self.misses(*block, area))
+            .flat_map(|(block, chunk)| (block * RUN..).zip(chunk))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::*;
+
+    fn body(i: usize, pos: [f64; 3]) -> SimulatedAssembly {
+        let id = format!("part-{i:03}");
+        SimulatedAssembly {
+            root_id: id.clone(),
+            character_id: None,
+            humanoid_id: None,
+            step_start: pos,
+            step_extents: [1.; 3],
+            pos,
+            rot: IDENTITY_ROT,
+            lin_vel: [0.; 3],
+            ang_vel: [0.; 3],
+            half_size: [1.; 3],
+            foot_clearance: 0.,
+            mass: 1.,
+            surface: SurfaceProps::default(),
+            can_collide: true,
+            can_touch: true,
+            grounded: false,
+            floor_index: None,
+            resting_on: None,
+            was_grounded: false,
+            humanoid_flying: false,
+            humanoid_physics_state: false,
+            humanoid_walk_vel: None,
+            movers: vec![],
+            members: vec![MemberInit {
+                id,
+                rel_pos: [0.; 3],
+                rel_rot: IDENTITY_ROT,
+                half_size: [1.; 3],
+                can_touch: true,
+            }],
+        }
+    }
+
+    #[test]
+    fn a_hit_can_push_a_later_run_into_contact() {
+        let simulate = |exhaustive| {
+            let mut blocks = ContactBlocks {
+                exhaustive,
+                ..Default::default()
+            };
+            let mut bodies: Vec<_> = (0..81)
+                .map(|i| {
+                    body(
+                        i,
+                        [
+                            match i {
+                                0 => 1.1,
+                                7 => -2.25,
+                                8 => 0.,
+                                _ => i as f64 * 5. + 100.,
+                            },
+                            0.,
+                            0.,
+                        ],
+                    )
+                })
+                .collect();
+            let mut order: Vec<_> = (0..bodies.len()).collect();
+            let mut contacts = BTreeSet::new();
+            solve_dynamic_collisions(
+                &mut bodies,
+                &mut order,
+                &HashMap::new(),
+                &mut contacts,
+                &mut blocks,
+            );
+            assert!(contacts.contains(&("part-007".into(), "part-008".into())));
+            (
+                contacts,
+                bodies.into_iter().map(|b| b.pos).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(simulate(false), simulate(true));
+    }
+
+    #[test]
+    fn shuffled_stacks_and_swept_welds_match_all_pairs() {
+        let simulate = |exhaustive| {
+            let mut blocks = ContactBlocks {
+                exhaustive,
+                ..Default::default()
+            };
+            let mut bodies: Vec<_> = (0..139)
+                .map(|i| {
+                    let x = (i % 19) as f64 * 1.85;
+                    let mut b = body(i, [x, ((i * 13) % 5) as f64 * 1.6, (i / 37) as f64 * 1.89]);
+                    b.foot_clearance = (i % 3) as f64 * 0.35;
+                    b.lin_vel = [0.25, -1., (i % 4) as f64];
+                    b.can_collide = i % 5 != 0;
+                    b.step_start[2] -= (i % 6) as f64 * 2.1;
+                    if i % 13 == 0 {
+                        b.members.push(MemberInit {
+                            id: format!("extended-{i}"),
+                            rel_pos: [-15., 0., 0.],
+                            rel_rot: IDENTITY_ROT,
+                            half_size: [0.2; 3],
+                            can_touch: true,
+                        });
+                    }
+                    b
+                })
+                .collect();
+            let mut contacts = BTreeSet::new();
+            let mut order: Vec<_> = (0..bodies.len())
+                .filter(|&i| bodies[i].can_collide)
+                .collect();
+            solve_dynamic_collisions(
+                &mut bodies,
+                &mut order,
+                &HashMap::new(),
+                &mut contacts,
+                &mut blocks,
+            );
+            let mut crossings = BTreeSet::new();
+            swept_trigger_contacts(&bodies, &Scene::default(), &[], &mut crossings, &mut blocks);
+            assert!(!contacts.is_empty() && !crossings.is_empty());
+            assert!(crossings.iter().any(|(a, _)| a.starts_with("extended-")));
+            (
+                contacts,
+                crossings,
+                bodies
+                    .into_iter()
+                    .map(|b| (b.pos, b.lin_vel, b.resting_on))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(simulate(false), simulate(true));
+    }
+}

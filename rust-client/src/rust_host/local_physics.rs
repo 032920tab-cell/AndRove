@@ -20,6 +20,10 @@ use std::{
     sync::Arc,
 };
 
+#[path = "physics_contact_blocks.rs"]
+mod contact_blocks;
+use contact_blocks::{ContactBlocks, RUN};
+
 #[path = "physics_pose.rs"]
 mod physics_pose;
 
@@ -2536,6 +2540,7 @@ fn run_simulation(
     let substeps = ((dt / MAX_SUBSTEP_DT).ceil() as usize).clamp(1, max_substeps);
     let h = dt / (substeps as f64);
     let mut substep_contacts = BTreeSet::<(String, String)>::new();
+    let mut blocks = ContactBlocks::default();
     let mut contact_order = Vec::new();
     if assemblies.len() > 1 {
         contact_order.extend((0..assemblies.len()).filter(|&i| assemblies[i].can_collide));
@@ -2559,12 +2564,17 @@ fn run_simulation(
             );
         }
         if contact_order.len() > 1 {
-            solve_dynamic_collisions(&mut assemblies, &mut contact_order, &no_collide, &mut substep_contacts);
+            solve_dynamic_collisions(
+                &mut assemblies, &mut contact_order, &no_collide,
+                &mut substep_contacts, &mut blocks,
+            );
         }
         for mc in &mech_constraints {
             project_mechanical_constraint(mc, &mut assemblies);
         }
-        swept_trigger_contacts(&assemblies, &scene, &touch_candidates, &mut substep_contacts);
+        swept_trigger_contacts(
+            &assemblies, &scene, &touch_candidates, &mut substep_contacts, &mut blocks,
+        );
     }
 
     let destroy_height = read_fallen_parts_destroy_height(ctx, world_root_id);
@@ -2736,6 +2746,7 @@ fn run_simulation(
         &touch_candidates,
         &substep_contacts,
         root_set,
+        &mut blocks,
     )?;
 
     Ok(())
@@ -2770,7 +2781,11 @@ fn swept_trigger_contacts(
     scene: &Scene,
     passive: &[TouchCandidate],
     contacts: &mut BTreeSet<(String, String)>,
+    blocks: &mut ContactBlocks,
 ) {
+    if bodies.iter().any(|b| b.can_touch && !b.can_collide) {
+        blocks.rebuild(bodies, SimulatedAssembly::swept_bounds);
+    }
     for (index, body) in bodies.iter().enumerate() {
         let moved = body.step_start != body.pos;
         if !body.can_touch || (body.can_collide && (!moved
@@ -2784,7 +2799,7 @@ fn swept_trigger_contacts(
             if !body.can_collide {
                 // Compare moving triggers in the other body's reference
                 // frame. Crossing the same spot at different times is a miss.
-                for (j, other) in bodies.iter().enumerate() {
+                for (j, other) in blocks.nearby(bodies, start.swept(delta)) {
                     if !other.can_touch || (!other.can_collide && j <= index) {
                         continue;
                     }
@@ -3536,6 +3551,7 @@ fn solve_dynamic_collisions(
     order: &mut [usize],
     no_collide: &HashMap<String, HashSet<String>>,
     substep_contacts: &mut BTreeSet<(String, String)>,
+    blocks: &mut ContactBlocks,
 ) {
     // Resolve supports bottom-up, even when a falling box entered the solver
     // before the sleeping stack. Keep assembly indices stable for constraints.
@@ -3543,8 +3559,16 @@ fn solve_dynamic_collisions(
         order.sort_unstable_by(|&i, &j| assemblies[i].pos[1].total_cmp(&assemblies[j].pos[1])
             .then(i.cmp(&j)));
     }
+    blocks.rebuild(order, |&idx| assemblies[idx].contact_bounds());
     for (rank, &first) in order.iter().enumerate() {
-        for &second in &order[rank + 1..] {
+        let mut next = rank + 1;
+        while next < order.len() {
+            if next % RUN == 0 && blocks.misses(next / RUN, assemblies[first].contact_bounds()) {
+                next += RUN;
+                continue;
+            }
+            let second = order[next];
+            next += 1;
             let (i, j) = (first.min(second), first.max(second));
             let (left, right) = assemblies.split_at_mut(j);
             let a = &mut left[i];
@@ -3616,6 +3640,10 @@ fn solve_dynamic_collisions(
                 a.pos[axis] -= sign * pen * (inv_ma / inv_sum);
                 b.pos[axis] += sign * pen * (inv_mb / inv_sum);
             }
+
+            let (ra, rb) = if first == i { (rank, next - 1) } else { (next - 1, rank) };
+            blocks.moved(ra, a);
+            blocks.moved(rb, b);
 
             let mut normal = [0.0; 3];
             normal[axis] = sign;
@@ -4779,6 +4807,7 @@ fn process_touch_events(
     candidates: &[TouchCandidate],
     substep_contacts: &BTreeSet<(String, String)>,
     root_set: &RootSet,
+    blocks: &mut ContactBlocks,
 ) -> mlua::Result<()> {
     let mut new_overlaps = BTreeSet::<(String, String)>::new();
     // Recheck sleeping pairs. The main pass below already tests every
@@ -4805,6 +4834,7 @@ fn process_touch_events(
     }
 
     // 2. Check stepped assembly members against all touch candidates.
+    blocks.rebuild(candidates, |c| c.bounds);
     for (i, ca) in candidates.iter().enumerate() {
         if ca.assembly_idx.is_none() {
             continue;
@@ -4817,7 +4847,7 @@ fn process_touch_events(
                 insert_ordered_pair(&mut new_overlaps, ca.id, &part.id);
             }
         }
-        for (j, cb) in candidates.iter().enumerate() {
+        for (j, cb) in blocks.nearby(candidates, ca.bounds) {
             if i == j {
                 continue;
             }
