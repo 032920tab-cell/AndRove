@@ -718,3 +718,24 @@ fn measure_warm_idle_physics() {
     assert_eq!(ensure_state(&lua).borrow().runs, 0);
     println!("IDLE calls={n} cpu_ns={cost}");
 }
+
+#[test]
+fn replacing_the_world_in_place_resets_motion_and_old_contacts() {
+    let (lua, ctx, _sched) = tests::setup_world(vec![]);
+    step_auto(&lua, &ctx, 1. / 60.).unwrap();
+    let state = ensure_state(&lua);
+    state.borrow_mut().active_touches.insert(
+        "ws".into(),
+        BTreeSet::from([("floor".into(), "part".into())]),
+    );
+    state.borrow_mut().last_intent_sequence = 99;
+    let fresh = ctx.borrow().fork_for_vm();
+    ctx.replace(fresh);
+    assert!(touching_parts(&lua, &ctx, "floor").is_empty());
+    step_auto(&lua, &ctx, 1. / 60.).unwrap();
+    let state = state.borrow();
+    assert!(state.active_touches.is_empty());
+    assert_eq!(state.last_intent_sequence, 0);
+    assert_eq!(state.world_uid, ctx.borrow().uid);
+    assert!(ctx.borrow().method_names.contains("StepPhysics"));
+}

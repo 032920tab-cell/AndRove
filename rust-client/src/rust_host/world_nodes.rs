@@ -332,7 +332,15 @@ impl NodeMap {
     }
     /// See `header_epoch`: equal values mean no header or membership change between.
     pub(crate) fn header_epoch(&self) -> u64 {
-        let pending = std::mem::take(&mut *self.header_pending.borrow_mut());
+        // Most frame queries have no structural work. Avoid constructing a
+        // new hash state and walking an empty table on every read.
+        let pending = {
+            let mut pending = self.header_pending.borrow_mut();
+            if pending.is_empty() {
+                return self.header_epoch.get();
+            }
+            std::mem::take(&mut *pending)
+        };
         let mut changed = false;
         for (id, before) in &pending {
             if self.header_hash(id) != *before {

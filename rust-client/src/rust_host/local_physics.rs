@@ -111,7 +111,7 @@ struct HumanoidController {
 #[derive(Default)]
 struct LocalPhysicsState {
     full_gravity_enabled: bool,
-    world_ptr: usize,
+    world_uid: u64,
     initial_scan_done: bool,
     // Active commands may belong to a paused preview or anchored body.
     // Preserve them for a later reparent/unanchor without ticking the map.
@@ -595,8 +595,15 @@ fn workspace_scan(
 }
 
 impl LocalPhysicsState {
-    fn reset_for_world(&mut self, world_ptr: usize) {
-        self.world_ptr = world_ptr;
+    fn ensure_world(&mut self, ctx: &world::WorldRef) {
+        let uid = ctx.borrow().uid;
+        if self.world_uid == uid {
+            return;
+        }
+        // The bindings normally did this already. A replacement world can
+        // occupy the same Rc, so identify it by uid, not address.
+        install_world(ctx);
+        self.world_uid = uid;
         self.initial_scan_done = false;
         self.paused_activity = false;
         self.idle_sequence = u64::MAX;
@@ -892,17 +899,14 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
 /// Automatic per-frame simulation hook called by `frame_phases::step`.
 /// Executes in `O(1)` (`0` heap allocations) when no local physics activity exists.
 pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua::Result<()> {
-    install_world(ctx);
     if world::uses_actor_namespace(ctx) || !elapsed.is_finite() || elapsed <= 0.0 {
         return Ok(());
     }
     let Some(state_app) = lua.app_data_ref::<LocalPhysicsRef>() else {
         return Ok(());
     };
-    let state_rc = state_app.0.clone();
-    drop(state_app);
-
-    let world_ptr = Rc::as_ptr(ctx) as usize;
+    let mut st = state_app.0.borrow_mut();
+    st.ensure_world(ctx);
     let (sequence, topology_rev, node_count, mutations_stamp, intents_max_seq, header_epoch, record_epoch) = {
         let w = ctx.borrow();
         let mut_stamp = w
@@ -931,10 +935,6 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
 
     // O(1) zero-allocation fast exit when nothing has changed and nothing is awake.
     {
-        let mut st = state_rc.borrow_mut();
-        if st.world_ptr != world_ptr {
-            st.reset_for_world(world_ptr);
-        }
         if !st.full_gravity_enabled
             && st.initial_scan_done
             && (st.paused_activity || (st.active_roots.is_empty() && st.active_humanoids.is_empty()))
@@ -951,6 +951,9 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         }
     }
 
+    drop(st);
+    let state_rc = state_app.0.clone();
+    drop(state_app);
     let workspace_id = {
         let w = ctx.borrow();
         w.services
@@ -1155,10 +1158,7 @@ fn resolve_character_root(
 // Explicit steps can run before the first automatic frame. Observe the same
 // ordered command stream in both paths without consuming it for other readers.
 fn prepare_commands(ctx: &world::WorldRef, state: &mut LocalPhysicsState) {
-    let world_ptr = Rc::as_ptr(ctx) as usize;
-    if state.world_ptr != world_ptr {
-        state.reset_for_world(world_ptr);
-    }
+    state.ensure_world(ctx);
     let excluded = live_detached_character_root(ctx, state);
     observe_commands(ctx, state, excluded.as_ref());
 }
@@ -1168,6 +1168,7 @@ fn prepare_commands(ctx: &world::WorldRef, state: &mut LocalPhysicsState) {
 pub(crate) fn before_frame_reply(lua: &Lua, ctx: &world::WorldRef) {
     let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
     let mut st = state.0.borrow_mut();
+    st.ensure_world(ctx);
     let start = st.last_mutations_stamp.1;
     st.last_mutations_stamp = (0, 0);
     let (pending_commands, new_mutations) = {
@@ -1181,10 +1182,6 @@ pub(crate) fn before_frame_reply(lua: &Lua, ctx: &world::WorldRef) {
     };
     if !pending_commands && !new_mutations {
         return;
-    }
-    let world_ptr = Rc::as_ptr(ctx) as usize;
-    if st.world_ptr != world_ptr {
-        st.reset_for_world(world_ptr);
     }
     if pending_commands {
         prepare_commands(ctx, &mut st);
@@ -4920,7 +4917,7 @@ pub(crate) fn touching_parts(lua: &Lua, ctx: &world::WorldRef, id: &str) -> Vec<
         return Vec::new();
     };
     let state = state.0.borrow();
-    if state.world_ptr != Rc::as_ptr(ctx) as usize || !ctx.borrow().nodes.is_live(id) {
+    if state.world_uid != ctx.borrow().uid || !ctx.borrow().nodes.is_live(id) {
         return Vec::new();
     }
     let Some(root) = joint_graph::world_root(ctx, id) else {
