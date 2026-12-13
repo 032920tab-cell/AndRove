@@ -4713,6 +4713,11 @@ fn derived_view(
             let size = get_property_from_entry(world, id, "TextSize", entry).ok()?.as_f64()?;
             enum_item_json("FontSize", font_size_for(size))
         }
+        "ContentText" if matches!(class, "TextLabel" | "TextButton" | "TextBox") => {
+            let read = |field: &str| world.styling.applied_value(world, id, field)
+                .or_else(|| get_property_from_entry(world, id, field, entry).ok());
+            Some(super::gui::content_text(read("Text")?, read("RichText") == Some(Json::Bool(true))))
+        }
         _ => None,
     }
 }
@@ -4755,6 +4760,8 @@ fn derived_of(class: &str, key: &str) -> Option<(String, bool)> {
     match key {
         "FontFace" if super::reflection::derives_font(class) => Some(("Font".into(), false)),
         "TextSize" if super::reflection::derives_font(class) => Some(("FontSize".into(), false)),
+        "Text" | "RichText" if matches!(class, "TextLabel" | "TextButton" | "TextBox") =>
+            Some(("ContentText".into(), false)),
         _ => None,
     }
 }

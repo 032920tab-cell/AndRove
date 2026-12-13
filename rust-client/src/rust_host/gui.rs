@@ -938,30 +938,56 @@ fn scrolling_axes(v: &Json) -> (bool, bool) {
         },
     }
 }
-fn decode_entities(input: &str) -> String {
-    input
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
+fn decode_entities(input: &str) -> std::borrow::Cow<'_, str> {
+    if !input.contains('&') {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    std::borrow::Cow::Owned(
+        input
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&"),
+    )
 }
 fn rich_text(source: &str) -> Option<(String, Json)> {
-    if source.len() > 4096 || !source.is_char_boundary(source.len()) {
+    parse_markup(source, true)
+}
+
+/// ContentText is not limited by the preview frame's byte/run budgets.
+/// Parse exactly the same tags without constructing a JSON run per span.
+pub(super) fn content_text(text: Json, rich: bool) -> Json {
+    if rich {
+        if let Some(source) = text.as_str().filter(|s| s.contains(['<', '&'])) {
+            if let Some((plain, _)) = parse_markup(source, false) {
+                return Json::String(plain);
+            }
+        }
+    }
+    text
+}
+
+fn parse_markup(source: &str, styled: bool) -> Option<(String, Json)> {
+    if styled && source.len() > 4096 {
         return None;
     }
-    let mut text = String::new();
+    let mut text = String::with_capacity(source.len());
     let mut runs: Vec<Json> = Vec::new();
     let mut styles: Vec<(String, Json, u8)> = vec![(String::new(), json!({}), 0)];
     let mut pos = 0;
     while pos < source.len() {
         if source.as_bytes()[pos] == b'<' {
+            if let Some(comment) = source[pos..].strip_prefix("<!--") {
+                pos += 4 + comment.find("-->")? + 3;
+                continue;
+            }
             let end = source[pos..].find('>')? + pos;
             let raw = source[pos + 1..end].trim();
             if raw == "br/" || raw == "br /" {
                 append_cased(
                     &mut text,
-                    &mut runs,
+                    styled.then_some(&mut runs),
                     "\n",
                     &styles.last()?.1,
                     styles.last()?.2,
@@ -1041,7 +1067,7 @@ fn rich_text(source: &str) -> Option<(String, Json)> {
         let decoded = decode_entities(&source[pos..end]);
         append_cased(
             &mut text,
-            &mut runs,
+            styled.then_some(&mut runs),
             &decoded,
             &styles.last()?.1,
             styles.last()?.2,
@@ -1049,11 +1075,17 @@ fn rich_text(source: &str) -> Option<(String, Json)> {
         );
         pos = end;
     }
-    if styles.len() != 1 || text.len() > 4096 || runs.len() > 128 {
+    if styles.len() != 1 {
+        return None;
+    }
+    if !styled {
+        return Some((text, Json::Null));
+    }
+    if text.len() > 4096 || runs.len() > 128 {
         return None;
     }
     let runs = Json::Array(runs);
-    if runs.to_string().len() > 12 * 1024 {
+    if crate::render_projection::bounded_json_byte_len(&runs, 12 * 1024).is_err() {
         return None;
     }
     Some((text, runs))
@@ -1069,11 +1101,8 @@ fn append_run(runs: &mut Vec<Json>, text: &str, style: Json) {
     }
     if let Some(last) = runs.last_mut() {
         if last.get("style") == Some(&style) {
-            if let Some(t) = last
-                .get_mut("text")
-                .and_then(|value| value.as_str().map(ToOwned::to_owned))
-            {
-                last["text"] = json!(format!("{t}{text}"));
+            if let Some(Json::String(t)) = last.get_mut("text") {
+                t.push_str(text);
                 return;
             }
         }
@@ -1082,12 +1111,20 @@ fn append_run(runs: &mut Vec<Json>, text: &str, style: Json) {
 }
 fn append_cased(
     plain: &mut String,
-    runs: &mut Vec<Json>,
+    runs: Option<&mut Vec<Json>>,
     source: &str,
     style: &Json,
     casing: u8,
     previous: Option<bool>,
 ) {
+    let Some(runs) = runs else {
+        if casing == 0 {
+            plain.push_str(source);
+        } else {
+            plain.extend(source.chars().flat_map(char::to_uppercase));
+        }
+        return;
+    };
     if casing == 0 {
         plain.push_str(source);
         append_run(runs, source, style.clone());

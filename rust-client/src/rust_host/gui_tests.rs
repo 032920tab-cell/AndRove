@@ -263,6 +263,74 @@ fn setup_lua_gui_world() -> (
 }
 
 #[test]
+fn content_text_follows_visible_text_without_mutating_source_or_signaling_style_only_edits(
+) -> mlua::Result<()> {
+    let (lua, ctx, sched) = setup_lua_gui_world();
+    lua.load(
+        r#"
+        task.spawn(function()
+        local pg=game:GetService("Players").tester.PlayerGui
+        local screen=Instance.new("ScreenGui",pg)
+        for _,cls in ipairs({"TextButton","TextBox","TextLabel"}) do
+            local value=Instance.new(cls)
+            assert(value.ContentText == value.Text,cls)
+            value.Text = "<b>Rain &amp; snow</b><br/>猫"
+            assert(value.ContentText == value.Text,cls..": "..value.ContentText)
+            assert(not pcall(function() value.ContentText="bad" end))
+            local count,changes=0,0
+            value:GetPropertyChangedSignal("ContentText"):Connect(function()
+                count+=1
+                assert(type(value.ContentText)=="string")
+            end)
+            value.Changed:Connect(function(key)
+                if key=="ContentText" then changes+=1 end
+            end)
+            value.RichText=true
+            assert(value.ContentText=="Rain & snow\n猫",value.ContentText)
+            value.Text = "<i>Rain &amp; snow</i><!-- <b>invisible</b> --><br />猫"
+            task.wait()
+            assert(count==1 and changes==1,cls..": only style changed: "..count.." / "..changes)
+            value.Text="<uppercase>abc</uppercase>"
+            task.wait()
+            assert(value.ContentText=="ABC" and count==2 and changes==2)
+            local copy=value:Clone()
+            assert(copy.ContentText==value.ContentText)
+            value.Text="<b>broken"
+            assert(value.ContentText==value.Text)
+            value.Text="<b>"..string.rep("a",5000).."</b>"
+            assert(value.ContentText==string.rep("a",5000))
+            value.Text="<b>fin<!-- hidden -->al</b>"
+            assert(value.Text=="<b>fin<!-- hidden -->al</b>" and value.ContentText=="final")
+            assert(copy.ContentText=="ABC")
+            value.Size=UDim2.fromOffset(150,60)
+            value.Parent=screen
+        end
+        textComplete=true
+        end)
+    "#,
+    )
+    .exec()?;
+    let start = std::time::Instant::now();
+    for step in 0..12 {
+        let report = super::super::scheduler::step(
+            &lua,
+            &sched,
+            start + std::time::Duration::from_millis(20 * step),
+            std::time::Duration::from_millis(160),
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
+    assert!(lua.globals().get::<bool>("textComplete")?);
+    let frame = render_view(&ctx, false)?;
+    assert_eq!(frame["gui"].as_array().unwrap().len(), 3);
+    for g in frame["gui"].as_array().unwrap() {
+        assert_eq!(g["text"], "<b>fin<!-- hidden -->al</b>");
+        assert_eq!(g["contentText"], "final");
+    }
+    Ok(())
+}
+
+#[test]
 fn get_gui_objects_at_position_sorts_display_order_zindex_behavior_and_creation_order() {
     let (lua, _ctx, _sched) = setup_lua_gui_world();
     lua.load(
