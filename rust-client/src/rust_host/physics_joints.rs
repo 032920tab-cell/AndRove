@@ -88,7 +88,10 @@ pub(super) fn wake_connected<'a>(
             });
             if ids.clone().any(|p| !dynamic(p)) {
                 fixed.insert(id);
-                fixed.extend(ids);
+                for member in ids {
+                    known.insert(member);
+                    fixed.insert(member);
+                }
             } else {
                 for member in &mut ids {
                     known.insert(member);
