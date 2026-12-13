@@ -100,7 +100,7 @@ async function run(){
                 const probe=document.createElement('canvas');
                 probe.width=800;probe.height=600;
                 const samples=[],ctx=probe.getContext('2d',{willReadFrequently:true});
-                for(const frame of lamps){
+                for(const frame of [...lamps,lamps[1]]){
                     viewer.frame(frame);
                     for(let i=0;i<5;i++)await new Promise(done=>requestAnimationFrame(done));
                     const canvas=root.querySelector('canvas');
@@ -120,7 +120,40 @@ async function run(){
             assert.ok(blue[0][2]>dark[0][2]+60&&blue[1][2]>dark[1][2]+60);
             assert.deepEqual(turned,dark);
             assert.deepEqual(off,dark);
+            assert.deepEqual(result.samples.at(-1),red);
         }
+        const layers=await page.evaluate(()=>{
+            const overlay=document.getElementById('overlay');
+            const gui=new RoveWorld.GuiEffects(overlay,()=>null);
+            const sprite=(id,z,rgb)=>{
+                const data=new Uint8Array(44),view=new DataView(data.buffer);
+                for(const [i,n] of [[0,60],[4,50],[24,64],[28,20]])view.setFloat32(i,n,true);
+                data.set([...rgb,255],36);
+                return {id,parent:'frame',kind:'gui',z,count:1,data:btoa(String.fromCharCode(...data))};
+            };
+            let effects=[sprite('near',3,[0,255,0]),sprite('far',1,[255,0,0])];
+            const draw=extra=>gui.update({gui:[{id:'frame',box:[40,42,40,16,90],...extra}],viewport:[800,600],effects});
+            draw({clipsDescendants:true});
+            const layer=overlay.querySelector('canvas');
+            const pixel=(x,y)=>[...layer.getContext('2d').getImageData(x-parseInt(layer.style.left),y-parseInt(layer.style.top),1,1).data];
+            const center=pixel(60,50), outside=pixel(45,50);
+            effects=[{...effects[0],z:0},effects[1]];
+            draw({clip:[44,34,20,32],paintOrder:6});
+            const red=pixel(45,50),clipped=pixel(70,50),z=layer.style.zIndex;
+            draw({clipPolygon:[[20,25],[60,25],[60,75],[20,75]]});
+            const polygon=pixel(61,50),inside=pixel(59,50);
+            const reused=layer===overlay.querySelector('canvas');
+            effects=[{...effects[0],data:'invalid'}];
+            draw({});
+            const children=overlay.children.length;
+            gui.clear();
+            return {center,outside,red,clipped,z,polygon,inside,reused,children};
+        });
+        const empty=[0,0,0,0],red=[255,0,0,255];
+        assert.deepEqual(layers,{center:[0,255,0,255],outside:empty,red,clipped:empty,
+            z:'6',polygon:empty,inside:red,reused:true,children:0});
+        assert.deepEqual(errors,[]);
+        console.log('GUI rotation, both clip modes, order, reuse and cleanup passed');
     } finally { await browser.close(); }
 }
 run().catch(e=>{console.error(e);process.exitCode=1;});
