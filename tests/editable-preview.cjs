@@ -1,12 +1,19 @@
-// Optional Chromium smoke test: pass the --nocapture output of
-// ROVE_TEST_EDITABLE_FRAMES=1 cargo test --test offline_roblox_api
-// editable_frames_follow_luau_edits on stdin. Requires playwright-core
-// and a local Chromium installation. This script never starts a server.
+// Pass the --nocapture output of the offline_roblox_api integration suite
+// with ROVE_TEST_EDITABLE_FRAMES=1 on stdin. Supply an unused .png path to
+// save Tide's last frame. Requires playwright-core and a local Chromium.
+// See docs/editable-assets.md. This script never starts a server.
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path');
 const {chromium}=require('playwright-core');
 const root=path.resolve(__dirname,'..');
-const frames=JSON.parse(fs.readFileSync(0,'utf8').match(/ROVE_TEST_EDITABLE_FRAMES (\[.*\])/)[1]);
+const log=fs.readFileSync(0,'utf8');
+const frames=JSON.parse(log.match(/ROVE_TEST_EDITABLE_FRAMES (\[.*\])/)[1]);
+const tide=log.match(/ROVE_TEST_TIDE_FRAME (\{.*\})/);
+const output=process.argv[2];
+if(output){
+    assert.ok(tide,'include the Tide example test when requesting a screenshot');
+    assert.ok(output.endsWith('.png')&&!fs.existsSync(output),'choose a new .png file');
+}
 assert.equal(frames.length,4);
 
 async function run(){
@@ -90,12 +97,72 @@ async function run(){
                 return {backend,requests,seen,masked,remaining:world.children.length};
             },{frames,forceSoftware});
             console.log(JSON.stringify(receipt));
+            assert.equal(receipt.backend,forceSoftware?'software':'webgl','unexpected fallback in pixel check');
             assert.equal(receipt.remaining,0);
             assert.deepEqual(receipt.requests,[]);
             assert.deepEqual(failures,[]);
             assert.ok(receipt.seen.every(f=>f.ok),'pixel mismatch: '+receipt.backend);
             assert.ok(receipt.masked.every(f=>f.ok),'masked light mismatch: '+receipt.backend);
         }
+        if(tide)for(const forceSoftware of [true,false]){
+            await showTide(page,JSON.parse(tide[1]),failures,forceSoftware);
+        }
     }finally{await browser.close();}
+}
+async function showTide(page,frame,failures,forceSoftware){
+    await page.setViewportSize({width:1080,height:600});
+    await page.addStyleTag({content:`
+        body{margin:0;overflow:hidden}
+        #world{width:100vw!important;height:100vh!important}
+        #icon,#caption{position:absolute;z-index:2}
+        #caption{text-align:center;font-family:sans-serif}
+        .gui-image-layer{position:absolute;inset:0}
+        .gui-image{display:block;width:100%;height:100%;overflow:hidden}
+    `});
+    const receipt=await page.evaluate(async({frame,forceSoftware})=>{
+        const container=document.getElementById('world'),requests=[];
+        const viewer=RoveWorld.mount(container,{forceSoftware,loadAsset:()=>{requests.push('asset');throw Error('unexpected request');}});
+        const label=frame.gui.find(node=>node.class==='TextLabel');
+        const icon=frame.gui.find(node=>node.class==='ImageLabel');
+        const caption=document.createElement('div');
+        caption.id='caption';caption.textContent=label.text;
+        const rgb=color=>'rgb('+color.$color3.map(c=>Math.round(c*255)).join(',')+')';
+        caption.style.color=rgb(label.textColor);
+        caption.style.background=rgb(label.background);
+        document.body.append(caption);
+        const entry={element:document.getElementById('icon')};
+        for(const [el,gui] of [[entry.element,icon],[caption,label]]){
+            const [x,y,w,h]=gui.box;
+            Object.assign(el.style,{left:x+'px',top:y+'px',width:w+'px',height:h+'px',
+                lineHeight:h+'px',fontSize:gui.textSize+'px'});
+        }
+        RoveImage.apply(entry,icon,null,()=>requests.push('receipt'),frame.localImages);
+        viewer.setMode('script');
+        const camera={frame:{$cframe:{position:[-1.33,4,5.7],rotation:[1,0,0,0,1,0,0,0,1]}},fov:46};
+        viewer.frame({...frame,camera});
+        const canvas=container.querySelector('canvas'),probe=document.createElement('canvas');
+        probe.width=160;probe.height=96;
+        const ctx=probe.getContext('2d',{willReadFrequently:true});
+        const until=performance.now()+4000;
+        let count=0,ready=0;
+        while(performance.now()<until&&ready<3){
+            await new Promise(requestAnimationFrame);
+            ctx.drawImage(canvas,0,0,160,96);
+            const pixels=ctx.getImageData(0,0,160,96).data;
+            count=0;
+            for(let i=0;i<pixels.length;i+=4)if(pixels[i]>pixels[i+2]*1.35&&pixels[i]>75)count++;
+            ready=count>=250&&entry.element.querySelector('svg use')?ready+1:0;
+        }
+        window.disposeTide=()=>{viewer.dispose();RoveImage.clear(entry);caption.remove();};
+        return {backend:viewer.backend,caption:label.text,requests,warmPixels:count,ready};
+    },{frame,forceSoftware});
+    console.log(JSON.stringify(receipt));
+    assert.equal(receipt.backend,forceSoftware?'software':'webgl','unexpected fallback in Tide');
+    assert.deepEqual(receipt.requests,[]);
+    assert.equal(receipt.caption,'Afterglow');
+    assert.equal(receipt.ready,3,'Tide panel did not paint');
+    assert.deepEqual(failures,[]);
+    if(output&&!forceSoftware)await page.screenshot({path:output});
+    await page.evaluate(()=>window.disposeTide());
 }
 run().catch(err=>{console.error(err);process.exitCode=1;});

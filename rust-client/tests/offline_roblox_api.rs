@@ -30,6 +30,49 @@ fn editable_asset_fixture_completes_across_heartbeats() {
     );
 }
 
+#[test]
+fn tide_example_shares_one_painted_image_between_mesh_and_gui() {
+    let mut runtime = runtime();
+    let outcome = execute(
+        &mut runtime,
+        include_str!("../../examples/editable-tide.luau"),
+    );
+    assert_eq!(outcome, json!([61.0, 2562.0]));
+    let mut reply = runtime.call(json!({"op":"render","parts":true})).unwrap();
+    successful(&reply).unwrap();
+    let projection =
+        headless_luau::render_projection::project_frame(reply["frame"].take()).unwrap();
+    // The caption may reference its built-in font, but the image and mesh
+    // are local and must not appear in the asset delivery list.
+    assert!(
+        projection.assets().iter().all(|asset| {
+            asset.kind == "font" && asset.reference.starts_with("rbxasset://fonts/families/")
+        }),
+        "{:?}",
+        projection.assets()
+    );
+    let frame = projection.into_frame();
+    let images = frame["localImages"].as_object().unwrap();
+    assert_eq!(images.len(), 1);
+    let gui = frame["gui"].as_array().unwrap();
+    let icon = gui.iter().find(|g| g["class"] == "ImageLabel").unwrap();
+    assert!(gui.iter().any(|g| g["text"] == "Afterglow"));
+    assert!(images.contains_key(icon["localImage"].as_str().unwrap()));
+    assert_eq!(frame["parts"].as_array().unwrap().len(), 1);
+    let mesh = &frame["parts"][0]["mesh"];
+    assert_eq!(mesh["localTexture"], icon["localImage"]);
+    let packet = frame["localMeshes"][mesh["localMesh"].as_str().unwrap()]
+        .as_str()
+        .unwrap();
+    assert!(packet.starts_with("i1:"));
+    if std::env::var_os("ROVE_TEST_EDITABLE_FRAMES").is_some() {
+        println!(
+            "ROVE_TEST_TIDE_FRAME {}",
+            serde_json::to_string(&frame).unwrap()
+        );
+    }
+}
+
 fn runtime() -> Runtime {
     let snapshot = json!({
         "version":1, "sequence":0, "local_player":"player",
