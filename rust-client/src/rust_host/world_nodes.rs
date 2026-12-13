@@ -509,11 +509,14 @@ impl NodeMap {
     fn bump_epoch_for(&mut self, id: &str) {
         self.record_write(id, false);
     }
-    fn record_write(&mut self, id: &str, pose: bool) {
+    fn record_sync(&mut self, id: &str, pose: bool) {
         self.bump_epoch();
         if let Some(log) = self.sync_log.get_mut() {
             log.record(id, pose);
         }
+    }
+    fn record_write(&mut self, id: &str, pose: bool) {
+        self.record_sync(id, pose);
         let tag_index = self.tag_index.get_mut();
         // A pose cannot add or remove tags. Earlier general edits remain dirty.
         if let Some(index) = tag_index.as_mut().filter(|_| !pose) {
@@ -1102,6 +1105,16 @@ impl NodeMap {
     /// an animated game's frame.
     pub fn pose_data_mut(&mut self, id: &str) -> Option<&mut super::NodeData> {
         self.record_write(id, true);
+        self.edit_data(id)
+    }
+    /// A Transform, private motor marker or facial channel is still a
+    /// mutation for actors, but cannot directly move a raycast shape or
+    /// edit tags. The solver records the resulting part poses separately.
+    pub(crate) fn animation_data_mut(&mut self, id: &str) -> Option<&mut super::NodeData> {
+        self.record_sync(id, true);
+        self.edit_data(id)
+    }
+    fn edit_data(&mut self, id: &str) -> Option<&mut super::NodeData> {
         self.records
             .find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)
             .map(|entry| Rc::make_mut(entry).data_mut())
@@ -2235,6 +2248,25 @@ impl NodeMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn animation_markers_still_reach_forks_without_queuing_geometry() {
+        let mut map = NodeMap::default();
+        map.insert("joint".into(), node("joint", "root"));
+        let start = map.sync_cursor();
+        assert!(map.take_changes().is_none());
+        map.animation_data_mut("joint").unwrap();
+        assert_eq!(map.take_changes().unwrap().iter().count(), 0);
+        let mut count = 0;
+        assert!(map.changes_with_pose_since(start, |id, pose| {
+            assert_eq!((id, pose), ("joint", true));
+            count += 1;
+        }));
+        assert_eq!(count, 1);
+        map.data_mut("joint").unwrap();
+        map.animation_data_mut("joint").unwrap();
+        assert_eq!(map.take_changes().unwrap().iter().collect::<Vec<_>>(), [("joint", false)]);
+    }
 
     #[test]
     fn packed_logs_preserve_utf8_and_word_boundaries() {

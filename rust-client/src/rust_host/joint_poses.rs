@@ -165,7 +165,7 @@ fn target(lua: &Lua, ctx: &WorldRef, id: &str, target: Frame) -> mlua::Result<()
     )?;
     ctx.borrow_mut()
         .nodes
-        .pose_data_mut(id)
+        .animation_data_mut(id)
         .unwrap()
         .properties
         .insert(

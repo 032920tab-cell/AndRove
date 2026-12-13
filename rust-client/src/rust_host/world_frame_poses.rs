@@ -138,12 +138,13 @@ fn alias_values(p: &FramePose) -> [[f64; 3]; 3] {
 /// Only whole generated part frames and joint Transform writes can take
 /// this path. Keep the general transaction as the authority for malformed
 /// targets, unusual journal states and the byte/row limit slow paths.
-pub(crate) fn apply_frame_poses(
+#[cfg(test)]
+fn apply_frame_poses(
     ctx: &WorldRef,
     target: PoseTarget,
     poses: Vec<FramePose>,
 ) -> mlua::Result<Vec<(String, String)>> {
-    commit(ctx, target, poses, true)
+    commit(ctx, target, poses, true, |_, _| {})
 }
 
 /// BasePart aliases only fire Changed and their property signal. No Lua
@@ -157,7 +158,7 @@ pub(crate) fn apply_simulated_parts(
 ) -> mlua::Result<Vec<(String, String)>> {
     let notify = live_collections::has_active(lua, ctx)
         || !crate::rust_host::signals::none_keyed(lua, ctx, poses.iter().map(|p| p.id.as_str()));
-    commit(ctx, PoseTarget::Part, poses, notify)
+    commit(ctx, PoseTarget::Part, poses, notify, |_, _| {})
 }
 
 /// Playback marks every written motor pending before dispatching changes.
@@ -168,14 +169,12 @@ pub(crate) fn apply_animated_transforms(
     ctx: &WorldRef,
     poses: Vec<FramePose>,
     all_motors: bool,
+    mark: impl FnMut(&str, &mut NodeData),
 ) -> mlua::Result<Vec<(String, String)>> {
-    if !all_motors
+    let notify = !all_motors
         || live_collections::has_active(lua, ctx)
-        || !crate::rust_host::signals::none_keyed(lua, ctx, poses.iter().map(|p| p.id.as_str()))
-    {
-        return apply_frame_poses(ctx, PoseTarget::Transform, poses);
-    }
-    commit(ctx, PoseTarget::Transform, poses, false)
+        || !crate::rust_host::signals::none_keyed(lua, ctx, poses.iter().map(|p| p.id.as_str()));
+    commit(ctx, PoseTarget::Transform, poses, notify, mark)
 }
 
 fn commit(
@@ -183,6 +182,7 @@ fn commit(
     target: PoseTarget,
     poses: Vec<FramePose>,
     notify: bool,
+    mut mark: impl FnMut(&str, &mut NodeData),
 ) -> mlua::Result<Vec<(String, String)>> {
     let mut w = ctx.borrow_mut();
     let count = poses.len().saturating_mul(target.keys().len());
@@ -281,7 +281,10 @@ fn commit(
     rows.reserve(count);
     journal.reserve(poses.len());
     for (n, p) in poses.into_iter().enumerate() {
-        let data = nodes.pose_data_mut(&p.id).unwrap();
+        let data = match target {
+            PoseTarget::Transform => nodes.animation_data_mut(&p.id),
+            PoseTarget::Part => nodes.pose_data_mut(&p.id),
+        }.unwrap();
         data.local_overrides
             .write_matrix(keys[0], p.position, p.rotation);
         for (i, &key) in keys[1..].iter().enumerate() {
@@ -291,6 +294,7 @@ fn commit(
             *local_revision = local_revision.wrapping_add(1).max(1);
         }
         data.local_revision = *local_revision;
+        mark(&p.id, data);
         journal.push(Saved {
             start: rows.len(),
             target,

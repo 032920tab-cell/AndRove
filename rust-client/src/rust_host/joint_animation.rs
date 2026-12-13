@@ -100,28 +100,40 @@ pub(crate) fn apply(
     } else {
         None
     };
+    let all_motors = frames.len() == motors.len();
+    let mut motors = motors.into_iter().peekable();
     let changes = if numeric {
-        let all_motors = frames.len() == motors.len();
-        world::apply_animated_transforms(lua, ctx, frames, all_motors)?
+        // Frames and motors are in target order, with Bones omitted from
+        // motors. Commit the marker while the detached data is in hand.
+        world::apply_animated_transforms(lua, ctx, frames, all_motors, |id, data| {
+            if all_motors || motors.peek().is_some_and(|(motor, _)| motor == id) {
+                let (motor, applied) = motors.next().unwrap();
+                debug_assert_eq!(motor, id);
+                mark(data, applied);
+                state.borrow_mut().pending.insert(motor);
+            }
+        })?
     } else {
         world::apply_pose_command(ctx, writes, false, command)?
     };
+    // General transactions (including numeric fallback) call no marker
+    // hook. Only after successful validation do their motors become pending.
     for (id, applied) in motors {
-        // A private property, never a header field: keep the record's header
-        // (and every rig cached against it) as it was.
-        let mut w = ctx.borrow_mut();
-        let data = w.nodes.pose_data_mut(&id).unwrap();
-        match applied {
-            Applied::Numeric(p, r) => data.properties.insert_pending_motor(MOTOR, p, r),
-            Applied::Original(value) => {
-                let mut marker = serde_json::Map::with_capacity(3);
-                marker.insert("applied".into(), value);
-                marker.insert("pending".into(), Json::Bool(true));
-                marker.insert("source".into(), Json::from(0));
-                data.properties.insert(MOTOR.into(), Json::Object(marker));
-            }
-        }
+        mark(ctx.borrow_mut().nodes.animation_data_mut(&id).unwrap(), applied);
         state.borrow_mut().pending.insert(id);
     }
     world::pose_events(lua, ctx, changes)
+}
+
+fn mark(data: &mut world::NodeData, applied: Applied) {
+    match applied {
+        Applied::Numeric(p, r) => data.properties.insert_pending_motor(MOTOR, p, r),
+        Applied::Original(value) => {
+            let mut marker = serde_json::Map::with_capacity(3);
+            marker.insert("applied".into(), value);
+            marker.insert("pending".into(), Json::Bool(true));
+            marker.insert("source".into(), Json::from(0));
+            data.properties.insert(MOTOR.into(), Json::Object(marker));
+        }
+    }
 }

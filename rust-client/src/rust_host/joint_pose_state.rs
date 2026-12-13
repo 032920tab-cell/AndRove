@@ -306,7 +306,7 @@ pub(super) fn finish(
         // This private marker can only exist on a local record. Clearing it
         // does not change the rig's hierarchy, references or part geometry.
         if world::local_data(&w, id).is_some_and(|d| d.properties.contains_key(MOTOR)) {
-            let node = w.nodes.pose_data_mut(id).unwrap();
+            let node = w.nodes.animation_data_mut(id).unwrap();
             if success {
                 node.properties.discard(MOTOR);
             } else if let Some(value) = node.properties.get_mut(MOTOR) {
