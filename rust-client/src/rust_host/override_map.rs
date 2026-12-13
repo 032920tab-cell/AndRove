@@ -46,6 +46,56 @@ enum Field {
 }
 
 impl Field {
+    fn from_ref(key: &str, value: &Json) -> Self {
+        if key == "CFrame" {
+            if let Some(cf) = frame(value) {
+                return Self::Frame(Packed::new(cf));
+            }
+        } else if vector_key(key) {
+            if let Some(v) = vector(value) {
+                let small = v.map(|n| n as f32);
+                return if small.map(f64::from) == v {
+                    Self::Inline(small, OnceCell::new())
+                } else {
+                    Self::Vector(Packed::new(v))
+                };
+            }
+        }
+        Self::Raw(value.clone())
+    }
+
+    fn matches(&self, proposed: &Json) -> bool {
+        let same = match self {
+            Self::Frame(f) => frame(proposed).map(|next| f.numbers == next),
+            Self::Vector(v) => vector(proposed).map(|next| v.numbers == next),
+            Self::Inline(v, _) => vector(proposed).map(|next| v.map(f64::from) == next),
+            Self::Raw(value) => Some(value == proposed),
+        };
+        same.unwrap_or_else(|| self.json() == proposed)
+    }
+
+    fn numbers(&self) -> Option<Vec3> {
+        match self {
+            Self::Vector(v) => Some(v.numbers),
+            Self::Inline(xyz, _) => Some(xyz.map(f64::from)),
+            _ => None,
+        }
+    }
+
+    /// Export without warming the persistent read cache. Movers and clone
+    /// journals need an owned snapshot exactly once, often for a whole map.
+    fn peek(&self) -> Cow<'_, Json> {
+        match self {
+            Self::Raw(value) => Cow::Borrowed(value),
+            Self::Frame(f) => {
+                let (position, rotation) = f.numbers;
+                Cow::Owned(json!({"$cframe":{"position":position,"rotation":rotation}}))
+            }
+            Self::Vector(v) => Cow::Owned(json!({"$vector3":v.numbers})),
+            Self::Inline(xyz, _) => Cow::Owned(json!({"$vector3":xyz.map(f64::from)})),
+        }
+    }
+
     fn json(&self) -> &Json {
         match self {
             Self::Raw(value) => value,
@@ -86,6 +136,18 @@ fn frame(value: &Json) -> Option<Frame> {
         floats(props.get("position")?)?,
         floats(props.get("rotation")?)?,
     ))
+}
+
+fn vector_key(key: &str) -> bool {
+    matches!(
+        key,
+        "Position"
+            | "Orientation"
+            | "Rotation"
+            | "Size"
+            | "AssemblyLinearVelocity"
+            | "AssemblyAngularVelocity"
+    )
 }
 
 fn vector(value: &Json) -> Option<Vec3> {
@@ -136,6 +198,58 @@ fn name(key: &str) -> Cow<'static, str> {
     )
 }
 
+/// Immutable values shared by local clones. PropertyMap exposes &String
+/// keys (including in merged iteration), so these keep owned keys.
+#[derive(Default, Debug)]
+pub struct CloneFields(SmallMap<Field>);
+
+impl CloneFields {
+    pub(super) fn new(values: &[(&String, &Json)]) -> Self {
+        Self(
+            values
+                .iter()
+                .map(|&(key, value)| (key.clone(), Field::from_ref(key, value)))
+                .collect(),
+        )
+    }
+    pub(super) fn get(&self, key: &str) -> Option<&Json> {
+        self.0.get(key).map(Field::json)
+    }
+    pub(super) fn peek(&self, key: &str) -> Option<Cow<'_, Json>> {
+        Some(self.0.get(key)?.peek())
+    }
+    pub(super) fn packed_frame(&self) -> Option<Frame> {
+        match self.0.get("CFrame")? {
+            Field::Frame(f) => Some(f.numbers),
+            _ => None,
+        }
+    }
+    pub(super) fn packed_vector(&self, key: &str) -> Option<Vec3> {
+        self.0.get(key)?.numbers()
+    }
+    pub(super) fn matches(&self, key: &str, value: &Json) -> Option<bool> {
+        Some(self.0.get(key)?.matches(value))
+    }
+    pub(super) fn contains_key(&self, key: &str) -> bool {
+        self.0.contains_key(key)
+    }
+    pub(super) fn keys(&self) -> impl Iterator<Item = &String> {
+        self.0.keys()
+    }
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&String, &Json)> {
+        self.0.iter().map(|(key, field)| (key, field.json()))
+    }
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl From<Map<String, Json>> for CloneFields {
+    fn from(map: Map<String, Json>) -> Self {
+        Self::new(&map.iter().collect::<Vec<_>>())
+    }
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct Overrides {
     fields: SmallMap<Field, Cow<'static, str>>,
@@ -150,14 +264,7 @@ impl Overrides {
     /// retain four JSON trees per part. Noncanonical inputs still get
     /// the ordinary JSON comparison (including tagged number handling).
     pub(crate) fn matches(&self, key: &str, proposed: &Json) -> Option<bool> {
-        let field = self.fields.get(key)?;
-        let same = match field {
-            Field::Frame(f) => frame(proposed).map(|next| f.numbers == next),
-            Field::Vector(v) => vector(proposed).map(|next| v.numbers == next),
-            Field::Inline(v, _) => vector(proposed).map(|next| v.map(f64::from) == next),
-            Field::Raw(value) => Some(value == proposed),
-        };
-        Some(same.unwrap_or_else(|| field.json() == proposed))
+        Some(self.fields.get(key)?.matches(proposed))
     }
 
     pub fn contains_key(&self, key: &str) -> bool {
@@ -196,11 +303,7 @@ impl Overrides {
     }
 
     pub(crate) fn packed_vector(&self, key: &str) -> Option<Vec3> {
-        match self.fields.get(key)? {
-            Field::Vector(v) => Some(v.numbers),
-            Field::Inline(xyz, _) => Some(xyz.map(f64::from)),
-            _ => None,
-        }
+        self.fields.get(key)?.numbers()
     }
 
     pub fn insert(&mut self, key: String, value: Json) {
@@ -225,12 +328,7 @@ impl Overrides {
                     return true;
                 }
             }
-            "Position"
-            | "Orientation"
-            | "Rotation"
-            | "Size"
-            | "AssemblyLinearVelocity"
-            | "AssemblyAngularVelocity" => {
+            _ if vector_key(key) => {
                 if let Some(v) = vector(value) {
                     self.write_vector(key, v);
                     return true;
@@ -357,6 +455,56 @@ mod tests {
             Field::Inline(_, cell) => cell.get().is_none(),
             Field::Raw(_) => false,
         }));
+    }
+
+    #[test]
+    fn clone_layers_compare_without_expanding_and_never_mask_local_edits() {
+        use crate::rust_host::property_map::{PropertyMap, Shared};
+        use std::rc::Rc;
+        let map = json!({
+            "CFrame":{"$cframe":{"position":[0.1,1.,-0.],"rotation":ID}},
+            "Size":{"$vector3":[2.,4.,3.]},
+            "AssemblyLinearVelocity":{"$vector3":[1.+f64::EPSILON,-0.,0.2]},
+            "Position":{"$vector3":[9,8,7]},
+            "Material": "Slate"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let shared = Rc::new(Shared::Values(map.clone().into()));
+        let mut a = PropertyMap::from_full_sharing(map.clone(), None, shared.clone());
+        let b = a.clone();
+        assert!(a.own().is_empty() && a.shares_with(&b));
+        let (pos, rotation) = a.packed_frame().unwrap();
+        assert_eq!(pos, [0.1, 1., 0.]);
+        assert!(pos[2].is_sign_negative());
+        assert_eq!(rotation, ID);
+        assert_eq!(a.packed_vector("Size"), Some([2., 4., 3.]));
+        assert_eq!(a.packed_vector("Position"), None); // raw integers
+        assert_eq!(a.local_map(), map);
+        assert_eq!(b.local_map(), map);
+        assert_eq!(
+            a.packed_vector("AssemblyLinearVelocity").unwrap()[0],
+            1. + f64::EPSILON
+        );
+        let Shared::Values(fields) = &*shared else {
+            unreachable!()
+        };
+        for (k, v) in &map {
+            assert_eq!(fields.matches(k, v), Some(true));
+            match fields.0.get(k).unwrap() {
+                Field::Frame(v) => assert!(v.encoded.get().is_none()),
+                Field::Vector(v) => assert!(v.encoded.get().is_none()),
+                Field::Inline(_, cell) => assert!(cell.get().is_none()),
+                Field::Raw(_) => assert!(matches!(k.as_str(), "Position" | "Material")),
+            }
+        }
+        a.remove("Size");
+        a.insert("CFrame".into(), json!("replacement"));
+        assert!(a.packed_frame().is_none() && a.packed_vector("Size").is_none());
+        assert_eq!(b.to_map(), map);
+        assert_eq!(a.get("CFrame"), Some(&json!("replacement")));
+        assert!(a.get("Size").is_none());
     }
 
     #[test]

@@ -1939,6 +1939,8 @@ fn read_node_size_and_frame(
     let defaults = !node.server_owned || node.received_creation_complete || world.tolerate_unknown_sets;
     let size = if let Some(size) = local_size {
         size?
+    } else if let Some(size) = node.properties.packed_vector("Size") {
+        size.iter().all(|v| *v > 0. && *v <= f32::MAX as f64).then_some(size)?
     } else if let Some(v) = node.properties.get("Size") {
         parse_size_ref(v)?
     } else if class_name == "Terrain" {
@@ -1950,6 +1952,8 @@ fn read_node_size_and_frame(
     };
     let (pos, rot, is_identity) = if let Some(frame) = local_cf {
         frame?
+    } else if let Some((pos, rot)) = node.properties.packed_frame() {
+        (pos, rot, validate_rotation(&rot).ok()?)
     } else if let Some(v) = node.properties.get("CFrame") {
         parse_frame_ref(v, false)?
     } else if class_name == "Terrain" || defaults {

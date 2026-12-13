@@ -21,15 +21,18 @@ end
 local ref=Instance.new("ObjectValue", scene)
 ref.Name="Target"
 ref.Value=scene.P1
-wait(20)
+wait(60)
 mark("template")
+wait(30)
 local a=scene:Clone()
-wait(20)
+wait(60)
 mark("copy")
+wait(30)
 scene.P1.Transparency=0.5
 local b=scene:Clone()
-wait(20)
+wait(60)
 mark("copies")
+wait(30)
 for _,copy in {a,b} do
     assert(copy.Parent==nil and copy.Target.Value==copy.P1 and copy.P1~=scene.P1)
     assert(copy.P1.Transparency==(if copy==a then 0 else 0.5))
@@ -46,6 +49,6 @@ for _,copy in {a,b} do
 end
 wait(24)
 mark("read")
-assert(frames==132 and checks==12288 and checksum==37754880)
+assert(frames==342 and checks==12288 and checksum==37754880)
 print('ROVE_BENCH_WORK {"frames":'..frames..',"checks":'..checks..',"checksum":'..checksum..'}')
 return checks,checksum

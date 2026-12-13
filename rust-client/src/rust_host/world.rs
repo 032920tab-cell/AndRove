@@ -7314,14 +7314,12 @@ fn clone_shared_values(
         let mut shared = cell.borrow_mut();
         if let Some((_,existing)) = shared.get(source) {
             if matches!(&*existing, Shared::Values(values) if values.len() == candidate.len()
-                && candidate.iter().all(|(key, value)| values.get(key) == Some(*value)))
+                && candidate.iter().all(|(key, value)| values.matches(key, value) == Some(true)))
             {
                 return Some(existing);
             }
         }
-        let values = Rc::new(Shared::Values(
-            candidate.into_iter().map(|(key, value)| (key.clone(), value.clone())).collect(),
-        ));
+        let values = Rc::new(Shared::Values(super::override_map::CloneFields::new(&candidate)));
         shared.insert(source, (), &values);
         Some(values)
     })
@@ -10599,17 +10597,33 @@ fn fast_member(lua: &Lua, this: &InstanceHandle, raw_key: &mlua::LuaString) -> O
         {
             if let Some(data) = entry.overlay_data().or_else(|| entry.full_node()?.data.as_deref()) {
                 let fields = &data.local_overrides;
+                // Clones have the same compact numbers below their writable
+                // layer. Never bypass a local write, joint or received field.
+                let clone_field = |name: &str| {
+                    data.properties.shared().is_some()
+                        && entry.projected().is_none()
+                        && !fields.contains_key(name)
+                        && super::movement::received_joint_property_ref(data, name).is_none()
+                };
+                let packed_frame = || fields.packed_frame().or_else(|| {
+                    clone_field("CFrame").then(|| data.properties.packed_frame()).flatten()
+                });
                 if key == "CFrame" {
-                    if let Some((pos, rot)) = fields.packed_frame() {
+                    if let Some((pos, rot)) = packed_frame() {
                         let cf = super::cframe::CFrameValue::new(pos, rot).to_f32();
                         return Some(super::cframe::new_userdata(lua, cf).map(Value::UserData));
                     }
                 } else {
                     let packed = fields.packed_vector(key).or_else(|| {
+                        if matches!(key, "Size" | "AssemblyLinearVelocity" | "AssemblyAngularVelocity")
+                            && clone_field(key)
+                        {
+                            return data.properties.packed_vector(key);
+                        }
                         if key != "Position" || fields.contains_key(key) {
                             return None;
                         }
-                        let (pos, _) = fields.packed_frame()?;
+                        let (pos, _) = packed_frame()?;
                         (!super::movement::independent_part_alias(Some(data), entry.projected(), key))
                             .then_some(pos)
                     });

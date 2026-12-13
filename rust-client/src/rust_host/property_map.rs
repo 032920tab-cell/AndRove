@@ -56,7 +56,7 @@ fn default_index(defaults: &'static JsonMap) -> &'static DefaultIndex {
 /// `PropertyMap` (and `NodeData`) stays one pointer wider than its own values.
 #[derive(Debug)]
 pub enum Shared {
-    Values(SmallMap),
+    Values(super::override_map::CloneFields),
     Record(super::record_base::RecordBase),
 }
 
@@ -76,13 +76,16 @@ impl Shared {
     /// The value for `key` without keeping a decoded copy.
     fn peek(&self, key: &str) -> Option<Cow<'_, Value>> {
         match self {
-            Self::Values(values) => values.get(key).map(Cow::Borrowed),
+            Self::Values(values) => values.peek(key),
             Self::Record(base) => base.peek(key),
         }
     }
     /// Whether `key` holds `value`, without keeping a decoded copy.
     fn holds(&self, key: &str, value: &Value) -> Option<bool> {
-        self.peek(key).map(|held| held.as_ref() == value)
+        match self {
+            Self::Values(values) => values.matches(key, value),
+            Self::Record(base) => base.peek(key).map(|held| held.as_ref() == value),
+        }
     }
     fn keys(&self) -> Box<dyn Iterator<Item = &String> + '_> {
         match self {
@@ -187,6 +190,19 @@ impl PropertyMap {
     /// The layer below `own` this map reads, to give a clone of this node.
     pub fn shared(&self) -> Option<&Rc<Shared>> {
         self.shared.as_ref()
+    }
+
+    fn clone_fields(&self, key: &str) -> Option<&super::override_map::CloneFields> {
+        let Shared::Values(fields) = self.shared.as_deref()? else { return None };
+        (!self.own.contains_key(key) && !self.is_hidden(key)).then_some(fields)
+    }
+
+    pub(super) fn packed_frame(&self) -> Option<([f64; 3], [f64; 9])> {
+        self.clone_fields("CFrame")?.packed_frame()
+    }
+
+    pub(super) fn packed_vector(&self, key: &str) -> Option<[f64; 3]> {
+        self.clone_fields(key)?.packed_vector(key)
     }
 
     /// Like `from_full_sharing`, but the inherited constructor defaults
