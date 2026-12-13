@@ -13,6 +13,66 @@ pub(super) struct Nearby {
     // A floor typically supports many characters. Reuse it within the
     // immutable scene sample, never across calls or between worlds.
     last: Option<(usize, Collider)>,
+    velocity: Option<(usize, FloorMotion)>,
+}
+
+#[derive(Clone, Copy)]
+struct FloorMotion {
+    linear: [f64; 3],
+    angular: [f64; 3],
+    center: [f64; 3],
+}
+
+impl FloorMotion {
+    fn read(ctx: &world::WorldRef, part: &StaticCollider) -> Self {
+        let id = &part.id;
+        if ctx.borrow().nodes.class_name(id) == Some("Terrain") {
+            return Self {
+                linear: [0.; 3],
+                angular: [0.; 3],
+                center: [0.; 3],
+            };
+        }
+        let linear = read_vec3_prop(ctx, id, "AssemblyLinearVelocity").unwrap_or_default();
+        let angular = read_vec3_prop(ctx, id, "AssemblyAngularVelocity").unwrap_or_default();
+        let center = if angular == [0.; 3] {
+            [0.; 3]
+        } else {
+            geometry::assembly_center_for_motion(ctx, id)
+                .unwrap_or_else(|| scale3(add3(part.bounds.min, part.bounds.max), 0.5))
+        };
+        Self {
+            linear,
+            angular,
+            center,
+        }
+    }
+
+    fn at(self, point: [f64; 3]) -> [f64; 3] {
+        if self.angular == [0.; 3] {
+            self.linear
+        } else {
+            add3(self.linear, cross3(self.angular, sub3(point, self.center)))
+        }
+    }
+}
+
+/// Moving bodies are solved after the static walk. Carry their velocity
+/// into the next integration step, including the frame a rider jumps.
+pub(super) fn ride(rider: &mut SimulatedAssembly, platform: &SimulatedAssembly) {
+    let Some(walk) = &mut rider.walk else { return };
+    walk.loose = true;
+    let point = [
+        rider.pos[0],
+        platform.pos[1] + platform.step_extents[1],
+        rider.pos[2],
+    ];
+    walk.base = FloorMotion {
+        linear: platform.lin_vel,
+        angular: platform.ang_vel,
+        center: platform.center(),
+    }
+    .at(point);
 }
 
 fn shape(ctx: &world::WorldRef, part: &StaticCollider) -> Option<Collider> {
@@ -83,7 +143,7 @@ impl Nearby {
         character: Option<CharacterId>,
         params: &Params,
         ignore: impl Fn(&str) -> bool,
-    ) -> bool {
+    ) -> Option<[f64; 3]> {
         let mut area = Aabb3::from_center_extents(pos, root_half);
         area.min[1] -= leg + 0.25;
         self.fill(ctx, cols, area, character, ignore);
@@ -96,12 +156,33 @@ impl Nearby {
             leg + 0.25,
             &mut self.scratch,
         )
-        .is_some_and(|floor| (pos[1] - root_half[1] - leg - floor.height).abs() <= 0.25)
+        .filter(|floor| (pos[1] - root_half[1] - leg - floor.height).abs() <= 0.25)
+        .map(|floor| {
+            let index = self.indices[floor.collider as usize];
+            let motion = surface_motion(&mut self.velocity, ctx, cols, index);
+            motion.at([pos[0], floor.height, pos[2]])
+        })
     }
+}
+
+fn surface_motion(
+    cache: &mut Option<(usize, FloorMotion)>,
+    ctx: &world::WorldRef,
+    cols: Colliders<'_>,
+    index: usize,
+) -> FloorMotion {
+    if let Some((_, motion)) = cache.filter(|(i, _)| *i == index) {
+        return motion;
+    }
+    let motion = FloorMotion::read(ctx, cols.get(index));
+    *cache = Some((index, motion));
+    motion
 }
 
 pub(super) struct Walk {
     pub(super) motion: Motion,
+    pub(super) base: [f64; 3],
+    pub(super) loose: bool,
     pub(super) grip: Option<[f64; 2]>,
     pub(super) rotate: bool,
     params: Params,
@@ -181,6 +262,8 @@ impl Walk {
         };
         Self {
             motion,
+            base: [0.; 3],
+            loose: false,
             grip: None,
             rotate: true,
             params,
@@ -207,7 +290,8 @@ impl Nearby {
         let walk = asm.walk.as_ref().unwrap();
         let speed = walk.params.walk_speed;
         let r = dims.root_half[0].max(dims.root_half[2]).max(0.25) + 1.0;
-        let horizontal = r + h * speed;
+        let mut transport = walk.base[0].abs().max(walk.base[2].abs());
+        let horizontal = r + h * (speed + transport);
         let mut area =
             Aabb3::from_center_extents(asm.pos, [horizontal, dims.root_half[1], horizontal])
                 .swept(scale3(asm.lin_vel, h));
@@ -216,6 +300,30 @@ impl Nearby {
         self.fill(ctx, cols, area, asm.character_id, |id| {
             assembly_ignores_part(asm, id, no_collide)
         });
+        // Belts can start or reverse in a single tick. Check the speed
+        // of prospective floor surfaces before choosing the step count.
+        // The common shared floor is already cached for the body solver.
+        let [px, py, pz] = asm.pos;
+        let feet = py - dims.root_half[1] - dims.leg;
+        for &index in &self.indices {
+            let b = &cols.get(index).bounds;
+            if b.min[1] > py || b.max[1] < feet - motion::GROUND_SNAP {
+                continue;
+            }
+            let surface = surface_motion(&mut self.velocity, ctx, cols, index);
+            let velocity = surface.at([px, b.max[1], pz]);
+            transport = transport.max(velocity[0].abs()).max(velocity[2].abs());
+        }
+        let extra = r + h * (speed + transport) - horizontal;
+        if extra > 0.0 {
+            for axis in [0, 2] {
+                area.min[axis] -= extra;
+                area.max[axis] += extra;
+            }
+            self.fill(ctx, cols, area, asm.character_id, |id| {
+                assembly_ignores_part(asm, id, no_collide)
+            });
+        }
         let walk = asm.walk.as_mut().unwrap();
         let m = &mut walk.motion;
         m.position = asm.pos;
@@ -237,14 +345,16 @@ impl Nearby {
         // cannot fall between them. Normal walks still need just one step.
         // Reuse the swept candidate set and bound work for extreme input.
         let [x, _, z] = walk.input.move_dir;
-        let stride = x.abs().max(z.abs()) * speed * h;
+        let stride = (x.abs().max(z.abs()) * speed + transport) * h;
         let radius = motion::body_radius(&dims);
         let steps = if stride <= radius {
             1
         } else {
             (stride / radius).ceil().min(32.) as usize
         };
+        let loose = std::mem::take(&mut walk.loose);
         for _ in 0..steps {
+            let [px, py, pz] = m.position;
             m.step_with_contacts(
                 &self.world,
                 &dims,
@@ -253,8 +363,24 @@ impl Nearby {
                 h / steps as f64,
                 &mut self.scratch,
                 climb,
+                |floor| {
+                    // A thin loose platform can be within ground-snap
+                    // range of the map below. It wins until the pair
+                    // solver stops reporting support.
+                    if let Some(floor) = floor
+                        .filter(|f| !loose || f.height >= py - dims.root_half[1] - dims.leg - 1e-6)
+                    {
+                        let index = indices[floor.collider as usize];
+                        let motion = surface_motion(&mut self.velocity, ctx, cols, index);
+                        walk.base = motion.at([px, floor.height, pz]);
+                    }
+                    walk.base
+                },
                 &mut touch,
             );
+        }
+        if m.state == motion::CLIMBING {
+            walk.base = [0.; 3];
         }
         asm.pos = m.position;
         asm.lin_vel = m.velocity;

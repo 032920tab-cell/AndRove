@@ -4780,6 +4780,11 @@ fn validate_assembly_report(value: Json, center: bool) -> mlua::Result<Json> {
     Ok(value)
 }
 
+pub(crate) fn assembly_center_for_motion(ctx: &WorldRef, id: &str) -> Option<[f64;3]> {
+    let center = mass_assembly_value(ctx, id, "AssemblyCenterOfMass").ok()?;
+    part_velocity::motion_vector(&center, "AssemblyCenterOfMass").ok()
+}
+
 fn mass_assembly_value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
     let is_center = key == "AssemblyCenterOfMass";
     let members = mass_assembly_members(ctx, id)?;

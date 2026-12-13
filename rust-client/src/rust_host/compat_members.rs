@@ -630,7 +630,13 @@ compat_method!(get_user_cframe, "GetUserCFrame");
 compat_method!(get_user_cframe_enabled, "GetUserCFrameEnabled");
 compat_method!(nothing, "Nothing");
 compat_method!(play_emote, "PlayEmote");
-compat_method!(relative_velocity_at_floor, "GetRelativeVelocityAtFloor");
+fn relative_velocity_at_floor(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    if let Some([x, y, z]) = super::frame_phases::local_physics::relative_velocity(lua, ctx, id) {
+        let v = mlua::Vector::new(x as f32, y as f32, z as f32);
+        return Ok(MultiValue::from_vec(vec![Value::Vector(v)]));
+    }
+    call(lua, ctx, id, "GetRelativeVelocityAtFloor", args)
+}
 compat_method!(get_camera_state, "GetCameraState");
 compat_method!(zero_speed, "ZeroSpeed");
 compat_method!(get_inspect_menu_enabled, "GetInspectMenuEnabled");

@@ -180,13 +180,17 @@ impl Motion {
 
     /// One fixed step of `dt` seconds.
     pub(crate) fn step(&mut self, world: &CollisionWorld, dims: &Dimensions, params: &Params, input: &Input, dt: f64, scratch: &mut Vec<u32>) {
-        self.step_with_contacts(world, dims, params, input, dt, scratch, true, |_| {});
+        self.step_with_contacts(world, dims, params, input, dt, scratch, true, |_| [0.; 3], |_| {});
     }
 
     /// Local simulation reports touches to scripts. Prediction needs only
     /// the motion, so it supplies a no-op instead of storing a contact list.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn step_with_contacts(&mut self, world: &CollisionWorld, dims: &Dimensions, params: &Params, input: &Input, dt: f64, scratch: &mut Vec<u32>, can_climb: bool, mut touch: impl FnMut(u32)) {
+    pub(crate) fn step_with_contacts(
+        &mut self, world: &CollisionWorld, dims: &Dimensions, params: &Params,
+        input: &Input, dt: f64, scratch: &mut Vec<u32>, can_climb: bool,
+        support_velocity: impl FnOnce(Option<Floor>) -> Vec3, mut touch: impl FnMut(u32),
+    ) {
         if let Some(state) = input.forced {
             self.set_state(state);
         }
@@ -292,6 +296,15 @@ impl Motion {
                 }
             }
         }
+        // Walking velocity is relative to the contact. Apply transport
+        // before resolving walls, so a belt cannot carry a body through
+        // one. Height still follows the supporting surface, not the
+        // vertical velocity of the belt.
+        if climb.is_none() && input.mover_velocity.is_none() && !input.keep_velocity && !self.sliding {
+            let base = support_velocity(if grounded { floor } else { None });
+            v[0] += base[0];
+            v[2] += base[2];
+        }
         for c in &mut v {
             *c = c.clamp(-TERMINAL_SPEED * 4.0, TERMINAL_SPEED * 4.0);
         }
@@ -333,6 +346,20 @@ impl Motion {
                         v[0] = 0.;
                         v[2] = 0.;
                     }
+                }
+            }
+        }
+        // If the head travels farther than its radius, the upper sphere
+        // may already be on the far side of a thin ceiling at the new pose.
+        let rise = p[1] - self.position[1];
+        if !grounded && rise > body_radius(dims) {
+            let head = dims.root_half[1] + HEAD_ABOVE_ROOT;
+            let origin = [p[0], self.position[1], p[2]];
+            if let Some(hit) = world.raycast(origin, [0., 1., 0.], rise + head, scratch) {
+                if hit.normal[1] < 0.0 && hit.distance >= head - 1e-6 {
+                    touch(hit.collider);
+                    p[1] = (hit.position[1] - head).max(self.position[1]);
+                    v[1] = v[1].min(0.);
                 }
             }
         }

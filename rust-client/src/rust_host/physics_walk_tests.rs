@@ -332,6 +332,209 @@ fn climbing_signal_tracks_hanging_and_reversing() {
 }
 
 #[test]
+fn thin_moving_platform_wins_over_floor_below_within_ground_snap() {
+    run(r#"
+        local slide=block(0,0.25,0,28,0.5,12)
+        slide.CustomPhysicalProperties=PhysicalProperties.new(5,0,0)
+        slide.Anchored=false
+        slide.AssemblyLinearVelocity=v(5,0,0)
+        root.CFrame=CFrame.new(0,3.5,0)
+        h:Move(Vector3.zero,false)
+        steps(30)
+        assert(slide.Position.X>2,tostring(slide.Position))
+        assert(math.abs(slide.Position.X-root.Position.X)<0.18,tostring(root.Position))
+        assert(h:GetRelativeVelocityAtFloor().Magnitude<0.05,tostring(h:GetRelativeVelocityAtFloor()))
+        slide:Destroy()
+        h.Jump=true
+        steps(6)
+        assert(root.Position.Y<=3.5,tostring(root.Position))
+    "#);
+}
+
+#[test]
+fn sleeping_rider_wakes_on_a_belt_start_and_runs_relative_to_support() {
+    let (lua, ctx, sched) = tests::hero_world();
+    let step = |n| tests::pump_frames(&lua, &ctx, &sched, n, 1. / 60.);
+    lua.load(
+        r#"
+        h=workspace.Hero.Humanoid
+        root=workspace.Hero.HumanoidRootPart
+        h:Move(Vector3.zero,false)
+        speeds={}
+        h.Running:Connect(function(speed) table.insert(speeds,speed) end)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(15);
+    lua.load("workspace.Baseplate.AssemblyLinearVelocity=Vector3.new(6,0,0)")
+        .exec()
+        .unwrap();
+    step(15);
+    lua.load(
+        r#"
+        assert(root.Position.X>1.3,tostring(root.Position))
+        assert(h:GetRelativeVelocityAtFloor().Magnitude<0.05)
+        assert(#speeds==0 or (#speeds==1 and speeds[1]==0),table.concat(speeds,","))
+        table.clear(speeds)
+        h:Move(Vector3.xAxis,false)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(12);
+    lua.load("h:Move(Vector3.zero,false)").exec().unwrap();
+    step(12);
+    lua.load(
+        r#"
+        assert(#speeds==2 and speeds[1]==20 and speeds[2]==0,table.concat(speeds,","))
+        assert(math.abs(root.AssemblyLinearVelocity.X-6)<0.05)
+    "#,
+    )
+    .exec()
+    .unwrap();
+}
+
+#[test]
+fn high_speed_belt_acceleration_cannot_skip_a_wall() {
+    run(r#"
+        local belt=block(0,1,0,120,2,12)
+        belt.AssemblyLinearVelocity=v(1,0,0)
+        block(1.7,7,0,0.1,14,10)
+        root.CFrame=CFrame.new(0,5,0)
+        h:Move(Vector3.zero,false)
+        steps(2)
+        belt.AssemblyLinearVelocity=v(200,0,0)
+        steps(3)
+        assert(math.abs(root.Position.X-0.9)<0.02,tostring(root.Position))
+    "#);
+}
+
+#[test]
+fn dynamic_platform_rider_can_jump_after_being_carried() {
+    run(r#"
+        local slide=block(0,1,0,28,2,12)
+        slide.Material=Enum.Material.Slate
+        slide.CustomPhysicalProperties=PhysicalProperties.new(5,0,0)
+        slide.Anchored=false
+        slide.AssemblyLinearVelocity=v(5,0,0)
+        root.CFrame=CFrame.new(0,5,0)
+        h:Move(v(0,0,0),false)
+        steps(30)
+        assert(slide.Position.X>2,tostring(slide.Position))
+        assert(math.abs(slide.Position.X-root.Position.X)<0.18,tostring(root.Position))
+        assert(h.FloorMaterial==Enum.Material.Slate,tostring(h.FloorMaterial))
+        assert(h:GetRelativeVelocityAtFloor().Magnitude<0.05,tostring(h:GetRelativeVelocityAtFloor()))
+        h.Jump=true
+        steps(6)
+        assert(root.Position.Y>7,tostring(root.Position))
+        assert(math.abs(root.AssemblyLinearVelocity.X-5)<0.1,tostring(root.AssemblyLinearVelocity))
+    "#);
+}
+
+#[test]
+fn jumping_does_not_tunnel_through_a_thin_ceiling() {
+    run(r#"
+        block(0,6.3,0,40,0.1,16)
+        h.JumpPower=150
+        h.UseJumpPower=true
+        h.Jump=true
+        steps(1)
+        assert(root.Position.Y<=4.26,tostring(root.Position))
+        assert(root.AssemblyLinearVelocity.Y<0.01,tostring(root.AssemblyLinearVelocity))
+        steps(40)
+        assert(math.abs(root.Position.Y-3)<0.05,tostring(root.Position))
+    "#);
+}
+
+#[test]
+fn fast_belt_stops_at_a_thin_wall_without_reporting_idle() {
+    run(r#"
+        local belt=block(0,1,0,120,2,12)
+        belt.AssemblyLinearVelocity=v(200,0,0)
+        block(5,7,0,0.1,14,10)
+        root.CFrame=CFrame.new(0,5,0)
+        h:Move(v(0,0,0),false)
+        steps(5)
+        assert(math.abs(root.Position.X-4.20)<0.02,tostring(root.Position))
+        assert(math.abs(h:GetRelativeVelocityAtFloor().X+200)<0.05,tostring(h:GetRelativeVelocityAtFloor()))
+    "#);
+}
+
+#[test]
+fn immediate_jump_inherits_the_actual_support() {
+    run(r#"
+        local belt=block(0,1,0,120,2,12)
+        belt.AssemblyLinearVelocity=v(6,0,0)
+        root.CFrame=CFrame.new(0,5,0)
+        h.Jump=true
+        steps(2)
+        assert(math.abs(root.AssemblyLinearVelocity.X-6)<0.05,tostring(root.AssemblyLinearVelocity))
+        assert(math.abs(h:GetRelativeVelocityAtFloor().X)<0.05,tostring(h:GetRelativeVelocityAtFloor()))
+    "#);
+}
+
+#[test]
+fn moving_floor_carries_a_stationary_character_and_is_cached_in_air() {
+    run(r#"
+        local belt=block(0,1,0,80,2,12)
+        belt.AssemblyLinearVelocity=v(6,0,0)
+        root.CFrame=CFrame.new(0,5,0)
+        h:Move(v(0,0,0),false)
+        steps(30)
+        assert(math.abs(root.Position.X-3)<0.06,tostring(root.Position))
+        assert(math.abs(root.AssemblyLinearVelocity.X-6)<0.02)
+        assert(h:GetRelativeVelocityAtFloor().Magnitude<0.01,tostring(h:GetRelativeVelocityAtFloor()))
+        walk()
+        steps(10)
+        assert(math.abs(root.AssemblyLinearVelocity.X-22)<0.02,tostring(root.AssemblyLinearVelocity))
+        assert(math.abs(h:GetRelativeVelocityAtFloor().X-16)<0.02)
+        h.Jump=true
+        steps(2)
+        assert(h.FloorMaterial==Enum.Material.Air)
+        belt.AssemblyLinearVelocity=v(-10,0,0)
+        steps(4)
+        local rel=h:GetRelativeVelocityAtFloor()
+        assert(math.abs(root.AssemblyLinearVelocity.X-22)<0.02 and math.abs(rel.X-16)<0.02,tostring(rel))
+        assert(math.abs(rel.Y-root.AssemblyLinearVelocity.Y)<0.02)
+        belt:Destroy()
+        steps(60)
+        assert(h:GetState()==Enum.HumanoidStateType.Running,h:GetState().Name)
+        assert(math.abs(root.AssemblyLinearVelocity.X-16)<0.02,tostring(root.AssemblyLinearVelocity))
+        assert(math.abs(h:GetRelativeVelocityAtFloor().X-16)<0.02)
+    "#);
+}
+
+#[test]
+fn spinning_platform_supplies_velocity_at_the_character_not_its_center() {
+    run(r#"
+        local turn=block(0,1,0,24,2,24)
+        turn.AssemblyAngularVelocity=v(0,1,0)
+        root.CFrame=CFrame.new(6,5,0)
+        h:Move(v(0,0,0),false)
+        steps(20)
+        assert(root.Position.Z < -1.8 and math.abs((root.Position-v(0,5,0)).Magnitude-6)<0.05,tostring(root.Position))
+        assert(h:GetRelativeVelocityAtFloor().Magnitude<0.03,tostring(h:GetRelativeVelocityAtFloor()))
+        turn.AssemblyAngularVelocity=v(0,0,0)
+        steps(2)
+        assert(root.AssemblyLinearVelocity.Magnitude<0.01,tostring(root.AssemblyLinearVelocity))
+    "#);
+}
+
+#[test]
+fn relative_velocity_uses_body_motion_and_not_desired_speed() {
+    run(r#"
+        block(4,6,0,1,12,10)
+        walk()
+        steps(30)
+        assert(h:GetMoveVelocity().X>15)
+        assert(h:GetRelativeVelocityAtFloor().Magnitude<0.01)
+        root:Destroy()
+        assert(h:GetRelativeVelocityAtFloor()==Vector3.zero)
+    "#);
+}
+
+#[test]
 fn sleeping_character_senses_floor_changes_once_and_can_jump() {
     let (lua, ctx, sched) = tests::hero_world();
     let step = |n| tests::pump_frames(&lua, &ctx, &sched, n, 1. / 60.);

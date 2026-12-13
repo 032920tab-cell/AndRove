@@ -112,6 +112,10 @@ struct HumanoidController {
     initialized: bool,
     sliding: bool,
     grip: Option<[f64; 2]>,
+    // Velocity at the most recent point of support, retained in flight.
+    floor_velocity: [f64; 3],
+    loose_support: Option<Arc<str>>,
+    sampled_floor: bool,
     last_speed: f64,
 }
 
@@ -933,7 +937,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
             && read_bool(ctx, &root, "Anchored") == Some(false)
         {
             if let Some(hid) = body.humanoid.filter(|id| w.nodes.is_live(id)) {
-                state.active_humanoids.entry(hid).or_default();
+                state.active_humanoids.entry(hid).or_default().loose_support = w.nodes.shared_id(&body.support);
             } else {
                 state.active_roots.insert(root);
             }
@@ -2611,9 +2615,25 @@ fn run_simulation(
                 st.local_owned_humanoids.insert(hid.clone());
                 let ctrl = st.active_humanoids.entry(hid.clone()).or_default();
                 let initially_grounded = if !ctrl.initialized || settings.jump {
-                    nearby.standing(ctx, colliders, root_pos, root_half, foot_clearance,
+                    let floor = nearby.standing(ctx, colliders, root_pos, root_half, foot_clearance,
                         character_id, &settings.params, |id| !no_collide.is_empty() && component().any(|m|
-                            no_collide.get(m).is_some_and(|ids| ids.contains(id))))
+                            no_collide.get(m).is_some_and(|ids| ids.contains(id))));
+                    if let Some(base) = floor {
+                        ctrl.floor_velocity = base;
+                    }
+                    floor.is_some() || ctrl.loose_support.as_deref().is_some_and(|id| {
+                        // Loose assemblies are solved in pairs, outside the static
+                        // floor query. A stale contact must not enable a midair jump.
+                        in_world_root(&ctx.borrow(), id, world_root_id)
+                            && read_bool(ctx, id, "Anchored") == Some(false)
+                            && read_bool(ctx, id, "CanCollide") == Some(true)
+                            && !component().any(|m| no_collide.get(m).is_some_and(|ids| ids.contains(id)))
+                            && part_world_aabb(ctx, id).is_some_and(|b| {
+                                (root_pos[1] - root_half[1] - foot_clearance - b.max[1]).abs() <= 0.25
+                                    && [0, 2].into_iter().all(|i| root_pos[i] + root_half[i] > b.min[i]
+                                        && root_pos[i] - root_half[i] < b.max[i])
+                            })
+                    })
                 } else {
                     ctrl.grounded
                 };
@@ -2644,6 +2664,8 @@ fn run_simulation(
                         settings.params, vel, state, ctrl.sliding && jump_v.is_none(), settings.climbing,
                     );
                     if state == 12 { gait.grip = ctrl.grip; }
+                    gait.base = ctrl.floor_velocity;
+                    gait.loose = ctrl.loose_support.is_some() && was_grounded;
                     gait.rotate = settings.rotate;
                     walk = Some(Box::new(gait));
                 }
@@ -2972,7 +2994,8 @@ fn run_simulation(
 
         if let Some(ref hid) = asm.humanoid_id {
             physics_walk::publish_floor(lua, ctx, hid, asm, colliders, &assemblies, &mut last_floor)?;
-            finalize_humanoid_step(lua, ctx, state_rc, asm, hid)?;
+            let loose_support = asm.resting_on.map(|idx| &assemblies[idx].root_id);
+            finalize_humanoid_step(lua, ctx, state_rc, asm, hid, loose_support)?;
         } else {
             let mut st = state_rc.borrow_mut();
             for m in asm.parts() {
@@ -3846,6 +3869,11 @@ fn solve_dynamic_collisions(
                         b.lin_vel = sub3(b.lin_vel, scale3(t_dir, j_t * inv_mb));
                     }
                 }
+            }
+            if support_a && b.walk.is_some() {
+                physics_walk::ride(b, a);
+            } else if support_b && a.walk.is_some() {
+                physics_walk::ride(a, b);
             }
         }
     }
@@ -4837,6 +4865,7 @@ fn finalize_humanoid_step(
     state_rc: &Rc<RefCell<LocalPhysicsState>>,
     asm: &SimulatedAssembly,
     hid: &str,
+    loose_support: Option<&Arc<str>>,
 ) -> mlua::Result<()> {
     // Check if character arrived within 1.5 studs during this step's integration!
     let mut arrival = None;
@@ -4846,6 +4875,13 @@ fn finalize_humanoid_step(
             ctrl.grounded = asm.grounded;
             ctrl.sliding = asm.walk.as_ref().is_some_and(|w| w.motion.sliding && !asm.grounded);
             ctrl.grip = asm.walk.as_ref().and_then(|w| w.grip);
+            ctrl.loose_support = loose_support.cloned();
+            ctrl.sampled_floor = asm.walk.is_some();
+            if let Some(walk) = &asm.walk {
+                ctrl.floor_velocity = walk.base;
+            } else if asm.grounded {
+                ctrl.floor_velocity = [0.; 3];
+            }
             if let Some(ref goal) = ctrl.move_to {
                 if let Some(target) = resolve_move_to_goal(ctx, hid, goal) {
                     let dist = (target[0] - asm.pos[0]).hypot(target[2] - asm.pos[2]);
@@ -4907,7 +4943,8 @@ fn finalize_humanoid_step(
             let horiz_speed = if arrived_after_step {
                 0.0
             } else {
-                asm.lin_vel[0].hypot(asm.lin_vel[2])
+                let base = asm.walk.as_ref().map_or([0.; 3], |w| w.base);
+                (asm.lin_vel[0] - base[0]).hypot(asm.lin_vel[2] - base[2])
             };
             let prev_speed = state_rc
                 .borrow()
@@ -4966,6 +5003,7 @@ fn finalize_humanoid_step(
             .is_some_and(|c| c.move_to.is_some());
         has_move_to
             || !asm.grounded
+            || asm.walk.as_ref().is_some_and(|w| non_zero_vec3(w.base))
             || !asm.movers.is_empty()
             || asm.humanoid_flying
             || (!arrived_after_step
@@ -4995,6 +5033,29 @@ fn emit_humanoid_state_change(
     let old = humanoid_state::observed(ctx, hid)?.or(Some(8));
     world::set_engine_property(ctx, hid, "__HumanoidStateFeedback", json!(next), None)?;
     humanoid_state::emit(lua, ctx, hid, old, next)
+}
+
+/// For simulated characters, reuse the floor chosen by the solver, even
+/// after takeoff. Read current root velocity so writes since the last
+/// step take effect immediately. Unsimulated rigs retain their fallback.
+pub(crate) fn relative_velocity(lua: &Lua, ctx: &world::WorldRef, id: &str) -> Option<[f64;3]> {
+    let state = lua.app_data_ref::<LocalPhysicsRef>()?;
+    let st = state.0.try_borrow().ok()?;
+    if st.world_uid != ctx.borrow().uid || !st.local_owned_humanoids.contains(id) {
+        return None;
+    }
+    let root = world::ref_id(&world::get_property(ctx, id, "RootPart").ok()?);
+    let Some(root) = root.filter(|r| ctx.borrow().nodes.is_live(r)) else {
+        return Some([0.; 3]);
+    };
+    let base = if let Some(ctrl) = st.active_humanoids.get(id).filter(|c| c.sampled_floor) {
+        ctrl.floor_velocity
+    } else if st.sleeping.get(&root).is_some_and(|body| body.humanoid.as_deref() == Some(id)) {
+        [0.; 3]
+    } else {
+        return None;
+    };
+    Some(sub3(read_vec3_prop(ctx, &root, "AssemblyLinearVelocity")?, base))
 }
 
 /// Snapshot of the most recent solver contacts for a live part. Validate
