@@ -4234,11 +4234,27 @@ pub(crate) fn local_fields<'a>(
 }
 
 pub(crate) fn local_data<'a>(world: &'a World, id: &str) -> Option<&'a NodeData> {
-    let entry = world.nodes.entry(id)?;
+    entry_local_data(world.nodes.entry(id)?)
+}
+
+fn entry_local_data(entry: &world_nodes::NodeEntry) -> Option<&NodeData> {
     entry
         .full_node()
         .and_then(|n| n.data.as_deref())
         .or_else(|| entry.overlay_data())
+}
+
+/// Animation needs the live class even for a received target without any
+/// local edits. Read both from one entry without materializing its overlay.
+pub(crate) fn live_class_and_data<'a>(
+    world: &'a World,
+    id: &str,
+) -> Option<(&'a str, Option<&'a NodeData>)> {
+    let entry = world.nodes.entry(id)?;
+    if entry.destroyed() {
+        return None;
+    }
+    Some((entry.class_name(), entry_local_data(entry)))
 }
 
 /// Read the local state and ownership of a candidate physics part together.
@@ -6120,7 +6136,7 @@ pub(crate) fn indexed_subtree(world: &World, root: &str, limit: usize) -> Option
 }
 
 /// The first id in world order that is in `ids`, without copying the order.
-pub(crate) fn first_ordered_id_in(ctx: &WorldRef, ids: &std::collections::HashSet<String>) -> Option<String> {
+pub(crate) fn first_ordered_id_in(ctx: &WorldRef, ids: &std::collections::HashSet<&str>) -> Option<String> {
     ctx.borrow()
         .node_order
         .iter()

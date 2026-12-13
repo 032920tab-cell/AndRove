@@ -886,6 +886,21 @@ fn actor_animation_stale_names_reject_and_restore_the_whole_batch() {
     }
 }
 #[test]
+fn destroyed_animation_target_rejects_the_batch_before_commit() {
+    let (lua, ctx) = setup();
+    let joint = world::instance_id(&lua.globals().get::<Value>("joint").unwrap()).unwrap();
+    let bone = world::instance_id(&lua.globals().get::<Value>("bone").unwrap()).unwrap();
+    lua.load("bone:Destroy()").exec().unwrap();
+    let mut pose = identity();
+    pose.position[0] = 5.;
+    let err = movement::apply_animation_poses(&lua, &ctx, &[(joint, pose), (bone, identity())], &[])
+        .unwrap_err();
+    assert!(err.to_string().contains("pivot receiver is unavailable or destroyed"));
+    movement::flush_joint_poses(&lua, &ctx).unwrap();
+    lua.load("assert(joint.Transform.X==0 and arm.Position.X==4)").exec().unwrap();
+}
+
+#[test]
 fn malformed_target_cannot_partially_update_a_rig() {
     let (lua, ctx) = setup();
     let joint = world::instance_id(&lua.globals().get::<Value>("joint").unwrap()).unwrap();

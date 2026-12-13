@@ -4556,9 +4556,9 @@ pub(crate) fn choose_root(
             }
             Some((old, first)) if score == old && candidate != first => {
                 if selected.is_empty() {
-                    selected.insert(first.to_owned());
+                    selected.insert(first);
                 }
-                selected.insert(candidate.to_owned());
+                selected.insert(candidate);
             }
             _ => {}
         }

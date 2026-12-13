@@ -1268,27 +1268,30 @@ impl Graph {
         Ok(graph)
     }
     pub fn connected(&self, id: &str, recursive: bool) -> mlua::Result<Vec<String>> {
-        self.collect_connected(id, recursive, str::to_owned)
+        self.collect_connected(id, recursive, &mut HashSet::default(), str::to_owned)
     }
 
-    /// The graph owns both endpoint IDs. The solver only needs a borrowed
-    /// view while picking a root and traversing a component.
-    pub(crate) fn connected_ids(&self, id: &str, recursive: bool) -> mlua::Result<Vec<&str>> {
-        self.collect_connected(id, recursive, |id| id)
+    /// Components of the same rigid graph are disjoint. The solver keeps
+    /// their union for the solve pass, so use it as the BFS visited set too.
+    pub(crate) fn connected_ids<'a>(
+        &'a self,
+        id: &'a str,
+        covered: &mut HashSet<&'a str, foldhash::fast::RandomState>,
+    ) -> mlua::Result<Vec<&'a str>> {
+        self.collect_connected(id, true, covered, |id| id)
     }
 
     fn collect_connected<'a, T>(
         &'a self,
-        id: &str,
+        id: &'a str,
         recursive: bool,
+        seen: &mut HashSet<&'a str, foldhash::fast::RandomState>,
         save: impl Fn(&'a str) -> T,
     ) -> mlua::Result<Vec<T>> {
-        if !self.incident.contains_key(id) {
+        if !self.incident.contains_key(id) || !seen.insert(id) {
             return Ok(Vec::new());
         }
         let mut result = Vec::new();
-        let mut seen = HashSet::<&str, foldhash::fast::RandomState>::default();
-        seen.insert(id);
         let mut queue = VecDeque::from([id]);
         while let Some(next) = queue.pop_front() {
             for index in self.incident.get(next).into_iter().flatten() {
@@ -2069,6 +2072,19 @@ mod graph_cache_tests {
         ]}), None).unwrap()
     }
 
+    #[test]
+    fn borrowed_root_ties_follow_world_order_and_drop_lower_ranks() {
+        let ctx = Rc::new(RefCell::new(actor_topology_world()));
+        let rank = |_: &str| Ok((false, true, 1, 1.0));
+        for (members, start) in [(["c", "b"], "a"), (["a", "c"], "b"), (["b", "a"], "c")] {
+            assert_eq!(geometry::choose_root(&ctx, &members, start, rank).unwrap(), "a");
+        }
+        let winner = geometry::choose_root(&ctx, &["a", "b"], "c", |part| {
+            Ok((false, true, if part == "c" { 2 } else { 1 }, 1.0))
+        });
+        assert_eq!(winner.unwrap(), "c");
+    }
+
     /// The per-build container memo answers exactly as walking each start on its own, in any
     /// order: through a Model chain, a JointsService, a destroyed ancestor, a missing parent
     /// (an error, never recorded) and a detached subtree.
@@ -2733,12 +2749,28 @@ mod incremental_tests {
             let full = Graph::build_in_world(&ctx.borrow(), scope).unwrap();
             assert_same(&incremental, &full, context);
             // Connectivity answers follow (GetConnectedParts order included).
+            let mut covered = HashSet::default();
             for part in full.incident.keys() {
+                let expected = full.connected(part, true).ok();
                 assert_eq!(
                     incremental.connected(part, true).ok(),
-                    full.connected(part, true).ok(),
+                    expected,
                     "{context}: connected {part}"
                 );
+                // The solver walks each component once, reusing the visited
+                // set. Compare ordered members with an independent traversal.
+                if !covered.contains(part.as_str()) {
+                    let members = incremental.connected_ids(part, &mut covered);
+                    if let Some(expected) = expected {
+                        assert_eq!(members.unwrap(), expected, "{context}: component {part}");
+                        assert!(covered.contains(part.as_str()));
+                        assert!(expected.iter().all(|id| covered.contains(id.as_str())));
+                    } else {
+                        assert!(members.is_err(), "{context}: invalid component {part}");
+                        // The real solve aborts on a malformed component.
+                        covered.clear();
+                    }
+                }
             }
         }
     }

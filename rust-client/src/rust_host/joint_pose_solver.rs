@@ -236,7 +236,8 @@ pub(super) fn prepare(
     if edits.len() > LIMIT {
         return Err(err("joint pose batch exceeds 4096 joints"));
     }
-    prepare_with_inputs(ctx, graph, edits.keys(), |edge| edits.get(&edge.id), mode,
+    let edges = edits.keys().filter_map(|id| graph.edge(id));
+    prepare_with_inputs(ctx, graph, edges, |edge| edits.get(&edge.id), mode,
         authoritative, &mut Inputs::default(), false)
 }
 
@@ -249,13 +250,17 @@ pub(super) fn prepare_targets(
     inputs: &mut Inputs,
     numeric: bool,
 ) -> mlua::Result<Prepared> {
-    let targets = ids.iter().filter(|id| graph.edge(id).map_or_else(
-        || drives_pose(ctx, id),
-        |edge| edge.rigid && edge.class != "WeldConstraint",
-    ));
-    if ids.len() > LIMIT && targets.clone().nth(LIMIT).is_some() {
-        return Err(err("joint pose batch exceeds 4096 joints"));
+    let drives = |edge: &crate::rust_host::joint_graph::Edge| edge.rigid && edge.class != "WeldConstraint";
+    // Unregistered targets count for validation but cannot move a branch.
+    if ids.len() > LIMIT {
+        let mut targets = ids.iter().filter(|id| {
+            graph.edge(id).map_or_else(|| drives_pose(ctx, id), drives)
+        });
+        if targets.nth(LIMIT).is_some() {
+            return Err(err("joint pose batch exceeds 4096 joints"));
+        }
     }
+    let targets = ids.iter().filter_map(|id| graph.edge(id)).filter(|edge| drives(edge));
     let empty = serde_json::Map::new();
     // Only active rigid edges reach the dirty lookup below.
     prepare_with_inputs(ctx, graph, targets, |edge| {
@@ -265,8 +270,8 @@ pub(super) fn prepare_targets(
 
 fn prepare_with_inputs<'a, 'b>(
     ctx: &WorldRef,
-    graph: &Graph,
-    ids: impl Iterator<Item = &'a String>,
+    graph: &'a Graph,
+    edges: impl Iterator<Item = &'a crate::rust_host::joint_graph::Edge>,
     lookup: impl Fn(&crate::rust_host::joint_graph::Edge) -> Option<&'b serde_json::Map<String, Json>>,
     mode: Transforms,
     authoritative: &HashSet<String>,
@@ -277,7 +282,7 @@ fn prepare_with_inputs<'a, 'b>(
     // and collect member IDs in root order during the actual solve below.
     let mut roots = Vec::new();
     let mut covered = HashSet::<&str, foldhash::fast::RandomState>::default();
-    for edge in ids.filter_map(|id| graph.edge(id)) {
+    for edge in edges {
         if let Some(error) = &edge.error {
             return Err(err(format!("joint pose unavailable: {error}")));
         }
@@ -291,11 +296,9 @@ fn prepare_with_inputs<'a, 'b>(
         if crate::rust_host::joint_graph::container(ctx, start, false)?.is_none() {
             return Err(err("joint root is unavailable"));
         }
-        let members = graph.connected_ids(start, true)?;
+        let members = graph.connected_ids(start, &mut covered)?;
         let root = geometry::choose_root(ctx, &members, start, |part| inputs.score(ctx, part))?;
         roots.push((root, members.len() + 1));
-        covered.insert(start);
-        covered.extend(members);
     }
     roots.sort_unstable();
     let mut writes = Vec::new();

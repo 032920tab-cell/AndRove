@@ -20,7 +20,8 @@ pub(crate) fn apply(
         return Err(err("animation rig target limit exceeded"));
     }
     let state = state(lua, ctx)?;
-    let numeric = ctx.borrow().numeric_poses();
+    let w = ctx.borrow();
+    let numeric = w.numeric_poses();
     let mut frames = Vec::new();
     let mut writes = Vec::new();
     let mut motors = Vec::new();
@@ -31,35 +32,36 @@ pub(crate) fn apply(
         if !seen.insert(id) {
             return Err(err("duplicate animation target"));
         }
-        live(ctx, id)?;
-        let motor = animated(ctx, id);
-        if !motor && !world::is_a(ctx, id, "Bone") {
+        let (class, data) = world::live_class_and_data(&w, id)
+            .ok_or_else(|| err("pivot receiver is unavailable or destroyed"))?;
+        let motor = matches!(class, "Motor6D" | "AnimationConstraint");
+        if !motor && !world::class_is_a_pub(class, "Bone") {
             return Err(err("animation target must be Motor6D, Bone or AnimationConstraint"));
         }
         let target = Frame::from_cf(cf)?;
         // Keep unmodified animation targets numerical. A changed motor
         // still remembers its exact old value until the simulation flush.
-        let packed = world::local_fields(&ctx.borrow(), id)
-            .and_then(|f| f.packed_matrix("Transform"));
+        let packed = data.and_then(|d| d.local_overrides.packed_matrix("Transform"));
+        let previous_applied = || data?.properties.get(MOTOR)?.get("applied").cloned();
         if let Some((p, r)) = packed {
             let old = CFrameValue::new(p, r);
             if Frame::from_cf(&old).is_ok_and(|v| v == target) {
                 continue;
             }
             if motor {
-                let applied = match motor_field(ctx, id, "applied") {
+                let applied = match previous_applied() {
                     Some(value) => Applied::Original(value),
                     None => Applied::Numeric(p, r),
                 };
                 motors.push((id.clone(), applied));
             }
         } else {
-            let old = world::get_property(ctx, id, "Transform").unwrap_or(Json::Null);
+            let old = world::get_property_from_world(&w, id, "Transform").unwrap_or(Json::Null);
             if Frame::decode(&old).is_ok_and(|v| v == target) {
                 continue;
             }
             if motor {
-                motors.push((id.clone(), Applied::Original(motor_field(ctx, id, "applied").unwrap_or(old))));
+                motors.push((id.clone(), Applied::Original(previous_applied().unwrap_or(old))));
             }
         }
         if numeric {
@@ -75,6 +77,7 @@ pub(crate) fn apply(
             fields,
         });
     }
+    drop(w);
     if writes.is_empty() && frames.is_empty() {
         return Ok(());
     }
