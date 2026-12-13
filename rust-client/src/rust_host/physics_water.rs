@@ -69,6 +69,11 @@ impl<'a> Water<'a> {
                 if let Some(gait) = &mut body.walk {
                     if gait.can_swim {
                         gait.water(self.depth(ctx, body.pos, body.half_size));
+                        // Same terrain support journal as a buoy. Movement
+                        // and a pending goal still keep the controller awake.
+                        if gait.resting_in_water() {
+                            self.resting[index / 64] |= 1 << (index % 64);
+                        }
                     }
                 }
                 continue;

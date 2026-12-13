@@ -947,7 +947,10 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
             && read_bool(ctx, &root, "Anchored") == Some(false)
         {
             if let Some(hid) = body.humanoid.filter(|id| w.nodes.is_live(id)) {
-                state.active_humanoids.entry(hid).or_default().loose_support = w.nodes.shared_id(&body.support);
+                let ctrl = state.active_humanoids.entry(hid).or_default();
+                if w.nodes.class_name(&body.support) != Some("Terrain") {
+                    ctrl.loose_support = w.nodes.shared_id(&body.support);
+                }
             } else {
                 state.active_roots.insert(root);
             }
@@ -5067,7 +5070,9 @@ fn finalize_humanoid_step(
         }
     }
 
-    // Sleep humanoid controller once grounded and idle with no active MoveTo/Move/Jump/Movers.
+    // A stationary swimmer is supported by water. Reuse the sleeping
+    // body's change journal; draining the pool wakes the whole controller.
+    let treading = swimming && asm.walk.as_ref().is_some_and(|w| w.resting_in_water());
     let keep_awake = {
         let st = state_rc.borrow();
         let has_move_to = st
@@ -5075,7 +5080,7 @@ fn finalize_humanoid_step(
             .get(hid)
             .is_some_and(|c| c.move_to.is_some());
         has_move_to
-            || !asm.grounded
+            || !(asm.grounded || treading)
             || asm.walk.as_ref().is_some_and(|w| non_zero_vec3(w.base))
             || !asm.movers.is_empty()
             || asm.humanoid_flying

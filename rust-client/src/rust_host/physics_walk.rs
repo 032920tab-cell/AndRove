@@ -295,6 +295,10 @@ impl Walk {
         self.loose = false;
         self.base = [0.; 3];
     }
+
+    pub(super) fn resting_in_water(&self) -> bool {
+        self.input.forced == Some(motion::SWIMMING) && self.input.mover_velocity == Some([0.; 3])
+    }
 }
 
 impl Nearby {

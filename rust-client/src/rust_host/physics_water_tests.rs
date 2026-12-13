@@ -440,6 +440,10 @@ fn automatic_swimming_reports_changes_only_and_leaves_the_water_after_drain() {
     lua.load("assert(hum:GetState().Name=='Swimming'); assert(#speeds==1 and speeds[1]==0)")
         .exec()
         .unwrap();
+    let st = ensure_state(&lua);
+    let before = st.borrow().runs;
+    step(30);
+    assert_eq!(st.borrow().runs, before, "idle swimmer kept stepping");
     lua.load("hum:Move(Vector3.new(1,0,0),false)")
         .exec()
         .unwrap();
