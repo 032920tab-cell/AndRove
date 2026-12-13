@@ -77,7 +77,27 @@ impl ConstraintEndpoint {
         }
     }
 
-    fn push(&self, bodies: &mut [SimulatedAssembly], point: [f64; 3], impulse: [f64; 3]) {
+    // Change in point velocity per unit impulse, including the lever arm.
+    pub(super) fn response(
+        &self,
+        bodies: &[SimulatedAssembly],
+        point: [f64; 3],
+        axis: [f64; 3],
+    ) -> f64 {
+        let Self::Assembly { asm_idx, .. } = *self else {
+            return 0.;
+        };
+        let b = &bodies[asm_idx];
+        let moment = cross3(sub3(point, b.center()), axis);
+        1. / b.mass + dot3(moment, b.spin(moment))
+    }
+
+    pub(super) fn push(
+        &self,
+        bodies: &mut [SimulatedAssembly],
+        point: [f64; 3],
+        impulse: [f64; 3],
+    ) {
         let Self::Assembly { asm_idx, .. } = *self else {
             return;
         };

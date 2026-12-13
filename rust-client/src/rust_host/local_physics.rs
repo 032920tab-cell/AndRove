@@ -24,6 +24,8 @@ use std::{
 mod physics_angular;
 #[path = "physics_line.rs"]
 mod physics_line;
+#[path = "physics_winch.rs"]
+mod physics_winch;
 #[path = "physics_contact_blocks.rs"]
 mod contact_blocks;
 use contact_blocks::{ContactBlocks, RUN};
@@ -1658,7 +1660,8 @@ fn mechanical_constraint_wants_wake(
         }
         "RopeConstraint" => {
             let length = read_number(ctx, id, "Length").unwrap_or(5.0).max(0.0);
-            dist > length + 1.0e-3
+            dist > length + 1.0e-3 || physics_winch::Winch::read(ctx, id, length)
+                .is_some_and(|motor| motor.wants_wake(dist))
         }
         "RodConstraint" => {
             let length = read_number(ctx, id, "Length").unwrap_or(5.0).max(0.0);
@@ -1896,6 +1899,7 @@ enum ConstraintKind {
     Rope {
         length: f64,
         restitution: f64,
+        winch: Option<physics_winch::Winch>,
     },
     Rod {
         length: f64,
@@ -3758,6 +3762,7 @@ fn build_mechanical_constraint_spec(
             ConstraintKind::Rope {
                 length,
                 restitution,
+                winch: physics_winch::Winch::read(ctx, id, length),
             }
         }
         "RodConstraint" => {
@@ -3916,6 +3921,12 @@ fn apply_constraint_actuators(
 ) {
     if let ConstraintKind::Line(line) = mc.kind {
         line.apply(mc, assemblies, h);
+        return;
+    }
+    if let ConstraintKind::Rope { winch, .. } = mc.kind {
+        if let Some(motor) = winch {
+            motor.apply(mc, assemblies, h);
+        }
         return;
     }
     let (p0, r0, v0, w0, inv_m0, inv_i0) = eval_endpoint(&mc.ep0, assemblies);
@@ -4205,6 +4216,7 @@ fn project_mechanical_constraint(
         ConstraintKind::Rope {
             length,
             restitution,
+            ..
         } => {
             project_distance_constraint(
                 &mc.ep0,

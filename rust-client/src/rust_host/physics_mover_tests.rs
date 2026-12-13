@@ -400,3 +400,57 @@ fn line_force_wakes_only_the_receiving_end_until_reaction_is_enabled() {
         .exec()
         .unwrap();
 }
+
+#[test]
+fn rope_winch_reels_both_ways_and_preserves_slack_when_off() {
+    run(r#"
+        local q,b = body(10)
+        q.Anchored = true
+        local rope=Instance.new("RopeConstraint",p)
+        rope.Attachment0,rope.Attachment1 = a,b
+        rope.Length=15
+        rope.WinchEnabled=true
+        rope.WinchForce=1e6
+        rope.WinchResponsiveness=45
+        rope.WinchSpeed=6
+        rope.WinchTarget=4
+        step()
+        near(p.AssemblyLinearVelocity,v(6,0,0),"pull")
+        assert(math.abs(rope.CurrentDistance-9.9)<.001,rope.CurrentDistance)
+        rope.WinchTarget=12
+        step()
+        near(p.AssemblyLinearVelocity,v(-6,0,0),"release")
+        rope.WinchEnabled=false
+        p.AssemblyLinearVelocity=v(1,0,0)
+        step()
+        near(p.AssemblyLinearVelocity,v(1,0,0),"slack")
+        rope.WinchSpeed=-2
+        assert(rope.WinchSpeed==0,"negative winch speed")
+        rope.WinchEnabled=true
+        p.AssemblyLinearVelocity=v(0,0,0)
+        step()
+        near(p.AssemblyLinearVelocity,v(0,0,0),"stopped")
+    "#);
+}
+
+#[test]
+fn rope_winch_shares_a_finite_motor_impulse_and_settles_at_target() {
+    run(r#"
+        local q,b = body(10)
+        q.Size = v(4,2,2)
+        local rope=Instance.new("RopeConstraint",workspace)
+        rope.Attachment0,rope.Attachment1 = a,b
+        rope.Length=20
+        rope.WinchEnabled=true
+        rope.WinchTarget=6
+        rope.WinchSpeed=12
+        rope.WinchForce=480
+        step()
+        near(p.AssemblyLinearVelocity,v(1,0,0),"force budget")
+        near(q.AssemblyLinearVelocity,v(-.5,0,0),"opposite force")
+        rope.WinchForce=1e6
+        workspace:StepPhysics(1)
+        assert(math.abs(rope.CurrentDistance-6)<.002,rope.CurrentDistance)
+        assert(math.abs((q.Position.X*2+p.Position.X)/3-20/3)<.001)
+    "#);
+}

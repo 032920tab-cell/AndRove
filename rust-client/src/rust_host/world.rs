@@ -10835,6 +10835,7 @@ fn assign_declared_type(
             // (4 reads back 3, -1 reads back 0).
             let gui_line_height = key == "LineHeight" && class_is_a(class, "GuiObject");
             Ok(Value::Number(match expected {
+                _ if key == "WinchSpeed" && class == "RopeConstraint" && number < 0.0 => 0.0,
                 _ if gui_text_size => super::enums::roblox_int32(number).clamp(1, 100) as f64,
                 _ if gui_line_height => (number as f32 as f64).clamp(0.0, 3.0),
                 "float" => number as f32 as f64,

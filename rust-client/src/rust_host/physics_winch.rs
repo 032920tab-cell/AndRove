@@ -1,0 +1,65 @@
+//! Motorized rope behavior is separate from the unilateral maximum length.
+//! An inactive or slack rope must not behave like a rod.
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) struct Winch {
+    target: f64,
+    speed: f64,
+    force: f64,
+    response: f64,
+}
+
+impl Winch {
+    pub(super) fn read(ctx: &world::WorldRef, id: &str, length: f64) -> Option<Self> {
+        if read_bool(ctx, id, "WinchEnabled") != Some(true) {
+            return None;
+        }
+        let speed = read_number(ctx, id, "WinchSpeed").unwrap_or(2.);
+        let force = read_number_allow_inf(ctx, id, "WinchForce").unwrap_or(10000.);
+        let response = read_number(ctx, id, "WinchResponsiveness").unwrap_or(45.);
+        if speed <= 0. || force <= 0. || response <= 0. {
+            return None;
+        }
+        let target = read_number(ctx, id, "WinchTarget")
+            .unwrap_or(5.)
+            .clamp(0., length);
+        Some(Self {
+            target,
+            speed,
+            force,
+            response,
+        })
+    }
+    pub(super) fn wants_wake(self, distance: f64) -> bool {
+        (distance - self.target).abs() > 1e-4
+    }
+
+    pub(super) fn apply(
+        self,
+        mc: &MechanicalConstraintSpec,
+        bodies: &mut [SimulatedAssembly],
+        h: f64,
+    ) {
+        let (p0, _, v0, ..) = eval_endpoint(&mc.ep0, bodies);
+        let (p1, _, v1, ..) = eval_endpoint(&mc.ep1, bodies);
+        let diff = sub3(p1, p0);
+        let distance = len3(diff);
+        if distance <= 1e-10 {
+            return;
+        }
+        let axis = scale3(diff, 1. / distance);
+        let inv = mc.ep0.response(bodies, p0, axis) + mc.ep1.response(bodies, p1, axis);
+        if inv <= 0. {
+            return;
+        }
+        // Slow down near the target without commanding a step past it.
+        let desired =
+            ((self.target - distance) * self.response.min(1. / h)).clamp(-self.speed, self.speed);
+        let current = dot3(sub3(v1, v0), axis);
+        let cap = self.force * h;
+        let impulse = scale3(axis, ((desired - current) / inv).clamp(-cap, cap));
+        mc.ep0.push(bodies, p0, scale3(impulse, -1.));
+        mc.ep1.push(bodies, p1, impulse);
+    }
+}
