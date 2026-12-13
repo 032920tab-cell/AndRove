@@ -22,6 +22,8 @@ use std::{
 
 #[path = "physics_angular.rs"]
 mod physics_angular;
+#[path = "physics_line.rs"]
+mod physics_line;
 #[path = "physics_contact_blocks.rs"]
 mod contact_blocks;
 use contact_blocks::{ContactBlocks, RUN};
@@ -70,6 +72,7 @@ const MOVER_CLASSES: &[&str] = &[
 ];
 
 const MECHANICAL_CONSTRAINT_CLASSES: &[&str] = &[
+    "LineForce",
     "SpringConstraint",
     "RopeConstraint",
     "RodConstraint",
@@ -1611,7 +1614,8 @@ fn active_mechanical_constraint_parts(
         return None;
     }
     let u0 = !read_bool(ctx, &part0, "Anchored").unwrap_or(true);
-    let u1 = !read_bool(ctx, &part1, "Anchored").unwrap_or(true);
+    let u1 = (class != "LineForce" || read_bool(ctx, cid, "ReactionForceEnabled") == Some(true))
+        && !read_bool(ctx, &part1, "Anchored").unwrap_or(true);
     if !u0 && !u1 {
         return None;
     }
@@ -1628,6 +1632,9 @@ fn mechanical_constraint_wants_wake(
     att0_id: &str,
     att1_id: &str,
 ) -> bool {
+    if cls == "LineForce" {
+        return physics_line::Line::read(ctx, id).is_some();
+    }
     let Some((p0, r0)) = read_attachment_world_frame(ctx, att0_id) else {
         return false;
     };
@@ -1876,6 +1883,7 @@ enum ConstraintEndpoint {
 
 #[derive(Clone)]
 enum ConstraintKind {
+    Line(physics_line::Line),
     Spring {
         stiffness: f64,
         damping: f64,
@@ -2760,8 +2768,10 @@ fn run_simulation(
             if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
                 constraint_awake_asm.insert(asm_idx);
             }
-            if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep1 {
-                constraint_awake_asm.insert(asm_idx);
+            if !matches!(mc.kind, ConstraintKind::Line(line) if !line.reaction) {
+                if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep1 {
+                    constraint_awake_asm.insert(asm_idx);
+                }
             }
         }
     }
@@ -3692,8 +3702,8 @@ fn build_mechanical_constraint_spec(
         return None;
     }
 
-    let ep0 = resolve_constraint_endpoint(ctx, &att0_id, &part0_id, member_lookup)?;
-    let ep1 = resolve_constraint_endpoint(ctx, &att1_id, &part1_id, member_lookup)?;
+    let mut ep0 = resolve_constraint_endpoint(ctx, &att0_id, &part0_id, member_lookup)?;
+    let mut ep1 = resolve_constraint_endpoint(ctx, &att1_id, &part1_id, member_lookup)?;
     match (&ep0, &ep1) {
         (ConstraintEndpoint::Static { .. }, ConstraintEndpoint::Static { .. }) => return None,
         (
@@ -3704,6 +3714,20 @@ fn build_mechanical_constraint_spec(
     }
 
     let kind = match cls {
+        "LineForce" => {
+            let line = physics_line::Line::read(ctx, id)?;
+            if !line.reaction && matches!(ep0, ConstraintEndpoint::Static { .. }) {
+                return None;
+            }
+            if line.centered {
+                for (endpoint, part) in [(&mut ep0, &part0_id), (&mut ep1, &part1_id)] {
+                    if let ConstraintEndpoint::Static { world_pos, .. } = endpoint {
+                        *world_pos = read_part_frame(ctx, part)?.0;
+                    }
+                }
+            }
+            ConstraintKind::Line(line)
+        }
         "SpringConstraint" => {
             let stiffness = read_number(ctx, id, "Stiffness").unwrap_or(0.0).max(0.0);
             let damping = read_number(ctx, id, "Damping").unwrap_or(0.0).max(0.0);
@@ -3890,6 +3914,10 @@ fn apply_constraint_actuators(
     assemblies: &mut [SimulatedAssembly],
     h: f64,
 ) {
+    if let ConstraintKind::Line(line) = mc.kind {
+        line.apply(mc, assemblies, h);
+        return;
+    }
     let (p0, r0, v0, w0, inv_m0, inv_i0) = eval_endpoint(&mc.ep0, assemblies);
     let (p1, r1, v1, w1, inv_m1, inv_i1) = eval_endpoint(&mc.ep1, assemblies);
 
@@ -4146,6 +4174,7 @@ fn project_mechanical_constraint(
     assemblies: &mut [SimulatedAssembly],
 ) {
     match mc.kind {
+        ConstraintKind::Line(_) => {}
         ConstraintKind::Spring {
             limits_enabled,
             min_length,
@@ -4429,6 +4458,7 @@ fn update_constraint_telemetry(
     let (p1, r1, _, _, _, _) = eval_endpoint(&mc.ep1, assemblies);
     let delta = sub3(p1, p0);
     match mc.kind {
+        ConstraintKind::Line(_) => {}
         ConstraintKind::Spring { .. } => {
             let _ = world::set_engine_property(ctx, &mc.id, "CurrentLength", json!(len3(delta)), None);
         }
@@ -6057,7 +6087,7 @@ mod tests {
         (lua, ctx, sched)
     }
 
-    fn pump_frames(
+    pub(super) fn pump_frames(
         lua: &Lua,
         ctx: &world::WorldRef,
         sched: &scheduler::SchedulerRef,

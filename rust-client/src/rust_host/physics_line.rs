@@ -1,0 +1,91 @@
+//! A LineForce applies a force, not a distance or position constraint.
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) struct Line {
+    magnitude: f64,
+    inverse_cap: Option<f64>,
+    pub reaction: bool,
+    pub centered: bool,
+}
+
+impl Line {
+    pub(super) fn read(ctx: &world::WorldRef, id: &str) -> Option<Self> {
+        let magnitude = read_number(ctx, id, "Magnitude").unwrap_or(1000.);
+        if magnitude == 0. {
+            return None;
+        }
+        let inverse_cap = if read_bool(ctx, id, "InverseSquareLaw") == Some(true) {
+            let f = read_number_allow_inf(ctx, id, "MaxForce").unwrap_or(f64::INFINITY);
+            if f <= 0. {
+                return None;
+            }
+            Some(f)
+        } else {
+            None
+        };
+        Some(Self {
+            magnitude,
+            inverse_cap,
+            reaction: read_bool(ctx, id, "ReactionForceEnabled") == Some(true),
+            centered: read_bool(ctx, id, "ApplyAtCenterOfMass") == Some(true),
+        })
+    }
+
+    pub(super) fn apply(
+        self,
+        mc: &MechanicalConstraintSpec,
+        bodies: &mut [SimulatedAssembly],
+        h: f64,
+    ) {
+        let start = mc.ep0.force_point(bodies, self.centered);
+        let end = mc.ep1.force_point(bodies, self.centered);
+        let delta = sub3(end, start);
+        let square = dot3(delta, delta);
+        if square <= 1.0e-20 || !square.is_finite() {
+            return;
+        }
+        let force = match self.inverse_cap {
+            Some(cap) => (self.magnitude / square).clamp(-cap, cap),
+            None => self.magnitude,
+        };
+        let impulse = scale3(delta, h * force / square.sqrt());
+        if impulse.iter().any(|x| !x.is_finite()) {
+            return;
+        }
+        mc.ep0.push(bodies, start, impulse);
+        if self.reaction {
+            mc.ep1.push(bodies, end, scale3(impulse, -1.));
+        }
+    }
+}
+
+impl ConstraintEndpoint {
+    fn force_point(&self, bodies: &[SimulatedAssembly], centered: bool) -> [f64; 3] {
+        match *self {
+            Self::Assembly {
+                asm_idx, local_pos, ..
+            } => {
+                let b = &bodies[asm_idx];
+                if centered {
+                    b.center()
+                } else {
+                    add3(b.pos, mul_mat_vec(&b.rot, local_pos))
+                }
+            }
+            Self::Static { world_pos, .. } => world_pos,
+        }
+    }
+
+    fn push(&self, bodies: &mut [SimulatedAssembly], point: [f64; 3], impulse: [f64; 3]) {
+        let Self::Assembly { asm_idx, .. } = *self else {
+            return;
+        };
+        let b = &mut bodies[asm_idx];
+        b.lin_vel = add3(b.lin_vel, scale3(impulse, 1. / b.mass));
+        let torque = cross3(sub3(point, b.center()), impulse);
+        if torque != [0.; 3] {
+            b.ang_vel = add3(b.ang_vel, b.spin(torque));
+        }
+    }
+}

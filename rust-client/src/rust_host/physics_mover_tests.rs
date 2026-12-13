@@ -285,3 +285,118 @@ fn angular_motor_can_transfer_equal_opposite_angular_impulses() {
         near(p.AssemblyAngularVelocity - spin,v(0,0,-5),"new speed")
     "#);
 }
+
+#[test]
+fn line_force_respects_reaction_inverse_square_and_caps() {
+    run(r#"
+        local q,b = body(10)
+        local line = Instance.new("LineForce",p)
+        line.Attachment0,line.Attachment1 = a,b
+        line.Magnitude = 480
+        line.MaxForce = 10
+        step()
+        near(p.AssemblyLinearVelocity,v(1,0,0),"constant ignores maximum")
+        near(q.AssemblyLinearVelocity,v(0,0,0),"one way")
+        p.Position=v(0,50,0)
+        p.AssemblyLinearVelocity=v(0,0,0)
+        line.InverseSquareLaw=true
+        line.Magnitude=48000
+        line.MaxForce=240
+        line.ReactionForceEnabled=true
+        step()
+        near(p.AssemblyLinearVelocity,v(.5,0,0),"capped")
+        near(q.AssemblyLinearVelocity,v(-.5,0,0),"reaction")
+        p.Position=v(0,50,0)
+        p.AssemblyLinearVelocity=v(0,0,0)
+        q.Position=v(20,50,0)
+        q.AssemblyLinearVelocity=v(0,0,0)
+        step()
+        near(p.AssemblyLinearVelocity,v(.25,0,0),"twice distance")
+        near(q.AssemblyLinearVelocity,v(-.25,0,0),"equal opposite")
+        line.Enabled=false
+        step()
+        near(p.AssemblyLinearVelocity,v(.25,0,0),"disabled")
+    "#);
+}
+
+#[test]
+fn line_force_follows_its_attachment_and_center_switch() {
+    run(r#"
+        local q,b = body(10)
+        q.Anchored = true
+        a.Position=v(0,1,0)
+        local line=Instance.new("LineForce",p)
+        line.Attachment0,line.Attachment1 = a,b
+        line.Magnitude=480
+        step()
+        local direction = v(10,-1,0).Unit
+        near(p.AssemblyLinearVelocity,direction,"attachment direction")
+        near(p.AssemblyAngularVelocity,v(0,0,-1.5*direction.X),"line torque")
+        p.CFrame = CFrame.new(0,50,0)
+        p.AssemblyLinearVelocity=v(0,0,0)
+        p.AssemblyAngularVelocity=v(0,0,0)
+        line.ApplyAtCenterOfMass=true
+        step()
+        near(p.AssemblyLinearVelocity,v(1,0,0),"center direction")
+        near(p.AssemblyAngularVelocity,v(0,0,0),"no lever")
+        line.Magnitude=-480
+        step()
+        near(p.AssemblyLinearVelocity,v(0,0,0),"negative magnitude")
+    "#);
+}
+
+#[test]
+fn line_force_guards_zero_distance_and_does_not_move_an_excluded_target() {
+    run(r#"
+        local q,b=body(0)
+        local line=Instance.new("LineForce",workspace)
+        line.Attachment0,line.Attachment1 = a,b
+        line.ReactionForceEnabled = true
+        line.InverseSquareLaw=true
+        line.Magnitude=480
+        step()
+        near(p.AssemblyLinearVelocity,v(0,0,0),"coincident")
+        q.Position=v(1,50,0)
+        workspace:StepPhysics(1/60,{p})
+        near(p.AssemblyLinearVelocity,v(1,0,0),"selected only")
+        near(q.AssemblyLinearVelocity,v(0,0,0),"unselected")
+        local sim=Instance.new("WorldModel",workspace)
+        q.Parent = sim
+        step()
+        near(p.AssemblyLinearVelocity,v(1,0,0),"other WorldRoot")
+    "#);
+}
+
+#[test]
+fn line_force_wakes_only_the_receiving_end_until_reaction_is_enabled() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(
+        r#"
+        workspace.Gravity=60
+        p=Instance.new("Part",workspace)
+        q=Instance.new("Part",workspace)
+        p.CFrame=CFrame.new(0,100,0)
+        q.CFrame=CFrame.new(30,100,0)
+        line=Instance.new("LineForce",workspace)
+        line.Attachment0=Instance.new("Attachment",p)
+        line.Attachment1=Instance.new("Attachment",q)
+        line.Magnitude = p:GetMass()*60
+    "#,
+    )
+    .exec()
+    .unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1. / 60.);
+    lua.load(
+        r#"
+        assert(p.AssemblyLinearVelocity.X > .99)
+        assert(q.Position.Y == 100 and q.AssemblyLinearVelocity.Magnitude == 0)
+        line.ReactionForceEnabled=true
+    "#,
+    )
+    .exec()
+    .unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1. / 60.);
+    lua.load("assert(q.AssemblyLinearVelocity.X < -.99)")
+        .exec()
+        .unwrap();
+}
