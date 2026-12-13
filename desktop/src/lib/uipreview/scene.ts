@@ -6,6 +6,7 @@
 import { FontCache, type FontReply } from "./fonts";
 import { GuiEffects } from "../../../../ui/gui-effects";
 import { TouchScroll } from "../../../../ui/touch-scroll";
+import { GuiHover } from "../../../../ui/gui-hover";
 import { applyImage, clearImage, type ImageState } from "./image";
 import { applyText, clearMeasurer, disposeMeasurer, editorOffset, isText, removeText, type TextEntry } from "./text";
 import type { Color3, Gradient, GuiAction, GuiNode, RenderFrame, Stroke, TextEditor, TextFocus } from "./types";
@@ -106,6 +107,7 @@ export class GuiScene {
   private wheelQueue: GuiAction[] = [];
   private wheelBusy = false;
   private touch: TouchScroll;
+  private hover: GuiHover;
   private generation = 0;
   private disposed = false;
   private assetActive = 0;
@@ -126,6 +128,8 @@ export class GuiScene {
       },
     );
     o.root.addEventListener("wheel", this.onWheel, { passive: false });
+    this.hover = new GuiHover(o.root, () => !this.disposed && o.enabled(),
+      action => this.queueAction(action), (x, y) => o.toLocal(x, y));
     this.touch = new TouchScroll({
       surface: o.root, enabled: () => !this.disposed && o.enabled(),
       toLocal: (x, y) => o.toLocal(x, y),
@@ -239,7 +243,7 @@ export class GuiScene {
   }
 
   /** Losing focus or switching clients cancels the press without activating the button. */
-  releasePointer() { this.finishPointer(false); }
+  releasePointer() { this.finishPointer(false); this.hover.leave(); }
 
   // ---------- wheel (gui-scroll.js) ----------
 
@@ -708,6 +712,7 @@ export class GuiScene {
     }
     for (const [id, entry] of this.nodes)
       if (!seen.has(id)) {
+        this.hover.leave(id);
         if (this.pointer?.id === id) this.releasePointer();
         if (entry.image) clearImage(entry);
         this.removeEntry(entry);
@@ -721,6 +726,7 @@ export class GuiScene {
 
   /** Drop everything drawn (switching clients). Cached images stay unless `assets`. */
   clear(assets = false) {
+    this.hover.reset();
     this.effects?.clear();
     this.generation++;
     this.wheelQueue = [];
@@ -742,6 +748,7 @@ export class GuiScene {
   }
 
   dispose() {
+    this.hover.destroy();
     this.touch.destroy();
     this.releasePointer();
     this.clear(true);

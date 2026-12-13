@@ -462,6 +462,26 @@ fn action_with_origin(
     if let Some(kind) = action
         .get("kind")
         .and_then(Json::as_str)
+        .filter(|k| matches!(*k, "pointer_enter" | "pointer_leave"))
+    {
+        let (Some(id), Some([x, y])) = (
+            action["id"].as_str(),
+            action["position"].as_array().map(Vec::as_slice),
+        ) else {
+            return Err(mlua::Error::RuntimeError("invalid GUI hover".into()));
+        };
+        if action.as_object().is_none_or(|o| o.len() != 3) || id.len() > 128 || id.is_empty() {
+            return Err(mlua::Error::RuntimeError("invalid GUI hover".into()));
+        }
+        return gui::interaction::hover(
+            lua, ctx, id, kind == "pointer_enter",
+            bounded_number(x, 32768., "hover position")?,
+            bounded_number(y, 32768., "hover position")?,
+        );
+    }
+    if let Some(kind) = action
+        .get("kind")
+        .and_then(Json::as_str)
         .filter(|k| matches!(*k, "click" | "pointer_down" | "pointer_up" | "pointer_cancel"))
     {
         pointer_action(lua, ctx, action)?;
@@ -1281,6 +1301,7 @@ fn pointer_action(lua: &Lua, ctx: &WorldRef, payload: &Json) -> mlua::Result<()>
         }
         (state.gui_pointer_position[0], state.gui_pointer_position[1])
     };
+    gui::interaction::press(lua, ctx, id, down)?;
     if down {
         if world::is_a(ctx, id, "TextBox") {
             text_action(lua, ctx, &json!({"kind":"text_focus","id":id}))?;

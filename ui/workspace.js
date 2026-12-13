@@ -68,8 +68,8 @@ window.addEventListener("rove:workspace", () => {
     });
     document.addEventListener('keyup',event=>{if(held.delete(event.code))void sendMovement();});
     $('surface').addEventListener('blur',resetMovement);
-    window.addEventListener('blur',()=>{resetMovement();finishPress(false);});
-    document.addEventListener('visibilitychange',()=>{if(document.hidden){resetMovement();scrolling.reset();finishPress(false);}});
+    window.addEventListener('blur',()=>{resetMovement();finishPress(false);hover?.leave();});
+    document.addEventListener('visibilitychange',()=>{if(document.hidden){resetMovement();scrolling.reset();finishPress(false);hover?.leave();}});
     setInterval(()=>{if(!moveBusy)void sendMovement();},200);
     function requestMessage(error) {
         return ['TimeoutError','AbortError'].includes(error?.name)?'The client is busy. Waiting for the next game frame…':error.message;
@@ -88,12 +88,14 @@ window.addEventListener("rove:workspace", () => {
     // Input is ordered, including a release that arrives before the down
     // request finishes. Never send a queued action to a replacement session.
     let press=null,buttonQueue=Promise.resolve(),buttonEpoch=0;
-    function queueButton(id,kind,started){
+    const hover=RoveWorld.GuiHover?new RoveWorld.GuiHover($('game-gui'),()=>connected&&!stopped,
+        ({id,kind,position})=>queueButton(id,kind,null,position)):null;
+    function queueButton(id,kind,started,position){
         const epoch=buttonEpoch;
         buttonQueue=buttonQueue.then(async()=>{
             if(started&&!(await started))return false;
             if(epoch!==buttonEpoch||!connected)return false;
-            return guiAction({id,kind});
+            return guiAction(position?{id,kind,position}:{id,kind});
         });
         return buttonQueue;
     }
@@ -496,6 +498,7 @@ window.addEventListener("rove:workspace", () => {
             else if(e.textContent!==String(g.text||''))e.textContent=String(g.text||'');
         }
         for(const [id,entry] of nodes)if(!seen.has(id)){
+            hover?.leave(id);
             if(press?.element===entry.element)finishPress(false);
             removeGuiEntry(entry);nodes.delete(id);
         }
@@ -508,6 +511,7 @@ window.addEventListener("rove:workspace", () => {
         for(const player of players){const row=document.createElement('div');row.textContent=player.displayName||player.name;if(player.local){const own=document.createElement('small');own.textContent='You';row.append(own);}$('player-list').append(row);}
     }
     function clearFrame() {
+        hover?.reset();
         guiEffects?.clear();
         press=null;buttonEpoch++;buttonQueue=Promise.resolve();
         scrolling.reset();
@@ -563,8 +567,8 @@ window.addEventListener("rove:workspace", () => {
         available:()=>connected,submit:data=>post('/api/runtime/user-chat',data),
         onResult:()=>$('chat-state').textContent='Submitted · waiting for server delivery',
         onError:message=>$('chat-state').textContent=message});
-    window.addEventListener('pagehide',()=>{resetMovement();finishPress(false);stopped=true;scrolling.destroy();controls.destroy();renderer.dispose();fonts.dispose();RoveText.dispose();});
+    window.addEventListener('pagehide',()=>{resetMovement();finishPress(false);stopped=true;hover?.destroy();scrolling.destroy();controls.destroy();renderer.dispose();fonts.dispose();RoveText.dispose();});
     $('scripts-toggle').onclick=()=>{const panel=document.getElementById('script-workspace');panel.hidden=!panel.hidden;$('scripts-toggle').setAttribute('aria-expanded',String(!panel.hidden));window.dispatchEvent(new Event('resize'));};
-    window.addEventListener('rove:navigate',()=>{resetMovement();finishPress(false);scrolling.reset();controls.setConnected(false);lastSize='';});
+    window.addEventListener('rove:navigate',()=>{resetMovement();finishPress(false);hover?.leave();scrolling.reset();controls.setConnected(false);lastSize='';});
     void tick();
 });

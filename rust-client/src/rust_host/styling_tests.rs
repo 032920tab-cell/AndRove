@@ -117,6 +117,121 @@ const TIMED: &str = r#"
     assert(panel:GetStyled("Rotation")==10 and panel:GetStyled("Transparency")==.125)
 "#;
 
+const STATES: &str = r#"
+    sheet=Instance.new("StyleSheet",game.ReplicatedStorage)
+    screen=Instance.new("ScreenGui",game.Players.tester.PlayerGui)
+    button=Instance.new("TextButton",screen)
+    button.Name="Action"
+    button.Size=UDim2.fromOffset(200,100)
+    second=Instance.new("ImageButton",screen)
+    second.Position=UDim2.fromOffset(200,0)
+    local link=Instance.new("StyleLink",screen)
+    link.StyleSheet=sheet
+    for i,kind in ipairs({"Idle","Hover","Press","NonInteractable"}) do
+        local r=Instance.new("StyleRule",sheet)
+        r.Selector="TextButton:"..kind
+        r:SetProperty("Rotation", i*10)
+    end
+    function check(state,amount)
+        assert(button.GuiState==Enum.GuiState[state],tostring(button.GuiState)..": expected "..state)
+        assert(button:GetStyled("Rotation")==amount,tostring(button:GetStyled("Rotation")))
+    end
+    check("Idle",10)
+"#;
+fn pointer(lua: &Lua, ctx: &world::WorldRef, target: &str, kind: &str) -> mlua::Result<()> {
+    let id = world::instance_id(&lua.globals().get::<mlua::Value>(target)?).unwrap();
+    let mut action = json!({"kind":kind,"id":id});
+    if matches!(kind, "pointer_enter" | "pointer_leave") {
+        action["position"] = json!([40, 23]);
+    }
+    crate::ui_server::validate_request("/api/runtime/gui", action.clone()).unwrap();
+    super::super::input::action(lua, ctx, &action)
+}
+
+#[test]
+fn gui_states_follow_hover_press_and_disable_in_signals_styles_and_render() -> mlua::Result<()> {
+    let (lua, ctx, sched) = runtime();
+    lua.load(STATES).exec()?;
+    lua.load(
+        r#"
+        assert(not pcall(function() button.GuiState=Enum.GuiState.Hover end))
+        clicks,states,styles,entered,left=0,0,0,0,0
+        button.Activated:Connect(function() clicks+=1 end)
+        button:GetPropertyChangedSignal("GuiState"):Connect(function() states+=1 end)
+        button:GetStyledPropertyChangedSignal("Rotation"):Connect(function() styles+=1 end)
+        button.MouseEnter:Connect(function(x,y) assert(x==40 and y==23);entered+=1 end)
+        button.MouseLeave:Connect(function(x,y) assert(x==40 and y==23);left+=1 end)
+    "#,
+    )
+    .exec()?;
+    let send = |kind| pointer(&lua, &ctx, "button", kind);
+    send("pointer_enter")?;
+    send("pointer_enter")?;
+    lua.load("check('Hover',20)").exec()?;
+    send("pointer_down")?;
+    lua.load("check('Press',30);assert(button:Clone().GuiState==Enum.GuiState.Idle)")
+        .exec()?;
+    let frame = gui::render_view(&ctx, false)?;
+    assert_eq!(gui_entry(&frame, "Action")["box"][4], 30.);
+    send("pointer_leave")?;
+    lua.load("check('Press',30)").exec()?;
+    send("pointer_cancel")?;
+    lua.load("check('Idle',10)").exec()?;
+    send("pointer_enter")?;
+    send("pointer_down")?;
+    lua.load("button.Interactable=false;check('NonInteractable',40)")
+        .exec()?;
+    send("pointer_up")?;
+    assert!(send("pointer_down").is_err());
+    lua.load("check('NonInteractable',40);button.Interactable=true;check('Hover',20)")
+        .exec()?;
+    pointer(&lua, &ctx, "second", "pointer_enter")?;
+    send("pointer_leave")?;
+    lua.load("check('Idle',10);assert(second.GuiState==Enum.GuiState.Hover)")
+        .exec()?;
+    for _ in 0..6 {
+        let result = scheduler::step(
+            &lua,
+            &sched,
+            std::time::Instant::now(),
+            std::time::Duration::from_millis(150),
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors)
+    }
+    lua.load(
+        r#"
+        assert(clicks==0)
+        assert(states==8,states)
+        assert(styles==8,styles)
+        assert(entered==2 and left==2,entered..":"..left)
+    "#,
+    )
+    .exec()?;
+    Ok(())
+}
+
+#[test]
+fn gui_hover_refuses_invalid_positions_and_hidden_targets() -> mlua::Result<()> {
+    let (lua, ctx, _) = runtime();
+    lua.load(STATES).exec()?;
+    let id = world::instance_id(&lua.globals().get::<mlua::Value>("button")?).unwrap();
+    for pos in [
+        json!([1000000., 2]),
+        json!([1]),
+        json!(["s", 2]),
+        json!([1, 2, 3]),
+        Json::Null,
+    ] {
+        let event = json!({"kind":"pointer_enter","id":id,"position":pos});
+        assert!(crate::ui_server::validate_request("/api/runtime/gui", event.clone()).is_err());
+        assert!(super::super::input::action(&lua, &ctx, &event).is_err());
+    }
+    lua.load("button.Visible=false").exec()?;
+    assert!(pointer(&lua, &ctx, "button", "pointer_enter").is_err());
+    lua.load("button.Visible=true;check('Idle',10)").exec()?;
+    Ok(())
+}
+
 #[test]
 fn style_transitions_use_the_same_clock_for_layout_and_get_styled() {
     let (lua, ctx, _) = runtime();

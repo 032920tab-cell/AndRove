@@ -21,6 +21,8 @@ mod part_order;
 pub(super) use part_order::PartOrder;
 #[path = "gui_momentum.rs"]
 pub(super) mod momentum;
+#[path = "gui_interaction.rs"]
+pub(super) mod interaction;
 
 const MAX_DEPTH: usize = 128;
 const MAX_GUI: usize = 600;

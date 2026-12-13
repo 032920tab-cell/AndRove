@@ -108,7 +108,7 @@ impl StyleStore {
         applied.modifiers.get(id)?.get(class)?.get(key).cloned()
     }
 
-    fn touch(&mut self) {
+    pub(super) fn touch(&mut self) {
         self.generation = self.generation.wrapping_add(1);
     }
 }
@@ -846,9 +846,11 @@ impl Scope<'_> {
         if !compound.queries.iter().all(|name| self.queries.test(self.ctx, self.world, id, name)) {
             return false;
         }
-        // Interaction states other than Idle do not hold for a client nobody points at.
-        if compound.states.iter().any(|state| state != "Idle") {
-            return false;
+        if !compound.states.is_empty() {
+            let actual = super::gui::interaction::state(self.world, id).name();
+            if compound.states.iter().any(|expected| expected != actual) {
+                return false;
+            }
         }
         true
     }

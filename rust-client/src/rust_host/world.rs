@@ -300,6 +300,7 @@ pub struct World {
     pub(super) assets: super::editable::Assets,
     pub(super) visuals: super::visual_effects::Preview,
     pub(super) scrolling: super::gui::momentum::State,
+    pub(super) pointer: super::gui::interaction::Pointer,
     pub(super) fingers: super::playback::finger_controls::State,
     /// Per-world only. An Actor fork can have a different receipt order.
     pub(super) preview_parts: RefCell<Option<Box<super::gui::PartOrder>>>,
@@ -606,6 +607,7 @@ impl World {
             assets: self.assets.clone(),
             visuals: self.visuals.clone(),
             scrolling: Default::default(),
+            pointer: Default::default(),
             fingers: self.fingers.clone(),
             preview_parts: Default::default(),
             styling: self.styling.clone(),
@@ -1087,6 +1089,7 @@ impl World {
             assets: Default::default(),
             visuals: Default::default(),
             scrolling: Default::default(),
+            pointer: Default::default(),
             fingers: Default::default(),
             preview_parts: Default::default(),
             styling: Default::default(),
@@ -4723,6 +4726,8 @@ fn derived_view(
             let size = get_property_from_entry(world, id, "TextSize", entry).ok()?.as_f64()?;
             enum_item_json("FontSize", font_size_for(size))
         }
+        "GuiState" if class_is_a(class, "GuiObject") =>
+            enum_item_json("GuiState", super::gui::interaction::state(world, id) as i64),
         "ContentText" if matches!(class, "TextLabel" | "TextButton" | "TextBox") => {
             let read = |field: &str| world.styling.applied_value(world, id, field)
                 .or_else(|| get_property_from_entry(world, id, field, entry).ok());
@@ -4770,6 +4775,7 @@ fn derived_of(class: &str, key: &str) -> Option<(String, bool)> {
     match key {
         "FontFace" if super::reflection::derives_font(class) => Some(("Font".into(), false)),
         "TextSize" if super::reflection::derives_font(class) => Some(("FontSize".into(), false)),
+        "Interactable" if class_is_a(class, "GuiObject") => Some(("GuiState".into(), false)),
         "Text" | "RichText" if matches!(class, "TextLabel" | "TextButton" | "TextBox") =>
             Some(("ContentText".into(), false)),
         _ => None,
@@ -5538,6 +5544,7 @@ fn hierarchy_changed(
 fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str) {
     super::player_lifecycle::forget(lua, ctx, id);
     super::gui::forget_selection(lua, ctx, id);
+    ctx.borrow_mut().pointer.forget(id);
     let _ = super::bindables::cleanup_instance(lua, ctx, id);
     if ctx.borrow().nodes.class_name(id) == Some("RemoteFunction") {
         let _ = super::remotes::cleanup_instance(lua, ctx, id);

@@ -8,6 +8,7 @@ import {LocalLights} from './world-lights.js';
 import {sameScene} from './world-frame.js';
 export {GuiEffects} from './gui-effects.ts';
 export {TouchScroll} from './touch-scroll.ts';
+export {GuiHover} from './gui-hover.ts';
 import {clothingFaces} from './world-clothing.js';
 import {finite,clamp,vector,enumValue,materialName,partOpacity,partShape,primitiveGeometries,materialTexture,makeMaterial,decalMaterial,transformOf,PoseTrack} from './world-appearance.js';
 
