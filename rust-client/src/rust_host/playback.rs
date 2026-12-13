@@ -731,7 +731,7 @@ fn parse_number_range_payload(v: &Json) -> Option<[f64; 2]> {
     }
     Some([min, max])
 }
-fn full_cframe(value: Json) -> Json {
+pub(super) fn full_cframe(value: Json) -> Json {
     let Some(frame) = value
         .get("$cframe")
         .filter(|f| f.get("rotation").and_then(Json::as_array).is_none())
@@ -766,7 +766,7 @@ fn numeric_tree_match(a: &Json, b: &Json) -> bool {
         _ => false,
     }
 }
-fn compatible(a: &Json, b: &Json) -> bool {
+pub(super) fn compatible(a: &Json, b: &Json) -> bool {
     match (a, b) {
         (Json::Number(x), Json::Number(y)) => {
             x.as_f64().is_some_and(f64::is_finite) && y.as_f64().is_some_and(f64::is_finite)
@@ -893,7 +893,7 @@ fn interpolate(a: &Json, b: &Json, t: f64) -> Json {
         }
     }
 }
-fn tween_value(_lua: &Lua, a: &Json, b: &Json, t: f64) -> mlua::Result<Json> {
+pub(super) fn tween_value(_lua: &Lua, a: &Json, b: &Json, t: f64) -> mlua::Result<Json> {
     if !t.is_finite() {
         return Err(err("Tween alpha must be finite"));
     }

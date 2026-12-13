@@ -113,6 +113,196 @@ fn float_sampling_uses_time_scaled_tangents_and_exact_boundaries() {
 }
 
 #[test]
+fn value_curve_linear_and_cubic_sampling_for_datatypes() {
+    let (lua, _, _) = setup();
+    lua.load(
+        r#"
+        local E = Enum.KeyInterpolationMode
+        local K = ValueCurveKey.new
+        local function between(a,b)
+            local c=Instance.new("ValueCurve")
+            assert(c:InsertKeyValue(0,a,E.Linear)[1])
+            assert(c:InsertKeyValue(2,b)[1])
+            assert(c:GetValueAtTime(-10)==a and c:GetValueAtTime(4)==b, typeof(a))
+            assert(c:GetValueAtTime(0)==a and c:GetValueAtTime(2)==b,typeof(a))
+            return c:GetValueAtTime(1)
+        end
+        for _,row in {
+            {0,10,5},
+            {Color3.new(1,0,1),Color3.new(0,1,0),Color3.new(.5,.5,.5)},
+            {Vector2.new(3,1),Vector2.new(7,3),Vector2.new(5,2)},
+            {Vector3.new(0,-4,2),Vector3.new(4,8,2),Vector3.new(2,2,2)},
+            {UDim.new(.25,8),UDim.new(.75,-4),UDim.new(.5,2)},
+            {UDim2.fromScale(1,.25),UDim2.fromOffset(4,8),UDim2.new(.5,2,.125,4)},
+            {Rect.new(-6,0,1,4),Rect.new(-2,-2,3,8),Rect.new(-4,-1,2,6)},
+            {NumberRange.new(1,5),NumberRange.new(7,11),NumberRange.new(4,8)},
+            {"Idle","Run","Idle"},
+            {false,true,false},
+            {Enum.EasingStyle.Linear,Enum.EasingStyle.Quint,Enum.EasingStyle.Linear},
+            {string.char(0,255),"abc",string.char(0,255)}
+        } do
+            local actual=between(row[1],row[2])
+            assert(actual==row[3], typeof(row[1])..": "..tostring(actual))
+        end
+        local f=between(CFrame.identity,CFrame.new(2,4,0)*CFrame.Angles(0,math.pi/2,0))
+        assert((f.Position-Vector3.new(1,2,0)).Magnitude<1e-4)
+        assert((f.LookVector-CFrame.Angles(0,math.pi/4,0).LookVector).Magnitude<1e-4)
+        local c = Instance.new("ValueCurve")
+        local a = K(0,1,E.Cubic)
+        local b = K(2,5)
+        a.RightTangent=4
+        b.LeftTangent=0
+        assert(c:SetKeys({a,b})==2 and c:GetValueAtTime(1)==4)
+        c:SetKeys({})
+        c:InsertKeyValue(0, Vector3.zero, E.Cubic)
+        c:InsertKeyValue(2, Vector3.new(64,0,0))
+        assert(c:GetValueAtTime(.5)==Vector3.new(10,0,0))
+        c:SetKeys({})
+        c:InsertKeyValue(.1,1)
+        local replaced=c:InsertKeyValue(.1+2^-32,2)
+        assert(not replaced[1] and c:GetKeyIndicesAtTime(.1)[2]==1 and c:GetValueAtTime(.1)==2)
+    "#,
+    )
+    .exec()
+    .unwrap();
+}
+
+#[test]
+fn value_curve_sequence_keys_and_actor_clones_are_independent() {
+    let (lua, root, _) = setup();
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let (alua, _) = vm(&actor);
+    alua.load(
+        r#"
+        local c=Instance.new("ValueCurve",workspace)
+        c.Name="Palette"
+        c:InsertKeyValue(0,ColorSequence.new(Color3.new(1,0,0),Color3.new(0,1,0)))
+        c:InsertKeyValue(2,ColorSequence.new(Color3.new(0,0,1)))
+        local copy=c:Clone()
+        copy.Name="Frozen"
+        copy.Parent=workspace
+        c:SetKeys({})
+        c:InsertKeyValue(0,NumberSequence.new(0,5))
+    "#,
+    )
+    .exec()
+    .unwrap();
+    let report =
+        actor_shadow::merge_actor_journal(&lua, &root, &actor, "worker", &rows(&actor)).unwrap();
+    assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+    lua.load(
+        r#"
+        local c=workspace.Palette
+        assert(c.Length==1 and c.ValueType=="NumberSequence")
+        assert(c:GetValueAtTime(2).Keypoints[2].Value==5)
+        local saved=workspace.Frozen
+        assert(saved.Length==2 and saved.ValueType=="ColorSequence")
+        assert(saved:GetValueAtTime(1).Keypoints[2].Value==Color3.new(0,1,0))
+        assert(saved:GetValueAtTime(2).Keypoints[1].Value==Color3.new(0,0,1))
+    "#,
+    )
+    .exec()
+    .unwrap();
+}
+
+#[test]
+fn value_curve_key_mutability_codec_and_strict_payloads() {
+    let (lua, _, _) = setup();
+    let key: Value = lua
+        .load(
+            r#"
+        local k = ValueCurveKey.new(0, "Idle")
+        local E = Enum.KeyInterpolationMode
+        assert(typeof(k) == "ValueCurveKey" and k.Interpolation == E.Constant)
+        assert(k.Time == 0 and k.Value == "Idle" and k.LeftTangent == nil and k.RightTangent == nil)
+        assert(not pcall(function() k.RightTangent=4 end))
+        k.Time = -2
+        k.Value = Color3.new(1, .25, 0)
+        k.Interpolation = E.Cubic
+        k.LeftTangent = -1
+        k.RightTangent = 4
+        k.Interpolation = E.Linear
+        assert(k.LeftTangent == -1 and k.RightTangent == nil)
+        assert(not pcall(function() k.Interpolation = Enum.RotationOrder.ZXY end))
+        assert(not pcall(function() k.Value = function() end end))
+        assert(not pcall(function() k.Time = 0/0 end))
+        assert(k.Time == -2 and k.Value == Color3.new(1, .25, 0))
+        return k
+    "#,
+        )
+        .eval()
+        .unwrap();
+    let mut wire = values::to_json(&lua, &key).unwrap();
+    assert_eq!(wire["$value_curve_key"]["interpolation"], 1);
+    let copy = values::from_json(&lua, &wire).unwrap();
+    assert_eq!(values::to_json(&lua, &copy).unwrap(), wire);
+    wire["$value_curve_key"]["right"] = json!(1.);
+    assert!(values::from_json(&lua, &wire).is_err());
+    wire["$value_curve_key"]["right"] = Json::Null;
+    for bad in [
+        json!({"$unknown":true}),
+        json!({"$vector3":[1.,2.]}),
+        json!({"$value_curve_key":{}}),
+        json!({"$number_sequence":[]}),
+    ] {
+        wire["$value_curve_key"]["value"] = bad;
+        assert!(values::from_json(&lua, &wire).is_err());
+    }
+}
+
+#[test]
+fn value_curve_mixed_inputs_indices_and_component_events() {
+    let (lua, _, queue) = setup();
+    lua.load(
+        r#"
+        local c=Instance.new("ValueCurve")
+        local K=ValueCurveKey.new
+        local E=Enum.KeyInterpolationMode
+        local changes, lengths=0, 0
+        c:GetPropertyChangedSignal("ValueType"):Connect(function() changes+=1 end)
+        c:GetPropertyChangedSignal("Length"):Connect(function() lengths+=1 end)
+        function numEvents() return changes, lengths end
+        assert(c.Length == 0 and c.ValueType=="nil" and c:GetValueAtTime(0)==nil)
+        local i = c:GetKeyIndicesAtTime(0)
+        assert(i[1]==0 and i[2]==0)
+        local k=K(2,10,E.Cubic)
+        assert(c:SetKeys({k,K(-2,-10,E.Linear),K(2,40),K(0,0,E.Linear)})==3)
+        k.Value=500
+        local copy = c:GetKeys()
+        copy[1].Value=800
+        assert(c:GetKeyAtIndex(1).Value==-10 and c:GetKeyAtIndex(3).Value==10)
+        assert(c.ValueType=="number" and c:GetValueAtTime(1)==5)
+        i=c:GetKeyIndicesAtTime(-1)
+        assert(i[1]==1 and i[2]==2)
+        local bad=c:InsertKeyValue(3,false)
+        assert(not bad[1] and bad[2]==-1)
+        local mismatch=c:InsertKey(K(2,"bad"))
+        assert(not mismatch[1] and mismatch[2]==-1)
+        assert(c:SetKeys({K(1,"Idle")})==0 and c.Length==3)
+        assert(c:SetKeys({K(1,0), K(1,"Idle")})==0 and c.Length==3)
+        assert(not pcall(function()c.ValueType="string"end))
+        assert(not pcall(function()c.Length=3 end))
+        local replaced=c:InsertKeyValue(2,9)
+        assert(not replaced[1] and replaced[2]==3)
+        assert(c:RemoveKeyAtIndex(2,30)==2 and c.Length==1)
+        local snapshot=c:Clone()
+        assert(c:SetKeys({})==0 and c.ValueType=="nil")
+        assert(c:InsertKeyValue(1, "Idle")[1] and c.ValueType=="string")
+        assert(snapshot.ValueType=="number" and snapshot:GetValueAtTime(8)==-10)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &queue);
+    assert_eq!(
+        lua.load("return numEvents()")
+            .eval::<(usize, usize)>()
+            .unwrap(),
+        (3, 4)
+    );
+}
+
+#[test]
 fn rotation_curves_ignore_translation_and_take_the_short_arc() {
     let (lua, _, _) = setup();
     lua.load(r#"

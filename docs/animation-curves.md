@@ -1,8 +1,9 @@
 # editable animation curves
 
 The Rust host implements FloatCurve, RotationCurve, Vector3Curve,
-EulerRotationCurve and MarkerCurve, plus the mutable FloatCurveKey datatype. The official Luau VM
-runs the scripts; curve storage and sampling stay in Rust.
+EulerRotationCurve, MarkerCurve, ValueCurve and CompositeValueCurve, with
+mutable FloatCurveKey, RotationCurveKey and ValueCurveKey datatypes. The
+official Luau VM runs the scripts; curve storage and sampling stay in Rust.
 
 FloatCurve and RotationCurve support GetKeys, GetKeyAtIndex,
 GetKeyIndicesAtTime, InsertKey, RemoveKeyAtIndex, SetKeys and GetValueAtTime.
@@ -17,6 +18,24 @@ GetMarkers and GetMarkerAtIndex return independent tables with `Time` and
 `Value` fields. RemoveMarkerAtIndex accepts an optional count and returns
 the number removed. Marker text is limited to 64 printable characters.
 Dictionary field casing and non-ASCII rules still need a Studio comparison.
+
+ValueCurve shares the ordered key API and adds InsertKeyValue. ValueCurveKey.new
+defaults to Constant. Numbers support scalar Hermite tangents, and CFrames,
+vector types, Color3, Rect, NumberRange, UDim and UDim2 use tween interpolation
+with a linear or Hermite parameter. Strings, booleans, EnumItems, BrickColor
+and number/color sequences are held until the next key. Unsupported payloads
+such as functions, buffers, arbitrary tables and Instances are rejected.
+SetKeys rejects mixed types with 0; a mismatched InsertKey or InsertKeyValue
+returns {false, -1}. Neither changes the original keys. ValueType uses Luau
+type names and the pinned constructor's lowercase "nil" for empty curves;
+the online description uses "Nil". Exact type spelling, sequence behavior,
+and non-scalar cubic tangents still need a Studio comparison.
+
+CompositeValueCurve supports ColorRGB, ColorHSV, NumberRange, Rect, UDim,
+UDim2, Vector2 and Vector3. GetComponentCurves finds or creates each named
+FloatCurve in the documented order. GetValueAtTime returns the actual
+composite datatype, treating absent and empty channels as zero without
+creating children.
 
 Scalar samples support Constant, Linear and cubic Hermite segments. Cubic
 tangents are slopes scaled by the segment duration; an unassigned tangent is
@@ -39,8 +58,10 @@ keys from the shared state, so root change records contain lengths, not another
 copy of every key. Actor-to-root records still include the edited data.
 
 Limits: 16,384 keys per curve, 8 MiB of accounted curve storage per world, and the
-existing 1 MiB / 4,096-row mutation journal boundary. Inputs must be finite and
-fit a float. Oversized or malformed changes fail before replacing stored keys.
+existing 1 MiB / 4,096-row mutation journal boundary. A ValueCurve key
+payload has a 192 KiB accounted limit and uses the existing value codec limits.
+Times and tangents must be finite and fit a float. Oversized or malformed
+changes fail before replacing stored keys.
 
 This implements editable local curves and their sampling APIs. It does not yet
 decode received ValuesAndTimes binary payloads or drive AnimationTracks from
@@ -56,4 +77,7 @@ API references: [FloatCurve](https://create.roblox.com/docs/reference/engine/cla
 [Vector3Curve](https://create.roblox.com/docs/reference/engine/classes/Vector3Curve),
 [EulerRotationCurve](https://create.roblox.com/docs/reference/engine/classes/EulerRotationCurve),
 [MarkerCurve](https://create.roblox.com/docs/reference/engine/classes/MarkerCurve),
+[ValueCurve](https://create.roblox.com/docs/reference/engine/classes/ValueCurve),
+[ValueCurveKey](https://create.roblox.com/docs/reference/engine/datatypes/ValueCurveKey),
+[CompositeValueCurve](https://create.roblox.com/docs/reference/engine/classes/CompositeValueCurve),
 [FloatCurveKey](https://create.roblox.com/docs/reference/engine/datatypes/FloatCurveKey).

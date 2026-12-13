@@ -114,7 +114,7 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     idle::install(lua, ctx)?;
     world::install(lua, ctx)?;
     frame_phases::install_world(ctx);
-    curves::install(ctx);
+    curves::install(lua, ctx)?;
     bindables::install(lua, ctx)?;
     callback_members::install(lua, ctx)?;
     misc_values::install(lua, ctx)?;

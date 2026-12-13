@@ -17,6 +17,7 @@ use std::{collections::HashMap, sync::Arc};
 mod tests;
 
 mod composite;
+mod variant;
 
 const MAX_KEYS: usize = 16_384;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -47,7 +48,10 @@ fn validate_marker(value: &str) -> mlua::Result<()> {
 }
 
 fn stores_keys(class: &str) -> bool {
-    matches!(class, "FloatCurve" | "RotationCurve" | "MarkerCurve")
+    matches!(
+        class,
+        "FloatCurve" | "RotationCurve" | "MarkerCurve" | "ValueCurve"
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -57,6 +61,7 @@ enum Data {
     Float(Vec<FloatCurveKey>),
     Rotation(Vec<RotationKey>),
     Marker(Vec<Marker>),
+    Variant(Vec<variant::Key>),
 }
 impl Data {
     fn len(&self) -> mlua::Result<usize> {
@@ -64,6 +69,7 @@ impl Data {
             Self::Float(keys) => Ok(keys.len()),
             Self::Rotation(keys) => Ok(keys.len()),
             Self::Marker(keys) => Ok(keys.len()),
+            Self::Variant(keys) => Ok(keys.len()),
             Self::Unknown => Err(err("curve key data is unavailable in this snapshot")),
         }
     }
@@ -72,12 +78,14 @@ impl Data {
             Self::Float(keys) => keys[index].time,
             Self::Rotation(keys) => keys[index].time,
             Self::Marker(keys) => keys[index].time as f64,
+            Self::Variant(keys) => keys[index].time as f64,
             Self::Unknown => unreachable!(),
         }
     }
     fn bytes(&self) -> usize {
         (match self {
             Self::Float(keys) => keys.len() * std::mem::size_of::<FloatCurveKey>(),
+            Self::Variant(keys) => keys.iter().map(variant::Key::bytes).sum(),
             Self::Rotation(keys) => keys.len() * std::mem::size_of::<RotationKey>(),
             Self::Marker(keys) => {
                 keys.len() * std::mem::size_of::<Marker>()
@@ -107,6 +115,7 @@ impl Data {
                     valid_rotation(key.rotation)?;
                 }
             }
+            Self::Variant(keys) if class == "ValueCurve" => variant::validate(keys)?,
             Self::Marker(keys) if class == "MarkerCurve" => {
                 for key in keys {
                     finite(key.time as f64)?;
@@ -130,6 +139,7 @@ impl Data {
                 return Ok(Value::Table(row));
             }
             Self::Float(keys) => lua.create_userdata(keys[index].clone())?,
+            Self::Variant(keys) => lua.create_userdata(keys[index].clone())?,
             Self::Rotation(keys) => {
                 let key = &keys[index];
                 lua.create_userdata(RotationCurveKey {
@@ -204,7 +214,9 @@ fn class(ctx: &WorldRef, id: &str) -> mlua::Result<String> {
 fn data(ctx: &WorldRef, id: &str) -> mlua::Result<Arc<Data>> {
     let class = class(ctx, id)?;
     if !stores_keys(&class) {
-        return Err(err("FloatCurve, RotationCurve or MarkerCurve expected"));
+        return Err(err(
+            "FloatCurve, RotationCurve, ValueCurve or MarkerCurve expected",
+        ));
     }
     let revision = world::get_property_revision(ctx, id, "ValuesAndTimes");
     let w = ctx.borrow();
@@ -222,6 +234,8 @@ fn data(ctx: &WorldRef, id: &str) -> mlua::Result<Arc<Data>> {
         Data::Float(vec![])
     } else if class == "MarkerCurve" {
         Data::Marker(vec![])
+    } else if class == "ValueCurve" {
+        Data::Variant(vec![])
     } else {
         Data::Rotation(vec![])
     }))
@@ -298,6 +312,14 @@ fn commit(lua: &Lua, ctx: &WorldRef, id: &str, next: Data) -> mlua::Result<()> {
     // needed for ordered notifications. Actor -> root replays each edit and
     // must still carry the command and its conflict fingerprint.
     let mut row = json!({"kind":"curve_keys","id":id,"old_length":old_len,"length":new_len});
+    let type_changed = match (&*old, &next) {
+        (Data::Variant(a), Data::Variant(b)) => variant::value_type(a) != variant::value_type(b),
+        (Data::Unknown, Data::Variant(_)) => true,
+        _ => false,
+    };
+    if type_changed {
+        row["type_changed"] = json!(true);
+    }
     if world::uses_actor_namespace(ctx) {
         row["before"] = Json::String(digest(ctx, id, &old)?);
         row["data"] = serde_json::to_value(&next).map_err(mlua::Error::external)?;
@@ -327,7 +349,7 @@ fn commit(lua: &Lua, ctx: &WorldRef, id: &str, next: Data) -> mlua::Result<()> {
     }
     world::commit_curve_state(ctx, id, state)?;
     world::emit(ctx, "mutations", row);
-    events(lua, ctx, id, old_len, Some(new_len))
+    events(lua, ctx, id, old_len, Some(new_len), type_changed)
 }
 fn events(
     lua: &Lua,
@@ -335,8 +357,12 @@ fn events(
     id: &str,
     old: Option<usize>,
     new: Option<usize>,
+    type_changed: bool,
 ) -> mlua::Result<()> {
     world::emit_property_changed(lua, ctx, id, "ValuesAndTimes")?;
+    if type_changed {
+        world::emit_property_changed(lua, ctx, id, "ValueType")?;
+    }
     if old != new {
         world::emit_property_changed(lua, ctx, id, "Length")?;
     }
@@ -376,6 +402,7 @@ pub(crate) fn replay_events(lua: &Lua, ctx: &WorldRef, row: &Json) -> mlua::Resu
             id,
             row["old_length"].as_u64().map(|n| n as usize),
             row["length"].as_u64().map(|n| n as usize),
+            row["type_changed"] == true,
         )?;
     }
     Ok(())
@@ -490,6 +517,11 @@ fn indices(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resul
     let time = number(args.front())?;
     let d = data(ctx, id)?;
     let n = d.len()?;
+    let time = if matches!(&*d, Data::Variant(_)) {
+        time as f32 as f64
+    } else {
+        time
+    };
     let end = partition(&d, n, time, false);
     let start = partition(&d, n, time, true);
     Ok(one(Value::Table(lua.create_sequence_from([
@@ -551,8 +583,12 @@ fn insert(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result
             1
         },
     )?;
+    if matches!(*current, Data::Variant(_)) {
+        return variant::insert_key(lua, ctx, id, &current, variant::Key::from_lua(&args[0])?);
+    }
     let mut next = (*current).clone();
     let (added, index) = match &mut next {
+        Data::Variant(_) => unreachable!(),
         Data::Marker(keys) => {
             let time = number(args.front())? as f32;
             let Value::String(value) = &args[1] else {
@@ -577,9 +613,12 @@ fn insert(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result
         Data::Unknown => return Err(err("curve key data is unavailable in this snapshot")),
     };
     commit(lua, ctx, id, next)?;
+    insertion_result(lua, added, index as i64 + 1)
+}
+fn insertion_result(lua: &Lua, added: bool, index: i64) -> mlua::Result<MultiValue> {
     let result = lua.create_table_with_capacity(2, 0)?;
     result.raw_set(1, added)?;
-    result.raw_set(2, index + 1)?;
+    result.raw_set(2, index)?;
     Ok(one(Value::Table(result)))
 }
 fn insert_sorted<T>(
@@ -624,6 +663,33 @@ fn set_keys(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
         return Err(err("curve keys must be a dense array"));
     }
     let next = match class(ctx, id)?.as_str() {
+        "ValueCurve" => {
+            let original = data(ctx, id)?;
+            let mut keys: Vec<variant::Key> = Vec::with_capacity(len);
+            let mut bytes = 0;
+            for i in 1..=len {
+                let key = variant::Key::from_lua(&table.raw_get::<Value>(i)?)?;
+                let existing = match original.as_ref() {
+                    Data::Variant(old) => old.first(),
+                    _ => None,
+                };
+                if existing
+                    .or_else(|| keys.first())
+                    .is_some_and(|first| !first.matches(&key))
+                {
+                    variant::mismatch(lua, ctx)?;
+                    return Ok(one(Value::Integer(0)));
+                }
+                bytes += key.bytes();
+                if bytes > MAX_BYTES {
+                    return Err(err("curve storage limit exceeded"));
+                }
+                keys.push(key);
+            }
+            keys.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap());
+            keys.dedup_by(|a, b| a.time == b.time);
+            Data::Variant(keys)
+        }
         "FloatCurve" => {
             let mut keys = (1..=len)
                 .map(|i| float_key(&table.raw_get::<Value>(i)?))
@@ -640,7 +706,7 @@ fn set_keys(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
             keys.dedup_by(|a, b| a.time == b.time);
             Data::Rotation(keys)
         }
-        _ => return Err(err("FloatCurve or RotationCurve expected")),
+        _ => return Err(err("FloatCurve, RotationCurve or ValueCurve expected")),
     };
     let len = next.len()?;
     commit(lua, ctx, id, next)?;
@@ -668,6 +734,9 @@ fn remove(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result
     }
     let mut next = (*current).clone();
     match &mut next {
+        Data::Variant(k) => {
+            k.drain(start..end);
+        }
         Data::Marker(k) => {
             k.drain(start..end);
         }
@@ -716,6 +785,7 @@ fn sample(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result
     let time = number(args.front())?;
     let data = data(ctx, id)?;
     Ok(one(match data.as_ref() {
+        Data::Variant(keys) => variant::sample(lua, keys, time)?,
         Data::Marker(_) => return Err(err("markers cannot be sampled")),
         Data::Float(keys) => sample_float(keys, time)
             .map(Value::Number)
@@ -845,7 +915,8 @@ fn set_order(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::Result<
     world::set_property(lua, ctx, id, "RotationOrder", values::to_json(lua, &value)?)?;
     Ok(true)
 }
-pub(crate) fn install(ctx: &WorldRef) {
+pub(crate) fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    variant::install(lua, ctx)?;
     composite::install(ctx);
     world::register_getter(ctx, "Length", length);
     world::register_setter(ctx, "Length", set_length);
@@ -858,7 +929,7 @@ pub(crate) fn install(ctx: &WorldRef) {
     ] {
         world::register_method(ctx, "MarkerCurve", name, method);
     }
-    for class in ["FloatCurve", "RotationCurve"] {
+    for class in ["FloatCurve", "RotationCurve", "ValueCurve"] {
         for (name, method) in [
             ("GetKeys", get_keys as world::Method),
             ("GetKeyAtIndex", key_at),
@@ -881,4 +952,5 @@ pub(crate) fn install(ctx: &WorldRef) {
     world::register_method(ctx, "Vector3Curve", "GetValueAtTime", angles);
     world::register_method(ctx, "EulerRotationCurve", "GetAnglesAtTime", angles);
     world::register_method(ctx, "EulerRotationCurve", "GetRotationAtTime", rotation);
+    Ok(())
 }
