@@ -1,6 +1,8 @@
 //! Identical public-API simulation workload before/after an engine change.
 //! Measures the warm path, not world loading or rendering. The allocator
-//! counts requested bytes and calls, not RSS. No test asserts a time limit.
+//! counts requested bytes and calls, not RSS. On Linux report CPU time and
+//! process RSS separately. Run one scene per process with ROVE_STEPPER_SCENE
+//! to avoid carrying allocator arenas over from another scene.
 #![cfg(feature = "rust-host")]
 use headless_luau::runtime_owner::{successful, Runtime};
 use serde_json::json;
@@ -79,19 +81,54 @@ fn scene(count: usize, obstacles: usize, sensor: bool) -> Runtime {
     Runtime::new(snapshot, 64).unwrap()
 }
 
+#[cfg(target_os = "linux")]
+fn cpu_us() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: ts is valid writable storage for one timespec.
+    let status = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) };
+    assert_eq!(status, 0);
+    ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1_000
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cpu_us() -> u64 {
+    0
+}
+
+fn rss_kib() -> u64 {
+    #[cfg(target_os = "linux")]
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        if let Some(line) = status.lines().find(|l| l.starts_with("VmRSS:")) {
+            return line.split_whitespace().nth(1).unwrap().parse().unwrap();
+        }
+    }
+    0
+}
+
 #[test]
 fn moving_assemblies_keep_spacing_and_exclude_distant_sensors() {
     let full = std::env::var_os("ROVE_STEPPER_BENCH").is_some();
+    let select = std::env::var("ROVE_STEPPER_SCENE").ok();
+    let mut ran = false;
     for (mode, count, obstacles) in [
         ("sensors", 320, 0),
         ("triggers", 160, 8192),
         ("boxes", 384, 0),
     ] {
+        if select.as_deref().is_some_and(|s| s != mode) {
+            continue;
+        }
+        ran = true;
         let n = if full { count } else { 32 };
         let fixed = if full { obstacles } else { obstacles.min(128) };
         let steps = if full { 8 } else { 2 };
         let mut runtime = scene(n, fixed, mode == "sensors");
         let mut samples = Vec::new();
+        let mut cpu = Vec::new();
+        let mut rss = Vec::new();
         let mut last = 0.;
         for k in 0..if full { 10 } else { 3 } {
             let command = json!({"op":"execute","timeout_ms":2000,"source":format!(r#"
@@ -102,11 +139,13 @@ fn moving_assemblies_keep_spacing_and_exclude_distant_sensors() {
             "#)});
             CALLS.store(0, Relaxed);
             BYTES.store(0, Relaxed);
+            let before = cpu_us();
             let start = Instant::now();
             RECORD.store(true, Relaxed);
             let reply = runtime.call(command).unwrap();
             RECORD.store(false, Relaxed);
             let us = start.elapsed().as_micros();
+            let ticks = cpu_us().saturating_sub(before);
             let calls = CALLS.load(Relaxed);
             let bytes = BYTES.load(Relaxed);
             successful(&reply).unwrap();
@@ -121,11 +160,18 @@ fn moving_assemblies_keep_spacing_and_exclude_distant_sensors() {
             assert_eq!(v[4], 0.);
             last = x;
             if k > 0 {
-                samples.push((us, calls, bytes))
+                samples.push((us, calls, bytes));
+                cpu.push(ticks);
+                rss.push(rss_kib());
             }
         }
         samples.sort_unstable();
+        cpu.sort_unstable();
+        rss.sort_unstable();
+        let cpu = cpu[cpu.len() / 2];
+        let rss = rss[rss.len() / 2];
         let (us, calls, bytes) = samples[samples.len() / 2];
-        println!("STEPPER mode={mode} bodies={n} fixed={fixed} steps={steps} x={last:.4} micros={us} requests={calls} bytes={bytes}");
+        println!("STEPPER mode={mode} bodies={n} fixed={fixed} steps={steps} x={last:.4} micros={us} cpu_us={cpu} rss_kib={rss} requests={calls} bytes={bytes}");
     }
+    assert!(ran, "unknown stepper scene");
 }
