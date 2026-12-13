@@ -133,6 +133,23 @@ window.RoveImage=(()=>{
         entry.image=null;
         entry.element.replaceChildren();
     }
+    // Keep the previous pixels while the next version of this same local
+    // object decodes. The pending slot holds only the latest subsequent edit.
+    function loadLocal(entry,role,key,src,layer){
+        const state=entry.image,loader=document.createElement('img');
+        const request={role,key,src,loader,layer,loading:true};
+        state.variants[role]=request;
+        const finish=loaded=>{
+            if(entry.image!==state||state.variants[role]!==request||!request.loading)return;
+            request.loading=false;
+            if(loaded)render(entry,request);
+            if(request.next)loadLocal(entry,role,key,request.next,request.layer);
+        };
+        loader.addEventListener('load',()=>finish(true),{once:true});
+        loader.addEventListener('error',()=>finish(false),{once:true});
+        loader.src=src;
+        render(entry,request);
+    }
     function apply(entry,g,gradientFilter,sendLoaded,images){
         const sources={base:inlinePng(images,g.localImage)||sourceUrl(g.image),
             hover:inlinePng(images,g.localHover)||sourceUrl(g.imageHover),
@@ -147,6 +164,18 @@ window.RoveImage=(()=>{
         for(const [role,src] of Object.entries(sources)){
             const token=role==='base'&&!src.startsWith('data:')?g.imageLoadToken:undefined;
             let request=state.variants[role];
+            if(src.startsWith('data:')){
+                const key=role==='base'?g.localImage:role==='hover'?g.localHover:g.localPressed;
+                if(request?.key!==key){
+                    request?.layer?.remove();
+                    loadLocal(entry,role,key,src);
+                }else if(request.loading){
+                    request.next=src===request.src?null:src;
+                }else if(src!==request.src){
+                    loadLocal(entry,role,key,src,request.layer);
+                }else render(entry,request);
+                continue;
+            }
             if(request&&(request.src!==src||request.token!==token)){
                 request.layer?.remove();
                 delete state.variants[role];

@@ -83,6 +83,9 @@ interface Request {
   sent: boolean;
   signature?: string;
   layer?: HTMLSpanElement;
+  localKey?: string;
+  loading?: boolean;
+  next?: string;
 }
 
 export interface ImageState {
@@ -182,6 +185,24 @@ function inlinePng(images: Record<string, string> | undefined, key?: string) {
   return cache.get(key)!;
 }
 
+// Keep the previous pixels while the same local object updates. A burst
+// of edits uses one in-flight decoder and one pending source per role.
+function loadLocal(entry: ImageEntry, state: ImageState, role: Request["role"], localKey: string, ref: string, layer?: HTMLSpanElement) {
+  const loader = document.createElement("img");
+  const request: Request = {role, localKey, ref, src: ref, loader, layer, loading: true, attempts: 0, retryAt: 0, sent: false};
+  state.variants[role] = request;
+  const finish = (loaded: boolean) => {
+    if (entry.image !== state || state.variants[role] !== request || !request.loading) return;
+    request.loading = false;
+    if (loaded) render(entry, request);
+    if (request.next) loadLocal(entry, state, role, localKey, request.next, request.layer);
+  };
+  loader.addEventListener("load", () => finish(true), { once: true });
+  loader.addEventListener("error", () => finish(false), { once: true });
+  loader.src = ref;
+  render(entry, request);
+}
+
 export function applyImage(entry: ImageEntry, g: GuiNode, gradientFilter: GradientFilter, sendLoaded: LoadedReceipt, resolve: ImageResolver, images?: Record<string,string>) {
   const refs = {
     base: inlinePng(images, g.localImage) || imageReference(g.image),
@@ -201,6 +222,19 @@ export function applyImage(entry: ImageEntry, g: GuiNode, gradientFilter: Gradie
   for (const [role, ref] of Object.entries(refs) as [Request["role"], string][]) {
     const token = role === "base" && !ref.startsWith("data:") ? g.imageLoadToken : undefined;
     let request = state.variants[role];
+    if (ref.startsWith("data:")) {
+      const key = role === "base" ? g.localImage : role === "hover" ? g.localHover : g.localPressed;
+      if (!key) continue;
+      if (request?.localKey !== key) {
+        request?.layer?.remove();
+        loadLocal(entry, state, role, key, ref);
+      } else if (request.loading) {
+        request.next = request.ref === ref ? undefined : ref;
+      } else if (request.ref !== ref) {
+        loadLocal(entry, state, role, key, ref, request.layer);
+      } else render(entry, request);
+      continue;
+    }
     if (request && (request.ref !== ref || request.token !== token)) {
       request.layer?.remove();
       delete state.variants[role];
@@ -216,11 +250,8 @@ export function applyImage(entry: ImageEntry, g: GuiNode, gradientFilter: Gradie
         render(entry, created);
         reportLoad(entry, created);
       }, { once: true });
-      if (ref.startsWith("data:")) {
-        created.src = ref;
-        loader.src = ref;
-      } else void state.resolve(ref).then((src) => {
-        if (src && state.variants[role] === created) {
+      void state.resolve(ref).then((src) => {
+        if (src && entry.image === state && state.variants[role] === created) {
           created.src = src;
           loader.src = src;
         }
