@@ -124,3 +124,32 @@ fn relative_drive_reads_moving_frame_and_conserves_linear_momentum_on_reaction()
         near(q.AssemblyLinearVelocity,v(0,-2,0), "reaction on second")
     "#);
 }
+
+#[test]
+fn changing_mass_and_shape_recomputes_the_next_impulse() {
+    run(r#"
+        local d = linear()
+        d.VectorVelocity = v(60,0,0)
+        d.ForceLimitsEnabled = true
+        d.MaxForce = 480
+        local function accelerate()
+            local before = p.AssemblyLinearVelocity
+            local m = p:GetMass()
+            step()
+            near(p.AssemblyLinearVelocity - before, v(8 / m,0,0))
+        end
+        accelerate()
+        accelerate()
+        p.Size = v(4,4,4)
+        accelerate()
+        p.CustomPhysicalProperties = PhysicalProperties.new(.25,0,0)
+        accelerate()
+        p.Shape = Enum.PartType.Ball
+        accelerate()
+        p.Shape = Enum.PartType.Cylinder
+        accelerate()
+        p.CustomPhysicalProperties = nil
+        p.Material = Enum.Material.Metal
+        accelerate()
+    "#);
+}

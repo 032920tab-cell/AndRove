@@ -127,6 +127,7 @@ struct LocalPhysicsState {
     /// Geometry sampled once per step, shared across unchanged frames.
     scene: Option<Rc<Scene>>,
     parts_cursor: Option<(u64, u64)>,
+    material_stamp: (u64, bool),
     /// Keep just one copy of each material and custom surface setting.
     surfaces: SurfaceTable,
 }
@@ -205,6 +206,13 @@ struct Scene {
 const FIXED_BLOCK: usize = 32;
 
 impl Scene {
+    fn moving_part(&self, set: &RootSet, id: &str) -> Option<&DynamicPart> {
+        let PartSlot::Dynamic(i) = *self.slots.get(*set.get(id)?)? else {
+            return None;
+        };
+        self.dynamic.get(i as usize)
+    }
+
     fn trigger(&mut self, i: usize, active: bool) {
         const _: () = assert!(FIXED_BLOCK == u32::BITS as usize);
         let key = (i / FIXED_BLOCK) as u32;
@@ -279,9 +287,16 @@ struct DynamicPart {
     index: usize,
     velocity: Cell<Option<bool>>,
     touch: Cell<Option<Option<Aabb3>>>,
+    // Zero denotes a cold entry. A computed mass is always finite and positive.
+    mass: Cell<f64>,
 }
 
 impl DynamicPart {
+    fn invalidate_motion(&self) {
+        self.velocity.set(None);
+        self.touch.set(None);
+    }
+
     fn moving(&self, ctx: &world::WorldRef, id: &str) -> bool {
         self.velocity.get().unwrap_or_else(|| {
             let active = part_has_active_local_velocity(ctx, id);
@@ -351,12 +366,21 @@ fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut Surfa
 
 fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysicsState) -> Rc<Scene> {
     let w = ctx.borrow();
+    // A whole MaterialVariant subtree can be reparented without any edits
+    // to its members. Initial replication can also enable material defaults.
+    let stamp = (w.nodes.header_epoch(), w.snapshot["initial_replication_complete"] == true);
     let mut rebuild = st.scene.is_none() || st.surfaces.rows.len() > 1024 + scan.parts.len();
     if !rebuild {
         let scene = st.scene.as_mut().unwrap();
+        let mut material_changed = stamp != st.material_stamp;
         let known = st.parts_cursor.is_some_and(|cursor| w.nodes.changes_since(cursor, |id| {
             if rebuild { return; }
-            let Some(&index) = scan.set.get(id) else { return };
+            let Some(&index) = scan.set.get(id) else {
+                material_changed |= matches!(
+                    w.nodes.class_name(id), Some("MaterialService" | "MaterialVariant") | None
+                );
+                return;
+            };
             let Some(&slot) = scene.slots.get(index) else { return };
             match (slot, read_bool(ctx, id, "Anchored")) {
                 // A moving decoration is still absent from both sweeps.
@@ -366,8 +390,8 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
                         && read_bool(ctx, id, "CanTouch") == Some(false) => {}
                 (PartSlot::Dynamic(i), Some(false)) => {
                     let i = i as usize;
-                    scene.dynamic[i].velocity.set(None);
-                    scene.dynamic[i].touch.set(None);
+                    scene.dynamic[i].invalidate_motion();
+                    scene.dynamic[i].mass.set(0.);
                 }
                 (PartSlot::Fixed(i), Some(true)) => {
                     let i = i as usize;
@@ -391,11 +415,17 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
             }
         }));
         rebuild |= !known;
+        if !rebuild && material_changed {
+            for part in &scene.dynamic {
+                part.mass.set(0.);
+            }
+        }
     }
     if rebuild {
         st.scene = Some(Rc::new(build_scene(ctx, scan, &mut st.surfaces)));
     }
     st.parts_cursor = Some(w.nodes.sync_cursor());
+    st.material_stamp = stamp;
     st.scene.as_ref().unwrap().clone()
 }
 
@@ -570,6 +600,7 @@ impl LocalPhysicsState {
         self.scan = None;
         self.scene = None;
         self.parts_cursor = None;
+        self.material_stamp = (0, false);
         self.surfaces.clear();
     }
 }
@@ -2125,6 +2156,7 @@ fn run_simulation(
     }
 
     let scene = sample_scene(ctx, &scan, &mut state_rc.borrow_mut());
+    let sampled_epoch = ctx.borrow().nodes.epoch();
     let mut terrain_cells = Vec::new();
     let mut touch_candidates = Vec::<TouchCandidate>::new();
     let mut unanchored_candidates = Vec::<String>::new();
@@ -2344,7 +2376,17 @@ fn run_simulation(
                 read_part_size(ctx, m).unwrap_or([2.0, 1.0, 2.0])
             };
             if m == &root_part || read_bool(ctx, m, "Massless") != Some(true) {
-                total_mass += estimate_part_mass(ctx, m, m_size, (m == &root_part).then_some(root_surface));
+                let cached = scene.moving_part(root_set, m);
+                let known = cached.map_or(0., |part| part.mass.get());
+                total_mass += if known > 0. && ctx.borrow().nodes.epoch() == sampled_epoch {
+                    known
+                } else {
+                    let mass = estimate_part_mass(ctx, m, m_size, (m == &root_part).then_some(root_surface));
+                    if let Some(part) = cached {
+                        part.mass.set(mass);
+                    }
+                    mass
+                };
             }
             let relative = if m == &root_part {
                 Some(([0.; 3], IDENTITY_ROT))
@@ -2609,6 +2651,7 @@ fn run_simulation(
     // Commit updated poses and velocities to the world (and sync live Actor VMs if any).
     let mut actor_sync_rows = Vec::new();
     let has_actors = actors::has_live_vms(lua);
+    let only_motion = ctx.borrow().nodes.epoch() == sampled_epoch;
 
     for (asm_idx, asm) in assemblies.iter().enumerate() {
         for member in &asm.members {
@@ -2630,6 +2673,9 @@ fn run_simulation(
                 angular: asm.ang_vel,
             };
             motion.publish(ctx, &member.id)?;
+            if let Some(part) = scene.moving_part(root_set, &member.id) {
+                part.invalidate_motion();
+            }
             if has_actors {
                 actor_sync_rows.push((member.id.as_str(), motion));
             }
@@ -2646,6 +2692,15 @@ fn run_simulation(
         }
     }
 
+    // No user callbacks during publication. Don't re-read Anchored, surface
+    // or mass inputs in response to our own writes. Never skip a mutation
+    // from a reentrant Humanoid callback or advance a nested step's cursor.
+    if only_motion {
+        let mut st = state_rc.borrow_mut();
+        if st.scene.as_ref().is_some_and(|current| Rc::ptr_eq(current, &scene)) {
+            st.parts_cursor = Some(ctx.borrow().nodes.sync_cursor());
+        }
+    }
     for mc in &mech_constraints {
         update_constraint_telemetry(ctx, mc, &assemblies);
     }
