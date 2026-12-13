@@ -16,6 +16,9 @@ use std::{
 #[cfg(test)]
 #[path = "gui_tests.rs"]
 mod tests;
+#[path = "part_order.rs"]
+mod part_order;
+pub(super) use part_order::PartOrder;
 
 const MAX_DEPTH: usize = 128;
 const MAX_GUI: usize = 600;
@@ -73,13 +76,13 @@ fn err(s: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(s.into())
 }
 fn prop(ctx: &WorldRef, id: &str, key: &str, default: Json) -> Json {
-    {
-        let world = ctx.borrow();
-        if let Some(styled) = world.styling.applied_value(&world, id, key) {
-            return styled;
-        }
-    }
-    world::get_property(ctx, id, key).unwrap_or(default)
+    prop_with(ctx, id, key, || default)
+}
+fn prop_with(ctx: &WorldRef, id: &str, key: &str, default: impl FnOnce() -> Json) -> Json {
+    let w = ctx.borrow();
+    w.styling.applied_value(&w, id, key)
+        .or_else(|| world::get_property_from_world(&w, id, key).ok())
+        .unwrap_or_else(default)
 }
 fn number(v: &Json, d: f64) -> f64 {
     v.as_f64().filter(|n| n.is_finite()).unwrap_or(d)
@@ -5053,79 +5056,66 @@ fn scroll_canvas_extent_scratch(
     }
     extent
 }
-fn project_parts(ctx: &WorldRef, ids: &[String], frame: &mut Json, bytes: &mut usize) {
-    let workspace = ctx.borrow().services.get("Workspace").cloned();
-    let Some(workspace) = workspace else { return };
-    let local = local_player(ctx).and_then(|p| {
-        prop(ctx, &p, "Character", Json::Null)
-            .get("$ref")
-            .and_then(Json::as_str)
-            .map(ToOwned::to_owned)
-    });
-    let mut candidates: Vec<String> = ids
-        .iter()
-        // Terrain inherits BasePart, but its default Size and CFrame do
-        // not describe a solid block. It is reported separately above.
-        .filter(|id| world::is_a(ctx, id, "BasePart")
-            && ctx.borrow().nodes.class_name(id) != Some("Terrain")
-            && is_descendant(ctx, id, &workspace))
-        .cloned()
-        .collect();
-    candidates.sort_by_key(|id| {
-        !local
-            .as_ref()
-            .is_some_and(|character| is_descendant(ctx, id, character))
-    });
-    for id in candidates {
-        if frame["parts"]
-            .as_array()
-            .is_some_and(|a| a.len() >= MAX_PARTS)
-            || *bytes > MAX_BYTES
-        {
-            increment(frame, "skippedParts");
+fn project_parts(ctx: &WorldRef, frame: &mut Json) {
+    let w = ctx.borrow();
+    let Some(workspace) = w.services.get("Workspace") else {
+        return;
+    };
+    let owner = local_player(ctx).map(|id| prop(ctx, &id, "Character", Json::Null));
+    let local = owner.as_ref().and_then(|v| v["$ref"].as_str());
+    let mut cache = w.preview_parts.borrow_mut();
+    let order = PartOrder::get(&mut cache, &w, workspace, local);
+    let mut bytes = 512usize;
+    let mut parts = Vec::with_capacity(order.count.min(MAX_PARTS));
+    for (id, own) in order.parts(&w) {
+        if parts.len() == MAX_PARTS {
+            break;
+        }
+        let Some(position) = part_position(ctx, id) else {
+            continue;
+        };
+        let size = prop(ctx, id, "Size", Json::Null);
+        if size.get("$vector3").is_none() {
             continue;
         }
-        let Some(position) = part_position(ctx, &id) else {
-            increment(frame, "skippedParts");
-            continue;
-        };
-        let Some(size) = ctx
-            .borrow()
-            .nodes
-            .contains_key(&id)
-            .then(|| prop(ctx, &id, "Size", Json::Null))
-            .filter(|v| v.get("$vector3").is_some())
-        else {
-            increment(frame, "skippedParts");
-            continue;
-        };
-        let name = header_name_string(ctx, &id);
-        let cls = class(ctx, &id);
-        let own = local
-            .as_ref()
-            .is_some_and(|character| is_descendant(ctx, &id, character));
-        let mut part = json!({"id":id,"name":name,"class":cls,"position":position,"size":size,
-            "color":prop(ctx,&id,"Color",json!({"$color3":[0.64,0.64,0.64]})),
-            "transparency":prop(ctx,&id,"Transparency",json!(0)),"localTransparency":prop(ctx,&id,"LocalTransparencyModifier",json!(0)),
-            "material":prop(ctx,&id,"Material",json!(256)),"reflectance":prop(ctx,&id,"Reflectance",json!(0)),
-            "castShadow":prop(ctx,&id,"CastShadow",json!(true)),"shape":prop(ctx,&id,"Shape",json!(1)),"own":own});
-        let cf = part_frame(ctx, &id);
+        let name = header_name_string(ctx, id);
+        let cls = w.nodes.class_name(id).unwrap_or_default();
+        if own && name == "HumanoidRootPart" {
+            frame["focus"] = position.clone();
+        }
+        let mut part = Json::Object(serde_json::Map::with_capacity(15));
+        part["id"] = Json::String(id.into());
+        if own {
+            part["characterPart"] = Json::String(name.clone());
+        }
+        part["name"] = Json::String(name);
+        part["class"] = Json::String(cls.into());
+        part["position"] = position;
+        part["size"] = size;
+        part["color"] = prop_with(ctx, id, "Color", || json!({"$color3":[0.64,0.64,0.64]}));
+        part["transparency"] = prop(ctx, id, "Transparency", json!(0));
+        part["localTransparency"] = prop(ctx, id, "LocalTransparencyModifier", json!(0));
+        part["material"] = prop(ctx, id, "Material", json!(256));
+        part["reflectance"] = prop(ctx, id, "Reflectance", json!(0));
+        part["castShadow"] = prop(ctx, id, "CastShadow", Json::Bool(true));
+        part["shape"] = prop(ctx, id, "Shape", json!(1));
+        part["own"] = Json::Bool(own);
+        let cf = part_frame(ctx, id);
         if !cf.is_null() {
             part["frame"] = cf;
         }
         if cls == "MeshPart" {
-            let mut mesh = json!({"class":"MeshPart","id":prop(ctx,&id,"MeshId",json!("")),"texture":prop(ctx,&id,"TextureID",json!("")),"size":prop(ctx,&id,"MeshSize",Json::Null)});
+            let mut mesh = json!({"class":"MeshPart","id":prop(ctx,id,"MeshId",json!("")),"texture":prop(ctx,id,"TextureID",json!("")),"size":prop(ctx,id,"MeshSize",Json::Null)});
             if mesh["id"].as_str().unwrap_or("").is_empty() {
-                mesh["id"] = prop(ctx, &id, "MeshContent", json!(""));
+                mesh["id"] = prop(ctx, id, "MeshContent", json!(""));
             }
             if mesh["texture"].as_str().unwrap_or("").is_empty() {
-                mesh["texture"] = prop(ctx, &id, "TextureContent", json!(""));
+                mesh["texture"] = prop(ctx, id, "TextureContent", json!(""));
             }
             part["mesh"] = mesh;
         }
         if own {
-            part["characterPart"] = json!(name);
-            if let Some(model) = parent(ctx, &id) {
+            if let Some(model) = parent(ctx, id) {
                 if world::children(ctx, &model)
                     .iter()
                     .any(|child| class(ctx, child) == "Humanoid")
@@ -5150,7 +5140,7 @@ fn project_parts(ctx: &WorldRef, ids: &[String], frame: &mut Json, bytes: &mut u
                 }
             }
         }
-        for child in world::children(ctx, &id) {
+        for child in world::children(ctx, id) {
             let child_class = class(ctx, &child);
             if child_class == "SurfaceAppearance" && cls == "MeshPart" {
                 let mut appearance = json!({"color":prop(ctx,&child,"Color",json!({"$color3":[1,1,1]})),"alphaMode":prop(ctx,&child,"AlphaMode",json!(0))});
@@ -5179,10 +5169,14 @@ fn project_parts(ctx: &WorldRef, ids: &[String], frame: &mut Json, bytes: &mut u
                 }
                 let emissive = prop(ctx, &child, "EmissiveMaskContent", Json::Null);
                 let mask = super::reflection::as_address(emissive.clone());
-                if mask.as_str().is_some_and(|v| !v.is_empty()) || emissive["$content"]["source_type"] == 2 {
+                if mask.as_str().is_some_and(|v| !v.is_empty())
+                    || emissive["$content"]["source_type"] == 2
+                {
                     appearance["emissiveMap"] = mask;
-                    appearance["emissiveStrength"] = prop(ctx,&child,"EmissiveStrength",json!(1));
-                    appearance["emissiveTint"] = prop(ctx,&child,"EmissiveTint",json!({"$color3":[1,1,1]}));
+                    appearance["emissiveStrength"] =
+                        prop(ctx, &child, "EmissiveStrength", json!(1));
+                    appearance["emissiveTint"] =
+                        prop(ctx, &child, "EmissiveTint", json!({"$color3":[1,1,1]}));
                 }
                 part["appearance"] = appearance;
             }
@@ -5219,18 +5213,20 @@ fn project_parts(ctx: &WorldRef, ids: &[String], frame: &mut Json, bytes: &mut u
                 part["decals"].as_array_mut().unwrap().push(decal);
             }
         }
-        if own && name == "HumanoidRootPart" {
-            frame["focus"] = position;
-        }
-        if matches!(cls.as_str(), "MeshPart" | "UnionOperation") {
+        if matches!(cls, "MeshPart" | "UnionOperation") {
             increment(frame, "meshBounds")
         }
-        *bytes += part.to_string().len();
-        if *bytes <= MAX_BYTES {
-            frame["parts"].as_array_mut().unwrap().push(part)
-        } else {
-            increment(frame, "skippedParts")
-        }
+        let Ok(size) = crate::render_projection::bounded_json_byte_len(&part, MAX_BYTES - bytes)
+        else {
+            break;
+        };
+        bytes += size;
+        parts.push(part);
+    }
+    frame["skippedParts"] = json!(order.count - parts.len());
+    frame["parts"] = Json::Array(parts);
+    if !order.cacheable() {
+        *cache = None;
     }
 }
 
@@ -6139,8 +6135,7 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
     }
     if parts {
         project_view(ctx, &mut frame);
-        let mut part_bytes = 512usize;
-        project_parts(ctx, &world::ordered_ids(ctx), &mut frame, &mut part_bytes);
+        project_parts(ctx, &mut frame);
     }
     // GUI has its own byte budget: a large 3D world must not crowd the
     // screen's GUI out of the frame.
@@ -6368,11 +6363,10 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
                 gui["scrollViewport"] = json!([view.w, view.h]);
                 gui["scrollTarget"] = json!(scroll);
             }
-            let size = gui.to_string().len();
-            if bytes + size > MAX_BYTES {
+            let Ok(size) = crate::render_projection::bounded_json_byte_len(&gui, MAX_BYTES - bytes) else {
                 increment(&mut frame, "skippedGui");
                 continue;
-            }
+            };
             bytes += size;
             frame["gui"].as_array_mut().unwrap().push(gui);
         }

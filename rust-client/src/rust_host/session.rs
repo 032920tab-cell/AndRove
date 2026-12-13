@@ -531,7 +531,11 @@ impl Vm {
             let parts = command.get("parts").and_then(Json::as_bool).unwrap_or(true);
             let frame = gui::render_view(&self.world, parts);
             self.world.borrow_mut().effects.remove("drawing_scene");
-            return Ok(json!({"ok":true,"values":[],"frame":frame.map_err(|e|e.to_string())?}));
+            // Move the projected frame. json! would serialize an entire
+            // second copy of the nested geometry, effects and GUI.
+            let mut reply = json!({"ok":true,"values":[]});
+            reply["frame"] = frame.map_err(|e| e.to_string())?;
+            return Ok(reply);
         }
         if op == "host_io" {
             let result = super::host_io_bindings::command(

@@ -299,6 +299,8 @@ pub struct World {
     pub(crate) curve_state: super::curves::CurveState,
     pub(super) assets: super::editable::Assets,
     pub(super) visuals: super::visual_effects::Preview,
+    /// Per-world only. An Actor fork can have a different receipt order.
+    pub(super) preview_parts: RefCell<Option<Box<super::gui::PartOrder>>>,
     /// StyleRule values, rule lists and the styles applied to GuiObjects.
     pub(crate) styling: super::styling::StyleStore,
     pub sequence: u64,
@@ -601,6 +603,7 @@ impl World {
             curve_state: self.curve_state.clone(),
             assets: self.assets.clone(),
             visuals: self.visuals.clone(),
+            preview_parts: Default::default(),
             styling: self.styling.clone(),
             sequence: self.sequence,
             joint_topology_revision: self.joint_topology_revision,
@@ -1079,6 +1082,7 @@ impl World {
             curve_state: super::curves::CurveState::default(),
             assets: Default::default(),
             visuals: Default::default(),
+            preview_parts: Default::default(),
             styling: Default::default(),
             sequence,
             joint_topology_revision: 0,
