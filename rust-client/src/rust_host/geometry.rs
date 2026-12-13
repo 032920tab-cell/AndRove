@@ -7177,6 +7177,7 @@ pub(crate) mod terrain_voxels {
                     name: "Terrain".into(),
                     parent: Some(id.to_owned()),
                     destroyed: false,
+                    parent_locked: false,
                     server_owned: true,
                     received_creation_complete: true,
                     attributes_known: true,

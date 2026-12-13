@@ -899,6 +899,17 @@ impl NodeMap {
             Rc::make_mut(entry).update_stub_projected(projected);
         }
     }
+    pub(crate) fn parent_locked(&self, id: &str) -> bool {
+        self.entry(id).is_some_and(NodeEntry::parent_locked)
+    }
+    pub(super) fn destroy_by_script(&mut self, id: &str) {
+        self.note_header_write(id);
+        self.bump_epoch_for(id);
+        self.note_mutation(id);
+        if let Some(entry) = self.records.find_mut(self.hashes.hash_one(id), |entry| entry.id() == id) {
+            Rc::make_mut(entry).destroy_by_script();
+        }
+    }
     pub(super) fn destroy_stub_in_place(&mut self, id: &str) -> bool {
         self.note_header_write(id);
         self.bump_epoch_for(id);
@@ -2123,6 +2134,7 @@ mod tests {
             name: id.into(),
             parent: Some(parent.into()),
             destroyed: false,
+            parent_locked: false,
             server_owned: false,
             received_creation_complete: false,
             attributes_known: true,

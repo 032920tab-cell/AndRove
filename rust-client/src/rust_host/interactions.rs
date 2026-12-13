@@ -168,6 +168,7 @@ fn ensure_proximity_prompt_service(ctx: &WorldRef) -> Option<String> {
         name: "ProximityPromptService".to_owned(),
         parent: Some(game_id),
         destroyed: false,
+        parent_locked: false,
         server_owned: false,
         received_creation_complete: false,
         attributes_known: true,

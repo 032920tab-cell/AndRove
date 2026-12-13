@@ -320,7 +320,7 @@ pub(super) fn replace(
     if enum_code(ctx, humanoid, "RigType") != Some(1)
         || !ctx.borrow().nodes.is_live(&new)
         || !ctx.borrow().nodes.name_matches(&new, name)
-        || world::parent_is_locked(lua, ctx, &new)
+        || ctx.borrow().nodes.parent_locked(&new)
         || world::is_inside(ctx, &model, &new)
     {
         return answer(false);
@@ -331,7 +331,7 @@ pub(super) fn replace(
     if old == new {
         return answer(true);
     }
-    if world::parent_is_locked(lua, ctx, &old)
+    if ctx.borrow().nodes.parent_locked(&old)
         || world::is_inside(ctx, &new, &old)
         || world::is_inside(ctx, &old, &new)
     {

@@ -147,6 +147,9 @@ pub struct Node {
     pub name: String,
     pub parent: Option<String>,
     pub destroyed: bool,
+    /// Destroy() locks Parent, unlike removal by replication. Fits in the
+    /// node header's padding; its lifetime is exactly that of the instance.
+    pub(super) parent_locked: bool,
     pub server_owned: bool,
     pub received_creation_complete: bool,
     pub attributes_known: bool,
@@ -1211,6 +1214,7 @@ impl World {
                 name,
                 parent,
                 destroyed,
+                parent_locked: false,
                 server_owned,
                 received_creation_complete: obj.get("received_creation_complete") == Some(&json!(true)),
                 attributes_known,
@@ -1355,6 +1359,7 @@ impl World {
                                 name,
                                 parent,
                                 destroyed,
+                                parent_locked: false,
                                 server_owned,
                                 received_creation_complete,
                                 attributes_known,
@@ -1416,6 +1421,7 @@ impl World {
                     name: if shared.is_some() { "Ugc" } else { "Game" }.into(),
                     parent: None,
                     destroyed: false,
+                    parent_locked: false,
                     server_owned: false,
                     received_creation_complete: false,
                     attributes_known: true,
@@ -1908,6 +1914,7 @@ impl World {
                         name,
                         parent,
                         destroyed: false,
+                        parent_locked: false,
                         server_owned: true,
                         received_creation_complete: record.get("received_creation_complete")
                             == Some(&json!(true)),
@@ -5737,7 +5744,7 @@ fn set_property_value_watched(
     }
     // Destroy() locks Parent for good, as in Roblox (Instance::setParent:
     // the same parent is a no-op, anything else on a locked instance throws).
-    if key == "Parent" && parent_is_locked(lua, ctx, id) {
+    if key == "Parent" && world.nodes.parent_locked(id) {
         let Some(target) = ref_id(&value) else {
             return Ok(());
         };
@@ -6511,6 +6518,7 @@ pub(super) fn create_initialized_instance(
         name: name.clone(),
         parent: initial_parent.clone(),
         destroyed: false,
+        parent_locked: false,
         server_owned: false,
         received_creation_complete: false,
         attributes_known: true,
@@ -6612,6 +6620,7 @@ pub fn create_internal_node(
             name: service_default_name(class).to_owned(),
             parent: parent.map(ToOwned::to_owned),
             destroyed: false,
+            parent_locked: false,
             server_owned: false,
             received_creation_complete: false,
             attributes_known: true,
@@ -6682,6 +6691,7 @@ pub fn ensure_engine_global_node(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua
                     name: service_default_name(class).to_owned(),
                     parent: None,
                     destroyed: false,
+                    parent_locked: false,
                     server_owned: false,
                     received_creation_complete: false,
                     attributes_known: true,
@@ -6858,6 +6868,7 @@ pub fn ensure_hidden_ui_container(lua: &Lua, ctx: &WorldRef) -> mlua::Result<Val
             name: "RoveHui".to_owned(),
             parent: Some(coregui_id.clone()),
             destroyed: false,
+            parent_locked: false,
             server_owned: false,
             received_creation_complete: false,
             attributes_known: true,
@@ -6969,6 +6980,7 @@ pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Re
             name: service_default_name(class).to_owned(),
             parent: Some(game_id.clone()),
             destroyed: false,
+            parent_locked: false,
             server_owned: false,
             received_creation_complete: false,
             attributes_known: true,
@@ -7178,6 +7190,7 @@ pub(crate) fn apply_actor_create_for_replay(
         node.local_revision = 0;
         node.server_owned = false;
         node.destroyed = false;
+        node.parent_locked = false;
         node.projected = None;
         compact_node_data(&mut node);
         world.record_order(id);
@@ -7471,6 +7484,7 @@ pub fn clone_instance_tree(
             name: original.name,
             parent,
             destroyed: false,
+            parent_locked: false,
             server_owned: false,
             received_creation_complete: false,
             attributes_known: original.attributes_known,
@@ -7527,33 +7541,8 @@ pub fn clone_instance_tree(
     instance(lua, ctx, &root_clone)
 }
 
-/// Instances destroyed by a script (Destroy, ClearAllChildren). Roblox sets
-/// a lock bit in Destroy that makes any later Parent change throw; instances
-/// removed by the server are not recorded here.
-#[derive(Default)]
-struct ParentLocks(std::collections::HashSet<(usize, String)>);
-
 fn world_identity(ctx: &WorldRef) -> usize {
     std::rc::Rc::as_ptr(ctx) as *const () as usize
-}
-
-fn lock_parent(lua: &Lua, ctx: &WorldRef, id: &str) {
-    if lua.app_data_ref::<ParentLocks>().is_none() {
-        lua.set_app_data(ParentLocks::default());
-    }
-    if let Some(mut locks) = lua.app_data_mut::<ParentLocks>() {
-        // Bounded: a script destroying bullets forever must not grow this
-        // without limit; forgetting very old locks is harmless.
-        if locks.0.len() >= 200_000 {
-            locks.0.clear();
-        }
-        locks.0.insert((world_identity(ctx), id.to_owned()));
-    }
-}
-
-pub(crate) fn parent_is_locked(lua: &Lua, ctx: &WorldRef, id: &str) -> bool {
-    lua.app_data_ref::<ParentLocks>()
-        .is_some_and(|locks| locks.0.contains(&(world_identity(ctx), id.to_owned())))
 }
 
 pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Result<()> {
@@ -7577,6 +7566,7 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
             ));
         }
     }
+    drop(seen);
     let wiring = super::audio_wiring::before_destroy(lua, ctx, &selected);
     let actor_internal_revision = uses_actor_namespace(ctx);
     let base_revisions = if actor_internal_revision {
@@ -7622,12 +7612,7 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
     // been queued; detaching the root first loses its ancestors for children.
     for id in &selected {
         cleanup_destroyed_bindings(lua, ctx, id);
-        if let Some(node) = ctx.borrow_mut().nodes.get_mut(id) {
-            node.destroyed = true;
-            node.parent = None;
-            node.local_overrides.insert("Parent".into(), Json::Null);
-        }
-        lock_parent(lua, ctx, id);
+        ctx.borrow_mut().nodes.destroy_by_script(id);
     }
     {
         // Only a subtree holding a script or an Actor changes which scripts run (games

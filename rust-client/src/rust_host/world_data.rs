@@ -224,8 +224,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn untouched_shared_instances_stay_lazy_through_class_and_child_queries() {
+    fn two_shared_parts() -> super::super::WorldRef {
         use crate::{
             engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView,
         };
@@ -253,10 +252,51 @@ mod tests {
             store.view(),
             ProjectionContext::new(&schema, HashMap::new()).unwrap(),
         );
-        let world = Rc::new(RefCell::new(
+        Rc::new(RefCell::new(
             super::super::World::from_snapshot(&json!({"version":1,"nodes":[]}), Some(&view))
                 .unwrap(),
-        ));
+        ))
+    }
+
+    #[test]
+    fn script_locks_follow_the_instance_through_compaction_and_forks() {
+        let world = two_shared_parts();
+        let mut w = world.borrow_mut();
+        let mut other = w.fork_for_vm();
+        let before = w.nodes.materialized_count();
+        w.nodes.destroy_by_script("p");
+        assert!(w.nodes.parent_locked("p"));
+        assert_eq!(w.nodes.materialized_count(), before);
+        assert!(!other.nodes.parent_locked("p"));
+        assert!(other.nodes.is_live("p"));
+        assert!(w.nodes["p"].parent_locked);
+        w.nodes.compact_destroyed("p");
+        assert_eq!(w.nodes.materialized_count(), before);
+        assert!(w.nodes.parent_locked("p"));
+        // Keep a local write overlay through a full wrapper compaction.
+        w.nodes.get_mut("p").unwrap().local_overrides.insert("Anchored".into(), json!(true));
+        w.nodes.compact_wrappers(100);
+        assert!(w.nodes.parent_locked("p"));
+        assert!(w.nodes["p"].parent_locked);
+        assert_eq!(w.nodes["p"].local_overrides.get("Anchored"), Some(&json!(true)));
+        assert!(w.fork_for_vm().nodes.parent_locked("p"));
+        // An orphan removed by replication was never locked by a script.
+        assert!(other.nodes.detach_orphan("q"));
+        assert!(other.nodes.destroy_stub_in_place("q"));
+        assert!(!other.nodes.parent_locked("q"));
+        assert!(!other.nodes["q"].parent_locked);
+        // A new instance reusing a forgotten ID must not inherit its lock.
+        assert_eq!(w.forget_destroyed(&["p".into()]), 1);
+        w.nodes.insert("p".into(), other.nodes["p"].clone());
+        assert!(!w.nodes.parent_locked("p"));
+        #[cfg(target_pointer_width = "64")]
+        assert!(std::mem::size_of::<Node>() <= 128);
+    }
+
+    #[test]
+    fn untouched_shared_instances_stay_lazy_through_class_and_child_queries() {
+        use std::{cell::RefCell, rc::Rc};
+        let world = two_shared_parts();
         assert_eq!(
             world.borrow().nodes.materialized_count(),
             1,

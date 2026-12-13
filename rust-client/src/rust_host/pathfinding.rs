@@ -361,6 +361,7 @@ fn create_path_instance(
         name: "Path".into(),
         parent: None,
         destroyed: false,
+        parent_locked: false,
         server_owned: false,
         received_creation_complete: false,
         attributes_known: true,

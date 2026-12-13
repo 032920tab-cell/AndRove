@@ -214,6 +214,7 @@ fn bindable_callbacks_are_scoped_to_the_world_identity_and_local_instances() {
         class_name: "BindableFunction".into(),
         parent: None,
         destroyed: false,
+        parent_locked: false,
         server_owned: false,
         received_creation_complete: false,
         attributes_known: true,

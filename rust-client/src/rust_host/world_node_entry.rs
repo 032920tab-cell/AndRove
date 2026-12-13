@@ -22,6 +22,10 @@ const PARENT_DETACHED: u8 = 16;
 /// (an Actor fork), with no local override. Set without expanding the record.
 const ORPHAN_DETACHED: u8 = 32;
 const ANY_DETACHED: u8 = PARENT_DETACHED | ORPHAN_DETACHED;
+// A locally overridden nil Parent and an orphan without an override are
+// mutually exclusive. Both bits on a destroyed record encode Destroy's lock,
+// without increasing the size or alignment of every received record.
+const SCRIPT_DESTROYED: u8 = 1 | ANY_DETACHED;
 const OVERLAY: usize = 0b01;
 const EMPTY_TAG: usize = 0b10;
 const TAG_MASK: usize = 0b11;
@@ -248,7 +252,7 @@ impl NodeEntry {
                 && projected_name_matches(projected, &node.name)
                 && projected_parent_matches_opt(projected, node.parent.as_deref())
             {
-                let flags = u8::from(node.destroyed)
+                let flags = if node.parent_locked { SCRIPT_DESTROYED } else { u8::from(node.destroyed) }
                     | (u8::from(node.server_owned) << 1)
                     | (u8::from(node.attributes_known) << 2)
                     | (u8::from(node.collection_tags_known) << 3);
@@ -288,6 +292,12 @@ impl NodeEntry {
         self.node
             .full()
             .map_or(self.node.flags() & 1 != 0, |node| node.destroyed)
+    }
+    pub fn parent_locked(&self) -> bool {
+        self.node.full().map_or_else(
+            || self.node.flags() & SCRIPT_DESTROYED == SCRIPT_DESTROYED,
+            |node| node.parent_locked,
+        )
     }
     #[inline]
     pub fn server_owned(&self) -> bool {
@@ -512,6 +522,7 @@ impl NodeEntry {
                 }
             },
             destroyed: flags & 1 != 0,
+            parent_locked: flags & SCRIPT_DESTROYED == SCRIPT_DESTROYED,
             server_owned: flags & 2 != 0,
             received_creation_complete: projected
                 .raw()
@@ -560,8 +571,9 @@ impl NodeEntry {
             node.parent = None;
             return;
         }
-        let flags = self.node.flags() | ORPHAN_DETACHED;
-        self.node.set_flags(flags);
+        if !self.is_parent_detached() {
+            self.node.set_flags(self.node.flags() | ORPHAN_DETACHED);
+        }
     }
     /// Update a pristine stub's projected record handle in place.
     pub fn update_stub_projected(&mut self, projected: ProjectedNode) {
@@ -572,8 +584,20 @@ impl NodeEntry {
     /// allocating and then immediately discarding a full `Node` wrapper.
     pub fn mark_stub_destroyed(&mut self) {
         debug_assert!(self.is_stub());
-        let flags = self.node.flags() | 1 | PARENT_DETACHED;
-        self.node.set_flags(flags);
+        if !self.parent_locked() {
+            self.node.set_flags((self.node.flags() & !ORPHAN_DETACHED) | 1 | PARENT_DETACHED);
+        }
+    }
+    pub fn destroy_by_script(&mut self) {
+        if self.is_stub() {
+            self.node.set_flags(self.node.flags() | SCRIPT_DESTROYED);
+        } else {
+            let node = self.node_mut();
+            node.destroyed = true;
+            node.parent_locked = true;
+            node.parent = None;
+            node.local_overrides.insert("Parent".into(), serde_json::Value::Null);
+        }
     }
     /// `check` on the local data (full wrapper or overlay), without expanding.
     pub fn local_data_matches(&self, check: fn(&NodeData, Option<&ProjectedNode>) -> bool) -> bool {
@@ -626,8 +650,7 @@ impl NodeEntry {
             return;
         }
         let node = self.node.full().unwrap();
-        let flags = 1
-            | 16
+        let flags = if node.parent_locked { SCRIPT_DESTROYED } else { 1 | PARENT_DETACHED }
             | (u8::from(node.server_owned) << 1)
             | (u8::from(node.attributes_known) << 2)
             | (u8::from(node.collection_tags_known) << 3);
@@ -745,7 +768,7 @@ impl NodeEntry {
                 | (u8::from(node.server_owned) << 1)
                 | (u8::from(node.attributes_known) << 2)
                 | (u8::from(node.collection_tags_known) << 3)
-                | if detached { PARENT_DETACHED } else { 0 },
+                | if node.parent_locked { SCRIPT_DESTROYED } else if detached { PARENT_DETACHED } else { 0 },
         )
     }
     pub fn can_compact_wrapper(&self) -> bool {

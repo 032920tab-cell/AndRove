@@ -3621,6 +3621,7 @@ fn ensure_local_service_node(ctx: &WorldRef, class: &str) -> Option<String> {
         name: world::service_default_name(class).to_owned(),
         parent: Some(game_id),
         destroyed: false,
+        parent_locked: false,
         server_owned: false,
         received_creation_complete: false,
         attributes_known: true,

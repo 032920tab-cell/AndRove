@@ -620,6 +620,7 @@ fn ensure_local_comm_instance(
         name: "CommChannel".to_owned(),
         parent: None,
         destroyed: false,
+        parent_locked: false,
         server_owned: false,
         received_creation_complete: false,
         attributes_known: true,
