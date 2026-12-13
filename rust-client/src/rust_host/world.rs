@@ -4158,6 +4158,20 @@ pub(crate) fn stored_parts(world: &World, id: &str, key: &str) -> (Option<Json>,
         .unwrap_or((None, None))
 }
 
+/// Borrow local values without copying a projected overlay or materializing
+/// a received node. Callers must still resolve derived properties normally.
+pub(crate) fn local_fields<'a>(
+    world: &'a World,
+    id: &str,
+) -> Option<&'a super::small_map::SmallMap> {
+    let entry = world.nodes.entry(id)?;
+    let data = entry
+        .full_node()
+        .and_then(|n| n.data.as_deref())
+        .or_else(|| entry.overlay_data())?;
+    Some(&data.local_overrides)
+}
+
 /// The value the world itself holds for `key`, a script-set one first.
 pub(crate) fn stored_property(ctx: &WorldRef, id: &str, key: &str) -> Option<Json> {
     let (set, held) = stored_parts(&ctx.borrow(), id, key);

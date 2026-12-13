@@ -9,7 +9,7 @@
 //!    `setphysicsenabled(true)` are active.
 
 use super::super::{
-    actors, cframe::CFrameValue, closures, geometry, humanoid_state, joint_graph, signals, world,
+    actors, closures, geometry, humanoid_state, joint_graph, signals, world,
 };
 use mlua::{Lua, MultiValue, Value};
 use serde_json::{json, Value as Json};
@@ -19,6 +19,9 @@ use std::{
     rc::{Rc, Weak},
     sync::Arc,
 };
+
+#[path = "physics_pose.rs"]
+mod physics_pose;
 
 const DEFAULT_GRAVITY: f64 = 196.2;
 const DEFAULT_WALK_SPEED: f64 = 16.0;
@@ -2568,45 +2571,31 @@ fn run_simulation(
     let mut fallen_to_destroy = Vec::<String>::new();
 
     // Commit updated poses and velocities to the world (and sync live Actor VMs if any).
-    let mut actor_sync_rows = Vec::<(String, [(&'static str, Json); 4], Json, Json)>::new();
+    let mut actor_sync_rows = Vec::new();
     let has_actors = actors::has_live_vms(lua);
 
     for (asm_idx, asm) in assemblies.iter().enumerate() {
-        let lin_json = json!({"$vector3": asm.lin_vel});
-        let ang_json = json!({"$vector3": asm.ang_vel});
         for member in &asm.members {
-            let (m_pos, m_rot) = compose_frame(asm.pos, asm.rot, member.rel_pos, member.rel_rot);
+            let (m_pos, m_rot) = if member.id == asm.root_id {
+                (asm.pos, asm.rot)
+            } else {
+                compose_frame(asm.pos, asm.rot, member.rel_pos, member.rel_rot)
+            };
             if destroy_height.is_some_and(|dh| m_pos[1] <= dh)
                 && ctx.borrow().nodes.server_owned(&member.id) != Some(true)
             {
                 fallen_to_destroy.push(member.id.clone());
                 continue;
             }
-            let fields = encode_part_pose(m_pos, m_rot);
-            for (k, v) in &fields {
-                world::set_engine_property(ctx, &member.id, k, v.clone(), None)?;
-            }
-            world::set_engine_property(
-                ctx,
-                &member.id,
-                "AssemblyLinearVelocity",
-                lin_json.clone(),
-                None,
-            )?;
-            world::set_engine_property(
-                ctx,
-                &member.id,
-                "AssemblyAngularVelocity",
-                ang_json.clone(),
-                None,
-            )?;
+            let motion = physics_pose::Motion {
+                position: m_pos,
+                rotation: m_rot,
+                linear: asm.lin_vel,
+                angular: asm.ang_vel,
+            };
+            motion.publish(ctx, &member.id)?;
             if has_actors {
-                actor_sync_rows.push((
-                    member.id.clone(),
-                    fields,
-                    lin_json.clone(),
-                    ang_json.clone(),
-                ));
+                actor_sync_rows.push((member.id.as_str(), motion));
             }
             if member.can_touch {
                 touch_candidates.push(TouchCandidate {
@@ -2643,27 +2632,10 @@ fn run_simulation(
     world::refresh_derived_properties(lua)?;
     if has_actors && !actor_sync_rows.is_empty() {
         actors::for_each_actor(lua, |_, actor_lua, actor_world, _| {
-            for (id, fields, lin, ang) in &actor_sync_rows {
-                if !actor_world.borrow().nodes.is_live(id) {
-                    continue;
+            for &(id, motion) in &actor_sync_rows {
+                if actor_world.borrow().nodes.is_live(id) {
+                    motion.publish(actor_world, id)?;
                 }
-                for (k, v) in fields {
-                    world::set_engine_property(actor_world, id, k, v.clone(), None)?;
-                }
-                world::set_engine_property(
-                    actor_world,
-                    id,
-                    "AssemblyLinearVelocity",
-                    lin.clone(),
-                    None,
-                )?;
-                world::set_engine_property(
-                    actor_world,
-                    id,
-                    "AssemblyAngularVelocity",
-                    ang.clone(),
-                    None,
-                )?;
             }
             world::refresh_derived_properties(actor_lua)
         })?;
@@ -5548,6 +5520,13 @@ fn read_enum_val(ctx: &world::WorldRef, id: &str, key: &str) -> Option<i64> {
 }
 
 fn read_vec3_prop(ctx: &world::WorldRef, id: &str, key: &str) -> Option<[f64; 3]> {
+    if matches!(key, "AssemblyLinearVelocity" | "AssemblyAngularVelocity" | "Size") {
+        if let Some(v) = world::local_fields(&ctx.borrow(), id)
+            .and_then(|f| parse_vec3_any(f.get(key)))
+        {
+            return Some(v);
+        }
+    }
     world::get_property(ctx, id, key)
         .ok()
         .and_then(|v| parse_vec3_any(Some(&v)))
@@ -5588,6 +5567,12 @@ pub(super) fn read_part_size(ctx: &world::WorldRef, id: &str) -> Option<[f64; 3]
 }
 
 pub(super) fn read_part_frame(ctx: &world::WorldRef, id: &str) -> Option<([f64; 3], [f64; 9])> {
+    if let Some(cf) = world::local_fields(&ctx.borrow(), id)
+        .and_then(|f| f.get("CFrame"))
+        .and_then(parse_cframe_json)
+    {
+        return Some(cf);
+    }
     if let Some(cf) = read_cframe_prop(ctx, id, "CFrame") {
         return Some(cf);
     }
@@ -5933,30 +5918,86 @@ fn euler_angles_deg(rotation: [f64; 9], yxz: bool) -> [f64; 3] {
     [x.to_degrees(), y.to_degrees(), z.to_degrees()]
 }
 
-fn encode_part_pose(pos: [f64; 3], rot: [f64; 9]) -> [(&'static str, Json); 4] {
-    let cf = CFrameValue::new(pos, rot);
-    [
-        (
-            "CFrame",
-            json!({"$cframe": {"position": cf.position, "rotation": cf.rotation}}),
-        ),
-        ("Position", json!({"$vector3": cf.position})),
-        (
-            "Orientation",
-            json!({"$vector3": euler_angles_deg(cf.rotation, true)}),
-        ),
-        (
-            "Rotation",
-            json!({"$vector3": euler_angles_deg(cf.rotation, false)}),
-        ),
-    ]
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::rust_host::{frame_phases, scheduler};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn pose_updates_reuse_arrays_and_replace_other_encodings_without_changing_revisions() {
+        let (_lua, ctx, _sched) = setup_world(vec![json!({
+            "id":"body", "class_name":"Part", "parent":"ws", "name":"Body"
+        })]);
+        let mut motion = physics_pose::Motion {
+            position: [10., 50., 1.],
+            rotation: IDENTITY_ROT,
+            linear: [4., 5., 6.],
+            angular: [0.5, 0., 0.],
+        };
+        world::set_engine_property(
+            &ctx,
+            "body",
+            "CFrame",
+            json!({"$cframe":{
+                "position":[1.,2.,3.], "rotation_id": 2
+            }}),
+            Some(17),
+        )
+        .unwrap();
+        world::set_engine_property(
+            &ctx,
+            "body",
+            "Position",
+            json!({"$vector3":[1.,2.,3.], "stale":true}),
+            None,
+        )
+        .unwrap();
+        motion.publish(&ctx, "body").unwrap();
+        let pointers = || {
+            let w = ctx.borrow();
+            let fields = world::local_fields(&w, "body").unwrap();
+            [
+                &fields.get("CFrame").unwrap()["$cframe"]["rotation"],
+                &fields.get("Position").unwrap()["$vector3"],
+                &fields.get("AssemblyAngularVelocity").unwrap()["$vector3"],
+            ]
+            .map(|v| v.as_array().unwrap().as_ptr())
+        };
+        let original = pointers();
+        motion.position = [3., 2., 1.];
+        motion.rotation = [0., 0., 1., 1., 0., 0., 0., 1., 0.];
+        motion.linear = [-5., 0., 1.];
+        motion.angular = [1., 2., 3.];
+        motion.publish(&ctx, "body").unwrap();
+        assert_eq!(pointers(), original);
+        assert_eq!(
+            world::get_property_revision(&ctx, "body", "CFrame"),
+            Some(17)
+        );
+        assert_eq!(
+            read_part_frame(&ctx, "body"),
+            Some((motion.position, motion.rotation))
+        );
+        let get = |k| world::get_property(&ctx, "body", k).unwrap();
+        assert_eq!(
+            get("CFrame"),
+            json!({"$cframe":{
+                "position":motion.position, "rotation":motion.rotation
+            }})
+        );
+        for (key, vec) in [
+            ("Position", motion.position),
+            ("Orientation", euler_angles_deg(motion.rotation, true)),
+            ("Rotation", euler_angles_deg(motion.rotation, false)),
+            ("AssemblyLinearVelocity", motion.linear),
+            ("AssemblyAngularVelocity", motion.angular),
+        ] {
+            assert_eq!(get(key), json!({"$vector3": vec}));
+            assert_eq!(read_vec3_prop(&ctx, "body", key), Some(vec));
+        }
+    }
 
     #[test]
     fn part_reads_share_exact_surfaces_and_stay_small() {
