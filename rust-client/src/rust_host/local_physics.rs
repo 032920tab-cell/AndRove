@@ -28,6 +28,9 @@ mod physics_line;
 mod physics_winch;
 #[path = "physics_socket.rs"]
 mod physics_socket;
+#[path = "physics_joints.rs"]
+mod physics_joints;
+use physics_joints::{wake_connected, JointInputs};
 #[path = "physics_contact_blocks.rs"]
 mod contact_blocks;
 use contact_blocks::{ContactBlocks, RUN};
@@ -2146,7 +2149,7 @@ fn run_simulation(
     let mut movers_by_part: HashMap<String, Vec<MoverSpec>> = HashMap::new();
     let mut has_drives = false;
     let mut bind_drives = false;
-    let mut constraint_node_ids = Vec::<(String, String)>::new();
+    let mut joints = Vec::new();
     let mut no_collide: HashMap<String, HashSet<String>> = HashMap::new();
     let mut mech_woken_parts = HashSet::<String>::new();
 
@@ -2191,12 +2194,16 @@ fn run_simulation(
                 )
             };
             if !(server_owned && local_rev == 0) && read_bool(ctx, id, "Enabled") != Some(false) {
-                if let Some(parts) = active_mechanical_constraint_parts(ctx, id, world_root_id) {
-                    for p in parts.into_iter().flatten() {
-                        mech_woken_parts.insert(p);
+                let Some(joint) = JointInputs::read(ctx, id, cls, &scan) else { continue };
+                if !full_gravity && mechanical_constraint_wants_wake(
+                    ctx, id, cls, &joint.att0, &joint.att1,
+                ) {
+                    mech_woken_parts.insert(joint.part0.to_owned());
+                    if cls != "LineForce" || read_bool(ctx, id, "ReactionForceEnabled") == Some(true) {
+                        mech_woken_parts.insert(joint.part1.to_owned());
                     }
                 }
-                constraint_node_ids.push((id.to_string(), cls.to_owned()));
+                joints.push(joint);
             }
         }
     }
@@ -2227,6 +2234,11 @@ fn run_simulation(
         } else {
             passive_parts.push(part);
         }
+    }
+
+    if !full_gravity && !joints.is_empty() && !passive_parts.is_empty() {
+        wake_connected(&joints, &scan, &scene, &graph, excluded_root,
+            &mut unanchored_candidates, &mut passive_parts);
     }
 
     // Sleeping boxes are still solid. Include nearby ones in the dynamic
@@ -2671,15 +2683,15 @@ fn run_simulation(
 
     // Build mechanical constraint specs bound to simulated assemblies / static endpoints.
     let mut mech_constraints = Vec::<MechanicalConstraintSpec>::new();
-    if !constraint_node_ids.is_empty() {
+    if !joints.is_empty() {
         let mut member_lookup = HashMap::new();
         for (asm_idx, asm) in assemblies.iter().enumerate() {
             for m in asm.parts() {
                 member_lookup.insert(m.id, (asm_idx, m));
             }
         }
-        for (cid, cls) in &constraint_node_ids {
-            if let Some(spec) = build_mechanical_constraint_spec(ctx, cid, cls, root_set, &member_lookup) {
+        for joint in joints {
+            if let Some(spec) = build_mechanical_constraint_spec(ctx, joint, &member_lookup) {
                 mech_constraints.push(spec);
             }
         }
@@ -2704,6 +2716,7 @@ fn run_simulation(
         velocity::bind(&mut assemblies);
     }
 
+    let linked_sockets = physics_socket::linked(&mech_constraints);
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
     let substeps = ((dt / MAX_SUBSTEP_DT).ceil() as usize).clamp(1, max_substeps);
     let h = dt / (substeps as f64);
@@ -2749,6 +2762,7 @@ fn run_simulation(
         for mc in &mech_constraints {
             project_mechanical_constraint(mc, &mut assemblies);
         }
+        physics_socket::settle(&mech_constraints, &linked_sockets, &mut assemblies);
         swept_trigger_contacts(
             &assemblies, &scene, &touch_candidates, &mut substep_contacts, &mut blocks,
         );
@@ -3767,24 +3781,12 @@ fn solve_dynamic_collisions(
 
 fn build_mechanical_constraint_spec(
     ctx: &world::WorldRef,
-    id: &str,
-    cls: &str,
-    root_set: &RootSet,
+    joint: JointInputs<'_>,
     member_lookup: &HashMap<&str, (usize, MemberView<'_>)>,
 ) -> Option<MechanicalConstraintSpec> {
-    let att0_id = read_ref(ctx, id, "Attachment0")?;
-    let att1_id = read_ref(ctx, id, "Attachment1")?;
-    let part0_id = resolve_attachment_part(ctx, &att0_id)?;
-    let part1_id = resolve_attachment_part(ctx, &att1_id)?;
-    if part0_id == part1_id
-        || !root_set.contains_key(part0_id.as_str())
-        || !root_set.contains_key(part1_id.as_str())
-    {
-        return None;
-    }
-
-    let mut ep0 = resolve_constraint_endpoint(ctx, &att0_id, &part0_id, member_lookup)?;
-    let mut ep1 = resolve_constraint_endpoint(ctx, &att1_id, &part1_id, member_lookup)?;
+    let JointInputs { id, cls, att0: att0_id, att1: att1_id, part0, part1 } = joint;
+    let mut ep0 = resolve_constraint_endpoint(ctx, &att0_id, part0, member_lookup)?;
+    let mut ep1 = resolve_constraint_endpoint(ctx, &att1_id, part1, member_lookup)?;
     match (&ep0, &ep1) {
         (ConstraintEndpoint::Static { .. }, ConstraintEndpoint::Static { .. }) => return None,
         (
@@ -3802,7 +3804,7 @@ fn build_mechanical_constraint_spec(
                 return None;
             }
             if line.centered {
-                for (endpoint, part) in [(&mut ep0, &part0_id), (&mut ep1, &part1_id)] {
+                for (endpoint, part) in [(&mut ep0, part0), (&mut ep1, part1)] {
                     if let ConstraintEndpoint::Static { world_pos, .. } = endpoint {
                         *world_pos = read_part_frame(ctx, part)?.0;
                     }

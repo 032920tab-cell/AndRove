@@ -528,3 +528,48 @@ fn ball_socket_shares_corrections_and_caps_frictional_torque() {
         near(q.AssemblyAngularVelocity,p.AssemblyAngularVelocity,"no reversal")
     "#)
 }
+
+#[test]
+fn automatic_socket_wakes_the_whole_chain_from_either_end() {
+    for reverse in [false, true] {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.globals().set("reverse", reverse).unwrap();
+        lua.load(
+            r#"
+            workspace.Gravity=0
+            local function part()
+                local p=Instance.new("Part",workspace)
+                p.CFrame=CFrame.new(0,100,0)
+                p.CanCollide=false
+                return p,Instance.new("Attachment",p)
+            end
+            p,a=part()
+            q,b=part()
+            r,c=part()
+            s,d=part()
+            local function join(x,y,enabled)
+                local joint=Instance.new("BallSocketConstraint",workspace)
+                joint.Attachment0=x
+                joint.Attachment1=y
+                joint.Enabled=enabled
+            end
+            join(b,c,true)
+            join(a,b,true)
+            join(c,d,false)
+            local source=if reverse then r else p
+            source.AssemblyLinearVelocity=Vector3.new(6,0,0)
+        "#,
+        )
+        .exec()
+        .unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 1, 1. / 60.);
+        lua.load(r#"
+            local x,y,z=p.AssemblyLinearVelocity.X,q.AssemblyLinearVelocity.X,r.AssemblyLinearVelocity.X
+            assert(math.abs(x+y+z-6)<1e-4, ("lost momentum: %f, %f, %f"):format(x,y,z))
+            assert(math.abs(x-2)<.001 and math.abs(y-2)<.001 and math.abs(z-2)<.001)
+            assert(math.abs(p.Position.X-r.Position.X)<.0001)
+            assert(math.abs(p.Position.X+q.Position.X+r.Position.X-0.1)<1e-4)
+            assert(s.Position.X==0 and s.AssemblyLinearVelocity.X==0)
+        "#).exec().unwrap();
+    }
+}

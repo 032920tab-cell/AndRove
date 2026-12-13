@@ -166,14 +166,16 @@ impl ConstraintEndpoint {
 
 // Pin translation after swing and twist. Match the velocities at the
 // attachment points, not the velocities at the two centers of mass.
-fn pin(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
+fn pin(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) -> bool {
     let (p0, _, v0, _, im0, _) = eval_endpoint(&mc.ep0, bodies);
     let (p1, _, v1, _, im1, _) = eval_endpoint(&mc.ep1, bodies);
     let sum = im0 + im1;
     if sum <= 0. {
-        return;
+        return false;
     }
     let diff = sub3(p1, p0);
+    let relative = sub3(v1, v0);
+    let changed = dot3(diff, diff) > 1e-14 || dot3(relative, relative) > 1e-10;
     let mut shift = |ep: &ConstraintEndpoint, amount: f64| {
         if let Some(i) = ep.body() {
             let b = &mut bodies[i];
@@ -186,11 +188,24 @@ fn pin(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
     };
     shift(&mc.ep0, im0);
     shift(&mc.ep1, -im1);
-    let relative = sub3(v1, v0);
     if relative == [0.; 3] {
-        return;
+        return changed;
     }
     let point = add3(p0, scale3(diff, im0 / sum));
+    // Centered joints only exchange linear momentum.
+    if [mc.ep0.body(), mc.ep1.body()]
+        .into_iter()
+        .flatten()
+        .all(|i| {
+            let arm = sub3(point, bodies[i].center());
+            dot3(arm, arm) < 1e-24
+        })
+    {
+        let impulse = scale3(relative, 1. / sum);
+        mc.ep0.push(bodies, point, impulse);
+        mc.ep1.push(bodies, point, scale3(impulse, -1.));
+        return changed;
+    }
     let axes = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
     let effective = axes.map(|axis| {
         add3(
@@ -201,5 +216,50 @@ fn pin(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
     if let Ok(impulse) = geometry::assembly_inertia::solve(effective, relative) {
         mc.ep0.push(bodies, point, impulse);
         mc.ep1.push(bodies, point, scale3(impulse, -1.));
+    }
+    changed
+}
+
+// A single pass is exact for an isolated joint. With a chain the last
+// projection can separate a joint solved earlier. Revisit just those
+// sockets; never repeat motors, friction budgets, or limit bounces.
+pub(super) fn linked(joints: &[MechanicalConstraintSpec]) -> Vec<usize> {
+    let mut out = Vec::new();
+    if joints.len() < 2 {
+        return out;
+    }
+    let mut counts = [0u8; MAX_SIMULATED_ASSEMBLIES];
+    let ends = |mc: &MechanicalConstraintSpec| [mc.ep0.body(), mc.ep1.body()].into_iter().flatten();
+    for mc in joints {
+        if matches!(mc.kind, ConstraintKind::Socket(_)) {
+            for i in ends(mc) {
+                counts[i] = counts[i].saturating_add(1);
+            }
+        }
+    }
+    for (rank, mc) in joints.iter().enumerate() {
+        if matches!(mc.kind, ConstraintKind::Socket(_)) && ends(mc).any(|i| counts[i] > 1) {
+            out.push(rank);
+        }
+    }
+    out
+}
+
+pub(super) fn settle(
+    joints: &[MechanicalConstraintSpec],
+    linked: &[usize],
+    bodies: &mut [SimulatedAssembly],
+) {
+    if linked.is_empty() {
+        return;
+    }
+    for _ in 0..6 {
+        let mut changed = false;
+        for &index in linked {
+            changed |= pin(&joints[index], bodies);
+        }
+        if !changed {
+            break;
+        }
     }
 }
