@@ -32,17 +32,36 @@ struct RotationKey {
     right: Option<f64>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Marker {
+    time: f32,
+    value: Box<str>,
+}
+
+fn validate_marker(value: &str) -> mlua::Result<()> {
+    if value.chars().take(65).count() > 64 || value.chars().any(char::is_control) {
+        return Err(err("marker must contain at most 64 printable characters"));
+    }
+    Ok(())
+}
+
+fn stores_keys(class: &str) -> bool {
+    matches!(class, "FloatCurve" | "RotationCurve" | "MarkerCurve")
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "keys")]
 enum Data {
     Unknown,
     Float(Vec<FloatCurveKey>),
     Rotation(Vec<RotationKey>),
+    Marker(Vec<Marker>),
 }
 impl Data {
     fn len(&self) -> mlua::Result<usize> {
         match self {
             Self::Float(keys) => Ok(keys.len()),
             Self::Rotation(keys) => Ok(keys.len()),
+            Self::Marker(keys) => Ok(keys.len()),
             Self::Unknown => Err(err("curve key data is unavailable in this snapshot")),
         }
     }
@@ -50,6 +69,7 @@ impl Data {
         match self {
             Self::Float(keys) => keys[index].time,
             Self::Rotation(keys) => keys[index].time,
+            Self::Marker(keys) => keys[index].time as f64,
             Self::Unknown => unreachable!(),
         }
     }
@@ -57,41 +77,56 @@ impl Data {
         (match self {
             Self::Float(keys) => keys.len() * std::mem::size_of::<FloatCurveKey>(),
             Self::Rotation(keys) => keys.len() * std::mem::size_of::<RotationKey>(),
+            Self::Marker(keys) => {
+                keys.len() * std::mem::size_of::<Marker>()
+                    + keys.iter().map(|key| key.value.len()).sum::<usize>()
+            }
             Self::Unknown => 0,
         }) + 128
     }
     fn validate(&self, class: &str, unknown: bool) -> mlua::Result<()> {
-        let times = match self {
-            Self::Unknown if unknown => return Ok(()),
+        if unknown && matches!(self, Self::Unknown) {
+            return Ok(());
+        }
+        let len = self.len()?;
+        if len > MAX_KEYS {
+            return Err(err("curve key limit exceeded"));
+        }
+        match self {
             Self::Float(keys) if class == "FloatCurve" => {
-                if keys.len() > MAX_KEYS {
-                    return Err(err("curve key limit exceeded"));
-                }
                 for key in keys {
                     valid_key(key.time, key.interpolation, key.left, key.right)?;
                     finite(key.value)?;
                 }
-                keys.iter().map(|k| k.time).collect::<Vec<_>>()
             }
             Self::Rotation(keys) if class == "RotationCurve" => {
-                if keys.len() > MAX_KEYS {
-                    return Err(err("curve key limit exceeded"));
-                }
                 for key in keys {
                     valid_key(key.time, key.interpolation, key.left, key.right)?;
                     valid_rotation(key.rotation)?;
                 }
-                keys.iter().map(|k| k.time).collect::<Vec<_>>()
+            }
+            Self::Marker(keys) if class == "MarkerCurve" => {
+                for key in keys {
+                    finite(key.time as f64)?;
+                    validate_marker(&key.value)?;
+                }
             }
             _ => return Err(err("curve data does not match the instance class")),
         };
-        if times.windows(2).any(|w| w[0] >= w[1]) {
+        if (1..len).any(|i| self.time(i - 1) >= self.time(i)) {
             return Err(err("curve keys must have increasing times"));
         }
         Ok(())
     }
     fn key(&self, lua: &Lua, index: usize) -> mlua::Result<Value> {
         Ok(Value::UserData(match self {
+            Self::Marker(keys) => {
+                let key = &keys[index];
+                let row = lua.create_table_with_capacity(0, 2)?;
+                row.raw_set("Time", key.time)?;
+                row.raw_set("Value", key.value.as_ref())?;
+                return Ok(Value::Table(row));
+            }
             Self::Float(keys) => lua.create_userdata(keys[index].clone())?,
             Self::Rotation(keys) => {
                 let key = &keys[index];
@@ -118,6 +153,10 @@ pub(crate) struct CurveState {
 }
 impl CurveState {
     pub(crate) fn sync_from_root(&mut self, root: &Self, namespace: &str) {
+        if self.entries.is_empty() {
+            self.entries.clone_from(&root.entries);
+            return;
+        }
         let prefix = format!("{namespace}:");
         let local = self
             .entries
@@ -162,8 +201,8 @@ fn class(ctx: &WorldRef, id: &str) -> mlua::Result<String> {
 }
 fn data(ctx: &WorldRef, id: &str) -> mlua::Result<Arc<Data>> {
     let class = class(ctx, id)?;
-    if !matches!(class.as_str(), "FloatCurve" | "RotationCurve") {
-        return Err(err("FloatCurve or RotationCurve expected"));
+    if !stores_keys(&class) {
+        return Err(err("FloatCurve, RotationCurve or MarkerCurve expected"));
     }
     let revision = world::get_property_revision(ctx, id, "ValuesAndTimes");
     let w = ctx.borrow();
@@ -179,6 +218,8 @@ fn data(ctx: &WorldRef, id: &str) -> mlua::Result<Arc<Data>> {
         Data::Unknown
     } else if class == "FloatCurve" {
         Data::Float(vec![])
+    } else if class == "MarkerCurve" {
+        Data::Marker(vec![])
     } else {
         Data::Rotation(vec![])
     }))
@@ -346,8 +387,7 @@ pub(crate) fn clone_state(
         // curves carry key data to copy.
         let curve = {
             let world = ctx.borrow();
-            world.nodes.is_live(source)
-                && matches!(world.nodes.class_name(source), Some("FloatCurve" | "RotationCurve"))
+            world.nodes.is_live(source) && world.nodes.class_name(source).is_some_and(stores_keys)
         };
         if curve {
             state.entries.insert(
@@ -387,7 +427,7 @@ pub(crate) fn import_state(ctx: &WorldRef, id: &str, record: &Json) -> mlua::Res
     if let Some(raw) = record.get("curve_state").filter(|v| !v.is_null()) {
         let data: Data = serde_json::from_value(raw.clone()).map_err(mlua::Error::external)?;
         let class = record["class_name"].as_str().unwrap_or("");
-        if !matches!(class, "FloatCurve" | "RotationCurve") {
+        if !stores_keys(class) {
             return Err(err("cloned curve data requires a curve instance"));
         }
         data.validate(class, true)?;
@@ -413,13 +453,13 @@ fn args_count(args: &MultiValue, n: usize) -> mlua::Result<()> {
     }
 }
 fn length(_: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
-    if !matches!(class(ctx, id)?.as_str(), "FloatCurve" | "RotationCurve") {
+    if !stores_keys(&class(ctx, id)?) {
         return Ok(None);
     }
     Ok(Some(Value::Integer(data(ctx, id)?.len()? as i64)))
 }
 fn set_length(_: &Lua, ctx: &WorldRef, id: &str, _: Value) -> mlua::Result<bool> {
-    if matches!(class(ctx, id)?.as_str(), "FloatCurve" | "RotationCurve") {
+    if stores_keys(&class(ctx, id)?) {
         return Err(err("curve Length is read-only"));
     }
     Ok(false)
@@ -499,9 +539,30 @@ fn rotation_key(v: &Value) -> mlua::Result<RotationKey> {
     })
 }
 fn insert(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    args_count(&args, 1)?;
-    let mut next = (*data(ctx, id)?).clone();
+    let current = data(ctx, id)?;
+    args_count(
+        &args,
+        if matches!(*current, Data::Marker(_)) {
+            2
+        } else {
+            1
+        },
+    )?;
+    let mut next = (*current).clone();
     let (added, index) = match &mut next {
+        Data::Marker(keys) => {
+            let time = number(args.front())? as f32;
+            let Value::String(value) = &args[1] else {
+                return Err(err("marker must be a string"));
+            };
+            let value = value.to_str()?;
+            validate_marker(&value)?;
+            let marker = Marker {
+                time,
+                value: value.as_ref().into(),
+            };
+            insert_sorted(keys, marker, |k| k.time as f64)?
+        }
         Data::Float(keys) => {
             let key = float_key(&args[0])?;
             insert_sorted(keys, key, |k| k.time)?
@@ -584,7 +645,7 @@ fn set_keys(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
 }
 fn remove(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     if !(1..=2).contains(&args.len()) {
-        return Err(err("RemoveKeyAtIndex expects index and optional count"));
+        return Err(err("curve removal expects index and optional count"));
     }
     let index = integer(args.front(), 1)?;
     let count = if args.len() == 2 {
@@ -592,14 +653,21 @@ fn remove(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result
     } else {
         1
     };
-    let mut next = (*data(ctx, id)?).clone();
-    let len = next.len()?;
+    let current = data(ctx, id)?;
+    let len = current.len()?;
     if index > len + 1 {
         return Err(err("curve key index is out of range"));
     }
     let start = (index - 1).min(len);
     let end = start.saturating_add(count).min(len);
+    if start == end {
+        return Ok(one(Value::Integer(0)));
+    }
+    let mut next = (*current).clone();
     match &mut next {
+        Data::Marker(k) => {
+            k.drain(start..end);
+        }
         Data::Float(k) => {
             k.drain(start..end);
         }
@@ -645,6 +713,7 @@ fn sample(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result
     let time = number(args.front())?;
     let data = data(ctx, id)?;
     Ok(one(match data.as_ref() {
+        Data::Marker(_) => return Err(err("markers cannot be sampled")),
         Data::Float(keys) => sample_float(keys, time)
             .map(Value::Number)
             .unwrap_or(Value::Nil),
@@ -666,7 +735,10 @@ fn sample(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result
             } else {
                 [1., 0., 0., 0., 1., 0., 0., 0., 1.]
             };
-            Value::UserData(super::cframe::new_userdata(lua, CFrameValue::new([0.; 3], rotation).to_f32())?)
+            Value::UserData(super::cframe::new_userdata(
+                lua,
+                CFrameValue::new([0.; 3], rotation).to_f32(),
+            )?)
         }
         Data::Unknown => return Err(err("curve key data is unavailable in this snapshot")),
     }))
@@ -737,7 +809,8 @@ fn rotation(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
     let values = axis_values(ctx, id, time)?.map(|v| v.unwrap_or(0.));
     let order = world::get_property(ctx, id, "RotationOrder")?;
     let index = order
-        .get("$enum").and_then(|v| v.get("value"))
+        .get("$enum")
+        .and_then(|v| v.get("value"))
         .and_then(Json::as_u64)
         .filter(|n| *n < 6)
         .ok_or_else(|| err("EulerRotationCurve.RotationOrder is unavailable"))?
@@ -766,6 +839,14 @@ pub(crate) fn install(ctx: &WorldRef) {
     world::register_getter(ctx, "Length", length);
     world::register_setter(ctx, "Length", set_length);
     world::register_setter(ctx, "RotationOrder", set_order);
+    for (name, method) in [
+        ("GetMarkers", get_keys as world::Method),
+        ("GetMarkerAtIndex", key_at),
+        ("InsertMarkerAtTime", insert),
+        ("RemoveMarkerAtIndex", remove),
+    ] {
+        world::register_method(ctx, "MarkerCurve", name, method);
+    }
     for class in ["FloatCurve", "RotationCurve"] {
         for (name, method) in [
             ("GetKeys", get_keys as world::Method),

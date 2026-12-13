@@ -333,3 +333,90 @@ fn curve_edits_invalidate_a_stale_actor_destroy() {
         .exec()
         .unwrap();
 }
+
+#[test]
+fn markers_are_sorted_snapshots_and_replace_at_float_precision() {
+    let (lua, _, queue) = setup();
+    lua.load(
+        r#"
+        local c = Instance.new("MarkerCurve")
+        local changes = 0
+        c:GetPropertyChangedSignal("Length"):Connect(function() changes += 1 end)
+        function markerChanges() return changes end
+        assert(c.Length == 0 and #c:GetMarkers() == 0)
+        local a = c:InsertMarkerAtTime(2, "land")
+        local b = c:InsertMarkerAtTime(0.25, "start")
+        local d = c:InsertMarkerAtTime(1, "jump")
+        assert(a[1] and a[2] == 1 and b[1] and b[2] == 1 and d[1] and d[2] == 2)
+        local snapshot = c:GetMarkers()
+        assert(#snapshot == 3 and snapshot[1].Time == 0.25 and snapshot[3].Value == "land")
+        snapshot[1].Value = "changed"
+        assert(c:GetMarkerAtIndex(1).Value == "start")
+        local old = c:Clone()
+        local r = c:InsertMarkerAtTime(1 + 2^-26, "stop")
+        assert(not r[1] and r[2] == 2 and c.Length == 3)
+        assert(c:GetMarkerAtIndex(2).Value == "stop" and snapshot[2].Value == "jump")
+        assert(c:RemoveMarkerAtIndex(2, 0) == 0)
+        assert(c:RemoveMarkerAtIndex(2, 8) == 2 and c.Length == 1)
+        assert(c:RemoveMarkerAtIndex(1) == 1 and c.Length == 0)
+        assert(old.Length == 3 and old:GetMarkerAtIndex(2).Value == "jump")
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &queue);
+    assert_eq!(lua.load("return markerChanges()").eval::<i32>().unwrap(), 5);
+}
+
+#[test]
+fn invalid_marker_edits_do_not_mutate_or_emit_changes() {
+    let (lua, world, _) = setup();
+    lua.load(
+        r#"
+        c = Instance.new("MarkerCurve")
+        c:InsertMarkerAtTime(1, string.rep("a", 64))
+    "#,
+    )
+    .exec()
+    .unwrap();
+    let before = rows(&world);
+    lua.load(r#"
+        for i, bad in {string.rep("a",65), "two\nlines", "a\0b", string.char(127), string.char(255)} do
+            assert(not pcall(c.InsertMarkerAtTime, c, 1, bad), "accepted invalid marker #" .. i)
+        end
+        assert(not pcall(c.InsertMarkerAtTime, c, 0/0, "invalid"))
+        assert(not pcall(c.InsertMarkerAtTime, c, math.huge, "invalid"))
+        assert(not pcall(c.GetMarkerAtIndex, c, 0))
+        assert(not pcall(c.GetMarkerAtIndex, c, 2))
+        assert(not pcall(c.RemoveMarkerAtIndex, c, 1, -1))
+        assert(not pcall(function() c.Length = 10 end))
+        assert(c.Length == 1 and c:GetMarkerAtIndex(1).Value == string.rep("a",64))
+    "#).exec().unwrap();
+    assert_eq!(rows(&world), before);
+    // The common method-parameter layer casts values before the string check.
+    lua.load(
+        r#"
+        c:InsertMarkerAtTime(1, {})
+        c:InsertMarkerAtTime(2, false)
+        assert(c:GetMarkerAtIndex(1).Value == "{}" and c:GetMarkerAtIndex(2).Value == "false")
+    "#,
+    )
+    .exec()
+    .unwrap();
+}
+
+#[test]
+fn marker_records_reject_invalid_order_class_and_text() {
+    let (_, world, _) = setup();
+    for (class, keys) in [
+        (
+            "MarkerCurve",
+            json!([{"time":1.0,"value":"a"},{"time":1.0,"value":"b"}]),
+        ),
+        ("MarkerCurve", json!([{"time":0.0,"value":"a\tb"}])),
+        ("RotationCurve", json!([{"time":0.0,"value":"b"}])),
+    ] {
+        let record = json!({"class_name":class,"curve_state":{"kind":"Marker","keys":keys}});
+        assert!(import_state(&world, "marker", &record).is_err());
+    }
+}

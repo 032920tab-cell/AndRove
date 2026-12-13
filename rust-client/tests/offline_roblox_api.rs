@@ -25,7 +25,7 @@ fn editable_asset_fixture_completes_across_heartbeats() {
             &mut runtime,
             include_str!("fixtures/offline-editable-assets.luau")
         ),
-        json!([348.0, 105.0]),
+        json!([348.0, 110.0]),
         "checksum and checks"
     );
 }

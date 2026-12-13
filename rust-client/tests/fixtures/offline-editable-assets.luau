@@ -120,5 +120,17 @@ for _,image in {source,saved,result,paint} do
     image:Destroy()
     check(not pcall(image.ReadPixelsBuffer,image,zero,size), "destroyed image")
 end
+local markers = Instance.new("MarkerCurve")
+markers:InsertMarkerAtTime(2, "hide")
+local start = markers:InsertMarkerAtTime(0, "draw")
+check(start[1] and start[2] == 1 and markers.Length == 2, "marker insertion")
+local savedMarkers = markers:Clone()
+local replaced = markers:InsertMarkerAtTime(0, "paint")
+check(not replaced[1] and markers:GetMarkers()[1].Value == "paint", "marker replacement")
+check(savedMarkers:GetMarkerAtIndex(1).Value == "draw", "marker snapshot")
+check(not pcall(markers.InsertMarkerAtTime,markers,3,string.rep("a",65)), "marker limit")
+check(markers:RemoveMarkerAtIndex(1,3)==2 and markers.Length==0, "marker removal")
+markers:Destroy()
+savedMarkers:Destroy()
 print('ROVE_BENCH_WORK {"checks":'..checks..',"checksum":'..checksum..'}')
 return checksum, checks

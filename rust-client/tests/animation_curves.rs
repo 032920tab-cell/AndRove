@@ -62,6 +62,14 @@ fn actor_script_publishes_edited_and_cloned_curves_to_root_scripts() {
         v:X():SetKeys({FloatCurveKey.new(0,0,Enum.KeyInterpolationMode.Linear),FloatCurveKey.new(2,4)})
         local copy=v:Clone();copy.Name='Copy';copy.Parent=workspace
         v:X():InsertKey(FloatCurveKey.new(2,8))
+        local markers = Instance.new("MarkerCurve", workspace)
+        markers.Name = "Timeline"
+        markers:InsertMarkerAtTime(0.5, "opening")
+        local saved = markers:Clone()
+        saved.Name = "SavedMarkers"
+        saved.Parent = workspace
+        markers:InsertMarkerAtTime(0.5, "closing")
+        markers:InsertMarkerAtTime(1, "end")
         script.Parent:SetAttribute('Ready',true)
         end)
         if not ok then script.Parent:SetAttribute('Failure', tostring(message)); error(message) end
@@ -75,6 +83,8 @@ fn actor_script_publishes_edited_and_cloned_curves_to_root_scripts() {
         assert(workspace.Worker:GetAttribute('Ready'), workspace.Worker:GetAttribute('Failure'))
         assert(workspace.FromActor:X():GetValueAtTime(1)==4)
         assert(workspace.Copy:X():GetValueAtTime(1)==2)
+        assert(workspace.Timeline.Length == 2 and workspace.Timeline:GetMarkers()[1].Value == "closing")
+        assert(workspace.SavedMarkers.Length == 1 and workspace.SavedMarkers:GetMarkerAtIndex(1).Value == "opening")
         return true
     "#,
     );
