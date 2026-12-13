@@ -37,9 +37,27 @@ const MAX_SLICE: Duration = Duration::from_millis(2);
 /// Only frames that left at least this much of their budget unused lend time.
 const MIN_SPARE: Duration = Duration::from_millis(2);
 
+// A bulk removal can strand many MiB of native parts behind a few hundred
+// KiB of weak Luau handles, too little heap growth to trigger an early cycle.
+const BULK_REMOVAL: usize = 1024;
+const BULK_INTERVAL: Duration = Duration::from_secs(5);
+
 struct Pacing {
     last: Instant,
     credit: Duration,
+    removed: usize,
+    last_bulk: Option<Instant>,
+    bulk_cycles: u8,
+}
+
+/// Coalesce a tree removal, a stream-out, or many individual destroys.
+/// There is no collector work here: only a frame with spare time can run it.
+pub(crate) fn note_removed(lua: &Lua, count: usize) {
+    if count != 0 {
+        if let Some(mut pacing) = lua.app_data_mut::<Pacing>() {
+            pacing.removed = pacing.removed.saturating_add(count);
+        }
+    }
 }
 
 struct Settings {
@@ -79,6 +97,9 @@ pub(crate) fn configure(lua: &Lua) {
     lua.set_app_data(Pacing {
         last: Instant::now(),
         credit: Duration::ZERO,
+        removed: 0,
+        last_bulk: None,
+        bulk_cycles: 0,
     });
     // SAFETY: plain collector parameters on this VM's own state.
     let _ = unsafe {
@@ -128,7 +149,7 @@ pub(crate) fn after_frame(lua: &Lua, budget: Duration, used: Duration) {
         return;
     }
     let now = Instant::now();
-    let slice = {
+    let (slice, bulk) = {
         let Some(mut pacing) = lua.app_data_mut::<Pacing>() else {
             return;
         };
@@ -139,34 +160,50 @@ pub(crate) fn after_frame(lua: &Lua, budget: Duration, used: Duration) {
         if spare < MIN_SPARE {
             return;
         }
-        pacing.credit.min(spare / 4)
+        if pacing.removed >= BULK_REMOVAL
+            && pacing.bulk_cycles == 0
+            && pacing.last_bulk.is_none_or(|last| now.saturating_duration_since(last) >= BULK_INTERVAL)
+        {
+            // The current cycle may already have marked the handles. Finish
+            // it and allow one fresh cycle, under the same credit and cap.
+            pacing.bulk_cycles = 2;
+            pacing.last_bulk = Some(now);
+            pacing.removed = 0;
+        }
+        (pacing.credit.min(spare / 4), pacing.bulk_cycles > 0)
     };
     if slice.is_zero() {
         return;
     }
-    let spent = idle_step(lua, slice, settings.start_percent);
+    let started = Instant::now();
+    let finished = idle_step(lua, slice, settings.start_percent, bulk);
+    let spent = started.elapsed();
     if let Some(mut pacing) = lua.app_data_mut::<Pacing>() {
         pacing.credit = pacing.credit.saturating_sub(spent);
+        if bulk && finished {
+            pacing.bulk_cycles = pacing.bulk_cycles.saturating_sub(1);
+        }
     }
 }
 
-/// Lend the collector up to `slice`; returns the time used.
-fn idle_step(lua: &Lua, slice: Duration, start_percent: i32) -> Duration {
-    let started = Instant::now();
+/// Lend the collector up to `slice`; true if a cycle finished. On a bulk
+/// removal only the idle start thresholds change, never the step budget.
+fn idle_step(lua: &Lua, slice: Duration, start_percent: i32, bulk: bool) -> bool {
+    let mut finished = false;
     // SAFETY: incremental collector steps on this VM's own thread, between
     // frames, with no Lua frames of the host borrowed.
     let _ = unsafe {
         lua.exec_raw::<()>((), |state| {
-            rove_vm_gc_idle(
+            finished = rove_vm_gc_idle(
                 state,
                 slice.as_secs_f64(),
                 start_percent,
-                START_FLOOR_BYTES,
-                REVISIT.as_secs_f64(),
-            );
+                if bulk { 0 } else { START_FLOOR_BYTES },
+                if bulk { 0.0 } else { REVISIT.as_secs_f64() },
+            ) != 0;
         })
     };
-    started.elapsed()
+    finished
 }
 
 /// Fit the collector's goal to this VM's allocator cap (see `rove_vm_gc_fit`).
@@ -212,6 +249,36 @@ mod tests {
     }
 
     #[test]
+    fn bulk_removals_get_bounded_idle_work_even_with_small_heaps() {
+        let lua = Lua::new();
+        configure(&lua);
+        lua.load("weak=setmetatable({}, {__mode='v'}); keep={}; for i=1,1024 do keep[i]={}; weak[i]=keep[i] end").exec().unwrap();
+        finish_cycle(&lua);
+        lua.load("keep=nil").exec().unwrap();
+        assert!(lua.used_memory() < START_FLOOR_BYTES);
+        note_removed(&lua, BULK_REMOVAL - 1);
+        let budget = Duration::from_millis(10);
+        after_frame(&lua, budget, Duration::ZERO);
+        assert!(lua.app_data_ref::<Pacing>().unwrap().last_bulk.is_none());
+        note_removed(&lua, 1);
+        after_frame(&lua, budget, budget);
+        assert!(lua.app_data_ref::<Pacing>().unwrap().last_bulk.is_none());
+        assert!(lua.load("return weak[1] ~= nil").eval::<bool>().unwrap());
+        for _ in 0..100 {
+            lua.app_data_mut::<Pacing>().unwrap().credit = MAX_SLICE;
+            after_frame(&lua, budget, Duration::ZERO);
+            if lua.app_data_ref::<Pacing>().unwrap().bulk_cycles == 0 {
+                break;
+            }
+        }
+        assert_eq!(lua.app_data_ref::<Pacing>().unwrap().bulk_cycles, 0);
+        assert!(lua.load("return next(weak)==nil").eval::<bool>().unwrap());
+        note_removed(&lua, BULK_REMOVAL);
+        after_frame(&lua, budget, Duration::ZERO);
+        assert_eq!(lua.app_data_ref::<Pacing>().unwrap().removed, BULK_REMOVAL);
+    }
+
+    #[test]
     fn a_quiet_vm_gets_its_dead_data_back_between_frames() {
         let lua = Lua::new();
         configure(&lua);
@@ -225,7 +292,7 @@ mod tests {
         assert!(before > 8 << 20, "{before}");
         // Nothing allocates, so the allocator never paces the collector.
         // Until the revisit time passes nothing happens...
-        idle_step(&lua, Duration::from_millis(50), START_PERCENT);
+        idle_step(&lua, Duration::from_millis(50), START_PERCENT, false);
         assert!(lua.used_memory() > before / 2);
         // ...then idle slices run a whole cycle.
         unsafe {
@@ -235,7 +302,7 @@ mod tests {
             .unwrap();
         }
         for _ in 0..1000 {
-            idle_step(&lua, Duration::from_millis(5), START_PERCENT);
+            idle_step(&lua, Duration::from_millis(5), START_PERCENT, false);
             if lua.used_memory() < before / 4 {
                 break;
             }
@@ -272,7 +339,7 @@ mod tests {
         );
         assert!(grown < kept * 2, "{grown} vs {kept}");
         for _ in 0..1000 {
-            idle_step(&lua, Duration::from_millis(5), START_PERCENT);
+            idle_step(&lua, Duration::from_millis(5), START_PERCENT, false);
             if lua.used_memory() < kept + kept / 4 {
                 break;
             }
@@ -358,7 +425,7 @@ mod tests {
         }
         let before = lua.used_memory();
         for _ in 0..50 {
-            idle_step(&lua, Duration::from_millis(5), START_PERCENT);
+            idle_step(&lua, Duration::from_millis(5), START_PERCENT, false);
         }
         assert_eq!(lua.used_memory(), before);
         unsafe {

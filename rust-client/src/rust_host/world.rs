@@ -584,6 +584,9 @@ impl World {
         let gone: std::collections::HashSet<&str, foldhash::fast::RandomState> =
             gone.into_iter().collect();
         self.node_order.retain(|id| !gone.contains(id.as_ref()));
+        if self.node_order.capacity() >= 1024 && self.node_order.len() * 4 < self.node_order.capacity() {
+            self.node_order.shrink_to(self.node_order.len() * 2);
+        }
         self.order_epoch = self.order_epoch.wrapping_add(1);
         gone.len()
     }
@@ -2630,6 +2633,7 @@ pub fn apply_delta_with_lua(
     super::seats::after_delta(lua, ctx, actions, starting_sequence, seats)?;
     super::audio_wiring::publish(lua, ctx, wiring)?;
     let result = refresh_derived_properties(lua);
+    super::gc_pacing::note_removed(lua, destroyed_nodes.len());
     for id in &destroyed_nodes {
         ctx.borrow_mut().nodes.compact_destroyed(id);
     }
@@ -7614,6 +7618,7 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
         cleanup_destroyed_bindings(lua, ctx, id);
         ctx.borrow_mut().nodes.destroy_by_script(id);
     }
+    super::gc_pacing::note_removed(lua, selected.len());
     {
         // Only a subtree holding a script or an Actor changes which scripts run (games
         // that create and destroy parts every frame made every runnable cache rescan).
