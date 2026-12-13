@@ -1155,16 +1155,12 @@ pub(super) fn live_driven_character(lua: &Lua, ctx: &world::WorldRef) -> Option<
         Some(state) => live_detached_character_root(ctx, &state.borrow()),
         None => live_detached_character_root(ctx, &LocalPhysicsState::default()),
     };
-    detached?;
-    let local_player = ctx.borrow().snapshot.get("local_player").and_then(Json::as_str).map(str::to_owned)?;
-    world::get_property(ctx, &local_player, "Character")
-        .ok()
-        .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned))
-        .filter(|id| ctx.borrow().nodes.is_live(id))
+    detached.map(|c| c.character_id)
 }
 
 #[derive(Clone)]
 struct ExcludedLiveCharacter {
+    character_id: String,
     humanoid_id: Option<String>,
     root_id: Option<String>,
 }
@@ -1222,6 +1218,7 @@ fn live_detached_character_root(
     };
 
     is_live_detached.then_some(ExcludedLiveCharacter {
+        character_id: char_id,
         humanoid_id,
         root_id,
     })

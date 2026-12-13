@@ -2102,6 +2102,11 @@ pub(crate) fn frame_callback_batch(
     let sequence = scheduler.borrow().next_sequence;
     fire()?;
     let state = scheduler.borrow();
+    // Only an enqueue can introduce a new callback. Most frame signals
+    // do nothing, even if ordinary tasks already fill the ready queue.
+    if state.next_sequence == sequence {
+        return Ok(Vec::new());
+    }
     Ok(state.ready.iter().filter(|item| item.sequence >= sequence).map(|item| {
         let yields = state.diagnostics.get(&thread_key(&item.thread)).map_or(0, |d| d.yields);
         (item.thread.clone(), yields)

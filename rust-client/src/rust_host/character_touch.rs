@@ -236,14 +236,17 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
         .filter(|active| active.world == world_key)
         .map(|active| active.pairs)
         .unwrap_or_default();
+    // No new or ending contacts can be delivered without observers or
+    // prior pairs. Resolving the character walks its hierarchy and reads
+    // physics state, so do that work only when a contact could matter.
+    let observed = signals::observed_ids(lua, ctx, &["Touched", "TouchEnded"]);
+    if observed.is_empty() && previous.is_empty() {
+        return Ok(());
+    }
     let character = local_physics::live_driven_character(lua, ctx);
     let has_movers = lua.app_data_ref::<OwnedMovers>().is_some_and(|movers| !movers.0.is_empty());
     if character.is_none() && !has_movers {
         // No character (or local physics owns it): contacts end silently, as on a respawn.
-        return Ok(());
-    }
-    let observed = signals::observed_ids(lua, ctx, &["Touched", "TouchEnded"]);
-    if observed.is_empty() && previous.is_empty() {
         return Ok(());
     }
     let workspace = ctx.borrow().services.get("Workspace").cloned();

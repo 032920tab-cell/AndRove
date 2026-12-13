@@ -536,6 +536,14 @@ pub(super) fn none_keyed<'a>(
     ids.all(|id| !state.keyed_instances.contains_key(&ClosedKeyRef(world, id)))
 }
 
+/// Conservative membership only. Even a stale key takes the regular
+/// fire path so its records can be pruned normally.
+pub(super) fn has_signal_key(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> bool {
+    let Some(hub) = lua.app_data_ref::<SignalHubRef>() else { return true };
+    let state = hub.borrow();
+    state.signals.contains_key(&SignalKeyRef(world_key(ctx), id, key))
+}
+
 pub(super) fn is_instance_closed(lua: &Lua, ctx: &WorldRef, id: &str) -> bool {
     lua.app_data_ref::<SignalHubRef>().is_some_and(|hub| {
         hub.borrow()
@@ -1017,6 +1025,9 @@ pub(super) fn observed_ids(lua: &Lua, ctx: &WorldRef, names: &[&str]) -> HashMap
     let mut observed = HashMap::<String, HashSet<String>>::new();
     let expected_world = world_key(ctx);
     let hub = hub.borrow();
+    if names.iter().all(|name| !hub.keys_by_name.contains_key(*name)) {
+        return observed;
+    }
     // Only instances that have had a key of one of these names (see `keys_by_name`),
     // not every connection in the game; when those are most of the keys anyway, one
     // pass over the keys costs less than a lookup per instance.

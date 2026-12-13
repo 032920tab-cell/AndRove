@@ -222,6 +222,11 @@ pub(crate) fn step(
     let fire = |events: &[&str]| -> mlua::Result<()> {
         if let Some(id) = &service {
             for event in events {
+                // Check at delivery time: earlier phases can install later
+                // listeners. No key means no receiver or waiter to queue.
+                if !signals::has_signal_key(lua, ctx, id, event) {
+                    continue;
+                }
                 let args = if *event == "Stepped" {
                     MultiValue::from_vec(vec![
                         Value::Number(started.elapsed().as_secs_f64()),
@@ -361,6 +366,37 @@ mod tests {
             assert!(report.errors.is_empty());
         }
         lua.load("assert(count==4)").exec().unwrap();
+    }
+
+    #[test]
+    fn earlier_phases_can_install_same_frame_handlers_and_waiters() {
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+        scheduler::install(&lua, &scheduler).unwrap();
+        let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&serde_json::json!({
+            "version":1,"sequence":0,"services":{"RunService":"run"},"nodes":[
+                {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"run","class_name":"RunService","name":"RunService","parent":"game"}
+            ]
+        }), None).unwrap()));
+        super::super::install_bindings(&lua, &ctx).unwrap();
+        lua.load(r#"
+            local run = game:GetService("RunService")
+            count = 0
+            run.PreAnimation:Once(function()
+                run.PreSimulation:Once(function()
+                    count += 1
+                    local dt = run.Heartbeat:Wait()
+                    assert(dt == 0.125)
+                    count += 10
+                end)
+            end)
+        "#).exec().unwrap();
+        for _ in 0..2 {
+            let r = step(&lua, &ctx, &scheduler, Instant::now(), 0.125, Duration::from_millis(50)).unwrap();
+            assert!(r.errors.is_empty(), "{r:?}");
+            lua.load("assert(count == 11, count)").exec().unwrap();
+        }
     }
 
     #[test]
