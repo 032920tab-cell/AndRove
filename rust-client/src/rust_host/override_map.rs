@@ -405,6 +405,34 @@ impl Overrides {
         self.write_matrix("CFrame", position, rotation);
     }
 
+    /// A generated pose replaces the frame and all three aliases
+    /// together. Find existing slots with one walk over the small map.
+    pub(super) fn write_part_pose(&mut self, frame: Frame, orientation: Vec3, rotation: Vec3) {
+        if self.len() <= 16 {
+            let (mut cf, mut pos, mut ori, mut rot) = (None, None, None, None);
+            for (key, field) in self.fields.iter_mut() {
+                match key.as_ref() {
+                    "CFrame" => if let Field::Frame(f) = field { cf = Some(f) },
+                    "Position" => pos = Some(field),
+                    "Orientation" => ori = Some(field),
+                    "Rotation" => rot = Some(field),
+                    _ => {}
+                }
+            }
+            if let (Some(cf), Some(pos), Some(ori), Some(rot)) = (cf, pos, ori, rot) {
+                Self::update_matrix(cf, frame.0, frame.1);
+                Self::update_vector(pos, frame.0);
+                Self::update_vector(ori, orientation);
+                Self::update_vector(rot, rotation);
+                return;
+            }
+        }
+        self.write_frame(frame.0, frame.1);
+        self.write_vector("Orientation", orientation);
+        self.write_vector("Position", frame.0);
+        self.write_vector("Rotation", rotation);
+    }
+
     pub(crate) fn write_matrix(&mut self, key: &str, position: Vec3, rotation: [f64; 9]) {
         if let Some(Field::Frame(f)) = self.fields.get_mut(key) {
             Self::update_matrix(f, position, rotation);

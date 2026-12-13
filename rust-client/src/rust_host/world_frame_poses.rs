@@ -310,10 +310,11 @@ fn commit(
             PoseTarget::Transform => nodes.animation_data_mut(&p.id),
             PoseTarget::Part => nodes.pose_data_mut(&p.id),
         }.unwrap();
-        data.local_overrides
-            .write_matrix(keys[0], p.position, p.rotation);
-        for (i, &key) in keys[1..].iter().enumerate() {
-            data.local_overrides.write_vector(key, aliases[n][i]);
+        if target == PoseTarget::Part {
+            let [orientation, _, rotation] = aliases[n];
+            data.local_overrides.write_part_pose((p.position, p.rotation), orientation, rotation);
+        } else {
+            data.local_overrides.write_matrix(keys[0], p.position, p.rotation);
         }
         for _ in keys {
             *local_revision = local_revision.wrapping_add(1).max(1);
