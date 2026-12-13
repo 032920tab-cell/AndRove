@@ -899,3 +899,62 @@ fn nested_mover_cannot_drive_an_unrelated_part_above_a_pivot() {
         near(p.AssemblyLinearVelocity,v(0,5,0),"detached coasting")
     "#)
 }
+
+#[test]
+fn automatic_socket_wakes_through_welds_but_not_across_a_fixed_assembly() {
+    for (fixed, reverse) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.globals().set("fixed", fixed).unwrap();
+        lua.globals().set("reverse", reverse).unwrap();
+        lua.load(
+            r#"
+            workspace.Gravity = 0
+            local function part(x)
+                local p = Instance.new("Part",workspace)
+                p.CFrame = CFrame.new(x,100,0)
+                p.CanCollide = false
+                p.CanTouch = false
+                return p, Instance.new("Attachment",p)
+            end
+            left,a = part(-1)
+            first,b = part(-1)
+            second,c = part(1)
+            right,d = part(1)
+            local weld = Instance.new("WeldConstraint",workspace)
+            weld.Part0,weld.Part1 = first,second
+            first.Anchored = fixed
+            local function link(u,v)
+                local joint = Instance.new("BallSocketConstraint",workspace)
+                joint.Attachment0,joint.Attachment1 = u,v
+            end
+            link(c,d)
+            link(a,b)
+        "#,
+        )
+        .exec()
+        .unwrap();
+        // Establish a quiet frame before injecting motion into one end only.
+        tests::pump_frames(&lua, &ctx, &sched, 1, 1. / 60.);
+        lua.load(
+            r#"
+            local source = if reverse then right else left
+            source.AssemblyLinearVelocity = Vector3.new(8,0,0)
+        "#,
+        )
+        .exec()
+        .unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 1, 1. / 60.);
+        lua.load(r#"
+            local speed = if fixed then 0 else 2
+            local total = 0
+            for i,p in {left,first,second,right} do
+                local vx = p.AssemblyLinearVelocity.X
+                total += vx
+                assert(math.abs(vx-speed)<.001, ("weld speed %d: %f"):format(i,vx))
+                local start = if i<=2 then -1 else 1
+                assert(math.abs(p.Position.X-start-speed/60)<.0001, ("weld pose %d: %f"):format(i,p.Position.X))
+            end
+            assert(math.abs(total-4*speed)<.0001, "linear momentum")
+        "#).exec().unwrap();
+    }
+}
