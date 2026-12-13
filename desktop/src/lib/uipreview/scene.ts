@@ -689,8 +689,8 @@ export class GuiScene {
       if (entry.textFrame) {
         applyText(entry, g, this.fonts, this.fontGeneration);
         this.updateTextGradient(entry, g);
-      } else if (g.image || g.imageHover || g.imagePressed || entry.image) {
-        applyImage(entry, g, this.gradientFilter, this.sendLoaded, this.resolveImage);
+      } else if (g.image || g.imageHover || g.imagePressed || g.localImage || g.localHover || g.localPressed || entry.image) {
+        applyImage(entry, g, this.gradientFilter, this.sendLoaded, this.resolveImage, frame.localImages);
       } else if (e.textContent !== String(g.text || "")) e.textContent = String(g.text || "");
     }
     for (const [id, entry] of this.nodes)

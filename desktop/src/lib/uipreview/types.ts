@@ -87,6 +87,9 @@ export interface GuiNode {
   textEditable?: boolean;
   multiLine?: boolean;
   image?: string;
+  localImage?: string;
+  localHover?: string;
+  localPressed?: string;
   imageHover?: string;
   imagePressed?: string;
   imageColor?: Color3;
@@ -111,6 +114,7 @@ export interface TextFocus { id: string | null; revision: number }
 export interface TextEditor { revision: number; cursor: number; anchor: number }
 
 export interface RenderFrame {
+  localImages?: Record<string, string>;
   version?: number;
   sequence?: number;
   viewport?: [number, number];

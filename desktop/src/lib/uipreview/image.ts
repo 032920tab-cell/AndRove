@@ -166,8 +166,28 @@ export function clearImage(entry: ImageEntry) {
   entry.element.replaceChildren();
 }
 
-export function applyImage(entry: ImageEntry, g: GuiNode, gradientFilter: GradientFilter, sendLoaded: LoadedReceipt, resolve: ImageResolver) {
-  const refs = { base: imageReference(g.image), hover: imageReference(g.imageHover), pressed: imageReference(g.imagePressed) };
+const localFrames = new WeakMap<Record<string, string>, Map<string, string>>();
+function inlinePng(images: Record<string, string> | undefined, key?: string) {
+  if (!images || typeof images !== "object" || !key || !/^local:editable:\d+$/.test(key)) return "";
+  let cache = localFrames.get(images);
+  if (!cache) {
+    cache = new Map();
+    localFrames.set(images, cache);
+  }
+  if (!cache.has(key)) {
+    const data = images[key];
+    const valid = typeof data === "string" && data.length <= 327680 && /^iVBORw0KGgo[A-Za-z0-9+/]*={0,2}$/.test(data);
+    cache.set(key, valid ? "data:image/png;base64," + data : "");
+  }
+  return cache.get(key)!;
+}
+
+export function applyImage(entry: ImageEntry, g: GuiNode, gradientFilter: GradientFilter, sendLoaded: LoadedReceipt, resolve: ImageResolver, images?: Record<string,string>) {
+  const refs = {
+    base: inlinePng(images, g.localImage) || imageReference(g.image),
+    hover: inlinePng(images, g.localHover) || imageReference(g.imageHover),
+    pressed: inlinePng(images, g.localPressed) || imageReference(g.imagePressed),
+  };
   if (!Object.values(refs).some(Boolean)) {
     clearImage(entry);
     return;
@@ -179,7 +199,7 @@ export function applyImage(entry: ImageEntry, g: GuiNode, gradientFilter: Gradie
   const state = entry.image;
   state.frame = g;
   for (const [role, ref] of Object.entries(refs) as [Request["role"], string][]) {
-    const token = role === "base" ? g.imageLoadToken : undefined;
+    const token = role === "base" && !ref.startsWith("data:") ? g.imageLoadToken : undefined;
     let request = state.variants[role];
     if (request && (request.ref !== ref || request.token !== token)) {
       request.layer?.remove();
@@ -196,7 +216,10 @@ export function applyImage(entry: ImageEntry, g: GuiNode, gradientFilter: Gradie
         render(entry, created);
         reportLoad(entry, created);
       }, { once: true });
-      void state.resolve(ref).then((src) => {
+      if (ref.startsWith("data:")) {
+        created.src = ref;
+        loader.src = ref;
+      } else void state.resolve(ref).then((src) => {
         if (src && state.variants[role] === created) {
           created.src = src;
           loader.src = src;

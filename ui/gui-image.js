@@ -14,6 +14,20 @@ window.RoveImage=(()=>{
         if(/^rbxassetid:\/\/[0-9]+$/.test(value))return '/api/runtime/image?id='+value.slice(13);
         return /^https:\/\/[a-z0-9.-]+\.rbxcdn\.com\//i.test(value)?value:'';
     }
+    // Only the frame's dedicated local image table can supply a PNG. Keep
+    // normal image references on the existing asset-id/CDN route.
+    const localFrames=new WeakMap();
+    function inlinePng(images,key){
+        if(!images||typeof images!=='object'||typeof key!=='string'||!/^local:editable:\d+$/.test(key))return '';
+        let cache=localFrames.get(images);
+        if(!cache){cache=new Map();localFrames.set(images,cache);}
+        if(!cache.has(key)){
+            const data=images[key];
+            const valid=typeof data==='string'&&data.length<=327680&&/^iVBORw0KGgo[A-Za-z0-9+/]*={0,2}$/.test(data);
+            cache.set(key,valid?'data:image/png;base64,'+data:'');
+        }
+        return cache.get(key);
+    }
     function sliceAxis(source,start,end,target,scale){
         const left=start*scale,right=(source-end)*scale;
         const split=left+right>target?target*left/(left+right):null;
@@ -119,8 +133,10 @@ window.RoveImage=(()=>{
         entry.image=null;
         entry.element.replaceChildren();
     }
-    function apply(entry,g,gradientFilter,sendLoaded){
-        const sources={base:sourceUrl(g.image),hover:sourceUrl(g.imageHover),pressed:sourceUrl(g.imagePressed)};
+    function apply(entry,g,gradientFilter,sendLoaded,images){
+        const sources={base:inlinePng(images,g.localImage)||sourceUrl(g.image),
+            hover:inlinePng(images,g.localHover)||sourceUrl(g.imageHover),
+            pressed:inlinePng(images,g.localPressed)||sourceUrl(g.imagePressed)};
         if(!Object.values(sources).some(Boolean)){clear(entry);return;}
         if(!entry.image){
             entry.element.replaceChildren();
@@ -129,7 +145,7 @@ window.RoveImage=(()=>{
         const state=entry.image;
         state.frame=g;
         for(const [role,src] of Object.entries(sources)){
-            const token=role==='base'?g.imageLoadToken:undefined;
+            const token=role==='base'&&!src.startsWith('data:')?g.imageLoadToken:undefined;
             let request=state.variants[role];
             if(request&&(request.src!==src||request.token!==token)){
                 request.layer?.remove();

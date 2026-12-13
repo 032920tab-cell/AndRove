@@ -58,7 +58,7 @@ export function makeMaterial(part,map=null,procedural=null,maps={}) {
         metalness:metal?.75:clamp(finite(part.reflectance),0,1)*.7,transparent:opacity<.999,opacity,depthWrite:opacity>=.999,
         map:map||procedural,alphaTest:map?.02:0,side:map?T.DoubleSide:T.FrontSide});
     if(name==='Neon'){material.emissive.setRGB(1,1,1);material.emissiveIntensity=.65;material.roughness=.25;
-        material.onBeforeCompile=shader=>{shader.fragmentShader=shader.fragmentShader.replace('#include <emissivemap_fragment>','#include <emissivemap_fragment>\n#ifdef USE_INSTANCING_COLOR\n totalEmissiveRadiance *= vColor;\n#endif');};material.customProgramCacheKey=()=> 'rove-neon-v1';}
+        material.onBeforeCompile=shader=>{shader.fragmentShader=shader.fragmentShader.replace('#include <emissivemap_fragment>','#include <emissivemap_fragment>\n#ifdef USE_INSTANCING_COLOR\n totalEmissiveRadiance *= vColor.rgb;\n#endif');};material.customProgramCacheKey=()=> 'rove-neon-v1';}
     if(procedural&&!map){
         material.userData.tileSize=name==='Brick'?8:name.startsWith('Wood')?5:6;
         material.onBeforeCompile=shader=>{
@@ -79,6 +79,11 @@ export function makeMaterial(part,map=null,procedural=null,maps={}) {
     if(appearance){
         material.normalMap=maps.normal||null;material.roughnessMap=maps.roughness||null;material.metalnessMap=maps.metalness||null;
         material.roughness=maps.roughness?1:.5;material.metalness=maps.metalness?1:0;
+        if(maps.emissive){
+            material.emissiveMap=maps.emissive;
+            material.emissive.setRGB(...vector(appearance.emissiveTint?.$color3,[1,1,1]),T.SRGBColorSpace);
+            material.emissiveIntensity=Math.max(0,finite(appearance.emissiveStrength,1));
+        }
         if(maps.color){
             const tint=new T.Color().setRGB(...vector(appearance.color?.$color3??appearance.color,[1,1,1]),T.SRGBColorSpace);
             material.userData.surfaceAppearance={tint,overlay};
@@ -90,6 +95,9 @@ export function makeMaterial(part,map=null,procedural=null,maps={}) {
                     vec3 baseColor=diffuseColor.rgb;
                     #if defined(USE_COLOR) || defined(USE_COLOR_ALPHA)
                         baseColor*=vColor.rgb;
+                    #endif
+                    #ifdef USE_COLOR_ALPHA
+                        diffuseColor.a*=vColor.a;
                     #endif
                     diffuseColor.rgb=${overlay?'mix(baseColor,surfaceTexel.rgb*roveSurfaceTint,surfaceTexel.a)':'surfaceTexel.rgb*roveSurfaceTint'};
                     ${overlay?'':'diffuseColor.a*=surfaceTexel.a;'}`);

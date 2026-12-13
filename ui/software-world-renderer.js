@@ -54,6 +54,7 @@ export function rasterTriangle(vertices,width,height,pixels,depth,color,opacity=
     const stepA=(b[1]-c[1])*inverse,stepB=(c[1]-a[1])*inverse;
     const packed=packedColor(...color);
     const texel=[0,0,0,0],base=color.map(v=>linear[v]);
+    const textured=!!texture?.image?.data&&a.length>=6,colored=a.length>=10;
     for(let y=minY;y<=maxY;y++) {
         const py=y+.5,px=minX+.5;
         let wa=((b[0]-px)*(c[1]-py)-(b[1]-py)*(c[0]-px))*inverse;
@@ -63,15 +64,21 @@ export function rasterTriangle(vertices,width,height,pixels,depth,color,opacity=
             const z=wa*a[2]+wb*b[2]+wc*c[2],index=y*width+x;
             if(z< -1||z>1||z>=depth[index])continue;
             let shade=color,alpha=opacity,output=packed;
-            if(texture?.image?.data&&a.length>=6){
+            if(textured||colored){
                 const reciprocal=wa*a[3]+wb*b[3]+wc*c[3];if(Math.abs(reciprocal)<1e-12)continue;
-                let u=(wa*a[4]+wb*b[4]+wc*c[4])/reciprocal,v=(wa*a[5]+wb*b[5]+wc*c[5])/reciprocal;
-                sampleTexture(texture,u,v,texel);
-                if(!surface?.overlay)alpha*=texel[3];if(alpha<.02)continue;
-                shade=base.map((value,c)=>{
-                    if(!surface)return channel(value*texel[c]);
-                    const mapped=texel[c]*surface.tint[c]*surface.light[c];
-                    return channel(surface.overlay?value*(1-texel[3])+mapped*texel[3]:mapped);
+                if(colored)alpha*=(wa*a[9]+wb*b[9]+wc*c[9])/reciprocal;
+                if(textured){
+                    const u=(wa*a[4]+wb*b[4]+wc*c[4])/reciprocal,v=(wa*a[5]+wb*b[5]+wc*c[5])/reciprocal;
+                    sampleTexture(texture,u,v,texel);
+                    if(!surface?.overlay)alpha*=texel[3];
+                }
+                if(alpha<.02)continue;
+                shade=base.map((value,i)=>{
+                    const factor=colored?(wa*a[i+6]+wb*b[i+6]+wc*c[i+6])/reciprocal:1;
+                    if(!textured)return channel(value*factor);
+                    if(!surface)return channel(value*texel[i]*factor);
+                    const mapped=texel[i]*surface.tint[i]*surface.light[i];
+                    return channel((surface.overlay?value*(1-texel[3])+mapped*texel[3]:mapped)*factor);
                 });output=packedColor(...shade);
             }
             if(alpha>=.999){pixels[index]=output;depth[index]=z;}
@@ -127,6 +134,7 @@ export class SoftwareWorldRenderer {
         let triangles=0;this.truncated=false;
         objects:for(const object of [...opaque,...transparent]) {
             const geometry=object.geometry,positions=geometry.getAttribute('position'),normals=geometry.getAttribute('normal'),uv=geometry.getAttribute('uv'),indices=geometry.index;
+            const colors=object.material?.vertexColors&&geometry.getAttribute('color');
             if(!positions)continue;
             const material=Array.isArray(object.material)?object.material[0]:object.material;
             let samplingMap=material.map;
@@ -143,6 +151,7 @@ export class SoftwareWorldRenderer {
                 for(let i=0;i<positions.count;i++) {
                     const x=positions.getX(i),y=positions.getY(i),z=positions.getZ(i);
                     vertices[i]=[m[0]*x+m[4]*y+m[8]*z+m[12],m[1]*x+m[5]*y+m[9]*z+m[13],m[2]*x+m[6]*y+m[10]*z+m[14],m[3]*x+m[7]*y+m[11]*z+m[15],uv?.getX(i)||0,uv?.getY(i)||0];
+                    if(colors)vertices[i].push(colors.getX(i),colors.getY(i),colors.getZ(i),colors.itemSize===4?colors.getW(i):1);
                     if(tile&&normals){const nx=Math.abs(normals.getX(i)),ny=Math.abs(normals.getY(i)),nz=Math.abs(normals.getZ(i));vertices[i][4]=(ny>=nx&&ny>=nz?x*sx:nx>=nz?z*sz:x*sx)/tile;vertices[i][5]=(ny>=nx&&ny>=nz?z*sz:y*sy)/tile;}
                 }
                 for(let i=0,length=indices?indices.count:positions.count;i+2<length;i+=3) {
@@ -157,6 +166,7 @@ export class SoftwareWorldRenderer {
                     const color=[channel(this.color.r*light[0]),channel(this.color.g*light[1]),channel(this.color.b*light[2])];
                     const appearance=material.userData?.surfaceAppearance,surface=appearance?{tint:appearance.tint.toArray(),overlay:appearance.overlay,light}:null;
                     const projected=clipped.map(v=>[(v[0]/v[3]*.5+.5)*this.width,(-v[1]/v[3]*.5+.5)*this.height,v[2]/v[3],1/v[3],v[4]/v[3],v[5]/v[3]]);
+                    if(colors)clipped.forEach((v,j)=>projected[j].push(v[6]/v[3],v[7]/v[3],v[8]/v[3],v[9]/v[3]));
                     for(let triangle=1;triangle+1<projected.length;triangle++)rasterTriangle([projected[0],projected[triangle],projected[triangle+1]],this.width,this.height,this.pixels,this.depth,color,material?.opacity??1,samplingMap,surface);
                 }
             }

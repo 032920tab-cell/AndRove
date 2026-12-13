@@ -131,3 +131,53 @@ test('alternate image loads and replacement leave the base image and receipt int
     assert.deepEqual(layers(),['gui-image-layer gui-image-pressed','gui-image-layer gui-image-base']);
     assert.deepEqual(receipts,['base']);
 });
+
+for(const platform of ['browser','desktop'])test(platform+' displays current local image pixels without fetching or reporting an asset load',()=>{
+    const loaders=[],entry={element:new Element('owner')};
+    const document={
+        createElementNS:(_,tag)=>new Element(tag),
+        createElement:tag=>{
+            const element=new Element(tag);
+            if(tag==='img')loaders.push(element);
+            return element;
+        },
+    };
+    const scope=vm.createContext({window:{},document,module:{exports:{}}});
+    const unexpected=()=>assert.fail('unexpected image request or receipt');
+    let apply;
+    if(platform==='desktop'){
+        const result=require('../../ui/node_modules/esbuild').buildSync({
+            entryPoints:[path.join(__dirname,'../../desktop/src/lib/uipreview/image.ts')],
+            bundle:true,format:'cjs',write:false,
+        });
+        vm.runInContext(result.outputFiles[0].text,scope);
+        apply=(g,images)=>scope.module.exports.applyImage(entry,g,null,unexpected,unexpected,images);
+    }else{
+        vm.runInContext(fs.readFileSync(path.join(__dirname,'../../ui/gui-image.js'),'utf8'),scope);
+        apply=(g,images)=>scope.window.RoveImage.apply(entry,g,null,unexpected,images);
+    }
+    const id='local:editable:42',png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+x5ZkAAAAASUVORK5CYII=';
+    const frame={...atlas,id:'local',localImage:id,imageLoadToken:'unused'};
+    const load=loader=>{Object.assign(loader,{naturalWidth:1,naturalHeight:1});loader.events.load();};
+    apply(frame,{[id]:png});
+    assert.equal(loaders[0].src,'data:image/png;base64,'+png);
+    load(loaders[0]);
+    assert.equal(entry.element.children.length,1);
+    apply(frame,{[id]:png});
+    assert.equal(loaders.length,1);
+    const next=png.replace('8/x8','8zw8');
+    apply({...frame,localHover:id,localPressed:id},{[id]:next});
+    assert.equal(loaders.length,4);
+    assert.equal(entry.element.children.length,0);
+    for(const loader of loaders.slice(1)){
+        assert.equal(loader.src,'data:image/png;base64,'+next);
+        load(loader);
+    }
+    assert.equal(entry.element.children.length,3);
+    apply(frame,{});
+    assert.equal(entry.element.children.length,0);
+    apply({...frame,image:'data:image/png;base64,'+png},{[id]:'https://example.org/test.png'});
+    apply({...frame,localImage:'wrong'},{wrong:png});
+    apply(frame,{[id]:png+'x'.repeat(327680)});
+    assert.equal(loaders.length,4);
+});

@@ -2,6 +2,7 @@ import * as T from 'three';
 import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
 import {createWorldRenderer} from './world-renderer-factory.js';
 import {WorldAssets} from './world-assets.js';
+import {EditableAssets} from './world-editable.js';
 import {clothingFaces} from './world-clothing.js';
 import {finite,clamp,vector,enumValue,materialName,partOpacity,partShape,primitiveGeometries,materialTexture,makeMaterial,decalMaterial,transformOf,PoseTrack} from './world-appearance.js';
 
@@ -21,6 +22,7 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},load
     let destroyed=false,mode='follow',lastFocus=null,focusTrack=null,ready=false,lastFrame=null,dirty=false,lightingKey='',sky=null,pmrem=null,environment=null;
     let last=performance.now(),frames=0,fps=0,clock=14,shadowEnabled=true,meshBounds=0,skinnedMeshes=0;
     const assets=new WorldAssets(loadAsset,()=>{dirty=true;},{anisotropy:renderer.capabilities?.getMaxAnisotropy?.()||1});
+    const editable=new EditableAssets(()=>{dirty=true;});
     const stats=()=>({...assets.stats,meshBounds,skinnedMeshes});
     function setupRenderer(){
         renderer.setPixelRatio(Math.min(devicePixelRatio,2));renderer.outputColorSpace=T.SRGBColorSpace;
@@ -59,6 +61,7 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},load
     lighting();
     function frame(data){
         if(destroyed)return;lastFrame=data;dirty=false;lighting(data.lighting);
+        editable.begin();
         const now=performance.now(),seen=new Set(),next=new Map();meshBounds=0;skinnedMeshes=0;
         const add=(key,g,p,material,extra={})=>{if(!next.has(key))next.set(key,{geometry:g,part:p,material,entries:[]});next.get(key).entries.push({part:p,...extra});};
         for(const part of (data.parts||[]).slice(0,1800)){
@@ -66,30 +69,40 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},load
             seen.add(part.id);const pose=transformOf(part);
             if(tracks.has(part.id))tracks.get(part.id).update(pose,now,part.own?OWN_POSE_BLEND_MS:undefined);else tracks.set(part.id,new PoseTrack(pose,now));
             if(partOpacity(part)<.001)continue;
-            const shape=partShape(part),file=part.mesh?.id?assets.get('mesh',part.mesh.id):null;
-            const map=part.mesh?.texture?assets.get('texture',part.mesh.texture):null;
-            const maps={};for(const channel of ['color','normal','roughness','metalness']){
-                const reference=part.appearance?.[channel+'Map'];if(reference)maps[channel]=assets.get('texture',reference,channel!=='color');
+            const shape=partShape(part),file=part.mesh?.localMesh?editable.get('mesh',data.localMeshes,part.mesh.localMesh):part.mesh?.id?assets.get('mesh',part.mesh.id):null;
+            const map=part.mesh?.localTexture?editable.texture(data.localImages,part.mesh.localTexture,'color',!part.mesh.localMesh):part.mesh?.texture?assets.get('texture',part.mesh.texture):null;
+            const maps={};if(part.appearance)for(const channel of ['color','normal','roughness','metalness','emissive']){
+                const local=part.appearance.localMaps?.[channel],reference=part.appearance[channel+'Map'];
+                if(local)maps[channel]=editable.texture(data.localImages,local,channel,!part.mesh?.localMesh);
+                else if(reference)maps[channel]=assets.get('texture',reference,channel!=='color');
             }
             let g=file||geometry[shape]||geometry.box;
             if((part.class==='MeshPart'||part.class==='UnionOperation'||shape==='file')&&!file)meshBounds++;
             if(file?.userData.skinned)skinnedMeshes++;
             const name=materialName(part.material);
             if(!textures.has(name))textures.set(name,materialTexture(name));
-            const key=[file?'mesh:'+part.mesh.id:shape,name,partOpacity(part).toFixed(3),finite(part.reflectance).toFixed(2),part.castShadow!==false,map?part.mesh.texture:'',JSON.stringify(part.appearance||null),...Object.values(maps).map(map=>map?.uuid||'')].join('|');
-            add(key,g,part,()=>makeMaterial(part,map,textures.get(name),maps),{file:!!file});
+            const key=[file?'mesh:'+file.uuid:shape,name,partOpacity(part).toFixed(3),finite(part.reflectance).toFixed(2),part.castShadow!==false,map?.uuid||'',JSON.stringify(part.appearance||null),...Object.values(maps).map(map=>map?.uuid||'')].join('|');
+            add(key,g,part,()=>{
+                const material=makeMaterial(part,map,textures.get(name),maps);
+                if(file?.userData.editable)material.vertexColors=true;
+                if(file?.userData.translucent||map?.userData.translucent&&!maps.color){
+                    material.transparent=true;material.depthWrite=false;
+                }
+                return material;
+            },{file:!!file});
             let layer=0;
             for(const decal of [...(part.decals||[]),...clothingFaces(part)]){
-                const texture=assets.get('texture',decal.texture);if(!texture)continue;
+                const texture=decal.localTexture?editable.texture(data.localImages,decal.localTexture,'color',true):assets.get('texture',decal.texture);if(!texture)continue;
                 let uvRect=[1,1,0,0];const repeat=decal.class==='Texture';
                 if(decal.crop){const [x,y,w,h]=decal.crop;uvRect=[w/585,h/559,x/585,1-(y+h)/559];}
                 else if(repeat){const s=vector(part.size,[1,1,1]),axis=(enumValue(decal.face)??5)%3,u=axis===0?s[2]:s[0],v=axis===1?s[2]:s[1];uvRect=[u/Math.max(.01,finite(decal.tileU,2)),v/Math.max(.01,finite(decal.tileV,2)),0,0];}
-                const mapKey=decal.texture+'|'+JSON.stringify(uvRect)+'|'+repeat;
+                const mapKey=texture.uuid+'|'+JSON.stringify(uvRect)+'|'+repeat;
                 const opacity=partOpacity(part)*(1-clamp(finite(decal.transparency),0,1));if(opacity<.001)continue;
                 const key='decal|'+mapKey+'|'+opacity.toFixed(3);
                 add(key,geometry.decal,part,()=>decalMaterial(texture,opacity,uvRect,repeat),{decal:{...decal,layer:layer++}});
             }
         }
+        editable.end();
         for(const id of tracks.keys())if(!seen.has(id))tracks.delete(id);
         for(const [key,batch] of batches)if(!next.has(key)){scene.remove(batch.mesh);batch.mesh.dispose();batch.mesh.material.dispose();batches.delete(key);}
         for(const [key,nextBatch] of next){
@@ -124,7 +137,11 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},load
                     if(decal.graphic)size.multiplyScalar(.8);
                 }else if(part.mesh){
                     offset.fromArray(vector(part.mesh.offset));
-                    if(file&&part.mesh.class==='MeshPart'){
+                    if(file&&part.mesh.localMesh&&part.mesh.localCenter){
+                        const extent=vector(part.mesh.size,[1,1,1]),center=vector(part.mesh.localCenter);
+                        size.set(pose.scale.x/Math.max(.001,extent[0]),pose.scale.y/Math.max(.001,extent[1]),pose.scale.z/Math.max(.001,extent[2]));
+                        offset.set(-center[0]*size.x,-center[1]*size.y,-center[2]*size.z);
+                    }else if(file&&part.mesh.class==='MeshPart'){
                         const box=batch.mesh.geometry.boundingBox,extent=box.getSize(new T.Vector3()),center=box.getCenter(new T.Vector3());
                         size.set(pose.scale.x/Math.max(.00001,extent.x),pose.scale.y/Math.max(.00001,extent.y),pose.scale.z/Math.max(.00001,extent.z));offset.sub(center.multiply(size));
                     }else if(file){size.fromArray(vector(part.mesh.scale,[1,1,1]));}
@@ -154,5 +171,5 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},load
     const gpuCanvas=renderer.roveBackend==='webgl'?renderer.domElement:null,lost=event=>{event.preventDefault();useSoftware();};gpuCanvas?.addEventListener('webglcontextlost',lost);renderer.setAnimationLoop(draw);
     return {frame,setMode(value){mode=value;controls.enabled=mode!=='script';lastFocus=null;ready=false;},direction(x,z){const forward=new T.Vector3();camera.getWorldDirection(forward);forward.y=0;forward.normalize();const right=new T.Vector3().crossVectors(forward,camera.up).normalize(),v=right.multiplyScalar(x).addScaledVector(forward,-z);if(v.length()>1)v.normalize();return [v.x,0,v.z];},
         get fps(){return fps;},get backend(){return renderer.roveBackend;},get reducedDetail(){return renderer.truncated===true;},get stats(){return stats();},
-        dispose(){destroyed=true;gpuCanvas?.removeEventListener('webglcontextlost',lost);observer.disconnect();controls.dispose();assets.dispose();for(const batch of batches.values()){batch.mesh.dispose();batch.mesh.material.dispose();}Object.values(geometry).forEach(g=>g.dispose());for(const texture of textures.values())texture?.dispose();environment?.dispose();pmrem?.dispose();sky?.dispose();sun.shadow.dispose();release(renderer);stage.remove();}};
+        dispose(){destroyed=true;gpuCanvas?.removeEventListener('webglcontextlost',lost);observer.disconnect();controls.dispose();assets.dispose();editable.dispose();for(const batch of batches.values()){batch.mesh.dispose();batch.mesh.material.dispose();}Object.values(geometry).forEach(g=>g.dispose());for(const texture of textures.values())texture?.dispose();environment?.dispose();pmrem?.dispose();sky?.dispose();sun.shadow.dispose();release(renderer);stage.remove();}};
 }

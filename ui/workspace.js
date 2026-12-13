@@ -489,7 +489,7 @@ window.addEventListener("rove:workspace", () => {
                 updateTextGradient(entry,g);
             }
             else if(e.tagName==='INPUT'){e.readOnly=g.textEditable===false;if(document.activeElement!==e)e.value=String(g.text||'');}
-            else if(g.image||g.imageHover||g.imagePressed||entry.image)RoveImage.apply(entry,g,gradientFilter,reportImageLoaded);
+            else if(g.image||g.imageHover||g.imagePressed||g.localImage||g.localHover||g.localPressed||entry.image)RoveImage.apply(entry,g,gradientFilter,reportImageLoaded,frame.localImages);
             else if(e.textContent!==String(g.text||''))e.textContent=String(g.text||'');
         }
         for(const [id,entry] of nodes)if(!seen.has(id)){

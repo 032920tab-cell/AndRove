@@ -173,3 +173,102 @@ test('clothing faces share image memory while retaining independent UV rectangle
     assert.match(shader.fragmentShader,/fract\(vMapUv\)/);
     front.dispose();back.dispose();tiled.dispose();texture.dispose();
 });
+
+const {EditableAssets}=load('world-editable.js');
+function editableTriangle(offset=0){
+    const block=Buffer.alloc(108);
+    [[-1,-1],[1,-1],[0,1]].forEach(([x,y],i)=>{
+        [x+offset,y,0, 0,0,1, (x+1)/2,(1-y)/2].forEach((n,j)=>block.writeFloatLE(n,36*i+j*4));
+        block.set([0,255,0,255],36*i+32);
+    });
+    return block.toString('base64');
+}
+test('editable packet renders green pixels, reuses a shared geometry, and disposes edits and removals',()=>{
+    const assets=new EditableAssets(),id='local:editable:9',data={[id]:editableTriangle()};
+    assets.begin();
+    const g=assets.get('mesh',data,id);
+    assert.equal(g,assets.get('mesh',{...data},id));
+    assert.deepEqual(g.boundingBox.min.toArray(),[-1,-1,0]);
+    assert.equal(g.attributes.uv.getY(2),0);
+    assert.equal(g.attributes.normal.getZ(2),1);
+    assert.equal(g.attributes.color.getY(0),1);
+    assets.end();
+    const canvas=new Canvas(),renderer=new SoftwareWorldRenderer({canvas});
+    renderer.setSize(64,64);
+    const scene=new THREE.Scene(),camera=new THREE.PerspectiveCamera(60,1,.1,100);
+    camera.position.set(0,0,4);camera.lookAt(0,0,0);
+    const mat=makeMaterial({});mat.vertexColors=true;
+    const mesh=new THREE.InstancedMesh(g,mat,1);
+    mesh.setMatrixAt(0,new THREE.Matrix4());mesh.setColorAt(0,new THREE.Color(1,1,1));scene.add(mesh);
+    renderer.render(scene,camera);
+    const pixel=(32*64+32)*4;
+    assert.equal(canvas.image.data[pixel],0);assert.ok(canvas.image.data[pixel+1]>130);assert.equal(canvas.image.data[pixel+2],0);
+    renderer.dispose();mesh.dispose();mat.dispose();
+    let disposed=0;
+    g.addEventListener('dispose',()=>disposed++);
+    assets.begin();assert.equal(assets.get('mesh',data,id),g);assets.end();
+    assert.equal(disposed,0);
+    assets.begin();
+    const replacement=assets.get('mesh',{[id]:editableTriangle(2)},id);
+    assets.end();
+    assert.equal(disposed,1);assert.notEqual(g,replacement);assert.equal(replacement.boundingBox.min.x,1);
+    replacement.addEventListener('dispose',()=>disposed++);
+    assets.begin();assets.end();
+    assert.equal(disposed,2);assert.equal(assets.entries.size,0);
+    for(const packet of ['AAAA','?'.repeat(144),'x'.repeat(448*1024+1),editableTriangle(NaN),editableTriangle(Infinity)]){
+        assert.equal(assets.get('mesh',{[id]:packet},id),null);
+    }
+    assert.equal(assets.get('mesh',{'rbxassetid://9':data[id]},'rbxassetid://9'),null);
+    assets.dispose();
+});
+
+test('local texture replacements close stale decodes and never revive retired entries',async t=>{
+    const waiting=[],closed=[];
+    let changes=0;
+    const assets=new EditableAssets(()=>changes++),id='local:editable:3';
+    const packet='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+x5ZkAAAAASUVORK5CYII=';
+    const first={[id]:packet},second={[id]:packet.replace('8/x8','8zw8')};
+    const origDocument=global.document,origBitmap=global.createImageBitmap;
+    t.after(()=>{global.document=origDocument;global.createImageBitmap=origBitmap;});
+    global.createImageBitmap=async blob=>new Promise(resolve=>{
+        assert.equal(blob.type,'image/png');
+        waiting.push(i=>resolve({width:1,height:1,close:()=>closed.push(i)}));
+    });
+    global.document={createElement:()=>({getContext:()=>({drawImage(){},getImageData:()=>({data:new Uint8ClampedArray([20,30,40,255])})})})};
+    const tick=()=>new Promise(resolve=>setImmediate(resolve));
+    assets.begin();
+    assert.equal(assets.get('image',first,id),null);
+    assert.equal(assets.get('image',second,id),null);
+    assert.equal(waiting.length,1);
+    assets.end();
+    waiting.shift()(1);await tick();
+    assert.deepEqual(closed,[1]);assert.equal(changes,0);
+    waiting.shift()(2);await tick();
+    assert.deepEqual(closed,[1,2]);assert.equal(changes,1);
+    const map=assets.get('image',second,id);
+    assert.deepEqual([...map.image.data],[20,30,40,255]);
+    assert.equal(map.flipY,false);assert.equal(assets.bytes,4);
+    const mask=assets.texture(second,id,'roughness');
+    assert.equal(mask,assets.texture(second,id,'metalness'));
+    assert.equal(mask,assets.texture(second,id,'emissive'));
+    assert.deepEqual([...mask.image.data],[20,20,20,255]);
+    const normal=assets.texture(second,id,'normal');
+    assert.equal(normal.colorSpace,THREE.NoColorSpace);
+    assert.equal(normal.image.data,map.image.data);
+    const decal=assets.texture(second,id,'color',true);
+    assert.equal(decal.flipY,true);assert.equal(map.flipY,false);
+    assert.equal(decal.image.data,map.image.data);
+    assert.equal(assets.bytes,8);
+    const mat=makeMaterial({appearance:{emissiveStrength:2,emissiveTint:{$color3:[0,1,0]}}},null,null,{emissive:mask,roughness:mask,normal});
+    assert.equal(mat.emissiveMap,mask);assert.equal(mat.emissiveIntensity,2);
+    assert.deepEqual(mat.emissive.toArray(),[0,1,0]);
+    mat.dispose();
+    let variants=0;
+    for(const v of [decal,mask,normal])v.addEventListener('dispose',()=>variants++);
+    let released=false;map.addEventListener('dispose',()=>released=true);
+    assets.get('image',first,id);
+    assets.dispose();assert.equal(released,true);
+    assert.equal(variants,3);
+    waiting.shift()(3);await tick();
+    assert.equal(changes,1);assert.equal(assets.bytes,0);assert.deepEqual(closed,[1,2,3]);
+});
