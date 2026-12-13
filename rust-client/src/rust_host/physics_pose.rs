@@ -1,8 +1,7 @@
 //! Publish one canonical transform and two velocities. Derived values
 //! come from CFrame unless an independent received value would win.
-use super::{json, world, Json};
+use super::world;
 use crate::rust_host::movement::{independent_part_alias, part_euler_angles};
-use crate::rust_host::small_map::SmallMap;
 
 #[derive(Clone, Copy)]
 pub(super) struct Motion {
@@ -31,30 +30,13 @@ impl Motion {
             mlua::Error::RuntimeError("engine update references an unknown instance".into())
         })?;
         let fields = &mut data.local_overrides;
-        let reused = fields
-            .get_mut("CFrame")
-            .and_then(|v| single_tag(v, "$cframe"))
-            .and_then(Json::as_object_mut)
-            .is_some_and(|cf| {
-                cf.len() == 2
-                    && fill(cf.get_mut("position"), self.position)
-                    && fill(cf.get_mut("rotation"), self.rotation)
-            });
-        if !reused {
-            fields.insert(
-                "CFrame".into(),
-                json!({"$cframe": {
-                    "position": self.position, "rotation": self.rotation
-                }}),
-            );
-        }
+        fields.write_frame(self.position, self.rotation);
         // A preceding script move may have left explicit, now stale aliases.
         for (i, key) in ALIASES.into_iter().enumerate() {
             if mask & (1 << i) == 0 {
                 fields.remove(key);
             } else {
-                vector(
-                    fields,
+                fields.write_vector(
                     key,
                     if i == 0 {
                         self.position
@@ -64,8 +46,8 @@ impl Motion {
                 );
             }
         }
-        vector(fields, "AssemblyLinearVelocity", self.linear);
-        vector(fields, "AssemblyAngularVelocity", self.angular);
+        fields.write_vector("AssemblyLinearVelocity", self.linear);
+        fields.write_vector("AssemblyAngularVelocity", self.angular);
         Ok(())
     }
 }
@@ -82,32 +64,4 @@ fn explicit_aliases(w: &world::World, id: &str) -> u8 {
         }
     }
     mask
-}
-
-// Only reuse the exact shape we would have emitted. Received and script
-// values can carry compressed rotations, metadata, or other encodings.
-fn single_tag<'a>(value: &'a mut Json, tag: &str) -> Option<&'a mut Json> {
-    let map = value.as_object_mut()?;
-    if map.len() == 1 {
-        map.get_mut(tag)
-    } else {
-        None
-    }
-}
-
-fn fill<const N: usize>(value: Option<&mut Json>, xyz: [f64; N]) -> bool {
-    let Some(items) = value.and_then(Json::as_array_mut).filter(|a| a.len() == N) else {
-        return false;
-    };
-    for (item, n) in items.iter_mut().zip(xyz) {
-        *item = Json::from(n);
-    }
-    true
-}
-
-fn vector(fields: &mut SmallMap, key: &'static str, values: [f64; 3]) {
-    let item = fields.get_mut(key).and_then(|v| single_tag(v, "$vector3"));
-    if !fill(item, values) {
-        fields.insert(key.into(), json!({"$vector3": values}));
-    }
 }

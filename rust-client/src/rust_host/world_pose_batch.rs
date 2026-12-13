@@ -327,7 +327,7 @@ pub(crate) fn apply_pose_command(
             // Pose fields never change a header field, so an untouched
             // received part keeps its shared record plus this data.
             let data = world.nodes.pose_data_mut(&write.id).unwrap();
-            data.local_overrides.insert(key.clone(), value.clone());
+            data.local_overrides.insert_ref(key, value);
             data.local_revision = revision;
         }
     }

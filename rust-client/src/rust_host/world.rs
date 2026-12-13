@@ -2777,7 +2777,7 @@ fn actor_overlay_is_noop(root_node: &Node, actor_node: &Node) -> bool {
 
 /// Lay an Actor's overlay onto root's copy of the instance.
 fn apply_actor_overlay(node: &mut Node, actor_node: &Node) {
-    for (key, value) in &actor_node.local_overrides {
+    for (key, value) in actor_node.local_overrides.iter() {
         if root_owned_overlay_key(node, key) {
             continue;
         }
@@ -4181,7 +4181,7 @@ pub(crate) fn stored_parts(world: &World, id: &str, key: &str) -> (Option<Json>,
 pub(crate) fn local_fields<'a>(
     world: &'a World,
     id: &str,
-) -> Option<&'a super::small_map::SmallMap> {
+) -> Option<&'a super::override_map::Overrides> {
     Some(&local_data(world, id)?.local_overrides)
 }
 
@@ -5844,7 +5844,7 @@ fn set_property_value_watched(
     } else {
         // Header fields are unchanged: an untouched received record keeps its
         // shared form and gains only this data.
-        world.nodes.data_mut(id).unwrap().local_overrides.insert(key.into(), value.clone());
+        world.nodes.data_mut(id).unwrap().local_overrides.insert_ref(key, &value);
     }
     if key.ends_with("Content") {
         world.assets.bind(id, key, &value);
@@ -10528,6 +10528,33 @@ fn fast_member(lua: &Lua, this: &InstanceHandle, raw_key: &mlua::LuaString) -> O
         }
         if let Some(direct) = try_luau_property_from_stub(lua, &world, entry, key) {
             return Some(direct);
+        }
+        // A canonical local pose is already decoded. Keep the same alias
+        // precedence, userdata constructor and f32 rounding as the JSON path.
+        if matches!(key, "CFrame" | "Position" | "Orientation" | "Rotation" | "Size"
+            | "AssemblyLinearVelocity" | "AssemblyAngularVelocity") && class_is_a(class, "BasePart")
+        {
+            if let Some(data) = entry.overlay_data().or_else(|| entry.full_node()?.data.as_deref()) {
+                let fields = &data.local_overrides;
+                if key == "CFrame" {
+                    if let Some((pos, rot)) = fields.packed_frame() {
+                        let cf = super::cframe::CFrameValue::new(pos, rot).to_f32();
+                        return Some(super::cframe::new_userdata(lua, cf).map(Value::UserData));
+                    }
+                } else {
+                    let packed = fields.packed_vector(key).or_else(|| {
+                        if key != "Position" || fields.contains_key(key) {
+                            return None;
+                        }
+                        let (pos, _) = fields.packed_frame()?;
+                        (!super::movement::independent_part_alias(Some(data), entry.projected(), key))
+                            .then_some(pos)
+                    });
+                    if let Some([x, y, z]) = packed {
+                        return Some(Ok(Value::Vector(mlua::Vector::new(x as f32, y as f32, z as f32))));
+                    }
+                }
+            }
         }
         // A part's Position from its CFrame, as get_property_from_node's
         // alias step gives it when no Position value of its own comes first,

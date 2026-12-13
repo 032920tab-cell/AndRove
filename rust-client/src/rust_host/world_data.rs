@@ -8,8 +8,8 @@ use std::ops::{Deref, DerefMut};
 pub struct NodeData {
     /// Own values plus shared constructor defaults; see `property_map`.
     pub properties: super::super::property_map::PropertyMap,
-    /// Usually one to a few entries; see `small_map`.
-    pub local_overrides: super::super::small_map::SmallMap,
+    /// Per-instance changes, with compact local transforms.
+    pub local_overrides: super::super::override_map::Overrides,
     /// Usually empty or a few entries; see `small_map`.
     pub attributes: super::super::small_map::SmallMap,
     /// Monotonic per-property wire revisions. Stored as integers, not JSON,

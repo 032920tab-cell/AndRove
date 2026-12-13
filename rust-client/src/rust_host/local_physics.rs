@@ -5766,7 +5766,7 @@ fn read_enum_val(ctx: &world::WorldRef, id: &str, key: &str) -> Option<i64> {
 fn read_vec3_prop(ctx: &world::WorldRef, id: &str, key: &str) -> Option<[f64; 3]> {
     if matches!(key, "AssemblyLinearVelocity" | "AssemblyAngularVelocity" | "Size") {
         if let Some(v) = world::local_fields(&ctx.borrow(), id)
-            .and_then(|f| parse_vec3_any(f.get(key)))
+            .and_then(|f| f.packed_vector(key).or_else(|| parse_vec3_any(f.get(key))))
         {
             return Some(v);
         }
@@ -5812,8 +5812,7 @@ pub(super) fn read_part_size(ctx: &world::WorldRef, id: &str) -> Option<[f64; 3]
 
 pub(super) fn read_part_frame(ctx: &world::WorldRef, id: &str) -> Option<([f64; 3], [f64; 9])> {
     if let Some(cf) = world::local_fields(&ctx.borrow(), id)
-        .and_then(|f| f.get("CFrame"))
-        .and_then(parse_cframe_json)
+        .and_then(|f| f.packed_frame().or_else(|| f.get("CFrame").and_then(parse_cframe_json)))
     {
         return Some(cf);
     }

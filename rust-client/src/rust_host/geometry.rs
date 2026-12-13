@@ -1908,56 +1908,55 @@ fn read_node_size_and_frame(
     node: &world::Node,
     class_name: &str,
 ) -> Option<([f64; 3], [f64; 3], [f64; 9], bool)> {
-    let local_size = node
-        .local_overrides
-        .get("Size")
-        .or_else(|| received_joint_field(node, "Size"));
-    let local_cf = node
-        .local_overrides
-        .get("CFrame")
-        .or_else(|| received_joint_field(node, "CFrame"));
-
+    // The source order is identical for both encodings. Avoid expanding
+    // local transforms just because a ray query visits a large map.
+    let fields = &node.local_overrides;
+    let local_size = fields.packed_vector("Size").map(|size| {
+        size.iter().all(|v| *v > 0. && *v <= f32::MAX as f64).then_some(size)
+    }).or_else(|| {
+        fields.get("Size").or_else(|| received_joint_field(node, "Size")).map(parse_size_ref)
+    });
+    let local_cf = fields.packed_frame().map(|(pos, rot)| {
+        validate_rotation(&rot).ok().map(|identity| (pos, rot, identity))
+    }).or_else(|| {
+        fields.get("CFrame").or_else(|| received_joint_field(node, "CFrame"))
+            .map(|v| parse_frame_ref(v, false))
+    });
     if let Some(proj) = &node.projected {
-        if local_size.is_none() && local_cf.is_none() {
-            return read_projected_size_and_frame(world, proj, class_name, node.server_owned);
-        }
-        let size = if let Some(v) = local_size {
-            parse_size_ref(v)?
-        } else {
-            read_projected_size_and_frame(world, proj, class_name, node.server_owned)?.0
+        let read = || read_projected_size_and_frame(world, proj, class_name, node.server_owned);
+        let (size, transform) = match (local_size, local_cf) {
+            (None, None) => return read(),
+            (Some(size), Some(frame)) => (size?, frame?),
+            (None, Some(frame)) => (read()?.0, frame?),
+            (Some(size), None) => {
+                let (_, p, r, id) = read()?;
+                (size?, (p, r, id))
+            }
         };
-        let (pos, rot, is_identity) = if let Some(v) = local_cf {
-            parse_frame_ref(v, false)?
-        } else {
-            let (_, p, r, id) =
-                read_projected_size_and_frame(world, proj, class_name, node.server_owned)?;
-            (p, r, id)
-        };
-        return Some((size, pos, rot, is_identity));
+        return Some((size, transform.0, transform.1, transform.2));
     }
 
-    let size = if let Some(v) = local_size.or_else(|| node.properties.get("Size")) {
+    let defaults = !node.server_owned || node.received_creation_complete || world.tolerate_unknown_sets;
+    let size = if let Some(size) = local_size {
+        size?
+    } else if let Some(v) = node.properties.get("Size") {
         parse_size_ref(v)?
     } else if class_name == "Terrain" {
         [2048., 512., 2048.]
-    } else if !node.server_owned || node.received_creation_complete || world.tolerate_unknown_sets {
+    } else if defaults {
         [4., 1., 2.]
     } else {
         return None;
     };
-
-    let (pos, rot, is_identity) =
-        if let Some(v) = local_cf.or_else(|| node.properties.get("CFrame")) {
-            parse_frame_ref(v, false)?
-        } else if class_name == "Terrain"
-            || !node.server_owned
-            || node.received_creation_complete
-            || world.tolerate_unknown_sets
-        {
-            ([0.; 3], IDENTITY_ROT, true)
-        } else {
-            return None;
-        };
+    let (pos, rot, is_identity) = if let Some(frame) = local_cf {
+        frame?
+    } else if let Some(v) = node.properties.get("CFrame") {
+        parse_frame_ref(v, false)?
+    } else if class_name == "Terrain" || defaults {
+        ([0.; 3], IDENTITY_ROT, true)
+    } else {
+        return None;
+    };
 
     Some((size, pos, rot, is_identity))
 }
