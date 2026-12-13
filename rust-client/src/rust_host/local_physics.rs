@@ -2306,10 +2306,17 @@ fn run_simulation(
             .filter_map(|id| {
                 // A non-blocking trigger can report overlap without
                 // turning a sleeping stack back into a dynamic load.
-                if read_bool(ctx, id, "CanCollide") == Some(false) {
+                let rider = humanoid_by_root.get(*id);
+                if rider.is_none() && read_bool(ctx, id, "CanCollide") == Some(false) {
                     return None;
                 }
                 let mut bounds = part_world_aabb(ctx, id)?;
+                // A Humanoid collides through the controller, even when
+                // its root itself is non-collidable. Sweeping only the root
+                // misses a sleeping support until the feet are below it.
+                if let Some((hid, character)) = rider {
+                    bounds.min[1] -= compute_humanoid_foot_clearance(ctx, hid, character);
+                }
                 let mut velocity = read_vec3_prop(ctx, id, "AssemblyLinearVelocity").unwrap_or_default();
                 velocity[1] -= gravity * dt;
                 for (i, v) in velocity.iter().enumerate() {

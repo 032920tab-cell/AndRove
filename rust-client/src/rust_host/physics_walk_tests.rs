@@ -332,6 +332,61 @@ fn climbing_signal_tracks_hanging_and_reversing() {
 }
 
 #[test]
+fn sleeping_loose_support_wakes_for_a_jump_and_catches_the_same_rider() {
+    let (lua, ctx, sched) = tests::hero_world();
+    let step = |n| tests::pump_frames(&lua, &ctx, &sched, n, 1. / 60.);
+    lua.load(
+        r#"
+        h=workspace.Hero.Humanoid
+        root=workspace.Hero.HumanoidRootPart
+        root.CFrame=CFrame.new(0,5,0)
+        platform=Instance.new("Part",workspace)
+        platform.Size=Vector3.new(18,2,14)
+        platform.CFrame=CFrame.new(0,1,0)
+        platform.Material=Enum.Material.Slate
+        platform.AssemblyLinearVelocity=Vector3.new(0,-1,0)
+        h:Move(Vector3.xAxis,false)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(3);
+    lua.load("h:Move(Vector3.zero,false)").exec().unwrap();
+    step(16);
+    lua.load(
+        r#"
+        assert(math.abs(root.Position.Y-5)<0.05,tostring(root.Position))
+        assert(h.FloorMaterial==Enum.Material.Slate,tostring(h.FloorMaterial))
+    "#,
+    )
+    .exec()
+    .unwrap();
+    let state = ensure_state(&lua);
+    let before = state.borrow().runs;
+    step(10);
+    assert_eq!(before, state.borrow().runs, "resting rider never slept");
+    lua.load("h.Jump=true").exec().unwrap();
+    step(7);
+    lua.load("assert(root.Position.Y>7,tostring(root.Position))")
+        .exec()
+        .unwrap();
+    step(60);
+    lua.load(
+        r#"
+        assert(math.abs(root.Position.Y-5)<0.05,tostring(root.Position))
+        assert(h.FloorMaterial==Enum.Material.Slate,tostring(h.FloorMaterial))
+        platform:Destroy()
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(30);
+    lua.load("assert(math.abs(root.Position.Y-3)<0.05,tostring(root.Position))")
+        .exec()
+        .unwrap();
+}
+
+#[test]
 fn thin_moving_platform_wins_over_floor_below_within_ground_snap() {
     run(r#"
         local slide=block(0,0.25,0,28,0.5,12)
