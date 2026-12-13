@@ -36,6 +36,23 @@ fn transform_inverse_and_native_vector_shape() {
 }
 
 #[test]
+fn translation_slerp_preserves_the_bits_of_the_normalized_mix() {
+    let mut signed = IDENTITY_ROT;
+    signed[7] = -0.;
+    for (a, b) in [(IDENTITY_ROT, IDENTITY_ROT), (signed, signed), (signed, IDENTITY_ROT)] {
+        let qa = matrix_quat(a).unwrap();
+        let qb = matrix_quat(b).unwrap();
+        for t in [f64::EPSILON, 0.25, 0.5, 0.99, 1. - f64::EPSILON] {
+            let q = std::array::from_fn(|i| (1. - t) * qa[i] + t * qb[i]);
+            let reference = quat_matrix(quat_unit(q).unwrap());
+            assert_eq!(slerp(a, b, t).unwrap().map(f64::to_bits), reference.map(f64::to_bits));
+        }
+    }
+    assert_eq!(slerp(signed, IDENTITY_ROT, 0.).unwrap().map(f64::to_bits), signed.map(f64::to_bits));
+    assert!(slerp(IDENTITY_ROT, IDENTITY_ROT, f64::NAN).is_err());
+}
+
+#[test]
 fn euler_quaternion_and_slerp_round_trip() {
     let a = euler(0.4, -0.2, 0.8, false).unwrap();
     let q = matrix_quat(a.rotation).unwrap();

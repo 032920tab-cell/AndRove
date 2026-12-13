@@ -225,12 +225,17 @@ fn grouped_faces_match_ordered_reference_for_overlaps_and_unordered_keys() {
     group.add(&"b".into(), one, &mut count).unwrap();
     group.add(&"b".into(), one, &mut count).unwrap();
     assert!(group.add(&"a".into(), one, &mut count).is_err());
+    assert!(group.add(&"a".into(), one, &mut count).is_err());
     assert_eq!(count, 4096);
 }
 
 #[test]
 fn inline_face_mix_promotes_without_losing_track_order_or_weights() {
     let channel = |priority, value, weight| NumberContribution { priority, value, weight };
+    for value in [-1., -0., 0.2, 1., 2.] {
+        let input = channel(1, value, 1.);
+        assert_eq!(FaceMix::Single(input).value().to_bits(), blend_numbers(&mut [input]).to_bits());
+    }
     let mut tracks = vec![channel(0, 0.2, 0.7)];
     let mut mix = FaceMix::Single(tracks[0]);
     assert_eq!(mix.value(), blend_numbers(&mut tracks.clone()));

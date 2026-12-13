@@ -346,11 +346,19 @@ struct Contribution {
     weight: f64,
 }
 fn identity() -> CFrameValue {
-    CFrameValue::new([0.; 3], [1., 0., 0., 0., 1., 0., 0., 0., 1.])
+    CFrameValue::new([0.; 3], cframe::IDENTITY_ROT)
 }
 fn blend(contributions: &mut [Contribution]) -> mlua::Result<CFrameValue> {
     if let [single] = contributions {
         if single.weight >= 1. && single.weight.is_finite() {
+            // Identity survives quaternion conversion and normalization
+            // exactly. The sum starts at +0, including for signed zeros.
+            if single.frame.rotation == cframe::IDENTITY_ROT {
+                return Ok(CFrameValue::new(
+                    single.frame.position.map(|v| 0. + v),
+                    cframe::IDENTITY_ROT,
+                ));
+            }
             // One fully weighted input is its own sign reference. Preserve
             // quaternion validation and the final normalization of the mix.
             let q = cframe::matrix_quat(single.frame.rotation)?;
@@ -469,6 +477,7 @@ impl FaceMix {
     }
     fn value(&mut self) -> f64 {
         match self {
+            Self::Single(first) if first.weight == 1. => (0. + first.value).clamp(0., 1.),
             Self::Single(first) => blend_numbers(std::slice::from_mut(first)),
             Self::Multiple(items) => blend_numbers(items),
         }
@@ -501,10 +510,12 @@ impl FaceGroup {
                 self.channels[index].1.push(sample);
                 return Ok(());
             }
-            self.indices.insert(key.clone(), self.channels.len());
         }
         if *total >= 4096 {
             return Err(err("animation frame exceeds 4096 targets"));
+        }
+        if !self.indices.is_empty() {
+            self.indices.insert(key.clone(), self.channels.len());
         }
         *total += 1;
         self.channels.push((key.clone(), FaceMix::Single(sample)));
@@ -627,7 +638,8 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
         }
         _ => FrameMap::default(),
     };
-    let mut contributions: FrameMap<Rc<str>, Vec<Contribution>> = FrameMap::default();
+    let mut contributions: FrameMap<Rc<str>, Vec<Contribution>> =
+        FrameMap::with_capacity_and_hasher(store.animation_poses.owned.len(), Default::default());
     let mut face_groups: FrameMap<Rc<str>, FaceGroup> = FrameMap::default();
     let mut face_count = 0;
     let mut used_rigs: Vec<Rc<Rig>> = Vec::new();
@@ -682,7 +694,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                 }
                 contributions
                     .entry(id.clone())
-                    .or_default()
+                    .or_insert_with(|| Vec::with_capacity(1))
                     .push(Contribution {
                         priority: if t.priority == 1000 { -1 } else { t.priority },
                         frame: frame.clone(),

@@ -171,7 +171,7 @@ impl KnownRotation for CFrameUd {
 fn err(s: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(s.into())
 }
-const IDENTITY_ROT: [f64; 9] = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+pub(super) const IDENTITY_ROT: [f64; 9] = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
 
 #[inline]
 fn frame_pose(v: &Value) -> mlua::Result<([f64; 3], [f64; 9])> {
@@ -482,6 +482,14 @@ pub(crate) fn slerp(a: [f64; 9], b: [f64; 9], alpha: f64) -> mlua::Result<[f64; 
     }
     if alpha == 1. {
         return Ok(b);
+    }
+    // Pure translation: both quaternions are exactly (0, 0, 0, 1).
+    // Signed zeros and extrapolation still take the full numeric path.
+    if alpha > 0. && alpha < 1.
+        && a.map(f64::to_bits) == IDENTITY_ROT.map(f64::to_bits)
+        && b.map(f64::to_bits) == IDENTITY_ROT.map(f64::to_bits)
+    {
+        return Ok(IDENTITY_ROT);
     }
     let qa = matrix_quat(a)?;
     let mut qb = matrix_quat(b)?;
