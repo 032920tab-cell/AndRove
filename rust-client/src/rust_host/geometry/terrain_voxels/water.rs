@@ -34,6 +34,12 @@ pub(crate) fn present(ctx: &WorldRef, id: &str) -> bool {
     with_grid(ctx, id, |grid| grid.is_some_and(|g| g.water.liquid > 0))
 }
 
+pub(crate) fn only_water(ctx: &WorldRef, id: &str) -> bool {
+    with_grid(ctx, id, |grid| {
+        grid.is_some_and(|g| g.water.only_water(g.len()))
+    })
+}
+
 #[derive(Default, Debug)]
 pub(crate) struct Immersion {
     pub fraction: f64,

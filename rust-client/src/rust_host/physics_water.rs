@@ -4,6 +4,13 @@ use super::*;
 use geometry::terrain_voxels::water;
 
 pub(super) const SWIM_SPEED: f64 = 0.875;
+const LINEAR_DRAG: f64 = 10.;
+
+/// Under the implicit drag solve, starting from rest even an extremely
+/// light object cannot rise faster than gravity / LINEAR_DRAG.
+pub(super) fn rise_speed(gravity: f64) -> f64 {
+    gravity / LINEAR_DRAG
+}
 
 pub(super) fn deep_enough(state: i32, fraction: f64) -> bool {
     // Hysteresis avoids repeatedly crossing the threshold at the surface.
@@ -138,7 +145,7 @@ fn respond(
     // dissipative for any positive step, even for very light materials.
     let ratio = displaced / body.mass;
     body.lin_vel[1] += gravity * h * ratio;
-    let drag = h * ratio * (10. + 0.3 * len3(body.lin_vel).min(60.));
+    let drag = h * ratio * (LINEAR_DRAG + 0.3 * len3(body.lin_vel).min(60.));
     // Implicit vertical response: displacement(y + h*v) ≈ displacement(y)
     // - gradient*h*v. Thin plates can otherwise cross the entire waterline
     // in a single step and gain energy at every bounce.

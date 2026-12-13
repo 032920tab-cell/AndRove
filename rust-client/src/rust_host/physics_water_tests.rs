@@ -515,3 +515,15 @@ fn broad_raft_keeps_a_continuous_waterline_instead_of_bouncing_between_layers() 
         near(p.AssemblyAngularVelocity.Magnitude,0)
     "#);
 }
+
+#[test]
+fn long_steps_find_rock_above_a_rising_float() {
+    run(r#"
+        t:FillBlock(cf(0,28,0),v(16,40,16),Enum.Material.Water)
+        t:FillBlock(cf(0,26,0),v(16,4,16),Enum.Material.Rock)
+        local p = part(0,10,.1)
+        workspace:StepPhysics(2)
+        near(p.Position.Y,23,.01)
+        assert(p.AssemblyLinearVelocity.Y < .01, "passed the roof")
+    "#);
+}

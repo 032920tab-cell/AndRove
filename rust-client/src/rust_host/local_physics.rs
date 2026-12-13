@@ -2397,7 +2397,10 @@ fn run_simulation(
             }
         }
     }
-    if !sparse_terrain_ids.is_empty() && !unanchored_candidates.is_empty() {
+    let mut water = physics_water::Water::new(ctx, &sparse_terrain_ids);
+    let water_only = water.is_some() && sparse_terrain_ids.len() == 1
+        && geometry::terrain_voxels::water::only_water(ctx, &sparse_terrain_ids[0]);
+    if !water_only && !sparse_terrain_ids.is_empty() && !unanchored_candidates.is_empty() {
         let mut seen_cells = HashSet::<(usize, [i32; 3])>::new();
         for cand_id in &unanchored_candidates {
             if seen_cells.len() >= MAX_TERRAIN_CELLS {
@@ -2422,11 +2425,17 @@ fn run_simulation(
                 pos[1].min(pos[1] + disp[1]) - ext[1] - margin,
                 pos[2].min(pos[2] + disp[2]) - ext[2] - margin,
             ];
-            let q_max = [
+            let mut q_max = [
                 pos[0].max(pos[0] + disp[0]) + ext[0] + margin,
                 pos[1].max(pos[1] + disp[1]) + ext[1] + margin,
                 pos[2].max(pos[2] + disp[2]) + ext[2] + margin,
             ];
+            // A long explicit step can reach an overhead ledge outside
+            // the gravity-only sweep, even from zero initial velocity.
+            if water.is_some() {
+                let rise = physics_water::rise_speed(gravity).max(vel[1]);
+                q_max[1] = q_max[1].max(pos[1] + ext[1] + dt * rise + TOUCH_MARGIN);
+            }
             for (t_idx, tid) in sparse_terrain_ids.iter().enumerate() {
                 let budget = MAX_TERRAIN_CELLS.saturating_sub(seen_cells.len()).min(256);
                 if budget == 0 {
@@ -2455,7 +2464,6 @@ fn run_simulation(
     }
 
     // Group unanchored candidates into rigid welded assemblies.
-    let mut water = physics_water::Water::new(ctx, &sparse_terrain_ids);
     let colliders = Colliders { scene: &scene, terrain: &terrain_cells };
     let mut nearby = physics_walk::Nearby::default();
     let surface_rows = state_rc.borrow().surfaces.rows.clone();
