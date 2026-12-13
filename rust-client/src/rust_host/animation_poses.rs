@@ -609,11 +609,6 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
         let Some((Some(rig), scale)) = rigs.get(t.animator.as_str()) else {
             continue;
         };
-        // A purely facial track needs no model scale. Another track on
-        // this same animator may still sample a joint later in the frame.
-        let scale = if poses.channels.is_empty() { 1. } else {
-            *scale.get_or_init(|| movement::model_scale_or_one(ctx, &rig.model))
-        };
         for channel in &poses.channels {
             work += 1;
             if work > 65_536 {
@@ -626,6 +621,9 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
             let Some(targets) = targets::joints(ctx, rig, &t, path) else {
                 continue;
             };
+            // A face clip can contain a Head pose but no bound joints.
+            // Resolve model scale only on the first joint we can drive.
+            let scale = *scale.get_or_init(|| movement::model_scale_or_one(ctx, &rig.model));
             let (mut frame, weight) = channel.sample(t.position)?;
             if scale != 1. {
                 frame = CFrameValue::new(frame.position.map(|v| v * scale), frame.rotation);
@@ -648,19 +646,20 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                     });
             }
         }
+        // Clip compilation requires every numeric path to end in
+        // Head/FaceControls/property. Prefix and property are not used to
+        // bind the face, including when this track has an explicit target.
+        let Some(first) = poses.numbers.first() else { continue };
+        let faces = targets::faces(ctx, rig, &t, &first.path);
         for channel in &poses.numbers {
             work += 1;
             if work > 65_536 {
                 return Err(err("animation frame exceeds 65536 channel evaluations"));
             }
-            let path = &channel.path;
-            if path.len() < 3 {
-                continue;
-            }
-            let Some(targets) = targets::faces(ctx, rig, &t, path) else {
+            let Some(targets) = faces else {
                 continue;
             };
-            let property = path.last().unwrap();
+            let property = channel.path.last().unwrap();
             let (value, weight) = channel.sample(t.position)?;
             for id in targets {
                 let target = (Rc::clone(id), property.clone());
@@ -779,9 +778,8 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         let mut emitted = false;
         let written = plan.numbers.iter().zip(&current).try_for_each(|((id, key, value), current)| -> mlua::Result<()> {
             if *current != *value {
-                world::set_animated_face(ctx, id, key, *value)?;
+                world::set_animated_face(lua, ctx, id, key, *value)?;
                 emitted = true;
-                world::emit_property_changed_direct(lua, ctx, id, key)?;
             }
             Ok(())
         });

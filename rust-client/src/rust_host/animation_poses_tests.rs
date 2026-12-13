@@ -236,6 +236,48 @@ fn face_diff_orders_releases_after_writes_and_skips_only_untouched_values() {
 }
 
 #[test]
+fn multiple_face_channels_notify_once_and_preserve_priority_with_repeated_paths() {
+    let (lua, ctx) = setup();
+    let mut value = clip(2.);
+    for i in 0..2 {
+        value["keyframes"][i]["number_poses"] = json!([
+            {"path":["Root","Head","FaceControls","JawDrop"],"value":0.75,"weight":1.},
+            {"path":["Head","FaceControls","JawDrop"],"value":0.25,"weight":1.},
+            {"path":["Head","FaceControls","JawLeft"],"value":0.125,"weight":1.}
+        ]);
+    }
+    complete(&lua, "test", value);
+    lua.load(r#"
+        local head = Instance.new("MeshPart",rig)
+        head.Name = "Head"
+        face = Instance.new("FaceControls",head)
+        other = Instance.new("FaceControls",head)
+        changes, drops = {}, 0
+        face.Changed:Connect(function(k) table.insert(changes,k) end)
+        face:GetPropertyChangedSignal("JawDrop"):Connect(function() drops += 1 end)
+        track:Play(0, 1, 0)
+    "#).exec().unwrap();
+    let sched = lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    let run = || {
+        step(&lua, &ctx, 0.);
+        let report = scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_secs(1));
+        assert!(report.errors.is_empty(), "{report:?}");
+    };
+    run();
+    run();
+    lua.load(r#"
+        assert(face.JawDrop==.5 and face.JawLeft==.125 and other.JawDrop==.5 and other.JawLeft==.125)
+        assert(table.concat(changes,",")=="JawDrop,JawLeft" and drops==1)
+        track:Stop(0)
+    "#).exec().unwrap();
+    run();
+    lua.load(r#"
+        assert(face.JawDrop==0 and face.JawLeft==0 and other.JawDrop==0)
+        assert(table.concat(changes,",")=="JawDrop,JawLeft,JawDrop,JawLeft" and drops==2)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn steady_face_channels_respect_external_edits_and_release_only_their_values() {
     let (lua, ctx) = setup();
     let mut value = clip(2.);

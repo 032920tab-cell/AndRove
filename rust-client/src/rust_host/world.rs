@@ -4170,14 +4170,21 @@ fn face_channel(key: &str) -> bool {
 
 /// Only playback's own numeric writes are pose changes. Script and
 /// receipt writes must keep invalidating the next plan's ownership check.
-pub(crate) fn set_animated_face(ctx: &WorldRef, id: &str, key: &str, value: f64) -> mlua::Result<()> {
+pub(crate) fn set_animated_face(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: f64) -> mlua::Result<()> {
     if ctx.borrow().nodes.class_name(id) == Some("FaceControls") && face_channel(key) {
         let mut w = ctx.borrow_mut();
         let data = w.nodes.animation_data_mut(id).unwrap();
         data.local_overrides.insert(key.into(), json!(value));
-        return Ok(());
+        drop(w);
+        // A declared facial float cannot be a joint, socket or ValueBase
+        // property. Only Changed and its own property signal can fire.
+        if super::signals::none_keyed(lua, ctx, std::iter::once(id)) {
+            return Ok(());
+        }
+        return emit_named_change(lua, ctx, id, key, &format!("property:{key}"));
     }
-    set_engine_property(ctx, id, key, json!(value), None)
+    set_engine_property(ctx, id, key, json!(value), None)?;
+    emit_property_changed_direct(lua, ctx, id, key)
 }
 
 /// A numeric facial channel is a plain float, not an enum or a derived
