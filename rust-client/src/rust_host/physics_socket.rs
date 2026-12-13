@@ -114,7 +114,7 @@ impl Socket {
             let delta = axis_angle_matrix(axis, sign * error * weight / sum);
             body.rot = orthonormalize(mul_mat(&delta, &before));
             body.keep_center(before);
-            body.step_extents = world_extents(&body.rot, body.half_size);
+            body.step_extents = world_extents(&body.rot, body.collision_half());
             if impulse != 0. {
                 body.ang_vel = add3(body.ang_vel, body.spin(scale3(axis, sign * impulse)));
             }

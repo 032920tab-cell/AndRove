@@ -6,12 +6,12 @@ use geometry::assembly_inertia;
 
 impl SimulatedAssembly {
     pub(super) fn ensure_inertia(&mut self, ctx: &world::WorldRef) {
-        if self.inertia.is_some() || self.members.len() != 1 {
+        if self.inertia.is_some() || !self.members.is_empty() {
             return;
         }
         let shape = geometry::part_mass_properties::shape(ctx, &self.root_id).unwrap_or(1);
         let mut acc = assembly_inertia::Accumulator::default();
-        let size = scale3(self.members[0].half_size, 2.);
+        let size = scale3(self.half_size, 2.);
         if acc
             .add(self.mass, size, shape, [0.; 3], IDENTITY_ROT)
             .is_ok()

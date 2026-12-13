@@ -33,8 +33,8 @@ impl SimulatedAssembly {
     pub(super) fn swept_bounds(&self) -> Aabb3 {
         // A welded sensor can be far from its assembly root.
         let mut bounds = Aabb3::from_center_extents(self.step_start, self.step_extents);
-        if self.members.len() != 1 || self.members[0].half_size != self.half_size {
-            for member in self.members.iter().filter(|m| m.can_touch) {
+        if !self.members.is_empty() {
+            for member in self.parts().filter(|m| m.can_touch) {
                 bounds.include(swept_member_bounds(self, member));
             }
         }
@@ -92,7 +92,7 @@ mod tests {
     use super::super::*;
 
     fn body(i: usize, pos: [f64; 3]) -> SimulatedAssembly {
-        let id = format!("part-{i:03}");
+        let id: Arc<str> = format!("part-{i:03}").into();
         SimulatedAssembly {
             inertia: None,
             root_id: id.clone(),
@@ -189,7 +189,7 @@ mod tests {
                     b.step_start[2] -= (i % 6) as f64 * 2.1;
                     if i % 13 == 0 {
                         b.members.push(MemberInit {
-                            id: format!("extended-{i}"),
+                            id: format!("extended-{i}").into(),
                             rel_pos: [-15., 0., 0.],
                             rel_rot: IDENTITY_ROT,
                             half_size: [0.2; 3],

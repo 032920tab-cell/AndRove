@@ -2009,8 +2009,44 @@ enum MoverSpec {
     },
 }
 
+// A single free part needs neither a member allocation nor a duplicate
+// identity transform. Borrow the existing id and retain the actual size
+// for sensors even when the collision box uses its minimum thickness.
+#[derive(Clone, Copy)]
+struct MemberView<'a> {
+    id: &'a str,
+    rel_pos: &'a [f64; 3],
+    rel_rot: &'a [f64; 9],
+    half_size: [f64; 3],
+    can_touch: bool,
+}
+
+impl SimulatedAssembly {
+    fn collision_half(&self) -> [f64; 3] {
+        self.half_size.map(|n| n.max(0.05))
+    }
+
+    fn parts(&self) -> impl Iterator<Item = MemberView<'_>> {
+        let root = self.members.is_empty().then_some(MemberView {
+            id: &self.root_id,
+            rel_pos: &[0.; 3],
+            rel_rot: &IDENTITY_ROT,
+            half_size: self.half_size,
+            can_touch: self.can_touch,
+        });
+        root.into_iter()
+            .chain(self.members.iter().map(|m| MemberView {
+                id: &m.id,
+                rel_pos: &m.rel_pos,
+                rel_rot: &m.rel_rot,
+                half_size: m.half_size,
+                can_touch: m.can_touch,
+            }))
+    }
+}
+
 struct MemberInit {
-    id: String,
+    id: Arc<str>,
     rel_pos: [f64; 3],
     rel_rot: [f64; 9],
     half_size: [f64; 3],
@@ -2019,7 +2055,7 @@ struct MemberInit {
 
 struct SimulatedAssembly {
     inertia: Option<Box<geometry::assembly_inertia::Inertia>>,
-    root_id: String,
+    root_id: Arc<str>,
     character_id: Option<CharacterId>,
     humanoid_id: Option<String>,
     step_start: [f64; 3],
@@ -2169,7 +2205,7 @@ fn run_simulation(
     let sampled_epoch = ctx.borrow().nodes.epoch();
     let mut terrain_cells = Vec::new();
     let mut touch_candidates = Vec::<TouchCandidate>::new();
-    let mut unanchored_candidates = Vec::<String>::new();
+    let mut unanchored_candidates = Vec::<&str>::new();
     let mut passive_parts = Vec::<&DynamicPart>::new();
     let mut sparse_terrain_ids = scene.sparse.clone();
     let has_contacts = state_rc.borrow().active_touches.contains_key(world_root_id);
@@ -2187,7 +2223,7 @@ fn run_simulation(
                 || humanoid_by_root.contains_key(id)
                 || part.moving(ctx, id));
         if wants_step {
-            unanchored_candidates.push(id.to_owned());
+            unanchored_candidates.push(id);
         } else {
             passive_parts.push(part);
         }
@@ -2224,7 +2260,8 @@ fn run_simulation(
         }
         include_sleeping_stack(&state.sleeping, &mut hit);
         passive_parts.retain(|part| {
-            if let Some(id) = hit.take(scan.parts[part.index].as_ref()) {
+            let id = scan.parts[part.index].as_ref();
+            if hit.remove(id) {
                 unanchored_candidates.push(id);
                 false
             } else {
@@ -2316,50 +2353,56 @@ fn run_simulation(
     let colliders = Colliders { scene: &scene, terrain: &terrain_cells };
     let surface_rows = state_rc.borrow().surfaces.rows.clone();
     let mut visited_members = HashSet::<String>::new();
-    let mut assemblies = Vec::<SimulatedAssembly>::new();
+    let mut assemblies = if graph.incident.is_empty() {
+        Vec::with_capacity(unanchored_candidates.len().min(MAX_SIMULATED_ASSEMBLIES))
+    } else {
+        Vec::new()
+    };
 
-    for cand_id in &unanchored_candidates {
-        if visited_members.contains(cand_id) || assemblies.len() >= MAX_SIMULATED_ASSEMBLIES {
+    for &cand_id in &unanchored_candidates {
+        if assemblies.len() >= MAX_SIMULATED_ASSEMBLIES {
+            break;
+        }
+        if visited_members.contains(cand_id) {
             continue;
         }
         let mut connected = graph.connected(cand_id, true).unwrap_or_default();
-        let comp = if connected.is_empty() {
-            std::slice::from_ref(cand_id)
-        } else {
-            connected.retain(|m| root_set.contains_key(m.as_str()));
-            connected.insert(0, cand_id.clone());
-            for m in &connected {
-                visited_members.insert(m.clone());
-            }
-            connected.as_slice()
-        };
-        // If any rigid member is Anchored or is the excluded live character root, skip component.
-        if comp.iter().any(|m| {
-            excluded_root == Some(m.as_str()) || read_bool(ctx, m, "Anchored").unwrap_or(true)
-        }) {
+        connected.retain(|m| root_set.contains_key(m.as_str()));
+        for m in &connected {
+            visited_members.insert(m.clone());
+        }
+        let count = connected.len() + 1;
+        let component = || std::iter::once(cand_id).chain(connected.iter().map(String::as_str));
+        // A loose candidate already passed the filter and Anchored check
+        // in the current sample. A Humanoid callback may have edited it.
+        if (count > 1 || ctx.borrow().nodes.epoch() != sampled_epoch)
+            && component()
+                .any(|m| excluded_root == Some(m) || read_bool(ctx, m, "Anchored").unwrap_or(true))
+        {
             continue;
         }
-        if let Some(filter) = filter_parts {
-            if !comp.iter().any(|m| filter.contains(m)) {
-                continue;
-            }
+        if filter_parts.is_some_and(|filter| !component().any(|m| filter.contains(m))) {
+            continue;
         }
-
-        // Keep character control on its root. Other assemblies follow the
-        // same Massless, priority, size and tie rules as AssemblyRootPart.
-        let hum_info = comp
-            .iter()
-            .find_map(|m| humanoid_by_root.get(m).map(|(h, c)| (m.clone(), h.clone(), c.clone())));
-        let root_part = if let Some((ref hrp, _, _)) = hum_info {
-            hrp.clone()
+        let hum_info = component().find_map(|m| {
+            humanoid_by_root
+                .get(m)
+                .map(|(h, c)| (m, h.clone(), c.clone()))
+        });
+        let chosen;
+        let root_part = if let Some((hrp, _, _)) = &hum_info {
+            *hrp
+        } else if connected.is_empty() {
+            cand_id
         } else {
-            choose_assembly_root(ctx, comp)
+            chosen = choose_assembly_root(ctx, cand_id, &connected);
+            chosen.as_str()
         };
 
-        let Some((root_pos, root_rot)) = read_part_frame(ctx, &root_part) else {
+        let Some((root_pos, root_rot)) = read_part_frame(ctx, root_part) else {
             continue;
         };
-        let Some(root_size) = read_part_size(ctx, &root_part) else {
+        let Some(root_size) = read_part_size(ctx, root_part) else {
             continue;
         };
         let root_half = [
@@ -2368,46 +2411,50 @@ fn run_simulation(
             (root_size[2] * 0.5).max(0.05),
         ];
 
-        let lin_vel = read_vec3_prop(ctx, &root_part, "AssemblyLinearVelocity").unwrap_or([0.0; 3]);
-        let ang_vel =
-            read_vec3_prop(ctx, &root_part, "AssemblyAngularVelocity").unwrap_or([0.0; 3]);
+        let lin_vel = read_vec3_prop(ctx, root_part, "AssemblyLinearVelocity").unwrap_or([0.0; 3]);
+        let ang_vel = read_vec3_prop(ctx, root_part, "AssemblyAngularVelocity").unwrap_or([0.0; 3]);
 
-        let inv_root = (comp.len() > 1).then(|| invert_frame(root_pos, root_rot));
-        let root_surface = read_surface_props(ctx, &root_part);
+        let inv_root = (count > 1).then(|| invert_frame(root_pos, root_rot));
+        let root_surface = read_surface_props(ctx, root_part);
         let mut total_mass = 0.0;
-        let need_inertia = comp.len() > 1
+        let need_inertia = count > 1
             || movers_by_part
-                .get(&root_part)
+                .get(root_part)
                 .is_some_and(|ms| ms.iter().any(MoverSpec::needs_inertia))
-            || (bind_drives && mech_woken_parts.contains(&root_part))
+            || (bind_drives && mech_woken_parts.contains(root_part))
             || (ang_vel != [0.; 3]
                 && matches!(
-                    ctx.borrow().nodes.class_name(&root_part),
+                    ctx.borrow().nodes.class_name(root_part),
                     Some("WedgePart" | "CornerWedgePart")
                 ));
         let mut inertia = need_inertia.then(geometry::assembly_inertia::Accumulator::default);
         let mut combined_movers = Vec::new();
-        let mut members = Vec::with_capacity(comp.len());
+        let mut members = if count > 1 {
+            Vec::with_capacity(count)
+        } else {
+            Vec::new()
+        };
+        let mut root_can_touch = false;
         let mut any_can_collide = false;
 
-        for m in comp {
+        for m in component() {
             if read_bool(ctx, m, "CanCollide") != Some(false) {
                 any_can_collide = true;
             }
-            let m_size = if m == &root_part {
+            let m_size = if m == root_part {
                 root_size
             } else {
                 read_part_size(ctx, m).unwrap_or([2.0, 1.0, 2.0])
             };
             let mut part_mass = 0.;
-            if m == &root_part || read_bool(ctx, m, "Massless") != Some(true) {
+            if m == root_part || read_bool(ctx, m, "Massless") != Some(true) {
                 let cached = scene.moving_part(root_set, m);
                 let known = cached.map_or(0., |part| part.mass.get());
                 part_mass = if known > 0. && ctx.borrow().nodes.epoch() == sampled_epoch {
                     known
                 } else {
                     let mass =
-                        estimate_part_mass(ctx, m, m_size, (m == &root_part).then_some(root_surface));
+                        estimate_part_mass(ctx, m, m_size, (m == root_part).then_some(root_surface));
                     if let Some(part) = cached {
                         part.mass.set(mass);
                     }
@@ -2415,7 +2462,7 @@ fn run_simulation(
                 };
                 total_mass += part_mass;
             }
-            let relative = if m == &root_part {
+            let relative = if m == root_part {
                 Some(([0.; 3], IDENTITY_ROT))
             } else {
                 inv_root
@@ -2432,7 +2479,7 @@ fn run_simulation(
                     }
                 }
                 if let Some(mut ms) = movers_by_part.remove(m) {
-                    if m != &root_part {
+                    if m != root_part {
                         for mover in &mut ms {
                             mover.rebase(rel_pos, rel_rot);
                         }
@@ -2443,13 +2490,21 @@ fn run_simulation(
                         combined_movers.extend(ms);
                     }
                 }
-                members.push(MemberInit {
-                    id: m.clone(),
-                    rel_pos,
-                    rel_rot,
-                    half_size: [m_size[0] * 0.5, m_size[1] * 0.5, m_size[2] * 0.5],
-                    can_touch: read_bool(ctx, m, "CanTouch") != Some(false),
-                });
+                let can_touch = read_bool(ctx, m, "CanTouch") != Some(false);
+                root_can_touch |= can_touch;
+                if count > 1 {
+                    members.push(MemberInit {
+                        id: root_set
+                            .get_key_value(m)
+                            .expect("member in WorldRoot")
+                            .0
+                            .clone(),
+                        rel_pos,
+                        rel_rot,
+                        half_size: scale3(m_size, 0.5),
+                        can_touch,
+                    });
+                }
             }
         }
         let mass = total_mass.max(1.0e-12);
@@ -2555,11 +2610,9 @@ fn run_simulation(
             was_grounded = false;
         }
 
-        let root_can_touch = members.iter().any(|m| m.can_touch);
-
         assemblies.push(SimulatedAssembly {
             inertia: inertia.and_then(|acc|acc.finish().ok()).map(Box::new),
-            root_id: root_part,
+            root_id: root_set.get_key_value(root_part).expect("root in WorldRoot").0.clone(),
             character_id,
             humanoid_id,
             step_start: root_pos,
@@ -2568,7 +2621,7 @@ fn run_simulation(
             rot: root_rot,
             lin_vel: adj_lin_vel,
             ang_vel,
-            half_size: root_half,
+            half_size: scale3(root_size, 0.5),
             foot_clearance,
             mass,
             surface: root_surface,
@@ -2604,6 +2657,8 @@ fn run_simulation(
     // touch. Wait for assembly grouping: an unselected welded member may
     // move with its root, and must not also appear at its old pose.
     if !assemblies.is_empty() {
+        let moving = assemblies.iter().filter(|asm| asm.can_touch).count();
+        touch_candidates.reserve(moving);
         for part in passive_parts {
             let id = scan.parts[part.index].as_ref();
             if !visited_members.contains(id) {
@@ -2619,8 +2674,8 @@ fn run_simulation(
     if !constraint_node_ids.is_empty() {
         let mut member_lookup = HashMap::new();
         for (asm_idx, asm) in assemblies.iter().enumerate() {
-            for m in &asm.members {
-                member_lookup.insert(m.id.as_str(), (asm_idx, m));
+            for m in asm.parts() {
+                member_lookup.insert(m.id, (asm_idx, m));
             }
         }
         for (cid, cls) in &constraint_node_ids {
@@ -2656,6 +2711,7 @@ fn run_simulation(
     let mut blocks = ContactBlocks::default();
     let mut contact_order = Vec::new();
     if assemblies.len() > 1 {
+        contact_order.reserve(assemblies.iter().filter(|a| a.can_collide).count());
         contact_order.extend((0..assemblies.len()).filter(|&i| assemblies[i].can_collide));
     }
 
@@ -2702,21 +2758,21 @@ fn run_simulation(
     let mut fallen_to_destroy = Vec::<String>::new();
 
     // Commit updated poses and velocities to the world (and sync live Actor VMs if any).
-    let mut actor_sync_rows = Vec::new();
     let has_actors = actors::has_live_vms(lua);
+    let mut actor_sync_rows = if has_actors { Vec::with_capacity(assemblies.len()) } else { Vec::new() };
     let only_motion = ctx.borrow().nodes.epoch() == sampled_epoch;
 
     for (asm_idx, asm) in assemblies.iter().enumerate() {
-        for member in &asm.members {
-            let (m_pos, m_rot) = if member.id == asm.root_id {
+        for member in asm.parts() {
+            let (m_pos, m_rot) = if member.id == asm.root_id.as_ref() {
                 (asm.pos, asm.rot)
             } else {
-                compose_frame(asm.pos, asm.rot, member.rel_pos, member.rel_rot)
+                compose_frame(asm.pos, asm.rot, *member.rel_pos, *member.rel_rot)
             };
             if destroy_height.is_some_and(|dh| m_pos[1] <= dh)
-                && ctx.borrow().nodes.server_owned(&member.id) != Some(true)
+                && ctx.borrow().nodes.server_owned(member.id) != Some(true)
             {
-                fallen_to_destroy.push(member.id.clone());
+                fallen_to_destroy.push(member.id.to_owned());
                 continue;
             }
             let motion = physics_pose::Motion {
@@ -2725,16 +2781,16 @@ fn run_simulation(
                 linear: asm.lin_vel,
                 angular: asm.ang_vel,
             };
-            motion.publish(ctx, &member.id)?;
-            if let Some(part) = scene.moving_part(root_set, &member.id) {
+            motion.publish(ctx, member.id)?;
+            if let Some(part) = scene.moving_part(root_set, member.id) {
                 part.invalidate_motion();
             }
             if has_actors {
-                actor_sync_rows.push((member.id.as_str(), motion));
+                actor_sync_rows.push((member.id, motion));
             }
             if member.can_touch {
                 touch_candidates.push(TouchCandidate {
-                    id: &member.id,
+                    id: member.id,
                     assembly_idx: Some(asm_idx),
                     bounds: Aabb3::from_center_extents(
                         m_pos,
@@ -2806,8 +2862,8 @@ fn run_simulation(
     for (asm_idx, asm) in assemblies.iter().enumerate() {
         if !ctx.borrow().nodes.is_live(&asm.root_id) {
             let mut st = state_rc.borrow_mut();
-            for m in &asm.members {
-                st.active_roots.remove(&m.id);
+            for m in asm.parts() {
+                st.active_roots.remove(m.id);
             }
             if let Some(ref hid) = asm.humanoid_id {
                 st.active_humanoids.remove(hid);
@@ -2830,34 +2886,36 @@ fn run_simulation(
             finalize_humanoid_step(lua, ctx, state_rc, asm, hid)?;
         } else {
             let mut st = state_rc.borrow_mut();
-            for m in &asm.members {
-                st.active_roots.remove(&m.id);
+            for m in asm.parts() {
+                if !awake || m.id != asm.root_id.as_ref() {
+                    st.active_roots.remove(m.id);
+                }
             }
-            if awake {
-                st.active_roots.insert(asm.root_id.clone());
+            if awake && !st.active_roots.contains(asm.root_id.as_ref()) {
+                st.active_roots.insert(asm.root_id.to_string());
             }
         }
         if workspace_step {
             let mut st = state_rc.borrow_mut();
-            let sleeping = asm.grounded && !st.active_roots.contains(&asm.root_id)
+            let sleeping = asm.grounded && !st.active_roots.contains(asm.root_id.as_ref())
                 && asm.humanoid_id.as_ref().is_none_or(|id| !st.active_humanoids.contains_key(id));
-            let floor_id = asm.resting_on.map(|index| assemblies[index].root_id.as_str())
+            let floor_id = asm.resting_on.map(|index| assemblies[index].root_id.as_ref())
                 .or_else(|| asm.floor_index.map(|index| colliders.get(index).id.as_ref()));
             if let Some(support) = floor_id.filter(|_| sleeping) {
-                let bounds = Aabb3::from_center_extents(asm.pos, world_extents(&asm.rot, asm.half_size));
-                if let Some(old) = st.sleeping.get_mut(&asm.root_id).filter(|old| {
+                let bounds = Aabb3::from_center_extents(asm.pos, world_extents(&asm.rot, asm.collision_half()));
+                if let Some(old) = st.sleeping.get_mut(asm.root_id.as_ref()).filter(|old| {
                     old.support.as_ref() == support && old.humanoid == asm.humanoid_id
                 }) {
                     old.bounds = bounds;
                 } else {
-                    st.sleeping.insert(asm.root_id.clone(), SleepingBody {
+                    st.sleeping.insert(asm.root_id.to_string(), SleepingBody {
                         support: support.into(),
                         humanoid: asm.humanoid_id.clone(),
                         bounds,
                     });
                 }
             } else {
-                st.sleeping.remove(&asm.root_id);
+                st.sleeping.remove(asm.root_id.as_ref());
             }
         }
     }
@@ -2930,7 +2988,7 @@ fn swept_trigger_contacts(
             continue;
         }
         let delta = sub3(body.pos, body.step_start);
-        for member in body.members.iter().filter(|m| m.can_touch) {
+        for member in body.parts().filter(|m| m.can_touch) {
             let start = swept_member_bounds(body, member);
             if !body.can_collide {
                 // Compare moving triggers in the other body's reference
@@ -2943,7 +3001,7 @@ fn swept_trigger_contacts(
                     if relative == [0.; 3] {
                         continue;
                     }
-                    for target in other.members.iter().filter(|m| m.can_touch) {
+                    for target in other.parts().filter(|m| m.can_touch) {
                         let bounds = swept_member_bounds(other, target);
                         if crosses(start, relative, bounds) {
                             insert_ordered_pair(contacts, &member.id, &target.id);
@@ -2975,11 +3033,11 @@ fn swept_trigger_contacts(
     }
 }
 
-fn swept_member_bounds(body: &SimulatedAssembly, member: &MemberInit) -> Aabb3 {
-    if body.members.len() == 1 && member.half_size == body.half_size {
+fn swept_member_bounds(body: &SimulatedAssembly, member: MemberView<'_>) -> Aabb3 {
+    if body.members.is_empty() && member.half_size == body.collision_half() {
         return Aabb3::from_center_extents(body.step_start, body.step_extents);
     }
-    let (pos, rot) = compose_frame(body.step_start, body.rot, member.rel_pos, member.rel_rot);
+    let (pos, rot) = compose_frame(body.step_start, body.rot, *member.rel_pos, *member.rel_rot);
     Aabb3::from_center_extents(pos, world_extents(&rot, member.half_size))
 }
 
@@ -3278,7 +3336,7 @@ fn integrate_assembly(
     }
 
     // 5. Integrate Linear Position with Swept/Resolved Static AABB Collisions (Restitution + Friction).
-    let ext = world_extents(&asm.rot, asm.half_size);
+    let ext = world_extents(&asm.rot, asm.collision_half());
     asm.step_extents = ext;
     let down_ext = ext[1] + asm.foot_clearance;
     let up_ext = ext[1];
@@ -3558,9 +3616,7 @@ fn assembly_ignores_part(
     if no_collide.is_empty() {
         return false;
     }
-    asm.members
-        .iter()
-        .any(|m| no_collide.get(&m.id).is_some_and(|s| s.contains(other_id)))
+    asm.parts().any(|m| no_collide.get(m.id).is_some_and(|s| s.contains(other_id)))
 }
 
 fn assemblies_ignore_collision(
@@ -3571,10 +3627,10 @@ fn assemblies_ignore_collision(
     if no_collide.is_empty() {
         return false;
     }
-    a.members.iter().any(|ma| {
+    a.parts().any(|ma| {
         no_collide
-            .get(&ma.id)
-            .is_some_and(|set| b.members.iter().any(|mb| set.contains(&mb.id)))
+            .get(ma.id)
+            .is_some_and(|set| b.parts().any(|mb| set.contains(mb.id)))
     })
 }
 
@@ -3714,7 +3770,7 @@ fn build_mechanical_constraint_spec(
     id: &str,
     cls: &str,
     root_set: &RootSet,
-    member_lookup: &HashMap<&str, (usize, &MemberInit)>,
+    member_lookup: &HashMap<&str, (usize, MemberView<'_>)>,
 ) -> Option<MechanicalConstraintSpec> {
     let att0_id = read_ref(ctx, id, "Attachment0")?;
     let att1_id = read_ref(ctx, id, "Attachment1")?;
@@ -3888,11 +3944,11 @@ fn resolve_constraint_endpoint(
     ctx: &world::WorldRef,
     att_id: &str,
     part_id: &str,
-    member_lookup: &HashMap<&str, (usize, &MemberInit)>,
+    member_lookup: &HashMap<&str, (usize, MemberView<'_>)>,
 ) -> Option<ConstraintEndpoint> {
     let (att_lp, att_lr) = read_attachment_local_frame(ctx, att_id);
     if let Some(&(asm_idx, member)) = member_lookup.get(part_id) {
-        let (local_pos, local_rot) = compose_frame(member.rel_pos, member.rel_rot, att_lp, att_lr);
+        let (local_pos, local_rot) = compose_frame(*member.rel_pos, *member.rel_rot, att_lp, att_lr);
         return Some(ConstraintEndpoint::Assembly {
             asm_idx,
             local_pos,
@@ -4821,7 +4877,7 @@ fn finalize_humanoid_step(
     if !keep_awake {
         let mut st = state_rc.borrow_mut();
         st.active_humanoids.remove(hid);
-        st.active_roots.remove(&asm.root_id);
+        st.active_roots.remove(asm.root_id.as_ref());
     }
 
     Ok(())
@@ -5332,17 +5388,14 @@ fn in_world_root(w: &world::World, start: &str, ancestor: &str) -> bool {
     false
 }
 
-fn choose_assembly_root(ctx: &world::WorldRef, members: &[String]) -> String {
-    if members.len() == 1 {
-        return members[0].clone();
-    }
-    if let Ok(root) = geometry::mass_assembly_root(ctx, &members[1..], &members[0]) {
+fn choose_assembly_root(ctx: &world::WorldRef, first: &str, members: &[String]) -> String {
+    if let Ok(root) = geometry::mass_assembly_root(ctx, members, first) {
         return root;
     }
     // A partial snapshot can lack RootPriority or Massless.
-    let mut best_id = members[0].clone();
+    let mut best_id = first.to_owned();
     let mut best_score = (i64::MIN, -1.0f64);
-    for id in members {
+    for id in std::iter::once(first).chain(members.iter().map(String::as_str)) {
         let prio = read_number(ctx, id, "RootPriority").unwrap_or(0.0) as i64;
         let vol = read_part_size(ctx, id)
             .map(|s| s[0] * s[1] * s[2])
@@ -5350,7 +5403,7 @@ fn choose_assembly_root(ctx: &world::WorldRef, members: &[String]) -> String {
         let score = (prio, vol);
         if score > best_score {
             best_score = score;
-            best_id = id.clone();
+            best_id = id.to_owned();
         }
     }
     best_id

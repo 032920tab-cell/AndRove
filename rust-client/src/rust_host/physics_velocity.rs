@@ -287,10 +287,7 @@ pub(super) fn bind(bodies: &mut [SimulatedAssembly]) {
             };
             let part = r.part.as_str();
             let rotation = r.rotation;
-            let Some(j) = bodies
-                .iter()
-                .position(|b| b.members.iter().any(|m| m.id == part))
-            else {
+            let Some(j) = bodies.iter().position(|b| b.parts().any(|m| m.id == part)) else {
                 continue;
             };
             let relative = mul_mat(&transpose_mat(&bodies[j].rot), &rotation);
