@@ -1102,15 +1102,29 @@ impl Vm {
             "job_id":id,"scheduler_state":d.state.map(|state|state.as_str()).unwrap_or("unknown"),
             "resume_count":d.resumes,"yield_count":d.yields,"slice_interruptions":d.slice_interruptions,"execution_ms":d.execution_ms
         }))).collect();
-        let mut response = json!({"ok":true,"values":[],"persistent":true,
-            "engine_owned_part_feedback_version":1,"completed_jobs":completed,
-            "active_jobs":self.jobs.len(),"pending_tasks":queues.pending_tasks+actor_pending,
-            "root_pending_tasks":queues.pending_tasks,"task_errors":report.errors,
-            "actor_pending_tasks":actor_pending,
-            "world_revision":self.world.borrow().sequence,"output":output,"output_truncated":truncated,
-            "vm_memory_bytes":self.lua.used_memory(),"actor_vm_memory_bytes":actor_memory,
-            "total_vm_memory_bytes":self.lua.used_memory().saturating_add(actor_memory),"job_diagnostics":diagnostics,
-            "console_events":super::host_io_bindings::drain(&self.lua)});
+        // A typical reply has over 40 fields. Move already-owned arrays
+        // directly into the reserved map, without another serialization.
+        let mut fields = serde_json::Map::with_capacity(48);
+        let vm_memory = self.lua.used_memory();
+        fields.insert("active_jobs".into(), self.jobs.len().into());
+        fields.insert("actor_pending_tasks".into(), actor_pending.into());
+        fields.insert("actor_vm_memory_bytes".into(), actor_memory.into());
+        fields.insert("completed_jobs".into(), Json::Array(completed));
+        fields.insert("console_events".into(), super::host_io_bindings::drain(&self.lua));
+        fields.insert("engine_owned_part_feedback_version".into(), 1.into());
+        fields.insert("job_diagnostics".into(), Json::Array(diagnostics));
+        fields.insert("ok".into(), true.into());
+        fields.insert("output".into(), Json::String(output));
+        fields.insert("output_truncated".into(), truncated.into());
+        fields.insert("pending_tasks".into(), (queues.pending_tasks + actor_pending).into());
+        fields.insert("persistent".into(), true.into());
+        fields.insert("root_pending_tasks".into(), queues.pending_tasks.into());
+        fields.insert("task_errors".into(), report.errors.into());
+        fields.insert("total_vm_memory_bytes".into(), vm_memory.saturating_add(actor_memory).into());
+        fields.insert("values".into(), Json::Array(Vec::new()));
+        fields.insert("vm_memory_bytes".into(), vm_memory.into());
+        fields.insert("world_revision".into(), self.world.borrow().sequence.into());
+        let mut response = Json::Object(fields);
         response["root_scheduler"] = json!({"tracked_tasks":queues.active_tasks,"pending_tasks":queues.pending_tasks,
             "ready_tasks":queues.ready,"sleeping_tasks":queues.sleeping,"waiting_tasks":queues.waiting,
             "running_tasks":queues.running,"done_tasks":queues.done,"cancelled_tasks":queues.cancelled,
@@ -1151,25 +1165,23 @@ impl Vm {
         }
         response["root_ready_owners"] = json!({"available":queues.ready_owner_attribution_available,
             "owners":[],"total_ready_tasks":queues.ready,"unmapped_queue_entries":queues.ready_queue_entries});
+        let fields = response.as_object_mut().unwrap();
         for key in [
             "mutations",
             "movement_intents",
-            "actor_runtime",
             "chat_requests",
-            "remote_client_replies",
             "remote_server_events",
             "remote_server_calls",
-            "active_remote_server_requests",
             "text_service_requests",
             "animation_intents",
         ] {
-            response[key] = json!([]);
+            fields.insert(key.to_owned(), Json::Array(Vec::new()));
         }
-        response.as_object_mut().unwrap().extend(effects);
+        fields.extend(effects);
         if mutations_truncated > 0 {
             response["mutations_truncated"] = json!(mutations_truncated);
         }
-        response["remote_client_replies"] = json!(client_replies);
+        response["remote_client_replies"] = Json::Array(client_replies);
         for key in ["remote_server_calls", "remote_server_events"] {
             if let Some(rows) = actor_io[key].as_array() {
                 response[key]
@@ -1180,8 +1192,8 @@ impl Vm {
         }
         response["active_remote_server_requests"] =
             actor_io["active_remote_server_requests"].clone();
-        if let Some(fields) = active_services.as_object() {
-            response.as_object_mut().unwrap().extend(fields.clone());
+        if let Json::Object(fields) = active_services {
+            response.as_object_mut().unwrap().extend(fields);
         }
         if let Some(actions) = super::input_actions::replicated_state(&self.world) {
             response["input_actions"] = actions;

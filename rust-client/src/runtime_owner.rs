@@ -360,27 +360,29 @@ impl Runtime {
                 })
                 .collect::<Result<BTreeSet<_>, _>>()?;
         }
-        for key in [
-            "pending_tasks",
-            "active_jobs",
-            "world_revision",
-            "script_runtime",
-            "root_pending_tasks",
-            "actor_pending_tasks",
-            "runtime_stage_timings_ms",
-            "host_stage_timings",
-            "frame_stage_timings",
-            "actor_stage_timings",
-            "far_nodes_pruned",
-            "wrappers_compacted",
-            "script_cpu_ms",
-            "lua_hot_lines",
-        ] {
-            if let Some(value) = response.get(key) {
+        // The end report tracks only a small subset of the frame. A
+        // single scan avoids searching the reply again for every key,
+        // most of which are absent between diagnostics intervals.
+        if let Some(fields) = response.as_object() {
+            for (key, value) in fields {
+                if !matches!(key.as_str(),
+                    "pending_tasks" | "active_jobs" | "world_revision" | "script_runtime"
+                    | "root_pending_tasks" | "actor_pending_tasks" | "runtime_stage_timings_ms"
+                    | "host_stage_timings" | "frame_stage_timings" | "actor_stage_timings"
+                    | "far_nodes_pruned" | "wrappers_compacted" | "script_cpu_ms" | "lua_hot_lines"
+                ) {
+                    continue;
+                }
                 // Keep a compact diagnostic view; full actor/source catalogs
                 // and snapshots must never become a second retained world.
                 if crate::json_bounds::encoded_within(value, 16 * 1024) {
-                    self.diagnostics[key] = value.clone();
+                    if let Some(slot) = self.diagnostics.get_mut(key) {
+                        if slot != value {
+                            *slot = value.clone();
+                        }
+                    } else {
+                        self.diagnostics[key] = value.clone();
+                    }
                 }
             }
         }
