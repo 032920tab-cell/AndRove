@@ -115,6 +115,11 @@ pub(crate) fn commit_mesh(
         data.local_overrides.insert(key, value);
     }
     data.local_revision = revision;
+    for row in &rows {
+        if let Some(key) = row["property"].as_str() {
+            w.assets.bind(id, key, &row["value"]);
+        }
+    }
     w.local_revision = revision;
     w.effects.entry("mutations").or_insert_with(|| Json::Array(vec![]))
         .as_array_mut().unwrap().extend(rows);

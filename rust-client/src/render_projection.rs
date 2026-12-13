@@ -147,7 +147,7 @@ pub fn project_frame(frame: Value) -> Result<RenderProjection, RenderProjectionE
             collector.add_asset("texture", mesh.get("texture"));
         }
         if let Some(appearance) = part.get("appearance").and_then(Value::as_object) {
-            for field in ["colorMap", "normalMap", "roughnessMap", "metalnessMap"] {
+            for field in ["colorMap", "normalMap", "roughnessMap", "metalnessMap", "emissiveMap"] {
                 collector.add_asset("texture", appearance.get(field));
             }
         }

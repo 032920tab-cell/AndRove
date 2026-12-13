@@ -4985,7 +4985,11 @@ fn project_parts(ctx: &WorldRef, ids: &[String], frame: &mut Json, bytes: &mut u
     });
     let mut candidates: Vec<String> = ids
         .iter()
-        .filter(|id| world::is_a(ctx, id, "BasePart") && is_descendant(ctx, id, &workspace))
+        // Terrain inherits BasePart, but its default Size and CFrame do
+        // not describe a solid block. It is reported separately above.
+        .filter(|id| world::is_a(ctx, id, "BasePart")
+            && ctx.borrow().nodes.class_name(id) != Some("Terrain")
+            && is_descendant(ctx, id, &workspace))
         .cloned()
         .collect();
     candidates.sort_by_key(|id| {
@@ -5071,6 +5075,9 @@ fn project_parts(ctx: &WorldRef, ids: &[String], frame: &mut Json, bytes: &mut u
             let child_class = class(ctx, &child);
             if child_class == "SurfaceAppearance" && cls == "MeshPart" {
                 let mut appearance = json!({"color":prop(ctx,&child,"Color",json!({"$color3":[1,1,1]})),"alphaMode":prop(ctx,&child,"AlphaMode",json!(0))});
+                if ctx.borrow().assets.active() {
+                    appearance["sourceId"] = json!(child);
+                }
                 for (out, key) in [
                     ("colorMap", "ColorMap"),
                     ("normalMap", "NormalMap"),
@@ -5082,11 +5089,18 @@ fn project_parts(ctx: &WorldRef, ids: &[String], frame: &mut Json, bytes: &mut u
                     let selected = if value.as_str().is_some_and(|v| !v.is_empty()) {
                         value
                     } else {
-                        content
+                        super::reflection::as_address(content)
                     };
                     if selected.as_str().is_some_and(|v| !v.is_empty()) {
                         appearance[out] = selected;
                     }
+                }
+                let emissive = prop(ctx, &child, "EmissiveMaskContent", Json::Null);
+                let mask = super::reflection::as_address(emissive.clone());
+                if mask.as_str().is_some_and(|v| !v.is_empty()) || emissive["$content"]["source_type"] == 2 {
+                    appearance["emissiveMap"] = mask;
+                    appearance["emissiveStrength"] = prop(ctx,&child,"EmissiveStrength",json!(1));
+                    appearance["emissiveTint"] = prop(ctx,&child,"EmissiveTint",json!({"$color3":[1,1,1]}));
                 }
                 part["appearance"] = appearance;
             }
@@ -5105,7 +5119,11 @@ fn project_parts(ctx: &WorldRef, ids: &[String], frame: &mut Json, bytes: &mut u
                 if !part.get("decals").is_some() {
                     part["decals"] = json!([])
                 }
-                part["decals"].as_array_mut().unwrap().push(json!({"id":child,"class":child_class,"texture":prop(ctx,&child,"Texture",json!("")),"face":prop(ctx,&child,"Face",json!(5)),"color":prop(ctx,&child,"Color3",json!({"$color3":[1,1,1]})),"transparency":prop(ctx,&child,"Transparency",json!(0)),"tileU":prop(ctx,&child,"StudsPerTileU",json!(2)),"tileV":prop(ctx,&child,"StudsPerTileV",json!(2))}));
+                let mut texture = prop(ctx, &child, "ColorMap", json!(""));
+                if texture.as_str().is_none_or(str::is_empty) {
+                    texture = prop(ctx, &child, "Texture", json!(""));
+                }
+                part["decals"].as_array_mut().unwrap().push(json!({"id":child,"class":child_class,"texture":texture,"face":prop(ctx,&child,"Face",json!(5)),"color":prop(ctx,&child,"Color3",json!({"$color3":[1,1,1]})),"transparency":prop(ctx,&child,"Transparency",json!(0)),"tileU":prop(ctx,&child,"StudsPerTileU",json!(2)),"tileV":prop(ctx,&child,"StudsPerTileV",json!(2))}));
             }
         }
         if own && name == "HumanoidRootPart" {
@@ -6117,7 +6135,9 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
                     }
                 }
             }
-            let has_image = !gui["image"].as_str().unwrap_or("").is_empty()
+            let has_image = (matches!(cls.as_str(), "ImageLabel" | "ImageButton")
+                    && ctx.borrow().assets.has_image(&id))
+                || !gui["image"].as_str().unwrap_or("").is_empty()
                 || (cls == "ImageButton"
                     && ["HoverImage", "PressedImage"].iter().any(|key| {
                         !prop(ctx, &id, key, json!(""))
@@ -6261,6 +6281,9 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
         } else {
             increment(&mut frame, "skippedGui");
         }
+    }
+    if ctx.borrow().assets.active() {
+        super::editable::project(ctx, &mut frame);
     }
     Ok(frame)
 }

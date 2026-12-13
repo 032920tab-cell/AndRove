@@ -764,7 +764,7 @@ fn in_declared_type(property: &Property, source: Json) -> Json {
 
 /// A stored address as the asset-id text scripts get for it. A `Content` that refers to
 /// an object instead of an address has no text form.
-fn as_address(value: Json) -> Json {
+pub(super) fn as_address(value: Json) -> Json {
     let Some(content) = value.get("$content") else {
         return value;
     };

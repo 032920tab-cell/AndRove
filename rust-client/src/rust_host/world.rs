@@ -297,6 +297,7 @@ pub struct World {
     pub(crate) material_history: super::material_history::MaterialHistory,
     pub(crate) assembly_history: super::assembly_history::AssemblyHistory,
     pub(crate) curve_state: super::curves::CurveState,
+    pub(super) assets: super::editable::Assets,
     /// StyleRule values, rule lists and the styles applied to GuiObjects.
     pub(crate) styling: super::styling::StyleStore,
     pub sequence: u64,
@@ -597,6 +598,7 @@ impl World {
             material_history: self.material_history.clone(),
             assembly_history: self.assembly_history.clone(),
             curve_state: self.curve_state.clone(),
+            assets: self.assets.clone(),
             styling: self.styling.clone(),
             sequence: self.sequence,
             joint_topology_revision: self.joint_topology_revision,
@@ -1017,6 +1019,7 @@ impl World {
             .sync_from_root(&root.scale_state, &self.local_namespace);
         self.curve_state
             .sync_from_root(&root.curve_state, &self.local_namespace);
+        self.assets.sync(&root.assets, &self.local_namespace);
         self.sequence = root.sequence;
         match topology {
             Some(Some(ids)) => super::joint_graph::note_topology_ids(self, ids.iter().map(AsRef::as_ref)),
@@ -1072,6 +1075,7 @@ impl World {
             material_history: super::material_history::MaterialHistory::default(),
             assembly_history: super::assembly_history::AssemblyHistory::default(),
             curve_state: super::curves::CurveState::default(),
+            assets: Default::default(),
             styling: Default::default(),
             sequence,
             joint_topology_revision: 0,
@@ -1619,6 +1623,9 @@ impl World {
             self.script_catalog_generation = Arc::new(());
         }
         for id in before_nodes.keys() {
+            if self.assets.active() {
+                super::editable::Assets::reconcile(self, id);
+            }
             self.nodes.compact_destroyed(id);
         }
         Ok(())
@@ -4256,6 +4263,9 @@ fn get_property_from_entry(
     entry: &world_nodes::NodeEntry,
 ) -> mlua::Result<Json> {
     let class_name = entry.class_name();
+    if key == "IsLoaded" && matches!(class_name, "ImageLabel" | "ImageButton") && world.assets.image_loaded(id) {
+        return Ok(Json::Bool(true));
+    }
     // BaseScript.Enabled is the modern spelling of the inverse of Disabled;
     // servers may replicate only one of them.
     if key == "Enabled" && matches!(class_name, "Script" | "LocalScript") {
@@ -5527,8 +5537,18 @@ pub fn set_property(
     key: &str,
     value: Json,
 ) -> mlua::Result<()> {
+    let previous_load = if matches!(key,"ImageContent" | "Image")
+        && matches!(ctx.borrow().nodes.class_name(id),Some("ImageLabel" | "ImageButton"))
+    {
+        Some(ctx.borrow().assets.image_loaded(id))
+    } else {
+        None
+    };
     set_property_value(lua, ctx, id, key, value)?;
     release_address_twin(ctx, id, key);
+    if previous_load.is_some_and(|was| ctx.borrow().assets.image_loaded(id) != was) {
+        emit_property_changed_direct(lua, ctx, id, "IsLoaded")?;
+    }
     Ok(())
 }
 
@@ -5549,6 +5569,9 @@ fn release_address_twin(ctx: &WorldRef, id: &str, key: &str) {
     let Some(twin) = twin else {
         return;
     };
+    if twin.ends_with("Content") {
+        ctx.borrow_mut().assets.unbind(id, twin);
+    }
     let (set, held) = stored_parts(&ctx.borrow(), id, twin);
     if set.is_none() && held.is_none() {
         return;
@@ -5589,6 +5612,15 @@ fn set_property_value_watched(
         );
     }
     let class = ctx.borrow().nodes.class_name(id).map(str::to_owned);
+    if class.as_deref() == Some("SurfaceAppearance") && matches!(
+        key, "ColorMap" | "ColorMapContent" | "MetalnessMap" | "MetalnessMapContent"
+            | "NormalMap" | "NormalMapContent" | "RoughnessMap" | "RoughnessMapContent"
+            | "EmissiveMaskContent"
+    ) {
+        return Err(mlua::Error::RuntimeError(format!(
+            "SurfaceAppearance.{key} cannot be reassigned; create a new SurfaceAppearance"
+        )));
+    }
     if let Some((twin, source)) = class.as_deref().map(|class| derived_write(class, key, &value)).transpose()?.flatten() {
         // Roblox (checked): `BorderColor = Black` signals BorderColor and then
         // BorderColor3; `Font = Arcade` signals FontFace and then Font when it changed.
@@ -5747,6 +5779,9 @@ fn set_property_value_watched(
         // Header fields are unchanged: an untouched received record keeps its
         // shared form and gains only this data.
         world.nodes.data_mut(id).unwrap().local_overrides.insert(key.into(), value.clone());
+    }
+    if key.ends_with("Content") {
+        world.assets.bind(id, key, &value);
     }
     world.local_revision = world.local_revision.wrapping_add(1).max(1);
     if matches!(key, "Parent" | "Disabled" | "Enabled" | "RunContext" | "Source")
@@ -6436,6 +6471,11 @@ pub(super) fn create_initialized_instance(
         let mut world = ctx.borrow_mut();
         world.nodes.insert(id.clone(), node);
         world.record_order(&id);
+        if let Some((_, fields)) = &initial {
+            for (key, value) in fields {
+                world.assets.bind(&id, key, value);
+            }
+        }
         if initial_parent.is_some() && super::joint_graph::joint_class(class) {
             super::joint_graph::note_topology_ids(&mut world, [id.as_str()]);
         }
@@ -7085,6 +7125,9 @@ pub(crate) fn apply_actor_create_for_replay(
         world.nodes.insert(id.to_owned(), node.clone());
         world.scale_state = scale_state;
         world.curve_state = curve_state;
+        for (key, value) in data.get("properties").and_then(Json::as_object).into_iter().flatten() {
+            world.assets.bind(id, key, value);
+        }
         if local_service_supported(&node.class_name) {
             world
                 .services
@@ -7394,6 +7437,11 @@ pub fn clone_instance_tree(
         let mut world = ctx.borrow_mut();
         world.scale_state = scale_state;
         world.curve_state = curve_state;
+        if world.assets.active() {
+            for (source, target) in &id_map {
+                world.assets.copy_bindings(source, target);
+            }
+        }
         for node in &clones {
             world.record_order(&node.id);
             world.nodes.insert(node.id.clone(), node.clone());
@@ -7544,7 +7592,9 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
         ctx.borrow_mut().scale_state.remove(id);
     }
     for id in &selected {
-        ctx.borrow_mut().curve_state.remove(id);
+        let mut w = ctx.borrow_mut();
+        w.curve_state.remove(id);
+        w.assets.remove(id);
     }
     if actor_internal_revision {
         mutation["_base_local_revisions"] = Json::Object(base_revisions);

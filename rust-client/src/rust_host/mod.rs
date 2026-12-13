@@ -23,6 +23,7 @@ mod core_scripts;
 pub(crate) mod curves;
 pub mod closures;
 pub mod drawing;
+mod editable;
 pub mod enums;
 pub mod errors;
 pub(crate) mod frame_phases;
@@ -128,6 +129,7 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     drawing::install(lua, ctx)?;
     playback::install(lua, ctx)?;
     services::install(lua, ctx)?;
+    editable::install(ctx);
     compat_members::install(ctx);
     pathfinding::install(lua, ctx)?;
     service_requests::install(lua, ctx)?;
@@ -280,6 +282,8 @@ mod numeric_tests;
 mod pathfinding_tests;
 #[cfg(test)]
 mod services_tests;
+#[cfg(test)]
+mod editable_tests;
 #[cfg(test)]
 mod signals_tests;
 #[cfg(test)]

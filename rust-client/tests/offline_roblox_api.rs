@@ -17,6 +17,19 @@ fn gameplay_api_fixture_completes_across_heartbeats() {
     );
 }
 
+#[test]
+fn editable_asset_fixture_completes_across_heartbeats() {
+    let mut runtime = runtime();
+    assert_eq!(
+        execute(
+            &mut runtime,
+            include_str!("fixtures/offline-editable-assets.luau")
+        ),
+        json!([348.0, 105.0]),
+        "checksum and checks"
+    );
+}
+
 fn runtime() -> Runtime {
     let snapshot = json!({
         "version":1, "sequence":0, "local_player":"player",
@@ -147,4 +160,82 @@ fn host_controller_updates_drive_the_live_player_gui() {
         json!([{"input_type":"Gamepad1","phase":"change","key_code":"Thumbstick1","position":[0.95,0,0]}]),
         "First",
     );
+}
+
+#[test]
+fn editable_frames_follow_luau_edits_without_requesting_external_assets() {
+    let mut runtime = runtime();
+    execute(
+        &mut runtime,
+        r#"
+        local assets = game:GetService("AssetService")
+        local gui = Instance.new("ScreenGui",game:GetService("Players").LocalPlayer.PlayerGui)
+        icon = Instance.new("ImageLabel",gui)
+        icon.Size = UDim2.fromOffset(32,32)
+        painted = assets:CreateEditableImage({Size=Vector2.new(8,8)})
+        painted:DrawRectangle(Vector2.zero,painted.Size,Color3.new(1,0,0))
+        icon.ImageContent = Content.fromObject(painted)
+        original = {Vector3.new(-1,-1,0),Vector3.new(1,-1,0),Vector3.new(0,1,0)}
+        m = assets:CreateEditableMesh()
+        vs = m:BatchAdd(Enum.MeshAttribute.Vertex,original)
+        local f = m:AddTriangle(table.unpack(vs))
+        m:SetFaceUVs(f,m:BatchAdd(Enum.MeshAttribute.UV,{Vector2.new(0,1),Vector2.new(1,1),Vector2.new(.5,0)}))
+        subject = assets:CreateMeshPartAsync(Content.fromObject(m))
+        subject.TextureContent = icon.ImageContent
+        subject.Color = Color3.new(1,1,1)
+        subject.Anchored = true
+        subject.Parent = workspace
+    "#,
+    );
+    let mut frames = Vec::new();
+    for change in [
+        "",
+        "painted:DrawRectangle(Vector2.zero,painted.Size,Color3.new(0,1,0))",
+        "for i,v in vs do m:SetPosition(v,original[i]+Vector3.new(3,0,0)) end",
+        "icon:Destroy();subject:Destroy();painted:Destroy();m:Destroy()",
+    ] {
+        if !change.is_empty() {
+            execute(&mut runtime, change);
+        }
+        let mut reply = runtime.call(json!({"op":"render","parts":true})).unwrap();
+        successful(&reply).unwrap();
+        let frame = reply["frame"].take();
+        let projection = headless_luau::render_projection::project_frame(frame).unwrap();
+        assert!(projection.assets().is_empty());
+        frames.push(projection.into_frame());
+    }
+    let [first, painted, moved, cleared] = &frames[..] else {
+        unreachable!()
+    };
+    let key = first["gui"][0]["localImage"].as_str().unwrap();
+    let parts = first["parts"].as_array().unwrap();
+    assert_eq!(first["terrainUnsupported"], true);
+    assert_eq!(
+        parts.len(),
+        1,
+        "Terrain must not create a solid box at the origin"
+    );
+    assert!(cleared["parts"].as_array().unwrap().is_empty());
+    let subject = parts
+        .iter()
+        .find(|item| item["class"] == "MeshPart")
+        .unwrap_or_else(|| {
+            panic!(
+                "expected mesh part, got {:?}",
+                parts.iter().map(|p| &p["class"]).collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(subject["mesh"]["localTexture"], key, "{}", subject["mesh"]);
+    assert_ne!(first["localImages"], painted["localImages"]);
+    assert_eq!(first["localMeshes"], painted["localMeshes"]);
+    assert_ne!(painted["localMeshes"], moved["localMeshes"]);
+    assert_eq!(painted["localImages"], moved["localImages"]);
+    assert!(cleared.get("localImages").is_none() && cleared.get("localMeshes").is_none());
+    // Optional handoff to the offline browser check; no live frame data.
+    if std::env::var_os("ROVE_TEST_EDITABLE_FRAMES").is_some() {
+        println!(
+            "ROVE_TEST_EDITABLE_FRAMES {}",
+            serde_json::to_string(&frames).unwrap()
+        );
+    }
 }

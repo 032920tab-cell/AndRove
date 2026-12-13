@@ -710,7 +710,16 @@ struct Content {
     kind: i32,
     uri: Vec<u8>,
     object: Option<String>,
+    editable: Option<super::editable::Object>,
     world: Weak<RefCell<World>>,
+}
+pub(super) fn local_asset(value: Option<&Value>, ctx: &WorldRef) -> Result<super::editable::Object> {
+    let Some(Value::UserData(u)) = value else { return Err(err("Content expected")) };
+    let content = u.borrow::<Content>().map_err(|_| err("Content expected"))?;
+    if !content.world.ptr_eq(&Rc::downgrade(ctx)) {
+        return Err(err("Content is not available in this world"));
+    }
+    content.editable.clone().ok_or_else(|| err("Local editable object required; external content is unavailable"))
 }
 impl UserData for Content {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
@@ -726,6 +735,9 @@ impl UserData for Content {
             }
         });
         f.add_field_method_get("Object", |lua, v| {
+            if let Some(asset) = &v.editable {
+                return asset.value(lua);
+            }
             if v.kind == 2 {
                 if let (Some(w), Some(id)) = (v.world.upgrade(), v.object.as_ref()) {
                     world::instance(&lua, &w, id)
@@ -754,6 +766,7 @@ impl UserData for Content {
                 2 => {
                     text.extend_from_slice(b"Object, Object=");
                     let name = match (v.world.upgrade(), v.object.as_ref()) {
+                        _ if v.editable.is_some() => v.editable.as_ref().map(|o| o.class().to_owned()),
                         (Some(w), Some(id)) => w.borrow().nodes.get(id).map(|node| node.name.clone()),
                         _ => None,
                     };
@@ -770,6 +783,7 @@ impl UserData for Content {
                     a.kind == b.kind
                         && a.uri == b.uri
                         && a.object == b.object
+                        && a.editable == b.editable
                         && (a.kind != 2 || Weak::ptr_eq(&a.world, &b.world))
                 })
                 .unwrap_or(false))
@@ -809,6 +823,7 @@ fn dec_content(lua: &Lua, j: &Json, ctx: &WorldRef) -> Result<Value> {
         .ok_or_else(|| err("invalid Content source"))? as i32;
     let v = match k {
         0 if b.as_object().is_some_and(|m| m.len() == 1) => Content {
+            editable: None,
             kind: 0,
             uri: vec![],
             object: None,
@@ -825,6 +840,7 @@ fn dec_content(lua: &Lua, j: &Json, ctx: &WorldRef) -> Result<Value> {
             }
             Content {
                 kind: 1,
+                editable: None,
                 uri,
                 object: None,
                 world: Rc::downgrade(ctx),
@@ -835,11 +851,13 @@ fn dec_content(lua: &Lua, j: &Json, ctx: &WorldRef) -> Result<Value> {
                 .get("object_id")
                 .and_then(Json::as_str)
                 .ok_or_else(|| err("missing Content object id"))?;
-            if !ctx.borrow().nodes.contains_key(id) {
+            let editable = ctx.borrow().assets.find(id);
+            if editable.is_none() && !ctx.borrow().nodes.contains_key(id) {
                 return Err(err("Content object is unavailable"));
             }
             Content {
                 kind: 2,
+                editable,
                 uri: vec![],
                 object: Some(id.into()),
                 world: Rc::downgrade(ctx),
@@ -849,7 +867,7 @@ fn dec_content(lua: &Lua, j: &Json, ctx: &WorldRef) -> Result<Value> {
     };
     Ok(Value::UserData(lua.create_userdata(v)?))
 }
-fn enc_content(u: &AnyUserData) -> Result<Option<Json>> {
+pub(super) fn enc_content(u: &AnyUserData) -> Result<Option<Json>> {
     let Ok(v) = u.borrow::<Content>() else {
         return Ok(None);
     };
@@ -2001,6 +2019,7 @@ fn install_content(lua: &Lua, ctx: &WorldRef) -> Result<()> {
         "none",
         lua.create_userdata(Content {
             kind: 0,
+            editable: None,
             uri: vec![],
             object: None,
             world: Rc::downgrade(ctx),
@@ -2015,6 +2034,7 @@ fn install_content(lua: &Lua, ctx: &WorldRef) -> Result<()> {
             }
             lua.create_userdata(Content {
                 kind: if b.is_empty() { 0 } else { 1 },
+                editable: None,
                 uri: b,
                 object: None,
                 world: Weak::new(),
@@ -2035,6 +2055,7 @@ fn install_content(lua: &Lua, ctx: &WorldRef) -> Result<()> {
             };
             lua.create_userdata(Content {
                 kind: if id == 0. { 0 } else { 1 },
+                editable: None,
                 uri,
                 object: None,
                 world: c.clone(),
@@ -2046,6 +2067,15 @@ fn install_content(lua: &Lua, ctx: &WorldRef) -> Result<()> {
         "fromObject",
         lua.create_function(move |lua, v: Value| {
             let w = c.upgrade().ok_or_else(|| err("world released"))?;
+            if let Some(asset) = super::editable::Object::from_value(&v, &w)? {
+                return lua.create_userdata(Content {
+                    kind: 2,
+                    uri: vec![],
+                    object: Some(asset.id().into()),
+                    editable: Some(asset),
+                    world: c.clone(),
+                });
+            }
             if !world::instance_belongs_to(&v, &w) {
                 return Err(err("Instance belongs to another world"));
             }
@@ -2055,6 +2085,7 @@ fn install_content(lua: &Lua, ctx: &WorldRef) -> Result<()> {
             }
             lua.create_userdata(Content {
                 kind: 2,
+                editable: None,
                 uri: vec![],
                 object: Some(id),
                 world: c.clone(),
