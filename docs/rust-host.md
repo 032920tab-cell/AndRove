@@ -39,6 +39,8 @@ collidable `BasePart`s (`Block`, `Ball`, `Cylinder`, `WedgePart`,
 zones. Paths support step climbing, `TrussPart` climbing (`AgentCanClimb`),
 parabolic jump arcs (`AgentCanJump`), line-of-sight smoothing and
 `WaypointSpacing` subdivision, with GC-pruned `Path` instance bounds.
+[NPC navigation](engine-navigation.md) covers directed `PathfindingLink`
+crossings, script-edited terrain, automatic blockage events and offline examples.
 
 Client-local service bindings cover `ContextActionService` (`BindAction`,
 `BindActionAtPriority`, `UnbindAction`, `UnbindAllActions`,
