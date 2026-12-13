@@ -842,6 +842,113 @@ fn pathfinding_sees_terrain_edits_material_costs_and_carved_gaps() -> mlua::Resu
 }
 
 #[test]
+fn pathfinding_signals_follow_moving_obstacles_without_polling() -> mlua::Result<()> {
+    let (lua, world, sched) = setup();
+    let frame = || -> mlua::Result<()> {
+        let report = super::frame_phases::step(
+            &lua, &world, &sched, Instant::now(), 0.15, Duration::from_millis(60),
+        )?;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        Ok(())
+    };
+    lua.load(r#"
+        local floor = Instance.new("Part", workspace)
+        floor.Anchored, floor.Size = true, Vector3.new(64,2,16)
+        floor.Position = Vector3.new(0,-1,0)
+        wall = Instance.new("Part", workspace)
+        wall.Anchored, wall.Size = true, Vector3.new(4, 20, 16)
+        wall.Position = Vector3.new(0,10,64)
+        local pfs = game:GetService("PathfindingService")
+        route = pfs:CreatePath({AgentCanJump=false, WaypointSpacing=4})
+        route:ComputeAsync(Vector3.new(-24,0,0), Vector3.new(24,0,0))
+        assert(route.Status == Enum.PathStatus.Success)
+        blocked, cleared = {}, {}
+        local cachedSignal = route.Blocked
+        connect = function()
+            return cachedSignal:Connect(function(i) table.insert(blocked, i) end)
+        end
+        listener = connect()
+        clearListener = route.Unblocked:Connect(function(i) table.insert(cleared, i) end)
+        wall.Position = Vector3.new(0,10,0)
+    "#).exec()?;
+    frame()?;
+    frame()?;
+    lua.load(r#"
+        assert(#blocked == 1 and #cleared == 0, "moving wall did not block the path")
+        assert(route:CheckOcclusionAsync(1) == blocked[1])
+        assert(route:CheckOcclusionAsync(#route:GetWaypoints()) == -1)
+        wall.CanCollide = false
+    "#).exec()?;
+    frame()?;
+    frame()?;
+    lua.load(r#"
+        assert(#blocked == 1 and #cleared == 1 and cleared[1] == blocked[1])
+        listener:Disconnect()
+        clearListener:Disconnect()
+        wall.CanCollide = true
+    "#).exec()?;
+    frame()?;
+    lua.load(r#"
+        assert(#blocked == 1 and #cleared == 1)
+        listener = connect()
+    "#).exec()?;
+    frame()?;
+    lua.load(r#"
+        assert(#blocked == 2 and blocked[2] == blocked[1])
+        route:Destroy()
+        wall:Destroy()
+    "#).exec()?;
+    frame()?;
+    lua.load("assert(#blocked == 2 and #cleared == 1)").exec()
+}
+
+#[test]
+fn pathfinding_events_cover_multiple_npcs_and_terrain_without_duplicate_delivery() -> mlua::Result<()> {
+    let (lua, world, sched) = setup();
+    let step = |frames: usize| -> mlua::Result<()> {
+        for _ in 0..frames {
+            super::pathfinding::refresh(&lua, &world, 0.12)?;
+            let report = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+        }
+        Ok(())
+    };
+    lua.load(r#"
+        terrain = workspace.Terrain
+        terrain:FillBlock(CFrame.new(0,-2,0),Vector3.new(64,4,16),Enum.Material.Grass)
+        local pfs = game:GetService("PathfindingService")
+        paths, hit, clear = {}, {}, {}
+        for i = 1, 11 do
+            local p = pfs:CreatePath({AgentCanJump=false})
+            p:ComputeAsync(Vector3.new(-24,1,0),Vector3.new(24,1,0))
+            assert(p.Status == Enum.PathStatus.Success)
+            p.Blocked:Connect(function(n)
+                assert(hit[i] == nil, "duplicate blockage")
+                hit[i] = n
+            end)
+            p.Unblocked:Once(function(n) clear[i] = n end)
+            paths[i] = p
+        end
+        terrain:FillBlock(CFrame.new(0,-2,0),Vector3.new(16,4,16),Enum.Material.Air)
+    "#).exec()?;
+    step(8)?;
+    lua.load(r#"
+        for i, p in ipairs(paths) do
+            assert(hit[i] and hit[i] > 1 and clear[i] == nil)
+            assert(p:CheckOcclusionAsync(1) == hit[i])
+        end
+        paths[1]:Destroy()
+        paths[2]:ComputeAsync(Vector3.new(-24,1,0),Vector3.new(-16,1,0))
+        terrain:FillBlock(CFrame.new(0,-2,0),Vector3.new(16,4,16),Enum.Material.Grass)
+    "#).exec()?;
+    step(8)?;
+    lua.load(r#"
+        assert(clear[1] == nil and clear[2] == nil)
+        for i = 3, 11 do assert(clear[i] == hit[i]) end
+    "#).exec()
+}
+
+#[test]
 fn check_occlusion_async_fires_blocked_and_unblocked_signals() -> mlua::Result<()> {
     let (lua, _world, sched) = setup();
     lua.load(

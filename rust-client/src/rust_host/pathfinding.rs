@@ -5,6 +5,9 @@
 
 #[path = "pathfinding_links.rs"]
 mod links;
+#[path = "pathfinding_monitor.rs"]
+mod monitor;
+pub(super) use monitor::refresh;
 #[path = "pathfinding_terrain.rs"]
 mod terrain;
 
@@ -129,12 +132,14 @@ struct PathRecord {
     status: PathStatusKind,
     waypoints: Vec<ComputedWaypoint>,
     occluded: BTreeSet<usize>,
+    checked: u64,
 }
 
 #[derive(Default)]
 struct PathRegistryState {
     next_id: u64,
     paths: HashMap<(usize, String), PathRecord>,
+    monitor: monitor::Monitor,
 }
 
 type PathRegistry = Rc<RefCell<PathRegistryState>>;
@@ -392,6 +397,7 @@ fn create_path_instance(
             status: PathStatusKind::NoPath,
             waypoints: Vec::new(),
             occluded: BTreeSet::new(),
+            checked: 0,
         },
     );
     let inst = world::instance(lua, ctx, &id)?;
@@ -415,8 +421,9 @@ fn update_path_status(
         let prev = record.status;
         record.status = status;
         record.waypoints = waypoints;
-        record. waypoints.shrink_to_fit();
+        record.waypoints.shrink_to_fit();
         record.occluded.clear();
+        record.checked = 0;
         prev != status
     };
     if let Some(node) = ctx.borrow_mut().nodes.get_mut(id) {
@@ -3335,27 +3342,16 @@ fn path_check_occlusion_async(
         _ => return Err(err("startIndex must be a number >= 1")),
     };
 
-    let reg = registry(lua)?;
-    let wkey = world_key(ctx);
-    let (params, status, waypoints) = {
-        let state = reg.borrow();
-        let Some(record) = state.paths.get(&(wkey, id.to_owned())) else {
-            return Err(err("Path state is unavailable"));
-        };
-        (
-            record.params.clone(),
-            record.status,
-            record.waypoints.clone(),
-        )
-    };
+    let result = monitor::check(lua, ctx, &(world_key(ctx), id.to_owned()), start_index)?;
+    Ok(MultiValue::from_vec(vec![Value::Integer(result)]))
+}
 
-    if status != PathStatusKind::Success
-        || waypoints.is_empty()
-        || start_index > waypoints.len()
-    {
-        return Ok(MultiValue::from_vec(vec![Value::Integer(-1)]));
-    }
-
+fn blocked_indices(
+    ctx: &WorldRef,
+    params: &AgentParameters,
+    waypoints: &[ComputedWaypoint],
+    start_index: usize,
+) -> Option<BTreeSet<usize>> {
     // Build tightly bounded NavWorld around the checked slice `[start_index - 1 ..]`.
     let slice = &waypoints[(start_index - 1)..];
     let mut low = slice[0].position;
@@ -3379,15 +3375,15 @@ fn path_check_occlusion_async(
         ],
     };
 
-    let Some(nav) = NavWorld::build(ctx, &params, bounds) else {
-        return Ok(MultiValue::from_vec(vec![Value::Integer(-1)]));
+    let Some(nav) = NavWorld::build(ctx, params, bounds) else {
+        return None;
     };
 
     let mut currently_blocked: BTreeSet<usize> = BTreeSet::new();
     for i in start_index..=waypoints.len() {
         let cur = &waypoints[i - 1];
         if nav
-            .evaluate_standing(cur.position[0], cur.position[1], cur.position[2], &params)
+            .evaluate_standing(cur.position[0], cur.position[1], cur.position[2], params)
             .is_none()
         {
             currently_blocked.insert(i);
@@ -3398,9 +3394,9 @@ fn path_check_occlusion_async(
             let segment_ok = if cur.action == ACTION_CUSTOM {
                 nav.links.iter().any(|link| link.still_connects(cur, next))
             } else if cur.action == ACTION_JUMP {
-                check_jump_arc(&nav, &params, cur.position, next.position)
+                check_jump_arc(&nav, params, cur.position, next.position)
             } else {
-                check_walk_step(&nav, &params, cur.position, next.position)
+                check_walk_step(&nav, params, cur.position, next.position)
             };
             if !segment_ok {
                 currently_blocked.insert(i + 1);
@@ -3408,49 +3404,7 @@ fn path_check_occlusion_async(
         }
     }
 
-    let first_blocked = currently_blocked.iter().next().copied();
-    let (newly_blocked, newly_unblocked) = {
-        let mut state = reg.borrow_mut();
-        let Some(record) = state.paths.get_mut(&(wkey, id.to_owned())) else {
-            return Err(err("Path state is unavailable"));
-        };
-        let mut newly_unblocked = Vec::new();
-        let prev_in_range: Vec<usize> = record
-            .occluded
-            .range(start_index..=waypoints.len())
-            .copied()
-            .collect();
-        for idx in prev_in_range {
-            if !currently_blocked.contains(&idx) {
-                record.occluded.remove(&idx);
-                newly_unblocked.push(idx);
-            }
-        }
-        let newly_blocked = first_blocked.filter(|&idx| record.occluded.insert(idx));
-        (newly_blocked, newly_unblocked)
-    };
-
-    for idx in newly_unblocked {
-        signals::fire(
-            lua,
-            ctx,
-            id,
-            "Unblocked",
-            MultiValue::from_vec(vec![Value::Integer(idx as i64)]),
-        )?;
-    }
-    if let Some(idx) = newly_blocked {
-        signals::fire(
-            lua,
-            ctx,
-            id,
-            "Blocked",
-            MultiValue::from_vec(vec![Value::Integer(idx as i64)]),
-        )?;
-    }
-
-    let ret = first_blocked.map(|idx| idx as i64).unwrap_or(-1);
-    Ok(MultiValue::from_vec(vec![Value::Integer(ret)]))
+    Some(currently_blocked)
 }
 
 fn path_status_getter(
@@ -3484,6 +3438,7 @@ fn path_signal_getter(
     if !world::is_a(ctx, id, "Path") {
         return Ok(None);
     }
+    registry(lua)?.borrow_mut().monitor.requested = true;
     signals::signal(lua, ctx, id, key).map(Some)
 }
 

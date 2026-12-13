@@ -274,6 +274,7 @@ pub(crate) fn step(
     let stage = Instant::now();
     world::live_collections::refresh(lua, ctx)?;
     world::refresh_derived_properties(lua)?;
+    super::pathfinding::refresh(lua, ctx, elapsed)?;
     observe(lua, "derived_properties", stage);
     let stage = Instant::now();
     fire(&["PostSimulation", "Heartbeat", "PreRender", "RenderStepped"])?;
