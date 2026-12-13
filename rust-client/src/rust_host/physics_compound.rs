@@ -55,6 +55,10 @@ impl MemberInit {
     }
 }
 impl Shapes {
+    pub(super) fn present(&self) -> bool {
+        !self.pieces.is_empty()
+    }
+
     pub(super) fn prepare(&mut self, bodies: &[SimulatedAssembly]) {
         self.ranges.clear();
         self.pieces.clear();

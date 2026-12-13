@@ -351,7 +351,8 @@ fn fixed_part(
 struct DynamicPart {
     index: usize,
     velocity: Cell<Option<bool>>,
-    aliases: Cell<Option<u8>>,
+    aliases: Cell<u8>, // mask + 1; zero until first motion publication
+    contact: Cell<u8>, // collision, touch and default surface (see contact_flags)
     touch: Cell<Option<bool>>,
     touch_row: Cell<u32>, // 1-based, zero until a bound is needed
     // Zero denotes a cold entry. A computed mass is always finite and positive.
@@ -359,6 +360,35 @@ struct DynamicPart {
 }
 
 impl DynamicPart {
+    const SOLID: u8 = 1;
+    const TOUCH: u8 = 2;
+    const KNOWN: u8 = 4;
+    const DEFAULT_SURFACE: u8 = 8;
+
+    fn contact_flags(ctx: &world::WorldRef, id: &str, cache: Option<&Self>) -> (bool, bool) {
+        let bits = cache.map_or(0, |p| p.contact.get());
+        if bits & Self::KNOWN != 0 {
+            return (bits & Self::SOLID != 0, bits & Self::TOUCH != 0);
+        }
+        let solid = read_bool(ctx, id, "CanCollide") != Some(false);
+        let touch = read_bool(ctx, id, "CanTouch") != Some(false);
+        if let Some(p) = cache {
+            p.contact.set(bits | Self::KNOWN | u8::from(solid) | (u8::from(touch) << 1));
+        }
+        (solid, touch)
+    }
+
+    fn surface(ctx: &world::WorldRef, id: &str, cache: Option<&Self>) -> SurfaceProps {
+        if cache.is_some_and(|p| p.contact.get() & Self::DEFAULT_SURFACE != 0) {
+            return SurfaceProps::default();
+        }
+        let surface = read_surface_props(ctx, id);
+        if let Some(p) = cache.filter(|_| !surface.customized) {
+            p.contact.set(p.contact.get() | Self::DEFAULT_SURFACE);
+        }
+        surface
+    }
+
     fn invalidate_motion(&self) {
         self.velocity.set(None);
         self.touch.set(None);
@@ -467,7 +497,8 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
                 (PartSlot::Dynamic(i), Some(false)) => {
                     let i = i as usize;
                     scene.dynamic[i].invalidate_motion();
-                    scene.dynamic[i].aliases.set(None);
+                    scene.dynamic[i].aliases.set(0);
+                    scene.dynamic[i].contact.set(0);
                     scene.dynamic[i].mass.set(0.);
                 }
                 (PartSlot::Fixed(i), Some(true)) => {
@@ -2478,7 +2509,11 @@ fn run_simulation(
         let ang_vel = read_vec3_prop(ctx, root_part, "AssemblyAngularVelocity").unwrap_or([0.0; 3]);
 
         let inv_root = (count > 1).then(|| invert_frame(root_pos, root_rot));
-        let root_surface = read_surface_props(ctx, root_part);
+        // A reentrant callback can change inputs after this scene was
+        // sampled. Only reuse (or populate) entries for a current sample.
+        let current = ctx.borrow().nodes.epoch() == sampled_epoch;
+        let root_cache = if current { scene.moving_part(root_set, root_part) } else { None };
+        let root_surface = DynamicPart::surface(ctx, root_part, root_cache);
         let mut total_mass = 0.0;
         let need_inertia = count > 1
             || movers_by_part
@@ -2500,7 +2535,10 @@ fn run_simulation(
         let mut any_can_collide = false;
 
         for m in component() {
-            let can_collide = read_bool(ctx, m, "CanCollide") != Some(false);
+            let cached = if m == root_part { root_cache }
+                else if current { scene.moving_part(root_set, m) }
+                else { None };
+            let (can_collide, can_touch) = DynamicPart::contact_flags(ctx, m, cached);
             any_can_collide |= can_collide;
             let m_size = if m == root_part {
                 root_size
@@ -2509,9 +2547,8 @@ fn run_simulation(
             };
             let mut part_mass = 0.;
             if m == root_part || read_bool(ctx, m, "Massless") != Some(true) {
-                let cached = scene.moving_part(root_set, m);
                 let known = cached.map_or(0., |part| part.mass.get());
-                part_mass = if known > 0. && ctx.borrow().nodes.epoch() == sampled_epoch {
+                part_mass = if known > 0. {
                     known
                 } else {
                     let mass =
@@ -2556,7 +2593,6 @@ fn run_simulation(
                         combined_movers.extend(ms);
                     }
                 }
-                let can_touch = read_bool(ctx, m, "CanTouch") != Some(false);
                 root_can_touch |= can_touch;
                 if count > 1 {
                     members.push(MemberInit {
@@ -2825,6 +2861,8 @@ fn run_simulation(
     let mut substep_contacts = BTreeSet::<(String, String)>::new();
     let mut blocks = ContactBlocks::default();
     let mut contact_order = Vec::new();
+    let has_hulls = !graph.incident.is_empty()
+        && assemblies.iter().any(|a| a.can_collide && a.compound());
     if assemblies.len() > 1 {
         contact_order.reserve(assemblies.iter().filter(|a| a.can_collide).count());
         contact_order.extend((0..assemblies.len()).filter(|&i| assemblies[i].can_collide));
@@ -2847,11 +2885,16 @@ fn run_simulation(
         if has_drives {
             velocity::solve(&mut assemblies, h);
         }
-        for asm in &mut assemblies {
-            integrate_rotation(asm, h);
+        if has_hulls {
+            for asm in &mut assemblies {
+                integrate_rotation(asm, h);
+            }
+            blocks.shapes.prepare(&assemblies);
         }
-        blocks.shapes.prepare(&assemblies);
         for (index, asm) in assemblies.iter_mut().enumerate() {
+            if !has_hulls {
+                integrate_rotation(asm, h);
+            }
             integrate_assembly(
                 ctx,
                 &mut nearby,
@@ -3667,6 +3710,7 @@ fn solve_dynamic_collisions(
         order.sort_unstable_by(|&i, &j| assemblies[i].pos[1].total_cmp(&assemblies[j].pos[1])
             .then(i.cmp(&j)));
     }
+    let has_hulls = blocks.shapes.present();
     blocks.rebuild_solids(order, assemblies);
     for (rank, &first) in order.iter().enumerate() {
         let mut next = rank + 1;
@@ -3682,7 +3726,7 @@ fn solve_dynamic_collisions(
             let a = &mut left[i];
             let b = &mut right[0];
 
-            let linked = a.compound() || b.compound();
+            let linked = has_hulls && (a.compound() || b.compound());
             let (Aabb3 { min: min_a, max: max_a }, Aabb3 { min: min_b, max: max_b }) = if linked {
                 let Some(pair) = blocks.shapes.narrow(i, a, j, b, no_collide, substep_contacts) else {
                     continue;
@@ -7113,6 +7157,41 @@ mod tests {
                 assert(#hits == 1 and hits[1] == "Near", tostring(dir) .. ": " .. table.concat(hits,","))
             "#).exec().unwrap();
         }
+    }
+
+    #[test]
+    fn warm_moving_contacts_respect_solid_touch_and_surface_edits() {
+        let (lua, _ctx, _sched) = setup_world(Vec::new());
+        lua.load(r#"
+            local v = Vector3.new
+            workspace.Gravity = 0
+            local wall = Instance.new("Part",workspace)
+            wall.Anchored = true
+            wall.Size = v(2,8,8)
+            wall.CFrame = CFrame.new(5,25,0)
+            local box = Instance.new("Part",workspace)
+            box.Size = v(2,2,2)
+            local function launch()
+                box.CFrame = CFrame.new(0,25,0)
+                box.AssemblyLinearVelocity = v(30,0,0)
+                for _ = 1,10 do workspace:StepPhysics(1/60,{box}) end
+            end
+            launch()
+            assert(math.abs(box.Position.X-3)<.01 and box:GetTouchingParts()[1]==wall, "first impact")
+            box.CanTouch = false
+            workspace:StepPhysics(1/60,{box})
+            assert(#box:GetTouchingParts()==0 and math.abs(box.Position.X-3)<.01, "stale touch flag")
+            box.CanCollide = false
+            launch()
+            assert(math.abs(box.Position.X-5)<.01, "stale solid flag")
+            box.CanCollide,box.CanTouch = true,true
+            box.CustomPhysicalProperties = PhysicalProperties.new(1,0,1)
+            launch()
+            assert(box.AssemblyLinearVelocity.X < -29, "stale default elasticity")
+            box.CustomPhysicalProperties = nil
+            launch()
+            assert(math.abs(box.Position.X-3)<.01 and box:GetTouchingParts()[1]==wall, "stale custom surface")
+        "#).exec().unwrap();
     }
 
     #[test]

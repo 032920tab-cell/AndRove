@@ -19,13 +19,15 @@ impl Motion {
         cache: Option<&super::DynamicPart>,
     ) -> mlua::Result<()> {
         let mut w = ctx.borrow_mut();
-        let mask = cache.and_then(|p| p.aliases.get()).unwrap_or_else(|| {
-            let mask = explicit_aliases(&w, id);
-            if let Some(p) = cache {
-                p.aliases.set(Some(mask));
-            }
-            mask
-        });
+        let mask = cache
+            .and_then(|p| p.aliases.get().checked_sub(1))
+            .unwrap_or_else(|| {
+                let mask = explicit_aliases(&w, id);
+                if let Some(p) = cache {
+                    p.aliases.set(mask + 1);
+                }
+                mask
+            });
         let data = w.nodes.pose_data_mut(id).ok_or_else(|| {
             mlua::Error::RuntimeError("engine update references an unknown instance".into())
         })?;
