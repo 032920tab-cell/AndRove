@@ -119,17 +119,21 @@ window.RoveImage=(()=>{
     function reportLoad(entry,request){
         const state=entry.image;
         if(request.role!=='base'||state?.variants.base!==request||!request.signature||!request.token||
-            state.frame.imageLoaded||!state.sendLoaded||request.sent||request.attempts>=3||Date.now()<request.retryAt)return;
+            state.frame.imageLoaded||!state.sendLoaded||request.sent||request.attempts>=3)return;
         request.sent=true;
         request.attempts++;
         void state.sendLoaded({kind:'image_loaded',id:state.frame.id,token:request.token}).then(ok=>{
-            if(ok)return;
-            request.sent=false;
-            request.retryAt=Date.now()+250*request.attempts;
+            if(ok||entry.image!==state||state.variants.base!==request||request.attempts>=3)return;
+            request.timer=setTimeout(()=>{
+                request.timer=null;
+                request.sent=false;
+                reportLoad(entry,request);
+            },250*request.attempts);
         });
     }
     function clear(entry){
         if(!entry.image)return;
+        if(entry.image.variants.base?.timer!=null)clearTimeout(entry.image.variants.base.timer);
         entry.image=null;
         entry.element.replaceChildren();
     }
@@ -167,6 +171,7 @@ window.RoveImage=(()=>{
             if(src.startsWith('data:')){
                 const key=role==='base'?g.localImage:role==='hover'?g.localHover:g.localPressed;
                 if(request?.key!==key){
+                    if(request?.timer!=null)clearTimeout(request.timer);
                     request?.layer?.remove();
                     loadLocal(entry,role,key,src);
                 }else if(request.loading){
@@ -177,6 +182,7 @@ window.RoveImage=(()=>{
                 continue;
             }
             if(request&&(request.src!==src||request.token!==token)){
+                if(request.timer!=null)clearTimeout(request.timer);
                 request.layer?.remove();
                 delete state.variants[role];
                 request=null;
@@ -184,7 +190,7 @@ window.RoveImage=(()=>{
             if(!src)continue;
             if(!request){
                 const loader=document.createElement('img');
-                request={role,src,token,loader,attempts:0,retryAt:0,sent:false};
+                request={role,src,token,loader,attempts:0,sent:false};
                 state.variants[role]=request;
                 loader.addEventListener('load',()=>{
                     render(entry,request);

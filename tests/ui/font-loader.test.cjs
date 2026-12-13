@@ -8,9 +8,15 @@ const element=()=>({style:{},dataset:{}}),flush=()=>new Promise(setImmediate);
 function fixture(load){
     let now=1000;const faces=new Set(),made=[];
     class FontFace{constructor(name,bytes,options){this.name=name;this.bytes=bytes;this.options=options;made.push(this);}async load(){return this;}}
-    const context=vm.createContext({window:{},document:{fonts:{add:f=>faces.add(f),delete:f=>faces.delete(f)}},FontFace,atob,Uint8Array,Date:{now:()=>now}});
+    const timers=new Map();let next=0;
+    const context=vm.createContext({window:{},document:{fonts:{add:f=>faces.add(f),delete:f=>faces.delete(f)}},FontFace,atob,Uint8Array,Date:{now:()=>now},
+        setTimeout:(fn,ms)=>{timers.set(++next,{fn,due:now+ms});return next;},
+        clearTimeout:id=>timers.delete(id)});
     vm.runInContext(source,context);const cache=new context.window.RoveFonts.FontCache(load);
-    return {cache,faces,made,advance:n=>now+=n};
+    return {cache,faces,made,timers,advance:n=>{
+        now+=n;
+        for(const [id,timer] of timers)if(timer.due<=now){timers.delete(id);timer.fn();}
+    }};
 }
 test('loaded font bytes and actual descriptors become a DOM font family',async()=>{
     let calls=0;const f=fixture(async(kind,ref,w,s)=>{calls++;assert.equal(kind,'font');assert.equal(w,700);assert.equal(s,1);return response();});
@@ -46,6 +52,22 @@ test('failed requests retry with a bounded delay then stop',async()=>{
     f.cache.apply(e,d);await flush();f.cache.apply(e,d);assert.equal(e.dataset.fontStatus,'failed');assert.equal(calls,1);
     for(const elapsed of [1000,2000]){f.advance(elapsed);f.cache.apply(e,d);await flush();}
     f.advance(100000);f.cache.apply(e,d);await flush();assert.equal(calls,3);assert.equal(e.dataset.fontStatus,'failed');
+});
+test('a visible font retries without another frame while retired fonts cancel',async()=>{
+    let calls=0;
+    const f=fixture(async()=>{calls++;if(calls<3)throw Error('busy');return response();});
+    f.cache.apply(element(),font('First'));f.cache.apply(element(),font('Last'));
+    await flush();
+    assert.equal(f.timers.size,2);
+    f.cache.observe([{fontFace:font('Last')}]);
+    assert.equal(f.timers.size,1);
+    f.advance(999);await flush();assert.equal(calls,2);
+    f.advance(1);await flush();assert.equal(calls,3);
+    assert.equal(f.faces.size,1);assert.equal(f.timers.size,0);
+    f.cache.dispose();
+    const failed=fixture(async()=>{throw Error('busy')});
+    failed.cache.apply(element(),font());await flush();
+    failed.cache.clear();assert.equal(failed.timers.size,0);
 });
 test('malformed responses never enter the browser font set',async()=>{
     for(const bad of [{}, {...response(),mime:'image/png'}, {...response(),style:3}, {...response(),weight:450}]){

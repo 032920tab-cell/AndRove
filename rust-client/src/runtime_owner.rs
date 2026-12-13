@@ -684,13 +684,23 @@ impl Runtime {
                 .get_mut("frame")
                 .ok_or("Runtime did not return a frame")?
                 .take();
-            let projection = project_frame(frame).map_err(|e| e.to_string())?;
-            self.render_sample = self
-                .render_sample
-                .checked_add(1)
-                .ok_or("Render sequence exhausted")?;
-            self.render_cache = Some((Instant::now(), self.render_sample, projection));
-            self.render_has_parts = parts;
+            // A new measurement need not mean a new image. Reuse only
+            // exactly equal, previously validated projections. Comparing
+            // the full value includes GUI edits, local assets, effects,
+            // input focus and the received sequence (not just part poses).
+            let same = parts == self.render_has_parts
+                && self.render_cache.as_ref().is_some_and(|(_, _, old)| old.frame() == &frame);
+            if same {
+                self.render_cache.as_mut().unwrap().0 = Instant::now();
+            } else {
+                let projection = project_frame(frame).map_err(|e| e.to_string())?;
+                self.render_sample = self
+                    .render_sample
+                    .checked_add(1)
+                    .ok_or("Render sequence exhausted")?;
+                self.render_cache = Some((Instant::now(), self.render_sample, projection));
+                self.render_has_parts = parts;
+            }
         }
         let (at, sample, projection) = self.render_cache.as_ref().unwrap();
         if after == Some(*sample) {
@@ -1055,6 +1065,49 @@ mod tests {
         let second = runtime.render(first["sample"].as_u64()).unwrap();
         assert_eq!(second["unchanged"], true);
         assert_eq!(runtime.summary()["live_game_session"], false);
+    }
+
+    #[test]
+    fn identical_preview_resamples_stay_small_but_local_edits_reach_every_viewer() {
+        let mut runtime = Runtime::new(fixture(), 32).unwrap();
+        let expire = |vm: &mut Runtime| vm.render_cache.as_mut().unwrap().0 -= Duration::from_secs(1);
+        let first = runtime.render(None).unwrap();
+        let sample = first["sample"].as_u64();
+        expire(&mut runtime);
+        let second = runtime.render(sample).unwrap();
+        assert_eq!(second["unchanged"], true);
+        assert_eq!(second["sample"], first["sample"]);
+        assert!(second.get("frame").is_none());
+        assert!(second.to_string().len() < 128);
+        assert_eq!(runtime.render(None).unwrap()["frame"], first["frame"]);
+        let setup = runtime
+            .call(json!({"op":"execute","timeout_ms":500,"source":r#"
+                local gui = Instance.new("ScreenGui",game:GetService("CoreGui"))
+                local label = Instance.new("TextLabel",gui)
+                label.Name = "LocalNotice"
+                label.Size = UDim2.fromOffset(90,20)
+                label.Text = "Changed"
+            "#}))
+            .unwrap();
+        successful(&setup).unwrap();
+        expire(&mut runtime);
+        let edited = runtime.render(sample).unwrap();
+        assert_ne!(edited["sample"], first["sample"]);
+        assert_eq!(edited["frame"]["sequence"], first["frame"]["sequence"]);
+        assert!(edited["frame"]["gui"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["name"] == "LocalNotice"));
+        assert_eq!(runtime.render(sample).unwrap()["frame"], edited["frame"]);
+        expire(&mut runtime);
+        let gui = runtime
+            .render_view(edited["sample"].as_u64(), false)
+            .unwrap();
+        assert_eq!(gui["frame"]["parts"], json!([]));
+        let full = runtime.render(gui["sample"].as_u64()).unwrap();
+        assert_ne!(full["sample"], gui["sample"]);
+        assert_eq!(full["frame"], edited["frame"]);
     }
 
     #[test]

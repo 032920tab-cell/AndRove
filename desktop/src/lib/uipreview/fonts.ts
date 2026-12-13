@@ -16,7 +16,7 @@ interface Entry {
   font: { family: string; weight: number; style: number };
   status: "pending" | "ready" | "failed";
   attempts: number;
-  retryAt?: number;
+  timer?: number;
   face?: globalThis.FontFace;
   name?: string;
   bytes?: number;
@@ -50,6 +50,7 @@ export class FontCache {
     }
     for (const [id, entry] of this.entries) {
       if (!visible.has(id)) {
+        if (entry.timer != null) window.clearTimeout(entry.timer);
         if (entry.face) document.fonts.delete(entry.face);
         this.bytes -= entry.bytes || 0;
         this.entries.delete(id);
@@ -71,11 +72,6 @@ export class FontCache {
     if (!entry && !this.disposed && this.entries.size < 64) {
       entry = { font, status: "pending", attempts: 0 };
       this.entries.set(id, entry);
-      this.queue.push({ id, entry, epoch: this.epoch });
-      this.pump();
-    }
-    if (entry?.status === "failed" && entry.attempts < 3 && Date.now() >= (entry.retryAt ?? 0) && !this.disposed) {
-      entry.status = "pending";
       this.queue.push({ id, entry, epoch: this.epoch });
       this.pump();
     }
@@ -120,7 +116,16 @@ export class FontCache {
       this.onChange();
     } catch {
       if (current()) {
-        Object.assign(entry, { status: "failed", retryAt: Date.now() + 1000 * 2 ** (entry.attempts - 1) });
+        entry.status = "failed";
+        if (entry.attempts < 3) {
+          entry.timer = window.setTimeout(() => {
+            if (!current()) return;
+            entry.timer = undefined;
+            entry.status = "pending";
+            this.queue.push({ id, entry, epoch });
+            this.pump();
+          }, 1000 * 2 ** (entry.attempts - 1));
+        }
         this.onChange();
       }
     }
@@ -129,7 +134,10 @@ export class FontCache {
   clear() {
     this.epoch++;
     this.queue = [];
-    for (const entry of this.entries.values()) if (entry.face) document.fonts.delete(entry.face);
+    for (const entry of this.entries.values()) {
+      if (entry.timer != null) window.clearTimeout(entry.timer);
+      if (entry.face) document.fonts.delete(entry.face);
+    }
     this.entries.clear();
     this.bytes = 0;
   }

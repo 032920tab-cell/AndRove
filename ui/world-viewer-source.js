@@ -86,7 +86,7 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},onPr
         if(destroyed)return;
         // Live preview receipts are immutable JSON. Tools editing a frame
         // in place keep the default behaviour and can resubmit that object.
-        if(immutableFrames&&!dirty&&lastFrame&&sameScene(data,lastFrame,mode)&&!assets.retryDue){
+        if(immutableFrames&&!dirty&&lastFrame&&sameScene(data,lastFrame,mode)){
             lastFrame=data;
             return;
         }

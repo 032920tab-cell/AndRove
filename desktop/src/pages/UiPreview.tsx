@@ -209,10 +209,11 @@ function Stage({ instance, mode }: { instance: Instance; mode: SizeMode }) {
       try {
         const reply = await call<RenderReply>("ui_render", sample == null ? { instance: id } : { instance: id, after: sample });
         if (disposed) return;
+        const recovered = failures > 0;
         failures = 0;
-        presented++;
         if (reply?.frame && (reply.sample == null || reply.sample !== sample)) {
           scene.update(reply.frame);
+          presented++;
           sample = typeof reply.sample === "number" ? reply.sample : null;
           const vp = reply.frame.viewport;
           const next = Array.isArray(vp) && vp[0] > 0 && vp[1] > 0 ? ([vp[0], vp[1]] as [number, number]) : null;
@@ -220,6 +221,11 @@ function Stage({ instance, mode }: { instance: Instance; mode: SizeMode }) {
           setStatus((s) => ({ ...s, objects: reply.frame!.gui?.length ?? 0, viewport: next, waiting: null, error: null }));
         } else if (reply?.pending || reply?.message) {
           setStatus((s) => ({ ...s, waiting: reply.message || "The client is preparing its screen…" }));
+        } else if (reply?.unchanged && sample != null) {
+          // A recovered static client can keep this sample indefinitely.
+          setStatus((s) => s.waiting || (recovered && s.error)
+            ? { ...s, waiting: null, error: recovered ? null : s.error }
+            : s);
         }
       } catch (e) {
         if (disposed) return;

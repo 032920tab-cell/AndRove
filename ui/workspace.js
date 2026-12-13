@@ -448,7 +448,7 @@ window.addEventListener("rove:workspace", () => {
             appendPaintedRect(layer,attrs,filled?'fill':'stroke',{gradient:stroke.gradient,width,height,color:stroke.color,opacity,padding});
         }
     }
-    function removeGuiEntry(entry){entry.image=null;entry.gradientFill?.remove();entry.textGradient?.remove();entry.borders?.remove();RoveText.remove(entry);}
+    function removeGuiEntry(entry){if(entry.image)RoveImage.clear(entry);entry.gradientFill?.remove();entry.textGradient?.remove();entry.borders?.remove();RoveText.remove(entry);}
     let guiEffects=null;
     function updateGui(frame) {
         fonts.observe(frame.gui);

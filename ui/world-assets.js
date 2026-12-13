@@ -7,7 +7,10 @@ export class WorldAssets {
         reference=reference.trim();
         const key=kind+':'+reference,entry=this.entries.get(key);
         if(entry){
-            if(entry.status==='failed'&&entry.retryAt&&Date.now()>=entry.retryAt){entry.status='pending';this.queue.push({key,kind,reference,attempt:entry.attempt+1});this.pump();}
+            if(entry.status==='failed'&&entry.retryReady){
+                entry.status='pending';
+                this.queue.push({key,kind,reference,attempt:entry.attempt+1});this.pump();
+            }
             if(!entry.value||kind!=='texture'||!linear&&!pixelated)return entry.value;
             // Fetch and decode once. A shared map can be a sharp color on
             // one surface and a smooth mask or a decal on another.
@@ -59,18 +62,22 @@ export class WorldAssets {
             this.bytes+=size;this.entries.set(key,{status:'ready',value});this.onChange();
         }catch(error){if(!this.disposed){
             const retry=attempt<3&&/busy|timeout|timed.?out|temporar|http[_ ]?(?:429|5\d\d)|fetch_failed/i.test(error.message);
-            this.entries.set(key,{status:'failed',value:null,error:error.message,attempt,retryAt:retry?Date.now()+attempt*2000:0});this.onChange();
+            const entry={status:'failed',value:null,error:error.message,attempt};
+            this.entries.set(key,entry);
+            // A static frame may never be resent. Ask the viewer to recheck
+            // its latest scene; get() retries only references still in use.
+            if(retry)entry.timer=setTimeout(()=>{
+                if(this.disposed||this.entries.get(key)!==entry)return;
+                entry.timer=null;entry.retryReady=true;this.onChange();
+            },attempt*2000);
+            this.onChange();
         }}
-    }
-    get retryDue(){
-        const now=Date.now();
-        for(const entry of this.entries.values())if(entry.retryAt&&now>=entry.retryAt)return true;
-        return false;
     }
     get stats(){let pending=0,failed=0,ready=0;for(const entry of this.entries.values()){pending+=entry.status==='pending';failed+=entry.status==='failed';ready+=entry.status==='ready';}return {pending,failed,ready};}
     dispose(){
         this.disposed=true;this.queue=[];
         for(const entry of this.entries.values()){
+            if(entry.timer!=null)clearTimeout(entry.timer);
             entry.value?.dispose();
             if(entry.variants)for(const texture of entry.variants.values())texture.dispose();
         }

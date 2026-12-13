@@ -17,6 +17,7 @@ window.RoveFonts=(()=>{
                 }
             }
             for(const [id,entry] of this.entries)if(!visible.has(id)){
+                if(entry.timer!=null)clearTimeout(entry.timer);
                 if(entry.face)document.fonts.delete(entry.face);this.bytes-=entry.bytes||0;this.entries.delete(id);
             }
         }
@@ -27,7 +28,6 @@ window.RoveFonts=(()=>{
             if(!font){element.dataset.fontStatus='unavailable';return;}
             const id=key(font);let entry=this.entries.get(id);
             if(!entry&&!this.disposed&&this.entries.size<64){entry={font,status:'pending',attempts:0};this.entries.set(id,entry);this.queue.push({id,entry,epoch:this.epoch});this.pump();}
-            if(entry?.status==='failed'&&entry.attempts<3&&Date.now()>=entry.retryAt&&!this.disposed){entry.status='pending';this.queue.push({id,entry,epoch:this.epoch});this.pump();}
             element.dataset.fontStatus=entry?.status||'limited';
             if(entry?.status==='ready')element.style.fontFamily='"'+entry.name+'", Arial, sans-serif';
         }
@@ -52,9 +52,25 @@ window.RoveFonts=(()=>{
                 await face.load();if(!current())return;
                 if(this.bytes+bytes.byteLength>32*1024*1024)throw Error('Font memory budget reached');
                 document.fonts.add(face);this.bytes+=bytes.byteLength;Object.assign(entry,{status:'ready',face,name,bytes:bytes.byteLength});this.onChange();
-            }catch(error){if(current()){Object.assign(entry,{status:'failed',retryAt:Date.now()+1000*2**(entry.attempts-1)});this.onChange();}}
+            }catch(error){
+                if(!current())return;
+                entry.status='failed';
+                if(entry.attempts<3)entry.timer=setTimeout(()=>{
+                    if(!current())return;
+                    entry.timer=null;entry.status='pending';
+                    this.queue.push({id,entry,epoch});this.pump();
+                },1000*2**(entry.attempts-1));
+                this.onChange();
+            }
         }
-        clear(){this.epoch++;this.queue=[];for(const entry of this.entries.values())if(entry.face)document.fonts.delete(entry.face);this.entries.clear();this.bytes=0;}
+        clear(){
+            this.epoch++;this.queue=[];
+            for(const entry of this.entries.values()){
+                if(entry.timer!=null)clearTimeout(entry.timer);
+                if(entry.face)document.fonts.delete(entry.face);
+            }
+            this.entries.clear();this.bytes=0;
+        }
         dispose(){this.clear();this.disposed=true;}
     }
     return {FontCache};

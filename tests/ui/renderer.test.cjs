@@ -240,6 +240,24 @@ test('visual assets deduplicate loads and contain failures without retry storms'
     for(let i=0;i<20;i++)assets.get('mesh','rbxassetid://1');assert.equal(calls,1);finish();
     await new Promise(resolve=>setImmediate(resolve));assert.equal(assets.stats.failed,1);assets.get('mesh','rbxassetid://1');assert.equal(calls,1);assets.dispose();
 });
+test('transient visual loads wake a static scene, deduplicate and cancel on disposal',async t=>{
+    const timers=new Map(),origSet=global.setTimeout,origClear=global.clearTimeout;
+    let next=0,calls=0,changes=0;
+    global.setTimeout=(fn,ms)=>{timers.set(++next,{fn,ms});return next;};
+    global.clearTimeout=id=>timers.delete(id);
+    t.after(()=>{global.setTimeout=origSet;global.clearTimeout=origClear;});
+    const assets=new WorldAssets(async()=>{calls++;throw Error('busy');},()=>{changes++;});
+    const read=()=>assets.get('mesh','rbxassetid://10');
+    read();await new Promise(setImmediate);
+    assert.equal(calls,1);assert.equal(changes,1);
+    read();assert.equal(calls,1);
+    const [[id,task]]=timers;timers.delete(id);assert.equal(task.ms,2000);
+    task.fn();assert.equal(changes,2);
+    read();read();await new Promise(setImmediate);
+    assert.equal(calls,2);assert.equal(timers.size,1);
+    assert.equal([...timers.values()][0].ms,4000);
+    assets.dispose();assert.equal(timers.size,0);
+});
 test('color, normal and sharp views share one visual asset decode and retire all samplers',async t=>{
     const origDocument=global.document,origBitmap=global.createImageBitmap;
     t.after(()=>{global.document=origDocument;global.createImageBitmap=origBitmap;});

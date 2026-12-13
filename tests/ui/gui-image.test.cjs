@@ -99,6 +99,32 @@ test('browser reports a decoded image once and drops stale loads after token cha
     apply(entry,replacement,null,send);
     assert.deepEqual(receipts.map(receipt=>receipt.token),['new']);
 });
+test('failed image receipts retry on a static screen and stop after clear or replacement',async()=>{
+    const timers=new Map();
+    let next=0,attempts=0;
+    context.setTimeout=(fn,ms)=>{timers.set(++next,{fn,ms});return next;};
+    context.clearTimeout=id=>timers.delete(id);
+    context.document={createElementNS:(_,tag)=>new Element(tag),createElement:tag=>new Element(tag)};
+    const {apply,clear}=context.window.RoveImage;
+    const entry={element:new Element('owner')};
+    const send=async()=>{attempts++;return false;};
+    const launch=async token=>{
+        apply(entry,{...atlas,id:'icon',image:'rbxassetid://1',imageLoadToken:token},null,send);
+        const loader=entry.image.variants.base.loader;
+        Object.assign(loader,{naturalWidth:100,naturalHeight:80});
+        loader.events.load();await new Promise(setImmediate);
+    };
+    await launch('a');
+    for(const delay of [250,500]){
+        const [[id,task]]=timers;
+        assert.equal(timers.size,1);assert.equal(task.ms,delay);
+        timers.delete(id);task.fn();await new Promise(setImmediate);
+    }
+    assert.equal(attempts,3);assert.equal(timers.size,0);
+    await launch('b');await launch('c');
+    assert.equal(timers.size,1);
+    clear(entry);assert.equal(timers.size,0);
+});
 test('alternate image loads and replacement leave the base image and receipt intact',()=>{
     const loaders=[];
     context.document={
