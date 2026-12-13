@@ -1499,6 +1499,26 @@ enum RayPrep {
 }
 
 impl RayCache {
+    /// Borrow the engine's existing broad phase for repeated navigation
+    /// queries. Rows without a reliable box (terrain, detailed meshes and
+    /// incomplete parts) stay in the candidate list for full validation.
+    pub(super) fn navigation_rows(world: &world::World) -> std::cell::Ref<'_, Self> {
+        Self::refresh(world);
+        world.ray_cache.borrow()
+    }
+
+    pub(super) fn navigation_candidates(
+        &self,
+        low: [f64; 3],
+        high: [f64; 3],
+    ) -> impl Iterator<Item = &str> {
+        let bounds = WorldAabb { low, high };
+        self.parts.iter().filter_map(move |part| {
+            (part.flags & PREP_POSE == 0 || bounds.overlaps_center_extents(part.pos, part.ext))
+                .then_some(part.id.as_ref())
+        })
+    }
+
     fn prep(world: &world::World, id: &str) -> Option<(PartClass, RayPrep)> {
         if !world.nodes.is_live(id) {
             return None;

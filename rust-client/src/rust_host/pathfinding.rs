@@ -1283,13 +1283,13 @@ impl NavWorld {
         let mut ws_memo: HashMap<String, bool> = HashMap::new();
         let mut is_basepart_cache: HashMap<String, bool> = HashMap::new();
 
-        // Reuse the modifier pass for links, with no extra world scan on ordinary maps.
+        // Cached class lists keep these passes independent of the size of
+        // the static map on repeated navigation queries.
         let mut part_modifiers: HashMap<String, ModifierInfo> = HashMap::new();
         let mut model_modifiers: HashMap<String, ModifierInfo> = HashMap::new();
         let mut link_ids = Vec::new();
-        for mod_id in world.nodes.matching_class_ids(|c| {
-            matches!(c, "PathfindingModifier" | "PathfindingLink")
-        }) {
+        let modifiers = world.nodes.class_ids_any(&["PathfindingModifier", "PathfindingLink"]);
+        for mod_id in modifiers.iter().map(String::as_str) {
             if !in_workspace_root(&world, mod_id, &workspace_id, &mut ws_memo) {
                 continue;
             }
@@ -1353,14 +1353,16 @@ impl NavWorld {
         // So an agent's own character never blocks its path.
         let character_roots: HashSet<String> = world
             .nodes
-            .matching_class_ids(|c| c == "Humanoid")
+            .class_ids("Humanoid")
+            .iter()
             .filter(|id| world.nodes.is_live(id))
             .filter_map(|id| world.nodes.live_parent(id))
             .filter(|parent| *parent != workspace_id)
             .collect();
         let mut character_memo: HashMap<String, bool> = HashMap::new();
 
-        for id in world.nodes.ids() {
+        let rows = super::geometry::RayCache::navigation_rows(&world);
+        for id in rows.navigation_candidates(expanded_bounds.low, expanded_bounds.high) {
             if solids.len() >= MAX_OBSTACLES_IN_QUERY {
                 break;
             }
@@ -1503,6 +1505,7 @@ impl NavWorld {
             }
         }
         let anchors = links::anchors(ctx, &workspace_id, &mut ws_memo, link_ids, params, query_bounds);
+        drop(rows);
         drop(world);
 
         let origin_x = expanded_bounds.low[0];
