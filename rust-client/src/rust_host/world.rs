@@ -2460,10 +2460,8 @@ fn validate_tags(values: &[Json], known: bool) -> Result<Vec<String>, String> {
 
 /// `node_property(node, key) == Some(value)`, without copying a script-set value.
 pub(crate) fn node_property_is(node: &Node, key: &str, value: &Json) -> bool {
-    match node.local_overrides.get(key) {
-        Some(current) => current == value,
-        None => node_property(node, key).as_ref() == Some(value),
-    }
+    node.local_overrides.matches(key, value)
+        .unwrap_or_else(|| node_property(node, key).as_ref() == Some(value))
 }
 
 pub(crate) fn node_property(node: &Node, key: &str) -> Option<Json> {

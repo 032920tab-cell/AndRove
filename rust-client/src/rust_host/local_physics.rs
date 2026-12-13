@@ -1538,6 +1538,20 @@ fn humanoid_has_local_intent(ctx: &world::WorldRef, hid: &str) -> bool {
     false
 }
 
+// A velocity probe should not pin a second JSON copy of every moving
+// body's velocities. An invalid override still masks any stored value.
+fn has_velocity(data: &world::NodeData, server_owned: bool) -> bool {
+    ["AssemblyLinearVelocity", "AssemblyAngularVelocity"].iter().any(|key| {
+        let fields = &data.local_overrides;
+        fields.packed_vector(key).or_else(|| {
+            let value = fields.get(key).or_else(|| {
+                if server_owned { None } else { data.properties.get(key) }
+            });
+            parse_vec3_any(value)
+        }).is_some_and(non_zero_vec3)
+    })
+}
+
 fn has_active_local_velocity_on_node(node: &world::Node) -> bool {
     if node.server_owned && node.local_revision == 0 {
         return false;
@@ -1552,53 +1566,15 @@ fn has_active_local_velocity_on_node(node: &world::Node) -> bool {
     } else if !world::class_chain(&node.class_name).iter().any(|class| class == "BasePart") {
         return false;
     }
-    for key in ["AssemblyLinearVelocity", "AssemblyAngularVelocity"] {
-        if let Some(ovr) = node.local_overrides.get(key) {
-            if parse_vec3_any(Some(ovr)).is_some_and(non_zero_vec3) {
-                return true;
-            }
-        } else if !node.server_owned {
-            if let Some(prop) = node.properties.get(key) {
-                if parse_vec3_any(Some(prop)).is_some_and(non_zero_vec3) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    has_velocity(node, node.server_owned)
 }
 
 fn part_has_active_local_velocity(ctx: &world::WorldRef, id: &str) -> bool {
     let w = ctx.borrow();
     if w.nodes.server_owned(id) == Some(true) {
-        w.nodes.local_data_matches(id, |data, _projected| {
-            if data.local_revision == 0 {
-                return false;
-            }
-            for key in ["AssemblyLinearVelocity", "AssemblyAngularVelocity"] {
-                if let Some(ovr) = data.local_overrides.get(key) {
-                    if parse_vec3_any(Some(ovr)).is_some_and(non_zero_vec3) {
-                        return true;
-                    }
-                }
-            }
-            false
-        })
+        w.nodes.local_data_matches(id, |data, _| data.local_revision != 0 && has_velocity(data, true))
     } else {
-        w.nodes.local_data_matches(id, |data, _projected| {
-            for key in ["AssemblyLinearVelocity", "AssemblyAngularVelocity"] {
-                if let Some(ovr) = data.local_overrides.get(key) {
-                    if parse_vec3_any(Some(ovr)).is_some_and(non_zero_vec3) {
-                        return true;
-                    }
-                } else if let Some(prop) = data.properties.get(key) {
-                    if parse_vec3_any(Some(prop)).is_some_and(non_zero_vec3) {
-                        return true;
-                    }
-                }
-            }
-            false
-        })
+        w.nodes.local_data_matches(id, |data, _| has_velocity(data, false))
     }
 }
 

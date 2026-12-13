@@ -146,6 +146,20 @@ impl Overrides {
         self.fields.get(key).map(Field::json)
     }
 
+    /// Checking if a script actually moved a part must not build and
+    /// retain four JSON trees per part. Noncanonical inputs still get
+    /// the ordinary JSON comparison (including tagged number handling).
+    pub(crate) fn matches(&self, key: &str, proposed: &Json) -> Option<bool> {
+        let field = self.fields.get(key)?;
+        let same = match field {
+            Field::Frame(f) => frame(proposed).map(|next| f.numbers == next),
+            Field::Vector(v) => vector(proposed).map(|next| v.numbers == next),
+            Field::Inline(v, _) => vector(proposed).map(|next| v.map(f64::from) == next),
+            Field::Raw(value) => Some(value == proposed),
+        };
+        Some(same.unwrap_or_else(|| field.json() == proposed))
+    }
+
     pub fn contains_key(&self, key: &str) -> bool {
         self.fields.contains_key(key)
     }
@@ -319,6 +333,30 @@ mod tests {
         assert!(matches!(f.fields.keys().next(), Some(Cow::Borrowed(_))));
         f.insert_ref("UserDefined", &json!("test"));
         assert!(matches!(f.fields.keys().last(), Some(Cow::Owned(_))));
+    }
+
+    #[test]
+    fn comparing_poses_does_not_expand_number_arrays() {
+        let mut f = Overrides::default();
+        let mut cf = json!({"$cframe":{"position":[1.,2.,3.],"rotation":ID}});
+        let mut speed = json!({"$vector3":[0.1,2.,-0.]});
+        f.insert_ref("CFrame", &cf);
+        f.insert_ref("AssemblyLinearVelocity", &speed);
+        f.write_vector("Position", [1., 2., 3.]);
+        assert_eq!(f.matches("CFrame", &cf), Some(true));
+        assert_eq!(f.matches("AssemblyLinearVelocity", &speed), Some(true));
+        assert_eq!(f.matches("Position", &speed), Some(false));
+        cf["$cframe"]["rotation"][0] = json!(-1.);
+        speed["$vector3"][0] = json!(0.2);
+        assert_eq!(f.matches("CFrame", &cf), Some(false));
+        assert_eq!(f.matches("AssemblyLinearVelocity", &speed), Some(false));
+        assert_eq!(f.matches("Missing", &speed), None);
+        assert!(f.fields.values().all(|field| match field {
+            Field::Frame(v) => v.encoded.get().is_none(),
+            Field::Vector(v) => v.encoded.get().is_none(),
+            Field::Inline(_, cell) => cell.get().is_none(),
+            Field::Raw(_) => false,
+        }));
     }
 
     #[test]
