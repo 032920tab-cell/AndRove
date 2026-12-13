@@ -106,13 +106,12 @@ fn angular_velocity_delta_from_impulse(
 ) -> mlua::Result<[f64; 3]> {
     // Accumulate rigid assembly inertia tensor about center of mass (with clean
     // cuboid fallback if a partial snapshot omits primitive shape/material).
-    let mut all = members.to_vec();
-    all.push(source.to_owned());
-    let mut total_mass = 0.0;
-    let mut center = [0.0; 3];
-    let mut cov = [[0.0; 3]; 3];
-
-    for part in &all {
+    let mut combined = assembly_inertia::Accumulator::default();
+    for part in members
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(source))
+    {
         if part != source
             && world::get_property(ctx, part, "Massless")
                 .ok()
@@ -141,111 +140,17 @@ fn angular_velocity_delta_from_impulse(
             .filter(|s| s.iter().all(|v| v.is_finite() && *v > 0.0))
             .unwrap_or([4.0, 1.0, 2.0]);
         let shape = part_mass_properties::shape(ctx, part).unwrap_or(1);
-        let mut local_c = [[0.0; 3]; 3];
-        let mut local_offset = [0.0; 3];
-        match shape {
-            0 => {
-                let r = s[0].min(s[1]).min(s[2]) / 2.0;
-                for i in 0..3 {
-                    local_c[i][i] = r * r / 5.0;
-                }
-            }
-            2 => {
-                let r = s[1].min(s[2]) / 2.0;
-                local_c[0][0] = s[0] * s[0] / 12.0;
-                local_c[1][1] = r * r / 4.0;
-                local_c[2][2] = r * r / 4.0;
-            }
-            3 => {
-                local_offset = [0.0, -s[1] / 6.0, s[2] / 6.0];
-                local_c[0][0] = s[0] * s[0] / 12.0;
-                local_c[1][1] = s[1] * s[1] / 18.0;
-                local_c[2][2] = s[2] * s[2] / 18.0;
-                local_c[1][2] = s[1] * s[2] / 36.0;
-                local_c[2][1] = local_c[1][2];
-            }
-            _ => {
-                local_c[0][0] = s[0] * s[0] / 12.0;
-                local_c[1][1] = s[1] * s[1] / 12.0;
-                local_c[2][2] = s[2] * s[2] / 12.0;
-            }
-        }
         let (pos, rot) = world::get_property(ctx, part, "CFrame")
             .ok()
             .and_then(|cf| read_frame(&cf).ok())
             .map(|f| (f.position, f.rotation))
-            .unwrap_or(([0.0; 3], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]));
-        let world_pos = [
-            pos[0] + rot[0] * local_offset[0] + rot[1] * local_offset[1] + rot[2] * local_offset[2],
-            pos[1] + rot[3] * local_offset[0] + rot[4] * local_offset[1] + rot[5] * local_offset[2],
-            pos[2] + rot[6] * local_offset[0] + rot[7] * local_offset[1] + rot[8] * local_offset[2],
-        ];
-        let world_c: [[f64; 3]; 3] = std::array::from_fn(|i| {
-            std::array::from_fn(|j| {
-                (0..3)
-                    .flat_map(|a| (0..3).map(move |b| rot[3 * i + a] * local_c[a][b] * rot[3 * j + b]))
-                    .sum()
-            })
-        });
-        let next_mass = total_mass + mass;
-        let delta = [
-            world_pos[0] - center[0],
-            world_pos[1] - center[1],
-            world_pos[2] - center[2],
-        ];
-        let w_parallel = mass * (total_mass / next_mass);
-        for i in 0..3 {
-            for j in 0..3 {
-                cov[i][j] += w_parallel * delta[i] * delta[j] + mass * world_c[i][j];
-            }
-        }
-        for i in 0..3 {
-            center[i] += delta[i] * (mass / next_mass);
-        }
-        total_mass = next_mass;
+            .unwrap_or(([0.0; 3], [1., 0., 0., 0., 1., 0., 0., 0., 1.]));
+        combined.add(mass, s, shape, pos, rot)?;
     }
-
-    if total_mass <= 0.0 || !total_mass.is_finite() {
-        return Ok([0.0; 3]);
-    }
-    let tensor: [[f64; 3]; 3] = std::array::from_fn(|i| {
-        std::array::from_fn(|j| {
-            if i == j {
-                (0..3).filter(|k| *k != i).map(|k| cov[k][k]).sum()
-            } else {
-                -cov[i][j]
-            }
-        })
-    });
-
-    // Solve I * d_omega = impulse via scaled Cholesky decomposition.
-    let scale = tensor.iter().flatten().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-    if scale <= 0.0 || !scale.is_finite() {
-        return Ok([0.0; 3]);
-    }
-    let mut l = [[0.0; 3]; 3];
-    for i in 0..3 {
-        for j in 0..=i {
-            let v = tensor[i][j] / scale - (0..j).map(|k| l[i][k] * l[j][k]).sum::<f64>();
-            l[i][j] = if i == j {
-                if v <= 0.0 || !v.is_finite() {
-                    return Err(err("assembly inertia is not positive definite"));
-                }
-                v.sqrt()
-            } else {
-                v / l[j][j]
-            };
-        }
-    }
-    let mut y = [0.0; 3];
-    for i in 0..3 {
-        y[i] = (impulse[i] / scale - (0..i).map(|j| l[i][j] * y[j]).sum::<f64>()) / l[i][i];
-    }
-    let mut x = [0.0; 3];
-    for i in (0..3).rev() {
-        x[i] = (y[i] - (i + 1..3).map(|j| l[j][i] * x[j]).sum::<f64>()) / l[i][i];
-    }
-    Ok(x)
+    let Ok(inertia) = combined.finish() else {
+        return Ok([0.; 3]);
+    };
+    assembly_inertia::solve(inertia.tensor, impulse)
 }
 
 fn current_motion_or_zero(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<[f64; 3]> {

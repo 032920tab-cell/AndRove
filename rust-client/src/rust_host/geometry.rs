@@ -16,7 +16,7 @@ mod apply_mesh;
 #[path = "terrain_materials.rs"]
 mod terrain_materials;
 #[path = "assembly_inertia.rs"]
-mod assembly_inertia;
+pub(super) mod assembly_inertia;
 #[path = "part_velocity.rs"]
 mod part_velocity;
 #[path = "part_grounded.rs"]

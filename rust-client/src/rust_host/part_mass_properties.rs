@@ -384,7 +384,7 @@ pub(super) fn mesh_center(ctx: &WorldRef, id: &str) -> Option<[f64; 3]> {
         if c.is_finite() { c as f64 } else { 0. }
     }))
 }
-pub(super) fn shape(ctx: &WorldRef, id: &str) -> mlua::Result<i64> {
+pub(in crate::rust_host) fn shape(ctx: &WorldRef, id: &str) -> mlua::Result<i64> {
     let class = ctx
         .borrow()
         .nodes

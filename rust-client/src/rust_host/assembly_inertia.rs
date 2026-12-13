@@ -115,7 +115,7 @@ fn tensor(ctx: &WorldRef, id: &str) -> mlua::Result<Option<Matrix>> {
         }
     }
     let root = mass_assembly_root(ctx, &members, id)?;
-    let (mut total, mut center, mut covariance) = (0., [0.; 3], [[0.; 3]; 3]);
+    let mut combined = Accumulator::default();
     for part in members
         .iter()
         .map(String::as_str)
@@ -126,7 +126,6 @@ fn tensor(ctx: &WorldRef, id: &str) -> mlua::Result<Option<Matrix>> {
         }
         let size = part_mass_properties::size(ctx, part)?;
         let shape = part_mass_properties::shape(ctx, part)?;
-        let (local, c) = primitive(size, shape)?;
         let mass = part_mass_properties::read(ctx, part)?;
         if mass == 0. {
             continue;
@@ -140,43 +139,79 @@ fn tensor(ctx: &WorldRef, id: &str) -> mlua::Result<Option<Matrix>> {
         {
             return Err(err("assembly inertia requires a finite CFrame"));
         }
-        let position = add3(frame.position, transform(frame.rotation, local));
-        let world_c = rotate(c, frame.rotation);
-        let next = total + mass;
-        let delta = sub3(position, center);
-        // Online parallel-axis accumulation avoids storing every member tensor
-        // and avoids subtracting large world-origin second moments.
-        outer_add(&mut covariance, delta, mass * (total / next));
-        for i in 0..3 {
-            for j in 0..3 {
-                covariance[i][j] += mass * world_c[i][j];
-            }
-        }
-        center = add3(center, scale3(delta, mass / next));
-        total = next;
+        combined.add(mass, size, shape, frame.position, frame.rotation)?;
     }
-    if !total.is_finite() || total <= 0. {
-        return Err(err("assembly inertia requires positive finite mass"));
-    }
-    let tensor: Matrix = std::array::from_fn(|i| {
-        std::array::from_fn(|j| {
-            if i == j {
-                (0..3).filter(|k| *k != i).map(|k| covariance[k][k]).sum()
-            } else {
-                -covariance[i][j]
-            }
-        })
-    });
-    if tensor.iter().flatten().any(|v| !v.is_finite()) {
-        return Err(err("assembly inertia exceeds finite range"));
-    }
-    Ok(Some(tensor))
+    Ok(Some(combined.finish()?.tensor))
 }
 
-fn multiply(m: Matrix, v: [f64; 3]) -> [f64; 3] {
+/// Incremental parallel-axis accumulation in any single reference frame.
+/// Used for public mass conversions, instantaneous impulses and simulation.
+#[derive(Default)]
+pub(in crate::rust_host) struct Accumulator {
+    mass: f64,
+    center: [f64; 3],
+    covariance: Matrix,
+}
+
+pub(in crate::rust_host) struct Inertia {
+    pub center: [f64; 3],
+    pub tensor: Matrix,
+}
+
+impl Accumulator {
+    pub(in crate::rust_host) fn add(
+        &mut self,
+        mass: f64,
+        size: [f64; 3],
+        shape: i64,
+        pos: [f64; 3],
+        rot: [f64; 9],
+    ) -> mlua::Result<()> {
+        let (local, c) = primitive(size, shape)?;
+        let position = add3(pos, transform(rot, local));
+        let rotated = rotate(c, rot);
+        let next = self.mass + mass;
+        let delta = sub3(position, self.center);
+        outer_add(&mut self.covariance, delta, mass * (self.mass / next));
+        for (row, other) in self.covariance.iter_mut().zip(rotated) {
+            for (v, d) in row.iter_mut().zip(other) {
+                *v += mass * d;
+            }
+        }
+        self.center = add3(self.center, scale3(delta, mass / next));
+        self.mass = next;
+        Ok(())
+    }
+
+    pub(in crate::rust_host) fn finish(self) -> mlua::Result<Inertia> {
+        let Self {
+            mass,
+            center,
+            covariance,
+        } = self;
+        if !mass.is_finite() || mass <= 0. {
+            return Err(err("assembly inertia requires positive finite mass"));
+        }
+        let tensor: Matrix = std::array::from_fn(|i| {
+            std::array::from_fn(|j| {
+                if i == j {
+                    (0..3).filter(|k| *k != i).map(|k| covariance[k][k]).sum()
+                } else {
+                    -covariance[i][j]
+                }
+            })
+        });
+        if tensor.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(err("assembly inertia exceeds finite range"));
+        }
+        Ok(Inertia { center, tensor })
+    }
+}
+
+pub(in crate::rust_host) fn multiply(m: Matrix, v: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|i| dot3(m[i], v))
 }
-fn solve(m: Matrix, rhs: [f64; 3]) -> mlua::Result<[f64; 3]> {
+pub(in crate::rust_host) fn solve(m: Matrix, rhs: [f64; 3]) -> mlua::Result<[f64; 3]> {
     let scale = m.iter().flatten().fold(0f64, |a, v| a.max(v.abs()));
     if scale == 0. {
         return Err(err("assembly inertia is singular"));
