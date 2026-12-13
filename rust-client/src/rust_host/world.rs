@@ -299,6 +299,7 @@ pub struct World {
     pub(crate) curve_state: super::curves::CurveState,
     pub(super) assets: super::editable::Assets,
     pub(super) visuals: super::visual_effects::Preview,
+    pub(super) fingers: super::playback::finger_controls::State,
     /// Per-world only. An Actor fork can have a different receipt order.
     pub(super) preview_parts: RefCell<Option<Box<super::gui::PartOrder>>>,
     /// StyleRule values, rule lists and the styles applied to GuiObjects.
@@ -603,6 +604,7 @@ impl World {
             curve_state: self.curve_state.clone(),
             assets: self.assets.clone(),
             visuals: self.visuals.clone(),
+            fingers: self.fingers.clone(),
             preview_parts: Default::default(),
             styling: self.styling.clone(),
             sequence: self.sequence,
@@ -1082,6 +1084,7 @@ impl World {
             curve_state: super::curves::CurveState::default(),
             assets: Default::default(),
             visuals: Default::default(),
+            fingers: Default::default(),
             preview_parts: Default::default(),
             styling: Default::default(),
             sequence,
@@ -7469,6 +7472,7 @@ pub fn clone_instance_tree(
         }
     }
     super::styling::record_clone(lua, ctx, &id_map)?;
+    ctx.borrow_mut().fingers.copy(&id_map);
     for node in clones {
         let record = world_model_scale::clone_record(
             &node,
@@ -7610,6 +7614,7 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
         w.assets.remove(id);
         w.visuals.remove(id);
         w.styling.remove(id);
+        w.fingers.remove(id);
     }
     if actor_internal_revision {
         mutation["_base_local_revisions"] = Json::Object(base_revisions);

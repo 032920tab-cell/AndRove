@@ -33,6 +33,8 @@ mod animation_clip;
 mod animation_poses;
 #[path = "rig_description.rs"]
 mod rig_description;
+#[path = "finger_controls.rs"]
+pub(super) mod finger_controls;
 #[path = "animation_registration.rs"]
 mod animation_registration;
 #[path = "content_status.rs"]
@@ -3244,6 +3246,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     super::signals::install(lua, ctx)?;
     animation_poses::ik::install(ctx);
     rig_description::install(ctx);
+    finger_controls::install(ctx);
     world::register_method(ctx, "TweenService", "Create", tween_create);
     world::register_method(ctx, "TweenService", "GetValue", tween_get_value);
     world::register_method(ctx, "TweenService", "SmoothDamp", super::smooth_damp::smooth_damp);
