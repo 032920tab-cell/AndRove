@@ -5392,7 +5392,7 @@ pub(crate) mod terrain_voxels {
     mod channels;
     mod regions;
 
-    const CELL_SIZE: f64 = 4.0;
+    pub(crate) const CELL_SIZE: f64 = 4.0;
     const HALF_CELL: f64 = 2.0;
     const MAX_TERRAIN_CELLS: usize = 65_536;
     const MAX_READ_WRITE_CELLS: usize = 32_768;
@@ -5712,6 +5712,27 @@ pub(crate) mod terrain_voxels {
                 }
             }
         }
+    }
+
+    /// Visit occupied cells directly in the query box. Navigation uses the
+    /// same grid as collision queries but can also traverse water at a cost.
+    pub(crate) fn visit_navigation_cells(
+        ctx: &WorldRef,
+        terrain_id: &str,
+        min: [f64; 3],
+        max: [f64; 3],
+        mut visit: impl FnMut([i32; 3], i32),
+    ) {
+        with_grid(ctx, terrain_id, |grid| {
+            if let Some(grid) = grid {
+                for_each_cell_in_grid_aabb(grid, min, max, |cell, voxel| {
+                    if voxel.occupancy > 0 && voxel.material != MATERIAL_AIR {
+                        visit(cell, voxel.material);
+                    }
+                    true
+                });
+            }
+        });
     }
 
     /// Return `(min, max)` world-space `[f64; 3]` AABBs of solid (non-Air, non-Water)

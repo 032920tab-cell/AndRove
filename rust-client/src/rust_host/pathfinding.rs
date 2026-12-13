@@ -5,6 +5,8 @@
 
 #[path = "pathfinding_links.rs"]
 mod links;
+#[path = "pathfinding_terrain.rs"]
+mod terrain;
 
 use super::{
     cframe::CFrameValue,
@@ -1359,6 +1361,7 @@ impl NavWorld {
                 if !in_workspace_root(&world, id, &workspace_id, &mut ws_memo) {
                     continue;
                 }
+                terrain::collect(ctx, id, &params.costs, expanded_bounds, &mut solids)?;
                 Self::collect_terrain(
                     &world,
                     id,

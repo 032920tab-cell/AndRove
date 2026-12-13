@@ -1,0 +1,116 @@
+//! Convert script-edited terrain into bounded navigation boxes. Do not expand
+//! a large flat field into an obstacle (and bucket entries) for every voxel.
+use super::super::geometry::terrain_voxels::{visit_navigation_cells, CELL_SIZE};
+use super::*;
+
+#[derive(Copy, Clone)]
+struct Run {
+    low: [i32; 3],
+    high: [i32; 3], // inclusive
+    material: i32,
+}
+
+// Only combine face-adjacent boxes whose other two axes and materials match.
+// This preserves tunnels, holes, overhanging floors and material boundaries.
+fn coalesce(runs: &mut Vec<Run>, axis: usize) {
+    let a = (axis + 1) % 3;
+    let b = (axis + 2) % 3;
+    let key = |r: &Run| (r.low[a], r.low[b], r.high[a], r.high[b], r.material);
+    runs.sort_unstable_by_key(|r| (key(r), r.low[axis]));
+    runs.dedup_by(|next, prev| {
+        if key(next) == key(prev) && prev.high[axis].checked_add(1) == Some(next.low[axis]) {
+            prev.high[axis] = next.high[axis];
+            true
+        } else {
+            false
+        }
+    });
+}
+
+pub(super) fn collect(
+    ctx: &WorldRef,
+    id: &str,
+    costs: &HashMap<String, f64>,
+    bounds: Bounds,
+    solids: &mut Vec<SolidObstacle>,
+) -> Option<()> {
+    let mut runs = Vec::new();
+    visit_navigation_cells(ctx, id, bounds.low, bounds.high, |p, material| {
+        runs.push(Run {
+            low: p,
+            high: p,
+            material,
+        });
+    });
+    if runs.is_empty() {
+        return Some(());
+    }
+    for axis in [0, 2, 1] {
+        coalesce(&mut runs, axis);
+    }
+    if solids.len() + runs.len() > MAX_OBSTACLES_IN_QUERY {
+        return None;
+    }
+    let materials = material_names();
+    for run in runs {
+        let low = run.low.map(|n| n as f64 * CELL_SIZE);
+        let high = run.high.map(|n| (n as f64 + 1.) * CELL_SIZE);
+        let material = materials.get(&(run.material as i64)).map(String::as_str);
+        solids.push(SolidObstacle {
+            bounds: Bounds { low, high },
+            geom: ShapeGeometry::AxisAlignedYBox {
+                center: std::array::from_fn(|i| (low[i] + high[i]) * 0.5),
+                half: std::array::from_fn(|i| (high[i] - low[i]) * 0.5),
+                rot_xz: [1., 0., 0., 1.],
+            },
+            cost_mult: resolve_cost(costs, "", material),
+            label: String::new(),
+            is_truss: false,
+        });
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn pathfinding_coalesces_dense_terrain_without_filling_caves_or_material_seams() {
+        let mut runs = Vec::new();
+        let mut original = BTreeMap::new();
+        for x in -24..24 {
+            for y in -8..8 {
+                for z in -16..16 {
+                    if y >= -4 && y < 4 && z >= -6 && z < 6 {
+                        continue; // a tunnel along the X axis
+                    }
+                    let material = if x < 0 { 1280 } else { 896 };
+                    let p = [x, y, z];
+                    original.insert(p, material);
+                    runs.push(Run {
+                        low: p,
+                        high: p,
+                        material,
+                    });
+                }
+            }
+        }
+        assert!(runs.len() > MAX_OBSTACLES_IN_QUERY);
+        for axis in [0, 2, 1] {
+            coalesce(&mut runs, axis);
+        }
+        assert_eq!(runs.len(), 8);
+        for run in runs {
+            for x in run.low[0]..=run.high[0] {
+                for y in run.low[1]..=run.high[1] {
+                    for z in run.low[2]..=run.high[2] {
+                        assert_eq!(original.remove(&[x, y, z]), Some(run.material));
+                    }
+                }
+            }
+        }
+        assert!(original.is_empty());
+    }
+}

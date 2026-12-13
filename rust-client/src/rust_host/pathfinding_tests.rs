@@ -798,6 +798,50 @@ fn pathfinding_links_compete_with_walks_and_service_paths() -> mlua::Result<()> 
 }
 
 #[test]
+fn pathfinding_sees_terrain_edits_material_costs_and_carved_gaps() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(
+        r#"
+        local t = workspace.Terrain
+        local pfs = game:GetService("PathfindingService")
+        local path = pfs:CreatePath({AgentCanJump=false, Costs={Rock=math.huge, Water=math.huge}})
+        local a, b = Vector3.new(-24, 1, 0), Vector3.new(24, 1, 0)
+        local function reaches(expected)
+            path:ComputeAsync(a,b)
+            assert(path.Status == (if expected then Enum.PathStatus.Success else Enum.PathStatus.NoPath),
+                "unexpected terrain route: "..tostring(path.Status))
+        end
+        local floor = CFrame.new(0,-2,0)
+        t:FillBlock(floor, Vector3.new(64,4,16), Enum.Material.Grass)
+        assert(t:CountCells() == 64)
+        reaches(true)
+        assert(path:GetWaypoints()[1].Position.Y == 0)
+        assert(path:CheckOcclusionAsync(1) == -1)
+        local function bridge(mat)
+            t:FillBlock(floor, Vector3.new(16,4,16), mat)
+        end
+        bridge(Enum.Material.Air)
+        assert(path:CheckOcclusionAsync(1) > 1)
+        reaches(false)
+        bridge(Enum.Material.Rock)
+        reaches(false)
+        assert(pfs:FindPathAsync(a,b).Status == Enum.PathStatus.Success)
+        bridge(Enum.Material.Water)
+        reaches(false)
+        assert(pfs:FindPathAsync(a,b).Status == Enum.PathStatus.Success)
+        bridge(Enum.Material.Grass)
+        reaches(true)
+        t:FillBlock(CFrame.new(0,6,0), Vector3.new(8,12,16), Enum.Material.Sand)
+        assert(path:CheckOcclusionAsync(1) > 1)
+        reaches(false)
+        t:Clear()
+        reaches(false)
+        "#,
+    )
+    .exec()
+}
+
+#[test]
 fn check_occlusion_async_fires_blocked_and_unblocked_signals() -> mlua::Result<()> {
     let (lua, _world, sched) = setup();
     lua.load(
