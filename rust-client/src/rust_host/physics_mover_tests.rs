@@ -739,3 +739,58 @@ fn replacing_the_world_in_place_resets_motion_and_old_contacts() {
     assert_eq!(state.world_uid, ctx.borrow().uid);
     assert!(ctx.borrow().method_names.contains("StepPhysics"));
 }
+
+#[test]
+fn passive_bounds_are_lazy_and_reused_between_filtered_steps() {
+    let (lua, ctx, _sched) = tests::setup_world(vec![]);
+    lua.load(
+        r#"
+        workspace.Gravity=0
+        parts={}
+        for i=1,128 do
+            local p=Instance.new("Part",workspace)
+            p.CanCollide=false
+            p.CanTouch=i~=5
+            p.CFrame=CFrame.new(10*i,100,0)
+            parts[i]=p
+        end
+        workspace:StepPhysics(1/60)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    let state = ensure_state(&lua);
+    let count = || {
+        state
+            .borrow()
+            .scene
+            .as_ref()
+            .unwrap()
+            .passive_bounds
+            .borrow()
+            .len()
+    };
+    assert_eq!(count(), 0);
+    lua.load("workspace:StepPhysics(1/60,{parts[2]})")
+        .exec()
+        .unwrap();
+    assert_eq!(count(), 126);
+    for _ in 0..4 {
+        lua.load(
+            r#"
+            parts[5].CanTouch=true
+            parts[1].CFrame=parts[2].CFrame
+            workspace:StepPhysics(1/60,{parts[1]})
+            assert(parts[1]:GetTouchingParts()[1]==parts[2])
+            parts[5].CanTouch=false
+            parts[1].CFrame=CFrame.new(10,100,0)
+            workspace:StepPhysics(1/60,{parts[2]})
+            assert(#parts[2]:GetTouchingParts()==0)
+        "#,
+        )
+        .exec()
+        .unwrap();
+        assert_eq!(count(), 128);
+    }
+    assert_eq!(ctx.borrow().nodes.class_count(&["Part"]), 129);
+}

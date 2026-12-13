@@ -213,6 +213,9 @@ struct Scene {
     // one full index for each sensor. Update only the affected block.
     triggers: Vec<(u32, u32)>,
     dynamic: Vec<DynamicPart>,
+    // Rows allocated only on the first passive touch read. Invalidating a
+    // part keeps its row, so alternate activation can't grow the table.
+    passive_bounds: RefCell<Vec<Aabb3>>,
     sparse: Vec<Arc<str>>,
 }
 
@@ -300,7 +303,8 @@ struct DynamicPart {
     index: usize,
     velocity: Cell<Option<bool>>,
     aliases: Cell<Option<u8>>,
-    touch: Cell<Option<Option<Aabb3>>>,
+    touch: Cell<Option<bool>>,
+    touch_row: Cell<u32>, // 1-based, zero until a bound is needed
     // Zero denotes a cold entry. A computed mass is always finite and positive.
     mass: Cell<f64>,
 }
@@ -319,16 +323,31 @@ impl DynamicPart {
         })
     }
 
-    fn touch_bounds(&self, ctx: &world::WorldRef, id: &str) -> Option<Aabb3> {
-        self.touch.get().unwrap_or_else(|| {
-            let bounds = if read_bool(ctx, id, "CanTouch") == Some(false) {
-                None
-            } else {
-                part_world_aabb(ctx, id)
+    fn touch_bounds(&self, ctx: &world::WorldRef, id: &str, rows: &mut Vec<Aabb3>) -> Option<Aabb3> {
+        let row = self.touch_row.get() as usize;
+        match self.touch.get() {
+            Some(false) => return None,
+            Some(true) => return Some(rows[row - 1]),
+            None => {}
+        }
+        let bounds = (read_bool(ctx, id, "CanTouch") != Some(false))
+            .then(|| part_world_aabb(ctx, id))
+            .flatten();
+        let Some(bounds) = bounds else {
+            self.touch.set(Some(false));
+            return None;
+        };
+        if row == 0 {
+            let Ok(next) = u32::try_from(rows.len() + 1) else {
+                return Some(bounds);
             };
-            self.touch.set(Some(bounds));
-            bounds
-        })
+            self.touch_row.set(next);
+            rows.push(bounds);
+        } else {
+            rows[row - 1] = bounds;
+        }
+        self.touch.set(Some(true));
+        Some(bounds)
     }
 }
 
@@ -2669,10 +2688,11 @@ fn run_simulation(
     if !assemblies.is_empty() {
         let moving = assemblies.iter().filter(|asm| asm.can_touch).count();
         touch_candidates.reserve(moving);
+        let mut rows = scene.passive_bounds.borrow_mut();
         for part in passive_parts {
             let id = scan.parts[part.index].as_ref();
             if !visited_members.contains(id) {
-                if let Some(bounds) = part.touch_bounds(ctx, id) {
+                if let Some(bounds) = part.touch_bounds(ctx, id, &mut rows) {
                     touch_candidates.push(TouchCandidate { id, assembly_idx: None, bounds });
                 }
             }
@@ -6125,6 +6145,7 @@ mod tests {
         assert_eq!(table.rows.len(), 3);
         // One shared collider replaces a part read plus two per-frame copies.
         assert!(std::mem::size_of::<PartSlot>() <= 8);
+        assert!(std::mem::size_of::<DynamicPart>() <= 24);
         assert!(std::mem::size_of::<StaticCollider>() <= 80);
         // A nested step may reset the table without invalidating an outer contact.
         let outer = table.rows.clone();
