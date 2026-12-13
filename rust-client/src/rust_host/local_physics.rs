@@ -2301,7 +2301,6 @@ fn run_simulation(
 
     let scene = sample_scene(ctx, &scan, &mut state_rc.borrow_mut());
     let sampled_epoch = ctx.borrow().nodes.epoch();
-    let mut terrain_cells = Vec::new();
     let mut touch_candidates = Vec::<TouchCandidate>::new();
     let mut unanchored_candidates = Vec::<&str>::new();
     let mut passive_parts = Vec::<&DynamicPart>::new();
@@ -2405,71 +2404,13 @@ fn run_simulation(
     let mut water = physics_water::Water::new(ctx, &sparse_terrain_ids);
     let water_only = water.is_some() && sparse_terrain_ids.len() == 1
         && geometry::terrain_voxels::water::only_water(ctx, &sparse_terrain_ids[0]);
-    if !water_only && !sparse_terrain_ids.is_empty() && !unanchored_candidates.is_empty() {
-        let mut seen_cells = HashSet::<(usize, [i32; 3])>::new();
-        for cand_id in &unanchored_candidates {
-            if seen_cells.len() >= MAX_TERRAIN_CELLS {
-                break;
-            }
-            let Some((pos, rot)) = read_part_frame(ctx, cand_id) else {
-                continue;
-            };
-            let Some(size) = read_part_size(ctx, cand_id) else {
-                continue;
-            };
-            let ext = world_extents(&rot, [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5]);
-            let vel = read_vec3_prop(ctx, cand_id, "AssemblyLinearVelocity").unwrap_or([0.0; 3]);
-            let disp = [
-                vel[0] * dt,
-                vel[1] * dt - 0.5 * gravity * dt * dt,
-                vel[2] * dt,
-            ];
-            let margin = 12.0;
-            let q_min = [
-                pos[0].min(pos[0] + disp[0]) - ext[0] - margin,
-                pos[1].min(pos[1] + disp[1]) - ext[1] - margin,
-                pos[2].min(pos[2] + disp[2]) - ext[2] - margin,
-            ];
-            let mut q_max = [
-                pos[0].max(pos[0] + disp[0]) + ext[0] + margin,
-                pos[1].max(pos[1] + disp[1]) + ext[1] + margin,
-                pos[2].max(pos[2] + disp[2]) + ext[2] + margin,
-            ];
-            // A long explicit step can reach an overhead ledge outside
-            // the gravity-only sweep, even from zero initial velocity.
-            if water.is_some() {
-                let rise = physics_water::rise_speed(gravity).max(vel[1]);
-                q_max[1] = q_max[1].max(pos[1] + ext[1] + dt * rise + TOUCH_MARGIN);
-            }
-            for (t_idx, tid) in sparse_terrain_ids.iter().enumerate() {
-                let budget = MAX_TERRAIN_CELLS.saturating_sub(seen_cells.len()).min(256);
-                if budget == 0 {
-                    break;
-                }
-                for (min, max) in
-                    geometry::terrain_solid_aabb_near(ctx, Some(tid), q_min, q_max, budget)
-                {
-                    let cell_key = (
-                        t_idx,
-                        [
-                            (min[0] / 4.0).round() as i32,
-                            (min[1] / 4.0).round() as i32,
-                            (min[2] / 4.0).round() as i32,
-                        ],
-                    );
-                    if seen_cells.insert(cell_key) {
-                        terrain_cells.push(StaticCollider::terrain(tid, Aabb3 { min, max }));
-                        if seen_cells.len() >= MAX_TERRAIN_CELLS {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let sample_solid = !water_only && !sparse_terrain_ids.is_empty();
+    let mut terrain = compound::TerrainSweep {
+        terrain: &sparse_terrain_ids, wet: water.is_some(), dt, gravity,
+        seen: HashSet::new(), cells: Vec::new(),
+    };
 
     // Group unanchored candidates into rigid welded assemblies.
-    let colliders = Colliders { scene: &scene, terrain: &terrain_cells };
     let mut nearby = physics_walk::Nearby::default();
     let surface_rows = state_rc.borrow().surfaces.rows.clone();
     let mut visited_members = HashSet::<String>::new();
@@ -2580,14 +2521,19 @@ fn run_simulation(
                 };
                 total_mass += part_mass;
             }
-            let relative = if m == root_part {
-                Some(([0.; 3], IDENTITY_ROT))
+            let frame = if m == root_part {
+                Some((root_pos, root_rot))
             } else {
-                inv_root
-                    .zip(read_part_frame(ctx, m))
-                    .map(|(inv, (mp, mr))| compose_frame(inv.0, inv.1, mp, mr))
+                read_part_frame(ctx, m)
             };
-            if let Some((rel_pos, rel_rot)) = relative {
+            if let Some((mp, mr)) = frame {
+                if sample_solid && (can_collide || (hum_info.is_some() && m == root_part)) {
+                    terrain.sample(ctx, mp, mr, m_size, lin_vel);
+                }
+                let (rel_pos, rel_rot) = match inv_root {
+                    Some(inv) if m != root_part => compose_frame(inv.0, inv.1, mp, mr),
+                    _ => ([0.; 3], IDENTITY_ROT),
+                };
                 if part_mass > 0. {
                     if let Some(acc) = &mut inertia {
                         let shape = geometry::part_mass_properties::shape(ctx, m).unwrap_or(1);
@@ -2667,6 +2613,7 @@ fn run_simulation(
                 st.local_owned_humanoids.insert(hid.clone());
                 let ctrl = st.active_humanoids.entry(hid.clone()).or_default();
                 let initially_grounded = if !ctrl.initialized || settings.jump {
+                    let colliders = Colliders { scene: &scene, terrain: &terrain.cells };
                     let floor = nearby.standing(ctx, colliders, root_pos, root_half, foot_clearance,
                         character_id, &settings.params, |id| !no_collide.is_empty() && component().any(|m|
                             no_collide.get(m).is_some_and(|ids| ids.contains(id))));
@@ -2868,6 +2815,7 @@ fn run_simulation(
         }
     }
 
+    let colliders = Colliders { scene: &scene, terrain: &terrain.cells };
     let linked_sockets = physics_socket::linked(&mech_constraints);
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
     let substeps = ((dt / MAX_SUBSTEP_DT).ceil() as usize).clamp(1, max_substeps);
@@ -3489,7 +3437,7 @@ fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity
     }
 }
 
-fn integrate_rotation(asm: &mut SimulatedAssembly, h:f64) {
+fn integrate_rotation(asm: &mut SimulatedAssembly, h: f64) {
     // Clamp velocities to finite physical bounds.
     for v in &mut asm.lin_vel {
         if !v.is_finite() {

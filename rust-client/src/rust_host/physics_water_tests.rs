@@ -732,3 +732,22 @@ fn horizontal_weld_sweeps_stop_at_the_first_colliding_member() {
         near(base.Position.X,13)
     "#);
 }
+
+#[test]
+fn a_filtered_raft_still_sweeps_terrain_at_the_unselected_end() {
+    run(r#"
+        t:FillBlock(cf(0,24,0),v(96,32,16),Enum.Material.Water)
+        t:FillBlock(cf(22,26,2),v(4,4,4),Enum.Material.Rock)
+        local a = part(-22,17,.5)
+        local b = part(22,17,.5)
+        a.Position = v(-22,17,2)
+        b.Position = v(22,17,2)
+        a.RootPriority = 100
+        local weld = Instance.new("WeldConstraint",a)
+        weld.Part0, weld.Part1 = a,b
+        workspace:StepPhysics(1,{a})
+        near(a.Position.Y,23,.01)
+        near(b.Position.Y,23,.01)
+        near((a.Position-b.Position).Magnitude,44,.01)
+    "#);
+}

@@ -272,3 +272,78 @@ impl Shapes {
         (next, surface)
     }
 }
+
+/// Collect sparse solid cells while member positions are in hand. A
+/// StepPhysics filter names parts to activate, not the limits of the hull.
+pub(super) struct TerrainSweep<'a> {
+    pub(super) terrain: &'a [Arc<str>],
+    pub(super) wet: bool,
+    pub(super) dt: f64,
+    pub(super) gravity: f64,
+    pub(super) seen: HashSet<(usize, [i32; 3])>,
+    pub(super) cells: Vec<StaticCollider>,
+}
+
+impl TerrainSweep<'_> {
+    pub(super) fn sample(
+        &mut self,
+        ctx: &world::WorldRef,
+        pos: [f64; 3],
+        rot: [f64; 9],
+        size: [f64; 3],
+        vel: [f64; 3],
+    ) {
+        if self.seen.len() >= MAX_TERRAIN_CELLS {
+            return;
+        }
+        let (dt, gravity, wet, terrain) = (self.dt, self.gravity, self.wet, self.terrain);
+        let ext = world_extents(&rot, scale3(size, 0.5));
+        let disp = [
+            vel[0] * dt,
+            vel[1] * dt - 0.5 * gravity * dt * dt,
+            vel[2] * dt,
+        ];
+        let margin = 12.0;
+        let q_min = [
+            pos[0].min(pos[0] + disp[0]) - ext[0] - margin,
+            pos[1].min(pos[1] + disp[1]) - ext[1] - margin,
+            pos[2].min(pos[2] + disp[2]) - ext[2] - margin,
+        ];
+        let mut q_max = [
+            pos[0].max(pos[0] + disp[0]) + ext[0] + margin,
+            pos[1].max(pos[1] + disp[1]) + ext[1] + margin,
+            pos[2].max(pos[2] + disp[2]) + ext[2] + margin,
+        ];
+        // A long explicit step can reach an overhead ledge outside
+        // the gravity-only sweep, even from zero initial velocity.
+        if wet {
+            let rise = physics_water::rise_speed(gravity).max(vel[1]);
+            q_max[1] = q_max[1].max(pos[1] + ext[1] + dt * rise + TOUCH_MARGIN);
+        }
+        for (t_idx, tid) in terrain.iter().enumerate() {
+            let budget = MAX_TERRAIN_CELLS.saturating_sub(self.seen.len()).min(256);
+            if budget == 0 {
+                break;
+            }
+            for (min, max) in
+                geometry::terrain_solid_aabb_near(ctx, Some(tid), q_min, q_max, budget)
+            {
+                let cell_key = (
+                    t_idx,
+                    [
+                        (min[0] / 4.0).round() as i32,
+                        (min[1] / 4.0).round() as i32,
+                        (min[2] / 4.0).round() as i32,
+                    ],
+                );
+                if self.seen.insert(cell_key) {
+                    self.cells
+                        .push(StaticCollider::terrain(tid, Aabb3 { min, max }));
+                    if self.seen.len() >= MAX_TERRAIN_CELLS {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
