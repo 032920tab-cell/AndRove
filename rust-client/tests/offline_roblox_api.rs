@@ -73,6 +73,88 @@ fn tide_example_shares_one_painted_image_between_mesh_and_gui() {
     }
 }
 
+#[test]
+fn perihelion_draws_2d_and_3d_from_two_local_images_then_clears() {
+    let mut runtime = runtime();
+    let start = runtime
+        .call(json!({
+            "op": "execute",
+            "source": include_str!("../../examples/effects-orbit.luau"),
+            "timeout_ms": 2000,
+        }))
+        .unwrap();
+    successful(&start).unwrap();
+    let job = start["job_id"].as_u64().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let render = |runtime: &mut Runtime| {
+        let mut reply = runtime.call(json!({"op":"render","parts":true})).unwrap();
+        successful(&reply).unwrap();
+        let projected =
+            headless_luau::render_projection::project_frame(reply["frame"].take()).unwrap();
+        assert!(projected.assets().is_empty());
+        projected.into_frame()
+    };
+    let mut first = None;
+    loop {
+        let result = runtime.status(job).unwrap();
+        if result["completed"] == true {
+            successful(&result).unwrap();
+            assert_eq!(result["values"], json!([90.0, 4244.0]));
+            break;
+        }
+        assert!(Instant::now() < deadline, "effect demo stalled");
+        let update = runtime.poll().unwrap();
+        successful(&update).unwrap();
+        assert!(update["task_errors"].as_array().is_none_or(Vec::is_empty));
+        let frame = render(&mut runtime);
+        if first.is_none()
+            && frame["effects"]
+                .as_array()
+                .is_some_and(|all| all.iter().any(|e| e["kind"] == "trail"))
+        {
+            first = Some(frame);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let frame = render(&mut runtime);
+    let first = first.expect("no moving trails");
+    assert_eq!(frame["camera"]["fov"], 45.);
+    assert_eq!(frame["camera"]["frame"]["$cframe"]["position"][2], 10.);
+    assert_eq!(frame["lighting"]["ClockTime"], 0.);
+    assert!(frame["lighting"]["sunDirection"][1].as_f64().unwrap() < 0.);
+    assert_ne!(first["effects"], frame["effects"]);
+    let effects = frame["effects"].as_array().unwrap();
+    for (kind, count) in [("gui", 3), ("beam", 4), ("particles", 5), ("trail", 2)] {
+        assert_eq!(
+            effects.iter().filter(|e| e["kind"] == kind).count(),
+            count,
+            "{kind}"
+        );
+    }
+    assert_eq!(frame["localImages"].as_object().unwrap().len(), 2);
+    assert!(frame.get("omittedEffects").is_none());
+    execute(
+        &mut runtime,
+        r#"
+        for _,root in ipairs({workspace.Perihelion,game.Players.LocalPlayer.PlayerGui.NightSky}) do
+            for _,x in ipairs(root:GetDescendants()) do
+                if x:IsA("Beam") then x.Enabled=false
+                elseif x:IsA("Trail") or x:IsA("ParticleEmitter") or x:IsA("ParticleEmitter2D") then
+                    x.Enabled=false
+                    x:Clear()
+                end
+            end
+        end
+        return true
+    "#,
+    );
+    let blank = render(&mut runtime);
+    assert!(blank.get("effects").is_none() && blank.get("localImages").is_none());
+    if std::env::var_os("ROVE_TEST_EFFECT_FRAMES").is_some() {
+        println!("ROVE_TEST_EFFECT_FRAMES {}", json!([first, frame, blank]));
+    }
+}
+
 fn runtime() -> Runtime {
     let snapshot = json!({
         "version":1, "sequence":0, "local_player":"player",
