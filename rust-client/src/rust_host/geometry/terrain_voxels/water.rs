@@ -37,6 +37,8 @@ pub(crate) fn present(ctx: &WorldRef, id: &str) -> bool {
 #[derive(Default, Debug)]
 pub(crate) struct Immersion {
     pub fraction: f64,
+    /// Loss in immersed fraction per stud of upward travel.
+    pub gradient: f64,
     pub center: [f64; 3],
     pub touches: bool,
     pub submerged: bool,
@@ -116,6 +118,14 @@ pub(crate) fn sample(
             }
             if y1 >= y0 {
                 wet.touches = true;
+                if !sensor && y1 > y0 {
+                    if y0 == min[1] {
+                        wet.gradient += area;
+                    }
+                    if y1 == max[1] {
+                        wet.gradient -= area;
+                    }
+                }
                 let part = area * (y1 - y0);
                 volume += part;
                 let mid = [x0 + x1, y0 + y1, z0 + z1];
@@ -127,6 +137,7 @@ pub(crate) fn sample(
         });
         if volume > 0. {
             wet.fraction = (volume / total).min(1.);
+            wet.gradient = (wet.gradient / total).max(0.);
             wet.center = wet.center.map(|v| v / volume);
             wet.submerged = sensor
                 && wet.fraction >= 1. - 1e-9
@@ -162,6 +173,7 @@ fn stratified(grid: &TerrainGrid, min: [f64; 3], size: [f64; 3]) -> Immersion {
     }
     Immersion {
         fraction: hits as f64 / N.pow(3) as f64,
+        gradient: 0.,
         center: center.map(|x| x / hits.max(1) as f64),
         touches: hits != 0,
         submerged: false,

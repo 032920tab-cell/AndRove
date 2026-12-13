@@ -79,6 +79,7 @@ impl<'a> Water<'a> {
                 continue;
             }
             let mut displaced = 0.;
+            let mut gradient = 0.;
             let mut moment = [0.; 3];
             let center = body.center();
             for part in body.parts() {
@@ -103,11 +104,12 @@ impl<'a> Water<'a> {
                         geometry::part_mass_properties::volume(ctx, part.id, size);
                 }
                 let volume = self.volumes[index] * wet.fraction;
+                gradient += self.volumes[index] * wet.gradient;
                 displaced += volume;
                 moment = add3(moment, scale3(sub3(wet.center, center), volume));
             }
             if displaced > 0. && displaced.is_finite() {
-                respond(ctx, body, gravity, h, displaced, moment);
+                respond(ctx, body, gravity, h, displaced, moment, gradient);
                 // A turning point at the top of a bob is not equilibrium.
                 // Keep linked bodies awake; any member may change its mass.
                 if body.members.is_empty()
@@ -129,6 +131,7 @@ fn respond(
     h: f64,
     displaced: f64,
     moment: [f64; 3],
+    gradient: f64,
 ) {
     // Unit density in studs and mass units. Gravity has already been
     // integrated; cancel it exactly at neutral buoyancy. Implicit drag is
@@ -136,7 +139,13 @@ fn respond(
     let ratio = displaced / body.mass;
     body.lin_vel[1] += gravity * h * ratio;
     let drag = h * ratio * (10. + 0.3 * len3(body.lin_vel).min(60.));
-    body.lin_vel = scale3(body.lin_vel, 1. / (1. + drag));
+    // Implicit vertical response: displacement(y + h*v) ≈ displacement(y)
+    // - gradient*h*v. Thin plates can otherwise cross the entire waterline
+    // in a single step and gain energy at every bounce.
+    let stiffness = gravity * h * h * gradient / body.mass;
+    body.lin_vel[0] /= 1. + drag;
+    body.lin_vel[1] /= 1. + drag + stiffness;
+    body.lin_vel[2] /= 1. + drag;
 
     if body.orientation_locked {
         return;

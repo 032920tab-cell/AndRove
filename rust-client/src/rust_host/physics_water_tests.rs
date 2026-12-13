@@ -484,3 +484,20 @@ fn vertical_swim_goal_tracks_height_and_stops_without_overshoot() {
     "#
     ));
 }
+
+#[test]
+fn thin_low_density_boards_settle_instead_of_skipping_across_the_surface() {
+    run(r#"
+        fill()
+        for i,case in ipairs({{.1,.1},{.05,.08},{.2,.03},{.2,.8}}) do
+            local thickness, density = case[1],case[2]
+            local p = part(-12+5*i,39,density)
+            p.Size = v(2,thickness,2)
+            p.CanCollide = false
+            workspace:StepPhysics(2,{p})
+            workspace:StepPhysics(2,{p})
+            near(p.Position.Y,40+thickness*(.5-density),.002)
+            near(p.AssemblyLinearVelocity.Y,0,.005)
+        end
+    "#);
+}
