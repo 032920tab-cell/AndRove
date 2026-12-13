@@ -2,6 +2,11 @@
 //! targets together.
 use super::*;
 
+enum Applied {
+    Original(Json),
+    Numeric([f64; 3], [f64; 9]),
+}
+
 pub(crate) fn apply(
     lua: &Lua,
     ctx: &WorldRef,
@@ -15,6 +20,8 @@ pub(crate) fn apply(
         return Err(err("animation rig target limit exceeded"));
     }
     let state = state(lua, ctx)?;
+    let numeric = ctx.borrow().numeric_poses();
+    let mut frames = Vec::new();
     let mut writes = Vec::new();
     let mut motors = Vec::new();
     let mut seen = HashSet::<&str, foldhash::fast::RandomState>::with_capacity_and_hasher(
@@ -40,7 +47,10 @@ pub(crate) fn apply(
                 continue;
             }
             if motor {
-                let applied = motor_field(ctx, id, "applied").unwrap_or_else(|| encode_frame(&old));
+                let applied = match motor_field(ctx, id, "applied") {
+                    Some(value) => Applied::Original(value),
+                    None => Applied::Numeric(p, r),
+                };
                 motors.push((id.clone(), applied));
             }
         } else {
@@ -49,8 +59,14 @@ pub(crate) fn apply(
                 continue;
             }
             if motor {
-                motors.push((id.clone(), motor_field(ctx, id, "applied").unwrap_or(old)));
+                motors.push((id.clone(), Applied::Original(motor_field(ctx, id, "applied").unwrap_or(old))));
             }
+        }
+        if numeric {
+            frames.push(world::FramePose {
+                id: id.clone(), position: target.p, rotation: target.r,
+            });
+            continue;
         }
         let mut fields = serde_json::Map::with_capacity(1);
         fields.insert("Transform".into(), target.json());
@@ -59,17 +75,16 @@ pub(crate) fn apply(
             fields,
         });
     }
-    if writes.is_empty() {
+    if writes.is_empty() && frames.is_empty() {
         return Ok(());
     }
-    if state.borrow().pending.len()
-        + motors
-            .iter()
-            .filter(|(id, _)| !state.borrow().pending.contains(id))
-            .count()
-        > LIMIT
     {
-        return Err(err("animation motor batch exceeds 4096 joints"));
+        let state = state.borrow();
+        if state.pending.len() + motors.len() > LIMIT
+            && state.pending.len() + motors.iter().filter(|(id, _)| !state.pending.contains(id)).count() > LIMIT
+        {
+            return Err(err("animation motor batch exceeds 4096 joints"));
+        }
     }
     let command = if world::uses_actor_namespace(ctx) {
         let graph = Graph::build(ctx, Scope::Rigid)?;
@@ -82,20 +97,27 @@ pub(crate) fn apply(
     } else {
         None
     };
-    let changes = world::apply_pose_command(ctx, writes, false, command)?;
+    let changes = if numeric {
+        let all_motors = frames.len() == motors.len();
+        world::apply_animated_transforms(lua, ctx, frames, all_motors)?
+    } else {
+        world::apply_pose_command(ctx, writes, false, command)?
+    };
     for (id, applied) in motors {
         // A private property, never a header field: keep the record's header
         // (and every rig cached against it) as it was.
-        let mut marker = serde_json::Map::with_capacity(3);
-        marker.insert("applied".into(), applied);
-        marker.insert("pending".into(), Json::Bool(true));
-        marker.insert("source".into(), Json::from(0));
-        ctx.borrow_mut()
-            .nodes
-            .pose_data_mut(&id)
-            .unwrap()
-            .properties
-            .insert(MOTOR.into(), Json::Object(marker));
+        let mut w = ctx.borrow_mut();
+        let data = w.nodes.pose_data_mut(&id).unwrap();
+        match applied {
+            Applied::Numeric(p, r) => data.properties.insert_pending_motor(MOTOR, p, r),
+            Applied::Original(value) => {
+                let mut marker = serde_json::Map::with_capacity(3);
+                marker.insert("applied".into(), value);
+                marker.insert("pending".into(), Json::Bool(true));
+                marker.insert("source".into(), Json::from(0));
+                data.properties.insert(MOTOR.into(), Json::Object(marker));
+            }
+        }
         state.borrow_mut().pending.insert(id);
     }
     world::pose_events(lua, ctx, changes)

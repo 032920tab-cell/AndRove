@@ -523,6 +523,19 @@ fn app_hub(lua: &Lua) -> Result<SignalHubRef> {
         .ok_or_else(|| mlua::Error::RuntimeError("local signal hub is not installed".into()))
 }
 
+/// Conservative batch check: any signal on an instance (even stale keys)
+/// sends its batch down the ordinary notification path.
+pub(super) fn none_keyed<'a>(
+    lua: &Lua,
+    ctx: &WorldRef,
+    mut ids: impl Iterator<Item = &'a str>,
+) -> bool {
+    let Some(hub) = lua.app_data_ref::<SignalHubRef>() else { return false };
+    let state = hub.borrow();
+    let world = world_key(ctx);
+    ids.all(|id| !state.keyed_instances.contains_key(&ClosedKeyRef(world, id)))
+}
+
 pub(super) fn is_instance_closed(lua: &Lua, ctx: &WorldRef, id: &str) -> bool {
     lua.app_data_ref::<SignalHubRef>().is_some_and(|hub| {
         hub.borrow()

@@ -55,15 +55,15 @@ pub(super) fn faces<'a>(
     ctx: &WorldRef,
     rig: &'a Rig,
     t: &TrackState,
-    path: &[String],
+    path: &[Rc<str>],
 ) -> Option<&'a [Rc<str>]> {
     let [.., parent, name, _] = path else {
         return None;
     };
-    if let Some(id) = t.targets.as_ref().and_then(|m| m.get(name)) {
+    if let Some(id) = t.targets.as_ref().and_then(|m| m.get(name.as_ref())) {
         return resolve(ctx, rig, id, Kind::Face).map(std::slice::from_ref);
     }
-    Some(rig.face_controls.get(parent)?.as_slice())
+    Some(rig.face_controls.get(parent.as_ref())?.as_slice())
 }
 
 fn names(poses: &animation_clip::PoseData) -> impl Iterator<Item = (&str, Kind)> {
@@ -75,7 +75,7 @@ fn names(poses: &animation_clip::PoseData) -> impl Iterator<Item = (&str, Kind)>
             _ => None,
         })
         .chain(poses.numbers.iter().filter_map(|c| match &*c.path {
-            [.., _, name, _] => Some((name.as_str(), Kind::Face)),
+            [.., _, name, _] => Some((name.as_ref(), Kind::Face)),
             _ => None,
         }))
 }
@@ -123,7 +123,7 @@ fn current(lua: &Lua, t: &TrackState, name: &str) -> mlua::Result<Option<Rc<str>
             poses
                 .numbers
                 .iter()
-                .filter(|c| matches!(&*c.path,[..,_,n,_] if n==name))
+                .filter(|c| matches!(&*c.path,[..,_,n,_] if n.as_ref()==name))
                 .filter_map(|c| faces(&t.world, &rig, t, &c.path)),
         )
         .flatten();

@@ -226,12 +226,10 @@ fn shared(w: &World, id: &str) -> Arc<str> {
 }
 fn ancestry(w: &World, id: &str, causes: &Causes, keys: &[&str]) -> (u64, bool) {
     let mut sequence = causes.revision(id, keys);
-    let mut local = w
-        .nodes
-        .peek(id)
-        .is_some_and(|n| keys.iter().any(|k| n.local_overrides.contains_key(*k)));
-    let mut cursor = Some(id.to_owned());
-    let mut seen = HashSet::new();
+    let mut local = world::local_fields(w, id)
+        .is_some_and(|fields| keys.iter().any(|k| fields.contains_key(*k)));
+    let mut cursor = Some(std::borrow::Cow::Borrowed(id));
+    let mut seen = HashSet::<_, foldhash::fast::RandomState>::default();
     for _ in 0..1024 {
         let Some(id) = cursor else {
             break;
@@ -240,11 +238,8 @@ fn ancestry(w: &World, id: &str, causes: &Causes, keys: &[&str]) -> (u64, bool) 
             break;
         }
         sequence = sequence.max(causes.revision(&id, &["Parent"]));
-        local |= w
-            .nodes
-            .peek(&id)
-            .is_some_and(|n| n.local_overrides.contains_key("Parent"));
-        cursor = w.nodes.live_parent(&id);
+        local |= world::local_fields(w, &id).is_some_and(|fields| fields.contains_key("Parent"));
+        cursor = w.nodes.live_parent_str(&id);
     }
     (sequence, local)
 }
@@ -320,12 +315,18 @@ pub(crate) fn capture_counted(w: &World, causes: &Causes) -> Snapshot {
 pub(crate) fn capture(w: &World, causes: &Causes) -> Snapshot {
     // The joint graph's candidate list holds the rigid joints in world order already.
     let candidates = joint_graph::candidate_ids(w, Scope::Rigid);
+    let mut end = 0;
     let ids = candidates
         .iter()
-        .map(AsRef::as_ref)
-        .filter(|id: &&str| {
-            w.nodes.class_name(id).is_some_and(history_joint)
-                && (w.nodes.is_live(id) || !w.assembly_history.received_removed(id))
+        .enumerate()
+        .filter_map(|(slot, id)| {
+            if w.nodes.class_name(id).is_some_and(history_joint)
+                && (w.nodes.is_live(id) || !w.assembly_history.received_removed(id)) {
+                end = slot + 1;
+                Some(id.as_ref())
+            } else {
+                None
+            }
         })
         .take(MAX_EDGES + 1)
         .collect::<Vec<_>>();
@@ -345,16 +346,15 @@ pub(crate) fn capture(w: &World, causes: &Causes) -> Snapshot {
             return Snapshot(None);
         }
     }
-    let Ok(graph) = Graph::build_in_world(w, Scope::Rigid) else {
+    let Ok(graph) = Graph::build_prefix(w, Scope::Rigid, &candidates, end) else {
         return Snapshot(None);
     };
     let mut edges = BTreeMap::new();
-    let mut adjacency = BTreeMap::<Arc<str>, Vec<Arc<str>>>::new();
-    let mut graph_edges = graph
-        .edges
-        .into_iter()
-        .map(|e| (e.id.clone(), e))
-        .collect::<HashMap<_, _>>();
+    struct Neighbors {
+        links: Vec<Arc<str>>,
+        ancestry: (u64, bool),
+    }
+    let mut adjacency = BTreeMap::<Arc<str>, Neighbors>::new();
     for id in ids {
         let (original, retired) = if let Some(node) = w.nodes.peek(id) {
             let original = std::array::from_fn(|i| {
@@ -395,7 +395,7 @@ pub(crate) fn capture(w: &World, causes: &Causes) -> Snapshot {
             });
             (original, false)
         };
-        let (ends, active, error) = if let Some(e) = graph_edges.remove(id) {
+        let (ends, active, error) = if let Some(e) = graph.edge(id) {
             (
                 [
                     e.a.as_deref().map(|id| shared(w, id)),
@@ -411,15 +411,17 @@ pub(crate) fn capture(w: &World, causes: &Causes) -> Snapshot {
         };
         let (mut sequence, mut local) = ancestry(w, id, causes, &["Part0", "Part1", "Enabled"]);
         for part in ends.iter().chain(original.iter()).flatten() {
-            adjacency.entry(part.clone()).or_default();
-            let (seq, l) = ancestry(w, part, causes, &["Anchored"]);
+            let (seq, l) = adjacency.entry(part.clone()).or_insert_with(|| Neighbors {
+                links: Vec::new(),
+                ancestry: ancestry(w, part, causes, &["Anchored"]),
+            }).ancestry;
             sequence = sequence.max(seq);
             local |= l;
         }
         if active {
             if let [Some(a), Some(b)] = &ends {
-                adjacency.entry(a.clone()).or_default().push(b.clone());
-                adjacency.entry(b.clone()).or_default().push(a.clone());
+                adjacency.get_mut(a).unwrap().links.push(b.clone());
+                adjacency.get_mut(b).unwrap().links.push(a.clone());
             }
         }
         edges.insert(
@@ -444,8 +446,8 @@ pub(crate) fn capture(w: &World, causes: &Causes) -> Snapshot {
     let mut parts = BTreeMap::new();
     let mut membership = BTreeMap::new();
     let mut groups = Vec::new();
-    for id in adjacency.keys() {
-        let (sequence, local) = ancestry(w, id, causes, &["Anchored"]);
+    for (id, neighbors) in &adjacency {
+        let (sequence, local) = neighbors.ancestry;
         let anchored = joint_graph::property_in_world(w, id, "Anchored").ok();
         parts.insert(
             id.clone(),
@@ -466,7 +468,7 @@ pub(crate) fn capture(w: &World, causes: &Causes) -> Snapshot {
         membership.insert(id.clone(), index);
         while let Some(part) = queue.pop_front() {
             group.push(part.clone());
-            for other in adjacency.get(&part).into_iter().flatten() {
+            for other in &adjacency[&part].links {
                 if !membership.contains_key(other) {
                     membership.insert(other.clone(), index);
                     queue.push_back(other.clone());
@@ -595,6 +597,9 @@ impl AssemblyHistory {
                 );
             }
         }
+        if stamps.iter().all(|stamp| *stamp == 0) {
+            return;
+        }
         let old_digests = before.groups.iter().map(|g| digest(g)).collect::<Vec<_>>();
         let new_digests = after.groups.iter().map(|g| digest(g)).collect::<Vec<_>>();
         for (id, index) in indexes {
@@ -640,6 +645,35 @@ mod tests {
             {"id":"q","class_name":"Part","parent":"ws","properties":{"Anchored":false}},
             {"id":"j","class_name":"WeldConstraint","parent":"ws","properties":{"Part0":{"$ref":"p"},"Part1":{"$ref":"q"},"Enabled":true}}
         ]})
+    }
+    #[test]
+    fn animated_rigs_affect_only_later_welds_in_history() {
+        let mut data = snapshot();
+        let nodes = data["nodes"].as_array_mut().unwrap();
+        let weld = nodes.pop().unwrap();
+        nodes.extend([
+            json!({"id":"a","class_name":"Attachment","parent":"p"}),
+            json!({"id":"b","class_name":"Attachment","parent":"q"}),
+            json!({"id":"animation","class_name":"AnimationConstraint","parent":"ws","properties":{
+                "IsKinematic":true,"Enabled":true,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"}
+            }}),
+        ]);
+        let causes = Causes(HashMap::new());
+        let read = |data: &Json| {
+            let w = World::from_snapshot(data, None).unwrap();
+            capture(&w, &causes).0.unwrap()
+        };
+        let empty = read(&data);
+        assert!(empty.edges.is_empty() && empty.parts.is_empty() && empty.groups.is_empty());
+        data["nodes"].as_array_mut().unwrap().push(weld);
+        let late = read(&data);
+        assert_eq!(late.edges.len(), 1);
+        assert!(!late.edges["j"].state.active);
+        assert_eq!(late.groups.len(), 2);
+        data["nodes"].as_array_mut().unwrap().swap(6, 7);
+        let early = read(&data);
+        assert!(early.edges["j"].state.active);
+        assert_eq!(early.groups.len(), 1);
     }
     #[test]
     fn captures_past_the_per_second_budget_record_overflow() {

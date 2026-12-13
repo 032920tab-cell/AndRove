@@ -107,11 +107,60 @@ impl Shared {
     }
 }
 
+/// Animation remembers a motor's old pose between playback and simulation.
+/// Most frames consume it without ever observing its JSON form. Keep it in
+/// the same property slot so clones, receipts, exports and failures see the
+/// same marker, even midway through a frame.
+#[derive(Clone, Debug)]
+enum Stored {
+    Plain(Value),
+    Motor(Box<PendingMotor>),
+}
+const _: () = assert!(std::mem::size_of::<Stored>() == std::mem::size_of::<Value>());
+
+#[derive(Clone, Debug)]
+struct PendingMotor {
+    position: [f64; 3],
+    rotation: [f64; 9],
+    encoded: std::cell::OnceCell<Value>,
+}
+impl PendingMotor {
+    fn encode(&self) -> Value {
+        let frame = super::cframe::CFrameValue::new(self.position, self.rotation);
+        let mut fields = JsonMap::with_capacity(3);
+        fields.insert("applied".into(), super::movement::encode_frame(&frame));
+        fields.insert("pending".into(), Value::Bool(true));
+        fields.insert("source".into(), Value::from(0));
+        Value::Object(fields)
+    }
+}
+impl Stored {
+    fn get(&self) -> &Value {
+        match self {
+            Self::Plain(value) => value,
+            Self::Motor(m) => m.encoded.get_or_init(|| m.encode()),
+        }
+    }
+    fn into_value(self) -> Value {
+        match self {
+            Self::Plain(value) => value,
+            Self::Motor(mut m) => m.encoded.take().unwrap_or_else(|| m.encode()),
+        }
+    }
+    fn get_mut(&mut self) -> &mut Value {
+        if let Self::Motor(m) = self {
+            *self = Self::Plain(m.encoded.take().unwrap_or_else(|| m.encode()));
+        }
+        let Self::Plain(value) = self else { unreachable!() };
+        value
+    }
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct PropertyMap {
     /// Own values, exactly sized: most nodes own one or two values, and a
     /// `Map` (B-tree) spends a ~640-byte leaf on even one entry.
-    own: SmallMap,
+    own: SmallMap<Stored>,
     /// Constructor catalog records (`{key: {"value": ..}}`). A record without
     /// a `value` was never copied, so it is not part of the map.
     defaults: Option<&'static JsonMap>,
@@ -155,6 +204,7 @@ impl PropertyMap {
         let own = full
             .into_iter()
             .filter(|(key, value)| defaults.get(key).and_then(|record| record.get("value")) != Some(value))
+            .map(|(key, value)| (key, Stored::Plain(value)))
             .collect();
         Self { own, defaults: Some(defaults), shared: None, hidden: hidden.into_boxed_slice() }
     }
@@ -183,6 +233,7 @@ impl PropertyMap {
                 Some(same) => !same,
                 None => default(key) != Some(value),
             })
+            .map(|(key, value)| (key, Stored::Plain(value)))
             .collect();
         Self { own, defaults, shared: Some(shared), hidden: hidden.into_boxed_slice() }
     }
@@ -227,7 +278,7 @@ impl PropertyMap {
         let own = delta.into_iter().filter(|(key, value)| {
             !shared.as_ref().and_then(|base| base.holds(key, value))
                 .unwrap_or_else(|| catalog.get(key.as_str()).copied() == Some(value))
-        }).collect();
+        }).map(|(key, value)| (key, Stored::Plain(value))).collect();
         Self { own, defaults: Some(defaults), shared, hidden: hidden.into_boxed_slice() }
     }
 
@@ -320,7 +371,7 @@ impl PropertyMap {
     /// Values set on this node, without the shared defaults: its own and,
     /// for a clone, those it shares with other clones.
     pub fn local(&self, key: &str) -> Option<&Value> {
-        self.own.get(key).or_else(|| {
+        self.own.get(key).map(Stored::get).or_else(|| {
             self.shared
                 .as_ref()
                 .and_then(|shared| shared.get(key))
@@ -330,7 +381,7 @@ impl PropertyMap {
 
     /// `local` values as a map.
     pub fn local_map(&self) -> JsonMap {
-        let mut map = self.own.to_map();
+        let mut map = self.own_map();
         if let Some(shared) = &self.shared {
             for key in shared.keys() {
                 if !map.contains_key(key) && !self.is_hidden(key) {
@@ -343,9 +394,13 @@ impl PropertyMap {
         map
     }
 
+    fn own_map(&self) -> JsonMap {
+        self.own.iter().map(|(key, value)| (key.clone(), value.get().clone())).collect()
+    }
+
     #[cfg(test)]
-    pub fn own(&self) -> &SmallMap {
-        &self.own
+    pub fn own(&self) -> SmallMap {
+        self.own_map().into()
     }
 
     #[cfg(test)]
@@ -366,13 +421,13 @@ impl PropertyMap {
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {
-        self.own.get(key).or_else(|| self.default_value(key))
+        self.own.get(key).map(Stored::get).or_else(|| self.default_value(key))
     }
 
     /// `get` without keeping a value decoded from a record base.
     pub fn peek(&self, key: &str) -> Option<Cow<'_, Value>> {
         match self.own.get(key) {
-            Some(value) => Some(Cow::Borrowed(value)),
+            Some(value) => Some(Cow::Borrowed(value.get())),
             None => self.default_value_peek(key),
         }
     }
@@ -394,6 +449,16 @@ impl PropertyMap {
 
     /// Same return value as `Map::insert`: the previous value, if any.
     pub fn insert(&mut self, key: String, value: Value) -> Option<Value> {
+        self.store(key, Stored::Plain(value)).map(Stored::into_value)
+    }
+
+    pub(super) fn insert_pending_motor(&mut self, key: &str, position: [f64; 3], rotation: [f64; 9]) {
+        self.store(key.to_owned(), Stored::Motor(Box::new(PendingMotor {
+            position, rotation, encoded: Default::default(),
+        })));
+    }
+
+    fn store(&mut self, key: String, value: Stored) -> Option<Stored> {
         let previous_default = if self.own.contains_key(&key) {
             None
         } else {
@@ -403,25 +468,33 @@ impl PropertyMap {
             let hidden = std::mem::take(&mut self.hidden).into_vec();
             self.hidden = hidden.into_iter().filter(|hidden| hidden != &key).collect();
         }
-        self.own.insert(key, value).or(previous_default)
+        self.own.insert(key, value).or_else(|| previous_default.map(Stored::Plain))
     }
 
     pub fn remove(&mut self, key: &str) -> Option<Value> {
+        self.take_entry(key).map(Stored::into_value)
+    }
+
+    pub(super) fn discard(&mut self, key: &str) {
+        self.take_entry(key);
+    }
+
+    fn take_entry(&mut self, key: &str) -> Option<Stored> {
         let own = self.own.remove(key);
         let default = self.default_value_peek(key).map(Cow::into_owned);
         if default.is_some() {
             self.push_hidden(key);
         }
-        own.or(default)
+        own.or_else(|| default.map(Stored::Plain))
     }
 
     /// Copy-on-write: a default becomes the node's own value before mutation.
     pub fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
         if !self.own.contains_key(key) {
             let default = self.default_value_peek(key)?.into_owned();
-            self.own.insert(key.to_owned(), default);
+            self.own.insert(key.to_owned(), Stored::Plain(default));
         }
-        self.own.get_mut(key)
+        self.own.get_mut(key).map(Stored::get_mut)
     }
 
     pub fn clear(&mut self) {
@@ -433,7 +506,8 @@ impl PropertyMap {
 
     /// Entries in sorted key order, like the copied `BTreeMap`.
     pub fn iter(&self) -> impl Iterator<Item = (&String, &Value)> + '_ {
-        let mut entries: Vec<(&String, &Value)> = self.own.iter().collect();
+        let mut entries: Vec<(&String, &Value)> = self.own.iter()
+            .map(|(k, v)| (k, v.get())).collect();
         entries.extend(self.default_entries());
         entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
         entries.into_iter()
@@ -449,7 +523,7 @@ impl PropertyMap {
     /// The full map, for serialization and APIs that need a `Map`. Values
     /// read from a record base are decoded for the copy only.
     pub fn to_map(&self) -> JsonMap {
-        let mut map: JsonMap = self.own.iter().map(|(key, value)| (key.clone(), value.clone())).collect();
+        let mut map = self.own_map();
         for key in self.default_keys() {
             if let Some(value) = self.default_value_peek(key) {
                 map.insert(key.clone(), value.into_owned());
@@ -479,7 +553,8 @@ impl std::ops::Index<&str> for PropertyMap {
 
 impl From<JsonMap> for PropertyMap {
     fn from(own: JsonMap) -> Self {
-        Self { own: own.into(), defaults: None, shared: None, hidden: Box::default() }
+        let own = own.into_iter().map(|(key, value)| (key, Stored::Plain(value))).collect();
+        Self { own, defaults: None, shared: None, hidden: Box::default() }
     }
 }
 
@@ -536,6 +611,33 @@ mod tests {
             assert_eq!(lazy.contains_key(key), eager.contains_key(key), "{key}");
         }
         assert_eq!(serde_json::to_value(lazy).unwrap(), Value::Object(eager.clone()));
+    }
+
+    #[test]
+    fn pending_motor_stays_numeric_until_observed_and_clones_independently() {
+        let p = [1.25, -0.0, -3.];
+        let r = [0., -1., 0., 1., 0., 0., 0., 0., 1.];
+        let key = "__RoveMotorPoseState";
+        let marker = json!({"applied":{"$cframe":{"position":p,"rotation":r}},"pending":true,"source":0});
+        let mut values = PropertyMap::with_defaults(defaults());
+        values.insert_pending_motor(key, p, r);
+        let mut other = values.clone();
+        assert!(values.contains_key(key));
+        assert!(matches!(values.own.get(key), Some(Stored::Motor(m)) if m.encoded.get().is_none()));
+        assert_eq!(other.local(key), Some(&marker));
+        assert_eq!(other.local_map()[key], marker);
+        other.get_mut(key).unwrap()["pending"] = json!(false);
+        assert_eq!(other[key]["pending"], false);
+        assert!(matches!(values.own.get(key), Some(Stored::Motor(m)) if m.encoded.get().is_none()));
+        let mut expected = copied(defaults());
+        expected.insert(key.into(), marker.clone());
+        same(&values, &expected);
+        assert_eq!(values.remove(key), Some(marker.clone()));
+        values.insert_pending_motor(key, p, r);
+        assert_eq!(values.insert(key.into(), Value::Null), Some(marker));
+        values.insert_pending_motor(key, p, r);
+        values.discard(key);
+        same(&values, &copied(defaults()));
     }
 
     #[test]

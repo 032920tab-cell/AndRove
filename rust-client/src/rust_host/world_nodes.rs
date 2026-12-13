@@ -1025,7 +1025,8 @@ impl NodeMap {
             .find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)
             .map(|entry| Rc::make_mut(entry).data_mut())
     }
-    /// Only for pose, velocity and private pending-motor writes. The change
+    /// Only for pose (including playback's own facial controls), velocity
+    /// and private pending-motor writes. The change
     /// log relies on these leaving geometry, rank and joint references alone.
     /// They change neither the hierarchy, the class nor the lifecycle: only
     /// the change logs move. The child index, children and class caches stay

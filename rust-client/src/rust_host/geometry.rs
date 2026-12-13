@@ -4664,28 +4664,27 @@ pub(crate) fn mass_assembly_root(ctx: &WorldRef, members: &[String], id: &str) -
 
 pub(crate) fn choose_root(
     ctx: &WorldRef,
-    members: &[String],
+    members: &[impl AsRef<str>],
     id: &str,
     mut rank: impl FnMut(&str) -> mlua::Result<RootScore>,
 ) -> mlua::Result<String> {
     if members.is_empty() {
         return Ok(id.to_owned());
     }
-    let mut best: Option<RootScore> = None;
+    let mut best: Option<(RootScore, &str)> = None;
     let mut selected = std::collections::HashSet::new();
-    for candidate in members.iter().map(String::as_str).chain(std::iter::once(id)) {
+    for candidate in members.iter().map(AsRef::as_ref).chain(std::iter::once(id)) {
         let score = rank(candidate)?;
         match best {
-            None => {
-                best = Some(score);
-                selected.insert(candidate.to_owned());
-            }
-            Some(old) if score > old => {
-                best = Some(score);
+            None => best = Some((score, candidate)),
+            Some((old, _)) if score > old => {
+                best = Some((score, candidate));
                 selected.clear();
-                selected.insert(candidate.to_owned());
             }
-            Some(old) if score == old => {
+            Some((old, first)) if score == old && candidate != first => {
+                if selected.is_empty() {
+                    selected.insert(first.to_owned());
+                }
                 selected.insert(candidate.to_owned());
             }
             _ => {}
@@ -4694,8 +4693,8 @@ pub(crate) fn choose_root(
     // A tie goes to the first in world order. One winner needs no order; several are
     // looked up in the world order without copying it (a copy of every id per call was
     // most of the cost of posing joints in a big place).
-    if selected.len() == 1 {
-        return Ok(selected.into_iter().next().unwrap());
+    if selected.is_empty() {
+        return Ok(best.unwrap().1.to_owned());
     }
     world::first_ordered_id_in(ctx, &selected).ok_or_else(|| err("assembly root is unavailable"))
 }

@@ -212,6 +212,30 @@ fn inline_face_mix_promotes_without_losing_track_order_or_weights() {
 }
 
 #[test]
+fn face_diff_orders_releases_after_writes_and_skips_only_untouched_values() {
+    let (lua, ctx) = setup();
+    lua.load(r#"
+        face=Instance.new("FaceControls",arm)
+        face.JawDrop=.25; face.JawLeft=.5; face.JawRight=.75; face.TongueOut=1
+    "#).exec().unwrap();
+    let id = Rc::<str>::from(world::instance_id(&lua.globals().get("face").unwrap()).unwrap());
+    let item = |key: &str, v| ((id.clone(), Rc::<str>::from(key)), v);
+    let old = vec![item("JawDrop", 0.25), item("JawLeft", 0.5), item("JawRight", 1.),
+        item("TongueOut", 1.)];
+    let next = vec![item("JawLeft", 0.5), item("MouthLeft", 0.125)];
+    let mut touched = FrameMap::default();
+    let keys = |writes: Vec<FaceWrite>| writes.into_iter()
+        .map(|(_, key, value)| (key.to_string(), value)).collect::<Vec<_>>();
+    let initial = keys(face_changes(&ctx, &old, &next, true, &touched));
+    assert_eq!(initial, vec![("MouthLeft".into(), 0.125), ("JawDrop".into(), 0.), ("TongueOut".into(), 0.)]);
+    let mut all = initial;
+    all.insert(0, ("JawLeft".into(), 0.5));
+    assert_eq!(keys(face_changes(&ctx, &old, &next, false, &touched)), all);
+    touched.insert(id.as_ref().into(), ());
+    assert_eq!(keys(face_changes(&ctx, &old, &next, true, &touched)), all);
+}
+
+#[test]
 fn steady_face_channels_respect_external_edits_and_release_only_their_values() {
     let (lua, ctx) = setup();
     let mut value = clip(2.);
@@ -553,6 +577,108 @@ fn ik_queries_layer_on_a_playing_clip_without_replacing_its_rest_pose() {
 }
 
 #[test]
+fn cached_direct_socket_follows_reparenting_and_independent_bone_motion() {
+    let (lua, ctx) = setup();
+    lua.load(r#"
+        anchor = Instance.new("Part", workspace)
+        anchor.Anchored = true
+        limb = Instance.new("Part", workspace)
+        outer = Instance.new("Attachment", anchor)
+        inner = Instance.new("Attachment", limb)
+        socketLink = Instance.new("AnimationConstraint", limb)
+        socketLink.Attachment0, socketLink.Attachment1 = outer, inner
+        socketLink.IsKinematic = true
+    "#).exec().unwrap();
+    let flush = || movement::flush_joint_poses(&lua, &ctx).unwrap();
+    world::internal_frame(&ctx, || {
+        for x in [1, 2, 3] {
+            lua.load(format!("socketLink.Transform=CFrame.new({x},0,0)")).exec().unwrap();
+            flush();
+            lua.load(format!("assert(limb.Position.X=={x})")).exec().unwrap();
+        }
+        lua.load(r#"
+            spine=Instance.new("Bone",anchor)
+            spine.CFrame=CFrame.new(0,2,0)
+            outer.Parent=spine
+            socketLink.Transform=CFrame.new(4,0,0)
+        "#).exec().unwrap();
+        flush();
+        lua.load("assert(limb.Position==Vector3.new(4,2,0)); spine.Transform=CFrame.new(0,5,0)").exec().unwrap();
+        flush();
+        lua.load("assert(limb.Position==Vector3.new(4,7,0)); outer.Parent=anchor; outer.Position=Vector3.yAxis").exec().unwrap();
+        flush();
+        lua.load("assert(limb.Position==Vector3.new(4,1,0))").exec().unwrap();
+    });
+}
+
+#[test]
+fn numeric_motor_keeps_last_applied_frame_for_pre_simulation_edits() {
+    let (lua, ctx) = setup();
+    let mut only_joint = clip(4.);
+    for frame in only_joint["keyframes"].as_array_mut().unwrap() {
+        frame["poses"].as_array_mut().unwrap().truncate(1);
+    }
+    complete(&lua, "test", only_joint);
+    lua.load("track:Play(0)").exec().unwrap();
+    world::internal_frame(&ctx, || {
+        step(&lua, &ctx, 0.5);
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load("assert(arm.Position.X==5)").exec().unwrap();
+        step(&lua, &ctx, 0.5);
+        lua.load(r#"
+            assert(joint.Transform.X==2 and arm.Position.X==5)
+            joint.C0=CFrame.new(8,0,0)
+            assert(arm.Position.X==9, tostring(arm.Position))
+            joint.Transform=CFrame.new(3,0,0)
+        "#).exec().unwrap();
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load("assert(arm.Position.X==11)").exec().unwrap();
+        lua.load(r#"
+            transformCount=0
+            joint:GetPropertyChangedSignal("Transform"):Connect(function() transformCount+=1 end)
+        "#).exec().unwrap();
+        step(&lua, &ctx, 0.25);
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+    });
+    let sched = lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    let report = scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_secs(1));
+    assert!(report.errors.is_empty(), "{report:?}");
+    lua.load("assert(arm.Position.X==10.5 and transformCount==1)").exec().unwrap();
+}
+
+#[test]
+fn internal_simulation_preserves_part_and_derived_notifications() {
+    let (lua, ctx) = setup();
+    complete(&lua, "test", clip(4.));
+    lua.load(r#"
+        track:Play(0)
+        local tip=Instance.new("Attachment",arm)
+        tipCount, changes, propCount = 0, {}, 0
+        tip:GetPropertyChangedSignal("WorldPosition"):Connect(function() tipCount += 1 end)
+    "#).exec().unwrap();
+    let sched = lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    let run = || {
+        world::internal_frame(&ctx, || {
+            step(&lua, &ctx, 0.5);
+            movement::flush_joint_poses(&lua, &ctx).unwrap();
+        });
+        let report = scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_secs(1));
+        assert!(report.errors.is_empty(), "{report:?}");
+    };
+    run();
+    lua.load(r#"
+        assert(arm.Position.X==5 and tipCount==1)
+        arm.Changed:Connect(function(k) table.insert(changes,k) end)
+        arm:GetPropertyChangedSignal("Position"):Connect(function() propCount += 1 end)
+    "#).exec().unwrap();
+    run();
+    lua.load(r#"
+        assert(arm.Position.X==6 and tipCount==2 and propCount==1)
+        assert(table.concat(changes,",")=="CFrame,Position",table.concat(changes,","))
+    "#).exec().unwrap();
+}
+
+#[test]
 fn decoded_tracks_drive_motor_and_bone_then_move_parts_at_simulation() {
     let (lua, ctx) = setup();
     complete(&lua, "test", clip(4.));
@@ -843,6 +969,38 @@ fn separate_animators_do_not_bind_identical_names_in_other_models() {
         .exec()
         .unwrap();
 }
+#[test]
+fn face_only_track_does_not_mask_scaled_joint_track_or_script_edits() {
+    let (lua, ctx) = setup();
+    let mut facial = clip(0.);
+    for i in 0..2 {
+        facial["keyframes"][i]["poses"] = json!([]);
+        facial["keyframes"][i]["number_poses"] = json!([
+            {"path":["Head","FaceControls","JawDrop"],"value":i,"weight":1.},
+            {"path":["Head","FaceControls","JawLeft"],"value":0.,"weight":1.}
+        ]);
+    }
+    complete(&lua, "test", facial);
+    lua.load(r#"
+        head = Instance.new("MeshPart",rig)
+        head.Name="Head"
+        face = Instance.new("FaceControls", head)
+        rig:ScaleTo(2)
+        other=load("body")
+    "#).exec().unwrap();
+    complete(&lua, "body", clip(4.));
+    lua.load("track:Play(0); other:Play(0)").exec().unwrap();
+    step(&lua, &ctx, 0.5);
+    lua.load("assert(joint.Transform.X==2 and face.JawDrop==.25); face.JawLeft=1")
+        .exec().unwrap();
+    step(&lua, &ctx, 0.5);
+    lua.load("assert(joint.Transform.X==4 and face.JawDrop==.5 and face.JawLeft==0)")
+        .exec().unwrap();
+    let store = ensure_store(&lua);
+    let p = plan(&ctx, &store).unwrap();
+    assert!(p.numbers.is_empty(), "the engine's own writes need no reread");
+}
+
 #[test]
 fn scaled_rigs_play_with_scaled_translations() {
     // Steal An Egg calls Model:ScaleTo on an animated rig: Roblox allows it (the Animator

@@ -167,7 +167,7 @@ pub(crate) fn changed(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::R
     let s = state(lua, ctx)?;
     let mut s = s.borrow_mut();
     if key == "Transform" {
-        if motor_field(ctx, id, "pending") == Some(Json::Bool(true)) {
+        if !s.pending.contains(id) && motor_field(ctx, id, "pending") == Some(Json::Bool(true)) {
             s.pending.insert(id.into());
         }
     } else if key == "Parent" {
@@ -300,13 +300,15 @@ pub(super) fn finish(
     let mut w = ctx.borrow_mut();
     let mut state = state.borrow_mut();
     for id in ids {
-        state.pending.remove(id);
+        if !state.pending.is_empty() {
+            state.pending.remove(id);
+        }
         // This private marker can only exist on a local record. Clearing it
         // does not change the rig's hierarchy, references or part geometry.
         if world::local_data(&w, id).is_some_and(|d| d.properties.contains_key(MOTOR)) {
             let node = w.nodes.pose_data_mut(id).unwrap();
             if success {
-                node.properties.remove(MOTOR);
+                node.properties.discard(MOTOR);
             } else if let Some(value) = node.properties.get_mut(MOTOR) {
                 value["pending"] = json!(false);
             }

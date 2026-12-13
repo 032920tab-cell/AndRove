@@ -758,7 +758,12 @@ impl Vm {
         self.deferred_receipt_bytes = 0;
         let pending = std::mem::take(&mut self.deferred_receipts);
         let received_changes = pending.iter().chain(received_changes).collect::<Vec<_>>();
-        let mut response = self.pump(budget, &received_changes, export_mutations)?;
+        let mut response = if !export_mutations && !super::actors::has_live_vms(&self.lua) {
+            let world = self.world.clone();
+            world::internal_frame(&world, || self.pump(budget, &received_changes, false))?
+        } else {
+            self.pump(budget, &received_changes, export_mutations)?
+        };
         response["far_nodes_pruned"] = json!(self.nodes_pruned);
         response["destroyed_forgotten"] = json!(self.destroyed_forgotten);
         response["wrappers_compacted"] = json!(self.wrappers_compacted);
@@ -1075,7 +1080,7 @@ impl Vm {
         super::movement::flush_move_to_target(&self.lua, &self.world).map_err(|e| e.to_string())?;
         super::movement::discard_invalid_owned_part_intents(&self.lua,&self.world).map_err(|e|e.to_string())?;
         super::frame_phases::local_physics::before_frame_reply(&self.lua, &self.world);
-        let mut effects = std::mem::take(&mut self.world.borrow_mut().effects);
+        let mut effects = self.world.borrow_mut().take_frame_effects(export_mutations);
         // Local mutation records exist for external observers only; nothing in
         // the host replays them from a reply. A script that builds thousands of
         // local instances in one step must not fail the whole reply with

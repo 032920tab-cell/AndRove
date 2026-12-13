@@ -921,7 +921,7 @@ pub(crate) fn invalidate_id(ctx: &WorldRef, id: &str) {
 struct Candidates {
     epoch: u64,
     scanned: usize,
-    ids: Vec<Box<str>>,
+    ids: Rc<Vec<Box<str>>>,
 }
 thread_local! {
     /// Joint candidate ids per (world uid, scope), in world order.
@@ -930,7 +930,7 @@ thread_local! {
 
 /// Ids of the joint classes `scope` covers, in world order, destroyed ones included:
 /// kept per world and scope and extended by the entries appended since the last call.
-pub(crate) fn candidate_ids(ctx: &world::World, scope: Scope) -> Vec<Box<str>> {
+pub(crate) fn candidate_ids(ctx: &world::World, scope: Scope) -> Rc<Vec<Box<str>>> {
     let accepts = |class: &str| {
         if scope == Scope::Rigid {
             rigid_class(class)
@@ -947,14 +947,14 @@ pub(crate) fn candidate_ids(ctx: &world::World, scope: Scope) -> Vec<Box<str>> {
             let entry = cache.entry(key).or_insert_with(|| Candidates {
                 epoch: ctx.order_epoch,
                 scanned: 0,
-                ids: Vec::new(),
+                ids: Rc::default(),
             });
             if entry.epoch != ctx.order_epoch || entry.scanned > ctx.order_len() {
-                *entry = Candidates { epoch: ctx.order_epoch, scanned: 0, ids: Vec::new() };
+                *entry = Candidates { epoch: ctx.order_epoch, scanned: 0, ids: Rc::default() };
             }
             for id in ctx.header_order_from(entry.scanned) {
                 if ctx.nodes.class_name(id).is_some_and(accepts) {
-                    entry.ids.push(id.into());
+                    Rc::make_mut(&mut entry.ids).push(id.into());
                 }
             }
             entry.scanned = ctx.order_len();
@@ -1090,10 +1090,22 @@ impl Graph {
             cache.insert((world_key, scope), entry);
         });
     }
-    /// The whole graph built from scratch without the cache (one edge per live joint, no
-    /// blank slots): for a world that isn't shared (`assembly_history`), and the reference
-    /// the incremental graph is tested against.
+    /// Whole graph, built from scratch as a reference for incremental updates.
+    #[cfg(test)]
     pub(crate) fn build_in_world(ctx: &world::World, scope: Scope) -> mlua::Result<Self> {
+        let candidates = candidate_ids(ctx, scope);
+        Self::build_prefix(ctx, scope, &candidates, candidates.len())
+    }
+
+    /// Rigid edges compete for activation in world order. A later constraint
+    /// can never change a decision already made, so assembly history need
+    /// only solve through its last tracked edge. Keep the whole-world limit.
+    pub(crate) fn build_prefix(
+        ctx: &world::World,
+        scope: Scope,
+        candidates: &[Box<str>],
+        end: usize,
+    ) -> mlua::Result<Self> {
         let accepts = |class: &str| {
             if scope == Scope::Rigid {
                 rigid_class(class)
@@ -1105,16 +1117,18 @@ impl Graph {
         // kept per world and scope, and only entries appended since are scanned (a full
         // scan per received batch dominated streaming games). Liveness and class are
         // checked again here, so the result equals filtering the whole order.
-        let candidates = candidate_ids(ctx, scope);
-        let ids = candidates
-            .iter()
-            .map(AsRef::as_ref)
-            .filter(|id: &&str| ctx.nodes.is_live(id) && ctx.nodes.class_name(id).is_some_and(accepts))
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        if ids.len() > 100_000 {
+        let live = |id: &&str| ctx.nodes.is_live(id) && ctx.nodes.class_name(id).is_some_and(accepts);
+        if candidates.len() > EDGE_LIMIT && candidates.iter().map(AsRef::as_ref)
+            .filter(live).nth(EDGE_LIMIT).is_some()
+        {
             return Err(err("joint graph exceeds its edge limit"));
         }
+        let ids = candidates[..end]
+            .iter()
+            .map(AsRef::as_ref)
+            .filter(live)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
         let mut graph = Self {
             edges: Vec::with_capacity(ids.len()),
             incident: FastMap::default(),
@@ -1254,6 +1268,21 @@ impl Graph {
         Ok(graph)
     }
     pub fn connected(&self, id: &str, recursive: bool) -> mlua::Result<Vec<String>> {
+        self.collect_connected(id, recursive, str::to_owned)
+    }
+
+    /// The graph owns both endpoint IDs. The solver only needs a borrowed
+    /// view while picking a root and traversing a component.
+    pub(crate) fn connected_ids(&self, id: &str, recursive: bool) -> mlua::Result<Vec<&str>> {
+        self.collect_connected(id, recursive, |id| id)
+    }
+
+    fn collect_connected<'a, T>(
+        &'a self,
+        id: &str,
+        recursive: bool,
+        save: impl Fn(&'a str) -> T,
+    ) -> mlua::Result<Vec<T>> {
         if !self.incident.contains_key(id) {
             return Ok(Vec::new());
         }
@@ -1286,7 +1315,7 @@ impl Graph {
                 };
                 if let Some(other) = other {
                     if seen.insert(other) {
-                        result.push(other.clone());
+                        result.push(save(other));
                         if recursive {
                             queue.push_back(other);
                         }

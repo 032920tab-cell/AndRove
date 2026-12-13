@@ -218,19 +218,10 @@ fn batch(
     graph: &Graph,
     ids: &HashSet<String>,
     inputs: &mut solver::Inputs,
+    numeric: bool,
 ) -> mlua::Result<Prepared> {
-    // The graph already resolved IsKinematic and endpoint activity for
-    // this flush. Keep inactive/error edges in the batch as before.
-    let edits = ids
-        .iter()
-        .filter(|id| graph.edge(id).map_or_else(
-            || drives_pose(ctx, id),
-            |edge| edge.rigid && edge.class != "WeldConstraint",
-        ))
-        .map(|id| (id.clone(), serde_json::Map::new()))
-        .collect();
     inputs.refresh(ctx);
-    solver::prepare_with_inputs(ctx, graph, &edits, Transforms::Targets, &HashSet::new(), inputs)
+    solver::prepare_targets(ctx, graph, ids, inputs, numeric)
 }
 pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let state = state(lua, ctx)?;
@@ -243,7 +234,9 @@ pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let graph = Graph::build(ctx, Scope::Rigid)?;
     let ids = {
         let mut s = state.borrow_mut();
-        let mut ids = s.pending.clone();
+        // No callback runs while solving. Move the pending IDs into this
+        // batch; any work enqueued by notifications belongs to the next one.
+        let mut ids = std::mem::take(&mut s.pending);
         // Poses alone cannot activate a joint. Use the graph cache's own
         // inputs to also catch changes made outside this VM's event stream.
         let topology = Graph::topology_mark(ctx);
@@ -261,7 +254,8 @@ pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         return Ok(());
     }
     let result = (|| {
-        let prepared = batch(ctx, &graph, &ids, &mut state.borrow_mut().inputs)?;
+        let numeric = ctx.borrow().numeric_poses();
+        let prepared = batch(ctx, &graph, &ids, &mut state.borrow_mut().inputs, numeric)?;
         let command = if world::uses_actor_namespace(ctx) {
             let mut keys = ids.iter().cloned().collect::<Vec<_>>();
             keys.sort();
@@ -274,13 +268,23 @@ pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         } else {
             None
         };
-        let changes = world::apply_pose_command(ctx, prepared.writes, false, command)?;
+        let changes = if numeric {
+            world::apply_simulated_parts(lua, ctx, prepared.frames)?
+        } else {
+            world::apply_pose_command(ctx, prepared.writes, false, command)?
+        };
         finish(ctx, &state, &ids, true);
         world::pose_events(lua, ctx, changes)
     })();
     if let Err(error) = result {
         finish(ctx, &state, &ids, false);
         report(ctx, &ids, error);
+    }
+    let mut state = state.borrow_mut();
+    if state.pending.is_empty() && ids.capacity() <= LIMIT * 2 {
+        let mut ids = ids;
+        ids.clear();
+        state.pending = ids;
     }
     Ok(())
 }

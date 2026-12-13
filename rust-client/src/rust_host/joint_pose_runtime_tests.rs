@@ -1,6 +1,40 @@
 use super::*;
 
 #[test]
+fn starting_actor_mid_frame_restores_root_pose_rows_before_fork() {
+    let (root, world, pool) = setup();
+    root.load(r#"
+        local a=Instance.new("Part",workspace);a.Name="A";a.Anchored=true
+        local b=Instance.new("Part",workspace);b.Name="B"
+        link=Instance.new("Motor6D",a);link.Part0=a;link.Part1=b
+    "#).exec().unwrap();
+    crate::rust_host::movement::flush_joint_poses(&root, &world).unwrap();
+    world.borrow_mut().effects.clear();
+    assert!(!has_live_vms(&root));
+    world::internal_frame(&world, || {
+        root.load("link.Transform=CFrame.new(0,3,0)").exec().unwrap();
+        crate::rust_host::movement::flush_joint_poses(&root, &world).unwrap();
+        let count = {
+            let w = world.borrow();
+            let rows = w.effects["mutations"].as_array().unwrap();
+            assert!(rows.iter().any(Json::is_string));
+            rows.len()
+        };
+        ensure_actor(&root, &world, &pool, "worker").unwrap();
+        assert!(has_live_vms(&root));
+        assert!(!world.borrow().numeric_poses());
+        let runtime = runtime_ref(&root).unwrap();
+        runtime.borrow().actors["worker"].borrow().lua
+            .load("assert(workspace.B.Position.Y==3)").exec().unwrap();
+        let w = world.borrow();
+        let rows = w.effects["mutations"].as_array().unwrap();
+        assert_eq!(rows.len(), count);
+        assert!(rows.iter().all(Json::is_object));
+        assert!(rows.iter().any(|r| r["property"]=="Position" && r["value"]["$vector3"][1]==3.));
+    });
+}
+
+#[test]
 fn actor_joint_commands_publish_resulting_part_events_to_other_running_vms() {
     let (root, world, pool) = setup();
     root.load(

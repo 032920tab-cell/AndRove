@@ -413,7 +413,44 @@ fn blend(contributions: &mut [Contribution]) -> mlua::Result<CFrameValue> {
     ))
 }
 
-type FaceValues = BTreeMap<(Rc<str>, String), f64>;
+type FaceKey = (Rc<str>, Rc<str>);
+/// Sorted by instance then property, unique after mixing. Diff the two
+/// frames in one walk, keeping ordinary writes ahead of all releases.
+type FaceValues = Vec<(FaceKey, f64)>;
+type FaceWrite = (Rc<str>, Rc<str>, f64);
+
+fn face_changes(
+    ctx: &WorldRef,
+    old: &FaceValues,
+    next: &FaceValues,
+    known: bool,
+    touched: &FrameMap<Box<str>, ()>,
+) -> Vec<FaceWrite> {
+    let mut writes = Vec::new();
+    let mut releases = Vec::new();
+    let mut prior = old.iter().peekable();
+    for (pair @ (id, key), value) in next {
+        while prior.peek().is_some_and(|(p, _)| p < pair) {
+            releases.push(prior.next().unwrap());
+        }
+        if let Some((_, prev)) = prior.next_if(|(p, _)| p == pair) {
+            if known && prev == value && !touched.contains_key(id.as_ref()) {
+                continue;
+            }
+        }
+        writes.push((id.clone(), key.clone(), *value));
+    }
+    // Only release values still owned by us. An intervening external
+    // write or replacement of the target must survive stopping the track.
+    for ((id, key), value) in releases.into_iter().chain(prior) {
+        if current_number_is(ctx, id, key, *value)
+            && ctx.borrow().nodes.is_live(id)
+        {
+            writes.push((id.clone(), key.clone(), 0.));
+        }
+    }
+    writes
+}
 
 // Most channels have one track. Store its sample in the map, and only
 // allocate a list for tracks that actually overlap. Preserve insertion
@@ -492,7 +529,7 @@ fn current_number_is(ctx: &WorldRef, id: &str, key: &str, expected: f64) -> bool
 struct Plan {
     ik: ik::Results,
     targets: Vec<(String, CFrameValue)>,
-    numbers: Vec<(Rc<str>, String, f64)>,
+    numbers: Vec<FaceWrite>,
     /// The rigs whose joint ends guard this evaluation (see `guards`).
     guard_rigs: Vec<Rc<Rig>>,
     owned: BTreeMap<String, CFrameValue>,
@@ -504,7 +541,7 @@ type FrameMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
 fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
     // Each playing Animator's rig and its model's scale (read once a frame: nothing
     // in this plan writes).
-    let mut rigs: FrameMap<String, (Option<Rc<Rig>>, f64)> = FrameMap::default();
+    let mut rigs: FrameMap<String, (Option<Rc<Rig>>, std::cell::OnceCell<f64>)> = FrameMap::default();
     let mut cache = store.animation_poses.rigs.borrow_mut();
     // Cached rigs whose joint references (Part0/Part1, Attachment0/1) were confirmed at
     // the last plan and whose joints the node map's change log has not named since: their
@@ -547,8 +584,8 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
         _ => FrameMap::default(),
     };
     let mut contributions: FrameMap<Rc<str>, Vec<Contribution>> = FrameMap::default();
-    let mut number_contributions: FrameMap<(Rc<str>, String), FaceMix> =
-        FrameMap::default();
+    let mut number_contributions: FrameMap<FaceKey, FaceMix> =
+        FrameMap::with_capacity_and_hasher(store.animation_poses.owned_numbers.len(), Default::default());
     let mut used_rigs: Vec<Rc<Rig>> = Vec::new();
     let mut work = 0usize;
     for track in &store.tracks {
@@ -567,13 +604,16 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
             let hold = refs_hold.contains_key(t.animator.as_str());
             let rig = cached_rig(ctx, &mut cache, &t.animator, hold, now)?;
             used_rigs.extend(rig.clone());
-            let scale = rig.as_ref().map_or(1., |rig| movement::model_scale_or_one(ctx, &rig.model));
-            rigs.insert(t.animator.clone(), (rig, scale));
+            rigs.insert(t.animator.clone(), (rig, Default::default()));
         }
         let Some((Some(rig), scale)) = rigs.get(t.animator.as_str()) else {
             continue;
         };
-        let scale = *scale;
+        // A purely facial track needs no model scale. Another track on
+        // this same animator may still sample a joint later in the frame.
+        let scale = if poses.channels.is_empty() { 1. } else {
+            *scale.get_or_init(|| movement::model_scale_or_one(ctx, &rig.model))
+        };
         for channel in &poses.channels {
             work += 1;
             if work > 65_536 {
@@ -659,28 +699,30 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
         let hold = refs_hold.contains_key(animator);
         let rig = cached_rig(ctx, &mut cache, animator, hold, now).ok().flatten();
         used_rigs.extend(rig.clone());
-        rigs.insert(animator.to_owned(), (rig.clone(), 1.));
+        rigs.insert(animator.to_owned(), (rig.clone(), Default::default()));
         rig
     });
     cache.retain(|animator, _| rigs.contains_key(animator));
     drop(cache);
-    let mut desired_numbers = BTreeMap::new();
-    for (target, mut contributions) in number_contributions {
-        desired_numbers.insert(target, contributions.value());
+    // Playing clips normally keep the same control set. Consume those
+    // samples in last frame's sorted order; sort only after a binding change.
+    let mut desired_numbers = FaceValues::with_capacity(number_contributions.len());
+    let previous = &store.animation_poses.owned_numbers;
+    if previous.len() == number_contributions.len() {
+        for (key, _) in previous {
+            let Some((target, mut mix)) = number_contributions.remove_entry(key) else { break };
+            desired_numbers.push((target, mix.value()));
+        }
+    }
+    if !number_contributions.is_empty() {
+        desired_numbers.extend(number_contributions.into_iter()
+            .map(|(target, mut mix)| (target, mix.value())));
+        desired_numbers.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     }
     let mut targets = desired
         .iter()
         .map(|(id, f)| (id.clone(), f.clone()))
         .collect::<Vec<_>>();
-    let mut numbers = Vec::new();
-    for (pair @ (id, key), value) in &desired_numbers {
-        if numbers_known && !touched.contains_key(id.as_ref())
-            && store.animation_poses.owned_numbers.get(pair) == Some(value)
-        {
-            continue;
-        }
-        numbers.push((id.clone(), key.clone(), *value));
-    }
     // Release only values still owned by the last evaluation. Later script
     // writes and replacement received poses must survive stopping the track.
     for (id, frame) in &store.animation_poses.owned {
@@ -691,14 +733,8 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
             targets.push((id.clone(), store.animation_poses.ik.rest(id).unwrap_or_else(identity)));
         }
     }
-    for (pair @ (id, key), value) in &store.animation_poses.owned_numbers {
-        if !desired_numbers.contains_key(pair)
-            && current_number_is(ctx, id, key, *value)
-            && ctx.borrow().nodes.get(id).is_some_and(|n| !n.destroyed)
-        {
-            numbers.push((id.clone(), key.clone(), 0.));
-        }
-    }
+    let numbers = face_changes(ctx, &store.animation_poses.owned_numbers, &desired_numbers,
+        numbers_known, &touched);
     Ok(Plan {
         ik,
         targets,
@@ -743,7 +779,7 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         let mut emitted = false;
         let written = plan.numbers.iter().zip(&current).try_for_each(|((id, key, value), current)| -> mlua::Result<()> {
             if *current != *value {
-                world::set_engine_property(ctx, id, key, json!(*value), None)?;
+                world::set_animated_face(ctx, id, key, *value)?;
                 emitted = true;
                 world::emit_property_changed_direct(lua, ctx, id, key)?;
             }

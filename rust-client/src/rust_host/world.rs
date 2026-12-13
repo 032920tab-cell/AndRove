@@ -39,6 +39,11 @@ mod live_collection_tests;
 pub(crate) use world_pose_batch::{
     apply_pose_batch, apply_pose_command, pose_events, PoseWrite, EXPLICIT_PIVOT,
 };
+#[path = "world_frame_poses.rs"]
+mod world_frame_poses;
+pub(crate) use world_frame_poses::{
+    apply_animated_transforms, apply_simulated_parts, expand_frame_poses, internal_frame, FramePose,
+};
 #[path = "world_model_scale.rs"]
 mod world_model_scale;
 pub(crate) use world_model_scale::{apply_scale_batch, commit_mesh};
@@ -351,6 +356,8 @@ pub struct World {
     actor_root_joint_cursor: Option<(u64, u64)>,
     lightweight_assets: bool,
     pub effects: JsonMap<String, Json>,
+    /// Present only for a root frame with no observer of its mutation reply.
+    frame_poses: Option<world_frame_poses::Journal>,
     pub focused_textbox: Option<String>,
     pub focused_text: String,
     pub focused_text_revision: u64,
@@ -636,6 +643,7 @@ impl World {
             actor_root_joint_cursor: None,
             lightweight_assets: self.lightweight_assets,
             effects: JsonMap::new(),
+            frame_poses: None,
             focused_textbox: self.focused_textbox.clone(),
             focused_text: self.focused_text.clone(),
             focused_text_revision: self.focused_text_revision,
@@ -1121,6 +1129,7 @@ impl World {
                 .and_then(Json::as_bool)
                 .unwrap_or(false),
             effects: JsonMap::new(),
+            frame_poses: None,
             focused_textbox: None,
             focused_text: String::new(),
             focused_text_revision: 0,
@@ -4154,6 +4163,23 @@ pub fn get_property(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
     get_property_from_world(&ctx.borrow(), id, key)
 }
 
+fn face_channel(key: &str) -> bool {
+    super::reflection::property("FaceControls", key)
+        .is_some_and(|(class, property)| class.name == "FaceControls" && property.type_name == "float")
+}
+
+/// Only playback's own numeric writes are pose changes. Script and
+/// receipt writes must keep invalidating the next plan's ownership check.
+pub(crate) fn set_animated_face(ctx: &WorldRef, id: &str, key: &str, value: f64) -> mlua::Result<()> {
+    if ctx.borrow().nodes.class_name(id) == Some("FaceControls") && face_channel(key) {
+        let mut w = ctx.borrow_mut();
+        let data = w.nodes.pose_data_mut(id).unwrap();
+        data.local_overrides.insert(key.into(), json!(value));
+        return Ok(());
+    }
+    set_engine_property(ctx, id, key, json!(value), None)
+}
+
 /// A numeric facial channel is a plain float, not an enum or a derived
 /// property. Read an override or a local constructor value without walking
 /// the API hierarchy for every zero-valued channel of every animated head.
@@ -4161,9 +4187,7 @@ pub fn get_property(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
 pub(crate) fn face_number(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<f64>> {
     let w = ctx.borrow();
     if let Some(entry) = w.nodes.entry(id).filter(|e| e.class_name() == "FaceControls") {
-        if super::reflection::property("FaceControls", key)
-            .is_some_and(|(class, property)| class.name == "FaceControls" && property.type_name == "float")
-        {
+        if face_channel(key) {
             let value = if let Some(node) = entry.full_node() {
                 node.local_overrides.get(key).or_else(|| {
                     (node.projected.is_none() && !node.server_owned).then(|| node.properties.get(key)).flatten()

@@ -50,7 +50,7 @@ fn decode_raw(raw: &[u8], times: &Rc<[f64]>) -> Option<PoseData> {
         .map(|_| Some(Channel { path: r.path()?, keys: r.keys(times)? }))
         .collect::<Option<Vec<_>>>()?;
     let numbers = (0..r.u32()?)
-        .map(|_| Some(NumberChannel { path: r.path()?, keys: r.number_keys(times)? }))
+        .map(|_| Some(NumberChannel::new(r.path()?, r.number_keys(times)?)))
         .collect::<Option<Vec<_>>>()?;
     r.0.is_empty().then_some(PoseData { channels, numbers })
 }
@@ -143,9 +143,10 @@ fn encode(data: &PoseData, out: &mut Vec<u8>) {
 fn put_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
 }
-fn put_path(out: &mut Vec<u8>, path: &[String]) {
+fn put_path(out: &mut Vec<u8>, path: &[impl AsRef<str>]) {
     put_u32(out, path.len() as u32);
     for name in path {
+        let name = name.as_ref();
         put_u32(out, name.len() as u32);
         out.extend_from_slice(name.as_bytes());
     }

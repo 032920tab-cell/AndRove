@@ -135,6 +135,9 @@ pub(super) fn step(lua: &Lua) -> mlua::Result<()> {
         return Ok(());
     };
     let mut queue = std::mem::take(&mut state.borrow_mut().pending);
+    if let Some(pending) = queue.front() {
+        world::expand_frame_poses(&pending.world);
+    }
     let mut bytes = queue
         .front()
         .map(|p| serde_json::to_vec(&p.world.borrow().effects).map(|v| v.len()))

@@ -337,6 +337,8 @@ fn commit(lua: &Lua, ctx: &WorldRef, id: &str, next: Data) -> mlua::Result<()> {
         row["data"] = serde_json::to_value(&next).map_err(mlua::Error::external)?;
     }
     let revision = world::get_property_revision(ctx, id, "ValuesAndTimes");
+    // The byte budget includes previous pose values, not just their slots.
+    world::expand_frame_poses(ctx);
     {
         let w = ctx.borrow();
         let rows = w.effects.get("mutations");

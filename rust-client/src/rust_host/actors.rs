@@ -2126,6 +2126,9 @@ fn ensure_actor_inner(
     if !world::is_a(root_world, actor_id, "Actor") {
         return Err(error("Actor VM requires a live Actor instance"));
     }
+    // A root-only frame can acquire an observer part way through the
+    // frame. Preserve the original values and cursor of every earlier edit.
+    world::expand_frame_poses(root_world);
     if let Some(actor) = runtime.borrow().actors.get(actor_id).cloned() {
         return Ok(actor);
     }

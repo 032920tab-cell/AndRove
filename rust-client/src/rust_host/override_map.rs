@@ -361,7 +361,7 @@ impl Overrides {
         self.write_matrix("CFrame", position, rotation);
     }
 
-    fn write_matrix(&mut self, key: &str, position: Vec3, rotation: [f64; 9]) {
+    pub(crate) fn write_matrix(&mut self, key: &str, position: Vec3, rotation: [f64; 9]) {
         if let Some(Field::Frame(f)) = self.fields.get_mut(key) {
             f.numbers = (position, rotation);
             if let Some(json) = f.encoded.get_mut() {

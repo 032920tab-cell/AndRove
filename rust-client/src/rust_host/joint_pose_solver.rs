@@ -93,6 +93,7 @@ pub(super) enum Transforms {
 pub(super) struct Prepared {
     pub writes: Vec<world::PoseWrite>,
     pub members: Vec<String>,
+    pub frames: Vec<world::FramePose>,
 }
 
 // C0/C1 only expose the attachment's local CFrame. Rig sockets can sit
@@ -201,6 +202,30 @@ pub(super) fn part_write(ctx: &WorldRef, id: &str, next: Frame) -> Option<world:
     })
 }
 
+/// Like part_write, but do not encode a matrix and three alias vectors
+/// unless a noncanonical old value needs the normal comparison.
+fn part_changed(ctx: &WorldRef, id: &str, next: Frame) -> bool {
+    let w = ctx.borrow();
+    if let Some(fields) = world::local_fields(&w, id) {
+        if let Some((p, r)) = fields.packed_frame() {
+            if p != next.p || roblox_orthonormalize(r) != next.r {
+                return true;
+            }
+            if let (Some(position), Some(orientation), Some(rotation)) = (
+                fields.packed_vector("Position"),
+                fields.packed_vector("Orientation"),
+                fields.packed_vector("Rotation"),
+            ) {
+                return position != next.p
+                    || orientation != part_euler_angles(next.r, true)
+                    || rotation != part_euler_angles(next.r, false);
+            }
+        }
+    }
+    drop(w);
+    part_write(ctx, id, next).is_some()
+}
+
 pub(super) fn prepare(
     ctx: &WorldRef,
     graph: &Graph,
@@ -208,25 +233,51 @@ pub(super) fn prepare(
     mode: Transforms,
     authoritative: &HashSet<String>,
 ) -> mlua::Result<Prepared> {
-    prepare_with_inputs(ctx, graph, edits, mode, authoritative, &mut Inputs::default())
-}
-
-pub(super) fn prepare_with_inputs(
-    ctx: &WorldRef,
-    graph: &Graph,
-    edits: &Edits,
-    mode: Transforms,
-    authoritative: &HashSet<String>,
-    inputs: &mut Inputs,
-) -> mlua::Result<Prepared> {
     if edits.len() > LIMIT {
         return Err(err("joint pose batch exceeds 4096 joints"));
     }
+    prepare_with_inputs(ctx, graph, edits.keys(), |edge| edits.get(&edge.id), mode,
+        authoritative, &mut Inputs::default(), false)
+}
+
+/// Target flushes change no C0/C1 fields. Borrow the pending set itself
+/// rather than building another table of cloned IDs and empty field maps.
+pub(super) fn prepare_targets(
+    ctx: &WorldRef,
+    graph: &Graph,
+    ids: &HashSet<String>,
+    inputs: &mut Inputs,
+    numeric: bool,
+) -> mlua::Result<Prepared> {
+    let targets = ids.iter().filter(|id| graph.edge(id).map_or_else(
+        || drives_pose(ctx, id),
+        |edge| edge.rigid && edge.class != "WeldConstraint",
+    ));
+    if ids.len() > LIMIT && targets.clone().nth(LIMIT).is_some() {
+        return Err(err("joint pose batch exceeds 4096 joints"));
+    }
+    let empty = serde_json::Map::new();
+    // Only active rigid edges reach the dirty lookup below.
+    prepare_with_inputs(ctx, graph, targets, |edge| {
+        (edge.class != "WeldConstraint" && ids.contains(&edge.id)).then_some(&empty)
+    }, Transforms::Targets, &HashSet::new(), inputs, numeric)
+}
+
+fn prepare_with_inputs<'a, 'b>(
+    ctx: &WorldRef,
+    graph: &Graph,
+    ids: impl Iterator<Item = &'a String>,
+    lookup: impl Fn(&crate::rust_host::joint_graph::Edge) -> Option<&'b serde_json::Map<String, Json>>,
+    mode: Transforms,
+    authoritative: &HashSet<String>,
+    inputs: &mut Inputs,
+    numeric: bool,
+) -> mlua::Result<Prepared> {
     // One root per connected component. Keep the size for the batch limit,
     // and collect member IDs in root order during the actual solve below.
     let mut roots = Vec::new();
-    let mut covered = HashSet::<String, foldhash::fast::RandomState>::default();
-    for edge in edits.keys().filter_map(|id| graph.edge(id)) {
+    let mut covered = HashSet::<&str, foldhash::fast::RandomState>::default();
+    for edge in ids.filter_map(|id| graph.edge(id)) {
         if let Some(error) = &edge.error {
             return Err(err(format!("joint pose unavailable: {error}")));
         }
@@ -240,17 +291,20 @@ pub(super) fn prepare_with_inputs(
         if crate::rust_host::joint_graph::container(ctx, start, false)?.is_none() {
             return Err(err("joint root is unavailable"));
         }
-        let members = graph.connected(start, true)?;
+        let members = graph.connected_ids(start, true)?;
         let root = geometry::choose_root(ctx, &members, start, |part| inputs.score(ctx, part))?;
         roots.push((root, members.len() + 1));
-        covered.insert(start.to_owned());
+        covered.insert(start);
         covered.extend(members);
     }
     roots.sort_unstable();
     let mut writes = Vec::new();
-    let mut all = Vec::with_capacity(covered.len().min(LIMIT));
+    let mut frames = Vec::new();
+    let mut all = Vec::with_capacity(if numeric { 0 } else { covered.len().min(LIMIT) });
+    let mut total = 0;
     for (root, count) in roots {
-        if all.len() + count > LIMIT {
+        total += count;
+        if total > LIMIT {
             return Err(err("joint pose batch exceeds 4096 parts"));
         }
         // No writes are applied until the whole batch has succeeded. Only
@@ -260,7 +314,7 @@ pub(super) fn prepare_with_inputs(
             frame(ctx, id, "CFrame")
                 .map_err(|_| err(format!("joint branch CFrame is unavailable for {id}")))
         };
-        covered.remove(&root);
+        covered.remove(root.as_str());
         let mut queue = VecDeque::from([(root.as_str(), previous(&root)?, false)]);
         while let Some((parent, pose, moved)) = queue.pop_front() {
             let mut old_inverse = None;
@@ -278,8 +332,10 @@ pub(super) fn prepare_with_inputs(
                 let Some(member) = covered.take(child) else {
                     continue;
                 };
-                all.push(member);
-                let dirty = edits.get(&edge.id);
+                if !numeric {
+                    all.push(member.to_owned());
+                }
+                let dirty = lookup(edge);
                 let moving = !authoritative.contains(child) && (dirty.is_some() || moved);
                 let next = if !moving {
                     previous(child)?
@@ -301,7 +357,13 @@ pub(super) fn prepare_with_inputs(
                     pose.mul(relative)?
                 };
                 if moving {
-                    if let Some(write) = part_write(ctx, child, next) {
+                    if numeric {
+                        if part_changed(ctx, child, next) {
+                            frames.push(world::FramePose {
+                                id: child.into(), position: next.p, rotation: next.r,
+                            });
+                        }
+                    } else if let Some(write) = part_write(ctx, child, next) {
                         writes.push(write);
                     }
                 }
@@ -310,12 +372,15 @@ pub(super) fn prepare_with_inputs(
         }
         // Match Graph::connected's breadth-first order, followed by the
         // root, for actor journals and immediate C0/C1 commands.
-        all.push(root);
+        if !numeric {
+            all.push(root);
+        }
     }
     debug_assert!(covered.is_empty());
     Ok(Prepared {
         writes,
         members: all,
+        frames,
     })
 }
 

@@ -414,7 +414,7 @@ fn tagged_pose(tag: &str, value: Json) -> Json {
     Json::Object(outer)
 }
 
-fn encode_frame(cf: &CFrameValue) -> Json {
+pub(super) fn encode_frame(cf: &CFrameValue) -> Json {
     let mut frame = serde_json::Map::with_capacity(2);
     frame.insert("position".into(), encode_numbers(cf.position));
     frame.insert("rotation".into(), encode_numbers(cf.rotation));
@@ -459,7 +459,7 @@ pub(crate) fn part_euler_angles(rotation: [f64; 9], yxz: bool) -> [f64; 3] {
         f64::from((if a == -180.0 { 180.0 } else { a }) as f32)
     })
 }
-fn part_fields(cf: &CFrameValue) -> [(&'static str, Json); 4] {
+pub(super) fn part_fields(cf: &CFrameValue) -> [(&'static str, Json); 4] {
     let vector = |v: [f64; 3]| tagged_pose("$vector3", encode_numbers(v));
     [
         ("CFrame", encode_frame(cf)),

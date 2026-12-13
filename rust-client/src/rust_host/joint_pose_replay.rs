@@ -94,7 +94,7 @@ pub(crate) fn replay(
                 let ids = ids.into_iter().collect::<HashSet<_>>();
                 let state = state(lua, ctx)?;
                 let outcome = (|| {
-                    let p = batch(ctx, &graph, &ids, &mut state.borrow_mut().inputs)?;
+                    let p = batch(ctx, &graph, &ids, &mut state.borrow_mut().inputs, false)?;
                     world::apply_pose_batch(ctx, p.writes, false)
                 })();
                 ack_edges(&state, &graph, &ids);

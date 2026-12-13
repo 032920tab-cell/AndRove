@@ -87,7 +87,8 @@ impl KeyframeMeta {
                     let channel = numbers.get(index as usize)?;
                     let key = channel.key_at(self.time)?;
                     let mut row = serde_json::Map::new();
-                    row.insert("path".into(), Json::from(channel.path.clone()));
+                    row.insert("path".into(), Json::Array(channel.path.iter()
+                        .map(|name| Json::String(name.to_string())).collect()));
                     row.insert("value".into(), Json::from(key.value));
                     row.insert("weight".into(), Json::from(key.weight));
                     row.insert("easing_style".into(), Json::from(key.style));
@@ -372,8 +373,15 @@ impl KeyFrame {
     }
 }
 pub(super) struct NumberChannel {
-    pub path: Vec<String>,
+    // A channel's property name is shared with the mix and ownership
+    // tables on every frame, even when the control value is constant.
+    pub path: Box<[Rc<str>]>,
     keys: NumberKeys,
+}
+impl NumberChannel {
+    fn new(path: Vec<String>, keys: NumberKeys) -> Self {
+        Self { path: path.into_iter().map(Rc::from).collect(), keys }
+    }
 }
 struct NumberKey {
     time: f64,
@@ -734,7 +742,7 @@ impl Clip {
                 .collect(),
             numbers: numbers
                 .into_iter()
-                .map(|(path, keys)| NumberChannel { keys: NumberKeys::pack(&keys, &times), path })
+                .map(|(path, keys)| NumberChannel::new(path, NumberKeys::pack(&keys, &times)))
                 .collect(),
         };
         Ok(Self {

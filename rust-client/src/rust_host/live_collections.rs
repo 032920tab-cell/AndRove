@@ -71,6 +71,13 @@ fn active(lua: &Lua, ctx: &WorldRef) -> Vec<Collection> {
         .collect()
 }
 
+pub(super) fn has_active(lua: &Lua, ctx: &WorldRef) -> bool {
+    lua.app_data_ref::<Active>().is_some_and(|list| {
+        let owner = Rc::downgrade(ctx);
+        list.0.iter().any(|(_, c)| c.0.world.ptr_eq(&owner))
+    })
+}
+
 pub(crate) fn refresh(lua: &Lua, ctx: &WorldRef) -> Result<()> {
     for c in active(lua, ctx) {
         if let Err(error) = c.sync(lua, ctx) {

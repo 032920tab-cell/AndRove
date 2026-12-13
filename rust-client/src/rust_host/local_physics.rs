@@ -1587,7 +1587,12 @@ fn wake_mutated_parts(
     let large = rows.len() > 512;
     let mut seen = std::collections::HashSet::<&str, foldhash::fast::RandomState>::default();
     let mut last = None;
-    for id in rows.iter().filter_map(|r| r.get("id").and_then(Json::as_str)) {
+    // Compact root poses retain one bare ID and empty alias slots.
+    let compact = w.numeric_poses();
+    for id in rows.iter().filter_map(|r| match r {
+        Json::String(id) if compact => Some(id.as_str()),
+        _ => r.get("id").and_then(Json::as_str),
+    }) {
         if last == Some(id) {
             continue;
         }
