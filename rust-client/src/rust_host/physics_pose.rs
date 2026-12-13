@@ -32,6 +32,9 @@ impl Motion {
             mlua::Error::RuntimeError("engine update references an unknown instance".into())
         })?;
         let fields = &mut data.local_overrides;
+        if mask == 0 && fields.update_motion((self.position, self.rotation), self.linear, self.angular) {
+            return Ok(());
+        }
         fields.write_frame(self.position, self.rotation);
         // A preceding script move may have left explicit, now stale aliases.
         for (i, key) in ALIASES.into_iter().enumerate() {

@@ -324,6 +324,50 @@ impl Overrides {
         self.fields.get(key)?.numbers()
     }
 
+    /// Most stepped parts have only a handful of overrides. Collect their
+    /// four simulation inputs in one pass. Raw and missing fields still use
+    /// the ordinary property resolver; never turn an absent size into zero.
+    pub(super) fn motion_inputs(&self) -> Option<(Frame, Option<Vec3>, Vec3, Vec3)> {
+        if self.len() > 16 {
+            return None;
+        }
+        let (mut frame, mut size, mut linear, mut angular) = (None, None, None, None);
+        for (key, value) in self.fields.iter() {
+            match key.as_ref() {
+                "CFrame" => if let Field::Frame(f) = value { frame = Some(f.numbers) },
+                "Size" => size = value.numbers(),
+                "AssemblyLinearVelocity" => linear = value.numbers(),
+                "AssemblyAngularVelocity" => angular = value.numbers(),
+                _ => {}
+            }
+        }
+        Some((frame?, size, linear?, angular?))
+    }
+
+    /// The steady-state case for a moving part with no explicit aliases.
+    /// Find all slots first: stale script aliases or missing fields require
+    /// normal insertion/removal, which can relocate the entire map.
+    pub(super) fn update_motion(&mut self, frame: Frame, linear: Vec3, angular: Vec3) -> bool {
+        if self.len() > 16 {
+            return false;
+        }
+        let (mut cf, mut lin, mut ang) = (None, None, None);
+        for (key, value) in self.fields.iter_mut() {
+            match key.as_ref() {
+                "CFrame" => if let Field::Frame(f) = value { cf = Some(f) },
+                "AssemblyLinearVelocity" => lin = Some(value),
+                "AssemblyAngularVelocity" => ang = Some(value),
+                "Position" | "Orientation" | "Rotation" => return false,
+                _ => {}
+            }
+        }
+        let (Some(cf), Some(lin), Some(ang)) = (cf, lin, ang) else { return false };
+        Self::update_matrix(cf, frame.0, frame.1);
+        Self::update_vector(lin, linear);
+        Self::update_vector(ang, angular);
+        true
+    }
+
     pub fn insert(&mut self, key: String, value: Json) {
         if !self.pack(&key, &value) {
             self.fields.insert(key.into(), Field::Raw(value));
@@ -363,12 +407,7 @@ impl Overrides {
 
     pub(crate) fn write_matrix(&mut self, key: &str, position: Vec3, rotation: [f64; 9]) {
         if let Some(Field::Frame(f)) = self.fields.get_mut(key) {
-            f.numbers = (position, rotation);
-            if let Some(json) = f.encoded.get_mut() {
-                let cf = &mut json["$cframe"];
-                fill(&mut cf["position"], position);
-                fill(&mut cf["rotation"], rotation);
-            }
+            Self::update_matrix(f, position, rotation);
         } else {
             self.fields.insert(
                 name(key),
@@ -377,9 +416,25 @@ impl Overrides {
         }
     }
 
+    fn update_matrix(f: &mut Packed<Frame>, position: Vec3, rotation: [f64; 9]) {
+        f.numbers = (position, rotation);
+        if let Some(json) = f.encoded.get_mut() {
+            let cf = &mut json["$cframe"];
+            fill(&mut cf["position"], position);
+            fill(&mut cf["rotation"], rotation);
+        }
+    }
+
     pub(crate) fn write_vector(&mut self, key: &str, xyz: Vec3) {
-        let slot = self.fields.get_mut(key);
-        if let Some(Field::Vector(v)) = slot {
+        if let Some(slot) = self.fields.get_mut(key) {
+            Self::update_vector(slot, xyz);
+        } else {
+            self.fields.insert(name(key), Self::new_vector(xyz));
+        }
+    }
+
+    fn update_vector(slot: &mut Field, xyz: Vec3) {
+        if let Field::Vector(v) = slot {
             // Once upgraded by physics, keep the existing allocation.
             v.numbers = xyz;
             if let Some(json) = v.encoded.get_mut() {
@@ -387,29 +442,32 @@ impl Overrides {
             }
             return;
         }
-        let small = xyz.map(|n| n as f32);
-        let fits = small.map(f64::from) == xyz;
-        if let Some(Field::Inline(old, cache)) = slot {
+        if let Field::Inline(old, cache) = slot {
+            let small = xyz.map(|n| n as f32);
             if let Some(json) = cache.get_mut() {
                 fill(&mut json["$vector3"], xyz);
             }
-            if fits {
+            if small.map(f64::from) == xyz {
                 *old = small;
             } else {
                 let v = Packed::new(xyz);
                 if let Some(json) = cache.take() {
                     let _ = v.encoded.set(*json);
                 }
-                *slot.unwrap() = Field::Vector(v);
+                *slot = Field::Vector(v);
             }
             return;
         }
-        let value = if fits {
+        *slot = Self::new_vector(xyz);
+    }
+
+    fn new_vector(xyz: Vec3) -> Field {
+        let small = xyz.map(|n| n as f32);
+        if small.map(f64::from) == xyz {
             Field::Inline(small, OnceCell::new())
         } else {
             Field::Vector(Packed::new(xyz))
-        };
-        self.fields.insert(name(key), value);
+        }
     }
 }
 
@@ -430,6 +488,45 @@ impl serde::Serialize for Overrides {
 mod tests {
     use super::*;
     const ID: [f64; 9] = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+
+    #[test]
+    fn combined_motion_requires_complete_fields_and_preserves_cached_reads() {
+        let mut f = Overrides::default();
+        f.write_frame([1., 2., 3.], ID);
+        f.write_vector("AssemblyLinearVelocity", [4.; 3]);
+        let next = ([10., 20., 30.], ID);
+        let linear = [0.1, 0.2, 1. + f64::EPSILON];
+        let angular = [-2., -3., -4.];
+        assert!(!f.update_motion(next, linear, angular));
+        assert_eq!(f.packed_frame().unwrap().0, [1., 2., 3.]);
+        f.insert_ref("AssemblyAngularVelocity", &json!({"$vector3":[0,0,1]}));
+        assert!(f.motion_inputs().is_none(), "raw velocity");
+        f.write_vector("AssemblyAngularVelocity", [0.; 3]);
+        f.write_vector("Size", [3.; 3]);
+        f.insert_ref("CanTouch", &json!(true));
+        let _ = f.to_map();
+        for key in ["Position", "Orientation", "Rotation"] {
+            f.write_vector(key, [9.; 3]);
+            let saved = f.to_map();
+            assert!(!f.update_motion(next, linear, angular));
+            assert_eq!(f.to_map(), saved);
+            f.remove(key);
+        }
+        let mut expected = f.clone();
+        expected.write_frame(next.0, next.1);
+        expected.write_vector("AssemblyLinearVelocity", linear);
+        expected.write_vector("AssemblyAngularVelocity", angular);
+        assert!(f.update_motion(next, linear, angular));
+        assert_eq!(f.to_map(), expected.to_map());
+        assert_eq!(f.motion_inputs(), Some((next, Some([3.; 3]), linear, angular)));
+        f.remove("Size");
+        assert_eq!(f.motion_inputs(), Some((next, None, linear, angular)));
+        for i in 0..16 {
+            f.insert(format!("Extra{i}"), json!(i));
+        }
+        assert!(!f.update_motion(next, angular, linear));
+        assert!(f.motion_inputs().is_none());
+    }
 
     #[test]
     fn inline_values_promote_without_rounding_or_reallocating_json() {

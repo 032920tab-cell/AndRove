@@ -89,6 +89,10 @@ impl<V, K: AsRef<str>> SmallMap<V,K> {
         self.entries.iter().map(|(key, value)| (key, value))
     }
 
+    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (&K, &mut V)> + '_ {
+        self.entries.iter_mut().map(|(key, value)| (&*key, value))
+    }
+
     pub fn keys(&self) -> impl Iterator<Item = &K> + '_ {
         self.entries.iter().map(|(key, _)| key)
     }

@@ -2496,10 +2496,20 @@ fn run_simulation(
             chosen.as_str()
         };
 
-        let Some((root_pos, root_rot)) = read_part_frame(ctx, root_part) else {
-            continue;
+        let local = world::local_fields(&ctx.borrow(), root_part).and_then(|f| f.motion_inputs());
+        let ((root_pos, root_rot), size, lin_vel, ang_vel) = if let Some(inputs) = local {
+            inputs
+        } else {
+            let Some(frame) = read_part_frame(ctx, root_part) else { continue };
+            let Some(size) = read_part_size(ctx, root_part) else { continue };
+            (frame, Some(size),
+                read_vec3_prop(ctx, root_part, "AssemblyLinearVelocity").unwrap_or([0.; 3]),
+                read_vec3_prop(ctx, root_part, "AssemblyAngularVelocity").unwrap_or([0.; 3]))
         };
-        let Some(root_size) = read_part_size(ctx, root_part) else {
+        let Some(root_size) = size
+            .filter(|s| s.iter().all(|c| c.is_finite() && *c >= 0.))
+            .or_else(|| read_part_size(ctx, root_part))
+        else {
             continue;
         };
         let root_half = [
@@ -2507,9 +2517,6 @@ fn run_simulation(
             (root_size[1] * 0.5).max(0.05),
             (root_size[2] * 0.5).max(0.05),
         ];
-
-        let lin_vel = read_vec3_prop(ctx, root_part, "AssemblyLinearVelocity").unwrap_or([0.0; 3]);
-        let ang_vel = read_vec3_prop(ctx, root_part, "AssemblyAngularVelocity").unwrap_or([0.0; 3]);
 
         let inv_root = (count > 1).then(|| invert_frame(root_pos, root_rot));
         // A reentrant callback can change inputs after this scene was
