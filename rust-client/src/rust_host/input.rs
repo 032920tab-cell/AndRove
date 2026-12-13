@@ -476,10 +476,14 @@ fn action_with_origin(
     if action
         .get("kind")
         .and_then(Json::as_str)
-        .is_some_and(|k| matches!(k, "scroll" | "wheel"))
+        .is_some_and(|k| matches!(k, "scroll" | "wheel" | "scroll_release"))
     {
         scroll_action(lua, ctx, action)?;
-        super::idle::record_activity(lua, "MouseWheel", "Change", synthetic);
+        if action["kind"] == "scroll_release" {
+            super::idle::record_activity(lua, "Touch", "End", synthetic);
+        } else {
+            super::idle::record_activity(lua, "MouseWheel", "Change", synthetic);
+        }
         return Ok(());
     }
     let events = action
@@ -1379,7 +1383,7 @@ fn scroll_action(lua: &Lua, ctx: &WorldRef, payload: &Json) -> mlua::Result<()> 
         .and_then(Json::as_str)
         .ok_or_else(|| mlua::Error::RuntimeError("GUI target required".into()))?;
     let wheel = kind == "wheel";
-    if !wheel && kind != "scroll" {
+    if !wheel && !matches!(kind, "scroll" | "scroll_release") {
         return Err(mlua::Error::RuntimeError(
             "unsupported scroll action".into(),
         ));
@@ -1396,6 +1400,23 @@ fn scroll_action(lua: &Lua, ctx: &WorldRef, payload: &Json) -> mlua::Result<()> 
         return Err(mlua::Error::RuntimeError(
             "GUI target is no longer visible".into(),
         ));
+    }
+    if kind == "scroll_release" {
+        let v = payload
+            .get("velocity")
+            .and_then(Json::as_array)
+            .filter(|a| a.len() == 2)
+            .ok_or_else(|| {
+                mlua::Error::RuntimeError("scroll release requires two velocities".into())
+            })?;
+        return gui::momentum::release(
+            ctx,
+            id,
+            [
+                bounded_number(&v[0], 8192., "scroll velocity")?,
+                bounded_number(&v[1], 8192., "scroll velocity")?,
+            ],
+        );
     }
     let delta = payload
         .get("delta")
@@ -1430,11 +1451,20 @@ fn scroll_action(lua: &Lua, ctx: &WorldRef, payload: &Json) -> mlua::Result<()> 
     for _ in 0..128 {
         let Some(target) = current.clone() else { break };
         if world::is_a(ctx, &target, "ScrollingFrame") {
-            let used = gui::scroll_by(ctx, &target, [dx, dy]).map_err(mlua::Error::RuntimeError)?;
-            dx = (dx - used[0]).clamp(-4096., 4096.);
-            dy = (dy - used[1]).clamp(-4096., 4096.);
-            consumed |= used[0].abs() > 1e-8 || used[1].abs() > 1e-8;
-            if dx.abs() < 1e-8 && dy.abs() < 1e-8 {
+            ctx.borrow_mut().scrolling.remove(&target);
+            // Touch-down stops coasting in the entire chain. Once movement
+            // has been consumed there's no reason to measure the outer layouts.
+            if dx.abs() >= 1e-8 || dy.abs() >= 1e-8 {
+                let used =
+                    gui::scroll_by(ctx, &target, [dx, dy]).map_err(mlua::Error::RuntimeError)?;
+                if used != [0., 0.] {
+                    world::emit_property_changed_direct(lua, ctx, &target, "CanvasPosition")?;
+                    consumed = true;
+                }
+                dx = (dx - used[0]).clamp(-4096., 4096.);
+                dy = (dy - used[1]).clamp(-4096., 4096.);
+            }
+            if wheel && dx.abs() < 1e-8 && dy.abs() < 1e-8 {
                 break;
             }
         }
@@ -1449,6 +1479,9 @@ fn scroll_action(lua: &Lua, ctx: &WorldRef, payload: &Json) -> mlua::Result<()> 
         {
             break;
         }
+    }
+    if consumed {
+        world::refresh_derived_properties(lua)?;
     }
     if !wheel {
         return Ok(());

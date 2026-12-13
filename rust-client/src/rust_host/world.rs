@@ -299,6 +299,7 @@ pub struct World {
     pub(crate) curve_state: super::curves::CurveState,
     pub(super) assets: super::editable::Assets,
     pub(super) visuals: super::visual_effects::Preview,
+    pub(super) scrolling: super::gui::momentum::State,
     pub(super) fingers: super::playback::finger_controls::State,
     /// Per-world only. An Actor fork can have a different receipt order.
     pub(super) preview_parts: RefCell<Option<Box<super::gui::PartOrder>>>,
@@ -604,6 +605,7 @@ impl World {
             curve_state: self.curve_state.clone(),
             assets: self.assets.clone(),
             visuals: self.visuals.clone(),
+            scrolling: Default::default(),
             fingers: self.fingers.clone(),
             preview_parts: Default::default(),
             styling: self.styling.clone(),
@@ -1084,6 +1086,7 @@ impl World {
             curve_state: super::curves::CurveState::default(),
             assets: Default::default(),
             visuals: Default::default(),
+            scrolling: Default::default(),
             fingers: Default::default(),
             preview_parts: Default::default(),
             styling: Default::default(),
@@ -7613,6 +7616,7 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
         w.curve_state.remove(id);
         w.assets.remove(id);
         w.visuals.remove(id);
+        w.scrolling.remove(id);
         w.styling.remove(id);
         w.fingers.remove(id);
     }

@@ -29,6 +29,7 @@ window.addEventListener("rove:workspace", () => {
         if(!result.ok)$('action-state').textContent=result.error;
     }});
     const scrolling=RoveGuiScroll.create({surface:$('game-gui'),
+        cancelButton:id=>{if(press?.pointerId===id)finishPress(false);},
         enabled:()=>connected&&!document.hidden&&!document.getElementById('workspace-page').hidden,
         send:action=>post('/api/runtime/gui',action),onError:error=>{$('action-state').textContent=error.message;}});
     function resetMovement(){held.clear();if(moving||moveBusy)void sendMovement(true);}

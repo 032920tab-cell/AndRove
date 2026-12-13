@@ -19,6 +19,8 @@ mod tests;
 #[path = "part_order.rs"]
 mod part_order;
 pub(super) use part_order::PartOrder;
+#[path = "gui_momentum.rs"]
+pub(super) mod momentum;
 
 const MAX_DEPTH: usize = 128;
 const MAX_GUI: usize = 600;
@@ -3659,6 +3661,9 @@ pub(super) fn layout_bounds_scaled(ctx: &WorldRef, id: &str) -> Result<([f64; 5]
 /// Apply physical pixel deltas to a local ScrollingFrame and return the
 /// portion consumed after axis and canvas-bound clamping.
 pub fn scroll_by(ctx: &WorldRef, id: &str, delta: [f64; 2]) -> Result<[f64; 2], String> {
+    scroll_delta(ctx, id, delta, true)
+}
+fn scroll_delta(ctx: &WorldRef, id: &str, delta: [f64; 2], apply: bool) -> Result<[f64; 2], String> {
     if !class_is(ctx, id, "ScrollingFrame") {
         return Err("scroll target must be a ScrollingFrame".into());
     }
@@ -3723,7 +3728,7 @@ pub fn scroll_by(ctx: &WorldRef, id: &str, delta: [f64; 2]) -> Result<[f64; 2], 
         (after[0] - before[0]) * outer.scale,
         (after[1] - before[1]) * outer.scale,
     ];
-    if after != before {
+    if apply && after != before {
         let mut world = ctx.borrow_mut();
         let data = world.nodes.data_mut(id).ok_or("scroll target disappeared")?;
         data.local_overrides
@@ -5240,6 +5245,7 @@ fn project_parts(ctx: &WorldRef, frame: &mut Json) {
 
 /// Create GUI/engine bindings that are backed by data in the current snapshot.
 pub fn install(lua: &mlua::Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    momentum::install(ctx);
     world::register_getter(ctx, "TextBounds", text_bounds);
     world::register_getter(ctx, "TextFits", text_fits);
     world::register_setter(ctx, "TextBounds", readonly_text_metric);

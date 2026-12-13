@@ -5,6 +5,7 @@
 // caller scales the root element to fit its stage.
 import { FontCache, type FontReply } from "./fonts";
 import { GuiEffects } from "../../../../ui/gui-effects";
+import { TouchScroll } from "../../../../ui/touch-scroll";
 import { applyImage, clearImage, type ImageState } from "./image";
 import { applyText, clearMeasurer, disposeMeasurer, editorOffset, isText, removeText, type TextEntry } from "./text";
 import type { Color3, Gradient, GuiAction, GuiNode, RenderFrame, Stroke, TextEditor, TextFocus } from "./types";
@@ -104,6 +105,7 @@ export class GuiScene {
   private actionTail: Promise<unknown> = Promise.resolve();
   private wheelQueue: GuiAction[] = [];
   private wheelBusy = false;
+  private touch: TouchScroll;
   private generation = 0;
   private disposed = false;
   private assetActive = 0;
@@ -124,6 +126,13 @@ export class GuiScene {
       },
     );
     o.root.addEventListener("wheel", this.onWheel, { passive: false });
+    this.touch = new TouchScroll({
+      surface: o.root, enabled: () => !this.disposed && o.enabled(),
+      toLocal: (x, y) => o.toLocal(x, y),
+      cancelButton: id => { if (id === this.pointer?.pointerId) this.finishPointer(false); },
+      send: action => { o.onAction?.(action); return o.send(action); },
+      onError: error => o.onError(errorMessage(error)),
+    });
     window.addEventListener("pointerup", this.onPointerUp);
     window.addEventListener("pointercancel", this.onPointerUp);
   }
@@ -667,6 +676,7 @@ export class GuiScene {
       e.dataset.pointerTarget = g.pointerTarget || "";
       e.classList.toggle("interactive", !!g.interactive);
       e.classList.toggle("scrollable", Boolean(g.scrollTarget || g.wheelTarget));
+      this.touch.update(e, g.scrollTarget);
       e.setAttribute("aria-label", String(g.contentText || g.text || g.name));
       e.style.left = `${x}px`;
       e.style.top = `${y}px`;
@@ -714,6 +724,7 @@ export class GuiScene {
     this.effects?.clear();
     this.generation++;
     this.wheelQueue = [];
+    this.touch.reset();
     this.releasePointer();
     this.fonts.clear();
     clearMeasurer();
@@ -731,6 +742,7 @@ export class GuiScene {
   }
 
   dispose() {
+    this.touch.destroy();
     this.releasePointer();
     this.clear(true);
     this.disposed = true;

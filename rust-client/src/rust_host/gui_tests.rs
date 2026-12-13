@@ -303,6 +303,187 @@ fn setup_lua_gui_world() -> (
     (lua, ctx, scheduler)
 }
 
+const SCROLL_SETUP: &str = r#"
+    local pg = game:GetService("Players").tester.PlayerGui
+    screen=Instance.new("ScreenGui",pg)
+    function scroller(parent, direction)
+        local s=Instance.new("ScrollingFrame")
+        s.Size=UDim2.fromOffset(100,100)
+        s.CanvasSize=UDim2.fromOffset(1000,1000)
+        s.ScrollBarThickness=0
+        s.ScrollingDirection=direction
+        s.Parent=parent
+        return s
+    end
+    outer=scroller(screen,Enum.ScrollingDirection.Y)
+    inner=scroller(outer,Enum.ScrollingDirection.X)
+    item=Instance.new("TextButton",inner)
+"#;
+fn scroll_input(lua: &mlua::Lua, ctx: &WorldRef, mut event: Json) -> mlua::Result<()> {
+    let item = lua.globals().get::<mlua::Value>("item")?;
+    event["id"] = json!(world::instance_id(&item).unwrap());
+    crate::ui_server::validate_request("/api/runtime/gui", event.clone()).unwrap();
+    super::super::input::action(lua, ctx, &event)
+}
+
+#[test]
+fn scrollers_coast_on_their_own_axes_and_reset_independently() -> mlua::Result<()> {
+    let (lua, ctx, sched) = setup_lua_gui_world();
+    lua.load(SCROLL_SETUP).exec()?;
+    lua.load(
+        r#"
+        assert(outer:GetScrollVelocity()==Vector2.zero and inner:GetScrollVelocity()==Vector2.zero)
+        changes=0
+        inner:GetPropertyChangedSignal("CanvasPosition"):Connect(function() changes+=1 end)
+    "#,
+    )
+    .exec()?;
+    scroll_input(&lua, &ctx, json!({"kind":"scroll","delta":[40,75]}))?;
+    lua.load(
+        r#"
+        assert(outer.CanvasPosition==Vector2.new(0,75) and inner.CanvasPosition==Vector2.new(40,0))
+        assert(outer:GetScrollVelocity()==Vector2.zero and inner:GetScrollVelocity()==Vector2.zero)
+    "#,
+    )
+    .exec()?;
+    scroll_input(
+        &lua,
+        &ctx,
+        json!({"kind":"scroll_release","velocity":[375,750]}),
+    )?;
+    lua.load(
+        r#"
+        assert(inner:GetScrollVelocity()==Vector2.new(375,0))
+        assert(outer:GetScrollVelocity()==Vector2.new(0,750))
+        assert(outer.CanvasPosition.Y==75 and inner.CanvasPosition.X==40)
+    "#,
+    )
+    .exec()?;
+    momentum::tick(&lua, &ctx, 0.1)?;
+    lua.load(
+        r#"
+        assert(inner.CanvasPosition.X>66 and inner.CanvasPosition.X<67)
+        assert(outer.CanvasPosition.Y>127 and outer.CanvasPosition.Y<128)
+        assert(inner:GetScrollVelocity().X>0 and inner:GetScrollVelocity().X<375)
+        assert(outer:ResetScrollVelocity()==nil)
+        assert(outer:GetScrollVelocity()==Vector2.zero)
+        old=outer.CanvasPosition.Y
+    "#,
+    )
+    .exec()?;
+    momentum::tick(&lua, &ctx, 2.)?;
+    lua.load(
+        r#"
+        assert(outer.CanvasPosition.Y==old)
+        assert(inner:GetScrollVelocity()==Vector2.zero)
+        assert(math.abs(inner.CanvasPosition.X-(40+370/7.5))<1e-4)
+    "#,
+    )
+    .exec()?;
+    scroll_input(
+        &lua,
+        &ctx,
+        json!({"kind":"wheel","steps":-1,"position":[20,10],"delta":[10,0]}),
+    )?;
+    for _ in 0..3 {
+        let step = super::super::scheduler::step(
+            &lua,
+            &sched,
+            std::time::Instant::now(),
+            std::time::Duration::from_millis(100),
+        );
+        assert!(step.errors.is_empty(), "{:?}", step.errors);
+    }
+    lua.load(
+        "assert(changes==4,tostring(changes));assert(inner:GetScrollVelocity()==Vector2.zero)",
+    )
+    .exec()?;
+    Ok(())
+}
+
+#[test]
+fn coasting_is_independent_of_frame_rate_and_ends_at_edges() -> mlua::Result<()> {
+    let (lua, ctx, _) = setup_lua_gui_world();
+    lua.load(SCROLL_SETUP).exec()?;
+    let release = || {
+        scroll_input(
+            &lua,
+            &ctx,
+            json!({"kind":"scroll_release","velocity":[1500,-1000]}),
+        )
+    };
+    release()?;
+    momentum::tick(&lua, &ctx, 0.2)?;
+    lua.load(
+        r#"
+        assert(outer:GetScrollVelocity()==Vector2.zero)
+        saved=inner.CanvasPosition.X
+        assert(saved>100)
+        inner.CanvasPosition=Vector2.zero
+    "#,
+    )
+    .exec()?;
+    release()?;
+    for _ in 0..12 {
+        momentum::tick(&lua, &ctx, 1. / 60.)?;
+    }
+    lua.load(
+        r#"
+        assert(math.abs(saved-inner.CanvasPosition.X)<.001)
+        inner.CanvasPosition=Vector2.new(880,0)
+    "#,
+    )
+    .exec()?;
+    release()?;
+    momentum::tick(&lua, &ctx, 0.1)?;
+    lua.load("assert(inner.CanvasPosition.X==900 and inner:GetScrollVelocity()==Vector2.zero)")
+        .exec()?;
+    release()?;
+    lua.load("assert(inner:GetScrollVelocity()==Vector2.zero);inner.CanvasPosition=Vector2.zero")
+        .exec()?;
+    release()?;
+    scroll_input(&lua, &ctx, json!({"kind":"scroll","delta":[0,0]}))?;
+    lua.load("assert(inner:GetScrollVelocity()==Vector2.zero)")
+        .exec()?;
+    release()?;
+    lua.load("inner.ScrollingEnabled=false").exec()?;
+    momentum::tick(&lua, &ctx, 0.1)?;
+    lua.load("assert(inner:GetScrollVelocity()==Vector2.zero);inner.ScrollingEnabled=true")
+        .exec()?;
+    release()?;
+    lua.load("screen.Enabled=false").exec()?;
+    momentum::tick(&lua, &ctx, 0.1)?;
+    assert!(release().is_err());
+    lua.load("assert(inner:GetScrollVelocity()==Vector2.zero);screen.Enabled=true")
+        .exec()?;
+    release()?;
+    lua.load("inner:Destroy()").exec()?;
+    momentum::tick(&lua, &ctx, 0.1)?;
+    Ok(())
+}
+
+#[test]
+fn only_bounded_axis_pairs_enter_scroll_momentum() -> mlua::Result<()> {
+    let (lua, ctx, _) = setup_lua_gui_world();
+    lua.load(SCROLL_SETUP).exec()?;
+    let id = world::instance_id(&lua.globals().get::<mlua::Value>("item")?).unwrap();
+    for val in [
+        json!([1]),
+        json!([9000, 1]),
+        json!([0, -8193]),
+        json!(["x", 1]),
+        json!([0, 0, 1]),
+        Json::Null,
+    ] {
+        let event = json!({"kind":"scroll_release","velocity":val,"id":id});
+        assert!(crate::ui_server::validate_request("/api/runtime/gui", event.clone()).is_err());
+        assert!(super::super::input::action(&lua, &ctx, &event).is_err());
+    }
+    lua.load("assert(inner:GetScrollVelocity()==Vector2.zero)")
+        .exec()?;
+    Ok(())
+}
+
 #[test]
 fn content_text_follows_visible_text_without_mutating_source_or_signaling_style_only_edits(
 ) -> mlua::Result<()> {

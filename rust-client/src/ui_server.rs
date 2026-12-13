@@ -710,6 +710,7 @@ fn validate_gui(value: &Value) -> Result<(), HttpError> {
         "text_blur" => vec!["id", "kind", "revision", "submitted"],
         "wheel" => vec!["id", "kind", "delta", "position", "steps"],
         "scroll" => vec!["id", "kind", "delta"],
+        "scroll_release" => vec!["id", "kind", "velocity"],
         "click" | "text_focus" | "pointer_down" | "pointer_up" | "pointer_cancel" => {
             vec!["id", "kind"]
         }
@@ -771,6 +772,9 @@ fn validate_gui(value: &Value) -> Result<(), HttpError> {
     }
     if matches!(kind, "scroll" | "wheel") && !finite_pair(obj.get("delta"), 4096.0) {
         return Err(HttpError::bad_request("Invalid GUI scroll delta"));
+    }
+    if kind == "scroll_release" && !finite_pair(obj.get("velocity"), 8192.0) {
+        return Err(HttpError::bad_request("Invalid GUI scroll velocity"));
     }
     if kind == "wheel"
         && (!finite_pair(obj.get("position"), 32768.0)
