@@ -50,6 +50,12 @@ const MAX_LAYERS_PER_CELL: usize = 4;
 const ACTION_WALK: i32 = 0;
 const ACTION_JUMP: i32 = 1;
 const ACTION_CUSTOM: i32 = 2;
+// Private traversal kinds retain the geometry used to find the path. Luau
+// sees Walk for each of these; none is a floor segment to interpolate.
+const TRUSS: i32 = 3;
+const DROP: i32 = 4;
+const LEAVE_COLUMN: i32 = 5;
+const ENTER_COLUMN: i32 = 6;
 
 /// How far a query endpoint is looked for walkable ground, along each axis:
 /// Roblox snaps an endpoint 63 studs above a floor or 63 studs past its edge
@@ -2818,7 +2824,7 @@ fn run_compute(
                         nkey,
                         p2,
                         ncost,
-                        ACTION_WALK as u8,
+                        TRUSS as u8,
                         1.0,
                         &mut nodes,
                         &mut index_by_key,
@@ -2923,7 +2929,7 @@ fn run_compute(
         let outgoing_action = chain_indices
             .get(idx_in_chain + 1)
             .map_or(ACTION_WALK, |&i| nodes[i].edge_action as i32);
-        let (pos, cost, label) = if idx_in_chain == 0 {
+        let (pos, cost, mut label) = if idx_in_chain == 0 {
             (start_snapped, start_cost, start_label.clone())
         } else if sn.key == synthetic_goal_key {
             (finish_snapped, finish_cost, finish_label.clone())
@@ -2940,6 +2946,11 @@ fn run_compute(
             let layer = &cols.items[sn.key.layer as usize];
             ([wx, layer.y as f64, wz], layer.cost as f64, layer.label.clone())
         };
+        if outgoing_action == ACTION_JUMP {
+            label = "Jump".into();
+        } else if outgoing_action == TRUSS {
+            label = "Climb".into();
+        }
         // A grid point and a stop (or two transfers) can coincide. Keep the
         // outgoing action and label, never emit a zero-length approach step.
         if !nav.links.is_empty() && raw.last().is_some_and(|prev| {
@@ -2973,11 +2984,18 @@ fn run_compute(
     // first (or last) waypoint, as on Roblox; the search used the nearest
     // spot with the agent's radius clear.
     if let Some(column) = start_column {
-        raw.insert(0, RawNode { pos: column, action: ACTION_WALK, cost: start_cost, label: start_label.clone() });
+        raw.insert(0, RawNode { pos: column, action: LEAVE_COLUMN, cost: start_cost, label: start_label.clone() });
     }
     if let Some(column) = finish_column {
-        if let Some(last) = raw.last() {
-            raw.push(RawNode { pos: column, action: ACTION_WALK, cost: last.cost, label: last.label.clone() });
+        if let Some(last) = raw.last_mut() {
+            last.action = ENTER_COLUMN;
+            let endpoint = RawNode { pos: column, action: ACTION_WALK, cost: last.cost, label: last.label.clone() };
+            raw.push(endpoint);
+        }
+    }
+    for i in 1..raw.len() {
+        if raw[i - 1].action == ACTION_WALK && raw[i - 1].pos[1] - raw[i].pos[1] > STEP_CLIMB {
+            raw[i - 1].action = DROP;
         }
     }
 
@@ -3057,7 +3075,7 @@ fn smooth_walk_runs(
             && raw[run_end].action == ACTION_WALK
             && (raw[run_end + 1].pos[1] - base_y).abs() <= 0.2
             && (&raw[run_end + 1].label == base_label
-                || raw[run_end + 1].action == ACTION_CUSTOM)
+                || matches!(raw[run_end + 1].action, ACTION_CUSTOM | ACTION_JUMP | TRUSS))
         {
             run_end += 1;
             if raw[run_end].action != ACTION_WALK {
@@ -3319,7 +3337,10 @@ fn path_points(
         } else {
             let ud = lua.create_userdata(PathWaypoint {
                 position,
-                action: wp.action,
+                action: match wp.action {
+                    TRUSS | DROP | LEAVE_COLUMN | ENTER_COLUMN => ACTION_WALK,
+                    action => action,
+                },
                 label: wp.label.clone(),
             })?;
             out.raw_set(idx + 1, ud)?;
@@ -3382,8 +3403,12 @@ fn blocked_indices(
     let mut currently_blocked: BTreeSet<usize> = BTreeSet::new();
     for i in start_index..=waypoints.len() {
         let cur = &waypoints[i - 1];
+        let tight_endpoint = cur.action == LEAVE_COLUMN
+            || (i > 1 && waypoints[i - 2].action == ENTER_COLUMN);
         if nav
-            .evaluate_standing(cur.position[0], cur.position[1], cur.position[2], params)
+            .evaluate_standing_with(
+                cur.position[0], cur.position[1], cur.position[2], params, !tight_endpoint,
+            )
             .is_none()
         {
             currently_blocked.insert(i);
@@ -3391,12 +3416,19 @@ fn blocked_indices(
         }
         if i < waypoints.len() {
             let next = &waypoints[i];
-            let segment_ok = if cur.action == ACTION_CUSTOM {
-                nav.links.iter().any(|link| link.still_connects(cur, next))
-            } else if cur.action == ACTION_JUMP {
-                check_jump_arc(&nav, params, cur.position, next.position)
-            } else {
-                check_walk_step(&nav, params, cur.position, next.position)
+            let segment_ok = match cur.action {
+                ACTION_CUSTOM => nav.links.iter().any(|link| link.still_connects(cur, next)),
+                ACTION_JUMP => check_jump_arc(&nav, params, cur.position, next.position),
+                TRUSS => check_climb_step(&nav, params, cur.position, next.position),
+                LEAVE_COLUMN | ENTER_COLUMN => {
+                    // A snapped endpoint has center clearance but may be
+                    // closer than AgentRadius to a wall. Test the center's
+                    // walk to the first full-clearance point, not the hull.
+                    let mut narrow = params.clone();
+                    narrow.radius = 0.05;
+                    check_walk_step(&nav, &narrow, cur.position, next.position)
+                }
+                _ => check_walk_step(&nav, params, cur.position, next.position),
             };
             if !segment_ok {
                 currently_blocked.insert(i + 1);

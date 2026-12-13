@@ -252,6 +252,7 @@ fn jumps_over_low_wall_and_gap_when_allowed_vs_nopath_when_disabled() -> mlua::R
         for i, wp in ipairs(wps) do
             if wp.Action == Enum.PathWaypointAction.Jump then
                 jump_takeoffs += 1
+                assert(wp.Label == "Jump", "automatic jumps should be labeled")
                 -- Takeoff must occur before crossing the hurdle at X = 0
                 assert(wp.Position.X < 0, "expected Jump action at takeoff before hurdle, got " .. tostring(wp.Position))
                 assert(i < #wps, "Jump takeoff cannot be final waypoint")
@@ -375,6 +376,19 @@ fn climbs_stairs_and_wedges_and_drops_down_safe_ledges() -> mlua::Result<()> {
         local climber = pfs:CreatePath({ AgentCanJump = true, AgentCanClimb = true })
         climber:ComputeAsync(Vector3.new(0, 2, -8), Vector3.new(0, 16, 12))
         assert(climber.Status == Enum.PathStatus.Success, "expected TrussPart climb Success, got " .. tostring(climber.Status))
+        assert(climber:CheckOcclusionAsync(1) == -1, "valid climb reported blocked")
+        local tookTruss = false
+        local points = climber:GetWaypoints()
+        for i, wp in ipairs(points) do
+            if wp.Label == "Climb" then
+                assert(wp.Action == Enum.PathWaypointAction.Walk)
+                assert(points[i+1].Position.Y - wp.Position.Y > 10)
+                tookTruss = true
+            end
+        end
+        assert(tookTruss)
+        truss:Destroy()
+        assert(climber:CheckOcclusionAsync(1) > 1)
         "#,
     )
     .exec()
@@ -949,6 +963,26 @@ fn pathfinding_events_cover_multiple_npcs_and_terrain_without_duplicate_delivery
 }
 
 #[test]
+fn pathfinding_drops_do_not_insert_floating_waypoints() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local deck = Instance.new("Part", workspace)
+        deck.Anchored, deck.Size = true, Vector3.new(24,2,16)
+        deck.Position = Vector3.new(-12,19,0)
+        local ground = Instance.new("Part", workspace)
+        ground.Anchored, ground.Size = true, Vector3.new(24,2,16)
+        ground.Position = Vector3.new(12,-1,0)
+        local p = game:GetService("PathfindingService"):CreatePath({AgentCanJump=false,WaypointSpacing=2})
+        p:ComputeAsync(Vector3.new(-16,20,0),Vector3.new(16,0,0))
+        assert(p.Status == Enum.PathStatus.Success)
+        for _,wp in ipairs(p:GetWaypoints()) do
+            assert(wp.Position.Y == 0 or wp.Position.Y == 20, "floating in the drop")
+        end
+        assert(p:CheckOcclusionAsync(1) == -1)
+    "#).exec()
+}
+
+#[test]
 fn check_occlusion_async_fires_blocked_and_unblocked_signals() -> mlua::Result<()> {
     let (lua, _world, sched) = setup();
     lua.load(
@@ -1454,6 +1488,7 @@ fn a_start_against_a_wall_stays_on_its_own_floor_like_roblox() -> mlua::Result<(
                     local what = string.format("rot %d gap %.2f radius %s", rot, gap, tostring(params.AgentRadius))
                     assert(path.Status == Enum.PathStatus.Success, what .. ": " .. tostring(path.Status))
                     local first = w[1].Position
+                    assert(path:CheckOcclusionAsync(1) == -1, what .. ": false blockage by initial wall")
                     assert(math.abs(first.X - start.X) < 0.05 and math.abs(first.Z - start.Z) < 0.05 and math.abs(first.Y) < 0.05,
                         what .. ": first waypoint " .. tostring(first) .. ", start " .. tostring(start))
                     for i, p in w do
