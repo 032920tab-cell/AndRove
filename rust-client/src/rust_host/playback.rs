@@ -31,6 +31,8 @@ const TWEEN_GOAL_LIMIT: usize = 32;
 mod animation_clip;
 #[path = "animation_poses.rs"]
 mod animation_poses;
+#[path = "rig_description.rs"]
+mod rig_description;
 #[path = "animation_registration.rs"]
 mod animation_registration;
 #[path = "content_status.rs"]
@@ -3237,6 +3239,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     lua.globals().set("TweenInfo", ti)?;
     super::signals::install(lua, ctx)?;
     animation_poses::ik::install(ctx);
+    rig_description::install(ctx);
     world::register_method(ctx, "TweenService", "Create", tween_create);
     world::register_method(ctx, "TweenService", "GetValue", tween_get_value);
     world::register_method(ctx, "TweenService", "SmoothDamp", super::smooth_damp::smooth_damp);
