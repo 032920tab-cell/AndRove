@@ -186,8 +186,9 @@ struct Scene {
     // One conservative bound per consecutive run of static parts. Scanning
     // runs in order preserves tie-breaking and the original floor indices.
     blocks: Vec<Aabb3>,
-    // Only non-blocking sensors need a second check for a fast crossing.
-    triggers: Vec<usize>,
+    // One sparse mask per block with non-blocking sensors, instead of
+    // one full index for each sensor. Update only the affected block.
+    triggers: Vec<(u32, u32)>,
     dynamic: Vec<DynamicPart>,
     sparse: Vec<Arc<str>>,
 }
@@ -195,6 +196,41 @@ struct Scene {
 const FIXED_BLOCK: usize = 32;
 
 impl Scene {
+    fn trigger(&mut self, i: usize, active: bool) {
+        const _: () = assert!(FIXED_BLOCK == u32::BITS as usize);
+        let key = (i / FIXED_BLOCK) as u32;
+        let bit = 1_u32 << (i % FIXED_BLOCK);
+        match self.triggers.binary_search_by_key(&key, |&(block, _)| block) {
+            Ok(slot) => {
+                let mask = &mut self.triggers[slot].1;
+                if active {
+                    *mask |= bit;
+                } else {
+                    *mask &= !bit;
+                    if *mask == 0 {
+                        self.triggers.remove(slot);
+                    }
+                }
+            }
+            Err(slot) if active => self.triggers.insert(slot, (key, bit)),
+            _ => {}
+        }
+    }
+
+    fn visit_triggers(&self, area: Aabb3, mut visit: impl FnMut(&StaticCollider)) {
+        for &(block, mut bits) in &self.triggers {
+            let block = block as usize;
+            if !self.blocks.is_empty() && !self.blocks[block].overlaps(&area, TOUCH_MARGIN) {
+                continue;
+            }
+            while bits != 0 {
+                let offset = bits.trailing_zeros() as usize;
+                visit(&self.fixed[block * FIXED_BLOCK + offset]);
+                bits &= bits - 1;
+            }
+        }
+    }
+
     fn block_bounds(group: &[StaticCollider]) -> Aabb3 {
         let mut bounds = group[0].bounds;
         for col in &group[1..] {
@@ -286,7 +322,7 @@ fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut Surfa
                     let slot = u32::try_from(scene.fixed.len())
                         .map(PartSlot::Fixed).unwrap_or(PartSlot::Resample);
                     if !part.can_collide {
-                        scene.triggers.push(scene.fixed.len());
+                        scene.trigger(scene.fixed.len(), true);
                     }
                     scene.fixed.push(part);
                     slot
@@ -329,11 +365,7 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
                     if let Some(part) = fixed_part(ctx, scan, &scan.parts[index], &mut st.surfaces) {
                         let scene = Rc::make_mut(scene);
                         if part.can_collide != scene.fixed[i].can_collide {
-                            if part.can_collide {
-                                scene.triggers.retain(|&index| index != i);
-                            } else {
-                                scene.triggers.push(i);
-                            }
+                            scene.trigger(i, !part.can_collide);
                         }
                         scene.fixed[i] = part;
                         if !scene.blocks.is_empty() {
@@ -2776,8 +2808,7 @@ fn swept_trigger_contacts(
         }
         let delta = sub3(body.pos, body.step_start);
         for member in body.members.iter().filter(|m| m.can_touch) {
-            let (pos, rot) = compose_frame(body.step_start, body.rot, member.rel_pos, member.rel_rot);
-            let start = Aabb3::from_center_extents(pos, world_extents(&rot, member.half_size));
+            let start = swept_member_bounds(body, member);
             if !body.can_collide {
                 // Compare moving triggers in the other body's reference
                 // frame. Crossing the same spot at different times is a miss.
@@ -2790,9 +2821,7 @@ fn swept_trigger_contacts(
                         continue;
                     }
                     for target in other.members.iter().filter(|m| m.can_touch) {
-                        let (pos, rot) = compose_frame(other.step_start, other.rot,
-                            target.rel_pos, target.rel_rot);
-                        let bounds = Aabb3::from_center_extents(pos, world_extents(&rot, target.half_size));
+                        let bounds = swept_member_bounds(other, target);
                         if crosses(start, relative, bounds) {
                             insert_ordered_pair(contacts, &member.id, &target.id);
                         }
@@ -2808,9 +2837,7 @@ fn swept_trigger_contacts(
                 }
             };
             if body.can_collide {
-                for &index in &scene.triggers {
-                    test(&scene.fixed[index]);
-                }
+                scene.visit_triggers(start.swept(delta), test);
             } else {
                 for (_, col) in scene.nearby(start.swept(delta)) {
                     test(col);
@@ -2823,6 +2850,14 @@ fn swept_trigger_contacts(
             }
         }
     }
+}
+
+fn swept_member_bounds(body: &SimulatedAssembly, member: &MemberInit) -> Aabb3 {
+    if body.members.len() == 1 && member.half_size == body.half_size {
+        return Aabb3::from_center_extents(body.step_start, body.step_extents);
+    }
+    let (pos, rot) = compose_frame(body.step_start, body.rot, member.rel_pos, member.rel_rot);
+    Aabb3::from_center_extents(pos, world_extents(&rot, member.half_size))
 }
 
 // A later collider can shorten a sweep, invalidating all tentative hits
@@ -6964,6 +6999,49 @@ mod tests {
         pump_frames(&lua, &ctx, &sched, 2, 1./60.);
         lua.load("assert(table.concat(hits,',')=='middle', 'diagonal: '..table.concat(hits,','))")
             .exec().unwrap();
+    }
+
+    #[test]
+    fn trigger_masks_track_block_boundaries_and_edited_sensor_membership() {
+        let mut scene = Scene::default();
+        for i in 0..8192 {
+            let center = if i / FIXED_BLOCK == 1 {
+                [0.; 3]
+            } else {
+                [100.; 3]
+            };
+            let mut col = StaticCollider::terrain(
+                &Arc::from(i.to_string()),
+                Aabb3::from_center_extents(center, [1.; 3]),
+            );
+            col.can_touch = true;
+            col.can_collide = false;
+            scene.fixed.push(col);
+            scene.trigger(i, true);
+        }
+        scene.blocks = scene
+            .fixed
+            .chunks(FIXED_BLOCK)
+            .map(Scene::block_bounds)
+            .collect();
+        assert_eq!(scene.triggers.len(), 256);
+        let nearby = |scene: &Scene| {
+            let mut ids = Vec::new();
+            scene.visit_triggers(Aabb3::from_center_extents([0.; 3], [0.1; 3]), |col| {
+                ids.push(col.id.parse::<usize>().unwrap());
+            });
+            ids
+        };
+        assert_eq!(nearby(&scene), (32..64).collect::<Vec<_>>());
+        for i in 32..64 {
+            scene.trigger(i, false);
+        }
+        assert!(nearby(&scene).is_empty());
+        assert_eq!(scene.triggers.len(), 255);
+        for i in [63, 32, 32, 60] {
+            scene.trigger(i, true);
+        }
+        assert_eq!(nearby(&scene), [32, 60, 63]);
     }
 
     #[test]
