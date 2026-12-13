@@ -26,6 +26,8 @@ mod physics_angular;
 mod physics_line;
 #[path = "physics_winch.rs"]
 mod physics_winch;
+#[path = "physics_socket.rs"]
+mod physics_socket;
 #[path = "physics_contact_blocks.rs"]
 mod contact_blocks;
 use contact_blocks::{ContactBlocks, RUN};
@@ -74,6 +76,7 @@ const MOVER_CLASSES: &[&str] = &[
 ];
 
 const MECHANICAL_CONSTRAINT_CLASSES: &[&str] = &[
+    "BallSocketConstraint",
     "LineForce",
     "SpringConstraint",
     "RopeConstraint",
@@ -1646,6 +1649,8 @@ fn mechanical_constraint_wants_wake(
     let delta = sub3(p1, p0);
     let dist = len3(delta);
     match cls {
+        "BallSocketConstraint" => dist > 1.0e-4
+            || physics_socket::Socket::read(ctx, id).wants_wake(&r0, &r1),
         "SpringConstraint" => {
             let stiffness = read_number(ctx, id, "Stiffness").unwrap_or(0.0).max(0.0);
             let free_len = read_number(ctx, id, "FreeLength").unwrap_or(1.0).max(0.0);
@@ -1886,6 +1891,7 @@ enum ConstraintEndpoint {
 
 #[derive(Clone)]
 enum ConstraintKind {
+    Socket(physics_socket::Socket),
     Line(physics_line::Line),
     Spring {
         stiffness: f64,
@@ -2373,7 +2379,7 @@ fn run_simulation(
             || movers_by_part
                 .get(&root_part)
                 .is_some_and(|ms| ms.iter().any(MoverSpec::needs_inertia))
-            || mech_woken_parts.contains(&root_part)
+            || (bind_drives && mech_woken_parts.contains(&root_part))
             || (ang_vel != [0.; 3]
                 && matches!(
                     ctx.borrow().nodes.class_name(&root_part),
@@ -2624,6 +2630,21 @@ fn run_simulation(
         }
     }
 
+    // Only the bound endpoints need angular response. Unrelated boxes
+    // should not start allocating tensors just because a joint exists.
+    for mc in &mech_constraints {
+        let both = match mc.kind {
+            ConstraintKind::Socket(_) | ConstraintKind::Rope { winch: Some(_), .. } => true,
+            ConstraintKind::Line(line) if !line.centered => line.reaction,
+            _ => continue,
+        };
+        for i in [mc.ep0.body(), mc.ep1.body().filter(|_| both)]
+            .into_iter()
+            .flatten()
+        {
+            assemblies[i].ensure_inertia(ctx);
+        }
+    }
     if bind_drives {
         velocity::bind(&mut assemblies);
     }
@@ -3718,6 +3739,7 @@ fn build_mechanical_constraint_spec(
     }
 
     let kind = match cls {
+        "BallSocketConstraint" => ConstraintKind::Socket(physics_socket::Socket::read(ctx, id)),
         "LineForce" => {
             let line = physics_line::Line::read(ctx, id)?;
             if !line.reaction && matches!(ep0, ConstraintEndpoint::Static { .. }) {
@@ -3919,6 +3941,10 @@ fn apply_constraint_actuators(
     assemblies: &mut [SimulatedAssembly],
     h: f64,
 ) {
+    if let ConstraintKind::Socket(socket) = mc.kind {
+        socket.damp(mc, assemblies, h);
+        return;
+    }
     if let ConstraintKind::Line(line) = mc.kind {
         line.apply(mc, assemblies, h);
         return;
@@ -4185,6 +4211,7 @@ fn project_mechanical_constraint(
     assemblies: &mut [SimulatedAssembly],
 ) {
     match mc.kind {
+        ConstraintKind::Socket(socket) => socket.project(mc, assemblies),
         ConstraintKind::Line(_) => {}
         ConstraintKind::Spring {
             limits_enabled,
@@ -4463,14 +4490,15 @@ fn update_constraint_telemetry(
     mc: &MechanicalConstraintSpec,
     assemblies: &[SimulatedAssembly],
 ) {
-    if !ctx.borrow().nodes.is_live(&mc.id) {
+    if matches!(mc.kind, ConstraintKind::Line(_) | ConstraintKind::Socket(_))
+        || !ctx.borrow().nodes.is_live(&mc.id) {
         return;
     }
     let (p0, r0, _, _, _, _) = eval_endpoint(&mc.ep0, assemblies);
     let (p1, r1, _, _, _, _) = eval_endpoint(&mc.ep1, assemblies);
     let delta = sub3(p1, p0);
     match mc.kind {
-        ConstraintKind::Line(_) => {}
+        ConstraintKind::Line(_) | ConstraintKind::Socket(_) => {}
         ConstraintKind::Spring { .. } => {
             let _ = world::set_engine_property(ctx, &mc.id, "CurrentLength", json!(len3(delta)), None);
         }

@@ -1,0 +1,205 @@
+//! Ball sockets keep attachment points coincident. Rotation about the
+//! joint stays free unless angular limits or friction are requested.
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) struct Socket {
+    cone: Option<f64>,
+    twist: Option<(f64, f64)>,
+    friction: f64,
+    restitution: f64,
+}
+
+impl Socket {
+    pub(super) fn read(ctx: &world::WorldRef, id: &str) -> Self {
+        let angle = |name, default| {
+            read_number(ctx, id, name)
+                .unwrap_or(default)
+                .clamp(-180., 180.)
+                .to_radians()
+        };
+        let cone = (read_bool(ctx, id, "LimitsEnabled") == Some(true))
+            .then(|| angle("UpperAngle", 45.).max(0.));
+        let twist = if read_bool(ctx, id, "TwistLimitsEnabled") == Some(true) {
+            let lo = angle("TwistLowerAngle", -45.);
+            let hi = angle("TwistUpperAngle", 45.);
+            (lo <= hi).then_some((lo, hi))
+        } else {
+            None
+        };
+        Self {
+            cone,
+            twist,
+            friction: read_number_allow_inf(ctx, id, "MaxFrictionTorque")
+                .unwrap_or(0.)
+                .max(0.),
+            restitution: read_number(ctx, id, "Restitution")
+                .unwrap_or(0.)
+                .clamp(0., 1.),
+        }
+    }
+
+    pub(super) fn wants_wake(self, r0: &[f64; 9], r1: &[f64; 9]) -> bool {
+        self.cone.is_some_and(|max| swing(r0, r1).1 > max + 1e-5)
+            || self.twist.is_some_and(|(lo, hi)| {
+                let angle = twist(r0, r1);
+                angle < lo - 1e-5 || angle > hi + 1e-5
+            })
+    }
+
+    pub(super) fn damp(
+        self,
+        mc: &MechanicalConstraintSpec,
+        bodies: &mut [SimulatedAssembly],
+        h: f64,
+    ) {
+        if self.friction == 0. {
+            return;
+        }
+        let (a, b) = (mc.ep0.body(), mc.ep1.body());
+        if let Some(i) = a.or(b) {
+            let other = if a.is_some() { b } else { None };
+            let target = other.map_or([0.; 3], |j| bodies[j].ang_vel);
+            physics_angular::drive(bodies, i, other, target, self.friction * h);
+        }
+    }
+
+    pub(super) fn project(self, mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
+        if let Some(max) = self.cone {
+            let (_, r0, ..) = eval_endpoint(&mc.ep0, bodies);
+            let (_, r1, ..) = eval_endpoint(&mc.ep1, bodies);
+            let (axis, angle) = swing(&r0, &r1);
+            if angle > max {
+                self.limit(mc, bodies, axis, angle - max);
+            }
+        }
+        if let Some((lo, hi)) = self.twist {
+            let (_, r0, ..) = eval_endpoint(&mc.ep0, bodies);
+            let (_, r1, ..) = eval_endpoint(&mc.ep1, bodies);
+            let angle = twist(&r0, &r1);
+            let correction = angle - angle.clamp(lo, hi);
+            if correction.abs() > 1e-10 {
+                self.limit(mc, bodies, col0(&r1), correction);
+            }
+        }
+        pin(mc, bodies);
+    }
+
+    fn limit(
+        self,
+        mc: &MechanicalConstraintSpec,
+        bodies: &mut [SimulatedAssembly],
+        axis: [f64; 3],
+        error: f64,
+    ) {
+        let (a, b) = (mc.ep0.body(), mc.ep1.body());
+        let response = |id: Option<usize>| id.map_or(0., |i| dot3(axis, bodies[i].spin(axis)));
+        let (ia, ib) = (response(a), response(b));
+        let sum = ia + ib;
+        if sum <= 0. {
+            return;
+        }
+        let speed = |id: Option<usize>| id.map_or(0., |i| dot3(axis, bodies[i].ang_vel));
+        let rate = speed(b) - speed(a);
+        // Only an outward velocity should bounce off a stop.
+        let impulse = if rate * error > 0. {
+            rate * (1. + self.restitution) / sum
+        } else {
+            0.
+        };
+        let mut adjust = |id: Option<usize>, weight: f64, sign: f64| {
+            let Some(i) = id else { return };
+            let body = &mut bodies[i];
+            let before = body.rot;
+            let delta = axis_angle_matrix(axis, sign * error * weight / sum);
+            body.rot = orthonormalize(mul_mat(&delta, &before));
+            body.keep_center(before);
+            body.step_extents = world_extents(&body.rot, body.half_size);
+            if impulse != 0. {
+                body.ang_vel = add3(body.ang_vel, body.spin(scale3(axis, sign * impulse)));
+            }
+        };
+        adjust(a, ia, 1.);
+        adjust(b, ib, -1.);
+    }
+}
+
+fn swing(r0: &[f64; 9], r1: &[f64; 9]) -> ([f64; 3], f64) {
+    let (x0, x1) = (col0(r0), col0(r1));
+    let cross = cross3(x0, x1);
+    let angle = len3(cross).atan2(dot3(x0, x1));
+    let axis = if len3(cross) < 1e-10 {
+        col1(r0)
+    } else {
+        normalize3(cross)
+    };
+    (axis, angle)
+}
+
+// Align the X axes before measuring the signed separation of the Y axes.
+fn twist(r0: &[f64; 9], r1: &[f64; 9]) -> f64 {
+    let (axis, angle) = swing(r0, r1);
+    let untilted = mul_mat(&axis_angle_matrix(axis, -angle), r1);
+    hinge_angle_rad(r0, &untilted)
+}
+
+impl ConstraintEndpoint {
+    pub(super) fn body(&self) -> Option<usize> {
+        match self {
+            Self::Static { .. } => None,
+            Self::Assembly { asm_idx, .. } => Some(*asm_idx),
+        }
+    }
+    fn point_delta(
+        &self,
+        bodies: &[SimulatedAssembly],
+        point: [f64; 3],
+        impulse: [f64; 3],
+    ) -> [f64; 3] {
+        let Some(i) = self.body() else { return [0.; 3] };
+        let body = &bodies[i];
+        let arm = sub3(point, body.center());
+        let dw = body.spin(cross3(arm, impulse));
+        add3(scale3(impulse, 1. / body.mass), cross3(dw, arm))
+    }
+}
+
+// Pin translation after swing and twist. Match the velocities at the
+// attachment points, not the velocities at the two centers of mass.
+fn pin(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
+    let (p0, _, v0, _, im0, _) = eval_endpoint(&mc.ep0, bodies);
+    let (p1, _, v1, _, im1, _) = eval_endpoint(&mc.ep1, bodies);
+    let sum = im0 + im1;
+    if sum <= 0. {
+        return;
+    }
+    let diff = sub3(p1, p0);
+    let mut shift = |ep: &ConstraintEndpoint, amount: f64| {
+        if let Some(i) = ep.body() {
+            let b = &mut bodies[i];
+            let delta = scale3(diff, amount / sum);
+            b.pos = add3(b.pos, delta);
+            if delta[1] > 1e-4 {
+                b.grounded = false;
+            }
+        }
+    };
+    shift(&mc.ep0, im0);
+    shift(&mc.ep1, -im1);
+    let relative = sub3(v1, v0);
+    if relative == [0.; 3] {
+        return;
+    }
+    let point = add3(p0, scale3(diff, im0 / sum));
+    let axes = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    let effective = axes.map(|axis| {
+        add3(
+            mc.ep0.point_delta(bodies, point, axis),
+            mc.ep1.point_delta(bodies, point, axis),
+        )
+    });
+    if let Ok(impulse) = geometry::assembly_inertia::solve(effective, relative) {
+        mc.ep0.push(bodies, point, impulse);
+        mc.ep1.push(bodies, point, scale3(impulse, -1.));
+    }
+}

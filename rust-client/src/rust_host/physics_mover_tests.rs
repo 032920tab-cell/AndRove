@@ -454,3 +454,77 @@ fn rope_winch_shares_a_finite_motor_impulse_and_settles_at_target() {
         assert(math.abs((q.Position.X*2+p.Position.X)/3-20/3)<.001)
     "#);
 }
+
+#[test]
+fn ball_socket_pins_both_attachment_positions_without_locking_free_spin() {
+    run(r#"
+        local q,b=body(8)
+        p.Anchored=true
+        a.Position=v(1,2,0)
+        b.Position=v(-1,0,0)
+        q.AssemblyAngularVelocity=v(3,0,0)
+        q.AssemblyLinearVelocity=v(0,3,2)
+        local joint=Instance.new("BallSocketConstraint",workspace)
+        joint.Attachment0,joint.Attachment1=a,b
+        step()
+        near(a.WorldPosition,b.WorldPosition,"socket positions")
+        near(q:GetVelocityAtPosition(b.WorldPosition),v(0,0,0),"socket velocity")
+        assert(math.abs(q.AssemblyAngularVelocity.X-3)<.001,"free spin")
+        joint.Enabled=false
+        q.AssemblyLinearVelocity=v(30,0,0)
+        step()
+        assert((b.WorldPosition-a.WorldPosition).Magnitude>.4,"detached")
+    "#)
+}
+
+#[test]
+fn ball_socket_limits_swing_twist_and_bounces_only_at_outward_limit() {
+    run(r#"
+        local q,b=body(0)
+        p.Anchored=true
+        local joint=Instance.new("BallSocketConstraint",p)
+        joint.Attachment0,joint.Attachment1=a,b
+        joint.LimitsEnabled=true
+        joint.UpperAngle=30
+        joint.Restitution=.5
+        q.CFrame = CFrame.new(0,50,0)*CFrame.Angles(0,0,math.rad(60))
+        q.AssemblyAngularVelocity=v(0,0,4)
+        step()
+        assert(math.abs(a.WorldAxis:Dot(b.WorldAxis)-math.cos(math.rad(30)))<.001)
+        near(q.AssemblyAngularVelocity,v(0,0,-2),"swing rebound")
+        joint.TwistLimitsEnabled=true
+        joint.TwistLowerAngle=-20
+        joint.TwistUpperAngle=10
+        q.AssemblyAngularVelocity=v(0,0,0)
+        for _,case in ipairs({{-90,-20},{55,10},{-4,-4}}) do
+            q.CFrame=CFrame.new(0,50,0)*CFrame.Angles(math.rad(case[1]),0,0)
+            step()
+            local angle=math.atan2(b.WorldSecondaryAxis.Z,b.WorldSecondaryAxis.Y)
+            assert(math.abs(math.deg(angle)-case[2])<.01,math.deg(angle))
+        end
+    "#)
+}
+
+#[test]
+fn ball_socket_shares_corrections_and_caps_frictional_torque() {
+    run(r#"
+        local q,b=body(6)
+        q.Size=v(4,2,2)
+        local joint=Instance.new("BallSocketConstraint",workspace)
+        joint.Attachment0,joint.Attachment1=a,b
+        joint.MaxFrictionTorque=32
+        p.AssemblyAngularVelocity=v(6,0,0)
+        p.AssemblyLinearVelocity=v(6,0,0)
+        step()
+        near(a.WorldPosition,b.WorldPosition,"joined")
+        near(p.Position,v(4+2/60,50,0),"center preserved")
+        near(q.AssemblyLinearVelocity,v(2,0,0),"momentum")
+        near(p.AssemblyLinearVelocity,q.AssemblyLinearVelocity,"matched speed")
+        near(p.AssemblyAngularVelocity,v(5.9,0,0),"friction cap")
+        near(q.AssemblyAngularVelocity,v(.05,0,0),"opposite friction")
+        joint.MaxFrictionTorque=1e6
+        step()
+        near(p.AssemblyAngularVelocity,v(2,0,0),"settled")
+        near(q.AssemblyAngularVelocity,p.AssemblyAngularVelocity,"no reversal")
+    "#)
+}
