@@ -1643,17 +1643,17 @@ impl RayCache {
         }
         match world.nodes.take_changes() {
             Some(changed) if cache.ready => {
-                for (id, pose) in changed {
+                for (id, pose) in changed.iter() {
                     if pose {
                         // The cache contains every part, including those
                         // with fallback geometry. Pose-only changes cannot
                         // turn a joint or attachment into a part.
-                        let Some(i) = cache.find(&id) else { continue };
+                        let Some(i) = cache.find(id) else { continue };
                         if cache.parts[i].move_to_local_pose(world) {
                             continue;
                         }
                     }
-                    cache.set(world, &id);
+                    cache.set(world, id);
                 }
             }
             _ => {

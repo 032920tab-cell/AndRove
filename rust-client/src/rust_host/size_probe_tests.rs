@@ -82,7 +82,7 @@ fn prune_far_drops_only_pristine_far_parts() {
     // Pruning moves the epoch and logs exactly the pruned ids, not an overflow.
     assert_ne!(world.borrow().nodes.epoch(), before);
     let mut changed: Vec<String> = world.borrow().nodes.take_changes().expect("logged ids")
-        .map(|(id, _)| String::from(id)).collect();
+        .iter().map(|(id, _)| String::from(id)).collect();
     changed.sort();
     assert_eq!(changed, ["far", "far_mesh"]);
     // Near and non-geometry Folder keep wrappers; far Part and MeshPart drop back to projected stubs.

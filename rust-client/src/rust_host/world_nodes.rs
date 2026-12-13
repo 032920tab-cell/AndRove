@@ -134,6 +134,48 @@ pub struct NodeMap {
 /// A position in a map's `SyncLog`: (log id, entries before it).
 pub(crate) type SyncCursor = (u64, u64);
 
+/// Both journals record hundreds of ids per animated frame. Store the
+/// text back-to-back instead of allocating a box for every entry. Each
+/// offset is a UTF-8 boundary; native-sized offsets need no new id limit.
+#[derive(Default)]
+struct LoggedIds {
+    text: String,
+    ends: Vec<usize>,
+}
+
+impl LoggedIds {
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    fn push(&mut self, id: &str) {
+        self.text.push_str(id);
+        self.ends.push(self.text.len());
+    }
+
+    fn get(&self, i: usize) -> &str {
+        let start = if i == 0 { 0 } else { self.ends[i - 1] };
+        &self.text[start..self.ends[i]]
+    }
+
+    fn last(&self) -> Option<&str> {
+        Some(self.get(self.len().checked_sub(1)?))
+    }
+
+    fn discard_prefix(&mut self, count: usize) {
+        let bytes = self.ends[count - 1];
+        self.ends.drain(..count);
+        self.text.drain(..bytes);
+        for end in &mut self.ends {
+            *end -= bytes;
+        }
+        // A burst of unusually long ids must not pin its peak capacity.
+        if self.text.capacity() / 8 > self.text.len().max(4096) {
+            self.text.shrink_to_fit();
+        }
+    }
+}
+
 /// Ids of mutated records in mutation order, so an Actor fork can bring itself up
 /// to date with the records its root (and the fork itself) changed since the last
 /// refresh instead of copying the whole map. Once full, the older half is dropped;
@@ -142,7 +184,7 @@ struct SyncLog {
     id: u64,
     /// Position of `ids[0]`.
     start: u64,
-    ids: Vec<Box<str>>,
+    ids: LoggedIds,
     // Only a pose setter can promise that shape and assembly rank did not
     // change. One bit per entry, not a new field on every world instance.
     poses: Vec<u64>,
@@ -159,7 +201,7 @@ impl SyncLog {
         self.start + self.ids.len() as u64
     }
     fn record(&mut self, id: &str, pose: bool) {
-        if self.end() > self.handed_out && self.ids.last().map(|last| last.as_ref()) == Some(id) {
+        if self.end() > self.handed_out && self.ids.last() == Some(id) {
             if !pose {
                 let i = self.ids.len() - 1;
                 self.poses[i / 64] &= !(1 << (i % 64));
@@ -168,7 +210,7 @@ impl SyncLog {
         }
         if self.ids.len() >= SYNC_LOG_LIMIT {
             let dropped = SYNC_LOG_LIMIT / 2;
-            self.ids.drain(..dropped);
+            self.ids.discard_prefix(dropped);
             self.poses.drain(..dropped / 64);
             self.start += dropped as u64;
         }
@@ -177,12 +219,12 @@ impl SyncLog {
             self.poses.push(0);
         }
         self.poses[i / 64] |= u64::from(pose) << (i % 64);
-        self.ids.push(id.into());
+        self.ids.push(id);
     }
     /// A change the log cannot name: every earlier position becomes unreadable.
     fn reset(&mut self) {
         self.start = self.end() + 1;
-        self.ids = Vec::new();
+        self.ids = LoggedIds::default();
         self.poses = Vec::new();
     }
 }
@@ -201,8 +243,8 @@ struct TagIndex {
 /// Mutated ids an index holds before it is dropped (and rebuilt by the next query).
 const TAG_INDEX_MAX_DIRTY: usize = 65_536;
 
-struct ChangeLog {
-    ids: Vec<Box<str>>,
+pub(crate) struct ChangeLog {
+    ids: LoggedIds,
     poses: Vec<bool>,
     overflow: bool,
 }
@@ -210,7 +252,13 @@ struct ChangeLog {
 impl Default for ChangeLog {
     // A new or copied map has no history: the first reader rebuilds.
     fn default() -> Self {
-        Self { ids: Vec::new(), poses: Vec::new(), overflow: true }
+        Self { ids: LoggedIds::default(), poses: Vec::new(), overflow: true }
+    }
+}
+
+impl ChangeLog {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, bool)> {
+        self.poses.iter().enumerate().map(|(i, &pose)| (self.ids.get(i), pose))
     }
 }
 
@@ -467,7 +515,8 @@ impl NodeMap {
             log.record(id, pose);
         }
         let tag_index = self.tag_index.get_mut();
-        if let Some(index) = tag_index {
+        // A pose cannot add or remove tags. Earlier general edits remain dirty.
+        if let Some(index) = tag_index.as_mut().filter(|_| !pose) {
             if !index.dirty.contains(id) {
                 if index.dirty.len() >= TAG_INDEX_MAX_DIRTY {
                     *tag_index = None;
@@ -482,8 +531,8 @@ impl NodeMap {
         }
         if log.ids.len() >= CHANGE_LOG_LIMIT {
             *log = ChangeLog::default();
-        } else if log.ids.last().map(|last| last.as_ref()) != Some(id) {
-            log.ids.push(id.into());
+        } else if log.ids.last() != Some(id) {
+            log.ids.push(id);
             log.poses.push(pose);
         } else if !pose {
             *log.poses.last_mut().unwrap() = false;
@@ -511,14 +560,11 @@ impl NodeMap {
     /// Nodes changed since the last call, or `None` when the log cannot say
     /// (bulk changes, a copied map, or too many changes): rebuild everything.
     /// One consumer (the raycast cache) drains it.
-    pub(crate) fn take_changes(&self) -> Option<impl Iterator<Item = (Box<str>, bool)> + use<>> {
+    pub(crate) fn take_changes(&self) -> Option<ChangeLog> {
         let mut log = self.changes.borrow_mut();
-        let ids = std::mem::take(&mut log.ids);
-        let poses = std::mem::take(&mut log.poses);
-        if std::mem::replace(&mut log.overflow, false) {
-            return None;
-        }
-        Some(ids.into_iter().zip(poses))
+        let changes = std::mem::take(&mut *log);
+        log.overflow = false;
+        (!changes.overflow).then_some(changes)
     }
     /// The current end of this map's sync log, starting the log if it is off.
     pub(crate) fn sync_cursor(&self) -> SyncCursor {
@@ -526,7 +572,7 @@ impl NodeMap {
         let log = slot.get_or_insert_with(|| SyncLog {
             id: NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             start: 0,
-            ids: Vec::new(),
+            ids: LoggedIds::default(),
             poses: Vec::new(),
             handed_out: 0,
         });
@@ -541,16 +587,38 @@ impl NodeMap {
     }
     /// Like changes_since, with true only for exclusively pose-related writes.
     pub(crate) fn changes_with_pose_since(&self, cursor: SyncCursor, mut visit: impl FnMut(&str, bool)) -> bool {
+        self.visit_changes(cursor, |log, start| {
+            for i in start..log.ids.len() {
+                visit(log.ids.get(i), log.poses[i / 64] & (1 << (i % 64)) != 0);
+            }
+        })
+    }
+    /// Skip whole words of pose-only writes when checking rig references.
+    pub(crate) fn general_changes_since(&self, cursor: SyncCursor, mut visit: impl FnMut(&str)) -> bool {
+        self.visit_changes(cursor, |log, start| {
+            for word in start / 64..log.poses.len() {
+                let mut general = !log.poses[word];
+                if word == start / 64 {
+                    general &= u64::MAX << (start % 64);
+                }
+                while general != 0 {
+                    let i = word * 64 + general.trailing_zeros() as usize;
+                    if i >= log.ids.len() {
+                        return;
+                    }
+                    visit(log.ids.get(i));
+                    general &= general - 1;
+                }
+            }
+        })
+    }
+    fn visit_changes(&self, cursor: SyncCursor, visit: impl FnOnce(&SyncLog, usize)) -> bool {
         let slot = self.sync_log.borrow();
         let Some(log) = slot.as_ref() else { return false };
         if log.id != cursor.0 || cursor.1 < log.start || cursor.1 > log.end() {
             return false;
         }
-        let start = (cursor.1 - log.start) as usize;
-        for (offset, id) in log.ids[start..].iter().enumerate() {
-            let i = start + offset;
-            visit(id, log.poses[i / 64] & (1 << (i % 64)) != 0);
-        }
+        visit(log, (cursor.1 - log.start) as usize);
         true
     }
     fn forget_class(&mut self, class: &str) {
@@ -2169,6 +2237,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn packed_logs_preserve_utf8_and_word_boundaries() {
+        let mut map = NodeMap::default();
+        let start = map.sync_cursor();
+        assert!(map.take_changes().is_none());
+        let ids = ["", "é", "😺:root", "offset", "xx"];
+        let general = [0, 7, 63, 64, 65, 126, 192, 232];
+        for i in 0..233 {
+            map.record_write(ids[i % ids.len()], !general.contains(&i));
+        }
+        let changes = map.take_changes().unwrap();
+        assert_eq!(changes.iter().count(), 233);
+        for (i, (id, pose)) in changes.iter().enumerate() {
+            assert_eq!((id, pose), (ids[i % ids.len()], !general.contains(&i)));
+        }
+        for i in 0..=233 {
+            let mut actual = Vec::new();
+            assert!(map.general_changes_since((start.0, start.1 + i), |id| actual.push(id.to_owned())));
+            let expected = general.iter().filter(|&&j| j >= i as usize)
+                .map(|&j| ids[j % ids.len()]).collect::<Vec<_>>();
+            assert_eq!(actual, expected);
+        }
+        for i in 233..SYNC_LOG_LIMIT * 2 + 77 {
+            map.record_write(ids[i % ids.len()], i % 5 != 0);
+        }
+        assert!(!map.general_changes_since(start, |_| panic!("stale")));
+        let end = map.sync_cursor();
+        let mut count = 0;
+        assert!(map.changes_since((end.0, end.1 - 200), |id| {
+            assert_eq!(id, ids[(end.1 as usize - 200 + count) % ids.len()]);
+            count += 1;
+        }));
+        assert_eq!(count, 200);
+    }
+
+    #[test]
     fn pose_log_keeps_full_edits_across_merging_trimming_and_resets() {
         let mut map = NodeMap::default();
         map.insert("p".into(), node("p", "root"));
@@ -2182,7 +2285,7 @@ mod tests {
         let mut poses = Vec::new();
         assert!(map.changes_with_pose_since(start, |_, pose| poses.push(pose)));
         assert_eq!(poses, [false, true]);
-        assert_eq!(map.take_changes().unwrap().collect::<Vec<_>>(), [(Box::from("p"), false)]);
+        assert_eq!(map.take_changes().unwrap().iter().collect::<Vec<_>>(), [("p", false)]);
         assert!(map.changes_with_pose_since(second, |_, pose| assert!(pose)));
         for i in 0..SYNC_LOG_LIMIT {
             map.record_write(if i % 2 == 0 { "q" } else { "p" }, i % 3 == 0);

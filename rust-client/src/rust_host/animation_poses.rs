@@ -557,8 +557,8 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
             // Pose batches cannot edit Part0/1 or Attachment0/1. In an
             // animating rig this usually leaves no references to recheck.
             let mut overflow = false;
-            let known = ctx.borrow().nodes.changes_with_pose_since(prev, |id, pose| {
-                if !pose && !overflow && !touched.contains_key(id) {
+            let known = ctx.borrow().nodes.general_changes_since(prev, |id| {
+                if !overflow && !touched.contains_key(id) {
                     if touched.len() >= 1024 || id.len() > 128 {
                         overflow = true;
                         return;
