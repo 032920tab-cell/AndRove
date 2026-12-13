@@ -25,14 +25,17 @@ async function run(){
                 const root=document.getElementById('world'),overlay=document.getElementById('overlay');
                 const requests=[];
                 const noFetch=()=>{requests.push('unexpected asset');return null;};
-                const viewer=RoveWorld.mount(root,{forceSoftware,loadAsset:noFetch});
+                // WebGL may discard the drawing buffer once the browser
+                // presents. Read at paint time, never by forcing extra draws.
+                let current;
+                const viewer=RoveWorld.mount(root,{forceSoftware,loadAsset:noFetch,onPresent:()=>{current=capture();}});
                 viewer.setMode('script');
                 const gui=new RoveWorld.GuiEffects(overlay,noFetch);
                 const canvas=root.querySelector('canvas'),probe=document.createElement('canvas');
                 probe.width=800;probe.height=600;
                 const ctx=probe.getContext('2d',{willReadFrequently:true});
                 const step=()=>new Promise(done=>requestAnimationFrame(done));
-                const pixels=()=>{
+                const capture=()=>{
                     ctx.clearRect(0,0,800,600);
                     ctx.drawImage(canvas,0,0,800,600);
                     return ctx.getImageData(0,0,800,600).data;
@@ -53,13 +56,14 @@ async function run(){
                 let initial;
                 for(let i=0;i<90;i++){
                     await step();
-                    initial=pixels();
+                    initial=current;
+                    if(!initial)continue;
                     if(metrics(initial).red>3000&&overlay.querySelector('canvas')&&viewer.stats.pending===0)break;
                 }
                 const layer=overlay.querySelector('canvas');
                 show(frames[1]);
                 for(let i=0;i<4;i++)await step();
-                const final=pixels(),stats=metrics(final);
+                const final=current,stats=metrics(final);
                 let changed=0;
                 for(let i=0;i<final.length;i+=4)if(Math.abs(final[i]-initial[i])+Math.abs(final[i+1]-initial[i+1])>58)changed++;
                 const sky=overlay.querySelector('canvas');
@@ -71,7 +75,7 @@ async function run(){
                 window.testClear=async()=>{
                     show(frames[2]);
                     for(let i=0;i<4;i++)await step();
-                    const clear=metrics(pixels());
+                    const clear=metrics(current);
                     gui.clear();viewer.dispose();
                     return {clear,children:overlay.children.length+root.children.length};
                 };
@@ -95,7 +99,10 @@ async function run(){
         if(lamps)for(const forceSoftware of [true,false]){
             const result=await page.evaluate(async({lamps,forceSoftware})=>{
                 const root=document.getElementById('world');
-                const viewer=RoveWorld.mount(root,{forceSoftware});
+                const viewer=RoveWorld.mount(root,{forceSoftware,onPresent:canvas=>{
+                    ctx.clearRect(0,0,800,600);
+                    ctx.drawImage(canvas,0,0,800,600);
+                }});
                 viewer.setMode('script');
                 const probe=document.createElement('canvas');
                 probe.width=800;probe.height=600;
@@ -103,9 +110,6 @@ async function run(){
                 for(const frame of [...lamps,lamps[1]]){
                     viewer.frame(frame);
                     for(let i=0;i<5;i++)await new Promise(done=>requestAnimationFrame(done));
-                    const canvas=root.querySelector('canvas');
-                    ctx.clearRect(0,0,800,600);
-                    ctx.drawImage(canvas,0,0,800,600);
                     samples.push([400,525,738].map(x=>[...ctx.getImageData(x,300,1,1).data].slice(0,3)));
                 }
                 viewer.dispose();

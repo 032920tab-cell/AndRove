@@ -164,8 +164,23 @@ export function transformOf(part) {
 // missing gravity/animation replication into invented character movement.
 export class PoseTrack {
     constructor(pose,time){this.from=pose;this.to=pose;this.time=time;this.duration=0;this.received=time;}
-    sample(time){const t=clamp((time-this.time)/Math.max(1,this.duration),0,1);return {
-        position:this.from.position.clone().lerp(this.to.position,t),scale:this.from.scale.clone().lerp(this.to.scale,t),rotation:this.from.rotation.clone().slerp(this.to.rotation,t)};}
+    moving(time){return time<this.time+this.duration;}
+    // Internal, read-only view: keep settled poses by reference and reuse one
+    // interpolation scratch object per moving track. Followers must not add
+    // their camera offsets to this position in place.
+    view(time){
+        if(!this.moving(time))return this.to;
+        const out=this.scratch??={position:new T.Vector3(),scale:new T.Vector3(),rotation:new T.Quaternion()};
+        const t=clamp((time-this.time)/this.duration,0,1);
+        out.position.lerpVectors(this.from.position,this.to.position,t);
+        out.scale.lerpVectors(this.from.scale,this.to.scale,t);
+        out.rotation.slerpQuaternions(this.from.rotation,this.to.rotation,t);
+        return out;
+    }
+    sample(time){
+        const pose=this.view(time);
+        return {position:pose.position.clone(),scale:pose.scale.clone(),rotation:pose.rotation.clone()};
+    }
     update(pose,time,maxDuration=180){
         if(pose.position.equals(this.to.position)&&pose.rotation.angleTo(this.to.rotation)<1e-5&&pose.scale.equals(this.to.scale))return;
         const current=this.sample(time),teleport=current.position.distanceToSquared(pose.position)>64*64;

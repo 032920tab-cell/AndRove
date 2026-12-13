@@ -11,6 +11,7 @@ const THREE=load('node_modules/three/build/three.cjs');
 const {partShape,partOpacity,makeMaterial,decalMaterial,materialName,primitiveGeometries,PoseTrack,transformOf}=load('world-appearance.js');
 const {clothingFaces}=load('world-clothing.js');
 const {WorldAssets}=load('world-assets.js');
+const {sameScene}=load('world-frame.js');
 class Canvas {
     constructor(gl=null){this.gl=gl;this.calls=[];this.context={createImageData:(w,h)=>({data:new Uint8ClampedArray(w*h*4)}),putImageData:image=>{this.image=image;}};}
     getContext(kind,attributes){this.calls.push({kind,attributes});return kind==='2d'?this.context:this.gl;}
@@ -107,6 +108,41 @@ test('the local pose can catch up sooner after a gap between samples',()=>{
     assert.equal(local.sample(300).position.x,10);
     assert.ok(remote.sample(300).position.x<10);
     assert.equal(remote.sample(380).position.x,10);
+});
+test('settled poses reuse their source and a moving view never aliases returned snapshots',()=>{
+    const start=transformOf({position:[1,3,5]}),end=transformOf({position:[11,6,7]});
+    const track=new PoseTrack(start,0);
+    assert.equal(track.view(40),start);
+    track.update(end,100);
+    const mid=track.sample(150),scratch=track.view(150);
+    assert.equal(scratch,track.view(175));
+    assert.equal(mid.position.x,6);assert.equal(scratch.position.x,8.5);
+    assert.equal(track.view(205),end);
+    track.sample(215).position.x=0;
+    assert.equal(track.view(300).position.x,11);
+    track.update(start,400);track.update(end,480);
+    const interrupted=track.view(480).position.x;
+    assert.ok(interrupted>1&&interrupted<11);
+    assert.equal(track.view(520).position.x,(interrupted+11)/2);
+});
+test('GUI-only samples can be skipped without suppressing a world change',()=>{
+    const scene={sequence:1,parts:[{id:'p',size:[2,1,4],mesh:{offset:[0,0,0]}}],
+        gui:[{text:'a'}],camera:{fov:65},localImages:{i:'pixels'},localMeshes:{m:'mesh'},
+        effects:[{kind:'gui',data:'a'},{kind:'beam',data:'a'}],lights:[{angle:22}],
+        focus:[1,2,3],lighting:{ClockTime:14}};
+    const copy=()=>JSON.parse(JSON.stringify(scene));
+    const next=copy();next.sequence++;next.gui[0].text='b';next.effects.shift();
+    assert.ok(sameScene(scene,next,'script'));
+    for(const edit of [
+        s=>s.camera.fov++,s=>s.focus[0]++,s=>s.lighting.ClockTime--,s=>s.lights[0].angle++,
+        s=>s.effects[1].data+='x',s=>s.localImages.i+='x',s=>delete s.localMeshes.m,
+        s=>s.parts[0].mesh.offset[1]++,s=>s.parts[0].color=[1,1,0],s=>s.parts.pop(),
+    ]){
+        const draft=copy();edit(draft);
+        assert.equal(sameScene(scene,draft,'script'),false,String(edit));
+        assert.equal(sameScene(draft,scene,'script'),false,String(edit));
+    }
+    assert.ok(sameScene(scene,{...scene,camera:{fov:78}},'follow'));
 });
 test('classic clothing maps front torso and both limbs to different template regions',()=>{
     const torso=clothingFaces({characterPart:'Torso',clothing:{shirt:'shirt',pants:'pants',graphic:'graphic'}});

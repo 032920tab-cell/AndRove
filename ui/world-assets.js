@@ -62,6 +62,11 @@ export class WorldAssets {
             this.entries.set(key,{status:'failed',value:null,error:error.message,attempt,retryAt:retry?Date.now()+attempt*2000:0});this.onChange();
         }}
     }
+    get retryDue(){
+        const now=Date.now();
+        for(const entry of this.entries.values())if(entry.retryAt&&now>=entry.retryAt)return true;
+        return false;
+    }
     get stats(){let pending=0,failed=0,ready=0;for(const entry of this.entries.values()){pending+=entry.status==='pending';failed+=entry.status==='failed';ready+=entry.status==='ready';}return {pending,failed,ready};}
     dispose(){
         this.disposed=true;this.queue=[];

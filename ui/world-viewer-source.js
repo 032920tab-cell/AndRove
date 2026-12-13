@@ -5,13 +5,14 @@ import {WorldAssets} from './world-assets.js';
 import {EditableAssets} from './world-editable.js';
 import {WorldEffects} from './world-effects.js';
 import {LocalLights} from './world-lights.js';
+import {sameScene} from './world-frame.js';
 export {GuiEffects} from './gui-effects.ts';
 import {clothingFaces} from './world-clothing.js';
 import {finite,clamp,vector,enumValue,materialName,partOpacity,partShape,primitiveGeometries,materialTexture,makeMaterial,decalMaterial,transformOf,PoseTrack} from './world-appearance.js';
 
 const OWN_POSE_BLEND_MS=100;
 
-export function mount(container,{forceSoftware=false,onBackendChange=()=>{},loadAsset=null}={}) {
+export function mount(container,{forceSoftware=false,onBackendChange=()=>{},onPresent=null,loadAsset=null,immutableFrames=false}={}) {
     let renderer=createWorldRenderer({forceSoftware});
     const stage=document.createElement('div');stage.className='world-stage';stage.style.cssText='position:absolute;inset:0;z-index:0';container.prepend(stage);
     const scene=new T.Scene(),camera=new T.PerspectiveCamera(70,1,.1,10000);camera.position.set(12,10,18);
@@ -24,8 +25,15 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},load
     const batches=new Map(),tracks=new Map(),textures=new Map(),matrix=new T.Matrix4(),color=new T.Color(),offset=new T.Vector3(),size=new T.Vector3(),rotation=new T.Quaternion();
     let destroyed=false,mode='follow',lastFocus=null,focusTrack=null,ready=false,lastFrame=null,dirty=false,lightingKey='',sky=null,pmrem=null,environment=null;
     let last=performance.now(),frames=0,fps=0,clock=14,shadowEnabled=true,meshBounds=0,skinnedMeshes=0;
-    const assets=new WorldAssets(loadAsset,()=>{dirty=true;},{anisotropy:renderer.capabilities?.getMaxAnisotropy?.()||1});
-    const editable=new EditableAssets(()=>{dirty=true;});
+    // Request a draw only for new data, input, layout, or unfinished motion.
+    // The software path keeps its 24 fps limit even under continuous input.
+    let pending=null,previous=-Infinity,needsPoses=false;
+    function request(){
+        if(!destroyed&&!document.hidden&&pending===null)pending=requestAnimationFrame(draw);
+    }
+    function changed(){dirty=true;request();}
+    const assets=new WorldAssets(loadAsset,changed,{anisotropy:renderer.capabilities?.getMaxAnisotropy?.()||1});
+    const editable=new EditableAssets(changed);
     const effects=new WorldEffects(scene);
     const lamps=new LocalLights(scene);
     const stats=()=>({...assets.stats,meshBounds,skinnedMeshes});
@@ -35,7 +43,7 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},load
         stage.replaceChildren(renderer.domElement);renderer.domElement.setAttribute('aria-label','Replicated game world and character');renderer.domElement.dataset.renderer=renderer.roveBackend;onBackendChange(renderer.roveBackend);
     }
     setupRenderer();
-    const resize=()=>{const w=container.clientWidth,h=container.clientHeight;renderer.setSize(w,h,false);camera.aspect=w/Math.max(h,1);camera.updateProjectionMatrix();};
+    const resize=()=>{const w=container.clientWidth,h=container.clientHeight;renderer.setSize(w,h,false);camera.aspect=Math.max(w,1)/Math.max(h,1);camera.updateProjectionMatrix();request();};
     const observer=new ResizeObserver(resize);observer.observe(container);resize();
     const rgb=(value,fallback)=>new T.Color().setRGB(...(vector(value?.$color3,fallback)),T.SRGBColorSpace);
     let skyLevel=-1;
@@ -75,7 +83,14 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},load
     }
     lighting();
     function frame(data){
-        if(destroyed)return;lastFrame=data;dirty=false;lighting(data.lighting);
+        if(destroyed)return;
+        // Live preview receipts are immutable JSON. Tools editing a frame
+        // in place keep the default behaviour and can resubmit that object.
+        if(immutableFrames&&!dirty&&lastFrame&&sameScene(data,lastFrame,mode)&&!assets.retryDue){
+            lastFrame=data;
+            return;
+        }
+        lastFrame=data;dirty=false;lighting(data.lighting);
         lamps.frame(data.lights);
         editable.begin();
         const now=performance.now(),seen=new Set(),next=new Map();meshBounds=0;skinnedMeshes=0;
@@ -138,13 +153,20 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},load
         if(focus){const pose=transformOf({position:focus,size:[1,1,1]});if(focusTrack)focusTrack.update(pose,now,OWN_POSE_BLEND_MS);else focusTrack=new PoseTrack(pose,now);}
         else if(!data.parts?.length){focusTrack=null;lastFocus=null;ready=false;}
         if(mode==='script'&&data.camera?.frame?.$cframe){const cf=data.camera.frame.$cframe,pose=transformOf({position:cf.position,frame:data.camera.frame});camera.position.copy(pose.position);camera.quaternion.copy(pose.rotation);camera.fov=clamp(finite(data.camera.fov,70),1,120);camera.updateProjectionMatrix();}
-        updatePoses(now);
+        // Coalesce deliveries between two paints. A resolved texture and a
+        // new snapshot arriving together should not upload two matrix sets.
+        needsPoses=true;
+        request();
     }
     function updatePoses(now){
-        const poses=new Map();for(const [id,track] of tracks)poses.set(id,track.sample(now));
+        needsPoses=false;
+        for(const track of tracks.values()){
+            track.current=track.view(now);
+            if(track.moving(now))needsPoses=true;
+        }
         for(const batch of batches.values()){
             batch.entries.forEach(({part,file,decal},i)=>{
-                const pose=poses.get(part.id);if(!pose)return;offset.set(0,0,0);size.copy(pose.scale);rotation.copy(pose.rotation);
+                const pose=tracks.get(part.id)?.current;if(!pose)return;offset.set(0,0,0);size.copy(pose.scale);rotation.copy(pose.rotation);
                 if(decal){
                     const face=enumValue(decal.face)??5;const q=new T.Quaternion(),half=pose.scale.clone().multiplyScalar(.5);
                     if(face===0){q.setFromAxisAngle(new T.Vector3(0,1,0),Math.PI/2);offset.x=half.x+.005;size.set(pose.scale.z,pose.scale.y,1);}
@@ -170,26 +192,48 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},load
             });batch.mesh.instanceMatrix.needsUpdate=true;
         }
         if(mode==='follow'&&focusTrack){
-            const target=focusTrack.sample(now).position.add(new T.Vector3(0,1.7,0));
+            if(focusTrack.moving(now))needsPoses=true;
+            const target=focusTrack.view(now).position.clone();target.y+=1.7;
             if(!ready){controls.target.copy(target);camera.position.copy(target).add(new T.Vector3(9,6,14));ready=true;}
             else if(lastFocus){const delta=target.clone().sub(lastFocus);camera.position.add(delta);controls.target.add(delta);}lastFocus=target;
         }
-        const center=controls.target;sun.target.position.copy(center);sun.position.copy(center).addScaledVector(scene.userData.sunDirection,140);
     }
     function release(value){try{value.setAnimationLoop(null);value.dispose();if(!value.getContext?.().isContextLost?.())value.forceContextLoss?.();}catch{}}
     function useSoftware(){
         if(destroyed||renderer.roveBackend==='software')return;const previous=renderer;renderer=createWorldRenderer({forceSoftware:true});
-        environment?.dispose();environment=null;pmrem?.dispose();pmrem=null;scene.environment=null;skyLevel=-1;lightingKey='';lighting(lastFrame?.lighting);frames=0;fps=0;last=performance.now();setupRenderer();resize();release(previous);renderer.setAnimationLoop(draw);
+        environment?.dispose();environment=null;pmrem?.dispose();pmrem=null;scene.environment=null;skyLevel=-1;lightingKey='';lighting(lastFrame?.lighting);frames=0;fps=0;last=performance.now();setupRenderer();resize();release(previous);request();
     }
-    function draw(){
-        if(destroyed||document.hidden)return;const now=performance.now();
-        if(dirty&&lastFrame)frame(lastFrame);updatePoses(now);if(mode!=='script')controls.update();
+    function draw(time){
+        if(destroyed||document.hidden){pending=null;return;}
+        if(renderer.roveBackend==='software'&&time-previous<1000/24){
+            pending=requestAnimationFrame(draw);
+            return;
+        }
+        previous=time;
+        if(dirty&&lastFrame)frame(lastFrame);
+        pending=null;
+        const now=performance.now();
+        if(needsPoses)updatePoses(now);
+        if(mode!=='script')controls.update();
+        if(needsPoses)request();
+        const center=controls.target;
+        sun.target.position.copy(center);
+        sun.position.copy(center).addScaledVector(scene.userData.sunDirection,140);
         effects.update(camera);
-        try{renderer.render(scene,camera);}catch(error){if(renderer.roveBackend==='webgl')useSoftware();else throw error;}
+        try{renderer.render(scene,camera);}catch(error){if(renderer.roveBackend==='webgl')return useSoftware();throw error;}
+        onPresent?.(renderer.domElement);
         frames++;if(now-last>1000){fps=Math.round(frames*1000/(now-last));frames=0;last=now;}
     }
-    const gpuCanvas=renderer.roveBackend==='webgl'?renderer.domElement:null,lost=event=>{event.preventDefault();useSoftware();};gpuCanvas?.addEventListener('webglcontextlost',lost);renderer.setAnimationLoop(draw);
-    return {frame,setMode(value){mode=value;controls.enabled=mode!=='script';lastFocus=null;ready=false;},direction(x,z){const forward=new T.Vector3();camera.getWorldDirection(forward);forward.y=0;forward.normalize();const right=new T.Vector3().crossVectors(forward,camera.up).normalize(),v=right.multiplyScalar(x).addScaledVector(forward,-z);if(v.length()>1)v.normalize();return [v.x,0,v.z];},
+    const gpuCanvas=renderer.roveBackend==='webgl'?renderer.domElement:null,lost=event=>{event.preventDefault();useSoftware();};gpuCanvas?.addEventListener('webglcontextlost',lost);
+    controls.addEventListener('change',request);
+    document.addEventListener('visibilitychange',request);
+    return {frame,setMode(value){mode=value;controls.enabled=mode!=='script';lastFocus=null;ready=false;changed();},direction(x,z){const forward=new T.Vector3();camera.getWorldDirection(forward);forward.y=0;forward.normalize();const right=new T.Vector3().crossVectors(forward,camera.up).normalize(),v=right.multiplyScalar(x).addScaledVector(forward,-z);if(v.length()>1)v.normalize();return [v.x,0,v.z];},
         get fps(){return fps;},get backend(){return renderer.roveBackend;},get reducedDetail(){return renderer.truncated===true;},get stats(){return stats();},
-        dispose(){destroyed=true;gpuCanvas?.removeEventListener('webglcontextlost',lost);observer.disconnect();controls.dispose();effects.dispose();assets.dispose();editable.dispose();for(const batch of batches.values()){batch.mesh.dispose();batch.mesh.material.dispose();}Object.values(geometry).forEach(g=>g.dispose());for(const texture of textures.values())texture?.dispose();environment?.dispose();pmrem?.dispose();sky?.dispose();sun.shadow.dispose();release(renderer);stage.remove();}};
+        dispose(){
+            if(destroyed)return;
+            destroyed=true;
+            if(pending!==null)cancelAnimationFrame(pending);
+            controls.removeEventListener('change',request);
+            document.removeEventListener('visibilitychange',request);
+            gpuCanvas?.removeEventListener('webglcontextlost',lost);observer.disconnect();controls.dispose();effects.dispose();assets.dispose();editable.dispose();for(const batch of batches.values()){batch.mesh.dispose();batch.mesh.material.dispose();}Object.values(geometry).forEach(g=>g.dispose());for(const texture of textures.values())texture?.dispose();environment?.dispose();pmrem?.dispose();sky?.dispose();sun.shadow.dispose();release(renderer);stage.remove();}};
 }

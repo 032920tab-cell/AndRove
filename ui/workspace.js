@@ -20,6 +20,7 @@ window.addEventListener("rove:workspace", () => {
         for(const entry of nodes.values()){fonts.apply(entry.element,entry.font);if(entry.textFrame)RoveText.apply(entry,entry.textFrame,fonts,fontGeneration);}
     });
     try{renderer=RoveWorld.mount($('surface'),{
+        immutableFrames:true,
         forceSoftware:new URLSearchParams(location.search).get('renderer')==='software',
         loadAsset:(kind,reference)=>post('/api/runtime/render-asset',{kind,reference}),
         onBackendChange:backend=>{$('statistics').textContent=backend==='software'?'Software renderer · waiting for session':'GPU renderer · waiting for session';}

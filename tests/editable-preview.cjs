@@ -30,10 +30,16 @@ async function run(){
             const receipt=await page.evaluate(async({frames,forceSoftware})=>{
                 const world=document.getElementById('world');
                 const requests=[];
-                const viewer=RoveWorld.mount(world,{forceSoftware,loadAsset:()=>{requests.push('asset');throw Error('unexpected request');}});
+                // Cache the presented pixels before WebGL discards its back
+                // buffer. A static scene does not render on every animation tick.
+                const canvas=document.createElement('canvas');
+                const viewer=RoveWorld.mount(world,{forceSoftware,loadAsset:()=>{requests.push('asset');throw Error('unexpected request');},onPresent:source=>{
+                    canvas.width=source.width;canvas.height=source.height;
+                    canvas.getContext('2d').drawImage(source,0,0);
+                }});
                 viewer.setMode('script');
                 const backend=viewer.backend;
-                const canvas=world.querySelector('canvas'),entry={element:document.getElementById('icon')};
+                const entry={element:document.getElementById('icon')};
                 const camera={frame:{$cframe:{position:[0,0,4],rotation:[1,0,0,0,1,0,0,0,1]}},fov:60};
                 const probe=document.createElement('canvas');probe.width=probe.height=1;
                 const ctx=probe.getContext('2d',{willReadFrequently:true});
@@ -158,7 +164,8 @@ async function showTide(page,frame,failures,forceSoftware){
     `});
     const receipt=await page.evaluate(async({frame,forceSoftware})=>{
         const container=document.getElementById('world'),requests=[];
-        const viewer=RoveWorld.mount(container,{forceSoftware,loadAsset:()=>{requests.push('asset');throw Error('unexpected request');}});
+        const viewer=RoveWorld.mount(container,{forceSoftware,loadAsset:()=>{requests.push('asset');throw Error('unexpected request');},
+            onPresent:canvas=>ctx.drawImage(canvas,0,0,160,96)});
         const label=frame.gui.find(node=>node.class==='TextLabel');
         const icon=frame.gui.find(node=>node.class==='ImageLabel');
         const caption=document.createElement('div');
@@ -177,14 +184,13 @@ async function showTide(page,frame,failures,forceSoftware){
         viewer.setMode('script');
         const camera={frame:{$cframe:{position:[-1.33,4,5.7],rotation:[1,0,0,0,1,0,0,0,1]}},fov:46};
         viewer.frame({...frame,camera});
-        const canvas=container.querySelector('canvas'),probe=document.createElement('canvas');
+        const probe=document.createElement('canvas');
         probe.width=160;probe.height=96;
         const ctx=probe.getContext('2d',{willReadFrequently:true});
         const until=performance.now()+4000;
         let count=0,ready=0;
         while(performance.now()<until&&ready<3){
             await new Promise(requestAnimationFrame);
-            ctx.drawImage(canvas,0,0,160,96);
             const pixels=ctx.getImageData(0,0,160,96).data;
             count=0;
             for(let i=0;i<pixels.length;i+=4)if(pixels[i]>pixels[i+2]*1.35&&pixels[i]>75)count++;
