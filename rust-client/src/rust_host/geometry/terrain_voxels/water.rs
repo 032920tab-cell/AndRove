@@ -147,35 +147,74 @@ pub(crate) fn sample(
     })
 }
 
-// Bound the cost of very large assemblies. Use a deterministic, symmetric
-// lattice, never an arbitrary prefix of the randomized sparse hash table.
+// Bound the cost of a big raft to 512 cell lookups. Clip the depth of
+// each column exactly when the board spans at most eight vertical cells;
+// point sampling Y would make the lift jump in discrete 1/8 steps.
 fn stratified(grid: &TerrainGrid, min: [f64; 3], size: [f64; 3]) -> Immersion {
     const N: usize = 8;
     let point = |axis: usize, i: usize| min[axis] + size[axis] * (i as f64 + 0.5) / N as f64;
-    let mut hits = 0;
+    let top = min[1] + size[1];
+    let first = (min[1] / CELL_SIZE).floor() as i32;
+    let last = ((top - 1e-9) / CELL_SIZE).floor() as i32;
+    let vertical = i64::from(last) - i64::from(first) + 1;
+    let exact = (1..=N as i64).contains(&vertical);
+    let mut depth = 0.;
+    let mut slope = 0.;
     let mut center = [0.; 3];
     for ix in 0..N {
         for iz in 0..N {
-            for iy in 0..N {
-                let p = [point(0, ix), point(1, iy), point(2, iz)];
-                let key = p.map(|v| (v / CELL_SIZE).floor() as i32);
-                if let Some((base, top)) = grid.cells.get(&key).copied().and_then(layer) {
-                    let y = p[1] - f64::from(key[1]) * CELL_SIZE;
-                    if y >= base && y < top {
-                        hits += 1;
-                        for (sum, value) in center.iter_mut().zip(p) {
-                            *sum += value;
-                        }
+            let x = point(0, ix);
+            let z = point(2, iz);
+            let cx = (x / CELL_SIZE).floor() as i32;
+            let cz = (z / CELL_SIZE).floor() as i32;
+            let count = if exact { vertical as usize } else { N };
+            for iy in 0..count {
+                let y = point(1, iy);
+                let cy = if exact {
+                    first + iy as i32
+                } else {
+                    (y / CELL_SIZE).floor() as i32
+                };
+                let Some((base, end)) = grid.cells.get(&[cx, cy, cz]).copied().and_then(layer)
+                else {
+                    continue;
+                };
+                let low = f64::from(cy) * CELL_SIZE + base;
+                let high = f64::from(cy) * CELL_SIZE + end;
+                let (height, mid) = if exact {
+                    let from = min[1].max(low);
+                    let to = top.min(high);
+                    if to <= from {
+                        continue;
                     }
+                    if from == min[1] {
+                        slope += 1.;
+                    }
+                    if to == top {
+                        slope -= 1.;
+                    }
+                    (to - from, (from + to) * 0.5)
+                } else if y >= low && y < high {
+                    (size[1] / N as f64, y)
+                } else {
+                    continue;
+                };
+                depth += height;
+                for (sum, value) in center.iter_mut().zip([x, mid, z]) {
+                    *sum += value * height;
                 }
             }
         }
     }
+    if depth <= 0. {
+        return Immersion::default();
+    }
+    let scale = 1. / (size[1] * (N * N) as f64);
     Immersion {
-        fraction: hits as f64 / N.pow(3) as f64,
-        gradient: 0.,
-        center: center.map(|x| x / hits.max(1) as f64),
-        touches: hits != 0,
+        fraction: (depth * scale).min(1.),
+        gradient: (slope * scale).max(0.),
+        center: center.map(|x| x / depth),
+        touches: true,
         submerged: false,
     }
 }

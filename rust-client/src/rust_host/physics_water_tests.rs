@@ -501,3 +501,17 @@ fn thin_low_density_boards_settle_instead_of_skipping_across_the_surface() {
         end
     "#);
 }
+
+#[test]
+fn broad_raft_keeps_a_continuous_waterline_instead_of_bouncing_between_layers() {
+    run(r#"
+        t:FillBlock(cf(0,24,0),v(128,32,128),Enum.Material.Water)
+        local p = part(0,40,.35)
+        p.Size = v(100,2,100)
+        workspace:StepPhysics(2)
+        workspace:StepPhysics(2)
+        near(p.Position.Y,40.3,.005)
+        near(p.AssemblyLinearVelocity.Y,0,.01)
+        near(p.AssemblyAngularVelocity.Magnitude,0)
+    "#);
+}
