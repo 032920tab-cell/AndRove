@@ -1059,6 +1059,55 @@ impl NodeMap {
         }
         out
     }
+    /// Keep only the best matching live ids in scratch storage. The ids in
+    /// the returned vector borrow the records, not the RefCell class index.
+    /// This lets a bounded preview avoid cloning/sorting an entire class.
+    pub(in crate::rust_host) fn live_class_subset<'a>(
+        &'a self,
+        classes: &[&str],
+        limit: usize,
+        priority: impl Fn(&str) -> bool,
+    ) -> (Vec<&'a str>, usize) {
+        let mut tracked = self.tracked_classes.borrow_mut();
+        self.track_classes(&mut tracked, classes);
+        let mut best = std::collections::BinaryHeap::new();
+        let mut seen = 0usize;
+        for class in classes {
+            let Some(set) = tracked.get(*class) else {
+                continue;
+            };
+            for key in set {
+                let id = key.as_ref();
+                let Some(entry) = self
+                    .records
+                    .find(self.hashes.hash_one(id), |e| e.id() == id)
+                else {
+                    continue;
+                };
+                if entry.destroyed() {
+                    continue;
+                }
+                seen += 1;
+                let rank = (!priority(id), entry.id());
+                if best.len() < limit {
+                    best.push(rank);
+                } else if let Some(mut worst) = best.peek_mut() {
+                    if rank < *worst {
+                        *worst = rank;
+                    }
+                }
+            }
+        }
+        let omitted = seen.saturating_sub(limit);
+        (
+            best.into_sorted_vec()
+                .into_iter()
+                .map(|(_, id)| id)
+                .collect(),
+            omitted,
+        )
+    }
+
     /// Start tracking the classes among `classes` not tracked yet, with one scan
     /// for all of them (a joint graph asks about a hundred leaf classes at once).
     fn track_classes(
@@ -2073,6 +2122,23 @@ mod tests {
             projected: None,
             data: None,
         }
+    }
+
+    #[test]
+    fn visual_effects_subset_prioritizes_running_sources_without_destroyed_records() {
+        let mut map = NodeMap::default();
+        for i in 0..2_000 {
+            let key = format!("id:{i:04}");
+            let mut entry = node(&key, "holder");
+            entry.destroyed = i % 2 == 0;
+            map.insert(key, entry);
+        }
+        let subset = map.live_class_subset(&["Folder"], 3, |id| id == "id:1999");
+        assert_eq!(subset, (vec!["id:1999", "id:0001", "id:0003"], 997));
+        map.get_mut("id:1999").unwrap().destroyed = true;
+        map.insert("a".into(), node("a", "holder"));
+        assert_eq!(map.live_class_subset(&["Folder"], 2, |_| false), (vec!["a","id:0001"], 998));
+        assert_eq!(map.live_class_subset(&["Folder"], 0, |_| true), (vec![], 1000));
     }
 
     #[test]

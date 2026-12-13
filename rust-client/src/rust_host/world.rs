@@ -298,6 +298,7 @@ pub struct World {
     pub(crate) assembly_history: super::assembly_history::AssemblyHistory,
     pub(crate) curve_state: super::curves::CurveState,
     pub(super) assets: super::editable::Assets,
+    pub(super) visuals: super::visual_effects::Preview,
     /// StyleRule values, rule lists and the styles applied to GuiObjects.
     pub(crate) styling: super::styling::StyleStore,
     pub sequence: u64,
@@ -599,6 +600,7 @@ impl World {
             assembly_history: self.assembly_history.clone(),
             curve_state: self.curve_state.clone(),
             assets: self.assets.clone(),
+            visuals: self.visuals.clone(),
             styling: self.styling.clone(),
             sequence: self.sequence,
             joint_topology_revision: self.joint_topology_revision,
@@ -1076,6 +1078,7 @@ impl World {
             assembly_history: super::assembly_history::AssemblyHistory::default(),
             curve_state: super::curves::CurveState::default(),
             assets: Default::default(),
+            visuals: Default::default(),
             styling: Default::default(),
             sequence,
             joint_topology_revision: 0,
@@ -7595,6 +7598,7 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
         let mut w = ctx.borrow_mut();
         w.curve_state.remove(id);
         w.assets.remove(id);
+        w.visuals.remove(id);
     }
     if actor_internal_revision {
         mutation["_base_local_revisions"] = Json::Object(base_revisions);
@@ -9369,38 +9373,11 @@ fn refresh_globals(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world_globals::refresh(lua, ctx, None, true).map(|_| ())
 }
 
-/// Visual-effect methods. A headless client draws nothing, so these only
-/// check their arguments the way Roblox does; effect scripts that call them
-/// (`emitter:Emit(20)` is everywhere) keep running instead of erroring.
-fn effect_method(name: &'static str, optional_number: bool, args: MultiValue) -> mlua::Result<MultiValue> {
-    let mut args = args.into_iter();
-    match args.next() {
-        None | Some(Value::Nil) => {}
-        Some(Value::Integer(_) | Value::Number(_)) if optional_number => {}
-        Some(other) if optional_number => {
-            return Err(mlua::Error::RuntimeError(format!(
-                "invalid argument #1 to '{name}' (number expected, got {})",
-                other.type_name()
-            )));
-        }
-        Some(_) => {
-            return Err(mlua::Error::RuntimeError(format!("{name} takes no arguments")));
-        }
-    }
-    Ok(MultiValue::new())
-}
-
-fn emitter_emit(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    effect_method("Emit", true, args)
-}
+// FastForward is not a public gameplay API. Keep its existing argument
+// handling separate from the supported preview commands.
 fn emitter_fast_forward(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    effect_method("FastForward", true, args)
-}
-fn beam_set_texture_offset(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    effect_method("SetTextureOffset", true, args)
-}
-fn effect_clear(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    effect_method("Clear", false, args)
+    super::visual_effects::number(&args, "FastForward", 0.)?;
+    Ok(MultiValue::new())
 }
 
 // ---------- Humanoid: accessories and body parts ----------
@@ -9660,11 +9637,13 @@ fn register_effect_methods(ctx: &WorldRef) {
     register_method_if_missing(ctx, "UserInputService", "GetStringForKeyCode", uis_string_for_keycode);
     register_method_if_missing(ctx, "Humanoid", "GetLimb", humanoid_get_limb);
     register_method_if_missing(ctx, "Humanoid", "GetBodyPartR15", humanoid_get_body_part_r15);
-    register_method_if_missing(ctx, "ParticleEmitter", "Emit", emitter_emit);
+    for class in ["ParticleEmitter","ParticleEmitter2D"] {
+        register_method_if_missing(ctx, class, "Emit", super::visual_effects::emit);
+        register_method_if_missing(ctx, class, "Clear", super::visual_effects::clear);
+    }
     register_method_if_missing(ctx, "ParticleEmitter", "FastForward", emitter_fast_forward);
-    register_method_if_missing(ctx, "ParticleEmitter", "Clear", effect_clear);
-    register_method_if_missing(ctx, "Beam", "SetTextureOffset", beam_set_texture_offset);
-    register_method_if_missing(ctx, "Trail", "Clear", effect_clear);
+    register_method_if_missing(ctx, "Beam", "SetTextureOffset", super::visual_effects::offset);
+    register_method_if_missing(ctx, "Trail", "Clear", super::visual_effects::clear);
 }
 
 use super::web_lookup;

@@ -3593,6 +3593,10 @@ fn display_roots(ctx: &WorldRef) -> Vec<String> {
 }
 
 pub fn layout_bounds(ctx: &WorldRef, id: &str) -> Result<[f64; 5], String> {
+    layout_bounds_scaled(ctx, id).map(|(bounds, _)| bounds)
+}
+
+pub(super) fn layout_bounds_scaled(ctx: &WorldRef, id: &str) -> Result<([f64; 5], f64), String> {
     if !fast_is_gui_object(ctx, id) {
         return Err("target is not a GuiObject".into());
     }
@@ -3602,7 +3606,7 @@ pub fn layout_bounds(ctx: &WorldRef, id: &str) -> Result<[f64; 5], String> {
         return Err("GUI target is not attached to the local display".into());
     }
     let b = b.screen();
-    Ok([b.x, b.y, b.w, b.h, b.rotation])
+    Ok(([b.x, b.y, b.w, b.h, b.rotation], b.scale))
 }
 /// Apply physical pixel deltas to a local ScrollingFrame and return the
 /// portion consumed after axis and canvas-bound clamping.
@@ -4735,6 +4739,44 @@ fn is_descendant(ctx: &WorldRef, id: &str, ancestor: &str) -> bool {
     }
     false
 }
+// Project the active lens and lighting only on a world request. The browser
+// uses the lens in script mode; orbit and follow keep their own camera.
+fn project_view(ctx: &WorldRef, frame: &mut Json) {
+    if let Some(id) = super::camera::current_camera(ctx).filter(|id| ctx.borrow().nodes.is_live(id))
+    {
+        let pose = part_frame(ctx, &id);
+        if pose.get("$cframe").is_some() {
+            let fov = number(&prop(ctx, &id, "FieldOfView", Json::Null), 70.).clamp(1., 120.);
+            frame["camera"] = json!({"frame":pose, "fov":fov});
+        }
+    }
+    let lighting = ctx.borrow().services.get("Lighting").cloned();
+    if let Some(id) = lighting.filter(|id| ctx.borrow().nodes.is_live(id)) {
+        let (clock, sun) = super::services::preview_sun(ctx, &id);
+        let mut settings = json!({"ClockTime":clock, "sunDirection":sun});
+        for name in [
+            "Brightness",
+            "GlobalShadows",
+            "ShadowSoftness",
+            "ExposureCompensation",
+            "EnvironmentDiffuseScale",
+            "EnvironmentSpecularScale",
+            "Ambient",
+            "OutdoorAmbient",
+            "ColorShift_Top",
+            "FogStart",
+            "FogEnd",
+            "FogColor",
+        ] {
+            let value = prop(ctx, &id, name, Json::Null);
+            if value.is_number() || value.is_boolean() || value.get("$color3").is_some() {
+                settings[name] = value;
+            }
+        }
+        frame["lighting"] = settings;
+    }
+}
+
 fn part_position(ctx: &WorldRef, id: &str) -> Option<Json> {
     let pos = prop(ctx, id, "Position", Json::Null);
     if pos.get("$vector3").is_some() {
@@ -6059,6 +6101,7 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
         }
     }
     if parts {
+        project_view(ctx, &mut frame);
         let mut part_bytes = 512usize;
         project_parts(ctx, &world::ordered_ids(ctx), &mut frame, &mut part_bytes);
     }
@@ -6074,6 +6117,7 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
             scratch.skipped_gui += excess;
         }
         frame["skippedGui"] = json!(scratch.skipped_gui);
+        let has_2d_emitters = ctx.borrow().nodes.class_count(&["ParticleEmitter2D"]) != 0;
         // Reserve bytes for foreground controls first; restore paint order
         // before handing the frame to the renderer.
         for paint_order in (0..scratch.hits.len()).rev() {
@@ -6197,6 +6241,14 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
             }
             gui["displayOrder"] = json!(hit.display_order);
             gui["paintOrder"] = json!(paint_order);
+            if has_2d_emitters {
+                if b.scale != 1. {
+                    gui["uiScale"] = json!(b.scale);
+                }
+                if cls == "CanvasGroup" || scratch.props.get(id.as_str()).is_some_and(|p| p.clips_descendants) {
+                    gui["clipsDescendants"] = json!(true);
+                }
+            }
             if let Some([l, t, r, bottom]) = clip.rect {
                 let (w, h) = ((r - l).max(0.), (bottom - t).max(0.));
                 gui["clip"] = json!([l, t, w, h]);
@@ -6296,6 +6348,7 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
             increment(&mut frame, "skippedGui");
         }
     }
+    super::visual_effects::project(ctx, &mut frame, parts);
     if ctx.borrow().assets.active() {
         super::editable::project(ctx, &mut frame);
     }

@@ -8020,6 +8020,12 @@ fn lighting_effective_latitude(ctx: &WorldRef, id: &str) -> f64 {
     DEFAULT_GEOGRAPHIC_LATITUDE
 }
 
+/// The viewer should light a scene from the same direction reported to Luau.
+pub(super) fn preview_sun(ctx: &WorldRef, id: &str) -> (f64, [f32; 3]) {
+    let clock = lighting_effective_minutes(ctx, id) / 60.;
+    (clock, lighting_sun_unit_vector(clock, lighting_effective_latitude(ctx, id)))
+}
+
 fn lighting_sun_unit_vector(clock_time: f64, geographic_latitude: f64) -> [f32; 3] {
     let solar_angle = ((clock_time.rem_euclid(24.0) - 12.0) / 12.0) * std::f64::consts::PI;
     let lat_rad = geographic_latitude.to_radians();

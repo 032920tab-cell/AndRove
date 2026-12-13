@@ -24,6 +24,7 @@ pub(crate) mod curves;
 pub mod closures;
 pub mod drawing;
 mod editable;
+mod visual_effects;
 pub mod enums;
 pub mod errors;
 pub(crate) mod frame_phases;
@@ -284,6 +285,8 @@ mod pathfinding_tests;
 mod services_tests;
 #[cfg(test)]
 mod editable_tests;
+#[cfg(test)]
+mod visual_effects_tests;
 #[cfg(test)]
 mod signals_tests;
 #[cfg(test)]

@@ -227,6 +227,18 @@ pub(in crate::rust_host) fn project(ctx: &WorldRef, frame: &mut Json) {
             }
         }
     }
+    // Effect maps have lower priority than GUI controls and solid surfaces.
+    // Reusing an image across these channels costs only a reference.
+    if let Some(items) = frame.get_mut("effects").and_then(Json::as_array_mut) {
+        for item in items {
+            let Some(id) = item["id"].as_str() else {continue};
+            if let Some(asset) = world.assets.bound(id,"TextureContent") {
+                if let Some(image) = pack.add(asset,true) {
+                    item["localTexture"] = image;
+                }
+            }
+        }
+    }
     if !pack.images.is_empty() {
         frame["localImages"] = Json::Object(pack.images)
     }
