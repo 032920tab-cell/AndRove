@@ -95,7 +95,7 @@ mod tests {
         let id: Arc<str> = format!("part-{i:03}").into();
         SimulatedAssembly {
             inertia: None,
-            root_id: id.clone(),
+            root_id: id,
             character_id: None,
             humanoid_id: None,
             step_start: pos,
@@ -120,13 +120,7 @@ mod tests {
             horizontal_drive: false,
             orientation_locked: false,
             movers: vec![],
-            members: vec![MemberInit {
-                id,
-                rel_pos: [0.; 3],
-                rel_rot: IDENTITY_ROT,
-                half_size: [1.; 3],
-                can_touch: true,
-            }],
+            members: vec![],
         }
     }
 
@@ -188,6 +182,13 @@ mod tests {
                     b.can_collide = i % 5 != 0;
                     b.step_start[2] -= (i % 6) as f64 * 2.1;
                     if i % 13 == 0 {
+                        b.members.push(MemberInit {
+                            id: b.root_id.clone(),
+                            rel_pos: [0.; 3],
+                            rel_rot: IDENTITY_ROT,
+                            half_size: b.half_size,
+                            can_touch: true,
+                        });
                         b.members.push(MemberInit {
                             id: format!("extended-{i}").into(),
                             rel_pos: [-15., 0., 0.],

@@ -8,6 +8,12 @@ enum Limit {
     Axes([f64; 3]),
 }
 
+pub(super) enum ReferenceKind {
+    Axes,
+    Linear,
+    Angular,
+}
+
 #[derive(Clone)]
 pub(super) struct Frame {
     axes: [f64; 9],
@@ -30,7 +36,7 @@ impl Frame {
         att1: Option<&str>,
         in_scope: &impl Fn(&str) -> bool,
         relative: i64,
-        velocity: Option<bool>,
+        kind: ReferenceKind,
     ) -> Option<Self> {
         let mut frame = Self::simple(relative == 0);
         if relative == 0 {
@@ -42,16 +48,16 @@ impl Frame {
                 return None;
             }
             let (_, rotation) = read_attachment_world_frame(ctx, att)?;
-            let (velocity, reaction) = match velocity {
-                Some(true) => (
+            let (velocity, reaction) = match kind {
+                ReferenceKind::Angular => (
                     read_vec3_prop(ctx, &part, "AssemblyAngularVelocity").unwrap_or_default(),
                     read_bool(ctx, id, "ReactionTorqueEnabled") == Some(true),
                 ),
-                Some(false) => (
+                ReferenceKind::Linear => (
                     read_vec3_prop(ctx, &part, "AssemblyLinearVelocity").unwrap_or_default(),
                     read_bool(ctx, id, "ReactionForceEnabled") != Some(false),
                 ),
-                None => ([0.; 3], false),
+                ReferenceKind::Axes => ([0.; 3], false),
             };
             frame.reference = Some(Box::new(Reference {
                 part,
@@ -210,7 +216,15 @@ impl Drive {
             }
             Limit::Magnitude(f)
         };
-        let mut frame = Frame::read(ctx, id, local, att1, in_scope, relative, Some(false))?;
+        let mut frame = Frame::read(
+            ctx,
+            id,
+            local,
+            att1,
+            in_scope,
+            relative,
+            ReferenceKind::Linear,
+        )?;
         frame.axes = mul_mat(&frame.axes, &basis);
         Some(Self {
             frame,
@@ -233,7 +247,15 @@ impl Drive {
         }
         let target = read_vec3_prop(ctx, id, "AngularVelocity").unwrap_or_default();
         let relative = read_enum_val(ctx, id, "RelativeTo").unwrap_or(2);
-        let frame = Frame::read(ctx, id, local, att1, in_scope, relative, Some(true))?;
+        let frame = Frame::read(
+            ctx,
+            id,
+            local,
+            att1,
+            in_scope,
+            relative,
+            ReferenceKind::Angular,
+        )?;
         Some(Self {
             frame,
             target,
@@ -276,7 +298,11 @@ impl Drive {
 
 // Resolve dynamic reference frames once per step. A filtered or anchored
 // endpoint supplies velocity but is not written or given an impulse.
-pub(super) fn bind(bodies: &mut [SimulatedAssembly]) {
+pub(super) fn bind(
+    ctx: &world::WorldRef,
+    bodies: &mut [SimulatedAssembly],
+    lookup: &MemberLookup<'_>,
+) {
     for i in 0..bodies.len() {
         for k in 0..bodies[i].movers.len() {
             let Some(r) = bodies[i].movers[k]
@@ -287,9 +313,19 @@ pub(super) fn bind(bodies: &mut [SimulatedAssembly]) {
             };
             let part = r.part.as_str();
             let rotation = r.rotation;
-            let Some(j) = bodies.iter().position(|b| b.parts().any(|m| m.id == part)) else {
+            // For the common one- or two-mover case a scan costs less than
+            // allocating an index. Many drives share the joint lookup.
+            let target = if lookup.is_empty() {
+                bodies.iter().position(|b| b.parts().any(|m| m.id == part))
+            } else {
+                lookup.get(part).map(|&(body, _)| body)
+            };
+            let Some(j) = target else {
                 continue;
             };
+            if r.reaction && matches!(bodies[i].movers[k], MoverSpec::AngularVelocity(_)) {
+                bodies[j].ensure_inertia(ctx);
+            }
             let relative = mul_mat(&transpose_mat(&bodies[j].rot), &rotation);
             if let Some(r) = bodies[i].movers[k]
                 .frame_mut()
@@ -307,7 +343,7 @@ pub(super) fn refresh_frames(bodies: &mut [SimulatedAssembly]) {
     for i in 0..bodies.len() {
         for k in 0..bodies[i].movers.len() {
             let Some((j, local)) = bodies[i].movers[k]
-                .frame_mut()
+                .frame()
                 .and_then(|f| f.reference.as_ref())
                 .and_then(|r| r.bound)
             else {

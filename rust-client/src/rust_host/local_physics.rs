@@ -2150,7 +2150,7 @@ fn run_simulation(
     // Index active movers, mechanical constraints, and NoCollisionConstraints.
     let mut movers_by_part: HashMap<String, Vec<MoverSpec>> = HashMap::new();
     let mut has_drives = false;
-    let mut bind_drives = false;
+    let mut drive_references = 0;
     let mut joints = Vec::new();
     let mut no_collide: HashMap<String, HashSet<String>> = HashMap::new();
     let mut mech_woken_parts = HashSet::<String>::new();
@@ -2169,7 +2169,7 @@ fn run_simulation(
                 if let Some((target_part, spec)) = build_mover_spec(ctx, id, cls, |p| root_set.contains_key(p)) {
                     has_drives |= matches!(spec, MoverSpec::LinearVelocity(_) | MoverSpec::AngularVelocity(_));
                     if let Some(drive) = spec.frame() {
-                        bind_drives |= drive.has_reference();
+                        drive_references += usize::from(drive.has_reference());
                         if let Some(other) = drive.reaction_part() {
                             mech_woken_parts.insert(other.to_owned());
                         }
@@ -2435,7 +2435,6 @@ fn run_simulation(
             || movers_by_part
                 .get(root_part)
                 .is_some_and(|ms| ms.iter().any(MoverSpec::needs_inertia))
-            || (bind_drives && mech_woken_parts.contains(root_part))
             || (ang_vel != [0.; 3]
                 && matches!(
                     ctx.borrow().nodes.class_name(root_part),
@@ -2685,19 +2684,25 @@ fn run_simulation(
 
     // Build mechanical constraint specs bound to simulated assemblies / static endpoints.
     let mut mech_constraints = Vec::<MechanicalConstraintSpec>::new();
-    if !joints.is_empty() {
-        let mut member_lookup = HashMap::new();
+    let mut member_lookup = MemberLookup::default();
+    if !joints.is_empty() || drive_references > 3 {
+        member_lookup.reserve(assemblies.len());
         for (asm_idx, asm) in assemblies.iter().enumerate() {
-            for m in asm.parts() {
-                member_lookup.insert(m.id, (asm_idx, m));
+            for (index, member) in asm.parts().enumerate() {
+                let (id, _) = root_set.get_key_value(member.id).expect("member in WorldRoot");
+                member_lookup.insert(id.as_ref(), (asm_idx, index));
             }
         }
         for joint in joints {
-            if let Some(spec) = build_mechanical_constraint_spec(ctx, joint, &member_lookup) {
+            if let Some(spec) = build_mechanical_constraint_spec(ctx, joint, &member_lookup, &assemblies) {
                 mech_constraints.push(spec);
             }
         }
     }
+    if drive_references != 0 {
+        velocity::bind(ctx, &mut assemblies, &member_lookup);
+    }
+    drop(member_lookup);
 
     // Only the bound endpoints need angular response. Unrelated boxes
     // should not start allocating tensors just because a joint exists.
@@ -2714,9 +2719,6 @@ fn run_simulation(
             assemblies[i].ensure_inertia(ctx);
         }
     }
-    if bind_drives {
-        velocity::bind(&mut assemblies);
-    }
 
     let linked_sockets = physics_socket::linked(&mech_constraints);
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
@@ -2731,7 +2733,7 @@ fn run_simulation(
     }
 
     for _ in 0..substeps {
-        if bind_drives {
+        if drive_references != 0 {
             velocity::refresh_frames(&mut assemblies);
         }
         for mc in &mech_constraints {
@@ -3782,14 +3784,19 @@ fn solve_dynamic_collisions(
     }
 }
 
+// Keys borrow the scene, not the bodies the solver mutates. A loose body's
+// virtual member and the first member of a weld both have index zero.
+type MemberLookup<'a> = HashMap<&'a str, (usize, usize), foldhash::fast::RandomState>;
+
 fn build_mechanical_constraint_spec(
     ctx: &world::WorldRef,
     joint: JointInputs<'_>,
-    member_lookup: &HashMap<&str, (usize, MemberView<'_>)>,
+    member_lookup: &MemberLookup<'_>,
+    bodies: &[SimulatedAssembly],
 ) -> Option<MechanicalConstraintSpec> {
     let JointInputs { id, cls, att0: att0_id, att1: att1_id, part0, part1 } = joint;
-    let mut ep0 = resolve_constraint_endpoint(ctx, &att0_id, part0, member_lookup)?;
-    let mut ep1 = resolve_constraint_endpoint(ctx, &att1_id, part1, member_lookup)?;
+    let mut ep0 = resolve_constraint_endpoint(ctx, &att0_id, part0, member_lookup, bodies)?;
+    let mut ep1 = resolve_constraint_endpoint(ctx, &att1_id, part1, member_lookup, bodies)?;
     match (&ep0, &ep1) {
         (ConstraintEndpoint::Static { .. }, ConstraintEndpoint::Static { .. }) => return None,
         (
@@ -3949,11 +3956,15 @@ fn resolve_constraint_endpoint(
     ctx: &world::WorldRef,
     att_id: &str,
     part_id: &str,
-    member_lookup: &HashMap<&str, (usize, MemberView<'_>)>,
+    member_lookup: &MemberLookup<'_>,
+    bodies: &[SimulatedAssembly],
 ) -> Option<ConstraintEndpoint> {
     let (att_lp, att_lr) = read_attachment_local_frame(ctx, att_id);
-    if let Some(&(asm_idx, member)) = member_lookup.get(part_id) {
-        let (local_pos, local_rot) = compose_frame(*member.rel_pos, *member.rel_rot, att_lp, att_lr);
+    if let Some(&(asm_idx, index)) = member_lookup.get(part_id) {
+        let (local_pos, local_rot) = match bodies[asm_idx].members.get(index) {
+            Some(m) => compose_frame(m.rel_pos, m.rel_rot, att_lp, att_lr),
+            None => (att_lp, att_lr),
+        };
         return Some(ConstraintEndpoint::Assembly {
             asm_idx,
             local_pos,
@@ -5179,7 +5190,7 @@ fn build_mover_spec(
                 att1_id.as_deref(),
                 &in_scope,
                 relative,
-                None,
+                velocity::ReferenceKind::Axes,
             )?;
             let location =
                 (read_bool(ctx, id, "ApplyAtCenterOfMass") != Some(true)).then_some(att0_local_pos);
@@ -5278,7 +5289,7 @@ fn build_mover_spec(
                 att1_id.as_deref(),
                 &in_scope,
                 relative,
-                None,
+                velocity::ReferenceKind::Axes,
             )?;
             MoverSpec::Torque { torque, frame }
         }

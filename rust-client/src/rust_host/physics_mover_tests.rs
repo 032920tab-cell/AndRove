@@ -656,3 +656,39 @@ fn projected_and_materialized_physics_poses_keep_independent_revisions() {
             .unwrap();
     }
 }
+
+#[test]
+fn indexed_drives_resolve_welded_reference_parts_and_keep_filters() {
+    run(r#"
+        local checks={}
+        for i=1,12 do
+            local base=body(i*20)
+            local passenger,b=body(i*20+4)
+            base.RootPriority=99
+            passenger.CFrame=passenger.CFrame*CFrame.Angles(0,0,math.pi/2)
+            local weld=Instance.new("WeldConstraint",base)
+            weld.Part0,weld.Part1=base,passenger
+            local driven,u=body(i*20+8)
+            local d=Instance.new("LinearVelocity",driven)
+            d.Attachment0,d.Attachment1=u,b
+            d.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+            d.VectorVelocity=v(i*3,0,0)
+            d.ForceLimitsEnabled=false
+            d.ReactionForceEnabled=true
+            checks[i]={base,passenger,driven}
+        end
+        step()
+        for i,t in checks do
+            near(t[1].AssemblyLinearVelocity,v(0,-i,0),"reaction on weld")
+            near(t[2].AssemblyLinearVelocity,v(0,-i,0),"reacting child")
+            near(t[3].AssemblyLinearVelocity,v(0,2*i,0),"driven")
+        end
+        local base,passenger,driven=table.unpack(checks[4])
+        local position=base.Position
+        driven.AssemblyLinearVelocity=Vector3.zero
+        workspace:StepPhysics(1/60,{driven})
+        near(driven.AssemblyLinearVelocity,v(0,8,0),"filtered reference")
+        near(base.Position,position,"filtered base unchanged")
+        near(passenger.AssemblyLinearVelocity,v(0,-4,0),"filtered passenger unchanged")
+    "#)
+}
