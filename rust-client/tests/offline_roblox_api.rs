@@ -94,6 +94,38 @@ fn perihelion_draws_2d_and_3d_from_two_local_images_then_clears() {
         assert!(projected.assets().is_empty());
         projected.into_frame()
     };
+    // An optional, local replay. Only the four moving glows and two trail
+    // strips vary; scripts, assets and unrelated state do not go in the trace.
+    let trace = std::env::var_os("ROVE_TEST_ORBIT_ANIMATION").is_some();
+    let mut previous = Vec::new();
+    let mut capture = |frame: &serde_json::Value| {
+        if !trace {
+            return;
+        }
+        let Some(items) = frame["effects"].as_array() else {
+            return;
+        };
+        if items.iter().filter(|e| e["kind"] == "gui").count() != 3 {
+            return;
+        }
+        let positions: Vec<_> = items
+            .iter()
+            .filter(|e| e["kind"] == "particles")
+            .map(|e| &e["data"])
+            .collect();
+        if positions.len() != 5 || positions == previous.iter().collect::<Vec<_>>() {
+            return;
+        }
+        previous = positions.into_iter().cloned().collect();
+        let change: Vec<_> = items
+            .iter()
+            .filter(|e| e["kind"] == "particles" || e["kind"] == "trail")
+            .collect();
+        println!("ROVE_ORBIT_FRAME {}", json!(change));
+    };
+    if trace {
+        capture(&render(&mut runtime));
+    }
     let mut first = None;
     loop {
         let result = runtime.status(job).unwrap();
@@ -107,6 +139,7 @@ fn perihelion_draws_2d_and_3d_from_two_local_images_then_clears() {
         successful(&update).unwrap();
         assert!(update["task_errors"].as_array().is_none_or(Vec::is_empty));
         let frame = render(&mut runtime);
+        capture(&frame);
         if first.is_none()
             && frame["effects"]
                 .as_array()
@@ -117,6 +150,7 @@ fn perihelion_draws_2d_and_3d_from_two_local_images_then_clears() {
         std::thread::sleep(Duration::from_millis(2));
     }
     let frame = render(&mut runtime);
+    capture(&frame);
     let first = first.expect("no moving trails");
     assert_eq!(frame["camera"]["fov"], 45.);
     assert_eq!(frame["camera"]["frame"]["$cframe"]["position"][2], 10.);

@@ -14,15 +14,19 @@ local amber, coral = rgb(255, 202, 110), rgb(255, 92, 92)
 local teal, mist = rgb(77, 212, 237), rgb(173, 252, 238)
 
 -- A painted planet and one soft stamp shared by stars and moving lights.
+local function byte(channel)
+    return math.floor(math.clamp(channel, 0, 1)*255 + .5)
+end
 local function texture(n, shade)
     local image = assert(assets:CreateEditableImage({Size=v(n,n)}))
     local pixels = buffer.create(n*n*4)
     for i = 0, n*n-1 do
         local x, y = (i%n + .5) * 2/n - 1, (math.floor(i/n) + .5) * 2/n - 1
         local c, a = shade(x, y, x*x + y*y)
-        for j, value in ipairs({c.R, c.G, c.B, a}) do
-            buffer.writeu8(pixels, i*4+j-1, math.floor(math.clamp(value, 0, 1)*255 + .5))
-        end
+        buffer.writeu8(pixels, i*4,   byte(c.R))
+        buffer.writeu8(pixels, i*4+1, byte(c.G))
+        buffer.writeu8(pixels, i*4+2, byte(c.B))
+        buffer.writeu8(pixels, i*4+3, byte(a))
     end
     image:WritePixelsBuffer(v(0,0), v(n,n), pixels)
     return Content.fromObject(image)
