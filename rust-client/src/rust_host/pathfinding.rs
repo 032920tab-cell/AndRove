@@ -1,7 +1,10 @@
 //! Bounded local 3D `PathfindingService` and `Path` implementation.
 //!
-//! Queries live `Workspace` collidable `BasePart`s, `PathfindingModifier`s, and
-//! `Terrain` geometry without materializing untouched projected part stubs.
+//! Queries live `Workspace` collidable `BasePart`s, `PathfindingModifier`s,
+//! `PathfindingLink`s and `Terrain` without expanding untouched part stubs.
+
+#[path = "pathfinding_links.rs"]
+mod links;
 
 use super::{
     cframe::CFrameValue,
@@ -41,6 +44,7 @@ const MAX_LAYERS_PER_CELL: usize = 4;
 
 const ACTION_WALK: i32 = 0;
 const ACTION_JUMP: i32 = 1;
+const ACTION_CUSTOM: i32 = 2;
 
 /// How far a query endpoint is looked for walkable ground, along each axis:
 /// Roblox snaps an endpoint 63 studs above a floor or 63 studs past its edge
@@ -1223,7 +1227,22 @@ fn resolve_cost(costs: &HashMap<String, f64>, label: &str, material: Option<&str
     mult
 }
 
+fn bounded_label(value: Option<Json>) -> String {
+    let Some(Json::String(mut label)) = value else {
+        return String::new();
+    };
+    if label.len() > MAX_LABEL_BYTES {
+        let mut end = MAX_LABEL_BYTES;
+        while !label.is_char_boundary(end) {
+            end -= 1;
+        }
+        label.truncate(end);
+    }
+    label
+}
+
 struct NavWorld {
+    links: Vec<links::Link>,
     solids: Vec<SolidObstacle>,
     zones: Vec<ModifierZone>,
     bucket_origin: [f64; 2],
@@ -1249,38 +1268,36 @@ impl NavWorld {
         let mut ws_memo: HashMap<String, bool> = HashMap::new();
         let mut is_basepart_cache: HashMap<String, bool> = HashMap::new();
 
-        // 1. Discover live PathfindingModifiers in Workspace without materializing stubs.
+        // Reuse the modifier pass for links, with no extra world scan on ordinary maps.
         let mut part_modifiers: HashMap<String, ModifierInfo> = HashMap::new();
         let mut model_modifiers: HashMap<String, ModifierInfo> = HashMap::new();
-        let mod_ids: Vec<String> = world
-            .nodes
-            .matching_class_ids(|c| c == "PathfindingModifier")
-            .map(str::to_owned)
-            .collect();
-        for mod_id in mod_ids {
-            if !in_workspace_root(&world, &mod_id, &workspace_id, &mut ws_memo) {
+        let mut link_ids = Vec::new();
+        for mod_id in world.nodes.matching_class_ids(|c| {
+            matches!(c, "PathfindingModifier" | "PathfindingLink")
+        }) {
+            if !in_workspace_root(&world, mod_id, &workspace_id, &mut ws_memo) {
+                continue;
+            }
+            if world.nodes.class_name(mod_id) == Some("PathfindingLink") {
+                link_ids.push(mod_id);
                 continue;
             }
             let pass_through = read_prop_non_materializing(
                 &world,
-                &mod_id,
+                mod_id,
                 "PathfindingModifier",
                 "PassThrough",
             )
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-            let mut label =
-                read_prop_non_materializing(&world, &mod_id, "PathfindingModifier", "Label")
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .unwrap_or_default();
-            if label.len() > MAX_LABEL_BYTES {
-                label.truncate(MAX_LABEL_BYTES);
-            }
+            let label = bounded_label(read_prop_non_materializing(
+                &world, mod_id, "PathfindingModifier", "Label",
+            ));
             let info = ModifierInfo {
                 pass_through,
                 label,
             };
-            if let Some(parent_id) = world.nodes.live_parent(&mod_id) {
+            if let Some(parent_id) = world.nodes.live_parent(mod_id) {
                 if let Some(p_cls) = world.nodes.class_name(&parent_id) {
                     let is_bp = *is_basepart_cache
                         .entry(p_cls.to_owned())
@@ -1469,6 +1486,7 @@ impl NavWorld {
                 });
             }
         }
+        let anchors = links::anchors(ctx, &workspace_id, &mut ws_memo, link_ids, params, query_bounds);
         drop(world);
 
         let origin_x = expanded_bounds.low[0];
@@ -1512,14 +1530,17 @@ impl NavWorld {
             }
         }
 
-        Some(Self {
+        let mut nav = Self {
+            links: Vec::new(),
             solids,
             zones,
             bucket_origin: [origin_x, origin_z],
             bucket_dims: [nx, nz],
             solid_buckets,
             zone_buckets,
-        })
+        };
+        nav.links = links::project(&nav, params, anchors);
+        Some(nav)
     }
 
     fn collect_terrain(
@@ -2194,7 +2215,7 @@ struct SearchNode {
     key: NodeKey,
     parent: u32,
     g: f32,
-    edge_action: u8, // ACTION_WALK or ACTION_JUMP (action taken FROM parent TO this node)
+    edge_action: u8, // action taken FROM parent TO this node
     closed: bool,
 }
 
@@ -2565,15 +2586,25 @@ fn run_compute(
         gz: goal_gz,
         layer: MAX_LAYERS_PER_CELL as u8,
     };
-    if exact_goal_override {
+    let links = links::Graph::build(&nav, params, start_snapped, cell, query_bounds, |gx, gz| {
+        get_layers(gx, gz, &mut column_cache)
+    });
+    if exact_goal_override || !nav.links.is_empty() {
         goal_keys.insert(synthetic_goal_key);
     }
 
+    // A discounted ride may start in the opposite direction from the goal.
+    // Its fare bounds the distance heuristic, even with a walkable alternative.
+    let heuristic_scale = if nav.links.is_empty() {
+        1.0
+    } else {
+        params.costs.values().copied().fold(1.0, f64::min) as f32
+    };
     let heuristic = |wx: f64, wy: f64, wz: f64| -> f32 {
         let dx = finish_snapped[0] - wx;
         let dy = (finish_snapped[1] - wy) * 0.5;
         let dz = finish_snapped[2] - wz;
-        (dx * dx + dy * dy + dz * dz).sqrt() as f32
+        (dx * dx + dy * dy + dz * dz).sqrt() as f32 * heuristic_scale
     };
 
     let start_key = NodeKey {
@@ -2637,14 +2668,15 @@ fn run_compute(
             break;
         }
 
-        let (x1, z1) = if cur_key == synthetic_goal_key {
-            (finish_snapped[0], finish_snapped[2])
+        let stop = links::stop(&nav.links, cur_key);
+        let p1 = if let Some((stop, _)) = stop {
+            stop.pos
         } else {
-            world_of(cur_key.gx, cur_key.gz)
+            let (x, z) = world_of(cur_key.gx, cur_key.gz);
+            let cols = get_layers(cur_key.gx, cur_key.gz, &mut column_cache);
+            [x, cols.items[cur_key.layer as usize].y as f64, z]
         };
-        let cur_cols = get_layers(cur_key.gx, cur_key.gz, &mut column_cache);
-        let y1 = cur_cols.items[cur_key.layer as usize].y as f64;
-        let p1 = [x1, y1, z1];
+        let [x1, y1, z1] = p1;
         let cur_g = nodes[cur_idx].g;
 
         let try_push_neighbor = |nkey: NodeKey,
@@ -2690,7 +2722,7 @@ fn run_compute(
         };
 
         // Check direct reachability to synthetic exact goal when nearby.
-        if exact_goal_override {
+        if exact_goal_override || stop.is_some() {
             let goal_dist = (finish_snapped[0] - x1).hypot(finish_snapped[2] - z1);
             if goal_dist <= cell * 2.2 && check_walk_step(&nav, params, p1, finish_snapped) {
                 try_push_neighbor(
@@ -2718,6 +2750,22 @@ fn run_compute(
                     &mut open,
                 );
             }
+        }
+
+        for edge in links.from(cur_key) {
+            try_push_neighbor(
+                edge.to,
+                edge.position,
+                edge.cost,
+                edge.action as u8,
+                0.0,
+                &mut nodes,
+                &mut index_by_key,
+                &mut open,
+            );
+        }
+        if stop.is_some() {
+            continue;
         }
 
         // 1. 8-connected walk / step / drop / 1-cell jump / climb transitions.
@@ -2862,22 +2910,33 @@ fn run_compute(
     let mut raw: Vec<RawNode> = Vec::with_capacity(chain_indices.len() + 1);
     for (idx_in_chain, &node_idx) in chain_indices.iter().enumerate() {
         let sn = nodes[node_idx];
+        let outgoing_action = chain_indices
+            .get(idx_in_chain + 1)
+            .map_or(ACTION_WALK, |&i| nodes[i].edge_action as i32);
         let (pos, cost, label) = if idx_in_chain == 0 {
             (start_snapped, start_cost, start_label.clone())
         } else if sn.key == synthetic_goal_key {
             (finish_snapped, finish_cost, finish_label.clone())
+        } else if let Some((stop, link_label)) = links::stop(&nav.links, sn.key) {
+            let label = if outgoing_action == ACTION_CUSTOM {
+                link_label.to_owned()
+            } else {
+                stop.label.clone()
+            };
+            (stop.pos, stop.cost, label)
         } else {
             let (wx, wz) = world_of(sn.key.gx, sn.key.gz);
             let cols = get_layers(sn.key.gx, sn.key.gz, &mut column_cache);
             let layer = &cols.items[sn.key.layer as usize];
             ([wx, layer.y as f64, wz], layer.cost as f64, layer.label.clone())
         };
-        // Takeoff semantics: the action taken on edge `i -> i + 1` is emitted at node `i`!
-        let outgoing_action = if idx_in_chain + 1 < chain_indices.len() {
-            nodes[chain_indices[idx_in_chain + 1]].edge_action as i32
-        } else {
-            ACTION_WALK
-        };
+        // A grid point and a stop (or two transfers) can coincide. Keep the
+        // outgoing action and label, never emit a zero-length approach step.
+        if !nav.links.is_empty() && raw.last().is_some_and(|prev| {
+            prev.action == ACTION_WALK && links::coincident(prev.pos, pos)
+        }) {
+            raw.pop();
+        }
         raw.push(RawNode {
             pos,
             action: outgoing_action,
@@ -2919,6 +2978,10 @@ fn run_compute(
         raw
     };
 
+    // Never announce success with a truncated crossing or a missing goal.
+    if smoothed.len() > MAX_WAYPOINTS {
+        return (PathStatusKind::NoPath, Vec::new());
+    }
     // Subdivide segments according to `WaypointSpacing`.
     let waypoints = subdivide_waypoints(&smoothed, params.waypoint_spacing);
     (PathStatusKind::Success, waypoints)
@@ -2975,14 +3038,16 @@ fn smooth_walk_runs(
             i += 1;
             continue;
         }
-        // Extend maximal same-elevation, same-label walk run `[i ..= run_end]`.
+        // A custom takeoff's label describes the crossing, not the floor
+        // leading up to it. End a walk there, never smooth across it.
         let base_y = raw[i].pos[1];
         let base_label = &raw[i].label;
         let mut run_end = i;
         while run_end + 1 < raw.len()
             && raw[run_end].action == ACTION_WALK
             && (raw[run_end + 1].pos[1] - base_y).abs() <= 0.2
-            && &raw[run_end + 1].label == base_label
+            && (&raw[run_end + 1].label == base_label
+                || raw[run_end + 1].action == ACTION_CUSTOM)
         {
             run_end += 1;
             if raw[run_end].action != ACTION_WALK {
@@ -3083,7 +3148,8 @@ fn subdivide_waypoints(nodes: &[RawNode], spacing: f64) -> Vec<ComputedWaypoint>
             continue;
         }
         let mut d = eff_spacing;
-        while d < seg_len - 1e-4 && out.len() + 1 < MAX_WAYPOINTS {
+        let reserved = nodes.len() - i - 1;
+        while d < seg_len - 1e-4 && out.len() + reserved < MAX_WAYPOINTS {
             let t = d / seg_len;
             out.push(ComputedWaypoint {
                 position: [
@@ -3326,7 +3392,9 @@ fn path_check_occlusion_async(
         }
         if i < waypoints.len() {
             let next = &waypoints[i];
-            let segment_ok = if cur.action == ACTION_JUMP {
+            let segment_ok = if cur.action == ACTION_CUSTOM {
+                nav.links.iter().any(|link| link.still_connects(cur, next))
+            } else if cur.action == ACTION_JUMP {
                 check_jump_arc(&nav, &params, cur.position, next.position)
             } else {
                 check_walk_step(&nav, &params, cur.position, next.position)

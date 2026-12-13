@@ -1,0 +1,260 @@
+//! A link contributes two off-grid stops and one or two directed Custom edges.
+//! Only the crossing bypasses walking physics. Both stops must have a local
+//! floor, and the agent still has to walk onto and off of them.
+use super::super::movement;
+use super::*;
+
+const MAX_LINKS: usize = 512;
+const STOP_LAYER: u8 = MAX_LAYERS_PER_CELL as u8 + 1;
+
+pub(super) struct Anchors {
+    ends: [[f64; 3]; 2],
+    label: String,
+    cost: f32,
+    both: bool,
+}
+
+pub(super) struct Stop {
+    pub pos: [f64; 3],
+    pub cost: f64,
+    pub label: String,
+}
+
+pub(super) struct Link {
+    stops: [Stop; 2],
+    pub label: String,
+    cost: f32,
+    both: bool,
+}
+
+pub(super) fn anchors(
+    ctx: &WorldRef,
+    workspace: &str,
+    membership: &mut HashMap<String, bool>,
+    mut ids: Vec<&str>,
+    params: &AgentParameters,
+    bounds: Bounds,
+) -> Vec<Anchors> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    // The backing node table has no stable iteration order. Break ties
+    // between equivalent links consistently across runs.
+    ids.sort_unstable();
+    let world = ctx.borrow();
+    let mut result = Vec::new();
+    for id in ids {
+        let prop = |key| world::get_property_from_world(&world, id, key).ok();
+        let mut anchor = |key| {
+            let att = world::ref_id(&prop(key)?)?;
+            if !in_workspace_root(&world, &att, workspace, membership)
+                || !world::is_a(ctx, &att, "Attachment")
+            {
+                return None;
+            }
+            let p = movement::spatial_frame(ctx, &att)?.position;
+            (0..3)
+                .all(|i| p[i] >= bounds.low[i] && p[i] <= bounds.high[i])
+                .then_some(p)
+        };
+        let Some(a) = anchor("Attachment0") else {
+            continue;
+        };
+        let Some(b) = anchor("Attachment1") else {
+            continue;
+        };
+        let label = bounded_label(prop("Label"));
+        let cost = resolve_cost(&params.costs, &label, None) as f32;
+        if a == b || !cost.is_finite() {
+            continue;
+        }
+        let both = prop("IsBidirectional")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        result.push(Anchors {
+            ends: [a, b],
+            label,
+            cost,
+            both,
+        });
+        if result.len() == MAX_LINKS {
+            break;
+        }
+    }
+    result
+}
+
+pub(super) fn project(
+    nav: &NavWorld,
+    params: &AgentParameters,
+    anchors: Vec<Anchors>,
+) -> Vec<Link> {
+    let mut surfaces = Vec::new();
+    let mut project_stop = |[x, y, z]: [f64; 3]| {
+        // Accept markers just above the deck or embedded in its floor.
+        // Unlike a query endpoint, never search sideways across open space.
+        nav.standing_surfaces_at(
+            x,
+            z,
+            y - params.height.clamp(4.0, 12.0),
+            y + STEP_CLIMB,
+            params,
+            &mut surfaces,
+        );
+        let (floor, cost, label) = surfaces
+            .drain(..)
+            .min_by(|a, b| (a.0 - y).abs().total_cmp(&(b.0 - y).abs()))?;
+        Some(Stop {
+            pos: [x, floor, z],
+            cost,
+            label,
+        })
+    };
+    anchors
+        .into_iter()
+        .filter_map(|a| {
+            let first = project_stop(a.ends[0])?;
+            let last = project_stop(a.ends[1])?;
+            if coincident(first.pos, last.pos) {
+                return None;
+            }
+            Some(Link {
+                stops: [first, last],
+                label: a.label,
+                cost: a.cost,
+                both: a.both,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn coincident(a: [f64; 3], b: [f64; 3]) -> bool {
+    (0..3).all(|i| (a[i] - b[i]).abs() < 1e-4)
+}
+
+impl Link {
+    pub fn still_connects(&self, src: &ComputedWaypoint, dst: &ComputedWaypoint) -> bool {
+        let connects = |i: usize| {
+            coincident(src.position, self.stops[i].pos)
+                && coincident(dst.position, self.stops[1 - i].pos)
+        };
+        self.label.as_bytes() == src.label && (connects(0) || self.both && connects(1))
+    }
+}
+
+/// Grid-independent keys reserve one layer outside the normal floor layers
+/// and the synthetic goal. Each end knows its link, even when different links
+/// occupy the exact same position or have different costs.
+fn key(idx: usize, end: usize) -> NodeKey {
+    NodeKey {
+        gx: idx as i16,
+        gz: end as i16,
+        layer: STOP_LAYER,
+    }
+}
+
+pub(super) fn stop(links: &[Link], key: NodeKey) -> Option<(&Stop, &str)> {
+    if key.layer != STOP_LAYER {
+        return None;
+    }
+    let link = &links[key.gx as usize];
+    Some((&link.stops[key.gz as usize], &link.label))
+}
+
+pub(super) struct Edge {
+    pub to: NodeKey,
+    pub position: [f64; 3],
+    pub cost: f32,
+    pub action: i32,
+}
+
+#[derive(Default)]
+pub(super) struct Graph {
+    edges: HashMap<NodeKey, Vec<Edge>>,
+}
+
+impl Graph {
+    fn connect(&mut self, from: NodeKey, to: NodeKey, position: [f64; 3], cost: f32, action: i32) {
+        self.edges.entry(from).or_default().push(Edge {
+            to,
+            position,
+            cost,
+            action,
+        });
+    }
+    pub fn from(&self, key: NodeKey) -> &[Edge] {
+        if self.edges.is_empty() {
+            return &[];
+        }
+        self.edges.get(&key).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn build(
+        nav: &NavWorld,
+        params: &AgentParameters,
+        origin: [f64; 3],
+        cell: f64,
+        bounds: Bounds,
+        mut layers: impl FnMut(i16, i16) -> ColumnLayers,
+    ) -> Self {
+        let mut graph = Self::default();
+        let mut shared = HashMap::new();
+        for (idx, link) in nav.links.iter().enumerate() {
+            for (side, stop) in link.stops.iter().enumerate() {
+                let here = key(idx, side);
+                let other = &link.stops[1 - side];
+                if side == 0 || link.both {
+                    graph.connect(
+                        here,
+                        key(idx, 1 - side),
+                        other.pos,
+                        link.cost,
+                        ACTION_CUSTOM,
+                    );
+                }
+                // A transfer can be smaller than a grid cell. Use the first
+                // stop at this location as a hub, not all pairwise edges.
+                let location = stop.pos.map(|n| if n == 0.0 { 0 } else { n.to_bits() });
+                if let Some(&hub) = shared.get(&location) {
+                    graph.connect(here, hub, stop.pos, 1.0, ACTION_WALK);
+                    graph.connect(hub, here, stop.pos, 1.0, ACTION_WALK);
+                    continue;
+                }
+                shared.insert(location, here);
+                let cx = ((stop.pos[0] - origin[0]) / cell).round() as i16;
+                let cz = ((stop.pos[2] - origin[2]) / cell).round() as i16;
+                for gx in cx - 1..=cx + 1 {
+                    let x = origin[0] + gx as f64 * cell;
+                    if x < bounds.low[0] || x > bounds.high[0] {
+                        continue;
+                    }
+                    for gz in cz - 1..=cz + 1 {
+                        let z = origin[2] + gz as f64 * cell;
+                        if z < bounds.low[2]
+                            || z > bounds.high[2]
+                            || (x - stop.pos[0]).hypot(z - stop.pos[2]) > 1.5 * cell
+                        {
+                            continue;
+                        }
+                        let cols = layers(gx, gz);
+                        for layer in 0..cols.len {
+                            let floor = &cols.items[layer as usize];
+                            let p = [x, floor.y as f64, z];
+                            if (p[1] - stop.pos[1]).abs() > STEP_CLIMB {
+                                continue;
+                            }
+                            let grid = NodeKey { gx, gz, layer };
+                            if check_walk_step(nav, params, p, stop.pos) {
+                                graph.connect(grid, here, stop.pos, stop.cost as f32, ACTION_WALK);
+                            }
+                            if check_walk_step(nav, params, stop.pos, p) {
+                                graph.connect(here, grid, p, floor.cost, ACTION_WALK);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        graph
+    }
+}

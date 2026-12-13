@@ -559,6 +559,245 @@ fn respects_pathfinding_modifier_passthrough_labels_and_costs() -> mlua::Result<
 }
 
 #[test]
+fn pathfinding_links_join_separate_docks_in_the_allowed_direction() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(
+        r#"
+        local function dock(x, offset)
+            local part = Instance.new("Part")
+            part.Anchored = true
+            part.Size = Vector3.new(16, 2, 12)
+            part.Position = Vector3.new(x, -1, 0)
+            part.Parent = workspace
+            local point = Instance.new("Attachment", part)
+            point.Position = Vector3.new(offset, 2, 0.5)
+            return point
+        end
+        local a, b = dock(-24, 4.25), dock(24, -4.25)
+        local start, goal = Vector3.new(-28, 0, 0), Vector3.new(28, 0, 0)
+        local path = game:GetService("PathfindingService"):CreatePath({
+            AgentCanJump = false, WaypointSpacing = 1
+        })
+        path:ComputeAsync(start, goal)
+        assert(path.Status == Enum.PathStatus.NoPath)
+
+        local link = Instance.new("PathfindingLink", workspace)
+        link.Attachment0, link.Attachment1 = a, b
+        link.Label = "Ferry"
+        assert(link.IsBidirectional == true)
+        local function crosses(from, to, first, last)
+            path:ComputeAsync(from, to)
+            assert(path.Status == Enum.PathStatus.Success, "expected the ferry to join the docks")
+            local points = path:GetWaypoints()
+            assert(points[1].Position == from and points[#points].Position == to)
+            local crossings = 0
+            for i, p in ipairs(points) do
+                if p.Action == Enum.PathWaypointAction.Custom then
+                    crossings += 1
+                    assert(p.Label == "Ferry" and p.Position == first.WorldPosition - Vector3.yAxis)
+                    assert(points[i+1].Position == last.WorldPosition - Vector3.yAxis)
+                else
+                    assert(p.Action == Enum.PathWaypointAction.Walk and p.Label == "")
+                    if points[i+1] then
+                        local length = (points[i+1].Position - p.Position).Magnitude
+                        assert(length > 0 and length <= 1.001, "bad approach spacing")
+                    end
+                end
+            end
+            assert(crossings == 1)
+            assert(path:CheckOcclusionAsync(1) == -1, "open water isn't an obstruction")
+        end
+        crosses(start, goal, a, b)
+        crosses(goal, start, b, a)
+        link.IsBidirectional = false
+        assert(path:CheckOcclusionAsync(1) > 1)
+        path:ComputeAsync(goal, start)
+        assert(path.Status == Enum.PathStatus.NoPath and #path:GetWaypoints() == 0)
+        crosses(start, goal, a, b)
+        link:Destroy()
+        assert(path:CheckOcclusionAsync(1) > 1)
+        path:ComputeAsync(start, goal)
+        assert(path.Status == Enum.PathStatus.NoPath)
+        "#,
+    )
+    .exec()
+}
+
+#[test]
+fn pathfinding_links_choose_affordable_routes_and_preserve_transfers() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(
+        r#"
+        local pfs = game:GetService("PathfindingService")
+        local function station(x, y, width)
+            local part = Instance.new("Part")
+            part.Anchored = true
+            part.Size = Vector3.new(width, 2, width)
+            part.Position = Vector3.new(x, y-1, 0)
+            part.Parent = workspace
+            local stop = Instance.new("Attachment", part)
+            stop.Position = Vector3.yAxis
+            return stop
+        end
+        local function connect(a, b, label)
+            local link = Instance.new("PathfindingLink", workspace)
+            link.Attachment0, link.Attachment1 = a, b
+            link.Label = label
+            return link
+        end
+        local a, b, c = station(-32, 0, 12), station(0.75, 0, 0.5), station(32, 16, 12)
+        local ferry = connect(a, b, "Ferry")
+        local lift = connect(b, c, "Lift")
+        local air = connect(a, c, "Air")
+        local function route(costs, ...)
+            local path = pfs:CreatePath({AgentCanJump=false, Costs=costs, WaypointSpacing=math.huge})
+            path:ComputeAsync(a.WorldPosition, c.WorldPosition)
+            local expect = {...}
+            local points = path:GetWaypoints()
+            if #expect == 0 then
+                assert(path.Status == Enum.PathStatus.NoPath and #points == 0)
+                return
+            end
+            assert(path.Status == Enum.PathStatus.Success and #points == #expect+1)
+            for i, label in ipairs(expect) do
+                assert(points[i].Action == Enum.PathWaypointAction.Custom)
+                assert(points[i].Label == label, "wrong route: "..points[i].Label)
+            end
+            assert(points[#points].Action == Enum.PathWaypointAction.Walk)
+            assert(points[#points].Label == "" and points[#points].Position == c.WorldPosition)
+            assert(path:CheckOcclusionAsync(1) == -1)
+        end
+        route({Air=8}, "Ferry", "Lift")
+        route({Air=0.25}, "Air")
+        route({Air=math.huge}, "Ferry", "Lift")
+        route({Air=math.huge, Lift=math.huge})
+        air:Destroy()
+        route({}, "Ferry", "Lift")
+        lift.Attachment0 = nil
+        route({})
+        lift.Attachment0 = b
+        b.Parent:Destroy()
+        route({})
+        "#,
+    )
+    .exec()
+}
+
+#[test]
+fn pathfinding_links_resolve_rotated_nested_attachments_and_reject_bad_stops() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(
+        r#"
+        local pfs = game:GetService("PathfindingService")
+        local function platform(y)
+            local part = Instance.new("Part", workspace)
+            part.Anchored = true
+            part.Size = Vector3.new(18, 2, 18)
+            part.CFrame = CFrame.new(0, y-1, 0) * CFrame.Angles(0,math.pi/2,0)
+            local holder = Instance.new("Attachment", part)
+            holder.Position = Vector3.new(1,1,0)
+            local point = Instance.new("Attachment", holder)
+            point.Position = Vector3.new(3,0,0)
+            return point
+        end
+        local low, high = platform(0), platform(24)
+        local link = Instance.new("PathfindingLink", low.Parent.Parent)
+        link.Attachment0, link.Attachment1 = low, high
+        link.Label = string.rep("a",127).."🚠"
+        local path = pfs:CreatePath({AgentCanJump=false})
+        local start, goal = low.WorldPosition, high.WorldPosition
+        assert((start-Vector3.new(0,0,-4)).Magnitude < 0.001)
+        local function route(expected)
+            path:ComputeAsync(start, goal)
+            assert(path.Status == (if expected then Enum.PathStatus.Success else Enum.PathStatus.NoPath))
+        end
+        route(true)
+        local points = path:GetWaypoints()
+        assert(#points == 2 and points[1].Label == string.rep("a",127))
+        assert(points[1].Action == Enum.PathWaypointAction.Custom)
+        assert((points[1].Position-start).Magnitude < 0.001)
+        assert((points[2].Position-goal).Magnitude < 0.001)
+        assert(path:CheckOcclusionAsync(1) == -1)
+        link.Label = "Lift"
+        assert(path:CheckOcclusionAsync(1) == 2)
+        assert(path:CheckOcclusionAsync(2) == -1)
+        route(true)
+        high.Position = Vector3.new(40, 0, 0)
+        assert(path:CheckOcclusionAsync(1) == 2)
+        route(false)
+        high.Position = Vector3.new(3, 30, 0)
+        route(false)
+        high.Position = Vector3.new(3, 0, 0)
+        local parent = high.Parent
+        high.Parent = nil
+        route(false)
+        high.Parent = parent
+        link.Parent = Instance.new("WorldModel", workspace)
+        route(false)
+        link.Parent = nil
+        route(false)
+        link.Parent = workspace
+        route(true)
+        local blocker = Instance.new("Part", workspace)
+        blocker.Anchored = true
+        blocker.Size = Vector3.new(2,12,2)
+        blocker.Position = goal + Vector3.new(0,6,0)
+        route(false)
+        "#,
+    )
+    .exec()
+}
+
+#[test]
+fn pathfinding_links_compete_with_walks_and_service_paths() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(
+        r#"
+        local pfs = game:GetService("PathfindingService")
+        local floor = Instance.new("Part", workspace)
+        floor.Anchored, floor.Size = true, Vector3.new(80,2,16)
+        floor.Position = Vector3.new(0,-1,0)
+        local a, b = Instance.new("Attachment", floor), Instance.new("Attachment", floor)
+        a.Position, b.Position = Vector3.new(-30,1,0), Vector3.new(30,1,0)
+        local link = Instance.new("PathfindingLink", workspace)
+        link.Attachment0, link.Attachment1, link.Label = a, b, "Express"
+        local start, goal = Vector3.new(-20,0,0), Vector3.new(30,0,0)
+        for _, fare in ipairs({2, math.huge, 0.25}) do
+            local p = pfs:CreatePath({Costs={Express=fare}, WaypointSpacing=math.huge})
+            p:ComputeAsync(start, goal)
+            assert(p.Status == Enum.PathStatus.Success)
+            local points = p:GetWaypoints()
+            if fare == 0.25 then
+                assert(points[2].Action == Enum.PathWaypointAction.Custom)
+                assert(points[2].Label == "Express" and points[2].Position == a.WorldPosition)
+                assert(points[3].Position == goal and #points == 3)
+            else
+                assert(#points == 2 and points[1].Action == Enum.PathWaypointAction.Walk)
+            end
+        end
+        local wall = Instance.new("Part",workspace)
+        wall.Anchored, wall.Size = true, Vector3.new(8,30,32)
+        wall.Position = Vector3.new(0,15,0)
+        link.Label = ""
+        for _,p in ipairs({
+            pfs:FindPathAsync(start, goal),
+            pfs:ComputeSmoothPathAsync(start, goal, 128),
+            pfs:ComputeRawPathAsync(start, goal, 128)
+        }) do
+            assert(p.Status == Enum.PathStatus.Success)
+            local points = p:GetWaypoints()
+            local src = points[#points-1]
+            assert(src.Action == Enum.PathWaypointAction.Custom and src.Label == "")
+            assert(src.Position == a.WorldPosition and points[#points].Position == goal)
+            assert(#points == #p:GetPointCoordinates())
+            assert(p:CheckOcclusionAsync(1) == -1)
+        end
+        "#,
+    )
+    .exec()
+}
+
+#[test]
 fn check_occlusion_async_fires_blocked_and_unblocked_signals() -> mlua::Result<()> {
     let (lua, _world, sched) = setup();
     lua.load(
