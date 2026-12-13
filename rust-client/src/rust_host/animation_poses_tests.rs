@@ -69,6 +69,282 @@ fn step(lua: &Lua, ctx: &WorldRef, delta: f64) {
     );
 }
 #[test]
+fn ik_queries_resolve_segments_and_drive_two_bone_reach_in_simulation() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(
+        r#"
+        assert(ik:GetChainCount()==2)
+        assert(math.abs(ik:GetChainLength()-7)<1e-5)
+        assert(ik:GetNodeWorldCFrame(0)==CFrame.identity)
+        assert(ik:GetNodeWorldCFrame(4)==CFrame.identity)
+        assert(ik:GetNodeLocalCFrame(-1)==CFrame.identity)
+        assert(not pcall(ik.GetNodeLocalCFrame,ik,"oops"))
+        assert(ik:GetNodeWorldCFrame(3).Position==Vector3.new(7,0,0))
+        ik.Enabled=true
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &ctx, 1. / 60.);
+    lua.load(
+        r#"
+        local goal=Vector3.new(4,3,0)
+        assert(ik:GetRawFinalTarget().Position==goal)
+        assert(ik:GetSmoothedFinalTarget().Position==goal)
+        assert((ik:GetNodeWorldCFrame(3).Position-goal).Magnitude<.001)
+        local prev=ik:GetNodeWorldCFrame(1)
+        for i=2,3 do
+            local cf=ik:GetNodeWorldCFrame(i)
+            assert(((prev*ik:GetNodeLocalCFrame(i)).Position-cf.Position).Magnitude<.001)
+            prev=cf
+        end
+        assert(math.abs(hand.Position.X-7)<.001,"motors must wait for the simulation phase")
+    "#,
+    )
+    .exec()
+    .unwrap();
+    movement::flush_joint_poses(&lua, &ctx).unwrap();
+    lua.load(
+        r#"
+        assert((hand.Position-goal.Position).Magnitude<.001,tostring(hand.Position))
+        assert((arm.Position-Vector3.new(4,0,0)).Magnitude<.001,tostring(arm.Position))
+        assert(joint.C0.X==4 and wrist.C0.X==3)
+        goal.CFrame=CFrame.new(0,20,0)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &ctx, 1. / 60.);
+    movement::flush_joint_poses(&lua, &ctx).unwrap();
+    lua.load(
+        r#"
+        assert((hand.Position-Vector3.new(0,7,0)).Magnitude<.001,tostring(hand.Position))
+        ik.Enabled=false
+        wrist.Transform=CFrame.new(1,0,0)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &ctx, 1. / 60.);
+    movement::flush_joint_poses(&lua, &ctx).unwrap();
+    lua.load("assert(joint.Transform==CFrame.identity and wrist.Transform.X==1)")
+        .exec()
+        .unwrap();
+}
+
+const IK_RIG: &str = r#"
+    hand=Instance.new("Part",rig);hand.Name="Hand"
+    hand.CFrame=CFrame.new(7,0,0)
+    wrist=Instance.new("Motor6D",arm);wrist.Name="Wrist"
+    wrist.Part0=arm;wrist.Part1=hand;wrist.C0=CFrame.new(3,0,0)
+    goal=Instance.new("Part",workspace);goal.Anchored=true;goal.CFrame=CFrame.new(4,3,0)
+    pole=Instance.new("Attachment",root);pole.Position=Vector3.new(4,-1,0)
+    ik=Instance.new("IKControl",controller)
+    assert(ik:GetChainCount()==0 and ik:GetChainLength()==0)
+    assert(ik:GetNodeLocalCFrame(1)==CFrame.identity)
+    ik.Enabled=false;ik.SmoothTime=0
+    ik.Type=Enum.IKControlType.Position
+    ik.ChainRoot=root;ik.EndEffector=hand;ik.Target=goal;ik.Pole=pole
+"#;
+
+#[test]
+fn ik_queries_target_offsets_rotation_smoothing_and_priority() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(
+        r#"
+        ik.Enabled=true
+        ik.Offset=CFrame.new(0,1,0)
+        ik.EndEffectorOffset=CFrame.new(1,0,0)
+        ik.Weight=.5
+        ik.SmoothTime=.2
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &ctx, 0.01);
+    lua.load(
+        r#"
+        local raw=ik:GetRawFinalTarget()
+        assert(raw.Position==Vector3.new(5,2,0),tostring(raw))
+        assert(ik:GetSmoothedFinalTarget()==raw)
+        goal.CFrame=CFrame.new(0,3,0)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &ctx, 0.05);
+    lua.load(
+        r#"
+        local raw=ik:GetRawFinalTarget()
+        local smooth=ik:GetSmoothedFinalTarget()
+        assert(raw.X==3,tostring(raw))
+        assert(smooth.X>3 and smooth.X<5,tostring(smooth))
+        assert(ik:GetSmoothedFinalTarget()==smooth)
+        ik.Type=Enum.IKControlType.Rotation
+        ik.SmoothTime=0;ik.Weight=1;ik.Offset=CFrame.identity;ik.EndEffectorOffset=CFrame.identity
+        goal.CFrame=CFrame.new(2,1,0)*CFrame.Angles(0,math.pi/2,0)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &ctx, 0.01);
+    movement::flush_joint_poses(&lua, &ctx).unwrap();
+    lua.load(
+        r#"
+        assert((hand.CFrame.LookVector-goal.CFrame.LookVector).Magnitude<.001)
+        assert((hand.Position-Vector3.new(7,0,0)).Magnitude<.001)
+        rival=ik:Clone(); rival.Priority=5; rival.Parent=controller
+        rival.Type=Enum.IKControlType.LookAt
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &ctx, 0.01);
+    movement::flush_joint_poses(&lua, &ctx).unwrap();
+    lua.load(
+        r#"
+        assert((hand.CFrame.LookVector-(goal.Position-hand.Position).Unit).Magnitude<.001)
+        rival.Priority=-1
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &ctx, 0.01);
+    movement::flush_joint_poses(&lua, &ctx).unwrap();
+    lua.load("assert((hand.CFrame.LookVector-goal.CFrame.LookVector).Magnitude<.001)")
+        .exec()
+        .unwrap();
+}
+
+#[test]
+fn ik_queries_bone_attachments_and_invalidated_hierarchy() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(
+        r#"
+        finger=Instance.new("Bone",bone);finger.CFrame=CFrame.new(0,2,0)
+        nail=Instance.new("Bone",finger);nail.CFrame=CFrame.new(0,2,0)
+        grip=Instance.new("Attachment",nail);grip.CFrame=CFrame.new(0,.25,0)
+        ik.ChainRoot=bone;ik.EndEffector=grip;ik.Enabled=true
+        ik.Type=Enum.IKControlType.Transform
+        goal.CFrame=CFrame.new(6,4.25,0)
+        assert(ik:GetChainCount()==2 and ik:GetChainLength()==4)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &ctx, 0.02);
+    lua.load(
+        r#"
+        local at=ik:GetNodeWorldCFrame(3)
+        assert((at.Position-Vector3.new(6,4,0)).Magnitude<.001,tostring(at))
+        assert((nail.TransformedWorldCFrame.Position-at.Position).Magnitude<.001)
+        assert((nail.TransformedWorldCFrame*grip.CFrame).Position:FuzzyEq(goal.Position,.001))
+        finger.Parent=arm
+        assert(ik:GetChainCount()==0)
+        assert(ik:GetNodeWorldCFrame(1)==CFrame.identity)
+        finger.Parent=bone
+        assert(ik:GetChainCount()==2)
+        animator:Destroy()
+        assert(ik:GetChainLength()==0)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &ctx, 0.02);
+    lua.load("assert(finger.Transform==CFrame.identity and nail.Transform==CFrame.identity)")
+        .exec()
+        .unwrap();
+}
+
+#[test]
+fn ik_queries_longer_chain_uses_live_endpoints_and_releases_the_manual_rest_pose() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(
+        r#"
+        tip=Instance.new("Part",rig);tip.CFrame=CFrame.new(9,0,0)
+        extension=Instance.new("Motor6D",hand);extension.Part0=hand;extension.Part1=tip
+        extension.C0=CFrame.new(2,0,0)
+        extension.Transform=CFrame.new(.25,0,0)
+        ik.EndEffector=tip;ik.Enabled=true
+        assert(ik:GetChainCount()==3)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &ctx, 0.02);
+    movement::flush_joint_poses(&lua, &ctx).unwrap();
+    lua.load(
+        r#"
+        assert((tip.Position-goal.Position).Magnitude<.001,tostring(tip.Position))
+        assert(math.abs(ik:GetChainLength()-9.25)<.0001,tostring(ik:GetChainLength()))
+        extension.Part0=root
+        assert(ik:GetChainCount()==1)
+        extension.Part0=hand
+        assert(ik:GetChainCount()==3)
+        goal:Destroy()
+        assert(ik:GetChainCount()==0 and ik:GetChainLength()==0)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &ctx, 0.02);
+    lua.load("assert(extension.Transform.X==.25,tostring(extension.Transform))")
+        .exec()
+        .unwrap();
+}
+
+#[test]
+fn ik_queries_layer_on_a_playing_clip_without_replacing_its_rest_pose() {
+    let (lua, ctx) = setup();
+    complete(&lua, "test", clip(4.));
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(
+        r#"
+        track:Play(0)
+        ik.Enabled=true
+        ik.Type=Enum.IKControlType.Transform
+        goal.CFrame=CFrame.new(6,2,0)*CFrame.Angles(0,math.pi/3,0)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &ctx, 1.);
+    movement::flush_joint_poses(&lua, &ctx).unwrap();
+    lua.load(
+        r#"
+        assert(math.abs(ik:GetChainLength()-9)<.001,tostring(ik:GetChainLength()))
+        assert((hand.Position-goal.Position).Magnitude<.001,tostring(hand.Position))
+        assert((hand.CFrame.LookVector-goal.CFrame.LookVector).Magnitude<.001)
+        ik.Enabled=false
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &ctx, 0.1);
+    movement::flush_joint_poses(&lua, &ctx).unwrap();
+    lua.load(
+        r#"
+        assert(math.abs(arm.Position.X-6.2)<.01,tostring(arm.Position))
+        assert(math.abs(hand.Position.X-9.2)<.01,tostring(hand.Position))
+        assert(wrist.Transform==CFrame.identity)
+        assert(track.IsPlaying)
+        track:Stop(0)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &ctx, 0.1);
+    movement::flush_joint_poses(&lua, &ctx).unwrap();
+    lua.load("assert((hand.Position-Vector3.new(7,0,0)).Magnitude<.001)")
+        .exec()
+        .unwrap();
+}
+
+#[test]
 fn decoded_tracks_drive_motor_and_bone_then_move_parts_at_simulation() {
     let (lua, ctx) = setup();
     complete(&lua, "test", clip(4.));

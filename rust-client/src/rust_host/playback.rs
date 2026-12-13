@@ -3237,6 +3237,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     ti.set("new", lua.create_function(tween_info_new)?)?;
     lua.globals().set("TweenInfo", ti)?;
     super::signals::install(lua, ctx)?;
+    animation_poses::ik::install(ctx);
     world::register_method(ctx, "TweenService", "Create", tween_create);
     world::register_method(ctx, "TweenService", "GetValue", tween_get_value);
     world::register_method(ctx, "TweenService", "SmoothDamp", super::smooth_damp::smooth_damp);

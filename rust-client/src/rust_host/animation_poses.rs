@@ -6,9 +6,12 @@ use crate::rust_host::{
     world::{HeaderMark, SyncCursor},
 };
 use std::collections::{BTreeMap, BTreeSet};
+#[path = "inverse_kinematics.rs"]
+pub(super) mod ik;
 
 #[derive(Default)]
 pub(super) struct State {
+    ik: ik::Results,
     owned: BTreeMap<String, CFrameValue>,
     owned_numbers: BTreeMap<(String, String), f64>,
     last_error: Option<String>,
@@ -18,6 +21,7 @@ pub(super) struct State {
     refs_cursor: std::cell::Cell<Option<SyncCursor>>,
 }
 struct Rig {
+    ik_links: std::cell::OnceCell<ik::Links>,
     /// Part0's name, then Part1's name, to the joints between them.
     bindings: HashMap<String, HashMap<String, Vec<Rc<str>>>>,
     face_controls: HashMap<String, Vec<Rc<str>>>,
@@ -324,6 +328,7 @@ fn rig(
             .push(target);
     }
     Ok(Some(Rig {
+        ik_links: Default::default(),
         bindings,
         face_controls,
         guards,
@@ -447,6 +452,7 @@ fn current_number_is(ctx: &WorldRef, id: &str, key: &str, expected: f64) -> bool
         .is_some_and(|value| value == expected)
 }
 struct Plan {
+    ik: ik::Results,
     targets: Vec<(String, CFrameValue)>,
     numbers: Vec<(String, String, f64)>,
     /// The rigs whose joint ends guard this evaluation (see `guards`).
@@ -598,8 +604,6 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
             }
         }
     }
-    cache.retain(|animator, _| rigs.contains_key(animator));
-    drop(cache);
     // Blend in id order, as before (the first error must be the same one).
     let mut contributions = contributions.into_iter().collect::<Vec<_>>();
     contributions.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -607,6 +611,20 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
     for (id, mut contributions) in contributions {
         desired.insert(String::from(&*id), blend(&mut contributions)?);
     }
+    // Process controls in priority order on top of the blended tracks. A rig
+    // can have controls without playing a clip, or both in the same frame.
+    let ik = ik::evaluate(ctx, store, &mut desired, |animator| {
+        if let Some((rig, _)) = rigs.get(animator) {
+            return rig.clone();
+        }
+        let hold = refs_hold.contains_key(animator);
+        let rig = cached_rig(ctx, &mut cache, animator, hold, now).ok().flatten();
+        used_rigs.extend(rig.clone());
+        rigs.insert(animator.to_owned(), (rig.clone(), 1.));
+        rig
+    });
+    cache.retain(|animator, _| rigs.contains_key(animator));
+    drop(cache);
     let mut desired_numbers = BTreeMap::new();
     for ((id, key), mut contributions) in number_contributions {
         desired_numbers.insert((String::from(&*id), key), blend_numbers(&mut contributions));
@@ -626,7 +644,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
             && current_is(ctx, id, frame)
             && ctx.borrow().nodes.get(id).is_some_and(|n| !n.destroyed)
         {
-            targets.push((id.clone(), identity()));
+            targets.push((id.clone(), store.animation_poses.ik.rest(id).unwrap_or_else(identity)));
         }
     }
     for ((id, key), value) in &store.animation_poses.owned_numbers {
@@ -638,6 +656,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
         }
     }
     Ok(Plan {
+        ik,
         targets,
         numbers,
         guard_rigs: used_rigs,
@@ -690,11 +709,12 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             world::refresh_derived_properties(lua)?;
         }
         written?;
-        Ok((plan.owned, plan.owned_numbers))
+        Ok((plan.owned, plan.owned_numbers, plan.ik))
     });
     let mut store = ensure_store(lua);
     match result {
-        Ok((owned, owned_numbers)) => {
+        Ok((owned, owned_numbers, ik)) => {
+            store.animation_poses.ik = ik;
             store.animation_poses.owned = owned;
             store.animation_poses.owned_numbers = owned_numbers;
             store.animation_poses.last_error = None;

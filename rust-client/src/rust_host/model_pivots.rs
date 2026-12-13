@@ -731,6 +731,11 @@ fn writes(records: &[Record]) -> Vec<world::PoseWrite> {
         })
         .collect()
 }
+pub(crate) fn bone_world_frame(ctx:&WorldRef,id:&str)->Option<CFrameValue>{
+    let raw=attachments::value(ctx,id,"TransformedWorldCFrame").ok()?;
+    Frame::decode(&raw).ok().map(Frame::value)
+}
+
 /// World-space pose for spatial objects. A part's PivotOffset moves its
 /// editing pivot, not the point where an emitter parented to it is located.
 pub(crate) fn spatial_frame(ctx: &WorldRef, id: &str) -> Option<CFrameValue> {
