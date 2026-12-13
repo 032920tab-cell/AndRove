@@ -895,6 +895,10 @@ fn interpolate(a: &Json, b: &Json, t: f64) -> Json {
     }
 }
 pub(super) fn tween_value(_lua: &Lua, a: &Json, b: &Json, t: f64) -> mlua::Result<Json> {
+    sample_value(a, b, t)
+}
+
+pub(super) fn sample_value(a: &Json, b: &Json, t: f64) -> mlua::Result<Json> {
     if !t.is_finite() {
         return Err(err("Tween alpha must be finite"));
     }
@@ -1033,7 +1037,7 @@ pub(super) fn tween_value(_lua: &Lua, a: &Json, b: &Json, t: f64) -> mlua::Resul
     Ok(interpolate(a, b, t))
 }
 
-fn ease(style: i32, direction: i32, x: f64) -> f64 {
+pub(super) fn ease(style: i32, direction: i32, x: f64) -> f64 {
     fn inside(s: i32, x: f64) -> f64 {
         let pi = std::f64::consts::PI;
         match s {

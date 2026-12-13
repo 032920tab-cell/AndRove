@@ -37,6 +37,8 @@ use super::world::{self, WorldRef};
 mod tests;
 #[path = "style_query.rs"]
 pub(super) mod query;
+#[path = "style_transitions.rs"]
+mod transitions;
 use mlua::{Lua, MultiValue, Table, Value};
 use serde_json::{json, Value as Json};
 use std::cell::RefCell;
@@ -46,6 +48,8 @@ use std::collections::{HashMap, HashSet};
 #[derive(Clone, Default)]
 pub(crate) struct StyleStore {
     query: query::State,
+    transitions: transitions::Store,
+    clock: std::cell::Cell<f64>,
     /// StyleRule id -> its properties as world values, in the order they were set.
     props: HashMap<String, Vec<(String, Json)>>,
     /// The hidden StyleRule.Index.
@@ -63,6 +67,7 @@ pub(crate) struct StyleStore {
 
 #[derive(Clone, Default)]
 struct Applied {
+    running: transitions::Running,
     stamp: Option<(u64, u64, u64, u64, usize)>,
     /// When the values were last worked out from scratch.
     computed_at: Option<std::time::Instant>,
@@ -72,8 +77,13 @@ struct Applied {
 }
 
 impl StyleStore {
-    pub(super) fn remove_query(&mut self, id: &str) {
+    pub(super) fn remove(&mut self, id: &str) {
         self.query.remove(id);
+        self.transitions.remove(id);
+        self.props.remove(id);
+        self.index.remove(id);
+        self.joined.remove(id);
+        self.detached.remove(id);
     }
 
     /// The styled value the renderer uses for `key` on `id`, when the last refresh is
@@ -83,7 +93,8 @@ impl StyleStore {
         if applied.values.is_empty() || applied.stamp != Some(stamp(world)) {
             return None;
         }
-        applied.values.get(id)?.get(key).cloned()
+        let goal = applied.values.get(id)?.get(key)?;
+        Some(applied.running.sample(id, key, goal, self.clock.get()).unwrap_or_else(|| goal.clone()))
     }
 
     /// A property of the modifier a `::Class` rule adds to `id` (a styled UICorner).
@@ -548,6 +559,7 @@ pub(crate) fn record_clone(lua: &Lua, ctx: &WorldRef, id_map: &HashMap<String, S
             .iter()
             .filter(|(source, _)| world.styling.props.contains_key(*source)
                 || world.styling.index.contains_key(*source)
+                || world.styling.transitions.contains(source)
                 || world.styling.query.contains(source))
             .map(|(source, clone)| (source.clone(), clone.clone()))
             .collect()
@@ -568,6 +580,7 @@ pub(crate) fn record_clone(lua: &Lua, ctx: &WorldRef, id_map: &HashMap<String, S
         let mut world = ctx.borrow_mut();
         let store = &mut world.styling;
         store.query.copy(&source, &clone);
+        store.transitions.copy(&source, &clone);
         if let Some(props) = store.props.get(&source).cloned() {
             store.props.insert(clone.clone(), props);
         }
@@ -990,7 +1003,7 @@ fn at_default(world: &world::World, id: &str, class: &str, key: &str) -> bool {
 }
 
 /// The styled values for one element: property -> value, plus pseudo-instance modifiers.
-type Styled = (HashMap<String, Json>, HashMap<String, HashMap<String, Json>>);
+type Styled = (HashMap<String, Json>, HashMap<String, HashMap<String, Json>>, transitions::Timings);
 
 fn cascade(ctx: &WorldRef, world: &world::World, root: &str, sheet: &str, elements: &[String], out: &mut HashMap<String, Styled>) {
     let mut rules = Vec::new();
@@ -1005,8 +1018,9 @@ fn cascade(ctx: &WorldRef, world: &world::World, root: &str, sheet: &str, elemen
     for id in elements {
         let Some(class) = world.nodes.class_name(id) else { continue };
         for rule in &ranked {
-            let Some(props) = world.styling.props.get(&rule.rule) else { continue };
-            if props.is_empty() {
+            let props = world.styling.props.get(&rule.rule).map(Vec::as_slice).unwrap_or_default();
+            let timed = world.styling.transitions.contains(&rule.rule);
+            if props.is_empty() && !timed {
                 continue;
             }
             let pseudo = pseudo_class(rule);
@@ -1014,6 +1028,9 @@ fn cascade(ctx: &WorldRef, world: &world::World, root: &str, sheet: &str, elemen
                 continue;
             }
             let entry = out.entry(id.clone()).or_default();
+            if timed && pseudo.is_none() {
+                world.styling.transitions.merge(world, &rule.rule, &tokens, &mut entry.2);
+            }
             for (key, value) in props {
                 // Styles never rename an instance (checked: a rule's Name leaves GetStyled("Name")).
                 if key == "Name" {
@@ -1060,6 +1077,17 @@ fn compute(ctx: &WorldRef, world: &world::World) -> HashMap<String, Styled> {
     out
 }
 
+/// Advancing a transition never dirties the cascade or writes to a UI instance.
+pub(super) fn tick(ctx: &WorldRef, elapsed: f64) {
+    let world = ctx.borrow();
+    let store = &world.styling;
+    if elapsed.is_finite() && elapsed > 0. {
+        let now = store.clock.get() + elapsed;
+        store.clock.set(now);
+        store.applied.borrow_mut().running.expire(now);
+    }
+}
+
 /// Bring the applied styles up to date for the renderer (cheap when nothing changed).
 pub(crate) fn refresh(ctx: &WorldRef) {
     let world = ctx.borrow();
@@ -1072,7 +1100,8 @@ pub(crate) fn refresh(ctx: &WorldRef) {
                 // Server updates arrive every frame; when nothing else changed (no new
                 // node, no local change, no style edit), recompute at most four times a
                 // second.
-                let only_received = (last.0, last.1, last.3, last.4) == (now.0, now.1, now.3, now.4);
+                let only_received = world.styling.transitions.empty()
+                    && (last.0, last.1, last.3, last.4) == (now.0, now.1, now.3, now.4);
                 let recent = applied
                     .computed_at
                     .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(250));
@@ -1092,14 +1121,18 @@ pub(crate) fn refresh(ctx: &WorldRef) {
 fn refresh_now(ctx: &WorldRef, world: &world::World, now: (u64, u64, u64, u64, usize)) {
     let mut values = HashMap::new();
     let mut modifiers = HashMap::new();
+    let mut running = transitions::Running::default();
     if world.nodes.class_count(&["StyleLink"]) > 0 {
-        for (id, (props, mods)) in compute(ctx, world) {
+        for (id, (props, mods, timings)) in compute(ctx, world) {
             let Some(class) = world.nodes.class_name(&id) else { continue };
             let kept: HashMap<String, Json> = props
                 .into_iter()
                 .filter(|(key, _)| at_default(&world, &id, class, key))
                 .collect();
             if !kept.is_empty() {
+                if timings.is_some() {
+                    running.update(&mut world.styling.applied.borrow_mut(), &id, &kept, &timings, world.styling.clock.get());
+                }
                 values.insert(id.clone(), kept);
             }
             if !mods.is_empty() {
@@ -1108,7 +1141,7 @@ fn refresh_now(ctx: &WorldRef, world: &world::World, now: (u64, u64, u64, u64, u
         }
     }
     *world.styling.applied.borrow_mut() =
-        Applied { stamp: Some(now), computed_at: Some(std::time::Instant::now()), values, modifiers };
+        Applied { stamp: Some(now), computed_at: Some(std::time::Instant::now()), values, modifiers, running };
 }
 
 /// The styled value of one property of one element, if a style sets it.
@@ -1143,7 +1176,11 @@ fn instance_get_styled(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) ->
         return Err(error(format!("GetStyled(): No such property named `{name}`")));
     }
     let key = if name == "Transparency" && world::class_is_a_pub(&class, "GuiObject") { "BackgroundTransparency" } else { name.as_str() };
-    let styled = {
+    let styled = if !ctx.borrow().styling.transitions.empty() {
+        refresh(ctx);
+        let world = ctx.borrow();
+        world.styling.applied_value(&world, id, key)
+    } else {
         let world = ctx.borrow();
         styled_value(ctx, &world, id, key).filter(|_| at_default(&world, id, &class, key))
     };
@@ -1193,6 +1230,7 @@ fn selector_error_getter(lua: &Lua, ctx: &WorldRef, id: &str, _key: &str) -> mlu
 
 pub fn install(_lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     query::install(ctx);
+    transitions::install(ctx);
     for (name, method) in [
         ("SetProperty", rule_set_property as world::Method),
         ("SetProperties", rule_set_properties),

@@ -7607,7 +7607,7 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
         w.curve_state.remove(id);
         w.assets.remove(id);
         w.visuals.remove(id);
-        w.styling.remove_query(id);
+        w.styling.remove(id);
     }
     if actor_internal_revision {
         mutation["_base_local_revisions"] = Json::Object(base_revisions);

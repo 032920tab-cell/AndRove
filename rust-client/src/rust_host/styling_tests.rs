@@ -68,6 +68,144 @@ fn style_query_roundtrips_only_typed_conditions_and_clones_independently() {
     "#).exec().unwrap();
 }
 
+#[test]
+fn style_transitions_roundtrip_tokens_overrides_clear_and_clone() {
+    let (lua, _, _) = runtime();
+    lua.load(r#"
+        local r=Instance.new("StyleRule")
+        assert(not next(r:GetPropertyTransitions()) and r:GetDefaultPropertyTransition()==nil)
+        r:SetDefaultPropertyTransition(TweenInfo.new(.75, Enum.EasingStyle.Linear, Enum.EasingDirection.In, 2, true, .5))
+        r:SetPropertyTransition("Size", "$Slide")
+        local timings=r:GetPropertyTransitions()
+        local d=timings["*"]
+        assert(typeof(d)=="TweenInfo" and d.Time==.75 and d.Reverses and d.RepeatCount==2 and d.DelayTime==.5)
+        assert(timings.Size=="$Slide")
+        timings.Size=nil
+        local copy=r:Clone()
+        assert(copy:GetPropertyTransitions().Size=="$Slide")
+        r:SetPropertyTransition("Size",nil)
+        assert(not r:GetPropertyTransitions().Size and r:GetDefaultPropertyTransition().Time==.75)
+        r:SetPropertyTransitions({Rotation=TweenInfo.new(.125), ["*"]="$Fade"})
+        assert(r:GetDefaultPropertyTransition()=="$Fade" and r:GetPropertyTransitions().Rotation.Time==.125)
+        assert(not pcall(function() r:SetPropertyTransitions({Size={},Rotation=TweenInfo.new(.5)}) end))
+        assert(not pcall(function() r:SetDefaultPropertyTransition(1) end))
+        assert(r:GetPropertyTransitions().Rotation.Time==.125)
+        r:SetDefaultPropertyTransition(nil)
+        assert(not r:GetDefaultPropertyTransition() and copy:GetDefaultPropertyTransition().Time==.75)
+        r:SetPropertyTransitions({})
+        assert(not next(r:GetPropertyTransitions()))
+        copy:Destroy()
+        r:Destroy()
+    "#).exec().unwrap();
+}
+
+const TIMED: &str = r#"
+    sheet=Instance.new("StyleSheet",game.ReplicatedStorage)
+    screen=Instance.new("ScreenGui",game.Players.tester.PlayerGui)
+    panel=Instance.new("Frame",screen)
+    panel.Name="Slide"
+    panel.Size=UDim2.fromOffset(120,60)
+    local link=Instance.new("StyleLink",screen)
+    link.StyleSheet=sheet
+    r=Instance.new("StyleRule",sheet)
+    r.Selector="Frame"
+    r:SetProperties({BackgroundTransparency=.125,Rotation=10})
+    r:SetDefaultPropertyTransition(TweenInfo.new(2,Enum.EasingStyle.Linear))
+    r:SetPropertyTransition("Rotation", TweenInfo.new(1,Enum.EasingStyle.Linear,Enum.EasingDirection.In,5,true,.25))
+    assert(panel:GetStyled("Rotation")==10)
+    r:SetProperties({BackgroundTransparency=.625,Rotation=90})
+    assert(panel:GetStyled("Rotation")==10 and panel:GetStyled("Transparency")==.125)
+"#;
+
+#[test]
+fn style_transitions_use_the_same_clock_for_layout_and_get_styled() {
+    let (lua, ctx, _) = runtime();
+    lua.load(TIMED).exec().unwrap();
+    super::tick(&ctx, 0.25);
+    lua.load("assert(panel:GetStyled('Rotation')==10)")
+        .exec()
+        .unwrap();
+    super::tick(&ctx, 0.5);
+    lua.load(
+        r#"
+        assert(panel:GetStyled("Rotation")==50)
+        assert(panel:GetStyled("Transparency")==.3125)
+        assert(panel.Rotation==0 and panel.BackgroundTransparency==0)
+        panel.Name="Slide2"
+        assert(panel:GetStyled("Rotation")==50)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    let frame = gui::render_view(&ctx, false).unwrap();
+    let gui = gui_entry(&frame, "Slide2");
+    assert_eq!(gui["box"][4], 50.);
+    assert_eq!(gui["backgroundTransparency"], 0.3125);
+    super::tick(&ctx, 0.5);
+    lua.load("assert(panel:GetStyled('Rotation')==90)")
+        .exec()
+        .unwrap();
+    super::tick(&ctx, 1.);
+    lua.load("assert(panel:GetStyled('Rotation')==90 and panel:GetStyled('Transparency')==.625)")
+        .exec()
+        .unwrap();
+}
+
+#[test]
+fn style_transitions_retarget_from_visible_values_and_respect_overrides() {
+    let (lua, ctx, _) = runtime();
+    lua.load(TIMED).exec().unwrap();
+    super::tick(&ctx, 0.75);
+    lua.load(
+        r#"
+        r:SetProperty("Rotation", 30)
+        assert(panel:GetStyled("Rotation")==50)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    super::tick(&ctx, 0.75);
+    lua.load(
+        r#"
+        assert(panel:GetStyled("Rotation")==40)
+        panel.Rotation=75
+        assert(panel:GetStyled("Rotation")==75)
+        r:SetDefaultPropertyTransition(nil)
+        r:SetPropertyTransition("Rotation",nil)
+        panel.Rotation=0
+        assert(panel:GetStyled("Rotation")==30 and panel:GetStyled("Transparency")==.625)
+    "#,
+    )
+    .exec()
+    .unwrap();
+}
+
+#[test]
+fn style_sheet_token_drives_complex_values_and_timing_can_be_on_another_rule() {
+    let (lua, ctx, _) = runtime();
+    lua.load(TIMED).exec().unwrap();
+    lua.load(
+        r#"
+        sheet:SetAttribute("Slide", TweenInfo.new(2, Enum.EasingStyle.Linear))
+        local base=Instance.new("StyleRule",sheet)
+        base.Selector="Frame"
+        base.Priority=3
+        base:SetPropertyTransition("Position","$Slide")
+        r:SetDefaultPropertyTransition(nil)
+        r:SetProperty("Position", UDim2.fromOffset(8,12))
+        assert(panel:GetStyled("Position").X.Offset==8)
+        r:SetProperty("Position", UDim2.fromOffset(40,24))
+        assert(panel:GetStyled("Position").X.Offset==8)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    super::tick(&ctx, 1.);
+    lua.load("assert(panel:GetStyled('Position')==UDim2.fromOffset(24,18))")
+        .exec()
+        .unwrap();
+}
+
 const RESPONSIVE: &str = r##"
     local sheet = Instance.new("StyleSheet", game.ReplicatedStorage)
     screen = Instance.new("ScreenGui", game.Players.tester.PlayerGui)
