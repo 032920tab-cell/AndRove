@@ -476,9 +476,8 @@ fn scalar_goal(start: &Json, goal: Json) -> Json {
             let Some(value) = n.as_f64().map(|n| n as i32) else {
                 return goal;
             };
-            super::enums::catalog_items(kind)
-                .and_then(|items| items.into_iter().find(|(_, v)| *v == value))
-                .map(|(name, value)| json!({"$enum": {"type": kind, "name": name, "value": value}}))
+            super::enums::catalog_name(kind, i64::from(value))
+                .map(|name| json!({"$enum": {"type": kind, "name": name, "value": value}}))
                 .unwrap_or(goal)
         }
         _ => goal,
@@ -817,9 +816,9 @@ fn lerp_enum(a: &Json, b: &Json, t: f64) -> Option<Json> {
         return Some(b.clone());
     }
     let at = lerp_f64(from as f64, to as f64, t.max(0.));
-    let items = super::enums::catalog_items(kind)?;
+    let items = super::enums::catalog_iter(kind)?;
     let (low, high) = (from.min(to), from.max(to));
-    let passed = items.into_iter().filter(|(_, v)| (low..=high).contains(&(*v as i64)));
+    let passed = items.filter(|(_, v)| (low..=high).contains(&(*v as i64)));
     let (name, value) = if to >= from {
         passed.filter(|(_, v)| *v as f64 <= at).max_by_key(|(_, v)| *v)?
     } else {

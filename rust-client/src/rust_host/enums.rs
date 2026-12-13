@@ -705,11 +705,21 @@ UIInteractionMode|AllowUserChoice=0,FocusSelection=1,VirtualCursor=2
 WindowFullscreenMethod|OsWindowControl=0,KeyboardShortcut=1,InGameMenu=2,TitleBar=3,Programmatic=4
 "#;
 
-/// `(name, value)` pairs for one enum, if the catalog knows it.
+/// Iterate the static catalog without allocating a Vec and a String for
+/// every member. Property defaults and tween playback use this per part.
+pub(crate) fn catalog_iter(
+    name: &str,
+) -> Option<impl ExactSizeIterator<Item = (&'static str, i32)> + Clone + 'static> {
+    Some(catalog().get(name)?.iter().map(|i| (i.name, i.value)))
+}
+
+pub(crate) fn catalog_name(kind: &str, value: i64) -> Option<&'static str> {
+    catalog_iter(kind)?.find(|(_, v)| i64::from(*v) == value).map(|(name, _)| name)
+}
+
+/// Owned pairs for callers building their own tables.
 pub(crate) fn catalog_items(name: &str) -> Option<Vec<(String, i32)>> {
-    catalog()
-        .get(name)
-        .map(|items| items.iter().map(|i| (i.name.to_owned(), i.value)).collect())
+    Some(catalog_iter(name)?.map(|(n, v)| (n.to_owned(), v)).collect())
 }
 
 /// The tables Roblox's member and type checks read from the pinned API dump.
@@ -769,8 +779,8 @@ pub(crate) fn warm_api_tables() {
 }
 
 /// Canonical enum name for a class property from the pinned API dump.
-pub(crate) fn property_enum_name(class: &str, key: &str) -> Option<String> {
-    property_enum_ref(class, key).map(str::to_owned)
+pub(crate) fn property_enum_ref(class: &str, key: &str) -> Option<&'static str> {
+    api::optional(api::member(class, key)?[4])
 }
 
 /// Whether the API dump declares any member (property, function, event,
@@ -843,10 +853,6 @@ pub(crate) fn api_name_known(name: &str) -> bool {
 /// Whether the API dump declares `class.key` an Enum property.
 pub(crate) fn property_is_enum(class: &str, key: &str) -> bool {
     property_enum_ref(class, key).is_some()
-}
-
-fn property_enum_ref(class: &str, key: &str) -> Option<&'static str> {
-    api::optional(api::member(class, key)?[4])
 }
 
 fn catalog() -> &'static BTreeMap<&'static str, Vec<Item>> {
@@ -1360,14 +1366,10 @@ pub fn cast_enum_arg(lua: &Lua, enum_name: &str, value: Option<&Value>, position
 
 /// The item of `enum_name` whose value is `value` (from `cast_enum_arg`).
 pub(crate) fn enum_item_by_value(lua: &Lua, enum_name: &str, value: i32) -> Result<Option<AnyUserData>> {
-    let Some(name) = catalog()
-        .get(enum_name)
-        .and_then(|list| list.iter().find(|it| it.value == value))
-        .map(|it| it.name.clone())
-    else {
+    let Some(name) = catalog_name(enum_name, i64::from(value)) else {
         return Ok(None);
     };
-    cached_enum_item_opt(lua, enum_name, &name)
+    cached_enum_item_opt(lua, enum_name, name)
 }
 
 /// Whether Rove knows the items of `enum_name`.

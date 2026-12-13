@@ -10,6 +10,23 @@ fn runtime() -> Lua {
 }
 
 #[test]
+fn borrowed_catalog_uses_the_first_declared_name_and_preserves_order() {
+    for (&kind, items) in catalog() {
+        let mut pairs = super::catalog_iter(kind).unwrap();
+        assert_eq!(pairs.len(), items.len());
+        for item in items {
+            assert_eq!(pairs.next(), Some((item.name, item.value)));
+            let first = items.iter().find(|it| it.value == item.value).unwrap();
+            let found = super::catalog_name(kind, i64::from(item.value)).unwrap();
+            assert!(std::ptr::eq(found, first.name));
+        }
+        assert_eq!(pairs.next(), None);
+        assert_eq!(super::catalog_name(kind, i64::MAX), None);
+    }
+    assert!(super::catalog_iter("nonexistent").is_none());
+}
+
+#[test]
 fn enum_install_is_lazy_and_keeps_vm_heap_tiny() {
     assert_eq!(std::mem::size_of::<Item>(), 24);
     assert_eq!(std::mem::size_of::<EnumType>(), 16);

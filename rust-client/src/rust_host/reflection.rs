@@ -174,9 +174,8 @@ impl Property {
     fn default_value(&self) -> Option<Json> {
         let text = self.default?;
         if self.category == Category::Enum {
-            let value = enums::catalog_items(self.type_name)?
-                .into_iter()
-                .find(|(name, _)| name == text)?
+            let value = enums::catalog_iter(self.type_name)?
+                .find(|(name, _)| *name == text)?
                 .1;
             return Some(json!({"$enum":{"type":self.type_name,"name":text,"value":value}}));
         }
@@ -657,12 +656,9 @@ pub(super) fn missing_property_value(ctx: &WorldRef, id: &str, key: &str) -> Opt
 /// stops at the first one that fails, so a plain value is better than none.
 fn neutral_value(property: &Property) -> Option<Json> {
     if property.category == Category::Enum {
-        let items = enums::catalog_items(property.type_name)?;
-        let (name, value) = items
-            .iter()
-            .find(|(_, value)| *value == 0)
-            .or_else(|| items.first())?
-            .clone();
+        let mut items = enums::catalog_iter(property.type_name)?;
+        let (name, value) = items.clone().find(|(_, value)| *value == 0)
+            .or_else(|| items.next())?;
         return Some(json!({"$enum":{"type":property.type_name,"name":name,"value":value}}));
     }
     Some(match property.type_name {
@@ -903,9 +899,8 @@ pub(super) fn coerce_number(class_name: &str, key: &str, value: Json) -> Json {
         return value;
     };
     match property.category {
-        Category::Enum => enums::catalog_items(property.type_name)
-            .and_then(|items| items.into_iter().find(|(_, v)| i64::from(*v) == number))
-            .map(|(name, _)| json!({"$enum":{"type":property.type_name,"name":name,"value":number}}))
+        Category::Enum => enums::catalog_name(property.type_name, number)
+            .map(|name| json!({"$enum":{"type":property.type_name,"name":name,"value":number}}))
             .unwrap_or(value),
         _ if property.type_name == "bool" => Json::Bool(number != 0),
         _ => value,

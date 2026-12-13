@@ -4786,10 +4786,7 @@ fn derived_write(class: &str, key: &str, value: &Json) -> mlua::Result<Option<(&
 }
 
 fn enum_item_json(enum_type: &str, value: i64) -> Option<Json> {
-    let name = super::enums::catalog_items(enum_type)?
-        .into_iter()
-        .find(|(_, v)| i64::from(*v) == value)?
-        .0;
+    let name = super::enums::catalog_name(enum_type, value)?;
     Some(json!({"$enum": {"type": enum_type, "name": name, "value": value}}))
 }
 
@@ -4828,9 +4825,7 @@ pub(crate) fn instance_new_default(class: &str, key: &str) -> Option<Json> {
             let (Some(kind), Some(number)) = (item.get("type").and_then(Json::as_str), item.get("value").and_then(Json::as_i64)) else {
                 return Some(value);
             };
-            if let Some((name, _)) = super::enums::catalog_items(kind)
-                .and_then(|items| items.into_iter().find(|(_, v)| i64::from(*v) == number))
-            {
+            if let Some(name) = super::enums::catalog_name(kind, number) {
                 item.insert("name".into(), json!(name));
             }
         }
@@ -9259,14 +9254,13 @@ fn enum_property(world: &World, class: &str, key: &str) -> bool {
 fn enum_item_for(class: &str, key: &str, value: i64) -> Option<Json> {
     let enum_name = class_chain(class)
         .iter()
-        .find_map(|current| super::enums::property_enum_name(current, key));
+        .find_map(|current| super::enums::property_enum_ref(current, key));
     let Some(enum_name) = enum_name else {
         let coerced = super::reflection::coerce_number(class, key, json!(value));
         return coerced.get("$enum").is_some().then_some(coerced);
     };
-    let items = super::enums::catalog_items(&enum_name)?;
-    let item = items.into_iter().find(|(_, v)| *v as i64 == value)?;
-    Some(json!({"$enum":{"type":enum_name,"name":item.0,"value":value}}))
+    let name = super::enums::catalog_name(enum_name, value)?;
+    Some(json!({"$enum":{"type":enum_name,"name":name,"value":value}}))
 }
 
 // Every event a game script may use, from Roblox's API dump.

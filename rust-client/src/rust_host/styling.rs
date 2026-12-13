@@ -902,17 +902,17 @@ fn dollar_tag(value: &Json) -> Option<&str> {
 fn coerce(class: &str, key: &str, value: &Json) -> Option<Json> {
     let (_, property) = super::reflection::property(class, key)?;
     if property.category == super::reflection::Category::Enum {
-        let items = super::enums::catalog_items(property.type_name)?;
+        let mut items = super::enums::catalog_iter(property.type_name)?;
         let found = match value {
-            Json::String(name) => items.iter().find(|(item, _)| item == name),
-            Json::Number(n) => items.iter().find(|(_, v)| Some(*v as f64) == n.as_f64()),
+            Json::String(name) => items.find(|(item, _)| *item == name),
+            Json::Number(n) => items.find(|(_, v)| Some(*v as f64) == n.as_f64()),
             _ => {
                 let inner = value.get("$enum")?;
                 let wanted = inner.get("value").and_then(Json::as_i64)?;
                 if inner.get("type").and_then(Json::as_str).is_some_and(|t| t != property.type_name) {
                     return None;
                 }
-                items.iter().find(|(_, v)| *v as i64 == wanted)
+                items.find(|(_, v)| *v as i64 == wanted)
             }
         }?;
         return Some(json!({"$enum":{"type":property.type_name,"name":found.0,"value":found.1}}));
