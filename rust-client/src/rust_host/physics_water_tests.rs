@@ -527,3 +527,80 @@ fn long_steps_find_rock_above_a_rising_float() {
         assert(p.AssemblyLinearVelocity.Y < .01, "passed the roof")
     "#);
 }
+
+#[test]
+fn tethered_local_float_wakes_only_when_released() {
+    let (lua, ctx, sched) = tests::setup_world(vec![]);
+    lua.load(format!(
+        "{SETUP}\n{}",
+        r#"
+        fill()
+        local pier = part(4,24,1)
+        pier.Anchored = true
+        buoy = part(0,24,.5)
+        weld = Instance.new("WeldConstraint",pier)
+        weld.Part0,weld.Part1 = pier,buoy
+    "#
+    ))
+    .exec()
+    .unwrap();
+    let step = |n| tests::pump_frames(&lua, &ctx, &sched, n, 1. / 60.);
+    step(4);
+    let state = ensure_state(&lua);
+    let before = state.borrow().runs;
+    step(10);
+    assert_eq!(
+        state.borrow().runs,
+        before,
+        "anchored weld kept full solver awake"
+    );
+    lua.load("assert(buoy.Position.Y == 24); weld:Destroy()")
+        .exec()
+        .unwrap();
+    step(5);
+    lua.load("assert(buoy.Position.Y>24,'buoy did not lift after release')")
+        .exec()
+        .unwrap();
+}
+
+#[test]
+fn sleeping_swimmer_obeys_swimming_toggle_without_a_move_command() {
+    let (lua, ctx, sched) = tests::setup_world(vec![]);
+    lua.load(format!(
+        "{SETUP}\n{RIG}\nhum,body,swim = h,root,states.Swimming"
+    ))
+    .exec()
+    .unwrap();
+    let step = |n| tests::pump_frames(&lua, &ctx, &sched, n, 1. / 60.);
+    step(8);
+    lua.load("assert(hum:GetState()==swim); hum:SetStateEnabled(swim,false)")
+        .exec()
+        .unwrap();
+    step(6);
+    lua.load("assert(hum:GetState().Name=='Freefall' and body.Position.Y<23.5,'still floating'); hum:SetStateEnabled(swim,true)").exec().unwrap();
+    step(6);
+    lua.load("assert(hum:GetState()==swim and body.AssemblyLinearVelocity.Y==0,'still falling')")
+        .exec()
+        .unwrap();
+}
+
+#[test]
+fn sleeping_float_tracks_density_and_velocity_edits() {
+    let (lua, ctx, sched) = tests::setup_world(vec![]);
+    lua.load(format!("{SETUP}\nfill(); buoy = part(0,24,1)"))
+        .exec()
+        .unwrap();
+    let step = |n| tests::pump_frames(&lua, &ctx, &sched, n, 1. / 60.);
+    step(8);
+    let st = ensure_state(&lua);
+    assert_eq!(st.borrow().sleeping.len(), 1);
+    lua.load("buoy.AssemblyLinearVelocity = Vector3.new(20,0,0)")
+        .exec()
+        .unwrap();
+    step(60);
+    lua.load("assert(buoy.Position.X > 1 and buoy.AssemblyLinearVelocity.X == 0, 'impulse never settled'); buoy.CustomPhysicalProperties = PhysicalProperties.new(1.6,0,0)").exec().unwrap();
+    step(6);
+    lua.load("assert(buoy.Position.Y < 23.9, 'changed density ignored')")
+        .exec()
+        .unwrap();
+}
