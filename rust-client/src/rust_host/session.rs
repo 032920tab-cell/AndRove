@@ -188,7 +188,7 @@ impl Session {
         }
         let command: Json =
             serde_json::from_slice(input).map_err(|e| format!("invalid runtime request: {e}"))?;
-        let response = self.dispatch(&command, shared)?;
+        let response = self.dispatch(&command, shared, true)?;
         let bytes = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
         if bytes.len() > MAX_RESULT {
             return Err("persistent response exceeds 8 MiB".into());
@@ -203,13 +203,24 @@ impl Session {
         command: &Json,
         shared: Option<&SharedProjectedWorldView>,
     ) -> Result<Json, String> {
+        self.request_value(command, shared, true)
+    }
+
+    /// Mutation records are public reply data, not an input flag on the
+    /// command. Only the in-process frame driver can decline that export.
+    pub(crate) fn request_value(
+        &mut self,
+        command: &Json,
+        shared: Option<&SharedProjectedWorldView>,
+        export_mutations: bool,
+    ) -> Result<Json, String> {
         if !json_parser_depth(command, 128) {
             return Err("invalid runtime request: recursion limit exceeded".into());
         }
         if !json_fits(command, MAX_REQUEST) {
             return Err("persistent request exceeds 608 MiB".into());
         }
-        let response = self.dispatch(command, shared)?;
+        let response = self.dispatch(command, shared, export_mutations)?;
         if !json_parser_depth(&response, 128) {
             return Err("invalid VM reply: recursion limit exceeded".into());
         }
@@ -223,6 +234,7 @@ impl Session {
         &mut self,
         command: &Json,
         shared: Option<&SharedProjectedWorldView>,
+        export_mutations: bool,
     ) -> Result<Json, String> {
         let operation = command
             .get("op")
@@ -238,12 +250,12 @@ impl Session {
                 .and_then(Json::as_u64)
                 .unwrap_or(512);
             self.vm = Some(Vm::new(snapshot, memory, shared)?);
-            self.vm.as_mut().unwrap().request(command, shared)
+            self.vm.as_mut().unwrap().request(command, shared, export_mutations)
         } else {
             self.vm
                 .as_mut()
                 .ok_or("runtime is not initialized")?
-                .request(command, shared)
+                .request(command, shared, export_mutations)
         };
         let response = match result {
             Ok(response) => response,
@@ -515,6 +527,7 @@ impl Vm {
         &mut self,
         command: &Json,
         shared: Option<&SharedProjectedWorldView>,
+        export_mutations: bool,
     ) -> Result<Json, String> {
         let op = command["op"]
             .as_str()
@@ -745,7 +758,7 @@ impl Vm {
         self.deferred_receipt_bytes = 0;
         let pending = std::mem::take(&mut self.deferred_receipts);
         let received_changes = pending.iter().chain(received_changes).collect::<Vec<_>>();
-        let mut response = self.pump(budget, &received_changes)?;
+        let mut response = self.pump(budget, &received_changes, export_mutations)?;
         response["far_nodes_pruned"] = json!(self.nodes_pruned);
         response["destroyed_forgotten"] = json!(self.destroyed_forgotten);
         response["wrappers_compacted"] = json!(self.wrappers_compacted);
@@ -895,7 +908,12 @@ impl Vm {
         self.destroyed_forgotten += self.world.borrow_mut().forget_destroyed(&unreachable) as u64;
     }
 
-    fn pump(&mut self, budget: u64, received_changes: &[&Json]) -> Result<Json, String> {
+    fn pump(
+        &mut self,
+        budget: u64,
+        received_changes: &[&Json],
+        export_mutations: bool,
+    ) -> Result<Json, String> {
         self.reserve_root_memory()?;
         if memory_diagnostics_enabled() {
             thread_local! { static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) }; }
@@ -1063,7 +1081,15 @@ impl Vm {
         // local instances in one step must not fail the whole reply with
         // "persistent response exceeds 8 MiB", so keep a bounded prefix and
         // report how many records were left out.
-        let mutations_truncated = cap_mutation_records(&mut effects);
+        let mutations_truncated = if export_mutations {
+            cap_mutation_records(&mut effects)
+        } else {
+            // Actors and physics have already consumed the original log.
+            // Do not expand compact creates, serialize or traverse rows that
+            // the owner drops immediately. All other effects are still read.
+            effects.remove("mutations");
+            0
+        };
         // Host I/O and Actor completion can enqueue root work after step().
         // Count the current queues rather than the earlier step report.
         let queues = scheduler::snapshot(&self.scheduler);

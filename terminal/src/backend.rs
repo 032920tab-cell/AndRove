@@ -464,7 +464,7 @@ fn sandbox(options: &Options, control: &DashboardControl) -> Result<Value, Strin
     let mut next = Instant::now();
     while !control.leave_requested() && start.elapsed().as_secs() < options.seconds {
         pump.poll(&mut runtime, true)?;
-        runtime.poll()?;
+        runtime.step_frame()?;
         next += interval;
         let now = Instant::now();
         if next > now {

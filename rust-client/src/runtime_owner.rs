@@ -12,6 +12,13 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplyMode {
+    Full,
+    Control,
+    Frame,
+}
+
 pub struct Runtime {
     vm: Option<Session>,
     buffer: Vec<u8>,
@@ -138,19 +145,19 @@ impl Runtime {
         };
         let mut command = json!({"op":"init","memory_mb":memory});
         command["snapshot"] = snapshot;
-        let result = driver.call_inner(command, false, world)?;
+        let result = driver.call_inner(command, ReplyMode::Full, world)?;
         successful(&result)?;
         Ok(driver)
     }
     pub fn call(&mut self, command: Value) -> Result<Value, String> {
-        self.call_inner(command, false, None)
+        self.call_inner(command, ReplyMode::Full, None)
     }
     pub fn call_with_shared_world(
         &mut self,
         command: Value,
         world: &SharedProjectedWorldView,
     ) -> Result<Value, String> {
-        self.call_inner(command, false, Some(world))
+        self.call_inner(command, ReplyMode::Full, Some(world))
     }
     #[cfg(feature = "rust-host")]
     pub(crate) fn with_host_world<R>(
@@ -168,9 +175,10 @@ impl Runtime {
     fn call_inner(
         &mut self,
         mut command: Value,
-        control: bool,
+        mode: ReplyMode,
         world: Option<&SharedProjectedWorldView>,
     ) -> Result<Value, String> {
+        let control = mode == ReplyMode::Control;
         if self.vm.is_none() {
             return Err("Runtime is closed".into());
         }
@@ -205,7 +213,7 @@ impl Runtime {
         }
         #[cfg(feature = "rust-host")]
         let mut parsed = {
-            let reply = self.vm.as_mut().unwrap().request_value_with_world(&command, world)?;
+            let reply = self.vm.as_mut().unwrap().request_value(&command, world, mode != ReplyMode::Frame)?;
             drop(command);
             reply
         };
@@ -256,7 +264,13 @@ impl Runtime {
         // Headless sleeping, not a display, paces this VM: games with a few
         // hundred RenderStepped handlers need far more than one frame's worth
         // of CPU to finish a batch without aborting callbacks mid-flight.
-        self.poll_with_budget(64)
+        self.poll_inner(64, ReplyMode::Full)
+    }
+
+    /// Advance a worker that observes jobs and events but discards the
+    /// direct poll result. Public poll() still exports every mutation.
+    pub fn step_frame(&mut self) -> Result<(), String> {
+        self.poll_with_budget(64).map(drop)
     }
     /// How long a live session waits between frames (see `FramePacing`).
     pub(crate) fn idle_poll_interval(&self) -> Duration {
@@ -295,7 +309,12 @@ impl Runtime {
     pub fn active_job_count(&self) -> usize {
         self.active.len()
     }
+    /// Frame driver only. Jobs, service queues and diagnostics are still
+    /// collected; callers observing local mutation rows use poll() instead.
     pub(crate) fn poll_with_budget(&mut self, timeout_ms: u32) -> Result<Value, String> {
+        self.poll_inner(timeout_ms, ReplyMode::Frame)
+    }
+    fn poll_inner(&mut self, timeout_ms: u32, mode: ReplyMode) -> Result<Value, String> {
         if !(1..=2000).contains(&timeout_ms) {
             return Err("VM polling budget must be 1..2000 ms".into());
         }
@@ -304,12 +323,12 @@ impl Runtime {
             .pop_front()
             .unwrap_or_else(|| json!({"op":"poll"}));
         command["timeout_ms"] = json!(timeout_ms);
-        self.call(command)
+        self.call_inner(command, mode, None)
     }
     pub fn execute_control(&mut self, source: String, timeout_ms: u32) -> Result<Value, String> {
         let response = self.call_inner(
             json!({"op":"execute","source":source,"timeout_ms":timeout_ms}),
-            true,
+            ReplyMode::Control,
             None,
         )?;
         successful(&response)?;
@@ -1352,6 +1371,50 @@ mod tests {
                 "Thursday, 2 January 2020 03:04"
             ])
         );
+    }
+
+    #[test]
+    #[cfg(feature = "rust-host")]
+    fn frame_driver_drops_only_the_reply_log_and_public_polls_still_export_it() {
+        let mut runtime = Runtime::new(fixture(), 32).unwrap();
+        let started = runtime.call(json!({
+            "op":"execute", "timeout_ms":1000,
+            "source":r#"
+                local step = game:GetService("RunService").Heartbeat
+                local p = Instance.new("Part")
+                p.Anchored = true
+                for x=1,4 do
+                    step:Wait()
+                    p.CFrame = CFrame.new(x, 42, 0)
+                    assert(p.Position.X == x)
+                end
+                return p.Position.X
+            "#
+        })).unwrap();
+        successful(&started).unwrap();
+        let id = started["job_id"].as_u64().unwrap();
+        assert_eq!(started["completed"], false);
+        // execute pumps the first Heartbeat before returning the job.
+        let positions = |reply: &Value| {
+            reply["mutations"].as_array().unwrap().iter()
+                .filter(|row| row["property"] == "Position")
+                .map(|row| row["value"]["$vector3"][0].as_f64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(positions(&started), [1.0]);
+        for x in 2..=4 {
+            let reply = if x == 3 { runtime.poll_with_budget(64) } else { runtime.poll() }.unwrap();
+            successful(&reply).unwrap();
+            if x == 3 {
+                assert!(reply["mutations"].as_array().unwrap().is_empty());
+                assert!(reply.get("mutations_truncated").is_none());
+            } else {
+                assert_eq!(positions(&reply), [f64::from(x)]);
+            }
+        }
+        let status = runtime.status(id).unwrap();
+        assert_eq!(status["completed"], true);
+        assert_eq!(status["values"], json!([4.0]));
     }
 
     #[test]
