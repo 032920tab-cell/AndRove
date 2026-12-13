@@ -5,6 +5,19 @@ use serde_json::json;
 use std::time::{Duration, Instant};
 
 #[test]
+fn engine_movers_run_together_on_automatic_heartbeats() {
+    let mut runtime = runtime();
+    assert_eq!(
+        execute(
+            &mut runtime,
+            include_str!("fixtures/offline-engine-movers.luau")
+        ),
+        json!([1524.0, 84.0]),
+        "engine fixture checksum and checks"
+    );
+}
+
+#[test]
 fn gameplay_api_fixture_completes_across_heartbeats() {
     let mut runtime = runtime();
     assert_eq!(
