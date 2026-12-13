@@ -116,6 +116,8 @@ mod tests {
             humanoid_flying: false,
             humanoid_physics_state: false,
             humanoid_walk_vel: None,
+            horizontal_drive: false,
+            orientation_locked: false,
             movers: vec![],
             members: vec![MemberInit {
                 id,

@@ -26,6 +26,8 @@ use contact_blocks::{ContactBlocks, RUN};
 
 #[path = "physics_pose.rs"]
 mod physics_pose;
+#[path = "physics_velocity.rs"]
+mod velocity;
 
 const DEFAULT_GRAVITY: f64 = 196.2;
 const DEFAULT_WALK_SPEED: f64 = 16.0;
@@ -1534,8 +1536,9 @@ fn active_mover_target_part(
     if read_bool(ctx, &part_id, "Anchored").unwrap_or(true) {
         return None;
     }
-    let root_set = RootSet::from_iter([(Arc::from(part_id.as_str()), 0)]);
-    build_mover_spec(ctx, mover_id, &class, &root_set)?;
+    build_mover_spec(ctx, mover_id, &class, |part| {
+        part == part_id || in_world_root(&ctx.borrow(), part, world_root_id)
+    })?;
     Some(part_id)
 }
 
@@ -1927,17 +1930,7 @@ enum MoverSpec {
         ang_vel: [f64; 3],
         max_torque: [f64; 3],
     },
-    LinearVelocity {
-        mode: i64,
-        vec_vel: [f64; 3],
-        line_dir: [f64; 3],
-        line_vel: f64,
-        relative_to: i64,
-        att0_local_rot: [f64; 9],
-        att1_world_rot: Option<[f64; 9]>,
-        force_limits_enabled: bool,
-        max_force: [f64; 3],
-    },
+    LinearVelocity(velocity::Drive),
     VectorForce {
         force: [f64; 3],
         relative_to: i64,
@@ -2009,6 +2002,8 @@ struct SimulatedAssembly {
     humanoid_flying: bool,
     humanoid_physics_state: bool,
     humanoid_walk_vel: Option<[f64; 2]>,
+    horizontal_drive: bool,
+    orientation_locked: bool,
     movers: Vec<MoverSpec>,
     members: Vec<MemberInit>,
 }
@@ -2072,6 +2067,8 @@ fn run_simulation(
 
     // Index active movers, mechanical constraints, and NoCollisionConstraints.
     let mut movers_by_part: HashMap<String, Vec<MoverSpec>> = HashMap::new();
+    let mut has_drives = false;
+    let mut bind_drives = false;
     let mut constraint_node_ids = Vec::<(String, String)>::new();
     let mut no_collide: HashMap<String, HashSet<String>> = HashMap::new();
     let mut mech_woken_parts = HashSet::<String>::new();
@@ -2087,7 +2084,14 @@ fn run_simulation(
                 )
             };
             if !(server_owned && local_rev == 0) {
-                if let Some((target_part, spec)) = build_mover_spec(ctx, id, cls, root_set) {
+                if let Some((target_part, spec)) = build_mover_spec(ctx, id, cls, |p| root_set.contains_key(p)) {
+                    if let MoverSpec::LinearVelocity(drive) = &spec {
+                        has_drives = true;
+                        bind_drives |= drive.has_reference();
+                        if let Some(other) = drive.reaction_part() {
+                            mech_woken_parts.insert(other.to_owned());
+                        }
+                    }
                     movers_by_part.entry(target_part).or_default().push(spec);
                 }
             }
@@ -2333,9 +2337,6 @@ fn run_simulation(
         let mut any_can_collide = false;
 
         for m in comp {
-            if let Some(ms) = movers_by_part.remove(m) {
-                combined_movers.extend(ms);
-            }
             if read_bool(ctx, m, "CanCollide") != Some(false) {
                 any_can_collide = true;
             }
@@ -2352,6 +2353,20 @@ fn run_simulation(
                     .map(|(inv, (mp, mr))| compose_frame(inv.0, inv.1, mp, mr))
             };
             if let Some((rel_pos, rel_rot)) = relative {
+                if let Some(mut ms) = movers_by_part.remove(m) {
+                    if m != &root_part {
+                        for mover in &mut ms {
+                            if let MoverSpec::LinearVelocity(d) = mover {
+                                d.rebase(&rel_rot);
+                            }
+                        }
+                    }
+                    if combined_movers.is_empty() {
+                        combined_movers = ms;
+                    } else {
+                        combined_movers.extend(ms);
+                    }
+                }
                 members.push(MemberInit {
                     id: m.clone(),
                     rel_pos,
@@ -2361,7 +2376,7 @@ fn run_simulation(
                 });
             }
         }
-        let mass = total_mass.max(0.1);
+        let mass = total_mass.max(1.0e-12);
 
         let mut foot_clearance = 0.0;
         let mut character_id = None;
@@ -2489,6 +2504,8 @@ fn run_simulation(
             humanoid_flying,
             humanoid_physics_state,
             humanoid_walk_vel,
+            horizontal_drive: false,
+            orientation_locked: false,
             movers: combined_movers,
             members,
         });
@@ -2536,6 +2553,10 @@ fn run_simulation(
         }
     }
 
+    if bind_drives {
+        velocity::bind(&mut assemblies);
+    }
+
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
     let substeps = ((dt / MAX_SUBSTEP_DT).ceil() as usize).clamp(1, max_substeps);
     let h = dt / (substeps as f64);
@@ -2552,8 +2573,13 @@ fn run_simulation(
         }
         for asm in &mut assemblies {
             asm.step_start = asm.pos;
-            step_assembly_substep(
-                ctx,
+            accumulate_forces(ctx, asm, gravity, h);
+        }
+        if has_drives {
+            velocity::solve(&mut assemblies, h);
+        }
+        for asm in &mut assemblies {
+            integrate_assembly(
                 asm,
                 colliders,
                 &surface_rows,
@@ -2878,17 +2904,7 @@ impl<'a> SweepContacts<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn step_assembly_substep(
-    ctx: &world::WorldRef,
-    asm: &mut SimulatedAssembly,
-    colliders: Colliders<'_>,
-    surface_rows: &[SurfaceProps],
-    no_collide: &HashMap<String, HashSet<String>>,
-    gravity: f64,
-    h: f64,
-    substep_contacts: &mut BTreeSet<(String, String)>,
-) {
+fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity: f64, h: f64) {
     let mut suppress_gravity_y = asm.humanoid_flying;
     let mut has_horiz_mover = false;
     let mut orientation_locked = false;
@@ -2991,76 +3007,8 @@ fn step_assembly_substep(
                     }
                 }
             }
-            MoverSpec::LinearVelocity {
-                mode,
-                vec_vel,
-                line_dir,
-                line_vel,
-                relative_to,
-                att0_local_rot,
-                att1_world_rot,
-                force_limits_enabled,
-                max_force,
-            } => {
-                let frame_rot = resolve_actuator_basis(
-                    *relative_to,
-                    &asm.rot,
-                    att0_local_rot,
-                    att1_world_rot.as_ref(),
-                );
-                if *mode == 0 {
-                    let dir = normalize3(mul_mat_vec(&frame_rot, *line_dir));
-                    if dir != [0.0; 3] {
-                        let cur_proj = dot3(asm.lin_vel, dir);
-                        let delta_v = *line_vel - cur_proj;
-                        let max_dv = if *force_limits_enabled {
-                            (max_force[0].max(0.0) / asm.mass) * h
-                        } else {
-                            f64::INFINITY
-                        };
-                        let applied = if max_dv >= delta_v.abs() {
-                            delta_v
-                        } else {
-                            delta_v.signum() * max_dv
-                        };
-                        for axis in 0..3 {
-                            asm.lin_vel[axis] += dir[axis] * applied;
-                        }
-                        if dir[0].abs() > 1e-4 || dir[2].abs() > 1e-4 {
-                            has_horiz_mover = true;
-                        }
-                        if dir[1].abs() > 0.5
-                            && (!*force_limits_enabled || max_force[0] >= asm.mass * gravity)
-                        {
-                            suppress_gravity_y = true;
-                        }
-                    }
-                } else {
-                    let target = mul_mat_vec(&frame_rot, *vec_vel);
-                    for axis in 0..3 {
-                        let mf = if *force_limits_enabled {
-                            max_force[axis]
-                        } else {
-                            f64::INFINITY
-                        };
-                        if mf <= 0.0 {
-                            continue;
-                        }
-                        if axis != 1 {
-                            has_horiz_mover = true;
-                        } else if !*force_limits_enabled || mf >= asm.mass * gravity {
-                            suppress_gravity_y = true;
-                        }
-                        let diff = target[axis] - asm.lin_vel[axis];
-                        let max_dv = (mf / asm.mass) * h;
-                        if max_dv >= diff.abs() || mf >= 1.0e7 {
-                            asm.lin_vel[axis] = target[axis];
-                        } else {
-                            asm.lin_vel[axis] += diff.signum() * max_dv;
-                        }
-                    }
-                }
-            }
+            // Velocity drives must see gravity and all other external forces.
+            MoverSpec::LinearVelocity(_) => {}
             MoverSpec::VectorForce {
                 force,
                 relative_to,
@@ -3211,6 +3159,22 @@ fn step_assembly_substep(
     if !suppress_gravity_y {
         asm.lin_vel[1] -= gravity * h;
     }
+
+    asm.horizontal_drive = has_horiz_mover;
+    asm.orientation_locked = orientation_locked;
+}
+
+fn integrate_assembly(
+    asm: &mut SimulatedAssembly,
+    colliders: Colliders<'_>,
+    surface_rows: &[SurfaceProps],
+    no_collide: &HashMap<String, HashSet<String>>,
+    gravity: f64,
+    h: f64,
+    substep_contacts: &mut BTreeSet<(String, String)>,
+) {
+    let has_horiz_mover = asm.horizontal_drive;
+    let orientation_locked = asm.orientation_locked;
 
     // Clamp velocities to finite physical bounds.
     for v in &mut asm.lin_vel {
@@ -4935,11 +4899,11 @@ fn build_mover_spec(
     ctx: &world::WorldRef,
     id: &str,
     cls: &str,
-    root_set: &RootSet,
+    in_scope: impl Fn(&str) -> bool,
 ) -> Option<(String, MoverSpec)> {
     if cls.starts_with("Body") {
         let part_id = ctx.borrow().nodes.live_parent(id)?;
-        if !root_set.contains_key(part_id.as_str())
+        if !in_scope(&part_id)
             || !world::is_a(ctx, &part_id, "BasePart")
             || world::is_a(ctx, &part_id, "Terrain")
         {
@@ -5021,45 +4985,16 @@ fn build_mover_spec(
     }
     let att0_id = read_ref(ctx, id, "Attachment0")?;
     let part0_id = resolve_attachment_part(ctx, &att0_id)?;
-    if !root_set.contains_key(part0_id.as_str()) {
+    if !in_scope(&part0_id) {
         return None;
     }
     let (att0_local_pos, att0_local_rot) = read_attachment_local_frame(ctx, &att0_id);
     let att1_id = read_ref(ctx, id, "Attachment1");
 
     let spec = match cls {
-        "LinearVelocity" => {
-            let mode = read_enum_val(ctx, id, "VelocityConstraintMode").unwrap_or(2);
-            let vec_vel = read_vec3_prop(ctx, id, "VectorVelocity").unwrap_or([0.0; 3]);
-            let line_dir = read_vec3_prop(ctx, id, "LineDirection").unwrap_or([1.0, 0.0, 0.0]);
-            let line_vel = read_number(ctx, id, "LineVelocity").unwrap_or(0.0);
-            let relative_to = read_enum_val(ctx, id, "RelativeTo").unwrap_or(2);
-            let force_limits_enabled = read_bool(ctx, id, "ForceLimitsEnabled").unwrap_or(true);
-            let force_limit_mode = read_enum_val(ctx, id, "ForceLimitMode").unwrap_or(0);
-            let max_force = if force_limit_mode == 1 {
-                read_vec3_allow_inf(ctx, id, "MaxAxesForce").unwrap_or([1000.0; 3])
-            } else {
-                let mf = read_number_allow_inf(ctx, id, "MaxForce").unwrap_or(1000.0);
-                [mf, mf, mf]
-            };
-            if force_limits_enabled && max_force.iter().all(|f| *f <= 0.0) {
-                return None;
-            }
-            let att1_world_rot = att1_id
-                .as_deref()
-                .and_then(|aid| read_attachment_world_frame(ctx, aid).map(|(_, r)| r));
-            MoverSpec::LinearVelocity {
-                mode,
-                vec_vel,
-                line_dir,
-                line_vel,
-                relative_to,
-                att0_local_rot,
-                att1_world_rot,
-                force_limits_enabled,
-                max_force,
-            }
-        }
+        "LinearVelocity" => MoverSpec::LinearVelocity(velocity::Drive::read(
+            ctx, id, att0_local_rot, att1_id.as_deref(), &in_scope,
+        )?),
         "VectorForce" => {
             let force = read_vec3_prop(ctx, id, "Force")?;
             if !non_zero_vec3(force) {
@@ -5323,7 +5258,7 @@ fn choose_assembly_root(ctx: &world::WorldRef, members: &[String]) -> String {
 }
 
 fn estimate_part_mass(ctx: &world::WorldRef, id: &str, size: [f64; 3], surface: Option<SurfaceProps>) -> f64 {
-    if let Some(m) = read_number(ctx, id, "Mass").filter(|m| *m > 0.0) {
+    if let Some(m) = geometry::part_mass_properties::read(ctx, id).ok().filter(|m| *m > 0.0) {
         return m;
     }
     let density = surface.unwrap_or_else(|| read_surface_props(ctx, id)).density;
@@ -5950,6 +5885,10 @@ fn euler_angles_deg(rotation: [f64; 9], yxz: bool) -> [f64; 3] {
 
 
 #[cfg(test)]
+#[path = "physics_mover_tests.rs"]
+mod mover_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::rust_host::{frame_phases, scheduler};
@@ -6055,7 +5994,7 @@ mod tests {
         assert_eq!(table.intern(ice), Some(SurfaceId(0)));
     }
 
-    fn setup_world(extra_nodes: Vec<Json>) -> (Lua, world::WorldRef, scheduler::SchedulerRef) {
+    pub(super) fn setup_world(extra_nodes: Vec<Json>) -> (Lua, world::WorldRef, scheduler::SchedulerRef) {
         let mut nodes = vec![
             json!({"id":"game","class_name":"DataModel","name":"game"}),
             json!({"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{"Gravity":196.2}}),
