@@ -6016,6 +6016,7 @@ pub(crate) fn watch_property_signal(
 ) -> mlua::Result<()> {
     super::movement::watch_attachment_signal(lua, ctx, id, key)?;
     super::styling::query::watch(lua, ctx, id, key)?;
+    super::styling::events::watch(lua, ctx, id, key)?;
     super::audio_wiring::watch_signal(lua, ctx, id, key);
     super::joint_graph::watch_signal(lua, ctx, id, key)?;
     super::geometry::mass_events::watch_signal(lua, ctx, id, key)
@@ -6023,6 +6024,7 @@ pub(crate) fn watch_property_signal(
 
 pub(crate) fn refresh_derived_properties(lua: &Lua) -> mlua::Result<()> {
     super::styling::query::refresh(lua)?;
+    super::styling::events::refresh(lua)?;
     super::movement::refresh_attachments(lua)?;
     super::joint_graph::refresh(lua)?;
     super::geometry::mass_events::refresh(lua)

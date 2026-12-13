@@ -206,6 +206,74 @@ fn style_sheet_token_drives_complex_values_and_timing_can_be_on_another_rule() {
         .unwrap();
 }
 
+#[test]
+fn style_change_signals_cover_bulk_edits_aliases_removal_and_disconnect() {
+    let (lua, _, scheduler) = runtime();
+    lua.load(TIMED).exec().unwrap();
+    lua.load(r##"
+        all,transparency,rotation,unused=0,0,0,0
+        a=panel.StyledPropertiesChanged:Connect(function(...) assert(select("#",...)==0); all+=1 end)
+        b=panel:GetStyledPropertyChangedSignal("Transparency"):Connect(function(...) assert(select("#",...)==0); transparency+=1 end)
+        c=panel:GetStyledPropertyChangedSignal("Rotation"):Connect(function() rotation+=1 end)
+        panel:GetStyledPropertyChangedSignal("Visible"):Connect(function() unused+=1 end)
+        r:SetProperty("Rotation",90)
+        r:SetProperty("Rotation",10)
+        r:SetProperties({Rotation=20,BackgroundTransparency=.5})
+        r:SetProperty("BackgroundTransparency",nil)
+        panel.Name="NoStyleDifference"
+        r:SetProperty("Missing",95)
+    "##).exec().unwrap();
+    let flush = || {
+        let step = scheduler::step(
+            &lua,
+            &scheduler,
+            std::time::Instant::now(),
+            std::time::Duration::from_millis(65),
+        );
+        assert!(step.errors.is_empty(), "{:?}", step.errors);
+    };
+    flush();
+    lua.load(r##"
+        assert(all==3 and rotation==2 and transparency==2 and unused==0,all..":"..rotation..":"..transparency)
+        a:Disconnect(); b:Disconnect(); c:Disconnect()
+        r:SetProperties({Rotation=15,BackgroundTransparency=1})
+        panel:Destroy()
+    "##).exec().unwrap();
+    flush();
+    lua.load("assert(all==3 and rotation==2 and transparency==2 and unused==0)")
+        .exec()
+        .unwrap();
+}
+
+#[test]
+fn style_change_signals_follow_selector_changes_and_reentrant_edits() {
+    let (lua, _, scheduler) = runtime();
+    lua.load(RESPONSIVE).exec().unwrap();
+    lua.load(
+        r##"
+        edges,once=0,0
+        panel:GetStyledPropertyChangedSignal("BackgroundTransparency"):Connect(function()
+            edges+=1
+            if edges==1 then q:SetCondition("MinSize",Vector2.new(1,1)) end
+        end)
+        panel.StyledPropertiesChanged:Once(function() once+=1 end)
+        q:SetCondition("MinSize",Vector2.new(160,60))
+    "##,
+    )
+    .exec()
+    .unwrap();
+    let step = scheduler::step(
+        &lua,
+        &scheduler,
+        std::time::Instant::now(),
+        std::time::Duration::from_millis(65),
+    );
+    assert!(step.errors.is_empty(), "{:?}", step.errors);
+    lua.load("assert(edges==2 and once==1 and q.IsActive,edges..':'..once)")
+        .exec()
+        .unwrap();
+}
+
 const RESPONSIVE: &str = r##"
     local sheet = Instance.new("StyleSheet", game.ReplicatedStorage)
     screen = Instance.new("ScreenGui", game.Players.tester.PlayerGui)

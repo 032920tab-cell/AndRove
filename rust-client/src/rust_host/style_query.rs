@@ -267,6 +267,7 @@ fn put(lua: &Lua, ctx: &WorldRef, id: &str, mut next: Vec<Condition>) -> Result<
         store.touch();
     }
     refresh(lua)?;
+    super::events::refresh(lua)?;
     Ok(MultiValue::new())
 }
 

@@ -39,6 +39,8 @@ mod tests;
 pub(super) mod query;
 #[path = "style_transitions.rs"]
 mod transitions;
+#[path = "style_events.rs"]
+pub(super) mod events;
 use mlua::{Lua, MultiValue, Table, Value};
 use serde_json::{json, Value as Json};
 use std::cell::RefCell;
@@ -241,6 +243,7 @@ fn rule_set_property(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> m
     let args = args_vec(args);
     let name = property_name(lua, args.first())?;
     store_value(lua, ctx, id, &name, args.get(1).cloned().unwrap_or(Value::Nil))?;
+    events::refresh(lua)?;
     Ok(MultiValue::new())
 }
 
@@ -271,6 +274,7 @@ fn rule_set_properties(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) ->
     for (name, value) in entries {
         store_value(lua, ctx, id, &name, value)?;
     }
+    events::refresh(lua)?;
     Ok(MultiValue::new())
 }
 
@@ -343,6 +347,7 @@ fn set_parent(lua: &Lua, ctx: &WorldRef, child: &str, parent: Option<&str>) -> m
 
 fn rules_changed(lua: &Lua, ctx: &WorldRef, base: &str) -> mlua::Result<()> {
     ctx.borrow_mut().styling.touch();
+    events::refresh(lua)?;
     super::signals::fire(lua, ctx, base, "StyleRulesChanged", MultiValue::new())
 }
 
@@ -1144,8 +1149,12 @@ fn refresh_now(ctx: &WorldRef, world: &world::World, now: (u64, u64, u64, u64, u
         Applied { stamp: Some(now), computed_at: Some(std::time::Instant::now()), values, modifiers, running };
 }
 
-/// The styled value of one property of one element, if a style sets it.
-fn styled_value(ctx: &WorldRef, world: &world::World, id: &str, key: &str) -> Option<Json> {
+/// Resolved properties for one element. Only visit its links, not every
+/// descendant of a shared StyleSheet root, when observing a local change.
+fn styled_props(ctx: &WorldRef, world: &world::World, id: &str) -> HashMap<String, Json> {
+    if world.nodes.class_count(&["StyleLink"]) == 0 {
+        return HashMap::new();
+    }
     let mut chain = Vec::new();
     let mut cursor = Some(id.to_owned());
     while let Some(at) = cursor {
@@ -1164,7 +1173,7 @@ fn styled_value(ctx: &WorldRef, world: &world::World, id: &str, key: &str) -> Op
             }
         }
     }
-    out.remove(id)?.0.remove(key)
+    out.remove(id).map(|s| s.0).unwrap_or_default()
 }
 
 fn instance_get_styled(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
@@ -1182,7 +1191,7 @@ fn instance_get_styled(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) ->
         world.styling.applied_value(&world, id, key)
     } else {
         let world = ctx.borrow();
-        styled_value(ctx, &world, id, key).filter(|_| at_default(&world, id, &class, key))
+        styled_props(ctx, &world, id).remove(key).filter(|_| at_default(&world, id, &class, key))
     };
     if let Some(value) = styled {
         return Ok(MultiValue::from_vec(vec![world::value_from_json(lua, ctx, &value)?]));
