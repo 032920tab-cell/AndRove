@@ -1,0 +1,189 @@
+//! Local animation targets. A clip can be shared by many animators: only the
+//! individual track owns overrides, and only the current rig can resolve them.
+use super::*;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Joint,
+    Face,
+}
+
+// Reuse the rig cache's header and endpoint invalidation. Ordinary tracks
+// don't build an inverse index or do a second lookup on each channel.
+pub(super) struct Index(HashMap<Rc<str>, Kind>);
+
+fn resolve<'a>(ctx: &WorldRef, rig: &'a Rig, id: &str, kind: Kind) -> Option<&'a Rc<str>> {
+    let index = rig.explicit_targets.get_or_init(|| {
+        let joints = rig
+            .bindings
+            .values()
+            .flat_map(|m| m.values())
+            .flatten()
+            .map(|id| (id.clone(), Kind::Joint));
+        let faces = rig
+            .face_controls
+            .values()
+            .flatten()
+            .map(|id| (id.clone(), Kind::Face));
+        Box::new(Index(joints.chain(faces).collect()))
+    });
+    if let Some((target, actual)) = index.0.get_key_value(id) {
+        return (*actual == kind).then_some(target);
+    }
+    if kind == Kind::Joint && world::is_a(ctx, id, "BasePart") {
+        return ik::incoming(ctx, rig, id);
+    }
+    None
+}
+
+pub(super) fn joints<'a>(
+    ctx: &WorldRef,
+    rig: &'a Rig,
+    t: &TrackState,
+    path: &[String],
+) -> Option<&'a [Rc<str>]> {
+    let [.., parent, name] = path else {
+        return None;
+    };
+    if let Some(id) = t.targets.as_ref().and_then(|m| m.get(name)) {
+        return resolve(ctx, rig, id, Kind::Joint).map(std::slice::from_ref);
+    }
+    Some(rig.bindings.get(parent)?.get(name)?.as_slice())
+}
+
+pub(super) fn faces<'a>(
+    ctx: &WorldRef,
+    rig: &'a Rig,
+    t: &TrackState,
+    path: &[String],
+) -> Option<&'a [Rc<str>]> {
+    let [.., parent, name, _] = path else {
+        return None;
+    };
+    if let Some(id) = t.targets.as_ref().and_then(|m| m.get(name)) {
+        return resolve(ctx, rig, id, Kind::Face).map(std::slice::from_ref);
+    }
+    Some(rig.face_controls.get(parent)?.as_slice())
+}
+
+fn names(poses: &animation_clip::PoseData) -> impl Iterator<Item = (&str, Kind)> {
+    poses
+        .channels
+        .iter()
+        .filter_map(|c| match &*c.path {
+            [.., _, name] => Some((name.as_str(), Kind::Joint)),
+            _ => None,
+        })
+        .chain(poses.numbers.iter().filter_map(|c| match &*c.path {
+            [.., _, name, _] => Some((name.as_str(), Kind::Face)),
+            _ => None,
+        }))
+}
+fn clip(lua: &Lua, t: &TrackState) -> Option<Rc<animation_clip::Clip>> {
+    lua.app_data_ref::<Store>()?
+        .animation_clips
+        .get(&t.reference)
+        .cloned()
+}
+
+fn track_rig(lua: &Lua, t: &TrackState) -> mlua::Result<Option<Rc<Rig>>> {
+    let Some(store) = lua.app_data_ref::<Store>() else {
+        return Ok(None);
+    };
+    let now = t.world.borrow().nodes.sync_cursor();
+    let mut cache = store.animation_poses.rigs.borrow_mut();
+    cached_rig(&t.world, &mut cache, &t.animator, false, now)
+}
+
+// A single Instance cannot describe two different bindings. The default
+// player can still animate all matches; don't return an arbitrary one.
+fn current(lua: &Lua, t: &TrackState, name: &str) -> mlua::Result<Option<Rc<str>>> {
+    let Some(clip) = clip(lua, t) else {
+        return Ok(None);
+    };
+    let poses = clip.poses();
+    let Some(kind) = names(&poses)
+        .find(|(key, _)| *key == name)
+        .map(|(_, kind)| kind)
+    else {
+        return Ok(None);
+    };
+    let Some(rig) = track_rig(lua, t)? else {
+        return Ok(None);
+    };
+    if let Some(id) = t.targets.as_ref().and_then(|m| m.get(name)) {
+        return Ok(resolve(&t.world, &rig, id, kind).map(|_| id.clone()));
+    }
+    let mut matches = poses
+        .channels
+        .iter()
+        .filter(|c| c.path.last().is_some_and(|n| n == name))
+        .filter_map(|c| joints(&t.world, &rig, t, &c.path))
+        .chain(
+            poses
+                .numbers
+                .iter()
+                .filter(|c| matches!(&*c.path,[..,_,n,_] if n==name))
+                .filter_map(|c| faces(&t.world, &rig, t, &c.path)),
+        )
+        .flatten();
+    let Some(first) = matches.next() else {
+        return Ok(None);
+    };
+    Ok(matches.all(|id| id == first).then(|| first.clone()))
+}
+
+pub(in crate::rust_host::playback) fn add_methods<M: UserDataMethods<TrackHandle>>(m: &mut M) {
+    m.add_method("GetTargetNames", |lua, track, ()| {
+        let Some(clip) = clip(lua, &track.state.borrow()) else {
+            return lua.create_table();
+        };
+        let poses = clip.poses();
+        let unique = names(&poses).map(|(s, _)| s).collect::<BTreeSet<_>>();
+        lua.create_sequence_from(unique)
+    });
+    m.add_method("GetTargetInstance", |lua, track, name: String| {
+        let t = track.state.borrow();
+        let Some(id) = current(lua, &t, &name)? else {
+            return Ok(Value::Nil);
+        };
+        let ctx = t.world.clone();
+        drop(t);
+        world::instance(lua, &ctx, &id)
+    });
+    m.add_method(
+        "SetTargetInstance",
+        |lua, track, (name, target): (String, Value)| {
+            let mut t = track.state.borrow_mut();
+            if target.is_nil() {
+                if let Some(overrides) = t.targets.as_mut() {
+                    Rc::make_mut(overrides).remove(&name);
+                    if overrides.is_empty() {
+                        t.targets = None
+                    }
+                }
+                return Ok(());
+            }
+            let id = world::instance_id(&target)
+                .filter(|_| world::instance_belongs_to(&target, &t.world))
+                .ok_or_else(|| err("Expected an Instance in this world"))?;
+            let clip = clip(lua, &t).ok_or_else(|| err("Animation is not loaded"))?;
+            let poses = clip.poses();
+            let mut matches = names(&poses).filter(|(key, _)| *key == name);
+            let (_, kind) = matches
+                .next()
+                .ok_or_else(|| err("Unknown animation target"))?;
+            if matches.any(|(_, other)| other != kind) {
+                return Err(err("Ambiguous animation target"));
+            }
+            let rig = track_rig(lua, &t)?.ok_or_else(|| err("Animator has no active rig"))?;
+            if resolve(&t.world, &rig, &id, kind).is_none() {
+                return Err(err(
+                    "Target is not a compatible joint or face in the Animator's rig",
+                ));
+            }
+            Rc::make_mut(t.targets.get_or_insert_with(Default::default)).insert(name, id.into());
+            Ok(())
+        },
+    );
+}

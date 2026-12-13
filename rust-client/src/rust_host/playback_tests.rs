@@ -532,6 +532,7 @@ fn animation_response_drives_keyframe_and_marker_signals() {
     let track = Rc::new(RefCell::new(TrackState {
         id: "track-test".into(),
         parameters: None,
+        targets: None,
         name: "Animation".into(),
         world: ctx.clone(),
         animator: "humanoid".into(),

@@ -36,7 +36,7 @@ struct Link {
     parent: String,
     bone: bool,
 }
-// Compute this reverse index only for a rig that actually uses IK. The
+// Compute this reverse index only for IK or explicit part targets. The
 // animator cache already invalidates it on hierarchy or joint endpoint edits.
 pub(super) struct Links(HashMap<String, Option<Link>>);
 fn reference(ctx: &WorldRef, id: &str, key: &str) -> Option<String> {
@@ -100,6 +100,11 @@ fn links(ctx: &WorldRef, rig: &Rig) -> Links {
             .or_insert(Some(link));
     }
     Links(map)
+}
+
+pub(super) fn incoming<'a>(ctx: &WorldRef, rig: &'a Rig, id: &str) -> Option<&'a Rc<str>> {
+    let map = &rig.ik_links.get_or_init(|| links(ctx, rig)).0;
+    Some(&map.get(id)?.as_ref()?.joint)
 }
 
 fn animator(ctx: &WorldRef, id: &str) -> Option<String> {

@@ -69,6 +69,154 @@ fn step(lua: &Lua, ctx: &WorldRef, delta: f64) {
     );
 }
 #[test]
+fn track_targets_bind_independently_and_stop_writing_outside_the_rig() {
+    let (lua, ctx) = setup();
+    lua.load(
+        r#"
+        assert(#track:GetTargetNames()==0 and not track:GetTargetInstance("Arm"))
+        assert(not pcall(track.SetTargetInstance,track,"Arm",joint))
+    "#,
+    )
+    .exec()
+    .unwrap();
+    complete(&lua, "test", clip(4.));
+    lua.load(
+        r#"
+        local names=track:GetTargetNames()
+        assert(#names==2 and names[1]=="Arm" and names[2]=="Bone")
+        names[1]="new"
+        assert(track:GetTargetNames()[1]=="Arm")
+        assert(track:GetTargetInstance("Arm")==joint)
+        assert(track:GetTargetInstance("Bone")==bone)
+        assert(track:GetTargetInstance("unknown")==nil)
+        assert(not pcall(track.SetTargetInstance,track,"unknown",joint))
+        assert(not pcall(track.SetTargetInstance,track,"Arm",controller))
+        otherTrack=load("test")
+        alt=Instance.new("Bone",arm);alt.Name="Other"
+        track:SetTargetInstance("Bone",alt)
+        assert(track:GetTargetInstance("Bone")==alt)
+        assert(otherTrack:GetTargetInstance("Bone")==bone)
+        track:Play(0,1,0)
+        track.TimePosition=1
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &ctx, 0.);
+    lua.load(
+        r#"
+        assert(joint.Transform.X==2)
+        assert(alt.Transform.X==1 and bone.Transform.X==0)
+        outside=Instance.new("Part",workspace)
+        alt.Parent=outside
+        assert(not track:GetTargetInstance("Bone"))
+        assert(not pcall(track.SetTargetInstance,track,"Bone",alt))
+        alt.Transform=CFrame.new(12,0,0)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &ctx, 0.);
+    lua.load(
+        r#"
+        assert(alt.Transform.X==12 and bone.Transform.X==0)
+        track:SetTargetInstance("Bone",nil)
+        assert(track:GetTargetInstance("Bone")==bone)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &ctx, 0.);
+    lua.load("assert(bone.Transform.X==1 and alt.Transform.X==12)")
+        .exec()
+        .unwrap();
+}
+
+#[test]
+fn explicit_part_targets_follow_the_live_incoming_joint() {
+    let (lua, ctx) = setup();
+    complete(&lua, "test", clip(4.));
+    lua.load(
+        r#"
+        leg=Instance.new("Part",rig);leg.Name="Leg"
+        ankle=Instance.new("Motor6D",root);ankle.Part0=root;ankle.Part1=leg
+        track:SetTargetInstance("Arm",leg)
+        assert(track:GetTargetInstance("Arm")==leg)
+        track:Play(0,1,0);track.TimePosition=1
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &ctx, 0.);
+    lua.load(
+        r#"
+        assert(ankle.Transform.X==2 and joint.Transform.X==0)
+        ankle.Part1=nil
+        assert(not track:GetTargetInstance("Arm"))
+        joint.Part1=leg
+        assert(track:GetTargetInstance("Arm")==leg)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &ctx, 0.);
+    lua.load(
+        r#"
+        assert(ankle.Transform.X==0 and joint.Transform.X==2)
+        ankle.Part1=leg
+        assert(not track:GetTargetInstance("Arm"))
+        assert(not pcall(track.SetTargetInstance,track,"Arm",leg))
+        track:SetTargetInstance("Arm",ankle)
+        assert(track:GetTargetInstance("Arm")==ankle)
+        ankle:Destroy()
+        assert(not track:GetTargetInstance("Arm"))
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &ctx, 0.);
+}
+
+#[test]
+fn face_target_changes_redirect_only_numeric_channels() {
+    let (lua, ctx) = setup();
+    let mut value = clip(4.);
+    for i in 0..2 {
+        value["keyframes"][i]["number_poses"] =
+            json!([{"path":["Head","FaceControls","JawDrop"],"value":i as f64,"weight":1.}]);
+    }
+    complete(&lua, "test", value);
+    lua.load(
+        r#"
+        head=Instance.new("MeshPart",rig);head.Name="Head"
+        face=Instance.new("FaceControls",head)
+        second=Instance.new("MeshPart",rig);second.Name="Second"
+        alt=Instance.new("FaceControls",second)
+        assert(#track:GetTargetNames()==3 and track:GetTargetInstance("FaceControls")==face)
+        assert(not pcall(track.SetTargetInstance,track,"Arm",alt))
+        assert(not pcall(track.SetTargetInstance,track,"FaceControls",bone))
+        track:SetTargetInstance("FaceControls",alt)
+        track:Play(0,1,0);track.TimePosition=1
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &ctx, 0.);
+    lua.load(
+        r#"
+        assert(alt.JawDrop==.5 and face.JawDrop==0 and joint.Transform.X==2)
+        track:SetTargetInstance("FaceControls",nil)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    step(&lua, &ctx, 0.);
+    lua.load("assert(alt.JawDrop==0 and face.JawDrop==.5)")
+        .exec()
+        .unwrap();
+}
+
+#[test]
 fn ik_queries_resolve_segments_and_drive_two_bone_reach_in_simulation() {
     let (lua, ctx) = setup();
     lua.load(IK_RIG).exec().unwrap();

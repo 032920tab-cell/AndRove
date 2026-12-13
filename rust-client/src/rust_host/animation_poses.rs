@@ -8,6 +8,8 @@ use crate::rust_host::{
 use std::collections::{BTreeMap, BTreeSet};
 #[path = "inverse_kinematics.rs"]
 pub(super) mod ik;
+#[path = "animation_targets.rs"]
+pub(super) mod targets;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -22,6 +24,7 @@ pub(super) struct State {
 }
 struct Rig {
     ik_links: std::cell::OnceCell<ik::Links>,
+    explicit_targets: std::cell::OnceCell<Box<targets::Index>>,
     /// Part0's name, then Part1's name, to the joints between them.
     bindings: HashMap<String, HashMap<String, Vec<Rc<str>>>>,
     face_controls: HashMap<String, Vec<Rc<str>>>,
@@ -329,6 +332,7 @@ fn rig(
     }
     Ok(Some(Rig {
         ik_links: Default::default(),
+        explicit_targets: Default::default(),
         bindings,
         face_controls,
         guards,
@@ -540,11 +544,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
             if path.len() < 2 {
                 continue;
             }
-            let Some(targets) = rig
-                .bindings
-                .get(&path[path.len() - 2])
-                .and_then(|children| children.get(&path[path.len() - 1]))
-            else {
+            let Some(targets) = targets::joints(ctx, rig, &t, path) else {
                 continue;
             };
             let (mut frame, weight) = channel.sample(t.position)?;
@@ -578,7 +578,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
             if path.len() < 3 {
                 continue;
             }
-            let Some(targets) = rig.face_controls.get(&path[path.len() - 3]) else {
+            let Some(targets) = targets::faces(ctx, rig, &t, path) else {
                 continue;
             };
             let property = path.last().unwrap();

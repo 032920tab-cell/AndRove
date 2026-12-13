@@ -1134,6 +1134,7 @@ struct SoundState {
 struct TrackState {
     id: String,
     parameters: Option<Rc<mlua::Table>>,
+    targets: Option<Rc<HashMap<String, Rc<str>>>>,
     name: String,
     world: WorldRef,
     animator: String,
@@ -2512,6 +2513,7 @@ impl UserData for TrackHandle {
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         animation_parameters::add_methods(m);
+        animation_poses::targets::add_methods(m);
         m.add_method(
             "Play",
             |lua, s, (fade, weight, speed): (Option<f64>, Option<f64>, Option<f64>)| {
@@ -2822,6 +2824,7 @@ fn animator_load(
     let state = Rc::new(RefCell::new(TrackState {
         id: track_id,
         parameters: None,
+        targets: None,
         name,
         world: ctx.clone(),
         animator,
