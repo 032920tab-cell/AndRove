@@ -7264,6 +7264,33 @@ fn is_archivable(ctx: &WorldRef, id: &str) -> mlua::Result<bool> {
     }
 }
 
+fn clone_has_reference(value: &Json) -> bool {
+    match value {
+        Json::Object(object) => object.contains_key("$ref") || object.contains_key("$instance_handle")
+            || object.values().any(clone_has_reference),
+        Json::Array(items) => items.iter().any(clone_has_reference),
+        _ => false,
+    }
+}
+
+// Local Part templates commonly have dozens of constructor defaults
+// and just a handful of changes. Defaults with references would have to
+// participate in remapping too, so check the actual catalog once.
+fn plain_part_defaults(node: &Node) -> Option<&'static JsonMap<String, Json>> {
+    if node.class_name != "Part" || node.server_owned || node.projected.is_some()
+        || !node.properties.hidden().is_empty() || node.properties.shared().is_some()
+    {
+        return None;
+    }
+    static PLAIN: OnceLock<Option<&'static JsonMap<String, Json>>> = OnceLock::new();
+    let defaults = (*PLAIN.get_or_init(|| {
+        let catalog = constructor_defaults_map("Part")?;
+        (!catalog.values().filter_map(|row| row.get("value")).any(clone_has_reference))
+            .then_some(catalog)
+    }))?;
+    std::ptr::eq(node.properties.defaults()?, defaults).then_some(defaults)
+}
+
 /// The values a clone of `source` may share with earlier clones of it: those
 /// that are not class defaults and hold no instance reference (references are
 /// remapped per clone). The previous clones' map is reused when it holds
@@ -7275,19 +7302,10 @@ fn clone_shared_values(
 ) -> Option<std::rc::Rc<super::property_map::Shared>> {
     use super::property_map::Shared;
     use std::rc::Rc;
-    fn has_reference(value: &Json) -> bool {
-        match value {
-            Json::Object(object) => {
-                object.contains_key("$ref") || object.contains_key("$instance_handle") || object.values().any(has_reference)
-            }
-            Json::Array(items) => items.iter().any(has_reference),
-            _ => false,
-        }
-    }
     let default = |key: &str| defaults.and_then(|d| d.get(key)).and_then(|record| record.get("value"));
     let candidate: Vec<(&String, &Json)> = properties
         .iter()
-        .filter(|(key, value)| default(key) != Some(*value) && !has_reference(value))
+        .filter(|(key, value)| default(key) != Some(*value) && !clone_has_reference(value))
         .collect();
     if candidate.is_empty() {
         return None;
@@ -7410,6 +7428,7 @@ pub fn clone_instance_tree(
                 .with_node(source_id, Node::clone)
                 .ok_or_else(|| mlua::Error::RuntimeError("clone source disappeared".into()))?
         };
+        let plain = plain_part_defaults(&original);
         let mut properties = if let Some(projected) = &original.projected {
             match projected
                 .section("properties")
@@ -7418,8 +7437,11 @@ pub fn clone_instance_tree(
                 ReadOnlyField::Value(Json::Object(map)) => map,
                 _ => JsonMap::new(),
             }
+        } else if plain.is_some() {
+            original.properties.local_map()
         } else {
-            // Clone keeps its earlier full-map semantics (defaults copied).
+            // Received, hidden, shared and special-class defaults still
+            // participate in the full clone path.
             original.properties.to_map()
         };
         // What the clone reads below its own values: a received source's
@@ -7469,6 +7491,10 @@ pub fn clone_instance_tree(
         // from its source from `layer`, or else shares them with the other
         // clones of that source; it owns only the values that differ.
         let properties = match layer {
+            None if plain.is_some() => {
+                let shared = clone_shared_values(source_id, &properties, defaults);
+                super::property_map::PropertyMap::from_clone_delta(properties, plain.unwrap(), shared)
+            }
             Some(layer) => super::property_map::PropertyMap::from_full_sharing(properties, defaults, layer),
             None => match clone_shared_values(source_id, &properties, defaults) {
                 Some(shared) => super::property_map::PropertyMap::from_full_sharing(properties, defaults, shared),
@@ -9899,6 +9925,50 @@ mod nodemap_fast_path_tests {
     use super::*;
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};
+
+    #[test]
+    fn plain_part_templates_match_the_full_clone_path() -> mlua::Result<()> {
+        use crate::rust_host::property_map::PropertyMap;
+        let ctx = Rc::new(RefCell::new(World::from_snapshot(&json!({"version":1,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game","parent":null},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"}
+        ],"services":{"Workspace":"ws"}}), None).unwrap()));
+        let lua = Lua::new();
+        crate::rust_host::install_bindings(&lua, &ctx)?;
+        let part: Value = lua.load(r#"
+            local p = Instance.new("Part", workspace)
+            p.Name = "Template"
+            p.Anchored = true
+            p.CFrame = CFrame.new(2,3,4) * CFrame.Angles(0,0.4,0)
+            p.Material = Enum.Material.Slate
+            p:SetAttribute("Count",123)
+            return p
+        "#).eval()?;
+        let id = instance_id(&part).unwrap();
+        for i in 0..3 {
+            match i {
+                1 => set_property(&lua, &ctx, &id, "Anchored", json!(false))?,
+                2 => { ctx.borrow_mut().nodes.get_mut(&id).unwrap().properties.remove("CanTouch"); }
+                _ => {}
+            }
+            let copy = instance_id(&clone_instance(&lua, &ctx, &id)?).unwrap();
+            let w = ctx.borrow();
+            let source = &w.nodes[&id];
+            assert_eq!(plain_part_defaults(source).is_some(), i < 2);
+            let mut all = source.properties.to_map();
+            all.extend(source.local_overrides.to_map());
+            all.remove("Name");
+            all.remove("Parent");
+            let expected = PropertyMap::from_full(all, source.properties.defaults());
+            let cloned = &w.nodes[&copy];
+            assert_eq!(cloned.properties.to_map(), expected.to_map());
+            assert_eq!(cloned.properties.local_map(), expected.local_map());
+            assert_eq!(cloned.attributes, source.attributes);
+            assert_eq!(cloned.name, source.name);
+            assert!(cloned.parent.is_none());
+        }
+        Ok(())
+    }
 
     #[test]
     fn shared_startup_shares_node_order_arcs_and_keeps_live_set_and_attribute_reads_lazy() {

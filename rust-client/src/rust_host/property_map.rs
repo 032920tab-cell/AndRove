@@ -189,6 +189,32 @@ impl PropertyMap {
         self.shared.as_ref()
     }
 
+    /// Like `from_full_sharing`, but the inherited constructor defaults
+    /// were never expanded. The caller supplies all non-default properties,
+    /// including overrides and remapped references. Header keys are omitted
+    /// from every clone, even if they are listed in the catalog.
+    pub(super) fn from_clone_delta(
+        delta: JsonMap,
+        defaults: &'static JsonMap,
+        shared: Option<Rc<Shared>>,
+    ) -> Self {
+        let catalog = default_index(defaults);
+        let mut hidden: Vec<_> = ["Name", "Parent"].into_iter()
+            .filter(|key| catalog.contains_key(key)).map(str::to_owned).collect();
+        if let Some(shared) = &shared {
+            for key in shared.keys() {
+                if !delta.contains_key(key) && !hidden.contains(key) {
+                    hidden.push(key.clone());
+                }
+            }
+        }
+        let own = delta.into_iter().filter(|(key, value)| {
+            !shared.as_ref().and_then(|base| base.holds(key, value))
+                .unwrap_or_else(|| catalog.get(key.as_str()).copied() == Some(value))
+        }).collect();
+        Self { own, defaults: Some(defaults), shared, hidden: hidden.into_boxed_slice() }
+    }
+
     fn push_hidden(&mut self, key: &str) {
         let mut hidden = std::mem::take(&mut self.hidden).into_vec();
         hidden.reserve_exact(1);
