@@ -6,7 +6,7 @@ const esbuild=require('../../ui/node_modules/esbuild');
 const root=path.resolve(__dirname,'../../ui');
 function load(source){const result=esbuild.buildSync({entryPoints:[path.join(root,source)],bundle:true,platform:'node',format:'cjs',write:false,logLevel:'silent'});const module=new Module(path.join(root,'renderer-test.cjs'));module.filename=path.join(root,'renderer-test.cjs');module.paths=Module._nodeModulePaths(root);module._compile(result.outputFiles[0].text,module.filename);return module.exports;}
 const {createWorldRenderer}=load('world-renderer-factory.js');
-const {clipTriangle,rasterTriangle,sampleTexture,packedColor,SoftwareWorldRenderer}=load('software-world-renderer.js');
+const {clipTriangle,rasterTriangle,sampleTexture,packedColor,SoftwareWorldRenderer,channel}=load('software-world-renderer.js');
 const THREE=load('node_modules/three/build/three.cjs');
 const {partShape,partOpacity,makeMaterial,decalMaterial,materialName,primitiveGeometries,PoseTrack,transformOf}=load('world-appearance.js');
 const {clothingFaces}=load('world-clothing.js');
@@ -129,6 +129,17 @@ test('software textures filter between texels in linear color and clamp their ed
     assert.deepEqual(sampleTexture(map,.5,.5),[.5,.5,0,1]);
     assert.deepEqual(sampleTexture(map,0,.5),[1,0,0,1]);
     map.wrapS=1000;assert.deepEqual(sampleTexture(map,0,.5),[.5,.5,0,1]);
+});
+test('software sRGB matches direct encoding across dark gradients and rounding boundaries',()=>{
+    const encode=v=>Math.round(Math.max(0,Math.min(1,v<=.0031308?12.92*v:1.055*v**(1/2.4)-.055))*255);
+    for(let i=-1;i<=65536;i++){
+        const v=i/65535;
+        assert.equal(channel(v),encode(v));
+    }
+    for(let n=0;n<255;n++){
+        const u=(n+.5)/255,boundary=u<=.04045?u/12.92:((u+.055)/1.055)**2.4;
+        for(const delta of [-1e-10,1e-10])assert.equal(channel(boundary+delta),encode(boundary+delta));
+    }
 });
 test('SurfaceAppearance uses its PBR maps and preserves the part under overlay alpha',()=>{
     const texture=new THREE.DataTexture(new Uint8Array([255,0,0,0]),1,1);
@@ -299,4 +310,69 @@ test('compact indexed meshes keep seam records, signed normals and alpha and rej
     packet.writeUInt16LE(0,116);packet.writeUInt16LE(60000,2);assert.equal(decode(),null);
     packet.writeUInt16LE(6,2);packet.writeFloatLE(NaN,4);assert.equal(decode(),null);
     assets.dispose();
+});
+
+test('continuous texture edits make progress with one decode at a time and end on the latest pixels',async t=>{
+    const waiting=[],closed=[],updates=[];
+    const id='local:editable:5';
+    const sample='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+x5ZkAAAAASUVORK5CYII=';
+    const frame=i=>({[id]:sample.replace('8/x8','8/'+String(i).padStart(2,'0'))});
+    const origDocument=global.document,origBitmap=global.createImageBitmap;
+    t.after(()=>{global.document=origDocument;global.createImageBitmap=origBitmap;});
+    global.createImageBitmap=()=>new Promise(resolve=>waiting.push(i=>resolve({
+        width:1,height:1,index:i,close(){closed.push(i);}
+    })));
+    global.document={createElement:()=>({getContext:()=>{
+        let pixel;
+        return {drawImage(b){pixel=b.index;},getImageData:()=>({data:new Uint8ClampedArray([pixel,0,0,255])})};
+    }})};
+    const assets=new EditableAssets(()=>updates.push(assets.entries.get('image:'+id).value.image.data[0]));
+    const tick=()=>new Promise(resolve=>setImmediate(resolve));
+    assets.get('image',frame(0),id);
+    for(let i=1;i<=8;i++){
+        assets.get('image',frame(i),id);
+        assert.equal(waiting.length,1);
+        waiting.shift()(i-1);
+        await tick();
+    }
+    const intermediate=updates.length;
+    waiting.shift()(8);await tick();
+    assert.ok(intermediate>=2,'painting froze until all edits stopped');
+    assert.equal(updates.at(-1),8);
+    assert.deepEqual(updates,[...new Set(updates)].sort((a,b)=>a-b));
+    assert.deepEqual(closed,[0,1,2,3,4,5,6,7,8]);
+    assert.equal(assets.bytes,4);
+    assets.dispose();
+    assert.equal(assets.bytes,0);
+});
+
+test('software and shader paths keep emissive lighting under the mask, multiplied by tint and albedo',()=>{
+    const canvas=new Canvas(),renderer=new SoftwareWorldRenderer({canvas});renderer.setSize(120,120);
+    const camera=new THREE.OrthographicCamera(-1,1,1,-1,.1,10);camera.position.z=2;
+    const scene=new THREE.Scene();
+    scene.userData.lighting={sky:new THREE.Color(0,0,0),ground:new THREE.Color(0,0,0),sun:new THREE.Color(0,0,0),exposure:1};
+    const mask=new THREE.DataTexture(new Uint8Array([0,0,0,255,128,128,128,255,255,255,255,255]),3,1);
+    const color=new THREE.DataTexture(new Uint8Array([255,255,255,255]),1,1);
+    const geometry=new THREE.PlaneGeometry(2,2);
+    for(const hasColor of [false,true]){
+        const material=makeMaterial({appearance:{emissiveStrength:1,emissiveTint:{$color3:[0,1,0]}}},null,null,
+            {emissive:mask,color:hasColor?color:null});
+        const part=new THREE.Mesh(geometry,material);
+        scene.add(part);
+        renderer.render(scene,camera);
+        const pixel=x=>[...canvas.image.data.slice((60*120+x)*4,(60*120+x)*4+3)];
+        assert.deepEqual(pixel(8),[0,0,0]);
+        assert.deepEqual(pixel(112),[0,255,0]);
+        const half=pixel(60);
+        assert.ok(half[1]>=185&&half[1]<194,JSON.stringify(half));
+        assert.equal(half[0]+half[2],0);
+        if(hasColor)color.image.data[1]=0;else material.color.setRGB(1,0,1);
+        renderer.render(scene,camera);
+        assert.deepEqual(pixel(112),[0,0,0]);
+        const shader={uniforms:{},fragmentShader:'#include <common>\n#include <map_fragment>\n#include <color_fragment>\n#include <emissivemap_fragment>'};
+        material.onBeforeCompile(shader);
+        assert.match(shader.fragmentShader,/totalEmissiveRadiance\s*\*=\s*diffuseColor\.rgb/);
+        scene.remove(part);material.dispose();
+    }
+    geometry.dispose();color.dispose();mask.dispose();renderer.dispose();
 });

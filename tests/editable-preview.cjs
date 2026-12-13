@@ -35,7 +35,7 @@ async function run(){
                     ctx.drawImage(source,Math.floor(source.width/2),Math.floor(source.height/2),1,1,0,0,1,1);
                     return [...ctx.getImageData(0,0,1,1).data];
                 };
-                const seen=[];
+                const seen=[],masked=[];
                 try{
                     for(const [i,frame] of frames.entries()){
                         viewer.frame({...frame,camera});
@@ -55,14 +55,46 @@ async function run(){
                         }
                         seen.push({i,ok,center,icon});
                     }
+                    // Isolate emission in darkness. Use real red and green
+                    // PNGs from the fixture as full and zero red-channel masks.
+                    const id=frames[0].gui[0].localImage;
+                    const black={$color3:[0,0,0]};
+                    const lighting={ClockTime:0,Brightness:0,Ambient:black,OutdoorAmbient:black,GlobalShadows:false};
+                    const part=structuredClone(frames[0].parts[0]);
+                    delete part.mesh.localTexture;
+                    const colorId='local:editable:999';
+                    const appearance={emissiveTint:{$color3:[0,1,0]},emissiveStrength:1,localMaps:{emissive:id}};
+                    part.appearance=appearance;
+                    for(const [mask,albedo,bright] of [[0,null,true],[1,null,false],[0,1,true],[0,0,false]]){
+                        const localImages={...frames[mask].localImages};
+                        if(albedo!==null){
+                            localImages[colorId]=frames[albedo].localImages[id];
+                            appearance.localMaps.color=colorId;
+                        }
+                        viewer.frame({...frames[0],parts:[part],lighting,camera,localImages});
+                        let pixel,consecutive=0;
+                        const until=performance.now()+3000;
+                        while(performance.now()<until&&consecutive<3){
+                            await new Promise(requestAnimationFrame);
+                            pixel=sample(canvas);
+                            // ACES filmic compresses linear (0,1,0) into
+                            // sRGB (147,228,89); software only applies sRGB.
+                            const expected=bright?(backend==='webgl'?[147,228,89]:[0,255,0]):[0,0,0];
+                            const good=expected.every((v,i)=>Math.abs(pixel[i]-v)<=5);
+                            consecutive=good?consecutive+1:0;
+                        }
+                        masked.push({mask,albedo,bright,pixel,ok:consecutive>=3});
+                    }
+                    if(backend!==viewer.backend)throw Error('Renderer changed during smoke test');
                 }finally{viewer.dispose();entry.element.replaceChildren();}
-                return {backend,requests,seen,remaining:world.children.length};
+                return {backend,requests,seen,masked,remaining:world.children.length};
             },{frames,forceSoftware});
             console.log(JSON.stringify(receipt));
             assert.equal(receipt.remaining,0);
             assert.deepEqual(receipt.requests,[]);
             assert.deepEqual(failures,[]);
             assert.ok(receipt.seen.every(f=>f.ok),'pixel mismatch: '+receipt.backend);
+            assert.ok(receipt.masked.every(f=>f.ok),'masked light mismatch: '+receipt.backend);
         }
     }finally{await browser.close();}
 }

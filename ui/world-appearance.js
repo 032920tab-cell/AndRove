@@ -105,6 +105,18 @@ export function makeMaterial(part,map=null,procedural=null,maps={}) {
             };
             material.customProgramCacheKey=()=>`rove-appearance-${overlay?'overlay':'transparency'}-v1`;
         }
+        if(maps.emissive){
+            // Roblox adds masked light before multiplying by the albedo.
+            // Three normally adds emissive radiance independently of color.
+            const compile=material.onBeforeCompile.bind(material);
+            const program=material.customProgramCacheKey();
+            material.onBeforeCompile=(shader,renderer)=>{
+                compile(shader,renderer);
+                shader.fragmentShader=shader.fragmentShader.replace('#include <emissivemap_fragment>',
+                    '#include <emissivemap_fragment>\n totalEmissiveRadiance *= diffuseColor.rgb;');
+            };
+            material.customProgramCacheKey=()=>program+'-masked-light-v1';
+        }
     }
     return material;
 }

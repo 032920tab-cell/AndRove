@@ -80,7 +80,7 @@ function geometryFor(attributes,colors,translucent,faces=null) {
     return geometry;
 }
 
-async function decodeImage(data) {
+async function decodeImage(data,shouldRead) {
     if(data.length>320*1024||!data.startsWith('iVBORw0KGgo'))return null;
     const png=bytes(data);
     if(png.length<33)return null;
@@ -88,7 +88,7 @@ async function decodeImage(data) {
     if(view.getUint32(12)!==0x49484452||!w||!h||w>1024||h>1024)return null;
     const bitmap=await createImageBitmap(new Blob([png],{type:'image/png'}));
     try {
-        if(bitmap.width!==w||bitmap.height!==h)return null;
+        if(bitmap.width!==w||bitmap.height!==h||!shouldRead())return null;
         const canvas=document.createElement('canvas');
         canvas.width=w;canvas.height=h;
         const context=canvas.getContext('2d');
@@ -181,12 +181,18 @@ export class EditableAssets {
     }
     async load(key,entry) {
         entry.pending=true;
-        // Coalesce edits during decode; never let an older result win.
+        // One decoder per image. Skip an obsolete result during a short
+        // burst, but keep displaying progress during continuous painting.
+        // The single in-flight decode guarantees publications stay ordered.
+        let skipped=false;
         while(this.entries.get(key)===entry) {
             const data=entry.data;
-            const value=await decodeImage(data).catch(()=>null);
+            const value=await decodeImage(data,()=>this.entries.get(key)===entry&&(skipped||data===entry.data)).catch(()=>null);
             if(this.entries.get(key)!==entry){value?.dispose();return;}
-            if(data!==entry.data){value?.dispose();continue;}
+            const superseded=data!==entry.data;
+            if(superseded&&(!skipped||!value)){
+                skipped=true;value?.dispose();continue;
+            }
             const size=value?.image.data.byteLength||0;
             this.release(entry);
             if(this.bytes+size<=32*1024*1024){
@@ -194,9 +200,10 @@ export class EditableAssets {
             }else{
                 value?.dispose();entry.value=null;entry.size=0;
             }
-            entry.pending=false;
+            skipped=false;
+            entry.pending=superseded;
             this.onChange();
-            return;
+            if(!superseded)return;
         }
     }
     end(){
