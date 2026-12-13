@@ -313,6 +313,13 @@ impl Overrides {
         }
     }
 
+    /// A lookup that distinguishes an absent override from an unpacked
+    /// value without serializing packed vectors or searching twice.
+    pub(crate) fn vector_or_raw(&self, key: &str) -> Option<Result<Vec3, &Json>> {
+        let field = self.fields.get(key)?;
+        Some(field.numbers().ok_or_else(|| field.json()))
+    }
+
     pub(crate) fn packed_vector(&self, key: &str) -> Option<Vec3> {
         self.fields.get(key)?.numbers()
     }

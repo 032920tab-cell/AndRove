@@ -15,7 +15,7 @@ pub(super) mod targets;
 pub(super) struct State {
     ik: ik::Results,
     owned: BTreeMap<String, CFrameValue>,
-    owned_numbers: BTreeMap<(String, String), f64>,
+    owned_numbers: FaceValues,
     last_error: Option<String>,
     /// Each playing Animator's rig from earlier frames (see `CachedRig`).
     rigs: RefCell<HashMap<String, CachedRig>>,
@@ -349,6 +349,17 @@ fn identity() -> CFrameValue {
     CFrameValue::new([0.; 3], [1., 0., 0., 0., 1., 0., 0., 0., 1.])
 }
 fn blend(contributions: &mut [Contribution]) -> mlua::Result<CFrameValue> {
+    if let [single] = contributions {
+        if single.weight >= 1. && single.weight.is_finite() {
+            // One fully weighted input is its own sign reference. Preserve
+            // quaternion validation and the final normalization of the mix.
+            let q = cframe::matrix_quat(single.frame.rotation)?;
+            return Ok(CFrameValue::new(
+                single.frame.position.map(|v| 0. + v),
+                cframe::quat_matrix(cframe::quat_unit(q.map(|v| 0. + v))?),
+            ));
+        }
+    }
     contributions.sort_by_key(|v| std::cmp::Reverse(v.priority));
     let mut effective = Vec::with_capacity(contributions.len() + 1);
     let mut remaining = 1.;
@@ -402,6 +413,32 @@ fn blend(contributions: &mut [Contribution]) -> mlua::Result<CFrameValue> {
     ))
 }
 
+type FaceValues = BTreeMap<(Rc<str>, String), f64>;
+
+// Most channels have one track. Store its sample in the map, and only
+// allocate a list for tracks that actually overlap. Preserve insertion
+// order, including equal-priority tracks, for stable floating-point sums.
+enum FaceMix {
+    Single(NumberContribution),
+    Multiple(Vec<NumberContribution>),
+}
+
+impl FaceMix {
+    fn push(&mut self, next: NumberContribution) {
+        match self {
+            Self::Single(first) => *self = Self::Multiple(vec![*first, next]),
+            Self::Multiple(items) => items.push(next),
+        }
+    }
+    fn value(&mut self) -> f64 {
+        match self {
+            Self::Single(first) => blend_numbers(std::slice::from_mut(first)),
+            Self::Multiple(items) => blend_numbers(items),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct NumberContribution {
     priority: i32,
     value: f64,
@@ -455,11 +492,11 @@ fn current_number_is(ctx: &WorldRef, id: &str, key: &str, expected: f64) -> bool
 struct Plan {
     ik: ik::Results,
     targets: Vec<(String, CFrameValue)>,
-    numbers: Vec<(String, String, f64)>,
+    numbers: Vec<(Rc<str>, String, f64)>,
     /// The rigs whose joint ends guard this evaluation (see `guards`).
     guard_rigs: Vec<Rc<Rig>>,
     owned: BTreeMap<String, CFrameValue>,
-    owned_numbers: BTreeMap<(String, String), f64>,
+    owned_numbers: FaceValues,
 }
 /// The frame's maps are rebuilt every frame; their order is never used (see the sorts
 /// below), so a fast hasher serves.
@@ -510,7 +547,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
         _ => FrameMap::default(),
     };
     let mut contributions: FrameMap<Rc<str>, Vec<Contribution>> = FrameMap::default();
-    let mut number_contributions: FrameMap<(Rc<str>, String), Vec<NumberContribution>> =
+    let mut number_contributions: FrameMap<(Rc<str>, String), FaceMix> =
         FrameMap::default();
     let mut used_rigs: Vec<Rc<Rig>> = Vec::new();
     let mut work = 0usize;
@@ -554,7 +591,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                 frame = CFrameValue::new(frame.position.map(|v| v * scale), frame.rotation);
             }
             for id in targets {
-                if !contributions.contains_key(id) && contributions.len() >= 4096 {
+                if contributions.len() >= 4096 && !contributions.contains_key(id) {
                     return Err(err("animation frame exceeds 4096 targets"));
                 }
                 work += 1;
@@ -587,7 +624,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
             let (value, weight) = channel.sample(t.position)?;
             for id in targets {
                 let target = (Rc::clone(id), property.clone());
-                if !number_contributions.contains_key(&target) && number_contributions.len() >= 4096
+                if number_contributions.len() >= 4096 && !number_contributions.contains_key(&target)
                 {
                     return Err(err("animation frame exceeds 4096 targets"));
                 }
@@ -595,14 +632,14 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                 if work > 65_536 {
                     return Err(err("animation frame exceeds 65536 channel evaluations"));
                 }
-                number_contributions
-                    .entry(target)
-                    .or_default()
-                    .push(NumberContribution {
-                        priority: if t.priority == 1000 { -1 } else { t.priority },
-                        value,
-                        weight: weight * t.weight,
-                    });
+                let sample = NumberContribution {
+                    priority: if t.priority == 1000 { -1 } else { t.priority },
+                    value,
+                    weight: weight * t.weight,
+                };
+                number_contributions.entry(target)
+                    .and_modify(|mix| mix.push(sample))
+                    .or_insert(FaceMix::Single(sample));
             }
         }
     }
@@ -628,8 +665,8 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
     cache.retain(|animator, _| rigs.contains_key(animator));
     drop(cache);
     let mut desired_numbers = BTreeMap::new();
-    for ((id, key), mut contributions) in number_contributions {
-        desired_numbers.insert((String::from(&*id), key), blend_numbers(&mut contributions));
+    for (target, mut contributions) in number_contributions {
+        desired_numbers.insert(target, contributions.value());
     }
     let mut targets = desired
         .iter()
@@ -637,7 +674,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
         .collect::<Vec<_>>();
     let mut numbers = Vec::new();
     for (pair @ (id, key), value) in &desired_numbers {
-        if numbers_known && !touched.contains_key(id.as_str())
+        if numbers_known && !touched.contains_key(id.as_ref())
             && store.animation_poses.owned_numbers.get(pair) == Some(value)
         {
             continue;

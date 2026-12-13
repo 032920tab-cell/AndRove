@@ -4217,6 +4217,25 @@ pub(crate) fn local_data<'a>(world: &'a World, id: &str) -> Option<&'a NodeData>
         .or_else(|| entry.overlay_data())
 }
 
+/// Read the local state and ownership of a candidate physics part together.
+/// A received part with a write overlay needs no expanded wrapper here.
+pub(crate) fn local_part_data<'a>(
+    world: &'a World,
+    id: &str,
+    require_live: bool,
+) -> Option<(&'a NodeData, bool)> {
+    let entry = world.nodes.entry(id)?;
+    let chain = class_chain(entry.class_name());
+    if (require_live && entry.destroyed())
+        || !chain.iter().any(|c| c == "BasePart")
+        || chain.iter().any(|c| c == "Terrain")
+    {
+        return None;
+    }
+    let data = entry.full_node().and_then(|n| n.data.as_deref()).or_else(|| entry.overlay_data())?;
+    Some((data, entry.server_owned()))
+}
+
 /// The value the world itself holds for `key`, a script-set one first.
 pub(crate) fn stored_property(ctx: &WorldRef, id: &str, key: &str) -> Option<Json> {
     let (set, held) = stored_parts(&ctx.borrow(), id, key);

@@ -178,6 +178,40 @@ fn explicit_part_targets_follow_the_live_incoming_joint() {
 }
 
 #[test]
+fn one_track_fast_path_matches_general_mix_bit_for_bit() {
+    for angle in [0., -0.31, 1.57, std::f64::consts::PI, 4.5] {
+        let (s, c) = angle.sin_cos();
+        let frame = CFrameValue::new(
+            [-0., 1.25, -2.71],
+            [1., 0., 0., 0., c, -s, 0., s, c],
+        );
+        for weight in [1., 1.5, 5.] {
+            let sample = || Contribution { priority: 2, frame: frame.clone(), weight };
+            let quick = blend(&mut [sample()]).unwrap();
+            let reference = blend(&mut [
+                sample(),
+                Contribution { priority: 1, frame: identity(), weight: 1. },
+            ]).unwrap();
+            assert_eq!(quick.position.map(f64::to_bits), reference.position.map(f64::to_bits));
+            assert_eq!(quick.rotation.map(f64::to_bits), reference.rotation.map(f64::to_bits));
+        }
+    }
+}
+
+#[test]
+fn inline_face_mix_promotes_without_losing_track_order_or_weights() {
+    let channel = |priority, value, weight| NumberContribution { priority, value, weight };
+    let mut tracks = vec![channel(0, 0.2, 0.7)];
+    let mut mix = FaceMix::Single(tracks[0]);
+    assert_eq!(mix.value(), blend_numbers(&mut tracks.clone()));
+    for next in [channel(2, 0.63, 0.4), channel(2, 0.1, 0.35), channel(2, 1., 0.9)] {
+        tracks.push(next);
+        mix.push(next);
+        assert_eq!(mix.value().to_bits(), blend_numbers(&mut tracks.clone()).to_bits());
+    }
+}
+
+#[test]
 fn steady_face_channels_respect_external_edits_and_release_only_their_values() {
     let (lua, ctx) = setup();
     let mut value = clip(2.);

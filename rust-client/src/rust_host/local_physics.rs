@@ -1485,41 +1485,9 @@ fn harvest_activity(
     }
 
     if state.last_mutations_stamp != mutations_stamp && mutations_stamp.1 > 0 {
-        let candidate_ids: Vec<String> = {
-            let w = ctx.borrow();
-            if let Some(rows) = w.effects.get("mutations").and_then(Json::as_array) {
-                if rows.len() <= 512 {
-                    rows.iter()
-                        .filter_map(|r| r.get("id").and_then(Json::as_str).map(str::to_owned))
-                        .collect()
-                } else {
-                    // Only the mutated nodes, each once: scanning the whole
-                    // world whenever a frame had many mutations (every frame
-                    // of an animated game) was a sixth of a live client's CPU.
-                    let mut seen = std::collections::HashSet::<&str, foldhash::fast::RandomState>::default();
-                    rows.iter()
-                        .filter_map(|r| r.get("id").and_then(Json::as_str))
-                        .filter(|id| seen.insert(id))
-                        .filter(|id| {
-                            w.nodes.peek(id).is_some_and(|n| !n.destroyed && has_active_local_velocity_on_node(n))
-                        })
-                        .map(str::to_owned)
-                        .collect()
-                }
-            } else {
-                Vec::new()
-            }
-        };
-        for id in candidate_ids {
-            if excluded_root == Some(id.as_str()) {
-                continue;
-            }
-            if world::is_a(ctx, &id, "BasePart")
-                && !world::is_a(ctx, &id, "Terrain")
-                && part_has_active_local_velocity(ctx, &id)
-            {
-                state.active_roots.insert(id);
-            }
+        let w = ctx.borrow();
+        if let Some(rows) = w.effects.get("mutations").and_then(Json::as_array) {
+            wake_mutated_parts(&w, rows, excluded_root, &mut state.active_roots);
         }
     }
 
@@ -1606,15 +1574,45 @@ fn humanoid_has_local_intent(ctx: &world::WorldRef, hid: &str) -> bool {
 
 // A velocity probe should not pin a second JSON copy of every moving
 // body's velocities. An invalid override still masks any stored value.
+fn wake_mutated_parts(
+    w: &world::World,
+    rows: &[Json],
+    excluded: Option<&str>,
+    active: &mut HashSet<String>,
+) {
+    // A pose journals four fields in sequence, but we examine the final
+    // velocity, not the field values in the log. Collapse those runs before
+    // any node or set lookup. Keep small frames allocation-free when idle
+    // and the large journal's deduplication and live-node filter.
+    let large = rows.len() > 512;
+    let mut seen = std::collections::HashSet::<&str, foldhash::fast::RandomState>::default();
+    let mut last = None;
+    for id in rows.iter().filter_map(|r| r.get("id").and_then(Json::as_str)) {
+        if last == Some(id) {
+            continue;
+        }
+        last = Some(id);
+        if excluded == Some(id) || (large && !seen.insert(id)) {
+            continue;
+        }
+        let Some((data, server_owned)) = world::local_part_data(w, id, large) else { continue };
+        if (!server_owned || data.local_revision != 0) && has_velocity(data, server_owned)
+            && !active.contains(id)
+        {
+            active.insert(id.to_owned());
+        }
+    }
+}
+
 fn has_velocity(data: &world::NodeData, server_owned: bool) -> bool {
     ["AssemblyLinearVelocity", "AssemblyAngularVelocity"].iter().any(|key| {
-        let fields = &data.local_overrides;
-        fields.packed_vector(key).or_else(|| {
-            let value = fields.get(key).or_else(|| {
-                if server_owned { None } else { data.properties.get(key) }
-            });
-            parse_vec3_any(value)
-        }).is_some_and(non_zero_vec3)
+        let velocity = match data.local_overrides.vector_or_raw(key) {
+            Some(Ok(v)) => Some(v),
+            Some(Err(value)) => parse_vec3_any(Some(value)),
+            None if server_owned => None,
+            None => parse_vec3_any(data.properties.get(key)),
+        };
+        velocity.is_some_and(non_zero_vec3)
     })
 }
 
@@ -6158,6 +6156,43 @@ mod tests {
     use super::*;
     use crate::rust_host::{frame_phases, scheduler};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn repeated_pose_rows_wake_only_parts_with_current_local_motion() {
+        let (_lua, ctx, _sched) = setup_world(vec![
+            json!({"id":"moving","class_name":"MeshPart","parent":"ws"}),
+            json!({"id":"rotating","class_name":"Part","parent":"ws","server_owned":true}),
+            json!({"id":"still","class_name":"Part","parent":"ws"}),
+            json!({"id":"remote","class_name":"Part","parent":"ws","server_owned":true,
+                "properties":{"AssemblyLinearVelocity":{"$vector3":[8.,0.,0.]}}}),
+            json!({"id":"joint","class_name":"Motor6D","parent":"moving"}),
+        ]);
+        let mut w = ctx.borrow_mut();
+        for (id, key, value) in [
+            ("moving", "AssemblyLinearVelocity", json!({"$vector3":[1.,0.,0.]})),
+            ("rotating", "AssemblyAngularVelocity", json!({"$vector3":[0,1,0]})),
+            ("still", "AssemblyLinearVelocity", json!({"$vector3":[0.,0.,0.]})),
+            ("joint", "AssemblyLinearVelocity", json!({"$vector3":[1.,2.,3.]})),
+        ] {
+            let data = w.nodes.data_mut(id).unwrap();
+            data.local_overrides.insert(key.into(), value);
+            data.local_revision = 1;
+        }
+        let mut rows = Vec::new();
+        for id in ["moving", "still", "moving", "remote", "rotating", "joint", "unknown"] {
+            for field in ["CFrame", "Orientation", "Position", "Rotation"] {
+                rows.push(json!({"id":id,"property":field}));
+            }
+        }
+        for n in [rows.len(), 512, 513, 4000] {
+            rows.resize(n, json!({"id":"still"}));
+            let mut active = HashSet::new();
+            wake_mutated_parts(&w, &rows, Some("rotating"), &mut active);
+            assert_eq!(active, HashSet::from(["moving".to_owned()]));
+            wake_mutated_parts(&w, &rows, None, &mut active);
+            assert_eq!(active, HashSet::from(["moving".to_owned(), "rotating".to_owned()]));
+        }
+    }
 
     #[test]
     fn pose_updates_reuse_arrays_and_replace_other_encodings_without_changing_revisions() {
