@@ -292,7 +292,14 @@ fn commit(lua: &Lua, ctx: &WorldRef, id: &str, next: Data) -> mlua::Result<()> {
     }
     let old_len = old.len().ok();
     let new_len = next.len()?;
-    let row = json!({"kind":"curve_keys","id":id,"before":digest(ctx,id,&old)?,"old_length":old_len,"length":new_len,"data":next});
+    // Root -> peers shares the immutable curve state; the journal is only
+    // needed for ordered notifications. Actor -> root replays each edit and
+    // must still carry the command and its conflict fingerprint.
+    let mut row = json!({"kind":"curve_keys","id":id,"old_length":old_len,"length":new_len});
+    if world::uses_actor_namespace(ctx) {
+        row["before"] = Json::String(digest(ctx, id, &old)?);
+        row["data"] = serde_json::to_value(&next).map_err(mlua::Error::external)?;
+    }
     let revision = world::get_property_revision(ctx, id, "ValuesAndTimes");
     let mut state = ctx.borrow().curve_state.clone();
     state.entries.insert(
@@ -305,19 +312,13 @@ fn commit(lua: &Lua, ctx: &WorldRef, id: &str, next: Data) -> mlua::Result<()> {
     state.check()?;
     {
         let w = ctx.borrow();
-        let rows = w.effects.get("mutations").and_then(Json::as_array);
-        if rows.map_or(0, Vec::len) >= 4096 {
+        let rows = w.effects.get("mutations");
+        if rows.and_then(Json::as_array).map_or(0, Vec::len) >= 4096 {
             return Err(err("curve mutation journal row limit exceeded"));
         }
-        let existing = rows
-            .map_or(Ok(0), |r| serde_json::to_vec(r).map(|b| b.len()))
-            .map_err(mlua::Error::external)?;
-        if existing
-            + serde_json::to_vec(&row)
-                .map_err(mlua::Error::external)?
-                .len()
-            + 2
-            > JOURNAL_BYTES
+        let available = (JOURNAL_BYTES - 2).checked_sub(crate::json_bounds::encoded_len(&row));
+        if available
+            .is_none_or(|limit| rows.is_some_and(|r| !crate::json_bounds::encoded_within(r, limit)))
         {
             return Err(err("curve mutation journal byte limit exceeded"));
         }

@@ -1,7 +1,7 @@
 # editable animation curves
 
-The Rust host implements FloatCurve, RotationCurve, Vector3Curve and
-EulerRotationCurve, plus the mutable FloatCurveKey datatype. The official Luau VM
+The Rust host implements FloatCurve, RotationCurve, Vector3Curve,
+EulerRotationCurve and MarkerCurve, plus the mutable FloatCurveKey datatype. The official Luau VM
 runs the scripts; curve storage and sampling stay in Rust.
 
 FloatCurve and RotationCurve support GetKeys, GetKeyAtIndex,
@@ -10,6 +10,13 @@ Length reports the number of keys. Input and returned keys are independent
 copies. SetKeys sorts keys by time and keeps the first input at each duplicate
 time; InsertKey replaces an existing key at the same time. Invalid edits leave
 the existing curve intact.
+
+MarkerCurve stores chronological string markers. InsertMarkerAtTime returns
+`{added, index}` and replaces the value at an existing float timestamp.
+GetMarkers and GetMarkerAtIndex return independent tables with `Time` and
+`Value` fields. RemoveMarkerAtIndex accepts an optional count and returns
+the number removed. Marker text is limited to 64 printable characters.
+Dictionary field casing and non-ASCII rules still need a Studio comparison.
 
 Scalar samples support Constant, Linear and cubic Hermite segments. Cubic
 tangents are slopes scaled by the segment duration; an unassigned tangent is
@@ -27,7 +34,9 @@ using RotationOrder; all six orders are implemented.
 Cloning shares immutable key storage until an edit replaces it. Actor changes
 carry a fingerprint of the curve they edited, so stale edits cannot overwrite a
 newer root change. Clone creation records preserve the keys at clone time, and
-Length notifications run after the new keys are committed.
+Length notifications run after the new keys are committed. Peers read root
+keys from the shared state, so root change records contain lengths, not another
+copy of every key. Actor-to-root records still include the edited data.
 
 Limits: 16,384 keys per curve, 8 MiB of accounted curve storage per world, and the
 existing 1 MiB / 4,096-row mutation journal boundary. Inputs must be finite and
@@ -46,4 +55,5 @@ API references: [FloatCurve](https://create.roblox.com/docs/reference/engine/cla
 [RotationCurve](https://create.roblox.com/docs/reference/engine/classes/RotationCurve),
 [Vector3Curve](https://create.roblox.com/docs/reference/engine/classes/Vector3Curve),
 [EulerRotationCurve](https://create.roblox.com/docs/reference/engine/classes/EulerRotationCurve),
+[MarkerCurve](https://create.roblox.com/docs/reference/engine/classes/MarkerCurve),
 [FloatCurveKey](https://create.roblox.com/docs/reference/engine/datatypes/FloatCurveKey).

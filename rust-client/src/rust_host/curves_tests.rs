@@ -420,3 +420,78 @@ fn marker_records_reject_invalid_order_class_and_text() {
         assert!(import_state(&world, "marker", &record).is_err());
     }
 }
+
+#[test]
+fn root_marker_journal_records_changes_without_copying_all_previous_keys() {
+    let (lua, world, _) = setup();
+    let start = Instant::now();
+    lua.load(
+        r#"
+        local curve = Instance.new("MarkerCurve")
+        for i = 1, 144 do curve:InsertMarkerAtTime(i / 8, "footstep") end
+        assert(curve.Length == 144 and curve:GetMarkerAtIndex(144).Time == 18)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    let elapsed = start.elapsed();
+    let changes = rows(&world);
+    let bytes = serde_json::to_vec(&changes).unwrap().len();
+    eprintln!("144 marker edits: {elapsed:?}, {bytes} journal bytes");
+    assert_eq!(changes.last().unwrap()["length"], 144);
+    assert_eq!(changes.last().unwrap()["old_length"], 143);
+    assert!(bytes < 24 * 1024);
+}
+
+#[test]
+fn marker_journal_limit_is_atomic_and_actor_payloads_survive_replay() {
+    let (lua, root, _) = setup();
+    lua.load(
+        r#"
+        c = Instance.new("MarkerCurve", workspace)
+        c.Name = "Track"
+        c:InsertMarkerAtTime(1, "initial")
+    "#,
+    )
+    .exec()
+    .unwrap();
+    root.borrow_mut().effects.insert(
+        "mutations".into(),
+        json!([{"kind":"other","padding":"x".repeat(JOURNAL_BYTES)}]),
+    );
+    assert!(lua
+        .load("c:InsertMarkerAtTime(2, 'blocked')")
+        .exec()
+        .is_err());
+    lua.load("assert(c.Length == 1 and c:GetMarkerAtIndex(1).Value == 'initial')")
+        .exec()
+        .unwrap();
+    root.borrow_mut().effects.clear();
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let (alua, _) = vm(&actor);
+    alua.load(
+        r#"
+        local c = workspace.Track
+        c:InsertMarkerAtTime(1, "replaced")
+        c:InsertMarkerAtTime(2, "appended")
+        c:RemoveMarkerAtIndex(1)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    let journal = rows(&actor);
+    assert_eq!(journal.len(), 3);
+    assert!(journal
+        .iter()
+        .all(|r| r["before"].is_string() && r["data"]["kind"] == "Marker"));
+    let report =
+        actor_shadow::merge_actor_journal(&lua, &root, &actor, "worker", &journal).unwrap();
+    assert!(report.conflicts.is_empty());
+    assert_eq!(report.applied, 3);
+    lua.load("assert(c.Length == 1 and c:GetMarkerAtIndex(1).Value == 'appended')")
+        .exec()
+        .unwrap();
+    assert!(rows(&root)
+        .iter()
+        .all(|r| r.get("data").is_none() && r.get("before").is_none()));
+}
