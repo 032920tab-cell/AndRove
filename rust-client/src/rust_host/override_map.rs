@@ -4,6 +4,7 @@
 //! reuse that tree's arrays so a reader never observes a stale cache.
 use super::small_map::SmallMap;
 use serde_json::{json, Map, Value as Json};
+use std::borrow::Cow;
 use std::cell::OnceCell;
 
 type Vec3 = [f64; 3];
@@ -39,6 +40,9 @@ enum Field {
     Raw(Json),
     Frame(Box<Packed<Frame>>),
     Vector(Box<Packed<Vec3>>),
+    // Exact f32 triples fit alongside a lazy view in the existing slot.
+    // Wider values (e.g. solver velocities) are never rounded to fit.
+    Inline([f32; 3], OnceCell<Box<Json>>),
 }
 
 impl Field {
@@ -50,6 +54,9 @@ impl Field {
                 json!({"$cframe":{"position":position,"rotation":rotation}})
             }),
             Self::Vector(v) => v.encoded.get_or_init(|| json!({"$vector3":v.numbers})),
+            Self::Inline(xyz, cache) => {
+                cache.get_or_init(|| Box::new(json!({"$vector3":xyz.map(f64::from)})))
+            }
         }
     }
 }
@@ -94,9 +101,44 @@ fn fill<const N: usize>(array: &mut Json, values: [f64; N]) {
     }
 }
 
+// Borrow a fixed list of common fields. Arbitrary script keys are owned
+// by the instance, never added to a global pool.
+fn name(key: &str) -> Cow<'static, str> {
+    macro_rules! names {
+        ($($name:literal),*) => {
+            match key {
+                $($name => Cow::Borrowed($name),)*
+                _ => Cow::Owned(key.to_owned()),
+            }
+        }
+    }
+    names!(
+        "CFrame",
+        "Position",
+        "Orientation",
+        "Rotation",
+        "Size",
+        "Parent",
+        "Name",
+        "AssemblyLinearVelocity",
+        "AssemblyAngularVelocity",
+        "Anchored",
+        "Color",
+        "Transparency",
+        "CanCollide",
+        "CanTouch",
+        "CanQuery",
+        "Material",
+        "Shape",
+        "Value",
+        "Massless",
+        "CastShadow"
+    )
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct Overrides {
-    fields: SmallMap<Field>,
+    fields: SmallMap<Field, Cow<'static, str>>,
 }
 
 impl Overrides {
@@ -119,15 +161,17 @@ impl Overrides {
     pub fn remove(&mut self, key: &str) {
         self.fields.remove(key);
     }
-    pub fn keys(&self) -> impl Iterator<Item = &String> {
-        self.fields.keys()
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.fields.keys().map(AsRef::as_ref)
     }
-    pub fn iter(&self) -> impl Iterator<Item = (&String, &Json)> {
-        self.fields.iter().map(|(k, v)| (k, v.json()))
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Json)> {
+        self.fields.iter().map(|(k, v)| (k.as_ref(), v.json()))
     }
 
     pub fn to_map(&self) -> Map<String, Json> {
-        self.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        self.iter()
+            .map(|(k, v)| (k.to_owned(), v.clone()))
+            .collect()
     }
 
     pub(crate) fn packed_frame(&self) -> Option<Frame> {
@@ -140,13 +184,14 @@ impl Overrides {
     pub(crate) fn packed_vector(&self, key: &str) -> Option<Vec3> {
         match self.fields.get(key)? {
             Field::Vector(v) => Some(v.numbers),
+            Field::Inline(xyz, _) => Some(xyz.map(f64::from)),
             _ => None,
         }
     }
 
     pub fn insert(&mut self, key: String, value: Json) {
         if !self.pack(&key, &value) {
-            self.fields.insert(key, Field::Raw(value));
+            self.fields.insert(key.into(), Field::Raw(value));
         }
     }
 
@@ -154,7 +199,7 @@ impl Overrides {
     /// Avoid cloning it simply to unpack and free it.
     pub(crate) fn insert_ref(&mut self, key: &str, value: &Json) {
         if !self.pack(key, value) {
-            self.fields.insert(key.into(), Field::Raw(value.clone()));
+            self.fields.insert(name(key), Field::Raw(value.clone()));
         }
     }
 
@@ -199,15 +244,38 @@ impl Overrides {
     }
 
     pub(crate) fn write_vector(&mut self, key: &str, xyz: Vec3) {
-        if let Some(Field::Vector(v)) = self.fields.get_mut(key) {
+        let slot = self.fields.get_mut(key);
+        if let Some(Field::Vector(v)) = slot {
+            // Once upgraded by physics, keep the existing allocation.
             v.numbers = xyz;
             if let Some(json) = v.encoded.get_mut() {
                 fill(&mut json["$vector3"], xyz);
             }
-        } else {
-            self.fields
-                .insert(key.into(), Field::Vector(Packed::new(xyz)));
+            return;
         }
+        let small = xyz.map(|n| n as f32);
+        let fits = small.map(f64::from) == xyz;
+        if let Some(Field::Inline(old, cache)) = slot {
+            if let Some(json) = cache.get_mut() {
+                fill(&mut json["$vector3"], xyz);
+            }
+            if fits {
+                *old = small;
+            } else {
+                let v = Packed::new(xyz);
+                if let Some(json) = cache.take() {
+                    let _ = v.encoded.set(*json);
+                }
+                *slot.unwrap() = Field::Vector(v);
+            }
+            return;
+        }
+        let value = if fits {
+            Field::Inline(small, OnceCell::new())
+        } else {
+            Field::Vector(Packed::new(xyz))
+        };
+        self.fields.insert(name(key), value);
     }
 }
 
@@ -228,6 +296,30 @@ impl serde::Serialize for Overrides {
 mod tests {
     use super::*;
     const ID: [f64; 9] = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+
+    #[test]
+    fn inline_values_promote_without_rounding_or_reallocating_json() {
+        let mut f = Overrides::default();
+        let key = "AssemblyLinearVelocity";
+        f.write_vector(key, [1., 2., -0.]);
+        assert!(matches!(f.fields.get(key),Some(Field::Inline(_,cache)) if cache.get().is_none()));
+        let ptr = f[key]["$vector3"].as_array().unwrap().as_ptr();
+        assert!(f.packed_vector(key).unwrap()[2].is_sign_negative());
+        for xyz in [
+            [-4., 1., 0.1_f32 as f64],
+            [0.1, 0.2, 1. + f64::EPSILON],
+            [1., 2., 3.],
+        ] {
+            f.write_vector(key, xyz);
+            assert_eq!(f.packed_vector(key), Some(xyz));
+            assert_eq!(f[key]["$vector3"], json!(xyz));
+            assert_eq!(f[key]["$vector3"].as_array().unwrap().as_ptr(), ptr);
+        }
+        assert!(matches!(f.fields.get(key), Some(Field::Vector(_))));
+        assert!(matches!(f.fields.keys().next(), Some(Cow::Borrowed(_))));
+        f.insert_ref("UserDefined", &json!("test"));
+        assert!(matches!(f.fields.keys().last(), Some(Cow::Owned(_))));
+    }
 
     #[test]
     fn no_header_or_ordinary_property_growth() {

@@ -143,7 +143,7 @@ fn fork_state(world: &World) -> (Vec<String>, Vec<String>) {
                     node.destroyed,
                     node.server_owned,
                     node.local_revision,
-                    sorted(node.local_overrides.iter().map(|(k, v)| (k.clone(), v.to_string())).collect()),
+                    sorted(node.local_overrides.iter().map(|(k, v)| (k.to_owned(), v.to_string())).collect()),
                     sorted(node.properties.iter().map(|(k, v)| (k.clone(), v.to_string())).collect()),
                     sorted(node.attributes.iter().map(|(k, v)| (k.clone(), v.to_string())).collect()),
                     sorted(node.revisions.iter().map(|(k, v)| (k.clone(), v.to_string())).collect()),

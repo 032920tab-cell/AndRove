@@ -14,27 +14,27 @@ use serde_json::{Map, Value};
 type JsonMap = Map<String, Value>;
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct SmallMap<V = Value> {
-    entries: Box<[(String, V)]>,
+pub struct SmallMap<V = Value, K = String> {
+    entries: Box<[(K, V)]>,
 }
 
-impl<V> Default for SmallMap<V> {
+impl<V,K> Default for SmallMap<V,K> {
     fn default() -> Self {
         Self { entries: Box::default() }
     }
 }
 
-impl<V> SmallMap<V> {
+impl<V, K: AsRef<str>> SmallMap<V,K> {
     pub fn new() -> Self {
         Self::default()
     }
 
     fn position(&self, key: &str) -> Result<usize, usize> {
-        self.entries.binary_search_by(|(existing, _)| existing.as_str().cmp(key))
+        self.entries.binary_search_by(|(existing, _)| existing.as_ref().cmp(key))
     }
 
     /// Run `edit` on the entries as a `Vec`, then store them exactly sized.
-    fn edit<R>(&mut self, edit: impl FnOnce(&mut Vec<(String, V)>) -> R) -> R {
+    fn edit<R>(&mut self, edit: impl FnOnce(&mut Vec<(K, V)>) -> R) -> R {
         let mut entries = std::mem::take(&mut self.entries).into_vec();
         let result = edit(&mut entries);
         self.entries = entries.into_boxed_slice();
@@ -62,8 +62,8 @@ impl<V> SmallMap<V> {
     }
 
     /// Same return value as `Map::insert`: the previous value, if any.
-    pub fn insert(&mut self, key: String, value: V) -> Option<V> {
-        match self.position(&key) {
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+        match self.position(key.as_ref()) {
             Ok(index) => Some(std::mem::replace(&mut self.entries[index].1, value)),
             Err(index) => {
                 self.edit(|entries| {
@@ -85,11 +85,11 @@ impl<V> SmallMap<V> {
     }
 
     /// Entries in sorted key order, like the BTreeMap it replaces.
-    pub fn iter(&self) -> impl Iterator<Item = (&String, &V)> + '_ {
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> + '_ {
         self.entries.iter().map(|(key, value)| (key, value))
     }
 
-    pub fn keys(&self) -> impl Iterator<Item = &String> + '_ {
+    pub fn keys(&self) -> impl Iterator<Item = &K> + '_ {
         self.entries.iter().map(|(key, _)| key)
     }
 
@@ -97,13 +97,13 @@ impl<V> SmallMap<V> {
         self.entries.iter().map(|(_, value)| value)
     }
 
-    pub fn retain(&mut self, mut keep: impl FnMut(&String, &mut V) -> bool) {
+    pub fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
         let mut entries = std::mem::take(&mut self.entries).into_vec();
         entries.retain_mut(|(key, value)| keep(key, value));
         self.entries = entries.into_boxed_slice();
     }
 
-    pub fn extend(&mut self, entries: impl IntoIterator<Item = (String, V)>) {
+    pub fn extend(&mut self, entries: impl IntoIterator<Item = (K, V)>) {
         for (key, value) in entries {
             self.insert(key, value);
         }

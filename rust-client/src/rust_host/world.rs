@@ -2781,7 +2781,7 @@ fn apply_actor_overlay(node: &mut Node, actor_node: &Node) {
         if root_owned_overlay_key(node, key) {
             continue;
         }
-        node.local_overrides.insert(key.clone(), value.clone());
+        node.local_overrides.insert_ref(key, value);
     }
     if actor_node.local_overrides.contains_key("Name") {
         node.name = actor_node.name.clone();
@@ -5840,7 +5840,7 @@ fn set_property_value_watched(
         } else {
             node.parent = ref_id(&value);
         }
-        node.local_overrides.insert(key.into(), value.clone());
+        node.local_overrides.insert_ref(key, &value);
     } else {
         // Header fields are unchanged: an untouched received record keeps its
         // shared form and gains only this data.
@@ -7442,7 +7442,7 @@ pub fn clone_instance_tree(
             original
                 .local_overrides
                 .iter()
-                .map(|(k, v)| (k.clone(), v.clone())),
+                .map(|(k, v)| (k.to_owned(), v.clone())),
         );
         world_pose_batch::preserve_pivot_mode(&original, &mut properties);
         super::movement::preserve_scale(ctx, source_id, &mut properties);
