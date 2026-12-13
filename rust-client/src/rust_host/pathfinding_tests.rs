@@ -117,6 +117,11 @@ fn straight_walk_subdivides_by_waypoint_spacing_and_supports_helper_methods() ->
         assert(#wps == 6, "expected 6 waypoints (0,4,8,12,16,20), got " .. tostring(#wps))
         local positions = path:GetPointCoordinates()
         assert(#positions == #wps)
+        assert(path:CheckOcclusionAsync(#wps) == -1)
+        assert(not pcall(function() path:CheckOcclusionAsync(#wps + 1) end), "past end must error")
+        assert(not pcall(function() path:CheckOcclusionAsync(-1) end))
+        assert(not pcall(function() path:CheckOcclusionAsync(math.huge) end))
+        assert(path:CheckOcclusionAsync(1) == -1)
         for i, wp in ipairs(wps) do
             assert(typeof(wp) == "PathWaypoint")
             assert(typeof(positions[i]) == "Vector3" and positions[i] == wp.Position)

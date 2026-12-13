@@ -181,8 +181,11 @@ pub(super) fn check(lua: &Lua, ctx: &WorldRef, key: &PathKey, start: usize) -> m
         let Some(record) = state.paths.get_mut(key) else {
             return Err(err("Path state is unavailable"));
         };
-        if record.status != PathStatusKind::Success || start > record.waypoints.len() {
+        if record.status != PathStatusKind::Success {
             return Ok(-1);
+        }
+        if start > record.waypoints.len() {
+            return Err(err("startIndex exceeds the number of waypoints"));
         }
         let Some(now) = blocked_indices(ctx, &record.params, &record.waypoints, start) else {
             return Ok(-1);
