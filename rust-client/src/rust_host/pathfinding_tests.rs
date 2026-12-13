@@ -1072,6 +1072,84 @@ fn pathfinding_discounted_dead_end_does_not_exhaust_the_search_budget() -> mlua:
 }
 
 #[test]
+fn pathfinding_reports_separate_blockages_and_clears_them_independently() -> mlua::Result<()> {
+    let (lua, world, sched) = setup();
+    let frame = || -> mlua::Result<()> {
+        super::pathfinding::refresh(&lua, &world, 0.15)?;
+        let report = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        Ok(())
+    };
+    lua.load(r#"
+        local function part(pos, size)
+            local p = Instance.new("Part",workspace)
+            p.Anchored, p.Size, p.Position = true,size,pos
+            return p
+        end
+        part(Vector3.new(0,-1,0),Vector3.new(80,2,20))
+        path = game:GetService("PathfindingService"):CreatePath({AgentCanJump=false, WaypointSpacing=2})
+        path:ComputeAsync(Vector3.new(-32,0,0), Vector3.new(32,0,0))
+        hits,clears = {},{}
+        path.Blocked:Connect(function(i) table.insert(hits,i) end)
+        path.Unblocked:Connect(function(i) table.insert(clears,i) end)
+        left = part(Vector3.new(-16,6,0),Vector3.new(6,12,12))
+    "#).exec()?;
+    frame()?;
+    lua.load(r#"
+        assert(#hits==1 and #clears==0)
+        right=left:Clone()
+        right.Position=Vector3.new(16,6,0)
+        right.Parent=workspace
+    "#).exec()?;
+    frame()?;
+    lua.load(r#"
+        assert(#hits==2 and #clears==0 and hits[2]>hits[1], "second wall missed")
+        assert(path:CheckOcclusionAsync(1)==hits[1])
+        assert(path:CheckOcclusionAsync(17)==hits[2])
+        right:Destroy()
+    "#).exec()?;
+    frame()?;
+    lua.load(r#"
+        assert(#hits==2 and #clears==1 and clears[1]==hits[2])
+        left:Destroy()
+    "#).exec()?;
+    frame()?;
+    lua.load("assert(#hits==2 and #clears==2 and clears[2]==hits[1])").exec()
+}
+
+#[test]
+fn pathfinding_can_transfer_across_two_stops_on_the_same_narrow_platform() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local function platform(x,width)
+            local p = Instance.new("Part",workspace)
+            p.Anchored, p.Size = true,Vector3.new(width,2,10)
+            p.Position = Vector3.new(x,-1,0)
+            return p
+        end
+        local function stop(p,x)
+            local a=Instance.new("Attachment",p)
+            a.Position=Vector3.new(x,1,0)
+            return a
+        end
+        local function join(a,b,name)
+            local l=Instance.new("PathfindingLink",workspace)
+            l.Attachment0, l.Attachment1, l.Label=a,b,name
+        end
+        local raft=platform(1,1.5)
+        join(stop(platform(-32,8),0),stop(raft,-0.5),"West")
+        join(stop(raft,0.5),stop(platform(32,8),0),"East")
+        local path=game:GetService("PathfindingService"):CreatePath({AgentCanJump=false})
+        path:ComputeAsync(Vector3.new(-32,0,0),Vector3.new(32,0,0))
+        assert(path.Status==Enum.PathStatus.Success,"transfer across a narrow raft")
+        local points=path:GetWaypoints()
+        assert(#points==4 and points[1].Label=="West" and points[3].Label=="East")
+        assert(points[2].Position.X==0.5 and points[3].Position.X==1.5)
+        assert(path:CheckOcclusionAsync(1)==-1)
+    "#).exec()
+}
+
+#[test]
 fn check_occlusion_async_fires_blocked_and_unblocked_signals() -> mlua::Result<()> {
     let (lua, _world, sched) = setup();
     lua.load(

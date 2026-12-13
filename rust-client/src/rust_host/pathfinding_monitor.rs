@@ -141,13 +141,23 @@ pub(super) fn check(lua: &Lua, ctx: &WorldRef, key: &PathKey, start: usize) -> m
                 true
             }
         });
-        let blocked = first.filter(|&i| record.occluded.insert(i));
+        // A wall can cover several consecutive samples. Announce the first
+        // blocked waypoint of each separate stretch, not each sample, and
+        // don't let an obstruction earlier on the path mask a later one.
+        let mut blocked = Vec::new();
+        let mut previous = None;
+        for &i in &now {
+            if previous != Some(i - 1) && record.occluded.insert(i) {
+                blocked.push(i);
+            }
+            previous = Some(i);
+        }
         (first, blocked, cleared)
     };
     for (name, i) in cleared
         .into_iter()
         .map(|i| ("Unblocked", i))
-        .chain(blocked.map(|i| ("Blocked", i)))
+        .chain(blocked.into_iter().map(|i| ("Blocked", i)))
     {
         signals::fire(
             lua,

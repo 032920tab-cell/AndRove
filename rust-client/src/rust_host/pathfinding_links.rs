@@ -287,6 +287,7 @@ impl Graph {
     ) -> Self {
         let mut graph = Self::default();
         let mut shared = HashMap::new();
+        let mut stops: HashMap<(i16, i16), Vec<(NodeKey, &Stop)>> = HashMap::new();
         for (idx, link) in nav.links.iter().enumerate() {
             for (side, stop) in link.stops.iter().enumerate() {
                 let here = key(idx, side);
@@ -311,6 +312,37 @@ impl Graph {
                 shared.insert(location, here);
                 let cx = ((stop.pos[0] - origin[0]) / cell).round() as i16;
                 let cz = ((stop.pos[2] - origin[2]) / cell).round() as i16;
+                // Two distinct stops can share a narrow platform without
+                // any intervening grid node. Check only local stops, and
+                // cap the extra work when a creator stacks hundreds of links.
+                let mut neighbors = 0;
+                'near: for dx in -1..=1 {
+                    for dz in -1..=1 {
+                        let Some(group) = stops.get(&(cx + dx, cz + dz)) else {
+                            continue;
+                        };
+                        for &(prior, peer) in group {
+                            if neighbors >= 16 {
+                                break 'near;
+                            }
+                            if prior.gx == here.gx
+                                || (peer.pos[1] - stop.pos[1]).abs() > STEP_CLIMB
+                                || (peer.pos[0] - stop.pos[0]).hypot(peer.pos[2] - stop.pos[2])
+                                    > cell
+                            {
+                                continue;
+                            }
+                            neighbors += 1;
+                            if check_walk_step(nav, params, peer.pos, stop.pos) {
+                                graph.connect(prior, here, stop.pos, stop.cost as f32, ACTION_WALK);
+                            }
+                            if check_walk_step(nav, params, stop.pos, peer.pos) {
+                                graph.connect(here, prior, peer.pos, peer.cost as f32, ACTION_WALK);
+                            }
+                        }
+                    }
+                }
+                stops.entry((cx, cz)).or_default().push((here, stop));
                 for gx in cx - 1..=cx + 1 {
                     let x = origin[0] + gx as f64 * cell;
                     if x < bounds.low[0] || x > bounds.high[0] {
