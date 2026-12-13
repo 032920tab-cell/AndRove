@@ -1096,9 +1096,8 @@ impl NodeMap {
             .find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)
             .map(|entry| Rc::make_mut(entry).data_mut())
     }
-    /// Only for pose (including playback's own facial controls), velocity
-    /// and private pending-motor writes. The change
-    /// log relies on these leaving geometry, rank and joint references alone.
+    /// Only for motion that leaves shape, rank, joint references and
+    /// attachment offsets alone. Use data_mut for Attachment.CFrame.
     /// They change neither the hierarchy, the class nor the lifecycle: only
     /// the change logs move. The child index, children and class caches stay
     /// valid; marking them for every animated joint every frame was a tenth of

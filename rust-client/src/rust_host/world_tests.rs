@@ -389,7 +389,33 @@ fn exercise_joint_input_edits(numeric: bool) -> mlua::Result<()> {
         joint.Transform = CFrame.new(0,7,0)
     "#).exec()?;
     flush()?;
-    lua.load("assert(a.Position == Vector3.new(0,-2,0) and b.Position == Vector3.new(6,5,0), 'name')").exec()
+    lua.load(r#"
+        assert(a.Position == Vector3.new(0,-2,0) and b.Position == Vector3.new(6,5,0), "name")
+        bone = Instance.new("Bone", a)
+        bone.CFrame = CFrame.new(0,0,2)
+        joint.Attachment0.Parent = bone
+        joint.Transform = CFrame.new(0,8,0)
+    "#).exec()?;
+    flush()?;
+    lua.load(r#"
+        assert(b.Position == Vector3.new(6,6,2), "direct socket moved under bone")
+        bone.Transform = CFrame.new(0,0,4)
+        joint.Transform = CFrame.new(0,9,0)
+    "#).exec()?;
+    flush()?;
+    lua.load(r#"
+        assert(b.Position == Vector3.new(6,7,6), "live bone transform")
+        bone.CFrame = CFrame.new(0,0,3)
+        joint.Transform = CFrame.new(0,10,0)
+    "#).exec()?;
+    flush()?;
+    lua.load(r#"
+        assert(b.Position == Vector3.new(6,8,7), "bone offset")
+        joint.Attachment0.Parent = a
+        joint.Transform = CFrame.new(0,11,0)
+    "#).exec()?;
+    flush()?;
+    lua.load("assert(b.Position == Vector3.new(6,9,0), 'direct socket restored')").exec()
 }
 
 #[test]

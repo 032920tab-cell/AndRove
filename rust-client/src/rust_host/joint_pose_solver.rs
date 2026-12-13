@@ -13,7 +13,8 @@ const CACHE_ID_BYTES: usize = 128;
 #[derive(Default)]
 pub(super) struct Inputs {
     cursor: Option<world::SyncCursor>,
-    sockets: InputMap<Frame>,
+    headers: Option<world::HeaderMark>,
+    sockets: InputMap<(Frame, bool)>,
     endpoints: InputMap<[Option<Rc<str>>; 2]>,
     scores: InputMap<geometry::RootScore>,
     route: Option<Box<Route>>,
@@ -24,20 +25,25 @@ impl Inputs {
         let w = ctx.borrow();
         let nodes = &w.nodes;
         let known = self.cursor.is_some_and(|cursor| {
-            nodes.changes_with_pose_since(cursor, |id, pose| {
+            // Part motion and Transform writes do not edit a socket,
+            // endpoint or root score. Skip them a word at a time.
+            nodes.general_changes_since(cursor, |id| {
                 self.sockets.remove(id);
-                // CFrame, Transform and velocity don't affect a part's
-                // root rank. Size, name and every general write may.
-                if !pose {
-                    if self.scores.remove(id).is_some() {
-                        self.route = None;
-                    }
-                    self.endpoints.remove(id);
+                if self.scores.remove(id).is_some() {
+                    self.route = None;
                 }
+                self.endpoints.remove(id);
             })
         });
         if !known {
             *self = Self::default();
+        }
+        // Whether the immediate parent is a part depends on both
+        // headers, not just on writes to the attachment itself.
+        let headers = nodes.header_mark();
+        if self.headers != Some(headers) {
+            self.sockets.clear();
+            self.headers = Some(headers);
         }
         self.cursor = Some(nodes.sync_cursor());
     }
@@ -53,11 +59,14 @@ impl Inputs {
         Ok(score)
     }
 
-    fn offset(&mut self, ctx: &WorldRef, id: &str) -> mlua::Result<Frame> {
+    fn offset(&mut self, ctx: &WorldRef, id: &str) -> mlua::Result<(Frame, bool)> {
         if let Some(offset) = self.sockets.get(id) {
             return Ok(*offset);
         }
-        let offset = frame(ctx, id, "CFrame")?;
+        let frame = frame(ctx, id, "CFrame")?;
+        let direct = ctx.borrow().nodes.live_parent_str(id)
+            .is_some_and(|parent| world::is_a(ctx, &parent, "BasePart"));
+        let offset = (frame, direct);
         if self.cursor.is_some() && id.len() <= CACHE_ID_BYTES && self.sockets.len() < 2 * CACHE_PARTS {
             self.sockets.insert(id.into(), offset);
         }
@@ -162,7 +171,10 @@ fn previous(ctx: &WorldRef, id: &str) -> mlua::Result<Frame> {
 fn socket_frame(ctx: &WorldRef, id: &str, slot: usize, inputs: &mut Inputs) -> mlua::Result<Frame> {
     let attachment = inputs.attachment(ctx, id, slot)?;
     let mut node = std::borrow::Cow::Borrowed(attachment.as_ref());
-    let mut result = inputs.offset(ctx, &node)?;
+    let (mut result, direct) = inputs.offset(ctx, &node)?;
+    if direct {
+        return Ok(result);
+    }
     let w = ctx.borrow();
     for _ in 0..256 {
         let parent = w.nodes.live_parent_str(&node)
@@ -171,7 +183,7 @@ fn socket_frame(ctx: &WorldRef, id: &str, slot: usize, inputs: &mut Inputs) -> m
             return Ok(result);
         }
         if world::is_a(ctx, &parent, "Attachment") {
-            let mut offset = inputs.offset(ctx, &parent)?;
+            let (mut offset, _) = inputs.offset(ctx, &parent)?;
             if world::is_a(ctx, &parent, "Bone") {
                 offset = offset.mul(frame(ctx, &parent, "Transform").unwrap_or_else(|_| Frame::identity()))?;
             }
@@ -387,7 +399,9 @@ fn prepare_with_inputs<'a, 'b>(
     // Every root candidate must be tracked: a general write to any
     // ranked part invalidates the order in Inputs::refresh.
     if route.is_some() && covered.iter().any(|id| !inputs.scores.contains_key(*id)) {
-        route.take().unwrap().clear();
+        if let Some(steps) = route.take() {
+            steps.clear();
+        }
     }
     let mut writes = Vec::new();
     let mut frames = Vec::new();

@@ -134,6 +134,7 @@ fn commit_pose(
         Vec::with_capacity(writes.iter().map(|w| w.fields.len()).sum::<usize>().min(max_rows))
     };
     let mut actor_writes = Vec::new();
+    let mut has_attachments = false;
     let multiple = writes.len() > 1;
     if multiple {
         seen.reserve(writes.len());
@@ -161,6 +162,7 @@ fn commit_pose(
             let part = chain.iter().any(|c| c == "BasePart");
             let camera = chain.iter().any(|c| c == "Camera");
             let attachment = chain.iter().any(|c| c == "Attachment");
+            has_attachments |= attachment;
             for (key, value) in &mut write.fields {
                 if !matches!(
                     key.as_str(),
@@ -339,7 +341,15 @@ fn commit_pose(
     for write in writes {
         // The target is unique in this transaction. Detach and invalidate
         // once, but preserve one revision and journal row per field.
-        let data = world.nodes.pose_data_mut(&write.id).unwrap();
+        // Socket offsets are inputs to the next solve, unlike part
+        // motion and Bone.Transform, which is read fresh each time.
+        let socket = has_attachments && world.nodes.class_name(&write.id)
+            .is_some_and(|class| class_is_a(class, "Attachment"));
+        let data = if socket {
+            world.nodes.data_mut(&write.id)
+        } else {
+            world.nodes.pose_data_mut(&write.id)
+        }.unwrap();
         for (key, value) in &write.fields {
             let value = if actor {
                 value
