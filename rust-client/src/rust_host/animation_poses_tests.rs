@@ -199,6 +199,36 @@ fn one_track_fast_path_matches_general_mix_bit_for_bit() {
 }
 
 #[test]
+fn grouped_faces_match_ordered_reference_for_overlaps_and_unordered_keys() {
+    let mut groups: FrameMap<Rc<str>, FaceGroup> = FrameMap::default();
+    let mut count = 0;
+    let mut reference: BTreeMap<FaceKey, Vec<NumberContribution>> = BTreeMap::new();
+    for i in 0..620 {
+        let face: Rc<str> = format!("face-{}", (17 * i) % 6).into();
+        let key: Rc<str> = format!("key-{}", (7 * i + i / 83) % 42).into();
+        let sample = NumberContribution {
+            priority: i % 5 - 1, value: (i % 23) as f64 / 23., weight: (i % 13) as f64 / 11.,
+        };
+        groups.entry(face.clone()).or_default().add(&key, sample, &mut count).unwrap();
+        reference.entry((face, key)).or_default().push(sample);
+    }
+    assert_eq!(count, reference.len());
+    let values = finish_faces(groups, count);
+    assert_eq!(values.len(), reference.len());
+    for ((key, actual), (expected, mut inputs)) in values.into_iter().zip(reference) {
+        assert_eq!(key, expected);
+        assert_eq!(actual.to_bits(), blend_numbers(&mut inputs).to_bits());
+    }
+    let mut group = FaceGroup::default();
+    let one = NumberContribution { priority: 1, value: 0.5, weight: 1. };
+    count = 4095;
+    group.add(&"b".into(), one, &mut count).unwrap();
+    group.add(&"b".into(), one, &mut count).unwrap();
+    assert!(group.add(&"a".into(), one, &mut count).is_err());
+    assert_eq!(count, 4096);
+}
+
+#[test]
 fn inline_face_mix_promotes_without_losing_track_order_or_weights() {
     let channel = |priority, value, weight| NumberContribution { priority, value, weight };
     let mut tracks = vec![channel(0, 0.2, 0.7)];

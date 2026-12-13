@@ -481,6 +481,50 @@ struct NumberContribution {
     value: f64,
     weight: f64,
 }
+
+/// A track normally addresses one face, with each property in sorted
+/// order. Append those samples directly; index by name only if paths
+/// overlap, channels arrive out of order or a second track targets it.
+#[derive(Default)]
+struct FaceGroup {
+    channels: Vec<(Rc<str>, FaceMix)>,
+    indices: FrameMap<Rc<str>, usize>,
+}
+
+impl FaceGroup {
+    fn add(&mut self, key: &Rc<str>, sample: NumberContribution, total: &mut usize) -> mlua::Result<()> {
+        if self.indices.is_empty() && self.channels.last().is_some_and(|(k, _)| k >= key) {
+            self.indices.extend(self.channels.iter().enumerate().map(|(i, (name, _))| (name.clone(), i)));
+        }
+        if !self.indices.is_empty() {
+            if let Some(&index) = self.indices.get(key) {
+                self.channels[index].1.push(sample);
+                return Ok(());
+            }
+            self.indices.insert(key.clone(), self.channels.len());
+        }
+        if *total >= 4096 {
+            return Err(err("animation frame exceeds 4096 targets"));
+        }
+        *total += 1;
+        self.channels.push((key.clone(), FaceMix::Single(sample)));
+        Ok(())
+    }
+}
+
+fn finish_faces(groups: FrameMap<Rc<str>, FaceGroup>, count: usize) -> FaceValues {
+    let mut groups = groups.into_iter().collect::<Vec<_>>();
+    groups.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut desired = FaceValues::with_capacity(count);
+    for (id, mut group) in groups {
+        if !group.indices.is_empty() {
+            group.channels.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        }
+        desired.extend(group.channels.into_iter().map(|(key, mut mix)| ((id.clone(), key), mix.value())));
+    }
+    desired
+}
+
 fn blend_numbers(contributions: &mut [NumberContribution]) -> f64 {
     contributions.sort_by_key(|v| std::cmp::Reverse(v.priority));
     let mut remaining = 1.;
@@ -584,8 +628,8 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
         _ => FrameMap::default(),
     };
     let mut contributions: FrameMap<Rc<str>, Vec<Contribution>> = FrameMap::default();
-    let mut number_contributions: FrameMap<FaceKey, FaceMix> =
-        FrameMap::with_capacity_and_hasher(store.animation_poses.owned_numbers.len(), Default::default());
+    let mut face_groups: FrameMap<Rc<str>, FaceGroup> = FrameMap::default();
+    let mut face_count = 0;
     let mut used_rigs: Vec<Rc<Rig>> = Vec::new();
     let mut work = 0usize;
     for track in &store.tracks {
@@ -650,36 +694,45 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
         // Head/FaceControls/property. Prefix and property are not used to
         // bind the face, including when this track has an explicit target.
         let Some(first) = poses.numbers.first() else { continue };
-        let faces = targets::faces(ctx, rig, &t, &first.path);
+        let faces = targets::faces(ctx, rig, &t, &first.path).unwrap_or_default();
+        let mut single = if let [id] = faces {
+            Some(face_groups.remove(id).unwrap_or_default())
+        } else {
+            None
+        };
         for channel in &poses.numbers {
             work += 1;
             if work > 65_536 {
                 return Err(err("animation frame exceeds 65536 channel evaluations"));
             }
-            let Some(targets) = faces else {
+            if faces.is_empty() {
                 continue;
-            };
+            }
             let property = channel.path.last().unwrap();
             let (value, weight) = channel.sample(t.position)?;
-            for id in targets {
-                let target = (Rc::clone(id), property.clone());
-                if number_contributions.len() >= 4096 && !number_contributions.contains_key(&target)
-                {
-                    return Err(err("animation frame exceeds 4096 targets"));
-                }
+            let sample = NumberContribution {
+                priority: if t.priority == 1000 { -1 } else { t.priority },
+                value,
+                weight: weight * t.weight,
+            };
+            let mut add = |group: &mut FaceGroup| -> mlua::Result<()> {
+                group.add(property, sample, &mut face_count)?;
                 work += 1;
                 if work > 65_536 {
                     return Err(err("animation frame exceeds 65536 channel evaluations"));
                 }
-                let sample = NumberContribution {
-                    priority: if t.priority == 1000 { -1 } else { t.priority },
-                    value,
-                    weight: weight * t.weight,
-                };
-                number_contributions.entry(target)
-                    .and_modify(|mix| mix.push(sample))
-                    .or_insert(FaceMix::Single(sample));
+                Ok(())
+            };
+            if let Some(group) = &mut single {
+                add(group)?;
+            } else {
+                for id in faces {
+                    add(face_groups.entry(id.clone()).or_default())?;
+                }
             }
+        }
+        if let Some(group) = single {
+            face_groups.insert(faces[0].clone(), group);
         }
     }
     // Blend in id order, as before (the first error must be the same one).
@@ -703,21 +756,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
     });
     cache.retain(|animator, _| rigs.contains_key(animator));
     drop(cache);
-    // Playing clips normally keep the same control set. Consume those
-    // samples in last frame's sorted order; sort only after a binding change.
-    let mut desired_numbers = FaceValues::with_capacity(number_contributions.len());
-    let previous = &store.animation_poses.owned_numbers;
-    if previous.len() == number_contributions.len() {
-        for (key, _) in previous {
-            let Some((target, mut mix)) = number_contributions.remove_entry(key) else { break };
-            desired_numbers.push((target, mix.value()));
-        }
-    }
-    if !number_contributions.is_empty() {
-        desired_numbers.extend(number_contributions.into_iter()
-            .map(|(target, mut mix)| (target, mix.value())));
-        desired_numbers.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    }
+    let desired_numbers = finish_faces(face_groups, face_count);
     let mut targets = desired
         .iter()
         .map(|(id, f)| (id.clone(), f.clone()))
