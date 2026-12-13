@@ -448,6 +448,7 @@ window.addEventListener("rove:workspace", () => {
         }
     }
     function removeGuiEntry(entry){entry.image=null;entry.gradientFill?.remove();entry.textGradient?.remove();entry.borders?.remove();RoveText.remove(entry);}
+    let guiEffects=null;
     function updateGui(frame) {
         fonts.observe(frame.gui);
         const seen=new Set();
@@ -496,6 +497,8 @@ window.addEventListener("rove:workspace", () => {
             if(press?.element===entry.element)finishPress(false);
             removeGuiEntry(entry);nodes.delete(id);
         }
+        if(!guiEffects&&frame.effects?.some(e=>e?.kind==='gui'))guiEffects=new RoveWorld.GuiEffects($('game-gui'),RoveImage.sourceUrl);
+        guiEffects?.update(frame);
         applyTextFocus(frame.textFocus,frame.textEditor);
     }
     function updatePlayers(players) {
@@ -503,6 +506,7 @@ window.addEventListener("rove:workspace", () => {
         for(const player of players){const row=document.createElement('div');row.textContent=player.displayName||player.name;if(player.local){const own=document.createElement('small');own.textContent='You';row.append(own);}$('player-list').append(row);}
     }
     function clearFrame() {
+        guiEffects?.clear();
         press=null;buttonEpoch++;buttonQueue=Promise.resolve();
         scrolling.reset();
         fonts.clear();
@@ -517,7 +521,7 @@ window.addEventListener("rove:workspace", () => {
         renderer.frame(frame);updateGui(frame);updatePlayers(frame.players||[]);
         hasFrame=true;lastSample=sample;
         $('statistics').textContent=(renderer.backend==='software'?'Software · ':'GPU · ')+renderer.fps+' fps · '+frame.parts.length+' parts · '+frame.gui.length+' UI';
-        const a=renderer.stats;$('render-details').textContent=(renderer.backend==='software'?'Software rendering at reduced resolution; GPU shadows are unavailable. ':'')+(renderer.reducedDetail?'Geometry budget reached; some geometry is omitted. ':'')+a.ready+' loaded assets · '+a.pending+' loading · '+a.failed+' unavailable · '+a.meshBounds+' mesh bounds · '+frame.skippedParts+' omitted parts. '+(a.skinnedMeshes?a.skinnedMeshes+' meshes use their bind pose; bone deformation is not supported. ':'')+(frame.terrainUnsupported?'Terrain voxels are not rendered. ':'')+'R15 clothing composition, layered clothing deformation, particles, and some GUI layouts remain unsupported.';
+        const a=renderer.stats;$('render-details').textContent=(renderer.backend==='software'?'Software rendering at reduced resolution; GPU shadows are unavailable. ':'')+(renderer.reducedDetail?'Geometry budget reached; some geometry is omitted. ':'')+a.ready+' loaded assets · '+a.pending+' loading · '+a.failed+' unavailable · '+a.meshBounds+' mesh bounds · '+frame.skippedParts+' omitted parts. '+(a.skinnedMeshes?a.skinnedMeshes+' meshes use their bind pose; bone deformation is not supported. ':'')+(frame.terrainUnsupported?'Terrain voxels are not rendered. ':'')+(frame.omittedEffects?frame.omittedEffects+' effects limited. ':'')+'R15 clothing composition, layered clothing deformation, and some GUI layouts remain unsupported.';
     }
     async function tick() {
         if(stopped)return;

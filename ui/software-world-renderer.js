@@ -80,6 +80,8 @@ export function rasterTriangle(vertices,width,height,pixels,depth,color,opacity=
     const packed=packedColor(...color);
     const texel=[0,0,0,0],base=surface?.albedo||color.map(v=>linear[v]);
     const textured=!!texture?.image?.data&&a.length>=6,colored=a.length>=10;
+    const effect=surface?.effect,blend=effect?.emission.value||0;
+    const mix=textured&&surface?.cell?.[2]>0?surface.cell:null,other=mix?[0,0,0,0]:null;
     const masked=!!surface?.mask?.image?.data&&a.length>=6;
     const alignMask=masked&&textured&&surface.pixelated&&
         (texture.image.width!==surface.mask.image.width||texture.image.height!==surface.mask.image.height);
@@ -101,6 +103,10 @@ export function rasterTriangle(vertices,width,height,pixels,depth,color,opacity=
                     const u=(wa*a[4]+wb*b[4]+wc*c[4])/reciprocal,v=(wa*a[5]+wb*b[5]+wc*c[5])/reciprocal;
                     if(textured){
                         sampleTexture(texture,u,v,texel);
+                        if(mix){
+                            sampleTexture(texture,u+mix[0],v+mix[1],other);
+                            for(let k=0;k<4;k++)texel[k]+=(other[k]-texel[k])*mix[2];
+                        }
                         if(!surface?.overlay)alpha*=texel[3];
                     }
                     if(alignMask){
@@ -126,10 +132,11 @@ export function rasterTriangle(vertices,width,height,pixels,depth,color,opacity=
                 }
                 output=packedColor(shade[0],shade[1],shade[2]);
             }
-            if(alpha>=.999){pixels[index]=output;depth[index]=z;}
+            if(alpha>=.999&&!blend){pixels[index]=output;if(!effect)depth[index]=z;}
             else {
                 const old=pixels[index],r=littleEndian?old&255:old>>>24,g=littleEndian?old>>>8&255:old>>>16&255,b=littleEndian?old>>>16&255:old>>>8&255;
-                pixels[index]=packedColor(Math.round(r+(shade[0]-r)*alpha),Math.round(g+(shade[1]-g)*alpha),Math.round(b+(shade[2]-b)*alpha));
+                const keep=1-alpha*(1-blend);
+                pixels[index]=packedColor(Math.min(255,Math.round(r*keep+shade[0]*alpha)),Math.min(255,Math.round(g*keep+shade[1]*alpha)),Math.min(255,Math.round(b*keep+shade[2]*alpha)));
             }
         }
     }
@@ -176,6 +183,7 @@ export class SoftwareWorldRenderer {
         this.viewProjection.multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse);
         const opaque=[],transparent=[];
         scene.traverse(object=>{if(object.isMesh&&object.visible&&object.geometry){const material=Array.isArray(object.material)?object.material[0]:object.material;(material?.transparent?transparent:opaque).push(object);}});
+        if(transparent.some(m=>m.renderOrder))transparent.sort((a,b)=>a.renderOrder-b.renderOrder);
         let triangles=0;this.truncated=false;
         objects:for(const object of [...opaque,...transparent]) {
             const geometry=object.geometry,positions=geometry.getAttribute('position'),normals=geometry.getAttribute('normal'),uv=geometry.getAttribute('uv'),indices=geometry.index;
@@ -183,10 +191,12 @@ export class SoftwareWorldRenderer {
             if(!positions)continue;
             const material=Array.isArray(object.material)?object.material[0]:object.material;
             const appearance=material.userData?.surfaceAppearance;
+            const effect=material.userData?.effect,cells=geometry.getAttribute('cellBlend');
             const mask=material.emissiveIntensity>0&&material.emissiveMap?.image?.data?material.emissiveMap:null;
             const emissive=mask?material.emissive.toArray().map(v=>v*material.emissiveIntensity*(scene.userData.lighting?.exposure??1)):null;
             const tint=appearance?.tint.toArray();
             let samplingMap=material.map;
+            if(samplingMap&&effect&&!effect.sprite)samplingMap={image:samplingMap.image,flipY:samplingMap.flipY,magFilter:samplingMap.magFilter,wrapS:1000};
             if(samplingMap&&material.userData?.uvRect){const [x,y,u,v]=material.userData.uvRect;
                 samplingMap={image:samplingMap.image,flipY:samplingMap.flipY,magFilter:samplingMap.magFilter,repeat:{x,y},offset:{x:u,y:v},wrapS:material.userData.repeatTexture?1000:samplingMap.wrapS,wrapT:material.userData.repeatTexture?1000:samplingMap.wrapT};}
             const count=object.isInstancedMesh?object.count:1;
@@ -194,24 +204,26 @@ export class SoftwareWorldRenderer {
                 if(object.isInstancedMesh){object.getMatrixAt(instance,this.instance);this.model.multiplyMatrices(object.matrixWorld,this.instance);}else this.model.copy(object.matrixWorld);
                 this.mvp.multiplyMatrices(this.viewProjection,this.model);this.normal.getNormalMatrix(this.model);
                 if(object.isInstancedMesh&&object.instanceColor)object.getColorAt(instance,this.color);else this.color.copy(material?.color||new Color(.64,.64,.64));
-                const surface=appearance||mask?{tint,overlay:appearance?.overlay,pixelated:appearance?.pixelated,albedo:this.color.toArray(),mask,emissive}:null;
+                const surface=appearance||mask||effect?{tint,overlay:appearance?.overlay,pixelated:appearance?.pixelated,albedo:this.color.toArray(),mask,emissive,effect,cell:cells?[0,0,0]:null}:null;
                 const tile=material.userData?.tileSize,me=this.model.elements;
                 const sx=Math.hypot(me[0],me[1],me[2]),sy=Math.hypot(me[4],me[5],me[6]),sz=Math.hypot(me[8],me[9],me[10]);
-                const m=this.mvp.elements,vertices=new Array(positions.count);
-                for(let i=0;i<positions.count;i++) {
+                const m=this.mvp.elements,vertices=new Array(geometry.userData?.activeVertices??positions.count);
+                for(let i=0;i<vertices.length;i++) {
                     const x=positions.getX(i),y=positions.getY(i),z=positions.getZ(i);
                     vertices[i]=[m[0]*x+m[4]*y+m[8]*z+m[12],m[1]*x+m[5]*y+m[9]*z+m[13],m[2]*x+m[6]*y+m[10]*z+m[14],m[3]*x+m[7]*y+m[11]*z+m[15],uv?.getX(i)||0,uv?.getY(i)||0];
                     if(colors)vertices[i].push(colors.getX(i),colors.getY(i),colors.getZ(i),colors.itemSize===4?colors.getW(i):1);
                     if(tile&&normals){const nx=Math.abs(normals.getX(i)),ny=Math.abs(normals.getY(i)),nz=Math.abs(normals.getZ(i));vertices[i][4]=(ny>=nx&&ny>=nz?x*sx:nx>=nz?z*sz:x*sx)/tile;vertices[i][5]=(ny>=nx&&ny>=nz?z*sz:y*sy)/tile;}
                 }
-                for(let i=0,length=indices?indices.count:positions.count;i+2<length;i+=3) {
+                const start=geometry.drawRange?.start||0,end=Math.min(indices?indices.count:positions.count,start+(geometry.drawRange?.count??Infinity));
+                for(let i=start;i+2<end;i+=3) {
                     if(++triangles>50000){this.truncated=true;break objects;}
                     const a=indices?indices.getX(i):i,b=indices?indices.getX(i+1):i+1,c=indices?indices.getX(i+2):i+2;
+                    if(cells){surface.cell[0]=cells.getX(a);surface.cell[1]=cells.getY(a);surface.cell[2]=cells.getZ(a);}
                     const clipped=clipTriangle([vertices[a],vertices[b],vertices[c]]);if(clipped.length<3)continue;
                     this.direction.set(0,1,0);
                     if(normals)this.direction.set(normals.getX(a)+normals.getX(b)+normals.getX(c),normals.getY(a)+normals.getY(b)+normals.getY(c),normals.getZ(a)+normals.getZ(b)+normals.getZ(c)).applyMatrix3(this.normal).normalize();
                     const lambert=Math.max(0,this.direction.dot(this.light)),lighting=scene.userData.lighting,hemi=(this.direction.y+1)/2;
-                    const light=lighting?['r','g','b'].map(c=>(lighting.ground[c]*(1-hemi)+lighting.sky[c]*hemi+lighting.sun[c]*lambert/Math.PI)*lighting.exposure):[1,1,1].map(()=>.5+.5*lambert);
+                    const light=effect?[1,1,1]:lighting?['r','g','b'].map(c=>(lighting.ground[c]*(1-hemi)+lighting.sky[c]*hemi+lighting.sun[c]*lambert/Math.PI)*lighting.exposure):[1,1,1].map(()=>.5+.5*lambert);
                     if(!material.emissiveMap&&material.emissiveIntensity&&material.emissive?.r+material.emissive?.g+material.emissive?.b>0)for(let c=0;c<3;c++)light[c]+=material.emissiveIntensity;
                     const color=[channel(this.color.r*light[0]),channel(this.color.g*light[1]),channel(this.color.b*light[2])];
                     if(surface)surface.light=light;

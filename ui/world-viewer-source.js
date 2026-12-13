@@ -3,6 +3,8 @@ import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
 import {createWorldRenderer} from './world-renderer-factory.js';
 import {WorldAssets} from './world-assets.js';
 import {EditableAssets} from './world-editable.js';
+import {WorldEffects} from './world-effects.js';
+export {GuiEffects} from './gui-effects.ts';
 import {clothingFaces} from './world-clothing.js';
 import {finite,clamp,vector,enumValue,materialName,partOpacity,partShape,primitiveGeometries,materialTexture,makeMaterial,decalMaterial,transformOf,PoseTrack} from './world-appearance.js';
 
@@ -23,6 +25,7 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},load
     let last=performance.now(),frames=0,fps=0,clock=14,shadowEnabled=true,meshBounds=0,skinnedMeshes=0;
     const assets=new WorldAssets(loadAsset,()=>{dirty=true;},{anisotropy:renderer.capabilities?.getMaxAnisotropy?.()||1});
     const editable=new EditableAssets(()=>{dirty=true;});
+    const effects=new WorldEffects(scene);
     const stats=()=>({...assets.stats,meshBounds,skinnedMeshes});
     function setupRenderer(){
         renderer.setPixelRatio(Math.min(devicePixelRatio,2));renderer.outputColorSpace=T.SRGBColorSpace;
@@ -33,16 +36,26 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},load
     const resize=()=>{const w=container.clientWidth,h=container.clientHeight;renderer.setSize(w,h,false);camera.aspect=w/Math.max(h,1);camera.updateProjectionMatrix();};
     const observer=new ResizeObserver(resize);observer.observe(container);resize();
     const rgb=(value,fallback)=>new T.Color().setRGB(...(vector(value?.$color3,fallback)),T.SRGBColorSpace);
+    let skyLevel=-1;
     function lighting(data={}) {
         const signature=JSON.stringify(data);if(signature===lightingKey)return;lightingKey=signature;
         clock=finite(data.ClockTime,14);if(typeof data.TimeOfDay==='string'&&data.ClockTime===undefined){const values=data.TimeOfDay.split(':').map(Number);if(values.length>=2&&values.every(Number.isFinite))clock=values[0]+values[1]/60;}
         const angle=(clock-6)/24*Math.PI*2,day=clamp(Math.sin(angle)*2,0,1);
-        const top=new T.Color().setRGB(.035+.30*day,.045+.53*day,.09+.72*day,T.SRGBColorSpace),horizon=new T.Color().setRGB(.08+.7*day,.09+.77*day,.15+.72*day,T.SRGBColorSpace);
-        scene.userData.sky={top:top.clone(),horizon:horizon.clone()};scene.background=horizon.clone();
-        const skyData=new Uint8Array(128*64*4),tmp=new T.Color();
-        for(let y=0;y<64;y++)for(let x=0;x<128;x++){const t=Math.pow(clamp(y/32,0,1),.7);tmp.copy(top).lerp(horizon,t).convertLinearToSRGB();const i=(y*128+x)*4;skyData[i]=tmp.r*255;skyData[i+1]=tmp.g*255;skyData[i+2]=tmp.b*255;skyData[i+3]=255;}
-        sky?.dispose();sky=new T.DataTexture(skyData,128,64);sky.colorSpace=T.SRGBColorSpace;sky.mapping=T.EquirectangularReflectionMapping;sky.magFilter=T.LinearFilter;sky.needsUpdate=true;
-        if(renderer.roveBackend==='webgl'){scene.background=sky;environment?.dispose();environment=pmrem.fromEquirectangular(sky);scene.environment=environment.texture;}
+        // Ambient and fog may animate every frame. Only regenerate the more
+        // expensive environment map when the sky itself visibly changes.
+        const level=Math.round(day*128),skyDay=level/128;
+        const top=new T.Color().setRGB(.035+.30*skyDay,.045+.53*skyDay,.09+.72*skyDay,T.SRGBColorSpace);
+        if(level!==skyLevel||renderer.roveBackend==='webgl'&&!environment){
+            skyLevel=level;
+            const horizon=new T.Color().setRGB(.08+.7*skyDay,.09+.77*skyDay,.15+.72*skyDay,T.SRGBColorSpace);
+            scene.userData.sky={top:top.clone(),horizon:horizon.clone()};scene.background=horizon.clone();
+            if(renderer.roveBackend==='webgl'){
+                const skyData=new Uint8Array(128*64*4),tmp=new T.Color();
+                for(let y=0;y<64;y++)for(let x=0;x<128;x++){const t=Math.pow(clamp(y/32,0,1),.7);tmp.copy(top).lerp(horizon,t).convertLinearToSRGB();const i=(y*128+x)*4;skyData[i]=tmp.r*255;skyData[i+1]=tmp.g*255;skyData[i+2]=tmp.b*255;skyData[i+3]=255;}
+                sky?.dispose();sky=new T.DataTexture(skyData,128,64);sky.colorSpace=T.SRGBColorSpace;sky.mapping=T.EquirectangularReflectionMapping;sky.magFilter=T.LinearFilter;sky.needsUpdate=true;
+                scene.background=sky;environment?.dispose();environment=pmrem.fromEquirectangular(sky);scene.environment=environment.texture;
+            }
+        }
         const diffuseScale=clamp(finite(data.EnvironmentDiffuseScale,0),0,1),specularScale=clamp(finite(data.EnvironmentSpecularScale,0),0,1);
         hemisphere.color.copy(rgb(data.OutdoorAmbient,[.5,.5,.5])).add(top.clone().multiplyScalar(diffuseScale*.6));
         hemisphere.groundColor.copy(rgb(data.Ambient,[.25,.25,.25]));hemisphere.intensity=1.35;
@@ -54,7 +67,7 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},load
         renderer.toneMappingExposure=Math.pow(2,clamp(finite(data.ExposureCompensation),-4,4));
         const fogStart=clamp(finite(data.FogStart,1000),0,100000),fogEnd=clamp(finite(data.FogEnd,100000),fogStart+1,100001);
         scene.fog=new T.Fog(rgb(data.FogColor,[.75,.82,.9]),fogStart,fogEnd);
-        scene.userData.sunDirection=new T.Vector3(Math.cos(angle),Math.max(.05,Math.sin(angle)),.35).normalize();
+        scene.userData.sunDirection=new T.Vector3(...vector(data.sunDirection,[Math.cos(angle),Math.max(.05,Math.sin(angle)),.35])).normalize();
         scene.userData.sunIntensity=sun.intensity;
         scene.userData.lighting={sky:hemisphere.color.clone().multiplyScalar(hemisphere.intensity),ground:hemisphere.groundColor.clone().multiplyScalar(hemisphere.intensity),sun:sun.color.clone().multiplyScalar(sun.intensity),exposure:renderer.toneMappingExposure};
     }
@@ -104,6 +117,7 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},load
                 add(key,geometry.decal,part,()=>decalMaterial(texture,opacity,uvRect,repeat),{decal:{...decal,layer:layer++}});
             }
         }
+        effects.frame(data,editable,assets);
         editable.end();
         for(const id of tracks.keys())if(!seen.has(id))tracks.delete(id);
         for(const [key,batch] of batches)if(!next.has(key)){scene.remove(batch.mesh);batch.mesh.dispose();batch.mesh.material.dispose();batches.delete(key);}
@@ -167,11 +181,12 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},load
     function draw(){
         if(destroyed||document.hidden)return;const now=performance.now();
         if(dirty&&lastFrame)frame(lastFrame);updatePoses(now);if(mode!=='script')controls.update();
+        effects.update(camera);
         try{renderer.render(scene,camera);}catch(error){if(renderer.roveBackend==='webgl')useSoftware();else throw error;}
         frames++;if(now-last>1000){fps=Math.round(frames*1000/(now-last));frames=0;last=now;}
     }
     const gpuCanvas=renderer.roveBackend==='webgl'?renderer.domElement:null,lost=event=>{event.preventDefault();useSoftware();};gpuCanvas?.addEventListener('webglcontextlost',lost);renderer.setAnimationLoop(draw);
     return {frame,setMode(value){mode=value;controls.enabled=mode!=='script';lastFocus=null;ready=false;},direction(x,z){const forward=new T.Vector3();camera.getWorldDirection(forward);forward.y=0;forward.normalize();const right=new T.Vector3().crossVectors(forward,camera.up).normalize(),v=right.multiplyScalar(x).addScaledVector(forward,-z);if(v.length()>1)v.normalize();return [v.x,0,v.z];},
         get fps(){return fps;},get backend(){return renderer.roveBackend;},get reducedDetail(){return renderer.truncated===true;},get stats(){return stats();},
-        dispose(){destroyed=true;gpuCanvas?.removeEventListener('webglcontextlost',lost);observer.disconnect();controls.dispose();assets.dispose();editable.dispose();for(const batch of batches.values()){batch.mesh.dispose();batch.mesh.material.dispose();}Object.values(geometry).forEach(g=>g.dispose());for(const texture of textures.values())texture?.dispose();environment?.dispose();pmrem?.dispose();sky?.dispose();sun.shadow.dispose();release(renderer);stage.remove();}};
+        dispose(){destroyed=true;gpuCanvas?.removeEventListener('webglcontextlost',lost);observer.disconnect();controls.dispose();effects.dispose();assets.dispose();editable.dispose();for(const batch of batches.values()){batch.mesh.dispose();batch.mesh.material.dispose();}Object.values(geometry).forEach(g=>g.dispose());for(const texture of textures.values())texture?.dispose();environment?.dispose();pmrem?.dispose();sky?.dispose();sun.shadow.dispose();release(renderer);stage.remove();}};
 }

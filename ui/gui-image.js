@@ -196,5 +196,5 @@ window.RoveImage=(()=>{
             reportLoad(entry,request);
         }
     }
-    return {apply,clear,layout};
+    return {apply,clear,layout,sourceUrl};
 })();

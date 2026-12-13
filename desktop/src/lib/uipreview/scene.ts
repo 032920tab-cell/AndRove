@@ -4,6 +4,7 @@
 // CLI's local session draws. Coordinates are the client's screen pixels; the
 // caller scales the root element to fit its stage.
 import { FontCache, type FontReply } from "./fonts";
+import { GuiEffects } from "../../../../ui/gui-effects";
 import { applyImage, clearImage, type ImageState } from "./image";
 import { applyText, clearMeasurer, disposeMeasurer, editorOffset, isText, removeText, type TextEntry } from "./text";
 import type { Color3, Gradient, GuiAction, GuiNode, RenderFrame, Stroke, TextEditor, TextFocus } from "./types";
@@ -648,6 +649,8 @@ export class GuiScene {
     return entry;
   }
 
+  private effects?: GuiEffects;
+
   update(frame: RenderFrame) {
     if (this.disposed) return;
     this.fonts.observe(frame.gui);
@@ -700,11 +703,15 @@ export class GuiScene {
         this.removeEntry(entry);
         this.nodes.delete(id);
       }
+    if (!this.effects && frame.effects?.some(e => e?.kind === "gui"))
+      this.effects = new GuiEffects(this.o.root, this.resolveImage);
+    this.effects?.update(frame);
     this.applyTextFocus(frame.textFocus, frame.textEditor);
   }
 
   /** Drop everything drawn (switching clients). Cached images stay unless `assets`. */
   clear(assets = false) {
+    this.effects?.clear();
     this.generation++;
     this.wheelQueue = [];
     this.releasePointer();
