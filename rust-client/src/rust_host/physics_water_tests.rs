@@ -1,0 +1,323 @@
+use super::*;
+
+const SETUP: &str = r#"
+    local t, v, cf = workspace.Terrain, Vector3.new, CFrame.new
+    local function part(x,y,density)
+        local p = Instance.new("Part",workspace)
+        p.Size = v(2,2,2)
+        p.CFrame = cf(x,y,0)
+        p.CustomPhysicalProperties = PhysicalProperties.new(density,0,0)
+        return p, Instance.new("BuoyancySensor",p)
+    end
+    local function fill(material)
+        t:FillBlock(cf(0,24,0),v(32,32,32),material or Enum.Material.Water)
+    end
+    local function near(x,y,tol)
+        assert(math.abs(x-y)<(tol or .001),tostring(x).." vs "..tostring(y))
+    end
+"#;
+
+fn run(scenario: &str) {
+    let (lua, _ctx, _sched) = tests::setup_world(Vec::new());
+    lua.load(format!("{SETUP}\n{scenario}"))
+        .set_name("terrain water")
+        .exec()
+        .unwrap();
+}
+
+#[test]
+fn sensor_reads_current_parent_bounds_and_requires_coverage_overhead() {
+    run(r#"
+        local p,s = part(0,32,1)
+        p.Anchored = true
+        p.CanCollide = false
+        assert(not s.TouchingSurface and not s.FullySubmerged)
+        fill()
+        assert(s.FullySubmerged and s.TouchingSurface, "deep water")
+        p.Position = v(0,35,0)
+        assert(s.FullySubmerged, "four studs overhead")
+        p.Position = v(0,35.001,0)
+        assert(not s.FullySubmerged and s.TouchingSurface, "just under four studs")
+        p.Position = v(0,41,0)
+        assert(s.TouchingSurface and not s.FullySubmerged, "face contact")
+        p.Position = v(0,41.01,0)
+        assert(not s.TouchingSurface, "air")
+        p.CFrame = cf(0,42,0)*CFrame.Angles(0,0,math.pi/2)
+        p.Size = v(6,1,1)
+        assert(s.TouchingSurface, "rotated long part")
+        t:Clear()
+        assert(not s.TouchingSurface, "drained")
+    "#);
+}
+
+#[test]
+fn sensor_updates_as_one_sample_on_read_and_manual_outputs_are_stable() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    let step = lua
+        .create_function(move |lua, ()| {
+            tests::pump_frames(lua, &ctx, &sched, 1, 1. / 60.);
+            Ok(())
+        })
+        .unwrap();
+    lua.globals().set("dispatch", step).unwrap();
+    let script = r#"
+        local p,s = part(-4,20,1)
+        p.Anchored = true
+        local changes, touches, full = 0, 0, 0
+        local callback
+        s.OnSensorOutputChanged:Connect(function(...)
+            assert(select('#',...) == 0)
+            changes += 1
+            callback = {s.TouchingSurface,s.FullySubmerged}
+        end)
+        s:GetPropertyChangedSignal("TouchingSurface"):Connect(function()
+            touches += 1
+        end)
+        s:GetPropertyChangedSignal("FullySubmerged"):Connect(function()
+            full += 1
+        end)
+        fill()
+        dispatch()
+        assert(changes==0 and touches==0 and full==0, "eager update")
+        assert(s.TouchingSurface and s.FullySubmerged)
+        dispatch()
+        assert(changes==1 and touches==1 and full==1, "missing change signals "..changes..","..touches..","..full)
+        assert(callback[1] and callback[2], "callback observed a half-written result")
+        s:Sense()
+        dispatch()
+        assert(s.FullySubmerged and changes==1, "repeat")
+        s.UpdateType = Enum.SensorUpdateType.Manual
+        t:Clear()
+        assert(s.FullySubmerged and changes==1, "manual mode must freeze outputs")
+        s.TouchingSurface = false
+        s.TouchingSurface = false
+        dispatch()
+        assert(changes==2 and touches==2 and full==1, "manual edge")
+        assert(not s.TouchingSurface and s.FullySubmerged)
+        s.UpdateType = Enum.SensorUpdateType.OnRead
+        s:Sense()
+        dispatch()
+        assert(changes==3 and full==2 and not s.FullySubmerged, "refresh")
+    "#;
+    lua.load(format!("{SETUP}\n{script}")).exec().unwrap();
+}
+
+#[test]
+fn sensor_parent_and_world_boundaries_are_respected() {
+    run(r#"
+        fill()
+        local p,s = part(0,25,1)
+        local q = part(50,25,1)
+        assert(s.TouchingSurface)
+        s.Parent = q
+        assert(not s.TouchingSurface)
+        s.Parent = p
+        assert(s.FullySubmerged)
+        p.Parent = Instance.new("WorldModel",workspace)
+        assert(not s.TouchingSurface, "cannot leak Workspace water into a second world")
+        p.Parent = workspace
+        assert(s.TouchingSurface)
+        s.Parent = Instance.new("Folder",p)
+        assert(not s.TouchingSurface, "needs direct parent")
+        s.Parent = nil
+        assert(not s.TouchingSurface)
+    "#);
+}
+
+#[test]
+fn light_rises_neutral_holds_dense_sinks_and_water_is_not_contact() {
+    run(r#"
+        fill()
+        local p,s = part(-8,30,.5)
+        local q = part(0,30,1)
+        local r = part(8,30,4)
+        workspace:StepPhysics(1/60)
+        assert(p.AssemblyLinearVelocity.Y > 0, "no lift")
+        near(q.AssemblyLinearVelocity.Y,0)
+        assert(r.AssemblyLinearVelocity.Y < 0, "no sinking")
+        assert(not table.find(p:GetTouchingParts(), t), "water became a solid")
+        workspace:StepPhysics(2)
+        near(p.Position.Y,40,.1)
+        assert(s.TouchingSurface and not s.FullySubmerged)
+        near(q.Position.Y,30)
+        assert(r.Position.Y < 8, tostring(r.Position))
+        t:Clear()
+        workspace:StepPhysics(.25)
+        assert(p.Position.Y<36 and not s.TouchingSurface, "drain did not remove lift")
+    "#);
+}
+
+#[test]
+fn shape_volume_matches_mass_at_neutral_density_and_filters_exclude_other_parts() {
+    run(r#"
+        fill()
+        local p = part(0,22,1)
+        local other = part(-8,32,.25)
+        for _,shape in ipairs({Enum.PartType.Ball,Enum.PartType.Cylinder,Enum.PartType.Block}) do
+            p.Shape = shape
+            p.CFrame = cf(0,22,0)*CFrame.Angles(.3,.6,1.1)
+            p.Size = v(4,4,4)
+            p.CanCollide = false
+            p.CanTouch = false
+            workspace:StepPhysics(.25,{p})
+            near(p.Position.Y,22)
+            near(p.AssemblyLinearVelocity.Magnitude,0)
+            near(p.AssemblyAngularVelocity.Magnitude,0)
+            near(other.Position.Y,32)
+        end
+        p.CustomPhysicalProperties = PhysicalProperties.new(.5,0,0)
+        workspace:StepPhysics(.1,{p})
+        assert(p.Position.Y > 22)
+    "#);
+}
+
+#[test]
+fn passive_crate_wakes_on_flood_sleeps_at_the_surface_and_wakes_on_drain() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(format!(
+        "{SETUP}\n{}",
+        r#"
+        crate, gauge = part(0,1,.5)
+        crate.CanTouch = false
+        function flood()
+            t:FillBlock(cf(0,8,0),v(16,16,16),Enum.Material.Water)
+        end
+    "#
+    ))
+    .exec()
+    .unwrap();
+    let step = |n| tests::pump_frames(&lua, &ctx, &sched, n, 1. / 60.);
+    step(3);
+    lua.load("flood()").exec().unwrap();
+    step(270);
+    lua.load("assert(math.abs(crate.Position.Y-16)<.01, 'did not float '..crate.Position.Y)")
+        .exec()
+        .unwrap();
+    let st = ensure_state(&lua);
+    assert_eq!(st.borrow().sleeping.len(), 1, "missing water support");
+    lua.load("assert(crate.AssemblyLinearVelocity.Magnitude==0, 'residual motion '..crate.AssemblyLinearVelocity.Magnitude)").exec().unwrap();
+    let runs = st.borrow().runs;
+    step(10);
+    assert_eq!(st.borrow().runs, runs, "settled body still ticking");
+    lua.load("workspace.Terrain:Clear()").exec().unwrap();
+    step(60);
+    lua.load("assert(math.abs(crate.Position.Y-1)<.01, 'still afloat '..crate.Position.Y)")
+        .exec()
+        .unwrap();
+}
+
+#[test]
+fn displacement_off_center_rolls_a_welded_pair_without_splitting_it() {
+    run(r#"
+        t:FillBlock(cf(8,24,0), v(16,32,16), Enum.Material.Water)
+        local p = part(-3,24,.5)
+        local q = part(3,24,.5)
+        p.RootPriority = 100
+        local w = Instance.new("WeldConstraint",p)
+        w.Part0, w.Part1 = p,q
+        workspace:StepPhysics(1/60)
+        near(p.AssemblyLinearVelocity.Y,0)
+        assert(p.AssemblyAngularVelocity.Z > .1, "right pontoon should rise")
+        near((q.Position-p.Position).Magnitude,6)
+        near((p.Position.Y+q.Position.Y)/2,24)
+        near((p.AssemblyAngularVelocity-q.AssemblyAngularVelocity).Magnitude,0)
+    "#);
+}
+
+#[test]
+fn water_damps_momentum_but_dry_air_does_not() {
+    run(r#"
+        workspace.Gravity = 0
+        fill()
+        local p = part(-8,24,1)
+        local q = part(-8,50,1)
+        for _,item in ipairs({p,q}) do
+            item.AssemblyAngularVelocity = v(0,5,0)
+            item.AssemblyLinearVelocity = v(10,0,0)
+        end
+        workspace:StepPhysics(.5)
+        assert(p.AssemblyLinearVelocity.X > 0 and p.AssemblyLinearVelocity.X < 1)
+        assert(p.AssemblyAngularVelocity.Y > 0 and p.AssemblyAngularVelocity.Y < 1)
+        near(q.AssemblyLinearVelocity.X,10)
+        near(q.AssemblyAngularVelocity.Y,5)
+    "#);
+}
+
+#[test]
+fn mixed_voxels_partial_water_replacement_and_region_paste_refresh_the_sampler() {
+    run(r#"
+        local r = Region3.new(v(-4,16,-4),v(0,20,0))
+        local p,s = part(-2,17,1)
+        p.Position = v(-2,17,-2)
+        p.Size = v(.25,.25,.25)
+        p.Anchored = true
+        local m = Enum.Material
+        t:WriteVoxelChannels(r,4,{LiquidOccupancy={{{0.5}}}})
+        assert(s.TouchingSurface)
+        p.Position = v(-2,19,-2)
+        assert(not s.TouchingSurface, "above the partial water surface")
+        t:WriteVoxelChannels(r,4,{SolidMaterial={{{m.Rock}}},SolidOccupancy={{{.5}}}})
+        assert(s.TouchingSurface, "mixed cell lost liquid")
+        p.Position = v(-2,17,-2)
+        assert(not s.TouchingSurface, "in rock")
+        t:FillBlock(cf(-2,18,-2),v(4,4,4),m.Water)
+        local vi = Vector3int16.new
+        local saved = t:CopyRegion(Region3int16.new(vi(-1,4,-1),vi(0,5,0)))
+        t:ReplaceMaterial(r,4,m.Water,m.Ice)
+        assert(not s.TouchingSurface, "frozen cell")
+        t:ReplaceMaterial(r,4,m.Ice,m.Water)
+        assert(s.TouchingSurface)
+        t:Clear()
+        assert(not s.TouchingSurface)
+        t:PasteRegion(saved,vi(-1,4,-1),true)
+        assert(s.TouchingSurface)
+        saved:Destroy()
+    "#);
+}
+
+#[test]
+fn replacement_world_does_not_inherit_water_at_the_same_address() {
+    let (lua, ctx, _sched) = tests::setup_world(vec![]);
+    lua.load(format!("{SETUP}\nfill()")).exec().unwrap();
+    let terrain = ctx
+        .borrow()
+        .nodes
+        .first_live_id_of_class("Terrain")
+        .unwrap();
+    let wet = || geometry::terrain_voxels::water::present(&ctx, &terrain);
+    assert!(wet());
+    let fresh = ctx.borrow().fork_for_vm();
+    ctx.replace(fresh);
+    assert!(!wet(), "old world retained");
+    step_auto(&lua, &ctx, 1. / 60.).unwrap();
+    assert!(ensure_state(&lua).borrow().active_roots.is_empty());
+}
+
+#[test]
+fn moving_a_folder_into_a_pond_wakes_its_local_parts_only() {
+    let (lua, ctx, sched) = tests::setup_world(vec![]);
+    lua.load(format!(
+        "{SETUP}\n{}",
+        r#"
+        fill()
+        parent = Instance.new("Folder")
+        crate, gauge = part(0,25,.5)
+        crate.Parent = parent
+        remote = part(100,25,.5)
+        anchored = part(4,25,.5)
+        anchored.Anchored = true
+    "#
+    ))
+    .exec()
+    .unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 4, 1. / 60.);
+    lua.load("assert(crate.Position.Y == 25); parent.Parent = workspace")
+        .exec()
+        .unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 4, 1. / 60.);
+    lua.load(
+        "assert(crate.Position.Y > 25 and remote.Position.Y == 25 and anchored.Position.Y == 25)",
+    )
+    .exec()
+    .unwrap();
+}

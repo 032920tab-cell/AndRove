@@ -5411,6 +5411,7 @@ pub(crate) mod terrain_voxels {
     use std::collections::HashMap;
     mod channels;
     mod regions;
+    pub(crate) mod water;
 
     pub(crate) const CELL_SIZE: f64 = 4.0;
     const HALF_CELL: f64 = 2.0;
@@ -5446,6 +5447,7 @@ pub(crate) mod terrain_voxels {
     #[derive(Default)]
     pub(crate) struct TerrainGrid {
         cells: HashMap<[i32; 3], Voxel>,
+        water: water::Counts,
         bounds_min: [i32; 3],
         bounds_max: [i32; 3],
         bounds_dirty: bool,
@@ -5464,6 +5466,7 @@ pub(crate) mod terrain_voxels {
 
         fn clear(&mut self) {
             self.cells.clear();
+            self.water = water::Counts::default();
             self.cells.shrink_to(0);
             self.bounds_min = [0; 3];
             self.bounds_max = [0; 3];
@@ -5476,7 +5479,8 @@ pub(crate) mod terrain_voxels {
 
         fn set_cell(&mut self, cell: [i32; 3], voxel: Voxel) -> mlua::Result<()> {
             if voxel.material == MATERIAL_AIR || voxel.occupancy == 0 {
-                if self.cells.remove(&cell).is_some() {
+                if let Some(old) = self.cells.remove(&cell) {
+                    self.water.remove(old);
                     if self.cells.is_empty() {
                         self.bounds_min = [0; 3];
                         self.bounds_max = [0; 3];
@@ -5491,12 +5495,15 @@ pub(crate) mod terrain_voxels {
             }
             let was_empty = self.cells.is_empty();
             if let Some(existing) = self.cells.get_mut(&cell) {
+                self.water.remove(*existing);
+                self.water.add(voxel);
                 *existing = voxel;
                 return Ok(());
             }
             if self.cells.len() >= MAX_TERRAIN_CELLS {
                 return Err(err("Terrain sparse voxel cell limit (65536) exceeded"));
             }
+            self.water.add(voxel);
             self.cells.insert(cell, voxel);
             if was_empty {
                 self.bounds_min = cell;
@@ -5551,6 +5558,8 @@ pub(crate) mod terrain_voxels {
 
     struct TerrainWorldEntry {
         world: Weak<RefCell<world::World>>,
+        // A worker can install a different scene into the same Rc.
+        uid: u64,
         grids: HashMap<String, TerrainGrid>,
     }
 
@@ -5575,7 +5584,8 @@ pub(crate) mod terrain_voxels {
             let Some(entry) = guard.get(&key) else {
                 return f(None);
             };
-            if entry.world.strong_count() == 0 || !std::ptr::eq(entry.world.as_ptr(), Rc::as_ptr(ctx))
+            if entry.uid != ctx.borrow().uid
+                || entry.world.strong_count() == 0 || !std::ptr::eq(entry.world.as_ptr(), Rc::as_ptr(ctx))
             {
                 return f(None);
             }
@@ -5593,7 +5603,8 @@ pub(crate) mod terrain_voxels {
         TERRAIN_STORE.with(|store| {
             let mut guard = store.borrow_mut();
             let valid_existing = guard.get(&key).is_some_and(|entry| {
-                entry.world.strong_count() > 0 && std::ptr::eq(entry.world.as_ptr(), Rc::as_ptr(ctx))
+                entry.uid == ctx.borrow().uid
+                    && entry.world.strong_count() > 0 && std::ptr::eq(entry.world.as_ptr(), Rc::as_ptr(ctx))
             });
             if !valid_existing {
                 guard.remove(&key);
@@ -5608,6 +5619,7 @@ pub(crate) mod terrain_voxels {
                     key,
                     TerrainWorldEntry {
                         world: Rc::downgrade(ctx),
+                        uid: ctx.borrow().uid,
                         grids: HashMap::new(),
                     },
                 );
@@ -5773,13 +5785,14 @@ pub(crate) mod terrain_voxels {
             let Some(entry) = guard.get(&key) else {
                 return Vec::new();
             };
-            if entry.world.strong_count() == 0 || !std::ptr::eq(entry.world.as_ptr(), Rc::as_ptr(ctx))
+            if entry.uid != ctx.borrow().uid
+                || entry.world.strong_count() == 0 || !std::ptr::eq(entry.world.as_ptr(), Rc::as_ptr(ctx))
             {
                 return Vec::new();
             }
             let mut out = Vec::new();
             let mut collect_from = |grid: &TerrainGrid| -> bool {
-                if grid.is_empty() || out.len() >= limit {
+                if grid.water.only_water(grid.len()) || out.len() >= limit {
                     return out.len() >= limit;
                 }
                 for_each_cell_in_grid_aabb(grid, query_min, query_max, |cell, voxel| {
@@ -6992,7 +7005,7 @@ pub(crate) mod terrain_voxels {
                                 ];
                                 if let Some(v) = grid.cells.get_mut(&cell) {
                                     if v.matches_default(src_mat) {
-                                        v.material = dst_mat;
+                                        grid.water.replace_material(v, dst_mat);
                                     }
                                 }
                             }
@@ -7008,7 +7021,7 @@ pub(crate) mod terrain_voxels {
                             && c[2] >= c_min[2]
                             && c[2] < c_max_excl[2]
                         {
-                            v.material = dst_mat;
+                            grid.water.replace_material(v, dst_mat);
                         }
                     }
                 }

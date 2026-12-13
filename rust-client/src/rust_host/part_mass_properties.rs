@@ -148,21 +148,7 @@ impl Observation {
             }
             return Ok(mass as f64);
         }
-        let mut volume = size[0] * size[1] * size[2];
-        match read_shape(&self.class, self.values[2].as_ref())? {
-            0 => {
-                let d = size.into_iter().fold(f64::INFINITY, f64::min);
-                volume = d * d * d * std::f64::consts::PI / 6.;
-            }
-            1 => {}
-            2 => {
-                let d = size[1].min(size[2]);
-                volume = size[0] * d * d * std::f64::consts::PI / 4.;
-            }
-            3 => volume *= 0.5,
-            4 => volume /= 3.,
-            _ => unreachable!(),
-        }
+        let volume = primitive_volume(size, read_shape(&self.class, self.values[2].as_ref())?);
         let mass = volume * self.density()?;
         if !mass.is_finite() || mass <= 0. || mass > f32::MAX as f64 {
             return Err(err("Mass exceeds finite positive range"));
@@ -285,6 +271,42 @@ pub(crate) fn assembly_inputs_current(
         .iter()
         .all(|revision| *revision <= sequence)
         && observation.material_report_current(sequence))
+}
+
+fn primitive_volume(size: [f64; 3], shape: i64) -> f64 {
+    let mut volume = size[0] * size[1] * size[2];
+    match shape {
+        0 => {
+            let d = size.into_iter().fold(f64::INFINITY, f64::min);
+            volume = d * d * d * std::f64::consts::PI / 6.;
+        }
+        1 => {}
+        2 => {
+            let d = size[1].min(size[2]);
+            volume = size[0] * d * d * std::f64::consts::PI / 4.;
+        }
+        3 => volume *= 0.5,
+        4 => volume /= 3.,
+        _ => unreachable!(),
+    }
+    volume
+}
+
+/// Displacement uses geometric volume, independent of density and any
+/// received Mass override. Keep the same shape rules as GetMass.
+pub(in crate::rust_host) fn volume(ctx: &WorldRef, id: &str, size: [f64; 3]) -> f64 {
+    let w = ctx.borrow();
+    if let Some(class) = w.nodes.class_name(id) {
+        if is_triangle_mesh(class) {
+            let get = |key| world::get_property(ctx, id, key).ok();
+            if let Some((_, v)) = mesh_geometry(class, size, get("InitialSize").as_ref(), get("UnscaledVolume").as_ref()) {
+                return f64::from(v);
+            }
+        }
+        let value = world::get_property(ctx, id, "Shape").ok();
+        return primitive_volume(size, read_shape(class, value.as_ref()).unwrap_or(1));
+    }
+    primitive_volume(size, 1)
 }
 
 pub(crate) fn read(ctx: &WorldRef, id: &str) -> mlua::Result<f64> {

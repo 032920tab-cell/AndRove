@@ -44,6 +44,10 @@ mod physics_pose;
 mod physics_walk;
 #[path = "physics_velocity.rs"]
 mod velocity;
+#[path = "physics_buoyancy_sensor.rs"]
+mod buoyancy_sensor;
+#[path = "physics_water.rs"]
+mod physics_water;
 
 const DEFAULT_GRAVITY: f64 = 196.2;
 const DEFAULT_WALK_SPEED: f64 = 16.0;
@@ -139,6 +143,7 @@ struct LocalPhysicsState {
     // collision, so this cannot be inferred from active_touches.
     sleeping: HashMap<String, SleepingBody>,
     sleep_cursor: Option<(u64, u64)>,
+    water: physics_water::Watch,
     #[cfg(test)]
     runs: u64,
     active_humanoids: HashMap<String, HumanoidController>,
@@ -666,6 +671,7 @@ impl LocalPhysicsState {
         self.last_intent_sequence = 0;
         self.active_roots.clear();
         self.sleeping.clear();
+        self.water = physics_water::Watch::default();
         self.sleep_cursor = None;
         self.active_humanoids.clear();
         self.local_owned_humanoids.clear();
@@ -732,6 +738,7 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
 pub(crate) fn install_world(ctx: &world::WorldRef) {
     if !ctx.borrow().method_names.contains("StepPhysics") {
         world::register_method(ctx, "WorldRoot", "StepPhysics", step_physics_method);
+        buoyancy_sensor::install(ctx);
     }
 }
 
@@ -988,6 +995,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
     // O(1) zero-allocation fast exit when nothing has changed and nothing is awake.
     if !st.full_gravity_enabled
         && st.initial_scan_done
+        && st.water.idle(&ctx.borrow(), st.idle_record_epoch)
         && (st.paused_activity || (st.active_roots.is_empty() && st.active_humanoids.is_empty()))
         && ((!st.paused_activity && st.active_touches.is_empty() && st.sleeping.is_empty())
             || st.idle_record_epoch == record_epoch)
@@ -1026,6 +1034,8 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
     };
 
     let live_excluded_char = live_detached_character_root(ctx, &state_rc.borrow());
+    physics_water::wake(ctx, &mut state_rc.borrow_mut(), &workspace_id,
+        live_excluded_char.as_ref().and_then(|e| e.root_id.as_deref()));
     harvest_activity(
         ctx,
         &mut state_rc.borrow_mut(),
@@ -2816,6 +2826,7 @@ fn run_simulation(
     }
 
     let linked_sockets = physics_socket::linked(&mech_constraints);
+    let mut water = physics_water::Water::new(ctx, &sparse_terrain_ids);
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
     let substeps = ((dt / MAX_SUBSTEP_DT).ceil() as usize).clamp(1, max_substeps);
     let h = dt / (substeps as f64);
@@ -2837,6 +2848,9 @@ fn run_simulation(
         for asm in &mut assemblies {
             asm.step_start = asm.pos;
             accumulate_forces(ctx, asm, gravity, h);
+        }
+        if let Some(water) = &mut water {
+            water.step(ctx, &mut assemblies, gravity, h);
         }
         if has_drives {
             velocity::solve(&mut assemblies, h);
@@ -2869,6 +2883,11 @@ fn run_simulation(
         );
     }
 
+    if !explicit_call && !full_gravity && mech_constraints.is_empty() {
+        if let Some(water) = &water {
+            water.settle(&mut assemblies);
+        }
+    }
     let destroy_height = read_fallen_parts_destroy_height(ctx, world_root_id);
     let mut fallen_to_destroy = Vec::<String>::new();
 
@@ -2993,9 +3012,10 @@ fn run_simulation(
         let ang_sq = asm.ang_vel[0] * asm.ang_vel[0]
             + asm.ang_vel[1] * asm.ang_vel[1]
             + asm.ang_vel[2] * asm.ang_vel[2];
+        let afloat = water.as_ref().and_then(|w| w.support(asm_idx));
         let awake = !asm.movers.is_empty()
             || constraint_awake_asm.contains(&asm_idx)
-            || !asm.grounded
+            || (!asm.grounded && afloat.is_none())
             || speed_sq > 1.0e-4
             || ang_sq > 1.0e-4;
 
@@ -3016,10 +3036,11 @@ fn run_simulation(
         }
         if workspace_step {
             let mut st = state_rc.borrow_mut();
-            let sleeping = asm.grounded && !st.active_roots.contains(asm.root_id.as_ref())
+            let sleeping = (asm.grounded || afloat.is_some()) && !st.active_roots.contains(asm.root_id.as_ref())
                 && asm.humanoid_id.as_ref().is_none_or(|id| !st.active_humanoids.contains_key(id));
             let floor_id = asm.resting_on.map(|index| assemblies[index].root_id.as_ref())
-                .or_else(|| asm.floor_index.map(|index| colliders.get(index).id.as_ref()));
+                .or_else(|| asm.floor_index.map(|index| colliders.get(index).id.as_ref()))
+                .or(afloat);
             if let Some(support) = floor_id.filter(|_| sleeping) {
                 let bounds = Aabb3::from_center_extents(asm.pos, world_extents(&asm.rot, asm.collision_half()));
                 if let Some(old) = st.sleeping.get_mut(asm.root_id.as_ref()).filter(|old| {
@@ -3046,6 +3067,9 @@ fn run_simulation(
             // The solver's own writeback is already reflected in the contacts.
             // Record this before dispatch so callback edits still wake it.
             st.idle_record_epoch = w.nodes.epoch();
+            if only_motion {
+                st.water.published(&w);
+            }
         }
     }
 
@@ -6185,6 +6209,10 @@ mod mover_tests;
 #[cfg(test)]
 #[path = "physics_walk_tests.rs"]
 mod walk_tests;
+
+#[cfg(test)]
+#[path = "physics_water_tests.rs"]
+mod water_tests;
 
 #[cfg(test)]
 mod tests {

@@ -13,6 +13,7 @@ const [bin, ...scenes] = process.argv.slice(2);
 if (!bin) throw Error('usage: node tests/offline-engine.cjs PATH_TO_ROVE_TERMINAL [SCENE ...]');
 const worker = resolve(bin);
 const checks = {
+    'engine-water': {"frames":180,"checks":10},
     'engine-support': {"frames":126,"checks":3},
     'engine-links': {"frames":126,"checks":17},
     'engine-nav-load': {"frames":208,"checks":32},

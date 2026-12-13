@@ -70,6 +70,8 @@ const MAX_HEADER_LOG: usize = 8192;
 pub struct NodeMap {
     /// Changes on every mutation (see `NEXT_EPOCH`); copied by `clone`.
     epoch: u64,
+    /// Sparse terrain edits can wake loose bodies even without a property write.
+    terrain_epoch: u64,
     /// Changes whenever a header (name, parent, class, lifecycle) or the set of
     /// records changes; property-only writes (`data_mut`, pruning) keep it. Drawn
     /// from `NEXT_EPOCH` too, so it is never shared by two maps.
@@ -315,6 +317,7 @@ impl Clone for NodeMap {
     fn clone(&self) -> Self {
         Self {
             epoch: self.epoch,
+            terrain_epoch: self.terrain_epoch,
             header_epoch: std::cell::Cell::new(NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
             records: self.records.clone(),
             hashes: self.hashes.clone(),
@@ -468,6 +471,11 @@ impl NodeMap {
     /// new geometry without materializing an overlay or dirtying hierarchy.
     pub(crate) fn note_terrain_edit(&mut self, id: &str) {
         self.bump_epoch_for(id);
+        self.terrain_epoch = self.epoch;
+    }
+
+    pub(crate) fn terrain_epoch(&self) -> u64 {
+        self.terrain_epoch
     }
     /// A mutation that may touch any node.
     fn bump_epoch_all(&mut self) {
