@@ -181,6 +181,53 @@ fn vr_service_uses_local_capability_without_filling_unknown_properties() -> mlua
 }
 
 #[test]
+fn modifier_queries_follow_both_sides_and_pointer_events() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let ctx = fixture();
+    let scheduler = install(&lua, &ctx)?;
+    lua.globals()
+        .set("uis", world::instance(&lua, &ctx, "uis")?)?;
+    let events = |events| -> mlua::Result<()> {
+        input::action(&lua, &ctx, &json!({"events":events}))?;
+        let result = scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        Ok(())
+    };
+    let key =
+        |phase: &str, key: &str| json!({"phase":phase,"input_type":"Keyboard","key_code":key});
+    events(json!([
+        key("begin","LeftShift"), key("begin","RightShift"),
+        key("begin","RightControl"), key("begin","LeftAlt"), key("begin","LeftMeta"),
+        {"phase":"begin","input_type":"MouseButton1","position":[20,17,0]}
+    ]))?;
+    lua.load(
+        r#"
+        click=uis:GetMouseButtonsPressed()[1]
+        function down(mod) return click:IsModifierKeyDown(mod) end
+        assert(down(Enum.ModifierKey.Shift) and down(Enum.ModifierKey.Ctrl))
+        assert(down(Enum.ModifierKey.Meta) and down(Enum.ModifierKey.Alt))
+        assert(not pcall(down, Enum.KeyCode.A) and not pcall(down))
+    "#,
+    )
+    .exec()?;
+    events(json!([
+        key("end", "LeftShift"),
+        key("end", "RightControl"),
+        key("end", "LeftMeta")
+    ]))?;
+    lua.load(
+        r#"
+        assert(down(Enum.ModifierKey.Shift) and not down(Enum.ModifierKey.Ctrl))
+        assert(not down(Enum.ModifierKey.Meta) and down(Enum.ModifierKey.Alt))
+    "#,
+    )
+    .exec()?;
+    events(json!([key("end", "RightShift"), key("end", "LeftAlt")]))?;
+    lua.load("assert(not down(Enum.ModifierKey.Shift) and not down(Enum.ModifierKey.Alt))")
+        .exec()
+}
+
+#[test]
 fn synthetic_keyboard_events_keep_typed_objects_and_ordered_callbacks() -> mlua::Result<()> {
     let lua = Lua::new();
     let ctx = fixture();

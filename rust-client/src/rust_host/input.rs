@@ -352,6 +352,25 @@ fn method_keydown(
 ) -> mlua::Result<MultiValue> {
     input_method(lua, ctx, id, args, "IsKeyDown")
 }
+
+fn modifier_down(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    let modifier = super::enums::cast_enum_arg(lua, "ModifierKey", args.front(), 1)?;
+    let keys: &[&str] = match modifier {
+        0 => &["LeftShift", "RightShift"],
+        1 => &["LeftControl", "RightControl"],
+        2 => &["LeftAlt", "RightAlt"],
+        3 => &["LeftMeta", "RightMeta", "LeftSuper", "RightSuper"],
+        _ => &[],
+    };
+    // Inspect this VM's held contacts, including modifiers on a mouse
+    // click. Releasing one side cannot clear the other.
+    let down =
+        state(lua)?.borrow().contacts.values().any(|contact| {
+            contact.input_type == "Keyboard" && keys.contains(&contact.key.as_str())
+        });
+    Ok(MultiValue::from_vec(vec![Value::Boolean(down)]))
+}
+
 fn method_buttondown(
     lua: &Lua,
     ctx: &WorldRef,
@@ -3852,6 +3871,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_setter(ctx, "MouseBehavior", set_mouse_behavior);
     world::register_setter(ctx, "MouseIconEnabled", set_mouse_icon_enabled);
     world::register_setter(ctx, "MouseDeltaSensitivity", set_mouse_sensitivity);
+    world::register_method(ctx, "InputObject", "IsModifierKeyDown", modifier_down);
     world::register_class_keyed_getter(ctx, "InputObject", "KeyCode", input_getter);
     world::register_setter(ctx, "KeyCode", input_set_key);
     world::register_class_keyed_getter(ctx, "InputObject", "UserInputType", input_getter);
