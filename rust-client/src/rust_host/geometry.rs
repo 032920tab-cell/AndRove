@@ -4554,14 +4554,12 @@ fn mass_assembly_members(ctx: &WorldRef, id: &str) -> mlua::Result<Vec<String>> 
 }
 
 pub(crate) fn mass_assembly_root(ctx: &WorldRef, members: &[String], id: &str) -> mlua::Result<String> {
-    let mut candidates = members.to_vec();
-    candidates.push(id.to_owned());
-    if candidates.len() < 2 {
+    if members.is_empty() {
         return Ok(id.to_owned());
     }
     let mut best: Option<(bool, bool, i64, f64)> = None;
     let mut selected = std::collections::HashSet::new();
-    for candidate in &candidates {
+    for candidate in members.iter().map(String::as_str).chain(std::iter::once(id)) {
         let anchored = world::get_property(ctx, candidate, "Anchored")?
             .as_bool()
             .ok_or_else(|| err("assembly root Anchored is unavailable"))?;
@@ -4610,15 +4608,15 @@ pub(crate) fn mass_assembly_root(ctx: &WorldRef, members: &[String], id: &str) -
         match best {
             None => {
                 best = Some(score);
-                selected.insert(candidate.clone());
+                selected.insert(candidate.to_owned());
             }
             Some(old) if score > old => {
                 best = Some(score);
                 selected.clear();
-                selected.insert(candidate.clone());
+                selected.insert(candidate.to_owned());
             }
             Some(old) if score == old => {
-                selected.insert(candidate.clone());
+                selected.insert(candidate.to_owned());
             }
             _ => {}
         }

@@ -94,6 +94,7 @@ mod tests {
     fn body(i: usize, pos: [f64; 3]) -> SimulatedAssembly {
         let id = format!("part-{i:03}");
         SimulatedAssembly {
+            inertia: None,
             root_id: id.clone(),
             character_id: None,
             humanoid_id: None,

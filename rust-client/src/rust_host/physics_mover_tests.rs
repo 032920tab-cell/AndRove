@@ -153,3 +153,135 @@ fn changing_mass_and_shape_recomputes_the_next_impulse() {
         accelerate()
     "#);
 }
+
+#[test]
+fn vector_force_creates_the_same_spin_as_an_offset_impulse() {
+    run(r#"
+        p.Size = v(2,4,6)
+        p.CFrame = p.CFrame * CFrame.Angles(.3,.2,.5)
+        a.Position = v(0,2,0)
+        local drive = Instance.new("VectorForce",p)
+        drive.Attachment0 = a
+        drive.RelativeTo = Enum.ActuatorRelativeTo.World
+        drive.Force = v(1500,0,600)
+        local arm = a.WorldPosition - p.AssemblyCenterOfMass
+        local spin = p:TorqueToAngularAcceleration(arm:Cross(drive.Force)) / 60
+        local expectedVelocity = drive.Force / (60*p:GetMass())
+        local frame = p.CFrame
+        step()
+        near(p.AssemblyLinearVelocity,expectedVelocity)
+        near(p.AssemblyAngularVelocity,spin, "off-center spin")
+        drive.ApplyAtCenterOfMass = true
+        p.CFrame = frame
+        p.AssemblyLinearVelocity = v(0,0,0)
+        p.AssemblyAngularVelocity = v(0,0,0)
+        step()
+        near(p.AssemblyLinearVelocity,expectedVelocity)
+        near(p.AssemblyAngularVelocity,v(0,0,0), "centered force")
+        drive.Enabled = false
+        p:ApplyImpulseAtPosition(drive.Force / 60,a.WorldPosition)
+        near(p.AssemblyAngularVelocity,spin,"instantaneous impulse")
+    "#);
+}
+
+#[test]
+fn torque_axes_and_angular_drive_budget_match_inertia_queries() {
+    run(r#"
+        local q,b = body(10)
+        q.Anchored = true
+        b.CFrame = CFrame.Angles(0,0,math.pi/2)
+        p.Size = v(2,4,6)
+        local t = Instance.new("Torque",p)
+        t.Attachment0 = a
+        t.Attachment1 = b
+        t.RelativeTo = Enum.ActuatorRelativeTo.Attachment1
+        t.Torque = v(960,0,0)
+        local expected = p:TorqueToAngularAcceleration(v(0,960,0))/60
+        step()
+        near(p.AssemblyAngularVelocity,expected,"rotated torque")
+        t.Enabled = false
+        p.AssemblyAngularVelocity = v(0,0,0)
+        local av = Instance.new("AngularVelocity",p)
+        av.Attachment0 = a
+        av.RelativeTo = Enum.ActuatorRelativeTo.World
+        av.AngularVelocity = v(0,20,0)
+        av.MaxTorque = 960
+        step()
+        near(p.AssemblyAngularVelocity,expected,"torque-limited")
+        av.MaxTorque = math.huge
+        step()
+        near(p.AssemblyAngularVelocity,v(0,20,0),"unlimited")
+    "#);
+}
+
+#[test]
+fn corner_wedge_angular_impulse_uses_the_same_tensor_as_the_conversion_methods() {
+    run(r#"
+        local wedge = Instance.new("CornerWedgePart",workspace)
+        wedge.Size = v(3,5,2)
+        wedge.CFrame = CFrame.new(0,80,0)*CFrame.Angles(.3,-.5,.2)
+        local impulse = v(3,-2,4)
+        local expected = wedge:TorqueToAngularAcceleration(impulse)
+        wedge:ApplyAngularImpulse(impulse)
+        near(wedge.AssemblyAngularVelocity,expected,"corner wedge")
+    "#);
+}
+
+#[test]
+fn legacy_thrust_applies_local_force_at_local_location() {
+    run(r#"
+        p.CFrame = p.CFrame * CFrame.Angles(0,0,math.pi/2)
+        local thrust = Instance.new("BodyThrust",p)
+        thrust.Location = v(0,1,0)
+        thrust.Force = v(480,0,0)
+        step()
+        near(p.AssemblyLinearVelocity,v(0,1,0),"local thrust")
+        near(p.AssemblyAngularVelocity,v(0,0,-1.5),"local lever")
+    "#);
+}
+
+#[test]
+fn welded_child_drives_in_its_own_axes_and_spins_the_pair_about_center_of_mass() {
+    run(r#"
+        local q,b = body(4)
+        p.RootPriority = 100
+        q.CFrame = q.CFrame * CFrame.Angles(0,0,math.pi/2)
+        local weld = Instance.new("WeldConstraint",p)
+        weld.Part0, weld.Part1 = p,q
+        local force = Instance.new("VectorForce",q)
+        force.Attachment0 = b
+        force.Force = v(960,0,0)
+        force.RelativeTo = Enum.ActuatorRelativeTo.Attachment0
+        local expected = p:TorqueToAngularAcceleration(v(0,0,1920)) / 60
+        local center = (p.Position + q.Position)/2
+        step()
+        near(p.AssemblyLinearVelocity,v(0,1,0),"welded direction")
+        near(p.AssemblyAngularVelocity,expected,"welded lever")
+        near(q.AssemblyAngularVelocity,expected,"welded passenger")
+        near((p.Position+q.Position)/2,center + v(0,1/60,0),"moving center")
+    "#);
+}
+
+#[test]
+fn angular_motor_can_transfer_equal_opposite_angular_impulses() {
+    run(r#"
+        local q,b = body(10)
+        q.Size = v(2,4,2)
+        local d = Instance.new("AngularVelocity",p)
+        d.Attachment0, d.Attachment1 = a,b
+        d.RelativeTo = Enum.ActuatorRelativeTo.Attachment1
+        d.AngularVelocity = v(0,0,10)
+        d.MaxTorque = math.huge
+        d.ReactionTorqueEnabled = true
+        step()
+        near(p.AssemblyAngularVelocity - q.AssemblyAngularVelocity,v(0,0,10),"relative speed")
+        near(p:AngularAccelerationToTorque(p.AssemblyAngularVelocity)
+            + q:AngularAccelerationToTorque(q.AssemblyAngularVelocity),v(0,0,0),"momentum")
+        d.ReactionTorqueEnabled = false
+        local spin = q.AssemblyAngularVelocity
+        d.AngularVelocity = v(0,0,-5)
+        step()
+        near(q.AssemblyAngularVelocity,spin,"no reaction")
+        near(p.AssemblyAngularVelocity - spin,v(0,0,-5),"new speed")
+    "#);
+}

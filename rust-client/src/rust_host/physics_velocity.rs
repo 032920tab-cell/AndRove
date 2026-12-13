@@ -9,13 +9,109 @@ enum Limit {
 }
 
 #[derive(Clone)]
-pub(super) struct Drive {
+pub(super) struct Frame {
     axes: [f64; 9],
+    follows_self: bool,
+    reference: Option<Box<Reference>>,
+}
+
+impl Frame {
+    pub(super) fn simple(local: bool) -> Self {
+        Self {
+            axes: IDENTITY_ROT,
+            follows_self: local,
+            reference: None,
+        }
+    }
+    pub(super) fn read(
+        ctx: &world::WorldRef,
+        id: &str,
+        local: [f64; 9],
+        att1: Option<&str>,
+        in_scope: &impl Fn(&str) -> bool,
+        relative: i64,
+        velocity: Option<bool>,
+    ) -> Option<Self> {
+        let mut frame = Self::simple(relative == 0);
+        if relative == 0 {
+            frame.axes = local;
+        } else if relative == 1 {
+            let att = att1?;
+            let part = resolve_attachment_part(ctx, att)?;
+            if !in_scope(&part) {
+                return None;
+            }
+            let (_, rotation) = read_attachment_world_frame(ctx, att)?;
+            let (velocity, reaction) = match velocity {
+                Some(true) => (
+                    read_vec3_prop(ctx, &part, "AssemblyAngularVelocity").unwrap_or_default(),
+                    read_bool(ctx, id, "ReactionTorqueEnabled") == Some(true),
+                ),
+                Some(false) => (
+                    read_vec3_prop(ctx, &part, "AssemblyLinearVelocity").unwrap_or_default(),
+                    read_bool(ctx, id, "ReactionForceEnabled") != Some(false),
+                ),
+                None => ([0.; 3], false),
+            };
+            frame.reference = Some(Box::new(Reference {
+                part,
+                rotation,
+                velocity,
+                reaction,
+                bound: None,
+            }));
+        }
+        Some(frame)
+    }
+
+    pub(super) fn rebase(&mut self, rot: &[f64; 9]) {
+        if self.follows_self {
+            self.axes = mul_mat(rot, &self.axes);
+        }
+    }
+    pub(super) fn basis(&self, rot: &[f64; 9]) -> [f64; 9] {
+        if self.follows_self {
+            mul_mat(rot, &self.axes)
+        } else if let Some(r) = &self.reference {
+            mul_mat(&r.rotation, &self.axes)
+        } else {
+            self.axes
+        }
+    }
+    pub(super) fn has_reference(&self) -> bool {
+        self.reference.is_some()
+    }
+    pub(super) fn reaction_part(&self) -> Option<&str> {
+        self.reference
+            .as_ref()
+            .filter(|r| r.reaction)
+            .map(|r| r.part.as_str())
+    }
+}
+
+impl MoverSpec {
+    pub(super) fn frame(&self) -> Option<&Frame> {
+        match self {
+            Self::LinearVelocity(d) | Self::AngularVelocity(d) => Some(&d.frame),
+            Self::Force { frame, .. } | Self::Torque { frame, .. } => Some(frame),
+            _ => None,
+        }
+    }
+    pub(super) fn frame_mut(&mut self) -> Option<&mut Frame> {
+        match self {
+            Self::LinearVelocity(d) | Self::AngularVelocity(d) => Some(&mut d.frame),
+            Self::Force { frame, .. } | Self::Torque { frame, .. } => Some(frame),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Drive {
+    pub(super) frame: Frame,
     dimensions: usize,
     target: [f64; 3],
     limit: Limit,
-    follows_self: bool,
-    reference: Option<Box<Reference>>,
 }
 
 // Most drives are world- or self-relative. Do not reserve a second pose in
@@ -52,7 +148,7 @@ impl Drive {
     ) -> Option<Self> {
         let relative = read_enum_val(ctx, id, "RelativeTo").unwrap_or(2);
         let mode = read_enum_val(ctx, id, "VelocityConstraintMode").unwrap_or(2);
-        let (mut basis, dimensions, target) = match mode {
+        let (basis, dimensions, target) = match mode {
             0 => {
                 let line =
                     normalize3(read_vec3_prop(ctx, id, "LineDirection").unwrap_or([1., 0., 0.]));
@@ -114,52 +210,36 @@ impl Drive {
             }
             Limit::Magnitude(f)
         };
-        let reference = if relative == 1 {
-            let att = att1?;
-            let part = resolve_attachment_part(ctx, att)?;
-            if !in_scope(&part) {
-                return None;
-            }
-            let (_, rotation) = read_attachment_world_frame(ctx, att)?;
-            let velocity = read_vec3_prop(ctx, &part, "AssemblyLinearVelocity").unwrap_or_default();
-            Some(Box::new(Reference {
-                part,
-                rotation,
-                velocity,
-                bound: None,
-                reaction: read_bool(ctx, id, "ReactionForceEnabled") != Some(false),
-            }))
-        } else {
-            None
-        };
-        if relative == 0 {
-            basis = mul_mat(&local, &basis);
-        }
+        let mut frame = Frame::read(ctx, id, local, att1, in_scope, relative, Some(false))?;
+        frame.axes = mul_mat(&frame.axes, &basis);
         Some(Self {
-            axes: basis,
+            frame,
             dimensions,
             target,
             limit,
-            follows_self: relative == 0,
-            reference,
         })
     }
 
-    pub(super) fn rebase(&mut self, rot: &[f64; 9]) {
-        if self.follows_self {
-            self.axes = mul_mat(rot, &self.axes);
+    pub(super) fn angular(
+        ctx: &world::WorldRef,
+        id: &str,
+        local: [f64; 9],
+        att1: Option<&str>,
+        in_scope: &impl Fn(&str) -> bool,
+    ) -> Option<Self> {
+        let max = read_number_allow_inf(ctx, id, "MaxTorque").unwrap_or(0.);
+        if max <= 0. {
+            return None;
         }
-    }
-
-    pub(super) fn has_reference(&self) -> bool {
-        self.reference.is_some()
-    }
-
-    pub(super) fn reaction_part(&self) -> Option<&str> {
-        self.reference
-            .as_ref()
-            .filter(|r| r.reaction)
-            .map(|r| r.part.as_str())
+        let target = read_vec3_prop(ctx, id, "AngularVelocity").unwrap_or_default();
+        let relative = read_enum_val(ctx, id, "RelativeTo").unwrap_or(2);
+        let frame = Frame::read(ctx, id, local, att1, in_scope, relative, Some(true))?;
+        Some(Self {
+            frame,
+            target,
+            dimensions: 3,
+            limit: Limit::Magnitude(max),
+        })
     }
 
     fn correction(
@@ -199,21 +279,49 @@ impl Drive {
 pub(super) fn bind(bodies: &mut [SimulatedAssembly]) {
     for i in 0..bodies.len() {
         for k in 0..bodies[i].movers.len() {
-            let MoverSpec::LinearVelocity(d) = &bodies[i].movers[k] else {
-                continue;
-            };
-            let Some(r) = &d.reference else { continue };
-            let Some(j) = bodies
-                .iter()
-                .position(|b| b.members.iter().any(|m| m.id == r.part))
+            let Some(r) = bodies[i].movers[k]
+                .frame()
+                .and_then(|f| f.reference.as_deref())
             else {
                 continue;
             };
-            let relative = mul_mat(&transpose_mat(&bodies[j].rot), &r.rotation);
-            if let MoverSpec::LinearVelocity(d) = &mut bodies[i].movers[k] {
-                if let Some(r) = &mut d.reference {
-                    r.bound = Some((j, relative));
-                }
+            let part = r.part.as_str();
+            let rotation = r.rotation;
+            let Some(j) = bodies
+                .iter()
+                .position(|b| b.members.iter().any(|m| m.id == part))
+            else {
+                continue;
+            };
+            let relative = mul_mat(&transpose_mat(&bodies[j].rot), &rotation);
+            if let Some(r) = bodies[i].movers[k]
+                .frame_mut()
+                .and_then(|f| f.reference.as_mut())
+            {
+                r.bound = Some((j, relative));
+            }
+        }
+    }
+}
+
+// Snapshot the current rotations before the force pass. The numeric index
+// is bound once per step; re-read only the pose during subsequent substeps.
+pub(super) fn refresh_frames(bodies: &mut [SimulatedAssembly]) {
+    for i in 0..bodies.len() {
+        for k in 0..bodies[i].movers.len() {
+            let Some((j, local)) = bodies[i].movers[k]
+                .frame_mut()
+                .and_then(|f| f.reference.as_ref())
+                .and_then(|r| r.bound)
+            else {
+                continue;
+            };
+            let rotation = mul_mat(&bodies[j].rot, &local);
+            if let Some(r) = bodies[i].movers[k]
+                .frame_mut()
+                .and_then(|f| f.reference.as_mut())
+            {
+                r.rotation = rotation;
             }
         }
     }
@@ -223,31 +331,39 @@ pub(super) fn solve(bodies: &mut [SimulatedAssembly], h: f64) {
     for i in 0..bodies.len() {
         for k in 0..bodies[i].movers.len() {
             let body = &bodies[i];
-            let MoverSpec::LinearVelocity(d) = &body.movers[k] else {
-                continue;
+            let (d, angular) = match &body.movers[k] {
+                MoverSpec::LinearVelocity(d) => (d, false),
+                MoverSpec::AngularVelocity(d) => (d, true),
+                _ => continue,
             };
             let mut reference = [0.; 3];
             let mut other = None;
-            let basis = if let Some(r) = &d.reference {
-                let rot = if let Some((j, local)) = r.bound {
+            if let Some(r) = &d.frame.reference {
+                if let Some((j, _)) = r.bound {
                     if j == i {
                         continue;
                     }
-                    reference = bodies[j].lin_vel;
+                    reference = if angular {
+                        bodies[j].ang_vel
+                    } else {
+                        bodies[j].lin_vel
+                    };
                     if r.reaction {
                         other = Some(j);
                     }
-                    mul_mat(&bodies[j].rot, &local)
                 } else {
                     reference = r.velocity;
-                    r.rotation
+                }
+            }
+            let basis = d.frame.basis(&body.rot);
+            if angular {
+                let Limit::Magnitude(max) = d.limit else {
+                    continue;
                 };
-                mul_mat(&rot, &d.axes)
-            } else if d.follows_self {
-                mul_mat(&body.rot, &d.axes)
-            } else {
-                d.axes
-            };
+                let target = add3(mul_mat_vec(&basis, d.target), reference);
+                physics_angular::drive(bodies, i, other, target, max * h);
+                continue;
+            }
             let inv0 = 1. / body.mass;
             let inv1 = other.map_or(0., |j| 1. / bodies[j].mass);
             let sum = inv0 + inv1;

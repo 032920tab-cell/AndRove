@@ -20,6 +20,8 @@ use std::{
     sync::Arc,
 };
 
+#[path = "physics_angular.rs"]
+mod physics_angular;
 #[path = "physics_contact_blocks.rs"]
 mod contact_blocks;
 use contact_blocks::{ContactBlocks, RUN};
@@ -1953,21 +1955,16 @@ enum MoverSpec {
         max_torque: [f64; 3],
         p: f64,
     },
-    BodyForce {
-        force: [f64; 3],
-        object_space: bool,
+    Force {
+        force: [f64;3],
+        frame: velocity::Frame,
+        location: Option<[f64;3]>,
     },
     BodyAngularVelocity {
         ang_vel: [f64; 3],
         max_torque: [f64; 3],
     },
     LinearVelocity(velocity::Drive),
-    VectorForce {
-        force: [f64; 3],
-        relative_to: i64,
-        att0_local_rot: [f64; 9],
-        att1_world_rot: Option<[f64; 9]>,
-    },
     AlignPosition {
         mode: i64,
         target_pos: [f64; 3],
@@ -1987,16 +1984,10 @@ enum MoverSpec {
         max_ang_vel: f64,
         rigidity: bool,
     },
-    AngularVelocity {
-        ang_vel: [f64; 3],
-        relative_to: i64,
-        att0_local_rot: [f64; 9],
-        max_torque: f64,
-    },
+    AngularVelocity(velocity::Drive),
     Torque {
-        torque: [f64; 3],
-        relative_to: i64,
-        att0_local_rot: [f64; 9],
+        torque:[f64;3],
+        frame: velocity::Frame,
     },
 }
 
@@ -2009,6 +2000,7 @@ struct MemberInit {
 }
 
 struct SimulatedAssembly {
+    inertia: Option<Box<geometry::assembly_inertia::Inertia>>,
     root_id: String,
     character_id: Option<CharacterId>,
     humanoid_id: Option<String>,
@@ -2116,8 +2108,8 @@ fn run_simulation(
             };
             if !(server_owned && local_rev == 0) {
                 if let Some((target_part, spec)) = build_mover_spec(ctx, id, cls, |p| root_set.contains_key(p)) {
-                    if let MoverSpec::LinearVelocity(drive) = &spec {
-                        has_drives = true;
+                    has_drives |= matches!(spec, MoverSpec::LinearVelocity(_) | MoverSpec::AngularVelocity(_));
+                    if let Some(drive) = spec.frame() {
                         bind_drives |= drive.has_reference();
                         if let Some(other) = drive.reaction_part() {
                             mech_woken_parts.insert(other.to_owned());
@@ -2335,7 +2327,8 @@ fn run_simulation(
             }
         }
 
-        // Choose canonical assembly root: Humanoid root first, else highest RootPriority / volume.
+        // Keep character control on its root. Other assemblies follow the
+        // same Massless, priority, size and tie rules as AssemblyRootPart.
         let hum_info = comp
             .iter()
             .find_map(|m| humanoid_by_root.get(m).map(|(h, c)| (m.clone(), h.clone(), c.clone())));
@@ -2364,6 +2357,17 @@ fn run_simulation(
         let inv_root = (comp.len() > 1).then(|| invert_frame(root_pos, root_rot));
         let root_surface = read_surface_props(ctx, &root_part);
         let mut total_mass = 0.0;
+        let need_inertia = comp.len() > 1
+            || movers_by_part
+                .get(&root_part)
+                .is_some_and(|ms| ms.iter().any(MoverSpec::needs_inertia))
+            || mech_woken_parts.contains(&root_part)
+            || (ang_vel != [0.; 3]
+                && matches!(
+                    ctx.borrow().nodes.class_name(&root_part),
+                    Some("WedgePart" | "CornerWedgePart")
+                ));
+        let mut inertia = need_inertia.then(geometry::assembly_inertia::Accumulator::default);
         let mut combined_movers = Vec::new();
         let mut members = Vec::with_capacity(comp.len());
         let mut any_can_collide = false;
@@ -2372,35 +2376,47 @@ fn run_simulation(
             if read_bool(ctx, m, "CanCollide") != Some(false) {
                 any_can_collide = true;
             }
-            let m_size = if m == &root_part { root_size } else {
+            let m_size = if m == &root_part {
+                root_size
+            } else {
                 read_part_size(ctx, m).unwrap_or([2.0, 1.0, 2.0])
             };
+            let mut part_mass = 0.;
             if m == &root_part || read_bool(ctx, m, "Massless") != Some(true) {
                 let cached = scene.moving_part(root_set, m);
                 let known = cached.map_or(0., |part| part.mass.get());
-                total_mass += if known > 0. && ctx.borrow().nodes.epoch() == sampled_epoch {
+                part_mass = if known > 0. && ctx.borrow().nodes.epoch() == sampled_epoch {
                     known
                 } else {
-                    let mass = estimate_part_mass(ctx, m, m_size, (m == &root_part).then_some(root_surface));
+                    let mass =
+                        estimate_part_mass(ctx, m, m_size, (m == &root_part).then_some(root_surface));
                     if let Some(part) = cached {
                         part.mass.set(mass);
                     }
                     mass
                 };
+                total_mass += part_mass;
             }
             let relative = if m == &root_part {
                 Some(([0.; 3], IDENTITY_ROT))
             } else {
-                inv_root.zip(read_part_frame(ctx, m))
+                inv_root
+                    .zip(read_part_frame(ctx, m))
                     .map(|(inv, (mp, mr))| compose_frame(inv.0, inv.1, mp, mr))
             };
             if let Some((rel_pos, rel_rot)) = relative {
+                if part_mass > 0. {
+                    if let Some(acc) = &mut inertia {
+                        let shape = geometry::part_mass_properties::shape(ctx, m).unwrap_or(1);
+                        if acc.add(part_mass, m_size, shape, rel_pos, rel_rot).is_err() {
+                            inertia = None;
+                        }
+                    }
+                }
                 if let Some(mut ms) = movers_by_part.remove(m) {
                     if m != &root_part {
                         for mover in &mut ms {
-                            if let MoverSpec::LinearVelocity(d) = mover {
-                                d.rebase(&rel_rot);
-                            }
+                            mover.rebase(rel_pos, rel_rot);
                         }
                     }
                     if combined_movers.is_empty() {
@@ -2524,6 +2540,7 @@ fn run_simulation(
         let root_can_touch = members.iter().any(|m| m.can_touch);
 
         assemblies.push(SimulatedAssembly {
+            inertia: inertia.and_then(|acc|acc.finish().ok()).map(Box::new),
             root_id: root_part,
             character_id,
             humanoid_id,
@@ -2610,6 +2627,9 @@ fn run_simulation(
     }
 
     for _ in 0..substeps {
+        if bind_drives {
+            velocity::refresh_frames(&mut assemblies);
+        }
         for mc in &mech_constraints {
             apply_constraint_actuators(mc, &mut assemblies, h);
         }
@@ -2960,6 +2980,7 @@ impl<'a> SweepContacts<'a> {
 }
 
 fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity: f64, h: f64) {
+    let before = asm.rot;
     let mut suppress_gravity_y = asm.humanoid_flying;
     let mut has_horiz_mover = false;
     let mut orientation_locked = false;
@@ -3036,20 +3057,17 @@ fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity
                     asm.ang_vel = [0.0; 3];
                 }
             }
-            MoverSpec::BodyForce {
+            MoverSpec::Force {
                 force,
-                object_space,
+                frame,
+                location,
             } => {
-                let world_f = if *object_space {
-                    mul_mat_vec(&asm.rot, *force)
-                } else {
-                    *force
-                };
-                if world_f[0] != 0.0 || world_f[2] != 0.0 {
-                    has_horiz_mover = true;
-                }
-                for axis in 0..3 {
-                    asm.lin_vel[axis] += (world_f[axis] / asm.mass) * h;
+                let impulse = scale3(mul_mat_vec(&frame.basis(&asm.rot), *force), h);
+                has_horiz_mover |= impulse[0] != 0. || impulse[2] != 0.;
+                asm.lin_vel = add3(asm.lin_vel, scale3(impulse, 1. / asm.mass));
+                if let (Some(point), Some(mass)) = (location, &asm.inertia) {
+                    let arm = mul_mat_vec(&asm.rot, sub3(*point, mass.center));
+                    asm.ang_vel = add3(asm.ang_vel, asm.spin(cross3(arm, impulse)));
                 }
             }
             MoverSpec::BodyAngularVelocity {
@@ -3063,27 +3081,7 @@ fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity
                 }
             }
             // Velocity drives must see gravity and all other external forces.
-            MoverSpec::LinearVelocity(_) => {}
-            MoverSpec::VectorForce {
-                force,
-                relative_to,
-                att0_local_rot,
-                att1_world_rot,
-            } => {
-                let frame_rot = resolve_actuator_basis(
-                    *relative_to,
-                    &asm.rot,
-                    att0_local_rot,
-                    att1_world_rot.as_ref(),
-                );
-                let world_f = mul_mat_vec(&frame_rot, *force);
-                if world_f[0] != 0.0 || world_f[2] != 0.0 {
-                    has_horiz_mover = true;
-                }
-                for axis in 0..3 {
-                    asm.lin_vel[axis] += (world_f[axis] / asm.mass) * h;
-                }
-            }
+            MoverSpec::LinearVelocity(_) | MoverSpec::AngularVelocity(_) => {}
             MoverSpec::AlignPosition {
                 mode,
                 target_pos,
@@ -3178,34 +3176,9 @@ fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity
                 asm.rot = slerp_orthonormal(asm.rot, desired_root_rot, alpha, max_step_angle);
                 asm.ang_vel = [0.0; 3];
             }
-            MoverSpec::AngularVelocity {
-                ang_vel,
-                relative_to,
-                att0_local_rot,
-                max_torque,
-            } => {
-                if *max_torque > 0.0 {
-                    let basis =
-                        resolve_actuator_basis(*relative_to, &asm.rot, att0_local_rot, None);
-                    asm.ang_vel = mul_mat_vec(&basis, *ang_vel);
-                }
-            }
-            MoverSpec::Torque {
-                torque,
-                relative_to,
-                att0_local_rot,
-            } => {
-                let basis = resolve_actuator_basis(*relative_to, &asm.rot, att0_local_rot, None);
-                let world_t = mul_mat_vec(&basis, *torque);
-                let inertia = (asm.mass
-                    * (asm.half_size[0] * asm.half_size[0]
-                        + asm.half_size[1] * asm.half_size[1]
-                        + asm.half_size[2] * asm.half_size[2])
-                    / 3.0)
-                    .max(0.1);
-                for axis in 0..3 {
-                    asm.ang_vel[axis] += (world_t[axis] / inertia) * h;
-                }
+            MoverSpec::Torque { torque, frame } => {
+                let world_t = mul_mat_vec(&frame.basis(&asm.rot), *torque);
+                asm.ang_vel = add3(asm.ang_vel, asm.spin(scale3(world_t, h)));
             }
         }
     }
@@ -3217,6 +3190,9 @@ fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity
 
     asm.horizontal_drive = has_horiz_mover;
     asm.orientation_locked = orientation_locked;
+    if orientation_locked {
+        asm.keep_center(before);
+    }
 }
 
 fn integrate_assembly(
@@ -3260,7 +3236,9 @@ fn integrate_assembly(
                 asm.ang_vel[2] / w_mag,
             ];
             let step_rot = axis_angle_matrix(axis, w_mag * h);
+            let before = asm.rot;
             asm.rot = orthonormalize(mul_mat(&step_rot, &asm.rot));
+            asm.keep_center(before);
         }
     }
 
@@ -3894,7 +3872,7 @@ fn eval_endpoint(
         } => {
             let asm = &assemblies[asm_idx];
             let (wp, wr) = compose_frame(asm.pos, asm.rot, local_pos, local_rot);
-            let r_arm = sub3(wp, asm.pos);
+            let r_arm = sub3(wp, asm.center());
             let wv = add3(asm.lin_vel, cross3(asm.ang_vel, r_arm));
             let inertia = (asm.mass
                 * (asm.half_size[0] * asm.half_size[0]
@@ -4996,8 +4974,8 @@ fn build_mover_spec(
             "BodyGyro" => {
                 let (_, target_rot) =
                     read_cframe_prop(ctx, id, "CFrame").unwrap_or(([0.0; 3], IDENTITY_ROT));
-                let max_torque =
-                    read_vec3_allow_inf(ctx, id, "MaxTorque").unwrap_or([400_000.0, 0.0, 400_000.0]);
+                let max_torque = read_vec3_allow_inf(ctx, id, "MaxTorque")
+                    .unwrap_or([400_000.0, 0.0, 400_000.0]);
                 if max_torque.iter().all(|t| *t <= 0.0) {
                     return None;
                 }
@@ -5013,9 +4991,12 @@ fn build_mover_spec(
                 if !non_zero_vec3(force) {
                     return None;
                 }
-                MoverSpec::BodyForce {
+                let thrust = cls == "BodyThrust";
+                MoverSpec::Force {
                     force,
-                    object_space: cls == "BodyThrust",
+                    frame: velocity::Frame::simple(thrust),
+                    location: thrust
+                        .then(|| read_vec3_prop(ctx, id, "Location").unwrap_or_default()),
                 }
             }
             "BodyAngularVelocity" => {
@@ -5048,31 +5029,38 @@ fn build_mover_spec(
 
     let spec = match cls {
         "LinearVelocity" => MoverSpec::LinearVelocity(velocity::Drive::read(
-            ctx, id, att0_local_rot, att1_id.as_deref(), &in_scope,
+            ctx,
+            id,
+            att0_local_rot,
+            att1_id.as_deref(),
+            &in_scope,
         )?),
         "VectorForce" => {
             let force = read_vec3_prop(ctx, id, "Force")?;
             if !non_zero_vec3(force) {
                 return None;
             }
-            let relative_to = read_enum_val(ctx, id, "RelativeTo")?;
-            let att1_world_rot = att1_id
-                .as_deref()
-                .and_then(|aid| read_attachment_world_frame(ctx, aid).map(|(_, r)| r));
-            MoverSpec::VectorForce {
-                force,
-                relative_to,
+            let relative = read_enum_val(ctx, id, "RelativeTo").unwrap_or(0);
+            let frame = velocity::Frame::read(
+                ctx,
+                id,
                 att0_local_rot,
-                att1_world_rot,
+                att1_id.as_deref(),
+                &in_scope,
+                relative,
+                None,
+            )?;
+            let location =
+                (read_bool(ctx, id, "ApplyAtCenterOfMass") != Some(true)).then_some(att0_local_pos);
+            MoverSpec::Force {
+                force,
+                frame,
+                location,
             }
         }
         "AlignPosition" => {
-            let mode = read_enum_val(
-                ctx,
-                id,
-                "Mode",
-            )
-            .unwrap_or(if att1_id.is_some() { 1 } else { 0 });
+            let mode =
+                read_enum_val(ctx, id, "Mode").unwrap_or(if att1_id.is_some() { 1 } else { 0 });
             if mode == 1 && att1_id.is_none() {
                 // Allow Position fallback if script authored Position directly without changing Mode!
                 let authored_pos = ctx
@@ -5106,12 +5094,8 @@ fn build_mover_spec(
             }
         }
         "AlignOrientation" => {
-            let mode = read_enum_val(
-                ctx,
-                id,
-                "Mode",
-            )
-            .unwrap_or(if att1_id.is_some() { 1 } else { 0 });
+            let mode =
+                read_enum_val(ctx, id, "Mode").unwrap_or(if att1_id.is_some() { 1 } else { 0 });
             if mode == 1 && att1_id.is_none() {
                 let authored_cf = ctx
                     .borrow()
@@ -5143,31 +5127,29 @@ fn build_mover_spec(
                 rigidity,
             }
         }
-        "AngularVelocity" => {
-            let ang_vel = read_vec3_prop(ctx, id, "AngularVelocity").unwrap_or([0.0; 3]);
-            let relative_to = read_enum_val(ctx, id, "RelativeTo").unwrap_or(2);
-            let max_torque = read_number_allow_inf(ctx, id, "MaxTorque").unwrap_or(0.0);
-            if max_torque <= 0.0 {
-                return None;
-            }
-            MoverSpec::AngularVelocity {
-                ang_vel,
-                relative_to,
-                att0_local_rot,
-                max_torque,
-            }
-        }
+        "AngularVelocity" => MoverSpec::AngularVelocity(velocity::Drive::angular(
+            ctx,
+            id,
+            att0_local_rot,
+            att1_id.as_deref(),
+            &in_scope,
+        )?),
         "Torque" => {
-            let torque = read_vec3_prop(ctx, id, "Torque").unwrap_or([0.0; 3]);
+            let torque = read_vec3_prop(ctx, id, "Torque")?;
             if !non_zero_vec3(torque) {
                 return None;
             }
-            let relative_to = read_enum_val(ctx, id, "RelativeTo").unwrap_or(0);
-            MoverSpec::Torque {
-                torque,
-                relative_to,
+            let relative = read_enum_val(ctx, id, "RelativeTo").unwrap_or(0);
+            let frame = velocity::Frame::read(
+                ctx,
+                id,
                 att0_local_rot,
-            }
+                att1_id.as_deref(),
+                &in_scope,
+                relative,
+                None,
+            )?;
+            MoverSpec::Torque { torque, frame }
         }
         _ => return None,
     };
@@ -5175,18 +5157,6 @@ fn build_mover_spec(
     Some((part0_id, spec))
 }
 
-fn resolve_actuator_basis(
-    relative_to: i64,
-    part0_rot: &[f64; 9],
-    att0_local_rot: &[f64; 9],
-    att1_world_rot: Option<&[f64; 9]>,
-) -> [f64; 9] {
-    match relative_to {
-        0 => mul_mat(part0_rot, att0_local_rot),
-        1 => att1_world_rot.copied().unwrap_or(IDENTITY_ROT),
-        _ => IDENTITY_ROT,
-    }
-}
 
 // --- World & Geometry Helpers ---
 
@@ -5296,6 +5266,10 @@ fn choose_assembly_root(ctx: &world::WorldRef, members: &[String]) -> String {
     if members.len() == 1 {
         return members[0].clone();
     }
+    if let Ok(root) = geometry::mass_assembly_root(ctx, &members[1..], &members[0]) {
+        return root;
+    }
+    // A partial snapshot can lack RootPriority or Massless.
     let mut best_id = members[0].clone();
     let mut best_score = (i64::MIN, -1.0f64);
     for id in members {
