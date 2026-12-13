@@ -347,3 +347,64 @@ impl TerrainSweep<'_> {
         }
     }
 }
+
+/// A non-root edit may change support or move the center of mass. Store
+/// member references only for a sleeping rigid group, never loose parts.
+#[derive(Default)]
+pub(super) struct SleepingGroups {
+    members: HashMap<Arc<str>, Box<[Arc<str>]>>,
+    topology: u64,
+}
+
+impl SleepingGroups {
+    pub(super) fn disturb(
+        &mut self,
+        w: &world::World,
+        changed: &HashSet<Arc<str>, foldhash::fast::RandomState>,
+        wake: &mut HashSet<String>,
+        active: &mut HashSet<String>,
+    ) {
+        let split = self.topology != w.joint_topology_revision;
+        self.topology = w.joint_topology_revision;
+        if self.members.is_empty() || (!split && changed.is_empty()) {
+            return;
+        }
+        for (root, children) in &self.members {
+            if split || children.iter().any(|m| changed.contains(m)) {
+                wake.insert(root.to_string());
+            }
+            // A weld may have gone away. Visit both sides even if one
+            // was destroyed; the solver will regroup remaining links.
+            if split {
+                active.extend(
+                    children
+                        .iter()
+                        .filter(|m| w.nodes.is_live(m) && w.nodes.server_owned(m) == Some(false))
+                        .map(ToString::to_string),
+                );
+            }
+        }
+    }
+
+    pub(super) fn forget(&mut self, id: &str) {
+        self.members.remove(id);
+    }
+
+    pub(super) fn record(&mut self, body: &SimulatedAssembly, bounds: &mut Aabb3, revision: u64) {
+        if self.members.is_empty() {
+            self.topology = revision;
+        }
+        let mut children = Vec::with_capacity(body.members.len() - 1);
+        for part in &body.members {
+            if part.id == body.root_id {
+                continue;
+            }
+            if part.can_collide {
+                bounds.include(part.relative_box(body.rot).offset(body.pos));
+            }
+            children.push(part.id.clone());
+        }
+        self.members
+            .insert(body.root_id.clone(), children.into_boxed_slice());
+    }
+}

@@ -147,6 +147,7 @@ struct LocalPhysicsState {
     // The last support of a sleeping body. CanTouch is independent of
     // collision, so this cannot be inferred from active_touches.
     sleeping: HashMap<String, SleepingBody>,
+    sleeping_groups: compound::SleepingGroups,
     sleep_cursor: Option<(u64, u64)>,
     water: physics_water::Watch,
     #[cfg(test)]
@@ -676,6 +677,7 @@ impl LocalPhysicsState {
         self.last_intent_sequence = 0;
         self.active_roots.clear();
         self.sleeping.clear();
+        self.sleeping_groups = compound::SleepingGroups::default();
         self.water = physics_water::Watch::default();
         self.sleep_cursor = None;
         self.active_humanoids.clear();
@@ -927,7 +929,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
     });
     state.sleep_cursor = Some(w.nodes.sync_cursor());
     let mut wake = HashSet::new();
-    state.water.disturb_rafts(&w, &changed, &mut wake, &mut state.active_roots);
+    state.sleeping_groups.disturb(&w, &changed, &mut wake, &mut state.active_roots);
     if known && same_hierarchy && changed.is_empty() && wake.is_empty() {
         return false;
     }
@@ -946,7 +948,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
     }
     for root in wake {
         let Some(body) = state.sleeping.remove(&root) else { continue };
-        state.water.forget(&root);
+        state.sleeping_groups.forget(&root);
         if w.nodes.is_live(&root)
             && in_world_root(&w, &root, workspace)
             && read_bool(ctx, &root, "Anchored") == Some(false)
@@ -3032,7 +3034,7 @@ fn run_simulation(
         }
         if workspace_step {
             let mut st = state_rc.borrow_mut();
-            st.water.forget(&asm.root_id);
+            st.sleeping_groups.forget(&asm.root_id);
             let sleeping = (asm.grounded || afloat.is_some()) && !st.active_roots.contains(asm.root_id.as_ref())
                 && asm.humanoid_id.as_ref().is_none_or(|id| !st.active_humanoids.contains_key(id));
             let floor_id = asm.resting_on.map(|index| assemblies[index].root_id.as_ref())
@@ -3040,8 +3042,8 @@ fn run_simulation(
                 .or(afloat);
             if let Some(support) = floor_id.filter(|_| sleeping) {
                 let mut bounds = Aabb3::from_center_extents(asm.pos, world_extents(&asm.rot, asm.collision_half()));
-                if afloat.is_some() && asm.humanoid_id.is_none() && !asm.members.is_empty() {
-                    st.water.moor(asm, &mut bounds, ctx.borrow().joint_topology_revision);
+                if asm.compound() {
+                    st.sleeping_groups.record(asm, &mut bounds, ctx.borrow().joint_topology_revision);
                 }
                 if let Some(old) = st.sleeping.get_mut(asm.root_id.as_ref()).filter(|old| {
                     old.support.as_ref() == support && old.humanoid == asm.humanoid_id

@@ -751,3 +751,35 @@ fn a_filtered_raft_still_sweeps_terrain_at_the_unselected_end() {
         near((a.Position-b.Position).Magnitude,44,.01)
     "#);
 }
+
+#[test]
+fn sleeping_welded_beam_notices_loss_of_its_only_solid_foot() {
+    let (lua, ctx, sched) = tests::setup_world(vec![]);
+    lua.load(format!(
+        "{SETUP}\n{}",
+        r#"
+        shelf = part(5,12,1)
+        shelf.Anchored = true
+        shelf.CanTouch = false
+        core = part(0,20,1)
+        foot = part(5,20,1)
+        core.RootPriority = 100
+        weld = Instance.new("WeldConstraint",core)
+        weld.Part0,weld.Part1 = core,foot
+        core.AssemblyLinearVelocity = v(0,-1,0)
+    "#
+    ))
+    .exec()
+    .unwrap();
+    let step = |n| tests::pump_frames(&lua, &ctx, &sched, n, 1. / 60.);
+    step(30);
+    lua.load("assert(math.abs(core.Position.Y-14)<.01,'not on shelf'); foot.CanCollide=false")
+        .exec()
+        .unwrap();
+    step(35);
+    lua.load(
+        "assert(math.abs(core.Position.Y-1)<.01,'beam stayed on invisible foot '..core.Position.Y)",
+    )
+    .exec()
+    .unwrap();
+}
