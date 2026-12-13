@@ -193,7 +193,7 @@ struct SurfaceId(u32);
 
 /// The slot vector is parallel to WorkspaceScan::parts. Keep the hot sweep
 /// data contiguous and in scene order; static sensors use the same bounds.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PartSlot {
     Omitted,
     Dynamic(u32),
@@ -202,9 +202,36 @@ enum PartSlot {
     Resample,
 }
 
+// A single word per part, including omitted decorations. The two largest
+// values are reserved. Never truncate an index into a different slot.
+#[derive(Clone, Copy)]
+struct SlotIndex(u32);
+
+impl From<PartSlot> for SlotIndex {
+    fn from(slot: PartSlot) -> Self {
+        Self(match slot {
+            PartSlot::Omitted => u32::MAX,
+            PartSlot::Fixed(i) if i < u32::MAX / 2 => i * 2,
+            PartSlot::Dynamic(i) if i < u32::MAX / 2 => i * 2 + 1,
+            _ => u32::MAX - 1,
+        })
+    }
+}
+
+impl SlotIndex {
+    fn unpack(self) -> PartSlot {
+        match self.0 {
+            u32::MAX => PartSlot::Omitted,
+            i if i == u32::MAX - 1 => PartSlot::Resample,
+            i if i & 1 == 0 => PartSlot::Fixed(i / 2),
+            i => PartSlot::Dynamic(i / 2),
+        }
+    }
+}
+
 #[derive(Default, Clone)]
 struct Scene {
-    slots: Vec<PartSlot>,
+    slots: Vec<SlotIndex>,
     fixed: Vec<StaticCollider>,
     // One conservative bound per consecutive run of static parts. Scanning
     // runs in order preserves tie-breaking and the original floor indices.
@@ -223,7 +250,7 @@ const FIXED_BLOCK: usize = 32;
 
 impl Scene {
     fn moving_part(&self, set: &RootSet, id: &str) -> Option<&DynamicPart> {
-        let PartSlot::Dynamic(i) = *self.slots.get(*set.get(id)?)? else {
+        let PartSlot::Dynamic(i) = self.slots.get(*set.get(id)?)?.unpack() else {
             return None;
         };
         self.dynamic.get(i as usize)
@@ -387,7 +414,7 @@ fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut Surfa
                 None => PartSlot::Omitted,
             }
         };
-        scene.slots.push(slot);
+        scene.slots.push(slot.into());
     }
     scene.fixed.shrink_to_fit();
     if scene.fixed.len() > FIXED_BLOCK {
@@ -415,7 +442,7 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
                 return;
             };
             let Some(&slot) = scene.slots.get(index) else { return };
-            match (slot, read_bool(ctx, id, "Anchored")) {
+            match (slot.unpack(), read_bool(ctx, id, "Anchored")) {
                 // A moving decoration is still absent from both sweeps.
                 // Sample its new bounds only when it starts participating.
                 (PartSlot::Omitted, Some(true))
@@ -6144,7 +6171,17 @@ mod tests {
         assert_eq!(table.rows[a.0 as usize].density, plastic.density);
         assert_eq!(table.rows.len(), 3);
         // One shared collider replaces a part read plus two per-frame copies.
-        assert!(std::mem::size_of::<PartSlot>() <= 8);
+        assert_eq!(std::mem::size_of::<SlotIndex>(), 4);
+        let last = u32::MAX / 2 - 1;
+        for slot in [
+            PartSlot::Omitted, PartSlot::Resample, PartSlot::Fixed(0),
+            PartSlot::Dynamic(0), PartSlot::Fixed(last), PartSlot::Dynamic(last),
+        ] {
+            assert_eq!(SlotIndex::from(slot).unpack(), slot);
+        }
+        for invalid in [PartSlot::Fixed(last + 1), PartSlot::Dynamic(u32::MAX)] {
+            assert_eq!(SlotIndex::from(invalid).unpack(), PartSlot::Resample);
+        }
         assert!(std::mem::size_of::<DynamicPart>() <= 24);
         assert!(std::mem::size_of::<StaticCollider>() <= 80);
         // A nested step may reset the table without invalidating an outer contact.
