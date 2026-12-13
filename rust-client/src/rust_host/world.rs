@@ -581,6 +581,7 @@ impl World {
         if gone.is_empty() {
             return 0;
         }
+        super::clone_cache::note_forgotten(gone.len());
         let gone: std::collections::HashSet<&str, foldhash::fast::RandomState> =
             gone.into_iter().collect();
         self.node_order.retain(|id| !gone.contains(id.as_ref()));
@@ -7273,7 +7274,7 @@ fn clone_shared_values(
     defaults: Option<&'static JsonMap<String, Json>>,
 ) -> Option<std::rc::Rc<super::property_map::Shared>> {
     use super::property_map::Shared;
-    use std::rc::{Rc, Weak};
+    use std::rc::Rc;
     fn has_reference(value: &Json) -> bool {
         match value {
             Json::Object(object) => {
@@ -7283,9 +7284,6 @@ fn clone_shared_values(
             _ => false,
         }
     }
-    thread_local! {
-        static SHARED: std::cell::RefCell<HashMap<String, Weak<Shared>>> = std::cell::RefCell::new(HashMap::new());
-    }
     let default = |key: &str| defaults.and_then(|d| d.get(key)).and_then(|record| record.get("value"));
     let candidate: Vec<(&String, &Json)> = properties
         .iter()
@@ -7294,22 +7292,19 @@ fn clone_shared_values(
     if candidate.is_empty() {
         return None;
     }
-    SHARED.with(|cell| {
+    super::clone_cache::LOCAL.with(|cell| {
         let mut shared = cell.borrow_mut();
-        if let Some(existing) = shared.get(source).and_then(Weak::upgrade) {
+        if let Some((_,existing)) = shared.get(source) {
             if matches!(&*existing, Shared::Values(values) if values.len() == candidate.len()
                 && candidate.iter().all(|(key, value)| values.get(key) == Some(*value)))
             {
                 return Some(existing);
             }
         }
-        if shared.len() >= 4096 {
-            shared.retain(|_, held| held.strong_count() > 0);
-        }
         let values = Rc::new(Shared::Values(
             candidate.into_iter().map(|(key, value)| (key.clone(), value.clone())).collect(),
         ));
-        shared.insert(source.to_owned(), Rc::downgrade(&values));
+        shared.insert(source, (), &values);
         Some(values)
     })
 }

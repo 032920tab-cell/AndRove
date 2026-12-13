@@ -91,6 +91,7 @@ pub mod temporal;
 pub mod value_types;
 pub mod values;
 pub mod property_map;
+mod clone_cache;
 pub mod record_base;
 pub mod small_map;
 pub mod override_map;

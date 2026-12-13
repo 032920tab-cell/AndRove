@@ -13,7 +13,7 @@
 //! stays the clone's own JSON in `PropertyMap`.
 use super::property_map::Shared;
 use crate::engine_world_projection::ProjectedNode;
-use rove_client_core::{world::RecordMark, PackedValues};
+use rove_client_core::PackedValues;
 use serde_json::{Map, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -201,21 +201,15 @@ pub fn base_for(
     section: &Map<String, Value>,
     defaults: Option<&'static Map<String, Value>>,
 ) -> Option<Rc<Shared>> {
-    thread_local! {
-        static BASES: RefCell<HashMap<String, (RecordMark, Weak<Shared>)>> = RefCell::new(HashMap::new());
-    }
-    BASES.with(|bases| {
+    super::clone_cache::RECEIVED.with(|bases| {
         let mut bases = bases.borrow_mut();
         if let Some((mark, base)) = bases.get(source) {
-            if let Some(base) = base.upgrade().filter(|_| mark.is(record.raw())) {
+            if mark.is(record.raw()) {
                 return Some(base);
             }
         }
-        if bases.len() >= 4096 {
-            bases.retain(|_, (_, base)| base.strong_count() > 0);
-        }
         let shared = Rc::new(Shared::Record(RecordBase::new(section, defaults)?));
-        bases.insert(source.to_owned(), (record.raw().record_mark(), Rc::downgrade(&shared)));
+        bases.insert(source, record.raw().record_mark(), &shared);
         Some(shared)
     })
 }
