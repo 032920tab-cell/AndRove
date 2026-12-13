@@ -128,7 +128,8 @@ fn camera(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
     // Roblox (checked): a destroyed Camera still projects, casts rays and takes
     // CFrame writes from its last CFrame (Doors calls these every frame on a
     // camera it has destroyed). Only a non-Camera is an error.
-    if !world::is_a(ctx, id, "Camera") || !ctx.borrow().nodes.contains_key(id) {
+    // is_a already looks up the node and returns false for an unknown id.
+    if !world::is_a(ctx, id, "Camera") {
         return Err(error("camera operation requires a live Camera"));
     }
     Ok(())
@@ -144,7 +145,7 @@ fn surface(ctx: &WorldRef, id: &str) -> Surface {
         let w = ctx.borrow();
         w.snapshot.get("display").is_none() && w.snapshot.get("viewport").is_none()
     };
-    if headless_no_display && current(ctx).as_deref() == Some(id) {
+    if headless_no_display && is_current(ctx, id) {
         Surface {
             size: [1920., 1080.],
             device: [0.; 4],
@@ -426,12 +427,26 @@ pub(crate) fn current_camera(ctx: &WorldRef) -> Option<String> {
     current(ctx)
 }
 fn current(ctx: &WorldRef) -> Option<String> {
-    let workspace = ctx.borrow().services.get("Workspace")?.clone();
-    world::get_property(ctx, &workspace, "CurrentCamera")
+    let w = ctx.borrow();
+    let workspace = w.services.get("Workspace")?;
+    world::get_property_from_world(&w, workspace, "CurrentCamera")
         .ok()?
         .get("$ref")?
         .as_str()
         .map(str::to_owned)
+}
+
+/// The client's active camera is normally a local override, even on a
+/// received Workspace. Re-read the reference on every headless projection
+/// without cloning its JSON object, workspace id or camera id.
+fn is_current(ctx: &WorldRef, id: &str) -> bool {
+    let w = ctx.borrow();
+    let Some(workspace) = w.services.get("Workspace") else { return false };
+    if let Some(value) = world::local_fields(&w, workspace).and_then(|d| d.get("CurrentCamera")) {
+        return value.get("$ref").and_then(Json::as_str) == Some(id);
+    }
+    world::get_property_from_world(&w, workspace, "CurrentCamera")
+        .is_ok_and(|v| v.get("$ref").and_then(Json::as_str) == Some(id))
 }
 fn observe(ctx: &WorldRef, extra: impl IntoIterator<Item = String>) -> CameraObservation {
     observe_where(ctx, extra, |_| true)
@@ -557,6 +572,16 @@ fn publish_observed(
 }
 
 fn frame(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<CFrameValue> {
+    // Packed overrides contain only full numeric matrices. Match the Lua
+    // codec's float32 rounding, without materializing a JSON tree and a
+    // temporary userdata per query. Keep wire encodings on the codec path.
+    if let Some((position, rotation)) =
+        world::local_fields(&ctx.borrow(), id).and_then(|d| d.packed_frame())
+    {
+        let cf = CFrameValue::new(position, rotation).to_f32();
+        validate_frame(&cf)?;
+        return Ok(cf);
+    }
     let value = values::from_json(lua, &world::get_property(ctx, id, "CFrame")?)?;
     let Value::UserData(value) = value else {
         return Err(error("camera requires a CFrame"));
@@ -596,7 +621,33 @@ fn validate_frame(cf: &CFrameValue) -> mlua::Result<()> {
 fn rotate(r: [f64; 9], v: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|i| (0..3).map(|j| r[i * 3 + j] * v[j]).sum())
 }
+
+/// A local Camera defaults to perspective. If it hasn't selected another
+/// projection and uses unit stretch, its two numeric fields are the whole
+/// lens. Borrow them together; don't decode the default ProjectionType enum
+/// and look up reflection metadata on every pixel. Re-read on each call so
+/// changes made between queries in one frame are immediately visible.
+fn local_perspective_fov(ctx: &WorldRef, id: &str) -> Option<f64> {
+    let w = ctx.borrow();
+    if w.nodes.server_owned(id)? {
+        return None;
+    }
+    let node = w.nodes.peek(id)?;
+    if node.class_name != "Camera" || node.projected.is_some() {
+        return None;
+    }
+    let read = |key: &str| node.local_overrides.get(key).or_else(|| node.properties.get(key));
+    if read("ProjectionType").is_some() || read("ViewStretch")?.as_f64()? != 1. {
+        return None;
+    }
+    read("FieldOfView")?.as_f64().filter(|v| (1. ..=120.).contains(v))
+}
+
 fn lens(ctx: &WorldRef, id: &str, vp: Surface) -> mlua::Result<[f64; 2]> {
+    let focal = |fov: f64| vp.size[1] / (2. * (fov.to_radians() / 2.).tan());
+    if let Some(fov) = local_perspective_fov(ctx, id) {
+        return Ok([focal(fov); 2]);
+    }
     // The pinned host supports perspective projection; do not interpret an
     // explicitly supplied orthographic camera as a perspective camera.
     if let Ok(kind) = world::get_property(ctx, id, "ProjectionType") {
@@ -606,7 +657,7 @@ fn lens(ctx: &WorldRef, id: &str, vp: Surface) -> mlua::Result<[f64; 2]> {
             return Err(error("orthographic camera projection is not implemented"));
         }
     }
-    let f = vp.size[1] / (2. * (vertical(ctx, id)?.to_radians() / 2.).tan());
+    let f = focal(vertical(ctx, id)?);
     let stretch = scalar(ctx, id, "ViewStretch")?;
     if stretch <= 0. {
         return Err(error("camera ViewStretch must be positive"));
@@ -746,10 +797,17 @@ fn point_to_ray(
             origin[i] += depth * direction[i];
         }
     }
-    Ok(MultiValue::from_vec(vec![values::from_json(
-        lua,
-        &json!({"$ray":[origin,direction]}),
-    )?]))
+    // screen_ray already checked both vectors. An optional depth may
+    // still overflow the origin; preserve the codec's exact errors there.
+    let ray = if origin.iter().all(|n| n.is_finite() && n.abs() <= f32::MAX as f64) {
+        Value::UserData(lua.create_userdata(super::misc_values::Ray {
+            origin: origin.map(|n| n as f32),
+            direction: direction.map(|n| n as f32),
+        })?)
+    } else {
+        values::from_json(lua, &json!({"$ray":[origin,direction]}))?
+    };
+    Ok(MultiValue::from_vec(vec![ray]))
 }
 
 fn set_lens(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Value) -> mlua::Result<bool> {
@@ -956,8 +1014,7 @@ fn set_camera_cframe(lua: &Lua, ctx: &WorldRef, id: &str, cf: CFrameValue) -> ml
     // A CFrame read from a received part still carries its wire form (a
     // rotation id or packed quaternion); the camera stores the full matrix, so
     // `Camera.CFrame = part.CFrame` works as on Roblox (weird strict dad's CCTV).
-    let ud = Value::UserData(super::cframe::new_userdata(lua, CFrameValue::new(cf.position, cf.rotation))?);
-    let encoded = values::to_json(lua, &ud)?;
+    let encoded = super::movement::encode_frame(&cf);
     // A destroyed camera still takes the write (Roblox, checked), but it is out
     // of the world: store it directly instead of as a live pose change.
     if !ctx.borrow().nodes.is_live(id) {

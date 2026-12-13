@@ -20,6 +20,7 @@ const checks = {
     'engine-gauges': {"frames":160,"checks":81920},
     'engine-rigs': {"frames":321,"checks":3840,"hits":320,"checksum":67200},
     'engine-faces': {"frames":321,"checks":3840},
+    'engine-camera': {"frames":168,"checks":43008},
     'engine-support': {"frames":126,"checks":3},
     'engine-links': {"frames":126,"checks":17},
     'engine-nav-load': {"frames":208,"checks":32},

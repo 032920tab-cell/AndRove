@@ -138,6 +138,62 @@ fn projecting_a_point_on_each_ray_round_trips_across_the_surface() {
 }
 
 #[test]
+fn ray_and_projection_follow_immediate_pose_and_lens_changes() {
+    let mut r = setup();
+    execute(
+        &mut r,
+        r#"
+        local function check(x, scale)
+            local ray = c:ViewportPointToRay(700, 300)
+            local direction = Vector3.new(scale, 0, -1).Unit
+            vnear(ray.Direction, direction)
+            vnear(ray.Origin, Vector3.new(x + .5 * scale, 0, -.5))
+            local point = c:WorldToViewportPoint(Vector3.new(x + 10 * scale, 0, -10))
+            vnear(point, Vector3.new(700, 300, 10))
+            assert(c:GetRenderCFrame() == c.CFrame)
+        end
+        check(0, 1)
+        c.CoordinateFrame = CFrame.new(2.25, 0, 0)
+        c.FieldOfView = 60
+        check(2.25, math.tan(math.rad(30)))
+        c.ViewStretch = 2
+        check(2.25, math.tan(math.rad(30)) / 2)
+        c.ViewStretch = 1
+        c.FieldOfView = 90
+        c.CFrame = CFrame.new(-.125, 0, 0)
+        check(-.125, 1)
+        assert(not pcall(function() c:ViewportPointToRay(400, 300, 1e100) end))
+    "#,
+    );
+}
+
+#[test]
+fn headless_rays_follow_current_camera_switches_without_waiting_for_a_frame() {
+    let mut r = Runtime::new(
+        json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":null,"properties":{}}
+        ]}),
+        32,
+    )
+    .unwrap();
+    execute(
+        &mut r,
+        r#"
+        local a, b = Instance.new('Camera', workspace), Instance.new('Camera', workspace)
+        a.CFrame, b.CFrame = CFrame.new(), CFrame.new(2, 4, 6)
+        for _, camera in {a, b, a} do
+            workspace.CurrentCamera = camera
+            local other = camera == a and b or a
+            local ray = camera:ScreenPointToRay(960, 540)
+            assert(ray.Direction == Vector3.new(0, 0, -1))
+            assert(ray.Origin == camera.CFrame.Position + Vector3.new(0, 0, -.5))
+            assert(other:ViewportPointToRay(.5, .5).Direction == ray.Direction)
+        end
+    "#,
+    );
+}
+
+#[test]
 fn inactive_cameras_retain_their_last_viewport_and_clones_start_with_one_pixel() {
     let mut r = setup();
     execute(&mut r,"other=Instance.new('Camera');other.CFrame=CFrame.new();other.FieldOfView=90;assert(other.ViewportSize==Vector2.one)");

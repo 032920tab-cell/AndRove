@@ -7,7 +7,10 @@ const {execFileSync} = require('node:child_process');
 const {resolve} = require('node:path');
 const [scene,oldWorker,newWorker,n='6'] = process.argv.slice(2);
 const rounds = Number(n);
-const stages = {'engine-rigs':'animated','engine-faces':'animated', 'engine-rafts':'idle', 'engine-pool':'idle', 'engine-gauges':'reads'};
+const stages = {
+    'engine-rigs':'animated', 'engine-faces':'animated', 'engine-camera':'projected',
+    'engine-rafts':'idle', 'engine-pool':'idle', 'engine-gauges':'reads'
+};
 if (!Object.hasOwn(stages,scene) || !oldWorker || !newWorker || !Number.isInteger(rounds) || rounds<1 || rounds>40) {
     throw Error('usage: node tests/compare-engine.cjs SCENE OLD_WORKER NEW_WORKER [1-40 PAIRS]');
 }
