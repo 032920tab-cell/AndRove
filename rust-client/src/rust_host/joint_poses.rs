@@ -122,7 +122,7 @@ fn offset(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, target: Frame) -> mlua
         id: id.into(),
         fields,
     });
-    let changes = world::apply_pose_command(ctx, &prepared.writes, false, command)?;
+    let changes = world::apply_pose_command(ctx, prepared.writes, false, command)?;
     ack_edges(&state(lua, ctx)?, &graph, &HashSet::from([id.into()]));
     world::pose_events(lua, ctx, changes)
 }
@@ -156,7 +156,7 @@ fn target(lua: &Lua, ctx: &WorldRef, id: &str, target: Frame) -> mlua::Result<()
     };
     let changes = world::apply_pose_command(
         ctx,
-        &[world::PoseWrite {
+        [world::PoseWrite {
             id: id.into(),
             fields: serde_json::Map::from_iter([("Transform".into(), target.json())]),
         }],
@@ -263,7 +263,7 @@ pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         } else {
             None
         };
-        let changes = world::apply_pose_command(ctx, &prepared.writes, false, command)?;
+        let changes = world::apply_pose_command(ctx, prepared.writes, false, command)?;
         finish(ctx, &state, &ids, true);
         world::pose_events(lua, ctx, changes)
     })();
@@ -434,7 +434,7 @@ pub(crate) fn rebase(
         None
     };
     let movement = character_transform::prepare_batch(lua, ctx, &writes)?;
-    let changes = world::apply_pose_command(ctx, &writes, false, command)?;
+    let changes = world::apply_pose_command(ctx, writes, false, command)?;
     for movement in movement { queue_intent(lua, ctx, movement)?; }
     world::pose_events(lua, ctx, changes)?;
     Ok(true)

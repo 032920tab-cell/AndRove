@@ -66,15 +66,27 @@ fn non_finite_cframe(key: &str, value: &Json) -> bool {
 
 pub(crate) fn apply_pose_batch(
     ctx: &WorldRef,
-    writes: &[PoseWrite],
+    writes: impl AsMut<[PoseWrite]>,
     cframe_only: bool,
 ) -> mlua::Result<Vec<(String, String)>> {
     apply_pose_command(ctx, writes, cframe_only, None)
 }
 
+/// Consume the prepared Vec or fixed array. Root writes transfer their
+/// values directly to the pending journal, even if a later check rejects
+/// the batch. Nothing in the world changes until all checks succeed.
 pub(crate) fn apply_pose_command(
     ctx: &WorldRef,
-    writes: &[PoseWrite],
+    mut writes: impl AsMut<[PoseWrite]>,
+    cframe_only: bool,
+    command: Option<Json>,
+) -> mlua::Result<Vec<(String, String)>> {
+    commit_pose(ctx, writes.as_mut(), cframe_only, command)
+}
+
+fn commit_pose(
+    ctx: &WorldRef,
+    writes: &mut [PoseWrite],
     cframe_only: bool,
     command: Option<Json>,
 ) -> mlua::Result<Vec<(String, String)>> {
@@ -83,7 +95,7 @@ pub(crate) fn apply_pose_command(
     // just goes nowhere useful; Arsenal's viewmodel does this every frame).
     // Such a field can't be represented here, so it's left out of the batch
     // and the rest of the batch still applies.
-    let filtered: Vec<PoseWrite>;
+    let mut filtered: Vec<PoseWrite>;
     let writes = if writes.iter().any(|w| w.fields.iter().any(|(k, v)| non_finite_cframe(k, v))) {
         filtered = writes
             .iter()
@@ -100,7 +112,7 @@ pub(crate) fn apply_pose_command(
         if filtered.is_empty() {
             return Ok(Vec::new());
         }
-        &filtered[..]
+        &mut filtered[..]
     } else {
         writes
     };
@@ -118,8 +130,9 @@ pub(crate) fn apply_pose_command(
     let mut changed = Vec::new();
     let mut rows = Vec::new();
     let mut actor_writes = Vec::new();
-    for write in writes {
-        if writes.len() > 1 && !seen.insert(&write.id) {
+    let multiple = writes.len() > 1;
+    for write in writes.iter_mut() {
+        if multiple && !seen.insert(&write.id) {
             return Err(error("duplicate pose batch target"));
         }
         // Validate against a temporary Node: caching a wrapper here would
@@ -138,7 +151,7 @@ pub(crate) fn apply_pose_command(
             let part = chain.iter().any(|c| c == "BasePart");
             let camera = chain.iter().any(|c| c == "Camera");
             let attachment = chain.iter().any(|c| c == "Attachment");
-            for (key, value) in &write.fields {
+            for (key, value) in &mut write.fields {
                 if !matches!(
                     key.as_str(),
                     "CFrame"
@@ -248,11 +261,11 @@ pub(crate) fn apply_pose_command(
                 }
                 if !actor {
                     // Built directly: `json!` would copy `value` through a serializer.
-                    let mut row = JsonMap::new();
-                    row.insert("kind".into(), Json::String("set".into()));
+                    let mut row = JsonMap::with_capacity(4 + usize::from(cframe_only));
                     row.insert("id".into(), Json::String(write.id.clone()));
+                    row.insert("kind".into(), Json::String("set".into()));
                     row.insert("property".into(), Json::String(key.clone()));
-                    row.insert("value".into(), value.clone());
+                    row.insert("value".into(), value.take());
                     if cframe_only {
                         row.insert("_pivot_cframe_only".into(), Json::Bool(true));
                     }
@@ -321,11 +334,22 @@ pub(crate) fn apply_pose_command(
     }
     // No fallible operation remains before every local field is committed.
     let mut revision = world.local_revision;
+    // One row per field in exactly the iteration order above. Actor
+    // commands instead have one row for the batch and keep their fields.
+    let mut journal = rows.iter();
     for write in writes {
         // The target is unique in this transaction. Detach and invalidate
         // once, but preserve one revision and journal row per field.
         let data = world.nodes.pose_data_mut(&write.id).unwrap();
         for (key, value) in &write.fields {
+            let value = if actor {
+                value
+            } else {
+                let row = journal.next().unwrap();
+                debug_assert_eq!(row["property"], key.as_str());
+                debug_assert_eq!(row["id"], write.id);
+                &row["value"]
+            };
             revision = revision.wrapping_add(1).max(1);
             data.local_overrides.insert_ref(key, value);
         }
@@ -389,7 +413,7 @@ mod tests {
         p.fields.insert("Position".into(), json!({"$vector3":[10.,0.,0.]}));
         p.fields.insert("Orientation".into(), json!({"$vector3":[0.,0.,0.]}));
         p.fields.insert("Rotation".into(), json!({"$vector3":[0.,0.,0.]}));
-        let changes = apply_pose_batch(&ctx, std::slice::from_ref(&p), true).unwrap();
+        let changes = apply_pose_batch(&ctx, [p.clone()], true).unwrap();
         assert_eq!(changes, vec![("part".into(), "CFrame".into())]);
         {
             let w = ctx.borrow();
@@ -405,14 +429,68 @@ mod tests {
                 assert_eq!(row["_pivot_cframe_only"], true);
             }
         }
-        assert!(apply_pose_batch(&ctx, &[p.clone(), p], false).is_err());
+        assert!(apply_pose_batch(&ctx, [p.clone(), p], false).is_err());
         assert_eq!(ctx.borrow().local_revision, 3);
+    }
+
+    #[test]
+    fn transferred_fields_keep_their_storage_order_and_owner() {
+        let ctx = setup();
+        let mut other = ctx.borrow().nodes["part"].clone();
+        other.id = "other".into();
+        ctx.borrow_mut().nodes.insert(other.id.clone(), other);
+        let mut first = write("part");
+        let values = first.fields["CFrame"]["$cframe"]["rotation"].as_array().unwrap().as_ptr();
+        first.fields.insert("Position".into(), json!({"$vector3":[10.,0.,0.]}));
+        let mut next = write("other");
+        next.fields["CFrame"]["$cframe"]["position"] = json!([32.,43.,54.]);
+        apply_pose_batch(&ctx, [first, next], false).unwrap();
+        let w = ctx.borrow();
+        let rows = w.effects["mutations"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["value"]["$cframe"]["rotation"].as_array().unwrap().as_ptr(), values);
+        for (row, (id, key)) in rows.iter().zip([
+            ("part", "CFrame"),
+            ("part", "Position"),
+            ("other", "CFrame"),
+        ]) {
+            assert_eq!(row["id"], id);
+            assert_eq!(row["property"], key);
+            assert_eq!(w.nodes[id].local_overrides.get(key), Some(&row["value"]));
+        }
+        assert_eq!(rows[2]["value"]["$cframe"]["position"], json!([32.,43.,54.]));
+    }
+
+    #[test]
+    fn filtered_pose_preserves_other_fields_in_root_and_actor_commands() {
+        let ctx = setup();
+        let fork = Rc::new(RefCell::new(ctx.borrow().fork_for_actor("actor")));
+        for (w, actor) in [(&ctx, false), (&fork, true)] {
+            let mut p = write("part");
+            p.fields["CFrame"]["$cframe"]["rotation"] = json!([1., 0., 0.]);
+            let position = json!({"$vector3":[11.,2.,3.]});
+            p.fields.insert("Position".into(), position.clone());
+            let changed = apply_pose_batch(w, [p], false).unwrap();
+            assert_eq!(changed, vec![("part".to_string(), "Position".to_string())]);
+            let world = w.borrow();
+            let fields = &world.nodes["part"].local_overrides;
+            assert_eq!(fields.get("Position"), Some(&position));
+            assert!(!fields.contains_key("CFrame"));
+            let rows = world.effects["mutations"].as_array().unwrap();
+            assert_eq!(rows.len(), 1);
+            if actor {
+                assert_eq!(rows[0]["writes"][0]["fields"], json!({"Position": position}));
+            } else {
+                assert_eq!(rows[0]["property"], "Position");
+                assert_eq!(rows[0]["value"], position);
+            }
+        }
     }
 
     #[test]
     fn bad_later_target_does_not_commit_the_first_pose() {
         let w = setup();
-        assert!(apply_pose_batch(&w, &[write("part"), write("missing")], true).is_err());
+        assert!(apply_pose_batch(&w, [write("part"), write("missing")], true).is_err());
         assert!(w.borrow().nodes["part"].local_overrides.is_empty());
         assert!(w.borrow().effects.get("mutations").is_none());
     }
@@ -423,7 +501,7 @@ mod tests {
             w.borrow_mut()
                 .effects
                 .insert("mutations".into(), journal.clone());
-            assert!(apply_pose_batch(&w, &[write("part")], true).is_err());
+            assert!(apply_pose_batch(&w, [write("part")], true).is_err());
             assert!(w.borrow().nodes["part"].local_overrides.is_empty());
             assert_eq!(w.borrow().effects["mutations"], journal);
         }
@@ -436,7 +514,7 @@ mod tests {
         w.borrow_mut()
             .effects
             .insert("mutations".into(), Json::Array(vec![json!({}); 16_384]));
-        assert!(apply_pose_batch(&w, &[write("part")], true).is_ok());
+        assert!(apply_pose_batch(&w, [write("part")], true).is_ok());
         assert!(!w.borrow().nodes["part"].local_overrides.is_empty());
     }
     #[test]
@@ -446,7 +524,7 @@ mod tests {
         w.borrow_mut()
             .effects
             .insert("mutations".into(), json!(["x".repeat(1024 * 1024)]));
-        let error = apply_pose_batch(&w, &[write("part")], true)
+        let error = apply_pose_batch(&w, [write("part")], true)
             .unwrap_err()
             .to_string();
         assert!(error.contains("byte limit"), "{error}");
@@ -467,7 +545,7 @@ mod tests {
                 write(&id)
             })
             .collect::<Vec<_>>();
-        let error = apply_pose_batch(&w, &writes, true).unwrap_err().to_string();
+        let error = apply_pose_batch(&w, writes.clone(), true).unwrap_err().to_string();
         assert!(error.contains("target limit"), "{error}");
         assert!(writes
             .iter()

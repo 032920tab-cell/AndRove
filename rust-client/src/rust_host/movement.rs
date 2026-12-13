@@ -229,6 +229,9 @@ fn unpack_wire_quaternion(hex: &str) -> Option<[f64; 9]> {
 /// (each column times the reciprocal of its length, the third projected off the
 /// first two, not a cross product), and a degenerate one becomes the identity.
 fn roblox_orthonormalize(r: [f64; 9]) -> [f64; 9] {
+    if r == IDENTITY_ROTATION {
+        return r;
+    }
     let m: [f32; 9] = r.map(|v| v as f32);
     let col = |i: usize| [m[i], m[3 + i], m[6 + i]];
     let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -399,8 +402,23 @@ fn cframe_arg(value: &Value) -> mlua::Result<CFrameValue> {
         _ => Err(err("expected a CFrame")),
     }
 }
+const IDENTITY_ROTATION: [f64; 9] = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+
+fn encode_numbers<const N: usize>(numbers: [f64; N]) -> Json {
+    Json::Array(numbers.into_iter().map(Json::from).collect())
+}
+
+fn tagged_pose(tag: &str, value: Json) -> Json {
+    let mut outer = serde_json::Map::with_capacity(1);
+    outer.insert(tag.into(), value);
+    Json::Object(outer)
+}
+
 fn encode_frame(cf: &CFrameValue) -> Json {
-    json!({"$cframe":{"position":cf.position,"rotation":cf.rotation}})
+    let mut frame = serde_json::Map::with_capacity(2);
+    frame.insert("position".into(), encode_numbers(cf.position));
+    frame.insert("rotation".into(), encode_numbers(cf.rotation));
+    tagged_pose("$cframe", Json::Object(frame))
 }
 fn euler_angles(rotation: [f64; 9], yxz: bool) -> [f64; 3] {
     let (x, y, z) = if yxz {
@@ -433,23 +451,21 @@ fn euler_angles(rotation: [f64; 9], yxz: bool) -> [f64; 3] {
 /// degree, as float32, in (-180, 180] and never as -0: CFrame.Angles(0.3, 0, 0) reads
 /// 17.188999176025391, a half turn 180. Attachments keep the exact angles.
 pub(crate) fn part_euler_angles(rotation: [f64; 9], yxz: bool) -> [f64; 3] {
+    if rotation == IDENTITY_ROTATION {
+        return [0.; 3];
+    }
     euler_angles(rotation, yxz).map(|a| {
         let a = (a * 1000.0).round() / 1000.0 + 0.0;
         f64::from((if a == -180.0 { 180.0 } else { a }) as f32)
     })
 }
 fn part_fields(cf: &CFrameValue) -> [(&'static str, Json); 4] {
+    let vector = |v: [f64; 3]| tagged_pose("$vector3", encode_numbers(v));
     [
         ("CFrame", encode_frame(cf)),
-        ("Position", json!({"$vector3":cf.position})),
-        (
-            "Orientation",
-            json!({"$vector3":part_euler_angles(cf.rotation,true)}),
-        ),
-        (
-            "Rotation",
-            json!({"$vector3":part_euler_angles(cf.rotation,false)}),
-        ),
+        ("Position", vector(cf.position)),
+        ("Orientation", vector(part_euler_angles(cf.rotation, true))),
+        ("Rotation", vector(part_euler_angles(cf.rotation, false))),
     ]
 }
 pub(super) fn compose(a: &CFrameValue, b: &CFrameValue) -> CFrameValue {
@@ -597,7 +613,7 @@ fn store_frame(lua: &Lua, ctx: &WorldRef, id: &str, cf: CFrameValue) -> mlua::Re
         .collect();
     let changes = world::apply_pose_batch(
         ctx,
-        &[world::PoseWrite {
+        [world::PoseWrite {
             id: id.into(),
             fields,
         }],

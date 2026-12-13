@@ -473,7 +473,7 @@ fn rebuild(
             fields,
         });
     }
-    let changes = world::apply_pose_batch(ctx, &writes, false)?;
+    let changes = world::apply_pose_batch(ctx, writes, false)?;
     scale.publish(lua, ctx)?;
     if let Some(s) = swap {
         world::set_property(lua, ctx, &s.new, "Parent", json!({"$ref":model}))?;

@@ -377,7 +377,7 @@ pub(crate) fn merge_actor_journal_traced(
                     continue;
                 }
                 let cursor = mutation_rows(root_world);
-                let changes = world::apply_pose_batch(root_world, &writes, cframe_only)?;
+                let changes = world::apply_pose_batch(root_world, writes, cframe_only)?;
                 tag_new_root_mutations(root_world, cursor, actor_id)?;
                 world::pose_events(lua, root_world, changes)?;
                 report.applied += 1;

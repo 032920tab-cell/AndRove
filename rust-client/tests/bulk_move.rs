@@ -42,6 +42,44 @@ fn packaged_bulk_move_smoke_runs_with_real_luau() {
 }
 
 #[test]
+fn listeners_added_after_silent_moves_observe_the_next_move_and_only_that_move() {
+    run(r#"
+        local p = Instance.new("Part", workspace)
+        p.Anchored = true
+        for x=1,16 do p.CFrame = CFrame.new(x, 2, 3) end
+        local counts = {CFrame=0, Position=0, Rotation=0, Orientation=0}
+        local once, waited, positions = 0, 0, 0
+        local changed = p.Changed:Connect(function(key)
+            if counts[key] then counts[key] += 1 end
+        end)
+        local cf = p:GetPropertyChangedSignal("CFrame")
+        cf:Once(function() once += 1 end)
+        task.spawn(function()
+            waited = select('#', cf:Wait()) + 1
+        end)
+        local position = p:GetPropertyChangedSignal("Position"):Connect(function()
+            positions += 1
+        end)
+        p.CFrame = CFrame.new(16,2,3)
+        task.wait()
+        assert(once==0 and waited==0 and positions==0 and counts.CFrame==0)
+        p.CFrame = CFrame.new(17,2,3)
+        task.wait()
+        assert(once==1 and waited==1 and positions==1)
+        assert(counts.CFrame==1 and counts.Position==1 and counts.Rotation==0 and counts.Orientation==0)
+        position:Disconnect()
+        p.CFrame = CFrame.new(18,2,3)*CFrame.Angles(.2,.3,.4)
+        task.wait()
+        assert(once==1 and waited==1 and positions==1)
+        assert(counts.CFrame==2 and counts.Position==2 and counts.Rotation==1 and counts.Orientation==1)
+        changed:Disconnect()
+        p.CFrame = CFrame.new(19,2,3)
+        task.wait()
+        assert(counts.CFrame==2 and counts.Position==2 and counts.Rotation==1 and counts.Orientation==1)
+    "#);
+}
+
+#[test]
 fn isolated_part_pose_aliases_stay_coherent_before_and_after_welding() {
     run(r#"
         local a=Instance.new("Part",workspace)

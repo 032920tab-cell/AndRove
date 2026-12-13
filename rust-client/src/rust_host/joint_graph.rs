@@ -119,25 +119,30 @@ fn container_in(
     start: &str,
     allow_service: bool,
 ) -> mlua::Result<Option<String>> {
-    let mut current = Some(start.to_owned());
-    let mut seen = HashSet::new();
+    // Most pose writes only cross a few parents. Borrow their IDs and
+    // read each header once. Start tracking visited IDs on longer paths;
+    // a cycle wholly in the short prefix still repeats after that point.
+    let mut current = Some(std::borrow::Cow::Borrowed(start));
+    let mut seen = HashSet::with_hasher(foldhash::fast::RandomState::default());
+    let mut depth = 0usize;
     while let Some(id) = current {
-        if !seen.insert(id.clone()) || seen.len() > 100_000 {
+        depth += 1;
+        if depth > 100_000 || (depth > 8 && !seen.insert(id.clone())) {
             return Err(err("joint ancestry contains a cycle or exceeds its limit"));
         }
-        let Some(class) = ctx.nodes.class_name(&id) else {
+        let Some((class, live, parent)) = ctx.nodes.ancestry_header(&id) else {
             return Err(err("joint ancestry is unresolved"));
         };
-        if !ctx.nodes.is_live(&id) {
+        if !live {
             return Ok(None);
         }
-        if is_a_in(ctx, &id, "WorldRoot") {
-            return Ok(Some(id));
+        if world::class_is_a_pub(class, "WorldRoot") {
+            return Ok(Some(id.into_owned()));
         }
         if allow_service && class == "JointsService" {
             return Ok(Some("@JointsService".into()));
         }
-        current = ctx.nodes.parent(&id).flatten();
+        current = parent;
     }
     Ok(None)
 }
@@ -2098,6 +2103,21 @@ mod graph_cache_tests {
         assert_eq!(container_in(&world, "w1", true).unwrap().as_deref(), Some("@JointsService"));
         assert_eq!(container_in(&world, "p5", false).unwrap(), None);
         assert!(container_in(&world, "lost", false).is_err());
+        // Both short cycles and cycles beyond the borrowed prefix have
+        // to fail without changing the result for long, valid paths.
+        let mut parent = "workspace".to_owned();
+        for index in 0..24 {
+            let mut link = world.nodes["m1"].clone();
+            link.id = format!("chain:{index}");
+            link.parent = Some(parent);
+            parent = link.id.clone();
+            world.nodes.insert(parent.clone(), link);
+        }
+        assert_eq!(container_in(&world, &parent, false).unwrap().as_deref(), Some("workspace"));
+        world.nodes.get_mut("chain:0").unwrap().parent = Some("chain:1".to_owned());
+        for start in ["chain:0", "chain:23"] {
+            assert!(container_in(&world, start, false).unwrap_err().to_string().contains("cycle"));
+        }
     }
 
     /// Script writes follow the same leaf rule as received batches: moving or toggling a GUI

@@ -553,7 +553,7 @@ fn set_json(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, input: &Json) -> mlu
     };
     let changes = world::apply_pose_command(
         ctx,
-        &[world::PoseWrite {
+        [world::PoseWrite {
             id: id.into(),
             fields,
         }],

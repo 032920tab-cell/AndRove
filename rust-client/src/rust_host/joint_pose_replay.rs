@@ -95,7 +95,7 @@ pub(crate) fn replay(
                 let state = state(lua, ctx)?;
                 let outcome = (|| {
                     let p = batch(ctx, &graph, &ids)?;
-                    world::apply_pose_batch(ctx, &p.writes, false)
+                    world::apply_pose_batch(ctx, p.writes, false)
                 })();
                 ack_edges(&state, &graph, &ids);
                 match outcome {

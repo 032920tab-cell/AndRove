@@ -1085,6 +1085,9 @@ pub fn fire(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) ->
             state.maybe_shrink_signals();
         }
     }
+    if deliveries.is_empty() {
+        return Ok(());
+    }
     // Roblox drops event handlers past 80 nested deferred resumptions (a
     // handler that fires the event that started it, again and again; task.defer
     // counts too) and warns once.

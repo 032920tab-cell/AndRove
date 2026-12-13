@@ -64,7 +64,7 @@ pub(crate) fn apply(
     } else {
         None
     };
-    let changes = world::apply_pose_command(ctx, &writes, false, command)?;
+    let changes = world::apply_pose_command(ctx, writes, false, command)?;
     for (id, applied) in motors {
         // A private property, never a header field: keep the record's header
         // (and every rig cached against it) as it was.

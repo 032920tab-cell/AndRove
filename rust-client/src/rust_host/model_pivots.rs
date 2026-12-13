@@ -867,7 +867,7 @@ fn pivot_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
         return Err(err("model pivot cache budget exceeded"));
     }
     let intent = prepare_character_pivot(lua, ctx, id, &next)?;
-    let changes = world::apply_pose_batch(ctx, &writes(&next), true)?;
+    let changes = world::apply_pose_batch(ctx, writes(&next), true)?;
     if let Some(intent) = intent {
         queue_intent(lua, ctx, intent)?;
     }
@@ -928,7 +928,7 @@ fn legacy_move(
     } else {
         None
     };
-    let changes = world::apply_pose_batch(ctx, &writes(&next), false)?;
+    let changes = world::apply_pose_batch(ctx, writes(&next), false)?;
     if let Some(intent) = intent {
         queue_intent(lua, ctx, intent)?;
     }
@@ -967,7 +967,7 @@ fn set_world_pivot(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::R
         kind: Kind::Model,
         frame: value,
     };
-    let mut changes = world::apply_pose_batch(ctx, &writes(&[record]), false)?;
+    let mut changes = world::apply_pose_batch(ctx, writes(&[record]), false)?;
     if before.is_some_and(|v| v != value) && !changes.iter().any(|(_, key)| key == "WorldPivot") {
         changes.push((id.into(), "WorldPivot".into()));
     }
@@ -1018,7 +1018,7 @@ pub(super) fn move_model_parts_with_root(
             fields,
         });
     }
-    let changes = world::apply_pose_batch(ctx, &batch_writes, false)?;
+    let changes = world::apply_pose_batch(ctx, batch_writes, false)?;
     world::pose_events(lua, ctx, changes)
 }
 

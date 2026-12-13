@@ -5540,6 +5540,21 @@ pub(crate) fn emit_property_changed_value(
     key: &str,
     value: Option<&Json>,
 ) -> mlua::Result<()> {
+    // A BasePart pose is not a joint/socket edit, a ValueBase payload or
+    // a derived property. Avoid repeated class walks and formatting the
+    // signal key for each alias. The same two signals still fire in order.
+    let pose_signal = match key {
+        "CFrame" => Some("property:CFrame"),
+        "Position" => Some("property:Position"),
+        "Orientation" => Some("property:Orientation"),
+        "Rotation" => Some("property:Rotation"),
+        _ => None,
+    };
+    if let Some(signal) = pose_signal {
+        if is_a(ctx, id, "BasePart") {
+            return emit_named_change(lua, ctx, id, key, signal);
+        }
+    }
     super::movement::joint_pose_changed(lua, ctx, id, key)?;
     if super::movement::attachment_transform_property(ctx, id, key)
         || super::joint_graph::derived_property(ctx, id, key)
@@ -5560,14 +5575,26 @@ pub(crate) fn emit_property_changed_value(
             args.push_back(value_from_json(lua, ctx, value)?);
             super::signals::fire(lua, ctx, id, "Changed", args)?;
         }
-    } else if super::signals::has_receivers(lua, ctx, id, "Changed")? {
+        return super::signals::fire(lua, ctx, id, &format!("property:{key}"), MultiValue::new());
+    }
+    emit_named_change(lua, ctx, id, key, &format!("property:{key}"))
+}
+
+fn emit_named_change(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    key: &str,
+    signal: &str,
+) -> mlua::Result<()> {
+    if super::signals::has_receivers(lua, ctx, id, "Changed")? {
         // Animated joints change every frame and almost nothing listens: build
         // the argument only for a connection that receives it.
         let mut args = MultiValue::new();
         args.push_back(Value::String(lua.create_string(key)?));
         super::signals::fire(lua, ctx, id, "Changed", args)?;
     }
-    super::signals::fire(lua, ctx, id, &format!("property:{key}"), MultiValue::new())
+    super::signals::fire(lua, ctx, id, signal, MultiValue::new())
 }
 
 fn hierarchy_changed(

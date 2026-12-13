@@ -258,7 +258,7 @@ fn commit(
     } else {
         None
     };
-    let changes = world::apply_pose_command(ctx, &prepared.writes, cframe_only, command)?;
+    let changes = world::apply_pose_command(ctx, prepared.writes, cframe_only, command)?;
     for movement in movement { queue_intent(lua, ctx, movement)?; }
     world::pose_events(lua, ctx, changes)
 }
@@ -372,7 +372,7 @@ pub(crate) fn replay(
         return Ok(false);
     }
     let prepared = prepared?;
-    let changes = world::apply_pose_batch(ctx, &prepared.writes, mode)?;
+    let changes = world::apply_pose_batch(ctx, prepared.writes, mode)?;
     world::pose_events(lua, ctx, changes)?;
     Ok(true)
 }

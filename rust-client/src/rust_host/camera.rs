@@ -785,7 +785,7 @@ fn set_lens(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Value) -> mlu
     };
     let changes = world::apply_pose_batch(
         ctx,
-        &[world::PoseWrite {
+        [world::PoseWrite {
             id: id.into(),
             fields: std::mem::take(&mut fields),
         }],
@@ -967,7 +967,7 @@ fn set_camera_cframe(lua: &Lua, ctx: &WorldRef, id: &str, cf: CFrameValue) -> ml
     }
     let changes = world::apply_pose_batch(
         ctx,
-        &[world::PoseWrite {
+        [world::PoseWrite {
             id: id.into(),
             fields: [
                 ("CFrame".into(), encoded.clone()),

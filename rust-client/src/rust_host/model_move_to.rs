@@ -207,7 +207,7 @@ fn move_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resul
     }
     // Prepare before committing any pose, including queue capacity validation.
     let intent = prepare_character_pivot(lua, ctx, id, &next)?;
-    let changes = world::apply_pose_batch(ctx, &writes(&next), false)?;
+    let changes = world::apply_pose_batch(ctx, writes(&next), false)?;
     if let Some(intent) = intent {
         queue_intent(lua, ctx, intent)?;
     }
