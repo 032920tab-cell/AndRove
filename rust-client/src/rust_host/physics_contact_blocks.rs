@@ -84,15 +84,22 @@ impl ContactBlocks {
         }
     }
 
-    pub(super) fn nearby<'a, T>(
+    /// Omit complete blocks before the first eligible index without
+    /// disturbing which adjacent rows share a conservative bound.
+    pub(super) fn nearby_from<'a, T>(
         &'a self,
         rows: &'a [T],
         area: Aabb3,
+        first: usize,
     ) -> impl Iterator<Item = (usize, &'a T)> {
         rows.chunks(RUN)
             .enumerate()
+            .skip(first / RUN)
             .filter(move |(block, _)| !self.misses(*block, area))
-            .flat_map(|(block, chunk)| (block * RUN..).zip(chunk))
+            .flat_map(move |(block, chunk)| {
+                let offset = first.saturating_sub(block * RUN);
+                (block * RUN + offset..).zip(&chunk[offset..])
+            })
     }
 }
 
@@ -131,6 +138,27 @@ mod tests {
             orientation_locked: false,
             movers: vec![],
             members: vec![],
+        }
+    }
+
+    #[test]
+    fn ordered_contact_suffixes_match_full_scans_at_block_boundaries() {
+        let mut blocks = ContactBlocks::default();
+        for count in [0, 1, 7, 8, 9, 47, 48, 49, 64, 71, 151] {
+            let rows = (0..count)
+                .map(|i| Aabb3::from_center_extents([(i / 4) as f64 * 1.25, 0., 0.], [1.; 3]))
+                .collect::<Vec<_>>();
+            blocks.rebuild(&rows, |b| *b);
+            for (i, &area) in rows.iter().enumerate() {
+                for first in [0, i + 1, rows.len()] {
+                    let hits = blocks.nearby_from(&rows, area, first)
+                        .filter_map(|(j, b)| b.overlaps(&area, TOUCH_MARGIN).then_some(j))
+                        .collect::<Vec<_>>();
+                    let all = (first..rows.len())
+                        .filter(|&j| rows[j].overlaps(&area, TOUCH_MARGIN)).collect::<Vec<_>>();
+                    assert_eq!(hits, all, "count={count} first={first} i={i}");
+                }
+            }
         }
     }
 

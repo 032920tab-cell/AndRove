@@ -3168,7 +3168,16 @@ fn swept_trigger_contacts(
     contacts: &mut BTreeSet<(String, String)>,
     blocks: &mut ContactBlocks,
 ) {
-    if bodies.iter().any(|b| b.can_touch && !b.can_collide) {
+    let triggers = bodies.iter().any(|b| b.can_touch && !b.can_collide);
+    // Equal translations give every moving pair a zero relative sweep.
+    // Still test static/passive targets and final overlaps as usual.
+    let mut deltas = bodies.iter().filter(|b| b.can_touch).map(|b| sub3(b.pos, b.step_start));
+    let relative_motion = triggers && deltas.next().is_some_and(|first| deltas.any(|d| d != first));
+    if !relative_motion && scene.fixed.is_empty() && passive.is_empty() {
+        return;
+    }
+    let has_solids = relative_motion && bodies.iter().any(|b| b.can_touch && b.can_collide);
+    if relative_motion {
         blocks.rebuild(bodies, SimulatedAssembly::swept_bounds);
     }
     for (index, body) in bodies.iter().enumerate() {
@@ -3181,10 +3190,11 @@ fn swept_trigger_contacts(
         let delta = sub3(body.pos, body.step_start);
         for member in body.parts().filter(|m| m.can_touch) {
             let start = swept_member_bounds(body, member);
-            if !body.can_collide {
+            if !body.can_collide && relative_motion {
                 // Compare moving triggers in the other body's reference
                 // frame. Crossing the same spot at different times is a miss.
-                for (j, other) in blocks.nearby(bodies, start.swept(delta)) {
+                let first = if has_solids { 0 } else { index + 1 };
+                for (j, other) in blocks.nearby_from(bodies, start.swept(delta), first) {
                     if !other.can_touch || (!other.can_collide && j <= index) {
                         continue;
                     }
@@ -5106,10 +5116,7 @@ fn process_touch_events(
             }
             new_overlaps.len() < MAX_ACTIVE_TOUCHES
         });
-        for (j, cb) in blocks.nearby(candidates, ca.bounds) {
-            if j <= i {
-                continue;
-            }
+        for (_, cb) in blocks.nearby_from(candidates, ca.bounds, i + 1) {
             if ca.assembly_idx == cb.assembly_idx {
                 continue;
             }
