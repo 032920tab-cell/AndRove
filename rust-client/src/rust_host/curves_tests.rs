@@ -495,3 +495,68 @@ fn marker_journal_limit_is_atomic_and_actor_payloads_survive_replay() {
         .iter()
         .all(|r| r.get("data").is_none() && r.get("before").is_none()));
 }
+
+#[test]
+fn composite_layouts_are_named_ordered_lazy_and_sample_as_engine_types() {
+    let (lua, _, _) = setup();
+    lua.load(r#"
+        local T = Enum.CompositeValueCurveType
+        for _, case in {
+            {T.ColorRGB, {"R","G","B"}, {.25,.5,.75}, Color3.new(.25,.5,.75)},
+            {T.ColorHSV, {"H","S","V"}, {.5,1,1}, Color3.new(0,1,1)},
+            {T.NumberRange, {"Min","Max"}, {-4,9}, NumberRange.new(-4,9)},
+            {T.Rect, {"MinX","MaxX","MinY","MaxY"}, {-3,7,-5,12}, Rect.new(-3,-5,7,12)},
+            {T.UDim, {"Scale","Offset"}, {.25,-6}, UDim.new(.25,-6)},
+            {T.UDim2, {"ScaleX","OffsetX","ScaleY","OffsetY"}, {.5,8,.75,-4}, UDim2.new(.5,8,.75,-4)},
+            {T.Vector2, {"X","Y"}, {-2,6}, Vector2.new(-2,6)},
+            {T.Vector3, {"X","Y","Z"}, {-3,4,-2}, Vector3.new(-3,4,-2)}
+        } do
+            local parent = Instance.new("CompositeValueCurve")
+            assert(parent.CurveType == T.NumberRange)
+            parent.CurveType = case[1]
+            local zero = parent:GetValueAtTime(0)
+            assert(typeof(zero) == typeof(case[4]) and #parent:GetChildren() == 0)
+            local first = Instance.new("FloatCurve", parent)
+            first.Name = case[2][1]
+            local children = parent:GetComponentCurves()
+            assert(#children == #case[2] and children[1] == first)
+            for i, child in children do
+                assert(child.Name == case[2][i] and child.ClassName == "FloatCurve")
+                assert(child.Length == 0 and child.Parent == parent)
+                child:InsertKey(FloatCurveKey.new(0,0,Enum.KeyInterpolationMode.Linear))
+                child:InsertKey(FloatCurveKey.new(2,2 * case[3][i]))
+                assert(parent:GetComponentCurves()[i] == child)
+            end
+            local sample = parent:GetValueAtTime(1)
+            assert(sample == case[4], tostring(case[1])..": "..tostring(sample))
+            assert(parent:Clone():GetValueAtTime(1) == sample)
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
+fn composite_sampling_selects_float_children_without_changing_the_hierarchy() {
+    let (lua, _, _) = setup();
+    lua.load(
+        r#"
+        local c = Instance.new("CompositeValueCurve")
+        c.CurveType = Enum.CompositeValueCurveType.ColorRGB
+        Instance.new("Folder", c).Name = "R"
+        local g = Instance.new("FloatCurve", c)
+        g.Name = "G"
+        g:InsertKey(FloatCurveKey.new(1,.75))
+        assert(c:GetValueAtTime(1) == Color3.new(0,.75,0))
+        assert(#c:GetChildren() == 2)
+        assert(c:GetComponentCurves()[2] == g and #c:GetChildren() == 4)
+        assert(not pcall(function() c.CurveType = Enum.RotationOrder.XYZ end))
+        c.CurveType = Enum.CompositeValueCurveType.Vector2
+        assert(c:GetValueAtTime(1) == Vector2.zero and #c:GetChildren() == 4)
+        g.Name = "X"
+        assert(c:GetValueAtTime(1) == Vector2.new(.75, 0))
+        c:GetComponentCurves()[2]:Destroy()
+        assert(c:GetValueAtTime(1) == Vector2.new(.75, 0))
+    "#,
+    )
+    .exec()
+    .unwrap();
+}

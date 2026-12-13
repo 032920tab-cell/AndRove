@@ -16,6 +16,8 @@ use std::{collections::HashMap, sync::Arc};
 #[cfg(test)]
 mod tests;
 
+mod composite;
+
 const MAX_KEYS: usize = 16_384;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const JOURNAL_BYTES: usize = 1024 * 1024;
@@ -768,29 +770,36 @@ fn axis(
 ) -> mlua::Result<MultiValue> {
     args_count(&args, 0)?;
     axes_class(ctx, id)?;
+    Ok(one(component(lua, ctx, id, axis)?))
+}
+fn component(lua: &Lua, ctx: &WorldRef, id: &str, axis: &str) -> mlua::Result<Value> {
     if let Some(child) = axis_child(ctx, id, axis) {
-        return Ok(one(world::instance(lua, ctx, &child)?));
+        return world::instance(lua, ctx, &child);
     }
-    Ok(one(world::create_animation_node(
+    world::create_animation_node(
         lua,
         ctx,
         "FloatCurve",
         axis,
         Some(id),
         serde_json::Map::new(),
-    )?))
+    )
+}
+fn component_value(ctx: &WorldRef, id: &str, axis: &str, time: f64) -> mlua::Result<Option<f64>> {
+    let Some(child) = axis_child(ctx, id, axis) else {
+        return Ok(None);
+    };
+    let data = data(ctx, &child)?;
+    let Data::Float(keys) = data.as_ref() else {
+        return Err(err("curve key data is unavailable in this snapshot"));
+    };
+    Ok(sample_float(keys, time))
 }
 fn axis_values(ctx: &WorldRef, id: &str, time: f64) -> mlua::Result<[Option<f64>; 3]> {
     axes_class(ctx, id)?;
     let mut values = [None; 3];
     for (index, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
-        if let Some(child) = axis_child(ctx, id, axis) {
-            let data = data(ctx, &child)?;
-            let Data::Float(keys) = data.as_ref() else {
-                return Err(err("curve key data is unavailable in this snapshot"));
-            };
-            values[index] = sample_float(keys, time);
-        }
+        values[index] = component_value(ctx, id, axis, time)?;
     }
     Ok(values)
 }
@@ -837,6 +846,7 @@ fn set_order(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::Result<
     Ok(true)
 }
 pub(crate) fn install(ctx: &WorldRef) {
+    composite::install(ctx);
     world::register_getter(ctx, "Length", length);
     world::register_setter(ctx, "Length", set_length);
     world::register_setter(ctx, "RotationOrder", set_order);
