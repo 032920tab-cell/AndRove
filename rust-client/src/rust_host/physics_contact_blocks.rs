@@ -9,6 +9,7 @@ const MIN_BODIES: usize = RUN * 6;
 #[derive(Default)]
 pub(super) struct ContactBlocks {
     boxes: Vec<Aabb3>,
+    pub(super) shapes: super::compound::Shapes,
     #[cfg(test)]
     exhaustive: bool,
 }
@@ -43,7 +44,15 @@ impl SimulatedAssembly {
 }
 
 impl ContactBlocks {
+    pub(super) fn rebuild_solids(&mut self, order: &[usize], bodies: &[SimulatedAssembly]) {
+        self.fill(order, |shapes, &idx| shapes.bounds(idx, &bodies[idx]));
+    }
+
     pub(super) fn rebuild<T>(&mut self, rows: &[T], bounds: impl Fn(&T) -> Aabb3) {
+        self.fill(rows, |_, row| bounds(row));
+    }
+
+    fn fill<T>(&mut self, rows: &[T], bounds: impl Fn(&super::compound::Shapes, &T) -> Aabb3) {
         self.boxes.clear();
         #[cfg(test)]
         if self.exhaustive {
@@ -54,9 +63,9 @@ impl ContactBlocks {
         }
         self.boxes.reserve(rows.len().div_ceil(RUN));
         for chunk in rows.chunks(RUN) {
-            let mut block = bounds(&chunk[0]);
+            let mut block = bounds(&self.shapes, &chunk[0]);
             for row in &chunk[1..] {
-                block.include(bounds(row));
+                block.include(bounds(&self.shapes, row));
             }
             self.boxes.push(block);
         }
@@ -69,9 +78,9 @@ impl ContactBlocks {
 
     // A collision can move either body into a later pair. Keep the previous
     // and corrected extents until the next pass; never shrink a run in place.
-    pub(super) fn moved(&mut self, rank: usize, body: &SimulatedAssembly) {
+    pub(super) fn moved(&mut self, rank: usize, id: usize, body: &SimulatedAssembly) {
         if let Some(block) = self.boxes.get_mut(rank / RUN) {
-            block.include(body.contact_bounds());
+            block.include(self.shapes.bounds(id, body));
         }
     }
 
@@ -151,6 +160,7 @@ mod tests {
                 .collect();
             let mut order: Vec<_> = (0..bodies.len()).collect();
             let mut contacts = BTreeSet::new();
+            blocks.shapes.prepare(&bodies);
             solve_dynamic_collisions(
                 &mut bodies,
                 &mut order,
@@ -189,6 +199,7 @@ mod tests {
                             rel_rot: IDENTITY_ROT,
                             half_size: b.half_size,
                             can_touch: true,
+                            can_collide: true,
                         });
                         b.members.push(MemberInit {
                             id: format!("extended-{i}").into(),
@@ -196,6 +207,7 @@ mod tests {
                             rel_rot: IDENTITY_ROT,
                             half_size: [0.2; 3],
                             can_touch: true,
+                            can_collide: true,
                         });
                     }
                     b
@@ -205,6 +217,7 @@ mod tests {
             let mut order: Vec<_> = (0..bodies.len())
                 .filter(|&i| bodies[i].can_collide)
                 .collect();
+            blocks.shapes.prepare(&bodies);
             solve_dynamic_collisions(
                 &mut bodies,
                 &mut order,

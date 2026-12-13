@@ -650,3 +650,85 @@ fn sleeping_weld_split_wakes_both_pontoons() {
         .exec()
         .unwrap();
 }
+
+#[test]
+fn a_load_can_land_on_the_far_pontoon_but_not_between_pontoons() {
+    let (lua, ctx, sched) = tests::setup_world(vec![]);
+    lua.load(format!(
+        "{SETUP}\n{FLOAT_PAIR}\n{}",
+        r#"
+        hits,wrong = 0,0
+        right.Touched:Connect(function(other) if other == cargo then hits+=1 end end)
+        left.Touched:Connect(function(other) if other == cargo then wrong+=1 end end)
+        function drop()
+            cargo = part(3,44,2)
+            miss = part(0,44,2)
+            cargo.AssemblyLinearVelocity = v(0,-1,0)
+            miss.AssemblyLinearVelocity = v(0,-1,0)
+        end
+    "#
+    ))
+    .exec()
+    .unwrap();
+    let step = |n| tests::pump_frames(&lua, &ctx, &sched, n, 1. / 60.);
+    step(5);
+    lua.load("drop()").exec().unwrap();
+    step(16);
+    lua.load(
+        r#"
+        assert(right.Position.Y < 39.9, "cargo missed pontoon: "..right.Position.Y)
+        assert(cargo.Position.Y > right.Position.Y+1.95, "cargo fell through")
+        assert(miss.Position.Y < cargo.Position.Y-1, "solid gap")
+        assert(hits>0 and wrong==0, "wrong contact "..hits.." / "..wrong)
+    "#,
+    )
+    .exec()
+    .unwrap();
+}
+
+#[test]
+fn welded_float_catches_a_ledge_above_its_far_end() {
+    run(r#"
+        fill()
+        local a = part(-3,20,.4)
+        local b = part(3,20,.4)
+        a.RootPriority = 100
+        local joint = Instance.new("WeldConstraint",a)
+        joint.Part0, joint.Part1 = a,b
+        local roof = part(3,27,1)
+        roof.Anchored=true
+        local inGap = part(0,25,1)
+        inGap.Anchored=true
+        workspace:StepPhysics(1)
+        near(a.Position.Y,25)
+        near(b.Position.Y,25)
+        b.CanCollide = false
+        workspace:StepPhysics(.3)
+        assert(a.Position.Y>26, "ghost pontoon blocked the raft")
+    "#);
+}
+
+#[test]
+fn horizontal_weld_sweeps_stop_at_the_first_colliding_member() {
+    run(r#"
+        workspace.Gravity = 0
+        local base = part(0,20,1)
+        local tip = part(5,20,1)
+        base.RootPriority = 100
+        base.CanCollide = false
+        local joint = Instance.new("WeldConstraint",base)
+        joint.Part0, joint.Part1 = base,tip
+        local wall = part(10,20,1)
+        wall.Anchored = true
+        base.AssemblyLinearVelocity = v(20,0,0)
+        workspace:StepPhysics(.5)
+        near(tip.Position.X,8)
+        near(base.Position.X,3)
+        local ncc = Instance.new("NoCollisionConstraint",wall)
+        ncc.Part0,ncc.Part1 = wall,tip
+        base.AssemblyLinearVelocity = v(20,0,0)
+        workspace:StepPhysics(.5)
+        near(tip.Position.X,18)
+        near(base.Position.X,13)
+    "#);
+}

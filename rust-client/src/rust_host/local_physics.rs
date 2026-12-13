@@ -33,6 +33,8 @@ mod physics_joints;
 use physics_joints::{wake_connected, JointInputs};
 #[path = "physics_contact_blocks.rs"]
 mod contact_blocks;
+#[path = "physics_compound.rs"]
+mod compound;
 use contact_blocks::{ContactBlocks, RUN};
 #[path = "physics_passive.rs"]
 mod physics_passive;
@@ -2137,6 +2139,7 @@ struct MemberInit {
     rel_rot: [f64; 9],
     half_size: [f64; 3],
     can_touch: bool,
+    can_collide: bool,
 }
 
 struct SimulatedAssembly {
@@ -2554,9 +2557,8 @@ fn run_simulation(
         let mut any_can_collide = false;
 
         for m in component() {
-            if read_bool(ctx, m, "CanCollide") != Some(false) {
-                any_can_collide = true;
-            }
+            let can_collide = read_bool(ctx, m, "CanCollide") != Some(false);
+            any_can_collide |= can_collide;
             let m_size = if m == root_part {
                 root_size
             } else {
@@ -2619,6 +2621,7 @@ fn run_simulation(
                         rel_rot,
                         half_size: scale3(m_size, 0.5),
                         can_touch,
+                        can_collide,
                     });
                 }
             }
@@ -2895,10 +2898,16 @@ fn run_simulation(
             velocity::solve(&mut assemblies, h);
         }
         for asm in &mut assemblies {
+            integrate_rotation(asm, h);
+        }
+        blocks.shapes.prepare(&assemblies);
+        for (index, asm) in assemblies.iter_mut().enumerate() {
             integrate_assembly(
                 ctx,
                 &mut nearby,
                 asm,
+                index,
+                &blocks.shapes,
                 colliders,
                 &surface_rows,
                 &no_collide,
@@ -3234,28 +3243,28 @@ fn swept_member_bounds(body: &SimulatedAssembly, member: MemberView<'_>) -> Aabb
 // ends out of contact. The common single-face case needs no allocation.
 #[derive(Default)]
 struct SweepContacts<'a> {
-    first: Option<&'a str>,
-    ties: Vec<&'a str>,
+    first: Option<(&'a str, &'a str)>,
+    ties: Vec<(&'a str, &'a str)>,
 }
 
 impl<'a> SweepContacts<'a> {
-    fn consider(&mut self, col: &'a StaticCollider, closer: bool) {
+    fn consider(&mut self, member: &'a str, touch: bool, col: &'a StaticCollider, closer: bool) {
         if closer {
             self.first = None;
             self.ties.clear();
         }
-        if col.can_touch {
+        if touch && col.can_touch {
             if self.first.is_none() {
-                self.first = Some(&col.id);
+                self.first = Some((member, &col.id));
             } else if self.ties.len() < MAX_ACTIVE_TOUCHES - 1 {
-                self.ties.push(&col.id);
+                self.ties.push((member, &col.id));
             }
         }
     }
 
-    fn finish(&mut self, contacts: &mut BTreeSet<(String, String)>, root: &str) {
-        for id in self.first.take().into_iter().chain(self.ties.drain(..)) {
-            insert_ordered_pair(contacts, root, id);
+    fn finish(self, contacts: &mut BTreeSet<(String, String)>) {
+        for (member, id) in self.first.into_iter().chain(self.ties) {
+            insert_ordered_pair(contacts, member, id);
         }
     }
 }
@@ -3480,21 +3489,7 @@ fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn integrate_assembly(
-    ctx: &world::WorldRef,
-    nearby: &mut physics_walk::Nearby,
-    asm: &mut SimulatedAssembly,
-    colliders: Colliders<'_>,
-    surface_rows: &[SurfaceProps],
-    no_collide: &HashMap<String, HashSet<String>>,
-    gravity: f64,
-    h: f64,
-    substep_contacts: &mut BTreeSet<(String, String)>,
-) {
-    let has_horiz_mover = asm.horizontal_drive;
-    let orientation_locked = asm.orientation_locked;
-
+fn integrate_rotation(asm: &mut SimulatedAssembly, h:f64) {
     // Clamp velocities to finite physical bounds.
     for v in &mut asm.lin_vel {
         if !v.is_finite() {
@@ -3512,7 +3507,7 @@ fn integrate_assembly(
     }
 
     // 4. Integrate Angular Velocity when not orientation-locked.
-    if !orientation_locked {
+    if !asm.orientation_locked {
         let w_mag = (asm.ang_vel[0] * asm.ang_vel[0]
             + asm.ang_vel[1] * asm.ang_vel[1]
             + asm.ang_vel[2] * asm.ang_vel[2])
@@ -3529,13 +3524,26 @@ fn integrate_assembly(
             asm.keep_center(before);
         }
     }
+}
 
+#[allow(clippy::too_many_arguments)]
+fn integrate_assembly(
+    ctx: &world::WorldRef,
+    nearby: &mut physics_walk::Nearby,
+    asm: &mut SimulatedAssembly,
+    index: usize,
+    shapes: &compound::Shapes,
+    colliders: Colliders<'_>,
+    surface_rows: &[SurfaceProps],
+    no_collide: &HashMap<String, HashSet<String>>,
+    gravity: f64,
+    h: f64,
+    substep_contacts: &mut BTreeSet<(String, String)>,
+) {
+    let has_horiz_mover = asm.horizontal_drive;
     // 5. Integrate Linear Position with Swept/Resolved Static AABB Collisions (Restitution + Friction).
     let ext = world_extents(&asm.rot, asm.collision_half());
     asm.step_extents = ext;
-    let down_ext = ext[1] + asm.foot_clearance;
-    let up_ext = ext[1];
-
     asm.floor_index = None;
     asm.resting_on = None;
     if asm.walk.is_some() {
@@ -3550,63 +3558,16 @@ fn integrate_assembly(
         return;
     }
 
-    let exclude_char = asm.character_id;
-
-    // 5a. Vertical (Y) sweep & floor/ceiling resolution.
-    let old_y = asm.pos[1];
+    // Resolve each axis in turn so subsequent sweeps use the corrected pose.
     let pre_vy = asm.lin_vel[1];
-    let mut next_y = old_y + pre_vy * h;
-    let mut hit_floor_surface: Option<SurfaceProps> = None;
-    let mut hit_ceil_surface: Option<SurfaceProps> = None;
-    let xz_inset = 1.0e-4;
-    let mut sweep = SweepContacts::default();
-
-    let mut area = Aabb3::from_center_extents(asm.pos, ext).swept([0., next_y - old_y, 0.]);
-    area.min[1] -= asm.foot_clearance;
-    for (index, col) in colliders.nearby(area) {
-        if !col.can_collide || (exclude_char.is_some() && col.character_ancestor == exclude_char) {
-            continue;
-        }
-        let b = &col.bounds;
-        if asm.pos[0] + ext[0] - xz_inset <= b.min[0]
-            || asm.pos[0] - ext[0] + xz_inset >= b.max[0]
-            || asm.pos[2] + ext[2] - xz_inset <= b.min[2]
-            || asm.pos[2] - ext[2] + xz_inset >= b.max[2]
-        {
-            continue;
-        }
-        // After the bounds test: a lookup per member for every collider in
-        // the world was most of a frame in a big map (Brookhaven: 4 FPS).
-        if assembly_ignores_part(asm, &col.id, no_collide) {
-            continue;
-        }
-        let old_foot = old_y - down_ext;
-        let next_foot = next_y - down_ext;
-        if pre_vy <= 0.0 && old_foot >= b.max[1] - 0.35 && next_foot <= b.max[1] + 1.0e-4 {
-            let candidate_y = b.max[1] + down_ext;
-            if candidate_y >= next_y - 1.0e-6 {
-                if asm.can_touch {
-                    sweep.consider(col, candidate_y > next_y + 1.0e-6);
-                }
-                next_y = next_y.max(candidate_y);
-                hit_floor_surface = Some(col.surface(surface_rows));
-                asm.floor_index = Some(index);
-            }
-        } else if pre_vy > 0.0 {
-            let old_top = old_y + up_ext;
-            let next_top = next_y + up_ext;
-            if old_top <= b.min[1] + 0.25 && next_top >= b.min[1] - 1.0e-4 {
-                if asm.can_touch {
-                    sweep.consider(col, b.min[1] - up_ext < next_y - 1.0e-6);
-                }
-                next_y = next_y.min(b.min[1] - up_ext);
-                hit_ceil_surface = Some(col.surface(surface_rows));
-            }
-        }
-    }
+    let (next_y, hit) = shapes.sweep::<1>(index, asm, colliders, no_collide, pre_vy * h, substep_contacts);
     asm.pos[1] = next_y;
-    sweep.finish(substep_contacts, &asm.root_id);
-
+    let surface = hit.map(|i| colliders.get(i).surface(surface_rows));
+    if pre_vy <= 0.0 {
+        asm.floor_index = hit;
+    }
+    let hit_floor_surface = surface.filter(|_| pre_vy <= 0.0);
+    let hit_ceil_surface = surface.filter(|_| pre_vy > 0.0);
     let mut landed_this_step = false;
     if let Some(floor_surf) = hit_floor_surface {
         let (f_fric, f_elast) = combine_surface_props(asm.surface, floor_surf);
@@ -3639,46 +3600,9 @@ fn integrate_assembly(
     let pre_vx = asm.lin_vel[0];
     let dx = pre_vx * h;
     if dx.abs() > 0.0 {
-        let old_x = asm.pos[0];
-        let mut next_x = old_x + dx;
-        let mut hit_x_surface: Option<SurfaceProps> = None;
-        let mut area = Aabb3::from_center_extents(asm.pos, ext).swept([dx, 0., 0.]);
-        area.min[1] -= asm.foot_clearance;
-        for (_, col) in colliders.nearby(area) {
-            if !col.can_collide || (exclude_char.is_some() && col.character_ancestor == exclude_char) {
-                continue;
-            }
-            let b = &col.bounds;
-            if asm.pos[2] + ext[2] - xz_inset <= b.min[2]
-                || asm.pos[2] - ext[2] + xz_inset >= b.max[2]
-            {
-                continue;
-            }
-            let foot = asm.pos[1] - down_ext;
-            let top = asm.pos[1] + up_ext;
-            if top - 1.0e-3 <= b.min[1] || foot + 1.0e-3 >= b.max[1] {
-                continue;
-            }
-            if assembly_ignores_part(asm, &col.id, no_collide) {
-                continue;
-            }
-            if dx > 0.0 && old_x + ext[0] <= b.min[0] + 0.15 && next_x + ext[0] >= b.min[0] {
-                if asm.can_touch {
-                    sweep.consider(col, b.min[0] - ext[0] < next_x - 1.0e-6);
-                }
-                next_x = next_x.min(b.min[0] - ext[0]);
-                hit_x_surface = Some(col.surface(surface_rows));
-            } else if dx < 0.0 && old_x - ext[0] >= b.max[0] - 0.15 && next_x - ext[0] <= b.max[0] {
-                if asm.can_touch {
-                    sweep.consider(col, b.max[0] + ext[0] > next_x + 1.0e-6);
-                }
-                next_x = next_x.max(b.max[0] + ext[0]);
-                hit_x_surface = Some(col.surface(surface_rows));
-            }
-        }
-        asm.pos[0] = next_x;
-        sweep.finish(substep_contacts, &asm.root_id);
-        if let Some(wsurf) = hit_x_surface {
+        let (position, hit) = shapes.sweep::<0>(index, asm, colliders, no_collide, dx, substep_contacts);
+        asm.pos[0] = position;
+        if let Some(wsurf) = hit.map(|i| colliders.get(i).surface(surface_rows)) {
             let (wf, we) = combine_surface_props(asm.surface, wsurf);
             if asm.humanoid_id.is_none() && we > 0.0 && pre_vx.abs() > BOUNCE_VELOCITY_THRESHOLD {
                 asm.lin_vel[0] = -pre_vx * we;
@@ -3701,46 +3625,9 @@ fn integrate_assembly(
     let pre_vz = asm.lin_vel[2];
     let dz = pre_vz * h;
     if dz.abs() > 0.0 {
-        let old_z = asm.pos[2];
-        let mut next_z = old_z + dz;
-        let mut hit_z_surface: Option<SurfaceProps> = None;
-        let mut area = Aabb3::from_center_extents(asm.pos, ext).swept([0., 0., dz]);
-        area.min[1] -= asm.foot_clearance;
-        for (_, col) in colliders.nearby(area) {
-            if !col.can_collide || (exclude_char.is_some() && col.character_ancestor == exclude_char) {
-                continue;
-            }
-            let b = &col.bounds;
-            if asm.pos[0] + ext[0] - xz_inset <= b.min[0]
-                || asm.pos[0] - ext[0] + xz_inset >= b.max[0]
-            {
-                continue;
-            }
-            let foot = asm.pos[1] - down_ext;
-            let top = asm.pos[1] + up_ext;
-            if top - 1.0e-3 <= b.min[1] || foot + 1.0e-3 >= b.max[1] {
-                continue;
-            }
-            if assembly_ignores_part(asm, &col.id, no_collide) {
-                continue;
-            }
-            if dz > 0.0 && old_z + ext[2] <= b.min[2] + 0.15 && next_z + ext[2] >= b.min[2] {
-                if asm.can_touch {
-                    sweep.consider(col, b.min[2] - ext[2] < next_z - 1.0e-6);
-                }
-                next_z = next_z.min(b.min[2] - ext[2]);
-                hit_z_surface = Some(col.surface(surface_rows));
-            } else if dz < 0.0 && old_z - ext[2] >= b.max[2] - 0.15 && next_z - ext[2] <= b.max[2] {
-                if asm.can_touch {
-                    sweep.consider(col, b.max[2] + ext[2] > next_z + 1.0e-6);
-                }
-                next_z = next_z.max(b.max[2] + ext[2]);
-                hit_z_surface = Some(col.surface(surface_rows));
-            }
-        }
-        asm.pos[2] = next_z;
-        sweep.finish(substep_contacts, &asm.root_id);
-        if let Some(wsurf) = hit_z_surface {
+        let (position, hit) = shapes.sweep::<2>(index, asm, colliders, no_collide, dz, substep_contacts);
+        asm.pos[2] = position;
+        if let Some(wsurf) = hit.map(|i| colliders.get(i).surface(surface_rows)) {
             let (wf, we) = combine_surface_props(asm.surface, wsurf);
             if asm.humanoid_id.is_none() && we > 0.0 && pre_vz.abs() > BOUNCE_VELOCITY_THRESHOLD {
                 asm.lin_vel[2] = -pre_vz * we;
@@ -3830,11 +3717,11 @@ fn solve_dynamic_collisions(
         order.sort_unstable_by(|&i, &j| assemblies[i].pos[1].total_cmp(&assemblies[j].pos[1])
             .then(i.cmp(&j)));
     }
-    blocks.rebuild(order, |&idx| assemblies[idx].contact_bounds());
+    blocks.rebuild_solids(order, assemblies);
     for (rank, &first) in order.iter().enumerate() {
         let mut next = rank + 1;
         while next < order.len() {
-            if next % RUN == 0 && blocks.misses(next / RUN, assemblies[first].contact_bounds()) {
+            if next % RUN == 0 && blocks.misses(next / RUN, blocks.shapes.bounds(first, &assemblies[first])) {
                 next += RUN;
                 continue;
             }
@@ -3845,20 +3732,15 @@ fn solve_dynamic_collisions(
             let a = &mut left[i];
             let b = &mut right[0];
 
-            let ext_a = a.step_extents;
-            let ext_b = b.step_extents;
-            let min_a = [
-                a.pos[0] - ext_a[0],
-                a.pos[1] - ext_a[1] - a.foot_clearance,
-                a.pos[2] - ext_a[2],
-            ];
-            let max_a = [a.pos[0] + ext_a[0], a.pos[1] + ext_a[1], a.pos[2] + ext_a[2]];
-            let min_b = [
-                b.pos[0] - ext_b[0],
-                b.pos[1] - ext_b[1] - b.foot_clearance,
-                b.pos[2] - ext_b[2],
-            ];
-            let max_b = [b.pos[0] + ext_b[0], b.pos[1] + ext_b[1], b.pos[2] + ext_b[2]];
+            let linked = a.compound() || b.compound();
+            let (Aabb3 { min: min_a, max: max_a }, Aabb3 { min: min_b, max: max_b }) = if linked {
+                let Some(pair) = blocks.shapes.narrow(i, a, j, b, no_collide, substep_contacts) else {
+                    continue;
+                };
+                pair
+            } else {
+                (a.contact_bounds(), b.contact_bounds())
+            };
 
             let ox = max_a[0].min(max_b[0]) - min_a[0].max(min_b[0]);
             if ox <= 0.0 {
@@ -3869,11 +3751,11 @@ fn solve_dynamic_collisions(
                 continue;
             }
             let oz = max_a[2].min(max_b[2]) - min_a[2].max(min_b[2]);
-            if oz <= 0.0 || assemblies_ignore_collision(a, b, no_collide) {
+            if oz <= 0.0 || (!linked && assemblies_ignore_collision(a, b, no_collide)) {
                 continue;
             }
 
-            if a.can_touch && b.can_touch {
+            if !linked && a.can_touch && b.can_touch {
                 insert_ordered_pair(substep_contacts, &a.root_id, &b.root_id);
             }
 
@@ -3913,8 +3795,8 @@ fn solve_dynamic_collisions(
             }
 
             let (ra, rb) = if first == i { (rank, next - 1) } else { (next - 1, rank) };
-            blocks.moved(ra, a);
-            blocks.moved(rb, b);
+            blocks.moved(ra, i, a);
+            blocks.moved(rb, j, b);
 
             let mut normal = [0.0; 3];
             normal[axis] = sign;
