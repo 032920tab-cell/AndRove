@@ -2426,6 +2426,14 @@ fn check_climb_step(
     truss_bounds.low[1] <= p1[1] + 2.0 && truss_bounds.high[1] >= p2[1] - 1.5
 }
 
+#[inline]
+fn distance(a: [f64; 3], b: [f64; 3]) -> f32 {
+    let dx = b[0] - a[0];
+    let dy = (b[1] - a[1]) * 0.5;
+    let dz = b[2] - a[2];
+    (dx * dx + dy * dy + dz * dz).sqrt() as f32
+}
+
 fn run_compute(
     ctx: &WorldRef,
     params: &AgentParameters,
@@ -2612,19 +2620,7 @@ fn run_compute(
         goal_keys.insert(synthetic_goal_key);
     }
 
-    // A discounted ride may start in the opposite direction from the goal.
-    // Its fare bounds the distance heuristic, even with a walkable alternative.
-    let heuristic_scale = if nav.links.is_empty() {
-        1.0
-    } else {
-        params.costs.values().copied().fold(1.0, f64::min) as f32
-    };
-    let heuristic = |wx: f64, wy: f64, wz: f64| -> f32 {
-        let dx = finish_snapped[0] - wx;
-        let dy = (finish_snapped[1] - wy) * 0.5;
-        let dz = finish_snapped[2] - wz;
-        (dx * dx + dy * dy + dz * dz).sqrt() as f32 * heuristic_scale
-    };
+    let heuristic = links::Estimate::new(&nav, finish_snapped);
 
     let start_key = NodeKey {
         gx: 0,
@@ -2644,7 +2640,7 @@ fn run_compute(
     });
     index_by_key.insert(start_key, 0);
     open.push(HeapEntry {
-        f_bits: heuristic(start_snapped[0], start_snapped[1], start_snapped[2]).to_bits(),
+        f_bits: heuristic.at(start_snapped).to_bits(),
         node_idx: 0,
     });
 
@@ -2706,9 +2702,7 @@ fn run_compute(
                                      nodes: &mut Vec<SearchNode>,
                                      index_by_key: &mut HashMap<NodeKey, u32>,
                                      open: &mut BinaryHeap<HeapEntry>| {
-            let step_dist =
-                ((p2[0] - p1[0]).powi(2) + ((p2[1] - p1[1]) * 0.5).powi(2) + (p2[2] - p1[2]).powi(2))
-                    .sqrt() as f32;
+            let step_dist = distance(p1, p2);
             let tentative_g = cur_g + step_dist * dest_cost + extra_penalty;
             if let Some(&existing_idx) = index_by_key.get(&nkey) {
                 let existing = &mut nodes[existing_idx as usize];
@@ -2716,7 +2710,7 @@ fn run_compute(
                     existing.g = tentative_g;
                     existing.parent = top.node_idx;
                     existing.edge_action = action;
-                    let f = tentative_g + heuristic(p2[0], p2[1], p2[2]);
+                    let f = tentative_g + heuristic.at(p2);
                     open.push(HeapEntry {
                         f_bits: f.to_bits(),
                         node_idx: existing_idx,
@@ -2732,7 +2726,7 @@ fn run_compute(
                     closed: false,
                 });
                 index_by_key.insert(nkey, new_idx);
-                let f = tentative_g + heuristic(p2[0], p2[1], p2[2]);
+                let f = tentative_g + heuristic.at(p2);
                 open.push(HeapEntry {
                     f_bits: f.to_bits(),
                     node_idx: new_idx,

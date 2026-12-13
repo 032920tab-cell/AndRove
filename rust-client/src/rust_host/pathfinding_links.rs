@@ -161,6 +161,94 @@ pub(super) fn stop(links: &[Link], key: NodeKey) -> Option<(&Stop, &str)> {
     Some((&link.stops[key.gz as usize], &link.label))
 }
 
+/// A straight-line estimate for A* that still allows cheap rides and transfers.
+/// Multiplying the whole map by the cheapest fare would turn a long walk
+/// into a blind flood even when the only shuttle goes away from the goal.
+pub(super) struct Estimate {
+    finish: [f64; 3],
+    walk: f32,
+    rides: Vec<Ride>,
+}
+
+struct Ride {
+    from: [f64; 3],
+    to: [f64; 3],
+    fare: f32,
+    remaining: f32,
+    settled: bool,
+}
+
+impl Estimate {
+    pub fn new(nav: &NavWorld, finish: [f64; 3]) -> Self {
+        let mut result = Self {
+            finish,
+            walk: 1.,
+            rides: Vec::new(),
+        };
+        if nav.links.is_empty() {
+            return result;
+        }
+        // Use costs of actual surfaces, not the names of unused cost entries.
+        // Overlapping modifier zones can multiply the cost of a floor.
+        let mut walk = nav.solids.iter().map(|s| s.cost_mult).fold(1., f64::min);
+        for zone in &nav.zones {
+            walk *= zone.cost_mult.min(1.);
+        }
+        let walk = walk as f32;
+        result.walk = walk;
+        let rides = &mut result.rides;
+        for link in &nav.links {
+            if link.cost >= walk {
+                continue;
+            }
+            let a = link.stops[0].pos;
+            let b = link.stops[1].pos;
+            let fare = distance(a, b) * link.cost;
+            let mut add = |from, to| {
+                rides.push(Ride {
+                    from,
+                    to,
+                    fare,
+                    remaining: fare + walk * distance(to, finish),
+                    settled: false,
+                })
+            };
+            add(a, b);
+            if link.both {
+                add(b, a);
+            }
+        }
+        // Reverse Dijkstra on just the discounted rides. Between two rides
+        // assume unobstructed walking, so estimates never price in a detour.
+        while let Some(i) = (0..rides.len())
+            .filter(|&i| !rides[i].settled)
+            .min_by(|&a, &b| rides[a].remaining.total_cmp(&rides[b].remaining))
+        {
+            rides[i].settled = true;
+            let pickup = rides[i].from;
+            let remaining = rides[i].remaining;
+            for ride in rides.iter_mut().filter(|r| !r.settled) {
+                ride.remaining = ride
+                    .remaining
+                    .min(ride.fare + walk * distance(ride.to, pickup) + remaining);
+            }
+        }
+        rides.retain(|r| r.remaining < walk * distance(r.from, finish));
+        result
+    }
+
+    #[inline]
+    pub fn at(&self, p: [f64; 3]) -> f32 {
+        let mut best = self.walk * distance(p, self.finish);
+        for ride in &self.rides {
+            if ride.remaining < best {
+                best = best.min(self.walk * distance(p, ride.from) + ride.remaining);
+            }
+        }
+        best
+    }
+}
+
 pub(super) struct Edge {
     pub to: NodeKey,
     pub position: [f64; 3],

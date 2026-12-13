@@ -1044,6 +1044,34 @@ fn pathfinding_reads_received_links_and_local_edits_without_expanding_the_map() 
 }
 
 #[test]
+fn pathfinding_discounted_dead_end_does_not_exhaust_the_search_budget() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local ground = Instance.new("Part",workspace)
+        ground.Anchored, ground.Size = true, Vector3.new(640,2,320)
+        ground.Position = Vector3.new(240,-1,0)
+        local function stop(x)
+            local a = Instance.new("Attachment",ground)
+            a.Position = Vector3.new(x-240,1,0)
+            return a
+        end
+        local link = Instance.new("PathfindingLink",workspace)
+        link.IsBidirectional = false
+        link.Attachment0, link.Attachment1, link.Label = stop(-10),stop(-40),"Shuttle"
+        local path = game:GetService("PathfindingService"):CreatePath({
+            AgentCanJump=false, WaypointSpacing=math.huge, Costs={Shuttle=0.01}
+        })
+        path:ComputeAsync(Vector3.zero,Vector3.new(480,0,0))
+        assert(path.Status == Enum.PathStatus.Success and #path:GetWaypoints()==2,
+            "a cheap detour must not make a direct walk disappear")
+        link.Attachment1 = stop(450)
+        path:ComputeAsync(Vector3.zero,Vector3.new(480,0,0))
+        local points=path:GetWaypoints()
+        assert(#points==4 and points[2].Label=="Shuttle" and points[3].Position.X==450)
+    "#).exec()
+}
+
+#[test]
 fn check_occlusion_async_fires_blocked_and_unblocked_signals() -> mlua::Result<()> {
     let (lua, _world, sched) = setup();
     lua.load(
