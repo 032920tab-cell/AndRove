@@ -188,6 +188,8 @@ pub(super) struct Walk {
     params: Params,
     input: Input,
     climb: bool,
+    pub(super) can_swim: bool,
+    pub(super) swim_y: f64,
 }
 
 /// Sample once before applying control. Use borrowed values for local rigs;
@@ -269,7 +271,29 @@ impl Walk {
             params,
             input,
             climb,
+            can_swim: false,
+            swim_y: 0.,
         }
+    }
+
+    /// Re-evaluate each substep so a character can enter and leave a
+    /// pool in one explicit step. The normal capsule still clips motion
+    /// against floors, walls and ceilings; water isn't a solid floor.
+    pub(super) fn water(&mut self, fraction: f64) {
+        if !physics_water::deep_enough(self.motion.state as i32, fraction) {
+            self.input.forced = None;
+            self.input.mover_velocity = None;
+            return;
+        }
+        let [x, _, z] = self.input.move_dir;
+        let stroke = [x, self.swim_y, z];
+        let speed = self.params.walk_speed * physics_water::SWIM_SPEED / len3(stroke).max(1.);
+        self.input.forced = Some(motion::SWIMMING);
+        self.input.mover_velocity = Some(scale3(stroke, speed));
+        self.motion.sliding = false;
+        self.grip = None;
+        self.loose = false;
+        self.base = [0.; 3];
     }
 }
 
@@ -384,7 +408,7 @@ impl Nearby {
         }
         asm.pos = m.position;
         asm.lin_vel = m.velocity;
-        asm.grounded = m.grounded;
+        asm.grounded = m.grounded && m.state != motion::SWIMMING;
         if m.state == motion::CLIMBING {
             // A ladder can be grabbed before the body finishes turning.
             // Keep casting towards it when the input stops or reverses.

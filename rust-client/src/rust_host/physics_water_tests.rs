@@ -321,3 +321,162 @@ fn moving_a_folder_into_a_pond_wakes_its_local_parts_only() {
     .exec()
     .unwrap();
 }
+
+const RIG: &str = r#"
+    fill()
+    local rig = Instance.new("Model", workspace)
+    local root = Instance.new("Part", rig)
+    root.Name = "HumanoidRootPart"
+    root.Size = v(2,2,1)
+    root.CFrame = cf(0,24,0)
+    root.CanCollide = false
+    local h = Instance.new("Humanoid", rig)
+    h.HipHeight = 2
+    h.WalkSpeed = 16
+    local states = Enum.HumanoidStateType
+    local function state(expected)
+        assert(h:GetState() == expected, tostring(h:GetState()).." vs "..tostring(expected))
+    end
+"#;
+
+#[test]
+fn swimming_uses_documented_speed_and_three_axis_controls_then_returns_to_land() {
+    run(&format!(
+        "{RIG}\n{}",
+        r#"
+        h:Move(v(1,0,0),false)
+        workspace:StepPhysics(.25)
+        state(states.Swimming)
+        near(root.Position.X,3.5)
+        near(root.Position.Y,24)
+        near(root.AssemblyLinearVelocity.Magnitude,14)
+        assert(h.FloorMaterial == Enum.Material.Air)
+        h:Move(v(0,-1,0),false)
+        workspace:StepPhysics(.25)
+        near(root.Position.Y,20.5)
+        near(root.Position.X,3.5)
+        h:Move(v(0,1,1),false)
+        workspace:StepPhysics(.25)
+        near(root.AssemblyLinearVelocity.Magnitude,14)
+        near(root.Position.Y,20.5+3.5/math.sqrt(2))
+        h:Move(v(0,0,0),false)
+        workspace:StepPhysics(.25)
+        near(root.AssemblyLinearVelocity.Magnitude,0)
+        t:Clear()
+        workspace:StepPhysics(.05)
+        state(states.Freefall)
+        workspace:StepPhysics(1)
+        state(states.Running)
+        near(root.Position.Y,3)
+    "#
+    ));
+}
+
+#[test]
+fn disabled_swimming_respects_gravity_and_a_dry_jump_stays_ballistic() {
+    run(&format!(
+        "{RIG}\n{}",
+        r#"
+        h:SetStateEnabled(states.Swimming,false)
+        h:Move(v(0,1,0))
+        workspace:StepPhysics(.125)
+        state(states.Freefall)
+        assert(root.Position.Y < 23 and root.AssemblyLinearVelocity.Y < -20)
+        h:SetStateEnabled(states.Swimming,true)
+        workspace:StepPhysics(.125)
+        state(states.Swimming)
+        near(root.AssemblyLinearVelocity.Y,14)
+        t:Clear()
+        root.CFrame = cf(0,3,0)
+        root.AssemblyLinearVelocity = v(0,0,0)
+        workspace:StepPhysics(.1)
+        state(states.Running)
+        near(root.Position.Y,3)
+        h.UseJumpPower = true
+        h.JumpPower = 35
+        h.Jump = true
+        workspace:StepPhysics(.1)
+        assert(root.Position.Y > 5 and root.AssemblyLinearVelocity.Y > 14)
+    "#
+    ));
+}
+
+#[test]
+fn swimmer_collides_with_walls_then_exits_the_side_of_the_pool() {
+    run(&format!(
+        "{RIG}\n{}",
+        r#"
+        local wall = Instance.new("Part", workspace)
+        wall.Anchored = true
+        wall.Size = v(1,16,16)
+        wall.CFrame = cf(5,24,0)
+        h:Move(v(1,0,0))
+        workspace:StepPhysics(.6)
+        state(states.Swimming)
+        assert(root.Position.X>2 and root.Position.X<4.51, "crossed wall "..root.Position.X)
+        wall:Destroy()
+        workspace:StepPhysics(1.1)
+        assert(root.Position.X > 16 and root.Position.Y < 24, "did not exit")
+        state(states.Freefall)
+    "#
+    ));
+}
+
+#[test]
+fn automatic_swimming_reports_changes_only_and_leaves_the_water_after_drain() {
+    let (lua, ctx, sched) = tests::setup_world(vec![]);
+    lua.load(format!(
+        "{SETUP}\n{RIG}\n{}",
+        r#"
+        hum, body, speeds, events = h, root, {}, {}
+        h.Swimming:Connect(function(s) table.insert(speeds,s) end)
+        h.StateChanged:Connect(function(old,new) table.insert(events,new.Name) end)
+    "#
+    ))
+    .exec()
+    .unwrap();
+    let step = |n| tests::pump_frames(&lua, &ctx, &sched, n, 1. / 60.);
+    step(4);
+    lua.load("assert(hum:GetState().Name=='Swimming'); assert(#speeds==1 and speeds[1]==0)")
+        .exec()
+        .unwrap();
+    lua.load("hum:Move(Vector3.new(1,0,0),false)")
+        .exec()
+        .unwrap();
+    step(6);
+    lua.load("assert(#speeds==2 and speeds[2]==14); hum.WalkSpeed=8")
+        .exec()
+        .unwrap();
+    step(3);
+    lua.load("assert(#speeds==3 and speeds[3]==7); hum:Move(Vector3.zero)")
+        .exec()
+        .unwrap();
+    step(4);
+    lua.load("assert(#events==1 and events[1]=='Swimming'); assert(#speeds==4 and speeds[4]==0); workspace.Terrain:Clear()").exec().unwrap();
+    step(3);
+    lua.load("assert(hum:GetState().Name=='Freefall' and events[2]=='Freefall')")
+        .exec()
+        .unwrap();
+}
+
+#[test]
+fn vertical_swim_goal_tracks_height_and_stops_without_overshoot() {
+    run(&format!(
+        "{RIG}\n{}",
+        r#"
+        h:MoveTo(v(0,16,0))
+        workspace:StepPhysics(.25)
+        state(states.Swimming)
+        near(root.Position.Y,20.5)
+        workspace:StepPhysics(.5)
+        near(root.Position.Y,16)
+        near(root.AssemblyLinearVelocity.Magnitude,0)
+        workspace:StepPhysics(.5)
+        near(root.Position.Y,16)
+        h:MoveTo(v(6,24,0))
+        workspace:StepPhysics(1)
+        near((root.Position-v(6,24,0)).Magnitude,0)
+        near(root.AssemblyLinearVelocity.Magnitude,0)
+    "#
+    ));
+}

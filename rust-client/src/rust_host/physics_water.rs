@@ -3,6 +3,18 @@
 use super::*;
 use geometry::terrain_voxels::water;
 
+pub(super) const SWIM_SPEED: f64 = 0.875;
+
+pub(super) fn deep_enough(state: i32, fraction: f64) -> bool {
+    // Hysteresis avoids repeatedly crossing the threshold at the surface.
+    fraction
+        >= match state {
+            3 => 0.75,
+            4 => 0.25,
+            _ => 0.5,
+        }
+}
+
 pub(super) struct Water<'a> {
     terrain: &'a str,
     resting: [u64; MAX_SIMULATED_ASSEMBLIES.div_ceil(64)],
@@ -23,6 +35,11 @@ impl<'a> Water<'a> {
 
     pub(super) fn support(&self, index: usize) -> Option<&str> {
         (self.resting[index / 64] & (1 << (index % 64)) != 0).then_some(self.terrain)
+    }
+
+    pub(super) fn depth(&self, ctx: &world::WorldRef, pos: [f64; 3], half: [f64; 3]) -> f64 {
+        let bounds = Aabb3::from_center_extents(pos, half);
+        water::sample(ctx, self.terrain, bounds.min, bounds.max, false).fraction
     }
 
     pub(super) fn settle(&self, bodies: &mut [SimulatedAssembly]) {
@@ -48,9 +65,12 @@ impl<'a> Water<'a> {
         let mut i = 0;
         self.resting.fill(0);
         for (index, body) in bodies.iter_mut().enumerate() {
-            // Humanoid locomotion integrates its own gravity and floor
-            // contacts. Water movement is not a substitute for Swimming.
             if body.humanoid_id.is_some() {
+                if let Some(gait) = &mut body.walk {
+                    if gait.can_swim {
+                        gait.water(self.depth(ctx, body.pos, body.half_size));
+                    }
+                }
                 continue;
             }
             let mut displaced = 0.;
@@ -137,6 +157,10 @@ pub(super) struct Watch {
 }
 
 impl Watch {
+    pub(super) fn present(&self) -> bool {
+        self.terrain.is_some()
+    }
+
     pub(super) fn idle(&self, w: &world::World, last: u64) -> bool {
         self.epoch == w.nodes.terrain_epoch() && (self.terrain.is_none() || last == w.nodes.epoch())
     }
@@ -213,4 +237,13 @@ pub(super) fn wake(
     }
     watch.header = Some(w.nodes.header_mark());
     watch.published(&w);
+}
+
+/// Keep the same normalization as the horizontal observation, then
+/// limit the combined vector in three dimensions in the swimming gait.
+pub(super) fn vertical_input(intent: &Json) -> f64 {
+    let Some([x, y, z]) = parse_vec3_any(intent.get("vector")) else {
+        return 0.;
+    };
+    y / x.hypot(z).max(1.)
 }

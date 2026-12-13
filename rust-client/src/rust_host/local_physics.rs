@@ -111,6 +111,9 @@ struct MoveToGoal {
 #[derive(Clone, Debug, Default)]
 struct HumanoidController {
     move_to: Option<MoveToGoal>,
+    // The public walking observation is horizontal. Preserve pitch only
+    // in the local controller, for the duration of this Move command.
+    swim_y: f64,
     pending_state: Option<i32>,
     grounded: bool,
     initialized: bool,
@@ -1289,8 +1292,11 @@ pub(crate) fn cancel_local_walk(lua: &Lua, ctx: &world::WorldRef, id: &str) {
     let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
     let mut state = state.0.borrow_mut();
     prepare_commands(ctx, &mut state);
-    if state.active_humanoids.get_mut(id).and_then(|c| c.move_to.take()).is_some() {
-        clear_walk_input(ctx, id);
+    if let Some(ctrl) = state.active_humanoids.get_mut(id) {
+        if ctrl.move_to.take().is_some() {
+            ctrl.swim_y = 0.;
+            clear_walk_input(ctx, id);
+        }
     }
 }
 
@@ -1489,6 +1495,11 @@ fn apply_humanoid_intent(
     intent: &Json,
 ) {
     let entry = state.active_humanoids.entry(hid.to_owned()).or_default();
+    match kind {
+        "Move" => entry.swim_y = physics_water::vertical_input(intent),
+        "MoveTo" | "CancelMoveTo" => entry.swim_y = 0.,
+        _ => {}
+    }
     match kind {
         "MoveTo" => {
             if let Some(pt) = parse_vec3_any(intent.get("vector")) {
@@ -2201,10 +2212,15 @@ fn run_simulation(
         let active = full_gravity
             || state_rc.borrow().active_humanoids.contains_key(&**id)
             || humanoid_has_local_intent(ctx, id);
-        if !active {
+        let water_wake = !active && state_rc.borrow().water.present()
+            && ctx.borrow().nodes.server_owned(id) == Some(false);
+        if !active && !water_wake {
             continue;
         }
         if let Some(hrp) = resolve_character_root(ctx, &char_id, Some(id), None) {
+            if water_wake && !state_rc.borrow().active_roots.contains(&hrp) {
+                continue;
+            }
             if filter_parts.is_none_or(|f| f.contains(&hrp)) {
                 humanoid_by_root.insert(hrp, (id.to_string(), char_id));
             }
@@ -2435,6 +2451,7 @@ fn run_simulation(
     }
 
     // Group unanchored candidates into rigid welded assemblies.
+    let mut water = physics_water::Water::new(ctx, &sparse_terrain_ids);
     let colliders = Colliders { scene: &scene, terrain: &terrain_cells };
     let mut nearby = physics_walk::Nearby::default();
     let surface_rows = state_rc.borrow().surfaces.rows.clone();
@@ -2623,9 +2640,10 @@ fn run_simulation(
             humanoid_physics_state = cur_state == 16;
             character_id = scan.characters.get(cid.as_str()).copied();
             let settings = physics_walk::Settings::read(ctx, &hid, cur_state, gravity);
-            let walking = matches!(cur_state, 3 | 5 | 7 | 8 | 12)
+            let walking = matches!(cur_state, 3 | 4 | 5 | 7 | 8 | 12)
                 && combined_movers.is_empty()
                 && settings.enabled && !settings.stopped;
+            let can_swim = walking && water.is_some() && read_humanoid_state_enabled(ctx, &hid, 4);
             let move_finished: Option<(u64, bool)>;
             {
                 let mut st = state_rc.borrow_mut();
@@ -2659,6 +2677,9 @@ fn run_simulation(
                     ctrl.grounded = initially_grounded;
                 }
                 was_grounded = ctrl.grounded;
+                let swim_goal = can_swim && ctrl.move_to.is_some() && water.as_ref().is_some_and(|w| {
+                    physics_water::deep_enough(cur_state, w.depth(ctx, root_pos, root_half))
+                });
                 let (walk_vel, jump_v, finished) = prepare_humanoid_controls(
                     ctx,
                     &hid,
@@ -2667,6 +2688,7 @@ fn run_simulation(
                     gravity,
                     dt,
                     initially_grounded || cur_state == 12,
+                    swim_goal,
                     &settings,
                 );
                 humanoid_walk_vel = walk_vel;
@@ -2684,6 +2706,10 @@ fn run_simulation(
                     gait.base = ctrl.floor_velocity;
                     gait.loose = ctrl.loose_support.is_some() && was_grounded;
                     gait.rotate = settings.rotate;
+                    if can_swim {
+                        gait.can_swim = true;
+                        gait.swim_y = if settings.jump { 1. } else { ctrl.swim_y };
+                    }
                     walk = Some(Box::new(gait));
                 }
                 move_finished = finished;
@@ -2826,7 +2852,6 @@ fn run_simulation(
     }
 
     let linked_sockets = physics_socket::linked(&mech_constraints);
-    let mut water = physics_water::Water::new(ctx, &sparse_terrain_ids);
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
     let substeps = ((dt / MAX_SUBSTEP_DT).ceil() as usize).clamp(1, max_substeps);
     let h = dt / (substeps as f64);
@@ -4812,6 +4837,7 @@ fn prepare_humanoid_controls(
     gravity: f64,
     dt: f64,
     grounded: bool,
+    swim_goal: bool,
     settings: &physics_walk::Settings,
 ) -> (Option<[f64; 2]>, Option<f64>, Option<(u64, bool)>) {
     let walk_speed = settings.params.walk_speed;
@@ -4819,6 +4845,7 @@ fn prepare_humanoid_controls(
     // does not freeze gravity, BodyMovers or a free-physics character.
     let controller_stop = settings.enabled.then_some([0.; 2]);
     if let Some(goal) = ctrl.move_to.as_mut() {
+        ctrl.swim_y = 0.;
         goal.elapsed += dt;
         if goal.elapsed >= MOVE_TO_TIMEOUT_SECONDS {
             let sequence = goal.sequence;
@@ -4842,7 +4869,8 @@ fn prepare_humanoid_controls(
         if let Some(target) = world_goal {
             let dx = target[0] - root_pos[0];
             let dz = target[2] - root_pos[2];
-            let dist = dx.hypot(dz);
+            let dy = if swim_goal { target[1] - root_pos[1] } else { 0. };
+            let dist = if swim_goal { dx.hypot(dz).hypot(dy) } else { dx.hypot(dz) };
             if dist <= MOVE_TO_ARRIVAL_RADIUS {
                 finished = Some((goal.sequence, true));
                 ctrl.move_to = None;
@@ -4858,7 +4886,11 @@ fn prepare_humanoid_controls(
                 );
                 // This controller is sampled once for the full frame. Limit
                 // only a MoveTo's final stride, not free movement or movers.
-                let speed = walk_speed.min(dist / dt);
+                let factor = if swim_goal { physics_water::SWIM_SPEED } else { 1. };
+                let speed = walk_speed.min(dist / (dt * factor));
+                if swim_goal && walk_speed > 0. {
+                    ctrl.swim_y = (dy / dist) * (speed / walk_speed);
+                }
                 walk_vel = Some([ux * speed, uz * speed]);
             }
         } else {
@@ -4900,6 +4932,7 @@ fn finalize_humanoid_step(
 ) -> mlua::Result<()> {
     // Check if character arrived within 1.5 studs during this step's integration!
     let mut arrival = None;
+    let swimming = asm.walk.as_ref().is_some_and(|gait| gait.motion.state == 4);
     {
         let mut st = state_rc.borrow_mut();
         if let Some(ctrl) = st.active_humanoids.get_mut(hid) {
@@ -4915,10 +4948,15 @@ fn finalize_humanoid_step(
             }
             if let Some(ref goal) = ctrl.move_to {
                 if let Some(target) = resolve_move_to_goal(ctx, hid, goal) {
-                    let dist = (target[0] - asm.pos[0]).hypot(target[2] - asm.pos[2]);
+                    let dist = if swimming {
+                        len3(sub3(target, asm.pos))
+                    } else {
+                        (target[0] - asm.pos[0]).hypot(target[2] - asm.pos[2])
+                    };
                     if dist <= MOVE_TO_ARRIVAL_RADIUS {
                         arrival = Some(goal.sequence);
                         ctrl.move_to = None;
+                        ctrl.swim_y = 0.;
                     }
                 }
             }
@@ -4940,7 +4978,7 @@ fn finalize_humanoid_step(
             ctx,
             &asm.root_id,
             "AssemblyLinearVelocity",
-            json!({"$vector3": [0.0, asm.lin_vel[1], 0.0]}),
+            json!({"$vector3": [0.0, if swimming { 0. } else { asm.lin_vel[1] }, 0.0]}),
             None,
         )?;
         signals::fire(
@@ -5004,19 +5042,23 @@ fn finalize_humanoid_step(
                 }
             }
         } else if let Some(walk) = asm.walk.as_ref() {
-            if matches!(walk.motion.state, 5 | 12) && cur_state != walk.motion.state as i32 {
+            if matches!(walk.motion.state, 4 | 5 | 12) && cur_state != walk.motion.state as i32 {
                 emit_humanoid_state_change(lua, ctx, hid, walk.motion.state as i32)?;
             }
-            if walk.motion.state == 12 {
-                let speed = asm.lin_vel[1];
+            if matches!(walk.motion.state, 4 | 12) {
+                let (event, speed) = if walk.motion.state == 4 {
+                    ("Swimming", if arrived_after_step { 0. } else { len3(asm.lin_vel) })
+                } else {
+                    ("Climbing", asm.lin_vel[1])
+                };
                 let changed = state_rc.borrow_mut().active_humanoids.get_mut(hid)
                     .is_some_and(|ctrl| {
-                        let changed = cur_state != 12 || (speed - ctrl.last_speed).abs() > 1.0e-3;
+                        let changed = cur_state != walk.motion.state as i32 || (speed - ctrl.last_speed).abs() > 1.0e-3;
                         ctrl.last_speed = speed;
                         changed
                     });
-                if changed && signals::has_receivers(lua, ctx, hid, "Climbing")? {
-                    signals::fire(lua, ctx, hid, "Climbing",
+                if changed && signals::has_receivers(lua, ctx, hid, event)? {
+                    signals::fire(lua, ctx, hid, event,
                         MultiValue::from_vec(vec![Value::Number(speed)]))?;
                 }
             }
@@ -5673,6 +5715,7 @@ fn read_humanoid_state_enabled(ctx: &world::WorldRef, hid: &str, state_val: i32)
     let other;
     let key = match state_val {
         3 => "__HumanoidStateEnabled_3",
+        4 => "__HumanoidStateEnabled_4",
         12 => "__HumanoidStateEnabled_12",
         _ => {
             other = format!("__HumanoidStateEnabled_{state_val}");
