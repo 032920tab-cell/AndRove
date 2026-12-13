@@ -983,6 +983,67 @@ fn pathfinding_drops_do_not_insert_floating_waypoints() -> mlua::Result<()> {
 }
 
 #[test]
+fn pathfinding_reads_received_links_and_local_edits_without_expanding_the_map() -> mlua::Result<()> {
+    let part = |id: &str, x: i32| json!({
+        "id":id,"name":id,"class_name":"Part","parent":"ws",
+        "properties":{"Size":{"$vector3":[16,2,16]},"Anchored":true,"CanCollide":true,
+                      "CFrame":{"$cframe":{"position":[x,-1,0],"rotation_id":2}}},
+        "received_creation_complete":true
+    });
+    let stop = |id: &str, parent: &str| json!({
+        "id":id,"name":id,"class_name":"Attachment","parent":parent,
+        "properties":{"CFrame":{"$cframe":{"position":[0,1,0],"rotation_id":2}}},
+        "received_creation_complete":true
+    });
+    let nodes = vec![
+        json!({"id":"game","class_name":"DataModel","name":"game","parent":null}),
+        json!({"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}}),
+        part("West",-24), part("East",24), stop("A","West"), stop("B","East"),
+        json!({"id":"Ferry","name":"Ferry","class_name":"PathfindingLink","parent":"ws",
+            "properties":{"Attachment0":{"$ref":"A"},"Attachment1":{"$ref":"B"},"Label":"Boat",
+            "IsBidirectional":false},"received_creation_complete":true}),
+    ];
+    for projected in [true, false] {
+        let (lua, world, _sched) = navigation_snapshot(projected, nodes.clone());
+        lua.load(r#"
+            service = game:GetService("PathfindingService")
+            path = service:CreatePath({AgentCanJump=false})
+            a, b = Vector3.new(-24,0,0),Vector3.new(24,0,0)
+            path:ComputeAsync(b,a)
+            assert(path.Status == Enum.PathStatus.NoPath, "received direction")
+            path:ComputeAsync(a,b)
+            assert(path.Status == Enum.PathStatus.Success, "received link not found")
+            local points = path:GetWaypoints()
+            assert(#points == 2 and points[1].Action == Enum.PathWaypointAction.Custom)
+            assert(points[1].Label == "Boat" and path:CheckOcclusionAsync(1) == -1)
+        "#).exec()?;
+        if projected {
+            for id in ["West","East","A","B","Ferry"] {
+                assert!(!world.borrow().nodes.is_materialized(id), "expanded {id}");
+            }
+        }
+        lua.load(r#"
+            workspace.Ferry.IsBidirectional = true
+            workspace.Ferry.Label = "Return"
+            path:ComputeAsync(b,a)
+            assert(path.Status == Enum.PathStatus.Success and path:GetWaypoints()[1].Label == "Return")
+            workspace.East.B.Position = Vector3.new(4,1,0)
+            assert(path:CheckOcclusionAsync(1) == 2)
+            path:ComputeAsync(b,a)
+            assert(path:GetWaypoints()[2].Position == Vector3.new(28,0,0))
+            workspace.East.CanCollide = false
+            assert(path:CheckOcclusionAsync(1) == 1, "overridden collision ignored")
+            workspace.East.CanCollide = true
+            workspace.East.Position = Vector3.new(24,15,0)
+            assert(path:CheckOcclusionAsync(1) == 1, "moved floor ignored")
+            path:ComputeAsync(Vector3.new(28,16,0),a)
+            assert(path.Status == Enum.PathStatus.Success and #path:GetWaypoints() == 2)
+        "#).exec().map_err(|e| mlua::Error::RuntimeError(format!("projected={projected}: {e}")))?;
+    }
+    Ok(())
+}
+
+#[test]
 fn check_occlusion_async_fires_blocked_and_unblocked_signals() -> mlua::Result<()> {
     let (lua, _world, sched) = setup();
     lua.load(
@@ -1257,8 +1318,6 @@ fn endpoints_snap_to_walkable_ground_and_characters_never_block_like_roblox() ->
 /// rotation id (32: right axis toward Front, up axis Top) instead of nine
 /// numbers. Raycasts and paths must see it along X, as `wall.CFrame` reads.
 fn turned_wall_world(projected: bool) -> (Lua, WorldRef, Rc<RefCell<Scheduler>>) {
-    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
-    use rove_client_core::{schema::Schema, world::WorldStore};
     let part = |id: &str, size: [f64; 3], position: [f64; 3], rotation_id: u64| {
         json!({"id": id, "class_name": "Part", "name": id, "parent": "ws", "properties": {
             "Size": {"$vector3": size},
@@ -1273,6 +1332,12 @@ fn turned_wall_world(projected: bool) -> (Lua, WorldRef, Rc<RefCell<Scheduler>>)
         // Size 2 x 12 x 40 turned 90 degrees: x in [-20, 20], z in [-1, 1].
         part("Wall", [2.0, 12.0, 40.0], [0.0, 6.0, 0.0], 32),
     ];
+    navigation_snapshot(projected, nodes)
+}
+
+fn navigation_snapshot(projected: bool, nodes: Vec<serde_json::Value>) -> (Lua, WorldRef, Rc<RefCell<Scheduler>>) {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
     let world = if projected {
         let store = WorldStore::from_snapshot(&json!({"version": 1, "sequence": 1, "nodes": nodes})).unwrap();
         let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![], events: vec![],
