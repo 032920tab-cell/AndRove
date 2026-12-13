@@ -980,21 +980,19 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
     };
 
     // O(1) zero-allocation fast exit when nothing has changed and nothing is awake.
+    if !st.full_gravity_enabled
+        && st.initial_scan_done
+        && (st.paused_activity || (st.active_roots.is_empty() && st.active_humanoids.is_empty()))
+        && ((!st.paused_activity && st.active_touches.is_empty() && st.sleeping.is_empty())
+            || st.idle_record_epoch == record_epoch)
+        && st.idle_sequence == sequence
+        && st.idle_topology_revision == topology_rev
+        && st.idle_header_epoch == header_epoch
+        && st.idle_node_count == node_count
+        && st.last_mutations_stamp == mutations_stamp
+        && intents_max_seq <= st.last_intent_sequence
     {
-        if !st.full_gravity_enabled
-            && st.initial_scan_done
-            && (st.paused_activity || (st.active_roots.is_empty() && st.active_humanoids.is_empty()))
-            && ((!st.paused_activity && st.active_touches.is_empty() && st.sleeping.is_empty())
-                || st.idle_record_epoch == record_epoch)
-            && st.idle_sequence == sequence
-            && st.idle_topology_revision == topology_rev
-            && st.idle_header_epoch == header_epoch
-            && st.idle_node_count == node_count
-            && st.last_mutations_stamp == mutations_stamp
-            && intents_max_seq <= st.last_intent_sequence
-        {
-            return Ok(());
-        }
+        return Ok(());
     }
 
     drop(st);
@@ -1800,24 +1798,39 @@ fn mechanical_constraint_wants_wake(
     }
 }
 
-fn resolve_attachment_part(ctx: &world::WorldRef, att_id: &str) -> Option<String> {
-    let w = ctx.borrow();
-    if !w.nodes.is_live(att_id) {
+// Walk the same ancestry as Attachment.WorldCFrame. A model or camera
+// supplies a frame of its own, not a physical link to a part above it.
+// Keep the common parent lookup borrowed and bound malformed ancestry.
+fn attachment_owner<'a>(
+    w: &'a world::World,
+    att_id: &str,
+    mut visit_parent: impl FnMut(&str),
+) -> Option<std::borrow::Cow<'a, str>> {
+    let (class, true, Some(mut id)) = w.nodes.ancestry_header(att_id)? else {
+        return None;
+    };
+    if !world::class_is_a_pub(class, "Attachment") {
         return None;
     }
-    let mut cur = w.nodes.live_parent(att_id);
-    drop(w);
-    for _ in 0..16 {
-        let id = cur?;
-        if world::is_a(ctx, &id, "BasePart") && !world::is_a(ctx, &id, "Terrain") {
-            return Some(id);
+    for _ in 0..w.nodes.len().min(100_000) {
+        let (class, true, parent) = w.nodes.ancestry_header(&id)? else {
+            return None;
+        };
+        if world::class_is_a_pub(class, "BasePart") {
+            return (class != "Terrain").then_some(id);
         }
-        if world::is_a(ctx, &id, "WorldRoot") {
+        if world::class_is_a_pub(class, "Attachment") {
+            visit_parent(&id);
+        } else if class == "Camera" || world::class_is_a_pub(class, "PVInstance") {
             return None;
         }
-        cur = ctx.borrow().nodes.live_parent(&id);
+        id = parent?;
     }
     None
+}
+
+fn resolve_attachment_part(ctx: &world::WorldRef, att_id: &str) -> Option<String> {
+    Some(attachment_owner(&ctx.borrow(), att_id, |_| {})?.into_owned())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -4003,7 +4016,13 @@ fn resolve_constraint_endpoint(
     member_lookup: &MemberLookup<'_>,
     bodies: &[SimulatedAssembly],
 ) -> Option<ConstraintEndpoint> {
-    let (att_lp, att_lr) = read_attachment_local_frame(ctx, att_id);
+    // JointInputs already resolved both parts. Only walk back up the
+    // hierarchy when a nested attachment contributes to the local pose.
+    let (att_lp, att_lr) = if ctx.borrow().nodes.live_parent_str(att_id).as_deref() == Some(part_id) {
+        read_attachment_offset(ctx, att_id)
+    } else {
+        attachment_on_body(ctx, &ctx.borrow(), att_id)?.1
+    };
     if let Some(&(asm_idx, index)) = member_lookup.get(part_id) {
         let (local_pos, local_rot) = match bodies[asm_idx].members.get(index) {
             Some(m) => compose_frame(m.rel_pos, m.rel_rot, att_lp, att_lr),
@@ -5206,11 +5225,14 @@ fn build_mover_spec(
         return None;
     }
     let att0_id = read_ref(ctx, id, "Attachment0")?;
-    let part0_id = resolve_attachment_part(ctx, &att0_id)?;
+    let (part0_id, (att0_local_pos, att0_local_rot)) = {
+        let w = ctx.borrow();
+        let (part, pose) = attachment_on_body(ctx, &w, &att0_id)?;
+        (part.into_owned(), pose)
+    };
     if !in_scope(&part0_id) {
         return None;
     }
-    let (att0_local_pos, att0_local_rot) = read_attachment_local_frame(ctx, &att0_id);
     let att1_id = read_ref(ctx, id, "Attachment1");
 
     let spec = match cls {
@@ -5612,18 +5634,34 @@ fn part_world_aabb(ctx: &world::WorldRef, id: &str) -> Option<Aabb3> {
     Some(Aabb3::from_center_extents(pos, world_extents(&rot, half)))
 }
 
-fn read_attachment_local_frame(ctx: &world::WorldRef, att_id: &str) -> ([f64; 3], [f64; 9]) {
-    if let Some((p, r)) = read_cframe_prop(ctx, att_id, "CFrame") {
-        return (p, r);
-    }
-    let p = read_vec3_prop(ctx, att_id, "Position").unwrap_or([0.0; 3]);
-    (p, IDENTITY_ROT)
+type AttachmentPose = ([f64; 3], [f64; 9]);
+
+fn read_attachment_offset(ctx: &world::WorldRef, id: &str) -> AttachmentPose {
+    read_cframe_prop(ctx, id, "CFrame").unwrap_or_else(|| {
+        let p = read_vec3_prop(ctx, id, "Position").unwrap_or_default();
+        (p, IDENTITY_ROT)
+    })
 }
 
-fn read_attachment_world_frame(ctx: &world::WorldRef, att_id: &str) -> Option<([f64; 3], [f64; 9])> {
-    let part_id = resolve_attachment_part(ctx, att_id)?;
+// Compose the unanimated local frames, from the tip out. Do not subtract
+// two rounded world positions to recover a small force arm.
+fn attachment_on_body<'a>(
+    ctx: &world::WorldRef,
+    w: &'a world::World,
+    att_id: &str,
+) -> Option<(std::borrow::Cow<'a, str>, AttachmentPose)> {
+    let mut pose = read_attachment_offset(ctx, att_id);
+    let owner = attachment_owner(w, att_id, |parent| {
+        let (p, r) = read_attachment_offset(ctx, parent);
+        pose = compose_frame(p, r, pose.0, pose.1);
+    })?;
+    Some((owner, pose))
+}
+
+fn read_attachment_world_frame(ctx: &world::WorldRef, att_id: &str) -> Option<AttachmentPose> {
+    let w = ctx.borrow();
+    let (part_id, (lp, lr)) = attachment_on_body(ctx, &w, att_id)?;
     let (pp, pr) = read_part_frame(ctx, &part_id)?;
-    let (lp, lr) = read_attachment_local_frame(ctx, att_id);
     Some(compose_frame(pp, pr, lp, lr))
 }
 

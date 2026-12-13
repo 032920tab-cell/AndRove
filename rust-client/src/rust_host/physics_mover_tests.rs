@@ -794,3 +794,108 @@ fn passive_bounds_are_lazy_and_reused_between_filtered_steps() {
     }
     assert_eq!(ctx.borrow().nodes.class_count(&["Part"]), 129);
 }
+
+#[test]
+fn nested_force_uses_the_full_offset_and_axis_for_the_impulse() {
+    run(r#"
+        a.CFrame = CFrame.new(2,0,0) * CFrame.Angles(0,0,math.pi/2)
+        local tip = Instance.new("Attachment", a)
+        tip.Position = v(1,0,0)
+        local drive = Instance.new("VectorForce",p)
+        drive.Attachment0 = tip
+        drive.RelativeTo = Enum.ActuatorRelativeTo.Attachment0
+        drive.Force = v(480,0,0)
+        local impulse = tip.WorldCFrame:VectorToWorldSpace(drive.Force)/60
+        local spin = p:TorqueToAngularAcceleration((tip.WorldPosition-p.Position):Cross(impulse))
+        step()
+        near(p.AssemblyLinearVelocity,impulse/p:GetMass(),"nested direction")
+        near(p.AssemblyAngularVelocity,spin,"nested force arm")
+    "#);
+}
+
+#[test]
+fn nested_reference_follows_edits_and_reparenting_between_steps() {
+    run(r#"
+        local q,b = body(10)
+        q.Anchored = true
+        b.CFrame = CFrame.Angles(0,math.pi/2,0)
+        local tip = Instance.new("Attachment",b)
+        tip.CFrame = CFrame.Angles(0,0,math.pi/2)
+        local d = linear()
+        d.Attachment1 = tip
+        d.RelativeTo = Enum.ActuatorRelativeTo.Attachment1
+        d.VectorVelocity = v(2,3,4)
+        local function check()
+            local expected = tip.WorldCFrame:VectorToWorldSpace(d.VectorVelocity)
+            step()
+            near(p.AssemblyLinearVelocity,expected,"reference frame")
+        end
+        check()
+        b.CFrame = CFrame.Angles(-math.pi/2,0,0)
+        check()
+        tip.Parent = q
+        check()
+    "#);
+}
+
+#[test]
+fn nested_socket_pins_both_endpoints_beyond_sixteen_ancestors() {
+    run(r#"
+        local q,b = body(10)
+        q.Anchored = true
+        b.CFrame = CFrame.new(1,2,3)*CFrame.Angles(0,0,math.pi/2)
+        local pivot = Instance.new("Attachment",b)
+        pivot.Position = v(2,0,0)
+        a.CFrame = CFrame.Angles(0,math.pi/2,0)
+        local endPoint = a
+        for i=1,25 do
+            endPoint = Instance.new("Attachment",endPoint)
+            endPoint.Position = v(.125,0,0)
+        end
+        local joint = Instance.new("BallSocketConstraint",p)
+        joint.Attachment0,joint.Attachment1 = pivot,endPoint
+        step()
+        near(endPoint.WorldPosition,pivot.WorldPosition,"deep joint")
+        b.Position = v(2,1,-3)
+        step()
+        near(endPoint.WorldPosition,pivot.WorldPosition,"moved joint")
+    "#);
+}
+
+#[test]
+fn nested_bone_and_folder_use_rest_frame_and_keep_substud_leverage_far_from_origin() {
+    run(r#"
+        p.CFrame = CFrame.new(2^22,50,0)
+        local bone = Instance.new("Bone",p)
+        bone.CFrame = CFrame.new(.125,0,0) * CFrame.Angles(0,0,math.pi/2)
+        bone.Transform = CFrame.new(2,3,4) * CFrame.Angles(0,0,math.pi)
+        local tip = Instance.new("Attachment",Instance.new("Folder",bone))
+        local f = Instance.new("VectorForce",p)
+        f.Attachment0 = tip
+        f.RelativeTo = Enum.ActuatorRelativeTo.Attachment0
+        f.Force = v(480,0,0)
+        local spin = p:TorqueToAngularAcceleration(v(0,0,1))
+        step()
+        near(p.AssemblyLinearVelocity,v(0,1,0),"rest axes")
+        near(p.AssemblyAngularVelocity,spin,"substud lever")
+    "#)
+}
+
+#[test]
+fn nested_mover_cannot_drive_an_unrelated_part_above_a_pivot() {
+    run(r#"
+        local model = Instance.new("Model",p)
+        local tip = Instance.new("Attachment",model)
+        local drive = linear()
+        drive.Attachment0 = tip
+        drive.VectorVelocity = v(0,5,0)
+        step()
+        near(p.AssemblyLinearVelocity,v(0,0,0),"no physical owner")
+        tip.Parent = a
+        step()
+        near(p.AssemblyLinearVelocity,v(0,5,0),"physical owner")
+        tip:Destroy()
+        step()
+        near(p.AssemblyLinearVelocity,v(0,5,0),"detached coasting")
+    "#)
+}

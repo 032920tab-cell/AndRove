@@ -43,11 +43,13 @@ impl Frame {
             frame.axes = local;
         } else if relative == 1 {
             let att = att1?;
-            let part = resolve_attachment_part(ctx, att)?;
+            let w = ctx.borrow();
+            let (part, (_, local_rot)) = attachment_on_body(ctx, &w, att)?;
             if !in_scope(&part) {
                 return None;
             }
-            let (_, rotation) = read_attachment_world_frame(ctx, att)?;
+            let (_, part_rot) = read_part_frame(ctx, &part)?;
+            let rotation = mul_mat(&part_rot, &local_rot);
             let (velocity, reaction) = match kind {
                 ReferenceKind::Angular => (
                     read_vec3_prop(ctx, &part, "AssemblyAngularVelocity").unwrap_or_default(),
@@ -60,7 +62,7 @@ impl Frame {
                 ReferenceKind::Axes => ([0.; 3], false),
             };
             frame.reference = Some(Box::new(Reference {
-                part,
+                part: part.into_owned(),
                 rotation,
                 velocity,
                 reaction,
