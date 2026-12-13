@@ -41,8 +41,15 @@ further use of the source and its bindings, not the snapshot.
   `part:ApplyMesh(rebuilt)`. CreateSurfaceAppearanceAsync accepts image Content
   for ColorMap, NormalMap, RoughnessMap, MetalnessMap and EmissiveMask. The
   [emissive mask](https://create.roblox.com/docs/reference/engine/classes/SurfaceAppearance#EmissiveMaskContent)
-  uses its red channel and the surface color. The software preview does not
-  reproduce every lighting and material effect of WebGL.
+  contributes light before the surface color is applied. For grayscale maps
+  both viewers sample the red channel directly, sharing the original pixels.
+- [Pixelated surfaces](https://create.roblox.com/docs/art/modeling/surface-appearance)
+  and [decals](https://create.roblox.com/docs/reference/engine/classes/Decal#ResampleMode)
+  select nearest filtering without changing other uses of the image.
+  On SurfaceAppearance the color map sets the grid for other maps; this
+  setting does not change MeshPart.TextureID. When multiple views need
+  different filters or color spaces, only sampler state differs on the CPU.
+  GPU uploads can still be separate.
 
 ## Constraints in this implementation
 
@@ -51,7 +58,9 @@ imports. A missing or unsupported source fails instead of creating placeholder
 pixels or geometry. These are offline implementations, not a claim of exact
 Studio results. Anti-aliasing, blending at boundaries, UV projection, bone
 deformation (data only) and collision (box or baked triangle geometry, not
-Roblox hull generation) have limits.
+Roblox hull generation) have limits. Decal and Texture previews use the color
+map, not the full PBR stack. Software rendering approximates lighting and does
+not reproduce every WebGL material effect or Studio's edge smoothing.
 
 Each image axis is 1–1,024 pixels. A mesh can have up to 60,000 vertices
 and 20,000 triangles. The host accounts for up to 4,096 objects and 32 MiB

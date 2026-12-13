@@ -37,12 +37,12 @@ async function run(){
                 const camera={frame:{$cframe:{position:[0,0,4],rotation:[1,0,0,0,1,0,0,0,1]}},fov:60};
                 const probe=document.createElement('canvas');probe.width=probe.height=1;
                 const ctx=probe.getContext('2d',{willReadFrequently:true});
-                const sample=source=>{
+                const sample=(source,dx=0)=>{
                     ctx.clearRect(0,0,1,1);
-                    ctx.drawImage(source,Math.floor(source.width/2),Math.floor(source.height/2),1,1,0,0,1,1);
+                    ctx.drawImage(source,Math.floor(source.width/2)+dx,Math.floor(source.height/2),1,1,0,0,1,1);
                     return [...ctx.getImageData(0,0,1,1).data];
                 };
-                const seen=[],masked=[];
+                const seen=[],masked=[],filters=[];
                 try{
                     for(const [i,frame] of frames.entries()){
                         viewer.frame({...frame,camera});
@@ -92,9 +92,45 @@ async function run(){
                         }
                         masked.push({mask,albedo,bright,pixel,ok:consecutive>=3});
                     }
+                    // Keep both packets unchanged while toggling sampling.
+                    // A 1-pixel albedo puts the bright center of the 3-pixel
+                    // emissive mask under every pixel in pixelated mode.
+                    const stripe=(...colors)=>{
+                        const c=document.createElement('canvas');c.width=colors.length;c.height=1;
+                        const paint=c.getContext('2d');
+                        colors.forEach((s,i)=>{paint.fillStyle=s;paint.fillRect(i,0,1,1);});
+                        return c.toDataURL().split(',')[1];
+                    };
+                    const pbrId='local:editable:998';
+                    appearance.localMaps.normal=pbrId;
+                    appearance.localMaps.roughness=appearance.localMaps.metalness=id;
+                    const pbr=stripe('#8080ff'),white=stripe('white');
+                    for(const shape of ['mask','color']){
+                        const localImages={[id]:shape==='mask'?stripe('black','red','black'):white,
+                            [colorId]:shape==='mask'?white:stripe('black','white'),[pbrId]:pbr};
+                        for(const pixelated of [false,true,false]){
+                            appearance.pixelated=pixelated;
+                            viewer.frame({...frames[0],parts:[part],lighting,camera,localImages});
+                            const until=performance.now()+3000;
+                            let line,ready=0;
+                            while(performance.now()<until&&ready<3){
+                                await new Promise(requestAnimationFrame);
+                                line=[-21,-2,2,21].map(dx=>sample(canvas,dx)[1]);
+                                const [left,l,r,right]=line,lit=backend==='webgl'?228:255;
+                                // The two interior probes land between 1.5 and
+                                // 2.5 pixels from center, not on the center texel.
+                                const correct=shape==='mask'
+                                    ? pixelated?line.every(n=>Math.abs(n-lit)<=5)
+                                        :Math.min(l,r)>=lit-12&&Math.min(left,right)>80&&Math.max(left,right)<lit-12
+                                    : pixelated?l<=3&&r>=lit-5:l>65&&r>65&&r<lit-8&&Math.abs(r-l)<24;
+                                ready=correct?ready+1:0;
+                            }
+                            filters.push({shape,pixelated,line,ok:ready===3});
+                        }
+                    }
                     if(backend!==viewer.backend)throw Error('Renderer changed during smoke test');
                 }finally{viewer.dispose();entry.element.replaceChildren();}
-                return {backend,requests,seen,masked,remaining:world.children.length};
+                return {backend,requests,seen,masked,filters,remaining:world.children.length};
             },{frames,forceSoftware});
             console.log(JSON.stringify(receipt));
             assert.equal(receipt.backend,forceSoftware?'software':'webgl','unexpected fallback in pixel check');
@@ -103,6 +139,7 @@ async function run(){
             assert.deepEqual(failures,[]);
             assert.ok(receipt.seen.every(f=>f.ok),'pixel mismatch: '+receipt.backend);
             assert.ok(receipt.masked.every(f=>f.ok),'masked light mismatch: '+receipt.backend);
+            assert.ok(receipt.filters.every(f=>f.ok),'pixel grid mismatch: '+receipt.backend);
         }
         if(tide)for(const forceSoftware of [true,false]){
             await showTide(page,JSON.parse(tide[1]),failures,forceSoftware);

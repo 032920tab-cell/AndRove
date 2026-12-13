@@ -86,7 +86,7 @@ export function makeMaterial(part,map=null,procedural=null,maps={}) {
         }
         if(maps.color){
             const tint=new T.Color().setRGB(...vector(appearance.color?.$color3??appearance.color,[1,1,1]),T.SRGBColorSpace);
-            material.userData.surfaceAppearance={tint,overlay};
+            material.userData.surfaceAppearance={tint,overlay,pixelated:appearance.pixelated===true};
             material.transparent=opacity<.999||!overlay;material.depthWrite=opacity>=.999&&overlay;material.alphaTest=overlay?0:.02;
             material.onBeforeCompile=shader=>{
                 shader.uniforms.roveSurfaceTint={value:tint};
@@ -105,17 +105,36 @@ export function makeMaterial(part,map=null,procedural=null,maps={}) {
             };
             material.customProgramCacheKey=()=>`rove-appearance-${overlay?'overlay':'transparency'}-v1`;
         }
-        if(maps.emissive){
-            // Roblox adds masked light before multiplying by the albedo.
-            // Three normally adds emissive radiance independently of color.
+        if(maps.emissive||maps.metalness||maps.roughness||appearance.pixelated&&maps.color&&maps.normal){
+            // Each scalar map is independent, unlike Three's packed G/B
+            // convention. Read red directly so normal and scalar samplers
+            // can use the same buffer. Emission is modulated by the albedo.
+            const grid=appearance.pixelated===true&&!!maps.color;
             const compile=material.onBeforeCompile.bind(material);
             const program=material.customProgramCacheKey();
             material.onBeforeCompile=(shader,renderer)=>{
                 compile(shader,renderer);
-                shader.fragmentShader=shader.fragmentShader.replace('#include <emissivemap_fragment>',
-                    '#include <emissivemap_fragment>\n totalEmissiveRadiance *= diffuseColor.rgb;');
+                const uv=name=>grid?'roveCell':'v'+name+'MapUv';
+                let source=shader.fragmentShader;
+                if(grid){
+                    source=source.replace('#include <roughnessmap_fragment>',`
+                        vec2 roveGrid=vec2(textureSize(map,0));
+                        vec2 roveCell=(clamp(floor(vMapUv*roveGrid),vec2(0.0),roveGrid-1.0)+0.5)/roveGrid;
+                        #include <roughnessmap_fragment>`);
+                    // Keep the original continuous UVs for normal derivatives.
+                    if(maps.normal)source=source.replace('#include <normal_fragment_maps>',
+                        T.ShaderChunk.normal_fragment_maps.replaceAll('vNormalMapUv','roveCell'));
+                }
+                if(maps.roughness)source=source.replace('#include <roughnessmap_fragment>',
+                    `float roughnessFactor = roughness * texture2D(roughnessMap,${uv('Roughness')}).r;`);
+                if(maps.metalness)source=source.replace('#include <metalnessmap_fragment>',
+                    `float metalnessFactor = metalness * texture2D(metalnessMap,${uv('Metalness')}).r;`);
+                if(maps.emissive)source=source.replace('#include <emissivemap_fragment>',
+                    `totalEmissiveRadiance *= texture2D(emissiveMap,${uv('Emissive')}).r;
+                     totalEmissiveRadiance *= diffuseColor.rgb;`);
+                shader.fragmentShader=source;
             };
-            material.customProgramCacheKey=()=>program+'-masked-light-v1';
+            material.customProgramCacheKey=()=>program+(grid?'-pixel-grid':'')+'-scalar-maps-v2';
         }
     }
     return material;

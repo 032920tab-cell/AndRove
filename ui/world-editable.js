@@ -139,35 +139,20 @@ export class EditableAssets {
         return entry.value;
     }
     // Mesh UVs and generated planes have opposite vertical conventions.
-    // A texture may also be reused as a linear normal map or a red-channel
-    // mask. Decode the source PNG once, and never mutate a shared sampler.
-    texture(table,id,channel='color',flipY=false) {
+    // Normal and scalar maps share one linear sampler. Their shaders select
+    // the relevant components directly, without copying the original RGBA.
+    texture(table,id,channel='color',flipY=false,pixelated=false) {
         const main=this.get('image',table,id);
-        if(!main||channel==='color'&&!flipY)return main;
+        if(!main||channel==='color'&&!flipY&&!pixelated)return main;
         const entry=this.entries.get('image:'+id);
-        const format=channel==='color'?'color':channel==='normal'?'normal':'mask';
-        const key=format+':'+flipY;
+        const color=channel==='color',key=(color?1:0)|(flipY?2:0)|(pixelated?4:0);
         if(entry.variants?.has(key))return entry.variants.get(key);
         const {width,height,data}=main.image;
-        let pixels=data;
-        if(format==='mask'){
-            if(!entry.mask){
-                if(this.bytes+data.byteLength>32*1024*1024)return null;
-                entry.mask=new Uint8Array(data.length);
-                for(let i=0;i<data.length;i+=4){
-                    entry.mask[i]=entry.mask[i+1]=entry.mask[i+2]=data[i];
-                    entry.mask[i+3]=255;
-                }
-                entry.size+=data.byteLength;
-                this.bytes+=data.byteLength;
-            }
-            pixels=entry.mask;
-        }
-        const texture=new T.DataTexture(pixels,width,height);
-        texture.colorSpace=format==='color'?T.SRGBColorSpace:T.NoColorSpace;
+        const texture=new T.DataTexture(data,width,height);
+        texture.colorSpace=color?T.SRGBColorSpace:T.NoColorSpace;
         texture.flipY=flipY;
-        texture.userData.translucent=format==='color'&&main.userData.translucent;
-        texture.magFilter=texture.minFilter=T.LinearFilter;
+        texture.userData.translucent=color&&main.userData.translucent;
+        texture.magFilter=texture.minFilter=pixelated?T.NearestFilter:T.LinearFilter;
         texture.needsUpdate=true;
         (entry.variants??=new Map()).set(key,texture);
         return texture;
@@ -175,7 +160,7 @@ export class EditableAssets {
     release(entry) {
         entry.value?.dispose();
         if(entry.variants)for(const texture of entry.variants.values())texture.dispose();
-        entry.variants=null;entry.mask=null;
+        entry.variants=null;
         this.bytes-=entry.size;
         entry.value=null;entry.size=0;
     }

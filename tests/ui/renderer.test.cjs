@@ -130,6 +130,37 @@ test('software textures filter between texels in linear color and clamp their ed
     assert.deepEqual(sampleTexture(map,0,.5),[1,0,0,1]);
     map.wrapS=1000;assert.deepEqual(sampleTexture(map,0,.5),[.5,.5,0,1]);
 });
+test('pixelated sampling keeps sharp boundaries, mask values, orientation and repetition',()=>{
+    const sharp={image:{width:2,height:2,data:new Uint8Array([
+        255,0,0,255,0,255,0,255, 0,0,255,255,128,32,16,64])},magFilter:THREE.NearestFilter};
+    assert.deepEqual(sampleTexture(sharp,.49,.49),[1,0,0,1]);
+    assert.deepEqual(sampleTexture(sharp,.51,.49),[0,1,0,1]);
+    assert.equal(sampleTexture(sharp,1,1,null,true),128/255);
+    assert.equal(sampleTexture(sharp,.9,.9)[3],64/255);
+    sharp.wrapS=THREE.RepeatWrapping;sharp.flipY=true;
+    assert.deepEqual(sampleTexture(sharp,1.2,.1),[0,0,1,1]);
+    assert.deepEqual(sampleTexture(sharp,-.2,.9),[0,1,0,1]);
+    assert.deepEqual(sampleTexture({...sharp,magFilter:THREE.LinearFilter},.5,.9),[.5,.5,0,1]);
+});
+test('an emissive mask with more texels than the pixelated color map follows the color grid',()=>{
+    const make=data=>({image:{width:data.length,height:1,data:new Uint8Array(data.flatMap(r=>[r,255,255,255]))},
+        magFilter:THREE.NearestFilter});
+    const map=make([255,255]),mask=make([0,255,0,255,0,255]);
+    const pixels=new Uint32Array(16*16),depth=new Float32Array(16*16);
+    const surface={tint:[1,1,1],light:[0,0,0],mask,emissive:[0,1,0],overlay:true,pixelated:true};
+    const at=u=>{
+        depth.fill(Infinity);pixels.fill(0);
+        rasterTriangle([[0,0,0,1,u,0],[16,0,0,1,u,0],[0,16,0,1,u,0]],16,16,
+            pixels,depth,[255,255,255],1,map,surface);
+        return pixels[2*16+2];
+    };
+    for(const u of [0,.1,.3,.49])assert.equal(at(u),packedColor(0,255,0));
+    for(const u of [.51,.65,.85,1])assert.equal(at(u),packedColor(0,0,0));
+    surface.pixelated=false;
+    mask.magFilter=map.magFilter=THREE.LinearFilter;
+    assert.equal(at(0),packedColor(0,0,0));
+    assert.equal(at(1),packedColor(0,255,0));
+});
 test('software sRGB matches direct encoding across dark gradients and rounding boundaries',()=>{
     const encode=v=>Math.round(Math.max(0,Math.min(1,v<=.0031308?12.92*v:1.055*v**(1/2.4)-.055))*255);
     for(let i=-1;i<=65536;i++){
@@ -172,6 +203,52 @@ test('visual assets deduplicate loads and contain failures without retry storms'
     const assets=new WorldAssets(async()=>{calls++;await loaded;throw Error('Unavailable');});
     for(let i=0;i<20;i++)assets.get('mesh','rbxassetid://1');assert.equal(calls,1);finish();
     await new Promise(resolve=>setImmediate(resolve));assert.equal(assets.stats.failed,1);assets.get('mesh','rbxassetid://1');assert.equal(calls,1);assets.dispose();
+});
+test('color, normal and sharp views share one visual asset decode and retire all samplers',async t=>{
+    const origDocument=global.document,origBitmap=global.createImageBitmap;
+    t.after(()=>{global.document=origDocument;global.createImageBitmap=origBitmap;});
+    let loads=0,closed=0,disposed=0;
+    const data=new Uint8ClampedArray([12,25,201,255,19,250,4,255]);
+    global.createImageBitmap=async()=>({width:2,height:1,close(){closed++;}});
+    global.document={createElement:()=>({getContext:()=>({drawImage(){},getImageData:()=>({data})})})};
+    const assets=new WorldAssets(async()=>{loads++;return {data:'AAAA',mime:'image/png'};},()=>{},{anisotropy:4});
+    const read=(linear,sharp)=>assets.get('texture','paint',linear,sharp);
+    for(const linear of [false,true])for(const sharp of [false,true])assert.equal(read(linear,sharp),null);
+    await new Promise(resolve=>setImmediate(resolve));
+    const textures=new Set();
+    for(const linear of [false,true])for(const sharp of [false,true]){
+        const texture=read(linear,sharp);
+        assert.equal(read(linear,sharp),texture);
+        assert.equal(texture.image.data,data);
+        assert.equal(texture.colorSpace,linear?THREE.NoColorSpace:THREE.SRGBColorSpace);
+        assert.equal(texture.magFilter,sharp?THREE.NearestFilter:THREE.LinearFilter);
+        assert.equal(texture.anisotropy,sharp?1:4);
+        assert.equal(texture.generateMipmaps,!sharp);
+        texture.addEventListener('dispose',()=>disposed++);
+        textures.add(texture);
+    }
+    assert.equal(textures.size,4);assert.equal(loads,1);assert.equal(closed,1);
+    assert.equal(assets.stats.ready,1);assert.equal(assets.bytes,data.byteLength);
+    assets.dispose();assets.dispose();
+    assert.equal(disposed,4);assert.equal(assets.bytes,0);
+    assert.equal(read(false,false),null);assert.equal(loads,1);
+});
+test('the viewer releases decoded bitmaps on canvas failures and skips over-budget readback',async t=>{
+    const origDocument=global.document,origBitmap=global.createImageBitmap;
+    t.after(()=>{global.document=origDocument;global.createImageBitmap=origBitmap;});
+    let closed=0,canvases=0;
+    global.createImageBitmap=async()=>({width:1024,height:1024,close(){closed++;}});
+    global.document={createElement:()=>{canvases++;throw Error('no canvas');}};
+    const assets=new WorldAssets(async()=>({data:'AAAA',mime:'image/png'}));
+    const settle=()=>new Promise(resolve=>setImmediate(resolve));
+    assets.get('texture','broken');
+    await settle();
+    assert.equal(assets.stats.failed,1);assert.equal(closed,1);assert.equal(canvases,1);
+    assets.bytes=62*1024*1024;
+    assets.get('texture','too-large');
+    await settle();
+    assert.equal(assets.stats.failed,2);assert.equal(closed,2);assert.equal(canvases,1);
+    assets.dispose();
 });
 test('clothing faces share image memory while retaining independent UV rectangles',()=>{
     const texture=new THREE.DataTexture(new Uint8Array([255,255,255,255]),1,1);
@@ -262,20 +339,28 @@ test('local texture replacements close stale decodes and never revive retired en
     const mask=assets.texture(second,id,'roughness');
     assert.equal(mask,assets.texture(second,id,'metalness'));
     assert.equal(mask,assets.texture(second,id,'emissive'));
-    assert.deepEqual([...mask.image.data],[20,20,20,255]);
+    assert.equal(mask.image.data,map.image.data);
     const normal=assets.texture(second,id,'normal');
     assert.equal(normal.colorSpace,THREE.NoColorSpace);
     assert.equal(normal.image.data,map.image.data);
+    assert.equal(normal,mask);
     const decal=assets.texture(second,id,'color',true);
     assert.equal(decal.flipY,true);assert.equal(map.flipY,false);
     assert.equal(decal.image.data,map.image.data);
-    assert.equal(assets.bytes,8);
+    const sharp=assets.texture(second,id,'color',false,true);
+    assert.equal(sharp.image.data,map.image.data);
+    assert.notEqual(sharp,map);
+    assert.equal(sharp,assets.texture(second,id,'color',false,true));
+    assert.equal(map.magFilter,THREE.LinearFilter);
+    assert.equal(sharp.magFilter,THREE.NearestFilter);
+    assert.equal(sharp.minFilter,THREE.NearestFilter);
+    assert.equal(assets.bytes,4);
     const mat=makeMaterial({appearance:{emissiveStrength:2,emissiveTint:{$color3:[0,1,0]}}},null,null,{emissive:mask,roughness:mask,normal});
     assert.equal(mat.emissiveMap,mask);assert.equal(mat.emissiveIntensity,2);
     assert.deepEqual(mat.emissive.toArray(),[0,1,0]);
     mat.dispose();
     let variants=0;
-    for(const v of [decal,mask,normal])v.addEventListener('dispose',()=>variants++);
+    for(const v of [decal,mask,sharp])v.addEventListener('dispose',()=>variants++);
     let released=false;map.addEventListener('dispose',()=>released=true);
     assets.get('image',first,id);
     assets.dispose();assert.equal(released,true);
@@ -352,6 +437,7 @@ test('software and shader paths keep emissive lighting under the mask, multiplie
     const scene=new THREE.Scene();
     scene.userData.lighting={sky:new THREE.Color(0,0,0),ground:new THREE.Color(0,0,0),sun:new THREE.Color(0,0,0),exposure:1};
     const mask=new THREE.DataTexture(new Uint8Array([0,0,0,255,128,128,128,255,255,255,255,255]),3,1);
+    mask.magFilter=mask.minFilter=THREE.LinearFilter;
     const color=new THREE.DataTexture(new Uint8Array([255,255,255,255]),1,1);
     const geometry=new THREE.PlaneGeometry(2,2);
     for(const hasColor of [false,true]){

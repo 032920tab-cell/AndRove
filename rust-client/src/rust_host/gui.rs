@@ -5078,6 +5078,9 @@ fn project_parts(ctx: &WorldRef, ids: &[String], frame: &mut Json, bytes: &mut u
                 if ctx.borrow().assets.active() {
                     appearance["sourceId"] = json!(child);
                 }
+                if read_enum(ctx, &child, "ResampleMode", 0) == 1 {
+                    appearance["pixelated"] = json!(true);
+                }
                 for (out, key) in [
                     ("colorMap", "ColorMap"),
                     ("normalMap", "NormalMap"),
@@ -5123,7 +5126,18 @@ fn project_parts(ctx: &WorldRef, ids: &[String], frame: &mut Json, bytes: &mut u
                 if texture.as_str().is_none_or(str::is_empty) {
                     texture = prop(ctx, &child, "Texture", json!(""));
                 }
-                part["decals"].as_array_mut().unwrap().push(json!({"id":child,"class":child_class,"texture":texture,"face":prop(ctx,&child,"Face",json!(5)),"color":prop(ctx,&child,"Color3",json!({"$color3":[1,1,1]})),"transparency":prop(ctx,&child,"Transparency",json!(0)),"tileU":prop(ctx,&child,"StudsPerTileU",json!(2)),"tileV":prop(ctx,&child,"StudsPerTileV",json!(2))}));
+                let mut decal = json!({
+                    "id": child, "class": child_class, "texture": texture,
+                    "face": prop(ctx, &child, "Face", json!(5)),
+                    "color": prop(ctx, &child, "Color3", json!({"$color3":[1,1,1]})),
+                    "transparency": prop(ctx, &child, "Transparency", json!(0)),
+                    "tileU": prop(ctx, &child, "StudsPerTileU", json!(2)),
+                    "tileV": prop(ctx, &child, "StudsPerTileV", json!(2)),
+                });
+                if read_enum(ctx, &child, "ResampleMode", 0) == 1 {
+                    decal["pixelated"] = json!(true);
+                }
+                part["decals"].as_array_mut().unwrap().push(decal);
             }
         }
         if own && name == "HumanoidRootPart" {

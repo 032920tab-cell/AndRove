@@ -71,10 +71,11 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},load
             if(partOpacity(part)<.001)continue;
             const shape=partShape(part),file=part.mesh?.localMesh?editable.get('mesh',data.localMeshes,part.mesh.localMesh):part.mesh?.id?assets.get('mesh',part.mesh.id):null;
             const map=part.mesh?.localTexture?editable.texture(data.localImages,part.mesh.localTexture,'color',!part.mesh.localMesh):part.mesh?.texture?assets.get('texture',part.mesh.texture):null;
-            const maps={};if(part.appearance)for(const channel of ['color','normal','roughness','metalness','emissive']){
+            const maps={},pixelated=part.appearance?.pixelated===true;
+            if(part.appearance)for(const channel of ['color','normal','roughness','metalness','emissive']){
                 const local=part.appearance.localMaps?.[channel],reference=part.appearance[channel+'Map'];
-                if(local)maps[channel]=editable.texture(data.localImages,local,channel,!part.mesh?.localMesh);
-                else if(reference)maps[channel]=assets.get('texture',reference,channel!=='color');
+                if(local)maps[channel]=editable.texture(data.localImages,local,channel,!part.mesh?.localMesh,pixelated);
+                else if(reference)maps[channel]=assets.get('texture',reference,channel!=='color',pixelated);
             }
             let g=file||geometry[shape]||geometry.box;
             if((part.class==='MeshPart'||part.class==='UnionOperation'||shape==='file')&&!file)meshBounds++;
@@ -92,7 +93,8 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},load
             },{file:!!file});
             let layer=0;
             for(const decal of [...(part.decals||[]),...clothingFaces(part)]){
-                const texture=decal.localTexture?editable.texture(data.localImages,decal.localTexture,'color',true):assets.get('texture',decal.texture);if(!texture)continue;
+                const sharp=decal.pixelated===true;
+                const texture=decal.localTexture?editable.texture(data.localImages,decal.localTexture,'color',true,sharp):assets.get('texture',decal.texture,false,sharp);if(!texture)continue;
                 let uvRect=[1,1,0,0];const repeat=decal.class==='Texture';
                 if(decal.crop){const [x,y,w,h]=decal.crop;uvRect=[w/585,h/559,x/585,1-(y+h)/559];}
                 else if(repeat){const s=vector(part.size,[1,1,1]),axis=(enumValue(decal.face)??5)%3,u=axis===0?s[2]:s[0],v=axis===1?s[2]:s[1];uvRect=[u/Math.max(.01,finite(decal.tileU,2)),v/Math.max(.01,finite(decal.tileV,2)),0,0];}

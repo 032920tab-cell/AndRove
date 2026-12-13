@@ -1,4 +1,4 @@
-import {Matrix4, Matrix3, Color, Vector3} from 'three';
+import {Matrix4, Matrix3, Color, Vector3, NearestFilter} from 'three';
 
 // Clip in homogeneous space before perspective division. This keeps large
 // ground planes and triangles crossing the camera from exploding on screen.
@@ -46,6 +46,15 @@ export function sampleTexture(texture,u,v,out=[0,0,0,0],mask=false) {
     const {data,width,height}=texture.image;
     u=u*(texture.repeat?.x??1)+(texture.offset?.x??0);v=v*(texture.repeat?.y??1)+(texture.offset?.y??0);
     if(texture.flipY)v=1-v;
+    if(texture.magFilter===NearestFilter){
+        const x=coord(Math.floor(u*width),width,texture.wrapS);
+        const y=coord(Math.floor(v*height),height,texture.wrapT);
+        const offset=(y*width+x)*4;
+        if(mask)return data[offset]/255;
+        for(let i=0;i<3;i++)out[i]=linear[data[offset+i]];
+        out[3]=data[offset+3]/255;
+        return out;
+    }
     const x=u*width-.5,y=v*height-.5,x0=Math.floor(x),y0=Math.floor(y),fx=x-x0,fy=y-y0;
     const x1=coord(x0,width,texture.wrapS)*4,x2=coord(x0+1,width,texture.wrapS)*4;
     const y1=coord(y0,height,texture.wrapT)*width*4,y2=coord(y0+1,height,texture.wrapT)*width*4;
@@ -72,6 +81,8 @@ export function rasterTriangle(vertices,width,height,pixels,depth,color,opacity=
     const texel=[0,0,0,0],base=surface?.albedo||color.map(v=>linear[v]);
     const textured=!!texture?.image?.data&&a.length>=6,colored=a.length>=10;
     const masked=!!surface?.mask?.image?.data&&a.length>=6;
+    const alignMask=masked&&textured&&surface.pixelated&&
+        (texture.image.width!==surface.mask.image.width||texture.image.height!==surface.mask.image.height);
     const shade=color.slice();
     for(let y=minY;y<=maxY;y++) {
         const py=y+.5,px=minX+.5;
@@ -92,7 +103,15 @@ export function rasterTriangle(vertices,width,height,pixels,depth,color,opacity=
                         sampleTexture(texture,u,v,texel);
                         if(!surface?.overlay)alpha*=texel[3];
                     }
-                    if(masked)emission=sampleTexture(surface.mask,u,v,null,true);
+                    if(alignMask){
+                        // Other maps follow the centers of the color map's
+                        // pixels, even when their resolutions differ.
+                        const {width,height}=texture.image;
+                        const s=coord(Math.floor(u*width),width,texture.wrapS);
+                        const t=coord(Math.floor((texture.flipY?1-v:v)*height),height,texture.wrapT);
+                        const center=(t+.5)/height;
+                        emission=sampleTexture(surface.mask,(s+.5)/width,texture.flipY?1-center:center,null,true);
+                    }else if(masked)emission=sampleTexture(surface.mask,u,v,null,true);
                 }
                 if(alpha<.02)continue;
                 for(let i=0;i<3;i++){
@@ -169,13 +188,13 @@ export class SoftwareWorldRenderer {
             const tint=appearance?.tint.toArray();
             let samplingMap=material.map;
             if(samplingMap&&material.userData?.uvRect){const [x,y,u,v]=material.userData.uvRect;
-                samplingMap={image:samplingMap.image,flipY:samplingMap.flipY,repeat:{x,y},offset:{x:u,y:v},wrapS:material.userData.repeatTexture?1000:samplingMap.wrapS,wrapT:material.userData.repeatTexture?1000:samplingMap.wrapT};}
+                samplingMap={image:samplingMap.image,flipY:samplingMap.flipY,magFilter:samplingMap.magFilter,repeat:{x,y},offset:{x:u,y:v},wrapS:material.userData.repeatTexture?1000:samplingMap.wrapS,wrapT:material.userData.repeatTexture?1000:samplingMap.wrapT};}
             const count=object.isInstancedMesh?object.count:1;
             for(let instance=0;instance<count;instance++) {
                 if(object.isInstancedMesh){object.getMatrixAt(instance,this.instance);this.model.multiplyMatrices(object.matrixWorld,this.instance);}else this.model.copy(object.matrixWorld);
                 this.mvp.multiplyMatrices(this.viewProjection,this.model);this.normal.getNormalMatrix(this.model);
                 if(object.isInstancedMesh&&object.instanceColor)object.getColorAt(instance,this.color);else this.color.copy(material?.color||new Color(.64,.64,.64));
-                const surface=appearance||mask?{tint,overlay:appearance?.overlay,albedo:this.color.toArray(),mask,emissive}:null;
+                const surface=appearance||mask?{tint,overlay:appearance?.overlay,pixelated:appearance?.pixelated,albedo:this.color.toArray(),mask,emissive}:null;
                 const tile=material.userData?.tileSize,me=this.model.elements;
                 const sx=Math.hypot(me[0],me[1],me[2]),sy=Math.hypot(me[4],me[5],me[6]),sz=Math.hypot(me[8],me[9],me[10]);
                 const m=this.mvp.elements,vertices=new Array(positions.count);

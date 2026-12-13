@@ -877,6 +877,7 @@ fn local_surface_maps_and_decals_reuse_images_and_survive_cloning() -> Result<()
         assert(surf.EmissiveMaskContent==data)
         assert(not pcall(function() surf.ColorMapContent=Content.none end),"map replaced")
         surf.EmissiveStrength=2
+        surf.ResampleMode=Enum.ResamplerMode.Pixelated
         surf.EmissiveTint=Color3.new(1,.5,0)
         assert(not pcall(assets.CreateSurfaceAppearanceAsync,assets,{ColorMap=tex}))
         assert(not pcall(assets.CreateSurfaceAppearanceAsync,assets,{ColorMap=Content.fromObject(assets:CreateEditableMesh())}))
@@ -888,6 +889,7 @@ fn local_surface_maps_and_decals_reuse_images_and_survive_cloning() -> Result<()
         block.Anchored=true
         local d=Instance.new("Decal",block)
         d.ColorMapContent=data
+        d.ResampleMode=Enum.ResamplerMode.Pixelated
         local t=Instance.new("Texture",block)
         t.TextureContent=data
         assert(t.Texture=="" and d.ColorMapContent.Object==tex)
@@ -907,13 +909,26 @@ fn local_surface_maps_and_decals_reuse_images_and_survive_cloning() -> Result<()
         assert_eq!(material["localMaps"][channel], key);
     }
     assert_eq!(material["emissiveStrength"].as_f64(), Some(2.0));
+    assert_eq!(material["pixelated"], true);
     let decals = parts.iter().find(|p| p["class"] == "Part").unwrap()["decals"]
         .as_array()
         .unwrap();
     assert_eq!(decals.len(), 2);
     for d in decals {
         assert_eq!(d["localTexture"], key);
+        assert_eq!(d.get("pixelated").is_some(), d["class"] == "Decal");
     }
+    lua.load("surface.ResampleMode=Enum.ResamplerMode.Default")
+        .exec()?;
+    let smooth = super::gui::render(&world)?;
+    let smooth_part = smooth["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["class"] == "MeshPart")
+        .unwrap();
+    assert!(smooth_part["appearance"].get("pixelated").is_none());
+    assert_eq!(smooth["localImages"], frame["localImages"]);
     lua.load("surface.ColorMapContent.Object:DrawRectangle(v(0,0),v(1,1),Color3.new(1,0,0))")
         .exec()?;
     let edited = super::gui::render(&world)?;
