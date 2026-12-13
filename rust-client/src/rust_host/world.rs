@@ -6015,12 +6015,14 @@ pub(crate) fn watch_property_signal(
     key: &str,
 ) -> mlua::Result<()> {
     super::movement::watch_attachment_signal(lua, ctx, id, key)?;
+    super::styling::query::watch(lua, ctx, id, key)?;
     super::audio_wiring::watch_signal(lua, ctx, id, key);
     super::joint_graph::watch_signal(lua, ctx, id, key)?;
     super::geometry::mass_events::watch_signal(lua, ctx, id, key)
 }
 
 pub(crate) fn refresh_derived_properties(lua: &Lua) -> mlua::Result<()> {
+    super::styling::query::refresh(lua)?;
     super::movement::refresh_attachments(lua)?;
     super::joint_graph::refresh(lua)?;
     super::geometry::mass_events::refresh(lua)
@@ -7605,6 +7607,7 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
         w.curve_state.remove(id);
         w.assets.remove(id);
         w.visuals.remove(id);
+        w.styling.remove_query(id);
     }
     if actor_internal_revision {
         mutation["_base_local_revisions"] = Json::Object(base_revisions);

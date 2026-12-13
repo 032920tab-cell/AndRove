@@ -1,5 +1,5 @@
-//! Expected values come from the same calls on a Roblox server (Open Cloud Luau
-//! execution, 6 Dec 2026).
+//! StyleRule golden values from Roblox (6 Dec 2026).
+//! Responsive queries use the documented StyleQuery conditions and bounds.
 use super::super::{gui, scheduler, source_helpers, world};
 use mlua::Lua;
 use serde_json::{json, Value as Json};
@@ -28,6 +28,200 @@ fn runtime() -> (Lua, world::WorldRef, scheduler::SchedulerRef) {
 
 fn eval(lua: &Lua, source: &str) -> String {
     lua.load(source).eval::<String>().unwrap_or_else(|e| panic!("{e}\n{source}"))
+}
+
+#[test]
+fn style_query_roundtrips_only_typed_conditions_and_clones_independently() {
+    let (lua, _ctx, _) = runtime();
+    lua.load(r#"
+        local q = Instance.new("StyleQuery")
+        assert(not q.IsActive and q:GetCondition("MinSize")==nil and not next(q:GetConditions()))
+        assert(not pcall(function() q.IsActive = true end))
+        q:SetConditions({
+            MinSize = Vector2.new(130, 85),
+            MaxSize = Vector2.new(301, 202),
+            AspectRatioRange = NumberRange.new(.5, 2),
+            PreferredInput = Enum.PreferredInput.Gamepad,
+            PreferredTextSize = Enum.PreferredTextSize.Medium,
+            ViewportDisplaySize = Enum.DisplaySize.Small,
+            ReducedMotionEnabled = false, Unknown = 6
+        })
+        local values = q:GetConditions()
+        assert(values.MinSize==Vector2.new(130,85) and values.MaxSize==Vector2.new(301,202))
+        assert(values.AspectRatioRange==NumberRange.new(.5,2) and values.ReducedMotionEnabled==false)
+        assert(values.PreferredInput==Enum.PreferredInput.Gamepad and values.PreferredTextSize==Enum.PreferredTextSize.Medium)
+        assert(values.ViewportDisplaySize==Enum.DisplaySize.Small and values.Unknown==nil)
+        table.clear(values)
+        q:SetCondition("PreferredInput",Enum.DisplaySize.Medium)
+        q:SetCondition("MinSize",UDim2.fromOffset(1,2))
+        q:SetCondition("ReducedMotionEnabled","true")
+        q:SetCondition("Unknown","x")
+        assert(q:GetCondition("MinSize").X==130 and q:GetCondition("PreferredInput")==Enum.PreferredInput.Gamepad)
+        assert(q:GetCondition("ReducedMotionEnabled")==false and q:GetCondition("Unknown")==nil)
+        local copy=q:Clone()
+        copy:SetCondition("MinSize",Vector2.new(4,6))
+        q:SetConditions({MaxSize=Vector2.new(350,170)})
+        assert(copy:GetCondition("MinSize")==Vector2.new(4,6) and q:GetCondition("MinSize")==nil)
+        assert(copy:GetCondition("MaxSize").X==301 and q:GetCondition("MaxSize").X==350)
+        copy:Destroy()
+        q:Destroy()
+    "#).exec().unwrap();
+}
+
+const RESPONSIVE: &str = r##"
+    local sheet = Instance.new("StyleSheet", game.ReplicatedStorage)
+    screen = Instance.new("ScreenGui", game.Players.tester.PlayerGui)
+    panel = Instance.new("Frame",screen)
+    panel.Name = "Tile"
+    panel.Size = UDim2.fromOffset(100,50)
+    label = Instance.new("TextLabel",panel)
+    label.Name = "Header"
+    label.Size = UDim2.fromScale(1,1)
+    local link = Instance.new("StyleLink",screen)
+    link.StyleSheet = sheet
+    function rule(selector,props)
+        local r=Instance.new("StyleRule")
+        r.Selector=selector; r:SetProperties(props); r.Parent=sheet
+        assert(r.SelectorError=="", r.SelectorError)
+    end
+    q = Instance.new("StyleQuery",panel); q.Name="Compact"
+    q:SetConditions({MinSize=Vector2.new(100,50),MaxSize=Vector2.new(240,120),AspectRatioRange=NumberRange.new(2,3)})
+    rule("Frame@Compact", {BackgroundTransparency=.25})
+    rule("Frame@Compact > TextLabel", {Rotation=12})
+    rule("Frame@PreferredTextSizeMedium@ViewportDisplaySizeMedium@ReducedMotionEnabledFalse",{BorderSizePixel=3})
+"##;
+
+#[test]
+fn container_conditions_follow_the_real_parent_layout_and_match_in_the_preview() {
+    let (lua, ctx, _) = runtime();
+    lua.load(RESPONSIVE).exec().unwrap();
+    lua.load(
+        r#"
+        assert(q.IsActive, "minimum edges included")
+        assert(panel:GetStyled("BackgroundTransparency")==.25 and label:GetStyled("Rotation")==12)
+        assert(panel:GetStyled("BorderSizePixel")==3)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    let frame = gui::render_view(&ctx, false).unwrap();
+    assert_eq!(gui_entry(&frame, "Tile")["backgroundTransparency"], 0.25);
+    assert_eq!(gui_entry(&frame, "Header")["box"][4], 12.);
+    lua.load(
+        r#"
+        panel.Size=UDim2.fromOffset(239,100); assert(q.IsActive)
+        panel.Size=UDim2.fromOffset(240,100); assert(not q.IsActive, "maximum width excluded")
+        panel.Size=UDim2.fromOffset(180,60); assert(not q.IsActive, "maximum ratio excluded")
+        panel.Size=UDim2.fromOffset(120,60); assert(q.IsActive)
+        local zoom=Instance.new("UIScale",panel)
+        zoom.Scale=2
+        assert(not q.IsActive and label:GetStyled("Rotation")==0)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    let frame = gui::render_view(&ctx, false).unwrap();
+    assert_eq!(gui_entry(&frame, "Header")["box"][4], 0.);
+    assert_ne!(gui_entry(&frame, "Tile")["backgroundTransparency"], 0.25);
+}
+
+#[test]
+fn active_signals_only_fire_on_edges_and_disconnect_cleanly() {
+    let (lua, _ctx, scheduler) = runtime();
+    lua.load(RESPONSIVE).exec().unwrap();
+    lua.load(
+        r#"
+        edges,changes=0,0
+        a=q:GetPropertyChangedSignal("IsActive"):Connect(function() edges+=1 end)
+        b=q.Changed:Connect(function(k) if k=="IsActive" then changes+=1 end end)
+        panel.Size=UDim2.fromOffset(160,60)
+        panel.Size=UDim2.fromOffset(240,100)
+        panel.Size=UDim2.fromOffset(280,110)
+        q:SetCondition("MaxSize",Vector2.new(320,150))
+        q:SetCondition("MaxSize",Vector2.new(320,150))
+    "#,
+    )
+    .exec()
+    .unwrap();
+    let flush = || {
+        let step = scheduler::step(
+            &lua,
+            &scheduler,
+            std::time::Instant::now(),
+            std::time::Duration::from_millis(60),
+        );
+        assert!(step.errors.is_empty(), "{:?}", step.errors);
+    };
+    flush();
+    lua.load(
+        r#"
+        assert(edges==2 and changes==2,edges..":"..changes)
+        a:Disconnect();b:Disconnect()
+        q.Parent=nil
+        assert(not q.IsActive)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    flush();
+    lua.load("assert(edges==2 and changes==2)").exec().unwrap();
+}
+
+#[test]
+fn input_queries_and_builtin_selectors_change_on_the_same_event() {
+    let (lua, ctx, _) = runtime();
+    let (host, keys) = (
+        super::super::input::action,
+        super::super::input::update_capabilities,
+    );
+    keys(
+        &lua,
+        &json!({"KeyboardEnabled":true,"TouchEnabled":true,"GamepadEnabled":true}),
+    )
+    .unwrap();
+    lua.load(RESPONSIVE).exec().unwrap();
+    lua.load(
+        r#"
+        input=game:GetService("UserInputService")
+        q:SetConditions({PreferredInput=Enum.PreferredInput.Gamepad})
+        rule("Frame@PreferredInputTouch", {Rotation=7})
+        rule("Frame@PreferredInputGamepad", {Rotation=9})
+        rule("Frame@PreferredInputKeyboardAndMouse", {Rotation=11})
+        assert(panel:GetStyled("Rotation")==11 and not q.IsActive)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    let check = |events, rotation: f64, active: bool| {
+        host(&lua, &ctx, &json!({"events":events})).unwrap();
+        let frame = gui::render_view(&ctx, false).unwrap();
+        assert_eq!(gui_entry(&frame, "Tile")["box"][4], rotation);
+        assert_eq!(
+            lua.load("return q.IsActive").eval::<bool>().unwrap(),
+            active
+        );
+        assert_eq!(
+            lua.load("return panel:GetStyled('Rotation')")
+                .eval::<f64>()
+                .unwrap(),
+            rotation
+        );
+    };
+    check(
+        json!([{"phase":"begin","input_type":"Gamepad1","key_code":"ButtonX"}]),
+        9.,
+        true,
+    );
+    check(
+        json!([{"phase":"begin","input_type":"Touch","input_id":"t:1","position":[5,6,0]}]),
+        7.,
+        false,
+    );
+    check(
+        json!([{"phase":"begin","input_type":"Keyboard","key_code":"W"}]),
+        11.,
+        false,
+    );
 }
 
 const SHOW: &str = r###"

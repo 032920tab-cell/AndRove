@@ -5791,20 +5791,30 @@ fn display(ctx: &WorldRef) -> Json {
         }),
     }
 }
+fn absolute_box(ctx: &WorldRef, id: &str) -> Box2 {
+    // Layout can be unresolvable before a ScreenGui is parented (the engine
+    // reports zero rather than throwing), so fall back to an empty box.
+    let disp = DisplayInfo::from_world(&ctx.borrow());
+    let size = disp.size;
+    with_layout_scratch(|scratch| box_for_scratch(ctx, id, disp, scratch, None, 0))
+        .ok()
+        .filter(|b| b.attached || b.w != 0. || b.h != 0.)
+        .unwrap_or_else(|| detached_box(ctx, id, size.unwrap_or([0., 0.]), 0))
+}
+pub(super) fn query_size(ctx: &WorldRef, id: &str) -> Option<[f64; 2]> {
+    if !world::is_a(ctx, id, "GuiBase2d") {
+        return None;
+    }
+    let b = absolute_box(ctx, id);
+    Some([b.w, b.h])
+}
 fn absolute_value(
     lua: &mlua::Lua,
     ctx: &WorldRef,
     id: &str,
     key: &str,
 ) -> mlua::Result<Option<mlua::Value>> {
-    // Layout can be unresolvable before a ScreenGui is parented (the engine
-    // reports zero rather than throwing), so fall back to an empty box.
-    let disp = DisplayInfo::from_world(&ctx.borrow());
-    let size = disp.size;
-    let b = with_layout_scratch(|scratch| box_for_scratch(ctx, id, disp, scratch, None, 0))
-        .ok()
-        .filter(|b| b.attached || b.w != 0. || b.h != 0.)
-        .unwrap_or_else(|| detached_box(ctx, id, size.unwrap_or([0., 0.]), 0));
+    let b = absolute_box(ctx, id);
     let value = match key {
         "AbsoluteSize" => json!({"$vector2":[b.w,b.h]}),
         "AbsolutePosition" => json!({"$vector2":[b.x,b.y]}),

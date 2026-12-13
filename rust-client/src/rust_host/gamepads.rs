@@ -81,7 +81,8 @@ pub(super) fn disconnect_all(lua: &Lua, ctx: &WorldRef, service: &str) -> Result
         (std::mem::take(&mut state.gamepads), changed)
     };
     if preferred_changed {
-        world::emit_property_changed_direct(lua, ctx, service, "PreferredInput")?;
+        crate::rust_host::styling::query::preferred(ctx, &data.borrow().preferred);
+        world::emit_property_changed(lua, ctx, service, "PreferredInput")?;
     }
     for pad in disconnected.keys() {
         let item = enums::enum_item(lua, "UserInputType", &format!("Gamepad{}", pad + 1))?;

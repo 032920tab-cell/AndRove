@@ -736,6 +736,8 @@ fn action_with_origin(
             s.last_type = input_type.clone();
             if controller.is_some() && !matches!(state_name.as_str(), "End" | "Cancel") {
                 s.preferred = "Gamepad".into();
+            } else if input_type == "Touch" && state_name == "Begin" {
+                s.preferred = "Touch".into();
             }
             if state_name != "End"
                 && state_name != "Cancel"
@@ -783,6 +785,9 @@ fn action_with_origin(
                 .unwrap_or(false),
         ));
         if old_preferred != state(lua)?.borrow().preferred {
+            if !synthetic {
+                super::styling::query::preferred(ctx, &state(lua)?.borrow().preferred);
+            }
             world::emit_property_changed(lua, ctx, &sid, "PreferredInput")?;
         }
         if connected {
@@ -3711,6 +3716,13 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             }
         }
     }
+    if initial.capabilities.get("TouchEnabled") == Some(&true)
+        && initial.capabilities.get("KeyboardEnabled") != Some(&true)
+        && initial.capabilities.get("MouseEnabled") != Some(&true)
+    {
+        initial.preferred = "Touch".into();
+    }
+    super::styling::query::preferred(ctx, &initial.preferred);
     lua.set_app_data(InputStateRef(Rc::new(RefCell::new(initial))));
     let dispatcher: Function = lua
         .load(

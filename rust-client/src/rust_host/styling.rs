@@ -35,6 +35,8 @@ use super::world::{self, WorldRef};
 #[cfg(test)]
 #[path = "styling_tests.rs"]
 mod tests;
+#[path = "style_query.rs"]
+pub(super) mod query;
 use mlua::{Lua, MultiValue, Table, Value};
 use serde_json::{json, Value as Json};
 use std::cell::RefCell;
@@ -43,6 +45,7 @@ use std::collections::{HashMap, HashSet};
 /// Styling state kept with the World (copied into Actor forks with it).
 #[derive(Clone, Default)]
 pub(crate) struct StyleStore {
+    query: query::State,
     /// StyleRule id -> its properties as world values, in the order they were set.
     props: HashMap<String, Vec<(String, Json)>>,
     /// The hidden StyleRule.Index.
@@ -69,6 +72,10 @@ struct Applied {
 }
 
 impl StyleStore {
+    pub(super) fn remove_query(&mut self, id: &str) {
+        self.query.remove(id);
+    }
+
     /// The styled value the renderer uses for `key` on `id`, when the last refresh is
     /// still current for this world.
     pub(crate) fn applied_value(&self, world: &world::World, id: &str, key: &str) -> Option<Json> {
@@ -539,7 +546,9 @@ pub(crate) fn record_clone(lua: &Lua, ctx: &WorldRef, id_map: &HashMap<String, S
         let world = ctx.borrow();
         id_map
             .iter()
-            .filter(|(source, _)| world.styling.props.contains_key(*source) || world.styling.index.contains_key(*source))
+            .filter(|(source, _)| world.styling.props.contains_key(*source)
+                || world.styling.index.contains_key(*source)
+                || world.styling.query.contains(source))
             .map(|(source, clone)| (source.clone(), clone.clone()))
             .collect()
     };
@@ -558,6 +567,7 @@ pub(crate) fn record_clone(lua: &Lua, ctx: &WorldRef, id_map: &HashMap<String, S
         }
         let mut world = ctx.borrow_mut();
         let store = &mut world.styling;
+        store.query.copy(&source, &clone);
         if let Some(props) = store.props.get(&source).cloned() {
             store.props.insert(clone.clone(), props);
         }
@@ -584,6 +594,7 @@ struct Compound {
     class: Option<String>,
     name: Option<String>,
     tags: Vec<String>,
+    queries: Vec<String>,
     states: Vec<String>,
     pseudo: Option<String>,
 }
@@ -604,7 +615,7 @@ pub(crate) struct Selector {
 const STATES: &[&str] = &["Idle", "Hover", "Press", "NonInteractable", "Selected", "Focus", "Disabled"];
 
 fn name_char(ch: char) -> bool {
-    !ch.is_whitespace() && !matches!(ch, ',' | '>' | '#' | '.' | ':' | '*')
+    !ch.is_whitespace() && !matches!(ch, ',' | '>' | '#' | '.' | ':' | '*' | '@')
 }
 
 pub(crate) fn parse_selector(text: &str) -> Selector {
@@ -651,6 +662,7 @@ pub(crate) fn parse_selector(text: &str) -> Selector {
             }
             let compound = current.get_or_insert_with(Compound::default);
             let (prefix, skip) = match ch {
+                '@' => ('@', 1),
                 '#' => ('#', 1),
                 '.' => ('.', 1),
                 ':' if chars.get(at + 1) == Some(&':') => ('p', 2),
@@ -674,6 +686,7 @@ pub(crate) fn parse_selector(text: &str) -> Selector {
                 break;
             }
             match prefix {
+                '@' => compound.queries.push(word),
                 '#' => compound.name = Some(word),
                 '.' => compound.tags.push(word),
                 ':' => {
@@ -779,8 +792,10 @@ fn in_data_model(world: &world::World, id: &str) -> bool {
 }
 
 struct Scope<'a> {
+    ctx: &'a WorldRef,
     world: &'a world::World,
     root: &'a str,
+    queries: query::Matches,
 }
 
 impl Scope<'_> {
@@ -808,6 +823,9 @@ impl Scope<'_> {
             }
         }
         if !compound.tags.iter().all(|tag| nodes.has_tag(id, tag)) {
+            return false;
+        }
+        if !compound.queries.iter().all(|name| self.queries.test(self.ctx, self.world, id, name)) {
             return false;
         }
         // Interaction states other than Idle do not hold for a client nobody points at.
@@ -974,7 +992,7 @@ fn at_default(world: &world::World, id: &str, class: &str, key: &str) -> bool {
 /// The styled values for one element: property -> value, plus pseudo-instance modifiers.
 type Styled = (HashMap<String, Json>, HashMap<String, HashMap<String, Json>>);
 
-fn cascade(world: &world::World, root: &str, sheet: &str, elements: &[String], out: &mut HashMap<String, Styled>) {
+fn cascade(ctx: &WorldRef, world: &world::World, root: &str, sheet: &str, elements: &[String], out: &mut HashMap<String, Styled>) {
     let mut rules = Vec::new();
     let mut tokens = Vec::new();
     flatten(world, sheet, &mut HashSet::new(), &mut rules, &mut tokens);
@@ -983,7 +1001,7 @@ fn cascade(world: &world::World, root: &str, sheet: &str, elements: &[String], o
     }
     let mut ranked: Vec<&FlatRule> = rules.iter().collect();
     ranked.sort_by_key(|rule| (rule.priority, rule.order));
-    let scope = Scope { world, root };
+    let scope = Scope { ctx, world, root, queries: Default::default() };
     for id in elements {
         let Some(class) = world.nodes.class_name(id) else { continue };
         for rule in &ranked {
@@ -1026,7 +1044,7 @@ fn cascade(world: &world::World, root: &str, sheet: &str, elements: &[String], o
 }
 
 /// Every element styled by any StyleLink: element -> styled values.
-fn compute(world: &world::World) -> HashMap<String, Styled> {
+fn compute(ctx: &WorldRef, world: &world::World) -> HashMap<String, Styled> {
     let mut out = HashMap::new();
     let links = world.nodes.class_ids("StyleLink");
     for link in links {
@@ -1037,7 +1055,7 @@ fn compute(world: &world::World) -> HashMap<String, Styled> {
         let Some(sheet) = ref_property(world, &link, "StyleSheet") else { continue };
         let mut elements = vec![root.clone()];
         elements.extend(world::world_descendants(world, &root));
-        cascade(world, &root, &sheet, &elements, &mut out);
+        cascade(ctx, world, &root, &sheet, &elements, &mut out);
     }
     out
 }
@@ -1067,15 +1085,15 @@ pub(crate) fn refresh(ctx: &WorldRef) {
         }
     };
     if !current {
-        refresh_now(&world, now);
+        refresh_now(ctx, &world, now);
     }
 }
 
-fn refresh_now(world: &world::World, now: (u64, u64, u64, u64, usize)) {
+fn refresh_now(ctx: &WorldRef, world: &world::World, now: (u64, u64, u64, u64, usize)) {
     let mut values = HashMap::new();
     let mut modifiers = HashMap::new();
     if world.nodes.class_count(&["StyleLink"]) > 0 {
-        for (id, (props, mods)) in compute(&world) {
+        for (id, (props, mods)) in compute(ctx, world) {
             let Some(class) = world.nodes.class_name(&id) else { continue };
             let kept: HashMap<String, Json> = props
                 .into_iter()
@@ -1094,7 +1112,7 @@ fn refresh_now(world: &world::World, now: (u64, u64, u64, u64, usize)) {
 }
 
 /// The styled value of one property of one element, if a style sets it.
-fn styled_value(world: &world::World, id: &str, key: &str) -> Option<Json> {
+fn styled_value(ctx: &WorldRef, world: &world::World, id: &str, key: &str) -> Option<Json> {
     let mut chain = Vec::new();
     let mut cursor = Some(id.to_owned());
     while let Some(at) = cursor {
@@ -1109,7 +1127,7 @@ fn styled_value(world: &world::World, id: &str, key: &str) -> Option<Json> {
                 continue;
             }
             if let Some(sheet) = ref_property(world, &link, "StyleSheet") {
-                cascade(world, root, &sheet, &[id.to_owned()], &mut out);
+                cascade(ctx, world, root, &sheet, &[id.to_owned()], &mut out);
             }
         }
     }
@@ -1127,7 +1145,7 @@ fn instance_get_styled(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) ->
     let key = if name == "Transparency" && world::class_is_a_pub(&class, "GuiObject") { "BackgroundTransparency" } else { name.as_str() };
     let styled = {
         let world = ctx.borrow();
-        styled_value(&world, id, key).filter(|_| at_default(&world, id, &class, key))
+        styled_value(ctx, &world, id, key).filter(|_| at_default(&world, id, &class, key))
     };
     if let Some(value) = styled {
         return Ok(MultiValue::from_vec(vec![world::value_from_json(lua, ctx, &value)?]));
@@ -1174,6 +1192,7 @@ fn selector_error_getter(lua: &Lua, ctx: &WorldRef, id: &str, _key: &str) -> mlu
 }
 
 pub fn install(_lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    query::install(ctx);
     for (name, method) in [
         ("SetProperty", rule_set_property as world::Method),
         ("SetProperties", rule_set_properties),
