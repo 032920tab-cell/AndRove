@@ -692,3 +692,29 @@ fn indexed_drives_resolve_welded_reference_parts_and_keep_filters() {
         near(passenger.AssemblyLinearVelocity,v(0,-4,0),"filtered passenger unchanged")
     "#)
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "repeatable idle CPU measurement; run explicitly"]
+fn measure_warm_idle_physics() {
+    fn ns() -> u64 {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: ts points to a writable timespec for the entire call.
+        let status = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        assert_eq!(status, 0);
+        ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    }
+    let (lua, ctx, _sched) = tests::setup_world(vec![]);
+    step_auto(&lua, &ctx, 1. / 60.).unwrap();
+    let start = ns();
+    let n = 300_000;
+    for _ in 0..n {
+        step_auto(&lua, &ctx, 1. / 60.).unwrap();
+    }
+    let cost = (ns() - start) / n;
+    assert_eq!(ensure_state(&lua).borrow().runs, 0);
+    println!("IDLE calls={n} cpu_ns={cost}");
+}
