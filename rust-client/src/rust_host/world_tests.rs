@@ -275,6 +275,114 @@ fn humanoid_rig_binds_named_joint_once_and_replaces_a_root() -> mlua::Result<()>
 }
 
 #[test]
+fn animated_received_rig_tracks_socket_changes_on_shared_and_owned_nodes() -> mlua::Result<()> {
+    use super::cframe::CFrameValue;
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+
+    let rotation = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+    let cf = |x: f64| json!({"$cframe":{"position":[x,0.,0.],"rotation":rotation}});
+    let part = |name: &str, x: f64| json!({
+        "id":name,"class_name":"MeshPart","name":name,"parent":"ws",
+        "properties":{"CFrame":cf(x),"Size":{"$vector3":[1.,1.,1.]},
+            "Anchored":x == 0.,"Massless":false,"RootPriority":0}
+    });
+    let snapshot = json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","properties":{}},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}},
+        part("a",0.),part("b",2.),
+        {"id":"u","class_name":"Attachment","name":"u","parent":"a","properties":{"CFrame":cf(1.)}},
+        {"id":"v","class_name":"Attachment","name":"v","parent":"b","properties":{"CFrame":cf(-1.)}},
+        {"id":"j","class_name":"AnimationConstraint","name":"j","parent":"b","properties":{
+            "Enabled":true,"IsKinematic":true,"Transform":cf(0.),
+            "Attachment0":{"$ref":"u"},"Attachment1":{"$ref":"v"}}}
+    ]});
+    let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![],
+        events: vec![], strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
+    let store = WorldStore::from_snapshot(&snapshot).unwrap();
+    let view = SharedWorldView::projected(store.view(), ProjectionContext::new(&schema, Default::default()).unwrap());
+    for shared in [false, true] {
+        let ctx = Rc::new(RefCell::new(World::from_snapshot(&snapshot, shared.then_some(&view)).unwrap()));
+        let lua = Lua::new();
+        super::install_bindings(&lua, &ctx)?;
+        for i in 1..=6 {
+            if i == 4 {
+                super::world::set_engine_property(&ctx, "u", "CFrame", cf(3.), Some(2))?;
+            }
+            let target = CFrameValue::new([0., i as f64, 0.], rotation);
+            super::movement::apply_animation_poses(&lua, &ctx, &[("j".into(), target)], &[])?;
+            super::movement::flush_joint_poses(&lua, &ctx)?;
+            let x = if i < 4 { 2. } else { 4. };
+            assert_eq!(get_property(&ctx, "b", "Position")?, json!({"$vector3":[x,i as f64,0.]}),
+                "shared={shared} frame={i}");
+            assert!(ctx.borrow().effects.get("joint_pose_errors").is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn joint_pose_inputs_follow_new_offsets_endpoints_and_assembly_rank() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    let flush = || super::movement::flush_joint_poses(&lua, &world);
+    lua.load(r#"
+        a,b = Instance.new("Part",workspace),Instance.new("Part",workspace)
+        a.RootPriority = 10
+        a.CFrame, b.CFrame = CFrame.identity, CFrame.new(2,0,0)
+        x,y = Instance.new("Attachment",a),Instance.new("Attachment",b)
+        x.Position, y.Position = Vector3.xAxis,-Vector3.xAxis
+        joint = Instance.new("AnimationConstraint",b)
+        joint.Attachment0,joint.Attachment1,joint.IsKinematic = x,y,true
+        joint.Transform = CFrame.new(0,1,0)
+    "#).exec()?;
+    flush()?;
+    lua.load(r#"
+        assert(b.Position == Vector3.new(2,1,0))
+        x.Position = Vector3.new(3,0,0)
+        joint.Transform = CFrame.new(0,2,0)
+    "#).exec()?;
+    flush()?;
+    lua.load(r#"
+        assert(b.Position == Vector3.new(4,2,0), "moved attachment")
+        local next = Instance.new("Attachment",a)
+        next.Position = Vector3.new(5,0,0)
+        joint.Attachment0 = next
+        joint.Transform = CFrame.new(0,3,0)
+    "#).exec()?;
+    flush()?;
+    lua.load(r#"
+        assert(b.Position == Vector3.new(6,3,0), "rebound attachment")
+        b.RootPriority = 80
+        joint.Transform = CFrame.new(0,4,0)
+    "#).exec()?;
+    flush()?;
+    lua.load(r#"
+        assert(b.Position == Vector3.new(6,3,0) and a.Position == Vector3.new(0,-1,0), "priority")
+        b.Massless = true
+        joint.Transform = CFrame.new(0,5,0)
+    "#).exec()?;
+    flush()?;
+    lua.load(r#"
+        assert(a.Position == Vector3.new(0,-1,0) and b.Position == Vector3.new(6,4,0), "massless")
+        b.Massless = false
+        b.RootPriority = a.RootPriority
+        b.Size = Vector3.new(8,8,8)
+        joint.Transform = CFrame.new(0,6,0)
+    "#).exec()?;
+    flush()?;
+    lua.load(r#"
+        assert(b.Position == Vector3.new(6,4,0) and a.Position == Vector3.new(0,-2,0), "size")
+        a.Size = b.Size
+        a.Name = "HumanoidRootPart"
+        joint.Transform = CFrame.new(0,7,0)
+    "#).exec()?;
+    flush()?;
+    lua.load("assert(a.Position == Vector3.new(0,-2,0) and b.Position == Vector3.new(6,5,0), 'name')").exec()
+}
+
+#[test]
 fn humanoid_rig_applies_animation_constraint_targets_once_per_physics_batch() -> mlua::Result<()> {
     let lua = Lua::new();
     let world = fixture();

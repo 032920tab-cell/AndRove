@@ -10,6 +10,7 @@ pub(super) struct State {
     pub sockets: HashSet<String>,
     pub topology: (u64, usize),
     pub dirty: bool,
+    pub inputs: solver::Inputs,
     #[cfg(test)]
     pub activation_scans: usize,
 }
@@ -69,18 +70,12 @@ pub(super) fn state(lua: &Lua, ctx: &WorldRef) -> mlua::Result<Rc<RefCell<State>
 pub(super) fn motor_state(ctx: &WorldRef, id: &str) -> Option<Json> {
     // Read without expanding: this runs for every joint when the joint
     // graph is first built, and untouched received joints have no state.
-    ctx.borrow()
-        .nodes
-        .with_node(id, |n| n.properties.get(MOTOR).cloned())
-        .flatten()
+    world::local_data(&ctx.borrow(), id)?.properties.get(MOTOR).cloned()
 }
 
 /// One field of a joint's motor state, copying only that field.
 pub(super) fn motor_field(ctx: &WorldRef, id: &str, field: &str) -> Option<Json> {
-    ctx.borrow()
-        .nodes
-        .with_node(id, |n| n.properties.get(MOTOR).and_then(|v| v.get(field)).cloned())
-        .flatten()
+    world::local_data(&ctx.borrow(), id)?.properties.get(MOTOR)?.get(field).cloned()
 }
 
 pub(crate) fn remember_received_motor(
@@ -306,7 +301,10 @@ pub(super) fn finish(
     let mut state = state.borrow_mut();
     for id in ids {
         state.pending.remove(id);
-        if let Some(node) = w.nodes.get_mut(id) {
+        // This private marker can only exist on a local record. Clearing it
+        // does not change the rig's hierarchy, references or part geometry.
+        if world::local_data(&w, id).is_some_and(|d| d.properties.contains_key(MOTOR)) {
+            let node = w.nodes.pose_data_mut(id).unwrap();
             if success {
                 node.properties.remove(MOTOR);
             } else if let Some(value) = node.properties.get_mut(MOTOR) {

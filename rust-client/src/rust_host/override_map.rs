@@ -176,6 +176,7 @@ fn name(key: &str) -> Cow<'static, str> {
     }
     names!(
         "CFrame",
+        "Transform",
         "Position",
         "Orientation",
         "Rotation",
@@ -302,7 +303,11 @@ impl Overrides {
     }
 
     pub(crate) fn packed_frame(&self) -> Option<Frame> {
-        match self.fields.get("CFrame")? {
+        self.packed_matrix("CFrame")
+    }
+
+    pub(crate) fn packed_matrix(&self, key: &str) -> Option<Frame> {
+        match self.fields.get(key)? {
             Field::Frame(f) => Some(f.numbers),
             _ => None,
         }
@@ -328,9 +333,9 @@ impl Overrides {
 
     fn pack(&mut self, key: &str, value: &Json) -> bool {
         match key {
-            "CFrame" => {
+            "CFrame" | "Transform" => {
                 if let Some((p, r)) = frame(value) {
-                    self.write_frame(p, r);
+                    self.write_matrix(key, p, r);
                     return true;
                 }
             }
@@ -346,7 +351,11 @@ impl Overrides {
     }
 
     pub(crate) fn write_frame(&mut self, position: Vec3, rotation: [f64; 9]) {
-        if let Some(Field::Frame(f)) = self.fields.get_mut("CFrame") {
+        self.write_matrix("CFrame", position, rotation);
+    }
+
+    fn write_matrix(&mut self, key: &str, position: Vec3, rotation: [f64; 9]) {
+        if let Some(Field::Frame(f)) = self.fields.get_mut(key) {
             f.numbers = (position, rotation);
             if let Some(json) = f.encoded.get_mut() {
                 let cf = &mut json["$cframe"];
@@ -355,7 +364,7 @@ impl Overrides {
             }
         } else {
             self.fields.insert(
-                "CFrame".into(),
+                name(key),
                 Field::Frame(Packed::new((position, rotation))),
             );
         }
@@ -437,6 +446,24 @@ mod tests {
         assert!(matches!(f.fields.keys().next(), Some(Cow::Borrowed(_))));
         f.insert_ref("UserDefined", &json!("test"));
         assert!(matches!(f.fields.keys().last(), Some(Cow::Owned(_))));
+    }
+
+    #[test]
+    fn transform_cache_is_separate_from_cframe_and_preserves_raw_values() {
+        let mut f = Overrides::default();
+        f.write_frame([1.; 3], ID);
+        for x in [2., -0., 0.1] {
+            let transform = json!({"$cframe":{"position": [x,x,x],"rotation":ID}});
+            f.insert_ref("Transform", &transform);
+            assert_eq!(f.packed_matrix("Transform"), Some(([x; 3], ID)));
+            assert_eq!(f.packed_frame(), Some(([1.; 3], ID)));
+            assert_eq!(f.get("Transform"), Some(&transform));
+            assert_eq!(f.clone().get("Transform"), Some(&transform));
+        }
+        let raw = json!({"$cframe":{"position":[1,2,3],"rotation_id":2}});
+        f.insert_ref("Transform", &raw);
+        assert!(f.packed_matrix("Transform").is_none());
+        assert_eq!(f.get("Transform"), Some(&raw));
     }
 
     #[test]

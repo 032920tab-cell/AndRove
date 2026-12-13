@@ -1411,6 +1411,9 @@ const PREP_POSE: u8 = 1;
 const PREP_IDENTITY: u8 = 2;
 const PREP_HAS_SHAPE: u8 = 4;
 const PREP_DEFAULT_GROUP: u8 = 8;
+// Stubs and materialized mesh parts use different group/shape readers.
+// Recheck shape on the first write that turns a stub into an overlay.
+const PREP_LOCAL: u8 = 16;
 
 const CLASS_TERRAIN: u8 = 0;
 const CLASS_PART: u8 = 1;
@@ -1459,25 +1462,45 @@ impl CachedPart {
                 self.flags = 0;
                 self.rot = None;
             }
-            RayPrep::Pose { pos, rot, is_identity, size, ext, shape, strict_shape, default_group } => {
-                self.pos = pos;
-                self.ext = ext;
+            RayPrep::Pose { pos, rot, is_identity, size, ext, shape, strict_shape, default_group, local } => {
                 self.size = size;
                 self.shape = shape.unwrap_or(0);
                 self.strict_shape = strict_shape.and_then(|n| i8::try_from(n).ok()).unwrap_or(-1);
                 self.flags = PREP_POSE
-                    | if is_identity { PREP_IDENTITY } else { 0 }
+                    | if local { PREP_LOCAL } else { 0 }
                     | if shape.is_some() { PREP_HAS_SHAPE } else { 0 }
                     | if default_group { PREP_DEFAULT_GROUP } else { 0 };
-                if rot.map(f64::to_bits) == IDENTITY_ROT.map(f64::to_bits) {
-                    self.rot = None;
-                } else if let Some(stored) = self.rot.as_deref_mut() {
-                    *stored = rot;
-                } else {
-                    self.rot = Some(Box::new(rot));
-                }
+                self.store_pose(pos, rot, is_identity, ext);
             }
         }
+    }
+
+    fn store_pose(&mut self, pos: [f64; 3], rot: [f64; 9], is_identity: bool, ext: [f64; 3]) {
+        self.pos = pos;
+        self.ext = ext;
+        self.flags = (self.flags & !PREP_IDENTITY) | if is_identity { PREP_IDENTITY } else { 0 };
+        if rot.map(f64::to_bits) == IDENTITY_ROT.map(f64::to_bits) {
+            self.rot = None;
+        } else if let Some(stored) = self.rot.as_deref_mut() {
+            *stored = rot;
+        } else {
+            self.rot = Some(Box::new(rot));
+        }
+    }
+
+    /// A committed local pose cannot change the part's size, collision
+    /// geometry, group or shape. Missing or invalid poses take the full path.
+    fn move_to_local_pose(&mut self, w: &world::World) -> bool {
+        if self.flags & PREP_LOCAL == 0 {
+            return false;
+        }
+        let Some((pos, rot)) = world::local_fields(w, &self.id).and_then(|f| f.packed_frame()) else {
+            return false;
+        };
+        let Ok(is_identity) = validate_rotation(&rot) else { return false };
+        let ext = obb_world_extents(&rot, self.size.map(|s| s * 0.5), is_identity);
+        self.store_pose(pos, rot, is_identity, ext);
+        true
     }
 }
 
@@ -1495,6 +1518,7 @@ enum RayPrep {
         shape: Option<i64>,
         strict_shape: Option<i64>,
         default_group: bool,
+        local: bool,
     },
 }
 
@@ -1533,7 +1557,8 @@ impl RayCache {
             PartClass::TriangleMesh if has_collision_geometry_fast(world, id) => return fallback,
             _ => {}
         }
-        let parsed = if !world.nodes.is_materialized(id) {
+        let local = world.nodes.is_materialized(id);
+        let parsed = if !local {
             world.nodes.projected(id).and_then(|proj| {
                 let server_owned = world.nodes.server_owned(id).unwrap_or(true);
                 read_projected_size_and_frame(world, proj, class_name, server_owned)
@@ -1559,6 +1584,7 @@ impl RayCache {
                 shape: read_part_shape_fast(world, id, part_class, ShapeMode::Lenient),
                 strict_shape: read_part_shape_fast(world, id, part_class, ShapeMode::Strict),
                 default_group: part_has_default_group_fast(world, id),
+                local,
             },
         ))
     }
@@ -1619,7 +1645,16 @@ impl RayCache {
         }
         match world.nodes.take_changes() {
             Some(changed) if cache.ready => {
-                for id in changed {
+                for (id, pose) in changed {
+                    if pose {
+                        // The cache contains every part, including those
+                        // with fallback geometry. Pose-only changes cannot
+                        // turn a joint or attachment into a part.
+                        let Some(i) = cache.find(&id) else { continue };
+                        if cache.parts[i].move_to_local_pose(world) {
+                            continue;
+                        }
+                    }
                     cache.set(world, &id);
                 }
             }
@@ -4576,58 +4611,70 @@ fn mass_assembly_members(ctx: &WorldRef, id: &str) -> mlua::Result<Vec<String>> 
     super::joint_graph::Graph::build(ctx, super::joint_graph::Scope::Rigid)?.connected(id, true)
 }
 
+pub(crate) type RootScore = (bool, bool, i64, f64);
+
+/// The ranking is local to one part. Membership and world-order tie
+/// breaking are deliberately evaluated against the current assembly.
+pub(crate) fn root_score(ctx: &WorldRef, candidate: &str) -> mlua::Result<RootScore> {
+    let anchored = world::get_property(ctx, candidate, "Anchored")?
+        .as_bool()
+        .ok_or_else(|| err("assembly root Anchored is unavailable"))?;
+    let massless = world::get_property(ctx, candidate, "Massless")?
+        .as_bool()
+        .ok_or_else(|| err("assembly root Massless is unavailable"))?;
+    let raw_priority = world::get_property(ctx, candidate, "RootPriority")?
+        .as_f64()
+        .ok_or_else(|| err("assembly RootPriority is unavailable"))?;
+    if !raw_priority.is_finite()
+        || raw_priority.fract() != 0.
+        || !(-127.0..=127.0).contains(&raw_priority)
+    {
+        return Err(err("invalid assembly RootPriority"));
+    }
+    let priority = raw_priority as i64;
+    let size = point(&world::get_property(ctx, candidate, "Size")?)?;
+    if size.iter().any(|value| *value <= 0.) {
+        return Err(err("assembly root Size must be positive"));
+    }
+    let mut area = (size[0] * size[1])
+        .max(size[1] * size[2])
+        .max(size[0] * size[2]);
+    let w = ctx.borrow();
+    let name = w.nodes.header_name(candidate)
+        .ok_or_else(|| err("assembly root part is unavailable"))?;
+    let multiplier = if w.nodes.class_name(candidate) == Some("VehicleSeat") || world::is_a(ctx, candidate, "Seat") {
+        20.
+    } else if name == "HumanoidRootPart" {
+        10.
+    } else if name == "Torso" {
+        5.
+    } else {
+        1.
+    };
+    area = (area * 50.).floor() * multiplier;
+    if !area.is_finite() {
+        return Err(err("assembly root sort size exceeds finite range"));
+    }
+    Ok((anchored, !massless, priority, area))
+}
+
 pub(crate) fn mass_assembly_root(ctx: &WorldRef, members: &[String], id: &str) -> mlua::Result<String> {
+    choose_root(ctx, members, id, |part| root_score(ctx, part))
+}
+
+pub(crate) fn choose_root(
+    ctx: &WorldRef,
+    members: &[String],
+    id: &str,
+    mut rank: impl FnMut(&str) -> mlua::Result<RootScore>,
+) -> mlua::Result<String> {
     if members.is_empty() {
         return Ok(id.to_owned());
     }
-    let mut best: Option<(bool, bool, i64, f64)> = None;
+    let mut best: Option<RootScore> = None;
     let mut selected = std::collections::HashSet::new();
     for candidate in members.iter().map(String::as_str).chain(std::iter::once(id)) {
-        let anchored = world::get_property(ctx, candidate, "Anchored")?
-            .as_bool()
-            .ok_or_else(|| err("assembly root Anchored is unavailable"))?;
-        let massless = world::get_property(ctx, candidate, "Massless")?
-            .as_bool()
-            .ok_or_else(|| err("assembly root Massless is unavailable"))?;
-        let raw_priority = world::get_property(ctx, candidate, "RootPriority")?
-            .as_f64()
-            .ok_or_else(|| err("assembly RootPriority is unavailable"))?;
-        if !raw_priority.is_finite()
-            || raw_priority.fract() != 0.
-            || !(-127.0..=127.0).contains(&raw_priority)
-        {
-            return Err(err("invalid assembly RootPriority"));
-        }
-        let priority = raw_priority as i64;
-        let size = point(&world::get_property(ctx, candidate, "Size")?)?;
-        if size.iter().any(|value| *value <= 0.) {
-            return Err(err("assembly root Size must be positive"));
-        }
-        let mut area = (size[0] * size[1])
-            .max(size[1] * size[2])
-            .max(size[0] * size[2]);
-        let (name, class) = {
-            let world = ctx.borrow();
-            let node = world
-                .nodes
-                .get(candidate)
-                .ok_or_else(|| err("assembly root part is unavailable"))?;
-            (node.name.clone(), node.class_name.clone())
-        };
-        let multiplier = if class == "VehicleSeat" || world::is_a(ctx, candidate, "Seat") {
-            20.
-        } else if name == "HumanoidRootPart" {
-            10.
-        } else if name == "Torso" {
-            5.
-        } else {
-            1.
-        };
-        area = (area * 50.).floor() * multiplier;
-        if !area.is_finite() {
-            return Err(err("assembly root sort size exceeds finite range"));
-        }
-        let score = (anchored, !massless, priority, area);
+        let score = rank(candidate)?;
         match best {
             None => {
                 best = Some(score);

@@ -143,31 +143,47 @@ struct SyncLog {
     /// Position of `ids[0]`.
     start: u64,
     ids: Vec<Box<str>>,
+    // Only a pose setter can promise that shape and assembly rank did not
+    // change. One bit per entry, not a new field on every world instance.
+    poses: Vec<u64>,
     /// Last position handed out: an id logged before it is not repeated after it.
     handed_out: u64,
 }
 
 const SYNC_LOG_LIMIT: usize = 32_768;
+// Trimming half the log must drop whole words of pose flags.
+const _: () = assert!(SYNC_LOG_LIMIT % 128 == 0);
 
 impl SyncLog {
     fn end(&self) -> u64 {
         self.start + self.ids.len() as u64
     }
-    fn record(&mut self, id: &str) {
+    fn record(&mut self, id: &str, pose: bool) {
         if self.end() > self.handed_out && self.ids.last().map(|last| last.as_ref()) == Some(id) {
+            if !pose {
+                let i = self.ids.len() - 1;
+                self.poses[i / 64] &= !(1 << (i % 64));
+            }
             return;
         }
         if self.ids.len() >= SYNC_LOG_LIMIT {
             let dropped = SYNC_LOG_LIMIT / 2;
             self.ids.drain(..dropped);
+            self.poses.drain(..dropped / 64);
             self.start += dropped as u64;
         }
+        let i = self.ids.len();
+        if i % 64 == 0 {
+            self.poses.push(0);
+        }
+        self.poses[i / 64] |= u64::from(pose) << (i % 64);
         self.ids.push(id.into());
     }
     /// A change the log cannot name: every earlier position becomes unreadable.
     fn reset(&mut self) {
         self.start = self.end() + 1;
         self.ids = Vec::new();
+        self.poses = Vec::new();
     }
 }
 
@@ -187,13 +203,14 @@ const TAG_INDEX_MAX_DIRTY: usize = 65_536;
 
 struct ChangeLog {
     ids: Vec<Box<str>>,
+    poses: Vec<bool>,
     overflow: bool,
 }
 
 impl Default for ChangeLog {
     // A new or copied map has no history: the first reader rebuilds.
     fn default() -> Self {
-        Self { ids: Vec::new(), overflow: true }
+        Self { ids: Vec::new(), poses: Vec::new(), overflow: true }
     }
 }
 
@@ -442,9 +459,12 @@ impl NodeMap {
     }
     /// A mutation of one node: also noted in the change log.
     fn bump_epoch_for(&mut self, id: &str) {
+        self.record_write(id, false);
+    }
+    fn record_write(&mut self, id: &str, pose: bool) {
         self.bump_epoch();
         if let Some(log) = self.sync_log.get_mut() {
-            log.record(id);
+            log.record(id, pose);
         }
         let tag_index = self.tag_index.get_mut();
         if let Some(index) = tag_index {
@@ -461,10 +481,12 @@ impl NodeMap {
             return;
         }
         if log.ids.len() >= CHANGE_LOG_LIMIT {
-            log.overflow = true;
-            log.ids = Vec::new();
+            *log = ChangeLog::default();
         } else if log.ids.last().map(|last| last.as_ref()) != Some(id) {
             log.ids.push(id.into());
+            log.poses.push(pose);
+        } else if !pose {
+            *log.poses.last_mut().unwrap() = false;
         }
     }
     /// Sparse voxels live outside the node payload. Notify readers of their
@@ -484,20 +506,19 @@ impl NodeMap {
             log.reset();
         }
         *self.tag_index.get_mut() = None;
-        let log = self.changes.get_mut();
-        log.overflow = true;
-        log.ids = Vec::new();
+        *self.changes.get_mut() = ChangeLog::default();
     }
     /// Nodes changed since the last call, or `None` when the log cannot say
     /// (bulk changes, a copied map, or too many changes): rebuild everything.
     /// One consumer (the raycast cache) drains it.
-    pub(crate) fn take_changes(&self) -> Option<Vec<Box<str>>> {
+    pub(crate) fn take_changes(&self) -> Option<impl Iterator<Item = (Box<str>, bool)> + use<>> {
         let mut log = self.changes.borrow_mut();
         let ids = std::mem::take(&mut log.ids);
+        let poses = std::mem::take(&mut log.poses);
         if std::mem::replace(&mut log.overflow, false) {
             return None;
         }
-        Some(ids)
+        Some(ids.into_iter().zip(poses))
     }
     /// The current end of this map's sync log, starting the log if it is off.
     pub(crate) fn sync_cursor(&self) -> SyncCursor {
@@ -506,6 +527,7 @@ impl NodeMap {
             id: NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             start: 0,
             ids: Vec::new(),
+            poses: Vec::new(),
             handed_out: 0,
         });
         log.handed_out = log.end();
@@ -515,13 +537,19 @@ impl NodeMap {
     /// False, without calling it, when the log cannot say: another map or log,
     /// a position already dropped, or a bulk change since.
     pub(crate) fn changes_since(&self, cursor: SyncCursor, mut visit: impl FnMut(&str)) -> bool {
+        self.changes_with_pose_since(cursor, |id, _| visit(id))
+    }
+    /// Like changes_since, with true only for exclusively pose-related writes.
+    pub(crate) fn changes_with_pose_since(&self, cursor: SyncCursor, mut visit: impl FnMut(&str, bool)) -> bool {
         let slot = self.sync_log.borrow();
         let Some(log) = slot.as_ref() else { return false };
         if log.id != cursor.0 || cursor.1 < log.start || cursor.1 > log.end() {
             return false;
         }
-        for id in &log.ids[(cursor.1 - log.start) as usize..] {
-            visit(id);
+        let start = (cursor.1 - log.start) as usize;
+        for (offset, id) in log.ids[start..].iter().enumerate() {
+            let i = start + offset;
+            visit(id, log.poses[i / 64] & (1 << (i % 64)) != 0);
         }
         true
     }
@@ -898,7 +926,6 @@ impl NodeMap {
         projected: crate::engine_world_projection::ProjectedNode,
     ) {
         self.note_header_write(id);
-        self.bump_epoch_for(id);
         self.note_mutation(id);
         if let Some(entry) = self
             .records
@@ -912,7 +939,6 @@ impl NodeMap {
     }
     pub(super) fn destroy_by_script(&mut self, id: &str) {
         self.note_header_write(id);
-        self.bump_epoch_for(id);
         self.note_mutation(id);
         if let Some(entry) = self.records.find_mut(self.hashes.hash_one(id), |entry| entry.id() == id) {
             Rc::make_mut(entry).destroy_by_script();
@@ -920,12 +946,12 @@ impl NodeMap {
     }
     pub(super) fn destroy_stub_in_place(&mut self, id: &str) -> bool {
         self.note_header_write(id);
-        self.bump_epoch_for(id);
         let is_stub = self
             .records
             .find(self.hashes.hash_one(id), |entry| entry.id() == id)
             .is_some_and(|entry| entry.is_stub());
         if !is_stub {
+            self.bump_epoch_for(id);
             return false;
         }
         self.note_mutation(id);
@@ -971,7 +997,6 @@ impl NodeMap {
     }
     pub fn get_mut(&mut self, id: &str) -> Option<&mut Node> {
         self.note_header_write(id);
-        self.bump_epoch_for(id);
         self.note_mutation(id);
         self.records
             .find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)
@@ -981,7 +1006,6 @@ impl NodeMap {
     /// cache bookkeeping as `get_mut`). False when `id` is unknown.
     pub fn detach_orphan(&mut self, id: &str) -> bool {
         self.note_header_write(id);
-        self.bump_epoch_for(id);
         self.note_mutation(id);
         match self.records.find_mut(self.hashes.hash_one(id), |entry| entry.id() == id) {
             Some(entry) => {
@@ -996,19 +1020,19 @@ impl NodeMap {
     /// shared form plus this data, instead of a full wrapper. Same cache
     /// bookkeeping as `get_mut`.
     pub fn data_mut(&mut self, id: &str) -> Option<&mut super::NodeData> {
-        self.bump_epoch_for(id);
         self.note_mutation(id);
         self.records
             .find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)
             .map(|entry| Rc::make_mut(entry).data_mut())
     }
-    /// `data_mut` for a pose write (CFrame, C0/C1, Transform and the like),
-    /// which changes neither the hierarchy, the class nor the lifecycle: only
+    /// Only for pose, velocity and private pending-motor writes. The change
+    /// log relies on these leaving geometry, rank and joint references alone.
+    /// They change neither the hierarchy, the class nor the lifecycle: only
     /// the change logs move. The child index, children and class caches stay
     /// valid; marking them for every animated joint every frame was a tenth of
     /// an animated game's frame.
     pub fn pose_data_mut(&mut self, id: &str) -> Option<&mut super::NodeData> {
-        self.bump_epoch_for(id);
+        self.record_write(id, true);
         self.records
             .find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)
             .map(|entry| Rc::make_mut(entry).data_mut())
@@ -1164,6 +1188,7 @@ impl NodeMap {
         }
     }
     fn note_mutation(&mut self, id: &str) {
+        // General writes advance the epoch and feed both logs exactly once.
         self.bump_epoch_for(id);
         self.mark_child_index_dirty(id);
         let limit = MAX_ORPHAN_DIRTY_IDS.max(self.records.len() / 4);
@@ -2134,6 +2159,39 @@ impl NodeMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pose_log_keeps_full_edits_across_merging_trimming_and_resets() {
+        let mut map = NodeMap::default();
+        map.insert("p".into(), node("p", "root"));
+        let start = map.sync_cursor();
+        assert!(map.take_changes().is_none());
+        map.pose_data_mut("p").unwrap();
+        map.data_mut("p").unwrap();
+        map.pose_data_mut("p").unwrap();
+        let second = map.sync_cursor();
+        map.pose_data_mut("p").unwrap();
+        let mut poses = Vec::new();
+        assert!(map.changes_with_pose_since(start, |_, pose| poses.push(pose)));
+        assert_eq!(poses, [false, true]);
+        assert_eq!(map.take_changes().unwrap().collect::<Vec<_>>(), [(Box::from("p"), false)]);
+        assert!(map.changes_with_pose_since(second, |_, pose| assert!(pose)));
+        for i in 0..SYNC_LOG_LIMIT {
+            map.record_write(if i % 2 == 0 { "q" } else { "p" }, i % 3 == 0);
+        }
+        assert!(!map.changes_with_pose_since(start, |_, _| panic!("stale cursor")));
+        assert!(map.take_changes().is_none());
+        let end = map.sync_cursor();
+        let mut i = SYNC_LOG_LIMIT - 129;
+        assert!(map.changes_with_pose_since((end.0, end.1 - 129), |_, pose| {
+            assert_eq!(pose, i % 3 == 0);
+            i += 1;
+        }));
+        assert_eq!(i, SYNC_LOG_LIMIT);
+        map.bump_epoch_all();
+        assert!(!map.changes_with_pose_since(end, |_, _| panic!("reset cursor")));
+        assert!(map.take_changes().is_none());
+    }
 
     fn node(id: &str, parent: &str) -> Node {
         Node {

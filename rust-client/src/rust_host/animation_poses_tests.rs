@@ -178,6 +178,32 @@ fn explicit_part_targets_follow_the_live_incoming_joint() {
 }
 
 #[test]
+fn steady_face_channels_respect_external_edits_and_release_only_their_values() {
+    let (lua, ctx) = setup();
+    let mut value = clip(2.);
+    for i in 0..2 {
+        value["keyframes"][i]["number_poses"] =
+            json!([{"path":["Head","FaceControls","JawDrop"],"value":0.5,"weight":1.},
+                   {"path":["Head","FaceControls","JawLeft"],"value":0.,"weight":1.}]);
+    }
+    complete(&lua, "test", value);
+    lua.load(r#"
+        head = Instance.new("MeshPart", rig)
+        head.Name = "Head"
+        face = Instance.new("FaceControls", head)
+        track:Play(0, 1, 0)
+    "#).exec().unwrap();
+    for _ in 0..3 {
+        step(&lua, &ctx, 0.);
+    }
+    lua.load("assert(face.JawDrop == .5 and face.JawLeft == 0); face.JawLeft = 1").exec().unwrap();
+    step(&lua, &ctx, 0.);
+    lua.load("assert(face.JawLeft == 0); face.JawLeft = .25; track:Stop(0)").exec().unwrap();
+    step(&lua, &ctx, 0.);
+    lua.load("assert(face.JawDrop == 0 and face.JawLeft == .25)").exec().unwrap();
+}
+
+#[test]
 fn face_target_changes_redirect_only_numeric_channels() {
     let (lua, ctx) = setup();
     let mut value = clip(4.);

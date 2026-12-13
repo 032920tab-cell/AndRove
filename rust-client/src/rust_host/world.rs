@@ -4154,6 +4154,31 @@ pub fn get_property(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
     get_property_from_world(&ctx.borrow(), id, key)
 }
 
+/// A numeric facial channel is a plain float, not an enum or a derived
+/// property. Read an override or a local constructor value without walking
+/// the API hierarchy for every zero-valued channel of every animated head.
+/// Keep projected, missing and non-channel reads on the normal path.
+pub(crate) fn face_number(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<f64>> {
+    let w = ctx.borrow();
+    if let Some(entry) = w.nodes.entry(id).filter(|e| e.class_name() == "FaceControls") {
+        if super::reflection::property("FaceControls", key)
+            .is_some_and(|(class, property)| class.name == "FaceControls" && property.type_name == "float")
+        {
+            let value = if let Some(node) = entry.full_node() {
+                node.local_overrides.get(key).or_else(|| {
+                    (node.projected.is_none() && !node.server_owned).then(|| node.properties.get(key)).flatten()
+                })
+            } else {
+                entry.overlay_data().and_then(|data| data.local_overrides.get(key))
+            };
+            if let Some(number) = value.and_then(Json::as_f64) {
+                return Ok(Some(number));
+            }
+        }
+    }
+    Ok(get_property_from_world(&w, id, key)?.as_f64())
+}
+
 /// What the world itself holds for `key` on this instance, never a class default: the
 /// value a script set here, and the value the instance was made or received with.
 pub(crate) fn stored_parts(world: &World, id: &str, key: &str) -> (Option<Json>, Option<Json>) {

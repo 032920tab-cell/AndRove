@@ -1,5 +1,87 @@
 //! Rooted kinematics. Unchanged branches keep their observed offsets.
 use super::*;
+use crate::rust_host::geometry;
+
+type InputMap<T> = HashMap<Box<str>, T, foldhash::fast::RandomState>;
+// A cache miss must not prevent a large assembly from being solved. Bound
+// retained keys independently of the per-batch validation limit.
+const CACHE_PARTS: usize = 1024;
+const CACHE_ID_BYTES: usize = 128;
+
+/// Per VM and world. Only the simulation flush reuses inputs across frames:
+/// an offset edit or an in-progress server receipt always reads current data.
+#[derive(Default)]
+pub(super) struct Inputs {
+    cursor: Option<world::SyncCursor>,
+    sockets: InputMap<Frame>,
+    endpoints: InputMap<[Option<Rc<str>>; 2]>,
+    scores: InputMap<geometry::RootScore>,
+}
+
+impl Inputs {
+    pub(super) fn refresh(&mut self, ctx: &WorldRef) {
+        let w = ctx.borrow();
+        let nodes = &w.nodes;
+        let known = self.cursor.is_some_and(|cursor| {
+            nodes.changes_with_pose_since(cursor, |id, pose| {
+                self.sockets.remove(id);
+                // CFrame, Transform and velocity don't affect a part's
+                // root rank. Size, name and every general write may.
+                if !pose {
+                    self.scores.remove(id);
+                    self.endpoints.remove(id);
+                }
+            })
+        });
+        if !known {
+            *self = Self::default();
+        }
+        self.cursor = Some(nodes.sync_cursor());
+    }
+
+    fn score(&mut self, ctx: &WorldRef, id: &str) -> mlua::Result<geometry::RootScore> {
+        if let Some(score) = self.scores.get(id) {
+            return Ok(*score);
+        }
+        let score = geometry::root_score(ctx, id)?;
+        if self.cursor.is_some() && id.len() <= CACHE_ID_BYTES && self.scores.len() < CACHE_PARTS {
+            self.scores.insert(id.into(), score);
+        }
+        Ok(score)
+    }
+
+    fn offset(&mut self, ctx: &WorldRef, id: &str) -> mlua::Result<Frame> {
+        if let Some(offset) = self.sockets.get(id) {
+            return Ok(*offset);
+        }
+        let offset = frame(ctx, id, "CFrame")?;
+        if self.cursor.is_some() && id.len() <= CACHE_ID_BYTES && self.sockets.len() < 2 * CACHE_PARTS {
+            self.sockets.insert(id.into(), offset);
+        }
+        Ok(offset)
+    }
+
+    fn attachment(&mut self, ctx: &WorldRef, id: &str, slot: usize) -> mlua::Result<Rc<str>> {
+        if let Some(attachment) = self.endpoints.get(id).and_then(|pair| pair[slot].as_ref()) {
+            return Ok(attachment.clone());
+        }
+        let key = ["Attachment0", "Attachment1"][slot];
+        let value = world::get_property(ctx, id, key)?;
+        let attachment: Rc<str> = value.as_str()
+            .or_else(|| value.get("$ref").and_then(Json::as_str))
+            .ok_or_else(|| err("AnimationConstraint attachment is unavailable"))?.into();
+        if self.cursor.is_some() && id.len() <= CACHE_ID_BYTES && attachment.len() <= CACHE_ID_BYTES {
+            if let Some(pair) = self.endpoints.get_mut(id) {
+                pair[slot] = Some(attachment.clone());
+            } else if self.endpoints.len() < CACHE_PARTS {
+                let mut pair = [None, None];
+                pair[slot] = Some(attachment.clone());
+                self.endpoints.insert(id.into(), pair);
+            }
+        }
+        Ok(attachment)
+    }
+}
 
 pub(super) type Edits = HashMap<String, serde_json::Map<String, Json>>;
 #[derive(Clone, Copy)]
@@ -15,18 +97,19 @@ pub(super) struct Prepared {
 
 // C0/C1 only expose the attachment's local CFrame. Rig sockets can sit
 // beneath several bones, so the solver needs their offsets in part space.
-fn socket_frame(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Frame> {
-    let mut node = world::ref_id(&world::get_property(ctx, id, key)?)
-        .ok_or_else(|| err("AnimationConstraint attachment is unavailable"))?;
-    let mut result = frame(ctx, &node, "CFrame")?;
+fn socket_frame(ctx: &WorldRef, id: &str, slot: usize, inputs: &mut Inputs) -> mlua::Result<Frame> {
+    let attachment = inputs.attachment(ctx, id, slot)?;
+    let mut node = std::borrow::Cow::Borrowed(attachment.as_ref());
+    let mut result = inputs.offset(ctx, &node)?;
+    let w = ctx.borrow();
     for _ in 0..256 {
-        let parent = ctx.borrow().nodes.live_parent(&node)
+        let parent = w.nodes.live_parent_str(&node)
             .ok_or_else(|| err("AnimationConstraint has no parent part"))?;
         if world::is_a(ctx, &parent, "BasePart") {
             return Ok(result);
         }
         if world::is_a(ctx, &parent, "Attachment") {
-            let mut offset = frame(ctx, &parent, "CFrame")?;
+            let mut offset = inputs.offset(ctx, &parent)?;
             if world::is_a(ctx, &parent, "Bone") {
                 offset = offset.mul(frame(ctx, &parent, "Transform").unwrap_or_else(|_| Frame::identity()))?;
             }
@@ -44,6 +127,17 @@ pub(super) fn relative(
     edits: &serde_json::Map<String, Json>,
     mode: Transforms,
 ) -> mlua::Result<Frame> {
+    relative_with_inputs(ctx, id, class, edits, mode, &mut Inputs::default())
+}
+
+fn relative_with_inputs(
+    ctx: &WorldRef,
+    id: &str,
+    class: &str,
+    edits: &serde_json::Map<String, Json>,
+    mode: Transforms,
+    inputs: &mut Inputs,
+) -> mlua::Result<Frame> {
     if class == "Motor" && world::get_property(ctx, id, "CurrentAngle")?.as_f64() != Some(0.) {
         return Err(err("legacy Motor angle solving is unavailable"));
     }
@@ -51,7 +145,7 @@ pub(super) fn relative(
         if let Some(v) = edits.get(key) {
             return Frame::decode(v);
         }
-        if key == "Transform" {
+        if key == "Transform" && !matches!(mode, Transforms::Targets) {
             if let Some(saved) = motor_state(ctx, id) {
                 let applied = matches!(mode, Transforms::Applied)
                     || matches!(mode, Transforms::Received) && saved["source"].as_u64() == Some(0);
@@ -60,12 +154,19 @@ pub(super) fn relative(
                 }
             }
         }
+        if key == "Transform" {
+            if let Some((p, r)) = world::local_fields(&ctx.borrow(), id)
+                .and_then(|fields| fields.packed_matrix("Transform"))
+            {
+                return Frame::from_cf(&CFrameValue::new(p, r));
+            }
+        }
         frame(ctx, id, key)
     };
     if class == "AnimationConstraint" {
         let target = get("Transform").unwrap_or_else(|_| Frame::identity());
-        return socket_frame(ctx, id, "Attachment0")?.mul(target)?
-            .mul(socket_frame(ctx, id, "Attachment1")?.inv());
+        return socket_frame(ctx, id, 0, inputs)?.mul(target)?
+            .mul(socket_frame(ctx, id, 1, inputs)?.inv());
     }
     let mut c0 = get("C0")?;
     if class == "Motor6D" {
@@ -75,11 +176,17 @@ pub(super) fn relative(
 }
 
 pub(super) fn part_write(ctx: &WorldRef, id: &str, next: Frame) -> Option<world::PoseWrite> {
+    // A solved part's own canonical override wins over the received frame.
+    // Compare it numerically without building a second JSON matrix. Equal
+    // frames still require the alias checks (a script may have edited one).
+    let moved = world::local_fields(&ctx.borrow(), id)
+        .and_then(|fields| fields.packed_frame())
+        .is_some_and(|(p, r)| p != next.p || roblox_orthonormalize(r) != next.r);
     let fields = part_fields(&next.value())
         .into_iter()
         .map(|(k, v)| (k.into(), v))
         .collect::<serde_json::Map<_, _>>();
-    let same = fields.iter().all(|(k, v)| {
+    let same = !moved && fields.iter().all(|(k, v)| {
         world::get_property(ctx, id, k).is_ok_and(|old| {
             if k == "CFrame" {
                 Frame::decode(&old).is_ok_and(|cf| cf == next)
@@ -101,88 +208,111 @@ pub(super) fn prepare(
     mode: Transforms,
     authoritative: &HashSet<String>,
 ) -> mlua::Result<Prepared> {
+    prepare_with_inputs(ctx, graph, edits, mode, authoritative, &mut Inputs::default())
+}
+
+pub(super) fn prepare_with_inputs(
+    ctx: &WorldRef,
+    graph: &Graph,
+    edits: &Edits,
+    mode: Transforms,
+    authoritative: &HashSet<String>,
+    inputs: &mut Inputs,
+) -> mlua::Result<Prepared> {
     if edits.len() > LIMIT {
         return Err(err("joint pose batch exceeds 4096 joints"));
     }
-    let mut roots = HashSet::new();
-    let mut assembly_roots = HashMap::new();
+    // One root per connected component. Keep the size for the batch limit,
+    // and collect member IDs in root order during the actual solve below.
+    let mut roots = Vec::new();
+    let mut covered = HashSet::<String, foldhash::fast::RandomState>::default();
     for edge in edits.keys().filter_map(|id| graph.edge(id)) {
         if let Some(error) = &edge.error {
             return Err(err(format!("joint pose unavailable: {error}")));
         }
-        if edge.active {
-            roots.insert(
-                graph
-                    .root_memoized(ctx, edge.a.as_deref().unwrap(), &mut assembly_roots)?
-                    .ok_or_else(|| err("joint root is unavailable"))?,
-            );
+        if !edge.active {
+            continue;
         }
+        let start = edge.a.as_deref().unwrap();
+        if covered.contains(start) {
+            continue;
+        }
+        if crate::rust_host::joint_graph::container(ctx, start, false)?.is_none() {
+            return Err(err("joint root is unavailable"));
+        }
+        let members = graph.connected(start, true)?;
+        let root = geometry::choose_root(ctx, &members, start, |part| inputs.score(ctx, part))?;
+        roots.push((root, members.len() + 1));
+        covered.insert(start.to_owned());
+        covered.extend(members);
     }
-    let mut roots = roots.into_iter().collect::<Vec<_>>();
-    roots.sort();
+    roots.sort_unstable();
     let mut writes = Vec::new();
-    let mut all = Vec::new();
-    for root in roots {
-        let mut members = graph.connected(&root, true)?;
-        members.push(root.clone());
-        if all.len() + members.len() > LIMIT {
+    let mut all = Vec::with_capacity(covered.len().min(LIMIT));
+    for (root, count) in roots {
+        if all.len() + count > LIMIT {
             return Err(err("joint pose batch exceeds 4096 parts"));
         }
-        let old = members
-            .iter()
-            .filter_map(|id| frame(ctx, id, "CFrame").ok().map(|f| (id.clone(), f)))
-            .collect::<HashMap<_, _>>();
+        // No writes are applied until the whole batch has succeeded. Only
+        // unchanged branches need their old poses; animated edges use the
+        // target instead. Carry the solved pose directly to its children.
         let previous = |id: &str| {
-            old.get(id)
-                .copied()
-                .ok_or_else(|| err(format!("joint branch CFrame is unavailable for {id}")))
+            frame(ctx, id, "CFrame")
+                .map_err(|_| err(format!("joint branch CFrame is unavailable for {id}")))
         };
-        let mut posed = HashMap::from([(root.clone(), previous(&root)?)]);
-        let mut moved = HashMap::from([(root.clone(), false)]);
-        let mut queue = VecDeque::from([root]);
-        while let Some(parent) = queue.pop_front() {
-            for index in graph.incident.get(&parent).into_iter().flatten() {
+        covered.remove(&root);
+        let mut queue = VecDeque::from([(root.as_str(), previous(&root)?, false)]);
+        while let Some((parent, pose, moved)) = queue.pop_front() {
+            let mut old_inverse = None;
+            for index in graph.incident.get(parent).into_iter().flatten() {
                 let edge = &graph.edges[*index];
                 if !edge.active || !edge.rigid {
                     continue;
                 }
-                let child = if edge.a.as_deref() == Some(&parent) {
-                    edge.b.as_ref().unwrap()
+                let forward = edge.a.as_deref() == Some(parent);
+                let child = if forward {
+                    edge.b.as_deref().unwrap()
                 } else {
-                    edge.a.as_ref().unwrap()
+                    edge.a.as_deref().unwrap()
                 };
-                if posed.contains_key(child) {
+                let Some(member) = covered.take(child) else {
                     continue;
-                }
+                };
+                all.push(member);
                 let dirty = edits.get(&edge.id);
-                let moving = !authoritative.contains(child) && (dirty.is_some() || moved[&parent]);
+                let moving = !authoritative.contains(child) && (dirty.is_some() || moved);
                 let next = if !moving {
                     previous(child)?
                 } else {
                     let relative = if let Some(fields) = dirty {
-                        let r = relative(ctx, &edge.id, &edge.class, fields, mode)?;
-                        if edge.a.as_deref() == Some(&parent) {
+                        let r = relative_with_inputs(ctx, &edge.id, &edge.class, fields, mode, inputs)?;
+                        if forward {
                             r
                         } else {
                             r.inv()
                         }
                     } else {
-                        previous(&parent)?.inv().mul(previous(child)?)?
+                        let inverse = match old_inverse {
+                            Some(inverse) => inverse,
+                            None => *old_inverse.insert(previous(parent)?.inv()),
+                        };
+                        inverse.mul(previous(child)?)?
                     };
-                    posed[&parent].mul(relative)?
+                    pose.mul(relative)?
                 };
                 if moving {
                     if let Some(write) = part_write(ctx, child, next) {
                         writes.push(write);
                     }
                 }
-                posed.insert(child.clone(), next);
-                moved.insert(child.clone(), moving);
-                queue.push_back(child.clone());
+                queue.push_back((child, next, moving));
             }
         }
-        all.extend(members);
+        // Match Graph::connected's breadth-first order, followed by the
+        // root, for actor journals and immediate C0/C1 commands.
+        all.push(root);
     }
+    debug_assert!(covered.is_empty());
     Ok(Prepared {
         writes,
         members: all,

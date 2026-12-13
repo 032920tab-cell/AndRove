@@ -2463,4 +2463,20 @@ fn cached_strict_cull_gives_fast_cull_parts_answer_before_and_after_changes() {
         )
         .unwrap();
     compare(&world);
+    // Pose-only paths, followed by a mixed write in each order. Always
+    // compare the cached answer to an independently recomputed query.
+    for name in ["mesh", "wedge", "late", "bad_shape", "block"] {
+        world.nodes.pose_data_mut(name).unwrap().local_overrides.write_frame([9., 0., 0.], tilted);
+    }
+    compare(&world);
+    world.nodes.pose_data_mut("mesh").unwrap().local_overrides.write_frame([0., 0., 0.], id);
+    world.nodes.data_mut("mesh").unwrap().local_overrides.insert_ref("Size", &size(31., 2., 2.));
+    world.nodes.data_mut("block").unwrap().local_overrides.insert_ref("CollisionGroup", &json!("Other"));
+    world.nodes.pose_data_mut("block").unwrap().local_overrides.write_frame([0., 0., 0.], id);
+    compare(&world);
+    // Invalid rotations and newly arrived mesh geometry must restore fallback.
+    world.nodes.pose_data_mut("wedge").unwrap().local_overrides.write_frame([0.; 3], [0.; 9]);
+    world.nodes.data_mut("mesh").unwrap().local_overrides.insert_ref("CollisionGeometry", &json!({}));
+    world.nodes.pose_data_mut("mesh").unwrap().local_overrides.write_frame([1.; 3], id);
+    compare(&world);
 }

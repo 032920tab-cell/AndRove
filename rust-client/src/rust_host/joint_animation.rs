@@ -17,7 +17,9 @@ pub(crate) fn apply(
     let state = state(lua, ctx)?;
     let mut writes = Vec::new();
     let mut motors = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::<&str, foldhash::fast::RandomState>::with_capacity_and_hasher(
+        targets.len(), Default::default(),
+    );
     for (id, cf) in targets {
         if !seen.insert(id) {
             return Err(err("duplicate animation target"));
@@ -28,17 +30,33 @@ pub(crate) fn apply(
             return Err(err("animation target must be Motor6D, Bone or AnimationConstraint"));
         }
         let target = Frame::from_cf(cf)?;
-        let old = world::get_property(ctx, id, "Transform").unwrap_or(Json::Null);
-        if Frame::decode(&old).is_ok_and(|v| v == target) {
-            continue;
+        // Keep unmodified animation targets numerical. A changed motor
+        // still remembers its exact old value until the simulation flush.
+        let packed = world::local_fields(&ctx.borrow(), id)
+            .and_then(|f| f.packed_matrix("Transform"));
+        if let Some((p, r)) = packed {
+            let old = CFrameValue::new(p, r);
+            if Frame::from_cf(&old).is_ok_and(|v| v == target) {
+                continue;
+            }
+            if motor {
+                let applied = motor_field(ctx, id, "applied").unwrap_or_else(|| encode_frame(&old));
+                motors.push((id.clone(), applied));
+            }
+        } else {
+            let old = world::get_property(ctx, id, "Transform").unwrap_or(Json::Null);
+            if Frame::decode(&old).is_ok_and(|v| v == target) {
+                continue;
+            }
+            if motor {
+                motors.push((id.clone(), motor_field(ctx, id, "applied").unwrap_or(old)));
+            }
         }
-        if motor {
-            let applied = motor_field(ctx, id, "applied").unwrap_or(old);
-            motors.push((id.clone(), applied));
-        }
+        let mut fields = serde_json::Map::with_capacity(1);
+        fields.insert("Transform".into(), target.json());
         writes.push(world::PoseWrite {
             id: id.clone(),
-            fields: serde_json::Map::from_iter([("Transform".into(), target.json())]),
+            fields,
         });
     }
     if writes.is_empty() {
@@ -68,20 +86,16 @@ pub(crate) fn apply(
     for (id, applied) in motors {
         // A private property, never a header field: keep the record's header
         // (and every rig cached against it) as it was.
+        let mut marker = serde_json::Map::with_capacity(3);
+        marker.insert("applied".into(), applied);
+        marker.insert("pending".into(), Json::Bool(true));
+        marker.insert("source".into(), Json::from(0));
         ctx.borrow_mut()
             .nodes
-            .data_mut(&id)
+            .pose_data_mut(&id)
             .unwrap()
             .properties
-            .insert(
-                MOTOR.into(),
-                serde_json::Map::from_iter([
-                    ("applied".to_owned(), applied),
-                    ("pending".to_owned(), Json::Bool(true)),
-                    ("source".to_owned(), Json::from(0)),
-                ])
-                .into(),
-            );
+            .insert(MOTOR.into(), Json::Object(marker));
         state.borrow_mut().pending.insert(id);
     }
     world::pose_events(lua, ctx, changes)

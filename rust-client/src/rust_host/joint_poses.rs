@@ -165,7 +165,7 @@ fn target(lua: &Lua, ctx: &WorldRef, id: &str, target: Frame) -> mlua::Result<()
     )?;
     ctx.borrow_mut()
         .nodes
-        .get_mut(id)
+        .pose_data_mut(id)
         .unwrap()
         .properties
         .insert(
@@ -213,13 +213,24 @@ fn report(ctx: &WorldRef, ids: &HashSet<String>, error: mlua::Error) {
         rows.push(json!({"operation":"joint_pose_batch","joints":ids,"error":error.to_string()}));
     }
 }
-fn batch(ctx: &WorldRef, graph: &Graph, ids: &HashSet<String>) -> mlua::Result<Prepared> {
+fn batch(
+    ctx: &WorldRef,
+    graph: &Graph,
+    ids: &HashSet<String>,
+    inputs: &mut solver::Inputs,
+) -> mlua::Result<Prepared> {
+    // The graph already resolved IsKinematic and endpoint activity for
+    // this flush. Keep inactive/error edges in the batch as before.
     let edits = ids
         .iter()
-        .filter(|id| drives_pose(ctx, id))
+        .filter(|id| graph.edge(id).map_or_else(
+            || drives_pose(ctx, id),
+            |edge| edge.rigid && edge.class != "WeldConstraint",
+        ))
         .map(|id| (id.clone(), serde_json::Map::new()))
         .collect();
-    solver::prepare(ctx, graph, &edits, Transforms::Targets, &HashSet::new())
+    inputs.refresh(ctx);
+    solver::prepare_with_inputs(ctx, graph, &edits, Transforms::Targets, &HashSet::new(), inputs)
 }
 pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let state = state(lua, ctx)?;
@@ -250,7 +261,7 @@ pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         return Ok(());
     }
     let result = (|| {
-        let prepared = batch(ctx, &graph, &ids)?;
+        let prepared = batch(ctx, &graph, &ids, &mut state.borrow_mut().inputs)?;
         let command = if world::uses_actor_namespace(ctx) {
             let mut keys = ids.iter().cloned().collect::<Vec<_>>();
             keys.sort();

@@ -1258,10 +1258,11 @@ impl Graph {
             return Ok(Vec::new());
         }
         let mut result = Vec::new();
-        let mut seen = HashSet::from([id.to_owned()]);
-        let mut queue = VecDeque::from([id.to_owned()]);
+        let mut seen = HashSet::<&str, foldhash::fast::RandomState>::default();
+        seen.insert(id);
+        let mut queue = VecDeque::from([id]);
         while let Some(next) = queue.pop_front() {
-            for index in self.incident.get(&next).into_iter().flatten() {
+            for index in self.incident.get(next).into_iter().flatten() {
                 let e = &self.edges[*index];
                 if !e.rigid {
                     continue;
@@ -1278,16 +1279,16 @@ impl Graph {
                 if !e.active {
                     continue;
                 }
-                let other = if e.a.as_ref() == Some(&next) {
+                let other = if e.a.as_deref() == Some(next) {
                     e.b.as_ref()
                 } else {
                     e.a.as_ref()
                 };
                 if let Some(other) = other {
-                    if seen.insert(other.clone()) {
+                    if seen.insert(other) {
                         result.push(other.clone());
                         if recursive {
-                            queue.push_back(other.clone());
+                            queue.push_back(other);
                         }
                     }
                 }
@@ -1375,28 +1376,6 @@ impl Graph {
             return Ok(None);
         }
         geometry::mass_assembly_root(ctx, &self.connected(id, true)?, id).map(Some)
-    }
-    /// `root`, remembering the answer for every part of the assembly: the root depends
-    /// only on the assembly's part set, so later parts of it skip the assembly walk.
-    pub fn root_memoized(
-        &self,
-        ctx: &WorldRef,
-        id: &str,
-        memo: &mut HashMap<String, String>,
-    ) -> mlua::Result<Option<String>> {
-        if container(ctx, id, false)?.is_none() {
-            return Ok(None);
-        }
-        if let Some(root) = memo.get(id) {
-            return Ok(Some(root.clone()));
-        }
-        let members = self.connected(id, true)?;
-        let root = geometry::mass_assembly_root(ctx, &members, id)?;
-        for member in members {
-            memo.insert(member, root.clone());
-        }
-        memo.insert(id.to_owned(), root.clone());
-        Ok(Some(root))
     }
 }
 

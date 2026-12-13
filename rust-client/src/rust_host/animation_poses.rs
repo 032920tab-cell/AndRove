@@ -450,10 +450,7 @@ fn current_is(ctx: &WorldRef, id: &str, frame: &CFrameValue) -> bool {
     })
 }
 fn current_number_is(ctx: &WorldRef, id: &str, key: &str, expected: f64) -> bool {
-    world::get_property(ctx, id, key)
-        .ok()
-        .and_then(|value| value.as_f64())
-        .is_some_and(|value| value == expected)
+    world::face_number(ctx, id, key).is_ok_and(|v| v == Some(expected))
 }
 struct Plan {
     ik: ik::Results,
@@ -477,27 +474,32 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
     // references still hold without reading each one again (every joint of every rig
     // decoded its references on every frame).
     let now = ctx.borrow().nodes.sync_cursor();
+    // The cursor precedes *all* writes, including the engine's and those
+    // from callbacks. Failed plans never establish new ownership.
+    let mut touched: FrameMap<Box<str>, ()> = FrameMap::default();
+    let mut numbers_known = false;
     let refs_hold: FrameMap<String, ()> = match store.animation_poses.refs_cursor.replace(Some(now)) {
         Some(prev) if !cache.is_empty() => {
-            let mut watched: FrameMap<&str, Vec<&str>> = FrameMap::default();
-            for (animator, entry) in cache.iter() {
-                if entry.refs_checked == Some(prev) {
-                    for (id, _, _) in &entry.refs {
-                        watched.entry(id.as_str()).or_default().push(animator.as_str());
+            // Pose batches cannot edit Part0/1 or Attachment0/1. In an
+            // animating rig this usually leaves no references to recheck.
+            let mut overflow = false;
+            let known = ctx.borrow().nodes.changes_with_pose_since(prev, |id, pose| {
+                if !pose && !overflow && !touched.contains_key(id) {
+                    if touched.len() >= 1024 || id.len() > 128 {
+                        overflow = true;
+                        return;
                     }
-                }
-            }
-            let mut touched: FrameMap<&str, ()> = FrameMap::default();
-            let known = ctx.borrow().nodes.changes_since(prev, |id| {
-                if let Some(animators) = watched.get(id) {
-                    touched.extend(animators.iter().map(|a| (*a, ())));
+                    touched.insert(id.into(), ());
                 }
             });
-            if known {
+            if known && !overflow {
+                numbers_known = store.animation_poses.last_error.is_none();
                 cache
                     .iter()
-                    .filter(|(animator, entry)| {
-                        entry.refs_checked == Some(prev) && !touched.contains_key(animator.as_str())
+                    .filter(|(_, entry)| {
+                        entry.refs_checked == Some(prev)
+                            && (touched.is_empty()
+                                || !entry.refs.iter().any(|(id, _, _)| touched.contains_key(id.as_str())))
                     })
                     .map(|(animator, _)| (animator.clone(), ()))
                     .collect()
@@ -633,10 +635,15 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
         .iter()
         .map(|(id, f)| (id.clone(), f.clone()))
         .collect::<Vec<_>>();
-    let mut numbers = desired_numbers
-        .iter()
-        .map(|((id, key), value)| (id.clone(), key.clone(), *value))
-        .collect::<Vec<_>>();
+    let mut numbers = Vec::new();
+    for (pair @ (id, key), value) in &desired_numbers {
+        if numbers_known && !touched.contains_key(id.as_str())
+            && store.animation_poses.owned_numbers.get(pair) == Some(value)
+        {
+            continue;
+        }
+        numbers.push((id.clone(), key.clone(), *value));
+    }
     // Release only values still owned by the last evaluation. Later script
     // writes and replacement received poses must survive stopping the track.
     for (id, frame) in &store.animation_poses.owned {
@@ -647,8 +654,8 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
             targets.push((id.clone(), store.animation_poses.ik.rest(id).unwrap_or_else(identity)));
         }
     }
-    for ((id, key), value) in &store.animation_poses.owned_numbers {
-        if !desired_numbers.contains_key(&(id.clone(), key.clone()))
+    for (pair @ (id, key), value) in &store.animation_poses.owned_numbers {
+        if !desired_numbers.contains_key(pair)
             && current_number_is(ctx, id, key, *value)
             && ctx.borrow().nodes.get(id).is_some_and(|n| !n.destroyed)
         {
@@ -688,7 +695,7 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         // writes below each go to a different (FaceControls, property) pair.
         let mut current = Vec::with_capacity(plan.numbers.len());
         for (id, key, _) in &plan.numbers {
-            let Some(value) = world::get_property(ctx, id, key)?.as_f64() else {
+            let Some(value) = world::face_number(ctx, id, key)? else {
                 return Err(err("animated FaceControls property must be numeric"));
             };
             current.push(value);

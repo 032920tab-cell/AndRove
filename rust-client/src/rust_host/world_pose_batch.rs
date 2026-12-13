@@ -127,26 +127,36 @@ fn commit_pose(
         (16_384, 8 * 1024 * 1024)
     };
     let mut seen = std::collections::HashSet::<&String, foldhash::fast::RandomState>::default();
-    let mut changed = Vec::new();
-    let mut rows = Vec::new();
+    let mut changed = Vec::with_capacity(writes.len());
+    let mut rows = if actor {
+        Vec::new()
+    } else {
+        Vec::with_capacity(writes.iter().map(|w| w.fields.len()).sum::<usize>().min(max_rows))
+    };
     let mut actor_writes = Vec::new();
     let multiple = writes.len() > 1;
+    if multiple {
+        seen.reserve(writes.len());
+    }
     for write in writes.iter_mut() {
         if multiple && !seen.insert(&write.id) {
             return Err(error("duplicate pose batch target"));
         }
-        // Validate against a temporary Node: caching a wrapper here would
-        // expand every moved received part.
-        world
-            .nodes
-            .with_node(&write.id, |node| -> mlua::Result<()> {
-            if node.destroyed {
+        // A second pose usually replaces existing overrides. Read the header
+        // and compare those fields in place; expanding an overlay would copy
+        // the entire previous transform and any private motor data.
+        let entry = world.nodes.entry(&write.id)
+            .ok_or_else(|| error("pose batch target is unavailable"))?;
+        {
+            if entry.destroyed() {
                 return Err(error("pose batch target is unavailable"));
             }
             if write.fields.is_empty() || write.fields.len() > 6 {
                 return Err(error("invalid pose batch fields"));
             }
-            let chain = class_chain(&node.class_name);
+            let class = entry.class_name();
+            let chain = class_chain(class);
+            let overlay = entry.overlay_data();
             let model = chain.iter().any(|c| c == "Model");
             let part = chain.iter().any(|c| c == "BasePart");
             let camera = chain.iter().any(|c| c == "Camera");
@@ -177,10 +187,10 @@ fn commit_pose(
                     "WorldPivot" | EXPLICIT_PIVOT => model,
                     "CFrame" => part || camera || attachment,
                     "Axis" | "SecondaryAxis" => attachment,
-                    "Transform" => matches!(node.class_name.as_str(), "Bone" | "Motor6D" | "AnimationConstraint"),
+                    "Transform" => matches!(class, "Bone" | "Motor6D" | "AnimationConstraint"),
                     "C0" | "C1" => {
-                        !super::super::joint_graph::offset_joint(&node.class_name)
-                            && super::super::joint_graph::rigid_class(&node.class_name)
+                        !super::super::joint_graph::offset_joint(class)
+                            && super::super::joint_graph::rigid_class(class)
                     }
                     "CoordinateFrame"
                     | "FieldOfView"
@@ -222,23 +232,13 @@ fn commit_pose(
                     let cf = value
                         .get("$cframe")
                         .ok_or_else(|| error("pose field requires a CFrame"))?;
-                    for (name, count) in [("position", 3), ("rotation", 9)] {
-                        if attachment
-                            && key == "CFrame"
-                            && name == "rotation"
-                            && cf.get("rotation").is_none()
-                        {
-                            continue;
-                        }
-                        if cf.get(name).and_then(Json::as_array).is_none_or(|v| {
-                            v.len() != count
-                                || v.iter().any(|n| {
-                                    n.as_f64()
-                                        .is_none_or(|f| !f.is_finite() || f.abs() > f32::MAX as f64)
-                                })
-                        }) {
-                            return Err(mlua::Error::RuntimeError(format!("pose field {key} requires a complete finite CFrame")));
-                        }
+                    // non_finite_cframe already checked dimensions, numbers
+                    // and range. Its only exception is a missing rotation
+                    // on CFrame; only an attachment can accept that shorthand.
+                    if key == "CFrame" && !cf.get("rotation").is_some_and(Json::is_array)
+                        && !(attachment && cf.get("rotation").is_none())
+                    {
+                        return Err(mlua::Error::RuntimeError(format!("pose field {key} requires a complete finite CFrame")));
                     }
                 } else if value
                     .get("$vector3")
@@ -254,8 +254,9 @@ fn commit_pose(
                     return Err(error("pose field requires a finite Vector3"));
                 }
                 if key != EXPLICIT_PIVOT
-                    && !node_property_is(node, key, value)
                     && !(cframe_only && matches!(key.as_str(), "Position" | "Orientation" | "Rotation"))
+                    && !overlay.and_then(|data| data.local_overrides.matches(key, value))
+                        .unwrap_or_else(|| entry.with_node(|node| node_property_is(node, key, value)))
                 {
                     changed.push((write.id.clone(), key.clone()));
                 }
@@ -273,11 +274,9 @@ fn commit_pose(
                 }
             }
             if actor && command.is_none() {
-                actor_writes.push(json!({"id":write.id,"fields":write.fields,"_base_local_revision":node.local_revision}));
+                actor_writes.push(json!({"id":write.id,"fields":write.fields,"_base_local_revision":entry.local_revision()}));
             }
-            Ok(())
-        })
-            .unwrap_or_else(|| Err(error("pose batch target is unavailable")))?;
+        }
     }
     if actor && (!writes.is_empty() || command.is_some()) {
         rows.push(command.unwrap_or_else(
@@ -485,6 +484,17 @@ mod tests {
                 assert_eq!(rows[0]["value"], position);
             }
         }
+    }
+
+    #[test]
+    fn missing_or_malformed_rotation_is_not_a_part_pose() {
+        let ctx = setup();
+        for v in [json!({"position":[0.,0.,0.]}), json!({"position":[0.,0.,0.],"rotation":null})] {
+            let mut p = write("part");
+            p.fields["CFrame"]["$cframe"] = v;
+            assert!(apply_pose_batch(&ctx, [p], false).is_err());
+        }
+        assert!(ctx.borrow().effects.get("mutations").is_none());
     }
 
     #[test]
