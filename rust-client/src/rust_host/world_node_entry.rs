@@ -215,19 +215,6 @@ pub fn projected_parent_matches_opt(projected: &ProjectedNode, expected: Option<
     }
 }
 
-#[inline]
-fn projected_parent_cow(projected: &ProjectedNode) -> Option<Cow<'_, str>> {
-    if let ReadOnlyField::Value(raw_parent) = projected.raw().parent() {
-        if projected.parent_matches(raw_parent) {
-            return Some(Cow::Borrowed(raw_parent));
-        }
-    }
-    match projected.parent() {
-        ReadOnlyField::Value(value) => Some(Cow::Owned(value)),
-        ReadOnlyField::Missing | ReadOnlyField::Null => None,
-    }
-}
-
 #[derive(Clone)]
 pub struct NodeEntry {
     node: Slot,
@@ -457,13 +444,22 @@ impl NodeEntry {
     }
     #[inline]
     pub fn parent_str(&self) -> Option<Cow<'_, str>> {
+        self.parent_ref().map(Cow::Borrowed)
+    }
+    /// Both local parents and projected service-root fallbacks live at
+    /// least as long as this entry. No temporary String is necessary.
+    #[inline]
+    pub fn parent_ref(&self) -> Option<&str> {
         if let Some(node) = self.node.full() {
-            return node.parent.as_deref().map(Cow::Borrowed);
+            return node.parent.as_deref();
         }
         if self.node.flags() & ANY_DETACHED != 0 {
             return None;
         }
-        projected_parent_cow(self.projected.as_ref().unwrap())
+        match self.projected.as_ref().unwrap().parent_str() {
+            ReadOnlyField::Value(parent) => Some(parent),
+            ReadOnlyField::Missing | ReadOnlyField::Null => None,
+        }
     }
     pub fn parent(&self) -> Option<String> {
         self.parent_str().map(Cow::into_owned)

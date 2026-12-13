@@ -1387,6 +1387,7 @@ enum FastCull {
 pub(crate) struct RayCache {
     ready: bool,
     epoch: u64,
+    groups: Option<Box<WorkspaceGroups>>,
     hasher: foldhash::fast::RandomState,
     index: hashbrown::HashTable<u32>,
     parts: Vec<CachedPart>,
@@ -1544,10 +1545,7 @@ impl RayCache {
     }
 
     fn prep(world: &world::World, id: &str) -> Option<(PartClass, RayPrep)> {
-        if !world.nodes.is_live(id) {
-            return None;
-        }
-        let class_name = world.nodes.class_name(id)?;
+        let class_name = world.nodes.live_class_name(id)?;
         let part_class = part_class_info(class_name);
         let fallback = Some((part_class, RayPrep::Fallback));
         match part_class {
@@ -2322,39 +2320,8 @@ impl<'a> CompiledFilter<'a> {
     }
 }
 
-#[inline]
-fn any_parent_cow<'w>(world: &'w world::World, cur: &str) -> Option<std::borrow::Cow<'w, str>> {
-    if !world.nodes.is_materialized(cur) {
-        let proj = world.nodes.projected(cur)?;
-        return match proj.parent_str() {
-            rove_client_core::world::ReadOnlyField::Value(p) => {
-                Some(std::borrow::Cow::Borrowed(p))
-            }
-            _ => None,
-        };
-    }
-    if world.nodes.projected(cur).is_none() {
-        return world
-            .nodes
-            .peek(cur)?
-            .parent
-            .as_deref()
-            .map(std::borrow::Cow::Borrowed);
-    }
-    world.nodes.parent(cur).flatten().map(std::borrow::Cow::Owned)
-}
-
-#[inline]
-fn live_parent_cow<'w>(
-    world: &'w world::World,
-    cur: &str,
-) -> Option<std::borrow::Cow<'w, str>> {
-    if !world.nodes.is_live(cur) {
-        return None;
-    }
-    any_parent_cow(world, cur)
-}
-
+/// `root` is implicitly known. A query that misses, or hits only direct
+/// children, needs neither a membership allocation nor any owned ids.
 fn in_root_fast(
     world: &world::World,
     id: &str,
@@ -2362,111 +2329,53 @@ fn in_root_fast(
     known: &mut std::collections::HashMap<String, bool>,
     work: &mut usize,
 ) -> mlua::Result<bool> {
-    if let Some(&ans) = known.get(id) {
-        return Ok(ans);
-    }
-    let mut inline_seen: [&str; 16] = [""; 16];
-    let mut inline_owned: [Option<String>; 16] = std::array::from_fn(|_| None);
-    let mut depth = 0usize;
-    let mut overflow_path: Vec<String> = Vec::new();
-    let mut overflow_seen: Option<std::collections::HashSet<String>> = None;
-
-    let mut cur_borrowed: Option<&str> = Some(id);
-    let mut cur_owned: Option<String> = None;
-
+    let mut cur = id;
+    let mut path = [""; 16];
+    let mut depth = 0;
+    let mut deep = None;
     let answer = loop {
-        let cur: &str = cur_borrowed.unwrap_or_else(|| cur_owned.as_deref().unwrap());
-        if depth > 0 {
-            if let Some(&ans) = known.get(cur) {
-                break ans;
-            }
+        if cur == root {
+            break true;
+        }
+        if let Some(&answer) = known.get(cur) {
+            break answer;
         }
         *work = work.saturating_add(1);
         if *work > 1_000_000 {
             return Err(err("spatial query geometry work limit exceeded"));
         }
-
-        if let Some(seen) = &mut overflow_seen {
-            if !seen.insert(cur.to_owned()) {
-                return Err(err("spatial query ancestry cycle"));
-            }
-            overflow_path.push(cur.to_owned());
+        // Parent ids are borrowed from the same immutable world throughout
+        // this walk. Deep hierarchies switch to a set for cycle detection.
+        let fresh = if depth < path.len() {
+            let fresh = !path[..depth].contains(&cur);
+            path[depth] = cur;
+            depth += 1;
+            fresh
         } else {
-            for prev in 0..depth {
-                let prev_str = if !inline_seen[prev].is_empty() {
-                    inline_seen[prev]
-                } else {
-                    inline_owned[prev].as_deref().unwrap_or("")
-                };
-                if prev_str == cur {
-                    return Err(err("spatial query ancestry cycle"));
-                }
-            }
-            if depth < 16 {
-                if let Some(b) = cur_borrowed {
-                    inline_seen[depth] = b;
-                } else {
-                    inline_owned[depth] = cur_owned.clone();
-                }
-                depth += 1;
-            } else {
-                let mut seen = std::collections::HashSet::with_capacity(32);
-                for prev in 0..16 {
-                    let s = if !inline_seen[prev].is_empty() {
-                        inline_seen[prev].to_owned()
-                    } else {
-                        inline_owned[prev].take().unwrap_or_default()
-                    };
-                    seen.insert(s.clone());
-                    overflow_path.push(s);
-                }
-                if !seen.insert(cur.to_owned()) {
-                    return Err(err("spatial query ancestry cycle"));
-                }
-                overflow_path.push(cur.to_owned());
-                overflow_seen = Some(seen);
-            }
+            deep.get_or_insert_with(|| std::collections::HashSet::from(path)).insert(cur)
+        };
+        if !fresh {
+            return Err(err("spatial query ancestry cycle"));
         }
-
-        if !world.nodes.is_live(cur) {
-            break false;
-        }
-        let Some(class_name) = world.nodes.class_name(cur) else {
+        let Some((class, true, Some(parent))) = world.nodes.ancestry_ref(cur) else {
             break false;
         };
-        if matches!(class_name, "Workspace" | "WorldModel") {
-            break cur == root;
-        }
-        let Some(parent) = live_parent_cow(world, cur) else {
+        if matches!(class, "Workspace" | "WorldModel") {
             break false;
-        };
-        match parent {
-            std::borrow::Cow::Borrowed(b) => {
-                cur_borrowed = Some(b);
-                cur_owned = None;
-            }
-            std::borrow::Cow::Owned(o) => {
-                cur_borrowed = None;
-                cur_owned = Some(o);
-            }
         }
+        cur = parent;
     };
-
-    // Only memoize ancestor containers (`prev >= 1`), skipping leaf parts that
-    // sit directly under `root` (`depth == 1`) so a 100k-part flat Workspace
-    // allocates zero Strings in `known`.
-    if let Some(_) = overflow_seen {
-        for node_id in overflow_path.into_iter().skip(1) {
-            known.insert(node_id, answer);
+    // Membership can outlive the world borrow (ArePartsTouchingOthers),
+    // so own just the distinct ancestor keys, never each candidate part.
+    if let Some(seen) = deep {
+        for key in seen {
+            if key != id {
+                known.insert(key.to_owned(), answer);
+            }
         }
-    } else if depth > 1 {
-        for prev in 1..depth {
-            let s = if !inline_seen[prev].is_empty() {
-                inline_seen[prev].to_owned()
-            } else {
-                inline_owned[prev].take().unwrap_or_default()
-            };
-            known.insert(s, answer);
+    } else {
+        for key in path[..depth].iter().skip(1) {
+            known.insert((*key).to_owned(), answer);
         }
     }
     Ok(answer)
@@ -2481,12 +2390,10 @@ fn instance_passes_ancestor_filters(
     let mut hit_legacy = false;
     let need_legacy = !cf.legacy.is_empty();
 
-    let mut cur_borrowed: Option<&str> = Some(id);
-    let mut cur_owned: Option<String> = None;
+    let mut cur = id;
     let mut steps = 0usize;
 
     loop {
-        let cur = cur_borrowed.unwrap_or_else(|| cur_owned.as_deref().unwrap());
         if cf.exclude.contains(cur) {
             return false;
         }
@@ -2510,19 +2417,10 @@ fn instance_passes_ancestor_filters(
         if steps > 100_000 {
             break;
         }
-        let Some(parent) = any_parent_cow(world, cur) else {
+        let Some((_, _, Some(parent))) = world.nodes.ancestry_ref(cur) else {
             break;
         };
-        match parent {
-            std::borrow::Cow::Borrowed(b) => {
-                cur_borrowed = Some(b);
-                cur_owned = None;
-            }
-            std::borrow::Cow::Owned(o) => {
-                cur_borrowed = None;
-                cur_owned = Some(o);
-            }
-        }
+        cur = parent;
     }
 
     hit_include && (hit_legacy == cf.legacy_include)
@@ -2745,7 +2643,6 @@ fn cast_ray_in_world(
     let mut ray_aabb = WorldAabb::from_ray(origin, direction, cur_limit);
 
     let mut membership = std::collections::HashMap::new();
-    membership.insert(root.to_owned(), true);
     let mut root_work = 0usize;
 
     let mut best: Option<(f64, &str, [f64; 3], Json)> = None;
@@ -3065,7 +2962,7 @@ fn raycast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::Res
         let groups = if filter.brute_force {
             None
         } else {
-            Some(group_table_in_world(&world, root)?)
+            Some(query_groups(&world, root)?)
         };
         let mut work = 0usize;
         cast_ray_in_world(
@@ -3076,7 +2973,7 @@ fn raycast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::Res
             direction,
             length,
             &filter,
-            groups.as_ref(),
+            groups.as_deref(),
             &mut work,
         )?
     };
@@ -3142,7 +3039,7 @@ pub(crate) fn pick_ray(
     if world.nodes.len() > MAX_CANDIDATES {
         return Err(err("ray query geometry work limit exceeded"));
     }
-    let groups = group_table_in_world(&world, root).ok();
+    let groups = query_groups(&world, root).ok();
     let mut work = 0usize;
     cast_ray_in_world(
         ctx,
@@ -3152,7 +3049,7 @@ pub(crate) fn pick_ray(
         unit,
         length,
         &filter,
-        groups.as_ref(),
+        groups.as_deref(),
         &mut work,
     )
 }
@@ -3166,32 +3063,7 @@ fn legacy_ray(
     args: MultiValue,
     mode: &str,
 ) -> mlua::Result<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     part_queries::validate_root(ctx, root, "legacy ray")?;
-    let ray_pos = |v: &Value| -> mlua::Result<[f64; 3]> {
-        let ud = match v {
-            Value::UserData(ud) => ud,
-            _ => return Err(err("Ray expected")),
-        };
-        let ray = ud.borrow::<super::misc_values::Ray>()?;
-        Ok([
-            ray.origin[0] as f64,
-            ray.origin[1] as f64,
-            ray.origin[2] as f64,
-        ])
-    };
-    let ray_dir = |v: &Value| -> mlua::Result<[f64; 3]> {
-        let ud = match v {
-            Value::UserData(ud) => ud,
-            _ => return Err(err("Ray expected")),
-        };
-        let ray = ud.borrow::<super::misc_values::Ray>()?;
-        Ok([
-            ray.direction[0] as f64,
-            ray.direction[1] as f64,
-            ray.direction[2] as f64,
-        ])
-    };
     let parse_instance_table = |v: &Value| -> mlua::Result<Vec<String>> {
         let Value::Table(list) = v else {
             return Err(err("legacy ray filter requires an array of Instances"));
@@ -3216,10 +3088,11 @@ fn legacy_ray(
     };
     let is_whitelist = matches!(mode, "FindPartOnRayWithWhitelist" | "FindPartOnRayWithWhiteList");
     let is_ignore_list = mode == "FindPartOnRayWithIgnoreList";
-    let (origin, direction, mut filter) = match args.first() {
-        Some(Value::UserData(_)) => {
-            let origin = ray_pos(&args[0])?;
-            let direction = ray_dir(&args[0])?;
+    let (origin, direction, mut filter) = match args.front() {
+        Some(Value::UserData(ud)) => {
+            let ray = *ud.borrow::<super::misc_values::Ray>()?;
+            let origin = ray.origin.map(f64::from);
+            let direction = ray.direction.map(f64::from);
             let mut filter = Filter::default();
             if is_whitelist {
                 let list = args
@@ -3272,12 +3145,12 @@ fn legacy_ray(
     // A miss returns nil, the ray's end, a zero normal and Air, as Roblox does: scripts
     // use the end point whether or not something was hit.
     let miss = |lua: &Lua, end: [f64; 3]| -> mlua::Result<MultiValue> {
-        let air = json!({"$enum": {"type": "Material", "value": 1792}});
+        let air = super::enums::enum_item(lua, "Material", "Air")?;
         Ok(MultiValue::from_vec(vec![
             Value::Nil,
             Value::Vector(Vector::new(end[0] as f32, end[1] as f32, end[2] as f32)),
             Value::Vector(Vector::new(0.0, 0.0, 0.0)),
-            values::from_json(lua, &air)?,
+            Value::UserData(air),
         ]))
     };
     let end = [origin[0] + direction[0], origin[1] + direction[1], origin[2] + direction[2]];
@@ -3299,7 +3172,7 @@ fn legacy_ray(
             return Err(err("ray query geometry work limit exceeded"));
         }
         let mut work = 0usize;
-        let groups = group_table_in_world(&world, root).ok();
+        let groups = query_groups(&world, root).ok();
         let mut pick = cast_ray_in_world(
             ctx,
             &world,
@@ -3308,7 +3181,7 @@ fn legacy_ray(
             unit,
             length,
             &filter,
-            groups.as_ref(),
+            groups.as_deref(),
             &mut work,
         )?;
         if filter.ignore_water {
@@ -3331,7 +3204,7 @@ fn legacy_ray(
                     unit,
                     length,
                     &filter,
-                    groups.as_ref(),
+                    groups.as_deref(),
                     &mut work,
                 )?;
             }
@@ -3346,12 +3219,14 @@ fn legacy_ray(
         origin[1] + unit[1] * found.distance,
         origin[2] + unit[2] * found.distance,
     ];
-    let material = json!({
-        "$enum": {
-            "type": "Material",
-            "value": material_value(&found.material).unwrap_or(256)
-        }
-    });
+    // Same canonical object as the value codec, without constructing
+    // and decoding a temporary JSON enum on every hit.
+    let number = material_value(&found.material).unwrap_or(256);
+    let material = match i32::try_from(number) {
+        Ok(n) => super::enums::enum_item_by_value(lua, "Material", n)?,
+        Err(_) => None,
+    }
+    .ok_or_else(|| err("unknown $enum value"))?;
     Ok(MultiValue::from_vec(vec![
         world::instance(lua, ctx, &found.id)?,
         Value::Vector(Vector::new(
@@ -3364,7 +3239,7 @@ fn legacy_ray(
             found.normal[1] as f32,
             found.normal[2] as f32,
         )),
-        values::from_json(lua, &material)?,
+        Value::UserData(material),
     ]))
 }
 
@@ -4052,16 +3927,15 @@ fn overlap_query(
         let groups = if f.brute_force {
             None
         } else {
-            Some(group_table_in_world(&world, root)?)
+            Some(query_groups(&world, root)?)
         };
-        let cf_filter = CompiledFilter::new(&f, groups.as_ref())?;
+        let cf_filter = CompiledFilter::new(&f, groups.as_deref())?;
         if cf_filter.impossible {
             Vec::new()
         } else {
             let check_default_group = cf_filter.needs_default_group_check;
             let force_fallback_for_group = cf_filter.blocks_fast_cull();
             let mut membership = std::collections::HashMap::new();
-            membership.insert(root.to_owned(), true);
             let mut root_work = 0usize;
             let mut matched: Vec<&str> = Vec::new();
 
@@ -4388,16 +4262,15 @@ fn region_query(
         let groups = if f.brute_force {
             None
         } else {
-            Some(group_table_in_world(&world, root)?)
+            Some(query_groups(&world, root)?)
         };
-        let cf_filter = CompiledFilter::new(&f, groups.as_ref())?;
+        let cf_filter = CompiledFilter::new(&f, groups.as_deref())?;
         if no_results || cf_filter.impossible {
             Vec::new()
         } else {
             let check_default_group = cf_filter.needs_default_group_check;
             let force_fallback_for_group = cf_filter.blocks_fast_cull();
             let mut membership = std::collections::HashMap::new();
-            membership.insert(root.to_owned(), true);
             let mut root_work = 0usize;
             let mut matched: Vec<&str> = Vec::new();
 
@@ -4948,6 +4821,46 @@ struct GroupTable {
     rows: Vec<GroupRow>,
     complete: bool,
 }
+
+struct WorkspaceGroups {
+    id: Box<str>,
+    epoch: u64,
+    sequence: u64,
+    tolerate_unknown_sets: bool,
+    table: Rc<GroupTable>,
+}
+
+/// Repeated spatial queries share only a successful Workspace lookup. Node
+/// epochs include local writes, sequence covers receipts, and the service
+/// id distinguishes remaps. A WorldModel may have its own group matrix.
+fn query_groups(world: &world::World, root: &str) -> mlua::Result<Rc<GroupTable>> {
+    if world.services.get("Workspace").map(String::as_str) != Some(root) || root.len() > 128 {
+        return group_table_in_world(world, root).map(Rc::new);
+    }
+    let epoch = world.nodes.epoch();
+    if let Some(last) = world.ray_cache.borrow().groups.as_deref() {
+        if last.epoch == epoch
+            && last.sequence == world.sequence
+            && last.id.as_ref() == root
+            && last.tolerate_unknown_sets == world.tolerate_unknown_sets
+        {
+            return Ok(Rc::clone(&last.table));
+        }
+    }
+    let table = Rc::new(group_table_in_world(world, root)?);
+    // Legacy group names have no fixed width. Never retain an oversized row.
+    if table.rows.iter().map(|row| row.name.len()).sum::<usize>() <= 4096 {
+        world.ray_cache.borrow_mut().groups = Some(Box::new(WorkspaceGroups {
+            id: root.into(),
+            epoch,
+            sequence: world.sequence,
+            tolerate_unknown_sets: world.tolerate_unknown_sets,
+            table: Rc::clone(&table),
+        }));
+    }
+    Ok(table)
+}
+
 fn next_collision_byte(bytes: &[u8], p: &mut usize) -> mlua::Result<u8> {
     let v = *bytes
         .get(*p)
@@ -4987,7 +4900,7 @@ fn group_table_in_world(world: &world::World, root: &str) -> mlua::Result<GroupT
         }
     };
     let (raw, legacy) = if let Some(found) = read_group_prop(&root)
-        .or_else(|| workspace_id.as_deref().and_then(read_group_prop))
+        .or_else(|| workspace_id.as_deref().filter(|ws| *ws != root).and_then(read_group_prop))
     {
         found
     } else {
@@ -5025,7 +4938,7 @@ fn group_table_in_world(world: &world::World, root: &str) -> mlua::Result<GroupT
     };
     let mut rows = Vec::new();
     if legacy {
-        let s = raw.as_str().unwrap();
+        let s = raw.as_str().ok_or_else(|| err("legacy CollisionGroups requires a string"))?;
         if s.is_empty() {
             rows.push(GroupRow {
                 id: 0,
@@ -5226,7 +5139,6 @@ fn no_collision_constraints(
                 return Err(err("ray query geometry work limit exceeded"));
             }
             let mut membership = std::collections::HashMap::new();
-            membership.insert(worldroot.clone(), true);
             let mut root_work = 0usize;
             for cid in world.nodes.matching_class_ids(|c| {
                 c == "NoCollisionConstraint"

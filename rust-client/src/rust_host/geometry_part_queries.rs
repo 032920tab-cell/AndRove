@@ -27,14 +27,13 @@ pub(super) fn validate_root_in_world(
     root: &str,
     label: &str,
 ) -> mlua::Result<()> {
-    let valid = world.nodes.is_live(root)
-        && world.nodes.class_name(root).is_some_and(|c| {
-            c == "Workspace"
-                || c == "WorldModel"
-                || world::class_chain(c)
-                    .iter()
-                    .any(|base| base == "Workspace" || base == "WorldModel")
-        });
+    let valid = world.nodes.live_class_name(root).is_some_and(|c| {
+        c == "Workspace"
+            || c == "WorldModel"
+            || world::class_chain(c)
+                .iter()
+                .any(|base| base == "Workspace" || base == "WorldModel")
+    });
     if !valid {
         return Err(err(format!("{label} requires a live WorldRoot")));
     }
@@ -901,16 +900,15 @@ fn get_parts(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
         let groups = if filter.brute_force {
             None
         } else {
-            Some(group_table_in_world(&world, root)?)
+            Some(query_groups(&world, root)?)
         };
-        let cf = CompiledFilter::new(&filter, groups.as_ref())?;
+        let cf = CompiledFilter::new(&filter, groups.as_deref())?;
         if cf.impossible {
             Vec::new()
         } else {
             let check_default_group = cf.needs_default_group_check;
             let force_fallback_for_group = cf.blocks_fast_cull();
             let mut membership = HashMap::new();
-            membership.insert(root.to_owned(), true);
             let mut root_work = 0usize;
             let mut matched: Vec<&str> = Vec::new();
             RayCache::refresh(&world);
@@ -1033,7 +1031,6 @@ fn are_parts_touching_others(
 
     let mut work = 0usize;
     let mut membership = HashMap::new();
-    membership.insert(root.to_owned(), true);
     let mut part_set = HashSet::with_capacity(len);
     let mut source_ids = Vec::new();
     for i in 1..=len {
@@ -1390,9 +1387,9 @@ fn sweep_world(
         let groups = if filter.brute_force {
             None
         } else {
-            Some(group_table_in_world(&world, root)?)
+            Some(query_groups(&world, root)?)
         };
-        let cf = CompiledFilter::new(filter, groups.as_ref())?;
+        let cf = CompiledFilter::new(filter, groups.as_deref())?;
         if cf.impossible {
             None
         } else {
@@ -1412,7 +1409,6 @@ fn sweep_world(
                 .to_aabb(CONTACT_EPS);
 
             let mut membership = HashMap::new();
-            membership.insert(root.to_owned(), true);
             let mut root_work = 0usize;
             let mut best: Option<(ConvexHit, &str, Json)> = None;
             RayCache::refresh(&world);

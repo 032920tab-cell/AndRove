@@ -1514,9 +1514,16 @@ impl NodeMap {
     }
     /// Class, liveness and parent of `id` from one lookup, for ancestry walks.
     pub(crate) fn ancestry_header(&self, id: &str) -> Option<(&str, bool, Option<Cow<'_, str>>)> {
-        self.records
-            .find(self.hashes.hash_one(id), |entry| entry.id() == id)
-            .map(|entry| (entry.class_name(), !entry.destroyed(), entry.parent_str()))
+        self.ancestry_ref(id).map(|(class, live, parent)| (class, live, parent.map(Cow::Borrowed)))
+    }
+    #[inline]
+    pub(crate) fn ancestry_ref(&self, id: &str) -> Option<(&str, bool, Option<&str>)> {
+        let entry = self.entry(id)?;
+        Some((entry.class_name(), !entry.destroyed(), entry.parent_ref()))
+    }
+    #[inline]
+    pub(crate) fn live_class_name(&self, id: &str) -> Option<&str> {
+        self.entry(id).filter(|e| !e.destroyed()).map(NodeEntry::class_name)
     }
     pub(crate) fn is_live(&self, id: &str) -> bool {
         self.records

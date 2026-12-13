@@ -603,6 +603,104 @@ fn spatial_test_world(extra_nodes: Vec<serde_json::Value>) -> (mlua::Lua, WorldR
 }
 
 #[test]
+fn spatial_ancestry_checks_deep_paths_cycles_and_work_limits() -> mlua::Result<()> {
+    let mut extra = Vec::new();
+    for i in 0..32 {
+        let parent = if i == 0 { "ws".to_owned() } else { format!("f{}", i - 1) };
+        extra.push(json!({
+            "id":format!("f{i}"),"class_name":"Folder","name":"Folder","parent":parent,"properties":{}
+        }));
+    }
+    let (_, w) = spatial_test_world(extra);
+    let mut known = std::collections::HashMap::new();
+    let mut work = 0;
+    assert!(super::in_root_fast(&w.borrow(), "f0", "ws", &mut known, &mut work)?);
+    assert!(known.is_empty());
+    assert_eq!(work, 1);
+    assert!(super::in_root_fast(&w.borrow(), "f31", "ws", &mut known, &mut work)?);
+    assert_eq!(known.len(), 31);
+    assert_eq!(work, 33);
+    assert!(super::in_root_fast(&w.borrow(), "f15", "ws", &mut known, &mut work)?);
+    assert_eq!(work, 33);
+    work = 1_000_000;
+    assert!(super::in_root_fast(&w.borrow(), "f31", "ws", &mut known, &mut work).is_err());
+
+    let mut world = w.borrow_mut();
+    for parent in ["f1", "f31"] {
+        // A malformed graph can cycle after the small inline path is exhausted.
+        world.nodes.get_mut("f0").unwrap().parent = Some(parent.to_owned());
+        known.clear();
+        work = 0;
+        let e = super::in_root_fast(&world, "f31", "ws", &mut known, &mut work).unwrap_err();
+        assert!(e.to_string().contains("ancestry cycle"));
+        assert!(known.is_empty());
+    }
+    world.nodes.get_mut("f0").unwrap().parent = Some("ws".into());
+    world.nodes.get_mut("f2").unwrap().destroyed = true;
+    assert!(!super::in_root_fast(&world, "f31", "ws", &mut known, &mut work)?);
+    Ok(())
+}
+
+#[test]
+fn query_groups_follow_edits_and_do_not_shadow_other_roots() -> mlua::Result<()> {
+    let (_lua, w) = spatial_test_world(vec![json!({
+        "id":"other","class_name":"WorldModel","name":"Other","parent":"ws",
+        "properties":{"CollisionGroups":"Default^0^4"}
+    })]);
+    let get = |root| super::query_groups(&w.borrow(), root);
+    let change = |data| super::world::set_engine_property(&w, "ws", "CollisionGroups", data, None);
+    let first = get("ws")?;
+    assert!(Rc::ptr_eq(&first, &get("ws")?));
+    assert_eq!(first.rows[0].mask, 1);
+    assert_eq!(get("other")?.rows[0].mask, 4);
+    assert!(Rc::ptr_eq(&first, &get("ws")?));
+
+    change(json!("Default^0^7"))?;
+    let next = get("ws")?;
+    assert_eq!(next.rows[0].mask, 7);
+    assert_eq!(first.rows[0].mask, 1);
+    assert!(Rc::ptr_eq(&next, &get("ws")?));
+    assert_eq!(get("other")?.rows[0].mask, 4);
+    change(json!({"invalid":true}))?;
+    assert!(get("ws").is_err());
+    change(json!("Default^0^2"))?;
+    assert_eq!(get("ws")?.rows[0].mask, 2);
+    change(json!(format!("Default^0^1\\{}^1^2", "x".repeat(4097))))?;
+    assert!(!Rc::ptr_eq(&get("ws")?, &get("ws")?));
+    Ok(())
+}
+
+#[test]
+fn raycast_group_changes_apply_to_the_very_next_query() -> mlua::Result<()> {
+    let (lua, w) = spatial_test_world(vec![]);
+    lua.globals().set("ws", super::world::instance(&lua, &w, "ws")?)?;
+    lua.load(r#"
+        local container = Instance.new("Folder", ws)
+        local p = Instance.new("Part", container)
+        p.Size = Vector3.new(4, 4, 4)
+        p.Anchored = true
+        p.CFrame = CFrame.new(0, 0, -10)
+        p.CollisionGroup = "Ghost"
+        local ray = Ray.new(Vector3.zero, Vector3.new(0, 0, -20))
+        function check(hit)
+            local first = ws:Raycast(ray.Origin, ray.Direction)
+            assert((first and first.Instance) == hit)
+            local found, pt, normal, material = ws:FindPartOnRayWithIgnoreList(ray, {})
+            assert(found == hit)
+            assert(material == (if hit then Enum.Material.Plastic else Enum.Material.Air))
+            assert(not ws:FindPartOnRayWithIgnoreList(ray, {container}))
+        end
+        target = p
+        check(nil)
+    "#).exec()?;
+    super::world::set_engine_property(&w, "ws", "CollisionGroups", json!("Default^0^3\\Ghost^1^3"), None)?;
+    lua.load("check(target)").exec()?;
+    super::world::set_engine_property(&w, "ws", "CollisionGroups", json!("Default^0^1\\Ghost^1^2"), None)?;
+    lua.load("check(nil)").exec()?;
+    Ok(())
+}
+
+#[test]
 fn blockcast_sweeps_oriented_boxes_against_primitives_meshes_and_terrain() -> mlua::Result<()> {
     let cube_vertices = [
         [-1.0, -1.0, -1.0],
