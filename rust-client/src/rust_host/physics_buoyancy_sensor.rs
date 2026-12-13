@@ -5,6 +5,18 @@ use geometry::terrain_voxels::water;
 
 const OUTPUTS: [&str; 2] = ["TouchingSurface", "FullySubmerged"];
 
+// A game commonly reads both fields, sometimes from several consumers.
+// One memo per Luau VM suffices; don't grow a table with the number of
+// sensors. A terrain edit or transform write advances the node epoch.
+struct Sample {
+    id: Arc<str>,
+    uid: u64,
+    epoch: u64,
+    outputs: [bool; 2],
+}
+
+type Last = RefCell<Option<Sample>>;
+
 pub(super) fn install(ctx: &world::WorldRef) {
     for key in OUTPUTS {
         world::register_class_keyed_getter(ctx, "BuoyancySensor", key, get);
@@ -41,9 +53,9 @@ fn probe(ctx: &world::WorldRef, id: &str) -> Option<[bool; 2]> {
     None
 }
 
-fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
+fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<[bool; 2]> {
     if read_enum_val(ctx, id, "UpdateType") == Some(1) {
-        return Ok(());
+        return Ok(OUTPUTS.map(|key| read_bool(ctx, id, key).unwrap_or(false)));
     }
     let outputs = probe(ctx, id).unwrap_or_default();
     let changed = std::array::from_fn::<_, 2, _>(|i| {
@@ -56,6 +68,17 @@ fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
             world::set_engine_property(ctx, id, key, json!(outputs[i]), None)?;
         }
     }
+    // Never hold a borrow across a signal or mark a listener's mutation
+    // as observed. A subsequent read must see the latest world.
+    if let Some(last) = lua.app_data_ref::<Last>() {
+        let w = ctx.borrow();
+        *last.borrow_mut() = w.nodes.shared_id(id).map(|id| Sample {
+            id,
+            uid: w.uid,
+            epoch: w.nodes.epoch(),
+            outputs,
+        });
+    }
     for (i, key) in OUTPUTS.iter().enumerate() {
         if changed[i] && ctx.borrow().nodes.is_live(id) {
             world::emit_property_changed_direct(lua, ctx, id, key)?;
@@ -64,14 +87,20 @@ fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
     if changed.contains(&true) && ctx.borrow().nodes.is_live(id) {
         signals::fire(lua, ctx, id, "OnSensorOutputChanged", MultiValue::new())?;
     }
-    Ok(())
+    Ok(outputs)
 }
 
 fn get(lua: &Lua, ctx: &world::WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
-    update(lua, ctx, id)?;
-    Ok(Some(Value::Boolean(
-        read_bool(ctx, id, key).unwrap_or(false),
-    )))
+    let i = usize::from(key == OUTPUTS[1]);
+    if let Some(last) = lua.app_data_ref::<Last>() {
+        if let Some(sample) = last.borrow().as_ref() {
+            let w = ctx.borrow();
+            if sample.uid == w.uid && sample.epoch == w.nodes.epoch() && sample.id.as_ref() == id {
+                return Ok(Some(Value::Boolean(sample.outputs[i])));
+            }
+        }
+    }
+    Ok(Some(Value::Boolean(update(lua, ctx, id)?[i])))
 }
 
 fn set(lua: &Lua, ctx: &world::WorldRef, id: &str, key: &str, value: Value) -> mlua::Result<bool> {
@@ -92,4 +121,8 @@ fn set(lua: &Lua, ctx: &world::WorldRef, id: &str, key: &str, value: Value) -> m
 fn sense(lua: &Lua, ctx: &world::WorldRef, id: &str, _: MultiValue) -> mlua::Result<MultiValue> {
     update(lua, ctx, id)?;
     Ok(MultiValue::new())
+}
+
+pub(super) fn init(lua: &Lua) {
+    lua.set_app_data(Last::default());
 }

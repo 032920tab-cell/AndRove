@@ -692,6 +692,7 @@ fn err(msg: impl Into<String>) -> mlua::Error {
 }
 
 pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
+    buoyancy_sensor::init(lua);
     let state = Rc::new(RefCell::new(LocalPhysicsState::default()));
     lua.set_app_data(LocalPhysicsRef(state.clone()));
     let globals = lua.globals();

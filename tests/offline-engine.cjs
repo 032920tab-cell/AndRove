@@ -16,6 +16,7 @@ const checks = {
     'engine-water': {"frames":180,"checks":10},
     'engine-swim': {"frames":136,"checks":12},
     'engine-pool': {"frames":194,"checks":384},
+    'engine-gauges': {"frames":160,"checks":81920},
     'engine-support': {"frames":126,"checks":3},
     'engine-links': {"frames":126,"checks":17},
     'engine-nav-load': {"frames":208,"checks":32},
