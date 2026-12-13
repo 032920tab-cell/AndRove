@@ -604,3 +604,49 @@ fn sleeping_float_tracks_density_and_velocity_edits() {
         .exec()
         .unwrap();
 }
+
+const FLOAT_PAIR: &str = r#"
+    fill()
+    left = part(-3,40,.5)
+    right = part(3,40,.5)
+    left.RootPriority = 100
+    joint = Instance.new("WeldConstraint",left)
+    joint.Part0, joint.Part1 = left,right
+"#;
+
+#[test]
+fn balanced_raft_sleeps_until_a_member_changes_mass() {
+    let (lua, ctx, sched) = tests::setup_world(vec![]);
+    lua.load(format!("{SETUP}\n{FLOAT_PAIR}")).exec().unwrap();
+    let step = |n| tests::pump_frames(&lua, &ctx, &sched, n, 1. / 60.);
+    step(4);
+    let st = ensure_state(&lua);
+    let before = st.borrow().runs;
+    step(20);
+    assert_eq!(st.borrow().runs, before, "balanced raft did not sleep");
+    lua.load("right.CustomPhysicalProperties = PhysicalProperties.new(2,0,0)")
+        .exec()
+        .unwrap();
+    step(4);
+    lua.load("assert(right.Position.Y < left.Position.Y-.02,'ballast ignored')")
+        .exec()
+        .unwrap();
+}
+
+#[test]
+fn sleeping_weld_split_wakes_both_pontoons() {
+    let (lua, ctx, sched) = tests::setup_world(vec![]);
+    lua.load(format!("{SETUP}\n{FLOAT_PAIR}")).exec().unwrap();
+    let step = |n| tests::pump_frames(&lua, &ctx, &sched, n, 1. / 60.);
+    step(5);
+    let st = ensure_state(&lua);
+    assert_eq!(st.borrow().sleeping.len(), 1, "one welded body");
+    lua.load("joint:Destroy()").exec().unwrap();
+    step(5);
+    assert_eq!(st.borrow().sleeping.len(), 2, "two independent bodies");
+    lua.load("workspace.Terrain:Clear()").exec().unwrap();
+    step(8);
+    lua.load("assert(right.Position.Y<39 and left.Position.Y<39,'lost support')")
+        .exec()
+        .unwrap();
+}

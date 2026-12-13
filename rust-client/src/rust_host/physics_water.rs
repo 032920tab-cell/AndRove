@@ -118,9 +118,7 @@ impl<'a> Water<'a> {
             if displaced > 0. && displaced.is_finite() {
                 respond(ctx, body, gravity, h, displaced, moment, gradient);
                 // A turning point at the top of a bob is not equilibrium.
-                // Keep linked bodies awake; any member may change its mass.
-                if body.members.is_empty()
-                    && gravity > 0.
+                if gravity > 0.
                     && (1. - displaced / body.mass).abs() < 0.0002
                     && moment[0].abs() + moment[2].abs() < 1.0e-6 * displaced
                 {
@@ -175,9 +173,66 @@ pub(super) struct Watch {
     terrain: Option<Arc<str>>,
     cursor: Option<(u64, u64)>,
     header: Option<world::HeaderMark>,
+    // Only balanced welded floats need these references. No per-body
+    // storage for dry worlds, single buoys or actively moving boats.
+    rafts: HashMap<Arc<str>, Box<[Arc<str>]>>,
+    topology: u64,
 }
 
 impl Watch {
+    pub(super) fn disturb_rafts(
+        &mut self,
+        w: &world::World,
+        changed: &HashSet<Arc<str>, foldhash::fast::RandomState>,
+        wake: &mut HashSet<String>,
+        active: &mut HashSet<String>,
+    ) {
+        let split = self.topology != w.joint_topology_revision;
+        self.topology = w.joint_topology_revision;
+        if self.rafts.is_empty() || (!split && changed.is_empty()) {
+            return;
+        }
+        for (root, children) in &self.rafts {
+            if split || children.iter().any(|m| changed.contains(m)) {
+                wake.insert(root.to_string());
+            }
+            // A weld may have gone away. Visit both sides even if one
+            // was destroyed; the solver will regroup remaining links.
+            if split {
+                active.extend(
+                    children
+                        .iter()
+                        .filter(|m| w.nodes.is_live(m))
+                        .map(ToString::to_string),
+                );
+            }
+        }
+    }
+
+    pub(super) fn forget(&mut self, id: &str) {
+        self.rafts.remove(id);
+    }
+
+    pub(super) fn moor(&mut self, body: &SimulatedAssembly, bounds: &mut Aabb3, revision: u64) {
+        if self.rafts.is_empty() {
+            self.topology = revision;
+        }
+        let mut children = Vec::with_capacity(body.members.len() - 1);
+        for part in &body.members {
+            if part.id == body.root_id {
+                continue;
+            }
+            let (pos, rot) = compose_frame(body.pos, body.rot, part.rel_pos, part.rel_rot);
+            bounds.include(Aabb3::from_center_extents(
+                pos,
+                world_extents(&rot, part.half_size),
+            ));
+            children.push(part.id.clone());
+        }
+        self.rafts
+            .insert(body.root_id.clone(), children.into_boxed_slice());
+    }
+
     pub(super) fn present(&self) -> bool {
         self.terrain.is_some()
     }

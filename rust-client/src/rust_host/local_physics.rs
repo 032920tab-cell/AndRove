@@ -924,10 +924,11 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
         })
     });
     state.sleep_cursor = Some(w.nodes.sync_cursor());
-    if known && same_hierarchy && changed.is_empty() {
+    let mut wake = HashSet::new();
+    state.water.disturb_rafts(&w, &changed, &mut wake, &mut state.active_roots);
+    if known && same_hierarchy && changed.is_empty() && wake.is_empty() {
         return false;
     }
-    let mut wake = HashSet::new();
     for (root, body) in &state.sleeping {
         if known && !changed.contains(root.as_str()) && !changed.contains(body.support.as_ref())
             && body.humanoid.as_ref().is_none_or(|id| !changed.contains(id.as_str()))
@@ -943,6 +944,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
     }
     for root in wake {
         let Some(body) = state.sleeping.remove(&root) else { continue };
+        state.water.forget(&root);
         if w.nodes.is_live(&root)
             && in_world_root(&w, &root, workspace)
             && read_bool(ctx, &root, "Anchored") == Some(false)
@@ -3073,13 +3075,17 @@ fn run_simulation(
         }
         if workspace_step {
             let mut st = state_rc.borrow_mut();
+            st.water.forget(&asm.root_id);
             let sleeping = (asm.grounded || afloat.is_some()) && !st.active_roots.contains(asm.root_id.as_ref())
                 && asm.humanoid_id.as_ref().is_none_or(|id| !st.active_humanoids.contains_key(id));
             let floor_id = asm.resting_on.map(|index| assemblies[index].root_id.as_ref())
                 .or_else(|| asm.floor_index.map(|index| colliders.get(index).id.as_ref()))
                 .or(afloat);
             if let Some(support) = floor_id.filter(|_| sleeping) {
-                let bounds = Aabb3::from_center_extents(asm.pos, world_extents(&asm.rot, asm.collision_half()));
+                let mut bounds = Aabb3::from_center_extents(asm.pos, world_extents(&asm.rot, asm.collision_half()));
+                if afloat.is_some() && asm.humanoid_id.is_none() && !asm.members.is_empty() {
+                    st.water.moor(asm, &mut bounds, ctx.borrow().joint_topology_revision);
+                }
                 if let Some(old) = st.sleeping.get_mut(asm.root_id.as_ref()).filter(|old| {
                     old.support.as_ref() == support && old.humanoid == asm.humanoid_id
                 }) {
