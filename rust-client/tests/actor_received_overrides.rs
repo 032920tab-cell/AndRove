@@ -58,6 +58,14 @@ fn fixture() -> Runtime {
         p:GetPropertyChangedSignal('Color'):Connect(sample)
         h.HealthChanged:Connect(sample)
         script.Parent:BindToMessage('sample',sample)
+        script.Parent:BindToMessage('sample-motion',function()
+            script:SetAttribute('FrameX',p.CFrame.X)
+            script:SetAttribute('MotionX',p.Position.X)
+            script:SetAttribute('OrientationZ',p.Orientation.Z)
+            script:SetAttribute('RollZ',p.Rotation.Z)
+            script:SetAttribute('LinearX',p.AssemblyLinearVelocity.X)
+            script:SetAttribute('SpinZ',p.AssemblyAngularVelocity.Z)
+        end)
         script.Parent:BindToMessage('write',function()
             p.CFrame=CFrame.new(50,0,0);p.Color=Color3.new(1,0,0)
             h.Health=75;p.Transparency=0.5
@@ -86,6 +94,61 @@ fn sample(vm: &mut Runtime) -> Value {
     settle(vm);
     execute(vm,"return p.Position.X,p.Color.R,h.Health,p.Transparency,a:GetAttribute('X'),a:GetAttribute('Red'),a:GetAttribute('Health'),a:GetAttribute('Transparency')")
 }
+#[test]
+fn actor_sees_each_in_place_pose_write_and_velocity_change() {
+    let mut vm = fixture();
+    execute(
+        &mut vm,
+        r#"
+        workspace.Gravity=0
+        scene=Instance.new('WorldModel',workspace)
+        p.Parent=scene
+        p.CanCollide=false
+        p.Size=Vector3.new(2,2,2)
+        p.CFrame=CFrame.new(0,100,0)
+    "#,
+    );
+    settle(&mut vm);
+    let mut displacement = 0.;
+    for speed in [6, -2, 12] {
+        execute(
+            &mut vm,
+            &format!(
+                r#"
+            p.AssemblyLinearVelocity=Vector3.new({speed},0,0)
+            p.AssemblyAngularVelocity=Vector3.new(0,0,{speed}/6)
+        "#
+            ),
+        );
+        settle(&mut vm);
+        for _ in 0..3 {
+            execute(&mut vm, "scene:StepPhysics(1/60)");
+            settle(&mut vm);
+            execute(&mut vm, "workspace.Worker:SendMessage('sample-motion')");
+            settle(&mut vm);
+            let actor = execute(
+                &mut vm,
+                r#"
+                return a:GetAttribute('FrameX'),a:GetAttribute('MotionX'),
+                    a:GetAttribute('OrientationZ'),a:GetAttribute('RollZ'),
+                    a:GetAttribute('LinearX'),a:GetAttribute('SpinZ')
+            "#,
+            );
+            let root = execute(
+                &mut vm,
+                r#"
+                return p.CFrame.X,p.Position.X,p.Orientation.Z,p.Rotation.Z,
+                    p.AssemblyLinearVelocity.X,p.AssemblyAngularVelocity.Z
+            "#,
+            );
+            displacement += f64::from(speed) / 60.;
+            assert!((root[0].as_f64().unwrap() - displacement).abs() < 1e-5);
+            assert!((root[2].as_f64().unwrap() - (displacement / 6.).to_degrees()).abs() < 1e-4);
+            assert_eq!(actor, root);
+        }
+    }
+}
+
 #[test]
 fn received_updates_replace_root_authored_overlays_in_actor_reads_and_callbacks() {
     let mut vm = fixture();
