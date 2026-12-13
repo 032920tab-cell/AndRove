@@ -34,7 +34,44 @@ struct Display {
 
 struct Stream {
     seen: f64,
+    visible: bool,
     source: Source,
+}
+impl Display {
+    // Avoid allocating a new key for every existing source every frame.
+    // Evict only under pressure, after validating the incoming source.
+    fn stream(&mut self, id: &str, make: impl FnOnce() -> Source) -> Option<&mut Stream> {
+        if !self.streams.contains_key(id) {
+            if self.streams.len() >= MAX_HISTORY {
+                // Never replace a source we just drew. At a tie give a new
+                // manual burst priority over a dormant texture phase.
+                let drop_id = self
+                    .streams
+                    .iter()
+                    .filter(|(_, s)| !s.visible)
+                    .min_by(|(id, a), (other, b)| {
+                        a.seen
+                            .total_cmp(&b.seen)
+                            .then_with(|| {
+                                (!matches!(a.source, Source::Beam(_)))
+                                    .cmp(&(!matches!(b.source, Source::Beam(_))))
+                            })
+                            .then_with(|| id.cmp(other))
+                    })
+                    .map(|(key, _)| key.clone())?;
+                self.streams.remove(&drop_id);
+            }
+            self.streams.insert(
+                id.into(),
+                Stream {
+                    seen: self.now,
+                    visible: false,
+                    source: make(),
+                },
+            );
+        }
+        self.streams.get_mut(id)
+    }
 }
 enum Source {
     Particles(particles::Emitter),
@@ -345,15 +382,14 @@ pub(super) fn emit(_: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Resul
         let gui = ctx.borrow().nodes.class_name(id) == Some("ParticleEmitter2D");
         let world = ctx.borrow();
         let mut state = world.visuals.0.borrow_mut();
-        if (state.streams.len() < MAX_HISTORY || state.streams.contains_key(id))
-            && world.nodes.is_live(id)
-        {
+        if world.nodes.is_live(id) {
             let now = state.now;
             if let Some(space) = particles::Space::read(&p, gui, None) {
-                let s = state
-                    .streams
-                    .entry(id.to_owned())
-                    .or_insert_with(|| Stream::emitter(id, now));
+                let Some(s) =
+                    state.stream(id, || Source::Particles(particles::Emitter::new(id, now)))
+                else {
+                    return Ok(MultiValue::new());
+                };
                 s.seen = now;
                 if let Source::Particles(e) = &mut s.source {
                     e.update(&p, now, &space, count);
@@ -374,25 +410,16 @@ pub(super) fn offset(_: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Res
         let world = ctx.borrow();
         let mut state = world.visuals.0.borrow_mut();
         let now = state.now;
-        if state.streams.len() < MAX_HISTORY || state.streams.contains_key(id) {
-            state.streams.insert(
-                id.into(),
-                Stream {
-                    seen: now,
-                    source: Source::Beam(ribbons::Beam::new(now, phase)),
-                },
-            );
+        if let Some(stream) = state.streams.get_mut(id) {
+            stream.source = Source::Beam(ribbons::Beam::new(now, phase));
+            stream.seen = now;
+        } else if state.streams.len() < MAX_HISTORY
+            || (p.b("Enabled", true) && p.under_workspace(id))
+        {
+            state.stream(id, || Source::Beam(ribbons::Beam::new(now, phase)));
         }
     }
     Ok(MultiValue::new())
-}
-impl Stream {
-    fn emitter(id: &str, now: f64) -> Self {
-        Self {
-            seen: now,
-            source: Source::Particles(particles::Emitter::new(id, now)),
-        }
-    }
 }
 
 #[derive(Default)]
@@ -451,7 +478,7 @@ pub(super) fn project(ctx: &WorldRef, frame: &mut Json, parts: bool) {
         {
             continue;
         }
-        if active.len() >= MAX_SOURCES || !running && state.streams.len() >= MAX_HISTORY {
+        if active.len() >= MAX_SOURCES {
             budget.omitted += 1;
             continue;
         }
@@ -467,10 +494,11 @@ pub(super) fn project(ctx: &WorldRef, frame: &mut Json, parts: bool) {
                 let Some(ends) = ribbons::Ends::read(&p) else {
                     continue;
                 };
-                let stream = state.streams.entry(id.into()).or_insert_with(|| Stream {
-                    seen: now,
-                    source: Source::Beam(ribbons::Beam::new(now, 0.)),
-                });
+                let Some(stream) = state.stream(id, || Source::Beam(ribbons::Beam::new(now, 0.)))
+                else {
+                    budget.omitted += 1;
+                    continue;
+                };
                 if let Source::Beam(beam) = &mut stream.source {
                     beam.draw(&p, now, &ends, &mut budget);
                 }
@@ -480,10 +508,10 @@ pub(super) fn project(ctx: &WorldRef, frame: &mut Json, parts: bool) {
                     state.streams.remove(id);
                     continue;
                 };
-                let stream = state.streams.entry(id.into()).or_insert_with(|| Stream {
-                    seen: now,
-                    source: Source::Trail(Default::default()),
-                });
+                let Some(stream) = state.stream(id, || Source::Trail(Default::default())) else {
+                    budget.omitted += 1;
+                    continue;
+                };
                 if let Source::Trail(trail) = &mut stream.source {
                     if !trail.draw(&p, now, ends, &mut budget) {
                         state.streams.remove(id);
@@ -507,14 +535,16 @@ pub(super) fn project(ctx: &WorldRef, frame: &mut Json, parts: bool) {
                 let Some(space) = particles::Space::read(&p, gui, node) else {
                     continue;
                 };
-                let stream = state
-                    .streams
-                    .entry(id.into())
-                    .or_insert_with(|| Stream::emitter(id, now));
+                let Some(stream) =
+                    state.stream(id, || Source::Particles(particles::Emitter::new(id, now)))
+                else {
+                    budget.omitted += 1;
+                    continue;
+                };
                 if let Source::Particles(e) = &mut stream.source {
                     e.update(&p, now, &space, 0);
                     e.draw(&p, &space, &mut budget);
-                    if e.empty() && !p.b("Enabled", true) {
+                    if e.empty() && (!p.b("Enabled", true) || p.n("Rate", 20.) <= 0.) {
                         state.streams.remove(id);
                         continue;
                     }
@@ -523,6 +553,7 @@ pub(super) fn project(ctx: &WorldRef, frame: &mut Json, parts: bool) {
         }
         if let Some(s) = state.streams.get_mut(id) {
             s.seen = now;
+            s.visible = true;
         }
         active.insert(id);
     }
@@ -534,11 +565,12 @@ pub(super) fn project(ctx: &WorldRef, frame: &mut Json, parts: bool) {
         if !parts && w.nodes.class_name(id) != Some("ParticleEmitter2D") {
             return true;
         }
-        active.contains(id.as_str())
+        stream.visible = active.contains(id.as_str());
+        stream.visible
             || match &stream.source {
                 Source::Trail(_) => false,
                 Source::Beam(_) => true,
-                Source::Particles(e) => !e.empty() && (now - stream.seen < 20. || e.frozen),
+                Source::Particles(e) => !e.empty() && (now - stream.seen < 30. || e.frozen),
             }
     });
     if !budget.items.is_empty() {

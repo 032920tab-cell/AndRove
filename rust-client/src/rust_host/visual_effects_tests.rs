@@ -153,6 +153,57 @@ const ATTACHMENTS: &str = r#"
     a.Position=p(-1,0,0); b.Position=p(1,0,0)
 "#;
 #[test]
+fn dormant_beam_offsets_never_starve_visible_beams_or_new_bursts() -> Result<()> {
+    let (lua, ctx) = setup()?;
+    lua.load(ATTACHMENTS).exec()?;
+    lua.load(SOURCE).exec()?;
+    lua.load(
+        r#"
+        beam=Instance.new("Beam",workspace)
+        beam.Attachment0=a;beam.Attachment1=b
+        beam.Texture="rbxassetid://77";beam.TextureSpeed=0
+        beam:SetTextureOffset(.375)
+        other=Instance.new("Beam")
+        other.Texture="rbxassetid://77"
+        other.Enabled=false
+    "#,
+    )
+    .exec()?;
+    close(n(&data(&gui::render(&ctx)?, "beam"), 24), 0.375);
+    lua.load(
+        r#"
+        stale={}
+        for i=1,218 do
+            local b=other:Clone()
+            b:SetTextureOffset(.4)
+            table.insert(stale,b)
+        end
+        source:Emit(5)
+        nextBeam=Instance.new("Beam",workspace)
+        nextBeam.Attachment0=a;nextBeam.Attachment1=b
+    "#,
+    )
+    .exec()?;
+    let frame = gui::render(&ctx)?;
+    assert_eq!(packet(&frame, "particles")["count"], 5);
+    let items = frame["effects"].as_array().unwrap();
+    assert_eq!(items.iter().filter(|e| e["kind"] == "beam").count(), 2);
+    let prior = items
+        .iter()
+        .find(|e| e["kind"] == "beam" && e.get("texture").is_some())
+        .unwrap();
+    close(
+        n(
+            &STANDARD.decode(prior["data"].as_str().unwrap()).unwrap(),
+            24,
+        ),
+        0.375,
+    );
+    assert_eq!(frame["effects"], gui::render(&ctx)?["effects"]);
+    Ok(())
+}
+
+#[test]
 fn textured_beam_bends_through_rotated_attachment_axes_and_wraps_offset() -> Result<()> {
     let (lua, ctx) = setup()?;
     lua.load(ATTACHMENTS).exec()?;
