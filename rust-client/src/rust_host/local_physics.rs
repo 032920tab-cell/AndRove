@@ -1584,26 +1584,21 @@ fn wake_mutated_parts(
     let large = rows.len() > 512;
     let mut seen = std::collections::HashSet::<&str, foldhash::fast::RandomState>::default();
     let mut last = None;
-    // Compact root poses retain one bare ID and empty alias slots.
-    let compact = w.numeric_poses();
-    for id in rows.iter().filter_map(|r| match r {
-        Json::String(id) if compact => Some(id.as_str()),
-        _ => r.get("id").and_then(Json::as_str),
-    }) {
+    w.visit_physics_mutations(rows, |id| {
         if last == Some(id) {
-            continue;
+            return;
         }
         last = Some(id);
         if excluded == Some(id) || (large && !seen.insert(id)) {
-            continue;
+            return;
         }
-        let Some((data, server_owned)) = world::local_part_data(w, id, large) else { continue };
+        let Some((data, server_owned)) = world::local_part_data(w, id, large) else { return };
         if (!server_owned || data.local_revision != 0) && has_velocity(data, server_owned)
             && !active.contains(id)
         {
             active.insert(id.to_owned());
         }
-    }
+    });
 }
 
 fn has_velocity(data: &world::NodeData, server_owned: bool) -> bool {

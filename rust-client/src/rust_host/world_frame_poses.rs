@@ -31,6 +31,31 @@ impl World {
         self.frame_poses.is_some()
     }
 
+    /// Visit ordinary mutation IDs and just the part IDs of compact poses.
+    /// A compact Transform only changes a joint or bone; any resulting part
+    /// motion has its own entry. Script writes may occur between batches.
+    pub(crate) fn visit_physics_mutations<'a>(&self, rows: &'a [Json], mut visit: impl FnMut(&'a str)) {
+        let mut next = 0;
+        if let Some(Journal(saved)) = &self.frame_poses {
+            for pose in saved {
+                for row in &rows[next..pose.start] {
+                    if let Some(id) = row.get("id").and_then(Json::as_str) {
+                        visit(id);
+                    }
+                }
+                if pose.target == PoseTarget::Part {
+                    visit(rows[pose.start].as_str().unwrap());
+                }
+                next = pose.start + pose.target.keys().len();
+            }
+        }
+        for row in &rows[next..] {
+            if let Some(id) = row.get("id").and_then(Json::as_str) {
+                visit(id);
+            }
+        }
+    }
+
     /// The private journal stores offsets into exactly one effects table.
     /// Discard it together with that table, never against a later one.
     pub(crate) fn take_frame_effects(&mut self, export_mutations: bool) -> JsonMap<String, Json> {
@@ -330,6 +355,31 @@ mod tests {
             position: [x, 0.125, -0.],
             rotation: [0., -1., 0., 1., 0., 0., 0., 0., 1.],
         }
+    }
+
+    #[test]
+    fn physics_visits_script_rows_and_part_ids_between_compact_batches() {
+        let ctx = setup();
+        let script_write = |id: &str| {
+            ctx.borrow_mut().effects.entry("mutations").or_insert_with(|| json!([]))
+                .as_array_mut().unwrap().push(json!({"kind":"set","id":id,"property":"Velocity"}));
+        };
+        let visited = || {
+            let w = ctx.borrow();
+            let mut ids = Vec::new();
+            let rows = w.effects["mutations"].as_array().unwrap();
+            w.visit_physics_mutations(rows, |id| ids.push(id.to_owned()));
+            ids
+        };
+        script_write("before");
+        internal_frame(&ctx, || {
+            apply_frame_poses(&ctx, PoseTarget::Transform, vec![pose("motor", 1.)]).unwrap();
+            script_write("middle");
+            apply_frame_poses(&ctx, PoseTarget::Part, vec![pose("part", 2.)]).unwrap();
+            script_write("after");
+            assert_eq!(visited(), ["before", "middle", "part", "after"]);
+        });
+        assert_eq!(visited(), ["before", "motor", "middle", "part", "part", "part", "part", "after"]);
     }
 
     #[test]
