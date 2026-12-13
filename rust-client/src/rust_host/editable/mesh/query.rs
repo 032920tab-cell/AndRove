@@ -1,6 +1,8 @@
 //! Surface queries use f64 intermediates on the f32 bind-pose positions.
 //! All operations share the same quad split, including mesh-part collisions.
 use super::*;
+pub(super) mod spatial;
+use spatial::Bounds;
 
 pub(in crate::rust_host::editable) fn sub(a: V, b: V) -> V {
     std::array::from_fn(|i| a[i] - b[i])
@@ -153,9 +155,9 @@ impl Geometry {
         normals.get(&id).copied().unwrap_or_default()
     }
     fn hit(&self, start: V, dir: Option<V>) -> MultiValue {
-        let mut best = f64::INFINITY;
+        let mut best = (f64::INFINITY, Id::MAX);
         let mut hit = None;
-        for (&f, face) in &self.faces {
+        let mut check = |f, face: &Face| {
             for cs in self.triangles_of(face) {
                 let ids = cs.map(|c| c.0[VERT]);
                 let p = ids.map(|i| self.vertex_pos(i));
@@ -167,10 +169,30 @@ impl Geometry {
                 } else {
                     closest(p, start)
                 };
-                if dist < best {
-                    best = dist;
+                if (dist, f) < best {
+                    best = (dist, f);
                     hit = Some((f, weighted(p, bary), bary, ids));
                 }
+            }
+            best.0
+        };
+        let tree = self.face_index.get(self.faces.len(), || {
+            self.faces
+                .iter()
+                .map(|(&id, face)| {
+                    let mut bounds = Bounds::point(self.vertices[&face.corners[0].0[VERT]].pos);
+                    for c in &face.slice()[1..] {
+                        bounds.include(self.vertices[&c.0[VERT]].pos)
+                    }
+                    (id, bounds)
+                })
+                .collect()
+        });
+        if let Some(tree) = tree {
+            tree.visit(start, dir, f64::INFINITY, |f| check(f, &self.faces[&f]));
+        } else {
+            for (&id, face) in &self.faces {
+                check(id, face);
             }
         }
         let Some((face, p, bary, [a, b, c])) = hit else {
@@ -185,6 +207,23 @@ impl Geometry {
             num(b),
             num(c),
         ])
+    }
+    fn visit_points(&self, p: V, limit: f64, mut check: impl FnMut(Id, f64) -> f64) {
+        let tree = self.vertex_index.get(self.vertices.len(), || {
+            self.vertices
+                .iter()
+                .map(|(&id, v)| (id, Bounds::point(v.pos)))
+                .collect()
+        });
+        if let Some(tree) = tree {
+            tree.visit(p, None, limit, |id| {
+                check(id, length2(sub(self.vertex_pos(id), p)))
+            });
+        } else {
+            for (&id, v) in &self.vertices {
+                check(id, length2(sub(v.pos.map(f64::from), p)));
+            }
+        }
     }
     fn triangulate(&mut self, core: &Core) -> Result<()> {
         let quads = self.triangles - self.faces.len();
@@ -233,14 +272,14 @@ pub(super) fn install<M: UserDataMethods<Mesh>>(m: &mut M) {
     m.add_method("FindClosestVertex", |_, m, p: Value| {
         m.read(|g| {
             let p = point(Some(&p))?.map(f64::from);
-            let mut closest = (f64::INFINITY, None);
-            for (&id, v) in &g.vertices {
-                let d = length2(sub(v.pos.map(f64::from), p));
-                if d < closest.0 {
-                    closest = (d, Some(id));
+            let mut closest = (f64::INFINITY, Id::MAX);
+            g.visit_points(p, f64::INFINITY, |id, d| {
+                if (d, id) < closest {
+                    closest = (d, id)
                 }
-            }
-            Ok(closest.1)
+                closest.0
+            });
+            Ok((closest.1 != Id::MAX).then_some(closest.1))
         })
     });
     m.add_method("FindVerticesWithinSphere", |_, m, a: MultiValue| {
@@ -250,12 +289,15 @@ pub(super) fn install<M: UserDataMethods<Mesh>>(m: &mut M) {
             if r < 0. {
                 return Err(err("Negative radius"));
             }
-            Ok(g.vertices
-                .iter()
-                .filter_map(|(&id, v)| {
-                    (length2(sub(v.pos.map(f64::from), p)) <= r * r).then_some(id)
-                })
-                .collect::<Vec<_>>())
+            let mut found = Vec::new();
+            g.visit_points(p, r * r, |id, d| {
+                if d <= r * r {
+                    found.push(id);
+                }
+                r * r
+            });
+            found.sort_unstable();
+            Ok(found)
         })
     });
     m.add_method("Triangulate", |_, m, ()| m.write(Geometry::triangulate));

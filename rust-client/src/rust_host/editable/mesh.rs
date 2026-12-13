@@ -76,6 +76,8 @@ pub(super) struct Geometry {
     // Flat (attribute, face, vertex) indexes. Build only queried channels.
     // Immutable across position/value edits, shared by unedited copies.
     reverse: [OnceCell<Rc<Vec<(Id, Id, Id)>>>; 3],
+    vertex_index: query::spatial::Cache,
+    face_index: query::spatial::Cache,
 }
 fn id(v: Option<&Value>) -> Result<Id> {
     let n = number(v)?;
@@ -260,6 +262,8 @@ impl Geometry {
         self.vertices[&v].pos.map(f64::from)
     }
     fn changed(&mut self) {
+        self.vertex_index.invalidate();
+        self.face_index.invalidate();
         self.bounds.take();
         self.auto.take();
     }
@@ -382,6 +386,7 @@ impl Geometry {
         Some(f.corners[f.corner(v)?])
     }
     fn topology_changed(&mut self) {
+        self.face_index.invalidate();
         for channel in &mut self.reverse {
             channel.take();
         }

@@ -191,7 +191,7 @@ impl UserData for Image {
                 combine: optional_enum(lua, "ImageCombineType", a.get(2), 5)?,
                 alpha: optional_enum(lua, "ImageAlphaType", a.get(3), 1)?,
             };
-            im.with_source(a.get(1), |p, source| p.blit(position, source, paint))
+            im.blit_from(a.get(1), position, paint)
         });
         m.add_method("DrawImageTransformed", |lua, im, a: MultiValue| {
             let pos = vec2(a.front())?;
@@ -219,6 +219,14 @@ impl UserData for Image {
                 Value::Nil => None,
                 v => Some(vec2(Some(&v))?),
             };
+            if scale == [1., 1.] && degrees == 0. {
+                if let Some(pivot) = pivot {
+                    let offset = [pos[0] - pivot[0], pos[1] - pivot[1]];
+                    if offset.iter().all(|x| x.fract() == 0.) {
+                        return im.blit_from(a.get(3), offset, paint);
+                    }
+                }
+            }
             im.with_source(a.get(3), |p, s| {
                 p.transform(
                     s,
@@ -363,6 +371,20 @@ struct Transform {
     paint: Paint,
 }
 impl Image {
+    fn blit_from(&self, v: Option<&Value>, pos: [f64; 2], paint: Paint) -> Result<()> {
+        if let Some(Value::UserData(ud)) = v {
+            let src = ud
+                .borrow::<Image>()
+                .map_err(|_| err("EditableImage expected"))?;
+            if src.0 == self.0 {
+                return self.write(|p| {
+                    p.blit_self(pos, paint);
+                    Ok(())
+                });
+            }
+        }
+        self.with_source(v, |p, source| p.blit(pos, source, paint))
+    }
     fn with_source(
         &self,
         v: Option<&Value>,
@@ -462,6 +484,42 @@ impl Pixels {
                 hit(base + 1., frac)
             } else {
                 hit(y.round(), 1.)
+            }
+        }
+    }
+    /// DrawImage translated onto itself. Visit rows and pixels in memmove
+    /// order so overlapping regions never need a full second pixel buffer.
+    fn blit_self(&mut self, pos: [f64; 2], mut paint: Paint) {
+        let [x, y] = pos.map(f64::round);
+        if x.abs() >= self.w as f64 || y.abs() >= self.h as f64 {
+            return;
+        }
+        let (sx, sy) = ((-x) as usize, (-y) as usize);
+        let (dx, dy) = (x as usize, y as usize);
+        let width = self.w - sx - dx;
+        let height = self.h - sy - dy;
+        let overwrite = paint.combine == 2 && paint.alpha == 1;
+        if overwrite && x == 0. {
+            if y != 0. {
+                self.data
+                    .copy_within(sy * self.w * 4..(sy + height) * self.w * 4, dy * self.w * 4);
+            }
+            return;
+        }
+        for j in 0..height {
+            let row = if dy > 0 { height - 1 - j } else { j };
+            let from = (sx + (sy + row) * self.w) * 4;
+            let to = (dx + (dy + row) * self.w) * 4;
+            if overwrite {
+                self.data.copy_within(from..from + width * 4, to);
+            } else {
+                for i in 0..width {
+                    let col = if dx > 0 { width - 1 - i } else { i };
+                    let source = from + col * 4;
+                    let dest = to + col * 4;
+                    paint.rgba.copy_from_slice(&self.data[source..source + 4]);
+                    paint.draw(&mut self.data[dest..dest + 4], 1.);
+                }
             }
         }
     }
@@ -609,5 +667,38 @@ impl Pixels {
             return Some(STANDARD.encode(png));
         }
         None
+    }
+}
+
+#[test]
+fn overlapping_self_blits_match_a_frozen_source_for_all_combine_and_alpha_modes() {
+    let source = Pixels {
+        w: 7,
+        h: 5,
+        data: (0..7 * 5 * 4).map(|i| (i * 43 + 19) as u8).collect(),
+    };
+    for combine in 1..=14 {
+        for alpha in 1..=3 {
+            let paint = Paint {
+                rgba: [0; 4],
+                combine,
+                alpha,
+            };
+            for y in [-6, -3, 0, 1, 3, 5] {
+                for x in [-7, -4, -1, 0, 2, 5, 7] {
+                    let mut direct = source.clone();
+                    let mut expected = source.clone();
+                    let pos = [x as f64, y as f64];
+                    let ptr = direct.data.as_ptr();
+                    direct.blit_self(pos, paint);
+                    expected.blit(pos, &source, paint);
+                    assert_eq!(direct.data.as_ptr(), ptr);
+                    assert_eq!(
+                        direct.data, expected.data,
+                        "{pos:?} combine={combine} alpha={alpha}"
+                    );
+                }
+            }
+        }
     }
 }

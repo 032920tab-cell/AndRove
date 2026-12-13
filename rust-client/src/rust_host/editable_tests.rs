@@ -994,3 +994,72 @@ fn loaded_signal_tracks_transitions_and_object_signals_disconnect_on_destroy() -
     )
     .exec()
 }
+
+#[test]
+fn grid_queries_keep_stable_hits_after_geometry_edits() -> Result<()> {
+    let (lua, _world) = setup()?;
+    lua.load(
+        r#"
+        local m=assets:CreateEditableMesh()
+        local points,cells={},{}
+        for y=0,64 do
+            for x=0,64 do table.insert(points,p(x,y,0)) end
+        end
+        local ids=m:BatchAdd(Enum.MeshAttribute.Vertex,points)
+        for y=0,63 do
+            for x=0,63 do
+                local i=y*65+x+1
+                table.insert(cells,{ids[i],ids[i+1],ids[i+66],ids[i+65]})
+            end
+        end
+        grid,vids,faces=m,ids,m:BatchAdd(Enum.MeshAttribute.Face,cells)
+    "#,
+    )
+    .exec()?;
+    let start = std::time::Instant::now();
+    lua.load(r#"
+        local m,ids=grid,vids
+        for i=1,96 do
+            local x,y=(i*37)%64,(i*21)%64
+            local expected=faces[y*64+x+1]
+            local point=p(x+.25,y+.75,0)
+            local at=point+p(0,0,2)
+            local f,hit=m:RaycastLocal(at,p(0,0,-2))
+            assert(f==expected and hit==point,"ray")
+            local nf,near=m:FindClosestPointOnSurface(at)
+            assert(nf==expected and near==point,"nearest triangle")
+            assert(m:FindClosestVertex(point)==ids[(y+1)*65+x+1],"nearest vertex")
+            local within=m:FindVerticesWithinSphere(p(x+.5,y+.5,0),.72)
+            assert(#within==4 and within[1]==ids[y*65+x+1] and within[4]==ids[(y+1)*65+x+2],"ordered sphere")
+        end
+    "#).exec()?;
+    eprintln!("grid fixture: 384 queries in {:?}", start.elapsed());
+    lua.load(
+        r#"
+        local m=grid
+        for i=1,10 do
+            assert(m:RaycastLocal(p(32,32,1),p(0,0,-2))==faces[31*64+32],"equal boundary")
+            assert(m:FindClosestVertex(p(32.5,32.5,0))==vids[32*65+33],"tie")
+            assert(m:RaycastLocal(p(10,10,1),p(0,0,0))==nil)
+        end
+        local cp=assets:CreateEditableMeshAsync(Content.fromObject(m))
+        m:RemoveFace(faces[1])
+        assert(m:RaycastLocal(p(.25,.75,1),p(0,0,-2))==nil)
+        assert(cp:RaycastLocal(p(.25,.75,1),p(0,0,-2))==faces[1])
+        local origin=p(-2,-2,3)
+        m:SetPosition(vids[2],origin)
+        for i=1,10 do
+            assert(m:FindClosestVertex(origin)==vids[2])
+            assert(m:FindVerticesWithinSphere(origin,0)[1]==vids[2])
+            local f,hit=m:FindClosestPointOnSurface(origin)
+            assert(f==faces[2] and hit==origin)
+        end
+        assert(cp:FindClosestVertex(origin)~=vids[2])
+        local isolated=m:AddVertex(p(-5,-5,5))
+        assert(m:FindClosestVertex(p(-5,-5,5))==isolated)
+        m:RemoveUnused()
+        assert(m:FindClosestVertex(p(-5,-5,5))~=isolated)
+    "#,
+    )
+    .exec()
+}
