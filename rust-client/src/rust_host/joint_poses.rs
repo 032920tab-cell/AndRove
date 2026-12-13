@@ -215,7 +215,7 @@ fn report(ctx: &WorldRef, ids: &HashSet<String>, error: mlua::Error) {
 }
 fn batch(
     ctx: &WorldRef,
-    graph: &Graph,
+    graph: &Rc<Graph>,
     ids: &HashSet<String>,
     inputs: &mut solver::Inputs,
     numeric: bool,

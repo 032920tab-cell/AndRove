@@ -16,6 +16,7 @@ pub(super) struct Inputs {
     sockets: InputMap<Frame>,
     endpoints: InputMap<[Option<Rc<str>>; 2]>,
     scores: InputMap<geometry::RootScore>,
+    route: Option<Box<Route>>,
 }
 
 impl Inputs {
@@ -28,7 +29,9 @@ impl Inputs {
                 // CFrame, Transform and velocity don't affect a part's
                 // root rank. Size, name and every general write may.
                 if !pose {
-                    self.scores.remove(id);
+                    if self.scores.remove(id).is_some() {
+                        self.route = None;
+                    }
                     self.endpoints.remove(id);
                 }
             })
@@ -94,6 +97,64 @@ pub(super) struct Prepared {
     pub writes: Vec<world::PoseWrite>,
     pub members: Vec<String>,
     pub frames: Vec<world::FramePose>,
+}
+
+/// A fully driven tree needs only its breadth-first order between frames.
+/// Never hold the graph alive or retain a solved pose. An incremental
+/// Graph update uses Rc::make_mut, which also detaches this weak pointer.
+struct Route {
+    graph: Weak<Graph>,
+    headers: world::HeaderMark,
+    order: u64,
+    steps: Vec<Step>,
+}
+
+struct Step {
+    edge: u32,
+    // Earlier solved step, or ROOT when the parent is the assembly root.
+    parent: u16,
+    forward: bool,
+}
+const ROOT: u16 = u16::MAX;
+const _: () = assert!(LIMIT < ROOT as usize);
+
+impl Route {
+    fn matches(&self, ctx: &WorldRef, graph: &Rc<Graph>, ids: &HashSet<String>) -> bool {
+        let w = ctx.borrow();
+        self.headers == w.nodes.header_mark()
+            && self.order == w.order_epoch
+            && self.graph.as_ptr() == Rc::as_ptr(graph)
+            && self.steps.len() == ids.len()
+            && self.steps.iter().all(|s| ids.contains(&graph.edges[s.edge as usize].id))
+    }
+
+    fn solve(&self, ctx: &WorldRef, graph: &Graph, inputs: &mut Inputs) -> mlua::Result<Prepared> {
+        let mut poses: Vec<Frame> = Vec::with_capacity(self.steps.len());
+        let mut frames = Vec::with_capacity(self.steps.len());
+        let fields = serde_json::Map::new();
+        for step in &self.steps {
+            let edge = &graph.edges[step.edge as usize];
+            let (a, b) = (edge.a.as_deref().unwrap(), edge.b.as_deref().unwrap());
+            let (parent, child) = if step.forward { (a, b) } else { (b, a) };
+            let pose = if step.parent == ROOT {
+                previous(ctx, parent)?
+            } else {
+                poses[step.parent as usize]
+            };
+            let r = relative_with_inputs(ctx, &edge.id, &edge.class, &fields, Transforms::Targets, inputs)?;
+            let next = pose.mul(if step.forward { r } else { r.inv() })?;
+            poses.push(next);
+            if part_changed(ctx, child, next) {
+                frames.push(world::FramePose { id: child.into(), position: next.p, rotation: next.r });
+            }
+        }
+        Ok(Prepared { writes: Vec::new(), members: Vec::new(), frames })
+    }
+}
+
+fn previous(ctx: &WorldRef, id: &str) -> mlua::Result<Frame> {
+    frame(ctx, id, "CFrame")
+        .map_err(|_| err(format!("joint branch CFrame is unavailable for {id}")))
 }
 
 // C0/C1 only expose the attachment's local CFrame. Rig sockets can sit
@@ -238,14 +299,14 @@ pub(super) fn prepare(
     }
     let edges = edits.keys().filter_map(|id| graph.edge(id));
     prepare_with_inputs(ctx, graph, edges, |edge| edits.get(&edge.id), mode,
-        authoritative, &mut Inputs::default(), false)
+        authoritative, &mut Inputs::default(), false, None)
 }
 
 /// Target flushes change no C0/C1 fields. Borrow the pending set itself
 /// rather than building another table of cloned IDs and empty field maps.
 pub(super) fn prepare_targets(
     ctx: &WorldRef,
-    graph: &Graph,
+    graph: &Rc<Graph>,
     ids: &HashSet<String>,
     inputs: &mut Inputs,
     numeric: bool,
@@ -260,12 +321,33 @@ pub(super) fn prepare_targets(
             return Err(err("joint pose batch exceeds 4096 joints"));
         }
     }
+    let cacheable = numeric && ids.len() <= CACHE_PARTS && graph.edges.len() <= u32::MAX as usize;
+    if let Some(route) = inputs.route.take() {
+        if cacheable && route.matches(ctx, graph, ids) {
+            let result = route.solve(ctx, graph, inputs);
+            inputs.route = Some(route);
+            return result;
+        }
+    }
     let targets = ids.iter().filter_map(|id| graph.edge(id)).filter(|edge| drives(edge));
     let empty = serde_json::Map::new();
+    let mut steps = cacheable.then(|| Vec::with_capacity(ids.len()));
     // Only active rigid edges reach the dirty lookup below.
-    prepare_with_inputs(ctx, graph, targets, |edge| {
+    let result = prepare_with_inputs(ctx, graph, targets, |edge| {
         (edge.class != "WeldConstraint" && ids.contains(&edge.id)).then_some(&empty)
-    }, Transforms::Targets, &HashSet::new(), inputs, numeric)
+    }, Transforms::Targets, &HashSet::new(), inputs, numeric, steps.as_mut())?;
+    // Every step is unique and driven. Equal cardinality rules out
+    // unregistered, inactive or redundant targets in the pending set.
+    if let Some(steps) = steps.filter(|v| !v.is_empty() && v.len() == ids.len()) {
+        let w = ctx.borrow();
+        inputs.route = Some(Box::new(Route {
+            graph: Rc::downgrade(graph),
+            headers: w.nodes.header_mark(),
+            order: w.order_epoch,
+            steps,
+        }));
+    }
+    Ok(result)
 }
 
 fn prepare_with_inputs<'a, 'b>(
@@ -277,6 +359,7 @@ fn prepare_with_inputs<'a, 'b>(
     authoritative: &HashSet<String>,
     inputs: &mut Inputs,
     numeric: bool,
+    mut route: Option<&mut Vec<Step>>,
 ) -> mlua::Result<Prepared> {
     // One root per connected component. Keep the size for the batch limit,
     // and collect member IDs in root order during the actual solve below.
@@ -301,6 +384,11 @@ fn prepare_with_inputs<'a, 'b>(
         roots.push((root, members.len() + 1));
     }
     roots.sort_unstable();
+    // Every root candidate must be tracked: a general write to any
+    // ranked part invalidates the order in Inputs::refresh.
+    if route.is_some() && covered.iter().any(|id| !inputs.scores.contains_key(*id)) {
+        route.take().unwrap().clear();
+    }
     let mut writes = Vec::new();
     let mut frames = Vec::new();
     let mut all = Vec::with_capacity(if numeric { 0 } else { covered.len().min(LIMIT) });
@@ -313,13 +401,10 @@ fn prepare_with_inputs<'a, 'b>(
         // No writes are applied until the whole batch has succeeded. Only
         // unchanged branches need their old poses; animated edges use the
         // target instead. Carry the solved pose directly to its children.
-        let previous = |id: &str| {
-            frame(ctx, id, "CFrame")
-                .map_err(|_| err(format!("joint branch CFrame is unavailable for {id}")))
-        };
+        let previous = |id: &str| previous(ctx, id);
         covered.remove(root.as_str());
-        let mut queue = VecDeque::from([(root.as_str(), previous(&root)?, false)]);
-        while let Some((parent, pose, moved)) = queue.pop_front() {
+        let mut queue = VecDeque::from([(root.as_str(), previous(&root)?, false, ROOT)]);
+        while let Some((parent, pose, moved, parent_step)) = queue.pop_front() {
             let mut old_inverse = None;
             for index in graph.incident.get(parent).into_iter().flatten() {
                 let edge = &graph.edges[*index];
@@ -339,6 +424,18 @@ fn prepare_with_inputs<'a, 'b>(
                     all.push(member.to_owned());
                 }
                 let dirty = lookup(edge);
+                if dirty.is_none() {
+                    if let Some(steps) = route.take() {
+                        steps.clear();
+                    }
+                }
+                let step = if let Some(steps) = &mut route {
+                    let i = steps.len() as u16;
+                    steps.push(Step { edge: *index as u32, parent: parent_step, forward });
+                    i
+                } else {
+                    ROOT
+                };
                 let moving = !authoritative.contains(child) && (dirty.is_some() || moved);
                 let next = if !moving {
                     previous(child)?
@@ -370,7 +467,7 @@ fn prepare_with_inputs<'a, 'b>(
                         writes.push(write);
                     }
                 }
-                queue.push_back((child, next, moving));
+                queue.push_back((child, next, moving, step));
             }
         }
         // Match Graph::connected's breadth-first order, followed by the

@@ -323,10 +323,20 @@ fn animated_received_rig_tracks_socket_changes_on_shared_and_owned_nodes() -> ml
 
 #[test]
 fn joint_pose_inputs_follow_new_offsets_endpoints_and_assembly_rank() -> mlua::Result<()> {
+    for numeric in [false, true] {
+        exercise_joint_input_edits(numeric)?;
+    }
+    Ok(())
+}
+
+fn exercise_joint_input_edits(numeric: bool) -> mlua::Result<()> {
     let lua = Lua::new();
     let world = fixture();
     super::install_bindings(&lua, &world)?;
-    let flush = || super::movement::flush_joint_poses(&lua, &world);
+    let flush = || {
+        let solve = || super::movement::flush_joint_poses(&lua, &world);
+        if numeric { super::world::internal_frame(&world, solve) } else { solve() }
+    };
     lua.load(r#"
         a,b = Instance.new("Part",workspace),Instance.new("Part",workspace)
         a.RootPriority = 10
@@ -380,6 +390,60 @@ fn joint_pose_inputs_follow_new_offsets_endpoints_and_assembly_rank() -> mlua::R
     "#).exec()?;
     flush()?;
     lua.load("assert(a.Position == Vector3.new(0,-2,0) and b.Position == Vector3.new(6,5,0), 'name')").exec()
+}
+
+#[test]
+fn numeric_joint_tree_matches_full_solve_across_moving_roots_and_partial_targets() -> mlua::Result<()> {
+    let run = |numeric| -> mlua::Result<Vec<Json>> {
+        let lua = Lua::new();
+        let w = fixture();
+        super::install_bindings(&lua, &w)?;
+        lua.load(r#"
+            local function part(x)
+                local p = Instance.new("Part",workspace)
+                p.CFrame = CFrame.new(x,0,0)
+                return p
+            end
+            local function motor(a,b)
+                local j = Instance.new("Motor6D",a)
+                j.Part0, j.Part1 = a,b
+                j.C0 = CFrame.new(2,0,0)
+                return j
+            end
+            a,b,c,d,e,f = part(0),part(2),part(4),part(-2),part(10),part(12)
+            a.RootPriority,e.RootPriority = 5,5
+            ab,bc,da,ef = motor(a,b),motor(b,c),motor(d,a),motor(e,f)
+        "#).exec()?;
+        let mut frames = Vec::new();
+        for i in 1..=16 {
+            lua.globals().set("i", i)?;
+            lua.load(r#"
+                a.CFrame = CFrame.new(i,2,3) * CFrame.Angles(0,0.01*i,0)
+                if i == 5 then c.RootPriority = 7 end
+                if i == 9 then da.Part1 = e end
+                if i == 11 then bc.Enabled = false end
+                if i == 13 then bc.Enabled = true end
+                if i ~= 7 then ab.Transform = CFrame.new(i,0,0) end
+                if i ~= 8 then bc.Transform = CFrame.Angles(i/10,0,0) end
+                da.Transform = CFrame.new(0,i,0)
+                ef.Transform = CFrame.new(0,0,i)
+            "#).exec()?;
+            let solve = || super::movement::flush_joint_poses(&lua, &w);
+            if numeric { super::world::internal_frame(&w, solve)?; } else { solve()?; }
+            assert!(!w.borrow().effects.contains_key("joint_pose_errors"));
+            for name in ["a", "b", "c", "d", "e", "f"] {
+                let id = instance_id(&lua.globals().get::<Value>(name)?).unwrap();
+                frames.push(get_property(&w, &id, "CFrame")?);
+            }
+        }
+        Ok(frames)
+    };
+    let full = run(false)?;
+    let numeric = run(true)?;
+    for (i, (actual, expected)) in numeric.iter().zip(&full).enumerate() {
+        assert_eq!(actual, expected, "frame {}, part {}", i / 6 + 1, i % 6);
+    }
+    Ok(())
 }
 
 #[test]
