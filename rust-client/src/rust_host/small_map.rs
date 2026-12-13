@@ -33,6 +33,17 @@ impl<V, K: AsRef<str>> SmallMap<V,K> {
         self.entries.binary_search_by(|(existing, _)| existing.as_ref().cmp(key))
     }
 
+    /// For the usual handful of properties, equality can reject a key
+    /// by length alone. Only insertion needs the position of a miss.
+    #[inline]
+    fn index_of(&self, key: &str) -> Option<usize> {
+        if self.entries.len() <= 8 {
+            self.entries.iter().position(|(name, _)| name.as_ref() == key)
+        } else {
+            self.position(key).ok()
+        }
+    }
+
     /// Run `edit` on the entries as a `Vec`, then store them exactly sized.
     fn edit<R>(&mut self, edit: impl FnOnce(&mut Vec<(K, V)>) -> R) -> R {
         let mut entries = std::mem::take(&mut self.entries).into_vec();
@@ -42,15 +53,15 @@ impl<V, K: AsRef<str>> SmallMap<V,K> {
     }
 
     pub fn get(&self, key: &str) -> Option<&V> {
-        self.position(key).ok().map(|index| &self.entries[index].1)
+        self.index_of(key).map(|index| &self.entries[index].1)
     }
 
     pub fn get_mut(&mut self, key: &str) -> Option<&mut V> {
-        self.position(key).ok().map(move |index| &mut self.entries[index].1)
+        self.index_of(key).map(move |index| &mut self.entries[index].1)
     }
 
     pub fn contains_key(&self, key: &str) -> bool {
-        self.position(key).is_ok()
+        self.index_of(key).is_some()
     }
 
     pub fn len(&self) -> usize {
@@ -76,7 +87,7 @@ impl<V, K: AsRef<str>> SmallMap<V,K> {
     }
 
     pub fn remove(&mut self, key: &str) -> Option<V> {
-        let index = self.position(key).ok()?;
+        let index = self.index_of(key)?;
         Some(self.edit(|entries| entries.remove(index).1))
     }
 
