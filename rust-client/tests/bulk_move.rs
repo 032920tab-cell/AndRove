@@ -42,6 +42,46 @@ fn packaged_bulk_move_smoke_runs_with_real_luau() {
 }
 
 #[test]
+fn isolated_part_pose_aliases_stay_coherent_before_and_after_welding() {
+    run(r#"
+        local a=Instance.new("Part",workspace)
+        local b=Instance.new("Part",workspace)
+        a.Anchored=true
+        b.Anchored=true
+        b.CFrame=CFrame.new(0,0,8)
+        local target=CFrame.new(6,1,0)*CFrame.Angles(0,math.pi/2,0)
+        local changed,coherent=0,true
+        a:GetPropertyChangedSignal("CFrame"):Connect(function()
+            changed+=1
+            coherent=coherent and a.Position==a.CFrame.Position
+        end)
+        a.CFrame=target
+        workspace:BulkMoveTo({a},{target})
+        task.wait()
+        assert(changed==1 and coherent,changed)
+        assert(a.Position==Vector3.new(6,1,0) and math.abs(a.Orientation.Y-90)<0.001)
+        assert(b.Position==Vector3.new(0,0,8))
+        local weld=Instance.new("WeldConstraint",a)
+        weld.Part0=a
+        weld.Part1=b
+        -- Two anchored parts are separate assemblies. Only one end
+        -- should stay anchored when the joint is expected to carry b.
+        assert(not weld.Active)
+        b.Anchored=false
+        assert(weld.Active)
+        a.CFrame=target+Vector3.new(4,0,0)
+        task.wait()
+        assert(math.abs(b.Position.X-4)<0.001,tostring(b.Position))
+        weld:Destroy()
+        b.Anchored=true
+        a.CFrame=target
+        task.wait()
+        assert(math.abs(b.Position.X-4)<0.001,tostring(b.Position))
+        assert(changed==3 and coherent,changed)
+    "#);
+}
+
+#[test]
 fn bulk_event_modes_callbacks_see_complete_batch_and_noop_is_silent() {
     run(&format!(
         "{RIG}\n{}",

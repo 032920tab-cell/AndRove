@@ -119,7 +119,7 @@ pub(crate) fn apply_pose_command(
     let mut rows = Vec::new();
     let mut actor_writes = Vec::new();
     for write in writes {
-        if !seen.insert(&write.id) {
+        if writes.len() > 1 && !seen.insert(&write.id) {
             return Err(error("duplicate pose batch target"));
         }
         // Validate against a temporary Node: caching a wrapper here would
@@ -133,6 +133,11 @@ pub(crate) fn apply_pose_command(
             if write.fields.is_empty() || write.fields.len() > 6 {
                 return Err(error("invalid pose batch fields"));
             }
+            let chain = class_chain(&node.class_name);
+            let model = chain.iter().any(|c| c == "Model");
+            let part = chain.iter().any(|c| c == "BasePart");
+            let camera = chain.iter().any(|c| c == "Camera");
+            let attachment = chain.iter().any(|c| c == "Attachment");
             for (key, value) in &write.fields {
                 if !matches!(
                     key.as_str(),
@@ -155,11 +160,6 @@ pub(crate) fn apply_pose_command(
                 ) {
                     return Err(error("invalid pose batch property"));
                 }
-                let chain = class_chain(&node.class_name);
-                let model = chain.iter().any(|c| c == "Model");
-                let part = chain.iter().any(|c| c == "BasePart");
-                let camera = chain.iter().any(|c| c == "Camera");
-                let attachment = chain.iter().any(|c| c == "Attachment");
                 let allowed = match key.as_str() {
                     "WorldPivot" | EXPLICIT_PIVOT => model,
                     "CFrame" => part || camera || attachment,
@@ -320,17 +320,18 @@ pub(crate) fn apply_pose_command(
             .map_err(|_| error("pose mutation byte limit exceeded"))?;
     }
     // No fallible operation remains before every local field is committed.
+    let mut revision = world.local_revision;
     for write in writes {
+        // The target is unique in this transaction. Detach and invalidate
+        // once, but preserve one revision and journal row per field.
+        let data = world.nodes.pose_data_mut(&write.id).unwrap();
         for (key, value) in &write.fields {
-            world.local_revision = world.local_revision.wrapping_add(1).max(1);
-            let revision = world.local_revision;
-            // Pose fields never change a header field, so an untouched
-            // received part keeps its shared record plus this data.
-            let data = world.nodes.pose_data_mut(&write.id).unwrap();
+            revision = revision.wrapping_add(1).max(1);
             data.local_overrides.insert_ref(key, value);
-            data.local_revision = revision;
         }
+        data.local_revision = revision;
     }
+    world.local_revision = revision;
     world
         .effects
         .entry("mutations")
@@ -380,6 +381,34 @@ mod tests {
             .collect(),
         }
     }
+    #[test]
+    fn one_target_keeps_an_ordered_journal_and_one_revision_per_field() {
+        let ctx = setup();
+        ctx.borrow_mut().local_revision = u64::MAX - 1;
+        let mut p = write("part");
+        p.fields.insert("Position".into(), json!({"$vector3":[10.,0.,0.]}));
+        p.fields.insert("Orientation".into(), json!({"$vector3":[0.,0.,0.]}));
+        p.fields.insert("Rotation".into(), json!({"$vector3":[0.,0.,0.]}));
+        let changes = apply_pose_batch(&ctx, std::slice::from_ref(&p), true).unwrap();
+        assert_eq!(changes, vec![("part".into(), "CFrame".into())]);
+        {
+            let w = ctx.borrow();
+            assert_eq!(w.local_revision, 3);
+            let node = &w.nodes["part"];
+            assert_eq!(node.local_revision, 3);
+            let rows = w.effects["mutations"].as_array().unwrap();
+            assert_eq!(rows.len(), 4);
+            for ((key, value), row) in p.fields.iter().zip(rows) {
+                assert_eq!(node.local_overrides.get(key), Some(value));
+                assert_eq!(row["property"], key.as_str());
+                assert_eq!(&row["value"], value);
+                assert_eq!(row["_pivot_cframe_only"], true);
+            }
+        }
+        assert!(apply_pose_batch(&ctx, &[p.clone(), p], false).is_err());
+        assert_eq!(ctx.borrow().local_revision, 3);
+    }
+
     #[test]
     fn bad_later_target_does_not_commit_the_first_pose() {
         let w = setup();

@@ -65,6 +65,40 @@ fn part(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
     }
     Ok(())
 }
+/// Comparing an already-local pose should not materialize a JSON matrix.
+/// Keep the general property lookup for independent aliases and wire forms.
+fn matches_pose(ctx: &WorldRef, id: &str, target: Frame, fields: &serde_json::Map<String, Json>) -> bool {
+    let world = ctx.borrow();
+    let local = world::local_fields(&world, id);
+    fields.iter().all(|(key, next)| {
+        if let Some(values) = local {
+            if key == "CFrame" {
+                if let Some((p, r)) = values.packed_frame() {
+                    return Frame::from_cf(&CFrameValue::new(p, r)).is_ok_and(|old| old == target);
+                }
+            } else if values.packed_vector(key).is_some() {
+                return values.matches(key, next) == Some(true);
+            }
+        }
+        world::get_property(ctx, id, key).is_ok_and(|old| {
+            if key == "CFrame" {
+                Frame::decode(&old).is_ok_and(|frame| frame == target)
+            } else {
+                world::attribute_value_eq(&old, next)
+            }
+        })
+    })
+}
+
+fn part_write(ctx: &WorldRef, id: &str, target: Frame) -> (world::PoseWrite, bool) {
+    let fields = part_fields(&target.value())
+        .into_iter()
+        .map(|(k, v)| (k.into(), v))
+        .collect();
+    let same = matches_pose(ctx, id, target, &fields);
+    (world::PoseWrite { id: id.into(), fields }, same)
+}
+
 fn prepare(
     ctx: &WorldRef,
     root: &str,
@@ -80,6 +114,19 @@ fn prepare(
         Frame::from_cf(&r.target.value())?;
     }
     let graph = Graph::build(ctx, Scope::Rigid)?;
+    // A single isolated part needs no member list or component index.
+    // Actor replay still needs the complete fingerprint and edge list.
+    if let [request] = requests {
+        if !fingerprint && !graph.incident.contains_key(&request.id) {
+            let (write, same) = part_write(ctx, &request.id, request.target);
+            let (writes, unchanged) = if same {
+                (Vec::new(), vec![write])
+            } else {
+                (vec![write], Vec::new())
+            };
+            return Ok(Prepared { writes, unchanged, fingerprint: None });
+        }
+    }
     let mut components = Vec::<Component>::new();
     let mut membership = HashMap::<String, usize>::new();
     for r in requests {
@@ -143,23 +190,7 @@ fn prepare(
                     .map(|v| Frame::decode(&v).map(Frame::json).unwrap_or(v));
                 reads.push(json!({"id":id,"class":class,"parent":parent,"pose":pose}));
             }
-            let fields = part_fields(&target.value())
-                .into_iter()
-                .map(|(k, v)| (k.into(), v))
-                .collect::<serde_json::Map<_, _>>();
-            let same = fields.iter().all(|(key, next)| {
-                world::get_property(ctx, id, key).is_ok_and(|old| {
-                    if key == "CFrame" {
-                        Frame::decode(&old).is_ok_and(|frame| frame == target)
-                    } else {
-                        world::attribute_value_eq(&old, next)
-                    }
-                })
-            });
-            let write = world::PoseWrite {
-                id: id.clone(),
-                fields,
-            };
+            let (write, same) = part_write(ctx, id, target);
             if same {
                 unchanged.push(write);
             } else {
