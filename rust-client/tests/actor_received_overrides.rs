@@ -143,7 +143,9 @@ fn actor_sees_each_in_place_pose_write_and_velocity_change() {
             );
             displacement += f64::from(speed) / 60.;
             assert!((root[0].as_f64().unwrap() - displacement).abs() < 1e-5);
-            assert!((root[2].as_f64().unwrap() - (displacement / 6.).to_degrees()).abs() < 1e-4);
+            let angle = ((displacement / 6.).to_degrees() * 1000.).round() / 1000.;
+            assert_eq!(root[2], json!(f64::from(angle as f32)));
+            assert_eq!(root[3], root[2]);
             assert_eq!(actor, root);
         }
     }

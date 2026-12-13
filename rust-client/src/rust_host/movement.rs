@@ -52,6 +52,10 @@ mod tool_grip;
 pub(crate) use pivots::scaling::scale_or_one as model_scale_or_one;
 #[path = "part_transform_aliases.rs"]
 mod part_aliases;
+pub(crate) use part_aliases::{
+    independent as independent_part_alias, local_frame as local_alias_frame,
+    position_from_frame as part_position_from_frame,
+};
 pub(crate) use part_aliases::{alias as part_transform_alias, clear_overrides as clear_received_part_overrides, from_frame as part_alias_from_frame, position as part_alias_position};
 pub(crate) use pivots::bulk_move::replay as replay_bulk_move;
 pub(crate) use pivots::joint_poses::{

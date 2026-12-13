@@ -114,8 +114,8 @@ pub(crate) fn received_property(node: &world::Node, key: &str) -> Option<Json> {
     received_property_ref(node, key).cloned()
 }
 
-pub(crate) fn received_property_ref<'a>(node: &'a world::Node, key: &str) -> Option<&'a Json> {
-    node.properties.get(RECEIVED)?.get("fields")?.get(key)
+pub(crate) fn received_property_ref<'a>(data: &'a world::NodeData, key: &str) -> Option<&'a Json> {
+    data.properties.get(RECEIVED)?.get("fields")?.get(key)
 }
 pub(crate) fn received_revision(node: &world::Node, key: &str) -> Option<u64> {
     received_property(node, key)?;

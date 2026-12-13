@@ -299,6 +299,7 @@ fn fixed_part(
 struct DynamicPart {
     index: usize,
     velocity: Cell<Option<bool>>,
+    aliases: Cell<Option<u8>>,
     touch: Cell<Option<Option<Aabb3>>>,
     // Zero denotes a cold entry. A computed mass is always finite and positive.
     mass: Cell<f64>,
@@ -404,6 +405,7 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
                 (PartSlot::Dynamic(i), Some(false)) => {
                     let i = i as usize;
                     scene.dynamic[i].invalidate_motion();
+                    scene.dynamic[i].aliases.set(None);
                     scene.dynamic[i].mass.set(0.);
                 }
                 (PartSlot::Fixed(i), Some(true)) => {
@@ -2795,8 +2797,9 @@ fn run_simulation(
                 linear: asm.lin_vel,
                 angular: asm.ang_vel,
             };
-            motion.publish(ctx, member.id)?;
-            if let Some(part) = scene.moving_part(root_set, member.id) {
+            let part = scene.moving_part(root_set, member.id);
+            motion.publish(ctx, member.id, part.filter(|_| only_motion))?;
+            if let Some(part) = part {
                 part.invalidate_motion();
             }
             if has_actors {
@@ -2848,7 +2851,7 @@ fn run_simulation(
         actors::for_each_actor(lua, |_, actor_lua, actor_world, _| {
             for &(id, motion) in &actor_sync_rows {
                 if actor_world.borrow().nodes.is_live(id) {
-                    motion.publish(actor_world, id)?;
+                    motion.publish(actor_world, id, None)?;
                 }
             }
             world::refresh_derived_properties(actor_lua)
@@ -6010,34 +6013,6 @@ fn slerp_orthonormal(
     orthonormalize(mul_mat(&delta, &cur))
 }
 
-fn euler_angles_deg(rotation: [f64; 9], yxz: bool) -> [f64; 3] {
-    let (x, y, z) = if yxz {
-        let x = (-rotation[5]).clamp(-1.0, 1.0).asin();
-        if x.cos().abs() > 1.0e-7 {
-            (
-                x,
-                rotation[2].atan2(rotation[8]),
-                rotation[3].atan2(rotation[4]),
-            )
-        } else {
-            (x, (-rotation[6]).atan2(rotation[0]), 0.0)
-        }
-    } else {
-        let y = rotation[2].clamp(-1.0, 1.0).asin();
-        if y.cos().abs() > 1.0e-7 {
-            (
-                (-rotation[5]).atan2(rotation[8]),
-                y,
-                (-rotation[1]).atan2(rotation[0]),
-            )
-        } else {
-            (rotation[7].atan2(rotation[4]), y, 0.0)
-        }
-    };
-    [x.to_degrees(), y.to_degrees(), z.to_degrees()]
-}
-
-
 #[cfg(test)]
 #[path = "physics_mover_tests.rs"]
 mod mover_tests;
@@ -6077,13 +6052,16 @@ mod tests {
             None,
         )
         .unwrap();
-        motion.publish(&ctx, "body").unwrap();
+        motion.publish(&ctx, "body", None).unwrap();
         let pointers = || {
             let w = ctx.borrow();
             let fields = world::local_fields(&w, "body").unwrap();
+            for key in ["Position", "Orientation", "Rotation"] {
+                assert!(!fields.contains_key(key), "redundant {key}");
+            }
             [
                 &fields.get("CFrame").unwrap()["$cframe"]["rotation"],
-                &fields.get("Position").unwrap()["$vector3"],
+                &fields.get("CFrame").unwrap()["$cframe"]["position"],
                 &fields.get("AssemblyAngularVelocity").unwrap()["$vector3"],
             ]
             .map(|v| v.as_array().unwrap().as_ptr())
@@ -6093,7 +6071,7 @@ mod tests {
         motion.rotation = [0., 0., 1., 1., 0., 0., 0., 1., 0.];
         motion.linear = [-5., 0., 1.];
         motion.angular = [1., 2., 3.];
-        motion.publish(&ctx, "body").unwrap();
+        motion.publish(&ctx, "body", None).unwrap();
         assert_eq!(pointers(), original);
         assert_eq!(
             world::get_property_revision(&ctx, "body", "CFrame"),
@@ -6112,8 +6090,8 @@ mod tests {
         );
         for (key, vec) in [
             ("Position", motion.position),
-            ("Orientation", euler_angles_deg(motion.rotation, true)),
-            ("Rotation", euler_angles_deg(motion.rotation, false)),
+            ("Orientation", crate::rust_host::movement::part_euler_angles(motion.rotation, true)),
+            ("Rotation", crate::rust_host::movement::part_euler_angles(motion.rotation, false)),
             ("AssemblyLinearVelocity", motion.linear),
             ("AssemblyAngularVelocity", motion.angular),
         ] {

@@ -1,6 +1,42 @@
 //! Derive transform aliases from a received canonical frame without keeping
 //! stale aliases from an earlier local move.
 use super::*;
+use crate::engine_world_projection::ProjectedNode;
+
+// Use this before expanding a projected overlay. An independently received
+// alias (including a joint update) can win over an older frame. On write
+// the stepper keeps just those aliases explicit; on read a later receipt
+// can take priority by clearing that alias's local override.
+pub(crate) fn independent(
+    data: Option<&world::NodeData>,
+    projected: Option<&ProjectedNode>,
+    key: &str,
+) -> bool {
+    if data.is_some_and(|d| received_joint_property_ref(d, key).is_some()) {
+        return true;
+    }
+    let revision = |name: &str| {
+        data.and_then(|d| d.revisions.get(name).copied())
+            .or_else(|| projected?.revision(name).ok().flatten()?.as_u64())
+            .unwrap_or(0)
+    };
+    let seq = revision(key);
+    seq != 0
+        && (data.is_some_and(|d| received_joint_property_ref(d, "CFrame").is_some())
+            || seq > revision("CFrame"))
+}
+
+pub(crate) fn local_frame<'a>(
+    data: &'a world::NodeData,
+    projected: Option<&ProjectedNode>,
+    key: &str,
+) -> Option<&'a Json> {
+    let frame = data.local_overrides.get("CFrame")?;
+    if data.local_overrides.contains_key(key) || independent(Some(data), projected, key) {
+        return None;
+    }
+    Some(frame)
+}
 
 /// The stored value, borrowed where the node holds it: a part's Position is
 /// read constantly, and copying its whole CFrame for each read was a third of
@@ -42,7 +78,7 @@ pub(crate) fn alias(node: &world::Node, key: &str) -> Option<mlua::Result<Json>>
     }
     let cf = raw(node, "CFrame")?;
     let cf = cf.as_ref();
-    if raw(node, key).is_some() && revision(node, key) > revision(node, "CFrame") {
+    if revision(node, key) > revision(node, "CFrame") && raw(node, key).is_some() {
         return None;
     }
     // BasePart aliases must always answer: games iterate every part and read
@@ -61,11 +97,15 @@ pub(crate) fn position(node: &world::Node) -> Option<mlua::Result<[f64; 3]>> {
         return None;
     }
     let cf = raw(node, "CFrame")?;
-    if raw(node, "Position").is_some() && revision(node, "Position") > revision(node, "CFrame") {
+    if revision(node, "Position") > revision(node, "CFrame") && raw(node, "Position").is_some() {
         return None;
     }
-    let p = cf.as_ref().get("$cframe").and_then(|c| c.get("position")).and_then(Json::as_array);
-    Some(Ok(match p {
+    Some(Ok(position_from_frame(cf.as_ref())))
+}
+
+pub(crate) fn position_from_frame(cf: &Json) -> [f64; 3] {
+    let p = cf.get("$cframe").and_then(|c| c.get("position")).and_then(Json::as_array);
+    match p {
         Some(v) if v.len() == 3 => {
             let n = |i: usize| v[i].as_f64().filter(|x| x.is_finite());
             match (n(0), n(1), n(2)) {
@@ -75,7 +115,7 @@ pub(crate) fn position(node: &world::Node) -> Option<mlua::Result<[f64; 3]>> {
         }
         // `alias` answers the origin when the frame has no usable position.
         _ => [0., 0., 0.],
-    }))
+    }
 }
 /// Use the same projection for reads and per-action notifications.
 pub(crate) fn from_frame(cf: &Json, key: &str) -> mlua::Result<Json> {

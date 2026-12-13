@@ -573,3 +573,86 @@ fn automatic_socket_wakes_the_whole_chain_from_either_end() {
         "#).exec().unwrap();
     }
 }
+
+#[test]
+fn moving_parts_and_clones_agree_with_script_poses_and_do_not_refire_aliases() {
+    run(r#"
+        p.AssemblyAngularVelocity=v(.8,1.2,-2.1)
+        p.AssemblyLinearVelocity=v(1,2,3)
+        for i=1,5 do
+            step()
+            local q=p:Clone()
+            local reference=Instance.new("Part")
+            reference.CFrame=p.CFrame
+            for _,name in {"Position","Orientation","Rotation"} do
+                assert(p[name]==reference[name], name.." read disagrees with CFrame")
+                assert(p[name]==q[name], name.." not cloned")
+            end
+            q:Destroy()
+            reference:Destroy()
+            local n=0
+            local c=p:GetPropertyChangedSignal("Position"):Connect(function() n+=1 end)
+            p.CFrame=p.CFrame
+            c:Disconnect()
+            assert(n==0, "no-op frame write fired Position")
+        end
+    "#)
+}
+
+#[test]
+fn projected_and_materialized_physics_poses_keep_independent_revisions() {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::world::WorldStore;
+    let snapshot = json!({"version":1,"sequence":17,"services":{"Workspace":"ws"},"nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","parent":null},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+        {"id":"part","class_name":"Part","name":"Part","parent":"ws","properties":{
+            "CFrame":{"$cframe":{"position":[0,0,0],"rotation":IDENTITY_ROT}},
+            "Position":{"$vector3":[20,0,0]},
+            "Orientation":{"$vector3":[10,0,0]},
+            "Rotation":{"$vector3":[0,0,10]}
+        },"property_revisions":{"CFrame":5,"Position":8,"Orientation":4,"Rotation":5}}
+    ]});
+    let projection = ProjectionContext::from_parts(Default::default(), Default::default());
+    let store = WorldStore::from_snapshot(&snapshot).unwrap();
+    let view = SharedWorldView::projected(store.view(), projection);
+    for shared in [false, true] {
+        let ctx = Rc::new(RefCell::new(
+            world::World::from_snapshot(&snapshot, shared.then_some(&view)).unwrap(),
+        ));
+        let pose = physics_pose::Motion {
+            position: [3., 2., 1.],
+            rotation: IDENTITY_ROT,
+            linear: [0.; 3],
+            angular: [0.; 3],
+        };
+        pose.publish(&ctx, "part", None).unwrap();
+        let get = |key| world::get_property(&ctx, "part", key).unwrap();
+        assert_eq!(get("Position"), json!({"$vector3":[3.,2.,1.]}));
+        for key in ["Orientation", "Rotation"] {
+            assert_eq!(get(key), json!({"$vector3":[0.,0.,0.]}));
+        }
+        {
+            let w = ctx.borrow();
+            let fields = world::local_fields(&w, "part").unwrap();
+            assert!(fields.contains_key("Position"), "shared={shared}");
+            assert!(!fields.contains_key("Orientation"));
+            assert!(!fields.contains_key("Rotation"));
+        }
+        {
+            let mut w = ctx.borrow_mut();
+            let d = w.nodes.pose_data_mut("part").unwrap();
+            d.revisions.insert("CFrame".into(), 12);
+        }
+        pose.publish(&ctx, "part", None).unwrap();
+        assert!(!world::local_fields(&ctx.borrow(), "part")
+            .unwrap()
+            .contains_key("Position"));
+        assert_eq!(get("Position"), json!({"$vector3":[3.,2.,1.]}));
+        let lua = Lua::new();
+        crate::rust_host::install_bindings(&lua, &ctx).unwrap();
+        lua.load("assert(workspace.Part.Position==Vector3.new(3,2,1))")
+            .exec()
+            .unwrap();
+    }
+}

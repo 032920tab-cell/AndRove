@@ -1,6 +1,7 @@
-//! Publish the six fields of a simulated member as one pose-only write.
-//! No header, property revision or ownership changes are made here.
-use super::{euler_angles_deg, json, world, Json};
+//! Publish one canonical transform and two velocities. Derived values
+//! come from CFrame unless an independent received value would win.
+use super::{json, world, Json};
+use crate::rust_host::movement::{independent_part_alias, part_euler_angles};
 use crate::rust_host::small_map::SmallMap;
 
 #[derive(Clone, Copy)]
@@ -12,8 +13,20 @@ pub(super) struct Motion {
 }
 
 impl Motion {
-    pub(super) fn publish(&self, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
+    pub(super) fn publish(
+        &self,
+        ctx: &world::WorldRef,
+        id: &str,
+        cache: Option<&super::DynamicPart>,
+    ) -> mlua::Result<()> {
         let mut w = ctx.borrow_mut();
+        let mask = cache.and_then(|p| p.aliases.get()).unwrap_or_else(|| {
+            let mask = explicit_aliases(&w, id);
+            if let Some(p) = cache {
+                p.aliases.set(Some(mask));
+            }
+            mask
+        });
         let data = w.nodes.pose_data_mut(id).ok_or_else(|| {
             mlua::Error::RuntimeError("engine update references an unknown instance".into())
         })?;
@@ -35,13 +48,40 @@ impl Motion {
                 }}),
             );
         }
-        vector(fields, "Position", self.position);
-        vector(fields, "Orientation", euler_angles_deg(self.rotation, true));
-        vector(fields, "Rotation", euler_angles_deg(self.rotation, false));
+        // A preceding script move may have left explicit, now stale aliases.
+        for (i, key) in ALIASES.into_iter().enumerate() {
+            if mask & (1 << i) == 0 {
+                fields.remove(key);
+            } else {
+                vector(
+                    fields,
+                    key,
+                    if i == 0 {
+                        self.position
+                    } else {
+                        part_euler_angles(self.rotation, i == 1)
+                    },
+                );
+            }
+        }
         vector(fields, "AssemblyLinearVelocity", self.linear);
         vector(fields, "AssemblyAngularVelocity", self.angular);
         Ok(())
     }
+}
+
+const ALIASES: [&str; 3] = ["Position", "Orientation", "Rotation"];
+
+fn explicit_aliases(w: &world::World, id: &str) -> u8 {
+    let data = world::local_data(w, id);
+    let projected = w.nodes.projected(id);
+    let mut mask = 0;
+    for (i, key) in ALIASES.into_iter().enumerate() {
+        if independent_part_alias(data, projected, key) {
+            mask |= 1 << i;
+        }
+    }
+    mask
 }
 
 // Only reuse the exact shape we would have emitted. Received and script

@@ -2460,6 +2460,13 @@ pub(crate) fn node_property(node: &Node, key: &str) -> Option<Json> {
     if let Some(value) = node.local_overrides.get(key) {
         return Some(value.clone());
     }
+    if matches!(key, "Position" | "Orientation" | "Rotation")
+        && class_is_a(&node.class_name, "BasePart")
+    {
+        if let Some(cf) = super::movement::local_alias_frame(node, node.projected.as_ref(), key) {
+            return super::movement::part_alias_from_frame(cf, key).ok();
+        }
+    }
     if let Some(value) = super::movement::received_joint_property(node, key) {
         return Some(value);
     }
@@ -4164,12 +4171,15 @@ pub(crate) fn local_fields<'a>(
     world: &'a World,
     id: &str,
 ) -> Option<&'a super::small_map::SmallMap> {
+    Some(&local_data(world, id)?.local_overrides)
+}
+
+pub(crate) fn local_data<'a>(world: &'a World, id: &str) -> Option<&'a NodeData> {
     let entry = world.nodes.entry(id)?;
-    let data = entry
+    entry
         .full_node()
         .and_then(|n| n.data.as_deref())
-        .or_else(|| entry.overlay_data())?;
-    Some(&data.local_overrides)
+        .or_else(|| entry.overlay_data())
 }
 
 /// The value the world itself holds for `key`, a script-set one first.
@@ -4411,6 +4421,15 @@ fn get_property_from_entry(
     if let Some(data) = overlay {
         if let Some(value) = data.local_overrides.get(key) {
             return Ok(value.clone());
+        }
+        if matches!(key, "Position" | "Orientation" | "Rotation")
+            && class_is_a(class_name, "BasePart")
+        {
+            if let Some(frame) = super::movement::local_alias_frame(data, Some(projected), key) {
+                if let Ok(value) = super::movement::part_alias_from_frame(frame, key) {
+                    return Ok(value);
+                }
+            }
         }
         if !data.properties.is_empty() {
             return entry.with_node(|node| get_property_from_node(world, id, key, node));
@@ -10523,7 +10542,13 @@ fn fast_member(lua: &Lua, this: &InstanceHandle, raw_key: &mlua::LuaString) -> O
         // A part's Position from its CFrame, as get_property_from_node's
         // alias step gives it when no Position value of its own comes first,
         // without building the JSON in between.
-        if key == "Position" && !class_is_a(class, "Attachment") {
+        if key == "Position" && class_is_a(class, "BasePart") {
+            if let Some(data) = entry.overlay_data() {
+                if let Some(cf) = super::movement::local_alias_frame(data, entry.projected(), key) {
+                    let [x, y, z] = super::movement::part_position_from_frame(cf);
+                    return Some(Ok(Value::Vector(mlua::Vector::new(x as f32, y as f32, z as f32))));
+                }
+            }
             if let Some(node) = entry.full_node() {
                 if !node.local_overrides.contains_key("Position")
                     && super::movement::received_joint_property(node, "Position").is_none()
