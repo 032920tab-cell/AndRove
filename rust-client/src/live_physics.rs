@@ -25,7 +25,7 @@ mod prediction_gravity;
 #[path = "prediction_move_target.rs"]
 mod prediction_move_target;
 #[path = "prediction_facing.rs"]
-mod prediction_facing;
+pub(crate) mod prediction_facing;
 #[path = "prediction_rewind.rs"]
 mod prediction_rewind;
 const DEFAULT_WORLD_BOUNDS: [f32; 6] = [-1.0e6, -1.0e6, -1.0e6, 1.0e6, 1.0e6, 1.0e6];

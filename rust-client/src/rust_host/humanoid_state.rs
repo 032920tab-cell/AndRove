@@ -31,14 +31,19 @@ pub(super) fn decode(value: &Json) -> mlua::Result<i32> {
     Ok(number)
 }
 pub(super) fn observed(ctx: &WorldRef, id: &str) -> mlua::Result<Option<i32>> {
-    if let Some(value) = ctx
-        .borrow()
-        .nodes
-        .get(id)
-        .and_then(|n| n.local_overrides.get("__HumanoidStateFeedback"))
-        .cloned()
-    {
-        return decode(&value).map(Some);
+    if let Some(node) = ctx.borrow().nodes.peek(id) {
+        if let Some(value) = node.local_overrides.get("__HumanoidStateFeedback") {
+            return decode(value).map(Some);
+        }
+        // There is no constructor property for this internal observation.
+        // Keep an absent state absent instead of walking every default and
+        // allocating an unavailable-property error each simulation step.
+        if node.class_name == "Humanoid" && !node.server_owned && node.projected.is_none() {
+            return node.local_overrides.get("HumanoidStateType")
+                .or_else(|| node.properties.get("HumanoidStateType"))
+                .map(decode)
+                .transpose();
+        }
     }
     world::get_property(ctx, id, "HumanoidStateType")
         .ok()

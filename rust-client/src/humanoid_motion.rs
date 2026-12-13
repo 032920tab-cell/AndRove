@@ -118,7 +118,7 @@ pub(crate) struct Motion {
     transitions: Vec<u8>,
     /// The body is sliding on a surface too steep to stand on: the Humanoid's
     /// walk control does not hold it there.
-    sliding: bool,
+    pub(crate) sliding: bool,
 }
 
 const MAX_TRANSITIONS: usize = 64;
@@ -180,6 +180,13 @@ impl Motion {
 
     /// One fixed step of `dt` seconds.
     pub(crate) fn step(&mut self, world: &CollisionWorld, dims: &Dimensions, params: &Params, input: &Input, dt: f64, scratch: &mut Vec<u32>) {
+        self.step_with_contacts(world, dims, params, input, dt, scratch, true, |_| {});
+    }
+
+    /// Local simulation reports touches to scripts. Prediction needs only
+    /// the motion, so it supplies a no-op instead of storing a contact list.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_with_contacts(&mut self, world: &CollisionWorld, dims: &Dimensions, params: &Params, input: &Input, dt: f64, scratch: &mut Vec<u32>, can_climb: bool, mut touch: impl FnMut(u32)) {
         if let Some(state) = input.forced {
             self.set_state(state);
         }
@@ -204,7 +211,10 @@ impl Motion {
         let bottom = self.position[1] - dims.root_half[1];
 
         // Climbing: a truss in front of the body, pushed toward.
-        let climb = (!forced && input.mover_velocity.is_none())
+        // An upward jump should clear the ladder even if the player is
+        // still holding forward. Climbing itself has positive Y velocity.
+        let jumping_away = rising && matches!(self.state, JUMPING | FREEFALL);
+        let climb = (can_climb && !forced && !jumping_away && input.mover_velocity.is_none())
             .then(|| truss_ahead(world, self.position, dims, input, self.state == CLIMBING, scratch))
             .flatten();
 
@@ -306,7 +316,27 @@ impl Motion {
                 v[1] = if p[1] > y { fall } else { 0.0 };
             }
         }
-        let (resolved, landed_on_body, steep) = resolve_body(world, p, &mut v, dims, params, grounded, scratch);
+        // The supporting floor is sampled before moving. Check clearance
+        // at the next footprint before accepting horizontal motion onto a
+        // ledge: after snapping up, the body may already be above a thin
+        // ceiling and a penetration test would push it the wrong way.
+        if grounded && world.len() > 1 && (v[0] != 0.0 || v[2] != 0.0) {
+            let head = dims.root_half[1] + HEAD_ABOVE_ROOT;
+            let y = p[1];
+            if let Some(roof) = world.raycast(p, [0., 1., 0.], head + dims.leg, scratch) {
+                if let Some(step) = world.raycast(p, [0., -1., 0.], dims.root_half[1] + dims.leg, scratch) {
+                    let lift = step.position[1] + dims.leg + dims.root_half[1] - y;
+                    if step.normal[1] >= params.max_slope_cos && lift > 1e-6 && head + lift > roof.distance + 1e-6 {
+                        touch(step.collider);
+                        p[0] = self.position[0];
+                        p[2] = self.position[2];
+                        v[0] = 0.;
+                        v[2] = 0.;
+                    }
+                }
+            }
+        }
+        let (resolved, landed_on_body, steep) = resolve_body(world, p, &mut v, dims, params, grounded, scratch, touch);
         p = resolved;
         self.sliding = steep && !grounded && !landed_on_body && climb.is_none();
         if landed_on_body && !grounded && v[1] <= 0.0 && climb.is_none() {
@@ -410,7 +440,7 @@ pub(crate) fn probe_floor(world: &CollisionWorld, position: Vec3, dims: &Dimensi
     best
 }
 
-fn body_radius(dims: &Dimensions) -> f64 {
+pub(crate) fn body_radius(dims: &Dimensions) -> f64 {
     ((dims.root_half[0] + dims.root_half[2]) * 0.5).clamp(0.25, 4.0).min(dims.root_half[1].max(0.25))
 }
 
@@ -430,7 +460,8 @@ fn body_spheres(p: Vec3, dims: &Dimensions) -> ([f64; 8], usize, f64) {
 /// Push the body out of the world; removes velocity into each contact.
 /// Returns the new position, whether the body rests on a walkable surface and
 /// whether it touched one too steep to stand on.
-fn resolve_body(world: &CollisionWorld, mut p: Vec3, v: &mut Vec3, dims: &Dimensions, params: &Params, grounded: bool, scratch: &mut Vec<u32>) -> (Vec3, bool, bool) {
+#[allow(clippy::too_many_arguments)]
+fn resolve_body(world: &CollisionWorld, mut p: Vec3, v: &mut Vec3, dims: &Dimensions, params: &Params, grounded: bool, scratch: &mut Vec<u32>, mut touch: impl FnMut(u32)) -> (Vec3, bool, bool) {
     let mut supported = false;
     let mut steep = false;
     for _ in 0..4 {
@@ -439,6 +470,7 @@ fn resolve_body(world: &CollisionWorld, mut p: Vec3, v: &mut Vec3, dims: &Dimens
         for &y in &ys[..count] {
             let center = [p[0], y, p[2]];
             if let Some(contact) = world.sphere_contact(center, r, scratch) {
+                touch(contact.collider);
                 let mut n = contact.normal;
                 // The root is a flat-bottomed box: a walkable surface right under
                 // it holds it up. Edges and steep faces met while walking only stop

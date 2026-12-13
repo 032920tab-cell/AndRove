@@ -40,6 +40,8 @@ use physics_passive::{PassiveIndex, Passives};
 
 #[path = "physics_pose.rs"]
 mod physics_pose;
+#[path = "physics_walk.rs"]
+mod physics_walk;
 #[path = "physics_velocity.rs"]
 mod velocity;
 
@@ -108,6 +110,8 @@ struct HumanoidController {
     pending_state: Option<i32>,
     grounded: bool,
     initialized: bool,
+    sliding: bool,
+    grip: Option<[f64; 2]>,
     last_speed: f64,
 }
 
@@ -894,7 +898,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
             if !changed.contains(id) {
                 match w.nodes.class_name(id) {
                     None => { changed.insert(Arc::from(id)); }
-                    Some(class) if class == "Terrain" || world::class_is_a_pub(class, "BasePart") => {
+                    Some(class) if matches!(class, "Terrain" | "Humanoid") || world::class_is_a_pub(class, "BasePart") => {
                         if let Some(id) = w.nodes.shared_id(id) {
                             changed.insert(id);
                         }
@@ -911,6 +915,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
     let mut wake = HashSet::new();
     for (root, body) in &state.sleeping {
         if known && !changed.contains(root.as_str()) && !changed.contains(body.support.as_ref())
+            && body.humanoid.as_ref().is_none_or(|id| !changed.contains(id.as_str()))
             && (same_hierarchy || (in_world_root(&w, root, workspace)
                 && in_world_root(&w, &body.support, workspace)))
         {
@@ -1130,7 +1135,7 @@ fn live_detached_character_root(
         .iter()
         .find(|id| world::is_a(ctx, id, "Humanoid"))
         .cloned();
-    let root_id = resolve_character_root(ctx, &char_id, humanoid_id.as_deref(), &children);
+    let root_id = resolve_character_root(ctx, &char_id, humanoid_id.as_deref(), Some(&children));
 
     let is_live_detached = {
         let w = ctx.borrow();
@@ -1168,7 +1173,7 @@ fn resolve_character_root(
     ctx: &world::WorldRef,
     char_id: &str,
     humanoid_id: Option<&str>,
-    children: &[String],
+    children: Option<&[String]>,
 ) -> Option<String> {
     if let Some(hid) = humanoid_id {
         if let Ok(rp) = world::get_property(ctx, hid, "RootPart") {
@@ -1186,6 +1191,22 @@ fn resolve_character_root(
             }
         }
     }
+    // Most rigs resolve by reference or one named child. Don't allocate
+    // and copy the entire model hierarchy for each character each tick.
+    // Fall back to the ordered scan for duplicate names and older rigs.
+    let scanned;
+    let children = match children {
+        Some(children) => children,
+        None => {
+            if let Some(root) = ctx.borrow().first_child_named(char_id, "HumanoidRootPart") {
+                if world::is_a(ctx, &root, "BasePart") {
+                    return Some(root);
+                }
+            }
+            scanned = world::children(ctx, char_id);
+            &scanned
+        }
+    };
     for candidate_name in ["HumanoidRootPart", "Torso", "UpperTorso"] {
         if let Some(found) = children.iter().find(|id| {
             ctx.borrow().nodes.name_matches(id, candidate_name) && world::is_a(ctx, id, "BasePart")
@@ -2137,6 +2158,7 @@ struct SimulatedAssembly {
     humanoid_flying: bool,
     humanoid_physics_state: bool,
     humanoid_walk_vel: Option<[f64; 2]>,
+    walk: Option<Box<physics_walk::Walk>>,
     horizontal_drive: bool,
     orientation_locked: bool,
     movers: Vec<MoverSpec>,
@@ -2192,8 +2214,7 @@ fn run_simulation(
         if !active {
             continue;
         }
-        let children = world::children(ctx, &char_id);
-        if let Some(hrp) = resolve_character_root(ctx, &char_id, Some(id), &children) {
+        if let Some(hrp) = resolve_character_root(ctx, &char_id, Some(id), None) {
             if filter_parts.is_none_or(|f| f.contains(&hrp)) {
                 humanoid_by_root.insert(hrp, (id.to_string(), char_id));
             }
@@ -2418,6 +2439,7 @@ fn run_simulation(
 
     // Group unanchored candidates into rigid welded assemblies.
     let colliders = Colliders { scene: &scene, terrain: &terrain_cells };
+    let mut nearby = physics_walk::Nearby::default();
     let surface_rows = state_rc.borrow().surfaces.rows.clone();
     let mut visited_members = HashSet::<String>::new();
     let mut assemblies = if graph.incident.is_empty() {
@@ -2581,6 +2603,7 @@ fn run_simulation(
         let mut humanoid_flying = false;
         let mut humanoid_physics_state = false;
         let mut humanoid_walk_vel = None;
+        let mut walk = None;
         let mut was_grounded;
         let mut adj_lin_vel = lin_vel;
 
@@ -2602,18 +2625,22 @@ fn run_simulation(
             humanoid_flying = cur_state == 6;
             humanoid_physics_state = cur_state == 16;
             character_id = scan.characters.get(cid.as_str()).copied();
-            let initially_grounded = check_standing_on_ground(
-                root_pos,
-                world_extents(&root_rot, root_half),
-                foot_clearance,
-                character_id,
-                colliders,
-            );
+            let settings = physics_walk::Settings::read(ctx, &hid, cur_state, gravity);
+            let walking = matches!(cur_state, 3 | 5 | 7 | 8 | 12)
+                && combined_movers.is_empty()
+                && settings.enabled && !settings.stopped;
             let move_finished: Option<(u64, bool)>;
             {
                 let mut st = state_rc.borrow_mut();
                 st.local_owned_humanoids.insert(hid.clone());
                 let ctrl = st.active_humanoids.entry(hid.clone()).or_default();
+                let initially_grounded = if !ctrl.initialized || settings.jump {
+                    nearby.standing(ctx, colliders, root_pos, root_half, foot_clearance,
+                        character_id, &settings.params, |id| !no_collide.is_empty() && component().any(|m|
+                            no_collide.get(m).is_some_and(|ids| ids.contains(id))))
+                } else {
+                    ctrl.grounded
+                };
                 if !ctrl.initialized {
                     ctrl.initialized = true;
                     ctrl.grounded = initially_grounded;
@@ -2626,8 +2653,8 @@ fn run_simulation(
                     root_pos,
                     gravity,
                     dt,
-                    initially_grounded || ctrl.grounded,
-                    humanoid_physics_state,
+                    initially_grounded || cur_state == 12,
+                    &settings,
                 );
                 humanoid_walk_vel = walk_vel;
                 if let Some(jv) = jump_v {
@@ -2635,9 +2662,18 @@ fn run_simulation(
                     ctrl.grounded = false;
                     was_grounded = false;
                 }
+                if let Some(vel) = walk_vel.filter(|_| walking) {
+                    let state = if jump_v.is_some() { 3 } else { cur_state };
+                    let mut gait = physics_walk::Walk::new(
+                        settings.params, vel, state, ctrl.sliding && jump_v.is_none(), settings.climbing,
+                    );
+                    if state == 12 { gait.grip = ctrl.grip; }
+                    gait.rotate = settings.rotate;
+                    walk = Some(Box::new(gait));
+                }
                 move_finished = finished;
             }
-            if read_bool(ctx, &hid, "Jump") == Some(true) {
+            if settings.jump {
                 let _ = world::set_engine_property(ctx, &hid, "Jump", json!(false), None);
             }
             if let Some((sequence, reached)) = move_finished {
@@ -2700,6 +2736,7 @@ fn run_simulation(
             humanoid_flying,
             humanoid_physics_state,
             humanoid_walk_vel,
+            walk,
             horizontal_drive: false,
             orientation_locked: false,
             movers: combined_movers,
@@ -2756,6 +2793,10 @@ fn run_simulation(
     // Only the bound endpoints need angular response. Unrelated boxes
     // should not start allocating tensors just because a joint exists.
     for mc in &mech_constraints {
+        // Constraint impulses must not be overwritten by walking input.
+        for i in [mc.ep0.body(), mc.ep1.body()].into_iter().flatten() {
+            assemblies[i].walk = None;
+        }
         let both = match mc.kind {
             ConstraintKind::Socket(_) | ConstraintKind::Rope { winch: Some(_), .. } => true,
             ConstraintKind::Line(line) if !line.centered => line.reaction,
@@ -2797,6 +2838,8 @@ fn run_simulation(
         }
         for asm in &mut assemblies {
             integrate_assembly(
+                ctx,
+                &mut nearby,
                 asm,
                 colliders,
                 &surface_rows,
@@ -2927,6 +2970,7 @@ fn run_simulation(
 
     // Update Humanoid states, MoveTo arrival post-step, Running speed, and active sleep sets.
     let workspace_step = ctx.borrow().nodes.class_name(world_root_id) == Some("Workspace");
+    let mut last_floor = None;
     for (asm_idx, asm) in assemblies.iter().enumerate() {
         if !ctx.borrow().nodes.is_live(&asm.root_id) {
             let mut st = state_rc.borrow_mut();
@@ -2951,6 +2995,7 @@ fn run_simulation(
             || ang_sq > 1.0e-4;
 
         if let Some(ref hid) = asm.humanoid_id {
+            physics_walk::publish_floor(lua, ctx, hid, asm, colliders, &assemblies, &mut last_floor)?;
             finalize_humanoid_step(lua, ctx, state_rc, asm, hid)?;
         } else {
             let mut st = state_rc.borrow_mut();
@@ -3143,6 +3188,10 @@ impl<'a> SweepContacts<'a> {
 }
 
 fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity: f64, h: f64) {
+    // The walking controller integrates gravity and horizontal speed itself.
+    if asm.walk.is_some() {
+        return;
+    }
     let before = asm.rot;
     let mut suppress_gravity_y = asm.humanoid_flying;
     let mut has_horiz_mover = false;
@@ -3358,7 +3407,10 @@ fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn integrate_assembly(
+    ctx: &world::WorldRef,
+    nearby: &mut physics_walk::Nearby,
     asm: &mut SimulatedAssembly,
     colliders: Colliders<'_>,
     surface_rows: &[SurfaceProps],
@@ -3413,6 +3465,10 @@ fn integrate_assembly(
 
     asm.floor_index = None;
     asm.resting_on = None;
+    if asm.walk.is_some() {
+        nearby.advance(ctx, asm, colliders, no_collide, h, substep_contacts);
+        return;
+    }
     if !asm.can_collide || colliders.is_empty() {
         asm.pos[0] += asm.lin_vel[0] * h;
         asm.pos[1] += asm.lin_vel[1] * h;
@@ -3422,7 +3478,6 @@ fn integrate_assembly(
     }
 
     let exclude_char = asm.character_id;
-    let step_up_allowance = if asm.humanoid_id.is_some() { 1.2 } else { 0.0 };
 
     // 5a. Vertical (Y) sweep & floor/ceiling resolution.
     let old_y = asm.pos[1];
@@ -3516,8 +3571,6 @@ fn integrate_assembly(
         let mut hit_x_surface: Option<SurfaceProps> = None;
         let mut area = Aabb3::from_center_extents(asm.pos, ext).swept([dx, 0., 0.]);
         area.min[1] -= asm.foot_clearance;
-        // The step-up code may climb multiple ledges during this sweep.
-        if step_up_allowance > 0.0 { area.max[1] = f64::INFINITY; }
         for (_, col) in colliders.nearby(area) {
             if !col.can_collide || (exclude_char.is_some() && col.character_ancestor == exclude_char) {
                 continue;
@@ -3535,12 +3588,6 @@ fn integrate_assembly(
             }
             if assembly_ignores_part(asm, &col.id, no_collide) {
                 continue;
-            }
-            if step_up_allowance > 0.0 && b.max[1] - foot <= step_up_allowance && asm.grounded {
-                if next_x + ext[0] > b.min[0] && next_x - ext[0] < b.max[0] {
-                    asm.pos[1] = b.max[1] + down_ext;
-                    continue;
-                }
             }
             if dx > 0.0 && old_x + ext[0] <= b.min[0] + 0.15 && next_x + ext[0] >= b.min[0] {
                 if asm.can_touch {
@@ -3586,7 +3633,6 @@ fn integrate_assembly(
         let mut hit_z_surface: Option<SurfaceProps> = None;
         let mut area = Aabb3::from_center_extents(asm.pos, ext).swept([0., 0., dz]);
         area.min[1] -= asm.foot_clearance;
-        if step_up_allowance > 0.0 { area.max[1] = f64::INFINITY; }
         for (_, col) in colliders.nearby(area) {
             if !col.can_collide || (exclude_char.is_some() && col.character_ancestor == exclude_char) {
                 continue;
@@ -3604,12 +3650,6 @@ fn integrate_assembly(
             }
             if assembly_ignores_part(asm, &col.id, no_collide) {
                 continue;
-            }
-            if step_up_allowance > 0.0 && b.max[1] - foot <= step_up_allowance && asm.grounded {
-                if next_z + ext[2] > b.min[2] && next_z - ext[2] < b.max[2] {
-                    asm.pos[1] = b.max[1] + down_ext;
-                    continue;
-                }
             }
             if dz > 0.0 && old_z + ext[2] <= b.min[2] + 0.15 && next_z + ext[2] >= b.min[2] {
                 if asm.can_touch {
@@ -4737,14 +4777,12 @@ fn prepare_humanoid_controls(
     gravity: f64,
     dt: f64,
     grounded: bool,
-    in_physics_state: bool,
+    settings: &physics_walk::Settings,
 ) -> (Option<[f64; 2]>, Option<f64>, Option<(u64, bool)>) {
-    let health = read_number(ctx, hid, "Health").unwrap_or(100.0);
-    let sit = read_bool(ctx, hid, "Sit").unwrap_or(false);
-    let platform_stand = read_bool(ctx, hid, "PlatformStand").unwrap_or(false);
+    let walk_speed = settings.params.walk_speed;
     // Sitting or standing on a platform stops the walking controller. It
     // does not freeze gravity, BodyMovers or a free-physics character.
-    let controller_stop = (health > 0.0 && !in_physics_state).then_some([0.; 2]);
+    let controller_stop = settings.enabled.then_some([0.; 2]);
     if let Some(goal) = ctrl.move_to.as_mut() {
         goal.elapsed += dt;
         if goal.elapsed >= MOVE_TO_TIMEOUT_SECONDS {
@@ -4754,16 +4792,12 @@ fn prepare_humanoid_controls(
             return (controller_stop, None, Some((sequence, false)));
         }
     }
-    if health <= 0.0 || sit || platform_stand || in_physics_state {
+    if !settings.enabled || settings.stopped {
         if ctrl.move_to.is_some() {
             clear_walk_input(ctx, hid);
         }
         return (controller_stop, None, None);
     }
-
-    let walk_speed = read_number(ctx, hid, "WalkSpeed")
-        .unwrap_or(DEFAULT_WALK_SPEED)
-        .clamp(0.0, 10_000.0);
 
     let mut finished = None;
     let walk_vel;
@@ -4801,9 +4835,7 @@ fn prepare_humanoid_controls(
         walk_vel = Some([input[0] * walk_speed, input[2] * walk_speed]);
     }
 
-    let jump_requested = read_bool(ctx, hid, "Jump").unwrap_or(false);
-    let jump_enabled = read_humanoid_state_enabled(ctx, hid, 3);
-    let jump_v = if jump_requested && grounded && jump_enabled {
+    let jump_v = if settings.jump && grounded && read_humanoid_state_enabled(ctx, hid, 3) {
         let use_power = read_bool(ctx, hid, "UseJumpPower").unwrap_or(true);
         let speed = if use_power {
             read_number(ctx, hid, "JumpPower")
@@ -4836,6 +4868,8 @@ fn finalize_humanoid_step(
         let mut st = state_rc.borrow_mut();
         if let Some(ctrl) = st.active_humanoids.get_mut(hid) {
             ctrl.grounded = asm.grounded;
+            ctrl.sliding = asm.walk.as_ref().is_some_and(|w| w.motion.sliding && !asm.grounded);
+            ctrl.grip = asm.walk.as_ref().and_then(|w| w.grip);
             if let Some(ref goal) = ctrl.move_to {
                 if let Some(target) = resolve_move_to_goal(ctx, hid, goal) {
                     let dist = (target[0] - asm.pos[0]).hypot(target[2] - asm.pos[2]);
@@ -4884,7 +4918,7 @@ fn finalize_humanoid_step(
             if !asm.was_grounded && matches!(cur_state, 3 | 5) {
                 emit_humanoid_state_change(lua, ctx, hid, 7)?;
             }
-            let entered_running = read_humanoid_state(ctx, hid) != 8;
+            let entered_running = cur_state != 8;
             if entered_running {
                 emit_humanoid_state_change(lua, ctx, hid, 8)?;
                 // Roblox fires Running on entering the state even at the same
@@ -4923,6 +4957,23 @@ fn finalize_humanoid_step(
                         "Running",
                         MultiValue::from_vec(vec![Value::Number(horiz_speed)]),
                     )?;
+                }
+            }
+        } else if let Some(walk) = asm.walk.as_ref() {
+            if matches!(walk.motion.state, 5 | 12) && cur_state != walk.motion.state as i32 {
+                emit_humanoid_state_change(lua, ctx, hid, walk.motion.state as i32)?;
+            }
+            if walk.motion.state == 12 {
+                let speed = asm.lin_vel[1];
+                let changed = state_rc.borrow_mut().active_humanoids.get_mut(hid)
+                    .is_some_and(|ctrl| {
+                        let changed = cur_state != 12 || (speed - ctrl.last_speed).abs() > 1.0e-3;
+                        ctrl.last_speed = speed;
+                        changed
+                    });
+                if changed && signals::has_receivers(lua, ctx, hid, "Climbing")? {
+                    signals::fire(lua, ctx, hid, "Climbing",
+                        MultiValue::from_vec(vec![Value::Number(speed)]))?;
                 }
             }
         } else if asm.lin_vel[1] <= 0.0 && cur_state != 5 {
@@ -5495,46 +5546,16 @@ fn estimate_part_mass(ctx: &world::WorldRef, id: &str, size: [f64; 3], surface: 
 }
 
 fn compute_humanoid_foot_clearance(ctx: &world::WorldRef, hid: &str, char_id: &str) -> f64 {
-    let hip = read_number(ctx, hid, "HipHeight")
-        .unwrap_or(0.0)
-        .max(0.0);
-    let rig = read_enum_val(ctx, hid, "RigType");
-    let mut leg_h = 0.0;
-    if rig == Some(0) || hip == 0.0 {
-        for child in world::children(ctx, char_id) {
-            if ctx.borrow().nodes.name_matches(&child, "Left Leg") {
-                if let Some(sz) = read_part_size(ctx, &child) {
-                    leg_h = sz[1];
-                    break;
-                }
-            }
-        }
-    }
-    hip + leg_h
-}
-
-fn check_standing_on_ground(
-    pos: [f64; 3],
-    ext: [f64; 3],
-    foot_clearance: f64,
-    exclude_char: Option<CharacterId>,
-    colliders: Colliders<'_>,
-) -> bool {
-    let foot = pos[1] - ext[1] - foot_clearance;
-    let mut area = Aabb3::from_center_extents(pos, ext);
-    area.min[1] = foot - 0.25;
-    area.max[1] = foot + 0.25;
-    colliders.nearby(area).any(|(_, col)| {
-        if !col.can_collide || (exclude_char.is_some() && col.character_ancestor == exclude_char) {
-            return false;
-        }
-        let b = &col.bounds;
-        pos[0] + ext[0] > b.min[0]
-            && pos[0] - ext[0] < b.max[0]
-            && pos[2] + ext[2] > b.min[2]
-            && pos[2] - ext[2] < b.max[2]
-            && (foot - b.max[1]).abs() <= 0.25
-    })
+    let w = ctx.borrow();
+    let local = w.nodes.peek(hid).filter(|n| n.projected.is_none());
+    let field = |key| local.and_then(|n| n.local_overrides.get(key).or_else(|| n.properties.get(key)));
+    let hip = field("HipHeight").and_then(parse_number_json).filter(|h| h.is_finite())
+        .or_else(|| read_number(ctx, hid, "HipHeight")).unwrap_or(0.).max(0.);
+    let rig = field("RigType").and_then(|v| v.get("$enum").and_then(|e| e.get("value")).unwrap_or(v).as_i64())
+        .or_else(|| read_enum_val(ctx, hid, "RigType"));
+    if rig != Some(0) { return hip; }
+    let leg = w.first_child_named(char_id, "Left Leg");
+    hip + leg.and_then(|id| read_part_size(ctx, &id)).map_or(0., |size| size[1])
 }
 
 fn clear_walk_input(ctx: &world::WorldRef, hid: &str) {
@@ -5557,6 +5578,11 @@ fn resolve_move_to_goal(ctx: &world::WorldRef, hid: &str, goal: &MoveToGoal) -> 
 }
 
 fn read_humanoid_move_input(ctx: &world::WorldRef, hid: &str) -> [f64; 3] {
+    if let Some(raw) = world::local_fields(&ctx.borrow(), hid)
+        .and_then(|values| parse_vec3_any(values.get("__HumanoidMoveInput")))
+    {
+        return crate::movement_math::horizontal_input(raw);
+    }
     if let Ok(v) = world::get_property(ctx, hid, "__HumanoidMoveInput") {
         if let Some(raw) = parse_vec3_any(Some(&v)) {
             return crate::movement_math::horizontal_input(raw);
@@ -5576,11 +5602,19 @@ fn read_humanoid_state(ctx: &world::WorldRef, hid: &str) -> i32 {
 }
 
 fn read_humanoid_state_enabled(ctx: &world::WorldRef, hid: &str, state_val: i32) -> bool {
-    let key = format!("__HumanoidStateEnabled_{state_val}");
+    let other;
+    let key = match state_val {
+        3 => "__HumanoidStateEnabled_3",
+        12 => "__HumanoidStateEnabled_12",
+        _ => {
+            other = format!("__HumanoidStateEnabled_{state_val}");
+            &other
+        }
+    };
     ctx.borrow()
         .nodes
         .get(hid)
-        .and_then(|n| n.local_overrides.get(&key))
+        .and_then(|n| n.local_overrides.get(key))
         .and_then(Json::as_bool)
         .unwrap_or(true)
 }
@@ -6106,6 +6140,10 @@ fn slerp_orthonormal(
 mod mover_tests;
 
 #[cfg(test)]
+#[path = "physics_walk_tests.rs"]
+mod walk_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::rust_host::{frame_phases, scheduler};
@@ -6487,7 +6525,7 @@ mod tests {
         .unwrap();
     }
 
-    fn hero_world() -> (Lua, world::WorldRef, scheduler::SchedulerRef) {
+    pub(super) fn hero_world() -> (Lua, world::WorldRef, scheduler::SchedulerRef) {
         setup_world(vec![
             json!({"id":"char","class_name":"Model","name":"Hero","parent":"ws","properties":{"PrimaryPart":{"$ref":"hrp"}}}),
             json!({
@@ -6526,14 +6564,16 @@ mod tests {
             hero.Humanoid:Move(Vector3.xAxis)
         "#).exec().unwrap();
         pump_frames(&lua, &ctx, &sched, 45, 1./60.);
+        // This 2x2x1 root has the same 0.75 radius as the player
+        // controller: stop at the outside face minus that radius.
         lua.load(r#"
-            assert(math.abs(root.Position.X - 8.5) < 0.01, "stopped at "..root.Position.X)
+            assert(math.abs(root.Position.X - (9.5 - 0.75)) < 0.01, "stopped at "..root.Position.X)
             prop.Parent = level
             prop.CFrame = CFrame.new(14,5,0)
             barrier.Parent = hero
         "#).exec().unwrap();
         pump_frames(&lua, &ctx, &sched, 24, 1./60.);
-        lua.load("assert(math.abs(root.Position.X - 12.5)<0.01, root.Position.X)").exec().unwrap();
+        lua.load("assert(math.abs(root.Position.X - (13.5 - 0.75))<0.01, root.Position.X)").exec().unwrap();
     }
 
     #[test]

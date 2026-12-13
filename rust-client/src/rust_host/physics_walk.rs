@@ -1,0 +1,352 @@
+//! Adapter between the assembly solver and the local character controller.
+//! Use the scene's existing broad phase. Only nearby surfaces need oriented
+//! collision geometry, and only for the duration of this simulation call.
+use super::*;
+use crate::collision_world::{Collider, CollisionWorld, ShapeKind};
+use crate::humanoid_motion::{self as motion, Dimensions, Input, Motion, Params};
+
+#[derive(Default)]
+pub(super) struct Nearby {
+    world: CollisionWorld,
+    indices: Vec<usize>,
+    scratch: Vec<u32>,
+    // A floor typically supports many characters. Reuse it within the
+    // immutable scene sample, never across calls or between worlds.
+    last: Option<(usize, Collider)>,
+}
+
+fn shape(ctx: &world::WorldRef, part: &StaticCollider) -> Option<Collider> {
+    let id = &part.id;
+    let w = ctx.borrow();
+    let class = w.nodes.class_name(id)?;
+    if class == "Terrain" {
+        let b = part.bounds;
+        return Collider::new(
+            ShapeKind::Block,
+            scale3(add3(b.min, b.max), 0.5),
+            IDENTITY_ROT,
+            sub3(b.max, b.min),
+            false,
+        );
+    }
+    let part_type = if class == "Part" {
+        read_enum_val(ctx, id, "Shape")
+    } else {
+        None
+    };
+    let (pos, rot) = read_part_frame(ctx, id)?;
+    Collider::new(
+        ShapeKind::of(class, part_type),
+        pos,
+        rot,
+        read_part_size(ctx, id)?,
+        class == "TrussPart",
+    )
+}
+
+impl Nearby {
+    fn fill(
+        &mut self,
+        ctx: &world::WorldRef,
+        cols: Colliders<'_>,
+        area: Aabb3,
+        character: Option<CharacterId>,
+        ignore: impl Fn(&str) -> bool,
+    ) {
+        self.indices.clear();
+        let shapes = self.world.local_set();
+        for (index, col) in cols.nearby(area) {
+            if !col.can_collide
+                || !col.bounds.overlaps(&area, TOUCH_MARGIN)
+                || (character.is_some() && character == col.character_ancestor)
+                || ignore(&col.id)
+            {
+                continue;
+            }
+            let cached = self.last.as_ref().filter(|(old, _)| *old == index);
+            if let Some(collider) = cached.map(|(_, c)| *c).or_else(|| shape(ctx, col)) {
+                self.last = Some((index, collider));
+                shapes.push(collider);
+                self.indices.push(index);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn standing(
+        &mut self,
+        ctx: &world::WorldRef,
+        cols: Colliders<'_>,
+        pos: [f64; 3],
+        root_half: [f64; 3],
+        leg: f64,
+        character: Option<CharacterId>,
+        params: &Params,
+        ignore: impl Fn(&str) -> bool,
+    ) -> bool {
+        let mut area = Aabb3::from_center_extents(pos, root_half);
+        area.min[1] -= leg + 0.25;
+        self.fill(ctx, cols, area, character, ignore);
+        let dims = Dimensions { root_half, leg };
+        motion::probe_floor(
+            &self.world,
+            pos,
+            &dims,
+            params,
+            leg + 0.25,
+            &mut self.scratch,
+        )
+        .is_some_and(|floor| (pos[1] - root_half[1] - leg - floor.height).abs() <= 0.25)
+    }
+}
+
+pub(super) struct Walk {
+    pub(super) motion: Motion,
+    pub(super) grip: Option<[f64; 2]>,
+    pub(super) rotate: bool,
+    params: Params,
+    input: Input,
+    climb: bool,
+}
+
+/// Sample once before applying control. Use borrowed values for local rigs;
+/// a projected rig may have wire aliases or missing fields, so keep its
+/// normal property resolution.
+pub(super) struct Settings {
+    pub params: Params,
+    pub enabled: bool,
+    pub stopped: bool,
+    pub jump: bool,
+    pub rotate: bool,
+    pub climbing: bool,
+}
+
+impl Settings {
+    pub(super) fn read(ctx: &world::WorldRef, hid: &str, state: i32, gravity: f64) -> Self {
+        let w = ctx.borrow();
+        let node = w.nodes.peek(hid).filter(|node| node.projected.is_none());
+        let prop =
+            |key| node.and_then(|n| n.local_overrides.get(key).or_else(|| n.properties.get(key)));
+        let flag = |key| {
+            prop(key)
+                .and_then(Json::as_bool)
+                .or_else(|| read_bool(ctx, hid, key))
+        };
+        let number = |key| {
+            prop(key)
+                .and_then(parse_number_json)
+                .filter(|n| n.is_finite())
+                .or_else(|| read_number(ctx, hid, key))
+        };
+        let speed = number("WalkSpeed")
+            .unwrap_or(DEFAULT_WALK_SPEED)
+            .clamp(0., 10_000.);
+        let angle = number("MaxSlopeAngle").unwrap_or(motion::DEFAULT_MAX_SLOPE_ANGLE);
+        Self {
+            params: Params::new(speed, gravity, angle),
+            enabled: state != 16 && number("Health").unwrap_or(100.) > 0.,
+            stopped: flag("Sit") == Some(true) || flag("PlatformStand") == Some(true),
+            jump: flag("Jump") == Some(true),
+            rotate: flag("AutoRotate") != Some(false),
+            climbing: read_humanoid_state_enabled(ctx, hid, 12),
+        }
+    }
+}
+
+impl Walk {
+    pub(super) fn new(
+        params: Params,
+        vel: [f64; 2],
+        state: i32,
+        sliding: bool,
+        climb: bool,
+    ) -> Self {
+        let mut motion = Motion::new([0.; 3], [0.; 3], false);
+        motion.sliding = sliding;
+        motion.state = state as u8;
+        let move_dir = if params.walk_speed > 0. {
+            [vel[0] / params.walk_speed, 0., vel[1] / params.walk_speed]
+        } else {
+            [0.; 3]
+        };
+        let input = Input {
+            move_dir,
+            may_walk: true,
+            forced: None,
+            mover_velocity: None,
+            no_gravity: false,
+            keep_velocity: false,
+            facing: [0., -1.],
+            floor_hint: None,
+        };
+        Self {
+            motion,
+            grip: None,
+            rotate: true,
+            params,
+            input,
+            climb,
+        }
+    }
+}
+
+impl Nearby {
+    pub(super) fn advance(
+        &mut self,
+        ctx: &world::WorldRef,
+        asm: &mut SimulatedAssembly,
+        cols: Colliders<'_>,
+        no_collide: &HashMap<String, HashSet<String>>,
+        h: f64,
+        contacts: &mut BTreeSet<(String, String)>,
+    ) {
+        let dims = Dimensions {
+            root_half: asm.collision_half(),
+            leg: asm.foot_clearance,
+        };
+        let walk = asm.walk.as_ref().unwrap();
+        let speed = walk.params.walk_speed;
+        let r = dims.root_half[0].max(dims.root_half[2]).max(0.25) + 1.0;
+        let horizontal = r + h * speed;
+        let mut area =
+            Aabb3::from_center_extents(asm.pos, [horizontal, dims.root_half[1], horizontal])
+                .swept(scale3(asm.lin_vel, h));
+        area.min[1] -= dims.leg + motion::GROUND_SNAP + walk.params.gravity * h * h;
+        area.max[1] += dims.leg + motion::HEAD_ABOVE_ROOT + h * speed;
+        self.fill(ctx, cols, area, asm.character_id, |id| {
+            assembly_ignores_part(asm, id, no_collide)
+        });
+        let walk = asm.walk.as_mut().unwrap();
+        let m = &mut walk.motion;
+        m.position = asm.pos;
+        m.velocity = asm.lin_vel;
+        m.grounded = asm.grounded;
+        walk.input.facing = walk.grip.unwrap_or([-asm.rot[2], -asm.rot[8]]);
+        let indices = &self.indices;
+        let mut touch = |index: u32| {
+            let col = cols.get(indices[index as usize]);
+            if asm.can_touch && col.can_touch {
+                insert_ordered_pair(contacts, &asm.root_id, &col.id);
+            }
+        };
+        // A single convex solid cannot form separated ladder rungs.
+        let climb = walk.climb
+            && (self.indices.len() > 1
+                || (!self.indices.is_empty() && self.world.collider(0).climbable));
+        // Keep consecutive body samples close enough that a thin obstacle
+        // cannot fall between them. Normal walks still need just one step.
+        // Reuse the swept candidate set and bound work for extreme input.
+        let [x, _, z] = walk.input.move_dir;
+        let stride = x.abs().max(z.abs()) * speed * h;
+        let radius = motion::body_radius(&dims);
+        let steps = if stride <= radius {
+            1
+        } else {
+            (stride / radius).ceil().min(32.) as usize
+        };
+        for _ in 0..steps {
+            m.step_with_contacts(
+                &self.world,
+                &dims,
+                &walk.params,
+                &walk.input,
+                h / steps as f64,
+                &mut self.scratch,
+                climb,
+                &mut touch,
+            );
+        }
+        asm.pos = m.position;
+        asm.lin_vel = m.velocity;
+        asm.grounded = m.grounded;
+        if m.state == motion::CLIMBING {
+            // A ladder can be grabbed before the body finishes turning.
+            // Keep casting towards it when the input stops or reverses.
+            let [x, _, z] = walk.input.move_dir;
+            let length = x.hypot(z);
+            if walk.grip.is_none() && length > 1.0e-3 {
+                walk.grip = Some([x / length, z / length]);
+            }
+        } else {
+            walk.grip = None;
+            if walk.rotate {
+                let facing = crate::live_physics::prediction_facing::Facing::default();
+                asm.rot = facing.turn(asm.rot, walk.input.move_dir, h, Some(m.state), false);
+                asm.step_extents = world_extents(&asm.rot, dims.root_half);
+            }
+        }
+        if let Some(floor) = m.floor {
+            asm.floor_index = Some(indices[floor.collider as usize]);
+            if (asm.pos[1] - dims.root_half[1] - dims.leg - floor.height).abs() < TOUCH_MARGIN {
+                touch(floor.collider);
+            }
+        }
+    }
+}
+
+/// Use the support actually selected by the solver. A terrain cell and
+/// another moving assembly can be floors too; a nearby wall cannot.
+pub(super) fn publish_floor(
+    lua: &Lua,
+    ctx: &world::WorldRef,
+    hid: &str,
+    asm: &SimulatedAssembly,
+    cols: Colliders<'_>,
+    assemblies: &[SimulatedAssembly],
+    last: &mut Option<(usize, i32)>,
+) -> mlua::Result<()> {
+    const PLASTIC: i32 = 256;
+    let material_of = |id| {
+        read_enum_val(ctx, id, "Material")
+            .and_then(|v| i32::try_from(v).ok())
+            .unwrap_or(PLASTIC)
+    };
+    let next = if !asm.grounded {
+        geometry::terrain_voxels::MATERIAL_AIR
+    } else if let Some(body) = asm.resting_on {
+        material_of(&assemblies[body].root_id)
+    } else if let Some(index) = asm.floor_index {
+        if let Some((_, material)) = last.filter(|(i, _)| *i == index) {
+            material
+        } else {
+            let col = cols.get(index);
+            let material = if index >= cols.scene.fixed.len() {
+                geometry::terrain_voxels::terrain_cell_material(ctx, &col.id, col.bounds.min)
+                    .unwrap_or(PLASTIC)
+            } else {
+                material_of(&col.id)
+            };
+            *last = Some((index, material));
+            material
+        }
+    } else {
+        PLASTIC
+    };
+    let current = {
+        let w = ctx.borrow();
+        let Some(node) = w.nodes.peek(hid) else {
+            return Ok(());
+        };
+        node.local_overrides
+            .get("FloorMaterial")
+            .or_else(|| node.properties.get("FloorMaterial"))
+            .and_then(|v| v.get("$enum")?.get("value")?.as_i64())
+            .or_else(|| {
+                node.projected
+                    .as_ref()
+                    .and_then(|_| read_enum_val(ctx, hid, "FloorMaterial"))
+            })
+            .unwrap_or(PLASTIC as i64)
+    };
+    if current != next as i64 {
+        world::set_engine_property(
+            ctx,
+            hid,
+            "FloorMaterial",
+            json!({"$enum":{"type":"Material","value":next}}),
+            None,
+        )?;
+        world::emit_property_changed_direct(lua, ctx, hid, "FloorMaterial")?;
+    }
+    Ok(())
+}

@@ -451,6 +451,14 @@ fn cell_of(v: f64) -> i64 {
 }
 
 impl CollisionWorld {
+    /// A small set already culled by a simulation's own broad phase. Keep
+    /// the allocation for nearby queries without building another grid.
+    pub(crate) fn local_set(&mut self) -> &mut Vec<Collider> {
+        debug_assert!(self.cell_starts.is_empty() && self.large.is_empty());
+        self.colliders.clear();
+        &mut self.colliders
+    }
+
     pub(crate) fn new(colliders: Vec<Collider>) -> Self {
         let mut world = Self { colliders, ..Self::default() };
         let mut entries: Vec<((i32, i32), u32)> = Vec::new();
@@ -512,6 +520,16 @@ impl CollisionWorld {
     pub(crate) fn query(&self, lo: Vec3, hi: Vec3, out: &mut Vec<u32>) {
         out.clear();
         let overlaps = |c: &Collider| (0..3).all(|i| c.maximum[i] >= lo[i] && c.minimum[i] <= hi[i]);
+        // An indexed world always has a trailing start offset, even if
+        // every collider was large. Only local sets omit this sentinel.
+        if self.cell_starts.is_empty() {
+            for (i, c) in self.colliders.iter().enumerate() {
+                if overlaps(c) {
+                    out.push(i as u32);
+                }
+            }
+            return;
+        }
         for &i in &self.large {
             if overlaps(&self.colliders[i as usize]) {
                 out.push(i);

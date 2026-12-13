@@ -5623,6 +5623,13 @@ pub(crate) mod terrain_voxels {
         with_grid(ctx, terrain_id, |g| g.is_some())
     }
 
+    /// The static solver identifies an occupied cell by its world-space
+    /// minimum corner. Use the exact cell, including on voxel boundaries.
+    pub(crate) fn terrain_cell_material(ctx: &WorldRef, terrain_id: &str, min: [f64; 3]) -> Option<i32> {
+        let key = min.map(|v| (v / CELL_SIZE).round() as i32);
+        with_grid(ctx, terrain_id, |grid| grid?.cells.get(&key).map(|voxel| voxel.material))
+    }
+
     #[inline]
     fn aabb_cell_bounds(query_min: [f64; 3], query_max: [f64; 3]) -> Option<([i32; 3], [i32; 3])> {
         let mut lo = [0i32; 3];
