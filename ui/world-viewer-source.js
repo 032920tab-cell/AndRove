@@ -4,6 +4,7 @@ import {createWorldRenderer} from './world-renderer-factory.js';
 import {WorldAssets} from './world-assets.js';
 import {EditableAssets} from './world-editable.js';
 import {WorldEffects} from './world-effects.js';
+import {LocalLights} from './world-lights.js';
 export {GuiEffects} from './gui-effects.ts';
 import {clothingFaces} from './world-clothing.js';
 import {finite,clamp,vector,enumValue,materialName,partOpacity,partShape,primitiveGeometries,materialTexture,makeMaterial,decalMaterial,transformOf,PoseTrack} from './world-appearance.js';
@@ -26,6 +27,7 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},load
     const assets=new WorldAssets(loadAsset,()=>{dirty=true;},{anisotropy:renderer.capabilities?.getMaxAnisotropy?.()||1});
     const editable=new EditableAssets(()=>{dirty=true;});
     const effects=new WorldEffects(scene);
+    const lamps=new LocalLights(scene);
     const stats=()=>({...assets.stats,meshBounds,skinnedMeshes});
     function setupRenderer(){
         renderer.setPixelRatio(Math.min(devicePixelRatio,2));renderer.outputColorSpace=T.SRGBColorSpace;
@@ -74,6 +76,7 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},load
     lighting();
     function frame(data){
         if(destroyed)return;lastFrame=data;dirty=false;lighting(data.lighting);
+        lamps.frame(data.lights);
         editable.begin();
         const now=performance.now(),seen=new Set(),next=new Map();meshBounds=0;skinnedMeshes=0;
         const add=(key,g,p,material,extra={})=>{if(!next.has(key))next.set(key,{geometry:g,part:p,material,entries:[]});next.get(key).entries.push({part:p,...extra});};
@@ -125,7 +128,7 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},load
             let batch=batches.get(key);
             if(!batch||batch.mesh.instanceMatrix.count<nextBatch.entries.length||batch.mesh.geometry!==nextBatch.geometry){
                 if(batch){scene.remove(batch.mesh);batch.mesh.dispose();batch.mesh.material.dispose();}
-                const mesh=new T.InstancedMesh(nextBatch.geometry,nextBatch.material(),Math.max(4,nextBatch.entries.length));mesh.instanceMatrix.setUsage(T.DynamicDrawUsage);mesh.frustumCulled=false;
+                const mesh=new T.InstancedMesh(nextBatch.geometry,lamps.bind(nextBatch.material()),Math.max(4,nextBatch.entries.length));mesh.instanceMatrix.setUsage(T.DynamicDrawUsage);mesh.frustumCulled=false;
                 mesh.castShadow=nextBatch.part.castShadow!==false&&!key.startsWith('decal')&&partOpacity(nextBatch.part)>.8;mesh.receiveShadow=true;scene.add(mesh);batch={mesh};batches.set(key,batch);
             }
             batch.entries=nextBatch.entries;batch.mesh.count=batch.entries.length;
@@ -176,7 +179,7 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},load
     function release(value){try{value.setAnimationLoop(null);value.dispose();if(!value.getContext?.().isContextLost?.())value.forceContextLoss?.();}catch{}}
     function useSoftware(){
         if(destroyed||renderer.roveBackend==='software')return;const previous=renderer;renderer=createWorldRenderer({forceSoftware:true});
-        environment?.dispose();environment=null;pmrem?.dispose();pmrem=null;scene.environment=null;lightingKey='';lighting(lastFrame?.lighting);frames=0;fps=0;last=performance.now();setupRenderer();resize();release(previous);renderer.setAnimationLoop(draw);
+        environment?.dispose();environment=null;pmrem?.dispose();pmrem=null;scene.environment=null;skyLevel=-1;lightingKey='';lighting(lastFrame?.lighting);frames=0;fps=0;last=performance.now();setupRenderer();resize();release(previous);renderer.setAnimationLoop(draw);
     }
     function draw(){
         if(destroyed||document.hidden)return;const now=performance.now();

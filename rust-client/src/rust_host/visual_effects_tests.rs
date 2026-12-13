@@ -425,3 +425,86 @@ fn finite_effect_projection_prioritizes_bursts_and_releases_disabled_or_destroye
     assert!(gui::render(&ctx)?.get("effects").is_none());
     Ok(())
 }
+
+#[test]
+fn preview_lights_follow_part_faces_and_attachments_and_skip_gui_only_frames() -> Result<()> {
+    let (lua, ctx) = setup()?;
+    lua.load(
+        r#"
+        lamp=Instance.new("Part",workspace);lamp.Anchored=true
+        lamp.Size=p(2,4,6)
+        lamp.CFrame=CFrame.new(10,5,0)*CFrame.Angles(0,math.pi/2,0)
+        bulb=Instance.new("PointLight",lamp)
+        bulb.Color=Color3.new(1,.25,0);bulb.Range=12
+        panel=Instance.new("SurfaceLight",lamp)
+        panel.Face=Enum.NormalId.Front
+        panel.Angle=60
+        socket=Instance.new("Attachment",lamp)
+        socket.Position=p(0,1,0)
+        flash=Instance.new("SpotLight",socket)
+        flash.Face=Enum.NormalId.Top
+        local ignored=Instance.new("PointLight",workspace)
+    "#,
+    )
+    .exec()?;
+    let frame = gui::render(&ctx)?;
+    let lights = frame["lights"].as_array().unwrap();
+    assert_eq!(lights.len(), 3);
+    let light = |kind: &str| lights.iter().find(|l| l["kind"] == kind).unwrap();
+    assert_eq!(light("point")["at"], json!([10., 5., 0.]));
+    assert_eq!(light("point")["range"], 12.);
+    assert_eq!(light("point")["color"], json!([1., 0.25, 0.]));
+    let surface = light("surface");
+    close(surface["at"][0].as_f64().unwrap() as f32, 7.);
+    close(surface["direction"][0].as_f64().unwrap() as f32, -1.);
+    assert_eq!(surface["half"], json!([1., 2.]));
+    assert_eq!(surface["angle"], 60.);
+    assert_eq!(light("spot")["at"], json!([10., 6., 0.]));
+    assert_eq!(light("spot")["direction"], json!([0., 1., 0.]));
+    assert!(gui::render_view(&ctx, false)?.get("lights").is_none());
+    lua.load("bulb.Enabled=false;flash:Destroy();panel.Parent=socket")
+        .exec()?;
+    let frame = gui::render(&ctx)?;
+    assert_eq!(frame["lights"].as_array().unwrap().len(), 1);
+    assert_eq!(frame["lights"][0]["kind"], "spot");
+    lua.load("lamp.Parent=nil").exec()?;
+    assert!(gui::render(&ctx)?.get("lights").is_none());
+    Ok(())
+}
+
+#[test]
+fn animated_bones_move_local_lights_and_nearest_sources_win_the_preview_budget() -> Result<()> {
+    let (lua, ctx) = setup()?;
+    lua.load(
+        r#"
+        host = Instance.new("Part", workspace)
+        host.Anchored = true
+        host.CFrame = CFrame.new(1,2,3)
+        bone = Instance.new("Bone", host)
+        bone.CFrame = CFrame.new(0,1,0)
+        bone.Transform = CFrame.new(0,0,2)
+        bulb = Instance.new("PointLight", bone)
+        for i=1,21 do
+            local part = Instance.new("Part",workspace)
+            part.Anchored = true
+            part.CFrame = CFrame.new(200+i*100,0,0)
+            Instance.new("PointLight",part)
+        end
+    "#,
+    )
+    .exec()?;
+    let frame = gui::render(&ctx)?;
+    let lights = frame["lights"].as_array().unwrap();
+    assert_eq!(lights.len(), 16);
+    assert_eq!(frame["omittedLights"], 6);
+    assert!(lights.iter().any(|l| l["at"] == json!([1., 3., 5.])));
+    assert!(lights.iter().all(|l| l["at"][0].as_f64().unwrap() <= 1700.));
+    lua.load("bone.Transform = CFrame.new(2,0,0)").exec()?;
+    let frame = gui::render(&ctx)?;
+    assert!(frame["lights"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|l| l["at"] == json!([3., 3., 3.])));
+    Ok(())
+}

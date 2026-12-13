@@ -155,6 +155,52 @@ fn perihelion_draws_2d_and_3d_from_two_local_images_then_clears() {
     }
 }
 
+#[test]
+fn perihelion_local_lights_change_direction_without_leaking_between_frames() {
+    let mut runtime = runtime();
+    execute(
+        &mut runtime,
+        r#"
+        local cam=workspace.CurrentCamera
+        cam.CameraType=Enum.CameraType.Scriptable; cam.CFrame=CFrame.new(0,0,10);cam.FieldOfView=45
+        local sky=game:GetService("Lighting")
+        sky.ClockTime=0;sky.Brightness=0;sky.GlobalShadows=false
+        sky.Ambient=Color3.new(0,0,0);sky.OutdoorAmbient=sky.Ambient
+        sky.EnvironmentDiffuseScale=0;sky.EnvironmentSpecularScale=0
+        local wall=Instance.new("Part",workspace)
+        wall.Name="Wall";wall.Color=Color3.new(1,1,1);wall.Anchored=true
+        wall.Size=Vector3.new(14,10,1);wall.CFrame=CFrame.new(0,0,-.5)
+        local bulb=Instance.new("Part",workspace)
+        bulb.Name="Lamp";bulb.Anchored=true;bulb.Size=Vector3.new(4,3,1)
+        bulb.CFrame=CFrame.new(0,0,2.5);bulb.Transparency=1
+        return true
+    "#,
+    );
+    let mut frames = Vec::new();
+    for source in [
+        "return true",
+        "local l=Instance.new('PointLight',workspace.Lamp);l.Range=4;l.Color=Color3.new(1,0,0);return true",
+        "workspace.Lamp:ClearAllChildren();local l=Instance.new('SpotLight',workspace.Lamp);l.Range=4;l.Color=Color3.new(0,1,0);l.Angle=36;return true",
+        "workspace.Lamp.SpotLight.Face=Enum.NormalId.Back;return true",
+        "workspace.Lamp:ClearAllChildren();local l=Instance.new('SurfaceLight',workspace.Lamp);l.Range=4;l.Color=Color3.new(0,0,1);l.Angle=36;return true",
+        "workspace.Lamp.SurfaceLight.Enabled=false;return true"
+    ] {
+        execute(&mut runtime,source);
+        let mut reply=runtime.call(json!({"op":"render","parts":true})).unwrap();
+        successful(&reply).unwrap();
+        let frame=headless_luau::render_projection::project_frame(reply["frame"].take()).unwrap();
+        assert!(frame.assets().is_empty());
+        frames.push(frame.into_frame());
+    }
+    assert!(frames[0].get("lights").is_none() && frames[5].get("lights").is_none());
+    for (index, kind) in [(1, "point"), (2, "spot"), (3, "spot"), (4, "surface")] {
+        assert_eq!(frames[index]["lights"][0]["kind"], kind);
+    }
+    if std::env::var_os("ROVE_TEST_EFFECT_FRAMES").is_some() {
+        println!("ROVE_TEST_LAMP_FRAMES {}", json!(frames));
+    }
+}
+
 fn runtime() -> Runtime {
     let snapshot = json!({
         "version":1, "sequence":0, "local_player":"player",

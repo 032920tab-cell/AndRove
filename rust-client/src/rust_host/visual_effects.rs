@@ -12,6 +12,7 @@ use std::{
     collections::{HashMap, HashSet},
     rc::Rc,
 };
+mod lights;
 mod particles;
 mod ribbons;
 
@@ -199,7 +200,11 @@ struct Pose {
 }
 impl Pose {
     fn world(ctx: &WorldRef, id: &str) -> Option<Self> {
-        let cf = movement::spatial_frame(ctx, id)?;
+        let cf = if world::is_a(ctx, id, "Bone") {
+            movement::bone_world_frame(ctx, id)?
+        } else {
+            movement::spatial_frame(ctx, id)?
+        };
         let origin = cf.position.map(|x| x as f32);
         let axes = std::array::from_fn(|i| std::array::from_fn(|j| cf.rotation[j * 3 + i] as f32));
         (valid(origin) && axes.iter().copied().all(valid)).then_some(Self { origin, axes })
@@ -413,6 +418,9 @@ impl Budget {
 }
 
 pub(super) fn project(ctx: &WorldRef, frame: &mut Json, parts: bool) {
+    if parts {
+        lights::project(ctx, frame);
+    }
     let classes: &[&str] = if parts {
         &["Beam", "Trail", "ParticleEmitter", "ParticleEmitter2D"]
     } else {

@@ -1,4 +1,5 @@
 import {Matrix4, Matrix3, Color, Vector3, NearestFilter} from 'three';
+import {illuminate} from './world-lights.js';
 
 // Clip in homogeneous space before perspective division. This keeps large
 // ground planes and triangles crossing the camera from exploding on screen.
@@ -81,6 +82,7 @@ export function rasterTriangle(vertices,width,height,pixels,depth,color,opacity=
     const texel=[0,0,0,0],base=surface?.albedo||color.map(v=>linear[v]);
     const textured=!!texture?.image?.data&&a.length>=6,colored=a.length>=10;
     const effect=surface?.effect,blend=effect?.emission.value||0;
+    const lights=surface?.lamps,lit=lights?[0,0,0]:null;
     const mix=textured&&surface?.cell?.[2]>0?surface.cell:null,other=mix?[0,0,0,0]:null;
     const masked=!!surface?.mask?.image?.data&&a.length>=6;
     const alignMask=masked&&textured&&surface.pixelated&&
@@ -95,7 +97,7 @@ export function rasterTriangle(vertices,width,height,pixels,depth,color,opacity=
             const z=wa*a[2]+wb*b[2]+wc*c[2],index=y*width+x;
             if(z< -1||z>1||z>=depth[index])continue;
             let alpha=opacity,output=packed;
-            if(textured||colored||masked){
+            if(textured||colored||masked||lit){
                 const reciprocal=wa*a[3]+wb*b[3]+wc*c[3];if(Math.abs(reciprocal)<1e-12)continue;
                 if(colored)alpha*=(wa*a[9]+wb*b[9]+wc*c[9])/reciprocal;
                 let emission=0;
@@ -120,6 +122,13 @@ export function rasterTriangle(vertices,width,height,pixels,depth,color,opacity=
                     }else if(masked)emission=sampleTexture(surface.mask,u,v,null,true);
                 }
                 if(alpha<.02)continue;
+                if(lit){
+                    const m=surface.unproject,px=(x+.5)*surface.dx-1,py=1-(y+.5)*surface.dy;
+                    const w=1/(m[3]*px+m[7]*py+m[11]*z+m[15]);
+                    lit[0]=lit[1]=lit[2]=0;
+                    illuminate(lights,(m[0]*px+m[4]*py+m[8]*z+m[12])*w,
+                        (m[1]*px+m[5]*py+m[9]*z+m[13])*w,(m[2]*px+m[6]*py+m[10]*z+m[14])*w,surface.normal,lit);
+                }
                 for(let i=0;i<3;i++){
                     const factor=colored?(wa*a[i+6]+wb*b[i+6]+wc*c[i+6])/reciprocal:1;
                     let value=base[i]*factor;
@@ -127,7 +136,7 @@ export function rasterTriangle(vertices,width,height,pixels,depth,color,opacity=
                         const mapped=texel[i]*surface.tint[i];
                         value=surface.overlay?value*(1-texel[3])+mapped*texel[3]:mapped;
                     }else if(textured)value*=texel[i];
-                    if(surface)value*=surface.light[i]+(masked?surface.emissive[i]*emission:0);
+                    if(surface)value*=surface.light[i]+(masked?surface.emissive[i]*emission:0)+(lit?lit[i]*surface.exposure:0);
                     shade[i]=channel(value);
                 }
                 output=packedColor(shade[0],shade[1],shade[2]);
@@ -149,6 +158,7 @@ export class SoftwareWorldRenderer {
         this.roveBackend='software';this.width=0;this.height=0;this.disposed=false;this.loop=null;this.animation=null;
         this.instance=new Matrix4();this.model=new Matrix4();this.mvp=new Matrix4();this.viewProjection=new Matrix4();
         this.normal=new Matrix3();this.color=new Color();this.direction=new Vector3();
+        this.unproject=new Matrix4();
         this.light=new Vector3(.3,.8,.45).normalize();
     }
     setPixelRatio() {} // Deliberately bounded resolution on the CPU path.
@@ -181,6 +191,8 @@ export class SoftwareWorldRenderer {
         if(scene.userData.sunDirection)this.light.copy(scene.userData.sunDirection);
         scene.updateMatrixWorld();camera.updateMatrixWorld();
         this.viewProjection.multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse);
+        const lamps=scene.userData.localLights;
+        if(lamps)this.unproject.copy(this.viewProjection).invert();
         const opaque=[],transparent=[];
         scene.traverse(object=>{if(object.isMesh&&object.visible&&object.geometry){const material=Array.isArray(object.material)?object.material[0]:object.material;(material?.transparent?transparent:opaque).push(object);}});
         if(transparent.some(m=>m.renderOrder))transparent.sort((a,b)=>a.renderOrder-b.renderOrder);
@@ -204,7 +216,9 @@ export class SoftwareWorldRenderer {
                 if(object.isInstancedMesh){object.getMatrixAt(instance,this.instance);this.model.multiplyMatrices(object.matrixWorld,this.instance);}else this.model.copy(object.matrixWorld);
                 this.mvp.multiplyMatrices(this.viewProjection,this.model);this.normal.getNormalMatrix(this.model);
                 if(object.isInstancedMesh&&object.instanceColor)object.getColorAt(instance,this.color);else this.color.copy(material?.color||new Color(.64,.64,.64));
-                const surface=appearance||mask||effect?{tint,overlay:appearance?.overlay,pixelated:appearance?.pixelated,albedo:this.color.toArray(),mask,emissive,effect,cell:cells?[0,0,0]:null}:null;
+                const surface=appearance||mask||effect||lamps?{tint,overlay:appearance?.overlay,pixelated:appearance?.pixelated,albedo:this.color.toArray(),mask,emissive,effect,cell:cells?[0,0,0]:null}:null;
+                if(lamps&&!effect)Object.assign(surface,{lamps,unproject:this.unproject.elements,normal:this.direction,
+                    dx:2/this.width,dy:2/this.height,exposure:scene.userData.lighting?.exposure??1});
                 const tile=material.userData?.tileSize,me=this.model.elements;
                 const sx=Math.hypot(me[0],me[1],me[2]),sy=Math.hypot(me[4],me[5],me[6]),sz=Math.hypot(me[8],me[9],me[10]);
                 const m=this.mvp.elements,vertices=new Array(geometry.userData?.activeVertices??positions.count);

@@ -3,7 +3,9 @@
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path');
 const {chromium}=require('playwright-core');
-const frames=JSON.parse(fs.readFileSync(0,'utf8').match(/ROVE_TEST_EFFECT_FRAMES (\[.*\])/)[1]);
+const log=fs.readFileSync(0,'utf8');
+const frames=JSON.parse(log.match(/ROVE_TEST_EFFECT_FRAMES (\[.*\])/)[1]);
+const lamps=JSON.parse(log.match(/ROVE_TEST_LAMP_FRAMES (\[.*\])/)[1]);
 const output=process.argv[2];
 if(output)assert.ok(output.endsWith('.png')&&!fs.existsSync(output),'choose an unused .png name');
 assert.equal(frames.length,3);
@@ -89,6 +91,35 @@ async function run(){
             assert.ok(result.changed>125);
             assert.equal(blank.clear.red+blank.clear.cyan,0);
             assert.equal(blank.children,0);
+        }
+        if(lamps)for(const forceSoftware of [true,false]){
+            const result=await page.evaluate(async({lamps,forceSoftware})=>{
+                const root=document.getElementById('world');
+                const viewer=RoveWorld.mount(root,{forceSoftware});
+                viewer.setMode('script');
+                const probe=document.createElement('canvas');
+                probe.width=800;probe.height=600;
+                const samples=[],ctx=probe.getContext('2d',{willReadFrequently:true});
+                for(const frame of lamps){
+                    viewer.frame(frame);
+                    for(let i=0;i<5;i++)await new Promise(done=>requestAnimationFrame(done));
+                    const canvas=root.querySelector('canvas');
+                    ctx.clearRect(0,0,800,600);
+                    ctx.drawImage(canvas,0,0,800,600);
+                    samples.push([400,525,738].map(x=>[...ctx.getImageData(x,300,1,1).data].slice(0,3)));
+                }
+                viewer.dispose();
+                return {lights:viewer.backend,samples};
+            },{lamps,forceSoftware});
+            console.log(JSON.stringify(result));
+            assert.deepEqual(errors,[]);
+            const [dark,red,green,turned,blue,off]=result.samples;
+            assert.equal(result.lights,forceSoftware?'software':'webgl');
+            assert.ok(red[0][0]>dark[0][0]+60&&red[1][0]>dark[1][0]+20);
+            assert.ok(green[0][1]>dark[0][1]+60&&green[1][1]<=dark[1][1]+3);
+            assert.ok(blue[0][2]>dark[0][2]+60&&blue[1][2]>dark[1][2]+60);
+            assert.deepEqual(turned,dark);
+            assert.deepEqual(off,dark);
         }
     } finally { await browser.close(); }
 }

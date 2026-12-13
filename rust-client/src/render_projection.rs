@@ -141,6 +141,23 @@ pub fn project_frame(frame: Value) -> Result<RenderProjection, RenderProjectionE
     }
 
     let mut collector = AssetCollector::default();
+    if let Some(lights) = obj.get("lights") {
+        for item in bounded_array(Some(lights), 16, "lights")? {
+            let bounded = |v: &Value| v.as_f64().is_some_and(|n| n.abs() <= 1e8);
+            let vector = |key: &str, dim| {
+                item[key].as_array().is_some_and(|xs| xs.len() == dim && xs.iter().all(bounded))
+            };
+            let kind = item["kind"].as_str();
+            if !matches!(kind, Some("point" | "spot" | "surface"))
+                || !vector("at", 3) || !vector("color", 3)
+                || !bounded(&item["range"]) || !bounded(&item["brightness"])
+                || kind != Some("point") && (!vector("direction", 3) || !bounded(&item["angle"]))
+                || kind == Some("surface") && (!vector("axis", 3) || !vector("half", 2))
+            {
+                return Err(RenderProjectionError::InvalidFrame("malformed light"));
+            }
+        }
+    }
     if let Some(raw) = obj.get("effects") {
         let mut sprites = 0;
         let mut edges = 0;
@@ -450,6 +467,36 @@ mod tests {
             "players":[{"name":"Player","local":true}],
             "lighting":{"ClockTime":17},"skippedParts":0,"skippedGui":0
         })
+    }
+
+    #[test]
+    fn local_light_packets_have_fixed_shapes_and_count_limits() {
+        let mut f = frame();
+        let point = json!({"kind":"point","at":[2,3,4],"range":16,"brightness":2,"color":[1,1,1]});
+        f["lights"] = Value::Array(vec![point.clone(); 16]);
+        assert!(project_frame(f.clone()).is_ok());
+        f["lights"].as_array_mut().unwrap().push(point);
+        assert!(project_frame(f.clone()).is_err());
+        f["lights"].as_array_mut().unwrap().truncate(1);
+        f["lights"][0]["kind"] = json!("surface");
+        assert!(project_frame(f.clone()).is_err());
+        let light = &mut f["lights"][0];
+        light["angle"] = json!(90);
+        light["direction"] = json!([1,0,0]);
+        light["axis"] = json!([0,1,0]);
+        light["half"] = json!([3,4]);
+        assert!(project_frame(f.clone()).is_ok());
+        for (key, bad) in [
+            ("at", json!([1,0])),
+            ("color", json!([null,0,0])),
+            ("brightness", json!(1e200)),
+            ("axis", json!(false)),
+            ("half", json!([1,2,3])),
+        ] {
+            let mut malformed = f.clone();
+            malformed["lights"][0][key] = bad;
+            assert!(project_frame(malformed).is_err(), "{key}");
+        }
     }
 
     #[test]
