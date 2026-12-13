@@ -768,6 +768,7 @@ fn passive_bounds_are_lazy_and_reused_between_filtered_steps() {
             .unwrap()
             .passive_bounds
             .borrow()
+            .rows
             .len()
     };
     assert_eq!(count(), 0);

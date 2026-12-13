@@ -34,6 +34,9 @@ use physics_joints::{wake_connected, JointInputs};
 #[path = "physics_contact_blocks.rs"]
 mod contact_blocks;
 use contact_blocks::{ContactBlocks, RUN};
+#[path = "physics_passive.rs"]
+mod physics_passive;
+use physics_passive::{PassiveIndex, Passives};
 
 #[path = "physics_pose.rs"]
 mod physics_pose;
@@ -242,7 +245,7 @@ struct Scene {
     dynamic: Vec<DynamicPart>,
     // Rows allocated only on the first passive touch read. Invalidating a
     // part keeps its row, so alternate activation can't grow the table.
-    passive_bounds: RefCell<Vec<Aabb3>>,
+    passive_bounds: RefCell<Rc<PassiveIndex>>,
     sparse: Vec<Arc<str>>,
 }
 
@@ -350,31 +353,25 @@ impl DynamicPart {
         })
     }
 
-    fn touch_bounds(&self, ctx: &world::WorldRef, id: &str, rows: &mut Vec<Aabb3>) -> Option<Aabb3> {
+    fn refresh_touch_bounds(&self, ctx: &world::WorldRef, id: &str, rows: &mut Vec<Aabb3>) -> bool {
         let row = self.touch_row.get() as usize;
-        match self.touch.get() {
-            Some(false) => return None,
-            Some(true) => return Some(rows[row - 1]),
-            None => {}
-        }
         let bounds = (read_bool(ctx, id, "CanTouch") != Some(false))
             .then(|| part_world_aabb(ctx, id))
             .flatten();
         let Some(bounds) = bounds else {
             self.touch.set(Some(false));
-            return None;
+            return false;
         };
         if row == 0 {
-            let Ok(next) = u32::try_from(rows.len() + 1) else {
-                return Some(bounds);
-            };
+            // Each world is bounded far below u32::MAX nodes.
+            let next = u32::try_from(rows.len() + 1).expect("one sensor row per part");
             self.touch_row.set(next);
             rows.push(bounds);
         } else {
             rows[row - 1] = bounds;
         }
         self.touch.set(Some(true));
-        Some(bounds)
+        true
     }
 }
 
@@ -2013,7 +2010,7 @@ struct MechanicalConstraintSpec {
 #[derive(Clone)]
 struct TouchCandidate<'a> {
     id: &'a str,
-    assembly_idx: Option<usize>,
+    assembly_idx: usize,
     bounds: Aabb3,
 }
 
@@ -2725,19 +2722,14 @@ fn run_simulation(
     // A filter limits integration, not which sensors a moving part can
     // touch. Wait for assembly grouping: an unselected welded member may
     // move with its root, and must not also appear at its old pose.
-    if !assemblies.is_empty() {
-        let moving = assemblies.iter().filter(|asm| asm.can_touch).count();
-        touch_candidates.reserve(moving);
-        let mut rows = scene.passive_bounds.borrow_mut();
-        for part in passive_parts {
-            let id = scan.parts[part.index].as_ref();
-            if !visited_members.contains(id) {
-                if let Some(bounds) = part.touch_bounds(ctx, id, &mut rows) {
-                    touch_candidates.push(TouchCandidate { id, assembly_idx: None, bounds });
-                }
-            }
-        }
-    }
+    let moving = assemblies.iter().filter(|asm| asm.can_touch).count();
+    touch_candidates.reserve(moving);
+    let passive = if moving > 0 {
+        PassiveIndex::prepare(&scene, ctx, &scan, &passive_parts, &visited_members)
+    } else {
+        Passives::default()
+    };
+    drop(passive_parts);
 
     // Build mechanical constraint specs bound to simulated assemblies / static endpoints.
     let mut mech_constraints = Vec::<MechanicalConstraintSpec>::new();
@@ -2825,7 +2817,7 @@ fn run_simulation(
         }
         physics_socket::settle(&mech_constraints, &linked_sockets, &mut assemblies);
         swept_trigger_contacts(
-            &assemblies, &scene, &touch_candidates, &mut substep_contacts, &mut blocks,
+            &assemblies, &scene, &passive, &mut substep_contacts, &mut blocks,
         );
     }
 
@@ -2867,7 +2859,7 @@ fn run_simulation(
             if member.can_touch {
                 touch_candidates.push(TouchCandidate {
                     id: member.id,
-                    assembly_idx: Some(asm_idx),
+                    assembly_idx: asm_idx,
                     bounds: Aabb3::from_center_extents(
                         m_pos,
                         world_extents(&m_rot, member.half_size),
@@ -3013,6 +3005,7 @@ fn run_simulation(
         state_rc,
         world_root_id,
         &scene,
+        &passive,
         &touch_candidates,
         &substep_contacts,
         root_set,
@@ -3049,7 +3042,7 @@ fn crosses(start: Aabb3, delta: [f64; 3], other: Aabb3) -> bool {
 fn swept_trigger_contacts(
     bodies: &[SimulatedAssembly],
     scene: &Scene,
-    passive: &[TouchCandidate],
+    passive: &Passives<'_>,
     contacts: &mut BTreeSet<(String, String)>,
     blocks: &mut ContactBlocks,
 ) {
@@ -3100,11 +3093,12 @@ fn swept_trigger_contacts(
                     test(col);
                 }
             }
-            for target in passive {
-                if crosses(start, delta, target.bounds) {
-                    insert_ordered_pair(contacts, &member.id, target.id);
+            passive.visit(start.swept(delta), |id, bounds| {
+                if crosses(start, delta, bounds) {
+                    insert_ordered_pair(contacts, &member.id, id);
                 }
-            }
+                contacts.len() < MAX_ACTIVE_TOUCHES
+            });
         }
     }
 }
@@ -5006,6 +5000,7 @@ fn process_touch_events(
     state_rc: &Rc<RefCell<LocalPhysicsState>>,
     world_root_id: &str,
     scene: &Scene,
+    passive: &Passives<'_>,
     candidates: &[TouchCandidate],
     substep_contacts: &BTreeSet<(String, String)>,
     root_set: &RootSet,
@@ -5018,7 +5013,7 @@ fn process_touch_events(
     let existing = st.active_touches.get(world_root_id);
     let mut stepped = HashSet::<&str, foldhash::fast::RandomState>::default();
     if existing.is_some() {
-        stepped.extend(candidates.iter().filter(|c| c.assembly_idx.is_some()).map(|c| c.id));
+        stepped.extend(candidates.iter().map(|c| c.id));
     }
     for (a, b) in existing.into_iter().flatten() {
         if !stepped.contains(a.as_str()) && !stepped.contains(b.as_str())
@@ -5038,9 +5033,6 @@ fn process_touch_events(
     // 2. Check stepped assembly members against all touch candidates.
     blocks.rebuild(candidates, |c| c.bounds);
     for (i, ca) in candidates.iter().enumerate() {
-        if ca.assembly_idx.is_none() {
-            continue;
-        }
         for (_, part) in scene.nearby(ca.bounds) {
             if new_overlaps.len() >= MAX_ACTIVE_TOUCHES {
                 break;
@@ -5049,11 +5041,14 @@ fn process_touch_events(
                 insert_ordered_pair(&mut new_overlaps, ca.id, &part.id);
             }
         }
-        for (j, cb) in blocks.nearby(candidates, ca.bounds) {
-            if i == j {
-                continue;
+        passive.visit(ca.bounds, |id, bounds| {
+            if ca.bounds.overlaps(&bounds, TOUCH_MARGIN) {
+                insert_ordered_pair(&mut new_overlaps, ca.id, id);
             }
-            if cb.assembly_idx.is_some() && j < i {
+            new_overlaps.len() < MAX_ACTIVE_TOUCHES
+        });
+        for (j, cb) in blocks.nearby(candidates, ca.bounds) {
+            if j <= i {
                 continue;
             }
             if ca.assembly_idx == cb.assembly_idx {

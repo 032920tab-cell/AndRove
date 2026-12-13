@@ -14,7 +14,7 @@ pub(super) struct ContactBlocks {
 }
 
 impl Aabb3 {
-    fn include(&mut self, other: Self) {
+    pub(super) fn include(&mut self, other: Self) {
         for i in 0..3 {
             self.min[i] = self.min[i].min(other.min[i]);
             self.max[i] = self.max[i].max(other.max[i]);
@@ -212,7 +212,13 @@ mod tests {
                 &mut blocks,
             );
             let mut crossings = BTreeSet::new();
-            swept_trigger_contacts(&bodies, &Scene::default(), &[], &mut crossings, &mut blocks);
+            swept_trigger_contacts(
+                &bodies,
+                &Scene::default(),
+                &Passives::default(),
+                &mut crossings,
+                &mut blocks,
+            );
             assert!(!contacts.is_empty() && !crossings.is_empty());
             assert!(crossings.iter().any(|(a, _)| a.starts_with("extended-")));
             (
