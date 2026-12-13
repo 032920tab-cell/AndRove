@@ -5857,7 +5857,7 @@ fn set_property_value_watched(
 pub(crate) fn commit_curve_state(
     ctx: &WorldRef,
     id: &str,
-    state: super::curves::CurveState,
+    update: impl FnOnce(&mut super::curves::CurveState) -> mlua::Result<()>,
 ) -> mlua::Result<()> {
     let mut world = ctx.borrow_mut();
     if !world.nodes.is_live(id) {
@@ -5865,10 +5865,10 @@ pub(crate) fn commit_curve_state(
             "curve instance is unavailable or destroyed".into(),
         ));
     }
+    update(&mut world.curve_state)?;
     world.local_revision = world.local_revision.wrapping_add(1).max(1);
     let revision = world.local_revision;
     world.nodes.data_mut(id).unwrap().local_revision = revision;
-    world.curve_state = state;
     Ok(())
 }
 

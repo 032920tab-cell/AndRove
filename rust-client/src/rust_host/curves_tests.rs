@@ -113,6 +113,117 @@ fn float_sampling_uses_time_scaled_tangents_and_exact_boundaries() {
 }
 
 #[test]
+fn curve_maps_are_shared_between_idle_peers_and_independent_after_a_write() {
+    let (lua, root, _) = setup();
+    lua.load(
+        r#"
+        for i = 1, 64 do
+            local c=Instance.new("MarkerCurve",workspace)
+            c.Name="Track"..i
+            c:InsertMarkerAtTime(0,"idle")
+        end
+    "#,
+    )
+    .exec()
+    .unwrap();
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let (alua, _) = vm(&actor);
+    let shared = || {
+        Arc::ptr_eq(
+            &root.borrow().curve_state.entries,
+            &actor.borrow().curve_state.entries,
+        )
+    };
+    assert!(shared());
+    let check_bytes = |world: &WorldRef| {
+        let current = &world.borrow().curve_state;
+        assert_eq!(
+            current.bytes,
+            current
+                .entries
+                .iter()
+                .map(|(id, e)| id.len() + e.data.bytes())
+                .sum::<usize>()
+        );
+    };
+    check_bytes(&root);
+    alua.load("workspace.Track1:InsertMarkerAtTime(0,'Actor edited')")
+        .exec()
+        .unwrap();
+    assert!(!shared());
+    check_bytes(&actor);
+    lua.load("assert(workspace.Track1:GetMarkerAtIndex(1).Value=='idle')")
+        .exec()
+        .unwrap();
+    let report =
+        actor_shadow::merge_actor_journal(&lua, &root, &actor, "worker", &rows(&actor)).unwrap();
+    assert_eq!(report.applied, 1);
+    assert!(shared());
+    check_bytes(&root);
+    let actor_ptr = Arc::as_ptr(&actor.borrow().curve_state.entries);
+    actor.borrow_mut().curve_state.remove("not-a-curve");
+    assert!(shared());
+    for _ in 0..32 {
+        actor.borrow_mut().sync_actor_fork(&root.borrow());
+        assert_eq!(actor_ptr, Arc::as_ptr(&actor.borrow().curve_state.entries));
+    }
+    lua.load(
+        "for _, c in workspace:GetChildren() do if c:IsA('MarkerCurve') then c:Destroy() end end",
+    )
+    .exec()
+    .unwrap();
+    assert_eq!(root.borrow().curve_state.bytes, 0);
+    assert_eq!(actor.borrow().curve_state.entries.len(), 64);
+    actor.borrow_mut().sync_actor_fork(&root.borrow());
+    assert!(shared());
+    check_bytes(&actor);
+}
+
+#[test]
+fn curve_state_handles_local_overlays_and_rejects_overbudget_edits_before_detaching() {
+    let mut root = CurveState::default();
+    let entry = |text: &str| Entry {
+        data: Arc::new(Data::Marker(vec![Marker {
+            time: 1.,
+            value: text.into(),
+        }])),
+        received_revision: None,
+    };
+    root.put("main", entry("main")).unwrap();
+    let mut peer = root.clone();
+    peer.put("local:actor:x:1", entry("private")).unwrap();
+    peer.put("local:actor:xyz:2", entry("not mine")).unwrap();
+    peer.sync_from_root(&root, "local:actor:x");
+    assert_eq!(peer.entries.len(), 2);
+    assert_eq!(
+        peer.bytes,
+        root.bytes + "local:actor:x:1".len() + entry("private").data.bytes()
+    );
+    root.put("local:actor:x:1", entry("now published")).unwrap();
+    peer.sync_from_root(&root, "local:actor:x");
+    assert!(Arc::ptr_eq(&peer.entries, &root.entries));
+    let prior_bytes = root.bytes;
+    let huge = Entry {
+        data: Arc::new(Data::Rotation(vec![
+            RotationKey {
+                time: 0.,
+                rotation: [0.; 9],
+                interpolation: 0,
+                left: None,
+                right: None
+            };
+            MAX_BYTES
+                / std::mem::size_of::<RotationKey>()
+                + 1
+        ])),
+        received_revision: None,
+    };
+    assert!(peer.put("main", huge).is_err());
+    assert!(Arc::ptr_eq(&peer.entries, &root.entries));
+    assert_eq!(peer.bytes, prior_bytes);
+}
+
+#[test]
 fn value_curve_linear_and_cubic_sampling_for_datatypes() {
     let (lua, _, _) = setup();
     lua.load(

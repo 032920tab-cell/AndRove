@@ -161,38 +161,50 @@ struct Entry {
 }
 #[derive(Clone, Default)]
 pub(crate) struct CurveState {
-    entries: HashMap<String, Entry>,
+    entries: Arc<HashMap<String, Entry>>,
+    bytes: usize,
 }
 impl CurveState {
     pub(crate) fn sync_from_root(&mut self, root: &Self, namespace: &str) {
-        if self.entries.is_empty() {
-            self.entries.clone_from(&root.entries);
+        if Arc::ptr_eq(&self.entries, &root.entries) {
             return;
         }
-        let prefix = format!("{namespace}:");
-        let local = self
-            .entries
-            .iter()
-            .filter(|(id, _)| id.starts_with(&prefix) && !root.entries.contains_key(*id))
-            .map(|(id, e)| (id.clone(), e.clone()))
-            .collect::<Vec<_>>();
-        self.entries = root.entries.clone();
-        self.entries.extend(local);
+        let mut merged = root.clone();
+        for (id, entry) in self.entries.iter() {
+            if id
+                .strip_prefix(namespace)
+                .is_some_and(|tail| tail.starts_with(':'))
+                && !root.entries.contains_key(id)
+            {
+                merged.bytes += id.len() + entry.data.bytes();
+                Arc::make_mut(&mut merged.entries).insert(id.clone(), entry.clone());
+            }
+        }
+        *self = merged;
     }
     pub(crate) fn remove(&mut self, id: &str) {
-        self.entries.remove(id);
-    }
-    fn check(&self) -> mlua::Result<()> {
-        let bytes: usize = self
-            .entries
-            .iter()
-            .map(|(id, e)| id.len() + e.data.bytes())
-            .sum();
-        if bytes > MAX_BYTES {
-            Err(err("curve storage limit exceeded"))
-        } else {
-            Ok(())
+        if let Some(entry) = self.entries.get(id) {
+            self.bytes -= id.len() + entry.data.bytes();
+            Arc::make_mut(&mut self.entries).remove(id);
         }
+    }
+    fn put(&mut self, id: &str, entry: Entry) -> mlua::Result<()> {
+        let old = self
+            .entries
+            .get(id)
+            .map_or(0, |e| id.len() + e.data.bytes());
+        let bytes = self.bytes - old + id.len() + entry.data.bytes();
+        if bytes > MAX_BYTES {
+            return Err(err("curve storage limit exceeded"));
+        }
+        let entries = Arc::make_mut(&mut self.entries);
+        if let Some(slot) = entries.get_mut(id) {
+            *slot = entry;
+        } else {
+            entries.insert(id.into(), entry);
+        }
+        self.bytes = bytes;
+        Ok(())
     }
     pub(crate) fn record(&self, id: &str) -> Json {
         self.entries.get(id).map_or(Json::Null, |e| {
@@ -325,15 +337,6 @@ fn commit(lua: &Lua, ctx: &WorldRef, id: &str, next: Data) -> mlua::Result<()> {
         row["data"] = serde_json::to_value(&next).map_err(mlua::Error::external)?;
     }
     let revision = world::get_property_revision(ctx, id, "ValuesAndTimes");
-    let mut state = ctx.borrow().curve_state.clone();
-    state.entries.insert(
-        id.into(),
-        Entry {
-            data: Arc::new(next),
-            received_revision: revision,
-        },
-    );
-    state.check()?;
     {
         let w = ctx.borrow();
         let rows = w.effects.get("mutations");
@@ -347,7 +350,15 @@ fn commit(lua: &Lua, ctx: &WorldRef, id: &str, next: Data) -> mlua::Result<()> {
             return Err(err("curve mutation journal byte limit exceeded"));
         }
     }
-    world::commit_curve_state(ctx, id, state)?;
+    world::commit_curve_state(ctx, id, |state| {
+        state.put(
+            id,
+            Entry {
+                data: Arc::new(next),
+                received_revision: revision,
+            },
+        )
+    })?;
     world::emit(ctx, "mutations", row);
     events(lua, ctx, id, old_len, Some(new_len), type_changed)
 }
@@ -420,16 +431,15 @@ pub(crate) fn clone_state(
             world.nodes.is_live(source) && world.nodes.class_name(source).is_some_and(stores_keys)
         };
         if curve {
-            state.entries.insert(
-                target.clone(),
+            state.put(
+                target,
                 Entry {
                     data: data(ctx, source)?,
                     received_revision: None,
                 },
-            );
+            )?;
         }
     }
-    state.check()?;
     Ok(state)
 }
 
@@ -461,14 +471,13 @@ pub(crate) fn import_state(ctx: &WorldRef, id: &str, record: &Json) -> mlua::Res
             return Err(err("cloned curve data requires a curve instance"));
         }
         data.validate(class, true)?;
-        state.entries.insert(
-            id.into(),
+        state.put(
+            id,
             Entry {
                 data: Arc::new(data),
                 received_revision: None,
             },
-        );
-        state.check()?;
+        )?;
     }
     Ok(state)
 }
