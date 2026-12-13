@@ -3620,13 +3620,21 @@ fn display_roots(ctx: &WorldRef) -> Vec<String> {
         world
             .services
             .get("CoreGui")
-            .filter(|core| world.nodes.class_name(core) == Some("CoreGui"))
+            .filter(|core| world.nodes.class_name(core) == Some("CoreGui") && world.nodes.is_live(core))
             .cloned()
     };
     // A world may carry its CoreGui without a service entry.
-    if let Some(core) = service
-        .or_else(|| world::first_ordered_matching_id(ctx, |class| class == "CoreGui"))
-    {
+    // Most snapshots without a registered CoreGui don't contain one at
+    // all. The live class index can answer absence without an order walk.
+    if let Some(core) = service.or_else(|| {
+        let w = ctx.borrow();
+        if w.nodes.class_count(&["CoreGui"]) == 0 {
+            return None;
+        }
+        let mut ids = w.header_order();
+        ids.find(|id| w.nodes.class_name(id) == Some("CoreGui") && w.nodes.is_live(id))
+            .map(str::to_owned)
+    }) {
         roots.push(core);
     }
     roots
@@ -6065,6 +6073,48 @@ fn absolute_cell_size_json(ctx: &WorldRef, id: &str, area: Box2) -> (f64, f64) {
     )
 }
 
+fn project_players_and_terrain(ctx: &WorldRef, frame: &mut Json) {
+    let w = ctx.borrow();
+    let local = w.snapshot.get("local_player").and_then(Json::as_str);
+    // A flat Workspace may have tens of thousands of children, all but
+    // one irrelevant here. Look up the rare class directly.
+    let workspace = w.services.get("Workspace");
+    frame["terrainUnsupported"] = Json::Bool(w.nodes.class_ids("Terrain").iter().any(|id| {
+        w.nodes.is_live(id)
+            && workspace
+                .is_none_or(|ws| w.nodes.live_parent_str(id).as_deref() == Some(ws.as_str()))
+    }));
+    let mut players = Vec::new();
+    let mut add = |id: &str| {
+        if w.nodes.class_name(id) == Some("Player") && w.nodes.is_live(id) {
+            let name = header_name_string(ctx, id);
+            let display = prop_with(ctx, id, "DisplayName", || Json::String(name.clone()));
+            let mut row = Json::Object(serde_json::Map::with_capacity(3));
+            row["name"] = Json::String(name);
+            row["displayName"] = display;
+            row["local"] = Json::Bool(local == Some(id));
+            players.push(row);
+        }
+        players.len() == MAX_PLAYERS
+    };
+    if let Some(service) = w.services.get("Players").filter(|_| workspace.is_some()) {
+        for id in w.children_of(service) {
+            if add(&id) {
+                break;
+            }
+        }
+    } else {
+        // Incomplete snapshots may not have a service entry. Borrow the
+        // order, preserving the same receipt-order fallback.
+        for id in w.header_order() {
+            if add(id) {
+                break;
+            }
+        }
+    }
+    frame["players"] = Json::Array(players);
+}
+
 /// Build the v2 local frame consumed by the existing Rust render projection.
 pub fn render(ctx: &WorldRef) -> mlua::Result<Json> {
     render_view(ctx, true)
@@ -6091,48 +6141,7 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
     frame["drawings"] = super::drawing::scene(ctx);
     frame["textFocus"] = text_focus;
     frame["textEditor"] = text_editor;
-    // Players live under the Players service and Terrain under Workspace;
-    // look there instead of classifying every node of a large world.
-    let (players_service, workspace) = {
-        let world = ctx.borrow();
-        (world.services.get("Players").cloned(), world.services.get("Workspace").cloned())
-    };
-    let scan: Vec<String> = match (&players_service, &workspace) {
-        (Some(players), Some(workspace)) => {
-            let mut scan = world::children(ctx, workspace);
-            scan.extend(world::children(ctx, players));
-            scan
-        }
-        _ => world::ordered_ids(ctx),
-    };
-    for id in &scan {
-        let (terrain, player) = match ctx.borrow().nodes.class_name(id) {
-            Some("Terrain") => (true, false),
-            Some("Player") => (false, true),
-            _ => continue,
-        };
-        if terrain {
-            frame["terrainUnsupported"] = json!(true)
-        }
-        if player
-            && frame["players"]
-                .as_array()
-                .is_some_and(|items| items.len() < MAX_PLAYERS)
-        {
-            let name = header_name_string(ctx, id);
-            let display_name = prop(ctx, id, "DisplayName", json!(name));
-            let is_local = ctx
-                .borrow()
-                .snapshot
-                .get("local_player")
-                .and_then(Json::as_str)
-                == Some(id.as_str());
-            frame["players"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!({"name":name,"displayName":display_name,"local":is_local}));
-        }
-    }
+    project_players_and_terrain(ctx, &mut frame);
     if parts {
         project_view(ctx, &mut frame);
         project_parts(ctx, &mut frame);

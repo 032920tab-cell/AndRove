@@ -20,6 +20,47 @@ fn snapshot() -> WorldRef {
 }
 
 #[test]
+fn terrain_and_player_projection_follow_topology_and_missing_services() {
+    let ctx = snapshot();
+    let first = render(&ctx).unwrap();
+    assert_eq!(first["players"], json!([{"name":"tester","displayName":"Tester","local":true}]));
+    assert_eq!(first["terrainUnsupported"], false);
+    let delta = json!({"version":1,"delta":true,"sequence":9,"actions":[
+        {"kind":"create","sequence":8,"node":{"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}}},
+        {"kind":"create","sequence":9,"node":{"id":"ground","class_name":"Terrain","name":"Terrain","parent":"ws","properties":{}}}
+    ]});
+    ctx.borrow_mut().apply_delta(&delta, None).unwrap();
+    ctx.borrow_mut().services.insert("Workspace".into(), "ws".into());
+    let terrain = render(&ctx).unwrap();
+    assert_eq!(terrain["players"], first["players"]);
+    assert_eq!(terrain["terrainUnsupported"], true);
+    assert_eq!(terrain["parts"], json!([]));
+    let delta = json!({"version":1,"delta":true,"sequence":10,"actions":[
+        {"kind":"destroy","sequence":10,"id":"ground"}
+    ]});
+    ctx.borrow_mut().apply_delta(&delta, None).unwrap();
+    assert_eq!(render(&ctx).unwrap()["terrainUnsupported"], false);
+}
+
+#[test]
+fn a_late_unregistered_core_gui_appears_in_receipt_order_and_retires() {
+    let ctx = snapshot();
+    assert_eq!(display_roots(&ctx), ["pg"]);
+    let delta = json!({"version":1,"delta":true,"sequence":9,"actions":[
+        {"kind":"create","sequence":8,"node":{"id":"z","class_name":"CoreGui","name":"CoreGui","parent":"game","properties":{}}},
+        {"kind":"create","sequence":9,"node":{"id":"a","class_name":"CoreGui","name":"CoreGui","parent":"game","properties":{}}}
+    ]});
+    ctx.borrow_mut().apply_delta(&delta, None).unwrap();
+    ctx.borrow_mut().services.remove("CoreGui");
+    assert_eq!(display_roots(&ctx), ["pg", "z"]);
+    let delta = json!({"version":1,"delta":true,"sequence":10,"actions":[
+        {"kind":"destroy","sequence":10,"id":"z"}
+    ]});
+    ctx.borrow_mut().apply_delta(&delta, None).unwrap();
+    assert_eq!(display_roots(&ctx), ["pg", "a"]);
+}
+
+#[test]
 fn desktop_gui_exposes_ten_foot_query_without_inferring_it_from_viewport_size() {
     let lua = mlua::Lua::new();
     let data = json!({"version":1,"sequence":0,"display":{"size":[3840,2160]},
