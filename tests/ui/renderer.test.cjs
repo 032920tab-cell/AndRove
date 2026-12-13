@@ -272,3 +272,31 @@ test('local texture replacements close stale decodes and never revive retired en
     waiting.shift()(3);await tick();
     assert.equal(changes,1);assert.equal(assets.bytes,0);assert.deepEqual(closed,[1,2,3]);
 });
+
+test('compact indexed meshes keep seam records, signed normals and alpha and reject invalid indices',()=>{
+    const packet=Buffer.alloc(44+18*4+2*6),id='local:editable:80';
+    packet.writeUInt16LE(4,0);packet.writeUInt16LE(6,2);
+    [-1,1, -2,2, 0,0, 0,2, -.5,1.5].forEach((v,i)=>packet.writeFloatLE(v,4+4*i));
+    for(let i=0;i<4;i++){
+        const offset=44+i*18;
+        packet.writeUInt16LE(i===1?65535:0,offset);
+        packet.writeUInt16LE(i===2?65535:0,offset+2);
+        packet.writeUInt16LE(i===3?65535:0,offset+6);
+        packet.writeInt16LE(i===3?-32767:0,offset+10);
+        packet.writeInt16LE(i===3?32767:0,offset+12);
+        packet.set([0,255,0,i===3?128:255],offset+14);
+    }
+    [0,1,2,3,2,1].forEach((i,j)=>packet.writeUInt16LE(i,116+2*j));
+    const assets=new EditableAssets();
+    const decode=()=>assets.get('mesh',{[id]:'i1:'+packet.toString('base64')},id);
+    const g=decode(),{position,normal,color,uv}=g.attributes;
+    assert.equal(g.index.count,6);assert.equal(position.count,4);
+    assert.equal(position.getX(3),position.getX(0));assert.equal(uv.getX(3),2);
+    assert.equal(uv.getX(0),0);assert.equal(uv.getY(3),-.5);
+    assert.equal(normal.getZ(3),-1);assert.equal(normal.getZ(0),1);
+    assert.equal(g.userData.translucent,true);assert.ok(Math.abs(color.getW(3)-128/255)<1e-6);
+    packet.writeUInt16LE(4,116);assert.equal(decode(),null);
+    packet.writeUInt16LE(0,116);packet.writeUInt16LE(60000,2);assert.equal(decode(),null);
+    packet.writeUInt16LE(6,2);packet.writeFloatLE(NaN,4);assert.equal(decode(),null);
+    assets.dispose();
+});

@@ -1063,3 +1063,54 @@ fn grid_queries_keep_stable_hits_after_geometry_edits() -> Result<()> {
     )
     .exec()
 }
+
+#[test]
+fn indexed_preview_fits_twenty_thousand_triangles_and_respects_seams() -> Result<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let (lua, world) = setup()?;
+    lua.load(r#"
+        local points,cells={},{}
+        local mesh=assets:CreateEditableMesh()
+        for y=0,100 do
+            for x=0,100 do table.insert(points,p(x,y,0)) end
+        end
+        local ids=mesh:BatchAdd(Enum.MeshAttribute.Vertex,points)
+        for y=0,99 do
+            for x=0,99 do
+                local i=y*101+x+1
+                table.insert(cells,{ids[i],ids[i+1],ids[i+102],ids[i+101]})
+            end
+        end
+        local faces=mesh:BatchAdd(Enum.MeshAttribute.Face,cells)
+        mesh:SetVertexFaceUV(ids[2],faces[1],mesh:AddUV(v(.2,.85)))
+        mesh:SetVertexFaceNormal(ids[102],faces[1],mesh:AddNormal(p(0,0,-1)))
+        mesh:SetVertexFaceColor(ids[103],faces[1],mesh:AddColor(Color3.new(0,1,0),.5))
+        local part=assets:CreateMeshPartAsync(Content.fromObject(mesh),{CollisionFidelity=Enum.CollisionFidelity.Box})
+        part.Anchored=true
+        part.Parent=workspace
+        part:Clone().Parent=workspace
+        assert(#mesh:GetVertices()==10201 and #mesh:GetFaces()==10000)
+    "#).exec()?;
+    let frame = super::gui::render(&world)?;
+    let packets = frame["localMeshes"].as_object().expect("mesh data");
+    assert_eq!(packets.len(), 1);
+    let packet = packets.values().next().unwrap().as_str().unwrap();
+    let data = STANDARD
+        .decode(packet.strip_prefix("i1:").unwrap())
+        .unwrap();
+    let word = |i| u16::from_le_bytes([data[i], data[i + 1]]);
+    assert_eq!(word(0), 10201 + 3);
+    assert_eq!(word(2), 60000);
+    assert_eq!(data.len(), 44 + 10204 * 18 + 60000 * 2);
+    assert!(packet.len() < 405_100);
+    assert_eq!(
+        frame["parts"][0]["mesh"]["localMesh"],
+        frame["parts"][1]["mesh"]["localMesh"]
+    );
+    assert!(frame.get("omittedEditableAssets").is_none());
+    assert!(crate::render_projection::project_frame(frame)
+        .unwrap()
+        .assets()
+        .is_empty());
+    Ok(())
+}

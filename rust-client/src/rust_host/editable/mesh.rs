@@ -6,6 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 mod batch;
+mod packet;
 pub(super) mod query;
 mod rig;
 type Id = u32;
@@ -912,30 +913,4 @@ pub(super) fn make_part(lua: &Lua, ctx: &WorldRef, _: &str, a: MultiValue) -> Re
         None,
     )?;
     Ok(MultiValue::from_vec(vec![part]))
-}
-
-impl Geometry {
-    /// One little-endian 36-byte record per triangle corner. Seams require
-    /// separate records even for corners sharing a position.
-    pub(super) fn preview(&self, max: usize) -> Option<String> {
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
-        let bytes = self.triangles * 3 * 36;
-        if bytes == 0 || bytes.div_ceil(3) * 4 > max {
-            return None;
-        }
-        let mut data = Vec::with_capacity(bytes);
-        for face in self.faces.values() {
-            for cs in self.triangles_of(face) {
-                for Corner([v, n, c, u]) in cs {
-                    let pos = self.vertices[&v].pos;
-                    let normal = self.normals[&n].unwrap_or_else(|| self.auto_normal(n));
-                    for x in pos.into_iter().chain(normal).chain(self.uvs[&u]) {
-                        data.extend_from_slice(&x.to_le_bytes());
-                    }
-                    data.extend_from_slice(&self.colors[&c].map(|x| (255. * x + 0.5) as u8));
-                }
-            }
-        }
-        Some(STANDARD.encode(data))
-    }
 }

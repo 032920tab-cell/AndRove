@@ -10,6 +10,7 @@ function bytes(data) {
 }
 
 function decodeMesh(data) {
+    if(data.startsWith('i1:'))return indexedMesh(bytes(data.slice(3)));
     // 3 corners per triangle, each xyz | normal | uv (f32 LE) | rgba8.
     if(!data.length||data.length>448*1024||data.length%144)return null;
     const buf=bytes(data);
@@ -26,7 +27,48 @@ function decodeMesh(data) {
         colors.set(buf.subarray(i*36+32,i*36+36),i*4);
         if(colors[i*4+3]!==255)translucent=true;
     }
+    return geometryFor(attributes,colors,translucent);
+}
+
+function indexedMesh(buf) {
+    // Keep in sync with rust_host/editable/mesh/packet.rs.
+    if(buf.length<44)return null;
+    const view=new DataView(buf.buffer),count=view.getUint16(0,true),indices=view.getUint16(2,true);
+    if(!count||!indices||indices%3||count>indices||indices>60000||buf.length!==44+18*count+indices*2)return null;
+    const low=[],scale=[];
+    for(let i=0;i<5;i++){
+        const a=view.getFloat32(4+i*8,true),b=view.getFloat32(8+i*8,true);
+        if(!Number.isFinite(a)||!Number.isFinite(b)||a>b||a< -1e8||b>1e8)return null;
+        low.push(a);scale.push((b-a)/65535);
+    }
+    const attributes=new Float32Array(count*8),colors=new Uint8Array(count*4),faces=new Uint16Array(indices);
+    let translucent=false,offset=44;
+    for(let i=0;i<count;i++,offset+=18){
+        const start=i*8;
+        for(let j=0;j<5;j++)attributes[start+(j<3?j:j+3)]=low[j]+view.getUint16(offset+j*2,true)*scale[j];
+        const qx=view.getInt16(offset+10,true),qy=view.getInt16(offset+12,true);
+        if(qx!==-32768||qy!==-32768){
+            if(qx===-32768||qy===-32768)return null;
+            let x=qx/32767,y=qy/32767;
+            const z=1-Math.abs(x)-Math.abs(y),fold=Math.max(0,-z);
+            x+=x<0?fold:-fold;y+=y<0?fold:-fold;
+            const length=Math.sqrt(x*x+y*y+z*z);
+            attributes[start+3]=x/length;attributes[start+4]=y/length;attributes[start+5]=z/length;
+        }
+        colors.set(buf.subarray(offset+14,offset+18),i*4);
+        if(colors[i*4+3]!==255)translucent=true;
+    }
+    for(let i=0;i<indices;i++){
+        const index=view.getUint16(offset+i*2,true);
+        if(index>=count)return null;
+        faces[i]=index;
+    }
+    return geometryFor(attributes,colors,translucent,faces);
+}
+
+function geometryFor(attributes,colors,translucent,faces=null) {
     const geometry=new T.BufferGeometry(),buffer=new T.InterleavedBuffer(attributes,8);
+    if(faces)geometry.setIndex(new T.BufferAttribute(faces,1));
     geometry.setAttribute('position',new T.InterleavedBufferAttribute(buffer,3,0));
     geometry.setAttribute('normal',new T.InterleavedBufferAttribute(buffer,3,3));
     geometry.setAttribute('uv',new T.InterleavedBufferAttribute(buffer,2,6));

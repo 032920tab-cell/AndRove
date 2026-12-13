@@ -178,8 +178,12 @@ fn editable_frames_follow_luau_edits_without_requesting_external_assets() {
         original = {Vector3.new(-1,-1,0),Vector3.new(1,-1,0),Vector3.new(0,1,0)}
         m = assets:CreateEditableMesh()
         vs = m:BatchAdd(Enum.MeshAttribute.Vertex,original)
-        local f = m:AddTriangle(table.unpack(vs))
-        m:SetFaceUVs(f,m:BatchAdd(Enum.MeshAttribute.UV,{Vector2.new(0,1),Vector2.new(1,1),Vector2.new(.5,0)}))
+        local uv=m:BatchAdd(Enum.MeshAttribute.UV,{Vector2.new(0,1),Vector2.new(1,1),Vector2.new(.5,0)})
+        -- Cross the indexed-packet threshold using shared corners.
+        for i=1,9 do
+            local f=m:AddTriangle(table.unpack(vs))
+            m:SetFaceUVs(f,uv)
+        end
         subject = assets:CreateMeshPartAsync(Content.fromObject(m))
         subject.TextureContent = icon.ImageContent
         subject.Color = Color3.new(1,1,1)
