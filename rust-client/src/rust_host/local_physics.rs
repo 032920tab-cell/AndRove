@@ -143,7 +143,7 @@ struct LocalPhysicsState {
     idle_node_count: usize,
     last_mutations_stamp: (usize, usize),
     last_intent_sequence: u64,
-    active_roots: HashSet<String>,
+    active_roots: ActiveRoots,
     // The last support of a sleeping body. CanTouch is independent of
     // collision, so this cannot be inferred from active_touches.
     sleeping: HashMap<String, SleepingBody>,
@@ -272,7 +272,11 @@ const FIXED_BLOCK: usize = 32;
 
 impl Scene {
     fn moving_part(&self, set: &RootSet, id: &str) -> Option<&DynamicPart> {
-        let PartSlot::Dynamic(i) = self.slots.get(*set.get(id)?)?.unpack() else {
+        self.moving_slot(*set.get(id)?)
+    }
+
+    fn moving_slot(&self, index: usize) -> Option<&DynamicPart> {
+        let PartSlot::Dynamic(i) = self.slots.get(index)?.unpack() else {
             return None;
         };
         self.dynamic.get(i as usize)
@@ -545,6 +549,7 @@ pub(crate) static LOCAL_SIMULATION_SCANS: std::sync::atomic::AtomicU64 = std::sy
 /// Map a part to its scan slot. Models are valid ancestor ids but have
 /// no slot and use usize::MAX. Other descendants need no entry.
 type RootSet = HashMap<Arc<str>, usize, foldhash::fast::RandomState>;
+type ActiveRoots = HashSet<String, foldhash::fast::RandomState>;
 
 // A scan-local id, never persisted across hierarchy changes.
 type CharacterId = std::num::NonZeroU32;
@@ -1575,7 +1580,7 @@ fn wake_mutated_parts(
     w: &world::World,
     rows: &[Json],
     excluded: Option<&str>,
-    active: &mut HashSet<String>,
+    active: &mut ActiveRoots,
 ) {
     // A pose journals four fields in sequence, but we examine the final
     // velocity, not the field values in the log. Collapse those runs before
@@ -2514,7 +2519,8 @@ fn run_simulation(
         // A reentrant callback can change inputs after this scene was
         // sampled. Only reuse (or populate) entries for a current sample.
         let current = ctx.borrow().nodes.epoch() == sampled_epoch;
-        let root_cache = if current { scene.moving_part(root_set, root_part) } else { None };
+        let (root_id, &slot) = root_set.get_key_value(root_part).expect("root in WorldRoot");
+        let root_cache = if current { scene.moving_slot(slot) } else { None };
         let root_surface = DynamicPart::surface(ctx, root_part, root_cache);
         let mut total_mass = 0.0;
         let need_inertia = count > 1
@@ -2759,7 +2765,7 @@ fn run_simulation(
 
         assemblies.push(SimulatedAssembly {
             inertia: inertia.and_then(|acc|acc.finish().ok()).map(Box::new),
-            root_id: root_set.get_key_value(root_part).expect("root in WorldRoot").0.clone(),
+            root_id: root_id.clone(),
             character_id,
             humanoid_id,
             step_start: root_pos,
@@ -2939,6 +2945,9 @@ fn run_simulation(
     let mut actor_sync_rows = if has_actors { Vec::with_capacity(assemblies.len()) } else { Vec::new() };
     let only_motion = ctx.borrow().nodes.epoch() == sampled_epoch;
 
+    if assemblies.first().is_some_and(|a| a.can_touch) {
+        touch_candidates.reserve(assemblies.len());
+    }
     for (asm_idx, asm) in assemblies.iter().enumerate() {
         for member in asm.parts() {
             let (m_pos, m_rot) = if member.id == asm.root_id.as_ref() {
@@ -6197,11 +6206,13 @@ mod tests {
         }
         for n in [rows.len(), 512, 513, 4000] {
             rows.resize(n, json!({"id":"still"}));
-            let mut active = HashSet::new();
+            let mut active = ActiveRoots::default();
             wake_mutated_parts(&w, &rows, Some("rotating"), &mut active);
-            assert_eq!(active, HashSet::from(["moving".to_owned()]));
+            assert_eq!(active.len(), 1);
+            assert!(active.contains("moving"));
             wake_mutated_parts(&w, &rows, None, &mut active);
-            assert_eq!(active, HashSet::from(["moving".to_owned(), "rotating".to_owned()]));
+            assert_eq!(active.len(), 2);
+            assert!(active.contains("moving") && active.contains("rotating"));
         }
     }
 

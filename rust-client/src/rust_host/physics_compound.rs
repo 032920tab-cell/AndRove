@@ -366,7 +366,7 @@ impl SleepingGroups {
         w: &world::World,
         changed: &HashSet<Arc<str>, foldhash::fast::RandomState>,
         wake: &mut HashSet<String>,
-        active: &mut HashSet<String>,
+        active: &mut ActiveRoots,
     ) {
         let split = self.topology != w.joint_topology_revision;
         self.topology = w.joint_topology_revision;
