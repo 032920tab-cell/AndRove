@@ -7400,6 +7400,10 @@ pub fn clone_instance_tree(
             ));
         }
     }
+    // A wide map can leave both the traversal stack and the set of
+    // copied source IDs large. Neither is needed during the clone peak.
+    drop(pending);
+    drop(seen);
     let mut id_map = HashMap::with_capacity(selected.len());
     {
         let mut world = ctx.borrow_mut();
@@ -7451,12 +7455,7 @@ pub fn clone_instance_tree(
             Some(projected) => super::record_base::base_for(source_id, projected, &properties, defaults),
             None => original.properties.shared().cloned(),
         };
-        properties.extend(
-            original
-                .local_overrides
-                .iter()
-                .map(|(k, v)| (k.to_owned(), v.clone())),
-        );
+        properties.extend(original.local_overrides.snapshots());
         world_pose_batch::preserve_pivot_mode(&original, &mut properties);
         super::movement::preserve_scale(ctx, source_id, &mut properties);
         super::movement::preserve_attachment_pose(&original, &mut properties);
@@ -7527,6 +7526,10 @@ pub fn clone_instance_tree(
     let scale_state = super::movement::clone_scale_state(ctx, &id_map)?;
     let curve_state = super::curves::clone_state(ctx, &id_map)?;
     world_model_scale::check_actor_clone_journal(ctx, &clones, &scale_state, &curve_state)?;
+    // Journal creation must see the pre-style state. Share each inserted
+    // entry until export, so only entries changed during registration
+    // need a second Node (via the map's existing copy-on-write path).
+    let mut snapshots = Vec::with_capacity(clones.len());
     {
         let mut world = ctx.borrow_mut();
         world.scale_state = scale_state;
@@ -7536,9 +7539,11 @@ pub fn clone_instance_tree(
                 world.assets.copy_bindings(source, target);
             }
         }
-        for node in &clones {
-            world.record_order(&node.id);
-            world.nodes.insert(node.id.clone(), node.clone());
+        for (source, node) in selected.into_iter().zip(clones) {
+            let id = &id_map[&source];
+            world.record_order(id);
+            world.nodes.insert(id.clone(), node);
+            snapshots.push(world.nodes.save_entry(id));
         }
     }
     for (source_id, clone_id) in &id_map {
@@ -7551,13 +7556,15 @@ pub fn clone_instance_tree(
     }
     super::styling::record_clone(lua, ctx, &id_map)?;
     ctx.borrow_mut().fingers.copy(&id_map);
-    for node in clones {
-        let record = world_model_scale::clone_record(
-            &node,
+    drop(id_map);
+    for snapshot in snapshots {
+        let node = snapshot.peek_node().expect("inserted local clone has a full node");
+        let row = world_model_scale::clone_row(
+            node,
             super::movement::export_scale_baseline(ctx, &node.id),
             ctx.borrow().curve_state.record(&node.id),
         );
-        emit(ctx, "mutations", json!({"kind":"create","node":record}));
+        emit(ctx, "mutations", row);
     }
     instance(lua, ctx, &root_clone)
 }

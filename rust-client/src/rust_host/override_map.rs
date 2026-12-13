@@ -290,9 +290,15 @@ impl Overrides {
     }
 
     pub fn to_map(&self) -> Map<String, Json> {
-        self.iter()
-            .map(|(k, v)| (k.to_owned(), v.clone()))
-            .collect()
+        self.snapshots().collect()
+    }
+
+    /// For an owned copy, construct the export directly. Iterating borrowed
+    /// views first would build and then deep-copy a second set of JSON trees.
+    pub(super) fn snapshots(&self) -> impl Iterator<Item = (String, Json)> + '_ {
+        self.fields
+            .iter()
+            .map(|(k, v)| (k.as_ref().to_owned(), v.peek().into_owned()))
     }
 
     pub(crate) fn packed_frame(&self) -> Option<Frame> {
