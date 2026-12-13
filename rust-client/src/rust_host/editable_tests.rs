@@ -3,7 +3,7 @@ use mlua::{Lua, Result};
 use serde_json::json;
 use std::{cell::RefCell, rc::Rc};
 
-fn setup() -> Result<(Lua, WorldRef)> {
+pub(super) fn setup() -> Result<(Lua, WorldRef)> {
     let lua = Lua::new();
     let world = Rc::new(RefCell::new(World::from_snapshot(&json!({
         "version":1,"sequence":1,"services":{"Workspace":"ws","AssetService":"asset","Players":"ps"},

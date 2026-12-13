@@ -59,6 +59,9 @@ impl Assets {
             return;
         }
         if let Some(asset) = object_id(value).and_then(|k| self.find(k)) {
+            if self.bindings.get(id).and_then(|b| b.get(key)) == Some(&asset) {
+                return;
+            }
             Rc::make_mut(&mut self.bindings)
                 .entry(id.into())
                 .or_default()
@@ -97,10 +100,7 @@ impl Assets {
             world.assets.remove(id);
             return;
         }
-        let bindings = Rc::make_mut(&mut world.assets.bindings)
-            .get_mut(id)
-            .unwrap();
-        bindings.retain(|key, asset| {
+        let matches = |key: &String, asset: &Object| {
             world
                 .nodes
                 .with_node(id, |n| world::node_property(n, key))
@@ -108,7 +108,18 @@ impl Assets {
                 .as_ref()
                 .and_then(object_id)
                 == Some(asset.id())
-        });
+        };
+        // A position or parent update does not detach the Actor's shared
+        // binding map. Copy it only if there is actually a stale reference.
+        if Rc::strong_count(&world.assets.bindings) > 1
+            && world.assets.bindings[id].iter().all(|(k, v)| matches(k, v))
+        {
+            return;
+        }
+        let bindings = Rc::make_mut(&mut world.assets.bindings)
+            .get_mut(id)
+            .unwrap();
+        bindings.retain(|key, asset| matches(key, asset));
         if bindings.is_empty() {
             world.assets.remove(id);
         }
@@ -144,7 +155,7 @@ fn object_id(value: &Json) -> Option<&str> {
 }
 struct Core {
     watched: Cell<bool>,
-    preview: RefCell<Option<String>>,
+    preview: RefCell<preview::Cache>,
     id: String,
     registry: Weak<Registry>,
     bytes: Cell<usize>,
@@ -157,7 +168,7 @@ enum Payload {
 }
 impl Core {
     fn invalidate(&self) {
-        if let Some(cache) = self.preview.borrow_mut().take() {
+        if let preview::Cache::Ready(cache) = self.preview.take() {
             if let Some(r) = self.registry.upgrade() {
                 r.preview_bytes.set(r.preview_bytes.get() - cache.len());
             }
