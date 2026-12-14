@@ -119,6 +119,55 @@ pub(super) fn stationary(ctx: &world::WorldRef, id: &str) -> Option<Solid> {
     })
 }
 
+pub(super) fn mesh_crossing(
+    mesh: &geometry::FixedGeometry,
+    pose: Solid,
+    other: Solid,
+    relative: [f64; 3],
+) -> bool {
+    let delta = mul_mat_vec(&transpose_mat(&pose.rotation), relative);
+    mesh.cast(&relative_to(&pose, &other), delta)
+        .map_or(true, |hit| hit.is_some())
+}
+
+pub(super) fn moving_crossing(
+    ctx: &world::WorldRef,
+    a: &SimulatedAssembly,
+    left: MemberView<'_>,
+    b: &SimulatedAssembly,
+    right: MemberView<'_>,
+    delta: [f64; 3],
+) -> bool {
+    let p = sensor(a, left);
+    let q = sensor(b, right);
+    if let Some((_, mesh)) = a.local_geometry(ctx, left.id) {
+        return mesh_crossing(mesh, p, q, scale3(delta, -1.));
+    }
+    if let Some((_, mesh)) = b.local_geometry(ctx, right.id) {
+        return mesh_crossing(mesh, q, p, delta);
+    }
+    crossing(p, q, delta)
+}
+
+pub(super) fn moving_touch(
+    ctx: &world::WorldRef,
+    assemblies: &[SimulatedAssembly],
+    left: &TouchCandidate<'_>,
+    right: &TouchCandidate<'_>,
+) -> bool {
+    for (a, b) in [(left, right), (right, left)] {
+        let assembly = &assemblies[a.assembly_idx as usize];
+        if let Some((index, mesh)) = assembly.local_geometry(ctx, a.id) {
+            if let Some(other) = posed(ctx, b.id, b.shape, b.bounds) {
+                return mesh
+                    .overlaps(&relative_to(&piece(assembly, index), &other))
+                    .unwrap_or(true);
+            }
+        }
+    }
+    touches(ctx, left, right.id, right.shape, right.bounds)
+}
+
 pub(super) fn fixed_crossing(
     ctx: &world::WorldRef,
     scene: &Scene,
@@ -131,10 +180,7 @@ pub(super) fn fixed_crossing(
     if col.shape & MESH == 0 {
         if let Some((_, mesh)) = assembly.local_geometry(ctx, member) {
             if let Some(other) = posed(ctx, &col.id, col.shape, col.bounds) {
-                let reverse = scale3(mul_mat_vec(&transpose_mat(&a.rotation), delta), -1.);
-                return mesh
-                    .cast(&relative_to(&a, &other), reverse)
-                    .map_or(true, |v| v.is_some());
+                return mesh_crossing(mesh, a, other, scale3(delta, -1.));
             }
         }
     }

@@ -3467,7 +3467,7 @@ fn swept_trigger_contacts(
                             let bounds=spin::sensor_bounds(other,target).unwrap_or_else(||
                                 swept_member_bounds(other,target).swept(sub3(other.pos,other.step_start)));
                             if area.overlaps(&bounds,TOUCH_MARGIN)
-                                && spin::sensor_pair(body,member,other,target,h) {
+                                && spin::sensor_pair(ctx,body,member,other,target,h) {
                                 insert_ordered_pair(contacts,member.id,target.id);
                             }
                         }
@@ -3479,7 +3479,7 @@ fn swept_trigger_contacts(
                     for target in targets {
                         let bounds = swept_member_bounds(other, target);
                         if crosses(start, relative, bounds)
-                            && precise::crossing(precise::sensor(body,member), precise::sensor(other,target), relative) {
+                            && precise::moving_crossing(ctx,body,member,other,target,relative) {
                             insert_ordered_pair(contacts, &member.id, &target.id);
                         }
                     }
@@ -5148,7 +5148,7 @@ fn process_touch_events(
                 break;
             }
             if ca.bounds.overlaps(&cb.bounds, TOUCH_MARGIN)
-                && precise::touches(ctx,ca,cb.id,cb.shape,cb.bounds) {
+                && precise::moving_touch(ctx,assemblies,ca,cb) {
                 insert_ordered_pair(&mut new_overlaps, ca.id, cb.id);
             }
         }
@@ -9641,6 +9641,44 @@ mod tests {
             drop(0,true)
             drop(2,false)
         "#).exec().unwrap()
+    }
+
+    #[test]
+    fn moving_sensors_follow_relative_mesh_paths_and_final_overlaps() {
+        let (lua, _ctx, sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local g=game:GetService("GeometryService")
+            hits={}
+            for i,x in {0,4,0,4,1,4,1,4} do
+                local center=Vector3.yAxis*(i*40)
+                local model=Instance.new("Model")
+                for _,dx in {-4,4} do
+                    local p=Instance.new("Part",model)
+                    p.Anchored=true
+                    p.Size=Vector3.new(2,1,1)
+                    p.Position=center+Vector3.xAxis*dx
+                end
+                local mesh=g:BakeToMeshAsync(model)
+                mesh.Anchored=false
+                mesh.Parent=workspace
+                local post=Instance.new("Part",workspace)
+                post.Size=Vector3.one*.25
+                mesh.CanCollide=i%4<=1
+                post.CanCollide=not mesh.CanCollide
+                local offset=if i>4 then Vector3.new(1,1,0).Unit*x else Vector3.xAxis*x
+                post.Position=center+offset+Vector3.zAxis*5
+                post.Touched:Connect(function(p) if p==mesh then hits[i]=true end end)
+                mesh.AssemblyLinearVelocity=Vector3.zAxis*180
+                post.AssemblyLinearVelocity=-Vector3.zAxis*(if i==3 or i==4 then 120 else 420)
+                if i>4 then mesh.AssemblyAngularVelocity=Vector3.zAxis*math.pi*30 end
+                workspace:StepPhysics(1/60,{post,mesh})
+                assert(#post:GetTouchingParts()==(if i==4 then 1 else 0),"endpoint "..i)
+            end
+        "#).exec().unwrap();
+        let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+        assert!(result.errors.is_empty());
+        lua.load("for i=1,8 do assert((hits[i]==true)==(i%2==0),tostring(i)) end").exec().unwrap();
     }
 
     #[test]

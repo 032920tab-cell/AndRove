@@ -134,50 +134,59 @@ pub(super) fn sensor_mesh(
     let mut budget = 256;
     for step in b.arcs.iter().flat_map(|steps| steps.iter()) {
         let flight = step.flight(member);
-        if flight.angular == [0.; 3] {
-            let mut delta = scale3(flight.linear, step.duration);
-            let source = if let Some(post) = fixed {
-                delta = scale3(
-                    mul_mat_vec(&transpose_mat(&flight.part.rotation), delta),
-                    -1.,
-                );
-                precise::relative_to(&flight.part, &post)
-            } else {
-                flight.part
-            };
-            if mesh.cast(&source, delta).is_ok_and(|hit| hit.is_some()) {
-                return true;
-            }
-            continue;
-        }
-        // At the midpoint every point of the moving shape is within
-        // speed * half_duration of its position anywhere in this interval.
-        // Reject empty intervals against actual mesh pieces, not their box.
         let speed = flight.speed_bound() + len3(flight.linear);
-        let mut pending = [(0., 0.); 40];
-        pending[0] = (0., step.duration);
-        let mut count = 1;
-        while count > 0 && budget > 0 {
-            budget -= 1;
-            count -= 1;
-            let (start, end) = pending[count];
-            let mid = (start + end) * 0.5;
-            let part = flight.sample(mid, &mut SpinCursor::default()).0;
-            let part = fixed.map_or(part, |post| precise::relative_to(&part, &post));
-            let margin = speed * (end - start) * 0.5;
-            match mesh.within_motion(&part, margin, &mut work) {
-                None => return false,
-                Some(false) => continue,
-                Some(true) => {}
-            }
-            if margin <= 1e-7 || mesh.within_motion(&part, 0., &mut work) == Some(true) {
+        if flight.angular == [0.; 3] {
+            let delta = scale3(flight.linear, step.duration);
+            let hit = match fixed {
+                Some(post) => precise::mesh_crossing(mesh, flight.part, post, scale3(delta, -1.)),
+                None => mesh.cast(&flight.part, delta).is_ok_and(|v| v.is_some()),
+            };
+            if hit {
                 return true;
             }
-            if count + 2 <= pending.len() {
-                pending[count] = (mid, end);
-                pending[count + 1] = (start, mid);
-                count += 2;
-            }
+        } else if mesh_interval(mesh, step.duration, speed, &mut work, &mut budget, |time| {
+            let part = flight.sample(time, &mut SpinCursor::default()).0;
+            fixed.map_or(part, |post| precise::relative_to(&part, &post))
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+fn mesh_interval(
+    mesh: &geometry::FixedGeometry,
+    duration: f64,
+    speed: f64,
+    work: &mut usize,
+    budget: &mut usize,
+    sample: impl Fn(f64) -> Solid,
+) -> bool {
+    // At the midpoint every point of the moving shape is within
+    // speed * half_duration of its position anywhere in this interval.
+    // Reject empty intervals against actual mesh pieces, not their box.
+    let mut pending = [(0., 0.); 40];
+    pending[0] = (0., duration);
+    let mut count = 1;
+    while count > 0 && *budget > 0 {
+        *budget -= 1;
+        count -= 1;
+        let (start, end) = pending[count];
+        let mid = (start + end) * 0.5;
+        let part = sample(mid);
+        let margin = speed * (end - start) * 0.5;
+        match mesh.within_motion(&part, margin, work) {
+            None => return false,
+            Some(false) => continue,
+            Some(true) => {}
+        }
+        if margin <= 1e-7 || mesh.within_motion(&part, 0., work) == Some(true) {
+            return true;
+        }
+        if count + 2 <= pending.len() {
+            pending[count] = (mid, end);
+            pending[count + 1] = (start, mid);
+            count += 2;
         }
     }
     false
@@ -208,6 +217,7 @@ pub(super) fn sensor_fixed(
 }
 
 pub(super) fn sensor_pair(
+    ctx: &world::WorldRef,
     a: &SimulatedAssembly,
     m: MemberView<'_>,
     b: &SimulatedAssembly,
@@ -229,6 +239,12 @@ pub(super) fn sensor_pair(
     let left = a.arcs.as_ref().map_or(&[][..], |v| v.as_slice());
     let right = b.arcs.as_ref().map_or(&[][..], |v| v.as_slice());
     let (mut i, mut j) = (0, 0);
+    let mesh = a
+        .local_geometry(ctx, m.id)
+        .map(|(_, mesh)| (mesh, false))
+        .or_else(|| b.local_geometry(ctx, n.id).map(|(_, mesh)| (mesh, true)));
+    let mut work = 0;
+    let mut budget = 256;
     while i < left.len().max(1) && j < right.len().max(1) {
         let (x, y) = (left.get(i), right.get(j));
         let end_x = x.map_or(h, |s| s.start + s.duration);
@@ -241,7 +257,28 @@ pub(super) fn sensor_pair(
                 let t = start - s.map_or(0., |s| s.start);
                 Flight { offset: t, ..f }
             };
-            if sensor_crosses(at(x, a, m), at(y, b, n), dt) {
+            let (p, q) = (at(x, a, m), at(y, b, n));
+            let hit = if let Some((mesh, flip)) = mesh {
+                let (moving, other) = if flip { (q, p) } else { (p, q) };
+                let relative = sub3(other.linear, moving.linear);
+                let sample = |f: Flight, t| f.sample(t, &mut SpinCursor::default()).0;
+                if moving.angular == [0.; 3] && other.angular == [0.; 3] {
+                    precise::mesh_crossing(
+                        mesh,
+                        sample(moving, 0.),
+                        sample(other, 0.),
+                        scale3(relative, dt),
+                    )
+                } else {
+                    let speed = moving.speed_bound() + other.speed_bound() + len3(relative);
+                    mesh_interval(mesh, dt, speed, &mut work, &mut budget, |t| {
+                        precise::relative_to(&sample(moving, t), &sample(other, t))
+                    })
+                }
+            } else {
+                sensor_crosses(p, q, dt)
+            };
+            if hit {
                 return true;
             }
         }
