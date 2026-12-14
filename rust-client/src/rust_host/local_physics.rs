@@ -10434,6 +10434,46 @@ mod tests {
     }
 
     #[test]
+    fn rotating_beam_strikes_baked_solid_but_passes_through_its_gap() {
+        let (lua,ctx,sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            hits={}
+            local g=game:GetService("GeometryService")
+            for i,z in {0,-1} do
+                local center=Vector3.yAxis*(40*i)
+                local model=Instance.new("Model")
+                for _,dz in {0,2} do
+                    local p=Instance.new("Part",model)
+                    p.Anchored=true
+                    p.Size=Vector3.one*.4
+                    p.Position=center+Vector3.new(3,3,z+dz)
+                end
+                local mesh=g:BakeToMeshAsync(model)
+                mesh.Parent=workspace
+                local beam=Instance.new("Part",workspace)
+                beam.Size=Vector3.new(12,.25,.25)
+                beam.Position=center
+                mesh.Touched:Connect(function(p) if p==beam then table.insert(hits,i) end end)
+                local omega=math.pi*30
+                beam.AssemblyAngularVelocity=Vector3.zAxis*omega
+                workspace:StepPhysics(1/60,{beam})
+                if i==1 then
+                    assert(beam.AssemblyAngularVelocity.Z<omega*.9,"missed angular impact")
+                    assert(beam.AssemblyLinearVelocity.Magnitude>1,"no impulse")
+                else
+                    assert(math.abs(beam.AssemblyAngularVelocity.Z-omega)<.01,"blocked gap")
+                    assert(beam.AssemblyLinearVelocity.Magnitude<.01)
+                end
+                beam.AssemblyLinearVelocity=Vector3.zero
+                beam.AssemblyAngularVelocity=Vector3.zero
+            end
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,2,1./60.);
+        lua.load("assert(#hits==1 and hits[1]==1,table.concat(hits,','))").exec().unwrap();
+    }
+
+    #[test]
     fn baked_sensors_follow_rotation_and_rebound_paths() {
         let (lua,ctx,sched)=setup_world(vec![]);
         lua.load(r#"

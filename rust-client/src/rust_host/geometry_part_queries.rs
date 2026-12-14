@@ -882,6 +882,39 @@ impl FixedGeometry {
     pub(in crate::rust_host) fn overlaps(&self,a:&PosedPrimitive)->Option<bool>{
         overlap(&Self::source(a),&self.0,0.,&mut 0).ok()
     }
+    // Bound travel by the smallest separating plane gap, not the nearest
+    // simplex distance (an upper bound). Retain its witness for the impulse.
+    pub(in crate::rust_host) fn motion_gap(
+        &self, part: &PosedPrimitive, reach: f64, work: &mut usize,
+    ) -> mlua::Result<Option<(f64, f64, V3, V3)>> {
+        let body = Self::source(part);
+        let moving = body.piece(0);
+        let mut best = None;
+        let mut margin = reach;
+        for index in 0..self.0.piece_count() {
+            charge(work, 1)?;
+            let piece = self.0.piece(index);
+            if !body.bounds.overlaps(piece.bounds(), margin) {
+                continue;
+            }
+            let support = |axis| {
+                let target = piece.support(scale3(axis, -1.));
+                CastVertex { delta: sub3(moving.support(axis), target), target }
+            };
+            let closest = cast_distance(support, work)?;
+            if closest.distance <= CONTACT_EPS {
+                return Ok(Some((0., closest.distance, closest.target, [0.; 3])));
+            }
+            let normal = scale3(closest.delta, 1. / closest.distance);
+            let gap = dot3(normal, support(scale3(normal, -1.)).delta).max(0.);
+            if gap <= margin {
+                margin = gap;
+                best = Some((gap, closest.distance, closest.target, normal));
+            }
+        }
+        Ok(best)
+    }
+
     pub(in crate::rust_host) fn within_motion(
         &self, part: &PosedPrimitive, margin: f64, work: &mut usize,
     ) -> Option<bool> {

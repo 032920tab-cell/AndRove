@@ -452,6 +452,60 @@ impl Wall {
     }
 }
 
+fn cast_mesh(
+    flight: Flight,
+    mesh: &geometry::FixedGeometry,
+    limit: f64,
+) -> Result<Option<(f64, summaries::Face)>, ()> {
+    let bound = flight.speed_bound() + len3(flight.linear);
+    if bound < 1e-10 {
+        return Ok(None);
+    }
+    let mut cursor = SpinCursor::default();
+    let mut work = 0;
+    let mut time = 0.;
+    let mut release = 1e-6 / bound;
+    for _ in 0..128 {
+        let (part, angular) = flight.sample(time, &mut cursor);
+        let reach = bound * (limit - time) + 1e-7;
+        let Some((gap, distance, point, normal)) =
+            mesh.motion_gap(&part, reach, &mut work).map_err(|_| ())?
+        else {
+            return Ok(None);
+        };
+        if normal == [0.; 3] {
+            // Already penetrating: defer to the overlap solver.
+            return Err(());
+        }
+        if distance <= 1e-7 {
+            let closing = -dot3(flight.velocity(time, point, angular), normal);
+            if closing > 1e-9 {
+                return Ok(Some((
+                    time,
+                    summaries::Face {
+                        point,
+                        normal,
+                        area: 0.,
+                        length: 0.,
+                    },
+                )));
+            }
+            if time >= limit {
+                return Ok(None);
+            }
+            time = (time + release).min(limit);
+            release *= 2.;
+        } else {
+            if time >= limit {
+                return Ok(None);
+            }
+            time = (time + (gap - 5e-8).max(1e-8) / bound).min(limit);
+            release = 1e-6 / bound;
+        }
+    }
+    Err(())
+}
+
 // Predict only. A different flight may shorten the interval before we commit
 // the impulse, touch events or collision summaries.
 pub(super) fn wall(
@@ -471,19 +525,22 @@ pub(super) fn wall(
             if !round::eligible(body, col, area, excluded) {
                 continue;
             }
-            if col.shape & precise::MESH != 0 {
-                return Err(());
-            }
-            let part = precise::posed(ctx, &col.id, col.shape, col.bounds).ok_or(())?;
-            let fixed = Flight {
-                tumble: None,
-                offset: 0.,
-                part,
-                center: part.position,
-                linear: [0.; 3],
-                angular: [0.; 3],
+            let impact = if col.shape & precise::MESH != 0 {
+                let mesh = colliders.scene.mesh(ctx, col).ok_or(())?;
+                cast_mesh(flight, &mesh, limit)?
+            } else {
+                let part = precise::posed(ctx, &col.id, col.shape, col.bounds).ok_or(())?;
+                let fixed = Flight {
+                    tumble: None,
+                    offset: 0.,
+                    part,
+                    center: part.position,
+                    linear: [0.; 3],
+                    angular: [0.; 3],
+                };
+                cast(flight, fixed, limit)?
             };
-            if let Some((time, face)) = cast(flight, fixed, limit)? {
+            if let Some((time, face)) = impact {
                 if let Some(first) = hit.as_mut() {
                     let closing_bound = speed + len3(body.lin_vel);
                     if (first.time - time) * closing_bound <= 1e-7
