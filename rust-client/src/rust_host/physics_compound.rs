@@ -118,7 +118,7 @@ impl Shapes {
     }
 
     fn pieces(&self, id: usize, body: &SimulatedAssembly) -> impl Iterator<Item = Piece> + '_ {
-        let range = self.ranges[id].as_ref();
+        let range = self.ranges.get(id).and_then(Option::as_ref);
         let loose = range.is_none().then(|| Piece {
             index: 0,
             bounds: body.contact_bounds(),
@@ -174,6 +174,16 @@ impl Shapes {
                 let face = if exact {
                     let p = precise::piece(a, left.index);
                     let q = precise::piece(b, right.index);
+                    if let Some((_, mesh)) = a.local_geometry(ctx, aid) {
+                        if mesh.overlaps(&precise::relative_to(&p, &q)) == Some(false) {
+                            continue;
+                        }
+                    }
+                    if let Some((_, mesh)) = b.local_geometry(ctx, bid) {
+                        if mesh.overlaps(&precise::relative_to(&q, &p)) == Some(false) {
+                            continue;
+                        }
+                    }
                     let Some((face, d)) = round::member_contact(&p, &q, sub3(a.lin_vel, b.lin_vel))
                     else {
                         continue;
@@ -447,6 +457,7 @@ impl Shapes {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn impact(
         &self,
+        ctx: &world::WorldRef,
         i: usize,
         a: &SimulatedAssembly,
         j: usize,
@@ -501,7 +512,12 @@ impl Shapes {
                     };
                     dot3(sub3(velocity(a), velocity(b)), face.normal) < -1e-7
                 };
-                let initial = if left.bounds.overlaps(&right.bounds, 0.) {
+                let left_mesh = a.local_geometry(ctx, a.contact_id(left.index).0);
+                let right_mesh = b.local_geometry(ctx, b.contact_id(right.index).0);
+                let initial = if left_mesh.is_none()
+                    && right_mesh.is_none()
+                    && left.bounds.overlaps(&right.bounds, 0.)
+                {
                     round::member_contact(&moving, &target_piece, v)
                         // A separating contact must not suppress the rest of
                         // the rotation: another face may swing back into it.
@@ -511,6 +527,29 @@ impl Shapes {
                     None
                 };
                 let Some((time, face, depth)) = initial.or_else(|| {
+                    if let Some((_, mesh)) = left_mesh {
+                        return spin::mesh_pair(a, moving, mesh, b, target_piece, limit, rotating)
+                            .map(|(t, mut face)| {
+                                face.point = sub3(face.point, scale3(b.lin_vel, t));
+                                (t, face, 0.)
+                            });
+                    }
+                    if let Some((_, mesh)) = right_mesh {
+                        return spin::mesh_pair(
+                            b,
+                            target_piece,
+                            mesh,
+                            a,
+                            moving,
+                            limit,
+                            [rotating[1], rotating[0]],
+                        )
+                        .map(|(t, mut face)| {
+                            face.normal = scale3(face.normal, -1.);
+                            face.point = sub3(face.point, scale3(b.lin_vel, t));
+                            (t, face, 0.)
+                        });
+                    }
                     if angular {
                         spin::members(a, left.index, b, right.index, limit, rotating).map(
                             |(t, mut face)| {

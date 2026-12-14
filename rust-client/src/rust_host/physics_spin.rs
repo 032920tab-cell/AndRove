@@ -512,13 +512,37 @@ impl Wall {
     }
 }
 
+pub(super) fn mesh_pair(
+    a: &SimulatedAssembly,
+    moving: Solid,
+    mesh: &geometry::FixedGeometry,
+    b: &SimulatedAssembly,
+    other: Solid,
+    limit: f64,
+    rotating: [bool; 2],
+) -> Option<(f64, summaries::Face)> {
+    let mut left = Flight::body(a, moving);
+    let mut right = Flight::body(b, other);
+    for (f, spin) in [(&mut left, rotating[0]), (&mut right, rotating[1])] {
+        if !spin {
+            f.angular = [0.; 3];
+            f.tumble = None;
+        }
+    }
+    cast_mesh(left, mesh, limit, Some(right)).ok().flatten()
+}
+
 fn cast_mesh(
     flight: Flight,
     mesh: &geometry::FixedGeometry,
     limit: f64,
-    fixed: Option<Solid>,
+    other: Option<Flight>,
 ) -> Result<Option<(f64, summaries::Face)>, ()> {
-    let bound = flight.speed_bound() + len3(flight.linear);
+    let bound = flight.speed_bound()
+        + other.map_or_else(
+            || len3(flight.linear),
+            |b| b.speed_bound() + len3(sub3(flight.linear, b.linear)),
+        );
     if bound < 1e-10 {
         return Ok(None);
     }
@@ -532,13 +556,21 @@ fn cast_mesh(
         .map_or((len3(flight.angular), 0.), FreeSpin::angular_bounds);
     // Keep the triangles in their own frame. When the mesh moves, the
     // primitive follows the inverse pose, not a constant reverse velocity.
-    let source = |pose: Solid| fixed.map_or(pose, |post| precise::relative_to(&pose, &post));
+    let mut second = SpinCursor::default();
     'advance: for _ in 0..128 {
         let (pose, angular) = flight.sample(time, &mut cursor);
-        let part = source(pose);
+        let target = other.map(|b| b.sample(time, &mut second));
+        let part = target.map_or(pose, |(post, _)| precise::relative_to(&pose, &post));
+        let velocity = |p| {
+            let v = flight.velocity(time, p, angular);
+            match (other, target) {
+                (Some(b), Some((_, omega))) => sub3(v, b.velocity(time, p, omega)),
+                _ => v,
+            }
+        };
         let contact = |point, normal| {
             let mut face = box_contact::mesh_face(&part, mesh, point, normal);
-            if fixed.is_some() {
+            if other.is_some() {
                 face.point = add3(pose.position, mul_mat_vec(&pose.rotation, face.point));
                 face.normal = scale3(mul_mat_vec(&pose.rotation, face.normal), -1.);
             }
@@ -546,7 +578,7 @@ fn cast_mesh(
         };
         let reach = bound * (limit - time) + 1e-7;
         let spin =
-            fixed
+            other
                 .is_none()
                 .then_some((flight.pivot(time), flight.linear, angular, bound, rates));
         let Some((gap, distance, point, normal)) = mesh
@@ -559,30 +591,39 @@ fn cast_mesh(
             // At exact contact the closest points coincide. Recover the
             // incoming normal from a tiny reverse step about the mass center.
             // Never commit the probe pose or rewind the tumble integrator.
-            let speed = len3(angular);
-            let pivot = flight.pivot(time);
-            let mut probe = 1e-6 / bound;
-            for _ in 0..4 {
+            let rewind = |f: &Flight, p: Solid, omega, dt: f64| {
+                let pivot = f.pivot(time);
+                let speed = len3(omega);
                 let turn = if speed > 1e-10 {
-                    axis_angle_matrix(scale3(angular, 1. / speed), -probe * speed)
+                    axis_angle_matrix(scale3(omega, 1. / speed), -dt * speed)
                 } else {
                     IDENTITY_ROT
                 };
-                let before = source(Solid {
+                Solid {
                     position: add3(
-                        sub3(pivot, scale3(flight.linear, probe)),
-                        mul_mat_vec(&turn, sub3(pose.position, pivot)),
+                        sub3(pivot, scale3(f.linear, dt)),
+                        mul_mat_vec(&turn, sub3(p.position, pivot)),
                     ),
-                    rotation: mul_mat(&turn, &pose.rotation),
-                    ..pose
-                });
+                    rotation: mul_mat(&turn, &p.rotation),
+                    ..p
+                }
+            };
+            let mut probe = 1e-6 / bound;
+            for _ in 0..4 {
+                let before = rewind(&flight, pose, angular, probe);
+                let before = match (other, target) {
+                    (Some(b), Some((post, omega))) => {
+                        precise::relative_to(&before, &rewind(&b, post, omega, probe))
+                    }
+                    _ => before,
+                };
                 if let Some((_, _, point, normal)) = mesh
                     .motion_gap(&before, 2. * bound * probe, &mut work, None)
                     .map_err(|_| ())?
                 {
                     if normal != [0.; 3] {
                         let face = contact(point, normal);
-                        if dot3(flight.velocity(time, face.point, angular), face.normal) < -1e-9 {
+                        if dot3(velocity(face.point), face.normal) < -1e-9 {
                             return Ok(Some((time, face)));
                         }
                     }
@@ -591,7 +632,10 @@ fn cast_mesh(
                     return Ok(None);
                 }
                 let next = (time + probe).min(limit);
-                let after = source(flight.sample(next, &mut SpinCursor::default()).0);
+                let after = flight.sample(next, &mut SpinCursor::default()).0;
+                let after = other.map_or(after, |b| {
+                    precise::relative_to(&after, &b.sample(next, &mut SpinCursor::default()).0)
+                });
                 if !mesh.within_motion(&after, 0., &mut work).ok_or(())? {
                     time = next;
                     continue 'advance;
@@ -603,7 +647,7 @@ fn cast_mesh(
         }
         if distance <= 1e-7 && gap <= 1e-7 {
             let face = contact(point, normal);
-            let closing = -dot3(flight.velocity(time, face.point, angular), face.normal);
+            let closing = -dot3(velocity(face.point), face.normal);
             if closing > 1e-9 {
                 return Ok(Some((time, face)));
             }
@@ -647,17 +691,17 @@ pub(super) fn wall(
                 cast_mesh(flight, &mesh, limit, None)?
             } else {
                 let part = precise::posed(ctx, &col.id, col.shape, col.bounds).ok_or(())?;
+                let fixed = Flight {
+                    tumble: None,
+                    offset: 0.,
+                    part,
+                    center: part.position,
+                    linear: [0.; 3],
+                    angular: [0.; 3],
+                };
                 if let Some((_, mesh)) = body.local_geometry(ctx, id) {
-                    cast_mesh(flight, mesh, limit, Some(part))?
+                    cast_mesh(flight, mesh, limit, Some(fixed))?
                 } else {
-                    let fixed = Flight {
-                        tumble: None,
-                        offset: 0.,
-                        part,
-                        center: part.position,
-                        linear: [0.; 3],
-                        angular: [0.; 3],
-                    };
                     cast(flight, fixed, limit)?
                 }
             };

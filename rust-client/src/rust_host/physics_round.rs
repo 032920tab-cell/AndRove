@@ -282,6 +282,7 @@ impl Sweep {
 
     fn earliest(
         &mut self,
+        ctx: &world::WorldRef,
         bodies: &[SimulatedAssembly],
         shapes: &compound::Shapes,
         ignore: &CollisionFilter,
@@ -317,9 +318,14 @@ impl Sweep {
                 let cast_limit = (limit + TIE_WINDOW).min(horizon);
                 let rotating = self.rotates(i) || self.rotates(j);
                 let mut member = None;
-                let time = if a.compound() || b.compound() {
+                let members = a.compound()
+                    || b.compound()
+                    || a.local_mesh.is_some()
+                    || b.local_mesh.is_some();
+                let time = if members {
                     let (lo, hi) = (i.min(j), i.max(j));
                     member = shapes.impact(
+                        ctx,
                         lo,
                         &bodies[lo],
                         hi,
@@ -390,10 +396,7 @@ impl Sweep {
                 // pair starts overlapped. Only count a closing contact:
                 // separating pairs must not stall the flight at t=0.
                 let time = time.or_else(|| {
-                    if rotating
-                        || a.compound()
-                        || b.compound()
-                        || !a.contact_bounds().overlaps(&b.contact_bounds(), 0.)
+                    if rotating || members || !a.contact_bounds().overlaps(&b.contact_bounds(), 0.)
                     {
                         return None;
                     }
@@ -459,7 +462,7 @@ impl Sweep {
         for event in 0..=MAX_FLIGHT_EVENTS {
             let search = event < MAX_FLIGHT_EVENTS && stalls < stall_budget;
             let pair = if search && self.rows.len() > 1 {
-                self.earliest(bodies, shapes, ignore, remaining)
+                self.earliest(ctx, bodies, shapes, ignore, remaining)
             } else {
                 None
             };

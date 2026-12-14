@@ -3867,7 +3867,8 @@ fn solve_dynamic_collisions(
             let a = &mut left[i];
             let b = &mut right[0];
 
-            let linked = has_hulls && (a.compound() || b.compound());
+            let linked = (has_hulls && (a.compound() || b.compound()))
+                || a.local_mesh.is_some() || b.local_mesh.is_some();
             let (ra, rb) = if first == i { (rank, next - 1) } else { (next - 1, rank) };
             let (Aabb3 { min: min_a, max: max_a }, Aabb3 { min: min_b, max: max_b }) = if linked {
                 let Some(pair) = blocks.shapes.narrow(ctx, i, a, j, b, no_collide, substep_contacts, blocks.summaries.as_deref_mut()) else {
@@ -9641,6 +9642,59 @@ mod tests {
             drop(0,true)
             drop(2,false)
         "#).exec().unwrap()
+    }
+
+    #[test]
+    fn moving_solids_exchange_momentum_only_at_mesh_material() {
+        let (lua, _ctx, sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local g=game:GetService("GeometryService")
+            hits={}
+            for i,x in {0,4,0,4,0,4,0,4} do
+                local center=Vector3.yAxis*(i*40)
+                local model=Instance.new("Model")
+                for _,dx in {-4,4} do
+                    local p=Instance.new("Part",model)
+                    p.Anchored=true
+                    p.Size=Vector3.new(2,1,1)
+                    p.Position=center+Vector3.xAxis*dx
+                end
+                local post=if i>4 then Instance.new("Part",workspace) else nil
+                local mesh=g:BakeToMeshAsync(model)
+                mesh.Anchored=false
+                mesh.Parent=workspace
+                post=post or Instance.new("Part",workspace)
+                post.Size=Vector3.one*.5
+                local spin=i%4==0 or i%4==3
+                local offset=if spin then Vector3.new(1,1,0).Unit*x else Vector3.xAxis*x
+                post.Position=center+offset+Vector3.zAxis*(if x==0 then 10 else 5)
+                post.Touched:Connect(function(p) if p==mesh then hits[i]=true end end)
+                mesh.AssemblyLinearVelocity=Vector3.zAxis*180
+                post.AssemblyLinearVelocity=-Vector3.zAxis*420
+                if spin then
+                    mesh.AssemblyAngularVelocity=Vector3.zAxis*math.pi*30
+                    if i>4 then post.AssemblyAngularVelocity=-Vector3.zAxis*30 end
+                end
+                local function momentum()
+                    return mesh.AssemblyMass*mesh.AssemblyLinearVelocity+post.AssemblyMass*post.AssemblyLinearVelocity
+                end
+                local initial=momentum()
+                workspace:StepPhysics(1/60,{post,mesh})
+                if x==0 then
+                    assert((post.AssemblyLinearVelocity+Vector3.zAxis*420).Magnitude<.01,i..": false impulse")
+                    assert((post.Position-center-Vector3.zAxis*3).Magnitude<.001)
+                    assert(#post:GetTouchingParts()==0)
+                else
+                    assert(post.AssemblyLinearVelocity.Z> -419,i..": missed impact")
+                    assert(mesh.AssemblyLinearVelocity.Z<179.99,i..": no reaction")
+                end
+                assert((momentum()-initial).Magnitude<.05,i..": momentum")
+            end
+        "#).exec().unwrap();
+        let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+        assert!(result.errors.is_empty());
+        lua.load("for i=1,8 do assert((hits[i]==true)==(i%2==0),tostring(i)) end").exec().unwrap();
     }
 
     #[test]
