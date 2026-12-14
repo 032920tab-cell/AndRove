@@ -70,7 +70,7 @@ fn catalog_clothing_is_typed_and_bad_download_preserves_current_appearance() {
 
 #[test]
 fn emote_starts_only_after_asset_completion_and_unknown_names_fail() {
-    let (lua, _ctx, s) = setup();
+    let (lua, ctx, s) = setup();
     lua.load(
         r#"
         d:SetEmotes({Hello={1234},Broken={555}})
@@ -108,10 +108,20 @@ fn emote_starts_only_after_asset_completion_and_unknown_names_fail() {
         local tracks=h:GetPlayingAnimationTracks()
         assert(#tracks==1 and tracks[1].Animation.Name=="Hello")
         assert(tracks[1].Priority==Enum.AnimationPriority.Action)
+        assert(h.Animator:GetTrackByAnimationId("rbxassetid://555")==nil)
+        for i=1,20 do assert(h:PlayEmoteAsync("Hello")) end
+        local repeated=h:GetPlayingAnimationTracks()
+        assert(#repeated==1 and repeated[1]==tracks[1])
+        assert(repeated[1].Animation.AnimationId=="rbxassetid://1234")
+        managed=repeated[1].Animation
+        rig:Destroy()
     "#,
     )
     .exec()
     .unwrap();
+    let animation=world::instance_id(&lua.globals().get::<Value>("managed").unwrap()).unwrap();
+    playback::step(&lua,&ctx,0.05).unwrap();
+    assert!(!ctx.borrow().nodes.is_live(&animation));
 }
 
 #[test]

@@ -1135,6 +1135,7 @@ struct SoundState {
 }
 #[derive(Clone)]
 struct TrackState {
+    emote: bool,
     id: String,
     parameters: Option<Rc<mlua::Table>>,
     targets: Option<Rc<HashMap<String, Rc<str>>>>,
@@ -1196,7 +1197,9 @@ fn prune_tracks(tracks: &mut Vec<Rc<RefCell<TrackState>>>) {
         if t.id.is_empty() {
             return false;
         }
-        if t.playing || t.active || Rc::strong_count(track) > 1 {
+        // Engine-created emotes release their Animation during the step,
+        // after the playback store borrow has been dropped.
+        if t.emote || t.playing || t.active || Rc::strong_count(track) > 1 {
             return true;
         }
         // A destroyed Animator, or one already forgotten (destroyed and
@@ -2769,11 +2772,47 @@ fn animation_content_reference(ctx: &WorldRef, animation: &str) -> mlua::Result<
 
 pub(super) fn emote_ready(lua: &Lua, ctx: &WorldRef, uri: &str) -> mlua::Result<Option<bool>> {
     use content_status::Status;
+    // A failed or abandoned preload must not leave a track or an unparented
+    // Animation behind. Create both only once a real clip has arrived.
+    if request_animation(&mut ensure_store(lua), ctx, uri) {
+        content_status::publish(lua, ctx, uri, Status::Loading)?;
+    }
     Ok(match content_status::get(lua, ctx, uri) {
         Status::Success => Some(true),
         Status::Loading => None,
         _ => Some(false),
     })
+}
+
+pub(super) fn emote_track(
+    lua: &Lua, ctx: &WorldRef, h: &str, name: &str, uri: &str,
+) -> mlua::Result<Value> {
+    let animator = animator_for(lua, ctx, h, true)?;
+    let existing = ensure_store(lua).tracks.iter().find(|row| {
+        let t = row.borrow();
+        t.emote && t.animator == animator && t.reference == uri && t.name == name
+            && ctx.borrow().nodes.is_live(&t.animation)
+    }).cloned();
+    if let Some(track) = existing {
+        return Ok(Value::UserData(track_userdata(lua, &track)?));
+    }
+    let animation = world::create_initialized_instance(lua, ctx, "Animation", None,
+        Some((name, serde_json::Map::from_iter([("AnimationId".into(), json!(uri))]))), None)?;
+    let id = world::instance_id(&animation).ok_or_else(|| err("invalid Animation"))?;
+    let values = animator_load(lua, ctx, &animator, MultiValue::from_vec(vec![animation]));
+    match values {
+        Ok(mut values) => {
+            let handle = values.pop_front().ok_or_else(|| err("missing AnimationTrack"))?;
+            if let Value::UserData(ud) = &handle {
+                ud.borrow::<TrackHandle>()?.state.borrow_mut().emote = true;
+            }
+            Ok(handle)
+        }
+        Err(e) => {
+            world::destroy_instance(lua,ctx,&id)?;
+            Err(e)
+        }
+    }
 }
 
 fn animator_load(
@@ -2834,6 +2873,7 @@ fn animator_load(
     );
     let name = ctx.borrow().nodes.peek(&animation).map(|n| n.name.to_string()).unwrap_or_else(|| "Animation".into());
     let state = Rc::new(RefCell::new(TrackState {
+        emote: false,
         id: track_id,
         parameters: None,
         targets: None,
@@ -3570,8 +3610,16 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
     }
     let clips = &store.animation_clips;
     let mut animation_work = 0usize;
+    let mut ended_emotes = Vec::new();
     for track in &store.tracks {
         let mut t = track.borrow_mut();
+        if t.emote && !t.world.borrow().nodes.is_live(&t.animator) {
+            t.active = false;
+            t.playing = false;
+            t.emote = false;
+            ended_emotes.push(track.clone());
+            continue;
+        }
         if t.fade_duration > 0. {
             t.fade_elapsed = (t.fade_elapsed + elapsed).min(t.fade_duration);
             let a = t.fade_elapsed / t.fade_duration;
@@ -3677,6 +3725,9 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
     prune_tracks(&mut store.tracks);
     sweep_clips(&mut store);
     drop(store);
+    for track in ended_emotes {
+        release_replicated_animation(lua, &track)?;
+    }
     drain_retired_signals(lua);
     content_status::decoded(lua, ctx, decoded_assets)?;
     for (sound_id, event_name, args, playing_update, pos_update, loaded_duration) in sound_events {

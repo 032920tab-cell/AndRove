@@ -76,6 +76,14 @@ fn load(lua: &Lua, ctx: &WorldRef) -> mlua::Result<mlua::Table> {
     let readiness =
         lua.create_function(move |lua, uri: String| playback::emote_ready(lua, &world()?, &uri))?;
     let world = current.clone();
+    let emote_track =
+        lua.create_function(move |lua, (h, name, uri): (Value, String, String)| {
+            let ctx = world()?;
+            let id = world::instance_id_in(&h, &ctx)
+                .ok_or_else(|| mlua::Error::runtime("invalid Humanoid"))?;
+            playback::emote_track(lua, &ctx, &id, &name, &uri)
+        })?;
+    let world = current.clone();
     let mesh = lua.create_function(move |_, (obj, uri): (Value, String)| {
         let ctx = world()?;
         let id = world::instance_id_in(&obj, &ctx)
@@ -121,6 +129,7 @@ fn load(lua: &Lua, ctx: &WorldRef) -> mlua::Result<mlua::Table> {
         readiness,
         mesh,
         accessory_owner,
+        emote_track,
     ))
 }
 fn getter(lua: &Lua, ctx: &WorldRef, _: &str, name: &str) -> mlua::Result<Option<Value>> {

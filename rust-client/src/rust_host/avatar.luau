@@ -1,5 +1,5 @@
 -- Local avatar assembly. This module is only built on the first method read.
-return function(fetch, finished, copyDescription, animationReady, setMesh, accessoryOwner)
+return function(fetch, finished, copyDescription, animationReady, setMesh, accessoryOwner, emoteTrack)
 local M = {}
 local V, CF = Vector3.new, CFrame.new
 local function assertInstance(obj, class)
@@ -342,11 +342,8 @@ local function emote(h,name)
     local description=h:FindFirstChildOfClass("HumanoidDescription")
     local ids=description and description:GetEmotes()[name]
     if not ids or not ids[1] then error("Emote "..name.." was not found in HumanoidDescription",2) end
-    local animation=Instance.new("Animation")
-    animation.Name=name
+    assert(h:IsDescendantOf(game),"Humanoid is not in the DataModel")
     local uri="rbxassetid://"..tostring(ids[1])
-    animation.AnimationId=uri
-    local track=h:LoadAnimation(animation)
     local ready=animationReady(uri)
     if ready==nil and task and coroutine.isyieldable() then
         local elapsed=0
@@ -355,7 +352,8 @@ local function emote(h,name)
             ready=animationReady(uri)
         end
     end
-    if ready~=true then animation:Destroy();return false end
+    if ready~=true or not h:IsDescendantOf(game) or description.Parent~=h then return false end
+    local track=emoteTrack(h,name,uri)
     track.Priority=Enum.AnimationPriority.Action
     track:Play()
     return track.IsPlaying
