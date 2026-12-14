@@ -385,6 +385,24 @@ impl Sweep {
                     // to avoid losing precision for balls already near contact.
                     Some(gap.max(0.) / (closing + disc.sqrt()))
                 };
+                // Interval casts can reject a negative entry time when a
+                // pair starts overlapped. Only count a closing contact:
+                // separating pairs must not stall the flight at t=0.
+                let time = time.or_else(|| {
+                    if rotating
+                        || a.compound()
+                        || b.compound()
+                        || !a.contact_bounds().overlaps(&b.contact_bounds(), 0.)
+                    {
+                        return None;
+                    }
+                    let v = sub3(a.lin_vel, b.lin_vel);
+                    if dot3(v, v) < 1e-16 {
+                        return None;
+                    }
+                    let (face, depth) = contact(a, b)?;
+                    (depth > 0. && dot3(v, face.normal) < -1e-8).then_some(0.)
+                });
                 let Some(t) = time else { continue };
                 let tied = result.filter(|_| (limit - t).abs() <= TIE_WINDOW);
                 if (t > limit && tied.is_none())
@@ -658,6 +676,8 @@ fn resolve_batch(
         left: ContactArm,
         right: ContactArm,
         normal_response: f64,
+        separation: f64,
+        correction: f64,
         target: f64,
         friction: f64,
         impulse: f64,
@@ -682,8 +702,8 @@ fn resolve_batch(
                 Material::new(combine_surface_props(a.surface, b.surface)),
             )
         };
-        // Keep penetration correction and support propagation on the normal path.
-        if depth > 1e-7 || a.grounded || b.grounded {
+        // Grounded contacts still require support propagation.
+        if a.grounded || b.grounded {
             return false;
         }
         let n = face.normal;
@@ -708,6 +728,8 @@ fn resolve_batch(
             j,
             face,
             normal_response: left.response(a, n) + right.response(b, n),
+            separation: dot3(sub3(a.pos, b.pos), n) + depth.max(0.),
+            correction: 0.,
             left,
             right,
             target: speed * bounce,
@@ -748,6 +770,19 @@ fn resolve_batch(
             let (l, r) = bodies.split_at_mut(hit.j);
             let (a, b) = (&mut l[hit.i], &mut r[0]);
             let n = hit.face.normal;
+            // Project onto the initial separating planes independently of
+            // velocity. A neighboring correction can close an earlier gap
+            // or open it too far, so allow accumulated correction to shrink.
+            let mass_inv = hit.left.inverse + hit.right.inverse;
+            let gap = dot3(sub3(a.pos, b.pos), n) - hit.separation;
+            let correction = (hit.correction - gap / mass_inv).max(0.);
+            let shift = correction - hit.correction;
+            if shift != 0. {
+                a.pos = add3(a.pos, scale3(n, shift * hit.left.inverse));
+                b.pos = sub3(b.pos, scale3(n, shift * hit.right.inverse));
+                hit.correction = correction;
+                change = change.max(shift.abs() * mass_inv);
+            }
             let inv = hit.normal_response;
             let vn = dot3(sub3(hit.left.velocity(a), hit.right.velocity(b)), n);
             let next = (hit.impulse + (hit.target - vn) / inv).max(0.);

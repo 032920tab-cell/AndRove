@@ -6977,6 +6977,35 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_overlaps_preserve_center_of_mass_and_rebound() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            for i=1,6 do
+                local shape=({Enum.PartType.Block,Enum.PartType.Ball,Enum.PartType.Cylinder})[math.ceil(i/2)]
+                local sign=if i%2==0 then -1 else 1
+                local function body(s,x)
+                    local p=Instance.new("Part",workspace)
+                    p.Shape=shape
+                    p.Size=Vector3.one*2
+                    p.Position=Vector3.new(sign*x,30*i,0)
+                    p.CustomPhysicalProperties=PhysicalProperties.new(if s==0 then 2 else 1,0,.5)
+                    p.AssemblyLinearVelocity=Vector3.xAxis*(-sign*s*15)
+                    return p
+                end
+                local a,b,c=body(-1,-1.75),body(0,0),body(1,1.875)
+                workspace:StepPhysics(1/60,{a,b,c})
+                -- The unequal penetrations put the mass center at +/- 1/32.
+                local center=sign/32
+                for p,s in {[a]=-1,[b]=0,[c]=1} do
+                    assert(math.abs(p.AssemblyLinearVelocity.X-sign*s*7.5)<.001,i..": "..tostring(p.AssemblyLinearVelocity))
+                    assert(math.abs(p.Position.X-center-sign*s*2.125)<.001,i..": "..tostring(p.Position))
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn short_travel_impacts_rebound_during_the_step() {
         let (lua, _ctx, _sched) = setup_world(vec![]);
         lua.load(r#"
