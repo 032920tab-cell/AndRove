@@ -51,7 +51,16 @@ pub(in crate::rust_host) fn speech_clip(
     {
         return Ok(Value::UserData(lua.create_userdata(Clip(pcm))?));
     }
-    let data = &w.snapshot["client_api"]["speech"][&key.0][&key.1];
+    let supplied = w.snapshot.get("client_api").and_then(|x|x.get("speech"))
+        .and_then(|x|x.get(&key.0)).and_then(|x|x.get(&key.1));
+    let fallback;
+    let data = if let Some(data) = supplied {
+        data
+    } else {
+        fallback = crate::rust_host::client_data::lookup(lua, "speech", Some(&key.0), Some(&key.1));
+        let Some(data) = fallback.as_ref() else {return Ok(Value::Nil)};
+        data
+    };
     let Some(samples) = data["Samples"]
         .as_array()
         .filter(|a| !a.is_empty() && a.len() <= 60 * 192000)

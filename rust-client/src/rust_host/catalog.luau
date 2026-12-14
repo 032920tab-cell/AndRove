@@ -62,7 +62,24 @@ function M.GetAnimationsAsync(_,user)
         assert(user.DomainId==game.GameId,"User belongs to another experience")
     end
     local id=if typeof(user)=="User" then user.Id else user
-    return pages("InventoryPages",read("animations",positive(id)) or {})
+    local rows=read("animations",positive(id))
+    if rows==nil and read("inventoryAccess")==true then
+        local p=game:GetService("Players").LocalPlayer
+        if p and p.UserId==id then
+            rows={}
+            local types={Animation=true,[24]=true}
+            for _,item in Enum.AvatarAssetType:GetEnumItems() do
+                if item.Name:match("Animation$") then types[item.Name],types[item.Value]=true,true end
+            end
+            for _,row in read("inventory") or {} do
+                local kind=row.AssetType or row.AssetTypeId
+                if types[kind] or (typeof(kind)=="EnumItem" and types[kind.Name]) then
+                    table.insert(rows,row)
+                end
+            end
+        end
+    end
+    return pages("InventoryPages",rows or {})
 end
 
 function M.GetAssetIdsForPackageAsync(_,id) return required(read("packages",positive(id))) end
@@ -79,7 +96,14 @@ function M.bundleReader(getPage)
 end
 function M.GetFavoriteAsync(_,id,kind)
     inventory()
-    return read("favorites",kind.Name,positive(id))==true
+    local value=read("favorites",kind.Name,positive(id))
+    if value~=nil then return value==true end
+    if kind==Enum.AvatarItemType.Asset then
+        for _,item in read("inventory") or {} do
+            if (item.AssetId or item.Id)==id then return item.IsFavorite==true end
+        end
+    end
+    return false
 end
 function M.GetHeadShapesAsync()
     inventory()

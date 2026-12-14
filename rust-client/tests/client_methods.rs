@@ -39,6 +39,216 @@ fn call(vm: &mut Runtime, command: Value) -> Value {
 fn run(vm: &mut Runtime, source: &str) -> Value {
     call(vm, json!({"op":"execute","source":source,"timeout_ms":500}))
 }
+
+struct Records(u32);
+
+struct LocalCatalog(Value);
+impl headless_luau::rust_host::client_data::Provider for LocalCatalog {
+    fn lookup(&self, q: headless_luau::rust_host::client_data::Query<'_>) -> Option<Value> {
+        let mut result = self.0.get(q.topic)?;
+        for key in [q.key, q.subkey].into_iter().flatten() {
+            result = result.get(key)?;
+        }
+        Some(result.clone())
+    }
+}
+
+#[test]
+fn provider_resolves_media_events_and_read_only_service_queries() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    vm.patch_client_data(json!({"upcomingEvents":null,"headShapes":null}))
+        .unwrap();
+    let data = json!({
+        "video":{"rbxassetid://33":{"Width":1,"Height":1,"TimeLength":1,
+            "Frames":[{"Time":0,"Pixels":{"$buffer_hex":"FF11AAFF"}}]}},
+        "upcomingEvents":[{"Id":"demo","Title":"Example","UniverseId":12,
+          "StartTime":4102444800_i64,"EndTime":4102531200_i64}],
+        "rsvp":{"demo":"Going"},"callInvites":{"4":true},
+        "campaign":{"demo":{"4":{"IsEligible":true}}},"canPromptOptIn":true,
+        "chatPair":{"4":{"4":true}},"directChat":{"4":{"4":true}},
+        "joinData":{"4":{"LaunchData":"start","TeleportData":"private"}},
+        "profile":{"4":{"Description":"Test"}},
+        "textGenerations":[{"UserPrompt":"example","Result":{"GeneratedText":"reply","Model":"record","ContextToken":"two"}}],
+        "startPlaces":{"12":123},"playable":{"45":true},
+        "topProducts":{"Asset":[{"Id":1},{"Id":2}]},"productScore":{"2":3},
+        "subscriptionProduct":{"basic":{"Name":"Basic"}},
+        "subscription":{"4":{"basic":{"IsSubscribed":false,"IsRenewing":false}}},
+        "subscriptionPayments":{"4":{"basic":[]}},
+        "robloxSubscription":{"4":{"IsSubscribed":false}},
+        "passOwnership":{"4":{"7":{"IsOwned":false}}},
+        "transferEligibility":{"4":{"8":"SenderNotEligible"}},
+        "outfits":[{"Id":33,"Source":"Purchased","Type":"Shoes"}],
+        "headShapes":["test"],"assetVersions":{"30":123},
+        "latestVersionUri":{"30":"rbxassetid://30?version=5"}
+    });
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(data))))
+        .unwrap();
+    run(
+        &mut vm,
+        r#"
+        local p=game.Players.LocalPlayer
+        assert(p:GetJoinData().LaunchData=="start" and p:GetJoinData().TeleportData==nil)
+        assert(game.Players:GetProfileConfigurationFromUserIdAsync(4).Description=="Test")
+        local s=game:GetService("SocialService")
+        assert(s:GetUpcomingExperienceEventsAsync()[1].Title=="Example")
+        assert(s:GetExperienceEventAsync("demo").Title=="Example")
+        assert(s:GetEventRsvpStatusAsync("demo")==Enum.RsvpStatus.Going)
+        assert(s:CanSendCallInviteAsync(p))
+        local chat=game:GetService("TextChatService")
+        assert(chat:CanUsersChatAsync(4,4) and #chat:CanUsersDirectChatAsync(4,{4})==1)
+        assert(game:GetService("AdService"):GetCampaignEligibilityAsync("demo").IsEligible)
+        assert(game:GetService("ExperienceNotificationService"):CanPromptOptInAsync())
+        local g=Instance.new("TextGenerator")
+        g.SystemPrompt=""
+        assert(g:GenerateTextAsync({UserPrompt="example"}).GeneratedText=="reply")
+        local store=game:GetService("MarketplaceService")
+        assert(store:RecommendTopProductsAsync({Enum.InfoType.Asset})[1].Id==2)
+        assert(not store:GetPassOwnershipAsync(p,7).IsOwned)
+        assert(store:GetSubscriptionProductInfoAsync("basic").Name=="Basic")
+        assert(not store:GetUserSubscriptionStatusAsync(p,"basic").IsSubscribed)
+        assert(not store:GetUserSubscriptionDetailsAsync(p,"basic").IsRenewing)
+        assert(#store:GetUserSubscriptionPaymentHistoryAsync(p,"basic")==0)
+        assert(not store:GetRobloxSubscriptionDetailsAsync(p).IsSubscribed)
+        assert(store:CanUsersTransferRobuxAsync(p,8)==Enum.RobuxTransferEligibility.SenderNotEligible)
+        local c=game:GetService("CaptureService")
+        assert(c:InternalCheckPlayabilityAsync(45) and c:InternalGetStartPlaceIdAsync(12)==123)
+        local a=game:GetService("AvatarEditorService")
+        assert(a:GetHeadShapesAsync()[1]=="test")
+        assert(a:GetOutfitsAsync(Enum.OutfitSource.Purchased,Enum.OutfitType.Shoes):GetCurrentPage()[1].Id==33)
+        assert(game:GetService("InsertService"):GetLatestAssetVersionAsync(30)==123)
+        assert(game:GetService("AssetService"):GetLatestVersionUriAsync(Content.fromAssetId(30)).Uri=="rbxassetid://30?version=5")
+        local video=Instance.new("VideoPlayer",workspace)
+        video.VideoContent=Content.fromAssetId(33)
+        assert(video:LoadAsync()==Enum.AssetFetchStatus.Success)
+        video:Play()
+        assert(video.IsPlaying)
+        video:Pause()
+        local sampler=game:GetService("VideoService"):CreateVideoSamplerAsync(video.VideoContent)
+        assert(sampler:GetSamplesAtTimesAsync({.5})[1].Time==0)
+        video:Unload()
+        assert(not video.IsLoaded)
+    "#,
+    );
+}
+
+#[test]
+fn derived_records_respect_inventory_scope_and_universe() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    vm.patch_client_data(json!({
+        "inventory":[{"Id":1,"AssetType":"Hat"},{"Id":2,"AssetTypeId":61,"IsFavorite":true},
+            {"Id":3,"AssetType":"RunAnimation"}],
+        "friendsOnline":{"4":[{"VisitorId":10,"UniverseId":12},{"VisitorId":11,"UniverseId":13},
+            {"VisitorId":10,"UniverseId":12},{"VisitorId":12,"IsOnline":false,"UniverseId":12}]}
+    }))
+    .unwrap();
+    run(
+        &mut vm,
+        r#"
+        local p=game.Players.LocalPlayer
+        local a=game:GetService("AvatarEditorService")
+        assert(a:GetFavoriteAsync(2,Enum.AvatarItemType.Asset))
+        for _,class in {"AnimationClipProvider","KeyframeSequenceProvider"} do
+            local svc=game:GetService(class)
+            local rows=svc:GetAnimationsAsync(p.UserId):GetCurrentPage()
+            assert(#rows==2 and rows[1].Id==2 and rows[2].Id==3)
+            assert(#svc:GetAnimationsAsync(12):GetCurrentPage()==0)
+        end
+        local friends=p:GetFriendsInUniverseAsync()
+        assert(#friends==1 and friends[1].VisitorId==10)
+        assert(p:GetFriendsWhoPlayedAsync()[1]==10)
+    "#,
+    );
+    vm.patch_client_data(json!({"inventoryAccess":false}))
+        .unwrap();
+    run(
+        &mut vm,
+        r#"
+        assert(#game:GetService("AnimationClipProvider"):GetAnimationsAsync(4):GetCurrentPage()==0)
+        local a=game:GetService("AvatarEditorService")
+        assert(not pcall(a.GetFavoriteAsync,a,2,Enum.AvatarItemType.Asset))
+    "#,
+    );
+}
+impl headless_luau::rust_host::client_data::Provider for Records {
+    fn lookup(&self, q: headless_luau::rust_host::client_data::Query<'_>) -> Option<Value> {
+        Some(match (q.topic, q.key, q.subkey) {
+            ("region", Some("4"), None) => json!("gb"),
+            ("badges", Some("4"), Some("3")) => json!(1730000000),
+            ("inventory", None, None) => json!([{"Id":12,"AssetType":"Hat"}]),
+            ("speech", Some("a"), Some("local")) => json!({"Rate":self.0,"Samples":[0,1,0,-1]}),
+            ("canChat", Some("4"), None) => json!(true),
+            ("packages", Some("17"), None) => json!([101, 102]),
+            ("inventoryAccess" | "pluginTest" | "localGalleryAccess", _, _) => {
+                panic!("permissions cannot come from records")
+            }
+            _ => return None,
+        })
+    }
+}
+
+#[test]
+fn lookup_and_patch_are_session_local_and_preserve_consent() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(Records(4))))
+        .unwrap();
+    let source = r#"
+        local p=game.Players.LocalPlayer
+        local a=game:GetService("AvatarEditorService")
+        local inv,items=pcall(a.GetInventoryAsync,a,{Enum.AvatarAssetType.Hat})
+        local badges=game:GetService("BadgeService"):GetUserBadgesAsync(p.UserId,{3})
+        local ids=game:GetService("AssetService"):GetAssetIdsForPackageAsync(17)
+        local region=game:GetService("LocalizationService"):GetCountryRegionForPlayerAsync(p)
+        return region,game:GetService("TextChatService"):CanUserChatAsync(p.UserId),
+               inv and items:GetCurrentPage()[1].Id or -1,badges[1].BadgeId,ids[2]
+    "#;
+    assert_eq!(run(&mut vm, source), json!(["GB", true, 12.0, 3.0, 102.0]));
+    vm.patch_client_data(json!({"canChat":{"4":false},"region":{"4":"ca"},"inventoryAccess":null}))
+        .unwrap();
+    assert!(vm
+        .patch_client_data(json!({"region":null,"bad.key":1}))
+        .is_err());
+    assert_eq!(run(&mut vm, source), json!(["CA", false, -1.0, 3.0, 102.0]));
+    vm.patch_client_data(json!({"region":null,"canChat":null}))
+        .unwrap();
+    assert_eq!(run(&mut vm, source), json!(["GB", true, -1.0, 3.0, 102.0]));
+    vm.set_client_data_provider(None).unwrap();
+    run(
+        &mut vm,
+        r#"
+        local s=game:GetService("LocalizationService")
+        assert(not pcall(s.GetCountryRegionForPlayerAsync,s,game.Players.LocalPlayer))
+    "#,
+    );
+}
+
+#[test]
+fn provider_replacement_invalidates_cached_audio_without_world_reload() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(Records(4))))
+        .unwrap();
+    run(
+        &mut vm,
+        r#"
+        speech=Instance.new("AudioTextToSpeech")
+        speech.VoiceId,speech.Text="a","local"
+        assert(speech:LoadAsync()==Enum.AssetFetchStatus.Success and speech.TimeLength==1)
+        speech:Play()
+    "#,
+    );
+    vm.patch_client_data(json!({"region":{"4":"fr"}})).unwrap();
+    run(&mut vm, "speech:LoadAsync(); assert(speech.IsPlaying)");
+    vm.set_client_data_provider(Some(Box::new(Records(8))))
+        .unwrap();
+    run(
+        &mut vm,
+        "assert(speech:LoadAsync()==Enum.AssetFetchStatus.Success and speech.TimeLength==.5)",
+    );
+    vm.set_client_data_provider(None).unwrap();
+    run(
+        &mut vm,
+        "assert(speech:LoadAsync()==Enum.AssetFetchStatus.Failure and not speech.IsLoaded)",
+    );
+}
 #[test]
 fn session_snapshots_support_client_methods_and_keep_sessions_independent() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();

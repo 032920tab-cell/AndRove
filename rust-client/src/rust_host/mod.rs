@@ -21,6 +21,7 @@ pub(crate) mod property_events;
 pub mod bindables;
 pub mod camera;
 pub mod capture_host;
+pub mod client_data;
 pub mod cframe;
 pub(crate) mod collection_events;
 mod core_scripts;

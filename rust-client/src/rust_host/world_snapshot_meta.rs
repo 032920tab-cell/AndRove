@@ -155,6 +155,31 @@ pub(super) fn large_value(value: &Json) -> bool {
 }
 
 impl SnapshotMeta {
+    pub(crate) fn invalidate_media(&mut self) {
+        self.generation = next_generation();
+        self.client_api_revision = self.generation;
+    }
+
+    pub(crate) fn patch_client_data(&mut self, patch: JsonMap<String, Json>) {
+        let media = patch.contains_key("speech") || patch.contains_key("video");
+        let previous = self.client_api_revision;
+        let slot = self.get_mut_or_null(CLIENT_API);
+        if slot.is_null() {
+            *slot = Json::Object(JsonMap::new());
+        }
+        let topics = slot.as_object_mut().expect("validated client data");
+        for (key, value) in patch {
+            if value.is_null() {
+                topics.remove(&key);
+            } else {
+                topics.insert(key, value);
+            }
+        }
+        if !media {
+            self.client_api_revision = previous;
+        }
+    }
+
     pub(crate) fn client_api_revision(&self) -> u64 {
         self.client_api_revision
     }

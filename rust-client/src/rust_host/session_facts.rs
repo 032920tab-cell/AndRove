@@ -74,17 +74,17 @@ pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
                     return Ok(Value::Nil);
                 }
                 let mut slot = w.snapshot.get("client_api").and_then(|t| t.get(&topic));
-                for k in [a, b].into_iter().flatten() {
+                for k in [a.as_ref(), b.as_ref()].into_iter().flatten() {
                     if k.len() > 512 {
                         return Err(mlua::Error::runtime("Invalid query key"));
                     }
-                    slot = slot.and_then(|s| s.get(&k));
+                    slot = slot.and_then(|s| s.get(k));
                 }
-                match slot {
-                    None => return Ok(Value::Nil),
-                    Some(v) => v.clone(),
-                }
+                slot.cloned()
             };
+            let Some(value) = value.or_else(|| super::super::client_data::lookup(
+                lua, &topic, a.as_deref(), b.as_deref()
+            )) else { return Ok(Value::Nil) };
             values::from_json(lua, &value)
         },
     )

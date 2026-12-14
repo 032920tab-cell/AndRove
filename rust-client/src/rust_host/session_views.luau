@@ -35,9 +35,18 @@ local function online(p,limit,here)
         table.insert(list,row)
     end
     local extra=read(if here then "friendsInUniverse" else "friendsOnline",p.UserId)
+    if here and extra==nil then
+        for _,row in read("friendsOnline",p.UserId) or {} do
+            local universe=tonumber(row.UniverseId or row.GameId)
+            if row.VisitorId and row.IsOnline~=false and game.GameId>0 and universe==game.GameId then
+                add(row)
+            end
+        end
+    end
     for _,row in extra or {} do add(row) end
     for _,v in M.GetFriendsInServerAsync(p) do
-        add({VisitorId=v.UserId,UserName=v.Name,DisplayName=v.DisplayName,IsOnline=true,PlaceId=game.PlaceId,LocationType=4})
+        local ok,display=pcall(function() return v.DisplayName end)
+        add({VisitorId=v.UserId,UserName=v.Name,DisplayName=if ok then display else v.Name,IsOnline=true,PlaceId=game.PlaceId,LocationType=4})
     end
     return list
 end
@@ -47,7 +56,7 @@ function M.GetFriendsWhoPlayedAsync(p)
     local history=read("friendsWhoPlayed",p.UserId)
     if history then return history end
     local players={}
-    for _,v in M.GetFriendsInServerAsync(p) do table.insert(players,v.UserId) end
+    for _,v in M.GetFriendsInUniverseAsync(p) do table.insert(players,v.VisitorId) end
     return players
 end
 function M.GetJoinData(p)
