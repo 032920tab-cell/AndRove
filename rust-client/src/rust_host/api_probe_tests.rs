@@ -103,6 +103,10 @@ fn setup() -> (mlua::Lua, super::world::WorldRef, mlua::Function, mlua::Function
     let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
     super::scheduler::install(&lua, &sched).unwrap();
     super::install_bindings(&lua, &world).unwrap();
+    // A session also installs actor routing after the generic bindings.
+    // Otherwise even SendMessage is incorrectly counted as a stand-in.
+    let pool = lua.app_data_ref::<super::shared_tables::SharedTableRegistry>().unwrap().clone();
+    super::actors::install(&lua, &world, pool).unwrap();
     let probe: mlua::Function = lua.load(PROBE).into_function().unwrap();
     let check = lua.create_function(|lua, f: mlua::Function| Ok(super::reflection::is_stand_in(lua, &f))).unwrap();
     (lua, world, probe, check)
@@ -114,6 +118,9 @@ fn callable_method_stand_ins_are_not_implementations() {
     let members: mlua::Table = lua.load(r#"return {{"IsA","Function"},{"Clone","Function"},{"GetTouchingParts","Function"}}"#).eval().unwrap();
     let report: mlua::Table = probe.call(("Part", false, members.clone(), check.clone())).unwrap();
     assert!(report.is_empty());
+    let topics: mlua::Table = lua.load(r#"return {{"SendMessage","Function"},{"BindToMessage","Function"},{"BindToMessageParallel","Function"}}"#).eval().unwrap();
+    let actor: mlua::Table = probe.call(("Actor", false, topics, check.clone())).unwrap();
+    assert!(actor.is_empty());
     // Exercise a real fallback without assuming any particular API stays missing.
     let fallback = super::reflection::member_fallback(
         &lua, &world, "ws", "IsA", mlua::Error::RuntimeError("unavailable in snapshot".into()),
