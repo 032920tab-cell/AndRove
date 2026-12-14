@@ -220,7 +220,12 @@ pub(super) fn fixed_cast(
         if body.shape == 1 && other.shape == 1 {
             return box_contact::fixed(body, other, dir, distance);
         }
-        if body.shape == 0 && other.shape <= 1 {
+        if body.shape == 2 && other.shape == 1 {
+            if let Some(hit) = drum::fixed_face(body, other, dir, distance) {
+                return Some(hit);
+            }
+        }
+        if body.shape == 0 && other.shape <= 2 {
             let (d, normal, depth) = round::cast_simple(body, other, dir, distance)?;
             let [x, y, z] = body.collision_half();
             let point = sub3(

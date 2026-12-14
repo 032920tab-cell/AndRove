@@ -6,11 +6,24 @@ fn radius(body: &SimulatedAssembly) -> f64 {
     x.min(y).min(z)
 }
 
+pub(super) fn supported(a: &SimulatedAssembly, b: &SimulatedAssembly) -> bool {
+    matches!((a.shape, b.shape), (0, 0..=2) | (1..=2, 0) | (1, 1)) || drum::parallel(a, b)
+}
+
 pub(super) fn contact(
     a: &SimulatedAssembly,
     b: &SimulatedAssembly,
 ) -> Option<(summaries::Face, f64)> {
+    if a.shape == 1 && b.shape == 1 {
+        return box_contact::contact(a, b);
+    }
+    if a.shape == 2 && b.shape == 2 {
+        return drum::contact(a, b);
+    }
     if a.shape != 0 {
+        if b.shape != 0 {
+            return None;
+        }
         let (mut face, depth) = contact(b, a)?;
         face.normal = scale3(face.normal, -1.);
         return Some((face, depth));
@@ -31,7 +44,12 @@ pub(super) fn contact(
         };
         (normal, r + radius(b) - distance)
     } else {
-        let (normal, gap) = box_distance(delta, &b.rot, b.collision_half());
+        let distance = if b.shape == 2 {
+            drum::distance
+        } else {
+            box_distance
+        };
+        let (normal, gap) = distance(delta, &b.rot, b.collision_half());
         (normal, r - gap)
     };
     if depth < -1e-7 {
@@ -92,6 +110,8 @@ pub(super) fn cast_simple(
                 scale3(dir, -1.)
             };
             (n, d - half[0].min(half[1]).min(half[2]))
+        } else if other.shape == 2 {
+            drum::distance(delta, &other.rotation, half)
         } else {
             box_distance(delta, &other.rotation, half)
         };
@@ -126,7 +146,7 @@ impl Sweep {
         self.rows.clear();
         order.iter().any(|&i| {
             let body = &bodies[i];
-            body.shape <= 1
+            body.shape <= 2
                 && body.humanoid_id.is_none()
                 && body.members.is_empty()
                 && dot3(body.lin_vel, body.lin_vel) * h * h >= 0.25 * radius(body).powi(2)
@@ -134,7 +154,7 @@ impl Sweep {
     }
 
     pub(super) fn collect(&mut self, index: usize, body: &mut SimulatedAssembly) -> bool {
-        if body.shape > 1
+        if body.shape > 2
             || !body.can_collide
             || !body.members.is_empty()
             || body.humanoid_id.is_some()
@@ -176,8 +196,13 @@ impl Sweep {
                     continue;
                 }
                 let b = &bodies[j];
-                if a.shape == 1 || b.shape == 1 {
-                    let time = if a.shape == b.shape {
+                if !supported(a, b) {
+                    continue;
+                }
+                if a.shape != 0 || b.shape != 0 {
+                    let time = if a.shape == 2 && b.shape == 2 {
+                        drum::impact(a, b, limit)
+                    } else if a.shape == b.shape {
                         box_contact::impact(a, b, limit)
                     } else {
                         let (ball, cube) = if a.shape == 0 { (a, b) } else { (b, a) };
@@ -343,11 +368,7 @@ impl Sweep {
             let (a, b) = (&mut left[i], &mut right[0]);
             // A fixed obstacle can interrupt either flight before the
             // predicted time. Never transfer an impulse across a gap.
-            let hit = if a.shape == 1 && b.shape == 1 {
-                box_contact::contact(a, b)
-            } else {
-                contact(a, b)
-            };
+            let hit = contact(a, b);
             let Some((face, depth)) = hit else {
                 continue;
             };
@@ -508,7 +529,7 @@ pub(super) fn advance(
         } else {
             0.
         };
-        if body.shape == 1 {
+        if body.shape != 0 {
             body.ensure_inertia(ctx);
         }
         let impulse = approach.max(0.) * (1. + restitution) / arm.response(body, n);

@@ -57,6 +57,8 @@ mod precise;
 mod round;
 #[path = "physics_box.rs"]
 mod box_contact;
+#[path = "physics_drum.rs"]
+mod drum;
 #[path = "physics_compound.rs"]
 mod compound;
 use contact_blocks::{ContactBlocks, RUN};
@@ -3518,7 +3520,7 @@ fn integrate_assembly(
         return;
     }
 
-    if (asm.shape == 0 || round::swept_box(asm,h)) && asm.members.is_empty() && asm.humanoid_id.is_none() {
+    if (matches!(asm.shape,0|2) || round::swept_box(asm,h)) && asm.members.is_empty() && asm.humanoid_id.is_none() {
         asm.grounded = false;
         return round::advance(ctx, asm, colliders, surface_rows, no_collide, h, substep_contacts, summaries);
     }
@@ -3722,14 +3724,10 @@ fn solve_dynamic_collisions(
                 continue;
             }
             let (ra, rb) = if first == i { (rank, next - 1) } else { (next - 1, rank) };
-            if !linked && a.shape <= 1 && b.shape <= 1
+            if !linked && round::supported(a,b)
                 && a.humanoid_id.is_none() && b.humanoid_id.is_none()
             {
-                let contact = if a.shape == 1 && b.shape == 1 {
-                    box_contact::contact(a,b)
-                } else {
-                    round::contact(a,b)
-                };
+                let contact = round::contact(a,b);
                 let Some((face, depth)) = contact else { continue };
                 if depth <= 0. { continue; }
                 if a.can_touch && b.can_touch {
@@ -6796,6 +6794,65 @@ mod tests {
             assert(p.AssemblyAngularVelocity.Z>0 and p.AssemblyLinearVelocity.X>0)
             local contact=p:GetVelocityAtPosition(p.Position-Vector3.yAxis)
             assert((contact-floor.AssemblyLinearVelocity).Magnitude<.001,tostring(contact))
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn cylinder_rolls_on_its_side_and_rebounds_radially() {
+        let (lua,_world,_sched)=setup_world(vec![]);
+        lua.load(r#"
+            local function drum(pos)
+                local p=Instance.new("Part",workspace)
+                p.Shape=Enum.PartType.Cylinder
+                p.Size=Vector3.new(4,2,2)
+                p.CFrame=CFrame.new(pos)
+                p.CustomPhysicalProperties=PhysicalProperties.new(1,1,0)
+                return p
+            end
+            local p=drum(Vector3.yAxis)
+            p.AssemblyLinearVelocity=Vector3.zAxis*9
+            for i=1,8 do workspace:StepPhysics(1/120) end
+            assert(math.abs(p.AssemblyAngularVelocity.X-6)<.01,tostring(p.AssemblyAngularVelocity))
+            assert(p:GetVelocityAtPosition(p.Position-Vector3.yAxis).Magnitude<.001)
+            assert(math.abs(p.AssemblyLinearVelocity.Z-6)<.01)
+            assert(math.abs(p.Position.Y-1)<.001)
+            workspace.Gravity=0
+            local n=Vector3.new(0,.6,.8)
+            local center=Vector3.yAxis*30
+            local a,b=drum(center-4*n),drum(center+4*n)
+            local props=PhysicalProperties.new(1,0,1)
+            a.CustomPhysicalProperties,b.CustomPhysicalProperties=props,props
+            a.AssemblyLinearVelocity,b.AssemblyLinearVelocity=n*480,-n*480
+            workspace:StepPhysics(1/60,{a,b})
+            assert((a.Position-center+n*6).Magnitude<.002,tostring(a.Position))
+            assert((b.AssemblyLinearVelocity-n*480).Magnitude<.01)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn fast_ball_rebounds_on_cylinder_cap_side_and_rim() {
+        let (lua,_world,_sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local drum=Instance.new("Part",workspace)
+            drum.Shape=Enum.PartType.Cylinder
+            drum.Size=Vector3.new(4,2,2)
+            drum.Anchored=true
+            drum.CFrame=CFrame.new(0,30,0)*CFrame.Angles(.2,.4,.7)
+            local p=Instance.new("Part",workspace)
+            p.Shape=Enum.PartType.Ball
+            p.Size=Vector3.one*2
+            p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+            local axis=drum.CFrame.RightVector
+            local radial=drum.CFrame.UpVector
+            for _,case in {{axis*2,axis},{radial,radial},{axis*2+radial,(axis+radial).Unit}} do
+                local origin,n=drum.Position+case[1],case[2]
+                p.CFrame=CFrame.new(origin+n*4)
+                p.AssemblyLinearVelocity=-n*360
+                workspace:StepPhysics(1/60,{p})
+                assert((p.AssemblyLinearVelocity-n*360).Magnitude<.02,tostring(p.AssemblyLinearVelocity))
+                assert((p.Position-origin-n*4).Magnitude<.002,tostring(p.Position))
+            end
         "#).exec().unwrap();
     }
 
