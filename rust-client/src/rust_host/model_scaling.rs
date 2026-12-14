@@ -447,8 +447,11 @@ fn fields(ctx: &WorldRef, id: &str, root: &str) -> mlua::Result<Vec<Field>> {
                 };
                 match kind {
                     Some(5) => f.push(Field::new("Scale", Vector3)),
-                    Some(2 | 3 | 4 | 6) => {}
-                    _ => return Err(err("ScaleTo nonstandard mesh scaling is not implemented")),
+                    // Built-in mesh dimensions come from the resized parent.
+                    // Scale is its local multiplier, not a second size in studs.
+                    // Offset, like FileMesh.Offset, is a displacement in studs.
+                    Some(0..=4 | 6..=11) => {}
+                    _ => return Err(err("invalid MeshType")),
                 }
             }
             _ => {

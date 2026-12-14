@@ -125,7 +125,7 @@ fn callbacks_observe_complete_geometry_and_scaled_mass() {
 "#);
 }
 #[test]
-fn invalid_arguments_overflow_and_unsupported_geometry_are_atomic() {
+fn invalid_arguments_and_overflow_are_atomic() {
     run(r#"
  m.WorldPivot=CFrame.new();local a=part();local cf,sz=a.CFrame,a.Size
  for _,v in {0,-1,math.huge,0/0,"bad",{},false} do assert(not pcall(function() m:ScaleTo(v) end)) end
@@ -135,9 +135,24 @@ fn invalid_arguments_overflow_and_unsupported_geometry_are_atomic() {
  assert(not pcall(function() m:ScaleTo(1e38) end));assert(a.Size==sz and a.CFrame==cf and m:GetScale()==1)
  local animator=Instance.new("Animator",Instance.new("AnimationController",m))
  m:ScaleTo(2);assert(a.Size==sz*2 and m:GetScale()==2);m:ScaleTo(1);animator:Destroy()
- local mesh=Instance.new("SpecialMesh",a);mesh.MeshType=Enum.MeshType.Head
- assert(not pcall(function() m:ScaleTo(2) end));assert(a.Size==sz and m:GetScale()==1);mesh:Destroy()
  m:Destroy();m:ScaleTo(2);assert(m:GetScale()==2)
+"#);
+}
+#[test]
+fn special_mesh_keeps_primitive_multipliers_and_scales_offsets_and_file_geometry() {
+    run(r#"
+ local a=part(); local sz=a.Size
+ for _,kind in Enum.MeshType:GetEnumItems() do
+    local mesh=Instance.new("SpecialMesh",a);mesh.MeshType=kind
+    local scale,offset=Vector3.new(2,3,4),Vector3.new(-1,2,3)
+    mesh.Scale=scale;mesh.Offset=offset
+    for _,factor in {2,0.5,1} do
+       m:ScaleTo(factor)
+       assert(a.Size==sz*factor and mesh.Offset==offset*factor,kind.Name)
+       assert(mesh.Scale==scale*(kind==Enum.MeshType.FileMesh and factor or 1),kind.Name)
+    end
+    mesh:Destroy()
+ end
 "#);
 }
 #[test]
