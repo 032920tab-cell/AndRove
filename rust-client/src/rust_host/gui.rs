@@ -1834,6 +1834,15 @@ fn compute_box_uncached(
                 };
             }
         }
+    } else if matches!(ctx.borrow().nodes.class_name(id), Some("SurfaceGui" | "BillboardGui" | "AdGui")) {
+        // A point supplied directly to a non-screen layer is in its own
+        // canvas, not in the screen-space stack used for player input.
+        let [w,h] = read_vec2(ctx, id, "CanvasSize").or_else(|| {
+            let (x, y) = udim2(&world::get_property(ctx, id, "Size").ok()?)?;
+            let [w,h] = display.size.unwrap_or_default();
+            Some([x[0]*w+x[1], y[0]*h+y[1]])
+        }).unwrap_or_else(|| display.size.unwrap_or_default());
+        b = Box2 { w, h, scale: 1., attached: w > 0. && h > 0., ..Box2::default() };
     } else if fast_is_gui_object(ctx, id) {
         // Roblox (checked): an unparented GUI object measures nothing (TextBounds 0, 0).
         let Some(p) = parent(ctx, id) else {
@@ -4285,8 +4294,9 @@ fn gui_objects_at_position(
     id: &str,
     args: mlua::MultiValue,
 ) -> mlua::Result<mlua::MultiValue> {
-    if !class_is(ctx, id, "CoreGui") && !world::is_a(ctx, id, "BasePlayerGui") {
-        return Err(err("GetGuiObjectsAtPosition requires BasePlayerGui"));
+    let layer = world::is_a(ctx, id, "LayerCollector");
+    if !layer && !class_is(ctx, id, "CoreGui") && !world::is_a(ctx, id, "BasePlayerGui") {
+        return Err(err("GetGuiObjectsAtPosition requires a GUI root"));
     }
     let mut iter = args.into_iter();
     let (Some(arg0), Some(arg1), None) = (iter.next(), iter.next(), iter.next()) else {
@@ -4307,7 +4317,18 @@ fn gui_objects_at_position(
     let py = coord(&arg1)?;
     let disp = DisplayInfo::from_world(&ctx.borrow());
     let array = with_layout_scratch(|scratch| -> mlua::Result<mlua::Table> {
-        collect_layers(ctx, &[id.to_owned()], disp, Some([px, py]), scratch);
+        if layer {
+            if read_bool(ctx,id,"Enabled",true) {
+                let pass = GuiPass { display: disp, point: Some([px,py]), clip_rotated: clips_rotated_children(ctx) };
+                let screen = ScreenLayer { display_order: 0, screen_order: 0, z_behavior: read_enum(ctx,id,"ZIndexBehavior",0) };
+                collect_gui_hits(ctx, &shared_id_for(ctx,id), pass, scratch, screen, &GuiClip::default(), None, 1);
+                if screen.z_behavior != 1 {
+                    scratch.hits.sort_by_key(|hit| hit.global_z);
+                }
+            }
+        } else {
+            collect_layers(ctx, &[id.to_owned()], disp, Some([px, py]), scratch);
+        }
         // MAX_GUI is a transport limit, not a limit on the game's query.
         let array = lua.create_table_with_capacity(scratch.hits.len(), 0)?;
         for (index, hit) in scratch.hits.iter().rev().enumerate() {
@@ -5308,7 +5329,7 @@ pub fn install(lua: &mlua::Lua, ctx: &WorldRef) -> mlua::Result<()> {
     ] {
         world::register_method(ctx, "GuiService", name, gui_service_noop);
     }
-    for class_name in ["BasePlayerGui", "PlayerGui", "CoreGui"] {
+    for class_name in ["BasePlayerGui", "PlayerGui", "CoreGui", "LayerCollector"] {
         world::register_method(
             ctx,
             class_name,

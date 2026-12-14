@@ -38,6 +38,7 @@ pub(crate) mod hierarchy_events;
 pub(crate) mod humanoid_health;
 pub(crate) mod humanoid_state;
 mod seats;
+mod engine_methods;
 pub(crate) mod client_replication;
 pub mod idle;
 pub mod input;
@@ -157,6 +158,7 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     avatar::install(ctx);
     audio_attenuation::install(ctx);
     audio_wiring::install(ctx);
+    engine_methods::install(ctx);
     shared_tables::install(lua, ctx, shared_tables::SharedTableRegistry::default())?;
     lifecycle::install(lua, ctx)?;
     script_bytes::install(lua, ctx)?;

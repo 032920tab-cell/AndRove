@@ -38,6 +38,9 @@ const PORTS: &[(&str, Pins, Pins)] = &[
     ("AudioDeviceInput", &[], OUT),
     ("AudioListener", &[], OUT),
     ("AudioPlayer", &[], OUT),
+    ("AudioWindSynthesizer", &[], OUT),
+    ("VideoPlayer", &[], OUT),
+    ("VideoDisplay", IN, &[]),
     ("AudioTextToSpeech", &[], OUT),
     ("AudioAnalyzer", IN, &[]),
     ("AudioDeviceOutput", IN, &[]),
@@ -93,6 +96,13 @@ fn candidate(w: &World, wire: &str) -> Option<Edge> {
     }
     let (source, output) = endpoint(w, wire, true)?;
     let (target, input) = endpoint(w, wire, false)?;
+    // Only the video source supplies frames. Ordinary audio sources must
+    // not turn a video input into a connected wire.
+    if w.nodes.class_name(&target) == Some("VideoDisplay")
+        && w.nodes.class_name(&source) != Some("VideoPlayer")
+    {
+        return None;
+    }
     (source != target).then_some(Edge {
         source,
         output,
