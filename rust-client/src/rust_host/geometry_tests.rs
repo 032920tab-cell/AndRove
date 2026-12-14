@@ -671,6 +671,38 @@ fn query_groups_follow_edits_and_do_not_shadow_other_roots() -> mlua::Result<()>
 }
 
 #[test]
+fn raycast_rechecks_local_solid_and_query_flags_after_pose_edits() -> mlua::Result<()> {
+    let (lua, w) = spatial_test_world(vec![]);
+    lua.globals().set("ws", super::world::instance(&lua, &w, "ws")?)?;
+    lua.load(r#"
+        local a = Instance.new("Part", ws)
+        local b = Instance.new("Part", ws)
+        a.Size, b.Size = Vector3.new(4,4,4), Vector3.new(4,4,4)
+        a.Material, b.Material = Enum.Material.Wood, Enum.Material.Metal
+        a.CFrame, b.CFrame = CFrame.new(0,0,-6), CFrame.new(0,0,-12)
+        local opt = RaycastParams.new()
+        local function check(id, collide)
+            opt.RespectCanCollide = collide
+            local hit = ws:Raycast(Vector3.zero, Vector3.new(0,0,-20), opt)
+            assert(hit and hit.Instance == id and hit.Material == id.Material)
+        end
+        check(a, false)
+        a.CanCollide = false
+        check(a, false)
+        check(b, true)
+        a.CanQuery = false
+        a.Position = Vector3.new(0,0,-5)
+        check(b, false)
+        a.CanQuery = true
+        a.CanCollide = true
+        a.Material = Enum.Material.Glass
+        check(a, true)
+        a.Position = Vector3.new(0,0,-18)
+        check(b, false)
+    "#).exec()
+}
+
+#[test]
 fn raycast_group_changes_apply_to_the_very_next_query() -> mlua::Result<()> {
     let (lua, w) = spatial_test_world(vec![]);
     lua.globals().set("ws", super::world::instance(&lua, &w, "ws")?)?;

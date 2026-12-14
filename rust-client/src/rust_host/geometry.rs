@@ -1415,6 +1415,9 @@ const PREP_DEFAULT_GROUP: u8 = 8;
 // Stubs and materialized mesh parts use different group/shape readers.
 // Recheck shape on the first write that turns a stub into an overlay.
 const PREP_LOCAL: u8 = 16;
+// Only local, non-projected parts whose CanCollide is not false. Like
+// group and shape, this cannot change in a pose-only update.
+const PREP_SOLID: u8 = 32;
 
 const CLASS_TERRAIN: u8 = 0;
 const CLASS_PART: u8 = 1;
@@ -1463,12 +1466,13 @@ impl CachedPart {
                 self.flags = 0;
                 self.rot = None;
             }
-            RayPrep::Pose { pos, rot, is_identity, size, ext, shape, strict_shape, default_group, local } => {
+            RayPrep::Pose { pos, rot, is_identity, size, ext, shape, strict_shape, default_group, local, solid } => {
                 self.size = size;
                 self.shape = shape.unwrap_or(0);
                 self.strict_shape = strict_shape.and_then(|n| i8::try_from(n).ok()).unwrap_or(-1);
                 self.flags = PREP_POSE
                     | if local { PREP_LOCAL } else { 0 }
+                    | if solid { PREP_SOLID } else { 0 }
                     | if shape.is_some() { PREP_HAS_SHAPE } else { 0 }
                     | if default_group { PREP_DEFAULT_GROUP } else { 0 };
                 self.store_pose(pos, rot, is_identity, ext);
@@ -1520,6 +1524,7 @@ enum RayPrep {
         strict_shape: Option<i64>,
         default_group: bool,
         local: bool,
+        solid: bool,
     },
 }
 
@@ -1556,13 +1561,22 @@ impl RayCache {
             _ => {}
         }
         let local = world.nodes.is_materialized(id);
+        let mut solid = false;
+        let mut default_group = false;
         let parsed = if !local {
+            default_group = part_has_default_group_fast(world, id);
             world.nodes.projected(id).and_then(|proj| {
                 let server_owned = world.nodes.server_owned(id).unwrap_or(true);
                 read_projected_size_and_frame(world, proj, class_name, server_owned)
             })
         } else if world.nodes.projected(id).is_none() {
-            world.nodes.peek(id).and_then(|node| read_node_size_and_frame(world, node, class_name))
+            world.nodes.peek(id).and_then(|node| {
+                default_group = node_has_default_group(node);
+                solid = node.local_overrides.get("CanCollide")
+                    .or_else(|| node.properties.get("CanCollide"))
+                    .and_then(Json::as_bool) != Some(false);
+                read_node_size_and_frame(world, node, class_name)
+            })
         } else {
             world.nodes.with_node(id, |node| read_node_size_and_frame(world, node, class_name)).flatten()
         };
@@ -1581,8 +1595,9 @@ impl RayCache {
                 ext,
                 shape: read_part_shape_fast(world, id, part_class, ShapeMode::Lenient),
                 strict_shape: read_part_shape_fast(world, id, part_class, ShapeMode::Strict),
-                default_group: part_has_default_group_fast(world, id),
+                default_group,
                 local,
+                solid,
             },
         ))
     }
@@ -2114,16 +2129,20 @@ fn part_has_default_group_fast(world: &world::World, id: &str) -> bool {
         let Some(node) = world.nodes.peek(id) else {
             return true;
         };
-        if let Some(v) = node
-            .local_overrides
-            .get("CollisionGroup")
-            .or_else(|| node.properties.get("CollisionGroup"))
-        {
-            return v.as_str() == Some("Default");
-        }
-        return !node.properties.contains_key("CollisionGroupReplicate");
+        return node_has_default_group(node);
     }
     false
+}
+
+fn node_has_default_group(node: &world::Node) -> bool {
+    if let Some(v) = node
+        .local_overrides
+        .get("CollisionGroup")
+        .or_else(|| node.properties.get("CollisionGroup"))
+    {
+        return v.as_str() == Some("Default");
+    }
+    !node.properties.contains_key("CollisionGroupReplicate")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2649,6 +2668,8 @@ fn cast_ray_in_world(
     // winner; terrain cells and mesh overrides keep their exact values.
     type Hit<'a> = (f64, &'a str, [f64; 3], Option<Json>);
     let mut best: Option<Hit<'_>> = None;
+    let default_passes = cf.brute_force || (cf.groups.is_some()
+        && cf.default_mask & (1u32 << cf.query_id) != 0 && cf.query_mask & 1 != 0);
     let better = |distance: f64, id: &str, best: &Option<Hit<'_>>| -> bool {
         match best {
             None => true,
@@ -2689,7 +2710,14 @@ fn cast_ray_in_world(
                 if !in_root_fast(world, id, root, &mut membership, &mut root_work)? {
                     continue;
                 }
-                if !filtered_in_world(world, id, class_name(), &cf)? {
+                // A solid in Default already passes both CanCollide
+                // modes. Instance filters still depend on current parents.
+                let common = PREP_SOLID | PREP_DEFAULT_GROUP;
+                if default_passes && part.flags & common == common {
+                    if cf.has_instance_filters && !instance_passes_ancestor_filters(world, id, &cf) {
+                        continue;
+                    }
+                } else if !filtered_in_world(world, id, class_name(), &cf)? {
                     continue;
                 }
                 let delta = [
