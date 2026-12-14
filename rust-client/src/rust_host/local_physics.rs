@@ -5161,6 +5161,53 @@ pub(crate) fn relative_velocity(lua: &Lua, ctx: &world::WorldRef, id: &str) -> O
     Some(sub3(read_vec3_prop(ctx, &root, "AssemblyLinearVelocity")?, base))
 }
 
+/// Count parts, not roots. A weld to an anchor immobilizes the entire
+/// component; likewise only the solver root has a sleep record.
+pub(crate) fn awake_part_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str) -> i64 {
+    let graph = joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid).ok();
+    let w = ctx.borrow();
+    let state = lua.app_data_ref::<LocalPhysicsRef>();
+    let state = state.as_ref().and_then(|s| s.0.try_borrow().ok())
+        .filter(|s| s.world_uid == w.uid);
+    let awake = |id: &str| {
+        !state.as_ref().is_some_and(|st| st.sleeping.contains_key(id))
+            && matches!(world::get_property_from_world(&w, id, "Anchored"), Ok(Json::Bool(false)))
+    };
+    // Reuse a validated solver scan without rebuilding or evicting another
+    // WorldRoot's scene just to answer a read-only stats query.
+    let scan = state.as_ref().and_then(|s| s.scan.as_ref())
+        .filter(|s| s.root.as_ref() == workspace && s.current(&w));
+    let member = |id: &str| scan.map_or_else(
+        || in_world_root(&w, id, workspace),
+        |s| s.set.contains_key(id),
+    );
+    let mut covered = HashSet::<&str, foldhash::fast::RandomState>::default();
+    let mut component_count = |id: &str| {
+        if covered.contains(id) {
+            return 0;
+        }
+        if let Some((key, graph)) = graph.as_ref().and_then(|g|
+            g.incident.get_key_value(id).map(|(key, _)| (key.as_str(), g))) {
+            if let Ok(parts) = graph.connected_ids(key, &mut covered) {
+                return if awake(id) && parts.iter().all(|p| member(p) && awake(p)) {
+                    1 + parts.len() as i64
+                } else { 0 };
+            }
+        }
+        i64::from(awake(id))
+    };
+    if let Some(scan) = scan {
+        let mut terrain = scan.terrain.iter().copied().peekable();
+        scan.parts.iter().enumerate()
+            .filter(|(i, _)| terrain.next_if_eq(i).is_none())
+            .map(|(_, id)| component_count(id)).sum()
+    } else {
+        w.nodes.matching_class_ids(|cls| {
+            cls != "Terrain" && crate::engine_classes::static_class_is_a(cls, "BasePart")
+        }).filter(|id| member(id)).map(component_count).sum()
+    }
+}
+
 /// Snapshot of the most recent solver contacts for a live part. Validate
 /// membership again because callbacks can reparent or destroy either end.
 pub(crate) fn touching_parts(lua: &Lua, ctx: &world::WorldRef, id: &str) -> Vec<String> {
@@ -7136,6 +7183,39 @@ mod tests {
             workspace:StepPhysics(1/240)
             assert((p.Position-Vector3.new(.1,12,0)).Magnitude<.001,tostring(p.Position))
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn awake_count_tracks_sleep_wake_and_rigid_anchors() {
+        let (lua, ctx, sched) = setup_world(vec![]);
+        lua.load(r#"
+            local function box(x)
+                local p = Instance.new("Part",workspace)
+                p.Size = Vector3.one*2
+                p.Position = Vector3.new(x,3,0)
+                p.CustomPhysicalProperties = PhysicalProperties.new(1,.5,0)
+                return p
+            end
+            a,b = box(0),box(3)
+            local weld = Instance.new("WeldConstraint",a)
+            weld.Part0, weld.Part1 = a,b
+            assert(workspace:GetNumAwakeParts()==2)
+            b.Anchored = true
+            assert(workspace:GetNumAwakeParts()==0, "welded to anchor")
+            b.Anchored = false
+            local preview = Instance.new("WorldModel",workspace)
+            Instance.new("Part",preview)
+            assert(workspace:GetNumAwakeParts()==2, "preview leaked into workspace")
+            a.AssemblyLinearVelocity = -Vector3.yAxis
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,45,1./60.);
+        assert_eq!(ensure_state(&lua).borrow().sleeping.len(),1);
+        lua.load(r#"
+            assert(workspace:GetNumAwakeParts()==0, "sleeping assembly still counted")
+            a.AssemblyLinearVelocity = Vector3.yAxis*40
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,2,1./60.);
+        lua.load("assert(workspace:GetNumAwakeParts()==2, 'assembly did not wake')").exec().unwrap();
     }
 
     #[test]

@@ -39,7 +39,6 @@ const MAX_TELEPORT_STRING_BYTES: usize = 4096;
 const MAX_TELEPORT_DATA_BYTES: usize = 64 * 1024;
 const MAX_TELEPORT_PLAYERS: usize = 200;
 const MAX_TELEPORT_OPTIONS_DATA: usize = 256;
-const MAX_AWAKE_SCAN_NODES: usize = 50_000;
 const MAX_CLOSE_CALLBACKS: usize = 64;
 const MAX_MARKETPLACE_OVERRIDES: usize = 1024;
 const MAX_COLLISION_GROUPS: usize = 32;
@@ -7113,7 +7112,6 @@ fn stats_count_getter(_lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::
             world
                 .nodes
                 .matching_class_ids(|cls| crate::engine_classes::static_class_is_a(cls, "BasePart"))
-                .take(MAX_AWAKE_SCAN_NODES)
                 .filter(|part| world.nodes.is_live(part) && is_live_descendant_of(&world, part, &workspace))
                 .count()
         }
@@ -7177,29 +7175,7 @@ fn workspace_method(
             out.push_back(Value::Number(fps));
         }
         "GetNumAwakeParts" => {
-            let count = {
-                let world_ref = ctx.borrow();
-                let mut awake = 0i64;
-                for part_id in world_ref
-                    .nodes
-                    .matching_class_ids(|cls| {
-                        cls != "Terrain" && crate::engine_classes::static_class_is_a(cls, "BasePart")
-                    })
-                    .take(MAX_AWAKE_SCAN_NODES)
-                {
-                    if !world_ref.nodes.is_live(part_id)
-                        || !is_live_descendant_of(&world_ref, part_id, id)
-                    {
-                        continue;
-                    }
-                    if let Ok(Json::Bool(false)) =
-                        world::get_property_from_world(&world_ref, part_id, "Anchored")
-                    {
-                        awake += 1;
-                    }
-                }
-                awake
-            };
+            let count = crate::rust_host::frame_phases::local_physics::awake_part_count(lua, ctx, id);
             out.push_back(Value::Integer(count));
         }
         _ => return Err(expected("Workspace", method)),
