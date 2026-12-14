@@ -213,7 +213,8 @@ impl Runtime {
         }
         #[cfg(feature = "rust-host")]
         let mut parsed = {
-            let reply = self.vm.as_mut().unwrap().request_value(&command, world, mode != ReplyMode::Frame)?;
+            let known = if mode == ReplyMode::Frame { self.diagnostics.get("script_runtime") } else { None };
+            let reply = self.vm.as_mut().unwrap().request_value(&command, world, mode != ReplyMode::Frame, known)?;
             drop(command);
             reply
         };
@@ -1388,6 +1389,23 @@ mod tests {
                 "Thursday, 2 January 2020 03:04"
             ])
         );
+    }
+
+    #[test]
+    #[cfg(feature = "rust-host")]
+    fn unchanged_script_details_stay_available_when_internal_frames_omit_them() {
+        let mut runtime = Runtime::new(fixture(), 32).unwrap();
+        let status = runtime.poll().unwrap()["script_runtime"].clone();
+        assert!(status.is_object());
+        let frame = runtime.poll_with_budget(64).unwrap();
+        assert!(frame.get("script_runtime").is_none());
+        assert_eq!(runtime.summary()["diagnostics"]["script_runtime"], status);
+        assert_eq!(runtime.poll().unwrap()["script_runtime"], status);
+
+        // A driver with stale information must receive the current status.
+        runtime.diagnostics["script_runtime"] = Value::Null;
+        assert_eq!(runtime.poll_with_budget(64).unwrap()["script_runtime"], status);
+        assert_eq!(runtime.summary()["diagnostics"]["script_runtime"], status);
     }
 
     #[test]

@@ -188,7 +188,7 @@ impl Session {
         }
         let command: Json =
             serde_json::from_slice(input).map_err(|e| format!("invalid runtime request: {e}"))?;
-        let response = self.dispatch(&command, shared, true)?;
+        let response = self.dispatch(&command, shared, true, None)?;
         let bytes = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
         if bytes.len() > MAX_RESULT {
             return Err("persistent response exceeds 8 MiB".into());
@@ -203,7 +203,7 @@ impl Session {
         command: &Json,
         shared: Option<&SharedProjectedWorldView>,
     ) -> Result<Json, String> {
-        self.request_value(command, shared, true)
+        self.request_value(command, shared, true, None)
     }
 
     /// Mutation records and detailed scheduler reports are public reply
@@ -213,6 +213,7 @@ impl Session {
         command: &Json,
         shared: Option<&SharedProjectedWorldView>,
         export_mutations: bool,
+        known_status: Option<&Json>,
     ) -> Result<Json, String> {
         if !json_parser_depth(command, 128) {
             return Err("invalid runtime request: recursion limit exceeded".into());
@@ -220,7 +221,7 @@ impl Session {
         if !json_fits(command, MAX_REQUEST) {
             return Err("persistent request exceeds 608 MiB".into());
         }
-        let response = self.dispatch(command, shared, export_mutations)?;
+        let response = self.dispatch(command, shared, export_mutations, known_status)?;
         if !json_parser_depth(&response, 128) {
             return Err("invalid VM reply: recursion limit exceeded".into());
         }
@@ -235,6 +236,7 @@ impl Session {
         command: &Json,
         shared: Option<&SharedProjectedWorldView>,
         export_mutations: bool,
+        known_status: Option<&Json>,
     ) -> Result<Json, String> {
         let operation = command
             .get("op")
@@ -250,12 +252,12 @@ impl Session {
                 .and_then(Json::as_u64)
                 .unwrap_or(512);
             self.vm = Some(Vm::new(snapshot, memory, shared)?);
-            self.vm.as_mut().unwrap().request(command, shared, export_mutations)
+            self.vm.as_mut().unwrap().request(command, shared, export_mutations, None)
         } else {
             self.vm
                 .as_mut()
                 .ok_or("runtime is not initialized")?
-                .request(command, shared, export_mutations)
+                .request(command, shared, export_mutations, known_status)
         };
         let response = match result {
             Ok(response) => response,
@@ -528,6 +530,7 @@ impl Vm {
         command: &Json,
         shared: Option<&SharedProjectedWorldView>,
         export_mutations: bool,
+        known_status: Option<&Json>,
     ) -> Result<Json, String> {
         let op = command["op"]
             .as_str()
@@ -760,9 +763,9 @@ impl Vm {
         let received_changes = pending.iter().chain(received_changes).collect::<Vec<_>>();
         let mut response = if !export_mutations && !super::actors::has_live_vms(&self.lua) {
             let world = self.world.clone();
-            world::internal_frame(&world, || self.pump(budget, &received_changes, false))?
+            world::internal_frame(&world, || self.pump(budget, &received_changes, false, known_status))?
         } else {
-            self.pump(budget, &received_changes, export_mutations)?
+            self.pump(budget, &received_changes, export_mutations, known_status)?
         };
         response["far_nodes_pruned"] = json!(self.nodes_pruned);
         response["destroyed_forgotten"] = json!(self.destroyed_forgotten);
@@ -918,6 +921,7 @@ impl Vm {
         budget: u64,
         received_changes: &[&Json],
         export_mutations: bool,
+        known_status: Option<&Json>,
     ) -> Result<Json, String> {
         self.reserve_root_memory()?;
         if memory_diagnostics_enabled() {
@@ -979,8 +983,9 @@ impl Vm {
         .map_err(|e| e.to_string())?;
         self.stage_timings.entry("actors").or_default().observe(stage);
         let stage = Instant::now();
-        let script_status =
-            super::lifecycle::reconcile(&self.lua, &self.world).map_err(|e| e.to_string())?;
+        let script_status = super::lifecycle::reconcile_changed(
+            &self.lua, &self.world, if export_mutations { None } else { known_status },
+        ).map_err(|e| e.to_string())?;
         super::host_io_bindings::pump(&self.lua).map_err(|e| e.to_string())?;
         let client_replies =
             super::remotes::collect_client_invocations(&self.lua, &self.world, &self.scheduler)
@@ -1211,7 +1216,9 @@ impl Vm {
             response["signal_diagnostics"] = json!(signal_report);
         }
         response["idle_control"] = super::idle::report(&self.lua, Instant::now());
-        response["script_runtime"] = script_status;
+        if let Some(status) = script_status {
+            response["script_runtime"] = status;
+        }
         response["runtime_thread_integrity"] = thread_integrity;
         response["runtime_protected_integrity"] = protected_integrity;
         Ok(response)

@@ -136,12 +136,14 @@ impl Lifecycle {
     }
 
     fn status_json_cached(&mut self) -> Json {
-        if let Some(cached) = &self.cached_status {
-            return cached.clone();
+        self.status_ref().clone()
+    }
+
+    fn status_ref(&mut self) -> &Json {
+        if self.cached_status.is_none() {
+            self.cached_status = Some(status_json(self));
         }
-        let built = status_json(self);
-        self.cached_status = Some(built.clone());
-        built
+        self.cached_status.as_ref().unwrap()
     }
 }
 
@@ -2353,6 +2355,19 @@ pub(super) fn reconcile_only(lua: &Lua, ctx: &WorldRef) -> Result<()> {
     reconcile_scripts(lua, ctx).map(drop)
 }
 
+/// The in-process driver already owns its last successfully observed
+/// status. Only a matching value can be omitted from an internal reply.
+pub(super) fn reconcile_changed(
+    lua: &Lua,
+    ctx: &WorldRef,
+    known: Option<&Json>,
+) -> Result<Option<Json>> {
+    let state = reconcile_scripts(lua, ctx)?;
+    let mut state = state.borrow_mut();
+    let current = state.status_ref();
+    Ok((known != Some(current)).then(|| current.clone()))
+}
+
 fn reconcile_scripts(lua: &Lua, ctx: &WorldRef) -> Result<Rc<RefCell<Lifecycle>>> {
     let state = lua
         .app_data_ref::<Rc<RefCell<Lifecycle>>>()
@@ -2770,6 +2785,8 @@ mod reconcile_fast_path_tests {
         assert!(lifecycle.borrow().cached_status.is_none());
         let status = reconcile(&lua, &world).unwrap();
         assert_eq!(status["running"], 1);
+        assert_eq!(reconcile_changed(&lua, &world, Some(&status)).unwrap(), None);
+        assert_eq!(reconcile_changed(&lua, &world, None).unwrap().as_ref(), Some(&status));
         assert_eq!(lifecycle.borrow().reconcile_scan_count, 1);
 
         // Repeated idle frames must hit the fast path without rescanning world nodes,
@@ -2782,6 +2799,9 @@ mod reconcile_fast_path_tests {
         );
         reconcile_only(&lua, &world).unwrap();
         assert!(lifecycle.borrow().cached_status.is_none());
+        let finished = reconcile_changed(&lua, &world, Some(&status)).unwrap().unwrap();
+        assert_eq!(finished["completed"], 1);
+        assert_eq!(reconcile_changed(&lua, &world, Some(&finished)).unwrap(), None);
         for _ in 0..32 {
             let s = reconcile(&lua, &world).unwrap();
             assert_eq!(s["completed"], 1);
