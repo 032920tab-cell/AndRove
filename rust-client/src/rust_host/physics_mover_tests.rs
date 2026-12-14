@@ -35,6 +35,92 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn automatic_torsion_wakes_on_misalignment_and_converges_under_damping() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 0
+        local p = Instance.new("Part",workspace)
+        p.Anchored, p.CanCollide = true,false
+        q = Instance.new("Part",workspace)
+        q.CanCollide = false
+        q.Size = Vector3.new(2,2,2)
+        q.CustomPhysicalProperties = PhysicalProperties.new(1,0,0)
+        q.Position = Vector3.new(5,50,0)
+        local a = Instance.new("Attachment",p)
+        local b = Instance.new("Attachment",q)
+        b.CFrame = CFrame.Angles(0,0,math.pi/2)
+        spring = Instance.new("TorsionSpringConstraint",workspace)
+        spring.Attachment0, spring.Attachment1 = a,b
+        spring.Stiffness, spring.Damping = 400,90
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1. / 60.);
+    lua.load("assert(q.AssemblyAngularVelocity.Z < 0 and spring.CurrentAngle > 80)").exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 90, 1. / 60.);
+    lua.load(r#"
+        assert(spring.CurrentAngle < .1, tostring(spring.CurrentAngle))
+        assert(q.AssemblyAngularVelocity.Magnitude < .01)
+        assert(q.Position == Vector3.new(5,50,0))
+    "#).exec().unwrap();
+}
+
+#[test]
+fn torsion_spring_caps_opposite_torques_without_pinning_positions() {
+    run(r#"
+        local q,b = body(10)
+        b.CFrame = CFrame.Angles(0,0,math.pi/2)
+        local joint = Instance.new("TorsionSpringConstraint",workspace)
+        joint.Attachment0, joint.Attachment1 = a,b
+        joint.Stiffness, joint.Damping, joint.MaxTorque = 1000,0,32
+        step()
+        near(p.AssemblyAngularVelocity,v(0,0,.1))
+        near(q.AssemblyAngularVelocity,v(0,0,-.1))
+        near(q.Position-p.Position,v(10,0,0))
+        assert(joint.CurrentAngle < 90 and joint.CurrentAngle > 89, tostring(joint.CurrentAngle))
+        joint.Enabled = false
+        step()
+        near(p.AssemblyAngularVelocity,v(0,0,.1))
+    "#);
+}
+
+#[test]
+fn torsion_spring_limits_secondary_axes_and_rebounds_only_outward() {
+    run(r#"
+        p.Anchored = true
+        local q,b = body(5)
+        local joint = Instance.new("TorsionSpringConstraint",workspace)
+        joint.Attachment0, joint.Attachment1 = a,b
+        joint.MaxTorque, joint.LimitsEnabled = 0,true
+        joint.MaxAngle, joint.Restitution = 30,.5
+        b.CFrame = CFrame.Angles(math.pi/3,0,0)
+        q.AssemblyAngularVelocity = v(2,0,0)
+        step()
+        near(q.AssemblyAngularVelocity,v(-1,0,0))
+        assert(joint.CurrentAngle <= 30.001 and joint.CurrentAngle > 28)
+        q.CFrame = CFrame.new(5,50,0)
+        q.AssemblyAngularVelocity = v(-2,0,0)
+        step()
+        near(q.AssemblyAngularVelocity,v(-2,0,0))
+    "#);
+}
+
+#[test]
+fn torsion_spring_damps_swing_but_not_axial_spin() {
+    run(r#"
+        p.Anchored = true
+        local q,b = body(6)
+        local joint = Instance.new("TorsionSpringConstraint",workspace)
+        joint.Attachment0, joint.Attachment1 = a,b
+        joint.Stiffness, joint.Damping = 0,1000
+        q.AssemblyAngularVelocity = v(0,2,0)
+        step()
+        near(q.AssemblyAngularVelocity,v(0,2,0))
+        q.AssemblyAngularVelocity = v(0,0,2)
+        step()
+        assert(q.AssemblyAngularVelocity.Z > 0 and q.AssemblyAngularVelocity.Z < 1)
+    "#);
+}
+
+#[test]
 fn plane_constraint_uses_first_axis_and_allows_sliding_and_spinning() {
     run(r#"
         local q,b = body(4)

@@ -24,6 +24,8 @@ use std::{
 mod physics_angular;
 #[path = "physics_line.rs"]
 mod physics_line;
+#[path = "physics_torsion.rs"]
+mod torsion;
 #[path = "physics_winch.rs"]
 mod physics_winch;
 #[path = "physics_socket.rs"]
@@ -96,6 +98,7 @@ const MOVER_CLASSES: &[&str] = &[
 ];
 
 const MECHANICAL_CONSTRAINT_CLASSES: &[&str] = &[
+    "TorsionSpringConstraint",
     "PlaneConstraint",
     "BallSocketConstraint",
     "LineForce",
@@ -1792,6 +1795,7 @@ fn mechanical_constraint_wants_wake(
     let delta = sub3(p1, p0);
     let dist = len3(delta);
     match cls {
+        "TorsionSpringConstraint" => torsion::Spring::read(ctx, id).wants_wake(&r0, &r1),
         "PlaneConstraint" => dot3(delta, col0(&r0)).abs() > 1.0e-4,
         "BallSocketConstraint" => dist > 1.0e-4
             || physics_socket::Socket::read(ctx, id).wants_wake(&r0, &r1),
@@ -2051,6 +2055,7 @@ enum ConstraintEndpoint {
 
 #[derive(Clone)]
 enum ConstraintKind {
+    Torsion(torsion::Spring),
     Plane,
     Socket(physics_socket::Socket),
     Line(physics_line::Line),
@@ -2907,7 +2912,8 @@ fn run_simulation(
             assemblies[i].walk = None;
         }
         let both = match mc.kind {
-            ConstraintKind::Plane | ConstraintKind::Socket(_) | ConstraintKind::Rope { winch: Some(_), .. } => true,
+            ConstraintKind::Plane | ConstraintKind::Socket(_) | ConstraintKind::Torsion(_)
+            | ConstraintKind::Rope { winch: Some(_), .. } => true,
             ConstraintKind::Line(line) if !line.centered => line.reaction,
             _ => continue,
         };
@@ -3956,6 +3962,7 @@ fn build_mechanical_constraint_spec(
     }
 
     let kind = match cls {
+        "TorsionSpringConstraint" => ConstraintKind::Torsion(torsion::Spring::read(ctx, id)),
         "PlaneConstraint" => ConstraintKind::Plane,
         "BallSocketConstraint" => ConstraintKind::Socket(physics_socket::Socket::read(ctx, id)),
         "LineForce" => {
@@ -4169,6 +4176,10 @@ fn apply_constraint_actuators(
     assemblies: &mut [SimulatedAssembly],
     h: f64,
 ) {
+    if let ConstraintKind::Torsion(spring) = mc.kind {
+        spring.apply(mc, assemblies, h);
+        return;
+    }
     if let ConstraintKind::Socket(socket) = mc.kind {
         socket.damp(mc, assemblies, h);
         return;
@@ -4473,6 +4484,7 @@ fn project_mechanical_constraint(
     assemblies: &mut [SimulatedAssembly],
 ) {
     match mc.kind {
+        ConstraintKind::Torsion(spring) => spring.project(mc, assemblies),
         ConstraintKind::Plane => project_plane(mc, assemblies),
         ConstraintKind::Socket(socket) => socket.project(mc, assemblies),
         ConstraintKind::Line(_) => {}
@@ -4762,6 +4774,10 @@ fn update_constraint_telemetry(
     let delta = sub3(p1, p0);
     match mc.kind {
         ConstraintKind::Plane | ConstraintKind::Line(_) | ConstraintKind::Socket(_) => {}
+        ConstraintKind::Torsion(_) => {
+            let deg = torsion::angle(&r0, &r1).to_degrees();
+            let _ = world::set_engine_property(ctx, &mc.id, "CurrentAngle", json!(deg), None);
+        }
         ConstraintKind::Spring { .. } => {
             let _ = world::set_engine_property(ctx, &mc.id, "CurrentLength", json!(len3(delta)), None);
         }

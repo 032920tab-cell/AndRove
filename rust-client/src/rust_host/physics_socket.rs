@@ -70,7 +70,7 @@ impl Socket {
             let (_, r1, ..) = eval_endpoint(&mc.ep1, bodies);
             let (axis, angle) = swing(&r0, &r1);
             if angle > max {
-                self.limit(mc, bodies, axis, angle - max);
+                Self::limit(mc, bodies, axis, angle - max, self.restitution);
             }
         }
         if let Some((lo, hi)) = self.twist {
@@ -79,18 +79,18 @@ impl Socket {
             let angle = twist(&r0, &r1);
             let correction = angle - angle.clamp(lo, hi);
             if correction.abs() > 1e-10 {
-                self.limit(mc, bodies, col0(&r1), correction);
+                Self::limit(mc, bodies, col0(&r1), correction, self.restitution);
             }
         }
         pin(mc, bodies);
     }
 
-    fn limit(
-        self,
+    pub(super) fn limit(
         mc: &MechanicalConstraintSpec,
         bodies: &mut [SimulatedAssembly],
         axis: [f64; 3],
         error: f64,
+        restitution: f64,
     ) {
         let (a, b) = (mc.ep0.body(), mc.ep1.body());
         let response = |id: Option<usize>| id.map_or(0., |i| dot3(axis, bodies[i].spin(axis)));
@@ -103,7 +103,7 @@ impl Socket {
         let rate = speed(b) - speed(a);
         // Only an outward velocity should bounce off a stop.
         let impulse = if rate * error > 0. {
-            rate * (1. + self.restitution) / sum
+            rate * (1. + restitution) / sum
         } else {
             0.
         };
