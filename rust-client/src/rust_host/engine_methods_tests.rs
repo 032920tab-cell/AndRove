@@ -379,3 +379,47 @@ fn session_results_follow_the_current_world() -> Result<()> {
     )
     .exec()
 }
+
+#[test]
+fn local_interactions_do_not_imply_consent_or_purchases() -> Result<()> {
+    use serde_json::json;
+    let (lua, w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    super::world::set_engine_property(&w, "player", "UserId", json!(11), None)?;
+    w.borrow_mut().snapshot["client_api"] = json!({"productScore":{"2":50},"subscription":{"11":{"plan":{"IsSubscribed":false,"IsRenewing":false}}}});
+    lua.load(r#"
+        local p=game.Players.LocalPlayer
+        local gui=game:GetService("GuiService")
+        local id=gui:SendNotification({Title="Test",Text="One"})
+        assert(gui:DismissNotification(id) and not gui:DismissNotification(id))
+        local ads=game:GetService("AdService")
+        local reward=ads:CreateAdRewardFromDevProductId(200)
+        assert(typeof(reward)=="AdReward" and reward.DeveloperProductId==200)
+        assert(not ads:GetCampaignEligibilityAsync("event").IsEligible)
+        assert(ads:GetAdAvailabilityNowAsync(Enum.AdFormat.RewardedVideo).AdAvailabilityResult==Enum.AdAvailabilityResult.DeviceIneligible)
+        local a=game:GetService("AvatarEditorService")
+        a.PromptAllowInventoryReadAccessCompleted:Connect(function(result) permission=result end)
+        a:PromptAllowInventoryReadAccess()
+        local m=game:GetService("MarketplaceService")
+        m.PromptBulkPurchaseFinished:Connect(function(p,status,result) purchase=status end)
+        m:PromptBulkPurchase(p,{{Id="100",Type="Asset"}},{})
+        local ranked=m:RankProductsAsync({{Id=1},{Id=2},{Id=3}})
+        assert(ranked[1].Id==2 and ranked[2].Id==1 and ranked[3].Id==3)
+        assert(m:GetUserSubscriptionStatusAsync(p,"plan").IsSubscribed==false)
+        local log=game:GetService("AnalyticsService")
+        log:LogCustomEvent(p,"picked",2,{kind="fruit"})
+        log:LogProgressionStartEvent(p,"intro",1)
+        assert(not pcall(log.LogProgressionStartEvent,log,p,"intro",0))
+    "#).exec()?;
+    tick(&lua, &s);
+    lua.load("assert(permission==Enum.AvatarPromptResult.PermissionDenied and purchase==Enum.MarketplaceBulkPurchasePromptStatus.Aborted)").exec()?;
+    let w = w.borrow();
+    let events = w.effects.get("client_analytics").unwrap();
+    assert_eq!(events[0]["fields"]["kind"], "fruit");
+    assert_eq!(events.as_array().unwrap().len(), 2);
+    assert!(w
+        .effects
+        .get("remote_server_events")
+        .is_none_or(|events| events.as_array().unwrap().is_empty()));
+    Ok(())
+}

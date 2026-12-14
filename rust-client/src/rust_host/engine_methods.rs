@@ -45,6 +45,96 @@ type Methods = &'static [(&'static str, &'static [&'static str])];
 pub(super) fn install(ctx: &WorldRef) {
     local_methods(
         ctx,
+        "Rove.Interactions",
+        include_str!("service_interactions.luau"),
+        &[
+            (
+                "AdService",
+                &[
+                    "GetAdAvailabilityNowAsync",
+                    "GetCampaignEligibilityAsync",
+                    "RegisterAdOpportunityAsync",
+                    "RegisterDisclosureButton",
+                    "RegisterImpressionSource",
+                    "UnregisterAdOpportunity",
+                ],
+            ),
+            (
+                "AnalyticsService",
+                &[
+                    "GetDurationLoggerTimestamp",
+                    "LogCustomEvent",
+                    "LogEconomyEvent",
+                    "LogFunnelStepEvent",
+                    "LogJourneyEvent",
+                    "LogOnboardingFunnelStepEvent",
+                    "LogProgressionCompleteEvent",
+                    "LogProgressionEvent",
+                    "LogProgressionFailEvent",
+                    "LogProgressionStartEvent",
+                ],
+            ),
+            (
+                "ExperienceNotificationService",
+                &["CanPromptOptInAsync", "PromptOptIn"],
+            ),
+            (
+                "MarketplaceService",
+                &[
+                    "CanUsersTransferRobuxAsync",
+                    "GetPassOwnershipAsync",
+                    "GetRobloxSubscriptionDetailsAsync",
+                    "GetSubscriptionProductInfoAsync",
+                    "GetUserSubscriptionDetailsAsync",
+                    "GetUserSubscriptionPaymentHistoryAsync",
+                    "GetUserSubscriptionStatusAsync",
+                    "OpenShop",
+                    "PromptBulkPurchase",
+                    "PromptCancelSubscription",
+                    "PromptRobloxSubscriptionPurchase",
+                    "PromptVIPServerPurchase",
+                    "RankProductsAsync",
+                    "RecommendTopProductsAsync",
+                ],
+            ),
+            ("Player", &["PromptAgeCheck"]),
+            (
+                "GuiService",
+                &[
+                    "CloseInspectMenu",
+                    "DismissNotification",
+                    "InspectPlayerFromHumanoidDescription",
+                    "InspectPlayerFromUserId",
+                    "SendNotification",
+                ],
+            ),
+            (
+                "SocialService",
+                &[
+                    "PromptFeedbackSubmissionAsync",
+                    "PromptLinkSharingAsync",
+                    "PromptPhoneBook",
+                    "PromptRsvpToEventAsync",
+                ],
+            ),
+            ("TeleportService", &["PromptExperienceDetailsAsync"]),
+            ("GroupService", &["PromptJoinAsync"]),
+            (
+                "AvatarEditorService",
+                &[
+                    "PromptAllowInventoryReadAccess",
+                    "PromptCreateOutfit",
+                    "PromptDeleteOutfit",
+                    "PromptRenameOutfit",
+                    "PromptSaveAvatar",
+                    "PromptSetFavorite",
+                    "PromptUpdateOutfit",
+                ],
+            ),
+        ],
+    );
+    local_methods(
+        ctx,
         "Rove.SessionViews",
         include_str!("session_views.luau"),
         &[
@@ -336,6 +426,7 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
         state,
         lua.create_function(make_object)?,
         facts::reader(lua, ctx)?,
+        facts::output(lua, ctx)?,
     ))?;
     lua.set_named_registry_value(slot, &table)?;
     Ok(table)

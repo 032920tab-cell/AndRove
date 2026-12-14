@@ -5,6 +5,49 @@ use super::*;
 use crate::rust_host::{compat_members, services, web_lookup};
 use serde_json::{json, Value as Json};
 
+struct AdReward(i64);
+impl mlua::UserData for AdReward {
+    fn add_fields<F: mlua::UserDataFields<Self>>(f: &mut F) {
+        f.add_meta_field("__type", "AdReward");
+        f.add_field_method_get("DeveloperProductId", |_, v| Ok(v.0));
+    }
+}
+
+// Bounded local effects for headless clients. This is not a transaction
+// queue. No prompt here can spend money or change an account.
+pub(super) fn output(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
+    let weak = std::rc::Rc::downgrade(ctx);
+    lua.create_function(move |lua, (kind, data): (String, Table)| {
+        let ctx = weak
+            .upgrade()
+            .ok_or_else(|| mlua::Error::runtime("world released"))?;
+        let key = match kind.as_str() {
+            "analytics" => "client_analytics",
+            "ui" => "client_ui",
+            _ => return Err(mlua::Error::runtime("Unknown effect")),
+        };
+        let row = values::to_json(lua, &Value::Table(data))?;
+        if serde_json::to_vec(&row)
+            .map_err(mlua::Error::external)?
+            .len()
+            > 8192
+        {
+            return Err(mlua::Error::runtime("Client event too large"));
+        }
+        if ctx
+            .borrow()
+            .effects
+            .get(key)
+            .and_then(Json::as_array)
+            .is_some_and(|items| items.len() >= 64)
+        {
+            return Ok(false);
+        }
+        world::emit(&ctx, key, row);
+        Ok(true)
+    })
+}
+
 pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
     let weak = std::rc::Rc::downgrade(ctx);
     lua.create_function(
@@ -60,6 +103,24 @@ fn player_data(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> Result<Mul
 }
 
 pub(super) fn install(ctx: &WorldRef) {
+    world::register_method(
+        ctx,
+        "AdService",
+        "CreateAdRewardFromDevProductId",
+        |lua, _, _, args| {
+            let id = match args.front() {
+                Some(Value::Integer(i)) => *i,
+                Some(Value::Number(x)) => *x as i64,
+                _ => 0,
+            };
+            if id <= 0 {
+                return Err(mlua::Error::runtime("Expected a positive product id"));
+            }
+            Ok(MultiValue::from_vec(vec![Value::UserData(
+                lua.create_userdata(AdReward(id))?,
+            )]))
+        },
+    );
     world::register_method(ctx, "Player", "GetData", player_data);
     world::register_method(ctx, "PlayerData", "GetPlayer", |lua, ctx, id, _| {
         let owner = world::stored_property(ctx, id, "__Player").and_then(|v| world::ref_id(&v));
