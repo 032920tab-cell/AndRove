@@ -11,6 +11,28 @@ mod facts;
 // Keep payloads in Lua user values so cycles between callbacks and their
 // containing service results can be collected by the VM.
 struct ServiceObject;
+struct Pages;
+impl mlua::UserData for Pages {
+    fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field("__type", "Instance");
+    }
+    fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_function(
+            mlua::MetaMethod::Index,
+            |_, (obj, key): (mlua::AnyUserData, String)| {
+                obj.user_value::<Table>()?.raw_get::<Value>(key)
+            },
+        );
+        methods.add_meta_function(mlua::MetaMethod::ToString, |_, obj: mlua::AnyUserData| {
+            obj.user_value::<Table>()?.raw_get::<String>("ClassName")
+        });
+    }
+}
+fn make_pages(lua: &Lua, data: Table) -> Result<mlua::AnyUserData> {
+    let object = lua.create_userdata(Pages)?;
+    object.set_user_value(data)?;
+    Ok(object)
+}
 impl mlua::UserData for ServiceObject {
     fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
         fields.add_meta_field("__type", "Object");
@@ -42,6 +64,9 @@ fn run_tests(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<Val
 
 type Methods = &'static [(&'static str, &'static [&'static str])];
 
+fn catalog(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<Value>> {
+    library(lua, ctx, "Rove.Catalog", include_str!("catalog.luau"))?.raw_get(key)
+}
 fn generate(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<Value>> {
     library(
         lua,
@@ -53,6 +78,48 @@ fn generate(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<Valu
 }
 
 pub(super) fn install(ctx: &WorldRef) {
+    local_methods(
+        ctx,
+        "Rove.Catalog",
+        include_str!("catalog.luau"),
+        &[
+            ("GroupService", &["GetAlliesAsync", "GetEnemiesAsync"]),
+            (
+                "AvatarEditorService",
+                &[
+                    "GetBatchItemDetailsAsync",
+                    "GetBundlesByAssetIdAsync",
+                    "GetFavoriteAsync",
+                    "GetHeadShapesAsync",
+                    "GetInventoryAsync",
+                    "GetItemDetailsAsync",
+                    "GetOutfitDetailsAsync",
+                    "GetOutfitsAsync",
+                    "GetRecommendedAssetsAsync",
+                    "GetRecommendedBundlesAsync",
+                ],
+            ),
+            (
+                "AssetService",
+                &[
+                    "GetBundleDetailsAsync",
+                    "SearchAudioAsync",
+                    "GetAudioMetadataAsync",
+                    "GetAssetIdsForPackageAsync",
+                ],
+            ),
+            (
+                "InsertService",
+                &["GetFreeModelsAsync", "GetFreeDecalsAsync"],
+            ),
+        ],
+    );
+    world::register_class_keyed_getter(
+        ctx,
+        "Players",
+        "CreateHumanoidModelFromUserIdAsync",
+        catalog,
+    );
     local_methods(
         ctx,
         "Rove.Assembly",
@@ -454,6 +521,7 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
         lua.create_function(make_object)?,
         facts::reader(lua, ctx)?,
         facts::output(lua, ctx)?,
+        lua.create_function(make_pages)?,
     ))?;
     lua.set_named_registry_value(slot, &table)?;
     Ok(table)

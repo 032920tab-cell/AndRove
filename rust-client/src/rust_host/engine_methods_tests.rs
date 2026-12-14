@@ -492,3 +492,78 @@ fn generator_caches_by_parameters_and_keeps_last_good_result() -> Result<()> {
     )
     .exec()
 }
+
+#[test]
+fn catalog_pages_filter_copy_and_guard_inventory() -> Result<()> {
+    let (lua, w) = setup()?;
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({
+        "audioCatalog":[{"Title":"Violin","Duration":4},{"Title":"Cello","Duration":8},{"Title":"Bass","Duration":2},{"Title":"Piano","Duration":1}],
+        "items":{"2":{"Id":2,"Name":"Jacket"}},
+        "bundles":{"3":{"Id":3},"5":{"Id":5}},
+        "bundlesByAsset":{"2":[3,5]},
+        "freeModels":[{"Name":"Airplane","Id":44}],
+        "allies":{"456":[{"Id":789}]}
+    });
+    lua.load(
+        r#"
+        local p=Instance.new("AudioSearchParams")
+        p.MaxPageSize=1
+        p.MaxDuration=5
+        p.SearchKeyword="i"
+        p.SortType=Enum.AudioSortType.ShortestToLongest
+        local data=assets:SearchAudioAsync(p)
+        assert(typeof(data)=="Instance" and data:IsA("AudioPages") and not data.IsFinished)
+        assert(data:GetCurrentPage()[1].Title=="Piano")
+        data:GetCurrentPage()[1].Title="wrong"
+        assert(data:GetCurrentPage()[1].Title=="Piano")
+        data:AdvanceToNextPageAsync()
+        assert(data.IsFinished and data:GetCurrentPage()[1].Title=="Violin")
+        local a=game:GetService("AvatarEditorService")
+        assert(a:GetBatchItemDetailsAsync({2},Enum.AvatarItemType.Asset)[1].Name=="Jacket")
+        local page=a:GetBundlesByAssetIdAsync(2,1)
+        assert(not page.IsFinished and page:GetCurrentPage()[1].Id==3)
+        page:AdvanceToNextPageAsync()
+        assert(page.IsFinished and page:GetCurrentPage()[1].Id==5)
+        assert(not pcall(a.GetInventoryAsync,a,{Enum.AvatarAssetType.Hat}))
+        assert(game:GetService("GroupService"):GetAlliesAsync(456):GetCurrentPage()[1].Id==789)
+        assert(game:GetService("InsertService"):GetFreeModelsAsync("plane",0)[1].Results[1].Id==44)
+    "#,
+    )
+    .exec()?;
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({
+        "inventoryAccess":true,"inventory":[{"AssetType":"Hat","Id":123},{"AssetType":"Shirt","Id":124}],
+        "outfits":[{"Source":"Created","Type":"Avatar","Id":1},{"Source":"Purchased","Type":"Shoes","Id":3}]
+    });
+    lua.load(
+        r#"
+        local a=game:GetService("AvatarEditorService")
+        local items=a:GetInventoryAsync({Enum.AvatarAssetType.Hat}):GetCurrentPage()
+        assert(#items==1 and items[1].Id==123)
+        local outfits=a:GetOutfitsAsync(Enum.OutfitSource.Purchased):GetCurrentPage()
+        assert(#outfits==1 and outfits[1].Id==3)
+    "#,
+    )
+    .exec()
+}
+
+#[test]
+fn appearance_lookup_builds_a_rig_and_preserves_multiple_roles() -> Result<()> {
+    let (lua, w) = setup()?;
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({
+        "groupRoles":{"10":{"data":[{"group":{"id":77},"roles":[{"name":"Builder","rank":1,"id":3},{"name":"Artist","rank":5,"id":12},{"name":"Private","rank":99,"id":9,"isPublic":false}]}]}},
+        "appearance":{"10":{"bodyColor3s":{"headColor3":"ff0000"},"scales":{"height":0.96},"assets":[],"playerAvatarType":"R6"}},
+        "outfitAvatar":{"8":{"assets":[{"id":222,"assetType":{"id":11}}],"scales":{"width":0.8}}}
+    });
+    lua.load(r#"
+        local g=game:GetService("GroupService")
+        local roles=g:GetRolesInGroupAsync(10,77)
+        assert(roles.IsMember and #roles.Roles==2 and roles.Roles[1].Name=="Artist")
+        assert(not g:GetRolesInGroupAsync(10,99).IsMember)
+        local players=game:GetService("Players")
+        assert(players:GetCharacterAppearanceInfoAsync(10).bodyColor3s.headColor3==Color3.new(1,0,0))
+        local d=players:GetHumanoidDescriptionFromOutfitIdAsync(8)
+        assert(d.Shirt==222 and math.abs(d.WidthScale-0.8)<0.001)
+        local rig=players:CreateHumanoidModelFromUserIdAsync(10)
+        assert(rig.Humanoid.RigType==Enum.HumanoidRigType.R6 and rig.Head.Color==Color3.new(1,0,0))
+    "#).exec()
+}

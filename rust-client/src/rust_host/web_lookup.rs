@@ -418,10 +418,13 @@ fn user_id_from_name(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::
 /// unparented HumanoidDescription, with its scales, body colors, body parts,
 /// clothing, animations and accessories, and the BodyPartDescription and
 /// AccessoryDescription children Roblox gives it (checked on a server).
-fn humanoid_description_from_user_id(_: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<Start> {
+fn humanoid_description_from_user_id(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<Start> {
     let user = integer(&args, 0, "GetHumanoidDescriptionFromUserId", "userId")?;
     if user <= 0 {
         return Err(err("Players:GetHumanoidDescriptionFromUserId() got invalid userId"));
+    }
+    if let Some(data) = appearance_queries::session(ctx, "appearance", user) {
+        return Ok(Start::Ready(values(vec![humanoid_description(lua, ctx, &data)?])));
     }
     let weak = Rc::downgrade(ctx);
     Ok(Start::Fetch(
@@ -432,6 +435,9 @@ fn humanoid_description_from_user_id(_: &Lua, ctx: &WorldRef, _: &str, args: Mul
         }),
     ))
 }
+
+#[path = "appearance_queries.rs"]
+mod appearance_queries;
 
 /// The HumanoidDescription property, or the accessory type, an avatar asset
 /// type fills (Roblox's AssetType ids).
@@ -493,7 +499,7 @@ fn enum_json(kind: &str, name: &str) -> Json {
 
 fn color3_hex(text: Option<&str>) -> Option<Json> {
     let text = text?.trim_start_matches('#');
-    if text.len() != 6 {
+    if text.len() != 6 || !text.is_ascii() {
         return None;
     }
     let channel = |i: usize| u8::from_str_radix(&text[i..i + 2], 16).ok().map(|v| v as f64 / 255.0);
@@ -608,6 +614,9 @@ const METHODS: &[(&str, &str, Starter)] = &[
     ("Players", "GetHumanoidDescriptionFromUserId", humanoid_description_from_user_id),
     ("Players", "GetHumanoidDescriptionFromUserIdAsync", humanoid_description_from_user_id),
     ("Player", "IsInGroupAsync", is_in_group),
+    ("Players", "GetCharacterAppearanceInfoAsync", appearance_queries::appearance),
+    ("Players", "GetHumanoidDescriptionFromOutfitIdAsync", appearance_queries::outfit),
+    ("GroupService", "GetRolesInGroupAsync", appearance_queries::roles),
 ];
 
 macro_rules! getter {
@@ -629,6 +638,9 @@ getter!(get_4, 4);
 getter!(get_5, 5);
 getter!(get_6, 6);
 getter!(get_7, 7);
+getter!(get_8, 8);
+getter!(get_9, 9);
+getter!(get_10, 10);
 
 /// True for methods answered here; plain method registrations for these are
 /// skipped so the yielding version is the one scripts get.
@@ -637,7 +649,7 @@ pub(super) fn handles(class: &str, name: &str) -> bool {
 }
 
 pub(super) fn install(ctx: &WorldRef) {
-    let getters: [world::Getter; 8] = [get_0, get_1, get_2, get_3, get_4, get_5, get_6, get_7];
+    let getters: [world::Getter; 11] = [get_0, get_1, get_2, get_3, get_4, get_5, get_6, get_7, get_8, get_9, get_10];
     for ((_, name, _), getter) in METHODS.iter().zip(getters) {
         world::register_getter(ctx, name, getter);
     }

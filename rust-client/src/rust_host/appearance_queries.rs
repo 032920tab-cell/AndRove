@@ -1,0 +1,132 @@
+//! Reuse the ordinary, public lookup driver and its coalescing and deadlines.
+//! Session fixtures take precedence so offline replay does not require HTTP.
+use super::*;
+use mlua::{LuaSerdeExt, Result};
+use serde_json::json;
+
+pub(super) fn session(ctx: &WorldRef, topic: &str, id: i64) -> Option<Json> {
+    ctx.borrow()
+        .snapshot
+        .get("client_api")?
+        .get(topic)?
+        .get(id.to_string())
+        .cloned()
+}
+
+fn positive(args: &MultiValue, index: usize, name: &str) -> Result<i64> {
+    let n = integer(args, index, "lookup", name)?;
+    if n <= 0 || n > 9_007_199_254_740_991 {
+        return Err(err(format!("invalid {name}")));
+    }
+    Ok(n)
+}
+
+fn lookup(lua: &Lua, data: Option<Json>, url: String, finish: Finish) -> Result<Start> {
+    if let Some(data) = data {
+        return Ok(Start::Ready(finish(lua, &data)?));
+    }
+    Ok(Start::Fetch(Request::Get(url), finish))
+}
+
+pub(super) fn appearance(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Start> {
+    let id = positive(&args, 0, "userId")?;
+    lookup(
+        lua,
+        session(ctx, "appearance", id),
+        format!("https://avatar.roblox.com/v2/avatar/users/{id}/avatar"),
+        Rc::new(|lua, json| {
+            let row = lua.create_table()?;
+            for key in [
+                "assets",
+                "bodyColors",
+                "bodyColor3s",
+                "defaultPantsApplied",
+                "defaultShirtApplied",
+                "emotes",
+                "playerAvatarType",
+                "scales",
+            ] {
+                if let Some(value) = json.get(key) {
+                    row.raw_set(key, lua.to_value(value)?)?;
+                }
+            }
+            if let Some(colors) = json.get("bodyColor3s").and_then(Json::as_object) {
+                let palette = lua.create_table()?;
+                for (k, v) in colors {
+                    if let Some(c) = color3_hex(v.as_str().filter(|s| s.is_ascii())) {
+                        palette
+                            .raw_set(k.as_str(), crate::rust_host::values::from_json(lua, &c)?)?;
+                    }
+                }
+                row.raw_set("bodyColor3s", palette)?;
+            }
+            Ok(values(vec![Value::Table(row)]))
+        }),
+    )
+}
+
+pub(super) fn outfit(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Start> {
+    let id = positive(&args, 0, "outfitId")?;
+    let weak = Rc::downgrade(ctx);
+    lookup(
+        lua,
+        session(ctx, "outfitAvatar", id),
+        format!("https://avatar.roblox.com/v1/outfits/{id}/details"),
+        Rc::new(move |lua, json| {
+            let ctx = weak.upgrade().ok_or_else(|| err("world released"))?;
+            if !json.get("assets").is_some_and(Json::is_array) {
+                return Err(err("Invalid outfit details"));
+            }
+            Ok(values(vec![humanoid_description(lua, &ctx, json)?]))
+        }),
+    )
+}
+
+pub(super) fn roles(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Start> {
+    let user = positive(&args, 0, "userId")?;
+    let group = positive(&args, 1, "groupId")?;
+    let parse: Finish = Rc::new(move |lua, json| {
+        let mut roles = Vec::new();
+        for item in json
+            .get("data")
+            .and_then(Json::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if item.pointer("/group/id").and_then(Json::as_i64) != Some(group) {
+                continue;
+            }
+            for entry in item.get("role").into_iter().chain(
+                item.get("roles")
+                    .and_then(Json::as_array)
+                    .into_iter()
+                    .flatten(),
+            ) {
+                let (Some(rank), Some(id), Some(name)) = (
+                    entry.get("rank").and_then(Json::as_i64),
+                    entry.get("id").and_then(Json::as_i64),
+                    entry.get("name").and_then(Json::as_str),
+                ) else {
+                    continue;
+                };
+                if !(1..=255).contains(&rank) || entry.get("isPublic") == Some(&Json::Bool(false)) {
+                    continue;
+                }
+                roles.push((rank, id, name));
+            }
+        }
+        roles.sort_unstable_by_key(|r| (std::cmp::Reverse(r.0), r.1));
+        roles.dedup_by_key(|r| r.1);
+        let entries: Vec<_> = roles
+            .iter()
+            .map(|(rank, id, name)| json!({"Rank":rank,"Id":id,"Name":name}))
+            .collect();
+        Ok(values(vec![lua.to_value(
+            &json!({"IsMember":!entries.is_empty(),"Roles":entries}),
+        )?]))
+    });
+    if let Some(data) = session(ctx, "groupRoles", user) {
+        return Ok(Start::Ready(parse(lua, &data)?));
+    }
+    Ok(Start::Fetch(group_roles_request(user), parse))
+}
