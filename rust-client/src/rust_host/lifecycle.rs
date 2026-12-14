@@ -450,7 +450,7 @@ fn is_engine_global(name: &str) -> bool {
         | "NumberRange" | "NumberSequence" | "NumberSequenceKeypoint" | "OverlapParams"
         | "PathWaypoint" | "Path2DControlPoint" | "PhysicalProperties" | "Random" | "Ray" | "RaycastParams" | "Rect"
         | "Region3" | "Region3int16" | "RotationCurveKey" | "SharedTable" | "TweenInfo" | "UDim" | "UDim2"
-        | "Vector2" | "Vector2int16" | "Vector3" | "Vector3int16"
+        | "User" | "Vector2" | "Vector2int16" | "Vector3" | "Vector3int16"
         | "game" | "workspace" | "settings" | "UserSettings" | "shared"
         | "require" | "task" | "time" | "tick" | "elapsedTime" | "wait" | "spawn" | "delay"
         // Roblox's script globals also include these; libraries like Janitor

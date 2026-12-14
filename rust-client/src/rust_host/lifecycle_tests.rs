@@ -294,6 +294,21 @@ fn script_environment_has_roblox_proxy_and_metatable_globals() {
 }
 
 #[test]
+fn client_scripts_have_scoped_user_constructors() {
+    // Use full engine bindings. The tiny session() fixture in this file
+    // deliberately does not install the datatype constructors.
+    let (lua, world) = crate::rust_host::editable_tests::setup().unwrap();
+    crate::rust_host::world::set_engine_property(&world, "game", "GameId", json!(71), None).unwrap();
+    let env = super::script_environment(&lua, mlua::Value::Nil).unwrap();
+    lua.load(r#"
+        local user = User.fromId(619)
+        assert(typeof(user) == "User" and user.Id == 619 and user.DomainId == game.GameId)
+        assert(User.fromString(user:ToString()) == user)
+        assert(not pcall(function() User.fromId = nil end))
+    "#).set_environment(env).exec().unwrap();
+}
+
+#[test]
 fn engine_service_globals_follow_late_world_refreshes() {
     let snapshot = json!({
         "nodes":[

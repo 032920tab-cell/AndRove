@@ -244,7 +244,7 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
         "ColorSequenceKeypoint", "Ray", "Region3", "Region3int16", "Vector2int16", "Vector3int16",
         "PhysicalProperties", "Faces", "Axes", "DateTime", "Font", "OverlapParams", "RaycastParams",
         "PathWaypoint", "Path2DControlPoint", "CatalogSearchParams", "DockWidgetPluginGuiInfo",
-        "FloatCurveKey", "RotationCurveKey", "Content", "ValueCurveKey", "SecurityCapabilities", "SharedTable",
+        "FloatCurveKey", "RotationCurveKey", "Content", "ValueCurveKey", "SecurityCapabilities", "SharedTable", "User",
     ];
     let mut envs = vec![globals.clone()];
     if let Ok(getrenv) = globals.get::<mlua::Function>("getrenv") {
