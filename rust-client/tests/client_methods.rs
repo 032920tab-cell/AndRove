@@ -54,6 +54,48 @@ impl headless_luau::rust_host::client_data::Provider for LocalCatalog {
 }
 
 #[test]
+fn marketplace_metadata_separates_targets_and_scopes_developer_products() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    let data = json!({
+        "productInfo":{
+            "Asset":{"42":{"Name":"Cap","AssetId":42,"ProductId":123,"PriceInRobux":20,
+                "Creator":{"CreatorType":"Group","Id":7,"Name":"Studio","Extra":"hidden"},
+                "IsForSale":true,"Owned":true,"Extra":1},"43":{"AssetId":42,"Name":"Wrong"}},
+            "Bundle":{"42":{"Name":"Outfit","TargetId":42}},
+            "Subscription":{"42":{"Name":"Club","TargetId":42}},
+            "GamePass":{"42":{"Name":"Pass","AssetId":901,"ProductId":321},
+                "43":{"Name":"Wrong","InfoType":"Bundle"}}
+        },
+        "developerProducts":{"12":[{"ProductId":42,"Name":"Paint","PriceInRobux":3},
+            {"ProductId":43,"Name":"Other","UniverseId":99}]}
+    });
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(data)))).unwrap();
+    run(&mut vm, r#"
+        local m=game:GetService("MarketplaceService")
+        local t=Enum.InfoType
+        local a=m:GetProductInfo(42)
+        assert(a.Name=="Cap" and a.AssetId==42 and a.ProductId==123 and a.PriceInRobux==20)
+        assert(a.IsForSale and a.Owned==nil and a.Extra==nil and a.Creator.Extra==nil)
+        a.Creator.Name="changed"
+        assert(m:GetProductInfoAsync(42,t.Asset).Creator.Name=="Studio")
+        local pass=m:GetProductInfo(42,t.GamePass)
+        assert(pass.Name=="Pass" and pass.AssetId==901 and pass.TargetId==42)
+        assert(m:GetProductInfoAsync(42,t.Bundle).Name=="Outfit")
+        assert(m:GetProductInfo(42,t.Subscription).Name=="Club")
+        assert(m:GetProductInfoAsync(42,t.Product).Name=="Paint")
+        assert(not pcall(m.GetProductInfo,m,43,t.Asset))
+        assert(not pcall(m.GetProductInfo,m,43,t.GamePass))
+        assert(not pcall(m.GetProductInfoAsync,m,43,t.Product))
+    "#);
+    vm.patch_client_data(json!({"productInfo":{"Asset":{"42":{"Name":"Updated"}}}})).unwrap();
+    run(&mut vm, r#"
+        local m=game:GetService("MarketplaceService")
+        assert(m:GetProductInfoAsync(42).Name=="Updated")
+        assert(not pcall(m.GetProductInfo,m,42,Enum.InfoType.Bundle))
+    "#);
+}
+
+#[test]
 fn catalog_search_filters_sorts_and_freezes_host_results() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     let mut items: Vec<_> = (1..=12).map(|id| json!({

@@ -29,6 +29,8 @@ pub trait Provider: 'static {
     /// and `freeDecals` return Creator Store asset/creator records; these
     /// catalogs are unkeyed so searches stay local. `audioMetadata` takes
     /// a decimal asset ID and returns a single Creator Store record.
+    /// `productInfo` uses the InfoType name and decimal target ID as key
+    /// and subkey. Return a public MarketplaceService product dictionary.
     fn lookup(&self, query: Query<'_>) -> Option<Value>;
 }
 struct Installed(Box<dyn Provider>);
@@ -96,6 +98,7 @@ pub(super) fn lookup(
         | "friendPages"
         | "gamePlaces"
         | "developerProducts"
+        | "productInfo"
         | "friendsWhoPlayed"
         | "joinData"
         | "deviceCamera"

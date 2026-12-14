@@ -308,6 +308,8 @@ type PhysicsServiceStates =
 
 #[path = "service_pages.rs"]
 mod service_pages;
+#[path = "product_info.rs"]
+mod product_info;
 
 fn chat_set_bubble_chat_settings(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     if !matches!(args.front(), Some(Value::Table(_))) {
@@ -7654,6 +7656,7 @@ fn marketplace_service_method(
                 )));
             }
             let asset_id = nonnegative_i64_arg(values.first(), method, "assetId")?;
+            let mut kind = String::from("Asset");
             if let Some(info_type_val) = values.get(1) {
                 match info_type_val {
                     Value::Nil => {}
@@ -7664,6 +7667,7 @@ fn marketplace_service_method(
                                 "{method} infoType must be an Enum.InfoType item"
                             )));
                         }
+                        kind = super::enums::enum_item_name(ud)?;
                     }
                     _ => {
                         return Err(mlua::Error::RuntimeError(format!(
@@ -7672,6 +7676,11 @@ fn marketplace_service_method(
                     }
                 }
             }
+            if let Some(info) = product_info::lookup(lua, ctx, &kind, asset_id)? {
+                return Ok(MultiValue::from_vec(vec![Value::Table(info)]));
+            }
+            // Preserve the standalone service's legacy fallback only when
+            // no matching metadata source was supplied.
             let creator = lua.create_table_with_capacity(0, 4)?;
             creator.raw_set("Id", 1i64)?;
             creator.raw_set("Name", "Roblox")?;
