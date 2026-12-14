@@ -483,10 +483,16 @@ impl Shapes {
 // Translations are measured from the root. Each member may limit the
 // same movement, but only the nearest face (or tied faces) is touched.
 #[derive(Clone, Copy)]
-pub(super) struct AxisHit {
+pub(super) struct AxisPatch {
     pub(super) index: usize,
     pub(super) member: usize,
     pub(super) point: [f64; 3],
+    pub(super) area: f64,
+}
+
+pub(super) struct AxisHit {
+    pub(super) first: AxisPatch,
+    pub(super) ties: Vec<AxisPatch>,
 }
 
 impl Shapes {
@@ -504,7 +510,7 @@ impl Shapes {
     ) -> (f64, Option<AxisHit>) {
         let mark = summaries.as_deref().map_or(0, summaries::Frame::mark);
         let mut next = body.pos[AXIS] + delta;
-        let mut surface = None;
+        let mut surface: Option<AxisHit> = None;
         let mut hits = SweepContacts::default();
         let mut path = [0.; 3];
         path[AXIS] = delta;
@@ -622,11 +628,20 @@ impl Shapes {
                 } else {
                     next.max(candidate)
                 };
-                surface = Some(AxisHit {
+                let patch = AxisPatch {
                     index,
                     member: p.index,
                     point: face.point,
-                });
+                    area: face.area,
+                };
+                if let Some(hit) = surface.as_mut().filter(|_| !closer) {
+                    hit.ties.push(patch);
+                } else {
+                    surface = Some(AxisHit {
+                        first: patch,
+                        ties: Vec::new(),
+                    });
+                }
             }
         };
         if body.compound() {

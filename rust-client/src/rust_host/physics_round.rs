@@ -236,6 +236,7 @@ impl Sweep {
             world_extents(&body.rot, body.collision_half())
         };
         body.floor_index = None;
+        body.other_supports = None;
         body.resting_on = None;
         body.grounded = false;
         self.rows.push((index, body.contact_bounds()));

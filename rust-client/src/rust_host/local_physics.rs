@@ -211,6 +211,7 @@ struct LocalPhysicsState {
 
 struct SleepingBody {
     support: Box<str>,
+    other_supports: Option<Rc<[Arc<str>]>>,
     humanoid: Option<String>,
     bounds: Aabb3,
 }
@@ -1100,6 +1101,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
     }
     for (root, body) in &state.sleeping {
         if known && !changed.contains(root.as_str()) && !changed.contains(body.support.as_ref())
+            && !body.other_supports.as_ref().is_some_and(|ids| ids.iter().any(|id| changed.contains(id)))
             && body.humanoid.as_ref().is_none_or(|id| !changed.contains(id.as_str()))
             && (same_hierarchy || (in_world_root(&w, root, workspace)
                 && in_world_root(&w, &body.support, workspace)))
@@ -2362,6 +2364,7 @@ struct SimulatedAssembly {
     can_touch: bool,
     grounded: bool,
     floor_index: Option<usize>,
+    other_supports: Option<Rc<[Arc<str>]>>,
     resting_on: Option<usize>,
     was_grounded: bool,
     humanoid_flying: bool,
@@ -2956,6 +2959,7 @@ fn run_simulation(
             can_touch: root_can_touch,
             grounded: was_grounded,
             floor_index: None,
+            other_supports: None,
             resting_on: None,
             was_grounded,
             humanoid_flying,
@@ -3325,9 +3329,11 @@ fn run_simulation(
                     old.support.as_ref() == support && old.humanoid == asm.humanoid_id
                 }) {
                     old.bounds = bounds;
+                    old.other_supports = asm.other_supports.clone();
                 } else {
                     st.sleeping.insert(asm.root_id.to_string(), SleepingBody {
                         support: support.into(),
+                        other_supports: asm.other_supports.clone(),
                         humanoid: asm.humanoid_id.clone(),
                         bounds,
                     });
@@ -3676,6 +3682,7 @@ fn integrate_assembly(
     let ext = world_extents(&asm.rot, asm.collision_half());
     asm.step_extents = ext;
     asm.floor_index = None;
+    asm.other_supports = None;
     asm.resting_on = None;
     if asm.walk.is_some() {
         nearby.advance(ctx, asm, colliders, no_collide, h, substep_contacts, summaries);
@@ -3701,9 +3708,12 @@ fn integrate_assembly(
     asm.grounded = false;
     if let Some(hit) = hit {
         if pre_vy <= 0. {
-            asm.floor_index = Some(hit.index);
+            asm.floor_index = Some(hit.first.index);
+            if !hit.ties.is_empty() {
+                asm.other_supports = Some(hit.ties.iter().map(|p|colliders.get(p.index).id.clone()).collect());
+            }
         }
-        let bounce = axis_response(ctx, asm, hit, 1, colliders.get(hit.index), surface_rows);
+        let bounce = axis_response(ctx, asm, hit, 1, colliders, surface_rows);
         asm.grounded = pre_vy <= 0. && !bounce;
     }
 
@@ -3719,7 +3729,7 @@ fn integrate_assembly(
         };
         asm.pos[axis] = position;
         if let Some(hit) = hit {
-            axis_response(ctx, asm, hit, axis, colliders.get(hit.index), surface_rows);
+            axis_response(ctx, asm, hit, axis, colliders, surface_rows);
         }
     }
 }
@@ -3731,31 +3741,44 @@ fn axis_response(
     body: &mut SimulatedAssembly,
     hit: compound::AxisHit,
     axis: usize,
-    col: &StaticCollider,
+    colliders: Colliders<'_>,
     surfaces: &[SurfaceProps],
 ) -> bool {
     let speed = body.lin_vel[axis];
     body.lin_vel[axis] = 0.;
-    if body.humanoid_id.is_some() { return false; }
-    let material = if body.compound() {
-        read_surface_props(ctx, &body.members[hit.member].id)
-    } else {
-        body.surface
-    };
-    let (mu, elasticity) = combine_surface_props(material, col.surface(surfaces));
-    let bounce = if speed.abs() > BOUNCE_VELOCITY_THRESHOLD { elasticity } else { 0. };
-    body.lin_vel[axis] = -speed * bounce;
-    if mu > 0. && !body.horizontal_drive && speed != 0. {
-        let surface = summaries::Motion::fixed(ctx, col).at(hit.point);
-        let mut slip = sub3(surface, body.lin_vel);
-        slip[axis] = 0.;
-        let magnitude = len3(slip);
-        if magnitude > 1e-9 {
-            let budget = mu * (1. + bounce) * speed.abs();
-            body.lin_vel = add3(body.lin_vel, scale3(slip, (budget / magnitude).min(1.)));
+    if body.humanoid_id.is_some() || speed == 0. { return false; }
+
+    // Each patch gets a share of the load. Evaluate slip against the same
+    // incoming velocity for every patch so opposing belts cancel at a seam.
+    let mut weight = 0.;
+    let mut response = [0.; 3];
+    for patch in std::iter::once(hit.first).chain(hit.ties) {
+        let col = colliders.get(patch.index);
+        let material = if body.compound() {
+            read_surface_props(ctx, &body.members[patch.member].id)
+        } else {
+            body.surface
+        };
+        let (mu, elasticity) = combine_surface_props(material, col.surface(surfaces));
+        let bounce = if speed.abs() > BOUNCE_VELOCITY_THRESHOLD { elasticity } else { 0. };
+        let mut change = [0.; 3];
+        if mu > 0. && !body.horizontal_drive {
+            let surface = summaries::Motion::fixed(ctx, col).at(patch.point);
+            let mut slip = sub3(surface, body.lin_vel);
+            slip[axis] = 0.;
+            let magnitude = len3(slip);
+            if magnitude > 1e-9 {
+                let budget = mu * (1. + bounce) * speed.abs();
+                change = scale3(slip, (budget / magnitude).min(1.));
+            }
         }
+        change[axis] = -speed * bounce;
+        let area = patch.area.max(1e-12);
+        weight += area;
+        response = add3(response, scale3(change, area));
     }
-    bounce > 0.
+    body.lin_vel = add3(body.lin_vel, scale3(response, 1. / weight));
+    body.lin_vel[axis] != 0.
 }
 
 #[inline]
@@ -6911,6 +6934,69 @@ mod tests {
             p.AssemblyLinearVelocity=Vector3.new(24,-1,0)
             workspace:StepPhysics(1/240)
             assert((p.Position-Vector3.new(.1,12,0)).Magnitude<.001,tostring(p.Position))
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn sleeping_box_watches_both_halves_of_a_split_floor() {
+        let (lua,ctx,sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=120
+            belts={}
+            boxes={}
+            for i=1,2 do
+                local center=Vector3.yAxis*(i*40)
+                for j=1,2 do
+                    local belt=Instance.new("Part",workspace)
+                    belt.Anchored=true
+                    belt.CanTouch=false
+                    belt.Size=Vector3.new(20,2,20)
+                    belt.Position=center+Vector3.new(if j==1 then -10 else 10,-1,0)
+                    if i==j then belts[i]=belt end
+                end
+                local box=Instance.new("Part",workspace)
+                box.Size=Vector3.new(4,2,4)
+                box.CustomPhysicalProperties=PhysicalProperties.new(1,.5,0)
+                box.Position=center+Vector3.yAxis*3
+                box.AssemblyLinearVelocity=-Vector3.yAxis
+                boxes[i]=box
+            end
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,35,1./60.);
+        assert_eq!(ensure_state(&lua).borrow().sleeping.len(),2);
+        lua.load("for _,belt in belts do belt.AssemblyLinearVelocity=Vector3.zAxis*10 end").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,1,1./60.);
+        lua.load(r#"
+            for i,box in boxes do
+                assert(math.abs(box.AssemblyLinearVelocity.Z-.5)<.001,i..": "..tostring(box.AssemblyLinearVelocity))
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn split_conveyors_share_traction_by_contact_area() {
+        let (lua,_ctx,_sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=120
+            for i,x in {0,0,1,1,-1,-1} do
+                local center=Vector3.yAxis*(i*40)
+                for _,dir in {1,-1} do
+                    local side=if i%2==1 then dir else -dir
+                    local belt=Instance.new("Part",workspace)
+                    belt.Anchored=true
+                    belt.Size=Vector3.new(20,2,20)
+                    belt.Position=center+Vector3.new(10*side,-1,0)
+                    belt.AssemblyLinearVelocity=Vector3.zAxis*(side*10)
+                end
+                local box=Instance.new("Part",workspace)
+                box.Size=Vector3.new(4,2,4)
+                box.CustomPhysicalProperties=PhysicalProperties.new(1,.5,0)
+                box.Position=center+Vector3.new(x,1,0)
+                workspace:StepPhysics(1/60,{box})
+                local v=box.AssemblyLinearVelocity
+                assert(math.abs(v.Z-x*.5)<.001,i..": "..tostring(v))
+                assert(math.abs(box.Position.Z-x/120)<.001)
+            end
         "#).exec().unwrap();
     }
 
