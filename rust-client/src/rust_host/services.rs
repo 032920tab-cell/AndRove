@@ -226,8 +226,12 @@ struct SoundServiceState {
 type SoundServiceStates =
     Rc<RefCell<HashMap<usize, (Weak<RefCell<world::World>>, SoundServiceState)>>>;
 
+#[path = "teleport_feedback.rs"]
+mod teleport_feedback;
+
 #[derive(Default)]
 struct TeleportServiceState {
+    feedback: teleport_feedback::Feedback,
     settings: HashMap<String, Json>,
     arriving_gui: Option<String>,
     arrival_data: Option<Json>,
@@ -643,6 +647,7 @@ fn world_key(ctx: &WorldRef) -> usize {
 
 /// Pump delayed local Debris destruction from the host's world tick.
 pub fn tick(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    teleport_feedback::deliver(lua, ctx)?;
     let _ = ensure_log_listener(lua, ctx);
     let Some(queues) = lua.app_data_ref::<DebrisQueues>().map(|queues| queues.clone()) else {
         return Ok(());
@@ -6577,8 +6582,16 @@ fn record_teleport_request_and_notify(
     ctx: &WorldRef,
     place_id: i64,
     spawn_name: Option<&str>,
-    request: Json,
+    mut request: Json,
 ) -> mlua::Result<()> {
+    let local = resolve_teleport_local_player_id(ctx);
+    let addressed = local.filter(|id| {
+        request["player_id"].as_str().is_none_or(|target| target == id)
+            && request["player_ids"].as_array().is_none_or(|ids| ids.iter().any(|target| target.as_str() == Some(id)))
+    });
+    if let Some(player) = &addressed {
+        teleport_feedback::track(lua, ctx, &mut request, player, place_id, spawn_name);
+    }
     {
         let mut world = ctx.borrow_mut();
         let entry = world
@@ -6593,7 +6606,7 @@ fn record_teleport_request_and_notify(
         }
         list.push(request);
     }
-    if let Some(lp_id) = resolve_teleport_local_player_id(ctx) {
+    if let Some(lp_id) = addressed {
         if lua.app_data_ref::<super::signals::SignalHubRef>().is_some() {
             let can_fire = super::signals::has_receivers(lua, ctx, &lp_id, "OnTeleport")?
                 && lua.app_data_ref::<super::scheduler::SchedulerRef>().is_some();

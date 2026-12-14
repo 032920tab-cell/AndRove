@@ -54,6 +54,72 @@ impl headless_luau::rust_host::client_data::Provider for LocalCatalog {
 }
 
 #[test]
+fn teleport_feedback_expires_old_requests_and_stays_in_its_world() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    let reply = vm.call(json!({"op":"execute","timeout_ms":500,"source":r#"
+        local ts=game:GetService("TeleportService")
+        ts.TeleportInitFailed:Connect(function(player,result,message,place,opts)
+            assert(opts.ServerInstanceId=="demo" and opts:GetTeleportData()==false)
+            handled=place
+        end)
+        ts:TeleportToPlaceInstance(100,"demo",nil,nil,false)
+    "#})).unwrap();
+    successful(&reply).unwrap();
+    let id=reply["teleport_requests"][0]["request_id"].as_u64().unwrap();
+    let mut other=Runtime::new(snapshot(),32).unwrap();
+    assert!(!other.report_teleport_failure(id,"Failure","wrong world").unwrap());
+    assert!(vm.report_teleport_failure(id,"Failure","offline").unwrap());
+    call(&mut vm,json!({"op":"poll","timeout_ms":100}));
+    run(&mut vm,"assert(handled==100)");
+    let reply=vm.call(json!({"op":"execute","timeout_ms":500,"source":r#"
+        local ts=game:GetService("TeleportService")
+        for i=1,64 do ts:Teleport(i) end
+    "#})).unwrap();
+    successful(&reply).unwrap();
+    let oldest=reply["teleport_requests"][0]["request_id"].as_u64().unwrap();
+    run(&mut vm,"game:GetService('TeleportService'):Teleport(65)");
+    assert!(!vm.report_teleport_failure(oldest,"Failure","expired").unwrap());
+}
+
+#[test]
+fn teleport_failure_matches_original_request_and_is_delivered_once() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    let reply = vm.call(json!({"op":"execute","timeout_ms":500,"source":r#"
+        local ts=game:GetService("TeleportService")
+        local p=game.Players.LocalPlayer
+        failed={}
+        states={}
+        p.OnTeleport:Connect(function(state,place,spawn)
+            if state==Enum.TeleportState.Failed then table.insert(states,{place,spawn}) end
+        end)
+        ts.TeleportInitFailed:Connect(function(player,result,message,place,opts)
+            assert(player==p and opts:IsA("TeleportOptions") and opts.Parent==nil)
+            table.insert(failed,{result.Name,message,place,opts:GetTeleportData().stage})
+        end)
+        local data={stage=3}
+        ts:TeleportToSpawnByName(100,"Lobby",p,data)
+        data.stage=5
+        ts:Teleport(200,p,data)
+    "#})).unwrap();
+    successful(&reply).unwrap();
+    let requests = reply["teleport_requests"].as_array().unwrap();
+    let first = requests[0]["request_id"].as_u64().unwrap();
+    let second = requests[1]["request_id"].as_u64().unwrap();
+    assert_ne!(first,second);
+    assert!(vm.report_teleport_failure(first,"Success","").is_err());
+    assert!(vm.report_teleport_failure(second,"GameFull","full").unwrap());
+    assert!(!vm.report_teleport_failure(second,"Failure","duplicate").unwrap());
+    assert!(vm.report_teleport_failure(first,"GameEnded","closed").unwrap());
+    call(&mut vm,json!({"op":"poll","timeout_ms":100}));
+    run(&mut vm,r#"
+        assert(#failed==2 and #states==2)
+        assert(table.concat(failed[1],":")=="GameFull:full:200:5")
+        assert(table.concat(failed[2],":")=="GameEnded:closed:100:3")
+        assert(states[1][1]==200 and states[2][2]=="Lobby")
+    "#);
+}
+
+#[test]
 fn arrival_provider_seeds_only_the_current_world_once() {
     let mut initial = snapshot();
     initial["nodes"].as_array_mut().unwrap().push(json!({

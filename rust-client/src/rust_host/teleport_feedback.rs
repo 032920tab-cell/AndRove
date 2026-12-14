@@ -1,0 +1,174 @@
+//! Offline host feedback. Keep only local retry metadata, never server access codes.
+use super::*;
+use crate::{
+    runtime_owner::Runtime,
+    rust_host::{enums, signals},
+};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
+struct Pending {
+    id: u64,
+    player: String,
+    place: i64,
+    spawn: String,
+    data: Option<Json>,
+    instance: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct Feedback(VecDeque<Pending>);
+struct Failure(Pending, String, String);
+#[derive(Default)]
+struct Reports(VecDeque<Failure>);
+
+pub(super) fn track(
+    lua: &Lua,
+    ctx: &WorldRef,
+    request: &mut Json,
+    player: &str,
+    place: i64,
+    spawn: Option<&str>,
+) {
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    request["request_id"] = json!(id);
+    let item = Pending {
+        id,
+        player: player.into(),
+        place,
+        spawn: spawn.unwrap_or_default().into(),
+        data: request
+            .get("teleport_data")
+            .filter(|v| !v.is_null())
+            .cloned(),
+        instance: request["job_id"]
+            .as_str()
+            .filter(|s| s.len() <= MAX_TELEPORT_STRING_BYTES)
+            .map(str::to_owned),
+    };
+    with_teleport_service_state(lua, ctx, |state| {
+        let queue = &mut state.feedback.0;
+        if queue.len() == MAX_TELEPORT_REQUESTS {
+            queue.pop_front();
+        }
+        queue.push_back(item);
+    });
+}
+
+impl Runtime {
+    /// Report a client-visible failure for a local teleport_requests effect.
+    /// False means the request is unknown, expired or already consumed.
+    /// Delivery is deferred to the next world tick, outside the host callback.
+    pub fn report_teleport_failure(
+        &mut self,
+        id: u64,
+        result: &str,
+        message: &str,
+    ) -> Result<bool, String> {
+        if !matches!(
+            result,
+            "Failure"
+                | "GameNotFound"
+                | "GameEnded"
+                | "GameFull"
+                | "Unauthorized"
+                | "Flooded"
+                | "IsTeleporting"
+        ) || message.len() > MAX_TELEPORT_STRING_BYTES
+            || message.contains('\0')
+        {
+            return Err("Invalid teleport failure".into());
+        }
+        self.with_host_world(|lua, ctx| {
+            if lua
+                .app_data_ref::<Reports>()
+                .is_some_and(|r| r.0.len() >= MAX_TELEPORT_REQUESTS)
+            {
+                return Err("Teleport feedback queue full".into());
+            }
+            let pending = with_teleport_service_state(lua, ctx, |state| {
+                let queue = &mut state.feedback.0;
+                let index = queue.iter().position(|p| p.id == id)?;
+                queue.remove(index)
+            });
+            let Some(item) = pending else {
+                return Ok(false);
+            };
+            let mut reports = lua.remove_app_data::<Reports>().unwrap_or_default();
+            reports
+                .0
+                .push_back(Failure(item, result.into(), message.into()));
+            lua.set_app_data(reports);
+            Ok(true)
+        })?
+        .ok_or_else(|| "Client closed".into())
+    }
+}
+
+pub(super) fn deliver(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    let Some(reports) = lua.remove_app_data::<Reports>() else {
+        return Ok(());
+    };
+    let Some(player) = resolve_teleport_local_player_id(ctx) else {
+        return Ok(());
+    };
+    let Some(service) = ctx.borrow().services.get("TeleportService").cloned() else {
+        return Ok(());
+    };
+    for Failure(item, result, message) in reports.0 {
+        if item.player != player {
+            continue;
+        }
+        if signals::has_receivers(lua, ctx, &player, "OnTeleport")? {
+            let state = enums::enum_item(lua, "TeleportState", "Failed")?;
+            signals::fire(
+                lua,
+                ctx,
+                &player,
+                "OnTeleport",
+                MultiValue::from_vec(vec![
+                    Value::UserData(state),
+                    Value::Integer(item.place),
+                    Value::String(lua.create_string(item.spawn)?),
+                ]),
+            )?;
+        }
+        const EVENT: &str = "TeleportInitFailed";
+        if !signals::has_receivers(lua, ctx, &service, EVENT)? {
+            continue;
+        }
+        let options = world::create_instance(lua, ctx, "TeleportOptions", None)?;
+        if let Value::UserData(o) = &options {
+            if let Some(instance) = item.instance {
+                o.set("ServerInstanceId", instance)?;
+            }
+        }
+        if let Some(data) = item.data {
+            let id = world::instance_id(&options)
+                .ok_or_else(|| mlua::Error::runtime("Missing retry options"))?;
+            with_teleport_service_state(lua, ctx, |state| {
+                let world = ctx.borrow();
+                state.options_data.retain(|key, _| world.nodes.is_live(key));
+                if state.options_data.len() < MAX_TELEPORT_OPTIONS_DATA {
+                    state.options_data.insert(id, data);
+                }
+            });
+        }
+        let result = enums::enum_item(lua, "TeleportResult", &result)?;
+        signals::fire(
+            lua,
+            ctx,
+            &service,
+            EVENT,
+            MultiValue::from_vec(vec![
+                world::instance(lua, ctx, &player)?,
+                Value::UserData(result),
+                Value::String(lua.create_string(message)?),
+                Value::Integer(item.place),
+                options,
+            ]),
+        )?;
+    }
+    Ok(())
+}
