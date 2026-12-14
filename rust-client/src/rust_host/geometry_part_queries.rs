@@ -876,6 +876,11 @@ impl FixedGeometry {
                 m.faces.capacity()*std::mem::size_of::<[usize;3]>(),
         }
     }
+    pub(in crate::rust_host) fn triangles(&self) -> Option<impl Iterator<Item = [V3; 3]> + '_> {
+        let Geometry::Mesh(mesh) = &self.0.geometry else { return None };
+        Some(mesh.faces.iter().map(|face| face.map(|i| mesh.vertices[i])))
+    }
+
     fn source(a:&PosedPrimitive)->Body{
         Body::primitive(CFrameValue::new(a.position,a.rotation),a.support_half(),a.shape)
     }

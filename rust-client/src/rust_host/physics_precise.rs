@@ -269,16 +269,20 @@ pub(super) fn fixed_cast(
             Ok(Some((d, point, n))) if n != [0.; 3] => {
                 let travel = d - retreat;
                 let depth = (-travel).max(0.) * -dot3(n, dir);
-                return (dot3(n, dir) < -1e-7).then_some((
-                    travel.max(0.),
-                    summaries::Face {
+                if dot3(n, dir) >= -1e-7 {
+                    return None;
+                }
+                solid.position = add3(body.position, scale3(dir, travel));
+                let face = match &mesh {
+                    Some(mesh) => box_contact::mesh_face(&solid, mesh, point, n),
+                    None => summaries::Face {
                         length: 0.,
                         normal: n,
                         point,
                         area: 0.,
                     },
-                    depth,
-                ));
+                };
+                return Some((travel.max(0.), face, depth));
             }
             Ok(None) => return None,
             _ => {}

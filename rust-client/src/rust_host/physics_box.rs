@@ -67,6 +67,70 @@ pub(super) fn clip(poly: &mut [V; 10], count: usize, normal: V, limit: f64) -> u
     len
 }
 
+// A convex sweep gives one witness, which need not be near the center
+// of a broad contact. Integrate the clipped coplanar triangles in box-local
+// coordinates so seams and arbitrary triangle diagonals don't add torque.
+pub(super) fn mesh_face(
+    part: &geometry::PosedPrimitive,
+    mesh: &geometry::FixedGeometry,
+    point: V,
+    normal: V,
+) -> summaries::Face {
+    let fallback = summaries::Face {
+        point,
+        normal,
+        area: 0.,
+        length: 0.,
+    };
+    if part.shape != 1 {
+        return fallback;
+    }
+    let pose = BoxPose::from_frame(part.position, part.rotation, scale3(part.size, 0.5));
+    let Some(k) = pose
+        .axes
+        .iter()
+        .position(|&axis| len3(cross3(axis, normal)) < 4e-6)
+    else {
+        return fallback;
+    };
+    let Some(triangles) = mesh.triangles() else {
+        return fallback;
+    };
+    let n = scale3(pose.axes[k], dot3(pose.axes[k], normal).signum());
+    let origin = sub3(pose.center, scale3(n, pose.half[k]));
+    let tolerance = 2e-7 + len3(pose.half) * len3(cross3(n, normal));
+    let mut area = 0.;
+    let mut sum = [0.; 3];
+    for triangle in triangles {
+        let local = triangle.map(|v| sub3(v, origin));
+        if local.iter().any(|&v| dot3(v, n).abs() > tolerance) {
+            continue;
+        }
+        let mut poly = [[0.; 3]; 10];
+        poly[..3].copy_from_slice(&local);
+        let mut count = 3;
+        for i in [(k + 1) % 3, (k + 2) % 3] {
+            count = clip(&mut poly, count, pose.axes[i], pose.half[i]);
+            count = clip(&mut poly, count, scale3(pose.axes[i], -1.), pose.half[i]);
+        }
+        for i in 2..count {
+            let (a, b, c) = (poly[0], poly[i - 1], poly[i]);
+            let weight = 0.5 * dot3(n, cross3(sub3(b, a), sub3(c, a))).abs();
+            sum = add3(sum, scale3(add3(a, add3(b, c)), weight / 3.));
+            area += weight;
+        }
+    }
+    if area <= 1e-12 {
+        return fallback;
+    }
+    summaries::Face {
+        point: add3(origin, scale3(sum, 1. / area)),
+        normal: n,
+        area,
+        length: 0.,
+    }
+}
+
 fn patch(reference: &BoxPose, k: usize, incident: &BoxPose, outward: V, depth: f64) -> (V, f64) {
     let origin = add3(reference.center, scale3(outward, reference.half[k]));
     let facing = |i: usize| dot3(incident.axes[i], outward).abs();

@@ -515,12 +515,7 @@ fn cast_mesh(
                     {
                         return Ok(Some((
                             time,
-                            summaries::Face {
-                                point,
-                                normal,
-                                area: 0.,
-                                length: 0.,
-                            },
+                            box_contact::mesh_face(&part, mesh, point, normal),
                         )));
                     }
                 }
@@ -543,12 +538,7 @@ fn cast_mesh(
             if closing > 1e-9 {
                 return Ok(Some((
                     time,
-                    summaries::Face {
-                        point,
-                        normal,
-                        area: 0.,
-                        length: 0.,
-                    },
+                    box_contact::mesh_face(&part, mesh, point, normal),
                 )));
             }
             if time >= limit {

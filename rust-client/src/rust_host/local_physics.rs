@@ -9638,6 +9638,52 @@ mod tests {
     }
 
     #[test]
+    fn spinning_box_bounces_at_mesh_patch_centroid_regardless_of_tiling() {
+        let (lua, _world, sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local g=game:GetService("GeometryService")
+            areas={}
+            for i,tiles in {1,2,3,2} do
+                local center=Vector3.yAxis*(i*40)
+                local model=Instance.new("Model")
+                for j=1,tiles do
+                    local tile=Instance.new("Part",model)
+                    tile.Anchored=true
+                    local width=30/tiles
+                    -- Two disconnected patches, separated by a two-stud gap.
+                    local gap=if i==4 then 1 else 0
+                    tile.Size=Vector3.new(width-gap,30,.25)
+                    tile.Position=center+Vector3.new((j-.5)*width-15+gap*(j-1.5),0,2.25)
+                end
+                local wall=g:BakeToMeshAsync(model)
+                wall.Parent=workspace
+                wall.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                local beam=Instance.new("Part",workspace)
+                beam.CustomPhysicalProperties=wall.CustomPhysicalProperties
+                beam.Size=Vector3.new(12,.25,.25)
+                beam.Position=center
+                beam:BindToCollisionSummaries(function(rows) areas[i]=rows[1].Area end)
+                beam.AssemblyLinearVelocity=Vector3.zAxis*240
+                local spin=if i==4 then Vector3.zero else Vector3.zAxis*math.pi*30
+                beam.AssemblyAngularVelocity=spin
+                workspace:StepPhysics(1/60,{beam})
+                local w=beam.AssemblyAngularVelocity
+                assert(math.abs(beam.AssemblyLinearVelocity.Z+240)<.01,tostring(beam.AssemblyLinearVelocity))
+                assert((w-spin).Magnitude<.01,tostring(w))
+                assert(math.abs(beam.Position.Z)<.001,tostring(beam.Position))
+            end
+        "#).exec().unwrap();
+        let result = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+        assert!(result.errors.is_empty());
+        lua.load(r#"
+            for i,expected in {3,3,3,2.5} do
+                assert(math.abs(areas[i]-expected)<.001,tostring(areas[i]))
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn spinner_keeps_turning_after_bouncing_with_or_without_neighbors() {
         let (lua, _world, sched) = setup_world(vec![]);
         lua.load(r#"
