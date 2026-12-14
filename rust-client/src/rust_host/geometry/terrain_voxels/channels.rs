@@ -138,15 +138,40 @@ pub(super) fn read(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Res
     result.raw_set("Size", Vector::new(nx as f32, ny as f32, nz as f32))?;
     let mut materials = HashMap::new();
     with_grid(ctx, id, |grid| -> Result<()> {
-        for channel in requested {
+        let w = ctx.borrow();
+        let source = snapshot::Snapshot::read(&w, id);
+        if requested.is_empty() {
+            return Ok(());
+        }
+        // Reuse four table handles per level. Read each voxel once even
+        // when all four channels need the same resampled snapshot cell.
+        let mut planes = Vec::with_capacity(requested.len());
+        let mut slabs = Vec::with_capacity(requested.len());
+        let mut rows = Vec::with_capacity(requested.len());
+        for channel in &requested {
             let plane = lua.create_table_with_capacity(nx, 0)?;
-            for x in 0..nx {
+            result.raw_set(channel.name(), &plane)?;
+            planes.push(plane);
+        }
+        for x in 0..nx {
+            slabs.clear();
+            for plane in &planes {
                 let slab = lua.create_table_with_capacity(ny, 0)?;
-                for y in 0..ny {
+                plane.raw_set(x + 1, &slab)?;
+                slabs.push(slab);
+            }
+            for y in 0..ny {
+                rows.clear();
+                for slab in &slabs {
                     let row = lua.create_table_with_capacity(nz, 0)?;
-                    for z in 0..nz {
-                        let cell =
-                            Cell::from_voxel(grid.and_then(|g| g.cells.get(&region.at(x, y, z))));
+                    slab.raw_set(y + 1, &row)?;
+                    rows.push(row);
+                }
+                for z in 0..nz {
+                    let cell = Cell::from_voxel(
+                        snapshot::lookup(grid, source.as_ref(), region.at(x, y, z)).as_ref(),
+                    );
+                    for (channel, row) in requested.iter().zip(&rows) {
                         let value = match channel {
                             Channel::Material => {
                                 let mat = cell.material;
@@ -165,11 +190,8 @@ pub(super) fn read(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Res
                         };
                         row.raw_set(z + 1, value)?;
                     }
-                    slab.raw_set(y + 1, row)?;
                 }
-                plane.raw_set(x + 1, slab)?;
             }
-            result.raw_set(channel.name(), plane)?;
         }
         Ok(())
     })?;
@@ -217,11 +239,16 @@ pub(super) fn write(_lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> R
     let mut slots = [None; 64];
     let mut cells = Vec::with_capacity(region.len());
     with_grid(ctx, id, |grid| {
+        let w = ctx.borrow();
+        let source = snapshot::Snapshot::read(&w, id);
         for x in 0..nx {
             for y in 0..ny {
                 for z in 0..nz {
                     let pos = region.at(x, y, z);
-                    cells.push((pos, Cell::from_voxel(grid.and_then(|g| g.cells.get(&pos)))));
+                    cells.push((
+                        pos,
+                        Cell::from_voxel(snapshot::lookup(grid, source.as_ref(), pos).as_ref()),
+                    ));
                 }
             }
         }

@@ -30,73 +30,14 @@ impl Counts {
     }
 }
 
-struct Lake<'a> {
-    grid: SnapshotGrid<'a>,
-    common: i64,
-}
-
-impl<'a> Lake<'a> {
-    fn read(w: &'a world::World, id: &str) -> Option<Self> {
-        let node = w.nodes.get(id)?;
-        let data = node
-            .local_overrides
-            .get("CollisionGeometry")
-            .or_else(|| node.properties.get("CollisionGeometry"))?;
-        if data["kind"] != "voxel_grid" {
-            return None;
-        }
-        let common = data
-            .get("material")
-            .and_then(|m| material_value(m).ok())
-            .unwrap_or(256);
-        let grid = snapshot_grid(data).ok()?;
-        (grid.materials.is_some() || common == i64::from(MATERIAL_WATER))
-            .then_some(Self { grid, common })
-    }
-
-    fn wet(&self, i: usize) -> bool {
-        self.grid.occupancy[i].as_bool() == Some(true)
-            && self
-                .grid
-                .materials
-                .and_then(|m| material_value(&m[i]).ok())
-                .unwrap_or(self.common)
-                == i64::from(MATERIAL_WATER)
-    }
-
-    fn range(&self, low: [f64; 3], high: [f64; 3]) -> [std::ops::Range<usize>; 3] {
-        let g = &self.grid;
-        std::array::from_fn(|i| {
-            let index = |v: f64| (v - g.origin[i]) / g.cell_size[i];
-            (index(low[i]).floor() as usize).min(g.shape[i])
-                ..(index(high[i]).ceil() as usize).min(g.shape[i])
-        })
-    }
-
-    fn visit(&self, ranges: [std::ops::Range<usize>; 3], mut emit: impl FnMut([f64; 3], [f64; 3])) {
-        let g = &self.grid;
-        let [xs, ys, zs] = ranges;
-        for x in xs {
-            for y in ys.clone() {
-                for z in zs.clone() {
-                    if !self.wet((x * g.shape[1] + y) * g.shape[2] + z) {
-                        continue;
-                    }
-                    let a =
-                        std::array::from_fn(|i| g.origin[i] + [x, y, z][i] as f64 * g.cell_size[i]);
-                    emit(a, std::array::from_fn(|i| a[i] + g.cell_size[i]));
-                }
-            }
-        }
-    }
-}
+use super::snapshot::Snapshot;
 
 pub(crate) fn present(ctx: &WorldRef, id: &str) -> bool {
     if with_grid(ctx, id, |grid| grid.is_some_and(|g| g.water.liquid > 0)) {
         return true;
     }
     let w = ctx.borrow();
-    let Some(lake) = Lake::read(&w, id) else {
+    let Some(lake) = Snapshot::water(&w, id) else {
         return false;
     };
     // Avoid rescanning a dry snapshot on every frame.
@@ -157,7 +98,7 @@ pub(crate) fn sample(
 ) -> Immersion {
     with_grid(ctx, id, |grid| {
         let w = ctx.borrow();
-        let lake = Lake::read(&w, id);
+        let lake = Snapshot::water(&w, id);
         if lake.is_none() && !grid.is_some_and(|g| g.water.liquid > 0) {
             return Immersion::default();
         };
@@ -291,7 +232,7 @@ pub(crate) fn sample(
 const N: usize = 8;
 fn vertical_cuts(
     grid: Option<&TerrainGrid>,
-    lake: Option<&Lake>,
+    lake: Option<&Snapshot>,
     bottom: f64,
     top: f64,
 ) -> Option<([f64; N + 1], usize)> {
@@ -344,7 +285,7 @@ fn vertical_cuts(
 // Bound the cost of a big raft to 512 samples.
 fn stratified(
     grid: Option<&TerrainGrid>,
-    lake: Option<&Lake>,
+    lake: Option<&Snapshot>,
     min: [f64; 3],
     size: [f64; 3],
 ) -> Immersion {

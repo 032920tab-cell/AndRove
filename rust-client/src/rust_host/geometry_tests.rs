@@ -1426,6 +1426,35 @@ fn terrain_material_slots_colors_and_variants_use_the_current_world() -> mlua::R
 }
 
 #[test]
+fn terrain_snapshot_reads_resample_mixed_cells_and_preserve_unwritten_channels() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[-4,0,0],"cell_size":[4,2,4],
+            "dimensions":[3,2,1],"occupancy":[true,true,true,false,false,false],
+            "materials":[{"$enum":{"type":"Material","value":896}},2048,2048,1280,1280,1280]
+        }}
+    })]);
+    lua.load(r#"
+        local t,m,v = workspace.Terrain,Enum.Material,Vector3.new
+        local r = Region3.new(v(-4,0,0),v(8,4,4))
+        local mat,occ = t:ReadVoxels(r,4)
+        assert(mat[1][1][1]==m.Rock and math.abs(occ[1][1][1]-.5)<.005,"rock")
+        assert(mat[2][1][1]==m.Water and math.abs(occ[2][1][1]-.5)<.005,"water")
+        assert(mat[3][1][1]==m.Air and occ[3][1][1]==0,"hole")
+        local channels = {"SolidMaterial","SolidOccupancy","LiquidOccupancy"}
+        local a = t:ReadVoxelChannels(r,4,channels)
+        assert(a.SolidMaterial[2][1][1]==m.Air and a.SolidOccupancy[2][1][1]==0)
+        assert(math.abs(a.LiquidOccupancy[1][1][1]-.5)<.005)
+        t:WriteVoxelChannels(Region3.new(v(-4,0,0),v(0,4,4)),4,{LiquidOccupancy={{{.25}}}})
+        local b = t:ReadVoxelChannels(r,4,channels)
+        assert(b.SolidMaterial[1][1][1]==m.Rock and math.abs(b.SolidOccupancy[1][1][1]-.5)<.005)
+        assert(math.abs(b.LiquidOccupancy[1][1][1]-.25)<.005)
+        assert(math.abs(b.LiquidOccupancy[2][1][1]-.5)<.005)
+    "#).exec()
+}
+
+#[test]
 fn terrain_channel_edits_share_legacy_reads_water_and_collision_state() -> mlua::Result<()> {
     let (lua, _world) = spatial_test_world(vec![]);
     lua.load(

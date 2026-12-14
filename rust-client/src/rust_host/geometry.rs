@@ -5706,6 +5706,7 @@ pub(crate) mod terrain_voxels {
     use std::collections::HashMap;
     mod channels;
     mod regions;
+    mod snapshot;
     pub(crate) mod water;
 
     pub(crate) const CELL_SIZE: f64 = 4.0;
@@ -7349,6 +7350,8 @@ pub(crate) mod terrain_voxels {
         occupancies.raw_set("Size", Value::Vector(size_vec))?;
 
         with_grid(ctx, id, |opt_grid| -> mlua::Result<()> {
+            let w=ctx.borrow();
+            let source=snapshot::Snapshot::read(&w,id);
             for ix in 0..nx {
                 let mat_x = lua.create_table_with_capacity(ny, 0)?;
                 let occ_x = lua.create_table_with_capacity(ny, 0)?;
@@ -7361,7 +7364,7 @@ pub(crate) mod terrain_voxels {
                             c_min[1] + iy as i32,
                             c_min[2] + iz as i32,
                         ];
-                        if let Some(&v) = opt_grid.and_then(|g| g.cells.get(&cell)) {
+                        if let Some(v) = snapshot::lookup(opt_grid,source.as_ref(),cell) {
                             let mv = if let Some((_, cached)) =
                                 mat_cache.iter().find(|(code, _)| *code == v.material)
                             {
