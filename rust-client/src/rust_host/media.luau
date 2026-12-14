@@ -23,7 +23,8 @@ end
 function M.LoadAsync(o)
     local cache=state(o)
     local k=key(o)
-    if cache.clip and k==cache.key then return status.Success end
+    local revision=read("media.revision")
+    if cache.clip and k==cache.key and cache.revision==revision then return status.Success end
     if cache.clip then M.Unload(o) end
     local visual=o:IsA("VideoPlayer")
     local clip=if visual then video(k) else speech(o)
@@ -35,7 +36,7 @@ function M.LoadAsync(o)
         if not clip.Width or not clip.Height then return status.Failure end
         set(o,"Resolution",Vector2.new(clip.Width,clip.Height))
     end
-    cache.clip,cache.key=clip,k
+    cache.clip,cache.key,cache.revision=clip,k,revision
     set(o,"TimeLength",length)
     set(o,"IsLoaded",true)
     return status.Success
@@ -47,7 +48,7 @@ end
 function M.Unload(o)
     M.Pause(o)
     local cache=state(o)
-    cache.clip,cache.key=nil,nil
+    cache.clip,cache.key,cache.revision=nil,nil,nil
     set(o,"IsLoaded",false)
     set(o,"TimeLength",0)
     set(o,"TimePosition",0)

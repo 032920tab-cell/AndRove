@@ -5,7 +5,10 @@ use mlua::Result;
 use std::rc::Weak;
 
 #[derive(Default)]
-struct Clips(HashMap<(String, String), Weak<Pcm>>);
+struct Clips {
+    revision: u64,
+    loaded: HashMap<(String, String), Weak<Pcm>>,
+}
 struct Clip(Rc<Pcm>);
 impl Clip {
     fn duration(&self) -> f64 {
@@ -39,13 +42,15 @@ pub(in crate::rust_host) fn speech_clip(
     else {
         return Ok(Value::Nil);
     };
+    let w = ctx.borrow();
+    let revision = w.snapshot.client_api_revision();
     if let Some(pcm) = lua
         .app_data_ref::<Clips>()
-        .and_then(|cache| cache.0.get(&key)?.upgrade())
+        .filter(|cache| cache.revision == revision)
+        .and_then(|cache| cache.loaded.get(&key)?.upgrade())
     {
         return Ok(Value::UserData(lua.create_userdata(Clip(pcm))?));
     }
-    let w = ctx.borrow();
     let data = &w.snapshot["client_api"]["speech"][&key.0][&key.1];
     let Some(samples) = data["Samples"]
         .as_array()
@@ -64,6 +69,14 @@ pub(in crate::rust_host) fn speech_clip(
         return Ok(Value::Nil);
     }
     let mut pcm = Pcm::silence(rate.round() as u32);
+    // Exact size known up front. Avoid power-of-two allocation and
+    // repeatedly growing the buffer while the whole take is in memory.
+    if pcm
+        .reserve(samples.len(), Some(samples.len() as u64))
+        .is_none()
+    {
+        return Ok(Value::Nil);
+    }
     let mut buf = [0i16; 2048];
     for block in samples.chunks(buf.len()) {
         for (dst, s) in buf.iter_mut().zip(block) {
@@ -83,13 +96,17 @@ pub(in crate::rust_host) fn speech_clip(
     }
     {
         let mut cache = lua.app_data_mut::<Clips>().unwrap();
-        if cache.0.len() >= 128 {
-            cache.0.retain(|_, v| v.strong_count() > 0)
+        if cache.revision != revision {
+            cache.revision = revision;
+            cache.loaded.clear();
         }
-        if cache.0.len() >= 128 {
+        if cache.loaded.len() >= 128 {
+            cache.loaded.retain(|_, v| v.strong_count() > 0)
+        }
+        if cache.loaded.len() >= 128 {
             return Ok(Value::Nil);
         }
-        cache.0.insert(key, Rc::downgrade(&pcm));
+        cache.loaded.insert(key, Rc::downgrade(&pcm));
     }
     Ok(Value::UserData(lua.create_userdata(Clip(pcm))?))
 }

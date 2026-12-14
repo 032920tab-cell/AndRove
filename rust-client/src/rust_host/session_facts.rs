@@ -63,6 +63,9 @@ pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
             if topic == "speech" {
                 return super::super::playback::speech_clip(lua, &ctx, a, b);
             }
+            if topic == "media.revision" {
+                return Ok(Value::Integer(ctx.borrow().snapshot.client_api_revision() as i64));
+            }
             let value = {
                 let w = ctx.borrow();
                 let mut slot = w.snapshot.get("client_api").and_then(|t| t.get(&topic));

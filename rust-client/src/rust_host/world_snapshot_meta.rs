@@ -30,9 +30,14 @@ pub struct SnapshotMeta {
     signatures: Option<Rc<EventSignatures>>,
     /// Changes with every write (see `NEXT_GENERATION`); 0 only when empty and new.
     generation: u64,
+    // Host media caches must ignore ordinary delta/sequence updates.
+    client_api_revision: u64,
 }
 
 const SIGNATURES_KEY: &str = "class_event_signatures";
+// A single media or catalog topic may contain many megabytes even when
+// the top-level object has just one key. Keep it shared with Actor forks.
+const CLIENT_API: &str = "client_api";
 
 /// The received schema's argument types of every class's events
 /// (`{class: {event: [type, ...]}}`). As parsed JSON it took ~2 MB in every
@@ -150,6 +155,10 @@ pub(super) fn large_value(value: &Json) -> bool {
 }
 
 impl SnapshotMeta {
+    pub(crate) fn client_api_revision(&self) -> u64 {
+        self.client_api_revision
+    }
+
     pub fn from_map(map: JsonMap<String, Json>) -> Self {
         let mut meta = Self::default();
         for (key, value) in map {
@@ -229,6 +238,10 @@ impl SnapshotMeta {
                 return Rc::make_mut(&mut self.large).get_mut(key).unwrap();
             }
         }
+        if key == CLIENT_API {
+            self.client_api_revision = self.generation;
+            return Rc::make_mut(&mut self.large).entry(key.to_owned()).or_insert(Json::Null);
+        }
         if self.large.contains_key(key) {
             return Rc::make_mut(&mut self.large).get_mut(key).unwrap();
         }
@@ -237,6 +250,9 @@ impl SnapshotMeta {
 
     pub fn insert(&mut self, key: String, value: Json) -> Option<Json> {
         self.generation = next_generation();
+        if key == CLIENT_API {
+            self.client_api_revision = self.generation;
+        }
         if key == SIGNATURES_KEY {
             let previous = self.signatures.take().map(|signatures| signatures.json().clone());
             if let Some(compact) = EventSignatures::from_json(&value) {
@@ -258,7 +274,7 @@ impl SnapshotMeta {
     }
 
     fn insert_plain(&mut self, key: String, value: Json) -> Option<Json> {
-        if large_value(&value) {
+        if key == CLIENT_API || large_value(&value) {
             let old = self.small.remove(&key);
             let previous = Rc::make_mut(&mut self.large).insert(key, value);
             previous.or(old)
@@ -274,6 +290,9 @@ impl SnapshotMeta {
 
     pub fn remove(&mut self, key: &str) -> Option<Json> {
         self.generation = next_generation();
+        if key == CLIENT_API {
+            self.client_api_revision = self.generation;
+        }
         if key == SIGNATURES_KEY {
             if let Some(signatures) = self.signatures.take() {
                 return Some(signatures.json().clone());
@@ -320,6 +339,7 @@ impl SnapshotMeta {
             return;
         }
         self.generation = other.generation;
+        self.client_api_revision = other.client_api_revision;
         self.small.retain(|key, _| other.small.contains_key(key));
         for (key, value) in &other.small {
             if self.small.get(key) != Some(value) {
@@ -368,6 +388,30 @@ mod tests {
 
     fn big() -> Json {
         Json::Object((0..20).map(|i| (format!("C{i}"), json!({"E":[i]}))).collect())
+    }
+
+    #[test]
+    fn actors_share_even_a_single_client_api_topic_until_edited() {
+        let mut root = SnapshotMeta::default();
+        let clips = json!({"speech":{"v":{"hi":{"Rate":48000,"Samples":vec![0.;48000]}}}});
+        root.insert(CLIENT_API.to_owned(), clips);
+        let mut actor = root.clone();
+        let samples = |s: &SnapshotMeta| {
+            s[CLIENT_API]["speech"]["v"]["hi"]["Samples"].as_array().unwrap().as_ptr()
+        };
+        assert_eq!(samples(&root), samples(&actor));
+        root["sequence"] = json!(99);
+        actor.sync_from(&root);
+        assert_eq!(samples(&root), samples(&actor));
+        actor[CLIENT_API]["speech"]["v"]["hi"]["Samples"][0] = json!(1);
+        assert_ne!(samples(&root), samples(&actor));
+        assert_eq!(root[CLIENT_API]["speech"]["v"]["hi"]["Samples"][0], json!(0.));
+        actor.sync_from(&root);
+        assert_eq!(samples(&root), samples(&actor));
+        actor.remove(CLIENT_API);
+        actor[CLIENT_API] = json!({"items":{}});
+        assert!(actor.large.contains_key(CLIENT_API));
+        assert!(root[CLIENT_API]["speech"].is_object());
     }
 
     #[test]

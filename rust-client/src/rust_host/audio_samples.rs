@@ -38,7 +38,7 @@ impl Pcm {
     }
     /// Charge the allocation, including unused growth space. Reserve before
     /// allocating so concurrent decoders cannot all spend the same budget.
-    fn reserve(&mut self, needed: usize, frames: Option<u64>) -> Option<()> {
+    pub(super) fn reserve(&mut self, needed: usize, frames: Option<u64>) -> Option<()> {
         if needed > MAX_SAMPLES {
             return None;
         }
