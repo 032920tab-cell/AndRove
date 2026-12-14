@@ -26,6 +26,40 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn replacing_common_snapshot_material_updates_support_and_water_sensors() {
+    let (lua, ctx, _sched) = tests::setup_world(vec![json!({
+        "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CanCollide":true,"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[-8,8,-4],"cell_size":[8,8,8],
+            "dimensions":[2,2,1],"occupancy":[true,true,true,true],
+            "material":{"$enum":{"type":"Material","value":896}}
+        }}
+    })]);
+    let wet = || geometry::terrain_voxels::water::present(&ctx,"pond");
+    assert!(!wet());
+    lua.load(format!("{SETUP}\n{}",r#"
+        local m=Enum.Material
+        local p=part(-2,28,2)
+        local probe,s=part(-2,14,1)
+        probe.Anchored=true
+        probe.CanCollide=false
+        workspace:StepPhysics(.5,{p})
+        near(p.Position.Y,25,.02)
+        assert(not s.TouchingSurface)
+        local r=Region3.new(v(-8,8,-4),v(0,24,4))
+        t:ReplaceMaterial(r,4,m.Rock,m.Water)
+        assert(s.FullySubmerged,"sensor did not see new water")
+        local mat=t:ReadVoxels(Region3.new(v(-4,8,0),v(4,12,4)),4)
+        assert(mat[1][1][1]==m.Water and mat[2][1][1]==m.Rock)
+        workspace:StepPhysics(.3,{p})
+        assert(p.Position.Y<24 and p.Position.Y>17,"stale support or no drag")
+    "#)).exec().unwrap();
+    assert!(wet());
+    lua.load(format!("{SETUP}\nt:ReplaceMaterial(Region3.new(v(-8,8,-4),v(0,24,4)),4,Enum.Material.Water,Enum.Material.Ice)")).exec().unwrap();
+    assert!(!wet());
+}
+
+#[test]
 fn snapshot_water_drives_buoyancy_drag_and_sensors() {
     let (lua, _ctx, _sched) = tests::setup_world(vec![json!({
         "id":"lake", "class_name":"Terrain", "name":"Terrain", "parent":"ws",

@@ -7249,8 +7249,15 @@ pub(crate) mod terrain_voxels {
             c_min[1] + dims[1] as i32,
             c_min[2] + dims[2] as i32,
         ];
+        if src_mat != MATERIAL_AIR {
+            if let Some(cuts) = snapshot::Cuts::new(ctx, id) {
+                cuts.replace(ctx, id, c_min, c_max_excl, src_mat, dst_mat);
+            }
+        }
         mutate_grid(ctx, id, src_mat == MATERIAL_AIR && dst_mat != MATERIAL_AIR, |grid| {
             if src_mat == MATERIAL_AIR {
+                let w = ctx.borrow();
+                let source = snapshot::Snapshot::read(&w, id);
                 for ix in 0..dims[0] {
                     for iy in 0..dims[1] {
                         for iz in 0..dims[2] {
@@ -7259,7 +7266,7 @@ pub(crate) mod terrain_voxels {
                                 c_min[1] + iy as i32,
                                 c_min[2] + iz as i32,
                             ];
-                            if !grid.cells.contains_key(&cell) {
+                            if snapshot::lookup(Some(grid), source.as_ref(), cell).is_none() {
                                 grid.set_voxel(cell, dst_mat, 255)?;
                             }
                         }

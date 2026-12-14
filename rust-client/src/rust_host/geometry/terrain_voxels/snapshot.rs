@@ -64,6 +64,54 @@ impl Cuts {
     }
 
     pub(super) fn apply(self, ctx: &WorldRef, id: &str) {
+        self.update(ctx, id, MATERIAL_AIR);
+    }
+
+    fn source_index(&self, i: usize) -> usize {
+        let [_, ny, nz] = self.shape;
+        let [sx, sy, sz] = self.split;
+        let row = (i / nz / ny / sx) * (ny / sy) + (i / nz % ny) / sy;
+        row * (nz / sz) + (i % nz) / sz
+    }
+
+    // Replace native layers, not their four-stud average. Freezing a
+    // water layer must preserve rock below it in the same read voxel.
+    pub(super) fn replace(
+        mut self,
+        ctx: &WorldRef,
+        id: &str,
+        min: [i32; 3],
+        max: [i32; 3],
+        from: i32,
+        to: i32,
+    ) {
+        {
+            let w = ctx.borrow();
+            let Some(source) = Snapshot::read(&w, id) else {
+                return;
+            };
+            let [xs, ys, zs]: [_; 3] = std::array::from_fn(|i| {
+                let index = |v: i32| (f64::from(v) * CELL_SIZE - self.origin[i]) / self.pitch[i];
+                (index(min[i]).ceil() as usize)..(index(max[i]).floor() as usize).min(self.shape[i])
+            });
+            if xs.is_empty() || ys.is_empty() || zs.is_empty() {
+                return;
+            }
+            for x in xs {
+                for y in ys.clone() {
+                    for z in zs.clone() {
+                        let i = (x * self.shape[1] + y) * self.shape[2] + z;
+                        if source.material(self.source_index(i)) == from {
+                            self.indices.push(i as u32);
+                        }
+                    }
+                }
+            }
+        }
+        self.update(ctx, id, to);
+    }
+
+    fn update(self, ctx: &WorldRef, id: &str, target: i32) {
         if self.indices.is_empty() {
             return;
         }
@@ -73,13 +121,11 @@ impl Cuts {
             let Some(source) = Snapshot::read(&w, id) else {
                 return;
             };
-            let [_, ny, nz] = self.shape;
-            let [sx, sy, sz] = self.split;
-            if !self.indices.iter().any(|&index| {
-                let i = index as usize;
-                let row = (i / nz / ny / sx) * (ny / sy) + (i / nz % ny) / sy;
-                source.material(row * (nz / sz) + (i % nz) / sz) != MATERIAL_AIR
-            }) {
+            if !self
+                .indices
+                .iter()
+                .any(|&index| source.material(self.source_index(index as usize)) != MATERIAL_AIR)
+            {
                 return;
             }
         }
@@ -118,11 +164,28 @@ impl Cuts {
             data["dimensions"] = json!(self.shape);
             data["cell_size"] = json!(self.pitch);
         }
-        let Some(occupied) = data["occupancy"].as_array_mut() else {
-            return;
-        };
-        for i in self.indices {
-            occupied[i as usize] = Json::Bool(false);
+        if target == MATERIAL_AIR {
+            let Some(occupied) = data["occupancy"].as_array_mut() else {
+                return;
+            };
+            for i in self.indices {
+                occupied[i as usize] = Json::Bool(false);
+            }
+        } else {
+            if !data["materials"].is_array() {
+                let common = data
+                    .get("material")
+                    .and_then(|v| material_value(v).ok())
+                    .unwrap_or(256);
+                data["materials"] =
+                    Json::Array(vec![Json::from(common); self.shape.iter().product()]);
+            }
+            let Some(materials) = data["materials"].as_array_mut() else {
+                return;
+            };
+            for i in self.indices {
+                materials[i as usize] = Json::from(target);
+            }
         }
         let revision = node
             .revisions

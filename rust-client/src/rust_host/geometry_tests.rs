@@ -1609,6 +1609,40 @@ fn terrain_full_grid_rejects_growth_but_allows_in_place_voxel_swaps() -> mlua::R
 }
 
 #[test]
+fn replace_material_respects_snapshot_layers_holes_and_local_edits() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[-8,0,0],"cell_size":[8,2,4],
+            "dimensions":[3,2,1],"occupancy":[true,true,true,false,false,false],
+            "materials":[896,2048,896,2048,896,896]
+        }}
+    })]);
+    lua.load(r#"
+        local t,m,v = workspace.Terrain,Enum.Material,Vector3.new
+        local r=Region3.new(v(-4,0,0),v(16,4,4))
+        local function hit(x)
+            local h=workspace:Raycast(v(x,8,2),v(0,-12,0))
+            return h and h.Material
+        end
+        t:FillBlock(CFrame.new(6,2,2),v(4,4,4),m.Grass)
+        t:ReplaceMaterial(r,4,m.Water,m.Ice)
+        assert(hit(-2)==m.Ice and hit(-6)==m.Water,"clipped water")
+        t:ReplaceMaterial(r,4,m.Rock,m.Sand)
+        assert(hit(2)==m.Sand and hit(6)==m.Grass,"rock and override")
+        t:ReplaceMaterial(r,4,m.Ice,m.Air)
+        assert(hit(-2)==m.Sand,"lower layer lost")
+        t:ReplaceMaterial(r,4,m.Air,m.Slate)
+        assert(hit(10)==m.Slate and hit(14)==m.Slate,"unfilled holes")
+        assert(hit(-2)==m.Sand and hit(2)==m.Sand and hit(6)==m.Grass,"air overwrote solids")
+        local mat,occ=t:ReadVoxels(r,4)
+        assert(mat[1][1][1]==m.Sand and math.abs(occ[1][1][1]-.5)<.005)
+        t:ReplaceMaterial(r,4,m.Sand,m.Air)
+        assert(not hit(-2) and not hit(2) and t:CountCells()==4)
+    "#).exec()
+}
+
+#[test]
 fn terrain_region_limits_cross_axis_expansion_before_copy() -> mlua::Result<()> {
     let (lua, _world) = spatial_test_world(vec![json!({
         "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
