@@ -462,7 +462,7 @@ impl PropertyMap {
     }
 
     pub(super) fn insert_pending_motor(&mut self, key: &str, position: [f64; 3], rotation: [f64; 9]) {
-        self.store(key.to_owned(), Stored::Motor(Box::new(PendingMotor {
+        self.overwrite(key.to_owned(), Stored::Motor(Box::new(PendingMotor {
             position, rotation, encoded: Default::default(),
         })));
     }
@@ -473,11 +473,16 @@ impl PropertyMap {
         } else {
             self.default_value_peek(&key).map(Cow::into_owned)
         };
+        self.overwrite(key, value).or_else(|| previous_default.map(Stored::Plain))
+    }
+
+    /// Internal writes don't consume an inherited previous value.
+    fn overwrite(&mut self, key: String, value: Stored) -> Option<Stored> {
         if self.hidden.iter().any(|hidden| hidden == &key) {
             let hidden = std::mem::take(&mut self.hidden).into_vec();
             self.hidden = hidden.into_iter().filter(|hidden| hidden != &key).collect();
         }
-        self.own.insert(key, value).or_else(|| previous_default.map(Stored::Plain))
+        self.own.insert(key, value)
     }
 
     pub fn remove(&mut self, key: &str) -> Option<Value> {
@@ -647,6 +652,12 @@ mod tests {
         values.insert_pending_motor(key, p, r);
         values.discard(key);
         same(&values, &copied(defaults()));
+        values.remove("Size");
+        values.insert_pending_motor("Size", p, r);
+        assert!(values.contains_key("Size"));
+        values.discard("Size");
+        assert!(!values.contains_key("Size"));
+        assert_eq!(values.insert("Size".into(), Value::Null), None);
     }
 
     #[test]

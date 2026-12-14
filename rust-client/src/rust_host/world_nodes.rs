@@ -1117,6 +1117,23 @@ impl NodeMap {
         self.record_sync(id, true);
         self.edit_data(id)
     }
+    /// Finishing a motor only changes a local marker if it is present.
+    /// Probe and detach the same slot, without copying borrowed actor
+    /// state or dirtying the sync journal for a miss.
+    pub(crate) fn edit_animation_if(
+        &mut self,
+        id: &str,
+        test: impl FnOnce(&super::NodeData) -> bool,
+        edit: impl FnOnce(&mut super::NodeData),
+    ) {
+        let Some(entry) = self.records.find_mut(self.hashes.hash_one(id), |e| e.id() == id) else {
+            return;
+        };
+        if super::entry_local_data(entry).is_some_and(test) {
+            edit(Rc::make_mut(entry).data_mut());
+            self.record_sync(id, true);
+        }
+    }
     fn edit_data(&mut self, id: &str) -> Option<&mut super::NodeData> {
         self.records
             .find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)
@@ -2261,6 +2278,29 @@ impl NodeMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conditional_marker_writes_detach_only_a_matching_actor_record() {
+        let mut map = NodeMap::default();
+        map.insert("joint".into(), node("joint", "root"));
+        map.data_mut("joint").unwrap().properties.insert("marker".into(), true.into());
+        let fork = map.clone();
+        let start = map.sync_cursor();
+        let epoch = map.epoch();
+        map.edit_animation_if("missing", |_| true, |_| panic!("no such joint"));
+        map.edit_animation_if("joint", |_| false, |_| panic!("failed test"));
+        assert!(map.same_entry("joint", &fork));
+        assert_eq!(map.epoch(), epoch);
+        map.edit_animation_if("joint", |node| node.properties.contains_key("marker"), |node| {
+            node.properties.remove("marker");
+        });
+        assert!(!map.same_entry("joint", &fork));
+        assert!(fork.peek("joint").unwrap().properties.contains_key("marker"));
+        assert!(!map.peek("joint").unwrap().properties.contains_key("marker"));
+        let mut changed = Vec::new();
+        assert!(map.changes_with_pose_since(start, |id, pose| changed.push((id.to_owned(), pose))));
+        assert_eq!(changed, [("joint".to_owned(), true)]);
+    }
 
     #[test]
     fn animation_markers_still_reach_forks_without_queuing_geometry() {
