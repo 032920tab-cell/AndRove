@@ -12,6 +12,17 @@ pub(super) struct FreeSpin {
     bound: f64,
 }
 
+/// Local to one cast. Only complete integration steps can be shared;
+/// a fractional endpoint must never become the start of the next sample.
+#[derive(Default)]
+pub(super) struct SpinCursor {
+    steps: usize,
+    rotation: [f64; 9],
+    momentum: [f64; 3],
+    #[cfg(test)]
+    evaluations: usize,
+}
+
 impl FreeSpin {
     /// Implicit midpoint for body-frame momentum M' = M x omega. The
     /// corresponding Cayley rotation transports M back to the same world
@@ -91,21 +102,39 @@ impl FreeSpin {
     }
 
     pub(super) fn sample(&self, h: f64) -> Option<([f64; 9], [f64; 3])> {
-        let mut rotation = self.rotation;
-        let mut momentum = self.momentum;
+        self.sample_from(h, &mut SpinCursor::default())
+    }
+
+    pub(super) fn sample_from(
+        &self,
+        h: f64,
+        cursor: &mut SpinCursor,
+    ) -> Option<([f64; 9], [f64; 3])> {
         let inverse = self.inverse;
         let speed = self.speed;
         // Bound the midpoint iteration on fast spins. Never commit a
         // partially advanced pose if an ill-conditioned tensor fails.
         let steps = ((speed * h / 0.25).ceil() as usize).clamp(1, 128);
         // Use the same prefix for every sample, even across step boundaries.
-        let dt = (0.25 / speed).max(h / 128.);
-        for i in 0..steps {
+        let base = 0.25 / speed;
+        let dt = base.max(h / 128.);
+        // The capped path changes its step size with h; it has no shared prefix.
+        let reuse = dt == base && cursor.steps > 0 && cursor.steps < steps;
+        let (start, mut rotation, mut momentum) = if reuse {
+            (cursor.steps, cursor.rotation, cursor.momentum)
+        } else {
+            (0, self.rotation, self.momentum)
+        };
+        for i in start..steps {
             let half = 0.5 * dt.min(h - i as f64 * dt);
             if half <= 0. {
                 break;
             }
             let mut mid = momentum;
+            #[cfg(test)]
+            {
+                cursor.evaluations += 1;
+            }
             let mut converged = false;
             for _ in 0..16 {
                 let w = assembly_inertia::multiply(inverse, mid);
@@ -126,6 +155,11 @@ impl FreeSpin {
             if !converged {
                 return None;
             }
+            if dt == base && half == 0.5 * base {
+                cursor.steps = i + 1;
+                cursor.rotation = rotation;
+                cursor.momentum = momentum;
+            }
         }
         let final_spin = assembly_inertia::multiply(inverse, momentum);
         let omega = mul_mat_vec(&rotation, final_spin);
@@ -133,6 +167,38 @@ impl FreeSpin {
             return None;
         }
         Some((orthonormalize(rotation), omega))
+    }
+}
+
+#[test]
+fn sweep_cursor_preserves_samples_and_skips_completed_steps() {
+    let spin = FreeSpin {
+        rotation: IDENTITY_ROT,
+        inverse: [[1., 0., 0.], [0., 0.5, 0.], [0., 0., 0.4]],
+        momentum: [60., 160., 0.],
+        speed: 100.,
+        bound: 110.,
+    };
+    let mut cursor = SpinCursor::default();
+    let mut baseline = 0;
+    for i in 1..=96 {
+        let h = i as f64 / 960.;
+        let mut fresh = SpinCursor::default();
+        let expected = spin.sample_from(h, &mut fresh).unwrap();
+        baseline += fresh.evaluations;
+        assert_eq!(spin.sample_from(h, &mut cursor).unwrap(), expected);
+    }
+    assert!(
+        cursor.evaluations * 10 < baseline,
+        "{} vs {}",
+        cursor.evaluations,
+        baseline
+    );
+    for h in [0.07, 0.002, 0.34, 0.38, 0.016, 0.] {
+        assert_eq!(
+            spin.sample_from(h, &mut cursor).unwrap(),
+            spin.sample(h).unwrap()
+        );
     }
 }
 

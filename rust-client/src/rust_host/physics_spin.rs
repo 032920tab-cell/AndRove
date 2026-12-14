@@ -1,7 +1,7 @@
 //! Sweep about a translating assembly mass center. Time is measured in seconds.
 use super::*;
 use geometry::PosedPrimitive as Solid;
-use physics_angular::FreeSpin;
+use physics_angular::{FreeSpin, SpinCursor};
 
 #[derive(Clone, Copy)]
 struct Flight {
@@ -191,8 +191,12 @@ pub(super) fn sensor_pair(
 fn sensor_crosses(a: Flight, b: Flight, dt: f64) -> bool {
     if a.angular == [0.; 3] && b.angular == [0.; 3] {
         return a
-            .pose(0.)
-            .crosses(&b.pose(0.), scale3(sub3(a.linear, b.linear), dt))
+            .sample(0., &mut SpinCursor::default())
+            .0
+            .crosses(
+                &b.sample(0., &mut SpinCursor::default()).0,
+                scale3(sub3(a.linear, b.linear), dt),
+            )
             .unwrap_or(false);
     }
     matches!(cast(a, b, dt), Ok(Some(_)))
@@ -219,48 +223,48 @@ impl Flight {
     fn pivot(&self, time: f64) -> [f64; 3] {
         add3(self.center, scale3(self.linear, time + self.offset))
     }
-    fn velocity(&self, time: f64, point: [f64; 3]) -> [f64; 3] {
-        add3(
-            self.linear,
-            cross3(
-                self.tumble
-                    .as_ref()
-                    .and_then(|spin| spin.sample(time + self.offset))
-                    .map_or(self.angular, |(_, w)| w),
-                sub3(point, self.pivot(time)),
-            ),
-        )
+    fn velocity(&self, time: f64, point: [f64; 3], angular: [f64; 3]) -> [f64; 3] {
+        add3(self.linear, cross3(angular, sub3(point, self.pivot(time))))
     }
-    fn pose(&self, time: f64) -> Solid {
+    fn sample(&self, time: f64, cursor: &mut SpinCursor) -> (Solid, [f64; 3]) {
         let speed = len3(self.angular);
         let elapsed = time + self.offset;
         if elapsed == 0. {
-            return self.part;
+            return (self.part, self.angular);
         }
         if speed < 1e-8 {
-            return Solid {
-                position: add3(self.part.position, scale3(self.linear, elapsed)),
-                ..self.part
-            };
+            return (
+                Solid {
+                    position: add3(self.part.position, scale3(self.linear, elapsed)),
+                    ..self.part
+                },
+                self.angular,
+            );
         }
-        let step = self
+        let (step, angular) = self
             .tumble
             .as_ref()
             .and_then(|spin| {
-                let (rotation, _) = spin.sample(elapsed)?;
-                Some(mul_mat(&rotation, &transpose_mat(&spin.rotation)))
+                let (rotation, w) = spin.sample_from(elapsed, cursor)?;
+                Some((mul_mat(&rotation, &transpose_mat(&spin.rotation)), w))
             })
             .unwrap_or_else(|| {
-                axis_angle_matrix(scale3(self.angular, 1. / speed), speed * elapsed)
+                (
+                    axis_angle_matrix(scale3(self.angular, 1. / speed), speed * elapsed),
+                    self.angular,
+                )
             });
-        Solid {
-            position: add3(
-                self.pivot(time),
-                mul_mat_vec(&step, sub3(self.part.position, self.center)),
-            ),
-            rotation: mul_mat(&step, &self.part.rotation),
-            ..self.part
-        }
+        (
+            Solid {
+                position: add3(
+                    self.pivot(time),
+                    mul_mat_vec(&step, sub3(self.part.position, self.center)),
+                ),
+                rotation: mul_mat(&step, &self.part.rotation),
+                ..self.part
+            },
+            angular,
+        )
     }
 }
 
@@ -271,12 +275,18 @@ fn cast(a: Flight, b: Flight, limit: f64) -> Result<Option<(f64, summaries::Face
     }
     let mut time = 0.;
     let mut release = 1e-6 / bound;
+    let mut ca = SpinCursor::default();
+    let mut cb = SpinCursor::default();
     for _ in 0..96 {
-        let (p, q) = (a.pose(time), b.pose(time));
+        let (p, wa) = a.sample(time, &mut ca);
+        let (q, wb) = b.sample(time, &mut cb);
         let gap = p.separating_gap(&q).ok_or(())?;
         if gap < 1e-6 {
             if let Some((face, _)) = round::member_contact(&p, &q, [0.; 3]) {
-                let relative = sub3(a.velocity(time, face.point), b.velocity(time, face.point));
+                let relative = sub3(
+                    a.velocity(time, face.point, wa),
+                    b.velocity(time, face.point, wb),
+                );
                 if dot3(relative, face.normal) >= -1e-9 {
                     // A rebounding tip can be moving away while the opposite
                     // tip swings into the same wall later in this interval.
@@ -403,7 +413,9 @@ pub(super) fn wall(
 ) -> Result<Option<Wall>, ()> {
     let mut hit: Option<Wall> = None;
     for (member, (id, _, moving, _)) in round::solids(body).enumerate() {
-        let area = member_bounds(body, moving, limit);
+        let flight = Flight::body(body, moving);
+        let speed = flight.speed_bound();
+        let area = flight_bounds(body, moving, limit, speed);
         let excluded = ignore.get(id);
         for (collider, col) in colliders.nearby(area) {
             if !round::eligible(body, col, area, excluded) {
@@ -421,10 +433,9 @@ pub(super) fn wall(
                 linear: [0.; 3],
                 angular: [0.; 3],
             };
-            if let Some((time, face)) = cast(Flight::body(body, moving), fixed, limit)? {
+            if let Some((time, face)) = cast(flight, fixed, limit)? {
                 if let Some(first) = hit.as_mut() {
-                    let closing_bound =
-                        Flight::body(body, moving).speed_bound() + len3(body.lin_vel);
+                    let closing_bound = speed + len3(body.lin_vel);
                     if (first.time - time) * closing_bound <= 1e-7
                         && dot3(first.face.normal, face.normal) > 1. - 1e-8
                     {
@@ -461,8 +472,12 @@ pub(super) fn bounds(body: &SimulatedAssembly, h: f64) -> Aabb3 {
 
 pub(super) fn member_bounds(body: &SimulatedAssembly, part: Solid, h: f64) -> Aabb3 {
     let flight = Flight::body(body, part);
+    flight_bounds(body, part, h, flight.speed_bound())
+}
+
+fn flight_bounds(body: &SimulatedAssembly, part: Solid, h: f64, speed: f64) -> Aabb3 {
     let ext = world_extents(&part.rotation, scale3(part.size, 0.5));
-    let margin = flight.speed_bound() * h;
+    let margin = speed * h;
     Aabb3::from_center_extents(part.position, ext.map(|s| s + margin))
         .swept(scale3(body.lin_vel, h))
 }
