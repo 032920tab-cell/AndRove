@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Read;
 use std::rc::{Rc, Weak};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 const MAX_IN_FLIGHT: usize = 8;
@@ -82,14 +82,24 @@ impl Fetch for Https {
     }
 }
 
-type Slot = Arc<Mutex<Option<Result<Json, String>>>>;
+type Slot = Arc<OnceLock<Result<Arc<Json>, String>>>;
 type Finish = Rc<dyn Fn(&Lua, &Json) -> mlua::Result<MultiValue>>;
+
+#[path = "lookup_cache.rs"]
+mod lookup_cache;
+
+struct Pending {
+    request: Request,
+    slot: Slot,
+    finish: Finish,
+    deadline: Instant,
+}
 
 struct State {
     fetch: Arc<dyn Fetch>,
-    cache: HashMap<Request, Result<Json, String>>,
+    cache: lookup_cache::Cache,
     in_flight: HashMap<Request, Slot>,
-    waiting: HashMap<u64, (Request, Finish, Instant)>,
+    waiting: HashMap<u64, Rc<Pending>>,
     next_token: u64,
     drivers: HashMap<&'static str, Function>,
 }
@@ -107,7 +117,7 @@ fn state(lua: &Lua) -> StateRef {
         .build();
     let state = Rc::new(RefCell::new(State {
         fetch: if cfg!(test) { Arc::new(Offline) } else { Arc::new(Https(agent)) },
-        cache: HashMap::new(),
+        cache: lookup_cache::Cache::default(),
         in_flight: HashMap::new(),
         waiting: HashMap::new(),
         next_token: 1,
@@ -145,10 +155,10 @@ fn begin(lua: &Lua, start: Start, can_wait: bool) -> mlua::Result<MultiValue> {
         Start::Fetch(request, finish) => (request, finish),
     };
     let state = state(lua);
-    let cached = state.borrow().cache.get(&request).cloned();
+    let cached = state.borrow().cache.get(&request);
     if let Some(result) = cached {
         let mut out = vec![Value::Boolean(true)];
-        out.extend(finish_result(lua, &finish, result)?);
+        out.extend(finish(lua, &result)?);
         return Ok(MultiValue::from_vec(out));
     }
     if !can_wait {
@@ -159,11 +169,19 @@ fn begin(lua: &Lua, start: Start, can_wait: bool) -> mlua::Result<MultiValue> {
         return Ok(MultiValue::from_vec(out));
     }
     let mut s = state.borrow_mut();
+    // A canceled coroutine won't poll again. Don't let it hold a completed
+    // response or prevent new requests indefinitely.
+    let now = Instant::now();
+    s.waiting.retain(|_, p| p.deadline > now);
+    s.in_flight.retain(|_, slot| slot.get().is_none() || Arc::strong_count(slot) > 1);
+    if s.waiting.len() >= 256 {
+        return Err(err("too many pending web queries"));
+    }
     if !s.in_flight.contains_key(&request) {
         if s.in_flight.len() >= MAX_IN_FLIGHT {
             return Err(err("too many Roblox web requests at once; try again shortly"));
         }
-        let slot: Slot = Arc::new(Mutex::new(None));
+        let slot: Slot = Arc::new(OnceLock::new());
         let fetch = s.fetch.clone();
         let thread_slot = slot.clone();
         let thread_request = request.clone();
@@ -171,39 +189,26 @@ fn begin(lua: &Lua, start: Start, can_wait: bool) -> mlua::Result<MultiValue> {
             .name("rove-web-lookup".into())
             .spawn(move || {
                 let result = fetch.fetch(&thread_request);
-                if let Ok(mut slot) = thread_slot.lock() {
-                    *slot = Some(result);
-                }
+                let _ = thread_slot.set(result.map(Arc::new));
             })
             .map_err(|_| err("could not start a web request"))?;
         s.in_flight.insert(request.clone(), slot);
     }
     let token = s.next_token;
     s.next_token += 1;
-    s.waiting.insert(token, (request, finish, Instant::now() + REQUEST_DEADLINE));
+    let slot = s.in_flight[&request].clone();
+    s.waiting.insert(token, Rc::new(Pending { request, slot, finish, deadline: now + REQUEST_DEADLINE }));
     Ok(MultiValue::from_vec(vec![Value::Boolean(false), Value::Number(token as f64)]))
-}
-
-fn finish_result(lua: &Lua, finish: &Finish, result: Result<Json, String>) -> mlua::Result<MultiValue> {
-    match result {
-        Ok(json) => finish(lua, &json),
-        Err(message) => Err(err(message)),
-    }
 }
 
 /// Poll: "pending", or "ok" plus the answer, or "err" plus the reason.
 fn poll(lua: &Lua, token: u64) -> mlua::Result<MultiValue> {
     let state = state(lua);
-    let Some((request, finish, deadline)) = state.borrow().waiting.get(&token).cloned() else {
+    let Some(p) = state.borrow().waiting.get(&token).cloned() else {
         return Err(err("unknown web request"));
     };
-    let slot = state.borrow().in_flight.get(&request).cloned();
-    let done = match &slot {
-        Some(slot) => slot.lock().ok().and_then(|mut s| s.take()),
-        None => state.borrow().cache.get(&request).cloned(),
-    };
-    let Some(result) = done else {
-        if Instant::now() > deadline {
+    let Some(result) = p.slot.get() else {
+        if Instant::now() > p.deadline {
             state.borrow_mut().waiting.remove(&token);
             return Ok(MultiValue::from_vec(vec![
                 Value::String(lua.create_string("err")?),
@@ -215,13 +220,16 @@ fn poll(lua: &Lua, token: u64) -> mlua::Result<MultiValue> {
     {
         let mut s = state.borrow_mut();
         s.waiting.remove(&token);
-        s.in_flight.remove(&request);
-        // Failures aren't cached for long-lived sessions to retry later.
-        if result.is_ok() {
-            s.cache.insert(request, result.clone());
+        // Late joiners still own their slot. A retry after a failure may have
+        // already installed a different slot for the same request.
+        if s.in_flight.get(&p.request).is_some_and(|slot| Arc::ptr_eq(slot, &p.slot)) {
+            s.in_flight.remove(&p.request);
+            if let Ok(row) = result {
+                s.cache.insert(p.request.clone(), row.clone());
+            }
         }
     }
-    match finish_result(lua, &finish, result) {
+    match result.as_ref().map_err(|msg| err(msg.clone())).and_then(|row| (p.finish)(lua,row)) {
         Ok(values) => {
             let mut out = vec![Value::String(lua.create_string("ok")?)];
             out.extend(values);
@@ -523,7 +531,8 @@ fn humanoid_description(lua: &Lua, ctx: &WorldRef, json: &Json) -> mlua::Result<
         ("ProportionScale", "proportion"),
         ("BodyTypeScale", "bodyType"),
     ] {
-        if let Some(value) = json.pointer(&format!("/scales/{field}")).and_then(Json::as_f64) {
+        if let Some(value) = json.get("scales").or_else(|| json.get("scale"))
+            .and_then(|scales|scales.get(field)).and_then(Json::as_f64) {
             set(&id, key, Json::from(value))?;
         }
     }
@@ -538,7 +547,9 @@ fn humanoid_description(lua: &Lua, ctx: &WorldRef, json: &Json) -> mlua::Result<
     ];
     let mut colors = HashMap::new();
     for (part, key, field) in parts {
-        if let Some(color) = color3_hex(json.pointer(&format!("/bodyColor3s/{field}")).and_then(Json::as_str)) {
+        let hex = json.get("bodyColor3s").and_then(|v| v.get(field))
+            .or_else(|| json.get("bodyColors").and_then(|v| v.get(field.trim_end_matches('3'))));
+        if let Some(color) = color3_hex(hex.and_then(Json::as_str)) {
             set(&id, key, color.clone())?;
             colors.insert(part, color);
         }
@@ -605,6 +616,9 @@ fn humanoid_description(lua: &Lua, ctx: &WorldRef, json: &Json) -> mlua::Result<
 
 // ---------- wiring ----------
 
+#[path = "catalog_queries.rs"]
+mod catalog_queries;
+
 const METHODS: &[(&str, &str, Starter)] = &[
     ("Player", "IsInGroup", is_in_group),
     ("Player", "GetRankInGroup", rank_in_group),
@@ -617,30 +631,19 @@ const METHODS: &[(&str, &str, Starter)] = &[
     ("Players", "GetCharacterAppearanceInfoAsync", appearance_queries::appearance),
     ("Players", "GetHumanoidDescriptionFromOutfitIdAsync", appearance_queries::outfit),
     ("GroupService", "GetRolesInGroupAsync", appearance_queries::roles),
+    ("AssetService", "GetBundleDetailsAsync", catalog_queries::bundle),
+    ("AvatarEditorService", "GetRecommendedBundlesAsync", catalog_queries::recommendations),
+    ("AvatarEditorService", "GetItemDetailsAsync", catalog_queries::item),
+    ("AvatarEditorService", "GetBatchItemDetailsAsync", catalog_queries::batch),
+    ("AvatarEditorService", "GetOutfitDetailsAsync", catalog_queries::outfit),
 ];
 
-macro_rules! getter {
-    ($fn_name:ident, $index:expr) => {
-        fn $fn_name(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
-            let (class, name, starter) = METHODS[$index];
-            if !world::is_a(ctx, id, class) {
-                return Ok(None);
-            }
-            Ok(Some(Value::Function(driver(lua, ctx, class, name, starter)?)))
-        }
+fn getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
+    let Some(&(class, name, starter)) = METHODS.iter().find(|(c, n, _)| *n == key && world::is_a(ctx,id,c)) else {
+        return Ok(None);
     };
+    Ok(Some(Value::Function(driver(lua, ctx, class, name, starter)?)))
 }
-getter!(get_0, 0);
-getter!(get_1, 1);
-getter!(get_2, 2);
-getter!(get_3, 3);
-getter!(get_4, 4);
-getter!(get_5, 5);
-getter!(get_6, 6);
-getter!(get_7, 7);
-getter!(get_8, 8);
-getter!(get_9, 9);
-getter!(get_10, 10);
 
 /// True for methods answered here; plain method registrations for these are
 /// skipped so the yielding version is the one scripts get.
@@ -649,8 +652,7 @@ pub(super) fn handles(class: &str, name: &str) -> bool {
 }
 
 pub(super) fn install(ctx: &WorldRef) {
-    let getters: [world::Getter; 11] = [get_0, get_1, get_2, get_3, get_4, get_5, get_6, get_7, get_8, get_9, get_10];
-    for ((_, name, _), getter) in METHODS.iter().zip(getters) {
-        world::register_getter(ctx, name, getter);
+    for &(class, name, _) in METHODS {
+        world::register_class_keyed_getter(ctx, class, name, getter);
     }
 }

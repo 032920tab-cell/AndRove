@@ -88,8 +88,10 @@ end
 
 local function awards(o,user,ids,details)
     user=uid(user)
+    assert(user==game:GetService("Players").LocalPlayer.UserId,"Badges may be checked only for the local player")
     local result,seen={},{}
-    assert(#ids<=10,"Maximum 10 badges per request")
+    local limit=if details then 100 else 10
+    assert(#ids<=limit,"Maximum "..limit.." badges per request")
     for i=1,#ids do
         local id=rawget(ids,i)
         assert(type(id)=="number" and id%1==0 and id>0,"Expected positive badge id")

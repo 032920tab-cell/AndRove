@@ -375,3 +375,101 @@ fn recorder_capture_and_media_pin_contracts() -> Result<()> {
     )
     .exec()
 }
+
+#[test]
+fn public_catalog_decodes_typed_fields_and_unblocks_all_waiters() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::{Arc, Mutex};
+    struct Canned(Mutex<Vec<String>>, std::sync::atomic::AtomicBool);
+    impl Fetch for Canned {
+        fn fetch(&self, request: &Request) -> std::result::Result<serde_json::Value, String> {
+            let url = request.url();
+            self.0.lock().unwrap().push(url.into());
+            let item = json!({"itemType":"Asset","assetType":8,"id":42,"name":"Hat","owned":true,"isPurchasable":true});
+            let bundle = json!({"id":4,"name":"Body","bundleType":"BodyParts","items":[{"type":"Asset","assetType":8,"id":42}]});
+            Ok(match url {
+                "https://avatar.roblox.com/v4/outfits/8/details" => json!({"outfitModel":{
+                    "id":8,"assets":[{"assetType":{"name":"Shirt","id":11},"id":222}],
+                    "scale":{"width":0.8},"bodyColors":{"headColor":"FF0000"}
+                }}),
+                "https://catalog.roblox.com/v1/bundles/4/details" => bundle,
+                "https://catalog.roblox.com/v1/bundles/4/recommendations?limit=10" => {
+                    json!({"data":[bundle]})
+                }
+                "https://catalog.roblox.com/v1/catalog/items/42/details?itemType=Asset" => item,
+                "https://catalog.roblox.com/v1/catalog/items/details" => {
+                    let Request::PostJson(_, body) = request else {
+                        return Err("not a batch".into());
+                    };
+                    if !body.contains("42") {
+                        return Err("missing ids".into());
+                    }
+                    json!({"data":[item]})
+                }
+                _ => {
+                    // Release only after both tasks have started their request.
+                    for _ in 0..200 {
+                        if self.1.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    return Err("missing bundle".into());
+                }
+            })
+        }
+    }
+    let (lua, _w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    let requests = Arc::new(Canned(Mutex::default(), Default::default()));
+    set_fetch(&lua, requests.clone());
+    lua.load(r#"
+        failed=0
+        for i=1,2 do
+            task.spawn(function()
+                local ok,msg=pcall(assets.GetBundleDetailsAsync,assets,99)
+                assert(not ok and string.find(tostring(msg),"missing bundle"),tostring(msg))
+                failed+=1
+            end)
+        end
+        task.spawn(function()
+            local a=game:GetService("AvatarEditorService")
+            local info=a:GetOutfitDetailsAsync(8)
+            assert(info.Assets[1].AssetType.Name=="Shirt" and info.BodyColors.HeadColor==Color3.new(1,0,0))
+            local d=game.Players:GetHumanoidDescriptionFromOutfitIdAsync(8)
+            assert(d.Shirt==222 and d.HeadColor==info.BodyColors.HeadColor and math.abs(d.WidthScale-.8)<.001)
+            local b=assets:GetBundleDetailsAsync(4)
+            assert(b.Name=="Body" and b.Items[1].AssetType=="Hat")
+            b.Items[1].Id=3
+            assert(assets:GetBundleDetailsAsync(4).Items[1].Id==42)
+            assert(a:GetRecommendedBundlesAsync(4)[1].Items[1].Id==42)
+            local kind=Enum.AvatarItemType.Asset
+            local detail=a:GetItemDetailsAsync(42,kind)
+            assert(detail.Name=="Hat" and detail.AssetType=="Hat" and detail.Owned==nil and detail.IsPurchasable==nil)
+            local rows=a:GetBatchItemDetailsAsync({42,43},kind)
+            assert(#rows==1 and rows[1].Id==42)
+            finished=true
+        end)
+    "#).exec()?;
+    tick(&lua, &s);
+    requests.1.store(true, std::sync::atomic::Ordering::Release);
+    for _ in 0..400 {
+        tick(&lua, &s);
+        if lua
+            .load("return finished and failed==2")
+            .eval::<bool>()
+            .unwrap_or(false)
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load("assert(finished and failed==2)").exec()?;
+    let log = requests.0.lock().unwrap();
+    assert_eq!(
+        log.len(),
+        6,
+        "shared lookups should coalesce or hit cache: {log:?}"
+    );
+    Ok(())
+}

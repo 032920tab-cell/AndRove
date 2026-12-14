@@ -242,22 +242,17 @@ pub(super) fn install(ctx: &WorldRef) {
             (
                 "AvatarEditorService",
                 &[
-                    "GetBatchItemDetailsAsync",
                     "GetBundlesByAssetIdAsync",
                     "GetFavoriteAsync",
                     "GetHeadShapesAsync",
                     "GetInventoryAsync",
-                    "GetItemDetailsAsync",
-                    "GetOutfitDetailsAsync",
                     "GetOutfitsAsync",
                     "GetRecommendedAssetsAsync",
-                    "GetRecommendedBundlesAsync",
                 ],
             ),
             (
                 "AssetService",
                 &[
-                    "GetBundleDetailsAsync",
                     "SearchAudioAsync",
                     "GetAudioMetadataAsync",
                     "GetAssetIdsForPackageAsync",

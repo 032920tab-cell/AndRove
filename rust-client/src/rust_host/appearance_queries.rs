@@ -71,9 +71,10 @@ pub(super) fn outfit(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Re
     lookup(
         lua,
         session(ctx, "outfitAvatar", id),
-        format!("https://avatar.roblox.com/v1/outfits/{id}/details"),
+        format!("https://avatar.roblox.com/v4/outfits/{id}/details"),
         Rc::new(move |lua, json| {
             let ctx = weak.upgrade().ok_or_else(|| err("world released"))?;
+            let json = json.get("outfitModel").unwrap_or(json);
             if !json.get("assets").is_some_and(Json::is_array) {
                 return Err(err("Invalid outfit details"));
             }

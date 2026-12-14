@@ -40,10 +40,7 @@ end
 local function inventory()
     assert(read("inventoryAccess")==true,"Inventory read access has not been granted")
 end
-local function item(id,kind)
-    assert(kind==Enum.AvatarItemType.Asset or kind==Enum.AvatarItemType.Bundle,"Invalid AvatarItemType")
-    return read(if kind==Enum.AvatarItemType.Bundle then "bundles" else "items",positive(id))
-end
+
 local function required(row)
     assert(row~=nil,"Item not available in this session")
     return row
@@ -57,19 +54,9 @@ function M.GetAnimationsAsync(_,user)
 end
 function M.GetAlliesAsync(_,id) return pages("StandardPages",read("allies",positive(id)) or {}) end
 function M.GetEnemiesAsync(_,id) return pages("StandardPages",read("enemies",positive(id)) or {}) end
-function M.GetBundleDetailsAsync(_,id) return required(read("bundles",positive(id))) end
+
 function M.GetAssetIdsForPackageAsync(_,id) return required(read("packages",positive(id))) end
-function M.GetItemDetailsAsync(_,id,kind) return required(item(id,kind)) end
-function M.GetOutfitDetailsAsync(_,id) return required(read("outfitDetails",positive(id))) end
-function M.GetBatchItemDetailsAsync(_,ids,kind)
-    assert(#ids>0 and #ids<=100,"Invalid number of items")
-    local result={}
-    for _,id in ipairs(ids) do
-        local entry=item(id,kind)
-        if entry then table.insert(result,entry) end
-    end
-    return result
-end
+
 function M.GetBundlesByAssetIdAsync(_,id,limit)
     local rows={}
     for _,ref in read("bundlesByAsset",positive(id)) or {} do
@@ -115,7 +102,7 @@ function M.GetRecommendedAssetsAsync(_,kind,context)
     if context~=0 then positive(context) end
     return read("recommendedAssets",kind.Name,context) or read("recommendedAssets",kind.Name,0) or {}
 end
-function M.GetRecommendedBundlesAsync(_,id) return read("recommendedBundles",positive(id)) or {} end
+
 function M.CreateHumanoidModelFromUserIdAsync(players,id)
     assert(typeof(players)=="Instance" and players:IsA("Players"),"Expected Players")
     if typeof(id)=="User" then id=id.UserId end
