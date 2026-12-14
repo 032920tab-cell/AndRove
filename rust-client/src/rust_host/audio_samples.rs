@@ -20,6 +20,22 @@ pub(super) struct Pcm {
     pub samples: Vec<i16>,
 }
 impl Pcm {
+    pub(super) fn silence(rate: u32) -> Self {
+        Self {
+            rate,
+            samples: Vec::new(),
+        }
+    }
+    pub(super) fn append(&mut self, data: &[i16]) -> bool {
+        let Some(n) = self.samples.len().checked_add(data.len()) else {
+            return false;
+        };
+        if self.reserve(n, None).is_none() {
+            return false;
+        }
+        self.samples.extend_from_slice(data);
+        true
+    }
     /// Charge the allocation, including unused growth space. Reserve before
     /// allocating so concurrent decoders cannot all spend the same budget.
     fn reserve(&mut self, needed: usize, frames: Option<u64>) -> Option<()> {

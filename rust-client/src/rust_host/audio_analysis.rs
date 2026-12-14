@@ -12,7 +12,7 @@ pub(super) struct Window {
     bins: OnceCell<Vec<f64>>,
 }
 
-fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<(String, f64)>> {
+pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<(String, f64)>> {
     let links = audio_wiring::audio_inputs(lua, ctx);
     let mut incoming: HashMap<&str, Vec<&str>> = HashMap::new();
     for (dst, source) in links.inputs() {

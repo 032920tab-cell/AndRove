@@ -339,3 +339,51 @@ fn scheduled_actions_are_sample_clocked_even_in_a_single_tick() {
     assert!(!p.active());
     assert!((p.position - 0.6).abs() < 1e-9);
 }
+
+#[test]
+fn recording_roundtrips_pcm_and_rejects_upstream_device_input() {
+    let (lua,ctx,s)=setup();
+    lua.load(r#"
+        rec=Instance.new("AudioRecorder",audio)
+        fader=Instance.new("AudioFader",audio)
+        fader.Volume=.5
+        function link(a,b)
+            local w=Instance.new("Wire",audio)
+            w.SourceInstance,w.TargetInstance=a,b
+            assert(w.Connected)
+            return w
+        end
+        link(p,fader)
+        link(fader,rec)
+        p.Volume=1
+        p:Play()
+        assert(rec:CanRecordAsync())
+        rec:RecordAsync()
+        assert(rec.IsRecording)
+    "#).exec().unwrap();
+    super::super::step(&lua,&ctx,0.25).unwrap();
+    lua.load(r#"
+        rec:Stop()
+        assert(not rec.IsRecording and math.abs(rec.TimeLength-.25)<.0001)
+        local data=rec:GetTemporaryContent()
+        assert(data==rec:GetTemporaryContent() and data~=Content.none)
+        replay=Instance.new("AudioPlayer",audio)
+        replay.AudioContent=data
+        assert(replay.IsReady and replay.TimeLength==rec.TimeLength)
+        rec:Clear()
+        assert(rec.TimeLength==0 and rec:GetTemporaryContent()==Content.none)
+        task.spawn(function() recorded=replay:GetWaveformAsync(NumberRange.new(0,32/48000),32) end)
+        local device=Instance.new("AudioDeviceInput",audio)
+        link(device,fader)
+        assert(rec:GetUnrecordableInstancesAsync()[1]==device)
+        assert(not rec:CanRecordAsync() and not pcall(rec.RecordAsync,rec))
+        local filter=Instance.new("AudioFilter")
+        filter.Gain=6
+        assert(math.abs(filter:GetGainAt(filter.Frequency)-6)<.01)
+        filter.FilterType=Enum.AudioFilterType.Lowpass12dB
+        assert(math.abs(filter:GetGainAt(filter.Frequency)+3.01)<.05)
+        assert(filter:GetGainAt(100)>filter:GetGainAt(20000))
+    "#).exec().unwrap();
+    pump(&lua,&s);
+    lua.load("assert(math.abs(recorded[9]-.25)<.001 and math.abs(recorded[25]+.25)<.001)").exec().unwrap();
+}

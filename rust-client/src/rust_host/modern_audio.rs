@@ -8,6 +8,10 @@ use std::time::{Duration, Instant};
 mod analysis;
 #[path = "audio_samples.rs"]
 mod audio_samples;
+#[path = "audio_recording.rs"]
+mod recording;
+pub(in crate::rust_host) use recording::forget;
+pub(super) use recording::record;
 #[cfg(test)]
 #[path = "modern_audio_tests.rs"]
 mod tests;
@@ -57,7 +61,7 @@ struct Asset {
     failed: bool,
     analysis_failed: bool,
     loading_samples: bool,
-    samples: Option<audio_samples::Pcm>,
+    samples: Option<Rc<audio_samples::Pcm>>,
     last_read: f64,
     waiting: bool,
 }
@@ -72,6 +76,14 @@ impl Asset {
         }
     }
     fn request(&mut self, lua: &Lua, uri: &str) {
+        if uri.starts_with(recording::PREFIX) {
+            if self.samples.is_none() {
+                self.samples=recording::resolve(lua,uri);
+                self.failed=self.samples.is_none();
+                self.duration=self.samples.as_ref().map_or(0.,|pcm|pcm.samples.len() as f64/pcm.rate as f64);
+            }
+            return;
+        }
         if self.waiting
             || self.pending.is_some()
             || self.failed
@@ -95,7 +107,7 @@ impl Asset {
             match pending.try_recv() {
                 Ok(Some(result)) => {
                     self.duration = result.duration;
-                    self.samples = result.pcm;
+                    self.samples = result.pcm.map(Rc::new);
                     self.analysis_failed = self.loading_samples && self.samples.is_none();
                     self.last_read = now;
                     self.pending = None;
@@ -108,7 +120,7 @@ impl Asset {
                 Err(mpsc::TryRecvError::Empty) => return,
             }
         }
-        if self.samples.is_some() && now - self.last_read > 5. {
+        if self.samples.is_some() && now - self.last_read > 5. && !uri.starts_with(recording::PREFIX) {
             self.samples = None;
             self.demand = false;
         }
@@ -492,6 +504,7 @@ fn waveform(lua: &Lua, ctx: &WorldRef, _: &str) -> mlua::Result<Option<Value>> {
 }
 
 pub(super) fn install(ctx: &WorldRef) {
+    recording::install(ctx);
     world::register_method(ctx, "SoundService", "GetMixerTime", |lua, _, _, _| {
         one(Value::Number(clock(ensure_store(lua).clock)))
     });
