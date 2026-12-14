@@ -37,6 +37,196 @@ fn dimensions(a: &SimulatedAssembly) -> (f64, f64) {
     (x, y.min(z))
 }
 
+// If a box edge is parallel to the drum, the solids are extrusions.
+// In the transverse plane the closest point is on a rectangle, including
+// at a corner. Center the impulse along the shared axial interval.
+fn extruded(a: &SimulatedAssembly, b: &SimulatedAssembly) -> Option<(summaries::Face, f64)> {
+    let axis = normalize3(col0(&a.rot));
+    let rot = orthonormalize(b.rot);
+    let local = mul_mat_vec(&transpose_mat(&rot), axis);
+    let k = local.iter().position(|v| v.abs() > 1. - 1e-12)?;
+    let (half, r) = dimensions(a);
+    let h = b.collision_half();
+    let delta = mul_mat_vec(&transpose_mat(&rot), sub3(a.pos, b.pos));
+    let mut nearest = std::array::from_fn(|i| delta[i].clamp(-h[i], h[i]));
+    let dx = half + h[k] - delta[k].abs();
+    nearest[k] = delta[k];
+    let radial = sub3(delta, nearest);
+    let len = len3(radial);
+    let mut dr = r - len;
+    let mut n = if len > 1e-10 {
+        scale3(radial, 1. / len)
+    } else {
+        let mut i = (k + 1) % 3;
+        let j = (k + 2) % 3;
+        if h[i] - delta[i].abs() > h[j] - delta[j].abs() {
+            i = j;
+        }
+        dr += h[i] - delta[i].abs();
+        let mut v = [0.; 3];
+        v[i] = delta[i].signum();
+        v
+    };
+    let depth = dx.min(dr);
+    let mut point;
+    if dx < dr {
+        n = [0.; 3];
+        n[k] = delta[k].signum();
+        point = nearest;
+        point[k] = n[k] * (h[k] - dx * 0.5);
+    } else {
+        point = sub3(delta, scale3(n, r - dr * 0.5));
+        point[k] = ((delta[k] - half).max(-h[k]) + (delta[k] + half).min(h[k])) * 0.5;
+    }
+    Some((
+        summaries::Face {
+            normal: mul_mat_vec(&rot, n),
+            point: add3(b.pos, mul_mat_vec(&rot, point)),
+            area: 0.,
+        },
+        depth,
+    ))
+}
+
+// For skew axes, the common perpendicular locates a side/side
+// contact only when its endpoints lie on both finite center lines.
+fn crossed(a: &SimulatedAssembly, b: &SimulatedAssembly) -> Option<(summaries::Face, f64)> {
+    let u = normalize3(col0(&a.rot));
+    let v = normalize3(col0(&b.rot));
+    let c = dot3(u, v);
+    let denom = 1. - c * c;
+    if denom < 1e-10 {
+        return None;
+    }
+    let delta = sub3(b.pos, a.pos);
+    let s = (dot3(u, delta) - c * dot3(v, delta)) / denom;
+    let t = c * s - dot3(v, delta);
+    let (ha, ra) = dimensions(a);
+    let (hb, rb) = dimensions(b);
+    if s.abs() > ha || t.abs() > hb {
+        return None;
+    }
+    let p = add3(a.pos, scale3(u, s));
+    let q = add3(b.pos, scale3(v, t));
+    let d = len3(sub3(p, q));
+    if d < 1e-9 {
+        return None;
+    }
+    let normal = scale3(sub3(p, q), 1. / d);
+    let depth = ra + rb - d;
+    let point = sub3(p, scale3(normal, ra - depth * 0.5));
+    Some((
+        summaries::Face {
+            point,
+            normal,
+            area: 0.,
+        },
+        depth,
+    ))
+}
+
+pub(super) fn mixed_contact(
+    a: &SimulatedAssembly,
+    b: &SimulatedAssembly,
+) -> Option<(summaries::Face, f64)> {
+    if a.shape == 1 {
+        let (mut face, d) = mixed_contact(b, a)?;
+        face.normal = scale3(face.normal, -1.);
+        return Some((face, d));
+    }
+    let analytic = if b.shape == 1 {
+        extruded(a, b)
+    } else {
+        crossed(a, b)
+    };
+    if let Some((face, d)) = analytic {
+        return (d >= -1e-6).then_some((face, d));
+    }
+    if b.shape == 1 {
+        let dir = normalize3(sub3(b.pos, a.pos));
+        if let Some((_, mut face, depth)) = fixed_face(a, &precise::piece(b, 0), dir, 1e-7) {
+            face.point = sub3(face.point, scale3(face.normal, depth * 0.5));
+            return Some((face, depth));
+        }
+    }
+    // Recover the contact plane for rim contacts by casting from a
+    // separated pose. The target stays in its current world frame.
+    let mut moving = precise::piece(a, 0);
+    let other = precise::piece(b, 0);
+    // A retreat along velocity alone could cross an obstacle that the
+    // drum has already left. Confirm overlap and retreat toward the
+    // current separating side, even when the relative velocity reverses.
+    if geometry::primitives_overlap(&moving, &other) == Some(false) {
+        return None;
+    }
+    let delta = sub3(b.pos, a.pos);
+    let v = sub3(a.lin_vel, b.lin_vel);
+    let dir = if dot3(v, delta) > 1e-8 {
+        normalize3(v)
+    } else if len3(delta) > 1e-8 {
+        normalize3(delta)
+    } else {
+        col0(&a.rot)
+    };
+    let retreat = len3(moving.size) + len3(other.size);
+    moving.position = sub3(a.pos, scale3(dir, retreat));
+    let (travel, point, normal) = moving.sweep_direction(&other, dir, retreat).ok()??;
+    if normal == [0.; 3] || travel > retreat + 1e-6 {
+        return None;
+    }
+    let depth = (retreat - travel) * -dot3(dir, normal);
+    let point = sub3(point, scale3(normal, 0.5 * depth));
+    Some((
+        summaries::Face {
+            point,
+            normal,
+            area: 0.,
+        },
+        depth,
+    ))
+}
+
+pub(super) fn mixed_impact(
+    a: &SimulatedAssembly,
+    b: &SimulatedAssembly,
+    limit: f64,
+) -> Option<f64> {
+    let v = sub3(a.lin_vel, b.lin_vel);
+    let speed = len3(v);
+    if speed < 1e-9 {
+        return None;
+    }
+    let dir = scale3(v, 1. / speed);
+    let face = if a.shape == 2 && b.shape == 1 {
+        fixed_face(a, &precise::piece(b, 0), dir, speed * limit)
+    } else if b.shape == 2 && a.shape == 1 {
+        fixed_face(b, &precise::piece(a, 0), scale3(dir, -1.), speed * limit)
+    } else {
+        None
+    };
+    let distance = if let Some((d, _, _)) = face {
+        d
+    } else {
+        precise::piece(a, 0)
+            .sweep_direction(&precise::piece(b, 0), dir, speed * limit)
+            .ok()??
+            .0
+    };
+    if distance <= 1e-8 {
+        let (face, _) = mixed_contact(a, b)?;
+        let at = |body: &SimulatedAssembly| {
+            add3(
+                body.lin_vel,
+                cross3(body.ang_vel, sub3(face.point, body.pos)),
+            )
+        };
+        if dot3(sub3(at(a), at(b)), face.normal) >= -1e-7 {
+            return None;
+        }
+    }
+    Some(distance / speed)
+}
+
 // Parallel drums overlap only while both their axial intervals and
 // projected discs overlap. Intersect these time windows before resolving.
 pub(super) fn impact(a: &SimulatedAssembly, b: &SimulatedAssembly, limit: f64) -> Option<f64> {

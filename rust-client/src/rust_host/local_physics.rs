@@ -6798,6 +6798,66 @@ mod tests {
     }
 
     #[test]
+    fn tilted_drum_hits_box_rim_without_recapturing_separating_pair() {
+        let (lua,_world,_sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local b=Instance.new("Part",workspace)
+            b.Size=Vector3.new(10,2,10)
+            b.CFrame=CFrame.new(0,30,0)
+            local a=Instance.new("Part",workspace)
+            a.Shape=Enum.PartType.Cylinder
+            a.Size=Vector3.new(4,2,2)
+            a.CFrame=CFrame.new(0,36,0)*CFrame.Angles(0,0,.35)
+            local props=PhysicalProperties.new(1,0,1)
+            a.CustomPhysicalProperties,b.CustomPhysicalProperties=props,props
+            a.AssemblyLinearVelocity=-Vector3.yAxis*480
+            workspace:StepPhysics(1/60)
+            assert(a.AssemblyAngularVelocity.Magnitude>1,tostring(a.AssemblyAngularVelocity))
+            assert(b.AssemblyLinearVelocity.Y<0)
+            local momentum=a.AssemblyLinearVelocity*a.AssemblyMass+b.AssemblyLinearVelocity*b.AssemblyMass
+            assert((momentum+Vector3.yAxis*480*a.AssemblyMass).Magnitude<.02)
+            a.CFrame=CFrame.new(0,32.75,0)*CFrame.Angles(0,0,.35)
+            a.AssemblyAngularVelocity=Vector3.zero
+            a.AssemblyLinearVelocity=Vector3.yAxis
+            b.CFrame=CFrame.new(0,30,0)
+            b.AssemblyAngularVelocity,b.AssemblyLinearVelocity=Vector3.zero,Vector3.zero
+            workspace:StepPhysics(1/240)
+            assert(math.abs(a.Position.Y-32.75-1/240)<.001,tostring(a.Position))
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn moving_drums_hit_box_corners_and_crossed_drums_in_flight() {
+        let (lua,_world,_sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local function make(pos,shape,v)
+                local p=Instance.new("Part",workspace)
+                p.Shape=shape
+                p.Size=Vector3.new(4,2,2)
+                p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                p.CFrame=CFrame.new(pos)
+                p.AssemblyLinearVelocity=v
+                return p
+            end
+            local drum,box=Enum.PartType.Cylinder,Enum.PartType.Block
+            local n=Vector3.new(0,1,1).Unit
+            local origin=Vector3.yAxis*40
+            local a=make(origin-4*n,drum,n*480)
+            local b=make(origin+4*n,box,-n*480)
+            local c=make(Vector3.new(0,80,-4),drum,Vector3.zAxis*480)
+            local d=make(Vector3.new(0,80,4),drum,-Vector3.zAxis*480)
+            d.CFrame=d.CFrame*CFrame.Angles(0,0,math.pi/2)
+            workspace:StepPhysics(1/60)
+            assert(math.abs((b.AssemblyLinearVelocity-a.AssemblyLinearVelocity):Dot(n)-960)<.02,tostring(a.AssemblyLinearVelocity))
+            assert(a.AssemblyAngularVelocity.Magnitude<.01 and b.AssemblyAngularVelocity.Magnitude<.01)
+            assert(math.abs(c.Position.Z+6)<.002 and math.abs(d.Position.Z-6)<.002,tostring(c.Position))
+            assert(math.abs(c.AssemblyLinearVelocity.Z+480)<.02)
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn cylinder_rolls_on_its_side_and_rebounds_radially() {
         let (lua,_world,_sched)=setup_world(vec![]);
         lua.load(r#"

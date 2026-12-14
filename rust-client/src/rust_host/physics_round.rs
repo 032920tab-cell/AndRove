@@ -7,7 +7,7 @@ fn radius(body: &SimulatedAssembly) -> f64 {
 }
 
 pub(super) fn supported(a: &SimulatedAssembly, b: &SimulatedAssembly) -> bool {
-    matches!((a.shape, b.shape), (0, 0..=2) | (1..=2, 0) | (1, 1)) || drum::parallel(a, b)
+    a.shape <= 2 && b.shape <= 2
 }
 
 pub(super) fn contact(
@@ -17,13 +17,13 @@ pub(super) fn contact(
     if a.shape == 1 && b.shape == 1 {
         return box_contact::contact(a, b);
     }
-    if a.shape == 2 && b.shape == 2 {
+    if drum::parallel(a, b) {
         return drum::contact(a, b);
     }
+    if a.shape != 0 && b.shape != 0 {
+        return drum::mixed_contact(a, b);
+    }
     if a.shape != 0 {
-        if b.shape != 0 {
-            return None;
-        }
         let (mut face, depth) = contact(b, a)?;
         face.normal = scale3(face.normal, -1.);
         return Some((face, depth));
@@ -200,10 +200,12 @@ impl Sweep {
                     continue;
                 }
                 if a.shape != 0 || b.shape != 0 {
-                    let time = if a.shape == 2 && b.shape == 2 {
+                    let time = if drum::parallel(a, b) {
                         drum::impact(a, b, limit)
-                    } else if a.shape == b.shape {
+                    } else if a.shape == 1 && b.shape == 1 {
                         box_contact::impact(a, b, limit)
+                    } else if a.shape != 0 && b.shape != 0 {
+                        drum::mixed_impact(a, b, limit)
                     } else {
                         let (ball, cube) = if a.shape == 0 { (a, b) } else { (b, a) };
                         let v = sub3(ball.lin_vel, cube.lin_vel);
