@@ -129,6 +129,7 @@ pub(super) fn sensor_mesh(
     member: MemberView<'_>,
     mesh: &geometry::FixedGeometry,
     fixed: Option<Solid>,
+    source: Option<&geometry::FixedGeometry>,
 ) -> bool {
     let mut work = 0;
     let mut budget = 256;
@@ -137,17 +138,31 @@ pub(super) fn sensor_mesh(
         let speed = flight.speed_bound() + len3(flight.linear);
         if flight.angular == [0.; 3] {
             let delta = scale3(flight.linear, step.duration);
-            let hit = match fixed {
-                Some(post) => precise::mesh_crossing(mesh, flight.part, post, scale3(delta, -1.)),
-                None => mesh.cast(&flight.part, delta).is_ok_and(|v| v.is_some()),
+            let hit = match (fixed, source) {
+                (None, Some(m)) => m
+                    .at_pose(&flight.part)
+                    .sweep_mesh(mesh, delta)
+                    .is_ok_and(|v| v.is_some()),
+                (Some(post), _) => {
+                    precise::mesh_crossing(mesh, flight.part, post, scale3(delta, -1.))
+                }
+                (None, None) => mesh.cast(&flight.part, delta).is_ok_and(|v| v.is_some()),
             };
             if hit {
                 return true;
             }
-        } else if mesh_interval(mesh, step.duration, speed, &mut work, &mut budget, |time| {
-            let part = flight.sample(time, &mut SpinCursor::default()).0;
-            fixed.map_or(part, |post| precise::relative_to(&part, &post))
-        }) {
+        } else if mesh_interval(
+            mesh,
+            source,
+            step.duration,
+            speed,
+            &mut work,
+            &mut budget,
+            |time| {
+                let part = flight.sample(time, &mut SpinCursor::default()).0;
+                fixed.map_or(part, |post| precise::relative_to(&part, &post))
+            },
+        ) {
             return true;
         }
     }
@@ -156,6 +171,7 @@ pub(super) fn sensor_mesh(
 
 fn mesh_interval(
     mesh: &geometry::FixedGeometry,
+    source: Option<&geometry::FixedGeometry>,
     duration: f64,
     speed: f64,
     work: &mut usize,
@@ -175,12 +191,17 @@ fn mesh_interval(
         let mid = (start + end) * 0.5;
         let part = sample(mid);
         let margin = speed * (end - start) * 0.5;
-        match mesh.within_motion(&part, margin, work) {
+        let posed = source.map(|m| m.at_pose(&part));
+        let mut within = |d| match &posed {
+            Some(other) => mesh.mesh_within(other, d, work),
+            None => mesh.within_motion(&part, d, work),
+        };
+        match within(margin) {
             None => return false,
             Some(false) => continue,
             Some(true) => {}
         }
-        if margin <= 1e-7 || mesh.within_motion(&part, 0., work) == Some(true) {
+        if margin <= 1e-7 || within(0.) == Some(true) {
             return true;
         }
         if count + 2 <= pending.len() {
@@ -199,7 +220,7 @@ pub(super) fn sensor_fixed(
     part: Solid,
 ) -> bool {
     if let Some((_, mesh)) = b.local_geometry(ctx, m.id) {
-        return sensor_mesh(b, m, mesh, Some(part));
+        return sensor_mesh(b, m, mesh, Some(part), None);
     }
     let fixed = Flight {
         tumble: None,
@@ -239,10 +260,11 @@ pub(super) fn sensor_pair(
     let left = a.arcs.as_ref().map_or(&[][..], |v| v.as_slice());
     let right = b.arcs.as_ref().map_or(&[][..], |v| v.as_slice());
     let (mut i, mut j) = (0, 0);
-    let mesh = a
-        .local_geometry(ctx, m.id)
-        .map(|(_, mesh)| (mesh, false))
-        .or_else(|| b.local_geometry(ctx, n.id).map(|(_, mesh)| (mesh, true)));
+    let first = a.local_geometry(ctx, m.id).map(|(_, mesh)| mesh);
+    let second = b.local_geometry(ctx, n.id).map(|(_, mesh)| mesh);
+    let mesh = first
+        .map(|mesh| (mesh, false, second))
+        .or_else(|| second.map(|mesh| (mesh, true, None)));
     let mut work = 0;
     let mut budget = 256;
     while i < left.len().max(1) && j < right.len().max(1) {
@@ -258,11 +280,11 @@ pub(super) fn sensor_pair(
                 Flight { offset: t, ..f }
             };
             let (p, q) = (at(x, a, m), at(y, b, n));
-            let hit = if let Some((mesh, flip)) = mesh {
+            let hit = if let Some((mesh, flip, source)) = mesh {
                 let (moving, other) = if flip { (q, p) } else { (p, q) };
                 let relative = sub3(other.linear, moving.linear);
                 let sample = |f: Flight, t| f.sample(t, &mut SpinCursor::default()).0;
-                if moving.angular == [0.; 3] && other.angular == [0.; 3] {
+                if source.is_none() && moving.angular == [0.; 3] && other.angular == [0.; 3] {
                     precise::mesh_crossing(
                         mesh,
                         sample(moving, 0.),
@@ -271,7 +293,7 @@ pub(super) fn sensor_pair(
                     )
                 } else {
                     let speed = moving.speed_bound() + other.speed_bound() + len3(relative);
-                    mesh_interval(mesh, dt, speed, &mut work, &mut budget, |t| {
+                    mesh_interval(mesh, source, dt, speed, &mut work, &mut budget, |t| {
                         precise::relative_to(&sample(moving, t), &sample(other, t))
                     })
                 }
@@ -520,6 +542,7 @@ pub(super) fn mesh_pair(
     other: Solid,
     limit: f64,
     rotating: [bool; 2],
+    source: Option<&geometry::FixedGeometry>,
 ) -> Option<(f64, summaries::Face)> {
     let mut left = Flight::body(a, moving);
     let mut right = Flight::body(b, other);
@@ -529,7 +552,9 @@ pub(super) fn mesh_pair(
             f.tumble = None;
         }
     }
-    cast_mesh(left, mesh, limit, Some(right)).ok().flatten()
+    cast_mesh(left, mesh, limit, Some(right), source)
+        .ok()
+        .flatten()
 }
 
 fn cast_mesh(
@@ -537,6 +562,7 @@ fn cast_mesh(
     mesh: &geometry::FixedGeometry,
     limit: f64,
     other: Option<Flight>,
+    source: Option<&geometry::FixedGeometry>,
 ) -> Result<Option<(f64, summaries::Face)>, ()> {
     let bound = flight.speed_bound()
         + other.map_or_else(
@@ -569,7 +595,16 @@ fn cast_mesh(
             }
         };
         let contact = |point, normal| {
-            let mut face = box_contact::mesh_face(&part, mesh, point, normal);
+            let mut face = if source.is_some() {
+                summaries::Face {
+                    point,
+                    normal,
+                    area: 0.,
+                    length: 0.,
+                }
+            } else {
+                box_contact::mesh_face(&part, mesh, point, normal)
+            };
             if other.is_some() {
                 face.point = add3(pose.position, mul_mat_vec(&pose.rotation, face.point));
                 face.normal = scale3(mul_mat_vec(&pose.rotation, face.normal), -1.);
@@ -581,10 +616,11 @@ fn cast_mesh(
             other
                 .is_none()
                 .then_some((flight.pivot(time), flight.linear, angular, bound, rates));
-        let Some((gap, distance, point, normal)) = mesh
-            .motion_gap(&part, reach, &mut work, spin)
-            .map_err(|_| ())?
-        else {
+        let query = match source {
+            Some(m) => mesh.mesh_gap(&m.at_pose(&part), reach, &mut work),
+            None => mesh.motion_gap(&part, reach, &mut work, spin),
+        };
+        let Some((gap, distance, point, normal)) = query.map_err(|_| ())? else {
             return Ok(None);
         };
         if normal == [0.; 3] {
@@ -617,10 +653,11 @@ fn cast_mesh(
                     }
                     _ => before,
                 };
-                if let Some((_, _, point, normal)) = mesh
-                    .motion_gap(&before, 2. * bound * probe, &mut work, None)
-                    .map_err(|_| ())?
-                {
+                let query = match source {
+                    Some(m) => mesh.mesh_gap(&m.at_pose(&before), 2. * bound * probe, &mut work),
+                    None => mesh.motion_gap(&before, 2. * bound * probe, &mut work, None),
+                };
+                if let Some((_, _, point, normal)) = query.map_err(|_| ())? {
                     if normal != [0.; 3] {
                         let face = contact(point, normal);
                         if dot3(velocity(face.point), face.normal) < -1e-9 {
@@ -636,7 +673,11 @@ fn cast_mesh(
                 let after = other.map_or(after, |b| {
                     precise::relative_to(&after, &b.sample(next, &mut SpinCursor::default()).0)
                 });
-                if !mesh.within_motion(&after, 0., &mut work).ok_or(())? {
+                let overlap = match source {
+                    Some(m) => mesh.mesh_within(&m.at_pose(&after), 0., &mut work),
+                    None => mesh.within_motion(&after, 0., &mut work),
+                };
+                if !overlap.ok_or(())? {
                     time = next;
                     continue 'advance;
                 }
@@ -688,7 +729,13 @@ pub(super) fn wall(
             }
             let impact = if col.shape & precise::MESH != 0 {
                 let mesh = colliders.scene.mesh(ctx, col).ok_or(())?;
-                cast_mesh(flight, &mesh, limit, None)?
+                cast_mesh(
+                    flight,
+                    &mesh,
+                    limit,
+                    None,
+                    body.local_geometry(ctx, id).map(|(_, m)| m),
+                )?
             } else {
                 let part = precise::posed(ctx, &col.id, col.shape, col.bounds).ok_or(())?;
                 let fixed = Flight {
@@ -700,7 +747,7 @@ pub(super) fn wall(
                     angular: [0.; 3],
                 };
                 if let Some((_, mesh)) = body.local_geometry(ctx, id) {
-                    cast_mesh(flight, mesh, limit, Some(fixed))?
+                    cast_mesh(flight, mesh, limit, Some(fixed), None)?
                 } else {
                     cast(flight, fixed, limit)?
                 }

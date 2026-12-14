@@ -3496,7 +3496,7 @@ fn swept_trigger_contacts(
                 if rotating && col.shape & precise::MESH != 0 {
                     if !col.can_touch || !area.overlaps(&col.bounds,TOUCH_MARGIN) { return; }
                     if let Some(mesh) = scene.mesh(ctx,col) {
-                        if spin::sensor_mesh(body,member,&mesh,None) {
+                        if spin::sensor_mesh(body,member,&mesh,None,body.local_geometry(ctx,member.id).map(|(_,m)|m)) {
                             insert_ordered_pair(contacts,member.id,&col.id);
                         }
                         return;
@@ -9642,6 +9642,55 @@ mod tests {
             drop(0,true)
             drop(2,false)
         "#).exec().unwrap()
+    }
+
+    #[test]
+    fn rotating_mesh_pairs_only_hit_on_intersecting_arcs() {
+        let (lua,_ctx,sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local g=game:GetService("GeometryService")
+            hits={}
+            for i=1,8 do
+                local fixed=i<=4
+                local sensor=i%4==3 or i%4==0
+                local hit=i%2==0
+                local center=Vector3.yAxis*(i*40)
+                local function tips(radius,angle)
+                    local model=Instance.new("Model")
+                    for _,sign in {-1,1} do
+                        local p=Instance.new("Part",model)
+                        p.Anchored=true
+                        p.Size=Vector3.one*.5
+                        p.Position=center+Vector3.xAxis*radius*sign
+                    end
+                    local m=g:BakeToMeshAsync(model)
+                    m.CFrame=CFrame.new(center)*CFrame.Angles(0,0,angle)
+                    m.Parent=workspace
+                    return m
+                end
+                local a=tips(4,0)
+                local b=tips(if hit then 4 else 2,math.pi/4)
+                a.Anchored=false
+                b.Anchored=fixed
+                b.CanCollide=not sensor
+                a.Touched:Connect(function(p) if p==b then hits[i]=true end end)
+                local omega=math.pi*30
+                a.AssemblyAngularVelocity=Vector3.zAxis*omega
+                if not fixed then b.AssemblyAngularVelocity=-Vector3.zAxis*omega*.5 end
+                workspace:StepPhysics(1/60,if fixed then {a} else {a,b})
+                if sensor or not hit then
+                    assert(math.abs(a.AssemblyAngularVelocity.Z-omega)<.01,i..": false impulse")
+                    assert(#a:GetTouchingParts()==0,i..": false endpoint")
+                else
+                    assert(a.AssemblyAngularVelocity.Z<omega-1,i..": missed hit")
+                    if not fixed then assert(b.AssemblyAngularVelocity.Z> -omega*.5+1) end
+                end
+            end
+        "#).exec().unwrap();
+        let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+        assert!(result.errors.is_empty());
+        lua.load("for i=1,8 do assert((hits[i]==true)==(i%2==0),tostring(i)) end").exec().unwrap();
     }
 
     #[test]

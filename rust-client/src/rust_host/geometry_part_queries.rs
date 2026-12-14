@@ -922,6 +922,42 @@ impl FixedGeometry {
         Self(Body { geometry, bounds, center: transform(self.0.center) })
     }
 
+    pub(in crate::rust_host) fn mesh_gap(
+        &self, other: &Self, reach: f64, work: &mut usize,
+    ) -> mlua::Result<Option<(f64, f64, V3, V3)>> {
+        let mut best = None;
+        let mut margin = reach;
+        for i in 0..other.0.piece_count() {
+            let moving = other.0.piece(i);
+            let bounds = moving.bounds();
+            if !bounds.overlaps(self.0.bounds, margin) { continue; }
+            for j in 0..self.0.piece_count() {
+                charge(work, 1)?;
+                let piece = self.0.piece(j);
+                if !bounds.overlaps(piece.bounds(), margin) { continue; }
+                let support = |axis| {
+                    let target = piece.support(scale3(axis, -1.));
+                    CastVertex { delta: sub3(moving.support(axis), target), target }
+                };
+                let closest = cast_distance(support, work)?;
+                if closest.distance <= CONTACT_EPS {
+                    return Ok(Some((0., closest.distance, closest.target, [0.; 3])));
+                }
+                let n = scale3(closest.delta, 1. / closest.distance);
+                let gap = dot3(n, support(scale3(n, -1.)).delta).max(0.);
+                if gap <= margin {
+                    margin = gap;
+                    best = Some((gap, closest.distance, closest.target, n));
+                }
+            }
+        }
+        Ok(best)
+    }
+
+    pub(in crate::rust_host) fn mesh_within(&self, other:&Self, margin:f64, work:&mut usize) -> Option<bool> {
+        overlap(&self.0,&other.0,margin,work).ok()
+    }
+
     pub(in crate::rust_host) fn intersects_mesh(&self, other: &Self) -> Option<bool> {
         overlap(&self.0,&other.0,0.,&mut 0).ok()
     }

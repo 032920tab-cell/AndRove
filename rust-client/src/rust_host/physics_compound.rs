@@ -554,11 +554,20 @@ impl Shapes {
                         }
                     }
                     if let Some((_, mesh)) = left_mesh {
-                        return spin::mesh_pair(a, moving, mesh, b, target_piece, limit, rotating)
-                            .map(|(t, mut face)| {
-                                face.point = sub3(face.point, scale3(b.lin_vel, t));
-                                (t, face, 0.)
-                            });
+                        return spin::mesh_pair(
+                            a,
+                            moving,
+                            mesh,
+                            b,
+                            target_piece,
+                            limit,
+                            rotating,
+                            right_mesh.map(|(_, m)| m),
+                        )
+                        .map(|(t, mut face)| {
+                            face.point = sub3(face.point, scale3(b.lin_vel, t));
+                            (t, face, 0.)
+                        });
                     }
                     if let Some((_, mesh)) = right_mesh {
                         return spin::mesh_pair(
@@ -569,6 +578,7 @@ impl Shapes {
                             moving,
                             limit,
                             [rotating[1], rotating[0]],
+                            None,
                         )
                         .map(|(t, mut face)| {
                             face.normal = scale3(face.normal, -1.);
