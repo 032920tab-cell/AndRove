@@ -685,6 +685,10 @@ fn raycast_rechecks_local_solid_and_query_flags_after_pose_edits() -> mlua::Resu
             opt.RespectCanCollide = collide
             local hit = ws:Raycast(Vector3.zero, Vector3.new(0,0,-20), opt)
             assert(hit and hit.Instance == id and hit.Material == id.Material)
+            if not collide then
+                local legacy, _, _, material = ws:FindPartOnRay(Ray.new(Vector3.zero, Vector3.new(0,0,-20)))
+                assert(legacy == id and material == hit.Material)
+            end
         end
         check(a, false)
         a.CanCollide = false
@@ -697,6 +701,7 @@ fn raycast_rechecks_local_solid_and_query_flags_after_pose_edits() -> mlua::Resu
         a.CanCollide = true
         a.Material = Enum.Material.Glass
         check(a, true)
+        check(a, false)
         a.Position = Vector3.new(0,0,-18)
         check(b, false)
     "#).exec()
@@ -2518,6 +2523,87 @@ fn received_material_service_without_override_fields_uses_roblox_defaults() {
         let physical = super::part_mass_properties::effective(&world, "head").unwrap();
         assert_eq!(physical["$physical_properties"][0].as_f64().unwrap() as f32, 0.7);
     }
+}
+
+#[test]
+fn a_full_ray_window_always_falls_back_without_hiding_later_candidates() -> mlua::Result<()> {
+    // Identical poses force a dense window. The first N entries are not
+    // necessarily the nearest hit, and must never become the search set.
+    let n = super::RayWindow::MAX_ROWS * 2 + 1;
+    let parts = (0..n).map(|i| {
+        let name = format!("part{i}");
+        json!({"id":name,"class_name":"Part","name":name,"parent":"ws","properties":{
+            "CFrame":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+            "Size":{"$vector3":[4,4,4]}
+        }})
+    }).collect();
+    let (_lua, ctx) = spatial_test_world(parts);
+    let w = ctx.borrow();
+    super::RayCache::refresh(&w);
+    let cache = w.ray_cache.borrow();
+    let last = cache.parts.last().unwrap().id.to_string();
+    drop(cache);
+    let filter = super::Filter { include_active: true, include: vec![last.clone()], ..Default::default() };
+    let groups = super::query_groups(&w, "ws")?;
+    for _ in 0..3 {
+        let hit = super::cast_ray_in_world(&ctx, &w, "ws", [0., 10., 0.], [0., -1., 0.],
+            20., &filter, Some(&groups), &mut 0)?;
+        assert_eq!(hit.unwrap().id, last);
+    }
+    let cache = w.ray_cache.borrow();
+    assert_eq!(cache.window.as_ref().unwrap().rows.len(), super::RayWindow::MAX_ROWS);
+    Ok(())
+}
+
+#[test]
+fn repeated_ray_windows_match_full_scans_after_moves_filters_and_removals() -> mlua::Result<()> {
+    use super::{Filter, RayWindow, cast_ray_in_world, query_groups};
+    let id = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+    let parts = (0..640).map(|n| {
+        let position = [(n % 32) as f64 * 10., 0., (n / 32) as f64 * 10.];
+        let name = format!("part{n}");
+        json!({"id":name,"class_name":"Part","name":name,"parent":"ws","properties":{
+            "CFrame":{"$cframe":{"position":position,"rotation":id}},"Size":{"$vector3":[4,4,4]},
+            "CollisionGroup":if n == 10 { "Ghost" } else { "Default" }
+        }})
+    }).collect();
+    let (_lua, ctx) = spatial_test_world(parts);
+    let cast = |x, z, filter: &Filter| {
+        let w = ctx.borrow();
+        let groups = query_groups(&w, "ws")?;
+        let hit = cast_ray_in_world(&ctx, &w, "ws", [x, 30., z], [0., -1., 0.], 60.,
+            filter, Some(&groups), &mut 0)?;
+        Ok::<_, mlua::Error>(hit.map(|h| h.resolve(&w)).map(|h| (h.id, h.distance, h.normal, h.material)))
+    };
+    let filter = Filter::default();
+    let compare = |x, z, filter: &Filter| {
+        // Force a full walk without discarding the underlying pose cache.
+        ctx.borrow().ray_cache.borrow_mut().window = None;
+        let full = cast(x, z, filter)?;
+        assert_eq!(cast(x, z, filter)?, full);
+        let w = ctx.borrow();
+        let cache = w.ray_cache.borrow();
+        let window = cache.window.as_ref().unwrap();
+        assert!(window.populated && window.rows.len() < RayWindow::MAX_ROWS);
+        Ok::<_, mlua::Error>(full.map(|hit| hit.0))
+    };
+    assert_eq!(compare(0., 0., &filter)?.as_deref(), Some("part0"));
+    assert!(cast(0., 0., &Filter { exclude: vec!["part0".into()], ..Filter::default() })?.is_none());
+    assert_eq!(cast(60., 60., &filter)?.unwrap().0, "part198");
+    assert_eq!(cast(310., 190., &filter)?.unwrap().0, "part639");
+    assert_eq!(compare(310., 190., &filter)?.as_deref(), Some("part639"));
+    ctx.borrow_mut().nodes.pose_data_mut("part0").unwrap().local_overrides
+        .write_frame([310., 6., 190.], id);
+    assert_eq!(cast(310., 190., &filter)?.unwrap().0, "part0");
+    assert_eq!(compare(310., 190., &filter)?.as_deref(), Some("part0"));
+    ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":1,"actions":[
+        {"kind":"remove","sequence":1,"id":"part0"}
+    ]}), None).unwrap();
+    assert_eq!(cast(310., 190., &filter)?.unwrap().0, "part639");
+    assert_eq!(compare(310., 190., &filter)?.as_deref(), Some("part639"));
+    assert!(compare(100., 0., &filter)?.is_none());
+    assert_eq!(compare(100., 0., &Filter { collision_group:"Ghost".into(), ..Filter::default() })?.as_deref(), Some("part10"));
+    Ok(())
 }
 
 #[test]

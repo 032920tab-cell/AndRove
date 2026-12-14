@@ -1391,6 +1391,55 @@ pub(crate) struct RayCache {
     hasher: foldhash::fast::RandomState,
     index: hashbrown::HashTable<u32>,
     parts: Vec<CachedPart>,
+    window: Option<Box<RayWindow>>,
+}
+
+// Consecutive camera, ground and pointer rays often occupy one small
+// region. Retain row numbers in original order, not hits or filters. The
+// backing table may swap rows on removal; any refresh invalidates the list.
+#[derive(Default)]
+struct RayWindow {
+    region: Option<WorldAabb>,
+    populated: bool,
+    rows: Vec<u32>,
+}
+
+impl RayWindow {
+    const MIN_PARTS: usize = 512;
+    const MAX_ROWS: usize = 512;
+
+    fn select(&mut self, parts: &[CachedPart], query: WorldAabb) -> bool {
+        if !self.region.is_some_and(|b| (0..3).all(|i| {
+            b.low[i] <= query.low[i] && query.high[i] <= b.high[i]
+        })) {
+            // Don't pay for a second broad-phase walk on isolated rays.
+            self.region = Some(WorldAabb {
+                low: query.low.map(|v| v - 64.),
+                high: query.high.map(|v| v + 64.),
+            });
+            self.populated = false;
+            return false;
+        }
+        if !self.populated {
+            self.populated = true;
+            self.rows.clear();
+            let region = self.region.unwrap();
+            let limit = Self::MAX_ROWS.min(parts.len() / 2);
+            for (row, part) in parts.iter().enumerate() {
+                // Non-default groups can require a slow-path check before
+                // culling, even for a part outside the spatial region.
+                if part.flags & (PREP_POSE | PREP_DEFAULT_GROUP) != (PREP_POSE | PREP_DEFAULT_GROUP)
+                    || region.overlaps_center_extents(part.pos, part.ext)
+                {
+                    self.rows.push(row as u32);
+                    if self.rows.len() == limit {
+                        break;
+                    }
+                }
+            }
+        }
+        self.rows.len() < Self::MAX_ROWS.min(parts.len() / 2)
+    }
 }
 
 struct CachedPart {
@@ -1656,6 +1705,9 @@ impl RayCache {
         if cache.ready && cache.epoch == epoch {
             return;
         }
+        if let Some(window) = cache.window.as_deref_mut() {
+            window.region = None;
+        }
         match world.nodes.take_changes() {
             Some(changed) if cache.ready => {
                 for (id, pose) in changed.iter() {
@@ -1686,6 +1738,9 @@ impl RayCache {
         }
         cache.ready = true;
         cache.epoch = epoch;
+        if cache.parts.len() < RayWindow::MIN_PARTS {
+            cache.window = None;
+        }
     }
 
     /// The same answer `fast_cull_part(world, id, class_name, part_class, query_aabb,
@@ -2627,11 +2682,32 @@ fn single_return(value: Value) -> MultiValue {
 
 /// March a single ray against candidate parts in `root`. Shared by
 /// `Workspace:Raycast`, `FindPartOnRay*`, and the local mouse/VirtualUser pick.
-pub(crate) struct RayPick {
+pub(crate) struct RayPick<M = Json> {
     pub distance: f64,
     pub id: String,
     pub normal: [f64; 3],
-    pub material: Json,
+    pub material: M,
+}
+
+impl RayPick<Option<Json>> {
+    fn resolve(self, world: &world::World) -> RayPick {
+        let material = self.material.unwrap_or_else(|| {
+            world::get_property_from_world(world, &self.id, "Material").unwrap_or_else(|_| plastic_material())
+        });
+        RayPick { id: self.id, distance: self.distance, normal: self.normal, material }
+    }
+
+    // The legacy tuple only needs the enum number. A script's local
+    // Material override is the authoritative value even on received parts.
+    fn material_number(&self, world: &world::World) -> i64 {
+        if let Some(v) = self.material.as_ref()
+            .or_else(|| world::local_fields(world, &self.id)?.get("Material"))
+        {
+            return material_value(v).unwrap_or(256);
+        }
+        world::get_property_from_world(world, &self.id, "Material")
+            .and_then(|v| material_value(&v)).unwrap_or(256)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2645,11 +2721,43 @@ fn cast_ray_in_world(
     filter: &Filter,
     groups: Option<&GroupTable>,
     work: &mut usize,
-) -> mlua::Result<Option<RayPick>> {
+) -> mlua::Result<Option<RayPick<Option<Json>>>> {
     let cf = CompiledFilter::new(filter, groups)?;
     if cf.impossible {
         return Ok(None);
     }
+    RayCache::refresh(world);
+    let use_window = if !cf.blocks_fast_cull() && world.nodes.len() >= RayWindow::MIN_PARTS {
+        let mut cache = world.ray_cache.borrow_mut();
+        let RayCache { parts, window, .. } = &mut *cache;
+        parts.len() >= RayWindow::MIN_PARTS && parts.len() <= u32::MAX as usize
+            && window.get_or_insert_with(Default::default)
+                .select(parts, WorldAabb::from_ray(origin, direction, length))
+    } else {
+        false
+    };
+    let cache = world.ray_cache.borrow();
+    if use_window {
+        let rows = &cache.window.as_ref().unwrap().rows;
+        let candidates = rows.iter().map(|&i| &cache.parts[i as usize]);
+        cast_ray_rows(ctx, world, root, origin, direction, length, &cf, work, candidates)
+    } else {
+        cast_ray_rows(ctx, world, root, origin, direction, length, &cf, work, cache.parts.iter())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cast_ray_rows<'a>(
+    ctx: &WorldRef,
+    world: &world::World,
+    root: &str,
+    origin: [f64; 3],
+    direction: [f64; 3],
+    length: f64,
+    cf: &CompiledFilter<'_>,
+    work: &mut usize,
+    parts: impl Iterator<Item = &'a CachedPart>,
+) -> mlua::Result<Option<RayPick<Option<Json>>>> {
     let check_default_group = cf.needs_default_group_check;
     let force_fallback_for_group = cf.blocks_fast_cull();
 
@@ -2677,9 +2785,7 @@ fn cast_ray_in_world(
         }
     };
 
-    RayCache::refresh(world);
-    let cache = world.ray_cache.borrow();
-    for part in &cache.parts {
+    for part in parts {
         let id: &str = &part.id;
         if id == root {
             continue;
@@ -2714,10 +2820,10 @@ fn cast_ray_in_world(
                 // modes. Instance filters still depend on current parents.
                 let common = PREP_SOLID | PREP_DEFAULT_GROUP;
                 if default_passes && part.flags & common == common {
-                    if cf.has_instance_filters && !instance_passes_ancestor_filters(world, id, &cf) {
+                    if cf.has_instance_filters && !instance_passes_ancestor_filters(world, id, cf) {
                         continue;
                     }
-                } else if !filtered_in_world(world, id, class_name(), &cf)? {
+                } else if !filtered_in_world(world, id, class_name(), cf)? {
                     continue;
                 }
                 let delta = [
@@ -2763,7 +2869,7 @@ fn cast_ray_in_world(
                 if !in_root_fast(world, id, root, &mut membership, &mut root_work)? {
                     continue;
                 }
-                if !filtered_in_world(world, id, class_name(), &cf)? {
+                if !filtered_in_world(world, id, class_name(), cf)? {
                     continue;
                 }
                 if part_class == PartClass::Terrain {
@@ -2922,9 +3028,7 @@ fn cast_ray_in_world(
         distance,
         id: id.to_owned(),
         normal,
-        material: material.unwrap_or_else(|| {
-            world::get_property_from_world(world, id, "Material").unwrap_or_else(|_| plastic_material())
-        }),
+        material,
     }))
 }
 
@@ -2997,7 +3101,7 @@ fn raycast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::Res
             &filter,
             groups.as_deref(),
             &mut work,
-        )?
+        )?.map(|pick| pick.resolve(&world))
     };
 
     let value = if let Some(RayPick {
@@ -3073,7 +3177,7 @@ pub(crate) fn pick_ray(
         &filter,
         groups.as_deref(),
         &mut work,
-    )
+    ).map(|pick| pick.map(|p| p.resolve(&world)))
 }
 
 /// Legacy `FindPartOnRay*` family. Returns hit part, position, normal and
@@ -3231,9 +3335,12 @@ fn legacy_ray(
                 )?;
             }
         }
-        pick
+        pick.map(|p| {
+            let number = p.material_number(&world);
+            (p, number)
+        })
     };
-    let Some(found) = pick else {
+    let Some((found, number)) = pick else {
         return miss(lua, end);
     };
     let position = [
@@ -3243,7 +3350,6 @@ fn legacy_ray(
     ];
     // Same canonical object as the value codec, without constructing
     // and decoding a temporary JSON enum on every hit.
-    let number = material_value(&found.material).unwrap_or(256);
     let material = match i32::try_from(number) {
         Ok(n) => super::enums::enum_item_by_value(lua, "Material", n)?,
         Err(_) => None,
