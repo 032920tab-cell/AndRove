@@ -888,6 +888,42 @@ pub(super) fn resolve(
     face: summaries::Face,
     depth: f64,
 ) {
+    let props = combine_surface_props(a.surface, b.surface);
+    resolve_material(ctx, a, b, i, j, face, depth, Material::new(props));
+}
+
+pub(super) struct Material {
+    friction: f64,
+    bounce: f64,
+    extra_drag: f64,
+}
+
+impl Material {
+    pub(super) fn new((friction, bounce): (f64, f64)) -> Self {
+        Self {
+            friction,
+            bounce,
+            extra_drag: friction * bounce,
+        }
+    }
+
+    pub(super) fn blend(&mut self, other: Self, share: f64) {
+        self.friction += share * (other.friction - self.friction);
+        self.bounce += share * (other.bounce - self.bounce);
+        self.extra_drag += share * (other.extra_drag - self.extra_drag);
+    }
+}
+
+pub(super) fn resolve_material(
+    ctx: &world::WorldRef,
+    a: &mut SimulatedAssembly,
+    b: &mut SimulatedAssembly,
+    i: usize,
+    j: usize,
+    face: summaries::Face,
+    depth: f64,
+    material: Material,
+) {
     let n = face.normal;
     let support_a = a.grounded && n[1] < -0.99999;
     let support_b = b.grounded && n[1] > 0.99999;
@@ -923,11 +959,14 @@ pub(super) fn resolve(
     }
     a.ensure_inertia(ctx);
     b.ensure_inertia(ctx);
-    let (friction, bounce) = combine_surface_props(a.surface, b.surface);
-    let restitution = if -vn > BOUNCE_VELOCITY_THRESHOLD {
-        bounce
+    // Each patch contributes friction in proportion to its own normal impulse.
+    let (friction, restitution) = if -vn > BOUNCE_VELOCITY_THRESHOLD {
+        (
+            (material.friction + material.extra_drag) / (1. + material.bounce),
+            material.bounce,
+        )
     } else {
-        0.
+        (material.friction, 0.)
     };
     let impulse = -(1. + restitution) * vn / (left.response(a, n) + right.response(b, n));
     left.push(a, scale3(n, impulse));

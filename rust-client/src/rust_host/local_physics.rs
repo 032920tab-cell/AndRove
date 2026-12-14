@@ -3853,7 +3853,7 @@ fn solve_dynamic_collisions(
             let linked = has_hulls && (a.compound() || b.compound());
             let (ra, rb) = if first == i { (rank, next - 1) } else { (next - 1, rank) };
             let (Aabb3 { min: min_a, max: max_a }, Aabb3 { min: min_b, max: max_b }) = if linked {
-                let Some(pair) = blocks.shapes.narrow(i, a, j, b, no_collide, substep_contacts, blocks.summaries.as_deref_mut()) else {
+                let Some(pair) = blocks.shapes.narrow(ctx, i, a, j, b, no_collide, substep_contacts, blocks.summaries.as_deref_mut()) else {
                     continue;
                 };
                 match pair {
@@ -6969,6 +6969,40 @@ mod tests {
         lua.load(r#"
             for i,box in boxes do
                 assert(math.abs(box.AssemblyLinearVelocity.Z-.5)<.001,i..": "..tostring(box.AssemblyLinearVelocity))
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn mixed_welded_materials_share_dynamic_bounce() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            for i,speed in {240,240,12,12,240,240,12,12} do
+                local center=Vector3.yAxis*(i*40)
+                local function block(x,z,width,bounce)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.new(width,2,2)
+                    p.Position=center+Vector3.new(x,0,z)
+                    p.CustomPhysicalProperties=PhysicalProperties.new(1,0,bounce)
+                    return p
+                end
+                local first=i%2
+                local width=if i<=4 then 2 else 1
+                local a=block(-2+width/2,0,width,first)
+                local b=block(width/2,0,4-width,1-first)
+                a.RootPriority=127
+                local weld=Instance.new("WeldConstraint",a)
+                weld.Part0=a; weld.Part1=b
+                local target=block(0,2+speed/120,4,0)
+                a.AssemblyLinearVelocity=Vector3.zAxis*speed
+                workspace:StepPhysics(1/60,{a,target})
+                local bounce=(if first==1 then width else 4-width)/8
+                for part,fraction in {[a]=(1-bounce)/2,[target]=(1+bounce)/2} do
+                    local v=part.AssemblyLinearVelocity
+                    assert(math.abs(v.Z-speed*fraction)<.01,i..": "..tostring(v))
+                    assert(part.AssemblyAngularVelocity.Magnitude<.001)
+                end
             end
         "#).exec().unwrap();
     }

@@ -133,6 +133,7 @@ impl Shapes {
 
     pub(super) fn narrow(
         &self,
+        ctx: &world::WorldRef,
         i: usize,
         a: &SimulatedAssembly,
         j: usize,
@@ -204,19 +205,22 @@ impl Shapes {
                 // impulse, but touch events still name each hit piece.
                 if exact && (depth - deepest).abs() < 1e-7 {
                     if let Some(Contact::Members(hit)) = &mut best {
-                        if hit.face.merge_support(face) {
+                        if hit.merge(ctx, a, b, left.index, right.index, face) {
                             continue;
                         }
                     }
                 }
                 if depth > deepest {
                     best = Some(if exact {
-                        Contact::Members(MemberContact {
+                        Contact::Members(MemberContact::new(
+                            ctx,
+                            a,
+                            b,
+                            left.index,
+                            right.index,
                             face,
                             depth,
-                            left: left.index,
-                            right: right.index,
-                        })
+                        ))
                     } else {
                         Contact::Character(x, y)
                     });
@@ -236,11 +240,66 @@ pub(super) enum Contact {
 pub(super) struct MemberContact {
     face: summaries::Face,
     depth: f64,
-    left: usize,
-    right: usize,
+    material: round::Material,
 }
 
 impl MemberContact {
+    fn material(
+        ctx: &world::WorldRef,
+        a: &SimulatedAssembly,
+        b: &SimulatedAssembly,
+        left: usize,
+        right: usize,
+    ) -> round::Material {
+        let surface = |body: &SimulatedAssembly, index| {
+            if body.compound() {
+                read_surface_props(ctx, body.contact_id(index).0)
+            } else {
+                body.surface
+            }
+        };
+        round::Material::new(combine_surface_props(surface(a, left), surface(b, right)))
+    }
+
+    fn new(
+        ctx: &world::WorldRef,
+        a: &SimulatedAssembly,
+        b: &SimulatedAssembly,
+        left: usize,
+        right: usize,
+        face: summaries::Face,
+        depth: f64,
+    ) -> Self {
+        Self {
+            face,
+            depth,
+            material: Self::material(ctx, a, b, left, right),
+        }
+    }
+
+    fn merge(
+        &mut self,
+        ctx: &world::WorldRef,
+        a: &SimulatedAssembly,
+        b: &SimulatedAssembly,
+        left: usize,
+        right: usize,
+        face: summaries::Face,
+    ) -> bool {
+        let area = self.face.area > 0. && face.area > 0.;
+        if !self.face.merge_support(face) {
+            return false;
+        }
+        let share = if area {
+            face.area / self.face.area
+        } else {
+            face.length / self.face.length
+        };
+        self.material
+            .blend(Self::material(ctx, a, b, left, right), share);
+        true
+    }
+
     pub(super) fn resolve(
         self,
         ctx: &world::WorldRef,
@@ -249,15 +308,7 @@ impl MemberContact {
         i: usize,
         j: usize,
     ) {
-        let original = (a.surface, b.surface);
-        if a.compound() {
-            a.surface = read_surface_props(ctx, a.contact_id(self.left).0);
-        }
-        if b.compound() {
-            b.surface = read_surface_props(ctx, b.contact_id(self.right).0);
-        }
-        round::resolve(ctx, a, b, i, j, self.face, self.depth);
-        (a.surface, b.surface) = original;
+        round::resolve_material(ctx, a, b, i, j, self.face, self.depth, self.material);
     }
 }
 
@@ -288,6 +339,7 @@ impl Impact {
         let shift = sub3(b.center(), self.origin);
         let mut face = self.face;
         face.point = add3(face.point, shift);
+        let mut hit = MemberContact::new(ctx, a, b, self.left, self.right, face, 0.);
         for (left, right, mut patch) in self.tied {
             patch.point = add3(patch.point, shift);
             let (aid, at) = a.contact_id(left);
@@ -304,7 +356,7 @@ impl Impact {
                     patch,
                 );
             }
-            face.merge_support(patch);
+            hit.merge(ctx, a, b, left, right, patch);
         }
         let (aid, at) = a.contact_id(self.left);
         let (bid, bt) = b.contact_id(self.right);
@@ -323,13 +375,7 @@ impl Impact {
                 },
             );
         }
-        MemberContact {
-            face,
-            depth: 0.,
-            left: self.left,
-            right: self.right,
-        }
-        .resolve(ctx, a, b, i, j);
+        hit.resolve(ctx, a, b, i, j);
     }
 }
 
