@@ -7066,6 +7066,65 @@ mod tests {
     }
 
     #[test]
+    fn parallel_anchored_drum_rebounds_only_on_approach() {
+        let (lua, _world, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local function make(pos)
+                local p=Instance.new("Part",workspace)
+                p.Shape=Enum.PartType.Cylinder
+                p.Size=Vector3.new(4,2,2)
+                p.Position=pos
+                p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                return p
+            end
+            for i,offset in {Vector3.new(0,0,-6),Vector3.new(0,2,-6),Vector3.new(0,0,1.99)} do
+                local origin=Vector3.yAxis*i*50
+                local target=make(origin)
+                target.Anchored=true
+                local a=make(origin+offset)
+                a.AssemblyLinearVelocity=Vector3.zAxis*480
+                workspace:StepPhysics(1/60,{a})
+                local expected=if i==1 then -480 else 480
+                assert(math.abs(a.AssemblyLinearVelocity.Z-expected)<.01,tostring(a.AssemblyLinearVelocity))
+                assert(a.AssemblyAngularVelocity.Magnitude<.01)
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn unequal_cylinder_caps_apply_impulse_at_lens_centroid() {
+        let (lua, _world, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local function drum(pos,r)
+                local p=Instance.new("Part",workspace)
+                p.Shape=Enum.PartType.Cylinder
+                p.Size=Vector3.new(4,2*r,2*r)
+                p.Position=pos
+                p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                return p
+            end
+            for i,fixed in {false,true} do
+                local origin=Vector3.yAxis*i*40
+                local a=drum(origin-Vector3.xAxis*9,1)
+                local b=drum(origin+Vector3.yAxis*2,2)
+                b.Anchored=fixed
+                a.AssemblyLinearVelocity=Vector3.xAxis*320
+                workspace:StepPhysics(1/60,{a,b})
+                -- Centroid from integrating the overlap of radii 1 and 2,
+                -- centers two studs apart. The interval midpoint is 0.5.
+                local arm=a.AssemblyAngularVelocity.Z*(19/12)/(320-a.AssemblyLinearVelocity.X)
+                assert(math.abs(arm-.46613876)<.001,i..": "..tostring(arm))
+                if not fixed then
+                    local other=b.AssemblyAngularVelocity.Z*(28/12)/b.AssemblyLinearVelocity.X
+                    assert(math.abs(arm+other-2)<.001,tostring(other))
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn cylinder_rolls_on_its_side_and_rebounds_radially() {
         let (lua,_world,_sched)=setup_world(vec![]);
         lua.load(r#"

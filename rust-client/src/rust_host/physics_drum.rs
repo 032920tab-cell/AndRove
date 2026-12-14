@@ -249,10 +249,19 @@ pub(super) fn mixed_impact(
 // projected discs overlap. Intersect these time windows before resolving.
 pub(super) fn impact(a: &SimulatedAssembly, b: &SimulatedAssembly, limit: f64) -> Option<f64> {
     let axis = normalize3(col0(&a.rot));
-    let (ha, ra) = dimensions(a);
-    let (hb, rb) = dimensions(b);
     let delta = sub3(a.pos, b.pos);
     let v = sub3(a.lin_vel, b.lin_vel);
+    parallel_time(axis, dimensions(a), dimensions(b), delta, v, limit)
+}
+
+fn parallel_time(
+    axis: V,
+    (ha, ra): (f64, f64),
+    (hb, rb): (f64, f64),
+    delta: V,
+    v: V,
+    limit: f64,
+) -> Option<f64> {
     let x = dot3(delta, axis);
     let speed = dot3(v, axis);
     let mut enter = f64::NEG_INFINITY;
@@ -291,10 +300,95 @@ pub(super) fn contact(
     a: &SimulatedAssembly,
     b: &SimulatedAssembly,
 ) -> Option<(summaries::Face, f64)> {
+    parallel_contact(a, a.pos, b.pos, dimensions(b))
+}
+
+pub(super) fn fixed_parallel(
+    a: &SimulatedAssembly,
+    b: &geometry::PosedPrimitive,
+    dir: V,
+    limit: f64,
+) -> Option<(f64, summaries::Face, f64)> {
+    let axis = normalize3(col0(&a.rot));
+    let size = (b.size[0] * 0.5, b.size[1].min(b.size[2]) * 0.5);
+    let d = parallel_time(
+        axis,
+        dimensions(a),
+        size,
+        sub3(a.pos, b.position),
+        dir,
+        limit,
+    )
+    .unwrap_or(0.);
+    // A sweep beginning inside has no entry time. Resolve its current
+    // penetration only if the body is moving deeper into the obstacle.
+    let (mut face, depth) = parallel_contact(a, add3(a.pos, scale3(dir, d)), b.position, size)?;
+    if dot3(dir, face.normal) >= -1e-7 {
+        return None;
+    }
+    let depth = depth.max(0.);
+    face.point = add3(face.point, scale3(face.normal, depth * 0.5));
+    Some((d, face, depth))
+}
+
+// Fraction along the line of centers, and area of the common lens.
+// The segments' first moments about their own centers cancel because
+// the shared chord gives them identical heights perpendicular to that line.
+fn lens(ra: f64, rb: f64, d: f64) -> (f64, f64) {
+    use std::f64::consts::PI;
+    if d <= rb - ra {
+        return (0., PI * ra * ra);
+    }
+    if d <= ra - rb {
+        return (1., PI * rb * rb);
+    }
+    if d >= ra + rb {
+        return (ra / (ra + rb), 0.);
+    }
+    let x = 0.5 * (d + (ra - rb) * (ra + rb) / d);
+    let y = d - x;
+    let h = ((ra - x) * (ra + x)).max(0.).sqrt();
+    let segment = |r: f64, t: f64| {
+        let angle = h.atan2(t);
+        if angle < 1e-3 {
+            r * r * angle.powi(3) * (2. / 3. - 2. * angle * angle / 15.)
+        } else {
+            r * r * angle - t * h
+        }
+    };
+    let left = segment(ra, x);
+    let right = segment(rb, y);
+    let area = left + right;
+    if area <= 0. {
+        return (ra / (ra + rb), 0.);
+    }
+    (right / area, area)
+}
+
+#[test]
+fn cap_lens_is_symmetric_and_stable_near_tangency() {
+    use std::f64::consts::PI;
+    assert_eq!(lens(1., 2., 0.5), (0., PI));
+    assert_eq!(lens(2., 1., 0.5), (1., PI));
+    assert_eq!(lens(1., 2., 3.).1, 0.);
+    for d in [1.00000001, 1.6, 2., 2.99999999] {
+        let (f, area) = lens(1., 2., d);
+        let (g, other) = lens(2., 1., d);
+        assert!(area > 0. && (area - other).abs() < 1e-10);
+        assert!((f + g - 1.).abs() < 1e-7);
+        assert!(f * d >= d - 2. - 1e-7 && f * d <= 1. + 1e-7);
+    }
+}
+
+fn parallel_contact(
+    a: &SimulatedAssembly,
+    pos: V,
+    target: V,
+    (hb, rb): (f64, f64),
+) -> Option<(summaries::Face, f64)> {
     let axis = normalize3(col0(&a.rot));
     let (ha, ra) = dimensions(a);
-    let (hb, rb) = dimensions(b);
-    let delta = sub3(a.pos, b.pos);
+    let delta = sub3(pos, target);
     let x = dot3(delta, axis);
     let radial = sub3(delta, scale3(axis, x));
     let len = len3(radial);
@@ -303,15 +397,11 @@ pub(super) fn contact(
     if dx.min(dr) < -1e-7 {
         return None;
     }
-    let (normal, point, depth) = if dx < dr {
+    let (normal, point, depth, area) = if dx < dr {
         let n = scale3(axis, x.signum());
-        let base = sub3(a.pos, scale3(n, ha - dx * 0.5));
-        let fraction = if len < 1e-10 {
-            0.
-        } else {
-            ((len - rb).max(-ra) + (len + rb).min(ra)) / (2. * len)
-        };
-        (n, sub3(base, scale3(radial, fraction)), dx)
+        let base = sub3(pos, scale3(n, ha - dx * 0.5));
+        let (fraction, area) = lens(ra, rb, len);
+        (n, sub3(base, scale3(radial, fraction)), dx, area)
     } else {
         let n = if len > 1e-10 {
             scale3(radial, 1. / len)
@@ -319,14 +409,14 @@ pub(super) fn contact(
             col1(&a.rot)
         };
         let offset = ((-ha).max(-x - hb) + ha.min(-x + hb)) * 0.5;
-        let p = add3(sub3(a.pos, scale3(n, ra - dr * 0.5)), scale3(axis, offset));
-        (n, p, dr)
+        let p = add3(sub3(pos, scale3(n, ra - dr * 0.5)), scale3(axis, offset));
+        (n, p, dr, 0.)
     };
     Some((
         summaries::Face {
             normal,
             point,
-            area: 0.,
+            area,
         },
         depth,
     ))
