@@ -1039,29 +1039,63 @@ impl FixedGeometry {
         Some((normal, radius - signed))
     }
 
+    pub(super) fn closest_point(ctx: &WorldRef, id: &str, center: V3) -> mlua::Result<Option<V3>> {
+        // A missing fidelity field on received geometry is not an explicit
+        // Box request. Retain the decoded pieces in that case.
+        let fidelity = {
+            let world = ctx.borrow();
+            world.nodes.get(id).and_then(|n| {
+                n.local_overrides.get("CollisionFidelity")
+                    .or_else(|| received_joint_field(n, "CollisionFidelity"))
+                    .or_else(|| n.properties.get("CollisionFidelity"))
+                    .and_then(|v| v["$enum"]["value"].as_i64().or_else(|| v.as_i64()))
+            })
+        };
+        if fidelity == Some(2) { return Ok(None); }
+        let mut work = 0;
+        let mut body = Body::load(ctx,id,None,None,&mut work)?;
+        if matches!(body.geometry, Geometry::Primitive(_)) { return Ok(None); }
+        if fidelity == Some(1) {
+            let vertices = match body.geometry {
+                Geometry::Mesh(m) => m.vertices,
+                Geometry::Hulls(h) => h.into_iter().flatten().collect(),
+                Geometry::Primitive(_) => unreachable!(),
+            };
+            body.geometry = Geometry::Hulls(vec![vertices]);
+        }
+        let (delta, signed) = Self(body).nearest_delta(center,&mut work)?;
+        Ok(Some(if signed <= CONTACT_EPS { center } else { sub3(center,delta) }))
+    }
+
     fn surface_from(&self, center: V3, work: &mut usize) -> Option<(V3, f64)> {
+        let (delta, signed) = self.nearest_delta(center, work).ok()?;
+        if signed.abs() <= CONTACT_EPS { return None; }
+        Some((scale3(delta, 1. / signed), signed))
+    }
+
+    fn nearest_delta(&self, center: V3, work: &mut usize) -> mlua::Result<(V3, f64)> {
         let mut nearest = None;
         let mut limit = f64::INFINITY;
         for i in 0..self.0.piece_count() {
-            charge(work, 1).ok()?;
+            charge(work, 1)?;
             let piece = self.0.piece(i);
             if !piece.bounds().contains(center, limit) { continue; }
             let hit = cast_distance(|axis| {
                 let target = piece.support(scale3(axis, -1.));
                 CastVertex { delta: sub3(center, target), target }
-            }, work).ok()?;
+            }, work)?;
             if hit.distance < limit {
+                if hit.distance <= CONTACT_EPS { return Ok(([0.;3],0.)); }
                 limit = hit.distance;
                 nearest = Some(hit.delta);
             }
         }
-        if limit <= CONTACT_EPS { return None; }
         // Inside a closed shell the outward direction points toward the
         // nearest surface, not away from it.
         let inside = matches!(&self.0.geometry, Geometry::Mesh(m) if m.closed)
-            && self.0.contains(center, work).ok()?;
+            && self.0.contains(center, work)?;
         let signed = if inside { -limit } else { limit };
-        Some((scale3(nearest?, 1. / signed), signed))
+        Ok((nearest.ok_or_else(|| err("empty collision geometry"))?, signed))
     }
 
     pub(in crate::rust_host) fn primitive_contact(&self, part: &PosedPrimitive) -> Option<(V3,V3,f64)> {

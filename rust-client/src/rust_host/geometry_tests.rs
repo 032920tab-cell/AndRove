@@ -2076,6 +2076,39 @@ fn mesh_part(id: &str, name: &str, vertices: &[[f64; 3]], faces: &[[usize; 3]]) 
 }
 
 #[test]
+fn closest_point_uses_mesh_fidelity_and_current_pose() -> mlua::Result<()> {
+    let (mut v,mut f)=mesh_box([-1.5,0.,0.],0.5,0,false);
+    let (right,faces)=mesh_box([1.5,0.,0.],0.5,v.len(),false);
+    v.extend(right);
+    f.extend(faces);
+    let parts=["Detailed","Hull","Box"].into_iter().enumerate().map(|(i,name)| {
+        let mut part=mesh_part(name,name,&v,&f);
+        part["properties"]["CollisionFidelity"]=json!({"$enum":{"type":"CollisionFidelity","value":i}});
+        part
+    }).collect();
+    let (lua,_world)=spatial_test_world(parts);
+    lua.load(r#"
+        local m=workspace.Detailed
+        local function check(part,from,to)
+            local cf=part.CFrame
+            local result=cf:PointToObjectSpace(part:GetClosestPointOnSurface(cf:PointToWorldSpace(from)))
+            assert((result-to).Magnitude<.001,part.Name..": "..tostring(result))
+        end
+        for _,cf in {CFrame.identity,CFrame.new(4,8,1)*CFrame.Angles(.3,.2,.8)} do
+            m.CFrame=cf
+            check(m,Vector3.new(.25,0,0),Vector3.xAxis)
+            check(m,Vector3.new(-.25,2,1),Vector3.new(-1,.5,.5))
+            check(m,Vector3.new(1.5,0,0),Vector3.new(1.5,0,0))
+        end
+        m.Size=Vector3.new(8,4,4)
+        check(m,Vector3.new(.25,0,0),2*Vector3.xAxis)
+        check(workspace.Hull,Vector3.yAxis,Vector3.yAxis*.5)
+        check(workspace.Hull,Vector3.zero,Vector3.zero)
+        check(workspace.Box,Vector3.yAxis,Vector3.yAxis)
+    "#).exec()
+}
+
+#[test]
 fn apply_mesh_rejects_invalid_geometry_and_clones_keep_local_shape() -> mlua::Result<()> {
     let (v, f) = mesh_box([0., 0., 0.], 1., 0, false);
     let mut source = mesh_part("source", "GoodMesh", &v, &f);
@@ -2427,6 +2460,10 @@ fn a_union_answers_spatial_queries_with_its_replicated_hulls_or_its_box() -> mlu
             end
             assert(probe(Vector3.new(25, -9, 4)) == true, "inside the house")
             assert(probe(Vector3.new(25, -9, 20)) == false, "in the garage notch")
+            local notch=Vector3.new(25,-9,20)
+            local q=hitbox:GetClosestPointOnSurface(notch)
+            assert((q-notch).Magnitude>1 and probe(q),"project onto garage wall")
+            assert(hitbox:GetClosestPointOnSurface(Vector3.new(-20,0,0))==Vector3.new(-20,0,0))
             assert(probe(Vector3.new(-20, 0, 0)) == true, "in the west half")
             assert(probe(Vector3.new(50, 0, 0)) == false, "outside the box")
             -- Undecodable data: the box.

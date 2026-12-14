@@ -4684,6 +4684,13 @@ fn closest_point(
     if !world::is_a(ctx, id, "BasePart") {
         return Err(err("GetClosestPointOnSurface requires a BasePart"));
     }
+    if part_class_info(&class) == PartClass::TriangleMesh {
+        if let Some([x,y,z]) = FixedGeometry::closest_point(ctx,id,p)? {
+            return Ok(MultiValue::from_vec(vec![Value::Vector(Vector::new(
+                x as f32, y as f32, z as f32,
+            ))]));
+        }
+    }
     let size = point(&world::get_property(ctx, id, "Size")?)?;
     let shape = read_part_shape_fast(&ctx.borrow(), id, part_class_info(&class), ShapeMode::Strict)
         .ok_or_else(|| err("unsupported primitive Shape"))?;
