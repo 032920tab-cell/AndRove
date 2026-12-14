@@ -1039,6 +1039,35 @@ impl FixedGeometry {
     pub(in crate::rust_host) fn overlaps(&self,a:&PosedPrimitive)->Option<bool>{
         overlap(&Self::source(a),&self.0,0.,&mut 0).ok()
     }
+    // A sphere can intersect an inner wall far from every outer box face.
+    // Find the closest surface to its center, preserving disconnected pieces.
+    pub(in crate::rust_host) fn ball_contact(&self, ball: &PosedPrimitive) -> Option<(V3, f64)> {
+        let body = Self::source(ball);
+        let (center, radius) = sphere_core(body.piece(0))?;
+        let mut work = 0;
+        let mut nearest = None;
+        let mut limit = f64::INFINITY;
+        for i in 0..self.0.piece_count() {
+            charge(&mut work, 1).ok()?;
+            let piece = self.0.piece(i);
+            if !piece.bounds().contains(center, limit) { continue; }
+            let hit = cast_distance(|axis| {
+                let target = piece.support(scale3(axis, -1.));
+                CastVertex { delta: sub3(center, target), target }
+            }, &mut work).ok()?;
+            if hit.distance < limit {
+                limit = hit.distance;
+                nearest = Some(hit.delta);
+            }
+        }
+        if limit <= CONTACT_EPS { return None; }
+        // A closed shell containing the center requires moving toward
+        // the nearest surface, then another radius to clear the shell.
+        let inside = matches!(&self.0.geometry, Geometry::Mesh(m) if m.closed)
+            && self.0.contains(center, &mut work).ok()?;
+        let signed = if inside { -limit } else { limit };
+        Some((scale3(nearest?, 1. / signed), radius - signed))
+    }
     // Return a safe travel budget (speed * time) separately from the
     // simplex distance (an upper bound). Retain the witness for the impulse.
     pub(in crate::rust_host) fn motion_gap(

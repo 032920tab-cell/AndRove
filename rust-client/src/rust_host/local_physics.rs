@@ -9645,6 +9645,43 @@ mod tests {
     }
 
     #[test]
+    fn balls_separate_from_inner_mesh_walls_along_the_surface_normal() {
+        let (lua, _, _) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local g=game:GetService("GeometryService")
+            for i=1,8 do
+                local center=Vector3.yAxis*(i*40)
+                local angle=if i>4 then .63 else 0
+                local frame=CFrame.new(center)*CFrame.Angles(0,angle,0)
+                local side=if i%2==0 then 1 else -1
+                local ball=Instance.new("Part")
+                if i%4<2 then ball.Parent=workspace end
+                local model=Instance.new("Model")
+                for _,x in {-3,3} do
+                    local p=Instance.new("Part",model)
+                    p.Anchored=true
+                    p.Size=Vector3.new(2,4,4)
+                    p.CFrame=CFrame.new(x,0,0)
+                end
+                local mesh=g:BakeToMeshAsync(model)
+                mesh.CFrame=frame
+                mesh.Anchored=false
+                mesh.Parent=workspace
+                ball.Shape=Enum.PartType.Ball
+                ball.Size=Vector3.one
+                local distance=if i%4<2 then 1.65 else 2.15
+                ball.Position=frame:PointToWorldSpace(Vector3.new(side*distance,0,0))
+                ball.Parent=workspace
+                workspace:StepPhysics(1/60,{mesh,ball})
+                local p=mesh.CFrame:PointToObjectSpace(ball.Position)
+                assert(math.abs(p.X*side-1.5)<.005 and math.abs(p.Y)+math.abs(p.Z)<.005,
+                    i..": "..tostring(p))
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn rotating_mesh_pairs_only_hit_on_intersecting_arcs() {
         let (lua,_ctx,sched)=setup_world(vec![]);
         lua.load(r#"

@@ -4,6 +4,30 @@
 //! corrections do not invalidate the cache. No scratch for loose parts.
 use super::*;
 
+fn ball_mesh_contact(
+    ball: &geometry::PosedPrimitive,
+    part: &geometry::PosedPrimitive,
+    mesh: &geometry::FixedGeometry,
+    flip: bool,
+) -> Option<(summaries::Face, f64)> {
+    if ball.shape != 0 {
+        return None;
+    }
+    let (local, depth) = mesh.ball_contact(&precise::relative_to(part, ball))?;
+    let normal = mul_mat_vec(&part.rotation, local);
+    let diameter = ball.size[0].min(ball.size[1]).min(ball.size[2]);
+    let point = add3(ball.position, scale3(normal, (depth - diameter) * 0.5));
+    Some((
+        summaries::Face {
+            point,
+            normal: if flip { scale3(normal, -1.) } else { normal },
+            area: 0.,
+            length: 0.,
+        },
+        depth,
+    ))
+}
+
 #[derive(Default)]
 pub(super) struct Shapes {
     ranges: Vec<Option<Range>>,
@@ -176,6 +200,7 @@ impl Shapes {
                     let q = precise::piece(b, right.index);
                     let ma = a.local_geometry(ctx, aid);
                     let mb = b.local_geometry(ctx, bid);
+                    let mut surface = None;
                     if let (Some((_, left)), Some((_, right))) = (ma, mb) {
                         if left
                             .at_pose(&precise::relative_to(&q, &p))
@@ -185,15 +210,22 @@ impl Shapes {
                             continue;
                         }
                     } else if let Some((_, mesh)) = ma {
-                        if mesh.overlaps(&precise::relative_to(&p, &q)) == Some(false) {
+                        surface = ball_mesh_contact(&q, &p, mesh, true);
+                        if surface.is_none()
+                            && mesh.overlaps(&precise::relative_to(&p, &q)) == Some(false)
+                        {
                             continue;
                         }
                     } else if let Some((_, mesh)) = mb {
-                        if mesh.overlaps(&precise::relative_to(&q, &p)) == Some(false) {
+                        surface = ball_mesh_contact(&p, &q, mesh, false);
+                        if surface.is_none()
+                            && mesh.overlaps(&precise::relative_to(&q, &p)) == Some(false)
+                        {
                             continue;
                         }
                     }
-                    let Some((face, d)) = round::member_contact(&p, &q, sub3(a.lin_vel, b.lin_vel))
+                    let Some((face, d)) = surface
+                        .or_else(|| round::member_contact(&p, &q, sub3(a.lin_vel, b.lin_vel)))
                     else {
                         continue;
                     };
@@ -523,15 +555,17 @@ impl Shapes {
                 };
                 let left_mesh = a.local_geometry(ctx, a.contact_id(left.index).0);
                 let right_mesh = b.local_geometry(ctx, b.contact_id(right.index).0);
-                let initial = if left_mesh.is_none()
-                    && right_mesh.is_none()
-                    && left.bounds.overlaps(&right.bounds, 0.)
-                {
-                    round::member_contact(&moving, &target_piece, v)
-                        // A separating contact must not suppress the rest of
-                        // the rotation: another face may swing back into it.
-                        .filter(|(face, depth)| *depth > 0. && closing(face))
-                        .map(|(face, depth)| (0., face, depth))
+                let initial = if left.bounds.overlaps(&right.bounds, 0.) {
+                    match (left_mesh, right_mesh) {
+                        (None, None) => round::member_contact(&moving, &target_piece, v),
+                        (Some((_, m)), None) => ball_mesh_contact(&target_piece, &moving, m, true),
+                        (None, Some((_, m))) => ball_mesh_contact(&moving, &target_piece, m, false),
+                        _ => None,
+                    }
+                    // A separating contact must not suppress the rest of
+                    // the rotation: another face may swing back into it.
+                    .filter(|(face, depth)| *depth > 0. && closing(face))
+                    .map(|(face, depth)| (0., face, depth))
                 } else {
                     None
                 };
