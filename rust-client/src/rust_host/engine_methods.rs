@@ -80,6 +80,33 @@ fn generate(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<Valu
 pub(super) fn install(ctx: &WorldRef) {
     local_methods(
         ctx,
+        "Rove.AssetOperations",
+        include_str!("asset_operations.luau"),
+        &[
+            (
+                "AssetService",
+                &[
+                    "CreateAssetAsync",
+                    "CreateAssetVersionAsync",
+                    "CreateDecalAsync",
+                    "CreateTextureAsync",
+                    "GetLatestVersionUriAsync",
+                    "LoadAssetAsync",
+                ],
+            ),
+            (
+                "InsertService",
+                &[
+                    "GetLatestAssetVersionAsync",
+                    "LoadAsset",
+                    "LoadAssetVersion",
+                    "CreateMeshPartAsync",
+                ],
+            ),
+        ],
+    );
+    local_methods(
+        ctx,
         "Rove.Catalog",
         include_str!("catalog.luau"),
         &[

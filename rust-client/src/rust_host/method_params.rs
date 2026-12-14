@@ -36,6 +36,7 @@ enum Kind {
     Bool,
     Number(&'static str),
     Object,
+    AssetObject,
     Enum(&'static str),
     /// typeof name, name in "Unable to cast X to <name>".
     Data(&'static str, &'static str),
@@ -136,6 +137,14 @@ pub(crate) fn spec(class: &str, name: &str) -> Option<Spec> {
             None => (raw, false),
         };
         let mut kind = parse_kind(text);
+        // The generated table collapses Object and Instance. Only these
+        // asset overloads take an editable object as well as an Instance.
+        if class == "AssetService"
+            && matches!(name, "CreateAssetAsync" | "CreateAssetVersionAsync")
+            && spec.params.is_empty() && kind == Kind::Object
+        {
+            kind = Kind::AssetObject;
+        }
         // LogService's writers take any context value (checked: Info("x", 5)).
         if offset > 0 && matches!(kind, Kind::Table(_)) {
             kind = Kind::Unchecked;
@@ -222,8 +231,9 @@ impl Spec {
                         return Err(err(format!("Unable to cast {} to {name}", cast_source_name(lua, &other))))
                     }
                 },
-                Kind::Object => match value {
+                Kind::Object | Kind::AssetObject => match value {
                     Value::Nil => {}
+                    Value::UserData(ref ud) if param.kind == Kind::AssetObject && super::editable::is_editable(ud) => {}
                     ref other if super::world::instance_id(other).is_some() => {}
                     ref other if cast_source_name(lua, other) == "null" => values[index] = Value::Nil,
                     _ => return Err(err("Unable to cast value to Object".into())),

@@ -567,3 +567,71 @@ fn appearance_lookup_builds_a_rig_and_preserves_multiple_roles() -> Result<()> {
         assert(rig.Humanoid.RigType==Enum.HumanoidRigType.R6 and rig.Head.Color==Color3.new(1,0,0))
     "#).exec()
 }
+
+#[test]
+fn layers_blend_with_color_coverage_and_opaque_contents_are_snapshots() -> Result<()> {
+    let (lua, _w) = setup()?;
+    lua.load(r#"
+        local function image(r,g,b,a)
+            local x=assets:CreateEditableImage({Size=v(1,1)})
+            x:WritePixelsBuffer(v(0,0),v(1,1),buffer.fromstring(string.char(r,g,b,a)))
+            return Content.fromObject(x)
+        end
+        local red,blue=image(255,0,0,255),image(0,0,255,128)
+        local first={ColorMap=red,MetalnessMap=red}
+        local d=assets:CreateDecalAsync(first)
+        assert(d.ColorMapContent==red and d.MetalnessMapContent==red)
+        assert(assets:CreateTextureAsync({NormalMap=blue}):IsA("Texture"))
+        assert(not pcall(assets.CreateDecalAsync,assets,{ColorMap=Content.fromAssetId(2)}))
+        assets:ComposeDecalAsync(d,{first,{ColorMap=blue,MetalnessMap=image(0,255,0,0)}})
+        local function bytes(x)
+            return buffer.tostring(x:ReadPixelsBuffer(v(0,0),v(1,1)))
+        end
+        assert(bytes(d.ColorMapContent.Object)==string.char(127,0,128,255))
+        assert(bytes(d.MetalnessMapContent.Object)==string.char(127,128,0,255))
+        local last=d.ColorMapContent
+        assert(not pcall(assets.ComposeDecalAsync,assets,d,{first,{}}) and d.ColorMapContent==last)
+        local status,saved=assets:CreateDataModelContentAsync(red)
+        assert(status==Enum.CreateContentResult.Success and saved.SourceType==Enum.ContentSourceType.Opaque)
+        assert(saved.Object==nil and saved.Uri==nil)
+        red.Object:Destroy()
+        local copy=assets:CreateEditableImageAsync(saved)
+        assert(bytes(copy)==string.char(255,0,0,255))
+        d.ColorMapContent=saved
+        assert(d.ColorMapContent==saved)
+        local code=assets:CreateAssetAsync(copy,Enum.AssetType.Image)
+        assert(code==Enum.CreateAssetResult.PermissionDenied)
+    "#).exec()
+}
+
+#[test]
+fn versioned_asset_templates_are_cloned_and_can_create_mesh_parts() -> Result<()> {
+    let (lua, w) = setup()?;
+    lua.load(
+        r#"
+        local mesh=assets:CreateEditableMesh()
+        mesh:AddTriangle(mesh:AddVertex(p(0,0,0)),mesh:AddVertex(p(3,0,0)),mesh:AddVertex(p(0,4,0)))
+        template=assets:CreateMeshPartAsync(Content.fromObject(mesh))
+        template.Name="Template"
+    "#,
+    )
+    .exec()?;
+    let id = super::world::instance_id(&lua.globals().get::<mlua::Value>("template")?).unwrap();
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({
+        "assetVersions":{"30":123},"latestVersionUri":{"30":"rbxassetid://30?version=5"},
+        "meshParts":{"30":{"$ref":id}},
+        "modelAssets":{"30":{"$ref":id}},"modelVersions":{"123":{"$ref":id}}
+    });
+    lua.load(r#"
+        local insert=game:GetService("InsertService")
+        assert(insert:GetLatestAssetVersionAsync(30)==123)
+        local uri=assets:GetLatestVersionUriAsync(Content.fromAssetId(30))
+        assert(uri.Uri=="rbxassetid://30?version=5")
+        local a=assets:LoadAssetAsync(30)
+        local b=insert:LoadAssetVersion(123)
+        assert(a.Template~=template and b.Template~=a.Template and template.Parent==nil)
+        local c=insert:CreateMeshPartAsync("rbxassetid://30",Enum.CollisionFidelity.Box,Enum.RenderFidelity.Performance)
+        assert(c.Size==template.Size and c.CollisionFidelity==Enum.CollisionFidelity.Box)
+        assert(not pcall(insert.LoadAsset,insert,123))
+    "#).exec()
+}

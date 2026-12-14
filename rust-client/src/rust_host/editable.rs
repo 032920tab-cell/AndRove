@@ -25,6 +25,10 @@ pub(super) use preview::project;
 mod mesh;
 use mesh::Mesh;
 
+pub(super) fn is_editable(value: &AnyUserData) -> bool {
+    value.is::<Image>() || value.is::<Mesh>()
+}
+
 // Device budget for local assets. A pixel allocation is charged before it
 // happens; meshes charge for their live elements as they grow.
 const LIMIT: usize = 32 * 1024 * 1024;
@@ -151,7 +155,8 @@ impl Assets {
 }
 fn object_id(value: &Json) -> Option<&str> {
     let content = value.get("$content")?;
-    (content.get("source_type")?.as_i64() == Some(2)).then(|| content.get("object_id")?.as_str())?
+    matches!(content.get("source_type")?.as_i64(), Some(2 | 3))
+        .then(|| content.get("object_id")?.as_str())?
 }
 struct Core {
     watched: Cell<bool>,
@@ -479,7 +484,42 @@ fn make_surface(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<
     Ok(MultiValue::from_vec(vec![object]))
 }
 
+fn data_model_content(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result<MultiValue> {
+    let src = misc_values::local_asset(args.front(), ctx)?;
+    let mut copy = match src.class() {
+        "EditableImage" => image::copy(lua, ctx, id, args)?,
+        "EditableMesh" => mesh::copy(lua, ctx, id, args)?,
+        _ => return Err(err("Expected an EditableMesh or EditableImage")),
+    };
+    let (code, content) = match Object::from_value(&copy.pop_front().unwrap_or(Value::Nil), ctx)? {
+        None => (
+            "StorageLimitExceeded",
+            json!({"$content":{"source_type":0}}),
+        ),
+        Some(asset) => {
+            let value = super::values::from_json(
+                lua,
+                &json!({"$content":{"source_type":3,"object_id":asset.id()}}),
+            )?;
+            return Ok(MultiValue::from_vec(vec![
+                Value::UserData(enums::enum_item(lua, "CreateContentResult", "Success")?),
+                value,
+            ]));
+        }
+    };
+    Ok(MultiValue::from_vec(vec![
+        Value::UserData(enums::enum_item(lua, "CreateContentResult", code)?),
+        super::values::from_json(lua, &content)?,
+    ]))
+}
 pub(super) fn install(ctx: &WorldRef) {
+    world::register_method(
+        ctx,
+        "AssetService",
+        "CreateDataModelContentAsync",
+        data_model_content,
+    );
+    world::register_method(ctx, "AssetService", "ComposeDecalAsync", image::compose);
     mesh::solids::install(ctx);
     world::register_method(
         ctx,

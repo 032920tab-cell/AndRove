@@ -2,6 +2,8 @@
 use super::*;
 use std::io::Read;
 mod projection;
+mod layers;
+pub(super) use layers::compose;
 
 pub(super) struct Image(pub(super) Object);
 impl Handle for Image {

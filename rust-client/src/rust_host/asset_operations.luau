@@ -1,0 +1,83 @@
+local _,set,_,_,_,read=...
+local M={}
+local maps={"ColorMap","RoughnessMap","MetalnessMap","NormalMap"}
+local function decal(class,content)
+    local fields={}
+    for _,key in maps do
+        local v=content[key]
+        if v~=nil then
+            assert(typeof(v)=="Content" and v.Object and v.Object:IsA("EditableImage"),"Expected EditableImage content for "..key)
+            local _=v.Object.Size
+            fields[key.."Content"]=v
+        end
+    end
+    assert(next(fields),"At least one image map is required")
+    local d=Instance.new(class)
+    for name,value in fields do d[name]=value end
+    return d
+end
+function M.CreateDecalAsync(_,content) return decal("Decal",content) end
+function M.CreateTextureAsync(_,content) return decal("Texture",content) end
+local function id(n)
+    assert(type(n)=="number" and n%1==0 and n>0 and n<2^53,"Invalid asset id")
+    return n
+end
+local function assetUri(uri)
+    assert(type(uri)=="string","Expected content URI")
+    return id(tonumber(uri:match("^rbxassetid://(%d+)$") or uri:match("^https://www%.roblox%.com/asset/%?id=(%d+)$")))
+end
+function M.GetLatestAssetVersionAsync(_,asset)
+    return id(assert(read("assetVersions",id(asset)),"No version available for this asset"))
+end
+function M.GetLatestVersionUriAsync(_,asset)
+    assert(typeof(asset)=="Content","Expected content")
+    local n=assetUri(asset.Uri)
+    local pinned=read("latestVersionUri",n)
+    assert(pinned,"No pinned version available for this asset")
+    return Content.fromUri(pinned)
+end
+-- Assets admitted by the host are immutable templates. Never execute a
+-- downloaded script or add anything directly to the live DataModel.
+local function load(topic,n)
+    local original=read(topic,id(n))
+    assert(typeof(original)=="Instance" and original.Archivable,"Asset unavailable")
+    local function allowed(node)
+        assert(not node:IsA("LuaSourceContainer"),"Scripted assets cannot be inserted")
+    end
+    allowed(original)
+    for _,node in original:GetDescendants() do allowed(node) end
+    local copy=assert(original:Clone(),"Asset could not be copied")
+    local result=Instance.new("Model")
+    copy.Parent=result
+    return result
+end
+function M.LoadAsset(_,n) return load("modelAssets",n) end
+function M.LoadAssetAsync(_,n) return load("modelAssets",n) end
+function M.LoadAssetVersion(_,n) return load("modelVersions",n) end
+function M.CreateMeshPartAsync(_,uri,collision,render)
+    local source=read("meshParts",assetUri(uri))
+    assert(typeof(source)=="Instance" and source:IsA("MeshPart"),"Mesh unavailable")
+    local part=Instance.new("MeshPart")
+    part:ApplyMesh(source)
+    part.Size=source.Size
+    set(part,"CollisionFidelity",collision)
+    part.RenderFidelity=render
+    return part
+end
+local function publish(obj,kind,options)
+    assert(typeof(obj)=="Instance" or typeof(obj)=="Object","Expected Object")
+    assert(options==nil or type(options)=="table","Expected options dictionary")
+    if options then
+        for _,k in {"Name","Description"} do
+            assert(options[k]==nil or type(options[k])=="string","Expected string for "..k)
+        end
+    end
+    -- This process is a gameplay client, not a publishing plugin.
+    return Enum.CreateAssetResult.PermissionDenied,"Publishing is not permitted from this client"
+end
+function M.CreateAssetAsync(_,obj,kind,options) return publish(obj,kind,options) end
+function M.CreateAssetVersionAsync(_,obj,kind,n,options)
+    id(n)
+    return publish(obj,kind,options)
+end
+return M

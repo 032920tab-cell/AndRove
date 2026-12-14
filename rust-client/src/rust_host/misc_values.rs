@@ -735,6 +735,9 @@ impl UserData for Content {
             }
         });
         f.add_field_method_get("Object", |lua, v| {
+            if v.kind == 3 {
+                return Ok(Value::Nil);
+            }
             if let Some(asset) = &v.editable {
                 return asset.value(lua);
             }
@@ -772,6 +775,7 @@ impl UserData for Content {
                     };
                     text.extend_from_slice(name.unwrap_or_default().as_bytes());
                 }
+                3 => text.extend_from_slice(b"Opaque"),
                 _ => text.extend_from_slice(b"None"),
             }
             text.push(b'}');
@@ -846,17 +850,17 @@ fn dec_content(lua: &Lua, j: &Json, ctx: &WorldRef) -> Result<Value> {
                 world: Rc::downgrade(ctx),
             }
         }
-        2 if b.as_object().is_some_and(|m| m.len() == 2) => {
+        2 | 3 if b.as_object().is_some_and(|m| m.len() == 2) => {
             let id = b
                 .get("object_id")
                 .and_then(Json::as_str)
                 .ok_or_else(|| err("missing Content object id"))?;
             let editable = ctx.borrow().assets.find(id);
-            if editable.is_none() && !ctx.borrow().nodes.contains_key(id) {
+            if editable.is_none() && (k == 3 || !ctx.borrow().nodes.contains_key(id)) {
                 return Err(err("Content object is unavailable"));
             }
             Content {
-                kind: 2,
+                kind: k,
                 editable,
                 uri: vec![],
                 object: Some(id.into()),
@@ -875,7 +879,7 @@ pub(super) fn enc_content(u: &AnyUserData) -> Result<Option<Json>> {
     if v.kind == 1 {
         b["uri_hex"] = json!(hex(&v.uri))
     }
-    if v.kind == 2 {
+    if matches!(v.kind, 2 | 3) {
         b["object_id"] = json!(v.object)
     }
     Ok(Some(json!({"$content":b})))
