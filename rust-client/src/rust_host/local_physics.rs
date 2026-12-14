@@ -98,6 +98,7 @@ const MOVER_CLASSES: &[&str] = &[
 ];
 
 const MECHANICAL_CONSTRAINT_CLASSES: &[&str] = &[
+    "UniversalConstraint",
     "TorsionSpringConstraint",
     "PlaneConstraint",
     "BallSocketConstraint",
@@ -1797,8 +1798,8 @@ fn mechanical_constraint_wants_wake(
     match cls {
         "TorsionSpringConstraint" => torsion::Spring::read(ctx, id).wants_wake(&r0, &r1),
         "PlaneConstraint" => dot3(delta, col0(&r0)).abs() > 1.0e-4,
-        "BallSocketConstraint" => dist > 1.0e-4
-            || physics_socket::Socket::read(ctx, id).wants_wake(&r0, &r1),
+        "BallSocketConstraint" | "UniversalConstraint" => dist > 1.0e-4
+            || physics_socket::Socket::read(ctx, id, cls).wants_wake(&r0, &r1),
         "SpringConstraint" => {
             let stiffness = read_number(ctx, id, "Stiffness").unwrap_or(0.0).max(0.0);
             let free_len = read_number(ctx, id, "FreeLength").unwrap_or(1.0).max(0.0);
@@ -3964,7 +3965,8 @@ fn build_mechanical_constraint_spec(
     let kind = match cls {
         "TorsionSpringConstraint" => ConstraintKind::Torsion(torsion::Spring::read(ctx, id)),
         "PlaneConstraint" => ConstraintKind::Plane,
-        "BallSocketConstraint" => ConstraintKind::Socket(physics_socket::Socket::read(ctx, id)),
+        "BallSocketConstraint" | "UniversalConstraint" =>
+            ConstraintKind::Socket(physics_socket::Socket::read(ctx, id, cls)),
         "LineForce" => {
             let line = physics_line::Line::read(ctx, id)?;
             if !line.reaction && matches!(ep0, ConstraintEndpoint::Static { .. }) {

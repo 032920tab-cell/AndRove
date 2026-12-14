@@ -1,9 +1,9 @@
-//! Ball sockets keep attachment points coincident. Rotation about the
-//! joint stays free unless angular limits or friction are requested.
+//! Ball and universal joints share a pivot and optional primary-axis cone.
 use super::*;
 
 #[derive(Clone, Copy)]
 pub(super) struct Socket {
+    universal: bool,
     cone: Option<f64>,
     twist: Option<(f64, f64)>,
     friction: f64,
@@ -11,16 +11,18 @@ pub(super) struct Socket {
 }
 
 impl Socket {
-    pub(super) fn read(ctx: &world::WorldRef, id: &str) -> Self {
+    pub(super) fn read(ctx: &world::WorldRef, id: &str, class: &str) -> Self {
+        let universal = class == "UniversalConstraint";
         let angle = |name, default| {
             read_number(ctx, id, name)
                 .unwrap_or(default)
                 .clamp(-180., 180.)
                 .to_radians()
         };
+        let cone_key = if universal { "MaxAngle" } else { "UpperAngle" };
         let cone = (read_bool(ctx, id, "LimitsEnabled") == Some(true))
-            .then(|| angle("UpperAngle", 45.).max(0.));
-        let twist = if read_bool(ctx, id, "TwistLimitsEnabled") == Some(true) {
+            .then(|| angle(cone_key, 45.).max(0.));
+        let twist = if !universal && read_bool(ctx, id, "TwistLimitsEnabled") == Some(true) {
             let lo = angle("TwistLowerAngle", -45.);
             let hi = angle("TwistUpperAngle", 45.);
             (lo <= hi).then_some((lo, hi))
@@ -28,11 +30,16 @@ impl Socket {
             None
         };
         Self {
+            universal,
             cone,
             twist,
-            friction: read_number_allow_inf(ctx, id, "MaxFrictionTorque")
-                .unwrap_or(0.)
-                .max(0.),
+            friction: if universal {
+                0.
+            } else {
+                read_number_allow_inf(ctx, id, "MaxFrictionTorque")
+                    .unwrap_or(0.)
+                    .max(0.)
+            },
             restitution: read_number(ctx, id, "Restitution")
                 .unwrap_or(0.)
                 .clamp(0., 1.),
@@ -40,7 +47,8 @@ impl Socket {
     }
 
     pub(super) fn wants_wake(self, r0: &[f64; 9], r1: &[f64; 9]) -> bool {
-        self.cone.is_some_and(|max| swing(r0, r1).1 > max + 1e-5)
+        (self.universal && dot3(col1(r0), col1(r1)).abs() > 1e-5)
+            || self.cone.is_some_and(|max| swing(r0, r1).1 > max + 1e-5)
             || self.twist.is_some_and(|(lo, hi)| {
                 let angle = twist(r0, r1);
                 angle < lo - 1e-5 || angle > hi + 1e-5
@@ -65,12 +73,32 @@ impl Socket {
     }
 
     pub(super) fn project(self, mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
+        if self.universal {
+            perpendicular(mc, bodies);
+        }
         if let Some(max) = self.cone {
             let (_, r0, ..) = eval_endpoint(&mc.ep0, bodies);
             let (_, r1, ..) = eval_endpoint(&mc.ep1, bodies);
             let (axis, angle) = swing(&r0, &r1);
             if angle > max {
                 Self::limit(mc, bodies, axis, angle - max, self.restitution);
+                if self.universal {
+                    // Restore perpendicularity by twisting around the second
+                    // primary axis. This leaves the corrected tilt unchanged.
+                    let (_, a, ..) = eval_endpoint(&mc.ep0, bodies);
+                    let (_, b, ..) = eval_endpoint(&mc.ep1, bodies);
+                    let x = col0(&b);
+                    let y = col1(&b);
+                    let u = col1(&a);
+                    let sine = dot3(u, y);
+                    let cosine = dot3(u, cross3(x, y));
+                    if sine.abs() > 1e-12 {
+                        let sign = 1f64.copysign(cosine);
+                        let twist = (sine * sign).atan2(cosine.abs());
+                        Self::rotate(mc, bodies, x, twist, 0.);
+                    }
+                    perpendicular(mc, bodies);
+                }
             }
         }
         if let Some((lo, hi)) = self.twist {
@@ -92,6 +120,16 @@ impl Socket {
         error: f64,
         restitution: f64,
     ) {
+        Self::correct(mc, bodies, axis, error, Some(restitution));
+    }
+
+    fn correct(
+        mc: &MechanicalConstraintSpec,
+        bodies: &mut [SimulatedAssembly],
+        axis: [f64; 3],
+        error: f64,
+        stop: Option<f64>,
+    ) {
         let (a, b) = (mc.ep0.body(), mc.ep1.body());
         let response = |id: Option<usize>| id.map_or(0., |i| dot3(axis, bodies[i].spin(axis)));
         let (ia, ib) = (response(a), response(b));
@@ -102,16 +140,46 @@ impl Socket {
         let speed = |id: Option<usize>| id.map_or(0., |i| dot3(axis, bodies[i].ang_vel));
         let rate = speed(b) - speed(a);
         // Only an outward velocity should bounce off a stop.
-        let impulse = if rate * error > 0. {
-            rate * (1. + restitution) / sum
-        } else {
-            0.
+        let impulse = match stop {
+            Some(restitution) if rate * error > 0. => rate * (1. + restitution) / sum,
+            Some(_) => 0.,
+            None => rate / sum,
         };
+        if impulse.abs() < 1e-14 && error.abs() < 1e-12 {
+            return;
+        }
+        Self::adjust(mc, bodies, axis, error, impulse, ia / sum);
+    }
+
+    fn rotate(
+        mc: &MechanicalConstraintSpec,
+        bodies: &mut [SimulatedAssembly],
+        axis: [f64; 3],
+        error: f64,
+        impulse: f64,
+    ) {
+        let response =
+            |ep: &ConstraintEndpoint| ep.body().map_or(0., |i| dot3(axis, bodies[i].spin(axis)));
+        let ia = response(&mc.ep0);
+        let sum = ia + response(&mc.ep1);
+        if sum > 0. {
+            Self::adjust(mc, bodies, axis, error, impulse, ia / sum);
+        }
+    }
+
+    fn adjust(
+        mc: &MechanicalConstraintSpec,
+        bodies: &mut [SimulatedAssembly],
+        axis: [f64; 3],
+        error: f64,
+        impulse: f64,
+        fraction: f64,
+    ) {
         let mut adjust = |id: Option<usize>, weight: f64, sign: f64| {
             let Some(i) = id else { return };
             let body = &mut bodies[i];
             let before = body.rot;
-            let delta = axis_angle_matrix(axis, sign * error * weight / sum);
+            let delta = axis_angle_matrix(axis, sign * error * weight);
             body.rot = orthonormalize(mul_mat(&delta, &before));
             body.keep_center(before);
             body.step_extents = world_extents(&body.rot, body.collision_half());
@@ -119,9 +187,26 @@ impl Socket {
                 body.ang_vel = add3(body.ang_vel, body.spin(scale3(axis, sign * impulse)));
             }
         };
-        adjust(a, ia, 1.);
-        adjust(b, ib, -1.);
+        adjust(mc.ep0.body(), fraction, 1.);
+        adjust(mc.ep1.body(), 1. - fraction, -1.);
     }
+}
+
+// A universal joint allows rotation about either secondary axis but not
+// about their cross product. Parallel axes need a deterministic initial bend.
+fn perpendicular(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
+    let (_, a, ..) = eval_endpoint(&mc.ep0, bodies);
+    let (_, b, ..) = eval_endpoint(&mc.ep1, bodies);
+    let (u, v) = (col1(&a), col1(&b));
+    let cross = cross3(u, v);
+    let length = len3(cross);
+    let axis = if length < 1e-10 {
+        col0(&a)
+    } else {
+        scale3(cross, 1. / length)
+    };
+    let error = -dot3(u, v).atan2(length);
+    Socket::correct(mc, bodies, axis, error, None);
 }
 
 fn swing(r0: &[f64; 9], r1: &[f64; 9]) -> ([f64; 3], f64) {

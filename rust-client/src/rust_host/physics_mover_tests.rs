@@ -35,6 +35,93 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn universal_joint_shares_blocked_spin_and_preserves_free_axes() {
+    run(r#"
+        local q,b = body(6)
+        b.CFrame = CFrame.Angles(math.pi/2,0,0)
+        local joint = Instance.new("UniversalConstraint",workspace)
+        joint.Attachment0, joint.Attachment1 = a,b
+        q.AssemblyAngularVelocity = v(4,0,0)
+        step()
+        near(p.Position,v(3,50,0))
+        near(q.Position,p.Position)
+        near(p.AssemblyAngularVelocity,v(2,0,0))
+        near(q.AssemblyAngularVelocity,v(2,0,0))
+        assert(math.abs(a.WorldSecondaryAxis:Dot(b.WorldSecondaryAxis)) < .0001)
+        p.CFrame, q.CFrame = CFrame.new(0,50,0), CFrame.new(0,50,0)
+        p.AssemblyAngularVelocity, q.AssemblyAngularVelocity = v(0,3,0),v(0,0,5)
+        step()
+        near(p.AssemblyAngularVelocity,v(0,3,0))
+        near(q.AssemblyAngularVelocity,v(0,0,5))
+    "#);
+}
+
+#[test]
+fn universal_joint_keeps_offset_pivot_and_oblique_cone_together() {
+    run(r#"
+        local q,b = body(4)
+        p.Anchored = true
+        a.Position = v(1,0,0)
+        b.CFrame = CFrame.new(-1,0,0) * CFrame.Angles(math.pi/2,0,0)
+        local joint = Instance.new("UniversalConstraint",workspace)
+        joint.Attachment0, joint.Attachment1 = a,b
+        joint.LimitsEnabled, joint.MaxAngle = true,35
+        q.CFrame = p.CFrame * CFrame.Angles(.5,1.2,.8)
+        step()
+        near(a.WorldPosition,b.WorldPosition)
+        assert(math.abs(a.WorldSecondaryAxis:Dot(b.WorldSecondaryAxis)) < .0001)
+        local tilt = math.deg(math.acos(a.WorldAxis:Dot(b.WorldAxis)))
+        assert(tilt <= 35.001,tostring(tilt))
+    "#);
+}
+
+#[test]
+fn universal_joint_bounds_tilt_and_bounces_at_the_cone() {
+    run(r#"
+        local q,b = body(0)
+        p.Anchored = true
+        b.CFrame = CFrame.Angles(math.pi/2,0,0)
+        local joint = Instance.new("UniversalConstraint",workspace)
+        joint.Attachment0, joint.Attachment1 = a,b
+        joint.LimitsEnabled, joint.MaxAngle, joint.Restitution = true,30,.5
+        q.CFrame = p.CFrame * CFrame.Angles(0,math.pi/3,0)
+        q.AssemblyAngularVelocity = v(0,2,0)
+        step()
+        near(q.AssemblyAngularVelocity,v(0,-1,0))
+        local tilt = math.deg(math.acos(a.WorldAxis:Dot(b.WorldAxis)))
+        assert(tilt <= 30.001 and tilt > 28,tostring(tilt))
+        assert(math.abs(a.WorldSecondaryAxis:Dot(b.WorldSecondaryAxis)) < .0001)
+        joint.Enabled = false
+        q.AssemblyAngularVelocity = v(3,0,0)
+        step()
+        near(q.AssemblyAngularVelocity,v(3,0,0))
+    "#);
+}
+
+#[test]
+fn universal_joint_wakes_at_parallel_axes_in_the_automatic_loop() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 0
+        local p = Instance.new("Part",workspace)
+        p.Anchored,p.CanCollide = true,false
+        p.Position = Vector3.new(0,50,0)
+        local q = Instance.new("Part",workspace)
+        q.CanCollide = false
+        q.Position = p.Position
+        a,b = Instance.new("Attachment",p), Instance.new("Attachment",q)
+        local joint = Instance.new("UniversalConstraint",workspace)
+        joint.Attachment0, joint.Attachment1 = a,b
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1. / 60.);
+    lua.load(r#"
+        assert(math.abs(a.WorldSecondaryAxis:Dot(b.WorldSecondaryAxis)) < .0001)
+        assert(a.WorldAxis:Dot(b.WorldAxis) > .9999)
+        assert((a.WorldPosition-b.WorldPosition).Magnitude < .001)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn automatic_torsion_wakes_on_misalignment_and_converges_under_damping() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"
