@@ -2645,8 +2645,11 @@ fn cast_ray_in_world(
     let mut membership = std::collections::HashMap::new();
     let mut root_work = 0usize;
 
-    let mut best: Option<(f64, &str, [f64; 3], Json)> = None;
-    let better = |distance: f64, id: &str, best: &Option<(f64, &str, [f64; 3], Json)>| -> bool {
+    // Most hits use the part's own material. Resolve it only for the
+    // winner; terrain cells and mesh overrides keep their exact values.
+    type Hit<'a> = (f64, &'a str, [f64; 3], Option<Json>);
+    let mut best: Option<Hit<'_>> = None;
+    let better = |distance: f64, id: &str, best: &Option<Hit<'_>>| -> bool {
         match best {
             None => true,
             Some((d, best_id, ..)) => distance < *d || (distance == *d && id < *best_id),
@@ -2723,11 +2726,9 @@ fn cast_ray_in_world(
                                 + pose.rot[8] * local_normal[2],
                         ]
                     };
-                    let material = world::get_property_from_world(world, id, "Material")
-                        .unwrap_or_else(|_| plastic_material());
                     cur_limit = distance;
                     ray_aabb = WorldAabb::from_ray(origin, direction, cur_limit);
-                    best = Some((distance, id, normal, material));
+                    best = Some((distance, id, normal, None));
                 }
             }
             FastCull::Fallback => {
@@ -2785,7 +2786,7 @@ fn cast_ray_in_world(
                             let material = if material.is_null() { plastic_material() } else { material };
                             cur_limit = distance;
                             ray_aabb = WorldAabb::from_ray(origin, direction, cur_limit);
-                            best = Some((distance, id, normal, material));
+                            best = Some((distance, id, normal, Some(material)));
                         }
                     }
                     continue;
@@ -2828,11 +2829,9 @@ fn cast_ray_in_world(
                                     + frame.rotation[7] * local_normal[1]
                                     + frame.rotation[8] * local_normal[2],
                             ];
-                            let material = world::get_property_from_world(world, id, "Material")
-                                .unwrap_or_else(|_| plastic_material());
                             cur_limit = distance;
                             ray_aabb = WorldAabb::from_ray(origin, direction, cur_limit);
-                            best = Some((distance, id, normal, material));
+                            best = Some((distance, id, normal, None));
                         }
                         continue;
                     };
@@ -2842,12 +2841,7 @@ fn cast_ray_in_world(
                         continue;
                     };
                     if better(distance, id, &best) {
-                        let material = if let Some(m) = data.get("material") {
-                            m.clone()
-                        } else {
-                            world::get_property_from_world(world, id, "Material")
-                                .unwrap_or_else(|_| plastic_material())
-                        };
+                        let material = data.get("material").cloned();
                         cur_limit = distance;
                         ray_aabb = WorldAabb::from_ray(origin, direction, cur_limit);
                         best = Some((distance, id, normal, material));
@@ -2888,11 +2882,9 @@ fn cast_ray_in_world(
                             + frame.rotation[7] * local_normal[1]
                             + frame.rotation[8] * local_normal[2],
                     ];
-                    let material = world::get_property_from_world(world, id, "Material")
-                        .unwrap_or_else(|_| plastic_material());
                     cur_limit = distance;
                     ray_aabb = WorldAabb::from_ray(origin, direction, cur_limit);
-                    best = Some((distance, id, normal, material));
+                    best = Some((distance, id, normal, None));
                 }
             }
         }
@@ -2902,7 +2894,9 @@ fn cast_ray_in_world(
         distance,
         id: id.to_owned(),
         normal,
-        material,
+        material: material.unwrap_or_else(|| {
+            world::get_property_from_world(world, id, "Material").unwrap_or_else(|_| plastic_material())
+        }),
     }))
 }
 
