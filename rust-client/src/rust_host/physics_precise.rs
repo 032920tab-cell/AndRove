@@ -435,7 +435,52 @@ pub(super) fn fixed_cast(
         }
     }
     if let Some(other) = target.as_ref() {
-        if let Some((_, local)) = assembly.local_geometry(ctx, member) {
+        let local_mesh = assembly.local_geometry(ctx, member);
+        if other.shape == 0 && body.shape != 0 {
+            // Solve in the moving member's frame, but keep the witness
+            // on the anchored sphere after the position correction.
+            let [x, y, z] = other.size;
+            let radius = x.min(y).min(z) * 0.5;
+            let hit = |travel, normal, depth| {
+                let point = add3(other.position, scale3(normal, radius));
+                (
+                    travel,
+                    summaries::Face {
+                        point,
+                        normal,
+                        length: 0.,
+                        area: 0.,
+                    },
+                    depth,
+                )
+            };
+            let reverse = scale3(dir, -1.);
+            let bounds = Aabb3::from_center_extents(
+                body.position,
+                world_extents(&body.rotation, scale3(body.size, 0.5)),
+            );
+            if bounds.overlaps(&col.bounds, 0.) {
+                let overlap = match local_mesh {
+                    Some((_, m)) => m
+                        .ball_contact(&relative_to(body, other))
+                        .map(|(n, d)| (mul_mat_vec(&body.rotation, n), d)),
+                    None => round::member_contact(other, body, reverse)
+                        .map(|(face, d)| (face.normal, d)),
+                };
+                if let Some((n, d)) = overlap.filter(|(_, d)| *d > 1e-7) {
+                    return Some(hit(0., scale3(n, -1.), d));
+                }
+            }
+            if dir == [0.; 3] {
+                return None;
+            }
+            if local_mesh.is_none() {
+                let (travel, n, d) =
+                    round::cast_sphere(other.position, radius, body, reverse, distance)?;
+                return Some(hit(travel, scale3(n, -1.), d));
+            }
+        }
+        if let Some((_, local)) = local_mesh {
             // Reverse the translation in the moving mesh's frame. Transform
             // the contact back at impact, not at the start of the flight.
             let mut source = relative_to(body, other);

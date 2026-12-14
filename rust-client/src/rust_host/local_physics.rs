@@ -297,6 +297,7 @@ impl SlotIndex {
 #[derive(Default, Clone)]
 struct Scene {
     non_axis_solids: usize,
+    fixed_balls: usize,
     meshes: RefCell<precise::MeshCache>,
     slots: Vec<SlotIndex>,
     fixed: Vec<StaticCollider>,
@@ -523,6 +524,7 @@ fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut Surfa
                         scene.trigger(scene.fixed.len(), true);
                     }
                     scene.non_axis_solids += usize::from(part.can_collide && part.shape != 1);
+                    scene.fixed_balls += usize::from(part.can_collide && part.shape == 0);
                     scene.fixed.push(part);
                     slot
                 } else { PartSlot::Omitted },
@@ -581,6 +583,8 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
                         let old = &scene.fixed[i];
                         scene.non_axis_solids -= usize::from(old.can_collide && old.shape != 1);
                         scene.non_axis_solids += usize::from(part.can_collide && part.shape != 1);
+                        scene.fixed_balls -= usize::from(old.can_collide && old.shape == 0);
+                        scene.fixed_balls += usize::from(part.can_collide && part.shape == 0);
                         scene.fixed[i] = part;
                         if !scene.blocks.is_empty() {
                             let block = i / FIXED_BLOCK;
@@ -9642,6 +9646,52 @@ mod tests {
             drop(0,true)
             drop(2,false)
         "#).exec().unwrap()
+    }
+
+    #[test]
+    fn fixed_balls_clear_moving_mesh_and_primitive_walls() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local g=game:GetService("GeometryService")
+            for i=1,18 do
+                local frame=CFrame.new(0,i*40,0)*CFrame.Angles(0,if i<=12 then .47 else 0,0)
+                local wall=Instance.new("Part")
+                wall.Size=Vector3.new(2,4,4)
+                if i<=6 then
+                    local model=Instance.new("Model")
+                    wall.Anchored=true
+                    wall.Parent=model
+                    local other=wall:Clone()
+                    other.Position=Vector3.new(-6,0,0)
+                    other.Parent=model
+                    wall=g:BakeToMeshAsync(model)
+                    wall.CFrame=frame*CFrame.new(-3,0,0)
+                else
+                    wall.CFrame=frame
+                end
+                wall.Anchored=false
+                wall.Parent=workspace
+                local ball=Instance.new("Part")
+                ball.Shape=Enum.PartType.Ball
+                ball.Size=Vector3.one
+                ball.Anchored=true
+                local x=if i%2==0 then -.85 else -1.35
+                ball.Position=frame:PointToWorldSpace(Vector3.new(x,0,0))
+                ball.Parent=workspace
+                local speed=({0,12,-12})[1+(i-1)%3]
+                local start=wall.Position
+                wall.AssemblyLinearVelocity=frame.RightVector*speed
+                workspace:StepPhysics(1/60,{wall})
+                local delta=frame:VectorToObjectSpace(wall.Position-start)
+                local v=frame:VectorToObjectSpace(wall.AssemblyLinearVelocity)
+                assert(delta.X>=1.499+x and math.abs(delta.Y)+math.abs(delta.Z)<.005,i..": "..tostring(delta))
+                assert(v.X>-.001,i..": "..tostring(v))
+                if speed>=0 then
+                    assert(math.abs(v.X-speed)<.001 and math.abs(delta.X-1.5-x-speed/60)<.005,i)
+                end
+            end
+        "#).exec().unwrap();
     }
 
     #[test]
