@@ -743,6 +743,10 @@ pub(super) fn advance(
     let initially_straight = dot3(body.ang_vel, body.ang_vel) <= 1e-16;
     let mut last_remaining = remaining;
     let mut stalls = 0;
+    // Opposite supports at the same position leave no room for a
+    // rebound. Keep tangential velocity instead of ping-ponging at t=0.
+    let mut supports = [[0.; 3]; 6];
+    let mut support_count = 0;
     for event in 0..MAX_FLIGHT_EVENTS {
         if event > 0 {
             stalls = if last_remaining - remaining <= 1e-9 {
@@ -857,6 +861,20 @@ pub(super) fn advance(
         }
         let restitution =
             fixed_impulse(ctx, body, colliders, surfaces, (struck, index, face), &ties);
+        if ball || dot3(body.ang_vel, body.ang_vel) <= 1e-16 {
+            if best > 1e-8 {
+                support_count = 0;
+            }
+            if supports[..support_count]
+                .iter()
+                .any(|&other| dot3(other, n) < -1. + 1e-10)
+            {
+                body.lin_vel = sub3(body.lin_vel, scale3(n, dot3(body.lin_vel, n)));
+            } else if support_count < supports.len() {
+                supports[support_count] = n;
+                support_count += 1;
+            }
+        }
         // Anchored conveyor velocity changes impulses but not geometry.
         let inward = dot3(body.lin_vel, n).min(0.);
         body.lin_vel = sub3(body.lin_vel, scale3(n, inward));

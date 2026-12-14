@@ -6977,7 +6977,7 @@ mod tests {
     }
 
     #[test]
-    fn trapped_ball_does_not_stall_unrelated_flights() {
+    fn trapped_bodies_slide_without_stalling_unrelated_flights() {
         let (lua, _ctx, _sched) = setup_world(vec![]);
         lua.load(r#"
             workspace.Gravity=0
@@ -6994,12 +6994,26 @@ mod tests {
                 wall.Anchored=true
             end
             local trapped,free=part(0),part(30)
+            local box=part(0)
+            box.Position+=Vector3.yAxis*3
+            box.AssemblyLinearVelocity=Vector3.new(-600,0,-120)
             trapped.Shape=Enum.PartType.Ball
-            trapped.AssemblyLinearVelocity=Vector3.xAxis*600
+            trapped.AssemblyLinearVelocity=Vector3.new(600,0,120)
             free.AssemblyLinearVelocity=Vector3.zAxis*240
-            workspace:StepPhysics(1/60,{trapped,free})
+            local a,b=part(50),part(54)
+            a.Shape=Enum.PartType.Ball
+            b.Shape=Enum.PartType.Ball
+            a.AssemblyLinearVelocity=Vector3.xAxis*600
+            workspace:StepPhysics(1/60,{trapped,free,a,b,box})
+            assert((box.Position-Vector3.new(0,43,-2)).Magnitude<.001,tostring(box.Position))
+            assert(math.abs(box.AssemblyLinearVelocity.X)<.001,tostring(box.AssemblyLinearVelocity))
             assert(math.abs(trapped.Position.X)<.001,tostring(trapped.Position))
+            assert(math.abs(trapped.Position.Z-2)<.001,tostring(trapped.Position))
+            assert(math.abs(trapped.AssemblyLinearVelocity.X)<.001,tostring(trapped.AssemblyLinearVelocity))
             assert(math.abs(free.Position.Z-4)<.001,tostring(free.Position))
+            assert(math.abs(a.Position.X-53)<.001,tostring(a.Position))
+            assert(math.abs(b.Position.X-61)<.001,tostring(b.Position))
+            assert(math.abs(b.AssemblyLinearVelocity.X-600)<.001)
         "#).exec().unwrap();
     }
 
