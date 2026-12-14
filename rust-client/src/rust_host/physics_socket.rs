@@ -251,7 +251,7 @@ impl ConstraintEndpoint {
 
 // Pin translation after swing and twist. Match the velocities at the
 // attachment points, not the velocities at the two centers of mass.
-fn pin(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) -> bool {
+pub(super) fn pin(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) -> bool {
     let (p0, _, v0, _, im0, _) = eval_endpoint(&mc.ep0, bodies);
     let (p1, _, v1, _, im1, _) = eval_endpoint(&mc.ep1, bodies);
     let sum = im0 + im1;

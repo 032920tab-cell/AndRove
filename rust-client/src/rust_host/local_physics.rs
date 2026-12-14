@@ -28,6 +28,8 @@ mod physics_line;
 mod torsion;
 #[path = "physics_cylinder.rs"]
 mod cylinder;
+#[path = "physics_rod.rs"]
+mod rod;
 #[path = "physics_winch.rs"]
 mod physics_winch;
 #[path = "physics_socket.rs"]
@@ -1824,6 +1826,7 @@ fn mechanical_constraint_wants_wake(
         "RodConstraint" => {
             let length = read_number(ctx, id, "Length").unwrap_or(5.0).max(0.0);
             (dist - length).abs() > 1.0e-3
+                || rod::limits(ctx, id).is_some_and(|angles| rod::outside(delta, &r0, &r1, angles))
         }
         "HingeConstraint" => {
             let axis0 = col0(&r0);
@@ -2083,6 +2086,7 @@ enum ConstraintKind {
     },
     Rod {
         length: f64,
+        limits: Option<[f64; 2]>,
     },
     Hinge {
         actuator_type: i64,
@@ -2922,7 +2926,7 @@ fn run_simulation(
             assemblies[i].walk = None;
         }
         let both = match mc.kind {
-            ConstraintKind::Prismatic { spin: Some(_), .. } => true,
+            ConstraintKind::Prismatic { spin: Some(_), .. } | ConstraintKind::Rod { .. } => true,
             ConstraintKind::Plane | ConstraintKind::Socket(_) | ConstraintKind::Torsion(_)
             | ConstraintKind::Rope { winch: Some(_), .. } => true,
             ConstraintKind::Line(line) if !line.centered => line.reaction,
@@ -4026,7 +4030,7 @@ fn build_mechanical_constraint_spec(
         }
         "RodConstraint" => {
             let length = read_number(ctx, id, "Length").unwrap_or(5.0).max(0.0);
-            ConstraintKind::Rod { length }
+            ConstraintKind::Rod { length, limits: rod::limits(ctx, id) }
         }
         "HingeConstraint" => {
             let actuator_type = read_enum_val(ctx, id, "ActuatorType").unwrap_or(0);
@@ -4546,8 +4550,8 @@ fn project_mechanical_constraint(
                 false,
             );
         }
-        ConstraintKind::Rod { length } => {
-            project_distance_constraint(&mc.ep0, &mc.ep1, assemblies, length, 0.0, false, false);
+        ConstraintKind::Rod { length, limits } => {
+            rod::project(mc, assemblies, length, limits);
         }
         ConstraintKind::Hinge {
             limits_enabled,

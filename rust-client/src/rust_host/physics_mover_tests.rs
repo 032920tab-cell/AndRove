@@ -57,6 +57,91 @@ fn cylinder_motor_slides_along_rail_and_spins_about_inclined_axis() {
 }
 
 #[test]
+fn rod_angle_alone_wakes_a_stationary_assembly() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 0
+        local p = Instance.new("Part",workspace)
+        p.Anchored,p.CanCollide = true,false
+        p.Position = Vector3.new(0,50,0)
+        q = Instance.new("Part",workspace)
+        q.CanCollide = false
+        q.Position = Vector3.new(0,55,0)
+        rod = Instance.new("RodConstraint",workspace)
+        rod.Attachment0,rod.Attachment1 = Instance.new("Attachment",p),Instance.new("Attachment",q)
+        rod.Length = 5
+        rod.LimitAngle0,rod.LimitAngle1 = 0,180
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 2, 1. / 60.);
+    lua.load("assert(q.Position.Y == 55); rod.LimitsEnabled = true").exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 2, 1. / 60.);
+    lua.load("assert((q.Position-Vector3.new(5,50,0)).Magnitude < .001)").exec().unwrap();
+}
+
+#[test]
+fn rod_cones_follow_each_endpoint_and_keep_offset_pivots() {
+    run(r#"
+        local q,b = body(4)
+        a.CFrame = CFrame.new(0,1,0) * CFrame.Angles(0,0,math.pi/2)
+        b.CFrame = CFrame.new(0,1,0)
+        local rod = Instance.new("RodConstraint",p)
+        rod.Attachment0,rod.Attachment1 = a,b
+        rod.Length,rod.LimitsEnabled = 4,true
+        rod.LimitAngle0,rod.LimitAngle1 = 20,35
+        step()
+        near(a.WorldPosition,v(0,51,0))
+        near(b.WorldPosition,v(4,51,0))
+        assert(math.abs(a.WorldAxis.X-math.cos(math.rad(20)))<.0001)
+        assert(math.abs(b.WorldAxis.X+math.cos(math.rad(35)))<.0001)
+        assert(math.abs(rod.CurrentDistance-4)<.001)
+        rod.LimitsEnabled = false
+        a.CFrame = CFrame.Angles(0,0,math.pi)
+        local before = a.WorldAxis
+        step()
+        near(a.WorldAxis,before)
+    "#);
+}
+
+#[test]
+fn rod_cone_blocks_only_outward_motion_at_either_fixed_end() {
+    run(r#"
+        local q,b = body(4)
+        p.Anchored = true
+        local rod = Instance.new("RodConstraint",workspace)
+        rod.Length,rod.LimitsEnabled = 4,true
+        for _,reverse in {false,true} do
+            rod.Attachment0,rod.Attachment1 = if reverse then b else a,if reverse then a else b
+            rod.LimitAngle0,rod.LimitAngle1 = if reverse then 180 else 30,if reverse then 30 else 180
+            q.Position = v(0,54,0)
+            q.AssemblyLinearVelocity = v(-2,0,0)
+            step()
+            near(q.Position,v(math.sqrt(12),52,0))
+            near(q.AssemblyLinearVelocity,v(0,0,0))
+            q.AssemblyLinearVelocity = v(1,-math.sqrt(3),0)
+            step()
+            assert(q.Position.Y<52 and q.AssemblyLinearVelocity.Y < -1.6)
+        end
+    "#);
+}
+
+#[test]
+fn rod_zero_length_holds_all_axes_but_allows_spin() {
+    run(r#"
+        p.Anchored = true
+        local q,b = body(0)
+        local rod = Instance.new("RodConstraint",workspace)
+        rod.Attachment0,rod.Attachment1 = a,b
+        rod.Length = 0
+        q.AssemblyLinearVelocity = v(3,2,1)
+        q.AssemblyAngularVelocity = v(1,0,0)
+        step()
+        near(q.Position,p.Position)
+        near(q.AssemblyLinearVelocity,v(0,0,0))
+        near(q.AssemblyAngularVelocity,v(1,0,0))
+    "#);
+}
+
+#[test]
 fn cylinder_angular_motor_wakes_on_a_rotated_rail_without_linear_drive() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"
