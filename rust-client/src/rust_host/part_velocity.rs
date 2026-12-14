@@ -324,16 +324,7 @@ impl JoinMotion {
             return None;
         }
         // No inertia work when creating stationary models.
-        let moving = |id: &str| {
-            ["AssemblyLinearVelocity", "AssemblyAngularVelocity"]
-                .iter()
-                .any(|key| {
-                    world::local_fields(&ctx.borrow(), id)
-                        .and_then(|f| f.vector_or_raw(key))
-                        .is_some_and(|v| v != Ok([0.; 3]))
-                })
-        };
-        if !moving(&a) && !moving(&b) {
+        if !moving(ctx,&a) && !moving(ctx,&b) {
             return None;
         }
         let graph = joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid).ok()?;
@@ -563,13 +554,59 @@ impl SplitMotion {
     }
 }
 
-/// A single socket parent edit may simultaneously detach and attach many
-/// rigid links. Intersect the old and new components to count each piece once.
-pub(crate) struct SocketMotion(Vec<SplitMotion>);
+fn moving(ctx: &WorldRef, id: &str) -> bool {
+    ["AssemblyLinearVelocity", "AssemblyAngularVelocity"]
+        .iter()
+        .any(|key| {
+            world::local_fields(&ctx.borrow(), id)
+                .and_then(|f| f.vector_or_raw(key))
+                .is_some_and(|v| v != Ok([0.; 3]))
+        })
+}
 
-impl SocketMotion {
+/// A single parent edit may simultaneously detach and attach many
+/// rigid links. Intersect the old and new components to count each piece once.
+pub(crate) struct ParentMotion {
+    bodies: Vec<(usize, SplitMotion)>,
+    pending: std::collections::BTreeMap<String, usize>,
+}
+
+impl ParentMotion {
     pub(crate) fn capture(ctx: &WorldRef, id: &str, parent: &Json) -> Option<Self> {
-        use crate::rust_host::joint_graph::{Graph, Scope};
+        use crate::rust_host::joint_graph::{self, Graph, Scope};
+        let socket = matches!(
+            ctx.borrow().nodes.class_name(id),
+            Some("Attachment" | "Bone")
+        );
+        if !socket {
+            let w = ctx.borrow();
+            if joint_graph::leaf_instance(&w, id)
+                || w.nodes.class_count(&[
+                    "Weld",
+                    "Snap",
+                    "ManualWeld",
+                    "Motor",
+                    "Motor6D",
+                    "WeldConstraint",
+                    "RigidConstraint",
+                    "AnimationConstraint",
+                ]) == 0
+            {
+                return None;
+            }
+            drop(w);
+            let old = joint_graph::container(ctx, id, true).ok()?;
+            let new = match world::ref_id(parent) {
+                Some(p) => joint_graph::container(ctx, &p, true).ok()?,
+                None => None,
+            };
+            if old == new {
+                return None;
+            }
+            let graph = Graph::build(ctx, Scope::Rigid).ok()?;
+            let parts = graph.parent_motion_parts(ctx, id);
+            return Self::sample(ctx, parts);
+        }
         if ctx
             .borrow()
             .nodes
@@ -584,56 +621,72 @@ impl SocketMotion {
         if joints.is_empty() {
             return None;
         }
-        let mut bodies = Vec::new();
-        let mut add = |part: &str| {
-            if let Some(body) = SplitMotion::sample(ctx, part, &bodies, true) {
-                bodies.push(body);
-            }
-        };
+        let mut parts = std::collections::BTreeSet::new();
         for joint in joints {
             if ctx.borrow().nodes.server_owned(&joint) != Some(false) {
                 continue;
             }
             let edge = graph.edge(&joint)?;
-            for part in edge.a.iter().chain(&edge.b) {
-                add(part);
-            }
+            parts.extend(edge.a.iter().chain(&edge.b).cloned());
         }
         let mut next = world::ref_id(parent);
         for _ in 0..256 {
             let Some(p) = next else { break };
             if world::is_a(ctx, &p, "BasePart") {
-                add(&p);
+                parts.insert(p);
                 break;
             }
             next = ctx.borrow().nodes.live_parent(&p);
         }
-        bodies
-            .iter()
-            .any(|b| b.linear != [0.; 3] || b.angular != [0.; 3])
-            .then_some(Self(bodies))
+        Self::sample(ctx, parts)
+    }
+
+    fn sample(ctx: &WorldRef, parts: std::collections::BTreeSet<String>) -> Option<Self> {
+        if !parts.iter().any(|p| moving(ctx, p)) {
+            return None;
+        }
+        let mut bodies = Vec::new();
+        let mut pending = std::collections::BTreeMap::new();
+        for p in parts {
+            if pending.contains_key(&p) {
+                continue;
+            }
+            if let Some(mut body) = SplitMotion::sample(ctx, &p, &[], true) {
+                let ids = std::mem::take(&mut body.parts);
+                let len = ids.len();
+                pending.extend(ids.into_iter().map(|id| (id, bodies.len())));
+                bodies.push((len, body));
+            }
+        }
+        Some(Self { bodies, pending })
     }
 
     fn resolve(
-        &self,
+        &mut self,
         ctx: &WorldRef,
         id: &str,
         members: &[String],
+        source: usize,
     ) -> Option<(String, [f64; 3], [f64; 3])> {
-        let mut incoming = Vec::new();
-        let mut count = 0;
-        for old in &self.0 {
-            let mut group = members
-                .iter()
-                .map(String::as_str)
-                .chain(std::iter::once(id))
-                .filter(|p| old.parts.contains(*p));
-            let Some(first) = group.next() else { continue };
-            let rest: Vec<_> = group.map(str::to_owned).collect();
-            if rest.len() == members.len() && old.parts.len() == members.len() + 1 {
-                return None;
+        let mut groups = std::collections::BTreeMap::new();
+        groups.insert(source, vec![id]);
+        let mut complete = true;
+        for p in members {
+            if let Some(idx) = self.pending.remove(p) {
+                groups.entry(idx).or_default().push(p.as_str());
+            } else {
+                complete = false;
             }
-            count += 1 + rest.len();
+        }
+        // Never overwrite mixed ownership or anchored assemblies.
+        if !complete || (groups.len() == 1 && self.bodies[source].0 == members.len() + 1) {
+            return None;
+        }
+        let mut incoming = Vec::new();
+        for (idx, group) in groups {
+            let old = &self.bodies[idx].1;
+            let (first, others) = group.split_first()?;
+            let rest: Vec<_> = others.iter().map(|p| p.to_string()).collect();
             let root = mass_assembly_root(ctx, &rest, first).ok()?;
             let (mass, inertia) = assembly_inertia::component(ctx, first, &rest, &root).ok()?;
             let massless_root = world::get_property(ctx, &root, "Massless")
@@ -648,25 +701,16 @@ impl SocketMotion {
                 spin: assembly_inertia::multiply(inertia.tensor, old.angular),
             });
         }
-        // Never overwrite mixed ownership or anchored assemblies.
-        if count != members.len() + 1 {
-            return None;
-        }
         let root = mass_assembly_root(ctx, members, id).ok()?;
         JoinMotion::combine(ctx, id, members, root, incoming)
     }
 
-    pub(crate) fn apply(self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
-        let mut pending: std::collections::BTreeSet<_> =
-            self.0.iter().flat_map(|b| b.parts.iter()).collect();
-        while let Some(id) = pending.pop_first() {
-            let Ok(members) = mass_assembly_members(ctx, id) else {
+    pub(crate) fn apply(mut self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+        while let Some((id, source)) = self.pending.pop_first() {
+            let Ok(members) = mass_assembly_members(ctx, &id) else {
                 continue;
             };
-            for member in &members {
-                pending.remove(member);
-            }
-            JoinMotion::publish(lua, ctx, self.resolve(ctx, id, &members))?;
+            JoinMotion::publish(lua, ctx, self.resolve(ctx, &id, &members, source))?;
         }
         Ok(())
     }

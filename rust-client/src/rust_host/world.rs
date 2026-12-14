@@ -5889,11 +5889,12 @@ fn set_property_value_watched(
     };
     let wiring = super::audio_wiring::before_edit(lua, ctx, class.as_deref(), key);
     let old_value = get_property(ctx, id, key).ok();
-    let socket = if key=="Parent" && old_value.as_ref()!=Some(&value)
-        && matches!(class.as_deref(),Some("Attachment"|"Bone"))
-        && ctx.borrow().nodes.server_owned(id)==Some(false) {
-        super::geometry::SocketMotion::capture(ctx,id,&value)
-    } else {None};
+    let parent_motion = if key == "Parent" && old_value.as_ref() != Some(&value)
+        && ctx.borrow().nodes.server_owned(id) == Some(false)
+        && !class.as_deref().is_some_and(super::joint_graph::rigid_class)
+    {
+        super::geometry::ParentMotion::capture(ctx, id, &value)
+    } else { None };
     let (split, join) = if matches!(key, "Enabled" | "IsKinematic" | "Parent" | "Part0" | "Part1" | "Attachment0" | "Attachment1")
         && class.as_deref().is_some_and(super::joint_graph::rigid_class)
         && old_value.as_ref() != Some(&value)
@@ -6102,7 +6103,9 @@ fn set_property_value_watched(
     if let Some(motion) = join {
         motion.apply(lua, ctx, id)?;
     }
-    if let Some(motion)=socket {motion.apply(lua,ctx)?;}
+    if let Some(motion) = parent_motion {
+        motion.apply(lua, ctx)?;
+    }
     if changed && matches!(key, "Name" | "Parent") {
         resolve_instance_handle_waiters(lua, ctx)?;
     }

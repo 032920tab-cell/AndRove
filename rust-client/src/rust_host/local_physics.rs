@@ -6974,6 +6974,41 @@ mod tests {
     }
 
     #[test]
+    fn moving_joint_containers_transfers_whole_assembly_motion() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            for i=1,3 do
+                local group=Instance.new(if i==1 then "Folder" else "Model",workspace)
+                local nested=Instance.new("Folder",group)
+                local function cube(x)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.one*2
+                    p.Position=Vector3.new(x,20*i,0)
+                    return p
+                end
+                local a,b,c=cube(-2),cube(0),cube(2)
+                if i==2 then b.Parent=nested end
+                for _,p in {a,c} do
+                    local w=Instance.new("WeldConstraint",if i==1 then nested else workspace)
+                    w.Part0=b; w.Part1=p
+                end
+                b.AssemblyLinearVelocity=Vector3.xAxis*3
+                b.AssemblyAngularVelocity=Vector3.zAxis*4
+                local target=if i==3 then b else group
+                target.Parent=nil
+                assert(a.AssemblyLinearVelocity==Vector3.new(3,-8,0),i..": "..tostring(a.AssemblyLinearVelocity))
+                assert(c.AssemblyLinearVelocity==Vector3.new(3,8,0))
+                b.AssemblyLinearVelocity=Vector3.xAxis*9
+                target.Parent=workspace
+                for _,p in {a,b,c} do
+                    assert(p.AssemblyLinearVelocity==Vector3.xAxis*5,i..": "..tostring(p.AssemblyLinearVelocity))
+                    assert(math.abs(p.AssemblyAngularVelocity.Z-4)<1e-5)
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn shared_rigid_socket_merges_all_incoming_bodies_once() {
         let (lua, _ctx, _sched) = setup_world(vec![]);
         lua.load(r#"

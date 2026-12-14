@@ -1379,6 +1379,35 @@ impl Graph {
         self.by_id.get(id).map(|slot| &self.edges[*slot])
     }
 
+    /// A container can hold the joint, either endpoint, or both. The
+    /// incremental index tracks all three paths, even for detached joints.
+    pub(crate) fn parent_motion_parts(&self, ctx: &WorldRef, id: &str) -> std::collections::BTreeSet<String> {
+        let w = ctx.borrow();
+        let mut parts = std::collections::BTreeSet::new();
+        let mut add = |e: &Edge| {
+            if !e.rigid || e.id.is_empty() || w.nodes.server_owned(&e.id) != Some(false) {
+                return;
+            }
+            // The index can retain old dependencies after rewiring.
+            let path = std::iter::once(&e.id).chain(&e.a).chain(&e.b);
+            if path.into_iter().any(|p| p == id || world::is_inside(ctx, p, id)) {
+                parts.extend(e.a.iter().chain(&e.b).cloned());
+            }
+        };
+        GRAPH_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            let key = (Rc::as_ptr(ctx) as usize, Scope::Rigid);
+            if let Some(entry) = cache.get(&key).filter(|e| std::ptr::eq(self, e.graph.as_ref())) {
+                for slot in entry.state.deps.get(id).into_iter().flatten() {
+                    add(&self.edges[*slot as usize]);
+                }
+            } else {
+                self.edges.iter().for_each(add);
+            }
+        });
+        parts
+    }
+
     pub(crate) fn add_socket_targets(
         &self,
         ctx: &WorldRef,
