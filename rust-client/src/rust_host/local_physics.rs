@@ -204,7 +204,7 @@ struct LocalPhysicsState {
     /// Geometry sampled once per step, shared across unchanged frames.
     scene: Option<Rc<Scene>>,
     parts_cursor: Option<(u64, u64)>,
-    material_stamp: (u64, bool),
+    material_stamp: (u64, bool, bool),
     /// Keep just one copy of each material and custom surface setting.
     surfaces: SurfaceTable,
 }
@@ -551,7 +551,8 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
     let w = ctx.borrow();
     // A whole MaterialVariant subtree can be reparented without any edits
     // to its members. Initial replication can also enable material defaults.
-    let stamp = (w.nodes.header_epoch(), w.snapshot["initial_replication_complete"] == true);
+    let stamp = (w.nodes.header_epoch(), w.snapshot["initial_replication_complete"] == true,
+        w.nodes.class_count(&["MaterialVariant"]) != 0);
     let mut rebuild = st.scene.is_none() || st.surfaces.rows.len() > 1024 + scan.parts.len();
     if !rebuild {
         let scene = st.scene.as_mut().unwrap();
@@ -604,7 +605,11 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
         if !rebuild && material_changed {
             for part in &scene.dynamic {
                 part.mass.set(0.);
+                part.contact.set(part.contact.get() & !DynamicPart::DEFAULT_SURFACE);
             }
+            // A catalog edit can change an anchored surface without
+            // changing the part itself.
+            rebuild = stamp.2 || st.material_stamp.2;
         }
     }
     if rebuild {
@@ -801,7 +806,7 @@ impl LocalPhysicsState {
         self.scan = None;
         self.scene = None;
         self.parts_cursor = None;
-        self.material_stamp = (0, false);
+        self.material_stamp = (0, false, false);
         self.surfaces.clear();
     }
 }
@@ -3783,7 +3788,9 @@ fn axis_response(
             body.surface
         };
         let (mu, elasticity) = combine_surface_props(material, col.surface(surfaces));
-        let bounce = if speed.abs() > BOUNCE_VELOCITY_THRESHOLD { elasticity } else { 0. };
+        // A low-restitution floor must not bounce forever on the
+        // gravitational velocity accumulated in one integration step.
+        let bounce = if speed.abs() * elasticity > BOUNCE_VELOCITY_THRESHOLD { elasticity } else { 0. };
         let mut change = [0.; 3];
         if mu > 0. && !body.horizontal_drive {
             let surface = summaries::Motion::fixed(ctx, col).at(patch.point);
@@ -4723,6 +4730,35 @@ fn read_surface_props(ctx: &world::WorldRef, id: &str) -> SurfaceProps {
                 customized: true,
             };
         }
+    }
+    // Resolve authored material defaults, named variants and received
+    // effective properties through the same precedence rules as mass.
+    let (material, variant, received) = {
+        let w = ctx.borrow();
+        let Some(node) = w.nodes.get(id) else { return SurfaceProps::default() };
+        let field = |key| node.local_overrides.get(key).or_else(|| node.properties.get(key));
+        let material = field("Material").and_then(|v| v.get("$enum")?.get("value")?.as_i64());
+        let variant = field("MaterialVariant").and_then(Json::as_str).is_some_and(|s| !s.is_empty())
+            || w.nodes.class_count(&["MaterialVariant"]) != 0;
+        (material, variant, node.server_owned && field("CurrentPhysicalProperties").is_some_and(|v| !v.is_null()))
+    };
+    use crate::engine_physical_properties::PhysicalPropertiesValue;
+    let builtin = |m| PhysicalPropertiesValue::from_material(m).map(|p| p.components().map(f64::from));
+    let effective = if variant || received {
+        geometry::part_mass_properties::Observation::capture(ctx, id).and_then(|o| o.physical()).ok()
+    } else {
+        None
+    };
+    // Retain the solver's inelastic fallback for ordinary Plastic. A
+    // catalog override or a measured surface still takes precedence.
+    if !received && material.unwrap_or(256) == 256
+        && (effective.is_none() || effective == builtin(256)) {
+        return SurfaceProps::default();
+    }
+    if let Some([density, friction, elasticity, friction_weight, elasticity_weight, _]) =
+        effective.or_else(|| material.and_then(builtin))
+    {
+        return SurfaceProps { density, friction, elasticity, friction_weight, elasticity_weight, customized: true };
     }
     SurfaceProps::default()
 }
@@ -6250,6 +6286,46 @@ mod tests {
             assert_eq!(get(key), json!({"$vector3": vec}));
             assert_eq!(read_vec3_prop(&ctx, "body", key), Some(vec));
         }
+    }
+
+    #[test]
+    fn contact_response_tracks_material_defaults_and_live_variant_changes() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local v=Vector3.new
+            local wall=Instance.new("Part",workspace)
+            wall.Anchored=true
+            wall.Size=v(2,20,20)
+            wall.Position=v(10,0,0)
+            local p=Instance.new("Part",workspace)
+            p.Size=v(2,2,2)
+            local function bounce(expected)
+                p.CFrame=CFrame.new()
+                p.AssemblyAngularVelocity=Vector3.zero
+                p.AssemblyLinearVelocity=v(40,0,0)
+                workspace:StepPhysics(.25,{p})
+                assert(math.abs(p.AssemblyLinearVelocity.X+40*expected)<.05,
+                    tostring(p.AssemblyLinearVelocity.X).." expected "..tostring(-40*expected))
+            end
+            wall.Material=Enum.Material.Rubber
+            p.Material=Enum.Material.Rubber
+            bounce(PhysicalProperties.new(Enum.Material.Rubber).Elasticity)
+            local catalog=game:GetService("MaterialService")
+            local variant=Instance.new("MaterialVariant")
+            variant.Name="Rebound"
+            variant.BaseMaterial=Enum.Material.Rubber
+            variant.CustomPhysicalProperties=PhysicalProperties.new(1,.1,.2,1,2)
+            variant.Parent=catalog
+            wall.MaterialVariant="Rebound"
+            bounce(.575)
+            variant.CustomPhysicalProperties=PhysicalProperties.new(1,.1,.6,1,2)
+            bounce(.775)
+            variant:Destroy()
+            bounce(.95)
+            wall.CustomPhysicalProperties=PhysicalProperties.new(1,.1,.05,1,2)
+            bounce(.5)
+        "#).exec().unwrap();
     }
 
     #[test]
