@@ -227,6 +227,15 @@ fn endpoint(
     deps: &mut Vec<String>,
 ) -> mlua::Result<Option<String>> {
     let value = property_in_world(ctx, joint, key)?;
+    endpoint_value(ctx, &value, attachment, deps)
+}
+
+fn endpoint_value(
+    ctx: &world::World,
+    value: &Json,
+    attachment: bool,
+    deps: &mut Vec<String>,
+) -> mlua::Result<Option<String>> {
     if value.is_null() {
         return Ok(None);
     }
@@ -279,6 +288,31 @@ fn endpoint(
         }
     }
 }
+pub(crate) fn pending_endpoints(
+    ctx: &world::World,
+    joint: &str,
+    key: &str,
+    value: &Json,
+) -> Option<[String; 2]> {
+    let socket = socket_joint(ctx.nodes.class_name(joint)?);
+    let keys = if socket {
+        ["Attachment0", "Attachment1"]
+    } else {
+        ["Part0", "Part1"]
+    };
+    let mut deps = Vec::new();
+    let mut part = |name: &str| {
+        if name == key {
+            endpoint_value(ctx, value, socket, &mut deps)
+        } else {
+            endpoint(ctx, joint, name, socket, &mut deps)
+        }
+        .ok()
+        .flatten()
+    };
+    Some([part(keys[0])?, part(keys[1])?])
+}
+
 fn enum_number(ctx: &world::World, id: &str, key: &str, kind: &str, max: i64) -> mlua::Result<i64> {
     let value = property_in_world(ctx, id, key)?;
     let raw = if let Some(e) = value.get("$enum") {

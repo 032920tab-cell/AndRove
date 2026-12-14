@@ -281,15 +281,144 @@ fn apply_impulse_at_position(
     Ok(MultiValue::new())
 }
 
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
 fn point_velocity(linear: [f64; 3], angular: [f64; 3], r: [f64; 3]) -> [f64; 3] {
-    add3(
-        linear,
-        [
-            angular[1] * r[2] - angular[2] * r[1],
-            angular[2] * r[0] - angular[0] * r[2],
-            angular[0] * r[1] - angular[1] * r[0],
-        ],
-    )
+    add3(linear, cross3(angular, r))
+}
+
+struct IncomingBody {
+    massless_root: Option<String>,
+    mass: f64,
+    center: [f64; 3],
+    linear: [f64; 3],
+    spin: [f64; 3],
+}
+
+pub(crate) struct JoinMotion([IncomingBody; 2]);
+
+impl JoinMotion {
+    pub(crate) fn capture(ctx: &WorldRef, joint: &str, key: &str, value: &Json) -> Option<Self> {
+        use crate::rust_host::joint_graph;
+        if value.is_null() || value == &Json::Bool(false) {
+            return None;
+        }
+        let [a, b] = joint_graph::pending_endpoints(&ctx.borrow(), joint, key, value)?;
+        if a == b
+            || [&a, &b]
+                .iter()
+                .any(|id| ctx.borrow().nodes.server_owned(id) != Some(false))
+        {
+            return None;
+        }
+        // No inertia work when creating stationary models.
+        let moving = |id: &str| {
+            ["AssemblyLinearVelocity", "AssemblyAngularVelocity"]
+                .iter()
+                .any(|key| {
+                    world::local_fields(&ctx.borrow(), id)
+                        .and_then(|f| f.vector_or_raw(key))
+                        .is_some_and(|v| v != Ok([0.; 3]))
+                })
+        };
+        if !moving(&a) && !moving(&b) {
+            return None;
+        }
+        let graph = joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid).ok()?;
+        if graph.edge(joint).is_some_and(|e| e.active && e.rigid) {
+            return None;
+        }
+        let body = |id: &str, other: &str| {
+            let members = graph.connected(id, true).ok()?;
+            if members
+                .iter()
+                .any(|p| p == other || ctx.borrow().nodes.server_owned(p) != Some(false))
+            {
+                return None;
+            }
+            let root = mass_assembly_root(ctx, &members, id).ok()?;
+            if part_mass_properties::anchored(ctx, &root).ok()? {
+                return None;
+            }
+            let (mass, inertia) = assembly_inertia::component(ctx, id, &members, &root).ok()?;
+            let linear = current_motion_or_zero(ctx, &root, "AssemblyLinearVelocity").ok()?;
+            let angular = current_motion_or_zero(ctx, &root, "AssemblyAngularVelocity").ok()?;
+            let massless_root = world::get_property(ctx, &root, "Massless")
+                .ok()?
+                .as_bool()?
+                .then_some(root);
+            Some(IncomingBody {
+                massless_root,
+                mass,
+                center: inertia.center,
+                linear,
+                spin: assembly_inertia::multiply(inertia.tensor, angular),
+            })
+        };
+        Some(Self([body(&a, &b)?, body(&b, &a)?]))
+    }
+
+    fn resolve(self, ctx: &WorldRef, joint: &str) -> Option<(String, [f64; 3], [f64; 3])> {
+        use crate::rust_host::joint_graph::{Graph, Scope};
+        let graph = Graph::build(ctx, Scope::Rigid).ok()?;
+        let edge = graph.edge(joint)?;
+        if !edge.active || !edge.rigid {
+            return None;
+        }
+        let id = edge.a.as_deref()?;
+        let members = graph.connected(id, true).ok()?;
+        let root = mass_assembly_root(ctx, &members, id).ok()?;
+        let (mass, combined) = assembly_inertia::component(ctx, id, &members, &root).ok()?;
+        let mut p = [0.; 3];
+        let mut l = [0.; 3];
+        for body in self.0 {
+            // A massless root contributes inertia only while it remains root.
+            if body.massless_root.as_ref().is_some_and(|id| id != &root) {
+                continue;
+            }
+            let momentum = scale3(body.linear, body.mass);
+            p = add3(p, momentum);
+            // Intrinsic spin plus orbital angular momentum about the new center.
+            let r = sub3(body.center, combined.center);
+            l = add3(l, add3(body.spin, cross3(r, momentum)));
+        }
+        let linear = scale3(p, 1. / mass);
+        let angular = assembly_inertia::solve(combined.tensor, l).ok()?;
+        if linear
+            .iter()
+            .chain(&angular)
+            .any(|v| !v.is_finite() || v.abs() > f32::MAX as f64)
+        {
+            return None;
+        }
+        Some((root, linear, angular))
+    }
+
+    pub(crate) fn apply(self, lua: &Lua, ctx: &WorldRef, joint: &str) -> mlua::Result<()> {
+        if let Some((root, linear, angular)) = self.resolve(ctx, joint) {
+            world::set_assembly_velocity(
+                lua,
+                ctx,
+                &root,
+                "AssemblyLinearVelocity",
+                json!({"$vector3":linear}),
+            )?;
+            world::set_assembly_velocity(
+                lua,
+                ctx,
+                &root,
+                "AssemblyAngularVelocity",
+                json!({"$vector3":angular}),
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// Capture the old rigid velocity field before an active link disappears.

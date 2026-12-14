@@ -6974,6 +6974,69 @@ mod tests {
     }
 
     #[test]
+    fn welded_merge_weights_incoming_assemblies_not_endpoints() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            local function cube(x)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one*2
+                p.Position=Vector3.new(x,50,0)
+                return p
+            end
+            local function weld(a,b)
+                local w=Instance.new("WeldConstraint",a)
+                w.Part0=a; w.Part1=b
+            end
+            local a,b,c,d=cube(-2),cube(0),cube(2),cube(4)
+            weld(a,b)
+            a.AssemblyLinearVelocity=Vector3.xAxis*9
+            weld(b,c)
+            d.Massless=true
+            d.AssemblyLinearVelocity=Vector3.yAxis*30
+            weld(c,d)
+            for _,p in {a,b,c,d} do
+                assert(p.AssemblyLinearVelocity==Vector3.xAxis*6,tostring(p.AssemblyLinearVelocity))
+                assert(p.AssemblyAngularVelocity.Magnitude<1e-5)
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn joining_moving_bodies_preserves_linear_and_angular_momentum() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            for i=1,4 do
+                local function cube(x)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.one*2
+                    p.Position=Vector3.new(x,i*20,0)
+                    p.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+                    return p
+                end
+                local a,b=cube(-1),cube(1)
+                local w=Instance.new("WeldConstraint")
+                if i~=3 then w.Parent=a end
+                if i==2 then w.Enabled=false end
+                if i==4 then w.Part1=b else w.Part0=a end
+                a.AssemblyLinearVelocity=Vector3.new(2,-5,0)
+                b.AssemblyLinearVelocity=Vector3.new(4,5,0)
+                b.AssemblyAngularVelocity=Vector3.zAxis*5
+                if i==4 then w.Part0=a else w.Part1=b end
+                if i==2 then w.Enabled=true end
+                if i==3 then w.Parent=a end
+                -- Orbital momentum 80 plus spin 80/3, divided by Izz=80/3.
+                for _,p in {a,b} do
+                    assert(p.AssemblyLinearVelocity==Vector3.xAxis*3,i..": "..tostring(p.AssemblyLinearVelocity))
+                    assert((p.AssemblyAngularVelocity-Vector3.zAxis*4).Magnitude<1e-5,tostring(p.AssemblyAngularVelocity))
+                end
+                w.Enabled=false
+                w.Enabled=true
+                assert((a.AssemblyAngularVelocity-Vector3.zAxis*4).Magnitude<1e-5)
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn welded_velocity_and_impulses_use_the_whole_local_body() {
         let (lua, _ctx, sched) = setup_world(vec![]);
         lua.load(r#"

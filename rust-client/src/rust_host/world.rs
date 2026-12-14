@@ -5889,14 +5889,17 @@ fn set_property_value_watched(
     };
     let wiring = super::audio_wiring::before_edit(lua, ctx, class.as_deref(), key);
     let old_value = get_property(ctx, id, key).ok();
-    let split = if matches!(key, "Enabled" | "IsKinematic" | "Parent" | "Part0" | "Part1" | "Attachment0" | "Attachment1")
+    let (split, join) = if matches!(key, "Enabled" | "IsKinematic" | "Parent" | "Part0" | "Part1" | "Attachment0" | "Attachment1")
         && class.as_deref().is_some_and(super::joint_graph::rigid_class)
-        && old_value.as_ref().is_some_and(|old| !old.is_null() && old != &value)
+        && old_value.as_ref() != Some(&value)
         && ctx.borrow().nodes.server_owned(id) == Some(false)
     {
-        super::geometry::SplitMotion::capture(ctx, id, &[])
+        let split = if old_value.as_ref().is_some_and(|old| !old.is_null()) {
+            super::geometry::SplitMotion::capture(ctx, id, &[])
+        } else { None };
+        (split, super::geometry::JoinMotion::capture(ctx, id, key, &value))
     } else {
-        None
+        (None, None)
     };
     let mut world = ctx.borrow_mut();
     if !world.nodes.contains_key(id) {
@@ -6089,6 +6092,9 @@ fn set_property_value_watched(
     }
     if let Some(motion) = split {
         motion.apply(lua, ctx)?;
+    }
+    if let Some(motion) = join {
+        motion.apply(lua, ctx, id)?;
     }
     if changed && matches!(key, "Name" | "Parent") {
         resolve_instance_handle_waiters(lua, ctx)?;

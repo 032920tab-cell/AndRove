@@ -115,6 +115,10 @@ fn tensor(ctx: &WorldRef, id: &str) -> mlua::Result<Option<Matrix>> {
         }
     }
     let root = mass_assembly_root(ctx, &members, id)?;
+    Ok(Some(component(ctx, id, &members, &root)?.1.tensor))
+}
+
+pub(super) fn component(ctx: &WorldRef, id: &str, members: &[String], root: &str) -> mlua::Result<(f64, Inertia)> {
     let mut combined = Accumulator::default();
     for part in members
         .iter()
@@ -141,7 +145,7 @@ fn tensor(ctx: &WorldRef, id: &str) -> mlua::Result<Option<Matrix>> {
         }
         combined.add(mass, size, shape, frame.position, frame.rotation)?;
     }
-    Ok(Some(combined.finish()?.tensor))
+    Ok((combined.mass, combined.finish()?))
 }
 
 /// Incremental parallel-axis accumulation in any single reference frame.
