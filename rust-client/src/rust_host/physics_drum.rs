@@ -129,21 +129,24 @@ pub(super) fn mixed_contact(
     a: &SimulatedAssembly,
     b: &SimulatedAssembly,
 ) -> Option<(summaries::Face, f64)> {
-    if a.shape == 1 {
+    if a.shape != 2 {
+        if b.shape != 2 {
+            return None;
+        }
         let (mut face, d) = mixed_contact(b, a)?;
         face.normal = scale3(face.normal, -1.);
         return Some((face, d));
     }
-    let analytic = if b.shape == 1 {
-        extruded(a, b)
-    } else {
-        crossed(a, b)
+    let analytic = match b.shape {
+        1 => extruded(a, b),
+        2 => crossed(a, b),
+        _ => None,
     };
     if let Some((face, d)) = analytic {
         return (d >= -1e-6).then_some((face, d));
     }
-    if b.shape == 1 {
-        let dir = normalize3(sub3(b.pos, a.pos));
+    if b.shape != 2 {
+        let dir = normalize3(sub3(b.center(), a.pos));
         if let Some((_, mut face, depth)) = fixed_face(a, &precise::piece(b, 0), dir, 1e-7) {
             face.point = sub3(face.point, scale3(face.normal, depth * 0.5));
             return Some((face, depth));
@@ -197,9 +200,9 @@ pub(super) fn mixed_impact(
         return None;
     }
     let dir = scale3(v, 1. / speed);
-    let face = if a.shape == 2 && b.shape == 1 {
+    let face = if a.shape == 2 && b.shape != 2 {
         fixed_face(a, &precise::piece(b, 0), dir, speed * limit)
-    } else if b.shape == 2 && a.shape == 1 {
+    } else if b.shape == 2 && a.shape != 2 {
         fixed_face(b, &precise::piece(a, 0), scale3(dir, -1.), speed * limit)
     } else {
         None
@@ -217,7 +220,7 @@ pub(super) fn mixed_impact(
         let at = |body: &SimulatedAssembly| {
             add3(
                 body.lin_vel,
-                cross3(body.ang_vel, sub3(face.point, body.pos)),
+                cross3(body.ang_vel, sub3(face.point, body.center())),
             )
         };
         if dot3(sub3(at(a), at(b)), face.normal) >= -1e-7 {
@@ -324,6 +327,9 @@ pub(super) fn fixed_face(
 ) -> Option<(f64, summaries::Face, f64)> {
     let (half, r) = dimensions(body);
     let axis = normalize3(col0(&body.rot));
+    if matches!(other.shape, 3 | 4) {
+        return poly::drum_face(body.pos, axis, half, r, other, dir, limit);
+    }
     let rot = &other.rotation;
     let axes = [col0(rot), col1(rot), [rot[2], rot[5], rot[8]]];
     for (k, &side) in axes.iter().enumerate() {
@@ -333,17 +339,7 @@ pub(super) fn fixed_face(
         if closing <= 1e-8 {
             continue;
         }
-        let axial = dot3(n, axis);
-        let radial = sub3(n, scale3(axis, axial));
-        let mut support = if axial.abs() > 1e-7 {
-            scale3(axis, half * axial.signum())
-        } else {
-            [0.; 3]
-        };
-        let length = len3(radial);
-        if length > 1e-7 {
-            support = add3(support, scale3(radial, r / length));
-        }
+        let (support, _) = face_support(axis, half, r, n);
         let gap = x.abs() - other.size[k] * 0.5 - dot3(n, support);
         let d = gap.max(0.) / closing;
         if gap < -0.35 || d > limit + 1e-7 {
@@ -368,4 +364,23 @@ pub(super) fn fixed_face(
         }
     }
     None
+}
+
+pub(super) fn face_support(axis: V, half: f64, r: f64, n: V) -> (V, f64) {
+    let axial = dot3(n, axis);
+    let radial = sub3(n, scale3(axis, axial));
+    // CFrames round-trip through f32. A nearly parallel cap should not
+    // acquire a full-radius lever arm from that rounding error.
+    const ALIGNMENT_EPS: f64 = 2e-6;
+    let line = axial.abs() <= ALIGNMENT_EPS;
+    let mut support = if line {
+        [0.; 3]
+    } else {
+        scale3(axis, half * axial.signum())
+    };
+    let length = len3(radial);
+    if length > ALIGNMENT_EPS {
+        support = add3(support, scale3(radial, r / length));
+    }
+    (support, if line { half } else { 0. })
 }

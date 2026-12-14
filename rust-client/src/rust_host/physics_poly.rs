@@ -34,8 +34,10 @@ struct Hull {
 }
 impl Hull {
     fn new(body: &SimulatedAssembly) -> Self {
-        let [x, y, z] = body.collision_half();
-        let r = orthonormalize(body.rot);
+        Self::from_frame(body.shape, body.rot, body.collision_half())
+    }
+    fn from_frame(shape: u8, rot: [f64; 9], [x, y, z]: V) -> Self {
+        let r = orthonormalize(rot);
         let points = [
             [-x, -y, -z],
             [x, -y, -z],
@@ -47,7 +49,7 @@ impl Hull {
             [-x, y, z],
         ]
         .map(|p| mul_mat_vec(&r, p));
-        let faces = match body.shape {
+        let faces = match shape {
             3 => WEDGE,
             4 => CORNER,
             _ => BOX,
@@ -112,6 +114,66 @@ impl Hull {
         }
         k
     }
+}
+
+pub(super) fn drum_face(
+    pos: V,
+    axis: V,
+    half: f64,
+    r: f64,
+    other: &geometry::PosedPrimitive,
+    dir: V,
+    limit: f64,
+) -> Option<(f64, summaries::Face, f64)> {
+    let hull = Hull::from_frame(other.shape as u8, other.rotation, scale3(other.size, 0.5));
+    let delta = sub3(pos, other.position);
+    'face: for (i, face) in hull.faces.iter().enumerate() {
+        let n = hull.normals[i];
+        let closing = -dot3(n, dir);
+        if closing <= 1e-8 {
+            continue;
+        }
+        let (support, line) = drum::face_support(axis, half, r, n);
+        let gap = dot3(n, sub3(sub3(delta, support), hull.points[face[0]]));
+        let d = gap.max(0.) / closing;
+        if gap < -0.35 || d > limit + 1e-7 {
+            continue;
+        }
+        let depth = (-gap).max(0.);
+        let point = add3(sub3(add3(delta, scale3(dir, d)), support), scale3(n, depth));
+        // Clip the cylinder's contact segment against the adjacent planes.
+        // Only the supported portion contributes to the lever arm.
+        let (mut lo, mut hi) = (-line, line);
+        for (j, side) in hull.faces.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let normal = hull.normals[j];
+            let bound = dot3(normal, sub3(hull.points[side[0]], point));
+            let slope = dot3(normal, axis);
+            if slope > 1e-8 {
+                hi = hi.min(bound / slope);
+            } else if slope < -1e-8 {
+                lo = lo.max(bound / slope);
+            } else if bound < -1e-7 {
+                continue 'face;
+            }
+            if lo > hi + 1e-7 {
+                continue 'face;
+            }
+        }
+        let point = add3(other.position, add3(point, scale3(axis, (lo + hi) * 0.5)));
+        return Some((
+            d,
+            summaries::Face {
+                normal: n,
+                point,
+                area: 0.,
+            },
+            depth,
+        ));
+    }
+    None
 }
 
 pub(super) fn pair(a: &SimulatedAssembly, b: &SimulatedAssembly) -> bool {

@@ -7,9 +7,7 @@ fn radius(body: &SimulatedAssembly) -> f64 {
 }
 
 pub(super) fn supported(a: &SimulatedAssembly, b: &SimulatedAssembly) -> bool {
-    (a.shape <= 2 && b.shape <= 2)
-        || matches!((a.shape, b.shape), (0, 3 | 4) | (3 | 4, 0))
-        || poly::pair(a, b)
+    a.shape <= 4 && b.shape <= 4
 }
 
 pub(super) fn contact(

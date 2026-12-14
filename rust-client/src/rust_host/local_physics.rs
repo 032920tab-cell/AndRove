@@ -6830,6 +6830,64 @@ mod tests {
     }
 
     #[test]
+    fn cylinder_overhang_spins_only_when_supported_by_the_ramp() {
+        let (lua, _world, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local n=Vector3.new(0,1,-1).Unit
+            for i,x in {0,3,5.25} do
+                local ramp=Instance.new("WedgePart",workspace)
+                ramp.Anchored=true
+                ramp.Size=Vector3.one*6
+                ramp.Position=Vector3.yAxis*i*50
+                local drum=Instance.new("Part",workspace)
+                drum.Shape=Enum.PartType.Cylinder
+                drum.Size=Vector3.new(4,2,2)
+                drum.Position=ramp.Position+Vector3.xAxis*x+n*6
+                local props=PhysicalProperties.new(1,0,1)
+                ramp.CustomPhysicalProperties,drum.CustomPhysicalProperties=props,props
+                drum.AssemblyLinearVelocity=-600*n
+                workspace:StepPhysics(1/60,{drum})
+                local spin=drum.AssemblyAngularVelocity.Magnitude
+                local speed=drum.AssemblyLinearVelocity:Dot(n)
+                if i==1 then assert(spin<.02 and speed>599,tostring(speed))
+                elseif i==2 then assert(spin>1 and speed>-599,tostring(spin))
+                else assert(spin<.02 and speed < -599,tostring(speed)) end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn moving_cylinders_hit_wedge_sides_and_caps() {
+        let (lua, _world, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            for i,class in {"WedgePart","CornerWedgePart","WedgePart","CornerWedgePart"} do
+                local drum=Instance.new("Part",workspace)
+                drum.Shape=Enum.PartType.Cylinder
+                drum.Size=Vector3.one*2
+                local ramp=Instance.new(class,workspace)
+                ramp.Size=Vector3.one*16
+                ramp.CFrame=CFrame.new(0,i*50,0)*CFrame.Angles(0,.4,0)
+                local n=ramp.CFrame:VectorToWorldSpace((if i%2==1 then Vector3.new(0,1,-1) else Vector3.new(-1,1,0)).Unit)
+                local center=ramp.AssemblyCenterOfMass
+                local face=center-n*(center-ramp.Position):Dot(n)
+                drum.CFrame=CFrame.lookAt(face+n*6,face)
+                if i>2 then drum.CFrame*=CFrame.Angles(0,math.pi/2,0) end
+                local props=PhysicalProperties.new(1,0,1)
+                ramp.CustomPhysicalProperties,drum.CustomPhysicalProperties=props,props
+                ramp.AssemblyLinearVelocity,drum.AssemblyLinearVelocity=60*n,-600*n
+                workspace:StepPhysics(1/60,{drum,ramp})
+                local relative=drum.AssemblyLinearVelocity-ramp.AssemblyLinearVelocity
+                assert((relative-660*n).Magnitude<.05,i..": "..tostring(relative))
+                assert(math.abs((drum.Position-ramp.Position):Dot(n)-7)<.01)
+                assert(drum.AssemblyAngularVelocity.Magnitude<.02,tostring(drum.AssemblyAngularVelocity))
+                assert(ramp.AssemblyAngularVelocity.Magnitude<.02)
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn boxes_and_wedges_hit_moving_slopes_instead_of_crossing() {
         let (lua,_world,_sched)=setup_world(vec![]);
         lua.load(r#"
