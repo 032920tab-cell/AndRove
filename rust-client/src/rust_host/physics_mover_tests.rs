@@ -35,6 +35,63 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn legacy_motor6d_advances_once_per_frame_and_stops_signaling_at_goal() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 0
+        local p = Instance.new("Part",workspace)
+        p.Anchored = true
+        p.CFrame = CFrame.new(0,50,0)
+        q = Instance.new("Part",workspace)
+        m = Instance.new("Motor6D",p)
+        m.Part0,m.Part1 = p,q
+        m.MaxVelocity = .125
+        m.DesiredAngle = -.25
+        count = 0
+        m:GetPropertyChangedSignal("CurrentAngle"):Connect(function() count += 1 end)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 4, 1./60.);
+    lua.load(r#"
+        assert(count == 2,count)
+        assert(math.abs(m.CurrentAngle+.25)<.001)
+        assert((q.CFrame.RightVector-Vector3.new(math.cos(.25),-math.sin(.25),0)).Magnitude < .001)
+        m.MaxVelocity = 0
+        m.DesiredAngle = 1
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+    lua.load("assert(count == 2 and math.abs(m.CurrentAngle+.25)<.001)").exec().unwrap();
+}
+
+#[test]
+fn legacy_motor_steps_local_angle_with_speed_filter_and_stop() {
+    run(r#"
+        p.Anchored = true
+        local q = body(3)
+        local r = body(12)
+        local m = Instance.new("Motor",p)
+        m.Part0,m.Part1 = p,q
+        m.C0 = CFrame.new(1,0,0)
+        m.C1 = CFrame.new(-2,0,0)
+        m.MaxVelocity = .25
+        m:SetDesiredAngle(.6)
+        workspace:StepPhysics(1/60,{r})
+        assert(m.CurrentAngle == 0)
+        step()
+        assert(math.abs(m.CurrentAngle-.25)<.001,tostring(m.CurrentAngle))
+        near(q.Position,v(1+2*math.cos(.25),50+2*math.sin(.25),0))
+        m.Enabled = false
+        step()
+        assert(math.abs(m.CurrentAngle-.25)<.001)
+        m.Enabled = true
+        workspace:StepPhysics(1/30)
+        assert(math.abs(m.CurrentAngle-.6)<.001,tostring(m.CurrentAngle))
+        m.DesiredAngle = -.5
+        workspace:StepPhysics(1/120)
+        assert(math.abs(m.CurrentAngle-.475)<.001)
+    "#);
+}
+
+#[test]
 fn rigid_constraint_joins_rotated_sockets_and_releases_on_disable() {
     run(r#"
         local q,b = body(12)

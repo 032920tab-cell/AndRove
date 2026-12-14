@@ -60,6 +60,7 @@ pub(crate) use part_aliases::{alias as part_transform_alias, clear_overrides as 
 pub(crate) use pivots::bulk_move::replay as replay_bulk_move;
 pub(crate) use pivots::joint_poses::{
     animate as apply_animation_poses,
+    advance_motors,
     flush as flush_joint_poses, replay as replay_joint_pose,
     preserve_received as preserve_joint_pose, received as received_joint_poses,
     received_property as received_joint_property, received_property_ref as received_joint_property_ref,

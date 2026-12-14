@@ -224,6 +224,68 @@ fn batch(
     inputs.refresh(ctx);
     solver::prepare_targets(ctx, graph, ids, inputs, numeric)
 }
+pub(crate) fn advance_motors(
+    lua: &Lua,
+    ctx: &WorldRef,
+    dt: f64,
+    root: Option<&str>,
+    filter: Option<&HashSet<String>>,
+) -> mlua::Result<()> {
+    if dt <= 0. || !dt.is_finite() || world::uses_actor_namespace(ctx) {
+        return Ok(());
+    }
+    let state = state(lua, ctx)?;
+    if !state.borrow().dirty && state.borrow().motors.is_empty() {
+        return Ok(());
+    }
+    let graph = Graph::build(ctx, Scope::Rigid)?;
+    // Reconnect before advancing, so enabling a paused joint takes effect
+    // on this step and shares the same pose batch as all other edits.
+    {
+        let mut s = state.borrow_mut();
+        if s.dirty {
+            let activated = activations(&mut s, &graph);
+            s.pending.extend(activated);
+            s.topology = Graph::topology_mark(ctx);
+        }
+    }
+    let mut updates = Vec::new();
+    state.borrow_mut().motors.retain(|id| {
+        let Some(edge) = graph.edge(id).filter(|edge| edge.active) else { return false };
+        let Some(part) = edge.a.as_deref() else { return false };
+        let number = |field| world::get_property(ctx, id, field).ok()
+            .and_then(|v| v.as_f64()).filter(|x| x.is_finite()).unwrap_or(0.);
+        let speed = number("MaxVelocity");
+        if speed <= 0. { return false; }
+        let current = number("CurrentAngle");
+        let target = number("DesiredAngle");
+        if current == target { return false; }
+        let Some(container) = crate::rust_host::joint_graph::world_root(ctx, part) else { return false };
+        if !root.map_or_else(|| ctx.borrow().nodes.class_name(&container) == Some("Workspace"),
+            |root| root == container) {
+            return true;
+        }
+        if let Some(parts) = filter {
+            if !parts.contains(part) && !graph.connected(part, true).is_ok_and(|ids| {
+                ids.iter().any(|id| parts.contains(id))
+            }) {
+                return true;
+            }
+        }
+        let travel = speed * 60. * dt;
+        let next = target.clamp(current - travel, current + travel);
+        updates.push((id.clone(), next));
+        next != target
+    });
+    updates.sort_unstable_by(|a,b| a.0.cmp(&b.0));
+    for (id, next) in updates {
+        world::set_engine_property(ctx, &id, "CurrentAngle", json!(next), None)?;
+        state.borrow_mut().pending.insert(id.clone());
+        world::emit_named_change(lua, ctx, &id, "CurrentAngle", "property:CurrentAngle")?;
+    }
+    Ok(())
+}
+
 pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let state = state(lua, ctx)?;
     {

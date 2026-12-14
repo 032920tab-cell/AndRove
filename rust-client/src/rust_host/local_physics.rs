@@ -923,7 +923,10 @@ fn step_physics_method(
         return Ok(MultiValue::new());
     }
     // Capture assembly offsets only after newly joined sockets have aligned.
-    if ctx.borrow().nodes.class_count(&["RigidConstraint"]) != 0 {
+    if ctx.borrow().nodes.class_count(&["RigidConstraint", "Motor", "Motor6D"]) != 0 {
+        crate::rust_host::movement::advance_motors(
+            lua, ctx, dt.min(MAX_EXPLICIT_DT), Some(root_id), filter_parts.as_ref(),
+        )?;
         crate::rust_host::movement::flush_joint_poses(lua, ctx)?;
     }
     let state_ref = ensure_state(lua);

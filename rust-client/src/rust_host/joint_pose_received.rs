@@ -120,6 +120,9 @@ pub(crate) fn received(
             }
             "set" | "set_property" => {
                 for key in keys(action) {
+                    if matches!(key, "DesiredAngle" | "MaxVelocity" | "CurrentAngle") {
+                        state::changed(lua, ctx, id, key)?;
+                    }
                     if key == "CFrame" && world::is_a(ctx, id, "BasePart") {
                         authoritative.insert(id.into());
                     } else if state::socket_change(ctx, id, key) {

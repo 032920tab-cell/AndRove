@@ -5,6 +5,7 @@ pub(super) const MOTOR: &str = "__RoveMotorPoseState";
 pub(super) const RECEIVED: &str = "__RoveJointReceivedPose";
 #[derive(Default)]
 pub(super) struct State {
+    pub motors: HashSet<String>,
     pub active: HashMap<String, (String, String)>,
     pub pending: HashSet<String, foldhash::fast::RandomState>,
     pub sockets: HashSet<String>,
@@ -48,6 +49,11 @@ pub(super) fn state(lua: &Lua, ctx: &WorldRef) -> mlua::Result<Rc<RefCell<State>
         ..State::default()
     };
     for e in &graph.edges {
+        if matches!(e.class.as_str(), "Motor" | "Motor6D") && e.active
+            && world::stored_property(ctx, &e.id, "MaxVelocity").and_then(|v| v.as_f64()).is_some_and(|n| n > 0.)
+        {
+            value.motors.insert(e.id.clone());
+        }
         if registers_pose(e) {
             value
                 .active
@@ -144,6 +150,17 @@ pub(super) fn socket_change(ctx: &WorldRef, id: &str, key: &str) -> bool {
 }
 
 pub(crate) fn changed(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<()> {
+    if matches!(key, "DesiredAngle" | "MaxVelocity" | "CurrentAngle")
+        && matches!(ctx.borrow().nodes.class_name(id), Some("Motor" | "Motor6D"))
+    {
+        let state = state(lua, ctx)?;
+        let mut s = state.borrow_mut();
+        if key == "CurrentAngle" {
+            s.pending.insert(id.into());
+        }
+        s.motors.insert(id.into());
+        return Ok(());
+    }
     // A bone or socket can move without any change to the joint's Transform.
     // Resolve its dependents at flush time, after any same-frame rig edits.
     if matches!(key, "CFrame" | "Transform" | "Parent") && socket_change(ctx, id, key) {
@@ -282,6 +299,9 @@ pub(super) fn activations(s: &mut State, graph: &Graph) -> HashSet<String> {
         if registers_pose(edge) {
             let pair = (edge.a.clone().unwrap(), edge.b.clone().unwrap());
             if s.active.get(&edge.id) != Some(&pair) {
+                if matches!(edge.class.as_str(), "Motor" | "Motor6D") {
+                    s.motors.insert(edge.id.clone());
+                }
                 pending.insert(edge.id.clone());
             }
             active.insert(edge.id.clone(), pair);

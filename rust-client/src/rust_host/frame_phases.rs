@@ -270,6 +270,7 @@ pub(crate) fn step(
     // Animator targets and PreSimulation edits are a single batch. Physics
     // and the same frame's contact tests must see the resulting poses.
     let stage = Instant::now();
+    movement::advance_motors(lua, ctx, elapsed, None, None)?;
     movement::flush_joint_poses(lua, ctx)?;
     observe(lua, "joints", stage);
     let physics_started = Instant::now();

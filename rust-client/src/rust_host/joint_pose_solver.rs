@@ -212,9 +212,6 @@ fn relative_with_inputs(
     mode: Transforms,
     inputs: &mut Inputs,
 ) -> mlua::Result<Frame> {
-    if class == "Motor" && world::get_property(ctx, id, "CurrentAngle")?.as_f64() != Some(0.) {
-        return Err(err("legacy Motor angle solving is unavailable"));
-    }
     let get = |key: &str| -> mlua::Result<Frame> {
         if let Some(v) = edits.get(key) {
             return Frame::decode(v);
@@ -249,6 +246,18 @@ fn relative_with_inputs(
     let mut c0 = get("C0")?;
     if class == "Motor6D" {
         c0 = c0.mul(get("Transform")?)?;
+    }
+    if matches!(class, "Motor" | "Motor6D") {
+        // CurrentAngle is local, not replicated. Avoid a reflection lookup on
+        // every animated Motor6D when it has no legacy rotation.
+        let angle = world::local_fields(&ctx.borrow(), id)
+            .and_then(|fields| fields.get("CurrentAngle"))
+            .and_then(Json::as_f64)
+            .unwrap_or(0.);
+        if angle != 0. {
+            let (s,c) = angle.sin_cos();
+            c0 = c0.mul(Frame { p: [0.;3], r: [c,-s,0.,s,c,0.,0.,0.,1.] })?;
+        }
     }
     c0.mul(get("C1")?.inv())
 }

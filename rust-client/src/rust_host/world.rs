@@ -5674,7 +5674,7 @@ pub(crate) fn emit_property_changed_value(
     emit_named_change(lua, ctx, id, key, &format!("property:{key}"))
 }
 
-fn emit_named_change(
+pub(crate) fn emit_named_change(
     lua: &Lua,
     ctx: &WorldRef,
     id: &str,
