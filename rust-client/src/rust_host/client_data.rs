@@ -225,20 +225,89 @@ impl ProfileIndex {
             }
             names
         });
-        index.get(key).copied().filter(|id| *id > 0)
+        index.get(key).copied()
     }
 }
 
-pub(super) fn user_id(lua: &Lua, ctx: &super::world::WorldRef, name: &str) -> Option<i64> {
+// Offline worlds may have only replicated Player nodes. Never treat a
+// script-editable roster as a substitute for a live account lookup.
+fn roster_entry(
+    ctx: &super::world::WorldRef,
+    players: &str,
+    id: Option<i64>,
+    name: Option<&str>,
+) -> Option<(i64, String)> {
+    if ctx.borrow().snapshot["offline_sandbox"] != true {
+        return None;
+    }
+    let mut found = None;
+    for child in super::world::children(ctx, players) {
+        let username = {
+            let world = ctx.borrow();
+            if !world.nodes.is_live(&child) || world.nodes.class_name(&child) != Some("Player") {
+                continue;
+            }
+            let Some(n) = world.nodes.header_name(&child) else {
+                continue;
+            };
+            if n.is_empty() || n.len() > 64 || name.is_some_and(|s| !n.eq_ignore_ascii_case(s)) {
+                continue;
+            }
+            n.into_owned()
+        };
+        let uid = super::services::player_user_id(ctx, &child);
+        if uid <= 0 || id.is_some_and(|wanted| uid != wanted) {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some((uid, username));
+    }
+    found
+}
+
+pub(super) fn username(
+    lua: &Lua,
+    ctx: &super::world::WorldRef,
+    players: &str,
+    uid: i64,
+) -> Option<String> {
+    if uid <= 0 {
+        return None;
+    }
+    if let Some(row) = keyed_record(lua, ctx, "userInfo", &uid.to_string()) {
+        return Some(profile_names(&row, uid)?.0.to_owned());
+    }
+    roster_entry(ctx, players, Some(uid), None).map(|(_, name)| name)
+}
+
+pub(super) fn user_id(
+    lua: &Lua,
+    ctx: &super::world::WorldRef,
+    players: &str,
+    name: &str,
+) -> Option<i64> {
     let key = name.to_ascii_lowercase();
     if let Some(record) = keyed_record(lua, ctx, "userIds", &key) {
         return record.as_i64().filter(|id| *id > 0);
     }
     let world = ctx.borrow();
     let snapshot = &world.snapshot;
-    snapshot
+    if let Some(id) = snapshot
         .profile_index
         .lookup(&snapshot["client_api"]["userInfo"], &key)
+    {
+        return (id > 0).then_some(id);
+    }
+    drop(world);
+    let (uid, _) = roster_entry(ctx, players, None, Some(name))?;
+    if let Some(row) = keyed_record(lua, ctx, "userInfo", &uid.to_string()) {
+        if !profile_names(&row, uid)?.0.eq_ignore_ascii_case(name) {
+            return None;
+        }
+    }
+    Some(uid)
 }
 
 impl Runtime {

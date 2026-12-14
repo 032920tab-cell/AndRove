@@ -846,6 +846,47 @@ fn host_pages_keep_independent_cursors_and_filter_experience_records() {
 }
 
 #[test]
+fn offline_player_directory_uses_current_roster_and_profile_precedence() {
+    let mut initial = snapshot();
+    initial["nodes"].as_array_mut().unwrap().extend([
+        json!({"class_name":"Player","id":"visitor","name":"Visitor","parent":"players",
+            "properties":{"UserId":42,"DisplayName":"Nickname"}}),
+        json!({"class_name":"Player","id":"outside","name":"Outside","parent":"ws",
+            "properties":{"UserId":43}}),
+        json!({"class_name":"Player","id":"a","name":"Rival","parent":"players","properties":{"UserId":44}}),
+        json!({"class_name":"Player","id":"b","name":"RIVAL","parent":"players","properties":{"UserId":45}}),
+    ]);
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    run(&mut vm, r#"
+        local p=game.Players
+        assert(p:GetNameFromUserIdAsync(4)=="Tester")
+        assert(p:GetUserIdFromNameAsync("vIsItOr")==42)
+        assert(p:GetNameFromUserIdAsync(42)=="Visitor")
+        for _,name in {"Nickname","Outside","rival"} do
+            assert(not pcall(p.GetUserIdFromNameAsync,p,name),name)
+        end
+        assert(not pcall(p.GetNameFromUserIdAsync,p,43))
+    "#);
+    vm.patch_client_data(json!({"userInfo":{"42":{"Username":"Current"},"4":null}})).unwrap();
+    run(&mut vm, r#"
+        local p=game.Players
+        assert(p:GetNameFromUserIdAsync(42)=="Current")
+        assert(p:GetUserIdFromNameAsync("current")==42)
+        assert(not pcall(p.GetUserIdFromNameAsync,p,"Visitor"))
+        assert(not pcall(p.GetNameFromUserIdAsync,p,4))
+        assert(not pcall(p.GetUserIdFromNameAsync,p,"Tester"))
+    "#);
+    vm.patch_client_data(json!({"userInfo":null})).unwrap();
+    run(&mut vm, r#"
+        local p=game.Players
+        assert(p:GetUserIdFromNameAsync("Visitor")==42)
+        p.Visitor:Destroy()
+        assert(not pcall(p.GetUserIdFromNameAsync,p,"Visitor"))
+        assert(not pcall(p.GetNameFromUserIdAsync,p,42))
+    "#);
+}
+
+#[test]
 fn profile_only_snapshots_resolve_unique_usernames_and_follow_patches() {
     let mut initial = snapshot();
     initial["client_api"]["userInfo"] = json!({
