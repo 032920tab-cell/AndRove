@@ -347,7 +347,7 @@ fn cell(
 
 // A single grouped result may contain several disconnected shells. Split
 // on geometry, not on site adjacency: one site can cross many islands.
-fn components(surface: Surface) -> Vec<Surface> {
+pub(super) fn components(surface: Surface) -> Vec<Surface> {
     fn find(parents: &mut [usize], mut n: usize) -> usize {
         while parents[n] != n {
             parents[n] = parents[parents[n]];

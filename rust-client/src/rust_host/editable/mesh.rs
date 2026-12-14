@@ -844,7 +844,15 @@ pub(super) fn make_part(lua: &Lua, ctx: &WorldRef, _: &str, a: MultiValue) -> Re
 
 fn part_from_geometry(
     lua: &Lua, ctx: &WorldRef, mesh: Mesh, opts: Option<&Table>,
+    fields: serde_json::Map<String, Json>,
+) -> Result<MultiValue> {
+    solid_from_geometry(lua, ctx, mesh, opts, fields, "MeshPart")
+}
+
+fn solid_from_geometry(
+    lua: &Lua, ctx: &WorldRef, mesh: Mesh, opts: Option<&Table>,
     mut fields: serde_json::Map<String, Json>,
+    class: &'static str,
 ) -> Result<MultiValue> {
     for name in ["CollisionFidelity", "RenderFidelity", "FluidFidelity"] {
         let default = fields.get(name).and_then(|v|v["$enum"]["value"].as_i64()).unwrap_or(0);
@@ -915,9 +923,9 @@ fn part_from_geometry(
     let part = world::create_initialized_instance(
         lua,
         ctx,
-        "MeshPart",
+        class,
         None,
-        Some(("MeshPart", fields)),
+        Some((class, fields)),
         None,
     )?;
     Ok(MultiValue::from_vec(vec![part]))

@@ -7,6 +7,7 @@ use crate::rust_host::{
 };
 use query::{add, cross, dot, mul, sub, unit};
 mod fracture;
+mod boolean;
 mod primitives;
 #[cfg(test)]
 mod tests;
@@ -184,6 +185,12 @@ fn bake_surface(
     opts: Option<&Table>,
     hull: bool,
 ) -> Result<Value> {
+    bake_as(lua,ctx,source,surface,opts,hull,"MeshPart")
+}
+fn bake_as(
+    lua:&Lua,ctx:&WorldRef,source:Option<&Input>,surface:Surface,opts:Option<&Table>,
+    hull:bool,class:&'static str,
+)->Result<Value>{
     let mesh = Mesh(
         Object::new(ctx, "EditableMesh", HEADROOM, || {
             Payload::Mesh(Box::default())
@@ -251,7 +258,7 @@ fn bake_surface(
     } else {
         opts
     };
-    Ok(part_from_geometry(lua, ctx, mesh, opts, properties)?
+    Ok(solid_from_geometry(lua, ctx, mesh, opts, properties, class)?
         .pop_front()
         .unwrap_or(Value::Nil))
 }
@@ -318,6 +325,7 @@ fn basic(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<MultiVa
     )?]))
 }
 pub(in crate::rust_host::editable) fn install(ctx: &WorldRef) {
+    boolean::install(ctx);
     world::register_method(ctx, SERVICE, "GenerateFragmentSites", fracture::sites);
     world::register_method(ctx, SERVICE, "FragmentAsync", fracture::fragment);
     world::register_method(ctx, SERVICE, "BakeToMeshAsync", bake);

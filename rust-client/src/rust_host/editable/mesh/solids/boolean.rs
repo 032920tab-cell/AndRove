@@ -1,0 +1,516 @@
+//! Bounded polygon clipping in the first part's local frame. The plane
+//! partition is iterative: even a deeply convex mesh uses no Rust recursion.
+use super::*;
+use crate::rust_host::values;
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Op {
+    Union,
+    Minus,
+    Intersection,
+}
+#[derive(Clone, Copy)]
+struct Plane {
+    n: V,
+    offset: f64,
+}
+impl Plane {
+    fn new(p: &[V]) -> Option<Self> {
+        if p.len() < 3 {
+            return None;
+        }
+        let n = normal(p);
+        (length(n) > 0.9).then(|| Self {
+            n,
+            offset: dot(n, p[0]),
+        })
+    }
+    fn side(&self, v: V) -> f64 {
+        dot(self.n, v) - self.offset
+    }
+    fn split(&self, p: Polygon, budget: &mut Budget) -> Result<Cut> {
+        budget.spend(p.len())?;
+        let mut front = false;
+        let mut back = false;
+        for &v in &p {
+            let d = self.side(v);
+            front |= d > EPS;
+            back |= d < -EPS;
+        }
+        if !front && !back {
+            return Ok(Cut::On(p));
+        }
+        if !front || !back {
+            return Ok(Cut::One(p, usize::from(back)));
+        }
+        let mut parts = [Polygon::new(), Polygon::new()];
+        let mut a = p[p.len() - 1];
+        let mut d = self.side(a);
+        for b in p {
+            let e = self.side(b);
+            if (d > EPS && e < -EPS) || (d < -EPS && e > EPS) {
+                let at = add(a, mul(sub(b, a), d / (d - e)));
+                parts[0].push(at);
+                parts[1].push(at);
+            }
+            if e >= -EPS {
+                parts[0].push(b);
+            }
+            if e <= EPS {
+                parts[1].push(b);
+            }
+            a = b;
+            d = e;
+        }
+        Ok(Cut::Both(parts))
+    }
+}
+enum Cut {
+    On(Polygon),
+    One(Polygon, usize),
+    Both([Polygon; 2]),
+}
+struct Budget(usize);
+impl Budget {
+    fn spend(&mut self, n: usize) -> Result<()> {
+        self.0 = self
+            .0
+            .checked_sub(n)
+            .ok_or_else(|| err("Solid modeling operation is too complex"))?;
+        Ok(())
+    }
+}
+struct Node {
+    p: Plane,
+    next: [Option<usize>; 2],
+}
+struct Tree(Vec<Node>);
+impl Tree {
+    fn insert(src: &Surface, budget: &mut Budget) -> Result<Self> {
+        let mut nodes: Vec<Node> = Vec::new();
+        let mut todo = Vec::new();
+        for face in src {
+            todo.push((face.clone(), None::<(usize, usize)>));
+            while let Some((p, parent)) = todo.pop() {
+                let Some(plane) = Plane::new(&p) else {
+                    continue;
+                };
+                let child = match parent {
+                    Some((i, j)) => nodes[i].next[j],
+                    None => (!nodes.is_empty()).then_some(0),
+                };
+                let Some(i) = child else {
+                    if nodes.len() >= MAX_TRIANGLES {
+                        return Err(err("Too many clipping planes"));
+                    }
+                    if let Some((i, j)) = parent {
+                        nodes[i].next[j] = Some(nodes.len());
+                    }
+                    nodes.push(Node {
+                        p: plane,
+                        next: [None; 2],
+                    });
+                    continue;
+                };
+                match nodes[i].p.split(p, budget)? {
+                    Cut::On(_) => {}
+                    Cut::One(p, j) => todo.push((p, Some((i, j)))),
+                    Cut::Both(parts) => {
+                        for (j, p) in parts.into_iter().enumerate() {
+                            todo.push((p, Some((i, j))))
+                        }
+                    }
+                }
+            }
+        }
+        if nodes.is_empty() {
+            return Err(err("Empty solid"));
+        }
+        Ok(Self(nodes))
+    }
+
+    fn clip(
+        &self,
+        src: Surface,
+        op: Op,
+        right: bool,
+        budget: &mut Budget,
+        out: &mut Surface,
+    ) -> Result<()> {
+        let inside = op == Op::Intersection || (right && op == Op::Minus);
+        let mut todo = Vec::new();
+        for face in src {
+            let Some(plane) = Plane::new(&face) else {
+                continue;
+            };
+            todo.push((face, 0));
+            while let Some((p, index)) = todo.pop() {
+                let node = &self.0[index];
+                let mut side = |mut poly: Polygon, branch: usize| -> Result<()> {
+                    if poly.len() < 3 {
+                        return Ok(());
+                    }
+                    if let Some(next) = node.next[branch] {
+                        todo.push((poly, next));
+                    } else if (branch == 1) == inside && Plane::new(&poly).is_some() {
+                        if out.len() >= MAX_TRIANGLES {
+                            return Err(err("Excessive boolean output"));
+                        }
+                        if right && op == Op::Minus {
+                            poly.reverse()
+                        }
+                        out.push(poly)
+                    }
+                    Ok(())
+                };
+                match node.p.split(p, budget)? {
+                    Cut::One(p, j) => side(p, j)?,
+                    Cut::Both([a, b]) => {
+                        side(a, 0)?;
+                        side(b, 1)?;
+                    }
+                    Cut::On(p) => {
+                        // Coincident faces have one owner. Choose the side
+                        // of this plane, then continue through the boundary
+                        // planes so only the overlapping area is discarded.
+                        let aligned = dot(node.p.n, plane.n) > 0.;
+                        let keep = !right && (aligned != (op == Op::Minus));
+                        side(p, usize::from(keep == inside))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+fn combine(a: Surface, b: Surface, op: Op, budget: &mut Budget) -> Result<Surface> {
+    if a.is_empty() || b.is_empty() {
+        return Ok(match op {
+            Op::Union => {
+                if a.is_empty() {
+                    b
+                } else {
+                    a
+                }
+            }
+            Op::Minus => a,
+            Op::Intersection => vec![],
+        });
+    }
+    let first = Tree::insert(&a, budget)?;
+    let second = Tree::insert(&b, budget)?;
+    let mut result = vec![];
+    second.clip(a, op, false, budget, &mut result)?;
+    first.clip(b, op, true, budget, &mut result)?;
+    Ok(result)
+}
+fn volume(s: &Surface) -> f64 {
+    let mut total = 0.;
+    for p in s {
+        for edge in p[1..].windows(2) {
+            total += dot(p[0], cross(edge[0], edge[1])) / 6.;
+        }
+    }
+    total
+}
+fn bounds(s: &Surface) -> (V, V) {
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for p in s.iter().flatten() {
+        for i in 0..3 {
+            min[i] = min[i].min(p[i]);
+            max[i] = max[i].max(p[i]);
+        }
+    }
+    (min, max)
+}
+fn connected(s: Surface, split: bool) -> Result<Vec<Surface>> {
+    if s.is_empty() {
+        return Ok(vec![]);
+    }
+    if !split {
+        return Ok(vec![s]);
+    }
+    let mut shells = vec![];
+    let mut cavities = vec![];
+    for component in fracture::components(s) {
+        let vol = volume(&component);
+        if vol > EPS * EPS {
+            shells.push((bounds(&component), vol, component))
+        } else if vol < -EPS * EPS {
+            cavities.push(component)
+        }
+    }
+    if shells.len() > 256 {
+        return Err(err("Too many disjoint results"));
+    }
+    for hole in cavities {
+        let (lo, hi) = bounds(&hole);
+        let outer = shells
+            .iter_mut()
+            .filter(|((a, b), _, _)| (0..3).all(|i| a[i] <= lo[i] + EPS && b[i] >= hi[i] - EPS))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .ok_or_else(|| err("Cannot assign an open or inverted surface"))?;
+        outer.2.extend(hole);
+    }
+    Ok(shells.into_iter().map(|s| s.2).collect())
+}
+fn operate(lua: &Lua, ctx: &WorldRef, args: MultiValue, op: Op) -> Result<MultiValue> {
+    let base = Input::from_arg(ctx, &args)?;
+    let parts = table(args.get(1))?;
+    if !(1..=128).contains(&parts.raw_len()) {
+        return Err(err("Expected 1..128 parts"));
+    }
+    let opts = options(args.get(2))?;
+    let split = match option(opts, "SplitApart")? {
+        Value::Nil => true,
+        Value::Boolean(v) => v,
+        _ => return Err(err("Expected boolean SplitApart")),
+    };
+    let mut out = base.surface(ctx)?;
+    let mut mesh = world::is_a(ctx, &base.id, "MeshPart");
+    let mut budget = Budget(6_000_000);
+    let inverse = movement::inverse(&base.cf);
+    for i in 1..=parts.raw_len() {
+        let id = world::instance_id_in(&parts.raw_get::<Value>(i)?, ctx)
+            .ok_or_else(|| err("Expected part"))?;
+        let next = Input::new(ctx, &id)?;
+        mesh |= world::is_a(ctx, &id, "MeshPart");
+        let relative = movement::compose(&inverse, &next.cf);
+        let mut b = next.surface(ctx)?;
+        for p in b.iter_mut().flatten() {
+            *p = transform(&relative, *p);
+        }
+        out = combine(out, b, op, &mut budget)?;
+    }
+    let class = if mesh {
+        "MeshPart"
+    } else if op == Op::Intersection {
+        "IntersectOperation"
+    } else {
+        "UnionOperation"
+    };
+    let groups = connected(out, split)?;
+    let list = lua.create_table_with_capacity(groups.len(), 0)?;
+    for s in groups {
+        let result = bake_as(lua, ctx, Some(&base), s, opts, false, class);
+        match result {
+            Ok(v) => list.raw_push(v)?,
+            Err(e) => {
+                for item in list.sequence_values::<Value>().flatten() {
+                    if let Some(id) = world::instance_id(&item) {
+                        let _ = world::destroy_instance(lua, ctx, &id);
+                    }
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(MultiValue::from_vec(vec![Value::Table(list)]))
+}
+
+// Incremental convex envelope of two adjacent poses. Horizon edges are
+// oriented by the interior seed point to keep all triangles outward.
+fn hull(points: &[V], budget: &mut Budget) -> Result<Surface> {
+    if points.len() < 4 {
+        return Err(err("Insufficient points for a solid sweep"));
+    }
+    let far = |score: &dyn Fn(V) -> f64| {
+        points
+            .iter()
+            .copied()
+            .max_by(|a, b| score(*a).total_cmp(&score(*b)))
+            .unwrap()
+    };
+    let a = points[0];
+    let b = far(&|p| length(sub(p, a)));
+    let c = far(&|p| length(cross(sub(p, a), sub(b, a))));
+    let n = unit(cross(sub(b, a), sub(c, a)));
+    let d = far(&|p| dot(n, sub(p, a)).abs());
+    if dot(n, sub(d, a)).abs() < EPS {
+        return Err(err("Sweep is flat"));
+    }
+    let center = mul(add(add(a, b), add(c, d)), 0.25);
+    let make = |a: V, b: V, c: V| {
+        let mut face = vec![a, b, c];
+        if dot(normal(&face), sub(a, center)) < 0. {
+            face.reverse();
+        }
+        face
+    };
+    let mut out = vec![make(a, b, c), make(a, b, d), make(a, c, d), make(b, c, d)];
+    for &pt in points {
+        budget.spend(out.len())?;
+        let mut edges = BTreeMap::new();
+        out.retain(|f| {
+            if dot(normal(f), sub(pt, f[0])) <= EPS {
+                return true;
+            }
+            for i in 0..3 {
+                let (a, b) = (f[i], f[(i + 1) % 3]);
+                if edges.remove(&(key(b), key(a))).is_none() {
+                    edges.insert((key(a), key(b)), (a, b));
+                }
+            }
+            false
+        });
+        for (a, b) in edges.into_values() {
+            let f = make(a, b, pt);
+            if Plane::new(&f).is_some() {
+                out.push(f);
+            }
+        }
+    }
+    Ok(out)
+}
+fn sweep(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<MultiValue> {
+    let mut part = Input::from_arg(ctx, &args)?;
+    let frames = table(args.get(1))?;
+    let opts = options(args.get(2))?;
+    if !(1..=256).contains(&frames.raw_len()) {
+        return Err(err("Expected 1..256 CFrames"));
+    }
+    let mut vertices = BTreeMap::new();
+    for p in part.surface(ctx)?.into_iter().flatten() {
+        vertices.insert(key(p), p);
+    }
+    if vertices.len() > 4096 {
+        return Err(err("Too many vertices for a convex sweep"));
+    }
+    let mut budget = Budget(6_000_000);
+    let pose = |i| movement::cframe_from_json(&values::to_json(lua, &frames.raw_get::<Value>(i)?)?);
+    part.cf = pose(1)?;
+    let inverse = movement::inverse(&part.cf);
+    let mut points = vertices.into_values().collect::<Vec<_>>();
+    let n = points.len();
+    let mut out = Surface::new();
+    if frames.raw_len() == 1 {
+        out = hull(&points, &mut budget)?;
+    }
+    let source = points.clone();
+    for i in 2..=frames.raw_len() {
+        let relative = movement::compose(&inverse, &pose(i)?);
+        points.extend(source.iter().map(|&p| transform(&relative, p)));
+        let segment = hull(&points, &mut budget)?;
+        out = combine(out, segment, Op::Union, &mut budget)?;
+        points.drain(0..n);
+    }
+    let result = bake_surface(lua, ctx, Some(&part), out, opts, false)?;
+    Ok(MultiValue::from_vec(vec![result]))
+}
+
+fn substitute(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result<MultiValue> {
+    let source = Input::from_arg(ctx, &args)?;
+    if !world::is_a(ctx, &source.id, "PartOperation") {
+        return Err(err("PartOperation expected"));
+    }
+    if id == source.id {
+        return Ok(MultiValue::new());
+    }
+    let mut fields = serde_json::Map::new();
+    for name in [
+        "CollisionGeometry",
+        "MeshContent",
+        "MeshSize",
+        "InitialSize",
+        "VertexCount",
+        "__EditableMeshCenter",
+        "PhysicsData",
+        "PhysicalConfigData",
+        "UnscaledVolume",
+        "UnscaledCofm",
+        "UnscaledVolInertiaDiags",
+        "UnscaledVolInertiaOffDiags",
+    ] {
+        let v = world::stored_property(ctx, &source.id, name);
+        if v.is_some() || world::stored_property(ctx, id, name).is_some() {
+            fields.insert(name.into(), v.unwrap_or_default());
+        }
+    }
+    if !fields.contains_key("CollisionGeometry")
+        && !fields.contains_key("MeshContent")
+        && !fields.contains_key("PhysicsData")
+    {
+        return Err(err("No geometry available to substitute"));
+    }
+    world::commit_mesh(ctx, id, fields)?;
+    world::live_collections::refresh(lua, ctx)?;
+    world::refresh_derived_properties(lua)?;
+    Ok(MultiValue::new())
+}
+
+pub(super) fn install(ctx: &WorldRef) {
+    for (name, op) in [
+        ("UnionAsync", Op::Union),
+        ("SubtractAsync", Op::Minus),
+        ("IntersectAsync", Op::Intersection),
+    ] {
+        world::register_method_closure(ctx, SERVICE, name, move |lua, ctx, _, args| {
+            operate(lua, ctx, args, op)
+        });
+    }
+    world::register_method(ctx, SERVICE, "SweepPartAsync", sweep);
+    world::register_method(ctx, "PartOperation", "SubstituteGeometry", substitute);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn constructive_volumes_and_cavities() -> Result<()> {
+        let a = primitives::make(1, [2.; 3], 0.)?;
+        for (x, overlap) in [(0., 8.), (1., 4.), (2., 0.), (3., 0.)] {
+            let mut b = a.clone();
+            for v in b.iter_mut().flatten() {
+                v[0] += x;
+            }
+            for (op, expected) in [
+                (Op::Union, 16. - overlap),
+                (Op::Intersection, overlap),
+                (Op::Minus, 8. - overlap),
+            ] {
+                let s = combine(a.clone(), b.clone(), op, &mut Budget(200000))?;
+                assert!(
+                    (volume(&s) - expected).abs() < EPS,
+                    "{x} {op:?}: {:?}",
+                    volume(&s)
+                );
+            }
+        }
+        let hole = primitives::make(1, [1.; 3], 0.)?;
+        let s = combine(a.clone(), hole, Op::Minus, &mut Budget(200000))?;
+        assert!((volume(&s) - 7.).abs() < EPS);
+        assert_eq!(connected(s, true)?.len(), 1);
+        let cut = primitives::make(1, [0.5, 3., 3.], 0.)?;
+        let s = combine(a, cut, Op::Minus, &mut Budget(200000))?;
+        assert_eq!(connected(s, true)?.len(), 2);
+        Ok(())
+    }
+    #[test]
+    fn service_bakes_reusable_parts_and_pose_hulls() -> Result<()> {
+        let (lua, _world) = crate::rust_host::editable_tests::setup()?;
+        lua.load(
+            r#"
+            local gs=game:GetService("GeometryService")
+            local a=Instance.new("Part",workspace)
+            a.Size=p(2,2,2)
+            local b=a:Clone()
+            b.Position=p(1,0,0)
+            local union=gs:UnionAsync(a,{b})[1]
+            assert(union:IsA("PartOperation") and union.Parent==nil and union.Size==p(3,2,2))
+            local common=gs:IntersectAsync(a,{b})[1]
+            assert(common.Size==p(1,2,2) and common.Position==p(.5,0,0))
+            local cut=gs:SubtractAsync(a,{b})[1]
+            assert(cut.Position==p(-.5,0,0) and a.Parent==workspace)
+            cut:SubstituteGeometry(union)
+            local rebaked=gs:BakeToMeshAsync(cut)
+            assert(rebaked.Size==p(1,2,2))
+            b.Position=p(8,0,0)
+            assert(#gs:UnionAsync(a,{b})==2 and #gs:UnionAsync(a,{b},{SplitApart=false})==1)
+            local swept=gs:SweepPartAsync(a,{CFrame.new(3,0,0),CFrame.new(3,0,4)})
+            assert(swept.Size==p(2,2,6) and swept.Position==p(3,0,2))
+            assert(not pcall(gs.SweepPartAsync,gs,a,{}))
+        "#,
+        )
+        .exec()
+    }
+}
