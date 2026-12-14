@@ -7004,6 +7004,50 @@ mod tests {
     }
 
     #[test]
+    fn collision_listener_wakes_its_local_body_once_without_waking_the_map() {
+        let (lua, ctx, sched) = setup_world(vec![json!({
+            "id":"remote","class_name":"Part","name":"Remote","parent":"ws","server_owned":true,
+            "properties":{"Anchored":false,"Position":{"$vector3":[30.,10.,0.]},
+                "Size":{"$vector3":[2.,2.,2.]}}
+        })]);
+        lua.load(r#"
+            local function box(x)
+                local p=Instance.new("Part")
+                p.Size=Vector3.one*2
+                p.CanTouch=false
+                p.CFrame=CFrame.new(x,10,0)
+                p.Parent=workspace
+                return p
+            end
+            target=box(0)
+            other=box(12)
+            calls=0
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+        lua.load(r#"
+            assert(target.Position.Y==10)
+            workspace.Remote:BindToCollisionSummaries(function()error("remote body was adopted")end)
+            target:BindToCollisionSummaries(function(batch)
+                local face=batch[1]
+                assert(face.Part0==target and face.Part1==workspace.Baseplate and face.Area>0)
+                calls+=1
+            end)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 80, 1./60.);
+        lua.load(r#"
+            assert(calls>0 and math.abs(target.Position.Y-1)<0.001,tostring(target.Position.Y))
+            assert(other.Position.Y==10 and workspace.Remote.Position.Y==10)
+            after=calls
+        "#).exec().unwrap();
+        let state = ensure_state(&lua);
+        assert!(state.borrow().active_roots.is_empty());
+        let runs = state.borrow().runs;
+        pump_frames(&lua, &ctx, &sched, 20, 1./60.);
+        assert_eq!(state.borrow().runs, runs);
+        lua.load("assert(calls==after)").exec().unwrap();
+    }
+
+    #[test]
     fn collision_summaries_batch_reciprocal_contacts_ignore_sensors_and_disconnect() {
         let (lua,_world,sched)=setup_world(vec![]);
         lua.load(r#"

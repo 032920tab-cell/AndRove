@@ -22,6 +22,21 @@ pub(super) fn bind(
         ));
     }
     let c = signals::connect_callback(lua, ctx, part, SIGNAL, callback.clone(), false)?;
+    // Local parts at rest start out passive in a headless world. Wake just
+    // this assembly once so gravity can produce its first contact. The
+    // existing solver can still put it to sleep. Never adopt a remote body.
+    if ctx.borrow().nodes.server_owned(part) == Some(false)
+        && read_bool(ctx, part, "Anchored") == Some(false)
+        && !world::is_a(ctx, part, "Terrain")
+    {
+        let state = ensure_state(lua);
+        let mut state = state.borrow_mut();
+        state.ensure_world(ctx);
+        if !state.sleeping.contains_key(part) {
+            state.active_roots.insert(part.to_owned());
+            state.paused_activity = false;
+        }
+    }
     Ok(MultiValue::from_vec(vec![c]))
 }
 
