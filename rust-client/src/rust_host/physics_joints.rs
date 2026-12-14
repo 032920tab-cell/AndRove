@@ -43,6 +43,7 @@ impl<'a> JointInputs<'a> {
         matches!(
             self.cls,
             "BallSocketConstraint" | "RodConstraint" | "HingeConstraint" | "PrismaticConstraint"
+                | "PlaneConstraint"
         )
     }
 }

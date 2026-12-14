@@ -35,6 +35,43 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn plane_constraint_uses_first_axis_and_allows_sliding_and_spinning() {
+    run(r#"
+        local q,b = body(4)
+        p.Anchored = true
+        a.CFrame = CFrame.new(0,2,0) * CFrame.Angles(0,0,math.pi/2)
+        b.CFrame = CFrame.Angles(0,math.pi/2,0)
+        local joint = Instance.new("PlaneConstraint",p)
+        joint.Attachment0, joint.Attachment1 = a,b
+        q.AssemblyLinearVelocity = v(3,-6,9)
+        q.AssemblyAngularVelocity = v(0,2,0)
+        step()
+        near(q.Position,v(4.05,52,.15))
+        near(q.AssemblyLinearVelocity,v(3,0,9))
+        near(q.AssemblyAngularVelocity,v(0,2,0))
+        joint.Enabled = false
+        q.AssemblyLinearVelocity = v(0,6,0)
+        step()
+        near(q.Position,v(4.05,52.1,.15))
+    "#);
+}
+
+#[test]
+fn plane_constraint_shares_normal_impulse_by_mass() {
+    run(r#"
+        local q,b = body(4)
+        q.CustomPhysicalProperties = PhysicalProperties.new(3,0,0)
+        local joint = Instance.new("PlaneConstraint",workspace)
+        joint.Attachment0, joint.Attachment1 = a,b
+        p.AssemblyLinearVelocity = v(8,0,0)
+        step()
+        near(p.Position,q.Position)
+        near(p.AssemblyLinearVelocity,v(2,0,0))
+        near(q.AssemblyLinearVelocity,v(2,0,0))
+    "#);
+}
+
+#[test]
 fn plane_drives_two_axes_but_preserves_normal_velocity_and_gravity() {
     run(r#"
         workspace.Gravity = 60

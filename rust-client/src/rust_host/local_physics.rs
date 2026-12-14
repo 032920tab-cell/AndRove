@@ -96,6 +96,7 @@ const MOVER_CLASSES: &[&str] = &[
 ];
 
 const MECHANICAL_CONSTRAINT_CLASSES: &[&str] = &[
+    "PlaneConstraint",
     "BallSocketConstraint",
     "LineForce",
     "SpringConstraint",
@@ -1791,6 +1792,7 @@ fn mechanical_constraint_wants_wake(
     let delta = sub3(p1, p0);
     let dist = len3(delta);
     match cls {
+        "PlaneConstraint" => dot3(delta, col0(&r0)).abs() > 1.0e-4,
         "BallSocketConstraint" => dist > 1.0e-4
             || physics_socket::Socket::read(ctx, id).wants_wake(&r0, &r1),
         "SpringConstraint" => {
@@ -2049,6 +2051,7 @@ enum ConstraintEndpoint {
 
 #[derive(Clone)]
 enum ConstraintKind {
+    Plane,
     Socket(physics_socket::Socket),
     Line(physics_line::Line),
     Spring {
@@ -2904,7 +2907,7 @@ fn run_simulation(
             assemblies[i].walk = None;
         }
         let both = match mc.kind {
-            ConstraintKind::Socket(_) | ConstraintKind::Rope { winch: Some(_), .. } => true,
+            ConstraintKind::Plane | ConstraintKind::Socket(_) | ConstraintKind::Rope { winch: Some(_), .. } => true,
             ConstraintKind::Line(line) if !line.centered => line.reaction,
             _ => continue,
         };
@@ -3953,6 +3956,7 @@ fn build_mechanical_constraint_spec(
     }
 
     let kind = match cls {
+        "PlaneConstraint" => ConstraintKind::Plane,
         "BallSocketConstraint" => ConstraintKind::Socket(physics_socket::Socket::read(ctx, id)),
         "LineForce" => {
             let line = physics_line::Line::read(ctx, id)?;
@@ -4430,11 +4434,46 @@ fn project_distance_constraint(
     }
 }
 
+fn project_plane(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
+    let (p0, r0, v0, w0, im0, _) = eval_endpoint(&mc.ep0, bodies);
+    let (p1, _, v1, _, im1, _) = eval_endpoint(&mc.ep1, bodies);
+    let sum = im0 + im1;
+    if sum <= 0. {
+        return;
+    }
+    let normal = col0(&r0);
+    let offset = sub3(p1, p0);
+    let distance = dot3(offset, normal);
+    for (ep, weight) in [(&mc.ep0, im0), (&mc.ep1, -im1)] {
+        if let Some(i) = ep.body() {
+            let shift = scale3(normal, distance * weight / sum);
+            bodies[i].pos = add3(bodies[i].pos, shift);
+            if shift[1] > 1e-4 {
+                bodies[i].grounded = false;
+            }
+        }
+    }
+    // The plane rotates with Attachment0. Evaluate its velocity at the
+    // projected Attachment1, and exchange impulses at that same point.
+    let speed = dot3(sub3(sub3(v1, v0), cross3(w0, offset)), normal);
+    if speed == 0. {
+        return;
+    }
+    let point = sub3(p1, scale3(normal, distance * im1 / sum));
+    let response = mc.ep0.response(bodies, point, normal) + mc.ep1.response(bodies, point, normal);
+    if response > 0. && speed.is_finite() {
+        let impulse = scale3(normal, speed / response);
+        mc.ep0.push(bodies, point, impulse);
+        mc.ep1.push(bodies, point, scale3(impulse, -1.));
+    }
+}
+
 fn project_mechanical_constraint(
     mc: &MechanicalConstraintSpec,
     assemblies: &mut [SimulatedAssembly],
 ) {
     match mc.kind {
+        ConstraintKind::Plane => project_plane(mc, assemblies),
         ConstraintKind::Socket(socket) => socket.project(mc, assemblies),
         ConstraintKind::Line(_) => {}
         ConstraintKind::Spring {
@@ -4714,7 +4753,7 @@ fn update_constraint_telemetry(
     mc: &MechanicalConstraintSpec,
     assemblies: &[SimulatedAssembly],
 ) {
-    if matches!(mc.kind, ConstraintKind::Line(_) | ConstraintKind::Socket(_))
+    if matches!(mc.kind, ConstraintKind::Plane | ConstraintKind::Line(_) | ConstraintKind::Socket(_))
         || !ctx.borrow().nodes.is_live(&mc.id) {
         return;
     }
@@ -4722,7 +4761,7 @@ fn update_constraint_telemetry(
     let (p1, r1, _, _, _, _) = eval_endpoint(&mc.ep1, assemblies);
     let delta = sub3(p1, p0);
     match mc.kind {
-        ConstraintKind::Line(_) | ConstraintKind::Socket(_) => {}
+        ConstraintKind::Plane | ConstraintKind::Line(_) | ConstraintKind::Socket(_) => {}
         ConstraintKind::Spring { .. } => {
             let _ = world::set_engine_property(ctx, &mc.id, "CurrentLength", json!(len3(delta)), None);
         }
