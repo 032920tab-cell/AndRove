@@ -4,10 +4,9 @@
 //   cargo test --manifest-path rust-client/Cargo.toml --lib api_probe -- --ignored --nocapture
 //
 // Writes ~/artifacts/api-probe.json (or $ROVE_PROBE_OUT) and prints a summary.
-// A member counts as working when reading it succeeds (properties), it is a
-// callable function (methods), Connect works (events) or it accepts a
-// function (callbacks). Server-only methods that fail with Roblox's client
-// error still count as present.
+// Surface coverage, NOT behavior coverage. Do not invoke arbitrary game
+// methods: they may prompt, make requests or mutate the world. Exclude the
+// reflection layer's always-failing method stand-ins even if typeof is function.
 use serde_json::{json, Value as Json};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
@@ -63,7 +62,7 @@ fn plan(dump: &Json) -> Vec<(String, bool, Vec<(String, String)>)> {
 }
 
 const PROBE: &str = r#"
-local className, isService, members = ...
+local className, isService, members, isStandIn = ...
 local ok, obj = pcall(function()
     if isService then return game:GetService(className) end
     return Instance.new(className)
@@ -78,6 +77,7 @@ for _, m in members do
         elseif kind == "Function" then
             local f = obj[name]
             if type(f) ~= "function" then error("not a function: " .. typeof(f)) end
+            if isStandIn(f) then error("unimplemented method (reflection stand-in)", 0) end
         elseif kind == "Event" then
             local c = obj[name]:Connect(function() end)
             c:Disconnect()
@@ -91,9 +91,7 @@ end
 return result
 "#;
 
-#[test]
-#[ignore]
-fn api_probe() {
+fn setup() -> (mlua::Lua, super::world::WorldRef, mlua::Function, mlua::Function) {
     let snapshot = json!({"version":1,"sequence":1,"services":{"Workspace":"ws","Players":"players"},"nodes":[
         {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true},
         {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{},"server_owned":true},
@@ -106,11 +104,40 @@ fn api_probe() {
     super::scheduler::install(&lua, &sched).unwrap();
     super::install_bindings(&lua, &world).unwrap();
     let probe: mlua::Function = lua.load(PROBE).into_function().unwrap();
+    let check = lua.create_function(|lua, f: mlua::Function| Ok(super::reflection::is_stand_in(lua, &f))).unwrap();
+    (lua, world, probe, check)
+}
+
+#[test]
+fn callable_method_stand_ins_are_not_implementations() {
+    let (lua, world, probe, check) = setup();
+    let members: mlua::Table = lua.load(r#"return {{"IsA","Function"},{"Clone","Function"},{"GetTouchingParts","Function"}}"#).eval().unwrap();
+    let report: mlua::Table = probe.call(("Part", false, members.clone(), check.clone())).unwrap();
+    assert!(report.is_empty());
+    // Exercise a real fallback without assuming any particular API stays missing.
+    let fallback = super::reflection::member_fallback(
+        &lua, &world, "ws", "IsA", mlua::Error::RuntimeError("unavailable in snapshot".into()),
+    ).unwrap();
+    let mlua::Value::Function(fallback) = fallback else { panic!("expected stand-in") };
+    assert!(check.call::<bool>(fallback.clone()).unwrap());
+    let check_fallback = lua.create_function(move |lua, _: mlua::Function| Ok(super::reflection::is_stand_in(lua, &fallback))).unwrap();
+    let report: mlua::Table = probe.call(("Part", false, members, check_fallback)).unwrap();
+    assert!(report.get::<String>("IsA").unwrap().contains("reflection stand-in"));
+    let f: mlua::Function = lua.load("return Instance.new('Part').IsA").eval().unwrap();
+    assert!(!check.call::<bool>(f).unwrap());
+}
+
+#[test]
+#[ignore]
+fn api_probe() {
+    let (lua, _world, probe, check) = setup();
 
     let dump = dump();
     let mut report = serde_json::Map::new();
     let (mut classes, mut uncreatable, mut members, mut broken) = (0, 0, 0, 0);
     let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
+    let mut stand_ins = 0usize;
+    let mut probe_errors = 0usize;
     for (class, service, list) in plan(&dump) {
         classes += 1;
         members += list.len();
@@ -121,9 +148,11 @@ fn api_probe() {
             pair.set(2, kind.as_str()).unwrap();
             table.set(i + 1, pair).unwrap();
         }
-        let result: mlua::Table = match probe.call((class.as_str(), service, table)) {
+        let result: mlua::Table = match probe.call((class.as_str(), service, table, check.clone())) {
             Ok(t) => t,
             Err(e) => {
+                probe_errors += 1;
+                broken += list.len();
                 report.insert(class.clone(), json!({"__probe": e.to_string()}));
                 continue;
             }
@@ -136,6 +165,7 @@ fn api_probe() {
                 broken += list.len();
             } else {
                 broken += 1;
+                if v.contains("reflection stand-in") { stand_ins += 1; }
                 *by_kind.entry(v.split(':').next().unwrap_or("").to_owned()).or_default() += 1;
             }
             failures.insert(k, Json::String(v.chars().take(200).collect()));
@@ -146,7 +176,8 @@ fn api_probe() {
         // Keep each class's leftovers from piling up.
         let _ = lua.gc_collect();
     }
-    let summary = json!({"classes":classes,"uncreatable":uncreatable,"members":members,"broken":broken,"broken_by_kind":by_kind});
+    let summary = json!({"classes":classes,"uncreatable":uncreatable,"members":members,"broken":broken,"broken_by_kind":by_kind,
+        "method_stand_ins":stand_ins,"probe_errors":probe_errors,"check":"surface only; behavior not exercised"});
     let out = std::env::var("ROVE_PROBE_OUT").unwrap_or_else(|_| format!("{}/artifacts/api-probe.json", std::env::var("HOME").unwrap()));
     std::fs::write(&out, serde_json::to_string_pretty(&json!({"summary":summary,"failures":report})).unwrap()).unwrap();
     println!("API PROBE {summary}\nreport: {out}");
