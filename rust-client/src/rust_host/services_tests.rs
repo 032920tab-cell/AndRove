@@ -2279,6 +2279,52 @@ fn render_steps_bind_and_unbind_keep_projected_run_service_unmaterialized() {
 }
 
 #[test]
+fn teleport_arrival_is_distinct_from_outgoing_gui_and_local_setting_changes() {
+    let (lua, world) = setup();
+    let incoming = world::create_instance(&lua, &world, "ScreenGui", None).unwrap();
+    let id = world::instance_id(&incoming).unwrap();
+    world.borrow_mut().snapshot["client_api"] = json!({"teleportArrival":{
+        "guiId":id, "data":{"from":"hub","levels":[3,4]},
+        "settings":{"music":false,"theme":{"name":"blue"}}
+    }});
+    lua.globals().set("incoming", incoming).unwrap();
+    lua.load(r#"
+        local ts=game:GetService("TeleportService")
+        assert(ts:GetArrivingTeleportGui()==incoming)
+        ts:SetTeleportGui(game.TaggedPart)
+        assert(ts:GetTeleportGui()==game.TaggedPart and ts:GetArrivingTeleportGui()==incoming)
+        local data=ts:GetLocalPlayerTeleportData()
+        data.levels[1]=9
+        assert(ts:GetLocalPlayerTeleportData().levels[1]==3)
+        assert(ts:GetTeleportSetting("music")==false)
+        ts:GetTeleportSetting("theme").name="red"
+        assert(ts:GetTeleportSetting("theme").name=="blue")
+        ts:SetTeleportSetting("theme",nil)
+        assert(ts:GetTeleportSetting("theme")==nil)
+        incoming:Destroy()
+        assert(ts:GetArrivingTeleportGui()==nil)
+        ts:Teleport(123,nil,{from="outgoing"})
+        assert(ts:GetLocalPlayerTeleportData().from=="hub")
+    "#).exec().unwrap();
+}
+
+#[test]
+fn teleport_arrival_rejects_non_gui_nodes_and_oversize_values() {
+    let (lua, world) = setup();
+    let oversized = "x".repeat(65537);
+    world.borrow_mut().snapshot["client_api"] = json!({"teleportArrival":{
+        "guiId":"part", "data":oversized, "settings":{"large":oversized,"ok":5}
+    }});
+    lua.load(r#"
+        local ts=game:GetService("TeleportService")
+        assert(ts:GetArrivingTeleportGui()==nil)
+        assert(ts:GetLocalPlayerTeleportData()==nil)
+        assert(ts:GetTeleportSetting("large")==nil)
+        assert(ts:GetTeleportSetting("ok")==5)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn teleport_service_auto_provisions_records_bounded_requests_options_settings_gui_and_fires_on_teleport() {
     use super::scheduler;
     use std::time::{Duration, Instant};

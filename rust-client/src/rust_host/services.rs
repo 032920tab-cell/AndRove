@@ -229,6 +229,8 @@ type SoundServiceStates =
 #[derive(Default)]
 struct TeleportServiceState {
     settings: HashMap<String, Json>,
+    arriving_gui: Option<String>,
+    arrival_data: Option<Json>,
     teleport_gui: Option<String>,
     local_teleport_data: Option<Json>,
     options_data: HashMap<String, Json>,
@@ -534,6 +536,34 @@ fn with_sound_service_state<R>(
     f(state)
 }
 
+impl TeleportServiceState {
+    fn from_arrival(lua: &Lua, ctx: &WorldRef) -> Self {
+        let mut state = Self::default();
+        let supplied = ctx.borrow().snapshot["client_api"].get("teleportArrival").cloned();
+        let arrival = supplied.or_else(|| super::client_data::lookup(lua, "teleportArrival", None, None));
+        let bounded = |v: &Json| serde_json::to_vec(v).is_ok_and(|s| s.len() <= MAX_TELEPORT_DATA_BYTES);
+        if let Some(Json::Object(mut row)) = arrival {
+            state.arriving_gui = row.get("guiId").and_then(Json::as_str)
+                .filter(|s| !s.is_empty() && s.len() <= MAX_TELEPORT_KEY_BYTES)
+                .map(str::to_owned);
+            state.arrival_data = Some(row.remove("data").filter(&bounded).unwrap_or(Json::Null));
+            if let Some(Json::Object(settings)) = row.remove("settings") {
+                for (key, value) in settings {
+                    if state.settings.len() == MAX_TELEPORT_SETTINGS { break; }
+                    if !key.is_empty() && key.len() <= MAX_TELEPORT_KEY_BYTES && !key.contains('\0')
+                        && !value.is_null() && bounded(&value) {
+                        state.settings.insert(key, value);
+                    }
+                }
+            }
+        }
+        if let Some(data) = ctx.borrow().snapshot.get("teleport_data").filter(|v| !v.is_null() && bounded(v)) {
+            state.arrival_data = Some(data.clone());
+        }
+        state
+    }
+}
+
 fn with_teleport_service_state<R>(
     lua: &Lua,
     ctx: &WorldRef,
@@ -558,7 +588,7 @@ fn with_teleport_service_state<R>(
     }
     let (_, state) = states
         .entry(key)
-        .or_insert_with(|| (weak, TeleportServiceState::default()));
+        .or_insert_with(|| (weak, TeleportServiceState::from_arrival(lua, ctx)));
     f(state)
 }
 
@@ -2053,12 +2083,6 @@ fn players_thumbnail(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> m
         None => lua.create_string(format!("rbxthumb://type={image}&id={user}&w={pixels}&h={pixels}"))?,
     };
     Ok(MultiValue::from_vec(vec![Value::String(uri), Value::Boolean(ready)]))
-}
-
-/// TeleportService:GetArrivingTeleportGui(): the gui a teleport brought along
-/// (Roblox, checked: nil when the player didn't arrive by teleport).
-fn tp_get_arriving_gui(_: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
-    Ok(MultiValue::from_vec(vec![Value::Nil]))
 }
 
 #[path = "localization_contents.rs"]
@@ -6109,6 +6133,7 @@ method_wrapper!(
 );
 method_wrapper!(tp_set_gui, teleport_service_method, "SetTeleportGui");
 method_wrapper!(tp_get_gui, teleport_service_method, "GetTeleportGui");
+method_wrapper!(tp_get_arriving_gui, teleport_service_method, "GetArrivingTeleportGui");
 method_wrapper!(
     tp_opts_set_data,
     teleport_options_method,
@@ -6939,14 +6964,7 @@ fn teleport_service_method(
                 ));
             }
             let stored = with_teleport_service_state(lua, ctx, |state| {
-                state.local_teleport_data.clone()
-            })
-            .or_else(|| {
-                ctx.borrow()
-                    .snapshot
-                    .get("teleport_data")
-                    .filter(|v| !v.is_null())
-                    .cloned()
+                state.arrival_data.as_ref().or(state.local_teleport_data.as_ref()).cloned()
             });
             match stored {
                 Some(json_val) => out.push_back(values::from_json(lua, &json_val)?),
@@ -7021,6 +7039,20 @@ fn teleport_service_method(
             let gui_id = teleport_optional_gui_arg(ctx, values.first(), "SetTeleportGui")?;
             with_teleport_service_state(lua, ctx, |state| {
                 state.teleport_gui = gui_id;
+            });
+        }
+        "GetArrivingTeleportGui" => {
+            if !values.is_empty() {
+                return Err(mlua::Error::runtime("GetArrivingTeleportGui takes no arguments"));
+            }
+            let gui = with_teleport_service_state(lua, ctx, |state| state.arriving_gui.clone());
+            let live = gui.filter(|gid| {
+                let w = ctx.borrow();
+                w.nodes.is_live(gid) && w.nodes.class_name(gid) == Some("ScreenGui")
+            });
+            out.push_back(match live {
+                Some(gid) => world::instance(lua, ctx, &gid)?,
+                None => Value::Nil,
             });
         }
         "GetTeleportGui" => {

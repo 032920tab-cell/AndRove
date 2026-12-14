@@ -34,6 +34,9 @@ pub trait Provider: 'static {
     /// `playerLocales` maps decimal user IDs to locale tags. `translations`
     /// uses a lowercase locale and a "key:..." or "source:..." subkey.
     /// Return a string or a map keyed by instance path ("" for default).
+    /// Unkeyed teleportArrival is read once per world. Supply only client-
+    /// visible data: {guiId: local ScreenGui node ID, data: teleport value,
+    /// settings: map of values carried into this experience}.
     fn lookup(&self, query: Query<'_>) -> Option<Value>;
 }
 struct Installed(Box<dyn Provider>);
@@ -104,6 +107,7 @@ pub(super) fn lookup(
         | "productInfo"
         | "friendsWhoPlayed"
         | "joinData"
+        | "teleportArrival"
         | "deviceCamera"
         | "profile"
         | "userInfo"

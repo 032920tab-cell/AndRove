@@ -54,6 +54,38 @@ impl headless_luau::rust_host::client_data::Provider for LocalCatalog {
 }
 
 #[test]
+fn arrival_provider_seeds_only_the_current_world_once() {
+    let mut initial = snapshot();
+    initial["nodes"].as_array_mut().unwrap().push(json!({
+        "id":"arrival","name":"Landing","class_name":"ScreenGui"
+    }));
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    let data = json!({"teleportArrival":{
+        "guiId":"arrival","data":{"level":3},"settings":{"volume":0.25}
+    }});
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(data)))).unwrap();
+    run(&mut vm, r#"
+        local ts=game:GetService("TeleportService")
+        assert(ts:GetArrivingTeleportGui().Name=="Landing")
+        assert(ts:GetLocalPlayerTeleportData().level==3)
+        assert(ts:GetTeleportSetting("volume")==.25)
+        ts:SetTeleportSetting("volume",.5)
+    "#);
+    vm.set_client_data_provider(None).unwrap();
+    run(&mut vm, r#"
+        local ts=game:GetService("TeleportService")
+        assert(ts:GetLocalPlayerTeleportData().level==3)
+        assert(ts:GetTeleportSetting("volume")==.5)
+    "#);
+    let mut other = Runtime::new(snapshot(), 32).unwrap();
+    run(&mut other, r#"
+        local ts=game:GetService("TeleportService")
+        assert(ts:GetArrivingTeleportGui()==nil)
+        assert(ts:GetLocalPlayerTeleportData()==nil and ts:GetTeleportSetting("volume")==nil)
+    "#);
+}
+
+#[test]
 fn locale_provider_selects_players_contexts_and_live_translation_updates() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     let data = json!({
