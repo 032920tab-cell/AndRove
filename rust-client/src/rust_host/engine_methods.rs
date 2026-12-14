@@ -6,9 +6,100 @@ use super::{
 };
 use mlua::{Function, Lua, MultiValue, Result, Table, Value};
 
+// Keep payloads in Lua user values so cycles between callbacks and their
+// containing service results can be collected by the VM.
+struct ServiceObject;
+impl mlua::UserData for ServiceObject {
+    fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field("__type", "Object");
+    }
+    fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_function(
+            mlua::MetaMethod::Index,
+            |_, (object, key): (mlua::AnyUserData, String)| {
+                object.user_value::<Table>()?.raw_get::<Value>(key)
+            },
+        );
+        methods.add_meta_function(
+            mlua::MetaMethod::ToString,
+            |_, object: mlua::AnyUserData| {
+                object.user_value::<Table>()?.raw_get::<String>("ClassName")
+            },
+        );
+    }
+}
+fn make_object(lua: &Lua, data: Table) -> Result<mlua::AnyUserData> {
+    let object = lua.create_userdata(ServiceObject)?;
+    data.set_readonly(true);
+    object.set_user_value(data)?;
+    Ok(object)
+}
+fn run_tests(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<Value>> {
+    library(lua, ctx, "Rove.Testing", include_str!("testing.luau"))?.raw_get(key)
+}
+
 type Methods = &'static [(&'static str, &'static [&'static str])];
 
 pub(super) fn install(ctx: &WorldRef) {
+    for key in ["TestCount", "WarnCount", "ErrorCount"] {
+        world::register_class_keyed_getter(ctx, "TestService", key, |_, ctx, id, key| {
+            let count = world::stored_property(ctx, id, key)
+                .and_then(|v| v.as_f64())
+                .unwrap_or_default();
+            Ok(Some(Value::Integer(count as _)))
+        });
+    }
+    world::register_class_keyed_getter(ctx, "TestService", "RunTestsAsync", run_tests);
+    world::register_class_keyed_getter(ctx, "TestService", "Enabled", |_, ctx, id, _| {
+        // The local runner is available offline. Honor an explicit session
+        // setting, and leave testing disabled for an ordinary live client.
+        let enabled = world::stored_property(ctx, id, "Enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| {
+                ctx.borrow()
+                    .snapshot
+                    .get("job_id")
+                    .and_then(|v| v.as_str())
+                    .is_none_or(str::is_empty)
+            });
+        Ok(Some(Value::Boolean(enabled)))
+    });
+    local_methods(
+        ctx,
+        "Rove.Testing",
+        include_str!("testing.luau"),
+        &[(
+            "TestService",
+            &[
+                "Check",
+                "Checkpoint",
+                "Done",
+                "Error",
+                "Fail",
+                "FetchTestControlsAsync",
+                "GetTestControlSchema",
+                "GetTestControls",
+                "ListTests",
+                "RegisterSuite",
+                "RegisterTest",
+                "RequestValidationAsync",
+                "Require",
+                "ResetTestControl",
+                "ResetTestRegistry",
+                "ScopeTime",
+                "SetTestControl",
+                "SignalProfilingCapture",
+                "SignalProfilingStart",
+                "SignalProfilingStop",
+                "StartTestSession",
+                "StopTestSession",
+                "TakeSnapshot",
+                "Warn",
+                "getTestSessionProviderStats",
+                "isFeatureEnabled",
+            ],
+        )],
+    );
     local_methods(
         ctx,
         "Rove.Controls",
@@ -173,10 +264,13 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
         let local = ctx.borrow().nodes.get(&id).is_some_and(|n| !n.server_owned);
         Ok(local)
     })?;
-    let table: Table = lua
-        .load(source)
-        .set_name(slot)
-        .call((fire, set, local, state))?;
+    let table: Table = lua.load(source).set_name(slot).call((
+        fire,
+        set,
+        local,
+        state,
+        lua.create_function(make_object)?,
+    ))?;
     lua.set_named_registry_value(slot, &table)?;
     Ok(table)
 }

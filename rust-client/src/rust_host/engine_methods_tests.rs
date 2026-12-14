@@ -247,7 +247,7 @@ fn controller_chat_and_vr_round_trips() -> Result<()> {
 
 #[test]
 fn reflection_lists_declared_and_inherited_signatures() -> Result<()> {
-    let (lua,_world)=setup()?;
+    let (lua, _world) = setup()?;
     lua.load(r#"
         local r=game:GetService("ReflectionService")
         local function find(list,name)
@@ -263,4 +263,79 @@ fn reflection_lists_declared_and_inherited_signatures() -> Result<()> {
         assert(find(r:GetMethodsOfClass("Player"),"RequestStreamAroundAsync").CanYield)
         assert(not pcall(r.GetMethodsOfClass,r,"Part",{Security=42}))
     "#).exec()
+}
+
+#[test]
+fn registry_runs_real_callbacks_and_reports_checks() -> Result<()> {
+    let (lua, _world) = setup()?;
+    lua.load(r#"
+        local ts=game:GetService("TestService")
+        assert(ts.Enabled)
+        local s=ts:RegisterSuite("Math",{Tags={"quick"},TimeoutSec=1})
+        assert(ts:RegisterSuite("Math")==s and typeof(s)=="Object")
+        local case=s:RegisterTest("sum",function(t,ctx) t:Check(1+1,2) end)
+        assert(case.TimeoutSec==1 and case:GetTestTags()[1]=="quick")
+        s:RegisterTest("err",function(t) t:Require(3,4,"bad"); error("not reached") end)
+        ts:RegisterTest("omit",function(t,c) c:Skip("no fixture") end)
+        ts:RegisterTest("panic",function(t) error("intentional") end)
+        assert(#ts:ListTests()==4 and not pcall(s.RegisterTest,s,"sum",function() end))
+        local r=ts:RunTestsAsync({IncludeTags={"quick"}})
+        assert(r.Total==2 and r.Status==Enum.TestRunStatus.Fail and r.Passed==1 and r.Failed==1)
+        local bad=r:GetTests()[2]
+        assert(bad.FailedChecks==1 and bad:GetFailures()[1]:GetActual()==3 and bad.UncaughtError=="")
+        local all=ts:RunTestsAsync()
+        assert(all.Skipped==1 and all.Failed==2 and all:GetTests()[4].UncaughtError:find("intentional"))
+        assert(not pcall(ts.RunTestsAsync,ts,{IncludeTags={}}))
+        assert(ts:RunTestsAsync({TestId=case.TestId}).Passed==1)
+        ts:ResetTestRegistry()
+        assert(#ts:ListTests()==0 and not pcall(s.RegisterTest,s,"stale",function() end))
+        ts:Check(false,"first")
+        ts:Warn(false,"warning")
+        assert(ts.TestCount==1 and ts.ErrorCount==1 and ts.WarnCount==1)
+    "#).exec()
+}
+
+#[test]
+fn test_runner_allows_yielding_and_stops_waiters() -> Result<()> {
+    let (lua, _world) = setup()?;
+    let s = scheduler_for(&lua)?;
+    lua.load(
+        r#"
+        local ts=game:GetService("TestService")
+        local function run()
+            ts:RegisterTest("yield",function(t)
+                task.wait()
+                t:Check(1,1)
+                assert(not pcall(ts.ResetTestRegistry,ts))
+            end)
+            ts:RegisterTest("wait",function() task.wait(50); stuck=true end,{TimeoutSec=0.000001})
+            asyncResult=ts:RunTestsAsync()
+        end
+        task.spawn(run)
+    "#,
+    )
+    .exec()?;
+    for _ in 0..12 {
+        let report = scheduler::step(
+            &lua,
+            &s,
+            Instant::now() + Duration::from_millis(25),
+            Duration::from_millis(80),
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        if lua
+            .globals()
+            .get::<Option<mlua::AnyUserData>>("asyncResult")?
+            .is_some()
+        {
+            break;
+        }
+    }
+    lua.load(
+        r#"
+        assert(asyncResult and asyncResult.Passed==1 and asyncResult.Failed==1)
+        assert(asyncResult:GetTests()[2].Status==Enum.TestCaseStatus.TimedOut and not stuck)
+    "#,
+    )
+    .exec()
 }
