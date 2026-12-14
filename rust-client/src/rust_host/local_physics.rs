@@ -6974,6 +6974,74 @@ mod tests {
     }
 
     #[test]
+    fn shared_rigid_socket_merges_all_incoming_bodies_once() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            local function cube(x,v)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one*2
+                p.Position=Vector3.new(x,40,0)
+                p.AssemblyLinearVelocity=Vector3.xAxis*v
+                return p
+            end
+            local a,b,c=cube(-2,3),cube(0,6),cube(2,12)
+            local s=Instance.new("Attachment")
+            for _,p in {a,c} do
+                local t=Instance.new("Attachment",p)
+                t.Position=-Vector3.xAxis*p.Position.X
+                local w=Instance.new("RigidConstraint",workspace)
+                w.Attachment0=s; w.Attachment1=t
+            end
+            s.Parent=b
+            for _,p in {a,b,c} do
+                assert(p.AssemblyLinearVelocity==Vector3.xAxis*7,tostring(p.AssemblyLinearVelocity))
+            end
+            b.AssemblyAngularVelocity=Vector3.zAxis*3
+            s.Parent=nil
+            assert(a.AssemblyLinearVelocity==Vector3.new(7,-6,0))
+            assert(c.AssemblyLinearVelocity==Vector3.new(7,6,0))
+            s.Parent=b
+            assert(math.abs(b.AssemblyAngularVelocity.Z-3)<1e-5)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn rigid_socket_parent_changes_transfer_motion() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            for i=1,4 do
+                local function cube(x)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.one*2
+                    p.Position=Vector3.new(x,i*30,0)
+                    return p
+                end
+                local a,b,c=cube(-1),cube(1),cube(-1)
+                local s=Instance.new("Attachment",a)
+                local t=Instance.new("Attachment",b)
+                t.Position=-Vector3.xAxis*2
+                local w=Instance.new("RigidConstraint",workspace)
+                w.Attachment0=s; w.Attachment1=t
+                a.AssemblyAngularVelocity=Vector3.zAxis*4
+                a.AssemblyLinearVelocity=Vector3.xAxis*6
+                if i==1 then s:Destroy()
+                elseif i==2 then s.Parent=nil
+                elseif i==3 then s.Parent=c
+                else s.Parent=nil; s.Parent=c end
+                assert(a.AssemblyLinearVelocity==Vector3.new(6,-4,0),i..": "..tostring(a.AssemblyLinearVelocity))
+                if i<=2 then
+                    assert(b.AssemblyLinearVelocity==Vector3.new(6,4,0))
+                else
+                    for _,p in {b,c} do
+                        assert(p.AssemblyLinearVelocity==Vector3.new(3,2,0),i..": "..tostring(p.AssemblyLinearVelocity))
+                        assert(math.abs(p.AssemblyAngularVelocity.Z-2)<1e-5,tostring(p.AssemblyAngularVelocity))
+                    end
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn moving_weld_rewire_matches_release_then_reconnect() {
         let (lua, _ctx, _sched) = setup_world(vec![]);
         lua.load(r#"

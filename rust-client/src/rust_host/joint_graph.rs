@@ -1385,11 +1385,21 @@ impl Graph {
         sockets: &HashSet<String>,
         out: &mut HashSet<String, impl std::hash::BuildHasher>,
     ) {
+        self.socket_targets(ctx, sockets, out, true);
+    }
+
+    pub(crate) fn socket_targets(
+        &self,
+        ctx: &WorldRef,
+        sockets: &HashSet<String>,
+        out: &mut HashSet<String, impl std::hash::BuildHasher>,
+        active_only: bool,
+    ) {
         let w = ctx.borrow();
         // The reverse index can retain old dependencies after a rewire. Check
         // the current paths so editing a detached bone cannot drive its old rig.
         let mut add = |edge: &Edge| {
-            if !edge.active || !edge.rigid || !socket_joint(&edge.class) || out.contains(&edge.id) {
+            if (active_only && !edge.active) || !edge.rigid || !socket_joint(&edge.class) || out.contains(&edge.id) {
                 return;
             }
             for key in ["Attachment0", "Attachment1"] {

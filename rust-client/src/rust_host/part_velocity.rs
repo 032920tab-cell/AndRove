@@ -396,10 +396,20 @@ impl JoinMotion {
         let id = edge.a.as_deref()?;
         let members = graph.connected(id, true).ok()?;
         let root = mass_assembly_root(ctx, &members, id).ok()?;
-        let (mass, combined) = assembly_inertia::component(ctx, id, &members, &root).ok()?;
+        Self::combine(ctx, id, &members, root, self.0)
+    }
+
+    fn combine(
+        ctx: &WorldRef,
+        id: &str,
+        members: &[String],
+        root: String,
+        bodies: impl IntoIterator<Item = IncomingBody>,
+    ) -> Option<(String, [f64; 3], [f64; 3])> {
+        let (mass, combined) = assembly_inertia::component(ctx, id, members, &root).ok()?;
         let mut p = [0.; 3];
         let mut l = [0.; 3];
-        for body in self.0 {
+        for body in bodies {
             // A massless root contributes inertia only while it remains root.
             if body.massless_root.as_ref().is_some_and(|id| id != &root) {
                 continue;
@@ -423,7 +433,15 @@ impl JoinMotion {
     }
 
     pub(crate) fn apply(self, lua: &Lua, ctx: &WorldRef, joint: &str) -> mlua::Result<()> {
-        if let Some((root, linear, angular)) = self.resolve(ctx, joint) {
+        Self::publish(lua, ctx, self.resolve(ctx, joint))
+    }
+
+    fn publish(
+        lua: &Lua,
+        ctx: &WorldRef,
+        motion: Option<(String, [f64; 3], [f64; 3])>,
+    ) -> mlua::Result<()> {
+        if let Some((root, linear, angular)) = motion {
             world::set_assembly_velocity(
                 lua,
                 ctx,
@@ -465,13 +483,17 @@ impl SplitMotion {
     }
 
     pub(crate) fn from_part(ctx: &WorldRef, id: &str, prior: &[Self]) -> Option<Self> {
+        Self::sample(ctx, id, prior, false)
+    }
+
+    fn sample(ctx: &WorldRef, id: &str, prior: &[Self], include_resting: bool) -> Option<Self> {
         if ctx.borrow().nodes.server_owned(id) != Some(false)
             || prior.iter().any(|motion| motion.parts.contains(id))
         {
             return None;
         }
         let members = mass_assembly_members(ctx, id).ok()?;
-        if members.is_empty() {
+        if members.is_empty() && !include_resting {
             return None;
         }
         if members
@@ -482,7 +504,10 @@ impl SplitMotion {
         }
         let root = mass_assembly_root(ctx, &members, id).ok()?;
         let angular = current_motion_or_zero(ctx, &root, "AssemblyAngularVelocity").ok()?;
-        if angular == [0.; 3] {
+        if !include_resting && angular == [0.; 3] {
+            return None;
+        }
+        if include_resting && part_mass_properties::anchored(ctx, &root).ok()? {
             return None;
         }
         let linear = current_motion_or_zero(ctx, &root, "AssemblyLinearVelocity").ok()?;
@@ -533,6 +558,115 @@ impl SplitMotion {
                     json!({"$vector3":v}),
                 )?;
             }
+        }
+        Ok(())
+    }
+}
+
+/// A single socket parent edit may simultaneously detach and attach many
+/// rigid links. Intersect the old and new components to count each piece once.
+pub(crate) struct SocketMotion(Vec<SplitMotion>);
+
+impl SocketMotion {
+    pub(crate) fn capture(ctx: &WorldRef, id: &str, parent: &Json) -> Option<Self> {
+        use crate::rust_host::joint_graph::{Graph, Scope};
+        if ctx
+            .borrow()
+            .nodes
+            .class_count(&["RigidConstraint", "AnimationConstraint"])
+            == 0
+        {
+            return None;
+        }
+        let graph = Graph::build(ctx, Scope::Rigid).ok()?;
+        let mut joints = std::collections::HashSet::<String>::new();
+        graph.socket_targets(ctx, &[id.to_owned()].into(), &mut joints, false);
+        if joints.is_empty() {
+            return None;
+        }
+        let mut bodies = Vec::new();
+        let mut add = |part: &str| {
+            if let Some(body) = SplitMotion::sample(ctx, part, &bodies, true) {
+                bodies.push(body);
+            }
+        };
+        for joint in joints {
+            if ctx.borrow().nodes.server_owned(&joint) != Some(false) {
+                continue;
+            }
+            let edge = graph.edge(&joint)?;
+            for part in edge.a.iter().chain(&edge.b) {
+                add(part);
+            }
+        }
+        let mut next = world::ref_id(parent);
+        for _ in 0..256 {
+            let Some(p) = next else { break };
+            if world::is_a(ctx, &p, "BasePart") {
+                add(&p);
+                break;
+            }
+            next = ctx.borrow().nodes.live_parent(&p);
+        }
+        bodies
+            .iter()
+            .any(|b| b.linear != [0.; 3] || b.angular != [0.; 3])
+            .then_some(Self(bodies))
+    }
+
+    fn resolve(
+        &self,
+        ctx: &WorldRef,
+        id: &str,
+        members: &[String],
+    ) -> Option<(String, [f64; 3], [f64; 3])> {
+        let mut incoming = Vec::new();
+        let mut count = 0;
+        for old in &self.0 {
+            let mut group = members
+                .iter()
+                .map(String::as_str)
+                .chain(std::iter::once(id))
+                .filter(|p| old.parts.contains(*p));
+            let Some(first) = group.next() else { continue };
+            let rest: Vec<_> = group.map(str::to_owned).collect();
+            if rest.len() == members.len() && old.parts.len() == members.len() + 1 {
+                return None;
+            }
+            count += 1 + rest.len();
+            let root = mass_assembly_root(ctx, &rest, first).ok()?;
+            let (mass, inertia) = assembly_inertia::component(ctx, first, &rest, &root).ok()?;
+            let massless_root = world::get_property(ctx, &root, "Massless")
+                .ok()?
+                .as_bool()?
+                .then_some(root);
+            incoming.push(IncomingBody {
+                massless_root,
+                mass,
+                center: inertia.center,
+                linear: point_velocity(old.linear, old.angular, sub3(inertia.center, old.center)),
+                spin: assembly_inertia::multiply(inertia.tensor, old.angular),
+            });
+        }
+        // Never overwrite mixed ownership or anchored assemblies.
+        if count != members.len() + 1 {
+            return None;
+        }
+        let root = mass_assembly_root(ctx, members, id).ok()?;
+        JoinMotion::combine(ctx, id, members, root, incoming)
+    }
+
+    pub(crate) fn apply(self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+        let mut pending: std::collections::BTreeSet<_> =
+            self.0.iter().flat_map(|b| b.parts.iter()).collect();
+        while let Some(id) = pending.pop_first() {
+            let Ok(members) = mass_assembly_members(ctx, id) else {
+                continue;
+            };
+            for member in &members {
+                pending.remove(member);
+            }
+            JoinMotion::publish(lua, ctx, self.resolve(ctx, id, &members))?;
         }
         Ok(())
     }

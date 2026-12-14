@@ -20,7 +20,7 @@ mod terrain_materials;
 pub(super) mod assembly_inertia;
 #[path = "part_velocity.rs"]
 mod part_velocity;
-pub(crate) use part_velocity::{current_motion_or_zero, JoinMotion, SplitMotion};
+pub(crate) use part_velocity::{current_motion_or_zero, JoinMotion, SocketMotion, SplitMotion};
 #[path = "part_grounded.rs"]
 mod part_grounded;
 #[path = "part_mass_properties.rs"]

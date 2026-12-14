@@ -5889,6 +5889,11 @@ fn set_property_value_watched(
     };
     let wiring = super::audio_wiring::before_edit(lua, ctx, class.as_deref(), key);
     let old_value = get_property(ctx, id, key).ok();
+    let socket = if key=="Parent" && old_value.as_ref()!=Some(&value)
+        && matches!(class.as_deref(),Some("Attachment"|"Bone"))
+        && ctx.borrow().nodes.server_owned(id)==Some(false) {
+        super::geometry::SocketMotion::capture(ctx,id,&value)
+    } else {None};
     let (split, join) = if matches!(key, "Enabled" | "IsKinematic" | "Parent" | "Part0" | "Part1" | "Attachment0" | "Attachment1")
         && class.as_deref().is_some_and(super::joint_graph::rigid_class)
         && old_value.as_ref() != Some(&value)
@@ -6097,6 +6102,7 @@ fn set_property_value_watched(
     if let Some(motion) = join {
         motion.apply(lua, ctx, id)?;
     }
+    if let Some(motion)=socket {motion.apply(lua,ctx)?;}
     if changed && matches!(key, "Name" | "Parent") {
         resolve_instance_handle_waiters(lua, ctx)?;
     }
@@ -7837,9 +7843,14 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
     };
     super::lifecycle::destroy_script_instances(lua, &script_ids)?;
     let mut splits = Vec::new();
+    let mut sockets = std::collections::HashSet::new();
     for id in &selected {
         let w = ctx.borrow();
         if w.nodes.server_owned(id) != Some(false) { continue; }
+        if matches!(w.nodes.class_name(id), Some("Attachment"|"Bone")) {
+            sockets.insert(id.clone());
+            continue;
+        }
         let joint = w.nodes.class_name(id).is_some_and(super::joint_graph::rigid_class);
         // A part can be removed while its welds live elsewhere. Avoid
         // building the graph for stationary parts or unrelated instances.
@@ -7856,6 +7867,18 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
         };
         if let Some(motion) = motion {
             splits.push(motion);
+        }
+    }
+    if !sockets.is_empty() && ctx.borrow().nodes.class_count(&["RigidConstraint","AnimationConstraint"])>0 {
+        use super::joint_graph::{Graph, Scope};
+        if let Ok(graph)=Graph::build(ctx,Scope::Rigid) {
+            let mut joints=std::collections::HashSet::<String>::new();
+            graph.add_socket_targets(ctx,&sockets,&mut joints);
+            for joint in joints {
+                if let Some(motion)=super::geometry::SplitMotion::capture(ctx,&joint,&splits) {
+                    splits.push(motion);
+                }
+            }
         }
     }
     // Preserve the old ancestry until every descendant's removal event has
