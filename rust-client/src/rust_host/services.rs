@@ -4034,12 +4034,6 @@ fn user_service_method(
         }
     }
 
-    let mut known_players = HashMap::new();
-    for &uid in &requested {
-        if let Some(row) = super::client_data::user_info(lua, ctx, uid) {
-            known_players.insert(uid, (row.username, row.display, row.verified));
-        }
-    }
     let players_service = {
         let world = ctx.borrow();
         world
@@ -4051,60 +4045,17 @@ fn user_service_method(
             .cloned()
             .or_else(|| world.nodes.first_live_id_of_class("Players"))
     };
-    if let Some(players_id) = players_service.filter(|_| known_players.len() < requested.len()) {
-        for child in world::children(ctx, &players_id) {
-            let username = {
-                let world = ctx.borrow();
-                if world.nodes.class_name(&child) != Some("Player") || !world.nodes.is_live(&child)
-                {
-                    continue;
-                }
-                world
-                    .nodes
-                    .header_name(&child)
-                    .map(std::borrow::Cow::into_owned)
-                    .unwrap_or_default()
-            };
-            let Some(uid) = world::get_property(ctx, &child, "UserId")
-                .ok()
-                .and_then(|v| {
-                    v.as_i64().or_else(|| {
-                        v.as_f64()
-                            .filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0)
-                            .map(|n| n as i64)
-                    })
-                })
-                .filter(|uid| *uid >= 0)
-            else {
-                continue;
-            };
-            if !seen_ids.contains(&uid) || known_players.contains_key(&uid) {
-                continue;
-            }
-            let display_name = world::get_property(ctx, &child, "DisplayName")
-                .ok()
-                .and_then(|v| v.as_str().filter(|s| !s.is_empty()).map(ToOwned::to_owned))
-                .unwrap_or_else(|| username.clone());
-            let verified = world::get_property(ctx, &child, "HasVerifiedBadge")
-                .ok()
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            known_players
-                .entry(uid)
-                .or_insert((username, display_name, verified));
-        }
-    }
-
+    let known_players = super::client_data::profiles(lua, ctx, requested.iter().copied(), players_service.as_deref());
     let result = lua.create_table()?;
     let mut out_idx = 0usize;
     for uid in requested {
-        if let Some((username, display_name, has_verified_badge)) = known_players.get(&uid) {
+        if let Some(profile) = known_players.get(&uid) {
             out_idx += 1;
             let entry = lua.create_table_with_capacity(0, 4)?;
             entry.raw_set("Id", uid)?;
-            entry.raw_set("Username", username.as_str())?;
-            entry.raw_set("DisplayName", display_name.as_str())?;
-            entry.raw_set("HasVerifiedBadge", *has_verified_badge)?;
+            entry.raw_set("Username", profile.username.as_str())?;
+            entry.raw_set("DisplayName", profile.display.as_str())?;
+            entry.raw_set("HasVerifiedBadge", profile.verified)?;
             result.raw_set(out_idx, entry)?;
         }
     }

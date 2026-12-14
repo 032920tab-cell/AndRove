@@ -165,7 +165,11 @@ pub(super) fn user_info(lua: &Lua, ctx: &super::world::WorldRef, uid: i64) -> Op
         return None;
     }
     let row = keyed_record(lua, ctx, "userInfo", &uid.to_string())?;
-    let (username, display) = profile_names(&row, uid)?;
+    parse_profile(&row, uid)
+}
+
+fn parse_profile(row: &Value, uid: i64) -> Option<UserInfo> {
+    let (username, display) = profile_names(row, uid)?;
     Some(UserInfo {
         username: username.to_owned(),
         display: display.to_owned(),
@@ -174,6 +178,87 @@ pub(super) fn user_info(lua: &Lua, ctx: &super::world::WorldRef, uid: i64) -> Op
             .and_then(Value::as_bool)
             .unwrap_or(false),
     })
+}
+
+// Resolve each requested ID once. Only absent records may use roster data;
+// an explicit null or malformed host record is never a request for fallback.
+pub(super) fn profiles(
+    lua: &Lua,
+    ctx: &super::world::WorldRef,
+    ids: impl IntoIterator<Item = i64>,
+    players: Option<&str>,
+) -> std::collections::HashMap<i64, UserInfo> {
+    use super::world;
+    use std::collections::{HashMap, HashSet};
+    let mut out = HashMap::new();
+    let mut missing = HashSet::new();
+    for uid in ids {
+        if uid <= 0 {
+            continue;
+        }
+        match keyed_record(lua, ctx, "userInfo", &uid.to_string()) {
+            Some(row) => {
+                if let Some(profile) = parse_profile(&row, uid) {
+                    out.insert(uid, profile);
+                }
+            }
+            None => {
+                missing.insert(uid);
+            }
+        }
+    }
+    let Some(players) = players.filter(|_| !missing.is_empty()) else {
+        return out;
+    };
+    let mut roster = HashMap::new();
+    for child in world::children(ctx, players) {
+        {
+            let w = ctx.borrow();
+            if !w.nodes.is_live(&child) || w.nodes.class_name(&child) != Some("Player") {
+                continue;
+            }
+        }
+        let uid = super::services::player_user_id(ctx, &child);
+        if missing.contains(&uid) {
+            roster
+                .entry(uid)
+                .and_modify(|v| *v = None)
+                .or_insert(Some(child));
+        }
+    }
+    for (uid, child) in roster {
+        let Some(child) = child else { continue };
+        let Some(username) = ctx
+            .borrow()
+            .nodes
+            .header_name(&child)
+            .filter(|n| !n.is_empty() && n.len() <= 64)
+            .map(|n| n.into_owned())
+        else {
+            continue;
+        };
+        let display = world::get_property(ctx, &child, "DisplayName")
+            .ok()
+            .and_then(|v| {
+                v.as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 256)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| username.clone());
+        let verified = world::get_property(ctx, &child, "HasVerifiedBadge")
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        out.insert(
+            uid,
+            UserInfo {
+                username,
+                display,
+                verified,
+            },
+        );
+    }
+    out
 }
 
 fn profile_names(row: &Value, uid: i64) -> Option<(&str, &str)> {

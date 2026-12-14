@@ -846,6 +846,35 @@ fn host_pages_keep_independent_cursors_and_filter_experience_records() {
 }
 
 #[test]
+fn bulk_profiles_and_id_only_friend_pages_respect_host_masks() {
+    let mut initial = snapshot();
+    for (id,uid) in [("Blue",7),("Red",8),("Green",9),("TwinA",10),("TwinB",10)] {
+        initial["nodes"].as_array_mut().unwrap().push(json!({
+            "class_name":"Player","id":id,"name":id,"parent":"players",
+            "properties":{"UserId":uid,"DisplayName":format!("{id} Sky"),"HasVerifiedBadge":true}
+        }));
+    }
+    initial["client_api"]["friendPages"]=json!({"4":[8,9,7,10,7]});
+    initial["client_api"]["userInfo"]=json!({"8":null,"9":{"Id":99,"Username":"Wrong"}});
+    let mut vm=Runtime::new(initial,32).unwrap();
+    run(&mut vm,r#"
+        local rows=game:GetService("UserService"):GetUserInfosByUserIdsAsync({8,9,7,10,7})
+        assert(#rows==1,tostring(#rows))
+        assert(rows[1].Id==7 and rows[1].DisplayName=="Blue Sky" and rows[1].HasVerifiedBadge)
+        oldFriends=game.Players:GetFriendsAsync(4)
+        local page=oldFriends:GetCurrentPage()
+        assert(#page==1 and page[1].Id==7 and page[1].DisplayName=="Blue Sky")
+        assert(page[1].HasVerifiedBadge==nil)
+    "#);
+    vm.patch_client_data(json!({"userInfo":{"7":{"Username":"NewBlue"}}})).unwrap();
+    run(&mut vm,r#"
+        local page=game.Players:GetFriendsAsync(4):GetCurrentPage()
+        assert(#page==3 and page[1].Id==8 and page[2].Id==9 and page[3].Username=="NewBlue")
+        assert(oldFriends:GetCurrentPage()[1].Username=="Blue")
+    "#);
+}
+
+#[test]
 fn offline_player_directory_uses_current_roster_and_profile_precedence() {
     let mut initial = snapshot();
     initial["nodes"].as_array_mut().unwrap().extend([

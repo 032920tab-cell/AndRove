@@ -117,13 +117,23 @@ pub(super) fn contains_friend(lua: &Lua, ctx: &WorldRef, uid: i64, target: i64) 
 pub(super) fn friends(
     lua: &Lua,
     ctx: &WorldRef,
-    _: &str,
+    players: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
     let id = nonnegative_i64_arg(args.front(), "GetFriendsAsync", "userId")?;
     let mut pages = LocalPages::empty("FriendPages");
+    let rows = rows(lua, ctx, "friendPages", id)?;
     let mut seen = std::collections::HashSet::new();
-    for row in rows(lua, ctx, "friendPages", id)? {
+    let direct = |row: &Json| row["Username"].as_str().is_some_and(|s| !s.is_empty());
+    let missing = rows
+        .iter()
+        .filter(|row| !direct(row))
+        .filter_map(friend_id)
+        .filter(|uid| *uid != id && seen.insert(*uid));
+    let roster = (ctx.borrow().snapshot["offline_sandbox"] == true).then_some(players);
+    let profiles = client_data::profiles(lua, ctx, missing, roster);
+    seen.clear();
+    for row in rows {
         let Some(uid) = friend_id(&row) else {
             continue;
         };
@@ -137,7 +147,7 @@ pub(super) fn friends(
                 .unwrap_or(name);
             json!({"Id":uid,"Username":name,"DisplayName":display})
         } else {
-            let Some(profile) = client_data::user_info(lua, ctx, uid) else {
+            let Some(profile) = profiles.get(&uid) else {
                 continue;
             };
             json!({"Id":uid,"Username":profile.username,"DisplayName":profile.display})
