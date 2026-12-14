@@ -178,7 +178,7 @@ impl MovingMeshes {
 }
 
 impl SimulatedAssembly {
-    fn local_geometry(
+    pub(super) fn local_geometry(
         &self,
         ctx: &world::WorldRef,
         id: &str,
@@ -197,7 +197,7 @@ impl SimulatedAssembly {
     }
 }
 
-fn relative_to(part: &Solid, other: &Solid) -> Solid {
+pub(super) fn relative_to(part: &Solid, other: &Solid) -> Solid {
     let inverse = transpose_mat(&part.rotation);
     Solid {
         position: mul_mat_vec(&inverse, sub3(other.position, part.position)),

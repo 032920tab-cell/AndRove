@@ -3496,7 +3496,7 @@ fn swept_trigger_contacts(
                 if rotating && col.shape & precise::MESH != 0 {
                     if !col.can_touch || !area.overlaps(&col.bounds,TOUCH_MARGIN) { return; }
                     if let Some(mesh) = scene.mesh(ctx,col) {
-                        if spin::sensor_mesh(body,member,&mesh) {
+                        if spin::sensor_mesh(body,member,&mesh,None) {
                             insert_ordered_pair(contacts,member.id,&col.id);
                         }
                         return;
@@ -3505,7 +3505,7 @@ fn swept_trigger_contacts(
                 if rotating && col.shape & precise::MESH == 0 {
                     if col.can_touch && area.overlaps(&col.bounds,TOUCH_MARGIN)
                         && precise::posed(ctx,&col.id,col.shape,col.bounds)
-                            .is_some_and(|p|spin::sensor_fixed(body,member,p)) {
+                            .is_some_and(|p|spin::sensor_fixed(ctx,body,member,p)) {
                         insert_ordered_pair(contacts,member.id,&col.id);
                     }
                     return;
@@ -3525,7 +3525,7 @@ fn swept_trigger_contacts(
             passive.visit(area, |id, bounds| {
                 if rotating {
                     if area.overlaps(&bounds,TOUCH_MARGIN) && precise::stationary(ctx,id)
-                        .is_some_and(|p|spin::sensor_fixed(body,member,p)) {
+                        .is_some_and(|p|spin::sensor_fixed(ctx,body,member,p)) {
                         insert_ordered_pair(contacts,member.id,id);
                     }
                     return contacts.len()<MAX_ACTIVE_TOUCHES;
@@ -9641,6 +9641,59 @@ mod tests {
             drop(0,true)
             drop(2,false)
         "#).exec().unwrap()
+    }
+
+    #[test]
+    fn rotating_mesh_distinguishes_inner_gap_from_swept_solid() {
+        let (lua, _ctx, sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local g=game:GetService("GeometryService")
+            hits={}
+            for i,r in {1,4,1,4,1,4,1,4,1,4,1,4} do
+                local center=Vector3.yAxis*(i*40)
+                local model=Instance.new("Model")
+                for _,x in {-4,4} do
+                    local p=Instance.new("Part",model)
+                    p.Anchored=true
+                    p.Size=Vector3.new(2,.5,.5)
+                    p.Position=center+Vector3.xAxis*x
+                end
+                local mesh=g:BakeToMeshAsync(model)
+                mesh.Anchored=false
+                mesh.Parent=workspace
+                local root=mesh
+                if i>4 then
+                    root=Instance.new("Part",workspace)
+                    root.Size=Vector3.one
+                    root.Position=center+Vector3.zAxis*3
+                    root.RootPriority=100
+                    mesh.Massless=true
+                    local weld=Instance.new("WeldConstraint",root)
+                    weld.Part0=root; weld.Part1=mesh
+                end
+                local post=Instance.new("Part",workspace)
+                post.Anchored=true
+                post.CanCollide=i%4==1 or i%4==2
+                post.Size=Vector3.one*.25
+                local travel=if i>8 then Vector3.zAxis*6 else Vector3.zero
+                post.Position=center+Vector3.new(1,1,0).Unit*r+travel*.5
+                post.Touched:Connect(function(p) if p==mesh then hits[i]=true end end)
+                local omega=Vector3.zAxis*math.pi*30
+                root.AssemblyLinearVelocity=travel*60
+                root.AssemblyAngularVelocity=omega
+                workspace:StepPhysics(1/60,{root})
+                if r==1 or not post.CanCollide then
+                    assert((root.AssemblyAngularVelocity-omega).Magnitude<.01,i..": false impact")
+                    assert((root.AssemblyLinearVelocity-travel*60).Magnitude<.01)
+                else
+                    assert((root.AssemblyLinearVelocity-travel*60).Magnitude>.1,i..": missed impact")
+                end
+            end
+        "#).exec().unwrap();
+        let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+        assert!(result.errors.is_empty());
+        lua.load("for i=1,12 do assert((hits[i]==true)==(i%2==0),tostring(i)) end").exec().unwrap();
     }
 
     #[test]
