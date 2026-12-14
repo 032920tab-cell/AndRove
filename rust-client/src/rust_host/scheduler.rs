@@ -1123,6 +1123,18 @@ pub fn set_thread_identity(lua: &Lua, identity: i64) -> Result<()> {
     Ok(())
 }
 
+/// Mark the just-queued thread, not the sender or the connection's creator.
+/// The task retains its mode across waits; synchronize() changes just that task.
+pub(super) fn start_parallel(lua: &Lua, thread: &Thread) -> Result<()> {
+    let scheduler = lua.app_data_ref::<SchedulerRef>()
+        .ok_or_else(|| mlua::Error::RuntimeError("scheduler is not installed".into()))?;
+    let mut state = scheduler.borrow_mut();
+    let task = state.tasks.get_mut(&thread_key(thread))
+        .ok_or_else(|| mlua::Error::RuntimeError("missing queued Actor callback".into()))?;
+    task.parallel = true;
+    Ok(())
+}
+
 /// Whether the current coroutine is in the desynchronized (parallel) execution state.
 pub fn is_parallel(lua: &Lua) -> bool {
     let current = lua.current_thread();

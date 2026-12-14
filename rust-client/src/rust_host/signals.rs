@@ -147,6 +147,7 @@ struct ConnectionRecord {
     connected: bool,
     enabled: bool,
     once: bool,
+    parallel: bool,
     owner: Option<Box<str>>,
     native: bool,
     /// Cleared on Disconnect, so deliveries already queued for this
@@ -155,7 +156,7 @@ struct ConnectionRecord {
 }
 
 enum Delivery {
-    Callback(Function, Option<Thread>, Rc<Cell<bool>>),
+    Callback(Function, Option<Thread>, Rc<Cell<bool>>, bool),
     Waiter(Thread),
 }
 
@@ -753,6 +754,7 @@ pub(crate) fn connect_managed(
         connected: true,
         enabled: true,
         once,
+        parallel: false,
         owner: Some(owner.into_boxed_str()),
         native: false,
         gate,
@@ -814,6 +816,7 @@ pub fn connect_native(
         connected: true,
         enabled: true,
         once: false,
+        parallel: false,
         owner: Some(owner_str.into_boxed_str()),
         native: true,
         gate: None,
@@ -1100,7 +1103,7 @@ pub fn fire(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) ->
                 }
                 if let Some(callback) = record.callback.clone() {
                     let gate = record.delivery_gate();
-                    deliveries.push(Delivery::Callback(callback, record.creator_thread.clone(), gate));
+                    deliveries.push(Delivery::Callback(callback, record.creator_thread.clone(), gate, record.parallel));
                 } else if let Some(thread) = record.waiter.take() {
                     record.connected = false;
                     deliveries.push(Delivery::Waiter(thread));
@@ -1127,7 +1130,7 @@ pub fn fire(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) ->
     let mut warned = false;
     for delivery in deliveries {
         match delivery {
-            Delivery::Callback(callback, creator_thread, gate) => {
+            Delivery::Callback(callback, creator_thread, gate, parallel) => {
                 if depth > scheduler::MAX_REENTRY_DEPTH {
                     if !warned {
                         warned = true;
@@ -1140,7 +1143,7 @@ pub fn fire(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) ->
                     }
                     continue;
                 }
-                scheduler::enqueue_gated(
+                let thread = scheduler::enqueue_gated(
                     lua,
                     callback,
                     args.clone(),
@@ -1148,6 +1151,9 @@ pub fn fire(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) ->
                     gate,
                     depth,
                 )?;
+                if parallel {
+                    scheduler::start_parallel(lua, &thread)?;
+                }
             }
             Delivery::Waiter(thread) => {
                 if scheduler::is_waiting(lua, &thread) {
@@ -1255,7 +1261,7 @@ fn deliver_firesignal(lua: &Lua, hub: &SignalHubRef, kref: SignalKeyRef<'_>, arg
                 }
                 if let Some(callback) = record.callback.clone() {
                     let gate = record.delivery_gate();
-                    deliveries.push(Delivery::Callback(callback, record.creator_thread.clone(), gate));
+                    deliveries.push(Delivery::Callback(callback, record.creator_thread.clone(), gate, record.parallel));
                 } else if let Some(thread) = record.waiter.take() {
                     record.connected = false;
                     deliveries.push(Delivery::Waiter(thread));
@@ -1274,8 +1280,11 @@ fn deliver_firesignal(lua: &Lua, hub: &SignalHubRef, kref: SignalKeyRef<'_>, arg
     }
     for delivery in deliveries {
         match delivery {
-            Delivery::Callback(callback, creator_thread, gate) => {
-                scheduler::enqueue_gated(lua, callback, args.clone(), creator_thread.as_ref(), gate, scheduler::current_depth(lua) + 1)?;
+            Delivery::Callback(callback, creator_thread, gate, parallel) => {
+                let thread = scheduler::enqueue_gated(lua, callback, args.clone(), creator_thread.as_ref(), gate, scheduler::current_depth(lua) + 1)?;
+                if parallel {
+                    scheduler::start_parallel(lua, &thread)?;
+                }
             }
             Delivery::Waiter(thread) => {
                 if scheduler::is_waiting(lua, &thread) {
@@ -1366,6 +1375,7 @@ fn register_waiter(lua: &Lua, key: SignalKey, hub: Weak<RefCell<SignalHub>>) -> 
             connected: true,
             enabled: true,
             once: false,
+            parallel: false,
             owner: None,
             native: false,
             gate: None,
@@ -1423,7 +1433,7 @@ impl UserData for SignalHandle {
                         if let Some(world) = world.upgrade() {
                             world::watch_property_signal(lua, &world, &signal_key.1, &signal_key.2)?;
                         }
-                        lua.create_userdata(connect_to(lua, &hub, &signal_key, callback, once)?)
+                        lua.create_userdata(connect_to(lua, &hub, &signal_key, callback, once, name == "ConnectParallel")?)
                     })?;
                     Ok(Value::Function(named_native(lua, f, &key)?))
                 }
@@ -1530,12 +1540,29 @@ fn named_native(lua: &Lua, f: Function, name: &str) -> Result<Function> {
     Ok(f)
 }
 
+/// Bind an engine event using the same lifetime, ownership and disconnect
+/// gates as signal:Connect, without compiling a Lua connector for every call.
+pub(super) fn connect_callback(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    name: &str,
+    callback: Function,
+    parallel: bool,
+) -> Result<Value> {
+    let hub = app_hub(lua)?;
+    let key = make_signal_key(ctx, id, name);
+    let connection = connect_to(lua, &hub, &key, Some(callback), false, parallel)?;
+    Ok(Value::UserData(lua.create_userdata(connection)?))
+}
+
 fn connect_to(
     lua: &Lua,
     hub: &SignalHubRef,
     key: &SignalKey,
     callback: Option<Function>,
     once: bool,
+    parallel: bool,
 ) -> Result<ConnectionHandle> {
     let mut state = hub.borrow_mut();
     state.prune_ref(lua, key_ref(key));
@@ -1560,6 +1587,7 @@ fn connect_to(
         connected: true,
         enabled: true,
         once,
+        parallel,
         owner: None,
         native: false,
         gate: Some(gate.clone()),

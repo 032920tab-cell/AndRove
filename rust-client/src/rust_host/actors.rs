@@ -1,8 +1,8 @@
 //! In-process Actor VMs and data-only message routing.
 //!
 //! Each Actor owns a separate Luau state and world fork. The runtime advances
-//! those states serially under one shared time budget; Parallel callbacks are
-//! rejected until Luau parallel scheduling exists.
+//! those states cooperatively under one shared time budget. Parallel bindings
+//! enter the actor's desynchronized phase, not a second host OS thread.
 
 use super::{
     integrity, scheduler,
@@ -801,6 +801,25 @@ fn bind_to_message(
     actor: &str,
     args: MultiValue,
 ) -> Result<MultiValue> {
+    bind_message(lua, world, actor, args, false)
+}
+
+fn bind_to_message_parallel(
+    lua: &Lua,
+    world: &WorldRef,
+    actor: &str,
+    args: MultiValue,
+) -> Result<MultiValue> {
+    bind_message(lua, world, actor, args, true)
+}
+
+fn bind_message(
+    lua: &Lua,
+    world: &WorldRef,
+    actor: &str,
+    args: MultiValue,
+    parallel: bool,
+) -> Result<MultiValue> {
     let context = context(lua)?;
     if context.actor_id.as_deref() != Some(actor) {
         return Err(error(
@@ -821,25 +840,10 @@ fn bind_to_message(
     if args.len() != 2 {
         return Err(error("Actor:BindToMessage expects topic and callback"));
     }
-    let signal = signals::signal(lua, world, actor, &signal_key(&topic))?;
-    let connector: Function = lua
-        .load("return function(signal, callback) return signal:Connect(callback) end")
-        .eval()?;
-    let connection: Value = connector.call((signal, callback))?;
+    let connection = signals::connect_callback(lua, world, actor, &signal_key(&topic), callback, parallel)?;
     let mut result = MultiValue::new();
     result.push_back(connection);
     Ok(result)
-}
-
-fn bind_to_message_parallel(
-    _lua: &Lua,
-    _world: &WorldRef,
-    _actor: &str,
-    _args: MultiValue,
-) -> Result<MultiValue> {
-    Err(error(
-        "BindToMessageParallel requires a parallel Luau scheduler, which is unsupported",
-    ))
 }
 
 fn signal_key(topic: &[u8]) -> String {
@@ -2188,7 +2192,7 @@ pub fn queue_handle(root_lua: &Lua) -> Result<ActorQueueHandle> {
 }
 
 /// Reconcile Actor instances, deliver ready messages, then step each isolated
-/// VM serially within `budget`. No OS threads or fake parallel callbacks.
+/// VM cooperatively within `budget`. No cross-thread access to Luau states.
 pub fn step(
     root_lua: &Lua,
     root_world: &WorldRef,

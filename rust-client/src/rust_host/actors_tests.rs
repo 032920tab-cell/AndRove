@@ -179,7 +179,7 @@ fn actor_status_reports_its_vm_generation_and_real_integrity_counters() {
 }
 
 #[test]
-fn messages_accept_functions_reject_cycles_and_parallel_binding() {
+fn messages_accept_functions_reject_cycles_and_accept_parallel_binding() {
     let (root, world, pool) = setup();
     ensure_actor(&root, &world, &pool, "worker").unwrap();
     let function_result: bool = root
@@ -201,7 +201,57 @@ fn messages_accept_functions_reject_cycles_and_parallel_binding() {
         .load("local a=workspace:FindFirstChild('worker'); local ok=pcall(function() a:BindToMessageParallel('x',function() end) end); return ok")
         .eval()
         .unwrap();
-    assert!(!parallel);
+    assert!(parallel);
+}
+
+#[test]
+fn parallel_message_and_event_bindings_are_per_task_and_disconnectable() {
+    let (root, world, pool) = setup();
+    start_source(&root, &world, &pool, "worker", "=parallel-messages", r#"
+        local who=workspace.worker
+        local e=Instance.new("BindableEvent")
+        local n=0
+        e.Event:ConnectParallel(function(i)
+            assert(isparallel() and i==42)
+            task.synchronize()
+            assert(not isparallel())
+            print("event-ready")
+        end)
+        who:BindToMessage("both",function(v)
+            assert(not isparallel())
+            print("serial",v)
+        end)
+        local c
+        c=who:BindToMessageParallel("both",function(i)
+            assert(isparallel() and i==42)
+            n+=1
+            assert(n==1 and c.Connected)
+            assert(not pcall(function() who.Name="unsafe" end))
+            task.wait(0)
+            assert(isparallel())
+            task.synchronize()
+            assert(not isparallel())
+            who.Name="worker"
+            c:Disconnect()
+            e:Fire(i)
+            print("parallel-ready")
+        end)
+        assert(not pcall(function()workspace.other:BindToMessageParallel("x",function()end)end))
+    "#, Duration::from_secs(1)).unwrap();
+    advance(&root, &world, &pool);
+    let mut log = String::new();
+    for n in [42, 71] {
+        root.load(format!("workspace.worker:SendMessage('both',{n})")).exec().unwrap();
+        for _ in 0..5 {
+            let step = advance(&root, &world, &pool);
+            for row in step.as_array().unwrap() {
+                log.push_str(row["output"].as_str().unwrap_or(""));
+            }
+        }
+    }
+    for word in ["parallel-ready", "event-ready", "serial 42", "serial 71"] {
+        assert_eq!(log.matches(word).count(), 1, "{word}: {log}");
+    }
 }
 
 #[test]

@@ -8700,6 +8700,13 @@ impl UserData for InstanceHandle {
             |lua, this, (raw_key, value): (mlua::LuaString, Value)| {
                 let raw_key = raw_key.to_str()?;
                 let raw_key: &str = &raw_key;
+                // A desynchronized Actor may read instances, but must resume
+                // in serial context before writing their properties.
+                if uses_actor_namespace(&this.ctx()?) && super::scheduler::is_parallel(lua) {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "The property {raw_key} is not safe to write in parallel"
+                    )));
+                }
                 match raw_key {
                     "Parent" => return this.set_parent(lua, value),
                     "Name" => return this.set_name(lua, value),
