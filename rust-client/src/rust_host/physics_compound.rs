@@ -908,6 +908,7 @@ impl TerrainSweep<'_> {
             if budget == 0 {
                 break;
             }
+            let mut can_touch = None;
             for (min, max, material, slot) in
                 geometry::terrain_solid_aabb_near(ctx, Some(tid), q_min, q_max, budget)
             {
@@ -921,7 +922,8 @@ impl TerrainSweep<'_> {
                 );
                 if self.seen.insert(cell_key) {
                     let surface = terrain_surface(self.slots, tid, material, slot);
-                    self.cells.push(StaticCollider::voxel(tid, Aabb3 { min, max }, surface));
+                    let touch = *can_touch.get_or_insert_with(|| read_bool(ctx, tid, "CanTouch") != Some(false));
+                    self.cells.push(StaticCollider::voxel(tid, Aabb3 { min, max }, surface, touch));
                     if self.seen.len() >= MAX_TERRAIN_CELLS {
                         break;
                     }

@@ -279,7 +279,7 @@ mod tests {
             swept_trigger_contacts(
                 &ctx,
                 &bodies,
-                &Scene::default(),
+                Colliders { scene: &Scene::default(), terrain: &[] },
                 &Passives::default(),
                 &mut crossings,
                 &mut blocks,

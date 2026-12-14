@@ -6173,22 +6173,37 @@ pub(crate) mod terrain_voxels {
         if limit == 0 {
             return Vec::new();
         }
+        let mut out = Vec::new();
+        any_solid_cell(ctx, terrain_id, query_min, query_max, |min, max, material, slot| {
+            out.push((min, max, material, slot));
+            out.len() >= limit
+        });
+        out
+    }
+
+    pub(crate) fn any_solid_cell(
+        ctx: &WorldRef,
+        terrain_id: Option<&str>,
+        query_min: [f64; 3],
+        query_max: [f64; 3],
+        mut matches: impl FnMut([f64; 3], [f64; 3], i32, u8) -> bool,
+    ) -> bool {
         let key = Rc::as_ptr(ctx) as usize;
         TERRAIN_STORE.with(|store| {
             let guard = store.borrow();
             let Some(entry) = guard.get(&key) else {
-                return Vec::new();
+                return false;
             };
             if entry.uid != ctx.borrow().uid
                 || entry.world.strong_count() == 0 || !std::ptr::eq(entry.world.as_ptr(), Rc::as_ptr(ctx))
             {
-                return Vec::new();
+                return false;
             }
-            let mut out = Vec::new();
-            let mut collect_from = |grid: &TerrainGrid| -> bool {
-                if grid.water.only_water(grid.len()) || out.len() >= limit {
-                    return out.len() >= limit;
+            let collect_from = |grid: &TerrainGrid| -> bool {
+                if grid.water.only_water(grid.len()) {
+                    return false;
                 }
+                let mut found = false;
                 for_each_cell_in_grid_aabb(grid, query_min, query_max, |cell, voxel| {
                     if voxel.occupancy > 0
                         && voxel.material != MATERIAL_AIR
@@ -6201,27 +6216,20 @@ pub(crate) mod terrain_voxels {
                         ];
                         let max = [min[0] + CELL_SIZE, min[1] + voxel.solid_height(), min[2] + CELL_SIZE];
                         if max[1] < query_min[1] { return true; }
-                        out.push((min, max, voxel.material, voxel.custom_slot));
-                        if out.len() >= limit {
+                        if matches(min, max, voxel.material, voxel.custom_slot) {
+                            found = true;
                             return false;
                         }
                     }
                     true
                 });
-                out.len() >= limit
+                found
             };
             if let Some(tid) = terrain_id {
-                if let Some(grid) = entry.grids.get(tid) {
-                    let _ = collect_from(grid);
-                }
+                entry.grids.get(tid).is_some_and(collect_from)
             } else {
-                for grid in entry.grids.values() {
-                    if collect_from(grid) {
-                        break;
-                    }
-                }
+                entry.grids.values().any(collect_from)
             }
-            out
         })
     }
 
