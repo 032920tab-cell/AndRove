@@ -5075,13 +5075,13 @@ fn mass_getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<O
     Ok(None)
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct GroupRow {
     id: u8,
     mask: u32,
     name: String,
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct GroupTable {
     rows: Vec<GroupRow>,
     complete: bool,
@@ -5305,7 +5305,15 @@ pub(super) struct PhysicsGroups {
     table: Rc<GroupTable>,
 }
 
+// Retain only immutable rows in the sleep tracker, never the world itself.
+#[derive(Default, PartialEq)]
+pub(super) struct GroupRules(Option<Rc<GroupTable>>, bool);
+
 impl PhysicsGroups {
+    pub(super) fn rules(groups: Option<&Self>, filter_touches: bool) -> GroupRules {
+        GroupRules(groups.map(|g| g.table.clone()), filter_touches)
+    }
+
     pub(super) fn read(ctx: &WorldRef, root: &str) -> Option<Self> {
         let table = query_groups(&ctx.borrow(), root).ok()?;
         let used = table.rows.iter().fold(0u32, |bits, r| bits | (1 << r.id));

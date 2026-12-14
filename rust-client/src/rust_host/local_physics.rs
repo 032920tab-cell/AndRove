@@ -188,6 +188,7 @@ struct LocalPhysicsState {
     sleeping: HashMap<String, SleepingBody>,
     sleeping_groups: compound::SleepingGroups,
     sleep_cursor: Option<(u64, u64)>,
+    sleep_rules: geometry::GroupRules,
     water: physics_water::Watch,
     wind: air::Watch,
     #[cfg(test)]
@@ -785,6 +786,7 @@ impl LocalPhysicsState {
         self.water = physics_water::Watch::default();
         self.wind = air::Watch::default();
         self.sleep_cursor = None;
+        self.sleep_rules = geometry::GroupRules::default();
         self.active_humanoids.clear();
         self.local_owned_humanoids.clear();
         self.active_touches.clear();
@@ -1037,8 +1039,13 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
             scan.root.as_ref() == workspace && scan.stamp.get().1 == state.idle_header_epoch
                 && scan.current(&w)
         });
+    let mut workspace_changed = false;
     let known = state.sleep_cursor.is_some_and(|cursor| {
         w.nodes.changes_since(cursor, |id| {
+            if id == workspace {
+                workspace_changed = true;
+                return;
+            }
             // Ignore GUI, value and other unrelated writes without copying
             // their ids. An unavailable header might mean a removed floor.
             if !changed.contains(id) {
@@ -1055,6 +1062,10 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
         })
     });
     state.sleep_cursor = Some(w.nodes.sync_cursor());
+    // Matrix edits can remove support without touching either part. Only
+    // invalidate the sleep graph when the rules themselves changed.
+    let known = known && (!workspace_changed ||
+        state.sleep_rules == CollisionFilter::read(ctx, workspace).rules());
     let mut wake = HashSet::new();
     state.sleeping_groups.disturb(&w, &changed, &mut wake, &mut state.active_roots);
     if known && same_hierarchy && changed.is_empty() && wake.is_empty() {
@@ -2261,6 +2272,19 @@ impl Excluded<'_> {
 }
 
 impl CollisionFilter {
+    fn read(ctx: &world::WorldRef, root: &str) -> Self {
+        let groups = geometry::PhysicsGroups::read(ctx, root);
+        Self {
+            filter_touches: groups.is_some() && read_bool(ctx, root, "TouchesUseCollisionGroups") == Some(true),
+            groups,
+            ..Default::default()
+        }
+    }
+
+    fn rules(&self) -> geometry::GroupRules {
+        geometry::PhysicsGroups::rules(self.groups.as_ref(), self.filter_touches)
+    }
+
     fn is_empty(&self) -> bool {
         self.groups.is_none() && self.pairs.is_empty()
     }
@@ -2379,12 +2403,7 @@ fn run_simulation(
     let mut has_drives = false;
     let mut drive_references = 0;
     let mut joints = Vec::new();
-    let groups = geometry::PhysicsGroups::read(ctx, world_root_id);
-    let mut no_collide = CollisionFilter {
-        filter_touches: groups.is_some() && read_bool(ctx, world_root_id, "TouchesUseCollisionGroups") == Some(true),
-        groups,
-        ..Default::default()
-    };
+    let mut no_collide = CollisionFilter::read(ctx, world_root_id);
     let mut mech_woken_parts = HashSet::<String>::new();
     let mut has_positions = false;
 
@@ -3289,6 +3308,7 @@ fn run_simulation(
         let mut st = state_rc.borrow_mut();
         let w = ctx.borrow();
         st.sleep_cursor = Some(w.nodes.sync_cursor());
+        st.sleep_rules = no_collide.rules();
         if !explicit_call {
             // The solver's own writeback is already reflected in the contacts.
             // Record this before dispatch so callback edits still wake it.
@@ -7796,6 +7816,73 @@ mod tests {
             a:Destroy()
             assert(#floor:GetTouchingParts() == 0 and #a:GetTouchingParts() == 0)
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn sleeping_sensor_pair_reacts_to_touch_filter_changes() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        world::set_engine_property(&ctx,"ws","CollisionGroups",json!("Default^0^1\\Ghost^1^2"),None).unwrap();
+        world::set_engine_property(&ctx,"ws","TouchesUseCollisionGroups",json!(false),None).unwrap();
+        lua.load(r#"
+            local sensor=Instance.new("Part",workspace)
+            sensor.Anchored=true
+            sensor.CanCollide=false
+            sensor.CollisionGroup="Ghost"
+            sensor.Size=Vector3.one*4
+            sensor.Position=Vector3.yAxis
+            local box=Instance.new("Part",workspace)
+            box.Size=Vector3.one*2
+            box.Position=Vector3.yAxis*4
+            box.AssemblyLinearVelocity=-Vector3.yAxis
+            events={}
+            sensor.Touched:Connect(function(p) if p==box then table.insert(events,"enter") end end)
+            sensor.TouchEnded:Connect(function(p) if p==box then table.insert(events,"exit") end end)
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,40,1./60.);
+        assert_eq!(ensure_state(&lua).borrow().sleeping.len(),1);
+        for enabled in [true,false] {
+            world::set_engine_property(&ctx,"ws","TouchesUseCollisionGroups",json!(enabled),None).unwrap();
+            pump_frames(&lua,&ctx,&sched,3,1./60.);
+        }
+        let events:String=lua.load("return table.concat(events,',')").eval().unwrap();
+        assert_eq!(events,"enter,exit,enter");
+    }
+
+    #[test]
+    fn sleeping_support_rechecks_workspace_collision_rules() {
+        for matrix_change in [false,true] {
+            let (lua, ctx, sched) = setup_world(Vec::new());
+            world::set_engine_property(&ctx,"ws","CollisionGroups",
+                json!("Default^0^3\\Shelf^1^3\\Ghost^2^4"),None).unwrap();
+            lua.load(r#"
+                shelf=Instance.new("Part",workspace)
+                shelf.Anchored=true
+                shelf.CanTouch=false
+                shelf.Size=Vector3.new(10,2,10)
+                shelf.Position=Vector3.yAxis*8
+                shelf.CollisionGroup="Shelf"
+                box=Instance.new("Part",workspace)
+                box.Size=Vector3.one*2
+                box.Position=Vector3.yAxis*14
+                box.AssemblyLinearVelocity=-Vector3.yAxis
+            "#).exec().unwrap();
+            pump_frames(&lua,&ctx,&sched,40,1./60.);
+            lua.load("assert(math.abs(box.Position.Y-10)<.01)").exec().unwrap();
+            let state=ensure_state(&lua);
+            assert_eq!(state.borrow().sleeping.len(),1);
+            let runs=state.borrow().runs;
+            world::set_engine_property(&ctx,"ws","DistributedGameTime",json!(5.),None).unwrap();
+            pump_frames(&lua,&ctx,&sched,2,1./60.);
+            assert_eq!(state.borrow().runs,runs);
+            if matrix_change {
+                world::set_engine_property(&ctx,"ws","CollisionGroups",
+                    json!("Default^0^1\\Shelf^1^2\\Ghost^2^4"),None).unwrap();
+            } else {
+                lua.load("shelf.CollisionGroup='Ghost'").exec().unwrap();
+            }
+            pump_frames(&lua,&ctx,&sched,40,1./60.);
+            lua.load("assert(math.abs(box.Position.Y-1)<.01,tostring(box.Position))").exec().unwrap();
+        }
     }
 
     #[test]
