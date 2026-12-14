@@ -7007,16 +7007,77 @@ mod tests {
                     assert(p.AssemblyLinearVelocity==Vector3.new(1,1,0))
                     assert(math.abs(p.AssemblyAngularVelocity.Z-2)<1e-5,tostring(p.AssemblyAngularVelocity))
                 end
+                local inherited=a:GetVelocityAtPosition(a.Position)
                 weld.Enabled=false
                 b.AssemblyLinearVelocity=Vector3.zero
                 b.AssemblyAngularVelocity=Vector3.zero
-                assert(a.AssemblyLinearVelocity==Vector3.new(1,1,0))
+                assert((a.AssemblyLinearVelocity-inherited).Magnitude<1e-5)
                 assert(math.abs(a.AssemblyAngularVelocity.Z-2)<1e-5)
             end
         "#).exec().unwrap();
         let report = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         lua.load("checkWeld()").exec().unwrap();
+    }
+
+    #[test]
+    fn deleting_spinning_middle_part_releases_both_sides() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            local function part(x)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one*2
+                p.Position=Vector3.new(x,50,0)
+                return p
+            end
+            local a,b,c=part(-2),part(0),part(2)
+            for _,side in {a,c} do
+                local w=Instance.new("WeldConstraint",workspace)
+                w.Part0=b; w.Part1=side
+            end
+            b.AssemblyAngularVelocity=Vector3.zAxis*3
+            b:Destroy()
+            assert(a.AssemblyLinearVelocity.Y==-6,tostring(a.AssemblyLinearVelocity))
+            assert(c.AssemblyLinearVelocity.Y==6,tostring(c.AssemblyLinearVelocity))
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn spinning_weld_split_preserves_each_fragments_point_velocity() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            for i=1,5 do
+                local function part(x)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.one*2
+                    p.Position=Vector3.new(x,i*20,0)
+                    return p
+                end
+                local function weld(a,b)
+                    local w=Instance.new("WeldConstraint",a)
+                    w.Part0=a; w.Part1=b
+                    return w
+                end
+                local a,b,c=part(-2),part(0),part(2)
+                local cut=weld(a,b)
+                weld(b,c)
+                local extra=weld(a,c)
+                a.AssemblyLinearVelocity=Vector3.new(3,4,5)
+                a.AssemblyAngularVelocity=Vector3.new(0,2,3)
+                extra:Destroy()
+                assert(b.AssemblyLinearVelocity==Vector3.new(3,4,5))
+                if i==1 then cut.Enabled=false
+                elseif i==2 then cut:Destroy()
+                elseif i==3 then cut.Part0=nil
+                elseif i==4 then cut.Part1=nil
+                else cut.Parent=nil end
+                assert(a.AssemblyLinearVelocity==Vector3.new(3,-2,9),i..": "..tostring(a.AssemblyLinearVelocity))
+                for _,p in {b,c} do
+                    assert(p.AssemblyLinearVelocity==Vector3.new(3,7,3),i..": "..tostring(p.AssemblyLinearVelocity))
+                    assert(p.AssemblyAngularVelocity==Vector3.new(0,2,3))
+                end
+            end
+        "#).exec().unwrap();
     }
 
     #[test]

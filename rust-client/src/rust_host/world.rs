@@ -5889,6 +5889,15 @@ fn set_property_value_watched(
     };
     let wiring = super::audio_wiring::before_edit(lua, ctx, class.as_deref(), key);
     let old_value = get_property(ctx, id, key).ok();
+    let split = if matches!(key, "Enabled" | "IsKinematic" | "Parent" | "Part0" | "Part1" | "Attachment0" | "Attachment1")
+        && class.as_deref().is_some_and(super::joint_graph::rigid_class)
+        && old_value.as_ref().is_some_and(|old| !old.is_null() && old != &value)
+        && ctx.borrow().nodes.server_owned(id) == Some(false)
+    {
+        super::geometry::SplitMotion::capture(ctx, id, &[])
+    } else {
+        None
+    };
     let mut world = ctx.borrow_mut();
     if !world.nodes.contains_key(id) {
         return Err(mlua::Error::RuntimeError(
@@ -6077,6 +6086,9 @@ fn set_property_value_watched(
     if key == "Parent" && old_parent != new_parent {
         hierarchy_changed(lua, ctx, id, old_parent, new_parent)?;
         refresh_derived_properties(lua)?;
+    }
+    if let Some(motion) = split {
+        motion.apply(lua, ctx)?;
     }
     if changed && matches!(key, "Name" | "Parent") {
         resolve_instance_handle_waiters(lua, ctx)?;
@@ -7817,6 +7829,28 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
             .collect()
     };
     super::lifecycle::destroy_script_instances(lua, &script_ids)?;
+    let mut splits = Vec::new();
+    for id in &selected {
+        let w = ctx.borrow();
+        if w.nodes.server_owned(id) != Some(false) { continue; }
+        let joint = w.nodes.class_name(id).is_some_and(super::joint_graph::rigid_class);
+        // A part can be removed while its welds live elsewhere. Avoid
+        // building the graph for stationary parts or unrelated instances.
+        let spinning = local_fields(&w, id)
+            .and_then(|fields| fields.vector_or_raw("AssemblyAngularVelocity"))
+            .is_some_and(|value| value != Ok([0.; 3]));
+        drop(w);
+        let motion = if joint {
+            super::geometry::SplitMotion::capture(ctx, id, &splits)
+        } else if spinning && is_a(ctx, id, "BasePart") {
+            super::geometry::SplitMotion::from_part(ctx, id, &splits)
+        } else {
+            None
+        };
+        if let Some(motion) = motion {
+            splits.push(motion);
+        }
+    }
     // Preserve the old ancestry until every descendant's removal event has
     // been queued; detaching the root first loses its ancestors for children.
     for id in &selected {
@@ -7861,6 +7895,9 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
     emit(ctx, "mutations", mutation);
     resolve_instance_handle_waiters(lua, ctx)?;
     super::movement::joint_pose_changed(lua, ctx, root_id, "Parent")?;
+    for motion in splits {
+        motion.apply(lua, ctx)?;
+    }
     live_collections::refresh(lua, ctx)?;
     super::audio_wiring::publish(lua, ctx, wiring)?;
     Ok(())

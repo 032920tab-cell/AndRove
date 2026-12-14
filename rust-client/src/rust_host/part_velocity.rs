@@ -281,6 +281,112 @@ fn apply_impulse_at_position(
     Ok(MultiValue::new())
 }
 
+fn point_velocity(linear: [f64; 3], angular: [f64; 3], r: [f64; 3]) -> [f64; 3] {
+    add3(
+        linear,
+        [
+            angular[1] * r[2] - angular[2] * r[1],
+            angular[2] * r[0] - angular[0] * r[2],
+            angular[0] * r[1] - angular[1] * r[0],
+        ],
+    )
+}
+
+/// Capture the old rigid velocity field before an active link disappears.
+/// The new centers cannot be computed until the joint graph has refreshed.
+pub(crate) struct SplitMotion {
+    parts: std::collections::BTreeSet<String>,
+    center: [f64; 3],
+    linear: [f64; 3],
+    angular: [f64; 3],
+}
+
+impl SplitMotion {
+    pub(crate) fn capture(ctx: &WorldRef, joint: &str, prior: &[Self]) -> Option<Self> {
+        use crate::rust_host::joint_graph::{Graph, Scope};
+        let graph = Graph::build(ctx, Scope::Rigid).ok()?;
+        let edge = graph.edge(joint)?;
+        if !edge.active || !edge.rigid {
+            return None;
+        }
+        let id = edge.a.as_deref()?;
+        Self::from_part(ctx, id, prior)
+    }
+
+    pub(crate) fn from_part(ctx: &WorldRef, id: &str, prior: &[Self]) -> Option<Self> {
+        if ctx.borrow().nodes.server_owned(id) != Some(false)
+            || prior.iter().any(|motion| motion.parts.contains(id))
+        {
+            return None;
+        }
+        let members = mass_assembly_members(ctx, id).ok()?;
+        if members.is_empty() {
+            return None;
+        }
+        if members
+            .iter()
+            .any(|p| ctx.borrow().nodes.server_owned(p) != Some(false))
+        {
+            return None;
+        }
+        let root = mass_assembly_root(ctx, &members, id).ok()?;
+        let angular = current_motion_or_zero(ctx, &root, "AssemblyAngularVelocity").ok()?;
+        if angular == [0.; 3] {
+            return None;
+        }
+        let linear = current_motion_or_zero(ctx, &root, "AssemblyLinearVelocity").ok()?;
+        let center = assembly_center_for_motion(ctx, &root)?;
+        let parts = members
+            .into_iter()
+            .chain(std::iter::once(id.to_owned()))
+            .collect();
+        Some(Self {
+            parts,
+            center,
+            linear,
+            angular,
+        })
+    }
+
+    pub(crate) fn apply(mut self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+        let original_count = self.parts.len();
+        while let Some(id) = self.parts.pop_first() {
+            if !ctx.borrow().nodes.is_live(&id) {
+                continue;
+            }
+            let Ok(members) = mass_assembly_members(ctx, &id) else {
+                continue;
+            };
+            // A redundant link may take over, or a rewired part may have
+            // joined a different assembly. Never overwrite a merged body.
+            let mut subset = true;
+            for p in &members {
+                subset &= self.parts.remove(p);
+            }
+            if !subset || members.len() + 1 == original_count {
+                continue;
+            }
+            let Some(center) = assembly_center_for_motion(ctx, &id) else {
+                continue;
+            };
+            let v = point_velocity(self.linear, self.angular, sub3(center, self.center));
+            if v != self.linear
+                && v.iter()
+                    .all(|x| x.is_finite() && x.abs() <= f32::MAX as f64)
+            {
+                world::set_assembly_velocity(
+                    lua,
+                    ctx,
+                    &id,
+                    "AssemblyLinearVelocity",
+                    json!({"$vector3":v}),
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn at_position(_lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     if !ctx.borrow().nodes.is_live(id) || !world::is_a(ctx, id, "BasePart") {
         return Err(err("GetVelocityAtPosition requires a live BasePart"));
@@ -321,19 +427,7 @@ fn at_position(_lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::
             &mass_assembly_value(ctx, &source, "AssemblyCenterOfMass")?,
             "AssemblyCenterOfMass",
         )?;
-        let offset = [
-            position[0] - center[0],
-            position[1] - center[1],
-            position[2] - center[2],
-        ];
-        let spin = [
-            angular[1] * offset[2] - angular[2] * offset[1],
-            angular[2] * offset[0] - angular[0] * offset[2],
-            angular[0] * offset[1] - angular[1] * offset[0],
-        ];
-        for axis in 0..3 {
-            linear[axis] += spin[axis];
-        }
+        linear = point_velocity(linear, angular, sub3(position, center));
     }
     if linear
         .iter()
