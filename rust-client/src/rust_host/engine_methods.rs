@@ -91,10 +91,10 @@ fn avatar_rules(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<
 fn catalog(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<Value>> {
     library(lua, ctx, "Rove.Catalog", include_str!("catalog.luau"))?.raw_get(key)
 }
-pub(super) fn bundle_reader(lua: &Lua, ctx: &WorldRef, fetch: Function) -> Result<Function> {
+pub(super) fn catalog_reader(lua: &Lua, ctx: &WorldRef, name: &str, fetch: Function) -> Result<Function> {
     library(lua, ctx, "Rove.Catalog", include_str!("catalog.luau"))?
-        .raw_get::<Function>("bundleReader")?
-        .call(fetch)
+        .raw_get::<Function>("reader")?
+        .call((name, fetch))
 }
 fn generate(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<Value>> {
     library(
@@ -274,18 +274,7 @@ pub(super) fn install(ctx: &WorldRef) {
                     "GetRecommendedAssetsAsync",
                 ],
             ),
-            (
-                "AssetService",
-                &[
-                    "SearchAudioAsync",
-                    "GetAudioMetadataAsync",
-                    "GetAssetIdsForPackageAsync",
-                ],
-            ),
-            (
-                "InsertService",
-                &["GetFreeModelsAsync", "GetFreeDecalsAsync"],
-            ),
+            ("AssetService", &["GetAssetIdsForPackageAsync"]),
         ],
     );
     world::register_class_keyed_getter(

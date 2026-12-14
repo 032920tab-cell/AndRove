@@ -672,3 +672,86 @@ fn scoped_users_roundtrip_and_only_use_their_own_world() -> Result<()> {
     )
     .exec()
 }
+
+#[test]
+fn creator_store_filters_prices_types_paginates_and_preserves_failed_audio() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::{Arc, Mutex};
+    struct Store(Mutex<Vec<String>>);
+    impl Fetch for Store {
+        fn fetch(&self, request: &Request) -> std::result::Result<serde_json::Value, String> {
+            let url = request
+                .url()
+                .strip_prefix("https://apis.roblox.com/toolbox-service/v2/")
+                .ok_or("bad host")?;
+            self.0.lock().unwrap().push(url.to_owned());
+            let song = |id| {
+                json!({"asset":{"id":id,"assetTypeId":3,"audioType":"Music","title":"Piano","artist":"Duo","genre":"ambient","durationSeconds":6},
+                "creator":{"userId":1,"name":"Author","verified":true}})
+            };
+            let model = |id, price, kind| {
+                json!({"asset":{"id":id,"name":"Lime","assetTypeId":kind},
+                "creatorStoreProduct":{"purchasePrice":{"quantity":{"significand":price}}},"creator":{"name":"Author"}})
+            };
+            Ok(match url {
+                "assets/300"=>song(300),
+                "assets/301"=>return Err("unavailable".into()),
+                "assets/302"=>song(300),
+                "assets:search?searchCategoryType=Audio&query=rain+%26+wind&maxPageSize=50"=>
+                    json!({"creatorStoreAssets":[song(300),model(7,0,10)],"nextPageToken":"more+1"}),
+                "assets:search?searchCategoryType=Audio&query=rain+%26+wind&maxPageSize=50&pageToken=more%2B1"=>
+                    json!({"creatorStoreAssets":[song(305)]}),
+                "assets:search?searchCategoryType=Model&query=tree&maxPageSize=50"=>
+                    json!({"creatorStoreAssets":[model(5,1,10),model(6,0,13),model(7,0,10),
+                        {"asset":{"id":44,"name":"Unknown price","assetTypeId":10}}]}),
+                "assets:search?searchCategoryType=Decal&query=tree&maxPageSize=50"=>
+                    json!({"creatorStoreAssets":[model(8,0,13)]}),
+                _=>return Err("unexpected request".into()),
+            })
+        }
+    }
+    let (lua, w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    let calls = Arc::new(Store(Mutex::new(Vec::new())));
+    set_fetch(&lua, calls.clone());
+    lua.load(
+        r#"
+        local ins=game:GetService("InsertService")
+        assert(#ins:GetFreeModelsAsync("tree",0)[1].Results==0)
+        assert(not pcall(assets.GetAudioMetadataAsync,assets,{300,"file://local"}))
+    "#,
+    )
+    .exec()?;
+    assert!(calls.0.lock().unwrap().is_empty());
+    w.borrow_mut().snapshot["client_api"] = json!({"publicStoreSearch":true});
+    lua.load(r#"
+        task.spawn(function()
+            local items=assets:GetAudioMetadataAsync({300,301,300,302})
+            assert(#items==4 and items[1].Title=="Piano" and items[1].AudioType==Enum.AudioSubType.Music)
+            assert(items[2].AssetId=="301" and not items[2].Title and not items[4].Title and items[3].Duration==6)
+            local p=Instance.new("AudioSearchParams")
+            p.SearchKeyword,p.Artist,p.Tag,p.MaxPageSize="rain & wind","duo","ambient",1
+            local result=assets:SearchAudioAsync(p)
+            p.SearchKeyword="changed"
+            local entry=result:GetCurrentPage()[1]
+            assert(not result.IsFinished and entry.Creator.Name=="Author" and entry.Id==300)
+            result:AdvanceToNextPageAsync()
+            assert(result.IsFinished and result:GetCurrentPage()[1].Id==305)
+            local ins=game:GetService("InsertService")
+            local models=ins:GetFreeModelsAsync("tree",0)[1]
+            assert(#models.Results==1 and models.Results[1].AssetId==7)
+            assert(ins:GetFreeDecalsAsync("tree",0)[1].Results[1].AssetId==8)
+            storeDone=true
+        end)
+    "#).exec()?;
+    for _ in 0..400 {
+        tick(&lua, &s);
+        if lua.globals().get::<bool>("storeDone")? {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load("assert(storeDone)").exec()?;
+    assert_eq!(calls.0.lock().unwrap().len(), 7);
+    Ok(())
+}

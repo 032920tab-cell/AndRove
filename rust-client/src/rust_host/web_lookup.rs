@@ -300,8 +300,9 @@ fn driver(lua: &Lua, ctx: &WorldRef, class: &'static str, name: &'static str, st
     let poll_fn = lua.create_function(|lua, token: f64| poll(lua, token as u64))?;
     let factory: Function = lua.load(DRIVER).eval()?;
     let function: Function = factory.call((name, start, poll_fn))?;
-    let function = if name == "GetBundlesByAssetIdAsync" {
-        super::engine_methods::bundle_reader(lua, ctx, function)?
+    let function = if matches!(name, "GetBundlesByAssetIdAsync" | "SearchAudioAsync"
+        | "GetAudioMetadataAsync" | "GetFreeDecalsAsync" | "GetFreeModelsAsync") {
+        super::engine_methods::catalog_reader(lua, ctx, name, function)?
     } else {
         function
     };
@@ -651,6 +652,8 @@ fn humanoid_description(lua: &Lua, ctx: &WorldRef, json: &Json) -> mlua::Result<
 
 #[path = "catalog_queries.rs"]
 mod catalog_queries;
+#[path = "store_queries.rs"]
+mod store_queries;
 
 const METHODS: &[(&str, &str, Starter)] = &[
     ("Player", "IsInGroup", is_in_group),
@@ -665,6 +668,10 @@ const METHODS: &[(&str, &str, Starter)] = &[
     ("Players", "GetHumanoidDescriptionFromOutfitIdAsync", appearance_queries::outfit),
     ("GroupService", "GetRolesInGroupAsync", appearance_queries::roles),
     ("AssetService", "GetBundleDetailsAsync", catalog_queries::bundle),
+    ("AssetService", "SearchAudioAsync", store_queries::audio),
+    ("AssetService", "GetAudioMetadataAsync", store_queries::metadata),
+    ("InsertService", "GetFreeDecalsAsync", store_queries::decals),
+    ("InsertService", "GetFreeModelsAsync", store_queries::models),
     ("AvatarEditorService", "GetBundlesByAssetIdAsync", catalog_queries::bundles_by_asset),
     ("AvatarEditorService", "GetRecommendedBundlesAsync", catalog_queries::recommendations),
     ("AvatarEditorService", "GetItemDetailsAsync", catalog_queries::item),

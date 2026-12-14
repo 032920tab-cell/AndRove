@@ -140,29 +140,48 @@ end
 local function contains(text,needle)
     return needle=="" or (text and string.find(string.lower(text),string.lower(needle),1,true)~=nil)
 end
-local function free(kind,term,page)
-    assert(page>=0 and page%1==0,"Invalid page")
+local function free(fetch,o,term,page)
+    assert(type(term)=="string" and #term<=256,"Invalid search text")
+    assert(type(page)=="number" and page>=0 and page%1==0,"Invalid page")
     local start,found,out=page*20+1,0,{}
-    for _,row in read(kind) or {} do
-        if contains(row.Name or row.AssetName,term) then
-            found+=1
-            if found>=start then table.insert(out,row) end
-            if #out==21 then break end
+    local cursor,used=nil,{}
+    for attempt=1,8 do
+        local rows,after,localOnly=fetch(o,term,cursor)
+        for _,row in rows do
+            if not localOnly or contains(row.Name or row.AssetName,term) then
+                found+=1
+                if found>=start then table.insert(out,row) end
+                if #out==21 then break end
+            end
         end
+        if #out==21 or not after then break end
+        assert(not used[after] and attempt<8,"Search page budget exceeded")
+        used[after]=true
+        cursor=after
     end
     return {{CurrentStartIndex=start,TotalCount=21,Results=out}}
 end
-function M.GetFreeModelsAsync(_,term,page) return free("freeModels",term,page) end
-function M.GetFreeDecalsAsync(_,term,page) return free("freeDecals",term,page) end
 local function duration(row) return row.DurationInSeconds or row.Duration or 0 end
-function M.GetAudioMetadataAsync(_,ids)
-    assert(#ids<=30,"Too many audio IDs")
-    local rows={}
-    for _,value in ipairs(ids) do
+local function metadata(fetch,o,ids)
+    assert(typeof(o)=="Instance" and o:IsA("AssetService"),"Expected AssetService")
+    assert(type(ids)=="table" and #ids<=30,"Expected up to 30 audio IDs")
+    local batch={}
+    -- Validate all IDs before sending a request. Never use a caller's URI
+    -- as a network destination.
+    for i=1,#ids do
+        local value=rawget(ids,i)
         local id=if type(value)=="string" then tonumber(value:match("^rbxassetid://(%d+)$") or value) else value
-        local record=read("audioMetadata",positive(id))
+        batch[i]=positive(id)
+    end
+    local rows,seen={},{}
+    for _,id in batch do
+        if seen[id]==nil then
+            local ok,record=pcall(fetch,o,id)
+            seen[id]=if ok and type(record)=="table" then record else false
+        end
+        local record=seen[id]
         local row={AssetId=string.format("%.0f",id)}
-        if type(record)=="table" then
+        if record then
             row.Title,row.Artist,row.Duration=record.Title,record.Artist,record.Duration or record.DurationInSeconds
             local kind=record.AudioType or record.AudioSubType
             if kind then
@@ -175,30 +194,69 @@ function M.GetAudioMetadataAsync(_,ids)
     end
     return rows
 end
-function M.SearchAudioAsync(_,p)
-    assert(typeof(p)=="Instance" and p:IsA("AudioSearchParams"),"Expected AudioSearchParams")
+local function equal(value,needle)
+    return needle=="" or (type(value)=="string" and string.lower(value)==string.lower(needle))
+end
+local function tagged(tags,needle)
+    if needle=="" then return true end
+    if type(tags)=="string" then return equal(tags,needle) end
+    for _,v in tags or {} do if equal(v,needle) then return true end end
+    return false
+end
+local function audioSearch(fetch,o,params)
+    assert(typeof(params)=="Instance" and params:IsA("AudioSearchParams"),"Expected AudioSearchParams")
+    -- Freeze search parameters for the lifetime of the pages result.
+    local p={}
+    for _,k in {"SearchKeyword","Title","Artist","Tag","Album","AudioSubType","MinDuration","MaxDuration","SortType","MaxPageSize"} do
+        p[k]=params[k]
+    end
     assert(p.MinDuration>=0 and p.MaxDuration>=p.MinDuration,"Invalid duration range")
-    local rows={}
-    for _,row in read("audioCatalog") or {} do
-        local seconds=duration(row)
-        local artist,name=row.Artist or "",row.Title or row.Name or ""
-        local tags=if type(row.Tags)=="table" then table.concat(row.Tags," ") else row.Tags or ""
-        if seconds>=p.MinDuration and seconds<=p.MaxDuration
-            and (not row.AudioSubType or matches(row.AudioSubType,p.AudioSubType))
-            and contains(name,p.Title) and contains(artist,p.Artist)
-            and contains(row.Album,p.Album) and contains(tags,p.Tag)
-            and contains(name.." "..artist.." "..tags,p.SearchKeyword) then
-            for k,v in row do if v=="" then row[k]=nil end end
-            table.insert(rows,row)
+    assert(p.MaxPageSize>=0,"Invalid page size")
+    local limit=if p.MaxPageSize==0 then 50 else math.min(100,p.MaxPageSize)
+    local query=p.SearchKeyword
+    if query=="" then
+        for _,k in {"Title","Artist","Album","Tag"} do if p[k]~="" then query=p[k];break end end
+    end
+    local function collect(cursor)
+        local rows,used={},{}
+        for attempt=1,4 do
+            local batch,after,localOnly=fetch(o,query,cursor)
+            for _,row in batch do
+                local seconds=duration(row)
+                local artist,name=row.Artist or "",row.Title or row.Name or ""
+                local tags=if type(row.Tags)=="table" then table.concat(row.Tags," ") else row.Tags or ""
+                local kind=row.AudioSubType or row.AudioType
+                if seconds>=p.MinDuration and seconds<=p.MaxDuration and (not kind or matches(kind,p.AudioSubType))
+                    and equal(name,p.Title) and equal(artist,p.Artist)
+                    and equal(row.Album,p.Album) and tagged(row.Tags,p.Tag)
+                    and (not localOnly or contains(name.." "..artist.." "..tags,p.SearchKeyword)) then
+                    for k,v in row do if v=="" then row[k]=nil end end
+                    table.insert(rows,row)
+                end
+            end
+            assert(not after or (after~=cursor and not used[after]),"Search cursor did not advance")
+            cursor=after
+            if #rows>=limit or not after then break end
+            used[after]=true
         end
+        local order=p.SortType.Name
+        if order=="ShortestToLongest" then table.sort(rows,function(a,b) return duration(a)<duration(b) end)
+        elseif order=="LongestToShortest" then table.sort(rows,function(a,b) return duration(a)>duration(b) end)
+        elseif order~="Relevance" then
+            local key=({RecentlyCreated="CreateTime",MostUsed="Uses",Trending="TrendScore"})[order]
+            if key then table.sort(rows,function(a,b)
+                if key=="CreateTime" then return (a.CreateTime or tostring(a.Created or ""))>(b.CreateTime or tostring(b.Created or "")) end
+                return (a[key] or 0)>(b[key] or 0)
+            end) end
+        end
+        return rows,cursor
     end
-    local order=p.SortType.Name
-    if order=="ShortestToLongest" then table.sort(rows,function(a,b) return duration(a)<duration(b) end)
-    elseif order=="LongestToShortest" then table.sort(rows,function(a,b) return duration(a)>duration(b) end)
-    elseif order~="Relevance" then
-        local key=({RecentlyCreated="Created",MostUsed="Uses",Trending="TrendScore"})[order]
-        if key then table.sort(rows,function(a,b) return (a[key] or 0)>(b[key] or 0) end) end
-    end
-    return pages("AudioPages",rows,if p.MaxPageSize==0 then 50 else p.MaxPageSize)
+    local rows,cursor=collect(nil)
+    return pages("AudioPages",rows,limit,collect,cursor)
+end
+function M.reader(name,fetch)
+    if name=="GetBundlesByAssetIdAsync" then return M.bundleReader(fetch) end
+    local method=if name=="SearchAudioAsync" then audioSearch elseif name=="GetAudioMetadataAsync" then metadata else free
+    return function(o,...) return method(fetch,o,...) end
 end
 return M
