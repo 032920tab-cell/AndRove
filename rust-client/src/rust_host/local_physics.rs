@@ -6977,6 +6977,41 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_radial_impacts_balance_a_light_center() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local x,y,z=Vector3.xAxis,Vector3.yAxis,Vector3.zAxis
+            for i,axes in {{x,-x,z,-z},{x,y,z,-x,-y,-z},{-z,-x,z,x},{z,y,x,-x,-y,-z}} do
+                local center=y*30*i
+                local start=if i<=2 then 3 else 1.875
+                local parts={}
+                local function ball(axis,density)
+                    local p=Instance.new("Part",workspace)
+                    p.Shape=Enum.PartType.Ball
+                    p.Size=Vector3.one*2
+                    p.Position=center+axis*start
+                    p.CustomPhysicalProperties=PhysicalProperties.new(density,.3,.5)
+                    p.AssemblyLinearVelocity=axis*(-120)
+                    table.insert(parts,p)
+                    return p
+                end
+                for _,axis in axes do ball(axis,100) end
+                local hub=ball(Vector3.zero,.1)
+                workspace:StepPhysics(1/60,parts)
+                assert(hub.AssemblyLinearVelocity.Magnitude<.001,i..": "..tostring(hub.AssemblyLinearVelocity))
+                assert((hub.Position-center).Magnitude<.001,tostring(hub.Position))
+                local finish=if i<=2 then 2.5 else 3
+                for j,axis in axes do
+                    local p=parts[j]
+                    assert((p.AssemblyLinearVelocity-axis*60).Magnitude<.001,tostring(p.AssemblyLinearVelocity))
+                    assert((p.Position-center-axis*finish).Magnitude<.001,tostring(p.Position))
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn simultaneous_chains_balance_heavy_ends_in_either_order() {
         let (lua, _ctx, _sched) = setup_world(vec![]);
         lua.load(r#"

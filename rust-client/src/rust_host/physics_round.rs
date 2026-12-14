@@ -684,6 +684,104 @@ struct BatchScratch {
     factors: Vec<[[f64; 3]; 2]>,
 }
 
+// Contacts meeting at a branch share translation and rotation through
+// the common body. Solve the small symmetric contact matrix directly.
+// Cap scratch and cubic work; larger or singular sets use projection.
+fn seed_branch(edges: &[(usize, usize)], hits: &mut [Hit], bodies: &mut [SimulatedAssembly]) {
+    const MAX: usize = 16;
+    if !(3..=MAX).contains(&edges.len()) {
+        return;
+    }
+    let shared = edges[0].0;
+    let mut axes = [([0.; 3], [0.; 3]); MAX];
+    let mut rhs = [[0.; MAX]; 2];
+    for (i, &(_, k)) in edges.iter().enumerate() {
+        let h = &hits[k];
+        let (a, b) = (&bodies[h.i], &bodies[h.j]);
+        let n = h.face.normal;
+        let (dir, arm) = if h.i == shared {
+            (n, h.left.arm)
+        } else {
+            (scale3(n, -1.), h.right.arm)
+        };
+        axes[i] = (dir, cross3(arm, dir));
+        rhs[0][i] = h.target - dot3(sub3(h.left.velocity(a), h.right.velocity(b)), n);
+        rhs[1][i] = h.separation - dot3(sub3(a.pos, b.pos), n);
+    }
+
+    'lane: for (lane, solution) in rhs.iter_mut().enumerate() {
+        if solution[..edges.len()].iter().all(|&x| x <= 0.) {
+            continue;
+        }
+        let body = &bodies[shared];
+        let mut lower = [[0.; MAX]; MAX];
+        for (i, &(_, k)) in edges.iter().enumerate() {
+            let h = &hits[k];
+            let diagonal = if lane == 0 {
+                h.normal_response
+            } else {
+                h.left.inverse + h.right.inverse
+            };
+            let (dir, moment) = axes[i];
+            let spin = if lane == 0 {
+                body.spin(moment)
+            } else {
+                [0.; 3]
+            };
+            // Cholesky factorization and forward substitution.
+            for j in 0..=i {
+                let mut x = if i == j {
+                    diagonal
+                } else {
+                    dot3(dir, axes[j].0) / body.mass + dot3(spin, axes[j].1)
+                };
+                for p in 0..j {
+                    x -= lower[i][p] * lower[j][p];
+                }
+                if i == j {
+                    if x <= diagonal * 1e-12 {
+                        continue 'lane;
+                    }
+                    lower[i][i] = x.sqrt();
+                    solution[i] /= lower[i][i];
+                } else {
+                    lower[i][j] = x / lower[j][j];
+                    solution[i] -= lower[i][j] * solution[j];
+                }
+            }
+        }
+        for i in (0..edges.len()).rev() {
+            for j in i + 1..edges.len() {
+                solution[i] -= lower[j][i] * solution[j];
+            }
+            solution[i] /= lower[i][i];
+            if !solution[i].is_finite() || solution[i] < 0. {
+                continue 'lane;
+            }
+        }
+        for (i, &(_, k)) in edges.iter().enumerate() {
+            hits[k].apply_seed(bodies, lane, solution[i]);
+        }
+    }
+}
+
+impl Hit {
+    fn apply_seed(&mut self, bodies: &mut [SimulatedAssembly], lane: usize, value: f64) {
+        let (l, r) = bodies.split_at_mut(self.j);
+        let (a, b) = (&mut l[self.i], &mut r[0]);
+        let n = self.face.normal;
+        if lane == 0 {
+            self.impulse += value;
+            self.left.push(a, scale3(n, value));
+            self.right.push(b, scale3(n, -value));
+        } else {
+            self.correction += value;
+            a.pos = add3(a.pos, scale3(n, value * self.left.inverse));
+            b.pos = sub3(b.pos, scale3(n, value * self.right.inverse));
+        }
+    }
+}
+
 // Freeze restitution targets before applying any impulses. Recomputing them
 // after each pair makes the bounce depend on broad-phase traversal order.
 fn resolve_batch(
@@ -784,7 +882,7 @@ fn resolve_batch(
     }
     // Trace paths from their ends. Contacts along a path share bodies only
     // with their immediate neighbors, giving two tridiagonal systems (normal
-    // impulse and position correction). Keep branches and cycles iterative.
+    // impulse and position correction). Branches get a separate local solve.
     edges.clear();
     edges.reserve(hits.len() * 2);
     for (k, h) in hits.iter().enumerate() {
@@ -792,6 +890,11 @@ fn resolve_batch(
         edges.push((h.j, k));
     }
     edges.sort_unstable();
+    for group in edges.chunk_by(|a, b| a.0 == b.0) {
+        if group.len() >= 3 {
+            seed_branch(group, hits, bodies);
+        }
+    }
     visited.clear();
     visited.resize(hits.len(), false);
     // Each lane stores the reduced diagonal, RHS and upper coefficient.
@@ -892,19 +995,7 @@ fn resolve_batch(
                 continue;
             }
             for (&(_, k), f) in path.iter().zip(factors.iter()) {
-                let h = &mut hits[k];
-                let (l, r) = bodies.split_at_mut(h.j);
-                let (a, b) = (&mut l[h.i], &mut r[0]);
-                let n = h.face.normal;
-                if lane == 0 {
-                    h.impulse = f[lane][1];
-                    h.left.push(a, scale3(n, h.impulse));
-                    h.right.push(b, scale3(n, -h.impulse));
-                } else {
-                    h.correction = f[lane][1];
-                    a.pos = add3(a.pos, scale3(n, h.correction * h.left.inverse));
-                    b.pos = sub3(b.pos, scale3(n, h.correction * h.right.inverse));
-                }
+                hits[k].apply_seed(bodies, lane, f[lane][1]);
             }
         }
     }
