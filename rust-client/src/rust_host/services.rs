@@ -232,11 +232,10 @@ mod teleport_feedback;
 #[derive(Default)]
 struct TeleportServiceState {
     feedback: teleport_feedback::Feedback,
-    settings: HashMap<String, Json>,
+    settings: teleport_feedback::Settings,
     arriving_gui: Option<String>,
     arrival_data: Option<Json>,
     teleport_gui: Option<String>,
-    local_teleport_data: Option<Json>,
     options_data: HashMap<String, Json>,
 }
 
@@ -556,7 +555,7 @@ impl TeleportServiceState {
                     if state.settings.len() == MAX_TELEPORT_SETTINGS { break; }
                     if !key.is_empty() && key.len() <= MAX_TELEPORT_KEY_BYTES && !key.contains('\0')
                         && !value.is_null() && bounded(&value) {
-                        state.settings.insert(key, value);
+                        Rc::make_mut(&mut state.settings).insert(key, Rc::new(value));
                     }
                 }
             }
@@ -6763,11 +6762,6 @@ fn teleport_service_method(
                 Some(v) => Some(encode_teleport_data(lua, v, method)?),
             };
             let loading_gui = teleport_optional_gui_arg(ctx, values.get(first+2), method)?;
-            if let Some(ref data) = tp_data {
-                with_teleport_service_state(lua, ctx, |state| {
-                    state.local_teleport_data = Some(data.clone());
-                });
-            }
             let req = json!({
                 "kind": method,
                 "place_id": place_id,
@@ -6804,11 +6798,6 @@ fn teleport_service_method(
             };
             let loading_gui =
                 teleport_optional_gui_arg(ctx, values.get(5), "TeleportToPlaceInstance")?;
-            if let Some(ref data) = tp_data {
-                with_teleport_service_state(lua, ctx, |state| {
-                    state.local_teleport_data = Some(data.clone());
-                });
-            }
             let req = json!({
                 "kind": "TeleportToPlaceInstance",
                 "place_id": place_id,
@@ -6851,11 +6840,6 @@ fn teleport_service_method(
             };
             let loading_gui =
                 teleport_optional_gui_arg(ctx, values.get(5), "TeleportToPrivateServer")?;
-            if let Some(ref data) = tp_data {
-                with_teleport_service_state(lua, ctx, |state| {
-                    state.local_teleport_data = Some(data.clone());
-                });
-            }
             let req = json!({
                 "kind": "TeleportToPrivateServer",
                 "place_id": place_id,
@@ -6945,11 +6929,6 @@ fn teleport_service_method(
                     access_code = generate_uuid_v4_lowercase()?;
                 }
             }
-            if let Some(ref data) = tp_data {
-                with_teleport_service_state(lua, ctx, |state| {
-                    state.local_teleport_data = Some(data.clone());
-                });
-            }
             let job_id_json = if server_instance_id.is_empty() {
                 Json::Null
             } else {
@@ -6986,11 +6965,6 @@ fn teleport_service_method(
             };
             let loading_gui =
                 teleport_optional_gui_arg(ctx, values.get(3), "TeleportPartyAsync")?;
-            if let Some(ref data) = tp_data {
-                with_teleport_service_state(lua, ctx, |state| {
-                    state.local_teleport_data = Some(data.clone());
-                });
-            }
             let job_id = generate_uuid_v4_lowercase()?;
             let req = json!({
                 "kind": "TeleportPartyAsync",
@@ -7010,7 +6984,7 @@ fn teleport_service_method(
                 ));
             }
             let stored = with_teleport_service_state(lua, ctx, |state| {
-                state.arrival_data.as_ref().or(state.local_teleport_data.as_ref()).cloned()
+                state.arrival_data.clone()
             });
             match stored {
                 Some(json_val) => out.push_back(values::from_json(lua, &json_val)?),
@@ -7033,9 +7007,10 @@ fn teleport_service_method(
             match values.get(1) {
                 None | Some(Value::Nil) => {
                     with_teleport_service_state(lua, ctx, |state| {
-                        state.settings.remove(&key);
-                        if state.settings.is_empty() && state.settings.capacity() > 16 {
-                            state.settings.shrink_to(0);
+                        let settings = Rc::make_mut(&mut state.settings);
+                        settings.remove(&key);
+                        if settings.is_empty() && settings.capacity() > 16 {
+                            settings.shrink_to(0);
                         }
                     });
                 }
@@ -7049,7 +7024,7 @@ fn teleport_service_method(
                                 "TeleportService setting limit ({MAX_TELEPORT_SETTINGS}) exceeded"
                             )));
                         }
-                        state.settings.insert(key, encoded);
+                        Rc::make_mut(&mut state.settings).insert(key, Rc::new(encoded));
                         Ok(())
                     })?;
                 }

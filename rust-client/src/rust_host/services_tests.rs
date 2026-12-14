@@ -2428,21 +2428,21 @@ fn teleport_service_auto_provisions_records_bounded_requests_options_settings_gu
         -- 1. Teleport
         local loading_screen = Instance.new("ScreenGui", game)
         ts:Teleport(1818, lp, { from = "hub" }, loading_screen)
-        assert(ts:GetLocalPlayerTeleportData().from == "hub")
+        assert(ts:GetLocalPlayerTeleportData() == nil)
 
         -- 2. TeleportToPlaceInstance
         ts:TeleportToPlaceInstance(2020, "job-abc-123", lp, "ArenaSpawn", { ticket = 7 }, loading_screen)
-        assert(ts:GetLocalPlayerTeleportData().ticket == 7)
+        assert(ts:GetLocalPlayerTeleportData() == nil)
 
         -- 3. TeleportToPrivateServer
         ts:TeleportToPrivateServer(3030, "vip-code-xyz", { lp, buddy }, "VipPad", "vip_payload")
-        assert(ts:GetLocalPlayerTeleportData() == "vip_payload")
+        assert(ts:GetLocalPlayerTeleportData() == nil)
 
         -- 4. TeleportAsync (with TeleportOptions reserving server)
         local async_res = ts:TeleportAsync(4040, { lp, buddy }, opts)
         assert(type(async_res.PrivateServerId) == "string" and #async_res.PrivateServerId == 36)
         assert(type(async_res.ReservedServerAccessCode) == "string" and #async_res.ReservedServerAccessCode == 36)
-        assert(ts:GetLocalPlayerTeleportData().mode == "ranked")
+        assert(ts:GetLocalPlayerTeleportData() == nil)
 
         -- TeleportAsync without reservation returns empty server strings
         local plain_res = ts:TeleportAsync(4041)
@@ -2451,7 +2451,7 @@ fn teleport_service_auto_provisions_records_bounded_requests_options_settings_gu
         -- 5. TeleportPartyAsync returns jobId string
         local party_job = ts:TeleportPartyAsync(5050, { lp, buddy }, { squad = "alpha" })
         assert(type(party_job) == "string" and #party_job == 36)
-        assert(ts:GetLocalPlayerTeleportData().squad == "alpha")
+        assert(ts:GetLocalPlayerTeleportData() == nil)
         ts:TeleportToSpawnByName(6060, "North", lp, { stage = 2 }, loading_screen)
         assert(not pcall(function() ts:TeleportToSpawnByName(6060, "") end))
         assert(not pcall(function() ts:TeleportToSpawnByName(6060, "North", foreign_player) end))
@@ -2488,6 +2488,11 @@ fn teleport_service_auto_provisions_records_bounded_requests_options_settings_gu
         let guard = world.borrow();
         let reqs = guard.effects["teleport_requests"].as_array().unwrap();
         assert_eq!(reqs.len(), 7);
+        assert_eq!(reqs[0]["teleport_data"]["from"], "hub");
+        assert_eq!(reqs[1]["teleport_data"]["ticket"], 7);
+        assert_eq!(reqs[2]["teleport_data"], "vip_payload");
+        assert_eq!(reqs[3]["teleport_data"]["mode"], "ranked");
+        assert_eq!(reqs[5]["teleport_data"]["squad"], "alpha");
         assert_eq!(reqs[6]["kind"], "TeleportToSpawnByName");
         assert_eq!(reqs[6]["spawn_name"], "North");
         assert_eq!(reqs[6]["teleport_data"]["stage"], 2);

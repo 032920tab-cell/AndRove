@@ -8,9 +8,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
+// A burst of teleports shares both the map and unchanged values. Editing
+// one setting must not duplicate all of the other payloads.
+pub(super) type Settings = Rc<HashMap<String, Rc<Json>>>;
+
 struct Pending {
     id: u64,
     player: String,
+    user: i64,
+    experience: i64,
+    settings: Settings,
     place: i64,
     spawn: String,
     data: Option<Json>,
@@ -33,21 +40,26 @@ pub(super) fn track(
 ) {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     request["request_id"] = json!(id);
-    let item = Pending {
-        id,
-        player: player.into(),
-        place,
-        spawn: spawn.unwrap_or_default().into(),
-        data: request
-            .get("teleport_data")
-            .filter(|v| !v.is_null())
-            .cloned(),
-        instance: request["job_id"]
-            .as_str()
-            .filter(|s| s.len() <= MAX_TELEPORT_STRING_BYTES)
-            .map(str::to_owned),
-    };
+    let user = player_user_id(ctx, player);
+    let experience = crate::rust_host::scoped_user::experience(ctx);
     with_teleport_service_state(lua, ctx, |state| {
+        let item = Pending {
+            id,
+            player: player.into(),
+            user,
+            experience,
+            settings: state.settings.clone(),
+            place,
+            spawn: spawn.unwrap_or_default().into(),
+            data: request
+                .get("teleport_data")
+                .filter(|v| !v.is_null())
+                .cloned(),
+            instance: request["job_id"]
+                .as_str()
+                .filter(|s| s.len() <= MAX_TELEPORT_STRING_BYTES)
+                .map(str::to_owned),
+        };
         let queue = &mut state.feedback.0;
         if queue.len() == MAX_TELEPORT_REQUESTS {
             queue.pop_front();
@@ -57,6 +69,45 @@ pub(super) fn track(
 }
 
 impl Runtime {
+    /// Consume an accepted local request. Pass the returned record to the
+    /// destination's client_api.teleportArrival before initializing its VM.
+    /// The owner supplies the destination's actual GameId and local UserId.
+    /// GUI node IDs are world-local and are never copied between worlds.
+    pub fn take_teleport_arrival(
+        &mut self,
+        id: u64,
+        game_id: i64,
+        user_id: i64,
+    ) -> Result<Option<Json>, String> {
+        self.with_host_world(|lua, ctx| {
+            let Some(player) = resolve_teleport_local_player_id(ctx) else {
+                return Ok(None);
+            };
+            if user_id <= 0 || player_user_id(ctx, &player) != user_id {
+                return Ok(None);
+            }
+            Ok(with_teleport_service_state(lua, ctx, |state| {
+                let queue = &mut state.feedback.0;
+                let index = queue
+                    .iter()
+                    .position(|p| p.id == id && p.user == user_id && p.player == player)?;
+                let item = queue.remove(index)?;
+                let mut arrival = json!({});
+                arrival["data"] = item.data.unwrap_or(Json::Null);
+                if game_id > 0 && game_id == item.experience {
+                    arrival["settings"] = Json::Object(
+                        item.settings
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.as_ref().clone()))
+                            .collect(),
+                    );
+                }
+                Some(arrival)
+            }))
+        })?
+        .ok_or_else(|| "Client closed".into())
+    }
+
     /// Report a client-visible failure for a local teleport_requests effect.
     /// False means the request is unknown, expired or already consumed.
     /// Delivery is deferred to the next world tick, outside the host callback.
@@ -117,7 +168,7 @@ pub(super) fn deliver(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         return Ok(());
     };
     for Failure(item, result, message) in reports.0 {
-        if item.player != player {
+        if item.player != player || player_user_id(ctx, &player) != item.user {
             continue;
         }
         if signals::has_receivers(lua, ctx, &player, "OnTeleport")? {

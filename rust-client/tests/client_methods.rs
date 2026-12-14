@@ -54,6 +54,45 @@ impl headless_luau::rust_host::client_data::Provider for LocalCatalog {
 }
 
 #[test]
+fn teleport_handoff_carries_request_time_settings_only_within_the_experience() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    let reply = vm.call(json!({"op":"execute","timeout_ms":500,"source":r#"
+        local ts=game:GetService("TeleportService")
+        ts:SetTeleportSetting("audio",{volume=.5})
+        ts:SetTeleportSetting("paused",false)
+        ts:Teleport(100,nil,{stage=3})
+        ts:SetTeleportSetting("audio",{volume=.25})
+        ts:SetTeleportSetting("paused",nil)
+        ts:Teleport(101,nil,false)
+        ts:Teleport(102,nil,{stage=5})
+        assert(ts:GetLocalPlayerTeleportData()==nil)
+    "#})).unwrap();
+    successful(&reply).unwrap();
+    let ids = |i: usize| reply["teleport_requests"][i]["request_id"].as_u64().unwrap();
+    assert!(vm.take_teleport_arrival(ids(0),12,7).unwrap().is_none());
+    let first=vm.take_teleport_arrival(ids(0),12,4).unwrap().unwrap();
+    assert!(vm.take_teleport_arrival(ids(0),12,4).unwrap().is_none());
+    assert!(!vm.report_teleport_failure(ids(0),"Failure","late").unwrap());
+    let second=vm.take_teleport_arrival(ids(1),12,4).unwrap().unwrap();
+    let third=vm.take_teleport_arrival(ids(2),13,4).unwrap().unwrap();
+    assert_eq!(second,json!({"data":false,"settings":{"audio":{"volume":0.25}}}));
+    assert_eq!(third,json!({"data":{"stage":5}}));
+    let mut next=snapshot();
+    next["client_api"]["teleportArrival"]=first;
+    let mut destination=Runtime::new(next,32).unwrap();
+    run(&mut destination,r#"
+        local ts=game:GetService("TeleportService")
+        assert(ts:GetLocalPlayerTeleportData().stage==3)
+        assert(ts:GetTeleportSetting("audio").volume==.5)
+        assert(ts:GetTeleportSetting("paused")==false)
+        ts:SetTeleportSetting("audio",nil)
+    "#);
+    run(&mut vm,r#"
+        assert(game:GetService("TeleportService"):GetTeleportSetting("audio").volume==.25)
+    "#);
+}
+
+#[test]
 fn teleport_feedback_expires_old_requests_and_stays_in_its_world() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     let reply = vm.call(json!({"op":"execute","timeout_ms":500,"source":r#"
