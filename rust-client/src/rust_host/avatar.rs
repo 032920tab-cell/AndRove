@@ -20,8 +20,8 @@ fn applied_accessory(
     id: &str,
     _: MultiValue,
 ) -> mlua::Result<MultiValue> {
-    let invalid =
-        || mlua::Error::runtime("No matching accessory in an applied HumanoidDescription");
+    let makeup = world::is_a(ctx, id, "MakeupDescription");
+    let invalid = || mlua::Error::runtime("No matching item in an applied HumanoidDescription");
     let parent = |child: &str| ctx.borrow().nodes.live_parent(child);
     let description = parent(id)
         .filter(|d| world::is_a(ctx, d, "HumanoidDescription"))
@@ -30,6 +30,30 @@ fn applied_accessory(
         .filter(|h| world::is_a(ctx, h, "Humanoid"))
         .ok_or_else(invalid)?;
     let model = parent(&humanoid).ok_or_else(invalid)?;
+    if makeup {
+        let head = world::children(ctx, &model)
+            .into_iter()
+            .find(|child| {
+                ctx.borrow()
+                    .nodes
+                    .get(child)
+                    .is_some_and(|node| node.name == "Head")
+            })
+            .ok_or_else(invalid)?;
+        for item in world::children(ctx, &head) {
+            if world::is_a(ctx, &item, "Decal")
+                && world::stored_property(ctx, &item, OWNER)
+                    .and_then(|v| world::ref_id(&v))
+                    .as_deref()
+                    == Some(description.as_str())
+            {
+                return Ok(MultiValue::from_vec(vec![world::instance(
+                    lua, ctx, &item,
+                )?]));
+            }
+        }
+        return Err(invalid());
+    }
     for item in world::children(ctx, &model) {
         if world::is_a(ctx, &item, "Accessory")
             && world::stored_property(ctx, &item, OWNER)
@@ -146,6 +170,12 @@ fn getter(lua: &Lua, ctx: &WorldRef, _: &str, name: &str) -> mlua::Result<Option
 }
 
 pub(super) fn install(ctx: &WorldRef) {
+    world::register_method(
+        ctx,
+        "MakeupDescription",
+        "GetAppliedInstance",
+        applied_accessory,
+    );
     world::register_method(
         ctx,
         "AccessoryDescription",

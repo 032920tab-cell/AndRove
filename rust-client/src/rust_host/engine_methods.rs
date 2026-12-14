@@ -64,6 +64,15 @@ fn run_tests(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<Val
 
 type Methods = &'static [(&'static str, &'static [&'static str])];
 
+fn avatar_rules(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<Value>> {
+    library(
+        lua,
+        ctx,
+        "Rove.AvatarRules",
+        include_str!("avatar_rules.luau"),
+    )?
+    .raw_get(key)
+}
 fn catalog(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<Value>> {
     library(lua, ctx, "Rove.Catalog", include_str!("catalog.luau"))?.raw_get(key)
 }
@@ -78,6 +87,20 @@ fn generate(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<Valu
 }
 
 pub(super) fn install(ctx: &WorldRef) {
+    world::register_class_keyed_getter(ctx, "Humanoid", "ApplyAvatarRulesAsync", avatar_rules);
+    local_methods(
+        ctx,
+        "Rove.AvatarRules",
+        include_str!("avatar_rules.luau"),
+        &[(
+            "AvatarEditorService",
+            &[
+                "GetAvatarRulesAsync",
+                "ConformToAvatarRulesAsync",
+                "CheckApplyDefaultClothingAsync",
+            ],
+        )],
+    );
     local_methods(
         ctx,
         "Rove.AssetOperations",

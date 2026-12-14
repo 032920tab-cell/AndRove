@@ -69,7 +69,7 @@ local function collect(d)
     end
     for key in clothes do add(d[key]) end
     local accessories=d:GetAccessories(true)
-    local localBodies={}
+    local localBodies,makeup={},{}
     for _,child in d:GetChildren() do
         if child:IsA("AccessoryDescription") then
             local item=child.Instance
@@ -90,6 +90,9 @@ local function collect(d)
                 table.insert(accessories,entry)
             end
             entry.Settings=child
+        elseif child:IsA("MakeupDescription") then
+            if child.Instance then assertInstance(child.Instance,"Decal") else add(child.AssetId) end
+            table.insert(makeup,child)
         elseif child:IsA("BodyPartDescription") then
             local key=child.BodyPart.Name
             local source=child.Instance
@@ -115,7 +118,7 @@ local function collect(d)
             if id then out[id]=nodes;received+=1 else task.wait() end
         end
     end
-    return out,accessories,localBodies
+    return out,accessories,localBodies,makeup
 end
 local function find(nodes,class,name)
     if nodes then
@@ -141,7 +144,7 @@ local function prepare(d,rig)
         local v=d[s[1]]
         assert(v>=0 and v<=100 and (s[1]=="BodyTypeScale" or s[1]=="ProportionScale" or v>0),"Invalid avatar scale "..s[1])
     end
-    local assets,accessories,localBodies=collect(d)
+    local assets,accessories,localBodies,makeup=collect(d)
     local plan={d=d,rig=rig,items={},body={},clothes={},accessories={}}
     for slot,names in clothes do
         if d[slot]~=0 then
@@ -184,8 +187,38 @@ local function prepare(d,rig)
     end
     -- Keep uncommitted appearance instances under the private snapshot.
     -- Destroying it on failure also removes every staged clone.
-    if #accessories>0 or next(plan.body) or #plan.items>0 then
+    if #accessories>0 or next(plan.body) or #plan.items>0 or #makeup>0 then
         plan.stage=create("Folder","StagedAppearance",d)
+    end
+    if #makeup>0 then
+        table.sort(makeup,function(a,b) return a.Order<b.Order end)
+        local layers={}
+        for _,item in makeup do
+            local source=item.Instance
+            if not source then
+                local node=find(assets[item.AssetId],"Decal")
+                assert(node,"Invalid makeup source")
+                source=visual(node,plan.stage)
+            end
+            if #makeup==1 then
+                plan.makeup=assert(source:Clone(),"Expected an archivable makeup decal")
+                plan.makeup.Parent=plan.stage
+            else
+                local layer={}
+                for _,key in {"ColorMap","NormalMap","RoughnessMap","MetalnessMap"} do
+                    local value=source[key.."Content"]
+                    if key=="ColorMap" and value==Content.none then value=source.TextureContent end
+                    if value~=Content.none then layer[key]=value end
+                end
+                table.insert(layers,layer)
+            end
+        end
+        if not plan.makeup then
+            plan.makeup=Instance.new("Decal",plan.stage)
+            game:GetService("AssetService"):ComposeDecalAsync(plan.makeup,layers)
+        end
+        plan.makeup.Name="Makeup"
+        accessoryOwner(plan.makeup,d,true)
     end
     for _,item in accessories do
         local accessory=if item.Instance then item.Instance:Clone() else visual(item.node,plan.stage)
@@ -337,6 +370,12 @@ local function apply(h,plan,creating,reset)
     end
     for _,item in plan.items do item.Parent=model end
     rigParts(model,h,plan,creating,reset)
+    if previous then
+        for _,item in model.Head:GetChildren() do
+            if item:IsA("Decal") and accessoryOwner(item,previous,false) then item:Destroy() end
+        end
+    end
+    if plan.makeup then plan.makeup.Parent=model.Head end
     for slot,names in clothes do
         local parent=if slot=="Face" then model.Head else model
         local existing=if slot=="Face" then parent:FindFirstChild("face") else parent:FindFirstChildOfClass(names[1])

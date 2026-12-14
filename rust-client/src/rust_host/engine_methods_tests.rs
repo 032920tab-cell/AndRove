@@ -635,3 +635,46 @@ fn versioned_asset_templates_are_cloned_and_can_create_mesh_parts() -> Result<()
         assert(not pcall(insert.LoadAsset,insert,123))
     "#).exec()
 }
+
+#[test]
+fn avatar_rules_apply_atomically_and_makeup_tracks_the_rendered_decal() -> Result<()> {
+    let (lua, _w) = setup()?;
+    lua.load(r#"
+        local a=game:GetService("AvatarEditorService")
+        local rules=a:GetAvatarRulesAsync()
+        assert(#rules.BodyColorsPalette>30 and #rules.WearableAssetTypes>20)
+        local d=Instance.new("HumanoidDescription")
+        d.HeightScale=2
+        local fixed=a:ConformToAvatarRulesAsync(d)
+        assert(fixed~=d and fixed.HeightScale<1.1 and d.HeightScale==2)
+        local clothed=a:CheckApplyDefaultClothingAsync(d)
+        assert(clothed.Shirt~=0 and clothed.Pants~=0 and d.Shirt==0)
+        assert(a:CheckApplyDefaultClothingAsync(clothed)==nil)
+        local makeup=Instance.new("MakeupDescription",fixed)
+        local ink=assets:CreateEditableImage({Size=v(1,1)})
+        local decal=assets:CreateDecalAsync({ColorMap=Content.fromObject(ink)})
+        makeup.Instance=decal
+        makeup.Order=1
+        local top=makeup:Clone()
+        top.Order,top.Parent=2,fixed
+        local rig=game:GetService("Players"):CreateHumanoidModelFromDescriptionAsync(fixed,Enum.HumanoidRigType.R15)
+        local h=rig.Humanoid
+        local n=0
+        for _,desc in h.HumanoidDescription:GetChildren() do
+            if desc:IsA("MakeupDescription") then
+                assert(desc:GetAppliedInstance()==rig.Head.Makeup)
+                n+=1
+            end
+        end
+        assert(n==2 and rig.Head.Makeup~=decal)
+        local before=rig.Head.CanCollide
+        h:ApplyAvatarRulesAsync({AvatarRules={AvatarCollisionRules={CollisionMode="SingleCollider",SingleColliderSize=p(1,2,3)}}})
+        local collider=rig.AvatarCollider
+        assert(h.UsesAvatarCollider and collider.Size==p(1,2,3) and not rig.Head.CanCollide)
+        local ok,reason=pcall(h.ApplyAvatarRulesAsync,h,{AvatarCollisionRules={Typos=true,CollisionMode="bad"}})
+        assert(not ok and reason:find("Typos") and reason:find("CollisionMode"))
+        assert(rig.AvatarCollider==collider)
+        h:ApplyAvatarRulesAsync(nil)
+        assert(not h.UsesAvatarCollider and collider.Parent==nil and rig.Head.CanCollide==before)
+    "#).exec()
+}
