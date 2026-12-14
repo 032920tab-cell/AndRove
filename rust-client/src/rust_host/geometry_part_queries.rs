@@ -1044,29 +1044,62 @@ impl FixedGeometry {
     pub(in crate::rust_host) fn ball_contact(&self, ball: &PosedPrimitive) -> Option<(V3, f64)> {
         let body = Self::source(ball);
         let (center, radius) = sphere_core(body.piece(0))?;
-        let mut work = 0;
+        let (normal, signed) = self.surface_from(center, &mut 0)?;
+        Some((normal, radius - signed))
+    }
+
+    fn surface_from(&self, center: V3, work: &mut usize) -> Option<(V3, f64)> {
         let mut nearest = None;
         let mut limit = f64::INFINITY;
         for i in 0..self.0.piece_count() {
-            charge(&mut work, 1).ok()?;
+            charge(work, 1).ok()?;
             let piece = self.0.piece(i);
             if !piece.bounds().contains(center, limit) { continue; }
             let hit = cast_distance(|axis| {
                 let target = piece.support(scale3(axis, -1.));
                 CastVertex { delta: sub3(center, target), target }
-            }, &mut work).ok()?;
+            }, work).ok()?;
             if hit.distance < limit {
                 limit = hit.distance;
                 nearest = Some(hit.delta);
             }
         }
         if limit <= CONTACT_EPS { return None; }
-        // A closed shell containing the center requires moving toward
-        // the nearest surface, then another radius to clear the shell.
+        // Inside a closed shell the outward direction points toward the
+        // nearest surface, not away from it.
         let inside = matches!(&self.0.geometry, Geometry::Mesh(m) if m.closed)
-            && self.0.contains(center, &mut work).ok()?;
+            && self.0.contains(center, work).ok()?;
         let signed = if inside { -limit } else { limit };
-        Some((scale3(nearest?, 1. / signed), radius - signed))
+        Some((scale3(nearest?, 1. / signed), signed))
+    }
+
+    pub(in crate::rust_host) fn primitive_contact(&self, part: &PosedPrimitive) -> Option<(V3,V3,f64)> {
+        let body = Self::source(part);
+        let mut work = 0;
+        if !overlap(&body, &self.0, 0., &mut work).ok()? { return None; }
+        let (n, signed) = self.surface_from(part.position, &mut work)?;
+        let support = body.piece(0).support(scale3(n, -1.));
+        let depth = dot3(sub3(part.position, support), n) - signed;
+        if depth <= 1e-7 { return None; }
+        // An edge or a disconnected piece may not cover the entire
+        // support plane. Sweep back from just outside for a real witness.
+        let retreat = depth + 1e-4;
+        let mut start = *part;
+        start.position = add3(part.position, scale3(n, retreat));
+        let separated = Self::source(&start);
+        if overlap(&separated, &self.0, 0., &mut work).ok()? { return None; }
+        // Verify a planar support directly. A near-parallel wedge face
+        // on a triangle seam can give an indeterminate cast normal.
+        let mut probe = *part;
+        probe.position = add3(part.position, scale3(n, (depth - 1e-6).max(0.)));
+        if overlap(&Self::source(&probe), &self.0, 0., &mut work).ok()? {
+            return Some((sub3(part.position,scale3(n,signed)),n,depth));
+        }
+        let motion = Motion { center: start.position, direction: scale3(n,-1.),
+            length: retreat, gradient: 0., margin: 0. };
+        let hit = sweep_pieces(&separated, &self.0, motion, retreat, true, &mut work).ok()??;
+        let correction = (retreat - hit.distance) * dot3(n, hit.normal);
+        (correction > 1e-7).then_some((hit.point, hit.normal, correction))
     }
     // Return a safe travel budget (speed * time) separately from the
     // simplex distance (an upper bound). Retain the witness for the impulse.

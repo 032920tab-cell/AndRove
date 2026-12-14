@@ -1392,8 +1392,7 @@ pub(super) fn swept_fixed(
     let stationary = dot3(body.lin_vel, body.lin_vel) < 1e-18;
     colliders.nearby(path).any(|(_, col)| {
         col.can_collide
-            && ((col.shape & precise::MESH == 0
-                && bounds.overlaps(&col.bounds, -1e-7)
+            && ((bounds.overlaps(&col.bounds, -1e-7)
                 && (!body.compound()
                     || solids(body).any(|(_, _, _, area)| area.overlaps(&col.bounds, -1e-7))))
                 || (!stationary && col.shape != 1 && path.overlaps(&col.bounds, 1e-6)))
@@ -1493,13 +1492,6 @@ pub(super) fn advance(
             let bounds = area.swept(path);
             let excluded = ignore.get(member);
             for (index, col) in colliders.nearby(bounds) {
-                if stationary
-                    && part.shape != 0
-                    && (col.shape & precise::MESH != 0
-                        || (col.shape != 0 && body.local_geometry(ctx, member).is_some()))
-                {
-                    continue;
-                }
                 if !eligible(body, col, bounds, excluded) {
                     continue;
                 }

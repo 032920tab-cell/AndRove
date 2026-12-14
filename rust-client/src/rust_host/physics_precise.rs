@@ -398,7 +398,29 @@ pub(super) fn fixed_cast(
     let mut solid = *body;
     let mesh = scene.mesh(ctx, col);
     if let (Some(target), Some((_, local))) = (&mesh, assembly.local_geometry(ctx, member)) {
+        if dir == [0.; 3] {
+            return None;
+        }
         return mesh_cast(local, body, target, dir, distance);
+    }
+    let overlap_face = |part: &Solid, mesh: &geometry::FixedGeometry| {
+        let (point, normal, depth) = mesh.primitive_contact(part)?;
+        let mut corrected = *part;
+        corrected.position = add3(part.position, scale3(normal, depth));
+        Some((
+            box_contact::mesh_face(&corrected, mesh, point, normal),
+            depth,
+        ))
+    };
+    if let Some(target) = &mesh {
+        if body.shape != 0 {
+            if let Some((face, depth)) = overlap_face(body, target) {
+                return Some((0., face, depth));
+            }
+            if dir == [0.; 3] {
+                return None;
+            }
+        }
     }
     let target = if mesh.is_none() {
         Some(posed(ctx, &col.id, col.shape, col.bounds)?)
@@ -484,6 +506,19 @@ pub(super) fn fixed_cast(
             // Reverse the translation in the moving mesh's frame. Transform
             // the contact back at impact, not at the start of the flight.
             let mut source = relative_to(body, other);
+            if other.shape != 0 {
+                if let Some((mut face, depth)) = overlap_face(&source, local) {
+                    face.normal = scale3(mul_mat_vec(&body.rotation, face.normal), -1.);
+                    face.point = add3(
+                        add3(body.position, scale3(face.normal, depth)),
+                        mul_mat_vec(&body.rotation, face.point),
+                    );
+                    return Some((0., face, depth));
+                }
+                if dir == [0.; 3] {
+                    return None;
+                }
+            }
             let reverse = scale3(mul_mat_vec(&transpose_mat(&body.rotation), dir), -1.);
             let start = source.position;
             for retreat in [0., 1e-3, 0.05, 0.35] {

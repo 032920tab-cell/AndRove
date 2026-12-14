@@ -9640,6 +9640,40 @@ mod tests {
     }
 
     #[test]
+    fn mesh_inner_walls_separate_primitive_contacts_without_filling_gaps() {
+        let (lua,_ctx,_sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local g=game:GetService("GeometryService")
+            for i=1,36 do
+                local frame=CFrame.new(0,i*40,0)*CFrame.Angles(0,if i%2==0 then .54 else 0,0)
+                local model=Instance.new("Model")
+                for _,x in {-3,3} do
+                    local p=Instance.new("Part",model)
+                    p.Anchored=true
+                    p.Size=Vector3.new(2,6,6)
+                    p.Position=Vector3.new(x,0,0)
+                end
+                local mesh=g:BakeToMeshAsync(model)
+                mesh.Anchored=i<=18
+                mesh.CFrame=frame
+                mesh.Parent=workspace
+                local body=Instance.new("Part",workspace)
+                body.Shape=({Enum.PartType.Block,Enum.PartType.Wedge,Enum.PartType.Cylinder})[1+math.floor((i-1)/6)%3]
+                body.Size=Vector3.one
+                local x=({1.65,2.15,.5})[1+math.floor((i-1)/2)%3]
+                body.CFrame=frame*CFrame.new(x,0,0)
+                body.Anchored=not mesh.Anchored
+                local moving=if mesh.Anchored then body else mesh
+                workspace:StepPhysics(1/60,{moving})
+                local p=mesh.CFrame:PointToObjectSpace(body.Position)
+                assert((p-Vector3.new(math.min(x,1.5),0,0)).Magnitude<.005,i..": "..tostring(p))
+                assert(moving.AssemblyLinearVelocity.Magnitude<.001)
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn embedded_primitives_exit_along_the_shallow_axis() {
         let (lua, _ctx, _sched) = setup_world(vec![]);
         lua.load(r#"
