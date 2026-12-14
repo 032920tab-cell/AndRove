@@ -183,7 +183,7 @@ impl Position {
     }
 }
 
-fn cap(v: [f64; 3], max: f64) -> [f64; 3] {
+pub(super) fn cap(v: [f64; 3], max: f64) -> [f64; 3] {
     let n = len3(v);
     if n > max {
         scale3(v, max / n)

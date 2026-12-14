@@ -22,6 +22,8 @@ use std::{
 
 #[path = "physics_angular.rs"]
 mod physics_angular;
+#[path = "physics_animation.rs"]
+mod animation;
 #[path = "physics_position.rs"]
 mod position;
 #[path = "physics_align.rs"]
@@ -110,6 +112,7 @@ const MOVER_CLASSES: &[&str] = &[
 ];
 
 const MECHANICAL_CONSTRAINT_CLASSES: &[&str] = &[
+    "AnimationConstraint",
     "CylindricalConstraint",
     "UniversalConstraint",
     "TorsionSpringConstraint",
@@ -1835,6 +1838,8 @@ fn mechanical_constraint_wants_wake(
     let delta = sub3(p1, p0);
     let dist = len3(delta);
     match cls {
+        "AnimationConstraint" => animation::Drive::read(ctx, id)
+            .is_some_and(|drive| drive.wants_wake(p0, r0, p1, r1)),
         "TorsionSpringConstraint" => torsion::Spring::read(ctx, id).wants_wake(&r0, &r1),
         "PlaneConstraint" => dot3(delta, col0(&r0)).abs() > 1.0e-4,
         "BallSocketConstraint" | "UniversalConstraint" => dist > 1.0e-4
@@ -2062,6 +2067,7 @@ enum ConstraintEndpoint {
 
 #[derive(Clone)]
 enum ConstraintKind {
+    Animation(Box<animation::Drive>),
     Torsion(torsion::Spring),
     Plane,
     Socket(physics_socket::Socket),
@@ -2893,7 +2899,7 @@ fn run_simulation(
             assemblies[i].walk = None;
         }
         let both = match mc.kind {
-            ConstraintKind::Prismatic { .. } | ConstraintKind::Rod { .. }
+            ConstraintKind::Animation(_) | ConstraintKind::Prismatic { .. } | ConstraintKind::Rod { .. }
             | ConstraintKind::Hinge(_) => true,
             ConstraintKind::Plane | ConstraintKind::Socket(_) | ConstraintKind::Torsion(_)
             | ConstraintKind::Rope { .. } | ConstraintKind::Spring { .. } => true,
@@ -2933,7 +2939,9 @@ fn run_simulation(
             velocity::refresh_frames(&mut assemblies);
         }
         for mc in &mech_constraints {
-            apply_constraint_actuators(mc, &mut assemblies, h);
+            if !matches!(mc.kind, ConstraintKind::Animation(_)) {
+                apply_constraint_actuators(mc, &mut assemblies, h);
+            }
         }
         for asm in &mut assemblies {
             asm.step_start = asm.pos;
@@ -2950,6 +2958,9 @@ fn run_simulation(
         }
         // Include gravity and other external forces in the fixed pivot solve.
         for mc in &mech_constraints {
+            if let ConstraintKind::Animation(ref drive) = mc.kind {
+                drive.apply(mc, &mut assemblies, h);
+            }
             if let ConstraintKind::Hinge(ref spin) = mc.kind {
                 spin.fixed_drive(mc, &mut assemblies, h);
             }
@@ -3794,6 +3805,7 @@ fn build_mechanical_constraint_spec(
     }
 
     let kind = match cls {
+        "AnimationConstraint" => ConstraintKind::Animation(Box::new(animation::Drive::read(ctx, id)?)),
         "TorsionSpringConstraint" => ConstraintKind::Torsion(torsion::Spring::read(ctx, id)),
         "PlaneConstraint" => ConstraintKind::Plane,
         "BallSocketConstraint" | "UniversalConstraint" =>
@@ -4219,7 +4231,7 @@ fn project_mechanical_constraint(
         ConstraintKind::Torsion(spring) => spring.project(mc, assemblies),
         ConstraintKind::Plane => project_plane(mc, assemblies),
         ConstraintKind::Socket(socket) => socket.project(mc, assemblies),
-        ConstraintKind::Line(_) => {}
+        ConstraintKind::Line(_) | ConstraintKind::Animation(_) => {}
         ConstraintKind::Spring {
             limits_enabled,
             min_length,
@@ -4405,7 +4417,7 @@ fn update_constraint_telemetry(
     let (p1, r1, _, _, _, _) = eval_endpoint(&mc.ep1, assemblies);
     let delta = sub3(p1, p0);
     match mc.kind {
-        ConstraintKind::Plane | ConstraintKind::Line(_) | ConstraintKind::Socket(_) => {}
+        ConstraintKind::Plane | ConstraintKind::Line(_) | ConstraintKind::Socket(_) | ConstraintKind::Animation(_) => {}
         ConstraintKind::Torsion(_) => {
             let deg = torsion::angle(&r0, &r1).to_degrees();
             let _ = world::set_engine_property(ctx, &mc.id, "CurrentAngle", json!(deg), None);

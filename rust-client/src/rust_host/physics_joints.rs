@@ -18,6 +18,9 @@ impl<'a> JointInputs<'a> {
         cls: &'a str,
         scan: &'a WorkspaceScan,
     ) -> Option<Self> {
+        if cls == "AnimationConstraint" && animation::Drive::read(ctx, id).is_none() {
+            return None;
+        }
         let part = |att: &str| {
             let id = resolve_attachment_part(ctx, att)?;
             scan.parts
@@ -63,6 +66,7 @@ impl<'a> JointInputs<'a> {
         matches!(
             self.cls,
             "BallSocketConstraint"
+                | "AnimationConstraint"
                 | "RodConstraint"
                 | "HingeConstraint"
                 | "PrismaticConstraint"

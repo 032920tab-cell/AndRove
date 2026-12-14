@@ -35,6 +35,76 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn physical_animation_wakes_only_when_a_drive_can_apply_force() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 60
+        p = Instance.new("Part",workspace)
+        q = Instance.new("Part",workspace)
+        p.CFrame = CFrame.new(0,100,0)
+        q.CFrame = CFrame.new(20,100,0)
+        j = Instance.new("AnimationConstraint",workspace)
+        j.IsKinematic = false
+        j.MaxForce,j.MaxTorque = 0,0
+        j.Attachment0 = Instance.new("Attachment",p)
+        j.Attachment1 = Instance.new("Attachment",q)
+        p.AssemblyLinearVelocity = Vector3.new(1,0,0)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1. / 60.);
+    lua.load(r#"
+        assert(q.Position.Y == 100 and q.AssemblyLinearVelocity.Magnitude == 0)
+        j.MaxForce = 10000
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1. / 60.);
+    lua.load("assert(q.AssemblyLinearVelocity.X < 0 and p.AssemblyLinearVelocity.X > 1)")
+        .exec().unwrap();
+}
+
+#[test]
+fn physical_animation_joint_caps_both_reactions() {
+    run(r#"
+        local q,b = body(4)
+        local j = Instance.new("AnimationConstraint",workspace)
+        j.IsKinematic = false
+        j.Attachment0,j.Attachment1 = a,b
+        j.Transform = CFrame.Angles(0,0,math.pi/2)
+        j.MaxForce,j.MaxTorque = 480,32
+        step()
+        near(p.AssemblyLinearVelocity,v(1,0,0))
+        near(q.AssemblyLinearVelocity,v(-1,0,0))
+        near(p.AssemblyAngularVelocity,v(0,0,-.1))
+        near(q.AssemblyAngularVelocity,v(0,0,.1))
+        assert(p.AssemblyRootPart ~= q.AssemblyRootPart)
+    "#);
+}
+
+#[test]
+fn physical_animation_joint_tracks_local_transform_and_releases_axes() {
+    run(r#"
+        local q,b = body(4)
+        p.Anchored = true
+        a.CFrame = CFrame.Angles(0,0,math.pi/2)
+        local j = Instance.new("AnimationConstraint",workspace)
+        j.IsKinematic = false
+        j.Attachment0,j.Attachment1 = a,b
+        j.Transform = CFrame.new(2,0,0)*CFrame.Angles(0,math.pi/3,0)
+        j.MaxForce,j.MaxTorque = 1e6,1e6
+        j.LinearStrength,j.AngularStrength = 0,0
+        step()
+        near(q.Position,v(4,50,0))
+        near(q.AssemblyAngularVelocity,v(0,0,0))
+        j.LinearStrength = 1
+        for i=1,12 do step() end
+        near(b.WorldPosition,v(0,52,0))
+        near(b.WorldAxis,v(1,0,0))
+        j.AngularStrength = 1
+        for i=1,12 do step() end
+        near(b.WorldAxis,(a.WorldCFrame*j.Transform).RightVector)
+        near(b.WorldSecondaryAxis,(a.WorldCFrame*j.Transform).UpVector)
+    "#);
+}
+
+#[test]
 fn legacy_velocity_respects_gain_mass_and_lift_budget() {
     run(r#"
         workspace.Gravity = 60
