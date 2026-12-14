@@ -2135,6 +2135,65 @@ fn raycast_starting_inside_terrain_skips_the_volume_it_starts_in() -> mlua::Resu
 }
 
 #[test]
+fn diagonal_shape_cast_reaches_offset_obstacles_in_a_million_cell_grid() -> mlua::Result<()> {
+    let mut occupied=vec![false;1_000_000];
+    occupied[(72*100+74)*100+72]=true;
+    let (lua,_world)=spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{"kind":"voxel_grid","origin":[0,0,0],
+            "cell_size":[1,1,1],"dimensions":[100,100,100],"occupancy":occupied,"material":896}}
+    })]);
+    lua.load(r#"
+        local v=Vector3.new
+        local a,b=v(-5,-5,-5),v(105,105,105)
+        for _,pair in {{a,b},{b,a}} do
+            local o,d=pair[1],pair[2]-pair[1]
+            assert(not workspace:Raycast(o,d),"center line misses")
+            local box=workspace:Blockcast(CFrame.new(o),v(1,5,1),d)
+            assert(box and box.Material==Enum.Material.Rock,"offset box")
+            local ball=workspace:Spherecast(o,2,d)
+            assert(ball and ball.Material==Enum.Material.Rock,"offset sphere")
+            assert(not workspace:Spherecast(o,.25,d),"small sphere misses")
+        end
+    "#).exec()
+}
+
+#[test]
+fn wide_snapshot_sweeps_cover_all_expanded_box_contacts() -> mlua::Result<()> {
+    let data=json!({"origin":[-5,-3,1],"cell_size":[2,1,0.5],"dimensions":[5,6,8],
+        "occupancy":vec![true;240]});
+    let grid=super::snapshot_grid(&data)?;
+    for start in [[-7.,-5.,0.],[7.,5.,6.],[1.,0.,3.],[0.,-4.,2.25]] {
+        for d in [[1.,1.,0.5],[-1.,-1.,-0.5],[0.,1.,0.],[2.,-1.,0.],[-2.,0.,0.5]] {
+            for extent in [[0.5,2.,0.25],[3.,0.25,1.],[1.,1.,1.]] {
+                let mut bounds=super::WorldAabb::from_ray(start,d,12.);
+                for i in 0..3 {
+                    bounds.low[i]-=extent[i];
+                    bounds.high[i]+=extent[i];
+                }
+                let half=std::array::from_fn(|i|grid.cell_size[i]*0.5+extent[i]);
+                let mut seen=[None;240];
+                let mut last=0.;
+                for (enter,i) in super::sweep_indices(&grid,start,d,12.,extent,bounds) {
+                    assert!(seen[i].is_none() && enter>=last);
+                    seen[i]=Some(enter);
+                    last=enter;
+                }
+                for (i,enter) in seen.into_iter().enumerate(){
+                    let xyz=[i/48,i/8%6,i%8];
+                    let center=std::array::from_fn(|a|grid.origin[a]+(xyz[a] as f64+0.5)*grid.cell_size[a]);
+                    let pose=CFrameValue::new(center,super::IDENTITY_ROT);
+                    if let Some((hit,_))=ray_box(start,d,&pose,half,12.) {
+                        assert!(enter.is_some_and(|time|time<=hit+1e-9),"late/missed {xyz:?} {start:?} {d:?} {extent:?}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn snapshot_ray_slabs_cover_every_box_hit_without_duplicates() -> mlua::Result<()> {
     let data=json!({"origin":[-5,-3,1],"cell_size":[2,1,0.5],"dimensions":[5,6,8],
         "occupancy":vec![true;240]});

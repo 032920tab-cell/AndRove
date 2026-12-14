@@ -845,13 +845,19 @@ fn query_ranges(g: &SnapshotGrid<'_>, bounds: Option<WorldAabb>) -> [std::ops::R
     })
 }
 
-// Sweep slabs along the fastest grid axis. A slab spans at most one
-// cell width on either other axis. Include both ends for corner hits,
-// and keep the old XYZ order for resolving equal-distance hits.
 fn ray_indices(g: &SnapshotGrid<'_>, o: [f64;3], d: [f64;3], limit: f64)
     -> impl Iterator<Item=(f64,usize)>
 {
-    let ranges = query_ranges(g, Some(WorldAabb::from_ray(o,d,limit)));
+    sweep_indices(g, o, d, limit, [0.; 3], WorldAabb::from_ray(o,d,limit))
+}
+
+// Walk the fastest grid axis. Expand slab entry/exit by the moving
+// body's radius along that axis, then expand the two transverse spans.
+// Each cell belongs to one slab even if it spans many travel intervals.
+fn sweep_indices(g: &SnapshotGrid<'_>, o: [f64;3], d: [f64;3], limit: f64,
+    extent: [f64;3], bounds: WorldAabb) -> impl Iterator<Item=(f64,usize)>
+{
+    let ranges = query_ranges(g, Some(bounds));
     let shape = g.shape;
     let base = g.origin;
     let pitch = g.cell_size;
@@ -865,13 +871,15 @@ fn ray_indices(g: &SnapshotGrid<'_>, o: [f64;3], d: [f64;3], limit: f64)
         let k = if d[a]>0. {ranges[a].start+step} else {ranges[a].end-1-step};
         let plane = |n:usize| (base[a]+pitch[a]*n as f64-o[a])/d[a];
         let (p,q) = (plane(k),plane(k+1));
-        let enter = p.min(q).max(0.);
-        let exit = p.max(q).min(limit);
+        let pad = extent[a] / d[a].abs();
+        let enter = (p.min(q) - pad).max(0.);
+        let exit = (p.max(q) + pad).min(limit);
         let span = |i:usize| {
             let cell = |t:f64| (d[i].mul_add(t,o[i])-base[i])/pitch[i];
             let (u,v) = (cell(enter),cell(exit));
-            let first = ((u.min(v)-1e-9).ceil()-1.) as usize;
-            let end = ((u.max(v)+1e-9).floor()+1.) as usize;
+            let radius = extent[i] / pitch[i] + 1e-9;
+            let first = ((u.min(v)-radius).ceil()-1.) as usize;
+            let end = ((u.max(v)+radius).floor()+1.) as usize;
             first.max(ranges[i].start)..end.min(ranges[i].end)
         };
         let cs = span(c);
@@ -910,10 +918,16 @@ fn voxel_grid_cells<'a>(
 ) -> mlua::Result<impl Iterator<Item = mlua::Result<([f64; 3], [f64; 3], Option<i64>)>> + 'a> {
     let grid = snapshot_grid(data)?;
     let indices = query_indices(&grid, bounds, work)?;
+    let cell = voxel_reader(grid, data.get("material"), ignore_water);
+    Ok(indices.filter_map(cell))
+}
+
+fn voxel_reader<'a>(grid: SnapshotGrid<'a>, common: Option<&'a Json>, ignore_water: bool)
+    -> impl Fn(usize) -> Option<mlua::Result<([f64;3], [f64;3], Option<i64>)>> + 'a
+{
     let SnapshotGrid { origin, cell_size, shape, occupancy, materials } = grid;
-    let common = data.get("material");
     let half = cell_size.map(|v| v * 0.5);
-    Ok(indices.filter_map(move |index| {
+    move |index| {
         match occupancy[index].as_bool() {
             Some(false) => return None,
             None => return Some(Err(err("voxel occupancy must be boolean"))),
@@ -930,7 +944,7 @@ fn voxel_grid_cells<'a>(
         let xyz = [index / (shape[1] * shape[2]), (index / shape[2]) % shape[1], index % shape[2]];
         let center = std::array::from_fn(|i| origin[i] + cell_size[i] * (xyz[i] as f64 + 0.5));
         Some(Ok((center, half, material)))
-    }))
+    }
 }
 fn ray_box(
     origin: [f64; 3],

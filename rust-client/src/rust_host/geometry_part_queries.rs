@@ -2027,10 +2027,25 @@ fn sweep_world(
                             };
                             match data.get("kind").and_then(Json::as_str) {
                                 Some("voxel_grid") => {
-                                    for cell in
-                                        voxel_grid_cells(&data, cf.ignore_water, Some(swept_aabb), &mut work)?
-                                    {
-                                        let (center, half, material) = cell?;
+                                    let grid = snapshot_grid(&data)?;
+                                    // Scaling is linear about the source pivot. The larger
+                                    // endpoint radius bounds every intermediate pose, even
+                                    // for an asymmetric mesh with an off-center pivot.
+                                    let scale = 1. + motion.gradient.max(0.) * cur_limit / length;
+                                    let extent = std::array::from_fn(|i| {
+                                        let lo = (source.bounds.low[i] - motion.center[i]).abs();
+                                        let hi = (source.bounds.high[i] - motion.center[i]).abs();
+                                        lo.max(hi) * scale + motion.margin + CONTACT_EPS
+                                    });
+                                    let indices = sweep_indices(&grid, motion.center, motion.direction,
+                                        cur_limit, extent, swept_aabb);
+                                    let cell = voxel_reader(grid, data.get("material"), cf.ignore_water);
+                                    let mut best_index = usize::MAX;
+                                    for (enter, index) in indices {
+                                        if enter > cur_limit + CONTACT_EPS { break; }
+                                        charge(&mut work, 1)?;
+                                        let Some(candidate_cell) = cell(index) else { continue };
+                                        let (center, half, material) = candidate_cell?;
                                         if !swept_aabb.overlaps_center_extents(center, half) {
                                             continue;
                                         }
@@ -2042,7 +2057,11 @@ fn sweep_world(
                                         if let Some(hit) =
                                             sweep(source, &target, motion, cur_limit, &mut work)?
                                         {
-                                            if better(hit.distance, candidate, &best) {
+                                            if better(hit.distance, candidate, &best)
+                                                || (best_index != usize::MAX && index < best_index
+                                                    && hit.distance == cur_limit)
+                                            {
+                                                best_index = index;
                                                 let mat = material.ok_or_else(|| {
                                                     err("Terrain hit material is unavailable")
                                                 })?;
