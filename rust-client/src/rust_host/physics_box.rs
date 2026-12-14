@@ -98,6 +98,9 @@ pub(super) fn mesh_face(
                 .iter()
                 .position(|&axis| len3(cross3(axis, normal)) < 4e-6)
             else {
+                if part.shape == 1 {
+                    return poly::mesh_edge(part, normal, triangles).unwrap_or(fallback);
+                }
                 return fallback;
             };
             if part.shape == 2 && k != 0 {
@@ -113,7 +116,7 @@ pub(super) fn mesh_face(
         }
         3 | 4 => {
             let Some(face) = poly::mesh_planes(part, normal, &mut planes) else {
-                return fallback;
+                return poly::mesh_edge(part, normal, triangles).unwrap_or(fallback);
             };
             face
         }

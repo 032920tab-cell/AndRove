@@ -2,9 +2,6 @@
 use super::*;
 type V = [f64; 3];
 
-// Intersect the cylinder's side contact line with each coplanar triangle.
-// Union the intervals before taking moments: the line may run exactly along
-// a shared edge, and a gap between supports must carry no load.
 pub(super) fn mesh_side(
     part: &geometry::PosedPrimitive,
     normal: V,
@@ -15,63 +12,7 @@ pub(super) fn mesh_side(
     let n = normalize3(sub3(normal, scale3(axis, axial)));
     let (half, r) = posed_dimensions(part);
     let origin = sub3(part.position, scale3(n, r));
-    let side = cross3(n, axis);
-    let mut spans = Vec::new();
-    for triangle in triangles {
-        let local = triangle.map(|p| sub3(p, origin));
-        if local
-            .iter()
-            .any(|&p| dot3(n, p).abs() > 2e-7 + len3(p) * axial.abs())
-        {
-            continue;
-        }
-        let mut lo = f64::INFINITY;
-        let mut hi = f64::NEG_INFINITY;
-        let mut prev = local[2];
-        let mut d = dot3(side, prev);
-        for p in local {
-            let next = dot3(side, p);
-            if next.abs() <= 1e-8 {
-                let x = dot3(axis, p);
-                lo = lo.min(x);
-                hi = hi.max(x);
-            }
-            if d * next < 0. {
-                let x = dot3(axis, add3(prev, scale3(sub3(p, prev), d / (d - next))));
-                lo = lo.min(x);
-                hi = hi.max(x);
-            }
-            prev = p;
-            d = next;
-        }
-        lo = lo.max(-half);
-        hi = hi.min(half);
-        if hi > lo {
-            spans.push((lo, hi));
-        }
-    }
-    spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-    let mut end = -half;
-    let mut length = 0.;
-    let mut moment = 0.;
-    for (lo, hi) in spans {
-        let start = lo.max(end);
-        if hi <= start {
-            continue;
-        }
-        length += hi - start;
-        moment += (hi - start) * (hi + start) * 0.5;
-        end = hi;
-    }
-    if length < 1e-8 {
-        return None;
-    }
-    Some(summaries::Face {
-        point: add3(origin, scale3(axis, moment / length)),
-        normal: n,
-        length,
-        area: 0.,
-    })
+    poly::mesh_line(origin, axis, half, normal, triangles)
 }
 
 #[test]

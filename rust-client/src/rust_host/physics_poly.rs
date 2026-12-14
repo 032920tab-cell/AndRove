@@ -116,6 +116,118 @@ impl Hull {
     }
 }
 
+pub(super) fn mesh_edge(
+    part: &geometry::PosedPrimitive,
+    normal: V,
+    triangles: impl Iterator<Item = [V; 3]>,
+) -> Option<summaries::Face> {
+    let hull = Hull::from_frame(part.shape as u8, part.rotation, scale3(part.size, 0.5));
+    let (start, edge) = hull.support_segment(scale3(normal, -1.));
+    let length = len3(edge);
+    if length <= 1e-8 {
+        return None;
+    }
+    let center = add3(part.position, add3(start, scale3(edge, 0.5)));
+    mesh_line(
+        center,
+        scale3(edge, 1. / length),
+        length * 0.5,
+        normal,
+        triangles,
+    )
+}
+
+#[test]
+fn corner_wedge_edge_uses_only_supported_lengths() {
+    let body = geometry::PosedPrimitive {
+        position: [0.; 3],
+        size: [10., 2., 2.],
+        rotation: IDENTITY_ROT,
+        shape: 4,
+    };
+    // The lower rear edge runs from (-5,-1,1) to (5,-1,1).
+    let normal = normalize3([0., 1., -1.]);
+    let triangles = [
+        [[-5., -1., 1.], [-3., -1., 1.], [-4., 0., 2.]],
+        [[2., -1., 1.], [3., -1., 1.], [2., 0., 2.]],
+    ];
+    let face = mesh_edge(&body, normal, triangles.into_iter()).unwrap();
+    assert!((face.length - 3.).abs() < 1e-10);
+    assert!(len3(sub3(face.point, [-5.5 / 3., -1., 1.])) < 1e-10);
+    // A unique extremal corner must not acquire a fictitious contact line.
+    assert!(mesh_edge(&body, normalize3([1., 1., -1.]), triangles.into_iter()).is_none());
+}
+
+// Union the supported intervals before taking moments: an edge may run
+// exactly along a triangle seam, and gaps must carry no load.
+pub(super) fn mesh_line(
+    origin: V,
+    axis: V,
+    half: f64,
+    normal: V,
+    triangles: impl Iterator<Item = [V; 3]>,
+) -> Option<summaries::Face> {
+    let axial = dot3(normal, axis);
+    let n = normalize3(sub3(normal, scale3(axis, axial)));
+    let side = cross3(n, axis);
+    let mut spans = Vec::new();
+    for triangle in triangles {
+        let local = triangle.map(|p| sub3(p, origin));
+        if local
+            .iter()
+            .any(|&p| dot3(n, p).abs() > 2e-7 + len3(p) * axial.abs())
+        {
+            continue;
+        }
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        let mut prev = local[2];
+        let mut d = dot3(side, prev);
+        for p in local {
+            let next = dot3(side, p);
+            if next.abs() <= 1e-8 {
+                let x = dot3(axis, p);
+                lo = lo.min(x);
+                hi = hi.max(x);
+            }
+            if d * next < 0. {
+                let x = dot3(axis, add3(prev, scale3(sub3(p, prev), d / (d - next))));
+                lo = lo.min(x);
+                hi = hi.max(x);
+            }
+            prev = p;
+            d = next;
+        }
+        lo = lo.max(-half);
+        hi = hi.min(half);
+        if hi > lo {
+            spans.push((lo, hi));
+        }
+    }
+    spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut end = -half;
+    let mut length = 0.;
+    let mut moment = 0.;
+    for (lo, hi) in spans {
+        let start = lo.max(end);
+        if hi <= start {
+            continue;
+        }
+        length += hi - start;
+        moment += (hi - start) * (hi + start) * 0.5;
+        end = hi;
+    }
+    if length < 1e-8 {
+        return None;
+    }
+    Some(summaries::Face {
+        point: add3(origin, scale3(axis, moment / length)),
+        normal: n,
+        length,
+        area: 0.,
+    })
+}
+
 // Side planes of the incident wedge face, relative to its first vertex.
 pub(super) fn mesh_planes(
     part: &geometry::PosedPrimitive,

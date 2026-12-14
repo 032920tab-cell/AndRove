@@ -9638,6 +9638,37 @@ mod tests {
     }
 
     #[test]
+    fn tilted_edges_share_mesh_support_across_gaps() {
+        let (lua, _world, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local g=game:GetService("GeometryService")
+            for i,class in {"Part","WedgePart","Part","WedgePart"} do
+                local center=Vector3.yAxis*(i*40)
+                local model=Instance.new("Model")
+                for _,x in (if i<=2 then {-3,3} else {3,-3}) do
+                    local p=Instance.new("Part",model)
+                    p.Anchored=true
+                    p.Size=Vector3.new(2,12,1)
+                    p.Position=center+Vector3.new(x,0,4.5)
+                end
+                local mesh=g:BakeToMeshAsync(model)
+                mesh.Parent=workspace
+                mesh.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                local body=Instance.new(class,workspace)
+                body.Size=Vector3.new(10,2,2)
+                body.CFrame=CFrame.new(center)*CFrame.Angles(-math.pi/4,0,0)
+                body.CustomPhysicalProperties=mesh.CustomPhysicalProperties
+                body.AssemblyLinearVelocity=Vector3.zAxis*360
+                workspace:StepPhysics(1/60,{body})
+                local v,w=body.AssemblyLinearVelocity,body.AssemblyAngularVelocity
+                assert((v+Vector3.zAxis*360).Magnitude<.1,i..": "..tostring(v))
+                assert(w.Magnitude<.1,i..": "..tostring(w))
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn cylinder_side_rebounds_across_disconnected_mesh_strips() {
         let (lua, _world, _sched) = setup_world(vec![]);
         lua.load(r#"
