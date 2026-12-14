@@ -907,7 +907,7 @@ impl TerrainSweep<'_> {
             if budget == 0 {
                 break;
             }
-            for (min, max) in
+            for (min, max, material) in
                 geometry::terrain_solid_aabb_near(ctx, Some(tid), q_min, q_max, budget)
             {
                 let cell_key = (
@@ -920,7 +920,7 @@ impl TerrainSweep<'_> {
                 );
                 if self.seen.insert(cell_key) {
                     self.cells
-                        .push(StaticCollider::terrain(tid, Aabb3 { min, max }));
+                        .push(StaticCollider::voxel(tid, Aabb3 { min, max }, material));
                     if self.seen.len() >= MAX_TERRAIN_CELLS {
                         break;
                     }

@@ -310,9 +310,6 @@ struct Scene {
     // part keeps its row, so alternate activation can't grow the table.
     passive_bounds: RefCell<Rc<PassiveIndex>>,
     sparse: Vec<Arc<str>>,
-    // Indexed by fixed collider slot, not by part: a grid can contain
-    // several surface materials under the same Terrain instance.
-    terrain_materials: Vec<(usize, i32)>,
 }
 
 const FIXED_BLOCK: usize = 32;
@@ -394,7 +391,8 @@ fn fixed_part(
     let half = scale3(read_part_size(ctx, id)?, 0.5);
     let bounds = Aabb3::from_center_extents(pos, world_extents(&rot, half));
     let shape = precise::kind(ctx, id, &rot);
-    let surface = if can_collide { surfaces.intern(read_surface_props(ctx, id)) } else { None };
+    let surface = if can_collide { surfaces.intern(read_surface_props(ctx, id)) } else { None }
+        .map(ColliderSurface::Part).unwrap_or(ColliderSurface::Default);
     let character_ancestor = scan.character_ancestor(ctx, id);
     Some(StaticCollider { id: id.clone(), character_ancestor, bounds, surface, can_touch, can_collide, shape })
 }
@@ -507,8 +505,7 @@ fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut Surfa
                     scene.sparse.push(id.clone());
                 }
                 let grid = geometry::terrain_snapshot_boxes(ctx,id,MAX_TERRAIN_CELLS,|min,max,mat| {
-                    scene.terrain_materials.push((scene.fixed.len(), mat));
-                    scene.fixed.push(StaticCollider::terrain(id, Aabb3 { min, max }));
+                    scene.fixed.push(StaticCollider::voxel(id, Aabb3 { min, max }, mat));
                 });
                 if !grid {
                     if let Some(bounds) = read_terrain_bounds(ctx, id) {
@@ -2076,25 +2073,45 @@ impl Default for SurfaceProps {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ColliderSurface {
+    Default,
+    Part(SurfaceId),
+    Terrain(i32),
+}
+
 #[derive(Clone)]
 struct StaticCollider {
     shape: u8,
     id: Arc<str>,
     character_ancestor: Option<CharacterId>,
     bounds: Aabb3,
-    surface: Option<SurfaceId>,
+    surface: ColliderSurface,
     can_touch: bool,
     can_collide: bool,
 }
 
 impl StaticCollider {
     fn terrain(id: &Arc<str>, bounds: Aabb3) -> Self {
-        Self { id: id.clone(), character_ancestor: None, bounds, surface: None, shape: 1,
+        Self { id: id.clone(), character_ancestor: None, bounds, surface: ColliderSurface::Default, shape: 1,
             can_touch: false, can_collide: true }
     }
 
+    fn voxel(id: &Arc<str>, bounds: Aabb3, material: i32) -> Self {
+        Self { surface: ColliderSurface::Terrain(material), ..Self::terrain(id, bounds) }
+    }
+
     fn surface(&self, rows: &[SurfaceProps]) -> SurfaceProps {
-        self.surface.map(|id| rows[id.0 as usize]).unwrap_or_default()
+        match self.surface {
+            ColliderSurface::Default => SurfaceProps::default(),
+            ColliderSurface::Part(id) => rows[id.0 as usize],
+            ColliderSurface::Terrain(code) => {
+                let Some(p) = crate::engine_physical_properties::PhysicalPropertiesValue::from_material(code.into())
+                    else { return SurfaceProps::default() };
+                let [density, friction, elasticity, friction_weight, elasticity_weight, _] = p.components().map(f64::from);
+                SurfaceProps { density, friction, elasticity, friction_weight, elasticity_weight, customized: true }
+            }
+        }
     }
 }
 
@@ -12511,6 +12528,48 @@ mod tests {
             local params=RaycastParams.new()
             params.IgnoreWater=true
             assert(not workspace:Raycast(v(6,28,2),v(0,-16,0),params),"buried rock")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn snapshot_and_edited_terrain_use_the_same_material_friction() {
+        let (lua, _ctx, _sched) = setup_world(vec![json!({
+            "id":"ice_sheet","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+            "properties":{"CanCollide":true,"CollisionGeometry":{
+                "kind":"voxel_grid","origin":[-16,16,-16],"cell_size":[64,4,8],
+                "dimensions":[1,1,2],"occupancy":[true,true],"materials":[1536,896]
+            }}
+        })]);
+        lua.load(r#"
+            local v,cf,m=Vector3.new,CFrame.new,Enum.Material
+            workspace.Gravity=100
+            local t=workspace.Terrain
+            t:FillBlock(cf(16,18,4),v(64,4,8),m.Ice)
+            t:FillBlock(cf(16,18,12),v(64,4,8),m.Rock)
+            local function slide()
+                local parts={}
+                for i,z in {-12,-4,4,12} do
+                    local p=Instance.new("Part",workspace)
+                    p.Size=v(2,2,2)
+                    p.CFrame=cf(0,21,z)
+                    p.AssemblyLinearVelocity=v(24,0,0)
+                    parts[i]=p
+                end
+                workspace:StepPhysics(.3,parts)
+                local speeds={}
+                for i,p in parts do
+                    assert(math.abs(p.Position.Y-21)<.02,"lost floor")
+                    speeds[i]=p.AssemblyLinearVelocity.X
+                    p:Destroy()
+                end
+                return speeds
+            end
+            local s=slide()
+            assert(s[1]>s[2]+5 and s[3]>s[4]+5,table.concat(s,","))
+            assert(math.abs(s[1]-s[3])<.01 and math.abs(s[2]-s[4])<.01)
+            t:ReplaceMaterial(Region3.new(v(-16,16,-16),v(48,20,16)),4,m.Ice,m.Rock)
+            local updated=slide()
+            for _,speed in updated do assert(math.abs(speed-s[2])<.01,"stale material") end
         "#).exec().unwrap();
     }
 

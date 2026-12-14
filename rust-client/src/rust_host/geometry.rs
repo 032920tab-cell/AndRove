@@ -6051,13 +6051,6 @@ pub(crate) mod terrain_voxels {
         with_grid(ctx, terrain_id, |g| g.is_some())
     }
 
-    /// The static solver identifies an occupied cell by its world-space
-    /// minimum corner. Use the exact cell, including on voxel boundaries.
-    pub(crate) fn terrain_cell_material(ctx: &WorldRef, terrain_id: &str, min: [f64; 3]) -> Option<i32> {
-        let key = min.map(|v| (v / CELL_SIZE).round() as i32);
-        with_grid(ctx, terrain_id, |grid| grid?.cells.get(&key).map(|voxel| voxel.material))
-    }
-
     #[inline]
     fn aabb_cell_bounds(query_min: [f64; 3], query_max: [f64; 3]) -> Option<([i32; 3], [i32; 3])> {
         let mut lo = [0i32; 3];
@@ -6156,7 +6149,7 @@ pub(crate) mod terrain_voxels {
         });
     }
 
-    /// Return `(min, max)` world-space `[f64; 3]` AABBs of solid (non-Air, non-Water)
+    /// Return world-space bounds and material of solid (non-Air, non-Water)
     /// `4x4x4`-stud `Terrain` cells overlapping `[query_min, query_max]`, up to `limit`.
     pub(crate) fn terrain_solid_aabb_near(
         ctx: &WorldRef,
@@ -6164,7 +6157,7 @@ pub(crate) mod terrain_voxels {
         query_min: [f64; 3],
         query_max: [f64; 3],
         limit: usize,
-    ) -> Vec<([f64; 3], [f64; 3])> {
+    ) -> Vec<([f64; 3], [f64; 3], i32)> {
         if limit == 0 {
             return Vec::new();
         }
@@ -6196,7 +6189,7 @@ pub(crate) mod terrain_voxels {
                         ];
                         let max = [min[0] + CELL_SIZE, min[1] + voxel.solid_height(), min[2] + CELL_SIZE];
                         if max[1] < query_min[1] { return true; }
-                        out.push((min, max));
+                        out.push((min, max, voxel.material));
                         if out.len() >= limit {
                             return false;
                         }
