@@ -919,6 +919,9 @@ fn sandbox_snapshot_with(animate_source: Option<&str>) -> Result<Value, String> 
         serde_json::from_str(include_str!("../../tools/fixtures/rust-rewrite/compact/snapshot.json"))
             .map_err(|_| "Local sandbox fixture is invalid")?;
     snapshot["initial_replication_complete"] = json!(true);
+    // The replication fixture includes a sample job id. It is still a local
+    // client with no server. Don't infer online status from that id.
+    snapshot["offline_sandbox"] = json!(true);
     // The compact replication sample predates player UI. PlayerGui is a
     // per-player engine container, not something a LocalScript can create.
     if let Some(player) = snapshot["local_player"].as_str().map(str::to_owned) {
@@ -1004,6 +1007,7 @@ mod tests {
         assert_eq!(animate_script(Some(&nowhere)), None);
         let mut expected = fixture();
         expected["initial_replication_complete"] = json!(true);
+        expected["offline_sandbox"] = json!(true);
         let player = expected["local_player"].as_str().unwrap().to_owned();
         expected["nodes"].as_array_mut().unwrap().push(json!({
             "id":format!("{player}:gui"),"class_name":"PlayerGui","name":"PlayerGui",

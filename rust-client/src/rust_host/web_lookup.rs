@@ -276,6 +276,11 @@ fn driver(lua: &Lua, ctx: &WorldRef, class: &'static str, name: &'static str, st
             .filter(|id| world::is_a(&ctx, id, class))
             .ok_or_else(|| err(format!("Expected ':' not '.' calling member function {name}")))?;
         let start = starter(lua, &ctx, &id, args)?;
+        if matches!(start, Start::Fetch(..))
+            && ctx.borrow().snapshot.get("offline_sandbox").and_then(Json::as_bool) == Some(true)
+        {
+            return Err(err("Web lookup unavailable in the offline sandbox"));
+        }
         begin(lua, start, can_wait)
     })?;
     let poll_fn = lua.create_function(|lua, token: f64| poll(lua, token as u64))?;

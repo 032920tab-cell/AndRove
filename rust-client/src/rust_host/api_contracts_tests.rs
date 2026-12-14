@@ -557,3 +557,29 @@ fn procedural_models_coalesce_edits_and_preserve_contents_on_detach() -> Result<
     lua.load("assert(proc.PrimaryPart==keep and keep:IsDescendantOf(proc));proc:Destroy()")
         .exec()
 }
+
+#[test]
+fn sandbox_flag_distinguishes_offline_jobs_and_keeps_lookup_local() -> Result<()> {
+    let (lua, w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    w.borrow_mut().snapshot["job_id"] = json!("local-fixture");
+    lua.load("t=game:GetService('TestService');assert(not t.Enabled)")
+        .exec()?;
+    w.borrow_mut().snapshot["offline_sandbox"] = json!(true);
+    w.borrow_mut().snapshot["client_api"] = json!({"items":{"2":{"Id":2}}});
+    lua.load(
+        r#"
+        assert(t.Enabled)
+        task.spawn(function()
+            local a=game:GetService("AvatarEditorService")
+            assert(a:GetItemDetailsAsync(2,Enum.AvatarItemType.Asset).Id==2)
+            local ok,why=pcall(assets.GetBundleDetailsAsync,assets,123)
+            assert(not ok and string.find(tostring(why),"offline sandbox"))
+            checked=true
+        end)
+    "#,
+    )
+    .exec()?;
+    tick(&lua, &s);
+    lua.load("assert(checked)").exec()
+}

@@ -475,11 +475,17 @@ pub(super) fn install(ctx: &WorldRef) {
         let enabled = world::stored_property(ctx, id, "Enabled")
             .and_then(|v| v.as_bool())
             .unwrap_or_else(|| {
-                ctx.borrow()
+                let world = ctx.borrow();
+                world
                     .snapshot
-                    .get("job_id")
-                    .and_then(|v| v.as_str())
-                    .is_none_or(str::is_empty)
+                    .get("offline_sandbox")
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+                    || world
+                        .snapshot
+                        .get("job_id")
+                        .and_then(|v| v.as_str())
+                        .is_none_or(str::is_empty)
             });
         Ok(Some(Value::Boolean(enabled)))
     });
