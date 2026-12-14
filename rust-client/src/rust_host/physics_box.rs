@@ -86,6 +86,9 @@ pub(super) fn mesh_face(
         return fallback;
     };
     let half = scale3(part.size, 0.5);
+    if part.shape == 2 && dot3(col0(&part.rotation), normal).abs() < 4e-6 {
+        return drum::mesh_side(part, normal, triangles).unwrap_or(fallback);
+    }
     let mut planes = [([0.; 3], 0.); 4];
     let (origin, n, sides) = match part.shape {
         1 | 2 => {

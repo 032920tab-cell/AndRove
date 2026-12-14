@@ -9638,6 +9638,50 @@ mod tests {
     }
 
     #[test]
+    fn cylinder_side_rebounds_across_disconnected_mesh_strips() {
+        let (lua, _world, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local g=game:GetService("GeometryService")
+            for i,spin in {0,30,0,30} do
+                local center=Vector3.yAxis*(i*40)
+                local model=Instance.new("Model")
+                local function strip(x,width)
+                    local p=Instance.new("Part",model)
+                    p.Anchored=true
+                    p.Size=Vector3.new(width,12,1)
+                    p.Position=center+Vector3.new(x,0,4.5)
+                end
+                if i<=2 then
+                    strip(-3,2)
+                    strip(3,2)
+                else
+                    strip(-3,2)
+                    strip(10,2)
+                end
+                local mesh=g:BakeToMeshAsync(model)
+                mesh.Parent=workspace
+                mesh.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                local roller=Instance.new("Part",workspace)
+                roller.Shape=Enum.PartType.Cylinder
+                roller.Size=Vector3.new(10,2,2)
+                roller.Position=center
+                roller.CustomPhysicalProperties=mesh.CustomPhysicalProperties
+                roller.AssemblyLinearVelocity=Vector3.zAxis*360
+                roller.AssemblyAngularVelocity=Vector3.xAxis*spin
+                workspace:StepPhysics(1/60,{roller})
+                local v,w=roller.AssemblyLinearVelocity,roller.AssemblyAngularVelocity
+                if i<=2 then
+                    assert((v+Vector3.zAxis*360).Magnitude<.1,i..": "..tostring(v))
+                    assert((w-Vector3.xAxis*spin).Magnitude<.1,tostring(w))
+                else
+                    assert(w.Y< -10 and v.Z> -350,i..": "..tostring(w))
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn triangular_sides_and_cylinder_caps_report_mesh_contact_area() {
         let (lua, _world, sched) = setup_world(vec![]);
         lua.load(r#"
