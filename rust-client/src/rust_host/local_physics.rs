@@ -2993,7 +2993,7 @@ fn run_simulation(
         for (index, asm) in assemblies.iter_mut().enumerate() {
             clamp_motion(asm);
             if contact_order.len() > 1
-                && flights.defer_spin(ctx, index, asm, h, colliders, &no_collide) {
+                && flights.defer_spin(index, asm) {
                 continue;
             }
             let elapsed = integrate_rotation(ctx, asm, h, contact_order.is_empty(), colliders, &surface_rows,
@@ -8234,6 +8234,47 @@ mod tests {
             drop(0,true)
             drop(2,false)
         "#).exec().unwrap()
+    }
+
+    #[test]
+    fn spinning_beam_orders_wall_and_dynamic_contacts() {
+        let (lua, _world, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            for i,wallZ in {1.25,3.5,3.5} do
+                local center=Vector3.new(0,i*40,0)
+                local function part(size,offset)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=size
+                    p.Position=center+offset
+                    p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                    return p
+                end
+                local wall=part(Vector3.new(40,40,.25),Vector3.zAxis*wallZ)
+                wall.Anchored=true
+                local beam=part(Vector3.new(12,.25,.25),Vector3.zero)
+                -- Span the beam's full thickness so the side impulse does
+                -- not tip it out of plane before its flat wall rebound.
+                local target=part(Vector3.new(.2,.2,if i==3 then .2 else .8),Vector3.new(3,3,2))
+                beam.AssemblyLinearVelocity=Vector3.zAxis*240
+                beam.AssemblyAngularVelocity=Vector3.zAxis*math.pi*30
+                workspace:StepPhysics(1/60,{beam,target})
+                local v=target.AssemblyLinearVelocity
+                if i==1 then
+                    assert(v.Magnitude<.001,tostring(v))
+                else
+                    assert(v.X< -1 and v.Y>1,tostring(v))
+                end
+                if i==3 then
+                    local r=beam.CFrame
+                    local extent=6*math.abs(r.RightVector.Z)+.125*(math.abs(r.UpVector.Z)+math.abs(r.LookVector.Z))
+                    assert(beam.Position.Z+extent<=wallZ-.125+.002,tostring(beam.Position.Z+extent))
+                else
+                    assert(beam.AssemblyLinearVelocity.Z< -200,tostring(beam.AssemblyLinearVelocity))
+                    assert(math.abs(beam.Position.Z-(2*(wallZ-.25)-4))<.01,tostring(beam.Position))
+                end
+            end
+        "#).exec().unwrap();
     }
 
     #[test]

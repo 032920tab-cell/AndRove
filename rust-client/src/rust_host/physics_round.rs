@@ -169,6 +169,7 @@ pub(super) fn cast_sphere(
 #[derive(Default)]
 pub(super) struct Sweep {
     spinning: Vec<usize>,
+    fallback: Vec<usize>,
     rows: Vec<(usize, Aabb3)>,
     member: Option<compound::Impact>,
 }
@@ -178,34 +179,13 @@ impl Sweep {
         self.spinning.clear();
     }
 
-    pub(super) fn defer_spin(
-        &mut self,
-        ctx: &world::WorldRef,
-        index: usize,
-        b: &SimulatedAssembly,
-        h: f64,
-        colliders: Colliders<'_>,
-        ignore: &HashMap<String, HashSet<String>>,
-    ) -> bool {
+    pub(super) fn defer_spin(&mut self, index: usize, b: &SimulatedAssembly) -> bool {
         if !b.can_collide
             || b.humanoid_id.is_some()
             || (!b.compound() && !(1..=4).contains(&b.shape))
             || dot3(b.ang_vel, b.ang_vel) <= 1e-16
         {
             return false;
-        }
-        // Keep the fixed-contact solver in charge when a wall could
-        // interrupt this arc before the dynamic impact.
-        if !colliders.is_empty() {
-            for (id, _, part, _) in solids(b) {
-                let area = spin::member_bounds(b, part, h);
-                let excluded = ignore.get(id);
-                for (_, c) in colliders.nearby(area) {
-                    if eligible(b, c, area, excluded) && !spin::clears(ctx, b, part, c, h) {
-                        return false;
-                    }
-                }
-            }
         }
         self.spinning.push(index);
         true
@@ -406,7 +386,7 @@ impl Sweep {
         }
         // Only fast sets need a second broad phase. Keep the usual endpoint
         // solver as the final pass for stacks and persistent overlap.
-        let budget = if self.rows.len() > 1 {
+        let budget = if self.rows.len() > 1 || !self.spinning.is_empty() {
             (self.rows.len() * 2).clamp(8, 64)
         } else {
             0
@@ -421,9 +401,23 @@ impl Sweep {
             // A rebound can create an impact that was absent from the
             // initial straight paths. Stop all flights at that boundary.
             let mut redirected = false;
+            let mut wall = None;
+            self.fallback.clear();
             if event < budget && !colliders.is_empty() {
                 for &(i, _) in &self.rows {
                     let body = &bodies[i];
+                    if self.rotates(i) {
+                        match spin::wall(ctx, body, colliders, ignore, dt) {
+                            Ok(Some(hit)) => {
+                                dt = hit.time;
+                                wall = Some((i, hit));
+                                redirected = true;
+                                continue;
+                            }
+                            Ok(None) => continue,
+                            Err(()) => self.fallback.push(i),
+                        }
+                    }
                     let speed = len3(body.lin_vel);
                     if speed * dt < 1e-9 {
                         continue;
@@ -451,6 +445,7 @@ impl Sweep {
                                 let t = (d / speed).max(1e-9);
                                 if t < dt {
                                     dt = t;
+                                    wall = None;
                                     redirected = true;
                                 }
                             }
@@ -475,7 +470,9 @@ impl Sweep {
                             }
                         }
                     }
-                    if colliders.is_empty() {
+                    if colliders.is_empty()
+                        || (event < budget && self.rotates(i) && !self.fallback.contains(&i))
+                    {
                         body.pos = add3(body.pos, scale3(body.lin_vel, dt));
                     } else if !swept_fixed(body, remaining, colliders, shapes.bounds(i, body)) {
                         integrate_assembly(
@@ -506,6 +503,16 @@ impl Sweep {
                     }
                 }
                 remaining = (remaining - dt).max(0.);
+            }
+            if let Some((index, hit)) = wall {
+                hit.apply(
+                    ctx,
+                    &mut bodies[index],
+                    colliders,
+                    surfaces,
+                    contacts,
+                    summaries.as_deref_mut(),
+                );
             }
             if redirected {
                 continue;

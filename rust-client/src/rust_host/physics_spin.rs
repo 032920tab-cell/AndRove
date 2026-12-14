@@ -60,13 +60,25 @@ fn cast(a: Flight, b: Flight, limit: f64) -> Result<Option<(f64, summaries::Face
         return Ok(None);
     }
     let mut time = 0.;
-    for _ in 0..64 {
+    let mut release = 1e-6 / bound;
+    for _ in 0..96 {
         let (p, q) = (a.pose(time), b.pose(time));
         let gap = p.separating_gap(&q).ok_or(())?;
         if gap < 1e-6 {
             if let Some((face, _)) = round::member_contact(&p, &q, [0.; 3]) {
                 let relative = sub3(a.velocity(time, face.point), b.velocity(time, face.point));
                 if dot3(relative, face.normal) >= -1e-9 {
+                    // A rebounding tip can be moving away while the opposite
+                    // tip swings into the same wall later in this interval.
+                    // Step outside contact tolerance, then resume the cast.
+                    if dot3(relative, face.normal) > 1e-7 {
+                        if time >= limit {
+                            return Ok(None);
+                        }
+                        time = (time + release).min(limit);
+                        release *= 2.;
+                        continue;
+                    }
                     return Err(());
                 }
                 return Ok(Some((time, face)));
@@ -110,26 +122,84 @@ pub(super) fn members(
     cast(left, right, limit).ok().flatten()
 }
 
-pub(super) fn clears(
-    ctx: &world::WorldRef,
-    b: &SimulatedAssembly,
-    moving: Solid,
-    col: &StaticCollider,
-    h: f64,
-) -> bool {
-    if col.shape & precise::MESH != 0 {
-        return false;
+pub(super) struct Wall {
+    pub(super) time: f64,
+    collider: usize,
+    member: usize,
+    face: summaries::Face,
+}
+
+impl Wall {
+    pub(super) fn apply(
+        self,
+        ctx: &world::WorldRef,
+        body: &mut SimulatedAssembly,
+        colliders: Colliders<'_>,
+        surfaces: &[SurfaceProps],
+        contacts: &mut BTreeSet<(String, String)>,
+        frame: Option<&mut summaries::Frame>,
+    ) {
+        let col = colliders.get(self.collider);
+        let material = {
+            let Some((id, touch, _, _)) = round::solids(body).nth(self.member) else {
+                return;
+            };
+            if touch && col.can_touch {
+                insert_ordered_pair(contacts, id, &col.id);
+            }
+            if let Some(f) = frame {
+                f.fixed(id, summaries::Motion::of(body), col, self.face);
+            }
+            if body.compound() {
+                read_surface_props(ctx, id)
+            } else {
+                body.surface
+            }
+        };
+        body.ensure_inertia(ctx);
+        round::fixed_impulse(ctx, body, col, self.collider, surfaces, material, self.face);
     }
-    let Some(part) = precise::posed(ctx, &col.id, col.shape, col.bounds) else {
-        return false;
-    };
-    let fixed = Flight {
-        part,
-        center: part.position,
-        linear: [0.; 3],
-        angular: [0.; 3],
-    };
-    matches!(cast(Flight::body(b, moving), fixed, h), Ok(None))
+}
+
+// Predict only. A different flight may shorten the interval before we commit
+// the impulse, touch events or collision summaries.
+pub(super) fn wall(
+    ctx: &world::WorldRef,
+    body: &SimulatedAssembly,
+    colliders: Colliders<'_>,
+    ignore: &HashMap<String, HashSet<String>>,
+    mut limit: f64,
+) -> Result<Option<Wall>, ()> {
+    let mut hit = None;
+    for (member, (id, _, moving, _)) in round::solids(body).enumerate() {
+        let area = member_bounds(body, moving, limit);
+        let excluded = ignore.get(id);
+        for (collider, col) in colliders.nearby(area) {
+            if !round::eligible(body, col, area, excluded) {
+                continue;
+            }
+            if col.shape & precise::MESH != 0 {
+                return Err(());
+            }
+            let part = precise::posed(ctx, &col.id, col.shape, col.bounds).ok_or(())?;
+            let fixed = Flight {
+                part,
+                center: part.position,
+                linear: [0.; 3],
+                angular: [0.; 3],
+            };
+            if let Some((time, face)) = cast(Flight::body(body, moving), fixed, limit)? {
+                limit = time;
+                hit = Some(Wall {
+                    time,
+                    collider,
+                    member,
+                    face,
+                });
+            }
+        }
+    }
+    Ok(hit)
 }
 
 pub(super) fn bounds(body: &SimulatedAssembly, h: f64) -> Aabb3 {
