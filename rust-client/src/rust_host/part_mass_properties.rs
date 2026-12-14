@@ -335,7 +335,7 @@ fn read_shape(class: &str, value: Option<&Json>) -> mlua::Result<i64> {
             .and_then(|v| v.get("$enum"))
             .filter(|e| e["type"] == "PartType")
             .and_then(|e| e["value"].as_i64())
-            .filter(|v| (0..=2).contains(v))
+            .filter(|v| (0..=4).contains(v))
             .ok_or_else(|| err("mass geometry requires a known PartType")),
         _ => Err(err("mass geometry is unavailable for this part class")),
     }

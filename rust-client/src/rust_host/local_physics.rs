@@ -9640,12 +9640,33 @@ mod tests {
     }
 
     #[test]
+    fn part_shape_wedges_use_the_same_mass_as_wedge_classes() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            local p=Instance.new("Part",workspace)
+            p.Size=Vector3.new(3,4,6)
+            local boxMass=p:GetMass()
+            for i,class in {"WedgePart","CornerWedgePart"} do
+                local ref=Instance.new(class,workspace)
+                ref.Size=p.Size
+                p.Shape=if i==1 then Enum.PartType.Wedge else Enum.PartType.CornerWedge
+                assert(math.abs(p:GetMass()-boxMass/(i+1))<.001)
+                assert(math.abs(p.AssemblyMass-ref.AssemblyMass)<.001)
+            end
+            p.Shape=Enum.PartType.Block
+            assert(math.abs(p.AssemblyMass-boxMass)<.001)
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn mesh_inner_walls_separate_primitive_contacts_without_filling_gaps() {
         let (lua,_ctx,_sched)=setup_world(vec![]);
         lua.load(r#"
             workspace.Gravity=0
             local g=game:GetService("GeometryService")
-            for i=1,36 do
+            for i=1,72 do
+                local dynamic=i>36
+                local early=if i>54 then Instance.new("Part",workspace) else nil
                 local frame=CFrame.new(0,i*40,0)*CFrame.Angles(0,if i%2==0 then .54 else 0,0)
                 local model=Instance.new("Model")
                 for _,x in {-3,3} do
@@ -9658,17 +9679,26 @@ mod tests {
                 mesh.Anchored=i<=18
                 mesh.CFrame=frame
                 mesh.Parent=workspace
-                local body=Instance.new("Part",workspace)
+                local body=early or Instance.new("Part",workspace)
                 body.Shape=({Enum.PartType.Block,Enum.PartType.Wedge,Enum.PartType.Cylinder})[1+math.floor((i-1)/6)%3]
                 body.Size=Vector3.one
                 local x=({1.65,2.15,.5})[1+math.floor((i-1)/2)%3]
                 body.CFrame=frame*CFrame.new(x,0,0)
-                body.Anchored=not mesh.Anchored
+                body.Anchored=not dynamic and not mesh.Anchored
                 local moving=if mesh.Anchored then body else mesh
-                workspace:StepPhysics(1/60,{moving})
+                local startA,startB=mesh.Position,body.Position
+                workspace:StepPhysics(1/60,if dynamic then {mesh,body} else {moving})
                 local p=mesh.CFrame:PointToObjectSpace(body.Position)
                 assert((p-Vector3.new(math.min(x,1.5),0,0)).Magnitude<.005,i..": "..tostring(p))
                 assert(moving.AssemblyLinearVelocity.Magnitude<.001)
+                if dynamic then
+                    local a,b=mesh.AssemblyMass,body.AssemblyMass
+                    local shift=((mesh.Position-startA)*a+(body.Position-startB)*b)/(a+b)
+                    assert(shift.Magnitude<.001,i..": center moved "..tostring(shift))
+                    assert(body.AssemblyLinearVelocity.Magnitude<.001)
+                    workspace:StepPhysics(1/60,{body,mesh})
+                    assert((mesh.CFrame:PointToObjectSpace(body.Position)-p).Magnitude<.001,i..": drift")
+                end
             end
         "#).exec().unwrap();
     }

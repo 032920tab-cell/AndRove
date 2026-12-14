@@ -4,19 +4,31 @@
 //! corrections do not invalidate the cache. No scratch for loose parts.
 use super::*;
 
-fn ball_mesh_contact(
-    ball: &geometry::PosedPrimitive,
+fn mesh_contact(
+    primitive: &geometry::PosedPrimitive,
     part: &geometry::PosedPrimitive,
     mesh: &geometry::FixedGeometry,
     flip: bool,
 ) -> Option<(summaries::Face, f64)> {
-    if ball.shape != 0 {
-        return None;
+    let relative = precise::relative_to(part, primitive);
+    if primitive.shape != 0 {
+        let (mut face, depth) = precise::overlap_face(&relative, mesh)?;
+        // The fixed solver returns the point on the mesh. Moving pairs
+        // use the midpoint of the uncorrected surfaces for both arms.
+        let mid = sub3(face.point, scale3(face.normal, depth * 0.5));
+        face.point = add3(part.position, mul_mat_vec(&part.rotation, mid));
+        face.normal = mul_mat_vec(&part.rotation, face.normal);
+        if flip {
+            face.normal = scale3(face.normal, -1.);
+        }
+        return Some((face, depth));
     }
-    let (local, depth) = mesh.ball_contact(&precise::relative_to(part, ball))?;
+    let (local, depth) = mesh.ball_contact(&relative)?;
     let normal = mul_mat_vec(&part.rotation, local);
-    let diameter = ball.size[0].min(ball.size[1]).min(ball.size[2]);
-    let point = add3(ball.position, scale3(normal, (depth - diameter) * 0.5));
+    let diameter = primitive.size[0]
+        .min(primitive.size[1])
+        .min(primitive.size[2]);
+    let point = add3(primitive.position, scale3(normal, (depth - diameter) * 0.5));
     Some((
         summaries::Face {
             point,
@@ -200,8 +212,10 @@ impl Shapes {
                     let q = precise::piece(b, right.index);
                     let ma = a.local_geometry(ctx, aid);
                     let mb = b.local_geometry(ctx, bid);
-                    let mut surface = None;
-                    if let (Some((_, left)), Some((_, right))) = (ma, mb) {
+                    // A touching inner surface has zero depth even when the
+                    // enclosing boxes deeply intersect. Never turn a missing
+                    // primitive contact into an outer-box correction.
+                    let surface = if let (Some((_, left)), Some((_, right))) = (ma, mb) {
                         if left
                             .at_pose(&precise::relative_to(&q, &p))
                             .intersects_mesh(right)
@@ -209,24 +223,15 @@ impl Shapes {
                         {
                             continue;
                         }
+                        round::member_contact(&p, &q, sub3(a.lin_vel, b.lin_vel))
                     } else if let Some((_, mesh)) = ma {
-                        surface = ball_mesh_contact(&q, &p, mesh, true);
-                        if surface.is_none()
-                            && mesh.overlaps(&precise::relative_to(&p, &q)) == Some(false)
-                        {
-                            continue;
-                        }
+                        mesh_contact(&q, &p, mesh, true)
                     } else if let Some((_, mesh)) = mb {
-                        surface = ball_mesh_contact(&p, &q, mesh, false);
-                        if surface.is_none()
-                            && mesh.overlaps(&precise::relative_to(&q, &p)) == Some(false)
-                        {
-                            continue;
-                        }
-                    }
-                    let Some((face, d)) = surface
-                        .or_else(|| round::member_contact(&p, &q, sub3(a.lin_vel, b.lin_vel)))
-                    else {
+                        mesh_contact(&p, &q, mesh, false)
+                    } else {
+                        round::member_contact(&p, &q, sub3(a.lin_vel, b.lin_vel))
+                    };
+                    let Some((face, d)) = surface else {
                         continue;
                     };
                     if d <= 0. {
@@ -558,8 +563,8 @@ impl Shapes {
                 let initial = if left.bounds.overlaps(&right.bounds, 0.) {
                     match (left_mesh, right_mesh) {
                         (None, None) => round::member_contact(&moving, &target_piece, v),
-                        (Some((_, m)), None) => ball_mesh_contact(&target_piece, &moving, m, true),
-                        (None, Some((_, m))) => ball_mesh_contact(&moving, &target_piece, m, false),
+                        (Some((_, m)), None) => mesh_contact(&target_piece, &moving, m, true),
+                        (None, Some((_, m))) => mesh_contact(&moving, &target_piece, m, false),
                         _ => None,
                     }
                     // A separating contact must not suppress the rest of

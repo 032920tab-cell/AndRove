@@ -385,6 +385,19 @@ pub(super) fn mesh_cast(
     None
 }
 
+pub(super) fn overlap_face(
+    part: &Solid,
+    mesh: &geometry::FixedGeometry,
+) -> Option<(summaries::Face, f64)> {
+    let (point, normal, depth) = mesh.primitive_contact(part)?;
+    let mut corrected = *part;
+    corrected.position = add3(part.position, scale3(normal, depth));
+    Some((
+        box_contact::mesh_face(&corrected, mesh, point, normal),
+        depth,
+    ))
+}
+
 pub(super) fn fixed_cast(
     ctx: &world::WorldRef,
     scene: &Scene,
@@ -403,15 +416,6 @@ pub(super) fn fixed_cast(
         }
         return mesh_cast(local, body, target, dir, distance);
     }
-    let overlap_face = |part: &Solid, mesh: &geometry::FixedGeometry| {
-        let (point, normal, depth) = mesh.primitive_contact(part)?;
-        let mut corrected = *part;
-        corrected.position = add3(part.position, scale3(normal, depth));
-        Some((
-            box_contact::mesh_face(&corrected, mesh, point, normal),
-            depth,
-        ))
-    };
     if let Some(target) = &mesh {
         if body.shape != 0 {
             if let Some((face, depth)) = overlap_face(body, target) {
