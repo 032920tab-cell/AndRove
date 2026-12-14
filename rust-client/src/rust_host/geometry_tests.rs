@@ -1314,6 +1314,30 @@ fn terrain_legacy_wedging_leaves_the_current_voxels_intact() -> mlua::Result<()>
 }
 
 #[test]
+fn terrain_boundary_preferences_follow_snapshot_layers_and_edits() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[-4,0,0],"cell_size":[4,2,4],
+            "dimensions":[3,2,1],"occupancy":[true,true,true,true,false,false],
+            "materials":[896,2048,2048,2048,896,896]
+        }}
+    })]);
+    lua.load(r#"
+        local t,v,m=workspace.Terrain,Vector3.new,Enum.Material
+        assert(t:WorldToCellPreferSolid(v(0,2,2))==v(-1,0,0),"mixed neighbor")
+        assert(t:WorldToCellPreferEmpty(v(3.95,2,2))==v(1,0,0),"water is occupied")
+        assert(t:WorldToCellPreferEmpty(v(-3.95,2,2))==v(-2,0,0),"negative edge")
+        assert(t:WorldToCellPreferSolid(v(4,2,2))==v(1,0,0),"pure water isn't solid")
+        assert(t:WorldToCellPreferSolid(v(0,4,4))==v(-1,0,0),"corner")
+        t:FillBlock(CFrame.new(2,2,2),v(4,4,4),m.Grass)
+        assert(t:WorldToCellPreferSolid(v(4,2,2))==v(0,0,0),"local fill")
+        t:FillBlock(CFrame.new(-2,2,2),v(4,4,4),m.Air)
+        assert(t:WorldToCellPreferEmpty(v(0,2,2))==v(-1,0,0),"local hole")
+    "#).exec()
+}
+
+#[test]
 fn terrain_coordinate_methods_prefer_solid_and_empty_boundary_cells() -> mlua::Result<()> {
     let (lua, world) = spatial_test_world(vec![]);
     let baseline_worlds = super::terrain_voxels::debug_store_world_count();

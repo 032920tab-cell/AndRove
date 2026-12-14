@@ -6572,17 +6572,6 @@ pub(crate) mod terrain_voxels {
         Ok(out)
     }
 
-    fn cell_is_solid(grid: Option<&TerrainGrid>, cell: [i32; 3]) -> bool {
-        grid.and_then(|g| g.cells.get(&cell)).is_some_and(|v| {
-            v.occupancy > 0 && v.material != MATERIAL_AIR && v.material != MATERIAL_WATER
-        })
-    }
-
-    fn cell_is_empty(grid: Option<&TerrainGrid>, cell: [i32; 3]) -> bool {
-        grid.and_then(|g| g.cells.get(&cell))
-            .is_none_or(|v| v.occupancy == 0 || v.material == MATERIAL_AIR)
-    }
-
     fn world_to_cell_prefer(
         ctx: &WorldRef,
         terrain_id: &str,
@@ -6591,11 +6580,14 @@ pub(crate) mod terrain_voxels {
     ) -> mlua::Result<[i32; 3]> {
         let base = world_to_cell_coords(pos)?;
         Ok(with_grid(ctx, terrain_id, |opt_grid| {
+            let w = ctx.borrow();
+            let source = snapshot::Snapshot::read(&w, terrain_id);
             let matches_pref = |c: [i32; 3]| {
+                let voxel = snapshot::lookup(opt_grid, source.as_ref(), c);
                 if prefer_solid {
-                    cell_is_solid(opt_grid, c)
+                    voxel.is_some_and(|v| v.material != MATERIAL_WATER)
                 } else {
-                    cell_is_empty(opt_grid, c)
+                    voxel.is_none()
                 }
             };
             if matches_pref(base) {
@@ -6616,7 +6608,8 @@ pub(crate) mod terrain_voxels {
                     axis_nudge[i] = Some((1, dist_hi));
                 }
             }
-            let mut candidates: Vec<([i32; 3], usize, f64)> = Vec::new();
+            let mut candidates = [(base, 0usize, 0.0_f64); 7];
+            let mut count = 0;
             for mask in 1u8..8u8 {
                 let mut cell = base;
                 let mut axes_changed = 0usize;
@@ -6635,11 +6628,12 @@ pub(crate) mod terrain_voxels {
                     }
                 }
                 if ok {
-                    candidates.push((cell, axes_changed, dist_sq));
+                    candidates[count] = (cell, axes_changed, dist_sq);
+                    count += 1;
                 }
             }
-            candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)));
-            for (cand, _, _) in candidates {
+            candidates[..count].sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)));
+            for &(cand, _, _) in &candidates[..count] {
                 if matches_pref(cand) {
                     return cand;
                 }
