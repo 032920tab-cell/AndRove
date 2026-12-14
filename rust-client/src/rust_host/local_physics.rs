@@ -35,6 +35,8 @@ use physics_joints::{wake_connected, JointInputs};
 mod contact_blocks;
 #[path = "collision_summaries.rs"]
 mod summaries;
+#[path = "physics_precise.rs"]
+mod precise;
 #[path = "physics_compound.rs"]
 mod compound;
 use contact_blocks::{ContactBlocks, RUN};
@@ -346,10 +348,13 @@ fn fixed_part(
     if !can_collide && !can_touch {
         return None;
     }
-    let bounds = part_world_aabb(ctx, id)?;
+    let (pos, rot) = read_part_frame(ctx, id)?;
+    let half = scale3(read_part_size(ctx, id)?, 0.5);
+    let bounds = Aabb3::from_center_extents(pos, world_extents(&rot, half));
+    let shape = precise::kind(ctx, id, &rot);
     let surface = if can_collide { surfaces.intern(read_surface_props(ctx, id)) } else { None };
     let character_ancestor = scan.character_ancestor(ctx, id);
-    Some(StaticCollider { id: id.clone(), character_ancestor, bounds, surface, can_touch, can_collide })
+    Some(StaticCollider { id: id.clone(), character_ancestor, bounds, surface, can_touch, can_collide, shape })
 }
 
 /// Keep only lazy property reads here. Positions for stepped assemblies
@@ -1957,6 +1962,7 @@ impl Default for SurfaceProps {
 
 #[derive(Clone)]
 struct StaticCollider {
+    shape: u8,
     id: Arc<str>,
     character_ancestor: Option<CharacterId>,
     bounds: Aabb3,
@@ -1967,7 +1973,7 @@ struct StaticCollider {
 
 impl StaticCollider {
     fn terrain(id: &Arc<str>, bounds: Aabb3) -> Self {
-        Self { id: id.clone(), character_ancestor: None, bounds, surface: None,
+        Self { id: id.clone(), character_ancestor: None, bounds, surface: None, shape: 1,
             can_touch: false, can_collide: true }
     }
 
@@ -2077,6 +2083,7 @@ struct MechanicalConstraintSpec {
 
 #[derive(Clone)]
 struct TouchCandidate<'a> {
+    shape: u8,
     id: &'a str,
     assembly_idx: usize,
     bounds: Aabb3,
@@ -2181,6 +2188,7 @@ struct MemberInit {
 }
 
 struct SimulatedAssembly {
+    shape: u8,
     inertia: Option<Box<geometry::assembly_inertia::Inertia>>,
     root_id: Arc<str>,
     character_id: Option<CharacterId>,
@@ -2775,6 +2783,7 @@ fn run_simulation(
         }
 
         assemblies.push(SimulatedAssembly {
+            shape: if humanoid_id.is_some() { 1 } else { geometry::simulation_shape(&ctx.borrow(), root_part) },
             inertia: inertia.and_then(|acc|acc.finish().ok()).map(Box::new),
             root_id: root_id.clone(),
             character_id,
@@ -2993,6 +3002,11 @@ fn run_simulation(
             }
             if member.can_touch {
                 touch_candidates.push(TouchCandidate {
+                    shape: if member.id==asm.root_id.as_ref() {
+                        precise::oriented(asm.shape, &m_rot)
+                    } else {
+                        precise::kind(ctx,member.id,&m_rot)
+                    },
                     id: member.id,
                     assembly_idx: asm_idx,
                     bounds: Aabb3::from_center_extents(
@@ -3594,7 +3608,7 @@ fn integrate_assembly(
 
     // Resolve each axis in turn so subsequent sweeps use the corrected pose.
     let pre_vy = asm.lin_vel[1];
-    let (next_y, hit) = shapes.sweep::<1>(index, asm, colliders, no_collide, pre_vy * h, substep_contacts, summaries.as_deref_mut());
+    let (next_y, hit) = shapes.sweep::<1>(index, asm, colliders, no_collide, pre_vy * h, substep_contacts, summaries.as_deref_mut(),ctx);
     asm.pos[1] = next_y;
     let surface = hit.map(|i| colliders.get(i).surface(surface_rows));
     if pre_vy <= 0.0 {
@@ -3634,7 +3648,7 @@ fn integrate_assembly(
     let pre_vx = asm.lin_vel[0];
     let dx = pre_vx * h;
     if dx.abs() > 0.0 {
-        let (position, hit) = shapes.sweep::<0>(index, asm, colliders, no_collide, dx, substep_contacts, summaries.as_deref_mut());
+        let (position, hit) = shapes.sweep::<0>(index, asm, colliders, no_collide, dx, substep_contacts, summaries.as_deref_mut(),ctx);
         asm.pos[0] = position;
         if let Some(wsurf) = hit.map(|i| colliders.get(i).surface(surface_rows)) {
             let (wf, we) = combine_surface_props(asm.surface, wsurf);
@@ -3659,7 +3673,7 @@ fn integrate_assembly(
     let pre_vz = asm.lin_vel[2];
     let dz = pre_vz * h;
     if dz.abs() > 0.0 {
-        let (position, hit) = shapes.sweep::<2>(index, asm, colliders, no_collide, dz, substep_contacts, summaries);
+        let (position, hit) = shapes.sweep::<2>(index, asm, colliders, no_collide, dz, substep_contacts, summaries,ctx);
         asm.pos[2] = position;
         if let Some(wsurf) = hit.map(|i| colliders.get(i).surface(surface_rows)) {
             let (wf, we) = combine_surface_props(asm.surface, wsurf);
@@ -3786,7 +3800,7 @@ fn solve_dynamic_collisions(
                 continue;
             }
             let oz = max_a[2].min(max_b[2]) - min_a[2].max(min_b[2]);
-            if oz <= 0.0 || (!linked && assemblies_ignore_collision(a, b, no_collide)) {
+            if oz <= 0.0 || (!linked && (assemblies_ignore_collision(a, b, no_collide) || !precise::dynamic(a,b))) {
                 continue;
             }
 
@@ -5141,7 +5155,8 @@ fn process_touch_events(
             if new_overlaps.len() >= MAX_ACTIVE_TOUCHES {
                 break;
             }
-            if part.can_touch && ca.bounds.overlaps(&part.bounds, TOUCH_MARGIN) {
+            if part.can_touch && ca.bounds.overlaps(&part.bounds, TOUCH_MARGIN)
+                && precise::touches(ctx,ca,&part.id,part.shape,part.bounds) {
                 insert_ordered_pair(&mut new_overlaps, ca.id, &part.id);
             }
         }
@@ -5158,7 +5173,8 @@ fn process_touch_events(
             if new_overlaps.len() >= MAX_ACTIVE_TOUCHES {
                 break;
             }
-            if ca.bounds.overlaps(&cb.bounds, TOUCH_MARGIN) {
+            if ca.bounds.overlaps(&cb.bounds, TOUCH_MARGIN)
+                && precise::touches(ctx,ca,cb.id,cb.shape,cb.bounds) {
                 insert_ordered_pair(&mut new_overlaps, ca.id, cb.id);
             }
         }
@@ -6897,6 +6913,43 @@ mod tests {
             outer.CFrame = CFrame.new(0,10,0)
             workspace:StepPhysics(0.5)
             assert(math.abs(outer.Position.Y - 7) < 0.05, "stale world membership")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn primitive_sweeps_reject_empty_sphere_corners_and_hit_real_surface() {
+        let (lua,_world,_sched)=setup_world(vec![]);
+        lua.load(r#"
+            local ball=Instance.new("Part",workspace)
+            ball.Anchored=true; ball.Shape=Enum.PartType.Ball
+            ball.Size=Vector3.new(10,10,10)
+            ball.CFrame=CFrame.new(0,15,0)
+            local p=Instance.new("Part",workspace)
+            p.Size=Vector3.one; p.CFrame=CFrame.new(4.7,23,4.7)
+            p.AssemblyLinearVelocity=Vector3.new(0,-40,0)
+            workspace:StepPhysics(.13,{p})
+            assert(p.Position.Y<18, "bounding-box corner "..p.Position.Y)
+            assert(#p:GetTouchingParts()==0)
+            p.CFrame=CFrame.new(3,23,0)
+            p.AssemblyLinearVelocity=Vector3.new(0,-40,0)
+            workspace:StepPhysics(.08,{p})
+            local contactY=15+math.sqrt(25-2.5*2.5)+.5
+            assert(math.abs(p.Position.Y-contactY)<.12,"sphere surface "..p.Position.Y)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn dynamic_spheres_with_intersecting_aabbs_do_not_touch_outside_their_radii() {
+        let (lua,_world,_sched)=setup_world(vec![]);
+        lua.load(r#"
+            local a=Instance.new("Part",workspace)
+            a.Shape=Enum.PartType.Ball;a.Size=Vector3.new(2,2,2);a.CFrame=CFrame.new(0,20,0)
+            local b=a:Clone();b.CFrame=CFrame.new(1.7,20,1.7);b.Parent=workspace
+            workspace:StepPhysics(.01)
+            assert(#a:GetTouchingParts()==0 and a.Position.X==0 and a.Position.Z==0)
+            b.CFrame=CFrame.new(1.6,a.Position.Y,0)
+            workspace:StepPhysics(.01)
+            assert(a.Position.X<-.1)
         "#).exec().unwrap();
     }
 

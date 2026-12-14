@@ -2162,6 +2162,11 @@ fn read_part_shape_fast(
     }
 }
 
+pub(super) fn simulation_shape(world: &world::World, id: &str) -> u8 {
+    let class = part_class_info(world.nodes.class_name(id).unwrap_or_default());
+    read_part_shape_fast(world, id, class, ShapeMode::Lenient).unwrap_or(1) as u8
+}
+
 fn has_collision_geometry_fast(world: &world::World, id: &str) -> bool {
     if !world.nodes.is_materialized(id) {
         return world
@@ -3771,7 +3776,6 @@ struct ConvexHit {
     point: [f64; 3],
     normal: [f64; 3],
 }
-#[cfg(test)]
 fn cast_convex<M, T>(
     direction: [f64; 3],
     limit: f64,
@@ -3921,6 +3925,20 @@ pub(crate) struct PosedPrimitive {
 }
 
 impl PosedPrimitive {
+    /// Translation only. A miss and a nonconverging cast have different
+    /// meanings to the stepper: only the latter needs a conservative fallback.
+    pub(crate) fn sweep_against(&self, other: &Self, axis: usize, delta: f64)
+        -> mlua::Result<Option<(f64,[f64;3],[f64;3])>>
+    {
+        let mut direction = [0.; 3];
+        direction[axis] = if delta > 0. { 1. } else { -1. };
+        let a = self.support_half();
+        let b = other.support_half();
+        let hit = cast_convex(direction, delta.abs()+1e-6,
+            |v| self.world_support(a, v), |v| other.world_support(b, v), &mut 0)?;
+        Ok(hit.map(|hit| (direction[axis]*hit.distance,hit.point,hit.normal)))
+    }
+
     /// The half extents `primitive_support` expects: a Ball is a sphere of
     /// radius min(Size)/2, a Cylinder has its axis along local X with radius
     /// min(Size.Y, Size.Z)/2 (checked with GetPartsInPart on a real server,

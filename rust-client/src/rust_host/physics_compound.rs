@@ -186,6 +186,7 @@ impl Shapes {
         delta: f64,
         contacts: &mut BTreeSet<(String, String)>,
         mut summaries: Option<&mut summaries::Frame>,
+        ctx: &world::WorldRef,
     ) -> (f64, Option<usize>) {
         let mark = summaries.as_deref().map_or(0, summaries::Frame::mark);
         let mut next = body.pos[AXIS] + delta;
@@ -219,7 +220,19 @@ impl Shapes {
                 if !overlaps((AXIS + 1) % 3) || !overlaps((AXIS + 2) % 3) {
                     continue;
                 }
-                let candidate = if positive {
+                let exact = !body.compound() && body.humanoid_id.is_none()
+                    && (col.shape != 1 || precise::oriented(body.shape, &body.rot)!=1);
+                let mut real_face = None;
+                let candidate = if exact {
+                    if !bounds.swept(path).overlaps(&obstacle, 1e-5) {continue;}
+                    match precise::sweep(ctx, body, col, AXIS, delta) {
+                        Some((distance, face)) => {
+                            real_face = Some(face);
+                            initial + distance
+                        }
+                        None => continue,
+                    }
+                } else if positive {
                     let edge = obstacle.min[AXIS];
                     if near > edge + slack
                         || next + relative < edge - if AXIS == 1 { 1e-4 } else { 0. }
@@ -263,7 +276,7 @@ impl Shapes {
                 hits.consider(member, touch, col, closer);
                 if let Some(frame) = summaries.as_deref_mut() {
                     if closer { frame.rollback(mark); }
-                    let face = summaries::Face::between(bounds, obstacle, AXIS, if positive { -1. } else { 1. });
+                    let face = real_face.unwrap_or_else(||summaries::Face::between(bounds, obstacle, AXIS, if positive { -1. } else { 1. }));
                     frame.fixed(member, summaries::Motion::of(body), col, face);
                 }
                 next = if positive {

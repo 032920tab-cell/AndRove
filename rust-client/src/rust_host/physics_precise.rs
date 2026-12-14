@@ -1,0 +1,129 @@
+//! Keep the box broad phase. Only when its bounds overlap do we need the
+//! shape-aware narrow phase for rotated or non-box primitive parts.
+use super::*;
+use geometry::PosedPrimitive as Solid;
+const ROTATED: u8 = 8;
+
+pub(super) fn oriented(shape: u8, rot: &[f64; 9]) -> u8 {
+    if shape == 1
+        && rot != &IDENTITY_ROT
+        && rot.iter().any(|v| v.abs() > 1e-7 && v.abs() < 1. - 1e-7)
+    {
+        shape | ROTATED
+    } else {
+        shape
+    }
+}
+pub(super) fn kind(ctx: &world::WorldRef, id: &str, rot: &[f64; 9]) -> u8 {
+    oriented(geometry::simulation_shape(&ctx.borrow(), id), rot)
+}
+fn posed(ctx: &world::WorldRef, id: &str, shape: u8, bb: Aabb3) -> Option<Solid> {
+    if shape == 1 {
+        return Some(Solid {
+            position: scale3(add3(bb.min, bb.max), 0.5),
+            size: sub3(bb.max, bb.min),
+            rotation: IDENTITY_ROT,
+            shape: 1,
+        });
+    }
+    let (position, rotation) = read_part_frame(ctx, id)?;
+    Some(Solid {
+        position,
+        rotation,
+        size: read_part_size(ctx, id)?,
+        shape: (shape & 7) as i64,
+    })
+}
+fn moving(b: &SimulatedAssembly) -> Solid {
+    Solid {
+        position: b.pos,
+        rotation: b.rot,
+        size: scale3(b.collision_half(), 2.),
+        shape: b.shape as i64,
+    }
+}
+pub(super) fn touches(
+    ctx: &world::WorldRef,
+    a: &TouchCandidate<'_>,
+    b: &str,
+    shape: u8,
+    bb: Aabb3,
+) -> bool {
+    if a.shape == 1 && shape == 1 {
+        return true;
+    }
+    posed(ctx, a.id, a.shape, a.bounds)
+        .zip(posed(ctx, b, shape, bb))
+        .and_then(|(pa, pb)| geometry::primitives_overlap(&pa, &pb))
+        .unwrap_or(true)
+}
+pub(super) fn dynamic(a: &SimulatedAssembly, b: &SimulatedAssembly) -> bool {
+    if a.humanoid_id.is_some()
+        || b.humanoid_id.is_some()
+        || (oriented(a.shape, &a.rot) == 1 && oriented(b.shape, &b.rot) == 1)
+    {
+        return true;
+    }
+    geometry::primitives_overlap(&moving(a), &moving(b)).unwrap_or(true)
+}
+
+pub(super) fn sweep(
+    ctx: &world::WorldRef,
+    body: &SimulatedAssembly,
+    col: &StaticCollider,
+    axis: usize,
+    delta: f64,
+) -> Option<(f64, summaries::Face)> {
+    let a = moving(body);
+    let b = posed(ctx, &col.id, col.shape, col.bounds)?;
+    let sign = if delta > 0. { -1. } else { 1. };
+    let aa = body.contact_bounds();
+    let fallback = || {
+        let edge = if sign > 0. {
+            col.bounds.max[axis] - aa.min[axis]
+        } else {
+            col.bounds.min[axis] - aa.max[axis]
+        };
+        if edge * sign > 0.35 || edge * sign < -delta.abs() - 1e-5 {
+            return None;
+        }
+        Some((edge, summaries::Face::between(aa, col.bounds, axis, sign)))
+    };
+    match a.sweep_against(&b, axis, delta) {
+        Ok(None) => None,
+        Err(_) => fallback(),
+        Ok(Some((travel, point, normal))) => {
+            if normal == [0.; 3] {
+                // Already touching/penetrating. A second, very short sweep
+                // from just behind recovers the real normal; a grazing or
+                // separating body must still move freely along the face.
+                let mut start = a;
+                let retreat = 1e-3;
+                start.position[axis] += sign * retreat;
+                match start.sweep_against(&b, axis, -sign * retreat) {
+                    Ok(Some((t, p, n))) if n[axis] * sign > 1e-5 => Some((
+                        t + sign * retreat,
+                        summaries::Face {
+                            point: p,
+                            normal: n,
+                            area: 0.,
+                        },
+                    )),
+                    Ok(Some((_, _, n))) if n == [0.; 3] => fallback(),
+                    _ => None,
+                }
+            } else if normal[axis] * sign > 1e-5 {
+                Some((
+                    travel,
+                    summaries::Face {
+                        point,
+                        normal,
+                        area: 0.,
+                    },
+                ))
+            } else {
+                None
+            }
+        }
+    }
+}
