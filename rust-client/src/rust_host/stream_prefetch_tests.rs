@@ -33,6 +33,29 @@ fn stream_prefetch_merges_destinations_and_cancels_under_pressure() {
 }
 
 #[test]
+fn shorter_callers_do_not_cancel_or_strand_the_longer_request() {
+    let q = Prefetch::default();
+    let now = Instant::now();
+    let pos = [2., 10., 0.];
+    let packet = |timeout| {
+        rove_client_core::replication_out::stream_prefetch_request(pos, 64., timeout).unwrap()
+    };
+    let tick = |ms| now + Duration::from_millis(ms);
+    let service = |ms| q.service(tick(ms), true, false, |_| false);
+    let short = q.request(pos, 64., 0.15, now).unwrap();
+    let long = q.request(pos, 64., 2., now).unwrap();
+    assert_eq!(service(0), Some(packet(2.)));
+    assert!(short.done(tick(300)) && !long.done(tick(300)));
+    let infinite = q.request(pos, 64., 0., tick(300)).unwrap();
+    assert_eq!(service(300), None);
+    assert_eq!(service(2000), Some(packet(0.)));
+    assert!(long.done(tick(2000)) && !infinite.done(tick(2000)));
+    assert_eq!(service(4000), None);
+    assert_eq!(q.service(tick(4500), true, false, |_| true), None);
+    assert!(infinite.done(tick(4500)) && !q.active());
+}
+
+#[test]
 fn player_stream_prefetch_validates_yields_and_resumes_on_arrival() {
     let ctx=Rc::new(RefCell::new(world::World::from_snapshot(&json!({"version":1,"sequence":1,"local_player":"a","services":{"Players":"p","Workspace":"w"},"nodes":[
         {"id":"game","name":"game","class_name":"DataModel","parent":null,"properties":{}},

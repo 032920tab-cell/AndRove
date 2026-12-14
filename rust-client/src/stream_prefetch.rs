@@ -21,7 +21,24 @@ struct Entry {
     ticket: Weak<Ticket>,
     position: [f32; 3],
     radius: f64,
-    sent: bool,
+    // A new caller with a later deadline can outlive a previous
+    // request. Keep its actual wire expiry, not just a sent bit.
+    sent: Coverage,
+}
+#[derive(Clone, Copy)]
+enum Coverage {
+    Pending,
+    Through(Instant),
+    Indefinite,
+}
+impl Coverage {
+    fn pending(self, now: Instant) -> bool {
+        match self {
+            Self::Pending => true,
+            Self::Through(end) => now >= end,
+            Self::Indefinite => false,
+        }
+    }
 }
 pub(crate) struct Ticket {
     done: AtomicBool,
@@ -55,10 +72,11 @@ impl Prefetch {
         if state.queued.len() >= 32 {
             return None;
         }
-        let deadline = (timeout > 0.)
-            .then(|| Duration::try_from_secs_f64(timeout).ok())
-            .flatten()
-            .and_then(|d| now.checked_add(d));
+        let deadline = if timeout > 0. {
+            Some(now.checked_add(Duration::try_from_secs_f64(timeout).ok()?)?)
+        } else {
+            None
+        };
         let ticket = Arc::new(Ticket {
             done: AtomicBool::new(false),
             deadline,
@@ -66,7 +84,8 @@ impl Prefetch {
         let sent = state
             .queued
             .iter()
-            .any(|e| e.sent && e.position == position && e.radius == radius);
+            .find(|e| e.position == position && e.radius == radius)
+            .map_or(Coverage::Pending, |e| e.sent);
         state.queued.push(Entry {
             position,
             radius,
@@ -115,22 +134,32 @@ impl Prefetch {
         if state.next_send.is_some_and(|n| n > now) {
             return None;
         }
-        let entry = state.queued.iter().find(|e| !e.sent)?;
-        let ticket = entry.ticket.upgrade()?;
-        let timeout = ticket.deadline.map_or(0., |deadline| {
+        let entry = state.queued.iter().find(|e| e.sent.pending(now))?;
+        let (position, radius) = (entry.position, entry.radius);
+        // Choose the longest live request, independent of arrival order.
+        let deadline = state
+            .queued
+            .iter()
+            .filter(|e| e.position == position && e.radius == radius)
+            .filter_map(|e| e.ticket.upgrade())
+            .try_fold(now, |end, t| t.deadline.map(|d| end.max(d)));
+        let timeout = deadline.map_or(0., |deadline| {
             deadline
                 .saturating_duration_since(now)
                 .as_secs_f32()
                 .ceil()
                 .clamp(1., 86400.)
         });
-        let (position, radius) = (entry.position, entry.radius);
         let packet =
             rove_client_core::replication_out::stream_prefetch_request(position, radius, timeout)
                 .ok()?;
         for e in &mut state.queued {
             if e.position == position && e.radius == radius {
-                e.sent = true;
+                e.sent = if timeout == 0. {
+                    Coverage::Indefinite
+                } else {
+                    Coverage::Through(now + Duration::from_secs_f32(timeout))
+                };
             }
         }
         state.next_send = Some(now + Duration::from_millis(200));
