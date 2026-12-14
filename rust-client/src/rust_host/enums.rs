@@ -902,7 +902,7 @@ fn items_cache(lua: &Lua) -> Result<Table> {
 
 fn get_or_create_enum_type(lua: &Lua, canonical_name: &'static str) -> Result<AnyUserData> {
     let cache = types_cache(lua)?;
-    if let Value::UserData(ud) = cache.raw_get::<Value>(canonical_name)? {
+    if let Value::UserData(ud) = cache.raw_get_existing_str::<Value>(canonical_name.as_bytes())? {
         return Ok(ud);
     }
     let ud = lua.create_userdata(EnumType {
@@ -926,7 +926,9 @@ fn get_or_create_enum_item(
     item: Item,
 ) -> Result<AnyUserData> {
     let all_items = items_cache(lua)?;
-    let subtable = match all_items.raw_get::<Value>(canonical_enum)? {
+    // An existing entry necessarily has an interned key. On a cache miss
+    // raw_set below still creates that key and the canonical object.
+    let subtable = match all_items.raw_get_existing_str::<Value>(canonical_enum.as_bytes())? {
         Value::Table(table) => table,
         _ => {
             let table = lua.create_table()?;
@@ -934,7 +936,7 @@ fn get_or_create_enum_item(
             table
         }
     };
-    if let Value::UserData(ud) = subtable.raw_get::<Value>(item.name)? {
+    if let Value::UserData(ud) = subtable.raw_get_existing_str::<Value>(item.name.as_bytes())? {
         return Ok(ud);
     }
     let ud = lua.create_userdata(EnumItem {
@@ -967,7 +969,7 @@ fn all_enum_types(lua: &Lua) -> Result<Table> {
     let cache = types_cache(lua)?;
     let list = lua.create_table_with_capacity(defs.len(), 0)?;
     for (i, &name) in defs.keys().enumerate() {
-        let ud = match cache.raw_get::<Value>(name)? {
+        let ud = match cache.raw_get_existing_str::<Value>(name.as_bytes())? {
             Value::UserData(ud) => ud,
             _ => {
                 let ud = lua.create_userdata(EnumType { name })?;
@@ -1293,7 +1295,7 @@ fn enum_items(lua: &Lua, name: &'static str) -> Result<Table> {
         .get(name)
         .ok_or_else(|| mlua::Error::RuntimeError(format!("unknown enum {name}")))?;
     let all_items = items_cache(lua)?;
-    let subtable = match all_items.raw_get::<Value>(name)? {
+    let subtable = match all_items.raw_get_existing_str::<Value>(name.as_bytes())? {
         Value::Table(table) => table,
         _ => {
             let table = lua.create_table_with_capacity(0, definitions.len())?;
@@ -1303,7 +1305,7 @@ fn enum_items(lua: &Lua, name: &'static str) -> Result<Table> {
     };
     let table = lua.create_table_with_capacity(definitions.len(), 0)?;
     for (index, &item) in definitions.iter().enumerate() {
-        let ud = match subtable.raw_get::<Value>(item.name)? {
+        let ud = match subtable.raw_get_existing_str::<Value>(item.name.as_bytes())? {
             Value::UserData(ud) => ud,
             _ => {
                 let ud = lua.create_userdata(EnumItem {
