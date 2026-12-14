@@ -34,6 +34,10 @@ pub trait Provider: 'static {
     /// `playerLocales` maps decimal user IDs to locale tags. `translations`
     /// uses a lowercase locale and a "key:..." or "source:..." subkey.
     /// Return a string or a map keyed by instance path ("" for default).
+    /// `friendPages` takes a decimal user ID and returns an ordered array
+    /// of public {Id, Username, DisplayName} records or friend IDs. For
+    /// ID-only entries, supply public profiles through `userInfo`. Missing
+    /// profiles are omitted from pages, not from membership checks.
     /// Unkeyed teleportArrival is read once per world. Supply only client-
     /// visible data: {guiId: local ScreenGui node ID, data: teleport value,
     /// settings: map of values carried into this experience}.

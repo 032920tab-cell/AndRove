@@ -744,6 +744,39 @@ fn thumbnail_variants_and_readiness_follow_host_updates() {
 }
 
 #[test]
+fn friend_ids_resolve_public_profiles_without_crossing_players() {
+    let mut initial = snapshot();
+    initial["friends"] = json!([77, 88, 77, 99, 4, -1, 101]);
+    initial["client_api"]["userInfo"] = json!({"88":{"Username":"Blue","DisplayName":"Sky"}});
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "userInfo":{"77":{"Username":"Gold","Extra":true},"99":{"Id":23,"Username":"Wrong"}},
+        "friendPages":{"8":[{"Id":88},{"Id":77,"Username":"Direct"}]}
+    }))))).unwrap();
+    run(&mut vm, r#"
+        local p=game.Players
+        local rows=p:GetFriendsAsync(4):GetCurrentPage()
+        assert(#rows==2,tostring(#rows))
+        assert(rows[1].Id==77 and rows[1].Username=="Gold" and rows[1].DisplayName=="Gold")
+        assert(rows[1].Extra==nil and rows[2].Id==88 and rows[2].DisplayName=="Sky")
+        assert(#p:GetFriendsAsync(99):GetCurrentPage()==0)
+        local other=p:GetFriendsAsync(8):GetCurrentPage()
+        assert(#other==2 and other[1].Username=="Blue" and other[2].Username=="Direct")
+    "#);
+    vm.patch_client_data(json!({"friendPages":{"4":[]}})).unwrap();
+    run(&mut vm, r#"
+        assert(#game.Players:GetFriendsAsync(4):GetCurrentPage()==0)
+        assert(not game.Players.LocalPlayer:IsFriendsWith(77))
+    "#);
+    vm.patch_client_data(json!({"friendPages":{"4":[77,101,77]}})).unwrap();
+    run(&mut vm, r#"
+        assert(game.Players.LocalPlayer:IsFriendsWithAsync(101))
+        local rows=game.Players:GetFriendsAsync(4):GetCurrentPage()
+        assert(#rows==1 and rows[1].Username=="Gold")
+    "#);
+}
+
+#[test]
 fn local_friend_ids_do_not_leak_into_other_players() {
     let mut world = snapshot();
     world["friends"] = json!([99]);

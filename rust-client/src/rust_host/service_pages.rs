@@ -75,7 +75,17 @@ impl UserData for LocalPages {
 use crate::rust_host::{client_data, scoped_user};
 
 fn rows(lua: &Lua, ctx: &WorldRef, topic: &str, id: i64) -> mlua::Result<Vec<Json>> {
-    let record = client_data::keyed_record(lua, ctx, topic, &id.to_string());
+    let record = client_data::keyed_record(lua, ctx, topic, &id.to_string()).or_else(|| {
+        // An explicit empty list (or null) masks the legacy local list.
+        if topic != "friendPages" || id <= 0 {
+            return None;
+        }
+        let local = ctx.borrow().snapshot["local_player"].as_str()?.to_owned();
+        if player_user_id(ctx, &local) != id {
+            return None;
+        }
+        ctx.borrow().snapshot.get("friends").cloned()
+    });
     match record {
         None | Some(Json::Null) => Ok(Vec::new()),
         Some(Json::Array(rows)) if rows.len() <= 10000 => Ok(rows),
@@ -83,15 +93,17 @@ fn rows(lua: &Lua, ctx: &WorldRef, topic: &str, id: i64) -> mlua::Result<Vec<Jso
     }
 }
 
+fn friend_id(row: &Json) -> Option<i64> {
+    row.as_i64()
+        .or_else(|| row["Id"].as_i64())
+        .filter(|n| *n > 0)
+}
+
 pub(super) fn contains_friend(lua: &Lua, ctx: &WorldRef, uid: i64, target: i64) -> Option<bool> {
     let key = uid.to_string();
     let contains = |value: &Json| {
         value.as_array().is_some_and(|rows| {
-            rows.len() <= 10000
-                && rows.iter().any(|row| {
-                    row["Id"].as_i64() == Some(target)
-                        && row["Username"].as_str().is_some_and(|s| !s.is_empty())
-                })
+            rows.len() <= 10000 && rows.iter().any(|row| friend_id(row) == Some(target))
         })
     };
     if let Some(record) = ctx.borrow().snapshot["client_api"]["friendPages"].get(&key) {
@@ -110,20 +122,28 @@ pub(super) fn friends(
 ) -> mlua::Result<MultiValue> {
     let id = nonnegative_i64_arg(args.front(), "GetFriendsAsync", "userId")?;
     let mut pages = LocalPages::empty("FriendPages");
+    let mut seen = std::collections::HashSet::new();
     for row in rows(lua, ctx, "friendPages", id)? {
-        let Some(uid) = row["Id"].as_i64().filter(|n| *n > 0) else {
+        let Some(uid) = friend_id(&row) else {
             continue;
         };
-        let Some(name) = row["Username"].as_str().filter(|s| !s.is_empty()) else {
+        if uid == id || seen.contains(&uid) {
             continue;
+        }
+        let item = if let Some(name) = row["Username"].as_str().filter(|s| !s.is_empty()) {
+            let display = row["DisplayName"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(name);
+            json!({"Id":uid,"Username":name,"DisplayName":display})
+        } else {
+            let Some(profile) = client_data::user_info(lua, ctx, uid) else {
+                continue;
+            };
+            json!({"Id":uid,"Username":profile.username,"DisplayName":profile.display})
         };
-        let display = row["DisplayName"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(name);
-        pages
-            .rows
-            .push(json!({"Id":uid,"Username":name,"DisplayName":display}));
+        seen.insert(uid);
+        pages.rows.push(item);
     }
     Ok(MultiValue::from_vec(vec![Value::UserData(
         lua.create_userdata(pages)?,
