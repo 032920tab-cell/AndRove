@@ -262,6 +262,17 @@ impl Body {
             geometry: Geometry::Primitive(primitive),
         }
     }
+    // A missing field on received geometry is not an explicit Box request.
+    // Keep the decoded pieces unless the part requests a different shape.
+    fn fidelity(ctx: &WorldRef, id: &str) -> Option<i64> {
+        let world = ctx.borrow();
+        let n = world.nodes.get(id)?;
+        let v = n.local_overrides.get("CollisionFidelity")
+            .or_else(|| received_joint_field(n, "CollisionFidelity"))
+            .or_else(|| n.properties.get("CollisionFidelity"))?;
+        v["$enum"]["value"].as_i64().or_else(|| v.as_i64())
+    }
+
     fn load(
         ctx: &WorldRef,
         id: &str,
@@ -275,6 +286,10 @@ impl Body {
         let actual_frame = pose.unwrap_or_else(|| frame.clone());
         let actual_size = size.unwrap_or(original_size);
         if world::is_a(ctx, id, "TriangleMeshPart") {
+            let fidelity = Self::fidelity(ctx, id);
+            if fidelity == Some(2) {
+                return Ok(Self::primitive(actual_frame, scale3(actual_size, 0.5), 1));
+            }
             let Ok(data) = world::get_property(ctx, id, "CollisionGeometry") else {
                 // What a client receives: the hulls in PhysicalConfigData, or
                 // the part's box when they are missing or do not decode.
@@ -309,7 +324,7 @@ impl Body {
                 return Ok(Self {
                     center: actual_frame.position,
                     bounds: vertex_bounds(&all),
-                    geometry: Geometry::Hulls(world_hulls),
+                    geometry: Geometry::Hulls(if fidelity == Some(1) { vec![all] } else { world_hulls }),
                 });
             };
             if data.get("kind").and_then(Json::as_str) != Some("triangle_mesh") {
@@ -379,6 +394,9 @@ impl Body {
                 mesh.closed = false;
             }
             body.bounds = vertex_bounds(&mesh.vertices);
+            if fidelity == Some(1) {
+                body.geometry = Geometry::Hulls(vec![std::mem::take(&mut mesh.vertices)]);
+            }
             Ok(body)
         } else {
             let class = ctx
@@ -766,6 +784,16 @@ fn sweep_pair(
             return Ok(None);
         }
         if next <= travel {
+            // On nearly parallel faces, rounding the simplex normal can
+            // put its support plane behind us at the last few ulps of
+            // a float-sized transform. Bound error by the actual witness.
+            if travel > 0. && closest.distance - r_sum <= 1e-6 {
+                return Ok(Some(ConvexHit {
+                    distance: travel,
+                    normal: previous,
+                    point: add3(closest.target,scale3(previous,tr)),
+                }));
+            }
             return Err(err("shape sweep could not advance"));
         }
         travel = next.min(limit);
@@ -854,6 +882,18 @@ fn sweep_pieces(
 /// loads these only after a broad-phase hit and drops them on part edits.
 pub(in crate::rust_host) struct FixedGeometry(Body);
 impl FixedGeometry {
+    pub(super) fn ray_fidelity(ctx: &WorldRef, id: &str) -> Option<i64> {
+        Body::fidelity(ctx,id)
+    }
+
+    pub(super) fn ray_hull(ctx: &WorldRef, id: &str, origin: V3, direction: V3,
+        limit: f64, work: &mut usize) -> mlua::Result<Option<(f64,V3)>> {
+        if limit <= 0. { return Ok(None); }
+        let body = Body::load(ctx,id,None,None,work)?;
+        let point = Body::primitive(CFrameValue::new(origin,IDENTITY_ROT),[0.;3],0);
+        let motion = Motion { center:origin, direction, length:limit, gradient:0., margin:0. };
+        Ok(sweep(&point,&body,motion,limit,work)?.map(|h|(h.distance,h.normal)))
+    }
     #[cfg(test)]
     pub(in crate::rust_host) fn test_hulls(hulls: Vec<Vec<V3>>) -> Self {
         let points: Vec<_> = hulls.iter().flatten().copied().collect();
@@ -1040,29 +1080,9 @@ impl FixedGeometry {
     }
 
     pub(super) fn closest_point(ctx: &WorldRef, id: &str, center: V3) -> mlua::Result<Option<V3>> {
-        // A missing fidelity field on received geometry is not an explicit
-        // Box request. Retain the decoded pieces in that case.
-        let fidelity = {
-            let world = ctx.borrow();
-            world.nodes.get(id).and_then(|n| {
-                n.local_overrides.get("CollisionFidelity")
-                    .or_else(|| received_joint_field(n, "CollisionFidelity"))
-                    .or_else(|| n.properties.get("CollisionFidelity"))
-                    .and_then(|v| v["$enum"]["value"].as_i64().or_else(|| v.as_i64()))
-            })
-        };
-        if fidelity == Some(2) { return Ok(None); }
         let mut work = 0;
-        let mut body = Body::load(ctx,id,None,None,&mut work)?;
+        let body = Body::load(ctx,id,None,None,&mut work)?;
         if matches!(body.geometry, Geometry::Primitive(_)) { return Ok(None); }
-        if fidelity == Some(1) {
-            let vertices = match body.geometry {
-                Geometry::Mesh(m) => m.vertices,
-                Geometry::Hulls(h) => h.into_iter().flatten().collect(),
-                Geometry::Primitive(_) => unreachable!(),
-            };
-            body.geometry = Geometry::Hulls(vec![vertices]);
-        }
         let (delta, signed) = Self(body).nearest_delta(center,&mut work)?;
         Ok(Some(if signed <= CONTACT_EPS { center } else { sub3(center,delta) }))
     }

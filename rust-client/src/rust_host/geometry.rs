@@ -3031,57 +3031,24 @@ fn cast_ray_rows<'a>(
                 let frame = read_frame(&world::get_property_from_world(world, id, "CFrame")?)?;
                 let half = [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5];
                 if part_class == PartClass::TriangleMesh {
-                    let Ok(data) = world::get_property_from_world(world, id, "CollisionGeometry")
-                    else {
-                        let ext = obb_world_extents(&frame.rotation, half, false);
-                        if !ray_aabb.overlaps_center_extents(frame.position, ext) {
+                    let fidelity = FixedGeometry::ray_fidelity(ctx, id);
+                    // Explicit boxes and missing geometry share the ordinary
+                    // oriented primitive path below.
+                    if fidelity != Some(2) {
+                        if let Ok(data) = world::get_property_from_world(world, id, "CollisionGeometry") {
+                            let hit = if fidelity == Some(1) {
+                                FixedGeometry::ray_hull(ctx, id, origin, direction, cur_limit, work)?
+                            } else {
+                                ray_mesh(ctx, id, &data, origin, direction, cur_limit, true, work)?
+                            };
+                            if let Some((distance, normal)) = hit.filter(|(d, _)| better(*d, id, &best)) {
+                                cur_limit = distance;
+                                ray_aabb = WorldAabb::from_ray(origin, direction, cur_limit);
+                                best = Some((distance, id, normal, data.get("material").cloned()));
+                            }
                             continue;
                         }
-                        let delta = [
-                            origin[0] - frame.position[0],
-                            origin[1] - frame.position[1],
-                            origin[2] - frame.position[2],
-                        ];
-                        let local_o = mul_t(frame.rotation, delta);
-                        let local_d = mul_t(frame.rotation, direction);
-                        let Some((distance, local_normal)) =
-                            ray_primitive(local_o, local_d, half, 1, cur_limit)
-                        else {
-                            continue;
-                        };
-                        if leaves_part(local_normal, local_d) {
-                            continue;
-                        }
-                        if better(distance, id, &best) {
-                            let normal = [
-                                frame.rotation[0] * local_normal[0]
-                                    + frame.rotation[1] * local_normal[1]
-                                    + frame.rotation[2] * local_normal[2],
-                                frame.rotation[3] * local_normal[0]
-                                    + frame.rotation[4] * local_normal[1]
-                                    + frame.rotation[5] * local_normal[2],
-                                frame.rotation[6] * local_normal[0]
-                                    + frame.rotation[7] * local_normal[1]
-                                    + frame.rotation[8] * local_normal[2],
-                            ];
-                            cur_limit = distance;
-                            ray_aabb = WorldAabb::from_ray(origin, direction, cur_limit);
-                            best = Some((distance, id, normal, None));
-                        }
-                        continue;
-                    };
-                    let Some((distance, normal)) =
-                        ray_mesh(ctx, id, &data, origin, direction, cur_limit, true, work)?
-                    else {
-                        continue;
-                    };
-                    if better(distance, id, &best) {
-                        let material = data.get("material").cloned();
-                        cur_limit = distance;
-                        ray_aabb = WorldAabb::from_ray(origin, direction, cur_limit);
-                        best = Some((distance, id, normal, material));
                     }
-                    continue;
                 }
 
                 let ext = obb_world_extents(&frame.rotation, half, false);

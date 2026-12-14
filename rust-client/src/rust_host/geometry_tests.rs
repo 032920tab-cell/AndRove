@@ -2105,6 +2105,34 @@ fn closest_point_uses_mesh_fidelity_and_current_pose() -> mlua::Result<()> {
         check(workspace.Hull,Vector3.yAxis,Vector3.yAxis*.5)
         check(workspace.Hull,Vector3.zero,Vector3.zero)
         check(workspace.Box,Vector3.yAxis,Vector3.yAxis)
+        local probe=Instance.new("Part",workspace)
+        probe.Anchored=true
+        probe.Size=Vector3.one*.2
+        for i,part in {m,workspace.Hull,workspace.Box} do
+            part.CFrame=CFrame.new(i*20,0,0)*CFrame.Angles(.2,.3,.4)
+            local axis=part.CFrame.UpVector
+            for _,height in {0,1} do
+                probe.Position=part.Position+axis*height
+                local expected=i==3 or (i==2 and height==0)
+                assert((table.find(workspace:GetPartsInPart(probe),part)~=nil)==expected,part.Name.." target")
+                assert((table.find(workspace:GetPartsInPart(part),probe)~=nil)==expected,part.Name.." source")
+            end
+            probe.CFrame=part.CFrame*CFrame.new(0,4,0)
+            local hit=workspace:Shapecast(probe,-axis*8)
+            local params=RaycastParams.new()
+            params.FilterType=Enum.RaycastFilterType.Include
+            params.FilterDescendantsInstances={part}
+            local ray=workspace:Raycast(probe.Position,-axis*8,params)
+            if i==1 then
+                assert(not hit,"detailed gap")
+                assert(not ray,"ray through gap")
+            else
+                assert(hit and hit.Instance==part,part.Name.." cast")
+                assert(math.abs(hit.Distance-(if i==2 then 3.4 else 1.9))<.005,hit.Distance)
+                assert(ray and math.abs(ray.Distance-hit.Distance-.1)<.005,part.Name.." ray")
+                assert(ray.Normal:Dot(axis)>.999,part.Name.." normal")
+            end
+        end
     "#).exec()
 }
 
