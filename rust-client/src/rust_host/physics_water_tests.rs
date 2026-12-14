@@ -26,6 +26,56 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn mixed_cell_replacements_preserve_unmatched_channels_and_water_counts() {
+    let (lua,ctx,_sched)=tests::setup_world(vec![]);
+    lua.load(format!("{SETUP}\n{}",r#"
+        local r=Region3.new(v(0,16,0),v(4,20,4))
+        local wide=Region3.new(v(-8,12,-8),v(8,24,8))
+        local m=Enum.Material
+        local function reset()
+            t:WriteVoxelChannels(r,4,{
+                SolidMaterial={{{m.Rock}}},SolidOccupancy={{{.5}}},LiquidOccupancy={{{.25}}}
+            })
+        end
+        local function check(mat,solid,water)
+            local c=t:ReadVoxelChannels(r,4,{"SolidMaterial","SolidOccupancy","LiquidOccupancy"})
+            assert(c.SolidMaterial[1][1][1]==mat,"wrong solid")
+            near(c.SolidOccupancy[1][1][1],solid,.005)
+            near(c.LiquidOccupancy[1][1][1],water,.005)
+        end
+        for _,region in {r,wide} do
+            reset()
+            t:ReplaceMaterial(region,4,m.Water,m.Air)
+            check(m.Rock,.5,0)
+            reset()
+            t:ReplaceMaterial(region,4,m.Rock,m.Air)
+            check(m.Air,0,.25)
+            local hit=workspace:Raycast(v(2,22,2),v(0,-10,0))
+            assert(hit.Material==m.Water)
+            near(hit.Position.Y,17,.01)
+            reset()
+            t:ReplaceMaterial(region,4,m.Rock,m.Water)
+            check(m.Air,0,.75)
+            reset()
+            t:ReplaceMaterial(region,4,m.Rock,m.Sand)
+            check(m.Sand,.5,.25)
+            t:ReplaceMaterial(region,4,m.Water,m.Sand)
+            check(m.Sand,.75,0)
+            reset()
+            t:ReplaceMaterial(region,4,m.Water,m.Ice)
+            check(m.Rock,.75,0)
+            t:WriteVoxelChannels(r,4,{
+                SolidMaterial={{{m.Rock}}},SolidOccupancy={{{.25}}},LiquidOccupancy={{{.5}}}
+            })
+            t:ReplaceMaterial(region,4,m.Water,m.Ice)
+            check(m.Ice,.75,0)
+        end
+    "#)).exec().unwrap();
+    let id=ctx.borrow().nodes.first_live_id_of_class("Terrain").unwrap();
+    assert!(!geometry::terrain_voxels::water::present(&ctx,&id));
+}
+
+#[test]
 fn mixed_terrain_cell_has_distinct_solid_and_liquid_surfaces() {
     run(r#"
         local m=Enum.Material

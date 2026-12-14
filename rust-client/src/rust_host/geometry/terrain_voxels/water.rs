@@ -22,12 +22,6 @@ impl Counts {
     pub(super) fn only_water(&self, len: usize) -> bool {
         self.pure as usize == len
     }
-
-    pub(super) fn replace_material(&mut self, voxel: &mut Voxel, material: i32) {
-        self.remove(*voxel);
-        voxel.material = material;
-        self.add(*voxel);
-    }
 }
 
 use super::snapshot::Snapshot;

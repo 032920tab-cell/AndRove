@@ -5772,8 +5772,30 @@ pub(crate) mod terrain_voxels {
             Self { material, occupancy, liquid: 0, custom_slot: 0 }
         }
 
-        fn matches_default(self, material: i32) -> bool {
-            self.custom_slot == 0 && self.material == material
+        fn replaced(self, from: i32, to: i32) -> Option<Self> {
+            if from == MATERIAL_WATER && self.material != MATERIAL_WATER {
+                if self.liquid == 0 { return None; }
+                let mut next = Self { liquid: 0, ..self };
+                if to != MATERIAL_AIR {
+                    // Only one solid slot fits in a cell. As for snapshot
+                    // reads, retain the larger contributor, preferring the
+                    // existing solid (including its custom slot) on ties.
+                    let added = self.liquid.min(255 - self.occupancy);
+                    next.occupancy += added;
+                    if added > self.occupancy {
+                        next.material = to;
+                        next.custom_slot = 0;
+                    }
+                }
+                return Some(next);
+            }
+            if self.custom_slot != 0 || self.material != from { return None; }
+            Some(match to {
+                MATERIAL_AIR if self.liquid > 0 => Self::new(MATERIAL_WATER, self.liquid),
+                MATERIAL_AIR => Self::new(MATERIAL_AIR, 0),
+                MATERIAL_WATER => Self::new(MATERIAL_WATER, self.occupancy.saturating_add(self.liquid)),
+                _ => Self { material: to, ..self },
+            })
         }
 
         fn solid_height(self) -> f64 {
@@ -7313,74 +7335,38 @@ pub(crate) mod terrain_voxels {
                         }
                     }
                 }
-            } else if dst_mat == MATERIAL_AIR {
-                let vol = dims[0] * dims[1] * dims[2];
-                if vol <= grid.len() {
-                    for ix in 0..dims[0] {
-                        for iy in 0..dims[1] {
-                            for iz in 0..dims[2] {
-                                let cell = [
-                                    c_min[0] + ix as i32,
-                                    c_min[1] + iy as i32,
-                                    c_min[2] + iz as i32,
-                                ];
-                                if grid.cells.get(&cell).is_some_and(|v| v.matches_default(src_mat)) {
-                                    grid.set_voxel(cell, MATERIAL_AIR, 0)?;
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let to_remove: Vec<[i32; 3]> = grid
-                        .cells
-                        .iter()
-                        .filter(|&(c, v)| {
-                            v.matches_default(src_mat)
-                                && c[0] >= c_min[0]
-                                && c[0] < c_max_excl[0]
-                                && c[1] >= c_min[1]
-                                && c[1] < c_max_excl[1]
-                                && c[2] >= c_min[2]
-                                && c[2] < c_max_excl[2]
-                        })
-                        .map(|(&c, _)| c)
-                        .collect();
-                    for c in to_remove {
-                        grid.set_voxel(c, MATERIAL_AIR, 0)?;
-                    }
-                }
             } else {
-                let vol = dims[0] * dims[1] * dims[2];
-                if vol <= grid.len() {
-                    for ix in 0..dims[0] {
-                        for iy in 0..dims[1] {
-                            for iz in 0..dims[2] {
-                                let cell = [
-                                    c_min[0] + ix as i32,
-                                    c_min[1] + iy as i32,
-                                    c_min[2] + iz as i32,
-                                ];
-                                if let Some(v) = grid.cells.get_mut(&cell) {
-                                    if v.matches_default(src_mat) {
-                                        grid.water.replace_material(v, dst_mat);
+                let replace = |voxel: &mut Voxel, water: &mut water::Counts| {
+                    let Some(next) = voxel.replaced(src_mat, dst_mat) else { return true };
+                    water.remove(*voxel);
+                    if next.occupancy == 0 {
+                        return false;
+                    }
+                    *voxel = next;
+                    water.add(next);
+                    true
+                };
+                if dims.iter().product::<usize>() <= grid.len() {
+                    for x in c_min[0]..c_max_excl[0] {
+                        for y in c_min[1]..c_max_excl[1] {
+                            for z in c_min[2]..c_max_excl[2] {
+                                let pos = [x, y, z];
+                                if let Some(v) = grid.cells.get_mut(&pos) {
+                                    if !replace(v, &mut grid.water) {
+                                        grid.cells.remove(&pos);
+                                        grid.bounds_dirty = true;
                                     }
                                 }
                             }
                         }
                     }
                 } else {
-                    for (c, v) in &mut grid.cells {
-                        if v.matches_default(src_mat)
-                            && c[0] >= c_min[0]
-                            && c[0] < c_max_excl[0]
-                            && c[1] >= c_min[1]
-                            && c[1] < c_max_excl[1]
-                            && c[2] >= c_min[2]
-                            && c[2] < c_max_excl[2]
-                        {
-                            grid.water.replace_material(v, dst_mat);
-                        }
-                    }
+                    let before = grid.len();
+                    grid.cells.retain(|cell, v| {
+                        (0..3).any(|i| cell[i] < c_min[i] || cell[i] >= c_max_excl[i])
+                            || replace(v, &mut grid.water)
+                    });
+                    grid.bounds_dirty |= grid.len() != before;
                 }
             }
             Ok(())
