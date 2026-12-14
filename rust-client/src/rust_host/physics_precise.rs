@@ -123,12 +123,13 @@ pub(super) fn fixed_crossing(
     ctx: &world::WorldRef,
     scene: &Scene,
     assembly: &SimulatedAssembly,
+    member: &str,
     a: Solid,
     col: &StaticCollider,
     delta: [f64; 3],
 ) -> bool {
     if col.shape & MESH == 0 {
-        if let Some(mesh) = assembly.local_geometry(ctx) {
+        if let Some((_, mesh)) = assembly.local_geometry(ctx, member) {
             if let Some(other) = posed(ctx, &col.id, col.shape, col.bounds) {
                 let reverse = scale3(mul_mat_vec(&transpose_mat(&a.rotation), delta), -1.);
                 return mesh
@@ -146,12 +147,53 @@ pub(super) fn fixed_crossing(
     posed(ctx, &col.id, col.shape, col.bounds).is_none_or(|b| crossing(a, b, delta))
 }
 
+type LocalGeometry = std::cell::OnceCell<Option<geometry::FixedGeometry>>;
+
+// Only assemblies with decoded shapes need extra storage. Keep the loose
+// part fast path and allocate slots only for mesh members of welded bodies.
+pub(super) enum MovingMeshes {
+    Loose(LocalGeometry),
+    Welded(HashMap<Arc<str>, (usize, LocalGeometry)>),
+}
+
+impl MovingMeshes {
+    pub(super) fn collect(
+        ctx: &world::WorldRef,
+        root: &str,
+        members: &[MemberInit],
+    ) -> Option<Box<Self>> {
+        let w = ctx.borrow();
+        if members.is_empty() {
+            return geometry::moving_mesh(&w, root)
+                .then(|| Box::new(Self::Loose(LocalGeometry::new())));
+        }
+        let mut meshes = HashMap::new();
+        for (i, m) in members.iter().enumerate() {
+            if (m.can_collide || m.can_touch) && geometry::moving_mesh(&w, &m.id) {
+                meshes.insert(m.id.clone(), (i, LocalGeometry::new()));
+            }
+        }
+        (!meshes.is_empty()).then(|| Box::new(Self::Welded(meshes)))
+    }
+}
+
 impl SimulatedAssembly {
-    fn local_geometry(&self, ctx: &world::WorldRef) -> Option<&geometry::FixedGeometry> {
-        self.local_mesh
-            .as_ref()?
-            .get_or_init(|| geometry::FixedGeometry::local(ctx, &self.root_id))
-            .as_ref()
+    fn local_geometry(
+        &self,
+        ctx: &world::WorldRef,
+        id: &str,
+    ) -> Option<(usize, &geometry::FixedGeometry)> {
+        let (index, slot) = match self.local_mesh.as_deref()? {
+            MovingMeshes::Loose(slot) => (0, slot),
+            MovingMeshes::Welded(meshes) => {
+                let (index, slot) = meshes.get(id)?;
+                (*index, slot)
+            }
+        };
+        let mesh = slot
+            .get_or_init(|| geometry::FixedGeometry::local(ctx, id))
+            .as_ref()?;
+        Some((index, mesh))
     }
 }
 
@@ -172,10 +214,10 @@ pub(super) fn fixed_touch(
     assembly: &SimulatedAssembly,
 ) -> bool {
     if col.shape & MESH == 0 {
-        if let Some(mesh) = assembly.local_geometry(ctx) {
+        if let Some((index, mesh)) = assembly.local_geometry(ctx, a.id) {
             if let Some(other) = posed(ctx, &col.id, col.shape, col.bounds) {
                 return mesh
-                    .overlaps(&relative_to(&moving(assembly), &other))
+                    .overlaps(&relative_to(&piece(assembly, index), &other))
                     .unwrap_or(true);
             }
         }
@@ -244,6 +286,7 @@ pub(super) fn fixed_cast(
     ctx: &world::WorldRef,
     scene: &Scene,
     assembly: &SimulatedAssembly,
+    member: &str,
     body: &Solid,
     col: &StaticCollider,
     dir: [f64; 3],
@@ -257,7 +300,7 @@ pub(super) fn fixed_cast(
         None
     };
     if let Some(other) = target.as_ref() {
-        if let Some(local) = assembly.local_geometry(ctx) {
+        if let Some((_, local)) = assembly.local_geometry(ctx, member) {
             // Reverse the translation in the moving mesh's frame. Transform
             // the contact back at impact, not at the start of the flight.
             let mut source = relative_to(body, other);

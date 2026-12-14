@@ -502,6 +502,7 @@ impl Sweep {
                                 ctx,
                                 colliders.scene,
                                 body,
+                                member,
                                 &part,
                                 col,
                                 dir,
@@ -1368,16 +1369,17 @@ pub(super) fn swept_fixed(
     colliders: Colliders<'_>,
     bounds: Aabb3,
 ) -> bool {
-    let timed = if body.compound() {
-        swept_members(body, h)
-            || body.members.iter().any(|m| {
-                m.can_collide
-                    && (m.shape != 1
-                        || precise::oriented(m.shape, &mul_mat(&body.rot, &m.rel_rot)) != 1)
-            })
-    } else {
-        body.local_mesh.is_some() || matches!(body.shape, 0 | 2 | 3 | 4) || swept_box(body, h)
-    };
+    let timed = body.local_mesh.is_some()
+        || if body.compound() {
+            swept_members(body, h)
+                || body.members.iter().any(|m| {
+                    m.can_collide
+                        && (m.shape != 1
+                            || precise::oriented(m.shape, &mul_mat(&body.rot, &m.rel_rot)) != 1)
+                })
+        } else {
+            matches!(body.shape, 0 | 2 | 3 | 4) || swept_box(body, h)
+        };
     if timed || colliders.scene.non_axis_solids == 0 || dot3(body.lin_vel, body.lin_vel) < 1e-18 {
         return timed;
     }
@@ -1485,7 +1487,7 @@ pub(super) fn advance(
                     continue;
                 }
                 let Some((d, face, depth)) =
-                    precise::fixed_cast(ctx, colliders.scene, body, &part, col, dir, best)
+                    precise::fixed_cast(ctx, colliders.scene, body, member, &part, col, dir, best)
                 else {
                     continue;
                 };

@@ -2343,7 +2343,7 @@ impl CollisionFilter {
 
 struct SimulatedAssembly {
     shape: u8,
-    local_mesh: Option<Box<std::cell::OnceCell<Option<geometry::FixedGeometry>>>>,
+    local_mesh: Option<Box<precise::MovingMeshes>>,
     inertia: Option<Box<geometry::assembly_inertia::Inertia>>,
     root_id: Arc<str>,
     character_id: Option<CharacterId>,
@@ -2935,8 +2935,9 @@ fn run_simulation(
 
         assemblies.push(SimulatedAssembly {
             shape: if humanoid_id.is_some() { 1 } else { root_shape },
-            local_mesh: (count == 1 && humanoid_id.is_none() && geometry::moving_mesh(&ctx.borrow(),root_part))
-                .then(Box::default),
+            local_mesh: if humanoid_id.is_none() {
+                precise::MovingMeshes::collect(ctx, root_part, &members)
+            } else { None },
             inertia: inertia.and_then(|acc|acc.finish().ok()).map(Box::new),
             root_id: root_id.clone(),
             character_id,
@@ -3510,7 +3511,7 @@ fn swept_trigger_contacts(
                     return;
                 }
                 if col.can_touch && crosses(start, delta, col.bounds)
-                    && precise::fixed_crossing(ctx,scene,body,precise::sensor(body,member),col,delta) {
+                    && precise::fixed_crossing(ctx,scene,body,member.id,precise::sensor(body,member),col,delta) {
                     insert_ordered_pair(contacts, &member.id, &col.id);
                 }
             };
@@ -9640,6 +9641,56 @@ mod tests {
             drop(0,true)
             drop(2,false)
         "#).exec().unwrap()
+    }
+
+    #[test]
+    fn welded_mesh_uses_member_pose_and_keeps_sibling_contacts() {
+        let (lua,ctx,sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local g=game:GetService("GeometryService")
+            hits={}
+            for i,offset in {0,3,0,0,3} do
+                local center=Vector3.yAxis*(i*40)
+                local model=Instance.new("Model")
+                for _,x in {-3,3} do
+                    local tile=Instance.new("Part",model)
+                    tile.Anchored=true
+                    tile.Size=Vector3.new(2,4,2)
+                    tile.Position=center+Vector3.xAxis*x
+                end
+                local mesh=g:BakeToMeshAsync(model)
+                mesh.Anchored=false
+                mesh.Massless=true
+                mesh.Parent=workspace
+                local root=Instance.new("Part",workspace)
+                root.Size=Vector3.one*2
+                root.CFrame=CFrame.new(center+Vector3.yAxis*8)*CFrame.Angles(0,.7,0)
+                root.RootPriority=100
+                local weld=Instance.new("WeldConstraint",root)
+                weld.Part0=root; weld.Part1=mesh
+                local post=Instance.new("Part",workspace)
+                post.Anchored=true
+                post.CanCollide=i<4
+                post.Size=Vector3.one
+                post.Position=center+Vector3.new(offset,if i==3 then 8 else 0,5)
+                post.Touched:Connect(function(p)
+                    if p==mesh or p==root then hits[i]=if p==root then "root" else "mesh" end
+                end)
+                root.AssemblyLinearVelocity=Vector3.zAxis*300
+                workspace:StepPhysics(1/60,{root})
+                if i==1 or i>=4 then
+                    assert(math.abs(mesh.Position.Z-5)<.001,i..": "..tostring(mesh.Position))
+                    if offset==0 then assert(#mesh:GetTouchingParts()==0) end
+                else
+                    assert(root.AssemblyLinearVelocity.Z<299,"missed welded hit "..i)
+                end
+            end
+        "#).exec().unwrap();
+        let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+        assert!(result.errors.is_empty());
+        lua.load("assert(not hits[1] and hits[2]=='mesh' and hits[3]=='root' and not hits[4] and hits[5]=='mesh')").exec().unwrap();
+        drop(ctx);
     }
 
     #[test]
