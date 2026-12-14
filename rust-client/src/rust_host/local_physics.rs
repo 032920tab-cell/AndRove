@@ -6977,6 +6977,32 @@ mod tests {
     }
 
     #[test]
+    fn short_travel_impacts_rebound_during_the_step() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            for i,shape in {Enum.PartType.Block,Enum.PartType.Ball,Enum.PartType.Cylinder} do
+                local function body(s)
+                    local p=Instance.new("Part",workspace)
+                    p.Shape=shape
+                    p.Size=Vector3.one*2
+                    p.Position=Vector3.new(s*2.125,30*i,0)
+                    p.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                    p.AssemblyLinearVelocity=Vector3.xAxis*(-s*15)
+                    return p
+                end
+                local a,b,c=body(-1),body(0),body(1)
+                workspace:StepPhysics(1/60,{a,b,c})
+                assert(b.AssemblyLinearVelocity.Magnitude<.001,tostring(b.AssemblyLinearVelocity))
+                for p,s in {[a]=-1,[c]=1} do
+                    assert(math.abs(p.AssemblyLinearVelocity.X-s*7.5)<.001,tostring(p.AssemblyLinearVelocity))
+                    assert(math.abs(p.Position.X-s*2.0625)<.001,tostring(p.Position))
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn simultaneous_offset_impacts_turn_box_without_translation() {
         let (lua, _ctx, _sched) = setup_world(vec![]);
         lua.load(r#"
@@ -8494,7 +8520,9 @@ mod tests {
             c.AssemblyLinearVelocity=n*12
             local e,f=block(origin*3),block(origin*3+n*2.2)
             workspace:StepPhysics(1/240)
-            assert((b.Position-a.Position-2*n).Magnitude<.001,tostring(b.Position-a.Position))
+            -- Of .05 studs of travel, .02 close the gap and .03 follow the bounce.
+            assert((b.Position-a.Position-2.03*n).Magnitude<.001,tostring(b.Position-a.Position))
+            assert((a.Position-origin-.02*n).Magnitude<.001)
             assert(a.AssemblyLinearVelocity.Magnitude<.001 and (b.AssemblyLinearVelocity-12*n).Magnitude<.001)
             assert(a.AssemblyAngularVelocity.Magnitude<.001 and b.AssemblyAngularVelocity.Magnitude<.001)
             assert(c.AssemblyAngularVelocity.Magnitude>.1 and d.AssemblyAngularVelocity.Magnitude>.1)
@@ -8527,7 +8555,9 @@ mod tests {
             local c,d=ball(origin*2,1),ball(origin*2+Vector3.xAxis*1.95,1)
             c.AssemblyLinearVelocity=Vector3.new(10,0,4)
             workspace:StepPhysics(1/240)
-            assert((b.Position-a.Position-2*n).Magnitude<.001)
+            -- Split the initial .05 overlap equally, then advance the struck ball.
+            assert((a.Position-origin+.025*n).Magnitude<.001)
+            assert((b.Position-a.Position-2.05*n).Magnitude<.001)
             assert(a.AssemblyLinearVelocity.Magnitude<.001)
             assert((b.AssemblyLinearVelocity-n*12).Magnitude<.001)
             assert(c.AssemblyAngularVelocity.Y>0 and d.AssemblyAngularVelocity.Y>0)

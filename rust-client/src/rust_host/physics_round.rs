@@ -231,10 +231,23 @@ impl Sweep {
         if order.len() < 2 {
             return false;
         }
+        // Short travel can still produce a rebound before the endpoint.
+        // The diagonal of the velocity bounds caps every relative speed
+        // regardless of body order. Common motion (e.g. gravity) cancels out.
+        let mut low = [f64::INFINITY; 3];
+        let mut high = [f64::NEG_INFINITY; 3];
         order.iter().any(|&i| {
             let body = &bodies[i];
-            if body.humanoid_id.is_some() {
+            if body.humanoid_id.is_some() || (body.shape > 4 && !body.compound()) {
                 return false;
+            }
+            for k in 0..3 {
+                low[k] = low[k].min(body.lin_vel[k]);
+                high[k] = high[k].max(body.lin_vel[k]);
+            }
+            let relative = sub3(high, low);
+            if dot3(relative, relative) > BOUNCE_VELOCITY_THRESHOLD.powi(2) {
+                return true;
             }
             let travel2 = dot3(body.lin_vel, body.lin_vel) * h * h;
             if body.compound() {
@@ -414,8 +427,7 @@ impl Sweep {
         if self.rows.is_empty() {
             return;
         }
-        // Only fast sets need a second broad phase. Keep the usual endpoint
-        // solver as the final pass for stacks and persistent overlap.
+        // Keep the endpoint solver as the final pass for stacks and persistent overlap.
         let stall_budget = if self.rows.len() > 1 || !self.spinning.is_empty() {
             (self.rows.len() * 2).clamp(8, 64)
         } else {
