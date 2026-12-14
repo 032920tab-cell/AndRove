@@ -768,7 +768,9 @@ impl Vm {
             self.pump(budget, &received_changes, export_mutations, known_status)?
         };
         response["far_nodes_pruned"] = json!(self.nodes_pruned);
-        response["destroyed_forgotten"] = json!(self.destroyed_forgotten);
+        if export_mutations {
+            response["destroyed_forgotten"] = json!(self.destroyed_forgotten);
+        }
         response["wrappers_compacted"] = json!(self.wrappers_compacted);
         if op == "gui_action" {
             let world = self.world.borrow();
@@ -1090,7 +1092,7 @@ impl Vm {
         }
         super::signals::end_frame(&self.lua);
         super::gc_pacing::after_frame(&self.lua, root_frame_budget, report.execution_time);
-        let actor_memory = super::actors::memory_used(&self.lua);
+        let actor_memory = export_mutations.then(|| super::actors::memory_used(&self.lua));
         super::movement::flush_move_to_target(&self.lua, &self.world).map_err(|e| e.to_string())?;
         super::movement::discard_invalid_owned_part_intents(&self.lua,&self.world).map_err(|e|e.to_string())?;
         super::frame_phases::local_physics::before_frame_reply(&self.lua, &self.world);
@@ -1118,26 +1120,30 @@ impl Vm {
         }))).collect();
         // A typical reply has over 40 fields. Move already-owned arrays
         // directly into the reserved map, without another serialization.
-        let mut fields = serde_json::Map::with_capacity(48);
-        let vm_memory = self.lua.used_memory();
+        let mut fields = serde_json::Map::with_capacity(if export_mutations { 48 } else { 40 });
         fields.insert("active_jobs".into(), self.jobs.len().into());
         fields.insert("actor_pending_tasks".into(), actor_pending.into());
-        fields.insert("actor_vm_memory_bytes".into(), actor_memory.into());
         fields.insert("completed_jobs".into(), Json::Array(completed));
         fields.insert("console_events".into(), super::host_io_bindings::drain(&self.lua));
-        fields.insert("engine_owned_part_feedback_version".into(), 1.into());
         fields.insert("job_diagnostics".into(), Json::Array(diagnostics));
         fields.insert("ok".into(), true.into());
         fields.insert("output".into(), Json::String(output));
         fields.insert("output_truncated".into(), truncated.into());
         fields.insert("pending_tasks".into(), (queues.pending_tasks + actor_pending).into());
-        fields.insert("persistent".into(), true.into());
         fields.insert("root_pending_tasks".into(), queues.pending_tasks.into());
         fields.insert("task_errors".into(), report.errors.into());
-        fields.insert("total_vm_memory_bytes".into(), vm_memory.saturating_add(actor_memory).into());
         fields.insert("values".into(), Json::Array(Vec::new()));
-        fields.insert("vm_memory_bytes".into(), vm_memory.into());
         fields.insert("world_revision".into(), self.world.borrow().sequence.into());
+        // The driver consumes the counters and effects, not the public VM
+        // memory snapshot. Avoid walking every actor to build that snapshot.
+        if let Some(actor_memory) = actor_memory {
+            let vm_memory = self.lua.used_memory();
+            fields.insert("actor_vm_memory_bytes".into(), actor_memory.into());
+            fields.insert("engine_owned_part_feedback_version".into(), 1.into());
+            fields.insert("persistent".into(), true.into());
+            fields.insert("total_vm_memory_bytes".into(), vm_memory.saturating_add(actor_memory).into());
+            fields.insert("vm_memory_bytes".into(), vm_memory.into());
+        }
         let mut response = Json::Object(fields);
         // The internal frame driver reads the aggregate queue counts above.
         // Only external polls need the per-queue and owner breakdowns.
@@ -1217,14 +1223,16 @@ impl Vm {
             response["input_actions"] = actions;
         }
         response["actor_runtime"] = actor_status;
-        response["actor_message_drops"] =
-            json!(super::actors::dropped_messages(&self.lua).map_err(|e| e.to_string())?);
+        if export_mutations {
+            response["actor_message_drops"] =
+                json!(super::actors::dropped_messages(&self.lua).map_err(|e| e.to_string())?);
+        }
         let signal_report = signals::periodic_diagnostics(&self.lua, Instant::now())
             .map_err(|e| e.to_string())?;
         if export_mutations {
             response["signal_diagnostics"] = json!(signal_report);
+            response["idle_control"] = super::idle::report(&self.lua, Instant::now());
         }
-        response["idle_control"] = super::idle::report(&self.lua, Instant::now());
         if let Some(status) = script_status {
             response["script_runtime"] = status;
         }

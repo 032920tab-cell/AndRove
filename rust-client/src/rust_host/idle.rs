@@ -249,30 +249,30 @@ pub fn record_activity(lua: &Lua, input_type: &str, phase: &str, synthetic: bool
 pub fn step(lua: &Lua, ctx: &WorldRef, now: Instant) -> mlua::Result<()> {
     refresh(lua, ctx, now)?;
     let state = idle_state(lua)?;
-    let (player, elapsed_seconds, fired, native_enabled) = {
+    let (player, elapsed_seconds, native_enabled) = {
         let mut state = state.borrow_mut();
-        let Some(player) = state.player_id.clone() else {
+        // Almost every frame only advances the clock. Look up the receiver
+        // at delivery time, before firing (a handler can change it).
+        if state.player_id.is_none() || !state.poll_idle(now) {
             return Ok(());
-        };
-        let fired = state.poll_idle(now);
+        }
+        let player = state.player_id.clone().unwrap();
         let elapsed_seconds =
             state.last_clock_ms.saturating_sub(state.last_activity_ms) as f64 / 1000.0;
         let native_enabled = state.subscribed
             && super::signals::owned_status(lua, ctx, &player, "Idled", NATIVE_OWNER)?
                 .is_some_and(|(connected, enabled)| connected && enabled);
-        (player, elapsed_seconds, fired, native_enabled)
+        (player, elapsed_seconds, native_enabled)
     };
-    if fired {
-        super::signals::fire(
-            lua,
-            ctx,
-            &player,
-            "Idled",
-            MultiValue::from_vec(vec![Value::Number(elapsed_seconds)]),
-        )?;
-        if native_enabled {
-            idle_state(lua)?.borrow_mut().observe_native_idle(now);
-        }
+    super::signals::fire(
+        lua,
+        ctx,
+        &player,
+        "Idled",
+        MultiValue::from_vec(vec![Value::Number(elapsed_seconds)]),
+    )?;
+    if native_enabled {
+        idle_state(lua)?.borrow_mut().observe_native_idle(now);
     }
     Ok(())
 }

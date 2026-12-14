@@ -1410,6 +1410,36 @@ mod tests {
 
     #[test]
     #[cfg(feature = "rust-host")]
+    fn private_frames_skip_public_snapshots_without_losing_counters() {
+        let mut runtime = Runtime::new(fixture(), 32).unwrap();
+        let first = runtime.poll().unwrap();
+        let frame = runtime.poll_with_budget(64).unwrap();
+        let next = runtime.poll().unwrap();
+        for field in [
+            "actor_vm_memory_bytes", "vm_memory_bytes", "total_vm_memory_bytes",
+            "engine_owned_part_feedback_version", "persistent", "actor_message_drops",
+            "destroyed_forgotten", "idle_control",
+        ] {
+            assert!(frame.get(field).is_none(), "{field}");
+            assert!(first.get(field).is_some() && next.get(field).is_some(), "{field}");
+        }
+        for report in [&first, &next] {
+            assert_eq!(report["persistent"], true);
+            assert_eq!(report["engine_owned_part_feedback_version"], 1);
+            assert_eq!(report["total_vm_memory_bytes"].as_u64().unwrap(),
+                report["vm_memory_bytes"].as_u64().unwrap()
+                    + report["actor_vm_memory_bytes"].as_u64().unwrap());
+        }
+        for field in [
+            "active_jobs", "pending_tasks", "actor_pending_tasks", "root_pending_tasks",
+            "world_revision", "far_nodes_pruned", "wrappers_compacted",
+        ] {
+            assert!(frame[field].is_u64(), "{field}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "rust-host")]
     fn frame_driver_keeps_counts_but_only_public_polls_export_logs_and_queue_details() {
         let mut runtime = Runtime::new(fixture(), 32).unwrap();
         let started = runtime.call(json!({
