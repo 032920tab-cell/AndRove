@@ -2342,6 +2342,18 @@ fn refresh_running_script_statuses(state: &mut Lifecycle) {
 
 /// Reconcile eligible local scripts after replication or a local instance change.
 pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
+    let state = reconcile_scripts(lua, ctx)?;
+    let status = state.borrow_mut().status_json_cached();
+    Ok(status)
+}
+
+/// The early pass reconciles exactly the same state but has no consumer
+/// for the potentially large status tree. The post-frame pass exports it.
+pub(super) fn reconcile_only(lua: &Lua, ctx: &WorldRef) -> Result<()> {
+    reconcile_scripts(lua, ctx).map(drop)
+}
+
+fn reconcile_scripts(lua: &Lua, ctx: &WorldRef) -> Result<Rc<RefCell<Lifecycle>>> {
     let state = lua
         .app_data_ref::<Rc<RefCell<Lifecycle>>>()
         .ok_or_else(|| err("script lifecycle is not installed"))?
@@ -2382,9 +2394,8 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
         (fast, snapshot_ready)
     };
     if can_fast_path {
-        let mut guard = state.borrow_mut();
-        refresh_running_script_statuses(&mut guard);
-        return Ok(guard.status_json_cached());
+        refresh_running_script_statuses(&mut state.borrow_mut());
+        return Ok(state);
     }
 
     if let Some(ready) = snapshot_ready {
@@ -2653,7 +2664,7 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
             super::signals::disconnect_script_connections(lua, &owners)?;
         }
     }
-    let status = {
+    {
         let world = ctx.borrow();
         let final_player = current_local_player_str(&world).map(str::to_owned);
         let final_character = current_character_for_player(&world, final_player.as_deref());
@@ -2676,9 +2687,8 @@ pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
             local_player: final_player,
             character: final_character,
         });
-        guard.status_json_cached()
-    };
-    Ok(status)
+    }
+    Ok(state)
 }
 
 /// Validate a catalog (whole or change-only) and apply it to this VM's world.
@@ -2755,9 +2765,11 @@ mod reconcile_fast_path_tests {
         super::super::source_helpers::install(&lua, &world).unwrap();
         install(&lua, &world).unwrap();
 
+        reconcile_only(&lua, &world).unwrap();
+        let lifecycle = lua.app_data_ref::<Rc<RefCell<Lifecycle>>>().unwrap().clone();
+        assert!(lifecycle.borrow().cached_status.is_none());
         let status = reconcile(&lua, &world).unwrap();
         assert_eq!(status["running"], 1);
-        let lifecycle = lua.app_data_ref::<Rc<RefCell<Lifecycle>>>().unwrap().clone();
         assert_eq!(lifecycle.borrow().reconcile_scan_count, 1);
 
         // Repeated idle frames must hit the fast path without rescanning world nodes,
@@ -2768,6 +2780,8 @@ mod reconcile_fast_path_tests {
             std::time::Instant::now(),
             std::time::Duration::from_millis(20),
         );
+        reconcile_only(&lua, &world).unwrap();
+        assert!(lifecycle.borrow().cached_status.is_none());
         for _ in 0..32 {
             let s = reconcile(&lua, &world).unwrap();
             assert_eq!(s["completed"], 1);

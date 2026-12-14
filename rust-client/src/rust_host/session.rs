@@ -580,7 +580,7 @@ impl Vm {
         match op {
             "init" | "poll" => {}
             "execute" => {
-                super::lifecycle::reconcile(&self.lua, &self.world).map_err(|e| e.to_string())?;
+                super::lifecycle::reconcile_only(&self.lua, &self.world).map_err(|e| e.to_string())?;
                 let source = command
                     .get("source")
                     .and_then(Json::as_str)
@@ -940,7 +940,7 @@ impl Vm {
         super::service_requests::tick(&self.lua, &self.world).map_err(|e| e.to_string())?;
         input::step(&self.lua, &self.world, now, self.started).map_err(|e| e.to_string())?;
         super::idle::step(&self.lua, &self.world, now).map_err(|e| e.to_string())?;
-        super::lifecycle::reconcile(&self.lua, &self.world).map_err(|e| e.to_string())?;
+        super::lifecycle::reconcile_only(&self.lua, &self.world).map_err(|e| e.to_string())?;
         super::host_io_bindings::pump(&self.lua).map_err(|e| e.to_string())?;
         super::remotes::cleanup_destroyed_instances(&self.lua, &self.world)
             .map_err(|e| e.to_string())?;
