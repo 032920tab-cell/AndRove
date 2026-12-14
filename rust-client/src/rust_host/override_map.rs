@@ -177,6 +177,8 @@ fn name(key: &str) -> Cow<'static, str> {
     names!(
         "CFrame",
         "Transform",
+        "C0",
+        "C1",
         "Position",
         "Orientation",
         "Rotation",
@@ -384,7 +386,7 @@ impl Overrides {
 
     fn pack(&mut self, key: &str, value: &Json) -> bool {
         match key {
-            "CFrame" | "Transform" => {
+            "CFrame" | "Transform" | "C0" | "C1" => {
                 if let Some((p, r)) = frame(value) {
                     self.write_matrix(key, p, r);
                     return true;
@@ -596,6 +598,30 @@ mod tests {
         f.insert_ref("Transform", &raw);
         assert!(f.packed_matrix("Transform").is_none());
         assert_eq!(f.get("Transform"), Some(&raw));
+    }
+
+    #[test]
+    fn joint_offsets_read_the_latest_matrix_and_preserve_noncanonical_input() {
+        let mut f = Overrides::default();
+        let make = |x: f64| json!({"$cframe":{"position":[x,0.,0.],"rotation":ID}});
+        f.insert_ref("C0", &make(2.));
+        f.insert("C1".to_owned(), make(-3.));
+        let copy = f.clone();
+        assert_eq!(f.get("C0"), Some(&make(2.)));
+        f.insert_ref("C0", &make(7.));
+        assert_eq!(f.packed_matrix("C0"), Some(([7., 0., 0.], ID)));
+        assert_eq!(f.get("C0"), Some(&make(7.)));
+        assert_eq!(copy.get("C0"), Some(&make(2.)));
+        assert_eq!(f.packed_matrix("C1"), Some(([-3., 0., 0.], ID)));
+        for raw in [
+            json!({"$cframe":{"position":[1,2,3],"rotation":ID}}),
+            json!({"$cframe":{"position":[1.,2.,3.],"rotation_id":2}}),
+            json!({"$cframe":{"position":[1.,2.,3.],"rotation":ID,"extra":true}}),
+        ] {
+            f.insert_ref("C1", &raw);
+            assert_eq!(f.packed_matrix("C1"), None);
+            assert_eq!(f.get("C1"), Some(&raw));
+        }
     }
 
     #[test]

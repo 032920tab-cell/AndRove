@@ -385,6 +385,36 @@ fn update(r: &mut Runtime, sequence: &mut u64, mut actions: Vec<Value>, errors: 
 }
 
 #[test]
+fn local_offset_and_received_opposite_side_follow_edits_during_playback() {
+    let mut r = Runtime::new(snapshot(), 32).unwrap();
+    let mut seq = 1;
+    execute(&mut r, r#"
+        local j = workspace.A.AB
+        j.C0 = CFrame.new(7, 0, 0)
+        j.Transform = CFrame.new(0, 2, 0)
+    "#);
+    r.step_frame().unwrap();
+    execute(&mut r, "vec(workspace.B.Position,Vector3.new(7,2,0))");
+    update(
+        &mut r,
+        &mut seq,
+        vec![json!({"kind":"set","id":"ab","fields":{"C1":pose(1.,0.,0.)}})],
+        false,
+    );
+    execute(&mut r, r#"
+        local j = workspace.A.AB
+        frame(j.C0, CFrame.new(7,0,0))
+        frame(j.C1, CFrame.new(1,0,0))
+        vec(workspace.B.Position,Vector3.new(6,2,0))
+        j.Transform = CFrame.new(0, 3, 0)
+        j.C1 = CFrame.new(-2, 0, 0)
+        vec(workspace.B.Position,Vector3.new(9,2,0))
+    "#);
+    r.step_frame().unwrap();
+    execute(&mut r, "vec(workspace.B.Position,Vector3.new(9,3,0))");
+}
+
+#[test]
 fn received_offsets_are_atomic_and_have_received_origin_without_echo() {
     let mut r = Runtime::new(snapshot(), 32).unwrap();
     let mut seq = 1;

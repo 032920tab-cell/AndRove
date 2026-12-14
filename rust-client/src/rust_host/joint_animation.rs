@@ -25,7 +25,7 @@ pub(crate) fn apply(
     let mut frames = Vec::new();
     let mut writes = Vec::new();
     let mut motors = Vec::new();
-    // A normal playback plan comes from a sorted map. Strictly
+    // A normal playback plan has already sorted the blends. Strictly
     // increasing IDs prove uniqueness without building a second index.
     // Releases or finger controls can be unsorted; check those in order
     // to keep validation errors and the order of changes identical.

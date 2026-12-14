@@ -228,12 +228,13 @@ fn relative_with_inputs(
                 }
             }
         }
-        if key == "Transform" {
-            if let Some((p, r)) = world::local_fields(&ctx.borrow(), id)
-                .and_then(|fields| fields.packed_matrix("Transform"))
-            {
-                return Frame::from_cf(&CFrameValue::new(p, r));
-            }
+        // Read C0/C1 as well as Transform from the current local overrides.
+        // Copy only numbers across a fallback that can expand a received
+        // node. AnimationConstraint offsets still use live socket frames.
+        if let Some((p, r)) = world::local_fields(&ctx.borrow(), id)
+            .and_then(|fields| fields.packed_matrix(key))
+        {
+            return Frame::from_cf(&CFrameValue::new(p, r));
         }
         frame(ctx, id, key)
     };
