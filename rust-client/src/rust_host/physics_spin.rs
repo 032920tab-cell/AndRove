@@ -2,46 +2,135 @@
 use super::*;
 use geometry::PosedPrimitive as Solid;
 
-fn cast(
+struct Flight {
     part: Solid,
-    target: Solid,
     center: [f64; 3],
-    angular: [f64; 3],
     linear: [f64; 3],
-    reach: f64,
-    limit: f64,
-) -> Result<Option<(f64, summaries::Face)>, ()> {
-    let speed = len3(angular);
-    let axis = scale3(angular, 1. / speed);
-    let bound = speed * reach + len3(linear);
+    angular: [f64; 3],
+}
+
+impl Flight {
+    fn body(b: &SimulatedAssembly, part: Solid) -> Self {
+        Self {
+            part,
+            center: b.center(),
+            linear: b.lin_vel,
+            angular: b.ang_vel,
+        }
+    }
+    fn speed_bound(&self) -> f64 {
+        len3(self.angular)
+            * (len3(sub3(self.part.position, self.center)) + len3(self.part.size) * 0.5)
+    }
+    fn pivot(&self, time: f64) -> [f64; 3] {
+        add3(self.center, scale3(self.linear, time))
+    }
+    fn velocity(&self, time: f64, point: [f64; 3]) -> [f64; 3] {
+        add3(
+            self.linear,
+            cross3(self.angular, sub3(point, self.pivot(time))),
+        )
+    }
+    fn pose(&self, time: f64) -> Solid {
+        let speed = len3(self.angular);
+        if time == 0. {
+            return self.part;
+        }
+        if speed < 1e-8 {
+            return Solid {
+                position: add3(self.part.position, scale3(self.linear, time)),
+                ..self.part
+            };
+        }
+        let step = axis_angle_matrix(scale3(self.angular, 1. / speed), speed * time);
+        Solid {
+            position: add3(
+                self.pivot(time),
+                mul_mat_vec(&step, sub3(self.part.position, self.center)),
+            ),
+            rotation: mul_mat(&step, &self.part.rotation),
+            ..self.part
+        }
+    }
+}
+
+fn cast(a: Flight, b: Flight, limit: f64) -> Result<Option<(f64, summaries::Face)>, ()> {
+    let bound = a.speed_bound() + b.speed_bound() + len3(sub3(a.linear, b.linear));
+    if bound < 1e-10 {
+        return Ok(None);
+    }
     let mut time = 0.;
-    let mut pose = part;
     for _ in 0..64 {
-        let gap = pose.separating_gap(&target).ok_or(())?;
+        let (p, q) = (a.pose(time), b.pose(time));
+        let gap = p.separating_gap(&q).ok_or(())?;
         if gap < 1e-6 {
-            if let Some((face, _)) = round::member_contact(&pose, &target, [0.; 3]) {
-                let pivot = add3(center, scale3(linear, time));
-                let velocity = add3(linear, cross3(angular, sub3(face.point, pivot)));
-                if dot3(velocity, face.normal) >= -1e-9 {
+            if let Some((face, _)) = round::member_contact(&p, &q, [0.; 3]) {
+                let relative = sub3(a.velocity(time, face.point), b.velocity(time, face.point));
+                if dot3(relative, face.normal) >= -1e-9 {
                     return Err(());
                 }
                 return Ok(Some((time, face)));
             }
         }
-        // No point moves faster than the sum of translation and tip speed. Nudge through
-        // numerical tangency so the contact solver can construct a patch.
+        // Relative translation plus both tip speeds bounds the closing rate.
         if time >= limit || gap > bound * (limit - time) + 1e-8 {
             return Ok(None);
         }
         time = (time + gap.max(1e-8) / bound).min(limit);
-        let step = axis_angle_matrix(axis, speed * time);
-        pose.position = add3(
-            add3(center, scale3(linear, time)),
-            mul_mat_vec(&step, sub3(part.position, center)),
-        );
-        pose.rotation = mul_mat(&step, &part.rotation);
     }
     Err(())
+}
+
+pub(super) fn pair(
+    a: &SimulatedAssembly,
+    b: &SimulatedAssembly,
+    limit: f64,
+    spin_a: bool,
+    spin_b: bool,
+) -> Option<f64> {
+    let mut left = Flight::body(a, precise::piece(a, 0));
+    let mut right = Flight::body(b, precise::piece(b, 0));
+    if !spin_a {
+        left.angular = [0.; 3];
+    }
+    if !spin_b {
+        right.angular = [0.; 3];
+    }
+    cast(left, right, limit)
+        .ok()
+        .flatten()
+        .map(|(time, _)| time)
+}
+
+pub(super) fn clears(
+    ctx: &world::WorldRef,
+    b: &SimulatedAssembly,
+    col: &StaticCollider,
+    h: f64,
+) -> bool {
+    if col.shape & precise::MESH != 0 {
+        return false;
+    }
+    let Some(part) = precise::posed(ctx, &col.id, col.shape, col.bounds) else {
+        return false;
+    };
+    let fixed = Flight {
+        part,
+        center: part.position,
+        linear: [0.; 3],
+        angular: [0.; 3],
+    };
+    matches!(
+        cast(Flight::body(b, precise::piece(b, 0)), fixed, h),
+        Ok(None)
+    )
+}
+
+pub(super) fn bounds(body: &SimulatedAssembly, h: f64) -> Aabb3 {
+    let flight = Flight::body(body, precise::piece(body, 0));
+    let ext = world_extents(&body.rot, body.collision_half());
+    let margin = flight.speed_bound() * h;
+    Aabb3::from_center_extents(body.pos, ext.map(|s| s + margin)).swept(scale3(body.lin_vel, h))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -88,15 +177,13 @@ pub(super) fn impact(
                 clear = false;
                 continue;
             };
-            let (time, face) = match cast(
-                part,
-                target,
-                center,
-                body.ang_vel,
-                body.lin_vel,
-                reach,
-                best,
-            ) {
+            let fixed = Flight {
+                part: target,
+                center: target.position,
+                linear: [0.; 3],
+                angular: [0.; 3],
+            };
+            let (time, face) = match cast(Flight::body(body, part), fixed, best) {
                 Ok(Some(hit)) => hit,
                 Ok(None) => continue,
                 Err(()) => {

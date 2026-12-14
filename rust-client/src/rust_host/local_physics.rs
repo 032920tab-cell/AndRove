@@ -2989,7 +2989,13 @@ fn run_simulation(
             }
         }
         let mut linear_h = h;
-        for asm in &mut assemblies {
+        flights.begin();
+        for (index, asm) in assemblies.iter_mut().enumerate() {
+            clamp_motion(asm);
+            if contact_order.len() > 1 && !has_hulls
+                && flights.defer_spin(ctx, index, asm, h, colliders, &no_collide) {
+                continue;
+            }
             let elapsed = integrate_rotation(ctx, asm, h, contact_order.is_empty(), colliders, &surface_rows,
                 &no_collide, &mut substep_contacts, blocks.summaries.as_deref_mut());
             // Dynamic pair sweeps share a clock. A lone spinner only has
@@ -3473,10 +3479,7 @@ fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity
     asm.horizontal_drive = has_horiz_mover;
 }
 
-#[allow(clippy::too_many_arguments)]
-fn integrate_rotation(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, h: f64, independent: bool,
-    colliders: Colliders<'_>, surfaces: &[SurfaceProps], ignore: &HashMap<String, HashSet<String>>,
-    contacts: &mut BTreeSet<(String,String)>, frame: Option<&mut summaries::Frame>) -> f64 {
+fn clamp_motion(asm: &mut SimulatedAssembly) {
     // Clamp velocities to finite physical bounds.
     for v in &mut asm.lin_vel {
         if !v.is_finite() {
@@ -3492,7 +3495,12 @@ fn integrate_rotation(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, h: f64
             *w = w.clamp(-MAX_ANGULAR_SPEED, MAX_ANGULAR_SPEED);
         }
     }
+}
 
+#[allow(clippy::too_many_arguments)]
+fn integrate_rotation(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, h: f64, independent: bool,
+    colliders: Colliders<'_>, surfaces: &[SurfaceProps], ignore: &HashMap<String, HashSet<String>>,
+    contacts: &mut BTreeSet<(String,String)>, frame: Option<&mut summaries::Frame>) -> f64 {
     let speed = len3(asm.ang_vel);
     if speed > 1.0e-8 {
         let axis = scale3(asm.ang_vel, 1. / speed);
@@ -8226,6 +8234,48 @@ mod tests {
             drop(0,true)
             drop(2,false)
         "#).exec().unwrap()
+    }
+
+    #[test]
+    fn spinning_dynamic_pair_transfers_momentum_mid_step() {
+        let (lua, _world, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            for i,hit in {true,false,true} do
+                local center=Vector3.new(0,i*40,0)
+                if i==3 then
+                    -- Inside the conservative sweep bounds but outside both actual paths.
+                    local wall=Instance.new("Part",workspace)
+                    wall.Anchored=true
+                    wall.Size=Vector3.new(50,50,.2)
+                    wall.Position=center+Vector3.zAxis*9
+                end
+                local function part(size,pos,v,w)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=size
+                    p.Position=center+pos
+                    p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                    p.AssemblyLinearVelocity=Vector3.zAxis*v
+                    p.AssemblyAngularVelocity=Vector3.zAxis*w
+                    return p
+                end
+                local beam=part(Vector3.new(12,.25,.25),Vector3.zero,120,math.pi*30)
+                local box=part(Vector3.one*.5,if hit then Vector3.new(3,3,2) else Vector3.new(0,4,2),-120,-20)
+                local function momentum()
+                    return beam.AssemblyLinearVelocity*beam.Mass+box.AssemblyLinearVelocity*box.Mass
+                end
+                local before=momentum()
+                workspace:StepPhysics(1/60,{beam,box})
+                local v=box.AssemblyLinearVelocity
+                if hit then
+                    assert((v+Vector3.zAxis*120).Magnitude>10,tostring(v))
+                    assert((momentum()-before).Magnitude<.002,tostring(momentum()))
+                else
+                    assert((v+Vector3.zAxis*120).Magnitude<.001,tostring(v))
+                    assert(beam.CFrame.RightVector.Y>.999)
+                end
+            end
+        "#).exec().unwrap();
     }
 
     #[test]

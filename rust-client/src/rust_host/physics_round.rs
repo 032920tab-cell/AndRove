@@ -168,11 +168,51 @@ pub(super) fn cast_sphere(
 
 #[derive(Default)]
 pub(super) struct Sweep {
+    spinning: Vec<usize>,
     rows: Vec<(usize, Aabb3)>,
     member: Option<compound::Impact>,
 }
 
 impl Sweep {
+    pub(super) fn begin(&mut self) {
+        self.spinning.clear();
+    }
+
+    pub(super) fn defer_spin(
+        &mut self,
+        ctx: &world::WorldRef,
+        index: usize,
+        b: &SimulatedAssembly,
+        h: f64,
+        colliders: Colliders<'_>,
+        ignore: &HashMap<String, HashSet<String>>,
+    ) -> bool {
+        if !b.can_collide
+            || b.humanoid_id.is_some()
+            || !(1..=4).contains(&b.shape)
+            || dot3(b.ang_vel, b.ang_vel) <= 1e-16
+        {
+            return false;
+        }
+        // Keep the fixed-contact solver in charge when a wall could
+        // interrupt this arc before the dynamic impact.
+        if !colliders.is_empty() {
+            let area = spin::bounds(b, h);
+            let excluded = ignore.get(b.root_id.as_ref() as &str);
+            for (_, c) in colliders.nearby(area) {
+                if eligible(b, c, area, excluded) && !spin::clears(ctx, b, c, h) {
+                    return false;
+                }
+            }
+        }
+        self.spinning.push(index);
+        true
+    }
+
+    fn rotates(&self, i: usize) -> bool {
+        self.spinning.binary_search(&i).is_ok()
+    }
+
     pub(super) fn prepare(
         &mut self,
         bodies: &[SimulatedAssembly],
@@ -180,6 +220,9 @@ impl Sweep {
         h: f64,
     ) -> bool {
         self.rows.clear();
+        if !self.spinning.is_empty() {
+            return true;
+        }
         order.iter().any(|&i| {
             let body = &bodies[i];
             if body.humanoid_id.is_some() {
@@ -224,7 +267,11 @@ impl Sweep {
         self.member = None;
         for (i, area) in &mut self.rows {
             let b = &bodies[*i];
-            *area = shapes.bounds(*i, b).swept(scale3(b.lin_vel, limit));
+            *area = if self.spinning.binary_search(i).is_ok() {
+                spin::bounds(b, limit)
+            } else {
+                shapes.bounds(*i, b).swept(scale3(b.lin_vel, limit))
+            };
         }
         self.rows
             .sort_unstable_by(|(i, a), (j, b)| a.min[0].total_cmp(&b.min[0]).then(i.cmp(j)));
@@ -251,6 +298,16 @@ impl Sweep {
                     continue;
                 }
                 if !supported(a, b) {
+                    continue;
+                }
+                if self.rotates(i) || self.rotates(j) {
+                    if !assemblies_ignore_collision(a, b, ignore) {
+                        if let Some(t) = spin::pair(a, b, limit, self.rotates(i), self.rotates(j)) {
+                            limit = t;
+                            self.member = None;
+                            result = Some((i.min(j), i.max(j), t));
+                        }
+                    }
                     continue;
                 }
                 if a.shape != 0 || b.shape != 0 {
@@ -396,6 +453,17 @@ impl Sweep {
             if dt > 0. {
                 for &(i, _) in &self.rows {
                     let body = &mut bodies[i];
+                    if self.rotates(i) {
+                        let speed = len3(body.ang_vel);
+                        if speed > 1e-8 {
+                            let before = body.rot;
+                            let step =
+                                axis_angle_matrix(scale3(body.ang_vel, 1. / speed), speed * dt);
+                            body.rot = orthonormalize(mul_mat(&step, &before));
+                            body.keep_center(before);
+                            body.step_extents = world_extents(&body.rot, body.collision_half());
+                        }
+                    }
                     if colliders.is_empty() {
                         body.pos = add3(body.pos, scale3(body.lin_vel, dt));
                     } else if !swept_fixed(body, remaining, colliders, shapes.bounds(i, body)) {
