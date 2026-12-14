@@ -865,6 +865,7 @@ pub(super) struct TerrainSweep<'a> {
     pub(super) gravity: f64,
     pub(super) seen: HashSet<(usize, [i32; 3])>,
     pub(super) cells: Vec<StaticCollider>,
+    pub(super) has_triggers: bool,
 }
 
 impl TerrainSweep<'_> {
@@ -908,7 +909,7 @@ impl TerrainSweep<'_> {
             if budget == 0 {
                 break;
             }
-            let mut can_touch = None;
+            let mut flags = None;
             for (min, max, material, slot) in
                 geometry::terrain_solid_aabb_near(ctx, Some(tid), q_min, q_max, budget)
             {
@@ -922,8 +923,12 @@ impl TerrainSweep<'_> {
                 );
                 if self.seen.insert(cell_key) {
                     let surface = terrain_surface(self.slots, tid, material, slot);
-                    let touch = *can_touch.get_or_insert_with(|| read_bool(ctx, tid, "CanTouch") != Some(false));
-                    self.cells.push(StaticCollider::voxel(tid, Aabb3 { min, max }, surface, touch));
+                    let (touch, collide) = *flags.get_or_insert_with(|| (
+                        read_bool(ctx, tid, "CanTouch") != Some(false),
+                        read_bool(ctx, tid, "CanCollide") != Some(false),
+                    ));
+                    self.has_triggers |= !collide;
+                    self.cells.push(StaticCollider::voxel(tid, Aabb3 { min, max }, surface, touch, collide));
                     if self.seen.len() >= MAX_TERRAIN_CELLS {
                         break;
                     }

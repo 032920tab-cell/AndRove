@@ -512,17 +512,21 @@ fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut Surfa
     let mut terrain = scan.terrain.iter().copied().peekable();
     for (index, id) in scan.parts.iter().enumerate() {
         let slot = if terrain.next_if_eq(&index).is_some() {
-            if read_bool(ctx, id, "CanCollide") != Some(false) {
+            let can_collide = read_bool(ctx, id, "CanCollide") != Some(false);
+            let can_touch = read_bool(ctx, id, "CanTouch") != Some(false);
+            if can_collide || can_touch {
                 if geometry::terrain_has_sparse_voxels(ctx, id)
                     || geometry::terrain_voxels::water::present(ctx, id) {
                     scene.sparse.push(id.clone());
                 }
-                let can_touch = read_bool(ctx, id, "CanTouch") != Some(false);
                 let grid = geometry::terrain_snapshot_boxes(ctx,id,MAX_TERRAIN_CELLS,|min,max,mat| {
                     let surface = terrain_surface(&scene.terrain_slots, id, mat, 0);
-                    scene.fixed.push(StaticCollider::voxel(id, Aabb3 { min, max }, surface, can_touch));
+                    if !can_collide {
+                        scene.trigger(scene.fixed.len(), true);
+                    }
+                    scene.fixed.push(StaticCollider::voxel(id, Aabb3 { min, max }, surface, can_touch, can_collide));
                 });
-                if !grid {
+                if !grid && can_collide {
                     if let Some(bounds) = read_terrain_bounds(ctx, id) {
                         scene.fixed.push(StaticCollider::terrain(id, bounds));
                     }
@@ -2124,8 +2128,8 @@ impl StaticCollider {
             can_touch: false, can_collide: true }
     }
 
-    fn voxel(id: &Arc<str>, bounds: Aabb3, surface: ColliderSurface, can_touch: bool) -> Self {
-        Self { surface, can_touch, ..Self::terrain(id, bounds) }
+    fn voxel(id: &Arc<str>, bounds: Aabb3, surface: ColliderSurface, can_touch: bool, can_collide: bool) -> Self {
+        Self { surface, can_touch, can_collide, ..Self::terrain(id, bounds) }
     }
 
     fn surface(&self, rows: &[SurfaceProps]) -> SurfaceProps {
@@ -2148,6 +2152,7 @@ impl StaticCollider {
 struct Colliders<'a> {
     scene: &'a Scene,
     terrain: &'a [StaticCollider],
+    terrain_triggers: bool,
 }
 
 impl<'a> Colliders<'a> {
@@ -2652,7 +2657,8 @@ fn run_simulation(
         };
         for tid in terrain_candidates {
             if !sparse_terrain_ids.iter().any(|id| **id == tid)
-                && read_bool(ctx, &tid, "CanCollide") != Some(false)
+                && (read_bool(ctx, &tid, "CanCollide") != Some(false)
+                    || read_bool(ctx, &tid, "CanTouch") != Some(false))
                 && (geometry::terrain_has_sparse_voxels(ctx, &tid)
                     || geometry::terrain_voxels::water::present(ctx, &tid))
             {
@@ -2667,7 +2673,7 @@ fn run_simulation(
     let mut terrain = compound::TerrainSweep {
         slots: &scene.terrain_slots,
         terrain: &sparse_terrain_ids, wet: water.is_some(), dt, gravity,
-        seen: HashSet::new(), cells: Vec::new(),
+        seen: HashSet::new(), cells: Vec::new(), has_triggers: false,
     };
 
     // Group unanchored candidates into rigid welded assemblies.
@@ -2885,7 +2891,7 @@ fn run_simulation(
                 st.local_owned_humanoids.insert(hid.clone());
                 let ctrl = st.active_humanoids.entry(hid.clone()).or_default();
                 let initially_grounded = if !ctrl.initialized || settings.jump {
-                    let colliders = Colliders { scene: &scene, terrain: &terrain.cells };
+                    let colliders = Colliders { scene: &scene, terrain: &terrain.cells, terrain_triggers: terrain.has_triggers };
                     let floor = nearby.standing(ctx, colliders, root_pos, root_half, foot_clearance,
                         character_id, &settings.params, |id| !no_collide.is_empty() && component().any(|m|
                             no_collide.get(m).is_some_and(|ids| ids.contains(id))));
@@ -3096,7 +3102,7 @@ fn run_simulation(
     }
 
     let atmosphere = air::Air::simulation(ctx, world_root_id);
-    let colliders = Colliders { scene: &scene, terrain: &terrain.cells };
+    let colliders = Colliders { scene: &scene, terrain: &terrain.cells, terrain_triggers: terrain.has_triggers };
     let linked_sockets = physics_socket::linked(&mech_constraints);
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
     let substeps = ((dt / MAX_SUBSTEP_DT).ceil() as usize).clamp(1, max_substeps);
@@ -3115,7 +3121,8 @@ fn run_simulation(
     let mut flights = round::Sweep::default();
     let touch_groups = if no_collide.filter_touches { None } else { no_collide.groups.as_ref() };
     let moving_sensor = touch_groups.is_some() || assemblies.iter().any(SimulatedAssembly::has_sensor);
-    let trace = moving_sensor || !scene.triggers.is_empty() || !passive.is_empty();
+    let trace = moving_sensor || !scene.triggers.is_empty() || !passive.is_empty()
+        || colliders.terrain_triggers;
     for substep in 0..substeps {
         if let Some(frame) = blocks.summaries.as_deref_mut() {
             frame.time = start_time + (substep + 1) as f64 * h;
@@ -3500,7 +3507,8 @@ fn swept_trigger_contacts(
         }
         let delta = sub3(body.pos, body.step_start);
         for member in body.parts().filter(|m| m.can_touch) {
-            if member.can_collide && touch_groups.is_none() && (!moved || (scene.triggers.is_empty() && passive.is_empty())) {
+            if member.can_collide && touch_groups.is_none()
+                && (!moved || (scene.triggers.is_empty() && passive.is_empty() && !colliders.terrain_triggers)) {
                 continue;
             }
             let start = swept_member_bounds(body, member);
@@ -3573,7 +3581,12 @@ fn swept_trigger_contacts(
                 }
             };
             if member.can_collide && touch_groups.is_none() {
-                scene.visit_triggers(area, test);
+                scene.visit_triggers(area, &mut test);
+                if colliders.terrain_triggers {
+                    for col in colliders.terrain.iter().filter(|c| !c.can_collide) {
+                        test(col);
+                    }
+                }
             } else {
                 for (_, col) in colliders.nearby(area) {
                     test(col);
@@ -5177,9 +5190,7 @@ pub(crate) fn touching_parts(lua: &Lua, ctx: &world::WorldRef, id: &str) -> Vec<
 fn resting_terrain_contact(
     ctx: &world::WorldRef, scene: &Scene, part: &str, terrain: &str, root: &str,
 ) -> bool {
-    if joint_graph::world_root(ctx, terrain).as_deref() != Some(root)
-        || read_bool(ctx, terrain, "CanCollide") == Some(false)
-    {
+    if joint_graph::world_root(ctx, terrain).as_deref() != Some(root) {
         return false;
     }
     let Some(bounds) = part_world_aabb(ctx, part) else { return false };
@@ -9122,6 +9133,51 @@ mod tests {
             "#).exec().unwrap();
             pump_frames(&lua,&ctx,&sched,1,1./60.);
             lua.load("assert(table.concat(seen,',')=='begin,end',table.concat(seen,','))").exec().unwrap();
+        }
+    }
+
+    #[test]
+    fn nonblocking_terrain_reports_crossings_and_resting_contacts() {
+        for snapshot in [false, true] {
+            let nodes = if snapshot { vec![json!({
+                "id":"sheet","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+                "properties":{"CanCollide":false,"CanTouch":true,"CollisionGeometry":{
+                    "kind":"voxel_grid","origin":[0,16,0],"cell_size":[4,4,4],
+                    "dimensions":[1,1,1],"occupancy":[true],"materials":[896]
+                }}
+            })] } else { vec![] };
+            let (lua, ctx, sched) = setup_world(nodes);
+            lua.globals().set("snapshot", snapshot).unwrap();
+            lua.load(r#"
+                workspace.Gravity = 0
+                local t, v = workspace.Terrain, Vector3.new
+                if not snapshot then
+                    t:FillBlock(CFrame.new(2,18,2), v(4,4,4), Enum.Material.Rock)
+                    t.CanCollide = false
+                end
+                local p = Instance.new("Part", workspace)
+                p.Size = Vector3.one
+                p.Position = v(-4,18,2)
+                p.AssemblyLinearVelocity = v(160,0,0)
+                seen = {}
+                p.Touched:Connect(function(o) if o == t then table.insert(seen,"begin") end end)
+                p.TouchEnded:Connect(function(o) if o == t then table.insert(seen,"end") end end)
+                workspace:StepPhysics(.1, {p})
+                assert(p.Position.X > 5 and #p:GetTouchingParts() == 0, "terrain blocked movement")
+                p.AssemblyLinearVelocity = Vector3.zero
+                p.Position = v(2,18,2)
+                workspace:StepPhysics(.01, {p})
+                assert(p:GetTouchingParts()[1] == t, "missing trigger contact")
+                local other = Instance.new("Part", workspace)
+                other.Position = v(50,50,50)
+                workspace:StepPhysics(.01, {other})
+                assert(p:GetTouchingParts()[1] == t, "lost resting contact")
+                t.CanTouch = false
+                workspace:StepPhysics(.01, {p})
+                assert(#p:GetTouchingParts() == 0, "disabled terrain still touching")
+            "#).exec().unwrap();
+            pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+            lua.load("assert(table.concat(seen,',')=='begin,end,begin,end',table.concat(seen,','))").exec().unwrap();
         }
     }
 

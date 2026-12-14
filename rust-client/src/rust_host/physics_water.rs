@@ -32,7 +32,8 @@ pub(super) struct Water<'a> {
 
 impl<'a> Water<'a> {
     pub(super) fn new(ctx: &world::WorldRef, terrain: &'a [Arc<str>]) -> Option<Self> {
-        let terrain = terrain.iter().find(|id| water::present(ctx, id))?;
+        let terrain = terrain.iter().find(|id| water::present(ctx, id)
+            && read_bool(ctx, id, "CanCollide") != Some(false))?;
         Some(Self {
             terrain,
             resting: [0; MAX_SIMULATED_ASSEMBLIES.div_ceil(64)],
