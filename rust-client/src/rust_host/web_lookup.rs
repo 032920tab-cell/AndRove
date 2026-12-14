@@ -372,9 +372,15 @@ fn membership(json: &Json, group: i64) -> (bool, i64, String) {
         .and_then(Json::as_array)
         .and_then(|list| list.iter().find(|item| item.get("group").and_then(|v| v.get("id")).and_then(Json::as_i64) == Some(group)))
         .map(|item| {
-            let rank = item.get("role").and_then(|v| v.get("rank")).and_then(Json::as_i64).unwrap_or(0);
-            let role = item.get("role").and_then(|v| v.get("name")).and_then(Json::as_str).unwrap_or("Member").to_owned();
-            (rank > 0, rank, role)
+            if item["isMember"] == false {
+                return (false, 0, "Guest".to_owned());
+            }
+            let role = item.get("roles").and_then(Json::as_array).into_iter().flatten()
+                .chain(item.get("role"))
+                .find(|r| r["isPublic"] != false && r["isBaseRole"] != true);
+            let rank = role.and_then(|r| r["rank"].as_i64()).unwrap_or(0);
+            let name = role.and_then(|r| r["name"].as_str()).unwrap_or("Member");
+            (true, rank, name.to_owned())
         })
         .unwrap_or((false, 0, "Guest".to_owned()))
 }
@@ -385,6 +391,9 @@ fn group_starter(lua: &Lua, ctx: &WorldRef, player: &str, args: MultiValue, meth
         return Ok(Start::Ready(values(vec![pick(lua, known)?])));
     }
     let user = user_id_of(ctx, player)?;
+    if let Some(data) = appearance_queries::session(ctx, "groupRoles", user) {
+        return Ok(Start::Ready(values(vec![pick(lua, membership(&data, group))?])));
+    }
     if user <= 0 {
         return Ok(Start::Ready(values(vec![pick(lua, (false, 0, "Guest".into()))?])));
     }

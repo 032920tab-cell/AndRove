@@ -559,8 +559,13 @@ fn catalog_pages_filter_copy_and_guard_inventory() -> Result<()> {
 #[test]
 fn appearance_lookup_builds_a_rig_and_preserves_multiple_roles() -> Result<()> {
     let (lua, w) = setup()?;
+    super::world::set_engine_property(&w, "player", "UserId", serde_json::json!(10), None)?;
     w.borrow_mut().snapshot["client_api"] = serde_json::json!({
-        "groupRoles":{"10":{"data":[{"group":{"id":77},"roles":[{"name":"Builder","rank":1,"id":3},{"name":"Artist","rank":5,"id":12},{"name":"Private","rank":99,"id":9,"isPublic":false}]}]}},
+        "groupRoles":{"10":{"data":[
+            {"group":{"id":77},"roles":[{"name":"Artist","rank":5,"id":12},{"name":"Builder","rank":10,"id":3},{"name":"Private","rank":99,"id":9,"isPublic":false}],"role":{"name":"Artist","rank":5,"id":12}},
+            {"group":{"id":78},"roles":[{"name":"Hidden","rank":90,"id":31,"isPublic":false}]},
+            {"group":{"id":79},"roles":[]}
+        ]}},
         "appearance":{"10":{"bodyColor3s":{"headColor3":"ff0000"},"scales":{"height":0.96},"assets":[],"playerAvatarType":"R6"}},
         "outfitAvatar":{"8":{"assets":[{"id":222,"assetType":{"id":11}}],"scales":{"width":0.8}}}
     });
@@ -568,6 +573,15 @@ fn appearance_lookup_builds_a_rig_and_preserves_multiple_roles() -> Result<()> {
         local g=game:GetService("GroupService")
         local roles=g:GetRolesInGroupAsync(10,77)
         assert(roles.IsMember and #roles.Roles==2 and roles.Roles[1].Name=="Artist")
+        assert(roles.Roles[2].Name=="Builder" and roles.Roles[2].Rank==10)
+        local p=game.Players.LocalPlayer
+        for _,id in {78,79} do
+            roles=g:GetRolesInGroupAsync(10,id)
+            assert(roles.IsMember and #roles.Roles==0 and p:IsInGroupAsync(id))
+            assert(p:GetRoleInGroup(id)=="Member")
+        end
+        assert(p:GetRoleInGroup(77)=="Artist" and p:GetRankInGroup(77)==5)
+        assert(not p:IsInGroupAsync(99))
         assert(not g:GetRolesInGroupAsync(10,99).IsMember)
         local players=game:GetService("Players")
         assert(players:GetCharacterAppearanceInfoAsync(10).bodyColor3s.headColor3==Color3.new(1,0,0))

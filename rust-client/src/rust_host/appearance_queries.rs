@@ -88,21 +88,24 @@ pub(super) fn roles(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Res
     let group = positive(&args, 1, "groupId")?;
     let parse: Finish = Rc::new(move |lua, json| {
         let mut roles = Vec::new();
+        let mut member = false;
+        let mut seen = std::collections::HashSet::new();
         for item in json
             .get("data")
             .and_then(Json::as_array)
             .into_iter()
             .flatten()
         {
-            if item.pointer("/group/id").and_then(Json::as_i64) != Some(group) {
+            if item.pointer("/group/id").and_then(Json::as_i64) != Some(group)
+                || item["isMember"] == false
+            {
                 continue;
             }
-            for entry in item.get("role").into_iter().chain(
-                item.get("roles")
-                    .and_then(Json::as_array)
-                    .into_iter()
-                    .flatten(),
-            ) {
+            // A membership may have no non-base public roles. The ordered
+            // list, when supplied, is authoritative; rank is legacy metadata.
+            member = true;
+            let ordered = item.get("roles").and_then(Json::as_array);
+            for entry in ordered.into_iter().flatten().chain(item.get("role")) {
                 let (Some(rank), Some(id), Some(name)) = (
                     entry.get("rank").and_then(Json::as_i64),
                     entry.get("id").and_then(Json::as_i64),
@@ -110,21 +113,24 @@ pub(super) fn roles(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Res
                 ) else {
                     continue;
                 };
-                if !(1..=255).contains(&rank) || entry.get("isPublic") == Some(&Json::Bool(false)) {
+                if !(0..=255).contains(&rank)
+                    || id <= 0
+                    || entry["isPublic"] == false
+                    || entry["isBaseRole"] == true
+                    || !seen.insert(id)
+                {
                     continue;
                 }
                 roles.push((rank, id, name));
             }
         }
-        roles.sort_unstable_by_key(|r| (std::cmp::Reverse(r.0), r.1));
-        roles.dedup_by_key(|r| r.1);
         let entries: Vec<_> = roles
             .iter()
             .map(|(rank, id, name)| json!({"Rank":rank,"Id":id,"Name":name}))
             .collect();
-        Ok(values(vec![lua.to_value(
-            &json!({"IsMember":!entries.is_empty(),"Roles":entries}),
-        )?]))
+        Ok(values(vec![
+            lua.to_value(&json!({"IsMember":member,"Roles":entries}))?
+        ]))
     });
     if let Some(data) = session(ctx, "groupRoles", user) {
         return Ok(Start::Ready(parse(lua, &data)?));
