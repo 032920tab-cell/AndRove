@@ -5138,7 +5138,10 @@ fn process_touch_events(
         }
     }
 
-    let (began, ended) = {
+    // Check after simulation and property callbacks: a listener can have
+    // been installed during this very step. Keep tracking the final pairs
+    // for GetTouchingParts and for listeners connected on subsequent frames.
+    let (began, ended) = if signals::may_observe_touches(lua) {
         let empty = BTreeSet::new();
         let previous = existing.unwrap_or(&empty);
         let mut began: Vec<(String, String)> = new_overlaps
@@ -5155,15 +5158,17 @@ fn process_touch_events(
                 ended.push(pair.clone());
             }
         }
-        if new_overlaps.is_empty() {
-            st.active_touches.remove(world_root_id);
-        } else if let Some(slot) = st.active_touches.get_mut(world_root_id) {
-            *slot = new_overlaps;
-        } else {
-            st.active_touches.insert(world_root_id.to_owned(), new_overlaps);
-        }
         (began, ended)
+    } else {
+        (Vec::new(), Vec::new())
     };
+    if new_overlaps.is_empty() {
+        st.active_touches.remove(world_root_id);
+    } else if let Some(slot) = st.active_touches.get_mut(world_root_id) {
+        *slot = new_overlaps;
+    } else {
+        st.active_touches.insert(world_root_id.to_owned(), new_overlaps);
+    }
     drop(st);
 
     for (a, b) in began {
@@ -6899,6 +6904,31 @@ mod tests {
             assert(table.concat(outside, ",") == "start", "workspace: "..table.concat(outside,","))
             assert(table.concat(inside, ",") == "start", "preview: "..table.concat(inside,","))
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn a_late_listener_observes_the_end_of_an_unobserved_contact() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            local box = Instance.new("Part", workspace)
+            box.Size = Vector3.new(2,2,2)
+            box.CFrame = CFrame.new(0,2,0)
+            workspace:StepPhysics(0.35)
+            local floor = workspace.Baseplate
+            assert(box:GetTouchingParts()[1] == floor)
+            seen = {}
+            box.Touched:Connect(function() table.insert(seen, "begin") end)
+            box.TouchEnded:Connect(function(p)
+                assert(p == floor)
+                table.insert(seen, "end")
+            end)
+            workspace:StepPhysics(0.01)
+            box.CFrame = CFrame.new(0,10,0)
+            workspace:StepPhysics(0.01)
+            assert(#box:GetTouchingParts() == 0)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 1, 1.0 / 60.0);
+        lua.load("assert(table.concat(seen, ',') == 'end', table.concat(seen, ','))").exec().unwrap();
     }
 
     #[test]

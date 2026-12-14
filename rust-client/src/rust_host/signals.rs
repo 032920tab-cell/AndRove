@@ -523,6 +523,14 @@ fn app_hub(lua: &Lua) -> Result<SignalHubRef> {
         .ok_or_else(|| mlua::Error::RuntimeError("local signal hub is not installed".into()))
 }
 
+/// An absent name rules out both callbacks and waiting coroutines. Stale
+/// keys or listeners in another world just select ordinary delivery.
+pub(super) fn may_observe_touches(lua: &Lua) -> bool {
+    let Some(hub) = lua.app_data_ref::<SignalHubRef>() else { return true };
+    let state = hub.borrow();
+    state.keys_by_name.contains_key("Touched") || state.keys_by_name.contains_key("TouchEnded")
+}
+
 /// Conservative batch check: any signal on an instance (even stale keys)
 /// sends its batch down the ordinary notification path.
 pub(super) fn none_keyed<'a>(
