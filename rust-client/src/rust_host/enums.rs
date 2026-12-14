@@ -1366,10 +1366,14 @@ pub fn cast_enum_arg(lua: &Lua, enum_name: &str, value: Option<&Value>, position
 
 /// The item of `enum_name` whose value is `value` (from `cast_enum_arg`).
 pub(crate) fn enum_item_by_value(lua: &Lua, enum_name: &str, value: i32) -> Result<Option<AnyUserData>> {
-    let Some(name) = catalog_name(enum_name, i64::from(value)) else {
+    // The first declaration is canonical, just as in Enum:FromValue.
+    // Do not convert to a name and resolve aliases and the catalog again.
+    let Some((&canonical, items)) = catalog().get_key_value(enum_name) else {
         return Ok(None);
     };
-    cached_enum_item_opt(lua, enum_name, name)
+    items.iter().find(|item| item.value == value)
+        .map(|&item| get_or_create_enum_item(lua, canonical, item))
+        .transpose()
 }
 
 /// Whether Rove knows the items of `enum_name`.

@@ -27,6 +27,21 @@ fn borrowed_catalog_uses_the_first_declared_name_and_preserves_order() {
 }
 
 #[test]
+fn numeric_enum_reads_return_the_same_userdata_as_canonical_names() {
+    let lua = runtime();
+    for (&kind, items) in catalog() {
+        for item in items {
+            let name = super::catalog_name(kind, i64::from(item.value)).unwrap();
+            let from_value = super::enum_item_by_value(&lua, kind, item.value).unwrap().unwrap();
+            let from_name = enum_item(&lua, kind, name).unwrap();
+            assert_eq!(from_value.to_pointer(), from_name.to_pointer(), "{kind}.{name}");
+        }
+    }
+    assert!(super::enum_item_by_value(&lua, "Material", -1).unwrap().is_none());
+    assert!(super::enum_item_by_value(&lua, "MissingEnum", 0).unwrap().is_none());
+}
+
+#[test]
 fn enum_install_is_lazy_and_keeps_vm_heap_tiny() {
     assert_eq!(std::mem::size_of::<Item>(), 24);
     assert_eq!(std::mem::size_of::<EnumType>(), 16);
