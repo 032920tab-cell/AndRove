@@ -42,7 +42,7 @@ const DEFAULTS: [(i32, [u8; 3]); FIRST_CUSTOM as usize] = [
     (836, [148, 148, 140]),  // Pavement
 ];
 
-pub(super) fn slot_for(material: i32) -> Option<u8> {
+pub(crate) fn slot_for(material: i32) -> Option<u8> {
     DEFAULTS
         .iter()
         .position(|&(m, _)| m == material)
@@ -91,6 +91,35 @@ fn default_slot(ctx: &WorldRef, id: &str, index: u8) -> Option<Slot> {
         variant_id: None,
         color: Color3 { r, g, b },
     })
+}
+
+// Only explicit slots need a physics override. Do not probe or allocate
+// keys for all 64 slots on the common unpainted terrain path.
+pub(crate) fn contact_slots(ctx: &WorldRef, id: &str, mut emit: impl FnMut(u8, i32, Option<Json>)) {
+    let w = ctx.borrow();
+    let Some(node) = w.nodes.get(id) else { return };
+    for (key, data) in node.local_overrides.iter() {
+        let Some(index) = key
+            .strip_prefix("__RoveTerrainSlot")
+            .and_then(|s| s.parse::<u8>().ok())
+        else {
+            continue;
+        };
+        let Some(code) = data["material"].as_i64() else {
+            continue;
+        };
+        let variant = data["name"].as_str().unwrap_or("");
+        let physical = data["id"].as_str().and_then(|original| {
+            let current = material_service::named_variant(ctx, code, variant).ok()??;
+            if current != original {
+                return None;
+            }
+            world::get_property(ctx, original, "CustomPhysicalProperties")
+                .ok()
+                .filter(|v| !v.is_null())
+        });
+        emit(index, code as i32, physical);
+    }
 }
 
 fn read_slot(ctx: &WorldRef, id: &str, index: u8) -> Option<Slot> {

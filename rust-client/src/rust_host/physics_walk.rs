@@ -471,10 +471,10 @@ pub(super) fn publish_floor(
             material
         } else {
             let col = cols.get(index);
-            let material = if let ColliderSurface::Terrain(code) = col.surface {
-                code
-            } else {
-                material_of(&col.id)
+            let material = match col.surface {
+                ColliderSurface::Terrain(code) => code,
+                ColliderSurface::Slot(code, _) => i32::from(code),
+                _ => material_of(&col.id),
             };
             *last = Some((index, material));
             material

@@ -858,6 +858,7 @@ impl Shapes {
 /// Collect sparse solid cells while member positions are in hand. A
 /// StepPhysics filter names parts to activate, not the limits of the hull.
 pub(super) struct TerrainSweep<'a> {
+    pub(super) slots: &'a [(Arc<str>, u8, ColliderSurface)],
     pub(super) terrain: &'a [Arc<str>],
     pub(super) wet: bool,
     pub(super) dt: f64,
@@ -907,7 +908,7 @@ impl TerrainSweep<'_> {
             if budget == 0 {
                 break;
             }
-            for (min, max, material) in
+            for (min, max, material, slot) in
                 geometry::terrain_solid_aabb_near(ctx, Some(tid), q_min, q_max, budget)
             {
                 let cell_key = (
@@ -919,8 +920,8 @@ impl TerrainSweep<'_> {
                     ],
                 );
                 if self.seen.insert(cell_key) {
-                    self.cells
-                        .push(StaticCollider::voxel(tid, Aabb3 { min, max }, material));
+                    let surface = terrain_surface(self.slots, tid, material, slot);
+                    self.cells.push(StaticCollider::voxel(tid, Aabb3 { min, max }, surface));
                     if self.seen.len() >= MAX_TERRAIN_CELLS {
                         break;
                     }

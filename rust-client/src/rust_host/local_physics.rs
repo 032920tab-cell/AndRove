@@ -310,6 +310,7 @@ struct Scene {
     // part keeps its row, so alternate activation can't grow the table.
     passive_bounds: RefCell<Rc<PassiveIndex>>,
     sparse: Vec<Arc<str>>,
+    terrain_slots: Vec<(Arc<str>, u8, ColliderSurface)>,
 }
 
 const FIXED_BLOCK: usize = 32;
@@ -496,6 +497,18 @@ fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut Surfa
     surfaces.clear();
     let mut scene = Scene::default();
     scene.slots.reserve_exact(scan.parts.len());
+    // Workspace.Terrain may be synthesized outside receipt order, so
+    // collect its slots even when it is absent from scan.parts.
+    for tid in ctx.borrow().nodes.class_ids("Terrain") {
+        let id: Arc<str> = tid.into();
+        geometry::terrain_materials::contact_slots(ctx, &id, |slot, code, physical| {
+            let surface = physical.as_ref().and_then(decode_surface_props)
+                .and_then(|props| surfaces.intern(props))
+                .map(|row| ColliderSurface::Slot(code as u16, row))
+                .unwrap_or(ColliderSurface::Terrain(code));
+            scene.terrain_slots.push((id.clone(), slot, surface));
+        });
+    }
     let mut terrain = scan.terrain.iter().copied().peekable();
     for (index, id) in scan.parts.iter().enumerate() {
         let slot = if terrain.next_if_eq(&index).is_some() {
@@ -505,7 +518,8 @@ fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut Surfa
                     scene.sparse.push(id.clone());
                 }
                 let grid = geometry::terrain_snapshot_boxes(ctx,id,MAX_TERRAIN_CELLS,|min,max,mat| {
-                    scene.fixed.push(StaticCollider::voxel(id, Aabb3 { min, max }, mat));
+                    let surface = terrain_surface(&scene.terrain_slots, id, mat, 0);
+                    scene.fixed.push(StaticCollider::voxel(id, Aabb3 { min, max }, surface));
                 });
                 if !grid {
                     if let Some(bounds) = read_terrain_bounds(ctx, id) {
@@ -557,6 +571,7 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
         let known = st.parts_cursor.is_some_and(|cursor| w.nodes.changes_since(cursor, |id| {
             if rebuild { return; }
             let Some(&index) = scan.set.get(id) else {
+                rebuild |= w.nodes.class_name(id) == Some("Terrain");
                 material_changed |= matches!(
                     w.nodes.class_name(id), Some("MaterialService" | "MaterialVariant") | None
                 );
@@ -2078,6 +2093,17 @@ enum ColliderSurface {
     Default,
     Part(SurfaceId),
     Terrain(i32),
+    Slot(u16, SurfaceId),
+}
+
+fn terrain_surface(slots: &[(Arc<str>, u8, ColliderSurface)], id: &str, material: i32, custom: u8) -> ColliderSurface {
+    if !slots.is_empty() {
+        let index = if custom != 0 { Some(custom) } else { geometry::terrain_materials::slot_for(material) };
+        if let Some((_, _, surface)) = slots.iter().find(|(tid, slot, _)| Some(*slot) == index && tid.as_ref() == id) {
+            return *surface;
+        }
+    }
+    ColliderSurface::Terrain(material)
 }
 
 #[derive(Clone)]
@@ -2097,14 +2123,14 @@ impl StaticCollider {
             can_touch: false, can_collide: true }
     }
 
-    fn voxel(id: &Arc<str>, bounds: Aabb3, material: i32) -> Self {
-        Self { surface: ColliderSurface::Terrain(material), ..Self::terrain(id, bounds) }
+    fn voxel(id: &Arc<str>, bounds: Aabb3, surface: ColliderSurface) -> Self {
+        Self { surface, ..Self::terrain(id, bounds) }
     }
 
     fn surface(&self, rows: &[SurfaceProps]) -> SurfaceProps {
         match self.surface {
             ColliderSurface::Default => SurfaceProps::default(),
-            ColliderSurface::Part(id) => rows[id.0 as usize],
+            ColliderSurface::Part(id) | ColliderSurface::Slot(_, id) => rows[id.0 as usize],
             ColliderSurface::Terrain(code) => {
                 let Some(p) = crate::engine_physical_properties::PhysicalPropertiesValue::from_material(code.into())
                     else { return SurfaceProps::default() };
@@ -2638,6 +2664,7 @@ fn run_simulation(
         && geometry::terrain_voxels::water::only_water(ctx, &sparse_terrain_ids[0]);
     let sample_solid = !water_only && !sparse_terrain_ids.is_empty();
     let mut terrain = compound::TerrainSweep {
+        slots: &scene.terrain_slots,
         terrain: &sparse_terrain_ids, wet: water.is_some(), dt, gravity,
         seen: HashSet::new(), cells: Vec::new(),
     };
@@ -4714,39 +4741,42 @@ fn read_fallen_parts_destroy_height(ctx: &world::WorldRef, world_root_id: &str) 
     Some(DEFAULT_FALLEN_PARTS_DESTROY_HEIGHT)
 }
 
+fn decode_surface_props(val: &Json) -> Option<SurfaceProps> {
+    if let Some(arr) = val
+        .get("$physical_properties")
+        .unwrap_or(val)
+        .as_array()
+        .filter(|a| a.len() >= 3)
+    {
+        let d = arr[0].as_f64().unwrap_or(0.7).clamp(0.0001, 100.0);
+        let f = arr[1].as_f64().unwrap_or(0.3).clamp(0.0, 2.0);
+        let e = arr[2].as_f64().unwrap_or(0.0).clamp(0.0, 1.0);
+        let fw = arr
+            .get(3)
+            .and_then(Json::as_f64)
+            .unwrap_or(1.0)
+            .clamp(0.0, 100.0);
+        let ew = arr
+            .get(4)
+            .and_then(Json::as_f64)
+            .unwrap_or(1.0)
+            .clamp(0.0, 100.0);
+        return Some(SurfaceProps {
+            density: d,
+            friction: f,
+            elasticity: e,
+            friction_weight: fw,
+            elasticity_weight: ew,
+            customized: true,
+        });
+    }
+    None
+}
+
 fn read_surface_props(ctx: &world::WorldRef, id: &str) -> SurfaceProps {
-    let raw = world::get_property(ctx, id, "CustomPhysicalProperties")
-        .ok()
-        .filter(|v| !v.is_null());
-    if let Some(val) = raw {
-        if let Some(arr) = val
-            .get("$physical_properties")
-            .unwrap_or(&val)
-            .as_array()
-            .filter(|a| a.len() >= 3)
-        {
-            let d = arr[0].as_f64().unwrap_or(0.7).clamp(0.0001, 100.0);
-            let f = arr[1].as_f64().unwrap_or(0.3).clamp(0.0, 2.0);
-            let e = arr[2].as_f64().unwrap_or(0.0).clamp(0.0, 1.0);
-            let fw = arr
-                .get(3)
-                .and_then(Json::as_f64)
-                .unwrap_or(1.0)
-                .clamp(0.0, 100.0);
-            let ew = arr
-                .get(4)
-                .and_then(Json::as_f64)
-                .unwrap_or(1.0)
-                .clamp(0.0, 100.0);
-            return SurfaceProps {
-                density: d,
-                friction: f,
-                elasticity: e,
-                friction_weight: fw,
-                elasticity_weight: ew,
-                customized: true,
-            };
-        }
+    if let Some(surface) = world::get_property(ctx, id, "CustomPhysicalProperties")
+        .ok().as_ref().and_then(decode_surface_props) {
+        return surface;
     }
     // Resolve authored material defaults, named variants and received
     // effective properties through the same precedence rules as mass.
@@ -12528,6 +12558,50 @@ mod tests {
             local params=RaycastParams.new()
             params.IgnoreWater=true
             assert(not workspace:Raycast(v(6,28,2),v(0,-16,0),params),"buried rock")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn custom_terrain_slot_contacts_follow_variant_edits_and_reset() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            local t,v,m=workspace.Terrain,Vector3.new,Enum.Material
+            workspace.Gravity=100
+            local service=game:GetService("MaterialService")
+            local variant=Instance.new("MaterialVariant")
+            variant.BaseMaterial=m.Rock
+            variant.Name="Polished"
+            variant.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            variant.Parent=service
+            t:SetMaterialSlot(45,m.Rock,"Polished",Color3.new())
+            local r=Region3.new(v(0,16,0),v(4,20,4))
+            t:WriteVoxelChannels(r,4,{SolidMaterialIndex={{{45}}},SolidOccupancy={{{1}}}})
+            local function slide(expected)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one
+                p.Position=v(1,20.5,2)
+                p.AssemblyLinearVelocity=v(10,0,0)
+                workspace:StepPhysics(.1,{p})
+                assert(math.abs(p.AssemblyLinearVelocity.X-expected)<.05,
+                    tostring(p.AssemblyLinearVelocity.X).." expected "..expected)
+                p:Destroy()
+            end
+            slide(10)
+            variant.CustomPhysicalProperties=PhysicalProperties.new(1,.8,0)
+            slide(2)
+            variant:Destroy()
+            slide(5)
+            local other=Instance.new("MaterialVariant")
+            other.BaseMaterial=m.Rock
+            other.Name="Polished"
+            other.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            other.Parent=service
+            slide(5)
+            t:SetMaterialSlot(45,m.Ice,"",Color3.new())
+            slide(9.8)
+            t:ResetMaterialSlot(45)
+            slide(10-10*PhysicalProperties.new(m.Grass).Friction)
+            assert(t:ReadVoxelChannels(r,4,{"SolidMaterialIndex"}).SolidMaterialIndex[1][1][1]==45)
         "#).exec().unwrap();
     }
 

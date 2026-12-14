@@ -15,7 +15,7 @@ pub(super) use part_queries::FixedGeometry;
 #[path = "apply_mesh.rs"]
 mod apply_mesh;
 #[path = "terrain_materials.rs"]
-mod terrain_materials;
+pub(crate) mod terrain_materials;
 #[path = "assembly_inertia.rs"]
 pub(super) mod assembly_inertia;
 #[path = "part_velocity.rs"]
@@ -6157,7 +6157,7 @@ pub(crate) mod terrain_voxels {
         query_min: [f64; 3],
         query_max: [f64; 3],
         limit: usize,
-    ) -> Vec<([f64; 3], [f64; 3], i32)> {
+    ) -> Vec<([f64; 3], [f64; 3], i32, u8)> {
         if limit == 0 {
             return Vec::new();
         }
@@ -6189,7 +6189,7 @@ pub(crate) mod terrain_voxels {
                         ];
                         let max = [min[0] + CELL_SIZE, min[1] + voxel.solid_height(), min[2] + CELL_SIZE];
                         if max[1] < query_min[1] { return true; }
-                        out.push((min, max, voxel.material));
+                        out.push((min, max, voxel.material, voxel.custom_slot));
                         if out.len() >= limit {
                             return false;
                         }
