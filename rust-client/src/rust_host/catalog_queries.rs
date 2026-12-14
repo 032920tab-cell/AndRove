@@ -174,11 +174,16 @@ pub(super) fn item(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Resu
     ))
 }
 
-pub(super) fn batch(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Start> {
+pub(super) fn batch(lua: &Lua, ctx: &WorldRef, receiver: &str, args: MultiValue) -> Result<Start> {
+    // Only the internal reader can issue step two. Use the same fixed
+    // route, conversion, shared cache and in-flight slot as a single lookup.
+    if matches!(args.get(2), Some(Value::Boolean(true))) {
+        return item(lua, ctx, receiver, args);
+    }
     let Some(Value::Table(ids)) = args.front() else {
         return Err(err("Expected item ids"));
     };
-    let (kind, key) = item_type(lua, &args)?;
+    let (_, key) = item_type(lua, &args)?;
     if ids.raw_len() > 100 {
         return Err(err("Expected at most 100 ids"));
     }
@@ -195,37 +200,16 @@ pub(super) fn batch(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Res
             .iter()
             .filter_map(|n| session(ctx, key, *n))
             .collect();
-        return ready(lua, Json::Array(out));
+        return Ok(Start::Ready(values(vec![
+            Value::Boolean(true),
+            codec::from_json(lua, &Json::Array(out))?,
+        ])));
     }
-    let items: Vec<_> = selected
-        .iter()
-        .map(|n| json!({"itemType":kind,"id":n}))
-        .collect();
-    let body = json!({"items":items}).to_string();
-    Ok(Start::Fetch(
-        Request::PostJson(
-            "https://catalog.roblox.com/v1/catalog/items/details".into(),
-            body,
-        ),
-        Rc::new(move |lua, v| {
-            let rows = v
-                .get("data")
-                .and_then(Json::as_array)
-                .ok_or_else(|| err("Catalog unavailable"))?;
-            let by_id: HashMap<_, _> = rows
-                .iter()
-                .filter(|v| v["itemType"] == kind)
-                .filter_map(|v| Some((v.get("id")?.as_i64()?, v)))
-                .collect();
-            let out = lua.create_table_with_capacity(selected.len(), 0)?;
-            for id in &selected {
-                if let Some(row) = by_id.get(id) {
-                    out.raw_push(convert(lua, row, 0)?)?;
-                }
-            }
-            Ok(values(vec![Value::Table(out)]))
-        }),
-    ))
+    let pending = lua.create_sequence_from(selected)?;
+    Ok(Start::Ready(values(vec![
+        Value::Boolean(false),
+        Value::Table(pending),
+    ])))
 }
 
 pub(super) fn outfit(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Start> {

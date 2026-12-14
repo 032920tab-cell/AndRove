@@ -254,7 +254,31 @@ local function audioSearch(fetch,o,params)
     local rows,cursor=collect(nil)
     return pages("AudioPages",rows,limit,collect,cursor)
 end
+-- The batch POST is not reliably available to anonymous clients. Validate
+-- and snapshot the full input first. Process public items in order with at
+-- most one outstanding request per batch. Stop immediately on rate limits.
+local function batch(fetch,o,ids,kind)
+    local ready,items=fetch(o,ids,kind)
+    if ready then return items end
+    local seen,out={},{}
+    for _,id in items do
+        local row=seen[id]
+        if row==nil then
+            local ok,item=pcall(fetch,o,id,kind,true)
+            if not ok and not string.find(tostring(item),"HTTP 404 (Not Found)",1,true) then
+                error(item,2)
+            end
+            row=ok and item or false
+            seen[id]=row
+        end
+        if row then table.insert(out,copy(row)) end
+    end
+    return out
+end
 function M.reader(name,fetch)
+    if name=="GetBatchItemDetailsAsync" then
+        return function(o,ids,kind) return batch(fetch,o,ids,kind) end
+    end
     if name=="GetBundlesByAssetIdAsync" then return M.bundleReader(fetch) end
     local method=if name=="SearchAudioAsync" then audioSearch elseif name=="GetAudioMetadataAsync" then metadata else free
     return function(o,...) return method(fetch,o,...) end

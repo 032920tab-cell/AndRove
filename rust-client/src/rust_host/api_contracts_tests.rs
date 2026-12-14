@@ -83,6 +83,10 @@ fn client_catalogs_respect_user_choices_and_missing_items() -> Result<()> {
         local kind=Enum.AvatarItemType.Asset
         assert(a:GetFavoriteAsync(4,kind) and not a:GetFavoriteAsync(5,kind))
         assert(a:GetItemDetailsAsync(4,kind).Id==4 and not pcall(a.GetItemDetailsAsync,a,5,kind))
+        assert(#a:GetBatchItemDetailsAsync({5,4,5},kind)==1)
+        assert(#a:GetBatchItemDetailsAsync(table.create(100,4),kind)==100)
+        assert(not pcall(a.GetBatchItemDetailsAsync,a,table.create(101,4),kind))
+        assert(not pcall(a.GetBatchItemDetailsAsync,a,{},Enum.AssetType.Hat))
         assert(a:GetOutfitDetailsAsync(8).Name=="fit")
         assert(a:GetHeadShapesAsync()[1]=="round")
         assert(a:GetRecommendedAssetsAsync(Enum.AvatarAssetType.Hat)[1].Id==8)
@@ -403,15 +407,10 @@ fn public_catalog_decodes_typed_fields_and_unblocks_all_waiters() -> Result<()> 
                     json!({"data":[bundle]})
                 }
                 "https://catalog.roblox.com/v1/catalog/items/42/details?itemType=Asset" => item,
-                "https://catalog.roblox.com/v1/catalog/items/details" => {
-                    let Request::PostJson(_, body) = request else {
-                        return Err("not a batch".into());
-                    };
-                    if !body.contains("42") {
-                        return Err("missing ids".into());
-                    }
-                    json!({"data":[item]})
-                }
+                "https://catalog.roblox.com/v1/catalog/items/43/details?itemType=Asset" =>
+                    return Err("HTTP 404 (Not Found)".into()),
+                "https://catalog.roblox.com/v1/catalog/items/44/details?itemType=Asset" =>
+                    return Err("rate limited".into()),
                 _ => {
                     // Release only after both tasks have started their request.
                     for _ in 0..200 {
@@ -461,8 +460,12 @@ fn public_catalog_decodes_typed_fields_and_unblocks_all_waiters() -> Result<()> 
             local kind=Enum.AvatarItemType.Asset
             local detail=a:GetItemDetailsAsync(42,kind)
             assert(detail.Name=="Hat" and detail.AssetType=="Hat" and detail.Owned==nil and detail.IsPurchasable==nil)
-            local rows=a:GetBatchItemDetailsAsync({42,43},kind)
-            assert(#rows==1 and rows[1].Id==42)
+            assert(not pcall(a.GetBatchItemDetailsAsync,a,{98,-1},kind))
+            local rows=a:GetBatchItemDetailsAsync({42,43,42,43},kind)
+            rows[1].Id=0
+            assert(#rows==2 and rows[2].Id==42)
+            local ok,msg=pcall(a.GetBatchItemDetailsAsync,a,{44,45},kind)
+            assert(not ok and string.find(tostring(msg),"rate limited"))
             finished=true
         end)
     "#).exec()?;
@@ -483,7 +486,7 @@ fn public_catalog_decodes_typed_fields_and_unblocks_all_waiters() -> Result<()> 
     let log = requests.0.lock().unwrap();
     assert_eq!(
         log.len(),
-        8,
+        9,
         "shared lookups should coalesce or hit cache: {log:?}"
     );
     Ok(())

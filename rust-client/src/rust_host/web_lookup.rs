@@ -305,7 +305,7 @@ fn driver(lua: &Lua, ctx: &WorldRef, class: &'static str, name: &'static str, st
     let poll_fn = lua.create_function(|lua, token: f64| poll(lua, token as u64))?;
     let factory: Function = lua.load(DRIVER).eval()?;
     let function: Function = factory.call((name, start, poll_fn))?;
-    let function = if matches!(name, "GetBundlesByAssetIdAsync" | "SearchAudioAsync"
+    let function = if matches!(name, "GetBatchItemDetailsAsync" | "GetBundlesByAssetIdAsync" | "SearchAudioAsync"
         | "GetAudioMetadataAsync" | "GetFreeDecalsAsync" | "GetFreeModelsAsync") {
         super::engine_methods::catalog_reader(lua, ctx, name, function)?
     } else {
