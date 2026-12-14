@@ -12381,6 +12381,64 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_cut_splits_large_cells_and_keeps_their_neighbors() {
+        let (lua, _ctx, _sched) = setup_world(vec![json!({
+            "id":"grid","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+            "properties":{"CanCollide":true,"CollisionGeometry":{
+                "kind":"voxel_grid","origin":[-10,16,0],"cell_size":[12,4,4],
+                "dimensions":[2,1,1],"occupancy":[true,true],"materials":[896,2048]
+            }}
+        })]);
+        lua.load(r#"
+            local t,v,m=workspace.Terrain,Vector3.new,Enum.Material
+            local function hit(x) return workspace:Raycast(v(x,28,2),v(0,-16,0)) end
+            t:FillBlock(CFrame.new(-2,18,2),v(4,4,4),m.Air)
+            assert(not hit(-2) and hit(-6).Material==m.Rock)
+            assert(hit(1).Material==m.Rock and hit(3).Material==m.Water)
+            t:FillBlock(CFrame.new(2,18,2),v(4,4,4),m.Air)
+            assert(not hit(1) and not hit(3) and hit(6).Material==m.Water)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn pasted_air_cuts_snapshot_floor_for_queries_and_physics() {
+        let (lua, _ctx, _sched) = setup_world(vec![json!({
+            "id":"grid","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+            "properties":{"CanCollide":true,"CollisionGeometry":{
+                "kind":"voxel_grid","origin":[-8,16,0],"cell_size":[2,4,4],
+                "dimensions":[8,1,1],"occupancy":vec![true;8],"material":896
+            }}
+        })]);
+        lua.load(r#"
+            local t,v,vi=workspace.Terrain,Vector3.new,Vector3int16.new
+            local empty=t:CopyRegion(Region3int16.new(vi(0,10,0),vi(1,11,1)))
+            local function hit(x) return workspace:Raycast(v(x,28,2),v(0,-16,0)) end
+            t:PasteRegion(empty,vi(-1,4,0),false)
+            assert(hit(-2) and t:CountCells()==4)
+            local p=Instance.new("Part",workspace)
+            p.Size=Vector3.one*2
+            p.Position=v(-2,24,2)
+            workspace:StepPhysics(.3,{p})
+            assert(math.abs(p.Position.Y-21)<.02)
+            t:PasteRegion(empty,vi(-1,4,0),true)
+            assert(t:CountCells()==3,"paste did not cut the snapshot")
+            local only=RaycastParams.new()
+            only.FilterType=Enum.RaycastFilterType.Include
+            only.FilterDescendantsInstances={t}
+            assert(not workspace:Raycast(v(-2,28,2),v(0,-16,0),only) and hit(-6) and hit(2),"raycast after cut")
+            workspace:StepPhysics(.3,{p})
+            assert(p.Position.Y<16,"stale floor")
+            p:Destroy()
+            t:FillBlock(CFrame.new(2,18,2),v(4,4,4),Enum.Material.Air)
+            assert(t:CountCells()==2 and not hit(2),"air fill")
+            t:FillRegion(Region3.new(v(4,16,0),v(8,20,4)),4,Enum.Material.Water)
+            local params=RaycastParams.new()
+            params.IgnoreWater=true
+            assert(not workspace:Raycast(v(6,28,2),v(0,-16,0),params),"buried rock")
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn snapshot_terrain_supports_parts_without_covering_water_or_holes() {
         let mut occupied = Vec::new();
         let mut materials = Vec::new();

@@ -259,6 +259,13 @@ pub struct Overrides {
 }
 
 impl Overrides {
+    pub(crate) fn collision_geometry_mut(&mut self) -> Option<&mut Json> {
+        match self.fields.get_mut("CollisionGeometry")? {
+            Field::Raw(value) => Some(value),
+            _ => None,
+        }
+    }
+
     pub fn get(&self, key: &str) -> Option<&Json> {
         self.fields.get(key).map(Field::json)
     }

@@ -5743,6 +5743,7 @@ pub(crate) mod terrain_voxels {
     #[derive(Default)]
     pub(crate) struct TerrainGrid {
         cells: HashMap<[i32; 3], Voxel>,
+        cuts: Option<snapshot::Cuts>,
         water: water::Counts,
         bounds_min: [i32; 3],
         bounds_max: [i32; 3],
@@ -5774,6 +5775,12 @@ pub(crate) mod terrain_voxels {
         }
 
         fn set_cell(&mut self, cell: [i32; 3], voxel: Voxel) -> mlua::Result<()> {
+            if let Some(cuts) = &mut self.cuts {
+                if self.cells.len() < MAX_TERRAIN_CELLS || self.cells.contains_key(&cell)
+                    || voxel.material == MATERIAL_AIR || voxel.occupancy == 0 {
+                    cuts.record(cell);
+                }
+            }
             if voxel.material == MATERIAL_AIR || voxel.occupancy == 0 {
                 if let Some(old) = self.cells.remove(&cell) {
                     self.water.remove(old);
@@ -5895,6 +5902,8 @@ pub(crate) mod terrain_voxels {
         create_if_missing: bool,
         f: impl FnOnce(&mut TerrainGrid) -> mlua::Result<R>,
     ) -> mlua::Result<Option<R>> {
+        let cuts = snapshot::Cuts::new(ctx, terrain_id);
+        let create_if_missing = create_if_missing || cuts.is_some();
         let key = Rc::as_ptr(ctx) as usize;
         TERRAIN_STORE.with(|store| {
             let mut guard = store.borrow_mut();
@@ -5931,7 +5940,11 @@ pub(crate) mod terrain_voxels {
                 return Ok(None);
             }
             let grid = entry.grids.entry(terrain_id.to_owned()).or_default();
+            grid.cuts = cuts;
             let res = f(grid);
+            if let Some(cuts) = grid.cuts.take() {
+                cuts.apply(ctx, terrain_id);
+            }
             if grid.is_empty() {
                 grid.clear();
                 entry.grids.remove(terrain_id);

@@ -1,5 +1,139 @@
 use super::*;
 
+// A sparse edit supersedes the decoded geometry inside its four-stud
+// footprint. Keep the received property immutable and copy it only on
+// the first actual cut. All spatial consumers read the same override.
+pub(super) struct Cuts {
+    origin: [f64; 3],
+    pitch: [f64; 3],
+    shape: [usize; 3],
+    split: [usize; 3],
+    indices: Vec<u32>,
+}
+
+impl Cuts {
+    pub(super) fn new(ctx: &WorldRef, id: &str) -> Option<Self> {
+        let w = ctx.borrow();
+        let g = Snapshot::read(&w, id)?.grid;
+        // Refine only axes where a four-stud boundary splits source
+        // cells. Keep the decoded grid within its original work limit.
+        let mut split = [1; 3];
+        let mut count = g.occupancy.len();
+        for i in 0..3 {
+            let pitch = g.cell_size[i];
+            let aligned = |v: f64| v.is_finite() && v.fract() == 0.;
+            for n in 1..=256 {
+                if count * n > 1_000_000 {
+                    break;
+                }
+                let unit = pitch / n as f64;
+                if aligned(CELL_SIZE / unit) && aligned(g.origin[i] / unit) {
+                    split[i] = n;
+                    count *= n;
+                    break;
+                }
+            }
+        }
+        Some(Self {
+            origin: g.origin,
+            pitch: std::array::from_fn(|i| g.cell_size[i] / split[i] as f64),
+            shape: std::array::from_fn(|i| g.shape[i] * split[i]),
+            split,
+            indices: Vec::new(),
+        })
+    }
+
+    pub(super) fn record(&mut self, pos: [i32; 3]) {
+        let [xs, ys, zs]: [_; 3] = std::array::from_fn(|i| {
+            let low = f64::from(pos[i]) * CELL_SIZE - self.origin[i];
+            let first = (low / self.pitch[i]).ceil() as usize;
+            let end = ((low + CELL_SIZE) / self.pitch[i]).floor() as usize;
+            first..end.min(self.shape[i])
+        });
+        if xs.is_empty() || ys.is_empty() || zs.is_empty() {
+            return;
+        }
+        for x in xs {
+            for y in ys.clone() {
+                for z in zs.clone() {
+                    self.indices
+                        .push(((x * self.shape[1] + y) * self.shape[2] + z) as u32);
+                }
+            }
+        }
+    }
+
+    pub(super) fn apply(self, ctx: &WorldRef, id: &str) {
+        if self.indices.is_empty() {
+            return;
+        }
+        // An edit in an existing hole needs no geometry copy or refinement.
+        {
+            let w = ctx.borrow();
+            let Some(source) = Snapshot::read(&w, id) else {
+                return;
+            };
+            let [_, ny, nz] = self.shape;
+            let [sx, sy, sz] = self.split;
+            if !self.indices.iter().any(|&index| {
+                let i = index as usize;
+                let row = (i / nz / ny / sx) * (ny / sy) + (i / nz % ny) / sy;
+                source.material(row * (nz / sz) + (i % nz) / sz) != MATERIAL_AIR
+            }) {
+                return;
+            }
+        }
+        let mut w = ctx.borrow_mut();
+        let Some(node) = w.nodes.data_mut(id) else {
+            return;
+        };
+        let key = "CollisionGeometry";
+        if node.local_overrides.get(key).is_none() {
+            let Some(value) = node.properties.get(key) else {
+                return;
+            };
+            node.local_overrides.insert(key.into(), value.clone());
+        }
+        let Some(data) = node.local_overrides.collision_geometry_mut() else {
+            return;
+        };
+        if self.split != [1; 3] {
+            let [nx, ny, nz] = self.shape;
+            let [sx, sy, sz] = self.split;
+            for key in ["occupancy", "materials"] {
+                let Some(values) = data.get_mut(key).and_then(Json::as_array_mut) else {
+                    continue;
+                };
+                let mut refined = Vec::with_capacity(nx * ny * nz);
+                for x in 0..nx {
+                    for y in 0..ny {
+                        let row = ((x / sx) * (ny / sy) + y / sy) * (nz / sz);
+                        for z in 0..nz {
+                            refined.push(values[row + z / sz].clone());
+                        }
+                    }
+                }
+                *values = refined;
+            }
+            data["dimensions"] = json!(self.shape);
+            data["cell_size"] = json!(self.pitch);
+        }
+        let Some(occupied) = data["occupancy"].as_array_mut() else {
+            return;
+        };
+        for i in self.indices {
+            occupied[i as usize] = Json::Bool(false);
+        }
+        let revision = node
+            .revisions
+            .get(key)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        node.revisions.insert(key.into(), revision);
+    }
+}
+
 pub(super) struct Snapshot<'a> {
     pub(super) grid: SnapshotGrid<'a>,
     common: i64,

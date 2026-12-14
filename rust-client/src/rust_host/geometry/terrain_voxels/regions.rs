@@ -133,7 +133,14 @@ pub(super) fn paste(
                     true
                 });
             }
-        });
+            snapshot::visit_unedited(ctx, id, grid, min, max, |pos, _| {
+                if edits.len() >= MAX_EDIT_SCAN_CELLS as usize && !edits.contains_key(&pos) {
+                    return Err(err("PasteRegion exceeds the terrain edit limit"));
+                }
+                edits.entry(pos).or_insert(Voxel::new(MATERIAL_AIR, 0));
+                Ok(())
+            })
+        })?;
     }
     channels::commit_edits(ctx, id, edits.iter().map(|(&pos, &v)| (pos, v)))?;
     Ok(MultiValue::new())
