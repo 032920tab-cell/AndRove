@@ -6828,6 +6828,64 @@ mod tests {
     }
 
     #[test]
+    fn wedge_empty_half_does_not_block_ball_and_edge_reflects_diagonally() {
+        let (lua,_world,_sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local wedge=Instance.new("WedgePart",workspace)
+            wedge.Size=Vector3.one*6
+            wedge.CFrame=CFrame.new(0,30,0)
+            local p=Instance.new("Part",workspace)
+            p.Shape=Enum.PartType.Ball
+            p.Size=Vector3.one*2
+            p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+            p.CFrame=CFrame.new(-5,32,-2)
+            p.AssemblyLinearVelocity=Vector3.xAxis*600
+            workspace:StepPhysics(1/60)
+            assert(math.abs(p.Position.X-5)<.001 and wedge.AssemblyLinearVelocity.Magnitude==0)
+            wedge.Anchored=true
+            local edge=wedge.Position+Vector3.new(0,3,3)
+            local n=Vector3.new(0,1,1).Unit
+            p.CFrame=CFrame.new(edge+4*n)
+            p.AssemblyLinearVelocity=-360*n
+            workspace:StepPhysics(1/60)
+            assert((p.AssemblyLinearVelocity-360*n).Magnitude<.01,tostring(p.AssemblyLinearVelocity))
+            assert((p.Position-edge-4*n).Magnitude<.002)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn fast_balls_hit_moving_wedge_slopes_at_the_center_of_mass() {
+        let (lua,_world,_sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local props=PhysicalProperties.new(1,0,1)
+            for i,class in {"WedgePart","CornerWedgePart"} do
+                local wedge=Instance.new(class,workspace)
+                wedge.Size=Vector3.one*6
+                wedge.CustomPhysicalProperties=props
+                wedge.CFrame=CFrame.new(0,40*i,0)*CFrame.Angles(0,.6,0)
+                local localN=if i==1 then Vector3.new(0,1,-1) else Vector3.new(-1,1,0)
+                local n=wedge.CFrame:VectorToWorldSpace(localN.Unit)
+                local center=wedge.AssemblyCenterOfMass
+                local plane=center-n*(center-wedge.Position):Dot(n)
+                local ball=Instance.new("Part",workspace)
+                ball.Shape=Enum.PartType.Ball
+                ball.Size=Vector3.one*2
+                ball.CustomPhysicalProperties=props
+                ball.CFrame=CFrame.new(plane+5*n)
+                ball.AssemblyLinearVelocity=-n*600
+                wedge.AssemblyLinearVelocity=n*60
+                workspace:StepPhysics(1/60,{ball,wedge})
+                local relative=ball.AssemblyLinearVelocity-wedge.AssemblyLinearVelocity
+                assert((relative-660*n).Magnitude<.05,tostring(relative))
+                assert(wedge.AssemblyAngularVelocity.Magnitude<.01,tostring(wedge.AssemblyAngularVelocity))
+                assert(math.abs((ball.Position-wedge.Position):Dot(n)-8)<.005)
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn moving_drums_hit_box_corners_and_crossed_drums_in_flight() {
         let (lua,_world,_sched)=setup_world(vec![]);
         lua.load(r#"

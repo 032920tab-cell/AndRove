@@ -1117,6 +1117,15 @@ fn closest_primitive(point: [f64; 3], half: [f64; 3], shape: i64) -> mlua::Resul
     if shape != 3 && shape != 4 {
         return Err(err("unknown primitive shape"));
     }
+    let (normal, gap) = wedge_distance(point, half, shape);
+    if gap <= 0. {
+        return Ok(point);
+    }
+    Ok(sub3(point, scale3(normal, gap)))
+}
+
+/// Outward normal and signed distance in wedge-local coordinates.
+pub(super) fn wedge_distance(point: [f64; 3], half: [f64; 3], shape: i64) -> ([f64; 3], f64) {
     let mut planes_buf = [([0.; 3], 0.); 8];
     planes_buf[0] = ([1., 0., 0.], half[0]);
     planes_buf[1] = ([-1., 0., 0.], half[0]);
@@ -1142,8 +1151,16 @@ fn closest_primitive(point: [f64; 3], half: [f64; 3], shape: i64) -> mlua::Resul
     }
     let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     let inside = |p: [f64; 3]| planes.iter().all(|(n, d)| dot(*n, p) <= *d + 1e-12);
-    if inside(point) {
-        return Ok(point);
+    let mut closest = ([0.; 3], f64::NEG_INFINITY);
+    for &(n, d) in planes.iter() {
+        let gap = dot(n, point) - d;
+        if gap > closest.1 {
+            closest = (n, gap);
+        }
+    }
+    // A point projecting onto the nearest face needs no edge/vertex search.
+    if closest.1 <= 1e-12 || inside(sub3(point, scale3(closest.0, closest.1))) {
+        return closest;
     }
     let mut best = None;
     let mut best_d = f64::INFINITY;
@@ -1221,7 +1238,9 @@ fn closest_primitive(point: [f64; 3], half: [f64; 3], shape: i64) -> mlua::Resul
             }
         }
     }
-    best.ok_or_else(|| err("could not project onto wedge geometry"))
+    let Some(projected) = best else { return closest; };
+    let gap = best_d.sqrt();
+    (scale3(sub3(point, projected), 1. / gap), gap)
 }
 #[derive(Clone, Copy)]
 struct WorldAabb {

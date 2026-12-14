@@ -7,7 +7,7 @@ fn radius(body: &SimulatedAssembly) -> f64 {
 }
 
 pub(super) fn supported(a: &SimulatedAssembly, b: &SimulatedAssembly) -> bool {
-    a.shape <= 2 && b.shape <= 2
+    (a.shape <= 2 && b.shape <= 2) || matches!((a.shape, b.shape), (0, 3 | 4) | (3 | 4, 0))
 }
 
 pub(super) fn contact(
@@ -44,12 +44,7 @@ pub(super) fn contact(
         };
         (normal, r + radius(b) - distance)
     } else {
-        let distance = if b.shape == 2 {
-            drum::distance
-        } else {
-            box_distance
-        };
-        let (normal, gap) = distance(delta, &b.rot, b.collision_half());
+        let (normal, gap) = surface_distance(delta, &b.rot, b.collision_half(), b.shape);
         (normal, r - gap)
     };
     if depth < -1e-7 {
@@ -66,8 +61,15 @@ pub(super) fn contact(
     ))
 }
 
-fn box_distance(delta: [f64; 3], rot: &[f64; 9], h: [f64; 3]) -> ([f64; 3], f64) {
+fn surface_distance(delta: [f64; 3], rot: &[f64; 9], h: [f64; 3], shape: u8) -> ([f64; 3], f64) {
+    if shape == 2 {
+        return drum::distance(delta, rot, h);
+    }
     let p = mul_mat_vec(&transpose_mat(rot), delta);
+    if matches!(shape, 3 | 4) {
+        let (normal, gap) = geometry::wedge_distance(p, h, shape as i64);
+        return (normalize3(mul_mat_vec(rot, normal)), gap);
+    }
     let nearest = std::array::from_fn(|k| p[k].clamp(-h[k], h[k]));
     let offset = sub3(p, nearest);
     let distance = len3(offset);
@@ -110,10 +112,8 @@ pub(super) fn cast_simple(
                 scale3(dir, -1.)
             };
             (n, d - half[0].min(half[1]).min(half[2]))
-        } else if other.shape == 2 {
-            drum::distance(delta, &other.rotation, half)
         } else {
-            box_distance(delta, &other.rotation, half)
+            surface_distance(delta, &other.rotation, half, other.shape as u8)
         };
         let closing = -dot3(dir, normal);
         if closing <= 1e-8 {
@@ -134,6 +134,7 @@ pub(super) fn cast_simple(
 #[derive(Default)]
 pub(super) struct Sweep {
     rows: Vec<(usize, Aabb3)>,
+    include_wedges: bool,
 }
 
 impl Sweep {
@@ -144,9 +145,13 @@ impl Sweep {
         h: f64,
     ) -> bool {
         self.rows.clear();
+        self.include_wedges = order.iter().any(|&i| {
+            let b = &bodies[i];
+            b.shape == 0 && b.humanoid_id.is_none() && b.members.is_empty()
+        });
         order.iter().any(|&i| {
             let body = &bodies[i];
-            body.shape <= 2
+            (body.shape <= 2 || (self.include_wedges && body.shape <= 4))
                 && body.humanoid_id.is_none()
                 && body.members.is_empty()
                 && dot3(body.lin_vel, body.lin_vel) * h * h >= 0.25 * radius(body).powi(2)
@@ -154,7 +159,8 @@ impl Sweep {
     }
 
     pub(super) fn collect(&mut self, index: usize, body: &mut SimulatedAssembly) -> bool {
-        if body.shape > 2
+        if body.shape > 4
+            || (body.shape > 2 && !self.include_wedges)
             || !body.can_collide
             || !body.members.is_empty()
             || body.humanoid_id.is_some()
@@ -225,7 +231,7 @@ impl Sweep {
                             if d > 1e-9 {
                                 return true;
                             }
-                            let arm = sub3(sub3(ball.pos, scale3(n, radius(ball))), cube.pos);
+                            let arm = sub3(sub3(ball.pos, scale3(n, radius(ball))), cube.center());
                             dot3(sub3(v, cross3(cube.ang_vel, arm)), n) < -1e-8
                         })
                         .map(|(d, _, _)| d / speed)
@@ -301,6 +307,10 @@ impl Sweep {
             if event < budget && !colliders.is_empty() {
                 for &(i, _) in &self.rows {
                     let body = &bodies[i];
+                    // Wedges keep the axis-based fixed obstacle solver.
+                    if body.shape > 2 {
+                        continue;
+                    }
                     let speed = len3(body.lin_vel);
                     if speed * dt < 1e-9 {
                         continue;
@@ -330,7 +340,7 @@ impl Sweep {
                     let body = &mut bodies[i];
                     if colliders.is_empty() {
                         body.pos = add3(body.pos, scale3(body.lin_vel, dt));
-                    } else if body.shape == 1 && !swept_box(body, remaining) {
+                    } else if body.shape >= 3 || (body.shape == 1 && !swept_box(body, remaining)) {
                         integrate_assembly(
                             ctx,
                             nearby,
@@ -582,12 +592,19 @@ pub(super) fn resolve(
         a.resting_on = Some(j);
     }
     let half = scale3(n, depth * 0.5);
+    // Wedge centers are offset even without an initial angular velocity.
+    if a.shape >= 3 {
+        a.ensure_inertia(ctx);
+    }
+    if b.shape >= 3 {
+        b.ensure_inertia(ctx);
+    }
     let left = ContactArm {
-        arm: sub3(sub3(face.point, half), a.pos),
+        arm: sub3(sub3(face.point, half), a.center()),
         inverse: if support_a { 0. } else { 1. / a.mass },
     };
     let right = ContactArm {
-        arm: sub3(add3(face.point, half), b.pos),
+        arm: sub3(add3(face.point, half), b.center()),
         inverse: if support_b { 0. } else { 1. / b.mass },
     };
     let correction = scale3(n, depth / (left.inverse + right.inverse));

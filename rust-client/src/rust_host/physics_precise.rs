@@ -225,7 +225,7 @@ pub(super) fn fixed_cast(
                 return Some(hit);
             }
         }
-        if body.shape == 0 && other.shape <= 2 {
+        if body.shape == 0 && other.shape <= 4 {
             let (d, normal, depth) = round::cast_simple(body, other, dir, distance)?;
             let [x, y, z] = body.collision_half();
             let point = sub3(
