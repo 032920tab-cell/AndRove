@@ -410,3 +410,46 @@ fn descendant_walk_keeps_breadth_first_order_and_handles_changed_headers() {
     ctx.borrow_mut().nodes.get_mut("a").unwrap().parent=Some("z".into());
     assert_eq!(world::descendants(&ctx,"a"),vec!["z"]);
 }
+
+#[test]
+fn evaluator_samples_compact_pose_and_manual_step_is_scoped() {
+    let (lua,ctx,s)=setup();
+    start(&lua,&s,r#"
+        ev=game:GetService("AnimationClipProvider"):GetClipEvaluatorAsync("asset")
+        assert(typeof(ev)=="ClipEvaluator" and ev.Length==2)
+        local pose=ev:Sample(1)
+        assert(pose.Arm.X==2 and pose.Tip.X==1 and pose["Root/Arm"]==pose.Arm)
+        assert(not pcall(ev.Sample,ev,0/0))
+        completed=true
+    "#);
+    complete(&lua,fixture());
+    finish(&lua,&ctx,&s);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+    lua.load(r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local k=Instance.new("KeyframeSequence")
+        local a=Instance.new("Keyframe",k)
+        local b=Instance.new("Keyframe",k)
+        b.Time=2
+        local anim=Instance.new("Animation")
+        anim.AnimationId=provider:RegisterAnimationClip(k)
+        local function play()
+            local root=Instance.new("Model",workspace)
+            local ac=Instance.new("AnimationController",root)
+            local animator=Instance.new("Animator",ac)
+            local track=animator:LoadAnimation(anim)
+            track:Play(0)
+            return animator,track
+        end
+        local a,x=play()
+        local b,y=play()
+        evaluated=0
+        a:RegisterEvaluationParallelCallback(function(delta) evaluated+=delta end)
+        a:StepAnimations(.5)
+        assert(x.TimePosition==.5 and y.TimePosition==0)
+        assert(not pcall(b.StepAnimations,b,-1))
+    "#).exec().unwrap();
+    run(&lua,&s);
+    assert_eq!(lua.globals().get::<f64>("evaluated").unwrap(),0.5);
+    assert_eq!(ensure_store(&lua).clock,0.);
+}

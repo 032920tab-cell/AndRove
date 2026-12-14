@@ -43,6 +43,8 @@ pub(super) mod content_status;
 mod animation_parameters;
 #[path = "animation_fetch.rs"]
 mod animation_fetch;
+#[path = "animation_evaluation.rs"]
+mod animation_evaluation;
 #[path = "modern_audio.rs"]
 mod modern_audio;
 #[path = "animation_tree.rs"]
@@ -214,6 +216,7 @@ struct Store {
     animation_clips: HashMap<String, Rc<animation_clip::Clip>>,
     local_graphs: HashMap<String, Rc<animation_parameters::LocalGraph>>,
     animation_poses: animation_poses::State,
+    evaluation_callbacks: Vec<String>,
     animation_clip_bytes: usize,
     last_clip_sweep: f64,
     next_animation_intent: u64,
@@ -3363,6 +3366,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_getter(ctx, "AnimationPlayed", animation_played_getter);
     animation_registration::install(ctx);
     animation_fetch::install(ctx);
+    animation_evaluation::install(ctx);
     ensure_store(lua);
     Ok(())
 }
@@ -3608,11 +3612,50 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
             }
         }
     }
+    let ended_emotes = advance_tracks(lua, ctx, &store, elapsed, None)?;
+    // Missing local asset bytes remain unloaded; known clips run their actual
+    // keyframe/marker timelines and audio advances only when duration is known.
+    prune_tweens(&mut store.tweens);
+    prune_sounds(&mut store.sounds, false);
+    prune_tracks(&mut store.tracks);
+    sweep_clips(&mut store);
+    drop(store);
+    for track in ended_emotes {
+        release_replicated_animation(lua, &track)?;
+    }
+    drain_retired_signals(lua);
+    content_status::decoded(lua, ctx, decoded_assets)?;
+    for (sound_id, event_name, args, playing_update, pos_update, loaded_duration) in sound_events {
+        if let Some(duration) = loaded_duration {
+            let _ = world::set_engine_property(ctx, &sound_id, "IsLoaded", json!(true), None);
+            let _ = world::set_engine_property(ctx, &sound_id, "TimeLength", json!(duration), None);
+            if lua.app_data_ref::<super::signals::SignalHubRef>().is_some() {
+                world::emit_property_changed(lua, ctx, &sound_id, "IsLoaded")?;
+                world::emit_property_changed(lua, ctx, &sound_id, "TimeLength")?;
+            }
+        }
+        sync_sound_feedback(lua, ctx, &sound_id, playing_update, pos_update)?;
+        if !event_name.is_empty() {
+            playback_event(lua, ctx, &sound_id, event_name, args)?;
+        }
+    }
+    animation_poses::step(lua, ctx)?;
+    animation_evaluation::callbacks(lua,ctx,None,elapsed)?;
+    animation_fetch::step(lua)?;
+    Ok(())
+}
+
+fn advance_tracks(
+    lua: &Lua, ctx: &WorldRef, store: &Store, elapsed: f64, only: Option<&str>,
+) -> mlua::Result<Vec<Rc<RefCell<TrackState>>>> {
     let clips = &store.animation_clips;
     let mut animation_work = 0usize;
     let mut ended_emotes = Vec::new();
     for track in &store.tracks {
         let mut t = track.borrow_mut();
+        if only.is_some_and(|id| id != t.animator) {
+            continue;
+        }
         if t.emote && !t.world.borrow().nodes.is_live(&t.animator) {
             t.active = false;
             t.playing = false;
@@ -3718,35 +3761,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
             }
         }
     }
-    // Missing local asset bytes remain unloaded; known clips run their actual
-    // keyframe/marker timelines and audio advances only when duration is known.
-    prune_tweens(&mut store.tweens);
-    prune_sounds(&mut store.sounds, false);
-    prune_tracks(&mut store.tracks);
-    sweep_clips(&mut store);
-    drop(store);
-    for track in ended_emotes {
-        release_replicated_animation(lua, &track)?;
-    }
-    drain_retired_signals(lua);
-    content_status::decoded(lua, ctx, decoded_assets)?;
-    for (sound_id, event_name, args, playing_update, pos_update, loaded_duration) in sound_events {
-        if let Some(duration) = loaded_duration {
-            let _ = world::set_engine_property(ctx, &sound_id, "IsLoaded", json!(true), None);
-            let _ = world::set_engine_property(ctx, &sound_id, "TimeLength", json!(duration), None);
-            if lua.app_data_ref::<super::signals::SignalHubRef>().is_some() {
-                world::emit_property_changed(lua, ctx, &sound_id, "IsLoaded")?;
-                world::emit_property_changed(lua, ctx, &sound_id, "TimeLength")?;
-            }
-        }
-        sync_sound_feedback(lua, ctx, &sound_id, playing_update, pos_update)?;
-        if !event_name.is_empty() {
-            playback_event(lua, ctx, &sound_id, event_name, args)?;
-        }
-    }
-    animation_poses::step(lua, ctx)?;
-    animation_fetch::step(lua)?;
-    Ok(())
+    Ok(ended_emotes)
 }
 
 #[cfg(test)]

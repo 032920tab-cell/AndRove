@@ -87,6 +87,15 @@ fn generate(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<Valu
 }
 
 pub(super) fn install(ctx: &WorldRef) {
+    local_methods(
+        ctx,
+        "Rove.Catalog",
+        include_str!("catalog.luau"),
+        &[
+            ("AnimationClipProvider", &["GetAnimationsAsync"]),
+            ("KeyframeSequenceProvider", &["GetAnimationsAsync"]),
+        ],
+    );
     world::register_class_keyed_getter(ctx, "Humanoid", "ApplyAvatarRulesAsync", avatar_rules);
     local_methods(
         ctx,
@@ -504,7 +513,7 @@ fn local_methods(ctx: &WorldRef, slot: &'static str, source: &'static str, group
 const STATE: &str = "Rove.Engine.InstanceState";
 struct Stateful;
 pub(super) fn forget(lua: &Lua, id: &str) {
-    super::editable::forget_projection(lua,id);
+    super::editable::forget_projection(lua, id);
     if lua.app_data_ref::<Stateful>().is_some() {
         if let Ok(objects) = lua.named_registry_value::<Table>(STATE) {
             let _ = objects.raw_remove(id);

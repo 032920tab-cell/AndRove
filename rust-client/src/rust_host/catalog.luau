@@ -51,6 +51,10 @@ end
 local function matches(value,kind)
     return value==kind or value==kind.Name or value==kind.Value
 end
+function M.GetAnimationsAsync(_,user)
+    local id=if typeof(user)=="User" then user.UserId else user
+    return pages("InventoryPages",read("animations",positive(id)) or {})
+end
 function M.GetAlliesAsync(_,id) return pages("StandardPages",read("allies",positive(id)) or {}) end
 function M.GetEnemiesAsync(_,id) return pages("StandardPages",read("enemies",positive(id)) or {}) end
 function M.GetBundleDetailsAsync(_,id) return required(read("bundles",positive(id))) end

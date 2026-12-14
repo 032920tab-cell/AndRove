@@ -16,6 +16,7 @@ struct Pending {
     thread: Option<mlua::Thread>,
     deadline: Instant,
     builder: Option<animation_tree::Builder>,
+    evaluator: bool,
 }
 #[derive(Default)]
 struct State {
@@ -32,7 +33,7 @@ fn state(lua: &Lua) -> StateRef {
     state
 }
 
-fn getter(lua: &Lua, ctx: &WorldRef, id: &str, class: &str) -> mlua::Result<Option<Value>> {
+fn getter(lua: &Lua, ctx: &WorldRef, id: &str, class: &str, evaluator: bool) -> mlua::Result<Option<Value>> {
     if !world::is_a(ctx, id, class) {
         return Ok(None);
     }
@@ -64,7 +65,7 @@ fn getter(lua: &Lua, ctx: &WorldRef, id: &str, class: &str) -> mlua::Result<Opti
         }
         let requested = {
             let mut store = ensure_store(lua);
-            if sequence_only && store.local_graphs.contains_key(&reference) {
+            if (sequence_only || evaluator) && store.local_graphs.contains_key(&reference) {
                 return Err(err("Expected a keyframe sequence, got an animation graph"));
             }
             if let Some(failure) = store.animation_errors.get(&reference) {
@@ -83,6 +84,7 @@ fn getter(lua: &Lua, ctx: &WorldRef, id: &str, class: &str) -> mlua::Result<Opti
             thread: Some(thread),
             deadline: Instant::now() + Duration::from_secs(60),
             builder: None,
+            evaluator,
         });
         Ok(())
     })?;
@@ -102,13 +104,17 @@ fn getter(lua: &Lua, ctx: &WorldRef, id: &str, class: &str) -> mlua::Result<Opti
     )))
 }
 fn get_clip(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
-    getter(lua, ctx, id, "AnimationClipProvider")
+    getter(lua, ctx, id, "AnimationClipProvider", false)
+}
+fn get_evaluator(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
+    getter(lua, ctx, id, "AnimationClipProvider", true)
 }
 fn get_sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
-    getter(lua, ctx, id, "KeyframeSequenceProvider")
+    getter(lua, ctx, id, "KeyframeSequenceProvider", false)
 }
 pub(super) fn install(ctx: &WorldRef) {
     world::register_getter(ctx, "GetAnimationClipAsync", get_clip);
+    world::register_getter(ctx, "GetClipEvaluatorAsync", get_evaluator);
     world::register_getter(ctx, "GetKeyframeSequenceAsync", get_sequence);
 }
 
@@ -190,6 +196,13 @@ pub(super) fn step(lua: &Lua) -> mlua::Result<()> {
                 } else if let Some(failure) = failure {
                     fail(lua, &mut pending, &failure)?;
                 } else if let Some(clip) = clip {
+                    if pending.evaluator {
+                        let evaluator = animation_evaluation::evaluator(lua, clip)?;
+                        scheduler::resume(lua, pending.thread.take().unwrap(),
+                            MultiValue::from_vec(vec![Value::Boolean(true), evaluator]))?;
+                        waiting = 0;
+                        continue;
+                    }
                     match animation_tree::Builder::new(clip) {
                         Ok(builder) => pending.builder = Some(builder),
                         Err(error) => fail(lua, &mut pending, &error.to_string())?,
