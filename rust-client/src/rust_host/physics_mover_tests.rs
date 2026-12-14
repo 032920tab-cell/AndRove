@@ -35,6 +35,82 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn legacy_velocity_respects_gain_mass_and_lift_budget() {
+    run(r#"
+        workspace.Gravity = 60
+        local m = Instance.new("BodyVelocity",p)
+        m.Velocity = v(10,10,0)
+        m.MaxForce = v(1e6,480,0)
+        m.P = 0
+        step()
+        near(p.AssemblyLinearVelocity,v(0,-1,0))
+        m.P = 48
+        step()
+        near(p.AssemblyLinearVelocity,v(1,-1,0))
+        workspace.Gravity = 0
+        p.Size = v(100,100,100)
+        p.AssemblyLinearVelocity = v(0,0,0)
+        m.P = 1e9
+        m.MaxForce = v(1e7,0,0)
+        step()
+        near(p.AssemblyLinearVelocity,v(1/6,0,0))
+    "#);
+}
+
+#[test]
+fn legacy_position_reports_applied_force_with_gravity_and_weld_offset() {
+    run(r#"
+        local q = body(2)
+        p.RootPriority = 100
+        local weld = Instance.new("WeldConstraint",p)
+        weld.Part0,weld.Part1 = p,q
+        local m = Instance.new("BodyPosition",q)
+        near(m:GetLastForce(),v(0,0,0))
+        m.Position = q.Position
+        step()
+        near(m:lastForce(),v(0,0,0))
+        workspace.Gravity = 60
+        m.Position = v(20,100,20)
+        m.MaxForce = v(960,480,0)
+        step()
+        near(m:GetLastForce(),v(960,480,0))
+        near(p.AssemblyLinearVelocity,v(1,-.5,0))
+        m.MaxForce = v(0,0,0)
+        step()
+        near(m:lastForce(),v(0,0,0))
+        near(p.AssemblyLinearVelocity,v(1,-1.5,0))
+    "#);
+}
+
+#[test]
+fn legacy_position_notifies_once_per_target_at_point_one_stud() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 0
+        local p = Instance.new("Part",workspace)
+        p.CFrame = CFrame.new(0,50,0)
+        local m = Instance.new("BodyPosition",p)
+        m.MaxForce = Vector3.zero
+        count = 0
+        m.ReachedTarget:Connect(function() count += 1 end)
+        local function target(x)
+            m.Position = Vector3.new(x,50,0)
+            workspace:StepPhysics(1/60)
+            workspace:StepPhysics(1/60)
+        end
+        target(.11)
+        target(.09)
+        m.P = 42
+        workspace:StepPhysics(1/60)
+        target(-.05)
+        m.Position = Vector3.new(10,50,0)
+        target(-.05)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 2, 1. / 60.);
+    lua.load("assert(count == 3, count)").exec().unwrap();
+}
+
+#[test]
 fn legacy_angular_velocity_respects_gain_and_world_torque_caps() {
     run(r#"
         local m = Instance.new("BodyAngularVelocity",p)

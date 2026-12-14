@@ -382,6 +382,22 @@ pub(super) fn solve(bodies: &mut [SimulatedAssembly], h: f64) {
         for k in 0..bodies[i].movers.len() {
             let body = &bodies[i];
             let (d, angular) = match &body.movers[k] {
+                MoverSpec::BodyVelocity { velocity, max_force, p } => {
+                    // Limit proportional feedback to the impulse needed to reach
+                    // the target this step. Even high gains must respect MaxForce.
+                    let scale = h / body.mass;
+                    let gain = (p * scale).min(1.);
+                    bodies[i].lin_vel = std::array::from_fn(|axis| {
+                        let limit = max_force[axis].max(0.) * scale;
+                        let v = body.lin_vel[axis];
+                        v + ((velocity[axis] - v) * gain).clamp(-limit, limit)
+                    });
+                    continue;
+                }
+                MoverSpec::BodyPosition(s) => {
+                    bodies[i].lin_vel = s.solve(body, h);
+                    continue;
+                }
                 MoverSpec::AlignOrientation(d) => {
                     if let Some((other, target, cap)) = d.command(bodies, i, h) {
                         physics_angular::drive(bodies, i, other, target, cap);

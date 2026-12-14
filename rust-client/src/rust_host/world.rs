@@ -6021,6 +6021,9 @@ fn set_property_value_watched(
     if character_property {
         super::player_lifecycle::local_character(lua, ctx, id, old_value.as_ref(), &value)?;
     } else if changed && key != "Parent" {
+        if key == "Position" && class.as_deref() == Some("BodyPosition") {
+            super::frame_phases::local_physics::position_goal_changed(lua, ctx, id);
+        }
         live_collections::refresh(lua, ctx)?;
         derived_changed(lua, true)?;
         emit_property_changed(lua, ctx, id, key)?;

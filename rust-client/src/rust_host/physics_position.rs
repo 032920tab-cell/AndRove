@@ -1,0 +1,118 @@
+//! Legacy position servo. Keep telemetry outside the replicated property map.
+use super::*;
+
+#[derive(Clone)]
+pub(super) struct Servo {
+    pub id: String,
+    pub goal: [f64; 3],
+    pub offset: [f64; 3],
+    pub limits: [f64; 3],
+    pub p: f64,
+    pub d: f64,
+    pub force: Cell<[f64; 3]>,
+    pub arrived: Cell<bool>,
+}
+
+#[derive(Default)]
+pub(super) struct Record {
+    pub goal: Option<[f64; 3]>,
+    force: [f64; 3],
+}
+
+impl Servo {
+    fn error(&self, body: &SimulatedAssembly) -> [f64; 3] {
+        sub3(
+            self.goal,
+            add3(body.pos, mul_mat_vec(&body.rot, self.offset)),
+        )
+    }
+
+    pub(super) fn solve(&self, body: &SimulatedAssembly, h: f64) -> [f64; 3] {
+        // Implicit spring/damper, including gravity and external impulses.
+        // Measure the parent part's position even when it isn't the root.
+        let arm = sub3(
+            mul_mat_vec(&body.rot, self.offset),
+            sub3(body.center(), body.pos),
+        );
+        let speed = add3(body.lin_vel, cross3(body.ang_vel, arm));
+        let damping = self.d + self.p * h;
+        let request = sub3(scale3(self.error(body), self.p), scale3(speed, damping));
+        let factor = body.mass / (body.mass + damping * h);
+        let force = std::array::from_fn(|i| {
+            let cap = self.limits[i].max(0.);
+            (request[i] * factor).clamp(-cap, cap)
+        });
+        self.force.set(force);
+        add3(body.lin_vel, scale3(force, h / body.mass))
+    }
+}
+
+pub(super) fn observe(bodies: &[SimulatedAssembly]) {
+    for body in bodies {
+        for mover in &body.movers {
+            if let MoverSpec::BodyPosition(s) = mover {
+                if !s.arrived.get() && len3(s.error(body)) <= 0.1 {
+                    s.arrived.set(true);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn publish(
+    lua: &Lua,
+    ctx: &world::WorldRef,
+    state: &Rc<RefCell<LocalPhysicsState>>,
+    bodies: &[SimulatedAssembly],
+) -> mlua::Result<()> {
+    let mut events = Vec::new();
+    {
+        let mut st = state.borrow_mut();
+        let w = ctx.borrow();
+        st.positions.retain(|id, _| w.nodes.is_live(id));
+        for body in bodies {
+            for mover in &body.movers {
+                let MoverSpec::BodyPosition(s) = mover else {
+                    continue;
+                };
+                if !w.nodes.is_live(&s.id) {
+                    continue;
+                }
+                let record = match st.positions.get_mut(&s.id) {
+                    Some(r) => r,
+                    None => st.positions.entry(s.id.clone()).or_default(),
+                };
+                record.force = s.force.get();
+                if record.goal != Some(s.goal) {
+                    record.goal = None;
+                    if s.arrived.get() {
+                        record.goal = Some(s.goal);
+                        events.push(&s.id);
+                    }
+                }
+            }
+        }
+    }
+    for id in events {
+        signals::fire(lua, ctx, id, "ReachedTarget", MultiValue::new())?;
+    }
+    Ok(())
+}
+
+pub(super) fn install(ctx: &world::WorldRef) {
+    for key in ["GetLastForce", "lastForce"] {
+        world::register_method(ctx, "BodyPosition", key, |lua, ctx, id, _| {
+            let state = ensure_state(lua);
+            let st = state.borrow();
+            let force = st
+                .positions
+                .get(id)
+                .filter(|_| st.world_uid == ctx.borrow().uid)
+                .map_or([0.; 3], |r| r.force);
+            let [x, y, z] = force.map(|v| v as f32);
+            Ok(MultiValue::from_vec(vec![Value::Vector(
+                mlua::Vector::new(x, y, z),
+            )]))
+        });
+    }
+}

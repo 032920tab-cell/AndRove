@@ -22,6 +22,8 @@ use std::{
 
 #[path = "physics_angular.rs"]
 mod physics_angular;
+#[path = "physics_position.rs"]
+mod position;
 #[path = "physics_align.rs"]
 mod align;
 #[path = "physics_orientation.rs"]
@@ -152,6 +154,7 @@ struct HumanoidController {
 
 #[derive(Default)]
 struct LocalPhysicsState {
+    positions: HashMap<String, position::Record>,
     workspace_time: f64,
     full_gravity_enabled: bool,
     world_uid: u64,
@@ -747,6 +750,7 @@ impl LocalPhysicsState {
         // occupy the same Rc, so identify it by uid, not address.
         install_world(ctx);
         self.world_uid = uid;
+        self.positions.clear();
         self.workspace_time = 0.;
         self.initial_scan_done = false;
         self.paused_activity = false;
@@ -831,6 +835,7 @@ pub(crate) fn install_world(ctx: &world::WorldRef) {
         world::register_method(ctx, "WorldRoot", "StepPhysics", step_physics_method);
         world::register_method(ctx, "BasePart", "BindToCollisionSummaries", summaries::bind);
         buoyancy_sensor::install(ctx);
+        position::install(ctx);
         air::install(ctx);
         world::register_class_keyed_getter(ctx, "CylindricalConstraint", "WorldRotationAxis", cylinder::world_axis);
     }
@@ -936,6 +941,17 @@ fn step_physics_method(
         filter_parts.as_ref(),
     )?;
     Ok(MultiValue::new())
+}
+
+pub(crate) fn position_goal_changed(lua: &Lua, ctx: &world::WorldRef, id: &str) {
+    if let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() {
+        let mut st = state.0.borrow_mut();
+        if st.world_uid == ctx.borrow().uid {
+            if let Some(record) = st.positions.get_mut(id) {
+                record.goal = None;
+            }
+        }
+    }
 }
 
 fn ensure_state(lua: &Lua) -> Rc<RefCell<LocalPhysicsState>> {
@@ -2110,13 +2126,9 @@ enum MoverSpec {
     BodyVelocity {
         velocity: [f64; 3],
         max_force: [f64; 3],
-    },
-    BodyPosition {
-        position: [f64; 3],
-        max_force: [f64; 3],
         p: f64,
-        d: f64,
     },
+    BodyPosition(Box<position::Servo>),
     BodyGyro {
         target_rot: [f64; 9],
         max_torque: [f64; 3],
@@ -2299,6 +2311,7 @@ fn run_simulation(
     let mut joints = Vec::new();
     let mut no_collide: HashMap<String, HashSet<String>> = HashMap::new();
     let mut mech_woken_parts = HashSet::<String>::new();
+    let mut has_positions = false;
 
     for (id, cls) in &scan.controls {
         let cls = *cls;
@@ -2312,7 +2325,9 @@ fn run_simulation(
             };
             if !(server_owned && local_rev == 0) {
                 if let Some((target_part, spec)) = build_mover_spec(ctx, id, cls, |p| root_set.contains_key(p)) {
-                    has_drives |= matches!(spec, MoverSpec::LinearVelocity(_) | MoverSpec::AngularVelocity(_)
+                    has_positions |= matches!(spec, MoverSpec::BodyPosition(_));
+                    has_drives |= has_positions || matches!(spec, MoverSpec::BodyVelocity { .. }
+                        | MoverSpec::LinearVelocity(_) | MoverSpec::AngularVelocity(_)
                         | MoverSpec::AlignPosition(_) | MoverSpec::AlignOrientation(_));
                     if let Some(drive) = spec.frame() {
                         drive_references += usize::from(drive.has_reference());
@@ -2974,6 +2989,9 @@ fn run_simulation(
             project_mechanical_constraint(mc, &mut assemblies);
         }
         physics_socket::settle(&mech_constraints, &linked_sockets, &mut assemblies);
+        if has_positions {
+            position::observe(&assemblies);
+        }
         swept_trigger_contacts(
             ctx, &assemblies, &scene, &passive, &mut substep_contacts, &mut blocks,
         );
@@ -3179,6 +3197,9 @@ fn run_simulation(
     }
 
     // Evaluate `.Touched` and `.TouchEnded` signals for active assemblies & tracked overlaps.
+    if has_positions || !state_rc.borrow().positions.is_empty() {
+        position::publish(lua, ctx, state_rc, &assemblies)?;
+    }
     if let Some(frame) = blocks.summaries.take() {
         frame.flush(lua)?;
     }
@@ -3344,7 +3365,6 @@ fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity
     if asm.walk.is_some() {
         return;
     }
-    let mut suppress_gravity_y = asm.humanoid_flying;
     let mut has_horiz_mover = false;
 
     // 1. Apply Humanoid horizontal controller if present and not overridden by Physics state.
@@ -3359,52 +3379,11 @@ fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity
     // 2. Apply Legacy BodyMovers & Modern Constraints.
     for mover in &asm.movers {
         match mover {
-            MoverSpec::BodyVelocity {
-                velocity,
-                max_force,
-            } => {
-                for axis in 0..3 {
-                    let mf = max_force[axis];
-                    if mf <= 0.0 {
-                        continue;
-                    }
-                    if axis != 1 {
-                        has_horiz_mover = true;
-                    } else if mf >= asm.mass * gravity {
-                        suppress_gravity_y = true;
-                    }
-                    let max_dv = (mf / asm.mass) * h;
-                    let diff = velocity[axis] - asm.lin_vel[axis];
-                    if max_dv >= diff.abs() || mf >= 1.0e7 {
-                        asm.lin_vel[axis] = velocity[axis];
-                    } else {
-                        asm.lin_vel[axis] += diff.signum() * max_dv;
-                    }
-                }
+            MoverSpec::BodyVelocity { max_force, .. } => {
+                has_horiz_mover |= max_force[0] > 0. || max_force[2] > 0.;
             }
-            MoverSpec::BodyPosition {
-                position,
-                max_force,
-                p,
-                d,
-            } => {
-                let kp = (p * 0.025).clamp(1.0, 400.0);
-                let kd = (d * 0.02).clamp(2.0, 80.0);
-                for axis in 0..3 {
-                    let mf = max_force[axis];
-                    if mf <= 0.0 {
-                        continue;
-                    }
-                    if axis != 1 {
-                        has_horiz_mover = true;
-                    } else if mf >= asm.mass * gravity {
-                        suppress_gravity_y = true;
-                    }
-                    let err_pos = position[axis] - asm.pos[axis];
-                    let max_a = (mf / asm.mass).min(1.0e5);
-                    let accel = (kp * err_pos - kd * asm.lin_vel[axis]).clamp(-max_a, max_a);
-                    asm.lin_vel[axis] += accel * h;
-                }
+            MoverSpec::BodyPosition(s) => {
+                has_horiz_mover |= (s.p > 0. || s.d > 0.) && (s.limits[0] > 0. || s.limits[2] > 0.);
             }
             MoverSpec::BodyGyro { target_rot, max_torque, p, d } => {
                 let error = slider::rotation_error(&asm.rot, target_rot)
@@ -3440,8 +3419,8 @@ fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity
         }
     }
 
-    // 3. Apply Gravity unless suppressed (Flying or high-authority vertical mover).
-    if !suppress_gravity_y {
+    // Gravity is an external force; servos must spend their force budget against it.
+    if !asm.humanoid_flying {
         asm.lin_vel[1] -= gravity * h;
     }
 
@@ -5031,27 +5010,26 @@ fn build_mover_spec(
                 if max_force.iter().all(|f| *f <= 0.0) {
                     return None;
                 }
+                let p = read_number(ctx, id, "P").unwrap_or(1250.);
+                if p <= 0. {
+                    return None;
+                }
                 MoverSpec::BodyVelocity {
+                    p,
                     velocity,
                     max_force,
                 }
             }
-            "BodyPosition" => {
-                let position = read_vec3_prop(ctx, id, "Position").unwrap_or([0.0, 50.0, 0.0]);
-                let max_force =
-                    read_vec3_allow_inf(ctx, id, "MaxForce").unwrap_or([4000.0, 4000.0, 4000.0]);
-                if max_force.iter().all(|f| *f <= 0.0) {
-                    return None;
-                }
-                let p = read_number(ctx, id, "P").unwrap_or(10_000.0);
-                let d = read_number(ctx, id, "D").unwrap_or(1_250.0);
-                MoverSpec::BodyPosition {
-                    position,
-                    max_force,
-                    p,
-                    d,
-                }
-            }
+            "BodyPosition" => MoverSpec::BodyPosition(Box::new(position::Servo {
+                id: id.to_owned(),
+                goal: read_vec3_prop(ctx, id, "Position").unwrap_or([0., 50., 0.]),
+                offset: [0.; 3],
+                limits: read_vec3_allow_inf(ctx, id, "MaxForce").unwrap_or([4000.; 3]),
+                p: read_number(ctx, id, "P").unwrap_or(10000.).max(0.),
+                d: read_number(ctx, id, "D").unwrap_or(1250.).max(0.),
+                force: Cell::default(),
+                arrived: Cell::default(),
+            })),
             "BodyGyro" => {
                 let (_, target_rot) =
                     read_cframe_prop(ctx, id, "CFrame").unwrap_or(([0.0; 3], IDENTITY_ROT));

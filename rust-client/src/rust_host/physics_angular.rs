@@ -155,6 +155,7 @@ impl MoverSpec {
                 }
             }
             Self::Torque { frame, .. } => frame.rebase(&r),
+            Self::BodyPosition(s) => s.offset = p,
             Self::AlignPosition(d) => {
                 position(&mut d.offset);
                 d.rotation = mul_mat(&r, &d.rotation);
