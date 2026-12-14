@@ -883,13 +883,15 @@ impl Vm {
         self.nodes_pruned += pruned as u64;
     }
 
-    /// Every few seconds, forget destroyed instances no Luau handle in this VM
+    /// Every few seconds (at most once per second during large bursts),
+    /// forget destroyed instances no Luau handle in this VM
     /// still holds (the instance cache keeps its handles weakly, so a handle a
     /// script dropped is gone after the next collection). A script that keeps a
     /// destroyed instance can still read it, as on Roblox.
     fn forget_unreachable_destroyed(&mut self, now: Instant) {
         const EVERY: Duration = Duration::from_secs(5);
-        if now.duration_since(self.last_destroyed_sweep) < EVERY {
+        let periodic = now.duration_since(self.last_destroyed_sweep) >= EVERY;
+        if !super::gc_pacing::native_sweep_due(&self.lua, self.world.borrow().nodes.len(), periodic) {
             return;
         }
         self.last_destroyed_sweep = now;

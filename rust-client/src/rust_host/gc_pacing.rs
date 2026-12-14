@@ -46,6 +46,7 @@ struct Pacing {
     last: Instant,
     credit: Duration,
     removed: usize,
+    since_native_sweep: usize,
     last_bulk: Option<Instant>,
     bulk_cycles: u8,
 }
@@ -56,8 +57,21 @@ pub(crate) fn note_removed(lua: &Lua, count: usize) {
     if count != 0 {
         if let Some(mut pacing) = lua.app_data_mut::<Pacing>() {
             pacing.removed = pacing.removed.saturating_add(count);
+            pacing.since_native_sweep = pacing.since_native_sweep.saturating_add(count);
         }
     }
+}
+
+/// Native rigs and fragments are far heavier than their weak Luau handles.
+/// Reuse the removal notification rather than scanning the node table to
+/// decide when enough churn has accumulated for another native sweep.
+pub(super) fn native_sweep_due(lua: &Lua, records: usize, periodic: bool) -> bool {
+    let Some(mut pacing) = lua.app_data_mut::<Pacing>() else { return periodic };
+    if !periodic && pacing.since_native_sweep < 4096.max(records / 8) {
+        return false;
+    }
+    pacing.since_native_sweep = 0;
+    true
 }
 
 struct Settings {
@@ -98,6 +112,7 @@ pub(crate) fn configure(lua: &Lua) {
         last: Instant::now(),
         credit: Duration::ZERO,
         removed: 0,
+        since_native_sweep: 0,
         last_bulk: None,
         bulk_cycles: 0,
     });

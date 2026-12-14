@@ -793,6 +793,47 @@ fn loggers_and_prompt_holds_answer_as_roblox_does() {
 }
 
 #[test]
+fn local_rig_churn_sweeps_unreachable_nodes_early_and_preserves_held_handles() {
+    let mut session = Session::new();
+    command(&mut session, json!({"op":"init","memory_mb":64,"snapshot":{
+        "version":1,"sequence":0,"services":{"Workspace":"ws"},"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}}
+        ]}}));
+    let vm = session.vm.as_mut().unwrap();
+    vm.lua.load(r#"
+        local template=Instance.new("Model")
+        for i=1,64 do
+            local p=Instance.new("Part",template)
+            p.Name="Limb"..tostring(i)
+        end
+        function churn(n)
+            for i=1,n do
+                local r=template:Clone()
+                held=held or r.Limb1
+                r:Destroy()
+            end
+        end
+        churn(8)
+    "#).exec().unwrap();
+    let base = Instant::now();
+    vm.last_destroyed_sweep=base;
+    vm.lua.gc_collect().unwrap();
+    vm.forget_unreachable_destroyed(base+Duration::from_secs(1));
+    assert_eq!(vm.destroyed_forgotten,0);
+    vm.lua.load("churn(56)").exec().unwrap();
+    vm.lua.gc_collect().unwrap();
+    vm.forget_unreachable_destroyed(base+Duration::from_secs(2));
+    assert_eq!(vm.destroyed_forgotten,64*65-1);
+    vm.lua.load("assert(held.Name=='Limb1' and not held.Parent); churn(1)").exec().unwrap();
+    vm.lua.gc_collect().unwrap();
+    vm.forget_unreachable_destroyed(base+Duration::from_secs(3));
+    assert_eq!(vm.destroyed_forgotten,64*65-1);
+    vm.forget_unreachable_destroyed(base+Duration::from_secs(8));
+    assert_eq!(vm.destroyed_forgotten,65*65-1);
+}
+
+#[test]
 fn destroyed_instances_nothing_references_are_forgotten_over_a_long_session() {
     // A server that loads and removes a map every round (MM2, Natural Disaster
     // Survival) used to leave every removed instance in the world for the rest
