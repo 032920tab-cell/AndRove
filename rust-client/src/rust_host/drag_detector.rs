@@ -67,15 +67,20 @@ fn restart(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> mlua::Result<M
         .filter(|active| active.id == id)
         .cloned();
     if let Some(active) = active {
-        let start = driver(lua)?.get::<Function>("start")?;
-        let hit = active.start.get::<Value>("hit")?;
-        let next = start.call::<mlua::Table>((
-            world::instance(lua, ctx, id)?,
-            active.last_ray,
-            active.last_view,
-            hit,
-            active.switch,
-        ))?;
+        if !enabled(ctx, id)
+            || ctx.borrow().nodes.live_parent(id).as_deref() != Some(active.target.as_str())
+        {
+            finish(lua, ctx)?;
+            return Ok(MultiValue::new());
+        }
+        let next = driver(lua)?
+            .get::<Function>("restart")?
+            .call::<mlua::Table>((
+                active.start,
+                active.last_ray,
+                active.last_view,
+                active.switch,
+            ))?;
         if let Some(a) = s.borrow_mut().drag.as_mut().filter(|a| a.id == id) {
             a.start = next;
         }
@@ -116,6 +121,20 @@ fn enabled(ctx: &WorldRef, id: &str) -> bool {
         && flag(ctx, id, "RunLocally", false)
         && flag(ctx, id, "Enabled", true)
 }
+fn reach(ctx: &WorldRef, character: &str, hit: [f64; 3]) -> Option<f64> {
+    let root = ctx
+        .borrow()
+        .first_child_named(character, "HumanoidRootPart")
+        .or_else(|| world::ref_id(&world::get_property(ctx, character, "PrimaryPart").ok()?))?;
+    let p = world::get_property(ctx, &root, "Position").ok()?;
+    let xyz = &p["$vector3"];
+    Some(
+        (hit[0] - xyz[0].as_f64()?)
+            .hypot(hit[1] - xyz[1].as_f64()?)
+            .hypot(hit[2] - xyz[2].as_f64()?),
+    )
+}
+
 fn detector(ctx: &WorldRef, part: &str, distance: f64) -> Option<(String, String)> {
     let mut id = part.to_owned();
     for _ in 0..128 {
@@ -262,10 +281,26 @@ pub(super) fn dispatch(
         else {
             return Ok(());
         };
-        let Some(pick) = geometry::pick_ray(ctx, &ws, origin, dir, MOUSE_RAY_LENGTH, &[])? else {
+        let character = world::get_property(ctx, &player, "Character")
+            .ok()
+            .and_then(|v| world::ref_id(&v));
+        let Some(pick) = geometry::pick_ray(
+            ctx,
+            &ws,
+            origin,
+            dir,
+            MOUSE_RAY_LENGTH,
+            character.as_slice(),
+        )?
+        else {
             return Ok(());
         };
-        let Some((id, target)) = detector(ctx, &pick.id, pick.distance) else {
+        let point = std::array::from_fn(|k| origin[k] + dir[k] * pick.distance);
+        let distance = character
+            .as_deref()
+            .and_then(|c| reach(ctx, c, point))
+            .unwrap_or(pick.distance);
+        let Some((id, target)) = detector(ctx, &pick.id, distance) else {
             return Ok(());
         };
         let user = world::instance(lua, ctx, &player)?;
@@ -288,13 +323,7 @@ pub(super) fn dispatch(
             _ => return Ok(()),
         }
         let switch = mode_switch(lua, ctx, &id)?;
-        let hit = values::from_json(
-            lua,
-            &mouse_look_frame(
-                std::array::from_fn(|k| origin[k] + dir[k] * pick.distance),
-                dir,
-            ),
-        )?;
+        let hit = values::from_json(lua, &mouse_look_frame(point, dir))?;
         let start = driver(lua)?
             .get::<Function>("start")?
             .call::<mlua::Table>((

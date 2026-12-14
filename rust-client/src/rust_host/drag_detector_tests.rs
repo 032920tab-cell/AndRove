@@ -112,6 +112,32 @@ fn scriptable_drag_hit_permission_constraints_and_disconnect() {
 }
 
 #[test]
+fn rebase_constrained_drag_and_measure_reach_from_the_character() {
+    let f = Fixture::new();
+    f.run(
+        r#"
+        character=Instance.new("Model",workspace)
+        user.Character=character
+        root=Instance.new("Part",character)
+        root.Name="HumanoidRootPart";root.Anchored=true
+        root.CFrame=CFrame.new(60,0,-5)
+        dd.MaxActivationDistance=10
+        dd.DragStyle=Enum.DragDetectorDragStyle.TranslateViewPlane
+    "#,
+    );
+    f.send("begin", "MouseButton1", 400.);
+    f.send("end", "MouseButton1", 400.);
+    f.run("assert(events=='');dd.MaxActivationDistance=5;root.CFrame=CFrame.new(0,0,-5)");
+    f.send("begin", "MouseButton1", 400.);
+    f.run("assert(events=='s',events);dd.MinDragTranslation=Vector3.new(-1,0,0);dd.MaxDragTranslation=Vector3.new(1,0,0)");
+    f.send("change", "MouseMovement", 650.);
+    f.run("assert(part.Position.X==1);dd.MinDragTranslation=Vector3.zero;dd.MaxDragTranslation=Vector3.zero;dd:RestartDrag()");
+    f.send("change", "MouseMovement", 650.);
+    f.run("assert(math.abs(part.Position.X-1)<.001,tostring(part.Position))");
+    f.send("end", "MouseButton1", 650.);
+}
+
+#[test]
 fn drag_reference_follows_moving_attachment_and_holds_physical_target() {
     let f = Fixture::new();
     f.run(

@@ -25,6 +25,15 @@ function M.start(dd, ray, view, hit, switch)
     return s
 end
 
+function M.restart(s,ray,view,switch)
+    local attached=s.dd.Parent:GetPivot()*s.pivot:ToObjectSpace(s.hit)
+    -- Rebase against the current cursor, even when a constraint or custom
+    -- response left the original grab point far from it.
+    local projected=plane(ray,attached.Position,view.LookVector)
+    local hit=if projected then CFrame.new(projected)*attached.Rotation else attached
+    return M.start(s.dd,ray,view,hit,switch)
+end
+
 function M.propose(s, ray, view, switch, styleFn)
     local dd, p, axis = s.dd, s.pivot, s.axis
     local ref = reference(s)
@@ -101,7 +110,7 @@ function M.apply(s, frame, dt)
         local v, w = part.AssemblyLinearVelocity, part.AssemblyAngularVelocity
         part.AssemblyLinearVelocity = v + limit(velocity-v, math.max(0,dd.MaxForce)*dt/mass)
         part.AssemblyAngularVelocity = w + limit(spin*angle*gain-w, math.max(0,dd.MaxTorque)*dt/mass)
-    else
+    elseif not dt or target:GetPivot()~=desired then
         target:PivotTo(desired)
     end
 end
