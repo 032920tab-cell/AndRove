@@ -7136,6 +7136,18 @@ fn is_live_descendant_of(world: &world::World, node_id: &str, ancestor_id: &str)
     false
 }
 
+// The configured cap is only a startup estimate. Once a frame completes,
+// use its elapsed simulation interval, including deferred scheduler polls.
+fn frame_rate(lua: &Lua, ctx: &WorldRef, frame: Option<&super::frame_phases::FrameStats>) -> f64 {
+    if let Some(stats) = frame {
+        return stats.frame.recip();
+    }
+    with_workspace_runtime_state(lua, ctx, |state| state.fps_getter.clone())
+        .and_then(|func| func.call::<f64>(()).ok())
+        .filter(|&cap| cap.is_finite() && cap > 0.0)
+        .unwrap_or(60.0)
+}
+
 fn workspace_method(
     lua: &Lua,
     ctx: &WorldRef,
@@ -7167,11 +7179,8 @@ fn workspace_method(
             out.push_back(Value::Number(now_secs));
         }
         "GetRealPhysicsFPS" => {
-            let fps_fn = with_workspace_runtime_state(lua, ctx, |state| state.fps_getter.clone());
-            let fps = fps_fn
-                .and_then(|func| func.call::<f64>(()).ok())
-                .filter(|&cap| cap.is_finite() && cap > 0.0)
-                .unwrap_or(60.0);
+            let frame = super::frame_phases::last_frame(lua, ctx);
+            let fps = frame_rate(lua, ctx, frame.as_ref());
             out.push_back(Value::Number(fps));
         }
         "GetNumAwakeParts" => {
@@ -9047,24 +9056,22 @@ fn datamodel_method(
                     "GetJobsInfo takes no arguments".into(),
                 ));
             }
-            let fps_fn = with_workspace_runtime_state(lua, ctx, |state| state.fps_getter.clone());
-            let fps = fps_fn
-                .and_then(|func| func.call::<f64>(()).ok())
-                .filter(|&cap| cap.is_finite() && cap > 0.0)
-                .unwrap_or(60.0);
+            let frame = super::frame_phases::last_frame(lua, ctx);
+            let fps = frame_rate(lua, ctx, frame.as_ref());
+            let times = frame.unwrap_or_default();
             let jobs = [
-                ("WaitingHybridScriptsJob", 0.01f64, fps, 0.0002f64),
-                ("Heartbeat", 0.005f64, fps, 0.0001f64),
-                ("Physics", 0.02f64, fps, 0.0004f64),
-                ("Render", 0.01f64, fps, 0.0002f64),
+                ("WaitingHybridScriptsJob", times.scripts),
+                ("Heartbeat", times.heartbeat),
+                ("Physics", times.physics),
+                ("Render", times.render),
             ];
             let list = lua.create_table_with_capacity(jobs.len(), 0)?;
-            for (idx, (name, duty_cycle, steps_per_sec, step_time)) in jobs.into_iter().enumerate()
+            for (idx, (name, step_time)) in jobs.into_iter().enumerate()
             {
                 let row = lua.create_table_with_capacity(0, 4)?;
                 row.raw_set("Name", name)?;
-                row.raw_set("DutyCycle", duty_cycle)?;
-                row.raw_set("StepsPerSecond", steps_per_sec)?;
+                row.raw_set("DutyCycle", step_time * fps)?;
+                row.raw_set("StepsPerSecond", fps)?;
                 row.raw_set("StepTime", step_time)?;
                 list.raw_set(idx + 1, row)?;
             }

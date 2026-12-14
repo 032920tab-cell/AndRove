@@ -210,6 +210,38 @@ fn current_camera_is_replaced_a_frame_after_nil_or_destroy() {
 }
 
 #[test]
+fn physics_rate_and_jobs_follow_completed_frames_not_scheduler_polls() {
+    let (lua, ctx, sched) = setup();
+    let step = |dt| {
+        let report = super::frame_phases::step(
+            &lua, &ctx, &sched, Instant::now(), dt, Duration::from_millis(20),
+        ).unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    };
+    step(0.025);
+    lua.load("setfpscap(100)").exec().unwrap();
+    lua.load("assert(workspace:GetRealPhysicsFPS() == 40)").exec().unwrap();
+    step(0.004);
+    lua.load("assert(workspace:GetRealPhysicsFPS() == 40, 'poll counted as frame')").exec().unwrap();
+    step(0.016);
+    lua.load(r#"
+        local stats = game:GetService("Stats")
+        setfpscap(144)
+        assert(workspace:GetRealPhysicsFPS() == 50)
+        local seen = {}
+        for _, job in game:GetJobsInfo() do
+            assert(job.StepsPerSecond == 50, job.Name)
+            assert(job.StepTime >= 0 and job.DutyCycle >= 0)
+            assert(math.abs(job.DutyCycle - job.StepTime / stats.FrameTime) < 1e-9, job.Name)
+            seen[job.Name] = job.StepTime
+        end
+        assert(seen.Physics == stats.PhysicsStepTime)
+        assert(seen.Heartbeat == stats.HeartbeatTime)
+        assert(seen.WaitingHybridScriptsJob and seen.Render)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn stats_frame_times_are_measured_each_frame() {
     let (lua, ctx, sched) = setup();
     for elapsed in [0.02, 0.015] {

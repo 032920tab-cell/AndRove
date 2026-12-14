@@ -8,10 +8,19 @@ pub(crate) mod character_touch;
 /// and PhysicsStepTime and their *Ms twins. Roblox measures these every frame (a
 /// server read 0.12 ms then 0.11 ms for HeartbeatTime); constants never happen there.
 #[derive(Clone, Copy, Default)]
-struct FrameStats {
-    frame: f64,
-    heartbeat: f64,
-    physics: f64,
+pub(super) struct FrameStats {
+    world_uid: u64,
+    pub(super) frame: f64,
+    pub(super) heartbeat: f64,
+    pub(super) physics: f64,
+    pub(super) scripts: f64,
+    pub(super) render: f64,
+}
+
+pub(super) fn last_frame(lua: &Lua, ctx: &world::WorldRef) -> Option<FrameStats> {
+    let stats = *lua.app_data_ref::<FrameStats>()?;
+    (stats.world_uid == ctx.borrow().uid && stats.frame > 0.0
+        && stats.frame.is_finite() && stats.frame.recip().is_finite()).then_some(stats)
 }
 
 pub(crate) fn install_world(ctx: &world::WorldRef) {
@@ -25,7 +34,7 @@ fn frame_stat(lua: &Lua, ctx: &world::WorldRef, id: &str, key: &str) -> mlua::Re
     if ctx.borrow().nodes.class_name(id) != Some("Stats") {
         return Ok(None);
     }
-    let Some(stats) = lua.app_data_ref::<FrameStats>().map(|s| *s) else {
+    let Some(stats) = last_frame(lua, ctx) else {
         return Ok(None);
     };
     Ok(Some(Value::Number(match key {
@@ -283,9 +292,14 @@ pub(crate) fn step(
     super::pathfinding::refresh(lua, ctx, elapsed)?;
     observe(lua, "derived_properties", stage);
     let stage = Instant::now();
-    fire(&["PostSimulation", "Heartbeat", "PreRender", "RenderStepped"])?;
+    fire(&["PostSimulation", "Heartbeat"])?;
+    // Headless render work is dispatch of the render signals and bindings.
+    // Their queued script execution is charged to the scheduler below.
+    let render_started = Instant::now();
+    fire(&["PreRender", "RenderStepped"])?;
     let bound = scheduler::frame_callback_batch(scheduler, || super::render_steps::replay(lua, elapsed))?;
     note_pre_physics(&bound);
+    let render = render_started.elapsed().as_secs_f64();
     observe(lua, "post_signals", stage);
     let stage = Instant::now();
     let mut result = scheduler::step(
@@ -303,9 +317,12 @@ pub(crate) fn step(
         result.errors.extend(phase.errors);
     }
     lua.set_app_data(FrameStats {
+        world_uid: ctx.borrow().uid,
         frame: elapsed,
         heartbeat: frame_started.elapsed().as_secs_f64(),
         physics: physics_time,
+        scripts: result.execution_time.as_secs_f64(),
+        render,
     });
     lua.set_app_data(FrameAdmission { callbacks: callbacks.into_inner(), elapsed: 0.0, credit });
     Ok(result)
