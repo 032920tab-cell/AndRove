@@ -2163,6 +2163,7 @@ enum MoverSpec {
 // for sensors even when the collision box uses its minimum thickness.
 #[derive(Clone, Copy)]
 struct MemberView<'a> {
+    shape: u8,
     id: &'a str,
     rel_pos: &'a [f64; 3],
     rel_rot: &'a [f64; 9],
@@ -2177,6 +2178,7 @@ impl SimulatedAssembly {
 
     fn parts(&self) -> impl Iterator<Item = MemberView<'_>> {
         let root = self.members.is_empty().then_some(MemberView {
+            shape: self.shape,
             id: &self.root_id,
             rel_pos: &[0.; 3],
             rel_rot: &IDENTITY_ROT,
@@ -2185,6 +2187,7 @@ impl SimulatedAssembly {
         });
         root.into_iter()
             .chain(self.members.iter().map(|m| MemberView {
+                shape: m.shape,
                 id: &m.id,
                 rel_pos: &m.rel_pos,
                 rel_rot: &m.rel_rot,
@@ -2195,6 +2198,7 @@ impl SimulatedAssembly {
 }
 
 struct MemberInit {
+    shape: u8,
     id: Arc<str>,
     rel_pos: [f64; 3],
     rel_rot: [f64; 9],
@@ -2639,6 +2643,7 @@ fn run_simulation(
                 root_can_touch |= can_touch;
                 if count > 1 {
                     members.push(MemberInit {
+                        shape: DynamicPart::shape(ctx, m, cached),
                         id: root_set
                             .get_key_value(m)
                             .expect("member in WorldRoot")
@@ -2969,7 +2974,7 @@ fn run_simulation(
         }
         physics_socket::settle(&mech_constraints, &linked_sockets, &mut assemblies);
         swept_trigger_contacts(
-            &assemblies, &scene, &passive, &mut substep_contacts, &mut blocks,
+            ctx, &assemblies, &scene, &passive, &mut substep_contacts, &mut blocks,
         );
     }
 
@@ -3018,11 +3023,7 @@ fn run_simulation(
             }
             if member.can_touch {
                 touch_candidates.push(TouchCandidate {
-                    shape: if member.id==asm.root_id.as_ref() {
-                        precise::oriented(asm.shape, &m_rot)
-                    } else {
-                        precise::oriented(DynamicPart::shape(ctx, member.id, part.filter(|_| only_motion)), &m_rot)
-                    },
+                    shape: precise::oriented(member.shape, &m_rot),
                     id: member.id,
                     assembly_idx: asm_idx as u32,
                     bounds: Aabb3::from_center_extents(
@@ -3220,6 +3221,7 @@ fn crosses(start: Aabb3, delta: [f64; 3], other: Aabb3) -> bool {
 // Sweep after solving walls, so an unreachable trigger behind a barrier
 // cannot fire. These pairs produce events but never a collision impulse.
 fn swept_trigger_contacts(
+    ctx: &world::WorldRef,
     bodies: &[SimulatedAssembly],
     scene: &Scene,
     passive: &Passives<'_>,
@@ -3262,7 +3264,8 @@ fn swept_trigger_contacts(
                     }
                     for target in other.parts().filter(|m| m.can_touch) {
                         let bounds = swept_member_bounds(other, target);
-                        if crosses(start, relative, bounds) {
+                        if crosses(start, relative, bounds)
+                            && precise::crossing(precise::sensor(body,member), precise::sensor(other,target), relative) {
                             insert_ordered_pair(contacts, &member.id, &target.id);
                         }
                     }
@@ -3272,7 +3275,8 @@ fn swept_trigger_contacts(
                 continue;
             }
             let mut test = |col: &StaticCollider| {
-                if col.can_touch && crosses(start, delta, col.bounds) {
+                if col.can_touch && crosses(start, delta, col.bounds)
+                    && precise::fixed_crossing(ctx,precise::sensor(body,member),col,delta) {
                     insert_ordered_pair(contacts, &member.id, &col.id);
                 }
             };
@@ -3284,7 +3288,8 @@ fn swept_trigger_contacts(
                 }
             }
             passive.visit(start.swept(delta), |id, bounds| {
-                if crosses(start, delta, bounds) {
+                if crosses(start, delta, bounds) && precise::stationary(ctx,id)
+                    .is_none_or(|b| precise::crossing(precise::sensor(body,member),b,delta)) {
                     insert_ordered_pair(contacts, &member.id, id);
                 }
                 contacts.len() < MAX_ACTIVE_TOUCHES
@@ -5157,7 +5162,9 @@ fn process_touch_events(
             && read_bool(ctx, b, "CanTouch") != Some(false)
         {
             if let (Some(ba), Some(bb)) = (part_world_aabb(ctx, a), part_world_aabb(ctx, b)) {
-                if ba.overlaps(&bb, TOUCH_MARGIN) {
+                if ba.overlaps(&bb, TOUCH_MARGIN) && precise::stationary(ctx,a)
+                    .zip(precise::stationary(ctx,b))
+                    .is_none_or(|(a,b)| precise::crossing(a,b,[0.;3])) {
                     new_overlaps.insert((a.clone(), b.clone()));
                 }
             }
@@ -5177,7 +5184,9 @@ fn process_touch_events(
             }
         }
         passive.visit(ca.bounds, |id, bounds| {
-            if ca.bounds.overlaps(&bounds, TOUCH_MARGIN) {
+            if ca.bounds.overlaps(&bounds, TOUCH_MARGIN)
+                && precise::stationary(ctx,id).is_none_or(|b| precise::touches(
+                    ctx,ca,id,precise::oriented(b.shape as u8,&b.rotation),bounds)) {
                 insert_ordered_pair(&mut new_overlaps, ca.id, id);
             }
             new_overlaps.len() < MAX_ACTIVE_TOUCHES
@@ -7612,6 +7621,30 @@ mod tests {
             scene.trigger(i, true);
         }
         assert_eq!(nearby(&scene), [32, 60, 63]);
+    }
+
+    #[test]
+    fn fast_sensors_ignore_the_empty_corners_of_curved_parts() {
+        let (lua, ctx, sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local ball=Instance.new("Part",workspace)
+            ball.Anchored=true;ball.Shape=Enum.PartType.Ball
+            ball.Size=Vector3.one*6;ball.CFrame=CFrame.new(0,30,0)
+            hits={}
+            for i=1,2 do
+                local p=Instance.new("Part",workspace)
+                p.CanCollide=false;p.Size=Vector3.one*0.4
+                p.CFrame=CFrame.new(-5,30+2.8*(i-1),2.8*(i-1))
+                p.AssemblyLinearVelocity=Vector3.new(600,0,0)
+                p.Touched:Connect(function(target)
+                    if target==ball then table.insert(hits,i) end
+                end)
+            end
+            workspace:StepPhysics(1/60)
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,2,1./60.);
+        lua.load("assert(table.concat(hits,',')=='1',table.concat(hits,','))").exec().unwrap();
     }
 
     #[test]

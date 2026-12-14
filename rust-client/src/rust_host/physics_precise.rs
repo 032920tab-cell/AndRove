@@ -34,6 +34,52 @@ fn posed(ctx: &world::WorldRef, id: &str, shape: u8, bb: Aabb3) -> Option<Solid>
         shape: (shape & 7) as i64,
     })
 }
+// Construct the member only for broad-phase hits. Sensors use the
+// physical size, without the solver's minimum-thickness padding.
+pub(super) fn sensor(b: &SimulatedAssembly, m: MemberView<'_>) -> Solid {
+    let (position, rotation) = if b.members.is_empty() {
+        (b.step_start, b.rot)
+    } else {
+        compose_frame(b.step_start, b.rot, *m.rel_pos, *m.rel_rot)
+    };
+    Solid {
+        position,
+        rotation,
+        size: scale3(m.half_size, 2.),
+        shape: m.shape as i64,
+    }
+}
+
+pub(super) fn crossing(a: Solid, b: Solid, delta: [f64; 3]) -> bool {
+    if oriented(a.shape as u8, &a.rotation) == 1 && oriented(b.shape as u8, &b.rotation) == 1 {
+        return true;
+    }
+    a.crosses(&b, delta).unwrap_or(true)
+}
+
+pub(super) fn stationary(ctx: &world::WorldRef, id: &str) -> Option<Solid> {
+    let (position, rotation) = read_part_frame(ctx, id)?;
+    let shape = geometry::simulation_shape(&ctx.borrow(), id);
+    Some(Solid {
+        position,
+        rotation,
+        shape: shape as i64,
+        size: read_part_size(ctx, id)?,
+    })
+}
+
+pub(super) fn fixed_crossing(
+    ctx: &world::WorldRef,
+    a: Solid,
+    col: &StaticCollider,
+    delta: [f64; 3],
+) -> bool {
+    if oriented(a.shape as u8, &a.rotation) == 1 && col.shape == 1 {
+        return true;
+    }
+    posed(ctx, &col.id, col.shape, col.bounds).is_none_or(|b| crossing(a, b, delta))
+}
+
 fn moving(b: &SimulatedAssembly) -> Solid {
     Solid {
         position: b.pos,

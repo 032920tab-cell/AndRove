@@ -209,6 +209,7 @@ mod tests {
 
     #[test]
     fn shuffled_stacks_and_swept_welds_match_all_pairs() {
+        let (_lua, ctx, _sched) = super::super::tests::setup_world(vec![]);
         let simulate = |exhaustive| {
             let mut blocks = ContactBlocks {
                 exhaustive,
@@ -224,6 +225,7 @@ mod tests {
                     b.step_start[2] -= (i % 6) as f64 * 2.1;
                     if i % 13 == 0 {
                         b.members.push(MemberInit {
+                            shape: 1,
                             id: b.root_id.clone(),
                             rel_pos: [0.; 3],
                             rel_rot: IDENTITY_ROT,
@@ -232,6 +234,7 @@ mod tests {
                             can_collide: true,
                         });
                         b.members.push(MemberInit {
+                            shape: 1,
                             id: format!("extended-{i}").into(),
                             rel_pos: [-15., 0., 0.],
                             rel_rot: IDENTITY_ROT,
@@ -257,6 +260,7 @@ mod tests {
             );
             let mut crossings = BTreeSet::new();
             swept_trigger_contacts(
+                &ctx,
                 &bodies,
                 &Scene::default(),
                 &Passives::default(),

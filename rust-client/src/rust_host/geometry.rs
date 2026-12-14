@@ -3926,6 +3926,20 @@ pub(crate) struct PosedPrimitive {
 }
 
 impl PosedPrimitive {
+    /// Swept sensor tests use the complete relative translation, not the
+    /// per-axis path used to resolve solid collisions.
+    pub(super) fn crosses(&self, other: &Self, delta: [f64; 3]) -> Option<bool> {
+        let distance = length3(delta);
+        if distance < 1e-9 {
+            return primitives_overlap(self, other);
+        }
+        let a = self.support_half();
+        let b = other.support_half();
+        cast_convex(scale3(delta, 1. / distance), distance + 1e-7,
+            |v| self.world_support(a, v), |v| other.world_support(b, v), &mut 0)
+            .ok().map(|hit| hit.is_some())
+    }
+
     /// Translation only. A miss and a nonconverging cast have different
     /// meanings to the stepper: only the latter needs a conservative fallback.
     pub(crate) fn sweep_against(&self, other: &Self, axis: usize, delta: f64)
