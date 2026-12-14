@@ -387,19 +387,10 @@ impl Body {
                 .class_name(id)
                 .map(str::to_owned)
                 .unwrap_or_default();
-            let kind = match class.as_str() {
-                "Part" => match world::get_property(ctx, id, "Shape") {
-                    Ok(shape) => shape
-                        .get("$enum")
-                        .and_then(|v| v.get("value"))
-                        .or_else(|| Some(&shape))
-                        .and_then(Json::as_i64)
-                        .ok_or_else(|| err("part Shape is unavailable"))?,
-                    Err(_) => 1,
-                },
-                "WedgePart" => 3,
-                "CornerWedgePart" => 4,
-                "Seat" | "VehicleSeat" | "SpawnLocation" | "TrussPart" => 1,
+            let kind = match part_class_info(&class) {
+                PartClass::Part => read_part_shape_fast(&ctx.borrow(), id, PartClass::Part, ShapeMode::Strict)
+                    .ok_or_else(|| err("unsupported primitive Shape"))?,
+                PartClass::Primitive(kind) => kind,
                 _ => {
                     return Err(err(format!(
                         "collision geometry is unavailable for {class}"

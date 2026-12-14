@@ -1337,10 +1337,10 @@ enum PartClass {
 #[inline]
 fn part_class_info(class_name: &str) -> PartClass {
     match class_name {
-        "Part" => PartClass::Part,
+        "Part" | "SpawnLocation" | "FlagStand" | "SkateboardPlatform" => PartClass::Part,
         "WedgePart" => PartClass::Primitive(3),
         "CornerWedgePart" => PartClass::Primitive(4),
-        "Seat" | "VehicleSeat" | "SpawnLocation" | "TrussPart" => PartClass::Primitive(1),
+        "Seat" | "VehicleSeat" | "TrussPart" => PartClass::Primitive(1),
         "MeshPart" | "UnionOperation" | "PartOperation" | "NegateOperation"
         | "IntersectOperation" | "TriangleMeshPart" => PartClass::TriangleMesh,
         "Terrain" => PartClass::Terrain,
@@ -4685,21 +4685,8 @@ fn closest_point(
         return Err(err("GetClosestPointOnSurface requires a BasePart"));
     }
     let size = point(&world::get_property(ctx, id, "Size")?)?;
-    let shape = if class == "WedgePart" {
-        3
-    } else if class == "CornerWedgePart" {
-        4
-    } else if class == "VehicleSeat" {
-        1
-    } else if class == "Part" {
-        let v = world::get_property(ctx, id, "Shape")?;
-        v.get("$enum")
-            .and_then(|e| e.get("value"))
-            .and_then(Json::as_i64)
-            .unwrap_or(-1)
-    } else {
-        1
-    };
+    let shape = read_part_shape_fast(&ctx.borrow(), id, part_class_info(&class), ShapeMode::Strict)
+        .ok_or_else(|| err("unsupported primitive Shape"))?;
     let frame = read_frame(&world::get_property(ctx, id, "CFrame")?)?;
     let d = [
         p[0] - frame.position[0],

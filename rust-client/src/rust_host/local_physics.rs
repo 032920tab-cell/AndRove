@@ -9640,6 +9640,36 @@ mod tests {
     }
 
     #[test]
+    fn inherited_part_shapes_match_primitive_geometry_after_changes() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            local probe=Instance.new("Part",workspace)
+            probe.Anchored=true
+            probe.Size=Vector3.one*.1
+            local filter=RaycastParams.new()
+            filter.FilterType=Enum.RaycastFilterType.Exclude
+            filter.FilterDescendantsInstances={probe}
+            for i,class in {"SpawnLocation","FlagStand","SkateboardPlatform"} do
+                local p=Instance.new(class,workspace)
+                p.Anchored=true
+                p.Size=Vector3.one*4
+                p.Position=Vector3.yAxis*(40*i)
+                probe.Position=p.Position+Vector3.new(1.8,1.8,-1.8)
+                for _,shape in {Enum.PartType.Block,Enum.PartType.Ball,Enum.PartType.Wedge,Enum.PartType.Block} do
+                    p.Shape=shape
+                    local solid=shape==Enum.PartType.Block
+                    local ray=workspace:Raycast(probe.Position+Vector3.xAxis*4,-Vector3.xAxis*8,filter)
+                    assert((ray~=nil)==solid,class.." ray "..tostring(shape))
+                    local q=p:GetClosestPointOnSurface(probe.Position)
+                    assert(((q-probe.Position).Magnitude<.001)==solid,class.." closest")
+                    assert((#workspace:GetPartsInPart(probe)>0)==solid,class.." target")
+                    assert((#workspace:GetPartsInPart(p)>0)==solid,class.." source")
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn part_shape_wedges_use_the_same_mass_as_wedge_classes() {
         let (lua, _ctx, _sched) = setup_world(vec![]);
         lua.load(r#"
@@ -9652,6 +9682,13 @@ mod tests {
                 p.Shape=if i==1 then Enum.PartType.Wedge else Enum.PartType.CornerWedge
                 assert(math.abs(p:GetMass()-boxMass/(i+1))<.001)
                 assert(math.abs(p.AssemblyMass-ref.AssemblyMass)<.001)
+                assert((p.CenterOfMass-ref.CenterOfMass).Magnitude<.001)
+                assert((p.AssemblyCenterOfMass-ref.AssemblyCenterOfMass).Magnitude<.001)
+                local torque=Vector3.new(3,5,7)
+                p.AssemblyAngularVelocity=Vector3.zero
+                p:ApplyAngularImpulse(torque)
+                ref:ApplyAngularImpulse(torque)
+                assert((p.AssemblyAngularVelocity-ref.AssemblyAngularVelocity).Magnitude<.001)
             end
             p.Shape=Enum.PartType.Block
             assert(math.abs(p.AssemblyMass-boxMass)<.001)

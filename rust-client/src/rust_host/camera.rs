@@ -1476,10 +1476,10 @@ enum CamPartKind {
 #[inline]
 fn cam_part_kind(class_name: &str) -> CamPartKind {
     match class_name {
-        "Part" => CamPartKind::Part,
+        "Part" | "SpawnLocation" | "FlagStand" | "SkateboardPlatform" => CamPartKind::Part,
         "WedgePart" => CamPartKind::Primitive(3),
         "CornerWedgePart" => CamPartKind::Primitive(4),
-        "Seat" | "VehicleSeat" | "SpawnLocation" | "TrussPart" => CamPartKind::Primitive(1),
+        "Seat" | "VehicleSeat" | "TrussPart" => CamPartKind::Primitive(1),
         "MeshPart" | "UnionOperation" | "PartOperation" | "NegateOperation"
         | "IntersectOperation" | "TriangleMeshPart" => CamPartKind::Mesh,
         "Terrain" | "Model" | "Folder" | "Attachment" | "WeldConstraint" | "Weld"
