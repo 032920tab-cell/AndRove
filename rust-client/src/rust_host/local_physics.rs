@@ -55,6 +55,8 @@ mod summaries;
 mod precise;
 #[path = "physics_round.rs"]
 mod round;
+#[path = "physics_box.rs"]
+mod box_contact;
 #[path = "physics_compound.rs"]
 mod compound;
 use contact_blocks::{ContactBlocks, RUN};
@@ -3718,10 +3720,15 @@ fn solve_dynamic_collisions(
                 continue;
             }
             let (ra, rb) = if first == i { (rank, next - 1) } else { (next - 1, rank) };
-            if !linked && matches!((a.shape,b.shape), (0,0 | 1) | (1,0))
+            if !linked && a.shape <= 1 && b.shape <= 1
                 && a.humanoid_id.is_none() && b.humanoid_id.is_none()
             {
-                let Some((face, depth)) = round::contact(a,b) else { continue };
+                let contact = if a.shape == 1 && b.shape == 1 {
+                    box_contact::contact(a,b)
+                } else {
+                    round::contact(a,b)
+                };
+                let Some((face, depth)) = contact else { continue };
                 if a.can_touch && b.can_touch {
                     insert_ordered_pair(substep_contacts, &a.root_id, &b.root_id);
                 }
@@ -6787,6 +6794,64 @@ mod tests {
             local contact=p:GetVelocityAtPosition(p.Position-Vector3.yAxis)
             assert((contact-floor.AssemblyLinearVelocity).Magnitude<.001,tostring(contact))
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn crossed_box_edges_resolve_without_face_axis_drift() {
+        let (lua,_world,sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local function beam(cf)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.new(12,1,1)
+                p.CFrame=cf
+                return p
+            end
+            local origin=CFrame.new(0,30,0)
+            local a=beam(origin*CFrame.Angles(.4,0,0))
+            local b=beam((origin+Vector3.yAxis*1.2)*CFrame.Angles(0,math.pi/2,0)*CFrame.Angles(.4,0,0))
+            a:BindToCollisionSummaries(function(rows) edge=rows[1] end)
+            workspace:StepPhysics(1/240)
+            local distance=math.cos(.4)+math.sin(.4)
+            assert((b.Position-a.Position-Vector3.yAxis*distance).Magnitude<.001,tostring(b.Position-a.Position))
+        "#).exec().unwrap();
+        let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(30));
+        assert!(result.errors.is_empty());
+        lua.load("assert(edge.Area==0 and (edge.Normal+Vector3.yAxis).Magnitude<.001)").exec().unwrap();
+    }
+
+    #[test]
+    fn rotating_box_contacts_follow_face_normal_area_and_offset() {
+        let (lua,_world,sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local rot=CFrame.Angles(0,.63,0)
+            n=rot.RightVector
+            local function block(pos)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.new(2,4,6)
+                p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                p.CFrame=CFrame.new(pos)*rot
+                return p
+            end
+            local origin=Vector3.new(0,20,0)
+            local a,b=block(origin),block(origin+n*2.02)
+            a.AssemblyLinearVelocity=n*12
+            a:BindToCollisionSummaries(function(rows) impact=rows[1] end)
+            local c,d=block(origin*2),block(origin*2+n*2.02+Vector3.yAxis*2)
+            c.AssemblyLinearVelocity=n*12
+            local e,f=block(origin*3),block(origin*3+n*2.2)
+            workspace:StepPhysics(1/240)
+            assert((b.Position-a.Position-2*n).Magnitude<.001,tostring(b.Position-a.Position))
+            assert(a.AssemblyLinearVelocity.Magnitude<.001 and (b.AssemblyLinearVelocity-12*n).Magnitude<.001)
+            assert(a.AssemblyAngularVelocity.Magnitude<.001 and b.AssemblyAngularVelocity.Magnitude<.001)
+            assert(c.AssemblyAngularVelocity.Magnitude>.1 and d.AssemblyAngularVelocity.Magnitude>.1)
+            assert((c.AssemblyLinearVelocity+d.AssemblyLinearVelocity-12*n).Magnitude<.001)
+            assert((f.Position-e.Position-2.2*n).Magnitude<.001)
+        "#).exec().unwrap();
+        let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(30));
+        assert!(result.errors.is_empty());
+        lua.load("assert((impact.Normal+n).Magnitude<.001 and math.abs(impact.Area-24)<.001)").exec().unwrap();
     }
 
     #[test]
