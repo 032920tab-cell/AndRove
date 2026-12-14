@@ -48,6 +48,125 @@ pub(super) fn output(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
     })
 }
 
+// Filter presence before resolving profiles: a short page should neither
+// query profiles for later rows nor materialize the full list in Luau.
+fn presence(lua: &Lua, ctx: &WorldRef, owner: &str, limit: usize, here: bool) -> Result<Value> {
+    use crate::rust_host::client_data;
+    let out = lua.create_table()?;
+    let topic = if here {
+        "friendsInUniverse"
+    } else {
+        "friendsOnline"
+    };
+    let mut source = client_data::keyed_record(lua, ctx, topic, owner);
+    let derived = here && source.is_none();
+    if derived {
+        source = client_data::keyed_record(lua, ctx, "friendsOnline", owner);
+    }
+    let Some(rows) = source.as_ref().and_then(Json::as_array) else {
+        return Ok(Value::Table(out));
+    };
+    let game_id = if here {
+        crate::rust_host::scoped_user::experience(ctx)
+    } else {
+        0
+    };
+    let mut selected = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let owner = owner.parse::<i64>().unwrap_or_default();
+    for row in rows {
+        if selected.len() >= limit {
+            break;
+        }
+        let Some(id) = row
+            .as_i64()
+            .or_else(|| row["VisitorId"].as_i64())
+            .or_else(|| row["Id"].as_i64())
+            .or_else(|| row["UserId"].as_i64())
+        else {
+            continue;
+        };
+        if !(1..=9_007_199_254_740_991).contains(&id)
+            || id == owner
+            || ["VisitorId", "Id", "UserId"]
+                .iter()
+                .any(|k| row.get(*k).is_some_and(|v| v.as_i64() != Some(id)))
+            || row.get("IsOnline").is_some_and(|v| v != true)
+        {
+            continue;
+        }
+        if here {
+            let universe = row.get("UniverseId").or_else(|| row.get("GameId"));
+            if derived && (game_id <= 0 || universe.is_none()) {
+                continue;
+            }
+            if universe
+                .is_some_and(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()) != Some(game_id))
+            {
+                continue;
+            }
+        }
+        if seen.insert(id) {
+            selected.push((id, row));
+        }
+    }
+    let roster = {
+        let w = ctx.borrow();
+        (w.snapshot["offline_sandbox"] == true)
+            .then(|| w.services.get("Players").cloned())
+            .flatten()
+    };
+    let name = |row: &Json| {
+        row["UserName"]
+            .as_str()
+            .or_else(|| row["Username"].as_str())
+            .is_some_and(|s| !s.is_empty())
+    };
+    let profiles = client_data::profiles(
+        lua,
+        ctx,
+        selected
+            .iter()
+            .filter(|(_, row)| !name(row))
+            .map(|(id, _)| *id),
+        roster.as_deref(),
+    );
+    for (id, row) in selected {
+        let item = lua.create_table()?;
+        item.raw_set("VisitorId", id)?;
+        item.raw_set("IsOnline", true)?;
+        let profile = profiles.get(&id);
+        let username = row["UserName"]
+            .as_str()
+            .or_else(|| row["Username"].as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| profile.map(|p| p.username.as_str()));
+        item.raw_set("UserName", username)?;
+        item.raw_set(
+            "DisplayName",
+            row["DisplayName"]
+                .as_str()
+                .or_else(|| profile.map(|p| p.display.as_str()))
+                .or(username),
+        )?;
+        for key in [
+            "UniverseId",
+            "GameId",
+            "PlaceId",
+            "LocationType",
+            "LastLocation",
+            "LastOnline",
+            "PresenceType",
+        ] {
+            if row[key].is_number() || row[key].is_string() {
+                item.raw_set(key, values::from_json(lua, &row[key])?)?;
+            }
+        }
+        out.raw_push(item)?;
+    }
+    Ok(Value::Table(out))
+}
+
 pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
     let weak = std::rc::Rc::downgrade(ctx);
     lua.create_function(
@@ -63,8 +182,24 @@ pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
             if topic == "speech" {
                 return super::super::playback::speech_clip(lua, &ctx, a, b);
             }
+            if matches!(topic.as_str(), "friendsOnline" | "friendsInUniverse") {
+                let limit = b
+                    .as_deref()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(200usize)
+                    .min(200);
+                return presence(
+                    lua,
+                    &ctx,
+                    a.as_deref().unwrap_or_default(),
+                    limit,
+                    topic == "friendsInUniverse",
+                );
+            }
             if topic == "media.revision" {
-                return Ok(Value::Integer(ctx.borrow().snapshot.client_api_revision() as i64));
+                return Ok(Value::Integer(
+                    ctx.borrow().snapshot.client_api_revision() as i64
+                ));
             }
             let value = {
                 let w = ctx.borrow();
@@ -82,9 +217,11 @@ pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
                 }
                 slot.cloned()
             };
-            let Some(value) = value.or_else(|| super::super::client_data::lookup(
-                lua, &topic, a.as_deref(), b.as_deref()
-            )) else { return Ok(Value::Nil) };
+            let Some(value) = value.or_else(|| {
+                super::super::client_data::lookup(lua, &topic, a.as_deref(), b.as_deref())
+            }) else {
+                return Ok(Value::Nil);
+            };
             values::from_json(lua, &value)
         },
     )

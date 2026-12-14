@@ -1301,6 +1301,36 @@ fn provider_resolves_media_events_and_read_only_service_queries() {
 }
 
 #[test]
+fn presence_resolves_only_selected_online_friends() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "friendsOnline":{"4":[4,{},false,{"VisitorId":1,"IsOnline":false},
+            {"VisitorId":2,"Id":3},8,8,{"UserId":9,"UniverseId":12,"Extra":true},
+            {"VisitorId":10,"UniverseId":13,"UserName":"Direct"}]},
+        "userInfo":{"8":{"Username":"Eight","DisplayName":"E"},
+                    "9":{"Username":"Nine"}}
+    }))))).unwrap();
+    run(&mut vm,r#"
+        local p=game.Players.LocalPlayer
+        local rows=p:GetFriendsOnlineAsync(2)
+        assert(#rows==2 and rows[1].VisitorId==8 and rows[1].UserName=="Eight")
+        assert(rows[1].DisplayName=="E" and rows[1].IsOnline)
+        assert(rows[2].UserName=="Nine" and rows[2].Extra==nil)
+        local here=p:GetFriendsInUniverseAsync()
+        assert(#here==1 and here[1].VisitorId==9)
+        assert(p:GetFriendsOnline()[3].UserName=="Direct")
+    "#);
+    vm.patch_client_data(json!({"friendsInUniverse":{"4":[8,9,{"VisitorId":10,"UniverseId":13}]},
+        "userInfo":{"8":false}})).unwrap();
+    run(&mut vm,r#"
+        local p=game.Players.LocalPlayer
+        local rows=p:GetFriendsInUniverseAsync()
+        assert(#rows==2 and rows[1].VisitorId==8 and not rows[1].UserName)
+        assert(p:GetFriendsWhoPlayedAsync()[2]==9)
+    "#);
+}
+
+#[test]
 fn derived_records_respect_inventory_scope_and_universe() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     vm.patch_client_data(json!({

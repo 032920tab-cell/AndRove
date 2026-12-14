@@ -34,19 +34,15 @@ local function online(p,limit,here)
         seen[row.VisitorId]=true
         table.insert(list,row)
     end
-    local extra=read(if here then "friendsInUniverse" else "friendsOnline",p.UserId)
-    if here and extra==nil then
-        for _,row in read("friendsOnline",p.UserId) or {} do
-            local universe=tonumber(row.UniverseId or row.GameId)
-            if row.VisitorId and row.IsOnline~=false and game.GameId>0 and universe==game.GameId then
-                add(row)
-            end
-        end
-    end
-    for _,row in extra or {} do add(row) end
-    for _,v in M.GetFriendsInServerAsync(p) do
+    if limit==0 then return list end
+    local extra=read(if here then "friendsInUniverse" else "friendsOnline",p.UserId,limit)
+    for _,row in extra do add(row) end
+    if #list>=limit then return list end
+    for _,v in game:GetService("Players"):GetPlayers() do
+        if v==p or seen[v.UserId] or not p:IsFriendsWithAsync(v.UserId) then continue end
         local ok,display=pcall(function() return v.DisplayName end)
         add({VisitorId=v.UserId,UserName=v.Name,DisplayName=if ok then display else v.Name,IsOnline=true,PlaceId=game.PlaceId,LocationType=4})
+        if #list>=limit then break end
     end
     return list
 end

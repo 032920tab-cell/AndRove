@@ -46,6 +46,10 @@ pub trait Provider: 'static {
     /// `playerLocales` maps decimal user IDs to locale tags. `translations`
     /// uses a lowercase locale and a "key:..." or "source:..." subkey.
     /// Return a string or a map keyed by instance path ("" for default).
+    /// `friendsOnline` and `friendsInUniverse` take a decimal user ID and
+    /// return ordered online friend IDs or presence records with VisitorId.
+    /// Missing names use public userInfo. Only explicit universe matches
+    /// may be derived from the general online list.
     /// `friendPages` takes a decimal user ID and returns an ordered array
     /// of public {Id, Username, DisplayName} records or friend IDs. For
     /// ID-only entries, supply public profiles through `userInfo`. Missing
