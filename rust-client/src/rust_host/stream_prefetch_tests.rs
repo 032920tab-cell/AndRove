@@ -13,8 +13,8 @@ use std::{
 fn stream_prefetch_merges_destinations_and_cancels_under_pressure() {
     let q = Prefetch::default();
     let now = Instant::now();
-    let a = q.request([32., 12., -4.], 64., 0., now).unwrap();
-    let b = q.request([32., 12., -4.], 64., 0.25, now).unwrap();
+    let a = q.request([32., 12., -4.], 64., 0., false, now).unwrap();
+    let b = q.request([32., 12., -4.], 64., 0.25, false, now).unwrap();
     let first = q.service(now, true, false, |_| false).unwrap();
     assert_eq!(
         first,
@@ -26,10 +26,13 @@ fn stream_prefetch_merges_destinations_and_cancels_under_pressure() {
     assert!(!a.done(later) && b.done(later));
     assert!(q.service(later, true, true, |_| false).is_none());
     assert!(a.done(later) && !q.active());
-    let unsent = q.request([0.; 3], 64., 0., later).unwrap();
+    let unsent = q.request([0.; 3], 64., 0., false, later).unwrap();
     drop(unsent);
     assert!(q.service(later, true, false, |_| false).is_none());
     assert!(!q.active());
+    let unavailable = q.request([0.; 3], 64., 0., false, later).unwrap();
+    assert!(q.service(later, false, false, |_| false).is_none());
+    assert!(unavailable.done(later) && !q.active());
 }
 
 #[test]
@@ -42,11 +45,11 @@ fn shorter_callers_do_not_cancel_or_strand_the_longer_request() {
     };
     let tick = |ms| now + Duration::from_millis(ms);
     let service = |ms| q.service(tick(ms), true, false, |_| false);
-    let short = q.request(pos, 64., 0.15, now).unwrap();
-    let long = q.request(pos, 64., 2., now).unwrap();
+    let short = q.request(pos, 64., 0.15, false, now).unwrap();
+    let long = q.request(pos, 64., 2., false, now).unwrap();
     assert_eq!(service(0), Some(packet(2.)));
     assert!(short.done(tick(300)) && !long.done(tick(300)));
-    let infinite = q.request(pos, 64., 0., tick(300)).unwrap();
+    let infinite = q.request(pos, 64., 0., false, tick(300)).unwrap();
     assert_eq!(service(300), None);
     assert_eq!(service(2000), Some(packet(0.)));
     assert!(long.done(tick(2000)) && !infinite.done(tick(2000)));
@@ -98,7 +101,8 @@ fn player_stream_prefetch_validates_yields_and_resumes_on_arrival() {
         assert!(report.errors.is_empty(), "{:?}", report.errors);
     };
     run(now);
-    let packet = q.service(now, true, false, |_| false).unwrap();
+    // StreamingEnabled arrived with the Workspace but no region has arrived yet.
+    let packet = q.service(now, false, false, |_| false).unwrap();
     assert_eq!(
         packet,
         rove_client_core::replication_out::stream_prefetch_request([100., 0., -1.], 96., 2.)

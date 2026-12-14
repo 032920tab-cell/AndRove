@@ -50,7 +50,13 @@ pub(super) fn getter(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option
                 ws.as_ref()
                     .and_then(|ws| world::get_property(&ctx, ws, key).ok())
             };
-            if property("StreamingEnabled").and_then(|v| v.as_bool()) == Some(false) {
+            // A missing flag is not proof that streaming is disabled: the
+            // receive owner may already have observed stream regions.
+            let enabled = ws
+                .as_ref()
+                .and_then(|ws| world::stored_property(&ctx, ws, "StreamingEnabled"))
+                .and_then(|v| v.as_bool());
+            if enabled == Some(false) {
                 return Ok(None);
             }
             if !yieldable {
@@ -63,7 +69,9 @@ pub(super) fn getter(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option
                 .filter(|v| v.is_finite())
                 .unwrap_or(64.)
                 .clamp(1., 512.);
-            let Some(ticket) = queue.request(pos, radius, timeout, Instant::now()) else {
+            let Some(ticket) =
+                queue.request(pos, radius, timeout, enabled == Some(true), Instant::now())
+            else {
                 return Ok(None);
             };
             lua.create_function(move |_, ()| Ok(ticket.done(Instant::now())))

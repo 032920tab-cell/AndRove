@@ -21,6 +21,7 @@ struct Entry {
     ticket: Weak<Ticket>,
     position: [f32; 3],
     radius: f64,
+    enabled_at_request: bool,
     // A new caller with a later deadline can outlive a previous
     // request. Keep its actual wire expiry, not just a sent bit.
     sent: Coverage,
@@ -56,6 +57,7 @@ impl Prefetch {
         position: [f32; 3],
         radius: f64,
         timeout: f64,
+        enabled_at_request: bool,
         now: Instant,
     ) -> Option<Arc<Ticket>> {
         if !position.iter().all(|v| v.is_finite())
@@ -89,6 +91,7 @@ impl Prefetch {
         state.queued.push(Entry {
             position,
             radius,
+            enabled_at_request,
             ticket: Arc::downgrade(&ticket),
             sent,
         });
@@ -105,7 +108,7 @@ impl Prefetch {
     pub(crate) fn service(
         &self,
         now: Instant,
-        streaming: bool,
+        has_regions: bool,
         low: bool,
         contains: impl Fn([f64; 3]) -> bool,
     ) -> Option<Vec<u8>> {
@@ -121,7 +124,13 @@ impl Prefetch {
             let Some(ticket) = e.ticket.upgrade() else {
                 return false;
             };
-            if low || !streaming || ticket.done(now) || contains(e.position.map(f64::from)) {
+            // The workspace can arrive before its first stream region. An
+            // explicit true flag is sufficient in that short startup window.
+            if low
+                || !(has_regions || e.enabled_at_request)
+                || ticket.done(now)
+                || contains(e.position.map(f64::from))
+            {
                 ticket.done.store(true, Ordering::Release);
                 return false;
             }
