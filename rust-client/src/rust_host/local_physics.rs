@@ -2990,7 +2990,7 @@ fn run_simulation(
         }
         let mut linear_h = h;
         for asm in &mut assemblies {
-            let elapsed = integrate_rotation(ctx, asm, h, colliders, &surface_rows,
+            let elapsed = integrate_rotation(ctx, asm, h, contact_order.is_empty(), colliders, &surface_rows,
                 &no_collide, &mut substep_contacts, blocks.summaries.as_deref_mut());
             // Dynamic pair sweeps share a clock. A lone spinner only has
             // the post-impact interval left for linear recoil.
@@ -3474,7 +3474,7 @@ fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity
 }
 
 #[allow(clippy::too_many_arguments)]
-fn integrate_rotation(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, h: f64,
+fn integrate_rotation(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, h: f64, independent: bool,
     colliders: Colliders<'_>, surfaces: &[SurfaceProps], ignore: &HashMap<String, HashSet<String>>,
     contacts: &mut BTreeSet<(String,String)>, frame: Option<&mut summaries::Frame>) -> f64 {
     // Clamp velocities to finite physical bounds.
@@ -3498,9 +3498,9 @@ fn integrate_rotation(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, h: f64
         let axis = scale3(asm.ang_vel, 1. / speed);
         if asm.can_collide && asm.humanoid_id.is_none() && !colliders.is_empty()
             && (asm.compound() || (1..=4).contains(&asm.shape))
-            && dot3(asm.lin_vel,asm.lin_vel)*h*h < 1e-12 {
-            if let Some(angle) = spin::impact(ctx,asm,axis,speed*h,colliders,surfaces,ignore,contacts,frame) {
-                return angle / speed;
+            && (asm.lin_vel == [0.; 3] || independent) {
+            if let Some(elapsed) = spin::impact(ctx,asm,axis,h,colliders,surfaces,ignore,contacts,frame) {
+                return elapsed;
             }
         }
         let step_rot = axis_angle_matrix(axis, speed * h);
@@ -8226,6 +8226,44 @@ mod tests {
             drop(0,true)
             drop(2,false)
         "#).exec().unwrap()
+    }
+
+    #[test]
+    fn translating_spinning_beam_uses_the_pose_at_crossing() {
+        let (lua, _world, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            for i,offset in {Vector3.new(3,3,2),Vector3.new(0,4,2),Vector3.new(3,3,2.22)} do
+                local center=Vector3.new(0,i*40,0)
+                local post=Instance.new("Part",workspace)
+                post.Anchored=true
+                post.Size=Vector3.one*.2
+                post.Position=center+offset
+                local beam=Instance.new("Part",workspace)
+                beam.Size=Vector3.new(12,.25,.25)
+                beam.Position=center
+                post.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                beam.CustomPhysicalProperties=post.CustomPhysicalProperties
+                beam.AssemblyAngularVelocity=Vector3.zAxis*(math.pi*30)
+                beam.AssemblyLinearVelocity=Vector3.zAxis*240
+                workspace:StepPhysics(1/60,{beam})
+                local v=beam.AssemblyLinearVelocity
+                if i==1 then
+                    -- Side hit: no friction, so axial travel is unchanged.
+                    assert(v.X>1 and v.Y< -1 and math.abs(v.Z-240)<.001,tostring(v))
+                    assert(math.abs(beam.Position.Z-4)<.001,tostring(beam.Position))
+                    local remaining=beam.Position.X/v.X
+                    assert(remaining>1/120 and remaining<.01, tostring(remaining))
+                elseif i==3 then
+                    -- Later contact on the leading Z face.
+                    assert(v.Z<230 and beam.Position.Z<4,tostring(v))
+                    assert(math.abs(beam.Position.Z-(1.995+v.Z*(4-1.995)/240))<.002,tostring(beam.Position))
+                else
+                    assert((v-Vector3.zAxis*240).Magnitude<.001,tostring(v))
+                    assert(math.abs(beam.Position.Z-4)<.001 and beam.CFrame.RightVector.Y>.999)
+                end
+            end
+        "#).exec().unwrap();
     }
 
     #[test]
