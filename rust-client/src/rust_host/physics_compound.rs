@@ -482,6 +482,13 @@ impl Shapes {
 
 // Translations are measured from the root. Each member may limit the
 // same movement, but only the nearest face (or tied faces) is touched.
+#[derive(Clone, Copy)]
+pub(super) struct AxisHit {
+    pub(super) index: usize,
+    pub(super) member: usize,
+    pub(super) point: [f64; 3],
+}
+
 impl Shapes {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sweep<const AXIS: usize>(
@@ -494,7 +501,7 @@ impl Shapes {
         contacts: &mut BTreeSet<(String, String)>,
         mut summaries: Option<&mut summaries::Frame>,
         ctx: &world::WorldRef,
-    ) -> (f64, Option<usize>) {
+    ) -> (f64, Option<AxisHit>) {
         let mark = summaries.as_deref().map_or(0, summaries::Frame::mark);
         let mut next = body.pos[AXIS] + delta;
         let mut surface = None;
@@ -596,18 +603,18 @@ impl Shapes {
                     candidate > next + 1e-6
                 };
                 hits.consider(member, touch, col, closer);
+                let face = real_face.unwrap_or_else(|| {
+                    summaries::Face::between(
+                        bounds,
+                        obstacle,
+                        AXIS,
+                        if positive { -1. } else { 1. },
+                    )
+                });
                 if let Some(frame) = summaries.as_deref_mut() {
                     if closer {
                         frame.rollback(mark);
                     }
-                    let face = real_face.unwrap_or_else(|| {
-                        summaries::Face::between(
-                            bounds,
-                            obstacle,
-                            AXIS,
-                            if positive { -1. } else { 1. },
-                        )
-                    });
                     frame.fixed(member, summaries::Motion::of(body), col, face);
                 }
                 next = if positive {
@@ -615,7 +622,11 @@ impl Shapes {
                 } else {
                     next.max(candidate)
                 };
-                surface = Some(index);
+                surface = Some(AxisHit {
+                    index,
+                    member: p.index,
+                    point: face.point,
+                });
             }
         };
         if body.compound() {

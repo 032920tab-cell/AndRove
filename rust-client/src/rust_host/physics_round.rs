@@ -382,7 +382,6 @@ impl Sweep {
         mut summaries: Option<&mut summaries::Frame>,
         nearby: &mut physics_walk::Nearby,
         shapes: &mut compound::Shapes,
-        gravity: f64,
         trace: bool,
     ) {
         if self.rows.is_empty() {
@@ -489,7 +488,6 @@ impl Sweep {
                             colliders,
                             surfaces,
                             ignore,
-                            gravity,
                             dt,
                             contacts,
                             trace.then_some((duration - remaining + dt, duration)),

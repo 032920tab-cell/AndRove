@@ -3121,7 +3121,6 @@ fn run_simulation(
                 colliders,
                 &surface_rows,
                 &no_collide,
-                gravity,
                 h,
                 &mut substep_contacts,
                 trace.then_some((h,h)),
@@ -3129,7 +3128,7 @@ fn run_simulation(
         }
         if sweep {
             flights.advance(ctx, &mut assemblies, colliders, &surface_rows, &no_collide,
-                h, &mut substep_contacts, blocks.summaries.as_deref_mut(), &mut nearby, &mut blocks.shapes, gravity, trace);
+                h, &mut substep_contacts, blocks.summaries.as_deref_mut(), &mut nearby, &mut blocks.shapes, trace);
         }
         if contact_order.len() > 1 {
             solve_dynamic_collisions(
@@ -3669,12 +3668,10 @@ fn integrate_assembly(
     colliders: Colliders<'_>,
     surface_rows: &[SurfaceProps],
     no_collide: &CollisionFilter,
-    gravity: f64,
     h: f64,
     substep_contacts: &mut BTreeSet<(String, String)>,
     trace_end: Option<(f64,f64)>,
 ) {
-    let has_horiz_mover = asm.horizontal_drive;
     // 5. Integrate Linear Position with Swept/Resolved Static AABB Collisions (Restitution + Friction).
     let ext = world_extents(&asm.rot, asm.collision_half());
     asm.step_extents = ext;
@@ -3701,107 +3698,64 @@ fn integrate_assembly(
     let pre_vy = asm.lin_vel[1];
     let (next_y, hit) = shapes.sweep::<1>(index, asm, colliders, no_collide, pre_vy * h, substep_contacts, summaries.as_deref_mut(),ctx);
     asm.pos[1] = next_y;
-    let surface = hit.map(|i| colliders.get(i).surface(surface_rows));
-    if pre_vy <= 0.0 {
-        asm.floor_index = hit;
+    asm.grounded = false;
+    if let Some(hit) = hit {
+        if pre_vy <= 0. {
+            asm.floor_index = Some(hit.index);
+        }
+        let bounce = axis_response(ctx, asm, hit, 1, colliders.get(hit.index), surface_rows);
+        asm.grounded = pre_vy <= 0. && !bounce;
     }
-    let hit_floor_surface = surface.filter(|_| pre_vy <= 0.0);
-    let hit_ceil_surface = surface.filter(|_| pre_vy > 0.0);
-    let mut landed_this_step = false;
-    if let Some(floor_surf) = hit_floor_surface {
-        let (f_fric, f_elast) = combine_surface_props(asm.surface, floor_surf);
-        if asm.humanoid_id.is_none() && f_elast > 0.0 && (-pre_vy) > BOUNCE_VELOCITY_THRESHOLD {
-            asm.lin_vel[1] = -pre_vy * f_elast;
-            if f_fric > 0.0 && !has_horiz_mover {
-                let horiz = asm.lin_vel[0].hypot(asm.lin_vel[2]);
-                if horiz > 1.0e-6 {
-                    let drop_v = f_fric * (1.0 + f_elast) * (-pre_vy);
-                    let keep = ((horiz - drop_v) / horiz).max(0.0);
-                    asm.lin_vel[0] *= keep;
-                    asm.lin_vel[2] *= keep;
-                }
-            }
+
+    // Apply floor traction before sweeping horizontally, so a belt cannot
+    // push the body through a wall or reintroduce speed after a wall hit.
+    for axis in [0, 2] {
+        let delta = asm.lin_vel[axis] * h;
+        if delta == 0. { continue; }
+        let (position, hit) = if axis == 0 {
+            shapes.sweep::<0>(index, asm, colliders, no_collide, delta, substep_contacts, summaries.as_deref_mut(), ctx)
         } else {
-            asm.lin_vel[1] = 0.0;
-            landed_this_step = true;
-        }
-    } else if let Some(ceil_surf) = hit_ceil_surface {
-        let (_, c_elast) = combine_surface_props(asm.surface, ceil_surf);
-        if asm.humanoid_id.is_none() && c_elast > 0.0 && pre_vy > BOUNCE_VELOCITY_THRESHOLD {
-            asm.lin_vel[1] = -pre_vy * c_elast;
-        } else {
-            asm.lin_vel[1] = 0.0;
+            shapes.sweep::<2>(index, asm, colliders, no_collide, delta, substep_contacts, summaries.as_deref_mut(), ctx)
+        };
+        asm.pos[axis] = position;
+        if let Some(hit) = hit {
+            axis_response(ctx, asm, hit, axis, colliders.get(hit.index), surface_rows);
         }
     }
-    asm.grounded = landed_this_step;
+}
 
-    // 5b. Horizontal (X) sweep & wall sliding / bounce.
-    let pre_vx = asm.lin_vel[0];
-    let dx = pre_vx * h;
-    if dx.abs() > 0.0 {
-        let (position, hit) = shapes.sweep::<0>(index, asm, colliders, no_collide, dx, substep_contacts, summaries.as_deref_mut(),ctx);
-        asm.pos[0] = position;
-        if let Some(wsurf) = hit.map(|i| colliders.get(i).surface(surface_rows)) {
-            let (wf, we) = combine_surface_props(asm.surface, wsurf);
-            if asm.humanoid_id.is_none() && we > 0.0 && pre_vx.abs() > BOUNCE_VELOCITY_THRESHOLD {
-                asm.lin_vel[0] = -pre_vx * we;
-            } else {
-                asm.lin_vel[0] = 0.0;
-            }
-            if asm.humanoid_id.is_none() && wf > 0.0 && !has_horiz_mover {
-                let tang = asm.lin_vel[1].hypot(asm.lin_vel[2]);
-                if tang > 1.0e-6 {
-                    let drop_v = wf * (1.0 + we) * pre_vx.abs();
-                    let keep = ((tang - drop_v) / tang).max(0.0);
-                    asm.lin_vel[1] *= keep;
-                    asm.lin_vel[2] *= keep;
-                }
-            }
+// Axis-aligned contacts use the same friction budget as swept contacts:
+// tangential slip can change by at most friction times the normal speed change.
+fn axis_response(
+    ctx: &world::WorldRef,
+    body: &mut SimulatedAssembly,
+    hit: compound::AxisHit,
+    axis: usize,
+    col: &StaticCollider,
+    surfaces: &[SurfaceProps],
+) -> bool {
+    let speed = body.lin_vel[axis];
+    body.lin_vel[axis] = 0.;
+    if body.humanoid_id.is_some() { return false; }
+    let material = if body.compound() {
+        read_surface_props(ctx, &body.members[hit.member].id)
+    } else {
+        body.surface
+    };
+    let (mu, elasticity) = combine_surface_props(material, col.surface(surfaces));
+    let bounce = if speed.abs() > BOUNCE_VELOCITY_THRESHOLD { elasticity } else { 0. };
+    body.lin_vel[axis] = -speed * bounce;
+    if mu > 0. && !body.horizontal_drive && speed != 0. {
+        let surface = summaries::Motion::fixed(ctx, col).at(hit.point);
+        let mut slip = sub3(surface, body.lin_vel);
+        slip[axis] = 0.;
+        let magnitude = len3(slip);
+        if magnitude > 1e-9 {
+            let budget = mu * (1. + bounce) * speed.abs();
+            body.lin_vel = add3(body.lin_vel, scale3(slip, (budget / magnitude).min(1.)));
         }
     }
-
-    // 5c. Horizontal (Z) sweep & wall sliding / bounce.
-    let pre_vz = asm.lin_vel[2];
-    let dz = pre_vz * h;
-    if dz.abs() > 0.0 {
-        let (position, hit) = shapes.sweep::<2>(index, asm, colliders, no_collide, dz, substep_contacts, summaries,ctx);
-        asm.pos[2] = position;
-        if let Some(wsurf) = hit.map(|i| colliders.get(i).surface(surface_rows)) {
-            let (wf, we) = combine_surface_props(asm.surface, wsurf);
-            if asm.humanoid_id.is_none() && we > 0.0 && pre_vz.abs() > BOUNCE_VELOCITY_THRESHOLD {
-                asm.lin_vel[2] = -pre_vz * we;
-            } else {
-                asm.lin_vel[2] = 0.0;
-            }
-            if asm.humanoid_id.is_none() && wf > 0.0 && !has_horiz_mover {
-                let tang = asm.lin_vel[0].hypot(asm.lin_vel[1]);
-                if tang > 1.0e-6 {
-                    let drop_v = wf * (1.0 + we) * pre_vz.abs();
-                    let keep = ((tang - drop_v) / tang).max(0.0);
-                    asm.lin_vel[0] *= keep;
-                    asm.lin_vel[1] *= keep;
-                }
-            }
-        }
-    }
-
-    // 5d. Ground friction for ordinary non-driven parts resting on a floor.
-    if asm.grounded && asm.humanoid_id.is_none() && !has_horiz_mover {
-        let horiz_speed = asm.lin_vel[0].hypot(asm.lin_vel[2]);
-        if horiz_speed > 0.0 {
-            let (eff_friction, _) =
-                combine_surface_props(asm.surface, hit_floor_surface.unwrap_or_default());
-            let drop_v = eff_friction * gravity * h;
-            if drop_v >= horiz_speed {
-                asm.lin_vel[0] = 0.0;
-                asm.lin_vel[2] = 0.0;
-            } else {
-                let keep = (horiz_speed - drop_v) / horiz_speed;
-                asm.lin_vel[0] *= keep;
-                asm.lin_vel[2] *= keep;
-            }
-        }
-    }
+    bounce > 0.
 }
 
 #[inline]
@@ -6958,6 +6912,76 @@ mod tests {
             workspace:StepPhysics(1/240)
             assert((p.Position-Vector3.new(.1,12,0)).Magnitude<.001,tostring(p.Position))
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn turning_platform_uses_the_contact_point_and_welded_foot_material() {
+        let (lua,_ctx,_sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=120
+            local floor=Instance.new("Part",workspace)
+            floor.Anchored=true
+            floor.Size=Vector3.new(50,2,50)
+            floor.Position=Vector3.yAxis*10
+            floor.AssemblyAngularVelocity=Vector3.yAxis*2
+            for _,x in {-5,5} do
+                local function box(y,friction)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.one*2
+                    p.Position=Vector3.new(x,y,0)
+                    p.CustomPhysicalProperties=PhysicalProperties.new(1,friction,0)
+                    return p
+                end
+                local root=box(14,0)
+                root.RootPriority=50
+                local foot=box(12,.5)
+                local weld=Instance.new("WeldConstraint",root)
+                weld.Part0=root;weld.Part1=foot
+                workspace:StepPhysics(1/60,{root})
+                local v=root.AssemblyLinearVelocity
+                assert((v+Vector3.zAxis*x/5).Magnitude<.001,tostring(v))
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn conveyors_wake_sleeping_boxes_and_apply_relative_friction() {
+        let (lua,ctx,sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=120
+            belt=Instance.new("Part",workspace)
+            belt.Size=Vector3.new(100,2,100)
+            belt.Anchored=true
+            belt.CanTouch=false
+            belt.Position=Vector3.yAxis*10
+            function crate(x,friction)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one*2
+                p.CustomPhysicalProperties=PhysicalProperties.new(1,friction,0)
+                p.Position=Vector3.new(x,14,0)
+                p.AssemblyLinearVelocity=-Vector3.yAxis
+                return p
+            end
+            box=crate(0,.5)
+            ice=crate(-10,0)
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,30,1./60.);
+        assert_eq!(ensure_state(&lua).borrow().sleeping.len(),2);
+        lua.load("belt.AssemblyLinearVelocity=Vector3.new(6,0,8)").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,1,1./60.);
+        lua.load(r#"
+            local v=box.AssemblyLinearVelocity
+            assert((v-Vector3.new(.6,0,.8)).Magnitude<.001,tostring(v))
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,14,1./60.);
+        lua.load(r#"
+            assert((box.AssemblyLinearVelocity-belt.AssemblyLinearVelocity).Magnitude<.001)
+            assert(box.Position.X>.5 and box.Position.Z>.5)
+            assert(ice.AssemblyLinearVelocity.Magnitude<.001 and ice.Position.X==-10)
+            belt.AssemblyLinearVelocity=Vector3.zero
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,15,1./60.);
+        assert_eq!(ensure_state(&lua).borrow().sleeping.len(),2);
     }
 
     #[test]
