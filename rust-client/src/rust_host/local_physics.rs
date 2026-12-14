@@ -2988,26 +2988,19 @@ fn run_simulation(
                 spin.fixed_drive(mc, &mut assemblies, h);
             }
         }
-        let mut linear_h = h;
         flights.begin();
         for (index, asm) in assemblies.iter_mut().enumerate() {
             clamp_motion(asm);
-            if contact_order.len() > 1
+            if (contact_order.len() > 1 || !colliders.is_empty())
                 && flights.defer_spin(index, asm) {
                 continue;
             }
-            let elapsed = integrate_rotation(ctx, asm, h, contact_order.is_empty(), colliders, &surface_rows,
-                &no_collide, &mut substep_contacts, blocks.summaries.as_deref_mut());
-            // Dynamic pair sweeps share a clock. A lone spinner only has
-            // the post-impact interval left for linear recoil.
-            if contact_order.is_empty() {
-                linear_h = h - elapsed;
-            }
+            integrate_rotation(asm, h);
         }
         if has_hulls {
             blocks.shapes.prepare(&assemblies);
         }
-        let sweep = contact_order.len() > 1 && flights.prepare(&assemblies, &contact_order, h);
+        let sweep = flights.prepare(&assemblies, &contact_order, h);
         for (index, asm) in assemblies.iter_mut().enumerate() {
             if sweep && flights.collect(index, asm) {
                 continue;
@@ -3023,15 +3016,15 @@ fn run_simulation(
                 &surface_rows,
                 &no_collide,
                 gravity,
-                linear_h,
+                h,
                 &mut substep_contacts,
             );
         }
+        if sweep {
+            flights.advance(ctx, &mut assemblies, colliders, &surface_rows, &no_collide,
+                h, &mut substep_contacts, blocks.summaries.as_deref_mut(), &mut nearby, &mut blocks.shapes, gravity);
+        }
         if contact_order.len() > 1 {
-            if sweep {
-                flights.advance(ctx, &mut assemblies, colliders, &surface_rows, &no_collide,
-                    h, &mut substep_contacts, blocks.summaries.as_deref_mut(), &mut nearby, &mut blocks.shapes, gravity);
-            }
             solve_dynamic_collisions(
                 ctx, &mut assemblies, &mut contact_order, &no_collide,
                 &mut substep_contacts, &mut blocks,
@@ -3497,26 +3490,15 @@ fn clamp_motion(asm: &mut SimulatedAssembly) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn integrate_rotation(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, h: f64, independent: bool,
-    colliders: Colliders<'_>, surfaces: &[SurfaceProps], ignore: &HashMap<String, HashSet<String>>,
-    contacts: &mut BTreeSet<(String,String)>, frame: Option<&mut summaries::Frame>) -> f64 {
+fn integrate_rotation(asm: &mut SimulatedAssembly, h: f64) {
     let speed = len3(asm.ang_vel);
     if speed > 1.0e-8 {
         let axis = scale3(asm.ang_vel, 1. / speed);
-        if asm.can_collide && asm.humanoid_id.is_none() && !colliders.is_empty()
-            && (asm.compound() || (1..=4).contains(&asm.shape))
-            && (asm.lin_vel == [0.; 3] || independent) {
-            if let Some(elapsed) = spin::impact(ctx,asm,axis,h,colliders,surfaces,ignore,contacts,frame) {
-                return elapsed;
-            }
-        }
         let step_rot = axis_angle_matrix(axis, speed * h);
         let before = asm.rot;
         asm.rot = orthonormalize(mul_mat(&step_rot, &asm.rot));
         asm.keep_center(before);
     }
-    0.
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8234,6 +8216,52 @@ mod tests {
             drop(0,true)
             drop(2,false)
         "#).exec().unwrap()
+    }
+
+    #[test]
+    fn spinner_keeps_turning_after_bouncing_with_or_without_neighbors() {
+        let (lua, _world, sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            spinHits={}
+            for i,alone in {false,true,false,true} do
+                local center=Vector3.new(0,i*40,0)
+                local function part(size,offset)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=size
+                    p.Position=center+offset
+                    p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                    return p
+                end
+                local tiles=if i<=2 then 1 else 2
+                for j=1,tiles do
+                    local width=30/tiles
+                    local wall=part(Vector3.new(width,30,.25),Vector3.new((j-.5)*width-15,0,2.25))
+                    wall.Anchored=true
+                end
+                local beam=part(Vector3.new(12,.25,.25),Vector3.zero)
+                beam:BindToCollisionSummaries(function(rows) spinHits[i]=rows end)
+                beam.AssemblyLinearVelocity=Vector3.zAxis*240
+                beam.AssemblyAngularVelocity=Vector3.zAxis*math.pi*30
+                local bodies={beam}
+                if not alone then table.insert(bodies,part(Vector3.one,Vector3.xAxis*30)) end
+                workspace:StepPhysics(1/60,bodies)
+                assert(math.abs(beam.Position.Z)<.001,tostring(beam.Position))
+                assert(math.abs(beam.AssemblyLinearVelocity.Z+240)<.01)
+                assert(beam.CFrame.RightVector.Y>.999,tostring(beam.CFrame.RightVector))
+            end
+        "#).exec().unwrap();
+        let result = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+        assert!(result.errors.is_empty());
+        lua.load(r#"
+            for i=1,4 do
+                local rows=spinHits[i]
+                assert(#rows==(if i<=2 then 1 else 2),tostring(#rows))
+                local area=0
+                for _,row in rows do area+=row.Area end
+                assert(math.abs(area-3)<.001,tostring(area))
+            end
+        "#).exec().unwrap();
     }
 
     #[test]

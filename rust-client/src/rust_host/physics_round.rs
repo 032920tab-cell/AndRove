@@ -205,6 +205,9 @@ impl Sweep {
         if !self.spinning.is_empty() {
             return true;
         }
+        if order.len() < 2 {
+            return false;
+        }
         order.iter().any(|&i| {
             let body = &bodies[i];
             if body.humanoid_id.is_some() {
@@ -392,7 +395,7 @@ impl Sweep {
             0
         };
         for event in 0..=budget {
-            let pair = if event < budget {
+            let pair = if event < budget && self.rows.len() > 1 {
                 self.earliest(bodies, shapes, ignore, remaining)
             } else {
                 None
@@ -459,11 +462,7 @@ impl Sweep {
                     if self.rotates(i) {
                         let speed = len3(body.ang_vel);
                         if speed > 1e-8 {
-                            let before = body.rot;
-                            let step =
-                                axis_angle_matrix(scale3(body.ang_vel, 1. / speed), speed * dt);
-                            body.rot = orthonormalize(mul_mat(&step, &before));
-                            body.keep_center(before);
+                            integrate_rotation(body, dt);
                             body.step_extents = world_extents(&body.rot, body.collision_half());
                             if body.compound() {
                                 shapes.refresh(i, body);

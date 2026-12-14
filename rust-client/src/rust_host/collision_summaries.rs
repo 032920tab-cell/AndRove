@@ -89,10 +89,6 @@ impl Motion {
             linear: read_vec3_prop(ctx, &b.id, "AssemblyLinearVelocity").unwrap_or_default(),
         }
     }
-    pub(super) fn translated(mut self, delta: [f64; 3]) -> Self {
-        self.center = add3(self.center, delta);
-        self
-    }
     pub(super) fn at(self, point: [f64; 3]) -> [f64; 3] {
         add3(self.linear, cross3(self.angular, sub3(point, self.center)))
     }

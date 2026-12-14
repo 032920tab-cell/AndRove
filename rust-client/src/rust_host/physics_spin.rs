@@ -127,6 +127,7 @@ pub(super) struct Wall {
     collider: usize,
     member: usize,
     face: summaries::Face,
+    tied: Vec<(usize, usize, summaries::Face)>,
 }
 
 impl Wall {
@@ -137,8 +138,24 @@ impl Wall {
         colliders: Colliders<'_>,
         surfaces: &[SurfaceProps],
         contacts: &mut BTreeSet<(String, String)>,
-        frame: Option<&mut summaries::Frame>,
+        mut frame: Option<&mut summaries::Frame>,
     ) {
+        // Report individual patches but distribute a coplanar rebound
+        // around their combined centroid, independent of tile order.
+        let mut patch = self.face;
+        for (member, index, face) in self.tied {
+            let col = colliders.get(index);
+            let Some((id, touch, _, _)) = round::solids(body).nth(member) else {
+                continue;
+            };
+            if touch && col.can_touch {
+                insert_ordered_pair(contacts, id, &col.id);
+            }
+            if let Some(f) = frame.as_deref_mut() {
+                f.fixed(id, summaries::Motion::of(body), col, face);
+            }
+            patch.merge_support(face);
+        }
         let col = colliders.get(self.collider);
         let material = {
             let Some((id, touch, _, _)) = round::solids(body).nth(self.member) else {
@@ -157,7 +174,7 @@ impl Wall {
             }
         };
         body.ensure_inertia(ctx);
-        round::fixed_impulse(ctx, body, col, self.collider, surfaces, material, self.face);
+        round::fixed_impulse(ctx, body, col, self.collider, surfaces, material, patch);
     }
 }
 
@@ -170,7 +187,7 @@ pub(super) fn wall(
     ignore: &HashMap<String, HashSet<String>>,
     mut limit: f64,
 ) -> Result<Option<Wall>, ()> {
-    let mut hit = None;
+    let mut hit: Option<Wall> = None;
     for (member, (id, _, moving, _)) in round::solids(body).enumerate() {
         let area = member_bounds(body, moving, limit);
         let excluded = ignore.get(id);
@@ -189,12 +206,23 @@ pub(super) fn wall(
                 angular: [0.; 3],
             };
             if let Some((time, face)) = cast(Flight::body(body, moving), fixed, limit)? {
+                if let Some(first) = hit.as_mut() {
+                    if first.time - time <= 1e-10
+                        && dot3(first.face.normal, face.normal) > 1. - 1e-8
+                    {
+                        if first.tied.len() < MAX_ACTIVE_TOUCHES - 1 {
+                            first.tied.push((member, collider, face));
+                        }
+                        continue;
+                    }
+                }
                 limit = time;
                 hit = Some(Wall {
                     time,
                     collider,
                     member,
                     face,
+                    tied: Vec::new(),
                 });
             }
         }
@@ -217,120 +245,4 @@ pub(super) fn member_bounds(body: &SimulatedAssembly, part: Solid, h: f64) -> Aa
     let margin = flight.speed_bound() * h;
     Aabb3::from_center_extents(part.position, ext.map(|s| s + margin))
         .swept(scale3(body.lin_vel, h))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn impact(
-    ctx: &world::WorldRef,
-    body: &mut SimulatedAssembly,
-    axis: [f64; 3],
-    limit: f64,
-    colliders: Colliders<'_>,
-    surfaces: &[SurfaceProps],
-    ignore: &HashMap<String, HashSet<String>>,
-    contacts: &mut BTreeSet<(String, String)>,
-    mut frame: Option<&mut summaries::Frame>,
-) -> Option<f64> {
-    let center = body.center();
-    let speed = len3(body.ang_vel);
-    let mut best = limit;
-    let mut clear = true;
-    let mut selected = None;
-    let mut hits = SweepContacts::default();
-    let mark = frame.as_deref().map_or(0, summaries::Frame::mark);
-    for (member, touch, part, _) in round::solids(body) {
-        let reach = len3(sub3(part.position, center)) + 0.5 * len3(part.size);
-        if part.shape > 4 {
-            clear = false;
-            continue;
-        }
-        let ext = world_extents(&part.rotation, scale3(part.size, 0.5));
-        let bounds = Aabb3::from_center_extents(
-            part.position,
-            ext.map(|x| x + reach * (speed * best).min(2.)),
-        )
-        .swept(scale3(body.lin_vel, best));
-        let excluded = ignore.get(member);
-        for (index, col) in colliders.nearby(bounds) {
-            if !round::eligible(body, col, bounds, excluded) {
-                continue;
-            }
-            if col.shape & precise::MESH != 0 {
-                clear = false;
-                continue;
-            }
-            let Some(target) = precise::posed(ctx, &col.id, col.shape, col.bounds) else {
-                clear = false;
-                continue;
-            };
-            let fixed = Flight {
-                part: target,
-                center: target.position,
-                linear: [0.; 3],
-                angular: [0.; 3],
-            };
-            let (time, face) = match cast(Flight::body(body, part), fixed, best) {
-                Ok(Some(hit)) => hit,
-                Ok(None) => continue,
-                Err(()) => {
-                    clear = false;
-                    continue;
-                }
-            };
-            let closer = time < best - 1e-10;
-            hits.consider(member, touch, col, closer);
-            if let Some(f) = frame.as_deref_mut() {
-                if closer {
-                    f.rollback(mark);
-                }
-                f.fixed(
-                    member,
-                    summaries::Motion::of(body).translated(scale3(body.lin_vel, time)),
-                    col,
-                    face,
-                );
-            }
-            if selected.is_none() || time < best {
-                best = time;
-                selected = Some((index, face, member));
-            }
-        }
-    }
-    // A partial result cannot rule out an earlier hit on the linear path.
-    if !clear && body.lin_vel != [0.; 3] {
-        if let Some(f) = frame {
-            f.rollback(mark);
-        }
-        return None;
-    }
-    let before = body.rot;
-    let Some((index, face, member)) = selected else {
-        if body.lin_vel == [0.; 3] {
-            return None;
-        }
-        body.rot = orthonormalize(mul_mat(&axis_angle_matrix(axis, speed * limit), &before));
-        body.keep_center(before);
-        body.pos = add3(body.pos, scale3(body.lin_vel, limit));
-        return Some(limit);
-    };
-    hits.finish(contacts);
-    let material = if body.compound() {
-        read_surface_props(ctx, member)
-    } else {
-        body.surface
-    };
-    body.rot = orthonormalize(mul_mat(&axis_angle_matrix(axis, speed * best), &before));
-    body.keep_center(before);
-    body.pos = add3(body.pos, scale3(body.lin_vel, best));
-    body.ensure_inertia(ctx);
-    round::fixed_impulse(
-        ctx,
-        body,
-        colliders.get(index),
-        index,
-        surfaces,
-        material,
-        face,
-    );
-    Some(best)
 }
