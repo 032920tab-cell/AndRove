@@ -206,8 +206,8 @@ impl Session {
         self.request_value(command, shared, true)
     }
 
-    /// Mutation records are public reply data, not an input flag on the
-    /// command. Only the in-process frame driver can decline that export.
+    /// Mutation records and detailed scheduler reports are public reply
+    /// data. Only the in-process frame driver can decline that export.
     pub(crate) fn request_value(
         &mut self,
         command: &Json,
@@ -1125,11 +1125,17 @@ impl Vm {
         fields.insert("vm_memory_bytes".into(), vm_memory.into());
         fields.insert("world_revision".into(), self.world.borrow().sequence.into());
         let mut response = Json::Object(fields);
-        response["root_scheduler"] = json!({"tracked_tasks":queues.active_tasks,"pending_tasks":queues.pending_tasks,
-            "ready_tasks":queues.ready,"sleeping_tasks":queues.sleeping,"waiting_tasks":queues.waiting,
-            "running_tasks":queues.running,"done_tasks":queues.done,"cancelled_tasks":queues.cancelled,
-            "ready_queue_entries":queues.ready_queue_entries,"sleeping_queue_entries":queues.sleeping_queue_entries,
-            "callback_task_limit":queues.active_task_limit,"callback_ready_queue_limit":queues.queue_limit});
+        // The internal frame driver reads the aggregate queue counts above.
+        // Only external polls need the per-queue and owner breakdowns.
+        if export_mutations {
+            response["root_scheduler"] = json!({"tracked_tasks":queues.active_tasks,"pending_tasks":queues.pending_tasks,
+                "ready_tasks":queues.ready,"sleeping_tasks":queues.sleeping,"waiting_tasks":queues.waiting,
+                "running_tasks":queues.running,"done_tasks":queues.done,"cancelled_tasks":queues.cancelled,
+                "ready_queue_entries":queues.ready_queue_entries,"sleeping_queue_entries":queues.sleeping_queue_entries,
+                "callback_task_limit":queues.active_task_limit,"callback_ready_queue_limit":queues.queue_limit});
+            response["root_ready_owners"] = json!({"available":queues.ready_owner_attribution_available,
+                "owners":[],"total_ready_tasks":queues.ready,"unmapped_queue_entries":queues.ready_queue_entries});
+        }
         // Diagnostic-only fields (read from the session's end report, never by
         // scripts or the server): sorting every script and sampled line each frame
         // cost real time, so they are refreshed at most once a second, and the
@@ -1163,8 +1169,6 @@ impl Vm {
         response["frame_stage_timings"] = super::frame_phases::timings(&self.lua);
         response["actor_stage_timings"] = super::actors::diagnostics(&self.lua).map_err(|e|e.to_string())?;
         }
-        response["root_ready_owners"] = json!({"available":queues.ready_owner_attribution_available,
-            "owners":[],"total_ready_tasks":queues.ready,"unmapped_queue_entries":queues.ready_queue_entries});
         let fields = response.as_object_mut().unwrap();
         for key in [
             "mutations",
@@ -1201,8 +1205,11 @@ impl Vm {
         response["actor_runtime"] = actor_status;
         response["actor_message_drops"] =
             json!(super::actors::dropped_messages(&self.lua).map_err(|e| e.to_string())?);
-        response["signal_diagnostics"] =
-            json!(signals::periodic_diagnostics(&self.lua, Instant::now()).map_err(|e| e.to_string())?);
+        let signal_report = signals::periodic_diagnostics(&self.lua, Instant::now())
+            .map_err(|e| e.to_string())?;
+        if export_mutations {
+            response["signal_diagnostics"] = json!(signal_report);
+        }
         response["idle_control"] = super::idle::report(&self.lua, Instant::now());
         response["script_runtime"] = script_status;
         response["runtime_thread_integrity"] = thread_integrity;

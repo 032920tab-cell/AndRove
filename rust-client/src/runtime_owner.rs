@@ -1377,7 +1377,7 @@ mod tests {
 
     #[test]
     #[cfg(feature = "rust-host")]
-    fn frame_driver_drops_only_the_reply_log_and_public_polls_still_export_it() {
+    fn frame_driver_keeps_counts_but_only_public_polls_export_logs_and_queue_details() {
         let mut runtime = Runtime::new(fixture(), 32).unwrap();
         let started = runtime.call(json!({
             "op":"execute", "timeout_ms":1000,
@@ -1407,6 +1407,10 @@ mod tests {
         for x in 2..=4 {
             let reply = if x == 3 { runtime.poll_with_budget(64) } else { runtime.poll() }.unwrap();
             successful(&reply).unwrap();
+            assert!(reply["root_pending_tasks"].is_u64());
+            for name in ["root_scheduler", "root_ready_owners", "signal_diagnostics"] {
+                assert_eq!(reply.get(name).is_some_and(Value::is_object), x != 3);
+            }
             if x == 3 {
                 assert!(reply["mutations"].as_array().unwrap().is_empty());
                 assert!(reply.get("mutations_truncated").is_none());
