@@ -165,7 +165,8 @@ impl<'a> Segment<'a> {
         let prev = &store.animation_poses;
         let base = if let Some(v) = desired.get(id) {
             v.clone()
-        } else if prev.owned.get(id).is_some_and(|v| current_is(ctx, id, v)) {
+        } else if prev.owned.binary_search_by(|(key, _)| key.as_str().cmp(id))
+            .is_ok_and(|i| current_is(ctx, id, &prev.owned[i].1)) {
             prev.ik.rest(id).unwrap_or_else(identity)
         } else {
             read(ctx, id, "Transform").unwrap_or_else(identity)
@@ -551,7 +552,7 @@ impl Chain<'_> {
 pub(super) fn evaluate(
     ctx: &WorldRef,
     store: &Store,
-    desired: &mut Poses,
+    targets: &mut Vec<(String, Pose)>,
     mut get_rig: impl FnMut(&str) -> Option<Rc<Rig>>,
 ) -> Results {
     let mut result = Results::default();
@@ -568,6 +569,12 @@ pub(super) fn evaluate(
             .map(|id| (number(ctx, id, "Priority", 0.) as i32, id.to_owned()))
             .collect::<Vec<_>>()
     };
+    if controls.is_empty() {
+        return result;
+    }
+    // Only active controls need random access and ordered insertions.
+    // Move the blends, then restore the sorted slice for normal playback.
+    let mut desired: Poses = targets.drain(..).collect();
     controls.sort_unstable();
     let mut remaining = 4096;
     for (_, id) in controls {
@@ -577,17 +584,18 @@ pub(super) fn evaluate(
         let Some(rig) = get_rig(&animator) else {
             continue;
         };
-        let Some(chain) = resolve(ctx, &id, &rig, store, desired) else {
+        let Some(chain) = resolve(ctx, &id, &rig, store, &desired) else {
             continue;
         };
         if chain.nodes.len() > remaining {
             continue;
         }
         remaining -= chain.nodes.len();
-        if let Some(value) = chain.solve(ctx, &id, rig.clone(), store, desired, &mut result) {
+        if let Some(value) = chain.solve(ctx, &id, rig.clone(), store, &mut desired, &mut result) {
             result.controls.insert(id, value);
         }
     }
+    targets.extend(desired);
     result
 }
 

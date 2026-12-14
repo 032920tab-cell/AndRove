@@ -458,6 +458,40 @@ const IK_RIG: &str = r#"
 "#;
 
 #[test]
+fn sorted_ownership_follows_controls_and_discards_one_frame_releases() {
+    let (lua, ctx) = setup();
+    complete(&lua, "test", clip(4.));
+    lua.load(IK_RIG).exec().unwrap();
+    let check = |expected| {
+        let store = ensure_store(&lua);
+        let owned = &store.animation_poses.owned;
+        assert_eq!(owned.len(), expected);
+        assert!(owned.windows(2).all(|w| w[0].0 < w[1].0));
+        if expected == 0 {
+            assert_eq!(owned.capacity(), 0);
+        }
+    };
+    lua.load("track:Play(0,1,0); track.TimePosition=1").exec().unwrap();
+    step(&lua, &ctx, 0.);
+    check(2);
+    lua.load("ik.Enabled=true").exec().unwrap();
+    step(&lua, &ctx, 0.01);
+    check(3);
+    lua.load("ik.Enabled=false").exec().unwrap();
+    step(&lua, &ctx, 0.01);
+    check(2);
+    lua.load(r#"
+        assert(joint.Transform.X==2 and bone.Transform.X==1 and wrist.Transform==CFrame.identity)
+        wrist.Transform=CFrame.new(9,0,0)
+        track:Stop(0)
+    "#).exec().unwrap();
+    step(&lua, &ctx, 0.);
+    check(0);
+    lua.load("assert(joint.Transform.X==0 and bone.Transform.X==0 and wrist.Transform.X==9)")
+        .exec().unwrap();
+}
+
+#[test]
 fn ik_queries_target_offsets_rotation_smoothing_and_priority() {
     let (lua, ctx) = setup();
     lua.load(IK_RIG).exec().unwrap();

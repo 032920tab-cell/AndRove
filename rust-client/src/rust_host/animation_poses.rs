@@ -14,7 +14,8 @@ pub(super) mod targets;
 #[derive(Default)]
 pub(super) struct State {
     ik: ik::Results,
-    owned: BTreeMap<String, CFrameValue>,
+    /// Unique and sorted by ID, without the previous frame's releases.
+    owned: Vec<(String, CFrameValue)>,
     owned_numbers: FaceValues,
     last_error: Option<String>,
     /// Each playing Animator's rig from earlier frames (see `CachedRig`).
@@ -583,11 +584,13 @@ fn current_number_is(ctx: &WorldRef, id: &str, key: &str, expected: f64) -> bool
 }
 struct Plan {
     ik: ik::Results,
+    /// The first owned_len rows remain under animation control. Releases
+    /// follow them in their original ID order, for this commit only.
     targets: Vec<(String, CFrameValue)>,
+    owned_len: usize,
     numbers: Vec<FaceWrite>,
     /// The rigs whose joint ends guard this evaluation (see `guards`).
     guard_rigs: Vec<Rc<Rig>>,
-    owned: BTreeMap<String, CFrameValue>,
     owned_numbers: FaceValues,
 }
 /// The frame's maps are rebuilt every frame; their order is never used (see the sorts
@@ -750,13 +753,13 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
     // Blend in id order, as before (the first error must be the same one).
     let mut contributions = contributions.into_iter().collect::<Vec<_>>();
     contributions.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let mut desired = BTreeMap::new();
+    let mut targets = Vec::with_capacity(contributions.len());
     for (id, mut contributions) in contributions {
-        desired.insert(String::from(&*id), blend(&mut contributions)?);
+        targets.push((String::from(&*id), blend(&mut contributions)?));
     }
     // Process controls in priority order on top of the blended tracks. A rig
     // can have controls without playing a clip, or both in the same frame.
-    let ik = ik::evaluate(ctx, store, &mut desired, |animator| {
+    let ik = ik::evaluate(ctx, store, &mut targets, |animator| {
         if let Some((rig, _)) = rigs.get(animator) {
             return rig.clone();
         }
@@ -769,14 +772,15 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
     cache.retain(|animator, _| rigs.contains_key(animator));
     drop(cache);
     let desired_numbers = finish_faces(face_groups, face_count);
-    let mut targets = desired
-        .iter()
-        .map(|(id, f)| (id.clone(), f.clone()))
-        .collect::<Vec<_>>();
+    let owned_len = targets.len();
+    let mut next = 0;
     // Release only values still owned by the last evaluation. Later script
     // writes and replacement received poses must survive stopping the track.
     for (id, frame) in &store.animation_poses.owned {
-        if !desired.contains_key(id)
+        while next < owned_len && targets[next].0 < *id {
+            next += 1;
+        }
+        if (next == owned_len || targets[next].0 != *id)
             && current_is(ctx, id, frame)
             && ctx.borrow().nodes.get(id).is_some_and(|n| !n.destroyed)
         {
@@ -790,7 +794,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
         targets,
         numbers,
         guard_rigs: used_rigs,
-        owned: desired,
+        owned_len,
         owned_numbers: desired_numbers,
     })
 }
@@ -838,7 +842,13 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             world::refresh_derived_properties(lua)?;
         }
         written?;
-        Ok((plan.owned, plan.owned_numbers, plan.ik))
+        let mut owned = plan.targets;
+        owned.truncate(plan.owned_len);
+        // A stopped rig should not keep a peak-sized pose buffer alive.
+        if owned.capacity() > owned.len().saturating_mul(2) {
+            owned.shrink_to_fit();
+        }
+        Ok((owned, plan.owned_numbers, plan.ik))
     });
     let mut store = ensure_store(lua);
     match result {
