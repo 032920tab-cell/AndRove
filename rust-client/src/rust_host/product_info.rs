@@ -110,7 +110,7 @@ fn public_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Table
 
 // Only the typed metadata source. Page hydration must not recurse into
 // the developerProducts list or trigger a web lookup.
-pub(super) fn metadata<T>(
+pub(in crate::rust_host) fn metadata<T>(
     lua: &Lua,
     ctx: &WorldRef,
     kind: &str,

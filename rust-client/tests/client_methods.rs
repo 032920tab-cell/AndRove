@@ -554,6 +554,47 @@ fn audio_lists_and_metadata_share_validated_local_records() {
 }
 
 #[test]
+fn free_store_lists_validate_prices_types_and_resolve_asset_ids() {
+    let mut initial=snapshot();
+    initial["client_api"]["freeModels"]=json!([
+        {"Id":1,"Name":"Tree Paid","PriceInRobux":8},
+        {"Id":2,"Name":"Tree Decal","AssetTypeId":13},
+        {"Id":3,"Name":"Tree Legacy","Extra":true},
+        {"asset":{"id":4,"name":"Tree Store","assetTypeId":10},
+         "creatorStoreProduct":{"purchasePrice":{"quantity":{"significand":0}}}},
+        5,5,6,7,8,9,10,11
+    ]);
+    let mut vm=Runtime::new(initial,32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "freeDecals":[5,{"AssetId":6},6,{"Name":"Tree Paid","Price":2}],
+        "productInfo":{"Asset":{
+            "5":{"Name":"Tree Model","AssetTypeId":10,"PriceInRobux":0,"Creator":{"Name":"Artist"},"Owned":true},
+            "6":{"Name":"Tree Decal","AssetTypeId":13,"PriceInRobux":0},
+            "7":{"Name":"Tree Paid","AssetTypeId":10,"PriceInRobux":3},
+            "8":{"Name":"Tree Unknown","AssetTypeId":10},
+            "9":{"Name":"Tree Mismatch","AssetTypeId":10,"AssetId":4,"PriceInRobux":0},
+            "10":{"Name":"Tree Offsale","AssetTypeId":10,"PriceInRobux":0,"IsForSale":false},
+            "11":{"Name":"Tree Tickets","AssetTypeId":10,"PriceInTickets":0}
+        }}
+    }))))).unwrap();
+    run(&mut vm,r#"
+        local ins=game:GetService("InsertService")
+        local rows=ins:GetFreeModelsAsync("tree",0)[1].Results
+        assert(#rows==3,tostring(#rows))
+        assert(rows[1].Id==3 and rows[1].Extra==nil and rows[2].AssetId==4)
+        assert(rows[3].AssetId==5 and rows[3].CreatorName=="Artist" and rows[3].Owned==nil)
+        local decals=ins:GetFreeDecalsAsync("tree",0)[1].Results
+        assert(#decals==1 and decals[1].AssetId==6)
+    "#);
+    vm.patch_client_data(json!({"productInfo":{},"freeDecals":[]})).unwrap();
+    run(&mut vm,r#"
+        local ins=game.InsertService
+        assert(#ins:GetFreeModelsAsync("tree",0)[1].Results==2)
+        assert(#ins:GetFreeDecalsAsync("tree",0)[1].Results==0)
+    "#);
+}
+
+#[test]
 fn creator_store_host_rows_obey_type_price_and_metadata_identity() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     let audio = json!({"asset":{"id":7,"assetTypeId":3,"title":"Rain","durationSeconds":5}});

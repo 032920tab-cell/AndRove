@@ -102,10 +102,19 @@ fn translate(lua: &Lua, item: &Json, expected: i64) -> Result<Option<Table>> {
     Ok(Some(t))
 }
 
-fn audio_id(v: &Json) -> Option<i64> {
+fn store_id(v: &Json) -> Option<i64> {
     v.as_i64()
         .or_else(|| v.as_str()?.parse().ok())
         .filter(|id| (1..=9_007_199_254_740_991).contains(id))
+}
+fn asset_reference(row: &Json) -> Option<i64> {
+    store_id(row).or_else(|| {
+        let fields = row.as_object()?;
+        if fields.len() != 1 {
+            return None;
+        }
+        store_id(fields.get("Id").or_else(|| fields.get("AssetId"))?)
+    })
 }
 
 fn local_audio(lua: &Lua, row: &Json, expected: Option<i64>) -> Result<Option<Table>> {
@@ -117,7 +126,7 @@ fn local_audio(lua: &Lua, row: &Json, expected: Option<i64>) -> Result<Option<Ta
         .into_iter()
         .flatten()
     {
-        let Some(n) = audio_id(field) else {
+        let Some(n) = store_id(field) else {
             return Ok(None);
         };
         if id.is_some_and(|v| v != n) {
@@ -212,14 +221,7 @@ fn audio_list(lua: &Lua, ctx: &WorldRef, rows: &Json) -> Result<Start> {
     let mut seen = std::collections::HashSet::new();
     let out = lua.create_table()?;
     for row in rows {
-        let reference = audio_id(row).or_else(|| {
-            let fields = row.as_object()?;
-            if fields.len() != 1 {
-                return None;
-            }
-            audio_id(fields.get("Id").or_else(|| fields.get("AssetId"))?)
-        });
-        let item = if let Some(id) = reference {
+        let item = if let Some(id) = asset_reference(row) {
             if seen.contains(&id) {
                 continue;
             }
@@ -271,6 +273,125 @@ pub(super) fn metadata(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> 
     ))
 }
 
+fn free_row(
+    lua: &Lua,
+    row: &Json,
+    expected: i64,
+    reference: Option<i64>,
+    legacy: bool,
+) -> Result<Option<Table>> {
+    if !row.is_object()
+        || row
+            .get("AssetTypeId")
+            .is_some_and(|v| v.as_i64() != Some(expected))
+        || row.get("InfoType").is_some_and(|v| v != "Asset")
+        || row["IsForSale"] == false
+        || row["IsOffSale"] == true
+        || row["IsContentDeleted"] == true
+        || row["PriceStatus"] == "Off Sale"
+        || row["IsFree"] == false
+    {
+        return Ok(None);
+    }
+    let mut id = reference;
+    for field in [
+        row.get("Id"),
+        row.get("AssetId"),
+        row.get("TargetId"),
+        row["asset"].get("id"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let Some(n) = store_id(field) else {
+            return Ok(None);
+        };
+        if id.is_some_and(|v| v != n) {
+            return Ok(None);
+        }
+        id = Some(n);
+    }
+    let priced = row.get("PriceInRobux").is_some() || row.get("Price").is_some();
+    for price in [
+        row.get("PriceInRobux"),
+        row.get("Price"),
+        row.get("PriceInTickets"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if price.as_f64() != Some(0.) {
+            return Ok(None);
+        }
+    }
+    if row.get("asset").is_some() {
+        return translate(lua, row, expected);
+    }
+    // Named snapshot entries predate typed store metadata and are already
+    // curated. For all other sources require explicit type and zero price.
+    if !legacy && (!priced || id.is_none() || row["AssetTypeId"].as_i64() != Some(expected)) {
+        return Ok(None);
+    }
+    let Some(name) = row
+        .get("Name")
+        .or_else(|| row.get("AssetName"))
+        .and_then(Json::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let t = lua.create_table()?;
+    t.raw_set("Name", name)?;
+    t.raw_set("AssetId", id)?;
+    if row.get("Id").is_some() {
+        t.raw_set("Id", id)?;
+    }
+    t.raw_set("AssetName", row["AssetName"].as_str())?;
+    t.raw_set(
+        "CreatorName",
+        row["CreatorName"]
+            .as_str()
+            .or_else(|| row["Creator"]["Name"].as_str()),
+    )?;
+    t.raw_set("AssetVersionId", store_id(&row["AssetVersionId"]))?;
+    Ok(Some(t))
+}
+
+fn free_list(lua: &Lua, ctx: &WorldRef, data: &Json, expected: i64, legacy: bool) -> Result<Start> {
+    let rows = data
+        .as_array()
+        .filter(|a| a.len() <= 10000)
+        .ok_or_else(|| err("Invalid Creator Store catalog"))?;
+    let out = lua.create_table()?;
+    let mut seen = std::collections::HashSet::new();
+    for row in rows {
+        let item = if let Some(id) = asset_reference(row) {
+            if seen.contains(&id) {
+                continue;
+            }
+            crate::rust_host::services::product_info::metadata(lua, ctx, "Asset", id, |record| {
+                free_row(lua, record, expected, Some(id), false)
+            })
+            .transpose()?
+            .flatten()
+        } else {
+            free_row(lua, row, expected, None, legacy)?
+        };
+        let Some(item) = item else { continue };
+        if let Some(id) = item.raw_get::<Option<i64>>("AssetId")? {
+            if !seen.insert(id) {
+                continue;
+            }
+        }
+        out.raw_push(item)?;
+    }
+    Ok(Start::Ready(values(vec![
+        Value::Table(out),
+        Value::Nil,
+        Value::Boolean(true),
+    ])))
+}
+
 fn search(
     lua: &Lua,
     ctx: &WorldRef,
@@ -286,28 +407,14 @@ fn search(
             if expected == 3 {
                 return audio_list(lua, ctx, &data);
             }
-            let rows = data
-                .as_array()
-                .filter(|rows| rows.len() <= 10000)
-                .ok_or_else(|| err("Invalid Creator Store catalog"))?;
-            let out = lua.create_table()?;
-            for row in rows {
-                if let Some(item) = translate(lua, row, expected)? {
-                    out.raw_push(item)?;
-                }
-            }
-            return Ok(Start::Ready(values(vec![
-                Value::Table(out),
-                Value::Nil,
-                Value::Boolean(true),
-            ])));
+            return free_list(lua, ctx, &data, expected, false);
         }
     }
     if configured(ctx, topic) {
         let w = ctx.borrow();
         let rows = match w.snapshot["client_api"].get(topic) {
             Some(v) if expected == 3 && v.is_array() => return audio_list(lua, ctx, v),
-            Some(v) if v.is_array() => codec::from_json(lua, v)?,
+            Some(v) if v.is_array() => return free_list(lua, ctx, v, expected, true),
             _ => Value::Table(lua.create_table()?),
         };
         return Ok(Start::Ready(values(vec![

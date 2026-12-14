@@ -317,7 +317,7 @@ type PhysicsServiceStates =
 #[path = "service_pages.rs"]
 mod service_pages;
 #[path = "product_info.rs"]
-mod product_info;
+pub(super) mod product_info;
 
 fn chat_set_bubble_chat_settings(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     if !matches!(args.front(), Some(Value::Table(_))) {
