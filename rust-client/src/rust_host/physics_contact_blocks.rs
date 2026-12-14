@@ -244,7 +244,7 @@ mod tests {
                             rel_rot: IDENTITY_ROT,
                             half_size: b.half_size,
                             can_touch: true,
-                            can_collide: true,
+                            can_collide: b.can_collide,
                         });
                         b.members.push(MemberInit {
                             shape: 1,
@@ -253,7 +253,8 @@ mod tests {
                             rel_rot: IDENTITY_ROT,
                             half_size: [0.2; 3],
                             can_touch: true,
-                            can_collide: true,
+                            // Include both all-sensor and mixed welds.
+                            can_collide: b.can_collide && i % 2 == 0,
                         });
                     }
                     b
@@ -281,6 +282,7 @@ mod tests {
                 &mut crossings,
                 &mut blocks,
                 1. / 60.,
+                bodies.iter().any(SimulatedAssembly::has_sensor),
             );
             assert!(!contacts.is_empty() && !crossings.is_empty());
             assert!(crossings.iter().any(|(a, _)| a.starts_with("extended-")));

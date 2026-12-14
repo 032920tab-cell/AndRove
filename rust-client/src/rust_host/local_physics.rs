@@ -2194,9 +2194,14 @@ struct MemberView<'a> {
     rel_rot: &'a [f64; 9],
     half_size: [f64; 3],
     can_touch: bool,
+    can_collide: bool,
 }
 
 impl SimulatedAssembly {
+    fn has_sensor(&self) -> bool {
+        self.can_touch && (!self.can_collide || self.members.iter().any(|m| m.can_touch && !m.can_collide))
+    }
+
     fn collision_half(&self) -> [f64; 3] {
         self.half_size.map(|n| n.max(0.05))
     }
@@ -2209,6 +2214,7 @@ impl SimulatedAssembly {
             rel_rot: &IDENTITY_ROT,
             half_size: self.half_size,
             can_touch: self.can_touch,
+            can_collide: self.can_collide,
         });
         root.into_iter()
             .chain(self.members.iter().map(|m| MemberView {
@@ -2218,6 +2224,7 @@ impl SimulatedAssembly {
                 rel_rot: &m.rel_rot,
                 half_size: m.half_size,
                 can_touch: m.can_touch,
+                can_collide: m.can_collide,
             }))
     }
 }
@@ -2956,7 +2963,7 @@ fn run_simulation(
     }
 
     let mut flights = round::Sweep::default();
-    let moving_sensor = assemblies.iter().any(|b| b.can_touch && !b.can_collide);
+    let moving_sensor = assemblies.iter().any(SimulatedAssembly::has_sensor);
     let trace = moving_sensor || !scene.triggers.is_empty() || !passive.is_empty();
     for substep in 0..substeps {
         if let Some(frame) = blocks.summaries.as_deref_mut() {
@@ -3050,7 +3057,7 @@ fn run_simulation(
             position::observe(&assemblies);
         }
         swept_trigger_contacts(
-            ctx, &assemblies, &scene, &passive, &mut substep_contacts, &mut blocks, h,
+            ctx, &assemblies, &scene, &passive, &mut substep_contacts, &mut blocks, h, moving_sensor,
         );
     }
 
@@ -3300,6 +3307,7 @@ fn crosses(start: Aabb3, delta: [f64; 3], other: Aabb3) -> bool {
 
 // Sweep after solving walls, so an unreachable trigger behind a barrier
 // cannot fire. These pairs produce events but never a collision impulse.
+#[allow(clippy::too_many_arguments)]
 fn swept_trigger_contacts(
     ctx: &world::WorldRef,
     bodies: &[SimulatedAssembly],
@@ -3308,8 +3316,8 @@ fn swept_trigger_contacts(
     contacts: &mut BTreeSet<(String, String)>,
     blocks: &mut ContactBlocks,
     h: f64,
+    triggers: bool,
 ) {
-    let triggers = bodies.iter().any(|b| b.can_touch && !b.can_collide);
     // Equal translations give every moving pair a zero relative sweep.
     // Still test static/passive targets and final overlaps as usual.
     let mut deltas = bodies.iter().filter(|b| b.can_touch).map(|b| sub3(b.pos, b.step_start));
@@ -3325,26 +3333,30 @@ fn swept_trigger_contacts(
     for (index, body) in bodies.iter().enumerate() {
         let rotating=spin::traced(body);
         let moved = rotating || body.step_start != body.pos;
-        if !body.can_touch || (body.can_collide && (!moved
-            || (scene.triggers.is_empty() && passive.is_empty())))
-        {
+        if !body.can_touch || (!moved && !relative_motion) {
             continue;
         }
         let delta = sub3(body.pos, body.step_start);
         for member in body.parts().filter(|m| m.can_touch) {
+            if member.can_collide && (!moved || (scene.triggers.is_empty() && passive.is_empty())) {
+                continue;
+            }
             let start = swept_member_bounds(body, member);
             let area=spin::sensor_bounds(body,member).unwrap_or_else(||start.swept(delta));
-            if !body.can_collide && relative_motion {
+            if !member.can_collide && relative_motion {
                 // Compare moving triggers in the other body's reference
                 // frame. Crossing the same spot at different times is a miss.
                 let first = if has_solids { 0 } else { index + 1 };
                 for (j, other) in blocks.nearby_from(bodies, area, first) {
-                    if !other.can_touch || (!other.can_collide && j <= index) {
+                    if !other.can_touch || j == index {
                         continue;
                     }
+                    // Solid targets never initiate a sensor sweep. Only
+                    // sensor/sensor pairs can be skipped by assembly order.
+                    let targets = other.parts().filter(|m| m.can_touch && (m.can_collide || j > index));
                     let relative = sub3(delta, sub3(other.pos, other.step_start));
                     if rotating || spin::traced(other) {
-                        for target in other.parts().filter(|m|m.can_touch) {
+                        for target in targets {
                             let bounds=spin::sensor_bounds(other,target).unwrap_or_else(||
                                 swept_member_bounds(other,target).swept(sub3(other.pos,other.step_start)));
                             if area.overlaps(&bounds,TOUCH_MARGIN)
@@ -3357,7 +3369,7 @@ fn swept_trigger_contacts(
                     if relative == [0.; 3] {
                         continue;
                     }
-                    for target in other.parts().filter(|m| m.can_touch) {
+                    for target in targets {
                         let bounds = swept_member_bounds(other, target);
                         if crosses(start, relative, bounds)
                             && precise::crossing(precise::sensor(body,member), precise::sensor(other,target), relative) {
@@ -3383,7 +3395,7 @@ fn swept_trigger_contacts(
                     insert_ordered_pair(contacts, &member.id, &col.id);
                 }
             };
-            if body.can_collide {
+            if member.can_collide {
                 scene.visit_triggers(area, test);
             } else {
                 for (_, col) in scene.nearby(area) {
@@ -8807,6 +8819,87 @@ mod tests {
         "#).exec().unwrap();
         pump_frames(&lua,&ctx,&sched,2,1./60.);
         lua.load("assert(table.concat(hits,',')=='1',table.concat(hits,','))").exec().unwrap();
+    }
+
+    #[test]
+    fn rotating_weld_sensor_reports_arc_contacts_without_self_touches() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=0
+            local function cube(x,y)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one*.5
+                p.Position=Vector3.new(x,40+y,0)
+                return p
+            end
+            local root=cube(0,0)
+            local sensor=cube(math.sqrt(18),0)
+            sensor.CanCollide=false
+            sensor.Massless=true
+            local link=Instance.new("WeldConstraint",root)
+            link.Part0=root;link.Part1=sensor
+            local onArc=cube(3,3)
+            onArc.Anchored=true
+            local onChord=cube(2,2)
+            onChord.Anchored=true
+            hits={}
+            sensor.Touched:Connect(function(p) table.insert(hits,p) end)
+            expected=onArc
+            root.AssemblyAngularVelocity=Vector3.zAxis*math.pi*30
+            workspace:StepPhysics(1/60,{root})
+            assert(sensor.Position.Y>44 and math.abs(sensor.Position.X)<.001)
+            root.AssemblyAngularVelocity=Vector3.zero
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,2,1./60.);
+        lua.load("assert(#hits==1 and hits[1]==expected,tostring(#hits))").exec().unwrap();
+    }
+
+    #[test]
+    fn welded_sensor_crosses_solids_without_stopping_its_root() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=0
+            hits={}
+            for i,reverse in {false,true} do
+                local function cube(x,y)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.one*.5
+                    p.Position=Vector3.new(x,40*i+y,0)
+                    return p
+                end
+                local root=cube(-6,0)
+                root.CanTouch=false
+                local sensor=cube(-6,5)
+                sensor.CanCollide=false
+                sensor.Massless=true
+                local link=Instance.new("WeldConstraint",root)
+                link.Part0=root;link.Part1=sensor
+                local wall=cube(-3,5)
+                wall.Anchored=true
+                local moving=cube(2,5)
+                moving.AssemblyLinearVelocity=-Vector3.xAxis*120
+                local silent=cube(4,5)
+                silent.Anchored=true
+                silent.CanTouch=false
+                hits[i]={}
+                sensor.Touched:Connect(function(p)
+                    table.insert(hits[i],if p==wall then "wall" elseif p==moving then "moving" else "unexpected")
+                end)
+                root.AssemblyLinearVelocity=Vector3.xAxis*720
+                workspace:StepPhysics(1/60,if reverse then {moving,root} else {root,moving})
+                assert(math.abs(root.Position.X-6)<.001 and math.abs(sensor.Position.X-6)<.001)
+                assert(math.abs(moving.AssemblyLinearVelocity.X+120)<.001)
+                root.AssemblyLinearVelocity=Vector3.zero
+                moving.AssemblyLinearVelocity=Vector3.zero
+            end
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,2,1./60.);
+        lua.load(r#"
+            for i,list in hits do
+                table.sort(list)
+                assert(table.concat(list,",")=="moving,wall",i..": "..table.concat(list,","))
+            end
+        "#).exec().unwrap();
     }
 
     #[test]
