@@ -94,6 +94,21 @@ impl Shapes {
             }
         }
     }
+    // Only the rotating assembly's cached relative boxes change at an event.
+    pub(super) fn refresh(&mut self, id: usize, body: &SimulatedAssembly) {
+        let Some(range) = self.ranges.get_mut(id).and_then(Option::as_mut) else {
+            return;
+        };
+        let pieces = &mut self.pieces[range.first..range.end];
+        for p in pieces.iter_mut() {
+            p.bounds = body.members[p.index].relative_box(body.rot);
+        }
+        range.area = pieces[0].bounds;
+        for p in &pieces[1..] {
+            range.area.include(p.bounds);
+        }
+    }
+
     #[inline]
     pub(super) fn bounds(&self, id: usize, body: &SimulatedAssembly) -> Aabb3 {
         match self.ranges.get(id).and_then(Option::as_ref) {
@@ -267,10 +282,10 @@ impl Impact {
         contacts: &mut BTreeSet<(String, String)>,
         mut frame: Option<&mut summaries::Frame>,
     ) {
-        if len3(sub3(sub3(a.pos, b.pos), self.delta)) > 1e-6 {
+        if len3(sub3(sub3(a.center(), b.center()), self.delta)) > 1e-6 {
             return;
         }
-        let shift = sub3(b.pos, self.origin);
+        let shift = sub3(b.center(), self.origin);
         let mut face = self.face;
         face.point = add3(face.point, shift);
         for (left, right, mut patch) in self.tied {
@@ -369,6 +384,7 @@ fn cast_pair(
 }
 
 impl Shapes {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn impact(
         &self,
         i: usize,
@@ -377,30 +393,53 @@ impl Shapes {
         b: &SimulatedAssembly,
         ignore: &HashMap<String, HashSet<String>>,
         mut limit: f64,
+        rotating: [bool; 2],
     ) -> Option<Impact> {
+        let angular = rotating[0] || rotating[1];
         let v = sub3(a.lin_vel, b.lin_vel);
         let speed = len3(v);
-        if speed < 1e-9 {
+        if !angular && speed < 1e-9 {
             return None;
         }
         let mut best: Option<Impact> = None;
-        let target = self.bounds(j, b);
+        let target = if rotating[1] {
+            spin::bounds(b, limit)
+        } else {
+            self.bounds(j, b).swept(scale3(b.lin_vel, limit))
+        };
         for left in self.pieces(i, a) {
-            let path = left.bounds.swept(scale3(v, limit));
+            let path = if rotating[0] {
+                spin::member_bounds(a, precise::piece(a, left.index), limit)
+            } else {
+                left.bounds.swept(scale3(a.lin_vel, limit))
+            };
             if !path.overlaps(&target, 1e-7) {
                 continue;
             }
             let excluded = ignore.get(a.contact_id(left.index).0);
             let moving = precise::piece(a, left.index);
             for right in self.pieces(j, b) {
-                if !path.overlaps(&right.bounds, 1e-7)
+                let other = if rotating[1] {
+                    spin::member_bounds(b, precise::piece(b, right.index), limit)
+                } else {
+                    right.bounds.swept(scale3(b.lin_vel, limit))
+                };
+                if !path.overlaps(&other, 1e-7)
                     || excluded.is_some_and(|ids| ids.contains(b.contact_id(right.index).0))
                 {
                     continue;
                 }
-                let Some((time, face)) =
+                let Some((time, face)) = (if angular {
+                    spin::members(a, left.index, b, right.index, limit, rotating).map(
+                        |(t, mut face)| {
+                            // Store all patches in the target's translating frame.
+                            face.point = sub3(face.point, scale3(b.lin_vel, t));
+                            (t, face)
+                        },
+                    )
+                } else {
                     cast_pair(&moving, &precise::piece(b, right.index), v, speed, limit)
-                else {
+                }) else {
                     continue;
                 };
                 if time <= 1e-9 {
@@ -415,7 +454,10 @@ impl Shapes {
                     }
                 }
                 if let Some(hit) = best.as_mut() {
-                    if (hit.time - time).abs() * speed <= 1e-7
+                    // A zero relative center speed does not imply simultaneous
+                    // hits when the member tips are moving.
+                    let tolerance = if angular { 1e-10 } else { 1e-7 / speed };
+                    if (hit.time - time).abs() <= tolerance
                         && dot3(hit.face.normal, face.normal) > 1. - 1e-8
                     {
                         hit.tied.push((left.index, right.index, face));
@@ -429,8 +471,8 @@ impl Shapes {
                     tied: Vec::new(),
                     left: left.index,
                     right: right.index,
-                    delta: add3(sub3(a.pos, b.pos), scale3(v, time)),
-                    origin: b.pos,
+                    delta: add3(sub3(a.center(), b.center()), scale3(v, time)),
+                    origin: b.center(),
                 });
             }
         }

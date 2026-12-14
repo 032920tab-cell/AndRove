@@ -2992,7 +2992,7 @@ fn run_simulation(
         flights.begin();
         for (index, asm) in assemblies.iter_mut().enumerate() {
             clamp_motion(asm);
-            if contact_order.len() > 1 && !has_hulls
+            if contact_order.len() > 1
                 && flights.defer_spin(ctx, index, asm, h, colliders, &no_collide) {
                 continue;
             }
@@ -3030,7 +3030,7 @@ fn run_simulation(
         if contact_order.len() > 1 {
             if sweep {
                 flights.advance(ctx, &mut assemblies, colliders, &surface_rows, &no_collide,
-                    h, &mut substep_contacts, blocks.summaries.as_deref_mut(), &mut nearby, &blocks.shapes, gravity);
+                    h, &mut substep_contacts, blocks.summaries.as_deref_mut(), &mut nearby, &mut blocks.shapes, gravity);
             }
             solve_dynamic_collisions(
                 ctx, &mut assemblies, &mut contact_order, &no_collide,
@@ -8234,6 +8234,55 @@ mod tests {
             drop(0,true)
             drop(2,false)
         "#).exec().unwrap()
+    }
+
+    #[test]
+    fn spinning_weld_strikes_dynamic_parts_with_member_filters() {
+        let (lua, _world, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            for i,filtered in {true,false,false,false} do
+                local center=Vector3.new(0,i*40,0)
+                local function cube(offset)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.one*.5
+                    p.Position=center+offset
+                    p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                    return p
+                end
+                local a=cube(-Vector3.xAxis*math.sqrt(18))
+                local b=cube(Vector3.xAxis*math.sqrt(18))
+                local weld=Instance.new("WeldConstraint",a)
+                weld.Part0=a;weld.Part1=b
+                local target=cube(Vector3.new(3,3,0))
+                local partner
+                if i==4 then
+                    partner=cube(Vector3.new(3,3,3))
+                    local link=Instance.new("WeldConstraint",target)
+                    link.Part0=target;link.Part1=partner
+                    target.AssemblyAngularVelocity=-Vector3.zAxis*30
+                end
+                local ignore=Instance.new("NoCollisionConstraint",target)
+                ignore.Part0=target;ignore.Part1=if filtered then b else a
+                local drift=if i==3 then Vector3.zAxis*120 else Vector3.zero
+                target.AssemblyLinearVelocity=drift
+                a.AssemblyAngularVelocity=Vector3.zAxis*math.pi*30
+                a.AssemblyLinearVelocity=drift
+                workspace:StepPhysics(1/60,if i==3 then {target,a} else {a,target})
+                local recoil=target.AssemblyLinearVelocity-drift
+                if filtered then
+                    assert(recoil.Magnitude<.001 and b.Position.Y>center.Y+4)
+                else
+                    assert(recoil.Magnitude>10,tostring(recoil))
+                    local ratio=if partner then 1 else 2
+                    assert((recoil+ratio*(a.AssemblyLinearVelocity-drift)).Magnitude<.002)
+                    if partner then
+                        assert(math.abs((partner.Position-target.Position).Magnitude-3)<.001)
+                    end
+                end
+                assert(math.abs((a.Position-b.Position).Magnitude-2*math.sqrt(18))<.001)
+            end
+        "#).exec().unwrap();
     }
 
     #[test]

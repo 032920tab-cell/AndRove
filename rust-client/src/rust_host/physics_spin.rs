@@ -88,23 +88,32 @@ pub(super) fn pair(
     spin_a: bool,
     spin_b: bool,
 ) -> Option<f64> {
-    let mut left = Flight::body(a, precise::piece(a, 0));
-    let mut right = Flight::body(b, precise::piece(b, 0));
+    members(a, 0, b, 0, limit, [spin_a, spin_b]).map(|(time, _)| time)
+}
+
+pub(super) fn members(
+    a: &SimulatedAssembly,
+    i: usize,
+    b: &SimulatedAssembly,
+    j: usize,
+    limit: f64,
+    [spin_a, spin_b]: [bool; 2],
+) -> Option<(f64, summaries::Face)> {
+    let mut left = Flight::body(a, precise::piece(a, i));
+    let mut right = Flight::body(b, precise::piece(b, j));
     if !spin_a {
         left.angular = [0.; 3];
     }
     if !spin_b {
         right.angular = [0.; 3];
     }
-    cast(left, right, limit)
-        .ok()
-        .flatten()
-        .map(|(time, _)| time)
+    cast(left, right, limit).ok().flatten()
 }
 
 pub(super) fn clears(
     ctx: &world::WorldRef,
     b: &SimulatedAssembly,
+    moving: Solid,
     col: &StaticCollider,
     h: f64,
 ) -> bool {
@@ -120,17 +129,24 @@ pub(super) fn clears(
         linear: [0.; 3],
         angular: [0.; 3],
     };
-    matches!(
-        cast(Flight::body(b, precise::piece(b, 0)), fixed, h),
-        Ok(None)
-    )
+    matches!(cast(Flight::body(b, moving), fixed, h), Ok(None))
 }
 
 pub(super) fn bounds(body: &SimulatedAssembly, h: f64) -> Aabb3 {
-    let flight = Flight::body(body, precise::piece(body, 0));
-    let ext = world_extents(&body.rot, body.collision_half());
+    let mut areas = round::solids(body).map(|(_, _, part, _)| member_bounds(body, part, h));
+    let mut bounds = areas.next().unwrap_or_else(|| body.contact_bounds());
+    for area in areas {
+        bounds.include(area);
+    }
+    bounds
+}
+
+pub(super) fn member_bounds(body: &SimulatedAssembly, part: Solid, h: f64) -> Aabb3 {
+    let flight = Flight::body(body, part);
+    let ext = world_extents(&part.rotation, scale3(part.size, 0.5));
     let margin = flight.speed_bound() * h;
-    Aabb3::from_center_extents(body.pos, ext.map(|s| s + margin)).swept(scale3(body.lin_vel, h))
+    Aabb3::from_center_extents(part.position, ext.map(|s| s + margin))
+        .swept(scale3(body.lin_vel, h))
 }
 
 #[allow(clippy::too_many_arguments)]

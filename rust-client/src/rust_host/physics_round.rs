@@ -189,7 +189,7 @@ impl Sweep {
     ) -> bool {
         if !b.can_collide
             || b.humanoid_id.is_some()
-            || !(1..=4).contains(&b.shape)
+            || (!b.compound() && !(1..=4).contains(&b.shape))
             || dot3(b.ang_vel, b.ang_vel) <= 1e-16
         {
             return false;
@@ -197,11 +197,13 @@ impl Sweep {
         // Keep the fixed-contact solver in charge when a wall could
         // interrupt this arc before the dynamic impact.
         if !colliders.is_empty() {
-            let area = spin::bounds(b, h);
-            let excluded = ignore.get(b.root_id.as_ref() as &str);
-            for (_, c) in colliders.nearby(area) {
-                if eligible(b, c, area, excluded) && !spin::clears(ctx, b, c, h) {
-                    return false;
+            for (id, _, part, _) in solids(b) {
+                let area = spin::member_bounds(b, part, h);
+                let excluded = ignore.get(id);
+                for (_, c) in colliders.nearby(area) {
+                    if eligible(b, c, area, excluded) && !spin::clears(ctx, b, part, c, h) {
+                        return false;
+                    }
                 }
             }
         }
@@ -288,9 +290,15 @@ impl Sweep {
                 let b = &bodies[j];
                 if a.compound() || b.compound() {
                     let (lo, hi) = (i.min(j), i.max(j));
-                    if let Some(hit) =
-                        shapes.impact(lo, &bodies[lo], hi, &bodies[hi], ignore, limit)
-                    {
+                    if let Some(hit) = shapes.impact(
+                        lo,
+                        &bodies[lo],
+                        hi,
+                        &bodies[hi],
+                        ignore,
+                        limit,
+                        [self.rotates(lo), self.rotates(hi)],
+                    ) {
                         limit = hit.time;
                         result = Some((lo, hi, limit));
                         self.member = Some(hit);
@@ -390,7 +398,7 @@ impl Sweep {
         contacts: &mut BTreeSet<(String, String)>,
         mut summaries: Option<&mut summaries::Frame>,
         nearby: &mut physics_walk::Nearby,
-        shapes: &compound::Shapes,
+        shapes: &mut compound::Shapes,
         gravity: f64,
     ) {
         if self.rows.is_empty() {
@@ -462,6 +470,9 @@ impl Sweep {
                             body.rot = orthonormalize(mul_mat(&step, &before));
                             body.keep_center(before);
                             body.step_extents = world_extents(&body.rot, body.collision_half());
+                            if body.compound() {
+                                shapes.refresh(i, body);
+                            }
                         }
                     }
                     if colliders.is_empty() {
