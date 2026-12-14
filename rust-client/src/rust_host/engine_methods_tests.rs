@@ -176,3 +176,71 @@ fn new_tween_shares_the_playback_clock() -> Result<()> {
     )
     .exec()
 }
+
+#[test]
+fn control_frames_are_atomic_and_signals_fire_once() -> Result<()> {
+    let (lua, _world) = setup()?;
+    let s = scheduler_for(&lua)?;
+    lua.load(r#"
+        local c=Instance.new("ControlState")
+        c:AddBoolField("a")
+        c:AddIntField("b",0,-3,3)
+        c:AddNumberField("c")
+        c:AddVector2Field("d")
+        c:AddVector3Field("e")
+        c:AddUnitVector3Field("f")
+        c:AddCFrameField("g")
+        c:AddInstanceField("h")
+        assert(c:GetReplicationWeight()>0)
+        assert(c:HasField("b") and not c:HasField("z"))
+        local ref=Enum.StateReferenceFrame
+        assert(not pcall(c.AddBoolField,c,"a"))
+        count=0
+        c.OnStateChanged:Connect(function() count+=1 end)
+        c:UpdateFields({a=true,b=9,c=-1,d=Vector2.new(0,5),e=Vector3.one,f=Vector3.new(9,0,0),h=workspace})
+        assert(c:GetState(ref.PreviousState).a==false)
+        local changed=c:GetChangedState()
+        assert(changed.a and changed.b==3 and changed.c==nil and changed.d==Vector2.yAxis and changed.f==Vector3.xAxis and changed.h==workspace)
+        assert(not pcall(c.UpdateFields,c,{a=false,b="bad"}))
+        assert(c:GetState().a==true)
+        c:SetField("b",-2)
+        assert(c:GetChangedState(ref.LastObservedState).b==-2)
+        c:SetField("b",-2)
+        c:GetState().a=false
+        assert(c:GetState().a)
+    "#).exec()?;
+    tick(&lua, &s);
+    lua.load("assert(count==2,tostring(count))").exec()
+}
+
+#[test]
+fn controller_chat_and_vr_round_trips() -> Result<()> {
+    let (lua, _world) = setup()?;
+    let s = scheduler_for(&lua)?;
+    lua.load(
+        r#"
+        local vr=game:GetService("VRService")
+        local left=Enum.VRTouchpad.Left
+        vr.TouchpadModeChanged:Connect(function(a,b) mode=b end)
+        vr.NavigationRequested:Connect(function(a,b) target=a end)
+        vr:SetTouchpadMode(left,Enum.VRTouchpadMode.ABXY)
+        vr:RequestNavigation(CFrame.new(1,2,3),Enum.UserCFrame.Head)
+        assert(vr:GetTouchpadMode(left)==Enum.VRTouchpadMode.ABXY)
+        local chat=game:GetService("Chat")
+        local k=Enum.ChatCallbackType.OnClientSendingMessage
+        chat:RegisterChatCallback(k,function(a,b) return b,a end)
+        local a,b=chat:InvokeChatCallback(k,2,3)
+        assert(a==3 and b==2)
+        for _,name in {"HumanoidController","SkateboardController","VehicleController"} do
+            local c=Instance.new(name)
+            c:BindButton(Enum.Button.Jump,"jump")
+            assert(not c:GetButton(Enum.Button.Jump))
+            c:UnbindButton(Enum.Button.Jump)
+        end
+    "#,
+    )
+    .exec()?;
+    tick(&lua, &s);
+    lua.load("assert(target==CFrame.new(1,2,3) and mode==Enum.VRTouchpadMode.ABXY)")
+        .exec()
+}

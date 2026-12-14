@@ -11,6 +11,38 @@ type Methods = &'static [(&'static str, &'static [&'static str])];
 pub(super) fn install(ctx: &WorldRef) {
     local_methods(
         ctx,
+        "Rove.Controls",
+        include_str!("control_state.luau"),
+        &[
+            (
+                "ControlState",
+                &[
+                    "AddBoolField",
+                    "AddCFrameField",
+                    "AddInstanceField",
+                    "AddIntField",
+                    "AddNumberField",
+                    "AddUnitVector3Field",
+                    "AddVector2Field",
+                    "AddVector3Field",
+                    "GetChangedState",
+                    "GetReplicationWeight",
+                    "GetState",
+                    "SetField",
+                    "UpdateFields",
+                    "HasField",
+                ],
+            ),
+            (
+                "VRService",
+                &["SetTouchpadMode", "GetTouchpadMode", "RequestNavigation"],
+            ),
+            ("Chat", &["RegisterChatCallback", "InvokeChatCallback"]),
+            ("Controller", &["BindButton", "UnbindButton", "GetButton"]),
+        ],
+    );
+    local_methods(
+        ctx,
         "Rove.Authoring",
         include_str!("authoring.luau"),
         &[
