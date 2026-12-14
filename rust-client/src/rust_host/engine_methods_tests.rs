@@ -113,6 +113,7 @@ fn query_layer_and_route_video() -> Result<()> {
         assert(not w.Connected)
         w.TargetInstance=Instance.new("AudioAnalyzer")
         assert(w.Connected and w.SourceInstance:GetOutputPins()[1]=="Output")
+        assert(w.SourceInstance:GetConnectedWires("Output")[1]==w)
     "#).exec()
 }
 
@@ -779,6 +780,11 @@ fn media_timelines_sample_pause_and_signal_completion() -> Result<()> {
     lua.load(
         r#"
         assert(ended==2 and not speech.IsPlaying and player.TimePosition==.25)
+        speech:Play()
+        speech:Pause()
+        assert(not speech.IsPlaying)
+        haptic:Play()
+        haptic:Stop()
         speech:Unload()
         player:Unload()
         assert(not player.IsLoaded and not speech.IsLoaded and player.TimePosition==0)

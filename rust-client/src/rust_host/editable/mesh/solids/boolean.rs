@@ -486,6 +486,37 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn rotated_and_offset_solids_conserve_volume() -> Result<()> {
+        let a = primitives::make(1, [2.; 3], 0.)?;
+        for i in 1..=17 {
+            let angle = i as f64 * 0.29;
+            let (sin, cos) = angle.sin_cos();
+            let mut b = primitives::make(1, [1., 1.5, 3.], 0.)?;
+            for v in b.iter_mut().flatten() {
+                let [x, y, z] = *v;
+                let dx = x * cos - z * sin;
+                *v = [
+                    dx * cos - y * sin + angle * 0.45,
+                    dx * sin + y * cos - 0.4,
+                    x * sin + z * cos,
+                ];
+            }
+            let run = |op| combine(a.clone(), b.clone(), op, &mut Budget(200000));
+            let intersect = run(Op::Intersection)?;
+            let minus = run(Op::Minus)?;
+            let union = run(Op::Union)?;
+            let n = volume(&intersect);
+            assert!(n >= -EPS && n <= 4.5 + EPS);
+            assert!((volume(&union) + n - 12.5).abs() < 1e-6, "union {i}");
+            assert!((volume(&minus) + n - 8.).abs() < 1e-6, "minus {i}");
+            let grouped = connected(union, true)?;
+            assert!((grouped.iter().map(volume).sum::<f64>() + n - 12.5).abs() < 1e-6);
+            let inside = combine(minus, b.clone(), Op::Intersection, &mut Budget(200000))?;
+            assert!(volume(&inside).abs() < 1e-6, "reused {i}");
+        }
+        Ok(())
+    }
+    #[test]
     fn service_bakes_reusable_parts_and_pose_hulls() -> Result<()> {
         let (lua, _world) = crate::rust_host::editable_tests::setup()?;
         lua.load(
@@ -504,6 +535,13 @@ mod tests {
             cut:SubstituteGeometry(union)
             local rebaked=gs:BakeToMeshAsync(cut)
             assert(rebaked.Size==p(1,2,2))
+            for _,class in {"NegateOperation","PartOperation","UnionOperation","IntersectOperation"} do
+                local dest=Instance.new(class)
+                dest.Size=p(4,4,4)
+                dest:SubstituteGeometry(union)
+                assert(gs:BakeToMeshAsync(dest).Size==p(4,4,4),class)
+                assert(not pcall(dest.SubstituteGeometry,dest,a))
+            end
             b.Position=p(8,0,0)
             assert(#gs:UnionAsync(a,{b})==2 and #gs:UnionAsync(a,{b},{SplitApart=false})==1)
             local swept=gs:SweepPartAsync(a,{CFrame.new(3,0,0),CFrame.new(3,0,4)})
