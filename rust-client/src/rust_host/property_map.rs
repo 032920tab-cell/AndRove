@@ -20,14 +20,22 @@ type JsonMap = Map<String, Value>;
 
 type DefaultIndex = std::collections::HashMap<&'static str, &'static Value, foldhash::fast::FixedState>;
 
+// Keep a single pointer per node. Resolve the shared catalog once on
+// construction, not through the thread-local map on each property read.
+#[derive(Debug)]
+struct Catalog {
+    records: &'static JsonMap,
+    values: DefaultIndex,
+}
+
 /// The `value` of each record of one catalog map, by name. Nearly every
 /// property read ends in a default lookup; walking the B-tree and then the
 /// record (string comparisons at each step) was a fifth of a read. Built once
 /// per catalog map and shared by all threads.
-fn default_index(defaults: &'static JsonMap) -> &'static DefaultIndex {
+fn catalog(defaults: &'static JsonMap) -> &'static Catalog {
     use std::cell::RefCell;
     use std::sync::{Mutex, OnceLock};
-    type ByMap = std::collections::HashMap<usize, &'static DefaultIndex, foldhash::fast::FixedState>;
+    type ByMap = std::collections::HashMap<usize, &'static Catalog, foldhash::fast::FixedState>;
     thread_local! {
         static SEEN: RefCell<ByMap> = RefCell::new(ByMap::default());
     }
@@ -43,7 +51,7 @@ fn default_index(defaults: &'static JsonMap) -> &'static DefaultIndex {
                 .iter()
                 .filter_map(|(key, record)| Some((key.as_str(), record.get("value")?)))
                 .collect();
-            Box::leak(Box::new(index))
+            Box::leak(Box::new(Catalog { records: defaults, values: index }))
         });
         seen.borrow_mut().insert(address, index);
         index
@@ -163,7 +171,7 @@ pub struct PropertyMap {
     own: SmallMap<Stored>,
     /// Constructor catalog records (`{key: {"value": ..}}`). A record without
     /// a `value` was never copied, so it is not part of the map.
-    defaults: Option<&'static JsonMap>,
+    defaults: Option<&'static Catalog>,
     /// Values shared with other clones of the same source or packed from a
     /// received source, below `own` and above `defaults`.
     shared: Option<Rc<Shared>>,
@@ -180,12 +188,12 @@ impl PropertyMap {
 
     /// A map whose initial contents are the `value` of each catalog record.
     pub fn with_defaults(defaults: &'static JsonMap) -> Self {
-        Self { own: SmallMap::new(), defaults: Some(defaults), shared: None, hidden: Box::default() }
+        Self { own: SmallMap::new(), defaults: Some(catalog(defaults)), shared: None, hidden: Box::default() }
     }
 
     /// The shared constructor records, if this map uses any.
     pub fn defaults(&self) -> Option<&'static JsonMap> {
-        self.defaults
+        self.defaults.map(|d| d.records)
     }
 
     /// Store a complete map against `defaults`: values equal to their default
@@ -206,7 +214,7 @@ impl PropertyMap {
             .filter(|(key, value)| defaults.get(key).and_then(|record| record.get("value")) != Some(value))
             .map(|(key, value)| (key, Stored::Plain(value)))
             .collect();
-        Self { own, defaults: Some(defaults), shared: None, hidden: hidden.into_boxed_slice() }
+        Self { own, defaults: Some(catalog(defaults)), shared: None, hidden: hidden.into_boxed_slice() }
     }
 
     /// `from_full` with the entries of `full` that are also in `shared` (same
@@ -235,7 +243,7 @@ impl PropertyMap {
             })
             .map(|(key, value)| (key, Stored::Plain(value)))
             .collect();
-        Self { own, defaults, shared: Some(shared), hidden: hidden.into_boxed_slice() }
+        Self { own, defaults: defaults.map(catalog), shared: Some(shared), hidden: hidden.into_boxed_slice() }
     }
 
     /// The layer below `own` this map reads, to give a clone of this node.
@@ -265,7 +273,8 @@ impl PropertyMap {
         defaults: &'static JsonMap,
         shared: Option<Rc<Shared>>,
     ) -> Self {
-        let catalog = default_index(defaults);
+        let defaults = catalog(defaults);
+        let catalog = &defaults.values;
         let mut hidden: Vec<_> = ["Name", "Parent"].into_iter()
             .filter(|key| catalog.contains_key(key)).map(str::to_owned).collect();
         if let Some(shared) = &shared {
@@ -297,7 +306,7 @@ impl PropertyMap {
         if let Some(value) = self.shared.as_ref().and_then(|shared| shared.get(key)) {
             return Some(value);
         }
-        default_index(self.defaults?).get(key).copied()
+        self.defaults?.values.get(key).copied()
     }
 
     fn default_entries(&self) -> impl Iterator<Item = (&String, &Value)> + '_ {
@@ -310,7 +319,7 @@ impl PropertyMap {
             .flat_map(|shared| shared.iter())
             .filter(move |(key, _)| visible(key))
             .chain(
-                self.defaults
+                self.defaults()
                     .into_iter()
                     .flat_map(|defaults| defaults.iter())
                     .filter_map(move |(key, record)| {
@@ -334,7 +343,7 @@ impl PropertyMap {
             .flat_map(|shared| shared.keys())
             .filter(move |key| visible(key))
             .chain(
-                self.defaults
+                self.defaults()
                     .into_iter()
                     .flat_map(|defaults| defaults.iter())
                     .filter_map(move |(key, record)| {
@@ -352,7 +361,7 @@ impl PropertyMap {
         if let Some(value) = self.shared.as_ref().and_then(|shared| shared.peek(key)) {
             return Some(value);
         }
-        default_index(self.defaults?).get(key).map(|value| Cow::Borrowed(*value))
+        self.defaults?.values.get(key).map(|value| Cow::Borrowed(*value))
     }
 
     /// Tests: the shared layer's address, entries and (for a record) how
@@ -436,7 +445,7 @@ impl PropertyMap {
         self.own.contains_key(key)
             || (!self.is_hidden(key)
                 && (self.shared.as_ref().is_some_and(|shared| shared.contains_key(key))
-                    || self.defaults.is_some_and(|defaults| default_index(defaults).contains_key(key))))
+                    || self.defaults.is_some_and(|defaults| defaults.values.contains_key(key))))
     }
 
     pub fn len(&self) -> usize {
