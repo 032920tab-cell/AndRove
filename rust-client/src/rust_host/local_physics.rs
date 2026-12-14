@@ -6974,6 +6974,39 @@ mod tests {
     }
 
     #[test]
+    fn fast_and_spinning_boxes_share_split_surface_impulses() {
+        let (lua,_ctx,_sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            for i=1,8 do
+                local center=Vector3.yAxis*(i*40)
+                local spin=if i>4 then 3 else 0
+                local mixed=(i-1)%4>=2
+                for _,dir in {1,-1} do
+                    local side=if i%2==1 then dir else -dir
+                    local belt=Instance.new("Part",workspace)
+                    belt.Anchored=true
+                    belt.Size=Vector3.new(20,2,20)
+                    belt.Position=center+Vector3.new(10*side,-1,0)
+                    belt.AssemblyLinearVelocity=Vector3.zAxis*(side*100)
+                    belt.CustomPhysicalProperties=PhysicalProperties.new(1,.1,if mixed and side>0 then 1 else 0)
+                end
+                local box=Instance.new("Part",workspace)
+                box.Size=Vector3.new(4,2,4)
+                box.Position=center+Vector3.yAxis*3
+                box.AssemblyLinearVelocity=-Vector3.yAxis*240
+                box.AssemblyAngularVelocity=Vector3.yAxis*spin
+                workspace:StepPhysics(1/60,{box})
+                local v=box.AssemblyLinearVelocity
+                assert(math.abs(v.Y-(if mixed then 120 else 0))<.01,i..": "..tostring(v))
+                if not mixed then
+                    assert(math.abs(v.Z)<.001,i..": "..tostring(v))
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn split_conveyors_share_traction_by_contact_area() {
         let (lua,_ctx,_sched)=setup_world(vec![]);
         lua.load(r#"

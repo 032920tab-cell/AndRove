@@ -262,7 +262,9 @@ fn cast(a: Flight, b: Flight, limit: f64) -> Result<Option<(f64, summaries::Face
             }
         }
         // Relative translation plus both tip speeds bounds the closing rate.
-        if time >= limit || gap > bound * (limit - time) + 1e-8 {
+        // A face can be accepted within 1e-7 of tangency. When a previous
+        // tile shortened the cast, still test its exact endpoint.
+        if time >= limit || gap > bound * (limit - time) + 1e-7 {
             return Ok(None);
         }
         time = (time + gap.max(1e-8) / bound).min(limit);
@@ -319,8 +321,7 @@ impl Wall {
     ) {
         // Report individual patches but distribute a coplanar rebound
         // around their combined centroid, independent of tile order.
-        let mut patch = self.face;
-        for (member, index, face) in self.tied {
+        for &(member, index, face) in &self.tied {
             let col = colliders.get(index);
             let Some((id, touch, _, _)) = round::solids(body).nth(member) else {
                 continue;
@@ -331,10 +332,9 @@ impl Wall {
             if let Some(f) = frame.as_deref_mut() {
                 f.fixed(id, summaries::Motion::of(body), col, face);
             }
-            patch.merge_support(face);
         }
         let col = colliders.get(self.collider);
-        let material = {
+        {
             let Some((id, touch, _, _)) = round::solids(body).nth(self.member) else {
                 return;
             };
@@ -344,14 +344,16 @@ impl Wall {
             if let Some(f) = frame {
                 f.fixed(id, summaries::Motion::of(body), col, self.face);
             }
-            if body.compound() {
-                read_surface_props(ctx, id)
-            } else {
-                body.surface
-            }
-        };
+        }
         body.ensure_inertia(ctx);
-        round::fixed_impulse(ctx, body, col, self.collider, surfaces, material, patch);
+        round::fixed_impulse(
+            ctx,
+            body,
+            colliders,
+            surfaces,
+            (self.member, self.collider, self.face),
+            &self.tied,
+        );
     }
 }
 
@@ -384,9 +386,13 @@ pub(super) fn wall(
             };
             if let Some((time, face)) = cast(Flight::body(body, moving), fixed, limit)? {
                 if let Some(first) = hit.as_mut() {
-                    if first.time - time <= 1e-10
+                    let closing_bound =
+                        Flight::body(body, moving).speed_bound() + len3(body.lin_vel);
+                    if (first.time - time) * closing_bound <= 1e-7
                         && dot3(first.face.normal, face.normal) > 1. - 1e-8
                     {
+                        first.time = first.time.min(time);
+                        limit = first.time;
                         if first.tied.len() < MAX_ACTIVE_TOUCHES - 1 {
                             first.tied.push((member, collider, face));
                         }

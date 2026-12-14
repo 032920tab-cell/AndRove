@@ -706,8 +706,9 @@ pub(super) fn advance(
         let mut hits = SweepContacts::default();
         let mut best = distance;
         let mut selected: Option<(usize, summaries::Face, f64)> = None;
-        let mut struck = body.root_id.as_ref();
-        for (member, touch, part, area) in solids(body) {
+        let mut struck = 0;
+        let mut ties = Vec::new();
+        for (ordinal, (member, touch, part, area)) in solids(body).enumerate() {
             let bounds = area.swept(path);
             let excluded = ignore.get(member);
             for (index, col) in colliders.nearby(bounds) {
@@ -732,8 +733,9 @@ pub(super) fn advance(
                 }
                 // Adjacent coplanar tiles form a single support patch. Taking
                 // just one tile's centroid tips a balanced crate at a seam.
-                if let Some((_, patch, _)) = &mut selected {
+                if let Some((_, mut patch, _)) = selected {
                     if !closer && patch.merge_support(face) {
+                        ties.push((ordinal, index, face));
                         best = best.min(d);
                         continue;
                     }
@@ -741,7 +743,8 @@ pub(super) fn advance(
                 if selected.is_none() || d < best {
                     best = d;
                     selected = Some((index, face, depth));
-                    struck = member;
+                    struck = ordinal;
+                    ties.clear();
                 }
             }
         }
@@ -751,11 +754,6 @@ pub(super) fn advance(
             break;
         };
         let n = face.normal;
-        let material = if body.compound() {
-            read_surface_props(ctx, struck)
-        } else {
-            body.surface
-        };
         body.pos = add3(add3(body.pos, scale3(dir, best)), scale3(n, depth));
         remaining = (remaining - best.max(0.) / speed).max(0.);
         if let Some((end, step_end)) = trace_end {
@@ -763,8 +761,8 @@ pub(super) fn advance(
                 spin::waypoint(body, end - remaining);
             }
         }
-        let col = colliders.get(index);
-        let restitution = fixed_impulse(ctx, body, col, index, surfaces, material, face);
+        let restitution =
+            fixed_impulse(ctx, body, colliders, surfaces, (struck, index, face), &ties);
         // Anchored conveyor velocity changes impulses but not geometry.
         let inward = dot3(body.lin_vel, n).min(0.);
         body.lin_vel = sub3(body.lin_vel, scale3(n, inward));
@@ -776,52 +774,108 @@ pub(super) fn advance(
     }
 }
 
+type Patch = (usize, usize, summaries::Face);
+
 pub(super) fn fixed_impulse(
     ctx: &world::WorldRef,
     body: &mut SimulatedAssembly,
-    col: &StaticCollider,
-    index: usize,
+    colliders: Colliders<'_>,
     surfaces: &[SurfaceProps],
-    material: SurfaceProps,
-    face: summaries::Face,
+    first: Patch,
+    ties: &[Patch],
 ) -> f64 {
-    let n = face.normal;
-    let point = face.point;
-    let (mu, bounce) = combine_surface_props(material, col.surface(surfaces));
-    let surface = summaries::Motion::fixed(ctx, col).at(point);
-    if body.shape >= 3 {
+    let mut combined = first.2;
+    for &(_, _, face) in ties {
+        combined.merge_support(face);
+    }
+    let n = combined.normal;
+    let weight = |face: summaries::Face| {
+        if combined.area > 0. {
+            face.area / combined.area
+        } else if combined.length > 0. {
+            face.length / combined.length
+        } else {
+            1. / (ties.len() + 1) as f64
+        }
+    };
+    if body.shape != 0 || body.compound() {
         body.ensure_inertia(ctx);
     }
     let arm = ContactArm {
-        arm: sub3(point, body.center()),
+        arm: sub3(combined.point, body.center()),
         inverse: 1. / body.mass,
     };
-    let approach = -dot3(sub3(arm.velocity(body), surface), n);
-    let restitution = if approach > BOUNCE_VELOCITY_THRESHOLD {
-        bounce
-    } else {
-        0.
-    };
-    if body.shape != 0 {
-        body.ensure_inertia(ctx);
+    let response = arm.response(body, n);
+    let mut restitution = 0.;
+    let mut impulse = 0.;
+    // Compute all normal loads before changing velocity. The merged centroid
+    // keeps a balanced object from tipping on a seam between identical tiles.
+    let mut extra = Vec::new();
+    let mut primary = None;
+    for (ordinal, index, face) in std::iter::once(first).chain(ties.iter().copied()) {
+        let col = colliders.get(index);
+        let material = if body.compound() {
+            let Some((id, _, _, _)) = solids(body).nth(ordinal) else {
+                continue;
+            };
+            read_surface_props(ctx, id)
+        } else {
+            body.surface
+        };
+        let (mu, bounce) = combine_surface_props(material, col.surface(surfaces));
+        let surface = summaries::Motion::fixed(ctx, col).at(face.point);
+        let approach = -dot3(sub3(arm.velocity(body), surface), n);
+        let e = if approach > BOUNCE_VELOCITY_THRESHOLD {
+            bounce
+        } else {
+            0.
+        };
+        let share = weight(face);
+        let load = share * approach.max(0.) * (1. + e) / response;
+        restitution += share * e;
+        impulse += load;
+        if mu > 0. && load > 0. && !body.horizontal_drive {
+            let row = (face.point, surface, mu * load, share);
+            if primary.is_none() {
+                primary = Some(row);
+            } else {
+                extra.push(row);
+            }
+        }
     }
-    let impulse = approach.max(0.) * (1. + restitution) / arm.response(body, n);
     arm.push(body, scale3(n, impulse));
     if n[1] > 0.7 && restitution == 0. {
         body.grounded = true;
-        body.floor_index = Some(index);
+        body.floor_index = Some(first.1);
+        body.other_supports = (!ties.is_empty()).then(|| {
+            ties.iter()
+                .map(|&(_, i, _)| colliders.get(i).id.clone())
+                .collect()
+        });
     }
-    if mu > 0. && !body.horizontal_drive {
-        let slip = sub3(arm.velocity(body), surface);
+    // Use one post-normal velocity for every patch. Applying drag in sequence
+    // would let whichever belt was visited last dominate the result.
+    let mut linear = [0.; 3];
+    let mut angular = [0.; 3];
+    for (point, surface, budget, share) in primary.into_iter().chain(extra) {
+        let local = ContactArm {
+            arm: sub3(point, body.center()),
+            inverse: arm.inverse,
+        };
+        let slip = sub3(local.velocity(body), surface);
         let tangent = sub3(slip, scale3(n, dot3(slip, n)));
         let speed = len3(tangent);
         if speed > 1e-7 {
             body.ensure_inertia(ctx);
             let axis = scale3(tangent, 1. / speed);
-            let drag = (speed / arm.response(body, axis)).min(mu * impulse);
-            arm.push(body, scale3(axis, -drag));
+            let drag = (share * speed / local.response(body, axis)).min(budget);
+            let push = scale3(axis, -drag);
+            linear = add3(linear, push);
+            angular = add3(angular, cross3(local.arm, push));
         }
     }
+    body.lin_vel = add3(body.lin_vel, scale3(linear, arm.inverse));
+    body.ang_vel = add3(body.ang_vel, body.spin(angular));
     restitution
 }
 
