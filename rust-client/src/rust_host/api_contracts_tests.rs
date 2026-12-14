@@ -101,7 +101,10 @@ fn notifications_and_offline_consent_have_terminal_events() -> Result<()> {
     world::set_engine_property(&w, "player", "UserId", json!(7), None)?;
     w.borrow_mut().snapshot["client_api"] = json!({
         "myGroups":{"9":true},"canPromptOptIn":true,"callInvites":{"7":true},
-        "rsvp":{"abc":"Going"},"upcomingEvents":[{"Id":"abc","Name":"summer"},{"Id":"expired","EndTime":1}]
+        "rsvp":{"abc":"Going"},"upcomingEvents":[
+            {"Id":"abc","Title":"summer","StartTime":4102444800_i64,"EndTime":4102531200_i64},
+            {"Id":"expired","Title":"old","StartTime":1,"EndTime":2}
+        ]
     });
     lua.load(r#"
         local me=game.Players.LocalPlayer
@@ -115,7 +118,7 @@ fn notifications_and_offline_consent_have_terminal_events() -> Result<()> {
         assert(s:CanSendCallInviteAsync(me))
         assert(s:GetEventRsvpStatusAsync("abc")==Enum.RsvpStatus.Going)
         assert(s:PromptRsvpToEventAsync("abc")==Enum.RsvpStatus.Going)
-        assert(s:GetExperienceEventAsync("abc").Name=="summer" and #s:GetUpcomingExperienceEventsAsync()==1)
+        assert(s:GetExperienceEventAsync("abc").Title=="summer" and #s:GetUpcomingExperienceEventsAsync()==1)
         assert(#s:GetPartyAsync("missing")==0)
         s:ShowSelfView()
         s:HideSelfView()
@@ -1069,5 +1072,41 @@ fn public_groups_advance_lazily_and_recommendations_expose_public_fields() -> Re
     )
     .exec()?;
     assert_eq!(logs.0.lock().unwrap().len(), 4);
+    Ok(())
+}
+
+#[test]
+fn experience_events_are_scoped_sorted_and_skip_unavailable_rows() -> Result<()> {
+    let (lua, w) = setup()?;
+    w.borrow_mut().snapshot["client_api"] = json!({
+        "upcomingEvents":[
+            {"Id":"next","Title":"next month","StartTime":"2100-02-01T09:30:00.456Z","EndTime":"2100-02-02T10:00:00Z","ThumbnailIds":[12,22]},
+            {"Id":"old","Title":"past","StartTime":1,"EndTime":2},
+            {"Id":"now","Title":"open","StartTime":1,"EndTime":4200000000_i64},
+            {"Id":"bad","Title":"invalid date","StartTime":{"Year":2099,"Month":2,"Day":31},"EndTime":4200000000_i64},
+            {"Id":"no","Status":"Cancelled","Title":"cancel","StartTime":4102444800_i64,"EndTime":4200000000_i64},
+            {"Id":"other","UniverseId":7845,"Title":"outside","StartTime":4102444800_i64,"EndTime":4200000000_i64},
+            {"Id":"plan","Title":"planned","DisplayTitle":"local","UserRsvpStatus":"Going","Status":0,
+             "StartTime":{"Year":2100,"Month":1,"Day":1,"Hour":1},"EndTime":4200000000_i64}
+        ],
+        "experienceEvent":{"x":{"Id":"y","Title":"different","StartTime":1,"EndTime":2}}
+    });
+    lua.load(r#"
+        local s=game:GetService("SocialService")
+        local events=s:GetUpcomingExperienceEventsAsync()
+        assert(#events==3,#events)
+        assert(events[1].Id=="now" and events[1].HasStarted and not events[1].HasEnded)
+        assert(events[2].Id=="plan" and events[2].DisplayTitle=="local" and events[2].StartTime.Year==2100)
+        local nextEvent=events[3]
+        assert(nextEvent.Id=="next" and nextEvent.StartTime.Millisecond==456 and nextEvent.ThumbnailIds[2]==22)
+        assert(s:GetEventRsvpStatusAsync("plan")==Enum.RsvpStatus.Going)
+        assert(s:GetEventRsvpStatusAsync("next")==Enum.RsvpStatus.None)
+        assert(s:GetExperienceEventAsync("old").HasEnded and not s:GetExperienceEventAsync("bad"))
+        assert(not s:GetExperienceEventAsync("other") and not s:GetExperienceEventAsync("x"))
+        for _,id in {"other","old","now","no","bad"} do
+            assert(not pcall(s.PromptRsvpToEventAsync,s,id))
+        end
+    "#).exec()?;
+    assert!(!w.borrow().effects.contains_key("client_ui"));
     Ok(())
 }

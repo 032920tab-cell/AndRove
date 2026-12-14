@@ -88,8 +88,9 @@ function M.PromptLinkSharingAsync(o,p,opts)
     return false,"Sharing is unavailable without user approval"
 end
 function M.PromptRsvpToEventAsync(o,id)
+    local status=o:GetEventRsvpStatusAsync(id)
     prompt("rsvp",text(id))
-    return o:GetEventRsvpStatusAsync(id)
+    return status
 end
 function M.PromptExperienceDetailsAsync(_,p,id)
     me(p)

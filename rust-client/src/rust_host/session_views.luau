@@ -151,19 +151,94 @@ function M.GetPartyAsync(o,id)
     for _,p in M.GetPlayersByPartyId(o,id) do table.insert(roster,{UserId=p.UserId}) end
     return roster
 end
-function M.GetUpcomingExperienceEventsAsync()
-    local list=read("upcomingEvents") or {}
-    local out={}
-    for _,e in list do
-        if type(e.EndTime)~="number" or e.EndTime>=os.time() then table.insert(out,e) end
+-- Hosts may supply Unix seconds, ISO strings, or already decomposed UTC
+-- values. Expose just the public event fields; compare absolute milliseconds.
+local function instant(value)
+    if type(value)=="number" then return DateTime.fromUnixTimestampMillis(math.floor(value*1000)) end
+    if type(value)=="string" then return DateTime.fromIsoDate(value) end
+    if typeof(value)=="DateTime" then return value end
+    if type(value)=="table" then
+        local time=DateTime.fromUniversalTime(value.Year,value.Month,value.Day,value.Hour or 0,
+            value.Minute or 0,value.Second or 0,value.Millisecond or 0)
+        local parts=time:ToUniversalTime()
+        for _,key in {"Year","Month","Day"} do
+            if parts[key]~=value[key] then return end
+        end
+        for _,key in {"Hour","Minute","Second","Millisecond"} do
+            if parts[key]~=(value[key] or 0) then return end
+        end
+        return time
     end
+end
+local function asEnum(kind,x)
+    if x==nil then return nil end
+    for _,item in kind:GetEnumItems() do
+        if x==item or x==item.Name or x==item.Value then return item end
+    end
+end
+local function event(row,now)
+    if type(row)~="table" then return end
+    local id=row.Id or row.EventId
+    if type(id)~="string" or #id==0 or #id>512 then return end
+    local universe=row.UniverseId or row.GameId
+    if universe~=nil and tonumber(universe)~=game.GameId then return end
+    local start,finish=instant(row.StartTime),instant(row.EndTime)
+    if not start or not finish or finish.UnixTimestampMillis<=start.UnixTimestampMillis then return end
+    local title=row.Title or row.Name
+    if type(title)~="string" then return end
+    local status=asEnum(Enum.ExperienceEventStatus,row.Status or "Active") or Enum.ExperienceEventStatus.Unknown
+    local result={
+        Id=id,Status=status,StartTime=start:ToUniversalTime(),EndTime=finish:ToUniversalTime(),
+        HasStarted=start.UnixTimestampMillis<=now,HasEnded=finish.UnixTimestampMillis<=now,
+        UserRsvpStatus=asEnum(Enum.RsvpStatus,read("rsvp",id) or row.UserRsvpStatus),
+        ThumbnailIds={},
+    }
+    for _,field in {"Title","Subtitle","Description"} do
+        local raw=if field=="Title" then title else row[field] or ""
+        local display=row["Display"..field] or raw
+        if type(raw)~="string" or type(display)~="string" then return end
+        result[field],result["Display"..field]=raw,display
+    end
+    for i,v in ipairs(row.ThumbnailIds or {}) do
+        if type(v)~="number" or v%1~=0 or v<=0 then return end
+        result.ThumbnailIds[i]=v
+    end
+    return result,start.UnixTimestampMillis
+end
+function M.GetUpcomingExperienceEventsAsync()
+    local out,times,seen={},{},{}
+    local now=DateTime.now().UnixTimestampMillis
+    for _,row in read("upcomingEvents") or {} do
+        local ok,entry,at=pcall(event,row,now)
+        if ok and entry and entry.Status==Enum.ExperienceEventStatus.Active and not entry.HasEnded and not seen[entry.Id] then
+            times[entry],seen[entry.Id]=at,true
+            table.insert(out,entry)
+        end
+    end
+    table.sort(out,function(a,b)
+        if times[a]==times[b] then return a.Id<b.Id end
+        return times[a]<times[b]
+    end)
     return out
 end
 function M.GetExperienceEventAsync(_,id)
-    for _,e in read("upcomingEvents") or {} do if (e.Id or e.EventId)==id then return e end end
-    return read("experienceEvent",id)
+    if id=="" or #id>512 then return nil end
+    local row=read("experienceEvent",id)
+    if not row then
+        for _,v in read("upcomingEvents") or {} do
+            if type(v)=="table" and (v.Id or v.EventId)==id then row=v;break end
+        end
+    end
+    local ok,entry=pcall(event,row,DateTime.now().UnixTimestampMillis)
+    if ok and entry and entry.Id==id then return entry end
+    return nil
 end
-function M.GetEventRsvpStatusAsync(_,id) return Enum.RsvpStatus[read("rsvp",id) or "None"] end
+function M.GetEventRsvpStatusAsync(o,id)
+    local entry=M.GetExperienceEventAsync(o,id)
+    assert(entry and entry.Status==Enum.ExperienceEventStatus.Active,"Cannot RSVP to this event")
+    assert(not entry.HasStarted,"The event has already started")
+    return entry.UserRsvpStatus or Enum.RsvpStatus.None
+end
 function M.CanSendCallInviteAsync(_,p) return read("callInvites",localPlayer(p))==true end
 function M.ShowSelfView(o,position)
     local s=state(o)
