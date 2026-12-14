@@ -67,7 +67,6 @@ local function collect(d)
         assert(id>0 and id<2^53 and id%1==0,"Invalid avatar asset id")
         if not seen[id] then table.insert(ids,id);seen[id]=true end
     end
-    for _,key in regions do add(d[key]) end
     for key in clothes do add(d[key]) end
     local accessories=d:GetAccessories(true)
     local localBodies={}
@@ -75,11 +74,33 @@ local function collect(d)
         if child:IsA("AccessoryDescription") then
             local item=child.Instance
             if item then assertInstance(item,"Accessory") end
-            table.insert(accessories,{AssetId=child.AssetId,AccessoryType=child.AccessoryType,Instance=item,Settings=child})
-        elseif child:IsA("BodyPartDescription") and child.Instance then
-            localBodies[child.BodyPart.Name]=child.Instance
+            -- Web descriptions expose rigid items in both legacy slots
+            -- and child descriptions. Match each slot at most once.
+            local entry
+            if not item and child.AssetId~=0 then
+                for _,candidate in accessories do
+                    if not candidate.Settings and candidate.AssetId==child.AssetId and candidate.AccessoryType==child.AccessoryType then
+                        entry=candidate
+                        break
+                    end
+                end
+            end
+            if not entry then
+                entry={AssetId=child.AssetId,AccessoryType=child.AccessoryType,Instance=item}
+                table.insert(accessories,entry)
+            end
+            entry.Settings=child
+        elseif child:IsA("BodyPartDescription") then
+            local key=child.BodyPart.Name
+            local source=child.Instance
+            if source then
+                assert(source:IsA("Model") or source:IsA("Folder") or source:IsA("BasePart"),"Invalid "..key.." source")
+                localBodies[key]=source
+            elseif d[key]==0 and child.AssetId~=0 then d[key]=child.AssetId end
+            if d[key.."Color"]==Color3.new() then d[key.."Color"]=child.Color end
         end
     end
+    for _,key in regions do if not localBodies[key] then add(d[key]) end end
     assert(#accessories<=64,"Too many accessories")
     for _,item in accessories do
         if not item.Instance then add(item.AssetId) end
@@ -141,8 +162,12 @@ local function prepare(d,rig)
         local name,slot=definition[1],definition[2]
         local source=localBodies[slot]
         if source then
-            if source:IsA("Model") or source:IsA("Folder") then source=source:FindFirstChild(name,true) end
-            if source and source:IsA("BasePart") then plan.body[name]=source end
+            if source:IsA("Model") or source:IsA("Folder") then
+                local folder=if spec==r15 then source:FindFirstChild("R15ArtistIntent") or source:FindFirstChild("R15") else source:FindFirstChild("R6")
+                source=(folder or source):FindFirstChild(name,true)
+            end
+            assert(source and source:IsA("BasePart") and source.Archivable,"Invalid body part "..name)
+            plan.body[name]=source
         elseif d[slot]~=0 then
             local roots=assets[d[slot]]
             local preferred=find(roots,"Folder",if spec==r15 then "R15ArtistIntent" else "R6")
@@ -157,12 +182,19 @@ local function prepare(d,rig)
             else error("Asset has no matching "..name) end
         end
     end
+    -- Keep uncommitted appearance instances under the private snapshot.
+    -- Destroying it on failure also removes every staged clone.
+    if #accessories>0 or next(plan.body) or #plan.items>0 then
+        plan.stage=create("Folder","StagedAppearance",d)
+    end
     for _,item in accessories do
-        local accessory=if item.Instance then item.Instance:Clone() else visual(item.node,nil)
+        local accessory=if item.Instance then item.Instance:Clone() else visual(item.node,plan.stage)
         assert(accessory,"Accessory is not cloneable")
+        if item.Instance then accessory.Parent=plan.stage end
         if item.AccessoryType and item.AccessoryType.Name~="Unknown" then accessory.AccessoryType=item.AccessoryType end
         local handle=accessory:FindFirstChild("Handle")
-        if item.Settings and handle and handle:IsA("BasePart") then
+        assert(handle and handle:IsA("BasePart"),"Invalid accessory Handle")
+        if item.Settings then
             local settings=item.Settings
             handle.Size=handle.Size*settings.Scale
             local att=handle:FindFirstChildWhichIsA("Attachment")
@@ -186,10 +218,10 @@ local function bodyPart(model,def,source)
             if child:IsA("JointInstance") or child:IsA("Constraint") then child:Destroy() end
         end
     elseif source and source.class~="SpecialMesh" then
-        part=visual(source,nil)
+        part=visual(source,model)
         part.Massless=false
     else
-        part=Instance.new("Part")
+        part=create("Part",name,model)
         part.Size=def[3]
         if source then visual(source,part)
         elseif name=="Head" then
@@ -201,10 +233,38 @@ local function bodyPart(model,def,source)
     part.Name=name
     part.Anchored=false
     part.CanCollide=name=="Head" or def[2]=="Torso"
-    part.Parent=model
+    if part.Parent~=model then part.Parent=model end
     return part
 end
-local function rigParts(model,h,plan,creating,reset,previous)
+local function preflight(model,h,plan,previous)
+    local root=model:FindFirstChild("HumanoidRootPart")
+    assert(not root or root:IsA("BasePart"),"Invalid HumanoidRootPart")
+    local spec=if plan.rig==Enum.HumanoidRigType.R15 then r15 else r6
+    if spec==r15 then
+        for _,s in scaleNames do
+            local v=h:FindFirstChild(s[2])
+            assert(not v or v:IsA("NumberValue"),"Invalid "..s[2])
+        end
+    end
+    local customized={}
+    if previous then
+        for _,child in previous:GetChildren() do
+            if child:IsA("BodyPartDescription") and child.Instance then customized[child.BodyPart.Name]=true end
+        end
+    end
+    for _,def in spec do
+        local name,slot=def[1],def[2]
+        local existing=model:FindFirstChild(name)
+        assert(not existing or existing:IsA("BasePart"),"Invalid body part "..name)
+        local source=plan.body[name]
+        if source or (existing and previous and (customized[slot] or previous[slot]~=0) and plan.d[slot]==0) then
+            if not plan.stage then plan.stage=create("Folder","StagedAppearance",plan.d) end
+            plan.body[name]=bodyPart(plan.stage,def,source)
+        end
+    end
+    for i,item in plan.items do plan.items[i]=visual(item,plan.stage) end
+end
+local function rigParts(model,h,plan,creating,reset)
     local spec=if h.RigType==Enum.HumanoidRigType.R15 then r15 else r6
     local root=model:FindFirstChild("HumanoidRootPart")
     if not root then
@@ -222,14 +282,16 @@ local function rigParts(model,h,plan,creating,reset,previous)
     for _,def in spec do
         local name,slot=def[1],def[2]
         local part=model:FindFirstChild(name)
-        local source=plan.body[name]
-        if part and (not part:IsA("BasePart") or source or previous and previous[slot]~=0 and plan.d[slot]==0) then
-            assert(part:IsA("BasePart"),"Invalid body part "..name)
-            part:Destroy()
-            part=nil
-        end
-        if not part then
-            part=bodyPart(model,def,source)
+        local replacement=plan.body[name]
+        if replacement then
+            local primary=part and model.PrimaryPart==part
+            if part then part:Destroy() end
+            part=replacement
+            part.Parent=model
+            if primary then model.PrimaryPart=part end
+            edited=true
+        elseif not part then
+            part=bodyPart(model,def,nil)
             edited=true
         end
         part.Color=plan.d[slot.."Color"]
@@ -265,6 +327,7 @@ local function apply(h,plan,creating,reset)
     assertInstance(model,"Model")
     assert(h.RigType==plan.rig,"Humanoid rig changed during appearance load")
     local previous=h:FindFirstChildOfClass("HumanoidDescription")
+    preflight(model,h,plan,previous)
     local colors=model:FindFirstChildOfClass("BodyColors") or create("BodyColors","Body Colors",model)
     for _,slot in regions do colors[slot.."Color3"]=d[slot.."Color"] end
     if reset or previous then
@@ -272,8 +335,8 @@ local function apply(h,plan,creating,reset)
             if child:IsA("CharacterMesh") then child:Destroy() end
         end
     end
-    for _,item in plan.items do visual(item,model) end
-    rigParts(model,h,plan,creating,reset,previous)
+    for _,item in plan.items do item.Parent=model end
+    rigParts(model,h,plan,creating,reset)
     for slot,names in clothes do
         local parent=if slot=="Face" then model.Head else model
         local existing=if slot=="Face" then parent:FindFirstChild("face") else parent:FindFirstChildOfClass(names[1])
@@ -293,6 +356,7 @@ local function apply(h,plan,creating,reset)
         end
     end
     for _,item in plan.accessories do h:AddAccessory(item) end
+    if plan.stage then plan.stage:Destroy() end
     if previous then previous:Destroy() end
     d.Name="HumanoidDescription"
     d.Archivable=true

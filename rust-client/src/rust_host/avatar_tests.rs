@@ -31,6 +31,9 @@ fn catalog_clothing_is_typed_and_bad_download_preserves_current_appearance() {
             Err(AssetError::LocalUnavailable)
         }
         fn content_bytes(&self, uri: &str) -> Result<Vec<u8>, AssetError> {
+            if uri == "rbxassetid://456" {
+                return Ok(br#"<roblox version="4"><Item class="Accessory" referent="RBX0"><Properties><string name="Name">Hat</string></Properties><Item class="Part" referent="RBX1"><Properties><string name="Name">Handle</string></Properties></Item></Item></roblox>"#.to_vec())
+            }
             if uri != "rbxassetid://123" {
                 return Err(AssetError::LocalUnavailable);
             }
@@ -42,10 +45,17 @@ fn catalog_clothing_is_typed_and_bad_download_preserves_current_appearance() {
     lua.load(r#"
         task.spawn(function()
             d.Shirt=123
+            d.HatAccessory="456"
+            local hat=Instance.new("AccessoryDescription",d)
+            hat.AssetId=456
+            hat.AccessoryType=Enum.AccessoryType.Hat
             rig=players:CreateHumanoidModelFromDescriptionAsync(d,Enum.HumanoidRigType.R6)
             assert(rig.Shirt.ShirtTemplate=="rbxassetid://234",rig.Shirt.ShirtTemplate)
             assert(not rig:FindFirstChild("Ignored",true))
             local h=rig.Humanoid
+            assert(#h:GetAccessories()==1)
+            assert(h.HumanoidDescription:FindFirstChildOfClass("AccessoryDescription"):GetAppliedInstance()==rig.Hat)
+            assert(not h.HumanoidDescription:FindFirstChild("StagedAppearance"))
             d.Shirt=451
             assert(not pcall(h.ApplyDescriptionAsync,h,d))
             assert(rig.Shirt.ShirtTemplate=="rbxassetid://234" and h:GetAppliedDescription().Shirt==123)
@@ -66,6 +76,46 @@ fn catalog_clothing_is_typed_and_bad_download_preserves_current_appearance() {
         std::thread::sleep(Duration::from_millis(2));
     }
     panic!("avatar load never completed")
+}
+
+#[test]
+fn custom_heads_select_rig_variant_and_failed_replacements_preserve_appearance() {
+    let (lua, _ctx, _) = setup();
+    lua.load(r#"
+        local rig=players:CreateHumanoidModelFromDescriptionAsync(d,Enum.HumanoidRigType.R15)
+        local h=rig.Humanoid
+        local pack=Instance.new("Folder")
+        local fallback=Instance.new("Folder",pack)
+        fallback.Name="R6"
+        Instance.new("Part",fallback).Name="Head"
+        local folder=Instance.new("Folder",pack)
+        folder.Name="R15ArtistIntent"
+        local head=Instance.new("Part",folder)
+        head.Name="Head"
+        Instance.new("StringValue",head).Name="MyHead"
+        local desc=Instance.new("BodyPartDescription",d)
+        desc.BodyPart=Enum.BodyPart.Head
+        desc.Color=Color3.new(1,0.5,0.25)
+        desc.Instance=pack
+        h:ApplyDescriptionAsync(d)
+        local installed=rig.Head
+        assert(installed.MyHead and installed~=head and installed.Color==desc.Color)
+        assert(head.Parent==folder)
+        head.Archivable=false
+        d.TorsoColor=Color3.new(0,1,0)
+        assert(not pcall(h.ApplyDescriptionAsync,h,d))
+        assert(rig.Head==installed and rig.UpperTorso.Color~=d.TorsoColor)
+        head.Archivable=true
+        local bad=Instance.new("AccessoryDescription",d)
+        bad.Instance=Instance.new("Accessory")
+        assert(not pcall(h.ApplyDescriptionResetAsync,h,d))
+        assert(rig.Head==installed and rig.UpperTorso.Color~=d.TorsoColor)
+        bad:Destroy()
+        desc:Destroy()
+        h:ApplyDescriptionResetAsync(d)
+        assert(not installed.Parent and rig.Head.Mesh.MeshType==Enum.MeshType.Head)
+        assert(rig.UpperTorso.Color==d.TorsoColor)
+    "#).exec().unwrap();
 }
 
 #[test]
