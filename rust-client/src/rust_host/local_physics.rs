@@ -7624,6 +7624,35 @@ mod tests {
     }
 
     #[test]
+    fn welded_follower_can_pass_a_curved_corner_but_stops_at_the_center() {
+        let (lua,_world,_sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local ball=Instance.new("Part",workspace)
+            ball.Anchored=true;ball.Shape=Enum.PartType.Ball
+            ball.Size=Vector3.one*6;ball.CFrame=CFrame.new(0,30,0)
+            for i=1,2 do
+                local root=Instance.new("Part",workspace)
+                root.RootPriority=100;root.CFrame=CFrame.new(-5,40+i*10,0)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one*0.4
+                p.CFrame=CFrame.new(-5,30+2.8*(i-1),2.8*(i-1))
+                local weld=Instance.new("WeldConstraint")
+                weld.Part0=root; weld.Part1=p; weld.Parent=root
+                root.AssemblyLinearVelocity=Vector3.new(600,0,0)
+                workspace:StepPhysics(1/60,{root})
+                assert(math.abs(p.Position.X-root.Position.X)<0.01)
+                if i==1 then
+                    assert(math.abs(p.Position.X+3.2)<0.05,tostring(p.Position))
+                else
+                    assert(p.Position.X>4.99,tostring(p.Position))
+                end
+                root:Destroy();p:Destroy()
+            end
+        "#).exec().unwrap()
+    }
+
+    #[test]
     fn fast_sensors_ignore_the_empty_corners_of_curved_parts() {
         let (lua, ctx, sched) = setup_world(vec![]);
         lua.load(r#"

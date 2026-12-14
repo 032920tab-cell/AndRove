@@ -88,6 +88,25 @@ fn moving(b: &SimulatedAssembly) -> Solid {
         shape: b.shape as i64,
     }
 }
+pub(super) fn piece(b: &SimulatedAssembly, index: usize) -> Solid {
+    if !b.compound() {
+        return moving(b);
+    }
+    let m = &b.members[index];
+    let (position, rotation) = compose_frame(b.pos, b.rot, m.rel_pos, m.rel_rot);
+    Solid {
+        position,
+        rotation,
+        size: m.half_size.map(|n| n.max(0.05) * 2.),
+        shape: m.shape as i64,
+    }
+}
+
+pub(super) fn pair(a: &SimulatedAssembly, i: usize, b: &SimulatedAssembly, j: usize) -> bool {
+    a.humanoid_id.is_some()
+        || b.humanoid_id.is_some()
+        || crossing(piece(a, i), piece(b, j), [0.; 3])
+}
 pub(super) fn touches(
     ctx: &world::WorldRef,
     a: &TouchCandidate<'_>,
@@ -115,15 +134,14 @@ pub(super) fn dynamic(a: &SimulatedAssembly, b: &SimulatedAssembly) -> bool {
 
 pub(super) fn sweep(
     ctx: &world::WorldRef,
-    body: &SimulatedAssembly,
+    a: Solid,
+    aa: Aabb3,
     col: &StaticCollider,
     axis: usize,
     delta: f64,
 ) -> Option<(f64, summaries::Face)> {
-    let a = moving(body);
     let b = posed(ctx, &col.id, col.shape, col.bounds)?;
     let sign = if delta > 0. { -1. } else { 1. };
-    let aa = body.contact_bounds();
     let fallback = || {
         let edge = if sign > 0. {
             col.bounds.max[axis] - aa.min[axis]

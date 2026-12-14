@@ -154,6 +154,9 @@ impl Shapes {
                 if !ignored.is_empty() && ignored.get(aid).is_some_and(|set| set.contains(bid)) {
                     continue;
                 }
+                if !precise::pair(a,left.index,b,right.index) {
+                    continue;
+                }
                 if touch_a && touch_b {
                     insert_ordered_pair(contacts, aid, bid);
                 }
@@ -220,12 +223,17 @@ impl Shapes {
                 if !overlaps((AXIS + 1) % 3) || !overlaps((AXIS + 2) % 3) {
                     continue;
                 }
-                let exact = !body.compound() && body.humanoid_id.is_none()
-                    && (col.shape != 1 || precise::oriented(body.shape, &body.rot)!=1);
+                let shape = if body.compound() {
+                    let part = &body.members[p.index];
+                    precise::oriented(part.shape, &mul_mat(&body.rot, &part.rel_rot))
+                } else {
+                    precise::oriented(body.shape, &body.rot)
+                };
+                let exact = body.humanoid_id.is_none() && (col.shape != 1 || shape != 1);
                 let mut real_face = None;
                 let candidate = if exact {
                     if !bounds.swept(path).overlaps(&obstacle, 1e-5) {continue;}
-                    match precise::sweep(ctx, body, col, AXIS, delta) {
+                    match precise::sweep(ctx, precise::piece(body,p.index), bounds, col, AXIS, delta) {
                         Some((distance, face)) => {
                             real_face = Some(face);
                             initial + distance
