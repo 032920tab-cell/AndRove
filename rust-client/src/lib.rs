@@ -93,4 +93,5 @@ mod script_catalog;
 
 mod stage_timing;
 mod streaming_state;
+mod stream_prefetch;
 mod attribute_receipts;

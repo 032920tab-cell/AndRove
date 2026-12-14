@@ -1,0 +1,92 @@
+use super::{scheduler, world};
+use crate::stream_prefetch::Prefetch;
+use mlua::Lua;
+use serde_json::json;
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+#[test]
+fn stream_prefetch_merges_destinations_and_cancels_under_pressure() {
+    let q = Prefetch::default();
+    let now = Instant::now();
+    let a = q.request([32., 12., -4.], 64., 0., now).unwrap();
+    let b = q.request([32., 12., -4.], 64., 0.25, now).unwrap();
+    let first = q.service(now, true, false, |_| false).unwrap();
+    assert_eq!(
+        first,
+        rove_client_core::replication_out::stream_prefetch_request([32., 12., -4.], 64., 0.)
+            .unwrap()
+    );
+    let later = now + Duration::from_millis(300);
+    assert!(q.service(later, true, false, |_| false).is_none());
+    assert!(!a.done(later) && b.done(later));
+    assert!(q.service(later, true, true, |_| false).is_none());
+    assert!(a.done(later) && !q.active());
+    let unsent = q.request([0.; 3], 64., 0., later).unwrap();
+    drop(unsent);
+    assert!(q.service(later, true, false, |_| false).is_none());
+    assert!(!q.active());
+}
+
+#[test]
+fn player_stream_prefetch_validates_yields_and_resumes_on_arrival() {
+    let ctx=Rc::new(RefCell::new(world::World::from_snapshot(&json!({"version":1,"sequence":1,"local_player":"a","services":{"Players":"p","Workspace":"w"},"nodes":[
+        {"id":"game","name":"game","class_name":"DataModel","parent":null,"properties":{}},
+        {"id":"w","name":"Workspace","class_name":"Workspace","parent":"game","properties":{"StreamingEnabled":true,"StreamingMinRadius":96}},
+        {"id":"p","name":"Players","class_name":"Players","parent":"game","properties":{}},
+        {"id":"a","name":"A","class_name":"Player","parent":"p","properties":{"UserId":1}},
+        {"id":"b","name":"B","class_name":"Player","parent":"p","properties":{"UserId":2}}
+    ]}),None).unwrap()));
+    let lua = Lua::new();
+    let s = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+    scheduler::install(&lua, &s).unwrap();
+    super::install_bindings(&lua, &ctx).unwrap();
+    lua.load(
+        r##"
+        p=game:GetService("Players").LocalPlayer
+        assert(select("#",p:RequestStreamAroundAsync(Vector3.zero))==0)
+        assert(not pcall(p.RequestStreamAroundAsync,game.Players.B,Vector3.zero))
+        assert(not pcall(p.RequestStreamAroundAsync,p,{}))
+        assert(not pcall(p.RequestStreamAroundAsync,p,Vector3.new(math.huge,0,0)))
+        assert(not pcall(p.RequestStreamAroundAsync,p,Vector3.zero,-2))
+    "##,
+    )
+    .exec()
+    .unwrap();
+    let q = Arc::new(Prefetch::default());
+    lua.set_app_data(q.clone());
+    lua.load(
+        r#"
+        task.spawn(function()
+            p:RequestStreamAroundAsync(Vector3.new(100,0,-1),2)
+            done=true
+        end)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    let now = Instant::now();
+    let run = |at| {
+        let report = scheduler::step(&lua, &s, at, Duration::from_millis(100));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    };
+    run(now);
+    let packet = q.service(now, true, false, |_| false).unwrap();
+    assert_eq!(
+        packet,
+        rove_client_core::replication_out::stream_prefetch_request([100., 0., -1.], 96., 2.)
+            .unwrap()
+    );
+    lua.load("assert(not done)").exec().unwrap();
+    let later = now + Duration::from_millis(120);
+    assert!(q
+        .service(later, true, false, |pos| pos == [100., 0., -1.])
+        .is_none());
+    run(later);
+    lua.load("assert(done)").exec().unwrap();
+    assert!(!q.active());
+}

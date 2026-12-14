@@ -174,6 +174,7 @@ struct QueueState {
 }
 #[derive(Default)]
 struct Mailbox {
+    streams: Arc<crate::stream_prefetch::Prefetch>,
     state: Mutex<QueueState>,
     changed: Condvar,
     /// Set by the world owner while it holds a received message it has not
@@ -1380,6 +1381,10 @@ pub struct LiveRuntime {
     private_server: Option<Value>,
 }
 impl LiveRuntime {
+    pub(crate) fn stream_requests(&self) -> &crate::stream_prefetch::Prefetch {
+        &self.mailbox.streams
+    }
+
     /// Backpressure before decoding the next packet prevents two large JSON
     /// transactions from overlapping across the world and VM owner threads.
     pub(crate) fn wait_for_update_capacity(&self) -> Result<(), String> {
@@ -2701,6 +2706,13 @@ fn vm_loop(
                 let stage = Instant::now();
                 vm = Some(Runtime::with_animation_backend(snapshot, config.memory,
                     config.animation_backend.clone().unwrap_or_else(crate::animation_assets::default_backend), view.as_ref())?);
+                #[cfg(feature = "rust-host")]
+                if let Some(vm) = vm.as_mut() {
+                    vm.with_host_world(|lua, _| {
+                        lua.set_app_data(queue.streams.clone());
+                        Ok(())
+                    })?;
+                }
                 stage_timings.entry("vm_init").or_default().observe(stage);
                 initializations += 1;
             } else {

@@ -62,6 +62,10 @@ pub(crate) struct StreamingState {
 }
 
 impl StreamingState {
+    pub(crate) fn memory_low(&self) -> bool {
+        self.memory_low || self.profile == StreamProfile::Afk
+    }
+
     pub(crate) fn new(profile: StreamProfile) -> Self {
         let budget_bytes = std::env::var("ROVE_STREAM_MEMORY_MB")
             .ok()

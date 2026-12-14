@@ -9149,7 +9149,11 @@ fn player_local_player(
     }
 }
 
+#[path = "player_stream.rs"]
+mod player_stream;
+
 pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    world::register_getter(ctx, "RequestStreamAroundAsync", player_stream::getter);
     ensure_enums(lua)?;
     ensure_value_types(lua)?;
     {

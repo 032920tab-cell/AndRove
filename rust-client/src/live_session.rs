@@ -3597,6 +3597,14 @@ fn emit_rpc_outbound(
     outgoing: &mpsc::UnboundedSender<Effect>,
     reply_budget: &Arc<Semaphore>,
 ) -> Result<(), &'static str> {
+    if let Some(requests) = world.engine.as_ref().map(LiveRuntime::stream_requests).filter(|q| q.active()) {
+        if let Some(payload) = requests.service(
+            Instant::now(), world.streaming.has_regions(), world.streaming.memory_low(),
+            |position| world.region_records.contains(position),
+        ) {
+            outgoing.send(Effect::Focus { payload }).map_err(|_| "session-stopped-before-send")?;
+        }
+    }
     if world.ready_rpc_outbound.is_empty() {
         return Ok(());
     }
@@ -4822,6 +4830,7 @@ pub fn run_with_options(
                             sender.send(4,1,&payload).await.map_err(|_| "focus-send-failed")?;
                             record_out(&payload,crate::net_inspector::Category::Replication,None,|| match payload.get(1) {
                                 Some(28) => "Streaming capacity".into(),
+                                Some(25) => "Stream prefetch".into(),
                                 Some(14) => "Region removal".into(),
                                 _ => "Replication focus".into(),
                             });

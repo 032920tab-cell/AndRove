@@ -7,6 +7,8 @@ pub mod actor_io;
 mod utf8_ext;
 mod purchase_prompts;
 mod smooth_damp;
+#[cfg(test)]
+mod stream_prefetch_tests;
 pub mod actor_shadow;
 mod actor_movement;
 pub mod actors;
