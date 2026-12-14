@@ -134,7 +134,7 @@ impl Air {
             return;
         }
         let dv = scale3(load.force, h / body.mass);
-        let dw = if body.orientation_locked || !non_zero_vec3(load.torque) {
+        let dw = if !non_zero_vec3(load.torque) {
             ZERO
         } else {
             body.ensure_inertia(ctx);

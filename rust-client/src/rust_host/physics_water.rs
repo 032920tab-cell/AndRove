@@ -152,9 +152,6 @@ fn respond(
     body.lin_vel[1] /= 1. + drag + stiffness;
     body.lin_vel[2] /= 1. + drag;
 
-    if body.orientation_locked {
-        return;
-    }
     // The vertical reaction acts at the combined center of displaced
     // water, not at the root. A centered box needs no inertia allocation.
     let torque = [-moment[2] * gravity, 0., moment[0] * gravity];

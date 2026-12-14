@@ -5,6 +5,45 @@ use super::*;
 use geometry::assembly_inertia;
 
 impl SimulatedAssembly {
+    // Evaluate damping at the end of the step so stiff motors stay stable.
+    // Solve (Id + h*damping*inverse_inertia) J = h*torque with box limits
+    // on world impulse J. A saturated axis still affects the other axes.
+    pub(super) fn motor_velocity(
+        &self,
+        torque: [f64; 3],
+        damping: f64,
+        limits: [f64; 3],
+        h: f64,
+    ) -> [f64; 3] {
+        if torque == [0.; 3] {
+            return self.ang_vel;
+        }
+        let response = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]].map(|a| self.spin(a));
+        let mut impulse = [0.; 3];
+        let mut delta = [0.; 3];
+        let k = damping * h;
+        for _ in 0..8 {
+            let mut largest: f64 = 0.;
+            for i in 0..3 {
+                let cap = limits[i].max(0.) * h;
+                if cap == 0. {
+                    continue;
+                }
+                let residual = h * torque[i] - impulse[i] - k * delta[i];
+                let correction = residual / (1. + k * response[i][i]);
+                let next = (impulse[i] + correction).clamp(-cap, cap);
+                let change = next - impulse[i];
+                impulse[i] = next;
+                delta = add3(delta, scale3(response[i], change));
+                largest = largest.max(change.abs());
+            }
+            if largest < 1e-10 {
+                break;
+            }
+        }
+        add3(self.ang_vel, delta)
+    }
+
     pub(super) fn ensure_inertia(&mut self, ctx: &world::WorldRef) {
         if self.inertia.is_some() || !self.members.is_empty() {
             return;
@@ -93,6 +132,8 @@ impl MoverSpec {
                 ..
             } | Self::Torque { .. }
                 | Self::AngularVelocity(_)
+                | Self::BodyGyro { .. }
+                | Self::BodyAngularVelocity { .. }
                 | Self::AlignPosition(_)
                 | Self::AlignOrientation(_)
         )
@@ -101,6 +142,9 @@ impl MoverSpec {
     pub(super) fn rebase(&mut self, p: [f64; 3], r: [f64; 9]) {
         let position = |v: &mut [f64; 3]| *v = add3(p, mul_mat_vec(&r, *v));
         match self {
+            Self::BodyGyro { target_rot, .. } => {
+                *target_rot = mul_mat(target_rot, &transpose_mat(&r));
+            }
             Self::LinearVelocity(d) | Self::AngularVelocity(d) => d.frame.rebase(&r),
             Self::Force {
                 frame, location, ..

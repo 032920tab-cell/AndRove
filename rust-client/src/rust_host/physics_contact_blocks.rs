@@ -137,7 +137,6 @@ mod tests {
             humanoid_walk_vel: None,
             walk: None,
             horizontal_drive: false,
-            orientation_locked: false,
             movers: vec![],
             members: vec![],
         }

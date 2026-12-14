@@ -35,6 +35,60 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn legacy_angular_velocity_respects_gain_and_world_torque_caps() {
+    run(r#"
+        local m = Instance.new("BodyAngularVelocity",p)
+        m.MaxTorque = v(32,0,64)
+        m.AngularVelocity = v(8,8,-8)
+        p.AssemblyAngularVelocity = v(0,3,0)
+        m.P = 0
+        step()
+        near(p.AssemblyAngularVelocity,v(0,3,0))
+        m.P = 1250
+        step()
+        near(p.AssemblyAngularVelocity,v(.1,3,-.2))
+    "#);
+}
+
+#[test]
+fn legacy_gyro_damps_only_enabled_axes_and_limits_half_turn_torque() {
+    run(r#"
+        local m = Instance.new("BodyGyro",p)
+        m.MaxTorque = v(32,0,32)
+        m.CFrame = CFrame.Angles(0,0,math.pi)
+        p.AssemblyAngularVelocity = v(0,3,0)
+        step()
+        local w = p.AssemblyAngularVelocity
+        near(v(w.X,w.Y,math.abs(w.Z)),v(0,3,.1))
+        m.P = 0
+        m.D = 500
+        p.AssemblyAngularVelocity = v(2,3,0)
+        step()
+        near(p.AssemblyAngularVelocity,v(1.9,3,0))
+    "#);
+}
+
+#[test]
+fn legacy_gyro_drives_rotated_weld_member_around_assembly_center() {
+    run(r#"
+        local q = body(2)
+        p.RootPriority = 100
+        q.CFrame = q.CFrame * CFrame.Angles(0,0,math.pi/2)
+        local weld = Instance.new("WeldConstraint",p)
+        weld.Part0,weld.Part1 = p,q
+        local m = Instance.new("BodyGyro",q)
+        m.CFrame = q.CFrame
+        m.MaxTorque = v(0,0,160)
+        step()
+        near(p.AssemblyAngularVelocity,v(0,0,0))
+        m.CFrame = CFrame.Angles(0,0,math.pi)
+        step()
+        near(p.AssemblyAngularVelocity,v(0,0,.1))
+        near((p.Position+q.Position)/2,v(1,50,0))
+    "#);
+}
+
+#[test]
 fn align_orientation_signals_only_changed_axes() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

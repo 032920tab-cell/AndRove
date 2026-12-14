@@ -2121,6 +2121,7 @@ enum MoverSpec {
         target_rot: [f64; 9],
         max_torque: [f64; 3],
         p: f64,
+        d: f64,
     },
     Force {
         force: [f64;3],
@@ -2130,6 +2131,7 @@ enum MoverSpec {
     BodyAngularVelocity {
         ang_vel: [f64; 3],
         max_torque: [f64; 3],
+        p: f64,
     },
     LinearVelocity(velocity::Drive),
     AlignPosition(Box<align::Position>),
@@ -2219,7 +2221,6 @@ struct SimulatedAssembly {
     humanoid_walk_vel: Option<[f64; 2]>,
     walk: Option<Box<physics_walk::Walk>>,
     horizontal_drive: bool,
-    orientation_locked: bool,
     movers: Vec<MoverSpec>,
     members: Vec<MemberInit>,
 }
@@ -2818,7 +2819,6 @@ fn run_simulation(
             humanoid_walk_vel,
             walk,
             horizontal_drive: false,
-            orientation_locked: false,
             movers: combined_movers,
             members,
         });
@@ -3344,10 +3344,8 @@ fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity
     if asm.walk.is_some() {
         return;
     }
-    let before = asm.rot;
     let mut suppress_gravity_y = asm.humanoid_flying;
     let mut has_horiz_mover = false;
-    let mut orientation_locked = false;
 
     // 1. Apply Humanoid horizontal controller if present and not overridden by Physics state.
     if let Some([wx, wz]) = asm.humanoid_walk_vel {
@@ -3408,18 +3406,11 @@ fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity
                     asm.lin_vel[axis] += accel * h;
                 }
             }
-            MoverSpec::BodyGyro {
-                target_rot,
-                max_torque,
-                p,
-            } => {
-                if max_torque.iter().any(|t| *t > 0.0) {
-                    orientation_locked = true;
-                    let rate = (p * 0.005).clamp(2.0, 60.0);
-                    let alpha = 1.0 - (-rate * h).exp();
-                    asm.rot = slerp_orthonormal(asm.rot, *target_rot, alpha, None);
-                    asm.ang_vel = [0.0; 3];
-                }
+            MoverSpec::BodyGyro { target_rot, max_torque, p, d } => {
+                let error = slider::rotation_error(&asm.rot, target_rot)
+                    .map_or([0.; 3], |(axis, angle)| scale3(axis, angle));
+                let torque = sub3(scale3(error, *p), scale3(asm.ang_vel, d + p * h));
+                asm.ang_vel = asm.motor_velocity(torque, d + p * h, *max_torque, h);
             }
             MoverSpec::Force {
                 force,
@@ -3434,15 +3425,9 @@ fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity
                     asm.ang_vel = add3(asm.ang_vel, asm.spin(cross3(arm, impulse)));
                 }
             }
-            MoverSpec::BodyAngularVelocity {
-                ang_vel,
-                max_torque,
-            } => {
-                for axis in 0..3 {
-                    if max_torque[axis] > 0.0 {
-                        asm.ang_vel[axis] = ang_vel[axis];
-                    }
-                }
+            MoverSpec::BodyAngularVelocity { ang_vel, max_torque, p } => {
+                let torque = scale3(sub3(*ang_vel, asm.ang_vel), *p);
+                asm.ang_vel = asm.motor_velocity(torque, *p, *max_torque, h);
             }
             // Velocity drives must see gravity and all other external forces.
             MoverSpec::LinearVelocity(_) | MoverSpec::AngularVelocity(_) => {}
@@ -3461,10 +3446,6 @@ fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity
     }
 
     asm.horizontal_drive = has_horiz_mover;
-    asm.orientation_locked = orientation_locked;
-    if orientation_locked {
-        asm.keep_center(before);
-    }
 }
 
 fn integrate_rotation(asm: &mut SimulatedAssembly, h: f64) {
@@ -3484,23 +3465,13 @@ fn integrate_rotation(asm: &mut SimulatedAssembly, h: f64) {
         }
     }
 
-    // 4. Integrate Angular Velocity when not orientation-locked.
-    if !asm.orientation_locked {
-        let w_mag = (asm.ang_vel[0] * asm.ang_vel[0]
-            + asm.ang_vel[1] * asm.ang_vel[1]
-            + asm.ang_vel[2] * asm.ang_vel[2])
-            .sqrt();
-        if w_mag > 1.0e-8 {
-            let axis = [
-                asm.ang_vel[0] / w_mag,
-                asm.ang_vel[1] / w_mag,
-                asm.ang_vel[2] / w_mag,
-            ];
-            let step_rot = axis_angle_matrix(axis, w_mag * h);
-            let before = asm.rot;
-            asm.rot = orthonormalize(mul_mat(&step_rot, &asm.rot));
-            asm.keep_center(before);
-        }
+    let speed = len3(asm.ang_vel);
+    if speed > 1.0e-8 {
+        let axis = scale3(asm.ang_vel, 1. / speed);
+        let step_rot = axis_angle_matrix(axis, speed * h);
+        let before = asm.rot;
+        asm.rot = orthonormalize(mul_mat(&step_rot, &asm.rot));
+        asm.keep_center(before);
     }
 }
 
@@ -5093,7 +5064,8 @@ fn build_mover_spec(
                 MoverSpec::BodyGyro {
                     target_rot,
                     max_torque,
-                    p,
+                    p: p.max(0.),
+                    d: read_number(ctx, id, "D").unwrap_or(500.).max(0.),
                 }
             }
             "BodyForce" | "BodyThrust" => {
@@ -5119,6 +5091,7 @@ fn build_mover_spec(
                 MoverSpec::BodyAngularVelocity {
                     ang_vel,
                     max_torque,
+                    p: read_number(ctx, id, "P").unwrap_or(1250.).max(0.),
                 }
             }
             _ => return None,
@@ -5906,30 +5879,6 @@ fn axis_angle_matrix(axis: [f64; 3], angle: f64) -> [f64; 9] {
     ]
 }
 
-fn slerp_orthonormal(
-    cur: [f64; 9],
-    target: [f64; 9],
-    alpha: f64,
-    max_angle: Option<f64>,
-) -> [f64; 9] {
-    let rel = mul_mat(&target, &transpose_mat(&cur));
-    let trace = rel[0] + rel[4] + rel[8];
-    let cos_theta = ((trace - 1.0) * 0.5).clamp(-1.0, 1.0);
-    let theta = cos_theta.acos();
-    if theta < 1.0e-6 {
-        return orthonormalize(target);
-    }
-    let mut step = theta * alpha.clamp(0.0, 1.0);
-    if let Some(limit) = max_angle {
-        step = step.min(limit);
-    }
-    let axis = normalize3([rel[7] - rel[5], rel[2] - rel[6], rel[3] - rel[1]]);
-    if axis == [0.0; 3] {
-        return orthonormalize(cur);
-    }
-    let delta = axis_angle_matrix(axis, step);
-    orthonormalize(mul_mat(&delta, &cur))
-}
 
 #[cfg(test)]
 #[path = "physics_mover_tests.rs"]
