@@ -9645,6 +9645,54 @@ mod tests {
     }
 
     #[test]
+    fn moving_mesh_pairs_keep_interleaved_gaps_open() {
+        let (lua,_ctx,sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local g=game:GetService("GeometryService")
+            hits={}
+            for i=1,12 do
+                local fixed=i<=4 or i==9 or i==10
+                local sensor=i%4==3 or i%4==0
+                if i>8 then sensor=true end
+                local hit=i%2==0
+                local function bars(xs,z)
+                    local model=Instance.new("Model")
+                    for _,x in xs do
+                        local p=Instance.new("Part",model)
+                        p.Anchored=true
+                        p.Size=Vector3.new(1,2,1)
+                        p.Position=Vector3.new(x,i*40,z)
+                    end
+                    local m=g:BakeToMeshAsync(model)
+                    m.Parent=workspace
+                    return m
+                end
+                local a=bars({-3,1},0)
+                local b=bars(if hit then {-3,1} else {-1,3},5)
+                a.Anchored=false
+                b.Anchored=fixed
+                b.CanCollide=not sensor
+                a.Touched:Connect(function(p) if p==b then hits[i]=true end end)
+                local speed=(if fixed then 300 else 180)+(if i>8 then 300 else 0)
+                a.AssemblyLinearVelocity=Vector3.zAxis*speed
+                if not fixed then b.AssemblyLinearVelocity=-Vector3.zAxis*120 end
+                workspace:StepPhysics(1/60,if fixed then {a} else {a,b})
+                if not hit or sensor then
+                    assert(math.abs(a.Position.Z-speed/60)<.001,i..": "..tostring(a.Position))
+                    assert(#a:GetTouchingParts()==(if hit and i<=8 then 1 else 0),"touch "..i)
+                else
+                    assert(a.AssemblyLinearVelocity.Z<speed-1,"miss "..i)
+                    if not fixed then assert(b.AssemblyLinearVelocity.Z> -119) end
+                end
+            end
+        "#).exec().unwrap();
+        let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+        assert!(result.errors.is_empty());
+        lua.load("for i=1,12 do assert((hits[i]==true)==(i%2==0),tostring(i)) end").exec().unwrap();
+    }
+
+    #[test]
     fn moving_solids_exchange_momentum_only_at_mesh_material() {
         let (lua, _ctx, sched)=setup_world(vec![]);
         lua.load(r#"

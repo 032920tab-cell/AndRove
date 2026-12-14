@@ -141,6 +141,13 @@ pub(super) fn moving_crossing(
     let p = sensor(a, left);
     let q = sensor(b, right);
     if let Some((_, mesh)) = a.local_geometry(ctx, left.id) {
+        if let Some((_, target)) = b.local_geometry(ctx, right.id) {
+            let motion = mul_mat_vec(&transpose_mat(&q.rotation), delta);
+            return mesh
+                .at_pose(&relative_to(&q, &p))
+                .sweep_mesh(target, motion)
+                .map_or(true, |hit| hit.is_some());
+        }
         return mesh_crossing(mesh, p, q, scale3(delta, -1.));
     }
     if let Some((_, mesh)) = b.local_geometry(ctx, right.id) {
@@ -158,6 +165,11 @@ pub(super) fn moving_touch(
     for (a, b) in [(left, right), (right, left)] {
         let assembly = &assemblies[a.assembly_idx as usize];
         if let Some((index, mesh)) = assembly.local_geometry(ctx, a.id) {
+            let target = &assemblies[b.assembly_idx as usize];
+            if let Some((j, other)) = target.local_geometry(ctx, b.id) {
+                let pose = relative_to(&piece(target, j), &piece(assembly, index));
+                return mesh.at_pose(&pose).intersects_mesh(other).unwrap_or(true);
+            }
             if let Some(other) = posed(ctx, b.id, b.shape, b.bounds) {
                 return mesh
                     .overlaps(&relative_to(&piece(assembly, index), &other))
@@ -188,6 +200,12 @@ pub(super) fn fixed_crossing(
         return true;
     }
     if let Some(mesh) = scene.mesh(ctx, col) {
+        if let Some((_, local)) = assembly.local_geometry(ctx, member) {
+            return local
+                .at_pose(&a)
+                .sweep_mesh(&mesh, delta)
+                .map_or(true, |v| v.is_some());
+        }
         return mesh.cast(&a, delta).map_or(true, |v| v.is_some());
     }
     posed(ctx, &col.id, col.shape, col.bounds).is_none_or(|b| crossing(a, b, delta))
@@ -269,6 +287,12 @@ pub(super) fn fixed_touch(
         }
     }
     if let Some(mesh) = scene.mesh(ctx, col) {
+        if let Some((i, local)) = assembly.local_geometry(ctx, a.id) {
+            return local
+                .at_pose(&piece(assembly, i))
+                .intersects_mesh(&mesh)
+                .unwrap_or(true);
+        }
         return posed(ctx, a.id, a.shape, a.bounds)
             .and_then(|a| mesh.overlaps(&a))
             .unwrap_or(true);
@@ -328,6 +352,39 @@ pub(super) fn dynamic(a: &SimulatedAssembly, b: &SimulatedAssembly) -> bool {
     geometry::primitives_overlap(&moving(a), &moving(b)).unwrap_or(true)
 }
 
+pub(super) fn mesh_cast(
+    local: &geometry::FixedGeometry,
+    pose: &Solid,
+    target: &geometry::FixedGeometry,
+    dir: [f64; 3],
+    distance: f64,
+) -> Option<(f64, summaries::Face, f64)> {
+    for retreat in [0., 1e-3, 0.05, 0.35] {
+        let mut start = *pose;
+        start.position = sub3(start.position, scale3(dir, retreat));
+        let source = local.at_pose(&start);
+        let (d, point, normal) = source
+            .sweep_mesh(target, scale3(dir, distance + retreat))
+            .ok()??;
+        if normal == [0.; 3] {
+            continue;
+        }
+        let closing = -dot3(normal, dir);
+        if closing <= 1e-7 {
+            return None;
+        }
+        let travel = d - retreat;
+        let face = summaries::Face {
+            point,
+            normal,
+            area: 0.,
+            length: 0.,
+        };
+        return Some((travel.max(0.), face, (-travel).max(0.) * closing));
+    }
+    None
+}
+
 pub(super) fn fixed_cast(
     ctx: &world::WorldRef,
     scene: &Scene,
@@ -340,6 +397,9 @@ pub(super) fn fixed_cast(
 ) -> Option<(f64, summaries::Face, f64)> {
     let mut solid = *body;
     let mesh = scene.mesh(ctx, col);
+    if let (Some(target), Some((_, local))) = (&mesh, assembly.local_geometry(ctx, member)) {
+        return mesh_cast(local, body, target, dir, distance);
+    }
     let target = if mesh.is_none() {
         Some(posed(ctx, &col.id, col.shape, col.bounds)?)
     } else {

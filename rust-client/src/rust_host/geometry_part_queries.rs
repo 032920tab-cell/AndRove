@@ -144,7 +144,8 @@ struct Primitive {
 }
 struct Mesh {
     vertices: Vec<V3>,
-    faces: Vec<[usize; 3]>,
+    // Posing a mesh changes vertices, never triangle connectivity.
+    faces: std::sync::Arc<Vec<[usize; 3]>>,
     closed: bool,
 }
 enum Geometry {
@@ -503,7 +504,7 @@ impl Body {
             bounds,
             geometry: Geometry::Mesh(Mesh {
                 vertices,
-                faces,
+                faces: std::sync::Arc::new(faces),
                 closed,
             }),
         })
@@ -550,7 +551,7 @@ impl Body {
                 for axis in [[1., 0.371, 0.529], [0.193, 1., 0.617], [0.419, 0.283, 1.]] {
                     let mut hits = Vec::new();
                     charge(work, m.faces.len())?;
-                    for face in &m.faces {
+                    for face in m.faces.iter() {
                         if let Some((t, _)) = ray_triangle(
                             p,
                             axis,
@@ -891,6 +892,52 @@ impl FixedGeometry {
                 m.faces.capacity()*std::mem::size_of::<[usize;3]>(),
         }
     }
+    // Transform the moving geometry once per candidate pair. Keep the
+    // target in its cached frame and reuse the bounded convex sweep.
+    pub(in crate::rust_host) fn at_pose(&self, pose: &PosedPrimitive) -> Self {
+        let transform = |p: V3| {
+            let r = pose.rotation;
+            std::array::from_fn(|i| pose.position[i] + r[3*i]*p[0] + r[3*i+1]*p[1] + r[3*i+2]*p[2])
+        };
+        let (geometry, bounds) = match &self.0.geometry {
+            Geometry::Mesh(m) => {
+                let vertices: Vec<_> = m.vertices.iter().copied().map(transform).collect();
+                let bounds = vertex_bounds(&vertices);
+                (Geometry::Mesh(Mesh { vertices, faces: m.faces.clone(), closed: m.closed }), bounds)
+            }
+            Geometry::Hulls(pieces) => {
+                let mut bounds = Bounds { low: [f64::INFINITY;3], high: [f64::NEG_INFINITY;3] };
+                let hulls = pieces.iter().map(|hull| hull.iter().copied().map(|v| {
+                    let p = transform(v);
+                    for i in 0..3 {
+                        bounds.low[i] = bounds.low[i].min(p[i]);
+                        bounds.high[i] = bounds.high[i].max(p[i]);
+                    }
+                    p
+                }).collect()).collect();
+                (Geometry::Hulls(hulls), bounds)
+            }
+            Geometry::Primitive(_) => unreachable!("mesh geometry required"),
+        };
+        Self(Body { geometry, bounds, center: transform(self.0.center) })
+    }
+
+    pub(in crate::rust_host) fn intersects_mesh(&self, other: &Self) -> Option<bool> {
+        overlap(&self.0,&other.0,0.,&mut 0).ok()
+    }
+
+    pub(in crate::rust_host) fn sweep_mesh(&self, target:&Self, delta:V3)
+        -> mlua::Result<Option<(f64,V3,V3)>> {
+        let length = length3(delta);
+        if length < 1e-10 {
+            return Ok(overlap(&self.0,&target.0,0.,&mut 0)?.then_some((0.,self.0.center,[0.;3])));
+        }
+        let motion = Motion { center:self.0.center, direction:scale3(delta,1./length),
+            length, gradient:0., margin:0. };
+        Ok(sweep_pieces(&self.0,&target.0,motion,length+1e-7,true,&mut 0)?
+            .map(|hit| (hit.distance,hit.point,hit.normal)))
+    }
+
     pub(in crate::rust_host) fn contact_triangles(
         &self, point: V3, normal: V3,
     ) -> impl Iterator<Item = [V3; 3]> + '_ {

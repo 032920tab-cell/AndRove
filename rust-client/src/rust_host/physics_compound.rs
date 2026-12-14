@@ -174,12 +174,21 @@ impl Shapes {
                 let face = if exact {
                     let p = precise::piece(a, left.index);
                     let q = precise::piece(b, right.index);
-                    if let Some((_, mesh)) = a.local_geometry(ctx, aid) {
+                    let ma = a.local_geometry(ctx, aid);
+                    let mb = b.local_geometry(ctx, bid);
+                    if let (Some((_, left)), Some((_, right))) = (ma, mb) {
+                        if left
+                            .at_pose(&precise::relative_to(&q, &p))
+                            .intersects_mesh(right)
+                            == Some(false)
+                        {
+                            continue;
+                        }
+                    } else if let Some((_, mesh)) = ma {
                         if mesh.overlaps(&precise::relative_to(&p, &q)) == Some(false) {
                             continue;
                         }
-                    }
-                    if let Some((_, mesh)) = b.local_geometry(ctx, bid) {
+                    } else if let Some((_, mesh)) = mb {
                         if mesh.overlaps(&precise::relative_to(&q, &p)) == Some(false) {
                             continue;
                         }
@@ -527,6 +536,23 @@ impl Shapes {
                     None
                 };
                 let Some((time, face, depth)) = initial.or_else(|| {
+                    if let (Some((_, mesh)), Some((_, target))) = (left_mesh, right_mesh) {
+                        if !angular {
+                            let pose = precise::relative_to(&target_piece, &moving);
+                            let dir = mul_mat_vec(
+                                &transpose_mat(&target_piece.rotation),
+                                scale3(v, 1. / speed),
+                            );
+                            let (d, mut face, depth) =
+                                precise::mesh_cast(mesh, &pose, target, dir, speed * limit)?;
+                            face.point = add3(
+                                target_piece.position,
+                                mul_mat_vec(&target_piece.rotation, face.point),
+                            );
+                            face.normal = mul_mat_vec(&target_piece.rotation, face.normal);
+                            return Some((d / speed, face, depth));
+                        }
+                    }
                     if let Some((_, mesh)) = left_mesh {
                         return spin::mesh_pair(a, moving, mesh, b, target_piece, limit, rotating)
                             .map(|(t, mut face)| {
