@@ -10434,6 +10434,45 @@ mod tests {
     }
 
     #[test]
+    fn spinning_beam_handles_initial_mesh_contact_in_both_directions() {
+        let (lua,_,_)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local g=game:GetService("GeometryService")
+            local reference
+            for i,initial in {-.375,-3,-.375,.375} do
+                local center=Vector3.yAxis*(40*i)
+                local model=Instance.new("Model")
+                for _,offset in {Vector3.new(3,initial,0),Vector3.new(3,3,if i==2 or i==3 then 0 else 3)} do
+                    local p=Instance.new("Part",model)
+                    p.Anchored=true
+                    p.Size=Vector3.one*.5
+                    p.Position=center+offset
+                end
+                local mesh=g:BakeToMeshAsync(model)
+                mesh.Parent=workspace
+                local beam=Instance.new("Part",workspace)
+                beam.Size=Vector3.new(12,.25,.25)
+                beam.Position=center
+                local omega=math.pi*30
+                beam.AssemblyAngularVelocity=Vector3.zAxis*omega
+                workspace:StepPhysics(1/60,{beam})
+                local v=beam.AssemblyLinearVelocity
+                if i==1 then
+                    assert(v.Magnitude<.01,"separating contact pushed beam")
+                elseif i==2 then
+                    assert(v.Magnitude>1,"missed reference hit")
+                    reference=v
+                elseif i==3 then
+                    assert((v-reference).Magnitude<.1,"later hit: "..tostring(v).." vs "..tostring(reference))
+                else
+                    assert(v.Y< -1 and beam.Position.Y<center.Y-.1,"missed initial hit: "..tostring(v))
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn rotating_beam_strikes_baked_solid_but_passes_through_its_gap() {
         let (lua,ctx,sched)=setup_world(vec![]);
         lua.load(r#"

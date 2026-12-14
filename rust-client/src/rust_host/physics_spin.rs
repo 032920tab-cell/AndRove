@@ -465,7 +465,7 @@ fn cast_mesh(
     let mut work = 0;
     let mut time = 0.;
     let mut release = 1e-6 / bound;
-    for _ in 0..128 {
+    'advance: for _ in 0..128 {
         let (part, angular) = flight.sample(time, &mut cursor);
         let reach = bound * (limit - time) + 1e-7;
         let Some((gap, distance, point, normal)) =
@@ -474,7 +474,56 @@ fn cast_mesh(
             return Ok(None);
         };
         if normal == [0.; 3] {
-            // Already penetrating: defer to the overlap solver.
+            // At exact contact the closest points coincide. Recover the
+            // incoming normal from a tiny reverse step about the mass center.
+            // Never commit the probe pose or rewind the tumble integrator.
+            let speed = len3(angular);
+            let pivot = flight.pivot(time);
+            let mut probe = 1e-6 / bound;
+            for _ in 0..4 {
+                let turn = if speed > 1e-10 {
+                    axis_angle_matrix(scale3(angular, 1. / speed), -probe * speed)
+                } else {
+                    IDENTITY_ROT
+                };
+                let before = Solid {
+                    position: add3(
+                        sub3(pivot, scale3(flight.linear, probe)),
+                        mul_mat_vec(&turn, sub3(part.position, pivot)),
+                    ),
+                    rotation: mul_mat(&turn, &part.rotation),
+                    ..part
+                };
+                if let Some((_, _, point, normal)) = mesh
+                    .motion_gap(&before, 2. * bound * probe, &mut work)
+                    .map_err(|_| ())?
+                {
+                    if normal != [0.; 3]
+                        && dot3(flight.velocity(time, point, angular), normal) < -1e-9
+                    {
+                        return Ok(Some((
+                            time,
+                            summaries::Face {
+                                point,
+                                normal,
+                                area: 0.,
+                                length: 0.,
+                            },
+                        )));
+                    }
+                }
+                if time >= limit {
+                    return Ok(None);
+                }
+                let next = (time + probe).min(limit);
+                let after = flight.sample(next, &mut SpinCursor::default()).0;
+                if !mesh.within_motion(&after, 0., &mut work).ok_or(())? {
+                    time = next;
+                    continue 'advance;
+                }
+                probe *= 4.;
+            }
+            // Neither side separated: leave penetration to the overlap solver.
             return Err(());
         }
         if distance <= 1e-7 {
