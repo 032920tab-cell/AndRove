@@ -54,6 +54,74 @@ impl headless_luau::rust_host::client_data::Provider for LocalCatalog {
 }
 
 #[test]
+fn malformed_arriving_screens_do_not_replace_the_teleport_payload() {
+    for child in [
+        json!({"class":"Frame","name":"Cycle","parent":1,"props":{}}),
+        json!({"class":"ModuleScript","name":"NotVisual","parent":0,"props":{}}),
+        json!({"class":"TextLabel","name":"Large","parent":0,"props":{"Text":"x".repeat(131072)}}),
+    ] {
+        let mut initial=snapshot();
+        initial["client_api"]["teleportArrival"]=json!({"data":7,"screen":[
+            {"class":"ScreenGui","name":"Loading","props":{}},child
+        ]});
+        let mut vm=Runtime::new(initial,32).unwrap();
+        run(&mut vm,r#"
+            local ts=game:GetService("TeleportService")
+            assert(ts:GetArrivingTeleportGui()==nil and ts:GetArrivingTeleportGui()==nil)
+            assert(ts:GetLocalPlayerTeleportData()==7)
+        "#);
+    }
+}
+
+#[test]
+fn teleport_screen_is_a_request_time_copy_with_fresh_local_instances() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    let reply=vm.call(json!({"op":"execute","timeout_ms":500,"source":r#"
+        local ts=game:GetService("TeleportService")
+        local gui=Instance.new("ScreenGui")
+        gui.Name="Landing"
+        local frame=Instance.new("Frame",gui)
+        frame.Size=UDim2.fromScale(.75,.5)
+        local label=Instance.new("TextLabel",frame)
+        label.Text="Loading"
+        label.TextColor3=Color3.new(1,0,0)
+        Instance.new("UICorner",frame)
+        Instance.new("ObjectValue",frame)
+        local hidden=Instance.new("Frame",gui)
+        hidden.Archivable=false
+        ts:SetTeleportGui(gui)
+        ts:Teleport(100)
+        label.Text="Changed"
+        local override=Instance.new("ScreenGui")
+        override.Name="Override"
+        ts:Teleport(101,nil,nil,override)
+        gui:Destroy()
+        ts:Teleport(102)
+    "#})).unwrap();
+    successful(&reply).unwrap();
+    let ids=|i:usize| reply["teleport_requests"][i]["request_id"].as_u64().unwrap();
+    let mut initial=snapshot();
+    initial["client_api"]["teleportArrival"]=vm.take_teleport_arrival(ids(0),12,4).unwrap().unwrap();
+    let mut next=Runtime::new(initial,32).unwrap();
+    run(&mut next,r#"
+        local ts=game:GetService("TeleportService")
+        local gui=ts:GetArrivingTeleportGui()
+        assert(gui and gui.Name=="Landing" and gui.Parent==nil)
+        assert(#gui:GetChildren()==1 and #gui.Frame:GetChildren()==2)
+        assert(gui.Frame:FindFirstChildOfClass("UICorner"))
+        assert(gui.Frame.Size==UDim2.fromScale(.75,.5))
+        assert(gui.Frame.TextLabel.Text=="Loading")
+        assert(gui.Frame.TextLabel.TextColor3==Color3.new(1,0,0))
+        assert(ts:GetArrivingTeleportGui()==gui and ts:GetTeleportGui()==nil)
+        gui:Destroy()
+        assert(ts:GetArrivingTeleportGui()==nil)
+    "#);
+    let second=vm.take_teleport_arrival(ids(1),12,4).unwrap().unwrap();
+    assert_eq!(second["screen"][0]["name"],"Override");
+    assert!(vm.take_teleport_arrival(ids(2),12,4).unwrap().unwrap().get("screen").is_none());
+}
+
+#[test]
 fn teleport_handoff_carries_request_time_settings_only_within_the_experience() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     let reply = vm.call(json!({"op":"execute","timeout_ms":500,"source":r#"

@@ -18,6 +18,8 @@ struct Pending {
     user: i64,
     experience: i64,
     settings: Settings,
+    // Retain compact bytes instead of up to 64 trees of JSON maps.
+    screen: Option<Box<[u8]>>,
     place: i64,
     spawn: String,
     data: Option<Json>,
@@ -42,6 +44,16 @@ pub(super) fn track(
     request["request_id"] = json!(id);
     let user = player_user_id(ctx, player);
     let experience = crate::rust_host::scoped_user::experience(ctx);
+    let gui = request["custom_loading_screen"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| with_teleport_service_state(lua, ctx, |state| state.teleport_gui.clone()));
+    let screen = gui
+        .as_deref()
+        .and_then(|id| teleport_screen::capture(ctx, id));
+    if screen.is_some() {
+        request["custom_loading_screen"] = json!(gui);
+    }
     with_teleport_service_state(lua, ctx, |state| {
         let item = Pending {
             id,
@@ -49,6 +61,7 @@ pub(super) fn track(
             user,
             experience,
             settings: state.settings.clone(),
+            screen,
             place,
             spawn: spawn.unwrap_or_default().into(),
             data: request
@@ -94,6 +107,11 @@ impl Runtime {
                 let item = queue.remove(index)?;
                 let mut arrival = json!({});
                 arrival["data"] = item.data.unwrap_or(Json::Null);
+                if let Some(screen) = item.screen {
+                    if let Ok(tree) = serde_json::from_slice::<Json>(&screen) {
+                        arrival["screen"] = tree;
+                    }
+                }
                 if game_id > 0 && game_id == item.experience {
                     arrival["settings"] = Json::Object(
                         item.settings

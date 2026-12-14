@@ -37,6 +37,8 @@ pub trait Provider: 'static {
     /// Unkeyed teleportArrival is read once per world. Supply only client-
     /// visible data: {guiId: local ScreenGui node ID, data: teleport value,
     /// settings: map of values carried into this experience}.
+    /// take_teleport_arrival can also supply a portable visual screen
+    /// instead of a destination-local guiId.
     fn lookup(&self, query: Query<'_>) -> Option<Value>;
 }
 struct Installed(Box<dyn Provider>);

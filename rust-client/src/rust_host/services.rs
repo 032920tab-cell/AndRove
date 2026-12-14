@@ -228,12 +228,15 @@ type SoundServiceStates =
 
 #[path = "teleport_feedback.rs"]
 mod teleport_feedback;
+#[path = "teleport_screen.rs"]
+mod teleport_screen;
 
 #[derive(Default)]
 struct TeleportServiceState {
     feedback: teleport_feedback::Feedback,
     settings: teleport_feedback::Settings,
     arriving_gui: Option<String>,
+    arriving_screen: Option<Json>,
     arrival_data: Option<Json>,
     teleport_gui: Option<String>,
     options_data: HashMap<String, Json>,
@@ -550,6 +553,9 @@ impl TeleportServiceState {
                 .filter(|s| !s.is_empty() && s.len() <= MAX_TELEPORT_KEY_BYTES)
                 .map(str::to_owned);
             state.arrival_data = Some(row.remove("data").filter(&bounded).unwrap_or(Json::Null));
+            if state.arriving_gui.is_none() {
+                state.arriving_screen = row.remove("screen");
+            }
             if let Some(Json::Object(settings)) = row.remove("settings") {
                 for (key, value) in settings {
                     if state.settings.len() == MAX_TELEPORT_SETTINGS { break; }
@@ -6704,7 +6710,13 @@ fn teleport_options_method(
 }
 
 fn arriving_gui(lua: &Lua, ctx: &WorldRef) -> mlua::Result<Value> {
-    let gui = with_teleport_service_state(lua, ctx, |state| state.arriving_gui.clone());
+    let (mut gui,screen) = with_teleport_service_state(lua, ctx, |state| {
+        (state.arriving_gui.clone(), state.arriving_screen.take())
+    });
+    if let Some(screen) = screen {
+        gui = teleport_screen::restore(lua,ctx,&screen);
+        with_teleport_service_state(lua,ctx,|state| state.arriving_gui=gui.clone());
+    }
     let live = gui.filter(|gid| {
         let w = ctx.borrow();
         w.nodes.is_live(gid) && w.nodes.class_name(gid) == Some("ScreenGui")
