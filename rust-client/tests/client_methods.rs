@@ -54,6 +54,50 @@ impl headless_luau::rust_host::client_data::Provider for LocalCatalog {
 }
 
 #[test]
+fn group_and_badge_records_agree_across_service_and_player_methods() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    let data = json!({
+        "groupInfo":{"8":{"id":8,"name":"Studio","owner":null,"roles":[
+            {"name":"Artist","rank":5},{"name":"Hidden","rank":9,"isPublic":false}
+        ],"internal":1},"9":{"id":88,"name":"Wrong"}},
+        "groupRoles":{"4":{"data":[
+            {"group":{"id":8,"name":"Studio","emblemId":71,"emblemUrl":"rbxassetid://71"},
+             "isPrimary":true,"roles":[{"id":1,"isPublic":false,"rank":9,"name":"Hidden"},
+             {"id":2,"rank":5,"name":"Artist"}]},
+            {"group":{"id":8,"name":"Duplicate"}},
+            {"group":{"id":9},"isMember":false}
+        ]}},
+        "badges":{"4":{"42":123456789,"43":false}},
+        "badgeInfo":{"42":{"id":42,"name":"Arrival","description":"Welcome","enabled":false,"iconImageId":71}}
+    });
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(data)))).unwrap();
+    run(&mut vm, r#"
+        local g=game:GetService("GroupService")
+        local p=game.Players.LocalPlayer
+        local groups=g:GetGroupsAsync(4)
+        assert(#groups==1 and groups[1].Id==8 and groups[1].Name=="Studio")
+        assert(groups[1].IsPrimary and not groups[1].IsInClan and groups[1].EmblemId==71)
+        assert(groups[1].Rank==5 and groups[1].Role=="Artist")
+        assert(p:IsInGroupAsync(8) and p:GetRankInGroup(8)==5 and p:GetRoleInGroup(8)=="Artist")
+        assert(g:GetRolesInGroupAsync(4,8).Roles[1].Id==2)
+        local info=g:GetGroupInfoAsync(8)
+        assert(info.Owner==nil and info.internal==nil and #info.Roles==1)
+        assert(not pcall(g.GetGroupInfoAsync,g,9))
+        local b=game:GetService("BadgeService")
+        assert(b:UserHasBadgeAsync(4,42) and not b:UserHasBadgeAsync(4,43))
+        assert(b:CheckUserBadgesAsync(4,{42,43})[1]==42)
+        local badge=b:GetBadgeInfoAsync(42)
+        assert(not badge.IsEnabled and badge.Name=="Arrival" and badge.IconImageId==71)
+    "#);
+    vm.patch_client_data(json!({"groupRoles":{"4":{"data":[]}},"badges":{"4":{"42":false}}})).unwrap();
+    run(&mut vm,r#"
+        assert(#game:GetService("GroupService"):GetGroupsAsync(4)==0)
+        assert(not game.Players.LocalPlayer:IsInGroupAsync(8))
+        assert(not game:GetService("BadgeService"):UserHasBadgeAsync(4,42))
+    "#);
+}
+
+#[test]
 fn client_metadata_and_wrap_content_preserve_supplied_values() {
     let mut world = snapshot();
     world["nodes"].as_array_mut().unwrap().push(json!({

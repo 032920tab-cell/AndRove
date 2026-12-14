@@ -13,6 +13,10 @@ pub struct Query<'a> {
 pub trait Provider: 'static {
     /// Return only a record the active client may see. Keys are untrusted
     /// input, not requests to open a path, fetch a URL or identify an account.
+    /// Group and badge topics use decimal keys. `groupInfo` and `badgeInfo`
+    /// take the object ID; `groupRoles` takes a user ID and returns the
+    /// groups/roles response (`data` array). `badges` takes user ID and
+    /// badge ID as key/subkey and returns a bool or Unix award timestamp.
     fn lookup(&self, query: Query<'_>) -> Option<Value>;
 }
 struct Installed(Box<dyn Provider>);
@@ -42,6 +46,9 @@ pub(super) fn lookup(
         | "outfits"
         | "headShapes"
         | "badges"
+        | "badgeInfo"
+        | "groupInfo"
+        | "groupRoles"
         | "playable"
         | "startPlaces"
         | "canPromptOptIn"

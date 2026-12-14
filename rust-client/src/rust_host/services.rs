@@ -7826,6 +7826,9 @@ fn marketplace_service_readonly_setter(
     Ok(false)
 }
 
+#[path = "social_records.rs"]
+mod social_records;
+
 fn badge_service_method(
     lua: &Lua,
     ctx: &WorldRef,
@@ -7845,14 +7848,14 @@ fn badge_service_method(
                     "{method} expects (userId, badgeId)"
                 )));
             }
-            let user_id = service_i64_arg(values.first(), method, "userId")?;
+            let user_id = social_records::user(ctx, values.first(), method)?;
             let badge_id = nonnegative_i64_arg(values.get(1), method, "badgeId")?;
-            let has_badge = bool_attribute_override(
+            let has_badge = social_records::award(lua, ctx, user_id, badge_id).or_else(|| bool_attribute_override(
                 ctx,
                 id,
                 &format!("Badge_{user_id}_{badge_id}"),
                 &format!("Badge_{badge_id}"),
-            )
+            ))
             .unwrap_or(false);
             out.push_back(Value::Boolean(has_badge));
         }
@@ -7863,12 +7866,7 @@ fn badge_service_method(
                 ));
             }
             let badge_id = nonnegative_i64_arg(values.first(), method, "badgeId")?;
-            let info = lua.create_table_with_capacity(0, 4)?;
-            info.raw_set("Name", format!("Badge_{badge_id}"))?;
-            info.raw_set("Description", "")?;
-            info.raw_set("IconImageId", 0i64)?;
-            info.raw_set("IsEnabled", true)?;
-            out.push_back(Value::Table(info));
+            out.push_back(Value::Table(social_records::badge(lua, ctx, badge_id)?));
         }
         _ => return Err(expected("BadgeService", method)),
     }
@@ -7894,8 +7892,8 @@ fn group_service_method(
                     "GetGroupsAsync expects one userId".into(),
                 ));
             }
-            let _user_id = service_i64_arg(values.first(), method, "userId")?;
-            out.push_back(Value::Table(lua.create_table()?));
+            let user_id = social_records::user(ctx, values.first(), method)?;
+            out.push_back(Value::Table(social_records::groups(lua, ctx, user_id)?));
         }
         "GetGroupInfoAsync" => {
             if values.len() != 1 {
@@ -7904,18 +7902,7 @@ fn group_service_method(
                 ));
             }
             let group_id = nonnegative_i64_arg(values.first(), method, "groupId")?;
-            let owner = lua.create_table_with_capacity(0, 2)?;
-            owner.raw_set("Id", 1i64)?;
-            owner.raw_set("Name", "Owner")?;
-
-            let info = lua.create_table_with_capacity(0, 6)?;
-            info.raw_set("Id", group_id)?;
-            info.raw_set("Name", format!("Group_{group_id}"))?;
-            info.raw_set("Owner", owner)?;
-            info.raw_set("EmblemUrl", "")?;
-            info.raw_set("Description", "")?;
-            info.raw_set("Roles", lua.create_table()?)?;
-            out.push_back(Value::Table(info));
+            out.push_back(Value::Table(social_records::group(lua, ctx, group_id)?));
         }
         _ => return Err(expected("GroupService", method)),
     }

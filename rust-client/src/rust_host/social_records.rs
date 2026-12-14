@@ -1,0 +1,161 @@
+//! Convert public group and badge records field by field, without exposing
+//! unrelated host metadata to scripts.
+use super::*;
+use crate::rust_host::{client_data, scoped_user, web_lookup};
+use mlua::{Error, Result, Table};
+
+pub(super) fn user(ctx: &WorldRef, arg: Option<&Value>, method: &str) -> Result<i64> {
+    match scoped_user::argument(ctx, arg)? {
+        Some(id) => Ok(id),
+        None => service_i64_arg(arg, method, "userId"),
+    }
+}
+
+pub(super) fn award(lua: &Lua, ctx: &WorldRef, user: i64, badge: i64) -> Option<bool> {
+    let player = local_player_id(ctx)?;
+    if world::get_property(ctx, &player, "UserId").ok()?.as_i64()? != user {
+        return None;
+    }
+    let (u, b) = (user.to_string(), badge.to_string());
+    let stored = ctx.borrow().snapshot["client_api"]["badges"]
+        .get(&u)
+        .and_then(|row| row.get(&b))
+        .cloned();
+    let v = stored.or_else(|| client_data::lookup(lua, "badges", Some(&u), Some(&b)))?;
+    v.as_bool().or_else(|| v.as_u64().map(|_| true))
+}
+
+fn record(lua: &Lua, ctx: &WorldRef, topic: &str, id: i64) -> Result<Json> {
+    client_data::keyed_record(lua, ctx, topic, &id.to_string())
+        .filter(|v| {
+            v.is_object()
+                && v.get("Id")
+                    .or_else(|| v.get("id"))
+                    .is_none_or(|n| n.as_i64() == Some(id))
+        })
+        .ok_or_else(|| Error::runtime(format!("{topic} unavailable for {id}")))
+}
+
+fn text<'a>(row: &'a Json, key: &str, alias: &str) -> Result<&'a str> {
+    row.get(key)
+        .or_else(|| row.get(alias))
+        .and_then(Json::as_str)
+        .ok_or_else(|| Error::runtime(format!("Missing {key} in host record")))
+}
+
+pub(super) fn badge(lua: &Lua, ctx: &WorldRef, id: i64) -> Result<Table> {
+    let v = record(lua, ctx, "badgeInfo", id)?;
+    let t = lua.create_table_with_capacity(0, 4)?;
+    t.raw_set("Name", text(&v, "Name", "name")?)?;
+    t.raw_set(
+        "Description",
+        text(&v, "Description", "description").unwrap_or_default(),
+    )?;
+    t.raw_set(
+        "IconImageId",
+        v.get("IconImageId")
+            .or_else(|| v.get("iconImageId"))
+            .and_then(Json::as_u64)
+            .ok_or_else(|| Error::runtime("Missing badge icon"))?,
+    )?;
+    t.raw_set(
+        "IsEnabled",
+        v.get("IsEnabled")
+            .or_else(|| v.get("enabled"))
+            .and_then(Json::as_bool)
+            .ok_or_else(|| Error::runtime("Missing badge enabled state"))?,
+    )?;
+    Ok(t)
+}
+
+pub(super) fn group(lua: &Lua, ctx: &WorldRef, id: i64) -> Result<Table> {
+    let v = record(lua, ctx, "groupInfo", id)?;
+    let t = lua.create_table_with_capacity(0, 6)?;
+    t.raw_set("Id", id)?;
+    t.raw_set("Name", text(&v, "Name", "name")?)?;
+    t.raw_set(
+        "Description",
+        text(&v, "Description", "description").unwrap_or_default(),
+    )?;
+    t.raw_set(
+        "EmblemUrl",
+        text(&v, "EmblemUrl", "emblemUrl").unwrap_or_default(),
+    )?;
+    if let Some(o) = v
+        .get("Owner")
+        .or_else(|| v.get("owner"))
+        .filter(|o| !o.is_null())
+    {
+        let owner = lua.create_table_with_capacity(0, 2)?;
+        owner.raw_set(
+            "Id",
+            o.get("Id")
+                .or_else(|| o.get("userId"))
+                .and_then(Json::as_u64)
+                .ok_or_else(|| Error::runtime("Invalid group owner"))?,
+        )?;
+        owner.raw_set("Name", text(o, "Name", "username")?)?;
+        t.raw_set("Owner", owner)?;
+    }
+    let roles = lua.create_table()?;
+    for r in v
+        .get("Roles")
+        .or_else(|| v.get("roles"))
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if r["isPublic"] == false {
+            continue;
+        }
+        let Some(rank) = r
+            .get("Rank")
+            .or_else(|| r.get("rank"))
+            .and_then(Json::as_u64)
+            .filter(|n| *n <= 255)
+        else {
+            continue;
+        };
+        let role = lua.create_table_with_capacity(0, 2)?;
+        role.raw_set("Name", text(r, "Name", "name")?)?;
+        role.raw_set("Rank", rank)?;
+        roles.raw_push(role)?;
+    }
+    t.raw_set("Roles", roles)?;
+    Ok(t)
+}
+
+pub(super) fn groups(lua: &Lua, ctx: &WorldRef, user: i64) -> Result<Table> {
+    let out = lua.create_table()?;
+    let Some(v) = client_data::keyed_record(lua, ctx, "groupRoles", &user.to_string()) else {
+        return Ok(out);
+    };
+    let mut seen = HashSet::new();
+    for item in v["data"]
+        .as_array()
+        .ok_or_else(|| Error::runtime("Invalid membership data"))?
+    {
+        let g = &item["group"];
+        let Some(id) = g["id"].as_i64().filter(|id| *id > 0) else {
+            continue;
+        };
+        if item["isMember"] == false || !seen.insert(id) {
+            continue;
+        }
+        let role = web_lookup::public_role(item);
+        let t = lua.create_table_with_capacity(0, 8)?;
+        t.raw_set("Id", id)?;
+        t.raw_set("Name", g["name"].as_str().unwrap_or_default())?;
+        t.raw_set("EmblemUrl", g["emblemUrl"].as_str().unwrap_or_default())?;
+        t.raw_set("EmblemId", g["emblemId"].as_u64().unwrap_or_default())?;
+        t.raw_set("IsPrimary", item["isPrimary"] == true)?;
+        t.raw_set("IsInClan", false)?;
+        t.raw_set("Rank", role.and_then(|r| r["rank"].as_i64()).unwrap_or(0))?;
+        t.raw_set(
+            "Role",
+            role.and_then(|r| r["name"].as_str()).unwrap_or("Member"),
+        )?;
+        out.raw_push(t)?;
+    }
+    Ok(out)
+}

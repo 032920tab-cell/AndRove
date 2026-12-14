@@ -132,7 +132,7 @@ pub(super) fn roles(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Res
             lua.to_value(&json!({"IsMember":member,"Roles":entries}))?
         ]))
     });
-    if let Some(data) = session(ctx, "groupRoles", user) {
+    if let Some(data) = crate::rust_host::client_data::keyed_record(lua, ctx, "groupRoles", &user.to_string()) {
         return Ok(Start::Ready(parse(lua, &data)?));
     }
     Ok(Start::Fetch(group_roles_request(user), parse))

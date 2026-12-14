@@ -373,6 +373,15 @@ fn group_roles_request(user_id: i64) -> Request {
     Request::Get(format!("https://groups.roblox.com/v2/users/{user_id}/groups/roles"))
 }
 
+/// Legacy rank and role methods display the first public non-base role.
+pub(super) fn public_role(item: &Json) -> Option<&Json> {
+    item.get("roles").and_then(Json::as_array).into_iter().flatten()
+        .chain(item.get("role"))
+        .find(|r| r["isPublic"] != false && r["isBaseRole"] != true
+            && r["rank"].as_i64().is_some_and(|rank| (0..=255).contains(&rank))
+            && r["name"].is_string())
+}
+
 /// (in group, rank, role) for one group from a user's groups/roles reply.
 fn membership(json: &Json, group: i64) -> (bool, i64, String) {
     json.get("data")
@@ -382,9 +391,7 @@ fn membership(json: &Json, group: i64) -> (bool, i64, String) {
             if item["isMember"] == false {
                 return (false, 0, "Guest".to_owned());
             }
-            let role = item.get("roles").and_then(Json::as_array).into_iter().flatten()
-                .chain(item.get("role"))
-                .find(|r| r["isPublic"] != false && r["isBaseRole"] != true);
+            let role = public_role(item);
             let rank = role.and_then(|r| r["rank"].as_i64()).unwrap_or(0);
             let name = role.and_then(|r| r["name"].as_str()).unwrap_or("Member");
             (true, rank, name.to_owned())
@@ -398,7 +405,7 @@ fn group_starter(lua: &Lua, ctx: &WorldRef, player: &str, args: MultiValue, meth
         return Ok(Start::Ready(values(vec![pick(lua, known)?])));
     }
     let user = user_id_of(ctx, player)?;
-    if let Some(data) = appearance_queries::session(ctx, "groupRoles", user) {
+    if let Some(data) = super::client_data::keyed_record(lua, ctx, "groupRoles", &user.to_string()) {
         return Ok(Start::Ready(values(vec![pick(lua, membership(&data, group))?])));
     }
     if user <= 0 {

@@ -2855,8 +2855,12 @@ fn marketplace_service_auto_provisions_ownership_overrides_product_info_pages_an
 }
 
 #[test]
-fn badge_and_group_services_auto_provision_and_return_structured_defaults() {
-    let (lua, _world) = setup();
+fn badge_and_group_services_auto_provision_and_read_supplied_details() {
+    let (lua, world) = setup();
+    world.borrow_mut().snapshot["client_api"] = json!({
+        "badgeInfo":{"2124":{"Name":"First visit","Description":"Welcome","IconImageId":42,"IsEnabled":false}},
+        "groupInfo":{"1200769":{"Name":"Art","Owner":{"Id":9,"Name":"Painter"},"Roles":[{"Rank":5,"Name":"Artist"}]}}
+    });
     lua.load(
         r#"
         local bs = game:GetService("BadgeService")
@@ -2871,20 +2875,20 @@ fn badge_and_group_services_auto_provision_and_return_structured_defaults() {
         assert(bs:UserHasBadgeAsync(99, 2124) == false)
 
         local binfo = bs:GetBadgeInfoAsync(2124)
-        assert(binfo.Name == "Badge_2124")
-        assert(binfo.Description == "")
-        assert(binfo.IconImageId == 0)
-        assert(binfo.IsEnabled == true)
+        assert(binfo.Name == "First visit" and binfo.Description == "Welcome")
+        assert(binfo.IconImageId == 42 and binfo.IsEnabled == false)
+        assert(not pcall(bs.GetBadgeInfoAsync,bs,999))
 
         local groups = gs:GetGroupsAsync(42)
         assert(type(groups) == "table" and #groups == 0)
 
         local ginfo = gs:GetGroupInfoAsync(1200769)
         assert(ginfo.Id == 1200769)
-        assert(ginfo.Name == "Group_1200769")
-        assert(type(ginfo.Owner) == "table" and ginfo.Owner.Id == 1 and ginfo.Owner.Name == "Owner")
+        assert(ginfo.Name == "Art")
+        assert(type(ginfo.Owner) == "table" and ginfo.Owner.Id == 9 and ginfo.Owner.Name == "Painter")
         assert(ginfo.EmblemUrl == "" and ginfo.Description == "")
-        assert(type(ginfo.Roles) == "table" and #ginfo.Roles == 0)
+        assert(#ginfo.Roles == 1 and ginfo.Roles[1].Rank == 5 and ginfo.Roles[1].Name == "Artist")
+        assert(not pcall(gs.GetGroupInfoAsync,gs,999))
 
         assert(not pcall(function() bs:UserHasBadgeAsync(42, -1) end))
         assert(not pcall(function() bs:GetBadgeInfoAsync("bad") end))
