@@ -554,6 +554,41 @@ fn audio_lists_and_metadata_share_validated_local_records() {
 }
 
 #[test]
+fn free_search_pages_filter_before_offset_and_stop_after_one_page() {
+    struct UnexpectedLookup;
+    impl headless_luau::rust_host::client_data::Provider for UnexpectedLookup {
+        fn lookup(&self, q: headless_luau::rust_host::client_data::Query<'_>) -> Option<Value> {
+            assert_ne!(q.topic, "productInfo", "read past the requested page");
+            None
+        }
+    }
+    let mut initial = snapshot();
+    let mut rows = vec![json!({"Id":500,"Name":"Oak"}),json!({"Id":500,"Name":"Fir."})];
+    for id in 1..=101 {
+        rows.push(json!({"Name":"FirX"}));
+        rows.push(json!({"Id":id,"Name":"Fir.","Price":1}));
+        rows.push(json!({"Id":id,"AssetName":"Red FIR."}));
+    }
+    initial["client_api"]["freeDecals"] = json!(rows);
+    rows.push(json!(999));
+    initial["client_api"]["freeModels"] = json!(rows);
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(UnexpectedLookup))).unwrap();
+    run(&mut vm,r#"
+        local ins=game:GetService("InsertService")
+        for page=0,4 do
+            local p=ins:GetFreeModelsAsync("fiR.",page)[1]
+            assert(p.CurrentStartIndex==page*20+1 and #p.Results==21)
+            for i,row in p.Results do assert(row.Id==page*20+i) end
+        end
+        local last=ins:GetFreeDecalsAsync("fir.",5)[1].Results
+        assert(#last==1 and last[1].Id==101)
+        assert(#ins:GetFreeDecalsAsync("fir.",6)[1].Results==0)
+        assert(#ins:GetFreeModelsAsync("",1e20)[1].Results==0)
+    "#);
+}
+
+#[test]
 fn free_store_lists_validate_prices_types_and_resolve_asset_ids() {
     let mut initial=snapshot();
     initial["client_api"]["freeModels"]=json!([

@@ -243,13 +243,15 @@ local function free(fetch,o,term,page)
     local start,found,out=page*20+1,0,{}
     local cursor,used=nil,{}
     for attempt=1,8 do
-        local rows,after,localOnly=fetch(o,term,cursor)
+        local rows,after,localOnly=fetch(o,term,cursor,start-1)
+        if localOnly then
+            out=rows
+            break
+        end
         for _,row in rows do
-            if not localOnly or contains(row.Name or row.AssetName,term) then
-                found+=1
-                if found>=start then table.insert(out,row) end
-                if #out==21 then break end
-            end
+            found+=1
+            if found>=start then table.insert(out,row) end
+            if #out==21 then break end
         end
         if #out==21 or not after then break end
         assert(not used[after] and attempt<8,"Search page budget exceeded")
