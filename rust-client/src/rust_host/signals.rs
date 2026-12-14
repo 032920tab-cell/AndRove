@@ -141,6 +141,7 @@ impl Default for SignalHub {
 #[derive(Clone)]
 struct ConnectionRecord {
     id: u64,
+    priority: i32,
     callback: Option<Function>,
     waiter: Option<Thread>,
     creator_thread: Option<Thread>,
@@ -748,6 +749,7 @@ pub(crate) fn connect_managed(
     };
     hub.push_record(&signal_key, ConnectionRecord {
         id: conn_id,
+        priority: 0,
         callback: Some(callback),
         waiter: None,
         creator_thread: Some(creator),
@@ -810,6 +812,7 @@ pub fn connect_native(
     let owner_str: String = owner.into();
     hub.push_record(&signal_key, ConnectionRecord {
         id: conn_id,
+        priority: 0,
         callback: None,
         waiter: None,
         creator_thread: None,
@@ -1369,6 +1372,7 @@ fn register_waiter(lua: &Lua, key: SignalKey, hub: Weak<RefCell<SignalHub>>) -> 
         let id = state.next_id;
         state.push_record(&key, ConnectionRecord {
             id,
+            priority: 0,
             callback: None,
             waiter: Some(thread.clone()),
             creator_thread: Some(thread.clone()),
@@ -1542,6 +1546,51 @@ fn named_native(lua: &Lua, f: Function, name: &str) -> Result<Function> {
 
 /// Bind an engine event using the same lifetime, ownership and disconnect
 /// gates as signal:Connect, without compiling a Lua connector for every call.
+/// Synchronous engine callbacks need the same connection lifetime, script
+/// cleanup and disconnect semantics as events, while consuming a return value.
+/// The private key only holds callbacks from this API.
+pub(super) fn engine_callback(
+    lua: &Lua, ctx: &WorldRef, id: &str, name: &str, callback: Option<Function>,
+    priority: Option<i32>,
+) -> Result<Value> {
+    let hub = app_hub(lua)?;
+    let key = make_signal_key(ctx, id, name);
+    if priority.is_none() {
+        if let Some(rows) = hub.borrow_mut().signals.get_mut(&key) {
+            for row in rows.drain(..) {
+                if let Some(gate) = row.gate { gate.set(false); }
+            }
+        }
+    }
+    let Some(callback) = callback else { return Ok(Value::Nil) };
+    let connection = connect_to(lua, &hub, &key, Some(callback), false, false)?;
+    if let Some(priority) = priority {
+        if let Some(rows) = hub.borrow_mut().signals.get_mut(&key) {
+            if let Some(mut row) = rows.pop() {
+                row.priority = priority;
+                let at = rows.partition_point(|r| r.priority >= priority);
+                rows.insert(at, row);
+            }
+        }
+        return Ok(Value::UserData(lua.create_userdata(connection)?));
+    }
+    Ok(Value::Nil)
+}
+
+/// Never keep a hub borrow while calling into a script. An earlier callback
+/// may disconnect a later callback before its turn.
+pub(super) fn engine_callbacks(
+    lua: &Lua, ctx: &WorldRef, id: &str, name: &str,
+) -> Result<Vec<(Function, Rc<Cell<bool>>)>> {
+    let hub = app_hub(lua)?;
+    let key = SignalKeyRef(world_key(ctx), id, name);
+    let state = hub.borrow();
+    Ok(state.signals.get(&key).into_iter().flatten()
+        .filter(|r| r.connected && r.enabled)
+        .filter_map(|r| Some((r.callback.clone()?, r.gate.clone()?)))
+        .collect())
+}
+
 pub(super) fn connect_callback(
     lua: &Lua,
     ctx: &WorldRef,
@@ -1581,6 +1630,7 @@ fn connect_to(
     let creator = state.creator(lua);
     state.push_record(key, ConnectionRecord {
         id,
+        priority: 0,
         callback,
         waiter: None,
         creator_thread: Some(creator),

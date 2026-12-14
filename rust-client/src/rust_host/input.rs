@@ -15,6 +15,11 @@ use super::{
 mod tests;
 #[path = "gamepads.rs"]
 mod gamepads;
+#[path = "drag_detector.rs"]
+mod drag;
+#[cfg(test)]
+#[path = "drag_detector_tests.rs"]
+mod drag_tests;
 
 const MAX_BATCH: usize = 128;
 const MAX_HELD: usize = 128;
@@ -71,6 +76,7 @@ struct InputState {
     /// Latest world pick under the virtual cursor, refreshed on move/click so
     /// PlayerMouse.Target/Hit and VirtualUser clicks stay coherent.
     mouse_pick: Option<MousePick>,
+    drag: Option<Box<drag::Active>>,
     /// Mirrors VirtualUser:CaptureController so subsequent synthetic mouse
     /// input is attributed to a captured controller.
     controller_captured: bool,
@@ -858,6 +864,11 @@ fn action_with_origin(
                 ),
             ]);
             super::signals::fire(lua, ctx, &sid, touch_signal, touch_args)?;
+        }
+        if matches!(input_type.as_str(), "MouseButton1" | "MouseMovement" | "Touch" | "Focus") {
+            if let Err(error) = drag::dispatch(lua, ctx, &input_type, &state_name, &id, &event) {
+                let _ = super::source_helpers::engine_warning(lua, ctx, &format!("DragDetector: {error}"));
+            }
         }
         let ready = (controller.is_some() || input_type == "Keyboard")
             && event.get("processed").and_then(Json::as_bool) != Some(true)
@@ -2160,6 +2171,12 @@ fn start_playback(lua: &Lua, ctx: &WorldRef, content: &str) -> mlua::Result<()> 
 pub fn step(lua: &Lua, ctx: &WorldRef, now: Instant, _vm_started: Instant) -> mlua::Result<()> {
     let (due, finish) = {
         let state = state(lua)?;
+        if state.borrow().drag.is_some() {
+            if let Err(error) = drag::hold(lua, ctx, now) {
+                let _ = super::source_helpers::engine_warning(lua, ctx, &format!("DragDetector: {error}"));
+                state.borrow_mut().drag = None;
+            }
+        }
         let mut state = state.borrow_mut();
         let Some(started) = state.playback_started_at else {
             return Ok(());
@@ -3743,6 +3760,7 @@ fn mouse_property(lua: &Lua, c: &WorldRef, i: &str, k: &str) -> mlua::Result<Opt
 }
 
 pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    drag::install(ctx);
     let mut initial = InputState {
         window_focused: ctx
             .borrow()

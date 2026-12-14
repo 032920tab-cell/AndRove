@@ -589,7 +589,7 @@ fn publish_observed(
     world::pose_events(lua, ctx, changes)
 }
 
-fn frame(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<CFrameValue> {
+pub(super) fn frame(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<CFrameValue> {
     // Packed overrides contain only full numeric matrices. Match the Lua
     // codec's float32 rounding, without materializing a JSON tree and a
     // temporary userdata per query. Keep wire encodings on the codec path.
