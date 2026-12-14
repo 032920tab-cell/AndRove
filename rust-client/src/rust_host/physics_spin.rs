@@ -449,6 +449,12 @@ impl Wall {
             (self.member, self.collider, self.face),
             &self.tied,
         );
+        if col.shape & precise::MESH != 0 {
+            // A grazing rotation can immediately curve back into the same
+            // triangle. Leave a small fraction of the touch tolerance so
+            // the next cast has a resolvable normal and a finite flight.
+            body.pos = add3(body.pos, scale3(self.face.normal, TOUCH_MARGIN * 0.05));
+        }
     }
 }
 
@@ -465,11 +471,17 @@ fn cast_mesh(
     let mut work = 0;
     let mut time = 0.;
     let mut release = 1e-6 / bound;
+    let rates = flight
+        .tumble
+        .as_ref()
+        .map_or((len3(flight.angular), 0.), FreeSpin::angular_bounds);
     'advance: for _ in 0..128 {
         let (part, angular) = flight.sample(time, &mut cursor);
         let reach = bound * (limit - time) + 1e-7;
-        let Some((gap, distance, point, normal)) =
-            mesh.motion_gap(&part, reach, &mut work).map_err(|_| ())?
+        let spin = Some((flight.pivot(time), flight.linear, angular, bound, rates));
+        let Some((gap, distance, point, normal)) = mesh
+            .motion_gap(&part, reach, &mut work, spin)
+            .map_err(|_| ())?
         else {
             return Ok(None);
         };
@@ -495,7 +507,7 @@ fn cast_mesh(
                     ..part
                 };
                 if let Some((_, _, point, normal)) = mesh
-                    .motion_gap(&before, 2. * bound * probe, &mut work)
+                    .motion_gap(&before, 2. * bound * probe, &mut work, None)
                     .map_err(|_| ())?
                 {
                     if normal != [0.; 3]
@@ -526,7 +538,7 @@ fn cast_mesh(
             // Neither side separated: leave penetration to the overlap solver.
             return Err(());
         }
-        if distance <= 1e-7 {
+        if distance <= 1e-7 && gap <= 1e-7 {
             let closing = -dot3(flight.velocity(time, point, angular), normal);
             if closing > 1e-9 {
                 return Ok(Some((

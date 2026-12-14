@@ -24,6 +24,30 @@ pub(super) struct SpinCursor {
 }
 
 impl FreeSpin {
+    // Euler's equation: |d omega/dt| <= ||I^-1|| |L| |omega|.
+    pub(super) fn angular_bounds(&self) -> (f64, f64) {
+        // A symmetric top has constant axial and transverse speed, so
+        // the magnitude of Euler acceleration is constant too.
+        let m = self.inverse;
+        if m[0][1] == 0. && m[0][2] == 0. && m[1][2] == 0. {
+            for i in 0..3 {
+                let j = (i + 1) % 3;
+                let k = (i + 2) % 3;
+                if m[j][j] == m[k][k] {
+                    let transverse = self.momentum[j].hypot(self.momentum[k]) * m[j][j];
+                    let rate = self.momentum[i] * (m[i][i] - m[j][j]);
+                    return (self.bound, transverse * rate.abs());
+                }
+            }
+        }
+        let norm = self
+            .inverse
+            .iter()
+            .map(|row| row.iter().map(|x| x.abs()).sum::<f64>())
+            .fold(0., f64::max);
+        (self.bound, norm * len3(self.momentum) * self.bound)
+    }
+
     /// Implicit midpoint for body-frame momentum M' = M x omega. The
     /// corresponding Cayley rotation transports M back to the same world
     /// vector and preserves rotational energy, including off-diagonal inertia.

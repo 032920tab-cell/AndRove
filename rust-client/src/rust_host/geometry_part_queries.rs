@@ -882,10 +882,11 @@ impl FixedGeometry {
     pub(in crate::rust_host) fn overlaps(&self,a:&PosedPrimitive)->Option<bool>{
         overlap(&Self::source(a),&self.0,0.,&mut 0).ok()
     }
-    // Bound travel by the smallest separating plane gap, not the nearest
-    // simplex distance (an upper bound). Retain its witness for the impulse.
+    // Return a safe travel budget (speed * time) separately from the
+    // simplex distance (an upper bound). Retain the witness for the impulse.
     pub(in crate::rust_host) fn motion_gap(
         &self, part: &PosedPrimitive, reach: f64, work: &mut usize,
+        spin: Option<(V3, V3, V3, f64, (f64, f64))>,
     ) -> mlua::Result<Option<(f64, f64, V3, V3)>> {
         let body = Self::source(part);
         let moving = body.piece(0);
@@ -905,8 +906,55 @@ impl FixedGeometry {
             if closest.distance <= CONTACT_EPS {
                 return Ok(Some((0., closest.distance, closest.target, [0.; 3])));
             }
-            let normal = scale3(closest.delta, 1. / closest.distance);
-            let gap = dot3(normal, support(scale3(normal, -1.)).delta).max(0.);
+            let mut normal = scale3(closest.delta, 1. / closest.distance);
+            let mut gap = dot3(normal, support(scale3(normal, -1.)).delta).max(0.);
+            if let Some((pivot, linear, omega, speed, (w, alpha))) =
+                spin.filter(|_| gap < margin && gap < 0.05)
+            {
+                // At tiny clearances the simplex normal can lose precision.
+                // An exact box face is also a valid separating plane.
+                if part.shape == 1 {
+                    for i in 0..3 {
+                        let axis = [part.rotation[i], part.rotation[i+3], part.rotation[i+6]];
+                        let alignment = dot3(axis, normal);
+                        if alignment.abs() < 0.999999 { continue; }
+                        let axis = scale3(axis, alignment.signum());
+                        let clearance = dot3(axis, support(scale3(axis, -1.)).delta);
+                        if clearance > gap {
+                            gap = clearance;
+                            normal = axis;
+                        }
+                    }
+                }
+                // In the rotating frame the moving support plane is fixed.
+                // Bound the approach of every vertex of this target piece
+                // using its projected velocity and a common acceleration cap.
+                if gap > 1e-7 {
+                    let rate = cross(omega, normal);
+                    let bounds = piece.bounds();
+                    let radius = length3(std::array::from_fn(|i|
+                        (bounds.high[i]-pivot[i]).abs().max((bounds.low[i]-pivot[i]).abs())));
+                    let duration = margin / speed;
+                    let v = length3(linear);
+                    let acceleration = (w*w + alpha) * (radius + v*duration) + 2.*w*v;
+                    let face = moving.support(scale3(normal, -1.));
+                    let translation = dot3(normal, linear);
+                    let mut dt = duration;
+                    for _ in 0..26 {
+                        if dt*speed <= gap { break; }
+                        let axis = add3(normal, scale3(rate, dt));
+                        let target = piece.support(axis);
+                        let end = dot3(normal, sub3(face, target))
+                            + dt * (translation - dot3(rate, sub3(target, pivot)))
+                            - 0.5*acceleration*dt*dt;
+                        if end > 0. {
+                            gap = dt*speed;
+                            break;
+                        }
+                        dt *= 0.5;
+                    }
+                }
+            }
             if gap <= margin {
                 margin = gap;
                 best = Some((gap, closest.distance, closest.target, normal));

@@ -10461,7 +10461,7 @@ mod tests {
                 if i==1 then
                     assert(v.Magnitude<.01,"separating contact pushed beam")
                 elseif i==2 then
-                    assert(v.Magnitude>1,"missed reference hit")
+                    assert(v.X>1 and v.Y< -1,"unexpected reference hit: "..tostring(v))
                     reference=v
                 elseif i==3 then
                     assert((v-reference).Magnitude<.1,"later hit: "..tostring(v).." vs "..tostring(reference))
