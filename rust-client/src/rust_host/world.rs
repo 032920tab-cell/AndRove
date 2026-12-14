@@ -6218,6 +6218,16 @@ pub fn uses_actor_namespace(ctx: &WorldRef) -> bool {
     ctx.borrow().local_namespace.starts_with("local:actor:")
 }
 
+#[inline]
+fn require_serial(lua: &Lua, ctx: &WorldRef, name: &str) -> mlua::Result<()> {
+    if uses_actor_namespace(ctx) && super::scheduler::is_parallel(lua) {
+        return Err(mlua::Error::RuntimeError(format!(
+            "Function {name} is not safe to call in parallel"
+        )));
+    }
+    Ok(())
+}
+
 /// Advance a local instance revision and return the revision this write was
 /// based on. Only actor-fork mutation journals expose that base privately.
 pub fn bump_local_revision(ctx: &WorldRef, id: &str) -> mlua::Result<u64> {
@@ -8454,8 +8464,16 @@ impl UserData for InstanceHandle {
                     }
                     let ctx2 = ctx.clone();
                     let method_name: String = raw_key.to_owned();
+                    // Compute this once when the method is cached. The active
+                    // coroutine (and therefore its phase) may change each call.
+                    let serial = uses_actor_namespace(&ctx) && class_chain(&owner).iter()
+                        .find_map(|class| super::enums::parallel_unsafe(class, &method_name))
+                        .unwrap_or(false);
                     let f = lua.create_function(move |lua, mut args: MultiValue| {
                         super::reflection::check_method_capability(lua, &owner, &method_name)?;
+                        if serial {
+                            require_serial(lua, &ctx2, &method_name)?;
+                        }
                         // Like Roblox, the method runs on whatever instance
                         // is passed as self; anything else is a '.' call.
                         let receiver = args.pop_front().unwrap_or(Value::Nil);
@@ -9108,6 +9126,7 @@ impl UserData for InstanceHandle {
         });
         methods.add_method("Destroy", |lua, this, ()| {
             let ctx = this.ctx()?;
+            require_serial(lua, &ctx, "Destroy")?;
             if let Some(message) = locked_instance_error(&ctx, &this.id, LockedAction::Destroy) {
                 return Err(mlua::Error::RuntimeError(message));
             }
@@ -9115,6 +9134,7 @@ impl UserData for InstanceHandle {
         });
         methods.add_method("ClearAllChildren", |lua, this, ()| {
             let ctx = this.ctx()?;
+            require_serial(lua, &ctx, "ClearAllChildren")?;
             // Roblox (checked): last child first, stopping at the first one
             // that cannot be destroyed (workspace: "Cannot Destroy() Terrain"
             // after the parts after Terrain are gone; game: a service).
@@ -9128,6 +9148,7 @@ impl UserData for InstanceHandle {
         });
         methods.add_method("Clone", |lua, this, ()| {
             let ctx = this.ctx()?;
+            require_serial(lua, &ctx, "Clone")?;
             // Roblox (checked): these two services clone to nil.
             if matches!(ctx.borrow().nodes.class_name(&this.id), Some("RunService" | "LogService")) {
                 return Ok(Value::Nil);
@@ -9139,6 +9160,7 @@ impl UserData for InstanceHandle {
         });
         methods.add_method("Remove", |lua, this, args: MultiValue| {
             let ctx = this.ctx()?;
+            require_serial(lua, &ctx, "Remove")?;
             // A class's own Remove (Selection:Remove(list)) is that method.
             let own = {
                 let world = ctx.borrow();
@@ -9291,6 +9313,7 @@ impl UserData for InstanceHandle {
         methods.add_method(
             "SetAttribute",
             |lua, this, (name, value): (RString, Value)| {
+                require_serial(lua, &this.ctx()?, "SetAttribute")?;
                 let name = name.text(lua, 1)?;
                 // Roblox (checked): clearing an attribute (nil, or a value
                 // read as nil) under a name no attribute can have is a no-op;
@@ -9929,6 +9952,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             } else {
                 None
             };
+            require_serial(lua, &ctx, "Instance.new")?;
             create_instance(lua, &ctx, &class, parent_id.as_deref())
         })?,
     )?;

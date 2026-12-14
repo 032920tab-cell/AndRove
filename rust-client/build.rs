@@ -47,6 +47,7 @@ fn generate_api_tables(root: &Path) {
     #[derive(Default)]
     struct Member {
         kind: u32,
+        parallel_unsafe: bool,
         property_type: Option<(String, String)>,
         enum_name: Option<String>,
         parameters: Option<Vec<(String, String)>>,
@@ -92,6 +93,7 @@ fn generate_api_tables(root: &Path) {
                 _ if read_only => 1,
                 _ => 0,
             };
+            slot.parallel_unsafe = member["ThreadSafety"] == "Unsafe";
             let category = member.get("ValueType").and_then(|v| v.get("Category")).and_then(|v| v.as_str());
             let type_name = member.get("ValueType").and_then(|v| v.get("Name")).and_then(|v| v.as_str());
             if member["MemberType"] == "Property" {
@@ -171,7 +173,7 @@ fn generate_api_tables(root: &Path) {
                 member_rows,
                 "[{},{},{},{},{},{},{}],",
                 pack(member_name),
-                member.kind,
+                member.kind | ((member.parallel_unsafe as u32) << 8),
                 category,
                 type_name,
                 enum_name,

@@ -210,6 +210,8 @@ fn parallel_message_and_event_bindings_are_per_task_and_disconnectable() {
     start_source(&root, &world, &pool, "worker", "=parallel-messages", r#"
         local who=workspace.worker
         local e=Instance.new("BindableEvent")
+        local part=Instance.new("Part",who)
+        local pivot=part.PivotTo
         local n=0
         e.Event:ConnectParallel(function(i)
             assert(isparallel() and i==42)
@@ -227,11 +229,20 @@ fn parallel_message_and_event_bindings_are_per_task_and_disconnectable() {
             n+=1
             assert(n==1 and c.Connected)
             assert(not pcall(function() who.Name="unsafe" end))
+            assert(not pcall(part.SetAttribute,part,"x",1))
+            assert(not pcall(part.Destroy,part))
+            assert(not pcall(Instance.new,"Part"))
+            assert(not pcall(pivot,part,CFrame.new(1,2,3)))
+            assert(who:FindFirstChild("Part")==part and part:GetAttribute("x")==nil)
             task.wait(0)
             assert(isparallel())
             task.synchronize()
             assert(not isparallel())
             who.Name="worker"
+            part:SetAttribute("x", 1)
+            pivot(part,CFrame.new(1,2,3))
+            assert(part.Position==Vector3.new(1,2,3))
+            part:Destroy()
             c:Disconnect()
             e:Fire(i)
             print("parallel-ready")

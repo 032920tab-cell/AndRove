@@ -750,7 +750,7 @@ mod api {
             .map(|index| &CLASSES[index])
     }
 
-    /// `[name, kind, category, type, enum, first parameter, parameter count]`
+    /// `[name, kind + parallel flags, category, type, enum, first parameter, parameter count]`
     /// of `class.key` as declared directly on `class`.
     pub(super) fn member(class_name: &str, key: &str) -> Option<&'static [u32; 7]> {
         let row = class(class_name)?;
@@ -766,7 +766,7 @@ mod api {
     }
 
     pub(super) fn property_known(name: &str) -> bool {
-        name_known(name) && MEMBERS.iter().any(|m| m[1] <= 1 && text(m[0]) == name)
+        name_known(name) && MEMBERS.iter().any(|m| (m[1] & 255) <= 1 && text(m[0]) == name)
     }
 
     pub(super) const KINDS: [&str; 5] = ["Property", "ReadOnly", "Function", "Event", "Callback"];
@@ -793,7 +793,11 @@ pub(crate) fn api_declares(class: &str, key: &str) -> bool {
 /// of a member declared directly on `class`; a property tagged ReadOnly is
 /// "ReadOnly".
 pub(crate) fn api_member_kind(class: &str, key: &str) -> Option<&'static str> {
-    api::member(class, key).map(|member| api::KINDS[member[1] as usize])
+    api::member(class, key).map(|member| api::KINDS[(member[1] & 255) as usize])
+}
+
+pub(super) fn parallel_unsafe(class: &str, key: &str) -> Option<bool> {
+    api::member(class, key).map(|member| member[1] & 256 != 0)
 }
 
 pub(super) fn api_property_known(name: &str) -> bool {
