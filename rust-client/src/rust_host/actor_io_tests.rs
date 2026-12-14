@@ -123,6 +123,7 @@ fn actor_calls_get_disjoint_host_ids_and_route_only_matching_results() {
         .unwrap();
     assert!(wrong.is_empty());
     assert_eq!(router.pending_routes(), 1);
+    assert!(router.has_pending_work());
 
     let root_rows = router
         .route_server_results(
@@ -138,6 +139,7 @@ fn actor_calls_get_disjoint_host_ids_and_route_only_matching_results() {
         vec![json!({"node":"remote","request_id":1,"ok":false,"error":"root error"})]
     );
     assert_eq!(router.pending_routes(), 0);
+    assert!(!router.has_pending_work());
 
     super::actors::with_actor(&root_lua, "worker", |lua, _, scheduler| {
         scheduler::step(lua, scheduler, Instant::now(), Duration::from_millis(50));
@@ -187,6 +189,7 @@ fn actor_receives_replicated_invoke_locally_without_duplicating_root_reply() {
     ]});
     let mut router = ActorIoRouter::default();
     router.queue_delta_events(&delta, 1).unwrap();
+    assert!(router.has_pending_work());
     let mut status = json!([{
         "actor_id":"worker",
         "pending_tasks":0,
@@ -196,6 +199,7 @@ fn actor_receives_replicated_invoke_locally_without_duplicating_root_reply() {
         .collect_after_step(&root_lua, &root_world, &mut status, &json!([]), &[json!({"node":"remote","request_id":41,"ok":true,"values":[3]})])
         .unwrap();
     assert_eq!(first["actor_events_dispatched"], 1);
+    assert!(!router.has_pending_work());
     assert_eq!(status[0]["pending_tasks"], 1);
     assert!(first.get("remote_client_replies").is_none());
 

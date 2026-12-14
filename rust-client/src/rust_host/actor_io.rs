@@ -106,6 +106,12 @@ fn prune_routes(routes: &mut BTreeMap<u64, Route>, active: &HashMap<String, Hash
 }
 
 impl ActorIoRouter {
+    /// Even an empty VM list can leave a final route to retire or an
+    /// earlier receipt waiting for this frame's dispatch.
+    pub(super) fn has_pending_work(&self) -> bool {
+        !self.routes.is_empty() || !self.pending_deltas.is_empty()
+    }
+
     /// Retain event actions from an already-applied root receipt so actors
     /// created during the following step receive the same server events.
     pub fn queue_delta_events(&mut self, delta: &Json, previous_sequence: u64) -> Result<()> {

@@ -992,10 +992,19 @@ impl Vm {
                 .map_err(|e| e.to_string())?;
         let active_requests =
             super::remotes::active_requests(&self.lua).map_err(|e| e.to_string())?;
-        let actor_io = self
-            .actor_io
-            .collect_after_step(&self.lua, &self.world, &mut actor_status, &active_requests, &client_replies)
-            .map_err(|e| e.to_string())?;
+        // Recheck after the step: a script can have created or retired an
+        // Actor this frame. With none to serve the root already has the
+        // complete, sorted request list and its effects are still in place.
+        let mut actor_io = if actor_status.as_array().is_some_and(Vec::is_empty)
+            && !self.actor_io.has_pending_work()
+            && !super::actors::has_live_vms(&self.lua)
+        {
+            None
+        } else {
+            Some(self.actor_io
+                .collect_after_step(&self.lua, &self.world, &mut actor_status, &active_requests, &client_replies)
+                .map_err(|e| e.to_string())?)
+        };
         let active_services = super::service_requests::active_request_ids(&self.lua, &self.world)
             .map_err(|e| e.to_string())?;
         let (thread_integrity, protected_integrity) =
@@ -1192,15 +1201,15 @@ impl Vm {
         }
         response["remote_client_replies"] = Json::Array(client_replies);
         for key in ["remote_server_calls", "remote_server_events"] {
-            if let Some(rows) = actor_io[key].as_array() {
-                response[key]
-                    .as_array_mut()
-                    .ok_or("remote output must be an array")?
-                    .extend(rows.iter().cloned());
+            let target = response[key].as_array_mut().ok_or("remote output must be an array")?;
+            if let Some(rows) = actor_io.as_mut().and_then(|report| report[key].as_array_mut()) {
+                target.append(rows);
             }
         }
-        response["active_remote_server_requests"] =
-            actor_io["active_remote_server_requests"].clone();
+        response["active_remote_server_requests"] = match actor_io {
+            Some(mut report) => report["active_remote_server_requests"].take(),
+            None => active_requests,
+        };
         if let Json::Object(fields) = active_services {
             response.as_object_mut().unwrap().extend(fields);
         }
