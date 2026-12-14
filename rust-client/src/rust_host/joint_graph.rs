@@ -1336,7 +1336,7 @@ impl Graph {
         &self,
         ctx: &WorldRef,
         sockets: &HashSet<String>,
-        out: &mut HashSet<String>,
+        out: &mut HashSet<String, impl std::hash::BuildHasher>,
     ) {
         let w = ctx.borrow();
         // The reverse index can retain old dependencies after a rewire. Check

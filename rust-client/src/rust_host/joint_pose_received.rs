@@ -178,7 +178,7 @@ pub(crate) fn received(
         }
     }
     let ids = edits.keys().cloned().collect::<HashSet<_>>();
-    let consumed = ids
+    let consumed: HashSet<String> = ids
         .iter()
         .filter(|id| motor_state(ctx, id).is_some_and(|v| v["source"].as_u64().unwrap_or(0) > 0))
         .cloned()

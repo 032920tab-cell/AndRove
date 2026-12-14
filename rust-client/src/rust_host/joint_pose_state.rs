@@ -6,7 +6,7 @@ pub(super) const RECEIVED: &str = "__RoveJointReceivedPose";
 #[derive(Default)]
 pub(super) struct State {
     pub active: HashMap<String, (String, String)>,
-    pub pending: HashSet<String>,
+    pub pending: HashSet<String, foldhash::fast::RandomState>,
     pub sockets: HashSet<String>,
     pub topology: (u64, usize),
     pub dirty: bool,
@@ -294,7 +294,7 @@ pub(super) fn activations(s: &mut State, graph: &Graph) -> HashSet<String> {
 pub(super) fn finish(
     ctx: &WorldRef,
     state: &Rc<RefCell<State>>,
-    ids: &HashSet<String>,
+    ids: &HashSet<String, impl std::hash::BuildHasher>,
     success: bool,
 ) {
     let mut w = ctx.borrow_mut();

@@ -103,7 +103,7 @@ pub struct SignalHub {
     /// `cleanup_instance` (a superset: keys removed elsewhere leave theirs here).
     /// An instance not listed has no keys, so destroying it skips the walk over
     /// every connection in the game.
-    keyed_instances: RawHashMap<ClosedKey, (), RandomState>,
+    keyed_instances: RawHashMap<ClosedKey, (), foldhash::fast::RandomState>,
     /// For each signal name, every (world, instance) that has had a key of that name
     /// in `signals` since its last `cleanup_instance` (a superset, like
     /// `keyed_instances`): `observed_ids` reads these instead of every connection.
@@ -126,7 +126,7 @@ impl Default for SignalHub {
     fn default() -> Self {
         Self {
             signals: RawHashMap::with_hasher(RandomState::new()),
-            keyed_instances: RawHashMap::with_hasher(RandomState::new()),
+            keyed_instances: RawHashMap::with_hasher(Default::default()),
             keys_by_name: RawHashMap::with_hasher(RandomState::new()),
             closed_instances: RawHashMap::with_hasher(RandomState::new()),
             closed_order: VecDeque::new(),
@@ -326,7 +326,7 @@ impl SignalHub {
         let len = self.signals.len();
         let cap = self.signals.capacity();
         if len == 0 {
-            self.keyed_instances = RawHashMap::with_hasher(RandomState::new());
+            self.keyed_instances = RawHashMap::with_hasher(Default::default());
             self.keys_by_name = RawHashMap::with_hasher(RandomState::new());
             if cap > 8 {
                 self.signals.shrink_to_fit();

@@ -128,7 +128,7 @@ const ROOT: u16 = u16::MAX;
 const _: () = assert!(LIMIT < ROOT as usize);
 
 impl Route {
-    fn matches(&self, ctx: &WorldRef, graph: &Rc<Graph>, ids: &HashSet<String>) -> bool {
+    fn matches(&self, ctx: &WorldRef, graph: &Rc<Graph>, ids: &HashSet<String, impl std::hash::BuildHasher>) -> bool {
         let w = ctx.borrow();
         self.headers == w.nodes.header_mark()
             && self.order == w.order_epoch
@@ -319,7 +319,7 @@ pub(super) fn prepare(
 pub(super) fn prepare_targets(
     ctx: &WorldRef,
     graph: &Rc<Graph>,
-    ids: &HashSet<String>,
+    ids: &HashSet<String, impl std::hash::BuildHasher>,
     inputs: &mut Inputs,
     numeric: bool,
 ) -> mlua::Result<Prepared> {

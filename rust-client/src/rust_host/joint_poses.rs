@@ -198,7 +198,7 @@ fn set(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Value) -> mlua::Re
     }
     Ok(true)
 }
-fn report(ctx: &WorldRef, ids: &HashSet<String>, error: mlua::Error) {
+fn report(ctx: &WorldRef, ids: &HashSet<String, impl std::hash::BuildHasher>, error: mlua::Error) {
     let mut ids = ids.iter().cloned().collect::<Vec<_>>();
     ids.sort();
     let mut w = ctx.borrow_mut();
@@ -216,7 +216,7 @@ fn report(ctx: &WorldRef, ids: &HashSet<String>, error: mlua::Error) {
 fn batch(
     ctx: &WorldRef,
     graph: &Rc<Graph>,
-    ids: &HashSet<String>,
+    ids: &HashSet<String, impl std::hash::BuildHasher>,
     inputs: &mut solver::Inputs,
     numeric: bool,
 ) -> mlua::Result<Prepared> {
