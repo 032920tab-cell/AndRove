@@ -189,6 +189,7 @@ struct LocalPhysicsState {
     sleeping_groups: compound::SleepingGroups,
     sleep_cursor: Option<(u64, u64)>,
     sleep_rules: geometry::GroupRules,
+    sleep_exclusions: ExclusionPairs,
     water: physics_water::Watch,
     wind: air::Watch,
     #[cfg(test)]
@@ -787,6 +788,7 @@ impl LocalPhysicsState {
         self.wind = air::Watch::default();
         self.sleep_cursor = None;
         self.sleep_rules = geometry::GroupRules::default();
+        self.sleep_exclusions.clear();
         self.active_humanoids.clear();
         self.local_owned_humanoids.clear();
         self.active_touches.clear();
@@ -1040,6 +1042,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
                 && scan.current(&w)
         });
     let mut workspace_changed = false;
+    let mut constraints_changed = false;
     let known = state.sleep_cursor.is_some_and(|cursor| {
         w.nodes.changes_since(cursor, |id| {
             if id == workspace {
@@ -1051,20 +1054,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
             if !changed.contains(id) {
                 match w.nodes.class_name(id) {
                     None => { changed.insert(Arc::from(id)); }
-                    Some("NoCollisionConstraint") if in_world_root(&w, id, workspace) => {
-                        // The constraint changes, not its parts. Mark only
-                        // movable endpoints: marking a shared anchored floor
-                        // would wake every stack resting on it.
-                        if let Some((a,b)) = excluded_pair(ctx,id) {
-                            for part in [a,b] {
-                                if read_bool(ctx,&part,"Anchored") == Some(false) {
-                                    if let Some(key) = w.nodes.shared_id(&part) {
-                                        changed.insert(key);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    Some("NoCollisionConstraint") => constraints_changed = true,
                     Some(class) if matches!(class, "Terrain" | "Humanoid") || world::class_is_a_pub(class, "BasePart") => {
                         if let Some(id) = w.nodes.shared_id(id) {
                             changed.insert(id);
@@ -1076,6 +1066,29 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
         })
     });
     state.sleep_cursor = Some(w.nodes.sync_cursor());
+    // A disabled, destroyed or reparented constraint may no longer expose
+    // either endpoint. Compare effective pairs, not constraint identities:
+    // duplicate rules must not wake a stack until the last one goes away.
+    if known && (constraints_changed || !same_hierarchy)
+        && (!state.sleep_exclusions.is_empty() || w.nodes.class_count(&["NoCollisionConstraint"]) != 0)
+    {
+        let mut current = ExclusionPairs::new();
+        for id in w.nodes.class_ids_unordered(&["NoCollisionConstraint"]) {
+            if in_world_root(&w, &id, workspace) {
+                add_exclusion(ctx, &id, &mut current);
+            }
+        }
+        let old = &state.sleep_exclusions;
+        for id in old.keys().chain(current.keys().filter(|id| !old.contains_key(*id))) {
+            if old.get(id) == current.get(id) || read_bool(ctx,id,"Anchored") != Some(false) {
+                continue;
+            }
+            if let Some(key) = w.nodes.shared_id(id) {
+                changed.insert(key);
+            }
+        }
+        state.sleep_exclusions = current;
+    }
     // Matrix edits can remove support without touching either part. Only
     // invalidate the sleep graph when the rules themselves changed.
     let known = known && (!workspace_changed ||
@@ -2264,18 +2277,24 @@ struct MemberInit {
     can_collide: bool,
 }
 
-fn excluded_pair(ctx: &world::WorldRef, id: &str) -> Option<(String, String)> {
+type ExclusionPairs = HashMap<String, HashSet<String>>;
+
+fn add_exclusion(ctx: &world::WorldRef, id: &str, pairs: &mut ExclusionPairs) {
     if read_bool(ctx, id, "Enabled") == Some(false) {
-        return None;
+        return;
     }
-    let a = read_ref(ctx, id, "Part0")?;
-    let b = read_ref(ctx, id, "Part1")?;
-    (a != b).then_some((a, b))
+    let (Some(a), Some(b)) = (read_ref(ctx, id, "Part0"), read_ref(ctx, id, "Part1")) else {
+        return;
+    };
+    if a != b {
+        pairs.entry(a.clone()).or_default().insert(b.clone());
+        pairs.entry(b).or_default().insert(a);
+    }
 }
 
 #[derive(Default)]
 struct CollisionFilter {
-    pairs: HashMap<String, HashSet<String>>,
+    pairs: ExclusionPairs,
     groups: Option<geometry::PhysicsGroups>,
     filter_touches: bool,
 }
@@ -2456,10 +2475,7 @@ fn run_simulation(
                 }
             }
         } else if cls == "NoCollisionConstraint" {
-            if let Some((p0, p1)) = excluded_pair(ctx, id) {
-                no_collide.pairs.entry(p0.clone()).or_default().insert(p1.clone());
-                no_collide.pairs.entry(p1).or_default().insert(p0);
-            }
+            add_exclusion(ctx, id, &mut no_collide.pairs);
         } else if MECHANICAL_CONSTRAINT_CLASSES.contains(&cls) {
             let (server_owned, local_rev) = {
                 let w = ctx.borrow();
@@ -3327,6 +3343,7 @@ fn run_simulation(
         let w = ctx.borrow();
         st.sleep_cursor = Some(w.nodes.sync_cursor());
         st.sleep_rules = no_collide.rules();
+        st.sleep_exclusions = std::mem::take(&mut no_collide.pairs);
         if !explicit_call {
             // The solver's own writeback is already reflected in the contacts.
             // Record this before dispatch so callback edits still wake it.
@@ -7834,6 +7851,40 @@ mod tests {
             a:Destroy()
             assert(#floor:GetTouchingParts() == 0 and #a:GetTouchingParts() == 0)
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn restoring_collisions_separates_sleeping_overlaps() {
+        for edit in ["rule.Enabled=false", "rule:Destroy()", "rule.Part1=other", "folder.Parent=nil"] {
+            let (lua,ctx,sched)=setup_world(Vec::new());
+            lua.load(r#"
+                local function box(x)
+                    local p=Instance.new("Part",workspace)
+                    p.CanTouch=false
+                    p.Size=Vector3.one*2
+                    p.Position=Vector3.new(x,4,0)
+                    p.AssemblyLinearVelocity=-Vector3.yAxis
+                    return p
+                end
+                a=box(0); b=box(1); other=box(20)
+                folder=Instance.new("Folder",workspace)
+                rule=Instance.new("NoCollisionConstraint",folder)
+                rule.Part0=a;rule.Part1=b
+                duplicate=Instance.new("NoCollisionConstraint",folder)
+                duplicate.Part0=b;duplicate.Part1=a
+            "#).exec().unwrap();
+            pump_frames(&lua,&ctx,&sched,40,1./60.);
+            assert_eq!(ensure_state(&lua).borrow().sleeping.len(),3);
+            let runs=ensure_state(&lua).borrow().runs;
+            lua.load("duplicate.Enabled=false").exec().unwrap();
+            pump_frames(&lua,&ctx,&sched,2,1./60.);
+            assert_eq!(ensure_state(&lua).borrow().runs,runs,"redundant constraint woke sleepers");
+            lua.load("assert(math.abs(b.Position.X-a.Position.X-1)<.001)").exec().unwrap();
+            lua.load(edit).exec().unwrap();
+            pump_frames(&lua,&ctx,&sched,4,1./60.);
+            let distance:f64=lua.load("return b.Position.X-a.Position.X").eval().unwrap();
+            assert!((distance-2.).abs()<0.001,"{edit}: {distance}");
+        }
     }
 
     #[test]
