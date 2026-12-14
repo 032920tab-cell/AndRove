@@ -474,6 +474,8 @@ pub(super) fn publish_floor(
             let material = if index >= cols.scene.fixed.len() {
                 geometry::terrain_voxels::terrain_cell_material(ctx, &col.id, col.bounds.min)
                     .unwrap_or(PLASTIC)
+            } else if let Ok(i) = cols.scene.terrain_materials.binary_search_by_key(&index, |r| r.0) {
+                cols.scene.terrain_materials[i].1
             } else {
                 material_of(&col.id)
             };

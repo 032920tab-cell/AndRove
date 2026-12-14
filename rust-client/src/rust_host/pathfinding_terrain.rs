@@ -3,33 +3,8 @@
 use super::super::geometry::terrain_voxels::{visit_navigation_cells, CELL_SIZE};
 use super::*;
 
-#[derive(Copy, Clone)]
-struct Run<T = i32> {
-    low: [i32; 3],
-    high: [i32; 3], // inclusive
-    material: T,
-}
+use super::super::terrain_runs::{self, coalesce, Run};
 
-// Only combine face-adjacent boxes whose other two axes and materials match.
-// This preserves tunnels, holes, overhanging floors and material boundaries.
-fn coalesce<T: Copy + Ord>(runs: &mut Vec<Run<T>>, axis: usize) {
-    let a = (axis + 1) % 3;
-    let b = (axis + 2) % 3;
-    let key = |r: &Run<T>| (r.low[a], r.low[b], r.high[a], r.high[b], r.material);
-    runs.sort_unstable_by_key(|r| (key(r), r.low[axis]));
-    runs.dedup_by(|next, prev| {
-        if key(next) == key(prev) && prev.high[axis].checked_add(1) == Some(next.low[axis]) {
-            prev.high[axis] = next.high[axis];
-            true
-        } else {
-            false
-        }
-    });
-}
-
-/// Snapshot cells arrive in XYZ order. Merge Z while scanning, then Y
-/// within each slice and X across slices. Bound scratch even on a large
-/// alternating grid; the number of completed X runs cannot decrease.
 pub(super) fn collect_grid(
     axes: [std::ops::Range<usize>; 3],
     origin: [f64; 3],
@@ -38,70 +13,26 @@ pub(super) fn collect_grid(
     solids: &mut Vec<SolidObstacle>,
 ) -> Option<()> {
     let remaining = MAX_OBSTACLES_IN_QUERY.checked_sub(solids.len())?;
-    let [xs, ys, zs] = axes;
-    let mut runs = Vec::new();
-    let mut slice = Vec::<Run<u64>>::new();
-    for x in xs {
-        for y in ys.clone() {
-            if slice.len() > MAX_OBSTACLES_IN_QUERY {
-                coalesce(&mut slice, 1);
-                if slice.len() > remaining {
-                    return None;
-                }
-            }
-            let row_start = slice.len();
-            for z in zs.clone() {
-                let Some(cost) = cost_at(x, y, z) else {
-                    continue;
-                };
-                let p = [x as i32, y as i32, z as i32];
-                let material = cost.to_bits();
-                if let Some(last) = slice.last_mut() {
-                    if last.high[1] == p[1] && last.high[2] + 1 == p[2] && last.material == material
-                    {
-                        last.high[2] = p[2];
-                        continue;
-                    }
-                }
-                if slice.len() - row_start >= remaining {
-                    return None;
-                }
-                slice.push(Run {
-                    low: p,
-                    high: p,
-                    material,
-                });
-            }
-        }
-        coalesce(&mut slice, 1);
-        runs.append(&mut slice);
-        if runs.len() > 2 * MAX_OBSTACLES_IN_QUERY {
-            coalesce(&mut runs, 0);
-            if runs.len() > remaining {
-                return None;
-            }
-        }
-    }
-    coalesce(&mut runs, 0);
-    if runs.len() > remaining {
-        return None;
-    }
-    for run in runs {
-        let low = std::array::from_fn(|i| origin[i] + run.low[i] as f64 * cell[i]);
-        let high = std::array::from_fn(|i| origin[i] + (run.high[i] + 1) as f64 * cell[i]);
-        solids.push(SolidObstacle {
-            bounds: Bounds { low, high },
-            geom: ShapeGeometry::AxisAlignedYBox {
-                center: std::array::from_fn(|i| (low[i] + high[i]) * 0.5),
-                half: std::array::from_fn(|i| (high[i] - low[i]) * 0.5),
-                rot_xz: [1., 0., 0., 1.],
-            },
-            cost_mult: f64::from_bits(run.material),
-            label: String::new(),
-            is_truss: false,
-        });
-    }
-    Some(())
+    terrain_runs::collect_grid(
+        axes,
+        origin,
+        cell,
+        |x, y, z| cost_at(x, y, z).map(f64::to_bits),
+        remaining,
+        |low, high, cost| {
+            solids.push(SolidObstacle {
+                bounds: Bounds { low, high },
+                geom: ShapeGeometry::AxisAlignedYBox {
+                    center: std::array::from_fn(|i| (low[i] + high[i]) * 0.5),
+                    half: std::array::from_fn(|i| (high[i] - low[i]) * 0.5),
+                    rot_xz: [1., 0., 0., 1.],
+                },
+                cost_mult: f64::from_bits(cost),
+                label: String::new(),
+                is_truss: false,
+            });
+        },
+    )
 }
 
 pub(super) fn collect(

@@ -58,6 +58,7 @@ mod compat_members;
 pub mod movement;
 pub mod numeric;
 pub mod pathfinding;
+mod terrain_runs;
 pub mod playback;
 pub(crate) mod player_lifecycle;
 pub(crate) mod program_context;

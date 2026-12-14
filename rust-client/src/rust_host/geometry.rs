@@ -780,11 +780,15 @@ fn ray_voxel_grid(
     }
     Ok(best)
 }
-fn voxel_grid_cells(
-    data: &Json,
-    ignore_water: bool,
-    work: &mut usize,
-) -> mlua::Result<Vec<([f64; 3], [f64; 3], Option<Json>)>> {
+struct SnapshotGrid<'a> {
+    origin: [f64;3],
+    cell_size: [f64;3],
+    shape: [usize;3],
+    occupancy: &'a Vec<Json>,
+    materials: Option<&'a Vec<Json>>,
+}
+
+fn snapshot_grid(data: &Json) -> mlua::Result<SnapshotGrid<'_>> {
     let vector = |key: &str| -> mlua::Result<[f64; 3]> {
         let values = data
             .get(key)
@@ -833,6 +837,35 @@ fn voxel_grid_cells(
     if materials.is_some_and(|values| values.len() != count) {
         return Err(err("voxel material count differs from dimensions"));
     }
+    Ok(SnapshotGrid { origin, cell_size, shape, occupancy, materials })
+}
+
+pub(super) fn terrain_snapshot_boxes(
+    ctx: &WorldRef, id: &str, limit: usize,
+    mut emit: impl FnMut([f64;3], [f64;3], i32),
+) -> bool {
+    let Ok(data) = world::get_property(ctx,id,"CollisionGeometry") else { return false };
+    if data["kind"] != "voxel_grid" { return false; }
+    let Ok(SnapshotGrid { origin, cell_size, shape, occupancy, materials }) = snapshot_grid(&data)
+        else { return false };
+    let common = data.get("material").and_then(|v| material_value(v).ok()).unwrap_or(256);
+    super::terrain_runs::collect_grid(shape.map(|n|0..n), origin, cell_size,
+        |x,y,z| {
+            let i = (x*shape[1]+y)*shape[2]+z;
+            if occupancy[i].as_bool() != Some(true) { return None; }
+            let mat = materials.and_then(|v|material_value(&v[i]).ok()).unwrap_or(common);
+            let mat = i32::try_from(mat).unwrap_or(256);
+            (!matches!(mat, terrain_voxels::MATERIAL_AIR | terrain_voxels::MATERIAL_WATER)).then_some(mat)
+        }, limit, &mut emit).is_some()
+}
+
+fn voxel_grid_cells(
+    data: &Json,
+    ignore_water: bool,
+    work: &mut usize,
+) -> mlua::Result<Vec<([f64; 3], [f64; 3], Option<Json>)>> {
+    let SnapshotGrid { origin, cell_size, shape, occupancy, materials } = snapshot_grid(data)?;
+    let count = occupancy.len();
     *work = (*work).saturating_add(count);
     if *work > 1_000_000 {
         return Err(err("ray query geometry work limit exceeded"));

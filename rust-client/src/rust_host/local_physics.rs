@@ -310,6 +310,9 @@ struct Scene {
     // part keeps its row, so alternate activation can't grow the table.
     passive_bounds: RefCell<Rc<PassiveIndex>>,
     sparse: Vec<Arc<str>>,
+    // Indexed by fixed collider slot, not by part: a grid can contain
+    // several surface materials under the same Terrain instance.
+    terrain_materials: Vec<(usize, i32)>,
 }
 
 const FIXED_BLOCK: usize = 32;
@@ -502,8 +505,14 @@ fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut Surfa
                 if geometry::terrain_has_sparse_voxels(ctx, id) {
                     scene.sparse.push(id.clone());
                 }
-                if let Some(bounds) = read_terrain_bounds(ctx, id) {
-                    scene.fixed.push(StaticCollider::terrain(id, bounds));
+                let grid = geometry::terrain_snapshot_boxes(ctx,id,MAX_TERRAIN_CELLS,|min,max,mat| {
+                    scene.terrain_materials.push((scene.fixed.len(), mat));
+                    scene.fixed.push(StaticCollider::terrain(id, Aabb3 { min, max }));
+                });
+                if !grid {
+                    if let Some(bounds) = read_terrain_bounds(ctx, id) {
+                        scene.fixed.push(StaticCollider::terrain(id, bounds));
+                    }
                 }
             }
             PartSlot::Resample
@@ -12367,6 +12376,44 @@ mod tests {
             pump_frames(&lua, &ctx, &sched, 40, 1./60.);
             lua.load("assert(math.abs(box.Position.Y - 1) < 0.01, 'hovering at '..box.Position.Y)").exec().unwrap();
         }
+    }
+
+    #[test]
+    fn snapshot_terrain_supports_parts_without_covering_water_or_holes() {
+        let mut occupied = Vec::new();
+        let mut materials = Vec::new();
+        for x in 0..128 {
+            for _ in 0..96 {
+                occupied.push(!(58..70).contains(&x));
+                materials.push(if (80..92).contains(&x) { 2048 } else { 1280 });
+            }
+        }
+        let (lua, _ctx, _sched) = setup_world(vec![json!({
+            "id":"grid","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+            "properties":{"CanCollide":true,"CollisionGeometry":{
+                "kind":"voxel_grid","origin":[-64,18,-24],"cell_size":[1,2,0.5],
+                "dimensions":[128,1,96],"occupancy":occupied,"materials":materials
+            }}
+        })]);
+        lua.load(r#"
+            workspace.Gravity=100
+            local bodies={}
+            for i,x in {-20,0,22,40} do
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one*2
+                p.Position=Vector3.new(x,28,0)
+                p.CustomPhysicalProperties=PhysicalProperties.new(10,0,0,100,100)
+                bodies[i]=p
+            end
+            workspace:StepPhysics(.65,bodies)
+            for i,p in bodies do
+                if i==1 or i==4 then
+                    assert(math.abs(p.Position.Y-21)<.02,i..": "..tostring(p.Position))
+                else
+                    assert(p.Position.Y<18,i..": "..tostring(p.Position))
+                end
+            end
+        "#).exec().unwrap();
     }
 
     #[test]
