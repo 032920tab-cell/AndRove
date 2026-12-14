@@ -31,6 +31,9 @@ pub trait Provider: 'static {
     /// a decimal asset ID and returns a single Creator Store record.
     /// `productInfo` uses the InfoType name and decimal target ID as key
     /// and subkey. Return a public MarketplaceService product dictionary.
+    /// `playerLocales` maps decimal user IDs to locale tags. `translations`
+    /// uses a lowercase locale and a "key:..." or "source:..." subkey.
+    /// Return a string or a map keyed by instance path ("" for default).
     fn lookup(&self, query: Query<'_>) -> Option<Value>;
 }
 struct Installed(Box<dyn Provider>);
@@ -107,6 +110,8 @@ pub(super) fn lookup(
         | "userThumbnails"
         | "workspaceSettings"
         | "clientSettings"
+        | "playerLocales"
+        | "translations"
         | "frustumStreaming"
         | "userIds"
         | "callInvites"

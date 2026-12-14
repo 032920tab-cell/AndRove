@@ -680,6 +680,13 @@ fn stats_memory_for_tag(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> m
 
 pub(super) fn install(ctx: &WorldRef) {
     for (class, key) in [
+        ("Player", "LocaleId"),
+        ("LocalizationService", "RobloxLocaleId"),
+        ("LocalizationService", "SystemLocaleId"),
+    ] {
+        world::register_class_keyed_getter(ctx, class, key, super::services::locale_property);
+    }
+    for (class, key) in [
         ("CoreGui", "Version"),
         ("ContentProvider", "BaseUrl"),
         ("Selection", "SelectionThickness"),

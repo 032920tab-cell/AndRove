@@ -2063,6 +2063,9 @@ fn tp_get_arriving_gui(_: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::R
 
 #[path = "localization_contents.rs"]
 mod localization_contents;
+#[path = "locale_data.rs"]
+mod locale_data;
+pub(super) use locale_data::locale_property;
 
 /// A LocalizationTable's entries as Roblox's GetEntries shape ({Key, Source,
 /// Context, Example, Values}): what SetEntries stored, else the server's
@@ -2176,6 +2179,11 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
     let mut out = MultiValue::new();
     match (class.as_str(), kind) {
         ("LocalizationService", "GetTranslatorForPlayer" | "GetTranslatorForPlayerAsync") => {
+            let player = match values.first() {
+                Some(Value::Nil) | None => local_player_id(ctx),
+                value => Some(live_player_arg(ctx, value, kind)?),
+            };
+            let locale = locale_data::player_locale(lua, ctx, player.as_deref());
             let translator = world::create_internal_node(
                 lua,
                 ctx,
@@ -2183,7 +2191,7 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
                 None,
                 serde_json::Map::from_iter([(
                     "LocaleId".to_owned(),
-                    json!("en-us"),
+                    json!(locale),
                 )]),
             )?;
             out.push_back(translator);
@@ -2214,15 +2222,22 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
             };
             let source = source.to_str()?.to_string();
             let locale = translator_locale(ctx, id);
+            let path = values.first().and_then(|v| world::instance_id_in(v, ctx))
+                .map(|instance| world::instance_full_name(&ctx.borrow(), &instance)).transpose()?;
             let mut result = None;
+            let mut best = None;
             for table in translator_tables(ctx, id) {
-                if let Some(entry) = localization_entries(ctx, &table)
-                    .into_iter()
-                    .find(|e| e.get("Source").and_then(Json::as_str) == Some(source.as_str()))
-                {
-                    result = localized_value(ctx, &table, &entry, &locale);
-                    break;
+                for entry in localization_entries(ctx, &table) {
+                    if entry["Source"].as_str() != Some(&source) { continue; }
+                    let context = entry["Context"].as_str().unwrap_or_default();
+                    if locale_data::applies(context, path.as_deref()) && best.is_none_or(|n| context.len() > n) {
+                        result = localized_value(ctx, &table, &entry, &locale);
+                        best = Some(context.len());
+                    }
                 }
+            }
+            if result.is_none() {
+                result = locale_data::translation(lua, ctx, id, &locale, "source", &source, path.as_deref());
             }
             out.push_back(Value::String(lua.create_string(result.unwrap_or(source))?));
         }
@@ -2245,7 +2260,7 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
                     }
                 }
             }
-            let Some(template) = template else {
+            let Some(template) = template.or_else(|| locale_data::translation(lua, ctx, id, &locale, "key", &key, None)) else {
                 return Err(mlua::Error::RuntimeError(format!("Key {key} not found for locale {locale}")));
             };
             let args = match values.get(1) {

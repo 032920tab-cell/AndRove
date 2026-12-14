@@ -54,6 +54,57 @@ impl headless_luau::rust_host::client_data::Provider for LocalCatalog {
 }
 
 #[test]
+fn locale_provider_selects_players_contexts_and_live_translation_updates() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    let data = json!({
+        "clientSettings":{"RobloxLocaleId":"es-MX","SystemLocaleId":"de-DE"},
+        "playerLocales":{"4":"fr-FR"},
+        "translations":{"fr-fr":{
+            "source:Play":{"":"Jouer","Workspace.Music":"Lire","Workspace.Music.Video":"Démarrer"},
+            "key:welcome":"Bonjour {name}"
+        },"es-mx":{"source:Play":"Jugar"}}
+    });
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(data)))).unwrap();
+    run(&mut vm, r#"
+        local l=game:GetService("LocalizationService")
+        local p=game:GetService("Players").LocalPlayer
+        assert(l.RobloxLocaleId=="es-mx" and l.SystemLocaleId=="de-de")
+        assert(p.LocaleId=="fr-fr")
+        tr=l:GetTranslatorForPlayerAsync(p)
+        assert(tr.LocaleId=="fr-fr" and l:GetTranslatorForPlayer(p).LocaleId=="fr-fr")
+        assert(tr:FormatByKey("welcome",{name="Ada"})=="Bonjour Ada")
+        assert(tr:Translate(workspace,"Play")=="Jouer")
+        local folder=Instance.new("Folder",workspace)
+        folder.Name="Music"
+        local video=Instance.new("Folder",folder)
+        video.Name="Video"
+        assert(tr:Translate(folder,"Play")=="Lire")
+        assert(tr:Translate(video,"Play")=="Démarrer")
+        folder.Name="Musical"
+        assert(tr:Translate(video,"Play")=="Jouer")
+        assert(l:GetTranslatorForLocaleAsync("ES-MX"):Translate(workspace,"Play")=="Jugar")
+        local t=Instance.new("LocalizationTable")
+        local own=t:GetTranslator("fr-fr")
+        assert(own:Translate(workspace,"Play")=="Play")
+        assert(not pcall(own.FormatByKey,own,"welcome"))
+        t:SetEntries({
+            {Source="Play",Context="",Values={["fr-fr"]="Generic"}},
+            {Source="Play",Context="Workspace.Musical",Values={["fr-fr"]="Specific"}}
+        })
+        assert(own:Translate(video,"Play")=="Specific")
+        assert(own:Translate(workspace,"Play")=="Generic")
+    "#);
+    vm.patch_client_data(json!({"translations":{"fr-fr":{"source:Play":"Rejouer"}},
+        "playerLocales":{"4":"es-mx"}})).unwrap();
+    run(&mut vm,r#"
+        assert(tr:Translate(workspace,"Play")=="Rejouer")
+        assert(not pcall(tr.FormatByKey,tr,"welcome"))
+        local l=game:GetService("LocalizationService")
+        assert(l:GetTranslatorForPlayer(game.Players.LocalPlayer).LocaleId=="es-mx")
+    "#);
+}
+
+#[test]
 fn marketplace_metadata_separates_targets_and_scopes_developer_products() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     let data = json!({
