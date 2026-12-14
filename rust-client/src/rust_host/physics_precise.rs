@@ -14,7 +14,7 @@ pub(super) fn oriented(shape: u8, rot: &[f64; 9]) -> u8 {
         shape
     }
 }
-const MESH: u8 = 16;
+pub(super) const MESH: u8 = 16;
 
 #[derive(Clone, Default)]
 pub(super) struct MeshCache {
@@ -68,7 +68,7 @@ pub(super) fn kind(ctx: &world::WorldRef, id: &str, rot: &[f64; 9]) -> u8 {
         shape
     }
 }
-fn posed(ctx: &world::WorldRef, id: &str, shape: u8, bb: Aabb3) -> Option<Solid> {
+pub(super) fn posed(ctx: &world::WorldRef, id: &str, shape: u8, bb: Aabb3) -> Option<Solid> {
     if shape == 1 {
         return Some(Solid {
             position: scale3(add3(bb.min, bb.max), 0.5),

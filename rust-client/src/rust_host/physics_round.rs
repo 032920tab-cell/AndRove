@@ -491,7 +491,7 @@ impl ContactArm {
     }
 }
 
-fn eligible(
+pub(super) fn eligible(
     body: &SimulatedAssembly,
     col: &StaticCollider,
     bounds: Aabb3,
@@ -515,7 +515,7 @@ fn swept_members(body: &SimulatedAssembly, h: f64) -> bool {
     })
 }
 
-fn solids(
+pub(super) fn solids(
     body: &SimulatedAssembly,
 ) -> impl Iterator<Item = (&str, bool, geometry::PosedPrimitive, Aabb3)> {
     let loose = body.members.is_empty().then(|| {
@@ -655,7 +655,6 @@ pub(super) fn advance(
             break;
         };
         let n = face.normal;
-        let point = face.point;
         let material = if body.compound() {
             read_surface_props(ctx, struck)
         } else {
@@ -664,41 +663,7 @@ pub(super) fn advance(
         body.pos = add3(add3(body.pos, scale3(dir, best)), scale3(n, depth));
         remaining = (remaining - best.max(0.) / speed).max(0.);
         let col = colliders.get(index);
-        let (mu, bounce) = combine_surface_props(material, col.surface(surfaces));
-        let surface = summaries::Motion::fixed(ctx, col).at(point);
-        if body.shape >= 3 {
-            body.ensure_inertia(ctx);
-        }
-        let arm = ContactArm {
-            arm: sub3(point, body.center()),
-            inverse: 1. / body.mass,
-        };
-        let approach = -dot3(sub3(arm.velocity(body), surface), n);
-        let restitution = if approach > BOUNCE_VELOCITY_THRESHOLD {
-            bounce
-        } else {
-            0.
-        };
-        if body.shape != 0 {
-            body.ensure_inertia(ctx);
-        }
-        let impulse = approach.max(0.) * (1. + restitution) / arm.response(body, n);
-        arm.push(body, scale3(n, impulse));
-        if n[1] > 0.7 && restitution == 0. {
-            body.grounded = true;
-            body.floor_index = Some(index);
-        }
-        if mu > 0. && !body.horizontal_drive {
-            let slip = sub3(arm.velocity(body), surface);
-            let tangent = sub3(slip, scale3(n, dot3(slip, n)));
-            let speed = len3(tangent);
-            if speed > 1e-7 {
-                body.ensure_inertia(ctx);
-                let axis = scale3(tangent, 1. / speed);
-                let drag = (speed / arm.response(body, axis)).min(mu * impulse);
-                arm.push(body, scale3(axis, -drag));
-            }
-        }
+        let restitution = fixed_impulse(ctx, body, col, index, surfaces, material, face);
         // Anchored conveyor velocity changes impulses but not geometry.
         let inward = dot3(body.lin_vel, n).min(0.);
         body.lin_vel = sub3(body.lin_vel, scale3(n, inward));
@@ -708,6 +673,55 @@ pub(super) fn advance(
             break;
         }
     }
+}
+
+pub(super) fn fixed_impulse(
+    ctx: &world::WorldRef,
+    body: &mut SimulatedAssembly,
+    col: &StaticCollider,
+    index: usize,
+    surfaces: &[SurfaceProps],
+    material: SurfaceProps,
+    face: summaries::Face,
+) -> f64 {
+    let n = face.normal;
+    let point = face.point;
+    let (mu, bounce) = combine_surface_props(material, col.surface(surfaces));
+    let surface = summaries::Motion::fixed(ctx, col).at(point);
+    if body.shape >= 3 {
+        body.ensure_inertia(ctx);
+    }
+    let arm = ContactArm {
+        arm: sub3(point, body.center()),
+        inverse: 1. / body.mass,
+    };
+    let approach = -dot3(sub3(arm.velocity(body), surface), n);
+    let restitution = if approach > BOUNCE_VELOCITY_THRESHOLD {
+        bounce
+    } else {
+        0.
+    };
+    if body.shape != 0 {
+        body.ensure_inertia(ctx);
+    }
+    let impulse = approach.max(0.) * (1. + restitution) / arm.response(body, n);
+    arm.push(body, scale3(n, impulse));
+    if n[1] > 0.7 && restitution == 0. {
+        body.grounded = true;
+        body.floor_index = Some(index);
+    }
+    if mu > 0. && !body.horizontal_drive {
+        let slip = sub3(arm.velocity(body), surface);
+        let tangent = sub3(slip, scale3(n, dot3(slip, n)));
+        let speed = len3(tangent);
+        if speed > 1e-7 {
+            body.ensure_inertia(ctx);
+            let axis = scale3(tangent, 1. / speed);
+            let drag = (speed / arm.response(body, axis)).min(mu * impulse);
+            arm.push(body, scale3(axis, -drag));
+        }
+    }
+    restitution
 }
 
 pub(super) fn resolve(

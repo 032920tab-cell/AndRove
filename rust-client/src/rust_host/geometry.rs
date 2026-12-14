@@ -3950,6 +3950,23 @@ pub(crate) struct PosedPrimitive {
 }
 
 impl PosedPrimitive {
+    /// Lower bound for angular conservative advancement. The closest simplex
+    /// distance is an upper bound; project the full shapes onto its normal.
+    pub(super) fn separating_gap(&self, other: &Self) -> Option<f64> {
+        let a = self.support_half();
+        let b = other.support_half();
+        let support = |axis| {
+            let target = other.world_support(b, scale3(axis, -1.));
+            CastVertex { delta: sub3(self.world_support(a, axis), target), target }
+        };
+        let closest = cast_distance(support, &mut 0).ok()?;
+        if closest.distance <= 1e-8 {
+            return Some(0.);
+        }
+        let n = scale3(closest.delta, 1. / closest.distance);
+        Some(dot3(support(scale3(n, -1.)).delta, n).max(0.))
+    }
+
     /// Swept sensor tests use the complete relative translation, not the
     /// per-axis path used to resolve solid collisions.
     pub(super) fn crosses(&self, other: &Self, delta: [f64; 3]) -> Option<bool> {

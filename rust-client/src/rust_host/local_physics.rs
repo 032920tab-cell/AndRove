@@ -55,6 +55,8 @@ mod summaries;
 mod precise;
 #[path = "physics_round.rs"]
 mod round;
+#[path = "physics_spin.rs"]
+mod spin;
 #[path = "physics_box.rs"]
 mod box_contact;
 #[path = "physics_poly.rs"]
@@ -2986,17 +2988,21 @@ fn run_simulation(
                 spin.fixed_drive(mc, &mut assemblies, h);
             }
         }
-        if has_hulls {
-            for asm in &mut assemblies {
-                integrate_rotation(asm, h);
+        let mut linear_h = h;
+        for asm in &mut assemblies {
+            let elapsed = integrate_rotation(ctx, asm, h, colliders, &surface_rows,
+                &no_collide, &mut substep_contacts, blocks.summaries.as_deref_mut());
+            // Dynamic pair sweeps share a clock. A lone spinner only has
+            // the post-impact interval left for linear recoil.
+            if contact_order.is_empty() {
+                linear_h = h - elapsed;
             }
+        }
+        if has_hulls {
             blocks.shapes.prepare(&assemblies);
         }
         let sweep = contact_order.len() > 1 && flights.prepare(&assemblies, &contact_order, h);
         for (index, asm) in assemblies.iter_mut().enumerate() {
-            if !has_hulls {
-                integrate_rotation(asm, h);
-            }
             if sweep && flights.collect(index, asm) {
                 continue;
             }
@@ -3011,7 +3017,7 @@ fn run_simulation(
                 &surface_rows,
                 &no_collide,
                 gravity,
-                h,
+                linear_h,
                 &mut substep_contacts,
             );
         }
@@ -3467,7 +3473,10 @@ fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity
     asm.horizontal_drive = has_horiz_mover;
 }
 
-fn integrate_rotation(asm: &mut SimulatedAssembly, h: f64) {
+#[allow(clippy::too_many_arguments)]
+fn integrate_rotation(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, h: f64,
+    colliders: Colliders<'_>, surfaces: &[SurfaceProps], ignore: &HashMap<String, HashSet<String>>,
+    contacts: &mut BTreeSet<(String,String)>, frame: Option<&mut summaries::Frame>) -> f64 {
     // Clamp velocities to finite physical bounds.
     for v in &mut asm.lin_vel {
         if !v.is_finite() {
@@ -3487,11 +3496,19 @@ fn integrate_rotation(asm: &mut SimulatedAssembly, h: f64) {
     let speed = len3(asm.ang_vel);
     if speed > 1.0e-8 {
         let axis = scale3(asm.ang_vel, 1. / speed);
+        if asm.can_collide && asm.humanoid_id.is_none() && !colliders.is_empty()
+            && (asm.compound() || (1..=4).contains(&asm.shape))
+            && dot3(asm.lin_vel,asm.lin_vel)*h*h < 1e-12 {
+            if let Some(angle) = spin::impact(ctx,asm,axis,speed*h,colliders,surfaces,ignore,contacts,frame) {
+                return angle / speed;
+            }
+        }
         let step_rot = axis_angle_matrix(axis, speed * h);
         let before = asm.rot;
         asm.rot = orthonormalize(mul_mat(&step_rot, &asm.rot));
         asm.keep_center(before);
     }
+    0.
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8209,6 +8226,70 @@ mod tests {
             drop(0,true)
             drop(2,false)
         "#).exec().unwrap()
+    }
+
+    #[test]
+    fn rotating_beam_hits_a_post_between_clear_poses() {
+        let (lua, _world, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            for i,hit in {false,true} do
+                local center=Vector3.new(0,i*40,0)
+                local post=Instance.new("Part",workspace)
+                post.Anchored=true
+                post.Size=Vector3.one*.2
+                post.Position=center+Vector3.new(3,3,if hit then 0 else .5)
+                local beam=Instance.new("Part",workspace)
+                beam.Size=Vector3.new(12,.25,.25)
+                beam.Position=center
+                post.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                beam.CustomPhysicalProperties=post.CustomPhysicalProperties
+                local speed=math.pi*30
+                beam.AssemblyAngularVelocity=Vector3.zAxis*speed
+                workspace:StepPhysics(1/60,{beam})
+                local v=beam.AssemblyLinearVelocity
+                if hit then
+                    assert(v.X>1 and v.Y< -1,tostring(v))
+                    assert(beam.AssemblyAngularVelocity.Z<speed*.9)
+                else
+                    assert(v.Magnitude<.001 and beam.CFrame.RightVector.Y>.999)
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn rotating_weld_checks_the_striking_members_collision_filter() {
+        let (lua, _world, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            for i,filtered in {true,false} do
+                local center=Vector3.new(0,i*40,0)
+                local post=Instance.new("Part",workspace)
+                post.Anchored=true
+                post.Size=Vector3.one*.2
+                post.Position=center+Vector3.new(3,3,0)
+                local function tip(x)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.one*.5
+                    p.Position=center+Vector3.xAxis*x
+                    return p
+                end
+                local a,b=tip(-math.sqrt(18)),tip(math.sqrt(18))
+                local weld=Instance.new("WeldConstraint",a)
+                weld.Part0=a;weld.Part1=b
+                local ignore=Instance.new("NoCollisionConstraint",post)
+                ignore.Part0=post;ignore.Part1=if filtered then b else a
+                a.AssemblyAngularVelocity=Vector3.zAxis*math.pi*30
+                workspace:StepPhysics(1/60,{a})
+                local v=a.AssemblyLinearVelocity
+                if filtered then
+                    assert(v.Magnitude<.001 and b.Position.Y>center.Y+4,tostring(b.Position))
+                else
+                    assert(v.Magnitude>1,tostring(v))
+                end
+            end
+        "#).exec().unwrap();
     }
 
     #[test]
