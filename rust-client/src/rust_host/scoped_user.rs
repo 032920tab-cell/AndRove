@@ -16,7 +16,7 @@ struct User {
     id: i64,
 }
 
-fn experience(ctx: &WorldRef) -> i64 {
+pub(super) fn experience(ctx: &WorldRef) -> i64 {
     let game = ctx.borrow().nodes.first_live_id_of_class("DataModel");
     game.and_then(|id| world::get_property(ctx, &id, "GameId").ok())
         .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|n| n as i64)))

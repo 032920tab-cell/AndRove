@@ -56,6 +56,9 @@ pub(super) fn lookup(
         | "topProducts"
         | "friendsInUniverse"
         | "friendsOnline"
+        | "friendPages"
+        | "gamePlaces"
+        | "developerProducts"
         | "friendsWhoPlayed"
         | "joinData"
         | "deviceCamera"
@@ -77,7 +80,12 @@ pub(super) fn lookup(
 
 // Public display records only. Host keys are decimal IDs and ASCII-lowercase
 // usernames. Never deserialize an arbitrary host table into the script.
-fn user_record(lua: &Lua, ctx: &super::world::WorldRef, topic: &str, key: &str) -> Option<Value> {
+pub(super) fn keyed_record(
+    lua: &Lua,
+    ctx: &super::world::WorldRef,
+    topic: &str,
+    key: &str,
+) -> Option<Value> {
     let supplied = ctx.borrow().snapshot["client_api"]
         .get(topic)
         .and_then(|rows| rows.get(key))
@@ -95,7 +103,7 @@ pub(super) fn user_info(lua: &Lua, ctx: &super::world::WorldRef, uid: i64) -> Op
     if uid <= 0 {
         return None;
     }
-    let row = user_record(lua, ctx, "userInfo", &uid.to_string())?;
+    let row = keyed_record(lua, ctx, "userInfo", &uid.to_string())?;
     if row.get("Id").is_some_and(|v| v.as_i64() != Some(uid)) {
         return None;
     }
@@ -127,7 +135,7 @@ pub(super) fn user_info(lua: &Lua, ctx: &super::world::WorldRef, uid: i64) -> Op
 
 pub(super) fn user_id(lua: &Lua, ctx: &super::world::WorldRef, name: &str) -> Option<i64> {
     let key = name.to_ascii_lowercase();
-    let id = user_record(lua, ctx, "userIds", &key)?.as_i64()?;
+    let id = keyed_record(lua, ctx, "userIds", &key)?.as_i64()?;
     (id > 0).then_some(id)
 }
 

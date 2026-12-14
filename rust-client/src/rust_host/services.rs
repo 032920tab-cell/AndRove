@@ -306,70 +306,10 @@ impl Default for PhysicsServiceState {
 type PhysicsServiceStates =
     Rc<RefCell<HashMap<usize, (Weak<RefCell<world::World>>, PhysicsServiceState)>>>;
 
-#[derive(Clone, Copy)]
-struct LocalPages {
-    class_name: &'static str,
-}
+#[path = "service_pages.rs"]
+mod service_pages;
+use service_pages::LocalPages;
 
-impl UserData for LocalPages {
-    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_meta_field("__type", "Instance");
-        fields.add_field_method_get("IsFinished", |_, _| Ok(true));
-        fields.add_field_method_get("ClassName", |lua, this| lua.create_string(this.class_name));
-        fields.add_field_method_get("Name", |lua, this| lua.create_string(this.class_name));
-        fields.add_field_method_get("Parent", |_, _| Ok(Value::Nil));
-    }
-
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
-            Ok(this.class_name.to_owned())
-        });
-        methods.add_meta_method_mut(
-            MetaMethod::NewIndex,
-            |_, _, (key, _): (String, Value)| -> mlua::Result<()> {
-                Err(mlua::Error::RuntimeError(format!(
-                    "property '{key}' is read-only"
-                )))
-            },
-        );
-        methods.add_method("GetCurrentPage", |lua, _, args: MultiValue| {
-            if !args.is_empty() {
-                return Err(mlua::Error::RuntimeError(
-                    "GetCurrentPage takes no arguments".into(),
-                ));
-            }
-            lua.create_table()
-        });
-        methods.add_method("AdvanceToNextPageAsync", |_, _, args: MultiValue| {
-            if !args.is_empty() {
-                return Err(mlua::Error::RuntimeError(
-                    "AdvanceToNextPageAsync takes no arguments".into(),
-                ));
-            }
-            Ok(())
-        });
-        methods.add_method("IsA", |_, this, class: String| {
-            Ok(class == this.class_name
-                || class == "Pages"
-                || class == "Instance"
-                || class == "Object")
-        });
-    }
-}
-
-/// Client calls games make that need only a well-formed answer here (found by
-/// the game sweep): friends/places queries give a finished, empty page set,
-/// GetFriendsOnline an empty list, voice is off, and bubble chat settings are
-/// accepted. (Real friend data would need a signed-in web call.)
-fn players_get_friends_async(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    if args.is_empty() || matches!(args.front(), Some(Value::Nil)) {
-        return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()));
-    }
-    Ok(MultiValue::from_vec(vec![Value::UserData(lua.create_userdata(LocalPages { class_name: "FriendPages" })?)]))
-}
-fn asset_get_game_places_async(lua: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
-    Ok(MultiValue::from_vec(vec![Value::UserData(lua.create_userdata(LocalPages { class_name: "StandardPages" })?)]))
-}
 fn player_get_friends_online(lua: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
     Ok(MultiValue::from_vec(vec![Value::Table(lua.create_table()?)]))
 }
@@ -7751,9 +7691,7 @@ fn marketplace_service_method(
                     "GetDeveloperProductsAsync takes no arguments".into(),
                 ));
             }
-            out.push_back(Value::UserData(lua.create_userdata(LocalPages {
-                class_name: "StandardPages",
-            })?));
+            out.push_back(service_pages::experience(lua, ctx, "developerProducts")?);
         }
         "PromptPurchase" => {
             if values.len() < 2 || values.len() > 4 {
@@ -8608,9 +8546,7 @@ fn avatar_editor_service_method(
                 }
             }
             Ok(MultiValue::from_vec(vec![Value::UserData(
-                lua.create_userdata(LocalPages {
-                    class_name: "CatalogPages",
-                })?,
+                lua.create_userdata(LocalPages::empty("CatalogPages"))?,
             )]))
         }
         _ => Err(expected("AvatarEditorService", method)),
@@ -9578,8 +9514,8 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         text_service_get_text_size,
     );
     world::register_method(ctx, "TestService", "Message", test_service_message);
-    world::register_method(ctx, "Players", "GetFriendsAsync", players_get_friends_async);
-    world::register_method(ctx, "AssetService", "GetGamePlacesAsync", asset_get_game_places_async);
+    world::register_method(ctx, "Players", "GetFriendsAsync", service_pages::friends);
+    world::register_method(ctx, "AssetService", "GetGamePlacesAsync", service_pages::places);
     world::register_method(ctx, "Player", "GetFriendsOnline", player_get_friends_online);
     world::register_method(ctx, "Chat", "SetBubbleChatSettings", chat_set_bubble_chat_settings);
     world::register_method(ctx, "VoiceChatService", "IsVoiceEnabledForUserIdAsync", voice_is_enabled_for_user);

@@ -1,0 +1,162 @@
+//! Snapshot-backed pages. Only public scalar fields enter Luau.
+use super::*;
+const PAGE: usize = 50;
+pub(super) struct LocalPages {
+    class_name: &'static str,
+    rows: Vec<Json>,
+    start: usize,
+}
+
+impl LocalPages {
+    pub(super) fn empty(class_name: &'static str) -> Self {
+        Self {
+            class_name,
+            rows: Vec::new(),
+            start: 0,
+        }
+    }
+    fn finished(&self) -> bool {
+        self.start + PAGE >= self.rows.len()
+    }
+}
+impl UserData for LocalPages {
+    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field("__type", "Instance");
+        fields.add_field_method_get("IsFinished", |_, this| Ok(this.finished()));
+        fields.add_field_method_get("ClassName", |lua, this| lua.create_string(this.class_name));
+        fields.add_field_method_get("Name", |lua, this| lua.create_string(this.class_name));
+        fields.add_field_method_get("Parent", |_, _| Ok(Value::Nil));
+    }
+
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            Ok(this.class_name.to_owned())
+        });
+        methods.add_meta_method_mut(
+            MetaMethod::NewIndex,
+            |_, _, (key, _): (String, Value)| -> mlua::Result<()> {
+                Err(mlua::Error::RuntimeError(format!(
+                    "property '{key}' is read-only"
+                )))
+            },
+        );
+        methods.add_method("GetCurrentPage", |lua, this, args: MultiValue| {
+            if !args.is_empty() {
+                return Err(mlua::Error::RuntimeError(
+                    "GetCurrentPage takes no arguments".into(),
+                ));
+            }
+            let result = lua.create_table()?;
+            for (index, row) in this.rows[this.start..].iter().take(PAGE).enumerate() {
+                result.raw_set(index + 1, values::from_json(lua, row)?)?;
+            }
+            Ok(result)
+        });
+        methods.add_method_mut("AdvanceToNextPageAsync", |_, this, args: MultiValue| {
+            if !args.is_empty() {
+                return Err(mlua::Error::RuntimeError(
+                    "AdvanceToNextPageAsync takes no arguments".into(),
+                ));
+            }
+            if !this.finished() {
+                this.start += PAGE;
+            }
+            Ok(())
+        });
+        methods.add_method("IsA", |_, this, class: String| {
+            Ok(class == this.class_name
+                || class == "Pages"
+                || class == "Instance"
+                || class == "Object")
+        });
+    }
+}
+
+use crate::rust_host::{client_data, scoped_user};
+
+fn rows(lua: &Lua, ctx: &WorldRef, topic: &str, id: i64) -> mlua::Result<Vec<Json>> {
+    let record = client_data::keyed_record(lua, ctx, topic, &id.to_string());
+    match record {
+        None | Some(Json::Null) => Ok(Vec::new()),
+        Some(Json::Array(rows)) if rows.len() <= 10000 => Ok(rows),
+        _ => Err(mlua::Error::runtime(format!("Invalid {topic} page data"))),
+    }
+}
+
+pub(super) fn friends(
+    lua: &Lua,
+    ctx: &WorldRef,
+    _: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
+    let id = nonnegative_i64_arg(args.front(), "GetFriendsAsync", "userId")?;
+    let mut pages = LocalPages::empty("FriendPages");
+    for row in rows(lua, ctx, "friendPages", id)? {
+        let Some(uid) = row["Id"].as_i64().filter(|n| *n > 0) else {
+            continue;
+        };
+        let Some(name) = row["Username"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let display = row["DisplayName"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(name);
+        pages
+            .rows
+            .push(json!({"Id":uid,"Username":name,"DisplayName":display}));
+    }
+    Ok(MultiValue::from_vec(vec![Value::UserData(
+        lua.create_userdata(pages)?,
+    )]))
+}
+
+pub(super) fn experience(lua: &Lua, ctx: &WorldRef, topic: &str) -> mlua::Result<Value> {
+    let game = scoped_user::experience(ctx);
+    let mut pages = LocalPages::empty("StandardPages");
+    for row in rows(lua, ctx, topic, game)? {
+        if row
+            .get("UniverseId")
+            .is_some_and(|id| id.as_i64() != Some(game))
+        {
+            continue;
+        }
+        let Some(name) = row["Name"].as_str() else {
+            continue;
+        };
+        if topic == "gamePlaces" {
+            let Some(id) = row["PlaceId"].as_i64().filter(|n| *n > 0) else {
+                continue;
+            };
+            pages.rows.push(json!({"PlaceId":id,"Name":name}));
+        } else {
+            let Some(id) = row["ProductId"].as_i64().filter(|n| *n > 0) else {
+                continue;
+            };
+            let mut item = json!({"ProductId":id,"Name":name});
+            for key in ["PriceInRobux", "IconImageAssetId", "DeveloperProductId"] {
+                if let Some(n) = row[key].as_u64() {
+                    item[key] = json!(n);
+                }
+            }
+            if let Some(s) = row["Description"].as_str() {
+                item["Description"] = json!(s);
+            }
+            pages.rows.push(item);
+        }
+    }
+    Ok(Value::UserData(lua.create_userdata(pages)?))
+}
+
+pub(super) fn places(
+    lua: &Lua,
+    ctx: &WorldRef,
+    _: &str,
+    _: MultiValue,
+) -> mlua::Result<MultiValue> {
+    Ok(MultiValue::from_vec(vec![experience(
+        lua,
+        ctx,
+        "gamePlaces",
+    )?]))
+}

@@ -54,6 +54,48 @@ impl headless_luau::rust_host::client_data::Provider for LocalCatalog {
 }
 
 #[test]
+fn host_pages_keep_independent_cursors_and_filter_experience_records() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    let friends: Vec<_> = (1..=101).map(|i|json!({
+        "Id":100+i,"Username":format!("User{i}"),"DisplayName":format!("Friend{i}"),"Extra":true
+    })).collect();
+    let data = json!({
+        "friendPages":{"4":friends},
+        "gamePlaces":{"12":[{"PlaceId":20,"Name":"Lobby"},{"PlaceId":21,"Name":"Other","UniverseId":99}]},
+        "developerProducts":{"12":[{"ProductId":42,"Name":"Paint","PriceInRobux":3,"Extra":true},
+            {"ProductId":43,"Name":"Other","UniverseId":99}]}
+    });
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(data)))).unwrap();
+    run(&mut vm,r#"
+        local players=game:GetService("Players")
+        local a,b=players:GetFriendsAsync(4),players:GetFriendsAsync(4)
+        assert(a:IsA("FriendPages") and not a.IsFinished)
+        local first=a:GetCurrentPage()
+        assert(#first==50 and first[1].DisplayName=="Friend1" and first[1].Extra==nil)
+        first[1].Id=0
+        assert(a:GetCurrentPage()[1].Id==101)
+        a:AdvanceToNextPageAsync()
+        assert(not a.IsFinished and a:GetCurrentPage()[1].Id==151)
+        assert(b:GetCurrentPage()[1].Id==101)
+        a:AdvanceToNextPageAsync()
+        assert(a.IsFinished and #a:GetCurrentPage()==1 and a:GetCurrentPage()[1].Id==201)
+        assert(#players:GetFriendsAsync(8):GetCurrentPage()==0)
+        local places=game:GetService("AssetService"):GetGamePlacesAsync()
+        assert(places:IsA("StandardPages") and places.IsFinished)
+        assert(#places:GetCurrentPage()==1 and places:GetCurrentPage()[1].PlaceId==20)
+        local products=game:GetService("MarketplaceService"):GetDeveloperProductsAsync():GetCurrentPage()
+        assert(#products==1 and products[1].ProductId==42 and products[1].PriceInRobux==3)
+        assert(products[1].Extra==nil)
+    "#);
+    vm.patch_client_data(json!({"friendPages":{"4":[]},"gamePlaces":{"12":[{"PlaceId":25,"Name":"Next"}]}})).unwrap();
+    run(&mut vm,r#"
+        assert(game.Players:GetFriendsAsync(4).IsFinished)
+        assert(#game.Players:GetFriendsAsync(4):GetCurrentPage()==0)
+        assert(game.AssetService:GetGamePlacesAsync():GetCurrentPage()[1].Name=="Next")
+    "#);
+}
+
+#[test]
 fn public_user_records_resolve_offline_and_refresh_without_rejoining() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     let data = json!({
