@@ -44,6 +44,7 @@ impl<'a> JointInputs<'a> {
             self.cls,
             "BallSocketConstraint" | "RodConstraint" | "HingeConstraint" | "PrismaticConstraint"
                 | "PlaneConstraint" | "TorsionSpringConstraint" | "UniversalConstraint"
+                | "CylindricalConstraint"
         )
     }
 }

@@ -26,6 +26,8 @@ mod physics_angular;
 mod physics_line;
 #[path = "physics_torsion.rs"]
 mod torsion;
+#[path = "physics_cylinder.rs"]
+mod cylinder;
 #[path = "physics_winch.rs"]
 mod physics_winch;
 #[path = "physics_socket.rs"]
@@ -98,6 +100,7 @@ const MOVER_CLASSES: &[&str] = &[
 ];
 
 const MECHANICAL_CONSTRAINT_CLASSES: &[&str] = &[
+    "CylindricalConstraint",
     "UniversalConstraint",
     "TorsionSpringConstraint",
     "PlaneConstraint",
@@ -821,6 +824,7 @@ pub(crate) fn install_world(ctx: &world::WorldRef) {
         world::register_method(ctx, "BasePart", "BindToCollisionSummaries", summaries::bind);
         buoyancy_sensor::install(ctx);
         air::install(ctx);
+        world::register_class_keyed_getter(ctx, "CylindricalConstraint", "WorldRotationAxis", cylinder::world_axis);
     }
 }
 
@@ -1862,7 +1866,10 @@ fn mechanical_constraint_wants_wake(
             }
             false
         }
-        "PrismaticConstraint" => {
+        "PrismaticConstraint" | "CylindricalConstraint" => {
+            if cls == "CylindricalConstraint" && cylinder::Spin::read(ctx, id).wake(&r0, &r1) {
+                return true;
+            }
             let axis0 = normalize3(col0(&r0));
             let s = dot3(delta, axis0);
             let perp = sub3(delta, scale3(axis0, s));
@@ -2091,6 +2098,8 @@ enum ConstraintKind {
         restitution: f64,
     },
     Prismatic {
+        spin: Option<Box<cylinder::Spin>>,
+        responsiveness: f64,
         actuator_type: i64,
         velocity: f64,
         speed: f64,
@@ -2913,6 +2922,7 @@ fn run_simulation(
             assemblies[i].walk = None;
         }
         let both = match mc.kind {
+            ConstraintKind::Prismatic { spin: Some(_), .. } => true,
             ConstraintKind::Plane | ConstraintKind::Socket(_) | ConstraintKind::Torsion(_)
             | ConstraintKind::Rope { winch: Some(_), .. } => true,
             ConstraintKind::Line(line) if !line.centered => line.reaction,
@@ -4061,7 +4071,7 @@ fn build_mechanical_constraint_spec(
                 restitution,
             }
         }
-        "PrismaticConstraint" => {
+        "PrismaticConstraint" | "CylindricalConstraint" => {
             let actuator_type = read_enum_val(ctx, id, "ActuatorType").unwrap_or(0);
             let velocity = read_number(ctx, id, "Velocity").unwrap_or(0.0);
             let speed = read_number_allow_inf(ctx, id, "Speed")
@@ -4084,6 +4094,8 @@ fn build_mechanical_constraint_spec(
                 .unwrap_or(0.0)
                 .clamp(0.0, 1.0);
             ConstraintKind::Prismatic {
+                spin: (cls == "CylindricalConstraint").then(|| Box::new(cylinder::Spin::read(ctx, id))),
+                responsiveness: read_number(ctx, id, "LinearResponsiveness").unwrap_or(18.).max(0.),
                 actuator_type,
                 velocity,
                 speed,
@@ -4305,6 +4317,8 @@ fn apply_constraint_actuators(
             }
         }
         ConstraintKind::Prismatic {
+            ref spin,
+            responsiveness,
             actuator_type,
             velocity,
             speed,
@@ -4314,6 +4328,9 @@ fn apply_constraint_actuators(
             target_position,
             ..
         } => {
+            if let Some(spin) = spin {
+                spin.drive(mc, assemblies, h, &r0, &r1, sub3(w1, w0));
+            }
             let inv_sum = inv_m0 + inv_m1;
             if inv_sum <= 0.0 || !matches!(actuator_type, 1 | 2) {
                 return;
@@ -4333,7 +4350,7 @@ fn apply_constraint_actuators(
                 } else {
                     f64::INFINITY
                 };
-                let dv_a = if motor_max_accel.is_finite() && motor_max_accel > 0.0 {
+                let dv_a = if motor_max_accel.is_finite() {
                     motor_max_accel * h
                 } else {
                     f64::INFINITY
@@ -4343,10 +4360,7 @@ fn apply_constraint_actuators(
                 if servo_max_force <= 0.0 {
                     return;
                 }
-                let mut dv = (target_position - s) * 18.0;
-                if speed > 0.0 && speed.is_finite() {
-                    dv = dv.clamp(-speed, speed);
-                }
+                let dv = ((target_position - s) * responsiveness.min(1. / h)).clamp(-speed, speed);
                 let max_dv = if servo_max_force.is_finite() {
                     servo_max_force * inv_sum * h
                 } else {
@@ -4658,6 +4672,7 @@ fn project_mechanical_constraint(
             }
         }
         ConstraintKind::Prismatic {
+            ref spin,
             limits_enabled,
             lower_limit,
             upper_limit,
@@ -4667,7 +4682,9 @@ fn project_mechanical_constraint(
             // 1. Lock relative orientation of slider Attachment1 to rail Attachment0.
             let (_, r0_init, _, _, inv_m0, inv_i0) = eval_endpoint(&mc.ep0, assemblies);
             let (_, _, _, _, inv_m1, inv_i1) = eval_endpoint(&mc.ep1, assemblies);
-            if inv_i1 > 0.0 && inv_i0 == 0.0 {
+            if let Some(spin) = spin {
+                spin.project(mc, assemblies);
+            } else if inv_i1 > 0.0 && inv_i0 == 0.0 {
                 if let ConstraintEndpoint::Assembly {
                     asm_idx,
                     local_rot,
@@ -4693,7 +4710,7 @@ fn project_mechanical_constraint(
             }
 
             // 2. Project perpendicular position & velocity onto Attachment0 X-axis, plus linear limits.
-            let (p0, r0, v0, _, _, _) = eval_endpoint(&mc.ep0, assemblies);
+            let (p0, r0, v0, w0, _, _) = eval_endpoint(&mc.ep0, assemblies);
             let (p1, _, v1, _, _, _) = eval_endpoint(&mc.ep1, assemblies);
             let inv_sum = inv_m0 + inv_m1;
             if inv_sum <= 0.0 {
@@ -4733,7 +4750,7 @@ fn project_mechanical_constraint(
                 );
             }
 
-            let dv = sub3(v1, v0);
+            let dv = sub3(sub3(v1, v0), cross3(w0, scale3(axis, s)));
             let vs = dot3(dv, axis);
             let mut vel_corr = sub3(dv, scale3(axis, vs));
             if let Some(is_lower) = limit_hit {
@@ -4791,7 +4808,11 @@ fn update_constraint_telemetry(
             let deg = hinge_angle_rad(&r0, &r1).to_degrees();
             let _ = world::set_engine_property(ctx, &mc.id, "CurrentAngle", json!(deg), None);
         }
-        ConstraintKind::Prismatic { .. } => {
+        ConstraintKind::Prismatic { ref spin, .. } => {
+            if let Some(spin) = spin {
+                let deg = spin.angle(&r0, &r1).to_degrees();
+                let _ = world::set_engine_property(ctx, &mc.id, "CurrentAngle", json!(deg), None);
+            }
             let axis = normalize3(col0(&r0));
             let s = dot3(delta, axis);
             let _ = world::set_engine_property(ctx, &mc.id, "CurrentPosition", json!(s), None);

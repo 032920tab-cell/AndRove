@@ -35,6 +35,98 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn cylinder_motor_slides_along_rail_and_spins_about_inclined_axis() {
+    run(r#"
+        p.Anchored = true
+        local q,b = body(3)
+        local c = Instance.new("CylindricalConstraint",workspace)
+        c.Attachment0,c.Attachment1 = a,b
+        c.InclinationAngle = 90
+        c.ActuatorType,c.AngularActuatorType = Enum.ActuatorType.Motor,Enum.ActuatorType.Motor
+        c.MotorMaxForce,c.MotorMaxTorque = 1e6,1e6
+        c.Velocity,c.AngularVelocity = 6,3
+        step()
+        near(c.WorldRotationAxis,v(0,1,0))
+        near(b.WorldAxis,v(0,1,0))
+        near(q.AssemblyLinearVelocity,v(6,0,0))
+        near(q.AssemblyAngularVelocity,v(0,3,0))
+        near(q.Position,v(3.1,50,0))
+        assert(math.abs(c.CurrentPosition-3.1)<.001,tostring(c.CurrentPosition))
+        assert(math.abs(c.CurrentAngle-math.deg(.05))<.01,tostring(c.CurrentAngle))
+    "#);
+}
+
+#[test]
+fn cylinder_angular_motor_wakes_on_a_rotated_rail_without_linear_drive() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 0
+        local p = Instance.new("Part",workspace)
+        p.Anchored,p.CanCollide = true,false
+        p.CFrame = CFrame.new(0,50,0) * CFrame.Angles(0,0,math.pi/2)
+        q = Instance.new("Part",workspace)
+        q.CanCollide = false
+        q.CFrame = p.CFrame
+        local c = Instance.new("CylindricalConstraint",workspace)
+        c.Attachment0,c.Attachment1 = Instance.new("Attachment",p),Instance.new("Attachment",q)
+        c.AngularActuatorType = Enum.ActuatorType.Motor
+        c.MotorMaxTorque,c.AngularVelocity = 1e6,2
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 2, 1. / 60.);
+    lua.load(r#"
+        assert((q.AssemblyAngularVelocity-Vector3.new(0,2,0)).Magnitude < .001)
+        assert(q.AssemblyLinearVelocity.Magnitude < .001)
+    "#).exec().unwrap();
+}
+
+#[test]
+fn cylinder_force_torque_and_acceleration_budgets_are_independent() {
+    run(r#"
+        local q,b = body(3)
+        local c = Instance.new("CylindricalConstraint",workspace)
+        c.Attachment0,c.Attachment1 = a,b
+        c.ActuatorType,c.AngularActuatorType = Enum.ActuatorType.Motor,Enum.ActuatorType.Motor
+        c.MotorMaxForce,c.MotorMaxTorque = 48,32
+        c.Velocity,c.AngularVelocity = 6,-3
+        step()
+        near(q.AssemblyLinearVelocity,v(.1,0,0))
+        near(p.AssemblyLinearVelocity,v(-.1,0,0))
+        near(q.AssemblyAngularVelocity,v(-.1,0,0))
+        near(p.AssemblyAngularVelocity,v(.1,0,0))
+        c.MotorMaxAngularAcceleration = 3
+        c.MotorMaxAcceleration = 0
+        step()
+        near(q.AssemblyLinearVelocity,v(.1,0,0))
+        near(q.AssemblyAngularVelocity,v(-.125,0,0))
+        near(p.AssemblyAngularVelocity,v(.125,0,0))
+    "#);
+}
+
+#[test]
+fn cylinder_servo_settles_at_distinct_linear_and_angular_targets() {
+    run(r#"
+        p.Anchored = true
+        local q,b = body(3)
+        local c = Instance.new("CylindricalConstraint",workspace)
+        c.Attachment0,c.Attachment1 = a,b
+        c.ActuatorType,c.AngularActuatorType = Enum.ActuatorType.Servo,Enum.ActuatorType.Servo
+        c.ServoMaxForce,c.ServoMaxTorque = 1e6,1e6
+        c.Speed,c.AngularSpeed = 10,5
+        c.TargetPosition,c.TargetAngle = 1,-30
+        for i=1,60 do step() end
+        near(q.Position,v(1,50,0))
+        assert(math.abs(c.CurrentAngle+30)<.01,tostring(c.CurrentAngle))
+        c.AngularActuatorType,c.ActuatorType = Enum.ActuatorType.None,Enum.ActuatorType.None
+        c.AngularLimitsEnabled,c.LimitsEnabled = true,true
+        c.LowerAngle,c.UpperAngle = -15,15
+        c.LowerLimit,c.UpperLimit = 2,4
+        step()
+        assert(math.abs(c.CurrentAngle+15)<.01,tostring(c.CurrentAngle))
+        near(q.Position,v(2,50,0))
+    "#);
+}
+
+#[test]
 fn universal_joint_shares_blocked_spin_and_preserves_free_axes() {
     run(r#"
         local q,b = body(6)

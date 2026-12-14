@@ -151,7 +151,7 @@ impl Socket {
         Self::adjust(mc, bodies, axis, error, impulse, ia / sum);
     }
 
-    fn rotate(
+    pub(super) fn rotate(
         mc: &MechanicalConstraintSpec,
         bodies: &mut [SimulatedAssembly],
         axis: [f64; 3],
