@@ -600,6 +600,7 @@ const METHODS: &[(&str, &str, Starter)] = &[
     ("Players", "GetNameFromUserIdAsync", name_from_user_id),
     ("Players", "GetUserIdFromNameAsync", user_id_from_name),
     ("Players", "GetHumanoidDescriptionFromUserId", humanoid_description_from_user_id),
+    ("Players", "GetHumanoidDescriptionFromUserIdAsync", humanoid_description_from_user_id),
 ];
 
 macro_rules! getter {
@@ -619,6 +620,7 @@ getter!(get_2, 2);
 getter!(get_3, 3);
 getter!(get_4, 4);
 getter!(get_5, 5);
+getter!(get_6, 6);
 
 /// True for methods answered here; plain method registrations for these are
 /// skipped so the yielding version is the one scripts get.
@@ -627,7 +629,7 @@ pub(super) fn handles(class: &str, name: &str) -> bool {
 }
 
 pub(super) fn install(ctx: &WorldRef) {
-    let getters: [world::Getter; 6] = [get_0, get_1, get_2, get_3, get_4, get_5];
+    let getters: [world::Getter; 7] = [get_0, get_1, get_2, get_3, get_4, get_5, get_6];
     for ((_, name, _), getter) in METHODS.iter().zip(getters) {
         world::register_getter(ctx, name, getter);
     }

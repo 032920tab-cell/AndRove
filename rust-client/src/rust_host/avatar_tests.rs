@@ -1,0 +1,178 @@
+use super::*;
+use crate::rust_host::{self, scheduler};
+use serde_json::json;
+use std::{
+    cell::RefCell,
+    time::{Duration, Instant},
+};
+fn setup() -> (Lua, WorldRef, scheduler::SchedulerRef) {
+    let ctx=Rc::new(RefCell::new(world::World::from_snapshot(&json!({"version":1,"sequence":1,"services":{"Workspace":"ws","Players":"p"},"nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{}},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}},
+        {"id":"p","class_name":"Players","name":"Players","parent":"game","properties":{}}
+    ]}),None).unwrap()));
+    let lua = Lua::new();
+    let scheduler = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+    scheduler::install(&lua, &scheduler).unwrap();
+    rust_host::install_bindings(&lua, &ctx).unwrap();
+    lua.load("d=Instance.new('HumanoidDescription'); players=game:GetService('Players')")
+        .exec()
+        .unwrap();
+    (lua, ctx, scheduler)
+}
+
+#[test]
+fn catalog_clothing_is_typed_and_bad_download_preserves_current_appearance() {
+    use crate::animation_assets::{AnimationBackend, AssetError};
+    use std::sync::Arc;
+    struct Fixture;
+    impl AnimationBackend for Fixture {
+        fn load(&self, _: &str) -> Result<serde_json::Value, AssetError> {
+            Err(AssetError::LocalUnavailable)
+        }
+        fn content_bytes(&self, uri: &str) -> Result<Vec<u8>, AssetError> {
+            if uri != "rbxassetid://123" {
+                return Err(AssetError::LocalUnavailable);
+            }
+            Ok(br#"<roblox version="4"><Item class="Shirt" referent="RBX0"><Properties><string name="Name">Shirt</string><Content name="ShirtTemplate"><url>rbxassetid://234</url></Content></Properties><Item class="Script" referent="RBX1"><Properties><string name="Name">Ignored</string></Properties></Item></Item></roblox>"#.to_vec())
+        }
+    }
+    let (lua, _ctx, s) = setup();
+    lua.set_app_data(Arc::new(Fixture) as Arc<dyn AnimationBackend>);
+    lua.load(r#"
+        task.spawn(function()
+            d.Shirt=123
+            rig=players:CreateHumanoidModelFromDescriptionAsync(d,Enum.HumanoidRigType.R6)
+            assert(rig.Shirt.ShirtTemplate=="rbxassetid://234",rig.Shirt.ShirtTemplate)
+            assert(not rig:FindFirstChild("Ignored",true))
+            local h=rig.Humanoid
+            d.Shirt=451
+            assert(not pcall(h.ApplyDescriptionAsync,h,d))
+            assert(rig.Shirt.ShirtTemplate=="rbxassetid://234" and h:GetAppliedDescription().Shirt==123)
+            done=true
+        end)
+    "#).exec().unwrap();
+    for i in 0..100 {
+        let report = scheduler::step(
+            &lua,
+            &s,
+            Instant::now() + Duration::from_millis(i * 20),
+            Duration::from_millis(100),
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        if lua.globals().get::<bool>("done").unwrap() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    panic!("avatar load never completed")
+}
+
+#[test]
+fn emote_starts_only_after_asset_completion_and_unknown_names_fail() {
+    let (lua, _ctx, s) = setup();
+    lua.load(
+        r#"
+        d:SetEmotes({Hello={1234},Broken={555}})
+        rig=players:CreateHumanoidModelFromDescriptionAsync(d,Enum.HumanoidRigType.R6)
+        rig.Parent=workspace
+        h=rig.Humanoid
+        assert(not pcall(h.PlayEmoteAsync,h,"missing"))
+        task.spawn(function() started=h:PlayEmoteAsync("Hello") end)
+        task.spawn(function() failed=h:PlayEmoteAsync("Broken") end)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    let pump = |offset| {
+        let report = scheduler::step(
+            &lua,
+            &s,
+            Instant::now() + Duration::from_millis(offset),
+            Duration::from_millis(100),
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    };
+    pump(0);
+    lua.load("assert(started==nil and failed==nil)")
+        .exec()
+        .unwrap();
+    playback::complete_animation_requests(&lua,&json!([
+        {"reference":"rbxassetid://1234","clip":{"version":1,"kind":"KeyframeSequence","length":1.0,"looped":false,"priority":1000,"keyframes":[{"time":0.0,"name":"Start","markers":[],"poses":[]},{"time":1.0,"name":"End","markers":[],"poses":[]}]}},
+        {"reference":"rbxassetid://555","error":"animation_download_failed"}
+    ])).unwrap();
+    pump(100);
+    lua.load(
+        r#"
+        assert(started==true and failed==false,tostring(started).." "..tostring(failed))
+        local tracks=h:GetPlayingAnimationTracks()
+        assert(#tracks==1 and tracks[1].Animation.Name=="Hello")
+        assert(tracks[1].Priority==Enum.AnimationPriority.Action)
+    "#,
+    )
+    .exec()
+    .unwrap();
+}
+
+#[test]
+fn attached_local_accessories_are_cloned_and_removed() {
+    let (lua, _ctx, _) = setup();
+    lua.load(
+        r#"
+        local hat=Instance.new("Accessory");hat.Name="Cap"
+        local handle=Instance.new("Part",hat); handle.Name="Handle"
+        Instance.new("Attachment",handle).Name="HatAttachment"
+        local a=Instance.new("AccessoryDescription",d)
+        a.Instance=hat
+        a.AccessoryType=Enum.AccessoryType.Hat
+        local rig=players:CreateHumanoidModelFromDescriptionAsync(d,Enum.HumanoidRigType.R15)
+        local h=rig.Humanoid
+        local hats=h:GetAccessories()
+        assert(#hats==1 and hats[1]~=hat and not hat.Parent)
+        assert(hats[1].Handle:FindFirstChild("AccessoryWeld"))
+        a:Destroy()
+        h:ApplyDescriptionResetAsync(d)
+        assert(#h:GetAccessories()==0)
+        local saved=h:GetAppliedDescription()
+        d.HeightScale=-1
+        assert(not pcall(h.ApplyDescriptionAsync,h,d))
+        assert(h:GetAppliedDescription().HeightScale==saved.HeightScale)
+    "#,
+    )
+    .exec()
+    .unwrap();
+}
+
+#[test]
+fn both_rigs_build_apply_and_reset_from_independent_descriptions() {
+    let (lua, _ctx, s) = setup();
+    lua.load(r#"
+        d.HeadColor=Color3.fromRGB(200,12,30)
+        d.HeightScale=1.25
+        d.BodyTypeScale=0
+        d:SetEmotes({Hello={1234}})
+        r6=players:CreateHumanoidModelFromDescriptionAsync(d,Enum.HumanoidRigType.R6)
+        assert(not r6.Parent and r6:FindFirstChild("Left Arm") and r6.Humanoid.RootPart==r6.HumanoidRootPart)
+        assert(r6.Head.Color==d.HeadColor and r6.Torso:FindFirstChildOfClass("Motor6D"))
+        r=players:CreateHumanoidModelFromDescription(d,Enum.HumanoidRigType.R15)
+        assert(r.LeftHand and r.RightFoot and r.LowerTorso)
+        local h=r.Humanoid
+        assert(h.RigType==Enum.HumanoidRigType.R15 and h.BodyHeightScale.Value==1.25)
+        local prev=h:GetAppliedDescription()
+        assert(prev~=d and prev:GetEmotes().Hello[1]==1234)
+        d.HeadColor=Color3.new(1,1,0)
+        assert(prev.HeadColor~=d.HeadColor)
+        h.ApplyDescriptionFinished:Connect(function(a) assert(a==d); fired=true end)
+        h:ApplyDescriptionAsync(d)
+        assert(h:GetAppliedDescription().HeadColor==d.HeadColor and r.Head.Color==d.HeadColor)
+        local size=r.LeftUpperLeg.Size
+        r.Head.Color=Color3.new()
+        Instance.new("Shirt",r)
+        h:ApplyDescriptionResetAsync(d)
+        assert(r.Head.Color==d.HeadColor and not r:FindFirstChildOfClass("Shirt"))
+        assert(r.LeftUpperLeg.Size==size)
+    "#).exec().unwrap();
+    let report = scheduler::step(&lua, &s, Instant::now(), Duration::from_millis(100));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    lua.load("assert(fired)").exec().unwrap();
+}

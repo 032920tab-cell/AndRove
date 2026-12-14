@@ -147,6 +147,14 @@ impl Runtime {
         command["snapshot"] = snapshot;
         let result = driver.call_inner(command, ReplyMode::Full, world)?;
         successful(&result)?;
+        #[cfg(feature = "rust-host")]
+        {
+            let backend = driver.animation_backend.clone();
+            driver.with_host_world(|lua, _| {
+                lua.set_app_data(backend);
+                Ok(())
+            })?;
+        }
         Ok(driver)
     }
     pub fn call(&mut self, command: Value) -> Result<Value, String> {

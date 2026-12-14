@@ -2764,6 +2764,15 @@ fn animation_content_reference(ctx: &WorldRef, animation: &str) -> mlua::Result<
     Ok(String::new())
 }
 
+pub(super) fn emote_ready(lua: &Lua, ctx: &WorldRef, uri: &str) -> mlua::Result<Option<bool>> {
+    use content_status::Status;
+    Ok(match content_status::get(lua, ctx, uri) {
+        Status::Success => Some(true),
+        Status::Loading => None,
+        _ => Some(false),
+    })
+}
+
 fn animator_load(
     lua: &Lua,
     ctx: &WorldRef,

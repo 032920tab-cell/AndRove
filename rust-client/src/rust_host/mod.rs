@@ -7,6 +7,7 @@ pub mod actor_io;
 mod utf8_ext;
 mod purchase_prompts;
 mod smooth_damp;
+mod avatar;
 #[cfg(test)]
 mod stream_prefetch_tests;
 pub mod actor_shadow;
@@ -153,6 +154,7 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     encoding_service::install(ctx);
     saved_properties::install_accessories(ctx);
     emotes::install(ctx);
+    avatar::install(ctx);
     audio_attenuation::install(ctx);
     audio_wiring::install(ctx);
     shared_tables::install(lua, ctx, shared_tables::SharedTableRegistry::default())?;

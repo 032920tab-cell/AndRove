@@ -94,11 +94,6 @@ function M.GetUserCFrameEnabled()
     return false
 end
 function M.Nothing() end
--- Emotes need the avatar's emote catalog, which a headless client doesn't
--- load: report "not played" like Roblox does for an unknown emote.
-function M.PlayEmote()
-    return false
-end
 
 -- Humanoid:GetRelativeVelocityAtFloor(): the root's velocity relative to the
 -- part it stands on (moving platforms), zero without a root.
@@ -629,7 +624,6 @@ compat_method!(remove, "Remove");
 compat_method!(get_user_cframe, "GetUserCFrame");
 compat_method!(get_user_cframe_enabled, "GetUserCFrameEnabled");
 compat_method!(nothing, "Nothing");
-compat_method!(play_emote, "PlayEmote");
 fn relative_velocity_at_floor(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     if let Some([x, y, z]) = super::frame_phases::local_physics::relative_velocity(lua, ctx, id) {
         let v = mlua::Vector::new(x as f32, y as f32, z as f32);
@@ -698,7 +692,6 @@ pub(super) fn install(ctx: &WorldRef) {
         world::register_method(ctx, class, "GetUserCFrameEnabled", get_user_cframe_enabled);
         world::register_method(ctx, class, "RecenterUserHeadCFrame", nothing);
     }
-    world::register_method(ctx, "Humanoid", "PlayEmote", play_emote);
     world::register_method(ctx, "Humanoid", "GetAppliedDescription", applied_description);
     world::register_method(ctx, "TextChannel", "DisplaySystemMessage", display_system_message);
     world::register_method(ctx, "UserSettings", "IsUserFeatureEnabled", user_feature_enabled);

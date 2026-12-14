@@ -1,0 +1,359 @@
+-- Local avatar assembly. This module is only built on the first method read.
+return function(fetch, finished, copyDescription, animationReady, setMesh)
+local M = {}
+local V, CF = Vector3.new, CFrame.new
+local function assertInstance(obj, class)
+    if typeof(obj) ~= "Instance" or not obj:IsA(class) then error("Expected a "..class, 3) end
+end
+local function validateVerification(v)
+    if v ~= nil and (typeof(v) ~= "EnumItem" or v.EnumType ~= Enum.AssetTypeVerification) then
+        error("Expected AssetTypeVerification", 3)
+    end
+end
+local function create(class, name, parent)
+    local obj = Instance.new(class)
+    obj.Name, obj.Parent = name, parent
+    return obj
+end
+local function attachment(parent, name, offset)
+    local obj = create("Attachment",name,parent)
+    obj.CFrame = CF(offset)
+    return obj
+end
+local regions = {"Head","Torso","LeftArm","RightArm","LeftLeg","RightLeg"}
+local scaleNames = {
+    {"HeightScale","BodyHeightScale"}, {"WidthScale","BodyWidthScale"},
+    {"DepthScale","BodyDepthScale"}, {"HeadScale","HeadScale"},
+    {"BodyTypeScale","BodyTypeScale"}, {"ProportionScale","BodyProportionScale"}
+}
+local r6 = {
+    {"Torso","Torso",V(2,2,1),"HumanoidRootPart","RootJoint",V(0,0,0),V(0,0,0)},
+    {"Head","Head",V(2,1,1),"Torso","Neck",V(0,1,0),V(0,-0.5,0)}
+}
+local r15 = {
+    {"LowerTorso","Torso",V(2,0.4,1),"HumanoidRootPart","Root",V(0,-0.8,0),V(0,0,0)},
+    {"UpperTorso","Torso",V(2,1.6,1),"LowerTorso","Waist",V(0,0.2,0),V(0,-0.8,0)},
+    {"Head","Head",V(2,1,1),"UpperTorso","Neck",V(0,0.8,0),V(0,-0.5,0)}
+}
+for _, side in {"Left","Right"} do
+    local d = if side=="Left" then -1 else 1
+    local arm, leg = side.."Arm", side.."Leg"
+    table.insert(r6,{side.." Arm",arm,V(1,2,1),"Torso",side.." Shoulder",V(d,0.5,0),V(-d*0.5,0.5,0)})
+    table.insert(r6,{side.." Leg",leg,V(1,2,1),"Torso",side.." Hip",V(d*0.5,-1,0),V(0,1,0)})
+    table.insert(r15,{side.."UpperArm",arm,V(1,1,1),"UpperTorso",side.."Shoulder",V(d,0.35,0),V(-d*0.5,0.05,0)})
+    table.insert(r15,{side.."LowerArm",arm,V(1,0.7,1),side.."UpperArm",side.."Elbow",V(0,-0.5,0),V(0,0.35,0)})
+    table.insert(r15,{side.."Hand",arm,V(1,0.3,1),side.."LowerArm",side.."Wrist",V(0,-0.35,0),V(0,0.15,0)})
+    table.insert(r15,{side.."UpperLeg",leg,V(1,0.9,1),"LowerTorso",side.."Hip",V(d*0.5,-0.2,0),V(0,0.45,0)})
+    table.insert(r15,{side.."LowerLeg",leg,V(1,0.8,1),side.."UpperLeg",side.."Knee",V(0,-0.45,0),V(0,0.4,0)})
+    table.insert(r15,{side.."Foot",leg,V(1,0.3,1),side.."LowerLeg",side.."Ankle",V(0,-0.4,0),V(0,0.15,0)})
+end
+local sockets = {
+    {"Head","Hat",V(0,0.5,0)}, {"Head","Hair",V(0,0.5,0)},
+    {"Head","FaceCenter",V(0,0,0)}, {"Head","FaceFront",V(0,0,-0.5)},
+    {"UpperTorso","BodyFront",V(0,0,-0.5)}, {"UpperTorso","BodyBack",V(0,0,0.5)},
+    {"UpperTorso","Neck",V(0,0.8,0)}, {"UpperTorso","LeftCollar",V(-1,0.8,0)},
+    {"UpperTorso","RightCollar",V(1,0.8,0)}, {"LowerTorso","WaistFront",V(0,0,-0.5)},
+    {"LowerTorso","WaistCenter",V(0,0,0)}, {"LowerTorso","WaistBack",V(0,0,0.5)},
+    {"LeftHand","LeftGrip",V(0,0,0)}, {"RightHand","RightGrip",V(0,0,0)},
+    {"LeftUpperArm","LeftShoulder",V(0,0.5,0)}, {"RightUpperArm","RightShoulder",V(0,0.5,0)}
+}
+local legacy = {UpperTorso="Torso",LowerTorso="Torso",LeftHand="Left Arm",RightHand="Right Arm",
+    LeftUpperArm="Left Arm",RightUpperArm="Right Arm"}
+local clothes = {Shirt={"Shirt","ShirtTemplate"},Pants={"Pants","PantsTemplate"},GraphicTShirt={"ShirtGraphic","Graphic"},Face={"Decal","Texture"}}
+local function collect(d)
+    local ids,seen = {},{}
+    local function add(id)
+        if id==0 then return end
+        assert(id>0 and id<2^53 and id%1==0,"Invalid avatar asset id")
+        if not seen[id] then table.insert(ids,id);seen[id]=true end
+    end
+    for _,key in regions do add(d[key]) end
+    for key in clothes do add(d[key]) end
+    local accessories=d:GetAccessories(true)
+    local localBodies={}
+    for _,child in d:GetChildren() do
+        if child:IsA("AccessoryDescription") then
+            local item=child.Instance
+            if item then assertInstance(item,"Accessory") end
+            table.insert(accessories,{AssetId=child.AssetId,AccessoryType=child.AccessoryType,Instance=item,Settings=child})
+        elseif child:IsA("BodyPartDescription") and child.Instance then
+            localBodies[child.BodyPart.Name]=child.Instance
+        end
+    end
+    assert(#accessories<=64,"Too many accessories")
+    for _,item in accessories do
+        if not item.Instance then add(item.AssetId) end
+    end
+    local out={}
+    if #ids>0 then
+        assert(coroutine.isyieldable() and task,"Avatar assets require a yieldable thread")
+        local poll=fetch(ids)
+        local received=0
+        while received<#ids do
+            local id,nodes=poll()
+            if id then out[id]=nodes;received+=1 else task.wait() end
+        end
+    end
+    return out,accessories,localBodies
+end
+local function find(nodes,class,name)
+    if nodes then
+        for _,node in nodes do
+            if (not class or node.class==class) and (not name or node.name==name) then return node end
+            local found=find(node.children,class,name)
+            if found then return found end
+        end
+    end
+end
+local function visual(node,parent)
+    local obj=create(if node.class=="Hat" then "Accessory" else node.class,node.name,parent)
+    for key,value in node.properties do
+        if key=="MeshId" and obj:IsA("MeshPart") then setMesh(obj,value)
+        else obj[key]=value end
+    end
+    if obj:IsA("BasePart") then obj.CanCollide=false;obj.Massless=true end
+    for _,child in node.children do visual(child,obj) end
+    return obj
+end
+local function prepare(d,rig)
+    for _,s in scaleNames do
+        local v=d[s[1]]
+        assert(v>=0 and v<=100 and (s[1]=="BodyTypeScale" or s[1]=="ProportionScale" or v>0),"Invalid avatar scale "..s[1])
+    end
+    local assets,accessories,localBodies=collect(d)
+    local plan={d=d,rig=rig,items={},body={},clothes={},accessories={}}
+    for slot,names in clothes do
+        if d[slot]~=0 then
+            local node=find(assets[d[slot]],names[1])
+            assert(node and node.properties[names[2]],"Asset is not a valid "..slot)
+            plan.clothes[slot]=node.properties[names[2]]
+        end
+    end
+    for _,item in accessories do
+        if not item.Instance then
+            local asset=assets[item.AssetId]
+            item.node=find(asset,"Accessory") or find(asset,"Hat")
+            assert(item.node and find(item.node.children,nil,"Handle"),"Invalid accessory asset")
+        end
+    end
+    local spec=if rig==Enum.HumanoidRigType.R15 then r15 else r6
+    for _,definition in spec do
+        local name,slot=definition[1],definition[2]
+        local source=localBodies[slot]
+        if source then
+            if source:IsA("Model") or source:IsA("Folder") then source=source:FindFirstChild(name,true) end
+            if source and source:IsA("BasePart") then plan.body[name]=source end
+        elseif d[slot]~=0 then
+            local roots=assets[d[slot]]
+            local preferred=find(roots,"Folder",if spec==r15 then "R15ArtistIntent" else "R6")
+            local rows=if preferred then preferred.children else roots
+            local part=find(rows,"MeshPart",name) or find(rows,"Part",name)
+            if not part and name=="Head" then part=find(rows,"SpecialMesh") or find(rows,"MeshPart") end
+            if part then plan.body[name]=part
+            elseif spec==r6 then
+                local cm=find(rows,"CharacterMesh")
+                assert(cm,"Asset has no matching "..name)
+                table.insert(plan.items,cm)
+            else error("Asset has no matching "..name) end
+        end
+    end
+    for _,item in accessories do
+        local accessory=if item.Instance then item.Instance:Clone() else visual(item.node,nil)
+        assert(accessory,"Accessory is not cloneable")
+        if item.AccessoryType and item.AccessoryType.Name~="Unknown" then accessory.AccessoryType=item.AccessoryType end
+        local handle=accessory:FindFirstChild("Handle")
+        if item.Settings and handle and handle:IsA("BasePart") then
+            local settings=item.Settings
+            handle.Size=handle.Size*settings.Scale
+            local att=handle:FindFirstChildWhichIsA("Attachment")
+            if att then
+                local r=settings.Rotation
+                att.CFrame=att.CFrame * CF(settings.Position) * CFrame.Angles(math.rad(r.X),math.rad(r.Y),math.rad(r.Z))
+            end
+        end
+        table.insert(plan.accessories,accessory)
+    end
+    return plan
+end
+local function bodyPart(model,def,source)
+    local name=def[1]
+    local part
+    if typeof(source)=="Instance" then
+        part=source:Clone()
+        assert(part and part:IsA("BasePart"),"Invalid body part")
+        for _,child in part:GetChildren() do
+            if child:IsA("JointInstance") or child:IsA("Constraint") then child:Destroy() end
+        end
+    elseif source and source.class~="SpecialMesh" then
+        part=visual(source,nil)
+        part.Massless=false
+    else
+        part=Instance.new("Part")
+        part.Size=def[3]
+        if source then visual(source,part)
+        elseif name=="Head" then
+            local mesh=create("SpecialMesh","Mesh",part)
+            mesh.MeshType=Enum.MeshType.Head
+            mesh.Scale=V(1.25,1.25,1.25)
+        end
+    end
+    part.Name=name
+    part.Anchored=false
+    part.CanCollide=name=="Head" or def[2]=="Torso"
+    part.Parent=model
+    return part
+end
+local function rigParts(model,h,plan,creating,reset,previous)
+    local spec=if h.RigType==Enum.HumanoidRigType.R15 then r15 else r6
+    local root=model:FindFirstChild("HumanoidRootPart")
+    if not root then
+        root=create("Part","HumanoidRootPart",model)
+        root.Size=V(2,2,1)
+        root.Transparency=1
+        root.CanCollide=false
+        root.RootPriority=127
+        if creating then root.CFrame=CF(0,3,0) end
+    end
+    if creating or not model.PrimaryPart then
+        model.PrimaryPart=root
+    end
+    local edited=creating
+    for _,def in spec do
+        local name,slot=def[1],def[2]
+        local part=model:FindFirstChild(name)
+        local source=plan.body[name]
+        if part and (not part:IsA("BasePart") or source or previous and previous[slot]~=0 and plan.d[slot]==0) then
+            assert(part:IsA("BasePart"),"Invalid body part "..name)
+            part:Destroy()
+            part=nil
+        end
+        if not part then
+            part=bodyPart(model,def,source)
+            edited=true
+        end
+        part.Color=plan.d[slot.."Color"]
+    end
+    if edited or reset then
+        for _,def in spec do
+            local child,parent=model[def[1]],model[def[4]]
+            local socket=def[5].."RigAttachment"
+            if not parent:FindFirstChild(socket) then attachment(parent,socket,def[6]) end
+            if not child:FindFirstChild(socket) then attachment(child,socket,def[7]) end
+        end
+        for _,specification in sockets do
+            local target=specification[1]
+            local part=model[if spec==r6 then legacy[target] or target else target]
+            local name=specification[2].."Attachment"
+            if not part:FindFirstChild(name) then attachment(part,name,specification[3]) end
+        end
+    end
+    if spec==r15 then
+        for _,s in scaleNames do
+            local v=h:FindFirstChild(s[2]) or create("NumberValue",s[2],h)
+            v.Value=plan.d[s[1]]
+        end
+    end
+    h:BuildRigFromAttachments()
+    if spec==r15 and h.AutomaticScalingEnabled then
+        local legLength=model.LeftUpperLeg.Size.Y+model.LeftLowerLeg.Size.Y+model.LeftFoot.Size.Y
+        h.HipHeight=legLength
+    elseif creating then h.HipHeight=0 end
+end
+local function apply(h,plan,creating,reset)
+    local d,model=plan.d,h.Parent
+    assertInstance(model,"Model")
+    assert(h.RigType==plan.rig,"Humanoid rig changed during appearance load")
+    local previous=h:FindFirstChildOfClass("HumanoidDescription")
+    local colors=model:FindFirstChildOfClass("BodyColors") or create("BodyColors","Body Colors",model)
+    for _,slot in regions do colors[slot.."Color3"]=d[slot.."Color"] end
+    if reset or previous then
+        for _,child in model:GetChildren() do
+            if child:IsA("CharacterMesh") then child:Destroy() end
+        end
+    end
+    for _,item in plan.items do visual(item,model) end
+    rigParts(model,h,plan,creating,reset,previous)
+    for slot,names in clothes do
+        local parent=if slot=="Face" then model.Head else model
+        local existing=if slot=="Face" then parent:FindFirstChild("face") else parent:FindFirstChildOfClass(names[1])
+        local texture=plan.clothes[slot]
+        if texture then
+            local item=existing or create(names[1],if slot=="Face" then "face" else names[1],parent)
+            item[names[2]]=texture
+        elseif existing and (reset or not previous or previous[slot]~=0) then existing:Destroy() end
+    end
+    if reset or not previous or #plan.accessories>0 or #previous:GetAccessories(true)>0 or previous:FindFirstChildOfClass("AccessoryDescription") then
+        h:RemoveAccessories()
+    end
+    for _,item in plan.accessories do h:AddAccessory(item) end
+    if previous then previous:Destroy() end
+    d.Name="HumanoidDescription"
+    d.Archivable=true
+    d.Parent=h
+    if not h:FindFirstChildOfClass("Animator") then create("Animator","Animator",h) end
+    return model
+end
+local function build(players,d,rig,verify)
+    assertInstance(players,"Players")
+    assertInstance(d,"HumanoidDescription")
+    if rig~=Enum.HumanoidRigType.R6 and rig~=Enum.HumanoidRigType.R15 then error("Expected HumanoidRigType",2) end
+    validateVerification(verify)
+    local snapshot=copyDescription(d)
+    local ok,plan=pcall(prepare,snapshot,rig)
+    if not ok then snapshot:Destroy();error(plan,2) end
+    local model=Instance.new("Model")
+    local h=create("Humanoid","Humanoid",model)
+    h.RigType=rig
+    local success,problem=pcall(apply,h,plan,true,true)
+    if not success then model:Destroy();snapshot:Destroy();error(problem,2) end
+    return model
+end
+M.CreateHumanoidModelFromDescriptionAsync=build
+M.CreateHumanoidModelFromDescription=build
+local function change(reset)
+    return function(h,d,verify)
+        assertInstance(h,"Humanoid")
+        assertInstance(h.Parent,"Model")
+        assertInstance(d,"HumanoidDescription")
+        validateVerification(verify)
+        local snapshot=copyDescription(d)
+        local ok,plan=pcall(prepare,snapshot,h.RigType)
+        if not ok then snapshot:Destroy();error(plan,2) end
+        local success,problem=pcall(apply,h,plan,false,reset)
+        if not success then snapshot:Destroy();error(problem,2) end
+        finished(h,d)
+    end
+end
+M.ApplyDescriptionAsync=change(false)
+M.ApplyDescription=M.ApplyDescriptionAsync
+M.ApplyDescriptionResetAsync=change(true)
+M.ApplyDescriptionReset=M.ApplyDescriptionResetAsync
+
+local function emote(h,name)
+    assertInstance(h,"Humanoid")
+    assert(type(name)=="string","Expected emote name")
+    local description=h:FindFirstChildOfClass("HumanoidDescription")
+    local ids=description and description:GetEmotes()[name]
+    if not ids or not ids[1] then error("Emote "..name.." was not found in HumanoidDescription",2) end
+    local animation=Instance.new("Animation")
+    animation.Name=name
+    local uri="rbxassetid://"..tostring(ids[1])
+    animation.AnimationId=uri
+    local track=h:LoadAnimation(animation)
+    local ready=animationReady(uri)
+    if ready==nil and task and coroutine.isyieldable() then
+        local elapsed=0
+        while ready==nil and elapsed<30 do
+            elapsed+=task.wait(0.05)
+            ready=animationReady(uri)
+        end
+    end
+    if ready~=true then animation:Destroy();return false end
+    track.Priority=Enum.AnimationPriority.Action
+    track:Play()
+    return track.IsPlaying
+end
+M.PlayEmoteAsync=emote
+M.PlayEmote=emote
+return M
+end

@@ -151,6 +151,11 @@ impl Reference {
 
 pub trait AnimationBackend: Send + Sync {
     fn load(&self, reference: &str) -> Result<Value, AssetError>;
+    /// Typed gameplay consumers (avatar, audio) parse these bytes themselves.
+    /// Hosts supplying only generated clips need not implement this.
+    fn content_bytes(&self, _reference: &str) -> Result<Vec<u8>, AssetError> {
+        Err(AssetError::LocalUnavailable)
+    }
 }
 
 pub fn default_backend() -> std::sync::Arc<dyn AnimationBackend> {
@@ -436,6 +441,13 @@ fn cdn_url(raw: &str) -> Result<url::Url, AssetError> {
     Ok(url)
 }
 impl AnimationBackend for AnimationAssetBackend {
+    fn content_bytes(&self, reference: &str) -> Result<Vec<u8>, AssetError> {
+        match Reference::parse(reference)? {
+            Reference::Local(path) => self.local_bytes(&path),
+            Reference::Roblox(id) => self.remote_bytes(id),
+        }
+    }
+
     fn load(&self, reference: &str) -> Result<Value, AssetError> {
         let parsed = Reference::parse(reference)?;
         let raw = match &parsed {
