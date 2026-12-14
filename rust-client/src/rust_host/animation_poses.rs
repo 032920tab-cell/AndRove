@@ -398,6 +398,26 @@ fn blend(contributions: &mut [Contribution]) -> mlua::Result<CFrameValue> {
     if remaining > 0. {
         effective.push((&rest, remaining));
     }
+    // A weighted sum of identity rotations with positive total weight
+    // normalizes to identity, including blends that fade toward rest.
+    // Keep position arithmetic in the original order and fall back for
+    // nonstandard weights so quaternion errors remain observable.
+    if effective.iter().all(|(frame, w)| (0.0..=1.0).contains(w)
+        && frame.rotation == cframe::IDENTITY_ROT)
+        && effective.iter().any(|(_, w)| *w > 0.)
+    {
+        let mut position = [0.; 3];
+        for (frame, weight) in effective {
+            for i in 0..3 {
+                position[i] += frame.position[i] * weight;
+            }
+        }
+        return Ok(CFrameValue::new(position, cframe::IDENTITY_ROT));
+    }
+    blend_rotations(&effective)
+}
+
+fn blend_rotations(effective: &[(&CFrameValue, f64)]) -> mlua::Result<CFrameValue> {
     let mut position = [0.; 3];
     let mut rotation = [0.; 4];
     let reference = effective
@@ -406,7 +426,7 @@ fn blend(contributions: &mut [Contribution]) -> mlua::Result<CFrameValue> {
         .map(|(f, _)| cframe::matrix_quat(f.rotation))
         .transpose()?
         .unwrap_or([0., 0., 0., 1.]);
-    for (frame, weight) in effective {
+    for &(frame, weight) in effective {
         let q = cframe::matrix_quat(frame.rotation)?;
         let sign = if q.iter().zip(reference).map(|(a, b)| a * b).sum::<f64>() < 0. {
             -1.

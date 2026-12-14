@@ -199,6 +199,32 @@ fn one_track_fast_path_matches_general_mix_bit_for_bit() {
 }
 
 #[test]
+fn translation_blends_match_the_quaternion_path_through_fades() {
+    let a = CFrameValue::new([-0., -3.25, 10.], cframe::IDENTITY_ROT);
+    let b = CFrameValue::new([8., 0., -0.5], cframe::IDENTITY_ROT);
+    let rest = identity();
+    for (x, y) in [(0., 0.), (0., 0.25), (0.125, 0.5), (0.25, 0.75), (1., 1.), (2., 3.)] {
+        let mut inputs = [
+            Contribution { priority: 2, frame: a.clone(), weight: x },
+            Contribution { priority: 2, frame: b.clone(), weight: y },
+        ];
+        let actual = blend(&mut inputs).unwrap();
+        let sum: f64 = x + y;
+        let mut weighted = Vec::new();
+        if sum > 0. {
+            weighted.push((&a, x / sum * sum.min(1.)));
+            weighted.push((&b, y / sum * sum.min(1.)));
+        }
+        if sum < 1. {
+            weighted.push((&rest, 1. - sum));
+        }
+        let reference = blend_rotations(&weighted).unwrap();
+        assert_eq!(actual.position.map(f64::to_bits), reference.position.map(f64::to_bits));
+        assert_eq!(actual.rotation.map(f64::to_bits), reference.rotation.map(f64::to_bits));
+    }
+}
+
+#[test]
 fn grouped_faces_match_ordered_reference_for_overlaps_and_unordered_keys() {
     let mut groups: FrameMap<Rc<str>, FaceGroup> = FrameMap::default();
     let mut count = 0;
