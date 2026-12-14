@@ -714,7 +714,7 @@ fn content_from_address(address: &str) -> Json {
 }
 
 /// A stored address as the `Content` value scripts get for it. A number is an asset id.
-fn as_content(value: Json) -> Json {
+pub(super) fn as_content(value: Json) -> Json {
     match &value {
         Json::String(address) => content_from_address(address),
         Json::Number(id) => match id.as_i64() {

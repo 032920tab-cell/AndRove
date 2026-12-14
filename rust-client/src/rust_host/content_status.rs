@@ -44,6 +44,9 @@ fn state(store: &Store, ctx: &WorldRef, reference: &str) -> Status {
     if store.animation_requested.contains(reference) {
         return Status::Loading;
     }
+    if let Some(status) = store.mixer.as_ref().and_then(|m|m.status(reference)) {
+        return status;
+    }
     if reference.starts_with("rbxasset://workspace/") {
         let key = world_key(ctx);
         let mut result = Status::None;

@@ -1,0 +1,635 @@
+//! Headless sample-clock transport shared by AudioPlayer and AudioAnalyzer.
+//! No output device, mixer thread or decoder is opened in idle worlds.
+use super::*;
+use crate::rust_host::{audio_wiring, reflection, signals};
+use mlua::Function;
+use std::time::{Duration, Instant};
+#[path = "audio_analysis.rs"]
+mod analysis;
+#[path = "audio_samples.rs"]
+mod audio_samples;
+#[cfg(test)]
+#[path = "modern_audio_tests.rs"]
+mod tests;
+const RATE: f64 = 48000.;
+const PLAYER: &str = "AudioPlayer";
+const ANALYZER: &str = "AudioAnalyzer";
+
+fn clock(sec: f64) -> f64 {
+    (sec * RATE).round() / RATE
+}
+fn num(ctx: &WorldRef, id: &str, key: &str, fallback: f64) -> f64 {
+    world::get_property(ctx, id, key)
+        .ok()
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or(fallback)
+}
+fn flag(ctx: &WorldRef, id: &str, key: &str, fallback: bool) -> bool {
+    world::get_property(ctx, id, key)
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(fallback)
+}
+fn region(ctx: &WorldRef, id: &str, key: &str) -> [f64; 2] {
+    world::get_property(ctx, id, key)
+        .ok()
+        .and_then(|v| parse_number_range_payload(&v["$number_range"]))
+        .unwrap_or([0., 60000.])
+}
+fn reference(ctx: &WorldRef, id: &str) -> String {
+    for key in ["Asset", "AssetId", "AudioContent"] {
+        if let Ok(raw) = world::get_property(ctx, id, key) {
+            if let Json::String(uri) = reflection::as_address(raw) {
+                if !uri.is_empty() {
+                    return uri;
+                }
+            }
+        }
+    }
+    String::new()
+}
+#[derive(Default)]
+struct Asset {
+    duration: f64,
+    pending: Option<Receiver<Option<audio_samples::Loaded>>>,
+    demand: bool,
+    failed: bool,
+    analysis_failed: bool,
+    loading_samples: bool,
+    samples: Option<audio_samples::Pcm>,
+    last_read: f64,
+    attempts: u16,
+}
+impl Asset {
+    fn status(&self) -> content_status::Status {
+        if self.duration > 0. {
+            content_status::Status::Success
+        } else if self.failed {
+            content_status::Status::Failure
+        } else {
+            content_status::Status::Loading
+        }
+    }
+    fn request(&mut self, lua: &Lua, uri: &str) {
+        if self.pending.is_some()
+            || self.failed
+            || self.samples.is_some()
+            || self.duration > 0. && (!self.demand || self.analysis_failed)
+        {
+            return;
+        }
+        self.loading_samples = self.demand;
+        self.pending = audio_samples::load(lua, uri, self.demand);
+        if self.pending.is_none() {
+            self.attempts += 1;
+            if self.attempts >= 64
+                || uri.starts_with("rbxasset://workspace/")
+                || lua
+                    .app_data_ref::<std::sync::Arc<dyn crate::animation_assets::AnimationBackend>>()
+                    .is_none()
+            {
+                self.failed = self.duration == 0.;
+                self.analysis_failed = true;
+            }
+        }
+    }
+    fn poll(&mut self, lua: &Lua, uri: &str, now: f64) {
+        if let Some(pending) = &self.pending {
+            match pending.try_recv() {
+                Ok(Some(result)) => {
+                    self.duration = result.duration;
+                    self.samples = result.pcm;
+                    self.last_read = now;
+                    self.pending = None;
+                }
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.failed = self.duration == 0.;
+                    self.analysis_failed = self.loading_samples;
+                    self.pending = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+            }
+        }
+        if self.samples.is_some() && now - self.last_read > 5. {
+            self.samples = None;
+            self.demand = false;
+        }
+        self.request(lua, uri);
+    }
+}
+
+struct Action {
+    at: f64,
+    id: u64,
+    play: bool,
+}
+#[derive(Default)]
+struct Player {
+    uri: String,
+    position: f64,
+    playing: bool,
+    ready: bool,
+    speed: f64,
+    volume: f64,
+    looping: bool,
+    play_range: [f64; 2],
+    loop_range: [f64; 2],
+    actions: Vec<Action>,
+    loops: u64,
+    requested: bool,
+    entered: bool,
+}
+impl Player {
+    fn active(&self) -> bool {
+        self.playing || self.actions.iter().any(|a| a.play)
+    }
+    fn settings(&mut self, ctx: &WorldRef, id: &str) {
+        self.speed = num(ctx, id, "PlaybackSpeed", 1.).clamp(0., 20.);
+        self.volume = num(ctx, id, "Volume", 1.).clamp(0., 10.);
+        self.looping = flag(ctx, id, "Looping", false);
+        self.play_range = region(ctx, id, "PlaybackRegion");
+        self.loop_range = region(ctx, id, "LoopRegion");
+    }
+    fn bounds(&self, len: f64) -> ([f64; 2], [f64; 2]) {
+        let mut playback = self.play_range.map(|v| v.clamp(0., len));
+        if playback[0] >= playback[1] {
+            playback = [0., len];
+        }
+        let mut repeat = self.loop_range.map(|v| v.clamp(playback[0], playback[1]));
+        if repeat[1] <= repeat[0] {
+            repeat = playback;
+        }
+        (playback, repeat)
+    }
+    fn command(&mut self, play: bool, len: f64) {
+        self.playing = play;
+        if play && len > 0. {
+            let ([a, b], _) = self.bounds(len);
+            if self.position < a || self.position >= b {
+                self.position = a
+            }
+        }
+    }
+    fn advance(&mut self, span: f64, len: f64, events: &mut Vec<&'static str>) {
+        if !self.playing || len <= 0. || span <= 0. {
+            return;
+        }
+        let ([a, b], [lo, hi]) = self.bounds(len);
+        let start = self.position.max(a);
+        let pos = start + span * self.speed;
+        let boundary = if start >= hi { b } else { hi };
+        if self.looping && pos >= boundary {
+            let loops = (((pos - boundary) / (hi - lo)).floor() as u64).saturating_add(1);
+            self.position = lo + (pos - boundary).rem_euclid(hi - lo);
+            self.loops = self.loops.saturating_add(loops);
+            events.extend(std::iter::repeat_n("Looped", loops.min(64) as usize));
+        } else if pos >= b {
+            self.position = b;
+            self.playing = false;
+            events.push("Ended");
+        } else {
+            self.position = pos;
+        }
+    }
+    fn tick(&mut self, start: f64, end: f64, len: f64, events: &mut Vec<&'static str>) {
+        let mut at = start;
+        while self.actions.last().is_some_and(|a| a.at <= end) {
+            let action = self.actions.pop().unwrap();
+            let instant = action.at.max(at);
+            self.advance(instant - at, len, events);
+            self.command(action.play, len);
+            at = instant;
+        }
+        self.advance(end - at, len, events);
+    }
+}
+#[derive(Default)]
+pub(super) struct Mixer {
+    next_id: u64,
+    last_header: u64,
+    prune: bool,
+    assets: HashMap<String, Asset>,
+    players: HashMap<String, Player>,
+}
+impl Mixer {
+    pub(super) fn status(&self, uri: &str) -> Option<content_status::Status> {
+        self.assets.get(uri).map(Asset::status)
+    }
+}
+
+fn one(v: Value) -> mlua::Result<MultiValue> {
+    Ok(MultiValue::from_vec(vec![v]))
+}
+fn instantiated(ctx: &WorldRef, id: &str) -> bool {
+    let w = ctx.borrow();
+    let mut next = w.nodes.parent(id).flatten();
+    for _ in 0..256 {
+        let Some(node) = next else { return false };
+        if w.nodes.live_class_name(&node) == Some("DataModel") {
+            return true;
+        }
+        next = w.nodes.parent(&node).flatten();
+    }
+    false
+}
+fn ensure(lua: &Lua, ctx: &WorldRef, id: &str, force: bool, analysis: bool) -> mlua::Result<()> {
+    let mut store = ensure_store(lua);
+    let now = store.clock;
+    let m = store.mixer.get_or_insert_with(Default::default);
+    let old = m.players.get(id);
+    if old.is_none() && m.players.len() >= 4096 {
+        return Err(err("too many audio players"));
+    }
+    let uri = reference(ctx, id);
+    let mut entering = false;
+    if old.is_none_or(|p| p.uri != uri) {
+        let mut p = Player {
+            uri: uri.clone(),
+            playing: old.is_none() && flag(ctx, id, "IsPlaying", false),
+            position: if old.is_none() {
+                num(ctx, id, "TimePosition", 0.).max(0.)
+            } else {
+                0.
+            },
+            entered: old.is_some_and(|p| p.entered),
+            ..Default::default()
+        };
+        p.settings(ctx, id);
+        m.prune = true;
+        m.players.insert(id.to_owned(), p);
+    }
+    let p = m.players.get_mut(id).unwrap();
+    if !p.entered && instantiated(ctx, id) {
+        p.entered = true;
+        entering = flag(ctx, id, "AutoPlay", false)
+            && ctx.borrow().nodes.get(id).is_some_and(|n| !n.server_owned);
+    }
+    p.playing |= entering;
+    p.requested |= force || p.playing || flag(ctx, id, "AutoLoad", true);
+    if !uri.is_empty() && p.requested {
+        let asset = m.assets.entry(uri.clone()).or_default();
+        asset.demand |= analysis;
+        if analysis {
+            asset.last_read = now;
+        }
+        asset.request(lua, &uri);
+    }
+    Ok(())
+}
+fn command(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    args: MultiValue,
+    play: bool,
+) -> mlua::Result<MultiValue> {
+    let at = args
+        .front()
+        .filter(|v| !v.is_nil())
+        .map(number_value)
+        .transpose()?
+        .map(clock);
+    ensure(lua, ctx, id, play, false)?;
+    let mut store = ensure_store(lua);
+    let now = clock(store.clock);
+    let m = store.mixer.as_deref_mut().unwrap();
+    let p = m.players.get_mut(id).unwrap();
+    let was = p.active();
+    let mut ret = Value::Nil;
+    let len = m.assets.get(&p.uri).map_or(0., |a| a.duration);
+    if let Some(at) = at {
+        if p.actions.len() >= 512 {
+            return Err(err("too many scheduled audio actions"));
+        }
+        m.next_id = m.next_id.wrapping_add(1).max(1);
+        let aid = m.next_id;
+        ret = Value::Number(aid as f64);
+        if at > now {
+            let index = p.actions.partition_point(|a| a.at > at);
+            p.actions.insert(index, Action { at, id: aid, play });
+        } else {
+            p.command(play, len);
+        }
+    } else {
+        p.command(play, len);
+    }
+    let changed = was != p.active();
+    drop(store);
+    if changed {
+        world::emit_property_changed(lua, ctx, id, "IsPlaying")?;
+    }
+    one(ret)
+}
+fn cancel(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    let Some(value) = args.front().filter(|v| !v.is_nil()) else {
+        return one(Value::Boolean(false));
+    };
+    let aid = number_value(value)? as u64;
+    let mut store = ensure_store(lua);
+    let Some(p) = store.mixer.as_mut().and_then(|m| m.players.get_mut(id)) else {
+        return one(Value::Boolean(false));
+    };
+    let was = p.active();
+    let before = p.actions.len();
+    p.actions.retain(|a| a.id != aid);
+    let found = p.actions.len() != before;
+    let changed = was != p.active();
+    drop(store);
+    if changed {
+        world::emit_property_changed(lua, ctx, id, "IsPlaying")?;
+    }
+    one(Value::Boolean(found))
+}
+
+fn getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
+    ensure(lua, ctx, id, false, false)?;
+    let store = ensure_store(lua);
+    let m = store.mixer.as_ref().unwrap();
+    let p = &m.players[id];
+    let len = m.assets.get(&p.uri).map_or(0., |a| a.duration);
+    Ok(Some(match key {
+        "TimeLength" => Value::Number(len),
+        "TimePosition" => Value::Number(p.position),
+        "IsReady" => Value::Boolean(len > 0.),
+        "IsPlaying" => Value::Boolean(p.active()),
+        "Asset" | "AssetId" => Value::String(lua.create_string(&p.uri)?),
+        _ => return Ok(None),
+    }))
+}
+fn setter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Value) -> mlua::Result<bool> {
+    if ctx.borrow().nodes.class_name(id) != Some(PLAYER) {
+        return Ok(false);
+    }
+    let raw = match key {
+        "Asset" | "AssetId" => {
+            let Value::String(s) = value else {
+                return Err(err("AudioPlayer asset must be a string"));
+            };
+            json!(s.to_str()?.as_ref())
+        }
+        "AudioContent" => {
+            let raw = values::to_json(lua, &value)?;
+            if raw.get("$content").is_none() {
+                return Err(err("Expected Content"));
+            }
+            raw
+        }
+        "PlaybackSpeed" => json!(number_value(&value)?.clamp(0., 20.)),
+        "Volume" => json!(number_value(&value)?.clamp(0., 10.)),
+        "TimePosition" => json!(number_value(&value)?.max(0.)),
+        "Looping" | "AutoLoad" | "AutoPlay" => {
+            let Value::Boolean(v) = value else {
+                return Err(err("expected boolean"));
+            };
+            json!(v)
+        }
+        "PlaybackRegion" | "LoopRegion" => {
+            let raw = values::to_json(lua, &value)?;
+            if parse_number_range_payload(&raw["$number_range"]).is_none() {
+                return Err(err("expected NumberRange"));
+            }
+            raw
+        }
+        _ => return Err(err(format!("AudioPlayer.{key} is read-only"))),
+    };
+    let asset = matches!(key, "Asset" | "AssetId" | "AudioContent");
+    if asset {
+        let address = reflection::as_address(raw.clone());
+        world::set_property(lua, ctx, id, "Asset", address.clone())?;
+        world::set_engine_property(ctx, id, "AssetId", address.clone(), None)?;
+        if key == "AudioContent" {
+            world::set_property(lua, ctx, id, key, raw.clone())?;
+        } else {
+            world::set_engine_property(
+                ctx,
+                id,
+                "AudioContent",
+                reflection::as_content(address),
+                None,
+            )?;
+        }
+    } else {
+        world::set_property(lua, ctx, id, key, raw.clone())?;
+    }
+    ensure(lua, ctx, id, false, false)?;
+    let mut store = ensure_store(lua);
+    let p = store.mixer.as_mut().unwrap().players.get_mut(id).unwrap();
+    if key == "TimePosition" {
+        p.position = raw.as_f64().unwrap();
+    }
+    p.settings(ctx, id);
+    Ok(true)
+}
+
+fn waveform(lua: &Lua, ctx: &WorldRef, _: &str) -> mlua::Result<Option<Value>> {
+    const KEY: &str = "Rove.AudioWaveform";
+    if let Some(f) = lua.named_registry_value::<Option<Function>>(KEY)? {
+        return Ok(Some(Value::Function(f)));
+    }
+    let weak = Rc::downgrade(ctx);
+    let begin = lua.create_function(move |lua, (player, range, n): (Value, Value, Value)| {
+        let ctx = weak.upgrade().ok_or_else(|| err("world was released"))?;
+        let id = world::instance_id_in(&player, &ctx)
+            .filter(|id| world::is_a(&ctx, id, PLAYER))
+            .ok_or_else(|| err("expected AudioPlayer"))?;
+        let raw = values::to_json(lua, &range)?;
+        let [a, b] = parse_number_range_payload(&raw["$number_range"])
+            .ok_or_else(|| err("expected NumberRange"))?;
+        let count = number_value(&n)?;
+        if count < 1. || count > 262144. || count.fract() != 0. {
+            return Err(err("sample count must be an integer in 1..262144"));
+        }
+        ensure(lua, &ctx, &id, true, true)?;
+        let uri = reference(&ctx, &id);
+        let end = Instant::now() + Duration::from_secs(35);
+        lua.create_function(move |lua, ()| {
+            let mut store = ensure_store(lua);
+            let now = store.clock;
+            let Some(m) = store.mixer.as_mut() else {
+                return Ok(Some(lua.create_table()?));
+            };
+            if Instant::now() > end || m.players.get(&id).is_none_or(|p| p.uri != uri) {
+                return Ok(Some(lua.create_table()?));
+            }
+            let Some(asset) = m.assets.get_mut(&uri) else {
+                return Ok(Some(lua.create_table()?));
+            };
+            asset.poll(lua, &uri, now);
+            if let Some(pcm) = &asset.samples {
+                asset.last_read = now;
+                let values = pcm.waveform(a, b, count as usize);
+                drop(store);
+                return lua.create_sequence_from(values).map(Some);
+            }
+            if asset.failed || asset.analysis_failed {
+                return Ok(Some(lua.create_table()?));
+            }
+            Ok(None)
+        })
+    })?;
+    let factory = lua
+        .load(
+            r#"return function(begin)
+        local canYield, wait = coroutine.isyieldable, task and task.wait
+        return function(self, timeRange, count)
+            local poll=begin(self,timeRange,count)
+            while true do
+                local samples=poll()
+                if samples then return samples end
+                if not wait or not canYield() then return {} end
+                wait()
+            end
+        end
+    end"#,
+        )
+        .eval::<Function>()?;
+    let f = factory.call::<Function>(begin)?;
+    lua.set_named_registry_value(KEY, &f)?;
+    Ok(Some(Value::Function(f)))
+}
+
+pub(super) fn install(ctx: &WorldRef) {
+    world::register_method(ctx, "SoundService", "GetMixerTime", |lua, _, _, _| {
+        one(Value::Number(clock(ensure_store(lua).clock)))
+    });
+    world::register_method(ctx, PLAYER, "Play", |lua, ctx, id, args| {
+        command(lua, ctx, id, args, true)
+    });
+    world::register_method(ctx, PLAYER, "Stop", |lua, ctx, id, args| {
+        command(lua, ctx, id, args, false)
+    });
+    world::register_method(ctx, PLAYER, "Cancel", cancel);
+    world::register_class_keyed_getter(ctx, PLAYER, "GetWaveformAsync", |lua, ctx, id, _| {
+        waveform(lua, ctx, id)
+    });
+    for key in [
+        "IsReady",
+        "IsPlaying",
+        "TimeLength",
+        "TimePosition",
+        "Asset",
+        "AssetId",
+    ] {
+        world::register_class_keyed_getter(ctx, PLAYER, key, getter);
+    }
+    for key in [
+        "Asset",
+        "AssetId",
+        "AudioContent",
+        "IsReady",
+        "IsPlaying",
+        "TimeLength",
+        "TimePosition",
+        "Volume",
+        "PlaybackSpeed",
+        "Looping",
+        "AutoLoad",
+        "AutoPlay",
+        "PlaybackRegion",
+        "LoopRegion",
+    ] {
+        world::register_keyed_setter(ctx, key, setter);
+    }
+    world::register_method(ctx, ANALYZER, "GetSpectrum", analysis::spectrum);
+    for key in ["PeakLevel", "RmsLevel"] {
+        world::register_class_keyed_getter(ctx, ANALYZER, key, analysis::level);
+    }
+}
+
+pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
+    let mut store = ensure_store(lua);
+    let start = clock(store.clock);
+    let end = clock(store.clock + elapsed);
+    let Some(m) = store.mixer.as_mut() else {
+        return Ok(());
+    };
+    let mut notices = Vec::new();
+    let mut status = Vec::new();
+    let w = ctx.borrow();
+    let header = w.nodes.header_epoch();
+    let edited = header != m.last_header;
+    m.last_header = header;
+    if edited {
+        let previous = m.players.len();
+        m.players.retain(|id, _| w.nodes.is_live(id));
+        m.prune |= previous != m.players.len();
+    }
+    drop(w);
+    if m.players.is_empty() {
+        store.mixer = None;
+        return Ok(());
+    }
+    if m.prune {
+        let used: HashSet<_> = m.players.values().map(|p| p.uri.as_str()).collect();
+        m.assets.retain(|uri, _| used.contains(uri.as_str()));
+        m.prune = false;
+    }
+    for (uri, a) in &mut m.assets {
+        if a.pending.is_none() && a.samples.is_none() && (a.failed || a.duration > 0. && !a.demand)
+        {
+            continue;
+        }
+        let before = a.status();
+        a.poll(lua, uri, end);
+        if a.status() != before {
+            status.push((uri.clone(), a.status()));
+        }
+    }
+    let mut events = Vec::new();
+    for (id, p) in &mut m.players {
+        let was = p.active();
+        if edited && !p.entered && instantiated(ctx, id) {
+            p.entered = true;
+            if flag(ctx, id, "AutoPlay", false)
+                && ctx.borrow().nodes.get(id).is_some_and(|n| !n.server_owned)
+            {
+                p.playing = true;
+                if !p.uri.is_empty() {
+                    m.assets
+                        .entry(p.uri.clone())
+                        .or_default()
+                        .request(lua, &p.uri);
+                }
+            }
+        }
+        let asset = m.assets.get(&p.uri);
+        if asset.is_some_and(|a| a.failed) && p.playing {
+            p.playing = false;
+            if was != p.active() {
+                notices.push((id.clone(), "IsPlaying", true));
+            }
+        }
+        let len = asset.map_or(0., |a| a.duration);
+        if !p.ready && len > 0. {
+            p.ready = true;
+            notices.push((id.clone(), "TimeLength", true));
+            notices.push((id.clone(), "IsReady", true));
+            if p.playing {
+                p.command(true, len);
+            }
+        }
+        if !p.playing && p.actions.is_empty() {
+            continue;
+        }
+        p.tick(start, end, len, &mut events);
+        if p.active() != was {
+            notices.push((id.clone(), "IsPlaying", true));
+        }
+        for event in events.drain(..) {
+            notices.push((id.clone(), event, false));
+        }
+    }
+    drop(store);
+    for (uri, state) in status {
+        content_status::publish(lua, ctx, &uri, state)?;
+    }
+    for (id, key, prop) in notices {
+        if prop {
+            world::emit_property_changed_direct(lua, ctx, &id, key)?;
+        } else {
+            signals::fire(lua, ctx, &id, key, MultiValue::new())?;
+        }
+    }
+    Ok(())
+}

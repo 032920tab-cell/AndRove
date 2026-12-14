@@ -43,6 +43,8 @@ pub(super) mod content_status;
 mod animation_parameters;
 #[path = "animation_fetch.rs"]
 mod animation_fetch;
+#[path = "modern_audio.rs"]
+mod modern_audio;
 #[path = "animation_tree.rs"]
 mod animation_tree;
 #[path = "animation_replication.rs"]
@@ -202,6 +204,7 @@ impl Drop for TweenState {
 #[derive(Default)]
 struct Store {
     clock: f64,
+    mixer: Option<Box<modern_audio::Mixer>>,
     tweens: Vec<Rc<RefCell<TweenState>>>,
     sounds: Vec<SoundState>,
     tracks: Vec<Rc<RefCell<TrackState>>>,
@@ -3257,6 +3260,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     lua.globals().set("TweenInfo", ti)?;
     super::signals::install(lua, ctx)?;
     animation_poses::ik::install(ctx);
+    modern_audio::install(ctx);
     world::register_method(ctx, "Animator", "ApplyJointVelocities", animation_poses::velocities::apply);
     rig_description::install(ctx);
     finger_controls::install(ctx);
@@ -3353,6 +3357,11 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
     }
     sync_replicated_tracks(lua, ctx, elapsed)?;
     let mut store = ensure_store(lua);
+    if store.mixer.is_some() {
+        drop(store);
+        modern_audio::step(lua, ctx, elapsed)?;
+        store = ensure_store(lua);
+    }
     store.clock += elapsed;
     for state in &store.tweens {
         let mut s = state.borrow_mut();

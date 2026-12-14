@@ -1,0 +1,209 @@
+//! Bounded audio reads. Metadata only for ordinary playback; downmix to
+//! a mono signal only for explicit waveform or analyzer demand.
+use crate::animation_assets::AnimationBackend;
+use mlua::Lua;
+use std::{
+    io::{Cursor, ErrorKind},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Receiver},
+        Arc,
+    },
+};
+use symphonia::core::{
+    audio::SampleBuffer, codecs::DecoderOptions, errors::Error, formats::FormatOptions,
+    io::MediaSourceStream, meta::MetadataOptions, probe::Hint,
+};
+
+pub(super) struct Pcm {
+    pub rate: u32,
+    pub samples: Vec<i16>,
+}
+impl Pcm {
+    pub fn at(&self, time: f64) -> f64 {
+        if !time.is_finite() || time < 0. {
+            return 0.;
+        }
+        let at = time * self.rate as f64;
+        let i = at as usize;
+        let Some(&a) = self.samples.get(i) else {
+            return 0.;
+        };
+        let b = self.samples.get(i + 1).copied().unwrap_or(a);
+        (f64::from(a) + (f64::from(b) - f64::from(a)) * at.fract()) / 32768.
+    }
+    pub fn waveform(&self, start: f64, end: f64, n: usize) -> Vec<f64> {
+        let mut values = Vec::with_capacity(n);
+        let len = self.samples.len() as f64 / self.rate as f64;
+        let a = start.clamp(0., len);
+        let b = end.clamp(a, len);
+        if a == b {
+            return values;
+        }
+        for i in 0..n {
+            values.push(self.at(a + (b - a) * i as f64 / n as f64))
+        }
+        values
+    }
+}
+pub(super) struct Loaded {
+    pub duration: f64,
+    pub pcm: Option<Pcm>,
+}
+const MAX_SAMPLES: usize = 16 * 1024 * 1024;
+const MAX_SOURCE: usize = 32 * 1024 * 1024;
+const MAX_RESIDENT: usize = 48 * 1024 * 1024;
+static RESIDENT: AtomicUsize = AtomicUsize::new(0);
+impl Drop for Pcm {
+    fn drop(&mut self) {
+        RESIDENT.fetch_sub(self.samples.len(), Ordering::Relaxed);
+    }
+}
+fn decode(bytes: Vec<u8>, demand: bool) -> Option<Loaded> {
+    if bytes.len() > MAX_SOURCE || bytes.len() < 12 {
+        return None;
+    }
+    let src = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+    let mut stream = symphonia::default::get_probe()
+        .format(
+            &Hint::new(),
+            src,
+            &FormatOptions {
+                enable_gapless: true,
+                ..Default::default()
+            },
+            &MetadataOptions::default(),
+        )
+        .ok()?
+        .format;
+    let track = stream.default_track()?;
+    let id = track.id;
+    let params = &track.codec_params;
+    let mut decoder = symphonia::default::get_codecs()
+        .make(params, &DecoderOptions::default())
+        .ok()?;
+    let mut rate = params.sample_rate.unwrap_or(0);
+    let frames = params.n_frames;
+    let mut data = Pcm {
+        rate,
+        samples: Vec::new(),
+    };
+    let mut buffer: Option<SampleBuffer<f32>> = None;
+    let mut count = 0usize;
+    for _ in 0..250_000 {
+        let packet = match stream.next_packet() {
+            Ok(packet) => packet,
+            Err(Error::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof => break,
+            Err(_) => return None,
+        };
+        if packet.track_id() != id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(d) => d,
+            Err(Error::DecodeError(_)) => continue,
+            Err(_) => return None,
+        };
+        let size = decoded.frames();
+        if size == 0 {
+            continue;
+        }
+        let spec = *decoded.spec();
+        if rate == 0 {
+            rate = spec.rate;
+            data.rate = rate;
+        }
+        if spec.rate != rate || !(1000..=384000).contains(&rate) {
+            return None;
+        }
+        let channels = spec.channels.count();
+        if channels == 0 || channels > 32 || decoded.capacity() > 1_048_576 / channels {
+            return None;
+        }
+        count = count.checked_add(size)?;
+        if !demand {
+            if let Some(frames) = frames.filter(|n| *n > 0) {
+                let duration = frames as f64 / rate as f64;
+                return (duration <= 86400.).then_some(Loaded {
+                    duration,
+                    pcm: None,
+                });
+            }
+            if count > MAX_SAMPLES {
+                return None;
+            }
+            continue;
+        }
+        if count > MAX_SAMPLES {
+            return None;
+        }
+        if buffer
+            .as_ref()
+            .is_none_or(|b| b.capacity() < decoded.capacity() * channels)
+        {
+            buffer = Some(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+        }
+        let scratch = buffer.as_mut()?;
+        scratch.copy_interleaved_ref(decoded);
+        let mono = scratch.samples().chunks_exact(channels);
+        RESIDENT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_add(mono.len()).filter(|v| *v <= MAX_RESIDENT)
+            })
+            .ok()?;
+        data.samples.extend(mono.map(|frame| {
+            let sample = frame.iter().sum::<f32>() / channels as f32;
+            (sample.clamp(-1., 1.) * 32768.).round() as i16
+        }));
+    }
+    if count == 0 || rate == 0 {
+        return None;
+    }
+    Some(Loaded {
+        duration: count as f64 / rate as f64,
+        pcm: demand.then_some(data),
+    })
+}
+
+pub(super) fn load(lua: &Lua, uri: &str, demand: bool) -> Option<Receiver<Option<Loaded>>> {
+    static WORKERS: AtomicUsize = AtomicUsize::new(0);
+    struct Permit;
+    impl Drop for Permit {
+        fn drop(&mut self) {
+            WORKERS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let backend = lua
+        .app_data_ref::<Arc<dyn AnimationBackend>>()
+        .map(|b| b.clone());
+    let local = uri.starts_with("rbxasset://workspace/");
+    if uri.is_empty() || uri.len() > 1024 || (!local && backend.is_none()) {
+        return None;
+    }
+    WORKERS
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < 4).then_some(n + 1)
+        })
+        .ok()?;
+    let permit = Permit;
+    let workspace = if local {
+        Some(crate::rust_host::source_helpers::resolve_workspace_asset(
+            lua, uri,
+        )?)
+    } else {
+        None
+    };
+    let uri = uri.to_string();
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("rove-audio".into())
+        .spawn(move || {
+            let _permit = permit;
+            let result = workspace
+                .or_else(|| backend?.content_bytes(&uri).ok())
+                .and_then(|bytes| decode(bytes, demand));
+            let _ = tx.send(result);
+        })
+        .ok()?;
+    Some(rx)
+}

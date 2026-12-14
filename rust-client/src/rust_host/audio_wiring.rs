@@ -103,6 +103,12 @@ fn candidate(w: &World, wire: &str) -> Option<Edge> {
 
 type Graph = BTreeMap<String, Edge>;
 pub(super) struct Snapshot(Rc<Graph>);
+
+/// Snapshot only live input edges, including the graph's cycle rejection.
+pub(super) fn audio_inputs(lua: &Lua, ctx: &WorldRef) -> Vec<(String, String)> {
+    graph(lua, ctx).values().filter(|edge| edge.input != "Sidechain")
+        .map(|edge| (edge.target.clone(), edge.source.clone())).collect()
+}
 struct Cache {
     owner: Weak<RefCell<World>>,
     epoch: u64,
