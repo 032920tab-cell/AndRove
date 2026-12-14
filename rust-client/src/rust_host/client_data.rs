@@ -60,6 +60,8 @@ pub(super) fn lookup(
         | "joinData"
         | "deviceCamera"
         | "profile"
+        | "userInfo"
+        | "userIds"
         | "callInvites"
         | "rsvp"
         | "experienceEvent"
@@ -71,6 +73,62 @@ pub(super) fn lookup(
         _ => return None,
     }
     host.0.lookup(Query { topic, key, subkey })
+}
+
+// Public display records only. Host keys are decimal IDs and ASCII-lowercase
+// usernames. Never deserialize an arbitrary host table into the script.
+fn user_record(lua: &Lua, ctx: &super::world::WorldRef, topic: &str, key: &str) -> Option<Value> {
+    let supplied = ctx.borrow().snapshot["client_api"]
+        .get(topic)
+        .and_then(|rows| rows.get(key))
+        .cloned();
+    supplied.or_else(|| lookup(lua, topic, Some(key), None))
+}
+
+pub(super) struct UserInfo {
+    pub username: String,
+    pub display: String,
+    pub verified: bool,
+}
+
+pub(super) fn user_info(lua: &Lua, ctx: &super::world::WorldRef, uid: i64) -> Option<UserInfo> {
+    if uid <= 0 {
+        return None;
+    }
+    let row = user_record(lua, ctx, "userInfo", &uid.to_string())?;
+    if row.get("Id").is_some_and(|v| v.as_i64() != Some(uid)) {
+        return None;
+    }
+    let username = row.get("Username")?.as_str()?;
+    if username.is_empty() || username.len() > 64 {
+        return None;
+    }
+    let display = match row.get("DisplayName") {
+        Some(value) => value.as_str()?,
+        None => username,
+    };
+    if display.len() > 256 {
+        return None;
+    }
+    Some(UserInfo {
+        username: username.to_owned(),
+        display: if display.is_empty() {
+            username
+        } else {
+            display
+        }
+        .to_owned(),
+        verified: row
+            .get("HasVerifiedBadge")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+pub(super) fn user_id(lua: &Lua, ctx: &super::world::WorldRef, name: &str) -> Option<i64> {
+    let key = name.to_ascii_lowercase();
+    let id = user_record(lua, ctx, "userIds", &key)?.as_i64()?;
+    (id > 0).then_some(id)
 }
 
 impl Runtime {

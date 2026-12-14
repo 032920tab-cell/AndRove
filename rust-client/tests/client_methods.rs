@@ -54,6 +54,46 @@ impl headless_luau::rust_host::client_data::Provider for LocalCatalog {
 }
 
 #[test]
+fn public_user_records_resolve_offline_and_refresh_without_rejoining() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    let data = json!({
+        "userInfo":{
+            "4":{"Username":"Tester","DisplayName":"Local"},
+            "7":{"Id":7,"Username":"Sky","DisplayName":"Cloud","HasVerifiedBadge":true,"Extra":17},
+            "8":{"Id":9,"Username":"Wrong"},
+            "9":{"Username":false}
+        },
+        "userIds":{"sky":7}
+    });
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(data)))).unwrap();
+    run(&mut vm, r#"
+        local us = game:GetService("UserService")
+        local players = game:GetService("Players")
+        assert(players.LocalPlayer.DisplayName == "Local")
+        assert(players:GetUserIdFromNameAsync("sKy") == 7)
+        assert(players:GetNameFromUserIdAsync(7) == "Sky")
+        local rows = us:GetUserInfosByUserIdsAsync({7,4,7,8,9})
+        assert(#rows == 2 and rows[1].Id == 7 and rows[2].Id == 4)
+        assert(rows[1].HasVerifiedBadge and rows[1].DisplayName == "Cloud")
+        assert(rows[1].Extra == nil and rows[2].DisplayName == "Local")
+        rows[1].DisplayName = "changed"
+        assert(us:GetUserInfosByUserIdsAsync({7})[1].DisplayName == "Cloud")
+    "#);
+    vm.patch_client_data(json!({"userInfo":{"4":{"Username":"Tester","DisplayName":"New"},"7":null}})).unwrap();
+    run(&mut vm, r#"
+        assert(game.Players.LocalPlayer.DisplayName == "New")
+        assert(#game.UserService:GetUserInfosByUserIdsAsync({7}) == 0)
+        assert(not pcall(function() game.Players:GetNameFromUserIdAsync(7) end))
+    "#);
+    vm.set_client_data_provider(None).unwrap();
+    vm.patch_client_data(json!({"userInfo":null})).unwrap();
+    run(&mut vm, r#"
+        assert(game.Players.LocalPlayer.DisplayName == "Tester")
+        assert(not pcall(function() game.Players:GetUserIdFromNameAsync("Sky") end))
+    "#);
+}
+
+#[test]
 fn provider_resolves_media_events_and_read_only_service_queries() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     vm.patch_client_data(json!({"upcomingEvents":null,"headShapes":null}))

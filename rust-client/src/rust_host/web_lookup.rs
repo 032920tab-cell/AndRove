@@ -428,8 +428,11 @@ fn role_in_group(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua:
 
 // ---------- users ----------
 
-fn name_from_user_id(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<Start> {
+fn name_from_user_id(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<Start> {
     let user = integer(&args, 0, "GetNameFromUserIdAsync", "userId")?;
+    if let Some(row) = super::client_data::user_info(lua, ctx, user) {
+        return Ok(Start::Ready(values(vec![Value::String(lua.create_string(row.username)?)])));
+    }
     Ok(Start::Fetch(
         Request::Get(format!("https://users.roblox.com/v1/users/{user}")),
         Rc::new(|lua, json| {
@@ -439,13 +442,16 @@ fn name_from_user_id(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::
     ))
 }
 
-fn user_id_from_name(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<Start> {
+fn user_id_from_name(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<Start> {
     let name = match args.front() {
         Some(Value::String(s)) => s.to_str()?.trim().to_owned(),
         _ => return Err(err("Argument 1 missing or nil")),
     };
     if name.is_empty() || name.len() > 64 {
         return Err(err("GetUserIdFromNameAsync: invalid user name"));
+    }
+    if let Some(id) = super::client_data::user_id(lua, ctx, &name) {
+        return Ok(Start::Ready(values(vec![Value::Integer(id)])));
     }
     let body = serde_json::json!({"usernames": [name], "excludeBannedUsers": true}).to_string();
     Ok(Start::Fetch(

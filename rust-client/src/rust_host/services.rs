@@ -3954,6 +3954,18 @@ fn policy_service_method(
     Ok(MultiValue::from_vec(vec![Value::Table(info)]))
 }
 
+fn player_display_name(lua: &Lua, ctx: &WorldRef, id: &str, _: &str) -> mlua::Result<Option<Value>> {
+    if let Some(Json::String(display)) = world::stored_property(ctx, id, "DisplayName") {
+        return Ok(Some(Value::String(lua.create_string(display)?)));
+    }
+    if let Some(row) = super::client_data::user_info(lua, ctx, player_user_id(ctx, id)) {
+        return Ok(Some(Value::String(lua.create_string(row.display)?)));
+    }
+    let w = ctx.borrow();
+    let Some(name) = w.nodes.header_name(id) else { return Ok(None) };
+    Ok(Some(Value::String(lua.create_string(name.as_ref())?)))
+}
+
 fn user_service_method(
     lua: &Lua,
     ctx: &WorldRef,
@@ -4023,7 +4035,12 @@ fn user_service_method(
         }
     }
 
-    let mut known_players: HashMap<i64, (String, String, bool)> = HashMap::new();
+    let mut known_players = HashMap::new();
+    for &uid in &requested {
+        if let Some(row) = super::client_data::user_info(lua, ctx, uid) {
+            known_players.insert(uid, (row.username, row.display, row.verified));
+        }
+    }
     let players_service = {
         let world = ctx.borrow();
         world
@@ -4035,7 +4052,7 @@ fn user_service_method(
             .cloned()
             .or_else(|| world.nodes.first_live_id_of_class("Players"))
     };
-    if let Some(players_id) = players_service {
+    if let Some(players_id) = players_service.filter(|_| known_players.len() < requested.len()) {
         for child in world::children(ctx, &players_id) {
             let username = {
                 let world = ctx.borrow();
@@ -4062,6 +4079,9 @@ fn user_service_method(
             else {
                 continue;
             };
+            if !seen_ids.contains(&uid) || known_players.contains_key(&uid) {
+                continue;
+            }
             let display_name = world::get_property(ctx, &child, "DisplayName")
                 .ok()
                 .and_then(|v| v.as_str().filter(|s| !s.is_empty()).map(ToOwned::to_owned))
@@ -9273,6 +9293,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         "GetPolicyInfoForPlayerAsync",
         policy_get_info,
     );
+    world::register_class_keyed_getter(ctx, "Player", "DisplayName", player_display_name);
     world::register_method(
         ctx,
         "UserService",
