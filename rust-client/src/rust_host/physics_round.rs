@@ -412,14 +412,18 @@ impl Sweep {
         }
         // Only fast sets need a second broad phase. Keep the usual endpoint
         // solver as the final pass for stacks and persistent overlap.
-        let budget = if self.rows.len() > 1 || !self.spinning.is_empty() {
+        let stall_budget = if self.rows.len() > 1 || !self.spinning.is_empty() {
             (self.rows.len() * 2).clamp(8, 64)
         } else {
             0
         };
         let duration = remaining;
-        for event in 0..=budget {
-            let pair = if event < budget && self.rows.len() > 1 {
+        // Repeated contacts at one instant must not stall all flights.
+        // Distinct rebounds still need pair checks for the remaining time.
+        let mut stalls = 0;
+        for event in 0..=MAX_FLIGHT_EVENTS {
+            let search = event < MAX_FLIGHT_EVENTS && stalls < stall_budget;
+            let pair = if search && self.rows.len() > 1 {
                 self.earliest(bodies, shapes, ignore, remaining)
             } else {
                 None
@@ -430,7 +434,7 @@ impl Sweep {
             let mut redirected = false;
             let mut wall = None;
             self.fallback.clear();
-            if event < budget && !colliders.is_empty() {
+            if search && !colliders.is_empty() {
                 for &(i, _) in &self.rows {
                     let body = &bodies[i];
                     if self.rotates(i) {
@@ -480,12 +484,13 @@ impl Sweep {
                     }
                 }
             }
+            stalls = if dt <= 1e-9 { stalls + 1 } else { 0 };
             if dt > 0. {
                 for &(i, _) in &self.rows {
                     let body = &mut bodies[i];
                     let rotating = self.rotates(i);
                     if rotating {
-                        let fixed_axis = event == budget || self.fallback.contains(&i);
+                        let fixed_axis = !search || self.fallback.contains(&i);
                         if trace {
                             spin::record(body, duration - remaining, dt, fixed_axis);
                         }
@@ -504,9 +509,7 @@ impl Sweep {
                             }
                         }
                     }
-                    if colliders.is_empty()
-                        || (event < budget && rotating && !self.fallback.contains(&i))
-                    {
+                    if colliders.is_empty() || (search && rotating && !self.fallback.contains(&i)) {
                         if body.free_ball() {
                             integrate_rotation(body, dt);
                         }
@@ -718,6 +721,8 @@ pub(super) fn swept_box(body: &SimulatedAssembly, h: f64) -> bool {
             || dot3(body.lin_vel, body.lin_vel) * h * h >= 0.25 * radius(body).powi(2))
 }
 
+const MAX_FLIGHT_EVENTS: usize = 64;
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn advance(
     ctx: &world::WorldRef,
@@ -736,7 +741,20 @@ pub(super) fn advance(
     }
     // Bound the work for a ball trapped between simultaneous contacts.
     let initially_straight = dot3(body.ang_vel, body.ang_vel) <= 1e-16;
-    for _ in 0..6 {
+    let mut last_remaining = remaining;
+    let mut stalls = 0;
+    for event in 0..MAX_FLIGHT_EVENTS {
+        if event > 0 {
+            stalls = if last_remaining - remaining <= 1e-9 {
+                stalls + 1
+            } else {
+                0
+            };
+            if stalls >= 6 {
+                break;
+            }
+            last_remaining = remaining;
+        }
         if initially_straight
             && remaining > 1e-12
             && (body.compound() || (1..=4).contains(&body.shape))

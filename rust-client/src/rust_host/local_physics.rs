@@ -6977,6 +6977,82 @@ mod tests {
     }
 
     #[test]
+    fn trapped_ball_does_not_stall_unrelated_flights() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local function part(x)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one
+                p.Position=Vector3.new(x,40,0)
+                p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                return p
+            end
+            for _,x in {-1,1} do
+                local wall=part(x)
+                wall.Size=Vector3.new(1,10,10)
+                wall.Anchored=true
+            end
+            local trapped,free=part(0),part(30)
+            trapped.Shape=Enum.PartType.Ball
+            trapped.AssemblyLinearVelocity=Vector3.xAxis*600
+            free.AssemblyLinearVelocity=Vector3.zAxis*240
+            workspace:StepPhysics(1/60,{trapped,free})
+            assert(math.abs(trapped.Position.X)<.001,tostring(trapped.Position))
+            assert(math.abs(free.Position.Z-4)<.001,tostring(free.Position))
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn fast_rebounds_use_the_entire_step_and_still_find_late_pairs() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local props=PhysicalProperties.new(1,0,1)
+            for i=1,4 do
+                local function part(x,z)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.one
+                    p.Position=Vector3.new(x,i*40,z)
+                    p.CustomPhysicalProperties=props
+                    return p
+                end
+                for _,s in {-1,1} do
+                    local wall=part(s*1.5,0)
+                    wall.Size=Vector3.new(1,10,50)
+                    wall.Anchored=true
+                end
+                local ball=part(0,0)
+                ball.Shape=Enum.PartType.Ball
+                ball.AssemblyLinearVelocity=Vector3.new(1200,0,600)
+                local group={ball}
+                local target
+                if i>=3 then
+                    target=part(0,9)
+                    target.Shape=Enum.PartType.Ball
+                    table.insert(group,target)
+                elseif i==2 then
+                    table.insert(group,part(30,0))
+                end
+                local steps=if i==4 then 40 else 1
+                for _=1,steps do workspace:StepPhysics(1/(60*steps),group) end
+                if target then
+                    assert(target.AssemblyLinearVelocity.Magnitude>100,i..": "..tostring(target.AssemblyLinearVelocity))
+                    if i==3 then
+                        pos,vel=target.Position,target.AssemblyLinearVelocity
+                    else
+                        assert((target.Position-pos-40*Vector3.yAxis).Magnitude<.002,tostring(target.Position))
+                        assert((target.AssemblyLinearVelocity-vel).Magnitude<.1,tostring(target.AssemblyLinearVelocity))
+                    end
+                else
+                    assert((ball.Position-Vector3.new(0,i*40,10)).Magnitude<.001,i..": "..tostring(ball.Position))
+                    assert((ball.AssemblyLinearVelocity-Vector3.new(1200,0,600)).Magnitude<.01)
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn ball_rotation_matches_split_steps_across_two_bounces() {
         let (lua, _ctx, _sched) = setup_world(vec![]);
         lua.load(r#"
