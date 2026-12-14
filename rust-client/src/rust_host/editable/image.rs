@@ -4,6 +4,7 @@ use std::io::Read;
 mod projection;
 mod layers;
 mod viewport;
+pub(super) mod wireframe;
 pub(in crate::rust_host) use viewport::{copy_frame, retain_frame, snapshot};
 mod transfer;
 pub(super) use transfer::transfer;

@@ -79,6 +79,7 @@ fn state_is_private_and_copies_arrays() -> Result<()> {
         w:AddLines({v,v*3})
         w:AddPath({v,v*3,v*4},true)
         w:AddText(v,"ok")
+        w:AddText(v,string.char(255,255))
         assert(not pcall(w.AddLines,w,{v}))
         w:Clear()
         w:Destroy()

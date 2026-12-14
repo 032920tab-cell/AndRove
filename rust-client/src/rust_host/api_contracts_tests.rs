@@ -1110,3 +1110,49 @@ fn experience_events_are_scoped_sorted_and_skip_unavailable_rows() -> Result<()>
     assert!(!w.borrow().effects.contains_key("client_ui"));
     Ok(())
 }
+
+#[test]
+fn wireframe_preview_retains_draw_style_and_follows_its_adornee() -> Result<()> {
+    let (lua, _world) = setup()?;
+    lua.load(r#"
+        local camera=Instance.new("Camera",workspace)
+        camera.CFrame=CFrame.new()
+        camera.FieldOfView=90
+        workspace.CurrentCamera=camera
+        local part=Instance.new("Part",workspace)
+        part.CFrame=CFrame.new(0,0,-10)
+        part.Transparency=1
+        local w=Instance.new("WireframeHandleAdornment",workspace)
+        w.Adornee=part
+        w.Thickness=4
+        w.Color3=Color3.new(1,0,0)
+        w:AddLine(p(-2,0,0),p(2,0,0))
+        w.Color3=Color3.new(0,1,0)
+        w:AddPath({p(-2,1,0),p(2,1,0),p(2,2,0)},false)
+        w.Color3=Color3.new(0,0,1)
+        w:AddLines({p(0,-1,0),p(0,-2,0),p(-2,-1,0),p(-2,-2,0)})
+        w:AddText(p(0,3,0),"A",12)
+        w.Thickness=1
+        w.Transparency=1
+        w:AddLine(p(-2,2,0),p(1,2,0))
+        local function shot()
+            local ok,capture=game:GetService("TestService"):CaptureScreenshotAsync("adm")
+            assert(ok)
+            local image=assets:CreateEditableImageAsync(Content.fromObject(capture))
+            return function(x,y)
+                return buffer.tostring(image:ReadPixelsBuffer(v(x,y),v(1,1)))
+            end
+        end
+        local red,green,blue=string.char(255,0,0,255),string.char(0,255,0,255),string.char(0,0,255,255)
+        local pixels=shot()
+        assert(pixels(400,301)==red and pixels(400,304)~=red,"thickness")
+        assert(pixels(400,270)==green and pixels(400,345)==blue,"path and pairs")
+        assert(pixels(399,209)==blue and pixels(400,240)~=blue,"text and transparency")
+        part.CFrame=CFrame.new(4,0,-10)
+        w.Scale=p(1,2,1)
+        local after=shot()
+        assert(after(400,300)~=red and after(520,300)==red and after(520,240)==green)
+        w:Clear()
+        assert(shot()(520,300)~=red)
+    "#).exec()
+}

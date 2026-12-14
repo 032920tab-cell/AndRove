@@ -23,6 +23,7 @@ pub(super) use mesh::wrap::forget_projection;
 mod preview;
 use image::Image;
 pub(super) use image::{copy_frame, retain_frame, snapshot};
+pub(super) use image::wireframe::forget as forget_wireframe;
 pub(super) use preview::project;
 mod mesh;
 use mesh::Mesh;
@@ -518,6 +519,7 @@ fn data_model_content(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> 
     ]))
 }
 pub(super) fn install(ctx: &WorldRef) {
+    image::wireframe::install(ctx);
     mesh::wrap::install(ctx);
     world::register_method(
         ctx,

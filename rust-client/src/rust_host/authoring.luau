@@ -187,31 +187,6 @@ function M.SetUserIdAccessList(o,list)
 end
 function M.GetUserIdAccessList(o) return table.clone(internal(o).ids or {}) end
 
-local function lines(o,points,path,loop)
-    local n=#points
-    assert(n<=16384 and n>=2 and (path or n%2==0),"Invalid point count")
-    for i=1,n do assert(typeof(rawget(points,i))=="Vector3","Expected Vector3 points") end
-    local s=internal(o)
-    local out=s.lines or {}
-    local count=if path then 2*(n-1+(if loop then 1 else 0)) else n
-    assert(#out+count<=32768,"Too many line segments")
-    for i=1,n-1,if path then 1 else 2 do
-        table.insert(out,points[i]); table.insert(out,points[i+1])
-    end
-    if path and loop then table.insert(out,points[n]); table.insert(out,points[1]) end
-    s.lines=out
-end
-function M.AddLine(o,a,b) lines(o,{a,b},false,false) end
-function M.AddLines(o,p) lines(o,p,false,false) end
-function M.AddPath(o,p,loop) lines(o,p,true,loop) end
-function M.AddText(o,point,text,size)
-    local s=internal(o)
-    local labels=s.labels or {}
-    assert(#labels<256 and #text<=1024 and (size or 12)>0,"Invalid label")
-    table.insert(labels,{point,text,size or 12})
-    s.labels=labels
-end
-function M.Clear(o) local s=internal(o); s.lines=nil; s.labels=nil end
 function M.SetPrimaryPart(folder,p)
     assert(p==nil or (is(p,"BasePart") and p:IsDescendantOf(folder)),"Expected a part in the generated folder")
     internal(folder).primary=p

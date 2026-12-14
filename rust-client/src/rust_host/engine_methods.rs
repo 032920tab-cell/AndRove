@@ -687,10 +687,6 @@ pub(super) fn install(ctx: &WorldRef) {
                 "AudioDeviceInput",
                 &["GetUserIdAccessList", "SetUserIdAccessList"],
             ),
-            (
-                "WireframeHandleAdornment",
-                &["AddLine", "AddLines", "AddPath", "AddText", "Clear"],
-            ),
             ("GeneratedFolder", &["SetPrimaryPart"]),
             ("FeatureMatchingTable", &["GetSchema"]),
         ],
@@ -759,6 +755,7 @@ pub(super) fn forget(lua: &Lua, id: &str) {
         active.0.remove(id);
     }
     super::editable::forget_projection(lua, id);
+    super::editable::forget_wireframe(lua, id);
     super::playback::forget_recording(lua, id);
     if lua.app_data_ref::<Stateful>().is_some() {
         if let Ok(objects) = lua.named_registry_value::<Table>(STATE) {

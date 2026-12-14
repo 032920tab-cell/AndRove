@@ -4,13 +4,13 @@
 use super::*;
 use crate::rust_host::{gui, movement, values};
 
-type Rgb = [u8; 3];
-fn color(v: &Json) -> Rgb {
+pub(super) type Rgb = [u8; 3];
+pub(super) fn color(v: &Json) -> Rgb {
     std::array::from_fn(|k| {
         (v["$color3"][k].as_f64().unwrap_or(0.5).clamp(0., 1.) * 255.).round() as u8
     })
 }
-fn fill(dst: &mut Pixels, bounds: [f64; 4], rgb: Rgb, alpha: f64, work: &mut usize) {
+pub(super) fn fill(dst: &mut Pixels, bounds: [f64; 4], rgb: Rgb, alpha: f64, work: &mut usize) {
     let [x, y, w, h] = bounds;
     if alpha <= 0. || w <= 0. || h <= 0. {
         return;
@@ -33,7 +33,7 @@ fn fill(dst: &mut Pixels, bounds: [f64; 4], rgb: Rgb, alpha: f64, work: &mut usi
         }
     }
 }
-fn render(frame: &Json, out: &mut Pixels, ui: bool) {
+fn render(lua: &Lua, ctx: &WorldRef, frame: &Json, out: &mut Pixels, ui: bool) {
     let (width, height) = (out.w as f64, out.h as f64);
     let mut work = out.w * out.h * 16;
     fill(out, [0., 0., width, height], [162, 194, 218], 1., &mut work);
@@ -72,6 +72,14 @@ fn render(frame: &Json, out: &mut Pixels, ui: bool) {
         for (_, rect, c, alpha) in parts {
             fill(out, rect, c, alpha, &mut work);
         }
+        wireframe::render(
+            lua,
+            ctx,
+            out,
+            &camera,
+            focal,
+            height / frame["viewport"][1].as_f64().unwrap_or(height),
+        );
     }
     if !ui {
         return;
@@ -155,7 +163,7 @@ pub(in crate::rust_host) fn snapshot(
             h,
             data: vec![0; n],
         };
-        render(&frame, &mut pixels, ui);
+        render(lua, ctx, &frame, &mut pixels, ui);
         Payload::Image(pixels)
     })
     .ok_or_else(|| err("Capture storage exhausted"))?;
