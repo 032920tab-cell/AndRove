@@ -35,6 +35,68 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn direct_bone_constraint_applies_animated_force_at_the_moving_tip() {
+    run(r#"
+        local bone = Instance.new("Bone",p)
+        bone.CFrame = CFrame.new(1,0,0)
+        bone.Transform = CFrame.new(1,0,0)*CFrame.Angles(0,0,math.pi/2)
+        local f = Instance.new("VectorForce",p)
+        f.Attachment0 = bone
+        f.RelativeTo = Enum.ActuatorRelativeTo.Attachment0
+        f.Force = v(480,0,0)
+        near(bone.WorldPosition,v(1,50,0))
+        near(bone.TransformedWorldCFrame.Position,v(2,50,0))
+        step()
+        near(p.AssemblyLinearVelocity,v(0,1,0))
+        near(p.AssemblyAngularVelocity,v(0,0,3))
+    "#);
+}
+
+#[test]
+fn nested_bone_endpoint_tracks_parent_and_tip_in_physical_socket() {
+    run(r#"
+        p.Anchored = true
+        local q,b = body(12)
+        local base = Instance.new("Bone",p)
+        base.Position = v(2,0,0)
+        base.Transform = CFrame.Angles(0,0,math.pi/2)
+        local tip = Instance.new("Bone",base)
+        tip.Position = v(1,0,0)
+        tip.Transform = CFrame.new(2,0,0)
+        local socket = Instance.new("BallSocketConstraint",workspace)
+        socket.Attachment0,socket.Attachment1 = tip,b
+        step()
+        near(q.Position,v(2,53,0))
+        tip.Transform = CFrame.new(4,0,0)
+        step()
+        near(q.Position,v(2,55,0))
+        near(tip.WorldPosition,v(3,50,0))
+    "#);
+}
+
+#[test]
+fn rigid_bone_endpoint_updates_without_changing_rest_frame() {
+    run(r#"
+        p.Anchored = true
+        local q,b = body(12)
+        local bone = Instance.new("Bone",p)
+        bone.Position = v(3,0,0)
+        local joint = Instance.new("RigidConstraint",workspace)
+        joint.Attachment0,joint.Attachment1 = bone,b
+        step()
+        near(q.Position,v(3,50,0))
+        bone.Transform = CFrame.new(1,2,3)*CFrame.Angles(0,0,math.pi/2)
+        step()
+        near(q.Position,v(4,52,3))
+        near(b.WorldAxis,v(0,1,0))
+        near(bone.WorldPosition,v(3,50,0))
+        bone.Transform = CFrame.identity
+        step()
+        near(q.Position,v(3,50,0))
+    "#);
+}
+
+#[test]
 fn legacy_motor6d_advances_once_per_frame_and_stops_signaling_at_goal() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

@@ -890,6 +890,31 @@ fn internal_simulation_preserves_part_and_derived_notifications() {
 }
 
 #[test]
+fn decoded_bone_track_carries_rigid_socket_across_cached_frames() {
+    let (lua, ctx) = setup();
+    complete(&lua, "test", clip(4.));
+    lua.load(r#"
+        accessory = Instance.new("Part",workspace)
+        accessory.Massless = true
+        local link = Instance.new("RigidConstraint",accessory)
+        link.Attachment0 = bone
+        link.Attachment1 = Instance.new("Attachment",accessory)
+        track:Play(0)
+    "#).exec().unwrap();
+    world::internal_frame(&ctx, || {
+        for _ in 0..3 {
+            step(&lua, &ctx, 0.5);
+            movement::flush_joint_poses(&lua, &ctx).unwrap();
+            lua.load(r#"
+                assert(bone.Transform.X > 0)
+                assert((accessory.Position-bone.TransformedWorldCFrame.Position).Magnitude < .001,
+                    tostring(accessory.Position).." vs "..tostring(bone.TransformedWorldCFrame.Position))
+            "#).exec().unwrap();
+        }
+    });
+}
+
+#[test]
 fn decoded_tracks_drive_motor_and_bone_then_move_parts_at_simulation() {
     let (lua, ctx) = setup();
     complete(&lua, "test", clip(4.));

@@ -3931,7 +3931,7 @@ fn resolve_constraint_endpoint(
     // JointInputs already resolved both parts. Only walk back up the
     // hierarchy when a nested attachment contributes to the local pose.
     let (att_lp, att_lr) = if ctx.borrow().nodes.live_parent_str(att_id).as_deref() == Some(part_id) {
-        read_attachment_offset(ctx, att_id)
+        read_constraint_offset(ctx, att_id, true)
     } else {
         attachment_on_body(ctx, &ctx.borrow(), att_id)?.1
     };
@@ -5439,16 +5439,28 @@ fn read_attachment_offset(ctx: &world::WorldRef, id: &str) -> AttachmentPose {
     })
 }
 
-// Compose the unanimated local frames, from the tip out. Do not subtract
+fn read_constraint_offset(ctx: &world::WorldRef, id: &str, animated: bool) -> AttachmentPose {
+    let rest = read_attachment_offset(ctx, id);
+    if animated && ctx.borrow().nodes.class_name(id) == Some("Bone") {
+        if let Some((p, r)) = read_cframe_prop(ctx, id, "Transform") {
+            return compose_frame(rest.0, rest.1, p, r);
+        }
+    }
+    rest
+}
+
+// Bone endpoints use their transformed pose through the whole chain.
+// Regular attachments keep their WorldCFrame reference. Do not subtract
 // two rounded world positions to recover a small force arm.
 fn attachment_on_body<'a>(
     ctx: &world::WorldRef,
     w: &'a world::World,
     att_id: &str,
 ) -> Option<(std::borrow::Cow<'a, str>, AttachmentPose)> {
-    let mut pose = read_attachment_offset(ctx, att_id);
+    let animated = w.nodes.class_name(att_id) == Some("Bone");
+    let mut pose = read_constraint_offset(ctx, att_id, animated);
     let owner = attachment_owner(w, att_id, |parent| {
-        let (p, r) = read_attachment_offset(ctx, parent);
+        let (p, r) = read_constraint_offset(ctx, parent, animated);
         pose = compose_frame(p, r, pose.0, pose.1);
     })?;
     Some((owner, pose))

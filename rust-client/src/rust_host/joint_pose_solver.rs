@@ -81,7 +81,7 @@ impl Inputs {
         let value = world::get_property(ctx, id, key)?;
         let attachment: Rc<str> = value.as_str()
             .or_else(|| value.get("$ref").and_then(Json::as_str))
-            .ok_or_else(|| err("AnimationConstraint attachment is unavailable"))?.into();
+            .ok_or_else(|| err("joint attachment is unavailable"))?.into();
         if self.cursor.is_some() && id.len() <= CACHE_ID_BYTES && attachment.len() <= CACHE_ID_BYTES {
             if let Some(pair) = self.endpoints.get_mut(id) {
                 pair[slot] = Some(attachment.clone());
@@ -172,13 +172,18 @@ fn socket_frame(ctx: &WorldRef, id: &str, slot: usize, inputs: &mut Inputs) -> m
     let attachment = inputs.attachment(ctx, id, slot)?;
     let mut node = std::borrow::Cow::Borrowed(attachment.as_ref());
     let (mut result, direct) = inputs.offset(ctx, &node)?;
+    // Cache only the rest frame. The endpoint itself may be a Bone whose
+    // animated transform changes without invalidating the attachment cache.
+    if ctx.borrow().nodes.class_name(&node) == Some("Bone") {
+        result = result.mul(frame(ctx, &node, "Transform").unwrap_or_else(|_| Frame::identity()))?;
+    }
     if direct {
         return Ok(result);
     }
     let w = ctx.borrow();
     for _ in 0..256 {
         let parent = w.nodes.live_parent_str(&node)
-            .ok_or_else(|| err("AnimationConstraint has no parent part"))?;
+            .ok_or_else(|| err("joint attachment has no parent part"))?;
         if world::is_a(ctx, &parent, "BasePart") {
             return Ok(result);
         }
@@ -191,7 +196,7 @@ fn socket_frame(ctx: &WorldRef, id: &str, slot: usize, inputs: &mut Inputs) -> m
         }
         node = parent;
     }
-    Err(err("AnimationConstraint attachment chain is too deep"))
+    Err(err("joint attachment chain is too deep"))
 }
 
 pub(super) fn relative(
