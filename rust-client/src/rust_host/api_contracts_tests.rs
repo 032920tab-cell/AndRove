@@ -473,3 +473,32 @@ fn public_catalog_decodes_typed_fields_and_unblocks_all_waiters() -> Result<()> 
     );
     Ok(())
 }
+
+#[test]
+fn screenshot_history_does_not_pile_up_between_lua_gc_cycles() -> Result<()> {
+    let (lua, w) = setup()?;
+    lua.gc_stop();
+    lua.load(
+        r#"
+        local t=game:GetService("TestService")
+        for i=1,24 do
+            local ok,shot=t:CaptureScreenshotAsync()
+            assert(ok,"screenshot "..i.." failed: "..tostring(shot))
+            if i==1 then first=Content.fromObject(shot) end
+            last=Content.fromObject(shot)
+        end
+        assert(not pcall(assets.CreateEditableImageAsync,assets,first))
+        local image=assets:CreateEditableImageAsync(last)
+        assert(image.Size==v(800,600))
+        image:Destroy()
+    "#,
+    )
+    .exec()?;
+    let usage = w.borrow().assets.usage();
+    assert!(
+        usage.0 <= 12 * 1024 * 1024,
+        "unexpected live image bytes {usage:?}"
+    );
+    lua.gc_restart();
+    Ok(())
+}

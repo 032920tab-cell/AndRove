@@ -925,6 +925,11 @@ fn capture_permissions_callbacks_and_preview_pixels() -> Result<()> {
         local sampler=game:GetService("VideoService"):CreateVideoSamplerAsync(Content.fromObject(movie))
         local shot=sampler:GetSamplesAtTimesAsync({.5})[1]
         assert(shot.Time==.5 and assets:CreateEditableImageAsync(shot.Image).Size.X==160)
+        local t=game:GetService("TestService")
+        for i=1,8 do assert(t:CaptureScreenshotAsync()) end
+        assert(assets:CreateEditableImageAsync(shot.Image).Size.X==160)
+        assert(not pcall(assets.CreateEditableImageAsync,assets,Content.fromObject(saved)))
+        assert(not pcall(game:GetService("VideoService").CreateVideoSamplerAsync,game:GetService("VideoService"),Content.fromObject(movie)))
     "#).exec()
 }
 

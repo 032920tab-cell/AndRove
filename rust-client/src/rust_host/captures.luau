@@ -13,16 +13,27 @@ local function nextUri()
     s.next+=1
     return "rbxtemp://capture/"..s.next
 end
+-- The history has a byte limit as well as an item limit. Keep room in
+-- the shared editable budget to read back the most recent capture.
+local MAX_BYTES=12*1024*1024
+local function freeClip(clip)
+    for _,frame in clip.Frames do frame.Captured:Release() end
+end
+local function discard(s,videos)
+    local first=table.remove(s.list,1)
+    videos[first.uri],s.byUri[first.uri],s.gallery[first.uri]=nil,nil,nil
+    if first.image then first.image:Release() else freeClip(first.video) end
+    s.bytes-=first.bytes
+end
 local function retain(s,videos,item)
-    while #s.list>=8 do
-        local first=table.remove(s.list,1)
-        videos[first.uri],s.byUri[first.uri],s.gallery[first.uri]=nil,nil,nil
-    end
+    s.bytes=s.bytes or 0
+    while #s.list>0 and (#s.list>=8 or s.bytes+item.bytes>MAX_BYTES) do discard(s,videos) end
+    s.bytes+=item.bytes
     table.insert(s.list,item)
     s.byUri[item.uri]=item
     if item.video then videos[item.uri]=item.video end
 end
-local function save(kind,uri,image,clip,legacy)
+local function save(kind,uri,image,clip,legacy,bytes)
     local s,videos=storage()
     local data={ClassName=kind.Name.."Capture",CaptureType=kind,LocalId=uri,FilePathString=uri,
         CaptureTime=DateTime.now(),SourcePlaceId=game.PlaceId,SourceUniverseId=game.GameId}
@@ -32,7 +43,7 @@ local function save(kind,uri,image,clip,legacy)
         return self==result and (class==data.ClassName or class=="Capture" or class=="Object")
     end
     result=object(data)
-    retain(s,videos,{uri=uri,image=image,video=clip,object=result,legacy=legacy})
+    retain(s,videos,{uri=uri,image=image,video=clip,object=result,legacy=legacy,bytes=bytes})
     return result
 end
 local function notify(f,...)
@@ -45,13 +56,13 @@ local function still(service,cb,opts,legacy)
     local kind=Enum.CaptureType.Screenshot
     local uri=nextUri()
     fire(service,"CaptureBegan",kind)
-    local ok,pixels=pcall(snapshot,mode==Enum.UICaptureMode.All,1024,uri)
+    local ok,pixels,w,h=pcall(snapshot,mode==Enum.UICaptureMode.All,1024,uri)
     fire(service,"CaptureEnded",kind)
     if not ok then
         if legacy then notify(cb,"") else notify(cb,Enum.ScreenshotCaptureResult.NoSpaceOnDevice,nil) end
         return
     end
-    local capture=save(kind,uri,pixels,nil,legacy)
+    local capture=save(kind,uri,pixels,nil,legacy,w*h*4)
     if legacy then notify(cb,uri) else notify(cb,Enum.ScreenshotCaptureResult.Success,capture) end
 end
 function M.CaptureScreenshot(service,cb) still(service,cb,nil,true) end
@@ -63,7 +74,7 @@ local function begin(service,cb)
     local ok,first,width,height=pcall(snapshot,false,160)
     if not ok then return result.NoSpaceOnDevice end
     running(service,true)
-    s.recording={cb=cb,clip={Width=width,Height=height,Frames={{Time=0,Image=first}},TimeLength=0}}
+    s.recording={cb=cb,clip={Width=width,Height=height,Frames={{Time=0,Captured=first}},TimeLength=0}}
     if service:IsA("CaptureService") then
         fire(service,"CaptureBegan",Enum.CaptureType.Video)
         fire(service,"VideoCaptureInProgress",true,"Script")
@@ -79,7 +90,10 @@ local function finish(service,result)
     local capture
     if result==Enum.VideoCaptureResult.Success or result==Enum.VideoCaptureResult.TimeLimitReached then
         take.clip.TimeLength=math.max(1/60,take.clip.TimeLength)
-        capture=save(Enum.CaptureType.Video,nextUri(),nil,take.clip,false)
+        local clip=take.clip
+        capture=save(Enum.CaptureType.Video,nextUri(),nil,clip,false,clip.Width*clip.Height*4*#clip.Frames)
+    else
+        freeClip(take.clip)
     end
     if service:IsA("CaptureService") then
         fire(service,"CaptureEnded",Enum.CaptureType.Video)
@@ -98,8 +112,8 @@ function M.tick(service,dt)
     if clip.TimeLength-last.Time>=0.25 then
         local ok,frame,w,h=pcall(snapshot,false,160)
         if not ok then finish(service,Enum.VideoCaptureResult.OtherError);return end
-        if w~=clip.Width or h~=clip.Height then finish(service,Enum.VideoCaptureResult.ScreenSizeChanged);return end
-        table.insert(clip.Frames,{Time=clip.TimeLength,Image=frame})
+        if w~=clip.Width or h~=clip.Height then frame:Release();finish(service,Enum.VideoCaptureResult.ScreenSizeChanged);return end
+        table.insert(clip.Frames,{Time=clip.TimeLength,Captured=frame})
     end
 end
 function M.StartVideoCaptureAsync(service,callback,params)
@@ -186,9 +200,9 @@ function M.InternalGetStartPlaceIdAsync(_,universe)
 end
 function M.CaptureScreenshotAsync(service,name,options)
     local uri=nextUri()
-    local ok,pixels=pcall(snapshot,true,1024,uri)
+    local ok,pixels,w,h=pcall(snapshot,true,1024,uri)
     if not ok then return false,pixels end
-    local capture=save(Enum.CaptureType.Screenshot,uri,pixels,nil,false)
+    local capture=save(Enum.CaptureType.Screenshot,uri,pixels,nil,false,w*h*4)
     return true,capture
 end
 function M.StartAudioCaptureAsync(service,name,options)

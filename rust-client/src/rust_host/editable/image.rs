@@ -49,17 +49,15 @@ pub(super) fn create(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Re
     )
 }
 pub(super) fn copy(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<MultiValue> {
-    let mut source=args.front().cloned().unwrap_or(Value::Nil);
-    if let Value::UserData(u)=&source {
-        if let Some(raw)=misc_values::enc_content(u)? {
-            if let Some(uri)=crate::rust_host::reflection::as_address(raw).as_str().filter(|v|v.starts_with("rbxtemp://capture/")) {
-                if let Some(images)=lua.named_registry_value::<Option<Table>>("Rove.Capture.Images")? {
-                    source=images.raw_get(uri)?;
-                }
-            }
-        }
-    }
-    let im = Image(misc_values::local_asset(Some(&source), ctx)?);
+    let uri = match args.front() {
+        Some(Value::UserData(u)) => misc_values::enc_content(u)?
+            .map(crate::rust_host::reflection::as_address),
+        _ => None,
+    };
+    let im = Image(match uri.as_ref().and_then(Json::as_str) {
+        Some(uri) if uri.starts_with("rbxtemp://capture/") => viewport::resolve(lua,uri)?,
+        _ => misc_values::local_asset(args.front(),ctx)?,
+    });
     options(args.get(1))?;
     let copied = im.read(|pixels| {
         Ok(Object::new(ctx, "EditableImage", pixels.data.len(), || {

@@ -92,6 +92,38 @@ fn render(frame: &Json, out: &mut Pixels, ui: bool) {
     }
 }
 const IMAGES: &str = "Rove.Capture.Images";
+
+// Capture storage is charged to the editable budget, not to the Luau heap.
+// A frame must release its strong reference on eviction even when the VM is
+// between collections. Content explicitly requested by callers owns its copy
+// of the reference, and remains readable after the capture rolls off.
+struct Frame(Option<Object>);
+impl mlua::UserData for Frame {
+    fn add_methods<M: mlua::UserDataMethods<Self>>(m: &mut M) {
+        m.add_method_mut("Release", |_, frame, ()| {
+            frame.0 = None;
+            Ok(())
+        });
+        m.add_method("Content", |lua, frame, ()| match frame.0.as_ref() {
+            Some(image) => values::from_json(
+                lua,
+                &json!({"$content":{"source_type":3,"object_id":image.id()}}),
+            ),
+            None => Ok(Value::Nil),
+        });
+    }
+}
+pub(super) fn resolve(lua: &Lua, uri: &str) -> Result<Object> {
+    if let Some(images) = lua.named_registry_value::<Option<Table>>(IMAGES)? {
+        if let Some(frame) = images.raw_get::<Option<mlua::AnyUserData>>(uri)? {
+            if let Some(image) = frame.borrow::<Frame>()?.0.as_ref() {
+                return Ok(image.clone());
+            }
+        }
+    }
+    Err(err("Capture is no longer available"))
+}
+
 pub(in crate::rust_host) fn snapshot(
     lua: &Lua,
     ctx: &WorldRef,
@@ -117,8 +149,7 @@ pub(in crate::rust_host) fn snapshot(
         Payload::Image(pixels)
     })
     .ok_or_else(|| err("Capture storage exhausted"))?;
-    let tag = json!({"$content":{"source_type":3,"object_id":image.id()}});
-    let saved = values::from_json(lua, &tag)?;
+    let saved = Value::UserData(lua.create_userdata(Frame(Some(image)))?);
     if let Some(uri) = uri {
         let images = match lua.named_registry_value::<Option<Table>>(IMAGES)? {
             Some(t) => t,

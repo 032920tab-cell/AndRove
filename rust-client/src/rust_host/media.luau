@@ -144,6 +144,7 @@ function M.GetWaveformAsync(o,range,count)
     return result
 end
 local function frameContent(clip,frame)
+    if frame.Captured then return frame.Captured:Content() end
     if frame.Image then return frame.Image end
     local assets=game:GetService("AssetService")
     local size=Vector2.new(clip.Width,clip.Height)
