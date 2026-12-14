@@ -978,6 +978,25 @@ fn destroyed_animation_target_rejects_the_batch_before_commit() {
 }
 
 #[test]
+fn duplicate_targets_are_rejected_before_any_transform_is_written() {
+    let (lua, ctx) = setup();
+    let joint = world::instance_id(&lua.globals().get::<Value>("joint").unwrap()).unwrap();
+    let bone = world::instance_id(&lua.globals().get::<Value>("bone").unwrap()).unwrap();
+    let mut pose = identity();
+    pose.position[0] = 5.;
+    for ids in [[&joint, &joint, &bone], [&joint, &bone, &joint], [&bone, &joint, &joint]] {
+        let targets = ids.map(|id| (id.clone(), pose.clone()));
+        let error = world::internal_frame(&ctx, || {
+            movement::apply_animation_poses(&lua, &ctx, &targets, &[])
+        }).unwrap_err();
+        assert!(error.to_string().contains("duplicate animation target"));
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load("assert(joint.Transform.X==0 and bone.Transform.X==0 and arm.Position.X==4)")
+            .exec().unwrap();
+    }
+}
+
+#[test]
 fn malformed_target_cannot_partially_update_a_rig() {
     let (lua, ctx) = setup();
     let joint = world::instance_id(&lua.globals().get::<Value>("joint").unwrap()).unwrap();

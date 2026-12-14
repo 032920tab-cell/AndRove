@@ -25,11 +25,17 @@ pub(crate) fn apply(
     let mut frames = Vec::new();
     let mut writes = Vec::new();
     let mut motors = Vec::new();
-    let mut seen = HashSet::<&str, foldhash::fast::RandomState>::with_capacity_and_hasher(
-        targets.len(), Default::default(),
-    );
+    // A normal playback plan comes from a sorted map. Strictly
+    // increasing IDs prove uniqueness without building a second index.
+    // Releases or finger controls can be unsorted; check those in order
+    // to keep validation errors and the order of changes identical.
+    let ordered = targets.windows(2).all(|pair| pair[0].0 < pair[1].0);
+    let mut seen = HashSet::<&str, foldhash::fast::RandomState>::default();
+    if !ordered {
+        seen.reserve(targets.len());
+    }
     for (id, cf) in targets {
-        if !seen.insert(id) {
+        if !ordered && !seen.insert(id) {
             return Err(err("duplicate animation target"));
         }
         let (class, data) = world::live_class_and_data(&w, id)

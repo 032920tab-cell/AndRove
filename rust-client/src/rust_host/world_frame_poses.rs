@@ -221,11 +221,11 @@ fn commit(
         return fallback(ctx, target, poses);
     }
     let mut changed = Vec::with_capacity(if notify { poses.len() } else { 0 });
-    let mut seen =
-        std::collections::HashSet::<&str, foldhash::fast::RandomState>::with_capacity_and_hasher(
-            poses.len(),
-            Default::default(),
-        );
+    let ordered = poses.windows(2).all(|pair| pair[0].id < pair[1].id);
+    let mut seen = std::collections::HashSet::<&str, foldhash::fast::RandomState>::default();
+    if !ordered {
+        seen.reserve(poses.len());
+    }
     let mut aliases = Vec::new();
     if target == PoseTarget::Part {
         aliases.reserve(poses.len());
@@ -236,7 +236,7 @@ fn commit(
         bytes = bytes.saturating_add((p.id.len() + 1040).saturating_mul(keys.len()));
         let entry = w.nodes.entry(&p.id);
         if bytes > 8 * 1024 * 1024
-            || !seen.insert(&p.id)
+            || (!ordered && !seen.insert(&p.id))
             || !p
                 .position
                 .iter()
