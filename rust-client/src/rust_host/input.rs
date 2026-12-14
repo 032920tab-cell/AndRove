@@ -866,6 +866,9 @@ fn action_with_origin(
             super::signals::fire(lua, ctx, &sid, touch_signal, touch_args)?;
         }
         if matches!(input_type.as_str(), "MouseButton1" | "MouseMovement" | "Touch" | "Focus") {
+            if let Err(error) = super::engine_methods::ui_pointer(lua,ctx,&input_type,&state_name,&id,&event) {
+                let _ = super::source_helpers::engine_warning(lua,ctx,&format!("UIDragDetector: {error}"));
+            }
             if let Err(error) = drag::dispatch(lua, ctx, &input_type, &state_name, &id, &event) {
                 let _ = super::source_helpers::engine_warning(lua, ctx, &format!("DragDetector: {error}"));
             }
@@ -873,6 +876,9 @@ fn action_with_origin(
         let ready = (controller.is_some() || input_type == "Keyboard")
             && event.get("processed").and_then(Json::as_bool) != Some(true)
             && ctx.borrow().focused_textbox.is_none();
+        if !synthetic && (controller.is_some() || input_type=="Keyboard") && state_name!="Change" {
+            super::engine_methods::activate(lua,ctx,&input_type,&key,&state_name,ready)?;
+        }
         if let Some((slot, _)) = controller {
             if ready && state(lua)?.borrow().navigation_gamepads & (1 << slot) != 0 {
                 if let Some(direction) = stick_direction {
@@ -3760,6 +3766,9 @@ fn mouse_property(lua: &Lua, c: &WorldRef, i: &str, k: &str) -> mlua::Result<Opt
 }
 
 pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    for (key,kind) in [("GetDeviceAcceleration","Accelerometer"),("GetDeviceGravity","Accelerometer"),("GetDeviceRotation","Gyro")] {
+        world::register_method_closure(ctx,"UserInputService",key,move |lua,ctx,_,_| sensor(lua,ctx,key,kind));
+    }
     drag::install(ctx);
     let mut initial = InputState {
         window_focused: ctx
@@ -4335,4 +4344,42 @@ pub fn update_capabilities(lua: &Lua, patch: &Json) -> mlua::Result<()> {
         world::emit_property_changed_direct(lua, &ctx, &service, key)?;
     }
     Ok(())
+}
+
+// Reuse a stable InputObject per sensor. No desktop sensor is polled.
+fn sensor(lua:&Lua,ctx:&WorldRef,key:&str,kind:&str)->mlua::Result<MultiValue>{
+    let id=format!("__sensor_{key}");
+    let sample=ctx.borrow().snapshot["client_api"]["sensors"][key].clone();
+    let vector=|name:&str| -> mlua::Result<Json> {
+        let Some(v)=sample.get(name) else{return Ok(json!({"$vector3":[0,0,0]}))};
+        check_vector(v,3,name)?;
+        Ok(json!({"$vector3":v}))
+    };
+    let props=json!({
+        "UserInputType":enum_json_lua(lua,"UserInputType",kind)?,
+        "UserInputState":enum_json_lua(lua,"UserInputState","Change")?,
+        "KeyCode":enum_json_lua(lua,"KeyCode","None")?,
+        "Position":vector("position")?,"Delta":vector("delta")?
+    });
+    let mut w=ctx.borrow_mut();
+    if let Some(node)=w.nodes.get_mut(&id) {
+        if node.class_name!="InputObject" || node.server_owned {return Err(mlua::Error::runtime("Input object unavailable"))}
+        node.properties=props.as_object().cloned().unwrap_or_default().into();
+    } else {
+        w.nodes.insert(id.clone(),Node{
+            id:id.clone(),class_name:"InputObject".into(),name:"InputObject".into(),
+            parent:None,destroyed:false,parent_locked:true,server_owned:false,received_creation_complete:false,
+            attributes_known:true,collection_tags_known:true,projected:None,
+            data:world::NodeData{properties:props.as_object().cloned().unwrap_or_default().into(),local_overrides:Default::default(),
+                attributes:Default::default(),revisions:Default::default(),local_revision:0,collection_tags:Default::default()}.pack(),
+        });
+    }
+    drop(w);
+    let mut result=MultiValue::from_vec(vec![world::instance(lua,ctx,&id)?]);
+    if kind=="Gyro"{
+        let cf=if let Some(raw)=sample.get("rotation"){super::movement::cframe_from_json_lenient(raw)?}
+            else{super::cframe::CFrameValue::new([0.;3],super::cframe::IDENTITY_ROT)};
+        result.push_back(Value::UserData(super::cframe::new_userdata(lua,cf)?));
+    }
+    Ok(result)
 }

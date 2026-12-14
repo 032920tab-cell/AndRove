@@ -786,3 +786,72 @@ fn media_timelines_sample_pause_and_signal_completion() -> Result<()> {
     )
     .exec()
 }
+
+#[test]
+fn drag_style_constraints_sensor_payloads_and_local_button_input() -> Result<()> {
+    use crate::rust_host::input;
+    use serde_json::json;
+    let (lua, w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    w.borrow_mut().snapshot["client_api"] =
+        json!({"sensors":{"GetDeviceGravity":{"position":[0,-1,0]}}});
+    lua.load(r#"
+        u=game:GetService("UserInputService")
+        local g=u:GetDeviceGravity()
+        assert(g==u:GetDeviceGravity() and g.Position==p(0,-1,0))
+        local gyro,cf=u:GetDeviceRotation()
+        assert(gyro.UserInputType==Enum.UserInputType.Gyro and cf==CFrame.identity)
+        assert(u:GetDeviceAcceleration().Position==Vector3.zero)
+        assert(u:CreateVirtualInput()==nil)
+        local actions=game:GetService("ContextActionService")
+        assert(not pcall(actions.BindActivate,actions,Enum.UserInputType.MouseMovement,Enum.KeyCode.Q))
+        actions:BindActivate(Enum.UserInputType.Keyboard,Enum.KeyCode.E,Enum.KeyCode.Q)
+        actions:UnbindActivate(Enum.UserInputType.Keyboard,Enum.KeyCode.Q)
+        layer=Instance.new("ScreenGui",game.Players.LocalPlayer.PlayerGui)
+        layer.IgnoreGuiInset=true
+        button=Instance.new("TextButton",layer)
+        button.Size=UDim2.fromOffset(160,140)
+        detector=Instance.new("UIDragDetector",button)
+        detector.DragStyle=Enum.UIDragDetectorDragStyle.Scriptable
+        detector:SetDragStyleFunction(function(p) return UDim2.fromOffset(p.X,p.Y),5 end)
+        detector:AddConstraintFunction(5,function(p,r) return p+UDim2.fromOffset(1,0),r*2 end)
+        connection=detector:AddConstraintFunction(1,function(p,r) return p+UDim2.fromOffset(2,0),r+1 end)
+        clicks=0
+        button.MouseButton1Click:Connect(function() clicks+=1 end)
+    "#).exec()?;
+    let layer = super::world::instance_id(&lua.globals().get::<mlua::Value>("layer")?).unwrap();
+    w.borrow_mut().snapshot["client_api"]["virtualInputRoot"] = json!({"$ref":layer});
+    input::update_capabilities(&lua, &json!({"MouseEnabled":true,"KeyboardEnabled":true}))?;
+    lua.load(
+        r#"
+        local localInput=u:CreateVirtualInput()
+        localInput:SendMouseButton(v(50,80),Enum.UserInputType.MouseButton1,true,1)
+        localInput:SendMouseButton(v(50,80),Enum.UserInputType.MouseButton1,false,1)
+    "#,
+    )
+    .exec()?;
+    tick(&lua, &s);
+    input::action(
+        &lua,
+        &w,
+        &json!([
+            {"input_type":"MouseButton1","phase":"begin","position":[50,80,0]},
+            {"input_type":"MouseMovement","phase":"change","position":[70,90,0]}
+        ]),
+    )?;
+    lua.load(r#"
+        assert(clicks==1)
+        assert(button.Position==UDim2.fromOffset(73,90) and button.Rotation==11,tostring(button.Position))
+        connection:Disconnect()
+    "#).exec()?;
+    input::action(
+        &lua,
+        &w,
+        &json!([
+            {"input_type":"MouseMovement","phase":"change","position":[72,95,0]},
+            {"input_type":"MouseButton1","phase":"end","position":[72,95,0]}
+        ]),
+    )?;
+    lua.load("assert(button.Position==UDim2.fromOffset(73,95) and button.Rotation==10)")
+        .exec()
+}

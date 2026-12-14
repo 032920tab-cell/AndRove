@@ -87,6 +87,16 @@ fn generate(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<Valu
 }
 
 pub(super) fn install(ctx: &WorldRef) {
+    interaction::install(ctx);
+    local_methods(
+        ctx,
+        "Rove.InterfaceInput",
+        include_str!("interface_input.luau"),
+        &[
+            ("UserInputService", &["CreateVirtualInput"]),
+            ("ContextActionService", &["BindActivate", "UnbindActivate"]),
+        ],
+    );
     local_methods(
         ctx,
         "Rove.Media",
@@ -641,6 +651,7 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
         facts::output(lua, ctx)?,
         lua.create_function(make_pages)?,
         active,
+        interaction::constrain(lua, ctx)?,
     ))?;
     lua.set_named_registry_value(slot, &table)?;
     Ok(table)
@@ -649,3 +660,7 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
 #[cfg(test)]
 #[path = "engine_methods_tests.rs"]
 mod tests;
+
+#[path = "interface_input.rs"]
+mod interaction;
+pub(super) use interaction::{activate, ui_pointer};
