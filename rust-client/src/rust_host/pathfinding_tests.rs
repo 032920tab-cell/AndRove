@@ -50,6 +50,44 @@ fn setup() -> (Lua, WorldRef, Rc<RefCell<Scheduler>>) {
 }
 
 #[test]
+fn enclosed_mesh_volume_blocks_routes_and_modifier_costs() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=Vector3.new(50,1,40)
+        floor.Position=Vector3.new(0,-.5,0)
+        local block=Instance.new("Part")
+        block.Size=Vector3.new(80,80,80)
+        local mesh=game:GetService("GeometryService"):BakeToMeshAsync(block)
+        mesh.Anchored=true
+        mesh.Parent=workspace
+        local function route(cost)
+            local path=game:GetService("PathfindingService"):CreatePath({
+                AgentCanJump=false,Costs={Restricted=cost}
+            })
+            path:ComputeAsync(Vector3.new(-12,2,0),Vector3.new(12,2,0))
+            return path
+        end
+        -- The top is within endpoint snap range, but the floor inside isn't usable.
+        local roof=route(1)
+        assert(roof.Status==Enum.PathStatus.Success,"reachable roof")
+        for _,wp in roof:GetWaypoints() do assert(math.abs(wp.Position.Y-40)<.01,"inside solid") end
+        mesh.Size=Vector3.one*180
+        assert(route(1).Status==Enum.PathStatus.NoPath,"roof beyond snap range")
+        local modifier=Instance.new("PathfindingModifier",mesh)
+        modifier.PassThrough=true
+        modifier.Label="Restricted"
+        assert(route(math.huge).Status==Enum.PathStatus.NoPath,"inside forbidden zone")
+        local clear=route(1)
+        assert(clear.Status==Enum.PathStatus.Success,"pass through")
+        assert(clear:GetWaypoints()[2].Label=="Restricted","interior label")
+        mesh.Position=Vector3.new(0,200,0)
+        assert(route(math.huge).Status==Enum.PathStatus.Success,"moved away")
+    "#).exec()
+}
+
+#[test]
 fn mesh_door_clearance_follows_agent_size_and_pose() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(r#"

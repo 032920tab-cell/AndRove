@@ -557,8 +557,10 @@ impl Body {
                 // Odd/even containment preserves cavities and disconnected
                 // shells. Three directions avoid an edge-aligned parity ray.
                 let mut inside = 0;
-                for axis in [[1., 0.371, 0.529], [0.193, 1., 0.617], [0.419, 0.283, 1.]] {
-                    let mut hits = Vec::new();
+                let mut hits = Vec::new();
+                let axes = [[1., 0.371, 0.529], [0.193, 1., 0.617], [0.419, 0.283, 1.]];
+                for (i, axis) in axes.into_iter().enumerate() {
+                    hits.clear();
                     charge(work, m.faces.len())?;
                     for face in m.faces.iter() {
                         if let Some((t, _)) = ray_triangle(
@@ -578,6 +580,10 @@ impl Body {
                     hits.sort_by(f64::total_cmp);
                     hits.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.));
                     inside += usize::from(hits.len() % 2 == 1);
+                    // Only cast a third ray to break a split vote.
+                    if i == 1 && inside != 1 {
+                        return Ok(inside == 2);
+                    }
                 }
                 Ok(inside >= 2)
             }
@@ -889,6 +895,14 @@ impl FixedGeometry {
         Ok((!matches!(body.geometry, Geometry::Primitive(_))).then_some(Self(body)))
     }
 
+    pub(in crate::rust_host) fn closed_shell(&self) -> bool {
+        matches!(&self.0.geometry, Geometry::Mesh(m) if m.closed)
+    }
+
+    pub(in crate::rust_host) fn interior(&self, point: V3) -> bool {
+        self.0.contains(point, &mut 0).unwrap_or(true)
+    }
+
     pub(in crate::rust_host) fn navigation_pieces(&self)
         -> impl ExactSizeIterator<Item=(V3,V3,Option<[V3;3]>)> + '_ {
         (0..self.0.piece_count()).map(|i| {
@@ -913,13 +927,16 @@ impl FixedGeometry {
         Some((cast(bounds.low[1]-1.,1.)?,cast(bounds.high[1]+1.,-1.)?))
     }
 
-    pub(in crate::rust_host) fn hull_clearance_blocked(&self, index:usize, x:f64,z:f64,
+    pub(in crate::rust_host) fn clearance_blocked(&self, index:Option<usize>, x:f64,z:f64,
         radius:f64, low:f64, high:f64) -> bool {
         // Primitive cylinders extend along local X. Rotate X onto world Y.
         let frame = CFrameValue::new([x,(low+high)*0.5,z],[0.,-1.,0.,1.,0.,0.,0.,0.,1.]);
         let agent = Body::primitive(frame,[(high-low)*0.5,radius,radius],2);
-        piece_distance(agent.piece(0),self.0.piece(index),&mut 0)
-            .map_or(true, |d| d <= CONTACT_EPS)
+        match index {
+            Some(i) => piece_distance(agent.piece(0),self.0.piece(i),&mut 0)
+                .map_or(true, |d| d <= CONTACT_EPS),
+            None => overlap(&agent,&self.0,0.,&mut 0).unwrap_or(true),
+        }
     }
 
     pub(in crate::rust_host) fn camera_distance(&self, origin: V3, direction: V3,

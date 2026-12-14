@@ -459,6 +459,10 @@ impl Bounds {
 
 #[derive(Clone)]
 enum ShapeGeometry {
+    // Triangles supply the walkable surfaces. The shell only rejects
+    // samples inside solid material; it must not invent a new floor.
+    Interior(std::rc::Rc<super::geometry::FixedGeometry>),
+    MeshZone(std::rc::Rc<super::geometry::FixedGeometry>),
     Hull {
         mesh: std::rc::Rc<super::geometry::FixedGeometry>,
         index: usize,
@@ -797,6 +801,7 @@ impl ShapeGeometry {
     /// Exact vertical interval `[y_bottom, y_top]` where `(x, *, z)` lies inside this shape.
     fn vertical_span_at(&self, x: f64, z: f64) -> Option<(f64, f64)> {
         match self {
+            Self::Interior(_) | Self::MeshZone(_) => None,
             Self::Hull { mesh, index } => mesh.hull_column(*index,x,z),
             Self::AxisAlignedYBox {
                 center,
@@ -952,7 +957,9 @@ impl ShapeGeometry {
             return false;
         }
         match self {
-            Self::Hull { mesh, index } => mesh.hull_clearance_blocked(*index,cx,cz,radius,y_lo,y_hi),
+            Self::Interior(mesh) => mesh.interior([cx,(y_lo+y_hi)*0.5,cz]),
+            Self::MeshZone(mesh) => mesh.clearance_blocked(None,cx,cz,radius,y_lo,y_hi),
+            Self::Hull { mesh, index } => mesh.clearance_blocked(Some(*index),cx,cz,radius,y_lo,y_hi),
             Self::AxisAlignedYBox {
                 center,
                 rot_xz,
@@ -1481,12 +1488,26 @@ impl NavWorld {
             if super::geometry::fixed_mesh(&world,id) {
                 if let Ok(Some(mesh)) = super::geometry::FixedGeometry::query_mesh(ctx,id,&mut mesh_work) {
                     let mesh = std::rc::Rc::new(mesh);
-                    let zone = pass_through || !can_collide;
-                    if zone && label.is_empty() && cost_mult == 1. { continue; }
-                    let remaining = MAX_OBSTACLES_IN_QUERY - if zone { zones.len() } else { solids.len() };
+                    if pass_through || !can_collide {
+                        // A modifier applies once even when the agent touches
+                        // several faces or convex pieces of the same part.
+                        if (!label.is_empty() || cost_mult != 1.) && zones.len() < MAX_OBSTACLES_IN_QUERY {
+                            zones.push(ModifierZone {
+                                bounds, geom: ShapeGeometry::MeshZone(mesh), cost_mult, label,
+                            });
+                        }
+                        continue;
+                    }
+                    let remaining = MAX_OBSTACLES_IN_QUERY - solids.len();
                     // Never truncate an obstacle halfway through a wall.
                     // Retain its conservative box if the pieces cannot fit.
-                    if mesh.navigation_pieces().len() <= remaining {
+                    if mesh.navigation_pieces().len() + usize::from(mesh.closed_shell()) <= remaining {
+                        if mesh.closed_shell() {
+                            solids.push(SolidObstacle {
+                                bounds, geom: ShapeGeometry::Interior(mesh.clone()),
+                                cost_mult: 1., label: String::new(), is_truss: false,
+                            });
+                        }
                         for (index,(low,high,triangle)) in mesh.navigation_pieces().enumerate() {
                             let bounds = Bounds { low,high };
                             if !bounds.overlaps(&expanded_bounds) { continue; }
@@ -1494,11 +1515,7 @@ impl NavWorld {
                                 Some(pts) => ShapeGeometry::Triangle { pts },
                                 None => ShapeGeometry::Hull { mesh:mesh.clone(),index },
                             };
-                            if zone {
-                                zones.push(ModifierZone { bounds,geom,cost_mult,label:label.clone() });
-                            } else {
-                                solids.push(SolidObstacle { bounds,geom,cost_mult,label:label.clone(),is_truss:false });
-                            }
+                            solids.push(SolidObstacle { bounds,geom,cost_mult,label:label.clone(),is_truss:false });
                         }
                         continue;
                     }
@@ -1825,6 +1842,10 @@ impl NavWorld {
                 && z >= obs.bounds.low[2] - 1e-4
                 && z <= obs.bounds.high[2] + 1e-4
             {
+                if let ShapeGeometry::Interior(mesh) = &obs.geom {
+                    if mesh.interior([x, floor_y+0.08, z]) { return None; }
+                    continue;
+                }
                 if let Some((y_bot, y_top)) = obs.geom.vertical_span_at(x, z) {
                     // Reject if center `(x, z)` is embedded inside this solid above `floor_y + 0.08`.
                     if y_top > floor_y + 0.08 && y_bot < head_y - 0.02 {
