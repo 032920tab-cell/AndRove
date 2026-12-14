@@ -68,6 +68,11 @@ pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
             }
             let value = {
                 let w = ctx.borrow();
+                // A UI testing root alone must not opt a connected game
+                // into virtual input. Require the offline host as well.
+                if topic == "virtualInputRoot" && w.snapshot["offline_sandbox"] != true {
+                    return Ok(Value::Nil);
+                }
                 let mut slot = w.snapshot.get("client_api").and_then(|t| t.get(&topic));
                 for k in [a, b].into_iter().flatten() {
                     if k.len() > 512 {

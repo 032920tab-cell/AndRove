@@ -144,7 +144,8 @@ function M.CreateVirtualInput()
     local data={ClassName="VirtualInput"}
     local result,pos,down=nil,Vector2.zero,{}
     local function check(self)
-        assert(self==result and target.Enabled and target:IsDescendantOf(game:GetService("Players").LocalPlayer.PlayerGui),"Target unavailable")
+        assert(self==result and read("virtualInputRoot")==target and owned(target)
+            and target.Enabled and target:IsDescendantOf(game:GetService("Players").LocalPlayer.PlayerGui),"Target unavailable")
     end
     local function hit(at)
         assert(typeof(at)=="Vector2","Expected Vector2")

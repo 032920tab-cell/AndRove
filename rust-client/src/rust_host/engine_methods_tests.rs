@@ -858,16 +858,20 @@ fn drag_style_constraints_sensor_payloads_and_local_button_input() -> Result<()>
     "#).exec()?;
     let layer = super::world::instance_id(&lua.globals().get::<mlua::Value>("layer")?).unwrap();
     w.borrow_mut().snapshot["client_api"]["virtualInputRoot"] = json!({"$ref":layer});
+    lua.load("assert(u:CreateVirtualInput()==nil)").exec()?;
+    w.borrow_mut().snapshot["offline_sandbox"] = json!(true);
     input::update_capabilities(&lua, &json!({"MouseEnabled":true,"KeyboardEnabled":true}))?;
     lua.load(
         r#"
-        local localInput=u:CreateVirtualInput()
+        localInput=u:CreateVirtualInput()
         localInput:SendMouseButton(v(50,80),Enum.UserInputType.MouseButton1,true,1)
         localInput:SendMouseButton(v(50,80),Enum.UserInputType.MouseButton1,false,1)
     "#,
     )
     .exec()?;
     tick(&lua, &s);
+    w.borrow_mut().snapshot["offline_sandbox"] = json!(false);
+    lua.load("assert(not pcall(localInput.SendMousePosition,localInput,v(50,80)))").exec()?;
     input::action(
         &lua,
         &w,
