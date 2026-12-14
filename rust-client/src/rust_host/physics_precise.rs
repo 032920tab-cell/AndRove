@@ -201,23 +201,42 @@ pub(super) fn dynamic(a: &SimulatedAssembly, b: &SimulatedAssembly) -> bool {
     geometry::primitives_overlap(&moving(a), &moving(b)).unwrap_or(true)
 }
 
-pub(super) fn ball_cast(
+pub(super) fn fixed_cast(
     ctx: &world::WorldRef,
     scene: &Scene,
     body: &SimulatedAssembly,
     col: &StaticCollider,
     dir: [f64; 3],
     distance: f64,
-) -> Option<(f64, [f64; 3], f64)> {
-    let mut ball = moving(body);
+) -> Option<(f64, summaries::Face, f64)> {
+    let mut solid = moving(body);
     let mesh = scene.mesh(ctx, col);
     let target = if mesh.is_none() {
         Some(posed(ctx, &col.id, col.shape, col.bounds)?)
     } else {
         None
     };
-    if let Some(other) = target.as_ref().filter(|s| s.shape <= 1) {
-        return round::cast_simple(body, other, dir, distance);
+    if let Some(other) = target.as_ref() {
+        if body.shape == 1 && other.shape == 1 {
+            return box_contact::fixed(body, other, dir, distance);
+        }
+        if body.shape == 0 && other.shape <= 1 {
+            let (d, normal, depth) = round::cast_simple(body, other, dir, distance)?;
+            let [x, y, z] = body.collision_half();
+            let point = sub3(
+                add3(body.pos, scale3(dir, d)),
+                scale3(normal, x.min(y).min(z) - depth),
+            );
+            return Some((
+                d,
+                summaries::Face {
+                    normal,
+                    point,
+                    area: 0.,
+                },
+                depth,
+            ));
+        }
     }
     let cast = |from: &Solid, limit| {
         if let Some(mesh) = &mesh {
@@ -229,12 +248,20 @@ pub(super) fn ball_cast(
     // A convex cast starting on the boundary can return a zero normal.
     // Retry from behind the contact to distinguish sliding from impact.
     for retreat in [0., 1e-3, 0.05, 0.35] {
-        ball.position = sub3(body.pos, scale3(dir, retreat));
-        match cast(&ball, distance + retreat) {
-            Ok(Some((d, _, n))) if n != [0.; 3] => {
+        solid.position = sub3(body.pos, scale3(dir, retreat));
+        match cast(&solid, distance + retreat) {
+            Ok(Some((d, point, n))) if n != [0.; 3] => {
                 let travel = d - retreat;
                 let depth = (-travel).max(0.) * -dot3(n, dir);
-                return (dot3(n, dir) < -1e-7).then_some((travel.max(0.), n, depth));
+                return (dot3(n, dir) < -1e-7).then_some((
+                    travel.max(0.),
+                    summaries::Face {
+                        normal: n,
+                        point,
+                        area: 0.,
+                    },
+                    depth,
+                ));
             }
             Ok(None) => return None,
             _ => {}

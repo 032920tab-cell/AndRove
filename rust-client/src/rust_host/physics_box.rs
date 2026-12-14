@@ -11,13 +11,16 @@ struct BoxPose {
 
 impl BoxPose {
     fn new(b: &SimulatedAssembly) -> Self {
+        Self::from_frame(b.pos, b.rot, b.collision_half())
+    }
+    fn from_frame(center: V, rot: [f64; 9], half: V) -> Self {
         // Input CFrames are stored at float precision. Normalize the basis
         // as a whole so parallel faces agree on their support plane.
-        let r = &orthonormalize(b.rot);
+        let r = &orthonormalize(rot);
         Self {
-            center: b.pos,
+            center,
             axes: [col0(r), col1(r), [r[2], r[5], r[8]]].map(normalize3),
-            half: b.collision_half(),
+            half,
         }
     }
     fn radius(&self, n: V) -> f64 {
@@ -155,13 +158,51 @@ pub(super) fn impact(
 ) -> Option<f64> {
     let a = BoxPose::new(left);
     let b = BoxPose::new(right);
-    let delta = sub3(a.center, b.center);
     let velocity = sub3(left.lin_vel, right.lin_vel);
+    let enter = entry(&a, &b, velocity, limit)?;
+    if enter < -1e-10 || enter > limit {
+        return None;
+    }
+    if enter <= 1e-10 {
+        let (face, _) = contact(left, right)?;
+        let at = |body: &SimulatedAssembly| {
+            add3(
+                body.lin_vel,
+                cross3(body.ang_vel, sub3(face.point, body.pos)),
+            )
+        };
+        if dot3(sub3(at(left), at(right)), face.normal) >= -1e-8 {
+            return None;
+        }
+    }
+    Some(enter.max(0.))
+}
+
+pub(super) fn fixed(
+    body: &SimulatedAssembly,
+    target: &geometry::PosedPrimitive,
+    dir: V,
+    limit: f64,
+) -> Option<(f64, summaries::Face, f64)> {
+    let mut a = BoxPose::new(body);
+    let b = BoxPose::from_frame(target.position, target.rotation, scale3(target.size, 0.5));
+    let travel = entry(&a, &b, dir, limit + 1e-7)?.max(0.);
+    a.center = add3(a.center, scale3(dir, travel));
+    let (mut face, depth) = oriented_contact(a, b)?;
+    if dot3(face.normal, dir) >= -1e-8 || depth > 0.35 {
+        return None;
+    }
+    face.point = add3(face.point, scale3(face.normal, depth * 0.5));
+    Some((travel, face, depth.max(0.)))
+}
+
+fn entry(a: &BoxPose, b: &BoxPose, velocity: V, limit: f64) -> Option<f64> {
+    let delta = sub3(a.center, b.center);
     let mut enter = f64::NEG_INFINITY;
     let mut exit = limit;
-    let count = if left.rot == right.rot { 3 } else { 15 };
+    let count = if a.axes == b.axes { 3 } else { 15 };
     for k in 0..count {
-        let Some(n) = axis(&a, &b, k) else {
+        let Some(n) = axis(a, b, k) else {
             continue;
         };
         let reach = a.radius(n) + b.radius(n);
@@ -181,24 +222,7 @@ pub(super) fn impact(
             return None;
         }
     }
-    if enter < -1e-10 || enter > limit {
-        return None;
-    }
-    if enter <= 1e-10 {
-        // Do not spend the event budget repeatedly resolving a pair whose
-        // centers are closing but whose contact points have separated.
-        let (face, _) = contact(left, right)?;
-        let at = |body: &SimulatedAssembly| {
-            add3(
-                body.lin_vel,
-                cross3(body.ang_vel, sub3(face.point, body.pos)),
-            )
-        };
-        if dot3(sub3(at(left), at(right)), face.normal) >= -1e-8 {
-            return None;
-        }
-    }
-    Some(enter.max(0.))
+    Some(enter)
 }
 
 pub(super) fn contact(
@@ -226,8 +250,10 @@ pub(super) fn contact(
         face.point[axis] -= sign * depth * 0.5;
         return Some((face, depth));
     }
-    let a = BoxPose::new(left);
-    let b = BoxPose::new(right);
+    oriented_contact(BoxPose::new(left), BoxPose::new(right))
+}
+
+fn oriented_contact(a: BoxPose, b: BoxPose) -> Option<(summaries::Face, f64)> {
     let delta = sub3(a.center, b.center);
     let mut depth = f64::INFINITY;
     let mut n = [0.; 3];

@@ -274,9 +274,6 @@ impl Sweep {
             if event < budget && !colliders.is_empty() {
                 for &(i, _) in &self.rows {
                     let body = &bodies[i];
-                    if body.shape != 0 {
-                        continue;
-                    }
                     let speed = len3(body.lin_vel);
                     if speed * dt < 1e-9 {
                         continue;
@@ -288,7 +285,7 @@ impl Sweep {
                             continue;
                         }
                         if let Some((d, _, _)) =
-                            precise::ball_cast(ctx, colliders.scene, body, col, dir, speed * dt)
+                            precise::fixed_cast(ctx, colliders.scene, body, col, dir, speed * dt)
                         {
                             // Let the fixed solver handle zero-time contacts
                             // without stalling all the other flights.
@@ -306,7 +303,7 @@ impl Sweep {
                     let body = &mut bodies[i];
                     if colliders.is_empty() {
                         body.pos = add3(body.pos, scale3(body.lin_vel, dt));
-                    } else if body.shape == 1 {
+                    } else if body.shape == 1 && !swept_box(body, remaining) {
                         integrate_assembly(
                             ctx,
                             nearby,
@@ -411,6 +408,12 @@ fn eligible(
         && !excluded.is_some_and(|ids| ids.contains(col.id.as_ref()))
 }
 
+pub(super) fn swept_box(body: &SimulatedAssembly, h: f64) -> bool {
+    body.shape == 1
+        && (body.rot != IDENTITY_ROT
+            || dot3(body.lin_vel, body.lin_vel) * h * h >= 0.25 * radius(body).powi(2))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn advance(
     ctx: &world::WorldRef,
@@ -422,8 +425,9 @@ pub(super) fn advance(
     contacts: &mut BTreeSet<(String, String)>,
     mut summaries: Option<&mut summaries::Frame>,
 ) {
-    let r = radius(body);
-    body.step_extents = [r; 3];
+    if body.shape == 0 {
+        body.step_extents = [radius(body); 3];
+    }
     let excluded = ignore.get(body.root_id.as_ref());
     // Bound the work for a ball trapped between simultaneous contacts.
     for _ in 0..6 {
@@ -438,13 +442,13 @@ pub(super) fn advance(
         let mark = summaries.as_deref().map_or(0, summaries::Frame::mark);
         let mut hits = SweepContacts::default();
         let mut best = distance;
-        let mut selected = None;
+        let mut selected: Option<(usize, summaries::Face, f64)> = None;
         for (index, col) in colliders.nearby(bounds) {
             if !eligible(body, col, bounds, excluded) {
                 continue;
             }
-            let Some((d, n, depth)) =
-                precise::ball_cast(ctx, colliders.scene, body, col, dir, best)
+            let Some((d, face, depth)) =
+                precise::fixed_cast(ctx, colliders.scene, body, col, dir, best)
             else {
                 continue;
             };
@@ -452,50 +456,63 @@ pub(super) fn advance(
                 continue;
             }
             let closer = d < best - 1e-7;
-            let point = sub3(add3(body.pos, scale3(dir, d)), scale3(n, r - depth));
             hits.consider(&body.root_id, body.can_touch, col, closer);
             if let Some(frame) = summaries.as_deref_mut() {
                 if closer {
                     frame.rollback(mark);
                 }
-                frame.fixed(
-                    &body.root_id,
-                    summaries::Motion::of(body),
-                    col,
-                    summaries::Face {
-                        point,
-                        normal: n,
-                        area: 0.,
-                    },
-                );
+                frame.fixed(&body.root_id, summaries::Motion::of(body), col, face);
+            }
+            // Adjacent coplanar tiles form a single support patch. Taking
+            // just one tile's centroid tips a balanced crate at a seam.
+            if let Some((_, patch, _)) = &mut selected {
+                if !closer
+                    && patch.area > 0.
+                    && face.area > 0.
+                    && dot3(patch.normal, face.normal) > 1. - 1e-8
+                {
+                    let area = patch.area + face.area;
+                    patch.point = add3(
+                        patch.point,
+                        scale3(sub3(face.point, patch.point), face.area / area),
+                    );
+                    patch.area = area;
+                    best = best.min(d);
+                    continue;
+                }
             }
             if selected.is_none() || d < best {
                 best = d;
-                selected = Some((index, n, point));
+                selected = Some((index, face, depth));
             }
         }
         hits.finish(contacts);
-        let Some((index, n, point)) = selected else {
+        let Some((index, face, depth)) = selected else {
             body.pos = add3(body.pos, path);
             break;
         };
-        body.pos = add3(point, scale3(n, r));
+        let n = face.normal;
+        let point = face.point;
+        body.pos = add3(add3(body.pos, scale3(dir, best)), scale3(n, depth));
         remaining = (remaining - best.max(0.) / speed).max(0.);
         let col = colliders.get(index);
         let (mu, bounce) = combine_surface_props(body.surface, col.surface(surfaces));
         let surface = summaries::Motion::fixed(ctx, col).at(point);
         let arm = ContactArm {
-            arm: scale3(n, -r),
+            arm: sub3(point, body.pos),
             inverse: 1. / body.mass,
         };
-        let approach = -dot3(sub3(body.lin_vel, surface), n);
+        let approach = -dot3(sub3(arm.velocity(body), surface), n);
         let restitution = if approach > BOUNCE_VELOCITY_THRESHOLD {
             bounce
         } else {
             0.
         };
-        let dv = approach.max(0.) * (1. + restitution);
-        body.lin_vel = add3(body.lin_vel, scale3(n, dv));
+        if body.shape == 1 {
+            body.ensure_inertia(ctx);
+        }
+        let impulse = approach.max(0.) * (1. + restitution) / arm.response(body, n);
+        arm.push(body, scale3(n, impulse));
         if n[1] > 0.7 && restitution == 0. {
             body.grounded = true;
             body.floor_index = Some(index);
@@ -507,13 +524,18 @@ pub(super) fn advance(
             if speed > 1e-7 {
                 body.ensure_inertia(ctx);
                 let axis = scale3(tangent, 1. / speed);
-                let drag = (speed / arm.response(body, axis)).min(mu * dv * body.mass);
+                let drag = (speed / arm.response(body, axis)).min(mu * impulse);
                 arm.push(body, scale3(axis, -drag));
             }
         }
         // Anchored conveyor velocity changes impulses but not geometry.
         let inward = dot3(body.lin_vel, n).min(0.);
         body.lin_vel = sub3(body.lin_vel, scale3(n, inward));
+        // A box's point contact with a curved obstacle can pivot the
+        // support vertex. Recast after rotation on the next substep.
+        if body.shape == 1 && face.area == 0. && inward < -1e-6 && restitution == 0. {
+            break;
+        }
     }
 }
 

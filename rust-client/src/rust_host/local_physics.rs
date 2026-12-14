@@ -3518,7 +3518,7 @@ fn integrate_assembly(
         return;
     }
 
-    if asm.shape == 0 && asm.members.is_empty() && asm.humanoid_id.is_none() {
+    if (asm.shape == 0 || round::swept_box(asm,h)) && asm.members.is_empty() && asm.humanoid_id.is_none() {
         asm.grounded = false;
         return round::advance(ctx, asm, colliders, surface_rows, no_collide, h, substep_contacts, summaries);
     }
@@ -6796,6 +6796,57 @@ mod tests {
             assert(p.AssemblyAngularVelocity.Z>0 and p.AssemblyLinearVelocity.X>0)
             local contact=p:GetVelocityAtPosition(p.Position-Vector3.yAxis)
             assert((contact-floor.AssemblyLinearVelocity).Magnitude<.001,tostring(contact))
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn fast_box_reflects_on_an_inclined_face_without_spurious_spin() {
+        let (lua,_world,_sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local ramp=Instance.new("Part",workspace)
+            ramp.Anchored=true
+            ramp.Size=Vector3.new(30,2,10)
+            ramp.CFrame=CFrame.new(0,30,0)*CFrame.Angles(0,0,math.rad(45))
+            local n=ramp.CFrame.UpVector
+            local p=Instance.new("Part",workspace)
+            p.Size=Vector3.one*2
+            p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+            local hit=ramp.Position+n*2
+            p.CFrame=ramp.CFrame+n*2+Vector3.yAxis*3
+            p.AssemblyLinearVelocity=-Vector3.yAxis*360
+            workspace:StepPhysics(1/60)
+            assert((p.Position-hit+3*Vector3.xAxis).Magnitude<.002,tostring(p.Position))
+            assert((p.AssemblyLinearVelocity+360*Vector3.xAxis).Magnitude<.01)
+            assert(p.AssemblyAngularVelocity.Magnitude<.01)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn box_uses_remaining_time_after_fixed_impact_and_transfers_rebound() {
+        let (lua,_world,_sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local function box(x,y,rot)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one*2
+                p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                p.CFrame=CFrame.new(Vector3.yAxis*y+rot.RightVector*x)*rot
+                return p
+            end
+            for i,rot in {CFrame.identity,CFrame.Angles(0,.52,0)} do
+                local target=box(-4,i*30,rot)
+                local wall=box(4,i*30,rot)
+                wall.Size=Vector3.new(2,10,10)
+                wall.Anchored=true
+                local mover=box(0,i*30,rot)
+                local n=rot.RightVector
+                mover.AssemblyLinearVelocity=n*600
+                workspace:StepPhysics(1/60,{mover,target})
+                assert(math.abs(mover.Position:Dot(n)+2)<.002,tostring(mover.Position))
+                assert(math.abs(target.Position:Dot(n)+8)<.002,tostring(target.Position))
+                assert((target.AssemblyLinearVelocity+n*600).Magnitude<.01)
+            end
         "#).exec().unwrap();
     }
 
