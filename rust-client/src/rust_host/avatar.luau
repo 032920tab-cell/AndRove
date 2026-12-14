@@ -1,5 +1,5 @@
 -- Local avatar assembly. This module is only built on the first method read.
-return function(fetch, finished, copyDescription, animationReady, setMesh)
+return function(fetch, finished, copyDescription, animationReady, setMesh, accessoryOwner)
 local M = {}
 local V, CF = Vector3.new, CFrame.new
 local function assertInstance(obj, class)
@@ -171,6 +171,7 @@ local function prepare(d,rig)
                 att.CFrame=att.CFrame * CF(settings.Position) * CFrame.Angles(math.rad(r.X),math.rad(r.Y),math.rad(r.Z))
             end
         end
+        accessoryOwner(accessory,item.Settings or d,true)
         table.insert(plan.accessories,accessory)
     end
     return plan
@@ -282,8 +283,14 @@ local function apply(h,plan,creating,reset)
             item[names[2]]=texture
         elseif existing and (reset or not previous or previous[slot]~=0) then existing:Destroy() end
     end
-    if reset or not previous or #plan.accessories>0 or #previous:GetAccessories(true)>0 or previous:FindFirstChildOfClass("AccessoryDescription") then
-        h:RemoveAccessories()
+    -- A normal change owns only the items from the last appearance.
+    -- A reset also removes independently added accessories.
+    for _,old in h:GetAccessories() do
+        if previous and accessoryOwner(old,previous,false) then
+            old:Destroy()
+        elseif reset or not previous then
+            old.Parent=nil
+        end
     end
     for _,item in plan.accessories do h:AddAccessory(item) end
     if previous then previous:Destroy() end

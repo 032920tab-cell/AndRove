@@ -13,6 +13,38 @@ mod assets;
 #[path = "avatar_tests.rs"]
 mod tests;
 
+const OWNER: &str = "__AppearanceSource";
+fn applied_accessory(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    _: MultiValue,
+) -> mlua::Result<MultiValue> {
+    let invalid =
+        || mlua::Error::runtime("No matching accessory in an applied HumanoidDescription");
+    let parent = |child: &str| ctx.borrow().nodes.live_parent(child);
+    let description = parent(id)
+        .filter(|d| world::is_a(ctx, d, "HumanoidDescription"))
+        .ok_or_else(invalid)?;
+    let humanoid = parent(&description)
+        .filter(|h| world::is_a(ctx, h, "Humanoid"))
+        .ok_or_else(invalid)?;
+    let model = parent(&humanoid).ok_or_else(invalid)?;
+    for item in world::children(ctx, &model) {
+        if world::is_a(ctx, &item, "Accessory")
+            && world::stored_property(ctx, &item, OWNER)
+                .and_then(|v| world::ref_id(&v))
+                .as_deref()
+                == Some(id)
+        {
+            return Ok(MultiValue::from_vec(vec![world::instance(
+                lua, ctx, &item,
+            )?]));
+        }
+    }
+    Err(invalid())
+}
+
 fn load(lua: &Lua, ctx: &WorldRef) -> mlua::Result<mlua::Table> {
     let weak = Rc::downgrade(ctx);
     let current = move || {
@@ -56,12 +88,39 @@ fn load(lua: &Lua, ctx: &WorldRef) -> mlua::Result<mlua::Table> {
         .load(include_str!("avatar.luau"))
         .set_name("Avatar")
         .eval::<Function>()?;
+    let world = current.clone();
+    let accessory_owner =
+        lua.create_function(move |_, (item, source, assign): (Value, Value, bool)| {
+            let ctx = world()?;
+            let id = world::instance_id_in(&item, &ctx)
+                .ok_or_else(|| mlua::Error::runtime("invalid accessory"))?;
+            let source = world::instance_id_in(&source, &ctx)
+                .ok_or_else(|| mlua::Error::runtime("invalid description"))?;
+            if assign {
+                world::set_engine_property(
+                    &ctx,
+                    &id,
+                    OWNER,
+                    serde_json::json!({"$ref":source}),
+                    None,
+                )?;
+                return Ok(true);
+            }
+            let Some(owner) =
+                world::stored_property(&ctx, &id, OWNER).and_then(|v| world::ref_id(&v))
+            else {
+                return Ok(false);
+            };
+            Ok(owner == source
+                || ctx.borrow().nodes.live_parent(&owner).as_deref() == Some(source.as_str()))
+        })?;
     init.call((
         lua.create_function(assets::load)?,
         finished,
         copy,
         readiness,
         mesh,
+        accessory_owner,
     ))
 }
 fn getter(lua: &Lua, ctx: &WorldRef, _: &str, name: &str) -> mlua::Result<Option<Value>> {
@@ -78,6 +137,12 @@ fn getter(lua: &Lua, ctx: &WorldRef, _: &str, name: &str) -> mlua::Result<Option
 }
 
 pub(super) fn install(ctx: &WorldRef) {
+    world::register_method(
+        ctx,
+        "AccessoryDescription",
+        "GetAppliedInstance",
+        applied_accessory,
+    );
     for name in [
         "ApplyDescription",
         "ApplyDescriptionAsync",
