@@ -31,29 +31,8 @@ pub(super) fn contact(
         };
         (normal, r + radius(b) - distance)
     } else {
-        let p = mul_mat_vec(&transpose_mat(&b.rot), delta);
-        let h = b.collision_half();
-        let nearest = std::array::from_fn(|k| p[k].clamp(-h[k], h[k]));
-        let offset = sub3(p, nearest);
-        let distance = len3(offset);
-        if distance > 1e-10 {
-            (
-                mul_mat_vec(&b.rot, scale3(offset, 1. / distance)),
-                r - distance,
-            )
-        } else {
-            // Inside the box: leave through the closest face.
-            let gap = |k: usize| h[k] - p[k].abs();
-            let mut axis = 0;
-            for k in 1..3 {
-                if gap(k) < gap(axis) {
-                    axis = k;
-                }
-            }
-            let mut n = [0.; 3];
-            n[axis] = p[axis].signum();
-            (mul_mat_vec(&b.rot, n), r + gap(axis))
-        }
+        let (normal, gap) = box_distance(delta, &b.rot, b.collision_half());
+        (normal, r - gap)
     };
     if depth < 0. {
         return None;
@@ -67,6 +46,69 @@ pub(super) fn contact(
         },
         depth,
     ))
+}
+
+fn box_distance(delta: [f64; 3], rot: &[f64; 9], h: [f64; 3]) -> ([f64; 3], f64) {
+    let p = mul_mat_vec(&transpose_mat(rot), delta);
+    let nearest = std::array::from_fn(|k| p[k].clamp(-h[k], h[k]));
+    let offset = sub3(p, nearest);
+    let distance = len3(offset);
+    if distance > 1e-10 {
+        (mul_mat_vec(rot, scale3(offset, 1. / distance)), distance)
+    } else {
+        // Inside the box: leave through the closest face.
+        let gap = |k: usize| h[k] - p[k].abs();
+        let mut axis = 0;
+        for k in 1..3 {
+            if gap(k) < gap(axis) {
+                axis = k;
+            }
+        }
+        let mut n = [0.; 3];
+        n[axis] = p[axis].signum();
+        (mul_mat_vec(rot, n), -gap(axis))
+    }
+}
+
+pub(super) fn cast_simple(
+    body: &SimulatedAssembly,
+    other: &geometry::PosedPrimitive,
+    dir: [f64; 3],
+    limit: f64,
+) -> Option<(f64, [f64; 3], f64)> {
+    let start = sub3(body.pos, other.position);
+    let half = scale3(other.size, 0.5);
+    let r = radius(body);
+    let mut travel = 0.;
+    // Advance to the separating plane at the closest point. One step for
+    // a face, more for a rounded edge or corner; never jump past contact.
+    for _ in 0..32 {
+        let delta = add3(start, scale3(dir, travel));
+        let (normal, distance) = if other.shape == 0 {
+            let d = len3(delta);
+            let n = if d > 1e-10 {
+                scale3(delta, 1. / d)
+            } else {
+                scale3(dir, -1.)
+            };
+            (n, d - half[0].min(half[1]).min(half[2]))
+        } else {
+            box_distance(delta, &other.rotation, half)
+        };
+        let closing = -dot3(dir, normal);
+        if closing <= 1e-8 {
+            return None;
+        }
+        let gap = distance - r;
+        if gap <= 1e-8 {
+            return Some((travel, normal, (-gap).max(0.)));
+        }
+        travel += gap / closing;
+        if travel > limit + 1e-7 {
+            return None;
+        }
+    }
+    None
 }
 
 struct ContactArm {
@@ -91,6 +133,116 @@ impl ContactArm {
         }
         body.lin_vel = add3(body.lin_vel, scale3(impulse, self.inverse));
         body.ang_vel = add3(body.ang_vel, body.spin(cross3(self.arm, impulse)));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn advance(
+    ctx: &world::WorldRef,
+    body: &mut SimulatedAssembly,
+    colliders: Colliders<'_>,
+    surfaces: &[SurfaceProps],
+    ignore: &HashMap<String, HashSet<String>>,
+    mut remaining: f64,
+    contacts: &mut BTreeSet<(String, String)>,
+    mut summaries: Option<&mut summaries::Frame>,
+) {
+    body.grounded = false;
+    let r = radius(body);
+    body.step_extents = [r; 3];
+    let excluded = ignore.get(body.root_id.as_ref());
+    // Bound the work for a ball trapped between simultaneous contacts.
+    for _ in 0..6 {
+        let speed = len3(body.lin_vel);
+        let distance = speed * remaining;
+        if distance < 1e-10 {
+            break;
+        }
+        let dir = scale3(body.lin_vel, 1. / speed);
+        let path = scale3(body.lin_vel, remaining);
+        let bounds = body.contact_bounds().swept(path);
+        let mark = summaries.as_deref().map_or(0, summaries::Frame::mark);
+        let mut hits = SweepContacts::default();
+        let mut best = distance;
+        let mut selected = None;
+        for (index, col) in colliders.nearby(bounds) {
+            if !col.can_collide
+                || !bounds.overlaps(&col.bounds, 1e-6)
+                || (body.character_id.is_some() && body.character_id == col.character_ancestor)
+                || excluded.is_some_and(|ids| ids.contains(col.id.as_ref()))
+            {
+                continue;
+            }
+            let Some((d, n, depth)) = precise::ball_cast(ctx, colliders.scene, body, col, dir, best)
+            else {
+                continue;
+            };
+            if d > best + 1e-7 {
+                continue;
+            }
+            let closer = d < best - 1e-7;
+            let point = sub3(add3(body.pos, scale3(dir, d)), scale3(n, r - depth));
+            hits.consider(&body.root_id, body.can_touch, col, closer);
+            if let Some(frame) = summaries.as_deref_mut() {
+                if closer {
+                    frame.rollback(mark);
+                }
+                frame.fixed(
+                    &body.root_id,
+                    summaries::Motion::of(body),
+                    col,
+                    summaries::Face {
+                        point,
+                        normal: n,
+                        area: 0.,
+                    },
+                );
+            }
+            if selected.is_none() || d < best {
+                best = d;
+                selected = Some((index, n, point));
+            }
+        }
+        hits.finish(contacts);
+        let Some((index, n, point)) = selected else {
+            body.pos = add3(body.pos, path);
+            break;
+        };
+        body.pos = add3(point, scale3(n, r));
+        remaining = (remaining - best.max(0.) / speed).max(0.);
+        let col = colliders.get(index);
+        let (mu, bounce) = combine_surface_props(body.surface, col.surface(surfaces));
+        let surface = summaries::Motion::fixed(ctx, col).at(point);
+        let arm = ContactArm {
+            arm: scale3(n, -r),
+            inverse: 1. / body.mass,
+        };
+        let approach = -dot3(sub3(body.lin_vel, surface), n);
+        let restitution = if approach > BOUNCE_VELOCITY_THRESHOLD {
+            bounce
+        } else {
+            0.
+        };
+        let dv = approach.max(0.) * (1. + restitution);
+        body.lin_vel = add3(body.lin_vel, scale3(n, dv));
+        if n[1] > 0.7 && restitution == 0. {
+            body.grounded = true;
+            body.floor_index = Some(index);
+        }
+        if mu > 0. && !body.horizontal_drive {
+            let slip = sub3(arm.velocity(body), surface);
+            let tangent = sub3(slip, scale3(n, dot3(slip, n)));
+            let speed = len3(tangent);
+            if speed > 1e-7 {
+                body.ensure_inertia(ctx);
+                let axis = scale3(tangent, 1. / speed);
+                let drag = (speed / arm.response(body, axis)).min(mu * dv * body.mass);
+                arm.push(body, scale3(axis, -drag));
+            }
+        }
+        // Anchored conveyor velocity changes impulses but not geometry.
+        let inward = dot3(body.lin_vel, n).min(0.);
+        body.lin_vel = sub3(body.lin_vel, scale3(n, inward));
     }
 }
 

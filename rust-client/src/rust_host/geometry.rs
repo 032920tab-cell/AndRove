@@ -3952,11 +3952,18 @@ impl PosedPrimitive {
     {
         let mut direction = [0.; 3];
         direction[axis] = if delta > 0. { 1. } else { -1. };
+        let hit = self.sweep_direction(other, direction, delta.abs())?;
+        Ok(hit.map(|(d,p,n)| (direction[axis]*d,p,n)))
+    }
+
+    pub(super) fn sweep_direction(&self, other: &Self, direction: [f64;3], distance: f64)
+        -> mlua::Result<Option<(f64,[f64;3],[f64;3])>>
+    {
         let a = self.support_half();
         let b = other.support_half();
-        let hit = cast_convex(direction, delta.abs()+1e-6,
+        let hit = cast_convex(direction, distance+1e-6,
             |v| self.world_support(a, v), |v| other.world_support(b, v), &mut 0)?;
-        Ok(hit.map(|hit| (direction[axis]*hit.distance,hit.point,hit.normal)))
+        Ok(hit.map(|hit| (hit.distance,hit.point,hit.normal)))
     }
 
     /// The half extents `primitive_support` expects: a Ball is a sphere of

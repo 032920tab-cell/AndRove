@@ -3507,6 +3507,10 @@ fn integrate_assembly(
         return;
     }
 
+    if asm.shape == 0 && asm.members.is_empty() && asm.humanoid_id.is_none() {
+        return round::advance(ctx, asm, colliders, surface_rows, no_collide, h, substep_contacts, summaries);
+    }
+
     // Resolve each axis in turn so subsequent sweeps use the corrected pose.
     let pre_vy = asm.lin_vel[1];
     let (next_y, hit) = shapes.sweep::<1>(index, asm, colliders, no_collide, pre_vy * h, substep_contacts, summaries.as_deref_mut(),ctx);
@@ -6663,6 +6667,72 @@ mod tests {
             check(0)
         "#).exec().unwrap();
         assert!(std::mem::size_of::<TouchCandidate>() <= 72);
+    }
+
+    #[test]
+    fn free_ball_reflects_along_ramp_normal_and_finishes_the_step() {
+        let (lua,_world,_sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local ramp=Instance.new("Part",workspace)
+            ramp.Anchored=true
+            ramp.Size=Vector3.new(20,2,20)
+            ramp.CFrame=CFrame.new(0,20,0)*CFrame.Angles(0,0,math.rad(45))
+            local n=ramp.CFrame.UpVector
+            local p=Instance.new("Part",workspace)
+            p.Shape=Enum.PartType.Ball
+            p.Size=Vector3.one*2
+            p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+            local impact=ramp.Position+2*n
+            p.CFrame=CFrame.new(impact+Vector3.yAxis*.05)
+            p.AssemblyLinearVelocity=-Vector3.yAxis*24
+            workspace:StepPhysics(1/240)
+            assert((p.AssemblyLinearVelocity+Vector3.xAxis*24).Magnitude<.001,tostring(p.AssemblyLinearVelocity))
+            assert((p.Position-impact+Vector3.xAxis*.05).Magnitude<.001,tostring(p.Position))
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn free_ball_recovers_floor_overlap_without_rewinding_tangent_motion() {
+        let (lua,_world,_sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local floor=Instance.new("Part",workspace)
+            floor.Anchored=true
+            floor.Size=Vector3.new(100,2,100)
+            floor.CFrame=CFrame.new(0,10,0)
+            local p=Instance.new("Part",workspace)
+            p.Shape=Enum.PartType.Ball
+            p.Size=Vector3.one*2
+            p.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            p.CFrame=CFrame.new(0,11.9,0)
+            p.AssemblyLinearVelocity=Vector3.new(24,-1,0)
+            workspace:StepPhysics(1/240)
+            assert((p.Position-Vector3.new(.1,12,0)).Magnitude<.001,tostring(p.Position))
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn free_ball_rolls_with_conveyor_without_losing_speed_to_ground_drag() {
+        let (lua,_world,_sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=120
+            local floor=Instance.new("Part",workspace)
+            floor.Anchored=true
+            floor.Size=Vector3.new(100,2,100)
+            floor.CFrame=CFrame.new(0,10,0)
+            floor.AssemblyLinearVelocity=Vector3.xAxis*7
+            local p=Instance.new("Part",workspace)
+            p.Shape=Enum.PartType.Ball
+            p.Size=Vector3.one*2
+            p.CustomPhysicalProperties=PhysicalProperties.new(1,1,0)
+            p.CFrame=CFrame.new(0,12,0)
+            for i=1,10 do workspace:StepPhysics(1/240) end
+            assert(math.abs(p.Position.Y-12)<.001)
+            assert(p.AssemblyAngularVelocity.Z>0 and p.AssemblyLinearVelocity.X>0)
+            local contact=p:GetVelocityAtPosition(p.Position-Vector3.yAxis)
+            assert((contact-floor.AssemblyLinearVelocity).Magnitude<.001,tostring(contact))
+        "#).exec().unwrap();
     }
 
     #[test]

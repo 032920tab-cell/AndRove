@@ -75,7 +75,21 @@ impl Motion {
             angular: body.ang_vel,
         }
     }
-    fn at(self, point: [f64; 3]) -> [f64; 3] {
+    pub(super) fn fixed(ctx: &world::WorldRef, b: &StaticCollider) -> Self {
+        let angular = read_vec3_prop(ctx, &b.id, "AssemblyAngularVelocity").unwrap_or_default();
+        let center = if angular == [0.; 3] {
+            [0.; 3]
+        } else {
+            geometry::assembly_center_for_motion(ctx, &b.id)
+                .unwrap_or_else(|| scale3(add3(b.bounds.min, b.bounds.max), 0.5))
+        };
+        Self {
+            center,
+            angular,
+            linear: read_vec3_prop(ctx, &b.id, "AssemblyLinearVelocity").unwrap_or_default(),
+        }
+    }
+    pub(super) fn at(self, point: [f64; 3]) -> [f64; 3] {
         add3(self.linear, cross3(self.angular, sub3(point, self.center)))
     }
 }
@@ -181,19 +195,7 @@ impl Frame {
         if !self.watched.contains(a) && !self.watched.contains(b.id.as_ref()) {
             return;
         }
-        let angular =
-            read_vec3_prop(&self.ctx, &b.id, "AssemblyAngularVelocity").unwrap_or_default();
-        let center = if angular == [0.; 3] {
-            [0.; 3]
-        } else {
-            geometry::assembly_center_for_motion(&self.ctx, &b.id)
-                .unwrap_or_else(|| scale3(add3(b.bounds.min, b.bounds.max), 0.5))
-        };
-        let mb = Motion {
-            center,
-            angular,
-            linear: read_vec3_prop(&self.ctx, &b.id, "AssemblyLinearVelocity").unwrap_or_default(),
-        };
+        let mb = Motion::fixed(&self.ctx, b);
         self.pair(a, &b.id, ma, mb, face);
     }
     pub(super) fn flush(self, lua: &Lua) -> mlua::Result<()> {
