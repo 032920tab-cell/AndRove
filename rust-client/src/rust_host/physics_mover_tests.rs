@@ -57,6 +57,72 @@ fn cylinder_motor_slides_along_rail_and_spins_about_inclined_axis() {
 }
 
 #[test]
+fn align_position_uses_attachment_torque_unless_centered() {
+    run(r#"
+        a.Position=v(0,1,0)
+        local d=Instance.new("AlignPosition",p)
+        d.Mode=Enum.PositionAlignmentMode.OneAttachment
+        d.Attachment0=a
+        d.Position=v(10,51,0)
+        d.MaxForce=48
+        step()
+        near(p.AssemblyLinearVelocity,v(.1,0,0))
+        near(p.AssemblyAngularVelocity,v(0,0,-.15))
+        p.CFrame=CFrame.new(0,50,0)
+        p.AssemblyLinearVelocity=Vector3.zero
+        p.AssemblyAngularVelocity=Vector3.zero
+        d.ApplyAtCenterOfMass=true
+        d.Position=v(10,61,0)
+        step()
+        near(p.AssemblyAngularVelocity,Vector3.zero)
+        near(p.AssemblyLinearVelocity,v(1,1,0).Unit*.1)
+    "#);
+}
+
+#[test]
+fn align_position_uses_rotated_axis_caps_and_moving_target() {
+    run(r#"
+        local q,b=body(10)
+        b.CFrame=CFrame.new(0,10,0)*CFrame.Angles(0,0,math.pi/2)
+        local d=Instance.new("AlignPosition",p)
+        d.Attachment0,d.Attachment1=a,b
+        d.ForceLimitMode=Enum.ForceLimitMode.PerAxis
+        d.ForceRelativeTo=Enum.ActuatorRelativeTo.Attachment1
+        d.MaxAxesForce=v(48,0,0)
+        d.MaxForce=0
+        step()
+        near(p.AssemblyLinearVelocity,v(0,.1,0))
+        near(q.AssemblyLinearVelocity,Vector3.zero)
+        d.RigidityEnabled=true
+        q.AssemblyLinearVelocity=v(0,0,3)
+        step()
+        near(a.WorldPosition,b.WorldPosition)
+    "#);
+}
+
+#[test]
+fn align_position_shares_reaction_and_never_pulls_toward_a_missing_target() {
+    run(r#"
+        local q,b=body(10)
+        local d=Instance.new("AlignPosition",p)
+        d.Attachment0=a
+        d.Position=v(-10,50,0)
+        d.ReactionForceEnabled=true
+        d.MaxForce=48
+        step()
+        near(p.AssemblyLinearVelocity,Vector3.zero)
+        d.Attachment1=b
+        step()
+        near(p.AssemblyLinearVelocity,v(.1,0,0))
+        near(q.AssemblyLinearVelocity,v(-.1,0,0))
+        d.RigidityEnabled=true
+        step()
+        near(a.WorldPosition,b.WorldPosition)
+        near(p.Position,v(5,50,0))
+    "#);
+}
+
+#[test]
 fn sliding_pair_shares_spin_by_inertia_without_losing_axial_travel() {
     run(r#"
         local q,b = body(4)

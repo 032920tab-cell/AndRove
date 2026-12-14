@@ -235,7 +235,7 @@ impl ConstraintEndpoint {
             Self::Assembly { asm_idx, .. } => Some(*asm_idx),
         }
     }
-    fn point_delta(
+    pub(super) fn point_delta(
         &self,
         bodies: &[SimulatedAssembly],
         point: [f64; 3],

@@ -9,6 +9,7 @@ enum Limit {
 }
 
 pub(super) enum ReferenceKind {
+    Position,
     Axes,
     Linear,
     Angular,
@@ -51,6 +52,7 @@ impl Frame {
             let (_, part_rot) = read_part_frame(ctx, &part)?;
             let rotation = mul_mat(&part_rot, &local_rot);
             let (velocity, reaction) = match kind {
+                ReferenceKind::Position => ([0.; 3], read_bool(ctx,id,"ReactionForceEnabled") == Some(true)),
                 ReferenceKind::Angular => (
                     read_vec3_prop(ctx, &part, "AssemblyAngularVelocity").unwrap_or_default(),
                     read_bool(ctx, id, "ReactionTorqueEnabled") == Some(true),
@@ -89,6 +91,9 @@ impl Frame {
     pub(super) fn has_reference(&self) -> bool {
         self.reference.is_some()
     }
+    pub(super) fn bound_body(&self) -> Option<usize> {
+        self.reference.as_ref()?.bound.map(|(i,_)|i)
+    }
     pub(super) fn reaction_part(&self) -> Option<&str> {
         self.reference
             .as_ref()
@@ -100,6 +105,7 @@ impl Frame {
 impl MoverSpec {
     pub(super) fn frame(&self) -> Option<&Frame> {
         match self {
+            Self::AlignPosition(d) => Some(&d.frame),
             Self::LinearVelocity(d) | Self::AngularVelocity(d) => Some(&d.frame),
             Self::Force { frame, .. } | Self::Torque { frame, .. } => Some(frame),
             _ => None,
@@ -107,6 +113,7 @@ impl MoverSpec {
     }
     pub(super) fn frame_mut(&mut self) -> Option<&mut Frame> {
         match self {
+            Self::AlignPosition(d) => Some(&mut d.frame),
             Self::LinearVelocity(d) | Self::AngularVelocity(d) => Some(&mut d.frame),
             Self::Force { frame, .. } | Self::Torque { frame, .. } => Some(frame),
             _ => None,
@@ -325,8 +332,14 @@ pub(super) fn bind(
             let Some(j) = target else {
                 continue;
             };
-            if r.reaction && matches!(bodies[i].movers[k], MoverSpec::AngularVelocity(_)) {
+            if r.reaction && matches!(bodies[i].movers[k], MoverSpec::AngularVelocity(_) | MoverSpec::AlignPosition(_)) {
                 bodies[j].ensure_inertia(ctx);
+            }
+            if let MoverSpec::AlignPosition(d) = &bodies[i].movers[k] {
+                let local = mul_mat_vec(&transpose_mat(&bodies[j].rot), sub3(d.target,bodies[j].pos));
+                if let MoverSpec::AlignPosition(d) = &mut bodies[i].movers[k] {
+                    d.target = local;
+                }
             }
             let relative = mul_mat(&transpose_mat(&bodies[j].rot), &rotation);
             if let Some(r) = bodies[i].movers[k]
@@ -367,6 +380,12 @@ pub(super) fn solve(bodies: &mut [SimulatedAssembly], h: f64) {
         for k in 0..bodies[i].movers.len() {
             let body = &bodies[i];
             let (d, angular) = match &body.movers[k] {
+                MoverSpec::AlignPosition(d) => {
+                    if let Some(push) = d.impulse(bodies, i, h) {
+                        push.apply(bodies);
+                    }
+                    continue;
+                }
                 MoverSpec::LinearVelocity(d) => (d, false),
                 MoverSpec::AngularVelocity(d) => (d, true),
                 _ => continue,

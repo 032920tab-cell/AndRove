@@ -22,6 +22,8 @@ use std::{
 
 #[path = "physics_angular.rs"]
 mod physics_angular;
+#[path = "physics_align.rs"]
+mod align;
 #[path = "physics_line.rs"]
 mod physics_line;
 #[path = "physics_torsion.rs"]
@@ -2128,16 +2130,7 @@ enum MoverSpec {
         max_torque: [f64; 3],
     },
     LinearVelocity(velocity::Drive),
-    AlignPosition {
-        mode: i64,
-        target_pos: [f64; 3],
-        att1_id: Option<String>,
-        att0_local_pos: [f64; 3],
-        responsiveness: f64,
-        max_velocity: f64,
-        max_force: f64,
-        rigidity: bool,
-    },
+    AlignPosition(Box<align::Position>),
     AlignOrientation {
         mode: i64,
         target_rot: [f64; 9],
@@ -2324,7 +2317,7 @@ fn run_simulation(
             };
             if !(server_owned && local_rev == 0) {
                 if let Some((target_part, spec)) = build_mover_spec(ctx, id, cls, |p| root_set.contains_key(p)) {
-                    has_drives |= matches!(spec, MoverSpec::LinearVelocity(_) | MoverSpec::AngularVelocity(_));
+                    has_drives |= matches!(spec, MoverSpec::LinearVelocity(_) | MoverSpec::AngularVelocity(_) | MoverSpec::AlignPosition(_));
                     if let Some(drive) = spec.frame() {
                         drive_references += usize::from(drive.has_reference());
                         if let Some(other) = drive.reaction_part() {
@@ -3458,68 +3451,7 @@ fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity
             }
             // Velocity drives must see gravity and all other external forces.
             MoverSpec::LinearVelocity(_) | MoverSpec::AngularVelocity(_) => {}
-            MoverSpec::AlignPosition {
-                mode,
-                target_pos,
-                att1_id,
-                att0_local_pos,
-                responsiveness,
-                max_velocity,
-                max_force,
-                rigidity,
-            } => {
-                let goal = if *mode != 0 {
-                    att1_id
-                        .as_deref()
-                        .and_then(|aid| read_attachment_world_frame(ctx, aid).map(|(p, _)| p))
-                        .unwrap_or(*target_pos)
-                } else {
-                    *target_pos
-                };
-                let att0_offset = mul_mat_vec(&asm.rot, *att0_local_pos);
-                let desired_root = [
-                    goal[0] - att0_offset[0],
-                    goal[1] - att0_offset[1],
-                    goal[2] - att0_offset[2],
-                ];
-                has_horiz_mover = true;
-                if *rigidity || *max_force >= asm.mass * gravity {
-                    suppress_gravity_y = true;
-                }
-                if *rigidity {
-                    for axis in 0..3 {
-                        asm.lin_vel[axis] = (desired_root[axis] - asm.pos[axis]) / h;
-                    }
-                } else {
-                    let rate = responsiveness.clamp(1.0, 200.0) * 0.8;
-                    let mut desired_v = [
-                        (desired_root[0] - asm.pos[0]) * rate,
-                        (desired_root[1] - asm.pos[1]) * rate,
-                        (desired_root[2] - asm.pos[2]) * rate,
-                    ];
-                    let speed = (desired_v[0] * desired_v[0]
-                        + desired_v[1] * desired_v[1]
-                        + desired_v[2] * desired_v[2])
-                        .sqrt();
-                    if max_velocity.is_finite() && speed > *max_velocity && speed > 0.0 {
-                        let s = *max_velocity / speed;
-                        desired_v = [desired_v[0] * s, desired_v[1] * s, desired_v[2] * s];
-                    }
-                    let max_dv = if max_force.is_finite() {
-                        (*max_force / asm.mass) * h
-                    } else {
-                        f64::INFINITY
-                    };
-                    for axis in 0..3 {
-                        let diff = desired_v[axis] - asm.lin_vel[axis];
-                        if max_dv >= diff.abs() {
-                            asm.lin_vel[axis] = desired_v[axis];
-                        } else {
-                            asm.lin_vel[axis] += diff.signum() * max_dv;
-                        }
-                    }
-                }
-            }
+            MoverSpec::AlignPosition(_) => has_horiz_mover = true,
             MoverSpec::AlignOrientation {
                 mode,
                 target_rot,
@@ -5275,41 +5207,9 @@ fn build_mover_spec(
                 location,
             }
         }
-        "AlignPosition" => {
-            let mode =
-                read_enum_val(ctx, id, "Mode").unwrap_or(if att1_id.is_some() { 1 } else { 0 });
-            if mode == 1 && att1_id.is_none() {
-                // Allow Position fallback if script authored Position directly without changing Mode!
-                let authored_pos = ctx
-                    .borrow()
-                    .nodes
-                    .get(id)
-                    .is_some_and(|n| n.local_overrides.contains_key("Position"));
-                if !authored_pos {
-                    return None;
-                }
-            }
-            let target_pos = read_vec3_prop(ctx, id, "Position").unwrap_or([0.0; 3]);
-            let responsiveness = read_number(ctx, id, "Responsiveness").unwrap_or(10.0);
-            let max_velocity =
-                read_number_allow_inf(ctx, id, "MaxVelocity").unwrap_or(f64::INFINITY);
-            let max_force = read_number_allow_inf(ctx, id, "MaxForce").unwrap_or(10_000.0);
-            let rigidity = read_bool(ctx, id, "RigidityEnabled").unwrap_or(false);
-            if !rigidity && max_force <= 0.0 {
-                return None;
-            }
-            let eff_mode = if att1_id.is_some() && mode == 1 { 1 } else { 0 };
-            MoverSpec::AlignPosition {
-                mode: eff_mode,
-                target_pos,
-                att1_id,
-                att0_local_pos,
-                responsiveness,
-                max_velocity,
-                max_force,
-                rigidity,
-            }
-        }
+        "AlignPosition" => MoverSpec::AlignPosition(Box::new(align::Position::read(
+            ctx, id, att0_local_pos, att0_local_rot, att1_id.as_deref(), &in_scope,
+        )?)),
         "AlignOrientation" => {
             let mode =
                 read_enum_val(ctx, id, "Mode").unwrap_or(if att1_id.is_some() { 1 } else { 0 });
