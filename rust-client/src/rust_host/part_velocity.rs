@@ -36,10 +36,8 @@ fn resolve_impulse_assembly(
     if !ctx.borrow().nodes.is_live(id) || !world::is_a(ctx, id, "BasePart") {
         return Err(err(format!("{label} requires a live BasePart")));
     }
-    let members = mass_assembly_members(ctx, id).unwrap_or_default();
-    let mut all = members.clone();
-    all.push(id.to_owned());
-    for part in &all {
+    let mut members = mass_assembly_members(ctx, id).unwrap_or_default();
+    for part in members.iter().map(String::as_str).chain(std::iter::once(id)) {
         if world::get_property(ctx, part, "Anchored")
             .ok()
             .and_then(|v| v.as_bool())
@@ -49,6 +47,10 @@ fn resolve_impulse_assembly(
         }
     }
     let root = mass_assembly_root(ctx, &members, id).unwrap_or_else(|_| id.to_owned());
+    // connected(id) omits the caller, but inertia adds the root separately.
+    if let Some(slot) = members.iter_mut().find(|part| **part == root) {
+        *slot = id.to_owned();
+    }
     Ok((root, members, false))
 }
 
@@ -211,7 +213,7 @@ fn apply_angular_impulse(
             "ApplyAngularImpulse resulting angular velocity exceeds finite Vector3 range",
         ));
     }
-    world::set_property(
+    world::set_assembly_velocity(
         lua,
         ctx,
         &source,
@@ -269,7 +271,7 @@ fn apply_impulse_at_position(
         ));
     }
     crate::rust_host::movement::set_linear_velocity_vec(lua, ctx, &source, next_lin)?;
-    world::set_property(
+    world::set_assembly_velocity(
         lua,
         ctx,
         &source,

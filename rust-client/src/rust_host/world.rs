@@ -5771,6 +5771,29 @@ fn release_address_twin(ctx: &WorldRef, id: &str, key: &str) {
 
 
 
+/// Script writes and impulses change one local rigid body. Property signals
+/// are queued, so all members are updated before their listeners run.
+pub(crate) fn set_assembly_velocity(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    key: &str,
+    value: Json,
+) -> mlua::Result<()> {
+    use super::joint_graph::{Graph, Scope};
+    debug_assert!(matches!(key, "AssemblyLinearVelocity" | "AssemblyAngularVelocity"));
+    if ctx.borrow().nodes.server_owned(id) != Some(false) {
+        return set_property(lua, ctx, id, key, value);
+    }
+    let members = Graph::build(ctx, Scope::Rigid)?.connected(id, true)?;
+    if members.iter().all(|p| ctx.borrow().nodes.server_owned(p) == Some(false)) {
+        for part in members {
+            set_property(lua, ctx, &part, key, value.clone())?;
+        }
+    }
+    set_property(lua, ctx, id, key, value)
+}
+
 fn set_property_value(
     lua: &Lua,
     ctx: &WorldRef,

@@ -126,7 +126,7 @@ pub(super) fn set_vec(
     if target.is_some() {
         validate_intent_queue(lua, ctx)?;
     }
-    world::set_property(
+    world::set_assembly_velocity(
         lua,
         ctx,
         id,
@@ -148,6 +148,21 @@ pub(super) fn set_vec(
         )?;
     }
     Ok(())
+}
+
+pub(super) fn set_angular(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::Result<bool> {
+    if !is_basepart(ctx, id) {
+        return Ok(false);
+    }
+    let Value::Vector(v) = value else {
+        return Err(err("AssemblyAngularVelocity expects a Vector3"));
+    };
+    let velocity = [v.x(), v.y(), v.z()];
+    if !velocity.iter().all(|n| n.is_finite()) {
+        return Err(err("AssemblyAngularVelocity expects a finite Vector3"));
+    }
+    world::set_assembly_velocity(lua, ctx, id, "AssemblyAngularVelocity", json!({"$vector3":velocity}))?;
+    Ok(true)
 }
 
 pub(super) fn set(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::Result<bool> {

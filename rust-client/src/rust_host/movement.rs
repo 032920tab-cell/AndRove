@@ -2165,6 +2165,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         world::register_keyed_getter(ctx,key,get_humanoid_state_signal);
     }
     world::register_setter(ctx, "AssemblyLinearVelocity", character_velocity::set);
+    world::register_setter(ctx, "AssemblyAngularVelocity", character_velocity::set_angular);
     character_velocity::install(lua, ctx);
     world::register_setter(ctx, "Gravity", set_gravity);
     world::register_getter(ctx, "Gravity", get_gravity);

@@ -6974,6 +6974,52 @@ mod tests {
     }
 
     #[test]
+    fn welded_velocity_and_impulses_use_the_whole_local_body() {
+        let (lua, _ctx, sched) = setup_world(vec![]);
+        lua.load(r#"
+            local function cube(x)
+                local p=Instance.new("Part",workspace)
+                p.Position=Vector3.new(x,50,0)
+                p.Size=Vector3.one*2
+                p.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+                return p
+            end
+            local a,b=cube(-1),cube(1)
+            b.RootPriority=100
+            local weld=Instance.new("WeldConstraint",a)
+            weld.Part0=a; weld.Part1=b
+            assert(a.AssemblyRootPart==b)
+            local seen
+            local conn=b:GetPropertyChangedSignal("AssemblyLinearVelocity"):Connect(function()
+                seen=a.AssemblyLinearVelocity
+            end)
+            a.AssemblyLinearVelocity=Vector3.xAxis
+            function checkWeld()
+                assert(seen==Vector3.xAxis,"listener saw "..tostring(seen))
+                conn:Disconnect()
+                a.AssemblyAngularVelocity=Vector3.zAxis
+                assert(b.AssemblyLinearVelocity==Vector3.xAxis)
+                assert(b.AssemblyAngularVelocity==Vector3.zAxis)
+                a:ApplyImpulse(Vector3.yAxis*16)
+                -- Izz for a 4x2x2 box of mass 16 is 80/3.
+                a:ApplyAngularImpulse(Vector3.zAxis*(80/3))
+                for _,p in {a,b} do
+                    assert(p.AssemblyLinearVelocity==Vector3.new(1,1,0))
+                    assert(math.abs(p.AssemblyAngularVelocity.Z-2)<1e-5,tostring(p.AssemblyAngularVelocity))
+                end
+                weld.Enabled=false
+                b.AssemblyLinearVelocity=Vector3.zero
+                b.AssemblyAngularVelocity=Vector3.zero
+                assert(a.AssemblyLinearVelocity==Vector3.new(1,1,0))
+                assert(math.abs(a.AssemblyAngularVelocity.Z-2)<1e-5)
+            end
+        "#).exec().unwrap();
+        let report = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        lua.load("checkWeld()").exec().unwrap();
+    }
+
+    #[test]
     fn mixed_welded_materials_share_dynamic_bounce() {
         let (lua, _ctx, _sched) = setup_world(vec![]);
         lua.load(r#"
@@ -6991,7 +7037,6 @@ mod tests {
                 local width=if i<=4 then 2 else 1
                 local a=block(-2+width/2,0,width,first)
                 local b=block(width/2,0,4-width,1-first)
-                a.RootPriority=127
                 local weld=Instance.new("WeldConstraint",a)
                 weld.Part0=a; weld.Part1=b
                 local target=block(0,2+speed/120,4,0)
