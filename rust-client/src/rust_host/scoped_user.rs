@@ -105,7 +105,7 @@ pub(super) fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
     )?;
     constructors.raw_set(
         "fromString",
-        lua.create_function(|lua, v: mlua::String| {
+        lua.create_function(|lua, v: mlua::LuaString| {
             if v.as_bytes().len() > 64 {
                 return Err(Error::runtime("Invalid serialized User"));
             }

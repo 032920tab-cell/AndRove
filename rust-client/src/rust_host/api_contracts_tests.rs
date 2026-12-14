@@ -778,3 +778,65 @@ fn yielding_methods_keep_function_identity_and_validate_receivers() -> Result<()
     )
     .exec()
 }
+
+#[test]
+fn speech_clip_wires_share_samples_across_analyzer_recorder_and_waveform() -> Result<()> {
+    let (lua, w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    w.borrow_mut().snapshot["client_api"] = json!({"speech":{"v":{
+        "tone":{"Rate":8,"Samples":[0.5,0.5,0.5,0.5,-0.5,-0.5,-0.5,-0.5]},
+        "invalid":{"Rate":0,"Samples":[1,2]}
+    }}});
+    lua.load(
+        r#"
+        local audio=game:GetService("SoundService")
+        speech=Instance.new("AudioTextToSpeech",audio)
+        speech.Text,speech.VoiceId,speech.Volume,speech.Speed="tone","v",.5,2
+        local other=speech:Clone()
+        other.Parent=audio
+        assert(other:LoadAsync()==Enum.AssetFetchStatus.Success)
+        speech:Play()
+        assert(speech.TimeLength==.5 and speech.IsLoaded and speech.IsPlaying)
+        assert(speech:GetWaveformAsync(NumberRange.new(0,.5),8)[7]==-.5)
+        other:Unload()
+        local function wire(src,dst)
+            local w=Instance.new("Wire",audio)
+            w.SourceInstance,w.TargetInstance=src,dst
+            assert(w.Connected)
+        end
+        local f=Instance.new("AudioFader",audio)
+        f.Volume=.5
+        rec=Instance.new("AudioRecorder",audio)
+        meter=Instance.new("AudioAnalyzer",audio)
+        wire(speech,f)
+        wire(f,meter)
+        wire(f,rec)
+        rec:RecordAsync()
+    "#,
+    )
+    .exec()?;
+    crate::rust_host::playback::step(&lua, &w, 0.125)?;
+    lua.load(
+        r#"
+        assert(math.abs(meter.PeakLevel-.125)<.0001 and math.abs(meter.RmsLevel-.125)<.0001)
+        speech:Pause()
+        assert(meter.PeakLevel==0)
+    "#,
+    )
+    .exec()?;
+    crate::rust_host::playback::step(&lua, &w, 0.125)?;
+    lua.load(
+        r#"
+        rec:Stop()
+        local replay=Instance.new("AudioPlayer",workspace)
+        replay.AudioContent=rec:GetTemporaryContent()
+        task.spawn(function() replaySamples=replay:GetWaveformAsync(NumberRange.new(0,.25),4) end)
+        speech:Unload()
+        speech.Text="invalid"
+        assert(speech:LoadAsync()==Enum.AssetFetchStatus.Failure)
+    "#,
+    )
+    .exec()?;
+    tick(&lua, &s);
+    lua.load("assert(replaySamples[1]==.125 and replaySamples[2]==.125 and replaySamples[3]==0 and replaySamples[4]==0)").exec()
+}

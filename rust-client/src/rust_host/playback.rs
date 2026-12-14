@@ -48,6 +48,7 @@ mod animation_evaluation;
 #[path = "modern_audio.rs"]
 mod modern_audio;
 pub(super) use modern_audio::forget as forget_recording;
+pub(super) use modern_audio::speech_clip;
 #[path = "animation_tree.rs"]
 mod animation_tree;
 #[path = "animation_replication.rs"]

@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 mod analysis;
 #[path = "audio_samples.rs"]
 mod audio_samples;
+#[path = "speech_samples.rs"]
+mod speech;
+pub(in crate::rust_host) use speech::speech_clip;
 #[path = "audio_recording.rs"]
 mod recording;
 pub(in crate::rust_host) use recording::forget;

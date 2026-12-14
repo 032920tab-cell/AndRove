@@ -29,7 +29,7 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
             }
             match ctx.borrow().nodes.live_class_name(src) {
                 Some("AudioDeviceInput") => return None,
-                Some(PLAYER) => inputs.push((src.to_owned(), gain)),
+                Some(PLAYER | "AudioTextToSpeech") => inputs.push((src.to_owned(), gain)),
                 Some("AudioFader") => {
                     let scale = if flag(ctx, src, "Bypass", false) {
                         1.
@@ -61,6 +61,12 @@ fn mix(lua: &Lua, ctx: &WorldRef, id: &str, complete: &mut bool) -> mlua::Result
     };
     let mut out = vec![0.; n];
     for (src, gain) in inputs {
+        if ctx.borrow().nodes.live_class_name(&src)==Some("AudioTextToSpeech") {
+            if let Some(s)=speech::Source::get(lua,ctx,&src,gain) {
+                s.mix(&mut out,-(n as isize));
+            }
+            continue;
+        }
         ensure(lua, ctx, &src, false, false)?;
         let mut store = ensure_store(lua);
         let now = store.clock;

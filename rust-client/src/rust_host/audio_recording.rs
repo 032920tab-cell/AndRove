@@ -100,7 +100,9 @@ fn start(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> Result<MultiValu
         return Err(err("Too many recording inputs"));
     }
     for (src, _) in inputs {
-        ensure(lua, ctx, &src, true, true)?;
+        if ctx.borrow().nodes.live_class_name(&src) == Some(PLAYER) {
+            ensure(lua, ctx, &src, true, true)?;
+        }
     }
     let all = state(lua);
     let mut data = all.borrow_mut();
@@ -269,8 +271,13 @@ pub(in crate::rust_host::playback) fn record(
             stop(lua, ctx, &id, MultiValue::new())?;
             continue;
         };
-        for (src, _) in &inputs {
-            ensure(lua, ctx, src, true, true)?;
+        let mut speech_inputs = Vec::new();
+        for (src, gain) in &inputs {
+            if ctx.borrow().nodes.live_class_name(src) == Some(PLAYER) {
+                ensure(lua, ctx, src, true, true)?;
+            } else if let Some(source) = speech::Source::get(lua, ctx, src, *gain) {
+                speech_inputs.push(source);
+            }
         }
         let mut data = all.borrow_mut();
         let Some(take) = data.takes.get_mut(&id) else {
@@ -300,6 +307,9 @@ pub(in crate::rust_host::playback) fn record(
             let mut mix = [0.; CHUNK];
             for src in &mut sources {
                 src.mix(&mut mix[..n], start, offset);
+            }
+            for src in &speech_inputs {
+                src.mix(&mut mix[..n], offset as isize);
             }
             let mut buf = [0i16; CHUNK];
             for i in 0..n {

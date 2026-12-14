@@ -18,7 +18,6 @@ local function speech(o)
 end
 local function duration(clip)
     if clip.TimeLength then return clip.TimeLength end
-    if clip.Samples and clip.Rate and clip.Rate>0 then return #clip.Samples/clip.Rate end
     return 0
 end
 function M.LoadAsync(o)
@@ -130,18 +129,9 @@ function M.GetWaveformAsync(o,range,count)
     assert(typeof(range)=="NumberRange" and count>0 and count<=262144 and count%1==0,"Invalid sample range")
     if M.LoadAsync(o)~=status.Success then return {} end
     local clip=state(o).clip
-    local samples=clip.Samples
-    if not samples or #samples==0 then return {} end
     local a,b=math.max(0,range.Min),math.min(o.TimeLength,range.Max)
     if b<=a then return {} end
-    local result=table.create(count)
-    for i=0,count-1 do
-        local index=(a+(b-a)*i/count)/o.TimeLength*#samples
-        local lo=math.min(math.floor(index)+1,#samples)
-        local nextSample=samples[math.min(lo+1,#samples)]
-        result[i+1]=samples[lo]+(nextSample-samples[lo])*(index%1)
-    end
-    return result
+    return clip:waveform(a/o.TimeLength,b/o.TimeLength,count)
 end
 local function frameContent(clip,frame)
     if frame.Captured then return frame.Captured:Content() end

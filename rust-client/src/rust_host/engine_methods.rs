@@ -700,6 +700,16 @@ fn local_methods(ctx: &WorldRef, slot: &'static str, source: &'static str, group
 }
 
 const STATE: &str = "Rove.Engine.InstanceState";
+// The private table holds the lifetime of loaded media, including while
+// paused. Reads from a disconnected wire must not create instance state.
+pub(super) fn media_clip(lua: &Lua, id: &str) -> Option<mlua::AnyUserData> {
+    lua.named_registry_value::<Table>(STATE)
+        .ok()?
+        .raw_get::<Table>(id)
+        .ok()?
+        .raw_get("clip")
+        .ok()
+}
 struct Stateful;
 #[derive(Default)]
 struct Running(std::collections::BTreeSet<String>);

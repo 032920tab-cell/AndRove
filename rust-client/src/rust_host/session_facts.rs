@@ -60,6 +60,9 @@ pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
                 let rss = compat_members::resident_mb();
                 return values::from_json(lua, &json!([heap, (rss - heap).max(0.)]));
             }
+            if topic == "speech" {
+                return super::super::playback::speech_clip(lua, &ctx, a, b);
+            }
             let value = {
                 let w = ctx.borrow();
                 let mut slot = w.snapshot.get("client_api").and_then(|t| t.get(&topic));
