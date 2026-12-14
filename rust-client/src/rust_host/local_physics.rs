@@ -3522,7 +3522,7 @@ fn integrate_assembly(
         return;
     }
 
-    if (matches!(asm.shape,0|2) || round::swept_box(asm,h)) && asm.members.is_empty() && asm.humanoid_id.is_none() {
+    if (matches!(asm.shape,0|2|3|4) || round::swept_box(asm,h)) && asm.members.is_empty() && asm.humanoid_id.is_none() {
         asm.grounded = false;
         return round::advance(ctx, asm, colliders, surface_rows, no_collide, h, substep_contacts, summaries);
     }
@@ -6923,6 +6923,70 @@ mod tests {
                 if i==1 then assert(spin<.02 and speed>599,tostring(speed))
                 elseif i==2 then assert(spin>1 and speed>-599,tostring(spin))
                 else assert(spin<.02 and speed < -599,tostring(speed)) end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn opposing_wedge_slopes_rebound_but_empty_corners_clear() {
+        let (lua, _world, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local props=PhysicalProperties.new(1,0,1)
+            local n=Vector3.new(0,1,-1).Unit
+            for i=1,2 do
+                local origin=Vector3.yAxis*i*40
+                local a=Instance.new("WedgePart",workspace)
+                local b=Instance.new("WedgePart",workspace)
+                a.Size,b.Size=Vector3.one*4,Vector3.one*4
+                a.CustomPhysicalProperties,b.CustomPhysicalProperties=props,props
+                b.Anchored=true
+                b.CFrame=CFrame.new(origin)*CFrame.Angles(math.pi,0,0)
+                if i==1 then
+                    a.Position=origin-6*n
+                    a.AssemblyLinearVelocity=720*n
+                else
+                    -- Bounding boxes cross, but the parallel slopes stay apart.
+                    a.Position=origin-n-Vector3.xAxis*6
+                    a.AssemblyLinearVelocity=720*Vector3.xAxis
+                end
+                workspace:StepPhysics(1/60,{a})
+                local expected=if i==1 then -6*n else Vector3.xAxis*6-n
+                assert((a.Position-origin-expected).Magnitude<.002,tostring(a.Position))
+                assert(a.AssemblyAngularVelocity.Magnitude<.02,tostring(a.AssemblyAngularVelocity))
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn moving_wedge_faces_bounce_on_anchored_plates_through_mass_center() {
+        let (lua, _world, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            for i,class in {"WedgePart","CornerWedgePart","CornerWedgePart"} do
+                local ramp=Instance.new(class,workspace)
+                ramp.Size=Vector3.one*4
+                ramp.CFrame=CFrame.new(0,i*50,0)*CFrame.Angles(0,.4,0)
+                local n=ramp.CFrame:VectorToWorldSpace((if i==1 then Vector3.new(0,1,-1) else Vector3.new(-1,1,0)).Unit)
+                local origin=ramp.Position
+                local plate=Instance.new("Part",workspace)
+                plate.Anchored=true
+                plate.Size=if i==1 then Vector3.new(20,20,.5) else Vector3.one*.5
+                local center=ramp.AssemblyCenterOfMass
+                local face=center-n*(center-origin):Dot(n)
+                if i==3 then face+=ramp.CFrame.LookVector*.5 end
+                plate.CFrame=CFrame.lookAt(face+n*6.25,face)
+                local props=PhysicalProperties.new(1,0,1)
+                ramp.CustomPhysicalProperties,plate.CustomPhysicalProperties=props,props
+                ramp.AssemblyLinearVelocity=720*n
+                workspace:StepPhysics(1/60,{ramp})
+                if i==3 then
+                    assert(ramp.AssemblyLinearVelocity:Dot(n)<0 and ramp.AssemblyAngularVelocity.Magnitude>1)
+                    continue
+                end
+                assert((ramp.AssemblyLinearVelocity+720*n).Magnitude<.05,i..": "..tostring(ramp.AssemblyLinearVelocity))
+                assert((ramp.Position-origin).Magnitude<.002,tostring(ramp.Position))
+                assert(ramp.AssemblyAngularVelocity.Magnitude<.02,tostring(ramp.AssemblyAngularVelocity))
             end
         "#).exec().unwrap();
     }

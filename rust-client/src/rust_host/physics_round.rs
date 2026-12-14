@@ -307,10 +307,6 @@ impl Sweep {
             if event < budget && !colliders.is_empty() {
                 for &(i, _) in &self.rows {
                     let body = &bodies[i];
-                    // Wedges keep the axis-based fixed obstacle solver.
-                    if body.shape > 2 {
-                        continue;
-                    }
                     let speed = len3(body.lin_vel);
                     if speed * dt < 1e-9 {
                         continue;
@@ -340,7 +336,7 @@ impl Sweep {
                     let body = &mut bodies[i];
                     if colliders.is_empty() {
                         body.pos = add3(body.pos, scale3(body.lin_vel, dt));
-                    } else if body.shape >= 3 || (body.shape == 1 && !swept_box(body, remaining)) {
+                    } else if body.shape == 1 && !swept_box(body, remaining) {
                         integrate_assembly(
                             ctx,
                             nearby,
@@ -521,8 +517,11 @@ pub(super) fn advance(
         let col = colliders.get(index);
         let (mu, bounce) = combine_surface_props(body.surface, col.surface(surfaces));
         let surface = summaries::Motion::fixed(ctx, col).at(point);
+        if body.shape >= 3 {
+            body.ensure_inertia(ctx);
+        }
         let arm = ContactArm {
-            arm: sub3(point, body.pos),
+            arm: sub3(point, body.center()),
             inverse: 1. / body.mass,
         };
         let approach = -dot3(sub3(arm.velocity(body), surface), n);

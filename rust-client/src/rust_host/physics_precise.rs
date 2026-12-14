@@ -220,6 +220,9 @@ pub(super) fn fixed_cast(
         if body.shape == 1 && other.shape == 1 {
             return box_contact::fixed(body, other, dir, distance);
         }
+        if matches!((body.shape, other.shape), (3 | 4, 1 | 3 | 4) | (1, 3 | 4)) {
+            return poly::fixed(body, other, dir, distance);
+        }
         if body.shape == 2
             && other.shape == 2
             && len3(cross3(col0(&body.rot), col0(&other.rotation))) < 1e-7

@@ -263,10 +263,51 @@ fn solve(
     b: &SimulatedAssembly,
     limit: f64,
 ) -> Option<(f64, summaries::Face, f64)> {
-    let left = Hull::new(a);
-    let right = Hull::new(b);
-    let delta = sub3(a.pos, b.pos);
-    let velocity = sub3(a.lin_vel, b.lin_vel);
+    sweep(
+        &Hull::new(a),
+        &Hull::new(b),
+        a.pos,
+        a.lin_vel,
+        sub3(a.pos, b.pos),
+        sub3(a.lin_vel, b.lin_vel),
+        limit,
+    )
+}
+
+pub(super) fn fixed(
+    a: &SimulatedAssembly,
+    b: &geometry::PosedPrimitive,
+    dir: V,
+    limit: f64,
+) -> Option<(f64, summaries::Face, f64)> {
+    let target = Hull::from_frame(b.shape as u8, b.rotation, scale3(b.size, 0.5));
+    let (d, mut face, depth) = sweep(
+        &Hull::new(a),
+        &target,
+        a.pos,
+        dir,
+        sub3(a.pos, b.position),
+        dir,
+        limit,
+    )?;
+    if dot3(dir, face.normal) >= -1e-7 {
+        return None;
+    }
+    // Fixed surfaces take none of the overlap correction.
+    let depth = depth.max(0.);
+    face.point = add3(face.point, scale3(face.normal, depth * 0.5));
+    Some((d, face, depth))
+}
+
+fn sweep(
+    left: &Hull,
+    right: &Hull,
+    pos: V,
+    motion: V,
+    delta: V,
+    velocity: V,
+    limit: f64,
+) -> Option<(f64, summaries::Face, f64)> {
     let mut enter = 0.;
     let mut exit = limit;
     let mut depth = f64::INFINITY;
@@ -314,9 +355,9 @@ fn solve(
     if enter > 0. {
         depth = 0.;
     }
-    let origin = add3(a.pos, scale3(a.lin_vel, enter));
+    let origin = add3(pos, scale3(motion, enter));
     let separation = add3(delta, scale3(velocity, enter));
-    let (point, area) = patch(&left, &right, separation, normal, depth);
+    let (point, area) = patch(left, right, separation, normal, depth);
     Some((
         enter,
         summaries::Face {
