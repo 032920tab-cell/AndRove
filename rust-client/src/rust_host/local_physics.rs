@@ -6977,6 +6977,35 @@ mod tests {
     }
 
     #[test]
+    fn light_centers_balance_heavy_simultaneous_impacts() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            for i=1,8 do
+                local start=if i<=4 then 3 else 1.875
+                local function body(s,height)
+                    local p=Instance.new("Part",workspace)
+                    if i%2==0 then p.Shape=Enum.PartType.Ball end
+                    p.Size=Vector3.one*2
+                    p.Position=Vector3.new(s*start,30*i+height,0)
+                    p.CustomPhysicalProperties=PhysicalProperties.new(if s==0 then .1 else 100,.3,.5)
+                    p.AssemblyLinearVelocity=Vector3.xAxis*(-s*120)
+                    return p
+                end
+                local side=if (i-1)%4<2 then 1 else -1
+                local a,b,c=body(side,0),body(0,0),body(-side,0)
+                local d,e,f=body(-side,10),body(0,10),body(side,10)
+                workspace:StepPhysics(1/60,{c,a,b,d,e,f})
+                local finish=if i<=4 then 2.5 else 3
+                for p,s in {[a]=side,[b]=0,[c]=-side,[d]=-side,[e]=0,[f]=side} do
+                    assert(math.abs(p.AssemblyLinearVelocity.X-s*60)<.001,i..": "..tostring(p.AssemblyLinearVelocity))
+                    assert(math.abs(p.Position.X-s*finish)<.001,i..": "..tostring(p.Position))
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn simultaneous_overlaps_preserve_center_of_mass_and_rebound() {
         let (lua, _ctx, _sched) = setup_world(vec![]);
         lua.load(r#"

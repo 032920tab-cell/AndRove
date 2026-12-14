@@ -762,6 +762,94 @@ fn resolve_batch(
             );
         }
     }
+    // A light body between heavy neighbors can require thousands of scalar
+    // projections. Seed adjacent coupled contacts with the exact two-row
+    // normal solve before iterating friction and the remaining constraints.
+    // Spatial traversal interleaves independent collisions. Group by the
+    // lighter endpoint so contacts squeezing the same light body stay paired.
+    if hits.len() > 2 {
+        hits.sort_unstable_by_key(|hit| {
+            if hit.left.inverse >= hit.right.inverse {
+                hit.i
+            } else {
+                hit.j
+            }
+        });
+    }
+    let mut rows = hits.as_mut_slice();
+    while let [first, second, ..] = rows {
+        let shared = if first.i == second.i || first.i == second.j {
+            first.i
+        } else if first.j == second.i || first.j == second.j {
+            first.j
+        } else {
+            rows = &mut rows[1..];
+            continue;
+        };
+        let axis = |hit: &Hit| {
+            if hit.i == shared {
+                (hit.face.normal, hit.left.arm)
+            } else {
+                (scale3(hit.face.normal, -1.), hit.right.arm)
+            }
+        };
+        let (n1, r1) = axis(first);
+        let (n2, r2) = axis(second);
+        let body = &bodies[shared];
+        let linear = dot3(n1, n2) / body.mass;
+        let coupling = linear + dot3(cross3(r1, n1), body.spin(cross3(r2, n2)));
+        let solve = |a: f64, b: f64, c: f64, x: f64, y: f64| {
+            let det = a * b - c * c;
+            if det <= 1e-12 * a * b {
+                return [0., 0.];
+            }
+            let u = (b * x - c * y) / det;
+            let v = (a * y - c * x) / det;
+            if u >= 0. && v >= 0. {
+                [u, v]
+            } else {
+                [0., 0.]
+            }
+        };
+        let closing = |h: &Hit| {
+            h.target
+                - dot3(
+                    sub3(
+                        h.left.velocity(&bodies[h.i]),
+                        h.right.velocity(&bodies[h.j]),
+                    ),
+                    h.face.normal,
+                )
+        };
+        let depth =
+            |h: &Hit| h.separation - dot3(sub3(bodies[h.i].pos, bodies[h.j].pos), h.face.normal);
+        let impulses = solve(
+            first.normal_response,
+            second.normal_response,
+            coupling,
+            closing(first),
+            closing(second),
+        );
+        let corrections = solve(
+            first.left.inverse + first.right.inverse,
+            second.left.inverse + second.right.inverse,
+            linear,
+            depth(first),
+            depth(second),
+        );
+        for (k, h) in [first, second].into_iter().enumerate() {
+            let (l, r) = bodies.split_at_mut(h.j);
+            let (a, b) = (&mut l[h.i], &mut r[0]);
+            h.impulse = impulses[k];
+            h.correction = corrections[k];
+            let n = h.face.normal;
+            h.left.push(a, scale3(n, h.impulse));
+            h.right.push(b, scale3(n, -h.impulse));
+            a.pos = add3(a.pos, scale3(n, h.correction * h.left.inverse));
+            b.pos = sub3(b.pos, scale3(n, h.correction * h.right.inverse));
+        }
+        rows = &mut rows[2..];
+    }
     // Project accumulated impulses, so a later constraint can undo excess
     // normal force or reduce the friction budget of an earlier one.
     for _ in 0..48 {
