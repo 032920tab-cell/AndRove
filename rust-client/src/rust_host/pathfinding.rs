@@ -1665,8 +1665,8 @@ impl NavWorld {
                     return Some(());
                 };
                 let materials = data.get("materials").and_then(Json::as_array);
-                let common_mat = data.get("material");
-                let half = [cell_size[0] * 0.5, cell_size[1] * 0.5, cell_size[2] * 0.5];
+                let common_mat = data.get("material").and_then(material_name_from_json);
+                let common_cost = resolve_cost(costs, "", common_mat.as_deref());
 
                 // Restrict index ranges to expanded_bounds so large voxel grids stay O(local).
                 let ix0 = (((expanded_bounds.low[0] - origin[0]) / cell_size[0]).floor().max(0.0)
@@ -1688,42 +1688,22 @@ impl NavWorld {
                     as usize)
                     .min(sz);
 
-                for ix in ix0..ix1 {
-                    for iy in iy0..iy1 {
-                        for iz in iz0..iz1 {
-                            let flat = ix * sy * sz + iy * sz + iz;
-                            if occ[flat].as_bool() != Some(true) {
-                                continue;
-                            }
-                            if solids.len() >= MAX_OBSTACLES_IN_QUERY { return None; }
-                            let mat_name = materials
-                                .and_then(|m| m.get(flat))
-                                .or(common_mat)
-                                .and_then(material_name_from_json);
-                            let cost_mult = resolve_cost(costs, "", mat_name.as_deref());
-                            let center = [
-                                origin[0] + cell_size[0] * (ix as f64 + 0.5),
-                                origin[1] + cell_size[1] * (iy as f64 + 0.5),
-                                origin[2] + cell_size[2] * (iz as f64 + 0.5),
-                            ];
-                            let bounds = Bounds {
-                                low: [center[0] - half[0], center[1] - half[1], center[2] - half[2]],
-                                high: [center[0] + half[0], center[1] + half[1], center[2] + half[2]],
-                            };
-                            solids.push(SolidObstacle {
-                                bounds,
-                                geom: ShapeGeometry::AxisAlignedYBox {
-                                    center,
-                                    rot_xz: [1.0, 0.0, 0.0, 1.0],
-                                    half,
-                                },
-                                cost_mult,
-                                label: String::new(),
-                                is_truss: false,
-                            });
-                        }
-                    }
-                }
+                terrain::collect_grid(
+                    [ix0..ix1, iy0..iy1, iz0..iz1], origin, cell_size,
+                    |ix, iy, iz| {
+                        let flat = (ix * sy + iy) * sz + iz;
+                        if occ[flat].as_bool() != Some(true) { return None; }
+                        let Some(value) = materials.and_then(|m| m.get(flat)) else {
+                            return Some(common_cost);
+                        };
+                        let name = value["$enum"]["name"].as_str().or_else(|| {
+                            let code = value["$enum"]["value"].as_i64().or_else(|| value.as_i64())?;
+                            material_names().get(&code).map(String::as_str)
+                        });
+                        Some(resolve_cost(costs, "", name))
+                    },
+                    solids,
+                )?;
             }
             Some("triangle_mesh") => {
                 let Some(verts_json) = data

@@ -1321,6 +1321,51 @@ fn check_occlusion_async_fires_blocked_and_unblocked_signals() -> mlua::Result<(
 }
 
 #[test]
+fn dense_snapshot_floor_keeps_material_seams_and_air_gaps() -> mlua::Result<()> {
+    for hole in [false,true] {
+        let mut occupancy=Vec::new();
+        let mut materials=Vec::new();
+        for x in 0..128 {
+            for _ in 0..96 {
+                let strip=(58..70).contains(&x);
+                occupancy.push(!hole || !strip);
+                materials.push(if strip { 2048 } else { 1280 });
+            }
+        }
+        let snapshot=json!({
+            "version":1,"sequence":1,"services":{"Workspace":"ws"},
+            "nodes":[
+                {"id":"game","class_name":"DataModel","name":"game","parent":null},
+                {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+                {"id":"grid","class_name":"Terrain","name":"Terrain","parent":"ws",
+                 "server_owned":true,"properties":{"CollisionGeometry":{
+                     "kind":"voxel_grid","origin":[-64,-2,-24],"cell_size":[1,2,0.5],
+                     "dimensions":[128,1,96],"occupancy":occupancy,"materials":materials
+                 }}}
+            ]
+        });
+        let world=Rc::new(RefCell::new(World::from_snapshot(&snapshot,None).unwrap()));
+        let lua=Lua::new();
+        install_bindings(&lua,&world)?;
+        lua.globals().set("hole",hole)?;
+        lua.load(r#"
+            local function route(cost)
+                local p=game:GetService("PathfindingService"):CreatePath({
+                    AgentCanJump=false, Costs={Water=cost}
+                })
+                p:ComputeAsync(Vector3.new(-40,2,0),Vector3.new(40,2,0))
+                return p
+            end
+            local p=route(1)
+            assert(p.Status==(if hole then Enum.PathStatus.NoPath else Enum.PathStatus.Success),"floor")
+            for _,wp in p:GetWaypoints() do assert(math.abs(wp.Position.Y)<.01) end
+            assert(route(math.huge).Status==Enum.PathStatus.NoPath,"material barrier")
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn reports_honest_failure_statuses_and_supports_terrain_voxels() -> mlua::Result<()> {
     // Build a snapshot containing Terrain with a real voxel_grid floor
     let mut occ = Vec::new();
