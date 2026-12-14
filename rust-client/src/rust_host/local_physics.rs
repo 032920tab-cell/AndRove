@@ -3098,7 +3098,7 @@ fn run_simulation(
                 && flights.defer_spin(index, asm) {
                 continue;
             }
-            if trace { spin::record(asm,0.,h); }
+            if trace { spin::record(asm,0.,h,false); }
             integrate_rotation(asm, h);
         }
         if has_hulls {
@@ -9656,6 +9656,48 @@ mod tests {
         let result:String=lua.load("table.sort(hits) return table.concat(hits,',')").eval().unwrap();
         assert_eq!(result,expected);
         }
+    }
+
+    #[test]
+    fn tumbling_sensor_follows_free_rotation_not_initial_spin_axis() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=0
+            local spin=Vector3.new(90,0,90)
+            local function body(y)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.new(8,1,1)
+                p.Position=Vector3.yAxis*y
+                p.CanCollide=false
+                p.AssemblyAngularVelocity=spin
+                return p
+            end
+            local probe=body(80)
+            workspace:StepPhysics(1/120,{probe})
+            probe.AssemblyAngularVelocity=Vector3.zero
+            local root=body(40)
+            local function marker(offset)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one*.4
+                p.Position=root.Position+offset
+                p.Anchored=true
+                return p
+            end
+            local tip=marker(Vector3.xAxis*6)
+            tip.Anchored=false
+            tip.Massless=true
+            tip.CanCollide=false
+            local link=Instance.new("WeldConstraint",root)
+            link.Part0=root;link.Part1=tip
+            expected=marker(probe.CFrame.RightVector*6)
+            local wrong=marker(CFrame.fromAxisAngle(spin.Unit,spin.Magnitude/120).RightVector*6)
+            hits={}
+            tip.Touched:Connect(function(p) table.insert(hits,p) end)
+            workspace:StepPhysics(1/60,{root})
+            root.AssemblyAngularVelocity=Vector3.zero
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,2,1./60.);
+        lua.load("assert(#hits==1 and hits[1]==expected,tostring(#hits))").exec().unwrap();
     }
 
     #[test]

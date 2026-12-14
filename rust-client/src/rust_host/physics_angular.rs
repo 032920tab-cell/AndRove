@@ -3,21 +3,30 @@
 use super::*;
 use geometry::assembly_inertia;
 
-impl SimulatedAssembly {
+#[derive(Clone, Copy)]
+pub(super) struct FreeSpin {
+    pub(super) rotation: [f64; 9],
+    inverse: [[f64; 3]; 3],
+    momentum: [f64; 3],
+    speed: f64,
+    bound: f64,
+}
+
+impl FreeSpin {
     /// Implicit midpoint for body-frame momentum M' = M x omega. The
     /// corresponding Cayley rotation transports M back to the same world
     /// vector and preserves rotational energy, including off-diagonal inertia.
-    pub(super) fn integrate_free_spin(&mut self, h: f64, speed: f64) -> bool {
-        let Some(mass) = &self.inertia else {
-            return false;
+    pub(super) fn new(body: &SimulatedAssembly, speed: f64) -> Option<Self> {
+        let Some(mass) = &body.inertia else {
+            return None;
         };
         let tensor = mass.tensor;
-        let omega = mul_mat_vec(&transpose_mat(&self.rot), self.ang_vel);
-        let mut momentum = assembly_inertia::multiply(tensor, omega);
+        let omega = mul_mat_vec(&transpose_mat(&body.rot), body.ang_vel);
+        let momentum = assembly_inertia::multiply(tensor, omega);
         if len3(cross3(momentum, omega)) <= 1e-7 * speed * len3(momentum) {
-            return false;
+            return None;
         }
-        let before = self.rot;
+        let before = body.rot;
         // Symmetry lets us use the three solved columns as rows, once
         // per flight instead of factoring the tensor at every iteration.
         let mut inverse = [[0.; 3]; 3];
@@ -25,16 +34,77 @@ impl SimulatedAssembly {
             let mut axis = [0.; 3];
             axis[i] = 1.;
             let Ok(column) = assembly_inertia::solve(tensor, axis) else {
-                return false;
+                return None;
             };
             *row = column;
         }
-        let mut rotation = before;
+        // Bound omega using energy and momentum. For every eigenvalue
+        // x of inverse inertia in [lo,hi], x² <= (lo+hi)x - lo*hi.
+        let mut lo = f64::INFINITY;
+        let mut hi = 0f64;
+        for (i, row) in inverse.iter().enumerate() {
+            let radius = row[(i + 1) % 3].abs() + row[(i + 2) % 3].abs();
+            lo = lo.min(row[i] - radius);
+            hi = hi.max(row[i] + radius);
+        }
+        let bound = ((lo + hi) * dot3(momentum, omega) - lo * hi * dot3(momentum, momentum))
+            .sqrt()
+            .max(speed);
+        Some(Self {
+            rotation: before,
+            inverse,
+            momentum,
+            speed,
+            bound,
+        })
+    }
+
+    pub(super) fn tip_bound(&self, offset: [f64; 3], rotation: &[f64; 9], size: [f64; 3]) -> f64 {
+        let radius = len3(offset) + 0.5 * len3(size);
+        let mut bound = self.bound * radius;
+        // For a symmetric top the axial and transverse spin magnitudes
+        // are constant. Axial roll only sweeps the cross-section of a beam.
+        let m = self.inverse;
+        if m[0][1] == 0. && m[0][2] == 0. && m[1][2] == 0. {
+            for i in 0..3 {
+                let j = (i + 1) % 3;
+                let k = (i + 2) % 3;
+                if m[j][j] != m[k][k] {
+                    continue;
+                }
+                let axis = [self.rotation[i], self.rotation[i + 3], self.rotation[i + 6]];
+                let mut width = len3(cross3(axis, offset));
+                for n in 0..3 {
+                    width += 0.5
+                        * size[n]
+                        * len3(cross3(
+                            axis,
+                            [rotation[n], rotation[n + 3], rotation[n + 6]],
+                        ));
+                }
+                let axial = (self.momentum[i] * m[i][i]).abs();
+                let transverse = self.momentum[j].hypot(self.momentum[k]) * m[j][j];
+                bound = bound.min(axial * width + transverse * radius);
+            }
+        }
+        bound
+    }
+
+    pub(super) fn sample(&self, h: f64) -> Option<([f64; 9], [f64; 3])> {
+        let mut rotation = self.rotation;
+        let mut momentum = self.momentum;
+        let inverse = self.inverse;
+        let speed = self.speed;
         // Bound the midpoint iteration on fast spins. Never commit a
         // partially advanced pose if an ill-conditioned tensor fails.
         let steps = ((speed * h / 0.25).ceil() as usize).clamp(1, 128);
-        let half = h / (2. * steps as f64);
-        for _ in 0..steps {
+        // Use the same prefix for every sample, even across step boundaries.
+        let dt = (0.25 / speed).max(h / 128.);
+        for i in 0..steps {
+            let half = 0.5 * dt.min(h - i as f64 * dt);
+            if half <= 0. {
+                break;
+            }
             let mut mid = momentum;
             let mut converged = false;
             for _ in 0..16 {
@@ -43,7 +113,7 @@ impl SimulatedAssembly {
                 if len3(sub3(next, mid)) <= 1e-11 * len3(momentum) {
                     let norm = len3(w);
                     if !norm.is_finite() || norm == 0. {
-                        return false;
+                        return None;
                     }
                     let turn = axis_angle_matrix(scale3(w, 1. / norm), 2. * (half * norm).atan());
                     rotation = mul_mat(&rotation, &turn);
@@ -54,15 +124,25 @@ impl SimulatedAssembly {
                 mid = next;
             }
             if !converged {
-                return false;
+                return None;
             }
         }
         let final_spin = assembly_inertia::multiply(inverse, momentum);
         let omega = mul_mat_vec(&rotation, final_spin);
         if !omega.iter().all(|v| v.is_finite()) {
-            return false;
+            return None;
         }
-        self.rot = orthonormalize(rotation);
+        Some((orthonormalize(rotation), omega))
+    }
+}
+
+impl SimulatedAssembly {
+    pub(super) fn integrate_free_spin(&mut self, h: f64, speed: f64) -> bool {
+        let Some((rot, omega)) = FreeSpin::new(self, speed).and_then(|spin| spin.sample(h)) else {
+            return false;
+        };
+        let before = self.rot;
+        self.rot = rot;
         self.ang_vel = omega;
         self.keep_center(before);
         true

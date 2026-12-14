@@ -1,9 +1,12 @@
 //! Sweep about a translating assembly mass center. Time is measured in seconds.
 use super::*;
 use geometry::PosedPrimitive as Solid;
+use physics_angular::FreeSpin;
 
 #[derive(Clone, Copy)]
 struct Flight {
+    tumble: Option<FreeSpin>,
+    offset: f64,
     part: Solid,
     center: [f64; 3],
     linear: [f64; 3],
@@ -11,6 +14,7 @@ struct Flight {
 }
 
 pub(super) struct ArcStep {
+    tumble: Option<Box<FreeSpin>>,
     start: f64,
     duration: f64,
     pos: [f64; 3],
@@ -20,7 +24,7 @@ pub(super) struct ArcStep {
     angular: [f64; 3],
 }
 
-pub(super) fn record(b: &mut SimulatedAssembly, start: f64, duration: f64) {
+pub(super) fn record(b: &mut SimulatedAssembly, start: f64, duration: f64, fixed_axis: bool) {
     if !b.can_touch
         || b.humanoid_id.is_some()
         || (!b.compound() && b.shape == 0)
@@ -29,6 +33,11 @@ pub(super) fn record(b: &mut SimulatedAssembly, start: f64, duration: f64) {
         return;
     }
     let step = ArcStep {
+        tumble: if fixed_axis {
+            None
+        } else {
+            FreeSpin::new(b, len3(b.ang_vel)).map(Box::new)
+        },
         start,
         duration,
         pos: b.pos,
@@ -67,6 +76,7 @@ pub(super) fn waypoint(b: &mut SimulatedAssembly, time: f64) {
         return;
     }
     let step = ArcStep {
+        tumble: None,
         start,
         duration,
         pos,
@@ -84,6 +94,8 @@ impl ArcStep {
     fn flight(&self, m: MemberView<'_>) -> Flight {
         let (position, rotation) = compose_frame(self.pos, self.rot, *m.rel_pos, *m.rel_rot);
         Flight {
+            tumble: self.tumble.as_deref().copied(),
+            offset: 0.,
             part: Solid {
                 position,
                 rotation,
@@ -114,6 +126,8 @@ pub(super) fn sensor_bounds(b: &SimulatedAssembly, m: MemberView<'_>) -> Option<
 
 pub(super) fn sensor_fixed(b: &SimulatedAssembly, m: MemberView<'_>, part: Solid) -> bool {
     let fixed = Flight {
+        tumble: None,
+        offset: 0.,
         part,
         center: part.position,
         linear: [0.; 3],
@@ -137,6 +151,8 @@ pub(super) fn sensor_pair(
     let straight = |body: &SimulatedAssembly, member: MemberView<'_>| {
         let part = precise::sensor(body, member);
         Flight {
+            tumble: None,
+            offset: 0.,
             part,
             center: part.position,
             linear: scale3(sub3(body.pos, body.step_start), 1. / h),
@@ -156,11 +172,7 @@ pub(super) fn sensor_pair(
             let at = |s: Option<&ArcStep>, body: &SimulatedAssembly, member: MemberView<'_>| {
                 let f = s.map_or_else(|| straight(body, member), |s| s.flight(member));
                 let t = start - s.map_or(0., |s| s.start);
-                Flight {
-                    part: f.pose(t),
-                    center: f.pivot(t),
-                    ..f
-                }
+                Flight { offset: t, ..f }
             };
             if sensor_crosses(at(x, a, m), at(y, b, n), dt) {
                 return true;
@@ -179,8 +191,8 @@ pub(super) fn sensor_pair(
 fn sensor_crosses(a: Flight, b: Flight, dt: f64) -> bool {
     if a.angular == [0.; 3] && b.angular == [0.; 3] {
         return a
-            .part
-            .crosses(&b.part, scale3(sub3(a.linear, b.linear), dt))
+            .pose(0.)
+            .crosses(&b.pose(0.), scale3(sub3(a.linear, b.linear), dt))
             .unwrap_or(false);
     }
     matches!(cast(a, b, dt), Ok(Some(_)))
@@ -189,6 +201,8 @@ fn sensor_crosses(a: Flight, b: Flight, dt: f64) -> bool {
 impl Flight {
     fn body(b: &SimulatedAssembly, part: Solid) -> Self {
         Self {
+            tumble: FreeSpin::new(b, len3(b.ang_vel)),
+            offset: 0.,
             part,
             center: b.center(),
             linear: b.lin_vel,
@@ -196,30 +210,49 @@ impl Flight {
         }
     }
     fn speed_bound(&self) -> f64 {
-        len3(self.angular)
-            * (len3(sub3(self.part.position, self.center)) + len3(self.part.size) * 0.5)
+        let offset = sub3(self.part.position, self.center);
+        if let Some(spin) = &self.tumble {
+            return spin.tip_bound(offset, &self.part.rotation, self.part.size);
+        }
+        len3(self.angular) * (len3(offset) + len3(self.part.size) * 0.5)
     }
     fn pivot(&self, time: f64) -> [f64; 3] {
-        add3(self.center, scale3(self.linear, time))
+        add3(self.center, scale3(self.linear, time + self.offset))
     }
     fn velocity(&self, time: f64, point: [f64; 3]) -> [f64; 3] {
         add3(
             self.linear,
-            cross3(self.angular, sub3(point, self.pivot(time))),
+            cross3(
+                self.tumble
+                    .as_ref()
+                    .and_then(|spin| spin.sample(time + self.offset))
+                    .map_or(self.angular, |(_, w)| w),
+                sub3(point, self.pivot(time)),
+            ),
         )
     }
     fn pose(&self, time: f64) -> Solid {
         let speed = len3(self.angular);
-        if time == 0. {
+        let elapsed = time + self.offset;
+        if elapsed == 0. {
             return self.part;
         }
         if speed < 1e-8 {
             return Solid {
-                position: add3(self.part.position, scale3(self.linear, time)),
+                position: add3(self.part.position, scale3(self.linear, elapsed)),
                 ..self.part
             };
         }
-        let step = axis_angle_matrix(scale3(self.angular, 1. / speed), speed * time);
+        let step = self
+            .tumble
+            .as_ref()
+            .and_then(|spin| {
+                let (rotation, _) = spin.sample(elapsed)?;
+                Some(mul_mat(&rotation, &transpose_mat(&spin.rotation)))
+            })
+            .unwrap_or_else(|| {
+                axis_angle_matrix(scale3(self.angular, 1. / speed), speed * elapsed)
+            });
         Solid {
             position: add3(
                 self.pivot(time),
@@ -294,9 +327,11 @@ pub(super) fn members(
     let mut right = Flight::body(b, precise::piece(b, j));
     if !spin_a {
         left.angular = [0.; 3];
+        left.tumble = None;
     }
     if !spin_b {
         right.angular = [0.; 3];
+        right.tumble = None;
     }
     cast(left, right, limit).ok().flatten()
 }
@@ -379,6 +414,8 @@ pub(super) fn wall(
             }
             let part = precise::posed(ctx, &col.id, col.shape, col.bounds).ok_or(())?;
             let fixed = Flight {
+                tumble: None,
+                offset: 0.,
                 part,
                 center: part.position,
                 linear: [0.; 3],

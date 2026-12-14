@@ -462,14 +462,15 @@ impl Sweep {
                 for &(i, _) in &self.rows {
                     let body = &mut bodies[i];
                     if self.rotates(i) {
+                        let fixed_axis = event == budget || self.fallback.contains(&i);
                         if trace {
-                            spin::record(body, duration - remaining, dt);
+                            spin::record(body, duration - remaining, dt, fixed_axis);
                         }
                         let speed = len3(body.ang_vel);
                         if speed > 1e-8 {
                             // An unresolved sweep falls back to a translation
                             // cast using the endpoint of its fixed-axis arc.
-                            if event == budget || self.fallback.contains(&i) {
+                            if fixed_axis {
                                 integrate_fixed_axis(body, dt, speed);
                             } else {
                                 integrate_rotation(body, dt);
