@@ -6043,6 +6043,9 @@ fn set_property_value_watched(
     if changed && matches!(key, "Name" | "Parent") {
         resolve_instance_handle_waiters(lua, ctx)?;
     }
+    if changed && key == "Generator" && class.as_deref() == Some("ProceduralModel") {
+        super::engine_methods::watch_generator(lua, ctx, id)?;
+    }
     Ok(())
 }
 

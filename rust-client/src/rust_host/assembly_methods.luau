@@ -199,14 +199,10 @@ local function generate(model,force)
         if not model:IsDescendantOf(game) then return false end
     end
     local generator,size,attrs=model.Generator,model.Size,model:GetAttributes()
-    if matches(cache.generated,generator,size,attrs) then return true end
+    if generator and matches(cache.generated,generator,size,attrs) and cache.generated.folder.Parent==model then return true end
     if not generator then
-        if cache.generated then
-            local old=cache.generated.folder
-            if model.PrimaryPart and model.PrimaryPart:IsDescendantOf(old) then model.PrimaryPart=nil end
-            if old.Parent==model then old:Destroy() end
-            cache.generated=nil
-        end
+        -- The last successful contents remain editable after detaching a module.
+        if cache.generated then cache.generated.generator=nil end
         set(model,"GenerationError","")
         return true
     end
@@ -217,15 +213,29 @@ local function generate(model,force)
     local ok,err=pcall(function()
         local module=require(generator)
         assert(type(module)=="table" and type(module.OnGenerate)=="function","Generator must define OnGenerate")
-        local values=table.clone(module.Attributes or {})
-        for k,v in attrs do values[k]=v end
+        assert(model.Generator==generator,"Generator was replaced")
+        for k,v in module.Attributes or {} do
+            if model:GetAttribute(k)==nil then
+                model:SetAttribute(k,v)
+                attrs[k]=model:GetAttribute(k)
+            end
+        end
+        local values=table.clone(attrs)
+        local start=os.clock()
         local params={Size=size,Attributes=values,Pause=function()
-            if not force then task.wait() end
+            if not force and os.clock()-start>=0.002 then
+                task.wait()
+                start=os.clock()
+            end
         end}
         module.OnGenerate(params,folder)
         assert(folder.Parent==nil,"Generator cannot reparent targetContainer")
     end)
     cache.generating=nil
+    if cache.dirty then
+        cache.dirty=nil
+        if cache.changed then cache.changed() end
+    end
     if not ok or not model:IsDescendantOf(game) or not matches(pending,model.Generator,model.Size,model:GetAttributes()) then
         folder:Destroy()
         if not ok and model:IsDescendantOf(game) then set(model,"GenerationError",string.sub(tostring(err),1,2048)) end
@@ -241,6 +251,37 @@ local function generate(model,force)
     set(model,"GenerationError","")
     return true
 end
-function M.ForceGeneration(model) return generate(model,true) end
+function M.observe(model)
+    local cache=state(model)
+    if not cache.changed then
+        local function schedule()
+            if cache.queued or not model.Parent or not model:IsDescendantOf(game) then return end
+            local g=model.Generator
+            if not g or not owned(g) or not g:IsA("ModuleScript") then return end
+            cache.queued=true
+            task.defer(function()
+                cache.queued=nil
+                if not model.Parent or not model:IsDescendantOf(game) then return end
+                local current=model.Generator
+                if not current or not owned(current) then return end
+                if cache.generating then cache.dirty=true;return end
+                generate(model,false)
+            end)
+        end
+        cache.changed=schedule
+        model:GetPropertyChangedSignal("Size"):Connect(schedule)
+        model.AttributeChanged:Connect(schedule)
+        model.AncestryChanged:Connect(schedule)
+    end
+    if not model.Generator then
+        if cache.generated then cache.generated.generator=nil end
+        set(model,"GenerationError","")
+    else cache.changed() end
+end
+function M.ForceGeneration(model)
+    local ok=generate(model,true)
+    if not ok and state(model).changed then state(model).changed() end
+    return ok
+end
 function M.WaitForGenerationAsync(model) return generate(model,false) end
 return M

@@ -502,3 +502,58 @@ fn screenshot_history_does_not_pile_up_between_lua_gc_cycles() -> Result<()> {
     lua.gc_restart();
     Ok(())
 }
+
+#[test]
+fn procedural_models_coalesce_edits_and_preserve_contents_on_detach() -> Result<()> {
+    let (lua, _w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    lua.load(
+        r#"
+        proc=Instance.new("ProceduralModel")
+        gen=Instance.new("ModuleScript",workspace)
+        client.registerScriptSource(gen,[[
+            local mod={Attributes={Factor=2},count=0}
+            function mod.OnGenerate(params,target)
+                mod.count+=1
+                local part=Instance.new("Part",target)
+                part.Size=params.Size*params.Attributes.Factor
+                part.Name=tostring(mod.count)
+                target:SetPrimaryPart(part)
+            end
+            return mod
+        ]])
+        proc.Generator=gen
+        proc.Parent=workspace
+        proc.Size=Vector3.new(2,3,4)
+    "#,
+    )
+    .exec()?;
+    for _ in 0..4 {
+        tick(&lua, &s);
+    }
+    lua.load(r#"
+        assert(proc:GetAttribute("Factor")==2,proc.GenerationError)
+        assert(proc.PrimaryPart and proc.PrimaryPart.Name=="1" and proc.PrimaryPart.Size==proc.Size*2,proc.GenerationError)
+        proc:SetAttribute("Factor",3)
+        proc:SetAttribute("Factor",4)
+        proc.Size=Vector3.new(3,3,3)
+    "#).exec()?;
+    for _ in 0..4 {
+        tick(&lua, &s);
+    }
+    lua.load(
+        r#"
+        assert(proc.PrimaryPart.Name=="2" and proc.PrimaryPart.Size==proc.Size*4)
+        keep=proc.PrimaryPart
+        proc.Generator=nil
+        proc:SetAttribute("Factor",5)
+        assert(proc:ForceGeneration() and proc.PrimaryPart==keep)
+    "#,
+    )
+    .exec()?;
+    for _ in 0..3 {
+        tick(&lua, &s);
+    }
+    lua.load("assert(proc.PrimaryPart==keep and keep:IsDescendantOf(proc));proc:Destroy()")
+        .exec()
+}

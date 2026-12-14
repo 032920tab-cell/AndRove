@@ -101,6 +101,26 @@ fn generate(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<Valu
     .raw_get(key)
 }
 
+// Install listeners only on authored generators. Do not scan for models or
+// require modules from received worlds as a side effect of a frame tick.
+pub(super) fn watch_generator(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<()> {
+    if lua
+        .app_data_ref::<super::scheduler::SchedulerRef>()
+        .is_none()
+        || !ctx.borrow().nodes.get(id).is_some_and(|n| !n.server_owned)
+    {
+        return Ok(());
+    }
+    let f = library(
+        lua,
+        ctx,
+        "Rove.Assembly",
+        include_str!("assembly_methods.luau"),
+    )?
+    .raw_get::<Function>("observe")?;
+    f.call(world::instance(lua, ctx, id)?)
+}
+
 pub(super) fn install(ctx: &WorldRef) {
     super::lifecycle::script_coverage::install(ctx);
     // No AssetManagement provider on this client. Reject before interpreting
