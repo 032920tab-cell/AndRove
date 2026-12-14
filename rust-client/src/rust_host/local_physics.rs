@@ -364,7 +364,7 @@ struct DynamicPart {
     index: usize,
     velocity: Cell<Option<bool>>,
     aliases: Cell<u8>, // mask + 1; zero until first motion publication
-    contact: Cell<u8>, // collision, touch and default surface (see contact_flags)
+    contact: Cell<u8>, // low nibble: flags. high nibble: primitive kind + 1
     touch: Cell<Option<bool>>,
     touch_row: Cell<u32>, // 1-based, zero until a bound is needed
     // Zero denotes a cold entry. A computed mass is always finite and positive.
@@ -376,6 +376,22 @@ impl DynamicPart {
     const TOUCH: u8 = 2;
     const KNOWN: u8 = 4;
     const DEFAULT_SURFACE: u8 = 8;
+
+    /// Part edits invalidate contact alongside mass. Motion alone changes
+    /// orientation, never the local primitive kind, so keep its cold lookup
+    /// out of the per-frame path. A callback can invalidate the sample.
+    fn shape(ctx: &world::WorldRef, id: &str, cache: Option<&Self>) -> u8 {
+        let bits = cache.map_or(0, |p| p.contact.get());
+        if bits >= 16 {
+            return (bits >> 4) - 1;
+        }
+        let shape = geometry::simulation_shape(&ctx.borrow(), id);
+        if let Some(p) = cache {
+            debug_assert!(shape < 15);
+            p.contact.set(bits | ((shape + 1) << 4));
+        }
+        shape
+    }
 
     fn contact_flags(ctx: &world::WorldRef, id: &str, cache: Option<&Self>) -> (bool, bool) {
         let bits = cache.map_or(0, |p| p.contact.get());
@@ -2085,7 +2101,7 @@ struct MechanicalConstraintSpec {
 struct TouchCandidate<'a> {
     shape: u8,
     id: &'a str,
-    assembly_idx: usize,
+    assembly_idx: u32, // One per assembly; bounded by the world node limit.
     bounds: Aabb3,
 }
 
@@ -2783,7 +2799,7 @@ fn run_simulation(
         }
 
         assemblies.push(SimulatedAssembly {
-            shape: if humanoid_id.is_some() { 1 } else { geometry::simulation_shape(&ctx.borrow(), root_part) },
+            shape: if humanoid_id.is_some() { 1 } else { DynamicPart::shape(ctx, root_part, root_cache) },
             inertia: inertia.and_then(|acc|acc.finish().ok()).map(Box::new),
             root_id: root_id.clone(),
             character_id,
@@ -3005,10 +3021,10 @@ fn run_simulation(
                     shape: if member.id==asm.root_id.as_ref() {
                         precise::oriented(asm.shape, &m_rot)
                     } else {
-                        precise::kind(ctx,member.id,&m_rot)
+                        precise::oriented(DynamicPart::shape(ctx, member.id, part.filter(|_| only_motion)), &m_rot)
                     },
                     id: member.id,
-                    assembly_idx: asm_idx,
+                    assembly_idx: asm_idx as u32,
                     bounds: Aabb3::from_center_extents(
                         m_pos,
                         world_extents(&m_rot, member.half_size),
@@ -6936,6 +6952,29 @@ mod tests {
             local contactY=15+math.sqrt(25-2.5*2.5)+.5
             assert(math.abs(p.Position.Y-contactY)<.12,"sphere surface "..p.Position.Y)
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn changing_shape_after_a_cached_step_updates_touch_and_preserves_flags() {
+        let (lua, _world, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local a=Instance.new("Part",workspace)
+            a.Size=Vector3.one*2; a.CFrame=CFrame.new(0,30,0); a.CanCollide=false
+            local b=a:Clone(); b.CFrame=CFrame.new(1.8,30,1.8); b.Anchored=true; b.Parent=workspace
+            local function check(expected)
+                workspace:StepPhysics(.01,{a})
+                assert(#a:GetTouchingParts()==expected,tostring(a.Shape))
+            end
+            check(1);check(1)
+            a.Shape=Enum.PartType.Ball
+            check(0);check(0)
+            a.Shape=Enum.PartType.Block
+            check(1)
+            a.CanTouch=false
+            check(0)
+        "#).exec().unwrap();
+        assert!(std::mem::size_of::<TouchCandidate>() <= 72);
     }
 
     #[test]
