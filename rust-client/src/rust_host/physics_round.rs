@@ -1,6 +1,12 @@
 //! Analytic contacts for free balls. Normals point from B into A.
 use super::*;
 
+impl SimulatedAssembly {
+    pub(super) fn free_ball(&self) -> bool {
+        self.shape == 0 && self.members.is_empty() && self.humanoid_id.is_none()
+    }
+}
+
 fn radius(body: &SimulatedAssembly) -> f64 {
     let [x, y, z] = body.collision_half();
     x.min(y).min(z)
@@ -501,6 +507,9 @@ impl Sweep {
                     if colliders.is_empty()
                         || (event < budget && rotating && !self.fallback.contains(&i))
                     {
+                        if body.free_ball() {
+                            integrate_rotation(body, dt);
+                        }
                         body.pos = add3(body.pos, scale3(body.lin_vel, dt));
                     } else if !swept_fixed(body, remaining, colliders, shapes.bounds(i, body)) {
                         integrate_assembly(
@@ -721,7 +730,8 @@ pub(super) fn advance(
     mut summaries: Option<&mut summaries::Frame>,
     trace_end: Option<(f64, f64)>,
 ) {
-    if body.shape == 0 && !body.compound() {
+    let ball = body.free_ball();
+    if ball {
         body.step_extents = [radius(body); 3];
     }
     // Bound the work for a ball trapped between simultaneous contacts.
@@ -817,7 +827,11 @@ pub(super) fn advance(
         };
         let n = face.normal;
         body.pos = add3(add3(body.pos, scale3(dir, best)), scale3(n, depth));
-        remaining = (remaining - best.max(0.) / speed).max(0.);
+        let elapsed = (best.max(0.) / speed).min(remaining);
+        if ball && elapsed > 0. {
+            integrate_rotation(body, elapsed);
+        }
+        remaining -= elapsed;
         if let Some((end, step_end)) = trace_end {
             if end - remaining < step_end - 1e-12 {
                 spin::waypoint(body, end - remaining);
@@ -833,6 +847,10 @@ pub(super) fn advance(
         if body.shape == 1 && face.area == 0. && inward < -1e-6 && restitution == 0. {
             break;
         }
+    }
+    // Include time spent spinning in place after linear motion stops.
+    if ball && remaining > 0. {
+        integrate_rotation(body, remaining);
     }
 }
 

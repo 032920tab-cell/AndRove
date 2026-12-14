@@ -3094,6 +3094,10 @@ fn run_simulation(
         flights.begin();
         for (index, asm) in assemblies.iter_mut().enumerate() {
             clamp_motion(asm);
+            // A sphere's orientation does not affect its swept geometry.
+            // Integrate it along each flight instead, as friction may
+            // change its spin at any impact within this substep.
+            if asm.free_ball() { continue; }
             if (contact_order.len() > 1 || !colliders.is_empty())
                 && flights.defer_spin(index, asm) {
                 continue;
@@ -3687,6 +3691,7 @@ fn integrate_assembly(
         return;
     }
     if !asm.can_collide || colliders.is_empty() {
+        if asm.free_ball() { integrate_rotation(asm, h); }
         asm.pos[0] += asm.lin_vel[0] * h;
         asm.pos[1] += asm.lin_vel[1] * h;
         asm.pos[2] += asm.lin_vel[2] * h;
@@ -6967,6 +6972,81 @@ mod tests {
         lua.load(r#"
             for i,box in boxes do
                 assert(math.abs(box.AssemblyLinearVelocity.Z-.5)<.001,i..": "..tostring(box.AssemblyLinearVelocity))
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn ball_rotation_matches_split_steps_across_two_bounces() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local function simulate(y,steps)
+                local props=PhysicalProperties.new(1,1,1)
+                local p=Instance.new("Part",workspace)
+                p.Shape=Enum.PartType.Ball
+                p.Size=Vector3.one*2
+                p.CustomPhysicalProperties=props
+                p.Position=Vector3.yAxis*y
+                for _,side in {-1,1} do
+                    local wall=Instance.new("Part",workspace)
+                    wall.Size=Vector3.new(2,20,20)
+                    wall.Position=p.Position+Vector3.xAxis*(side*4)
+                    wall.Anchored=true
+                    wall.CustomPhysicalProperties=props
+                    wall.AssemblyLinearVelocity=if side==1 then Vector3.yAxis*12 else Vector3.zAxis*18
+                end
+                p.AssemblyLinearVelocity=Vector3.xAxis*480
+                p.AssemblyAngularVelocity=Vector3.xAxis*4
+                for i=1,steps do workspace:StepPhysics(1/(60*steps),{p}) end
+                assert(p.AssemblyLinearVelocity.X>479 and math.abs(p.Position.X)<.001)
+                assert(math.abs(p.AssemblyAngularVelocity.Y)>1 and math.abs(p.AssemblyAngularVelocity.Z)>1)
+                return p.CFrame
+            end
+            local one,split=simulate(40,1),simulate(80,8)
+            assert((one.RightVector-split.RightVector).Magnitude<.0001)
+            assert((one.UpVector-split.UpVector).Magnitude<.0001)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn ball_friction_rotates_only_after_impact() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            for i=1,6 do
+                local function ball(x)
+                    local p=Instance.new("Part",workspace)
+                    p.Shape=Enum.PartType.Ball
+                    p.Size=Vector3.one*2
+                    p.Position=Vector3.new(x,i*30,0)
+                    p.CustomPhysicalProperties=PhysicalProperties.new(1,1,1)
+                    return p
+                end
+                local a,b=ball(0),ball(4)
+                b.Anchored=i<=4
+                local group={a}
+                if i==3 or i==4 then table.insert(group,ball(40)) end
+                if not b.Anchored then table.insert(group,b) end
+                local start=if i%2==0 then Vector3.new(4,0,20) else Vector3.zero
+                a.AssemblyAngularVelocity=start
+                a.AssemblyLinearVelocity=Vector3.xAxis*240
+                if i%2==1 then b.AssemblyAngularVelocity=Vector3.zAxis*20 end
+                local oldB=b.AssemblyAngularVelocity
+                workspace:StepPhysics(1/60,group)
+                local function turn(w)
+                    if w.Magnitude==0 then return CFrame.identity end
+                    return CFrame.fromAxisAngle(w.Unit,w.Magnitude/120)
+                end
+                local function check(p,w)
+                    assert((p.AssemblyAngularVelocity-w).Magnitude>1)
+                    local expected=turn(p.AssemblyAngularVelocity)*turn(w)
+                    assert((p.CFrame.RightVector-expected.RightVector).Magnitude<.0001,
+                        i..": "..tostring(p.CFrame.RightVector).." vs "..tostring(expected.RightVector))
+                    assert((p.CFrame.UpVector-expected.UpVector).Magnitude<.0001)
+                end
+                check(a,start)
+                if not b.Anchored then check(b,oldB) end
             end
         "#).exec().unwrap();
     }
