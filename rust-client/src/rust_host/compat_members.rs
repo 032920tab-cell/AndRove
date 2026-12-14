@@ -732,8 +732,10 @@ pub(super) fn install(ctx: &WorldRef) {
 /// Client-side values Roblox gives these properties when the server doesn't
 /// send one (a public server, a client with no VR or on-screen keyboard).
 pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
-    let identity = json!({"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}});
     Some(match (class, key) {
+        (_, "Sandboxed") => json!(false),
+        ("Workspace", "LevelOfDetail" | "ModelStreamingMode" | "PrimaryPart" | "Archivable" | "archivable") =>
+            world::instance_new_default("Model", key)?,
         ("DataModel", "PrivateServerId" | "VIPServerId") => json!(""),
         ("DataModel", "PrivateServerOwnerId" | "VIPServerOwnerId") => json!(0),
         ("DataModel", "MatchmakingType") => json!({"$enum":{"type":"MatchmakingType","name":"Default","value":0}}),
@@ -758,7 +760,7 @@ pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
         ("UserInputService", "MouseIcon") => json!(""),
         ("UserInputService", "ModalEnabled" | "OnScreenKeyboardVisible") => json!(false),
         ("UserInputService", "OnScreenKeyboardPosition" | "OnScreenKeyboardSize") => json!({"$vector2":[0,0]}),
-        ("UserInputService", "UserHeadCFrame") => identity,
+        ("UserInputService", "UserHeadCFrame") => json!({"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}),
         ("PlayerGui", "SelectionImageObject") => Json::Null,
         // A desktop window is landscape (inferred; not measurable on a server,
         // which has no PlayerGui).

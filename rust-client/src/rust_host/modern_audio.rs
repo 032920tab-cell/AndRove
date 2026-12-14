@@ -226,6 +226,12 @@ pub(super) struct Mixer {
     players: HashMap<String, Player>,
 }
 impl Mixer {
+    pub(super) fn pending_uris(&self) -> impl Iterator<Item = &str> {
+        self.assets.iter().filter_map(|(uri, asset)| {
+            (asset.pending.is_some() || asset.waiting).then_some(uri.as_str())
+        })
+    }
+
     pub(super) fn status(&self, uri: &str) -> Option<content_status::Status> {
         self.assets.get(uri).map(Asset::status)
     }

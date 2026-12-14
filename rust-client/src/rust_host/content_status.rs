@@ -83,6 +83,34 @@ fn reference(args: &MultiValue) -> mlua::Result<mlua::BorrowedStr> {
     id.to_str()
 }
 
+// Count unique outstanding references, not every consumer or cached result.
+pub(crate) fn queue_size(
+    lua: &Lua,
+    ctx: &WorldRef,
+    _: &str,
+    _: &str,
+) -> mlua::Result<Option<Value>> {
+    let Some(store) = lua.app_data_ref::<Store>() else {
+        return Ok(Some(Value::Integer(0)));
+    };
+    let mut pending = HashSet::new();
+    for uri in &store.animation_requested {
+        if state(&store, ctx, uri) == Status::Loading {
+            pending.insert(uri.as_str());
+        }
+    }
+    if let Some(mixer) = &store.mixer {
+        pending.extend(mixer.pending_uris());
+    }
+    let key = world_key(ctx);
+    for sound in &store.sounds {
+        if sound.world_key == key && sound.pending.is_some() && !sound.asset.is_empty() {
+            pending.insert(sound.asset.as_str());
+        }
+    }
+    Ok(Some(Value::Integer(pending.len() as _)))
+}
+
 pub(crate) fn query(
     lua: &Lua,
     ctx: &WorldRef,

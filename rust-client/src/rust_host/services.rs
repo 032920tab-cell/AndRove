@@ -9661,6 +9661,9 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     ] {
         world::register_method(ctx, "ReplicatedFirst", name, method);
     }
+    world::register_class_keyed_getter(
+        ctx, "ContentProvider", "RequestQueueSize", super::playback::content_status::queue_size,
+    );
     for (name, method) in [
         ("Preload", content_preload as world::Method),
         ("PreloadAsync", content_preload_async),

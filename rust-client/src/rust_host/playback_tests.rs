@@ -286,6 +286,7 @@ fn content_status_observes_real_transitions_without_requesting_assets() -> mlua:
         received = {}
         assert(provider:GetAssetFetchStatus(ref) == states.None)
         assert(provider:GetAssetFetchStatus("") == states.None)
+        assert(provider.RequestQueueSize == 0)
         local signal = provider:GetAssetFetchStatusChangedSignal(ref)
         assert(typeof(signal) == "RBXScriptSignal")
         signal:Connect(function(status) table.insert(received, status) end)
@@ -295,6 +296,7 @@ fn content_status_observes_real_transitions_without_requesting_assets() -> mlua:
     lua.load(r#"
         animator:LoadAnimation(workspace.IncomingAnimation)
         animator:LoadAnimation(workspace.IncomingAnimation)
+        assert(provider.RequestQueueSize == 1)
         assert(provider:GetAssetFetchStatus(ref) == states.Loading)
         for _, id in {"rbxassetid://98", "rbxassetid://99"} do
             local a = Instance.new("Animation")
@@ -302,6 +304,7 @@ fn content_status_observes_real_transitions_without_requesting_assets() -> mlua:
             animator:LoadAnimation(a)
             assert(provider:GetAssetFetchStatus(id) == states.Loading)
         end
+        assert(provider.RequestQueueSize == 3)
     "#).exec()?;
     assert_eq!(ctx.borrow().effects["animation_requests"].as_array().unwrap().len(), 3);
     let clip = json!({"version":1, "kind":"KeyframeSequence", "length":1.0,
@@ -316,6 +319,7 @@ fn content_status_observes_real_transitions_without_requesting_assets() -> mlua:
         assert(provider:GetAssetFetchStatus(ref) == states.Success)
         assert(provider:GetAssetFetchStatus("rbxassetid://98") == states.Failure)
         assert(provider:GetAssetFetchStatus("rbxassetid://99") == states.TimedOut)
+        assert(provider.RequestQueueSize == 0)
         assert(#received == 2 and received[1] == states.Loading and received[2] == states.Success)
         assert(#failed == 2 and failed[1] == "rbxassetid://98" and failed[2] == "rbxassetid://99")
     "#).exec()
@@ -349,15 +353,18 @@ fn content_status_shares_audio_result_across_sounds() -> mlua::Result<()> {
         ensure_store(&lua).sounds[index].pending = Some(rx);
         senders.push(tx);
     }
+    lua.load("assert(provider.RequestQueueSize == 1)").exec()?;
     senders[0].send(None).unwrap();
     step(&lua, &ctx, 0.01)?;
     lua.load("assert(provider:GetAssetFetchStatus(ref) == states.Loading)").exec()?;
+    lua.load("assert(provider.RequestQueueSize == 1)").exec()?;
     senders[1].send(Some(0.5)).unwrap();
     step(&lua, &ctx, 0.01)?;
     super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
     lua.load(r#"
         assert(provider:GetAssetFetchStatus(ref) == states.Success)
         assert(#received == 1 and received[1] == states.Success)
+        assert(provider.RequestQueueSize == 0)
     "#).exec()
 }
 
