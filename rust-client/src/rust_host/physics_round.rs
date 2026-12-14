@@ -177,7 +177,7 @@ pub(super) struct Sweep {
     spinning: Vec<usize>,
     fallback: Vec<usize>,
     rows: Vec<(usize, Aabb3)>,
-    ties: Vec<(usize, usize)>,
+    ties: Vec<(usize, usize, Option<compound::Impact>)>,
     member: Option<compound::Impact>,
 }
 
@@ -300,32 +300,24 @@ impl Sweep {
                     continue;
                 }
                 let b = &bodies[j];
-                if a.compound() || b.compound() {
+                let cast_limit = (limit + TIE_WINDOW).min(horizon);
+                let rotating = self.rotates(i) || self.rotates(j);
+                let mut member = None;
+                let time = if a.compound() || b.compound() {
                     let (lo, hi) = (i.min(j), i.max(j));
-                    if let Some(hit) = shapes.impact(
+                    member = shapes.impact(
                         lo,
                         &bodies[lo],
                         hi,
                         &bodies[hi],
                         ignore,
-                        limit,
+                        cast_limit,
                         [self.rotates(lo), self.rotates(hi)],
-                    ) {
-                        self.ties.clear();
-                        limit = hit.time;
-                        result = Some((lo, hi, limit));
-                        self.member = Some(hit);
-                    }
+                    );
+                    member.as_ref().map(|hit| hit.time)
+                } else if !supported(a, b) {
                     continue;
-                }
-                if !supported(a, b) {
-                    continue;
-                }
-                // Don't clip a symmetric cast just short of its last iteration
-                // because the other side rounded to a slightly earlier time.
-                let cast_limit = (limit + TIE_WINDOW).min(horizon);
-                let rotating = self.rotates(i) || self.rotates(j);
-                let time = if rotating {
+                } else if rotating {
                     if assemblies_ignore_collision(a, b, ignore) {
                         continue;
                     }
@@ -381,24 +373,23 @@ impl Sweep {
                     Some(gap.max(0.) / (closing + disc.sqrt()))
                 };
                 let Some(t) = time else { continue };
-                let tied =
-                    result.filter(|_| self.member.is_none() && (limit - t).abs() <= TIE_WINDOW);
+                let tied = result.filter(|_| (limit - t).abs() <= TIE_WINDOW);
                 if (t > limit && tied.is_none())
-                    || (!rotating && assemblies_ignore_collision(a, b, ignore))
+                    || (member.is_none() && !rotating && assemblies_ignore_collision(a, b, ignore))
                 {
                     continue;
                 }
                 if let Some((x, y, _)) = tied {
                     if t > limit {
-                        self.ties.push((i.min(j), i.max(j)));
+                        self.ties.push((i.min(j), i.max(j), member));
                         continue;
                     }
-                    self.ties.push((x, y));
+                    self.ties.push((x, y, self.member.take()));
                 } else {
                     self.ties.clear();
                 }
                 limit = limit.min(t);
-                self.member = None;
+                self.member = member;
                 result = Some((i.min(j), i.max(j), limit));
             }
         }
@@ -578,8 +569,8 @@ impl Sweep {
                 break;
             };
             if !self.ties.is_empty() {
-                self.ties.push((i, j));
-                if resolve_primitive_batch(
+                self.ties.push((i, j, self.member.take()));
+                if resolve_batch(
                     ctx,
                     bodies,
                     &self.ties,
@@ -587,7 +578,7 @@ impl Sweep {
                     summaries.as_deref_mut(),
                     (trace && remaining > 1e-12).then_some(duration - remaining),
                 ) {
-                    for &(x, y) in &self.ties {
+                    for &(x, y, _) in &self.ties {
                         Self::track_spin(&mut self.spinning, x, &bodies[x]);
                         Self::track_spin(&mut self.spinning, y, &bodies[y]);
                     }
@@ -596,6 +587,7 @@ impl Sweep {
                     }
                     continue;
                 }
+                self.member = self.ties.pop().unwrap().2;
             }
             let (left, right) = bodies.split_at_mut(j);
             let (a, b) = (&mut left[i], &mut right[0]);
@@ -639,10 +631,10 @@ impl Sweep {
 
 // Freeze restitution targets before applying any impulses. Recomputing them
 // after each pair makes the bounce depend on broad-phase traversal order.
-fn resolve_primitive_batch(
+fn resolve_batch(
     ctx: &world::WorldRef,
     bodies: &mut [SimulatedAssembly],
-    pairs: &[(usize, usize)],
+    pairs: &[(usize, usize, Option<compound::Impact>)],
     contacts: &mut BTreeSet<(String, String)>,
     mut summaries: Option<&mut summaries::Frame>,
     waypoint: Option<f64>,
@@ -660,11 +652,23 @@ fn resolve_primitive_batch(
         drag: [f64; 3],
     }
     let mut hits = Vec::with_capacity(pairs.len());
-    for &(i, j) in pairs {
+    for &(i, j, ref member) in pairs {
         let (l, r) = bodies.split_at_mut(j);
         let (a, b) = (&mut l[i], &mut r[0]);
-        let Some((face, depth)) = contact(a, b) else {
-            return false;
+        let (face, depth, material) = if let Some(member) = member {
+            let Some((face, material)) = member.prepare(ctx, a, b) else {
+                return false;
+            };
+            (face, 0., material)
+        } else {
+            let Some((face, depth)) = contact(a, b) else {
+                return false;
+            };
+            (
+                face,
+                depth,
+                Material::new(combine_surface_props(a.surface, b.surface)),
+            )
         };
         // Keep penetration correction and support propagation on the normal path.
         if depth > 1e-7 || a.grounded || b.grounded {
@@ -686,7 +690,7 @@ fn resolve_primitive_batch(
         if speed <= 0. {
             return false;
         }
-        let (friction, bounce) = combine_surface_props(a.surface, b.surface);
+        let (friction, bounce) = material.response(speed);
         hits.push(Hit {
             i,
             j,
@@ -694,22 +698,22 @@ fn resolve_primitive_batch(
             normal_response: left.response(a, n) + right.response(b, n),
             left,
             right,
-            target: if speed > BOUNCE_VELOCITY_THRESHOLD {
-                speed * bounce
-            } else {
-                0.
-            },
+            target: speed * bounce,
             friction,
             impulse: 0.,
             drag: [0.; 3],
         });
     }
-    for hit in &hits {
+    for (hit, (_, _, member)) in hits.iter().zip(pairs) {
         let (l, r) = bodies.split_at_mut(hit.j);
         let (a, b) = (&mut l[hit.i], &mut r[0]);
         if let Some(t) = waypoint {
             spin::waypoint(a, t);
             spin::waypoint(b, t);
+        }
+        if let Some(member) = member {
+            member.report(a, b, contacts, summaries.as_deref_mut());
+            continue;
         }
         if a.can_touch && b.can_touch {
             insert_ordered_pair(contacts, &a.root_id, &b.root_id);
@@ -1194,6 +1198,17 @@ impl Material {
         self.bounce += share * (other.bounce - self.bounce);
         self.extra_drag += share * (other.extra_drag - self.extra_drag);
     }
+    fn response(&self, speed: f64) -> (f64, f64) {
+        // Each patch contributes friction in proportion to its own normal impulse.
+        if speed > BOUNCE_VELOCITY_THRESHOLD {
+            (
+                (self.friction + self.extra_drag) / (1. + self.bounce),
+                self.bounce,
+            )
+        } else {
+            (self.friction, 0.)
+        }
+    }
 }
 
 pub(super) fn resolve_material(
@@ -1241,15 +1256,7 @@ pub(super) fn resolve_material(
     }
     a.ensure_inertia(ctx);
     b.ensure_inertia(ctx);
-    // Each patch contributes friction in proportion to its own normal impulse.
-    let (friction, restitution) = if -vn > BOUNCE_VELOCITY_THRESHOLD {
-        (
-            (material.friction + material.extra_drag) / (1. + material.bounce),
-            material.bounce,
-        )
-    } else {
-        (material.friction, 0.)
-    };
+    let (friction, restitution) = material.response(-vn);
     let impulse = -(1. + restitution) * vn / (left.response(a, n) + right.response(b, n));
     left.push(a, scale3(n, impulse));
     right.push(b, scale3(n, -impulse));

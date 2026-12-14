@@ -7649,6 +7649,45 @@ mod tests {
     }
 
     #[test]
+    fn welded_center_balances_simultaneous_hits_from_two_bodies() {
+        let (lua, _world, sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            matched={}
+            for i=1,4 do
+                local function block(x,z,width,bounce)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.new(2,2,width)
+                    p.Position=Vector3.new(x,i*30,z)
+                    p.CustomPhysicalProperties=PhysicalProperties.new(1,0,bounce)
+                    return p
+                end
+                local a,b=block(0,-1,2,i%2),block(0,1,2,1-i%2)
+                local w=Instance.new("WeldConstraint",a)
+                w.Part0=a; w.Part1=b
+                local l,r=block(-4,0,4,0),block(4,0,4,0)
+                l.AssemblyLinearVelocity=Vector3.xAxis*240
+                r.AssemblyLinearVelocity=-Vector3.xAxis*240
+                for k,p in {a,b} do
+                    p:BindToCollisionSummaries(function(rows)
+                        local seen={}
+                        for _,row in rows do seen[row.Part1]=true end
+                        matched[2*i+k]=seen[l] and seen[r]
+                    end)
+                end
+                workspace:StepPhysics(1/60,if i<=2 then {l,a,r} else {r,b,l})
+                assert(a.AssemblyLinearVelocity.Magnitude<.001,tostring(a.AssemblyLinearVelocity))
+                assert(a.AssemblyAngularVelocity.Magnitude<.001,tostring(a.AssemblyAngularVelocity))
+                assert(math.abs(l.AssemblyLinearVelocity.X+60)<.001,tostring(l.AssemblyLinearVelocity))
+                assert(math.abs(r.AssemblyLinearVelocity.X-60)<.001,tostring(r.AssemblyLinearVelocity))
+            end
+        "#).exec().unwrap();
+        let report = scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+        assert!(report.errors.is_empty());
+        lua.load("for i=3,10 do assert(matched[i],i) end").exec().unwrap();
+    }
+
+    #[test]
     fn mixed_welded_materials_share_dynamic_bounce() {
         let (lua, _ctx, _sched) = setup_world(vec![]);
         lua.load(r#"

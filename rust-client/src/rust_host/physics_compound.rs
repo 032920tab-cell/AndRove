@@ -331,16 +331,48 @@ impl Impact {
         i: usize,
         j: usize,
         contacts: &mut BTreeSet<(String, String)>,
-        mut frame: Option<&mut summaries::Frame>,
+        frame: Option<&mut summaries::Frame>,
     ) {
+        if let Some((face, material)) = self.prepare(ctx, a, b) {
+            self.report(a, b, contacts, frame);
+            round::resolve_material(ctx, a, b, i, j, face, 0., material);
+        }
+    }
+
+    pub(super) fn prepare(
+        &self,
+        ctx: &world::WorldRef,
+        a: &SimulatedAssembly,
+        b: &SimulatedAssembly,
+    ) -> Option<(summaries::Face, round::Material)> {
         if len3(sub3(sub3(a.center(), b.center()), self.delta)) > 1e-6 {
-            return;
+            return None;
         }
         let shift = sub3(b.center(), self.origin);
         let mut face = self.face;
         face.point = add3(face.point, shift);
         let mut hit = MemberContact::new(ctx, a, b, self.left, self.right, face, 0.);
-        for (left, right, mut patch) in self.tied {
+        for &(left, right, mut patch) in &self.tied {
+            patch.point = add3(patch.point, shift);
+            hit.merge(ctx, a, b, left, right, patch);
+        }
+        Some((hit.face, hit.material))
+    }
+
+    pub(super) fn report(
+        &self,
+        a: &SimulatedAssembly,
+        b: &SimulatedAssembly,
+        contacts: &mut BTreeSet<(String, String)>,
+        mut frame: Option<&mut summaries::Frame>,
+    ) {
+        let shift = sub3(b.center(), self.origin);
+        for (left, right, mut patch) in self
+            .tied
+            .iter()
+            .copied()
+            .chain(std::iter::once((self.left, self.right, self.face)))
+        {
             patch.point = add3(patch.point, shift);
             let (aid, at) = a.contact_id(left);
             let (bid, bt) = b.contact_id(right);
@@ -356,26 +388,7 @@ impl Impact {
                     patch,
                 );
             }
-            hit.merge(ctx, a, b, left, right, patch);
         }
-        let (aid, at) = a.contact_id(self.left);
-        let (bid, bt) = b.contact_id(self.right);
-        if at && bt {
-            insert_ordered_pair(contacts, aid, bid);
-        }
-        if let Some(frame) = frame {
-            frame.pair(
-                aid,
-                bid,
-                summaries::Motion::of(a),
-                summaries::Motion::of(b),
-                summaries::Face {
-                    point: add3(self.face.point, shift),
-                    ..self.face
-                },
-            );
-        }
-        hit.resolve(ctx, a, b, i, j);
     }
 }
 
