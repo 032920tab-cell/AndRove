@@ -102,6 +102,25 @@ fn generate(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<Valu
 }
 
 pub(super) fn install(ctx: &WorldRef) {
+    super::lifecycle::script_coverage::install(ctx);
+    // No AssetManagement provider on this client. Reject before interpreting
+    // any input. Never treat a session-protected value as an ordinary asset id.
+    world::register_method(
+        ctx,
+        "ContentProvider",
+        "RegisterDefaultSessionKey",
+        |_, _, _, _| {
+            Err(mlua::Error::runtime(
+                "RegisterDefaultSessionKey requires an AssetManagement provider",
+            ))
+        },
+    );
+    local_methods(
+        ctx,
+        "Rove.TextGeneration",
+        include_str!("text_generation.luau"),
+        &[("TextGenerator", &["GenerateTextAsync"])],
+    );
     local_methods(
         ctx,
         "Rove.Captures",
@@ -621,6 +640,7 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, dt: f64) -> Result<()> {
     Ok(())
 }
 pub(super) fn forget(lua: &Lua, id: &str) {
+    super::lifecycle::script_coverage::forget(lua, id);
     if let Some(mut active) = lua.app_data_mut::<Running>() {
         active.0.remove(id);
     }

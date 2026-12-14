@@ -65,7 +65,11 @@ struct ScriptEntry {
     start_actor: Option<String>,
 }
 
+#[path = "script_coverage.rs"]
+pub(super) mod script_coverage;
+
 struct CompiledScriptClosure {
+    instrumented: bool,
     admitted_digest: String,
     chunk_name: String,
     admitted_bytes: usize,
@@ -1018,7 +1022,12 @@ fn compile_for_instance(
     }
 
     let env = script_environment(lua, instance)?;
-    let function = compile_item(lua, &chunk_name, &item)?;
+    let covered = script_coverage::eligible(lua, ctx, id, &item);
+    let function = if let Some(source) = covered {
+        super::integrity::load_authored_source(lua, &chunk_name, source.as_bytes(), true)?
+    } else {
+        compile_item(lua, &chunk_name, &item)?
+    };
     if !function.set_environment(env.clone())? {
         return Err(err("could not set script environment"));
     }
@@ -1038,6 +1047,7 @@ fn compile_for_instance(
     state.borrow_mut().compiled_script_closures.insert(
         id.to_owned(),
         CompiledScriptClosure {
+            instrumented: covered.is_some(),
             admitted_digest,
             chunk_name,
             admitted_bytes: admitted_data.len(),

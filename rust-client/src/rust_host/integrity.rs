@@ -168,6 +168,15 @@ pub fn load_source(lua: &Lua, name: &str, source: &str) -> mlua::Result<Function
 /// Luau source strings are byte strings. Always compile as source; a binary
 /// chunk passed to loadstring must produce a compiler error, not be loaded.
 pub fn load_source_bytes(lua: &Lua, name: &str, source: &[u8]) -> mlua::Result<Function> {
+    load_authored_source(lua, name, source, false)
+}
+
+pub(super) fn load_authored_source(
+    lua: &Lua,
+    name: &str,
+    source: &[u8],
+    coverage: bool,
+) -> mlua::Result<Function> {
     let state = observer(lua)?;
     state.borrow_mut().check_thread(thread::current().id())?;
     if source.len() > MAX_SOURCE {
@@ -182,6 +191,7 @@ pub fn load_source_bytes(lua: &Lua, name: &str, source: &[u8]) -> mlua::Result<F
     // scripts. Verified bytecode follows load_bytecode unchanged below.
     let bytecode = Compiler::new()
         .set_debug_level(2)
+        .set_coverage_level(if coverage { 2 } else { 0 })
         .compile(source)?;
     let payload = ProtectedSource::new(state, source, &bytecode)?;
     let load_payload = payload.checked_clone()?;

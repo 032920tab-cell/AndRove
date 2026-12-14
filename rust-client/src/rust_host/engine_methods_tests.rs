@@ -914,3 +914,79 @@ fn capture_permissions_callbacks_and_preview_pixels() -> Result<()> {
         assert(shot.Time==.5 and assets:CreateEditableImageAsync(shot.Image).Size.X==160)
     "#).exec()
 }
+
+#[test]
+fn restricted_providers_deny_unprivileged_calls_and_match_generation_context() -> Result<()> {
+    let (lua, w) = setup()?;
+    lua.load(
+        r#"
+        local s=game:GetService("ScriptContext")
+        local ok,reason=pcall(s.EnableCoverage,s,workspace)
+        assert(not ok and string.find(tostring(reason),"PluginOrOpenCloud"),tostring(reason))
+        assert(not pcall(s.GetCoverageStats,s))
+        local c=game:GetService("ContentProvider")
+        ok,reason=pcall(c.RegisterDefaultSessionKey,c,"")
+        assert(not ok and string.find(tostring(reason),"AssetManagement"))
+        gen=Instance.new("TextGenerator")
+        gen.SystemPrompt="identify colors"
+        assert(not pcall(gen.GenerateTextAsync,gen,{}))
+        assert(not pcall(gen.GenerateTextAsync,gen,{UserPrompt=false}))
+        assert(not pcall(gen.GenerateTextAsync,gen,{MaxTokens=0}))
+        assert(not pcall(gen.GenerateTextAsync,gen,{JsonSchema="not JSON"}))
+    "#,
+    )
+    .exec()?;
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({"textGenerations":[
+        {"SystemPrompt":"identify colors","UserPrompt":"sky","MaxTokens":10,
+          "Result":{"GeneratedText":"blue","ContextToken":"step2","Model":"test"}},
+        {"SystemPrompt":"identify colors","UserPrompt":"grass","ContextToken":"step2",
+          "Result":{"GeneratedText":"green","ContextToken":"step3","Model":"test"}}
+    ]});
+    lua.load(r#"
+        local r=gen:GenerateTextAsync({UserPrompt="sky",MaxTokens=9.6})
+        assert(r.GeneratedText=="blue" and r.Model=="test" and r.ContextToken=="step2")
+        assert(not pcall(gen.GenerateTextAsync,gen,{UserPrompt="grass"}))
+        assert(gen:GenerateTextAsync({UserPrompt="grass",ContextToken=r.ContextToken}).GeneratedText=="green")
+        gen.SystemPrompt=""
+        assert(not pcall(gen.GenerateTextAsync,gen,{UserPrompt="sky",MaxTokens=10}))
+    "#).exec()
+}
+
+#[test]
+fn coverage_only_tracks_authored_modules_below_selected_roots() -> Result<()> {
+    let (lua, w) = setup()?;
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({"pluginTest":true});
+    let s = scheduler_for(&lua)?;
+    lua.load(
+        r#"
+        local scope=Instance.new("Folder")
+        local sc=game:GetService("ScriptContext")
+        sc:EnableCoverage(scope)
+        sc:EnableCoverage(scope)
+        assert(#sc:GetCoverageStats()==0)
+        local m=Instance.new("ModuleScript",scope)
+        local outside=Instance.new("ModuleScript")
+        local src="local function twice(n)\n return n*2\nend\nreturn twice"
+        client.registerScriptSource(m,src)
+        client.registerScriptSource(outside,src)
+        task.spawn(function()
+            local fn=require(m)
+            assert(fn(2)==4 and fn(5)==10 and require(outside)(1)==2)
+            local rows=sc:GetCoverageStats()
+            assert(#rows==1 and rows[1].Script==m)
+            local lines,funcs=rows[1].GetHits()
+            assert(lines[2]==2 and #funcs==1 and funcs[1].Name=="twice" and funcs[1].Hits==2)
+            fn(11)
+            assert(rows[1].GetHits()[2]==3)
+            m:Destroy()
+            assert(#sc:GetCoverageStats()==0)
+            checkedCoverage=true
+        end)
+    "#,
+    )
+    .exec()?;
+    for _ in 0..4 {
+        tick(&lua, &s);
+    }
+    lua.load("assert(checkedCoverage)").exec()
+}
