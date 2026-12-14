@@ -8199,6 +8199,81 @@ mod tests {
     }
 
     #[test]
+    fn welded_pairs_balance_simultaneous_impacts_and_report_both_members() {
+        let (lua, _world, sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local function pair(x)
+                local root,wing=Instance.new("Part",workspace),Instance.new("Part",workspace)
+                for i,p in {root,wing} do
+                    p.Size=Vector3.one
+                    p.Position=Vector3.new(x,40+i*3,0)
+                    p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                end
+                local weld=Instance.new("WeldConstraint",root)
+                weld.Part0=root;weld.Part1=wing
+                root.AssemblyLinearVelocity=Vector3.xAxis*(-x*240)
+                return {root,wing}
+            end
+            local a,b=pair(-4),pair(4)
+            matched={}
+            for i,p in a do
+                p:BindToCollisionSummaries(function(rows) matched[i]=rows[1].Part1==b[i] end)
+            end
+            workspace:StepPhysics(1/60)
+            for _,p in a do
+                assert(p.AssemblyAngularVelocity.Magnitude<.01,tostring(p.AssemblyAngularVelocity))
+                assert(math.abs(p.AssemblyLinearVelocity.X+960)<.01)
+                assert(math.abs(p.Position.X+13)<.01)
+            end
+        "#).exec().unwrap();
+        let report = scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+        assert!(report.errors.is_empty());
+        lua.load("assert(matched[1] and matched[2])").exec().unwrap();
+    }
+
+    #[test]
+    fn fast_welded_members_rebound_without_filling_the_gap() {
+        let (lua, _world, sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            hits={}
+            for i,shape in {Enum.PartType.Block,Enum.PartType.Ball,Enum.PartType.Block} do
+                local function part(x,y)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.one
+                    p.Position=Vector3.new(x,40*i+y,0)
+                    p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                    return p
+                end
+                local root=part(-4,4)
+                root.RootPriority=100
+                root.CanCollide=false
+                local wing=part(-4,0)
+                local weld=Instance.new("WeldConstraint",root)
+                weld.Part0=root;weld.Part1=wing
+                local target=part(4,if i==3 then 2 else 0)
+                target.Shape=shape
+                wing:BindToCollisionSummaries(function(rows)
+                    hits[i]=rows[1].Part1==target
+                end)
+                root.AssemblyLinearVelocity=Vector3.xAxis*960
+                target.AssemblyLinearVelocity=-Vector3.xAxis*960
+                workspace:StepPhysics(1/60,{root,target})
+                if i==3 then
+                    assert(math.abs(target.Position.X+12)<.01)
+                else
+                    assert(target.AssemblyLinearVelocity.X>0,tostring(target.AssemblyLinearVelocity))
+                    assert(root.AssemblyAngularVelocity.Z< -1,tostring(root.AssemblyAngularVelocity))
+                end
+            end
+        "#).exec().unwrap();
+        let report = scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+        assert!(report.errors.is_empty());
+        lua.load("assert(hits[1] and hits[2] and not hits[3])").exec().unwrap();
+    }
+
+    #[test]
     fn welded_follower_can_pass_a_curved_corner_but_stops_at_the_center() {
         let (lua,_world,_sched)=setup_world(vec![]);
         lua.load(r#"

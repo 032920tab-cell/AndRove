@@ -274,6 +274,26 @@ fn solve(
     )
 }
 
+pub(super) fn members(
+    a: &geometry::PosedPrimitive,
+    b: &geometry::PosedPrimitive,
+    v: V,
+    limit: f64,
+) -> Option<(f64, summaries::Face, f64)> {
+    let hull = |p: &geometry::PosedPrimitive| {
+        Hull::from_frame(p.shape as u8, p.rotation, scale3(p.size, 0.5))
+    };
+    sweep(
+        &hull(a),
+        &hull(b),
+        a.position,
+        v,
+        sub3(a.position, b.position),
+        v,
+        limit,
+    )
+}
+
 pub(super) fn fixed(
     a: &SimulatedAssembly,
     b: &geometry::PosedPrimitive,

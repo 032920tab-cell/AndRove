@@ -100,9 +100,18 @@ pub(super) fn cast_simple(
     dir: [f64; 3],
     limit: f64,
 ) -> Option<(f64, [f64; 3], f64)> {
-    let start = sub3(body.pos, other.position);
+    cast_sphere(body.pos, radius(body), other, dir, limit)
+}
+
+pub(super) fn cast_sphere(
+    pos: [f64; 3],
+    r: f64,
+    other: &geometry::PosedPrimitive,
+    dir: [f64; 3],
+    limit: f64,
+) -> Option<(f64, [f64; 3], f64)> {
+    let start = sub3(pos, other.position);
     let half = scale3(other.size, 0.5);
-    let r = radius(body);
     let mut travel = 0.;
     // Advance to the separating plane at the closest point. One step for
     // a face, more for a rounded edge or corner; never jump past contact.
@@ -138,6 +147,7 @@ pub(super) fn cast_simple(
 #[derive(Default)]
 pub(super) struct Sweep {
     rows: Vec<(usize, Aabb3)>,
+    member: Option<compound::Impact>,
 }
 
 impl Sweep {
@@ -150,19 +160,24 @@ impl Sweep {
         self.rows.clear();
         order.iter().any(|&i| {
             let body = &bodies[i];
-            body.shape <= 4
-                && body.humanoid_id.is_none()
-                && body.members.is_empty()
-                && dot3(body.lin_vel, body.lin_vel) * h * h >= 0.25 * radius(body).powi(2)
+            if body.humanoid_id.is_some() {
+                return false;
+            }
+            let travel2 = dot3(body.lin_vel, body.lin_vel) * h * h;
+            if body.compound() {
+                return body.members.iter().any(|m| {
+                    m.can_collide
+                        && m.half_size
+                            .iter()
+                            .any(|s| travel2 >= 0.25 * s.max(0.05).powi(2))
+                });
+            }
+            body.shape <= 4 && travel2 >= 0.25 * radius(body).powi(2)
         })
     }
 
     pub(super) fn collect(&mut self, index: usize, body: &mut SimulatedAssembly) -> bool {
-        if body.shape > 4
-            || !body.can_collide
-            || !body.members.is_empty()
-            || body.humanoid_id.is_some()
-        {
+        if (body.shape > 4 && !body.compound()) || !body.can_collide || body.humanoid_id.is_some() {
             return false;
         }
         body.step_extents = if body.shape == 0 {
@@ -180,12 +195,14 @@ impl Sweep {
     fn earliest(
         &mut self,
         bodies: &[SimulatedAssembly],
+        shapes: &compound::Shapes,
         ignore: &HashMap<String, HashSet<String>>,
         mut limit: f64,
     ) -> Option<(usize, usize, f64)> {
+        self.member = None;
         for (i, area) in &mut self.rows {
             let b = &bodies[*i];
-            *area = b.contact_bounds().swept(scale3(b.lin_vel, limit));
+            *area = shapes.bounds(*i, b).swept(scale3(b.lin_vel, limit));
         }
         self.rows
             .sort_unstable_by(|(i, a), (j, b)| a.min[0].total_cmp(&b.min[0]).then(i.cmp(j)));
@@ -200,6 +217,17 @@ impl Sweep {
                     continue;
                 }
                 let b = &bodies[j];
+                if a.compound() || b.compound() {
+                    let (lo, hi) = (i.min(j), i.max(j));
+                    if let Some(hit) =
+                        shapes.impact(lo, &bodies[lo], hi, &bodies[hi], ignore, limit)
+                    {
+                        limit = hit.time;
+                        result = Some((lo, hi, limit));
+                        self.member = Some(hit);
+                    }
+                    continue;
+                }
                 if !supported(a, b) {
                     continue;
                 }
@@ -239,6 +267,7 @@ impl Sweep {
                     if let Some(t) = time.filter(|&t| t <= limit) {
                         if !assemblies_ignore_collision(a, b, ignore) {
                             limit = t;
+                            self.member = None;
                             result = Some((i.min(j), i.max(j), t));
                         }
                     }
@@ -263,6 +292,7 @@ impl Sweep {
                     continue;
                 }
                 limit = t;
+                self.member = None;
                 result = Some((i.min(j), i.max(j), t));
             }
         }
@@ -296,7 +326,7 @@ impl Sweep {
         };
         for event in 0..=budget {
             let pair = if event < budget {
-                self.earliest(bodies, ignore, remaining)
+                self.earliest(bodies, shapes, ignore, remaining)
             } else {
                 None
             };
@@ -307,6 +337,9 @@ impl Sweep {
             if event < budget && !colliders.is_empty() {
                 for &(i, _) in &self.rows {
                     let body = &bodies[i];
+                    if body.compound() {
+                        continue;
+                    }
                     let speed = len3(body.lin_vel);
                     if speed * dt < 1e-9 {
                         continue;
@@ -336,7 +369,7 @@ impl Sweep {
                     let body = &mut bodies[i];
                     if colliders.is_empty() {
                         body.pos = add3(body.pos, scale3(body.lin_vel, dt));
-                    } else if body.shape == 1 && !swept_box(body, remaining) {
+                    } else if body.compound() || (body.shape == 1 && !swept_box(body, remaining)) {
                         integrate_assembly(
                             ctx,
                             nearby,
@@ -376,6 +409,10 @@ impl Sweep {
             let (a, b) = (&mut left[i], &mut right[0]);
             // A fixed obstacle can interrupt either flight before the
             // predicted time. Never transfer an impulse across a gap.
+            if let Some(hit) = self.member.take() {
+                hit.apply(ctx, a, b, i, j, contacts, summaries.as_deref_mut());
+                continue;
+            }
             let hit = contact(a, b);
             let Some((face, depth)) = hit else {
                 continue;

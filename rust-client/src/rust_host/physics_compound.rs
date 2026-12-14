@@ -154,15 +154,20 @@ impl Shapes {
                 if !ignored.is_empty() && ignored.get(aid).is_some_and(|set| set.contains(bid)) {
                     continue;
                 }
-                if !precise::pair(a,left.index,b,right.index) {
+                if !precise::pair(a, left.index, b, right.index) {
                     continue;
                 }
                 if touch_a && touch_b {
                     insert_ordered_pair(contacts, aid, bid);
                 }
                 if let Some(frame) = summaries.as_deref_mut() {
-                    frame.pair(aid, bid, summaries::Motion::of(a), summaries::Motion::of(b),
-                        summaries::Face::nearest(x, y));
+                    frame.pair(
+                        aid,
+                        bid,
+                        summaries::Motion::of(a),
+                        summaries::Motion::of(b),
+                        summaries::Face::nearest(x, y),
+                    );
                 }
                 // A shared face spanning two hull pieces produces one
                 // impulse, but touch events still name each hit piece.
@@ -170,6 +175,200 @@ impl Shapes {
                     best = Some((x, y));
                     deepest = depth;
                 }
+            }
+        }
+        best
+    }
+}
+
+pub(super) struct Impact {
+    pub(super) time: f64,
+    left: usize,
+    right: usize,
+    face: summaries::Face,
+    tied: Vec<(usize, usize, summaries::Face)>,
+    delta: [f64; 3],
+    origin: [f64; 3],
+}
+
+impl Impact {
+    pub(super) fn apply(
+        self,
+        ctx: &world::WorldRef,
+        a: &mut SimulatedAssembly,
+        b: &mut SimulatedAssembly,
+        i: usize,
+        j: usize,
+        contacts: &mut BTreeSet<(String, String)>,
+        mut frame: Option<&mut summaries::Frame>,
+    ) {
+        if len3(sub3(sub3(a.pos, b.pos), self.delta)) > 1e-6 {
+            return;
+        }
+        let shift = sub3(b.pos, self.origin);
+        let mut face = self.face;
+        face.point = add3(face.point, shift);
+        for (left, right, mut patch) in self.tied {
+            patch.point = add3(patch.point, shift);
+            let (aid, at) = a.contact_id(left);
+            let (bid, bt) = b.contact_id(right);
+            if at && bt {
+                insert_ordered_pair(contacts, aid, bid);
+            }
+            if let Some(frame) = frame.as_deref_mut() {
+                frame.pair(
+                    aid,
+                    bid,
+                    summaries::Motion::of(a),
+                    summaries::Motion::of(b),
+                    patch,
+                );
+            }
+            face.merge_support(patch);
+        }
+        let (aid, at) = a.contact_id(self.left);
+        let (bid, bt) = b.contact_id(self.right);
+        if at && bt {
+            insert_ordered_pair(contacts, aid, bid);
+        }
+        if let Some(frame) = frame {
+            frame.pair(
+                aid,
+                bid,
+                summaries::Motion::of(a),
+                summaries::Motion::of(b),
+                summaries::Face {
+                    point: add3(self.face.point, shift),
+                    ..self.face
+                },
+            );
+        }
+        let original = (a.surface, b.surface);
+        if a.compound() {
+            a.surface = read_surface_props(ctx, aid);
+        }
+        if b.compound() {
+            b.surface = read_surface_props(ctx, bid);
+        }
+        round::resolve(ctx, a, b, i, j, face, 0.);
+        (a.surface, b.surface) = original;
+    }
+}
+
+// Cast in the target's translating frame, then move the contact point
+// back into the world only after both flights have reached impact.
+fn cast_pair(
+    a: &geometry::PosedPrimitive,
+    b: &geometry::PosedPrimitive,
+    v: [f64; 3],
+    speed: f64,
+    limit: f64,
+) -> Option<(f64, summaries::Face)> {
+    if matches!(a.shape, 1 | 3 | 4) && matches!(b.shape, 1 | 3 | 4) {
+        let (t, face, depth) = poly::members(a, b, v, limit)?;
+        return (depth <= 1e-6 && dot3(v, face.normal) < -1e-8).then_some((t, face));
+    }
+    let dir = scale3(v, 1. / speed);
+    let (d, point, normal) = if a.shape == 0 || b.shape == 0 {
+        let (ball, target, sign) = if a.shape == 0 {
+            (a, b, 1.)
+        } else {
+            (b, a, -1.)
+        };
+        let [x, y, z] = ball.size;
+        let r = x.min(y).min(z) * 0.5;
+        let (d, n, depth) =
+            round::cast_sphere(ball.position, r, target, scale3(dir, sign), speed * limit)?;
+        if depth > 1e-6 {
+            return None;
+        }
+        let center = if sign > 0. {
+            add3(a.position, scale3(dir, d))
+        } else {
+            b.position
+        };
+        (d, sub3(center, scale3(n, r)), scale3(n, sign))
+    } else {
+        a.sweep_direction(b, dir, speed * limit).ok()??
+    };
+    if d > speed * limit || dot3(dir, normal) >= -1e-8 {
+        return None;
+    }
+    Some((
+        d / speed,
+        summaries::Face {
+            point,
+            normal,
+            area: 0.,
+            length: 0.,
+        },
+    ))
+}
+
+impl Shapes {
+    pub(super) fn impact(
+        &self,
+        i: usize,
+        a: &SimulatedAssembly,
+        j: usize,
+        b: &SimulatedAssembly,
+        ignore: &HashMap<String, HashSet<String>>,
+        mut limit: f64,
+    ) -> Option<Impact> {
+        let v = sub3(a.lin_vel, b.lin_vel);
+        let speed = len3(v);
+        if speed < 1e-9 {
+            return None;
+        }
+        let mut best: Option<Impact> = None;
+        let target = self.bounds(j, b);
+        for left in self.pieces(i, a) {
+            let path = left.bounds.swept(scale3(v, limit));
+            if !path.overlaps(&target, 1e-7) {
+                continue;
+            }
+            let excluded = ignore.get(a.contact_id(left.index).0);
+            let moving = precise::piece(a, left.index);
+            for right in self.pieces(j, b) {
+                if !path.overlaps(&right.bounds, 1e-7)
+                    || excluded.is_some_and(|ids| ids.contains(b.contact_id(right.index).0))
+                {
+                    continue;
+                }
+                let Some((time, face)) =
+                    cast_pair(&moving, &precise::piece(b, right.index), v, speed, limit)
+                else {
+                    continue;
+                };
+                if time <= 1e-9 {
+                    let velocity = |body: &SimulatedAssembly| {
+                        add3(
+                            body.lin_vel,
+                            cross3(body.ang_vel, sub3(face.point, body.center())),
+                        )
+                    };
+                    if dot3(sub3(velocity(a), velocity(b)), face.normal) >= -1e-7 {
+                        continue;
+                    }
+                }
+                if let Some(hit) = best.as_mut() {
+                    if (hit.time - time).abs() * speed <= 1e-7
+                        && dot3(hit.face.normal, face.normal) > 1. - 1e-8
+                    {
+                        hit.tied.push((left.index, right.index, face));
+                        continue;
+                    }
+                }
+                limit = time;
+                best = Some(Impact {
+                    time,
+                    face,
+                    tied: Vec::new(),
+                    left: left.index,
+                    right: right.index,
+                    delta: add3(sub3(a.pos, b.pos), scale3(v, time)),
+                    origin: b.pos,
+                });
             }
         }
         best
@@ -232,8 +431,18 @@ impl Shapes {
                 let exact = body.humanoid_id.is_none() && (col.shape != 1 || shape != 1);
                 let mut real_face = None;
                 let candidate = if exact {
-                    if !bounds.swept(path).overlaps(&obstacle, 1e-5) {continue;}
-                    match precise::sweep(ctx, colliders.scene, precise::piece(body,p.index), bounds, col, AXIS, delta) {
+                    if !bounds.swept(path).overlaps(&obstacle, 1e-5) {
+                        continue;
+                    }
+                    match precise::sweep(
+                        ctx,
+                        colliders.scene,
+                        precise::piece(body, p.index),
+                        bounds,
+                        col,
+                        AXIS,
+                        delta,
+                    ) {
                         Some((distance, face)) => {
                             real_face = Some(face);
                             initial + distance
@@ -283,8 +492,17 @@ impl Shapes {
                 };
                 hits.consider(member, touch, col, closer);
                 if let Some(frame) = summaries.as_deref_mut() {
-                    if closer { frame.rollback(mark); }
-                    let face = real_face.unwrap_or_else(||summaries::Face::between(bounds, obstacle, AXIS, if positive { -1. } else { 1. }));
+                    if closer {
+                        frame.rollback(mark);
+                    }
+                    let face = real_face.unwrap_or_else(|| {
+                        summaries::Face::between(
+                            bounds,
+                            obstacle,
+                            AXIS,
+                            if positive { -1. } else { 1. },
+                        )
+                    });
                     frame.fixed(member, summaries::Motion::of(body), col, face);
                 }
                 next = if positive {
