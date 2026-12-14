@@ -871,6 +871,12 @@ impl FixedGeometry {
             geometry: Geometry::Hulls(hulls),
         })
     }
+    pub(in crate::rust_host) fn local(ctx: &WorldRef, id: &str) -> Option<Self> {
+        let frame = CFrameValue::new([0.;3], [1.,0.,0.,0.,1.,0.,0.,0.,1.]);
+        let body = Body::load(ctx, id, Some(frame), None, &mut 0).ok()?;
+        (!matches!(body.geometry, Geometry::Primitive(_))).then_some(Self(body))
+    }
+
     pub(in crate::rust_host) fn load(ctx:&WorldRef,id:&str)->Option<Self>{
         let target=Body::load(ctx,id,None,None,&mut 0).ok()?;
         if matches!(target.geometry,Geometry::Primitive(_)){return None}

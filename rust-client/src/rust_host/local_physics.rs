@@ -2343,6 +2343,7 @@ impl CollisionFilter {
 
 struct SimulatedAssembly {
     shape: u8,
+    local_mesh: Option<Box<std::cell::OnceCell<Option<geometry::FixedGeometry>>>>,
     inertia: Option<Box<geometry::assembly_inertia::Inertia>>,
     root_id: Arc<str>,
     character_id: Option<CharacterId>,
@@ -2934,6 +2935,8 @@ fn run_simulation(
 
         assemblies.push(SimulatedAssembly {
             shape: if humanoid_id.is_some() { 1 } else { root_shape },
+            local_mesh: (count == 1 && humanoid_id.is_none() && geometry::moving_mesh(&ctx.borrow(),root_part))
+                .then(Box::default),
             inertia: inertia.and_then(|acc|acc.finish().ok()).map(Box::new),
             root_id: root_id.clone(),
             character_id,
@@ -3372,6 +3375,7 @@ fn run_simulation(
         world_root_id,
         &scene,
         &passive,
+        &assemblies,
         &touch_candidates,
         &substep_contacts,
         &no_collide,
@@ -3506,7 +3510,7 @@ fn swept_trigger_contacts(
                     return;
                 }
                 if col.can_touch && crosses(start, delta, col.bounds)
-                    && precise::fixed_crossing(ctx,scene,precise::sensor(body,member),col,delta) {
+                    && precise::fixed_crossing(ctx,scene,body,precise::sensor(body,member),col,delta) {
                     insert_ordered_pair(contacts, &member.id, &col.id);
                 }
             };
@@ -5082,6 +5086,7 @@ fn process_touch_events(
     world_root_id: &str,
     scene: &Scene,
     passive: &Passives<'_>,
+    assemblies: &[SimulatedAssembly],
     candidates: &[TouchCandidate],
     substep_contacts: &BTreeSet<(String, String)>,
     filter: &CollisionFilter,
@@ -5122,7 +5127,7 @@ fn process_touch_events(
                 break;
             }
             if part.can_touch && ca.bounds.overlaps(&part.bounds, TOUCH_MARGIN)
-                && precise::fixed_touch(ctx,scene,ca,part) {
+                && precise::fixed_touch(ctx,scene,ca,part,&assemblies[ca.assembly_idx as usize]) {
                 insert_ordered_pair(&mut new_overlaps, ca.id, &part.id);
             }
         }
@@ -9635,6 +9640,45 @@ mod tests {
             drop(0,true)
             drop(2,false)
         "#).exec().unwrap()
+    }
+
+    #[test]
+    fn moving_union_passes_over_fixed_parts_in_its_opening() {
+        for (z,speed,sensor) in [(20,600,false),(20,60,false),(4,600,false),(20,600,true),(4,600,true)] {
+            let (lua,ctx,sched)=setup_world(vec![json!({
+                "id":"union","class_name":"UnionOperation","name":"Union","parent":"ws",
+                "properties":{"Anchored":false,"CanCollide":true,"CanTouch":true,
+                    "Size":{"$vector3":[69.13855743408203,25.416210174560547,58.92287063598633]},
+                    "CFrame":{"$cframe":{"position":[0,40,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+                    "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::HOUSE_HITBOX}}
+            })]);
+            lua.globals().set("z",z).unwrap();
+            lua.globals().set("speed",speed).unwrap();
+            lua.globals().set("sensor",sensor).unwrap();
+            lua.load(r#"
+                workspace.Gravity=0
+                local body=workspace.Union
+                local post=Instance.new("Part",workspace)
+                post.Anchored=true
+                post.Size=Vector3.one*2
+                post.Position=Vector3.new(if speed==60 then 36 else 40,31,z)
+                post.CanCollide=not sensor
+                hits=0
+                body.Touched:Connect(function(p) if p==post then hits+=1 end end)
+                body.AssemblyLinearVelocity=Vector3.xAxis*speed
+                workspace:StepPhysics(1/60,{body})
+                if z==20 or sensor then
+                    assert(math.abs(body.Position.X-speed/60)<.001,tostring(body.Position))
+                    if z==20 then assert(#body:GetTouchingParts()==0) end
+                else
+                    assert(body.AssemblyLinearVelocity.X<speed-1,"missed solid")
+                end
+            "#).exec().unwrap();
+            let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+            assert!(result.errors.is_empty());
+            lua.load("assert(hits==(if z==20 then 0 else 1),tostring(hits))").exec().unwrap();
+            drop(ctx);
+        }
     }
 
     #[test]

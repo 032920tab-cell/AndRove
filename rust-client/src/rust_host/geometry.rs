@@ -2192,6 +2192,11 @@ pub(super) fn simulation_shape(world: &world::World, id: &str) -> u8 {
     read_part_shape_fast(world, id, class, ShapeMode::Lenient).unwrap_or(1) as u8
 }
 
+pub(super) fn moving_mesh(world: &world::World, id: &str) -> bool {
+    fixed_mesh(world,id) && (has_collision_geometry_fast(world,id)
+        || world::get_property_from_world(world,id,"PhysicalConfigData").is_ok_and(|v| !v.is_null()))
+}
+
 fn has_collision_geometry_fast(world: &world::World, id: &str) -> bool {
     if !world.nodes.is_materialized(id) {
         return world

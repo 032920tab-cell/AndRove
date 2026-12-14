@@ -122,10 +122,21 @@ pub(super) fn stationary(ctx: &world::WorldRef, id: &str) -> Option<Solid> {
 pub(super) fn fixed_crossing(
     ctx: &world::WorldRef,
     scene: &Scene,
+    assembly: &SimulatedAssembly,
     a: Solid,
     col: &StaticCollider,
     delta: [f64; 3],
 ) -> bool {
+    if col.shape & MESH == 0 {
+        if let Some(mesh) = assembly.local_geometry(ctx) {
+            if let Some(other) = posed(ctx, &col.id, col.shape, col.bounds) {
+                let reverse = scale3(mul_mat_vec(&transpose_mat(&a.rotation), delta), -1.);
+                return mesh
+                    .cast(&relative_to(&a, &other), reverse)
+                    .map_or(true, |v| v.is_some());
+            }
+        }
+    }
     if oriented(a.shape as u8, &a.rotation) == 1 && col.shape == 1 {
         return true;
     }
@@ -135,12 +146,40 @@ pub(super) fn fixed_crossing(
     posed(ctx, &col.id, col.shape, col.bounds).is_none_or(|b| crossing(a, b, delta))
 }
 
+impl SimulatedAssembly {
+    fn local_geometry(&self, ctx: &world::WorldRef) -> Option<&geometry::FixedGeometry> {
+        self.local_mesh
+            .as_ref()?
+            .get_or_init(|| geometry::FixedGeometry::local(ctx, &self.root_id))
+            .as_ref()
+    }
+}
+
+fn relative_to(part: &Solid, other: &Solid) -> Solid {
+    let inverse = transpose_mat(&part.rotation);
+    Solid {
+        position: mul_mat_vec(&inverse, sub3(other.position, part.position)),
+        rotation: mul_mat(&inverse, &other.rotation),
+        ..*other
+    }
+}
+
 pub(super) fn fixed_touch(
     ctx: &world::WorldRef,
     scene: &Scene,
     a: &TouchCandidate<'_>,
     col: &StaticCollider,
+    assembly: &SimulatedAssembly,
 ) -> bool {
+    if col.shape & MESH == 0 {
+        if let Some(mesh) = assembly.local_geometry(ctx) {
+            if let Some(other) = posed(ctx, &col.id, col.shape, col.bounds) {
+                return mesh
+                    .overlaps(&relative_to(&moving(assembly), &other))
+                    .unwrap_or(true);
+            }
+        }
+    }
     if let Some(mesh) = scene.mesh(ctx, col) {
         return posed(ctx, a.id, a.shape, a.bounds)
             .and_then(|a| mesh.overlaps(&a))
@@ -204,6 +243,7 @@ pub(super) fn dynamic(a: &SimulatedAssembly, b: &SimulatedAssembly) -> bool {
 pub(super) fn fixed_cast(
     ctx: &world::WorldRef,
     scene: &Scene,
+    assembly: &SimulatedAssembly,
     body: &Solid,
     col: &StaticCollider,
     dir: [f64; 3],
@@ -217,6 +257,36 @@ pub(super) fn fixed_cast(
         None
     };
     if let Some(other) = target.as_ref() {
+        if let Some(local) = assembly.local_geometry(ctx) {
+            // Reverse the translation in the moving mesh's frame. Transform
+            // the contact back at impact, not at the start of the flight.
+            let mut source = relative_to(body, other);
+            let reverse = scale3(mul_mat_vec(&transpose_mat(&body.rotation), dir), -1.);
+            let start = source.position;
+            for retreat in [0., 1e-3, 0.05, 0.35] {
+                source.position = sub3(start, scale3(reverse, retreat));
+                match local.cast(&source, scale3(reverse, distance + retreat)) {
+                    Ok(None) => return None,
+                    Ok(Some((d, point, n))) if n != [0.; 3] => {
+                        let closing = -dot3(reverse, n);
+                        if closing <= 1e-7 {
+                            return None;
+                        }
+                        let travel = d - retreat;
+                        source.position = add3(start, scale3(reverse, travel));
+                        let mut face = box_contact::mesh_face(&source, local, point, n);
+                        face.normal = scale3(mul_mat_vec(&body.rotation, face.normal), -1.);
+                        face.point = add3(
+                            add3(body.position, scale3(dir, travel)),
+                            mul_mat_vec(&body.rotation, face.point),
+                        );
+                        return Some((travel.max(0.), face, (-travel).max(0.) * closing));
+                    }
+                    _ => continue,
+                }
+            }
+            return None;
+        }
         if body.shape == 1 && other.shape == 1 {
             return box_contact::fixed(body, other, dir, distance);
         }

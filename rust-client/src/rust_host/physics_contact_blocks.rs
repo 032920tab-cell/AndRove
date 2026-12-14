@@ -121,6 +121,7 @@ mod tests {
         let id: Arc<str> = format!("part-{i:03}").into();
         SimulatedAssembly {
             shape: 1,
+            local_mesh: None,
             inertia: None,
             root_id: id,
             character_id: None,

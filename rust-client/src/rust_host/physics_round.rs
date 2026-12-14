@@ -501,6 +501,7 @@ impl Sweep {
                             if let Some((d, _, _)) = precise::fixed_cast(
                                 ctx,
                                 colliders.scene,
+                                body,
                                 &part,
                                 col,
                                 dir,
@@ -1375,7 +1376,7 @@ pub(super) fn swept_fixed(
                         || precise::oriented(m.shape, &mul_mat(&body.rot, &m.rel_rot)) != 1)
             })
     } else {
-        matches!(body.shape, 0 | 2 | 3 | 4) || swept_box(body, h)
+        body.local_mesh.is_some() || matches!(body.shape, 0 | 2 | 3 | 4) || swept_box(body, h)
     };
     if timed || colliders.scene.non_axis_solids == 0 || dot3(body.lin_vel, body.lin_vel) < 1e-18 {
         return timed;
@@ -1484,7 +1485,7 @@ pub(super) fn advance(
                     continue;
                 }
                 let Some((d, face, depth)) =
-                    precise::fixed_cast(ctx, colliders.scene, &part, col, dir, best)
+                    precise::fixed_cast(ctx, colliders.scene, body, &part, col, dir, best)
                 else {
                     continue;
                 };
