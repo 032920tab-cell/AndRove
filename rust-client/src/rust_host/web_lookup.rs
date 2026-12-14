@@ -484,7 +484,7 @@ fn humanoid_description_from_user_id(lua: &Lua, ctx: &WorldRef, _: &str, args: M
     if user <= 0 {
         return Err(err("Players:GetHumanoidDescriptionFromUserId() got invalid userId"));
     }
-    if let Some(data) = appearance_queries::session(ctx, "appearance", user) {
+    if let Some(data) = appearance_queries::avatar_record(lua, ctx, "appearance", user)? {
         return Ok(Start::Ready(values(vec![humanoid_description(lua, ctx, &data)?])));
     }
     let weak = Rc::downgrade(ctx);
@@ -568,7 +568,8 @@ fn color3_hex(text: Option<&str>) -> Option<Json> {
 }
 
 fn vector3_json(value: Option<&Json>, default: f64) -> Json {
-    let axis = |key: &str| value.and_then(|v| v.get(key)).and_then(Json::as_f64).unwrap_or(default);
+    let axis = |key: &str| value.and_then(|v| v.get(key).or_else(|| v.get(key.to_ascii_lowercase())))
+        .and_then(Json::as_f64).unwrap_or(default);
     serde_json::json!({"$vector3": [axis("X"), axis("Y"), axis("Z")]})
 }
 
@@ -602,7 +603,12 @@ fn humanoid_description(lua: &Lua, ctx: &WorldRef, json: &Json) -> mlua::Result<
     for (part, key, field) in parts {
         let hex = json.get("bodyColor3s").and_then(|v| v.get(field))
             .or_else(|| json.get("bodyColors").and_then(|v| v.get(field.trim_end_matches('3'))));
-        if let Some(color) = color3_hex(hex.and_then(Json::as_str)) {
+        let color = color3_hex(hex.and_then(Json::as_str)).or_else(|| {
+            let field = format!("{}Id", field.trim_end_matches('3'));
+            let brick = json.get("bodyColors")?.get(field)?.as_i64()?;
+            super::sequences::brick_color3_json(&serde_json::json!({"$brickcolor":brick})).ok()
+        });
+        if let Some(color) = color {
             set(&id, key, color.clone())?;
             colors.insert(part, color);
         }
@@ -663,6 +669,9 @@ fn humanoid_description(lua: &Lua, ctx: &WorldRef, json: &Json) -> mlua::Result<
         set(&child_id, "Rotation", vector3_json(meta.and_then(|m| m.get("rotation")), 0.0))?;
         set(&child_id, "Scale", vector3_json(meta.and_then(|m| m.get("scale")), 1.0))?;
         set(&child_id, "Parent", serde_json::json!({"$ref": id}))?;
+    }
+    if let Some(rows) = json.get("emotes").and_then(Json::as_array) {
+        super::emotes::load_avatar(ctx, &id, rows)?;
     }
     Ok(description)
 }

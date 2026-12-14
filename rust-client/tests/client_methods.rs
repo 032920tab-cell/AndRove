@@ -54,6 +54,49 @@ impl headless_luau::rust_host::client_data::Provider for LocalCatalog {
 }
 
 #[test]
+fn avatar_provider_drives_descriptions_rigs_and_outfit_details() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    let data = json!({
+        "appearance":{"4":{"userId":4,"playerAvatarType":"R6",
+            "bodyColors":{"headColorId":21,"torsoColorId":21},
+            "bodyColor3s":{"torsoColor3":"00ff00"},"assets":[],
+            "emotes":[{"name":"Hello","assetId":12,"slot":5},{"name":"Wave","assetId":10,"slot":2},
+                {"name":"Hidden","assetId":9,"slot":2},{"name":"Hello","assetId":13,"slot":7}]},
+            "5":{"userId":3,"assets":[]}},
+        "outfitAvatar":{"7":{"outfitModel":{"id":7,"scale":{"width":0.8},
+            "assets":[{"id":222,"assetType":{"id":11,"name":"Shirt"}}]}},
+            "9":{"outfitModel":{"id":7,"assets":[]}}}
+    });
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(data)))).unwrap();
+    run(&mut vm,r#"
+        local p=game.Players
+        local a=p:GetCharacterAppearanceInfoAsync(4)
+        assert(a.playerAvatarType=="R6" and a.bodyColors.headColorId==21)
+        local d=p:GetHumanoidDescriptionFromUserIdAsync(4)
+        assert(d.HeadColor==BrickColor.new(21).Color and d.TorsoColor==Color3.new(0,1,0))
+        local e=d:GetEmotes()
+        assert(e.Hello[1]==12 and e.Hello[2]==13 and e.Wave[1]==10 and not e.Hidden)
+        local slots=d:GetEquippedEmotes()
+        assert(#slots==3 and slots[1].Name=="Wave" and slots[2].Slot==5)
+        local rig=p:CreateHumanoidModelFromUserIdAsync(4)
+        assert(rig.Humanoid.RigType==Enum.HumanoidRigType.R6)
+        assert(rig.Humanoid:GetAppliedDescription():GetEmotes().Wave[1]==10)
+        local outfit=p:GetHumanoidDescriptionFromOutfitIdAsync(7)
+        local details=game:GetService("AvatarEditorService"):GetOutfitDetailsAsync(7)
+        assert(outfit.Shirt==222 and math.abs(outfit.WidthScale-.8)<.001)
+        assert(details.Assets[1].Id==222 and details.IsEditable==false)
+        assert(not pcall(p.GetCharacterAppearanceInfoAsync,p,5))
+        assert(not pcall(p.GetHumanoidDescriptionFromOutfitIdAsync,p,9))
+    "#);
+    vm.patch_client_data(json!({"appearance":{"4":{"playerAvatarType":"R15","assets":[]}}})).unwrap();
+    run(&mut vm,r#"
+        local p=game.Players
+        assert(p:GetCharacterAppearanceInfoAsync(4).playerAvatarType=="R15")
+        assert(next(p:GetHumanoidDescriptionFromUserId(4):GetEmotes())==nil)
+    "#);
+}
+
+#[test]
 fn relationship_pages_keep_source_and_retry_missing_host_rows() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     let mut data = json!({

@@ -226,7 +226,7 @@ pub(super) fn outfit(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Re
         }
         Ok(values(vec![t]))
     });
-    if let Some(row) = session(ctx, "outfitAvatar", n) {
+    if let Some(row) = appearance_queries::avatar_record(lua, ctx, "outfitAvatar", n)? {
         return Ok(Start::Ready(finish(lua, &row)?));
     }
     Ok(Start::Fetch(

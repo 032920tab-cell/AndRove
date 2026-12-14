@@ -19,6 +19,8 @@ pub trait Provider: 'static {
     /// badge ID as key/subkey and returns a bool or Unix award timestamp.
     /// `allies` and `enemies` take the group ID and a decimal start index
     /// for a relatedGroups page, or just the group ID for a full array.
+    /// `appearance` takes a user ID and returns an avatar record;
+    /// `outfitAvatar` takes an outfit ID and accepts a record or outfitModel wrapper.
     fn lookup(&self, query: Query<'_>) -> Option<Value>;
 }
 struct Installed(Box<dyn Provider>);
@@ -46,6 +48,8 @@ pub(super) fn lookup(
         | "favorites"
         | "inventory"
         | "outfits"
+        | "appearance"
+        | "outfitAvatar"
         | "headShapes"
         | "badges"
         | "badgeInfo"

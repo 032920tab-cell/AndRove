@@ -114,6 +114,34 @@ fn store(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, data: Json) -> Result<M
     Ok(MultiValue::new())
 }
 
+// The avatar response lists equipped assets, whereas HumanoidDescription
+// stores a name-to-assets dictionary and a separate ordered slot list.
+pub(super) fn load_avatar(ctx: &WorldRef, id: &str, rows: &[Json]) -> Result<()> {
+    let mut slots = std::collections::BTreeMap::new();
+    for row in rows {
+        let (Some(slot), Some(name), Some(asset)) = (
+            row["slot"].as_u64().filter(|n| (1..=8).contains(n)),
+            row["name"].as_str().filter(|s| !s.is_empty()),
+            row["assetId"].as_i64().filter(|n| *n > 0),
+        ) else { continue };
+        slots.entry(slot).or_insert((name, asset));
+    }
+    if slots.is_empty() {
+        return Ok(());
+    }
+    let mut by_name = std::collections::BTreeMap::new();
+    let mut equipped = Vec::with_capacity(slots.len());
+    for (slot, (name, asset)) in slots {
+        let ids = by_name.entry(name).or_insert_with(Vec::new);
+        if !ids.contains(&asset) {
+            ids.push(asset);
+        }
+        equipped.push(json!({"Name": name, "Slot": slot}));
+    }
+    world::set_engine_property(ctx, id, EMOTES, json!(by_name), None)?;
+    world::set_engine_property(ctx, id, EQUIPPED, Json::Array(equipped), None)
+}
+
 pub(super) fn install(ctx: &WorldRef) {
     const CLASS: &str = "HumanoidDescription";
     for (method, key) in [("GetEmotes", EMOTES), ("GetEquippedEmotes", EQUIPPED)] {
