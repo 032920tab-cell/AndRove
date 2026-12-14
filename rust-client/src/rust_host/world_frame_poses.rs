@@ -227,7 +227,7 @@ fn commit(
         seen.reserve(poses.len());
     }
     let mut aliases = Vec::new();
-    if target == PoseTarget::Part {
+    if notify && target == PoseTarget::Part {
         aliases.reserve(poses.len());
     }
     let keys = target.keys();
@@ -255,11 +255,11 @@ fn commit(
             drop(w);
             return fallback(ctx, target, poses);
         }
-        if target == PoseTarget::Part {
-            aliases.push(alias_values(p));
-        }
         if !notify {
             continue;
+        }
+        if target == PoseTarget::Part {
+            aliases.push(alias_values(p));
         }
         let entry = entry.unwrap();
         let fields = entry
@@ -311,7 +311,10 @@ fn commit(
             PoseTarget::Part => nodes.pose_data_mut(&p.id),
         }.unwrap();
         if target == PoseTarget::Part {
-            let [orientation, _, rotation] = aliases[n];
+            // Only observers need alias values during validation. Without
+            // them, compute directly into the destination without a scratch
+            // array of three full vectors for every part.
+            let [orientation, _, rotation] = if notify { aliases[n] } else { alias_values(&p) };
             data.local_overrides.write_part_pose((p.position, p.rotation), orientation, rotation);
         } else {
             data.local_overrides.write_matrix(keys[0], p.position, p.rotation);
