@@ -28,6 +28,67 @@ fn setup() -> (Lua, WorldRef) {
     world.borrow_mut().effects.clear();
     (lua, world)
 }
+#[test]
+fn apply_joint_velocities_transfers_playback_only_after_separation() {
+    let (lua, ctx)=setup();
+    complete(&lua,"test",clip(4.));
+    lua.load("track:Play(0); track:AdjustSpeed(2)").exec().unwrap();
+    step(&lua, &ctx, 0.25);
+    lua.load(r#"
+        root.AssemblyLinearVelocity=Vector3.new(3,0,0)
+        animator:ApplyJointVelocities({joint})
+        assert(root.AssemblyLinearVelocity.X==3)
+        joint.Enabled=false
+        local weld=Instance.new("WeldConstraint",root)
+        weld.Part0=root;weld.Part1=arm
+        animator:ApplyJointVelocities({joint})
+        assert(root.AssemblyLinearVelocity.X==3)
+        weld:Destroy()
+        arm.AssemblyLinearVelocity=Vector3.zero
+        assert(not pcall(animator.ApplyJointVelocities,animator,{joint,arm}))
+        assert(arm.AssemblyLinearVelocity==Vector3.zero)
+        animator:ApplyJointVelocities({joint})
+        local v=arm.AssemblyLinearVelocity
+        assert(math.abs(v.X-7)<0.01, tostring(v))
+        assert(track.TimePosition==0.5)
+        joint.Parent=nil
+        track:AdjustSpeed(-1)
+        animator:ApplyJointVelocities({joint})
+        assert(math.abs(arm.AssemblyLinearVelocity.X-1)<0.01)
+        arm.Anchored=true
+        root.AssemblyLinearVelocity=Vector3.new(9,0,0)
+        local old=arm.AssemblyLinearVelocity
+        animator:ApplyJointVelocities({joint})
+        assert(arm.AssemblyLinearVelocity==old)
+    "#).exec().unwrap();
+}
+
+#[test]
+fn apply_joint_velocities_includes_spin_and_inherited_motion_in_order() {
+    let (lua,ctx)=setup();
+    let mut data=clip(4.);
+    data["keyframes"][1]["poses"][0]["rotation"]=json!([0.,-1.,0.,1.,0.,0.,0.,0.,1.]);
+    complete(&lua,"test",data);
+    lua.load("track:Play(0)").exec().unwrap();
+    step(&lua,&ctx,0.75);
+    lua.load(r#"
+        joint.Parent=nil
+        root.AssemblyAngularVelocity=Vector3.zAxis
+        local hand=Instance.new("Part",rig); hand.Name="Bone"
+        hand.CFrame=arm.CFrame
+        local nextJoint=Instance.new("Motor6D")
+        nextJoint.Part0=arm;nextJoint.Part1=hand
+        animator:ApplyJointVelocities({joint,nextJoint})
+        local v=arm.AssemblyLinearVelocity
+        assert(math.abs(v.Y-arm.Position.X)<0.01,tostring(v))
+        local w=arm.AssemblyAngularVelocity.Z
+        assert(math.abs(w-1-math.pi/4)<0.05,tostring(w))
+        local dv=hand.AssemblyLinearVelocity-v
+        assert(math.abs(dv.Magnitude-1)<0.01,tostring(dv))
+        assert(math.abs(hand.AssemblyAngularVelocity.Z-w)<0.01)
+    "#).exec().unwrap();
+}
+
 fn pose(path: &[&str], x: f64) -> Json {
     json!({"path":path,"position":[x,0.,0.],"rotation":[1.,0.,0.,0.,1.,0.,0.,0.,1.],"weight":1.})
 }

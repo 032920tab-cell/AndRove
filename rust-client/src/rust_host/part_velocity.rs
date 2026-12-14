@@ -153,7 +153,7 @@ fn angular_velocity_delta_from_impulse(
     assembly_inertia::solve(inertia.tensor, impulse)
 }
 
-fn current_motion_or_zero(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<[f64; 3]> {
+pub(crate) fn current_motion_or_zero(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<[f64; 3]> {
     match world::get_property(ctx, id, key) {
         Ok(val) => motion_vector(&val, key),
         Err(_) => Ok([0.0; 3]),

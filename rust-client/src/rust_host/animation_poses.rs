@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) mod ik;
 #[path = "animation_targets.rs"]
 pub(super) mod targets;
+#[path = "joint_velocities.rs"]
+pub(super) mod velocities;
 
 #[derive(Default)]
 pub(super) struct State {

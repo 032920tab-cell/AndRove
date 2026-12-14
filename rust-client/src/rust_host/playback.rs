@@ -3248,6 +3248,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     lua.globals().set("TweenInfo", ti)?;
     super::signals::install(lua, ctx)?;
     animation_poses::ik::install(ctx);
+    world::register_method(ctx, "Animator", "ApplyJointVelocities", animation_poses::velocities::apply);
     rig_description::install(ctx);
     finger_controls::install(ctx);
     world::register_method(ctx, "TweenService", "Create", tween_create);
