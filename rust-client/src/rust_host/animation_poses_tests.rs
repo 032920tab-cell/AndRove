@@ -29,6 +29,19 @@ fn setup() -> (Lua, WorldRef) {
     (lua, world)
 }
 #[test]
+fn applying_joint_velocities_to_an_idle_animator_still_validates_the_whole_list() {
+    let (lua, _ctx)=setup();
+    lua.load(r#"
+        joint.Enabled=false
+        arm.AssemblyLinearVelocity=Vector3.xAxis
+        animator:ApplyJointVelocities({})
+        animator:ApplyJointVelocities({joint})
+        assert(not pcall(animator.ApplyJointVelocities,animator,{joint,root}))
+        assert(arm.AssemblyLinearVelocity==Vector3.xAxis)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn apply_joint_velocities_transfers_playback_only_after_separation() {
     let (lua, ctx)=setup();
     complete(&lua,"test",clip(4.));

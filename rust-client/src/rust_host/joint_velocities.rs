@@ -41,9 +41,33 @@ struct Joint {
     id: String,
     parent: String,
     child: String,
-    source: String,
-    target: String,
+    source: Rc<str>,
+    target: Rc<str>,
     samples: [Vec<Contribution>; 2],
+}
+
+/// One root selection per connected component for the entire motor list.
+/// This is a call-local snapshot: the rig is often rewired before the next
+/// call, and keeping all these IDs alive between frames would be wasteful.
+fn assembly(
+    ctx: &WorldRef,
+    graph: &joint_graph::Graph,
+    roots: &mut HashMap<String, Rc<str>>,
+    id: &str,
+) -> mlua::Result<Option<Rc<str>>> {
+    if let Some(root) = roots.get(id) {
+        return Ok(Some(root.clone()));
+    }
+    if joint_graph::container(ctx, id, false)?.is_none() {
+        return Ok(None);
+    }
+    let members = graph.connected(id, true)?;
+    let root: Rc<str> = geometry::mass_assembly_root(ctx, &members, id)?.into();
+    for member in members {
+        roots.insert(member, root.clone());
+    }
+    roots.insert(id.into(), root.clone());
+    Ok(Some(root))
 }
 
 fn sample(lua: &Lua, ctx: &WorldRef, animator: &str, joints: &mut [Joint]) -> mlua::Result<f64> {
@@ -208,16 +232,40 @@ pub(crate) fn apply(
             .ok_or_else(|| err("ApplyJointVelocities expects an array of Motor6Ds"))?;
         ids.push(id);
     }
+    // Validate the array even with no clip. An idle animator doesn't need
+    // to inspect any physical assembly or materialize the joint graph.
+    if ids.is_empty()
+        || !lua.app_data_ref::<Store>().is_some_and(|store| {
+            store.tracks.iter().any(|t| {
+                let t = t.borrow();
+                t.animator == animator
+                    && t.active
+                    && t.weight > 0.
+                    && store.animation_clips.contains_key(&t.reference)
+            })
+        })
+    {
+        return Ok(MultiValue::new());
+    }
+    let graph = joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid)?;
+    let mut roots = HashMap::new();
     let mut joints = Vec::new();
     for id in ids {
+        if graph
+            .edge(&id)
+            .is_some_and(|edge| edge.active && edge.rigid)
+        {
+            continue;
+        }
         let (Some(parent), Some(child)) =
             (endpoint(ctx, &id, "Part0"), endpoint(ctx, &id, "Part1"))
         else {
             continue;
         };
-        let graph = joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid)?;
-        let (Some(source), Some(target)) = (graph.root(ctx, &parent)?, graph.root(ctx, &child)?)
-        else {
+        let (Some(source), Some(target)) = (
+            assembly(ctx, &graph, &mut roots, &parent)?,
+            assembly(ctx, &graph, &mut roots, &child)?,
+        ) else {
             continue;
         };
         if source == target
@@ -234,6 +282,8 @@ pub(crate) fn apply(
             samples: Default::default(),
         });
     }
+    drop(roots);
+    drop(graph);
     if !joints.is_empty() {
         let dt = sample(lua, ctx, animator, &mut joints)?;
         for j in joints {
