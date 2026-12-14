@@ -11,6 +11,10 @@ pub struct Query<'a> {
     pub subkey: Option<&'a str>,
 }
 pub trait Provider: 'static {
+    /// Unkeyed `upcomingEvents` accepts full event records, string IDs or
+    /// {Id} / {EventId} references. `experienceEvent` takes a string ID and
+    /// returns a matching event record. `rsvp` takes the same event ID.
+    ///
     /// Return only a record the active client may see. Keys are untrusted
     /// input, not requests to open a path, fetch a URL or identify an account.
     /// Group and badge topics use decimal keys. `groupInfo` and `badgeInfo`

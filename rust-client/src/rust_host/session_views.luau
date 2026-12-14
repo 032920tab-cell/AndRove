@@ -186,12 +186,21 @@ local function asEnum(kind,x)
         if x==item or x==item.Name or x==item.Value then return item end
     end
 end
-local function event(row,now)
+local function eventId(row)
+    if type(row)=="string" then
+        if #row>0 and #row<=512 then return row end
+        return
+    end
     if type(row)~="table" then return end
     local id=row.Id or row.EventId
     if type(id)~="string" or #id==0 or #id>512 then return end
-    local universe=row.UniverseId or row.GameId
-    if universe~=nil and tonumber(universe)~=game.GameId then return end
+    if row.Id~=nil and row.Id~=id or row.EventId~=nil and row.EventId~=id then return end
+    if row.UniverseId~=nil and tonumber(row.UniverseId)~=game.GameId then return end
+    if row.GameId~=nil and tonumber(row.GameId)~=game.GameId then return end
+    return id
+end
+local function event(row,now,id)
+    if type(row)~="table" or eventId(row)~=id then return end
     local start,finish=instant(row.StartTime),instant(row.EndTime)
     if not start or not finish or finish.UnixTimestampMillis<=start.UnixTimestampMillis then return end
     local title=row.Title or row.Name
@@ -215,13 +224,31 @@ local function event(row,now)
     end
     return result,start.UnixTimestampMillis
 end
+local function upcoming()
+    local rows=read("upcomingEvents")
+    return if type(rows)=="table" then rows else {}
+end
+local function reference(row)
+    if type(row)=="string" then return true end
+    for key in row do
+        if key~="Id" and key~="EventId" and key~="UniverseId" and key~="GameId" then return false end
+    end
+    return true
+end
 function M.GetUpcomingExperienceEventsAsync()
-    local out,times,seen={},{},{}
+    local out,times,seen,resolved={},{},{},{}
     local now=DateTime.now().UnixTimestampMillis
-    for _,row in read("upcomingEvents") or {} do
-        local ok,entry,at=pcall(event,row,now)
-        if ok and entry and entry.Status==Enum.ExperienceEventStatus.Active and not entry.HasEnded and not seen[entry.Id] then
-            times[entry],seen[entry.Id]=at,true
+    for _,row in upcoming() do
+        local id=eventId(row)
+        if not id or seen[id] then continue end
+        if reference(row) then
+            if resolved[id] then continue end
+            resolved[id]=true
+            row=read("experienceEvent",id)
+        end
+        local ok,entry,at=pcall(event,row,now,id)
+        if ok and entry and entry.Status==Enum.ExperienceEventStatus.Active and not entry.HasEnded then
+            times[entry],seen[id]=at,true
             table.insert(out,entry)
         end
     end
@@ -234,13 +261,18 @@ end
 function M.GetExperienceEventAsync(_,id)
     if id=="" or #id>512 then return nil end
     local row=read("experienceEvent",id)
-    if not row then
-        for _,v in read("upcomingEvents") or {} do
-            if type(v)=="table" and (v.Id or v.EventId)==id then row=v;break end
+    local now=DateTime.now().UnixTimestampMillis
+    if row~=nil then
+        local ok,entry=pcall(event,row,now,id)
+        if ok then return entry end
+    else
+        for _,v in upcoming() do
+            if type(v)=="table" and eventId(v)==id and not reference(v) then
+                local ok,entry=pcall(event,v,now,id)
+                if ok and entry then return entry end
+            end
         end
     end
-    local ok,entry=pcall(event,row,DateTime.now().UnixTimestampMillis)
-    if ok and entry and entry.Id==id then return entry end
     return nil
 end
 function M.GetEventRsvpStatusAsync(o,id)

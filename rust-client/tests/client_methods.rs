@@ -1182,6 +1182,47 @@ fn public_user_records_resolve_offline_and_refresh_without_rejoining() {
 }
 
 #[test]
+fn upcoming_events_resolve_scoped_references_and_refresh_details() {
+    let mut initial = snapshot();
+    initial["client_api"]["upcomingEvents"] = json!([
+        "later", {"Id":"later"}, {"EventId":"first","GameId":12},
+        "missing", "wrong", "cancel", "outside", {"Id":"masked","UniverseId":13},
+        {"Id":"inline"}, {"Id":"inline","Title":"Broken"},
+        {"Id":"inline","Title":"Inline","StartTime":4102444800_i64,"EndTime":4200000000_i64}
+    ]);
+    let event = |id: &str| json!({
+        "Id":id,"Title":id,"StartTime":4102444800_i64,"EndTime":4200000000_i64,
+        "UniverseId":12,"Extra":true
+    });
+    let mut records = json!({
+        "later":event("later"),"first":event("first"),"wrong":event("other"),
+        "outside":event("outside"),"cancel":event("cancel"),"masked":event("masked")
+    });
+    records["outside"]["GameId"] = json!(13);
+    records["cancel"]["Status"] = json!("Cancelled");
+    records["later"]["StartTime"] = json!(4150000000_i64);
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "experienceEvent":records,"rsvp":{"first":"Going"}
+    }))))).unwrap();
+    run(&mut vm,r#"
+        local s=game:GetService("SocialService")
+        local events=s:GetUpcomingExperienceEventsAsync()
+        assert(#events==3 and events[1].Id=="first" and events[2].Id=="inline" and events[3].Id=="later")
+        assert(events[1].Extra==nil and events[1].UserRsvpStatus==Enum.RsvpStatus.Going)
+        assert(s:GetExperienceEventAsync("inline").Title=="Inline")
+        assert(not s:GetExperienceEventAsync("wrong") and not s:GetExperienceEventAsync("outside"))
+        assert(s:GetEventRsvpStatusAsync("first")==Enum.RsvpStatus.Going)
+    "#);
+    vm.patch_client_data(json!({"experienceEvent":{"first":false},"upcomingEvents":["first","later"]})).unwrap();
+    run(&mut vm,r#"
+        local s=game:GetService("SocialService")
+        local events=s:GetUpcomingExperienceEventsAsync()
+        assert(#events==1 and events[1].Id=="later" and not s:GetExperienceEventAsync("first"))
+    "#);
+}
+
+#[test]
 fn provider_resolves_media_events_and_read_only_service_queries() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     vm.patch_client_data(json!({"upcomingEvents":null,"headShapes":null}))
