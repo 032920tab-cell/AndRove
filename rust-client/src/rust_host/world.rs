@@ -6263,6 +6263,8 @@ fn class_parents() -> &'static HashMap<String, Vec<String>> {
                 Some((class, parents))
             })
             .collect::<HashMap<_, _>>();
+        // NotBrowsable in the pinned dump, but creatable and inherits sensor events.
+        parents.insert("PhysicsActivitySensor".into(), vec!["SensorBase".into()]);
         parents
             .entry("GlobalSettings".into())
             .or_insert_with(|| vec!["GenericSettings".into()]);

@@ -54,6 +54,8 @@ mod velocity;
 mod buoyancy_sensor;
 #[path = "physics_water.rs"]
 mod physics_water;
+#[path = "physics_air.rs"]
+mod air;
 
 const DEFAULT_GRAVITY: f64 = 196.2;
 const DEFAULT_WALK_SPEED: f64 = 16.0;
@@ -155,6 +157,7 @@ struct LocalPhysicsState {
     sleeping_groups: compound::SleepingGroups,
     sleep_cursor: Option<(u64, u64)>,
     water: physics_water::Watch,
+    wind: air::Watch,
     #[cfg(test)]
     runs: u64,
     active_humanoids: HashMap<String, HumanoidController>,
@@ -742,6 +745,7 @@ impl LocalPhysicsState {
         self.sleeping.clear();
         self.sleeping_groups = compound::SleepingGroups::default();
         self.water = physics_water::Watch::default();
+        self.wind = air::Watch::default();
         self.sleep_cursor = None;
         self.active_humanoids.clear();
         self.local_owned_humanoids.clear();
@@ -811,6 +815,7 @@ pub(crate) fn install_world(ctx: &world::WorldRef) {
         world::register_method(ctx, "WorldRoot", "StepPhysics", step_physics_method);
         world::register_method(ctx, "BasePart", "BindToCollisionSummaries", summaries::bind);
         buoyancy_sensor::install(ctx);
+        air::install(ctx);
     }
 }
 
@@ -1073,6 +1078,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
     if !st.full_gravity_enabled
         && st.initial_scan_done
         && st.water.idle(&ctx.borrow(), st.idle_record_epoch)
+        && (!st.wind.present() || st.idle_record_epoch == record_epoch)
         && (st.paused_activity || (st.active_roots.is_empty() && st.active_humanoids.is_empty()))
         && ((!st.paused_activity && st.active_touches.is_empty() && st.sleeping.is_empty())
             || st.idle_record_epoch == record_epoch)
@@ -1112,6 +1118,8 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
 
     let live_excluded_char = live_detached_character_root(ctx, &state_rc.borrow());
     physics_water::wake(ctx, &mut state_rc.borrow_mut(), &workspace_id,
+        live_excluded_char.as_ref().and_then(|e| e.root_id.as_deref()));
+    air::wake(ctx, &mut state_rc.borrow_mut(), &workspace_id,
         live_excluded_char.as_ref().and_then(|e| e.root_id.as_deref()));
     harvest_activity(
         ctx,
@@ -2908,6 +2916,7 @@ fn run_simulation(
         }
     }
 
+    let atmosphere = air::Air::simulation(ctx, world_root_id);
     let colliders = Colliders { scene: &scene, terrain: &terrain.cells };
     let linked_sockets = physics_socket::linked(&mech_constraints);
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
@@ -2937,6 +2946,9 @@ fn run_simulation(
         for asm in &mut assemblies {
             asm.step_start = asm.pos;
             accumulate_forces(ctx, asm, gravity, h);
+            if let Some(air) = &atmosphere {
+                air.apply(ctx, asm, h, start_time + (substep+1) as f64*h);
+            }
         }
         if let Some(water) = &mut water {
             water.step(ctx, &mut assemblies, gravity, h);
@@ -3178,6 +3190,7 @@ fn run_simulation(
             st.idle_record_epoch = w.nodes.epoch();
             if only_motion {
                 st.water.published(&w);
+                st.wind.published(&w);
             }
         }
     }
@@ -4730,6 +4743,9 @@ fn update_constraint_telemetry(
 }
 
 fn read_fallen_parts_destroy_height(ctx: &world::WorldRef, world_root_id: &str) -> Option<f64> {
+    if read_bool(ctx, world_root_id, "FallHeightEnabled") == Some(false) {
+        return None;
+    }
     if let Ok(v) = world::get_property(ctx, world_root_id, "FallenPartsDestroyHeight") {
         return parse_number_json(&v).filter(|n| !n.is_nan());
     }

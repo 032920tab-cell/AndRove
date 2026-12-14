@@ -1,0 +1,619 @@
+//! Local box-pressure model. The explicit evaluator and the solver use the
+//! same world-space sample points, including the velocity due to spin.
+use super::*;
+use crate::rust_host::values;
+type V = [f64; 3];
+const ZERO: V = [0.; 3];
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Air {
+    wind: V,
+    density: f64,
+    gust: f64,
+}
+#[derive(Default)]
+struct Load {
+    force: V,
+    torque: V,
+    moment: V,
+    weight: f64,
+}
+impl Load {
+    fn center(&self) -> V {
+        if self.weight > 0. {
+            scale3(self.moment, 1. / self.weight)
+        } else {
+            ZERO
+        }
+    }
+    fn sample(&mut self, air: &Air, half: V, rot: [f64; 9], offset: V, v: V, w: V) {
+        let axes = [col0(&rot), col1(&rot), [rot[2], rot[5], rot[8]]];
+        let flow = sub3(v, air.wind);
+        for i in 0..3 {
+            let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+            let coefficient = 0.5 * air.density * half[j] * half[k];
+            for side in [-1., 1.] {
+                let n = scale3(axes[i], side);
+                let face = add3(offset, scale3(n, half[i]));
+                for a in [-0.5, 0.5] {
+                    for b in [-0.5, 0.5] {
+                        let arm = add3(
+                            face,
+                            add3(scale3(axes[j], half[j] * a), scale3(axes[k], half[k] * b)),
+                        );
+                        let speed = dot3(add3(flow, cross3(w, arm)), n);
+                        if speed <= 0. {
+                            continue;
+                        }
+                        let pressure = coefficient * speed * speed;
+                        let force = scale3(n, -pressure);
+                        self.force = add3(self.force, force);
+                        self.torque = add3(self.torque, cross3(arm, force));
+                        self.moment = add3(self.moment, scale3(arm, pressure));
+                        self.weight += pressure;
+                    }
+                }
+            }
+        }
+    }
+}
+impl Air {
+    fn read(ctx: &world::WorldRef, root: &str) -> Self {
+        let wind = read_vec3_prop(ctx, root, "GlobalWind").unwrap_or_default();
+        let intensity = read_number(ctx, root, "AirTurbulenceIntensity")
+            .unwrap_or_default()
+            .clamp(0., 1.);
+        let gust = if intensity == 0. {
+            0.
+        } else if non_zero_vec3(wind) {
+            len3(wind) * intensity
+        } else {
+            (intensity * 3.).exp_m1()
+        };
+        Self {
+            wind,
+            gust,
+            density: read_number(ctx, root, "AirDensity")
+                .unwrap_or(0.0012)
+                .max(0.),
+        }
+    }
+    pub(super) fn simulation(ctx: &world::WorldRef, root: &str) -> Option<Self> {
+        if read_enum_val(ctx, root, "FluidForces") != Some(1) {
+            return None;
+        }
+        let air = Self::read(ctx, root);
+        (air.density > 0.).then_some(air)
+    }
+    // Smooth deterministic local field. A time-based sample keeps the results
+    // independent of body enumeration, sensor reads and substep subdivision.
+    fn at(mut self, pos: V, t: f64) -> Self {
+        if pos[1] > 0. {
+            self.density *= (-20f64.ln() * pos[1] / 100000.).exp();
+        }
+        if self.gust > 0. {
+            for i in 0..3 {
+                let a = pos[(i + 1) % 3] * 0.043 + t * (1.1 + i as f64 * 0.17);
+                let b = pos[(i + 2) % 3] * 0.091 - t * (1.8 + i as f64 * 0.11);
+                self.wind[i] += self.gust * (0.65 * a.sin() + 0.35 * b.cos());
+            }
+        }
+        self
+    }
+    pub(super) fn apply(
+        &self,
+        ctx: &world::WorldRef,
+        body: &mut SimulatedAssembly,
+        h: f64,
+        t: f64,
+    ) {
+        let air = self.at(body.center(), t);
+        air.apply_sample(ctx, body, h);
+    }
+    fn apply_sample(&self, ctx: &world::WorldRef, body: &mut SimulatedAssembly, h: f64) {
+        let flow = sub3(body.lin_vel, self.wind);
+        if !non_zero_vec3(flow) && !non_zero_vec3(body.ang_vel) {
+            return;
+        }
+        let mut load = Load::default();
+        let center = body.center();
+        for p in body.parts() {
+            if read_bool(ctx, p.id, "EnableFluidForces") == Some(false) {
+                continue;
+            }
+            let (pos, rot) = compose_frame(body.pos, body.rot, *p.rel_pos, *p.rel_rot);
+            load.sample(
+                self,
+                p.half_size,
+                rot,
+                sub3(pos, center),
+                body.lin_vel,
+                body.ang_vel,
+            );
+        }
+        if !(load.weight > 0. && load.weight.is_finite()) {
+            return;
+        }
+        let dv = scale3(load.force, h / body.mass);
+        let dw = if body.orientation_locked || !non_zero_vec3(load.torque) {
+            ZERO
+        } else {
+            body.ensure_inertia(ctx);
+            body.spin(scale3(load.torque, h))
+        };
+        // Bound the whole impulse, not its components: the work in the
+        // wind's rest frame must be nonpositive even for thin, light parts.
+        let power = dot3(flow, load.force) + dot3(body.ang_vel, load.torque);
+        let response = dot3(dv, load.force) + dot3(dw, load.torque);
+        if power < 0. && response > 0. && response.is_finite() {
+            let factor = (-power / response).min(1.);
+            body.lin_vel = add3(body.lin_vel, scale3(dv, factor));
+            body.ang_vel = add3(body.ang_vel, scale3(dw, factor));
+        }
+    }
+}
+#[derive(Default)]
+pub(super) struct Watch {
+    current: Option<Air>,
+    cursor: Option<(u64, u64)>,
+}
+impl Watch {
+    pub(super) fn present(&self) -> bool {
+        self.current.is_some()
+    }
+    pub(super) fn published(&mut self, w: &world::World) {
+        if self.present() {
+            self.cursor = Some(w.nodes.sync_cursor());
+        }
+    }
+}
+pub(super) fn wake(
+    ctx: &world::WorldRef,
+    state: &mut LocalPhysicsState,
+    root: &str,
+    excluded: Option<&str>,
+) {
+    let wind = Air::simulation(ctx, root).filter(|a| a.gust > 0. || non_zero_vec3(a.wind));
+    let changed = state.wind.current != wind;
+    state.wind.current = wind;
+    if wind.is_none() {
+        return;
+    }
+    let w = ctx.borrow();
+    let mut consider = |id: &str| {
+        if excluded != Some(id)
+            && w.nodes.server_owned(id) == Some(false)
+            && !state.active_roots.contains(id)
+            && w.nodes.is_live(id)
+            && world::is_a(ctx, id, "BasePart")
+            && in_world_root(&w, id, root)
+            && read_bool(ctx, id, "Anchored") == Some(false)
+            && read_bool(ctx, id, "EnableFluidForces") != Some(false)
+        {
+            state.active_roots.insert(id.to_owned());
+        }
+    };
+    if changed
+        || state.idle_header_epoch != w.nodes.header_epoch()
+        || !state
+            .wind
+            .cursor
+            .is_some_and(|cursor| w.nodes.changes_since(cursor, &mut consider))
+    {
+        for node in w
+            .nodes
+            .materialized_values()
+            .filter(|n| !n.server_owned && !n.destroyed)
+        {
+            consider(&node.id);
+        }
+    }
+    state.wind.published(&w);
+}
+fn time(lua: &Lua) -> f64 {
+    lua.app_data_ref::<LocalPhysicsRef>()
+        .and_then(|s| s.0.try_borrow().ok().map(|state| state.workspace_time))
+        .unwrap_or(0.)
+}
+fn evaluate(
+    lua: &Lua,
+    ctx: &world::WorldRef,
+    id: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
+    let part = ctx
+        .borrow()
+        .nodes
+        .live_parent(id)
+        .filter(|p| world::is_a(ctx, p, "BasePart"))
+        .ok_or_else(|| err("FluidForceSensor must be attached to a BasePart"))?;
+    let half = scale3(
+        read_part_size(ctx, &part).ok_or_else(|| err("Missing part size"))?,
+        0.5,
+    );
+    let arg =
+        |i: usize| values::to_json(lua, args.get(i).ok_or_else(|| err("Missing fluid input"))?);
+    let vector =
+        |i| parse_vec3_any(Some(&arg(i)?)).ok_or_else(|| err("Expected a finite velocity"));
+    let (pos, rot) = parse_cframe_json(&arg(2)?).ok_or_else(|| err("Expected a finite frame"))?;
+    let ws = ctx
+        .borrow()
+        .services
+        .get("Workspace")
+        .cloned()
+        .ok_or_else(|| err("No Workspace"))?;
+    let mut load = Load::default();
+    load.sample(
+        &Air::read(ctx, &ws).at(pos, time(lua)),
+        half,
+        rot,
+        ZERO,
+        vector(0)?,
+        vector(1)?,
+    );
+    let mut out = MultiValue::new();
+    for v in [load.force, load.torque, load.center()] {
+        out.push_back(values::from_json(lua, &vec_json(v))?);
+    }
+    Ok(out)
+}
+fn vec_json(v: V) -> Json {
+    json!({"$vector3":v.map(|x|x as f32)})
+}
+
+const FLUID: &[&str] = &[
+    "Force",
+    "Torque",
+    "CenterOfPressure",
+    "BuoyancyForce",
+    "BuoyancyTorque",
+];
+const WEATHER: &[&str] = &["AirDensity", "RelativeWindVelocity"];
+pub(super) fn install(ctx: &world::WorldRef) {
+    world::register_method(ctx, "FluidForceSensor", "EvaluateAsync", evaluate);
+    for (class, keys) in [
+        ("FluidForceSensor", FLUID),
+        ("AtmosphereSensor", WEATHER),
+        ("PhysicsActivitySensor", &["Active"][..]),
+    ] {
+        world::register_method(ctx, class, "Sense", |lua, ctx, id, _| {
+            update(lua, ctx, id)?;
+            Ok(MultiValue::new())
+        });
+        for &key in keys {
+            world::register_class_keyed_getter(ctx, class, key, |lua, ctx, id, key| {
+                update(lua, ctx, id)?;
+                let v = world::get_property(ctx, id, key).ok().or_else(|| {
+                    world::constructor_default(ctx.borrow().nodes.class_name(id)?, key)
+                        .ok()
+                        .map(|x| x.0)
+                });
+                v.map(|v| values::from_json(lua, &v)).transpose()
+            });
+        }
+    }
+}
+fn activity(lua: &Lua, ctx: &world::WorldRef, id: &str, root: &str) -> bool {
+    let pos = read_vec3_prop(ctx, id, "Position").unwrap_or_default();
+    let size = read_vec3_prop(ctx, id, "Size").unwrap_or_default();
+    let bounds = Aabb3::from_center_extents(pos, scale3(size.map(f64::abs), 0.5));
+    let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else {
+        return false;
+    };
+    let scan = workspace_scan(ctx, &state.0, root);
+    scan.parts.iter().any(|p| {
+        read_bool(ctx, p, "Anchored") != Some(true)
+            && ["AssemblyLinearVelocity", "AssemblyAngularVelocity"]
+                .iter()
+                .any(|key| read_vec3_prop(ctx, p, key).is_some_and(non_zero_vec3))
+            && part_world_aabb(ctx, p).is_some_and(|b| bounds.overlaps(&b, 0.))
+    })
+}
+// One entry per VM: reading all five fields of one sensor only samples
+// the assembly once. Include the clock because wind can change without edits.
+struct LastSample {
+    uid: u64,
+    epoch: u64,
+    at: f64,
+    id: Arc<str>,
+}
+fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
+    let at = time(lua);
+    if let Some(last) = lua.app_data_ref::<LastSample>() {
+        let w = ctx.borrow();
+        if last.uid == w.uid
+            && last.epoch == w.nodes.epoch()
+            && last.at == at
+            && last.id.as_ref() == id
+        {
+            return Ok(());
+        }
+    }
+    if read_enum_val(ctx, id, "UpdateType") == Some(1) {
+        return Ok(());
+    }
+    let class = ctx
+        .borrow()
+        .nodes
+        .class_name(id)
+        .unwrap_or_default()
+        .to_owned();
+    let root = joint_graph::container(ctx, id, false)?;
+    let mut next = Vec::new();
+    if class == "PhysicsActivitySensor" {
+        next.push((
+            "Active",
+            json!(root.is_some_and(|root| activity(lua, ctx, id, &root))),
+        ));
+    } else {
+        let part = ctx.borrow().nodes.live_parent(id);
+        let mut load = Load::default();
+        let mut relative = ZERO;
+        let mut density = 0.;
+        let mut buoyancy = ZERO;
+        let mut torque = ZERO;
+        if let (Some(part), Some(root)) = (part.filter(|p| world::is_a(ctx, p, "BasePart")), root) {
+            let air = Air::read(ctx, &root);
+            let v = read_vec3_prop(ctx, &part, "AssemblyLinearVelocity").unwrap_or_default();
+            let w = read_vec3_prop(ctx, &part, "AssemblyAngularVelocity").unwrap_or_default();
+            let pos = read_part_frame(ctx, &part).unwrap_or_default().0;
+            let center = geometry::assembly_center_for_motion(ctx, &part).unwrap_or(pos);
+            let air = air.at(center, at);
+            density = air.density;
+            relative = sub3(air.wind, add3(v, cross3(w, sub3(pos, center))));
+            if class == "FluidForceSensor" {
+                let members = joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid)?
+                    .connected(&part, true)?;
+                let terrain = ctx
+                    .borrow()
+                    .nodes
+                    .class_ids("Terrain")
+                    .into_iter()
+                    .find(|t| {
+                        ctx.borrow().nodes.live_parent_str(t).as_deref() == Some(root.as_str())
+                    });
+                let gravity = read_gravity(ctx, &root);
+                let enabled = read_enum_val(ctx, &root, "FluidForces") == Some(1);
+                for p in std::iter::once(part).chain(members) {
+                    let (Some((pos, rot)), Some(size)) =
+                        (read_part_frame(ctx, &p), read_part_size(ctx, &p))
+                    else {
+                        continue;
+                    };
+                    let half = scale3(size, 0.5);
+                    if enabled && read_bool(ctx, &p, "EnableFluidForces") != Some(false) {
+                        load.sample(&air, half, rot, sub3(pos, center), v, w);
+                    }
+                    if let Some(t) = &terrain {
+                        let b = Aabb3::from_center_extents(pos, world_extents(&rot, half));
+                        let wet =
+                            geometry::terrain_voxels::water::sample(ctx, t, b.min, b.max, false);
+                        if wet.fraction > 0. {
+                            let force = [
+                                0.,
+                                gravity
+                                    * wet.fraction
+                                    * geometry::part_mass_properties::volume(ctx, &p, size),
+                                0.,
+                            ];
+                            buoyancy = add3(buoyancy, force);
+                            torque = add3(torque, cross3(sub3(wet.center, center), force));
+                        }
+                    }
+                }
+            }
+        }
+        if class == "AtmosphereSensor" {
+            next.push(("AirDensity", json!(density)));
+            next.push(("RelativeWindVelocity", vec_json(relative)));
+        } else {
+            for (&key, v) in
+                FLUID
+                    .iter()
+                    .zip([load.force, load.torque, load.center(), buoyancy, torque])
+            {
+                next.push((key, vec_json(v)));
+            }
+        }
+    }
+    let mut changed = Vec::new();
+    for (key, value) in next {
+        let old = world::get_property(ctx, id, key)
+            .ok()
+            .or_else(|| world::constructor_default(&class, key).ok().map(|x| x.0));
+        if old.as_ref() != Some(&value) {
+            world::set_engine_property(ctx, id, key, value, None)?;
+            changed.push(key);
+        }
+    }
+    {
+        let w = ctx.borrow();
+        if let Some(id) = w.nodes.shared_id(id) {
+            lua.set_app_data(LastSample {
+                uid: w.uid,
+                epoch: w.nodes.epoch(),
+                at,
+                id,
+            });
+        }
+    }
+    if !changed.is_empty() {
+        for key in changed {
+            if !ctx.borrow().nodes.is_live(id) {
+                return Ok(());
+            }
+            world::emit_property_changed_direct(lua, ctx, id, key)?;
+        }
+        if ctx.borrow().nodes.is_live(id) {
+            signals::fire(lua, ctx, id, "OnSensorOutputChanged", MultiValue::new())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod checks {
+    use super::*;
+    #[test]
+    fn disabled_fall_height_and_activity_changes() {
+        let (lua, ctx, sched) = tests::setup_world(vec![]);
+        lua.load(
+            r#"
+            workspace.FallHeightEnabled=false
+            workspace.Gravity=0
+            b=Instance.new("Part",workspace)
+            b.Position=Vector3.new(0,-600,0)
+            s=Instance.new("PhysicsActivitySensor",workspace)
+            s.Position=b.Position
+            s.Size=Vector3.one*20
+            assert(not s.Active)
+            changes=0
+            s.OnSensorOutputChanged:Connect(function() changes+=1 end)
+            b.AssemblyLinearVelocity=Vector3.xAxis
+            assert(s.Active and s.Active)
+            workspace:StepPhysics(1/60)
+            assert(b.Parent==workspace)
+        "#,
+        )
+        .exec()
+        .unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 1, 1. / 60.);
+        lua.load(
+            r#"
+            assert(changes==1,tostring(changes))
+            workspace.FallHeightEnabled=true
+            workspace:StepPhysics(1/60)
+            assert(not b.Parent and not s.Active)
+        "#,
+        )
+        .exec()
+        .unwrap();
+    }
+    #[test]
+    fn automatic_wind_wakes_only_local_enabled_parts_and_samples_height() {
+        let (lua, ctx, sched) = tests::setup_world(vec![]);
+        world::set_engine_property(
+            &ctx,
+            "ws",
+            "FluidForces",
+            json!({"$enum":{"type":"FluidForces","value":1}}),
+            None,
+        )
+        .unwrap();
+        lua.load(
+            r#"
+            workspace.Gravity=0
+            local v=Vector3.new
+            p=Instance.new("Part",workspace)
+            p.Position=v(0,100000,0)
+            a=Instance.new("AtmosphereSensor",p)
+            assert(math.abs(a.AirDensity/workspace.AirDensity-.05)<.0001)
+            p.Position=v(0,30,0)
+            q=p:Clone()
+            q.Position=v(0,30,20)
+            q.EnableFluidForces=false
+            q.Parent=workspace
+            workspace.GlobalWind=v(80,0,0)
+            events=0
+            a.OnSensorOutputChanged:Connect(function() events+=1 end)
+            a:Sense()
+            a:Sense()
+        "#,
+        )
+        .exec()
+        .unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 3, 1. / 60.);
+        lua.load(
+            r#"
+            assert(p.AssemblyLinearVelocity.X>0 and q.AssemblyLinearVelocity.X==0)
+            assert(events==1,tostring(events))
+            a.UpdateType=Enum.SensorUpdateType.Manual
+            local frozen=a.RelativeWindVelocity
+            workspace.GlobalWind=Vector3.zero
+            a:Sense()
+            assert(a.RelativeWindVelocity==frozen)
+            a.UpdateType=Enum.SensorUpdateType.OnRead
+            workspace.AirTurbulenceIntensity=.8
+            assert((a.RelativeWindVelocity+p.AssemblyLinearVelocity).Magnitude>0)
+        "#,
+        )
+        .exec()
+        .unwrap();
+    }
+    #[test]
+    fn air_sensor_reads_and_explicit_steps() {
+        let (lua, ctx, _) = tests::setup_world(vec![]);
+        world::set_engine_property(
+            &ctx,
+            "ws",
+            "FluidForces",
+            json!({"$enum":{"type":"FluidForces","value":1}}),
+            None,
+        )
+        .unwrap();
+        lua.load(
+            r#"
+            workspace.Gravity=0
+            workspace.GlobalWind=Vector3.new(5,0,0)
+            local p=Instance.new("Part",workspace)
+            p.Size=Vector3.one*2
+            p.Position=Vector3.new(0,50,0)
+            p.AssemblyLinearVelocity=Vector3.new(35,0,0)
+            local f=Instance.new("FluidForceSensor",p)
+            local a=Instance.new("AtmosphereSensor",p)
+            local s=Instance.new("PhysicsActivitySensor",workspace)
+            s.Position=p.Position
+            s.Size=Vector3.one*4
+            assert(s:IsA("SensorBase") and s.Active)
+            assert(a.RelativeWindVelocity.X==-30 and a.AirDensity>0)
+            local expected=f:EvaluateAsync(p.AssemblyLinearVelocity,Vector3.zero,p.CFrame)
+            assert(expected.X<0 and (f.Force-expected).Magnitude<.001,tostring(f.Force))
+            assert(f.CenterOfPressure.X==1)
+            workspace:StepPhysics(.25,{p})
+            assert(p.AssemblyLinearVelocity.X<35 and p.AssemblyLinearVelocity.X>5)
+            assert(not s.Active)
+            p.EnableFluidForces=false
+            local speed=p.AssemblyLinearVelocity.X
+            workspace:StepPhysics(.25,{p})
+            assert(p.AssemblyLinearVelocity.X==speed and f.Force==Vector3.zero)
+            p.EnableFluidForces=true
+            p.AssemblyAngularVelocity=Vector3.new(0,10,0)
+            assert(f.Torque.Y<0)
+            workspace:StepPhysics(.25,{p})
+            assert(p.AssemblyAngularVelocity.Y<10)
+        "#,
+        )
+        .exec()
+        .unwrap();
+    }
+    #[test]
+    fn pressure_is_stable_and_water_is_separate() {
+        let (lua, ctx, _) = tests::setup_world(vec![]);
+        world::set_engine_property(
+            &ctx,
+            "ws",
+            "FluidForces",
+            json!({"$enum":{"type":"FluidForces","value":1}}),
+            None,
+        )
+        .unwrap();
+        lua.load(
+            r#"
+            local p=Instance.new("Part",workspace)
+            p.Size=Vector3.one*2
+            p.Position=Vector3.new(0,24,0)
+            local s=Instance.new("FluidForceSensor",p)
+            workspace.Terrain:FillBlock(p.CFrame,Vector3.one*16,Enum.Material.Water)
+            assert(math.abs(s.BuoyancyForce.Y-workspace.Gravity*8)<.01)
+            workspace.Terrain:Clear()
+            assert(s.BuoyancyForce==Vector3.zero)
+            workspace.Gravity=0
+            p.CustomPhysicalProperties=PhysicalProperties.new(.01,0,0)
+            p.AssemblyLinearVelocity=Vector3.new(8000,0,0)
+            workspace:StepPhysics(1/60,{p})
+            assert(p.AssemblyLinearVelocity.X>=-.01 and p.AssemblyLinearVelocity.X<8000)
+        "#,
+        )
+        .exec()
+        .unwrap();
+    }
+}

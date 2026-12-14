@@ -149,38 +149,6 @@ function M.MouseUp(obj)
     state(obj).drag=nil
 end
 
--- Four pressure samples per face include both translation and rotational drag.
-function M.EvaluateAsync(sensor,v,w,frame)
-    local part=sensor.Parent
-    assert(base(part),"FluidForceSensor must be attached to a BasePart")
-    local size=part.Size
-    local axes={frame.RightVector,frame.UpVector,-frame.LookVector}
-    local lengths={size.X,size.Y,size.Z}
-    local total,torque,weighted,mass=Vector3.zero,Vector3.zero,Vector3.zero,0
-    local wind=workspace.GlobalWind or Vector3.zero
-    local rho=workspace.AirDensity or 0.001225
-    for i=1,3 do
-        local j,k=i%3+1,(i+1)%3+1
-        local area=lengths[j]*lengths[k]/4
-        for side=-1,1,2 do
-            local normal=axes[i]*side
-            for a=-1,1,2 do
-                for b=-1,1,2 do
-                    local arm=normal*lengths[i]*0.5+axes[j]*lengths[j]*a*0.25+axes[k]*lengths[k]*b*0.25
-                    local speed=math.max(0,(v-wind+w:Cross(arm)):Dot(normal))
-                    local amount=0.5*rho*area*speed*speed
-                    local force=normal*(-amount)
-                    total+=force
-                    torque+=arm:Cross(force)
-                    weighted+=arm*amount
-                    mass+=amount
-                end
-            end
-        end
-    end
-    return total,torque,mass>0 and weighted/mass or Vector3.zero
-end
-
 local function matches(saved,generator,size,attrs)
     if not saved or saved.generator~=generator or saved.size~=size then return false end
     for k,v in attrs do if saved.attrs[k]~=v then return false end end

@@ -743,6 +743,8 @@ pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
         // Roblox's defaults (a Roblox server: Gravity 196.2; sUNC's game reads it).
         ("Workspace", "Gravity") => json!(196.1999969482422),
         ("Workspace", "AirDensity") => json!(0.0012000000569969416),
+        ("Workspace", "AirTurbulenceIntensity") => json!(0.0),
+        ("Workspace", "FallHeightEnabled") => json!(true),
         ("Workspace", "FallenPartsDestroyHeight") => json!(-500.0),
         ("Workspace", "GlobalWind") => json!({"$vector3":[0,0,0]}),
         ("Players", "BubbleChat") => json!(false),

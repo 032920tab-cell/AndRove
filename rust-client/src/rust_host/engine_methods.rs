@@ -384,7 +384,6 @@ pub(super) fn install(ctx: &WorldRef) {
                 &["MouseDown", "MouseMove", "AxisRotate", "MouseUp"],
             ),
             ("Workspace", &["JoinToOutsiders", "UnjoinFromOutsiders"]),
-            ("FluidForceSensor", &["EvaluateAsync"]),
         ],
     );
     for key in ["ForceGeneration", "WaitForGenerationAsync"] {
