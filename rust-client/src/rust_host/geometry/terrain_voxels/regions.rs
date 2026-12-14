@@ -1,5 +1,5 @@
-//! Local TerrainRegion snapshots. Storage and work are bounded by occupied
-//! cells, not region volume: terrain:CopyRegion(terrain.MaxExtents) is valid.
+//! Local TerrainRegion snapshots. Clip to stored terrain rather than walking
+//! the full region: terrain:CopyRegion(terrain.MaxExtents) is valid.
 use super::*;
 use crate::rust_host::{
     arg_cast,
@@ -34,17 +34,29 @@ pub(super) fn copy(
         raw.extend_from_slice(&(n as u16).to_le_bytes());
     }
     with_grid(ctx, id, |grid| {
+        let mut record = |position: [i32; 3], v: Voxel| {
+            if raw.len() >= MAX_BYTES {
+                return false;
+            }
+            for i in 0..3 {
+                raw.extend_from_slice(&((position[i] - min[i]) as u16).to_le_bytes());
+            }
+            raw.extend_from_slice(&v.material.to_le_bytes());
+            raw.extend_from_slice(&[v.occupancy, v.liquid, v.custom_slot]);
+            true
+        };
         if let Some(grid) = grid {
             for_each_cell_in_grid_aabb(grid, world_point(min), world_point(max), |position, v| {
-                for i in 0..3 {
-                    raw.extend_from_slice(&((position[i] - min[i]) as u16).to_le_bytes());
-                }
-                raw.extend_from_slice(&v.material.to_le_bytes());
-                raw.extend_from_slice(&[v.occupancy, v.liquid, v.custom_slot]);
-                true
+                record(position, v)
             });
         }
-    });
+        snapshot::visit_unedited(ctx, id, grid, min, max, |pos, v| {
+            if !record(pos, v) {
+                return Err(err("CopyRegion exceeds the terrain cell limit"));
+            }
+            Ok(())
+        })
+    })?;
     // Store the immutable snapshot on its own instance so Clone, Destroy
     // and world teardown need no auxiliary map or per-frame cleanup.
     let bytes = zstd::bulk::compress(&raw, 1).map_err(mlua::Error::external)?;

@@ -7474,6 +7474,15 @@ pub(crate) mod terrain_voxels {
         if !args.is_empty() {
             return Err(err("Clear expects no arguments"));
         }
+        if snapshot::Snapshot::read(&ctx.borrow(), id).is_some() {
+            // Mask the received geometry locally. Keep an explicit empty
+            // grid so physics cannot fall back to the terrain's Size box.
+            world::set_engine_property(ctx, id, "CollisionGeometry", json!({
+                "kind":"voxel_grid","origin":[0,0,0],"cell_size":[4,4,4],
+                "dimensions":[1,1,1],"occupancy":[false]
+            }), None)?;
+            ctx.borrow_mut().nodes.note_terrain_edit(id);
+        }
         mutate_grid(ctx, id, false, |grid| {
             grid.clear();
             Ok(())
@@ -7491,7 +7500,14 @@ pub(crate) mod terrain_voxels {
         if !args.is_empty() {
             return Err(err("CountCells expects no arguments"));
         }
-        let count = with_grid(ctx, id, |opt_grid| opt_grid.map_or(0usize, TerrainGrid::len));
+        let count = with_grid(ctx, id, |grid| -> mlua::Result<usize> {
+            let mut count = grid.map_or(0usize, TerrainGrid::len);
+            snapshot::visit_unedited(ctx, id, grid, [i32::MIN; 3], [i32::MAX; 3], |_, _| {
+                count += 1;
+                Ok(())
+            })?;
+            Ok(count)
+        })?;
         Ok(single_return(Value::Integer(count as i64)))
     }
 

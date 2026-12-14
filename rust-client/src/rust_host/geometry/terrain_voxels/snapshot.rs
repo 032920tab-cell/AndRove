@@ -152,3 +152,60 @@ pub(super) fn lookup(
         .copied()
         .or_else(|| resample(snapshot?, pos))
 }
+
+// Visit only the decoded grid's intersection with the requested region,
+// never the volume of MaxExtents. Sparse overrides are emitted by the caller.
+pub(super) fn visit_unedited(
+    ctx: &WorldRef,
+    id: &str,
+    grid: Option<&TerrainGrid>,
+    min: [i32; 3],
+    max: [i32; 3],
+    mut emit: impl FnMut([i32; 3], Voxel) -> mlua::Result<()>,
+) -> mlua::Result<()> {
+    let w = ctx.borrow();
+    let Some(source) = Snapshot::read(&w, id) else {
+        return Ok(());
+    };
+    let g = &source.grid;
+    let ranges: [std::ops::Range<i32>; 3] = std::array::from_fn(|i| {
+        let start = (g.origin[i] / CELL_SIZE).floor() as i32;
+        let end = ((g.origin[i] + g.shape[i] as f64 * g.cell_size[i]) / CELL_SIZE).ceil() as i32;
+        start.max(min[i])..end.min(max[i])
+    });
+    if ranges.iter().any(|r| r.is_empty()) {
+        return Ok(());
+    }
+    // Bound the intersections, not just output cells. A thin stack of
+    // very wide source cells can overlap every cell in a wide flat read.
+    // Each axis has at most (input + output - 1) overlapping pairs.
+    let input = source.range(
+        std::array::from_fn(|i| f64::from(ranges[i].start) * CELL_SIZE),
+        std::array::from_fn(|i| f64::from(ranges[i].end) * CELL_SIZE),
+    );
+    if input.iter().any(|r| r.is_empty()) {
+        return Ok(());
+    }
+    let work = ranges.iter().zip(input).fold(1_u64, |v, (r, source)| {
+        let output = (i64::from(r.end) - i64::from(r.start)) as u64;
+        v.saturating_mul(output + source.len() as u64 - 1)
+    });
+    if work > 8_000_000 {
+        return Err(err("Terrain snapshot expansion limit exceeded"));
+    }
+    let [xs, ys, zs] = ranges;
+    for x in xs {
+        for y in ys.clone() {
+            for z in zs.clone() {
+                let pos = [x, y, z];
+                if grid.is_some_and(|g| g.cells.contains_key(&pos)) {
+                    continue;
+                }
+                if let Some(v) = resample(&source, pos) {
+                    emit(pos, v)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}

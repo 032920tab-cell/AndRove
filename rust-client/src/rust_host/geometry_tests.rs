@@ -1609,6 +1609,60 @@ fn terrain_full_grid_rejects_growth_but_allows_in_place_voxel_swaps() -> mlua::R
 }
 
 #[test]
+fn terrain_region_limits_cross_axis_expansion_before_copy() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[0,0,0],"cell_size":[40000,0.00390625,4],
+            "dimensions":[1,1024,1],"occupancy":vec![true;1024],"material":896
+        }}
+    })]);
+    lua.load(r#"
+        local t,vi = workspace.Terrain,Vector3int16.new
+        local ok,msg=pcall(function() t:CopyRegion(t.MaxExtents) end)
+        assert(not ok and string.find(msg,"expansion limit"))
+        local small=t:CopyRegion(Region3int16.new(vi(0,0,0),vi(1,1,1)))
+        t:Clear()
+        t:PasteRegion(small,vi(0,0,0),true)
+        assert(t:CountCells()==1)
+    "#).exec()
+}
+
+#[test]
+fn terrain_region_round_trip_includes_snapshot_and_local_overrides() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[-6,0,0],"cell_size":[4,2,4],
+            "dimensions":[3,2,1],"occupancy":[true,true,true,true,false,false],
+            "materials":[896,2048,896,2048,896,896]
+        }}
+    })]);
+    lua.load(r#"
+        local t,m,v,vi = workspace.Terrain,Enum.Material,Vector3.new,Vector3int16.new
+        assert(t:CountCells()==3,"misaligned cells")
+        t:FillBlock(CFrame.new(-6,2,2),v(4,4,4),m.Sand)
+        t:FillBlock(CFrame.new(10,2,2),v(4,4,4),m.Grass)
+        assert(t:CountCells()==4,"overrides counted twice")
+        local all=t:CopyRegion(t.MaxExtents)
+        local clip=t:CopyRegion(Region3int16.new(vi(-1,0,0),vi(1,1,1)))
+        t:Clear()
+        assert(t:CountCells()==0,"snapshot survived Clear")
+        assert(not workspace:Raycast(v(-2,8,2),v(0,-12,0)),"ghost collider")
+        t:PasteRegion(clip,vi(4,1,0),true)
+        assert(t:CountCells()==2,"clipped copy")
+        local a=t:ReadVoxelChannels(Region3.new(v(16,4,0),v(24,8,4)),4,
+            {"SolidMaterial","SolidOccupancy","LiquidOccupancy"})
+        assert(a.SolidMaterial[1][1][1]==m.Rock and math.abs(a.LiquidOccupancy[1][1][1]-.5)<.005)
+        assert(math.abs(a.SolidOccupancy[2][1][1]-.25)<.005 and math.abs(a.LiquidOccupancy[2][1][1]-.25)<.005)
+        t:PasteRegion(all,t.MaxExtents.Min,true)
+        assert(t:CountCells()==4)
+        local mat=t:ReadVoxels(Region3.new(v(-8,0,0),v(12,4,4)),4)
+        assert(mat[1][1][1]==m.Sand and mat[2][1][1]==m.Rock and mat[5][1][1]==m.Grass)
+    "#).exec()
+}
+
+#[test]
 fn terrain_max_extents_defaults_and_full_sparse_snapshot_restore() -> mlua::Result<()> {
     let (lua, _world) = spatial_test_world(vec![]);
     lua.load(
