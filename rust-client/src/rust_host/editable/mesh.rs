@@ -10,6 +10,7 @@ mod packet;
 pub(super) mod query;
 mod rig;
 pub(super) mod solids;
+pub(super) mod wrap;
 type Id = u32;
 type Point = [f32; 3];
 pub(super) type V = [f64; 3];

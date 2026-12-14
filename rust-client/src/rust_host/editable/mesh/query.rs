@@ -154,7 +154,7 @@ impl Geometry {
         });
         normals.get(&id).copied().unwrap_or_default()
     }
-    fn hit(&self, start: V, dir: Option<V>) -> MultiValue {
+    pub(super) fn surface_hit(&self, start: V, dir: Option<V>) -> Option<(Id, V, V, [Corner; 3])> {
         let mut best = (f64::INFINITY, Id::MAX);
         let mut hit = None;
         let mut check = |f, face: &Face| {
@@ -171,7 +171,7 @@ impl Geometry {
                 };
                 if (dist, f) < best {
                     best = (dist, f);
-                    hit = Some((f, weighted(p, bary), bary, ids));
+                    hit = Some((f, weighted(p, bary), bary, cs));
                 }
             }
             best.0
@@ -195,9 +195,13 @@ impl Geometry {
                 check(id, face);
             }
         }
-        let Some((face, p, bary, [a, b, c])) = hit else {
+        hit
+    }
+    fn hit(&self, start: V, dir: Option<V>) -> MultiValue {
+        let Some((face, p, bary, corners)) = self.surface_hit(start, dir) else {
             return MultiValue::from_vec(vec![Value::Nil]);
         };
+        let [a, b, c] = corners.map(|c| c.0[VERT]);
         let num = |n: Id| Value::Number(n as f64);
         MultiValue::from_vec(vec![
             num(face),

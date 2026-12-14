@@ -139,8 +139,8 @@ pub(crate) fn spec(class: &str, name: &str) -> Option<Spec> {
         let mut kind = parse_kind(text);
         // The generated table collapses Object and Instance. Only these
         // asset overloads take an editable object as well as an Instance.
-        if class == "AssetService"
-            && matches!(name, "CreateAssetAsync" | "CreateAssetVersionAsync")
+        if ((class == "AssetService" && matches!(name, "CreateAssetAsync" | "CreateAssetVersionAsync"))
+            || (class == "WrapTarget" && matches!(name, "CreateTextureInCageSpaceAsync" | "CreateTextureInTargetSpaceAsync")))
             && spec.params.is_empty() && kind == Kind::Object
         {
             kind = Kind::AssetObject;

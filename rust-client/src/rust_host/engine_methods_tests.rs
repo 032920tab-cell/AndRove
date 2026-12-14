@@ -678,3 +678,57 @@ fn avatar_rules_apply_atomically_and_makeup_tracks_the_rendered_decal() -> Resul
         assert(not h.UsesAvatarCollider and collider.Parent==nil and rig.Head.CanCollide==before)
     "#).exec()
 }
+
+#[test]
+fn wrap_field_moves_positions_and_uv_transfer_round_trips() -> Result<()> {
+    let (lua, _w) = setup()?;
+    lua.load(r#"
+        local function quad(z,flip)
+            local m=assets:CreateEditableMesh()
+            local a,b,c,d=m:AddVertex(p(-1,-1,z)),m:AddVertex(p(1,-1,z)),m:AddVertex(p(1,1,z)),m:AddVertex(p(-1,1,z))
+            local f=m:AddFace(a,b,c,d)
+            local lo,hi=0,1
+            if flip then lo,hi=1,0 end
+            m:SetFaceUVs(f,{m:AddUV(v(lo,1)),m:AddUV(v(hi,1)),m:AddUV(v(hi,0)),m:AddUV(v(lo,0))})
+            return m,a
+        end
+        local parent,key=quad(0,false)
+        local part=assets:CreateMeshPartAsync(Content.fromObject(parent))
+        part.Anchored=true
+        part.Parent=workspace
+        local surface=Instance.new("SurfaceAppearance",part)
+        surface.SurfaceSlot=3
+        assert(part:GetSurfaceSlotsAsync()[1]==3)
+        local target=Instance.new("WrapTarget",part)
+        local cage=quad(0,true)
+        target.CageMeshContent=Content.fromObject(cage)
+        local deform=Instance.new("WrapDeformer",part)
+        local moved=quad(1,true)
+        deform:SetCageMeshContent(Content.fromObject(moved),CFrame.new(0,0,1))
+        local frame=CFrame.Angles(.1,.2,.3)
+        local result=deform:GetDeformedCFrameAsync(frame)
+        assert(result.Position==p(0,0,2) and result.LookVector==frame.LookVector)
+        local mesh=deform:CreateEditableMeshAsync()
+        assert(mesh.FixedSize and mesh:GetPosition(key)==p(-1,-1,2) and parent:GetPosition(key).Z==0)
+        local decal=Instance.new("Decal",part)
+        local transfer=Instance.new("WrapTextureTransfer",decal)
+        local image=assets:CreateEditableImage({Size=v(2,2)})
+        local data=buffer.create(16)
+        for i,c in {0xff0000ff,0xff00ff00,0xffff0000,0xffffffff} do buffer.writeu32(data,4*i-4,c) end
+        image:WritePixelsBuffer(v(0,0),v(2,2),data)
+        local function bytes(im) return buffer.tostring(im:ReadPixelsBuffer(v(0,0),v(2,2))) end
+        assert(not pcall(target.CreateTextureInCageSpaceAsync,target,image,{Unknown=true}))
+        local mirrored=target:CreateTextureInCageSpaceAsync(image)
+        assert(bytes(image)~=bytes(mirrored))
+        local restored=target:CreateTextureInTargetSpaceAsync(mirrored,transfer)
+        assert(bytes(restored)==bytes(image))
+        local cfg={Position=p(0,0,0),Size=p(2,2,2),Up=p(0,1,0),Direction=p(0,0,1)}
+        local brush={Decal=image,FadeAngle=90,BlendIntensity=1,ColorBlendType=Enum.ImageCombineType.Overwrite}
+        assert(not pcall(restored.DrawImageProjected,restored,transfer,cfg,brush))
+        transfer:PrepareProjectionMeshDataAsync()
+        restored:DrawImageProjected(transfer,cfg,brush)
+        assert(bytes(restored)==bytes(mirrored))
+        cage:SetPosition(key,p(-2,-1,0))
+        assert(not pcall(restored.DrawImageProjected,restored,transfer,cfg,brush))
+    "#).exec()
+}

@@ -148,9 +148,6 @@ fn project(dst: &Image, lua: &Lua, args: MultiValue, sample: bool) -> Result<()>
     let Some(Value::UserData(u)) = args.front() else {
         return Err(err("Expected an EditableMesh"));
     };
-    let mesh = u
-        .borrow::<Mesh>()
-        .map_err(|_| err("A local EditableMesh is required for projection"))?;
     let i = usize::from(sample);
     let params = options(args.get(1 + i))?.ok_or_else(|| err("Projection parameters expected"))?;
     let brush = options(args.get(2 + i))?.ok_or_else(|| err("Brush parameters expected"))?;
@@ -163,7 +160,7 @@ fn project(dst: &Image, lua: &Lua, args: MultiValue, sample: bool) -> Result<()>
     let (w, h) = dst.read(|p| Ok((p.w, p.h)))?;
     let mut work = 0;
     let mut texels = Visibility::new(w, h);
-    mesh.each_triangle(|points, uv| {
+    let mut raster = |points: [V; 3], uv: [Pair; 3]| {
         let [a, b, c] = points;
         let normal = unit(cross(sub(b, a), sub(c, a)));
         let facing = dot(normal, projection.axis);
@@ -230,7 +227,15 @@ fn project(dst: &Image, lua: &Lua, args: MultiValue, sample: bool) -> Result<()>
             }
         }
         Ok(())
-    })?;
+    };
+    if let Ok(mesh) = u.borrow::<Mesh>() {
+        mesh.each_triangle(raster)?;
+    } else {
+        let plan = super::super::mesh::wrap::prepared(lua, &args[0])?;
+        for tri in plan.iter() {
+            raster(tri.points, tri.cage)?;
+        }
+    }
     dst.with_source(Some(&decal), |target, src| {
         texels.paint(target, src, projection.paint)
     })

@@ -504,6 +504,7 @@ fn local_methods(ctx: &WorldRef, slot: &'static str, source: &'static str, group
 const STATE: &str = "Rove.Engine.InstanceState";
 struct Stateful;
 pub(super) fn forget(lua: &Lua, id: &str) {
+    super::editable::forget_projection(lua,id);
     if lua.app_data_ref::<Stateful>().is_some() {
         if let Ok(objects) = lua.named_registry_value::<Table>(STATE) {
             let _ = objects.raw_remove(id);

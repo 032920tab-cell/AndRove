@@ -19,6 +19,7 @@ use std::{
     rc::{Rc, Weak},
 };
 mod image;
+pub(super) use mesh::wrap::forget_projection;
 mod preview;
 use image::Image;
 pub(super) use preview::project;
@@ -159,6 +160,7 @@ fn object_id(value: &Json) -> Option<&str> {
         .then(|| content.get("object_id")?.as_str())?
 }
 struct Core {
+    revision: Cell<u32>,
     watched: Cell<bool>,
     preview: RefCell<preview::Cache>,
     id: String,
@@ -173,6 +175,7 @@ enum Payload {
 }
 impl Core {
     fn invalidate(&self) {
+        self.revision.set(self.revision.get().wrapping_add(1));
         if let preview::Cache::Ready(cache) = self.preview.take() {
             if let Some(r) = self.registry.upgrade() {
                 r.preview_bytes.set(r.preview_bytes.get() - cache.len());
@@ -237,6 +240,7 @@ impl Object {
         reg.next.set(serial);
         let id = format!("local:editable:{serial}");
         let core = Rc::new(Core {
+            revision: Cell::new(0),
             watched: Cell::new(false),
             preview: RefCell::default(),
             id: id.clone(),
@@ -513,6 +517,7 @@ fn data_model_content(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> 
     ]))
 }
 pub(super) fn install(ctx: &WorldRef) {
+    mesh::wrap::install(ctx);
     world::register_method(
         ctx,
         "AssetService",

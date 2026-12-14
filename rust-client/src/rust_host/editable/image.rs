@@ -3,6 +3,8 @@ use super::*;
 use std::io::Read;
 mod projection;
 mod layers;
+mod transfer;
+pub(super) use transfer::transfer;
 pub(super) use layers::compose;
 
 pub(super) struct Image(pub(super) Object);
