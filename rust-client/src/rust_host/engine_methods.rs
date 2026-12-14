@@ -355,7 +355,6 @@ pub(super) fn install(ctx: &WorldRef) {
         "Rove.Catalog",
         include_str!("catalog.luau"),
         &[
-            ("GroupService", &["GetAlliesAsync", "GetEnemiesAsync"]),
             (
                 "AvatarEditorService",
                 &[
@@ -363,7 +362,6 @@ pub(super) fn install(ctx: &WorldRef) {
                     "GetHeadShapesAsync",
                     "GetInventoryAsync",
                     "GetOutfitsAsync",
-                    "GetRecommendedAssetsAsync",
                 ],
             ),
             ("AssetService", &["GetAssetIdsForPackageAsync"]),

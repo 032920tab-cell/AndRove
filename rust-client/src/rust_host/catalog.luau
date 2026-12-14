@@ -64,8 +64,6 @@ function M.GetAnimationsAsync(_,user)
     local id=if typeof(user)=="User" then user.Id else user
     return pages("InventoryPages",read("animations",positive(id)) or {})
 end
-function M.GetAlliesAsync(_,id) return pages("StandardPages",read("allies",positive(id)) or {}) end
-function M.GetEnemiesAsync(_,id) return pages("StandardPages",read("enemies",positive(id)) or {}) end
 
 function M.GetAssetIdsForPackageAsync(_,id) return required(read("packages",positive(id))) end
 
@@ -118,11 +116,6 @@ function M.GetOutfitsAsync(_,source,kind)
         end
     end
     return pages("OutfitPages",rows)
-end
-function M.GetRecommendedAssetsAsync(_,kind,context)
-    context=context or 0
-    if context~=0 then positive(context) end
-    return read("recommendedAssets",kind.Name,context) or read("recommendedAssets",kind.Name,0) or {}
 end
 
 function M.CreateHumanoidModelFromUserIdAsync(players,id)
@@ -276,6 +269,13 @@ local function batch(fetch,o,ids,kind)
     return out
 end
 function M.reader(name,fetch)
+    if name=="GetAlliesAsync" or name=="GetEnemiesAsync" then
+        return function(o,id)
+            local function get(start) return fetch(o,id,start) end
+            local groups,cursor=get(0)
+            return pages("StandardPages",groups,50,get,cursor)
+        end
+    end
     if name=="GetBatchItemDetailsAsync" then
         return function(o,ids,kind) return batch(fetch,o,ids,kind) end
     end

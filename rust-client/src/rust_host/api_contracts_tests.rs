@@ -403,7 +403,7 @@ fn public_catalog_decodes_typed_fields_and_unblocks_all_waiters() -> Result<()> 
                 "https://catalog.roblox.com/v1/assets/42/bundles?limit=10&sortOrder=Asc&cursor=a%2Bb%3D%26%2F" => {
                     json!({"data":[{"id":7,"creator":{"id":3,"name":"Maker"},"product":{"priceInRobux":30}}]})
                 }
-                "https://catalog.roblox.com/v1/bundles/4/recommendations?limit=10" => {
+                "https://catalog.roblox.com/v1/bundles/4/recommendations?numItems=10" => {
                     json!({"data":[bundle]})
                 }
                 "https://catalog.roblox.com/v1/catalog/items/42/details?itemType=Asset" => item,
@@ -980,4 +980,94 @@ fn saved_capture_review_backpressure_revocation_and_cancellation() -> Result<()>
     host::disable(&lua);
     lua.load("assert(c:StartUploadCaptureAsync(shot)==r.IneligibleCapture)")
         .exec()
+}
+
+#[test]
+fn public_groups_advance_lazily_and_recommendations_expose_public_fields() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::{Arc, Mutex};
+    struct Public(Mutex<Vec<String>>);
+    impl Fetch for Public {
+        fn fetch(&self, request: &Request) -> std::result::Result<serde_json::Value, String> {
+            let Request::Get(url) = request else {
+                return Err("GET only".into());
+            };
+            self.0.lock().unwrap().push(url.clone());
+            Ok(match url.as_str(){
+                "https://groups.roblox.com/v1/groups/5/relationships/allies?StartRowIndex=0&MaxRows=50"=>json!({
+                    "groupId":5,"relationshipType":"Allies","nextRowIndex":1,
+                    "relatedGroups":[{"id":7,"name":"A","description":"start","owner":{"userId":90,"username":"creator","displayName":"display"}}]
+                }),
+                "https://groups.roblox.com/v1/groups/5/relationships/allies?StartRowIndex=1&MaxRows=50"=>json!({
+                    "groupId":5,"relationshipType":"Allies","nextRowIndex":null,"relatedGroups":[{"id":9,"name":"B","owner":null}]
+                }),
+                "https://groups.roblox.com/v1/groups/5/relationships/enemies?StartRowIndex=0&MaxRows=50"=>json!({
+                    "groupId":5,"relationshipType":"Enemies","nextRowIndex":0,"relatedGroups":[{"id":11,"name":"bad"}]
+                }),
+                "https://catalog.roblox.com/v2/recommendations/assets?assetTypeId=8&assetId=42&numItems=10&details=true"=>json!({"data":[{
+                    "id":81,"itemType":"Asset","name":"Hat","productId":101,"price":51,"creatorName":"maker",
+                    "creatorType":"Group","creatorTargetId":7,"itemRestrictions":["LimitedUnique"],"owned":true
+                }]}),
+                _=>return Err(format!("wrong public route {url}"))
+            })
+        }
+    }
+    let (lua, w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    let logs = Arc::new(Public(Mutex::default()));
+    set_fetch(&lua, logs.clone());
+    lua.load(r#"
+        g=game:GetService("GroupService")
+        a=game:GetService("AvatarEditorService")
+        task.spawn(function()
+            sides=g:GetAlliesAsync(5)
+            local info=sides:GetCurrentPage()[1]
+            assert(sides:IsA("StandardPages") and not sides.IsFinished)
+            assert(info.Id==7 and info.Owner.Name=="creator" and info.Owner.Id==90 and #info.Roles==0)
+            info.Owner.Id=-1
+            assert(sides:GetCurrentPage()[1].Owner.Id==90)
+            firstDone=true
+        end)
+    "#).exec()?;
+    let pump = |name: &str| -> Result<()> {
+        for _ in 0..400 {
+            tick(&lua, &s);
+            if lua.globals().get::<bool>(name)? {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2))
+        }
+        panic!("timed out waiting for {name}")
+    };
+    pump("firstDone")?;
+    assert_eq!(logs.0.lock().unwrap().len(), 1);
+    lua.load(
+        r#"
+        task.spawn(function()
+            sides:AdvanceToNextPageAsync()
+            local last=sides:GetCurrentPage()[1]
+            assert(sides.IsFinished and last.Id==9 and not last.Owner)
+            assert(not pcall(g.GetEnemiesAsync,g,5))
+            local ty=Enum.AvatarAssetType.Hat
+            assert(not pcall(a.GetRecommendedAssetsAsync,a,ty,-1))
+            local x=a:GetRecommendedAssetsAsync(ty,42)[1]
+            assert(x.Item.AssetId==81 and x.Item.Name=="Hat" and x.Creator.CreatorId==7)
+            assert(x.Product.Id==101 and x.Product.PriceInRobux==51 and x.Product.IsLimitedUnique)
+            assert(x.Product.IsForSale==nil and x.Item.Owned==nil)
+            done=true
+        end)
+    "#,
+    )
+    .exec()?;
+    pump("done")?;
+    w.borrow_mut().snapshot["client_api"] = json!({"allies":{},"recommendedAssets":{}});
+    lua.load(
+        r#"
+        assert(#g:GetAlliesAsync(5):GetCurrentPage()==0)
+        assert(#a:GetRecommendedAssetsAsync(Enum.AvatarAssetType.Hat,42)==0)
+    "#,
+    )
+    .exec()?;
+    assert_eq!(logs.0.lock().unwrap().len(), 4);
+    Ok(())
 }

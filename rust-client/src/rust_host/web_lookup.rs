@@ -306,7 +306,8 @@ fn driver(lua: &Lua, ctx: &WorldRef, class: &'static str, name: &'static str, st
     let factory: Function = lua.load(DRIVER).eval()?;
     let function: Function = factory.call((name, start, poll_fn))?;
     let function = if matches!(name, "GetBatchItemDetailsAsync" | "GetBundlesByAssetIdAsync" | "SearchAudioAsync"
-        | "GetAudioMetadataAsync" | "GetFreeDecalsAsync" | "GetFreeModelsAsync") {
+        | "GetAudioMetadataAsync" | "GetFreeDecalsAsync" | "GetFreeModelsAsync"
+        | "GetAlliesAsync" | "GetEnemiesAsync") {
         super::engine_methods::catalog_reader(lua, ctx, name, function)?
     } else {
         function
@@ -672,6 +673,8 @@ const METHODS: &[(&str, &str, Starter)] = &[
     ("Players", "GetCharacterAppearanceInfoAsync", appearance_queries::appearance),
     ("Players", "GetHumanoidDescriptionFromOutfitIdAsync", appearance_queries::outfit),
     ("GroupService", "GetRolesInGroupAsync", appearance_queries::roles),
+    ("GroupService", "GetAlliesAsync", catalog_queries::allies),
+    ("GroupService", "GetEnemiesAsync", catalog_queries::enemies),
     ("AssetService", "GetBundleDetailsAsync", catalog_queries::bundle),
     ("AssetService", "SearchAudioAsync", store_queries::audio),
     ("AssetService", "GetAudioMetadataAsync", store_queries::metadata),
@@ -679,6 +682,7 @@ const METHODS: &[(&str, &str, Starter)] = &[
     ("InsertService", "GetFreeModelsAsync", store_queries::models),
     ("AvatarEditorService", "GetBundlesByAssetIdAsync", catalog_queries::bundles_by_asset),
     ("AvatarEditorService", "GetRecommendedBundlesAsync", catalog_queries::recommendations),
+    ("AvatarEditorService", "GetRecommendedAssetsAsync", catalog_queries::asset_recommendations),
     ("AvatarEditorService", "GetItemDetailsAsync", catalog_queries::item),
     ("AvatarEditorService", "GetBatchItemDetailsAsync", catalog_queries::batch),
     ("AvatarEditorService", "GetOutfitDetailsAsync", catalog_queries::outfit),

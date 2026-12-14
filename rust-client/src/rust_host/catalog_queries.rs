@@ -142,7 +142,7 @@ pub(super) fn recommendations(
     }
     Ok(Start::Fetch(
         Request::Get(format!(
-            "https://catalog.roblox.com/v1/bundles/{n}/recommendations?limit=10"
+            "https://catalog.roblox.com/v1/bundles/{n}/recommendations?numItems=10"
         )),
         Rc::new(|lua, v| {
             let rows = v
@@ -330,6 +330,170 @@ pub(super) fn bundles_by_asset(
                 _ => return Err(err("Invalid bundle cursor")),
             };
             Ok(values(vec![Value::Table(rows), cursor]))
+        }),
+    ))
+}
+
+pub(super) fn allies(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Start> {
+    relationships(lua, ctx, args, "allies")
+}
+pub(super) fn enemies(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Start> {
+    relationships(lua, ctx, args, "enemies")
+}
+
+fn relationships(lua: &Lua, ctx: &WorldRef, args: MultiValue, kind: &'static str) -> Result<Start> {
+    let group = id(&args, 0)?;
+    let start = integer(&args, 1, "group page", "start")?;
+    if !(0..=i32::MAX as i64).contains(&start) {
+        return Err(err("Invalid group page"));
+    }
+    if has_topic(ctx, kind) {
+        return ready(lua, session(ctx, kind, group).unwrap_or_else(|| json!([])));
+    }
+    let url=format!("https://groups.roblox.com/v1/groups/{group}/relationships/{kind}?StartRowIndex={start}&MaxRows=50");
+    Ok(Start::Fetch(
+        Request::Get(url),
+        Rc::new(move |lua, v| {
+            if v["groupId"].as_i64() != Some(group)
+                || !v["relationshipType"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(kind))
+            {
+                return Err(err("Unexpected group relationship"));
+            }
+            let rows = v["relatedGroups"]
+                .as_array()
+                .filter(|a| a.len() <= 50)
+                .ok_or_else(|| err("Invalid groups"))?;
+            let out = lua.create_table_with_capacity(rows.len(), 0)?;
+            for row in rows {
+                let id = row["id"]
+                    .as_i64()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| err("Invalid group id"))?;
+                let info = lua.create_table_with_capacity(0, 6)?;
+                info.raw_set("Id", id)?;
+                info.raw_set(
+                    "Name",
+                    row["name"]
+                        .as_str()
+                        .ok_or_else(|| err("Missing group name"))?,
+                )?;
+                info.raw_set(
+                    "Description",
+                    row["description"].as_str().unwrap_or_default(),
+                )?;
+                info.raw_set("EmblemUrl", row["emblemUrl"].as_str().unwrap_or_default())?;
+                if let (Some(owner), Some(name)) = (
+                    row["owner"]["userId"].as_i64(),
+                    row["owner"]["username"].as_str(),
+                ) {
+                    let user = lua.create_table_with_capacity(0, 2)?;
+                    user.raw_set("Name", name)?;
+                    user.raw_set("Id", owner)?;
+                    info.raw_set("Owner", user)?;
+                }
+                // Do not issue up to 50 additional queries just to fill in
+                // roles omitted from the public relationships response.
+                let roles = if row["roles"].is_array() {
+                    convert(lua, &row["roles"], 0)?
+                } else {
+                    Value::Table(lua.create_table()?)
+                };
+                info.raw_set("Roles", roles)?;
+                out.raw_push(info)?;
+            }
+            let next = match &v["nextRowIndex"] {
+                Json::Null => Value::Nil,
+                n => Value::Integer(
+                    n.as_i64()
+                        .filter(|&i| !rows.is_empty() && i > start && i <= i32::MAX as i64)
+                        .ok_or_else(|| err("Invalid group cursor"))?,
+                ),
+            };
+            Ok(values(vec![Value::Table(out), next]))
+        }),
+    ))
+}
+
+pub(super) fn asset_recommendations(
+    lua: &Lua,
+    ctx: &WorldRef,
+    _: &str,
+    args: MultiValue,
+) -> Result<Start> {
+    let ty = enums::cast_enum_arg(lua, "AvatarAssetType", args.front(), 1)?;
+    let name = enums::catalog_name("AvatarAssetType", i64::from(ty))
+        .ok_or_else(|| err("Expected an AvatarAssetType"))?;
+    let n = match args.get(1) {
+        None | Some(Value::Nil) => 0,
+        _ => integer(&args, 1, "GetRecommendedAssetsAsync", "contextAssetId")?,
+    };
+    if !(0..=9_007_199_254_740_991).contains(&n) {
+        return Err(err("Invalid context asset id"));
+    }
+    if let Some(data) = ctx
+        .borrow()
+        .snapshot
+        .get("client_api")
+        .and_then(|v| v.get("recommendedAssets"))
+    {
+        let items = &data[name];
+        return ready(
+            lua,
+            items
+                .get(n.to_string())
+                .or_else(|| items.get("0"))
+                .cloned()
+                .unwrap_or_else(|| json!([])),
+        );
+    }
+    let url=format!("https://catalog.roblox.com/v2/recommendations/assets?assetTypeId={ty}&assetId={n}&numItems=10&details=true");
+    Ok(Start::Fetch(
+        Request::Get(url),
+        Rc::new(|lua, v| {
+            let rows = v["data"]
+                .as_array()
+                .filter(|a| a.len() <= 10)
+                .ok_or_else(|| err("Invalid recommended assets"))?;
+            let out = lua.create_table_with_capacity(rows.len(), 0)?;
+            for row in rows {
+                if row["itemType"] != "Asset" || !row["id"].as_i64().is_some_and(|v| v > 0) {
+                    return Err(err("Unexpected asset recommendation"));
+                }
+                let item = lua.create_table_with_capacity(0, 4)?;
+                item.raw_set("AssetId", row["id"].as_i64())?;
+                item.raw_set("Name", row["name"].as_str())?;
+                item.raw_set("Price", row["price"].as_i64())?;
+                item.raw_set("PremiumPrice", row["premiumPrice"].as_i64())?;
+                let creator = lua.create_table_with_capacity(0, 3)?;
+                creator.raw_set("CreatorId", row["creatorTargetId"].as_i64())?;
+                creator.raw_set("CreatorType", row["creatorType"].as_str())?;
+                creator.raw_set("Name", row["creatorName"].as_str())?;
+                let product = lua.create_table_with_capacity(0, 8)?;
+                product.raw_set("Id", row["productId"].as_i64())?;
+                product.raw_set("PriceInRobux", row["price"].as_i64())?;
+                product.raw_set("OffsaleDeadline", row["offSaleDeadline"].as_str())?;
+                if let Some(restrictions) = row["itemRestrictions"].as_array() {
+                    product.raw_set("IsLimited", restrictions.iter().any(|s| s == "Limited"))?;
+                    product.raw_set(
+                        "IsLimitedUnique",
+                        restrictions.iter().any(|s| s == "LimitedUnique"),
+                    )?;
+                }
+                if let Some(price) = row["price"].as_i64() {
+                    product.raw_set("IsFree", price == 0)?;
+                }
+                if let Some(sale) = row["isForSale"].as_bool() {
+                    product.raw_set("IsForSale", sale)?;
+                }
+                let result = lua.create_table_with_capacity(0, 3)?;
+                result.raw_set("Item", item)?;
+                result.raw_set("Creator", creator)?;
+                result.raw_set("Product", product)?;
+                out.raw_push(result)?;
+            }
+            Ok(values(vec![Value::Table(out)]))
         }),
     ))
 }
