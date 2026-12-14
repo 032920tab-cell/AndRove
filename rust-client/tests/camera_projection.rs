@@ -194,6 +194,29 @@ fn headless_rays_follow_current_camera_switches_without_waiting_for_a_frame() {
 }
 
 #[test]
+fn alternating_queries_use_their_own_camera_and_current_display() {
+    let mut r = setup();
+    execute(&mut r, r#"
+        other = Instance.new("Camera", workspace)
+        other.CFrame = CFrame.new(20, 5, 7)
+        other.FieldOfView = 60
+        workspace.CurrentCamera = other
+        workspace.CurrentCamera = c
+        function center(camera, x, y)
+            local origin = camera.CFrame.Position
+            local p = camera:WorldToViewportPoint(origin + Vector3.new(0, 0, -10))
+            vnear(p, Vector3.new(x, y, 10))
+            local ray = camera:ViewportPointToRay(x, y)
+            vnear(ray.Origin, origin + Vector3.new(0, 0, -.5))
+            vnear(ray.Direction, Vector3.new(0, 0, -1))
+        end
+        for _, camera in {c, c, other, other, c} do center(camera, 400, 300) end
+    "#);
+    resize(&mut r, 2, json!({"size":[1280,720]}));
+    execute(&mut r, "center(c, 640, 360); center(other, 400, 300); center(c, 640, 360)");
+}
+
+#[test]
 fn inactive_cameras_retain_their_last_viewport_and_clones_start_with_one_pixel() {
     let mut r = setup();
     execute(&mut r,"other=Instance.new('Camera');other.CFrame=CFrame.new();other.FieldOfView=90;assert(other.ViewportSize==Vector2.one)");

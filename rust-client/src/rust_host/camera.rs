@@ -67,9 +67,26 @@ impl Surface {
 pub(crate) struct CameraState {
     surfaces: HashMap<String, Surface>,
     interp_seq: HashMap<String, u64>,
+    projection: std::cell::RefCell<Option<Box<Projection>>>,
+}
+
+// One numeric entry per world, only after a successful camera query.
+// No userdata or encoded CFrame survives here. Node writes advance the
+// epoch; viewport receipts and actor synchronization invalidate separately.
+#[derive(Clone)]
+struct Projection {
+    id: std::sync::Arc<str>,
+    epoch: u64,
+    sequence: u64,
+    position: [f64; 3],
+    rotation: [f64; 9],
+    surface: Surface,
+    focal: [f64; 2],
+    near: Option<f64>,
 }
 impl CameraState {
     pub(crate) fn sync_from_root(&mut self, root: &Self, local_namespace: &str) {
+        self.projection.get_mut().take();
         let prefix = format!("{local_namespace}:");
         let local = self
             .surfaces
@@ -328,6 +345,7 @@ pub(crate) fn ensure_current_camera(lua: &Lua, ctx: &WorldRef) -> mlua::Result<(
 fn update_surface(ctx: &WorldRef, supplied_fov: &[&str]) -> mlua::Result<Vec<(String, String)>> {
     let (current, display) = {
         let w = ctx.borrow();
+        w.camera_state.projection.borrow_mut().take();
         let Some(workspace) = w.services.get("Workspace").cloned() else {
             return Ok(vec![]);
         };
@@ -674,6 +692,51 @@ fn lens(ctx: &WorldRef, id: &str, vp: Surface) -> mlua::Result<[f64; 2]> {
         )),
     }
 }
+fn projection(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    ray: bool,
+) -> mlua::Result<(CFrameValue, Surface, [f64; 2], Option<f64>)> {
+    let (epoch, sequence) = {
+        let w = ctx.borrow();
+        let cache = w.camera_state.projection.borrow();
+        if let Some(p) = cache.as_deref().filter(|p| {
+            p.epoch == w.nodes.epoch() && p.sequence == w.sequence && p.id.as_ref() == id
+        }) {
+            return Ok((CFrameValue::new(p.position, p.rotation), p.surface, p.focal, p.near));
+        }
+        (w.nodes.epoch(), w.sequence)
+    };
+    // Preserve the original order of errors. Projecting a point does
+    // not need the near plane, and validates the pose before the lens.
+    let (cf, vp, focal) = if ray {
+        let vp = surface(ctx, id);
+        let focal = lens(ctx, id, vp)?;
+        (frame(lua, ctx, id)?, vp, focal)
+    } else {
+        let cf = frame(lua, ctx, id)?;
+        let vp = surface(ctx, id);
+        (cf, vp, lens(ctx, id, vp)?)
+    };
+    let w = ctx.borrow();
+    if w.nodes.epoch() == epoch && w.sequence == sequence {
+        if let Some(id) = w.nodes.shared_id(id) {
+            let next = Projection {
+                id, epoch, sequence, position: cf.position, rotation: cf.rotation,
+                surface: vp, focal, near: None,
+            };
+            let mut cache = w.camera_state.projection.borrow_mut();
+            if let Some(slot) = cache.as_deref_mut() {
+                *slot = next;
+            } else {
+                *cache = Some(Box::new(next));
+            }
+        }
+    }
+    Ok((cf, vp, focal, None))
+}
+
 fn project(
     lua: &Lua,
     ctx: &WorldRef,
@@ -692,13 +755,11 @@ fn project(
     if p.iter().any(|n| !n.is_finite()) {
         return Err(error("world point must be finite"));
     }
-    let cf = frame(lua, ctx, id)?;
+    let (cf, vp, focal, _) = projection(lua, ctx, id, false)?;
     let v = std::array::from_fn::<_, 3, _>(|i| p[i] - cf.position[i]);
     let local = std::array::from_fn::<_, 3, _>(|i| {
         (0..3).map(|j| cf.rotation[j * 3 + i] * v[j]).sum::<f64>()
     });
-    let vp = surface(ctx, id);
-    let focal = lens(ctx, id, vp)?;
     let depth = -local[2];
     let x = vp.size[0] / 2. + focal[0] * local[0] / depth;
     let y = vp.size[1] / 2. - focal[1] * local[1] / depth;
@@ -730,9 +791,7 @@ pub(crate) fn screen_ray(
     screen: bool,
 ) -> mlua::Result<([f64; 3], [f64; 3])> {
     camera(ctx, id)?;
-    let vp = surface(ctx, id);
-    let focal = lens(ctx, id, vp)?;
-    let cf = frame(lua, ctx, id)?;
+    let (cf, vp, focal, near) = projection(lua, ctx, id, true)?;
     let inset = if screen { vp.core } else { vp.device };
     let x = point[0] + inset[0];
     let y = point[1] + inset[1];
@@ -752,7 +811,19 @@ pub(crate) fn screen_ray(
     let forward = -(direction[0] * cf.rotation[2]
         + direction[1] * cf.rotation[5]
         + direction[2] * cf.rotation[8]);
-    let near = scalar(ctx, id, "NearPlaneZ")?;
+    let near = if let Some(near) = near {
+        near
+    } else {
+        let near = scalar(ctx, id, "NearPlaneZ")?;
+        let w = ctx.borrow();
+        let mut cache = w.camera_state.projection.borrow_mut();
+        if let Some(p) = cache.as_deref_mut().filter(|p| {
+            p.epoch == w.nodes.epoch() && p.sequence == w.sequence && p.id.as_ref() == id
+        }) {
+            p.near = Some(near);
+        }
+        near
+    };
     if near > 0. || forward <= 0. {
         return Err(error("invalid camera near plane"));
     }
