@@ -6981,12 +6981,13 @@ mod tests {
         let (lua, _ctx, _sched) = setup_world(vec![]);
         lua.load(r#"
             workspace.Gravity=0
-            for i=1,8 do
+            for i=1,12 do
                 local parts,offsets={},{}
                 local center=Vector3.yAxis*30*i
                 local spacing=if (i-1)%4<2 then 2.25 else 1.875
-                local height=if i<=4 then .5 else 1
-                for x=-1.5,1.5 do
+                local height=if i<=4 then .5 elseif i<=8 then 1 else 3.5
+                local width=if i<=8 then 1.5 else 3.5
+                for x=-width,width do
                     for z=-height,height do
                         if z==0 and math.abs(x)<1 then continue end
                         local axis=if i%2==0 then Vector3.new(x,0,z) else Vector3.new(z,0,-x)
@@ -6994,7 +6995,7 @@ mod tests {
                         p.Shape=Enum.PartType.Ball
                         p.Size=Vector3.one*2
                         p.Position=center+axis*spacing
-                        p.CustomPhysicalProperties=PhysicalProperties.new(if math.abs(x)>1 then 100 else .1,0,.5)
+                        p.CustomPhysicalProperties=PhysicalProperties.new(if math.abs(x)==width then 100 else .1,0,.5)
                         p.AssemblyLinearVelocity=axis*(-30)
                         table.insert(parts,p)
                         offsets[p]=axis

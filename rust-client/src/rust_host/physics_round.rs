@@ -682,6 +682,139 @@ struct BatchScratch {
     visited: Vec<ContactState>,
     path: Vec<(usize, usize)>,
     factors: Vec<[[f64; 3]; 2]>,
+    search: Vec<SearchRow>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct SearchRow {
+    x: f64,
+    residual: f64,
+    direction: f64,
+    product: f64,
+    inverse: f64,
+}
+
+// Apply J M^-1 J^T without building a dense contact matrix. Each body
+// accumulates the trial impulses of its incident contacts just once.
+fn multiply_contacts(
+    edges: &[(usize, usize)],
+    hits: &[Hit],
+    bodies: &[SimulatedAssembly],
+    rows: &mut [SearchRow],
+    angular: bool,
+) {
+    for row in rows.iter_mut() {
+        row.product = 0.;
+    }
+    for group in edges.chunk_by(|a, b| a.0 == b.0) {
+        let index = group[0].0;
+        let body = &bodies[index];
+        let mut force = [0.; 3];
+        let mut torque = [0.; 3];
+        let axis = |h: &Hit| {
+            if h.i == index {
+                (h.face.normal, h.left.arm)
+            } else {
+                (scale3(h.face.normal, -1.), h.right.arm)
+            }
+        };
+        for &(_, k) in group {
+            let (normal, arm) = axis(&hits[k]);
+            let impulse = scale3(normal, rows[k].direction);
+            force = add3(force, impulse);
+            if angular {
+                torque = add3(torque, cross3(arm, impulse));
+            }
+        }
+        let linear = scale3(force, 1. / body.mass);
+        let spin = if angular { body.spin(torque) } else { [0.; 3] };
+        for &(_, k) in group {
+            let (normal, arm) = axis(&hits[k]);
+            let velocity = if angular {
+                add3(linear, cross3(spin, arm))
+            } else {
+                linear
+            };
+            rows[k].product += dot3(normal, velocity);
+        }
+    }
+}
+
+// Diagonally preconditioned conjugate gradients. Only commit a converged,
+// compressive solution; otherwise the unilateral contact pass takes over.
+fn seed_sparse(
+    edges: &[(usize, usize)],
+    hits: &mut [Hit],
+    bodies: &mut [SimulatedAssembly],
+    rows: &mut Vec<SearchRow>,
+) -> bool {
+    rows.resize(hits.len(), SearchRow::default());
+    for lane in 0..2 {
+        let angular = lane == 0;
+        let mut norm = 0.;
+        for (row, h) in rows.iter_mut().zip(hits.iter()) {
+            let (a, b) = (&bodies[h.i], &bodies[h.j]);
+            let (residual, diag) = if angular {
+                (
+                    h.target - dot3(sub3(h.left.velocity(a), h.right.velocity(b)), h.face.normal),
+                    h.normal_response,
+                )
+            } else {
+                (
+                    h.separation - dot3(sub3(a.pos, b.pos), h.face.normal),
+                    h.left.inverse + h.right.inverse,
+                )
+            };
+            let direction = residual / diag;
+            *row = SearchRow {
+                x: 0.,
+                residual,
+                direction,
+                product: 0.,
+                inverse: 1. / diag,
+            };
+            norm += residual * direction;
+        }
+        if norm == 0. {
+            continue;
+        }
+        let mut converged = false;
+        for _ in 0..(hits.len() * 2).min(64) {
+            multiply_contacts(edges, hits, bodies, rows, angular);
+            let denom: f64 = rows.iter().map(|r| r.direction * r.product).sum();
+            if denom <= 0. || !denom.is_finite() {
+                break;
+            }
+            let alpha = norm / denom;
+            let mut next = 0.;
+            let mut largest = 0_f64;
+            for r in rows.iter_mut() {
+                r.x += alpha * r.direction;
+                r.residual -= alpha * r.product;
+                largest = largest.max(r.residual.abs());
+                next += r.residual * r.residual * r.inverse;
+            }
+            if largest < 1e-9 {
+                converged = true;
+                break;
+            }
+            let beta = next / norm;
+            for r in rows.iter_mut() {
+                r.direction = r.residual * r.inverse + beta * r.direction;
+            }
+            norm = next;
+        }
+        if !converged || rows.iter().any(|r| !r.x.is_finite() || r.x < -1e-10) {
+            if angular {
+                return false;
+            }
+            continue;
+        }
+        for (h, r) in hits.iter_mut().zip(rows.iter()) {
+            h.apply_seed(bodies, lane, r.x.max(0.));
+        }
+    }
+    true
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -803,114 +936,14 @@ impl Hit {
     }
 }
 
-// Freeze restitution targets before applying any impulses. Recomputing them
-// after each pair makes the bounce depend on broad-phase traversal order.
-fn resolve_batch(
-    scratch: &mut BatchScratch,
-    ctx: &world::WorldRef,
+fn seed_local(
+    edges: &[(usize, usize)],
+    hits: &mut [Hit],
     bodies: &mut [SimulatedAssembly],
-    pairs: &[(usize, usize, Option<compound::Impact>)],
-    contacts: &mut BTreeSet<(String, String)>,
-    mut summaries: Option<&mut summaries::Frame>,
-    waypoint: Option<f64>,
-) -> bool {
-    let BatchScratch {
-        hits,
-        edges,
-        visited,
-        path,
-        factors,
-    } = scratch;
-    hits.clear();
-    hits.reserve(pairs.len());
-    for &(i, j, ref member) in pairs {
-        let (l, r) = bodies.split_at_mut(j);
-        let (a, b) = (&mut l[i], &mut r[0]);
-        let (face, depth, material) = if let Some(member) = member {
-            let Some(contact) = member.prepare(ctx, a, b) else {
-                return false;
-            };
-            contact
-        } else {
-            let Some((face, depth)) = contact(a, b) else {
-                return false;
-            };
-            (
-                face,
-                depth,
-                Material::new(combine_surface_props(a.surface, b.surface)),
-            )
-        };
-        // Grounded contacts still require support propagation.
-        if a.grounded || b.grounded {
-            return false;
-        }
-        let n = face.normal;
-        a.ensure_inertia(ctx);
-        b.ensure_inertia(ctx);
-        let half = scale3(n, 0.5 * depth);
-        let left = ContactArm {
-            arm: sub3(sub3(face.point, half), a.center()),
-            inverse: 1. / a.mass,
-        };
-        let right = ContactArm {
-            arm: sub3(add3(face.point, half), b.center()),
-            inverse: 1. / b.mass,
-        };
-        let speed = -dot3(sub3(left.velocity(a), right.velocity(b)), n);
-        if speed <= 0. {
-            return false;
-        }
-        let (friction, bounce) = material.response(speed);
-        hits.push(Hit {
-            i,
-            j,
-            face,
-            normal_response: left.response(a, n) + right.response(b, n),
-            separation: dot3(sub3(a.pos, b.pos), n) + depth.max(0.),
-            correction: 0.,
-            left,
-            right,
-            target: speed * bounce,
-            friction,
-            impulse: 0.,
-            drag: [0.; 3],
-        });
-    }
-    for (hit, (_, _, member)) in hits.iter().zip(pairs) {
-        let (l, r) = bodies.split_at_mut(hit.j);
-        let (a, b) = (&mut l[hit.i], &mut r[0]);
-        if let Some(t) = waypoint {
-            spin::waypoint(a, t);
-            spin::waypoint(b, t);
-        }
-        if let Some(member) = member {
-            member.report(a, b, contacts, summaries.as_deref_mut());
-            continue;
-        }
-        if a.can_touch && b.can_touch {
-            insert_ordered_pair(contacts, &a.root_id, &b.root_id);
-        }
-        if let Some(frame) = summaries.as_deref_mut() {
-            frame.pair(
-                &a.root_id,
-                &b.root_id,
-                summaries::Motion::of(a),
-                summaries::Motion::of(b),
-                hit.face,
-            );
-        }
-    }
-    // Trace paths from their ends. Contacts along a path share bodies only
-    // with their immediate neighbors, giving two tridiagonal systems (normal
-    // impulse and position correction). Branches get a separate local solve.
-    edges.clear();
-    edges.reserve(hits.len() * 2);
-    for (k, h) in hits.iter().enumerate() {
-        edges.push((h.i, k));
-        edges.push((h.j, k));
-    }
-    edges.sort_unstable();
+    visited: &mut Vec<ContactState>,
+    path: &mut Vec<(usize, usize)>,
+    factors: &mut Vec<[[f64; 3]; 2]>,
+) {
     visited.clear();
     visited.resize(hits.len(), ContactState::New);
     // Stop expanding at the size limit so a large contact pile cannot
@@ -1068,6 +1101,123 @@ fn resolve_batch(
         if visited[k] == ContactState::New {
             seed_connected((hits[k].i, k), path, visited, hits, bodies);
         }
+    }
+}
+
+// Freeze restitution targets before applying any impulses. Recomputing them
+// after each pair makes the bounce depend on broad-phase traversal order.
+fn resolve_batch(
+    scratch: &mut BatchScratch,
+    ctx: &world::WorldRef,
+    bodies: &mut [SimulatedAssembly],
+    pairs: &[(usize, usize, Option<compound::Impact>)],
+    contacts: &mut BTreeSet<(String, String)>,
+    mut summaries: Option<&mut summaries::Frame>,
+    waypoint: Option<f64>,
+) -> bool {
+    let BatchScratch {
+        hits,
+        edges,
+        visited,
+        path,
+        factors,
+        search,
+    } = scratch;
+    hits.clear();
+    hits.reserve(pairs.len());
+    for &(i, j, ref member) in pairs {
+        let (l, r) = bodies.split_at_mut(j);
+        let (a, b) = (&mut l[i], &mut r[0]);
+        let (face, depth, material) = if let Some(member) = member {
+            let Some(contact) = member.prepare(ctx, a, b) else {
+                return false;
+            };
+            contact
+        } else {
+            let Some((face, depth)) = contact(a, b) else {
+                return false;
+            };
+            (
+                face,
+                depth,
+                Material::new(combine_surface_props(a.surface, b.surface)),
+            )
+        };
+        // Grounded contacts still require support propagation.
+        if a.grounded || b.grounded {
+            return false;
+        }
+        let n = face.normal;
+        a.ensure_inertia(ctx);
+        b.ensure_inertia(ctx);
+        let half = scale3(n, 0.5 * depth);
+        let left = ContactArm {
+            arm: sub3(sub3(face.point, half), a.center()),
+            inverse: 1. / a.mass,
+        };
+        let right = ContactArm {
+            arm: sub3(add3(face.point, half), b.center()),
+            inverse: 1. / b.mass,
+        };
+        let speed = -dot3(sub3(left.velocity(a), right.velocity(b)), n);
+        if speed <= 0. {
+            return false;
+        }
+        let (friction, bounce) = material.response(speed);
+        hits.push(Hit {
+            i,
+            j,
+            face,
+            normal_response: left.response(a, n) + right.response(b, n),
+            separation: dot3(sub3(a.pos, b.pos), n) + depth.max(0.),
+            correction: 0.,
+            left,
+            right,
+            target: speed * bounce,
+            friction,
+            impulse: 0.,
+            drag: [0.; 3],
+        });
+    }
+    for (hit, (_, _, member)) in hits.iter().zip(pairs) {
+        let (l, r) = bodies.split_at_mut(hit.j);
+        let (a, b) = (&mut l[hit.i], &mut r[0]);
+        if let Some(t) = waypoint {
+            spin::waypoint(a, t);
+            spin::waypoint(b, t);
+        }
+        if let Some(member) = member {
+            member.report(a, b, contacts, summaries.as_deref_mut());
+            continue;
+        }
+        if a.can_touch && b.can_touch {
+            insert_ordered_pair(contacts, &a.root_id, &b.root_id);
+        }
+        if let Some(frame) = summaries.as_deref_mut() {
+            frame.pair(
+                &a.root_id,
+                &b.root_id,
+                summaries::Motion::of(a),
+                summaries::Motion::of(b),
+                hit.face,
+            );
+        }
+    }
+    // Trace paths from their ends. Contacts along a path share bodies only
+    // with their immediate neighbors, giving two tridiagonal systems (normal
+    // impulse and position correction). Branches get a separate local solve.
+    edges.clear();
+    edges.reserve(hits.len() * 2);
+    for (k, h) in hits.iter().enumerate() {
+        edges.push((h.i, k));
+        edges.push((h.j, k));
+    }
+    edges.sort_unstable();
+    if hits.len() <= MAX_ISLAND
+        || !edges.chunk_by(|a, b| a.0 == b.0).any(|g| g.len() >= 3)
+        || !seed_sparse(edges, hits, bodies, search)
+    {
+        seed_local(edges, hits, bodies, visited, path, factors);
     }
     // Project accumulated impulses, so a later constraint can undo excess
     // normal force or reduce the friction budget of an earlier one.
