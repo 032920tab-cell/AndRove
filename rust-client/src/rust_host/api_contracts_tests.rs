@@ -1,0 +1,377 @@
+//! Behavior checks for the less common client methods. Only locally created
+//! assets and explicitly supplied data; no online calls or account changes.
+use super::{scheduler_for, setup, tick, Result};
+use crate::rust_host::world;
+use serde_json::json;
+
+#[test]
+fn restricted_methods_are_callable_but_reject_client_requests() -> Result<()> {
+    let (lua, w) = setup()?;
+    lua.load(r#"
+        local function blocked(o,f,...)
+            assert(type(f)=="function")
+            local ok,problem=pcall(f,o,...)
+            local reason=string.lower(tostring(problem))
+            assert(not ok and (reason:find("server") or reason:find("client")),reason)
+        end
+        local p=game.Players.LocalPlayer
+        local d=Instance.new("HumanoidDescription")
+        local svc=game:GetService("DataStoreService")
+        blocked(svc,svc.SetRateLimitForRequestType,Enum.DataStoreRequestType.GetAsync,1,1)
+        svc=game:GetService("MemoryStoreService")
+        blocked(svc,svc.GetDistributedCounter,"counter")
+        svc=game:GetService("HttpService")
+        blocked(svc,svc.GetSecret,"")
+        blocked(svc,svc.CreateWebStreamClient,Enum.WebStreamClientType.SSE,{})
+        svc=game:GetService("BadgeService")
+        blocked(svc,svc.AwardBadgeAsync,1,1)
+        blocked(p,p.IsVerified)
+        blocked(p,p.LoadCharacterWithAvatarRulesAsync,{})
+        blocked(p,p.LoadCharacterWithHumanoidDescriptionAsync,d)
+        svc=Instance.new("TextChannel")
+        blocked(svc,svc.AddUserAsync,1)
+        blocked(svc,svc.SetDirectChatRequester,p)
+        svc=game:GetService("TextService")
+        blocked(svc,svc.FilterAndTranslateStringAsync,"hello",1,{"fr"})
+        blocked(svc,svc.FilterStringAsync,"hello",1)
+        svc=game:GetService("TextChatService")
+        blocked(svc,svc.GetChatGroupsAsync,{p})
+        svc=game:GetService("VoiceChatService")
+        blocked(svc,svc.GetChatGroupsAsync,{p})
+        svc=game:GetService("PolicyService")
+        blocked(svc,svc.CanViewBrandProjectAsync,p,"brand")
+        svc=game:GetService("UserService")
+        blocked(svc,svc.GetUserFromGlobalUserIdAsync,1)
+        svc=game:GetService("MarketplaceService")
+        blocked(svc,svc.PromptRobuxTransferAsync,p,1,1)
+        blocked(assets,assets.PromptCreatePlatformContentAsync,p,Instance.new("Model"),Enum.AssetType.Model)
+        blocked(assets,assets.PromptImportAnimationClipFromVideoAsync,p,function() error("unexpected") end)
+        blocked(assets,assets.CreatePlaceAsync,"name",1)
+        blocked(assets,assets.CreatePlaceInPlayerInventoryAsync,p,"name",1)
+        blocked(assets,assets.SavePlaceAsync,{})
+        svc=game:GetService("AdService")
+        blocked(svc,svc.ShowRewardedVideoAdAsync,p,svc:CreateAdRewardFromDevProductId(1),1)
+    "#).exec()?;
+    assert!(w.borrow().effects.get("client_ui").is_none());
+    Ok(())
+}
+
+#[test]
+fn client_catalogs_respect_user_choices_and_missing_items() -> Result<()> {
+    let (lua, w) = setup()?;
+    w.borrow_mut().snapshot["client_api"] = json!({
+        "animations":{"5":[{"Id":9}]},"enemies":{"3":[{"Id":4}]},
+        "bundles":{"1":{"Id":1}},"packages":{"2":[6,7]},
+        "audioMetadata":{"4":{"Title":"tone"}},"favorites":{"Asset":{"4":true}},
+        "items":{"4":{"Id":4}},"outfitDetails":{"8":{"Name":"fit"}},
+        "inventoryAccess":true,"headShapes":[{"Name":"round"}],
+        "recommendedAssets":{"Hat":{"0":[{"Id":8}]}},"recommendedBundles":{"1":[{"Id":3}]},
+        "freeDecals":[{"Name":"Ocean"}]
+    });
+    lua.load(r#"
+        for _,class in {"AnimationClipProvider","KeyframeSequenceProvider"} do
+            local result=game:GetService(class):GetAnimationsAsync(5)
+            assert(result:IsA("InventoryPages") and result:GetCurrentPage()[1].Id==9)
+        end
+        assert(game:GetService("GroupService"):GetEnemiesAsync(3):GetCurrentPage()[1].Id==4)
+        assert(assets:GetBundleDetailsAsync(1).Id==1 and assets:GetAssetIdsForPackageAsync(2)[2]==7)
+        assert(assets:GetAudioMetadataAsync({"rbxassetid://4"})[1].Title=="tone")
+        local status=assets:CreateAssetVersionAsync(Instance.new("Model"),Enum.AssetType.Model,1)
+        assert(status==Enum.CreateAssetResult.PermissionDenied)
+        assert(game:GetService("InsertService"):GetFreeDecalsAsync("OCE",0)[1].Results[1].Name=="Ocean")
+        local a=game:GetService("AvatarEditorService")
+        local kind=Enum.AvatarItemType.Asset
+        assert(a:GetFavoriteAsync(4,kind) and not a:GetFavoriteAsync(5,kind))
+        assert(a:GetItemDetailsAsync(4,kind).Id==4 and not pcall(a.GetItemDetailsAsync,a,5,kind))
+        assert(a:GetOutfitDetailsAsync(8).Name=="fit")
+        assert(a:GetHeadShapesAsync()[1].Name=="round")
+        assert(a:GetRecommendedAssetsAsync(Enum.AvatarAssetType.Hat)[1].Id==8)
+        assert(a:GetRecommendedBundlesAsync(1)[1].Id==3)
+    "#).exec()
+}
+
+#[test]
+fn notifications_and_offline_consent_have_terminal_events() -> Result<()> {
+    let (lua, w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    world::set_engine_property(&w, "player", "UserId", json!(7), None)?;
+    w.borrow_mut().snapshot["client_api"] = json!({
+        "myGroups":{"9":true},"canPromptOptIn":true,"callInvites":{"7":true},
+        "rsvp":{"abc":"Going"},"upcomingEvents":[{"Id":"abc","Name":"summer"},{"Id":"expired","EndTime":1}]
+    });
+    lua.load(r#"
+        local me=game.Players.LocalPlayer
+        local notifications=game:GetService("ExperienceNotificationService")
+        assert(notifications:CanPromptOptInAsync())
+        notifications.OptInPromptClosed:Connect(function() closed=true end)
+        notifications:PromptOptIn()
+        local s=game:GetService("SocialService")
+        s.PhoneBookPromptClosed:Connect(function(p) phone=p end)
+        s.ShareSheetClosed:Connect(function(p) sheet=p end)
+        assert(s:CanSendCallInviteAsync(me))
+        assert(s:GetEventRsvpStatusAsync("abc")==Enum.RsvpStatus.Going)
+        assert(s:PromptRsvpToEventAsync("abc")==Enum.RsvpStatus.Going)
+        assert(s:GetExperienceEventAsync("abc").Name=="summer" and #s:GetUpcomingExperienceEventsAsync()==1)
+        assert(#s:GetPartyAsync("missing")==0)
+        s:ShowSelfView()
+        s:HideSelfView()
+        s:PromptFeedbackSubmissionAsync({})
+        s:PromptPhoneBook(me,"test")
+        local accepted,why=s:PromptLinkSharingAsync(me,{})
+        assert(accepted==false and #why>0)
+        assert(game:GetService("TeleportService"):PromptExperienceDetailsAsync(me,7)==Enum.PromptExperienceDetailsResult.PromptClosed)
+        local group=game:GetService("GroupService")
+        assert(group:PromptJoinAsync(9)==Enum.GroupMembershipStatus.AlreadyMember)
+        assert(group:PromptJoinAsync(10)==Enum.GroupMembershipStatus.None)
+        me:PromptAgeCheck()
+        local gui=game:GetService("GuiService")
+        local d=Instance.new("HumanoidDescription")
+        gui:InspectPlayerFromUserId(7)
+        gui:CloseInspectMenu()
+        gui:InspectPlayerFromHumanoidDescription(d,"Test")
+        gui:CloseInspectMenu()
+        local a=game:GetService("AvatarEditorService")
+        local rig=Enum.HumanoidRigType.R15
+        denials=0
+        for _,event in {a.PromptCreateOutfitCompleted,a.PromptRenameOutfitCompleted,
+            a.PromptDeleteOutfitCompleted,a.PromptSaveAvatarCompleted,a.PromptSetFavoriteCompleted,a.PromptUpdateOutfitCompleted} do
+            event:Connect(function(result)
+                assert(result==Enum.AvatarPromptResult.PermissionDenied)
+                denials+=1
+            end)
+        end
+        a:PromptCreateOutfit(d,rig,{},Enum.OutfitType.All)
+        a:PromptDeleteOutfit(9)
+        a:PromptRenameOutfit(9)
+        a:PromptSaveAvatar(d,rig)
+        a:PromptSetFavorite(9,Enum.AvatarItemType.Asset,true)
+        a:PromptUpdateOutfit(9,d,rig)
+    "#).exec()?;
+    tick(&lua, &s);
+    lua.load("assert(denials==6 and closed and phone==game.Players.LocalPlayer and sheet==phone)")
+        .exec()
+}
+
+#[test]
+fn commerce_status_is_separate_from_local_prompts() -> Result<()> {
+    let (lua, w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    world::set_engine_property(&w, "player", "UserId", json!(7), None)?;
+    w.borrow_mut().snapshot["client_api"] = json!({
+        "productScore":{"2":5},"topProducts":{"Asset":[{"Id":1},{"Id":2}]},
+        "transferEligibility":{"7":{"8":"SenderNotEligible"}},"passOwnership":{"7":{"3":{"IsOwned":true}}},
+        "subscriptionProduct":{"demo":{"Name":"Basic"}},"robloxSubscription":{"7":{"IsSubscribed":false}},
+        "subscription":{"7":{"demo":{"IsRenewing":false,"IsSubscribed":false}}},
+        "subscriptionPayments":{"7":{"demo":[]}}
+    });
+    lua.load(r#"
+        local me=game.Players.LocalPlayer
+        local store=game:GetService("MarketplaceService")
+        store.PromptRobloxSubscriptionPurchaseFinished:Connect(function(p,ok) declined=p==me and not ok end)
+        assert(store:CanUsersTransferRobuxAsync(me,8)==Enum.RobuxTransferEligibility.SenderNotEligible)
+        assert(store:GetPassOwnershipAsync(me,3).IsOwned)
+        assert(store:GetSubscriptionProductInfoAsync("demo").Name=="Basic")
+        assert(store:GetRobloxSubscriptionDetailsAsync(me).IsSubscribed==false)
+        assert(not store:GetUserSubscriptionDetailsAsync(me,"demo").IsSubscribed)
+        assert(#store:GetUserSubscriptionPaymentHistoryAsync(me,"demo")==0)
+        assert(store:RecommendTopProductsAsync({Enum.InfoType.Asset})[1].Id==2)
+        store:OpenShop(me)
+        store:PromptCancelSubscription(me,"demo")
+        store:PromptRobloxSubscriptionPurchase(me)
+        store:PromptVIPServerPurchase(me)
+        assert(not store:GetUserSubscriptionStatusAsync(me,"demo").IsSubscribed)
+        local ad=game:GetService("AdService")
+        local button=Instance.new("TextButton")
+        ad:RegisterAdOpportunityAsync(button,1)
+        ad:RegisterDisclosureButton(button,"placement")
+        ad:RegisterImpressionSource(button,"placement")
+        ad:UnregisterAdOpportunity(button)
+        button:Destroy()
+        assert(not pcall(ad.RegisterDisclosureButton,ad,Instance.new("Part"),"invalid"))
+    "#).exec()?;
+    tick(&lua, &s);
+    lua.load("assert(declined)").exec()?;
+    let w = w.borrow();
+    assert_eq!(w.effects["client_ui"].as_array().unwrap().len(), 4);
+    assert!(w.effects["client_ui"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["status"] == "dismissed"));
+    Ok(())
+}
+
+#[test]
+fn analytics_preserves_fields_and_is_bounded() -> Result<()> {
+    let (lua, w) = setup()?;
+    world::set_engine_property(&w, "player", "UserId", json!(7), None)?;
+    lua.load(
+        r#"
+        local p=game.Players.LocalPlayer
+        local a=game:GetService("AnalyticsService")
+        local timestamp=a:GetDurationLoggerTimestamp()
+        a:LogEconomyEvent(p,Enum.AnalyticsEconomyFlowType.Sink,"coin",2,4,"shop","hat")
+        a:LogFunnelStepEvent(p,"walk")
+        a:LogJourneyEvent(p,"game","start","session")
+        a:LogOnboardingFunnelStepEvent(p,1,"enter")
+        a:LogProgressionCompleteEvent(p,"p",1,"done")
+        a:LogProgressionEvent(p,"p",Enum.AnalyticsProgressionType.Start,2)
+        a:LogProgressionFailEvent(p,"p",2)
+        assert(a:GetDurationLoggerTimestamp()>=timestamp)
+        for i=1,100 do a:LogCustomEvent(p,"action",i) end
+    "#,
+    )
+    .exec()?;
+    let w = w.borrow();
+    let records = &w.effects["client_analytics"];
+    assert_eq!(records.as_array().unwrap().len(), 64);
+    assert_eq!(records[0]["flow"], "Sink");
+    assert_eq!(records[1]["step"].as_f64(), Some(1.0));
+    assert_eq!(records[2]["session"], "session");
+    assert_eq!(records[5]["status"], "Start");
+    assert_eq!(records[6]["level"].as_f64(), Some(2.0));
+    Ok(())
+}
+
+#[test]
+fn status_queries_use_session_values_and_independent_memory_counters() -> Result<()> {
+    let (lua, w) = setup()?;
+    world::set_engine_property(&w, "player", "UserId", json!(7), None)?;
+    {
+        let mut w = w.borrow_mut();
+        w.snapshot["friends"] = json!([9]);
+        w.snapshot["groups"] = json!({"8":{"rank":2}});
+        w.snapshot["client_api"] = json!({"teamTest":true,"profile":{"7":{"Description":"Hello"}},
+            "friendsInUniverse":{"7":[{"VisitorId":9}]},"friendsWhoPlayed":{"7":[9]}});
+    }
+    lua.load(
+        r#"
+        local p=game.Players.LocalPlayer
+        local profile,extra=game.Players:GetProfileConfigurationFromUserIdAsync(7)
+        assert(profile.Description=="Hello" and extra==nil)
+        assert(p:IsFriendsWithAsync(9) and not p:IsFriendsWithAsync(7))
+        assert(p:IsInGroupAsync(8))
+        assert(#p:GetFriendsInServerAsync()==0 and p:GetFriendsInUniverseAsync()[1].VisitorId==9)
+        assert(p:GetFriendsWhoPlayedAsync()[1]==9)
+        local part=Instance.new("Part")
+        p:AddReplicationFocus(part)
+        p:RemoveReplicationFocus(part)
+        p:ClearCachedAvatarAppearance()
+        assert(workspace:PGSIsEnabled())
+        local log=game:GetService("LogService")
+        assert(type(log:GetLogHistoryAsync(7))=="table" and not pcall(log.GetLogHistoryAsync,log,9))
+        local d=Instance.new("Dialog")
+        assert(#d:GetCurrentPlayers()==0)
+        local value=Instance.new("ObjectValue",d)
+        value.Name="CurrentPlayer"
+        value.Value=p
+        assert(d:GetCurrentPlayers()[1]==p)
+        local ft=Instance.new("FeatureMatchingTable")
+        local row=Instance.new("StringValue",ft)
+        row.Name="Label"
+        assert(ft:GetSchema().Fields.Label=="string")
+        local stats=game:GetService("Stats")
+        local names=stats:GetMemoryCategoryNames()
+        local result=stats:GetMemoryUsageMbAllCategories()
+        assert(#result==#names and result[1]>0 and result[2]>=0)
+        assert(stats:GetMemoryUsageMbAllCategoriesFiltered(0,0)[1]>0)
+        assert(stats:GetMemoryUsageMbFiltered(0,0)>0 and stats:GetMemoryUsageMbFiltered(5,0)==0)
+        stats:SetHarmonyMemoryTarget(100)
+        assert(stats:GetHarmonyQualityLevel()>0 and stats:GetHarmonyQualityLevel()<=10)
+        stats:ResetHarmonyMemoryTarget()
+        assert(stats:GetHarmonyQualityLevel()==0)
+    "#,
+    )
+    .exec()
+}
+
+#[test]
+fn profiles_control_resets_and_threshold_failures() -> Result<()> {
+    let (lua, _w) = setup()?;
+    lua.load(
+        r#"
+        local t=game:GetService("TestService")
+        t:StartTestSession()
+        assert(not pcall(t.StartTestSession,t) and t:ScopeTime().Elapsed>=0)
+        t:Checkpoint("enter")
+        t:Error("count this")
+        assert(t.ErrorCount==1)
+        local schema=t:GetTestControlSchema("Runner")
+        assert(schema.Enabled.Default==true)
+        t:SetTestControl("Runner","Enabled",false)
+        local ok,controls=t:FetchTestControlsAsync("Runner")
+        assert(ok and controls.Enabled==false and not t:isFeatureEnabled("Enabled"))
+        t:ResetTestControl("Runner","Enabled")
+        assert(t:GetTestControls("Runner").Enabled)
+        assert(not pcall(t.SetTestControl,t,"Runner","Enabled",12))
+        t:SetTestControl("TestService","Timeout",4)
+        assert(t.Timeout==4)
+        t:ResetTestControl("TestService","Timeout")
+        assert(t.Timeout==10 and t:getTestSessionProviderStats("TestService").Active)
+        t:SignalProfilingStart("boot")
+        t:SignalProfilingCapture("boot")
+        t:SignalProfilingStop("boot")
+        t:TakeSnapshot("finished")
+        local valid,data=t:RequestValidationAsync("Performance","finished",{Errors=1})
+        assert(valid and data.Errors==1)
+        assert(not t:RequestValidationAsync("Performance","finished",{Errors=0}))
+        t:Done()
+        t:StopTestSession()
+        assert(not t:getTestSessionProviderStats("Runner").Active)
+    "#,
+    )
+    .exec()
+}
+
+#[test]
+fn recorder_capture_and_media_pin_contracts() -> Result<()> {
+    let (lua, w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    w.borrow_mut().snapshot["client_api"] = json!({"playable":{"1":true},"startPlaces":{"1":33}});
+    lua.load(r#"
+        local c=game:GetService("CaptureService")
+        assert(c:GetDeviceInfo().DeviceType=="Headless")
+        assert(c:InternalCheckPlayabilityAsync(1))
+        local place,extra=c:InternalGetStartPlaceIdAsync(1)
+        assert(place==33 and extra==nil)
+        assert(c:CheckUploadCaptureStatusAsync("")==Enum.UploadCaptureResult.UploadFailed)
+        c:CaptureScreenshot(function(uri)
+            assert(#uri>0)
+            c:PromptShareCapture(Content.fromUri(uri),"",function() error("unexpected") end,function() denied=true end)
+        end)
+        local r=Instance.new("RenderingTest")
+        assert(not pcall(r.RenderdocTriggerCapture,r))
+        local t=game:GetService("TestService")
+        local ok,shot=t:CaptureScreenshotAsync("check")
+        assert(ok and shot:IsA("ScreenshotCapture"))
+        assert(t:StartVideoCaptureAsync("movie"))
+        local audio=game:GetService("SoundService")
+        local breeze=Instance.new("AudioWindSynthesizer")
+        assert(#breeze:GetInputPins()==0 and breeze:GetOutputPins()[1]=="Output")
+        audio:SetInputDevice(breeze,"Output")
+        assert(not pcall(audio.SetInputDevice,audio,breeze,"unknown"))
+        local player=Instance.new("VideoPlayer")
+        local display=Instance.new("VideoDisplay")
+        assert(#player:GetInputPins()==0 and #display:GetOutputPins()==0)
+        assert(player:GetOutputPins()[1]=="Output" and display:GetInputPins()[1]=="Input")
+        local recorded,why=t:StartAudioCaptureAsync("sound")
+        assert(recorded,tostring(why))
+        assert(not t:StartAudioCaptureAsync("again"))
+    "#).exec()?;
+    crate::rust_host::playback::step(&lua, &w, 0.25)?;
+    tick(&lua, &s);
+    tick(&lua, &s);
+    lua.load(
+        r#"
+        assert(denied)
+        local t=game:GetService("TestService")
+        local ok,clip=t:StopVideoCaptureAsync()
+        assert(ok and clip:IsA("VideoCapture") and clip.TimeLength==0.25)
+        assert(not t:StopVideoCaptureAsync())
+        local done,data=t:StopAudioCaptureAsync()
+        assert(done and typeof(data)=="Content",tostring(data))
+        assert(not t:StopAudioCaptureAsync())
+    "#,
+    )
+    .exec()
+}

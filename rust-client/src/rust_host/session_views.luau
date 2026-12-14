@@ -64,7 +64,9 @@ function M.GetCountryRegionForPlayerAsync(_,p)
     return string.upper(code)
 end
 function M.GetProfileConfigurationFromUserIdAsync(_,user)
-    return assert(read("profile",uid(user)),"Profile configuration unavailable")
+    local profile=read("profile",uid(user))
+    assert(profile,"Profile configuration unavailable")
+    return profile
 end
 function M.GetLogHistoryAsync(o,user)
     local p=member(user)

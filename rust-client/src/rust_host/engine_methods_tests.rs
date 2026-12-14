@@ -1,5 +1,7 @@
 use crate::rust_host::editable_tests::setup;
 use crate::rust_host::scheduler;
+#[path = "api_contracts_tests.rs"]
+mod contracts;
 use mlua::Result;
 use std::{
     cell::RefCell,

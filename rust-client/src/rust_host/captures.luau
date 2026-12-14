@@ -180,7 +180,9 @@ function M.InternalCheckPlayabilityAsync(_,universe)
     return read("playable",universe)==true or (universe>0 and universe==game.GameId)
 end
 function M.InternalGetStartPlaceIdAsync(_,universe)
-    return assert(read("startPlaces",universe),"Unknown start place")
+    local id=read("startPlaces",universe)
+    assert(id,"Unknown start place")
+    return id
 end
 function M.CaptureScreenshotAsync(service,name,options)
     local uri=nextUri()
