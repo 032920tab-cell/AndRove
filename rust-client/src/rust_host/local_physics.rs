@@ -33,6 +33,8 @@ mod physics_joints;
 use physics_joints::{wake_connected, JointInputs};
 #[path = "physics_contact_blocks.rs"]
 mod contact_blocks;
+#[path = "collision_summaries.rs"]
+mod summaries;
 #[path = "physics_compound.rs"]
 mod compound;
 use contact_blocks::{ContactBlocks, RUN};
@@ -130,6 +132,7 @@ struct HumanoidController {
 
 #[derive(Default)]
 struct LocalPhysicsState {
+    workspace_time: f64,
     full_gravity_enabled: bool,
     world_uid: u64,
     initial_scan_done: bool,
@@ -702,6 +705,7 @@ impl LocalPhysicsState {
         // occupy the same Rc, so identify it by uid, not address.
         install_world(ctx);
         self.world_uid = uid;
+        self.workspace_time = 0.;
         self.initial_scan_done = false;
         self.paused_activity = false;
         self.idle_sequence = u64::MAX;
@@ -782,6 +786,7 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
 pub(crate) fn install_world(ctx: &world::WorldRef) {
     if !ctx.borrow().method_names.contains("StepPhysics") {
         world::register_method(ctx, "WorldRoot", "StepPhysics", step_physics_method);
+        world::register_method(ctx, "BasePart", "BindToCollisionSummaries", summaries::bind);
         buoyancy_sensor::install(ctx);
     }
 }
@@ -2220,6 +2225,12 @@ fn run_simulation(
     filter_parts: Option<&HashSet<String>>,
 ) -> mlua::Result<()> {
     let gravity = read_gravity(ctx, world_root_id);
+    let start_time = if ctx.borrow().nodes.class_name(world_root_id) == Some("Workspace") {
+        let mut state = state_rc.borrow_mut();
+        let start = state.workspace_time;
+        state.workspace_time += dt;
+        start
+    } else { 0. };
     let full_gravity = explicit_call || state_rc.borrow().full_gravity_enabled;
     let excluded = if explicit_call {
         None
@@ -2868,6 +2879,7 @@ fn run_simulation(
     let h = dt / (substeps as f64);
     let mut substep_contacts = BTreeSet::<(String, String)>::new();
     let mut blocks = ContactBlocks::default();
+    blocks.summaries = summaries::Frame::new(lua, ctx, world_root_id);
     let mut contact_order = Vec::new();
     let has_hulls = !graph.incident.is_empty()
         && assemblies.iter().any(|a| a.can_collide && a.compound());
@@ -2876,7 +2888,10 @@ fn run_simulation(
         contact_order.extend((0..assemblies.len()).filter(|&i| assemblies[i].can_collide));
     }
 
-    for _ in 0..substeps {
+    for substep in 0..substeps {
+        if let Some(frame) = blocks.summaries.as_deref_mut() {
+            frame.time = start_time + (substep + 1) as f64 * h;
+        }
         if drive_references != 0 {
             velocity::refresh_frames(&mut assemblies);
         }
@@ -2909,6 +2924,7 @@ fn run_simulation(
                 asm,
                 index,
                 &blocks.shapes,
+                blocks.summaries.as_deref_mut(),
                 colliders,
                 &surface_rows,
                 &no_collide,
@@ -3130,6 +3146,9 @@ fn run_simulation(
     }
 
     // Evaluate `.Touched` and `.TouchEnded` signals for active assemblies & tracked overlaps.
+    if let Some(frame) = blocks.summaries.take() {
+        frame.flush(lua)?;
+    }
     process_touch_events(
         lua,
         ctx,
@@ -3547,6 +3566,7 @@ fn integrate_assembly(
     asm: &mut SimulatedAssembly,
     index: usize,
     shapes: &compound::Shapes,
+    mut summaries: Option<&mut summaries::Frame>,
     colliders: Colliders<'_>,
     surface_rows: &[SurfaceProps],
     no_collide: &HashMap<String, HashSet<String>>,
@@ -3561,7 +3581,7 @@ fn integrate_assembly(
     asm.floor_index = None;
     asm.resting_on = None;
     if asm.walk.is_some() {
-        nearby.advance(ctx, asm, colliders, no_collide, h, substep_contacts);
+        nearby.advance(ctx, asm, colliders, no_collide, h, substep_contacts, summaries);
         return;
     }
     if !asm.can_collide || colliders.is_empty() {
@@ -3574,7 +3594,7 @@ fn integrate_assembly(
 
     // Resolve each axis in turn so subsequent sweeps use the corrected pose.
     let pre_vy = asm.lin_vel[1];
-    let (next_y, hit) = shapes.sweep::<1>(index, asm, colliders, no_collide, pre_vy * h, substep_contacts);
+    let (next_y, hit) = shapes.sweep::<1>(index, asm, colliders, no_collide, pre_vy * h, substep_contacts, summaries.as_deref_mut());
     asm.pos[1] = next_y;
     let surface = hit.map(|i| colliders.get(i).surface(surface_rows));
     if pre_vy <= 0.0 {
@@ -3614,7 +3634,7 @@ fn integrate_assembly(
     let pre_vx = asm.lin_vel[0];
     let dx = pre_vx * h;
     if dx.abs() > 0.0 {
-        let (position, hit) = shapes.sweep::<0>(index, asm, colliders, no_collide, dx, substep_contacts);
+        let (position, hit) = shapes.sweep::<0>(index, asm, colliders, no_collide, dx, substep_contacts, summaries.as_deref_mut());
         asm.pos[0] = position;
         if let Some(wsurf) = hit.map(|i| colliders.get(i).surface(surface_rows)) {
             let (wf, we) = combine_surface_props(asm.surface, wsurf);
@@ -3639,7 +3659,7 @@ fn integrate_assembly(
     let pre_vz = asm.lin_vel[2];
     let dz = pre_vz * h;
     if dz.abs() > 0.0 {
-        let (position, hit) = shapes.sweep::<2>(index, asm, colliders, no_collide, dz, substep_contacts);
+        let (position, hit) = shapes.sweep::<2>(index, asm, colliders, no_collide, dz, substep_contacts, summaries);
         asm.pos[2] = position;
         if let Some(wsurf) = hit.map(|i| colliders.get(i).surface(surface_rows)) {
             let (wf, we) = combine_surface_props(asm.surface, wsurf);
@@ -3749,7 +3769,7 @@ fn solve_dynamic_collisions(
 
             let linked = has_hulls && (a.compound() || b.compound());
             let (Aabb3 { min: min_a, max: max_a }, Aabb3 { min: min_b, max: max_b }) = if linked {
-                let Some(pair) = blocks.shapes.narrow(i, a, j, b, no_collide, substep_contacts) else {
+                let Some(pair) = blocks.shapes.narrow(i, a, j, b, no_collide, substep_contacts, blocks.summaries.as_deref_mut()) else {
                     continue;
                 };
                 pair
@@ -3786,6 +3806,12 @@ fn solve_dynamic_collisions(
             let ca = 0.5 * (min_a[axis] + max_a[axis]);
             let cb = 0.5 * (min_b[axis] + max_b[axis]);
             let sign = if cb >= ca { 1.0 } else { -1.0 };
+            if !linked {
+                if let Some(frame) = blocks.summaries.as_deref_mut() {
+                    frame.pair(&a.root_id, &b.root_id, summaries::Motion::of(a), summaries::Motion::of(b),
+                        summaries::Face::between(a.contact_bounds(), b.contact_bounds(), axis, -sign));
+                }
+            }
 
             // A lower body supported by the floor cannot absorb a downward
             // impulse. Reintroducing that velocity each step keeps both
@@ -6872,6 +6898,45 @@ mod tests {
             workspace:StepPhysics(0.5)
             assert(math.abs(outer.Position.Y - 7) < 0.05, "stale world membership")
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn collision_summaries_batch_reciprocal_contacts_ignore_sensors_and_disconnect() {
+        let (lua,_world,sched)=setup_world(vec![]);
+        lua.load(r#"
+            local p=Instance.new("Part")
+            assert(not pcall(function()p:BindToCollisionSummaries(function()end)end))
+            p.Size=Vector3.new(2,2,2);p.CFrame=CFrame.new(0,1,0);p.CanTouch=false
+            p.Parent=workspace
+            assert(not pcall(function()p:BindToCollisionSummaries(nil)end))
+            local ghost=Instance.new("Part",workspace)
+            ghost.CanCollide=false;ghost.Anchored=true;ghost.CFrame=p.CFrame
+            x=p; calls={}; local function add(a) table.insert(calls,a) end
+            c=p:BindToCollisionSummaries(add)
+            d=workspace.Baseplate:BindToCollisionSummaries(add)
+            ghost:BindToCollisionSummaries(function()error("sensor produced collision")end)
+            workspace:StepPhysics(1/30)
+            assert(#calls==0)
+        "#).exec().unwrap();
+        let poll=||{
+            let r=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(30));
+            assert!(r.errors.is_empty(),"{:?}",r.errors);
+        };
+        poll();
+        lua.load(r#"
+            assert(#calls==2, #calls)
+            local a,b=calls[1],calls[2]; if a[1].Part0~=x then a,b=b,a end
+            assert(#a==2 and #b==2 and a[1].Time<a[2].Time)
+            assert(a[1].Part1==workspace.Baseplate and b[1].Part1==x)
+            assert(a[1].Normal==-b[1].Normal and math.abs(a[1].Normal.Y)==1)
+            assert(a[1].RelativeVelocity==-b[1].RelativeVelocity and a[1].RelativeVelocity.Y>0)
+            assert(a[1].Area==4 and a[1].Point==Vector3.zero)
+            workspace:StepPhysics(0.01)
+            c:Disconnect();d:Disconnect()
+            assert(not c.Connected and not d.Connected)
+        "#).exec().unwrap();
+        poll();
+        lua.load("assert(#calls==2)").exec().unwrap();
     }
 
     #[test]

@@ -10,6 +10,7 @@ const MIN_BODIES: usize = RUN * 6;
 pub(super) struct ContactBlocks {
     boxes: Vec<Aabb3>,
     pub(super) shapes: super::compound::Shapes,
+    pub(super) summaries: Option<Box<super::summaries::Frame>>,
     #[cfg(test)]
     exhaustive: bool,
 }

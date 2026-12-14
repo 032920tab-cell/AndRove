@@ -124,6 +124,7 @@ impl Shapes {
         b: &SimulatedAssembly,
         ignored: &HashMap<String, HashSet<String>>,
         contacts: &mut BTreeSet<(String, String)>,
+        mut summaries: Option<&mut summaries::Frame>,
     ) -> Option<(Aabb3, Aabb3)> {
         let ba = self.bounds(i, a);
         let bb = self.bounds(j, b);
@@ -156,6 +157,10 @@ impl Shapes {
                 if touch_a && touch_b {
                     insert_ordered_pair(contacts, aid, bid);
                 }
+                if let Some(frame) = summaries.as_deref_mut() {
+                    frame.pair(aid, bid, summaries::Motion::of(a), summaries::Motion::of(b),
+                        summaries::Face::nearest(x, y));
+                }
                 // A shared face spanning two hull pieces produces one
                 // impulse, but touch events still name each hit piece.
                 if depth > deepest {
@@ -180,7 +185,9 @@ impl Shapes {
         ignore: &HashMap<String, HashSet<String>>,
         delta: f64,
         contacts: &mut BTreeSet<(String, String)>,
+        mut summaries: Option<&mut summaries::Frame>,
     ) -> (f64, Option<usize>) {
+        let mark = summaries.as_deref().map_or(0, summaries::Frame::mark);
         let mut next = body.pos[AXIS] + delta;
         let mut surface = None;
         let mut hits = SweepContacts::default();
@@ -254,6 +261,11 @@ impl Shapes {
                     candidate > next + 1e-6
                 };
                 hits.consider(member, touch, col, closer);
+                if let Some(frame) = summaries.as_deref_mut() {
+                    if closer { frame.rollback(mark); }
+                    let face = summaries::Face::between(bounds, obstacle, AXIS, if positive { -1. } else { 1. });
+                    frame.fixed(member, summaries::Motion::of(body), col, face);
+                }
                 next = if positive {
                     next.min(candidate)
                 } else {

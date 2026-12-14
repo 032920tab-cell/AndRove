@@ -310,7 +310,9 @@ impl Nearby {
         no_collide: &HashMap<String, HashSet<String>>,
         h: f64,
         contacts: &mut BTreeSet<(String, String)>,
+        mut summaries: Option<&mut summaries::Frame>,
     ) {
+        let sample = summaries.as_ref().map(|_| (summaries::Motion::of(asm),asm.contact_bounds()));
         let dims = Dimensions {
             root_half: asm.collision_half(),
             leg: asm.foot_clearance,
@@ -361,6 +363,11 @@ impl Nearby {
         let indices = &self.indices;
         let mut touch = |index: u32| {
             let col = cols.get(indices[index as usize]);
+            if let (Some(frame), Some((motion, bounds))) = (summaries.as_deref_mut(), sample) {
+                if asm.can_collide && col.can_collide {
+                    frame.fixed(&asm.root_id, motion, col, summaries::Face::nearest(bounds, col.bounds));
+                }
+            }
             if asm.can_touch && col.can_touch {
                 insert_ordered_pair(contacts, &asm.root_id, &col.id);
             }
