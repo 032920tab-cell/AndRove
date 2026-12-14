@@ -2040,6 +2040,7 @@ fn sweep_world(
                                     let indices = sweep_indices(&grid, motion.center, motion.direction,
                                         cur_limit, extent, swept_aabb);
                                     let cell = voxel_reader(grid, data.get("material"), cf.ignore_water);
+                                    let slots = terrain_materials::QuerySlots::read(&world, candidate);
                                     let mut best_index = usize::MAX;
                                     for (enter, index) in indices {
                                         if enter > cur_limit + CONTACT_EPS { break; }
@@ -2065,7 +2066,7 @@ fn sweep_world(
                                                 let mat = material.ok_or_else(|| {
                                                     err("Terrain hit material is unavailable")
                                                 })?;
-                                                let mat = json!({"$enum":{"type":"Material","value":mat}});
+                                                let mat = json!({"$enum":{"type":"Material","value":slots.snapshot_code(mat)}});
                                                 cur_limit = hit.distance;
                                                 swept_aabb = source
                                                     .bounds

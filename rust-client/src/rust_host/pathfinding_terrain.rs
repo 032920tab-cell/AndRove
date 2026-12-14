@@ -106,6 +106,126 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn snapshot_slot_remapping_skips_air_and_changes_navigation_cost() {
+        let (lua, ctx, _sched) = crate::rust_host::pathfinding_tests::setup();
+        lua.load(r#"workspace.Terrain:SetMaterialSlot(8,Enum.Material.Ice,"",Color3.new())"#)
+            .exec()
+            .unwrap();
+        let id = ctx
+            .borrow()
+            .nodes
+            .first_live_id_of_class("Terrain")
+            .unwrap();
+        world::set_engine_property(
+            &ctx,
+            &id,
+            "CollisionGeometry",
+            json!({
+                "kind":"voxel_grid","origin":[0,0,0],"cell_size":[4,4,4],
+                "dimensions":[2,1,1],"occupancy":[true,true],"materials":[896,1792]
+            }),
+            None,
+        )
+        .unwrap();
+        let mut solids = Vec::new();
+        NavWorld::collect_terrain(
+            &ctx.borrow(),
+            &id,
+            &HashMap::from([("Ice".into(), 9.)]),
+            &Bounds {
+                low: [0.; 3],
+                high: [8., 4., 4.],
+            },
+            &mut solids,
+        )
+        .unwrap();
+        assert_eq!(solids.len(), 1);
+        assert_eq!(solids[0].bounds.high, [4.; 3]);
+        assert_eq!(solids[0].cost_mult, 9.);
+        lua.load(
+            r#"
+            local o,d=Vector3.new(2,8,2),Vector3.new(0,-10,0)
+            assert(workspace:Raycast(o,d).Material==Enum.Material.Ice)
+            assert(workspace:Spherecast(o,.5,d).Material==Enum.Material.Ice)
+            workspace.Terrain:ResetMaterialSlot(8)
+            assert(workspace:Raycast(o,d).Material==Enum.Material.Rock)
+        "#,
+        )
+        .exec()
+        .unwrap();
+    }
+
+    #[test]
+    fn slot_costs_and_casts_track_repainting_without_changing_legacy_reads() {
+        let (lua, ctx, _sched) = crate::rust_host::pathfinding_tests::setup();
+        lua.load(r#"
+            local t,v,m=workspace.Terrain,Vector3.new,Enum.Material
+            local r=Region3.new(v(0,0,0),v(8,4,4))
+            t:SetMaterialSlot(45,m.Ice,"",Color3.new())
+            t:WriteVoxelChannels(r,4,{
+                SolidMaterialIndex={{{45}},{{8}}},SolidOccupancy={{{.5}},{{1}}},
+                LiquidOccupancy={{{.25}},{{0}}}
+            })
+            function check(expected)
+                local o,d=v(2,8,2),v(0,-10,0)
+                assert(workspace:Raycast(o,d).Material==m.Water)
+                local p=RaycastParams.new()
+                p.IgnoreWater=true
+                assert(workspace:Raycast(o,d,p).Material==expected,"ray material")
+                assert(workspace:Blockcast(CFrame.new(o),Vector3.one,d,p).Material==expected,"block material")
+                assert(workspace:Spherecast(o,.5,d,p).Material==expected,"sphere material")
+                assert(t:ReadVoxels(r,4)[1][1][1]==m.Grass,"legacy read")
+                assert(t:ReadVoxelChannels(r,4,{"SolidMaterialIndex"}).SolidMaterialIndex[1][1][1]==45)
+            end
+            check(m.Ice)
+        "#).exec().unwrap();
+        let id = ctx
+            .borrow()
+            .nodes
+            .first_live_id_of_class("Terrain")
+            .unwrap();
+        let costs = HashMap::from([
+            ("Ice".into(), 9.),
+            ("Rock".into(), 3.),
+            ("Grass".into(), 2.),
+        ]);
+        let verify = |expected| {
+            let mut solids = Vec::new();
+            collect(
+                &ctx,
+                &id,
+                &costs,
+                Bounds {
+                    low: [0.; 3],
+                    high: [8., 4., 4.],
+                },
+                &mut solids,
+            )
+            .unwrap();
+            assert_eq!(solids.len(), 3);
+            for s in solids {
+                assert_eq!(
+                    s.cost_mult,
+                    if s.bounds.low[1] > 0. {
+                        4.
+                    } else if s.bounds.low[0] > 0. {
+                        3.
+                    } else {
+                        expected
+                    }
+                );
+            }
+        };
+        verify(9.);
+        lua.load(r#"workspace.Terrain:SetMaterialSlot(45,Enum.Material.Rock,"",Color3.new()) check(Enum.Material.Rock)"#).exec().unwrap();
+        verify(3.);
+        lua.load("workspace.Terrain:ResetMaterialSlot(45) check(Enum.Material.Grass)")
+            .exec()
+            .unwrap();
+        verify(2.);
+    }
+
+    #[test]
     fn navigation_keeps_partial_water_and_rock_separate_across_levels() {
         let (lua, ctx, _sched) = crate::rust_host::pathfinding_tests::setup();
         lua.load(

@@ -93,10 +93,60 @@ fn default_slot(ctx: &WorldRef, id: &str, index: u8) -> Option<Slot> {
     })
 }
 
+#[derive(Default)]
+pub(crate) struct QuerySlots(Option<[i32; 64]>);
+
+impl QuerySlots {
+    pub(crate) fn snapshot_code(&self, code: i64) -> i64 {
+        i32::try_from(code)
+            .map(|v| self.resolve(v, 0) as i64)
+            .unwrap_or(code)
+    }
+
+    pub(crate) fn read(w: &world::World, id: &str) -> Self {
+        let mut result = Self::default();
+        visit_slots(w, id, |index, code, _| {
+            result.0.get_or_insert([0; 64])[index as usize] = code;
+        });
+        result
+    }
+
+    pub(crate) fn resolve(&self, code: i32, custom: u8) -> i32 {
+        let Some(materials) = &self.0 else {
+            return code;
+        };
+        let index = if custom != 0 {
+            custom
+        } else {
+            slot_for(code).unwrap_or(0)
+        };
+        materials
+            .get(index as usize)
+            .copied()
+            .filter(|&v| v != 0)
+            .unwrap_or(code)
+    }
+}
+
 // Only explicit slots need a physics override. Do not probe or allocate
 // keys for all 64 slots on the common unpainted terrain path.
 pub(crate) fn contact_slots(ctx: &WorldRef, id: &str, mut emit: impl FnMut(u8, i32, Option<Json>)) {
-    let w = ctx.borrow();
+    visit_slots(&ctx.borrow(), id, |index, code, data| {
+        let variant = data["name"].as_str().unwrap_or("");
+        let physical = data["id"].as_str().and_then(|original| {
+            let current = material_service::named_variant(ctx, code.into(), variant).ok()??;
+            if current != original {
+                return None;
+            }
+            world::get_property(ctx, original, "CustomPhysicalProperties")
+                .ok()
+                .filter(|v| !v.is_null())
+        });
+        emit(index, code, physical);
+    });
+}
+
+fn visit_slots(w: &world::World, id: &str, mut emit: impl FnMut(u8, i32, &Json)) {
     let Some(node) = w.nodes.get(id) else { return };
     for (key, data) in node.local_overrides.iter() {
         let Some(index) = key
@@ -108,17 +158,9 @@ pub(crate) fn contact_slots(ctx: &WorldRef, id: &str, mut emit: impl FnMut(u8, i
         let Some(code) = data["material"].as_i64() else {
             continue;
         };
-        let variant = data["name"].as_str().unwrap_or("");
-        let physical = data["id"].as_str().and_then(|original| {
-            let current = material_service::named_variant(ctx, code, variant).ok()??;
-            if current != original {
-                return None;
-            }
-            world::get_property(ctx, original, "CustomPhysicalProperties")
-                .ok()
-                .filter(|v| !v.is_null())
-        });
-        emit(index, code as i32, physical);
+        if (2..=LAST_SLOT).contains(&index) {
+            emit(index, code as i32, data);
+        }
     }
 }
 

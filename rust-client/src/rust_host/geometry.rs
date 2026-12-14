@@ -3096,7 +3096,14 @@ fn cast_ray_rows<'a>(
                                 snap_limit,
                                 cf.ignore_water,
                                 work,
-                            )?,
+                            )?.map(|(t, n, mat)| {
+                                let code = mat["$enum"]["value"].as_i64().unwrap_or(256);
+                                let resolved = terrain_materials::QuerySlots::read(world, id).snapshot_code(code);
+                                let material = if resolved == code { mat } else {
+                                    json!({"$enum":{"type":"Material","value":resolved}})
+                                };
+                                (t, n, material)
+                            }),
                             Some("triangle_mesh") => {
                                 ray_mesh(ctx, id, &data, origin, direction, snap_limit, false, work)?.map(
                                     |(t, n)| {
@@ -5798,6 +5805,10 @@ pub(crate) mod terrain_voxels {
             })
         }
 
+        fn query_material(self, slots: &terrain_materials::QuerySlots, layer: i32) -> i32 {
+            if layer == MATERIAL_WATER { layer } else { slots.resolve(layer, self.custom_slot) }
+        }
+
         fn solid_height(self) -> f64 {
             if matches!(self.material, MATERIAL_WATER | MATERIAL_AIR) { 0. }
             else { f64::from(self.occupancy) * (CELL_SIZE / 255.) }
@@ -6138,10 +6149,11 @@ pub(crate) mod terrain_voxels {
     ) {
         with_grid(ctx, terrain_id, |grid| {
             if let Some(grid) = grid {
+                let slots = terrain_materials::QuerySlots::read(&ctx.borrow(), terrain_id);
                 for_each_cell_in_grid_aabb(grid, min, max, |cell, voxel| {
                     for (lo, hi, material) in voxel.layers(false) {
                         let height = |v: f64| (v * 255. / CELL_SIZE).round() as u8;
-                        visit(cell, material, height(lo), height(hi));
+                        visit(cell, voxel.query_material(&slots, material), height(lo), height(hi));
                     }
                     true
                 });
@@ -6228,10 +6240,11 @@ pub(crate) mod terrain_voxels {
             };
             let pad_min = [query_min[0] - 1e-6, query_min[1] - 1e-6, query_min[2] - 1e-6];
             let pad_max = [query_max[0] + 1e-6, query_max[1] + 1e-6, query_max[2] + 1e-6];
+            let slots = terrain_materials::QuerySlots::read(&ctx.borrow(), terrain_id);
             for_each_cell_in_grid_aabb(grid, pad_min, pad_max, |cell, voxel| {
                 for (lo, hi, material) in voxel.layers(ignore_water) {
                     let (center, half) = slab(cell, lo, hi);
-                    cells.push((center, half[1], material));
+                    cells.push((center, half[1], voxel.query_material(&slots, material)));
                 }
                 true
             });
@@ -6538,7 +6551,8 @@ pub(crate) mod terrain_voxels {
                             && outside < here
                             && best.is_none_or(|(bt, _, _)| t < bt)
                         {
-                            best = Some((t, n, material));
+                            let slots = terrain_materials::QuerySlots::read(&ctx.borrow(), terrain_id);
+                            best = Some((t, n, grid.cells[&cur].query_material(&slots, material)));
                         }
                     }
                 }

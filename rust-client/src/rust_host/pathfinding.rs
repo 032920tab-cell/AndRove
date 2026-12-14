@@ -1665,8 +1665,15 @@ impl NavWorld {
                     return Some(());
                 };
                 let materials = data.get("materials").and_then(Json::as_array);
-                let common_mat = data.get("material").and_then(material_name_from_json);
-                let common_cost = resolve_cost(costs, "", common_mat.as_deref());
+                let slots = super::geometry::terrain_materials::QuerySlots::read(world, id);
+                let cost = |value: &Json| {
+                    let code = value["$enum"]["value"].as_i64().or_else(|| value.as_i64());
+                    let name = code.and_then(|n| material_names().get(&slots.snapshot_code(n)))
+                        .map(String::as_str).or_else(|| value["$enum"]["name"].as_str());
+                    if name == Some("Air") { return None; }
+                    Some(resolve_cost(costs, "", name))
+                };
+                let common_cost = cost(&data["material"]);
 
                 // Restrict index ranges to expanded_bounds so large voxel grids stay O(local).
                 let ix0 = (((expanded_bounds.low[0] - origin[0]) / cell_size[0]).floor().max(0.0)
@@ -1694,13 +1701,9 @@ impl NavWorld {
                         let flat = (ix * sy + iy) * sz + iz;
                         if occ[flat].as_bool() != Some(true) { return None; }
                         let Some(value) = materials.and_then(|m| m.get(flat)) else {
-                            return Some(common_cost);
+                            return common_cost;
                         };
-                        let name = value["$enum"]["name"].as_str().or_else(|| {
-                            let code = value["$enum"]["value"].as_i64().or_else(|| value.as_i64())?;
-                            material_names().get(&code).map(String::as_str)
-                        });
-                        Some(resolve_cost(costs, "", name))
+                        cost(value)
                     },
                     solids,
                 )?;
