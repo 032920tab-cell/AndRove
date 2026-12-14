@@ -54,6 +54,47 @@ impl headless_luau::rust_host::client_data::Provider for LocalCatalog {
 }
 
 #[test]
+fn catalog_provider_resolves_items_pages_and_recommendations() {
+    let mut world = snapshot();
+    world["client_api"].as_object_mut().unwrap().remove("items");
+    let mut vm = Runtime::new(world, 32).unwrap();
+    let data = json!({
+        "items":{
+            "2":{"id":2,"itemType":"Asset","assetType":8,"name":"Cap","Owned":true,"isEditable":true},
+            "4":{"Id":5},"6":{"Id":6,"ItemType":"Bundle"}
+        },
+        "bundles":{"3":{"Id":3,"Name":"Set"}},
+        "bundlesByAsset":{"2":[3,999,{"id":7}]},
+        "recommendedBundles":{"3":[{"id":7}]},
+        "recommendedAssets":{"Hat":{"0":[{"id":9}],"2":[{"id":8}]}}
+    });
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(data)))).unwrap();
+    run(&mut vm, r#"
+        local a=game:GetService("AvatarEditorService")
+        local kind=Enum.AvatarItemType.Asset
+        local item=a:GetItemDetailsAsync(2,kind)
+        assert(item.Name=="Cap" and item.AssetType=="Hat" and item.Owned==nil and item.IsEditable==nil)
+        assert(not pcall(a.GetItemDetailsAsync,a,4,kind))
+        assert(not pcall(a.GetItemDetailsAsync,a,6,kind))
+        local rows=a:GetBatchItemDetailsAsync({2,999,2},kind)
+        assert(#rows==2 and rows[1].Id==2 and rows[2].Id==2 and rows[1]~=rows[2])
+        assert(game:GetService("AssetService"):GetBundleDetailsAsync(3).Name=="Set")
+        local page=a:GetBundlesByAssetIdAsync(2,10):GetCurrentPage()
+        assert(#page==2 and page[1].Name=="Set" and page[2].Id==7)
+        assert(a:GetRecommendedBundlesAsync(3)[1].Id==7)
+        assert(a:GetRecommendedAssetsAsync(Enum.AvatarAssetType.Hat,2)[1].Id==8)
+        assert(a:GetRecommendedAssetsAsync(Enum.AvatarAssetType.Hat,99)[1].Id==9)
+    "#);
+    vm.patch_client_data(json!({"items":{},"bundles":{},"recommendedAssets":{}})).unwrap();
+    run(&mut vm, r#"
+        local a=game:GetService("AvatarEditorService")
+        assert(#a:GetBatchItemDetailsAsync({2},Enum.AvatarItemType.Asset)==0)
+        assert(#a:GetBundlesByAssetIdAsync(2,10):GetCurrentPage()==1)
+        assert(#a:GetRecommendedAssetsAsync(Enum.AvatarAssetType.Hat,2)==0)
+    "#);
+}
+
+#[test]
 fn avatar_provider_drives_descriptions_rigs_and_outfit_details() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     let data = json!({

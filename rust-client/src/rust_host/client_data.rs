@@ -21,9 +21,17 @@ pub trait Provider: 'static {
     /// for a relatedGroups page, or just the group ID for a full array.
     /// `appearance` takes a user ID and returns an avatar record;
     /// `outfitAvatar` takes an outfit ID and accepts a record or outfitModel wrapper.
+    /// `items` and `bundles` take decimal IDs. `bundlesByAsset` returns
+    /// bundle IDs or rows for an asset ID. `recommendedBundles` takes a
+    /// bundle ID; `recommendedAssets` takes a type name and context ID
+    /// ("0" for defaults). Both return arrays of public catalog rows.
     fn lookup(&self, query: Query<'_>) -> Option<Value>;
 }
 struct Installed(Box<dyn Provider>);
+
+pub(super) fn installed(lua: &Lua) -> bool {
+    lua.app_data_ref::<Installed>().is_some()
+}
 
 pub(super) fn lookup(
     lua: &Lua,
@@ -50,6 +58,11 @@ pub(super) fn lookup(
         | "outfits"
         | "appearance"
         | "outfitAvatar"
+        | "items"
+        | "bundles"
+        | "bundlesByAsset"
+        | "recommendedBundles"
+        | "recommendedAssets"
         | "headShapes"
         | "badges"
         | "badgeInfo"
