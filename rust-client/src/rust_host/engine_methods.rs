@@ -246,7 +246,6 @@ pub(super) fn install(ctx: &WorldRef) {
                     "StartVideoCaptureAsync",
                     "StopVideoCapture",
                     "TakeScreenshotCaptureAsync",
-                    "UploadCaptureAsync",
                 ],
             ),
             (
@@ -261,6 +260,20 @@ pub(super) fn install(ctx: &WorldRef) {
             ),
             ("RenderingTest", &["RenderdocTriggerCapture"]),
         ],
+    );
+    world::register_class_keyed_getter(
+        ctx,
+        "CaptureService",
+        "UploadCaptureAsync",
+        |lua, ctx, _, key| {
+            yielding(
+                lua,
+                ctx,
+                "CaptureService",
+                key,
+                library(lua, ctx, "Rove.Captures", include_str!("captures.luau"))?,
+            )
+        },
     );
     interaction::install(ctx);
     local_methods(
@@ -845,6 +858,11 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
                 super::editable::snapshot(lua, &w, ui, limit, uri)
             }
         })?,
+        if slot == "Rove.Captures" {
+            Some(super::capture_host::binding(lua, ctx)?)
+        } else {
+            None
+        },
     ))?;
     lua.set_named_registry_value(slot, &table)?;
     Ok(table)

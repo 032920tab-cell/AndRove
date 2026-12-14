@@ -20,6 +20,7 @@ pub(crate) mod attribute_events;
 pub(crate) mod property_events;
 pub mod bindables;
 pub mod camera;
+pub mod capture_host;
 pub mod cframe;
 pub(crate) mod collection_events;
 mod core_scripts;

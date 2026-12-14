@@ -98,6 +98,16 @@ const IMAGES: &str = "Rove.Capture.Images";
 // between collections. Content explicitly requested by callers owns its copy
 // of the reference, and remains readable after the capture rolls off.
 struct Frame(Option<Object>);
+pub(in crate::rust_host) fn retain_frame(frame: &mlua::AnyUserData) -> Result<Object> {
+    frame
+        .borrow::<Frame>()?
+        .0
+        .clone()
+        .ok_or_else(|| err("Capture expired"))
+}
+pub(in crate::rust_host) fn copy_frame(image: &Object) -> Result<(usize, usize, Vec<u8>)> {
+    Image(image.clone()).read(|pixels| Ok((pixels.w, pixels.h, pixels.data.clone())))
+}
 impl mlua::UserData for Frame {
     fn add_methods<M: mlua::UserDataMethods<Self>>(m: &mut M) {
         m.add_method_mut("Release", |_, frame, ()| {

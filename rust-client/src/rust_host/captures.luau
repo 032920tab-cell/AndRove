@@ -1,6 +1,6 @@
 -- Bounded in-memory captures of this DataModel only. Never reads the host's
 -- display, files, gallery, microphone or other applications.
-local fire,_,owned,state,object,read,emit,makePages,running,_,snapshot=...
+local fire,_,owned,state,object,read,emit,makePages,running,_,snapshot,review=...
 local M={}
 local function storage()
     local state=state(game)
@@ -179,16 +179,34 @@ function M.ReadCapturesFromGalleryAsync(_,filter,all)
     pages=makePages(page)
     return status.Success,pages
 end
-local function upload(c)
+local function upload(c,wait)
     local result=Enum.UploadCaptureResult
     if not permitted() then return result.NeedPermission end
     local row=find(c)
     if not row or not storage().gallery[row.uri] then return result.CaptureNotInGallery end
-    return result.IneligibleCapture
+    if wait and (not task or not coroutine.isyieldable()) then
+        return result.UploadFailed
+    end
+    local status,handle=review(row.image or row.video)
+    return result[status],handle
 end
-function M.StartUploadCaptureAsync(_,c) return upload(c),"" end
-function M.UploadCaptureAsync(_,c) return upload(c),0 end
-function M.CheckUploadCaptureStatusAsync() return Enum.UploadCaptureResult.UploadFailed,0 end
+function M.StartUploadCaptureAsync(_,c)
+    local result,handle=upload(c,false)
+    return result,handle or ""
+end
+function M.CheckUploadCaptureStatusAsync(_,handle)
+    local status,_,id=review(handle)
+    return Enum.UploadCaptureResult[status],id
+end
+function M.UploadCaptureAsync(service,c)
+    local result,handle=upload(c,true)
+    if not handle then return result,0 end
+    repeat
+        task.wait(0.1)
+        local status,id=M.CheckUploadCaptureStatusAsync(service,handle)
+        if status~=Enum.UploadCaptureResult.UploadPending then return status,id end
+    until false
+end
 function M.GetDeviceInfo() return read("captureDevice") or {DeviceType="Headless",VideoSupported=true} end
 function M.InternalCheckPlayabilityAsync(_,universe)
     return read("playable",universe)==true or (universe>0 and universe==game.GameId)

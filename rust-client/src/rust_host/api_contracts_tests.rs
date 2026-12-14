@@ -840,3 +840,141 @@ fn speech_clip_wires_share_samples_across_analyzer_recorder_and_waveform() -> Re
     tick(&lua, &s);
     lua.load("assert(replaySamples[1]==.125 and replaySamples[2]==.125 and replaySamples[3]==0 and replaySamples[4]==0)").exec()
 }
+
+#[test]
+fn saved_capture_review_needs_consent_and_reports_only_host_results() -> Result<()> {
+    use crate::rust_host::{capture_host as host, scheduler};
+    use std::time::{Duration, Instant};
+    let (lua, w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    host::enable(&lua, &w);
+    lua.load(r#"
+        local gui=game.Players.LocalPlayer.PlayerGui.Main
+        gui.IgnoreGuiInset=true
+        local layer=Instance.new("Frame",gui)
+        layer.Size=UDim2.fromScale(1,1)
+        layer.BackgroundColor3=Color3.new(0,0,1)
+        c=game:GetService("CaptureService")
+        r=Enum.UploadCaptureResult
+        c:TakeScreenshotCaptureAsync(function(_,v) shot=v end,{UICaptureMode=Enum.UICaptureMode.All})
+    "#).exec()?;
+    tick(&lua, &s);
+    lua.load("assert(c:StartUploadCaptureAsync(shot)==r.NeedPermission)")
+        .exec()?;
+    assert!(host::take(&lua)?.is_none());
+    w.borrow_mut().snapshot["client_api"] = json!({"localGalleryAccess":true});
+    lua.load(
+        r#"
+        assert(c:StartUploadCaptureAsync(shot)==r.CaptureNotInGallery)
+        c:PromptSaveCapturesToGallery({shot},function()end)
+        status,handle=c:StartUploadCaptureAsync(shot)
+        assert(status==r.Success and #handle>0)
+        assert(c:CheckUploadCaptureStatusAsync(handle.."x")==r.UploadFailed)
+        local pending,id=c:CheckUploadCaptureStatusAsync(handle)
+        assert(pending==r.UploadPending and id==0)
+        assert(not pcall(c.UploadCaptureAsync,workspace,shot))
+    "#,
+    )
+    .exec()?;
+    let request = host::take(&lua)?.expect("queued screenshot");
+    assert!(host::take(&lua)?.is_none());
+    assert_eq!(request.capture.duration, None);
+    assert_eq!(request.capture.frames.len(), 1);
+    let frame = &request.capture.frames[0];
+    assert_eq!((frame.width, frame.height), (800, 600));
+    let pixel = 4 * (frame.width * 80 + 80);
+    assert_eq!(&frame.rgba[pixel..pixel + 4], &[0, 0, 255, 255]);
+    assert!(request.complete(host::Outcome::Published(456123)));
+    lua.load(
+        r#"
+        for _=1,2 do
+            local ok,id=c:CheckUploadCaptureStatusAsync(handle)
+            assert(ok==r.Success and id==456123)
+        end
+        c:StartVideoCaptureAsync(function(_,v) movie=v end)
+    "#,
+    )
+    .exec()?;
+    crate::rust_host::playback::step(&lua, &w, 0.3)?;
+    lua.load("c:StopVideoCapture()").exec()?;
+    tick(&lua, &s);
+    lua.load(
+        r#"
+        c:PromptSaveCapturesToGallery({movie},function()end)
+        task.spawn(function()
+            status2,asset2=c:UploadCaptureAsync(movie)
+        end)
+    "#,
+    )
+    .exec()?;
+    tick(&lua, &s);
+    lua.load("assert(status2==nil)").exec()?;
+    let request = host::take(&lua)?.expect("waiting on video");
+    assert_eq!(request.capture.duration, Some(0.3));
+    assert_eq!(request.capture.frames.len(), 2);
+    assert_eq!(request.capture.frames[1].time, 0.3);
+    assert_eq!(request.capture.frames[1].width, 160);
+    assert!(request.complete(host::Outcome::Moderated));
+    let report = scheduler::step(
+        &lua,
+        &s,
+        Instant::now() + Duration::from_secs(1),
+        Duration::from_millis(60),
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    lua.load("assert(status2==r.CaptureModerated and asset2==0)")
+        .exec()
+}
+
+#[test]
+fn saved_capture_review_backpressure_revocation_and_cancellation() -> Result<()> {
+    use crate::rust_host::capture_host as host;
+    let (lua, w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    w.borrow_mut().snapshot["client_api"] = json!({"localGalleryAccess":true});
+    host::enable(&lua, &w);
+    lua.load(
+        r#"
+        c=game:GetService("CaptureService")
+        r=Enum.UploadCaptureResult
+        c:TakeScreenshotCaptureAsync(function(_,v) shot=v end)
+    "#,
+    )
+    .exec()?;
+    tick(&lua, &s);
+    lua.load(
+        r#"
+        c:PromptSaveCapturesToGallery({shot},function()end)
+        open={}
+        for i=1,4 do
+            local status,id=c:StartUploadCaptureAsync(shot)
+            assert(status==r.Success and id~="")
+            open[i]=id
+        end
+        local status,id=c:StartUploadCaptureAsync(shot)
+        assert(status==r.UploadQuotaReached and id=="")
+    "#,
+    )
+    .exec()?;
+    drop(host::take(&lua)?.unwrap());
+    host::take(&lua)?
+        .unwrap()
+        .complete(host::Outcome::Published(0));
+    lua.load(
+        r#"
+        for i=1,2 do assert(c:CheckUploadCaptureStatusAsync(open[i])==r.UploadFailed) end
+        assert(c:CheckUploadCaptureStatusAsync(open[3])==r.UploadPending)
+    "#,
+    )
+    .exec()?;
+    let abandoned = host::take(&lua)?.unwrap();
+    w.borrow_mut().snapshot["client_api"]["localGalleryAccess"] = json!(false);
+    assert!(host::take(&lua)?.is_none());
+    assert!(!abandoned.complete(host::Outcome::Published(3)));
+    w.borrow_mut().snapshot["client_api"]["localGalleryAccess"] = json!(true);
+    lua.load("for i=3,4 do assert(c:CheckUploadCaptureStatusAsync(open[i])==r.NeedPermission) end")
+        .exec()?;
+    host::disable(&lua);
+    lua.load("assert(c:StartUploadCaptureAsync(shot)==r.IneligibleCapture)")
+        .exec()
+}
