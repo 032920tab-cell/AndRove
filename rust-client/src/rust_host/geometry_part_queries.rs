@@ -882,11 +882,44 @@ fn sweep_pieces(
 /// loads these only after a broad-phase hit and drops them on part edits.
 pub(in crate::rust_host) struct FixedGeometry(Body);
 impl FixedGeometry {
-    pub(in crate::rust_host) fn camera_mesh(ctx: &WorldRef, id: &str, work: &mut usize)
+    pub(in crate::rust_host) fn query_mesh(ctx: &WorldRef, id: &str, work: &mut usize)
         -> mlua::Result<Option<Self>> {
         if !moving_mesh(&ctx.borrow(), id) { return Ok(None); }
         let body = Body::load(ctx, id, None, None, work)?;
         Ok((!matches!(body.geometry, Geometry::Primitive(_))).then_some(Self(body)))
+    }
+
+    pub(in crate::rust_host) fn navigation_pieces(&self)
+        -> impl ExactSizeIterator<Item=(V3,V3,Option<[V3;3]>)> + '_ {
+        (0..self.0.piece_count()).map(|i| {
+            let piece = self.0.piece(i);
+            let bounds = piece.bounds();
+            let triangle = match piece { Piece::Triangle(t) => Some(t), _ => None };
+            (bounds.low, bounds.high, triangle)
+        })
+    }
+
+    pub(in crate::rust_host) fn hull_column(&self, index: usize, x:f64, z:f64) -> Option<(f64,f64)> {
+        let piece = self.0.piece(index);
+        let bounds = self.0.bounds;
+        let extent = bounds.high[1] - bounds.low[1] + 2.;
+        let cast = |y, sign| {
+            let center = [x,y,z];
+            let point = Body::primitive(CFrameValue::new(center,IDENTITY_ROT),[0.;3],0);
+            let motion = Motion { center, direction:[0.,sign,0.], length:extent, gradient:0., margin:0. };
+            let hit = sweep_pair(point.piece(0),piece,motion,extent,&mut 0).ok()??;
+            Some(y + sign*hit.distance)
+        };
+        Some((cast(bounds.low[1]-1.,1.)?,cast(bounds.high[1]+1.,-1.)?))
+    }
+
+    pub(in crate::rust_host) fn hull_clearance_blocked(&self, index:usize, x:f64,z:f64,
+        radius:f64, low:f64, high:f64) -> bool {
+        // Primitive cylinders extend along local X. Rotate X onto world Y.
+        let frame = CFrameValue::new([x,(low+high)*0.5,z],[0.,-1.,0.,1.,0.,0.,0.,0.,1.]);
+        let agent = Body::primitive(frame,[(high-low)*0.5,radius,radius],2);
+        piece_distance(agent.piece(0),self.0.piece(index),&mut 0)
+            .map_or(true, |d| d <= CONTACT_EPS)
     }
 
     pub(in crate::rust_host) fn camera_distance(&self, origin: V3, direction: V3,

@@ -459,6 +459,10 @@ impl Bounds {
 
 #[derive(Clone)]
 enum ShapeGeometry {
+    Hull {
+        mesh: std::rc::Rc<super::geometry::FixedGeometry>,
+        index: usize,
+    },
     AxisAlignedYBox {
         center: [f64; 3],
         rot_xz: [f64; 4], // [r00, r02, r20, r22] mapping local (x, z) <-> world (x, z)
@@ -793,6 +797,7 @@ impl ShapeGeometry {
     /// Exact vertical interval `[y_bottom, y_top]` where `(x, *, z)` lies inside this shape.
     fn vertical_span_at(&self, x: f64, z: f64) -> Option<(f64, f64)> {
         match self {
+            Self::Hull { mesh, index } => mesh.hull_column(*index,x,z),
             Self::AxisAlignedYBox {
                 center,
                 rot_xz,
@@ -947,6 +952,7 @@ impl ShapeGeometry {
             return false;
         }
         match self {
+            Self::Hull { mesh, index } => mesh.hull_clearance_blocked(*index,cx,cz,radius,y_lo,y_hi),
             Self::AxisAlignedYBox {
                 center,
                 rot_xz,
@@ -1362,6 +1368,7 @@ impl NavWorld {
         let mut character_memo: HashMap<String, bool> = HashMap::new();
 
         let rows = super::geometry::RayCache::navigation_rows(&world);
+        let mut mesh_work = 0;
         for id in rows.navigation_candidates(expanded_bounds.low, expanded_bounds.high) {
             if solids.len() >= MAX_OBSTACLES_IN_QUERY {
                 break;
@@ -1456,21 +1463,7 @@ impl NavWorld {
                 continue;
             }
 
-            let shape = if cls == "Part" {
-                read_prop_non_materializing(&world, id, cls, "Shape")
-                    .and_then(|v| {
-                        v.get("$enum")
-                            .and_then(|e| e.get("value"))
-                            .and_then(Json::as_i64)
-                    })
-                    .unwrap_or(1)
-            } else {
-                match cls {
-                    "WedgePart" => 3,
-                    "CornerWedgePart" => 4,
-                    _ => 1,
-                }
-            };
+            let shape = super::geometry::simulation_shape(&world,id) as i64;
 
             let (bounds, geom) = build_shape_geometry(frame, half, shape);
             if !bounds.overlaps(&expanded_bounds) {
@@ -1485,6 +1478,32 @@ impl NavWorld {
                 .unwrap_or_default();
             let cost_mult = resolve_cost(&params.costs, &label, mat_name.as_deref());
 
+            if super::geometry::fixed_mesh(&world,id) {
+                if let Ok(Some(mesh)) = super::geometry::FixedGeometry::query_mesh(ctx,id,&mut mesh_work) {
+                    let mesh = std::rc::Rc::new(mesh);
+                    let zone = pass_through || !can_collide;
+                    if zone && label.is_empty() && cost_mult == 1. { continue; }
+                    let remaining = MAX_OBSTACLES_IN_QUERY - if zone { zones.len() } else { solids.len() };
+                    // Never truncate an obstacle halfway through a wall.
+                    // Retain its conservative box if the pieces cannot fit.
+                    if mesh.navigation_pieces().len() <= remaining {
+                        for (index,(low,high,triangle)) in mesh.navigation_pieces().enumerate() {
+                            let bounds = Bounds { low,high };
+                            if !bounds.overlaps(&expanded_bounds) { continue; }
+                            let geom = match triangle {
+                                Some(pts) => ShapeGeometry::Triangle { pts },
+                                None => ShapeGeometry::Hull { mesh:mesh.clone(),index },
+                            };
+                            if zone {
+                                zones.push(ModifierZone { bounds,geom,cost_mult,label:label.clone() });
+                            } else {
+                                solids.push(SolidObstacle { bounds,geom,cost_mult,label:label.clone(),is_truss:false });
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
             if pass_through || !can_collide {
                 if (!label.is_empty() || cost_mult != 1.0) && zones.len() < MAX_OBSTACLES_IN_QUERY {
                     zones.push(ModifierZone {

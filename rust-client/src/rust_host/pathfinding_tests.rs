@@ -50,6 +50,62 @@ fn setup() -> (Lua, WorldRef, Rc<RefCell<Scheduler>>) {
 }
 
 #[test]
+fn mesh_door_clearance_follows_agent_size_and_pose() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local g=game:GetService("GeometryService")
+        local pfs=game:GetService("PathfindingService")
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=Vector3.new(24,1,40)
+        floor.Position=Vector3.new(0,-.5,0)
+        local model=Instance.new("Model")
+        local function block(size,pos)
+            local p=Instance.new("Part",model)
+            p.Anchored=true
+            p.Size=size
+            p.Position=pos
+        end
+        for _,side in {-1,1} do
+            block(Vector3.new(16,14,4),Vector3.new(side*11,7,0))
+        end
+        block(Vector3.new(6,8,4),Vector3.new(0,10,0))
+        local door=g:BakeToMeshAsync(model)
+        door.Anchored=true
+        door.Parent=workspace
+        local function route(radius,height)
+            local path=pfs:CreatePath({AgentRadius=radius,AgentHeight=height,AgentCanJump=false})
+            path:ComputeAsync(Vector3.new(0,2,-15),Vector3.new(0,2,15))
+            return path
+        end
+        local path=route(1,5)
+        assert(path.Status==Enum.PathStatus.Success,"open doorway")
+        assert(path:CheckOcclusionAsync(1)==-1)
+        assert(route(4,5).Status==Enum.PathStatus.NoPath,"too wide")
+        assert(route(1,8).Status==Enum.PathStatus.NoPath,"too tall")
+        door.Position+=Vector3.xAxis*6
+        assert(path:CheckOcclusionAsync(1)~=-1,"shifted wall")
+        assert(route(1,5).Status==Enum.PathStatus.Success,"shifted opening")
+        door:Destroy()
+        local hull=g:BakeToMeshAsync(model,{CollisionFidelity=Enum.CollisionFidelity.Hull})
+        hull.Anchored=true
+        hull.Parent=workspace
+        assert(route(1,5).Status==Enum.PathStatus.NoPath,"convex hull closes the gap")
+        hull:Destroy()
+        floor:Destroy()
+        local bridge=Instance.new("Part")
+        bridge.Size=Vector3.new(10,2,40)
+        local deck=g:BakeToMeshAsync(bridge,{CollisionFidelity=Enum.CollisionFidelity.Hull})
+        deck.Anchored=true
+        deck.Position=Vector3.new(0,-1,0)
+        deck.Parent=workspace
+        local crossing=route(1,5)
+        assert(crossing.Status==Enum.PathStatus.Success,"convex bridge")
+        for _,wp in crossing:GetWaypoints() do assert(math.abs(wp.Position.Y)<.01,"deck height") end
+    "#).exec()
+}
+
+#[test]
 fn create_path_validates_parameters_and_exposes_readonly_members() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(

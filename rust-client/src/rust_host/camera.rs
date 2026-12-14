@@ -2397,7 +2397,7 @@ fn get_parts_obscuring_target(
             }
             let shape = read_part_shape_fast(&w, part_id, kind);
             let mesh = if kind == CamPartKind::Mesh {
-                super::geometry::FixedGeometry::camera_mesh(ctx, part_id, &mut mesh_work)?
+                super::geometry::FixedGeometry::query_mesh(ctx, part_id, &mut mesh_work)?
             } else {
                 None
             };
@@ -2535,7 +2535,7 @@ fn get_largest_cutoff_distance(
                 mul_transpose(rot, unit_dir)
             };
             let mesh = if kind == CamPartKind::Mesh {
-                super::geometry::FixedGeometry::camera_mesh(ctx, part_id, &mut mesh_work)?
+                super::geometry::FixedGeometry::query_mesh(ctx, part_id, &mut mesh_work)?
             } else {
                 None
             };
