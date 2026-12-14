@@ -606,9 +606,11 @@ where
     M: Fn([f64; 3]) -> [f64; 3],
 {
     let identity = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
-    let cells = voxel_grid_cells(data, ignore_water, work)?;
+    let cells = voxel_grid_cells(data, ignore_water, None, work)?;
     let mut best: Option<(ConvexHit, Option<Json>)> = None;
-    for (center, half, material) in cells {
+    for cell in cells {
+        let (center, half, material) = cell?;
+        let material = material.map(|m| json!({"$enum":{"type":"Material","value":m}}));
         let hit = cast_convex(
             direction,
             best.as_ref().map_or(limit, |(hit, _)| hit.distance),
@@ -648,62 +650,12 @@ fn ray_voxel_grid(
     ignore_water: bool,
     work: &mut usize,
 ) -> mlua::Result<Option<(f64, [f64; 3], Json)>> {
-    let vector = |key: &str| -> mlua::Result<[f64; 3]> {
-        let a = data
-            .get(key)
-            .and_then(Json::as_array)
-            .filter(|a| a.len() == 3)
-            .ok_or_else(|| err("ray query requires three geometry components"))?;
-        let mut v = [0.; 3];
-        for i in 0..3 {
-            v[i] = a[i]
-                .as_f64()
-                .ok_or_else(|| err("ray query geometry must be numeric"))?;
-            if !v[i].is_finite() || v[i].abs() > f32::MAX as f64 {
-                return Err(err("ray query geometry must fit finite Vector3"));
-            }
-        }
-        Ok(v)
-    };
-    let base = vector("origin")?;
-    let cell = vector("cell_size")?;
-    if cell.iter().any(|x| *x <= 0.) {
-        return Err(err("voxel dimensions are invalid"));
-    }
-    let dims = data
-        .get("dimensions")
-        .and_then(Json::as_array)
-        .filter(|a| a.len() == 3)
-        .ok_or_else(|| err("voxel grid shape is invalid"))?;
-    let mut shape = [0usize; 3];
-    let mut count = 1usize;
-    for i in 0..3 {
-        shape[i] = dims[i]
-            .as_u64()
-            .filter(|n| *n > 0 && *n <= 1_000_000)
-            .ok_or_else(|| err("voxel dimensions are invalid"))? as usize;
-        count = count
-            .checked_mul(shape[i])
-            .filter(|n| *n <= 1_000_000)
-            .ok_or_else(|| err("voxel count limit exceeded"))?
-    }
-    let occupancy = data
-        .get("occupancy")
-        .and_then(Json::as_array)
-        .filter(|a| a.len() == count)
-        .ok_or_else(|| err("voxel occupancy length differs from dimensions"))?;
-    let materials = data.get("materials").and_then(Json::as_array);
-    if materials.is_some_and(|a| a.len() != count) {
-        return Err(err("voxel material count differs from dimensions"));
-    }
+    let grid = snapshot_grid(data)?;
+    let indices = query_indices(&grid, Some(WorldAabb::from_ray(o, d, limit)), work)?;
+    let SnapshotGrid { origin: base, cell_size: cell, shape, occupancy, materials } = grid;
     let common = data.get("material");
-    *work = (*work).saturating_add(count);
-    if *work > 1_000_000 {
-        return Err(err("ray query geometry work limit exceeded"));
-    }
     let frame = CFrameValue::new([0.; 3], IDENTITY_ROT);
-    let half = [cell[0] * 0.5, cell[1] * 0.5, cell[2] * 0.5];
-    // 0 empty, 1 water (unless IgnoreWater), 2 solid; see terrain_ray_class.
+    let half = cell.map(|v| v * 0.5);
     let class_at = |c: [i64; 3]| -> u8 {
         if (0..3).any(|k| c[k] < 0 || c[k] >= shape[k] as i64) {
             return 0;
@@ -717,6 +669,7 @@ fn ray_voxel_grid(
             .or(common)
             .and_then(|v| material_value(v).ok());
         match mat {
+            Some(1792) => 0,
             Some(2048) if ignore_water => 0,
             Some(2048) => 1,
             _ => 2,
@@ -725,7 +678,7 @@ fn ray_voxel_grid(
     let mut cur_limit = limit;
     let mut ray_aabb = WorldAabb::from_ray(o, d, cur_limit);
     let mut best: Option<(f64, [f64; 3], Json)> = None;
-    for i in 0..count {
+    for i in indices {
         let occupied = occupancy[i]
             .as_bool()
             .ok_or_else(|| err("voxel occupancy must be boolean"))?;
@@ -737,7 +690,7 @@ fn ray_voxel_grid(
             return Err(err("terrain material data is unavailable for IgnoreWater"));
         }
         let mat = raw.map(material_value).transpose()?;
-        if ignore_water && mat == Some(2048) {
+        if mat == Some(1792) || (ignore_water && mat == Some(2048)) {
             continue;
         }
         let xyz = [
@@ -780,6 +733,20 @@ fn ray_voxel_grid(
     }
     Ok(best)
 }
+// Avoid deep-copying the occupancy and material arrays per query.
+// Projected nodes may still require the ordinary property decoder.
+fn terrain_geometry<'a>(w: &'a world::World, id: &str) -> mlua::Result<std::borrow::Cow<'a, Json>> {
+    use std::borrow::Cow;
+    if let Some(data) = w.nodes.get(id).and_then(|n| {
+        n.local_overrides.get("CollisionGeometry").or_else(|| n.properties.get("CollisionGeometry"))
+    }) {
+        if data.get("kind").and_then(Json::as_str) == Some("voxel_grid") {
+            return Ok(Cow::Borrowed(data));
+        }
+    }
+    world::get_property_from_world(w, id, "CollisionGeometry").map(Cow::Owned)
+}
+
 struct SnapshotGrid<'a> {
     origin: [f64;3],
     cell_size: [f64;3],
@@ -859,55 +826,62 @@ pub(super) fn terrain_snapshot_boxes(
         }, limit, &mut emit).is_some()
 }
 
-fn voxel_grid_cells(
-    data: &Json,
-    ignore_water: bool,
-    work: &mut usize,
-) -> mlua::Result<Vec<([f64; 3], [f64; 3], Option<Json>)>> {
-    let SnapshotGrid { origin, cell_size, shape, occupancy, materials } = snapshot_grid(data)?;
-    let count = occupancy.len();
-    *work = (*work).saturating_add(count);
+// Closed bounds: a cast exactly on a grid plane can touch either neighbor.
+fn query_indices(g: &SnapshotGrid<'_>, bounds: Option<WorldAabb>, work: &mut usize)
+    -> mlua::Result<impl Iterator<Item = usize>>
+{
+    let shape = g.shape;
+    let [xs, ys, zs]: [_; 3] = std::array::from_fn(|i| {
+        let Some(b) = bounds else { return 0..shape[i] };
+        let index = |v: f64| (v - g.origin[i]) / g.cell_size[i];
+        let first = (index(b.low[i]).ceil() - 1.) as usize;
+        let end = (index(b.high[i]).floor() + 1.) as usize;
+        first.min(shape[i])..end.min(shape[i])
+    });
+    let count = xs.len() * ys.len() * zs.len();
+    *work = work.saturating_add(count);
     if *work > 1_000_000 {
         return Err(err("ray query geometry work limit exceeded"));
     }
+    let rows = if count == 0 { 0..0 } else { xs };
+    Ok(rows.flat_map(move |x| {
+        let zs = zs.clone();
+        ys.clone().flat_map(move |y| {
+            let start = (x * shape[1] + y) * shape[2];
+            zs.clone().map(move |z| start + z)
+        })
+    }))
+}
+
+fn voxel_grid_cells<'a>(
+    data: &'a Json,
+    ignore_water: bool,
+    bounds: Option<WorldAabb>,
+    work: &mut usize,
+) -> mlua::Result<impl Iterator<Item = mlua::Result<([f64; 3], [f64; 3], Option<i64>)>> + 'a> {
+    let grid = snapshot_grid(data)?;
+    let indices = query_indices(&grid, bounds, work)?;
+    let SnapshotGrid { origin, cell_size, shape, occupancy, materials } = grid;
     let common = data.get("material");
-    let half = [cell_size[0] * 0.5, cell_size[1] * 0.5, cell_size[2] * 0.5];
-    let mut cells = Vec::new();
-    for (index, occupancy) in occupancy.iter().enumerate() {
-        if !occupancy
-            .as_bool()
-            .ok_or_else(|| err("voxel occupancy must be boolean"))?
-        {
-            continue;
+    let half = cell_size.map(|v| v * 0.5);
+    Ok(indices.filter_map(move |index| {
+        match occupancy[index].as_bool() {
+            Some(false) => return None,
+            None => return Some(Err(err("voxel occupancy must be boolean"))),
+            Some(true) => {}
         }
         let raw = materials.and_then(|values| values.get(index)).or(common);
-        let material = raw.map(material_value).transpose()?;
-        if ignore_water && material.is_none() {
-            return Err(err("terrain material data is unavailable for IgnoreWater"));
-        }
-        if ignore_water && material == Some(2048) {
-            continue;
-        }
-        let xyz = [
-            index / (shape[1] * shape[2]),
-            (index / shape[2]) % shape[1],
-            index % shape[2],
-        ];
-        let center = [
-            origin[0] + cell_size[0] * (xyz[0] as f64 + 0.5),
-            origin[1] + cell_size[1] * (xyz[1] as f64 + 0.5),
-            origin[2] + cell_size[2] * (xyz[2] as f64 + 0.5),
-        ];
-        let material = raw.map(|value| {
-            if value.get("$enum").is_some() {
-                value.clone()
-            } else {
-                json!({"$enum":{"type":"Material","value":material.unwrap()}})
-            }
-        });
-        cells.push((center, half, material));
-    }
-    Ok(cells)
+        let material = match raw.map(material_value).transpose() {
+            Err(e) => return Some(Err(e)),
+            Ok(None) if ignore_water => return Some(Err(err("terrain material data is unavailable for IgnoreWater"))),
+            Ok(Some(1792)) => return None,
+            Ok(Some(2048)) if ignore_water => return None,
+            Ok(m) => m,
+        };
+        let xyz = [index / (shape[1] * shape[2]), (index / shape[2]) % shape[1], index % shape[2]];
+        let center = std::array::from_fn(|i| origin[i] + cell_size[i] * (xyz[i] as f64 + 0.5));
+        Some(Ok((center, half, material)))
+    }))
 }
 fn ray_box(
     origin: [f64; 3],
@@ -3049,7 +3023,7 @@ fn cast_ray_rows<'a>(
                         work,
                     )?;
                     let snap_limit = sparse_hit.as_ref().map_or(cur_limit, |(t, _, _)| *t);
-                    let snap_hit = match world::get_property_from_world(world, id, "CollisionGeometry")
+                    let snap_hit = match terrain_geometry(world, id)
                     {
                         Ok(data) => match data.get("kind").and_then(Json::as_str) {
                             Some("voxel_grid") => ray_voxel_grid(
@@ -6222,10 +6196,11 @@ pub(crate) mod terrain_voxels {
         if hit_sparse {
             return Ok(true);
         }
-        if let Ok(data) = world::get_property_from_world(world, terrain_id, "CollisionGeometry") {
+        if let Ok(data) = terrain_geometry(world, terrain_id) {
             if data.get("kind").and_then(Json::as_str) == Some("voxel_grid") {
                 let mut work = 0usize;
-                for (c, half, _) in voxel_grid_cells(&data, true, &mut work)? {
+                for cell in voxel_grid_cells(&data, true, Some(query_aabb), &mut work)? {
+                    let (c, half, _) = cell?;
                     if sphere_box_rot(center, eff_r_sq, c, &IDENTITY_ROT, true, half) {
                         return Ok(true);
                     }
@@ -6298,10 +6273,11 @@ pub(crate) mod terrain_voxels {
         if hit_sparse {
             return Ok(true);
         }
-        if let Ok(data) = world::get_property_from_world(world, terrain_id, "CollisionGeometry") {
+        if let Ok(data) = terrain_geometry(world, terrain_id) {
             if data.get("kind").and_then(Json::as_str) == Some("voxel_grid") {
                 let mut work = 0usize;
-                for (c, half, _) in voxel_grid_cells(&data, true, &mut work)? {
+                for cell in voxel_grid_cells(&data, true, Some(query_aabb), &mut work)? {
+                    let (c, half, _) = cell?;
                     let overlaps = if shape_is_identity {
                         (c[0] - shape.position[0]).abs() <= ah[0] + half[0]
                             && (c[1] - shape.position[1]).abs() <= ah[1] + half[1]
@@ -6329,10 +6305,11 @@ pub(crate) mod terrain_voxels {
         {
             return Ok(true);
         }
-        if let Ok(data) = world::get_property_from_world(world, terrain_id, "CollisionGeometry") {
+        if let Ok(data) = terrain_geometry(world, terrain_id) {
             if data.get("kind").and_then(Json::as_str) == Some("voxel_grid") {
                 let mut work = 0usize;
-                for (c, half, _) in voxel_grid_cells(&data, true, &mut work)? {
+                for cell in voxel_grid_cells(&data, true, Some(query_aabb), &mut work)? {
+                    let (c, half, _) = cell?;
                     if query_aabb.overlaps_center_extents(c, half) {
                         return Ok(true);
                     }

@@ -2011,11 +2011,7 @@ fn sweep_world(
                                     }
                                 }
                             }
-                            let data = match world::get_property_from_world(
-                                &world,
-                                candidate,
-                                "CollisionGeometry",
-                            ) {
+                            let data = match terrain_geometry(&world, candidate) {
                                 Ok(data) => data,
                                 Err(_)
                                     if !require_terrain_geometry
@@ -2031,9 +2027,10 @@ fn sweep_world(
                             };
                             match data.get("kind").and_then(Json::as_str) {
                                 Some("voxel_grid") => {
-                                    for (center, half, material) in
-                                        voxel_grid_cells(&data, cf.ignore_water, &mut work)?
+                                    for cell in
+                                        voxel_grid_cells(&data, cf.ignore_water, Some(swept_aabb), &mut work)?
                                     {
+                                        let (center, half, material) = cell?;
                                         if !swept_aabb.overlaps_center_extents(center, half) {
                                             continue;
                                         }
@@ -2049,6 +2046,7 @@ fn sweep_world(
                                                 let mat = material.ok_or_else(|| {
                                                     err("Terrain hit material is unavailable")
                                                 })?;
+                                                let mat = json!({"$enum":{"type":"Material","value":mat}});
                                                 cur_limit = hit.distance;
                                                 swept_aabb = source
                                                     .bounds

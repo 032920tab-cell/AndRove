@@ -2135,6 +2135,38 @@ fn raycast_starting_inside_terrain_skips_the_volume_it_starts_in() -> mlua::Resu
 }
 
 #[test]
+fn snapshot_query_work_is_local_and_air_never_blocks_casts() -> mlua::Result<()> {
+    let grid=json!({"origin":[-64,0,-64],"cell_size":[1,1,1],"dimensions":[128,8,128],
+        "occupancy":vec![true;131072],"material":896});
+    let mut work=0;
+    let hit=super::ray_voxel_grid(&grid,[0.,10.,0.],[0.,-1.,0.],4.,false,&mut work)?.unwrap();
+    assert_eq!(hit.0,2.);
+    assert_eq!(work,12,"short boundary ray work");
+    let bounds=super::WorldAabb{low:[-0.5,6.1,-0.5],high:[0.5,10.,0.5]};
+    let mut sweep_work=0;
+    let boxes=super::voxel_grid_cells(&grid,false,Some(bounds),&mut sweep_work)?
+        .collect::<mlua::Result<Vec<_>>>()?;
+    assert_eq!((sweep_work,boxes.len()),(8,8));
+    let (lua,_world)=spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{"kind":"voxel_grid","origin":[0,0,0],"cell_size":[4,4,4],
+            "dimensions":[1,3,1],"occupancy":[true,true,true],"materials":[896,2048,1792]}}
+    })]);
+    lua.load(r#"
+        local v,m=Vector3.new,Enum.Material
+        local p=RaycastParams.new()
+        local o,d=v(2,16,2),v(0,-20,0)
+        for _,ignore in {false,true} do
+            p.IgnoreWater=ignore
+            local expected=ignore and m.Rock or m.Water
+            assert(workspace:Raycast(o,d,p).Material==expected,"ray")
+            assert(workspace:Blockcast(CFrame.new(o),Vector3.one,d,p).Material==expected,"block")
+            assert(workspace:Spherecast(o,.5,d,p).Material==expected,"sphere")
+        end
+    "#).exec()
+}
+
+#[test]
 fn voxel_grid_ray_starting_inside_skips_the_volume_it_starts_in() {
     // 1 x 3 x 1 column of 2-stud cells: Grass y in [0, 4], Water y in [4, 6].
     let grass = json!({"$enum":{"type":"Material","value":256}});
