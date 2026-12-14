@@ -84,7 +84,7 @@ fn client_catalogs_respect_user_choices_and_missing_items() -> Result<()> {
         assert(a:GetFavoriteAsync(4,kind) and not a:GetFavoriteAsync(5,kind))
         assert(a:GetItemDetailsAsync(4,kind).Id==4 and not pcall(a.GetItemDetailsAsync,a,5,kind))
         assert(a:GetOutfitDetailsAsync(8).Name=="fit")
-        assert(a:GetHeadShapesAsync()[1].Name=="round")
+        assert(a:GetHeadShapesAsync()[1]=="round")
         assert(a:GetRecommendedAssetsAsync(Enum.AvatarAssetType.Hat)[1].Id==8)
         assert(a:GetRecommendedBundlesAsync(1)[1].Id==3)
     "#).exec()
@@ -582,4 +582,34 @@ fn sandbox_flag_distinguishes_offline_jobs_and_keeps_lookup_local() -> Result<()
     .exec()?;
     tick(&lua, &s);
     lua.load("assert(checked)").exec()
+}
+
+#[test]
+fn metadata_keeps_batch_positions_and_head_shapes_require_consent() -> Result<()> {
+    let (lua, w) = setup()?;
+    w.borrow_mut().snapshot["client_api"] = json!({
+        "headShapes":["round",{"Name":"square"}],
+        "audioMetadata":{"9":{"Title":"Cue","DurationInSeconds":2,"AudioSubType":"Music"},
+                         "13":{"Title":"Hit","AudioType":2},"18":{"AudioType":"Unknown"}}
+    });
+    lua.load(r#"
+        local a=game:GetService("AvatarEditorService")
+        assert(not pcall(a.GetHeadShapesAsync,a))
+        local rows=assets:GetAudioMetadataAsync({"rbxassetid://9",1,"9",13,18})
+        assert(#rows==5 and rows[1].AssetId=="9" and rows[1].Duration==2)
+        assert(rows[1].AudioType==Enum.AudioSubType.Music and rows[4].AudioType==Enum.AudioSubType.SoundEffect)
+        assert(rows[2].AssetId=="1" and rows[2].Title==nil and rows[5].AudioType==nil)
+        rows[1].Title="edited"
+        assert(rows[3].Title=="Cue")
+        assert(#assets:GetAudioMetadataAsync(table.create(30,1))==30)
+        assert(not pcall(assets.GetAudioMetadataAsync,assets,table.create(31,1)))
+    "#).exec()?;
+    w.borrow_mut().snapshot["client_api"]["inventoryAccess"] = json!(true);
+    lua.load(
+        r#"
+        local shapes=game:GetService("AvatarEditorService"):GetHeadShapesAsync()
+        assert(#shapes==2 and shapes[1]=="round" and shapes[2]=="square")
+    "#,
+    )
+    .exec()
 }

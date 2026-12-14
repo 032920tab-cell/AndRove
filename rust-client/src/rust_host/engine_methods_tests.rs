@@ -533,6 +533,7 @@ fn catalog_pages_filter_copy_and_guard_inventory() -> Result<()> {
         page:AdvanceToNextPageAsync()
         assert(page.IsFinished and page:GetCurrentPage()[1].Id==5)
         assert(not pcall(a.GetInventoryAsync,a,{Enum.AvatarAssetType.Hat}))
+        assert(not pcall(a.GetHeadShapesAsync,a))
         assert(game:GetService("GroupService"):GetAlliesAsync(456):GetCurrentPage()[1].Id==789)
         assert(game:GetService("InsertService"):GetFreeModelsAsync("plane",0)[1].Results[1].Id==44)
     "#,

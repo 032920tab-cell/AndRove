@@ -69,7 +69,15 @@ function M.GetFavoriteAsync(_,id,kind)
     inventory()
     return read("favorites",kind.Name,positive(id))==true
 end
-function M.GetHeadShapesAsync() return read("headShapes") or {} end
+function M.GetHeadShapesAsync()
+    inventory()
+    local shapes={}
+    for _,row in read("headShapes") or {} do
+        local name=if type(row)=="table" then row.Name else row
+        if type(name)=="string" then table.insert(shapes,name) end
+    end
+    return shapes
+end
 function M.GetInventoryAsync(_,types)
     inventory()
     local select={}
@@ -134,12 +142,22 @@ function M.GetFreeModelsAsync(_,term,page) return free("freeModels",term,page) e
 function M.GetFreeDecalsAsync(_,term,page) return free("freeDecals",term,page) end
 local function duration(row) return row.DurationInSeconds or row.Duration or 0 end
 function M.GetAudioMetadataAsync(_,ids)
-    assert(#ids<=100,"Too many audio IDs")
+    assert(#ids<=30,"Too many audio IDs")
     local rows={}
     for _,value in ipairs(ids) do
         local id=if type(value)=="string" then tonumber(value:match("^rbxassetid://(%d+)$") or value) else value
-        local row=read("audioMetadata",positive(id))
-        if row then table.insert(rows,row) end
+        local record=read("audioMetadata",positive(id))
+        local row={AssetId=string.format("%.0f",id)}
+        if type(record)=="table" then
+            row.Title,row.Artist,row.Duration=record.Title,record.Artist,record.Duration or record.DurationInSeconds
+            local kind=record.AudioType or record.AudioSubType
+            if kind then
+                for _,v in Enum.AudioSubType:GetEnumItems() do
+                    if matches(kind,v) then row.AudioType=v;break end
+                end
+            end
+        end
+        table.insert(rows,row)
     end
     return rows
 end
