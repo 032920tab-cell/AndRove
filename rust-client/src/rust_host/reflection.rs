@@ -28,6 +28,9 @@ use std::sync::OnceLock;
 const TABLE: &str = include_str!("reflection.tsv");
 const CAPABILITY_ENUM: &str = "SecurityCapability";
 
+#[path = "reflection_signatures.rs"]
+mod signatures;
+
 fn error(message: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(message.into())
 }
@@ -1450,6 +1453,12 @@ fn get_properties(
 }
 
 pub(super) fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    for (method, events) in [("GetMethodsOfClass",false),("GetEventsOfClass",true)] {
+        world::register_method_closure(ctx,"ReflectionService",method,move |lua,ctx,id,args| {
+            receiver(ctx,id,method)?;
+            signatures::list(lua,args,method,events)
+        });
+    }
     world::register_method(ctx, "ReflectionService", "GetClass", get_class);
     world::register_method(ctx, "ReflectionService", "GetClasses", get_classes);
     world::register_method(ctx, "ReflectionService", "GetPropertiesOfClass", get_properties);

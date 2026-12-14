@@ -800,6 +800,31 @@ pub(super) fn parallel_unsafe(class: &str, key: &str) -> Option<bool> {
     api::member(class, key).map(|member| member[1] & 256 != 0)
 }
 
+/// Cold signature data is read from the same packed arena as the hot name
+/// tables. Keep it separate from ordinary property and method lookups.
+pub(super) struct Signature {
+    pub name: &'static str,
+    pub flags: u32,
+    pub parallel: bool,
+    pub result: (&'static str, &'static str),
+    args: &'static [[u32;4]],
+}
+impl Signature {
+    pub fn parameters(&self) -> impl Iterator<Item=(&'static str,&'static str,&'static str,Option<&'static str>)> + '_ {
+        self.args.iter().map(|&[n,c,t,d]|(api::text(n),api::text(c),api::text(t),api::optional(d)))
+    }
+}
+pub(super) fn signatures(class: &str, events: bool) -> impl Iterator<Item=Signature> {
+    let [_,start,end,_]=api::class(class).copied().unwrap_or_default();
+    let first=api::SIGNATURES.partition_point(|s| s[0]<start);
+    api::SIGNATURES[first..].iter().take_while(move |s|s[0]<end).filter_map(move |&[i,flags,c,t,a,n]|{
+        let row=api::MEMBERS[i as usize];
+        if (row[1]&255 == 3)!=events { return None; }
+        Some(Signature{name:api::text(row[0]),flags,parallel:row[1]&256==0,
+            result:(api::text(c),api::text(t)),args:&api::ARGUMENTS[a as usize..(a+n) as usize]})
+    })
+}
+
 pub(super) fn api_property_known(name: &str) -> bool {
     api::property_known(name)
 }

@@ -244,3 +244,23 @@ fn controller_chat_and_vr_round_trips() -> Result<()> {
     lua.load("assert(target==CFrame.new(1,2,3) and mode==Enum.VRTouchpadMode.ABXY)")
         .exec()
 }
+
+#[test]
+fn reflection_lists_declared_and_inherited_signatures() -> Result<()> {
+    let (lua,_world)=setup()?;
+    lua.load(r#"
+        local r=game:GetService("ReflectionService")
+        local function find(list,name)
+            for _,m in list do if m.Name==name then return m end end
+        end
+        assert(r:GetEventsOfClass("MissingClass")==nil)
+        local touch=find(r:GetEventsOfClass("Part"),"Touched")
+        assert(touch.Owner=="BasePart" and touch.Parameters[1].Type.InstanceType=="BasePart")
+        assert(not find(r:GetEventsOfClass("Part",{ExcludeInherited=true}),"Touched"))
+        local f=find(r:GetMethodsOfClass("Part"),"FindFirstChild")
+        assert(f.Owner=="Instance" and f.Parameters[2].DefaultValue==false and f.ReturnType.InstanceType=="Instance")
+        assert(f.Permits.Call and not f.CanYield)
+        assert(find(r:GetMethodsOfClass("Player"),"RequestStreamAroundAsync").CanYield)
+        assert(not pcall(r.GetMethodsOfClass,r,"Part",{Security=42}))
+    "#).exec()
+}

@@ -48,6 +48,7 @@ fn generate_api_tables(root: &Path) {
     struct Member {
         kind: u32,
         parallel_unsafe: bool,
+        callable: Option<(u32, String, String, Vec<(String, String, String, Option<String>)>)>,
         property_type: Option<(String, String)>,
         enum_name: Option<String>,
         parameters: Option<Vec<(String, String)>>,
@@ -94,6 +95,23 @@ fn generate_api_tables(root: &Path) {
                 _ => 0,
             };
             slot.parallel_unsafe = member["ThreadSafety"] == "Unsafe";
+            if matches!(slot.kind, 2 | 3) {
+                let tagged = |key:&str| member["Tags"].as_array().is_some_and(|tags| tags.iter().any(|t| t == key));
+                let mut flags = match member["Security"].as_str().unwrap_or("None") {
+                    "None" => 0, "PluginSecurity" => 1, "LocalUserSecurity" => 2,
+                    "RobloxScriptSecurity" => 3, "RobloxSecurity" => 4, _ => 5,
+                };
+                if tagged("NotScriptable") { flags = 5; }
+                if tagged("Yields") { flags |= 8; }
+                if tagged("Deprecated") { flags |= 16; }
+                if tagged("Ephemeral") { flags |= 32; }
+                let text = |v:&serde_json::Value| v.as_str().unwrap_or_default().to_owned();
+                let args = member["Parameters"].as_array().into_iter().flatten()
+                    .map(|p| (text(&p["Name"]), text(&p["Type"]["Category"]), text(&p["Type"]["Name"]),
+                        p.get("Default").and_then(|d|d.as_str()).filter(|s|s.len()<255).map(str::to_owned)))
+                    .collect();
+                slot.callable = Some((flags,text(&member["ReturnType"]["Category"]),text(&member["ReturnType"]["Name"]),args));
+            }
             let category = member.get("ValueType").and_then(|v| v.get("Category")).and_then(|v| v.as_str());
             let type_name = member.get("ValueType").and_then(|v| v.get("Name")).and_then(|v| v.as_str());
             if member["MemberType"] == "Property" {
@@ -149,10 +167,22 @@ fn generate_api_tables(root: &Path) {
     let mut class_rows = String::new();
     let mut member_rows = String::new();
     let mut parameter_rows = String::new();
+    let mut signatures = String::new();
+    let mut arguments = String::new();
+    let mut signature_count = 0usize;
+    let mut argument_count = 0usize;
     let (mut member_count, mut parameter_count) = (0u32, 0u32);
     for (name, class) in &classes {
         let start = member_count;
         for (member_name, member) in &class.members {
+            if let Some((flags,cat,name,args))=&member.callable {
+                let _ = write!(signatures, "[{member_count},{flags},{},{},{argument_count},{}],",pack(cat),pack(name),args.len());
+                signature_count+=1;
+                for (name,cat,ty,default) in args {
+                    let _ = write!(arguments, "[{},{},{},{}],",pack(name),pack(cat),pack(ty),default.as_deref().map_or(NONE,&mut pack));
+                    argument_count+=1;
+                }
+            }
             let (category, type_name) = match &member.property_type {
                 Some((category, type_name)) => (pack(category), pack(type_name)),
                 None => (NONE, NONE),
@@ -192,6 +222,8 @@ fn generate_api_tables(root: &Path) {
          pub(super) static CLASSES: [[u32; 4]; {}] = [{class_rows}];\n\
          pub(super) static MEMBERS: [[u32; 7]; {member_count}] = [{member_rows}];\n\
          pub(super) static PARAMETERS: [[u32; 2]; {parameter_count}] = [{parameter_rows}];\n\
+         pub(super) static SIGNATURES: [[u32; 6]; {signature_count}] = [{signatures}];\n\
+         pub(super) static ARGUMENTS: [[u32; 4]; {argument_count}] = [{arguments}];\n\
          pub(super) static NAMES: [u32; {}] = [{name_rows}];\n",
         classes.len(),
         names.len(),
