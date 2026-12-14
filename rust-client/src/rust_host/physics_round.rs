@@ -467,7 +467,13 @@ impl Sweep {
                         }
                         let speed = len3(body.ang_vel);
                         if speed > 1e-8 {
-                            integrate_rotation(body, dt);
+                            // An unresolved sweep falls back to a translation
+                            // cast using the endpoint of its fixed-axis arc.
+                            if event == budget || self.fallback.contains(&i) {
+                                integrate_fixed_axis(body, dt, speed);
+                            } else {
+                                integrate_rotation(body, dt);
+                            }
                             body.step_extents = world_extents(&body.rot, body.collision_half());
                             if body.compound() {
                                 shapes.refresh(i, body);

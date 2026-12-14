@@ -2692,20 +2692,14 @@ fn run_simulation(
         let (root_id, &slot) = root_set.get_key_value(root_part).expect("root in WorldRoot");
         let root_cache = if current { scene.moving_slot(slot) } else { None };
         let root_surface = DynamicPart::surface(ctx, root_part, root_cache);
-        // The shape byte is already needed for contacts. Use it to rule
-        // out wedges on spinning blocks without a class lookup per frame.
         let root_shape = DynamicPart::shape(ctx, root_part, root_cache);
         let mut total_mass = 0.0;
         let need_inertia = count > 1
             || movers_by_part
                 .get(root_part)
                 .is_some_and(|ms| ms.iter().any(MoverSpec::needs_inertia))
-            || (ang_vel != [0.; 3]
-                && matches!(root_shape, 3 | 4)
-                && matches!(
-                    ctx.borrow().nodes.class_name(root_part),
-                    Some("WedgePart" | "CornerWedgePart")
-                ));
+            || (ang_vel != [0.; 3] && root_shape != 0
+                && !(root_shape == 1 && root_size[0] == root_size[1] && root_size[1] == root_size[2]));
         let mut inertia = need_inertia.then(geometry::assembly_inertia::Accumulator::default);
         let mut combined_movers = Vec::new();
         let mut members = if count > 1 {
@@ -3654,13 +3648,17 @@ fn clamp_motion(asm: &mut SimulatedAssembly) {
 
 fn integrate_rotation(asm: &mut SimulatedAssembly, h: f64) {
     let speed = len3(asm.ang_vel);
-    if speed > 1.0e-8 {
-        let axis = scale3(asm.ang_vel, 1. / speed);
-        let step_rot = axis_angle_matrix(axis, speed * h);
-        let before = asm.rot;
-        asm.rot = orthonormalize(mul_mat(&step_rot, &asm.rot));
-        asm.keep_center(before);
+    if speed > 1.0e-8 && !asm.integrate_free_spin(h, speed) {
+        integrate_fixed_axis(asm, h, speed);
     }
+}
+
+fn integrate_fixed_axis(asm: &mut SimulatedAssembly, h: f64, speed: f64) {
+    let axis = scale3(asm.ang_vel, 1. / speed);
+    let step_rot = axis_angle_matrix(axis, speed * h);
+    let before = asm.rot;
+    asm.rot = orthonormalize(mul_mat(&step_rot, &asm.rot));
+    asm.keep_center(before);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6969,6 +6967,39 @@ mod tests {
         lua.load(r#"
             for i,box in boxes do
                 assert(math.abs(box.AssemblyLinearVelocity.Z-.5)<.001,i..": "..tostring(box.AssemblyLinearVelocity))
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn free_asymmetric_spin_conserves_world_momentum_and_energy() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            for i=1,4 do
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.new(6,2,3)
+                p.CFrame=CFrame.new(0,i*30,0)*CFrame.Angles(.3,.2,-.4)
+                p.CanCollide=i%2==0
+                if i>=3 then
+                    local q=Instance.new("Part",workspace)
+                    q.Size=Vector3.new(2,4,1)
+                    q.CFrame=p.CFrame*CFrame.new(4,1,0)*CFrame.Angles(.2,.4,.1)
+                    local w=Instance.new("WeldConstraint",p)
+                    w.Part0=p; w.Part1=q
+                end
+                local initial=Vector3.new(3,5,-2)
+                p.AssemblyAngularVelocity=initial
+                local L=p:AngularAccelerationToTorque(initial)
+                local energy=L:Dot(initial)
+                local center=p.AssemblyCenterOfMass
+                workspace:StepPhysics(1,{p})
+                local v=p.AssemblyAngularVelocity
+                local final=p:AngularAccelerationToTorque(v)
+                assert((final-L).Magnitude/L.Magnitude<.0001,i..": "..tostring(final).." vs "..tostring(L))
+                assert(math.abs(final:Dot(v)/energy-1)<.0001)
+                assert((p.AssemblyCenterOfMass-center).Magnitude<.0001)
+                assert((v-initial).Magnitude>.01)
             end
         "#).exec().unwrap();
     }

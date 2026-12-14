@@ -1,10 +1,73 @@
 //! Angular impulse response in assembly coordinates. Keep a tensor only
-//! for bodies that need one; unconstrained single boxes have no extra
-//! matrices to allocate or maintain.
+//! for bodies that need one, including freely tumbling asymmetric shapes.
 use super::*;
 use geometry::assembly_inertia;
 
 impl SimulatedAssembly {
+    /// Implicit midpoint for body-frame momentum M' = M x omega. The
+    /// corresponding Cayley rotation transports M back to the same world
+    /// vector and preserves rotational energy, including off-diagonal inertia.
+    pub(super) fn integrate_free_spin(&mut self, h: f64, speed: f64) -> bool {
+        let Some(mass) = &self.inertia else {
+            return false;
+        };
+        let tensor = mass.tensor;
+        let omega = mul_mat_vec(&transpose_mat(&self.rot), self.ang_vel);
+        let mut momentum = assembly_inertia::multiply(tensor, omega);
+        if len3(cross3(momentum, omega)) <= 1e-7 * speed * len3(momentum) {
+            return false;
+        }
+        let before = self.rot;
+        // Symmetry lets us use the three solved columns as rows, once
+        // per flight instead of factoring the tensor at every iteration.
+        let mut inverse = [[0.; 3]; 3];
+        for (i, row) in inverse.iter_mut().enumerate() {
+            let mut axis = [0.; 3];
+            axis[i] = 1.;
+            let Ok(column) = assembly_inertia::solve(tensor, axis) else {
+                return false;
+            };
+            *row = column;
+        }
+        let mut rotation = before;
+        // Bound the midpoint iteration on fast spins. Never commit a
+        // partially advanced pose if an ill-conditioned tensor fails.
+        let steps = ((speed * h / 0.25).ceil() as usize).clamp(1, 128);
+        let half = h / (2. * steps as f64);
+        for _ in 0..steps {
+            let mut mid = momentum;
+            let mut converged = false;
+            for _ in 0..16 {
+                let w = assembly_inertia::multiply(inverse, mid);
+                let next = add3(momentum, scale3(cross3(mid, w), half));
+                if len3(sub3(next, mid)) <= 1e-11 * len3(momentum) {
+                    let norm = len3(w);
+                    if !norm.is_finite() || norm == 0. {
+                        return false;
+                    }
+                    let turn = axis_angle_matrix(scale3(w, 1. / norm), 2. * (half * norm).atan());
+                    rotation = mul_mat(&rotation, &turn);
+                    momentum = sub3(scale3(next, 2.), momentum);
+                    converged = true;
+                    break;
+                }
+                mid = next;
+            }
+            if !converged {
+                return false;
+            }
+        }
+        let final_spin = assembly_inertia::multiply(inverse, momentum);
+        let omega = mul_mat_vec(&rotation, final_spin);
+        if !omega.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        self.rot = orthonormalize(rotation);
+        self.ang_vel = omega;
+        self.keep_center(before);
+        true
+    }
+
     // Evaluate damping at the end of the step so stiff motors stay stable.
     // Solve (Id + h*damping*inverse_inertia) J = h*torque with box limits
     // on world impulse J. A saturated axis still affects the other axes.
