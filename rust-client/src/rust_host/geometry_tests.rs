@@ -2475,10 +2475,10 @@ fn a_union_answers_spatial_queries_with_its_replicated_hulls_or_its_box() -> mlu
         .load(
             r#"
             local hitbox = workspace.HouseHitbox
-            local function probe(position)
+            local function probe(position,size)
                 local p = Instance.new("Part", workspace)
                 p.Anchored = true
-                p.Size = Vector3.new(1, 1, 1)
+                p.Size = Vector3.one*(size or 1)
                 p.CFrame = CFrame.new(position)
                 local inUnion = table.find(workspace:GetPartsInPart(hitbox), p) ~= nil
                 local unionIn = table.find(workspace:GetPartsInPart(p), hitbox) ~= nil
@@ -2492,10 +2492,41 @@ fn a_union_answers_spatial_queries_with_its_replicated_hulls_or_its_box() -> mlu
             local q=hitbox:GetClosestPointOnSurface(notch)
             assert((q-notch).Magnitude>1 and probe(q),"project onto garage wall")
             assert(hitbox:GetClosestPointOnSurface(Vector3.new(-20,0,0))==Vector3.new(-20,0,0))
+            local function checkGarage()
+                local cf=hitbox.CFrame
+                local axis=cf:VectorToWorldSpace(Vector3.zAxis)
+                local origin=cf:PointToWorldSpace(notch)
+                assert(not workspace:Raycast(origin,axis*40),"empty opening")
+                local hit=workspace:Raycast(origin,-axis*30)
+                assert(hit and hit.Instance==hitbox,"interior wall")
+                assert(math.abs(hit.Distance-11.03)<.03,hit.Distance)
+                assert(hit.Normal:Dot(axis)>.999,"wall normal")
+                local outside=workspace:Raycast(origin+axis*24,-axis*50)
+                assert(outside and math.abs(outside.Distance-hit.Distance-24)<.001,"outside entry")
+                assert(not workspace:Raycast(origin+axis*24,-axis*30),"short ray")
+                local west=workspace:Raycast(origin,-cf.RightVector*30)
+                local lo,hi=0,30
+                assert(probe(origin-cf.RightVector*hi),"west solid")
+                for _=1,14 do
+                    local mid=(lo+hi)/2
+                    if probe(origin-cf.RightVector*mid,.01) then hi=mid else lo=mid end
+                end
+                assert(west and west.Instance==hitbox and west.Distance>=lo and west.Distance<=hi+.01,
+                    "west wall "..tostring(west and west.Distance).." probe "..hi)
+                assert(not workspace:Raycast(origin-axis*16,axis*40),"ignore exit from inside")
+            end
+            checkGarage()
+            hitbox.CFrame=CFrame.new(80,40,30)*CFrame.Angles(.4,.7,.2)
+            checkGarage()
+            hitbox.CFrame=CFrame.identity
             assert(probe(Vector3.new(-20, 0, 0)) == true, "in the west half")
             assert(probe(Vector3.new(50, 0, 0)) == false, "outside the box")
             -- Undecodable data: the box.
             local plain = workspace.Plain
+            local fallback=workspace:Raycast(Vector3.new(200,0,10),-Vector3.zAxis*20)
+            assert(fallback and fallback.Instance==plain and math.abs(fallback.Distance-5)<.001)
+            local edge=workspace:Raycast(Vector3.new(200,0,5),-Vector3.zAxis*10)
+            assert(edge and edge.Instance==plain and edge.Distance==0,"box boundary")
             local p = Instance.new("Part", workspace)
             p.Anchored = true
             p.Size = Vector3.new(1, 1, 1)

@@ -890,6 +890,10 @@ impl FixedGeometry {
         limit: f64, work: &mut usize) -> mlua::Result<Option<(f64,V3)>> {
         if limit <= 0. { return Ok(None); }
         let body = Body::load(ctx,id,None,None,work)?;
+        if let Geometry::Primitive(p) = &body.geometry {
+            return Ok(ray_box(origin, direction, &p.frame, p.half, limit)
+                .filter(|(_, n)| !leaves_part(*n, direction)));
+        }
         let point = Body::primitive(CFrameValue::new(origin,IDENTITY_ROT),[0.;3],0);
         let motion = Motion { center:origin, direction, length:limit, gradient:0., margin:0. };
         Ok(sweep(&point,&body,motion,limit,work)?.map(|h|(h.distance,h.normal)))

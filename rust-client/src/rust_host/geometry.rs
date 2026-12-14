@@ -2194,7 +2194,22 @@ pub(super) fn simulation_shape(world: &world::World, id: &str) -> u8 {
 
 pub(super) fn moving_mesh(world: &world::World, id: &str) -> bool {
     fixed_mesh(world,id) && (has_collision_geometry_fast(world,id)
-        || world::get_property_from_world(world,id,"PhysicalConfigData").is_ok_and(|v| !v.is_null()))
+        || has_physical_config(world,id))
+}
+
+fn has_physical_config(world: &world::World, id: &str) -> bool {
+    if !world.nodes.is_materialized(id) {
+        return world.nodes.projected(id)
+            .is_some_and(|p| p.raw().has_property("PhysicalConfigData"));
+    }
+    if world.nodes.projected(id).is_none() {
+        return world.nodes.peek(id).is_some_and(|node| {
+            node.local_overrides.get("PhysicalConfigData")
+                .or_else(|| node.properties.get("PhysicalConfigData"))
+                .is_some_and(|v| !v.is_null())
+        });
+    }
+    world::get_property_from_world(world,id,"PhysicalConfigData").is_ok_and(|v| !v.is_null())
 }
 
 fn has_collision_geometry_fast(world: &world::World, id: &str) -> bool {
@@ -2886,6 +2901,17 @@ fn cast_ray_rows<'a>(
         }
     };
 
+    let cast_hulls = |id: &'a str, limit: &mut f64, bounds: &mut WorldAabb,
+                      result: &mut Option<Hit<'a>>, budget: &mut usize| -> mlua::Result<()> {
+        let hit = FixedGeometry::ray_hull(ctx, id, origin, direction, *limit, budget)?;
+        if let Some((distance, normal)) = hit.filter(|(d, _)| better(*d, id, result)) {
+            *limit = distance;
+            *bounds = WorldAabb::from_ray(origin, direction, distance);
+            *result = Some((distance, id, normal, None));
+        }
+        Ok(())
+    };
+
     for part in parts {
         let id: &str = &part.id;
         if id == root {
@@ -2925,6 +2951,12 @@ fn cast_ray_rows<'a>(
                         continue;
                     }
                 } else if !filtered_in_world(world, id, class_name(), cf)? {
+                    continue;
+                }
+                // Replicated hulls fit the cached bounds. Decode only after
+                // the ray and instance filters have accepted this candidate.
+                if part_class == PartClass::TriangleMesh && has_physical_config(world,id) {
+                    cast_hulls(id, &mut cur_limit, &mut ray_aabb, &mut best, work)?;
                     continue;
                 }
                 let delta = [
@@ -3053,6 +3085,10 @@ fn cast_ray_rows<'a>(
 
                 let ext = obb_world_extents(&frame.rotation, half, false);
                 if !ray_aabb.overlaps_center_extents(frame.position, ext) {
+                    continue;
+                }
+                if part_class == PartClass::TriangleMesh && has_physical_config(world,id) {
+                    cast_hulls(id, &mut cur_limit, &mut ray_aabb, &mut best, work)?;
                     continue;
                 }
                 let delta = [
