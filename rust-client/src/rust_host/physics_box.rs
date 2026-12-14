@@ -281,6 +281,7 @@ fn oriented_contact(a: BoxPose, b: BoxPose) -> Option<(summaries::Face, f64)> {
     };
     Some((
         summaries::Face {
+            length: 0.,
             point,
             normal: n,
             area,

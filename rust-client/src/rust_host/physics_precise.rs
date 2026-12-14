@@ -241,6 +241,7 @@ pub(super) fn fixed_cast(
             return Some((
                 d,
                 summaries::Face {
+                    length: 0.,
                     normal,
                     point,
                     area: 0.,
@@ -267,6 +268,7 @@ pub(super) fn fixed_cast(
                 return (dot3(n, dir) < -1e-7).then_some((
                     travel.max(0.),
                     summaries::Face {
+                        length: 0.,
                         normal: n,
                         point,
                         area: 0.,
@@ -333,6 +335,7 @@ pub(super) fn sweep(
                     Ok(Some((t, p, n))) if n[axis] * sign > 1e-5 => Some((
                         t + sign * retreat,
                         summaries::Face {
+                            length: 0.,
                             point: p,
                             normal: n,
                             area: 0.,
@@ -345,6 +348,7 @@ pub(super) fn sweep(
                 Some((
                     travel,
                     summaries::Face {
+                        length: 0.,
                         point,
                         normal,
                         area: 0.,

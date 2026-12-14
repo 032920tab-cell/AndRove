@@ -119,7 +119,7 @@ impl Hull {
 // Signed area and first moment of a disc clipped by a convex face.
 // Split each edge at the circle. Inside pieces contribute triangles;
 // outside pieces contribute sectors. Either winding gives the same centroid.
-pub(super) fn disc_center(center: V, r: f64, n: V, face: &[V]) -> Option<V> {
+pub(super) fn disc_patch(center: V, r: f64, n: V, face: &[V]) -> Option<(V, f64)> {
     let mut area = 0.;
     let mut moment = [0.; 3];
     let mut a = sub3(*face.last()?, center);
@@ -151,7 +151,7 @@ pub(super) fn disc_center(center: V, r: f64, n: V, face: &[V]) -> Option<V> {
         }
         a = b;
     }
-    (area.abs() > 1e-10 * r * r).then(|| add3(center, scale3(moment, 1. / area)))
+    (area.abs() > 1e-10 * r * r).then(|| (add3(center, scale3(moment, 1. / area)), area.abs()))
 }
 
 #[test]
@@ -160,11 +160,13 @@ fn cap_centroid_handles_corners_and_tangencies() {
     let mut face = [[0., 0., 0.], [3., 0., 0.], [3., 3., 0.], [0., 3., 0.]];
     let offset = 4. / (3. * std::f64::consts::PI);
     for _ in 0..2 {
-        let quarter = disc_center([0.; 3], 1., n, &face).unwrap();
+        let (quarter, area) = disc_patch([0.; 3], 1., n, &face).unwrap();
+        assert!((area - std::f64::consts::FRAC_PI_4).abs() < 1e-10);
         assert!(len3(sub3(quarter, [offset, offset, 0.])) < 1e-10);
-        assert!(disc_center([-1., 1., 0.], 1., n, &face).is_none());
-        assert!(disc_center([-0.8, -0.8, 0.], 1., n, &face).is_none());
-        let full = disc_center([1., 1., 0.], 5., n, &face).unwrap();
+        assert!(disc_patch([-1., 1., 0.], 1., n, &face).is_none());
+        assert!(disc_patch([-0.8, -0.8, 0.], 1., n, &face).is_none());
+        let (full, area) = disc_patch([1., 1., 0.], 5., n, &face).unwrap();
+        assert!((area - 9.).abs() < 1e-10);
         assert!(len3(sub3(full, [1.5, 1.5, 0.])) < 1e-10);
         face.reverse();
     }
@@ -200,13 +202,14 @@ pub(super) fn drum_face(
             for (v, &k) in vertices.iter_mut().zip(*face) {
                 *v = hull.points[k];
             }
-            if let Some(p) = disc_center(point, r, n, &vertices[..face.len()]) {
+            if let Some((p, area)) = disc_patch(point, r, n, &vertices[..face.len()]) {
                 return Some((
                     d,
                     summaries::Face {
+                        length: 0.,
                         normal: n,
                         point: add3(other.position, p),
-                        area: 0.,
+                        area,
                     },
                     depth,
                 ));
@@ -238,6 +241,7 @@ pub(super) fn drum_face(
         return Some((
             d,
             summaries::Face {
+                length: (hi - lo).max(0.),
                 normal: n,
                 point,
                 area: 0.,
@@ -316,6 +320,7 @@ fn solve(
     Some((
         enter,
         summaries::Face {
+            length: 0.,
             normal,
             point: add3(origin, point),
             area,

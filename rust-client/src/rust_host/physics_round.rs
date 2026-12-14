@@ -56,6 +56,7 @@ pub(super) fn contact(
     let point = add3(a.pos, scale3(normal, depth * 0.5 - r));
     Some((
         summaries::Face {
+            length: 0.,
             point,
             normal,
             area: 0.,
@@ -498,17 +499,7 @@ pub(super) fn advance(
             // Adjacent coplanar tiles form a single support patch. Taking
             // just one tile's centroid tips a balanced crate at a seam.
             if let Some((_, patch, _)) = &mut selected {
-                if !closer
-                    && patch.area > 0.
-                    && face.area > 0.
-                    && dot3(patch.normal, face.normal) > 1. - 1e-8
-                {
-                    let area = patch.area + face.area;
-                    patch.point = add3(
-                        patch.point,
-                        scale3(sub3(face.point, patch.point), face.area / area),
-                    );
-                    patch.area = area;
+                if !closer && patch.merge_support(face) {
                     best = best.min(d);
                     continue;
                 }

@@ -6830,6 +6830,48 @@ mod tests {
     }
 
     #[test]
+    fn cylinder_bounces_straight_across_unevenly_split_tiles() {
+        let (lua, _world, sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            seamReports={}
+            local props=PhysicalProperties.new(1,0,1)
+            for i,cap in {true,false,true,false} do
+                local origin=Vector3.yAxis*i*40
+                for j,x in {-3,3} do
+                    local tile=Instance.new("Part",workspace)
+                    tile.Size=Vector3.new(6,2,8)
+                    tile.Position=origin+Vector3.new(if i>2 then -x else x,-1,0)
+                    tile.Anchored=true
+                    tile.CustomPhysicalProperties=props
+                end
+                local p=Instance.new("Part",workspace)
+                p.Shape=Enum.PartType.Cylinder
+                p.Size=Vector3.new(4,2,2)
+                p.CFrame=CFrame.new(origin+Vector3.new(.375,6,0))
+                if cap then p.CFrame*=CFrame.Angles(0,0,math.pi/2) end
+                p.CustomPhysicalProperties=props
+                p.AssemblyLinearVelocity=-Vector3.yAxis*480
+                p:BindToCollisionSummaries(function(rows) seamReports[i]=rows end)
+                workspace:StepPhysics(1/60,{p})
+                assert(p.AssemblyAngularVelocity.Magnitude<.01,i..": "..tostring(p.AssemblyAngularVelocity))
+                assert(math.abs(p.AssemblyLinearVelocity.Y-480)<.01,tostring(p.AssemblyLinearVelocity))
+                assert(math.abs(p.Position.Y-origin.Y-(if cap then 6 else 4))<.002)
+            end
+        "#).exec().unwrap();
+        let result = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(30));
+        assert!(result.errors.is_empty());
+        lua.load(r#"
+            for i=1,4 do
+                local rows=seamReports[i]
+                assert(#rows==2 and rows[1].Part1~=rows[2].Part1,tostring(#rows))
+                local area=rows[1].Area+rows[2].Area
+                assert(math.abs(area-(if i%2==1 then math.pi else 0))<.0001,tostring(area))
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn cylinder_box_impulse_tracks_supported_side_and_cap() {
         let (lua, _world, _sched) = setup_world(vec![]);
         lua.load(r#"

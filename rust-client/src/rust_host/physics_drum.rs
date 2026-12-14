@@ -68,8 +68,10 @@ fn extruded(a: &SimulatedAssembly, b: &SimulatedAssembly) -> Option<(summaries::
         v
     };
     let depth = dx.min(dr);
+    let mut area = 0.;
     let mut point;
     if dx < dr {
+        area = std::f64::consts::PI * r * r;
         n = [0.; 3];
         n[k] = delta[k].signum();
         point = delta;
@@ -86,7 +88,7 @@ fn extruded(a: &SimulatedAssembly, b: &SimulatedAssembly) -> Option<(summaries::
                 p[i] = u * h[i];
                 p[j] = v * h[j];
             }
-            point = poly::disc_center(center, r, n, &corners).unwrap_or(nearest);
+            (point, area) = poly::disc_patch(center, r, n, &corners).unwrap_or((nearest, 0.));
         }
         point[k] = n[k] * (h[k] - dx * 0.5);
     } else {
@@ -95,9 +97,10 @@ fn extruded(a: &SimulatedAssembly, b: &SimulatedAssembly) -> Option<(summaries::
     }
     Some((
         summaries::Face {
+            length: 0.,
             normal: mul_mat_vec(&rot, n),
             point: add3(b.pos, mul_mat_vec(&rot, point)),
-            area: 0.,
+            area,
         },
         depth,
     ))
@@ -132,6 +135,7 @@ fn crossed(a: &SimulatedAssembly, b: &SimulatedAssembly) -> Option<(summaries::F
     let point = sub3(p, scale3(normal, ra - depth * 0.5));
     Some((
         summaries::Face {
+            length: 0.,
             point,
             normal,
             area: 0.,
@@ -196,6 +200,7 @@ pub(super) fn mixed_contact(
     let point = sub3(point, scale3(normal, 0.5 * depth));
     Some((
         summaries::Face {
+            length: 0.,
             point,
             normal,
             area: 0.,
@@ -414,6 +419,7 @@ fn parallel_contact(
     };
     Some((
         summaries::Face {
+            length: 0.,
             normal,
             point,
             area,
@@ -478,9 +484,14 @@ pub(super) fn fixed_face(
         return Some((
             d,
             summaries::Face {
+                length: 2. * line,
                 normal: n,
                 point,
-                area: 0.,
+                area: if cap {
+                    std::f64::consts::PI * r * r
+                } else {
+                    0.
+                },
             },
             depth,
         ));

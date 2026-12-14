@@ -99,8 +99,28 @@ pub(super) struct Face {
     pub(super) point: [f64; 3],
     pub(super) normal: [f64; 3],
     pub(super) area: f64,
+    // Keep the span of line contacts separate from reported surface area.
+    pub(super) length: f64,
 }
 impl Face {
+    pub(super) fn merge_support(&mut self, other: Self) -> bool {
+        if dot3(self.normal, other.normal) <= 1. - 1e-8 {
+            return false;
+        }
+        let (weight, added) = if self.area > 0. && other.area > 0. {
+            (&mut self.area, other.area)
+        } else if self.length > 0. && other.length > 0. {
+            (&mut self.length, other.length)
+        } else {
+            return false;
+        };
+        *weight += added;
+        self.point = add3(
+            self.point,
+            scale3(sub3(other.point, self.point), added / *weight),
+        );
+        true
+    }
     pub(super) fn nearest(a: Aabb3, b: Aabb3) -> Self {
         let depth = |k: usize| a.max[k].min(b.max[k]) - a.min[k].max(b.min[k]);
         let axis = (0..3)
@@ -134,6 +154,7 @@ impl Face {
             point,
             normal,
             area,
+            length: 0.,
         }
     }
 }
