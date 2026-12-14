@@ -44,6 +44,42 @@ pub(super) fn traced(b: &SimulatedAssembly) -> bool {
     b.arcs.as_ref().is_some_and(|steps| !steps.is_empty())
 }
 
+// Store straight travel lazily: the first impact closes the path from
+// step_start. Subsequent changes of direction close only the new segment.
+pub(super) fn waypoint(b: &mut SimulatedAssembly, time: f64) {
+    if !b.can_touch || b.humanoid_id.is_some() {
+        return;
+    }
+    let (start, pos) = match b.arcs.as_ref().and_then(|path| path.last()) {
+        Some(step) => {
+            if step.angular != [0.; 3] {
+                return;
+            }
+            (
+                step.start + step.duration,
+                add3(step.pos, scale3(step.linear, step.duration)),
+            )
+        }
+        None => (0., b.step_start),
+    };
+    let duration = time - start;
+    if duration <= 1e-12 {
+        return;
+    }
+    let step = ArcStep {
+        start,
+        duration,
+        pos,
+        rot: b.rot,
+        center: pos,
+        linear: scale3(sub3(b.pos, pos), 1. / duration),
+        angular: [0.; 3],
+    };
+    b.arcs
+        .get_or_insert_with(|| Box::new(Vec::with_capacity(2)))
+        .push(step);
+}
+
 impl ArcStep {
     fn flight(&self, m: MemberView<'_>) -> Flight {
         let (position, rotation) = compose_frame(self.pos, self.rot, *m.rel_pos, *m.rel_rot);
@@ -86,7 +122,7 @@ pub(super) fn sensor_fixed(b: &SimulatedAssembly, m: MemberView<'_>, part: Solid
     b.arcs.as_ref().is_some_and(|steps| {
         steps
             .iter()
-            .any(|s| matches!(cast(s.flight(m), fixed, s.duration), Ok(Some(_))))
+            .any(|s| sensor_crosses(s.flight(m), fixed, s.duration))
     })
 }
 
@@ -126,7 +162,7 @@ pub(super) fn sensor_pair(
                     ..f
                 }
             };
-            if matches!(cast(at(x, a, m), at(y, b, n), dt), Ok(Some(_))) {
+            if sensor_crosses(at(x, a, m), at(y, b, n), dt) {
                 return true;
             }
         }
@@ -138,6 +174,16 @@ pub(super) fn sensor_pair(
         }
     }
     false
+}
+
+fn sensor_crosses(a: Flight, b: Flight, dt: f64) -> bool {
+    if a.angular == [0.; 3] && b.angular == [0.; 3] {
+        return a
+            .part
+            .crosses(&b.part, scale3(sub3(a.linear, b.linear), dt))
+            .unwrap_or(false);
+    }
+    matches!(cast(a, b, dt), Ok(Some(_)))
 }
 
 impl Flight {

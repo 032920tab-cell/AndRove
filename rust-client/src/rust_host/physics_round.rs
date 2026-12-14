@@ -492,6 +492,7 @@ impl Sweep {
                             gravity,
                             dt,
                             contacts,
+                            trace.then_some((duration - remaining + dt, duration)),
                         );
                     } else {
                         advance(
@@ -503,6 +504,7 @@ impl Sweep {
                             dt,
                             contacts,
                             summaries.as_deref_mut(),
+                            trace.then_some((duration - remaining + dt, duration)),
                         );
                     }
                 }
@@ -526,6 +528,10 @@ impl Sweep {
             };
             let (left, right) = bodies.split_at_mut(j);
             let (a, b) = (&mut left[i], &mut right[0]);
+            if trace && remaining > 1e-12 {
+                spin::waypoint(a, duration - remaining);
+                spin::waypoint(b, duration - remaining);
+            }
             // A fixed obstacle can interrupt either flight before the
             // predicted time. Never transfer an impulse across a gap.
             if let Some(hit) = self.member.take() {
@@ -683,6 +689,7 @@ pub(super) fn advance(
     mut remaining: f64,
     contacts: &mut BTreeSet<(String, String)>,
     mut summaries: Option<&mut summaries::Frame>,
+    trace_end: Option<(f64, f64)>,
 ) {
     if body.shape == 0 && !body.compound() {
         body.step_extents = [radius(body); 3];
@@ -752,6 +759,11 @@ pub(super) fn advance(
         };
         body.pos = add3(add3(body.pos, scale3(dir, best)), scale3(n, depth));
         remaining = (remaining - best.max(0.) / speed).max(0.);
+        if let Some((end, step_end)) = trace_end {
+            if end - remaining < step_end - 1e-12 {
+                spin::waypoint(body, end - remaining);
+            }
+        }
         let col = colliders.get(index);
         let restitution = fixed_impulse(ctx, body, col, index, surfaces, material, face);
         // Anchored conveyor velocity changes impulses but not geometry.

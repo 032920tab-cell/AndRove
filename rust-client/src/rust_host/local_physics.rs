@@ -3024,6 +3024,7 @@ fn run_simulation(
                 gravity,
                 h,
                 &mut substep_contacts,
+                trace.then_some((h,h)),
             );
         }
         if sweep {
@@ -3040,6 +3041,11 @@ fn run_simulation(
             project_mechanical_constraint(mc, &mut assemblies);
         }
         physics_socket::settle(&mech_constraints, &linked_sockets, &mut assemblies);
+        if trace {
+            for body in assemblies.iter_mut().filter(|b| spin::traced(b)) {
+                spin::waypoint(body,h);
+            }
+        }
         if has_positions {
             position::observe(&assemblies);
         }
@@ -3551,6 +3557,7 @@ fn integrate_assembly(
     gravity: f64,
     h: f64,
     substep_contacts: &mut BTreeSet<(String, String)>,
+    trace_end: Option<(f64,f64)>,
 ) {
     let has_horiz_mover = asm.horizontal_drive;
     // 5. Integrate Linear Position with Swept/Resolved Static AABB Collisions (Restitution + Friction).
@@ -3572,7 +3579,7 @@ fn integrate_assembly(
 
     if asm.humanoid_id.is_none() && round::swept_fixed(asm,h,colliders,shapes.bounds(index,asm)) {
         asm.grounded = false;
-        return round::advance(ctx, asm, colliders, surface_rows, no_collide, h, substep_contacts, summaries);
+        return round::advance(ctx, asm, colliders, surface_rows, no_collide, h, substep_contacts, summaries, trace_end);
     }
 
     // Resolve each axis in turn so subsequent sweeps use the corrected pose.
@@ -8800,6 +8807,55 @@ mod tests {
         "#).exec().unwrap();
         pump_frames(&lua,&ctx,&sched,2,1./60.);
         lua.load("assert(table.concat(hits,',')=='1',table.concat(hits,','))").exec().unwrap();
+    }
+
+    #[test]
+    fn straight_rebounds_touch_only_sensors_on_the_timed_path() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=0
+            hits={}
+            for i,shape in {Enum.PartType.Ball,Enum.PartType.Block,Enum.PartType.Ball} do
+                local function part(x,z)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.one*.25
+                    p.Position=Vector3.new(x,i*40,z)
+                    p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                    return p
+                end
+                local wall=part(4.25,0)
+                wall.Size=Vector3.new(.25,12,12)
+                wall.Anchored=true
+                local body=part(0,0)
+                body.Shape=shape
+                body.AssemblyLinearVelocity=Vector3.xAxis*480
+                local bodies={body}
+                if i==3 then
+                    -- A second simulated solid splits the step at the wall hit.
+                    table.insert(bodies,part(30,0))
+                end
+                hits[i]={}
+                for j,z in {0,-2,-4,-6,0} do
+                    local sensor=part(if j==5 then 5 else 2,z)
+                    sensor.CanCollide=false
+                    if z==0 then sensor.Anchored=true else
+                        sensor.AssemblyLinearVelocity=Vector3.zAxis*480
+                        table.insert(bodies,sensor)
+                    end
+                    sensor.Touched:Connect(function(p) if p==body then table.insert(hits[i],j) end end)
+                end
+                workspace:StepPhysics(1/60,bodies)
+                assert(math.abs(body.Position.X)<.001,tostring(body.Position))
+                body.AssemblyLinearVelocity=Vector3.zero
+            end
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        lua.load(r#"
+            for i,list in hits do
+                table.sort(list)
+                assert(table.concat(list,",")=="1,2,4",i..": "..table.concat(list,","))
+            end
+        "#).exec().unwrap();
     }
 
     #[test]
