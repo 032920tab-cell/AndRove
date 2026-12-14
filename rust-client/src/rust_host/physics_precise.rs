@@ -31,7 +31,7 @@ impl MeshCache {
 }
 
 impl Scene {
-    fn mesh(
+    pub(super) fn mesh(
         &self,
         ctx: &world::WorldRef,
         col: &StaticCollider,

@@ -124,6 +124,56 @@ pub(super) fn sensor_bounds(b: &SimulatedAssembly, m: MemberView<'_>) -> Option<
     Some(area)
 }
 
+pub(super) fn sensor_mesh(
+    b: &SimulatedAssembly,
+    member: MemberView<'_>,
+    mesh: &geometry::FixedGeometry,
+) -> bool {
+    let mut work = 0;
+    let mut budget = 256;
+    for step in b.arcs.iter().flat_map(|steps| steps.iter()) {
+        let flight = step.flight(member);
+        if flight.angular == [0.; 3] {
+            if mesh
+                .cast(&flight.part, scale3(flight.linear, step.duration))
+                .is_ok_and(|hit| hit.is_some())
+            {
+                return true;
+            }
+            continue;
+        }
+        // At the midpoint every point of the moving shape is within
+        // speed * half_duration of its position anywhere in this interval.
+        // Reject empty intervals against actual mesh pieces, not their box.
+        let speed = flight.speed_bound() + len3(flight.linear);
+        let mut pending = [(0., 0.); 40];
+        pending[0] = (0., step.duration);
+        let mut count = 1;
+        while count > 0 && budget > 0 {
+            budget -= 1;
+            count -= 1;
+            let (start, end) = pending[count];
+            let mid = (start + end) * 0.5;
+            let part = flight.sample(mid, &mut SpinCursor::default()).0;
+            let margin = speed * (end - start) * 0.5;
+            match mesh.within_motion(&part, margin, &mut work) {
+                None => return false,
+                Some(false) => continue,
+                Some(true) => {}
+            }
+            if margin <= 1e-7 || mesh.within_motion(&part, 0., &mut work) == Some(true) {
+                return true;
+            }
+            if count + 2 <= pending.len() {
+                pending[count] = (mid, end);
+                pending[count + 1] = (start, mid);
+                count += 2;
+            }
+        }
+    }
+    false
+}
+
 pub(super) fn sensor_fixed(b: &SimulatedAssembly, m: MemberView<'_>, part: Solid) -> bool {
     let fixed = Flight {
         tumble: None,

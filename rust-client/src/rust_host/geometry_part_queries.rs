@@ -882,6 +882,11 @@ impl FixedGeometry {
     pub(in crate::rust_host) fn overlaps(&self,a:&PosedPrimitive)->Option<bool>{
         overlap(&Self::source(a),&self.0,0.,&mut 0).ok()
     }
+    pub(in crate::rust_host) fn within_motion(
+        &self, part: &PosedPrimitive, margin: f64, work: &mut usize,
+    ) -> Option<bool> {
+        overlap(&Self::source(part), &self.0, margin, work).ok()
+    }
     /// Unlike Shapecast, a physics sweep must report an initial surface
     /// contact. The caller distinguishes a resting hit from grazing.
     pub(in crate::rust_host) fn cast(&self,a:&PosedPrimitive,delta:V3)->mlua::Result<Option<(f64,V3,V3)>>{

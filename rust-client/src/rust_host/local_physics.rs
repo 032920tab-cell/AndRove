@@ -3488,6 +3488,15 @@ fn swept_trigger_contacts(
                     && !touch_groups.is_some_and(|g|g.excludes(member.id,&col.id)) {
                     return;
                 }
+                if rotating && col.shape & precise::MESH != 0 {
+                    if !col.can_touch || !area.overlaps(&col.bounds,TOUCH_MARGIN) { return; }
+                    if let Some(mesh) = scene.mesh(ctx,col) {
+                        if spin::sensor_mesh(body,member,&mesh) {
+                            insert_ordered_pair(contacts,member.id,&col.id);
+                        }
+                        return;
+                    }
+                }
                 if rotating && col.shape & precise::MESH == 0 {
                     if col.can_touch && area.overlaps(&col.bounds,TOUCH_MARGIN)
                         && precise::posed(ctx,&col.id,col.shape,col.bounds)
@@ -10422,6 +10431,50 @@ mod tests {
                 assert(table.concat(list,",")=="1,2,4",i..": "..table.concat(list,","))
             end
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn baked_sensors_follow_rotation_and_rebound_paths() {
+        let (lua,ctx,sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local g=game:GetService("GeometryService")
+            hits={}
+            for i,spin in {true,false} do
+                local center=Vector3.yAxis*(40*i)
+                local function part(size,offset,parent)
+                    local p=Instance.new("Part",parent)
+                    p.Size=size
+                    p.Position=center+offset
+                    p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                    return p
+                end
+                local body=part(if spin then Vector3.new(12,.25,.25) else Vector3.one*.25,Vector3.zero,workspace)
+                if spin then
+                    body.AssemblyAngularVelocity=Vector3.zAxis*math.pi*30
+                else
+                    part(Vector3.new(.25,12,12),Vector3.xAxis*4.25,workspace).Anchored=true
+                    body.AssemblyLinearVelocity=Vector3.xAxis*480
+                end
+                -- The third mesh straddles the path but has a gap at z=0.
+                for j,offset in (if spin then {Vector3.new(3,3,0),Vector3.new(3,-3,0),Vector3.new(3,3,-1)}
+                    else {Vector3.xAxis*2,Vector3.xAxis*5,Vector3.new(2,0,-1)}) do
+                    local model=Instance.new("Model")
+                    for _,z in {0,2} do
+                        part(Vector3.one*.2,offset+Vector3.zAxis*z,model).Anchored=true
+                    end
+                    local mesh=g:BakeToMeshAsync(model)
+                    mesh.CanCollide=false
+                    mesh.Parent=workspace
+                    mesh.Touched:Connect(function(p) if p==body then table.insert(hits,10*i+j) end end)
+                end
+                workspace:StepPhysics(1/60,{body})
+                body.AssemblyLinearVelocity=Vector3.zero
+                body.AssemblyAngularVelocity=Vector3.zero
+            end
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        lua.load("table.sort(hits) assert(table.concat(hits,',')=='11,21',table.concat(hits,','))").exec().unwrap();
     }
 
     #[test]
