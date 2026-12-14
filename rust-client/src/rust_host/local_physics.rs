@@ -6977,16 +6977,56 @@ mod tests {
     }
 
     #[test]
-    fn simultaneous_ball_impacts_use_preimpact_velocities() {
+    fn simultaneous_offset_impacts_turn_box_without_translation() {
         let (lua, _ctx, _sched) = setup_world(vec![]);
         lua.load(r#"
             workspace.Gravity=0
-            for i=1,12 do
+            local function part(s)
+                local p=Instance.new("Part",workspace)
+                if s~=0 then p.Shape=Enum.PartType.Ball end
+                p.Size=Vector3.one*2
+                p.Position=Vector3.new(s*4,30+s*.5,0)
+                p.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                p.AssemblyLinearVelocity=Vector3.xAxis*(-s*240)
+                return p
+            end
+            local a,b,c=part(-1),part(0),part(1)
+            workspace:StepPhysics(1/100,{b,c,a})
+            assert(b.AssemblyLinearVelocity.Magnitude<.001,tostring(b.AssemblyLinearVelocity))
+            assert((b.Position-Vector3.yAxis*30).Magnitude<.001,tostring(b.Position))
+            -- Two half-stud lever arms act on a cube with I = 2m/3.
+            local impulse=360/(1/a:GetMass()+.5/(b:GetMass()*2/3))
+            local spin=impulse/(b:GetMass()*2/3)
+            assert(math.abs(b.AssemblyAngularVelocity.Z-spin)<.001,tostring(b.AssemblyAngularVelocity))
+            assert(math.abs(b.CFrame.RightVector.Y-math.sin(spin/600))<.001,tostring(b.CFrame))
+            assert(math.abs(c.AssemblyLinearVelocity.X+spin*.5-120)<.001,tostring(c.AssemblyLinearVelocity))
+            -- The turning faces catch both departing balls a second time.
+            workspace:StepPhysics(1/150,{a,b,c})
+            assert(b.AssemblyLinearVelocity.Magnitude<.001,tostring(b.AssemblyLinearVelocity))
+            assert((a.AssemblyLinearVelocity+c.AssemblyLinearVelocity).Magnitude<.001)
+            assert(c.AssemblyLinearVelocity.Y>40,tostring(c.AssemblyLinearVelocity))
+            local x,y,z=part(-1),part(0),part(1)
+            workspace:StepPhysics(1/60,{y,z,x})
+            assert(y.AssemblyLinearVelocity.Magnitude<.001,tostring(y.AssemblyLinearVelocity))
+            assert((z.AssemblyLinearVelocity-c.AssemblyLinearVelocity).Magnitude<.01,tostring(z.AssemblyLinearVelocity))
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn simultaneous_primitive_impacts_use_preimpact_velocities() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            for i=1,28 do
                 local bounce=if i<=4 then .5 else .25
-                local spinning=i>8
-                local function ball(side)
+                local spinning=i>8 and i<=12
+                local function body(side)
                     local p=Instance.new("Part",workspace)
-                    p.Shape=Enum.PartType.Ball
+                    if i<=12 or (i>16 and i<=20 and side~=0) or (i>20 and i<=24 and side==0) then
+                        p.Shape=Enum.PartType.Ball
+                    elseif i>24 then
+                        p.Shape=Enum.PartType.Cylinder
+                    end
                     p.Size=Vector3.one*2
                     p.Position=Vector3.new(side*4,i*30,0)
                     p.CustomPhysicalProperties=PhysicalProperties.new(if side==0 then 2 else 1,1,bounce)
@@ -6994,7 +7034,7 @@ mod tests {
                     return p
                 end
                 local side=if i%2==0 then -1 else 1
-                local a,b,c=ball(side),ball(0),ball(-side)
+                local a,b,c=body(side),body(0),body(-side)
                 if spinning then b.AssemblyAngularVelocity=Vector3.zAxis*60 end
                 workspace:StepPhysics(1/60,if (i-1)%4<2 then {a,b,c} else {c,b,a})
                 assert(b.AssemblyLinearVelocity.Magnitude<.001,i..": "..tostring(b.AssemblyLinearVelocity))

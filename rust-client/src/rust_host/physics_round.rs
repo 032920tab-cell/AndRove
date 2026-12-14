@@ -177,7 +177,7 @@ pub(super) struct Sweep {
     spinning: Vec<usize>,
     fallback: Vec<usize>,
     rows: Vec<(usize, Aabb3)>,
-    ball_ties: Vec<(usize, usize)>,
+    ties: Vec<(usize, usize)>,
     member: Option<compound::Impact>,
 }
 
@@ -273,8 +273,12 @@ impl Sweep {
         ignore: &CollisionFilter,
         mut limit: f64,
     ) -> Option<(usize, usize, f64)> {
+        let horizon = limit;
+        // Conservative rotating casts stop within a spatial tolerance.
+        // Candidate ties are rechecked at the earliest pose before solving.
+        const TIE_WINDOW: f64 = 1e-8;
         self.member = None;
-        self.ball_ties.clear();
+        self.ties.clear();
         for (i, area) in &mut self.rows {
             let b = &bodies[*i];
             *area = if self.spinning.binary_search(i).is_ok() {
@@ -307,6 +311,7 @@ impl Sweep {
                         limit,
                         [self.rotates(lo), self.rotates(hi)],
                     ) {
+                        self.ties.clear();
                         limit = hit.time;
                         result = Some((lo, hi, limit));
                         self.member = Some(hit);
@@ -316,25 +321,24 @@ impl Sweep {
                 if !supported(a, b) {
                     continue;
                 }
-                if self.rotates(i) || self.rotates(j) {
-                    if !assemblies_ignore_collision(a, b, ignore) {
-                        if let Some(t) = spin::pair(a, b, limit, self.rotates(i), self.rotates(j)) {
-                            limit = t;
-                            self.member = None;
-                            result = Some((i.min(j), i.max(j), t));
-                        }
+                // Don't clip a symmetric cast just short of its last iteration
+                // because the other side rounded to a slightly earlier time.
+                let cast_limit = (limit + TIE_WINDOW).min(horizon);
+                let rotating = self.rotates(i) || self.rotates(j);
+                let time = if rotating {
+                    if assemblies_ignore_collision(a, b, ignore) {
+                        continue;
                     }
-                    continue;
-                }
-                if a.shape != 0 || b.shape != 0 {
-                    let time = if poly::pair(a, b) {
-                        poly::impact(a, b, limit)
+                    spin::pair(a, b, cast_limit, self.rotates(i), self.rotates(j))
+                } else if a.shape != 0 || b.shape != 0 {
+                    if poly::pair(a, b) {
+                        poly::impact(a, b, cast_limit)
                     } else if drum::parallel(a, b) {
-                        drum::impact(a, b, limit)
+                        drum::impact(a, b, cast_limit)
                     } else if a.shape == 1 && b.shape == 1 {
-                        box_contact::impact(a, b, limit)
+                        box_contact::impact(a, b, cast_limit)
                     } else if a.shape != 0 && b.shape != 0 {
-                        drum::mixed_impact(a, b, limit)
+                        drum::mixed_impact(a, b, cast_limit)
                     } else {
                         let (ball, cube) = if a.shape == 0 { (a, b) } else { (b, a) };
                         let v = sub3(ball.lin_vel, cube.lin_vel);
@@ -346,7 +350,7 @@ impl Sweep {
                             ball,
                             &precise::piece(cube, 0),
                             scale3(v, 1. / speed),
-                            speed * limit,
+                            speed * cast_limit,
                         )
                         // A spinning box may already be separating at the
                         // contact despite its center still approaching.
@@ -358,41 +362,40 @@ impl Sweep {
                             dot3(sub3(v, cross3(cube.ang_vel, arm)), n) < -1e-8
                         })
                         .map(|(d, _, _)| d / speed)
-                    };
-                    if let Some(t) = time.filter(|&t| t <= limit) {
-                        if !assemblies_ignore_collision(a, b, ignore) {
-                            limit = t;
-                            self.member = None;
-                            result = Some((i.min(j), i.max(j), t));
-                        }
                     }
-                    continue;
-                }
-                let delta = sub3(a.pos, b.pos);
-                let v = sub3(a.lin_vel, b.lin_vel);
-                let closing = -dot3(delta, v);
-                if closing <= 1e-9 {
-                    continue;
-                }
-                let reach = radius(a) + radius(b);
-                let gap = dot3(delta, delta) - reach * reach;
-                let disc = closing * closing - dot3(v, v) * gap;
-                if disc <= 0. {
-                    continue;
-                }
-                // Smaller root of |delta + v*t|² = reach², rationalized
-                // to avoid losing precision for balls already near contact.
-                let t = gap.max(0.) / (closing + disc.sqrt());
-                let tied = result.filter(|&(x, y, _)| {
-                    (limit - t).abs() <= 1e-12 && bodies[x].free_ball() && bodies[y].free_ball()
-                });
-                if (t > limit && tied.is_none()) || assemblies_ignore_collision(a, b, ignore) {
+                } else {
+                    let delta = sub3(a.pos, b.pos);
+                    let v = sub3(a.lin_vel, b.lin_vel);
+                    let closing = -dot3(delta, v);
+                    if closing <= 1e-9 {
+                        continue;
+                    }
+                    let reach = radius(a) + radius(b);
+                    let gap = dot3(delta, delta) - reach * reach;
+                    let disc = closing * closing - dot3(v, v) * gap;
+                    if disc <= 0. {
+                        continue;
+                    }
+                    // Smaller root of |delta + v*t|² = reach², rationalized
+                    // to avoid losing precision for balls already near contact.
+                    Some(gap.max(0.) / (closing + disc.sqrt()))
+                };
+                let Some(t) = time else { continue };
+                let tied =
+                    result.filter(|_| self.member.is_none() && (limit - t).abs() <= TIE_WINDOW);
+                if (t > limit && tied.is_none())
+                    || (!rotating && assemblies_ignore_collision(a, b, ignore))
+                {
                     continue;
                 }
                 if let Some((x, y, _)) = tied {
-                    self.ball_ties.push((x, y));
+                    if t > limit {
+                        self.ties.push((i.min(j), i.max(j)));
+                        continue;
+                    }
+                    self.ties.push((x, y));
                 } else {
-                    self.ball_ties.clear();
+                    self.ties.clear();
                 }
                 limit = limit.min(t);
                 self.member = None;
@@ -574,16 +577,20 @@ impl Sweep {
             let Some((i, j, _)) = pair else {
                 break;
             };
-            if !self.ball_ties.is_empty() && bodies[i].free_ball() && bodies[j].free_ball() {
-                self.ball_ties.push((i, j));
-                if resolve_ball_batch(
+            if !self.ties.is_empty() {
+                self.ties.push((i, j));
+                if resolve_primitive_batch(
                     ctx,
                     bodies,
-                    &self.ball_ties,
+                    &self.ties,
                     contacts,
                     summaries.as_deref_mut(),
                     (trace && remaining > 1e-12).then_some(duration - remaining),
                 ) {
+                    for &(x, y) in &self.ties {
+                        Self::track_spin(&mut self.spinning, x, &bodies[x]);
+                        Self::track_spin(&mut self.spinning, y, &bodies[y]);
+                    }
                     if remaining <= 1e-10 {
                         break;
                     }
@@ -632,7 +639,7 @@ impl Sweep {
 
 // Freeze restitution targets before applying any impulses. Recomputing them
 // after each pair makes the bounce depend on broad-phase traversal order.
-fn resolve_ball_batch(
+fn resolve_primitive_batch(
     ctx: &world::WorldRef,
     bodies: &mut [SimulatedAssembly],
     pairs: &[(usize, usize)],
@@ -646,6 +653,7 @@ fn resolve_ball_batch(
         face: summaries::Face,
         left: ContactArm,
         right: ContactArm,
+        normal_response: f64,
         target: f64,
         friction: f64,
         impulse: f64,
@@ -653,7 +661,8 @@ fn resolve_ball_batch(
     }
     let mut hits = Vec::with_capacity(pairs.len());
     for &(i, j) in pairs {
-        let (a, b) = (&bodies[i], &bodies[j]);
+        let (l, r) = bodies.split_at_mut(j);
+        let (a, b) = (&mut l[i], &mut r[0]);
         let Some((face, depth)) = contact(a, b) else {
             return false;
         };
@@ -662,7 +671,18 @@ fn resolve_ball_batch(
             return false;
         }
         let n = face.normal;
-        let speed = -dot3(sub3(a.lin_vel, b.lin_vel), n);
+        a.ensure_inertia(ctx);
+        b.ensure_inertia(ctx);
+        let half = scale3(n, 0.5 * depth);
+        let left = ContactArm {
+            arm: sub3(sub3(face.point, half), a.center()),
+            inverse: 1. / a.mass,
+        };
+        let right = ContactArm {
+            arm: sub3(add3(face.point, half), b.center()),
+            inverse: 1. / b.mass,
+        };
+        let speed = -dot3(sub3(left.velocity(a), right.velocity(b)), n);
         if speed <= 0. {
             return false;
         }
@@ -671,14 +691,9 @@ fn resolve_ball_batch(
             i,
             j,
             face,
-            left: ContactArm {
-                arm: scale3(n, -radius(a)),
-                inverse: 1. / a.mass,
-            },
-            right: ContactArm {
-                arm: scale3(n, radius(b)),
-                inverse: 1. / b.mass,
-            },
+            normal_response: left.response(a, n) + right.response(b, n),
+            left,
+            right,
             target: if speed > BOUNCE_VELOCITY_THRESHOLD {
                 speed * bounce
             } else {
@@ -708,8 +723,6 @@ fn resolve_ball_batch(
                 hit.face,
             );
         }
-        a.ensure_inertia(ctx);
-        b.ensure_inertia(ctx);
     }
     // Project accumulated impulses, so a later constraint can undo excess
     // normal force or reduce the friction budget of an earlier one.
@@ -719,12 +732,14 @@ fn resolve_ball_batch(
             let (l, r) = bodies.split_at_mut(hit.j);
             let (a, b) = (&mut l[hit.i], &mut r[0]);
             let n = hit.face.normal;
-            let inv = hit.left.inverse + hit.right.inverse;
-            let vn = dot3(sub3(a.lin_vel, b.lin_vel), n);
+            let inv = hit.normal_response;
+            let vn = dot3(sub3(hit.left.velocity(a), hit.right.velocity(b)), n);
             let next = (hit.impulse + (hit.target - vn) / inv).max(0.);
             let delta = next - hit.impulse;
             hit.impulse = next;
-            let mut push = scale3(n, delta);
+            // Off-center normal impulses also change the tangential velocity.
+            hit.left.push(a, scale3(n, delta));
+            hit.right.push(b, scale3(n, -delta));
             change = change.max(delta.abs() * inv);
             if hit.friction > 0. {
                 let rel = sub3(hit.left.velocity(a), hit.right.velocity(b));
@@ -743,11 +758,10 @@ fn resolve_ball_batch(
                 }
                 let diff = sub3(drag, hit.drag);
                 change = change.max(len3(diff) * inv);
-                push = add3(push, diff);
+                hit.left.push(a, diff);
+                hit.right.push(b, scale3(diff, -1.));
                 hit.drag = drag;
             }
-            hit.left.push(a, push);
-            hit.right.push(b, scale3(push, -1.));
         }
         if change < 1e-10 {
             break;
