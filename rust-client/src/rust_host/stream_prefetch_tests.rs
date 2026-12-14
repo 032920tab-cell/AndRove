@@ -60,9 +60,19 @@ fn shorter_callers_do_not_cancel_or_strand_the_longer_request() {
 
 #[test]
 fn player_stream_prefetch_validates_yields_and_resumes_on_arrival() {
-    let ctx=Rc::new(RefCell::new(world::World::from_snapshot(&json!({"version":1,"sequence":1,"local_player":"a","services":{"Players":"p","Workspace":"w"},"nodes":[
+    check_prefetch(json!({"StreamingEnabled":true,"StreamingMinRadius":96}),96.);
+}
+
+#[test]
+fn missing_stream_properties_use_host_radius_and_enabled_flag() {
+    check_prefetch(json!({}),128.);
+}
+
+fn check_prefetch(properties: serde_json::Value, radius:f64) {
+    let ctx=Rc::new(RefCell::new(world::World::from_snapshot(&json!({"version":1,"sequence":1,"local_player":"a","services":{"Players":"p","Workspace":"w"},
+    "client_api":{"workspaceSettings":{"StreamingEnabled":true,"StreamingMinRadius":128}},"nodes":[
         {"id":"game","name":"game","class_name":"DataModel","parent":null,"properties":{}},
-        {"id":"w","name":"Workspace","class_name":"Workspace","parent":"game","properties":{"StreamingEnabled":true,"StreamingMinRadius":96}},
+        {"id":"w","name":"Workspace","class_name":"Workspace","parent":"game","properties":properties},
         {"id":"p","name":"Players","class_name":"Players","parent":"game","properties":{}},
         {"id":"a","name":"A","class_name":"Player","parent":"p","properties":{"UserId":1}},
         {"id":"b","name":"B","class_name":"Player","parent":"p","properties":{"UserId":2}}
@@ -71,6 +81,7 @@ fn player_stream_prefetch_validates_yields_and_resumes_on_arrival() {
     let s = Rc::new(RefCell::new(scheduler::Scheduler::new()));
     scheduler::install(&lua, &s).unwrap();
     super::install_bindings(&lua, &ctx).unwrap();
+    assert_eq!(lua.load("return workspace.StreamingMinRadius").eval::<f64>().unwrap(),radius);
     lua.load(
         r##"
         p=game:GetService("Players").LocalPlayer
@@ -105,7 +116,7 @@ fn player_stream_prefetch_validates_yields_and_resumes_on_arrival() {
     let packet = q.service(now, false, false, |_| false).unwrap();
     assert_eq!(
         packet,
-        rove_client_core::replication_out::stream_prefetch_request([100., 0., -1.], 96., 2.)
+        rove_client_core::replication_out::stream_prefetch_request([100., 0., -1.], radius, 2.)
             .unwrap()
     );
     lua.load("assert(not done)").exec().unwrap();

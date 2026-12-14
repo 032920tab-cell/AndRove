@@ -741,6 +741,18 @@ pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
         ("DataModel", "MatchmakingType") => json!({"$enum":{"type":"MatchmakingType","name":"Default","value":0}}),
         ("DataModel", "GearGenreSetting") => json!({"$enum":{"type":"GearGenreSetting","name":"AllGenres","value":0}}),
         ("Workspace", "FilteringEnabled") => json!(true),
+        // Serialized class defaults from the Roblox 741 reflection database.
+        // These are read fallbacks, not evidence of received streaming state.
+        ("Workspace", "StreamingEnabled" | "StreamingAdaptiveRadius") => json!(false),
+        ("Workspace", "StreamingMinRadius") => json!(64),
+        ("Workspace", "StreamingTargetRadius") => json!(1024),
+        ("Workspace", "StreamingIntegrityMode") => json!({"$enum":{"type":"StreamingIntegrityMode","value":0}}),
+        ("Workspace", "ClientAnimatorThrottling") => json!({"$enum":{"type":"ClientAnimatorThrottlingMode","value":0}}),
+        ("Workspace", "LuauTypeCheckMode") => json!({"$enum":{"type":"LuauTypeCheckMode","value":0}}),
+        ("Workspace", "Retargeting") => json!({"$enum":{"type":"AnimatorRetargetingMode","value":0}}),
+        ("AvatarCollisionRules", "HitAndTouchDetectionMode") => json!({"$enum":{"type":"AvatarSettingsHitAndTouchDetectionMode","value":0}}),
+        ("Players", "Archivable" | "archivable" | "BanningEnabled") => json!(true),
+        ("Players", "UseStrafingAnimations") => json!(false),
         // Place settings read before Workspace's own properties arrive get
         // Roblox's defaults (a Roblox server: Gravity 196.2; sUNC's game reads it).
         ("Workspace", "Gravity") => json!(196.1999969482422),

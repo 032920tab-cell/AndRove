@@ -54,6 +54,51 @@ impl headless_luau::rust_host::client_data::Provider for LocalCatalog {
 }
 
 #[test]
+fn workspace_settings_follow_typed_host_updates_but_not_over_received_properties() {
+    let mut world = snapshot();
+    world["nodes"][1]["properties"] = json!({"StreamingTargetRadius":512});
+    let mut vm = Runtime::new(world, 32).unwrap();
+    run(&mut vm,r#"
+        assert(workspace.StreamingEnabled == false)
+        assert(workspace.StreamingMinRadius == 64 and workspace.StreamingTargetRadius == 512)
+        assert(workspace.ClientAnimatorThrottling == Enum.ClientAnimatorThrottlingMode.Default)
+        assert(workspace.Retargeting == Enum.AnimatorRetargetingMode.Default)
+        assert(workspace.LuauTypeCheckMode == Enum.LuauTypeCheckMode.Default)
+        assert(game.Players.Archivable and game.Players.BanningEnabled and not game.Players.UseStrafingAnimations)
+    "#);
+    let data = json!({
+        "workspaceSettings":{
+            "StreamingEnabled":true,"StreamingMinRadius":128,"StreamingTargetRadius":2048,
+            "StreamingIntegrityMode":"MinimumRadiusPause","StreamingAdaptiveRadius":true,
+            "ClientAnimatorThrottling":"Enabled","Retargeting":1,"LuauTypeCheckMode":"Strict",
+            "ReplicationFrequency":"Medium","ReplicationThroughput":"Low","InsertPoint":[2,3,-4],
+            "Gravity":0
+        },
+        "frustumStreaming":{"4":"Automatic"}
+    });
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(data)))).unwrap();
+    run(&mut vm,r#"
+        assert(workspace.StreamingEnabled and workspace.StreamingAdaptiveRadius)
+        assert(workspace.StreamingMinRadius == 128 and workspace.StreamingTargetRadius == 512)
+        assert(workspace.StreamingIntegrityMode == Enum.StreamingIntegrityMode.MinimumRadiusPause)
+        assert(workspace.ClientAnimatorThrottling == Enum.ClientAnimatorThrottlingMode.Enabled)
+        assert(workspace.Retargeting == Enum.AnimatorRetargetingMode.Disabled)
+        assert(workspace.LuauTypeCheckMode == Enum.LuauTypeCheckMode.Strict)
+        assert(workspace.ReplicationFrequency == Enum.ReplicationMode.Medium)
+        assert(workspace.ReplicationThroughput == Enum.ReplicationMode.Low)
+        assert(workspace.InsertPoint == Vector3.new(2,3,-4) and workspace.Gravity>0)
+        assert(game.Players.LocalPlayer.FrustumStreaming == Enum.FrustumStreamingMode.Automatic)
+    "#);
+    vm.patch_client_data(json!({"workspaceSettings":{
+        "StreamingEnabled":false,"StreamingMinRadius":-1,"Retargeting":"invalid"
+    }})).unwrap();
+    run(&mut vm,r#"
+        assert(not workspace.StreamingEnabled and workspace.StreamingMinRadius == 64)
+        assert(workspace.Retargeting == Enum.AnimatorRetargetingMode.Default)
+    "#);
+}
+
+#[test]
 fn thumbnail_variants_and_readiness_follow_host_updates() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     let data = json!({"userThumbnails":{

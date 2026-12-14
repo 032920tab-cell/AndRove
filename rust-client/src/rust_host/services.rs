@@ -9124,6 +9124,7 @@ mod player_stream;
 
 pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_getter(ctx, "RequestStreamAroundAsync", player_stream::getter);
+    player_stream::install_settings(ctx);
     ensure_enums(lua)?;
     ensure_value_types(lua)?;
     {
