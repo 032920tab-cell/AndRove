@@ -40,7 +40,7 @@ fn base_world() -> WorldRef {
     Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()))
 }
 
-fn setup() -> (Lua, WorldRef, Rc<RefCell<Scheduler>>) {
+pub(super) fn setup() -> (Lua, WorldRef, Rc<RefCell<Scheduler>>) {
     let lua = Lua::new();
     let world = base_world();
     let sched = Rc::new(RefCell::new(Scheduler::new()));

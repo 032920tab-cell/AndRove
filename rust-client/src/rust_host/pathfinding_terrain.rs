@@ -43,27 +43,48 @@ pub(super) fn collect(
     solids: &mut Vec<SolidObstacle>,
 ) -> Option<()> {
     let mut runs = Vec::new();
-    visit_navigation_cells(ctx, id, bounds.low, bounds.high, |p, material| {
-        runs.push(Run {
-            low: p,
-            high: p,
-            material,
-        });
-    });
+    visit_navigation_cells(
+        ctx,
+        id,
+        bounds.low,
+        bounds.high,
+        |p, material, bottom, top| {
+            runs.push(Run {
+                low: p,
+                high: p,
+                material: (material, bottom, top),
+            });
+        },
+    );
     if runs.is_empty() {
         return Some(());
     }
-    for axis in [0, 2, 1] {
+    for axis in [0, 2] {
         coalesce(&mut runs, axis);
     }
+    // Two identical partial layers on successive levels have an air
+    // gap. Only full cells may merge vertically.
+    let mut partial = Vec::new();
+    runs.retain(|run| {
+        if matches!(run.material, (_, 0, 255)) {
+            return true;
+        }
+        partial.push(*run);
+        false
+    });
+    coalesce(&mut runs, 1);
+    runs.append(&mut partial);
     if solids.len() + runs.len() > MAX_OBSTACLES_IN_QUERY {
         return None;
     }
     let materials = material_names();
     for run in runs {
-        let low = run.low.map(|n| n as f64 * CELL_SIZE);
-        let high = run.high.map(|n| (n as f64 + 1.) * CELL_SIZE);
-        let material = materials.get(&(run.material as i64)).map(String::as_str);
+        let (code, bottom, top) = run.material;
+        let mut low = run.low.map(|n| n as f64 * CELL_SIZE);
+        let mut high = run.high.map(|n| (n as f64 + 1.) * CELL_SIZE);
+        low[1] += f64::from(bottom) * (CELL_SIZE / 255.);
+        high[1] -= f64::from(255 - top) * (CELL_SIZE / 255.);
+        let material = materials.get(&(code as i64)).map(String::as_str);
         solids.push(SolidObstacle {
             bounds: Bounds { low, high },
             geom: ShapeGeometry::AxisAlignedYBox {
@@ -83,6 +104,48 @@ pub(super) fn collect(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn navigation_keeps_partial_water_and_rock_separate_across_levels() {
+        let (lua, ctx, _sched) = crate::rust_host::pathfinding_tests::setup();
+        lua.load(
+            r#"
+            local t,v=workspace.Terrain,Vector3.new
+            t:WriteVoxelChannels(Region3.new(v(0,0,0),v(4,8,4)),4,{
+                SolidMaterial={{{Enum.Material.Rock},{Enum.Material.Rock}}},
+                SolidOccupancy={{{.5},{.5}}}, LiquidOccupancy={{{.25},{.25}}}
+            })
+        "#,
+        )
+        .exec()
+        .unwrap();
+        let id = ctx
+            .borrow()
+            .nodes
+            .first_live_id_of_class("Terrain")
+            .unwrap();
+        let mut solids = Vec::new();
+        collect(
+            &ctx,
+            &id,
+            &HashMap::new(),
+            Bounds {
+                low: [0.; 3],
+                high: [4., 8., 4.],
+            },
+            &mut solids,
+        )
+        .unwrap();
+        solids.sort_by(|a, b| a.bounds.low[1].total_cmp(&b.bounds.low[1]));
+        assert_eq!(solids.len(), 4);
+        for (i, pair) in solids.chunks_exact(2).enumerate() {
+            let y = i as f64 * 4.;
+            assert_eq!(pair[0].bounds.low[1], y);
+            assert!((pair[0].bounds.high[1] - y - 4. * 128. / 255.).abs() < 1e-9);
+            assert!((pair[1].bounds.low[1] - pair[0].bounds.high[1]).abs() < 1e-9);
+            assert!((pair[1].bounds.high[1] - y - 4. * 192. / 255.).abs() < 1e-9);
+        }
+    }
 
     #[test]
     fn snapshot_runs_respect_offsets_holes_and_limits() {

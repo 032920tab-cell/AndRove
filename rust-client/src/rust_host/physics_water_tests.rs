@@ -26,6 +26,41 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn mixed_terrain_cell_has_distinct_solid_and_liquid_surfaces() {
+    run(r#"
+        local m=Enum.Material
+        t:WriteVoxelChannels(Region3.new(v(-4,16,-4),v(0,20,0)),4,{
+            SolidMaterial={{{m.Rock}}}, SolidOccupancy={{{.5}}}, LiquidOccupancy={{{.25}}}
+        })
+        local top=16+4*192/255
+        local floor=16+4*128/255
+        local o,d=v(-2,25,-2),v(0,-14,0)
+        local params=RaycastParams.new()
+        for _,ignore in {false,true} do
+            params.IgnoreWater=ignore
+            local height=ignore and floor or top
+            local expected=ignore and m.Rock or m.Water
+            local ray=workspace:Raycast(o,d,params)
+            assert(ray.Material==expected,"wrong layer")
+            near(ray.Position.Y,height)
+            local box=workspace:Blockcast(cf(o),v(1,1,1),d,params)
+            assert(box.Material==expected)
+            near(box.Distance,24.5-height,.005)
+            local ball=workspace:Spherecast(o,.5,d,params)
+            near(ball.Distance,24.5-height,.005)
+        end
+        assert(workspace:Raycast(v(-2,18.5,-2),d).Material==m.Rock)
+        assert(not workspace:Raycast(v(-2,17,-2),-d),"internal face")
+        assert(#workspace:GetPartBoundsInRadius(v(-2,18.8,-2),.25)==0)
+        assert(#workspace:GetPartBoundsInBox(cf(-2,18.8,-2),v(1,.5,1))==0)
+        local p=part(-2,25,10)
+        p.Position=o
+        workspace:StepPhysics(1,{p})
+        near(p.Position.Y,floor+1,.02)
+    "#)
+}
+
+#[test]
 fn replacing_common_snapshot_material_updates_support_and_water_sensors() {
     let (lua, ctx, _sched) = tests::setup_world(vec![json!({
         "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,

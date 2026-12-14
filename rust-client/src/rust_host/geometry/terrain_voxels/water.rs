@@ -77,7 +77,7 @@ pub(crate) struct Immersion {
 
 // Approximate the two channels by horizontal slabs. Solid comes first;
 // liquid cannot fill more than the free space left by a mixed voxel.
-fn layer(voxel: Voxel) -> Option<(f64, f64)> {
+pub(super) fn layer(voxel: Voxel) -> Option<(f64, f64)> {
     let (base, amount) = if voxel.material == MATERIAL_WATER {
         (0, voxel.occupancy)
     } else {

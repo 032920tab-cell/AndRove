@@ -5775,6 +5775,26 @@ pub(crate) mod terrain_voxels {
         fn matches_default(self, material: i32) -> bool {
             self.custom_slot == 0 && self.material == material
         }
+
+        fn solid_height(self) -> f64 {
+            if matches!(self.material, MATERIAL_WATER | MATERIAL_AIR) { 0. }
+            else { f64::from(self.occupancy) * (CELL_SIZE / 255.) }
+        }
+
+        fn layers(self, ignore_water: bool) -> impl Iterator<Item = (f64, f64, i32)> {
+            let height = self.solid_height();
+            let solid = (height > 0.).then_some((0., height, self.material));
+            let liquid = if ignore_water { None } else {
+                water::layer(self).map(|(lo, hi)| (lo, hi, MATERIAL_WATER))
+            };
+            [solid, liquid].into_iter().flatten()
+        }
+    }
+
+    fn slab(cell: [i32; 3], lo: f64, hi: f64) -> ([f64; 3], [f64; 3]) {
+        let [x,y,z] = cell.map(|n| f64::from(n) * CELL_SIZE);
+        ([x + HALF_CELL, y + (lo + hi) * 0.5, z + HALF_CELL],
+         [HALF_CELL, (hi - lo) * 0.5, HALF_CELL])
     }
 
     #[derive(Default)]
@@ -6099,13 +6119,14 @@ pub(crate) mod terrain_voxels {
         terrain_id: &str,
         min: [f64; 3],
         max: [f64; 3],
-        mut visit: impl FnMut([i32; 3], i32),
+        mut visit: impl FnMut([i32; 3], i32, u8, u8),
     ) {
         with_grid(ctx, terrain_id, |grid| {
             if let Some(grid) = grid {
                 for_each_cell_in_grid_aabb(grid, min, max, |cell, voxel| {
-                    if voxel.occupancy > 0 && voxel.material != MATERIAL_AIR {
-                        visit(cell, voxel.material);
+                    for (lo, hi, material) in voxel.layers(false) {
+                        let height = |v: f64| (v * 255. / CELL_SIZE).round() as u8;
+                        visit(cell, material, height(lo), height(hi));
                     }
                     true
                 });
@@ -6151,7 +6172,8 @@ pub(crate) mod terrain_voxels {
                             cell[1] as f64 * CELL_SIZE,
                             cell[2] as f64 * CELL_SIZE,
                         ];
-                        let max = [min[0] + CELL_SIZE, min[1] + CELL_SIZE, min[2] + CELL_SIZE];
+                        let max = [min[0] + CELL_SIZE, min[1] + voxel.solid_height(), min[2] + CELL_SIZE];
+                        if max[1] < query_min[1] { return true; }
                         out.push((min, max));
                         if out.len() >= limit {
                             return false;
@@ -6183,7 +6205,7 @@ pub(crate) mod terrain_voxels {
         query_max: [f64; 3],
         ignore_water: bool,
         work: &mut usize,
-    ) -> mlua::Result<Vec<([f64; 3], i32)>> {
+    ) -> mlua::Result<Vec<([f64; 3], f64, i32)>> {
         let mut cells = Vec::new();
         with_grid(ctx, terrain_id, |opt_grid| {
             let Some(grid) = opt_grid else {
@@ -6192,16 +6214,9 @@ pub(crate) mod terrain_voxels {
             let pad_min = [query_min[0] - 1e-6, query_min[1] - 1e-6, query_min[2] - 1e-6];
             let pad_max = [query_max[0] + 1e-6, query_max[1] + 1e-6, query_max[2] + 1e-6];
             for_each_cell_in_grid_aabb(grid, pad_min, pad_max, |cell, voxel| {
-                if voxel.occupancy > 0
-                    && voxel.material != MATERIAL_AIR
-                    && !(ignore_water && voxel.material == MATERIAL_WATER)
-                {
-                    let center = [
-                        cell[0] as f64 * CELL_SIZE + HALF_CELL,
-                        cell[1] as f64 * CELL_SIZE + HALF_CELL,
-                        cell[2] as f64 * CELL_SIZE + HALF_CELL,
-                    ];
-                    cells.push((center, voxel.material));
+                for (lo, hi, material) in voxel.layers(ignore_water) {
+                    let (center, half) = slab(cell, lo, hi);
+                    cells.push((center, half[1], material));
                 }
                 true
             });
@@ -6242,12 +6257,8 @@ pub(crate) mod terrain_voxels {
                     && voxel.material != MATERIAL_AIR
                     && voxel.material != MATERIAL_WATER
                 {
-                    let c = [
-                        cell[0] as f64 * CELL_SIZE + HALF_CELL,
-                        cell[1] as f64 * CELL_SIZE + HALF_CELL,
-                        cell[2] as f64 * CELL_SIZE + HALF_CELL,
-                    ];
-                    if sphere_box_rot(center, eff_r_sq, c, &IDENTITY_ROT, true, [HALF_CELL; 3]) {
+                    let (c, half) = slab(cell, 0., voxel.solid_height());
+                    if sphere_box_rot(center, eff_r_sq, c, &IDENTITY_ROT, true, half) {
                         found = true;
                         return false;
                     }
@@ -6305,14 +6316,10 @@ pub(crate) mod terrain_voxels {
                     && voxel.material != MATERIAL_AIR
                     && voxel.material != MATERIAL_WATER
                 {
-                    let c = [
-                        cell[0] as f64 * CELL_SIZE + HALF_CELL,
-                        cell[1] as f64 * CELL_SIZE + HALF_CELL,
-                        cell[2] as f64 * CELL_SIZE + HALF_CELL,
-                    ];
+                    let (c, half) = slab(cell, 0., voxel.solid_height());
                     let overlaps = if shape_is_identity {
                         (c[0] - shape.position[0]).abs() <= ah[0] + HALF_CELL
-                            && (c[1] - shape.position[1]).abs() <= ah[1] + HALF_CELL
+                            && (c[1] - shape.position[1]).abs() <= ah[1] + half[1]
                             && (c[2] - shape.position[2]).abs() <= ah[2] + HALF_CELL
                     } else {
                         boxes_overlap_with_axes(
@@ -6321,7 +6328,7 @@ pub(crate) mod terrain_voxels {
                             ah,
                             c,
                             id_axes,
-                            [HALF_CELL; 3],
+                            half,
                         )
                     };
                     if overlaps {
@@ -6387,19 +6394,13 @@ pub(crate) mod terrain_voxels {
     /// surface one-sided, so a ray that starts inside water or solid terrain
     /// does not hit the surface it leaves; a voxel face is a surface only where
     /// the ray comes from a voxel of a lower class.
-    fn terrain_ray_class(voxel: Option<&Voxel>, ignore_water: bool) -> u8 {
-        match voxel {
-            Some(v) if v.occupancy > 0 && v.material != MATERIAL_AIR => {
-                if v.material != MATERIAL_WATER {
-                    2
-                } else if ignore_water {
-                    0
-                } else {
-                    1
-                }
-            }
-            _ => 0,
+    fn terrain_ray_class(voxel: Option<&Voxel>, height: f64, ignore_water: bool) -> u8 {
+        let Some(v) = voxel else { return 0 };
+        if v.solid_height() > 0. && height <= v.solid_height() { return 2; }
+        if !ignore_water && water::layer(*v).is_some_and(|(lo,hi)| height >= lo && height <= hi) {
+            return 1;
         }
+        0
     }
 
     /// 3D Amanatides-Woo DDA voxel raycast over the sparse `4x4x4`-stud `TerrainGrid`.
@@ -6488,20 +6489,15 @@ pub(crate) mod terrain_voxels {
                 {
                     break;
                 }
-                let here = terrain_ray_class(grid.cells.get(&cur), ignore_water);
-                if here > 0 {
-                    let voxel = grid.cells[&cur];
-                    let center = [
-                        cur[0] as f64 * CELL_SIZE + HALF_CELL,
-                        cur[1] as f64 * CELL_SIZE + HALF_CELL,
-                        cur[2] as f64 * CELL_SIZE + HALF_CELL,
-                    ];
+                for (lo, hi, material) in grid.cells.get(&cur).into_iter().flat_map(|v| v.layers(ignore_water)) {
+                    let here = if material == MATERIAL_WATER { 1 } else { 2 };
+                    let (center, half) = slab(cur, lo, hi);
                     let cur_lim = best.map_or(limit, |(bt, _, _)| bt);
                     if let Some((t, n)) = ray_box(
                         origin,
                         direction,
                         &CFrameValue::new(center, IDENTITY_ROT),
-                        [HALF_CELL; 3],
+                        half,
                         cur_lim,
                     ) {
                         // Only a surface the ray enters from outside counts: not
@@ -6512,11 +6508,22 @@ pub(crate) mod terrain_voxels {
                             cur[1] + n[1].round() as i32,
                             cur[2] + n[2].round() as i32,
                         ];
+                        let outside = if n[1] > 0. && hi < CELL_SIZE {
+                            // Upper face inside this cell: either air or
+                            // liquid lies above the solid, never another solid.
+                            0
+                        } else if n[1] < 0. && lo > 0. {
+                            2 // lower face of liquid against its solid base
+                        } else {
+                            let height = (origin[1] + direction[1] * t - f64::from(from[1]) * CELL_SIZE)
+                                .clamp(0., CELL_SIZE);
+                            terrain_ray_class(grid.cells.get(&from), height, ignore_water)
+                        };
                         if dot3(n, direction) < 0.
-                            && terrain_ray_class(grid.cells.get(&from), ignore_water) < here
+                            && outside < here
                             && best.is_none_or(|(bt, _, _)| t < bt)
                         {
-                            best = Some((t, n, voxel.material));
+                            best = Some((t, n, material));
                         }
                     }
                 }

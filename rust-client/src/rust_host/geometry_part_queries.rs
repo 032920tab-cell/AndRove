@@ -1972,7 +1972,7 @@ fn sweep_world(
                             continue;
                         }
                         if part_class == PartClass::Terrain {
-                            for (center, mat_val) in terrain_voxels::terrain_cells_in_aabb(
+                            for (center, half_y, mat_val) in terrain_voxels::terrain_cells_in_aabb(
                                 ctx,
                                 candidate,
                                 swept_aabb.low,
@@ -1980,7 +1980,7 @@ fn sweep_world(
                                 cf.ignore_water,
                                 &mut work,
                             )? {
-                                let half = [2.0, 2.0, 2.0];
+                                let half = [2.0, half_y, 2.0];
                                 if !swept_aabb.overlaps_center_extents(center, half) {
                                     continue;
                                 }
