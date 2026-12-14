@@ -438,6 +438,43 @@ fn marketplace_metadata_separates_targets_and_scopes_developer_products() {
 }
 
 #[test]
+fn catalog_id_lists_resolve_by_kind_without_crossing_snapshot_topics() {
+    let mut initial=snapshot();
+    initial["client_api"]["items"]=json!({
+        "2":{"Id":2,"Name":"Sky Hat","AssetType":8,"Owned":true},
+        "4":{"Id":5,"Name":"Wrong"},
+        "6":{"Id":6,"Name":"Wrong kind","ItemType":"Bundle"}
+    });
+    let mut vm=Runtime::new(initial,32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "avatarCatalog":[2,{"id":2,"itemType":"Bundle"},4,6,7,2,{"Id":3,"Name":"Direct"}],
+        "items":{"7":{"Id":7,"Name":"Hidden"}},
+        "bundles":{"2":{"id":2,"name":"Sky Set","bundleType":"BodyParts","isEditable":true}},
+        "recommendedBundles":{"2":[2,88]},
+        "recommendedAssets":{"Hat":{"0":[2,4,6,7]}}
+    }))))).unwrap();
+    run(&mut vm,r#"
+        local a=game:GetService("AvatarEditorService")
+        local page=a:SearchCatalogAsync({SearchKeyword="sky"}):GetCurrentPage()
+        assert(#page==2,tostring(#page))
+        assert(page[1].ItemType=="Asset" and page[1].Name=="Sky Hat" and page[1].Owned==nil)
+        assert(page[2].ItemType=="Bundle" and page[2].Name=="Sky Set" and page[2].IsEditable==nil)
+        assert(#a:SearchCatalog():GetCurrentPage()==3)
+        local assets=a:GetRecommendedAssetsAsync(Enum.AvatarAssetType.Hat,2)
+        assert(#assets==1 and assets[1].Id==2 and assets[1].Owned==nil)
+        local bundles=a:GetRecommendedBundlesAsync(2)
+        assert(#bundles==1 and bundles[1].Name=="Sky Set")
+    "#);
+    vm.patch_client_data(json!({"items":{},"bundles":{},"recommendedBundles":{"2":[2]}})).unwrap();
+    run(&mut vm,r#"
+        local a=game.AvatarEditorService
+        local page=a:SearchCatalog():GetCurrentPage()
+        assert(#page==1 and page[1].Id==3)
+        assert(#a:GetRecommendedBundlesAsync(2)==0)
+    "#);
+}
+
+#[test]
 fn catalog_search_filters_sorts_and_freezes_host_results() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     let mut items: Vec<_> = (1..=12).map(|id| json!({

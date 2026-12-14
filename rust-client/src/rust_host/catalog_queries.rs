@@ -97,6 +97,94 @@ fn convert(lua: &Lua, v: &Json, depth: u8) -> Result<Value> {
     }
 }
 
+// Resolve only explicit list entries, never enumerate the detail topics or
+// fall through to web requests. Asset and bundle numbers can overlap.
+fn local_list(
+    lua: &Lua,
+    ctx: &WorldRef,
+    rows: &Json,
+    fixed: Option<&'static str>,
+) -> Result<Value> {
+    let rows = rows
+        .as_array()
+        .filter(|a| a.len() <= 10000)
+        .ok_or_else(|| err("Invalid catalog list"))?;
+    let world = ctx.borrow();
+    let api = &world.snapshot["client_api"];
+    let out = lua.create_table_with_capacity(rows.len(), 0)?;
+    let mut seen = std::collections::HashSet::new();
+    let identity = |row: &Json| {
+        row.get("Id")
+            .or_else(|| row.get("id"))
+            .and_then(Json::as_i64)
+    };
+    let kind_of = |row: &Json| match row.get("ItemType").or_else(|| row.get("itemType")) {
+        Some(v) if v == "Bundle" || v == 2 => Some("Bundle"),
+        Some(v) if v == "Asset" || v == 1 => Some("Asset"),
+        Some(_) => Some("Invalid"),
+        None if ["bundleType", "BundleType", "bundleTypeId", "BundleTypeId"]
+            .iter()
+            .any(|k| row.get(*k).is_some()) =>
+        {
+            Some("Bundle")
+        }
+        None => None,
+    };
+    for source in rows {
+        let explicit = kind_of(source);
+        let kind = fixed.or(explicit).unwrap_or("Asset");
+        if kind == "Invalid" || explicit.is_some_and(|v| v != kind) {
+            continue;
+        }
+        let Some(id) = source.as_i64().or_else(|| identity(source)) else {
+            // Recommendations may already have the nested Item/Creator/Product shape.
+            if fixed.is_some() && source.is_object() {
+                out.raw_push(convert(lua, source, 1)?)?;
+            }
+            continue;
+        };
+        if !(1..=9_007_199_254_740_991).contains(&id) || seen.contains(&(kind, id)) {
+            continue;
+        }
+        let reference = source.is_number()
+            || source.as_object().is_some_and(|m| {
+                m.keys()
+                    .all(|k| matches!(k.as_str(), "id" | "Id" | "ItemType" | "itemType"))
+            });
+        let host;
+        let mut row = source;
+        if reference {
+            let topic = if kind == "Bundle" { "bundles" } else { "items" };
+            let key = id.to_string();
+            let detail = if let Some(records) = api.get(topic) {
+                records.get(&key)
+            } else {
+                host = client_data::lookup(lua, topic, Some(&key), None);
+                host.as_ref()
+            };
+            if let Some(detail) = detail {
+                if identity(detail) != Some(id) || kind_of(detail).is_some_and(|v| v != kind) {
+                    continue;
+                }
+                row = detail;
+            } else if source.is_number() || fixed.is_none() {
+                continue;
+            }
+        }
+        if fixed.is_none() && !row.get("Name").or_else(|| row.get("name")).is_some_and(Json::is_string) {
+            continue;
+        }
+        let Value::Table(item) = convert(lua, row, 1)? else {
+            continue;
+        };
+        item.raw_set("Id", id)?;
+        item.raw_set("ItemType", kind)?;
+        seen.insert((kind, id));
+        out.raw_push(item)?;
+    }
+    Ok(Value::Table(out))
+}
+
 pub(in crate::rust_host) fn search_rows(lua: &Lua, ctx: &WorldRef) -> Result<Value> {
     let world = ctx.borrow();
     let snapshot = world.snapshot["client_api"].get("avatarCatalog");
@@ -107,7 +195,7 @@ pub(in crate::rust_host) fn search_rows(lua: &Lua, ctx: &WorldRef) -> Result<Val
     };
     match snapshot.or(host.as_ref()) {
         None | Some(Json::Null) => Ok(Value::Table(lua.create_table()?)),
-        Some(rows @ Json::Array(items)) if items.len() <= 10000 => convert(lua, rows, 0),
+        Some(rows @ Json::Array(_)) => local_list(lua, ctx, rows, None),
         _ => Err(err("Invalid avatar catalog")),
     }
 }
@@ -125,11 +213,18 @@ fn host_item(lua: &Lua, key: &str, n: i64) -> Result<Option<Value>> {
     convert(lua, &row, 0).map(Some)
 }
 
-fn recommendations_ready(lua: &Lua, rows: Json) -> Result<Start> {
-    if !rows.is_array() {
-        return Err(err("Invalid catalog recommendations"));
-    }
-    Ok(Start::Ready(values(vec![convert(lua, &rows, 0)?])))
+fn recommendations_ready(
+    lua: &Lua,
+    ctx: &WorldRef,
+    kind: &'static str,
+    rows: Json,
+) -> Result<Start> {
+    Ok(Start::Ready(values(vec![local_list(
+        lua,
+        ctx,
+        &rows,
+        Some(kind),
+    )?])))
 }
 
 fn check(v: &Json, n: i64) -> Result<()> {
@@ -173,13 +268,15 @@ pub(super) fn recommendations(
         return Err(err("Invalid bundle id"));
     }
     if has_topic(ctx, "recommendedBundles") {
-        return ready(
+        return recommendations_ready(
             lua,
+            ctx,
+            "Bundle",
             session(ctx, "recommendedBundles", n).unwrap_or(json!([])),
         );
     }
     if let Some(rows) = client_data::lookup(lua, "recommendedBundles", Some(&n.to_string()), None) {
-        return recommendations_ready(lua, rows);
+        return recommendations_ready(lua, ctx, "Bundle", rows);
     }
     Ok(Start::Fetch(
         Request::Get(format!(
@@ -492,8 +589,10 @@ pub(super) fn asset_recommendations(
         .and_then(|v| v.get("recommendedAssets"))
     {
         let items = &data[name];
-        return ready(
+        return recommendations_ready(
             lua,
+            ctx,
+            "Asset",
             items
                 .get(n.to_string())
                 .or_else(|| items.get("0"))
@@ -503,7 +602,7 @@ pub(super) fn asset_recommendations(
     }
     let lookup = |key: &str| client_data::lookup(lua, "recommendedAssets", Some(name), Some(key));
     if let Some(rows) = lookup(&n.to_string()).or_else(|| if n == 0 { None } else { lookup("0") }) {
-        return recommendations_ready(lua, rows);
+        return recommendations_ready(lua, ctx, "Asset", rows);
     }
     let url=format!("https://catalog.roblox.com/v2/recommendations/assets?assetTypeId={ty}&assetId={n}&numItems=10&details=true");
     Ok(Start::Fetch(

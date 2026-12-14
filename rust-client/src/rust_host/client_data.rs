@@ -24,8 +24,10 @@ pub trait Provider: 'static {
     /// `items` and `bundles` take decimal IDs. `bundlesByAsset` returns
     /// bundle IDs or rows for an asset ID. `recommendedBundles` takes a
     /// bundle ID; `recommendedAssets` takes a type name and context ID
-    /// ("0" for defaults). Both return arrays of public catalog rows.
-    /// `avatarCatalog` returns public item rows. `audioCatalog`, `freeModels`
+    /// ("0" for defaults). Both accept arrays of public rows or numeric
+    /// references into the matching detail topic. `avatarCatalog` accepts
+    /// public rows, numeric asset IDs, or {Id, ItemType} references into
+    /// `items` or `bundles`. `audioCatalog`, `freeModels`
     /// and `freeDecals` return Creator Store asset/creator records; these
     /// catalogs are unkeyed so searches stay local. `audioMetadata` takes
     /// a decimal asset ID and returns a single Creator Store record.
