@@ -310,9 +310,6 @@ type PhysicsServiceStates =
 mod service_pages;
 use service_pages::LocalPages;
 
-fn player_get_friends_online(lua: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
-    Ok(MultiValue::from_vec(vec![Value::Table(lua.create_table()?)]))
-}
 fn chat_set_bubble_chat_settings(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     if !matches!(args.front(), Some(Value::Table(_))) {
         return Err(mlua::Error::RuntimeError("Unable to cast value to Dictionary".into()));
@@ -1650,7 +1647,7 @@ fn player_method(
             let is_friend = if own_uid == Some(requested_uid) {
                 false
             } else {
-                player_friend_override(ctx, id, requested_uid)
+                player_friend_override(lua, ctx, id, own_uid, requested_uid)
             };
             result.push_back(Value::Boolean(is_friend));
         }
@@ -1763,7 +1760,7 @@ fn resolve_network_ping_seconds(ctx: &WorldRef) -> f64 {
     0.045
 }
 
-fn player_friend_override(ctx: &WorldRef, player_id: &str, target_uid: i64) -> bool {
+fn player_friend_override(lua: &Lua, ctx: &WorldRef, player_id: &str, own_uid: Option<i64>, target_uid: i64) -> bool {
     let world = ctx.borrow();
     if let Some(list) = world
         .nodes
@@ -1773,10 +1770,16 @@ fn player_friend_override(ctx: &WorldRef, player_id: &str, target_uid: i64) -> b
     {
         return list.iter().any(|v| v.as_i64() == Some(target_uid));
     }
-    if let Some(list) = world.snapshot.get("friends").and_then(Json::as_array) {
-        return list.iter().any(|v| v.as_i64() == Some(target_uid));
+    let local = world.snapshot.get("local_player").and_then(Json::as_str) == Some(player_id);
+    let legacy = local && world.snapshot.get("friends").and_then(Json::as_array)
+        .is_some_and(|list| list.iter().any(|v| v.as_i64() == Some(target_uid)));
+    drop(world);
+    if let Some(uid) = own_uid {
+        if let Some(found) = service_pages::contains_friend(lua, ctx, uid, target_uid) {
+            return found;
+        }
     }
-    false
+    legacy
 }
 
 fn player_group_info(ctx: &WorldRef, player_id: &str, group_id: i64) -> (bool, i64, String) {
@@ -2004,45 +2007,51 @@ pub(crate) fn local_mouse(lua: &Lua, ctx: &WorldRef, player: &str) -> mlua::Resu
     Ok(mouse_id)
 }
 
-/// `Players:GetUserThumbnailAsync` returns `(content, isReady)`. There is no
-/// CDN fetch here, so report a stable constructed URL and mark it ready.
+/// The host supplies an optional {Content, IsReady} record per exact variant.
+/// A local content reference alone does not establish that the image is ready.
 fn players_thumbnail(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    if ctx.borrow().nodes.class_name(id) != Some("Players") {
-        return Err(expected("Players", "GetUserThumbnailAsync"));
+    const METHOD: &str = "GetUserThumbnailAsync";
+    if !service_is_live(ctx, id, "Players") {
+        return Err(expected("Players", METHOD));
     }
-    let values = collect_args(args);
-    let user_id = values
-        .first()
-        .and_then(|v| match v {
-            Value::Integer(n) => Some(*n),
-            Value::Number(n) if n.fract() == 0. => Some(*n as i64),
-            _ => None,
-        })
-        .ok_or_else(|| {
-            mlua::Error::RuntimeError(match values.first() {
-                None | Some(Value::Nil) => "Argument 1 missing or nil".into(),
-                _ => "GetUserThumbnailAsync expects a UserId integer".into(),
-            })
-        })?;
-    let size = match values.get(2) {
-        Some(Value::UserData(item)) => {
-            super::enums::enum_item_name(item).unwrap_or_else(|_| "Size420x420".into())
-        }
-        _ => "Size420x420".to_owned(),
+    let scoped = super::scoped_user::argument(ctx, args.front())?;
+    let user = match scoped {
+        Some(uid) => uid,
+        None => nonnegative_i64_arg(args.front(), METHOD, "userId")?,
     };
-    let dimensions = match size.as_str() {
-        "Size150x150" => "150x150",
-        "Size180x180" => "180x180",
-        "Size352x352" => "352x352",
-        _ => "420x420",
+    let variant = |index, class: &str| match args.get(index) {
+        Some(Value::UserData(item)) if super::enums::enum_item_type(item) == Some(class) =>
+            super::enums::enum_item_name(item),
+        _ => Err(mlua::Error::runtime(format!("{METHOD} expects Enum.{class}"))),
     };
-    let url = format!(
-        "https://www.roblox.com/headshot-thumbnail/image?userId={user_id}&width={dimensions}&height={dimensions}&format=png"
-    );
-    Ok(MultiValue::from_vec(vec![
-        Value::String(lua.create_string(&url)?),
-        Value::Boolean(true),
-    ]))
+    let kind = variant(1, "ThumbnailType")?;
+    let size = variant(2, "ThumbnailSize")?;
+    let image = match kind.as_str() {
+        "HeadShot" => "AvatarHeadShot",
+        "AvatarBust" => "AvatarBust",
+        "AvatarThumbnail" => "Avatar",
+        _ => return Err(mlua::Error::runtime("Invalid thumbnail type")),
+    };
+    let pixels = size.strip_prefix("Size").and_then(|s| s.split_once('x'))
+        .filter(|(w, h)| w == h).map(|(w, _)| w)
+        .ok_or_else(|| mlua::Error::runtime("Invalid thumbnail size"))?;
+    let key = match scoped {
+        Some(_) => format!("scoped/{}/{user}/{kind}/{size}", super::scoped_user::experience(ctx)),
+        None => format!("{user}/{kind}/{size}"),
+    };
+    let row = super::client_data::keyed_record(lua, ctx, "userThumbnails", &key);
+    let content = row.as_ref().and_then(|v| v.get("Content")).and_then(Json::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 8192 && !s.chars().any(char::is_control));
+    let ready = content.is_some() && row.as_ref().is_some_and(|v| v["IsReady"] == true);
+    let uri = match content {
+        Some(s) => lua.create_string(s)?,
+        // A scoped User is not a global user ID. Also, the avatar bust
+        // thumbnail service has no 48px variant.
+        None if scoped.is_some() || (image == "AvatarBust" && pixels == "48") =>
+            lua.create_string("")?,
+        None => lua.create_string(format!("rbxthumb://type={image}&id={user}&w={pixels}&h={pixels}"))?,
+    };
+    Ok(MultiValue::from_vec(vec![Value::String(uri), Value::Boolean(ready)]))
 }
 
 /// TeleportService:GetArrivingTeleportGui(): the gui a teleport brought along
@@ -9516,7 +9525,6 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_method(ctx, "TestService", "Message", test_service_message);
     world::register_method(ctx, "Players", "GetFriendsAsync", service_pages::friends);
     world::register_method(ctx, "AssetService", "GetGamePlacesAsync", service_pages::places);
-    world::register_method(ctx, "Player", "GetFriendsOnline", player_get_friends_online);
     world::register_method(ctx, "Chat", "SetBubbleChatSettings", chat_set_bubble_chat_settings);
     world::register_method(ctx, "VoiceChatService", "IsVoiceEnabledForUserIdAsync", voice_is_enabled_for_user);
     for (name, method) in [

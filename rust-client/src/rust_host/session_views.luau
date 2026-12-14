@@ -52,6 +52,7 @@ local function online(p,limit,here)
 end
 function M.GetFriendsInUniverseAsync(p) return online(p,200,true) end
 function M.GetFriendsOnlineAsync(p,max) return online(p,max or 200,false) end
+M.GetFriendsOnline=M.GetFriendsOnlineAsync
 function M.GetFriendsWhoPlayedAsync(p)
     local history=read("friendsWhoPlayed",p.UserId)
     if history then return history end

@@ -83,6 +83,25 @@ fn rows(lua: &Lua, ctx: &WorldRef, topic: &str, id: i64) -> mlua::Result<Vec<Jso
     }
 }
 
+pub(super) fn contains_friend(lua: &Lua, ctx: &WorldRef, uid: i64, target: i64) -> Option<bool> {
+    let key = uid.to_string();
+    let contains = |value: &Json| {
+        value.as_array().is_some_and(|rows| {
+            rows.len() <= 10000
+                && rows.iter().any(|row| {
+                    row["Id"].as_i64() == Some(target)
+                        && row["Username"].as_str().is_some_and(|s| !s.is_empty())
+                })
+        })
+    };
+    if let Some(record) = ctx.borrow().snapshot["client_api"]["friendPages"].get(&key) {
+        return Some(contains(record));
+    }
+    client_data::lookup(lua, "friendPages", Some(&key), None)
+        .as_ref()
+        .map(contains)
+}
+
 pub(super) fn friends(
     lua: &Lua,
     ctx: &WorldRef,

@@ -490,6 +490,7 @@ pub(super) fn install(ctx: &WorldRef) {
                     "GetFriendsInServerAsync",
                     "GetFriendsInUniverseAsync",
                     "GetFriendsOnlineAsync",
+                    "GetFriendsOnline",
                     "GetFriendsWhoPlayedAsync",
                     "GetJoinData",
                     "AddReplicationFocus",

@@ -54,6 +54,62 @@ impl headless_luau::rust_host::client_data::Provider for LocalCatalog {
 }
 
 #[test]
+fn thumbnail_variants_and_readiness_follow_host_updates() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    let data = json!({"userThumbnails":{
+        "4/HeadShot/Size48x48":{"Content":"rbxassetid://37","IsReady":true},
+        "4/AvatarBust/Size180x180":{"Content":"rbxassetid://38","IsReady":false},
+        "4/AvatarThumbnail/Size420x420":{"IsReady":true}
+    }});
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(data)))).unwrap();
+    run(&mut vm,r#"
+        local p,t,s=game.Players,Enum.ThumbnailType,Enum.ThumbnailSize
+        local uri,ready=p:GetUserThumbnailAsync(4,t.HeadShot,s.Size48x48)
+        assert(ready and uri=="rbxassetid://37")
+        uri,ready=p:GetUserThumbnailAsync(4,t.AvatarBust,s.Size180x180)
+        assert(not ready and uri=="rbxassetid://38")
+        uri,ready=p:GetUserThumbnailAsync(4,t.AvatarThumbnail,s.Size420x420)
+        assert(not ready and uri=="rbxthumb://type=Avatar&id=4&w=420&h=420")
+        for _,size in s:GetEnumItems() do
+            local w=size.Name:match("Size(%d+)x")
+            uri,ready=p:GetUserThumbnailAsync(7,t.HeadShot,size)
+            assert(not ready and uri=="rbxthumb://type=AvatarHeadShot&id=7&w="..w.."&h="..w)
+        end
+        uri,ready=p:GetUserThumbnailAsync(User.fromId(4),t.HeadShot,s.Size48x48)
+        assert(not ready and uri=="")
+        assert(not pcall(p.GetUserThumbnailAsync,p,4,s.Size48x48,t.HeadShot))
+        assert(not pcall(p.GetUserThumbnailAsync,p,4,t.HeadShot))
+    "#);
+    vm.patch_client_data(json!({"userThumbnails":{
+        "4/AvatarBust/Size180x180":{"Content":"rbxassetid://39","IsReady":true}
+    }})).unwrap();
+    run(&mut vm,r#"
+        local uri,ready=game.Players:GetUserThumbnailAsync(4,Enum.ThumbnailType.AvatarBust,Enum.ThumbnailSize.Size180x180)
+        assert(ready and uri=="rbxassetid://39")
+    "#);
+}
+
+#[test]
+fn local_friend_ids_do_not_leak_into_other_players() {
+    let mut world = snapshot();
+    world["friends"] = json!([99]);
+    world["nodes"].as_array_mut().unwrap().push(json!({
+        "id":"other","name":"Guest","class_name":"Player","parent":"players","properties":{"UserId":8}
+    }));
+    let mut vm = Runtime::new(world, 32).unwrap();
+    run(&mut vm, r#"
+        assert(game.Players.LocalPlayer:IsFriendsWith(99))
+        assert(not game.Players.Guest:IsFriendsWith(99))
+    "#);
+    vm.patch_client_data(json!({"friendPages":{"8":[{"Id":77,"Username":"Sky"}]}})).unwrap();
+    run(&mut vm, r#"
+        assert(game.Players.Guest:IsFriendsWithAsync(77))
+        assert(not game.Players.LocalPlayer:IsFriendsWithAsync(77))
+        assert(game.Players.LocalPlayer:IsFriendsWith(99))
+    "#);
+}
+
+#[test]
 fn host_pages_keep_independent_cursors_and_filter_experience_records() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     let friends: Vec<_> = (1..=101).map(|i|json!({
@@ -61,6 +117,7 @@ fn host_pages_keep_independent_cursors_and_filter_experience_records() {
     })).collect();
     let data = json!({
         "friendPages":{"4":friends},
+        "friendsOnline":{"4":[{"VisitorId":101,"IsOnline":true},{"VisitorId":102,"IsOnline":true}]},
         "gamePlaces":{"12":[{"PlaceId":20,"Name":"Lobby"},{"PlaceId":21,"Name":"Other","UniverseId":99}]},
         "developerProducts":{"12":[{"ProductId":42,"Name":"Paint","PriceInRobux":3,"Extra":true},
             {"ProductId":43,"Name":"Other","UniverseId":99}]}
@@ -68,6 +125,11 @@ fn host_pages_keep_independent_cursors_and_filter_experience_records() {
     vm.set_client_data_provider(Some(Box::new(LocalCatalog(data)))).unwrap();
     run(&mut vm,r#"
         local players=game:GetService("Players")
+        assert(players.LocalPlayer:IsFriendsWith(101))
+        assert(players.LocalPlayer:IsFriendsWithAsync(201))
+        assert(not players.LocalPlayer:IsFriendsWith(202))
+        assert(#players.LocalPlayer:GetFriendsOnline(1)==1)
+        assert(players.LocalPlayer:GetFriendsOnline()[2].VisitorId==102)
         local a,b=players:GetFriendsAsync(4),players:GetFriendsAsync(4)
         assert(a:IsA("FriendPages") and not a.IsFinished)
         local first=a:GetCurrentPage()
@@ -90,6 +152,7 @@ fn host_pages_keep_independent_cursors_and_filter_experience_records() {
     vm.patch_client_data(json!({"friendPages":{"4":[]},"gamePlaces":{"12":[{"PlaceId":25,"Name":"Next"}]}})).unwrap();
     run(&mut vm,r#"
         assert(game.Players:GetFriendsAsync(4).IsFinished)
+        assert(not game.Players.LocalPlayer:IsFriendsWith(101))
         assert(#game.Players:GetFriendsAsync(4):GetCurrentPage()==0)
         assert(game.AssetService:GetGamePlacesAsync():GetCurrentPage()[1].Name=="Next")
     "#);

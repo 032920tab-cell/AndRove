@@ -64,6 +64,7 @@ pub(super) fn lookup(
         | "deviceCamera"
         | "profile"
         | "userInfo"
+        | "userThumbnails"
         | "userIds"
         | "callInvites"
         | "rsvp"
