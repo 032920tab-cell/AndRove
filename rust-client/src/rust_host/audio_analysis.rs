@@ -1,10 +1,21 @@
 //! Pull analysis only when queried; never run an FFT for volume reads.
 use super::*;
+use std::cell::OnceCell;
+
+/// One pull window per mixer, not a growing history per analyzer. Expose
+/// independent Lua arrays so edits by one caller cannot affect the next.
+pub(super) struct Window {
+    id: String,
+    epoch: u64,
+    signal: Vec<f64>,
+    levels: OnceCell<(f64, f64)>,
+    bins: OnceCell<Vec<f64>>,
+}
 
 fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<(String, f64)>> {
     let links = audio_wiring::audio_inputs(lua, ctx);
     let mut incoming: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (dst, source) in &links {
+    for (dst, source) in links.inputs() {
         incoming.entry(dst).or_default().push(source);
     }
     let mut stack = vec![(analyzer, 1.)];
@@ -33,7 +44,7 @@ fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<(String, f6
     }
     Some(inputs)
 }
-fn mix(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Vec<f64>> {
+fn mix(lua: &Lua, ctx: &WorldRef, id: &str, complete: &mut bool) -> mlua::Result<Vec<f64>> {
     let Some(inputs) = upstream(lua, ctx, id) else {
         return Ok(vec![]);
     };
@@ -64,7 +75,10 @@ fn mix(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Vec<f64>> {
         a.demand = true;
         a.last_read = now;
         a.poll(lua, &p.uri, now);
-        let Some(pcm) = &a.samples else { continue };
+        let Some(pcm) = &a.samples else {
+            *complete = false;
+            continue;
+        };
         let ([start, _], [lo, hi]) = p.bounds(a.duration);
         for (i, sample) in out.iter_mut().enumerate() {
             let mut at = p.position - ((n - i) as f64 / RATE) * p.speed;
@@ -77,6 +91,32 @@ fn mix(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Vec<f64>> {
         }
     }
     Ok(out)
+}
+
+fn window(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Rc<Window>> {
+    let epoch = ctx.borrow().nodes.epoch();
+    if let Some(hit) = lua
+        .app_data_ref::<Store>()
+        .and_then(|s| s.mixer.as_ref()?.window.clone())
+        .filter(|w| w.id == id && w.epoch == epoch)
+    {
+        return Ok(hit);
+    }
+    let mut complete = true;
+    let signal = mix(lua, ctx, id, &mut complete)?;
+    let result = Rc::new(Window {
+        id: id.to_owned(),
+        epoch,
+        signal,
+        levels: OnceCell::new(),
+        bins: OnceCell::new(),
+    });
+    if complete && !result.signal.is_empty() {
+        if let Some(m) = ensure_store(lua).mixer.as_mut() {
+            m.window = Some(result.clone());
+        }
+    }
+    Ok(result)
 }
 
 /// Radix-2 FFT with a periodic Hann window, normalized to the RMS of a
@@ -122,19 +162,24 @@ pub(super) fn spectrum(
     id: &str,
     _: MultiValue,
 ) -> mlua::Result<MultiValue> {
-    let bins = if flag(ctx, id, "SpectrumEnabled", true) {
-        fft(&mix(lua, ctx, id)?)
-    } else {
-        vec![]
-    };
-    one(Value::Table(lua.create_sequence_from(bins)?))
+    if !flag(ctx, id, "SpectrumEnabled", true) {
+        return one(Value::Table(lua.create_table()?));
+    }
+    let data = window(lua, ctx, id)?;
+    let bins = data.bins.get_or_init(|| fft(&data.signal));
+    one(Value::Table(
+        lua.create_sequence_from(bins.iter().copied())?,
+    ))
 }
 pub(super) fn level(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
-    let data = mix(lua, ctx, id)?;
-    let volume = if key == "PeakLevel" {
-        data.iter().fold(0_f64, |p, x| p.max(x.abs()))
-    } else {
-        (data.iter().map(|x| x * x).sum::<f64>() / data.len().max(1) as f64).sqrt()
-    };
+    let data = window(lua, ctx, id)?;
+    let &(peak, rms) = data.levels.get_or_init(|| {
+        let (peak, sum) = data
+            .signal
+            .iter()
+            .fold((0_f64, 0_f64), |(p, s), &x| (p.max(x.abs()), s + x * x));
+        (peak, (sum / data.signal.len().max(1) as f64).sqrt())
+    });
+    let volume = if key == "PeakLevel" { peak } else { rms };
     Ok(Some(Value::Number(volume)))
 }

@@ -59,7 +59,7 @@ struct Asset {
     loading_samples: bool,
     samples: Option<audio_samples::Pcm>,
     last_read: f64,
-    attempts: u16,
+    waiting: bool,
 }
 impl Asset {
     fn status(&self) -> content_status::Status {
@@ -72,7 +72,8 @@ impl Asset {
         }
     }
     fn request(&mut self, lua: &Lua, uri: &str) {
-        if self.pending.is_some()
+        if self.waiting
+            || self.pending.is_some()
             || self.failed
             || self.samples.is_some()
             || self.duration > 0. && (!self.demand || self.analysis_failed)
@@ -80,15 +81,10 @@ impl Asset {
             return;
         }
         self.loading_samples = self.demand;
-        self.pending = audio_samples::load(lua, uri, self.demand);
-        if self.pending.is_none() {
-            self.attempts += 1;
-            if self.attempts >= 64
-                || uri.starts_with("rbxasset://workspace/")
-                || lua
-                    .app_data_ref::<std::sync::Arc<dyn crate::animation_assets::AnimationBackend>>()
-                    .is_none()
-            {
+        match audio_samples::load(lua, uri, self.demand) {
+            Ok(rx) => self.pending = Some(rx),
+            Err(audio_samples::LoadError::Busy) => self.waiting = true,
+            Err(audio_samples::LoadError::Unavailable) => {
                 self.failed = self.duration == 0.;
                 self.analysis_failed = true;
             }
@@ -100,6 +96,7 @@ impl Asset {
                 Ok(Some(result)) => {
                     self.duration = result.duration;
                     self.samples = result.pcm;
+                    self.analysis_failed = self.loading_samples && self.samples.is_none();
                     self.last_read = now;
                     self.pending = None;
                 }
@@ -206,6 +203,7 @@ impl Player {
 }
 #[derive(Default)]
 pub(super) struct Mixer {
+    window: Option<Rc<analysis::Window>>,
     next_id: u64,
     last_header: u64,
     prune: bool,
@@ -244,6 +242,7 @@ fn ensure(lua: &Lua, ctx: &WorldRef, id: &str, force: bool, analysis: bool) -> m
     let uri = reference(ctx, id);
     let mut entering = false;
     if old.is_none_or(|p| p.uri != uri) {
+        m.window = None;
         let mut p = Player {
             uri: uri.clone(),
             playing: old.is_none() && flag(ctx, id, "IsPlaying", false),
@@ -294,6 +293,7 @@ fn command(
     let mut store = ensure_store(lua);
     let now = clock(store.clock);
     let m = store.mixer.as_deref_mut().unwrap();
+    m.window = None;
     let p = m.players.get_mut(id).unwrap();
     let was = p.active();
     let mut ret = Value::Nil;
@@ -414,7 +414,9 @@ fn setter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Value) -> mlua:
     }
     ensure(lua, ctx, id, false, false)?;
     let mut store = ensure_store(lua);
-    let p = store.mixer.as_mut().unwrap().players.get_mut(id).unwrap();
+    let mixer = store.mixer.as_mut().unwrap();
+    mixer.window = None;
+    let p = mixer.players.get_mut(id).unwrap();
     if key == "TimePosition" {
         p.position = raw.as_f64().unwrap();
     }
@@ -544,6 +546,7 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
     let Some(m) = store.mixer.as_mut() else {
         return Ok(());
     };
+    m.window = None;
     let mut notices = Vec::new();
     let mut status = Vec::new();
     let w = ctx.borrow();
@@ -566,10 +569,15 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
         m.prune = false;
     }
     for (uri, a) in &mut m.assets {
-        if a.pending.is_none() && a.samples.is_none() && (a.failed || a.duration > 0. && !a.demand)
+        if a.pending.is_none()
+            && a.samples.is_none()
+            && (a.failed || a.duration > 0. && (!a.demand || a.analysis_failed))
         {
             continue;
         }
+        // A full decoder pool is temporary, not an invalid asset. Retry at
+        // most once per mixer tick, irrespective of IsReady polling.
+        a.waiting = false;
         let before = a.status();
         a.poll(lua, uri, end);
         if a.status() != before {
@@ -592,6 +600,9 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
                         .request(lua, &p.uri);
                 }
             }
+        }
+        if p.ready && !p.playing && p.actions.is_empty() {
+            continue;
         }
         let asset = m.assets.get(&p.uri);
         if asset.is_some_and(|a| a.failed) && p.playing {

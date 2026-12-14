@@ -20,6 +20,34 @@ pub(super) struct Pcm {
     pub samples: Vec<i16>,
 }
 impl Pcm {
+    /// Charge the allocation, including unused growth space. Reserve before
+    /// allocating so concurrent decoders cannot all spend the same budget.
+    fn reserve(&mut self, needed: usize, frames: Option<u64>) -> Option<()> {
+        if needed > MAX_SAMPLES {
+            return None;
+        }
+        let old = self.samples.capacity();
+        if old >= needed {
+            return Some(());
+        }
+        let expected = frames.unwrap_or(MAX_SAMPLES as u64).min(MAX_SAMPLES as u64) as usize;
+        let size = needed.max((old * 2).min(expected));
+        let charge = size - old;
+        RESIDENT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_add(charge).filter(|v| *v <= MAX_RESIDENT)
+            })
+            .ok()?;
+        if self
+            .samples
+            .try_reserve_exact(size - self.samples.len())
+            .is_err()
+        {
+            RESIDENT.fetch_sub(charge, Ordering::Relaxed);
+            return None;
+        }
+        Some(())
+    }
     pub fn at(&self, time: f64) -> f64 {
         if !time.is_finite() || time < 0. {
             return 0.;
@@ -56,7 +84,7 @@ const MAX_RESIDENT: usize = 48 * 1024 * 1024;
 static RESIDENT: AtomicUsize = AtomicUsize::new(0);
 impl Drop for Pcm {
     fn drop(&mut self) {
-        RESIDENT.fetch_sub(self.samples.len(), Ordering::Relaxed);
+        RESIDENT.fetch_sub(self.samples.capacity(), Ordering::Relaxed);
     }
 }
 fn decode(bytes: Vec<u8>, demand: bool) -> Option<Loaded> {
@@ -121,7 +149,7 @@ fn decode(bytes: Vec<u8>, demand: bool) -> Option<Loaded> {
             return None;
         }
         count = count.checked_add(size)?;
-        if !demand {
+        if !demand || frames.is_some_and(|n| n > MAX_SAMPLES as u64) {
             if let Some(frames) = frames.filter(|n| *n > 0) {
                 let duration = frames as f64 / rate as f64;
                 return (duration <= 86400.).then_some(Loaded {
@@ -134,9 +162,7 @@ fn decode(bytes: Vec<u8>, demand: bool) -> Option<Loaded> {
             }
             continue;
         }
-        if count > MAX_SAMPLES {
-            return None;
-        }
+        data.reserve(count, frames)?;
         if buffer
             .as_ref()
             .is_none_or(|b| b.capacity() < decoded.capacity() * channels)
@@ -146,11 +172,7 @@ fn decode(bytes: Vec<u8>, demand: bool) -> Option<Loaded> {
         let scratch = buffer.as_mut()?;
         scratch.copy_interleaved_ref(decoded);
         let mono = scratch.samples().chunks_exact(channels);
-        RESIDENT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                n.checked_add(mono.len()).filter(|v| *v <= MAX_RESIDENT)
-            })
-            .ok()?;
+        debug_assert_eq!(mono.len(), size);
         data.samples.extend(mono.map(|frame| {
             let sample = frame.iter().sum::<f32>() / channels as f32;
             (sample.clamp(-1., 1.) * 32768.).round() as i16
@@ -165,7 +187,15 @@ fn decode(bytes: Vec<u8>, demand: bool) -> Option<Loaded> {
     })
 }
 
-pub(super) fn load(lua: &Lua, uri: &str, demand: bool) -> Option<Receiver<Option<Loaded>>> {
+pub(super) enum LoadError {
+    Busy,
+    Unavailable,
+}
+pub(super) fn load(
+    lua: &Lua,
+    uri: &str,
+    demand: bool,
+) -> Result<Receiver<Option<Loaded>>, LoadError> {
     static WORKERS: AtomicUsize = AtomicUsize::new(0);
     struct Permit;
     impl Drop for Permit {
@@ -178,18 +208,19 @@ pub(super) fn load(lua: &Lua, uri: &str, demand: bool) -> Option<Receiver<Option
         .map(|b| b.clone());
     let local = uri.starts_with("rbxasset://workspace/");
     if uri.is_empty() || uri.len() > 1024 || (!local && backend.is_none()) {
-        return None;
+        return Err(LoadError::Unavailable);
     }
     WORKERS
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
             (n < 4).then_some(n + 1)
         })
-        .ok()?;
+        .map_err(|_| LoadError::Busy)?;
     let permit = Permit;
     let workspace = if local {
-        Some(crate::rust_host::source_helpers::resolve_workspace_asset(
-            lua, uri,
-        )?)
+        Some(
+            crate::rust_host::source_helpers::resolve_workspace_asset(lua, uri)
+                .ok_or(LoadError::Unavailable)?,
+        )
     } else {
         None
     };
@@ -204,6 +235,6 @@ pub(super) fn load(lua: &Lua, uri: &str, demand: bool) -> Option<Receiver<Option
                 .and_then(|bytes| decode(bytes, demand));
             let _ = tx.send(result);
         })
-        .ok()?;
-    Some(rx)
+        .map_err(|_| LoadError::Unavailable)?;
+    Ok(rx)
 }

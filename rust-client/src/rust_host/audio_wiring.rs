@@ -105,9 +105,14 @@ type Graph = BTreeMap<String, Edge>;
 pub(super) struct Snapshot(Rc<Graph>);
 
 /// Snapshot only live input edges, including the graph's cycle rejection.
-pub(super) fn audio_inputs(lua: &Lua, ctx: &WorldRef) -> Vec<(String, String)> {
-    graph(lua, ctx).values().filter(|edge| edge.input != "Sidechain")
-        .map(|edge| (edge.target.clone(), edge.source.clone())).collect()
+pub(super) fn audio_inputs(lua: &Lua, ctx: &WorldRef) -> Snapshot {
+    Snapshot(graph(lua, ctx))
+}
+impl Snapshot {
+    pub(super) fn inputs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.values().filter(|edge| edge.input != "Sidechain")
+            .map(|edge| (edge.target.as_str(), edge.source.as_str()))
+    }
 }
 struct Cache {
     owner: Weak<RefCell<World>>,

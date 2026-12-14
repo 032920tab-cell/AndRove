@@ -196,6 +196,57 @@ fn waveform_wires_and_fft_use_real_audio() {
         local max=1
         for i=2,#spec do if spec[i]>spec[max] then max=i end end
         assert(max==33,tostring(max))
+        spec[max]=0
+        assert(a:GetSpectrum()[max]>0.17)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    let first = ensure_store(&lua)
+        .mixer
+        .as_ref()
+        .unwrap()
+        .window
+        .clone()
+        .unwrap();
+    lua.load("assert(a.RmsLevel>0 and a.PeakLevel>0 and #a:GetSpectrum()==512)")
+        .exec()
+        .unwrap();
+    assert!(Rc::ptr_eq(
+        &first,
+        ensure_store(&lua)
+            .mixer
+            .as_ref()
+            .unwrap()
+            .window
+            .as_ref()
+            .unwrap()
+    ));
+    lua.load(
+        r#"
+        f.Volume=0.25
+        assert(math.abs(a.PeakLevel-0.125)<0.002)
+        p.Volume=0.5
+        assert(math.abs(a.PeakLevel-0.0625)<0.002)
+        p:Stop()
+        assert(a.RmsLevel==0 and a:GetSpectrum()[33]==0)
+        p:Play()
+        assert(a.PeakLevel>0)
+        p.TimePosition=0
+        assert(a.PeakLevel==0)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    super::super::step(&lua, &ctx, 0.125).unwrap();
+    assert!(ensure_store(&lua).mixer.as_ref().unwrap().window.is_none());
+    lua.load(
+        r#"
+        assert(a.RmsLevel>0)
+        w.SourceInstance=nil
+        assert(a.RmsLevel==0)
+        w.SourceInstance=p
+        assert(a.RmsLevel>0)
         a.SpectrumEnabled=false
         assert(#a:GetSpectrum()==0 and a.RmsLevel>0)
         a.SpectrumEnabled=true
@@ -205,6 +256,66 @@ fn waveform_wires_and_fft_use_real_audio() {
     )
     .exec()
     .unwrap();
+}
+
+#[test]
+fn saturated_decoder_pool_retries_even_if_readiness_is_polled_repeatedly() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct SlowFixture(Arc<AtomicBool>);
+    impl AnimationBackend for SlowFixture {
+        fn load(&self, _: &str) -> Result<Json, AssetError> {
+            Err(AssetError::LocalUnavailable)
+        }
+        fn content_bytes(&self, _: &str) -> Result<Vec<u8>, AssetError> {
+            for _ in 0..1000 {
+                if self.0.load(Ordering::Acquire) {
+                    return Ok(tone());
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(AssetError::LocalUnavailable)
+        }
+    }
+    let (lua, ctx, _) = setup();
+    let release = Arc::new(AtomicBool::new(false));
+    lua.set_app_data(Arc::new(SlowFixture(release.clone())) as Arc<dyn AnimationBackend>);
+    lua.load(
+        r#"
+        batch={}
+        for i=1,9 do
+            local item=Instance.new("AudioPlayer",audio)
+            item.Asset="rbxassetid://"..i
+            batch[i]=item
+        end
+        for i=1,120 do assert(not batch[9].IsReady) end
+    "#,
+    )
+    .exec()
+    .unwrap();
+    release.store(true, Ordering::Release);
+    {
+        let store = ensure_store(&lua);
+        let assets = &store.mixer.as_ref().unwrap().assets;
+        assert!(assets.values().filter(|a| a.waiting).count() >= 5);
+        assert!(assets.values().all(|a| !a.failed));
+    }
+    for _ in 0..500 {
+        super::super::step(&lua, &ctx, 0.).unwrap();
+        if ensure_store(&lua)
+            .mixer
+            .as_ref()
+            .unwrap()
+            .assets
+            .values()
+            .all(|a| a.duration > 0.)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    lua.load("for _,item in batch do assert(item.IsReady and item.TimeLength==1) end")
+        .exec()
+        .unwrap();
 }
 #[test]
 fn scheduled_actions_are_sample_clocked_even_in_a_single_tick() {
