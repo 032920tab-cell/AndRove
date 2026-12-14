@@ -258,6 +258,7 @@ impl SlotIndex {
 
 #[derive(Default, Clone)]
 struct Scene {
+    meshes: RefCell<precise::MeshCache>,
     slots: Vec<SlotIndex>,
     fixed: Vec<StaticCollider>,
     // One conservative bound per consecutive run of static parts. Scanning
@@ -531,6 +532,7 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
                 }
                 (PartSlot::Fixed(i), Some(true)) => {
                     let i = i as usize;
+                    scene.meshes.borrow_mut().forget(id);
                     if let Some(part) = fixed_part(ctx, scan, &scan.parts[index], &mut st.surfaces) {
                         let scene = Rc::make_mut(scene);
                         if part.can_collide != scene.fixed[i].can_collide {
@@ -3276,7 +3278,7 @@ fn swept_trigger_contacts(
             }
             let mut test = |col: &StaticCollider| {
                 if col.can_touch && crosses(start, delta, col.bounds)
-                    && precise::fixed_crossing(ctx,precise::sensor(body,member),col,delta) {
+                    && precise::fixed_crossing(ctx,scene,precise::sensor(body,member),col,delta) {
                     insert_ordered_pair(contacts, &member.id, &col.id);
                 }
             };
@@ -5179,7 +5181,7 @@ fn process_touch_events(
                 break;
             }
             if part.can_touch && ca.bounds.overlaps(&part.bounds, TOUCH_MARGIN)
-                && precise::touches(ctx,ca,&part.id,part.shape,part.bounds) {
+                && precise::fixed_touch(ctx,scene,ca,part) {
                 insert_ordered_pair(&mut new_overlaps, ca.id, &part.id);
             }
         }
@@ -7621,6 +7623,38 @@ mod tests {
             scene.trigger(i, true);
         }
         assert_eq!(nearby(&scene), [32, 60, 63]);
+    }
+
+    #[test]
+    fn baked_collision_mesh_keeps_gaps_and_invalidates_after_a_move() {
+        let (lua,_world,_sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local g=game:GetService("GeometryService")
+            local model=Instance.new("Model")
+            for _,x in {-2,2} do
+                local a=Instance.new("Part",model)
+                a.Anchored=true;a.Size=Vector3.one*2
+                a.CFrame=CFrame.new(x,30,0)
+            end
+            local obstacle=g:BakeToMeshAsync(model)
+            obstacle.Parent=workspace
+            local function drop(x,expect)
+                local p=Instance.new("Part",workspace)
+                p.CFrame=CFrame.new(x,35,0);p.Size=Vector3.one
+                p.AssemblyLinearVelocity=Vector3.new(0,-600,0)
+                workspace:StepPhysics(1/60,{p})
+                local y=expect and 31.5 or 25
+                assert(math.abs(p.Position.Y-y)<.03,tostring(p.Position))
+                assert(#p:GetTouchingParts()==(expect and 1 or 0))
+                p:Destroy()
+            end
+            drop(0,false)
+            drop(2,true)
+            obstacle.CFrame=CFrame.new(2,30,0)
+            drop(0,true)
+            drop(2,false)
+        "#).exec().unwrap()
     }
 
     #[test]

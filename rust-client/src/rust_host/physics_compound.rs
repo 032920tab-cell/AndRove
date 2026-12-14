@@ -233,7 +233,7 @@ impl Shapes {
                 let mut real_face = None;
                 let candidate = if exact {
                     if !bounds.swept(path).overlaps(&obstacle, 1e-5) {continue;}
-                    match precise::sweep(ctx, precise::piece(body,p.index), bounds, col, AXIS, delta) {
+                    match precise::sweep(ctx, colliders.scene, precise::piece(body,p.index), bounds, col, AXIS, delta) {
                         Some((distance, face)) => {
                             real_face = Some(face);
                             initial + distance

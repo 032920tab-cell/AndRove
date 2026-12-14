@@ -810,6 +810,17 @@ fn sweep(
     if overlap(a, b, motion.margin + start_touch, work)? {
         return Ok(None);
     }
+    sweep_pieces(a, b, motion, limit, false, work)
+}
+
+fn sweep_pieces(
+    a: &Body,
+    b: &Body,
+    motion: Motion,
+    limit: f64,
+    initial: bool,
+    work: &mut usize,
+) -> mlua::Result<Option<ConvexHit>> {
     let mut best: Option<ConvexHit> = None;
     for i in 0..a.piece_count() {
         let ap = a.piece(i);
@@ -835,6 +846,9 @@ fn sweep(
                 best.as_ref().map_or(limit, |h| h.distance),
                 work,
             )? {
+                if initial && hit.distance == 0. {
+                    return Ok(Some(hit));
+                }
                 if hit.distance > 0. && best.as_ref().is_none_or(|h| hit.distance < h.distance) {
                     best = Some(hit)
                 }
@@ -842,6 +856,45 @@ fn sweep(
         }
     }
     Ok(best)
+}
+
+/// Immutable world-space geometry for a single fixed part. The stepper
+/// loads these only after a broad-phase hit and drops them on part edits.
+pub(in crate::rust_host) struct FixedGeometry(Body);
+impl FixedGeometry {
+    pub(in crate::rust_host) fn load(ctx:&WorldRef,id:&str)->Option<Self>{
+        let target=Body::load(ctx,id,None,None,&mut 0).ok()?;
+        if matches!(target.geometry,Geometry::Primitive(_)){return None}
+        Some(Self(target))
+    }
+    pub(in crate::rust_host) fn bytes(&self)->usize {
+        std::mem::size_of::<Self>()+match &self.0.geometry {
+            Geometry::Primitive(_)=>0,
+            Geometry::Hulls(h)=>h.capacity()*std::mem::size_of::<Vec<V3>>()+
+                h.iter().map(|v|v.capacity()*std::mem::size_of::<V3>()).sum::<usize>(),
+            Geometry::Mesh(m)=>m.vertices.capacity()*std::mem::size_of::<V3>()+
+                m.faces.capacity()*std::mem::size_of::<[usize;3]>(),
+        }
+    }
+    fn source(a:&PosedPrimitive)->Body{
+        Body::primitive(CFrameValue::new(a.position,a.rotation),a.support_half(),a.shape)
+    }
+    pub(in crate::rust_host) fn overlaps(&self,a:&PosedPrimitive)->Option<bool>{
+        overlap(&Self::source(a),&self.0,0.,&mut 0).ok()
+    }
+    /// Unlike Shapecast, a physics sweep must report an initial surface
+    /// contact. The caller distinguishes a resting hit from grazing.
+    pub(in crate::rust_host) fn cast(&self,a:&PosedPrimitive,delta:V3)->mlua::Result<Option<(f64,V3,V3)>>{
+        let body=Self::source(a);
+        let mut work=0;
+        let distance=length3(delta);
+        if distance<1e-10 {
+            return Ok(overlap(&body,&self.0,0.,&mut work)?.then_some((0.,a.position,[0.;3])));
+        }
+        let motion=Motion{center:body.center,direction:scale3(delta,1./distance),length:distance,gradient:0.,margin:0.};
+        let result=sweep_pieces(&body,&self.0,motion,distance+1e-7,true,&mut work)?;
+        Ok(result.map(|v|(v.distance,v.point,v.normal)))
+    }
 }
 
 fn params(

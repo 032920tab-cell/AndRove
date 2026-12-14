@@ -11,6 +11,7 @@ use super::{
 
 #[path = "geometry_part_queries.rs"]
 mod part_queries;
+pub(super) use part_queries::FixedGeometry;
 #[path = "apply_mesh.rs"]
 mod apply_mesh;
 #[path = "terrain_materials.rs"]
@@ -2161,6 +2162,10 @@ fn read_part_shape_fast(
             }
         }
     }
+}
+
+pub(super) fn fixed_mesh(world: &world::World, id: &str) -> bool {
+    part_class_info(world.nodes.class_name(id).unwrap_or_default()) == PartClass::TriangleMesh
 }
 
 pub(super) fn simulation_shape(world: &world::World, id: &str) -> u8 {

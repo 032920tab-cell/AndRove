@@ -14,8 +14,59 @@ pub(super) fn oriented(shape: u8, rot: &[f64; 9]) -> u8 {
         shape
     }
 }
+const MESH: u8 = 16;
+
+#[derive(Clone, Default)]
+pub(super) struct MeshCache {
+    bytes: usize,
+    entries: HashMap<Arc<str>, Option<Rc<geometry::FixedGeometry>>>,
+}
+
+impl MeshCache {
+    pub(super) fn forget(&mut self, id: &str) {
+        if let Some(Some(old)) = self.entries.remove(id) {
+            self.bytes -= old.bytes();
+        }
+    }
+}
+
+impl Scene {
+    fn mesh(
+        &self,
+        ctx: &world::WorldRef,
+        col: &StaticCollider,
+    ) -> Option<Rc<geometry::FixedGeometry>> {
+        if col.shape & MESH == 0 {
+            return None;
+        }
+        if let Some(found) = self.meshes.borrow().entries.get(&col.id) {
+            return found.clone();
+        }
+        const BUDGET: usize = 2 * 1024 * 1024;
+        let item = geometry::FixedGeometry::load(ctx, &col.id).map(Rc::new);
+        let bytes = item.as_ref().map_or(0, |m| m.bytes());
+        if bytes > BUDGET {
+            return item;
+        }
+        let mut cache = self.meshes.borrow_mut();
+        if cache.entries.len() >= 256 || cache.bytes + bytes > BUDGET {
+            cache.entries.clear();
+            cache.bytes = 0;
+        }
+        cache.bytes += bytes;
+        cache.entries.insert(col.id.clone(), item.clone());
+        item
+    }
+}
+
 pub(super) fn kind(ctx: &world::WorldRef, id: &str, rot: &[f64; 9]) -> u8 {
-    oriented(geometry::simulation_shape(&ctx.borrow(), id), rot)
+    let w = ctx.borrow();
+    let shape = oriented(geometry::simulation_shape(&w, id), rot);
+    if geometry::fixed_mesh(&w, id) {
+        shape | MESH
+    } else {
+        shape
+    }
 }
 fn posed(ctx: &world::WorldRef, id: &str, shape: u8, bb: Aabb3) -> Option<Solid> {
     if shape == 1 {
@@ -70,6 +121,7 @@ pub(super) fn stationary(ctx: &world::WorldRef, id: &str) -> Option<Solid> {
 
 pub(super) fn fixed_crossing(
     ctx: &world::WorldRef,
+    scene: &Scene,
     a: Solid,
     col: &StaticCollider,
     delta: [f64; 3],
@@ -77,7 +129,24 @@ pub(super) fn fixed_crossing(
     if oriented(a.shape as u8, &a.rotation) == 1 && col.shape == 1 {
         return true;
     }
+    if let Some(mesh) = scene.mesh(ctx, col) {
+        return mesh.cast(&a, delta).map_or(true, |v| v.is_some());
+    }
     posed(ctx, &col.id, col.shape, col.bounds).is_none_or(|b| crossing(a, b, delta))
+}
+
+pub(super) fn fixed_touch(
+    ctx: &world::WorldRef,
+    scene: &Scene,
+    a: &TouchCandidate<'_>,
+    col: &StaticCollider,
+) -> bool {
+    if let Some(mesh) = scene.mesh(ctx, col) {
+        return posed(ctx, a.id, a.shape, a.bounds)
+            .and_then(|a| mesh.overlaps(&a))
+            .unwrap_or(true);
+    }
+    touches(ctx, a, &col.id, col.shape, col.bounds)
 }
 
 fn moving(b: &SimulatedAssembly) -> Solid {
@@ -134,13 +203,29 @@ pub(super) fn dynamic(a: &SimulatedAssembly, b: &SimulatedAssembly) -> bool {
 
 pub(super) fn sweep(
     ctx: &world::WorldRef,
+    scene: &Scene,
     a: Solid,
     aa: Aabb3,
     col: &StaticCollider,
     axis: usize,
     delta: f64,
 ) -> Option<(f64, summaries::Face)> {
-    let b = posed(ctx, &col.id, col.shape, col.bounds)?;
+    let mesh = scene.mesh(ctx, col);
+    let b = if mesh.is_none() {
+        Some(posed(ctx, &col.id, col.shape, col.bounds)?)
+    } else {
+        None
+    };
+    let cast = |a: Solid, d: f64| {
+        if let Some(mesh) = &mesh {
+            let mut translation = [0.; 3];
+            translation[axis] = d;
+            return mesh
+                .cast(&a, translation)
+                .map(|hit| hit.map(|(t, p, n)| (t.copysign(d), p, n)));
+        }
+        a.sweep_against(b.as_ref().unwrap(), axis, d)
+    };
     let sign = if delta > 0. { -1. } else { 1. };
     let fallback = || {
         let edge = if sign > 0. {
@@ -153,7 +238,7 @@ pub(super) fn sweep(
         }
         Some((edge, summaries::Face::between(aa, col.bounds, axis, sign)))
     };
-    match a.sweep_against(&b, axis, delta) {
+    match cast(a, delta) {
         Ok(None) => None,
         Err(_) => fallback(),
         Ok(Some((travel, point, normal))) => {
@@ -164,7 +249,7 @@ pub(super) fn sweep(
                 let mut start = a;
                 let retreat = 1e-3;
                 start.position[axis] += sign * retreat;
-                match start.sweep_against(&b, axis, -sign * retreat) {
+                match cast(start, -sign * retreat) {
                     Ok(Some((t, p, n))) if n[axis] * sign > 1e-5 => Some((
                         t + sign * retreat,
                         summaries::Face {
