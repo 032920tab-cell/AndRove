@@ -66,6 +66,10 @@ impl Default for HeaderLog {
 
 const MAX_HEADER_LOG: usize = 8192;
 
+type TrackedClasses = std::collections::HashMap<
+    Box<str>, std::collections::HashSet<Box<str>>, foldhash::fast::RandomState,
+>;
+
 #[derive(Default)]
 pub struct NodeMap {
     /// Changes on every mutation (see `NEXT_EPOCH`); copied by `clone`.
@@ -103,12 +107,12 @@ pub struct NodeMap {
     /// date on insert and remove (per-frame physics checks list body movers, constraints
     /// and Humanoids; rebuilding those lists by scanning every entry after each received
     /// batch cost three full scans a frame).
-    tracked_classes: RefCell<std::collections::HashMap<Box<str>, std::collections::HashSet<Box<str>>>>,
+    tracked_classes: RefCell<TrackedClasses>,
     /// Changes whenever any tracked set does, so `class_count` can remember
     /// its answer: the joint graph checks a hundred leaf classes on every
     /// CFrame write to see whether its cache still holds.
     tracked_version: std::cell::Cell<u64>,
-    /// (classes pointer, length, `tracked_version`, count).
+    /// Only static groups may be keyed by slice address.
     class_count_memo: std::cell::Cell<(usize, usize, u64, usize)>,
     // Parent -> child positions in the caller's order slice. Built only after
     // repeated full child scans with no mutation in between (scripts that call
@@ -1164,16 +1168,26 @@ impl NodeMap {
     }
     /// How many entries are of any of `classes` (the size of `class_ids_unordered`).
     pub fn class_count(&self, classes: &[&str]) -> usize {
+        // Most checks ask about one or two classes that are already
+        // tracked. Count while testing for membership, with no second walk.
+        let mut tracked = self.tracked_classes.borrow_mut();
+        if let Some(count) = classes.iter().try_fold(0, |n, class| {
+            tracked.get(*class).map(|set| n + set.len())
+        }) {
+            return count;
+        }
+        self.track_classes(&mut tracked, classes);
+        classes.iter().map(|class| tracked[*class].len()).sum()
+    }
+
+    /// Keep the large constant graph query warm across smaller class
+    /// queries. A non-static slice may reuse an address for new contents.
+    pub(crate) fn static_class_count(&self, classes: &'static [&'static str]) -> usize {
         let (at, len, version, count) = self.class_count_memo.get();
         if at == classes.as_ptr() as usize && len == classes.len() && version == self.tracked_version.get() {
             return count;
         }
-        let mut tracked = self.tracked_classes.borrow_mut();
-        self.track_classes(&mut tracked, classes);
-        let count = classes
-            .iter()
-            .map(|class| tracked.get(*class).map_or(0, |set| set.len()))
-            .sum();
+        let count = self.class_count(classes);
         self.class_count_memo
             .set((classes.as_ptr() as usize, classes.len(), self.tracked_version.get(), count));
         count
@@ -1244,7 +1258,7 @@ impl NodeMap {
     /// for all of them (a joint graph asks about a hundred leaf classes at once).
     fn track_classes(
         &self,
-        tracked: &mut std::collections::HashMap<Box<str>, std::collections::HashSet<Box<str>>>,
+        tracked: &mut TrackedClasses,
         classes: &[&str],
     ) {
         let missing: std::collections::HashSet<&str> = classes
@@ -2520,6 +2534,28 @@ mod tests {
         let caches = nodes.children_cache.borrow();
         assert!(caches.len() <= 8);
         assert!(caches.iter().map(ChildrenCache::bytes).sum::<usize>() <= 65_536);
+    }
+
+    #[test]
+    fn class_counts_recheck_reused_slices_and_keep_static_groups_current() {
+        const GROUP: &[&str] = &["Folder", "Part"];
+        let mut map = NodeMap::default();
+        map.insert("f".into(), node("f", "ws"));
+        let mut classes = ["Folder"];
+        assert_eq!(map.class_count(&classes), 1);
+        classes[0] = "Part";
+        assert_eq!(map.class_count(&classes), 0);
+        assert_eq!(map.static_class_count(GROUP), 1);
+        assert_eq!(map.class_count(&["Part"]), 0);
+        let mut p = node("p", "ws");
+        p.class_name = "Part".into();
+        map.insert("p".into(), p);
+        assert_eq!(map.static_class_count(GROUP), 2);
+        assert_eq!(map.class_count(&["Part", "Part"]), 2);
+        map.remove("p");
+        assert_eq!(map.static_class_count(GROUP), 1);
+        assert_eq!(map.class_count(&classes), 0);
+        assert_eq!(map.class_count(&[]), 0);
     }
 
     #[test]

@@ -1015,7 +1015,7 @@ fn leaf_subtree(world: &world::World, id: &str, limit: usize) -> bool {
 
 /// Records that can matter to the joint graph; leaf records come and go freely.
 fn graph_relevant_count(world: &world::World) -> usize {
-    world.nodes.len().saturating_sub(world.nodes.class_count(LEAF_CLASSES))
+    world.nodes.len().saturating_sub(world.nodes.static_class_count(LEAF_CLASSES))
 }
 
 impl Graph {
