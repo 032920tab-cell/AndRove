@@ -864,11 +864,7 @@ fn params(
     if !misc_values::query_params_belongs_to(value, ctx) {
         return Err(err(format!("{name} belongs to another world")));
     }
-    Ok((
-        query_filter(&config),
-        config.max_parts as usize,
-        config.tolerance,
-    ))
+    Ok(query_filter(config))
 }
 
 fn get_parts(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::Result<MultiValue> {

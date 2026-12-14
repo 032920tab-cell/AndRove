@@ -51,11 +51,9 @@ struct Filter {
     respect_collide: bool,
     brute_force: bool,
     ignore_water: bool,
-    collision_group: String,
+    collision_group: std::borrow::Cow<'static, str>,
     margin: f64,
     size_gradient: f64,
-    #[allow(dead_code)]
-    group: String,
 }
 impl Default for Filter {
     fn default() -> Self {
@@ -71,7 +69,6 @@ impl Default for Filter {
             collision_group: "Default".into(),
             margin: 0.,
             size_gradient: 0.,
-            group: "Default".into(),
         }
     }
 }
@@ -87,21 +84,23 @@ struct Hit {
 fn err(s: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(s.into())
 }
-fn query_filter(config: &QueryConfig) -> Filter {
-    Filter {
-        exclude: config.exclude.clone().unwrap_or_default(),
-        include: config.include.clone().unwrap_or_default(),
+// query_config already owns the caller's snapshot. Move its lists into
+// the filter instead of copying every included/excluded ID a second time.
+fn query_filter(config: QueryConfig) -> (Filter, usize, f64) {
+    let filter = Filter {
+        exclude: config.exclude.unwrap_or_default(),
         include_active: config.include.is_some(),
-        legacy: config.legacy.clone(),
+        include: config.include.unwrap_or_default(),
+        legacy: config.legacy,
         legacy_include: config.filter_type == 1,
         respect_collide: config.respect,
         brute_force: config.brute,
         ignore_water: config.ignore_water,
-        collision_group: config.group.clone(),
+        collision_group: config.group.into(),
         margin: config.margin,
         size_gradient: config.size_gradient,
-        group: config.group.clone(),
-    }
+    };
+    (filter, config.max_parts as usize, config.tolerance)
 }
 /// The material a hit reports when the part's Material was never received:
 /// Roblox's default, Plastic (a missing value used to fail the whole raycast).
@@ -2355,7 +2354,7 @@ impl<'a> CompiledFilter<'a> {
                     let query = table
                         .rows
                         .iter()
-                        .find(|r| r.name == f.collision_group)
+                        .find(|r| r.name == f.collision_group.as_ref())
                         .unwrap_or(default);
                     let needs_check = !table.complete;
                     (default.mask, query.id, query.mask, needs_check)
@@ -2377,7 +2376,7 @@ impl<'a> CompiledFilter<'a> {
             respect_collide: f.respect_collide,
             brute_force: f.brute_force,
             ignore_water: f.ignore_water,
-            collision_group: f.collision_group.as_str(),
+            collision_group: f.collision_group.as_ref(),
             groups,
             default_mask,
             query_id,
@@ -3069,7 +3068,7 @@ fn raycast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::Res
         if config.overlap {
             return Err(err("RaycastParams expected"));
         }
-        query_filter(&config)
+        query_filter(config).0
     } else {
         Filter::default()
     };
@@ -4042,7 +4041,7 @@ fn overlap_query(
             if !c.overlap {
                 return Err(err("OverlapParams expected"));
             }
-            (query_filter(&c), c.max_parts as usize, c.tolerance)
+            query_filter(c)
         } else {
             (Filter::default(), 0, 0.)
         };
