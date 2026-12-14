@@ -38,6 +38,8 @@ pub trait Provider: 'static {
     /// of public {Id, Username, DisplayName} records or friend IDs. For
     /// ID-only entries, supply public profiles through `userInfo`. Missing
     /// profiles are omitted from pages, not from membership checks.
+    /// `userInfo` uses decimal user IDs; `userIds` uses lowercase usernames.
+    /// Snapshot userInfo rows also allow reverse lookup when unambiguous.
     /// Unkeyed teleportArrival is read once per world. Supply only client-
     /// visible data: {guiId: local ScreenGui node ID, data: teleport value,
     /// settings: map of values carried into this experience}.
@@ -163,6 +165,18 @@ pub(super) fn user_info(lua: &Lua, ctx: &super::world::WorldRef, uid: i64) -> Op
         return None;
     }
     let row = keyed_record(lua, ctx, "userInfo", &uid.to_string())?;
+    let (username, display) = profile_names(&row, uid)?;
+    Some(UserInfo {
+        username: username.to_owned(),
+        display: display.to_owned(),
+        verified: row
+            .get("HasVerifiedBadge")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+fn profile_names(row: &Value, uid: i64) -> Option<(&str, &str)> {
     if row.get("Id").is_some_and(|v| v.as_i64() != Some(uid)) {
         return None;
     }
@@ -177,25 +191,54 @@ pub(super) fn user_info(lua: &Lua, ctx: &super::world::WorldRef, uid: i64) -> Op
     if display.len() > 256 {
         return None;
     }
-    Some(UserInfo {
-        username: username.to_owned(),
-        display: if display.is_empty() {
+    Some((
+        username,
+        if display.is_empty() {
             username
         } else {
             display
-        }
-        .to_owned(),
-        verified: row
-            .get("HasVerifiedBadge")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-    })
+        },
+    ))
+}
+
+#[derive(Default)]
+pub(crate) struct ProfileIndex(std::cell::OnceCell<std::collections::HashMap<String, i64>>);
+
+impl ProfileIndex {
+    fn lookup(&self, rows: &Value, key: &str) -> Option<i64> {
+        let rows = rows.as_object()?;
+        let index = self.0.get_or_init(|| {
+            let mut names = std::collections::HashMap::new();
+            for (raw, row) in rows {
+                let Ok(id) = raw.parse::<i64>() else { continue };
+                if id <= 0 || id.to_string() != *raw {
+                    continue;
+                }
+                let Some((username, _)) = profile_names(row, id) else {
+                    continue;
+                };
+                // Ambiguous names must not depend on snapshot ordering.
+                names
+                    .entry(username.to_ascii_lowercase())
+                    .and_modify(|v| *v = 0)
+                    .or_insert(id);
+            }
+            names
+        });
+        index.get(key).copied().filter(|id| *id > 0)
+    }
 }
 
 pub(super) fn user_id(lua: &Lua, ctx: &super::world::WorldRef, name: &str) -> Option<i64> {
     let key = name.to_ascii_lowercase();
-    let id = keyed_record(lua, ctx, "userIds", &key)?.as_i64()?;
-    (id > 0).then_some(id)
+    if let Some(record) = keyed_record(lua, ctx, "userIds", &key) {
+        return record.as_i64().filter(|id| *id > 0);
+    }
+    let world = ctx.borrow();
+    let snapshot = &world.snapshot;
+    snapshot
+        .profile_index
+        .lookup(&snapshot["client_api"]["userInfo"], &key)
 }
 
 impl Runtime {

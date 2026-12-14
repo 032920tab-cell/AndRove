@@ -846,6 +846,36 @@ fn host_pages_keep_independent_cursors_and_filter_experience_records() {
 }
 
 #[test]
+fn profile_only_snapshots_resolve_unique_usernames_and_follow_patches() {
+    let mut initial = snapshot();
+    initial["client_api"]["userInfo"] = json!({
+        "7":{"Id":7,"Username":"Sky","DisplayName":"Cloud"},
+        "8":{"Id":9,"Username":"Wrong"},
+        "10":{"Username":"Twin"},"11":{"Username":"TWIN"},
+        "012":{"Username":"BadKey"},"13":{"Username":"Masked"}
+    });
+    initial["client_api"]["userIds"] = json!({"masked":null});
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    run(&mut vm, r#"
+        local p=game.Players
+        assert(p:GetUserIdFromNameAsync(" sKy ")==7)
+        assert(p:GetNameFromUserIdAsync(7)=="Sky")
+        for _,name in {"Cloud","Wrong","Twin","BadKey","Masked"} do
+            assert(not pcall(p.GetUserIdFromNameAsync,p,name),name)
+        end
+    "#);
+    vm.patch_client_data(json!({"userInfo":{"7":{"Username":"NewName"},"11":{"Username":"Twin"}}})).unwrap();
+    run(&mut vm, r#"
+        local p=game.Players
+        assert(not pcall(p.GetUserIdFromNameAsync,p,"Sky"))
+        assert(p:GetUserIdFromNameAsync("newname")==7)
+        assert(p:GetUserIdFromNameAsync("twin")==11)
+    "#);
+    vm.patch_client_data(json!({"userInfo":null})).unwrap();
+    run(&mut vm, r#"assert(not pcall(game.Players.GetUserIdFromNameAsync,game.Players,"newname"))"#);
+}
+
+#[test]
 fn public_user_records_resolve_offline_and_refresh_without_rejoining() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     let data = json!({

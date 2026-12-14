@@ -32,6 +32,7 @@ pub struct SnapshotMeta {
     generation: u64,
     // Host media caches must ignore ordinary delta/sequence updates.
     client_api_revision: u64,
+    pub(crate) profile_index: Rc<crate::rust_host::client_data::ProfileIndex>,
 }
 
 const SIGNATURES_KEY: &str = "class_event_signatures";
@@ -161,6 +162,7 @@ impl SnapshotMeta {
     }
 
     pub(crate) fn patch_client_data(&mut self, patch: JsonMap<String, Json>) {
+        let keep_profiles = (!patch.contains_key("userInfo")).then(|| self.profile_index.clone());
         let media = patch.contains_key("speech") || patch.contains_key("video");
         let previous = self.client_api_revision;
         let slot = self.get_mut_or_null(CLIENT_API);
@@ -177,6 +179,9 @@ impl SnapshotMeta {
         }
         if !media {
             self.client_api_revision = previous;
+        }
+        if let Some(index) = keep_profiles {
+            self.profile_index = index;
         }
     }
 
@@ -264,6 +269,7 @@ impl SnapshotMeta {
             }
         }
         if key == CLIENT_API {
+            self.profile_index = Rc::default();
             self.client_api_revision = self.generation;
             return Rc::make_mut(&mut self.large).entry(key.to_owned()).or_insert(Json::Null);
         }
@@ -276,6 +282,7 @@ impl SnapshotMeta {
     pub fn insert(&mut self, key: String, value: Json) -> Option<Json> {
         self.generation = next_generation();
         if key == CLIENT_API {
+            self.profile_index = Rc::default();
             self.client_api_revision = self.generation;
         }
         if key == SIGNATURES_KEY {
@@ -316,6 +323,7 @@ impl SnapshotMeta {
     pub fn remove(&mut self, key: &str) -> Option<Json> {
         self.generation = next_generation();
         if key == CLIENT_API {
+            self.profile_index = Rc::default();
             self.client_api_revision = self.generation;
         }
         if key == SIGNATURES_KEY {
@@ -365,6 +373,7 @@ impl SnapshotMeta {
         }
         self.generation = other.generation;
         self.client_api_revision = other.client_api_revision;
+        self.profile_index = other.profile_index.clone();
         self.small.retain(|key, _| other.small.contains_key(key));
         for (key, value) in &other.small {
             if self.small.get(key) != Some(value) {
@@ -413,6 +422,21 @@ mod tests {
 
     fn big() -> Json {
         Json::Object((0..20).map(|i| (format!("C{i}"), json!({"E":[i]}))).collect())
+    }
+
+    #[test]
+    fn actor_profile_indexes_follow_profile_writes_only() {
+        let mut root = SnapshotMeta::default();
+        root[CLIENT_API] = json!({"userInfo":{"4":{"Username":"Test"}}});
+        let mut actor = root.clone();
+        root.patch_client_data(JsonMap::from_iter([("items".into(), json!({}))]));
+        assert!(Rc::ptr_eq(&root.profile_index, &actor.profile_index));
+        root.patch_client_data(JsonMap::from_iter([("userInfo".into(), json!({}))]));
+        assert!(!Rc::ptr_eq(&root.profile_index, &actor.profile_index));
+        actor.sync_from(&root);
+        assert!(Rc::ptr_eq(&root.profile_index, &actor.profile_index));
+        actor[CLIENT_API]["userInfo"] = json!({"7":{"Username":"Sky"}});
+        assert!(!Rc::ptr_eq(&root.profile_index, &actor.profile_index));
     }
 
     #[test]
