@@ -1476,6 +1476,14 @@ pub fn drain_errors(scheduler: &SchedulerRef) -> Vec<String> {
 
 /// Install the standard task helpers in this local Luau state.
 pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
+    install_mode(lua, scheduler, false)
+}
+
+pub(super) fn install_actor(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
+    install_mode(lua, scheduler, true)
+}
+
+fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> {
     lua.set_app_data(scheduler.clone());
     {
         let mut state = scheduler.borrow_mut();
@@ -1514,8 +1522,11 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
     // task.spawn runs the thread now, up to its first yield, before
     // returning (libraries such as GoodSignal reuse one runner coroutine and
     // depend on it). task.defer waits for the end of the current step.
-    let spawn = lua.create_function(|lua, (target, args): (Value, MultiValue)| {
+    let spawn = lua.create_function(move |lua, (target, args): (Value, MultiValue)| {
         let thread = schedule(lua, target, args, "spawn")?;
+        if actor && thread.is_resumable() && is_parallel(lua) {
+            start_parallel(lua, &thread)?;
+        }
         let scheduler = lua
             .app_data_ref::<SchedulerRef>()
             .ok_or_else(|| mlua::Error::RuntimeError("scheduler is not installed".into()))?
@@ -1523,7 +1534,7 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
         let _ = step_specific_thread(lua, &scheduler, Instant::now(), Duration::from_millis(100), &thread);
         Ok(thread)
     })?;
-    let defer = lua.create_function(|lua, (target, args): (Value, MultiValue)| {
+    let defer = lua.create_function(move |lua, (target, args): (Value, MultiValue)| {
         let depth = current_depth(lua);
         if depth >= MAX_REENTRY_DEPTH {
             // Roblox (checked): no error is raised; one MessageError with the
@@ -1544,7 +1555,7 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
             return Ok(thread);
         }
         // A deferred thread runs one level deeper than its caller.
-        match target {
+        let thread = match target {
             Value::Function(function) => enqueue_inner(
                 lua,
                 function,
@@ -1588,13 +1599,17 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
                 set_queued_depth(lua, &thread, depth + 1);
                 Ok(thread)
             }
+        }?;
+        if actor && thread.is_resumable() && is_parallel(lua) {
+            start_parallel(lua, &thread)?;
         }
+        Ok(thread)
     })?;
     task.set("spawn", spawn)?;
     task.set("defer", defer)?;
 
     let delay = lua.create_function(
-        |lua, (seconds, target, args): (Option<f64>, Value, MultiValue)| {
+        move |lua, (seconds, target, args): (Option<f64>, Value, MultiValue)| {
             // Roblox: the duration is optional (nil means the next step) and
             // is clamped rather than rejected; the target is checked first.
             let seconds = match seconds {
@@ -1636,6 +1651,7 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
                 )?;
             }
             let retain_script = owner.starts_with("script:") && script.is_some();
+            let parallel = actor && is_parallel(lua);
             {
                 let mut state = scheduler.borrow_mut();
                 state.enqueue(
@@ -1649,6 +1665,7 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
                     item.wake = Some(Wake::Delay);
                 }
                 if let Some(task) = state.tasks.get_mut(&thread_key(&thread)) {
+                    task.parallel = parallel;
                     task.identity = identity;
                     task.owner = owner;
                     task.context_cached = true;
@@ -1741,8 +1758,35 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
         require_actor_vm(lua, "synchronize")?;
         set_parallel(lua, false)
     })?;
-    task.set("desynchronize", desynchronize)?;
-    task.set("synchronize", synchronize)?;
+    if actor {
+        // Do not suspend unmanaged calls into this VM. Scheduled Actor
+        // threads yield only on a real mode change. Like task.wait, use a
+        // private marker so ordinary coroutine yields remain untouched.
+        let switch = lua.create_function(|lua, parallel: bool| {
+            if is_parallel(lua) == parallel {
+                return Ok(false);
+            }
+            let managed = lua.app_data_ref::<SchedulerRef>()
+                .is_some_and(|s| s.borrow().running.contains(&thread_key(&lua.current_thread())));
+            set_parallel(lua, parallel)?;
+            Ok(managed)
+        })?;
+        let wrap = lua.load(r#"
+            local switch, marker, yield = ...
+            return function()
+                if switch(true) then yield(marker, true) end
+            end, function()
+                if switch(false) then yield(marker, false) end
+            end
+        "#).set_name("=ActorTaskPhase").into_function()?;
+        let emit = lua.globals().get::<Table>("coroutine")?.get::<Function>("yield")?;
+        let (desync, sync): (Function, Function) = wrap.call((switch, marker, emit))?;
+        task.set("desynchronize", desync)?;
+        task.set("synchronize", sync)?;
+    } else {
+        task.set("desynchronize", desynchronize)?;
+        task.set("synchronize", synchronize)?;
+    }
     lua.globals().set("task", task.clone())?;
 
     let is_parallel_fn = lua.create_function(|lua, ()| Ok(is_parallel(lua)))?;
@@ -2669,6 +2713,23 @@ fn step_with_limits_for(
         } else {
             None
         };
+        if is_wait_marker && matches!(output.get(1), Some(Value::Boolean(_))) {
+            // Drain all pending callbacks, including deferred children,
+            // before switching phases. Preserve the existing task's owner,
+            // budget and cancellation record across the barrier.
+            item.args = MultiValue::new();
+            item.due = None;
+            item.wake = None;
+            item.sequence = state.next_sequence;
+            state.next_sequence = state.next_sequence.wrapping_add(1);
+            state.note_queued(key);
+            state.set_diagnostic_state(key, TaskStateKind::Ready);
+            state.late.push_back(item);
+            if only_thread.is_some() || report.resumed >= MAX_PENDING {
+                break;
+            }
+            continue;
+        }
         if let Some(seconds) = wait_seconds {
             if seconds.is_finite() && (0.0..=MAX_WAIT_SECONDS).contains(&seconds) {
                 let started = Instant::now();

@@ -255,6 +255,54 @@ fn parallel_message_and_event_bindings_are_per_task_and_disconnectable() {
 }
 
 #[test]
+fn actor_phase_switches_wait_for_the_other_listeners_and_follow_spawned_work() {
+    let (root, world, pool) = setup();
+    start_source(&root,&world,&pool,"worker","=phase-order",r#"
+        local trace={}
+        for i=1,2 do
+            workspace.worker:BindToMessageParallel("batch",function()
+                assert(isparallel())
+                table.insert(trace, "P")
+                local child=task.spawn(function()
+                    assert(isparallel())
+                    print("spawn-parallel")
+                    task.synchronize()
+                    print("cancelled-child-ran")
+                end)
+                task.cancel(child)
+                task.delay(0,function()
+                    assert(isparallel())
+                    print("delayed-parallel")
+                end)
+                task.defer(function()
+                    assert(isparallel())
+                    print("deferred-parallel")
+                end)
+                task.synchronize()
+                assert(not isparallel())
+                table.insert(trace,"S")
+                task.synchronize()
+                if #trace==4 then print("trace",table.concat(trace)) end
+            end)
+        end
+    "#,Duration::from_secs(1)).unwrap();
+    advance(&root,&world,&pool);
+    root.load("workspace.worker:SendMessage('batch')").exec().unwrap();
+    let mut log=String::new();
+    for _ in 0..4 {
+        let step=advance(&root,&world,&pool);
+        for row in step.as_array().unwrap() {
+            log.push_str(row["output"].as_str().unwrap_or(""));
+        }
+    }
+    assert!(log.contains("trace PPSS"),"{log}");
+    assert_eq!(log.matches("deferred-parallel").count(),2,"{log}");
+    assert_eq!(log.matches("delayed-parallel").count(),2,"{log}");
+    assert_eq!(log.matches("spawn-parallel").count(),2,"{log}");
+    assert!(!log.contains("cancelled-child-ran"),"{log}");
+}
+
+#[test]
 fn actor_bind_rejects_binding_another_actor() {
     let (root, world, pool) = setup();
     ensure_actor(&root, &world, &pool, "worker").unwrap();

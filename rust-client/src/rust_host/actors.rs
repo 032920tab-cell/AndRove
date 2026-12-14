@@ -1335,7 +1335,7 @@ impl ActorVm {
         let initial_cursor = root_mutation_count(root_world);
         let world = Rc::new(RefCell::new(root_world.borrow().fork_for_actor(actor_id)));
         let scheduler = Rc::new(RefCell::new(scheduler::Scheduler::new()));
-        scheduler::install(&lua, &scheduler)?;
+        scheduler::install_actor(&lua, &scheduler)?;
         super::install_bindings(&lua, &world)?;
         // install_bindings installs all engine APIs. The shared-table pool is
         // replaced with the session's registry before any Actor script starts.
