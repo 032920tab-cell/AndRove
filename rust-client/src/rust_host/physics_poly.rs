@@ -440,7 +440,14 @@ fn patch(a: &Hull, b: &Hull, delta: V, n: V, depth: f64) -> (V, f64) {
         count = box_contact::clip(&mut poly, count, side, dot3(side, p) + 1e-7);
     }
     let plane = dot3(outer, reference.points[face[0]]);
-    count = box_contact::clip(&mut poly, count, outer, plane + 1e-6);
+    let tilt = len3(cross3(incident.normals[inc_face], outer));
+    let mut tolerance = 1e-6_f64;
+    if tilt < 4e-6 && count > 0 {
+        for p in &poly[..count] {
+            tolerance = tolerance.max(1e-6 + tilt * len3(sub3(*p, poly[0])));
+        }
+    }
+    count = box_contact::clip(&mut poly, count, outer, plane + tolerance);
     let mut area = 0.;
     let mut sum = [0.; 3];
     for k in 2..count {

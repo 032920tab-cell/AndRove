@@ -364,7 +364,7 @@ impl Sweep {
                         continue;
                     }
                     let dir = scale3(body.lin_vel, 1. / speed);
-                    if body.compound() && !swept_members(body, remaining) {
+                    if !swept_fixed(body, remaining, colliders, shapes.bounds(i, body)) {
                         continue;
                     }
                     for (member, _, part, area) in solids(body) {
@@ -398,7 +398,7 @@ impl Sweep {
                     let body = &mut bodies[i];
                     if colliders.is_empty() {
                         body.pos = add3(body.pos, scale3(body.lin_vel, dt));
-                    } else if !swept_fixed(body, remaining) {
+                    } else if !swept_fixed(body, remaining, colliders, shapes.bounds(i, body)) {
                         integrate_assembly(
                             ctx,
                             nearby,
@@ -549,12 +549,32 @@ fn solids(
     )
 }
 
-pub(super) fn swept_fixed(body: &SimulatedAssembly, h: f64) -> bool {
-    if body.compound() {
+pub(super) fn swept_fixed(
+    body: &SimulatedAssembly,
+    h: f64,
+    colliders: Colliders<'_>,
+    bounds: Aabb3,
+) -> bool {
+    let timed = if body.compound() {
         swept_members(body, h)
+            || body.members.iter().any(|m| {
+                m.can_collide
+                    && (m.shape != 1
+                        || precise::oriented(m.shape, &mul_mat(&body.rot, &m.rel_rot)) != 1)
+            })
     } else {
         matches!(body.shape, 0 | 2 | 3 | 4) || swept_box(body, h)
+    };
+    if timed || colliders.scene.non_axis_solids == 0 || dot3(body.lin_vel, body.lin_vel) < 1e-18 {
+        return timed;
     }
+    // Even an axis-aligned box needs the actual obstacle normal to slide
+    // on ramps. A compound's bounds include followers far from its root.
+    let path = bounds.swept(scale3(body.lin_vel, h));
+    colliders
+        .scene
+        .nearby(path)
+        .any(|(_, col)| col.shape != 1 && col.can_collide && path.overlaps(&col.bounds, 1e-6))
 }
 
 pub(super) fn swept_box(body: &SimulatedAssembly, h: f64) -> bool {

@@ -105,7 +105,16 @@ fn patch(reference: &BoxPose, k: usize, incident: &BoxPose, outward: V, depth: f
             );
         }
     }
-    count = clip(&mut poly, count, outward, 1e-7);
+    // Nearly parallel faces can differ by a few microradians after an
+    // f32 world-space CFrame round trip. Include the full face thickness
+    // from that tilt rather than selecting a single corner at first touch.
+    let tilt = len3(cross3(axis, outward));
+    let tolerance = if tilt < 4e-6 {
+        1e-7 + 2. * tilt * (len3(u) + len3(v))
+    } else {
+        1e-7
+    };
+    count = clip(&mut poly, count, outward, tolerance);
     let mut area = 0.;
     let mut sum = [0.; 3];
     for i in 2..count {

@@ -291,6 +291,7 @@ impl SlotIndex {
 
 #[derive(Default, Clone)]
 struct Scene {
+    non_axis_solids: usize,
     meshes: RefCell<precise::MeshCache>,
     slots: Vec<SlotIndex>,
     fixed: Vec<StaticCollider>,
@@ -516,6 +517,7 @@ fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut Surfa
                     if !part.can_collide {
                         scene.trigger(scene.fixed.len(), true);
                     }
+                    scene.non_axis_solids += usize::from(part.can_collide && part.shape != 1);
                     scene.fixed.push(part);
                     slot
                 } else { PartSlot::Omitted },
@@ -571,6 +573,9 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
                         if part.can_collide != scene.fixed[i].can_collide {
                             scene.trigger(i, !part.can_collide);
                         }
+                        let old = &scene.fixed[i];
+                        scene.non_axis_solids -= usize::from(old.can_collide && old.shape != 1);
+                        scene.non_axis_solids += usize::from(part.can_collide && part.shape != 1);
                         scene.fixed[i] = part;
                         if !scene.blocks.is_empty() {
                             let block = i / FIXED_BLOCK;
@@ -3522,7 +3527,7 @@ fn integrate_assembly(
         return;
     }
 
-    if asm.humanoid_id.is_none() && round::swept_fixed(asm,h) {
+    if asm.humanoid_id.is_none() && round::swept_fixed(asm,h,colliders,shapes.bounds(index,asm)) {
         asm.grounded = false;
         return round::advance(ctx, asm, colliders, surface_rows, no_collide, h, substep_contacts, summaries);
     }
@@ -8204,6 +8209,41 @@ mod tests {
             drop(0,true)
             drop(2,false)
         "#).exec().unwrap()
+    }
+
+    #[test]
+    fn slow_welded_parts_slide_along_anchored_slopes() {
+        let (lua, _world, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local props=PhysicalProperties.new(1,0,0)
+            for i,class in {"WedgePart","Part"} do
+                local ramp=Instance.new(class,workspace)
+                ramp.Anchored=true
+                ramp.CustomPhysicalProperties=props
+                ramp.Size=if i==1 then Vector3.one*20 else Vector3.new(20,2,20)
+                ramp.CFrame=CFrame.new(0,i*50,0)*CFrame.Angles(if i==1 then 0 else -math.pi/4,0,0)
+                local n=Vector3.new(0,1,-1).Unit
+                local center=ramp.Position+n*(if i==1 then 1 else 2)
+                local function box(x)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.one*2
+                    p.CustomPhysicalProperties=props
+                    local pos=center+Vector3.xAxis*x
+                    p.CFrame=CFrame.lookAt(pos,pos-n)
+                    return p
+                end
+                local a,b=box(-2),box(2)
+                local weld=Instance.new("WeldConstraint",a)
+                weld.Part0=a;weld.Part1=b
+                a.AssemblyLinearVelocity=-Vector3.yAxis*12
+                workspace:StepPhysics(1/60,{a})
+                local tangent=Vector3.new(0,-6,-6)
+                assert((a.AssemblyLinearVelocity-tangent).Magnitude<.01,i..": "..tostring(a.AssemblyLinearVelocity))
+                assert(((a.Position+b.Position)/2-center-tangent/60).Magnitude<.002)
+                assert(a.AssemblyAngularVelocity.Magnitude<.01,tostring(a.AssemblyAngularVelocity))
+            end
+        "#).exec().unwrap();
     }
 
     #[test]
