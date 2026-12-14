@@ -14,7 +14,7 @@ fn positive(row: &Json, field: &str) -> Option<i64> {
         .filter(|n| (1..=9_007_199_254_740_991).contains(n))
 }
 
-fn public_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Table> {
+pub(super) fn validate_target(row: &Json, kind: &str, id: i64) -> mlua::Result<&'static str> {
     let target = match kind {
         "Asset" => "AssetId",
         "Product" => "ProductId",
@@ -33,6 +33,11 @@ fn public_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Table
     {
         return Err(invalid());
     }
+    Ok(target)
+}
+
+fn public_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Table> {
+    let target = validate_target(row, kind, id)?;
     let out = lua.create_table()?;
     out.raw_set("Name", row["Name"].as_str().ok_or_else(invalid)?)?;
     out.raw_set(target, id)?;
@@ -103,18 +108,32 @@ fn public_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Table
     Ok(out)
 }
 
+// Only the typed metadata source. Page hydration must not recurse into
+// the developerProducts list or trigger a web lookup.
+pub(super) fn metadata<T>(
+    lua: &Lua,
+    ctx: &WorldRef,
+    kind: &str,
+    id: i64,
+    read: impl FnOnce(&Json) -> T,
+) -> Option<T> {
+    let key = id.to_string();
+    if let Some(data) = ctx.borrow().snapshot["client_api"].get("productInfo") {
+        return Some(read(&data[kind][&key]));
+    }
+    client_data::lookup(lua, "productInfo", Some(kind), Some(&key))
+        .as_ref()
+        .map(read)
+}
+
 pub(super) fn lookup(
     lua: &Lua,
     ctx: &WorldRef,
     kind: &str,
     id: i64,
 ) -> mlua::Result<Option<Table>> {
-    let key = id.to_string();
-    if let Some(data) = ctx.borrow().snapshot["client_api"].get("productInfo") {
-        return public_info(lua, &data[kind][&key], kind, id).map(Some);
-    }
-    if let Some(row) = client_data::lookup(lua, "productInfo", Some(kind), Some(&key)) {
-        return public_info(lua, &row, kind, id).map(Some);
+    if let Some(result) = metadata(lua, ctx, kind, id, |row| public_info(lua, row, kind, id)) {
+        return result.map(Some);
     }
     if kind == "Product" {
         let game = scoped_user::experience(ctx);

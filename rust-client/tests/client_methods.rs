@@ -353,6 +353,49 @@ fn locale_provider_selects_players_contexts_and_live_translation_updates() {
 }
 
 #[test]
+fn experience_pages_resolve_typed_ids_and_reject_foreign_records() {
+    let mut vm=Runtime::new(snapshot(),32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "gamePlaces":{"12":[21,22,23,24,25,{"PlaceId":26,"Name":"Lobby"},21]},
+        "developerProducts":{"12":[21,{"ProductId":22},23,24,25,21,{"ProductId":26,"Name":"Paint"}]},
+        "productInfo":{
+            "Asset":{
+                "21":{"AssetTypeId":9,"Name":"Park","UniverseId":12,"Extra":true},
+                "22":{"AssetTypeId":8,"Name":"Hat"},
+                "23":{"AssetTypeId":9,"Name":"Other","UniverseId":99},
+                "24":{"AssetTypeId":9,"Name":"Wrong","AssetId":21},
+                "25":{"AssetTypeId":9,"Name":"Mismatched","PlaceId":22}
+            },
+            "Product":{
+                "21":{"Name":"Coins","TargetId":21,"PriceInRobux":4,"Owned":true},
+                "22":{"ProductId":22,"Name":"Fuel","Description":"Refuel"},
+                "23":{"Name":"Other","UniverseId":99},
+                "24":{"Name":"Pass","InfoType":"GamePass"},
+                "25":{"Name":"Wrong","ProductId":22}
+            }
+        }
+    }))))).unwrap();
+    run(&mut vm,r#"
+        local places=game:GetService("AssetService"):GetGamePlacesAsync():GetCurrentPage()
+        assert(#places==2,tostring(#places))
+        assert(places[1].PlaceId==21 and places[1].Name=="Park" and places[1].Extra==nil)
+        assert(places[2].Name=="Lobby")
+        local products=game:GetService("MarketplaceService"):GetDeveloperProductsAsync():GetCurrentPage()
+        assert(#products==3,tostring(#products))
+        assert(products[1].ProductId==21 and products[1].PriceInRobux==4 and products[1].Owned==nil)
+        assert(products[2].Name=="Fuel" and products[2].Description=="Refuel")
+        assert(products[3].Name=="Paint")
+    "#);
+    vm.patch_client_data(json!({"productInfo":{"Product":{"21":null,"22":{"Name":"New"}}}})).unwrap();
+    run(&mut vm,r#"
+        local products=game.MarketplaceService:GetDeveloperProductsAsync():GetCurrentPage()
+        assert(#products==2 and products[1].Name=="New" and products[2].Name=="Paint")
+        local places=game.AssetService:GetGamePlacesAsync():GetCurrentPage()
+        assert(#places==1 and places[1].Name=="Lobby")
+    "#);
+}
+
+#[test]
 fn marketplace_metadata_separates_targets_and_scopes_developer_products() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     let data = json!({

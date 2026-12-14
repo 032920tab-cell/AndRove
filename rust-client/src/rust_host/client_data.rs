@@ -31,6 +31,9 @@ pub trait Provider: 'static {
     /// a decimal asset ID and returns a single Creator Store record.
     /// `productInfo` uses the InfoType name and decimal target ID as key
     /// and subkey. Return a public MarketplaceService product dictionary.
+    /// `gamePlaces` and `developerProducts` take a decimal universe ID.
+    /// Supply ordered rows or IDs; bare IDs use productInfo.Asset (place
+    /// asset type 9 only) or productInfo.Product, respectively.
     /// `playerLocales` maps decimal user IDs to locale tags. `translations`
     /// uses a lowercase locale and a "key:..." or "source:..." subkey.
     /// Return a string or a map keyed by instance path ("" for default).

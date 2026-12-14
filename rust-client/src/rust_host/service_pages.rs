@@ -163,34 +163,57 @@ pub(super) fn friends(
 pub(super) fn experience(lua: &Lua, ctx: &WorldRef, topic: &str) -> mlua::Result<Value> {
     let game = scoped_user::experience(ctx);
     let mut pages = LocalPages::empty("StandardPages");
-    for row in rows(lua, ctx, topic, game)? {
-        if row
-            .get("UniverseId")
-            .is_some_and(|id| id.as_i64() != Some(game))
-        {
-            continue;
-        }
-        let Some(name) = row["Name"].as_str() else {
+    let place = topic == "gamePlaces";
+    let (field, kind) = if place {
+        ("PlaceId", "Asset")
+    } else {
+        ("ProductId", "Product")
+    };
+    let mut seen = std::collections::HashSet::new();
+    for source in rows(lua, ctx, topic, game)? {
+        let Some(id) = source.as_i64().or_else(|| source[field].as_i64()) else {
             continue;
         };
-        if topic == "gamePlaces" {
-            let Some(id) = row["PlaceId"].as_i64().filter(|n| *n > 0) else {
-                continue;
-            };
-            pages.rows.push(json!({"PlaceId":id,"Name":name}));
-        } else {
-            let Some(id) = row["ProductId"].as_i64().filter(|n| *n > 0) else {
-                continue;
-            };
+        let valid = |row: &Json| {
+            product_info::validate_target(row, kind, id).is_ok()
+                && row
+                    .get("UniverseId")
+                    .is_none_or(|v| v.as_i64() == Some(game))
+                && row.get(field).is_none_or(|v| v.as_i64() == Some(id))
+                && (!place || row.get("AssetTypeId").is_none_or(|v| v.as_i64() == Some(9)))
+        };
+        if seen.contains(&id) || !valid(&source) {
+            continue;
+        }
+        let project = |row: &Json| {
+            let name = row["Name"].as_str().filter(|s| !s.is_empty())?;
+            if place {
+                return Some(json!({"PlaceId":id,"Name":name}));
+            }
             let mut item = json!({"ProductId":id,"Name":name});
             for key in ["PriceInRobux", "IconImageAssetId", "DeveloperProductId"] {
-                if let Some(n) = row[key].as_u64() {
+                if let Some(n) = row[key].as_u64().filter(|n| *n <= 9_007_199_254_740_991) {
                     item[key] = json!(n);
                 }
             }
             if let Some(s) = row["Description"].as_str() {
                 item["Description"] = json!(s);
             }
+            Some(item)
+        };
+        let entry = if source.get("Name").is_some() {
+            project(&source)
+        } else {
+            product_info::metadata(lua, ctx, kind, id, |record| {
+                if !valid(record) || (place && record["AssetTypeId"].as_i64() != Some(9)) {
+                    return None;
+                }
+                project(record)
+            })
+            .flatten()
+        };
+        if let Some(item) = entry {
+            seen.insert(id);
             pages.rows.push(item);
         }
     }
