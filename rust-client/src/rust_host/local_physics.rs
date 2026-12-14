@@ -1051,6 +1051,20 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
             if !changed.contains(id) {
                 match w.nodes.class_name(id) {
                     None => { changed.insert(Arc::from(id)); }
+                    Some("NoCollisionConstraint") if in_world_root(&w, id, workspace) => {
+                        // The constraint changes, not its parts. Mark only
+                        // movable endpoints: marking a shared anchored floor
+                        // would wake every stack resting on it.
+                        if let Some((a,b)) = excluded_pair(ctx,id) {
+                            for part in [a,b] {
+                                if read_bool(ctx,&part,"Anchored") == Some(false) {
+                                    if let Some(key) = w.nodes.shared_id(&part) {
+                                        changed.insert(key);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Some(class) if matches!(class, "Terrain" | "Humanoid") || world::class_is_a_pub(class, "BasePart") => {
                         if let Some(id) = w.nodes.shared_id(id) {
                             changed.insert(id);
@@ -2250,6 +2264,15 @@ struct MemberInit {
     can_collide: bool,
 }
 
+fn excluded_pair(ctx: &world::WorldRef, id: &str) -> Option<(String, String)> {
+    if read_bool(ctx, id, "Enabled") == Some(false) {
+        return None;
+    }
+    let a = read_ref(ctx, id, "Part0")?;
+    let b = read_ref(ctx, id, "Part1")?;
+    (a != b).then_some((a, b))
+}
+
 #[derive(Default)]
 struct CollisionFilter {
     pairs: HashMap<String, HashSet<String>>,
@@ -2433,14 +2456,9 @@ fn run_simulation(
                 }
             }
         } else if cls == "NoCollisionConstraint" {
-            if read_bool(ctx, id, "Enabled") != Some(false) {
-                if let (Some(p0), Some(p1)) = (read_ref(ctx, id, "Part0"), read_ref(ctx, id, "Part1"))
-                {
-                    if p0 != p1 {
-                        no_collide.pairs.entry(p0.clone()).or_default().insert(p1.clone());
-                        no_collide.pairs.entry(p1).or_default().insert(p0);
-                    }
-                }
+            if let Some((p0, p1)) = excluded_pair(ctx, id) {
+                no_collide.pairs.entry(p0.clone()).or_default().insert(p1.clone());
+                no_collide.pairs.entry(p1).or_default().insert(p0);
             }
         } else if MECHANICAL_CONSTRAINT_CLASSES.contains(&cls) {
             let (server_owned, local_rev) = {
@@ -7816,6 +7834,54 @@ mod tests {
             a:Destroy()
             assert(#floor:GetTouchingParts() == 0 and #a:GetTouchingParts() == 0)
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn enabling_no_collision_only_wakes_the_affected_stack() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            shelf=Instance.new("Part",workspace)
+            shelf.Anchored=true
+            shelf.CanTouch=false
+            shelf.Size=Vector3.new(40,2,10)
+            shelf.Position=Vector3.yAxis*8
+            local function box(x,y)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one*2
+                p.Position=Vector3.new(x,y,0)
+                p.AssemblyLinearVelocity=-Vector3.yAxis
+                return p
+            end
+            left=box(-8,11)
+            top=box(-8,13)
+            right=box(8,11)
+            rule=Instance.new("NoCollisionConstraint",workspace)
+            rule.Part0=shelf;rule.Part1=left;rule.Enabled=false
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,50,1./60.);
+        let state=ensure_state(&lua);
+        assert_eq!(state.borrow().sleeping.len(),3);
+        lua.load("rule.Enabled=true").exec().unwrap();
+        refresh_sleepers(&ctx,&mut state.borrow_mut(),"ws");
+        assert_eq!(state.borrow().sleeping.len(),1);
+        assert_eq!(state.borrow().active_roots.len(),2);
+        pump_frames(&lua,&ctx,&sched,40,1./60.);
+        lua.load(r#"
+            assert(math.abs(left.Position.Y-1)<.01,tostring(left.Position))
+            assert(math.abs(top.Position.Y-10)<.01,tostring(top.Position))
+            assert(math.abs(right.Position.Y-10)<.01)
+            rule.Part1=right
+            workspace:StepPhysics(.01,{})
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,40,1./60.);
+        lua.load(r#"
+            assert(math.abs(right.Position.Y-1)<.01,tostring(right.Position))
+            assert(math.abs(top.Position.Y-10)<.01)
+            rule.Enabled=false
+            rule.Part1=top
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,8,1./60.);
+        lua.load("assert(math.abs(top.Position.Y-10)<.01)").exec().unwrap();
     }
 
     #[test]
