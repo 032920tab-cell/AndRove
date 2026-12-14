@@ -1503,6 +1503,8 @@ fn players(
                 None | Some(Value::Nil) => {
                     return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()))
                 }
+                Some(value @ Value::UserData(_)) => super::scoped_user::argument(ctx, Some(value))?
+                    .ok_or_else(|| mlua::Error::runtime(format!("Unable to cast {} to User", world::luau_typeof(lua, value))))? as f64,
                 Some(Value::Integer(value)) => *value as f64,
                 Some(Value::Number(value)) => value.trunc(),
                 Some(Value::Boolean(value)) => f64::from(u8::from(*value)),
@@ -1692,7 +1694,10 @@ fn player_method(
             result.push_back(Value::Number(ping_secs));
         }
         "IsFriendsWith" => {
-            let requested_uid = exact_i64_arg(&values, "IsFriendsWith", "userId")?;
+            let requested_uid = match super::scoped_user::argument(ctx, values.first())? {
+                Some(id) => id,
+                None => exact_i64_arg(&values, "IsFriendsWith", "userId")?,
+            };
             let own_uid = world::get_property(ctx, id, "UserId")
                 .ok()
                 .and_then(|v| {

@@ -628,3 +628,47 @@ fn metadata_keeps_batch_positions_and_head_shapes_require_consent() -> Result<()
     )
     .exec()
 }
+
+#[test]
+fn scoped_users_roundtrip_and_only_use_their_own_world() -> Result<()> {
+    let (lua, w) = setup()?;
+    world::set_engine_property(&w, "game", "GameId", json!(51), None)?;
+    world::set_engine_property(&w, "player", "UserId", json!(19), None)?;
+    w.borrow_mut().snapshot["client_api"] = json!({
+        "profile":{"19":{"Name":"profile"}},"canChat":{"19":true},"badges":{"19":{"81":true}},
+        "animations":{"19":[{"Id":22}]},"appearance":{"19":{"playerAvatarType":"R6","assets":[]}},
+        "groupRoles":{"19":{"data":[{"group":{"id":9},"role":{"id":180,"name":"Artist","rank":8}}]}}
+    });
+    lua.load(r#"
+        local p=game.Players.LocalPlayer
+        local u=p.User
+        assert(typeof(u)=="User" and u.Id==19 and u.DomainId==51 and u.DomainType==Enum.DomainType.Experience)
+        assert(u==User.fromId(19) and u==User.fromString(u:ToString()))
+        assert(not pcall(function() u.Id=20 end))
+        assert(not pcall(User.fromId,0) and not pcall(User.fromId,2.5) and not pcall(User.fromId,2^53))
+        assert(not pcall(User.fromString,"123") and not pcall(User.fromString,u:ToString().."x"))
+        assert(game.Players:GetPlayerByUserId(u)==p and not p:IsFriendsWithAsync(u))
+        assert(game:GetService("TextChatService"):CanUserChatAsync(u))
+        assert(game:GetService("BadgeService"):CheckUserBadgesAsync(u,{81})[1]==81)
+        assert(game.Players:GetProfileConfigurationFromUserIdAsync(u).Name=="profile")
+        assert(game:GetService("KeyframeSequenceProvider"):GetAnimationsAsync(u):GetCurrentPage()[1].Id==22)
+        assert(game.Players:GetCharacterAppearanceInfoAsync(u).playerAvatarType=="R6")
+        assert(game.Players:CreateHumanoidModelFromUserIdAsync(u).Humanoid.RigType==Enum.HumanoidRigType.R6)
+        assert(game:GetService("GroupService"):GetRolesInGroupAsync(u,9).Roles[1].Name=="Artist")
+        local ok,reason=pcall(game.Players.GetCharacterAppearanceInfoAsync,game.Players,User.fromId(20))
+        assert(not ok and tostring(reason):find("scoped User",1,true),tostring(reason))
+        previousUser=u:ToString()
+    "#).exec()?;
+    world::set_engine_property(&w, "game", "GameId", json!(52), None)?;
+    lua.load(
+        r#"
+        local u=User.fromString(previousUser)
+        assert(u~=game.Players.LocalPlayer.User and u.DomainId==51)
+        assert(not pcall(game.Players.GetPlayerByUserId,game.Players,u))
+        assert(not pcall(game.Players.GetProfileConfigurationFromUserIdAsync,game.Players,u))
+        assert(not pcall(game.Players.GetCharacterAppearanceInfoAsync,game.Players,u))
+        assert(not pcall(game.Players.LocalPlayer.IsFriendsWithAsync,game.Players.LocalPlayer,u))
+    "#,
+    )
+    .exec()
+}

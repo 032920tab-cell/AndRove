@@ -58,7 +58,10 @@ local function matches(value,kind)
     return value==kind or value==kind.Name or value==kind.Value
 end
 function M.GetAnimationsAsync(_,user)
-    local id=if typeof(user)=="User" then user.UserId else user
+    if typeof(user)=="User" then
+        assert(user.DomainId==game.GameId,"User belongs to another experience")
+    end
+    local id=if typeof(user)=="User" then user.Id else user
     return pages("InventoryPages",read("animations",positive(id)) or {})
 end
 function M.GetAlliesAsync(_,id) return pages("StandardPages",read("allies",positive(id)) or {}) end
@@ -124,8 +127,8 @@ end
 
 function M.CreateHumanoidModelFromUserIdAsync(players,id)
     assert(typeof(players)=="Instance" and players:IsA("Players"),"Expected Players")
-    if typeof(id)=="User" then id=id.UserId end
-    local appearance=players:GetCharacterAppearanceInfoAsync(positive(id))
+    if typeof(id)~="User" then positive(id) end
+    local appearance=players:GetCharacterAppearanceInfoAsync(id)
     local d=players:GetHumanoidDescriptionFromUserIdAsync(id)
     local rig=if appearance.playerAvatarType=="R6" then Enum.HumanoidRigType.R6 else Enum.HumanoidRigType.R15
     local ok,model=pcall(players.CreateHumanoidModelFromDescriptionAsync,players,d,rig)

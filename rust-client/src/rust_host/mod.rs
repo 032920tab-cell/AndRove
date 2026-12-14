@@ -49,6 +49,7 @@ pub mod interactions;
 pub(crate) mod joint_graph;
 pub mod lifecycle;
 pub mod misc_values;
+mod scoped_user;
 pub(crate) mod ctor_args;
 mod color3_ctors;
 mod compat_members;
@@ -125,6 +126,7 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     bindables::install(lua, ctx)?;
     callback_members::install(lua, ctx)?;
     misc_values::install(lua, ctx)?;
+    scoped_user::install(lua, ctx)?;
     geometry::install(lua, ctx)?;
     movement::install(lua, ctx)?;
     joint_graph::install(ctx);

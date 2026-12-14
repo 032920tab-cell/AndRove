@@ -50,6 +50,10 @@ function M.DismissNotification(o,id)
     return live
 end
 function M.InspectPlayerFromUserId(o,user)
+    if typeof(user)=="User" then
+        assert(user.DomainId==game.GameId,"User belongs to another experience")
+        user=user.Id
+    end
     if not o:GetInspectMenuEnabled() then return end
     state(o).inspect=positive(user)
     emit("ui",{action="inspect",user=user})
@@ -132,6 +136,10 @@ function M.PromptBulkPurchase(o,p,items,opts)
 end
 
 function M.CanUsersTransferRobuxAsync(_,p,receiver)
+    if typeof(receiver)=="User" then
+        assert(receiver.DomainId==game.GameId,"User belongs to another experience")
+        receiver=receiver.Id
+    end
     local user=requireClass(p,"Player").UserId
     local status=read("transferEligibility",user,positive(receiver))
     return Enum.RobuxTransferEligibility[status or "Unknown"]

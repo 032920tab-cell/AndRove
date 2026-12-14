@@ -276,7 +276,20 @@ fn driver(lua: &Lua, ctx: &WorldRef, class: &'static str, name: &'static str, st
             .filter(|id| world::is_a(&ctx, id, class))
             .ok_or_else(|| err(format!("Expected ':' not '.' calling member function {name}")))?;
         super::reflection::check_method_capability(lua, class, name)?;
+        // User values identify a player in this experience only. They can
+        // use local records, never the anonymous global-account endpoints.
+        let scoped = matches!(name, "GetRolesInGroupAsync" | "GetCharacterAppearanceInfoAsync"
+            | "GetHumanoidDescriptionFromUserId" | "GetHumanoidDescriptionFromUserIdAsync")
+            && if let Some(user) = super::scoped_user::argument(&ctx, args.front())? {
+                args[0] = Value::Integer(user);
+                true
+            } else {
+                false
+            };
         let start = starter(lua, &ctx, &id, args)?;
+        if scoped && matches!(start, Start::Fetch(..)) {
+            return Err(err("No local record for this scoped User"));
+        }
         if matches!(start, Start::Fetch(..))
             && ctx.borrow().snapshot.get("offline_sandbox").and_then(Json::as_bool) == Some(true)
         {

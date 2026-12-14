@@ -1,7 +1,10 @@
 local _,_,_,state,_,read=...
 local M={}
 local function uid(id)
-    if typeof(id)=="User" then id=id.UserId end
+    if typeof(id)=="User" then
+        assert(id.DomainId==game.GameId,"User belongs to another experience")
+        id=id.Id
+    end
     assert(type(id)=="number" and id%1==0 and math.abs(id)<2^53,"Expected a user id")
     return id
 end
