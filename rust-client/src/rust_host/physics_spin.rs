@@ -361,7 +361,7 @@ pub(super) fn wall(
     ctx: &world::WorldRef,
     body: &SimulatedAssembly,
     colliders: Colliders<'_>,
-    ignore: &HashMap<String, HashSet<String>>,
+    ignore: &CollisionFilter,
     mut limit: f64,
 ) -> Result<Option<Wall>, ()> {
     let mut hit: Option<Wall> = None;

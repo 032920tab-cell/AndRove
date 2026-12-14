@@ -307,7 +307,7 @@ impl Nearby {
         ctx: &world::WorldRef,
         asm: &mut SimulatedAssembly,
         cols: Colliders<'_>,
-        no_collide: &HashMap<String, HashSet<String>>,
+        no_collide: &CollisionFilter,
         h: f64,
         contacts: &mut BTreeSet<(String, String)>,
         mut summaries: Option<&mut summaries::Frame>,

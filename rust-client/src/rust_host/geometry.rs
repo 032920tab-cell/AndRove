@@ -5298,6 +5298,35 @@ fn group_table_in_world(world: &world::World, root: &str) -> mlua::Result<GroupT
         complete: true,
     })
 }
+// Share the spatial-query decoder and cache. Do not expand excluded groups
+// into a quadratic list of part pairs, or scan untouched map geometry.
+pub(super) struct PhysicsGroups {
+    ctx: WorldRef,
+    table: Rc<GroupTable>,
+}
+
+impl PhysicsGroups {
+    pub(super) fn read(ctx: &WorldRef, root: &str) -> Option<Self> {
+        let table = query_groups(&ctx.borrow(), root).ok()?;
+        let used = table.rows.iter().fold(0u32, |bits, r| bits | (1 << r.id));
+        if table.rows.iter().all(|r| r.mask & used == used) {
+            return None;
+        }
+        Some(Self { ctx: ctx.clone(), table })
+    }
+
+    pub(super) fn excludes(&self, a: &str, b: &str) -> bool {
+        let w = self.ctx.borrow();
+        let row = |id: &str| {
+            let class = w.nodes.class_name(id).unwrap_or("Part");
+            let name = read_collision_group_cow(&w, id, class);
+            self.table.rows.iter().find(|r| r.name == name).unwrap_or(&self.table.rows[0])
+        };
+        let (a, b) = (row(a), row(b));
+        a.mask & (1 << b.id) == 0 || b.mask & (1 << a.id) == 0
+    }
+}
+
 fn can_collide_with(
     _lua: &Lua,
     ctx: &WorldRef,

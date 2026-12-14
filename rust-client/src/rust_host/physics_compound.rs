@@ -137,7 +137,7 @@ impl Shapes {
         a: &SimulatedAssembly,
         j: usize,
         b: &SimulatedAssembly,
-        ignored: &HashMap<String, HashSet<String>>,
+        ignored: &CollisionFilter,
         contacts: &mut BTreeSet<(String, String)>,
         mut summaries: Option<&mut summaries::Frame>,
     ) -> Option<Contact> {
@@ -391,7 +391,7 @@ impl Shapes {
         a: &SimulatedAssembly,
         j: usize,
         b: &SimulatedAssembly,
-        ignore: &HashMap<String, HashSet<String>>,
+        ignore: &CollisionFilter,
         mut limit: f64,
         rotating: [bool; 2],
     ) -> Option<Impact> {
@@ -489,7 +489,7 @@ impl Shapes {
         id: usize,
         body: &SimulatedAssembly,
         colliders: Colliders<'_>,
-        ignore: &HashMap<String, HashSet<String>>,
+        ignore: &CollisionFilter,
         delta: f64,
         contacts: &mut BTreeSet<(String, String)>,
         mut summaries: Option<&mut summaries::Frame>,

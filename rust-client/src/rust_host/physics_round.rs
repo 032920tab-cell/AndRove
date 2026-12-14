@@ -246,7 +246,7 @@ impl Sweep {
         &mut self,
         bodies: &[SimulatedAssembly],
         shapes: &compound::Shapes,
-        ignore: &HashMap<String, HashSet<String>>,
+        ignore: &CollisionFilter,
         mut limit: f64,
     ) -> Option<(usize, usize, f64)> {
         self.member = None;
@@ -376,7 +376,7 @@ impl Sweep {
         bodies: &mut [SimulatedAssembly],
         colliders: Colliders<'_>,
         surfaces: &[SurfaceProps],
-        ignore: &HashMap<String, HashSet<String>>,
+        ignore: &CollisionFilter,
         mut remaining: f64,
         contacts: &mut BTreeSet<(String, String)>,
         mut summaries: Option<&mut summaries::Frame>,
@@ -591,7 +591,7 @@ pub(super) fn eligible(
     body: &SimulatedAssembly,
     col: &StaticCollider,
     bounds: Aabb3,
-    excluded: Option<&HashSet<String>>,
+    excluded: Option<Excluded<'_>>,
 ) -> bool {
     col.can_collide
         && bounds.overlaps(&col.bounds, 1e-6)
@@ -685,7 +685,7 @@ pub(super) fn advance(
     body: &mut SimulatedAssembly,
     colliders: Colliders<'_>,
     surfaces: &[SurfaceProps],
-    ignore: &HashMap<String, HashSet<String>>,
+    ignore: &CollisionFilter,
     mut remaining: f64,
     contacts: &mut BTreeSet<(String, String)>,
     mut summaries: Option<&mut summaries::Frame>,

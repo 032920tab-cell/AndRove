@@ -2239,6 +2239,40 @@ struct MemberInit {
     can_collide: bool,
 }
 
+#[derive(Default)]
+struct CollisionFilter {
+    pairs: HashMap<String, HashSet<String>>,
+    groups: Option<geometry::PhysicsGroups>,
+    filter_touches: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Excluded<'a> {
+    id: &'a str,
+    pairs: Option<&'a HashSet<String>>,
+    groups: Option<&'a geometry::PhysicsGroups>,
+}
+
+impl Excluded<'_> {
+    fn contains(self, other: &str) -> bool {
+        self.pairs.is_some_and(|p| p.contains(other))
+            || self.groups.is_some_and(|g| g.excludes(self.id, other))
+    }
+}
+
+impl CollisionFilter {
+    fn is_empty(&self) -> bool {
+        self.groups.is_none() && self.pairs.is_empty()
+    }
+
+    fn get<'a>(&'a self, id: &'a str) -> Option<Excluded<'a>> {
+        let pairs = self.pairs.get(id);
+        (pairs.is_some() || self.groups.is_some()).then_some(Excluded {
+            id, pairs, groups: self.groups.as_ref(),
+        })
+    }
+}
+
 struct SimulatedAssembly {
     shape: u8,
     inertia: Option<Box<geometry::assembly_inertia::Inertia>>,
@@ -2345,7 +2379,12 @@ fn run_simulation(
     let mut has_drives = false;
     let mut drive_references = 0;
     let mut joints = Vec::new();
-    let mut no_collide: HashMap<String, HashSet<String>> = HashMap::new();
+    let groups = geometry::PhysicsGroups::read(ctx, world_root_id);
+    let mut no_collide = CollisionFilter {
+        filter_touches: groups.is_some() && read_bool(ctx, world_root_id, "TouchesUseCollisionGroups") == Some(true),
+        groups,
+        ..Default::default()
+    };
     let mut mech_woken_parts = HashSet::<String>::new();
     let mut has_positions = false;
 
@@ -2379,8 +2418,8 @@ fn run_simulation(
                 if let (Some(p0), Some(p1)) = (read_ref(ctx, id, "Part0"), read_ref(ctx, id, "Part1"))
                 {
                     if p0 != p1 {
-                        no_collide.entry(p0.clone()).or_default().insert(p1.clone());
-                        no_collide.entry(p1).or_default().insert(p0);
+                        no_collide.pairs.entry(p0.clone()).or_default().insert(p1.clone());
+                        no_collide.pairs.entry(p1).or_default().insert(p0);
                     }
                 }
             }
@@ -2963,7 +3002,8 @@ fn run_simulation(
     }
 
     let mut flights = round::Sweep::default();
-    let moving_sensor = assemblies.iter().any(SimulatedAssembly::has_sensor);
+    let touch_groups = if no_collide.filter_touches { None } else { no_collide.groups.as_ref() };
+    let moving_sensor = touch_groups.is_some() || assemblies.iter().any(SimulatedAssembly::has_sensor);
     let trace = moving_sensor || !scene.triggers.is_empty() || !passive.is_empty();
     for substep in 0..substeps {
         if let Some(frame) = blocks.summaries.as_deref_mut() {
@@ -3057,7 +3097,7 @@ fn run_simulation(
             position::observe(&assemblies);
         }
         swept_trigger_contacts(
-            ctx, &assemblies, &scene, &passive, &mut substep_contacts, &mut blocks, h, moving_sensor,
+            ctx, &assemblies, &scene, &passive, &mut substep_contacts, &mut blocks, h, moving_sensor, touch_groups,
         );
     }
 
@@ -3276,6 +3316,7 @@ fn run_simulation(
         &passive,
         &touch_candidates,
         &substep_contacts,
+        &no_collide,
         root_set,
         &mut blocks,
     )?;
@@ -3317,6 +3358,7 @@ fn swept_trigger_contacts(
     blocks: &mut ContactBlocks,
     h: f64,
     triggers: bool,
+    touch_groups: Option<&geometry::PhysicsGroups>,
 ) {
     // Equal translations give every moving pair a zero relative sweep.
     // Still test static/passive targets and final overlaps as usual.
@@ -3338,22 +3380,24 @@ fn swept_trigger_contacts(
         }
         let delta = sub3(body.pos, body.step_start);
         for member in body.parts().filter(|m| m.can_touch) {
-            if member.can_collide && (!moved || (scene.triggers.is_empty() && passive.is_empty())) {
+            if member.can_collide && touch_groups.is_none() && (!moved || (scene.triggers.is_empty() && passive.is_empty())) {
                 continue;
             }
             let start = swept_member_bounds(body, member);
             let area=spin::sensor_bounds(body,member).unwrap_or_else(||start.swept(delta));
-            if !member.can_collide && relative_motion {
+            if (!member.can_collide || touch_groups.is_some()) && relative_motion {
                 // Compare moving triggers in the other body's reference
                 // frame. Crossing the same spot at different times is a miss.
-                let first = if has_solids { 0 } else { index + 1 };
+                let first = if has_solids && !member.can_collide { 0 } else { index + 1 };
                 for (j, other) in blocks.nearby_from(bodies, area, first) {
                     if !other.can_touch || j == index {
                         continue;
                     }
-                    // Solid targets never initiate a sensor sweep. Only
-                    // sensor/sensor pairs can be skipped by assembly order.
-                    let targets = other.parts().filter(|m| m.can_touch && (m.can_collide || j > index));
+                    // Mixed pairs are initiated by the sensor. For two solids
+                    // the solver handles touches unless the matrix blocked it.
+                    let targets = other.parts().filter(|m| m.can_touch && if member.can_collide {
+                        m.can_collide && touch_groups.is_some_and(|g| g.excludes(member.id,m.id))
+                    } else { m.can_collide || j > index });
                     let relative = sub3(delta, sub3(other.pos, other.step_start));
                     if rotating || spin::traced(other) {
                         for target in targets {
@@ -3382,6 +3426,10 @@ fn swept_trigger_contacts(
                 continue;
             }
             let mut test = |col: &StaticCollider| {
+                if member.can_collide && col.can_collide
+                    && !touch_groups.is_some_and(|g|g.excludes(member.id,&col.id)) {
+                    return;
+                }
                 if rotating && col.shape & precise::MESH == 0 {
                     if col.can_touch && area.overlaps(&col.bounds,TOUCH_MARGIN)
                         && precise::posed(ctx,&col.id,col.shape,col.bounds)
@@ -3395,7 +3443,7 @@ fn swept_trigger_contacts(
                     insert_ordered_pair(contacts, &member.id, &col.id);
                 }
             };
-            if member.can_collide {
+            if member.can_collide && touch_groups.is_none() {
                 scene.visit_triggers(area, test);
             } else {
                 for (_, col) in scene.nearby(area) {
@@ -3565,7 +3613,7 @@ fn integrate_assembly(
     mut summaries: Option<&mut summaries::Frame>,
     colliders: Colliders<'_>,
     surface_rows: &[SurfaceProps],
-    no_collide: &HashMap<String, HashSet<String>>,
+    no_collide: &CollisionFilter,
     gravity: f64,
     h: f64,
     substep_contacts: &mut BTreeSet<(String, String)>,
@@ -3717,7 +3765,7 @@ fn insert_ordered_pair(set: &mut BTreeSet<(String, String)>, a: &str, b: &str) {
 fn assembly_ignores_part(
     asm: &SimulatedAssembly,
     other_id: &str,
-    no_collide: &HashMap<String, HashSet<String>>,
+    no_collide: &CollisionFilter,
 ) -> bool {
     if no_collide.is_empty() {
         return false;
@@ -3728,7 +3776,7 @@ fn assembly_ignores_part(
 fn assemblies_ignore_collision(
     a: &SimulatedAssembly,
     b: &SimulatedAssembly,
-    no_collide: &HashMap<String, HashSet<String>>,
+    no_collide: &CollisionFilter,
 ) -> bool {
     if no_collide.is_empty() {
         return false;
@@ -3744,7 +3792,7 @@ fn solve_dynamic_collisions(
     ctx: &world::WorldRef,
     assemblies: &mut [SimulatedAssembly],
     order: &mut [usize],
-    no_collide: &HashMap<String, HashSet<String>>,
+    no_collide: &CollisionFilter,
     substep_contacts: &mut BTreeSet<(String, String)>,
     blocks: &mut ContactBlocks,
 ) {
@@ -4992,6 +5040,7 @@ fn process_touch_events(
     passive: &Passives<'_>,
     candidates: &[TouchCandidate],
     substep_contacts: &BTreeSet<(String, String)>,
+    filter: &CollisionFilter,
     root_set: &RootSet,
     blocks: &mut ContactBlocks,
 ) -> mlua::Result<()> {
@@ -5055,6 +5104,11 @@ fn process_touch_events(
         }
     }
 
+    let suppress = |a: &str, b: &str| filter.filter_touches
+        && filter.groups.as_ref().is_some_and(|g| g.excludes(a,b));
+    if filter.filter_touches {
+        new_overlaps.retain(|(a,b)| !suppress(a,b));
+    }
     // Check after simulation and property callbacks: a listener can have
     // been installed during this very step. Keep tracking the final pairs
     // for GetTouchingParts and for listeners connected on subsequent frames.
@@ -5070,7 +5124,7 @@ fn process_touch_events(
             .cloned()
             .collect();
         for pair in substep_contacts {
-            if !previous.contains(pair) && !new_overlaps.contains(pair) {
+            if !previous.contains(pair) && !new_overlaps.contains(pair) && !suppress(&pair.0,&pair.1) {
                 began.push(pair.clone());
                 ended.push(pair.clone());
             }
@@ -8819,6 +8873,46 @@ mod tests {
         "#).exec().unwrap();
         pump_frames(&lua,&ctx,&sched,2,1./60.);
         lua.load("assert(table.concat(hits,',')=='1',table.concat(hits,','))").exec().unwrap();
+    }
+
+    #[test]
+    fn group_masks_filter_fixed_dynamic_and_sensor_contacts() {
+        for filtered in [true,false] {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        world::set_engine_property(&ctx,"ws","CollisionGroups",json!("Default^0^1\\Ghost^1^2"),None).unwrap();
+        world::set_engine_property(&ctx,"ws","TouchesUseCollisionGroups",json!(filtered),None).unwrap();
+        lua.load(r#"
+            workspace.Gravity=0
+            hits={}
+            for i=1,4 do
+                local function cube(x)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.one
+                    p.Position=Vector3.new(x,40*i,0)
+                    p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                    return p
+                end
+                local a,b=cube(-4),cube(0)
+                a.CollisionGroup="Ghost"
+                if i==4 then b.CollisionGroup="Ghost" end
+                b.Anchored=i~=2
+                b.CanCollide=i~=3
+                a.Touched:Connect(function(other) if other==b then table.insert(hits,i) end end)
+                a.AssemblyLinearVelocity=Vector3.xAxis*480
+                workspace:StepPhysics(1/60,if i==2 then {a,b} else {a})
+                if i==4 then
+                    assert(a.AssemblyLinearVelocity.X< -470)
+                else
+                    assert(math.abs(a.Position.X-4)<.01,i..": "..tostring(a.Position))
+                end
+                a.AssemblyLinearVelocity=Vector3.zero
+            end
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,2,1./60.);
+        let expected=if filtered {"4"} else {"1,2,3,4"};
+        let result:String=lua.load("table.sort(hits) return table.concat(hits,',')").eval().unwrap();
+        assert_eq!(result,expected);
+        }
     }
 
     #[test]

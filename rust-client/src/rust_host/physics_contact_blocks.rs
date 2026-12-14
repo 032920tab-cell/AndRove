@@ -207,7 +207,7 @@ mod tests {
                 &ctx,
                 &mut bodies,
                 &mut order,
-                &HashMap::new(),
+                &CollisionFilter::default(),
                 &mut contacts,
                 &mut blocks,
             );
@@ -269,7 +269,7 @@ mod tests {
                 &ctx,
                 &mut bodies,
                 &mut order,
-                &HashMap::new(),
+                &CollisionFilter::default(),
                 &mut contacts,
                 &mut blocks,
             );
@@ -283,6 +283,7 @@ mod tests {
                 &mut blocks,
                 1. / 60.,
                 bodies.iter().any(SimulatedAssembly::has_sensor),
+                None,
             );
             assert!(!contacts.is_empty() && !crossings.is_empty());
             assert!(crossings.iter().any(|(a, _)| a.starts_with("extended-")));
