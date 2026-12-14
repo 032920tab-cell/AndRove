@@ -1308,7 +1308,13 @@ impl Graph {
         Ok(graph)
     }
     pub fn connected(&self, id: &str, recursive: bool) -> mlua::Result<Vec<String>> {
-        self.collect_connected(id, recursive, &mut HashSet::default(), str::to_owned)
+        self.collect_connected(id, recursive, &mut HashSet::default(), str::to_owned, None)
+    }
+
+    /// Predict the fragment left by removing one joint, including redundant
+    /// links that would become active when the spanning tree changes.
+    pub(crate) fn without_joint(&self, id: &str, joint: &str) -> mlua::Result<Vec<String>> {
+        self.collect_connected(id, true, &mut HashSet::default(), str::to_owned, Some(joint))
     }
 
     /// Components of the same rigid graph are disjoint. The solver keeps
@@ -1318,7 +1324,7 @@ impl Graph {
         id: &'a str,
         covered: &mut HashSet<&'a str, foldhash::fast::RandomState>,
     ) -> mlua::Result<Vec<&'a str>> {
-        self.collect_connected(id, true, covered, |id| id)
+        self.collect_connected(id, true, covered, |id| id, None)
     }
 
     fn collect_connected<'a, T>(
@@ -1327,6 +1333,7 @@ impl Graph {
         recursive: bool,
         seen: &mut HashSet<&'a str, foldhash::fast::RandomState>,
         save: impl Fn(&'a str) -> T,
+        omit: Option<&str>,
     ) -> mlua::Result<Vec<T>> {
         if !self.incident.contains_key(id) || !seen.insert(id) {
             return Ok(Vec::new());
@@ -1336,7 +1343,7 @@ impl Graph {
         while let Some(next) = queue.pop_front() {
             for index in self.incident.get(next).into_iter().flatten() {
                 let e = &self.edges[*index];
-                if !e.rigid {
+                if !e.rigid || omit == Some(e.id.as_str()) {
                     continue;
                 }
                 // A joint whose other part hasn't replicated connects nothing,
@@ -1348,7 +1355,7 @@ impl Graph {
                     }
                     return Err(err(format!("connected parts unavailable: {error}")));
                 }
-                if !e.active {
+                if !e.active && !(omit.is_some() && e.connected) {
                     continue;
                 }
                 let other = if e.a.as_deref() == Some(next) {

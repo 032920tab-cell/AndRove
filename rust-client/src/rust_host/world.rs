@@ -5897,7 +5897,8 @@ fn set_property_value_watched(
         let split = if old_value.as_ref().is_some_and(|old| !old.is_null()) {
             super::geometry::SplitMotion::capture(ctx, id, &[])
         } else { None };
-        (split, super::geometry::JoinMotion::capture(ctx, id, key, &value))
+        let join = super::geometry::JoinMotion::capture(ctx, id, key, &value, split.as_ref());
+        (split, join)
     } else {
         (None, None)
     };

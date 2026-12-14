@@ -6974,6 +6974,65 @@ mod tests {
     }
 
     #[test]
+    fn moving_weld_rewire_matches_release_then_reconnect() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            local function build(y,reverse,loop,spin,direct,socket)
+                local function cube(x)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.one*2
+                    p.Position=Vector3.new(x,y,0)
+                    return p
+                end
+                local function weld(a,b)
+                    local w=Instance.new("WeldConstraint",a)
+                    w.Part0=a; w.Part1=b
+                    return w
+                end
+                local a,b,c,d=cube(-2),cube(0),cube(2),cube(4)
+                local function attachment(p)
+                    local att=Instance.new("Attachment",p)
+                    att.Position=Vector3.xAxis*(-p.Position.X)
+                    return att
+                end
+                local first,second=if reverse then b else a,if reverse then a else b
+                local w,replacement,key
+                if socket then
+                    w=Instance.new("RigidConstraint",a)
+                    w.Attachment0=attachment(first)
+                    w.Attachment1=attachment(second)
+                    replacement=attachment(d)
+                    key=if reverse then "Attachment1" else "Attachment0"
+                else
+                    w=weld(first,second)
+                    replacement=d
+                    key=if reverse then "Part1" else "Part0"
+                end
+                weld(b,c)
+                if loop then weld(a,c) end
+                a.AssemblyLinearVelocity=Vector3.new(2,4,6)
+                a.AssemblyAngularVelocity=Vector3.zAxis*spin
+                d.AssemblyLinearVelocity=Vector3.new(0,-2,1)
+                if not direct then w[key]=nil end
+                w[key]=replacement
+                return {a,b,c,d}
+            end
+            for i=1,16 do
+                local function make(direct)
+                    return build(i*40+(if direct then 10 else 0),i%2==0,(i-1)%8>=4,if (i-1)%4<2 then 3 else 0,direct,i>8)
+                end
+                local expected,actual=make(false),make(true)
+                for j,p in actual do
+                    for _,key in {"AssemblyLinearVelocity","AssemblyAngularVelocity"} do
+                        assert((p[key]-expected[j][key]).Magnitude<1e-5,
+                            i.."/"..j.." "..key.." "..tostring(p[key]).." vs "..tostring(expected[j][key]))
+                    end
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn welded_merge_weights_incoming_assemblies_not_endpoints() {
         let (lua, _ctx, _sched) = setup_world(vec![]);
         lua.load(r#"

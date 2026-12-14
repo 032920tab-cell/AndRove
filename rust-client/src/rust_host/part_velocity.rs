@@ -304,7 +304,13 @@ struct IncomingBody {
 pub(crate) struct JoinMotion([IncomingBody; 2]);
 
 impl JoinMotion {
-    pub(crate) fn capture(ctx: &WorldRef, joint: &str, key: &str, value: &Json) -> Option<Self> {
+    pub(crate) fn capture(
+        ctx: &WorldRef,
+        joint: &str,
+        key: &str,
+        value: &Json,
+        split: Option<&SplitMotion>,
+    ) -> Option<Self> {
         use crate::rust_host::joint_graph;
         if value.is_null() || value == &Json::Bool(false) {
             return None;
@@ -331,11 +337,16 @@ impl JoinMotion {
             return None;
         }
         let graph = joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid).ok()?;
-        if graph.edge(joint).is_some_and(|e| e.active && e.rigid) {
+        let rewire = graph.edge(joint).is_some_and(|e| e.active && e.rigid);
+        if rewire && !matches!(key, "Part0" | "Part1" | "Attachment0" | "Attachment1") {
             return None;
         }
         let body = |id: &str, other: &str| {
-            let members = graph.connected(id, true).ok()?;
+            let members = if rewire {
+                graph.without_joint(id, joint).ok()?
+            } else {
+                graph.connected(id, true).ok()?
+            };
             if members
                 .iter()
                 .any(|p| p == other || ctx.borrow().nodes.server_owned(p) != Some(false))
@@ -347,8 +358,19 @@ impl JoinMotion {
                 return None;
             }
             let (mass, inertia) = assembly_inertia::component(ctx, id, &members, &root).ok()?;
-            let linear = current_motion_or_zero(ctx, &root, "AssemblyLinearVelocity").ok()?;
-            let angular = current_motion_or_zero(ctx, &root, "AssemblyAngularVelocity").ok()?;
+            // A direct endpoint swap has no intermediate property write.
+            // Sample the old velocity field at the fragment's own center.
+            let (linear, angular) = if let Some(old) = split.filter(|old| old.parts.contains(id)) {
+                (
+                    point_velocity(old.linear, old.angular, sub3(inertia.center, old.center)),
+                    old.angular,
+                )
+            } else {
+                (
+                    current_motion_or_zero(ctx, &root, "AssemblyLinearVelocity").ok()?,
+                    current_motion_or_zero(ctx, &root, "AssemblyAngularVelocity").ok()?,
+                )
+            };
             let massless_root = world::get_property(ctx, &root, "Massless")
                 .ok()?
                 .as_bool()?
