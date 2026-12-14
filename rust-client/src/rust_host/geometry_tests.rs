@@ -2076,6 +2076,39 @@ fn mesh_part(id: &str, name: &str, vertices: &[[f64; 3]], faces: &[[usize; 3]]) 
 }
 
 #[test]
+fn camera_obstruction_tracks_mesh_openings_and_ignores() -> mlua::Result<()> {
+    let (mut v,mut f)=mesh_box([-1.5,0.,0.],0.5,0,false);
+    let (right,faces)=mesh_box([1.5,0.,0.],0.5,v.len(),false);
+    v.extend(right);
+    f.extend(faces);
+    let parts=["Detailed","Hull","Box"].into_iter().enumerate().map(|(i,name)| {
+        let mut part=mesh_part(name,name,&v,&f);
+        part["properties"]["CollisionFidelity"]=json!({"$enum":{"type":"CollisionFidelity","value":i}});
+        part
+    }).collect();
+    let (lua,_world)=spatial_test_world(parts);
+    lua.load(r#"
+        local cam=Instance.new("Camera",workspace)
+        for i,part in {workspace.Detailed,workspace.Hull,workspace.Box} do
+            local cf=CFrame.new(20*i,0,0)*CFrame.Angles(.3,.2,.8)
+            part.CFrame=cf
+            cam.CFrame=cf*CFrame.new(0,0,6)
+            cam.Focus=cf*CFrame.new(0,0,-6)
+            local target=cam.Focus.Position
+            local hits=cam:GetPartsObscuringTarget({target},{})
+            assert(#hits==(if i==1 then 0 else 1),part.Name.." gap")
+            local cutoff=cam:GetLargestCutoffDistance({})
+            assert(math.abs(cutoff-({0,6.5,8})[i])<.001,part.Name.." "..cutoff)
+            local side=cf:PointToWorldSpace(Vector3.new(3,0,-6))
+            hits=cam:GetPartsObscuringTarget({target,side,side},{})
+            assert(#hits==1 and hits[1]==part,part.Name.." side")
+            assert(#cam:GetPartsObscuringTarget({target,side},{part})==0)
+            assert(cam:GetLargestCutoffDistance({part})==0)
+        end
+    "#).exec()
+}
+
+#[test]
 fn closest_point_uses_mesh_fidelity_and_current_pose() -> mlua::Result<()> {
     let (mut v,mut f)=mesh_box([-1.5,0.,0.],0.5,0,false);
     let (right,faces)=mesh_box([1.5,0.,0.],0.5,v.len(),false);
@@ -2496,6 +2529,19 @@ fn a_union_answers_spatial_queries_with_its_replicated_hulls_or_its_box() -> mlu
                 local cf=hitbox.CFrame
                 local axis=cf:VectorToWorldSpace(Vector3.zAxis)
                 local origin=cf:PointToWorldSpace(notch)
+                local camera=Instance.new("Camera",workspace)
+                camera.CFrame=CFrame.new(origin+axis*24)
+                assert(#camera:GetPartsObscuringTarget({origin})==0,"camera through opening")
+                local blocked=camera:GetPartsObscuringTarget({origin,origin-axis*16})
+                assert(#blocked==1 and blocked[1]==hitbox,"camera sees interior wall")
+                camera.Focus=CFrame.new(origin-axis*16)
+                assert(camera:GetLargestCutoffDistance()==0,"noncollidable union")
+                hitbox.CanCollide=true
+                camera.Focus=CFrame.new(origin)
+                camera.CFrame=CFrame.new(origin-axis*16)
+                assert(math.abs(camera:GetLargestCutoffDistance()-4.97)<.03,"garage cutoff")
+                hitbox.CanCollide=false
+                camera:Destroy()
                 assert(not workspace:Raycast(origin,axis*40),"empty opening")
                 local hit=workspace:Raycast(origin,-axis*30)
                 assert(hit and hit.Instance==hitbox,"interior wall")

@@ -882,6 +882,32 @@ fn sweep_pieces(
 /// loads these only after a broad-phase hit and drops them on part edits.
 pub(in crate::rust_host) struct FixedGeometry(Body);
 impl FixedGeometry {
+    pub(in crate::rust_host) fn camera_mesh(ctx: &WorldRef, id: &str, work: &mut usize)
+        -> mlua::Result<Option<Self>> {
+        if !moving_mesh(&ctx.borrow(), id) { return Ok(None); }
+        let body = Body::load(ctx, id, None, None, work)?;
+        Ok((!matches!(body.geometry, Geometry::Primitive(_))).then_some(Self(body)))
+    }
+
+    pub(in crate::rust_host) fn camera_distance(&self, origin: V3, direction: V3,
+        limit: f64, work: &mut usize) -> mlua::Result<Option<f64>> {
+        if limit <= 0. { return Ok(None); }
+        if let Geometry::Mesh(mesh) = &self.0.geometry {
+            charge(work, mesh.faces.len())?;
+            let mut best = None;
+            for &[a,b,c] in mesh.faces.iter() {
+                if let Some((t,_)) = ray_triangle(origin, direction, mesh.vertices[a],
+                    mesh.vertices[b], mesh.vertices[c], best.unwrap_or(limit)) {
+                    best = Some(t);
+                }
+            }
+            return Ok(best);
+        }
+        let point = Body::primitive(CFrameValue::new(origin,IDENTITY_ROT),[0.;3],0);
+        let motion = Motion { center:origin, direction, length:limit, gradient:0., margin:0. };
+        Ok(sweep(&point,&self.0,motion,limit,work)?.map(|h|h.distance))
+    }
+
     pub(super) fn ray_fidelity(ctx: &WorldRef, id: &str) -> Option<i64> {
         Body::fidelity(ctx,id)
     }
