@@ -1147,6 +1147,24 @@ fn face_only_track_does_not_mask_scaled_joint_track_or_script_edits() {
 }
 
 #[test]
+fn playing_rig_rechecks_scale_after_edits_and_a_lost_log() {
+    let (lua, ctx) = setup();
+    complete(&lua, "test", clip(4.));
+    lua.load("track:Play(0,1,0); track.TimePosition=1").exec().unwrap();
+    for scale in [1, 2, 2, 3, 1] {
+        if scale == 3 {
+            // The previous cursor no longer describes this map.
+            let replacement = ctx.borrow().nodes.clone();
+            ctx.borrow_mut().nodes = replacement;
+        }
+        lua.load(format!("rig:ScaleTo({scale})")).exec().unwrap();
+        step(&lua, &ctx, 0.);
+        lua.load(format!("assert(joint.Transform.X == {} and bone.Transform.X == {scale})", 2 * scale))
+            .exec().unwrap();
+    }
+}
+
+#[test]
 fn scaled_rigs_play_with_scaled_translations() {
     // Steal An Egg calls Model:ScaleTo on an animated rig: Roblox allows it (the Animator
     // has nothing to write) and scales the clip's translations by the model's scale.

@@ -33,6 +33,9 @@ struct Rig {
     /// The Model the rig was built from: its `ScaleTo` scale scales the clip's
     /// translations, as Roblox's Animator does.
     model: String,
+    /// Scale is lazy: face-only clips never read it. Reuse only across
+    /// consecutive plans covered by the node map's general change log.
+    scale: std::cell::Cell<Option<(SyncCursor, f64)>>,
 }
 /// A rig stays valid while no header (name, parent, class, lifecycle) changes in what
 /// it was built from and every joint reference it read (Part0/Part1, Attachment0/1)
@@ -338,6 +341,7 @@ fn rig(
         face_controls,
         guards,
         model,
+        scale: Default::default(),
     }))
 }
 
@@ -609,8 +613,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
     // The cursor precedes *all* writes, including the engine's and those
     // from callbacks. Failed plans never establish new ownership.
     let mut touched: FrameMap<Box<str>, ()> = FrameMap::default();
-    let mut numbers_known = false;
-    let refs_hold: FrameMap<String, ()> = match store.animation_poses.refs_cursor.replace(Some(now)) {
+    let previous = match store.animation_poses.refs_cursor.replace(Some(now)) {
         Some(prev) if !cache.is_empty() => {
             // Pose batches cannot edit Part0/1 or Attachment0/1. In an
             // animating rig this usually leaves no references to recheck.
@@ -624,22 +627,17 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                     touched.insert(id.into(), ());
                 }
             });
-            if known && !overflow {
-                numbers_known = store.animation_poses.last_error.is_none();
-                cache
-                    .iter()
-                    .filter(|(_, entry)| {
-                        entry.refs_checked == Some(prev)
-                            && (touched.is_empty()
-                                || !entry.refs.iter().any(|(id, _, _)| touched.contains_key(id.as_str())))
-                    })
-                    .map(|(animator, _)| (animator.clone(), ()))
-                    .collect()
-            } else {
-                FrameMap::default()
-            }
+            (known && !overflow).then_some(prev)
         }
-        _ => FrameMap::default(),
+        _ => None,
+    };
+    let numbers_known = previous.is_some() && store.animation_poses.last_error.is_none();
+    // Only inspect animators this frame actually uses. Other cache entries
+    // can be dropped at the end of the plan without copying their IDs.
+    let refs_hold = |entry: &CachedRig| {
+        previous.is_some() && entry.refs_checked == previous
+            && (touched.is_empty()
+                || !entry.refs.iter().any(|(id, _, _)| touched.contains_key(id.as_str())))
     };
     let mut contributions: FrameMap<Rc<str>, Vec<Contribution>> =
         FrameMap::with_capacity_and_hasher(store.animation_poses.owned.len(), Default::default());
@@ -660,7 +658,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
             continue;
         }
         if !rigs.contains_key(t.animator.as_str()) {
-            let hold = refs_hold.contains_key(t.animator.as_str());
+            let hold = cache.get(t.animator.as_str()).is_some_and(refs_hold);
             let rig = cached_rig(ctx, &mut cache, &t.animator, hold, now)?;
             used_rigs.extend(rig.clone());
             rigs.insert(t.animator.clone(), (rig, Default::default()));
@@ -682,7 +680,14 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
             };
             // A face clip can contain a Head pose but no bound joints.
             // Resolve model scale only on the first joint we can drive.
-            let scale = *scale.get_or_init(|| movement::model_scale_or_one(ctx, &rig.model));
+            let scale = *scale.get_or_init(|| {
+                let value = rig.scale.get()
+                    .filter(|(cursor, _)| Some(*cursor) == previous
+                        && !touched.contains_key(rig.model.as_str()))
+                    .map_or_else(|| movement::model_scale_or_one(ctx, &rig.model), |(_, v)| v);
+                rig.scale.set(Some((now, value)));
+                value
+            });
             let (mut frame, weight) = channel.sample(t.position)?;
             if scale != 1. {
                 frame = CFrameValue::new(frame.position.map(|v| v * scale), frame.rotation);
@@ -763,7 +768,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
         if let Some((rig, _)) = rigs.get(animator) {
             return rig.clone();
         }
-        let hold = refs_hold.contains_key(animator);
+        let hold = cache.get(animator).is_some_and(refs_hold);
         let rig = cached_rig(ctx, &mut cache, animator, hold, now).ok().flatten();
         used_rigs.extend(rig.clone());
         rigs.insert(animator.to_owned(), (rig.clone(), Default::default()));
