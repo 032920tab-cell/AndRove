@@ -72,7 +72,22 @@ fn extruded(a: &SimulatedAssembly, b: &SimulatedAssembly) -> Option<(summaries::
     if dx < dr {
         n = [0.; 3];
         n[k] = delta[k].signum();
-        point = nearest;
+        point = delta;
+        if dx >= -1e-6 && (0..3).any(|i| i != k && delta[i].abs() + r > h[i]) {
+            let mut center = delta;
+            center[k] = n[k] * h[k];
+            let mut corners = [center; 4];
+            for (p, (u, v)) in corners
+                .iter_mut()
+                .zip([(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)])
+            {
+                let i = (k + 1) % 3;
+                let j = (k + 2) % 3;
+                p[i] = u * h[i];
+                p[j] = v * h[j];
+            }
+            point = poly::disc_center(center, r, n, &corners).unwrap_or(nearest);
+        }
         point[k] = n[k] * (h[k] - dx * 0.5);
     } else {
         point = sub3(delta, scale3(n, r - dr * 0.5));
@@ -332,14 +347,14 @@ pub(super) fn fixed_face(
     }
     let rot = &other.rotation;
     let axes = [col0(rot), col1(rot), [rot[2], rot[5], rot[8]]];
-    for (k, &side) in axes.iter().enumerate() {
+    'side: for (k, &side) in axes.iter().enumerate() {
         let x = dot3(sub3(body.pos, other.position), side);
         let n = scale3(side, x.signum());
         let closing = -dot3(dir, n);
         if closing <= 1e-8 {
             continue;
         }
-        let (support, _) = face_support(axis, half, r, n);
+        let (support, line, cap) = face_support(axis, half, r, n);
         let gap = x.abs() - other.size[k] * 0.5 - dot3(n, support);
         let d = gap.max(0.) / closing;
         if gap < -0.35 || d > limit + 1e-7 {
@@ -351,22 +366,39 @@ pub(super) fn fixed_face(
             scale3(n, depth),
         );
         let local = mul_mat_vec(&transpose_mat(rot), sub3(point, other.position));
-        if (0..3).all(|j| j == k || local[j].abs() <= other.size[j] * 0.5 + 1e-8) {
-            return Some((
-                d,
-                summaries::Face {
-                    normal: n,
-                    point,
-                    area: 0.,
-                },
-                depth,
-            ));
+        let mut partial = false;
+        for j in 0..3 {
+            if j == k {
+                continue;
+            }
+            let span = if cap {
+                r
+            } else {
+                line * dot3(axis, axes[j]).abs()
+            };
+            let excess = local[j].abs() - other.size[j] * 0.5;
+            if excess > span + 1e-8 {
+                continue 'side;
+            }
+            partial |= excess + span > 1e-8;
         }
+        if partial {
+            return poly::drum_face(body.pos, axis, half, r, other, dir, limit);
+        }
+        return Some((
+            d,
+            summaries::Face {
+                normal: n,
+                point,
+                area: 0.,
+            },
+            depth,
+        ));
     }
     None
 }
 
-pub(super) fn face_support(axis: V, half: f64, r: f64, n: V) -> (V, f64) {
+pub(super) fn face_support(axis: V, half: f64, r: f64, n: V) -> (V, f64, bool) {
     let axial = dot3(n, axis);
     let radial = sub3(n, scale3(axis, axial));
     // CFrames round-trip through f32. A nearly parallel cap should not
@@ -382,5 +414,9 @@ pub(super) fn face_support(axis: V, half: f64, r: f64, n: V) -> (V, f64) {
     if length > ALIGNMENT_EPS {
         support = add3(support, scale3(radial, r / length));
     }
-    (support, if line { half } else { 0. })
+    (
+        support,
+        if line { half } else { 0. },
+        length <= ALIGNMENT_EPS,
+    )
 }

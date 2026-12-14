@@ -6830,6 +6830,34 @@ mod tests {
     }
 
     #[test]
+    fn cylinder_box_impulse_tracks_supported_side_and_cap() {
+        let (lua, _world, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            for i,cap in {false,true,true} do
+                local box=Instance.new("Part",workspace)
+                box.Anchored=i~=3
+                box.Size=Vector3.one*6
+                box.Position=Vector3.yAxis*i*50
+                local drum=Instance.new("Part",workspace)
+                drum.Shape=Enum.PartType.Cylinder
+                drum.Size=Vector3.new(4,2,2)
+                drum.CFrame=CFrame.new(box.Position+Vector3.new(3,9,0))
+                if cap then drum.CFrame*=CFrame.Angles(0,0,math.pi/2) end
+                local props=PhysicalProperties.new(1,0,1)
+                box.CustomPhysicalProperties,drum.CustomPhysicalProperties=props,props
+                drum.AssemblyLinearVelocity=-600*Vector3.yAxis
+                workspace:StepPhysics(1/60,{drum,box})
+                -- Angular impulse divided by linear impulse gives the moment arm.
+                local inertia=19/12
+                local arm=-drum.AssemblyAngularVelocity.Z*inertia/(600+drum.AssemblyLinearVelocity.Y)
+                local expected=if cap then 4/(3*math.pi) else 1
+                assert(math.abs(arm-expected)<.01,i..": "..tostring(arm))
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn cylinder_overhang_spins_only_when_supported_by_the_ramp() {
         let (lua, _world, _sched) = setup_world(vec![]);
         lua.load(r#"

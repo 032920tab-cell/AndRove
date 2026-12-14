@@ -116,6 +116,60 @@ impl Hull {
     }
 }
 
+// Signed area and first moment of a disc clipped by a convex face.
+// Split each edge at the circle. Inside pieces contribute triangles;
+// outside pieces contribute sectors. Either winding gives the same centroid.
+pub(super) fn disc_center(center: V, r: f64, n: V, face: &[V]) -> Option<V> {
+    let mut area = 0.;
+    let mut moment = [0.; 3];
+    let mut a = sub3(*face.last()?, center);
+    for &vertex in face {
+        let b = sub3(vertex, center);
+        let edge = sub3(b, a);
+        let len2 = dot3(edge, edge);
+        if len2 <= 1e-24 {
+            a = b;
+            continue;
+        }
+        let t = -dot3(a, edge) / len2;
+        let nearest = add3(a, scale3(edge, t));
+        let extent = ((r * r - dot3(nearest, nearest)).max(0.) / len2).sqrt();
+        let mut p = a;
+        for end in [(t - extent).clamp(0., 1.), (t + extent).clamp(0., 1.), 1.] {
+            let q = add3(a, scale3(edge, end));
+            let sum = add3(p, q);
+            let cross = dot3(n, cross3(p, q));
+            if dot3(sum, sum) <= 4. * r * r {
+                area += cross * 0.5;
+                moment = add3(moment, scale3(sum, cross / 6.));
+            } else {
+                area += r * r * cross.atan2(dot3(p, q)) * 0.5;
+                let chord = sub3(normalize3(q), normalize3(p));
+                moment = add3(moment, scale3(cross3(chord, n), r * r * r / 3.));
+            }
+            p = q;
+        }
+        a = b;
+    }
+    (area.abs() > 1e-10 * r * r).then(|| add3(center, scale3(moment, 1. / area)))
+}
+
+#[test]
+fn cap_centroid_handles_corners_and_tangencies() {
+    let n = [0., 0., 1.];
+    let mut face = [[0., 0., 0.], [3., 0., 0.], [3., 3., 0.], [0., 3., 0.]];
+    let offset = 4. / (3. * std::f64::consts::PI);
+    for _ in 0..2 {
+        let quarter = disc_center([0.; 3], 1., n, &face).unwrap();
+        assert!(len3(sub3(quarter, [offset, offset, 0.])) < 1e-10);
+        assert!(disc_center([-1., 1., 0.], 1., n, &face).is_none());
+        assert!(disc_center([-0.8, -0.8, 0.], 1., n, &face).is_none());
+        let full = disc_center([1., 1., 0.], 5., n, &face).unwrap();
+        assert!(len3(sub3(full, [1.5, 1.5, 0.])) < 1e-10);
+        face.reverse();
+    }
+}
+
 pub(super) fn drum_face(
     pos: V,
     axis: V,
@@ -133,7 +187,7 @@ pub(super) fn drum_face(
         if closing <= 1e-8 {
             continue;
         }
-        let (support, line) = drum::face_support(axis, half, r, n);
+        let (support, line, cap) = drum::face_support(axis, half, r, n);
         let gap = dot3(n, sub3(sub3(delta, support), hull.points[face[0]]));
         let d = gap.max(0.) / closing;
         if gap < -0.35 || d > limit + 1e-7 {
@@ -141,6 +195,24 @@ pub(super) fn drum_face(
         }
         let depth = (-gap).max(0.);
         let point = add3(sub3(add3(delta, scale3(dir, d)), support), scale3(n, depth));
+        if cap {
+            let mut vertices = [[0.; 3]; 4];
+            for (v, &k) in vertices.iter_mut().zip(*face) {
+                *v = hull.points[k];
+            }
+            if let Some(p) = disc_center(point, r, n, &vertices[..face.len()]) {
+                return Some((
+                    d,
+                    summaries::Face {
+                        normal: n,
+                        point: add3(other.position, p),
+                        area: 0.,
+                    },
+                    depth,
+                ));
+            }
+            continue;
+        }
         // Clip the cylinder's contact segment against the adjacent planes.
         // Only the supported portion contributes to the lever arm.
         let (mut lo, mut hi) = (-line, line);
