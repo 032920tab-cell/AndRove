@@ -68,7 +68,7 @@ pub(super) fn clip(poly: &mut [V; 10], count: usize, normal: V, limit: f64) -> u
 }
 
 // A convex sweep gives one witness, which need not be near the center
-// of a broad contact. Integrate the clipped coplanar triangles in box-local
+// of a broad contact. Integrate the clipped coplanar triangles in face-local
 // coordinates so seams and arbitrary triangle diagonals don't add torque.
 pub(super) fn mesh_face(
     part: &geometry::PosedPrimitive,
@@ -82,23 +82,41 @@ pub(super) fn mesh_face(
         area: 0.,
         length: 0.,
     };
-    if part.shape != 1 {
-        return fallback;
-    }
-    let pose = BoxPose::from_frame(part.position, part.rotation, scale3(part.size, 0.5));
-    let Some(k) = pose
-        .axes
-        .iter()
-        .position(|&axis| len3(cross3(axis, normal)) < 4e-6)
-    else {
-        return fallback;
-    };
     let Some(triangles) = mesh.triangles() else {
         return fallback;
     };
-    let n = scale3(pose.axes[k], dot3(pose.axes[k], normal).signum());
-    let origin = sub3(pose.center, scale3(n, pose.half[k]));
-    let tolerance = 2e-7 + len3(pose.half) * len3(cross3(n, normal));
+    let half = scale3(part.size, 0.5);
+    let mut planes = [([0.; 3], 0.); 4];
+    let (origin, n, sides) = match part.shape {
+        1 | 2 => {
+            let pose = BoxPose::from_frame(part.position, part.rotation, half);
+            let Some(k) = pose
+                .axes
+                .iter()
+                .position(|&axis| len3(cross3(axis, normal)) < 4e-6)
+            else {
+                return fallback;
+            };
+            if part.shape == 2 && k != 0 {
+                return fallback;
+            }
+            let n = scale3(pose.axes[k], dot3(pose.axes[k], normal).signum());
+            for j in 0..2 {
+                let i = (k + j + 1) % 3;
+                planes[2 * j] = (pose.axes[i], half[i]);
+                planes[2 * j + 1] = (scale3(pose.axes[i], -1.), half[i]);
+            }
+            (sub3(pose.center, scale3(n, half[k])), n, 4)
+        }
+        3 | 4 => {
+            let Some(face) = poly::mesh_planes(part, normal, &mut planes) else {
+                return fallback;
+            };
+            face
+        }
+        _ => return fallback,
+    };
+    let tolerance = 2e-7 + len3(half) * len3(cross3(n, normal));
     let mut area = 0.;
     let mut sum = [0.; 3];
     for triangle in triangles {
@@ -106,12 +124,20 @@ pub(super) fn mesh_face(
         if local.iter().any(|&v| dot3(v, n).abs() > tolerance) {
             continue;
         }
+        if part.shape == 2 {
+            if let Some((center, weight)) =
+                poly::disc_patch([0.; 3], half[1].min(half[2]), n, &local)
+            {
+                sum = add3(sum, scale3(center, weight));
+                area += weight;
+            }
+            continue;
+        }
         let mut poly = [[0.; 3]; 10];
         poly[..3].copy_from_slice(&local);
         let mut count = 3;
-        for i in [(k + 1) % 3, (k + 2) % 3] {
-            count = clip(&mut poly, count, pose.axes[i], pose.half[i]);
-            count = clip(&mut poly, count, scale3(pose.axes[i], -1.), pose.half[i]);
+        for &(axis, limit) in &planes[..sides] {
+            count = clip(&mut poly, count, axis, limit);
         }
         for i in 2..count {
             let (a, b, c) = (poly[0], poly[i - 1], poly[i]);

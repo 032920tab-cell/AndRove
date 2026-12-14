@@ -9638,6 +9638,64 @@ mod tests {
     }
 
     #[test]
+    fn triangular_sides_and_cylinder_caps_report_mesh_contact_area() {
+        let (lua, _world, sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local g=game:GetService("GeometryService")
+            areas={}
+            for i,class in {"WedgePart","CornerWedgePart","Part","Part"} do
+                local center=Vector3.yAxis*(i*40)
+                local model=Instance.new("Model")
+                for _,z in {-5,5} do
+                    local tile=Instance.new("Part",model)
+                    tile.Anchored=true
+                    tile.Size=Vector3.new(1,20,10)
+                    tile.Position=center+Vector3.new(4.5,0,z)
+                end
+                local wall=g:BakeToMeshAsync(model)
+                wall.Parent=workspace
+                wall.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                local body=Instance.new(class,workspace)
+                if i>=3 then body.Shape=Enum.PartType.Cylinder end
+                body.CustomPhysicalProperties=wall.CustomPhysicalProperties
+                body.Size=Vector3.one*2
+                body.Position=center
+                body:BindToCollisionSummaries(function(rows) areas[i]=rows[1].Area end)
+                body.AssemblyLinearVelocity=Vector3.xAxis*360
+                if i==4 then body.AssemblyAngularVelocity=Vector3.xAxis*30 end
+                workspace:StepPhysics(1/60,{body})
+                local v=body.AssemblyLinearVelocity
+                if i==2 then
+                    -- The triangular face centroid is offset from the pyramid's mass center.
+                    local plain=Instance.new("Part",workspace)
+                    plain.Anchored=true
+                    plain.Size=Vector3.new(1,20,20)
+                    plain.Position=center+Vector3.new(4.5,0,40)
+                    plain.CustomPhysicalProperties=wall.CustomPhysicalProperties
+                    local control=Instance.new(class,workspace)
+                    control.CustomPhysicalProperties=wall.CustomPhysicalProperties
+                    control.Size=body.Size
+                    control.Position=center+Vector3.zAxis*40
+                    control.AssemblyLinearVelocity=Vector3.xAxis*360
+                    workspace:StepPhysics(1/60,{control})
+                    assert((control.AssemblyLinearVelocity-v).Magnitude<.1,tostring(control.AssemblyLinearVelocity))
+                    assert((control.AssemblyAngularVelocity-body.AssemblyAngularVelocity).Magnitude<.1)
+                else
+                    assert(math.abs(v.X+360)<.1,i..": "..tostring(v))
+                end
+            end
+        "#).exec().unwrap();
+        let result = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+        assert!(result.errors.is_empty());
+        lua.load(r#"
+            for i,expected in {2,2,math.pi,math.pi} do
+                assert(areas[i] and math.abs(areas[i]-expected)<.001,i..": "..tostring(areas[i]))
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn spinning_box_bounces_at_mesh_patch_centroid_regardless_of_tiling() {
         let (lua, _world, sched) = setup_world(vec![]);
         lua.load(r#"

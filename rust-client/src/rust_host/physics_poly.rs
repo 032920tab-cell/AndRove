@@ -116,6 +116,37 @@ impl Hull {
     }
 }
 
+// Side planes of the incident wedge face, relative to its first vertex.
+pub(super) fn mesh_planes(
+    part: &geometry::PosedPrimitive,
+    normal: V,
+    planes: &mut [(V, f64); 4],
+) -> Option<(V, V, usize)> {
+    let hull = Hull::from_frame(part.shape as u8, part.rotation, scale3(part.size, 0.5));
+    let k = hull.facing(scale3(normal, -1.));
+    let outward = hull.normals[k];
+    if len3(cross3(normal, outward)) > 4e-6 {
+        return None;
+    }
+    let face = hull.faces[k];
+    let origin = hull.points[face[0]];
+    for i in 0..face.len() {
+        let p = hull.points[face[i]];
+        let q = hull.points[face[(i + 1) % face.len()]];
+        let r = hull.points[face[(i + 2) % face.len()]];
+        let mut side = normalize3(cross3(sub3(q, p), outward));
+        if dot3(side, sub3(r, p)) > 0. {
+            side = scale3(side, -1.);
+        }
+        planes[i] = (side, dot3(side, sub3(p, origin)));
+    }
+    Some((
+        add3(part.position, origin),
+        scale3(outward, -1.),
+        face.len(),
+    ))
+}
+
 // Signed area and first moment of a disc clipped by a convex face.
 // Split each edge at the circle. Inside pieces contribute triangles;
 // outside pieces contribute sectors. Either winding gives the same centroid.
