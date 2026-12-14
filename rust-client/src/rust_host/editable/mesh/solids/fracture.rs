@@ -133,25 +133,125 @@ fn simplify(points: &mut Polygon) {
         }
     }
 }
-fn cap(mut points: Polygon, axis: V) -> Polygon {
-    let center = mul(
-        points.iter().copied().fold([0.; 3], add),
-        1. / points.len() as f64,
-    );
-    let basis = if axis[0].abs() < 0.9 {
-        [1., 0., 0.]
-    } else {
-        [0., 1., 0.]
+// Trace the actual boundary of the clipped faces. Sorting *all* rim
+// vertices around a centroid joins separate loops, and fills concavities.
+#[derive(Default)]
+struct Boundary {
+    edges: BTreeMap<(Key, Key), (V, V)>,
+}
+impl Boundary {
+    fn add(&mut self, face: &[V], axis: V, offset: f64) {
+        let mut a = face[face.len() - 1];
+        for &b in face {
+            if (dot(a, axis) - offset).abs() <= EPS && (dot(b, axis) - offset).abs() <= EPS {
+                let (ka, kb) = (key(a), key(b));
+                // Cancel shared edges on the plane. Each cap runs opposite
+                // to the open edge of the retained face.
+                if ka != kb && self.edges.remove(&(ka, kb)).is_none() {
+                    self.edges.insert((kb, ka), (b, a));
+                }
+            }
+            a = b;
+        }
+    }
+
+    fn close(
+        mut self,
+        cell: &mut Vec<Patch>,
+        axis: V,
+        other: usize,
+        work: &mut usize,
+    ) -> Result<()> {
+        while let Some(((first, mut last), (a, b))) = self.edges.pop_first() {
+            let mut poly = vec![a, b];
+            while first != last {
+                let Some((&edge, _)) = self
+                    .edges
+                    .range((last, [i64::MIN; 3])..=(last, [i64::MAX; 3]))
+                    .next()
+                else {
+                    return Err(err("Cannot close an open mesh cut"));
+                };
+                last = edge.1;
+                let (_, p) = self.edges.remove(&edge).unwrap();
+                if last != first {
+                    poly.push(p)
+                }
+            }
+            if poly.len() > 4096 {
+                return Err(err("Too many edges on a cut"));
+            }
+            simplify(&mut poly);
+            if poly.len() < 3 {
+                continue;
+            }
+            if dot(normal(&poly), axis) < 0. {
+                return Err(err("Unsupported hollow or inverted mesh section"));
+            }
+            triangulate(poly, axis, other, cell, work)?;
+        }
+        Ok(())
+    }
+}
+// Every face passed to the next half-space must be convex. Keep the
+// normal convex fast path and ear-clip only a concave cut.
+fn triangulate(
+    mut poly: Polygon,
+    axis: V,
+    other: usize,
+    cell: &mut Vec<Patch>,
+    work: &mut usize,
+) -> Result<()> {
+    let turn = |a: V, b: V, c: V| dot(cross(sub(b, a), sub(c, a)), axis);
+    let mut emit = |points| {
+        cell.push(Patch {
+            points,
+            opp: Some(other),
+        })
     };
-    let u = unit(cross(axis, basis));
-    let v = cross(axis, u);
-    let angle = |p: V| {
-        let d = sub(p, center);
-        dot(d, v).atan2(dot(d, u))
-    };
-    points.sort_by(|a, b| angle(*a).total_cmp(&angle(*b)));
-    simplify(&mut points);
-    points
+    while poly.len() > 3 {
+        let n = poly.len();
+        let corners = |i| (poly[(i + n - 1) % n], poly[i], poly[(i + 1) % n]);
+        *work += n;
+        if *work > MAX_VISITS {
+            return Err(err("Fragment operation exceeds work budget"));
+        }
+        if (0..n).all(|i| {
+            let (a, b, c) = corners(i);
+            turn(a, b, c) >= -EPS * EPS
+        }) {
+            break;
+        }
+        let mut ear = None;
+        for i in 0..n {
+            let (a, b, c) = corners(i);
+            if turn(a, b, c) <= EPS * EPS {
+                continue;
+            }
+            *work += n;
+            if *work > MAX_VISITS {
+                return Err(err("Fragment operation exceeds work budget"));
+            }
+            let occupied = poly.iter().any(|&p| {
+                p != a
+                    && p != b
+                    && p != c
+                    && turn(a, b, p) >= -EPS * EPS
+                    && turn(b, c, p) >= -EPS * EPS
+                    && turn(c, a, p) >= -EPS * EPS
+            });
+            if !occupied {
+                ear = Some(i);
+                break;
+            }
+        }
+        let i = ear.ok_or_else(|| err("Invalid cut polygon"))?;
+        let (a, b, c) = corners(i);
+        emit(vec![a, b, c]);
+        poly.remove(i);
+    }
+    emit(poly);
+    Ok(())
 }
 fn split(
     cell: &mut Vec<Patch>,
@@ -181,7 +281,7 @@ fn split(
         return Ok(());
     }
 
-    let mut rim = HashMap::new();
+    let mut rim = Boundary::default();
     cell.retain_mut(|face| {
         let mut next = Vec::with_capacity(face.points.len() + 1);
         let mut a = *face.points.last().unwrap();
@@ -190,11 +290,7 @@ fn split(
             let db = dot(b, axis) - offset;
             if (da > EPS && db < -EPS) || (da < -EPS && db > EPS) {
                 let cut = add(a, mul(sub(b, a), da / (da - db)));
-                rim.insert(key(cut), cut);
                 next.push(cut);
-            }
-            if db.abs() <= EPS {
-                rim.insert(key(b), b);
             }
             if db <= EPS {
                 next.push(b);
@@ -203,19 +299,13 @@ fn split(
             da = db;
         }
         simplify(&mut next);
+        if next.len() >= 3 {
+            rim.add(&next, axis, offset);
+        }
         face.points = next;
         face.points.len() >= 3
     });
-    if rim.len() >= 3 {
-        let points = cap(rim.into_values().collect(), axis);
-        if points.len() >= 3 {
-            cell.push(Patch {
-                points,
-                opp: Some(other),
-            })
-        }
-    }
-    Ok(())
+    rim.close(cell, axis, other, work)
 }
 fn cell(
     surface: &Surface,
@@ -255,50 +345,64 @@ fn cell(
     Ok(patches)
 }
 
+// A single grouped result may contain several disconnected shells. Split
+// on geometry, not on site adjacency: one site can cross many islands.
+fn components(surface: Surface) -> Vec<Surface> {
+    fn find(parents: &mut [usize], mut n: usize) -> usize {
+        while parents[n] != n {
+            parents[n] = parents[parents[n]];
+            n = parents[n];
+        }
+        n
+    }
+    let mut roots = (0..surface.len()).collect::<Vec<_>>();
+    let mut owners = HashMap::<Key, usize>::new();
+    for (i, face) in surface.iter().enumerate() {
+        for p in face {
+            let j = *owners.entry(key(*p)).or_insert(i);
+            let a = find(&mut roots, i);
+            let b = find(&mut roots, j);
+            roots[a.max(b)] = a.min(b);
+        }
+    }
+    let mut groups = BTreeMap::<usize, Surface>::new();
+    for (i, face) in surface.into_iter().enumerate() {
+        groups.entry(find(&mut roots, i)).or_default().push(face);
+    }
+    groups.into_values().collect()
+}
+
 pub(super) fn pieces(
     surface: &Surface,
     sites: &[(usize, V)],
     split_apart: bool,
 ) -> Result<Vec<(usize, Surface)>> {
-    let mut work = 0;
     if surface.len().saturating_mul(sites.len()) > 150000 {
         return Err(err("Too many faces for fragment count"));
     }
-    let mut cells = Vec::new();
-    let mut adjacent = vec![Vec::new(); sites.len()];
-    for i in 0..sites.len() {
-        let mut poly = cell(surface, sites, i, &mut work)?;
-        poly.retain(|face| {
-            if let Some(j) = face.opp.filter(|&j| sites[j].0 == sites[i].0) {
-                adjacent[i].push(j);
-                adjacent[j].push(i);
-                false
-            } else {
-                true
+    let mut work = 0;
+    let mut groups = BTreeMap::<usize, Surface>::new();
+    for (i, &(group, _)) in sites.iter().enumerate() {
+        let poly = cell(surface, sites, i, &mut work)?;
+        let entry = groups.entry(group).or_default();
+        for face in poly {
+            if !face.opp.is_some_and(|j| sites[j].0 == group) {
+                entry.push(face.points);
             }
-        });
-        cells.push(poly);
+        }
     }
     let mut result = Vec::new();
-    let mut seen = vec![false; sites.len()];
-    for (i, &(group, _)) in sites.iter().enumerate() {
-        if seen[i] {
+    for (group, surface) in groups {
+        if surface.is_empty() {
             continue;
         }
-        let mut surface = Vec::new();
-        let mut stack = vec![i];
-        if !split_apart {
-            stack.extend((i + 1..sites.len()).filter(|&j| sites[j].0 == group));
-        }
-        while let Some(j) = stack.pop() {
-            if std::mem::replace(&mut seen[j], true) {
-                continue;
-            }
-            surface.extend(cells[j].drain(..).map(|face| face.points));
-            stack.extend(adjacent[j].iter().copied());
-        }
-        if !surface.is_empty() {
+        if split_apart {
+            result.extend(components(surface).into_iter().map(|s| (group, s)));
+        } else {
             result.push((group, surface));
+        }
+        if result.len() > 1024 {
+            return Err(err("Too many disconnected fragments"));
         }
     }
     Ok(result)

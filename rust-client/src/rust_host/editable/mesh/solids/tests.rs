@@ -95,6 +95,39 @@ fn fragment_local_coordinates_fidelity_and_collision() -> Result<()> {
     .exec()
 }
 #[test]
+fn clipping_a_baked_model_keeps_separate_islands_and_empty_space() -> Result<()> {
+    let (lua, _ctx) = setup()?;
+    lua.load(
+        r#"
+        local g=game:GetService("GeometryService")
+        local model=Instance.new("Model")
+        local a=Instance.new("Part",model)
+        a.Size=p(2,2,2)
+        a.Position=p(-2,0,0)
+        local b=a:Clone();b.Position=p(2,0,0);b.Parent=model
+        local mesh=g:BakeToMeshAsync(model)
+        local sites={p(0,-1,0),p(0,1,0)}
+        local parts=g:FragmentAsync(mesh,sites)
+        assert(#parts==4,tostring(#parts))
+        for _,r in parts do
+            local item=r.Instance
+            assert((item.Size-p(2,1,2)).Magnitude<0.0001)
+            assert(math.abs(item.Position.Y-sites[r.Index].Y*.5)<0.0001)
+        end
+        parts=g:FragmentAsync(mesh,sites,{SplitApart=false})
+        assert(#parts==2)
+        for _,r in parts do
+            local item=r.Instance
+            item.Anchored=true;item.Parent=workspace
+            assert((item.Size-p(6,1,2)).Magnitude<0.0001)
+            assert(not workspace:Raycast(p(0,3,0),p(0,-6,0)))
+        end
+    "#,
+    )
+    .exec()
+}
+
+#[test]
 fn bake_primitives_and_model_preserves_bounds_and_local_mesh_source() -> Result<()> {
     let (lua, _ctx) = setup()?;
     lua.load(
