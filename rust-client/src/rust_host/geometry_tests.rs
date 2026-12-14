@@ -603,6 +603,37 @@ fn spatial_test_world(extra_nodes: Vec<serde_json::Value>) -> (mlua::Lua, WorldR
 }
 
 #[test]
+fn borrowed_ray_parent_matches_full_membership_and_work() -> mlua::Result<()> {
+    let mut extra = Vec::new();
+    for (id, class, parent) in [
+        ("a", "Folder", "ws"), ("b", "Folder", "ws"), ("c", "WorldModel", "ws"),
+        ("p", "Part", "a"), ("q", "Part", "a"), ("r", "Part", "b"),
+        ("s", "Part", "c"), ("t", "Part", "p"), ("u", "Part", "ws"),
+    ] {
+        extra.push(json!({"id":id,"class_name":class,"name":id,"parent":parent,"properties":{}}));
+    }
+    let (_, ctx) = spatial_test_world(extra);
+    let w = ctx.borrow();
+    for start in [0, 999_996, 999_998, 999_999, 1_000_000] {
+        for order in [
+            ["p", "q", "a", "u", "t", "r", "s", "q"],
+            ["s", "p", "r", "a", "t", "s", "u", "p"],
+            ["q", "p", "r", "t", "p", "s", "c", "a"],
+        ] {
+            let (mut fast, mut full) = (Default::default(), Default::default());
+            let (mut left, mut right, mut first) = (start, start, None);
+            for id in order {
+                let a = super::in_ray_root(&w, id, "ws", &mut first, &mut fast, &mut left);
+                let b = super::in_root_fast(&w, id, "ws", &mut full, &mut right);
+                assert_eq!(a.map_err(|e| e.to_string()), b.map_err(|e| e.to_string()));
+                assert_eq!(left, right);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn spatial_ancestry_checks_deep_paths_cycles_and_work_limits() -> mlua::Result<()> {
     let mut extra = Vec::new();
     for i in 0..32 {
@@ -2526,6 +2557,26 @@ fn received_material_service_without_override_fields_uses_roblox_defaults() {
 }
 
 #[test]
+fn shared_and_one_shot_spatial_filters_match_at_index_boundaries() {
+    use super::{FilterIds, IdSet, QueryIds};
+    for count in [0, 1, 8, 9, 129, 4096, 65535, 65536] {
+        let mut ids = vec!["repeated".to_string(); count];
+        if let Some(last) = ids.last_mut() {
+            *last = "last".to_string();
+        }
+        let shared = FilterIds::Shared(QueryIds::from(ids.clone()));
+        let local = FilterIds::Local(ids);
+        for source in [&shared, &local] {
+            let set = IdSet::new(source);
+            assert_eq!(set.is_empty(), count == 0);
+            assert_eq!(set.contains("last"), count != 0);
+            assert_eq!(set.contains("repeated"), count > 1);
+            assert!(!set.contains("missing"));
+        }
+    }
+}
+
+#[test]
 fn a_full_ray_window_always_falls_back_without_hiding_later_candidates() -> mlua::Result<()> {
     // Identical poses force a dense window. The first N entries are not
     // necessarily the nearest hit, and must never become the search set.
@@ -2543,7 +2594,7 @@ fn a_full_ray_window_always_falls_back_without_hiding_later_candidates() -> mlua
     let cache = w.ray_cache.borrow();
     let last = cache.parts.last().unwrap().id.to_string();
     drop(cache);
-    let filter = super::Filter { include_active: true, include: vec![last.clone()], ..Default::default() };
+    let filter = super::Filter { include_active: true, include: vec![last.clone()].into(), ..Default::default() };
     let groups = super::query_groups(&w, "ws")?;
     for _ in 0..3 {
         let hit = super::cast_ray_in_world(&ctx, &w, "ws", [0., 10., 0.], [0., -1., 0.],
@@ -2588,7 +2639,7 @@ fn repeated_ray_windows_match_full_scans_after_moves_filters_and_removals() -> m
         Ok::<_, mlua::Error>(full.map(|hit| hit.0))
     };
     assert_eq!(compare(0., 0., &filter)?.as_deref(), Some("part0"));
-    assert!(cast(0., 0., &Filter { exclude: vec!["part0".into()], ..Filter::default() })?.is_none());
+    assert!(cast(0., 0., &Filter { exclude: vec!["part0".into()].into(), ..Filter::default() })?.is_none());
     assert_eq!(cast(60., 60., &filter)?.unwrap().0, "part198");
     assert_eq!(cast(310., 190., &filter)?.unwrap().0, "part639");
     assert_eq!(compare(310., 190., &filter)?.as_deref(), Some("part639"));

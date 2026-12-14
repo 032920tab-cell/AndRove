@@ -857,7 +857,7 @@ fn params(
     } else {
         "RaycastParams"
     };
-    let config = misc_values::query_config(value).ok_or_else(|| err(format!("{name} expected")))?;
+    let config = misc_values::spatial_config(value).ok_or_else(|| err(format!("{name} expected")))?;
     if config.overlap != want_overlap {
         return Err(err(format!("{name} expected")));
     }

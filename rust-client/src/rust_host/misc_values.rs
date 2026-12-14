@@ -1227,13 +1227,67 @@ fn enc_catalog(u: &AnyUserData) -> Result<Option<Json>> {
     })))
 }
 
+/// Membership is independent of scene ancestry. Keep the original order
+/// (including duplicates) for getters and serialization. Only lists used
+/// for repeated lookups need a compact index into the existing strings.
+#[derive(Clone, Debug, Default)]
+pub(super) struct QueryIds(Option<Rc<QueryRows>>);
+
+#[derive(Clone, Debug, Default)]
+struct QueryRows {
+    ids: Vec<String>,
+    order: std::cell::OnceCell<Box<[u16]>>,
+}
+
+impl From<Vec<String>> for QueryIds {
+    fn from(ids: Vec<String>) -> Self {
+        Self((!ids.is_empty()).then(|| Rc::new(QueryRows { ids, order: Default::default() })))
+    }
+}
+impl std::ops::Deref for QueryIds {
+    type Target = [String];
+    fn deref(&self) -> &[String] {
+        self.0.as_ref().map_or(&[], |rows| rows.ids.as_slice())
+    }
+}
+impl PartialEq for QueryIds {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+impl QueryIds {
+    fn grow(&mut self) -> &mut Vec<String> {
+        let rows = Rc::make_mut(self.0.get_or_insert_with(Default::default));
+        rows.order.take();
+        &mut rows.ids
+    }
+    pub(super) fn push(&mut self, id: String) {
+        self.grow().push(id);
+    }
+    pub(super) fn contains_id(&self, id: &str) -> bool {
+        let Some(rows) = self.0.as_ref() else { return false };
+        let ids = &rows.ids;
+        // Authored lists are limited to 4096. Decoded or internal lists
+        // need not fit in u16; never truncate a candidate.
+        if ids.len() <= 8 || ids.len() > u16::MAX as usize {
+            return ids.iter().any(|entry| entry == id);
+        }
+        let order = rows.order.get_or_init(|| {
+            let mut order: Box<[_]> = (0..ids.len() as u16).collect();
+            order.sort_unstable_by_key(|&i| ids[i as usize].as_str());
+            order
+        });
+        order.binary_search_by(|&i| ids[i as usize].as_str().cmp(id)).is_ok()
+    }
+}
+
 #[derive(Clone, Debug)]
 struct QueryParams {
     world: Weak<RefCell<World>>,
     filter_type: i32,
-    legacy: Vec<String>,
-    include: Option<Vec<String>>,
-    exclude: Option<Vec<String>>,
+    legacy: QueryIds,
+    include: Option<QueryIds>,
+    exclude: Option<QueryIds>,
     respect: bool,
     brute: bool,
     group: String,
@@ -1288,12 +1342,12 @@ impl std::ops::DerefMut for OverlapParamsValue {
     }
 }
 #[derive(Clone, Debug)]
-pub struct QueryConfig {
+pub struct QueryConfig<Ids = Vec<String>> {
     pub overlap: bool,
     pub filter_type: i32,
-    pub legacy: Vec<String>,
-    pub include: Option<Vec<String>>,
-    pub exclude: Option<Vec<String>>,
+    pub legacy: Ids,
+    pub include: Option<Ids>,
+    pub exclude: Option<Ids>,
     pub respect: bool,
     pub brute: bool,
     pub group: String,
@@ -1304,6 +1358,12 @@ pub struct QueryConfig {
     pub tolerance: f64,
 }
 pub fn query_config(value: &Value) -> Option<QueryConfig> {
+    read_query_config(value, |ids| ids.to_vec())
+}
+pub(super) fn spatial_config(value: &Value) -> Option<QueryConfig<QueryIds>> {
+    read_query_config(value, |ids| ids)
+}
+fn read_query_config<I>(value: &Value, convert: impl Fn(QueryIds) -> I) -> Option<QueryConfig<I>> {
     let Value::UserData(u) = value else {
         return None;
     };
@@ -1317,9 +1377,9 @@ pub fn query_config(value: &Value) -> Option<QueryConfig> {
     Some(QueryConfig {
         overlap,
         filter_type: p.filter_type,
-        legacy: p.legacy,
-        include: p.include,
-        exclude: p.exclude,
+        legacy: convert(p.legacy),
+        include: p.include.map(&convert),
+        exclude: p.exclude.map(convert),
         respect: p.respect,
         brute: p.brute,
         group: p.group,
@@ -1440,7 +1500,7 @@ macro_rules! add_common_query_fields {
                     err("Invalid value type; table must only contain Instances and other tables")
                 }
                 _ => error,
-            })?;
+            })?.into();
             Ok(())
         });
         $f.add_field_method_get("IncludeInstances", |lua, v| {
@@ -1458,7 +1518,7 @@ macro_rules! add_common_query_fields {
             v.include = if matches!(x, Value::Nil) {
                 None
             } else {
-                Some(parse_ids(x, &v.world)?)
+                Some(parse_ids(x, &v.world)?.into())
             };
             Ok(())
         });
@@ -1477,7 +1537,7 @@ macro_rules! add_common_query_fields {
             v.exclude = if matches!(x, Value::Nil) {
                 None
             } else {
-                Some(parse_ids(x, &v.world)?)
+                Some(parse_ids(x, &v.world)?.into())
             };
             Ok(())
         });
@@ -1514,7 +1574,9 @@ macro_rules! add_common_query_methods {
             if v.legacy.len() + ids.len() > 4096 {
                 return Err(err("spatial query filter limit exceeded"));
             }
-            v.legacy.extend(ids);
+            if !ids.is_empty() {
+                v.legacy.grow().extend(ids);
+            }
             Ok(())
         });
     };
@@ -1627,8 +1689,7 @@ fn collect_filter_ids(t: &mlua::Table, owner: &WorldRef, ids: &mut Vec<String>, 
             Value::Nil => {}
             Value::Table(inner) => collect_filter_ids(&inner, owner, ids, depth + 1)?,
             x => {
-                let id = world::instance_id(&x)
-                    .filter(|_| world::instance_belongs_to(&x, owner))
+                let id = world::instance_id_in(&x, owner)
                     .ok_or_else(|| err("Invalid value type; table must only contain Instances and other tables"))?;
                 if ids.len() >= 4096 {
                     return Err(err("spatial query filter limit exceeded"));
@@ -1686,7 +1747,7 @@ fn install_query_params(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                 let data = QueryParams {
                     world: world_weak.clone(),
                     filter_type: 0,
-                    legacy: vec![],
+                    legacy: QueryIds::default(),
                     include: None,
                     exclude: None,
                     respect: false,
@@ -1739,7 +1800,7 @@ fn enc_query(u: &AnyUserData) -> Result<Option<Json>> {
     } else {
         return Ok(None);
     };
-    let body = json!({"filter_type":p.filter_type,"legacy":p.legacy,"include":p.include,"exclude":p.exclude,"respect_can_collide":p.respect,"brute_force":p.brute,"collision_group":p.group,"ignore_water":p.ignore_water,"margin":p.margin,"size_gradient":p.size_gradient,"max_parts":p.max_parts,"tolerance":p.tolerance});
+    let body = json!({"filter_type":p.filter_type,"legacy":&*p.legacy,"include":p.include.as_deref(),"exclude":p.exclude.as_deref(),"respect_can_collide":p.respect,"brute_force":p.brute,"collision_group":p.group,"ignore_water":p.ignore_water,"margin":p.margin,"size_gradient":p.size_gradient,"max_parts":p.max_parts,"tolerance":p.tolerance});
     Ok(Some(if is_overlap {
         json!({"$overlap_params":body})
     } else {
@@ -1791,9 +1852,9 @@ fn dec_query(lua: &Lua, j: &Json) -> Result<Value> {
     let p = QueryParams {
         world: weak,
         filter_type: parse("filter_type")?.as_i64().unwrap_or(0) as i32,
-        legacy,
-        include,
-        exclude,
+        legacy: legacy.into(),
+        include: include.map(Into::into),
+        exclude: exclude.map(Into::into),
         respect: parse("respect_can_collide")?.as_bool().unwrap_or(false),
         brute: parse("brute_force")?.as_bool().unwrap_or(false),
         group: parse("collision_group")?

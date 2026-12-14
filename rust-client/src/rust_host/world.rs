@@ -3598,6 +3598,14 @@ pub fn instance_id(value: &Value) -> Option<String> {
     data.borrow::<InstanceHandle>().ok().map(|h| h.id.to_string())
 }
 
+/// Spatial filters need both the owning world and the ID. Check them
+/// through the same userdata borrow, before copying the string.
+pub(super) fn instance_id_in(value: &Value, ctx: &WorldRef) -> Option<String> {
+    let Value::UserData(data) = value else { return None };
+    let handle = data.borrow::<InstanceHandle>().ok()?;
+    (handle.world.as_ptr() == Rc::as_ptr(ctx)).then(|| handle.id.to_string())
+}
+
 /// True only when this userdata is one of the Instance handles owned by `ctx`.
 pub fn instance_belongs_to(value: &Value, ctx: &WorldRef) -> bool {
     let Value::UserData(data) = value else {

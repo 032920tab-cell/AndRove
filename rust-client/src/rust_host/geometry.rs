@@ -4,7 +4,7 @@
 //! Shape sweeps and occupied-volume queries live in part_queries.
 use super::{
     cframe::CFrameValue,
-    misc_values::{self, QueryConfig},
+    misc_values::{self, QueryConfig, QueryIds},
     values,
     world::{self, WorldRef},
 };
@@ -41,12 +41,31 @@ use std::{
 const MAX_CANDIDATES: usize = 4_000_000;
 const MAX_DISTANCE: f64 = 15_000.0;
 
-#[derive(Clone)]
+// A legacy query passes a temporary array, whereas RaycastParams owns a
+// reusable list. Never allocate a shared wrapper or sort a one-shot list.
+enum FilterIds {
+    Local(Vec<String>),
+    Shared(QueryIds),
+}
+impl From<Vec<String>> for FilterIds {
+    fn from(ids: Vec<String>) -> Self {
+        Self::Local(ids)
+    }
+}
+impl FilterIds {
+    fn push(&mut self, id: String) {
+        match self {
+            Self::Local(ids) => ids.push(id),
+            Self::Shared(ids) => ids.push(id),
+        }
+    }
+}
+
 struct Filter {
-    exclude: Vec<String>,
-    include: Vec<String>,
+    exclude: FilterIds,
+    include: FilterIds,
     include_active: bool,
-    legacy: Vec<String>,
+    legacy: FilterIds,
     legacy_include: bool,
     respect_collide: bool,
     brute_force: bool,
@@ -58,10 +77,10 @@ struct Filter {
 impl Default for Filter {
     fn default() -> Self {
         Self {
-            exclude: vec![],
-            include: vec![],
+            exclude: FilterIds::Local(Vec::new()),
+            include: FilterIds::Local(Vec::new()),
             include_active: false,
-            legacy: vec![],
+            legacy: FilterIds::Local(Vec::new()),
             legacy_include: false,
             respect_collide: false,
             brute_force: false,
@@ -84,14 +103,13 @@ struct Hit {
 fn err(s: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(s.into())
 }
-// query_config already owns the caller's snapshot. Move its lists into
-// the filter instead of copying every included/excluded ID a second time.
-fn query_filter(config: QueryConfig) -> (Filter, usize, f64) {
+// Share the parameter snapshot until the next list edit.
+fn query_filter(config: QueryConfig<QueryIds>) -> (Filter, usize, f64) {
     let filter = Filter {
-        exclude: config.exclude.unwrap_or_default(),
+        exclude: FilterIds::Shared(config.exclude.unwrap_or_default()),
         include_active: config.include.is_some(),
-        include: config.include.unwrap_or_default(),
-        legacy: config.legacy,
+        include: FilterIds::Shared(config.include.unwrap_or_default()),
+        legacy: FilterIds::Shared(config.legacy),
         legacy_include: config.filter_type == 1,
         respect_collide: config.respect,
         brute_force: config.brute,
@@ -2283,11 +2301,19 @@ fn fast_cull_part(
 enum IdSet<'a> {
     Empty,
     Small(&'a [String]),
+    Indexed(&'a QueryIds),
     Large(std::collections::HashSet<&'a str>),
 }
 
 impl<'a> IdSet<'a> {
-    fn new(ids: &'a [String]) -> Self {
+    fn new(source: &'a FilterIds) -> Self {
+        let ids: &[String] = match source {
+            FilterIds::Local(ids) => ids,
+            FilterIds::Shared(ids) if (9..=u16::MAX as usize).contains(&ids.len()) => {
+                return Self::Indexed(ids);
+            }
+            FilterIds::Shared(ids) => ids,
+        };
         if ids.is_empty() {
             Self::Empty
         } else if ids.len() <= 8 {
@@ -2307,6 +2333,7 @@ impl<'a> IdSet<'a> {
         match self {
             Self::Empty => false,
             Self::Small(slice) => slice.iter().any(|x| x == id),
+            Self::Indexed(ids) => ids.contains_id(id),
             Self::Large(set) => set.contains(id),
         }
     }
@@ -2452,6 +2479,45 @@ fn in_root_fast(
         }
     }
     Ok(answer)
+}
+
+/// For a ray through siblings just below the root, the first known
+/// ancestor fits in one borrowed slot. Move it to the full map before
+/// following any other path, preserving the work limit and cycle checks.
+fn in_ray_root<'w>(
+    world: &'w world::World,
+    id: &str,
+    root: &str,
+    first: &mut Option<&'w str>,
+    known: &mut std::collections::HashMap<String, bool>,
+    work: &mut usize,
+) -> mlua::Result<bool> {
+    if known.is_empty() && *work <= 999_998 {
+        if id == root || *first == Some(id) {
+            return Ok(true);
+        }
+        if let Some((class, true, Some(parent))) = world.nodes.ancestry_ref(id) {
+            if !matches!(class, "Workspace" | "WorldModel") {
+                if parent == root || *first == Some(parent) {
+                    *work += 1;
+                    return Ok(true);
+                }
+                if first.is_none() && parent != id {
+                    if let Some((class, true, Some(grandparent))) = world.nodes.ancestry_ref(parent) {
+                        if grandparent == root && !matches!(class, "Workspace" | "WorldModel") {
+                            *work += 2;
+                            *first = Some(parent);
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ancestor) = first.take() {
+        known.insert(ancestor.to_owned(), true);
+    }
+    in_root_fast(world, id, root, known, work)
 }
 
 fn instance_passes_ancestor_filters(
@@ -2769,6 +2835,7 @@ fn cast_ray_rows<'a>(
     let mut ray_aabb = WorldAabb::from_ray(origin, direction, cur_limit);
 
     let mut membership = std::collections::HashMap::new();
+    let mut first_parent = None;
     let mut root_work = 0usize;
 
     // Most hits use the part's own material. Resolve it only for the
@@ -2812,7 +2879,7 @@ fn cast_ray_rows<'a>(
                 ) {
                     continue;
                 }
-                if !in_root_fast(world, id, root, &mut membership, &mut root_work)? {
+                if !in_ray_root(world, id, root, &mut first_parent, &mut membership, &mut root_work)? {
                     continue;
                 }
                 // A solid in Default already passes both CanCollide
@@ -2865,7 +2932,7 @@ fn cast_ray_rows<'a>(
                 }
             }
             FastCull::Fallback => {
-                if !in_root_fast(world, id, root, &mut membership, &mut root_work)? {
+                if !in_ray_root(world, id, root, &mut first_parent, &mut membership, &mut root_work)? {
                     continue;
                 }
                 if !filtered_in_world(world, id, class_name(), cf)? {
@@ -3064,7 +3131,7 @@ fn raycast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::Res
             return Err(err("RaycastParams belongs to another world"));
         }
         let config =
-            misc_values::query_config(value).ok_or_else(|| err("RaycastParams expected"))?;
+            misc_values::spatial_config(value).ok_or_else(|| err("RaycastParams expected"))?;
         if config.overlap {
             return Err(err("RaycastParams expected"));
         }
@@ -3157,7 +3224,7 @@ pub(crate) fn pick_ray(
         *v /= len;
     }
     let filter = Filter {
-        exclude: exclude.to_vec(),
+        exclude: exclude.to_vec().into(),
         ..Filter::default()
     };
     let world = ctx.borrow();
@@ -3202,11 +3269,8 @@ fn legacy_ray(
             if i > 4096 {
                 return Err(err("legacy ray filter limit exceeded"));
             }
-            if !world::instance_belongs_to(&item, ctx) {
-                return Err(err("legacy ray filter belongs to another world"));
-            }
-            let id =
-                world::instance_id(&item).ok_or_else(|| err("legacy ray filter requires Instances"))?;
+            let id = world::instance_id_in(&item, ctx)
+                .ok_or_else(|| err("legacy ray filter belongs to another world"))?;
             out.push(id);
         }
         Ok(out)
@@ -3223,7 +3287,7 @@ fn legacy_ray(
                 let list = args
                     .get(1)
                     .ok_or_else(|| err("FindPartOnRayWithWhitelist requires a filter table"))?;
-                filter.include = parse_instance_table(list)?;
+                filter.include = parse_instance_table(list)?.into();
                 filter.include_active = true;
                 if let Some(Value::Boolean(v)) = args.get(2) {
                     filter.ignore_water = *v;
@@ -3232,21 +3296,17 @@ fn legacy_ray(
                 let list = args
                     .get(1)
                     .ok_or_else(|| err("FindPartOnRayWithIgnoreList requires a filter table"))?;
-                filter.exclude = parse_instance_table(list)?;
+                filter.exclude = parse_instance_table(list)?.into();
                 if let Some(Value::Boolean(v)) = args.get(3) {
                     filter.ignore_water = *v;
                 }
             } else {
                 if let Some(v) = args.get(1).filter(|v| !matches!(v, Value::Nil)) {
                     if let Value::Table(_) = v {
-                        filter.exclude = parse_instance_table(v)?;
+                        filter.exclude = parse_instance_table(v)?.into();
                     } else {
-                        if !world::instance_belongs_to(v, ctx) {
-                            return Err(err("ignored Instance belongs to another world"));
-                        }
-                        let id = world::instance_id(v).ok_or_else(|| {
-                            err("ignoreDescendantsInstance requires an Instance or nil")
-                        })?;
+                        let id = world::instance_id_in(v, ctx)
+                            .ok_or_else(|| err("ignored Instance belongs to another world"))?;
                         filter.exclude.push(id);
                     }
                 }
@@ -4037,7 +4097,7 @@ fn overlap_query(
             if !misc_values::query_params_belongs_to(value, ctx) {
                 return Err(err("OverlapParams belongs to another world"));
             }
-            let c = misc_values::query_config(value).ok_or_else(|| err("OverlapParams expected"))?;
+            let c = misc_values::spatial_config(value).ok_or_else(|| err("OverlapParams expected"))?;
             if !c.overlap {
                 return Err(err("OverlapParams expected"));
             }
@@ -4336,18 +4396,15 @@ fn region_query(
             if i > 4096 {
                 return Err(err("legacy query filter limit exceeded"));
             }
-            if !world::instance_belongs_to(&v, ctx) {
-                return Err(err("legacy query filter belongs to another world"));
-            }
-            let id = world::instance_id(&v)
-                .ok_or_else(|| err("legacy query filter requires Instances"))?;
+            let id = world::instance_id_in(&v, ctx)
+                .ok_or_else(|| err("legacy query filter belongs to another world"))?;
             ids.push(id)
         }
         if white {
-            f.include = ids;
+            f.include = ids.into();
             f.include_active = true
         } else {
-            f.exclude = ids
+            f.exclude = ids.into()
         }
     } else if let Some(v) = args.get(1).filter(|v| !matches!(v, Value::Nil)) {
         let id = world::instance_id(v)

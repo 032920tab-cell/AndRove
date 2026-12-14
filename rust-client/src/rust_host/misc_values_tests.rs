@@ -176,6 +176,26 @@ fn object_and_spatial_filters_reject_cross_world_handles_even_with_same_id() {
 }
 
 #[test]
+fn filter_membership_shares_ordered_ids_until_a_list_is_edited() {
+    let mut ids = QueryIds::from((0..128).map(|i| format!("part{}", i % 65)).collect::<Vec<_>>());
+    let original = ids.to_vec();
+    for i in 0..130 {
+        let key = format!("part{i}");
+        assert_eq!(ids.contains_id(&key), original.contains(&key));
+    }
+    assert_eq!(&*ids, original.as_slice());
+    let snapshot = ids.clone();
+    assert!(Rc::ptr_eq(ids.0.as_ref().unwrap(), snapshot.0.as_ref().unwrap()));
+    ids.push("new".into());
+    assert!(ids.contains_id("new"));
+    assert!(!snapshot.contains_id("new"));
+    assert_eq!(snapshot.len(), original.len());
+    ids.push("last".into());
+    assert!(ids.contains_id("last"));
+    assert!(!QueryIds::default().contains_id("last"));
+}
+
+#[test]
 fn raycast_and_overlap_params_support_add_to_filter_fields_eq_tostring_and_bounds() {
     let (lua, world) = runtime();
     for (id, name) in [("p1", "Alpha"), ("p2", "Beta"), ("p3", "Gamma")] {
@@ -295,6 +315,10 @@ fn raycast_and_overlap_params_support_add_to_filter_fields_eq_tostring_and_bound
         capped:AddToFilter(batch)
         assert(#capped.FilterDescendantsInstances == 4096)
         assert(not pcall(function() capped:AddToFilter(p2) end))
+        indexed = RaycastParams.new()
+        indexed.FilterDescendantsInstances = table.create(128, p1)
+        indexed.IncludeInstances = {}
+        indexed.ExcludeInstances = nil
         ray_fixture = r1
         overlap_fixture = o1
     "#,
@@ -302,6 +326,18 @@ fn raycast_and_overlap_params_support_add_to_filter_fields_eq_tostring_and_bound
     .exec()
     .unwrap();
 
+    let value: Value = lua.globals().get("indexed").unwrap();
+    let before = spatial_config(&value).unwrap();
+    assert!(before.legacy.contains_id("p1"));
+    lua.load("indexed:AddToFilter(p2)").exec().unwrap();
+    let after = spatial_config(&value).unwrap();
+    assert!(!before.legacy.contains_id("p2") && after.legacy.contains_id("p2"));
+    let public = query_config(&value).unwrap();
+    assert_eq!(public.include, Some(vec![]));
+    assert_eq!(public.exclude, None);
+    assert_eq!(public.legacy, after.legacy.to_vec());
+    lua.load("indexed.FilterDescendantsInstances = {p3}").exec().unwrap();
+    assert_eq!(query_config(&value).unwrap().legacy, ["p3"]);
     let ray_ud: AnyUserData = lua.globals().get("ray_fixture").unwrap();
     let ray_json = enc_query(&ray_ud).unwrap().unwrap();
     let ray_back = dec_query(&lua, &ray_json).unwrap();
