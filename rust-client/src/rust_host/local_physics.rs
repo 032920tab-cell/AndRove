@@ -53,6 +53,8 @@ mod contact_blocks;
 mod summaries;
 #[path = "physics_precise.rs"]
 mod precise;
+#[path = "physics_round.rs"]
+mod round;
 #[path = "physics_compound.rs"]
 mod compound;
 use contact_blocks::{ContactBlocks, RUN};
@@ -2999,7 +3001,7 @@ fn run_simulation(
         }
         if contact_order.len() > 1 {
             solve_dynamic_collisions(
-                &mut assemblies, &mut contact_order, &no_collide,
+                ctx, &mut assemblies, &mut contact_order, &no_collide,
                 &mut substep_contacts, &mut blocks,
             );
         }
@@ -3652,6 +3654,7 @@ fn assemblies_ignore_collision(
 }
 
 fn solve_dynamic_collisions(
+    ctx: &world::WorldRef,
     assemblies: &mut [SimulatedAssembly],
     order: &mut [usize],
     no_collide: &HashMap<String, HashSet<String>>,
@@ -3699,7 +3702,26 @@ fn solve_dynamic_collisions(
                 continue;
             }
             let oz = max_a[2].min(max_b[2]) - min_a[2].max(min_b[2]);
-            if oz <= 0.0 || (!linked && (assemblies_ignore_collision(a, b, no_collide) || !precise::dynamic(a,b))) {
+            if oz <= 0.0 || (!linked && assemblies_ignore_collision(a, b, no_collide)) {
+                continue;
+            }
+            let (ra, rb) = if first == i { (rank, next - 1) } else { (next - 1, rank) };
+            if !linked && matches!((a.shape,b.shape), (0,0 | 1) | (1,0))
+                && a.humanoid_id.is_none() && b.humanoid_id.is_none()
+            {
+                let Some((face, depth)) = round::contact(a,b) else { continue };
+                if a.can_touch && b.can_touch {
+                    insert_ordered_pair(substep_contacts, &a.root_id, &b.root_id);
+                }
+                if let Some(frame) = blocks.summaries.as_deref_mut() {
+                    frame.pair(&a.root_id, &b.root_id, summaries::Motion::of(a), summaries::Motion::of(b), face);
+                }
+                round::resolve(ctx, a, b, i, j, face, depth);
+                blocks.moved(ra, i, a);
+                blocks.moved(rb, j, b);
+                continue;
+            }
+            if !linked && !precise::dynamic(a,b) {
                 continue;
             }
 
@@ -3748,7 +3770,6 @@ fn solve_dynamic_collisions(
                 b.pos[axis] += sign * pen * (inv_mb / inv_sum);
             }
 
-            let (ra, rb) = if first == i { (rank, next - 1) } else { (next - 1, rank) };
             blocks.moved(ra, i, a);
             blocks.moved(rb, j, b);
 
@@ -6642,6 +6663,59 @@ mod tests {
             check(0)
         "#).exec().unwrap();
         assert!(std::mem::size_of::<TouchCandidate>() <= 72);
+    }
+
+    #[test]
+    fn diagonal_ball_collisions_exchange_normal_momentum_and_generate_spin_from_slip() {
+        let (lua,_world,_sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local function ball(pos, friction)
+                local p=Instance.new("Part")
+                p.Shape=Enum.PartType.Ball
+                p.Size=Vector3.one*2
+                p.CustomPhysicalProperties=PhysicalProperties.new(1,friction,1)
+                p.CFrame=CFrame.new(pos)
+                p.Parent=workspace
+                return p
+            end
+            local origin=Vector3.new(0,20,0)
+            local n=Vector3.new(.6,0,.8)
+            local a,b=ball(origin,0),ball(origin+n*1.95,0)
+            a.AssemblyLinearVelocity=n*12
+            local c,d=ball(origin*2,1),ball(origin*2+Vector3.xAxis*1.95,1)
+            c.AssemblyLinearVelocity=Vector3.new(10,0,4)
+            workspace:StepPhysics(1/240)
+            assert((b.Position-a.Position-2*n).Magnitude<.001)
+            assert(a.AssemblyLinearVelocity.Magnitude<.001)
+            assert((b.AssemblyLinearVelocity-n*12).Magnitude<.001)
+            assert(c.AssemblyAngularVelocity.Y>0 and d.AssemblyAngularVelocity.Y>0)
+            assert((c.AssemblyLinearVelocity+d.AssemblyLinearVelocity-Vector3.new(10,0,4)).Magnitude<.001)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn ball_uses_rotated_box_face_in_either_order() {
+        for reverse in [true,false] {
+            let (lua,_world,_sched)=setup_world(vec![]);
+            lua.globals().set("reverse",reverse).unwrap();
+            lua.load(r#"
+                workspace.Gravity=0
+                local a,b=Instance.new("Part",workspace),Instance.new("Part",workspace)
+                if reverse then a,b=b,a end
+                a.Shape=Enum.PartType.Ball
+                a.Size=Vector3.one*2
+                b.Size=Vector3.new(2,4,6)
+                b.CFrame=CFrame.new(0,20,0)*CFrame.Angles(0,.6,0)
+                local n=b.CFrame.RightVector
+                a.CFrame=CFrame.new(b.Position+n*1.8)
+                a.AssemblyLinearVelocity=-n*10
+                workspace:StepPhysics(1/240)
+                assert((a.Position-b.Position-2*n).Magnitude<.001)
+                assert(b.AssemblyLinearVelocity:Dot(n)<0)
+                assert(b.AssemblyLinearVelocity:Cross(n).Magnitude<.001)
+            "#).exec().unwrap();
+        }
     }
 
     #[test]

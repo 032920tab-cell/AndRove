@@ -165,6 +165,7 @@ mod tests {
 
     #[test]
     fn a_hit_can_push_a_later_run_into_contact() {
+        let (_lua, ctx, _sched) = super::super::tests::setup_world(vec![]);
         let simulate = |exhaustive| {
             let mut blocks = ContactBlocks {
                 exhaustive,
@@ -191,6 +192,7 @@ mod tests {
             let mut contacts = BTreeSet::new();
             blocks.shapes.prepare(&bodies);
             solve_dynamic_collisions(
+                &ctx,
                 &mut bodies,
                 &mut order,
                 &HashMap::new(),
@@ -251,6 +253,7 @@ mod tests {
                 .collect();
             blocks.shapes.prepare(&bodies);
             solve_dynamic_collisions(
+                &ctx,
                 &mut bodies,
                 &mut order,
                 &HashMap::new(),
