@@ -423,3 +423,72 @@ fn local_interactions_do_not_imply_consent_or_purchases() -> Result<()> {
         .is_none_or(|events| events.as_array().unwrap().is_empty()));
     Ok(())
 }
+
+#[test]
+fn drag_constraints_and_fluid_are_spatial() -> Result<()> {
+    let (lua, _world) = setup()?;
+    lua.load(r#"
+        local a,b,c=Instance.new("Part",workspace),Instance.new("Part",workspace),Instance.new("Part",workspace)
+        a.Anchored,b.Anchored,c.Anchored=true,true,true
+        a.Size,b.Size,c.Size=p(2,2,2),p(2,2,2),p(2,2,2)
+        a.Position,b.Position,c.Position=p(0,0,0),p(2,0,0),p(4,0,0)
+        workspace:JoinToOutsiders({a,b},Enum.JointCreationMode.All)
+        assert(#a:GetJoints()==0 and #b:GetJoints()==1)
+        workspace:UnjoinFromOutsiders({a,b})
+        assert(#b:GetJoints()==0)
+        local att=Instance.new("Attachment",a)
+        att.Position=p(1,0,0)
+        local geo=game:GetService("GeometryService")
+        local opts={dropAttachmentsWithoutConstraints=false}
+        assert(geo:CalculateConstraintsToPreserve(a,{b},opts)[1].AttachmentParent==b)
+        assert(geo:CalculateConstraintsToPreserve(a,{c},opts)[1].AttachmentParent==nil)
+        assert(att.Parent==a)
+        local d=Instance.new("Dragger")
+        d:MouseDown(a,Vector3.zero,{a,b})
+        d:MouseMove(Ray.new(p(0,2,10),p(0,0,-1)))
+        assert(a.Position==p(0,2,0) and b.Position==p(2,2,0))
+        d:AxisRotate(Enum.Axis.Y)
+        d:MouseUp()
+        assert((b.Position-a.Position-p(0,0,-2)).Magnitude<0.001)
+        local f=Instance.new("FluidForceSensor",c)
+        local force,torque,center=f:EvaluateAsync(p(10,0,0),Vector3.zero,CFrame.identity)
+        assert(force.X<0 and math.abs(force.Y)<0.0001 and torque.Magnitude<0.001)
+        assert(center.X>0 and center.Y==0)
+    "#).exec()
+}
+
+#[test]
+fn generator_caches_by_parameters_and_keeps_last_good_result() -> Result<()> {
+    let (lua, _world) = setup()?;
+    lua.load(
+        r#"
+        local m=Instance.new("ProceduralModel")
+        assert(not pcall(m.WaitForGenerationAsync,m))
+        m.Parent=workspace
+        assert(m:ForceGeneration())
+        local script=Instance.new("ModuleScript",workspace)
+        local count=0
+        function require(id)
+            assert(script==id)
+            return {Attributes={Factor=1}, OnGenerate=function(params,folder)
+                count+=1
+                params:Pause()
+                assert(params.Attributes.Factor>0,"invalid factor")
+                local part=Instance.new("Part",folder)
+                part.Size=params.Size*params.Attributes.Factor
+                folder:SetPrimaryPart(part)
+            end}
+        end
+        m.Generator=script
+        assert(m:ForceGeneration(),m.GenerationError)
+        assert(m:WaitForGenerationAsync() and count==1 and m.PrimaryPart.Size==m.Size)
+        local old=m.PrimaryPart
+        m:SetAttribute("Factor",-1)
+        assert(not m:ForceGeneration() and m.PrimaryPart==old and #m.GenerationError>0)
+        m:SetAttribute("Factor",2)
+        assert(m:ForceGeneration() and old.Parent==nil and m.PrimaryPart.Size==m.Size*2)
+        assert(m.GenerationError=="")
+    "#,
+    )
+    .exec()
+}

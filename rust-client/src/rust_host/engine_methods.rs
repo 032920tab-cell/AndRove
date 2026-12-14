@@ -42,7 +42,34 @@ fn run_tests(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<Val
 
 type Methods = &'static [(&'static str, &'static [&'static str])];
 
+fn generate(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<Value>> {
+    library(
+        lua,
+        ctx,
+        "Rove.Assembly",
+        include_str!("assembly_methods.luau"),
+    )?
+    .raw_get(key)
+}
+
 pub(super) fn install(ctx: &WorldRef) {
+    local_methods(
+        ctx,
+        "Rove.Assembly",
+        include_str!("assembly_methods.luau"),
+        &[
+            ("GeometryService", &["CalculateConstraintsToPreserve"]),
+            (
+                "Dragger",
+                &["MouseDown", "MouseMove", "AxisRotate", "MouseUp"],
+            ),
+            ("Workspace", &["JoinToOutsiders", "UnjoinFromOutsiders"]),
+            ("FluidForceSensor", &["EvaluateAsync"]),
+        ],
+    );
+    for key in ["ForceGeneration", "WaitForGenerationAsync"] {
+        world::register_class_keyed_getter(ctx, "ProceduralModel", key, generate);
+    }
     local_methods(
         ctx,
         "Rove.Interactions",
