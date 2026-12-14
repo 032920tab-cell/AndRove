@@ -545,6 +545,38 @@ fn thin_low_density_boards_settle_instead_of_skipping_across_the_surface() {
 }
 
 #[test]
+fn broad_snapshot_raft_displaces_continuous_depth_across_local_edits() {
+    let (lua, ctx, _sched) = tests::setup_world(vec![json!({
+        "id":"lake", "class_name":"Terrain", "name":"Terrain", "parent":"ws",
+        "server_owned":true, "properties":{"CanCollide":true,"CollisionGeometry":{
+            "kind":"voxel_grid", "origin":[-64,8.25,-64], "cell_size":[4,2,4],
+            "dimensions":[32,16,32], "occupancy":vec![true;16384],
+            "material":{"$enum":{"type":"Material","value":2048}}
+        }}
+    })]);
+    let sample = || geometry::terrain_voxels::water::sample(
+        &ctx,"lake",[-48.,39.55,-48.],[48.,41.55,48.],false);
+    let wet = sample();
+    assert!((wet.fraction-0.35).abs()<1e-9, "{wet:?}");
+    assert!((wet.gradient-0.5).abs()<1e-9);
+    assert!((wet.center[1]-39.9).abs()<1e-9);
+    lua.load(format!("{SETUP}\n{}",r#"
+        local p = part(0,40,.35)
+        p.Size = v(96,2,96)
+        workspace:StepPhysics(2)
+        workspace:StepPhysics(2)
+        near(p.Position.Y,40.55,.005)
+        near(p.AssemblyLinearVelocity.Y,0,.01)
+        near(p.AssemblyAngularVelocity.Magnitude,0)
+        t:FillBlock(cf(-24,42,0),v(48,4,96),Enum.Material.Rock)
+    "#)).exec().unwrap();
+    let cut = sample();
+    assert!((cut.fraction-0.2875).abs()<1e-9,"{cut:?}");
+    assert!((cut.gradient-0.5).abs()<1e-9);
+    assert!((cut.center[0]-24.*0.25/1.15).abs()<1e-9);
+}
+
+#[test]
 fn broad_raft_keeps_a_continuous_waterline_instead_of_bouncing_between_layers() {
     run(r#"
         t:FillBlock(cf(0,24,0),v(128,32,128),Enum.Material.Water)

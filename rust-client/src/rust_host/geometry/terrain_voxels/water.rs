@@ -284,22 +284,75 @@ pub(crate) fn sample(
     })
 }
 
-// Bound the cost of a big raft to 512 cell lookups. Clip the depth of
-// each column exactly when the board spans at most eight vertical cells;
-// point sampling Y would make the lift jump in discrete 1/8 steps.
+// Split the vertical axis once for all 64 columns. Local edits and the
+// snapshot may have different origins and pitches. Keep their boundaries
+// (including the ends of the snapshot) so thin boards displace water
+// continuously. Fall back to midpoint sampling for tall, complex columns.
+const N: usize = 8;
+fn vertical_cuts(
+    grid: Option<&TerrainGrid>,
+    lake: Option<&Lake>,
+    bottom: f64,
+    top: f64,
+) -> Option<([f64; N + 1], usize)> {
+    let mut cuts = [0.; N + 1];
+    cuts[0] = bottom;
+    cuts[1] = top;
+    let mut count = 1;
+    let mut split = |origin: f64, pitch: f64, limit: f64| {
+        let first = ((bottom - origin) / pitch).floor() + 1.;
+        let first = if limit.is_finite() {
+            first.max(0.)
+        } else {
+            first
+        };
+        for i in 0..=N {
+            let index = first + i as f64;
+            let y = origin + index * pitch;
+            if index > limit || y >= top {
+                return Some(());
+            }
+            if y <= bottom {
+                continue;
+            }
+            let slot = cuts[..=count].partition_point(|v| *v < y);
+            if cuts[slot] == y {
+                continue;
+            }
+            if count == N {
+                return None;
+            }
+            cuts.copy_within(slot..=count, slot + 1);
+            cuts[slot] = y;
+            count += 1;
+        }
+        None
+    };
+    if grid.is_some() {
+        split(0., CELL_SIZE, f64::INFINITY)?;
+    }
+    if let Some(l) = lake {
+        split(
+            l.grid.origin[1],
+            l.grid.cell_size[1],
+            l.grid.shape[1] as f64,
+        )?;
+    }
+    Some((cuts, count))
+}
+
+// Bound the cost of a big raft to 512 samples.
 fn stratified(
     grid: Option<&TerrainGrid>,
     lake: Option<&Lake>,
     min: [f64; 3],
     size: [f64; 3],
 ) -> Immersion {
-    const N: usize = 8;
     let point = |axis: usize, i: usize| min[axis] + size[axis] * (i as f64 + 0.5) / N as f64;
     let top = min[1] + size[1];
-    let first = (min[1] / CELL_SIZE).floor() as i32;
-    let last = ((top - 1e-9) / CELL_SIZE).floor() as i32;
-    let vertical = i64::from(last) - i64::from(first) + 1;
-    let exact = lake.is_none() && (1..=N as i64).contains(&vertical);
+    let slices = vertical_cuts(grid, lake, min[1], top);
+    let exact = slices.is_some();
+    let (cuts, count) = slices.unwrap_or(([0.; N + 1], N));
     let mut depth = 0.;
     let mut slope = 0.;
     let mut center = [0.; 3];
@@ -309,44 +362,39 @@ fn stratified(
             let z = point(2, iz);
             let cx = (x / CELL_SIZE).floor() as i32;
             let cz = (z / CELL_SIZE).floor() as i32;
-            let count = if exact { vertical as usize } else { N };
             for iy in 0..count {
-                let y = point(1, iy);
-                let cy = if exact {
-                    first + iy as i32
+                let y = if exact {
+                    (cuts[iy] + cuts[iy + 1]) * 0.5
                 } else {
-                    (y / CELL_SIZE).floor() as i32
+                    point(1, iy)
                 };
+                let cy = (y / CELL_SIZE).floor() as i32;
                 let voxel = grid.and_then(|g| g.cells.get(&[cx, cy, cz])).copied();
-                if voxel.is_none()
-                    && lake.is_some_and(|l| {
-                        let g = &l.grid;
-                        let mut idx = 0;
-                        for (axis, p) in [x, y, z].into_iter().enumerate() {
-                            let n = ((p - g.origin[axis]) / g.cell_size[axis]).floor();
-                            if n < 0. || n >= g.shape[axis] as f64 {
-                                return false;
-                            }
-                            idx = idx * g.shape[axis] + n as usize;
+                let (low, high) = if let Some(v) = voxel {
+                    let Some((base, end)) = layer(v) else {
+                        continue;
+                    };
+                    let origin = f64::from(cy) * CELL_SIZE;
+                    (origin + base, origin + end)
+                } else if lake.is_some_and(|l| {
+                    let g = &l.grid;
+                    let mut idx = 0;
+                    for (axis, p) in [x, y, z].into_iter().enumerate() {
+                        let n = ((p - g.origin[axis]) / g.cell_size[axis]).floor();
+                        if n < 0. || n >= g.shape[axis] as f64 {
+                            return false;
                         }
-                        l.wet(idx)
-                    })
-                {
-                    let h = size[1] / N as f64;
-                    depth += h;
-                    for (sum, value) in center.iter_mut().zip([x, y, z]) {
-                        *sum += value * h;
+                        idx = idx * g.shape[axis] + n as usize;
                     }
-                    continue;
-                }
-                let Some((base, end)) = voxel.and_then(layer) else {
+                    l.wet(idx)
+                }) {
+                    (min[1], top)
+                } else {
                     continue;
                 };
-                let low = f64::from(cy) * CELL_SIZE + base;
-                let high = f64::from(cy) * CELL_SIZE + end;
                 let (height, mid) = if exact {
-                    let from = min[1].max(low);
-                    let to = top.min(high);
+                    let from = cuts[iy].max(low);
+                    let to = cuts[iy + 1].min(high);
                     if to <= from {
                         continue;
                     }
