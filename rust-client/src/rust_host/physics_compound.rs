@@ -314,6 +314,7 @@ impl MemberContact {
 
 pub(super) struct Impact {
     pub(super) time: f64,
+    depth: f64,
     left: usize,
     right: usize,
     face: summaries::Face,
@@ -333,9 +334,9 @@ impl Impact {
         contacts: &mut BTreeSet<(String, String)>,
         frame: Option<&mut summaries::Frame>,
     ) {
-        if let Some((face, material)) = self.prepare(ctx, a, b) {
+        if let Some((face, depth, material)) = self.prepare(ctx, a, b) {
             self.report(a, b, contacts, frame);
-            round::resolve_material(ctx, a, b, i, j, face, 0., material);
+            round::resolve_material(ctx, a, b, i, j, face, depth, material);
         }
     }
 
@@ -344,19 +345,19 @@ impl Impact {
         ctx: &world::WorldRef,
         a: &SimulatedAssembly,
         b: &SimulatedAssembly,
-    ) -> Option<(summaries::Face, round::Material)> {
+    ) -> Option<(summaries::Face, f64, round::Material)> {
         if len3(sub3(sub3(a.center(), b.center()), self.delta)) > 1e-6 {
             return None;
         }
         let shift = sub3(b.center(), self.origin);
         let mut face = self.face;
         face.point = add3(face.point, shift);
-        let mut hit = MemberContact::new(ctx, a, b, self.left, self.right, face, 0.);
+        let mut hit = MemberContact::new(ctx, a, b, self.left, self.right, face, self.depth);
         for &(left, right, mut patch) in &self.tied {
             patch.point = add3(patch.point, shift);
             hit.merge(ctx, a, b, left, right, patch);
         }
-        Some((hit.face, hit.material))
+        Some((hit.face, hit.depth, hit.material))
     }
 
     pub(super) fn report(
@@ -488,29 +489,45 @@ impl Shapes {
                 {
                     continue;
                 }
-                let Some((time, face)) = (if angular {
-                    spin::members(a, left.index, b, right.index, limit, rotating).map(
-                        |(t, mut face)| {
-                            // Store all patches in the target's translating frame.
-                            face.point = sub3(face.point, scale3(b.lin_vel, t));
-                            (t, face)
-                        },
-                    )
-                } else {
-                    cast_pair(&moving, &precise::piece(b, right.index), v, speed, limit)
-                }) else {
-                    continue;
-                };
-                if time <= 1e-9 {
+                // A swept entry may be in the past. Use the actual contact
+                // midpoint and depth at the initial pose for closing members.
+                let target_piece = precise::piece(b, right.index);
+                let closing = |face: &summaries::Face| {
                     let velocity = |body: &SimulatedAssembly| {
                         add3(
                             body.lin_vel,
                             cross3(body.ang_vel, sub3(face.point, body.center())),
                         )
                     };
-                    if dot3(sub3(velocity(a), velocity(b)), face.normal) >= -1e-7 {
-                        continue;
+                    dot3(sub3(velocity(a), velocity(b)), face.normal) < -1e-7
+                };
+                let initial = if left.bounds.overlaps(&right.bounds, 0.) {
+                    round::member_contact(&moving, &target_piece, v)
+                        // A separating contact must not suppress the rest of
+                        // the rotation: another face may swing back into it.
+                        .filter(|(face, depth)| *depth > 0. && closing(face))
+                        .map(|(face, depth)| (0., face, depth))
+                } else {
+                    None
+                };
+                let Some((time, face, depth)) = initial.or_else(|| {
+                    if angular {
+                        spin::members(a, left.index, b, right.index, limit, rotating).map(
+                            |(t, mut face)| {
+                                // Store all patches in the target's translating frame.
+                                face.point = sub3(face.point, scale3(b.lin_vel, t));
+                                (t, face, 0.)
+                            },
+                        )
+                    } else {
+                        cast_pair(&moving, &target_piece, v, speed, limit)
+                            .map(|(t, face)| (t, face, 0.))
                     }
+                }) else {
+                    continue;
+                };
+                if time <= 1e-9 && !closing(&face) {
+                    continue;
                 }
                 if let Some(hit) = best.as_mut() {
                     // A zero relative center speed does not imply simultaneous
@@ -519,13 +536,19 @@ impl Shapes {
                     if (hit.time - time).abs() <= tolerance
                         && dot3(hit.face.normal, face.normal) > 1. - 1e-8
                     {
-                        hit.tied.push((left.index, right.index, face));
-                        continue;
+                        if hit.depth > depth + 1e-7 {
+                            continue;
+                        }
+                        if (hit.depth - depth).abs() <= 1e-7 {
+                            hit.tied.push((left.index, right.index, face));
+                            continue;
+                        }
                     }
                 }
                 limit = time;
                 best = Some(Impact {
                     time,
+                    depth,
                     face,
                     tied: Vec::new(),
                     left: left.index,

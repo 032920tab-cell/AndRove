@@ -688,10 +688,10 @@ fn resolve_batch(
         let (l, r) = bodies.split_at_mut(j);
         let (a, b) = (&mut l[i], &mut r[0]);
         let (face, depth, material) = if let Some(member) = member {
-            let Some((face, material)) = member.prepare(ctx, a, b) else {
+            let Some(contact) = member.prepare(ctx, a, b) else {
                 return false;
             };
-            (face, 0., material)
+            contact
         } else {
             let Some((face, depth)) = contact(a, b) else {
                 return false;

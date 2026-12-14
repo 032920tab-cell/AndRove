@@ -7709,7 +7709,7 @@ mod tests {
         lua.load(r#"
             workspace.Gravity=0
             matched={}
-            for i=1,4 do
+            for i=1,8 do
                 local function block(x,z,width,bounce)
                     local p=Instance.new("Part",workspace)
                     p.Size=Vector3.new(2,2,width)
@@ -7720,7 +7720,8 @@ mod tests {
                 local a,b=block(0,-1,2,i%2),block(0,1,2,1-i%2)
                 local w=Instance.new("WeldConstraint",a)
                 w.Part0=a; w.Part1=b
-                local l,r=block(-4,0,4,0),block(4,0,4,0)
+                local start=if i<=4 then 4 else 1.75
+                local l,r=block(-start,0,4,0),block(start,0,4,0)
                 l.AssemblyLinearVelocity=Vector3.xAxis*240
                 r.AssemblyLinearVelocity=-Vector3.xAxis*240
                 for k,p in {a,b} do
@@ -7730,16 +7731,19 @@ mod tests {
                         matched[2*i+k]=seen[l] and seen[r]
                     end)
                 end
-                workspace:StepPhysics(1/60,if i<=2 then {l,a,r} else {r,b,l})
+                workspace:StepPhysics(1/60,if (i-1)%4<2 then {l,a,r} else {r,b,l})
                 assert(a.AssemblyLinearVelocity.Magnitude<.001,tostring(a.AssemblyLinearVelocity))
                 assert(a.AssemblyAngularVelocity.Magnitude<.001,tostring(a.AssemblyAngularVelocity))
                 assert(math.abs(l.AssemblyLinearVelocity.X+60)<.001,tostring(l.AssemblyLinearVelocity))
                 assert(math.abs(r.AssemblyLinearVelocity.X-60)<.001,tostring(r.AssemblyLinearVelocity))
+                local finish=if i<=4 then 2.5 else 3
+                assert(math.abs(l.Position.X+finish)<.001,tostring(l.Position))
+                assert(math.abs(r.Position.X-finish)<.001,tostring(r.Position))
             end
         "#).exec().unwrap();
         let report = scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
         assert!(report.errors.is_empty());
-        lua.load("for i=3,10 do assert(matched[i],i) end").exec().unwrap();
+        lua.load("for i=3,18 do assert(matched[i],i) end").exec().unwrap();
     }
 
     #[test]
@@ -9564,6 +9568,32 @@ mod tests {
                     assert(math.abs(beam.Position.Z-(2*(wallZ-.25)-4))<.01,tostring(beam.Position))
                 end
             end
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn separating_welded_bar_can_swing_back_into_initial_contact() {
+        let (lua, _world, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local center=Vector3.yAxis*30
+            local function part(size,pos)
+                local p=Instance.new("Part",workspace)
+                p.Size=size
+                p.Position=center+pos
+                p.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                return p
+            end
+            local bar=part(Vector3.new(8,.5,.5),Vector3.zero)
+            local hub=part(Vector3.one*.5,Vector3.zero)
+            local weld=Instance.new("WeldConstraint",bar)
+            weld.Part0=bar; weld.Part1=hub
+            local target=part(Vector3.one*.5,Vector3.new(3,-.49,0))
+            target.Shape=Enum.PartType.Ball
+            bar.AssemblyAngularVelocity=Vector3.zAxis*(60*math.pi)
+            workspace:StepPhysics(1/60,{bar,target})
+            assert(target.AssemblyLinearVelocity.Magnitude>100,tostring(target.AssemblyLinearVelocity))
+            assert(target.Position.X>3,tostring(target.Position))
         "#).exec().unwrap();
     }
 
