@@ -651,7 +651,7 @@ fn ray_voxel_grid(
     work: &mut usize,
 ) -> mlua::Result<Option<(f64, [f64; 3], Json)>> {
     let grid = snapshot_grid(data)?;
-    let indices = query_indices(&grid, Some(WorldAabb::from_ray(o, d, limit)), work)?;
+    let indices = ray_indices(&grid, o, d, limit);
     let SnapshotGrid { origin: base, cell_size: cell, shape, occupancy, materials } = grid;
     let common = data.get("material");
     let frame = CFrameValue::new([0.; 3], IDENTITY_ROT);
@@ -678,7 +678,13 @@ fn ray_voxel_grid(
     let mut cur_limit = limit;
     let mut ray_aabb = WorldAabb::from_ray(o, d, cur_limit);
     let mut best: Option<(f64, [f64; 3], Json)> = None;
-    for i in indices {
+    let mut best_index = usize::MAX;
+    for (enter, i) in indices {
+        if enter > cur_limit + 1e-9 { break; }
+        *work = work.saturating_add(1);
+        if *work > 1_000_000 {
+            return Err(err("ray query geometry work limit exceeded"));
+        }
         let occupied = occupancy[i]
             .as_bool()
             .ok_or_else(|| err("voxel occupancy must be boolean"))?;
@@ -718,8 +724,9 @@ fn ray_voxel_grid(
             ];
             if dot3(n, d) < 0.
                 && class_at(from) < here
-                && best.as_ref().is_none_or(|h| t < h.0)
+                && best.as_ref().is_none_or(|h| t < h.0 || (t == h.0 && i < best_index))
             {
+                best_index = i;
                 let material = match raw {
                     Some(raw) if raw.get("$enum").is_some() => raw.clone(),
                     Some(_) => json!({"$enum":{"type":"Material","value":mat.unwrap()}}),
@@ -827,17 +834,59 @@ pub(super) fn terrain_snapshot_boxes(
 }
 
 // Closed bounds: a cast exactly on a grid plane can touch either neighbor.
-fn query_indices(g: &SnapshotGrid<'_>, bounds: Option<WorldAabb>, work: &mut usize)
-    -> mlua::Result<impl Iterator<Item = usize>>
-{
+fn query_ranges(g: &SnapshotGrid<'_>, bounds: Option<WorldAabb>) -> [std::ops::Range<usize>; 3] {
     let shape = g.shape;
-    let [xs, ys, zs]: [_; 3] = std::array::from_fn(|i| {
+    std::array::from_fn(|i| {
         let Some(b) = bounds else { return 0..shape[i] };
         let index = |v: f64| (v - g.origin[i]) / g.cell_size[i];
         let first = (index(b.low[i]).ceil() - 1.) as usize;
         let end = (index(b.high[i]).floor() + 1.) as usize;
         first.min(shape[i])..end.min(shape[i])
-    });
+    })
+}
+
+// Sweep slabs along the fastest grid axis. A slab spans at most one
+// cell width on either other axis. Include both ends for corner hits,
+// and keep the old XYZ order for resolving equal-distance hits.
+fn ray_indices(g: &SnapshotGrid<'_>, o: [f64;3], d: [f64;3], limit: f64)
+    -> impl Iterator<Item=(f64,usize)>
+{
+    let ranges = query_ranges(g, Some(WorldAabb::from_ray(o,d,limit)));
+    let shape = g.shape;
+    let base = g.origin;
+    let pitch = g.cell_size;
+    let speed = |i:usize| d[i].abs()/pitch[i];
+    let a = (0..3).max_by(|&i,&j| speed(i).total_cmp(&speed(j))).unwrap();
+    let b = (a+1)%3;
+    let c = (a+2)%3;
+    let strides = [shape[1]*shape[2],shape[2],1];
+    let count = if ranges.iter().any(|r|r.is_empty()) || d[a]==0. {0} else {ranges[a].len()};
+    (0..count).flat_map(move |step| {
+        let k = if d[a]>0. {ranges[a].start+step} else {ranges[a].end-1-step};
+        let plane = |n:usize| (base[a]+pitch[a]*n as f64-o[a])/d[a];
+        let (p,q) = (plane(k),plane(k+1));
+        let enter = p.min(q).max(0.);
+        let exit = p.max(q).min(limit);
+        let span = |i:usize| {
+            let cell = |t:f64| (d[i].mul_add(t,o[i])-base[i])/pitch[i];
+            let (u,v) = (cell(enter),cell(exit));
+            let first = ((u.min(v)-1e-9).ceil()-1.) as usize;
+            let end = ((u.max(v)+1e-9).floor()+1.) as usize;
+            first.max(ranges[i].start)..end.min(ranges[i].end)
+        };
+        let cs = span(c);
+        span(b).flat_map(move |j| {
+            let row = k*strides[a]+j*strides[b];
+            cs.clone().map(move |l| (enter,row+l*strides[c]))
+        })
+    })
+}
+
+fn query_indices(g: &SnapshotGrid<'_>, bounds: Option<WorldAabb>, work: &mut usize)
+    -> mlua::Result<impl Iterator<Item = usize>>
+{
+    let shape = g.shape;
+    let [xs,ys,zs] = query_ranges(g,bounds);
     let count = xs.len() * ys.len() * zs.len();
     *work = work.saturating_add(count);
     if *work > 1_000_000 {

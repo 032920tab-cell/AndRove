@@ -2135,13 +2135,72 @@ fn raycast_starting_inside_terrain_skips_the_volume_it_starts_in() -> mlua::Resu
 }
 
 #[test]
+fn snapshot_ray_slabs_cover_every_box_hit_without_duplicates() -> mlua::Result<()> {
+    let data=json!({"origin":[-5,-3,1],"cell_size":[2,1,0.5],"dimensions":[5,6,8],
+        "occupancy":vec![true;240]});
+    let grid=super::snapshot_grid(&data)?;
+    let half=grid.cell_size.map(|v|v*0.5);
+    for start in [[-7.,-5.,0.],[7.,5.,6.],[1.,0.,3.],[0.,-4.,2.25]] {
+        for x in -2..=2 {
+            for y in -2..=2 {
+                for z in -2..=2 {
+                    if [x,y,z]==[0;3] {continue;}
+                    let d=[x as f64,y as f64,z as f64*0.5];
+                    let mut seen=[false;240];
+                    let mut last=0.;
+                    for (enter,i) in super::ray_indices(&grid,start,d,12.) {
+                        assert!(!seen[i] && enter>=last);
+                        seen[i]=true;
+                        last=enter;
+                    }
+                    for (i,visited) in seen.into_iter().enumerate() {
+                        let xyz=[i/48,i/8%6,i%8];
+                        let center=std::array::from_fn(|a|grid.origin[a]+(xyz[a] as f64+0.5)*grid.cell_size[a]);
+                        let pose=CFrameValue::new(center,super::IDENTITY_ROT);
+                        if ray_box(start,d,&pose,half,12.).is_some(){
+                            assert!(visited,"missed {xyz:?} from {start:?} along {d:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn snapshot_diagonal_rays_follow_crossed_slabs_and_keep_corner_hits() -> mlua::Result<()> {
+    let n = 64usize;
+    let mut occupied = vec![false; n*n*n];
+    let idx = |x:usize,y:usize,z:usize| (x*n+y)*n+z;
+    occupied[idx(55,55,55)] = true;
+    let mut grid = json!({"origin":[-64,0,-16],"cell_size":[2,1,0.5],
+        "dimensions":[n,n,n],"occupancy":occupied,"material":896});
+    let norm = 5.25_f64.sqrt();
+    let dir = [2./norm,1./norm,0.5/norm];
+    let mut work = 0;
+    let hit = super::ray_voxel_grid(&grid,[-66.,-1.,-16.5],dir,160.,false,&mut work)?.unwrap();
+    assert!((hit.0-56.*norm).abs()<1e-8);
+    assert_eq!(work,499,"diagonal ray work");
+    let mut reverse_work=0;
+    let back = super::ray_voxel_grid(&grid,[66.,65.,16.5],dir.map(|v|-v),160.,false,&mut reverse_work)?.unwrap();
+    assert!((back.0-9.*norm).abs()<1e-8);
+    assert!(reverse_work<work,"reverse ray did not stop at the first hit");
+    grid["occupancy"][idx(55,55,55)]=json!(false);
+    grid["occupancy"][idx(6,5,6)]=json!(true);
+    let corner=super::ray_voxel_grid(&grid,[-64.,0.,-16.],dir,160.,false,&mut work)?.unwrap();
+    assert!((corner.0-6.*norm).abs()<1e-8);
+    Ok(())
+}
+
+#[test]
 fn snapshot_query_work_is_local_and_air_never_blocks_casts() -> mlua::Result<()> {
     let grid=json!({"origin":[-64,0,-64],"cell_size":[1,1,1],"dimensions":[128,8,128],
         "occupancy":vec![true;131072],"material":896});
     let mut work=0;
     let hit=super::ray_voxel_grid(&grid,[0.,10.,0.],[0.,-1.,0.],4.,false,&mut work)?.unwrap();
     assert_eq!(hit.0,2.);
-    assert_eq!(work,12,"short boundary ray work");
+    assert_eq!(work,4,"short boundary ray stops after first layer");
     let bounds=super::WorldAabb{low:[-0.5,6.1,-0.5],high:[0.5,10.,0.5]};
     let mut sweep_work=0;
     let boxes=super::voxel_grid_cells(&grid,false,Some(bounds),&mut sweep_work)?
