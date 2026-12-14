@@ -1383,21 +1383,20 @@ pub(super) fn swept_fixed(
         } else {
             matches!(body.shape, 0 | 2 | 3 | 4) || swept_box(body, h)
         };
-    if timed || colliders.scene.non_axis_solids == 0 {
-        return timed;
+    if timed {
+        return true;
     }
     // Even an axis-aligned box needs the actual obstacle normal to slide
     // on ramps. A compound's bounds include followers far from its root.
     let path = bounds.swept(scale3(body.lin_vel, h));
     let stationary = dot3(body.lin_vel, body.lin_vel) < 1e-18;
-    if stationary && colliders.scene.fixed_balls == 0 {
-        return false;
-    }
-    colliders.scene.nearby(path).any(|(_, col)| {
-        col.shape != 1
-            && (!stationary || col.shape == 0)
-            && col.can_collide
-            && path.overlaps(&col.bounds, 1e-6)
+    colliders.nearby(path).any(|(_, col)| {
+        col.can_collide
+            && ((col.shape & precise::MESH == 0
+                && bounds.overlaps(&col.bounds, -1e-7)
+                && (!body.compound()
+                    || solids(body).any(|(_, _, _, area)| area.overlaps(&col.bounds, -1e-7))))
+                || (!stationary && col.shape != 1 && path.overlaps(&col.bounds, 1e-6)))
     })
 }
 
@@ -1478,9 +1477,6 @@ pub(super) fn advance(
         let speed = len3(body.lin_vel);
         let distance = speed * remaining;
         let stationary = distance < 1e-10;
-        if stationary && !ball && colliders.scene.fixed_balls == 0 && !body.compound() {
-            break;
-        }
         let dir = if stationary {
             [0.; 3]
         } else {
@@ -1497,7 +1493,11 @@ pub(super) fn advance(
             let bounds = area.swept(path);
             let excluded = ignore.get(member);
             for (index, col) in colliders.nearby(bounds) {
-                if stationary && part.shape != 0 && col.shape != 0 {
+                if stationary
+                    && part.shape != 0
+                    && (col.shape & precise::MESH != 0
+                        || (col.shape != 0 && body.local_geometry(ctx, member).is_some()))
+                {
                     continue;
                 }
                 if !eligible(body, col, bounds, excluded) {

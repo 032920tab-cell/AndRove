@@ -510,6 +510,22 @@ pub(super) fn fixed_cast(
             }
             return None;
         }
+        if body.shape != 0 && other.shape != 0 {
+            let extents = world_extents(&body.rotation, scale3(body.size, 0.5));
+            if Aabb3::from_center_extents(body.position, extents).overlaps(&col.bounds, -1e-7) {
+                if let Some((mut face, depth)) =
+                    round::member_contact(body, other, dir).filter(|(_, d)| *d > 1e-7)
+                {
+                    // Member contacts are centered between the penetrated
+                    // surfaces. Only the moving side receives the correction.
+                    face.point = add3(face.point, scale3(face.normal, depth * 0.5));
+                    return Some((0., face, depth));
+                }
+            }
+            if dir == [0.; 3] {
+                return None;
+            }
+        }
         if body.shape == 1 && other.shape == 1 {
             return box_contact::fixed(body, other, dir, distance);
         }

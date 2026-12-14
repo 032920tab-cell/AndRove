@@ -296,8 +296,6 @@ impl SlotIndex {
 
 #[derive(Default, Clone)]
 struct Scene {
-    non_axis_solids: usize,
-    fixed_balls: usize,
     meshes: RefCell<precise::MeshCache>,
     slots: Vec<SlotIndex>,
     fixed: Vec<StaticCollider>,
@@ -523,8 +521,6 @@ fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut Surfa
                     if !part.can_collide {
                         scene.trigger(scene.fixed.len(), true);
                     }
-                    scene.non_axis_solids += usize::from(part.can_collide && part.shape != 1);
-                    scene.fixed_balls += usize::from(part.can_collide && part.shape == 0);
                     scene.fixed.push(part);
                     slot
                 } else { PartSlot::Omitted },
@@ -580,11 +576,6 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
                         if part.can_collide != scene.fixed[i].can_collide {
                             scene.trigger(i, !part.can_collide);
                         }
-                        let old = &scene.fixed[i];
-                        scene.non_axis_solids -= usize::from(old.can_collide && old.shape != 1);
-                        scene.non_axis_solids += usize::from(part.can_collide && part.shape != 1);
-                        scene.fixed_balls -= usize::from(old.can_collide && old.shape == 0);
-                        scene.fixed_balls += usize::from(part.can_collide && part.shape == 0);
                         scene.fixed[i] = part;
                         if !scene.blocks.is_empty() {
                             let block = i / FIXED_BLOCK;
@@ -9646,6 +9637,39 @@ mod tests {
             drop(0,true)
             drop(2,false)
         "#).exec().unwrap()
+    }
+
+    #[test]
+    fn embedded_primitives_exit_along_the_shallow_axis() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            for i=1,36 do
+                local angle=if i<=18 then .51 else 0
+                local frame=CFrame.new(0,i*40,0)*CFrame.Angles(0,angle,0)
+                local wall=Instance.new("Part",workspace)
+                wall.Anchored=true
+                wall.Size=Vector3.new(2,8,8)
+                wall.CFrame=frame
+                local body=Instance.new("Part",workspace)
+                local shape=({Enum.PartType.Block,Enum.PartType.Wedge,Enum.PartType.Cylinder})[1+math.floor((i-1)/6)%3]
+                body.Shape=shape
+                body.Size=Vector3.one
+                local smooth=PhysicalProperties.new(1,0,0,1,1)
+                body.CustomPhysicalProperties=smooth
+                wall.CustomPhysicalProperties=smooth
+                local x=if i%2==0 then .85 else 1.35
+                body.CFrame=frame*CFrame.new(x,0,0)
+                local speed=({0,6,-6})[1+(i-1)%3]
+                body.AssemblyLinearVelocity=frame.RightVector*speed
+                workspace:StepPhysics(1/60,{body})
+                local p=frame:PointToObjectSpace(body.Position)
+                assert(p.X>=1.499 and math.abs(p.Y)+math.abs(p.Z)<.005,i..": "..tostring(p))
+                if speed>=0 then
+                    assert(math.abs(p.X-1.5-speed/60)<.005,i..": "..tostring(p))
+                end
+            end
+        "#).exec().unwrap();
     }
 
     #[test]
