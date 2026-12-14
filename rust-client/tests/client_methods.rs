@@ -54,6 +54,43 @@ impl headless_luau::rust_host::client_data::Provider for LocalCatalog {
 }
 
 #[test]
+fn client_metadata_and_wrap_content_preserve_supplied_values() {
+    let mut world = snapshot();
+    world["nodes"].as_array_mut().unwrap().push(json!({
+        "id":"wrap","class_name":"WrapLayer","name":"Layer","parent":"ws",
+        "properties":{"ScaleOnlyDeformationMap":{"$content":{"source_type":1,"uri_hex":"726278617373657469643a2f2f37"}}}
+    }));
+    let mut vm = Runtime::new(world, 32).unwrap();
+    run(&mut vm, r#"
+        local layer=Instance.new("WrapLayer")
+        assert(layer.RotateScaleDeformationMap==Content.none and layer.ScaleOnlyDeformationMap==Content.none)
+        assert(workspace.Layer.ScaleOnlyDeformationMap.Uri=="rbxassetid://7")
+        assert(workspace.Layer.RotateScaleDeformationMap==Content.none)
+        assert(workspace.InsertPoint==Vector3.zero)
+        assert(workspace.ReplicationFrequency==Enum.ReplicationMode.Automatic)
+        assert(workspace.ReplicationThroughput==Enum.ReplicationMode.Automatic)
+        assert(game.Players.LocalPlayer.FrustumStreaming==Enum.FrustumStreamingMode.Default)
+        assert(math.abs(game:GetService("Selection").SelectionThickness-.02)<1e-6)
+    "#);
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({"clientSettings":{
+        "Version":42,"SelectionThickness":0.125,"BaseUrl":"https://www.roblox.com/"
+    }}))))).unwrap();
+    run(&mut vm,r#"
+        assert(game:GetService("CoreGui").Version==42)
+        assert(game:GetService("ContentProvider").BaseUrl=="https://www.roblox.com/")
+        assert(game:GetService("Selection").SelectionThickness==.125)
+    "#);
+    vm.patch_client_data(json!({"clientSettings":{
+        "Version":43,"SelectionThickness":-1,"BaseUrl":"https://example.invalid/"
+    }})).unwrap();
+    run(&mut vm,r#"
+        assert(game:GetService("CoreGui").Version==43)
+        assert(math.abs(game:GetService("Selection").SelectionThickness-.02)<1e-6)
+        assert(not pcall(function() return game:GetService("ContentProvider").BaseUrl end))
+    "#);
+}
+
+#[test]
 fn workspace_settings_follow_typed_host_updates_but_not_over_received_properties() {
     let mut world = snapshot();
     world["nodes"][1]["properties"] = json!({"StreamingTargetRadius":512});

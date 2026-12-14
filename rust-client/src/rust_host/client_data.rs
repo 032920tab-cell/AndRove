@@ -66,6 +66,7 @@ pub(super) fn lookup(
         | "userInfo"
         | "userThumbnails"
         | "workspaceSettings"
+        | "clientSettings"
         | "frustumStreaming"
         | "userIds"
         | "callInvites"

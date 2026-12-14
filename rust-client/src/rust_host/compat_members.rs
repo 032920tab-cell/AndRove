@@ -679,6 +679,13 @@ fn stats_memory_for_tag(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> m
 }
 
 pub(super) fn install(ctx: &WorldRef) {
+    for (class, key) in [
+        ("CoreGui", "Version"),
+        ("ContentProvider", "BaseUrl"),
+        ("Selection", "SelectionThickness"),
+    ] {
+        world::register_class_keyed_getter(ctx, class, key, client_setting);
+    }
     for class in ["GuiObject"] {
         world::register_method(ctx, class, "TweenPosition", tween_position);
         world::register_method(ctx, class, "TweenSize", tween_size);
@@ -729,10 +736,44 @@ pub(super) fn install(ctx: &WorldRef) {
     }
 }
 
-/// Client-side values Roblox gives these properties when the server doesn't
-/// send one (a public server, a client with no VR or on-screen keyboard).
+// Public client metadata only. Reading BaseUrl never changes asset routing.
+fn client_setting(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
+    if world::stored_property(ctx, id, key).is_some() {
+        return Ok(None);
+    }
+    let Some(raw) = super::client_data::keyed_record(lua, ctx, "clientSettings", key) else {
+        return Ok(None);
+    };
+    Ok(match key {
+        "Version" => raw.as_i64().filter(|v| (0..=i32::MAX as i64).contains(v)).map(Value::Integer),
+        "SelectionThickness" => raw.as_f64().filter(|v| *v >= 0. && *v <= f32::MAX as f64)
+            .map(|v| Value::Number(v as f32 as f64)),
+        "BaseUrl" => match raw.as_str() {
+            Some(url) if url.len() <= 2048 && url.starts_with("https://")
+                && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+                && !url.contains(['@', '?', '#', '\\'])
+                && url::Url::parse(url).is_ok_and(|v| v.domain().is_some_and(|domain|
+                    domain == "roblox.com" || domain.ends_with(".roblox.com"))) =>
+                Some(Value::String(lua.create_string(url)?)),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// Client-side defaults used when a property has not been supplied.
 pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
     Some(match (class, key) {
+        ("WrapLayer", "RotateScaleDeformationMap" | "ScaleOnlyDeformationMap") =>
+            json!({"$content":{"source_type":0}}),
+        ("Selection", "SelectionThickness") => json!(0.02_f32 as f64),
+        // No Studio insert location, per-player override, or custom replication
+        // rate in an unconfigured world. Explicit properties take precedence.
+        ("Workspace", "InsertPoint") => json!({"$vector3":[0,0,0]}),
+        ("Workspace", "ReplicationFrequency" | "ReplicationThroughput") =>
+            json!({"$enum":{"type":"ReplicationMode","name":"Automatic","value":0}}),
+        ("Player", "FrustumStreaming") =>
+            json!({"$enum":{"type":"FrustumStreamingMode","name":"Default","value":0}}),
         (_, "Sandboxed") => json!(false),
         ("Workspace", "LevelOfDetail" | "ModelStreamingMode" | "PrimaryPart" | "Archivable" | "archivable") =>
             world::instance_new_default("Model", key)?,
