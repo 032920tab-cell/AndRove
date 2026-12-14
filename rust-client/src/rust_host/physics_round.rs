@@ -177,6 +177,7 @@ pub(super) struct Sweep {
     spinning: Vec<usize>,
     fallback: Vec<usize>,
     rows: Vec<(usize, Aabb3)>,
+    ball_ties: Vec<(usize, usize)>,
     member: Option<compound::Impact>,
 }
 
@@ -273,6 +274,7 @@ impl Sweep {
         mut limit: f64,
     ) -> Option<(usize, usize, f64)> {
         self.member = None;
+        self.ball_ties.clear();
         for (i, area) in &mut self.rows {
             let b = &bodies[*i];
             *area = if self.spinning.binary_search(i).is_ok() {
@@ -381,12 +383,20 @@ impl Sweep {
                 // Smaller root of |delta + v*t|² = reach², rationalized
                 // to avoid losing precision for balls already near contact.
                 let t = gap.max(0.) / (closing + disc.sqrt());
-                if t > limit || assemblies_ignore_collision(a, b, ignore) {
+                let tied = result.filter(|&(x, y, _)| {
+                    (limit - t).abs() <= 1e-12 && bodies[x].free_ball() && bodies[y].free_ball()
+                });
+                if (t > limit && tied.is_none()) || assemblies_ignore_collision(a, b, ignore) {
                     continue;
                 }
-                limit = t;
+                if let Some((x, y, _)) = tied {
+                    self.ball_ties.push((x, y));
+                } else {
+                    self.ball_ties.clear();
+                }
+                limit = limit.min(t);
                 self.member = None;
-                result = Some((i.min(j), i.max(j), t));
+                result = Some((i.min(j), i.max(j), limit));
             }
         }
         result
@@ -564,6 +574,22 @@ impl Sweep {
             let Some((i, j, _)) = pair else {
                 break;
             };
+            if !self.ball_ties.is_empty() && bodies[i].free_ball() && bodies[j].free_ball() {
+                self.ball_ties.push((i, j));
+                if resolve_ball_batch(
+                    ctx,
+                    bodies,
+                    &self.ball_ties,
+                    contacts,
+                    summaries.as_deref_mut(),
+                    (trace && remaining > 1e-12).then_some(duration - remaining),
+                ) {
+                    if remaining <= 1e-10 {
+                        break;
+                    }
+                    continue;
+                }
+            }
             let (left, right) = bodies.split_at_mut(j);
             let (a, b) = (&mut left[i], &mut right[0]);
             if trace && remaining > 1e-12 {
@@ -602,6 +628,132 @@ impl Sweep {
             }
         }
     }
+}
+
+// Freeze restitution targets before applying any impulses. Recomputing them
+// after each pair makes the bounce depend on broad-phase traversal order.
+fn resolve_ball_batch(
+    ctx: &world::WorldRef,
+    bodies: &mut [SimulatedAssembly],
+    pairs: &[(usize, usize)],
+    contacts: &mut BTreeSet<(String, String)>,
+    mut summaries: Option<&mut summaries::Frame>,
+    waypoint: Option<f64>,
+) -> bool {
+    struct Hit {
+        i: usize,
+        j: usize,
+        face: summaries::Face,
+        left: ContactArm,
+        right: ContactArm,
+        target: f64,
+        friction: f64,
+        impulse: f64,
+        drag: [f64; 3],
+    }
+    let mut hits = Vec::with_capacity(pairs.len());
+    for &(i, j) in pairs {
+        let (a, b) = (&bodies[i], &bodies[j]);
+        let Some((face, depth)) = contact(a, b) else {
+            return false;
+        };
+        // Keep penetration correction and support propagation on the normal path.
+        if depth > 1e-7 || a.grounded || b.grounded {
+            return false;
+        }
+        let n = face.normal;
+        let speed = -dot3(sub3(a.lin_vel, b.lin_vel), n);
+        if speed <= 0. {
+            return false;
+        }
+        let (friction, bounce) = combine_surface_props(a.surface, b.surface);
+        hits.push(Hit {
+            i,
+            j,
+            face,
+            left: ContactArm {
+                arm: scale3(n, -radius(a)),
+                inverse: 1. / a.mass,
+            },
+            right: ContactArm {
+                arm: scale3(n, radius(b)),
+                inverse: 1. / b.mass,
+            },
+            target: if speed > BOUNCE_VELOCITY_THRESHOLD {
+                speed * bounce
+            } else {
+                0.
+            },
+            friction,
+            impulse: 0.,
+            drag: [0.; 3],
+        });
+    }
+    for hit in &hits {
+        let (l, r) = bodies.split_at_mut(hit.j);
+        let (a, b) = (&mut l[hit.i], &mut r[0]);
+        if let Some(t) = waypoint {
+            spin::waypoint(a, t);
+            spin::waypoint(b, t);
+        }
+        if a.can_touch && b.can_touch {
+            insert_ordered_pair(contacts, &a.root_id, &b.root_id);
+        }
+        if let Some(frame) = summaries.as_deref_mut() {
+            frame.pair(
+                &a.root_id,
+                &b.root_id,
+                summaries::Motion::of(a),
+                summaries::Motion::of(b),
+                hit.face,
+            );
+        }
+        a.ensure_inertia(ctx);
+        b.ensure_inertia(ctx);
+    }
+    // Project accumulated impulses, so a later constraint can undo excess
+    // normal force or reduce the friction budget of an earlier one.
+    for _ in 0..48 {
+        let mut change = 0_f64;
+        for hit in &mut hits {
+            let (l, r) = bodies.split_at_mut(hit.j);
+            let (a, b) = (&mut l[hit.i], &mut r[0]);
+            let n = hit.face.normal;
+            let inv = hit.left.inverse + hit.right.inverse;
+            let vn = dot3(sub3(a.lin_vel, b.lin_vel), n);
+            let next = (hit.impulse + (hit.target - vn) / inv).max(0.);
+            let delta = next - hit.impulse;
+            hit.impulse = next;
+            let mut push = scale3(n, delta);
+            change = change.max(delta.abs() * inv);
+            if hit.friction > 0. {
+                let rel = sub3(hit.left.velocity(a), hit.right.velocity(b));
+                let tangent = sub3(rel, scale3(n, dot3(rel, n)));
+                let mut drag = hit.drag;
+                let speed = len3(tangent);
+                if speed > 1e-10 {
+                    let dir = scale3(tangent, 1. / speed);
+                    let response = hit.left.response(a, dir) + hit.right.response(b, dir);
+                    drag = sub3(drag, scale3(tangent, 1. / response));
+                }
+                let cap = hit.friction * next;
+                let magnitude = len3(drag);
+                if magnitude > cap {
+                    drag = scale3(drag, cap / magnitude);
+                }
+                let diff = sub3(drag, hit.drag);
+                change = change.max(len3(diff) * inv);
+                push = add3(push, diff);
+                hit.drag = drag;
+            }
+            hit.left.push(a, push);
+            hit.right.push(b, scale3(push, -1.));
+        }
+        if change < 1e-10 {
+            break;
+        }
+    }
+    true
 }
 
 struct ContactArm {

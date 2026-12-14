@@ -6977,6 +6977,43 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_ball_impacts_use_preimpact_velocities() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            for i=1,12 do
+                local bounce=if i<=4 then .5 else .25
+                local spinning=i>8
+                local function ball(side)
+                    local p=Instance.new("Part",workspace)
+                    p.Shape=Enum.PartType.Ball
+                    p.Size=Vector3.one*2
+                    p.Position=Vector3.new(side*4,i*30,0)
+                    p.CustomPhysicalProperties=PhysicalProperties.new(if side==0 then 2 else 1,1,bounce)
+                    p.AssemblyLinearVelocity=Vector3.xAxis*(-side*240)
+                    return p
+                end
+                local side=if i%2==0 then -1 else 1
+                local a,b,c=ball(side),ball(0),ball(-side)
+                if spinning then b.AssemblyAngularVelocity=Vector3.zAxis*60 end
+                workspace:StepPhysics(1/60,if (i-1)%4<2 then {a,b,c} else {c,b,a})
+                assert(b.AssemblyLinearVelocity.Magnitude<.001,i..": "..tostring(b.AssemblyLinearVelocity))
+                -- Both contacts stick: each unit-radius outer ball picks up
+                -- 10 transverse speed and -25 spin, leaving 35 center spin.
+                if spinning then assert(math.abs(b.AssemblyAngularVelocity.Z-35)<.001,tostring(b.AssemblyAngularVelocity)) end
+                for p,s in {[a]=side,[c]=-side} do
+                    if spinning then
+                        assert(math.abs(p.AssemblyLinearVelocity.Y-s*10)<.001,tostring(p.AssemblyLinearVelocity))
+                        assert(math.abs(p.AssemblyAngularVelocity.Z+25)<.001,tostring(p.AssemblyAngularVelocity))
+                    end
+                    assert(math.abs(p.AssemblyLinearVelocity.X-s*240*bounce)<.001,tostring(p.AssemblyLinearVelocity))
+                    assert(math.abs(p.Position.X-s*(2+2*bounce))<.001,tostring(p.Position))
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn trapped_bodies_slide_without_stalling_unrelated_flights() {
         let (lua, _ctx, _sched) = setup_world(vec![]);
         lua.load(r#"
