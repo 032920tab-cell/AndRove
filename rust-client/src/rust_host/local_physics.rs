@@ -28,6 +28,8 @@ mod physics_line;
 mod torsion;
 #[path = "physics_cylinder.rs"]
 mod cylinder;
+#[path = "physics_slider.rs"]
+mod slider;
 #[path = "physics_rod.rs"]
 mod rod;
 #[path = "physics_winch.rs"]
@@ -1841,6 +1843,9 @@ fn mechanical_constraint_wants_wake(
         }
         "HingeConstraint" => dist > 1e-4 || cylinder::Spin::hinge(ctx, id).wake(&r0, &r1),
         "PrismaticConstraint" | "CylindricalConstraint" => {
+            if cls == "PrismaticConstraint" && r0.iter().zip(r1).any(|(a,b)| (a-b).abs() > 1e-4) {
+                return true;
+            }
             if cls == "CylindricalConstraint" && cylinder::Spin::read(ctx, id).wake(&r0, &r1) {
                 return true;
             }
@@ -2885,7 +2890,7 @@ fn run_simulation(
             assemblies[i].walk = None;
         }
         let both = match mc.kind {
-            ConstraintKind::Prismatic { spin: Some(_), .. } | ConstraintKind::Rod { .. }
+            ConstraintKind::Prismatic { .. } | ConstraintKind::Rod { .. }
             | ConstraintKind::Hinge(_) => true,
             ConstraintKind::Plane | ConstraintKind::Socket(_) | ConstraintKind::Torsion(_)
             | ConstraintKind::Rope { .. } | ConstraintKind::Spring { .. } => true,
@@ -4233,6 +4238,14 @@ fn apply_constraint_actuators(
             } else {
                 diff_v.signum() * limit_dv
             };
+            if spin.is_none() && inv_m0 > 0. && inv_m1 > 0. {
+                // Use one line of action even if the rail is offset from
+                // the centers of mass. A motor cannot add net momentum.
+                let impulse = scale3(axis, applied_dv / inv_sum);
+                mc.ep0.push(assemblies, p1, scale3(impulse, -1.));
+                mc.ep1.push(assemblies, p1, impulse);
+                return;
+            }
             if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
                 assemblies[asm_idx].lin_vel = sub3(
                     assemblies[asm_idx].lin_vel,
@@ -4428,6 +4441,8 @@ fn project_mechanical_constraint(
             let (_, _, _, _, inv_m1, inv_i1) = eval_endpoint(&mc.ep1, assemblies);
             if let Some(spin) = spin {
                 spin.project(mc, assemblies);
+            } else if inv_i0 > 0. && inv_i1 > 0. {
+                slider::align(mc, assemblies);
             } else if inv_i1 > 0.0 && inv_i0 == 0.0 {
                 if let ConstraintEndpoint::Assembly {
                     asm_idx,
@@ -4494,6 +4509,14 @@ fn project_mechanical_constraint(
                 );
             }
 
+            if spin.is_none() {
+                if let (Some(i), Some(j)) = (mc.ep0.body(), mc.ep1.body()) {
+                    if let Ok([a, b]) = assemblies.get_disjoint_mut([i, j]) {
+                        slider::velocity(a, b, axis, total_pos_err, limit_hit, restitution);
+                        return;
+                    }
+                }
+            }
             let dv = sub3(sub3(v1, v0), cross3(w0, scale3(axis, s)));
             let vs = dot3(dv, axis);
             let mut vel_corr = sub3(dv, scale3(axis, vs));

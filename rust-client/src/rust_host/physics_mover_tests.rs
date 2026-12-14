@@ -57,6 +57,94 @@ fn cylinder_motor_slides_along_rail_and_spins_about_inclined_axis() {
 }
 
 #[test]
+fn sliding_pair_shares_spin_by_inertia_without_losing_axial_travel() {
+    run(r#"
+        local q,b = body(4)
+        q.CustomPhysicalProperties = PhysicalProperties.new(3,0,0)
+        local c = Instance.new("PrismaticConstraint",workspace)
+        c.Attachment0,c.Attachment1 = a,b
+        q.AssemblyAngularVelocity = v(4,0,0)
+        q.AssemblyLinearVelocity = v(3,0,0)
+        step()
+        near(a.WorldSecondaryAxis,b.WorldSecondaryAxis)
+        near(p.AssemblyAngularVelocity,v(3,0,0))
+        near(q.AssemblyAngularVelocity,v(3,0,0))
+        near(q.AssemblyLinearVelocity,v(3,0,0))
+        near(p.AssemblyLinearVelocity,v(0,0,0))
+        assert(math.abs(c.CurrentPosition-4.05)<.001)
+    "#);
+}
+
+#[test]
+fn sliding_pair_converts_transverse_motion_into_orbital_rotation() {
+    run(r#"
+        local q,b = body(4)
+        local c = Instance.new("PrismaticConstraint",workspace)
+        c.Attachment0,c.Attachment1 = a,b
+        q.AssemblyLinearVelocity = v(0,7,0)
+        step()
+        -- L = 8*2*7 and I = 2*(16/3 + 8*4).
+        near(p.AssemblyAngularVelocity,v(0,0,1.5))
+        near(q.AssemblyAngularVelocity,v(0,0,1.5))
+        near(p.AssemblyLinearVelocity,v(0,.5,0))
+        near(q.AssemblyLinearVelocity,v(0,6.5,0))
+    "#);
+}
+
+#[test]
+fn sliding_pair_offset_motor_preserves_total_momentum() {
+    run(r#"
+        local q,b = body(4)
+        q.Position = v(4,51,0)
+        a.Position = v(0,1,0)
+        local c = Instance.new("PrismaticConstraint",workspace)
+        c.Attachment0,c.Attachment1 = a,b
+        c.ActuatorType = Enum.ActuatorType.Motor
+        c.Velocity,c.MotorMaxForce = 5,48
+        step()
+        local dp = q.Position-p.Position
+        local dv = q.AssemblyLinearVelocity-p.AssemblyLinearVelocity
+        local spin = p.AssemblyAngularVelocity+q.AssemblyAngularVelocity
+        near(p.AssemblyLinearVelocity+q.AssemblyLinearVelocity,v(0,0,0))
+        near(dp:Cross(dv)*4 + spin*(16/3),v(0,0,0))
+        near(p.AssemblyAngularVelocity,q.AssemblyAngularVelocity)
+        assert(spin.Z > 0)
+    "#);
+}
+
+#[test]
+fn sliding_pair_rebounds_only_when_leaving_the_allowed_interval() {
+    run(r#"
+        local q,b = body(4)
+        local c = Instance.new("PrismaticConstraint",workspace)
+        c.Attachment0,c.Attachment1 = a,b
+        c.LimitsEnabled,c.LowerLimit,c.UpperLimit = true,2,4
+        c.Restitution = .5
+        q.AssemblyLinearVelocity = v(6,0,0)
+        step()
+        near(p.AssemblyLinearVelocity,v(4.5,0,0))
+        near(q.AssemblyLinearVelocity,v(1.5,0,0))
+        step()
+        assert(c.CurrentPosition < 4)
+        near(p.AssemblyLinearVelocity,v(4.5,0,0))
+        near(q.AssemblyLinearVelocity,v(1.5,0,0))
+    "#);
+}
+
+#[test]
+fn slider_locks_an_initial_half_turn_about_an_oblique_axis() {
+    run(r#"
+        local q,b = body(0)
+        b.CFrame = CFrame.fromAxisAngle(v(1,2,3).Unit,math.pi)
+        local c = Instance.new("PrismaticConstraint",workspace)
+        c.Attachment0,c.Attachment1 = a,b
+        step()
+        near(a.WorldAxis,b.WorldAxis)
+        near(a.WorldSecondaryAxis,b.WorldSecondaryAxis)
+    "#);
+}
+
+#[test]
 fn hinge_offset_wakes_from_gravity_in_the_normal_frame_loop() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

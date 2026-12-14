@@ -1,0 +1,90 @@
+//! A free prismatic pair has one common rotation and one relative slide.
+use super::*;
+
+pub(super) fn align(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
+    let (_, a, ..) = eval_endpoint(&mc.ep0, bodies);
+    let (_, b, ..) = eval_endpoint(&mc.ep1, bodies);
+    let r = mul_mat(&b, &transpose_mat(&a));
+    let skew = [r[7] - r[5], r[2] - r[6], r[3] - r[1]];
+    let sine = len3(skew) * 0.5;
+    let cosine = (r[0] + r[4] + r[8] - 1.) * 0.5;
+    if sine < 1e-10 && cosine > 0. {
+        return;
+    }
+    let axis = if sine < 1e-7 && cosine < 0. {
+        // For a half turn, R + I projects onto the rotation axis.
+        let mut best = [0.; 3];
+        for i in 0..3 {
+            let mut row = [r[i * 3], r[i * 3 + 1], r[i * 3 + 2]];
+            row[i] += 1.;
+            if dot3(row, row) > dot3(best, best) {
+                best = row;
+            }
+        }
+        if dot3(best, skew) < 0. {
+            best = scale3(best, -1.);
+        }
+        normalize3(best)
+    } else {
+        normalize3(skew)
+    };
+    physics_socket::Socket::rotate(mc, bodies, axis, sine.atan2(cosine), 0.);
+}
+
+// Solve the three angular momentum equations in the pair's center-of-mass
+// frame. Eliminate the free slide speed unless a stop prescribes it.
+pub(super) fn velocity(
+    a: &mut SimulatedAssembly,
+    b: &mut SimulatedAssembly,
+    axis: [f64; 3],
+    position_error: [f64; 3],
+    stop: Option<bool>,
+    bounce: f64,
+) {
+    let total = a.mass + b.mass;
+    let mu = a.mass * b.mass / total;
+    let r = sub3(b.center(), a.center());
+    let dv = sub3(b.lin_vel, a.lin_vel);
+    let axial = dot3(axis, dv);
+    let c = cross3(r, axis);
+    let momentum = add3(
+        add3(a.momentum(a.ang_vel), b.momentum(b.ang_vel)),
+        // The positional correction is not an external torque. Preserve
+        // the momentum measured before the two centers were shifted.
+        scale3(cross3(add3(r, position_error), dv), mu),
+    );
+    let basis = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    let inertia = basis.map(|n| {
+        add3(
+            add3(a.momentum(n), b.momentum(n)),
+            scale3(cross3(r, cross3(n, r)), mu),
+        )
+    });
+    let free = basis.map(|n| scale3(c, mu * dot3(c, n)));
+    let reduced = std::array::from_fn(|i| sub3(inertia[i], free[i]));
+    let Ok(mut omega) =
+        geometry::assembly_inertia::solve(reduced, sub3(momentum, scale3(c, mu * axial)))
+    else {
+        return;
+    };
+    let mut slide = axial - dot3(c, omega);
+    if stop.is_some_and(|lower| if lower { slide < 0. } else { slide > 0. }) {
+        slide = if slide.abs() > BOUNCE_VELOCITY_THRESHOLD {
+            -bounce * slide
+        } else {
+            0.
+        };
+        let Ok(locked) =
+            geometry::assembly_inertia::solve(inertia, sub3(momentum, scale3(c, mu * slide)))
+        else {
+            return;
+        };
+        omega = locked;
+    }
+    let relative = add3(cross3(omega, r), scale3(axis, slide));
+    let correction = sub3(dv, relative);
+    a.lin_vel = add3(a.lin_vel, scale3(correction, b.mass / total));
+    b.lin_vel = sub3(b.lin_vel, scale3(correction, a.mass / total));
+    a.ang_vel = omega;
+    b.ang_vel = omega;
+}
