@@ -383,6 +383,7 @@ impl Sweep {
         nearby: &mut physics_walk::Nearby,
         shapes: &mut compound::Shapes,
         gravity: f64,
+        trace: bool,
     ) {
         if self.rows.is_empty() {
             return;
@@ -394,6 +395,7 @@ impl Sweep {
         } else {
             0
         };
+        let duration = remaining;
         for event in 0..=budget {
             let pair = if event < budget && self.rows.len() > 1 {
                 self.earliest(bodies, shapes, ignore, remaining)
@@ -460,6 +462,9 @@ impl Sweep {
                 for &(i, _) in &self.rows {
                     let body = &mut bodies[i];
                     if self.rotates(i) {
+                        if trace {
+                            spin::record(body, duration - remaining, dt);
+                        }
                         let speed = len3(body.ang_vel);
                         if speed > 1e-8 {
                             integrate_rotation(body, dt);

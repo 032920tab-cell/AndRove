@@ -2239,6 +2239,7 @@ struct SimulatedAssembly {
     character_id: Option<CharacterId>,
     humanoid_id: Option<String>,
     step_start: [f64; 3],
+    arcs: Option<Box<Vec<spin::ArcStep>>>,
     // Recomputed after angular integration, once per substep rather than
     // twice for each pair. Pair resolution changes position, not rotation.
     step_extents: [f64; 3],
@@ -2842,6 +2843,7 @@ fn run_simulation(
             character_id,
             humanoid_id,
             step_start: root_pos,
+            arcs: None,
             step_extents: root_half,
             pos: root_pos,
             rot: root_rot,
@@ -2954,6 +2956,8 @@ fn run_simulation(
     }
 
     let mut flights = round::Sweep::default();
+    let moving_sensor = assemblies.iter().any(|b| b.can_touch && !b.can_collide);
+    let trace = moving_sensor || !scene.triggers.is_empty() || !passive.is_empty();
     for substep in 0..substeps {
         if let Some(frame) = blocks.summaries.as_deref_mut() {
             frame.time = start_time + (substep + 1) as f64 * h;
@@ -2968,6 +2972,7 @@ fn run_simulation(
         }
         for asm in &mut assemblies {
             asm.step_start = asm.pos;
+            if let Some(path) = &mut asm.arcs { path.clear(); }
             accumulate_forces(ctx, asm, gravity, h);
             if let Some(air) = &atmosphere {
                 air.apply(ctx, asm, h, start_time + (substep+1) as f64*h);
@@ -2995,6 +3000,7 @@ fn run_simulation(
                 && flights.defer_spin(index, asm) {
                 continue;
             }
+            if trace { spin::record(asm,0.,h); }
             integrate_rotation(asm, h);
         }
         if has_hulls {
@@ -3022,7 +3028,7 @@ fn run_simulation(
         }
         if sweep {
             flights.advance(ctx, &mut assemblies, colliders, &surface_rows, &no_collide,
-                h, &mut substep_contacts, blocks.summaries.as_deref_mut(), &mut nearby, &mut blocks.shapes, gravity);
+                h, &mut substep_contacts, blocks.summaries.as_deref_mut(), &mut nearby, &mut blocks.shapes, gravity, trace);
         }
         if contact_order.len() > 1 {
             solve_dynamic_collisions(
@@ -3038,7 +3044,7 @@ fn run_simulation(
             position::observe(&assemblies);
         }
         swept_trigger_contacts(
-            ctx, &assemblies, &scene, &passive, &mut substep_contacts, &mut blocks,
+            ctx, &assemblies, &scene, &passive, &mut substep_contacts, &mut blocks, h,
         );
     }
 
@@ -3295,12 +3301,14 @@ fn swept_trigger_contacts(
     passive: &Passives<'_>,
     contacts: &mut BTreeSet<(String, String)>,
     blocks: &mut ContactBlocks,
+    h: f64,
 ) {
     let triggers = bodies.iter().any(|b| b.can_touch && !b.can_collide);
     // Equal translations give every moving pair a zero relative sweep.
     // Still test static/passive targets and final overlaps as usual.
     let mut deltas = bodies.iter().filter(|b| b.can_touch).map(|b| sub3(b.pos, b.step_start));
-    let relative_motion = triggers && deltas.next().is_some_and(|first| deltas.any(|d| d != first));
+    let relative_motion = triggers && (bodies.iter().any(spin::traced)
+        || deltas.next().is_some_and(|first| deltas.any(|d| d != first)));
     if !relative_motion && scene.fixed.is_empty() && passive.is_empty() {
         return;
     }
@@ -3309,7 +3317,8 @@ fn swept_trigger_contacts(
         blocks.rebuild(bodies, SimulatedAssembly::swept_bounds);
     }
     for (index, body) in bodies.iter().enumerate() {
-        let moved = body.step_start != body.pos;
+        let rotating=spin::traced(body);
+        let moved = rotating || body.step_start != body.pos;
         if !body.can_touch || (body.can_collide && (!moved
             || (scene.triggers.is_empty() && passive.is_empty())))
         {
@@ -3318,15 +3327,27 @@ fn swept_trigger_contacts(
         let delta = sub3(body.pos, body.step_start);
         for member in body.parts().filter(|m| m.can_touch) {
             let start = swept_member_bounds(body, member);
+            let area=spin::sensor_bounds(body,member).unwrap_or_else(||start.swept(delta));
             if !body.can_collide && relative_motion {
                 // Compare moving triggers in the other body's reference
                 // frame. Crossing the same spot at different times is a miss.
                 let first = if has_solids { 0 } else { index + 1 };
-                for (j, other) in blocks.nearby_from(bodies, start.swept(delta), first) {
+                for (j, other) in blocks.nearby_from(bodies, area, first) {
                     if !other.can_touch || (!other.can_collide && j <= index) {
                         continue;
                     }
                     let relative = sub3(delta, sub3(other.pos, other.step_start));
+                    if rotating || spin::traced(other) {
+                        for target in other.parts().filter(|m|m.can_touch) {
+                            let bounds=spin::sensor_bounds(other,target).unwrap_or_else(||
+                                swept_member_bounds(other,target).swept(sub3(other.pos,other.step_start)));
+                            if area.overlaps(&bounds,TOUCH_MARGIN)
+                                && spin::sensor_pair(body,member,other,target,h) {
+                                insert_ordered_pair(contacts,member.id,target.id);
+                            }
+                        }
+                        continue;
+                    }
                     if relative == [0.; 3] {
                         continue;
                     }
@@ -3343,19 +3364,34 @@ fn swept_trigger_contacts(
                 continue;
             }
             let mut test = |col: &StaticCollider| {
+                if rotating && col.shape & precise::MESH == 0 {
+                    if col.can_touch && area.overlaps(&col.bounds,TOUCH_MARGIN)
+                        && precise::posed(ctx,&col.id,col.shape,col.bounds)
+                            .is_some_and(|p|spin::sensor_fixed(body,member,p)) {
+                        insert_ordered_pair(contacts,member.id,&col.id);
+                    }
+                    return;
+                }
                 if col.can_touch && crosses(start, delta, col.bounds)
                     && precise::fixed_crossing(ctx,scene,precise::sensor(body,member),col,delta) {
                     insert_ordered_pair(contacts, &member.id, &col.id);
                 }
             };
             if body.can_collide {
-                scene.visit_triggers(start.swept(delta), test);
+                scene.visit_triggers(area, test);
             } else {
-                for (_, col) in scene.nearby(start.swept(delta)) {
+                for (_, col) in scene.nearby(area) {
                     test(col);
                 }
             }
-            passive.visit(start.swept(delta), |id, bounds| {
+            passive.visit(area, |id, bounds| {
+                if rotating {
+                    if area.overlaps(&bounds,TOUCH_MARGIN) && precise::stationary(ctx,id)
+                        .is_some_and(|p|spin::sensor_fixed(body,member,p)) {
+                        insert_ordered_pair(contacts,member.id,id);
+                    }
+                    return contacts.len()<MAX_ACTIVE_TOUCHES;
+                }
                 if crosses(start, delta, bounds) && precise::stationary(ctx,id)
                     .is_none_or(|b| precise::crossing(precise::sensor(body,member),b,delta)) {
                     insert_ordered_pair(contacts, &member.id, id);
@@ -8764,6 +8800,84 @@ mod tests {
         "#).exec().unwrap();
         pump_frames(&lua,&ctx,&sched,2,1./60.);
         lua.load("assert(table.concat(hits,',')=='1',table.concat(hits,','))").exec().unwrap();
+    }
+
+    #[test]
+    fn spinning_rebound_traces_both_segments_and_stops_at_wall() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=0
+            local function part(size,pos)
+                local p=Instance.new("Part",workspace)
+                p.Size=size
+                p.Position=Vector3.yAxis*40+pos
+                p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                return p
+            end
+            local beam=part(Vector3.new(12,.25,.25),Vector3.zero)
+            beam.AssemblyLinearVelocity=Vector3.zAxis*240
+            beam.AssemblyAngularVelocity=Vector3.zAxis*math.pi*30
+            local wall=part(Vector3.new(20,20,.25),Vector3.zAxis*2.25)
+            wall.Anchored=true
+            hits={}
+            for i,z in {1,1,3} do
+                local t=if i==1 then math.pi/8 else 3*math.pi/8
+                local trigger=part(Vector3.one*.2,Vector3.new(4*math.cos(t),4*math.sin(t),z))
+                trigger.Anchored=true
+                trigger.CanCollide=false
+                trigger.Touched:Connect(function(p) if p==beam then table.insert(hits,i) end end)
+            end
+            workspace:StepPhysics(1/60,{beam})
+            beam.AssemblyLinearVelocity=Vector3.zero
+            beam.AssemblyAngularVelocity=Vector3.zero
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        lua.load("table.sort(hits) assert(table.concat(hits,',')=='1,2',table.concat(hits,','))").exec().unwrap();
+    }
+
+    #[test]
+    fn rotating_parts_report_only_triggers_on_the_actual_arc() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=0
+            hits={}
+            for i,solid in {true,false} do
+                local center=Vector3.yAxis*(40*i)
+                local function part(offset)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.one*.2
+                    p.Position=center+offset
+                    p.CanCollide=false
+                    return p
+                end
+                local beam=part(Vector3.zero)
+                beam.Size=Vector3.new(12,.25,.25)
+                beam.CanCollide=solid
+                beam.AssemblyAngularVelocity=Vector3.zAxis*math.pi*30
+                local fixed=part(Vector3.new(3,3,0))
+                fixed.Anchored=true
+                local ontime=part(Vector3.new(3,3,-2))
+                ontime.AssemblyLinearVelocity=Vector3.zAxis*240
+                local late=part(Vector3.new(3,3,-3.5))
+                late.AssemblyLinearVelocity=Vector3.zAxis*240
+                local miss=part(Vector3.new(-3,3,0))
+                miss.Anchored=true
+                hits[i]={}
+                beam.Touched:Connect(function(p)
+                    local name=if p==fixed then "fixed" elseif p==ontime then "moving" else "miss"
+                    table.insert(hits[i],name)
+                end)
+                workspace:StepPhysics(1/60,{beam,ontime,late})
+                beam.AssemblyAngularVelocity=Vector3.zero
+            end
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        lua.load(r#"
+            for i,list in hits do
+                table.sort(list)
+                assert(table.concat(list,",")=="fixed,moving",i..": "..table.concat(list,","))
+            end
+        "#).exec().unwrap();
     }
 
     #[test]

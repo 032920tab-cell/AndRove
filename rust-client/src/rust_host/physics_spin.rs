@@ -2,11 +2,142 @@
 use super::*;
 use geometry::PosedPrimitive as Solid;
 
+#[derive(Clone, Copy)]
 struct Flight {
     part: Solid,
     center: [f64; 3],
     linear: [f64; 3],
     angular: [f64; 3],
+}
+
+pub(super) struct ArcStep {
+    start: f64,
+    duration: f64,
+    pos: [f64; 3],
+    rot: [f64; 9],
+    center: [f64; 3],
+    linear: [f64; 3],
+    angular: [f64; 3],
+}
+
+pub(super) fn record(b: &mut SimulatedAssembly, start: f64, duration: f64) {
+    if !b.can_touch
+        || b.humanoid_id.is_some()
+        || (!b.compound() && b.shape == 0)
+        || (dot3(b.ang_vel, b.ang_vel) <= 1e-16 && !traced(b))
+    {
+        return;
+    }
+    let step = ArcStep {
+        start,
+        duration,
+        pos: b.pos,
+        rot: b.rot,
+        center: b.center(),
+        linear: b.lin_vel,
+        angular: b.ang_vel,
+    };
+    b.arcs.get_or_insert_with(Default::default).push(step);
+}
+
+pub(super) fn traced(b: &SimulatedAssembly) -> bool {
+    b.arcs.as_ref().is_some_and(|steps| !steps.is_empty())
+}
+
+impl ArcStep {
+    fn flight(&self, m: MemberView<'_>) -> Flight {
+        let (position, rotation) = compose_frame(self.pos, self.rot, *m.rel_pos, *m.rel_rot);
+        Flight {
+            part: Solid {
+                position,
+                rotation,
+                size: scale3(m.half_size, 2.),
+                shape: m.shape as i64,
+            },
+            center: self.center,
+            linear: self.linear,
+            angular: self.angular,
+        }
+    }
+}
+
+pub(super) fn sensor_bounds(b: &SimulatedAssembly, m: MemberView<'_>) -> Option<Aabb3> {
+    let mut areas = b.arcs.as_ref()?.iter().map(|s| {
+        let f = s.flight(m);
+        let margin = f.speed_bound() * s.duration;
+        let ext = world_extents(&f.part.rotation, m.half_size);
+        Aabb3::from_center_extents(f.part.position, ext.map(|x| x + margin))
+            .swept(scale3(f.linear, s.duration))
+    });
+    let mut area = areas.next()?;
+    for next in areas {
+        area.include(next);
+    }
+    Some(area)
+}
+
+pub(super) fn sensor_fixed(b: &SimulatedAssembly, m: MemberView<'_>, part: Solid) -> bool {
+    let fixed = Flight {
+        part,
+        center: part.position,
+        linear: [0.; 3],
+        angular: [0.; 3],
+    };
+    b.arcs.as_ref().is_some_and(|steps| {
+        steps
+            .iter()
+            .any(|s| matches!(cast(s.flight(m), fixed, s.duration), Ok(Some(_))))
+    })
+}
+
+pub(super) fn sensor_pair(
+    a: &SimulatedAssembly,
+    m: MemberView<'_>,
+    b: &SimulatedAssembly,
+    n: MemberView<'_>,
+    h: f64,
+) -> bool {
+    // Intersect time intervals, not just spatial paths.
+    let straight = |body: &SimulatedAssembly, member: MemberView<'_>| {
+        let part = precise::sensor(body, member);
+        Flight {
+            part,
+            center: part.position,
+            linear: scale3(sub3(body.pos, body.step_start), 1. / h),
+            angular: [0.; 3],
+        }
+    };
+    let left = a.arcs.as_ref().map_or(&[][..], |v| v.as_slice());
+    let right = b.arcs.as_ref().map_or(&[][..], |v| v.as_slice());
+    let (mut i, mut j) = (0, 0);
+    while i < left.len().max(1) && j < right.len().max(1) {
+        let (x, y) = (left.get(i), right.get(j));
+        let end_x = x.map_or(h, |s| s.start + s.duration);
+        let end_y = y.map_or(h, |s| s.start + s.duration);
+        let start = x.map_or(0., |s| s.start).max(y.map_or(0., |s| s.start));
+        let dt = end_x.min(end_y) - start;
+        if dt > 0. {
+            let at = |s: Option<&ArcStep>, body: &SimulatedAssembly, member: MemberView<'_>| {
+                let f = s.map_or_else(|| straight(body, member), |s| s.flight(member));
+                let t = start - s.map_or(0., |s| s.start);
+                Flight {
+                    part: f.pose(t),
+                    center: f.pivot(t),
+                    ..f
+                }
+            };
+            if matches!(cast(at(x, a, m), at(y, b, n), dt), Ok(Some(_))) {
+                return true;
+            }
+        }
+        if end_x <= end_y {
+            i += 1;
+        }
+        if end_y <= end_x {
+            j += 1;
+        }
+    }
+    false
 }
 
 impl Flight {

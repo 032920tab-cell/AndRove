@@ -33,6 +33,15 @@ impl SimulatedAssembly {
     }
 
     pub(super) fn swept_bounds(&self) -> Aabb3 {
+        if super::spin::traced(self) {
+            let mut total = self.contact_bounds();
+            for m in self.parts().filter(|m| m.can_touch) {
+                if let Some(area) = super::spin::sensor_bounds(self, m) {
+                    total.include(area);
+                }
+            }
+            return total;
+        }
         // A welded sensor can be far from its assembly root.
         let mut bounds = Aabb3::from_center_extents(self.step_start, self.step_extents);
         if !self.members.is_empty() {
@@ -117,6 +126,7 @@ mod tests {
             character_id: None,
             humanoid_id: None,
             step_start: pos,
+            arcs: None,
             step_extents: [1.; 3],
             pos,
             rot: IDENTITY_ROT,
@@ -152,11 +162,13 @@ mod tests {
             blocks.rebuild(&rows, |b| *b);
             for (i, &area) in rows.iter().enumerate() {
                 for first in [0, i + 1, rows.len()] {
-                    let hits = blocks.nearby_from(&rows, area, first)
+                    let hits = blocks
+                        .nearby_from(&rows, area, first)
                         .filter_map(|(j, b)| b.overlaps(&area, TOUCH_MARGIN).then_some(j))
                         .collect::<Vec<_>>();
                     let all = (first..rows.len())
-                        .filter(|&j| rows[j].overlaps(&area, TOUCH_MARGIN)).collect::<Vec<_>>();
+                        .filter(|&j| rows[j].overlaps(&area, TOUCH_MARGIN))
+                        .collect::<Vec<_>>();
                     assert_eq!(hits, all, "count={count} first={first} i={i}");
                 }
             }
@@ -268,6 +280,7 @@ mod tests {
                 &Passives::default(),
                 &mut crossings,
                 &mut blocks,
+                1. / 60.,
             );
             assert!(!contacts.is_empty() && !crossings.is_empty());
             assert!(crossings.iter().any(|(a, _)| a.starts_with("extended-")));
