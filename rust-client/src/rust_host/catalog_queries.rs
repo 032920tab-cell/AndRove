@@ -347,73 +347,60 @@ fn relationships(lua: &Lua, ctx: &WorldRef, args: MultiValue, kind: &'static str
     if !(0..=i32::MAX as i64).contains(&start) {
         return Err(err("Invalid group page"));
     }
-    if has_topic(ctx, kind) {
-        return ready(lua, session(ctx, kind, group).unwrap_or_else(|| json!([])));
-    }
-    let url=format!("https://groups.roblox.com/v1/groups/{group}/relationships/{kind}?StartRowIndex={start}&MaxRows=50");
-    Ok(Start::Fetch(
-        Request::Get(url),
-        Rc::new(move |lua, v| {
+    let source = args.get(2).and_then(Value::as_string).map(|v| v.to_str()).transpose()?;
+    let parse = move |lua: &Lua, v: &Json, source: &str| -> Result<MultiValue> {
+        let sparse = v.is_array() && source != "web" && start == 0;
+        let rows = if sparse {
+            v.as_array().unwrap()
+        } else {
             if v["groupId"].as_i64() != Some(group)
-                || !v["relationshipType"]
-                    .as_str()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(kind))
+                || !v["relationshipType"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(kind))
             {
                 return Err(err("Unexpected group relationship"));
             }
-            let rows = v["relatedGroups"]
-                .as_array()
-                .filter(|a| a.len() <= 50)
-                .ok_or_else(|| err("Invalid groups"))?;
-            let out = lua.create_table_with_capacity(rows.len(), 0)?;
-            for row in rows {
-                let id = row["id"]
-                    .as_i64()
-                    .filter(|n| *n > 0)
-                    .ok_or_else(|| err("Invalid group id"))?;
-                let info = lua.create_table_with_capacity(0, 6)?;
-                info.raw_set("Id", id)?;
-                info.raw_set(
-                    "Name",
-                    row["name"]
-                        .as_str()
-                        .ok_or_else(|| err("Missing group name"))?,
-                )?;
-                info.raw_set(
-                    "Description",
-                    row["description"].as_str().unwrap_or_default(),
-                )?;
-                info.raw_set("EmblemUrl", row["emblemUrl"].as_str().unwrap_or_default())?;
-                if let (Some(owner), Some(name)) = (
-                    row["owner"]["userId"].as_i64(),
-                    row["owner"]["username"].as_str(),
-                ) {
-                    let user = lua.create_table_with_capacity(0, 2)?;
-                    user.raw_set("Name", name)?;
-                    user.raw_set("Id", owner)?;
-                    info.raw_set("Owner", user)?;
-                }
-                // Do not issue up to 50 additional queries just to fill in
-                // roles omitted from the public relationships response.
-                let roles = if row["roles"].is_array() {
-                    convert(lua, &row["roles"], 0)?
-                } else {
-                    Value::Table(lua.create_table()?)
-                };
-                info.raw_set("Roles", roles)?;
-                out.raw_push(info)?;
-            }
-            let next = match &v["nextRowIndex"] {
-                Json::Null => Value::Nil,
-                n => Value::Integer(
-                    n.as_i64()
-                        .filter(|&i| !rows.is_empty() && i > start && i <= i32::MAX as i64)
-                        .ok_or_else(|| err("Invalid group cursor"))?,
-                ),
-            };
-            Ok(values(vec![Value::Table(out), next]))
-        }),
-    ))
+            v["relatedGroups"].as_array().filter(|a| a.len() <= 50)
+                .ok_or_else(|| err("Invalid groups"))?
+        };
+        let out = lua.create_table_with_capacity(rows.len(), 0)?;
+        for row in rows {
+            let id = row.get("Id").or_else(|| row.get("id")).and_then(Json::as_i64)
+                .filter(|n| *n > 0).ok_or_else(|| err("Invalid group id"))?;
+            out.raw_push(crate::rust_host::services::social_records::group_row(lua, id, row, sparse)?)?;
+        }
+        let next = match v.get("nextRowIndex") {
+            None | Some(Json::Null) => Value::Nil,
+            Some(n) => Value::Integer(n.as_i64()
+                .filter(|&i| !rows.is_empty() && i > start && i <= i32::MAX as i64)
+                .ok_or_else(|| err("Invalid group cursor"))?),
+        };
+        Ok(values(vec![Value::Table(out), next, Value::String(lua.create_string(source)?)]))
+    };
+    // Pin a cursor to its original source even if the client data changes.
+    if source.as_deref() == Some("snapshot") || (source.is_none() && has_topic(ctx, kind)) {
+        let key = group.to_string();
+        let offset = start.to_string();
+        let w = ctx.borrow();
+        let entry = &w.snapshot["client_api"][kind][&key];
+        let page = entry.get(&offset).unwrap_or(entry);
+        if page.is_null() && start == 0 {
+            return ready(lua, json!([]));
+        }
+        return Ok(Start::Ready(parse(lua, page, "snapshot")?));
+    }
+    if source.as_deref() != Some("web") {
+        let key = group.to_string();
+        let lookup = crate::rust_host::client_data::lookup;
+        let page = lookup(lua, kind, Some(&key), Some(&start.to_string()))
+            .or_else(|| if start == 0 { lookup(lua, kind, Some(&key), None) } else { None });
+        if let Some(v) = page {
+            return Ok(Start::Ready(parse(lua, &v, "host")?));
+        }
+        if start != 0 {
+            return Err(err("Group relationship page unavailable"));
+        }
+    }
+    let url=format!("https://groups.roblox.com/v1/groups/{group}/relationships/{kind}?StartRowIndex={start}&MaxRows=50");
+    Ok(Start::Fetch(Request::Get(url), Rc::new(move |lua, v| parse(lua, v, "web"))))
 }
 
 pub(super) fn asset_recommendations(

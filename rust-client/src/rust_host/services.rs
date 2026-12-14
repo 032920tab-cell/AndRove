@@ -7827,7 +7827,7 @@ fn marketplace_service_readonly_setter(
 }
 
 #[path = "social_records.rs"]
-mod social_records;
+pub(super) mod social_records;
 
 fn badge_service_method(
     lua: &Lua,

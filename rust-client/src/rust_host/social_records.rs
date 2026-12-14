@@ -70,16 +70,22 @@ pub(super) fn badge(lua: &Lua, ctx: &WorldRef, id: i64) -> Result<Table> {
 
 pub(super) fn group(lua: &Lua, ctx: &WorldRef, id: i64) -> Result<Table> {
     let v = record(lua, ctx, "groupInfo", id)?;
+    group_row(lua, id, &v, false)
+}
+
+pub(in crate::rust_host) fn group_row(lua: &Lua, id: i64, v: &Json, sparse: bool) -> Result<Table> {
     let t = lua.create_table_with_capacity(0, 6)?;
     t.raw_set("Id", id)?;
-    t.raw_set("Name", text(&v, "Name", "name")?)?;
+    if !sparse || v.get("Name").or_else(|| v.get("name")).is_some() {
+        t.raw_set("Name", text(v, "Name", "name")?)?;
+    }
     t.raw_set(
         "Description",
-        text(&v, "Description", "description").unwrap_or_default(),
+        text(v, "Description", "description").unwrap_or_default(),
     )?;
     t.raw_set(
         "EmblemUrl",
-        text(&v, "EmblemUrl", "emblemUrl").unwrap_or_default(),
+        text(v, "EmblemUrl", "emblemUrl").unwrap_or_default(),
     )?;
     if let Some(o) = v
         .get("Owner")
@@ -105,7 +111,7 @@ pub(super) fn group(lua: &Lua, ctx: &WorldRef, id: i64) -> Result<Table> {
         .into_iter()
         .flatten()
     {
-        if r["isPublic"] == false {
+        if r["isPublic"] == false || r["IsPublic"] == false {
             continue;
         }
         let Some(rank) = r

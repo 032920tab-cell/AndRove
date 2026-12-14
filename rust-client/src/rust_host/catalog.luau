@@ -295,7 +295,12 @@ end
 function M.reader(name,fetch)
     if name=="GetAlliesAsync" or name=="GetEnemiesAsync" then
         return function(o,id)
-            local function get(start) return fetch(o,id,start) end
+            local pageSource
+            local function get(start)
+                local items,cursor,source=fetch(o,id,start,pageSource)
+                pageSource=source
+                return items,cursor
+            end
             local groups,cursor=get(0)
             return pages("StandardPages",groups,50,get,cursor)
         end

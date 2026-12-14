@@ -17,6 +17,8 @@ pub trait Provider: 'static {
     /// take the object ID; `groupRoles` takes a user ID and returns the
     /// groups/roles response (`data` array). `badges` takes user ID and
     /// badge ID as key/subkey and returns a bool or Unix award timestamp.
+    /// `allies` and `enemies` take the group ID and a decimal start index
+    /// for a relatedGroups page, or just the group ID for a full array.
     fn lookup(&self, query: Query<'_>) -> Option<Value>;
 }
 struct Installed(Box<dyn Provider>);
@@ -49,6 +51,8 @@ pub(super) fn lookup(
         | "badgeInfo"
         | "groupInfo"
         | "groupRoles"
+        | "allies"
+        | "enemies"
         | "playable"
         | "startPlaces"
         | "canPromptOptIn"

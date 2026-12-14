@@ -54,6 +54,43 @@ impl headless_luau::rust_host::client_data::Provider for LocalCatalog {
 }
 
 #[test]
+fn relationship_pages_keep_source_and_retry_missing_host_rows() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    let mut data = json!({
+        "allies":{"8":{"0":{"groupId":8,"relationshipType":"Allies","nextRowIndex":7,
+            "relatedGroups":[{"id":21,"name":"Studio","owner":{"userId":4,"username":"Test","extra":1},
+            "roles":[{"rank":5,"name":"Artist"},{"rank":8,"name":"Hidden","isPublic":false}]}]}}},
+        "enemies":{"8":[{"Id":9,"Name":"Other","Owner":null,"internal":true}]}
+    });
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(data.clone())))).unwrap();
+    run(&mut vm, r#"
+        local g=game:GetService("GroupService")
+        sides=g:GetAlliesAsync(8)
+        local t=sides:GetCurrentPage()[1]
+        assert(not sides.IsFinished and t.Id==21 and t.Owner.Id==4 and t.Owner.extra==nil)
+        assert(#t.Roles==1 and t.Roles[1].Rank==5)
+        t.Owner.Id=99
+        t.Roles[1].Name="Changed"
+        assert(not pcall(sides.AdvanceToNextPageAsync,sides))
+        local original=sides:GetCurrentPage()[1]
+        assert(original.Owner.Id==4 and original.Roles[1].Name=="Artist")
+        local e=g:GetEnemiesAsync(8)
+        assert(e.IsFinished and e:GetCurrentPage()[1].Name=="Other")
+        assert(e:GetCurrentPage()[1].internal==nil)
+    "#);
+    vm.patch_client_data(json!({"allies":{"8":[{"Id":100,"Name":"New"}]}})).unwrap();
+    data["allies"]["8"]["7"] = json!({"groupId":8,"relationshipType":"Allies",
+        "relatedGroups":[{"id":22,"name":"Last","owner":null}]});
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(data)))).unwrap();
+    run(&mut vm,r#"
+        sides:AdvanceToNextPageAsync()
+        assert(sides.IsFinished and sides:GetCurrentPage()[1].Id==22)
+        local newer=game:GetService("GroupService"):GetAlliesAsync(8)
+        assert(newer.IsFinished and newer:GetCurrentPage()[1].Id==100)
+    "#);
+}
+
+#[test]
 fn group_and_badge_records_agree_across_service_and_player_methods() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     let data = json!({
