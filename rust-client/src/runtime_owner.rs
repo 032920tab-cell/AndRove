@@ -160,6 +160,31 @@ impl Runtime {
     pub fn call(&mut self, command: Value) -> Result<Value, String> {
         self.call_inner(command, ReplyMode::Full, None)
     }
+    /// Install or remove an in-process CaptureService review queue on the
+    /// root client. Does not grant access to the gallery. Reconfiguration
+    /// cancels outstanding requests; not exposed as a script command.
+    #[cfg(feature = "rust-host")]
+    pub fn set_capture_review(&mut self, enabled: bool) -> Result<(), String> {
+        use crate::rust_host::capture_host;
+        self.with_host_world(|lua, world| {
+            if enabled {
+                capture_host::enable(lua, world);
+            } else {
+                capture_host::disable(lua);
+            }
+            Ok(())
+        })?.ok_or_else(|| "Client closed".to_owned())
+    }
+
+    /// Drain one saved game preview for host review. The host is responsible
+    /// for user consent and reporting the outcome. No network I/O is performed.
+    #[cfg(feature = "rust-host")]
+    pub fn take_capture_review(&mut self) -> Result<Option<crate::rust_host::capture_host::Request>, String> {
+        self.with_host_world(|lua, _| {
+            crate::rust_host::capture_host::take(lua).map_err(|e| e.to_string())
+        })?.ok_or_else(|| "Client closed".to_owned())
+    }
+
     pub fn call_with_shared_world(
         &mut self,
         command: Value,
