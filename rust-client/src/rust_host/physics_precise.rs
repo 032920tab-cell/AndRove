@@ -204,12 +204,12 @@ pub(super) fn dynamic(a: &SimulatedAssembly, b: &SimulatedAssembly) -> bool {
 pub(super) fn fixed_cast(
     ctx: &world::WorldRef,
     scene: &Scene,
-    body: &SimulatedAssembly,
+    body: &Solid,
     col: &StaticCollider,
     dir: [f64; 3],
     distance: f64,
 ) -> Option<(f64, summaries::Face, f64)> {
-    let mut solid = moving(body);
+    let mut solid = *body;
     let mesh = scene.mesh(ctx, col);
     let target = if mesh.is_none() {
         Some(posed(ctx, &col.id, col.shape, col.bounds)?)
@@ -225,7 +225,7 @@ pub(super) fn fixed_cast(
         }
         if body.shape == 2
             && other.shape == 2
-            && len3(cross3(col0(&body.rot), col0(&other.rotation))) < 1e-7
+            && len3(cross3(col0(&body.rotation), col0(&other.rotation))) < 1e-7
         {
             return drum::fixed_parallel(body, other, dir, distance);
         }
@@ -235,10 +235,11 @@ pub(super) fn fixed_cast(
             }
         }
         if body.shape == 0 && other.shape <= 4 {
-            let (d, normal, depth) = round::cast_simple(body, other, dir, distance)?;
-            let [x, y, z] = body.collision_half();
+            let [x, y, z] = scale3(body.size, 0.5);
+            let (d, normal, depth) =
+                round::cast_sphere(body.position, x.min(y).min(z), other, dir, distance)?;
             let point = sub3(
-                add3(body.pos, scale3(dir, d)),
+                add3(body.position, scale3(dir, d)),
                 scale3(normal, x.min(y).min(z) - depth),
             );
             return Some((
@@ -263,7 +264,7 @@ pub(super) fn fixed_cast(
     // A convex cast starting on the boundary can return a zero normal.
     // Retry from behind the contact to distinguish sliding from impact.
     for retreat in [0., 1e-3, 0.05, 0.35] {
-        solid.position = sub3(body.pos, scale3(dir, retreat));
+        solid.position = sub3(body.position, scale3(dir, retreat));
         match cast(&solid, distance + retreat) {
             Ok(Some((d, point, n))) if n != [0.; 3] => {
                 let travel = d - retreat;

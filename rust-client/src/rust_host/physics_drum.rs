@@ -166,7 +166,9 @@ pub(super) fn mixed_contact(
     }
     if b.shape != 2 {
         let dir = normalize3(sub3(b.center(), a.pos));
-        if let Some((_, mut face, depth)) = fixed_face(a, &precise::piece(b, 0), dir, 1e-7) {
+        if let Some((_, mut face, depth)) =
+            fixed_face(&precise::piece(a, 0), &precise::piece(b, 0), dir, 1e-7)
+        {
             face.point = sub3(face.point, scale3(face.normal, depth * 0.5));
             return Some((face, depth));
         }
@@ -221,9 +223,19 @@ pub(super) fn mixed_impact(
     }
     let dir = scale3(v, 1. / speed);
     let face = if a.shape == 2 && b.shape != 2 {
-        fixed_face(a, &precise::piece(b, 0), dir, speed * limit)
+        fixed_face(
+            &precise::piece(a, 0),
+            &precise::piece(b, 0),
+            dir,
+            speed * limit,
+        )
     } else if b.shape == 2 && a.shape != 2 {
-        fixed_face(b, &precise::piece(a, 0), scale3(dir, -1.), speed * limit)
+        fixed_face(
+            &precise::piece(b, 0),
+            &precise::piece(a, 0),
+            scale3(dir, -1.),
+            speed * limit,
+        )
     } else {
         None
     };
@@ -305,29 +317,30 @@ pub(super) fn contact(
     a: &SimulatedAssembly,
     b: &SimulatedAssembly,
 ) -> Option<(summaries::Face, f64)> {
-    parallel_contact(a, a.pos, b.pos, dimensions(b))
+    parallel_contact(&precise::piece(a, 0), a.pos, b.pos, dimensions(b))
 }
 
 pub(super) fn fixed_parallel(
-    a: &SimulatedAssembly,
+    a: &geometry::PosedPrimitive,
     b: &geometry::PosedPrimitive,
     dir: V,
     limit: f64,
 ) -> Option<(f64, summaries::Face, f64)> {
-    let axis = normalize3(col0(&a.rot));
+    let axis = normalize3(col0(&a.rotation));
     let size = (b.size[0] * 0.5, b.size[1].min(b.size[2]) * 0.5);
     let d = parallel_time(
         axis,
-        dimensions(a),
+        (a.size[0] * 0.5, a.size[1].min(a.size[2]) * 0.5),
         size,
-        sub3(a.pos, b.position),
+        sub3(a.position, b.position),
         dir,
         limit,
     )
     .unwrap_or(0.);
     // A sweep beginning inside has no entry time. Resolve its current
     // penetration only if the body is moving deeper into the obstacle.
-    let (mut face, depth) = parallel_contact(a, add3(a.pos, scale3(dir, d)), b.position, size)?;
+    let (mut face, depth) =
+        parallel_contact(a, add3(a.position, scale3(dir, d)), b.position, size)?;
     if dot3(dir, face.normal) >= -1e-7 {
         return None;
     }
@@ -386,13 +399,13 @@ fn cap_lens_is_symmetric_and_stable_near_tangency() {
 }
 
 fn parallel_contact(
-    a: &SimulatedAssembly,
+    a: &geometry::PosedPrimitive,
     pos: V,
     target: V,
     (hb, rb): (f64, f64),
 ) -> Option<(summaries::Face, f64)> {
-    let axis = normalize3(col0(&a.rot));
-    let (ha, ra) = dimensions(a);
+    let axis = normalize3(col0(&a.rotation));
+    let (ha, ra) = (a.size[0] * 0.5, a.size[1].min(a.size[2]) * 0.5);
     let delta = sub3(pos, target);
     let x = dot3(delta, axis);
     let radial = sub3(delta, scale3(axis, x));
@@ -411,7 +424,7 @@ fn parallel_contact(
         let n = if len > 1e-10 {
             scale3(radial, 1. / len)
         } else {
-            col1(&a.rot)
+            col1(&a.rotation)
         };
         let offset = ((-ha).max(-x - hb) + ha.min(-x + hb)) * 0.5;
         let p = add3(sub3(pos, scale3(n, ra - dr * 0.5)), scale3(axis, offset));
@@ -431,20 +444,20 @@ fn parallel_contact(
 // On a broad flat face, use the center of the supporting line or disc,
 // not an arbitrary extreme vertex from a convex distance query.
 pub(super) fn fixed_face(
-    body: &SimulatedAssembly,
+    body: &geometry::PosedPrimitive,
     other: &geometry::PosedPrimitive,
     dir: V,
     limit: f64,
 ) -> Option<(f64, summaries::Face, f64)> {
-    let (half, r) = dimensions(body);
-    let axis = normalize3(col0(&body.rot));
+    let (half, r) = (body.size[0] * 0.5, body.size[1].min(body.size[2]) * 0.5);
+    let axis = normalize3(col0(&body.rotation));
     if matches!(other.shape, 3 | 4) {
-        return poly::drum_face(body.pos, axis, half, r, other, dir, limit);
+        return poly::drum_face(body.position, axis, half, r, other, dir, limit);
     }
     let rot = &other.rotation;
     let axes = [col0(rot), col1(rot), [rot[2], rot[5], rot[8]]];
     'side: for (k, &side) in axes.iter().enumerate() {
-        let x = dot3(sub3(body.pos, other.position), side);
+        let x = dot3(sub3(body.position, other.position), side);
         let n = scale3(side, x.signum());
         let closing = -dot3(dir, n);
         if closing <= 1e-8 {
@@ -458,7 +471,7 @@ pub(super) fn fixed_face(
         }
         let depth = (-gap).max(0.);
         let point = add3(
-            sub3(add3(body.pos, scale3(dir, d)), support),
+            sub3(add3(body.position, scale3(dir, d)), support),
             scale3(n, depth),
         );
         let local = mul_mat_vec(&transpose_mat(rot), sub3(point, other.position));
@@ -479,7 +492,7 @@ pub(super) fn fixed_face(
             partial |= excess + span > 1e-8;
         }
         if partial {
-            return poly::drum_face(body.pos, axis, half, r, other, dir, limit);
+            return poly::drum_face(body.position, axis, half, r, other, dir, limit);
         }
         return Some((
             d,

@@ -337,28 +337,35 @@ impl Sweep {
             if event < budget && !colliders.is_empty() {
                 for &(i, _) in &self.rows {
                     let body = &bodies[i];
-                    if body.compound() {
-                        continue;
-                    }
                     let speed = len3(body.lin_vel);
                     if speed * dt < 1e-9 {
                         continue;
                     }
                     let dir = scale3(body.lin_vel, 1. / speed);
-                    let bounds = body.contact_bounds().swept(scale3(body.lin_vel, dt));
-                    for (_, col) in colliders.nearby(bounds) {
-                        if !eligible(body, col, bounds, ignore.get(body.root_id.as_ref())) {
-                            continue;
-                        }
-                        if let Some((d, _, _)) =
-                            precise::fixed_cast(ctx, colliders.scene, body, col, dir, speed * dt)
-                        {
-                            // Let the fixed solver handle zero-time contacts
-                            // without stalling all the other flights.
-                            let t = (d / speed).max(1e-9);
-                            if t < dt {
-                                dt = t;
-                                redirected = true;
+                    if body.compound() && !swept_members(body, remaining) {
+                        continue;
+                    }
+                    for (member, _, part, area) in solids(body) {
+                        let bounds = area.swept(scale3(body.lin_vel, dt));
+                        for (_, col) in colliders.nearby(bounds) {
+                            if !eligible(body, col, bounds, ignore.get(member)) {
+                                continue;
+                            }
+                            if let Some((d, _, _)) = precise::fixed_cast(
+                                ctx,
+                                colliders.scene,
+                                &part,
+                                col,
+                                dir,
+                                speed * dt,
+                            ) {
+                                // Let the fixed solver handle zero-time contacts
+                                // without stalling all the other flights.
+                                let t = (d / speed).max(1e-9);
+                                if t < dt {
+                                    dt = t;
+                                    redirected = true;
+                                }
                             }
                         }
                     }
@@ -369,7 +376,7 @@ impl Sweep {
                     let body = &mut bodies[i];
                     if colliders.is_empty() {
                         body.pos = add3(body.pos, scale3(body.lin_vel, dt));
-                    } else if body.compound() || (body.shape == 1 && !swept_box(body, remaining)) {
+                    } else if !swept_fixed(body, remaining) {
                         integrate_assembly(
                             ctx,
                             nearby,
@@ -474,6 +481,60 @@ fn eligible(
         && !excluded.is_some_and(|ids| ids.contains(col.id.as_ref()))
 }
 
+// The axis solver already clips slow travel and maintains sleeping supports.
+// Switch to timed impacts when a member can cross its thickness in one step.
+fn swept_members(body: &SimulatedAssembly, h: f64) -> bool {
+    let travel2 = dot3(body.lin_vel, body.lin_vel) * h * h;
+    body.members.iter().any(|m| {
+        m.can_collide
+            && m.half_size
+                .iter()
+                .any(|s| travel2 >= 4. * s.max(0.05).powi(2))
+    })
+}
+
+fn solids(
+    body: &SimulatedAssembly,
+) -> impl Iterator<Item = (&str, bool, geometry::PosedPrimitive, Aabb3)> {
+    let loose = body.members.is_empty().then(|| {
+        (
+            body.root_id.as_ref(),
+            body.can_touch,
+            precise::piece(body, 0),
+            body.contact_bounds(),
+        )
+    });
+    loose.into_iter().chain(
+        body.members
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.can_collide)
+            .map(move |(index, m)| {
+                let part = precise::piece(body, index);
+                let half = scale3(part.size, 0.5);
+                let ext = if part.shape == 0 {
+                    [half[0].min(half[1]).min(half[2]); 3]
+                } else {
+                    world_extents(&part.rotation, half)
+                };
+                (
+                    m.id.as_ref(),
+                    m.can_touch,
+                    part,
+                    Aabb3::from_center_extents(part.position, ext),
+                )
+            }),
+    )
+}
+
+pub(super) fn swept_fixed(body: &SimulatedAssembly, h: f64) -> bool {
+    if body.compound() {
+        swept_members(body, h)
+    } else {
+        matches!(body.shape, 0 | 2 | 3 | 4) || swept_box(body, h)
+    }
+}
+
 pub(super) fn swept_box(body: &SimulatedAssembly, h: f64) -> bool {
     body.shape == 1
         && (body.rot != IDENTITY_ROT
@@ -491,10 +552,9 @@ pub(super) fn advance(
     contacts: &mut BTreeSet<(String, String)>,
     mut summaries: Option<&mut summaries::Frame>,
 ) {
-    if body.shape == 0 {
+    if body.shape == 0 && !body.compound() {
         body.step_extents = [radius(body); 3];
     }
-    let excluded = ignore.get(body.root_id.as_ref());
     // Bound the work for a ball trapped between simultaneous contacts.
     for _ in 0..6 {
         let speed = len3(body.lin_vel);
@@ -504,42 +564,47 @@ pub(super) fn advance(
         }
         let dir = scale3(body.lin_vel, 1. / speed);
         let path = scale3(body.lin_vel, remaining);
-        let bounds = body.contact_bounds().swept(path);
         let mark = summaries.as_deref().map_or(0, summaries::Frame::mark);
         let mut hits = SweepContacts::default();
         let mut best = distance;
         let mut selected: Option<(usize, summaries::Face, f64)> = None;
-        for (index, col) in colliders.nearby(bounds) {
-            if !eligible(body, col, bounds, excluded) {
-                continue;
-            }
-            let Some((d, face, depth)) =
-                precise::fixed_cast(ctx, colliders.scene, body, col, dir, best)
-            else {
-                continue;
-            };
-            if d > best + 1e-7 {
-                continue;
-            }
-            let closer = d < best - 1e-7;
-            hits.consider(&body.root_id, body.can_touch, col, closer);
-            if let Some(frame) = summaries.as_deref_mut() {
-                if closer {
-                    frame.rollback(mark);
-                }
-                frame.fixed(&body.root_id, summaries::Motion::of(body), col, face);
-            }
-            // Adjacent coplanar tiles form a single support patch. Taking
-            // just one tile's centroid tips a balanced crate at a seam.
-            if let Some((_, patch, _)) = &mut selected {
-                if !closer && patch.merge_support(face) {
-                    best = best.min(d);
+        let mut struck = body.root_id.as_ref();
+        for (member, touch, part, area) in solids(body) {
+            let bounds = area.swept(path);
+            let excluded = ignore.get(member);
+            for (index, col) in colliders.nearby(bounds) {
+                if !eligible(body, col, bounds, excluded) {
                     continue;
                 }
-            }
-            if selected.is_none() || d < best {
-                best = d;
-                selected = Some((index, face, depth));
+                let Some((d, face, depth)) =
+                    precise::fixed_cast(ctx, colliders.scene, &part, col, dir, best)
+                else {
+                    continue;
+                };
+                if d > best + 1e-7 {
+                    continue;
+                }
+                let closer = d < best - 1e-7;
+                hits.consider(member, touch, col, closer);
+                if let Some(frame) = summaries.as_deref_mut() {
+                    if closer {
+                        frame.rollback(mark);
+                    }
+                    frame.fixed(member, summaries::Motion::of(body), col, face);
+                }
+                // Adjacent coplanar tiles form a single support patch. Taking
+                // just one tile's centroid tips a balanced crate at a seam.
+                if let Some((_, patch, _)) = &mut selected {
+                    if !closer && patch.merge_support(face) {
+                        best = best.min(d);
+                        continue;
+                    }
+                }
+                if selected.is_none() || d < best {
+                    best = d;
+                    selected = Some((index, face, depth));
+                    struck = member;
+                }
             }
         }
         hits.finish(contacts);
@@ -549,10 +614,15 @@ pub(super) fn advance(
         };
         let n = face.normal;
         let point = face.point;
+        let material = if body.compound() {
+            read_surface_props(ctx, struck)
+        } else {
+            body.surface
+        };
         body.pos = add3(add3(body.pos, scale3(dir, best)), scale3(n, depth));
         remaining = (remaining - best.max(0.) / speed).max(0.);
         let col = colliders.get(index);
-        let (mu, bounce) = combine_surface_props(body.surface, col.surface(surfaces));
+        let (mu, bounce) = combine_surface_props(material, col.surface(surfaces));
         let surface = summaries::Motion::fixed(ctx, col).at(point);
         if body.shape >= 3 {
             body.ensure_inertia(ctx);

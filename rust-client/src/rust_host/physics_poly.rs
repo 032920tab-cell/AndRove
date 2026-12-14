@@ -295,18 +295,18 @@ pub(super) fn members(
 }
 
 pub(super) fn fixed(
-    a: &SimulatedAssembly,
+    a: &geometry::PosedPrimitive,
     b: &geometry::PosedPrimitive,
     dir: V,
     limit: f64,
 ) -> Option<(f64, summaries::Face, f64)> {
     let target = Hull::from_frame(b.shape as u8, b.rotation, scale3(b.size, 0.5));
     let (d, mut face, depth) = sweep(
-        &Hull::new(a),
+        &Hull::from_frame(a.shape as u8, a.rotation, scale3(a.size, 0.5)),
         &target,
-        a.pos,
+        a.position,
         dir,
-        sub3(a.pos, b.position),
+        sub3(a.position, b.position),
         dir,
         limit,
     )?;

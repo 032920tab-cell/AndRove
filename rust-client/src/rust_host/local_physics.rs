@@ -3522,7 +3522,7 @@ fn integrate_assembly(
         return;
     }
 
-    if (matches!(asm.shape,0|2|3|4) || round::swept_box(asm,h)) && asm.members.is_empty() && asm.humanoid_id.is_none() {
+    if asm.humanoid_id.is_none() && round::swept_fixed(asm,h) {
         asm.grounded = false;
         return round::advance(ctx, asm, colliders, surface_rows, no_collide, h, substep_contacts, summaries);
     }
@@ -8196,6 +8196,78 @@ mod tests {
             drop(0,true)
             drop(2,false)
         "#).exec().unwrap()
+    }
+
+    #[test]
+    fn fast_welded_boxes_follow_anchored_ramp_normal() {
+        let (lua, _world, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local props=PhysicalProperties.new(1,0,1)
+            local ramp=Instance.new("WedgePart",workspace)
+            ramp.Anchored=true
+            ramp.Size=Vector3.one*20
+            ramp.Position=Vector3.yAxis*50
+            ramp.CustomPhysicalProperties=props
+            local n=Vector3.new(0,1,-1).Unit
+            local function box(x)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one
+                p.CustomPhysicalProperties=props
+                local center=ramp.Position+Vector3.xAxis*x
+                p.CFrame=CFrame.lookAt(center+n*6,center)
+                return p
+            end
+            local a,b=box(-2),box(2)
+            local weld=Instance.new("WeldConstraint",a)
+            weld.Part0=a;weld.Part1=b
+            a.AssemblyLinearVelocity=-720*n
+            workspace:StepPhysics(1/60,{a})
+            assert((a.AssemblyLinearVelocity-720*n).Magnitude<.02,tostring(a.AssemblyLinearVelocity))
+            assert(a.AssemblyAngularVelocity.Magnitude<.02,tostring(a.AssemblyAngularVelocity))
+            assert(math.abs((a.Position-ramp.Position):Dot(n)-7)<.002,tostring(a.Position))
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn welded_impacts_use_the_struck_member_and_remaining_flight_time() {
+        let (lua, _world, sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            touched={}
+            for i=1,3 do
+                local function part(x,y)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.one
+                    p.Position=Vector3.new(x,40*i+y,0)
+                    p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                    return p
+                end
+                local root,wing=part(-6,2),part(-6,-2)
+                root.RootPriority=100
+                local weld=Instance.new("WeldConstraint",root)
+                weld.Part0=root;weld.Part1=wing
+                local wall=part(0,if i==2 then -2 else 0)
+                wall.Anchored=true
+                if i==1 then wall.Size=Vector3.new(1,10,10) end
+                wing:BindToCollisionSummaries(function(rows)
+                    touched[i]=rows[1].Part1==wall
+                end)
+                root.AssemblyLinearVelocity=720*Vector3.xAxis
+                workspace:StepPhysics(1/60,{root})
+                if i==1 then
+                    assert(math.abs(root.Position.X+8)<.01,tostring(root.Position))
+                    assert(root.AssemblyAngularVelocity.Magnitude<.01)
+                elseif i==2 then
+                    assert(root.AssemblyAngularVelocity.Z< -1,tostring(root.AssemblyAngularVelocity))
+                else
+                    assert(math.abs(root.Position.X-6)<.01)
+                end
+            end
+        "#).exec().unwrap();
+        let report=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+        assert!(report.errors.is_empty());
+        lua.load("assert(touched[1] and touched[2] and not touched[3])").exec().unwrap();
     }
 
     #[test]

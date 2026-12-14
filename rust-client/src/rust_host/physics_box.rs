@@ -179,12 +179,12 @@ pub(super) fn impact(
 }
 
 pub(super) fn fixed(
-    body: &SimulatedAssembly,
+    body: &geometry::PosedPrimitive,
     target: &geometry::PosedPrimitive,
     dir: V,
     limit: f64,
 ) -> Option<(f64, summaries::Face, f64)> {
-    let mut a = BoxPose::new(body);
+    let mut a = BoxPose::from_frame(body.position, body.rotation, scale3(body.size, 0.5));
     let b = BoxPose::from_frame(target.position, target.rotation, scale3(target.size, 0.5));
     let travel = entry(&a, &b, dir, limit + 1e-7)?.max(0.);
     a.center = add3(a.center, scale3(dir, travel));
