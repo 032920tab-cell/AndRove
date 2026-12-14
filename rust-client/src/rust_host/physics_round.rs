@@ -679,32 +679,32 @@ struct Hit {
 struct BatchScratch {
     hits: Vec<Hit>,
     edges: Vec<(usize, usize)>,
-    visited: Vec<bool>,
+    visited: Vec<ContactState>,
     path: Vec<(usize, usize)>,
     factors: Vec<[[f64; 3]; 2]>,
 }
 
-// Contacts meeting at a branch share translation and rotation through
-// the common body. Solve the small symmetric contact matrix directly.
-// Cap scratch and cubic work; larger or singular sets use projection.
-fn seed_branch(edges: &[(usize, usize)], hits: &mut [Hit], bodies: &mut [SimulatedAssembly]) {
-    const MAX: usize = 16;
+#[derive(Clone, Copy, PartialEq)]
+enum ContactState {
+    New,
+    Queued,
+    Local,
+    Solved,
+}
+
+// Solve a connected contact island, including loops and multiple branches.
+// Bound cubic work and stack storage; larger islands use local solves.
+const MAX_ISLAND: usize = 16;
+fn seed_island(edges: &[(usize, usize)], hits: &mut [Hit], bodies: &mut [SimulatedAssembly]) {
+    const MAX: usize = MAX_ISLAND;
     if !(3..=MAX).contains(&edges.len()) {
         return;
     }
-    let shared = edges[0].0;
-    let mut axes = [([0.; 3], [0.; 3]); MAX];
     let mut rhs = [[0.; MAX]; 2];
     for (i, &(_, k)) in edges.iter().enumerate() {
         let h = &hits[k];
         let (a, b) = (&bodies[h.i], &bodies[h.j]);
         let n = h.face.normal;
-        let (dir, arm) = if h.i == shared {
-            (n, h.left.arm)
-        } else {
-            (scale3(n, -1.), h.right.arm)
-        };
-        axes[i] = (dir, cross3(arm, dir));
         rhs[0][i] = h.target - dot3(sub3(h.left.velocity(a), h.right.velocity(b)), n);
         rhs[1][i] = h.separation - dot3(sub3(a.pos, b.pos), n);
     }
@@ -713,7 +713,7 @@ fn seed_branch(edges: &[(usize, usize)], hits: &mut [Hit], bodies: &mut [Simulat
         if solution[..edges.len()].iter().all(|&x| x <= 0.) {
             continue;
         }
-        let body = &bodies[shared];
+
         let mut lower = [[0.; MAX]; MAX];
         for (i, &(_, k)) in edges.iter().enumerate() {
             let h = &hits[k];
@@ -722,18 +722,12 @@ fn seed_branch(edges: &[(usize, usize)], hits: &mut [Hit], bodies: &mut [Simulat
             } else {
                 h.left.inverse + h.right.inverse
             };
-            let (dir, moment) = axes[i];
-            let spin = if lane == 0 {
-                body.spin(moment)
-            } else {
-                [0.; 3]
-            };
             // Cholesky factorization and forward substitution.
             for j in 0..=i {
                 let mut x = if i == j {
                     diagonal
                 } else {
-                    dot3(dir, axes[j].0) / body.mass + dot3(spin, axes[j].1)
+                    h.coupling(&hits[edges[j].1], bodies, lane == 0)
                 };
                 for p in 0..j {
                     x -= lower[i][p] * lower[j][p];
@@ -766,6 +760,33 @@ fn seed_branch(edges: &[(usize, usize)], hits: &mut [Hit], bodies: &mut [Simulat
 }
 
 impl Hit {
+    // Distinct contact rows couple only through their common body.
+    fn coupling(&self, other: &Self, bodies: &[SimulatedAssembly], angular: bool) -> f64 {
+        let shared = if self.i == other.i || self.i == other.j {
+            self.i
+        } else if self.j == other.i || self.j == other.j {
+            self.j
+        } else {
+            return 0.;
+        };
+        let axis = |hit: &Self| {
+            if hit.i == shared {
+                (hit.face.normal, hit.left.arm)
+            } else {
+                (scale3(hit.face.normal, -1.), hit.right.arm)
+            }
+        };
+        let (n1, r1) = axis(self);
+        let (n2, r2) = axis(other);
+        let body = &bodies[shared];
+        let linear = dot3(n1, n2) / body.mass;
+        if angular {
+            linear + dot3(cross3(r1, n1), body.spin(cross3(r2, n2)))
+        } else {
+            linear
+        }
+    }
+
     fn apply_seed(&mut self, bodies: &mut [SimulatedAssembly], lane: usize, value: f64) {
         let (l, r) = bodies.split_at_mut(self.j);
         let (a, b) = (&mut l[self.i], &mut r[0]);
@@ -890,17 +911,70 @@ fn resolve_batch(
         edges.push((h.j, k));
     }
     edges.sort_unstable();
+    visited.clear();
+    visited.resize(hits.len(), ContactState::New);
+    // Stop expanding at the size limit so a large contact pile cannot
+    // force quadratic graph traversal. Visit junctions before simple paths.
+    let seed_connected = |root: (usize, usize),
+                          path: &mut Vec<(usize, usize)>,
+                          visited: &mut [ContactState],
+                          hits: &mut [Hit],
+                          bodies: &mut [SimulatedAssembly]| {
+        path.clear();
+        path.push(root);
+        visited[root.1] = ContactState::Queued;
+        let mut complete = true;
+        let mut cursor = 0;
+        'walk: while cursor < path.len() {
+            let h = &hits[path[cursor].1];
+            cursor += 1;
+            for node in [h.i, h.j] {
+                let start = edges.partition_point(|e| e.0 < node);
+                for &(id, k) in &edges[start..] {
+                    if id != node {
+                        break;
+                    }
+                    if visited[k] == ContactState::New {
+                        visited[k] = ContactState::Queued;
+                        path.push((id, k));
+                        if path.len() > MAX_ISLAND {
+                            complete = false;
+                            break 'walk;
+                        }
+                    } else if visited[k] == ContactState::Local {
+                        complete = false;
+                        break 'walk;
+                    }
+                }
+            }
+        }
+        if complete {
+            seed_island(path, hits, bodies);
+        }
+        for &(_, k) in path.iter() {
+            visited[k] = if complete {
+                ContactState::Solved
+            } else {
+                ContactState::Local
+            };
+        }
+    };
     for group in edges.chunk_by(|a, b| a.0 == b.0) {
-        if group.len() >= 3 {
-            seed_branch(group, hits, bodies);
+        if group.len() < 3 {
+            continue;
+        }
+        let root = group[0];
+        if visited[root.1] == ContactState::New {
+            seed_connected(root, path, visited, hits, bodies);
+        }
+        if visited[root.1] != ContactState::Solved {
+            seed_island(group, hits, bodies);
         }
     }
-    visited.clear();
-    visited.resize(hits.len(), false);
     // Each lane stores the reduced diagonal, RHS and upper coefficient.
 
     for (rank, &(start, first)) in edges.iter().enumerate() {
-        if visited[first]
+        if visited[first] == ContactState::Solved
             || (rank > 0 && edges[rank - 1].0 == start)
             || edges.get(rank + 1).is_some_and(|e| e.0 == start)
         {
@@ -909,7 +983,7 @@ fn resolve_batch(
         path.clear();
         let (mut node, mut current) = (start, first);
         loop {
-            visited[current] = true;
+            visited[current] = ContactState::Solved;
             path.push((node, current));
             let h = &hits[current];
             node = if h.i == node { h.j } else { h.i };
@@ -924,7 +998,7 @@ fn resolve_batch(
             } else {
                 edges[pos].1
             };
-            if visited[current] {
+            if visited[current] == ContactState::Solved {
                 break;
             }
         }
@@ -933,7 +1007,7 @@ fn resolve_batch(
         }
         factors.clear();
         let mut usable = [true; 2];
-        for &(shared, k) in path.iter() {
+        for &(_, k) in path.iter() {
             let h = &hits[k];
             let (a, b) = (&bodies[h.i], &bodies[h.j]);
             let normal = h.face.normal;
@@ -951,19 +1025,9 @@ fn resolve_batch(
             ];
             let index = factors.len();
             if let Some(prev) = factors.last_mut() {
-                let axis = |hit: &Hit| {
-                    if hit.i == shared {
-                        (hit.face.normal, hit.left.arm)
-                    } else {
-                        (scale3(hit.face.normal, -1.), hit.right.arm)
-                    }
-                };
-                let (n1, r1) = axis(&hits[path[index - 1].1]);
-                let (n2, r2) = axis(h);
-                let body = &bodies[shared];
-                let linear = dot3(n1, n2) / body.mass;
-                let angular = dot3(cross3(r1, n1), body.spin(cross3(r2, n2)));
-                for (lane, c) in [linear + angular, linear].into_iter().enumerate() {
+                let previous = &hits[path[index - 1].1];
+                for lane in 0..2 {
+                    let c = h.coupling(previous, bodies, lane == 0);
                     prev[lane][2] = c;
                     let ratio = c / prev[lane][0];
                     let diag = row[lane][0];
@@ -997,6 +1061,12 @@ fn resolve_batch(
             for (&(_, k), f) in path.iter().zip(factors.iter()) {
                 hits[k].apply_seed(bodies, lane, f[lane][1]);
             }
+        }
+    }
+    // A closed loop has no endpoint from which to trace a chain.
+    for k in 0..hits.len() {
+        if visited[k] == ContactState::New {
+            seed_connected((hits[k].i, k), path, visited, hits, bodies);
         }
     }
     // Project accumulated impulses, so a later constraint can undo excess

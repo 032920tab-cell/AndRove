@@ -6977,6 +6977,54 @@ mod tests {
     }
 
     #[test]
+    fn linked_impact_loops_rebound_across_light_interiors() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            for i=1,8 do
+                local parts,offsets={},{}
+                local center=Vector3.yAxis*30*i
+                local spacing=if (i-1)%4<2 then 2.25 else 1.875
+                local height=if i<=4 then .5 else 1
+                for x=-1.5,1.5 do
+                    for z=-height,height do
+                        if z==0 and math.abs(x)<1 then continue end
+                        local axis=if i%2==0 then Vector3.new(x,0,z) else Vector3.new(z,0,-x)
+                        local p=Instance.new("Part",workspace)
+                        p.Shape=Enum.PartType.Ball
+                        p.Size=Vector3.one*2
+                        p.Position=center+axis*spacing
+                        p.CustomPhysicalProperties=PhysicalProperties.new(if math.abs(x)>1 then 100 else .1,0,.5)
+                        p.AssemblyLinearVelocity=axis*(-30)
+                        table.insert(parts,p)
+                        offsets[p]=axis
+                    end
+                end
+                -- Stop before the next diagonal collision across the hole.
+                local dt=if height==1 and spacing<2 then 1/240 else 1/60
+                workspace:StepPhysics(dt,parts)
+                local finish=2+15*(dt-math.max(0,spacing-2)/30)
+                for p,axis in offsets do
+                    -- Across the hollow middle there is no opposing ball.
+                    -- Frictionless side contacts preserve that component.
+                    local free=Vector3.zero
+                    if height==1 then
+                        local horizontal=if i%2==0 then Vector3.xAxis*axis.X else Vector3.zAxis*axis.Z
+                        local vertical=axis-horizontal
+                        if vertical.Magnitude==0 then free=horizontal
+                        elseif horizontal.Magnitude<1 then free=vertical end
+                    end
+                    local constrained=axis-free
+                    local velocity=constrained*15-free*30
+                    local position=center+constrained*finish+free*(spacing-30*dt)
+                    assert((p.AssemblyLinearVelocity-velocity).Magnitude<.001,i..": "..tostring(p.AssemblyLinearVelocity))
+                    assert((p.Position-position).Magnitude<.001,tostring(p.Position))
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn simultaneous_radial_impacts_balance_a_light_center() {
         let (lua, _ctx, _sched) = setup_world(vec![]);
         lua.load(r#"
