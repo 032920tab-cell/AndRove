@@ -11,7 +11,9 @@ struct BoxPose {
 
 impl BoxPose {
     fn new(b: &SimulatedAssembly) -> Self {
-        let r = &b.rot;
+        // Input CFrames are stored at float precision. Normalize the basis
+        // as a whole so parallel faces agree on their support plane.
+        let r = &orthonormalize(b.rot);
         Self {
             center: b.pos,
             axes: [col0(r), col1(r), [r[2], r[5], r[8]]].map(normalize3),
@@ -100,7 +102,7 @@ fn patch(reference: &BoxPose, k: usize, incident: &BoxPose, outward: V, depth: f
             );
         }
     }
-    count = clip(&mut poly, count, outward, 1e-8);
+    count = clip(&mut poly, count, outward, 1e-7);
     let mut area = 0.;
     let mut sum = [0.; 3];
     for i in 2..count {
@@ -132,6 +134,73 @@ fn edges(a: &BoxPose, b: &BoxPose, i: usize, j: usize, n: V) -> V {
     scale3(add3(add3(p, scale3(u, s)), add3(q, scale3(v, t))), 0.5)
 }
 
+fn axis(a: &BoxPose, b: &BoxPose, k: usize) -> Option<V> {
+    match k {
+        0..=2 => Some(a.axes[k]),
+        3..=5 => Some(b.axes[k - 3]),
+        _ => {
+            let v = cross3(a.axes[(k - 6) / 3], b.axes[k % 3]);
+            let len = len3(v);
+            (len >= 1e-7).then(|| scale3(v, 1. / len))
+        }
+    }
+}
+
+// Intersection of the time intervals in which each projected pair overlaps.
+// Orientations are held at the substep pose, as in the fixed geometry sweep.
+pub(super) fn impact(
+    left: &SimulatedAssembly,
+    right: &SimulatedAssembly,
+    limit: f64,
+) -> Option<f64> {
+    let a = BoxPose::new(left);
+    let b = BoxPose::new(right);
+    let delta = sub3(a.center, b.center);
+    let velocity = sub3(left.lin_vel, right.lin_vel);
+    let mut enter = f64::NEG_INFINITY;
+    let mut exit = limit;
+    let count = if left.rot == right.rot { 3 } else { 15 };
+    for k in 0..count {
+        let Some(n) = axis(&a, &b, k) else {
+            continue;
+        };
+        let reach = a.radius(n) + b.radius(n);
+        let distance = dot3(n, delta);
+        let speed = dot3(n, velocity);
+        if speed.abs() < 1e-10 {
+            if distance.abs() >= reach {
+                return None;
+            }
+            continue;
+        }
+        let t0 = (-reach - distance) / speed;
+        let t1 = (reach - distance) / speed;
+        enter = enter.max(t0.min(t1));
+        exit = exit.min(t0.max(t1));
+        if enter > exit || exit <= 0. {
+            return None;
+        }
+    }
+    if enter < -1e-10 || enter > limit {
+        return None;
+    }
+    if enter <= 1e-10 {
+        // Do not spend the event budget repeatedly resolving a pair whose
+        // centers are closing but whose contact points have separated.
+        let (face, _) = contact(left, right)?;
+        let at = |body: &SimulatedAssembly| {
+            add3(
+                body.lin_vel,
+                cross3(body.ang_vel, sub3(face.point, body.pos)),
+            )
+        };
+        if dot3(sub3(at(left), at(right)), face.normal) >= -1e-8 {
+            return None;
+        }
+    }
+    Some(enter.max(0.))
+}
+
 pub(super) fn contact(
     left: &SimulatedAssembly,
     right: &SimulatedAssembly,
@@ -149,7 +218,7 @@ pub(super) fn contact(
             }
         }
         let depth = penetration(axis);
-        if depth <= 0. {
+        if depth < -1e-7 {
             return None;
         }
         let sign = delta[axis].signum();
@@ -164,21 +233,12 @@ pub(super) fn contact(
     let mut n = [0.; 3];
     let mut feature = 0;
     for k in 0..15 {
-        let axis = match k {
-            0..=2 => a.axes[k],
-            3..=5 => b.axes[k - 3],
-            _ => {
-                let v = cross3(a.axes[(k - 6) / 3], b.axes[k % 3]);
-                let len = len3(v);
-                if len < 1e-7 {
-                    continue;
-                }
-                scale3(v, 1. / len)
-            }
+        let Some(axis) = axis(&a, &b, k) else {
+            continue;
         };
         let distance = dot3(axis, delta);
         let overlap = a.radius(axis) + b.radius(axis) - distance.abs();
-        if overlap <= 0. {
+        if overlap < -1e-7 {
             return None;
         }
         // Prefer faces when a nearly parallel edge axis gives the same depth.

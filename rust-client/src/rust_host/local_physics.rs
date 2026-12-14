@@ -2942,7 +2942,7 @@ fn run_simulation(
         contact_order.extend((0..assemblies.len()).filter(|&i| assemblies[i].can_collide));
     }
 
-    let mut balls = round::Sweep::default();
+    let mut flights = round::Sweep::default();
     for substep in 0..substeps {
         if let Some(frame) = blocks.summaries.as_deref_mut() {
             frame.time = start_time + (substep + 1) as f64 * h;
@@ -2983,12 +2983,12 @@ fn run_simulation(
             }
             blocks.shapes.prepare(&assemblies);
         }
-        balls.clear();
+        let sweep = contact_order.len() > 1 && flights.prepare(&assemblies, &contact_order, h);
         for (index, asm) in assemblies.iter_mut().enumerate() {
             if !has_hulls {
                 integrate_rotation(asm, h);
             }
-            if contact_order.len() > 1 && balls.collect(index, asm, h) {
+            if sweep && flights.collect(index, asm) {
                 continue;
             }
             integrate_assembly(
@@ -3007,8 +3007,10 @@ fn run_simulation(
             );
         }
         if contact_order.len() > 1 {
-            balls.advance(ctx, &mut assemblies, colliders, &surface_rows, &no_collide,
-                h, &mut substep_contacts, blocks.summaries.as_deref_mut());
+            if sweep {
+                flights.advance(ctx, &mut assemblies, colliders, &surface_rows, &no_collide,
+                    h, &mut substep_contacts, blocks.summaries.as_deref_mut(), &mut nearby, &blocks.shapes, gravity);
+            }
             solve_dynamic_collisions(
                 ctx, &mut assemblies, &mut contact_order, &no_collide,
                 &mut substep_contacts, &mut blocks,
@@ -3729,6 +3731,7 @@ fn solve_dynamic_collisions(
                     round::contact(a,b)
                 };
                 let Some((face, depth)) = contact else { continue };
+                if depth <= 0. { continue; }
                 if a.can_touch && b.can_touch {
                     insert_ordered_pair(substep_contacts, &a.root_id, &b.root_id);
                 }
@@ -6793,6 +6796,40 @@ mod tests {
             assert(p.AssemblyAngularVelocity.Z>0 and p.AssemblyLinearVelocity.X>0)
             local contact=p:GetVelocityAtPosition(p.Position-Vector3.yAxis)
             assert((contact-floor.AssemblyLinearVelocity).Magnitude<.001,tostring(contact))
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn fast_boxes_exchange_velocity_in_flight_and_hit_moving_balls() {
+        let (lua,_world,_sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local rot=CFrame.Angles(0,.57,0)
+            local n=rot.RightVector
+            local function body(x,y,speed,ball)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one*2
+                if ball then p.Shape=Enum.PartType.Ball end
+                p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                p.CFrame=CFrame.new(Vector3.yAxis*y+n*x)*rot
+                p.AssemblyLinearVelocity=n*speed
+                return p
+            end
+            local a,b=body(-4,20,480),body(4,20,-480)
+            local c,d=body(-4,40,480,true),body(4,40,-480)
+            local e,f=body(-4,60,480),body(4,62.1,-480)
+            local g,h=body(-4,80,480),body(4,80,-480,true)
+            local j,k=body(-4,100,480),body(4,100,-480)
+            k.CFrame=k.CFrame*CFrame.Angles(.38,0,0)
+            workspace:StepPhysics(1/60)
+            assert(math.abs(a.Position:Dot(n)+6)<.002,tostring(a.Position))
+            assert((b.AssemblyLinearVelocity-n*480).Magnitude<.01)
+            assert((a.AssemblyLinearVelocity+n*480).Magnitude<.01)
+            assert(c.AssemblyLinearVelocity:Dot(n)<0 and d.AssemblyLinearVelocity:Dot(n)>0)
+            assert(g.AssemblyLinearVelocity:Dot(n)<0 and h.AssemblyLinearVelocity:Dot(n)>0)
+            assert((j.AssemblyLinearVelocity+n*480).Magnitude<.01,tostring(j.AssemblyLinearVelocity))
+            assert((k.AssemblyLinearVelocity-n*480).Magnitude<.01)
+            assert(math.abs(e.Position:Dot(n)-4)<.002 and math.abs(f.Position:Dot(n)+4)<.002)
         "#).exec().unwrap();
     }
 

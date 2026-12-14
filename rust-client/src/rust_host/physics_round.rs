@@ -34,7 +34,7 @@ pub(super) fn contact(
         let (normal, gap) = box_distance(delta, &b.rot, b.collision_half());
         (normal, r - gap)
     };
-    if depth < 0. {
+    if depth < -1e-7 {
         return None;
     }
     let point = add3(a.pos, scale3(normal, depth * 0.5 - r));
@@ -114,29 +114,41 @@ pub(super) fn cast_simple(
 #[derive(Default)]
 pub(super) struct Sweep {
     rows: Vec<(usize, Aabb3)>,
-    fast: bool,
 }
 
 impl Sweep {
-    pub(super) fn clear(&mut self) {
+    pub(super) fn prepare(
+        &mut self,
+        bodies: &[SimulatedAssembly],
+        order: &[usize],
+        h: f64,
+    ) -> bool {
         self.rows.clear();
-        self.fast = false;
+        order.iter().any(|&i| {
+            let body = &bodies[i];
+            body.shape <= 1
+                && body.humanoid_id.is_none()
+                && body.members.is_empty()
+                && dot3(body.lin_vel, body.lin_vel) * h * h >= 0.25 * radius(body).powi(2)
+        })
     }
 
-    pub(super) fn collect(&mut self, index: usize, body: &mut SimulatedAssembly, h: f64) -> bool {
-        if body.shape != 0
+    pub(super) fn collect(&mut self, index: usize, body: &mut SimulatedAssembly) -> bool {
+        if body.shape > 1
             || !body.can_collide
             || !body.members.is_empty()
             || body.humanoid_id.is_some()
         {
             return false;
         }
-        let r = radius(body);
-        body.step_extents = [r; 3];
+        body.step_extents = if body.shape == 0 {
+            [radius(body); 3]
+        } else {
+            world_extents(&body.rot, body.collision_half())
+        };
         body.floor_index = None;
         body.resting_on = None;
         body.grounded = false;
-        self.fast |= dot3(body.lin_vel, body.lin_vel) * h * h >= 0.25 * r * r;
         self.rows.push((index, body.contact_bounds()));
         true
     }
@@ -164,6 +176,41 @@ impl Sweep {
                     continue;
                 }
                 let b = &bodies[j];
+                if a.shape == 1 || b.shape == 1 {
+                    let time = if a.shape == b.shape {
+                        box_contact::impact(a, b, limit)
+                    } else {
+                        let (ball, cube) = if a.shape == 0 { (a, b) } else { (b, a) };
+                        let v = sub3(ball.lin_vel, cube.lin_vel);
+                        let speed = len3(v);
+                        if speed < 1e-9 {
+                            continue;
+                        }
+                        cast_simple(
+                            ball,
+                            &precise::piece(cube, 0),
+                            scale3(v, 1. / speed),
+                            speed * limit,
+                        )
+                        // A spinning box may already be separating at the
+                        // contact despite its center still approaching.
+                        .filter(|&(d, n, _)| {
+                            if d > 1e-9 {
+                                return true;
+                            }
+                            let arm = sub3(sub3(ball.pos, scale3(n, radius(ball))), cube.pos);
+                            dot3(sub3(v, cross3(cube.ang_vel, arm)), n) < -1e-8
+                        })
+                        .map(|(d, _, _)| d / speed)
+                    };
+                    if let Some(t) = time.filter(|&t| t <= limit) {
+                        if !assemblies_ignore_collision(a, b, ignore) {
+                            limit = t;
+                            result = Some((i.min(j), i.max(j), t));
+                        }
+                    }
+                    continue;
+                }
                 let delta = sub3(a.pos, b.pos);
                 let v = sub3(a.lin_vel, b.lin_vel);
                 let closing = -dot3(delta, v);
@@ -200,13 +247,16 @@ impl Sweep {
         mut remaining: f64,
         contacts: &mut BTreeSet<(String, String)>,
         mut summaries: Option<&mut summaries::Frame>,
+        nearby: &mut physics_walk::Nearby,
+        shapes: &compound::Shapes,
+        gravity: f64,
     ) {
         if self.rows.is_empty() {
             return;
         }
         // Only fast sets need a second broad phase. Keep the usual endpoint
         // solver as the final pass for stacks and persistent overlap.
-        let budget = if self.fast && self.rows.len() > 1 {
+        let budget = if self.rows.len() > 1 {
             (self.rows.len() * 2).clamp(8, 64)
         } else {
             0
@@ -224,6 +274,9 @@ impl Sweep {
             if event < budget && !colliders.is_empty() {
                 for &(i, _) in &self.rows {
                     let body = &bodies[i];
+                    if body.shape != 0 {
+                        continue;
+                    }
                     let speed = len3(body.lin_vel);
                     if speed * dt < 1e-9 {
                         continue;
@@ -253,6 +306,21 @@ impl Sweep {
                     let body = &mut bodies[i];
                     if colliders.is_empty() {
                         body.pos = add3(body.pos, scale3(body.lin_vel, dt));
+                    } else if body.shape == 1 {
+                        integrate_assembly(
+                            ctx,
+                            nearby,
+                            body,
+                            i,
+                            shapes,
+                            summaries.as_deref_mut(),
+                            colliders,
+                            surfaces,
+                            ignore,
+                            gravity,
+                            dt,
+                            contacts,
+                        );
                     } else {
                         advance(
                             ctx,
@@ -278,17 +346,13 @@ impl Sweep {
             let (a, b) = (&mut left[i], &mut right[0]);
             // A fixed obstacle can interrupt either flight before the
             // predicted time. Never transfer an impulse across a gap.
-            let delta = sub3(a.pos, b.pos);
-            let separation = len3(delta);
-            let depth = radius(a) + radius(b) - separation;
-            if depth < -1e-7 || separation < 1e-10 {
+            let hit = if a.shape == 1 && b.shape == 1 {
+                box_contact::contact(a, b)
+            } else {
+                contact(a, b)
+            };
+            let Some((face, depth)) = hit else {
                 continue;
-            }
-            let n = scale3(delta, 1. / separation);
-            let face = summaries::Face {
-                normal: n,
-                point: sub3(a.pos, scale3(n, radius(a) - depth * 0.5)),
-                area: 0.,
             };
             if a.can_touch && b.can_touch {
                 insert_ordered_pair(contacts, &a.root_id, &b.root_id);
