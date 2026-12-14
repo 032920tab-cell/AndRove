@@ -3402,6 +3402,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
     }
     sync_replicated_tracks(lua, ctx, elapsed)?;
     modern_audio::record(lua, ctx, elapsed)?;
+    super::engine_methods::step(lua,ctx,elapsed)?;
     let mut store = ensure_store(lua);
     if store.mixer.is_some() {
         drop(store);

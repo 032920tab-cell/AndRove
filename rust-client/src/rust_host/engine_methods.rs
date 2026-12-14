@@ -89,6 +89,21 @@ fn generate(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<Valu
 pub(super) fn install(ctx: &WorldRef) {
     local_methods(
         ctx,
+        "Rove.Media",
+        include_str!("media.luau"),
+        &[
+            (
+                "AudioTextToSpeech",
+                &["LoadAsync", "Play", "Pause", "Unload", "GetWaveformAsync"],
+            ),
+            ("VideoPlayer", &["LoadAsync", "Play", "Pause", "Unload"]),
+            ("HapticEffect", &["Play", "Stop", "SetWaveformKeys"]),
+            ("SoundService", &["SetInputDevice"]),
+            ("VideoService", &["CreateVideoSamplerAsync"]),
+        ],
+    );
+    local_methods(
+        ctx,
         "Rove.Catalog",
         include_str!("catalog.luau"),
         &[
@@ -512,7 +527,32 @@ fn local_methods(ctx: &WorldRef, slot: &'static str, source: &'static str, group
 
 const STATE: &str = "Rove.Engine.InstanceState";
 struct Stateful;
+#[derive(Default)]
+struct Running(std::collections::BTreeSet<String>);
+pub(super) fn step(lua: &Lua, ctx: &WorldRef, dt: f64) -> Result<()> {
+    let Some(active) = lua.app_data_ref::<Running>() else {
+        return Ok(());
+    };
+    if active.0.is_empty() || dt <= 0. {
+        return Ok(());
+    }
+    let ids = active.0.iter().cloned().collect::<Vec<_>>();
+    drop(active);
+    let media = lua.named_registry_value::<Table>("Rove.Media")?;
+    let tick = media.raw_get::<Function>("tick")?;
+    for id in ids {
+        if ctx.borrow().nodes.is_live(&id) {
+            tick.call::<()>((world::instance(lua, ctx, &id)?, dt))?;
+        } else if let Some(mut active) = lua.app_data_mut::<Running>() {
+            active.0.remove(&id);
+        }
+    }
+    Ok(())
+}
 pub(super) fn forget(lua: &Lua, id: &str) {
+    if let Some(mut active) = lua.app_data_mut::<Running>() {
+        active.0.remove(id);
+    }
     super::editable::forget_projection(lua, id);
     super::playback::forget_recording(lua, id);
     if lua.app_data_ref::<Stateful>().is_some() {
@@ -569,6 +609,23 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
         objects.raw_set(id, t.clone())?;
         Ok(t)
     })?;
+    let owner = current.clone();
+    let active = lua.create_function(move |lua, (obj, enable): (Value, bool)| {
+        let (_, id) = owner(&obj)?;
+        if lua.app_data_ref::<Running>().is_none() {
+            lua.set_app_data(Running::default());
+        }
+        let mut list = lua.app_data_mut::<Running>().unwrap();
+        if enable {
+            if list.0.len() >= 1024 && !list.0.contains(&id) {
+                return Err(mlua::Error::runtime("Too many media timelines"));
+            }
+            list.0.insert(id);
+        } else {
+            list.0.remove(&id);
+        }
+        Ok(())
+    })?;
     let local = lua.create_function(move |_, obj: Value| {
         let (ctx, id) = current(&obj)?;
         let local = ctx.borrow().nodes.get(&id).is_some_and(|n| !n.server_owned);
@@ -583,6 +640,7 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
         facts::reader(lua, ctx)?,
         facts::output(lua, ctx)?,
         lua.create_function(make_pages)?,
+        active,
     ))?;
     lua.set_named_registry_value(slot, &table)?;
     Ok(table)

@@ -732,3 +732,57 @@ fn wrap_field_moves_positions_and_uv_transfer_round_trips() -> Result<()> {
         assert(not pcall(restored.DrawImageProjected,restored,transfer,cfg,brush))
     "#).exec()
 }
+
+#[test]
+fn media_timelines_sample_pause_and_signal_completion() -> Result<()> {
+    let (lua, w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({
+        "video":{"rbxassetid://33":{"Width":1,"Height":1,"TimeLength":1,"Frames":[
+            {"Time":0,"Pixels":{"$buffer_hex":"FF0000FF"}},{"Time":0.5,"Pixels":{"$buffer_hex":"00FF00FF"}}]}},
+        "speech":{"voice":{"Test":{"Samples":[0,1,0,-1],"Rate":4}}}
+    });
+    lua.load(r#"
+        player=Instance.new("VideoPlayer",workspace)
+        player.VideoContent=Content.fromAssetId(33)
+        assert(player:LoadAsync()==Enum.AssetFetchStatus.Success)
+        assert(player.IsLoaded and player.TimeLength==1 and player.Resolution==v(1,1))
+        local sampler=game:GetService("VideoService"):CreateVideoSamplerAsync(player.VideoContent)
+        local frames=sampler:GetSamplesAtTimesAsync({.75,-1,.2,1.2})
+        assert(frames[1].Time==.5 and not frames[2] and frames[3].Time==0 and not frames[4])
+        assert(frames[1].Image.SourceType==Enum.ContentSourceType.Opaque)
+        local image=assets:CreateEditableImageAsync(frames[1].Image)
+        assert(buffer.readu8(image:ReadPixelsBuffer(v(0,0),v(1,1)),1)==255)
+        speech=Instance.new("AudioTextToSpeech",workspace)
+        speech.VoiceId,speech.Text="voice","Test"
+        assert(speech:LoadAsync()==Enum.AssetFetchStatus.Success)
+        assert(speech:GetWaveformAsync(NumberRange.new(0,1),4)[4]==-1)
+        player:Play()
+        speech:Play()
+        ended=0
+        speech.Ended:Connect(function() ended+=1 end)
+        haptic=Instance.new("HapticEffect",workspace)
+        haptic.Type=Enum.HapticEffectType.Custom
+        haptic:SetWaveformKeys({FloatCurveKey.new(0,0),FloatCurveKey.new(100,1),FloatCurveKey.new(200,0)})
+        assert(not pcall(haptic.SetWaveformKeys,haptic,{FloatCurveKey.new(0,2)}))
+        haptic.Ended:Connect(function() ended+=1 end)
+        haptic:Play()
+    "#).exec()?;
+    super::super::playback::step(&lua, &w, 0.25)?;
+    tick(&lua, &s);
+    lua.load("assert(ended==1 and player.TimePosition==.25);player:Pause()")
+        .exec()?;
+    super::super::playback::step(&lua, &w, 0.8)?;
+    tick(&lua, &s);
+    lua.load(
+        r#"
+        assert(ended==2 and not speech.IsPlaying and player.TimePosition==.25)
+        speech:Unload()
+        player:Unload()
+        assert(not player.IsLoaded and not speech.IsLoaded and player.TimePosition==0)
+        speech.Text="Unknown"
+        assert(speech:LoadAsync()==Enum.AssetFetchStatus.Failure)
+    "#,
+    )
+    .exec()
+}

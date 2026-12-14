@@ -1,0 +1,208 @@
+local fire,set,owned,state,object,read,emit,_,running=...
+local M={}
+local status=Enum.AssetFetchStatus
+local function key(o)
+    if o:IsA("VideoPlayer") then return o.VideoContent.Uri end
+    return o.VoiceId.."\0"..o.Text.."\0"..o.Speed.."\0"..o.Pitch
+end
+local function video(uri)
+    if not uri then return nil end
+    local localMedia=state(game).videos
+    if localMedia and localMedia[uri] then return localMedia[uri] end
+    if #uri>512 then return nil end
+    return read("video",uri)
+end
+local function speech(o)
+    if #o.Text==0 or #o.Text>512 or #o.VoiceId>512 then return nil end
+    return read("speech",o.VoiceId,o.Text)
+end
+local function duration(clip)
+    if clip.TimeLength then return clip.TimeLength end
+    if clip.Samples and clip.Rate and clip.Rate>0 then return #clip.Samples/clip.Rate end
+    return 0
+end
+function M.LoadAsync(o)
+    local cache=state(o)
+    local k=key(o)
+    if cache.clip and k==cache.key then return status.Success end
+    if cache.clip then M.Unload(o) end
+    local visual=o:IsA("VideoPlayer")
+    local clip=if visual then video(k) else speech(o)
+    if not clip then return status.Failure end
+    local length=duration(clip)
+    if not visual then length/=math.clamp(o.Speed,0.5,2) end
+    if not (length>0 and length<math.huge) then return status.Failure end
+    if visual then
+        if not clip.Width or not clip.Height then return status.Failure end
+        set(o,"Resolution",Vector2.new(clip.Width,clip.Height))
+    end
+    cache.clip,cache.key=clip,k
+    set(o,"TimeLength",length)
+    set(o,"IsLoaded",true)
+    return status.Success
+end
+function M.Pause(o)
+    running(o,false)
+    set(o,"IsPlaying",false)
+end
+function M.Unload(o)
+    M.Pause(o)
+    local cache=state(o)
+    cache.clip,cache.key=nil,nil
+    set(o,"IsLoaded",false)
+    set(o,"TimeLength",0)
+    set(o,"TimePosition",0)
+    if o:IsA("VideoPlayer") then set(o,"Resolution",Vector2.zero) end
+end
+local durations={UIClick=0.05,UIHover=0.03,UINotification=0.2,GameplayExplosion=0.55,GameplayCollision=0.12}
+function M.SetWaveformKeys(h,keys)
+    assert(#keys<=256,"Too many haptic keys")
+    local copy={}
+    local time=-1
+    for i,k in ipairs(keys) do
+        assert(typeof(k)=="FloatCurveKey" and k.Time>=0 and k.Time>time and k.Time<=60000
+            and k.Value>=0 and k.Value<=1,"Invalid haptic waveform")
+        time=k.Time
+        copy[i]={Time=k.Time,Value=k.Value,Interpolation=k.Interpolation.Name}
+    end
+    state(h).waveform=copy
+end
+function M.Stop(h)
+    running(h,false)
+    state(h).haptic=nil
+    emit("ui",{kind="HapticStop",effect=h})
+end
+function M.Play(o)
+    if o:IsA("HapticEffect") then
+        local s=state(o)
+        local custom=o.Type==Enum.HapticEffectType.Custom
+        local waveform=if custom then s.waveform else nil
+        local length=if custom then (waveform and #waveform>0 and waveform[#waveform].Time/1000 or 0) else durations[o.Type.Name]
+        if not length or length<=0 then return end
+        running(o,true)
+        s.haptic={position=0,length=length}
+        local row={kind="HapticPlay",effect=o,preset=o.Type.Name,looped=o.Looped}
+        if waveform and #waveform<=48 then row.keys=waveform end
+        emit("ui",row)
+        return
+    end
+    local result=M.LoadAsync(o)
+    if result~=status.Success then
+        if o:IsA("VideoPlayer") then fire(o,"PlayFailed",result) end
+        return
+    end
+    running(o,true)
+    if o.TimePosition>=o.TimeLength then set(o,"TimePosition",0) end
+    set(o,"IsPlaying",true)
+end
+
+function M.tick(o,dt)
+    local cache=state(o)
+    local h=cache.haptic
+    if h then
+        h.position+=dt
+        if h.position>=h.length then
+            if o.Looped then h.position%=h.length
+            else
+                cache.haptic=nil
+                running(o,false)
+                fire(o,"Ended")
+            end
+        end
+        return
+    end
+    if not cache.clip then running(o,false);return end
+    if cache.key~=key(o) then M.Unload(o);return end
+    if not o.IsPlaying then running(o,false);return end
+    local t=math.max(0,o.TimePosition)+dt*math.clamp(o.PlaybackSpeed,0,100)
+    local visual=o:IsA("VideoPlayer")
+    if t<o.TimeLength then set(o,"TimePosition",t)
+    elseif o.Looping and o.TimeLength>0 then
+        set(o,"TimePosition",t%o.TimeLength)
+        fire(o,if visual then "DidLoop" else "Looped")
+    else
+        set(o,"TimePosition",o.TimeLength)
+        M.Pause(o)
+        fire(o,if visual then "DidEnd" else "Ended")
+    end
+end
+function M.GetWaveformAsync(o,range,count)
+    assert(typeof(range)=="NumberRange" and count>0 and count<=262144 and count%1==0,"Invalid sample range")
+    if M.LoadAsync(o)~=status.Success then return {} end
+    local clip=state(o).clip
+    local samples=clip.Samples
+    if not samples or #samples==0 then return {} end
+    local a,b=math.max(0,range.Min),math.min(o.TimeLength,range.Max)
+    if b<=a then return {} end
+    local result=table.create(count)
+    for i=0,count-1 do
+        local index=(a+(b-a)*i/count)/o.TimeLength*#samples
+        local lo=math.min(math.floor(index)+1,#samples)
+        local nextSample=samples[math.min(lo+1,#samples)]
+        result[i+1]=samples[lo]+(nextSample-samples[lo])*(index%1)
+    end
+    return result
+end
+local function frameContent(clip,frame)
+    if frame.Image then return frame.Image end
+    local assets=game:GetService("AssetService")
+    local size=Vector2.new(clip.Width,clip.Height)
+    local image=assets:CreateEditableImage({Size=size})
+    if not image then return nil end
+    local ok,result=pcall(function()
+        image:WritePixelsBuffer(Vector2.zero,size,frame.Pixels)
+        local code,content=assets:CreateDataModelContentAsync(Content.fromObject(image))
+        if code==Enum.CreateContentResult.Success then return content end
+    end)
+    image:Destroy()
+    if ok then return result end
+    return nil
+end
+function M.CreateVideoSamplerAsync(_,content,options)
+    assert(typeof(content)=="Content","Expected video content")
+    local clip=assert(video(content.Uri),"Video unavailable")
+    local length=duration(clip)
+    local frames=clip.Frames
+    assert(frames and #frames>0 and length>0,"No video frames available")
+    local function sample(t)
+        if not (t>=0 and t<=length) then return nil end
+        local a,b=1,#frames
+        while a<b do
+            local mid=math.floor((a+b+1)/2)
+            if frames[mid].Time<=t then a=mid else b=mid-1 end
+        end
+        return frames[a]
+    end
+    local data={ClassName="VideoSampler",VideoContent=content,TimeLength=length}
+    local sampler
+    function data.IsA(self,name) return self==sampler and (name=="VideoSampler" or name=="Object") end
+    function data.GetSamplesAtTimesAsync(self,times)
+        assert(self==sampler and type(times)=="table" and #times<=512,"Invalid timestamps")
+        local results,cache={},{}
+        for i,t in ipairs(times) do
+            assert(type(t)=="number","Expected numeric timestamps")
+            local frame=sample(t)
+            if frame then
+                local image=cache[frame] or frameContent(clip,frame)
+                if image then
+                    cache[frame]=image
+                    results[i]={Time=frame.Time,Image=image}
+                end
+            end
+        end
+        return results
+    end
+    sampler=object(data)
+    return sampler
+end
+function M.SetInputDevice(service,device,pin)
+    local cache=state(service)
+    if typeof(device)=="Instance" then
+        assert(owned(device) and table.find(device:GetOutputPins(),pin),"Expected a local audio output pin")
+        assert(not device:IsA("AudioDeviceInput"),"Physical inputs are unavailable")
+    else
+        assert(type(device)=="string" and (device=="" or read("inputDevices",device,pin)==true),"Audio input device unavailable")
+    end
+    cache.inputDevice={device,pin}
+end
+return M
