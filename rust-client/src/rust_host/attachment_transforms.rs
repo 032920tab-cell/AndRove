@@ -152,6 +152,31 @@ pub(in crate::rust_host::movement) fn local_fields(raw: &Json) -> mlua::Result<M
     }
     Ok(fields)
 }
+pub(crate) fn goal_axis(raw: &Json, key: &str) -> mlua::Result<Json> {
+    local_value(raw, if key == "PrimaryAxis" { "Axis" } else { "SecondaryAxis" })
+}
+
+// Preserve the requested direction, projecting the other axis onto its
+// normal plane. The previous Z axis resolves parallel inputs deterministically.
+pub(crate) fn with_goal_axis(raw: &Json, key: &str, value: &Json) -> mlua::Result<Json> {
+    let mut frame = Frame::decode(raw)?;
+    let axis = unit(vector_json(value)?)?;
+    let primary = key == "PrimaryAxis";
+    let keep = usize::from(primary);
+    let other = [frame.r[keep], frame.r[keep + 3], frame.r[keep + 6]];
+    let along = dot(axis, other);
+    let mut projected = std::array::from_fn(|i| other[i] - along * axis[i]);
+    if dot(projected, projected) < 1e-12 {
+        let z = [frame.r[2], frame.r[5], frame.r[8]];
+        projected = if primary { cross(z, axis) } else { cross(axis, z) };
+    }
+    let other = unit(projected)?;
+    let (x, y) = if primary { (axis, other) } else { (other, axis) };
+    let z = unit(cross(x, y))?;
+    frame.r = [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]];
+    Ok(frame.json())
+}
+
 fn prepare_local(raw: &Json, key: &str, value: &Json) -> mlua::Result<Json> {
     if key == "CFrame" {
         Frame::decode(value)?;

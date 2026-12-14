@@ -35,6 +35,47 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn align_orientation_signals_only_changed_axes() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        local d = Instance.new("AlignOrientation",workspace)
+        x,y = 0,0
+        d:GetPropertyChangedSignal("PrimaryAxis"):Connect(function() x += 1 end)
+        d:GetPropertyChangedSignal("SecondaryAxis"):Connect(function() y += 1 end)
+        d.PrimaryAxis = Vector3.new(0,0,4)
+        d.CFrame = d.CFrame + Vector3.new(1,2,3)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 2, 1. / 60.);
+    lua.load("assert(x == 1 and y == 0, x..':'..y)").exec().unwrap();
+}
+
+#[test]
+fn align_orientation_axes_and_frame_share_one_goal() {
+    run(r#"
+        local d = Instance.new("AlignOrientation",p)
+        d.Attachment0 = a
+        d.Mode = Enum.OrientationAlignmentMode.OneAttachment
+        d.RigidityEnabled = true
+        d.PrimaryAxis = v(0,0,4)
+        near(d.CFrame.RightVector,v(0,0,1))
+        d.SecondaryAxis = v(3,0,0)
+        near(d.CFrame.UpVector,v(1,0,0))
+        step()
+        near(a.WorldAxis,d.PrimaryAxis)
+        near(a.WorldSecondaryAxis,d.SecondaryAxis)
+        d.CFrame = CFrame.Angles(0,0,math.pi/2)
+        near(d.PrimaryAxis,v(0,1,0))
+        near(d.SecondaryAxis,v(-1,0,0))
+        step()
+        near(a.WorldAxis,d.PrimaryAxis)
+        near(a.WorldSecondaryAxis,d.SecondaryAxis)
+        d.SecondaryAxis = v(0,1,0)
+        near(d.CFrame.UpVector,v(0,1,0))
+        near(d.PrimaryAxis,v(1,0,0))
+    "#);
+}
+
+#[test]
 fn align_orientation_limits_torque_and_speed_until_rigid() {
     run(r#"
         local d = Instance.new("AlignOrientation",p)

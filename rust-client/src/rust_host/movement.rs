@@ -68,6 +68,7 @@ pub(crate) use pivots::joint_poses::{
     before_received as before_received_joint_poses,
 };
 pub(crate) use pivots::attachments::{
+    goal_axis, with_goal_axis,
     attachment_frame, attachment_origin, clear_received_attachment_overrides,
     clear_received_attachment_alias,
     preserve_attachment_pose, replay_attachment_pose,

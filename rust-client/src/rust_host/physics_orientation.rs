@@ -52,34 +52,7 @@ impl Drive {
         } else {
             None
         };
-        let mut goal = read_cframe_prop(ctx, id, "CFrame").map_or(IDENTITY_ROT, |(_, r)| r);
-        if !two && look.is_none() {
-            let axis = |key: &str| {
-                world::stored_property(ctx, id, key).and_then(|_| read_vec3_prop(ctx, id, key))
-            };
-            let x = axis("PrimaryAxis");
-            let y = axis("SecondaryAxis");
-            if x.is_some() || y.is_some() {
-                let x = normalize3(x.unwrap_or(col0(&goal)));
-                if x == [0.; 3] {
-                    return None;
-                }
-                let mut z = cross3(x, y.unwrap_or(col1(&goal)));
-                if len3(z) < 1e-9 {
-                    z = cross3(
-                        x,
-                        if x[2].abs() < 0.9 {
-                            [0., 0., 1.]
-                        } else {
-                            [0., 1., 0.]
-                        },
-                    );
-                }
-                let z = normalize3(z);
-                let y = cross3(z, x);
-                goal = [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]];
-            }
-        }
+        let goal = read_cframe_prop(ctx, id, "CFrame").map_or(IDENTITY_ROT, |(_, r)| r);
         Some(Self {
             frame,
             offset,

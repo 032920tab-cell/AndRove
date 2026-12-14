@@ -4851,6 +4851,10 @@ fn derived_view(
         return super::sequences::closest_brick_json(&color).ok();
     }
     match key {
+        "PrimaryAxis" | "SecondaryAxis" if class == "AlignOrientation" => {
+            let goal = get_property_from_entry(world, id, "CFrame", entry).ok()?;
+            super::movement::goal_axis(&goal, key).ok()
+        }
         "Font" if super::reflection::derives_font(class) => {
             let face = get_property_from_entry(world, id, "FontFace", entry).ok()?;
             font_enum_from_face(&face)
@@ -5804,6 +5808,11 @@ fn set_property_value_watched(
             "SurfaceAppearance.{key} cannot be reassigned; create a new SurfaceAppearance"
         )));
     }
+    if class.as_deref() == Some("AlignOrientation") && matches!(key, "PrimaryAxis" | "SecondaryAxis") {
+        let current = get_property(ctx, id, "CFrame")?;
+        let goal = super::movement::with_goal_axis(&current, key, &value)?;
+        return set_property(lua, ctx, id, "CFrame", goal);
+    }
     if let Some((twin, source)) = class.as_deref().map(|class| derived_write(class, key, &value)).transpose()?.flatten() {
         // Roblox (checked): `BorderColor = Black` signals BorderColor and then
         // BorderColor3; `Font = Arcade` signals FontFace and then Font when it changed.
@@ -6016,6 +6025,18 @@ fn set_property_value_watched(
         derived_changed(lua, true)?;
         emit_property_changed(lua, ctx, id, key)?;
         derived_changed(lua, false)?;
+        if key == "CFrame" && class.as_deref() == Some("AlignOrientation") {
+            let changed_listener = super::signals::has_receivers(lua, ctx, id, "Changed")?;
+            for axis in ["PrimaryAxis", "SecondaryAxis"] {
+                if !changed_listener && !super::signals::has_receivers(lua, ctx, id, &format!("property:{axis}"))? {
+                    continue;
+                }
+                let before = old_value.as_ref().and_then(|v| super::movement::goal_axis(v, axis).ok());
+                if before != super::movement::goal_axis(&value, axis).ok() {
+                    emit_property_changed_direct(lua, ctx, id, axis)?;
+                }
+            }
+        }
         super::audio_wiring::publish(lua, ctx, wiring)?;
     }
     if watch_brick {
