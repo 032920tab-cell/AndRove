@@ -164,6 +164,37 @@ fn generate_api_tables(root: &Path) {
         packed
     };
     const NONE: u32 = u32::MAX;
+    // Share identical argument lists and individual cast tokens. Functions
+    // use the otherwise vacant event-start slot, leaving event count NONE.
+    let cast_path = root.join("rust-client/src/rust_host/method_params.tsv");
+    println!("cargo:rerun-if-changed={}", cast_path.display());
+    let casts = fs::read_to_string(cast_path).expect("method cast rules unavailable");
+    let mut cast_ranges = HashMap::new();
+    let mut cast_lists = HashMap::new();
+    let mut cast_tokens = HashMap::new();
+    let mut cast_names = Vec::new();
+    let mut cast_args = Vec::new();
+    for line in casts.lines().filter(|s| !s.starts_with('#') && !s.is_empty()) {
+        let mut fields = line.splitn(3, '\t');
+        let class = fields.next().unwrap();
+        let method = fields.next().expect("missing method in cast rules");
+        let args = fields.next().expect("missing argument list in cast rules");
+        let range = *cast_lists.entry(args).or_insert_with(|| {
+            let start = cast_args.len();
+            for token in args.split(',').filter(|s| !s.is_empty()) {
+                let id = *cast_tokens.entry(token).or_insert_with(|| {
+                    let id = u16::try_from(cast_names.len()).expect("too many cast tokens");
+                    cast_names.push(pack(token));
+                    id
+                });
+                cast_args.push(id);
+            }
+            let len = cast_args.len() - start;
+            assert!(len < 255 && start < 1 << 24, "cast rules too long to pack");
+            (start as u32) << 8 | len as u32
+        });
+        cast_ranges.insert((class, method), range);
+    }
     let mut class_rows = String::new();
     let mut member_rows = String::new();
     let mut parameter_rows = String::new();
@@ -197,7 +228,11 @@ fn generate_api_tables(root: &Path) {
                     }
                     (first, list.len() as u32)
                 }
-                None => (0, NONE),
+                None if member.kind == 2 => {
+                    let key = (name.as_str(), member_name.as_str());
+                    (cast_ranges.get(&key).copied().unwrap_or(NONE), NONE)
+                }
+                None => (NONE, NONE),
             };
             let _ = write!(
                 member_rows,
@@ -222,6 +257,8 @@ fn generate_api_tables(root: &Path) {
          pub(super) static CLASSES: [[u32; 4]; {}] = [{class_rows}];\n\
          pub(super) static MEMBERS: [[u32; 7]; {member_count}] = [{member_rows}];\n\
          pub(super) static PARAMETERS: [[u32; 2]; {parameter_count}] = [{parameter_rows}];\n\
+         pub(super) static CAST_NAMES: &[u32] = &{cast_names:?};\n\
+         pub(super) static CAST_ARGS: &[u16] = &{cast_args:?};\n\
          pub(super) static SIGNATURES: [[u32; 6]; {signature_count}] = [{signatures}];\n\
          pub(super) static ARGUMENTS: [[u32; 4]; {argument_count}] = [{arguments}];\n\
          pub(super) static NAMES: [u32; {}] = [{name_rows}];\n",

@@ -21,14 +21,20 @@
 //! The parameter list of every class function comes from the API dump
 //! (method_params.tsv, written by tools/gen-method-params.py).
 
-use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use mlua::{Lua, MultiValue, Value};
 
 use super::arg_cast::{cast_source_name, reflect_bool_value, strtod_prefix};
 
-const TABLE: &str = include_str!("method_params.tsv");
+// Decode only the distinct cast kinds, once per process. The list of
+// indices for each method is borrowed directly from read-only API data.
+static KINDS: LazyLock<Box<[Param]>> = LazyLock::new(|| {
+    super::enums::cast_names().map(|raw| {
+        let text = raw.strip_suffix('?').unwrap_or(raw);
+        Param { kind: parse_kind(text), optional: text != raw }
+    }).collect()
+});
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
@@ -52,16 +58,24 @@ struct Param {
     optional: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ObjectCast {
+    Instance,
+    Asset,
+    Capture,
+}
+
 #[derive(Debug)]
 pub(crate) struct Spec {
-    params: Vec<Param>,
+    params: &'static [u16],
+    objects: ObjectCast,
     variadic: bool,
     /// Whether every required argument is checked for before any is cast.
     presence_first: bool,
     /// Added to argument numbers in errors: LogService's script-facing
     /// writers count the service itself as argument 1 (checked:
     /// LogService:Info() is "Argument 2 missing or nil").
-    offset: usize,
+    offset: u8,
 }
 
 fn parse_kind(text: &'static str) -> Kind {
@@ -93,20 +107,6 @@ fn parse_kind(text: &'static str) -> Kind {
     }
 }
 
-fn table() -> &'static HashMap<(&'static str, &'static str), &'static str> {
-    static TABLE_MAP: OnceLock<HashMap<(&'static str, &'static str), &'static str>> = OnceLock::new();
-    TABLE_MAP.get_or_init(|| {
-        TABLE
-            .lines()
-            .filter(|line| !line.starts_with('#'))
-            .filter_map(|line| {
-                let mut fields = line.splitn(3, '\t');
-                Some(((fields.next()?, fields.next()?), fields.next().unwrap_or("")))
-            })
-            .collect()
-    })
-}
-
 /// The cast rules for `class:name(...)`, from the nearest class in `class`'s
 /// chain that declares it.
 pub(crate) fn spec(class: &str, name: &str) -> Option<Spec> {
@@ -122,44 +122,24 @@ pub(crate) fn spec(class: &str, name: &str) -> Option<Spec> {
     ) {
         return None;
     }
-    let table = table();
-    let params = super::world::class_chain(class)
-        .iter()
-        .find_map(|ancestor| table.get(&(ancestor.as_str(), name)).copied())?;
-    let presence_first = name == "Create" && super::world::class_chain(class).iter().any(|c| c == "TweenService");
-    let offset = usize::from(
+    let chain = super::world::class_chain(class);
+    let mut params = chain.iter().find_map(|ancestor| super::enums::cast_tokens(ancestor, name))?;
+    let presence_first = name == "Create" && chain.iter().any(|c| c == "TweenService");
+    let offset = u8::from(
         matches!(name, "Log" | "Info" | "Warn" | "Error" | "Output")
-            && super::world::class_chain(class).iter().any(|c| c == "LogService"),
+            && chain.iter().any(|c| c == "LogService"),
     );
-    let mut spec = Spec { params: Vec::new(), variadic: false, presence_first, offset };
-    for raw in params.split(',').filter(|raw| !raw.is_empty()) {
-        let (text, optional) = match raw.strip_suffix('?') {
-            Some(text) => (text, true),
-            None => (raw, false),
-        };
-        let mut kind = parse_kind(text);
-        if class=="CaptureService" && matches!(name,"UploadCaptureAsync"|"StartUploadCaptureAsync") && kind==Kind::Object {
-            kind=Kind::Capture;
-        }
-        // The generated table collapses Object and Instance. Only these
-        // asset overloads take an editable object as well as an Instance.
-        if ((class == "AssetService" && matches!(name, "CreateAssetAsync" | "CreateAssetVersionAsync"))
-            || (class == "WrapTarget" && matches!(name, "CreateTextureInCageSpaceAsync" | "CreateTextureInTargetSpaceAsync")))
-            && spec.params.is_empty() && kind == Kind::Object
-        {
-            kind = Kind::AssetObject;
-        }
-        // LogService's writers take any context value (checked: Info("x", 5)).
-        if offset > 0 && matches!(kind, Kind::Table(_)) {
-            kind = Kind::Unchecked;
-        }
-        if kind == Kind::Tuple {
-            spec.variadic = true;
-            break;
-        }
-        spec.params.push(Param { kind, optional });
+    let objects = match (class, name) {
+        ("CaptureService", "UploadCaptureAsync" | "StartUploadCaptureAsync") => ObjectCast::Capture,
+        ("AssetService", "CreateAssetAsync" | "CreateAssetVersionAsync")
+        | ("WrapTarget", "CreateTextureInCageSpaceAsync" | "CreateTextureInTargetSpaceAsync") => ObjectCast::Asset,
+        _ => ObjectCast::Instance,
+    };
+    let variadic = params.iter().position(|&id| KINDS[id as usize].kind == Kind::Tuple);
+    if let Some(end) = variadic {
+        params = &params[..end];
     }
-    Some(spec)
+    Some(Spec { params, objects, variadic: variadic.is_some(), presence_first, offset })
 }
 
 fn err(message: String) -> mlua::Error {
@@ -167,10 +147,28 @@ fn err(message: String) -> mlua::Error {
 }
 
 impl Spec {
+    #[inline]
+    fn param(&self, kinds: &[Param], index: usize) -> Param {
+        let mut param = kinds[self.params[index] as usize];
+        // Object normally means Instance. Only these asset overloads accept
+        // editable objects. LogService writers accept any context value.
+        param.kind = match (param.kind, self.objects) {
+            (Kind::Object, ObjectCast::Capture) => Kind::Capture,
+            (Kind::Object, ObjectCast::Asset) if index == 0 => Kind::AssetObject,
+            (Kind::Table(_), _) if self.offset > 0 => Kind::Unchecked,
+            (kind, _) => kind,
+        };
+        param
+    }
+
     /// Casts `args` like Roblox's reflection layer; the method then sees
     /// what Roblox's implementation would.
     pub(crate) fn apply(&self, lua: &Lua, args: MultiValue) -> mlua::Result<MultiValue> {
-        let mut values: Vec<Value> = args.into_iter().collect();
+        if self.params.is_empty() {
+            return Ok(if self.variadic { args } else { MultiValue::new() });
+        }
+        let mut values = args;
+        let kinds = &*KINDS;
         // Roblox (checked) casts the parameters one by one, in order:
         // Workspace:Raycast(5) is "Unable to cast double to Vector3", not
         // "Argument 2 missing or nil". TweenService:Create first takes its
@@ -184,7 +182,8 @@ impl Spec {
                 && (param.kind != Kind::Object || index >= count)
         };
         if self.presence_first {
-            for (index, param) in self.params.iter().enumerate() {
+            for index in 0..self.params.len() {
+                let param = &self.param(kinds, index);
                 let value = values.get(index).unwrap_or(&Value::Nil);
                 if required(param, index, value, values.len()) {
                     return Err(err(format!("Argument {} missing or nil", index + 1)));
@@ -199,14 +198,14 @@ impl Spec {
             }
         }
         for index in 0..self.params.len() {
-            let param = &self.params[index];
-            let position = index + 1 + self.offset;
-            let value = values.get(index).cloned().unwrap_or(Value::Nil);
+            let param = &self.param(kinds, index);
+            let position = index + 1 + usize::from(self.offset);
+            let value = values.get(index).unwrap_or(&Value::Nil);
             let missing = || err(format!("Argument {position} missing or nil"));
             // A required bool or enum is "missing or nil" too (checked:
             // Humanoid:SetStateEnabled(state), TweenService:GetValue(a, s));
             // an Instance only when absent (IsDescendantOf(nil) is allowed).
-            if required(param, index, &value, values.len()) {
+            if required(param, index, value, values.len()) {
                 return Err(missing());
             }
             match param.kind {
@@ -215,41 +214,41 @@ impl Spec {
                     Value::Nil if !param.optional => return Err(missing()),
                     Value::Nil | Value::String(_) => {}
                     other => {
-                        let text = super::services::reflected_string_arg(lua, &other, position)?;
+                        let text = super::services::reflected_string_arg(lua, other, position)?;
                         values[index] = Value::String(lua.create_string(text)?);
                     }
                 },
                 Kind::Bool => match value {
                     Value::Nil | Value::Boolean(_) => {}
-                    other => values[index] = Value::Boolean(reflect_bool_value(lua, &other)?),
+                    other => values[index] = Value::Boolean(reflect_bool_value(lua, other)?),
                 },
                 Kind::Number(name) => match value {
                     Value::Nil if !param.optional => return Err(missing()),
                     Value::Nil | Value::Number(_) | Value::Integer(_) => {}
-                    Value::Boolean(b) => values[index] = Value::Number(if b { 1.0 } else { 0.0 }),
+                    Value::Boolean(b) => values[index] = Value::Number(if *b { 1.0 } else { 0.0 }),
                     Value::String(s) => match strtod_prefix(&s.as_bytes()) {
                         Some(n) => values[index] = Value::Number(n),
                         None => return Err(err(format!("Unable to cast string to {name}"))),
                     },
                     other => {
-                        return Err(err(format!("Unable to cast {} to {name}", cast_source_name(lua, &other))))
+                        return Err(err(format!("Unable to cast {} to {name}", cast_source_name(lua, other))))
                     }
                 },
                 Kind::Capture => {
-                    if super::engine_methods::capture_uri(&value).is_none(){return Err(err("Expected a Capture object".into()));}
+                    if super::engine_methods::capture_uri(value).is_none(){return Err(err("Expected a Capture object".into()));}
                 }
                 Kind::Object | Kind::AssetObject => match value {
                     Value::Nil => {}
-                    Value::UserData(ref ud) if param.kind == Kind::AssetObject && super::editable::is_editable(ud) => {}
-                    ref other if super::world::instance_id(other).is_some() => {}
-                    ref other if cast_source_name(lua, other) == "null" => values[index] = Value::Nil,
+                    Value::UserData(ud) if param.kind == Kind::AssetObject && super::editable::is_editable(ud) => {}
+                    other if super::world::instance_id(other).is_some() => {}
+                    other if cast_source_name(lua, other) == "null" => values[index] = Value::Nil,
                     _ => return Err(err("Unable to cast value to Object".into())),
                 },
                 Kind::Enum(name) => match value {
                     Value::Nil => {}
                     other => {
                         // An item of the enum, its value or its name (checked).
-                        let number = super::enums::cast_enum_arg(lua, name, Some(&other), position)?;
+                        let number = super::enums::cast_enum_arg(lua, name, Some(other), position)?;
                         if let Some(item) = super::enums::enum_item_by_value(lua, name, number)? {
                             values[index] = Value::UserData(item);
                         }
@@ -259,11 +258,11 @@ impl Spec {
                     Value::Nil if !param.optional => return Err(missing()),
                     Value::Nil => {}
                     Value::Vector(_) if type_name == "Vector3" => {}
-                    ref other if super::world::luau_typeof(lua, other) == type_name => {}
+                    other if super::world::luau_typeof(lua, other) == type_name => {}
                     other => {
                         return Err(err(format!(
                             "Unable to cast {} to {cast_name}",
-                            cast_source_name(lua, &other)
+                            cast_source_name(lua, other)
                         )))
                     }
                 },
@@ -271,7 +270,7 @@ impl Spec {
                     Value::Nil if !param.optional => return Err(missing()),
                     Value::Nil | Value::Table(_) => {}
                     other => {
-                        return Err(err(format!("Unable to cast {} to {name}", cast_source_name(lua, &other))))
+                        return Err(err(format!("Unable to cast {} to {name}", cast_source_name(lua, other))))
                     }
                 },
             }
@@ -279,7 +278,7 @@ impl Spec {
         if !self.variadic {
             values.truncate(self.params.len());
         }
-        Ok(values.into_iter().collect())
+        Ok(values)
     }
 }
 
@@ -288,13 +287,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn all_compiled_cast_lists_match_source() {
+        let names: Vec<_> = super::super::enums::cast_names().collect();
+        for line in include_str!("method_params.tsv").lines().filter(|s| !s.starts_with('#') && !s.is_empty()) {
+            let mut columns = line.splitn(3, '\t');
+            let class = columns.next().unwrap();
+            let method = columns.next().unwrap();
+            let ids = super::super::enums::cast_tokens(class, method)
+                .unwrap_or_else(|| panic!("missing {class}.{method}"));
+            let actual = ids.iter().map(|&id| names[id as usize]).collect::<Vec<_>>().join(",");
+            assert_eq!(actual, columns.next().unwrap(), "{class}.{method}");
+            assert!(super::super::enums::api_event_parameters(class, method).is_none());
+        }
+    }
+
+    #[test]
     fn specs_come_from_the_declaring_class() {
         let pivot = spec("Model", "PivotTo").expect("PVInstance:PivotTo");
         assert_eq!(pivot.params.len(), 1);
-        assert_eq!(pivot.params[0].kind, Kind::Data("CFrame", "CoordinateFrame"));
+        assert_eq!(pivot.param(&KINDS, 0).kind, Kind::Data("CFrame", "CoordinateFrame"));
         let raycast = spec("Workspace", "Raycast").expect("WorldRoot:Raycast");
         assert_eq!(raycast.params.len(), 3);
-        assert!(raycast.params[2].optional);
+        assert!(raycast.param(&KINDS, 2).optional);
         assert!(spec("Workspace", "NoSuchMethod").is_none());
     }
 

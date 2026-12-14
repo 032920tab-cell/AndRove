@@ -16,7 +16,6 @@ use rove_client_core::world::ReadOnlyField;
 use super::arg_cast::{RBool, RObject, RString};
 use serde_json::{json, Map as JsonMap, Value as Json};
 use std::collections::hash_map::RandomState;
-use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use std::{
@@ -96,21 +95,15 @@ pub(crate) struct KeyedGetterHook {
     pub(crate) getter: KeyedGetter,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct MethodKey(Box<str>, Box<str>);
-
-impl Hash for MethodKey {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.as_ref().hash(state);
-        self.1.as_ref().hash(state);
-    }
-}
+// Registration accepts only static names. Keep them shared across worlds;
+// the derived hash is the same pair of str hashes used by borrowed lookups.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct MethodKey(&'static str, &'static str);
 
 impl<'a, 'b> Equivalent<MethodKey> for (&'a str, &'b str) {
     #[inline]
     fn equivalent(&self, key: &MethodKey) -> bool {
-        self.0 == key.0.as_ref() && self.1 == key.1.as_ref()
+        self.0 == key.0 && self.1 == key.1
     }
 }
 
@@ -365,7 +358,7 @@ pub struct World {
     pub focused_cursor: i32,
     pub focused_anchor: i32,
     pub(crate) methods: RawHashMap<MethodKey, MethodCallback, RandomState>,
-    pub(crate) method_names: hashbrown::HashSet<Box<str>, RandomState>,
+    pub(crate) method_names: hashbrown::HashSet<&'static str, RandomState>,
     pub(crate) getters: RawHashMap<Box<str>, HookList<Getter>, RandomState>,
     pub(crate) keyed_getters: RawHashMap<Box<str>, HookList<KeyedGetterHook>, RandomState>,
     /// Counts registrations of methods and getters: what a member name means
@@ -3067,9 +3060,7 @@ pub fn register_method_closure<F>(
     }
     let mut world = ctx.borrow_mut();
     world.member_generation += 1;
-    if !world.method_names.contains(name) {
-        world.method_names.insert(name.into());
-    }
+    world.method_names.insert(name);
     // Roblox (checked): its reflection layer casts a method's declared
     // parameters before the method runs, and ignores extra arguments.
     let callback: MethodCallback = match super::method_params::spec(class, name) {
@@ -3080,7 +3071,7 @@ pub fn register_method_closure<F>(
     };
     world
         .methods
-        .insert(MethodKey(class.into(), name.into()), callback);
+        .insert(MethodKey(class, name), callback);
 }
 
 #[derive(Clone)]
@@ -8284,7 +8275,7 @@ impl UserData for InstanceHandle {
                 }
             }
             enum IndexStep<'k> {
-                Method(MethodCallback, String),
+                Method(MethodCallback, &'static str),
                 Workspace(String),
                 ClientService(&'k str),
                 Signal(&'k str),
@@ -8321,9 +8312,8 @@ impl UserData for InstanceHandle {
                         .find_map(|ancestor| {
                             world
                                 .methods
-                                .get(&(ancestor.as_str(), key))
-                                .cloned()
-                                .map(|m| (m, ancestor.to_string()))
+                                .get_key_value(&(ancestor.as_str(), key))
+                                .map(|(registered, callback)| (callback.clone(), registered.0))
                         })
                 } else {
                     None
@@ -8471,11 +8461,11 @@ impl UserData for InstanceHandle {
                     let method_name: String = raw_key.to_owned();
                     // Compute this once when the method is cached. The active
                     // coroutine (and therefore its phase) may change each call.
-                    let serial = uses_actor_namespace(&ctx) && class_chain(&owner).iter()
+                    let serial = uses_actor_namespace(&ctx) && class_chain(owner).iter()
                         .find_map(|class| super::enums::parallel_unsafe(class, &method_name))
                         .unwrap_or(false);
                     let f = lua.create_function(move |lua, mut args: MultiValue| {
-                        super::reflection::check_method_capability(lua, &owner, &method_name)?;
+                        super::reflection::check_method_capability(lua, owner, &method_name)?;
                         if serial {
                             require_serial(lua, &ctx2, &method_name)?;
                         }
@@ -8496,7 +8486,7 @@ impl UserData for InstanceHandle {
                                     .borrow()
                                     .nodes
                                     .class_name(&id)
-                                    .is_some_and(|class| class_is_a(class, &owner)) =>
+                                    .is_some_and(|class| class_is_a(class, owner)) =>
                             {
                                 id
                             }

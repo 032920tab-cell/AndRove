@@ -750,8 +750,8 @@ mod api {
             .map(|index| &CLASSES[index])
     }
 
-    /// `[name, kind + parallel flags, category, type, enum, first parameter, parameter count]`
-    /// of `class.key` as declared directly on `class`.
+    /// `[name, kind + parallel flags, category, type, enum, event start, event count]`.
+    /// Functions reuse event start for a packed cast range; event count stays NONE.
     pub(super) fn member(class_name: &str, key: &str) -> Option<&'static [u32; 7]> {
         let row = class(class_name)?;
         let members = &MEMBERS[row[1] as usize..row[2] as usize];
@@ -798,6 +798,20 @@ pub(crate) fn api_member_kind(class: &str, key: &str) -> Option<&'static str> {
 
 pub(super) fn parallel_unsafe(class: &str, key: &str) -> Option<bool> {
     api::member(class, key).map(|member| member[1] & 256 != 0)
+}
+
+pub(super) fn cast_tokens(class: &str, key: &str) -> Option<&'static [u16]> {
+    let member = api::member(class, key)?;
+    let range = member[5];
+    if member[1] & 255 != 2 || range == api::NONE {
+        return None;
+    }
+    let first = (range >> 8) as usize;
+    Some(&api::CAST_ARGS[first..first + (range & 255) as usize])
+}
+
+pub(super) fn cast_names() -> impl ExactSizeIterator<Item = &'static str> {
+    api::CAST_NAMES.iter().map(|&token| api::text(token))
 }
 
 /// Cold signature data is read from the same packed arena as the hot name
