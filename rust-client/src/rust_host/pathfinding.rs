@@ -1376,10 +1376,8 @@ impl NavWorld {
 
         let rows = super::geometry::RayCache::navigation_rows(&world);
         let mut mesh_work = 0;
+        let mut pending_meshes = Vec::new();
         for id in rows.navigation_candidates(expanded_bounds.low, expanded_bounds.high) {
-            if solids.len() >= MAX_OBSTACLES_IN_QUERY {
-                break;
-            }
             if !world.nodes.is_live(id) {
                 continue;
             }
@@ -1397,7 +1395,7 @@ impl NavWorld {
                     &params.costs,
                     &expanded_bounds,
                     &mut solids,
-                );
+                )?;
                 continue;
             }
             let is_bp = if let Some(&cached) = is_basepart_cache.get(cls) {
@@ -1485,44 +1483,15 @@ impl NavWorld {
                 .unwrap_or_default();
             let cost_mult = resolve_cost(&params.costs, &label, mat_name.as_deref());
 
-            if super::geometry::fixed_mesh(&world,id) {
-                if let Ok(Some(mesh)) = super::geometry::FixedGeometry::query_mesh(ctx,id,&mut mesh_work) {
-                    let mesh = std::rc::Rc::new(mesh);
-                    if pass_through || !can_collide {
-                        // A modifier applies once even when the agent touches
-                        // several faces or convex pieces of the same part.
-                        if (!label.is_empty() || cost_mult != 1.) && zones.len() < MAX_OBSTACLES_IN_QUERY {
-                            zones.push(ModifierZone {
-                                bounds, geom: ShapeGeometry::MeshZone(mesh), cost_mult, label,
-                            });
-                        }
-                        continue;
-                    }
-                    let remaining = MAX_OBSTACLES_IN_QUERY - solids.len();
-                    // Never truncate an obstacle halfway through a wall.
-                    // Retain its conservative box if the pieces cannot fit.
-                    if mesh.navigation_pieces().len() + usize::from(mesh.closed_shell()) <= remaining {
-                        if mesh.closed_shell() {
-                            solids.push(SolidObstacle {
-                                bounds, geom: ShapeGeometry::Interior(mesh.clone()),
-                                cost_mult: 1., label: String::new(), is_truss: false,
-                            });
-                        }
-                        for (index,(low,high,triangle)) in mesh.navigation_pieces().enumerate() {
-                            let bounds = Bounds { low,high };
-                            if !bounds.overlaps(&expanded_bounds) { continue; }
-                            let geom = match triangle {
-                                Some(pts) => ShapeGeometry::Triangle { pts },
-                                None => ShapeGeometry::Hull { mesh:mesh.clone(),index },
-                            };
-                            solids.push(SolidObstacle { bounds,geom,cost_mult,label:label.clone(),is_truss:false });
-                        }
-                        continue;
-                    }
-                }
-            }
             if pass_through || !can_collide {
-                if (!label.is_empty() || cost_mult != 1.0) && zones.len() < MAX_OBSTACLES_IN_QUERY {
+                if !label.is_empty() || cost_mult != 1.0 {
+                    if zones.len() >= MAX_OBSTACLES_IN_QUERY { return None; }
+                    // One modifier per part, independent of triangle count.
+                    let geom = if super::geometry::fixed_mesh(&world, id) {
+                        super::geometry::FixedGeometry::query_mesh(ctx, id, &mut mesh_work)
+                            .ok().flatten().map(|m| ShapeGeometry::MeshZone(std::rc::Rc::new(m)))
+                            .unwrap_or(geom)
+                    } else { geom };
                     zones.push(ModifierZone {
                         bounds,
                         geom,
@@ -1531,6 +1500,10 @@ impl NavWorld {
                     });
                 }
             } else {
+                if solids.len() >= MAX_OBSTACLES_IN_QUERY { return None; }
+                if super::geometry::fixed_mesh(&world, id) {
+                    pending_meshes.push((solids.len(), id));
+                }
                 solids.push(SolidObstacle {
                     bounds,
                     geom,
@@ -1538,6 +1511,43 @@ impl NavWorld {
                     label,
                     is_truss: cls == "TrussPart",
                 });
+            }
+        }
+        // Reserve every obstacle before expanding any mesh. A dense mesh
+        // must not prevent a later wall or floor from entering the grid.
+        // Descending slots allow removing an empty mesh without changing
+        // the indices of any pending reservations.
+        'expand: for (slot, id) in pending_meshes.into_iter().rev() {
+            let Ok(Some(mesh)) = super::geometry::FixedGeometry::query_mesh(ctx, id, &mut mesh_work)
+                else { continue };
+            let mesh = std::rc::Rc::new(mesh);
+            let base = solids.len();
+            let mut first = mesh.closed_shell().then(|| SolidObstacle {
+                bounds: solids[slot].bounds, geom: ShapeGeometry::Interior(mesh.clone()),
+                cost_mult: 1., label: String::new(), is_truss: false,
+            });
+            for (index, (low, high, triangle)) in mesh.navigation_pieces().enumerate() {
+                let bounds = Bounds { low, high };
+                if !bounds.overlaps(&expanded_bounds) { continue; }
+                if first.is_some() && solids.len() >= MAX_OBSTACLES_IN_QUERY {
+                    // Keep the reserved box instead of a partial surface.
+                    solids.truncate(base);
+                    continue 'expand;
+                }
+                let geom = match triangle {
+                    Some(pts) => ShapeGeometry::Triangle { pts },
+                    None => ShapeGeometry::Hull { mesh: mesh.clone(), index },
+                };
+                let piece = SolidObstacle {
+                    bounds, geom, cost_mult: solids[slot].cost_mult,
+                    label: solids[slot].label.clone(), is_truss: false,
+                };
+                if first.is_none() { first = Some(piece); } else { solids.push(piece); }
+            }
+            if let Some(piece) = first {
+                solids[slot] = piece;
+            } else {
+                solids.swap_remove(slot);
             }
         }
         let anchors = links::anchors(ctx, &workspace_id, &mut ws_memo, link_ids, params, query_bounds);
@@ -1604,10 +1614,10 @@ impl NavWorld {
         costs: &HashMap<String, f64>,
         expanded_bounds: &Bounds,
         solids: &mut Vec<SolidObstacle>,
-    ) {
+    ) -> Option<()> {
         let Some(data) = read_prop_non_materializing(world, id, "Terrain", "CollisionGeometry")
         else {
-            return;
+            return Some(());
         };
         match data.get("kind").and_then(Json::as_str) {
             Some("voxel_grid") => {
@@ -1619,40 +1629,40 @@ impl NavWorld {
                     Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?])
                 };
                 let Some(origin) = read_v3("origin") else {
-                    return;
+                    return Some(());
                 };
                 let Some(cell_size) = read_v3("cell_size") else {
-                    return;
+                    return Some(());
                 };
                 if cell_size.iter().any(|&c| !c.is_finite() || c <= 0.0) {
-                    return;
+                    return Some(());
                 }
                 let Some(dims) = data.get("dimensions").and_then(Json::as_array) else {
-                    return;
+                    return Some(());
                 };
                 if dims.len() != 3 {
-                    return;
+                    return Some(());
                 }
                 let (Some(sx), Some(sy), Some(sz)) = (
                     dims[0].as_u64(),
                     dims[1].as_u64(),
                     dims[2].as_u64(),
                 ) else {
-                    return;
+                    return Some(());
                 };
                 let (sx, sy, sz) = (sx as usize, sy as usize, sz as usize);
                 let Some(total) = sx.checked_mul(sy).and_then(|n| n.checked_mul(sz)) else {
-                    return;
+                    return Some(());
                 };
                 if total == 0 || total > 1_000_000 {
-                    return;
+                    return Some(());
                 }
                 let Some(occ) = data
                     .get("occupancy")
                     .and_then(Json::as_array)
                     .filter(|a| a.len() == total)
                 else {
-                    return;
+                    return Some(());
                 };
                 let materials = data.get("materials").and_then(Json::as_array);
                 let common_mat = data.get("material");
@@ -1681,13 +1691,11 @@ impl NavWorld {
                 for ix in ix0..ix1 {
                     for iy in iy0..iy1 {
                         for iz in iz0..iz1 {
-                            if solids.len() >= MAX_OBSTACLES_IN_QUERY {
-                                return;
-                            }
                             let flat = ix * sy * sz + iy * sz + iz;
                             if occ[flat].as_bool() != Some(true) {
                                 continue;
                             }
+                            if solids.len() >= MAX_OBSTACLES_IN_QUERY { return None; }
                             let mat_name = materials
                                 .and_then(|m| m.get(flat))
                                 .or(common_mat)
@@ -1723,7 +1731,7 @@ impl NavWorld {
                     .and_then(Json::as_array)
                     .filter(|v| !v.is_empty() && v.len() <= 65_536)
                 else {
-                    return;
+                    return Some(());
                 };
                 let Some(faces_json) = data
                     .get("indices")
@@ -1731,26 +1739,24 @@ impl NavWorld {
                     .or_else(|| data.get("faces"))
                     .and_then(Json::as_array)
                 else {
-                    return;
+                    return Some(());
                 };
                 let mut verts = Vec::with_capacity(verts_json.len());
                 for v in verts_json {
                     let Some(a) = v.as_array().filter(|a| a.len() == 3) else {
-                        return;
+                        return Some(());
                     };
                     let (Some(x), Some(y), Some(z)) =
                         (a[0].as_f64(), a[1].as_f64(), a[2].as_f64())
                     else {
-                        return;
+                        return Some(());
                     };
                     verts.push([x, y, z]);
                 }
                 let mat_name = data.get("material").and_then(material_name_from_json);
                 let cost_mult = resolve_cost(costs, "", mat_name.as_deref());
-                for face in faces_json.iter().take(MAX_TERRAIN_TRIANGLES) {
-                    if solids.len() >= MAX_OBSTACLES_IN_QUERY {
-                        break;
-                    }
+                if faces_json.len() > MAX_TERRAIN_TRIANGLES { return None; }
+                for face in faces_json {
                     let Some(f) = face.as_array().filter(|f| f.len() == 3) else {
                         continue;
                     };
@@ -1775,6 +1781,7 @@ impl NavWorld {
                     low[1] -= 0.15;
                     let bounds = Bounds { low, high };
                     if bounds.overlaps(expanded_bounds) {
+                        if solids.len() >= MAX_OBSTACLES_IN_QUERY { return None; }
                         solids.push(SolidObstacle {
                             bounds,
                             geom: ShapeGeometry::Triangle { pts },
@@ -1787,6 +1794,7 @@ impl NavWorld {
             }
             _ => {}
         }
+        Some(())
     }
 
     fn bucket_index(&self, x: f64, z: f64) -> Option<usize> {

@@ -2076,6 +2076,48 @@ fn mesh_part(id: &str, name: &str, vertices: &[[f64; 3]], faces: &[[usize; 3]]) 
 }
 
 #[test]
+fn navigation_culls_remote_mesh_faces_before_budgeting_local_walls() -> mlua::Result<()> {
+    let mut vertices = vec![];
+    let mut faces = vec![];
+    for x in [-10., 10.] {
+        let (mut v,f)=mesh_box([x,5.,0.],5.,vertices.len(),false);
+        for p in &mut v { p[2] *= 0.4; }
+        vertices.extend(v);
+        faces.extend(f);
+    }
+    // A distant tessellated strip belongs to the same part as the doorway.
+    for i in 0..8192 {
+        let x=100.+i as f64*0.01;
+        let n=vertices.len();
+        vertices.extend([[x,0.,0.],[x+0.01,0.,0.],[x,1.,0.]]);
+        faces.push([n,n+1,n+2]);
+    }
+    let mut door=mesh_part("arch","Arch",&vertices,&faces);
+    door["properties"]["Size"]=json!({"$vector3":[400,10,4]});
+    door["properties"]["CFrame"]["$cframe"]["position"]=json!([0,5,0]);
+    let mut remote=mesh_part("remote","Remote",&[[120.,0.,0.],[120.,5.,0.],[120.,0.,1.]],&[[0,1,2]]);
+    remote["properties"]["Size"]=json!({"$vector3":[300,20,4]});
+    let (lua,_world)=spatial_test_world(vec![door,remote]);
+    lua.load(r#"
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=Vector3.new(24,1,40)
+        floor.Position=Vector3.new(0,-.5,0)
+        local function route()
+            local path=game:GetService("PathfindingService"):CreatePath({AgentCanJump=false})
+            path:ComputeAsync(Vector3.new(0,2,-15),Vector3.new(0,2,15))
+            return path.Status
+        end
+        assert(route()==Enum.PathStatus.Success,"remote triangles filled the doorway")
+        local wall=Instance.new("Part",workspace)
+        wall.Anchored=true
+        wall.Size=Vector3.new(32,16,4)
+        wall.Position=Vector3.new(0,8,6)
+        assert(route()==Enum.PathStatus.NoPath,"later wall omitted")
+    "#).exec()
+}
+
+#[test]
 fn camera_obstruction_tracks_mesh_openings_and_ignores() -> mlua::Result<()> {
     let (mut v,mut f)=mesh_box([-1.5,0.,0.],0.5,0,false);
     let (right,faces)=mesh_box([1.5,0.,0.],0.5,v.len(),false);
