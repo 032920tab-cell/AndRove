@@ -97,6 +97,21 @@ fn convert(lua: &Lua, v: &Json, depth: u8) -> Result<Value> {
     }
 }
 
+pub(in crate::rust_host) fn search_rows(lua: &Lua, ctx: &WorldRef) -> Result<Value> {
+    let world = ctx.borrow();
+    let snapshot = world.snapshot["client_api"].get("avatarCatalog");
+    let host = if snapshot.is_none() {
+        client_data::lookup(lua, "avatarCatalog", None, None)
+    } else {
+        None
+    };
+    match snapshot.or(host.as_ref()) {
+        None | Some(Json::Null) => Ok(Value::Table(lua.create_table()?)),
+        Some(rows @ Json::Array(items)) if items.len() <= 10000 => convert(lua, rows, 0),
+        _ => Err(err("Invalid avatar catalog")),
+    }
+}
+
 fn host_item(lua: &Lua, key: &str, n: i64) -> Result<Option<Value>> {
     let Some(row) = client_data::lookup(lua, key, Some(&n.to_string()), None) else {
         return Ok(None);

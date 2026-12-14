@@ -680,6 +680,7 @@ fn humanoid_description(lua: &Lua, ctx: &WorldRef, json: &Json) -> mlua::Result<
 
 #[path = "catalog_queries.rs"]
 mod catalog_queries;
+pub(super) use catalog_queries::search_rows;
 #[path = "store_queries.rs"]
 mod store_queries;
 

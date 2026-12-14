@@ -54,6 +54,72 @@ impl headless_luau::rust_host::client_data::Provider for LocalCatalog {
 }
 
 #[test]
+fn catalog_search_filters_sorts_and_freezes_host_results() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    let mut items: Vec<_> = (1..=12).map(|id| json!({
+        "id":id,"name":"Blue Hat","itemType":"Asset","assetType":8,"price":13-id,
+        "creatorTargetId":42,"creatorName":"Artist","creatorType":"Group","owned":true
+    })).collect();
+    items.push(json!({"id":13,"name":"Blue Set","bundleType":"BodyParts","itemType":"Bundle",
+        "price":20,"isOffSale":true,"itemRestrictions":["Collectible"]}));
+    items.push(json!({"id":14,"name":"Red Hat","assetType":8,"price":50}));
+    let data = json!({"avatarCatalog":items});
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(data)))).unwrap();
+    run(&mut vm, r#"
+        local a=game:GetService("AvatarEditorService")
+        local p=CatalogSearchParams.new()
+        p.Limit,p.SearchKeyword,p.MaxPrice=10,"bLUe",11
+        p.AssetTypes={Enum.AvatarAssetType.Hat}
+        p.CreatorId,p.CreatorName,p.CreatorType=42,"artist",Enum.CreatorTypeFilter.Group
+        p.SortType=Enum.CatalogSortType.PriceLowToHigh
+        savedSearch=a:SearchCatalogAsync(p)
+        p.Limit=120
+        local page=savedSearch:GetCurrentPage()
+        assert(#page==10 and not savedSearch.IsFinished and page[1].Id==12 and page[1].Owned==nil)
+        page[1].Name="modified"
+        assert(savedSearch:GetCurrentPage()[1].Name=="Blue Hat")
+        assert(#a:SearchCatalog(p):GetCurrentPage()==11)
+        local bundles={BundleTypes={Enum.BundleType.BodyParts},SalesTypeFilter=Enum.SalesTypeFilter.Collectibles}
+        assert(#a:SearchCatalog(bundles):GetCurrentPage()==0)
+        bundles.IncludeOffSale=true
+        assert(a:SearchCatalog(bundles):GetCurrentPage()[1].Id==13)
+    "#);
+    vm.patch_client_data(json!({"avatarCatalog":[]})).unwrap();
+    run(&mut vm,r#"
+        savedSearch:AdvanceToNextPageAsync()
+        assert(savedSearch.IsFinished and savedSearch:GetCurrentPage()[1].Id==2)
+        assert(#game:GetService("AvatarEditorService"):SearchCatalog():GetCurrentPage()==0)
+    "#);
+}
+
+#[test]
+fn creator_store_host_rows_obey_type_price_and_metadata_identity() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    let audio = json!({"asset":{"id":7,"assetTypeId":3,"title":"Rain","durationSeconds":5}});
+    let store = |id,ty,price| json!({"asset":{"id":id,"assetTypeId":ty,"name":"Tree"},
+        "creatorStoreProduct":{"purchasePrice":{"quantity":{"significand":price}}}});
+    let data = json!({
+        "audioCatalog":[audio],"audioMetadata":{"7":audio,"8":audio},
+        "freeModels":[store(1,10,0),store(2,10,5),store(3,13,0)],
+        "freeDecals":[store(4,13,0),store(5,13,1)]
+    });
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(data)))).unwrap();
+    run(&mut vm,r#"
+        local a=game:GetService("AssetService")
+        local rows=a:GetAudioMetadataAsync({7,8,7})
+        assert(rows[1].Title=="Rain" and rows[2].Title==nil and rows[3].Duration==5)
+        local p=Instance.new("AudioSearchParams")
+        p.SearchKeyword="rain"
+        assert(a:SearchAudioAsync(p):GetCurrentPage()[1].Id==7)
+        local ins=game:GetService("InsertService")
+        local models=ins:GetFreeModelsAsync("tree",0)[1].Results
+        assert(#models==1 and models[1].AssetId==1)
+        assert(#ins:GetFreeDecalsAsync("tree",0)[1].Results==1)
+        assert(#ins:GetFreeDecalsAsync("lake",0)[1].Results==0)
+    "#);
+}
+
+#[test]
 fn catalog_provider_resolves_items_pages_and_recommendations() {
     let mut world = snapshot();
     world["client_api"].as_object_mut().unwrap().remove("items");

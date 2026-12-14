@@ -160,6 +160,13 @@ fn catalog(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<Value
         library(lua, ctx, "Rove.Catalog", include_str!("catalog.luau"))?,
     )
 }
+pub(super) fn catalog_search(lua: &Lua, ctx: &WorldRef, params: Value) -> Result<MultiValue> {
+    let rows = super::web_lookup::search_rows(lua, ctx)?;
+    library(lua, ctx, "Rove.Catalog", include_str!("catalog.luau"))?
+        .raw_get::<Function>("search")?
+        .call((params, rows))
+}
+
 pub(super) fn catalog_reader(
     lua: &Lua,
     ctx: &WorldRef,

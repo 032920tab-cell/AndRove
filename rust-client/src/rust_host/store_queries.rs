@@ -1,7 +1,7 @@
 //! Public Creator Store metadata. No asset delivery or account access. Search
 //! text stays local unless a host explicitly enables public catalog search.
 use super::*;
-use crate::rust_host::values as codec;
+use crate::rust_host::{client_data, values as codec};
 use mlua::{Result, Table};
 const ROOT: &str = "https://apis.roblox.com/toolbox-service/v2";
 const PAGE: usize = 50;
@@ -110,10 +110,18 @@ pub(super) fn metadata(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> 
     if let Some(row) = appearance_queries::session(ctx, "audioMetadata", id) {
         return Ok(Start::Ready(values(vec![codec::from_json(lua, &row)?])));
     }
-    let w = ctx.borrow();
-    if w.snapshot["client_api"].get("audioMetadata").is_some()
-        || w.snapshot["offline_sandbox"] == true
-    {
+    if ctx.borrow().snapshot["client_api"].get("audioMetadata").is_some() {
+        return Ok(Start::Ready(values(vec![Value::Nil])));
+    }
+    if let Some(row) = client_data::lookup(lua, "audioMetadata", Some(&id.to_string()), None) {
+        let result = if row["asset"]["id"].as_i64() == Some(id) {
+            translate(lua, &row, 3)?.map_or(Value::Nil, Value::Table)
+        } else {
+            Value::Nil
+        };
+        return Ok(Start::Ready(values(vec![result])));
+    }
+    if ctx.borrow().snapshot["offline_sandbox"] == true {
         return Ok(Start::Ready(values(vec![Value::Nil])));
     }
     Ok(Start::Fetch(
@@ -137,6 +145,21 @@ fn search(
     kind: &str,
     expected: i64,
 ) -> Result<Start> {
+    if !matches!(args.get(1), Some(Value::String(_)))
+        && ctx.borrow().snapshot["client_api"].get(topic).is_none()
+    {
+        if let Some(data) = client_data::lookup(lua, topic, None, None) {
+            let rows = data.as_array().filter(|rows| rows.len() <= 10000)
+                .ok_or_else(|| err("Invalid Creator Store catalog"))?;
+            let out = lua.create_table()?;
+            for row in rows {
+                if let Some(item) = translate(lua, row, expected)? {
+                    out.raw_push(item)?;
+                }
+            }
+            return Ok(Start::Ready(values(vec![Value::Table(out), Value::Nil, Value::Boolean(true)])));
+        }
+    }
     if configured(ctx, topic) {
         let w = ctx.borrow();
         let rows = match w.snapshot["client_api"].get(topic) {

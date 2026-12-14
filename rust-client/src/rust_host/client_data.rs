@@ -25,6 +25,10 @@ pub trait Provider: 'static {
     /// bundle IDs or rows for an asset ID. `recommendedBundles` takes a
     /// bundle ID; `recommendedAssets` takes a type name and context ID
     /// ("0" for defaults). Both return arrays of public catalog rows.
+    /// `avatarCatalog` returns public item rows. `audioCatalog`, `freeModels`
+    /// and `freeDecals` return Creator Store asset/creator records; these
+    /// catalogs are unkeyed so searches stay local. `audioMetadata` takes
+    /// a decimal asset ID and returns a single Creator Store record.
     fn lookup(&self, query: Query<'_>) -> Option<Value>;
 }
 struct Installed(Box<dyn Provider>);
@@ -59,6 +63,11 @@ pub(super) fn lookup(
         | "appearance"
         | "outfitAvatar"
         | "items"
+        | "avatarCatalog"
+        | "audioCatalog"
+        | "freeModels"
+        | "freeDecals"
+        | "audioMetadata"
         | "bundles"
         | "bundlesByAsset"
         | "recommendedBundles"

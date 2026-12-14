@@ -14,7 +14,7 @@ local function copy(value)
 end
 local function pages(name,items,limit,fetch,cursor)
     limit=limit or 50
-    assert(limit%1==0 and limit>=1 and limit<=100,"Invalid page size")
+    assert(limit%1==0 and limit>=1 and (limit<=100 or (name=="CatalogPages" and limit==120)),"Invalid page size")
     local page={Name=name,ClassName=name,IsFinished=#items<=limit and not cursor}
     local index,result=1
     function page.IsA(self,class)
@@ -156,6 +156,86 @@ end
 
 local function contains(text,needle)
     return needle=="" or (text and string.find(string.lower(text),string.lower(needle),1,true)~=nil)
+end
+local function typeSet(list)
+    if #list==0 then return nil end
+    local set={}
+    for _,kind in list do set[kind.Name],set[kind.Value]=true,true end
+    return set
+end
+local function hasLabel(list,label)
+    if type(list)~="table" then return false end
+    for _,v in list do if v==label then return true end end
+    return false
+end
+function M.search(params,rows)
+    local p=params
+    if p==nil or type(p)=="table" then
+        p=CatalogSearchParams.new()
+        if params then
+            for k,v in next,params do p[k]=v end
+        end
+    end
+    assert(typeof(p)=="CatalogSearchParams","Expected CatalogSearchParams")
+    local assets,bundles=typeSet(p.AssetTypes),typeSet(p.BundleTypes)
+    local category,sales=p.CategoryFilter,p.SalesTypeFilter
+    local creator,creatorId,creatorName=p.CreatorType,p.CreatorId,string.lower(p.CreatorName)
+    local low,high,keyword,off=p.MinPrice,p.MaxPrice,p.SearchKeyword,p.IncludeOffSale
+    local function accepts(row)
+        if type(row)~="table" or type(row.Id)~="number" or row.Id<=0 or row.Id%1~=0
+            or type(row.Name)~="string" or not contains(row.Name,keyword) then return false end
+        if assets or bundles then
+            local bundle=row.ItemType=="Bundle" or row.ItemType==2 or row.BundleType~=nil or row.BundleTypeId~=nil
+            if bundle then
+                if not bundles or not bundles[row.BundleType or row.BundleTypeId] then return false end
+            elseif not assets or not assets[row.AssetType or row.AssetTypeId] then return false end
+        end
+        local price=tonumber(row.Price or row.LowestPrice) or 0
+        if price<low or price>high then return false end
+        if not off and (row.IsOffSale or row.IsForSale==false or row.PriceStatus=="Off Sale"
+            or hasLabel(row.ItemStatus,"OffSale")) then return false end
+        if creatorId~=0 and creatorId~=(row.CreatorTargetId or row.CreatorId) then return false end
+        if creatorName~="" and (type(row.CreatorName)~="string" or string.lower(row.CreatorName)~=creatorName) then return false end
+        if creator.Name~="All" and not matches(row.CreatorType,creator) then return false end
+        local collectible=row.CollectibleItemId~=nil or hasLabel(row.ItemRestrictions,"Collectible")
+        local premium=hasLabel(row.ItemRestrictions,"Premium") or row.IsPremium==true
+        if category.Name~="None" and not matches(row.CategoryFilter or row.Category,category)
+            and not hasLabel(row.Categories,category.Name)
+            and not (category.Name=="Collectibles" and collectible or category.Name=="Premium" and premium) then return false end
+        return sales.Name=="All" or matches(row.SalesTypeFilter or row.SalesType,sales)
+            or sales.Name=="Collectibles" and collectible or sales.Name=="Premium" and premium
+    end
+    local order,period=p.SortType.Name,p.SortAggregation.Name
+    local function score(row)
+        if order=="PriceLowToHigh" or order=="PriceHighToLow" then return tonumber(row.Price or row.LowestPrice) or 0 end
+        if order=="RecentlyCreated" then
+            local stamp=row.Created or row.CreateTime
+            if type(stamp)=="string" or type(stamp)=="number" then return stamp end
+            return row.Id
+        end
+        local stats=type(row.Aggregates)=="table" and row.Aggregates[period] or row
+        if type(stats)~="table" then return 0 end
+        if order=="MostFavorited" then return tonumber(stats.FavoriteCount or stats.Favorites) or 0 end
+        return tonumber(stats.PurchaseCount or stats.Sales) or 0
+    end
+    local out,rank,scores={},{},{}
+    for i,row in rows do
+        if accepts(row) then
+            if order~="Relevance" then rank[row],scores[row]=i,score(row) end
+            row.Aggregates=nil
+            table.insert(out,row)
+        end
+    end
+    if order~="Relevance" then
+        table.sort(out,function(a,b)
+            local x,y=scores[a],scores[b]
+            if x==y then return rank[a]<rank[b] end
+            if type(x)~=type(y) then return type(x)=="string" end
+            if order=="PriceLowToHigh" then return x<y end
+            return x>y
+        end)
+    end
+    return pages("CatalogPages",out,p.Limit)
 end
 local function free(fetch,o,term,page)
     assert(type(term)=="string" and #term<=256,"Invalid search text")

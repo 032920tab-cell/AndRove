@@ -308,7 +308,6 @@ type PhysicsServiceStates =
 
 #[path = "service_pages.rs"]
 mod service_pages;
-use service_pages::LocalPages;
 
 fn chat_set_bubble_chat_settings(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     if !matches!(args.front(), Some(Value::Table(_))) {
@@ -8541,9 +8540,7 @@ fn avatar_editor_service_method(
                     )));
                 }
             }
-            Ok(MultiValue::from_vec(vec![Value::UserData(
-                lua.create_userdata(LocalPages::empty("CatalogPages"))?,
-            )]))
+            super::engine_methods::catalog_search(lua, ctx, values.into_iter().next().unwrap_or(Value::Nil))
         }
         _ => Err(expected("AvatarEditorService", method)),
     }
