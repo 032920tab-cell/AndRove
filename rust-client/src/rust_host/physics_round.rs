@@ -7,7 +7,9 @@ fn radius(body: &SimulatedAssembly) -> f64 {
 }
 
 pub(super) fn supported(a: &SimulatedAssembly, b: &SimulatedAssembly) -> bool {
-    (a.shape <= 2 && b.shape <= 2) || matches!((a.shape, b.shape), (0, 3 | 4) | (3 | 4, 0))
+    (a.shape <= 2 && b.shape <= 2)
+        || matches!((a.shape, b.shape), (0, 3 | 4) | (3 | 4, 0))
+        || poly::pair(a, b)
 }
 
 pub(super) fn contact(
@@ -16,6 +18,9 @@ pub(super) fn contact(
 ) -> Option<(summaries::Face, f64)> {
     if a.shape == 1 && b.shape == 1 {
         return box_contact::contact(a, b);
+    }
+    if poly::pair(a, b) {
+        return poly::contact(a, b);
     }
     if drum::parallel(a, b) {
         return drum::contact(a, b);
@@ -134,7 +139,6 @@ pub(super) fn cast_simple(
 #[derive(Default)]
 pub(super) struct Sweep {
     rows: Vec<(usize, Aabb3)>,
-    include_wedges: bool,
 }
 
 impl Sweep {
@@ -145,13 +149,9 @@ impl Sweep {
         h: f64,
     ) -> bool {
         self.rows.clear();
-        self.include_wedges = order.iter().any(|&i| {
-            let b = &bodies[i];
-            b.shape == 0 && b.humanoid_id.is_none() && b.members.is_empty()
-        });
         order.iter().any(|&i| {
             let body = &bodies[i];
-            (body.shape <= 2 || (self.include_wedges && body.shape <= 4))
+            body.shape <= 4
                 && body.humanoid_id.is_none()
                 && body.members.is_empty()
                 && dot3(body.lin_vel, body.lin_vel) * h * h >= 0.25 * radius(body).powi(2)
@@ -160,7 +160,6 @@ impl Sweep {
 
     pub(super) fn collect(&mut self, index: usize, body: &mut SimulatedAssembly) -> bool {
         if body.shape > 4
-            || (body.shape > 2 && !self.include_wedges)
             || !body.can_collide
             || !body.members.is_empty()
             || body.humanoid_id.is_some()
@@ -206,7 +205,9 @@ impl Sweep {
                     continue;
                 }
                 if a.shape != 0 || b.shape != 0 {
-                    let time = if drum::parallel(a, b) {
+                    let time = if poly::pair(a, b) {
+                        poly::impact(a, b, limit)
+                    } else if drum::parallel(a, b) {
                         drum::impact(a, b, limit)
                     } else if a.shape == 1 && b.shape == 1 {
                         box_contact::impact(a, b, limit)

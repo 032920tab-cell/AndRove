@@ -1,0 +1,290 @@
+//! Translating convex polyhedra. Vertex coordinates are relative to the
+//! part origin to keep interval and clipping math accurate far from zero.
+use super::*;
+type V = [f64; 3];
+const BOX: &[&[usize]] = &[
+    &[0, 1, 2, 3],
+    &[4, 5, 6, 7],
+    &[0, 1, 5, 4],
+    &[1, 2, 6, 5],
+    &[2, 3, 7, 6],
+    &[3, 0, 4, 7],
+];
+const WEDGE: &[&[usize]] = &[
+    &[0, 1, 2, 3],
+    &[0, 1, 6, 7],
+    &[1, 2, 6],
+    &[2, 3, 7, 6],
+    &[3, 0, 7],
+];
+const CORNER: &[&[usize]] = &[
+    &[0, 1, 2, 3],
+    &[0, 1, 5],
+    &[1, 2, 5],
+    &[2, 3, 5],
+    &[3, 0, 5],
+];
+
+struct Hull {
+    points: [V; 8],
+    faces: &'static [&'static [usize]],
+    normals: [V; 6],
+    edges: [V; 8],
+    count: usize,
+}
+impl Hull {
+    fn new(body: &SimulatedAssembly) -> Self {
+        let [x, y, z] = body.collision_half();
+        let r = orthonormalize(body.rot);
+        let points = [
+            [-x, -y, -z],
+            [x, -y, -z],
+            [x, -y, z],
+            [-x, -y, z],
+            [-x, y, -z],
+            [x, y, -z],
+            [x, y, z],
+            [-x, y, z],
+        ]
+        .map(|p| mul_mat_vec(&r, p));
+        let faces = match body.shape {
+            3 => WEDGE,
+            4 => CORNER,
+            _ => BOX,
+        };
+        let mut hull = Self {
+            points,
+            faces,
+            normals: [[0.; 3]; 6],
+            edges: [[0.; 3]; 8],
+            count: 0,
+        };
+        for (i, &face) in faces.iter().enumerate() {
+            let p = points[face[0]];
+            let n = normalize3(cross3(sub3(points[face[1]], p), sub3(points[face[2]], p)));
+            // The origin is on the ramp itself. Use the base center
+            // shifted slightly upward from the bottom as an interior point.
+            let interior = mul_mat_vec(&r, [0., -y * 0.5, 0.]);
+            hull.normals[i] = scale3(n, dot3(n, sub3(p, interior)).signum());
+            for j in 0..face.len() {
+                let edge = normalize3(sub3(points[face[j]], points[face[(j + 1) % face.len()]]));
+                if !hull.edges[..hull.count]
+                    .iter()
+                    .any(|e| dot3(*e, edge).abs() > 1. - 1e-12)
+                {
+                    hull.edges[hull.count] = edge;
+                    hull.count += 1;
+                }
+            }
+        }
+        hull
+    }
+    fn vertices(&self) -> impl Iterator<Item = V> + '_ {
+        self.faces[0]
+            .iter()
+            .chain(self.faces[1].iter())
+            .map(|&k| self.points[k])
+    }
+    fn interval(&self, n: V) -> (f64, f64) {
+        self.vertices()
+            .map(|p| dot3(p, n))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), d| {
+                (lo.min(d), hi.max(d))
+            })
+    }
+    // The farthest pair on a support line is the complete contact edge.
+    // A single support vertex gives a zero-length segment.
+    fn support_segment(&self, n: V) -> (V, V) {
+        let max = self.interval(n).1;
+        let mut points = self.vertices().filter(|&p| dot3(n, p) >= max - 1e-7);
+        let p = points.next().unwrap_or(self.points[0]);
+        let q = points
+            .max_by(|&x, &y| len3(sub3(x, p)).total_cmp(&len3(sub3(y, p))))
+            .unwrap_or(p);
+        (p, sub3(q, p))
+    }
+    fn facing(&self, n: V) -> usize {
+        let mut k = 0;
+        for i in 1..self.faces.len() {
+            if dot3(self.normals[i], n) > dot3(self.normals[k], n) {
+                k = i;
+            }
+        }
+        k
+    }
+}
+
+pub(super) fn pair(a: &SimulatedAssembly, b: &SimulatedAssembly) -> bool {
+    matches!((a.shape, b.shape), (3 | 4, 1 | 3 | 4) | (1, 3 | 4))
+}
+
+// Each axis gives a window of overlap. At zero time the shallower
+// translation to either side also handles containment correctly.
+fn solve(
+    a: &SimulatedAssembly,
+    b: &SimulatedAssembly,
+    limit: f64,
+) -> Option<(f64, summaries::Face, f64)> {
+    let left = Hull::new(a);
+    let right = Hull::new(b);
+    let delta = sub3(a.pos, b.pos);
+    let velocity = sub3(a.lin_vel, b.lin_vel);
+    let mut enter = 0.;
+    let mut exit = limit;
+    let mut depth = f64::INFINITY;
+    let mut normal = [0.; 3];
+    let axes = left.normals[..left.faces.len()]
+        .iter()
+        .chain(&right.normals[..right.faces.len()])
+        .copied()
+        .chain(left.edges[..left.count].iter().flat_map(|&x| {
+            right.edges[..right.count].iter().filter_map(move |&y| {
+                let axis = cross3(x, y);
+                let len = len3(axis);
+                (len > 1e-7).then(|| scale3(axis, 1. / len))
+            })
+        }));
+    for n in axes {
+        let (al, ah) = left.interval(n);
+        let (bl, bh) = right.interval(n);
+        let offset = dot3(delta, n);
+        let low = bl - ah - offset;
+        let high = bh - al - offset;
+        let speed = dot3(velocity, n);
+        if low > 1e-7 || high < -1e-7 {
+            if limit == 0. || speed.abs() < 1e-10 {
+                return None;
+            }
+        }
+        if speed.abs() > 1e-10 && limit > 0. {
+            let (t0, t1) = (low / speed, high / speed);
+            let start = t0.min(t1);
+            exit = exit.min(t0.max(t1));
+            if start > enter {
+                enter = start;
+                normal = scale3(n, -speed.signum());
+            }
+            if enter > exit || exit < 0. {
+                return None;
+            }
+        }
+        if enter == 0. && high.min(-low) < depth - 1e-8 {
+            depth = high.min(-low);
+            normal = if high < -low { n } else { scale3(n, -1.) };
+        }
+    }
+    if enter > 0. {
+        depth = 0.;
+    }
+    let origin = add3(a.pos, scale3(a.lin_vel, enter));
+    let separation = add3(delta, scale3(velocity, enter));
+    let (point, area) = patch(&left, &right, separation, normal, depth);
+    Some((
+        enter,
+        summaries::Face {
+            normal,
+            point: add3(origin, point),
+            area,
+        },
+        depth,
+    ))
+}
+
+fn patch(a: &Hull, b: &Hull, delta: V, n: V, depth: f64) -> (V, f64) {
+    let i = a.facing(scale3(n, -1.));
+    let j = b.facing(n);
+    if -dot3(a.normals[i], n) < 1. - 1e-9 && dot3(b.normals[j], n) < 1. - 1e-9 {
+        let (p, u) = a.support_segment(scale3(n, -1.));
+        let (q, v) = b.support_segment(n);
+        let q = sub3(q, delta);
+        let w = sub3(q, p);
+        let (uu, uv, vv) = (dot3(u, u), dot3(u, v), dot3(v, v));
+        let (x, y) = (dot3(w, u), dot3(w, v));
+        let det = uu * vv - uv * uv;
+        let unit = |num: f64, den: f64| {
+            if den > 1e-16 {
+                (num / den).clamp(0., 1.)
+            } else {
+                0.
+            }
+        };
+        let s = unit(x * vv - y * uv, det);
+        let t = unit(uv * s - y, vv);
+        let s = unit(x + uv * t, uu);
+        return (
+            scale3(add3(add3(p, scale3(u, s)), add3(q, scale3(v, t))), 0.5),
+            0.,
+        );
+    }
+    let flip = dot3(a.normals[i], n).abs() < dot3(b.normals[j], n);
+    let (reference, incident, ref_face, inc_face, offset, base) = if flip {
+        (b, a, j, i, delta, scale3(delta, -1.))
+    } else {
+        (a, b, i, j, scale3(delta, -1.), [0.; 3])
+    };
+    let outer = reference.normals[ref_face];
+    let face = reference.faces[ref_face];
+    let mut poly = [[0.; 3]; 10];
+    let mut count = incident.faces[inc_face].len();
+    for (p, &k) in poly.iter_mut().zip(incident.faces[inc_face]) {
+        *p = add3(incident.points[k], offset);
+    }
+    for k in 0..face.len() {
+        let p = reference.points[face[k]];
+        let q = reference.points[face[(k + 1) % face.len()]];
+        let r = reference.points[face[(k + 2) % face.len()]];
+        let mut side = normalize3(cross3(sub3(q, p), outer));
+        if dot3(side, sub3(r, p)) > 0. {
+            side = scale3(side, -1.);
+        }
+        count = box_contact::clip(&mut poly, count, side, dot3(side, p) + 1e-7);
+    }
+    let plane = dot3(outer, reference.points[face[0]]);
+    count = box_contact::clip(&mut poly, count, outer, plane + 1e-6);
+    let mut area = 0.;
+    let mut sum = [0.; 3];
+    for k in 2..count {
+        let (p, q, r) = (poly[0], poly[k - 1], poly[k]);
+        let weight = dot3(outer, cross3(sub3(q, p), sub3(r, p))).abs() * 0.5;
+        area += weight;
+        sum = add3(sum, scale3(add3(p, add3(q, r)), weight / 3.));
+    }
+    let p = if area > 1e-12 {
+        scale3(sum, 1. / area)
+    } else if count > 0 {
+        scale3(
+            poly[..count].iter().copied().fold([0.; 3], add3),
+            1. / count as f64,
+        )
+    } else {
+        poly[0]
+    };
+    let point = add3(
+        base,
+        add3(p, scale3(outer, plane - dot3(p, outer) - depth * 0.5)),
+    );
+    (point, area)
+}
+
+pub(super) fn impact(a: &SimulatedAssembly, b: &SimulatedAssembly, limit: f64) -> Option<f64> {
+    let (time, face, depth) = solve(a, b, limit)?;
+    if time <= 1e-10 {
+        let velocity = |body: &SimulatedAssembly| {
+            add3(
+                body.lin_vel,
+                cross3(body.ang_vel, sub3(face.point, body.center())),
+            )
+        };
+        if depth > 1e-6 || dot3(sub3(velocity(a), velocity(b)), face.normal) >= -1e-8 {
+            return None;
+        }
+    }
+    Some(time)
+}
+
+pub(super) fn contact(
+    a: &SimulatedAssembly,
+    b: &SimulatedAssembly,
+) -> Option<(summaries::Face, f64)> {
+    solve(a, b, 0.).map(|(_, face, depth)| (face, depth))
+}

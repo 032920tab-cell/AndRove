@@ -43,7 +43,7 @@ impl BoxPose {
 }
 
 // A clipped quadrilateral gains at most one vertex per plane.
-fn clip(poly: &mut [V; 10], count: usize, normal: V, limit: f64) -> usize {
+pub(super) fn clip(poly: &mut [V; 10], count: usize, normal: V, limit: f64) -> usize {
     if count == 0 {
         return 0;
     }

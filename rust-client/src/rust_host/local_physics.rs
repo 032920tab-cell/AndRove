@@ -57,6 +57,8 @@ mod precise;
 mod round;
 #[path = "physics_box.rs"]
 mod box_contact;
+#[path = "physics_poly.rs"]
+mod poly;
 #[path = "physics_drum.rs"]
 mod drum;
 #[path = "physics_compound.rs"]
@@ -6824,6 +6826,68 @@ mod tests {
             b.AssemblyAngularVelocity,b.AssemblyLinearVelocity=Vector3.zero,Vector3.zero
             workspace:StepPhysics(1/240)
             assert(math.abs(a.Position.Y-32.75-1/240)<.001,tostring(a.Position))
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn boxes_and_wedges_hit_moving_slopes_instead_of_crossing() {
+        let (lua,_world,_sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            for i,class in {"WedgePart","CornerWedgePart","CornerWedgePart"} do
+                local ramp=Instance.new(class,workspace)
+                -- The last case overhangs the edge of the triangular face.
+                ramp.Size=Vector3.one*(if i==3 then 8 else 16)
+                ramp.CFrame=CFrame.new(0,i*50,0)*CFrame.Angles(0,.4,0)
+                local n=ramp.CFrame:VectorToWorldSpace((if i==1 then Vector3.new(0,1,-1) else Vector3.new(-1,1,0)).Unit)
+                local center=ramp.AssemblyCenterOfMass
+                local face=center-n*(center-ramp.Position):Dot(n)
+                local block=Instance.new("Part",workspace)
+                block.Size=Vector3.one*2
+                block.CFrame=CFrame.lookAt(face+n*6,face)
+                local props=PhysicalProperties.new(1,0,1)
+                ramp.CustomPhysicalProperties,block.CustomPhysicalProperties=props,props
+                ramp.AssemblyLinearVelocity,block.AssemblyLinearVelocity=60*n,-600*n
+                workspace:StepPhysics(1/60,{ramp,block})
+                local relative=block.AssemblyLinearVelocity-ramp.AssemblyLinearVelocity
+                if i==3 then
+                    assert(relative:Dot(n)>0 and block.AssemblyAngularVelocity.Magnitude>.02)
+                    continue
+                end
+                assert((relative-660*n).Magnitude<.05,tostring(relative))
+                assert(math.abs((block.Position-ramp.Position):Dot(n)-7)<.01)
+                assert(block.AssemblyAngularVelocity.Magnitude<.02,tostring(block.AssemblyAngularVelocity))
+                assert(ramp.AssemblyAngularVelocity.Magnitude<.02)
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn moving_wedge_faces_exchange_momentum_and_leave_upper_gap_open() {
+        let (lua,_world,_sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local function ramp(pos)
+                local p=Instance.new("WedgePart",workspace)
+                p.Size=Vector3.one*6
+                p.CFrame=CFrame.new(pos)
+                p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                return p
+            end
+            local n=Vector3.new(0,1,-1).Unit
+            local origin=Vector3.yAxis*40
+            local a,b=ramp(origin-5*n),ramp(origin+5*n)
+            b.CFrame=b.CFrame*CFrame.Angles(math.pi,0,0)
+            a.AssemblyLinearVelocity,b.AssemblyLinearVelocity=n*480,-n*480
+            local c=ramp(80*Vector3.yAxis)
+            local p=Instance.new("Part",workspace)
+            p.Size=Vector3.one
+            p.CFrame=CFrame.new(-5,82,-2)
+            p.AssemblyLinearVelocity=Vector3.xAxis*600
+            workspace:StepPhysics(1/60)
+            assert((a.AssemblyLinearVelocity+480*n).Magnitude<.05,tostring(a.AssemblyLinearVelocity))
+            assert((b.AssemblyLinearVelocity-480*n).Magnitude<.05)
+            assert(math.abs(p.Position.X-5)<.001 and c.AssemblyLinearVelocity.Magnitude==0)
         "#).exec().unwrap();
     }
 
