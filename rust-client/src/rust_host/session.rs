@@ -280,6 +280,7 @@ struct Vm {
     next_job: u64,
     started: Instant,
     last_step: Instant,
+    arrival_checked: bool,
     memory_limit: usize,
     actor_io: super::actor_io::ActorIoRouter,
     last_prune: Instant,
@@ -434,6 +435,7 @@ impl Vm {
             next_job: 1,
             started,
             last_step: started,
+            arrival_checked: false,
             stage_timings: BTreeMap::new(),
             memory_limit: memory as usize * 1024 * 1024,
             actor_io: super::actor_io::ActorIoRouter::default(),
@@ -767,6 +769,15 @@ impl Vm {
         } else {
             self.pump(budget, &received_changes, export_mutations, known_status)?
         };
+        // Init pumps a frame before the owner can install its data provider.
+        // Allow startup listeners to connect, then consume the arrival once.
+        if !self.arrival_checked && op != "init"
+            && self.world.borrow().snapshot["initial_replication_complete"] == true
+        {
+            self.arrival_checked = true;
+            services::notify_teleport_arrival(&self.lua, &self.world)
+                .map_err(|e| e.to_string())?;
+        }
         response["far_nodes_pruned"] = json!(self.nodes_pruned);
         if export_mutations {
             response["destroyed_forgotten"] = json!(self.destroyed_forgotten);

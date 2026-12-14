@@ -70,10 +70,20 @@ fn arrival_provider_seeds_only_the_current_world_once() {
         assert(ts:GetLocalPlayerTeleportData().level==3)
         assert(ts:GetTeleportSetting("volume")==.25)
         ts:SetTeleportSetting("volume",.5)
+        arrivals=0
+        ts.LocalPlayerArrivedFromTeleport:Connect(function(gui,data)
+            assert(gui==ts:GetArrivingTeleportGui() and data.level==3)
+            data.level=99
+            arrivals+=1
+        end)
     "#);
+    for _ in 0..3 {
+        call(&mut vm,json!({"op":"poll","timeout_ms":100}));
+    }
     vm.set_client_data_provider(None).unwrap();
     run(&mut vm, r#"
         local ts=game:GetService("TeleportService")
+        assert(arrivals==1,tostring(arrivals))
         assert(ts:GetLocalPlayerTeleportData().level==3)
         assert(ts:GetTeleportSetting("volume")==.5)
     "#);
@@ -83,6 +93,39 @@ fn arrival_provider_seeds_only_the_current_world_once() {
         assert(ts:GetArrivingTeleportGui()==nil)
         assert(ts:GetLocalPlayerTeleportData()==nil and ts:GetTeleportSetting("volume")==nil)
     "#);
+}
+
+#[test]
+fn arrival_waits_for_load_and_never_replays_or_fires_on_normal_join() {
+    for teleported in [false, true] {
+        let mut initial = snapshot();
+        initial["initial_replication_complete"] = json!(false);
+        if teleported {
+            initial["client_api"]["teleportArrival"] = json!({"data":false});
+        }
+        let mut vm = Runtime::new(initial, 32).unwrap();
+        run(&mut vm, r#"
+            arrivals=0
+            local ts=game:GetService("TeleportService")
+            ts.LocalPlayerArrivedFromTeleport:Connect(function(gui,data)
+                assert(gui==nil and data==false)
+                arrivals+=1
+            end)
+        "#);
+        run(&mut vm, "assert(arrivals==0)");
+        call(&mut vm, json!({"op":"update","timeout_ms":500,"delta":{
+            "version":1,"delta":true,"sequence":1,"actions":[],
+            "initial_replication_complete":true
+        }}));
+        call(&mut vm, json!({"op":"poll","timeout_ms":100}));
+        run(&mut vm, r#"
+            game:GetService("TeleportService").LocalPlayerArrivedFromTeleport:Connect(function()
+                error("late listener received old arrival")
+            end)
+        "#);
+        call(&mut vm, json!({"op":"poll","timeout_ms":100}));
+        assert_eq!(run(&mut vm,"return arrivals"),if teleported {json!([1.0])} else {json!([0.0])});
+    }
 }
 
 #[test]

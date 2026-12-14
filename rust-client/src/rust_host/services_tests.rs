@@ -2452,6 +2452,9 @@ fn teleport_service_auto_provisions_records_bounded_requests_options_settings_gu
         local party_job = ts:TeleportPartyAsync(5050, { lp, buddy }, { squad = "alpha" })
         assert(type(party_job) == "string" and #party_job == 36)
         assert(ts:GetLocalPlayerTeleportData().squad == "alpha")
+        ts:TeleportToSpawnByName(6060, "North", lp, { stage = 2 }, loading_screen)
+        assert(not pcall(function() ts:TeleportToSpawnByName(6060, "") end))
+        assert(not pcall(function() ts:TeleportToSpawnByName(6060, "North", foreign_player) end))
 
         -- Validation errors
         assert(not pcall(function() ts:Teleport(0) end))
@@ -2478,13 +2481,17 @@ fn teleport_service_auto_provisions_records_bounded_requests_options_settings_gu
         .unwrap();
     assert_eq!(
         fired,
-        "Started:1818:|Started:2020:ArenaSpawn|Started:3030:VipPad|Started:4040:|Started:4041:|Started:5050:"
+        "Started:1818:|Started:2020:ArenaSpawn|Started:3030:VipPad|Started:4040:|Started:4041:|Started:5050:|Started:6060:North"
     );
 
     {
         let guard = world.borrow();
         let reqs = guard.effects["teleport_requests"].as_array().unwrap();
-        assert_eq!(reqs.len(), 6);
+        assert_eq!(reqs.len(), 7);
+        assert_eq!(reqs[6]["kind"], "TeleportToSpawnByName");
+        assert_eq!(reqs[6]["spawn_name"], "North");
+        assert_eq!(reqs[6]["teleport_data"]["stage"], 2);
+        assert_eq!(reqs[6]["custom_loading_screen"],reqs[0]["custom_loading_screen"]);
         assert_eq!(reqs[0]["kind"], "Teleport");
         assert_eq!(reqs[0]["place_id"], 1818);
         assert_eq!(reqs[1]["kind"], "TeleportToPlaceInstance");

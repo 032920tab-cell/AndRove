@@ -6110,6 +6110,7 @@ method_wrapper!(
     teleport_service_method,
     "TeleportToPrivateServer"
 );
+method_wrapper!(tp_spawn, teleport_service_method, "TeleportToSpawnByName");
 method_wrapper!(tp_teleport_async, teleport_service_method, "TeleportAsync");
 method_wrapper!(
     tp_teleport_party_async,
@@ -6690,6 +6691,33 @@ fn teleport_options_method(
     Ok(out)
 }
 
+fn arriving_gui(lua: &Lua, ctx: &WorldRef) -> mlua::Result<Value> {
+    let gui = with_teleport_service_state(lua, ctx, |state| state.arriving_gui.clone());
+    let live = gui.filter(|gid| {
+        let w = ctx.borrow();
+        w.nodes.is_live(gid) && w.nodes.class_name(gid) == Some("ScreenGui")
+    });
+    match live {
+        Some(gid) => world::instance(lua, ctx, &gid),
+        None => Ok(Value::Nil),
+    }
+}
+
+pub(super) fn notify_teleport_arrival(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    const EVENT: &str = "LocalPlayerArrivedFromTeleport";
+    let Some(id) = ctx.borrow().services.get("TeleportService").cloned() else {
+        return Ok(());
+    };
+    if !teleport_service_is_live(ctx, &id) || !super::signals::has_receivers(lua, ctx, &id, EVENT)? {
+        return Ok(());
+    }
+    let Some(data) = with_teleport_service_state(lua, ctx, |state| state.arrival_data.clone()) else {
+        return Ok(());
+    };
+    let args = MultiValue::from_vec(vec![arriving_gui(lua, ctx)?, values::from_json(lua, &data)?]);
+    super::signals::fire(lua, ctx, &id, EVENT, args)
+}
+
 fn teleport_service_method(
     lua: &Lua,
     ctx: &WorldRef,
@@ -6703,35 +6731,40 @@ fn teleport_service_method(
     let values = collect_args(args);
     let mut out = MultiValue::new();
     match method {
-        "Teleport" => {
-            if values.is_empty() || values.len() > 4 {
+        "Teleport" | "TeleportToSpawnByName" => {
+            let named = method == "TeleportToSpawnByName";
+            let first = if named { 2 } else { 1 };
+            if values.len() < first || values.len() > first + 3 {
                 return Err(mlua::Error::RuntimeError(
-                    "Teleport expects (placeId, player?, teleportData?, customLoadingScreen?)"
-                        .into(),
+                    format!("{method} expects placeId{} followed by optional player, teleportData and customLoadingScreen",
+                        if named { " and spawnName" } else { "" }),
                 ));
             }
-            let place_id = teleport_place_id_arg(values.first(), "Teleport")?;
-            let player_id = teleport_optional_player_arg(ctx, values.get(1), "Teleport")?;
-            let tp_data = match values.get(2) {
+            let place_id = teleport_place_id_arg(values.first(), method)?;
+            let spawn = if named {
+                Some(teleport_bounded_string(&values[1], method, "spawnName", MAX_TELEPORT_STRING_BYTES, false)?)
+            } else { None };
+            let player_id = teleport_optional_player_arg(ctx, values.get(first), method)?;
+            let tp_data = match values.get(first+1) {
                 None | Some(Value::Nil) => None,
-                Some(v) => Some(encode_teleport_data(lua, v, "Teleport")?),
+                Some(v) => Some(encode_teleport_data(lua, v, method)?),
             };
-            let loading_gui = teleport_optional_gui_arg(ctx, values.get(3), "Teleport")?;
+            let loading_gui = teleport_optional_gui_arg(ctx, values.get(first+2), method)?;
             if let Some(ref data) = tp_data {
                 with_teleport_service_state(lua, ctx, |state| {
                     state.local_teleport_data = Some(data.clone());
                 });
             }
             let req = json!({
-                "kind": "Teleport",
+                "kind": method,
                 "place_id": place_id,
                 "job_id": Json::Null,
                 "player_id": player_id,
-                "spawn_name": "",
+                "spawn_name": spawn.as_deref().unwrap_or(""),
                 "teleport_data": tp_data,
                 "custom_loading_screen": loading_gui,
             });
-            record_teleport_request_and_notify(lua, ctx, place_id, None, req)?;
+            record_teleport_request_and_notify(lua, ctx, place_id, spawn.as_deref(), req)?;
         }
         "TeleportToPlaceInstance" => {
             if values.len() < 2 || values.len() > 6 {
@@ -7045,15 +7078,7 @@ fn teleport_service_method(
             if !values.is_empty() {
                 return Err(mlua::Error::runtime("GetArrivingTeleportGui takes no arguments"));
             }
-            let gui = with_teleport_service_state(lua, ctx, |state| state.arriving_gui.clone());
-            let live = gui.filter(|gid| {
-                let w = ctx.borrow();
-                w.nodes.is_live(gid) && w.nodes.class_name(gid) == Some("ScreenGui")
-            });
-            out.push_back(match live {
-                Some(gid) => world::instance(lua, ctx, &gid)?,
-                None => Value::Nil,
-            });
+            out.push_back(arriving_gui(lua, ctx)?);
         }
         "GetTeleportGui" => {
             if !values.is_empty() {
@@ -9508,6 +9533,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     }
     for (name, method) in [
         ("Teleport", tp_teleport as world::Method),
+        ("TeleportToSpawnByName", tp_spawn),
         ("TeleportToPlaceInstance", tp_teleport_to_instance),
         ("TeleportToPrivateServer", tp_teleport_to_private),
         ("TeleportAsync", tp_teleport_async),
