@@ -654,14 +654,16 @@ impl Runtime {
             "timeout_ms":timeout_ms}))
     }
 
+    pub(crate) fn pending_task_count(&self) -> u64 {
+        self.diagnostics.get("pending_tasks").and_then(Value::as_u64).unwrap_or(0)
+    }
+
+    pub(crate) fn event_cursor(&self) -> u64 {
+        self.events.sequence
+    }
+
     pub fn events(&self, after: u64) -> Value {
-        self.events.read(
-            after,
-            self.diagnostics
-                .get("pending_tasks")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-        )
+        self.events.read(after, self.pending_task_count())
     }
 
     pub fn summary(&self) -> Value {
@@ -847,6 +849,18 @@ impl EventHistory {
         self.entries.push_back((event, size));
     }
     fn read(&self, after: u64, pending: u64) -> Value {
+        if after == self.sequence {
+            // Caught up: no history walk or list of event references.
+            let mut reply = serde_json::Map::with_capacity(7);
+            reply.insert("cursor".into(), after.into());
+            reply.insert("events".into(), Value::Array(Vec::new()));
+            reply.insert("ok".into(), true.into());
+            reply.insert("overrun".into(), false.into());
+            reply.insert("pending_tasks".into(), pending.into());
+            reply.insert("reset".into(), false.into());
+            reply.insert("values".into(), Value::Array(Vec::new()));
+            return Value::Object(reply);
+        }
         let reset = after > self.sequence;
         let after = if reset { 0 } else { after };
         let overrun = self
@@ -1041,7 +1055,8 @@ mod tests {
         let reset = history.read(u64::MAX, 0);
         assert_eq!(reset["reset"], true);
         assert_eq!(reset["events"].as_array().unwrap().len(), 256);
-        assert_eq!(history.read(300, 0)["events"], json!([]));
+        assert_eq!(history.read(300, 9), json!({"ok":true,"values":[],"events":[],
+            "cursor":300,"reset":false,"overrun":false,"pending_tasks":9}));
     }
 
     #[test]

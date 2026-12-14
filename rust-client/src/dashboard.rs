@@ -125,8 +125,26 @@ impl DashboardControl {
         Ok(())
     }
     pub fn update(&self, fields: Value) {
-        if let (Some(fields), Ok(mut state)) = (fields.as_object(), self.0.state.lock()) {
-            state.telemetry.extend(fields.clone());
+        if let (Value::Object(fields), Ok(mut state)) = (fields, self.0.state.lock()) {
+            state.telemetry.extend(fields);
+        }
+    }
+    /// Quiet frames update three numbers. Keep the existing key storage
+    /// instead of allocating and merging another object.
+    fn update_frame(&self, vm: &Runtime) {
+        let values = [
+            ("active_jobs", vm.active_job_count() as u64),
+            ("vm_requests", vm.calls),
+            ("pending_tasks", vm.pending_task_count()),
+        ];
+        if let Ok(mut state) = self.0.state.lock() {
+            for (name, value) in values {
+                if let Some(slot) = state.telemetry.get_mut(name) {
+                    *slot = value.into();
+                } else {
+                    state.telemetry.insert(name.into(), value.into());
+                }
+            }
         }
     }
     pub fn telemetry(&self) -> Value {
@@ -218,19 +236,20 @@ impl DashboardPump {
                 }
             }
         }
-        let events = vm.events(self.cursor);
-        self.cursor = events["cursor"].as_u64().unwrap_or(self.cursor);
-        if events["overrun"] == true {
-            self.control.emit(json!({"kind":"notice","message":"VM console history overran; older output omitted"}));
-        }
-        if let Some(rows) = events["events"].as_array() {
-            for row in rows {
-                self.control.emit(json!({"kind":"runtime","reply":row}));
+        // Equality only: a cursor from a previous VM can require a reset.
+        if self.cursor != vm.event_cursor() {
+            let events = vm.events(self.cursor);
+            self.cursor = events["cursor"].as_u64().unwrap_or(self.cursor);
+            if events["overrun"] == true {
+                self.control.emit(json!({"kind":"notice","message":"VM console history overran; older output omitted"}));
+            }
+            if let Some(rows) = events["events"].as_array() {
+                for row in rows {
+                    self.control.emit(json!({"kind":"runtime","reply":row}));
+                }
             }
         }
-        // The two counters only: `summary()` copies every diagnostic, and this runs
-        // on each pass of the VM loop.
-        self.control.update(json!({"active_jobs":vm.active_job_count(),"vm_requests":vm.calls,"pending_tasks":events["pending_tasks"]}));
+        self.control.update_frame(vm);
         Ok(())
     }
 }
@@ -283,6 +302,17 @@ mod tests {
             .unwrap();
         pump.poll(&mut vm, true).unwrap();
         let output = c.drain_events();
+        c.update(json!({"phase":"sandbox","pending_tasks":999999}));
+        let cursor = vm.event_cursor();
+        vm.step_frame().unwrap();
+        pump.poll(&mut vm, true).unwrap();
+        assert_eq!(cursor, vm.event_cursor());
+        assert!(c.drain_events().is_empty());
+        let telemetry = c.telemetry();
+        assert_eq!(telemetry["phase"], "sandbox");
+        assert_eq!(telemetry["pending_tasks"], vm.events(cursor)["pending_tasks"]);
+        assert_eq!(telemetry["active_jobs"], vm.active_job_count() as u64);
+        assert_eq!(telemetry["vm_requests"], vm.calls);
         assert!(
             output.iter().any(|r| r["reply"]["values"] == json!([42.0])),
             "{output:?}"
