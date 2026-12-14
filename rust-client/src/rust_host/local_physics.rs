@@ -9645,6 +9645,49 @@ mod tests {
     }
 
     #[test]
+    fn embedded_balls_clear_fixed_surfaces_without_losing_outward_speed() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local g=game:GetService("GeometryService")
+            for i=1,12 do
+                local frame=CFrame.new(0,i*40,0)*CFrame.Angles(0,.47,0)
+                local wall=Instance.new("Part")
+                wall.Size=Vector3.new(2,4,4)
+                wall.Anchored=true
+                if i<=6 then
+                    local model=Instance.new("Model")
+                    wall.Parent=model
+                    local other=wall:Clone()
+                    other.Position=Vector3.new(-6,0,0)
+                    other.Parent=model
+                    wall=g:BakeToMeshAsync(model)
+                    wall.Anchored=true
+                    wall.CFrame=frame*CFrame.new(-3,0,0)
+                else
+                    wall.CFrame=frame
+                end
+                wall.Parent=workspace
+                local ball=Instance.new("Part")
+                ball.Shape=Enum.PartType.Ball
+                ball.Size=Vector3.one
+                ball.Position=frame:PointToWorldSpace(Vector3.new(if i%2==0 then -.85 else -1.35,0,0))
+                ball.Parent=workspace
+                local speed=({0,-12,12})[1+(i-1)%3]
+                ball.AssemblyLinearVelocity=frame.RightVector*speed
+                workspace:StepPhysics(1/60,{ball})
+                local p=frame:PointToObjectSpace(ball.Position)
+                local v=frame:VectorToObjectSpace(ball.AssemblyLinearVelocity)
+                assert(p.X<=-1.499 and math.abs(p.Y)+math.abs(p.Z)<.005,i..": "..tostring(p))
+                assert(v.X<.001,i..": "..tostring(v))
+                if speed<=0 then
+                    assert(math.abs(v.X-speed)<.001 and math.abs(p.X+1.5-speed/60)<.005,i)
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn balls_separate_from_inner_mesh_walls_along_the_surface_normal() {
         let (lua, _, _) = setup_world(vec![]);
         lua.load(r#"

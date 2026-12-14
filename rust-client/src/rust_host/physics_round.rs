@@ -1471,10 +1471,15 @@ pub(super) fn advance(
         }
         let speed = len3(body.lin_vel);
         let distance = speed * remaining;
-        if distance < 1e-10 {
+        let stationary = distance < 1e-10;
+        if stationary && !ball {
             break;
         }
-        let dir = scale3(body.lin_vel, 1. / speed);
+        let dir = if stationary {
+            [0.; 3]
+        } else {
+            scale3(body.lin_vel, 1. / speed)
+        };
         let path = scale3(body.lin_vel, remaining);
         let mark = summaries.as_deref().map_or(0, summaries::Frame::mark);
         let mut hits = SweepContacts::default();
@@ -1529,7 +1534,11 @@ pub(super) fn advance(
         };
         let n = face.normal;
         body.pos = add3(add3(body.pos, scale3(dir, best)), scale3(n, depth));
-        let elapsed = (best.max(0.) / speed).min(remaining);
+        let elapsed = if stationary {
+            0.
+        } else {
+            (best.max(0.) / speed).min(remaining)
+        };
         if ball && elapsed > 0. {
             integrate_rotation(body, elapsed);
         }

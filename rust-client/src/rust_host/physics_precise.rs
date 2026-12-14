@@ -405,6 +405,35 @@ pub(super) fn fixed_cast(
     } else {
         None
     };
+    if body.shape == 0 {
+        let [x, y, z] = body.size;
+        let radius = 0.5 * x.min(y).min(z);
+        // A cast cannot recover a center inside a shell by retreating
+        // along an arbitrary velocity. Separate first, even at rest.
+        if Aabb3::from_center_extents(body.position, [radius; 3]).overlaps(&col.bounds, 0.) {
+            let contact = match &mesh {
+                Some(m) => m.ball_contact(body),
+                None => round::member_contact(body, target.as_ref()?, dir)
+                    .map(|(face, depth)| (face.normal, depth)),
+            };
+            if let Some((normal, depth)) = contact.filter(|(_, d)| *d > 1e-7) {
+                let point = add3(body.position, scale3(normal, depth - radius));
+                return Some((
+                    0.,
+                    summaries::Face {
+                        point,
+                        normal,
+                        length: 0.,
+                        area: 0.,
+                    },
+                    depth,
+                ));
+            }
+        }
+        if distance == 0. && dir == [0.; 3] {
+            return None;
+        }
+    }
     if let Some(other) = target.as_ref() {
         if let Some((_, local)) = assembly.local_geometry(ctx, member) {
             // Reverse the translation in the moving mesh's frame. Transform
