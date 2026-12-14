@@ -2940,6 +2940,7 @@ fn run_simulation(
         contact_order.extend((0..assemblies.len()).filter(|&i| assemblies[i].can_collide));
     }
 
+    let mut balls = round::Sweep::default();
     for substep in 0..substeps {
         if let Some(frame) = blocks.summaries.as_deref_mut() {
             frame.time = start_time + (substep + 1) as f64 * h;
@@ -2980,9 +2981,13 @@ fn run_simulation(
             }
             blocks.shapes.prepare(&assemblies);
         }
+        balls.clear();
         for (index, asm) in assemblies.iter_mut().enumerate() {
             if !has_hulls {
                 integrate_rotation(asm, h);
+            }
+            if contact_order.len() > 1 && balls.collect(index, asm, h) {
+                continue;
             }
             integrate_assembly(
                 ctx,
@@ -3000,6 +3005,8 @@ fn run_simulation(
             );
         }
         if contact_order.len() > 1 {
+            balls.advance(ctx, &mut assemblies, colliders, &surface_rows, &no_collide,
+                h, &mut substep_contacts, blocks.summaries.as_deref_mut());
             solve_dynamic_collisions(
                 ctx, &mut assemblies, &mut contact_order, &no_collide,
                 &mut substep_contacts, &mut blocks,
@@ -3508,6 +3515,7 @@ fn integrate_assembly(
     }
 
     if asm.shape == 0 && asm.members.is_empty() && asm.humanoid_id.is_none() {
+        asm.grounded = false;
         return round::advance(ctx, asm, colliders, surface_rows, no_collide, h, substep_contacts, summaries);
     }
 
@@ -6667,6 +6675,52 @@ mod tests {
             check(0)
         "#).exec().unwrap();
         assert!(std::mem::size_of::<TouchCandidate>() <= 72);
+    }
+
+    #[test]
+    fn fast_ball_impacts_follow_time_order_and_respect_exclusions() {
+        let (lua,_world,_sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local function ball(x,y,speed)
+                local p=Instance.new("Part",workspace)
+                p.Shape=Enum.PartType.Ball
+                p.Size=Vector3.one*2
+                p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                p.CFrame=CFrame.new(x,y,0)
+                p.AssemblyLinearVelocity=Vector3.xAxis*speed
+                return p
+            end
+            local last=ball(8,20,0)
+            local first=ball(0,20,600)
+            local mid=ball(4,20,0)
+            local left,right=ball(-3,40,420),ball(3,40,-420)
+            local u,v=ball(-3,60,420),ball(3,60,-420)
+            local ignore=Instance.new("NoCollisionConstraint",workspace)
+            ignore.Part0,ignore.Part1=u,v
+            local a,b=ball(-3,80,420),ball(3,82.1,-420)
+            local wall=Instance.new("Part",workspace)
+            wall.Anchored=true
+            wall.Size=Vector3.new(2,10,10)
+            wall.CFrame=CFrame.new(4,100,0)
+            local ricochet,target=ball(0,100,600),ball(-4,100,0)
+            workspace:StepPhysics(1/60)
+            local function check(p,x,speed)
+                assert(math.abs(p.Position.X-x)<.002,tostring(p.Position))
+                assert(math.abs(p.AssemblyLinearVelocity.X-speed)<.002,tostring(p.AssemblyLinearVelocity))
+            end
+            check(first,2,0)
+            check(mid,6,0)
+            check(last,14,600)
+            check(left,-6,-420)
+            check(right,6,420)
+            check(u,4,420)
+            check(v,-4,-420)
+            check(a,4,420)
+            check(b,-4,-420)
+            check(ricochet,-2,0)
+            check(target,-8,-600)
+        "#).exec().unwrap();
     }
 
     #[test]

@@ -111,6 +111,205 @@ pub(super) fn cast_simple(
     None
 }
 
+#[derive(Default)]
+pub(super) struct Sweep {
+    rows: Vec<(usize, Aabb3)>,
+    fast: bool,
+}
+
+impl Sweep {
+    pub(super) fn clear(&mut self) {
+        self.rows.clear();
+        self.fast = false;
+    }
+
+    pub(super) fn collect(&mut self, index: usize, body: &mut SimulatedAssembly, h: f64) -> bool {
+        if body.shape != 0
+            || !body.can_collide
+            || !body.members.is_empty()
+            || body.humanoid_id.is_some()
+        {
+            return false;
+        }
+        let r = radius(body);
+        body.step_extents = [r; 3];
+        body.floor_index = None;
+        body.resting_on = None;
+        body.grounded = false;
+        self.fast |= dot3(body.lin_vel, body.lin_vel) * h * h >= 0.25 * r * r;
+        self.rows.push((index, body.contact_bounds()));
+        true
+    }
+
+    fn earliest(
+        &mut self,
+        bodies: &[SimulatedAssembly],
+        ignore: &HashMap<String, HashSet<String>>,
+        mut limit: f64,
+    ) -> Option<(usize, usize, f64)> {
+        for (i, area) in &mut self.rows {
+            let b = &bodies[*i];
+            *area = b.contact_bounds().swept(scale3(b.lin_vel, limit));
+        }
+        self.rows
+            .sort_unstable_by(|(i, a), (j, b)| a.min[0].total_cmp(&b.min[0]).then(i.cmp(j)));
+        let mut result = None;
+        for (rank, &(i, area)) in self.rows.iter().enumerate() {
+            let a = &bodies[i];
+            for &(j, other) in &self.rows[rank + 1..] {
+                if other.min[0] > area.max[0] {
+                    break;
+                }
+                if !area.overlaps(&other, 0.) {
+                    continue;
+                }
+                let b = &bodies[j];
+                let delta = sub3(a.pos, b.pos);
+                let v = sub3(a.lin_vel, b.lin_vel);
+                let closing = -dot3(delta, v);
+                if closing <= 1e-9 {
+                    continue;
+                }
+                let reach = radius(a) + radius(b);
+                let gap = dot3(delta, delta) - reach * reach;
+                let disc = closing * closing - dot3(v, v) * gap;
+                if disc <= 0. {
+                    continue;
+                }
+                // Smaller root of |delta + v*t|² = reach², rationalized
+                // to avoid losing precision for balls already near contact.
+                let t = gap.max(0.) / (closing + disc.sqrt());
+                if t > limit || assemblies_ignore_collision(a, b, ignore) {
+                    continue;
+                }
+                limit = t;
+                result = Some((i.min(j), i.max(j), t));
+            }
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn advance(
+        &mut self,
+        ctx: &world::WorldRef,
+        bodies: &mut [SimulatedAssembly],
+        colliders: Colliders<'_>,
+        surfaces: &[SurfaceProps],
+        ignore: &HashMap<String, HashSet<String>>,
+        mut remaining: f64,
+        contacts: &mut BTreeSet<(String, String)>,
+        mut summaries: Option<&mut summaries::Frame>,
+    ) {
+        if self.rows.is_empty() {
+            return;
+        }
+        // Only fast sets need a second broad phase. Keep the usual endpoint
+        // solver as the final pass for stacks and persistent overlap.
+        let budget = if self.fast && self.rows.len() > 1 {
+            (self.rows.len() * 2).clamp(8, 64)
+        } else {
+            0
+        };
+        for event in 0..=budget {
+            let pair = if event < budget {
+                self.earliest(bodies, ignore, remaining)
+            } else {
+                None
+            };
+            let mut dt = pair.map_or(remaining, |(_, _, t)| t);
+            // A rebound can create an impact that was absent from the
+            // initial straight paths. Stop all flights at that boundary.
+            let mut redirected = false;
+            if event < budget && !colliders.is_empty() {
+                for &(i, _) in &self.rows {
+                    let body = &bodies[i];
+                    let speed = len3(body.lin_vel);
+                    if speed * dt < 1e-9 {
+                        continue;
+                    }
+                    let dir = scale3(body.lin_vel, 1. / speed);
+                    let bounds = body.contact_bounds().swept(scale3(body.lin_vel, dt));
+                    for (_, col) in colliders.nearby(bounds) {
+                        if !eligible(body, col, bounds, ignore.get(body.root_id.as_ref())) {
+                            continue;
+                        }
+                        if let Some((d, _, _)) =
+                            precise::ball_cast(ctx, colliders.scene, body, col, dir, speed * dt)
+                        {
+                            // Let the fixed solver handle zero-time contacts
+                            // without stalling all the other flights.
+                            let t = (d / speed).max(1e-9);
+                            if t < dt {
+                                dt = t;
+                                redirected = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if dt > 0. {
+                for &(i, _) in &self.rows {
+                    let body = &mut bodies[i];
+                    if colliders.is_empty() {
+                        body.pos = add3(body.pos, scale3(body.lin_vel, dt));
+                    } else {
+                        advance(
+                            ctx,
+                            body,
+                            colliders,
+                            surfaces,
+                            ignore,
+                            dt,
+                            contacts,
+                            summaries.as_deref_mut(),
+                        );
+                    }
+                }
+                remaining = (remaining - dt).max(0.);
+            }
+            if redirected {
+                continue;
+            }
+            let Some((i, j, _)) = pair else {
+                break;
+            };
+            let (left, right) = bodies.split_at_mut(j);
+            let (a, b) = (&mut left[i], &mut right[0]);
+            // A fixed obstacle can interrupt either flight before the
+            // predicted time. Never transfer an impulse across a gap.
+            let delta = sub3(a.pos, b.pos);
+            let separation = len3(delta);
+            let depth = radius(a) + radius(b) - separation;
+            if depth < -1e-7 || separation < 1e-10 {
+                continue;
+            }
+            let n = scale3(delta, 1. / separation);
+            let face = summaries::Face {
+                normal: n,
+                point: sub3(a.pos, scale3(n, radius(a) - depth * 0.5)),
+                area: 0.,
+            };
+            if a.can_touch && b.can_touch {
+                insert_ordered_pair(contacts, &a.root_id, &b.root_id);
+            }
+            if let Some(frame) = summaries.as_deref_mut() {
+                frame.pair(
+                    &a.root_id,
+                    &b.root_id,
+                    summaries::Motion::of(a),
+                    summaries::Motion::of(b),
+                    face,
+                );
+            }
+            resolve(ctx, a, b, i, j, face, depth.max(0.));
+            if remaining <= 1e-10 {
+                break;
+            }
+        }
+    }
+}
+
 struct ContactArm {
     arm: [f64; 3],
     inverse: f64,
@@ -136,6 +335,18 @@ impl ContactArm {
     }
 }
 
+fn eligible(
+    body: &SimulatedAssembly,
+    col: &StaticCollider,
+    bounds: Aabb3,
+    excluded: Option<&HashSet<String>>,
+) -> bool {
+    col.can_collide
+        && bounds.overlaps(&col.bounds, 1e-6)
+        && (body.character_id.is_none() || body.character_id != col.character_ancestor)
+        && !excluded.is_some_and(|ids| ids.contains(col.id.as_ref()))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn advance(
     ctx: &world::WorldRef,
@@ -147,7 +358,6 @@ pub(super) fn advance(
     contacts: &mut BTreeSet<(String, String)>,
     mut summaries: Option<&mut summaries::Frame>,
 ) {
-    body.grounded = false;
     let r = radius(body);
     body.step_extents = [r; 3];
     let excluded = ignore.get(body.root_id.as_ref());
@@ -166,14 +376,11 @@ pub(super) fn advance(
         let mut best = distance;
         let mut selected = None;
         for (index, col) in colliders.nearby(bounds) {
-            if !col.can_collide
-                || !bounds.overlaps(&col.bounds, 1e-6)
-                || (body.character_id.is_some() && body.character_id == col.character_ancestor)
-                || excluded.is_some_and(|ids| ids.contains(col.id.as_ref()))
-            {
+            if !eligible(body, col, bounds, excluded) {
                 continue;
             }
-            let Some((d, n, depth)) = precise::ball_cast(ctx, colliders.scene, body, col, dir, best)
+            let Some((d, n, depth)) =
+                precise::ball_cast(ctx, colliders.scene, body, col, dir, best)
             else {
                 continue;
             };
