@@ -9,6 +9,7 @@ mod batch;
 mod packet;
 pub(super) mod query;
 mod rig;
+pub(super) mod solids;
 type Id = u32;
 type Point = [f32; 3];
 pub(super) type V = [f64; 3];
@@ -838,9 +839,16 @@ impl UserData for Mesh {
 pub(super) fn make_part(lua: &Lua, ctx: &WorldRef, _: &str, a: MultiValue) -> Result<MultiValue> {
     let mesh = Mesh(misc_values::local_asset(a.front(), ctx)?);
     let opts = options(a.get(1))?;
-    let mut fields = serde_json::Map::new();
+    part_from_geometry(lua,ctx,mesh,opts,serde_json::Map::new())
+}
+
+fn part_from_geometry(
+    lua: &Lua, ctx: &WorldRef, mesh: Mesh, opts: Option<&Table>,
+    mut fields: serde_json::Map<String, Json>,
+) -> Result<MultiValue> {
     for name in ["CollisionFidelity", "RenderFidelity", "FluidFidelity"] {
-        let val = optional_enum(lua, name, Some(&option(opts, name)?), 0)?;
+        let default = fields.get(name).and_then(|v|v["$enum"]["value"].as_i64()).unwrap_or(0);
+        let val = optional_enum(lua, name, Some(&option(opts, name)?), default as i32)?;
         fields.insert(name.into(), json!({"$enum":{"type":name,"value":val}}));
     }
     let is_box = fields["CollisionFidelity"]["$enum"]["value"] == 2;

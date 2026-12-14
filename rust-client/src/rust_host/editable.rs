@@ -480,6 +480,7 @@ fn make_surface(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<
 }
 
 pub(super) fn install(ctx: &WorldRef) {
+    mesh::solids::install(ctx);
     world::register_method(
         ctx,
         "AssetService",
