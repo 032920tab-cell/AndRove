@@ -514,6 +514,46 @@ fn catalog_search_filters_sorts_and_freezes_host_results() {
 }
 
 #[test]
+fn audio_lists_and_metadata_share_validated_local_records() {
+    let mut vm=Runtime::new(snapshot(),32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "audioCatalog":[7,{"AssetId":"8"},9,7,10,11],
+        "audioMetadata":{
+            "7":{"asset":{"id":7,"assetTypeId":3,"title":"Rain","durationSeconds":6}},
+            "8":{"Id":8,"Title":"Wind","DurationInSeconds":2,"Tags":["Nature"],"Extra":true},
+            "9":{"Id":8,"Title":"Wrong"},
+            "10":{"asset":{"id":10,"assetTypeId":10,"title":"Model"}}
+        }
+    }))))).unwrap();
+    run(&mut vm,r#"
+        local a=game:GetService("AssetService")
+        local p=Instance.new("AudioSearchParams")
+        p.SortType=Enum.AudioSortType.ShortestToLongest
+        p.MaxPageSize=1
+        audioPages=a:SearchAudioAsync(p)
+        local r=audioPages:GetCurrentPage()[1]
+        assert(r and r.Id==8 and r.Title=="Wind" and r.Extra==nil)
+        assert(not audioPages.IsFinished)
+        local m=a:GetAudioMetadataAsync({8,7,9,10,11})
+        assert(m[1].Duration==2 and m[2].Title=="Rain" and not m[3].Title and not m[4].Title and not m[5].Title)
+    "#);
+    vm.patch_client_data(json!({
+        "audioCatalog":[{"Id":7},8,{"Id":12,"Title":"Direct","Duration":3}],
+        "audioMetadata":{"7":{"asset":{"id":7,"assetTypeId":3,"title":"New"}},
+            "8":{"AssetId":"88","Title":"Wrong"}}
+    })).unwrap();
+    run(&mut vm,r#"
+        audioPages:AdvanceToNextPageAsync()
+        assert(audioPages.IsFinished and audioPages:GetCurrentPage()[1].Title=="Rain")
+        local a=game.AssetService
+        local m=a:GetAudioMetadataAsync({7,8})
+        assert(m[1].Title=="New" and not m[2].Title)
+        local rows=a:SearchAudioAsync(Instance.new("AudioSearchParams")):GetCurrentPage()
+        assert(#rows==2 and rows[1].Title=="New" and rows[2].Title=="Direct")
+    "#);
+}
+
+#[test]
 fn creator_store_host_rows_obey_type_price_and_metadata_identity() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     let audio = json!({"asset":{"id":7,"assetTypeId":3,"title":"Rain","durationSeconds":5}});

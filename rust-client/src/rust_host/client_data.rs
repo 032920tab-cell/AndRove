@@ -30,7 +30,8 @@ pub trait Provider: 'static {
     /// `items` or `bundles`. `audioCatalog`, `freeModels`
     /// and `freeDecals` return Creator Store asset/creator records; these
     /// catalogs are unkeyed so searches stay local. `audioMetadata` takes
-    /// a decimal asset ID and returns a single Creator Store record.
+    /// a decimal asset ID and returns a single Creator Store record or
+    /// a flat audio row. Audio catalogs may also list IDs into audioMetadata.
     /// `productInfo` uses the InfoType name and decimal target ID as key
     /// and subkey. Return a public MarketplaceService product dictionary.
     /// `gamePlaces` and `developerProducts` take a decimal universe ID.

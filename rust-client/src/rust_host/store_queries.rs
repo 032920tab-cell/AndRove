@@ -102,24 +102,158 @@ fn translate(lua: &Lua, item: &Json, expected: i64) -> Result<Option<Table>> {
     Ok(Some(t))
 }
 
+fn audio_id(v: &Json) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_str()?.parse().ok())
+        .filter(|id| (1..=9_007_199_254_740_991).contains(id))
+}
+
+fn local_audio(lua: &Lua, row: &Json, expected: Option<i64>) -> Result<Option<Table>> {
+    if !row.is_object() {
+        return Ok(None);
+    }
+    let mut id = expected;
+    for field in [row.get("Id"), row.get("AssetId"), row["asset"].get("id")]
+        .into_iter()
+        .flatten()
+    {
+        let Some(n) = audio_id(field) else {
+            return Ok(None);
+        };
+        if id.is_some_and(|v| v != n) {
+            return Ok(None);
+        }
+        id = Some(n);
+    }
+    if row
+        .get("AssetTypeId")
+        .is_some_and(|v| v.as_i64() != Some(3))
+    {
+        return Ok(None);
+    }
+    if row.get("asset").is_some() {
+        return translate(lua, row, 3);
+    }
+    let result = lua.create_table()?;
+    result.raw_set("Id", id)?;
+    for k in [
+        "Title",
+        "Name",
+        "Artist",
+        "Album",
+        "Description",
+        "CreateTime",
+        "UpdateTime",
+        "Created",
+    ] {
+        if let Some(s) = row[k].as_str() {
+            result.raw_set(k, s)?;
+        }
+    }
+    for k in ["Duration", "DurationInSeconds", "TrendScore", "Uses"] {
+        if let Some(n) = row[k].as_f64().filter(|n| *n >= 0.) {
+            result.raw_set(k, n)?;
+        }
+    }
+    for k in ["AudioType", "AudioSubType"] {
+        if row[k].is_string() || row[k].is_i64() {
+            result.raw_set(k, codec::from_json(lua, &row[k])?)?;
+        }
+    }
+    if let Some(s) = row["Tags"].as_str() {
+        result.raw_set("Tags", s)?;
+    } else if let Some(tags) = row["Tags"].as_array() {
+        let list = lua.create_table()?;
+        for s in tags.iter().filter_map(Json::as_str).take(64) {
+            list.raw_push(s)?;
+        }
+        result.raw_set("Tags", list)?;
+    }
+    if let Some(creator) = row["Creator"].as_object() {
+        let author = lua.create_table()?;
+        for k in ["Id", "Type", "Name", "IsVerifiedCreator"] {
+            if let Some(v) = creator
+                .get(k)
+                .filter(|v| v.is_string() || v.is_boolean() || v.is_i64())
+            {
+                author.raw_set(k, codec::from_json(lua, v)?)?;
+            }
+        }
+        result.raw_set("Creator", author)?;
+    }
+    Ok(Some(result))
+}
+
+// None means no local source. A missing or invalid row in a supplied
+// snapshot stays nil and cannot fall through to a provider or web request.
+fn audio_record(lua: &Lua, ctx: &WorldRef, id: i64) -> Result<Option<Value>> {
+    let key = id.to_string();
+    let world = ctx.borrow();
+    let provider;
+    let row = if let Some(rows) = world.snapshot["client_api"].get("audioMetadata") {
+        &rows[&key]
+    } else {
+        let Some(record) = client_data::lookup(lua, "audioMetadata", Some(&key), None) else {
+            return Ok(None);
+        };
+        provider = record;
+        &provider
+    };
+    Ok(Some(
+        local_audio(lua, row, Some(id))?.map_or(Value::Nil, Value::Table),
+    ))
+}
+
+fn audio_list(lua: &Lua, ctx: &WorldRef, rows: &Json) -> Result<Start> {
+    let rows = rows
+        .as_array()
+        .filter(|a| a.len() <= 10000)
+        .ok_or_else(|| err("Invalid audio catalog"))?;
+    let mut seen = std::collections::HashSet::new();
+    let out = lua.create_table()?;
+    for row in rows {
+        let reference = audio_id(row).or_else(|| {
+            let fields = row.as_object()?;
+            if fields.len() != 1 {
+                return None;
+            }
+            audio_id(fields.get("Id").or_else(|| fields.get("AssetId"))?)
+        });
+        let item = if let Some(id) = reference {
+            if seen.contains(&id) {
+                continue;
+            }
+            let Some(Value::Table(item)) = audio_record(lua, ctx, id)? else {
+                continue;
+            };
+            item
+        } else {
+            let Some(item) = local_audio(lua, row, None)? else {
+                continue;
+            };
+            item
+        };
+        if let Some(id) = item.raw_get::<Option<i64>>("Id")? {
+            if !seen.insert(id) {
+                continue;
+            }
+        }
+        out.raw_push(item)?;
+    }
+    Ok(Start::Ready(values(vec![
+        Value::Table(out),
+        Value::Nil,
+        Value::Boolean(true),
+    ])))
+}
+
 pub(super) fn metadata(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Start> {
     let id = integer(&args, 0, "GetAudioMetadataAsync", "id")?;
     if !(1..=9_007_199_254_740_991).contains(&id) {
         return Err(err("Invalid audio id"));
     }
-    if let Some(row) = appearance_queries::session(ctx, "audioMetadata", id) {
-        return Ok(Start::Ready(values(vec![codec::from_json(lua, &row)?])));
-    }
-    if ctx.borrow().snapshot["client_api"].get("audioMetadata").is_some() {
-        return Ok(Start::Ready(values(vec![Value::Nil])));
-    }
-    if let Some(row) = client_data::lookup(lua, "audioMetadata", Some(&id.to_string()), None) {
-        let result = if row["asset"]["id"].as_i64() == Some(id) {
-            translate(lua, &row, 3)?.map_or(Value::Nil, Value::Table)
-        } else {
-            Value::Nil
-        };
-        return Ok(Start::Ready(values(vec![result])));
+    if let Some(row) = audio_record(lua, ctx, id)? {
+        return Ok(Start::Ready(values(vec![row])));
     }
     if ctx.borrow().snapshot["offline_sandbox"] == true {
         return Ok(Start::Ready(values(vec![Value::Nil])));
@@ -149,7 +283,12 @@ fn search(
         && ctx.borrow().snapshot["client_api"].get(topic).is_none()
     {
         if let Some(data) = client_data::lookup(lua, topic, None, None) {
-            let rows = data.as_array().filter(|rows| rows.len() <= 10000)
+            if expected == 3 {
+                return audio_list(lua, ctx, &data);
+            }
+            let rows = data
+                .as_array()
+                .filter(|rows| rows.len() <= 10000)
                 .ok_or_else(|| err("Invalid Creator Store catalog"))?;
             let out = lua.create_table()?;
             for row in rows {
@@ -157,12 +296,17 @@ fn search(
                     out.raw_push(item)?;
                 }
             }
-            return Ok(Start::Ready(values(vec![Value::Table(out), Value::Nil, Value::Boolean(true)])));
+            return Ok(Start::Ready(values(vec![
+                Value::Table(out),
+                Value::Nil,
+                Value::Boolean(true),
+            ])));
         }
     }
     if configured(ctx, topic) {
         let w = ctx.borrow();
         let rows = match w.snapshot["client_api"].get(topic) {
+            Some(v) if expected == 3 && v.is_array() => return audio_list(lua, ctx, v),
             Some(v) if v.is_array() => codec::from_json(lua, v)?,
             _ => Value::Table(lua.create_table()?),
         };
