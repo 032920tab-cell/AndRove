@@ -6977,6 +6977,37 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_chains_balance_heavy_ends_in_either_order() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            for i,count in {4,5,9,16,4,5,9,16} do
+                local parts={}
+                local axis=if i%2==0 then Vector3.zAxis else -Vector3.xAxis
+                local spacing=if i<=4 then 2.25 else 1.875
+                local center=Vector3.yAxis*30*i
+                for k=1,count do
+                    local j=if k%2==0 then count+1-k/2 else (k+1)/2
+                    local p=Instance.new("Part",workspace)
+                    p.Shape=Enum.PartType.Ball
+                    p.Size=Vector3.one*2
+                    p.Position=center+axis*((j-(count+1)/2)*spacing)
+                    p.CustomPhysicalProperties=PhysicalProperties.new(if j==1 or j==count then 100 else .1,0,.5)
+                    p.AssemblyLinearVelocity=axis*((count+1)/2-j)*30
+                    parts[j]=p
+                end
+                workspace:StepPhysics(1/60,parts)
+                for j,p in parts do
+                    local offset=j-(count+1)/2
+                    local finish=if i<=4 then 2.125 else 2.25
+                    assert((p.AssemblyLinearVelocity-axis*offset*15).Magnitude<.001,i.."/"..j..": "..tostring(p.AssemblyLinearVelocity))
+                    assert((p.Position-center-axis*offset*finish).Magnitude<.001,tostring(p.Position))
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn light_centers_balance_heavy_simultaneous_impacts() {
         let (lua, _ctx, _sched) = setup_world(vec![]);
         lua.load(r#"

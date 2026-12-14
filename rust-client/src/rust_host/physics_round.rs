@@ -178,6 +178,7 @@ pub(super) struct Sweep {
     fallback: Vec<usize>,
     rows: Vec<(usize, Aabb3)>,
     ties: Vec<(usize, usize, Option<compound::Impact>)>,
+    batch: BatchScratch,
     member: Option<compound::Impact>,
 }
 
@@ -601,6 +602,7 @@ impl Sweep {
             if !self.ties.is_empty() {
                 self.ties.push((i, j, self.member.take()));
                 if resolve_batch(
+                    &mut self.batch,
                     ctx,
                     bodies,
                     &self.ties,
@@ -659,9 +661,33 @@ impl Sweep {
     }
 }
 
+struct Hit {
+    i: usize,
+    j: usize,
+    face: summaries::Face,
+    left: ContactArm,
+    right: ContactArm,
+    normal_response: f64,
+    separation: f64,
+    correction: f64,
+    target: f64,
+    friction: f64,
+    impulse: f64,
+    drag: [f64; 3],
+}
+#[derive(Default)]
+struct BatchScratch {
+    hits: Vec<Hit>,
+    edges: Vec<(usize, usize)>,
+    visited: Vec<bool>,
+    path: Vec<(usize, usize)>,
+    factors: Vec<[[f64; 3]; 2]>,
+}
+
 // Freeze restitution targets before applying any impulses. Recomputing them
 // after each pair makes the bounce depend on broad-phase traversal order.
 fn resolve_batch(
+    scratch: &mut BatchScratch,
     ctx: &world::WorldRef,
     bodies: &mut [SimulatedAssembly],
     pairs: &[(usize, usize, Option<compound::Impact>)],
@@ -669,21 +695,15 @@ fn resolve_batch(
     mut summaries: Option<&mut summaries::Frame>,
     waypoint: Option<f64>,
 ) -> bool {
-    struct Hit {
-        i: usize,
-        j: usize,
-        face: summaries::Face,
-        left: ContactArm,
-        right: ContactArm,
-        normal_response: f64,
-        separation: f64,
-        correction: f64,
-        target: f64,
-        friction: f64,
-        impulse: f64,
-        drag: [f64; 3],
-    }
-    let mut hits = Vec::with_capacity(pairs.len());
+    let BatchScratch {
+        hits,
+        edges,
+        visited,
+        path,
+        factors,
+    } = scratch;
+    hits.clear();
+    hits.reserve(pairs.len());
     for &(i, j, ref member) in pairs {
         let (l, r) = bodies.split_at_mut(j);
         let (a, b) = (&mut l[i], &mut r[0]);
@@ -762,99 +782,137 @@ fn resolve_batch(
             );
         }
     }
-    // A light body between heavy neighbors can require thousands of scalar
-    // projections. Seed adjacent coupled contacts with the exact two-row
-    // normal solve before iterating friction and the remaining constraints.
-    // Spatial traversal interleaves independent collisions. Group by the
-    // lighter endpoint so contacts squeezing the same light body stay paired.
-    if hits.len() > 2 {
-        hits.sort_unstable_by_key(|hit| {
-            if hit.left.inverse >= hit.right.inverse {
-                hit.i
-            } else {
-                hit.j
-            }
-        });
+    // Trace paths from their ends. Contacts along a path share bodies only
+    // with their immediate neighbors, giving two tridiagonal systems (normal
+    // impulse and position correction). Keep branches and cycles iterative.
+    edges.clear();
+    edges.reserve(hits.len() * 2);
+    for (k, h) in hits.iter().enumerate() {
+        edges.push((h.i, k));
+        edges.push((h.j, k));
     }
-    let mut rows = hits.as_mut_slice();
-    while let [first, second, ..] = rows {
-        let shared = if first.i == second.i || first.i == second.j {
-            first.i
-        } else if first.j == second.i || first.j == second.j {
-            first.j
-        } else {
-            rows = &mut rows[1..];
+    edges.sort_unstable();
+    visited.clear();
+    visited.resize(hits.len(), false);
+    // Each lane stores the reduced diagonal, RHS and upper coefficient.
+
+    for (rank, &(start, first)) in edges.iter().enumerate() {
+        if visited[first]
+            || (rank > 0 && edges[rank - 1].0 == start)
+            || edges.get(rank + 1).is_some_and(|e| e.0 == start)
+        {
             continue;
-        };
-        let axis = |hit: &Hit| {
-            if hit.i == shared {
-                (hit.face.normal, hit.left.arm)
-            } else {
-                (scale3(hit.face.normal, -1.), hit.right.arm)
-            }
-        };
-        let (n1, r1) = axis(first);
-        let (n2, r2) = axis(second);
-        let body = &bodies[shared];
-        let linear = dot3(n1, n2) / body.mass;
-        let coupling = linear + dot3(cross3(r1, n1), body.spin(cross3(r2, n2)));
-        let solve = |a: f64, b: f64, c: f64, x: f64, y: f64| {
-            let det = a * b - c * c;
-            if det <= 1e-12 * a * b {
-                return [0., 0.];
-            }
-            let u = (b * x - c * y) / det;
-            let v = (a * y - c * x) / det;
-            if u >= 0. && v >= 0. {
-                [u, v]
-            } else {
-                [0., 0.]
-            }
-        };
-        let closing = |h: &Hit| {
-            h.target
-                - dot3(
-                    sub3(
-                        h.left.velocity(&bodies[h.i]),
-                        h.right.velocity(&bodies[h.j]),
-                    ),
-                    h.face.normal,
-                )
-        };
-        let depth =
-            |h: &Hit| h.separation - dot3(sub3(bodies[h.i].pos, bodies[h.j].pos), h.face.normal);
-        let impulses = solve(
-            first.normal_response,
-            second.normal_response,
-            coupling,
-            closing(first),
-            closing(second),
-        );
-        let corrections = solve(
-            first.left.inverse + first.right.inverse,
-            second.left.inverse + second.right.inverse,
-            linear,
-            depth(first),
-            depth(second),
-        );
-        for (k, h) in [first, second].into_iter().enumerate() {
-            let (l, r) = bodies.split_at_mut(h.j);
-            let (a, b) = (&mut l[h.i], &mut r[0]);
-            h.impulse = impulses[k];
-            h.correction = corrections[k];
-            let n = h.face.normal;
-            h.left.push(a, scale3(n, h.impulse));
-            h.right.push(b, scale3(n, -h.impulse));
-            a.pos = add3(a.pos, scale3(n, h.correction * h.left.inverse));
-            b.pos = sub3(b.pos, scale3(n, h.correction * h.right.inverse));
         }
-        rows = &mut rows[2..];
+        path.clear();
+        let (mut node, mut current) = (start, first);
+        loop {
+            visited[current] = true;
+            path.push((node, current));
+            let h = &hits[current];
+            node = if h.i == node { h.j } else { h.i };
+            let pos = edges.partition_point(|e| e.0 < node);
+            if !edges.get(pos + 1).is_some_and(|e| e.0 == node)
+                || edges.get(pos + 2).is_some_and(|e| e.0 == node)
+            {
+                break;
+            }
+            current = if edges[pos].1 == current {
+                edges[pos + 1].1
+            } else {
+                edges[pos].1
+            };
+            if visited[current] {
+                break;
+            }
+        }
+        if path.len() < 2 {
+            continue;
+        }
+        factors.clear();
+        let mut usable = [true; 2];
+        for &(shared, k) in path.iter() {
+            let h = &hits[k];
+            let (a, b) = (&bodies[h.i], &bodies[h.j]);
+            let normal = h.face.normal;
+            let mut row = [
+                [
+                    h.normal_response,
+                    h.target - dot3(sub3(h.left.velocity(a), h.right.velocity(b)), normal),
+                    0.,
+                ],
+                [
+                    h.left.inverse + h.right.inverse,
+                    h.separation - dot3(sub3(a.pos, b.pos), normal),
+                    0.,
+                ],
+            ];
+            let index = factors.len();
+            if let Some(prev) = factors.last_mut() {
+                let axis = |hit: &Hit| {
+                    if hit.i == shared {
+                        (hit.face.normal, hit.left.arm)
+                    } else {
+                        (scale3(hit.face.normal, -1.), hit.right.arm)
+                    }
+                };
+                let (n1, r1) = axis(&hits[path[index - 1].1]);
+                let (n2, r2) = axis(h);
+                let body = &bodies[shared];
+                let linear = dot3(n1, n2) / body.mass;
+                let angular = dot3(cross3(r1, n1), body.spin(cross3(r2, n2)));
+                for (lane, c) in [linear + angular, linear].into_iter().enumerate() {
+                    prev[lane][2] = c;
+                    let ratio = c / prev[lane][0];
+                    let diag = row[lane][0];
+                    row[lane][0] -= ratio * c;
+                    row[lane][1] -= ratio * prev[lane][1];
+                    if row[lane][0] <= diag * 1e-12 {
+                        usable[lane] = false;
+                        row[lane] = [1., 0., 0.];
+                    }
+                }
+            }
+            factors.push(row);
+        }
+        // A negative solution would pull bodies together. Leave that lane
+        // unseeded so the unilateral solver below selects active contacts.
+        for (lane, ok) in usable.into_iter().enumerate() {
+            if !ok {
+                continue;
+            }
+            let mut next = 0.;
+            let mut valid = true;
+            for f in factors.iter_mut().rev() {
+                let [diag, rhs, upper] = f[lane];
+                next = (rhs - upper * next) / diag;
+                valid &= next.is_finite() && next >= 0.;
+                f[lane][1] = next;
+            }
+            if !valid {
+                continue;
+            }
+            for (&(_, k), f) in path.iter().zip(factors.iter()) {
+                let h = &mut hits[k];
+                let (l, r) = bodies.split_at_mut(h.j);
+                let (a, b) = (&mut l[h.i], &mut r[0]);
+                let n = h.face.normal;
+                if lane == 0 {
+                    h.impulse = f[lane][1];
+                    h.left.push(a, scale3(n, h.impulse));
+                    h.right.push(b, scale3(n, -h.impulse));
+                } else {
+                    h.correction = f[lane][1];
+                    a.pos = add3(a.pos, scale3(n, h.correction * h.left.inverse));
+                    b.pos = sub3(b.pos, scale3(n, h.correction * h.right.inverse));
+                }
+            }
+        }
     }
     // Project accumulated impulses, so a later constraint can undo excess
     // normal force or reduce the friction budget of an earlier one.
     for _ in 0..48 {
         let mut change = 0_f64;
-        for hit in &mut hits {
+        for hit in hits.iter_mut() {
             let (l, r) = bodies.split_at_mut(hit.j);
             let (a, b) = (&mut l[hit.i], &mut r[0]);
             let n = hit.face.normal;
