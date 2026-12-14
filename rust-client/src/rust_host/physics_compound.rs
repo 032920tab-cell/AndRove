@@ -125,13 +125,13 @@ impl Shapes {
         ignored: &HashMap<String, HashSet<String>>,
         contacts: &mut BTreeSet<(String, String)>,
         mut summaries: Option<&mut summaries::Frame>,
-    ) -> Option<(Aabb3, Aabb3)> {
+    ) -> Option<Contact> {
         let ba = self.bounds(i, a);
         let bb = self.bounds(j, b);
         if !ba.overlaps(&bb, 0.) {
             return None;
         }
-        let mut best = None;
+        let mut best: Option<Contact> = None;
         let mut deepest = 0.;
         for left in self.pieces(i, a) {
             if !left.bounds.overlaps(&bb, 0.) {
@@ -154,9 +154,25 @@ impl Shapes {
                 if !ignored.is_empty() && ignored.get(aid).is_some_and(|set| set.contains(bid)) {
                     continue;
                 }
-                if !precise::pair(a, left.index, b, right.index) {
-                    continue;
-                }
+                let exact = a.humanoid_id.is_none() && b.humanoid_id.is_none();
+                let face = if exact {
+                    let p = precise::piece(a, left.index);
+                    let q = precise::piece(b, right.index);
+                    let Some((face, d)) = round::member_contact(&p, &q, sub3(a.lin_vel, b.lin_vel))
+                    else {
+                        continue;
+                    };
+                    if d <= 0. {
+                        continue;
+                    }
+                    depth = d;
+                    face
+                } else {
+                    if !precise::pair(a, left.index, b, right.index) {
+                        continue;
+                    }
+                    summaries::Face::nearest(x, y)
+                };
                 if touch_a && touch_b {
                     insert_ordered_pair(contacts, aid, bid);
                 }
@@ -166,18 +182,67 @@ impl Shapes {
                         bid,
                         summaries::Motion::of(a),
                         summaries::Motion::of(b),
-                        summaries::Face::nearest(x, y),
+                        face,
                     );
                 }
                 // A shared face spanning two hull pieces produces one
                 // impulse, but touch events still name each hit piece.
+                if exact && (depth - deepest).abs() < 1e-7 {
+                    if let Some(Contact::Members(hit)) = &mut best {
+                        if hit.face.merge_support(face) {
+                            continue;
+                        }
+                    }
+                }
                 if depth > deepest {
-                    best = Some((x, y));
+                    best = Some(if exact {
+                        Contact::Members(MemberContact {
+                            face,
+                            depth,
+                            left: left.index,
+                            right: right.index,
+                        })
+                    } else {
+                        Contact::Character(x, y)
+                    });
                     deepest = depth;
                 }
             }
         }
         best
+    }
+}
+
+pub(super) enum Contact {
+    Character(Aabb3, Aabb3),
+    Members(MemberContact),
+}
+
+pub(super) struct MemberContact {
+    face: summaries::Face,
+    depth: f64,
+    left: usize,
+    right: usize,
+}
+
+impl MemberContact {
+    pub(super) fn resolve(
+        self,
+        ctx: &world::WorldRef,
+        a: &mut SimulatedAssembly,
+        b: &mut SimulatedAssembly,
+        i: usize,
+        j: usize,
+    ) {
+        let original = (a.surface, b.surface);
+        if a.compound() {
+            a.surface = read_surface_props(ctx, a.contact_id(self.left).0);
+        }
+        if b.compound() {
+            b.surface = read_surface_props(ctx, b.contact_id(self.right).0);
+        }
+        round::resolve(ctx, a, b, i, j, self.face, self.depth);
+        (a.surface, b.surface) = original;
     }
 }
 
@@ -243,15 +308,13 @@ impl Impact {
                 },
             );
         }
-        let original = (a.surface, b.surface);
-        if a.compound() {
-            a.surface = read_surface_props(ctx, aid);
+        MemberContact {
+            face,
+            depth: 0.,
+            left: self.left,
+            right: self.right,
         }
-        if b.compound() {
-            b.surface = read_surface_props(ctx, bid);
-        }
-        round::resolve(ctx, a, b, i, j, face, 0.);
-        (a.surface, b.surface) = original;
+        .resolve(ctx, a, b, i, j);
     }
 }
 

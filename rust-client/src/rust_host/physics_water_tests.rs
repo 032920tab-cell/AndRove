@@ -677,7 +677,16 @@ fn a_load_can_land_on_the_far_pontoon_but_not_between_pontoons() {
     lua.load(
         r#"
         assert(right.Position.Y < 39.9, "cargo missed pontoon: "..right.Position.Y)
-        assert(cargo.Position.Y > right.Position.Y+1.95, "cargo fell through")
+        -- The off-center load tips the raft. Check the cargo's lowest
+        -- support point against the actual deck, not the world Y axis.
+        local deck = right.CFrame
+        local center = deck:PointToObjectSpace(cargo.Position)
+        local n = cargo.CFrame:VectorToObjectSpace(deck.UpVector)
+        local radius = (math.abs(n.X)+math.abs(n.Y)+math.abs(n.Z))*0.5*cargo.Size.X
+        local gap = center.Y - right.Size.Y*0.5 - radius
+        assert(math.abs(gap)<.04, "cargo to deck gap "..gap)
+        assert(math.abs(center.X)<1 and math.abs(center.Z)<1, "cargo slid off the deck")
+        assert(right.Position.Y<left.Position.Y, "raft did not tip toward the load")
         assert(miss.Position.Y < cargo.Position.Y-1, "solid gap")
         assert(hits>0 and wrong==0, "wrong contact "..hits.." / "..wrong)
     "#,

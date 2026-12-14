@@ -26,19 +26,40 @@ pub(super) fn contact(
     if a.shape != 0 && b.shape != 0 {
         return drum::mixed_contact(a, b);
     }
+    member_contact(
+        &precise::piece(a, 0),
+        &precise::piece(b, 0),
+        sub3(a.lin_vel, b.lin_vel),
+    )
+}
+
+pub(super) fn member_contact(
+    a: &geometry::PosedPrimitive,
+    b: &geometry::PosedPrimitive,
+    v: [f64; 3],
+) -> Option<(summaries::Face, f64)> {
+    if a.shape != 0 && b.shape != 0 {
+        if a.shape == 2 {
+            return drum::posed_contact(a, b, v, b.position);
+        }
+        if b.shape != 2 {
+            return poly::members(a, b, v, 0.).map(|(_, face, depth)| (face, depth));
+        }
+    }
+    let radius = |p: &geometry::PosedPrimitive| p.size[0].min(p.size[1]).min(p.size[2]) * 0.5;
     if a.shape != 0 {
-        let (mut face, depth) = contact(b, a)?;
+        let (mut face, depth) = member_contact(b, a, scale3(v, -1.))?;
         face.normal = scale3(face.normal, -1.);
         return Some((face, depth));
     }
     let r = radius(a);
-    let delta = sub3(a.pos, b.pos);
+    let delta = sub3(a.position, b.position);
     let (normal, depth) = if b.shape == 0 {
         let distance = len3(delta);
         let normal = if distance > 1e-10 {
             scale3(delta, 1. / distance)
         } else {
-            let relative = sub3(b.lin_vel, a.lin_vel);
+            let relative = scale3(v, -1.);
             if len3(relative) > 1e-10 {
                 normalize3(relative)
             } else {
@@ -47,13 +68,14 @@ pub(super) fn contact(
         };
         (normal, r + radius(b) - distance)
     } else {
-        let (normal, gap) = surface_distance(delta, &b.rot, b.collision_half(), b.shape);
+        let (normal, gap) =
+            surface_distance(delta, &b.rotation, scale3(b.size, 0.5), b.shape as u8);
         (normal, r - gap)
     };
     if depth < -1e-7 {
         return None;
     }
-    let point = add3(a.pos, scale3(normal, depth * 0.5 - r));
+    let point = add3(a.position, scale3(normal, depth * 0.5 - r));
     Some((
         summaries::Face {
             length: 0.,

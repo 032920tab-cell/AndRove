@@ -3704,11 +3704,20 @@ fn solve_dynamic_collisions(
             let b = &mut right[0];
 
             let linked = has_hulls && (a.compound() || b.compound());
+            let (ra, rb) = if first == i { (rank, next - 1) } else { (next - 1, rank) };
             let (Aabb3 { min: min_a, max: max_a }, Aabb3 { min: min_b, max: max_b }) = if linked {
                 let Some(pair) = blocks.shapes.narrow(i, a, j, b, no_collide, substep_contacts, blocks.summaries.as_deref_mut()) else {
                     continue;
                 };
-                pair
+                match pair {
+                    compound::Contact::Character(x,y) => (x,y),
+                    compound::Contact::Members(hit) => {
+                        hit.resolve(ctx,a,b,i,j);
+                        blocks.moved(ra,i,a);
+                        blocks.moved(rb,j,b);
+                        continue;
+                    }
+                }
             } else {
                 (a.contact_bounds(), b.contact_bounds())
             };
@@ -3725,7 +3734,6 @@ fn solve_dynamic_collisions(
             if oz <= 0.0 || (!linked && assemblies_ignore_collision(a, b, no_collide)) {
                 continue;
             }
-            let (ra, rb) = if first == i { (rank, next - 1) } else { (next - 1, rank) };
             if !linked && round::supported(a,b)
                 && a.humanoid_id.is_none() && b.humanoid_id.is_none()
             {
@@ -8196,6 +8204,39 @@ mod tests {
             drop(0,true)
             drop(2,false)
         "#).exec().unwrap()
+    }
+
+    #[test]
+    fn slow_welded_contacts_separate_along_the_actual_ramp_normal() {
+        let (lua, _world, sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            reports={}
+            for i,shape in {Enum.PartType.Block,Enum.PartType.Ball,Enum.PartType.Cylinder} do
+                local ramp=Instance.new("WedgePart",workspace)
+                ramp.Size=Vector3.one*10
+                ramp.CFrame=CFrame.new(0,i*50,0)*CFrame.Angles(0,.4,0)
+                local n=ramp.CFrame:VectorToWorldSpace(Vector3.new(0,1,-1).Unit)
+                local root=Instance.new("Part",workspace)
+                root.RootPriority=100
+                root.CanCollide=false
+                root.Position=ramp.Position+5*n
+                local foot=Instance.new("Part",workspace)
+                foot.Shape=shape
+                foot.Size=Vector3.one*2
+                foot.CFrame=CFrame.lookAt(ramp.Position+.9*n,ramp.Position)
+                local weld=Instance.new("WeldConstraint",root)
+                weld.Part0=root; weld.Part1=foot
+                foot:BindToCollisionSummaries(function(rows)
+                    reports[i]=rows[1].Part1==ramp and (rows[1].Normal-n).Magnitude<.001
+                end)
+                workspace:StepPhysics(1/240,{root,ramp})
+                assert((foot.Position-ramp.Position-n).Magnitude<.001,i..": "..tostring(foot.Position-ramp.Position))
+            end
+        "#).exec().unwrap();
+        let report=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+        assert!(report.errors.is_empty());
+        lua.load("assert(reports[1] and reports[2] and reports[3])").exec().unwrap();
     }
 
     #[test]

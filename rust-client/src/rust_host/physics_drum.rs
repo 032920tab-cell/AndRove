@@ -40,14 +40,17 @@ fn dimensions(a: &SimulatedAssembly) -> (f64, f64) {
 // If a box edge is parallel to the drum, the solids are extrusions.
 // In the transverse plane the closest point is on a rectangle, including
 // at a corner. Center the impulse along the shared axial interval.
-fn extruded(a: &SimulatedAssembly, b: &SimulatedAssembly) -> Option<(summaries::Face, f64)> {
-    let axis = normalize3(col0(&a.rot));
-    let rot = orthonormalize(b.rot);
+fn extruded(
+    a: &geometry::PosedPrimitive,
+    b: &geometry::PosedPrimitive,
+) -> Option<(summaries::Face, f64)> {
+    let axis = normalize3(col0(&a.rotation));
+    let rot = orthonormalize(b.rotation);
     let local = mul_mat_vec(&transpose_mat(&rot), axis);
     let k = local.iter().position(|v| v.abs() > 1. - 1e-12)?;
-    let (half, r) = dimensions(a);
-    let h = b.collision_half();
-    let delta = mul_mat_vec(&transpose_mat(&rot), sub3(a.pos, b.pos));
+    let (half, r) = posed_dimensions(a);
+    let h = scale3(b.size, 0.5);
+    let delta = mul_mat_vec(&transpose_mat(&rot), sub3(a.position, b.position));
     let mut nearest = std::array::from_fn(|i| delta[i].clamp(-h[i], h[i]));
     let dx = half + h[k] - delta[k].abs();
     nearest[k] = delta[k];
@@ -99,7 +102,7 @@ fn extruded(a: &SimulatedAssembly, b: &SimulatedAssembly) -> Option<(summaries::
         summaries::Face {
             length: 0.,
             normal: mul_mat_vec(&rot, n),
-            point: add3(b.pos, mul_mat_vec(&rot, point)),
+            point: add3(b.position, mul_mat_vec(&rot, point)),
             area,
         },
         depth,
@@ -108,24 +111,27 @@ fn extruded(a: &SimulatedAssembly, b: &SimulatedAssembly) -> Option<(summaries::
 
 // For skew axes, the common perpendicular locates a side/side
 // contact only when its endpoints lie on both finite center lines.
-fn crossed(a: &SimulatedAssembly, b: &SimulatedAssembly) -> Option<(summaries::Face, f64)> {
-    let u = normalize3(col0(&a.rot));
-    let v = normalize3(col0(&b.rot));
+fn crossed(
+    a: &geometry::PosedPrimitive,
+    b: &geometry::PosedPrimitive,
+) -> Option<(summaries::Face, f64)> {
+    let u = normalize3(col0(&a.rotation));
+    let v = normalize3(col0(&b.rotation));
     let c = dot3(u, v);
     let denom = 1. - c * c;
     if denom < 1e-10 {
         return None;
     }
-    let delta = sub3(b.pos, a.pos);
+    let delta = sub3(b.position, a.position);
     let s = (dot3(u, delta) - c * dot3(v, delta)) / denom;
     let t = c * s - dot3(v, delta);
-    let (ha, ra) = dimensions(a);
-    let (hb, rb) = dimensions(b);
+    let (ha, ra) = posed_dimensions(a);
+    let (hb, rb) = posed_dimensions(b);
     if s.abs() > ha || t.abs() > hb {
         return None;
     }
-    let p = add3(a.pos, scale3(u, s));
-    let q = add3(b.pos, scale3(v, t));
+    let p = add3(a.position, scale3(u, s));
+    let q = add3(b.position, scale3(v, t));
     let d = len3(sub3(p, q));
     if d < 1e-9 {
         return None;
@@ -156,6 +162,27 @@ pub(super) fn mixed_contact(
         face.normal = scale3(face.normal, -1.);
         return Some((face, d));
     }
+    posed_contact(
+        &precise::piece(a, 0),
+        &precise::piece(b, 0),
+        sub3(a.lin_vel, b.lin_vel),
+        b.center(),
+    )
+}
+
+fn posed_dimensions(p: &geometry::PosedPrimitive) -> (f64, f64) {
+    (p.size[0] * 0.5, p.size[1].min(p.size[2]) * 0.5)
+}
+
+pub(super) fn posed_contact(
+    a: &geometry::PosedPrimitive,
+    b: &geometry::PosedPrimitive,
+    v: V,
+    target_center: V,
+) -> Option<(summaries::Face, f64)> {
+    if b.shape == 2 && len3(cross3(col0(&a.rotation), col0(&b.rotation))) < 1e-7 {
+        return parallel_contact(a, a.position, b.position, posed_dimensions(b));
+    }
     let analytic = match b.shape {
         1 => extruded(a, b),
         2 => crossed(a, b),
@@ -165,35 +192,33 @@ pub(super) fn mixed_contact(
         return (d >= -1e-6).then_some((face, d));
     }
     if b.shape != 2 {
-        let dir = normalize3(sub3(b.center(), a.pos));
-        if let Some((_, mut face, depth)) =
-            fixed_face(&precise::piece(a, 0), &precise::piece(b, 0), dir, 1e-7)
-        {
+        let dir = normalize3(sub3(target_center, a.position));
+        if let Some((_, mut face, depth)) = fixed_face(a, b, dir, 1e-7) {
             face.point = sub3(face.point, scale3(face.normal, depth * 0.5));
             return Some((face, depth));
         }
     }
     // Recover the contact plane for rim contacts by casting from a
     // separated pose. The target stays in its current world frame.
-    let mut moving = precise::piece(a, 0);
-    let other = precise::piece(b, 0);
+    let mut moving = *a;
+    let other = *b;
     // A retreat along velocity alone could cross an obstacle that the
     // drum has already left. Confirm overlap and retreat toward the
     // current separating side, even when the relative velocity reverses.
     if geometry::primitives_overlap(&moving, &other) == Some(false) {
         return None;
     }
-    let delta = sub3(b.pos, a.pos);
-    let v = sub3(a.lin_vel, b.lin_vel);
+    let delta = sub3(b.position, a.position);
+
     let dir = if dot3(v, delta) > 1e-8 {
         normalize3(v)
     } else if len3(delta) > 1e-8 {
         normalize3(delta)
     } else {
-        col0(&a.rot)
+        col0(&a.rotation)
     };
     let retreat = len3(moving.size) + len3(other.size);
-    moving.position = sub3(a.pos, scale3(dir, retreat));
+    moving.position = sub3(a.position, scale3(dir, retreat));
     let (travel, point, normal) = moving.sweep_direction(&other, dir, retreat).ok()??;
     if normal == [0.; 3] || travel > retreat + 1e-6 {
         return None;
