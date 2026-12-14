@@ -294,7 +294,13 @@ fn integer(args: &MultiValue, index: usize, method: &str, what: &str) -> mlua::R
 
 
 fn user_id_of(ctx: &WorldRef, player: &str) -> mlua::Result<i64> {
-    Ok(world::get_property(ctx, player, "UserId").ok().and_then(|v| v.as_i64()).unwrap_or(0))
+    Ok(super::services::player_user_id(ctx,player))
+}
+
+pub(super) fn clear_appearance(lua:&Lua, user:i64) {
+    if let Some(s)=lua.app_data_ref::<StateRef>() {
+        s.borrow_mut().cache.remove(&Request::Get(format!("https://avatar.roblox.com/v2/avatar/users/{user}/avatar")));
+    }
 }
 
 

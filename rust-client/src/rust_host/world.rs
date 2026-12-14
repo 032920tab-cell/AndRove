@@ -6721,6 +6721,7 @@ pub fn create_internal_node(
     if !matches!(
         class,
         "PlayerMouse"
+            | "PlayerData"
             | "TextChatMessage"
             | "Status"
             | "StatsItem"
@@ -9787,6 +9788,20 @@ fn uis_string_for_keycode(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) ->
 /// LocalScript calls them (strings from RobloxPlayer 0.747). Scripts that
 /// pcall these and read the message see what they would on Roblox.
 const SERVER_ONLY_METHODS: &[(&str, &[&str], &str)] = &[
+    ("DataStoreService", &["SetRateLimitForRequestType"], "DataStore can't be accessed from client"),
+    ("MemoryStoreService", &["GetDistributedCounter"], "MemoryStoreService must be called from a Server."),
+    ("HttpService", &["GetSecret", "CreateWebStreamClient"], "Http requests can only be executed by game server"),
+    ("BadgeService", &["AwardBadgeAsync"], "Badges can only be awarded by the server."),
+    ("Player", &["IsVerified", "LoadCharacterWithAvatarRulesAsync", "LoadCharacterWithHumanoidDescriptionAsync"], "This player operation requires the backend server."),
+    ("TextChannel", &["AddUserAsync", "SetDirectChatRequester"], "TextChannel: This method can only be called from the server."),
+    ("TextService", &["FilterAndTranslateStringAsync", "FilterStringAsync"], "TextService: This method can only be called from the server."),
+    ("TextChatService", &["GetChatGroupsAsync"], "TextChatService: This method can only be called from the server."),
+    ("VoiceChatService", &["GetChatGroupsAsync"], "VoiceChatService: This method can only be called from the server."),
+    ("PolicyService", &["CanViewBrandProjectAsync"], "PolicyService: This method can only be called from the server."),
+    ("UserService", &["GetUserFromGlobalUserIdAsync"], "UserService: This method can only be called from the server."),
+    ("MarketplaceService", &["PromptRobuxTransferAsync"], "MarketplaceService: This method can only be called from the server."),
+    ("AssetService", &["PromptCreatePlatformContentAsync", "PromptImportAnimationClipFromVideoAsync", "CreatePlaceAsync", "CreatePlaceInPlayerInventoryAsync", "SavePlaceAsync"], "AssetService: This method can only be called from the server."),
+    ("AdService", &["ShowRewardedVideoAdAsync"], "AdService: This method can only be called from the server."),
     ("BasePart", &["GetNetworkOwner", "GetNetworkOwnershipAuto", "SetNetworkOwner", "SetNetworkOwnershipAuto", "CanSetNetworkOwnership"],
         "Network Ownership API can only be called from the Server."),
     ("BasePart", &["IntersectAsync", "SubtractAsync", "UnionAsync"], "CSG API can only be called from the Server."),

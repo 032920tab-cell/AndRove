@@ -339,3 +339,43 @@ fn test_runner_allows_yielding_and_stops_waiters() -> Result<()> {
     )
     .exec()
 }
+
+#[test]
+fn session_results_follow_the_current_world() -> Result<()> {
+    use serde_json::json;
+    let (lua, w) = setup()?;
+    super::world::set_engine_property(&w, "player", "UserId", json!(10), None)?;
+    w.borrow_mut().snapshot["client_api"] = json!({"canChat":{"10":true},"region":{"10":"fr"},
+        "joinData":{"10":{"LaunchData":"hello","TeleportData":"redacted"}},"badges":{"10":{"22":1700000000}},
+        "partyId":{"10":"team"},"friendsOnline":{"10":[{"VisitorId":21}]}});
+    lua.load(r#"
+        p=game.Players.LocalPlayer
+        assert(p:GetData()==p:GetData() and p:GetData():GetPlayer()==p)
+        local data=p:GetJoinData()
+        assert(data.LaunchData=="hello" and data.TeleportData==nil)
+        assert(game:GetService("LocalizationService"):GetCountryRegionForPlayerAsync(p)=="FR")
+        chat=game:GetService("TextChatService")
+        assert(chat:CanUserChatAsync(10) and not chat:CanUsersChatAsync(10,10))
+        assert(#chat:CanUsersDirectChatAsync(10,{999})==0)
+        assert(game:GetService("SocialService"):GetPlayersByPartyId("team")[1]==p)
+        assert(#p:GetFriendsOnlineAsync(0)==0 and p:GetFriendsOnlineAsync()[1].VisitorId==21)
+        badges=game:GetService("BadgeService")
+        local awards=badges:GetUserBadgesAsync(10,{22,22,23})
+        assert(#awards==1 and awards[1].BadgeId==22 and awards[1].AwardedDate.UnixTimestamp==1700000000)
+        assert(badges:CheckUserBadgesAsync(10,{22})[1]==22)
+        assert(not pcall(badges.AwardBadgeAsync,badges,10,23))
+        assert(not pcall(p.IsVerified,p))
+        assert(game:GetService("PlayerViewService"):GetDeviceCameraCFrame()==CFrame.identity)
+        assert(game:GetService("TextService"):GetTextSizeOffsetAsync(16,Font.new("rbxasset://fonts/families/Arial.json"))==0)
+    "#).exec()?;
+    w.borrow_mut().snapshot["client_api"] = json!({});
+    lua.load(
+        r#"
+        assert(not chat:CanUserChatAsync(10))
+        assert(#p:GetFriendsOnlineAsync()==0)
+        assert(#badges:CheckUserBadgesAsync(10,{22})==0)
+        assert(#game:GetService("SocialService"):GetPlayersByPartyId("team")==0)
+    "#,
+    )
+    .exec()
+}

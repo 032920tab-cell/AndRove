@@ -645,7 +645,7 @@ fn num_players(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value
 }
 
 /// Resident memory of this client in MB (Stats:GetTotalMemoryUsageMb()).
-fn resident_mb() -> f64 {
+pub(super) fn resident_mb() -> f64 {
     let pages = std::fs::read_to_string("/proc/self/statm")
         .ok()
         .and_then(|s| s.split_whitespace().nth(1).and_then(|v| v.parse::<f64>().ok()));

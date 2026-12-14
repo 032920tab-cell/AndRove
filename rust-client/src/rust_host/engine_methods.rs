@@ -5,6 +5,8 @@ use super::{
     world::{self, WorldRef},
 };
 use mlua::{Function, Lua, MultiValue, Result, Table, Value};
+#[path = "session_facts.rs"]
+mod facts;
 
 // Keep payloads in Lua user values so cycles between callbacks and their
 // containing service results can be collected by the VM.
@@ -41,6 +43,69 @@ fn run_tests(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<Val
 type Methods = &'static [(&'static str, &'static [&'static str])];
 
 pub(super) fn install(ctx: &WorldRef) {
+    local_methods(
+        ctx,
+        "Rove.SessionViews",
+        include_str!("session_views.luau"),
+        &[
+            (
+                "Player",
+                &[
+                    "GetFriendsInServerAsync",
+                    "GetFriendsInUniverseAsync",
+                    "GetFriendsOnlineAsync",
+                    "GetFriendsWhoPlayedAsync",
+                    "GetJoinData",
+                    "AddReplicationFocus",
+                    "RemoveReplicationFocus",
+                ],
+            ),
+            ("LogService", &["GetLogHistoryAsync"]),
+            ("LocalizationService", &["GetCountryRegionForPlayerAsync"]),
+            ("Players", &["GetProfileConfigurationFromUserIdAsync"]),
+            ("Dialog", &["GetCurrentPlayers"]),
+            ("PlayerViewService", &["GetDeviceCameraCFrame"]),
+            (
+                "BadgeService",
+                &["CheckUserBadgesAsync", "GetUserBadgesAsync"],
+            ),
+            (
+                "TextChatService",
+                &[
+                    "CanUserChatAsync",
+                    "CanUsersChatAsync",
+                    "CanUsersDirectChatAsync",
+                ],
+            ),
+            (
+                "SocialService",
+                &[
+                    "GetPlayersByPartyId",
+                    "GetPartyAsync",
+                    "GetUpcomingExperienceEventsAsync",
+                    "GetExperienceEventAsync",
+                    "GetEventRsvpStatusAsync",
+                    "CanSendCallInviteAsync",
+                    "HideSelfView",
+                    "ShowSelfView",
+                ],
+            ),
+            ("TextService", &["GetTextSizeOffsetAsync"]),
+            (
+                "Stats",
+                &[
+                    "GetHarmonyQualityLevel",
+                    "GetMemoryCategoryNames",
+                    "GetMemoryUsageMbAllCategories",
+                    "GetMemoryUsageMbAllCategoriesFiltered",
+                    "GetMemoryUsageMbFiltered",
+                    "ResetHarmonyMemoryTarget",
+                    "SetHarmonyMemoryTarget",
+                ],
+            ),
+        ],
+    );
+    facts::install(ctx);
     for key in ["TestCount", "WarnCount", "ErrorCount"] {
         world::register_class_keyed_getter(ctx, "TestService", key, |_, ctx, id, key| {
             let count = world::stored_property(ctx, id, key)
@@ -270,6 +335,7 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
         local,
         state,
         lua.create_function(make_object)?,
+        facts::reader(lua, ctx)?,
     ))?;
     lua.set_named_registry_value(slot, &table)?;
     Ok(table)
