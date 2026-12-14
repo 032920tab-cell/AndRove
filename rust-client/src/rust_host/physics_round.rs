@@ -195,6 +195,22 @@ impl Sweep {
         self.spinning.binary_search(&i).is_ok()
     }
 
+    // A collision can start a spin after the initial sweep was prepared.
+    // Keep the index sorted even when impacts arrive out of body order.
+    fn after_impact(&mut self, i: usize, body: &SimulatedAssembly) {
+        Self::track_spin(&mut self.spinning, i, body);
+    }
+
+    fn track_spin(spinning: &mut Vec<usize>, i: usize, body: &SimulatedAssembly) {
+        if (body.compound() || (1..=4).contains(&body.shape))
+            && dot3(body.ang_vel, body.ang_vel) > 1e-16
+        {
+            if let Err(slot) = spinning.binary_search(&i) {
+                spinning.insert(slot, i);
+            }
+        }
+    }
+
     pub(super) fn prepare(
         &mut self,
         bodies: &[SimulatedAssembly],
@@ -461,7 +477,8 @@ impl Sweep {
             if dt > 0. {
                 for &(i, _) in &self.rows {
                     let body = &mut bodies[i];
-                    if self.rotates(i) {
+                    let rotating = self.rotates(i);
+                    if rotating {
                         let fixed_axis = event == budget || self.fallback.contains(&i);
                         if trace {
                             spin::record(body, duration - remaining, dt, fixed_axis);
@@ -482,7 +499,7 @@ impl Sweep {
                         }
                     }
                     if colliders.is_empty()
-                        || (event < budget && self.rotates(i) && !self.fallback.contains(&i))
+                        || (event < budget && rotating && !self.fallback.contains(&i))
                     {
                         body.pos = add3(body.pos, scale3(body.lin_vel, dt));
                     } else if !swept_fixed(body, remaining, colliders, shapes.bounds(i, body)) {
@@ -513,6 +530,9 @@ impl Sweep {
                             trace.then_some((duration - remaining + dt, duration)),
                         );
                     }
+                    if !rotating && dt < remaining {
+                        Self::track_spin(&mut self.spinning, i, body);
+                    }
                 }
                 remaining = (remaining - dt).max(0.);
             }
@@ -542,6 +562,8 @@ impl Sweep {
             // predicted time. Never transfer an impulse across a gap.
             if let Some(hit) = self.member.take() {
                 hit.apply(ctx, a, b, i, j, contacts, summaries.as_deref_mut());
+                self.after_impact(i, a);
+                self.after_impact(j, b);
                 continue;
             }
             let hit = contact(a, b);
@@ -561,6 +583,8 @@ impl Sweep {
                 );
             }
             resolve(ctx, a, b, i, j, face, depth.max(0.));
+            self.after_impact(i, a);
+            self.after_impact(j, b);
             if remaining <= 1e-10 {
                 break;
             }
@@ -701,7 +725,38 @@ pub(super) fn advance(
         body.step_extents = [radius(body); 3];
     }
     // Bound the work for a ball trapped between simultaneous contacts.
+    let initially_straight = dot3(body.ang_vel, body.ang_vel) <= 1e-16;
     for _ in 0..6 {
+        if initially_straight
+            && remaining > 1e-12
+            && (body.compound() || (1..=4).contains(&body.shape))
+            && dot3(body.ang_vel, body.ang_vel) > 1e-16
+        {
+            // An off-center impact changed a straight cast into a rotating
+            // flight. Sweep the new arc before advancing to its endpoint.
+            if let Ok(hit) = spin::wall(ctx, body, colliders, ignore, remaining) {
+                let dt = hit.as_ref().map_or(remaining, |hit| hit.time);
+                if let Some((end, _)) = trace_end {
+                    spin::record(body, end - remaining, dt, false);
+                }
+                integrate_rotation(body, dt);
+                body.step_extents = world_extents(&body.rot, body.collision_half());
+                body.pos = add3(body.pos, scale3(body.lin_vel, dt));
+                remaining -= dt;
+                if let Some(hit) = hit {
+                    hit.apply(
+                        ctx,
+                        body,
+                        colliders,
+                        surfaces,
+                        contacts,
+                        summaries.as_deref_mut(),
+                    );
+                    continue;
+                }
+                break;
+            }
+        }
         let speed = len3(body.lin_vel);
         let distance = speed * remaining;
         if distance < 1e-10 {

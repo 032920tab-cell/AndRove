@@ -6972,6 +6972,71 @@ mod tests {
     }
 
     #[test]
+    fn off_center_wall_hit_spins_for_only_the_remaining_time() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            for i=1,2 do
+                local function part(x,z,width)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.new(width,2,2)
+                    p.Position=Vector3.new(x,i*40,z)
+                    p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                    return p
+                end
+                local post=part(1,5,1)
+                post.Anchored=true
+                local moving=part(0,0,4)
+                moving.AssemblyLinearVelocity=Vector3.zAxis*240
+                local group={moving}
+                if i==2 then table.insert(group,part(30,0,2)) end
+                workspace:StepPhysics(1/60,group)
+                local spin=moving.AssemblyAngularVelocity.Y
+                assert(math.abs(spin)>1,tostring(spin))
+                local expected=CFrame.Angles(0,spin/240,0).RightVector
+                assert((moving.CFrame.RightVector-expected).Magnitude<.0001,
+                    i..": "..tostring(moving.CFrame.RightVector).." vs "..tostring(expected))
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn off_center_hit_rotates_target_during_remaining_flight() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            for i=1,4 do
+                local function part(x,z,width)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.new(width,2,2)
+                    p.Position=Vector3.new(x,i*40,z)
+                    p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                    return p
+                end
+                local target
+                if i<=2 then
+                    target=part(0,0,4)
+                else
+                    target=part(-1,0,2)
+                    local other=part(1,0,2)
+                    local w=Instance.new("WeldConstraint",target)
+                    w.Part0=target; w.Part1=other
+                end
+                local ball=part(1,-4,2)
+                ball.Shape=Enum.PartType.Ball
+                ball.AssemblyLinearVelocity=Vector3.zAxis*240
+                workspace:StepPhysics(1/60,if i%2==1 then {ball,target} else {target,ball})
+                local spin=target.AssemblyAngularVelocity.Y
+                assert(math.abs(spin)>1,tostring(spin))
+                -- The ball crosses the two-stud gap halfway through the step.
+                local expected=CFrame.Angles(0,spin/120,0).RightVector
+                assert((target.CFrame.RightVector-expected).Magnitude<.0001,
+                    i..": "..tostring(target.CFrame.RightVector).." vs "..tostring(expected))
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn free_asymmetric_spin_conserves_world_momentum_and_energy() {
         let (lua, _ctx, _sched) = setup_world(vec![]);
         lua.load(r#"
@@ -9455,7 +9520,8 @@ mod tests {
         lua.load(r#"
             workspace.Gravity=0
             touched={}
-            for i=1,3 do
+            rootHits={}
+            for i=1,4 do
                 local function part(x,y)
                     local p=Instance.new("Part",workspace)
                     p.Size=Vector3.one
@@ -9467,18 +9533,26 @@ mod tests {
                 root.RootPriority=100
                 local weld=Instance.new("WeldConstraint",root)
                 weld.Part0=root;weld.Part1=wing
-                local wall=part(0,if i==2 then -2 else 0)
+                local wall=part(0,if i==2 or i==4 then -2 else 0)
                 wall.Anchored=true
                 if i==1 then wall.Size=Vector3.new(1,10,10) end
                 wing:BindToCollisionSummaries(function(rows)
                     touched[i]=rows[1].Part1==wall
                 end)
+                root:BindToCollisionSummaries(function(rows)
+                    rootHits[i]=rows[1].Part1==wall
+                end)
                 root.AssemblyLinearVelocity=720*Vector3.xAxis
-                workspace:StepPhysics(1/60,{root})
+                workspace:StepPhysics(if i==4 then 1/90 else 1/60,{root})
                 if i==1 then
                     assert(math.abs(root.Position.X+8)<.01,tostring(root.Position))
                     assert(root.AssemblyAngularVelocity.Magnitude<.01)
                 elseif i==2 then
+                    -- The upper member swings into the post on the return
+                    -- arc, reversing the initial clockwise spin.
+                    assert(root.AssemblyAngularVelocity.Z>1,tostring(root.AssemblyAngularVelocity))
+                elseif i==4 then
+                    -- Stop before the second hit to isolate the first impulse.
                     assert(root.AssemblyAngularVelocity.Z< -1,tostring(root.AssemblyAngularVelocity))
                 else
                     assert(math.abs(root.Position.X-6)<.01)
@@ -9488,6 +9562,7 @@ mod tests {
         let report=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
         assert!(report.errors.is_empty());
         lua.load("assert(touched[1] and touched[2] and not touched[3])").exec().unwrap();
+        lua.load("assert(touched[4] and rootHits[2] and not rootHits[4])").exec().unwrap();
     }
 
     #[test]
