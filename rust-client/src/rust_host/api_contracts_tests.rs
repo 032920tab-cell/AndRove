@@ -393,6 +393,12 @@ fn public_catalog_decodes_typed_fields_and_unblocks_all_waiters() -> Result<()> 
                     "scale":{"width":0.8},"bodyColors":{"headColor":"FF0000"}
                 }}),
                 "https://catalog.roblox.com/v1/bundles/4/details" => bundle,
+                "https://catalog.roblox.com/v1/assets/42/bundles?limit=10&sortOrder=Asc" => {
+                    json!({"data":[bundle],"nextPageCursor":"a+b=&/"})
+                }
+                "https://catalog.roblox.com/v1/assets/42/bundles?limit=10&sortOrder=Asc&cursor=a%2Bb%3D%26%2F" => {
+                    json!({"data":[{"id":7,"creator":{"id":3,"name":"Maker"},"product":{"priceInRobux":30}}]})
+                }
                 "https://catalog.roblox.com/v1/bundles/4/recommendations?limit=10" => {
                     json!({"data":[bundle]})
                 }
@@ -443,6 +449,15 @@ fn public_catalog_decodes_typed_fields_and_unblocks_all_waiters() -> Result<()> 
             b.Items[1].Id=3
             assert(assets:GetBundleDetailsAsync(4).Items[1].Id==42)
             assert(a:GetRecommendedBundlesAsync(4)[1].Items[1].Id==42)
+            local page=a:GetBundlesByAssetIdAsync(42)
+            assert(page:IsA("CatalogPages") and not page.IsFinished)
+            local entry=page:GetCurrentPage()[1]
+            assert(entry.Id==4 and entry.ItemType=="Bundle" and entry.BundledItems[1].AssetType=="Hat")
+            page:AdvanceToNextPageAsync()
+            entry=page:GetCurrentPage()[1]
+            assert(page.IsFinished and entry.Id==7 and entry.CreatorName=="Maker" and entry.Price==30)
+            page:AdvanceToNextPageAsync()
+            assert(page:GetCurrentPage()[1].Id==7)
             local kind=Enum.AvatarItemType.Asset
             local detail=a:GetItemDetailsAsync(42,kind)
             assert(detail.Name=="Hat" and detail.AssetType=="Hat" and detail.Owned==nil and detail.IsPurchasable==nil)
@@ -468,7 +483,7 @@ fn public_catalog_decodes_typed_fields_and_unblocks_all_waiters() -> Result<()> 
     let log = requests.0.lock().unwrap();
     assert_eq!(
         log.len(),
-        6,
+        8,
         "shared lookups should coalesce or hit cache: {log:?}"
     );
     Ok(())

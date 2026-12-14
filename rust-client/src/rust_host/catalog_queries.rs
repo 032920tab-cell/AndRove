@@ -250,3 +250,102 @@ pub(super) fn outfit(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Re
         finish,
     ))
 }
+
+// V1 returns bundle details rather than marketplace search rows. Project
+// only the documented fields present in the response. A public price does
+// not imply availability or ownership for the current player.
+fn bundle_summary(lua: &Lua, row: &Json) -> Result<mlua::Table> {
+    let id = row["id"]
+        .as_i64()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| err("Invalid bundle"))?;
+    let entry = lua.create_table()?;
+    entry.raw_set("Id", id)?;
+    entry.raw_set("ItemType", "Bundle")?;
+    for key in ["name", "description", "bundleType", "isRecolorable"] {
+        if let Some(value) = row.get(key) {
+            entry.raw_set(field_name(key), convert(lua, value, 0)?)?;
+        }
+    }
+    for (source, key, target) in [
+        (row, "items", "BundledItems"),
+        (&row["creator"], "id", "CreatorTargetId"),
+        (&row["creator"], "name", "CreatorName"),
+        (&row["creator"], "type", "CreatorType"),
+        (
+            &row["creator"],
+            "hasVerifiedBadge",
+            "CreatorHasVerifiedBadge",
+        ),
+        (&row["product"], "id", "ProductId"),
+        (&row["product"], "priceInRobux", "Price"),
+        (&row["product"], "noPriceText", "PriceStatus"),
+        (
+            &row["collectibleItemDetail"],
+            "collectibleItemId",
+            "CollectibleItemId",
+        ),
+    ] {
+        if let Some(v) = source.get(key).filter(|v| !v.is_null()) {
+            entry.raw_set(target, convert(lua, v, 0)?)?;
+        }
+    }
+    Ok(entry)
+}
+
+pub(super) fn bundles_by_asset(
+    lua: &Lua,
+    ctx: &WorldRef,
+    _: &str,
+    args: MultiValue,
+) -> Result<Start> {
+    let n = id(&args, 0)?;
+    let limit = integer(&args, 1, "GetBundlesByAssetIdAsync", "limit")?;
+    if !matches!(limit, 10 | 25 | 50 | 100) {
+        return Err(err("Expected a page size of 10, 25, 50 or 100"));
+    }
+    if has_topic(ctx, "bundlesByAsset") {
+        let input = session(ctx, "bundlesByAsset", n).unwrap_or_else(|| json!([]));
+        let mut records = Vec::new();
+        for row in input.as_array().ok_or_else(|| err("Invalid bundle list"))? {
+            if let Some(key) = row.as_i64() {
+                if let Some(bundle) = session(ctx, "bundles", key) {
+                    records.push(bundle)
+                }
+            } else if row.is_object() {
+                records.push(row.clone())
+            }
+        }
+        return ready(lua, Json::Array(records));
+    }
+    let mut url =
+        format!("https://catalog.roblox.com/v1/assets/{n}/bundles?limit={limit}&sortOrder=Asc");
+    if let Some(Value::String(s)) = args.get(2) {
+        let bytes = s.as_bytes();
+        if bytes.len() > 2048 {
+            return Err(err("Catalog cursor too long"));
+        }
+        url.push_str("&cursor=");
+        url.extend(url::form_urlencoded::byte_serialize(&bytes));
+    }
+    Ok(Start::Fetch(
+        Request::Get(url),
+        Rc::new(move |lua, v| {
+            let list = v["data"]
+                .as_array()
+                .filter(|a| a.len() <= limit as usize)
+                .ok_or_else(|| err("Invalid bundle page"))?;
+            let rows = lua.create_table_with_capacity(list.len(), 0)?;
+            for row in list {
+                rows.raw_push(bundle_summary(lua, row)?)?
+            }
+            let cursor = match &v["nextPageCursor"] {
+                Json::Null => Value::Nil,
+                Json::String(s) if s.is_empty() => Value::Nil,
+                Json::String(s) if s.len() <= 2048 => Value::String(lua.create_string(s)?),
+                _ => return Err(err("Invalid bundle cursor")),
+            };
+            Ok(values(vec![Value::Table(rows), cursor]))
+        }),
+    ))
+}

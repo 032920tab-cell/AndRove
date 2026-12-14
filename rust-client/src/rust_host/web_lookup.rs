@@ -275,6 +275,7 @@ fn driver(lua: &Lua, ctx: &WorldRef, class: &'static str, name: &'static str, st
             .filter(|_| world::instance_belongs_to(&receiver, &ctx))
             .filter(|id| world::is_a(&ctx, id, class))
             .ok_or_else(|| err(format!("Expected ':' not '.' calling member function {name}")))?;
+        super::reflection::check_method_capability(lua, class, name)?;
         let start = starter(lua, &ctx, &id, args)?;
         if matches!(start, Start::Fetch(..))
             && ctx.borrow().snapshot.get("offline_sandbox").and_then(Json::as_bool) == Some(true)
@@ -286,6 +287,11 @@ fn driver(lua: &Lua, ctx: &WorldRef, class: &'static str, name: &'static str, st
     let poll_fn = lua.create_function(|lua, token: f64| poll(lua, token as u64))?;
     let factory: Function = lua.load(DRIVER).eval()?;
     let function: Function = factory.call((name, start, poll_fn))?;
+    let function = if name == "GetBundlesByAssetIdAsync" {
+        super::engine_methods::bundle_reader(lua, ctx, function)?
+    } else {
+        function
+    };
     state.borrow_mut().drivers.insert(name, function.clone());
     Ok(function)
 }
@@ -637,6 +643,7 @@ const METHODS: &[(&str, &str, Starter)] = &[
     ("Players", "GetHumanoidDescriptionFromOutfitIdAsync", appearance_queries::outfit),
     ("GroupService", "GetRolesInGroupAsync", appearance_queries::roles),
     ("AssetService", "GetBundleDetailsAsync", catalog_queries::bundle),
+    ("AvatarEditorService", "GetBundlesByAssetIdAsync", catalog_queries::bundles_by_asset),
     ("AvatarEditorService", "GetRecommendedBundlesAsync", catalog_queries::recommendations),
     ("AvatarEditorService", "GetItemDetailsAsync", catalog_queries::item),
     ("AvatarEditorService", "GetBatchItemDetailsAsync", catalog_queries::batch),

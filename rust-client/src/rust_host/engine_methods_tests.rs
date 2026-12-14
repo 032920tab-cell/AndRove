@@ -508,7 +508,7 @@ fn catalog_pages_filter_copy_and_guard_inventory() -> Result<()> {
         "audioCatalog":[{"Title":"Violin","Duration":4},{"Title":"Cello","Duration":8},{"Title":"Bass","Duration":2},{"Title":"Piano","Duration":1}],
         "items":{"2":{"Id":2,"Name":"Jacket"}},
         "bundles":{"3":{"Id":3},"5":{"Id":5}},
-        "bundlesByAsset":{"2":[3,5]},
+        "bundlesByAsset":{"2":[3,{"Id":10},{"Id":11},{"Id":12},{"Id":13},{"Id":14},{"Id":15},{"Id":16},{"Id":17},{"Id":18},5]},
         "freeModels":[{"Name":"Airplane","Id":44}],
         "allies":{"456":[{"Id":789}]}
     });
@@ -528,8 +528,9 @@ fn catalog_pages_filter_copy_and_guard_inventory() -> Result<()> {
         assert(data.IsFinished and data:GetCurrentPage()[1].Title=="Violin")
         local a=game:GetService("AvatarEditorService")
         assert(a:GetBatchItemDetailsAsync({2},Enum.AvatarItemType.Asset)[1].Name=="Jacket")
-        local page=a:GetBundlesByAssetIdAsync(2,1)
-        assert(not page.IsFinished and page:GetCurrentPage()[1].Id==3)
+        assert(not pcall(a.GetBundlesByAssetIdAsync,a,2,1))
+        local page=a:GetBundlesByAssetIdAsync(2,10)
+        assert(not page.IsFinished and #page:GetCurrentPage()==10 and page:GetCurrentPage()[1].Id==3)
         page:AdvanceToNextPageAsync()
         assert(page.IsFinished and page:GetCurrentPage()[1].Id==5)
         assert(not pcall(a.GetInventoryAsync,a,{Enum.AvatarAssetType.Hat}))

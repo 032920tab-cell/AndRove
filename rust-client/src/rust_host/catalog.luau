@@ -1,5 +1,5 @@
--- Catalog responses are session data. Do not infer private inventory or
--- ownership from public item records.
+-- Supplied catalog responses take priority over public queries. Do not infer
+-- private inventory or ownership from public item records.
 local _,_,_,_,_,read,_,pageObject=...
 local M={}
 local function positive(n)
@@ -12,10 +12,10 @@ local function copy(value)
     for k,v in value do out[k]=copy(v) end
     return out
 end
-local function pages(name,items,limit)
+local function pages(name,items,limit,fetch,cursor)
     limit=limit or 50
     assert(limit%1==0 and limit>=1 and limit<=100,"Invalid page size")
-    local page={Name=name,ClassName=name,IsFinished=#items<=limit}
+    local page={Name=name,ClassName=name,IsFinished=#items<=limit and not cursor}
     local index,result=1
     function page.IsA(self,class)
         assert(self==result,"Invalid receiver")
@@ -29,10 +29,19 @@ local function pages(name,items,limit)
     end
     function page.AdvanceToNextPageAsync(self,...)
         assert(self==result and select("#",...)==0,"Invalid page arguments")
-        if not page.IsFinished then
+        if page.IsFinished then return end
+        if index+limit<=#items then
             index+=limit
-            page.IsFinished=index+limit>#items
+        else
+            -- Fetch lazily and replace only after success. A failed fetch can
+            -- be retried; concurrent advances cannot skip over a page.
+            local here=cursor
+            local nextItems,nextCursor=fetch(here)
+            if cursor~=here then return end
+            assert(not nextCursor or nextCursor~=here,"Catalog cursor did not advance")
+            items,index,cursor=nextItems,1,nextCursor
         end
+        page.IsFinished=index+limit>#items and not cursor
     end
     result=pageObject(page)
     return result
@@ -57,13 +66,15 @@ function M.GetEnemiesAsync(_,id) return pages("StandardPages",read("enemies",pos
 
 function M.GetAssetIdsForPackageAsync(_,id) return required(read("packages",positive(id))) end
 
-function M.GetBundlesByAssetIdAsync(_,id,limit)
-    local rows={}
-    for _,ref in read("bundlesByAsset",positive(id)) or {} do
-        local row=if type(ref)=="table" then ref else read("bundles",ref)
-        if row then table.insert(rows,row) end
+function M.bundleReader(getPage)
+    return function(o,id,limit)
+        limit=limit or 10
+        local function fetch(cursor)
+            return getPage(o,id,limit,cursor)
+        end
+        local rows,cursor=fetch(nil)
+        return pages("CatalogPages",rows,tonumber(limit),fetch,cursor)
     end
-    return pages("CatalogPages",rows,limit or 10)
 end
 function M.GetFavoriteAsync(_,id,kind)
     inventory()
