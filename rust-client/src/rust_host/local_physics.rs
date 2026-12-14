@@ -1777,10 +1777,21 @@ fn active_mechanical_constraint_parts(
     if !u0 && !u1 {
         return None;
     }
-    if !mechanical_constraint_wants_wake(ctx, cid, &class, &att0, &att1) {
+    if !mechanical_constraint_wants_wake(ctx, cid, &class, &att0, &att1)
+        && !(class == "HingeConstraint" && u0 != u1
+            && read_gravity(ctx, world_root_id) > 0.
+            && hinge_gravity_load(ctx, if u0 {&part0} else {&part1}, if u0 {&att0} else {&att1})) {
         return None;
     }
     Some([u0.then_some(part0), u1.then_some(part1)])
+}
+
+// Gravity only starts a fixed hinge if the offset produces torque
+// along its free axis. Centered wheels can remain asleep.
+fn hinge_gravity_load(ctx: &world::WorldRef, part: &str, att: &str) -> bool {
+    let Some((pivot, frame)) = read_attachment_world_frame(ctx, att) else { return false };
+    let Some((center, _)) = read_part_frame(ctx, part) else { return false };
+    cross3(col0(&frame), sub3(center, pivot))[1].abs() > 1e-4
 }
 
 fn mechanical_constraint_wants_wake(
@@ -1828,47 +1839,7 @@ fn mechanical_constraint_wants_wake(
             (dist - length).abs() > 1.0e-3
                 || rod::limits(ctx, id).is_some_and(|angles| rod::outside(delta, &r0, &r1, angles))
         }
-        "HingeConstraint" => {
-            let axis0 = col0(&r0);
-            let axis1 = col0(&r1);
-            if dist > 1.0e-3 || (1.0 - dot3(axis0, axis1)) > 1.0e-4 {
-                return true;
-            }
-            let act = read_enum_val(ctx, id, "ActuatorType").unwrap_or(0);
-            if act == 1 {
-                let max_t = read_number_allow_inf(ctx, id, "MotorMaxTorque")
-                    .unwrap_or(0.0)
-                    .max(0.0);
-                let av = read_number(ctx, id, "AngularVelocity").unwrap_or(0.0);
-                if max_t > 0.0 && av.abs() > 1.0e-5 {
-                    return true;
-                }
-            } else if act == 2 {
-                let max_t = read_number_allow_inf(ctx, id, "ServoMaxTorque")
-                    .unwrap_or(0.0)
-                    .max(0.0);
-                let target_rad = read_number(ctx, id, "TargetAngle")
-                    .unwrap_or(0.0)
-                    .to_radians();
-                let cur_rad = hinge_angle_rad(&r0, &r1);
-                if max_t > 0.0 && wrap_pi(target_rad - cur_rad).abs() > 1.0e-3 {
-                    return true;
-                }
-            }
-            if read_bool(ctx, id, "LimitsEnabled").unwrap_or(false) {
-                let lo = read_number(ctx, id, "LowerAngle")
-                    .unwrap_or(-45.0)
-                    .to_radians();
-                let hi = read_number(ctx, id, "UpperAngle")
-                    .unwrap_or(45.0)
-                    .to_radians();
-                let cur_rad = hinge_angle_rad(&r0, &r1);
-                if lo <= hi && (cur_rad < lo - 1.0e-3 || cur_rad > hi + 1.0e-3) {
-                    return true;
-                }
-            }
-            false
-        }
+        "HingeConstraint" => dist > 1e-4 || cylinder::Spin::hinge(ctx, id).wake(&r0, &r1),
         "PrismaticConstraint" | "CylindricalConstraint" => {
             if cls == "CylindricalConstraint" && cylinder::Spin::read(ctx, id).wake(&r0, &r1) {
                 return true;
@@ -2088,19 +2059,7 @@ enum ConstraintKind {
         length: f64,
         limits: Option<[f64; 2]>,
     },
-    Hinge {
-        actuator_type: i64,
-        angular_velocity: f64,
-        angular_speed: f64,
-        motor_max_torque: f64,
-        motor_max_accel: f64,
-        servo_max_torque: f64,
-        target_angle_rad: f64,
-        limits_enabled: bool,
-        lower_angle_rad: f64,
-        upper_angle_rad: f64,
-        restitution: f64,
-    },
+    Hinge(Box<cylinder::Spin>),
     Prismatic {
         spin: Option<Box<cylinder::Spin>>,
         responsiveness: f64,
@@ -2926,7 +2885,8 @@ fn run_simulation(
             assemblies[i].walk = None;
         }
         let both = match mc.kind {
-            ConstraintKind::Prismatic { spin: Some(_), .. } | ConstraintKind::Rod { .. } => true,
+            ConstraintKind::Prismatic { spin: Some(_), .. } | ConstraintKind::Rod { .. }
+            | ConstraintKind::Hinge(_) => true,
             ConstraintKind::Plane | ConstraintKind::Socket(_) | ConstraintKind::Torsion(_)
             | ConstraintKind::Rope { .. } | ConstraintKind::Spring { .. } => true,
             ConstraintKind::Line(line) if !line.centered => line.reaction,
@@ -2979,6 +2939,12 @@ fn run_simulation(
         }
         if has_drives {
             velocity::solve(&mut assemblies, h);
+        }
+        // Include gravity and other external forces in the fixed pivot solve.
+        for mc in &mech_constraints {
+            if let ConstraintKind::Hinge(ref spin) = mc.kind {
+                spin.fixed_drive(mc, &mut assemblies, h);
+            }
         }
         if has_hulls {
             for asm in &mut assemblies {
@@ -4032,49 +3998,7 @@ fn build_mechanical_constraint_spec(
             let length = read_number(ctx, id, "Length").unwrap_or(5.0).max(0.0);
             ConstraintKind::Rod { length, limits: rod::limits(ctx, id) }
         }
-        "HingeConstraint" => {
-            let actuator_type = read_enum_val(ctx, id, "ActuatorType").unwrap_or(0);
-            let angular_velocity = read_number(ctx, id, "AngularVelocity").unwrap_or(0.0);
-            let angular_speed = read_number_allow_inf(ctx, id, "AngularSpeed")
-                .unwrap_or(0.0)
-                .max(0.0);
-            let motor_max_torque = read_number_allow_inf(ctx, id, "MotorMaxTorque")
-                .unwrap_or(0.0)
-                .max(0.0);
-            let motor_max_accel = read_number_allow_inf(ctx, id, "MotorMaxAcceleration")
-                .or_else(|| read_number_allow_inf(ctx, id, "MotorMaxAngularAcceleration"))
-                .unwrap_or(500_000.0)
-                .max(0.0);
-            let servo_max_torque = read_number_allow_inf(ctx, id, "ServoMaxTorque")
-                .unwrap_or(0.0)
-                .max(0.0);
-            let target_angle_rad = read_number(ctx, id, "TargetAngle")
-                .unwrap_or(0.0)
-                .to_radians();
-            let limits_enabled = read_bool(ctx, id, "LimitsEnabled").unwrap_or(false);
-            let lower_angle_rad = read_number(ctx, id, "LowerAngle")
-                .unwrap_or(-45.0)
-                .to_radians();
-            let upper_angle_rad = read_number(ctx, id, "UpperAngle")
-                .unwrap_or(45.0)
-                .to_radians();
-            let restitution = read_number(ctx, id, "Restitution")
-                .unwrap_or(0.0)
-                .clamp(0.0, 1.0);
-            ConstraintKind::Hinge {
-                actuator_type,
-                angular_velocity,
-                angular_speed,
-                motor_max_torque,
-                motor_max_accel,
-                servo_max_torque,
-                target_angle_rad,
-                limits_enabled,
-                lower_angle_rad,
-                upper_angle_rad,
-                restitution,
-            }
-        }
+        "HingeConstraint" => ConstraintKind::Hinge(Box::new(cylinder::Spin::hinge(ctx, id))),
         "PrismaticConstraint" | "CylindricalConstraint" => {
             let actuator_type = read_enum_val(ctx, id, "ActuatorType").unwrap_or(0);
             let velocity = read_number(ctx, id, "Velocity").unwrap_or(0.0);
@@ -4212,8 +4136,8 @@ fn apply_constraint_actuators(
         }
         return;
     }
-    let (p0, r0, v0, w0, inv_m0, inv_i0) = eval_endpoint(&mc.ep0, assemblies);
-    let (p1, r1, v1, w1, inv_m1, inv_i1) = eval_endpoint(&mc.ep1, assemblies);
+    let (p0, r0, v0, w0, inv_m0, _) = eval_endpoint(&mc.ep0, assemblies);
+    let (p1, r1, v1, w1, inv_m1, _) = eval_endpoint(&mc.ep1, assemblies);
 
     match mc.kind {
         ConstraintKind::Spring {
@@ -4246,74 +4170,9 @@ fn apply_constraint_actuators(
                 mc.ep1.push(assemblies, p1, impulse);
             }
         }
-        ConstraintKind::Hinge {
-            actuator_type,
-            angular_velocity,
-            angular_speed,
-            motor_max_torque,
-            motor_max_accel,
-            servo_max_torque,
-            target_angle_rad,
-            ..
-        } => {
-            let inv_i_sum = inv_i0 + inv_i1;
-            if inv_i_sum <= 0.0 || !matches!(actuator_type, 1 | 2) {
-                return;
-            }
-            let mut axis = normalize3(col0(&r0));
-            if axis == [0.0; 3] {
-                axis = [1.0, 0.0, 0.0];
-            }
-            let rel_w = dot3(sub3(w1, w0), axis);
-            let (desired_w, limit_dw) = if actuator_type == 1 {
-                if motor_max_torque <= 0.0 {
-                    return;
-                }
-                let dw_t = if motor_max_torque.is_finite() {
-                    motor_max_torque * inv_i_sum * h
-                } else {
-                    f64::INFINITY
-                };
-                let dw_a = if motor_max_accel.is_finite() && motor_max_accel > 0.0 {
-                    motor_max_accel * h
-                } else {
-                    f64::INFINITY
-                };
-                (angular_velocity, dw_t.min(dw_a))
-            } else {
-                if servo_max_torque <= 0.0 {
-                    return;
-                }
-                let cur_rad = hinge_angle_rad(&r0, &r1);
-                let err_rad = wrap_pi(target_angle_rad - cur_rad);
-                let mut dw = err_rad * 15.0;
-                if angular_speed > 0.0 && angular_speed.is_finite() {
-                    dw = dw.clamp(-angular_speed, angular_speed);
-                }
-                let max_dw = if servo_max_torque.is_finite() {
-                    servo_max_torque * inv_i_sum * h
-                } else {
-                    f64::INFINITY
-                };
-                (dw, max_dw)
-            };
-            let diff_w = desired_w - rel_w;
-            let applied_dw = if limit_dw >= diff_w.abs() {
-                diff_w
-            } else {
-                diff_w.signum() * limit_dw
-            };
-            if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
-                assemblies[asm_idx].ang_vel = sub3(
-                    assemblies[asm_idx].ang_vel,
-                    scale3(axis, applied_dw * (inv_i0 / inv_i_sum)),
-                );
-            }
-            if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep1 {
-                assemblies[asm_idx].ang_vel = add3(
-                    assemblies[asm_idx].ang_vel,
-                    scale3(axis, applied_dw * (inv_i1 / inv_i_sum)),
-                );
+        ConstraintKind::Hinge(ref spin) => {
+            if mc.ep0.body().is_some() && mc.ep1.body().is_some() {
+                spin.drive(mc, assemblies, h, &r0, &r1, sub3(w1, w0));
             }
         }
         ConstraintKind::Prismatic {
@@ -4555,128 +4414,7 @@ fn project_mechanical_constraint(
         ConstraintKind::Rod { length, limits } => {
             rod::project(mc, assemblies, length, limits);
         }
-        ConstraintKind::Hinge {
-            limits_enabled,
-            lower_angle_rad,
-            upper_angle_rad,
-            restitution,
-            ..
-        } => {
-            let (_, r0, _, w0, _, inv_i0) = eval_endpoint(&mc.ep0, assemblies);
-            let (_, r1, _, w1, _, inv_i1) = eval_endpoint(&mc.ep1, assemblies);
-            let inv_i_sum = inv_i0 + inv_i1;
-            if inv_i_sum > 0.0 {
-                let mut axis0 = normalize3(col0(&r0));
-                if axis0 == [0.0; 3] {
-                    axis0 = [1.0, 0.0, 0.0];
-                }
-                let axis1 = normalize3(col0(&r1));
-                let align_cross = cross3(axis1, axis0);
-                let sin_err = len3(align_cross);
-                if sin_err > 1.0e-5 {
-                    let tilt_axis = scale3(align_cross, 1.0 / sin_err);
-                    let tilt_ang = sin_err.clamp(-1.0, 1.0).asin();
-                    if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
-                        let d = axis_angle_matrix(tilt_axis, -tilt_ang * (inv_i0 / inv_i_sum));
-                        assemblies[asm_idx].rot = orthonormalize(mul_mat(&d, &assemblies[asm_idx].rot));
-                    }
-                    if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep1 {
-                        let d = axis_angle_matrix(tilt_axis, tilt_ang * (inv_i1 / inv_i_sum));
-                        assemblies[asm_idx].rot = orthonormalize(mul_mat(&d, &assemblies[asm_idx].rot));
-                    }
-                }
-                let rel_w = sub3(w1, w0);
-                let off_w = sub3(rel_w, scale3(axis0, dot3(rel_w, axis0)));
-                if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
-                    assemblies[asm_idx].ang_vel = add3(
-                        assemblies[asm_idx].ang_vel,
-                        scale3(off_w, inv_i0 / inv_i_sum),
-                    );
-                }
-                if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep1 {
-                    assemblies[asm_idx].ang_vel = sub3(
-                        assemblies[asm_idx].ang_vel,
-                        scale3(off_w, inv_i1 / inv_i_sum),
-                    );
-                }
-
-                if limits_enabled && lower_angle_rad <= upper_angle_rad {
-                    let (_, r0_now, _, w0_now, _, _) = eval_endpoint(&mc.ep0, assemblies);
-                    let (_, r1_now, _, w1_now, _, _) = eval_endpoint(&mc.ep1, assemblies);
-                    let cur = hinge_angle_rad(&r0_now, &r1_now);
-                    let ang_err = if cur < lower_angle_rad {
-                        Some((lower_angle_rad - cur, true))
-                    } else if cur > upper_angle_rad {
-                        Some((upper_angle_rad - cur, false))
-                    } else {
-                        None
-                    };
-                    if let Some((corr, is_lower)) = ang_err {
-                        if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
-                            let d = axis_angle_matrix(axis0, -corr * (inv_i0 / inv_i_sum));
-                            assemblies[asm_idx].rot =
-                                orthonormalize(mul_mat(&d, &assemblies[asm_idx].rot));
-                        }
-                        if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep1 {
-                            let d = axis_angle_matrix(axis0, corr * (inv_i1 / inv_i_sum));
-                            assemblies[asm_idx].rot =
-                                orthonormalize(mul_mat(&d, &assemblies[asm_idx].rot));
-                        }
-                        let rw = dot3(sub3(w1_now, w0_now), axis0);
-                        if (is_lower && rw < 0.0) || (!is_lower && rw > 0.0) {
-                            let dw = -(1.0 + restitution) * rw;
-                            if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
-                                assemblies[asm_idx].ang_vel = sub3(
-                                    assemblies[asm_idx].ang_vel,
-                                    scale3(axis0, dw * (inv_i0 / inv_i_sum)),
-                                );
-                            }
-                            if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep1 {
-                                assemblies[asm_idx].ang_vel = add3(
-                                    assemblies[asm_idx].ang_vel,
-                                    scale3(axis0, dw * (inv_i1 / inv_i_sum)),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Pin Attachment0 and Attachment1 world positions & point velocities together.
-            let (p0, _, _, _, inv_m0, _) = eval_endpoint(&mc.ep0, assemblies);
-            let (p1, _, _, _, inv_m1, _) = eval_endpoint(&mc.ep1, assemblies);
-            let inv_sum = inv_m0 + inv_m1;
-            if inv_sum > 0.0 {
-                let pin_err = sub3(p1, p0);
-                if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
-                    assemblies[asm_idx].pos = add3(
-                        assemblies[asm_idx].pos,
-                        scale3(pin_err, inv_m0 / inv_sum),
-                    );
-                }
-                if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep1 {
-                    assemblies[asm_idx].pos = sub3(
-                        assemblies[asm_idx].pos,
-                        scale3(pin_err, inv_m1 / inv_sum),
-                    );
-                }
-                let (_, _, v0_pin, _, _, _) = eval_endpoint(&mc.ep0, assemblies);
-                let (_, _, v1_pin, _, _, _) = eval_endpoint(&mc.ep1, assemblies);
-                let dv = sub3(v1_pin, v0_pin);
-                if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
-                    assemblies[asm_idx].lin_vel = add3(
-                        assemblies[asm_idx].lin_vel,
-                        scale3(dv, inv_m0 / inv_sum),
-                    );
-                }
-                if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep1 {
-                    assemblies[asm_idx].lin_vel = sub3(
-                        assemblies[asm_idx].lin_vel,
-                        scale3(dv, inv_m1 / inv_sum),
-                    );
-                }
-            }
-        }
+        ConstraintKind::Hinge(ref spin) => spin.hinge_project(mc, assemblies),
         ConstraintKind::Prismatic {
             ref spin,
             limits_enabled,
@@ -4810,7 +4548,7 @@ fn update_constraint_telemetry(
             let _ =
                 world::set_engine_property(ctx, &mc.id, "CurrentDistance", json!(len3(delta)), None);
         }
-        ConstraintKind::Hinge { .. } => {
+        ConstraintKind::Hinge(_) => {
             let deg = hinge_angle_rad(&r0, &r1).to_degrees();
             let _ = world::set_engine_property(ctx, &mc.id, "CurrentAngle", json!(deg), None);
         }

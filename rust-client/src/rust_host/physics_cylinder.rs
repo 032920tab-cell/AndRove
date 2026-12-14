@@ -1,4 +1,4 @@
-//! Independent spin about the inclined attachment frame of a sliding joint.
+//! Shared angular drive for fixed hinges and inclined sliding joints.
 use super::*;
 
 type Frame = [f64; 9];
@@ -38,18 +38,46 @@ pub(super) struct Spin {
 
 impl Spin {
     pub(super) fn read(ctx: &world::WorldRef, id: &str) -> Self {
+        Self::settings(ctx, id, false)
+    }
+
+    pub(super) fn hinge(ctx: &world::WorldRef, id: &str) -> Self {
+        Self::settings(ctx, id, true)
+    }
+
+    fn settings(ctx: &world::WorldRef, id: &str, hinge: bool) -> Self {
         let n = |key, d| read_number(ctx, id, key).unwrap_or(d);
         let cap = |key, d| read_number_allow_inf(ctx, id, key).unwrap_or(d).max(0.);
-        let mode = read_enum_val(ctx, id, "AngularActuatorType").unwrap_or(0);
+        let mode = read_enum_val(
+            ctx,
+            id,
+            if hinge {
+                "ActuatorType"
+            } else {
+                "AngularActuatorType"
+            },
+        )
+        .unwrap_or(0);
         Self {
-            incline: inclination(ctx, id),
+            incline: if hinge {
+                IDENTITY_ROT
+            } else {
+                inclination(ctx, id)
+            },
             mode,
             torque: match mode {
                 1 => cap("MotorMaxTorque", 0.),
                 2 => cap("ServoMaxTorque", 0.),
                 _ => 0.,
             },
-            acceleration: cap("MotorMaxAngularAcceleration", 500000.),
+            acceleration: cap(
+                if hinge {
+                    "MotorMaxAcceleration"
+                } else {
+                    "MotorMaxAngularAcceleration"
+                },
+                500000.,
+            ),
             speed: if mode == 1 {
                 n("AngularVelocity", 0.)
             } else {
@@ -57,17 +85,33 @@ impl Spin {
             },
             target: n("TargetAngle", 0.).to_radians(),
             gain: n("AngularResponsiveness", 45.).max(0.),
-            limits: read_bool(ctx, id, "AngularLimitsEnabled")
-                .unwrap_or(false)
-                .then(|| {
-                    let a = n("LowerAngle", -45.).to_radians();
-                    let b = n("UpperAngle", 45.).to_radians();
-                    (
-                        a.min(b),
-                        a.max(b),
-                        n("AngularRestitution", 0.).clamp(0., 1.),
+            limits: read_bool(
+                ctx,
+                id,
+                if hinge {
+                    "LimitsEnabled"
+                } else {
+                    "AngularLimitsEnabled"
+                },
+            )
+            .unwrap_or(false)
+            .then(|| {
+                let a = n("LowerAngle", -45.).to_radians();
+                let b = n("UpperAngle", 45.).to_radians();
+                (
+                    a.min(b),
+                    a.max(b),
+                    n(
+                        if hinge {
+                            "Restitution"
+                        } else {
+                            "AngularRestitution"
+                        },
+                        0.,
                     )
-                }),
+                    .clamp(0., 1.),
+                )
+            }),
         }
     }
 
@@ -100,13 +144,7 @@ impl Spin {
         }
         let axis = col0(&mul_mat(a, &self.incline));
         let speed = dot3(relative, axis);
-        let change = if self.mode == 1 {
-            let cap = self.acceleration * h;
-            (self.speed - speed).clamp(-cap, cap)
-        } else {
-            let wanted = (self.target - self.angle(a, b)) * self.gain.min(1. / h);
-            wanted.clamp(-self.speed, self.speed) - speed
-        };
+        let change = self.change(speed, h, a, b);
         let response =
             |ep: &ConstraintEndpoint| ep.body().map_or(0., |i| dot3(axis, bodies[i].spin(axis)));
         let sum = response(&mc.ep0) + response(&mc.ep1);
@@ -120,6 +158,78 @@ impl Spin {
                 bodies[i].ang_vel = add3(bodies[i].ang_vel, bodies[i].spin(scale3(impulse, sign)));
             }
         }
+    }
+
+    fn change(&self, speed: f64, h: f64, a: &Frame, b: &Frame) -> f64 {
+        if self.mode == 1 {
+            let cap = self.acceleration * h;
+            (self.speed - speed).clamp(-cap, cap)
+        } else {
+            let error = self.target - self.angle(a, b);
+            let wanted = (if self.limits.is_none() {
+                wrap_pi(error)
+            } else {
+                error
+            }) * self.gain.min(1. / h);
+            wanted.clamp(-self.speed, self.speed) - speed
+        }
+    }
+
+    // A fixed pivot leaves exactly one degree of freedom. Project the
+    // angular momentum about that pivot, including orbital momentum.
+    pub(super) fn fixed_drive(
+        &self,
+        mc: &MechanicalConstraintSpec,
+        bodies: &mut [SimulatedAssembly],
+        h: f64,
+    ) {
+        let (i, sign) = match (mc.ep0.body(), mc.ep1.body()) {
+            (None, Some(i)) => (i, 1.),
+            (Some(i), None) => (i, -1.),
+            _ => return,
+        };
+        let (p, a, ..) = eval_endpoint(&mc.ep0, bodies);
+        let (q, b, ..) = eval_endpoint(&mc.ep1, bodies);
+        let body = &mut bodies[i];
+        let axis = if sign > 0. { col0(&a) } else { col0(&b) };
+        let arm = sub3(body.center(), if sign > 0. { q } else { p });
+        let tangent = cross3(axis, arm);
+        let inertia = dot3(axis, body.momentum(axis)) + body.mass * dot3(tangent, tangent);
+        if inertia <= 0. {
+            return;
+        }
+        let momentum =
+            dot3(axis, body.momentum(body.ang_vel)) + body.mass * dot3(tangent, body.lin_vel);
+        let mut speed = sign * momentum / inertia;
+        if self.torque > 0. {
+            let max = self.torque * h / inertia;
+            speed += self.change(speed, h, &a, &b).clamp(-max, max);
+        }
+        body.ang_vel = scale3(axis, sign * speed);
+        body.lin_vel = scale3(tangent, sign * speed);
+    }
+
+    pub(super) fn hinge_project(
+        &self,
+        mc: &MechanicalConstraintSpec,
+        bodies: &mut [SimulatedAssembly],
+    ) {
+        self.project(mc, bodies);
+        let (i, anchor, point) = match (mc.ep0.body(), mc.ep1.body()) {
+            (None, Some(i)) => (i, &mc.ep0, &mc.ep1),
+            (Some(i), None) => (i, &mc.ep1, &mc.ep0),
+            _ => {
+                physics_socket::pin(mc, bodies);
+                return;
+            }
+        };
+        let (pivot, frame, ..) = eval_endpoint(anchor, bodies);
+        let (position, ..) = eval_endpoint(point, bodies);
+        let body = &mut bodies[i];
+        body.pos = add3(body.pos, sub3(pivot, position));
+        let axis = col0(&frame);
+        body.ang_vel = scale3(axis, dot3(axis, body.ang_vel));
+        body.lin_vel = cross3(body.ang_vel, sub3(body.center(), pivot));
     }
 
     pub(super) fn project(&self, mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {

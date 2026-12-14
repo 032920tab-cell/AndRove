@@ -57,6 +57,96 @@ fn cylinder_motor_slides_along_rail_and_spins_about_inclined_axis() {
 }
 
 #[test]
+fn hinge_offset_wakes_from_gravity_in_the_normal_frame_loop() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 60
+        local p = Instance.new("Part",workspace)
+        p.Anchored,p.CanCollide = true,false
+        p.Position = Vector3.new(0,50,0)
+        q = Instance.new("Part",workspace)
+        q.CanCollide = false
+        q.Position = Vector3.new(0,50,2)
+        local hinge = Instance.new("HingeConstraint",workspace)
+        hinge.Attachment0 = Instance.new("Attachment",p)
+        hinge.Attachment1 = Instance.new("Attachment",q)
+        hinge.Attachment1.Position = Vector3.new(0,0,-2)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 6, 1. / 60.);
+    lua.load("assert(q.Position.Y < 49.95 and q.AssemblyAngularVelocity.X > 0)").exec().unwrap();
+}
+
+#[test]
+fn hinge_motor_accounts_for_pivot_offset_and_axial_inertia() {
+    run(r#"
+        p.Anchored = true
+        local q,b = body(0)
+        q.Size = v(6,2,2)
+        local hinge = Instance.new("HingeConstraint",p)
+        hinge.Attachment0,hinge.Attachment1 = a,b
+        hinge.ActuatorType = Enum.ActuatorType.Motor
+        hinge.AngularVelocity,hinge.MotorMaxTorque = 10,96
+        step()
+        -- Ixx = 24*(4+4)/12 = 16
+        near(q.AssemblyAngularVelocity,v(.1,0,0))
+        q.CFrame = p.CFrame * CFrame.new(0,2,0)
+        b.Position = v(0,-2,0)
+        q.AssemblyAngularVelocity = v(0,0,0)
+        q.AssemblyLinearVelocity = v(0,0,0)
+        step()
+        -- Parallel-axis term adds 24*4.
+        near(q.AssemblyAngularVelocity,v(1.6/112,0,0))
+        near(b.WorldPosition,a.WorldPosition)
+        near(q:GetVelocityAtPosition(b.WorldPosition),v(0,0,0))
+        hinge.MotorMaxAcceleration = 0
+        step()
+        near(q.AssemblyAngularVelocity,v(1.6/112,0,0))
+    "#);
+}
+
+#[test]
+fn hinge_gravity_drives_an_offset_pendulum_in_both_attachment_orders() {
+    run(r#"
+        p.Anchored = true
+        workspace.Gravity = 60
+        local q,b = body(0)
+        b.Position = v(0,0,-2)
+        local hinge = Instance.new("HingeConstraint",workspace)
+        for _,reverse in {false,true} do
+            hinge.Attachment0,hinge.Attachment1 = if reverse then b else a,if reverse then a else b
+            q.CFrame = p.CFrame*CFrame.new(0,0,2)
+            q.AssemblyAngularVelocity = v(0,0,0)
+            q.AssemblyLinearVelocity = v(0,0,0)
+            step()
+            near(q.AssemblyAngularVelocity,v(3/7,0,0))
+            for i=1,15 do step() end
+            near(b.WorldPosition,a.WorldPosition)
+            near(q:GetVelocityAtPosition(b.WorldPosition),v(0,0,0))
+            assert(q.Position.Y < 49)
+        end
+    "#);
+}
+
+#[test]
+fn hinge_realigns_opposed_axes_and_shares_angular_momentum() {
+    run(r#"
+        local q,b = body(0)
+        b.CFrame = CFrame.Angles(0,math.pi,0)
+        local hinge = Instance.new("HingeConstraint",workspace)
+        hinge.Attachment0,hinge.Attachment1 = a,b
+        step()
+        near(a.WorldAxis,b.WorldAxis)
+        p.CFrame,q.CFrame,b.CFrame = CFrame.new(0,50,0),CFrame.new(0,50,0),CFrame.identity
+        q.CustomPhysicalProperties = PhysicalProperties.new(3,0,0)
+        hinge.ActuatorType = Enum.ActuatorType.Motor
+        hinge.AngularVelocity,hinge.MotorMaxTorque = 4,1e6
+        step()
+        near(p.AssemblyAngularVelocity,v(-3,0,0))
+        near(q.AssemblyAngularVelocity,v(1,0,0))
+    "#);
+}
+
+#[test]
 fn rod_angle_alone_wakes_a_stationary_assembly() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

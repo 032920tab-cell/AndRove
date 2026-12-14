@@ -49,7 +49,7 @@ impl SimulatedAssembly {
         mul_mat_vec(&self.rot, dw)
     }
 
-    fn momentum(&self, delta: [f64; 3]) -> [f64; 3] {
+    pub(super) fn momentum(&self, delta: [f64; 3]) -> [f64; 3] {
         let Some(mass) = &self.inertia else {
             return [0.; 3];
         };
