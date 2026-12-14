@@ -2563,12 +2563,16 @@ fn run_simulation(
         let (root_id, &slot) = root_set.get_key_value(root_part).expect("root in WorldRoot");
         let root_cache = if current { scene.moving_slot(slot) } else { None };
         let root_surface = DynamicPart::surface(ctx, root_part, root_cache);
+        // The shape byte is already needed for contacts. Use it to rule
+        // out wedges on spinning blocks without a class lookup per frame.
+        let root_shape = DynamicPart::shape(ctx, root_part, root_cache);
         let mut total_mass = 0.0;
         let need_inertia = count > 1
             || movers_by_part
                 .get(root_part)
                 .is_some_and(|ms| ms.iter().any(MoverSpec::needs_inertia))
             || (ang_vel != [0.; 3]
+                && matches!(root_shape, 3 | 4)
                 && matches!(
                     ctx.borrow().nodes.class_name(root_part),
                     Some("WedgePart" | "CornerWedgePart")
@@ -2806,7 +2810,7 @@ fn run_simulation(
         }
 
         assemblies.push(SimulatedAssembly {
-            shape: if humanoid_id.is_some() { 1 } else { DynamicPart::shape(ctx, root_part, root_cache) },
+            shape: if humanoid_id.is_some() { 1 } else { root_shape },
             inertia: inertia.and_then(|acc|acc.finish().ok()).map(Box::new),
             root_id: root_id.clone(),
             character_id,
