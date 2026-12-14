@@ -862,6 +862,15 @@ fn sweep_pieces(
 /// loads these only after a broad-phase hit and drops them on part edits.
 pub(in crate::rust_host) struct FixedGeometry(Body);
 impl FixedGeometry {
+    #[cfg(test)]
+    pub(in crate::rust_host) fn test_hulls(hulls: Vec<Vec<V3>>) -> Self {
+        let points: Vec<_> = hulls.iter().flatten().copied().collect();
+        Self(Body {
+            center: [0.; 3],
+            bounds: vertex_bounds(&points),
+            geometry: Geometry::Hulls(hulls),
+        })
+    }
     pub(in crate::rust_host) fn load(ctx:&WorldRef,id:&str)->Option<Self>{
         let target=Body::load(ctx,id,None,None,&mut 0).ok()?;
         if matches!(target.geometry,Geometry::Primitive(_)){return None}
@@ -876,9 +885,63 @@ impl FixedGeometry {
                 m.faces.capacity()*std::mem::size_of::<[usize;3]>(),
         }
     }
-    pub(in crate::rust_host) fn triangles(&self) -> Option<impl Iterator<Item = [V3; 3]> + '_> {
-        let Geometry::Mesh(mesh) = &self.0.geometry else { return None };
-        Some(mesh.faces.iter().map(|face| face.map(|i| mesh.vertices[i])))
+    pub(in crate::rust_host) fn contact_triangles(
+        &self, point: V3, normal: V3,
+    ) -> impl Iterator<Item = [V3; 3]> + '_ {
+        // PhysicalConfigData supplies unordered convex vertices. Reconstruct
+        // only the exposed face of each piece at this contact, never the
+        // convex envelope of the whole union. Reuse scratch across pieces.
+        let mut points = Vec::new();
+        let mut boundary: Vec<V3> = Vec::new();
+        let mut index = 0;
+        let mut fan = 1;
+        let drop_axis = (0..3).max_by(|&i,&j| normal[i].abs().total_cmp(&normal[j].abs())).unwrap();
+        let (u,v) = ((drop_axis+1)%3, (drop_axis+2)%3);
+        std::iter::from_fn(move || loop {
+            if fan + 1 < boundary.len() {
+                fan += 1;
+                return Some([boundary[0], boundary[fan-1], boundary[fan]]);
+            }
+            if index == self.0.piece_count() { return None; }
+            let piece = self.0.piece(index);
+            index += 1;
+            let vertices = match piece {
+                Piece::Triangle(t) => return Some(t),
+                Piece::Primitive(_) => return None,
+                Piece::Hull(h) => h,
+            };
+            points.clear();
+            boundary.clear();
+            fan = 1;
+            for &p in vertices {
+                let d = dot3(normal, sub3(p,point));
+                if d > 2e-7 {
+                    // The plane cuts through this hull, not a support face.
+                    points.clear();
+                    break;
+                }
+                if d >= -2e-7 { points.push(p); }
+            }
+            if points.len() < 3 { continue; }
+            points.sort_unstable_by(|a,b| a[u].total_cmp(&b[u]).then(a[v].total_cmp(&b[v])));
+            points.dedup_by(|a,b| a[u] == b[u] && a[v] == b[v]);
+            if points.len() < 3 { continue; }
+            // Monotone chains discard interior and collinear vertices.
+            for reverse in [false,true] {
+                let base = boundary.len();
+                for i in 0..points.len() {
+                    let p = points[if reverse { points.len()-1-i } else { i }];
+                    while boundary.len() >= base+2 {
+                        let a = boundary[boundary.len()-2];
+                        let b = boundary[boundary.len()-1];
+                        if (b[u]-a[u])*(p[v]-a[v]) > (b[v]-a[v])*(p[u]-a[u]) { break; }
+                        boundary.pop();
+                    }
+                    boundary.push(p);
+                }
+                boundary.pop();
+            }
+        })
     }
 
     fn source(a:&PosedPrimitive)->Body{

@@ -82,9 +82,7 @@ pub(super) fn mesh_face(
         area: 0.,
         length: 0.,
     };
-    let Some(triangles) = mesh.triangles() else {
-        return fallback;
-    };
+    let triangles = mesh.contact_triangles(point, normal);
     let half = scale3(part.size, 0.5);
     if part.shape == 2 && dot3(col0(&part.rotation), normal).abs() < 4e-6 {
         return drum::mesh_side(part, normal, triangles).unwrap_or(fallback);
@@ -160,6 +158,48 @@ pub(super) fn mesh_face(
         normal: n,
         area,
         length: 0.,
+    }
+}
+
+#[test]
+fn hull_support_uses_face_boundaries_not_vertex_order() {
+    let mut supports = Vec::new();
+    for (lo, hi) in [(-5., -3.), (1., 2.)] {
+        // Deliberately unordered point clouds, including duplicates,
+        // edge points and an interior point on the support plane.
+        let mid = (lo + hi) * 0.5;
+        supports.push(vec![
+            [lo, -2., 0.],
+            [hi, 2., 0.],
+            [mid, 0., 0.],
+            [hi, -2., 0.],
+            [lo, 2., 0.],
+            [lo, -2., 0.],
+            [mid, 2., 0.],
+            [mid, 0., -1.],
+        ]);
+    }
+    // A recessed support inside the gap must not contribute.
+    supports.push(vec![
+        [-3., -2., -0.2],
+        [1., -2., -0.2],
+        [1., 2., -0.2],
+        [-3., 2., -0.2],
+        [0., 0., -1.],
+    ]);
+    let mesh = geometry::FixedGeometry::test_hulls(supports);
+    let mut part = geometry::PosedPrimitive {
+        position: [0., 0., 1.],
+        rotation: IDENTITY_ROT,
+        size: [10., 2., 2.],
+        shape: 1,
+    };
+    for shape in [1, 2] {
+        part.shape = shape;
+        let face = mesh_face(&part, &mesh, [-4., 0., 0.], [0., 0., 1.]);
+        assert!((face.area - if shape == 1 { 6. } else { 0. }).abs() < 1e-9);
+        assert!((face.length - if shape == 2 { 3. } else { 0. }).abs() < 1e-9);
+        assert!(len3(sub3(face.point, [-6.5 / 3., 0., 0.])) < 1e-9);
     }
 }
 

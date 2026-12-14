@@ -9638,6 +9638,37 @@ mod tests {
     }
 
     #[test]
+    fn replicated_union_supports_flat_impacts_and_keeps_its_notch_open() {
+        let (lua, _world, sched) = setup_world(vec![json!({
+            "id":"union","class_name":"UnionOperation","name":"Union","parent":"ws",
+            "properties":{"Anchored":true,"CanCollide":true,"CanTouch":true,
+                "Size":{"$vector3":[69.13855743408203,25.416210174560547,58.92287063598633]},
+                "CFrame":{"$cframe":{"position":[0,40,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+                "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::HOUSE_HITBOX}}
+        })]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local material=PhysicalProperties.new(1,0,1)
+            workspace.Union.CustomPhysicalProperties=material
+            for i,z in {4,20} do
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one*2
+                p.Position=Vector3.new(40,31,z)
+                p.CustomPhysicalProperties=material
+                p.AssemblyLinearVelocity=-Vector3.xAxis*600
+                if i==1 then p:BindToCollisionSummaries(function(rows) unionArea=rows[1].Area end) end
+                workspace:StepPhysics(1/60,{p})
+                local expected=if i==1 then 600 else -600
+                assert(math.abs(p.AssemblyLinearVelocity.X-expected)<.1,i..": "..tostring(p.AssemblyLinearVelocity))
+                assert(p.AssemblyAngularVelocity.Magnitude<.1,tostring(p.AssemblyAngularVelocity))
+            end
+        "#).exec().unwrap();
+        let result = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+        assert!(result.errors.is_empty());
+        lua.load("assert(unionArea and math.abs(unionArea-4)<.001,tostring(unionArea))").exec().unwrap();
+    }
+
+    #[test]
     fn tilted_edges_share_mesh_support_across_gaps() {
         let (lua, _world, _sched) = setup_world(vec![]);
         lua.load(r#"
