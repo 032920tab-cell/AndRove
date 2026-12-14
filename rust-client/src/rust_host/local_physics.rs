@@ -2431,7 +2431,7 @@ fn run_simulation(
     }
 
     if !full_gravity && !joints.is_empty() && !passive_parts.is_empty() {
-        wake_connected(&joints, &scan, &scene, &graph, excluded_root,
+        wake_connected(ctx, &joints, &scan, &scene, &graph, excluded_root,
             &mut unanchored_candidates, &mut passive_parts);
     }
 
@@ -2928,7 +2928,7 @@ fn run_simulation(
         let both = match mc.kind {
             ConstraintKind::Prismatic { spin: Some(_), .. } | ConstraintKind::Rod { .. } => true,
             ConstraintKind::Plane | ConstraintKind::Socket(_) | ConstraintKind::Torsion(_)
-            | ConstraintKind::Rope { winch: Some(_), .. } => true,
+            | ConstraintKind::Rope { .. } | ConstraintKind::Spring { .. } => true,
             ConstraintKind::Line(line) if !line.centered => line.reaction,
             _ => continue,
         };
@@ -4234,20 +4234,16 @@ fn apply_constraint_actuators(
                 [0.0, 1.0, 0.0]
             };
             let rel_v = dot3(sub3(v1, v0), dir);
-            let raw_f = -stiffness * (dist - free_length) - damping * rel_v;
-            let f = if max_force.is_finite() {
-                raw_f.clamp(-max_force, max_force)
-            } else {
-                raw_f
-            };
-            let impulse = scale3(dir, f * h);
-            if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
-                assemblies[asm_idx].lin_vel =
-                    sub3(assemblies[asm_idx].lin_vel, scale3(impulse, inv_m0));
-            }
-            if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep1 {
-                assemblies[asm_idx].lin_vel =
-                    add3(assemblies[asm_idx].lin_vel, scale3(impulse, inv_m1));
+            // Solve force against the next extension and point velocity.
+            // Both lever arms affect effective mass, even on a light spring.
+            let inverse = mc.ep0.response(assemblies, p0, dir) + mc.ep1.response(assemblies, p1, dir);
+            let drag = damping + stiffness * h;
+            let force = -(stiffness * (dist - free_length) + drag * rel_v)
+                / (1. + h * drag * inverse);
+            if force.is_finite() {
+                let impulse = scale3(dir, force.clamp(-max_force, max_force) * h);
+                mc.ep0.push(assemblies, p0, scale3(impulse, -1.));
+                mc.ep1.push(assemblies, p1, impulse);
             }
         }
         ConstraintKind::Hinge {
@@ -4453,15 +4449,13 @@ fn project_distance_constraint(
         } else {
             0.0
         };
-        let j = -(1.0 + e) * vn / inv_sum;
-        if let ConstraintEndpoint::Assembly { asm_idx, .. } = *ep0 {
-            assemblies[asm_idx].lin_vel =
-                sub3(assemblies[asm_idx].lin_vel, scale3(dir, j * inv_m0));
-        }
-        if let ConstraintEndpoint::Assembly { asm_idx, .. } = *ep1 {
-            assemblies[asm_idx].lin_vel =
-                add3(assemblies[asm_idx].lin_vel, scale3(dir, j * inv_m1));
-        }
+        // Correct the speed at the attachment, not the center of mass.
+        let q0 = add3(p0, scale3(dir, err * inv_m0 / inv_sum));
+        let q1 = sub3(p1, scale3(dir, err * inv_m1 / inv_sum));
+        let inverse = ep0.response(assemblies, q0, dir) + ep1.response(assemblies, q1, dir);
+        let impulse = scale3(dir, -(1.0 + e) * vn / inverse);
+        ep0.push(assemblies, q0, scale3(impulse, -1.));
+        ep1.push(assemblies, q1, impulse);
     }
 }
 
@@ -4515,6 +4509,10 @@ fn project_mechanical_constraint(
             ..
         } => {
             if limits_enabled {
+                if max_length == 0. {
+                    physics_socket::pin(mc, assemblies);
+                    return;
+                }
                 project_distance_constraint(
                     &mc.ep0,
                     &mc.ep1,
@@ -4540,6 +4538,10 @@ fn project_mechanical_constraint(
             restitution,
             ..
         } => {
+            if length == 0. {
+                physics_socket::pin(mc, assemblies);
+                return;
+            }
             project_distance_constraint(
                 &mc.ep0,
                 &mc.ep1,

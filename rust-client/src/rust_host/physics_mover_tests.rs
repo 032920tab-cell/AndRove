@@ -789,6 +789,98 @@ fn line_force_wakes_only_the_receiving_end_until_reaction_is_enabled() {
 }
 
 #[test]
+fn automatic_motion_shares_momentum_with_resting_springs_and_taut_ropes() {
+    for kind in ["spring", "rope", "slack"] {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.globals().set("kind", kind).unwrap();
+        lua.load(r#"
+            workspace.Gravity = 0
+            local function make(x)
+                local p = Instance.new("Part",workspace)
+                p.CanCollide = false
+                p.Position = Vector3.new(x,50,0)
+                return p,Instance.new("Attachment",p)
+            end
+            p,a = make(0)
+            q,b = make(5)
+            local j = Instance.new(if kind=="spring" then "SpringConstraint" else "RopeConstraint",p)
+            j.Attachment0,j.Attachment1 = a,b
+            if kind=="spring" then
+                j.FreeLength,j.Damping = 5,100
+            else
+                j.Length = if kind=="slack" then 8 else 5
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 3, 1. / 60.);
+        lua.load("q.AssemblyLinearVelocity = Vector3.new(6,0,0)").exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 1, 1. / 60.);
+        lua.load(r#"
+            local x,y=p.AssemblyLinearVelocity.X,q.AssemblyLinearVelocity.X
+            assert(math.abs(x+y-6)<.001,kind..": lost momentum")
+            assert(if kind=="slack" then x==0 else x>0,kind)
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
+fn spring_offset_applies_capped_opposite_impulses_and_torques() {
+    run(r#"
+        local q,b = body(10)
+        a.Position,b.Position = v(0,1,0),v(0,1,0)
+        local spring = Instance.new("SpringConstraint",workspace)
+        spring.Attachment0,spring.Attachment1 = a,b
+        spring.FreeLength,spring.Stiffness,spring.MaxForce = 3,1000,48
+        step()
+        near(p.AssemblyLinearVelocity,v(.1,0,0))
+        near(q.AssemblyLinearVelocity,v(-.1,0,0))
+        near(p.AssemblyAngularVelocity,v(0,0,-.15))
+        near(q.AssemblyAngularVelocity,v(0,0,.15))
+    "#);
+}
+
+#[test]
+fn distance_stops_bounce_at_the_offset_attachment_not_the_center() {
+    for class in ["RopeConstraint", "SpringConstraint"] {
+        run(&format!(r#"
+            p.Anchored = true
+            local q,b = body(5)
+            a.Position,b.Position = v(0,1,0),v(0,1,0)
+            local joint = Instance.new("{class}",workspace)
+            joint.Attachment0,joint.Attachment1 = a,b
+            local bounce = 0
+            if joint:IsA("RopeConstraint") then
+                joint.Length,joint.Restitution = 5,.5
+                bounce = .5
+            else
+                joint.LimitsEnabled,joint.MaxLength = true,5
+            end
+            q.AssemblyLinearVelocity = v(5,0,0)
+            step()
+            near(q.AssemblyLinearVelocity,v(5-2*(1+bounce),0,0))
+            near(q.AssemblyAngularVelocity,v(0,0,3*(1+bounce)))
+            near(q:GetVelocityAtPosition(b.WorldPosition),v(-5*bounce,0,0))
+        "#));
+    }
+}
+
+#[test]
+fn stiff_spring_converges_without_unbounded_force_or_speed() {
+    run(r#"
+        p.Anchored = true
+        local q,b = body(10)
+        local spring = Instance.new("SpringConstraint",workspace)
+        spring.Attachment0,spring.Attachment1 = a,b
+        spring.FreeLength,spring.Stiffness,spring.Damping = 4,1e7,1000
+        for i=1,20 do
+            step()
+            assert(q.AssemblyLinearVelocity.Magnitude < 361)
+        end
+        near(q.Position,v(4,50,0))
+        near(q.AssemblyLinearVelocity,v(0,0,0))
+    "#);
+}
+
+#[test]
 fn rope_winch_reels_both_ways_and_preserves_slack_when_off() {
     run(r#"
         local q,b = body(10)

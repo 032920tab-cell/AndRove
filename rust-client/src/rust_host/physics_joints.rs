@@ -39,11 +39,36 @@ impl<'a> JointInputs<'a> {
     }
 
     // A slack rope or a one-way force should not recruit passive bodies.
-    fn coupled(&self) -> bool {
+    fn coupled(&self, ctx: &world::WorldRef) -> bool {
+        if self.cls == "SpringConstraint" {
+            return read_bool(ctx, self.id, "LimitsEnabled") == Some(true)
+                || (read_number_allow_inf(ctx, self.id, "MaxForce").unwrap_or(f64::INFINITY) > 0.
+                    && ["Stiffness", "Damping"]
+                        .iter()
+                        .any(|key| read_number(ctx, self.id, key).unwrap_or(0.) > 0.));
+        }
+        if self.cls == "RopeConstraint" {
+            let length = read_number(ctx, self.id, "Length").unwrap_or(5.).max(0.);
+            if physics_winch::Winch::read(ctx, self.id, length).is_some() {
+                return true;
+            }
+            let Some((a, _)) = read_attachment_world_frame(ctx, &self.att0) else {
+                return false;
+            };
+            let Some((b, _)) = read_attachment_world_frame(ctx, &self.att1) else {
+                return false;
+            };
+            return len3(sub3(a, b)) >= length - 1e-5;
+        }
         matches!(
             self.cls,
-            "BallSocketConstraint" | "RodConstraint" | "HingeConstraint" | "PrismaticConstraint"
-                | "PlaneConstraint" | "TorsionSpringConstraint" | "UniversalConstraint"
+            "BallSocketConstraint"
+                | "RodConstraint"
+                | "HingeConstraint"
+                | "PrismaticConstraint"
+                | "PlaneConstraint"
+                | "TorsionSpringConstraint"
+                | "UniversalConstraint"
                 | "CylindricalConstraint"
         )
     }
@@ -53,6 +78,7 @@ impl<'a> JointInputs<'a> {
 // welded members. Active seeds retain their order; add passive members
 // in scene order, independent of the order in which joints were created.
 pub(super) fn wake_connected<'a>(
+    ctx: &world::WorldRef,
     joints: &[JointInputs<'a>],
     scan: &'a WorkspaceScan,
     scene: &Scene,
@@ -61,7 +87,7 @@ pub(super) fn wake_connected<'a>(
     active: &mut Vec<&'a str>,
     passive: &mut Vec<&DynamicPart>,
 ) {
-    if active.is_empty() || !joints.iter().any(JointInputs::coupled) {
+    if active.is_empty() {
         return;
     }
     let mut neighbors = HashMap::<&str, Vec<&str>, foldhash::fast::RandomState>::default();
@@ -72,9 +98,9 @@ pub(super) fn wake_connected<'a>(
         neighbors.entry(a).or_default().push(b);
         neighbors.entry(b).or_default().push(a);
     };
-    for joint in joints.iter().filter(|joint| joint.coupled()) {
+    for joint in joints {
         let (a, b) = (joint.part0, joint.part1);
-        if !dynamic(a) || !dynamic(b) {
+        if !dynamic(a) || !dynamic(b) || !joint.coupled(ctx) {
             continue;
         }
         for id in [a, b] {
