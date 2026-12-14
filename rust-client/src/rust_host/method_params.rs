@@ -37,6 +37,7 @@ enum Kind {
     Number(&'static str),
     Object,
     AssetObject,
+    Capture,
     Enum(&'static str),
     /// typeof name, name in "Unable to cast X to <name>".
     Data(&'static str, &'static str),
@@ -137,6 +138,9 @@ pub(crate) fn spec(class: &str, name: &str) -> Option<Spec> {
             None => (raw, false),
         };
         let mut kind = parse_kind(text);
+        if class=="CaptureService" && matches!(name,"UploadCaptureAsync"|"StartUploadCaptureAsync") && kind==Kind::Object {
+            kind=Kind::Capture;
+        }
         // The generated table collapses Object and Instance. Only these
         // asset overloads take an editable object as well as an Instance.
         if ((class == "AssetService" && matches!(name, "CreateAssetAsync" | "CreateAssetVersionAsync"))
@@ -231,6 +235,9 @@ impl Spec {
                         return Err(err(format!("Unable to cast {} to {name}", cast_source_name(lua, &other))))
                     }
                 },
+                Kind::Capture => {
+                    if super::engine_methods::capture_uri(&value).is_none(){return Err(err("Expected a Capture object".into()));}
+                }
                 Kind::Object | Kind::AssetObject => match value {
                     Value::Nil => {}
                     Value::UserData(ref ud) if param.kind == Kind::AssetObject && super::editable::is_editable(ud) => {}

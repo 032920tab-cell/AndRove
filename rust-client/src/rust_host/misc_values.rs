@@ -2132,6 +2132,9 @@ fn install_content(lua: &Lua, ctx: &WorldRef) -> Result<()> {
         "fromObject",
         lua.create_function(move |lua, v: Value| {
             let w = c.upgrade().ok_or_else(|| err("world released"))?;
+            if let Some(uri)=super::engine_methods::capture_uri(&v){
+                return lua.create_userdata(Content{kind:1,uri:uri.into_bytes(),object:None,editable:None,world:c.clone()});
+            }
             if let Some(asset) = super::editable::Object::from_value(&v, &w)? {
                 return lua.create_userdata(Content {
                     kind: 2,

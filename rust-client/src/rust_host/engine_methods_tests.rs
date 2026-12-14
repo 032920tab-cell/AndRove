@@ -855,3 +855,62 @@ fn drag_style_constraints_sensor_payloads_and_local_button_input() -> Result<()>
     lua.load("assert(button.Position==UDim2.fromOffset(73,95) and button.Rotation==10)")
         .exec()
 }
+
+#[test]
+fn capture_permissions_callbacks_and_preview_pixels() -> Result<()> {
+    let (lua, w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    lua.load(r#"
+        local gui=game.Players.LocalPlayer.PlayerGui.Main
+        gui.IgnoreGuiInset=true
+        local layer=Instance.new("Frame",gui)
+        layer.Position=UDim2.fromOffset(50,100)
+        layer.Size=UDim2.fromOffset(100,100)
+        layer.BackgroundColor3=Color3.new(1,0,0)
+        local c=game:GetService("CaptureService")
+        assert(not c:PromptCaptureGalleryPermissionAsync(Enum.CaptureGalleryPermission.ReadAndUpload))
+        assert(c:ReadCapturesFromGalleryAsync()==Enum.ReadCapturesFromGalleryResult.NeedPermission)
+        c:TakeScreenshotCaptureAsync(function(code,shot)
+            assert(code==Enum.ScreenshotCaptureResult.Success)
+            saved=shot
+        end,{UICaptureMode=Enum.UICaptureMode.All})
+    "#).exec()?;
+    tick(&lua, &s);
+    lua.load(
+        r#"
+        local c=game:GetService("CaptureService")
+        assert(saved and saved:IsA("ScreenshotCapture"))
+        local image=assets:CreateEditableImageAsync(Content.fromObject(saved))
+        assert(image.Size==v(800,600))
+        local bytes=image:ReadPixelsBuffer(v(100,130),v(1,1))
+        assert(buffer.tostring(bytes)==string.char(255,0,0,255))
+        assert(c:UploadCaptureAsync(saved)==Enum.UploadCaptureResult.NeedPermission)
+        c:PromptSaveCapturesToGallery({saved},function(rows) rejected=not rows[saved] end)
+    "#,
+    )
+    .exec()?;
+    tick(&lua, &s);
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({"localGalleryAccess":true});
+    lua.load(r#"
+        assert(rejected)
+        local c=game:GetService("CaptureService")
+        c:PromptSaveCapturesToGallery({saved},function(rows) accepted=rows[saved] end)
+        local status,pages=c:ReadCapturesFromGalleryAsync({Enum.CaptureType.Screenshot})
+        assert(status==Enum.ReadCapturesFromGalleryResult.Success and pages:GetCurrentPage()[1]==saved)
+        assert(c:StartUploadCaptureAsync(saved)==Enum.UploadCaptureResult.IneligibleCapture)
+        assert(c:StartVideoCaptureAsync(function(status,video)
+            assert(status==Enum.VideoCaptureResult.Success);movie=video
+        end)==Enum.VideoCaptureStartedResult.Success)
+        assert(c:StartVideoCaptureAsync(function()end)==Enum.VideoCaptureStartedResult.CapturingAlready)
+    "#).exec()?;
+    super::super::playback::step(&lua, &w, 0.5)?;
+    lua.load("game:GetService('CaptureService'):StopVideoCapture()")
+        .exec()?;
+    tick(&lua, &s);
+    lua.load(r#"
+        assert(accepted and movie:IsA("VideoCapture") and movie.TimeLength==.5)
+        local sampler=game:GetService("VideoService"):CreateVideoSamplerAsync(Content.fromObject(movie))
+        local shot=sampler:GetSamplesAtTimesAsync({.5})[1]
+        assert(shot.Time==.5 and assets:CreateEditableImageAsync(shot.Image).Size.X==160)
+    "#).exec()
+}

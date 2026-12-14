@@ -3,6 +3,8 @@ use super::*;
 use std::io::Read;
 mod projection;
 mod layers;
+mod viewport;
+pub(in crate::rust_host) use viewport::snapshot;
 mod transfer;
 pub(super) use transfer::transfer;
 pub(super) use layers::compose;
@@ -47,7 +49,17 @@ pub(super) fn create(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Re
     )
 }
 pub(super) fn copy(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<MultiValue> {
-    let im = Image(misc_values::local_asset(args.front(), ctx)?);
+    let mut source=args.front().cloned().unwrap_or(Value::Nil);
+    if let Value::UserData(u)=&source {
+        if let Some(raw)=misc_values::enc_content(u)? {
+            if let Some(uri)=crate::rust_host::reflection::as_address(raw).as_str().filter(|v|v.starts_with("rbxtemp://capture/")) {
+                if let Some(images)=lua.named_registry_value::<Option<Table>>("Rove.Capture.Images")? {
+                    source=images.raw_get(uri)?;
+                }
+            }
+        }
+    }
+    let im = Image(misc_values::local_asset(Some(&source), ctx)?);
     options(args.get(1))?;
     let copied = im.read(|pixels| {
         Ok(Object::new(ctx, "EditableImage", pixels.data.len(), || {

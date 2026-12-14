@@ -11,6 +11,21 @@ mod facts;
 // Keep payloads in Lua user values so cycles between callbacks and their
 // containing service results can be collected by the VM.
 struct ServiceObject;
+pub(super) fn service_object(ud: &mlua::AnyUserData) -> bool {
+    ud.is::<ServiceObject>()
+}
+pub(super) fn capture_uri(v: &Value) -> Option<String> {
+    let Value::UserData(u) = v else { return None };
+    if !service_object(u) {
+        return None;
+    }
+    let table = u.user_value::<Table>().ok()?;
+    let class = table.raw_get::<String>("ClassName").ok()?;
+    if !matches!(class.as_str(), "ScreenshotCapture" | "VideoCapture") {
+        return None;
+    }
+    table.raw_get("FilePathString").ok()
+}
 struct Pages;
 impl mlua::UserData for Pages {
     fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
@@ -87,6 +102,43 @@ fn generate(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<Valu
 }
 
 pub(super) fn install(ctx: &WorldRef) {
+    local_methods(
+        ctx,
+        "Rove.Captures",
+        include_str!("captures.luau"),
+        &[
+            (
+                "CaptureService",
+                &[
+                    "CaptureScreenshot",
+                    "CheckUploadCaptureStatusAsync",
+                    "GetDeviceInfo",
+                    "InternalCheckPlayabilityAsync",
+                    "InternalGetStartPlaceIdAsync",
+                    "PromptCaptureGalleryPermissionAsync",
+                    "PromptSaveCapturesToGallery",
+                    "PromptShareCapture",
+                    "ReadCapturesFromGalleryAsync",
+                    "StartUploadCaptureAsync",
+                    "StartVideoCaptureAsync",
+                    "StopVideoCapture",
+                    "TakeScreenshotCaptureAsync",
+                    "UploadCaptureAsync",
+                ],
+            ),
+            (
+                "TestService",
+                &[
+                    "CaptureScreenshotAsync",
+                    "StartAudioCaptureAsync",
+                    "StartVideoCaptureAsync",
+                    "StopAudioCaptureAsync",
+                    "StopVideoCaptureAsync",
+                ],
+            ),
+            ("RenderingTest", &["RenderdocTriggerCapture"]),
+        ],
+    );
     interaction::install(ctx);
     local_methods(
         ctx,
@@ -548,10 +600,19 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, dt: f64) -> Result<()> {
     }
     let ids = active.0.iter().cloned().collect::<Vec<_>>();
     drop(active);
-    let media = lua.named_registry_value::<Table>("Rove.Media")?;
-    let tick = media.raw_get::<Function>("tick")?;
     for id in ids {
         if ctx.borrow().nodes.is_live(&id) {
+            let slot = if matches!(
+                ctx.borrow().nodes.class_name(&id),
+                Some("CaptureService" | "TestService")
+            ) {
+                "Rove.Captures"
+            } else {
+                "Rove.Media"
+            };
+            let tick = lua
+                .named_registry_value::<Table>(slot)?
+                .raw_get::<Function>("tick")?;
             tick.call::<()>((world::instance(lua, ctx, &id)?, dt))?;
         } else if let Some(mut active) = lua.app_data_mut::<Running>() {
             active.0.remove(&id);
@@ -652,6 +713,15 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
         lua.create_function(make_pages)?,
         active,
         interaction::constrain(lua, ctx)?,
+        lua.create_function({
+            let weak = std::rc::Rc::downgrade(ctx);
+            move |lua, (ui, limit, uri): (bool, usize, Option<String>)| {
+                let w = weak
+                    .upgrade()
+                    .ok_or_else(|| mlua::Error::runtime("World released"))?;
+                super::editable::snapshot(lua, &w, ui, limit, uri)
+            }
+        })?,
     ))?;
     lua.set_named_registry_value(slot, &table)?;
     Ok(table)

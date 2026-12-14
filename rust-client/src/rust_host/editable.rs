@@ -22,6 +22,7 @@ mod image;
 pub(super) use mesh::wrap::forget_projection;
 mod preview;
 use image::Image;
+pub(super) use image::snapshot;
 pub(super) use preview::project;
 mod mesh;
 use mesh::Mesh;
