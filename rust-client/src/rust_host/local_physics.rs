@@ -24,6 +24,8 @@ use std::{
 mod physics_angular;
 #[path = "physics_align.rs"]
 mod align;
+#[path = "physics_orientation.rs"]
+mod orientation;
 #[path = "physics_line.rs"]
 mod physics_line;
 #[path = "physics_torsion.rs"]
@@ -2131,15 +2133,7 @@ enum MoverSpec {
     },
     LinearVelocity(velocity::Drive),
     AlignPosition(Box<align::Position>),
-    AlignOrientation {
-        mode: i64,
-        target_rot: [f64; 9],
-        att1_id: Option<String>,
-        att0_local_rot: [f64; 9],
-        responsiveness: f64,
-        max_ang_vel: f64,
-        rigidity: bool,
-    },
+    AlignOrientation(Box<orientation::Drive>),
     AngularVelocity(velocity::Drive),
     Torque {
         torque:[f64;3],
@@ -2317,7 +2311,8 @@ fn run_simulation(
             };
             if !(server_owned && local_rev == 0) {
                 if let Some((target_part, spec)) = build_mover_spec(ctx, id, cls, |p| root_set.contains_key(p)) {
-                    has_drives |= matches!(spec, MoverSpec::LinearVelocity(_) | MoverSpec::AngularVelocity(_) | MoverSpec::AlignPosition(_));
+                    has_drives |= matches!(spec, MoverSpec::LinearVelocity(_) | MoverSpec::AngularVelocity(_)
+                        | MoverSpec::AlignPosition(_) | MoverSpec::AlignOrientation(_));
                     if let Some(drive) = spec.frame() {
                         drive_references += usize::from(drive.has_reference());
                         if let Some(other) = drive.reaction_part() {
@@ -3452,38 +3447,7 @@ fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity
             // Velocity drives must see gravity and all other external forces.
             MoverSpec::LinearVelocity(_) | MoverSpec::AngularVelocity(_) => {}
             MoverSpec::AlignPosition(_) => has_horiz_mover = true,
-            MoverSpec::AlignOrientation {
-                mode,
-                target_rot,
-                att1_id,
-                att0_local_rot,
-                responsiveness,
-                max_ang_vel,
-                rigidity,
-            } => {
-                let goal_att_rot = if *mode != 0 {
-                    att1_id
-                        .as_deref()
-                        .and_then(|aid| read_attachment_world_frame(ctx, aid).map(|(_, r)| r))
-                        .unwrap_or(*target_rot)
-                } else {
-                    *target_rot
-                };
-                let desired_root_rot = mul_mat(&goal_att_rot, &transpose_mat(att0_local_rot));
-                orientation_locked = true;
-                let alpha = if *rigidity {
-                    1.0
-                } else {
-                    1.0 - (-responsiveness.clamp(1.0, 200.0) * 0.5 * h).exp()
-                };
-                let max_step_angle = if max_ang_vel.is_finite() {
-                    Some((*max_ang_vel).max(0.0) * h)
-                } else {
-                    None
-                };
-                asm.rot = slerp_orthonormal(asm.rot, desired_root_rot, alpha, max_step_angle);
-                asm.ang_vel = [0.0; 3];
-            }
+            MoverSpec::AlignOrientation(_) => {}
             MoverSpec::Torque { torque, frame } => {
                 let world_t = mul_mat_vec(&frame.basis(&asm.rot), *torque);
                 asm.ang_vel = add3(asm.ang_vel, asm.spin(scale3(world_t, h)));
@@ -5210,40 +5174,9 @@ fn build_mover_spec(
         "AlignPosition" => MoverSpec::AlignPosition(Box::new(align::Position::read(
             ctx, id, att0_local_pos, att0_local_rot, att1_id.as_deref(), &in_scope,
         )?)),
-        "AlignOrientation" => {
-            let mode =
-                read_enum_val(ctx, id, "Mode").unwrap_or(if att1_id.is_some() { 1 } else { 0 });
-            if mode == 1 && att1_id.is_none() {
-                let authored_cf = ctx
-                    .borrow()
-                    .nodes
-                    .get(id)
-                    .is_some_and(|n| n.local_overrides.contains_key("CFrame"));
-                if !authored_cf {
-                    return None;
-                }
-            }
-            let (_, target_rot) =
-                read_cframe_prop(ctx, id, "CFrame").unwrap_or(([0.0; 3], IDENTITY_ROT));
-            let responsiveness = read_number(ctx, id, "Responsiveness").unwrap_or(10.0);
-            let max_ang_vel =
-                read_number_allow_inf(ctx, id, "MaxAngularVelocity").unwrap_or(f64::INFINITY);
-            let max_torque = read_number_allow_inf(ctx, id, "MaxTorque").unwrap_or(10_000.0);
-            let rigidity = read_bool(ctx, id, "RigidityEnabled").unwrap_or(false);
-            if !rigidity && max_torque <= 0.0 {
-                return None;
-            }
-            let eff_mode = if att1_id.is_some() && mode == 1 { 1 } else { 0 };
-            MoverSpec::AlignOrientation {
-                mode: eff_mode,
-                target_rot,
-                att1_id,
-                att0_local_rot,
-                responsiveness,
-                max_ang_vel,
-                rigidity,
-            }
-        }
+        "AlignOrientation" => MoverSpec::AlignOrientation(Box::new(orientation::Drive::read(
+            ctx, id, att0_local_pos, att0_local_rot, att1_id.as_deref(), &in_scope,
+        )?)),
         "AngularVelocity" => MoverSpec::AngularVelocity(velocity::Drive::angular(
             ctx,
             id,

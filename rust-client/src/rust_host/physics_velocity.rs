@@ -106,6 +106,7 @@ impl MoverSpec {
     pub(super) fn frame(&self) -> Option<&Frame> {
         match self {
             Self::AlignPosition(d) => Some(&d.frame),
+            Self::AlignOrientation(d) => Some(&d.frame),
             Self::LinearVelocity(d) | Self::AngularVelocity(d) => Some(&d.frame),
             Self::Force { frame, .. } | Self::Torque { frame, .. } => Some(frame),
             _ => None,
@@ -114,6 +115,7 @@ impl MoverSpec {
     pub(super) fn frame_mut(&mut self) -> Option<&mut Frame> {
         match self {
             Self::AlignPosition(d) => Some(&mut d.frame),
+            Self::AlignOrientation(d) => Some(&mut d.frame),
             Self::LinearVelocity(d) | Self::AngularVelocity(d) => Some(&mut d.frame),
             Self::Force { frame, .. } | Self::Torque { frame, .. } => Some(frame),
             _ => None,
@@ -332,7 +334,7 @@ pub(super) fn bind(
             let Some(j) = target else {
                 continue;
             };
-            if r.reaction && matches!(bodies[i].movers[k], MoverSpec::AngularVelocity(_) | MoverSpec::AlignPosition(_)) {
+            if r.reaction && matches!(bodies[i].movers[k], MoverSpec::AngularVelocity(_) | MoverSpec::AlignPosition(_) | MoverSpec::AlignOrientation(_)) {
                 bodies[j].ensure_inertia(ctx);
             }
             if let MoverSpec::AlignPosition(d) = &bodies[i].movers[k] {
@@ -380,6 +382,12 @@ pub(super) fn solve(bodies: &mut [SimulatedAssembly], h: f64) {
         for k in 0..bodies[i].movers.len() {
             let body = &bodies[i];
             let (d, angular) = match &body.movers[k] {
+                MoverSpec::AlignOrientation(d) => {
+                    if let Some((other, target, cap)) = d.command(bodies, i, h) {
+                        physics_angular::drive(bodies, i, other, target, cap);
+                    }
+                    continue;
+                }
                 MoverSpec::AlignPosition(d) => {
                     if let Some(push) = d.impulse(bodies, i, h) {
                         push.apply(bodies);

@@ -4,12 +4,18 @@ use super::*;
 pub(super) fn align(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
     let (_, a, ..) = eval_endpoint(&mc.ep0, bodies);
     let (_, b, ..) = eval_endpoint(&mc.ep1, bodies);
-    let r = mul_mat(&b, &transpose_mat(&a));
+    if let Some((axis, angle)) = rotation_error(&a, &b) {
+        physics_socket::Socket::rotate(mc, bodies, axis, angle, 0.);
+    }
+}
+
+pub(super) fn rotation_error(a: &[f64; 9], b: &[f64; 9]) -> Option<([f64; 3], f64)> {
+    let r = mul_mat(b, &transpose_mat(a));
     let skew = [r[7] - r[5], r[2] - r[6], r[3] - r[1]];
     let sine = len3(skew) * 0.5;
     let cosine = (r[0] + r[4] + r[8] - 1.) * 0.5;
     if sine < 1e-10 && cosine > 0. {
-        return;
+        return None;
     }
     let axis = if sine < 1e-7 && cosine < 0. {
         // For a half turn, R + I projects onto the rotation axis.
@@ -28,7 +34,7 @@ pub(super) fn align(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssemb
     } else {
         normalize3(skew)
     };
-    physics_socket::Socket::rotate(mc, bodies, axis, sine.atan2(cosine), 0.);
+    Some((axis, sine.atan2(cosine)))
 }
 
 // Solve the three angular momentum equations in the pair's center-of-mass

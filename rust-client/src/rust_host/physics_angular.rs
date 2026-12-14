@@ -94,6 +94,7 @@ impl MoverSpec {
             } | Self::Torque { .. }
                 | Self::AngularVelocity(_)
                 | Self::AlignPosition(_)
+                | Self::AlignOrientation(_)
         )
     }
 
@@ -114,8 +115,9 @@ impl MoverSpec {
                 position(&mut d.offset);
                 d.rotation = mul_mat(&r, &d.rotation);
             }
-            Self::AlignOrientation { att0_local_rot, .. } => {
-                *att0_local_rot = mul_mat(&r, att0_local_rot)
+            Self::AlignOrientation(d) => {
+                position(&mut d.offset);
+                d.rotation = mul_mat(&r, &d.rotation);
             }
             _ => {}
         }

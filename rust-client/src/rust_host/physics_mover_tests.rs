@@ -35,6 +35,76 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn align_orientation_limits_torque_and_speed_until_rigid() {
+    run(r#"
+        local d = Instance.new("AlignOrientation",p)
+        d.Mode = Enum.OrientationAlignmentMode.OneAttachment
+        d.Attachment0 = a
+        d.CFrame = CFrame.Angles(0,0,math.pi/2)
+        d.MaxTorque = 32
+        step()
+        near(p.AssemblyAngularVelocity,v(0,0,.1))
+        d.MaxTorque = 1e6
+        d.MaxAngularVelocity = .5
+        step()
+        near(p.AssemblyAngularVelocity,v(0,0,.5))
+        d.RigidityEnabled = true
+        step()
+        near(a.WorldAxis,v(0,1,0))
+        step()
+        near(p.AssemblyAngularVelocity,v(0,0,0))
+    "#);
+}
+
+#[test]
+fn align_orientation_reacts_on_second_attachment_and_tracks_spin() {
+    run(r#"
+        local q,b = body(10)
+        b.CFrame = CFrame.Angles(0,0,math.pi/2)
+        local d = Instance.new("AlignOrientation",p)
+        d.Attachment0,d.Attachment1 = a,b
+        d.ReactionTorqueEnabled = true
+        d.MaxTorque = 32
+        step()
+        near(p.AssemblyAngularVelocity,v(0,0,.1))
+        near(q.AssemblyAngularVelocity,v(0,0,-.1))
+        d.RigidityEnabled = true
+        step()
+        near(a.WorldAxis,b.WorldAxis)
+        d.ReactionTorqueEnabled = false
+        q.AssemblyAngularVelocity = v(0,0,2)
+        step()
+        near(q.AssemblyAngularVelocity,v(0,0,2))
+        near(a.WorldAxis,b.WorldAxis)
+    "#);
+}
+
+#[test]
+fn align_orientation_axis_modes_allow_twist_and_use_attachment_origin() {
+    run(r#"
+        local d = Instance.new("AlignOrientation",p)
+        d.Mode = Enum.OrientationAlignmentMode.OneAttachment
+        d.Attachment0 = a
+        d.AlignType = Enum.AlignType.PrimaryAxisParallel
+        d.RigidityEnabled = true
+        p.AssemblyAngularVelocity = v(3,0,0)
+        step()
+        near(p.AssemblyAngularVelocity,v(3,0,0))
+        p.CFrame = CFrame.new(0,50,0)
+        p.AssemblyAngularVelocity = v(0,0,0)
+        a.Position = v(0,1,0)
+        d.AlignType = Enum.AlignType.PrimaryAxisLookAt
+        d.LookAtPosition = v(0,51,10)
+        step()
+        near(a.WorldAxis,v(0,0,1))
+        p.CFrame = CFrame.new(0,50,0)
+        d.AlignType = Enum.AlignType.PrimaryAxisPerpendicular
+        step()
+        assert(math.abs(a.WorldAxis.X) < .001)
+    "#);
+}
+
+#[test]
 fn cylinder_motor_slides_along_rail_and_spins_about_inclined_axis() {
     run(r#"
         p.Anchored = true
