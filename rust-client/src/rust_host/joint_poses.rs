@@ -56,6 +56,7 @@ fn registers_pose(edge: &crate::rust_host::joint_graph::Edge) -> bool {
 fn drives_pose(ctx: &WorldRef, id: &str) -> bool {
     let w = ctx.borrow();
     match w.nodes.class_name(id) {
+        Some("RigidConstraint") => true,
         Some("AnimationConstraint") => world::get_property_from_world(&w, id, "IsKinematic")
             .is_ok_and(|v| v == Json::Bool(true)),
         Some(class) => !crate::rust_host::joint_graph::offset_joint(class)
@@ -331,13 +332,13 @@ fn animation_frames_skip_stable_activation_scans_but_still_see_topology_changes(
 }
 
 /// The parts a Position/Orientation write on the assembly root `id` carries:
-/// everything rigidly joined beyond each kinematic AnimationConstraint on it.
-fn carried_by_animation_constraints(ctx: &WorldRef, graph: &Graph, id: &str) -> mlua::Result<Vec<String>> {
+/// everything rigidly joined beyond each rigid socket connection on it.
+fn carried_by_socket_constraints(ctx: &WorldRef, graph: &Graph, id: &str) -> mlua::Result<Vec<String>> {
     let mut carried = Vec::new();
     let mut seen = HashSet::from([id.to_owned()]);
     let mut queue = VecDeque::new();
     let kinematic = |edge: &crate::rust_host::joint_graph::Edge| {
-        edge.class == "AnimationConstraint" && edge.active && edge.rigid
+        crate::rust_host::joint_graph::socket_joint(&edge.class) && edge.active && edge.rigid
     };
     if !graph.incident.get(id).into_iter().flatten().any(|index| kinematic(&graph.edges[*index]))
         || graph.root(ctx, id)?.as_deref() != Some(id)
@@ -393,13 +394,13 @@ pub(crate) fn rebase(
     }
     let mut ids = Vec::new();
     let mut members = HashSet::from([id.to_owned()]);
-    // Parts held to the assembly root by kinematic AnimationConstraints keep
+    // Parts held to the assembly root by rigid socket constraints keep
     // their place relative to it, so moving the root carries them (and what is
     // joined to them) instead of rebasing (Roblox, checked on a server:
     // HumanoidRootPart.Position on an R15 rig with the avatar joint upgrade
     // moves the whole body; a Weld to the root is rebased and its part stays;
     // UpperTorso.Position, not the root, moves only the UpperTorso).
-    let carried = carried_by_animation_constraints(ctx, &graph, id)?;
+    let carried = carried_by_socket_constraints(ctx, &graph, id)?;
     if !carried.is_empty() {
         let delta = next.mul(frame(ctx, id, "CFrame")?.inv())?;
         for part in &carried {

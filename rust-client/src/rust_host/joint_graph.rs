@@ -26,14 +26,17 @@ pub(crate) enum Scope {
 pub(crate) fn rigid_class(class: &str) -> bool {
     matches!(
         class,
-        "Weld" | "Snap" | "ManualWeld" | "Motor" | "Motor6D" | "WeldConstraint" | "AnimationConstraint"
+        "Weld" | "Snap" | "ManualWeld" | "Motor" | "Motor6D" | "WeldConstraint"
+            | "AnimationConstraint" | "RigidConstraint"
     )
 }
-/// Rigid joints the pose solver doesn't drive through C0/C1: their offset is
-/// whatever the parts' poses already say (a WeldConstraint's, a kinematic
-/// AnimationConstraint's).
+/// Rigid joints without writable C0/C1. Socket joints take their offsets
+/// from the live attachment chains; weld constraints keep the captured pose.
 pub(crate) fn offset_joint(class: &str) -> bool {
-    matches!(class, "WeldConstraint" | "AnimationConstraint")
+    class == "WeldConstraint" || socket_joint(class)
+}
+pub(crate) fn socket_joint(class: &str) -> bool {
+    matches!(class, "AnimationConstraint" | "RigidConstraint")
 }
 /// Whether a joint of a rigid class joins its parts into one assembly. An
 /// AnimationConstraint (the avatar joint upgrade's R15 joints: NDS characters)
@@ -242,6 +245,9 @@ fn endpoint(
         return Ok(None);
     }
     if !is_a_in(ctx, &id, if attachment { "Attachment" } else { "BasePart" }) {
+        // A removal reports just the subtree root. Even an invalid endpoint
+        // changes from a class error to an inactive joint when removed.
+        record_ancestors(ctx, &id, deps);
         return Err(err("joint endpoint has incorrect class"));
     }
     if !attachment {
@@ -1342,7 +1348,7 @@ impl Graph {
         // The reverse index can retain old dependencies after a rewire. Check
         // the current paths so editing a detached bone cannot drive its old rig.
         let mut add = |edge: &Edge| {
-            if !edge.active || !edge.rigid || edge.class != "AnimationConstraint" || out.contains(&edge.id) {
+            if !edge.active || !edge.rigid || !socket_joint(&edge.class) || out.contains(&edge.id) {
                 return;
             }
             for key in ["Attachment0", "Attachment1"] {
@@ -2777,7 +2783,7 @@ mod incremental_tests {
 
     const JOINTS: &[&str] = &[
         "Weld", "Motor6D", "WeldConstraint", "Snap", "ManualWeld", "NoCollisionConstraint",
-        "BallSocketConstraint", "RopeConstraint", "AlignPosition", "VectorForce",
+        "BallSocketConstraint", "RopeConstraint", "AlignPosition", "VectorForce", "RigidConstraint",
     ];
 
     fn joint_node(rng: &mut Rng, id: &str, parents: &[String], parts: &[String], attachments: &[String]) -> Json {

@@ -44,10 +44,9 @@ struct Cause {
     all: u64,
     fields: HashMap<String, u64>,
 }
-/// Rigid joints whose Part0/Part1 the history records. AnimationConstraint joins
-/// parts through attachments and is left out, as it was before it counted as rigid.
+/// History records Part0/Part1, not attachment-based endpoints.
 pub(crate) fn history_joint(class: &str) -> bool {
-    joint_graph::rigid_class(class) && class != "AnimationConstraint"
+    joint_graph::rigid_class(class) && !joint_graph::socket_joint(class)
 }
 fn is_assembly_create_class(class: &str) -> bool {
     history_joint(class)

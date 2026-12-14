@@ -140,7 +140,7 @@ pub(super) fn socket_change(ctx: &WorldRef, id: &str, key: &str) -> bool {
     }
     let w = ctx.borrow();
     matches!(w.nodes.class_name(id), Some("Attachment" | "Bone"))
-        && w.nodes.class_count(&["AnimationConstraint"]) != 0
+        && w.nodes.class_count(&["AnimationConstraint", "RigidConstraint"]) != 0
 }
 
 pub(crate) fn changed(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<()> {
@@ -160,7 +160,7 @@ pub(crate) fn changed(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::R
         return Ok(());
     }
     if matches!(key, "Attachment0" | "Attachment1" | "IsKinematic")
-        && ctx.borrow().nodes.class_name(id) != Some("AnimationConstraint")
+        && !ctx.borrow().nodes.class_name(id).is_some_and(crate::rust_host::joint_graph::socket_joint)
     {
         return Ok(());
     }

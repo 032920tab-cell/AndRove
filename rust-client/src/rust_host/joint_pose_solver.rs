@@ -238,6 +238,9 @@ fn relative_with_inputs(
         }
         frame(ctx, id, key)
     };
+    if class == "RigidConstraint" {
+        return socket_frame(ctx, id, 0, inputs)?.mul(socket_frame(ctx, id, 1, inputs)?.inv());
+    }
     if class == "AnimationConstraint" {
         let target = get("Transform").unwrap_or_else(|_| Frame::identity());
         return socket_frame(ctx, id, 0, inputs)?.mul(target)?
@@ -561,6 +564,8 @@ pub(super) fn fingerprint(
         }
         let keys: &[&str] = if joint_lookup.contains(id.as_str()) && world::is_a(ctx, id, "AnimationConstraint") {
             &["C0", "C1", "Transform", "Part0", "Part1", "Enabled", "Attachment0", "Attachment1", "IsKinematic"]
+        } else if joint_lookup.contains(id.as_str()) && world::is_a(ctx, id, "RigidConstraint") {
+            &["Enabled", "Attachment0", "Attachment1"]
         } else if joint_lookup.contains(id.as_str()) {
             &[
                 "C0",

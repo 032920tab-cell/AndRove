@@ -35,6 +35,75 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn rigid_constraint_joins_rotated_sockets_and_releases_on_disable() {
+    run(r#"
+        local q,b = body(12)
+        p.RootPriority = 100
+        a.CFrame = CFrame.new(3,0,0)*CFrame.Angles(0,0,math.pi/2)
+        b.Position = v(1,0,0)
+        local j = Instance.new("RigidConstraint",workspace)
+        j.Attachment0,j.Attachment1 = a,b
+        step()
+        assert(j.Active and q.AssemblyRootPart == p,"joint registration")
+        local connected = p:GetConnectedParts(true)
+        assert(#connected == 2 and connected[1] == p and connected[2] == q,"connected")
+        assert(math.abs(p.AssemblyMass-16) < .001)
+        near(a.WorldPosition,b.WorldPosition)
+        near(a.WorldAxis,b.WorldAxis)
+        near(q.Position,v(3,49,0))
+        a.Position = v(6,0,0)
+        step()
+        near(q.Position,v(6,49,0))
+        p.Position = v(10,50,0)
+        near(q.Position,v(16,49,0))
+        j.Enabled = false
+        step()
+        assert(q.AssemblyRootPart == q and not j.Active)
+        p.CFrame = CFrame.new(20,50,0)
+        near(q.Position,v(16,49,0))
+        j.Enabled = true
+        step()
+        near(a.WorldPosition,b.WorldPosition)
+    "#);
+}
+
+#[test]
+fn rigid_constraint_follows_nested_socket_and_rewires_on_frames() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 0
+        p = Instance.new("Part",workspace)
+        p.Anchored = true
+        p.CanCollide = false
+        p.CFrame = CFrame.new(0,50,0)
+        q = Instance.new("Part",workspace)
+        q.CanCollide = false
+        bone = Instance.new("Bone",p)
+        bone.Position = Vector3.new(0,4,0)
+        a = Instance.new("Attachment",bone)
+        a.Position = Vector3.new(1,0,0)
+        b = Instance.new("Attachment",q)
+        j = Instance.new("RigidConstraint",workspace)
+        j.Attachment0,j.Attachment1 = b,a
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+    lua.load(r#"
+        assert((q.Position-Vector3.new(1,54,0)).Magnitude < .001,tostring(q.Position))
+        bone.Transform = CFrame.new(0,3,0)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+    lua.load(r#"
+        assert((q.Position-Vector3.new(1,57,0)).Magnitude < .001,tostring(q.Position))
+        local c = Instance.new("Attachment",p)
+        c.Position = Vector3.new(5,0,0)
+        j.Attachment1 = c
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+    lua.load("assert((q.Position-Vector3.new(5,50,0)).Magnitude < .001,tostring(q.Position))")
+        .exec().unwrap();
+}
+
+#[test]
 fn physical_animation_wakes_only_when_a_drive_can_apply_force() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"
