@@ -276,6 +276,11 @@ fn driver(lua: &Lua, ctx: &WorldRef, class: &'static str, name: &'static str, st
             .filter(|id| world::is_a(&ctx, id, class))
             .ok_or_else(|| err(format!("Expected ':' not '.' calling member function {name}")))?;
         super::reflection::check_method_capability(lua, class, name)?;
+        if super::enums::parallel_unsafe(class, name) == Some(true) {
+            world::require_serial(lua, &ctx, name)?;
+        }
+        #[cfg(test)]
+        world::note_dispatch(&ctx, &id, name);
         // User values identify a player in this experience only. They can
         // use local records, never the anonymous global-account endpoints.
         let scoped = matches!(name, "GetRolesInGroupAsync" | "GetCharacterAppearanceInfoAsync"

@@ -52,6 +52,12 @@ fn getter(lua: &Lua, ctx: &WorldRef, id: &str, class: &str, evaluator: bool) -> 
         if !ctx.borrow().nodes.get(&iid).is_some_and(|node| !node.destroyed) {
             return Err(err("animation provider was destroyed"));
         }
+        if evaluator {
+            crate::rust_host::reflection::check_method_capability(lua, "AnimationClipProvider", "GetClipEvaluatorAsync")?;
+            world::require_serial(lua, &ctx, "GetClipEvaluatorAsync")?;
+            #[cfg(test)]
+            world::note_dispatch(&ctx, &iid, "GetClipEvaluatorAsync");
+        }
         let Value::String(reference) = reference else {
             return Err(err("animation asset ID must be a string"));
         };

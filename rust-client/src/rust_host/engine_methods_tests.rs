@@ -295,6 +295,13 @@ fn registry_runs_real_callbacks_and_reports_checks() -> Result<()> {
         ts:Check(false,"first")
         ts:Warn(false,"warning")
         assert(ts.TestCount==1 and ts.ErrorCount==1 and ts.WarnCount==1)
+        ts:Require(true,"must pass")
+        assert(ts.TestCount==2 and ts.ErrorCount==1)
+        local ok,msg=pcall(ts.Require,ts,false,"failed requirement")
+        assert(not ok and tostring(msg):find("failed requirement",1,true))
+        ok,msg=pcall(ts.Fail,ts,"explicit failure")
+        assert(not ok and tostring(msg):find("explicit failure",1,true))
+        assert(ts.TestCount==3 and ts.ErrorCount==3 and ts.WarnCount==1)
     "#).exec()
 }
 

@@ -73,37 +73,116 @@ fn make_object(lua: &Lua, data: Table) -> Result<mlua::AnyUserData> {
     object.set_user_value(data)?;
     Ok(object)
 }
+// Yielding implementations need to run as Luau functions. Perform the same
+// receiver, capability and argument checks as the native method path, then
+// return to Luau before invoking the body so task.wait() can suspend it.
+fn yielding(
+    lua: &Lua,
+    ctx: &WorldRef,
+    class: &'static str,
+    key: &str,
+    module: Table,
+) -> Result<Option<Value>> {
+    let cached = format!("__dispatch_{key}");
+    if let Some(f) = module.raw_get::<Option<Function>>(cached.as_str())? {
+        return Ok(Some(Value::Function(f)));
+    }
+    let body = module.raw_get::<Function>(key)?;
+    let spec = super::method_params::spec(class, key);
+    let serial = super::enums::parallel_unsafe(class, key) == Some(true);
+    let weak = std::rc::Rc::downgrade(ctx);
+    let name = key.to_owned();
+    let check = lua.create_function(move |lua, mut args: MultiValue| {
+        let ctx = weak
+            .upgrade()
+            .ok_or_else(|| mlua::Error::runtime("World released"))?;
+        super::reflection::check_method_capability(lua, class, &name)?;
+        if serial {
+            world::require_serial(lua, &ctx, &name)?;
+        }
+        let receiver = args.pop_front().unwrap_or(Value::Nil);
+        let id = world::instance_id_in(&receiver, &ctx)
+            .filter(|id| world::is_a(&ctx, id, class) && ctx.borrow().nodes.is_live(id))
+            .ok_or_else(|| {
+                mlua::Error::runtime(format!(
+                    "Expected ':' not '.' calling member function {name}"
+                ))
+            })?;
+        #[cfg(test)]
+        world::note_dispatch(&ctx, &id, &name);
+        let _ = id;
+        if let Some(rule) = &spec {
+            args = rule.apply(lua, args)?;
+        }
+        args.push_front(receiver);
+        Ok(args)
+    })?;
+    let f = lua
+        .load("local check,body = ...; return function(...) return body(check(...)) end")
+        .set_name(key)
+        .call::<Function>((check, body))?;
+    module.raw_set(cached, f.clone())?;
+    Ok(Some(Value::Function(f)))
+}
+
 fn run_tests(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<Value>> {
-    library(lua, ctx, "Rove.Testing", include_str!("testing.luau"))?.raw_get(key)
+    yielding(
+        lua,
+        ctx,
+        "TestService",
+        key,
+        library(lua, ctx, "Rove.Testing", include_str!("testing.luau"))?,
+    )
 }
 
 type Methods = &'static [(&'static str, &'static [&'static str])];
 
 fn avatar_rules(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<Value>> {
-    library(
+    yielding(
         lua,
         ctx,
-        "Rove.AvatarRules",
-        include_str!("avatar_rules.luau"),
-    )?
-    .raw_get(key)
+        "Humanoid",
+        key,
+        library(
+            lua,
+            ctx,
+            "Rove.AvatarRules",
+            include_str!("avatar_rules.luau"),
+        )?,
+    )
 }
 fn catalog(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<Value>> {
-    library(lua, ctx, "Rove.Catalog", include_str!("catalog.luau"))?.raw_get(key)
+    yielding(
+        lua,
+        ctx,
+        "Players",
+        key,
+        library(lua, ctx, "Rove.Catalog", include_str!("catalog.luau"))?,
+    )
 }
-pub(super) fn catalog_reader(lua: &Lua, ctx: &WorldRef, name: &str, fetch: Function) -> Result<Function> {
+pub(super) fn catalog_reader(
+    lua: &Lua,
+    ctx: &WorldRef,
+    name: &str,
+    fetch: Function,
+) -> Result<Function> {
     library(lua, ctx, "Rove.Catalog", include_str!("catalog.luau"))?
         .raw_get::<Function>("reader")?
         .call((name, fetch))
 }
 fn generate(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> Result<Option<Value>> {
-    library(
+    yielding(
         lua,
         ctx,
-        "Rove.Assembly",
-        include_str!("assembly_methods.luau"),
-    )?
-    .raw_get(key)
+        "ProceduralModel",
+        key,
+        library(
+            lua,
+            ctx,
+            "Rove.Assembly",
+            include_str!("assembly_methods.luau"),
+        )?,
+    )
 }
 
 // Install listeners only on authored generators. Do not scan for models or

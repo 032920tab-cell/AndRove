@@ -755,3 +755,26 @@ fn creator_store_filters_prices_types_paginates_and_preserves_failed_audio() -> 
     assert_eq!(calls.0.lock().unwrap().len(), 7);
     Ok(())
 }
+
+#[test]
+fn yielding_methods_keep_function_identity_and_validate_receivers() -> Result<()> {
+    let (lua, _w) = setup()?;
+    lua.load(
+        r#"
+        local a,b=Instance.new("ProceduralModel"),Instance.new("ProceduralModel")
+        local other=Instance.new("Folder")
+        local waitFor=a.WaitForGenerationAsync
+        assert(not pcall(waitFor,a))
+        a.Parent,b.Parent=workspace,workspace
+        assert(waitFor==b.WaitForGenerationAsync and waitFor(b) and waitFor(a))
+        assert(not pcall(waitFor,other))
+        assert(not pcall(a.ForceGeneration,{}))
+        local run=game:GetService("TestService").RunTestsAsync
+        assert(not pcall(run,other))
+        assert(not pcall(run,game:GetService("TestService"),12))
+        assert(not pcall(game.Players.CreateHumanoidModelFromUserIdAsync,other,1))
+        assert(not pcall(Instance.new("Humanoid").ApplyAvatarRulesAsync,other,{}))
+    "#,
+    )
+    .exec()
+}

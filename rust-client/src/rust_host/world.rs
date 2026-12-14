@@ -6214,7 +6214,7 @@ pub fn uses_actor_namespace(ctx: &WorldRef) -> bool {
 }
 
 #[inline]
-fn require_serial(lua: &Lua, ctx: &WorldRef, name: &str) -> mlua::Result<()> {
+pub(super) fn require_serial(lua: &Lua, ctx: &WorldRef, name: &str) -> mlua::Result<()> {
     if uses_actor_namespace(ctx) && super::scheduler::is_parallel(lua) {
         return Err(mlua::Error::RuntimeError(format!(
             "Function {name} is not safe to call in parallel"
@@ -8496,6 +8496,8 @@ impl UserData for InstanceHandle {
                                 )))
                             }
                         };
+                        #[cfg(test)]
+                        note_dispatch(&ctx2, &id, &method_name);
                         let result = method(lua, &ctx2, &id, args);
                         compact_node_if_needed(&ctx2, &id);
                         result
@@ -11259,6 +11261,26 @@ pub(crate) fn in_data_model(world: &World, id: &str) -> bool {
         }
     }
     false
+}
+
+/// Optional call coverage in unit tests, independent of the surface probe.
+/// Count the receiving class, not just the base class declaring a method.
+/// Never log values. Successful returns and expected refusals both count.
+#[cfg(test)]
+pub(super) fn note_dispatch(ctx: &WorldRef, id: &str, name: &str) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("ROVE_TEST_METHOD_CALLS").is_some()) {
+        return;
+    }
+    thread_local! {
+        static CALLED: RefCell<std::collections::HashSet<(String,String)>> = RefCell::new(Default::default());
+    }
+    let world = ctx.borrow();
+    let Some(class) = world.nodes.class_name(id) else { return };
+    if CALLED.with(|s| s.borrow_mut().insert((class.into(),name.into()))) {
+        let current = std::thread::current();
+        eprintln!("ROVE_METHOD_CALL {}.{} {}", class, name, current.name().unwrap_or("test"));
+    }
 }
 
 #[cfg(test)]
