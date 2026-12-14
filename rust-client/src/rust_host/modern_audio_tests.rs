@@ -387,3 +387,33 @@ fn recording_roundtrips_pcm_and_rejects_upstream_device_input() {
     pump(&lua,&s);
     lua.load("assert(math.abs(recorded[9]-.25)<.001 and math.abs(recorded[25]+.25)<.001)").exec().unwrap();
 }
+
+#[test]
+fn scheduled_recording_preserves_silence_and_sample_boundaries() {
+    let (lua,ctx,s)=setup();
+    lua.load(r#"
+        rec=Instance.new("AudioRecorder",audio)
+        local w=Instance.new("Wire",audio)
+        w.SourceInstance,w.TargetInstance=p,rec
+        local now=audio:GetMixerTime()
+        p.Volume=1
+        p:Play(now+0.05)
+        p:Stop(now+0.15)
+        rec:RecordAsync()
+    "#).exec().unwrap();
+    super::super::step(&lua,&ctx,0.25).unwrap();
+    lua.load(r#"
+        rec:Stop()
+        assert(not p.IsPlaying and math.abs(p.TimePosition-0.10)<1e-5)
+        local replay=Instance.new("AudioPlayer",audio)
+        replay.AudioContent=rec:GetTemporaryContent()
+        assert(replay.IsReady and replay.TimeLength==.25)
+        task.spawn(function()
+            before=replay:GetWaveformAsync(NumberRange.new(0,32/48000),32)
+            during=replay:GetWaveformAsync(NumberRange.new(.05,.05+32/48000),32)
+            after=replay:GetWaveformAsync(NumberRange.new(.20,.20+32/48000),32)
+        end)
+    "#).exec().unwrap();
+    pump(&lua,&s);
+    lua.load("assert(before[9]==0 and math.abs(during[9]-.5)<.001 and after[9]==0)").exec().unwrap();
+}

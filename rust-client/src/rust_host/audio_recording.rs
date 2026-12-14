@@ -158,6 +158,83 @@ fn content(lua: &Lua, _: &WorldRef, id: &str, _: MultiValue) -> Result<MultiValu
     one(values::from_json(lua, &reflection::as_content(json!(uri)))?)
 }
 
+// Sample the upcoming interval without advancing the live player. The mixer
+// consumes the actions later, once, to drive its public events and clock.
+struct Input<'a> {
+    player: &'a Player,
+    samples: &'a Pcm,
+    gain: f64,
+    next: usize,
+    playing: bool,
+    position: f64,
+    bounds: ([f64; 2], [f64; 2]),
+}
+impl<'a> Input<'a> {
+    fn new(m: &'a Mixer, id: &str, gain: f64) -> Option<Self> {
+        let p = m.players.get(id)?;
+        if !p.active() || p.speed <= 0. || p.volume * gain == 0. {
+            return None;
+        }
+        let asset = m.assets.get(&p.uri)?;
+        let bounds = p.bounds(asset.duration);
+        if bounds.0[0] >= bounds.0[1] {
+            return None;
+        }
+        Some(Self {
+            player: p,
+            samples: asset.samples.as_deref()?,
+            gain: p.volume * gain,
+            next: p.actions.len(),
+            playing: p.playing,
+            position: p.position.max(bounds.0[0]),
+            bounds,
+        })
+    }
+
+    fn mix(&mut self, dest: &mut [f64], start: f64, offset: usize) {
+        let ([begin, end], [lo, hi]) = self.bounds;
+        let step = self.player.speed / RATE;
+        let mut i = 0;
+        while i < dest.len() {
+            let mut until = dest.len();
+            if self.next > 0 {
+                let action = &self.player.actions[self.next - 1];
+                let at = ((action.at - start) * RATE).round() as usize;
+                if at <= offset + i {
+                    self.next -= 1;
+                    self.playing = action.play;
+                    if self.playing && (self.position < begin || self.position >= end) {
+                        self.position = begin;
+                    }
+                    continue;
+                }
+                until = until.min(at - offset);
+            }
+            if self.playing {
+                let boundary = if self.position >= hi { end } else { hi };
+                let advance = |n: usize, pos: f64| {
+                    let at = pos + step * n as f64;
+                    if self.player.looping && at >= boundary {
+                        lo + (at - boundary).rem_euclid(hi - lo)
+                    } else {
+                        at
+                    }
+                };
+                for (j, dst) in dest[i..until].iter_mut().enumerate() {
+                    let at = advance(j, self.position);
+                    if at >= end {
+                        break;
+                    }
+                    *dst += self.samples.at(at) * self.gain;
+                }
+                self.position = advance(until - i, self.position).min(end);
+                self.playing = self.position < end;
+            }
+            i = until;
+        }
+    }
+}
+
 pub(in crate::rust_host::playback) fn record(
     lua: &Lua,
     ctx: &WorldRef,
@@ -180,7 +257,8 @@ pub(in crate::rust_host::playback) fn record(
         return Ok(());
     }
     let time = ensure_store(lua).clock;
-    let frames = ((clock(time + elapsed) - clock(time)) * RATE).round() as usize;
+    let start = clock(time);
+    let frames = ((clock(time + elapsed) - start) * RATE).round() as usize;
     let mut work = 0usize;
     for id in ids {
         if !ctx.borrow().nodes.is_live(&id) {
@@ -208,32 +286,20 @@ pub(in crate::rust_host::playback) fn record(
         let pcm = Rc::get_mut(take.samples.as_mut().unwrap())
             .ok_or_else(|| err("Recording is already in use"))?;
         let store = ensure_store(lua);
+        let mut sources: Vec<_> = store
+            .mixer
+            .iter()
+            .flat_map(|m| {
+                inputs
+                    .iter()
+                    .filter_map(move |(id, gain)| Input::new(m, id, *gain))
+            })
+            .collect();
         for offset in (0..count).step_by(CHUNK) {
             let n = (count - offset).min(CHUNK);
             let mut mix = [0.; CHUNK];
-            if let Some(m) = &store.mixer {
-                for (src, gain) in &inputs {
-                    let Some(p) = m.players.get(src).filter(|p| p.playing && p.speed > 0.) else {
-                        continue;
-                    };
-                    let Some(asset) = m.assets.get(&p.uri) else {
-                        continue;
-                    };
-                    let Some(samples) = &asset.samples else {
-                        continue;
-                    };
-                    let ([_, end], [lo, hi]) = p.bounds(asset.duration);
-                    for (i, dst) in mix[..n].iter_mut().enumerate() {
-                        let mut at = p.position + (i + offset) as f64 / RATE * p.speed;
-                        if p.looping && hi > lo && at >= hi {
-                            at = lo + (at - lo).rem_euclid(hi - lo);
-                        }
-                        if at >= end {
-                            break;
-                        }
-                        *dst += samples.at(at) * p.volume * gain;
-                    }
-                }
+            for src in &mut sources {
+                src.mix(&mut mix[..n], start, offset);
             }
             let mut buf = [0i16; CHUNK];
             for i in 0..n {
