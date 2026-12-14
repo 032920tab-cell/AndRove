@@ -502,7 +502,8 @@ fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut Surfa
     for (index, id) in scan.parts.iter().enumerate() {
         let slot = if terrain.next_if_eq(&index).is_some() {
             if read_bool(ctx, id, "CanCollide") != Some(false) {
-                if geometry::terrain_has_sparse_voxels(ctx, id) {
+                if geometry::terrain_has_sparse_voxels(ctx, id)
+                    || geometry::terrain_voxels::water::present(ctx, id) {
                     scene.sparse.push(id.clone());
                 }
                 let grid = geometry::terrain_snapshot_boxes(ctx,id,MAX_TERRAIN_CELLS,|min,max,mat| {
@@ -2603,7 +2604,8 @@ fn run_simulation(
         for tid in terrain_candidates {
             if !sparse_terrain_ids.iter().any(|id| **id == tid)
                 && read_bool(ctx, &tid, "CanCollide") != Some(false)
-                && geometry::terrain_has_sparse_voxels(ctx, &tid)
+                && (geometry::terrain_has_sparse_voxels(ctx, &tid)
+                    || geometry::terrain_voxels::water::present(ctx, &tid))
             {
                 sparse_terrain_ids.push(tid.into());
             }

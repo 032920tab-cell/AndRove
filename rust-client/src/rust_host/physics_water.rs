@@ -1,5 +1,5 @@
 //! Local water response for rigid assemblies. Map clipping and sensing
-//! share a single sparse-grid sampler. No extra storage per dry body.
+//! share the same snapshot and sparse sampler. No extra storage per dry body.
 use super::*;
 use geometry::terrain_voxels::water;
 

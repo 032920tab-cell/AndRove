@@ -26,6 +26,48 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn snapshot_water_drives_buoyancy_drag_and_sensors() {
+    let (lua, _ctx, _sched) = tests::setup_world(vec![json!({
+        "id":"lake", "class_name":"Terrain", "name":"Terrain", "parent":"ws",
+        "server_owned":true, "properties":{"CanCollide":true,"CollisionGeometry":{
+            "kind":"voxel_grid", "origin":[-10,8,-6], "cell_size":[5,2,3],
+            "dimensions":[4,16,4], "occupancy":vec![true;256],
+            "materials":(0..256).map(|i| if i<192 {2048} else {1280}).collect::<Vec<_>>()
+        }}
+    })]);
+    lua.load(format!("{SETUP}\n{}",r#"
+        local p,s=part(-4,20,.4)
+        local dense,d=part(2,30,2)
+        local dry,air=part(12,30,2)
+        assert(s.FullySubmerged and s.TouchingSurface,"snapshot water missing")
+        assert(not air.TouchingSurface,"outside lake")
+        local edge,e=part(-7,41,1)
+        edge.Anchored=true
+        assert(e.TouchingSurface and not e.FullySubmerged,"surface contact")
+        edge.Position=v(-7,35,0)
+        assert(e.FullySubmerged,"four studs overhead")
+        edge.Position=v(-7,35.1,0)
+        assert(not e.FullySubmerged,"shallow coverage")
+        workspace:StepPhysics(.2,{p,dense,dry})
+        assert(p.Position.Y>20,"no buoyancy")
+        assert(dense.Position.Y<30 and dense.Position.Y>dry.Position.Y,"no drag")
+        for _=1,3 do workspace:StepPhysics(1,{p}) end
+        near(p.Position.Y,40.2,.2)
+        local edited,probe=part(-6,22,1)
+        edited.Anchored=true
+        edited.Position=v(-6,22,2)
+        assert(probe.FullySubmerged)
+        t:FillBlock(cf(-6,22,2),v(4,4,4),Enum.Material.Rock)
+        assert(not probe.TouchingSurface and not probe.FullySubmerged,"solid edit")
+        edited.Position=v(-4,22,2)
+        assert(probe.TouchingSurface and not probe.FullySubmerged,"partial edit")
+        edited.Position=v(-6,22,2)
+        t:FillBlock(cf(-6,22,2),v(4,4,4),Enum.Material.Water)
+        assert(probe.FullySubmerged,"water edit")
+    "#)).exec().unwrap();
+}
+
+#[test]
 fn sensor_reads_current_parent_bounds_and_requires_coverage_overhead() {
     run(r#"
         local p,s = part(0,32,1)

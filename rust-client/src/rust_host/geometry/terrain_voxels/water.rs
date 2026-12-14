@@ -1,4 +1,4 @@
-//! Read the existing sparse grid in-place. Water is not a solid contact.
+//! Read sparse edits and snapshot cells in-place. Water is not a solid contact.
 //! Keep just two counters per terrain, not another map of voxel positions.
 use super::*;
 
@@ -30,13 +30,97 @@ impl Counts {
     }
 }
 
+struct Lake<'a> {
+    grid: SnapshotGrid<'a>,
+    common: i64,
+}
+
+impl<'a> Lake<'a> {
+    fn read(w: &'a world::World, id: &str) -> Option<Self> {
+        let node = w.nodes.get(id)?;
+        let data = node
+            .local_overrides
+            .get("CollisionGeometry")
+            .or_else(|| node.properties.get("CollisionGeometry"))?;
+        if data["kind"] != "voxel_grid" {
+            return None;
+        }
+        let common = data
+            .get("material")
+            .and_then(|m| material_value(m).ok())
+            .unwrap_or(256);
+        let grid = snapshot_grid(data).ok()?;
+        (grid.materials.is_some() || common == i64::from(MATERIAL_WATER))
+            .then_some(Self { grid, common })
+    }
+
+    fn wet(&self, i: usize) -> bool {
+        self.grid.occupancy[i].as_bool() == Some(true)
+            && self
+                .grid
+                .materials
+                .and_then(|m| material_value(&m[i]).ok())
+                .unwrap_or(self.common)
+                == i64::from(MATERIAL_WATER)
+    }
+
+    fn range(&self, low: [f64; 3], high: [f64; 3]) -> [std::ops::Range<usize>; 3] {
+        let g = &self.grid;
+        std::array::from_fn(|i| {
+            let index = |v: f64| (v - g.origin[i]) / g.cell_size[i];
+            (index(low[i]).floor() as usize).min(g.shape[i])
+                ..(index(high[i]).ceil() as usize).min(g.shape[i])
+        })
+    }
+
+    fn visit(&self, ranges: [std::ops::Range<usize>; 3], mut emit: impl FnMut([f64; 3], [f64; 3])) {
+        let g = &self.grid;
+        let [xs, ys, zs] = ranges;
+        for x in xs {
+            for y in ys.clone() {
+                for z in zs.clone() {
+                    if !self.wet((x * g.shape[1] + y) * g.shape[2] + z) {
+                        continue;
+                    }
+                    let a =
+                        std::array::from_fn(|i| g.origin[i] + [x, y, z][i] as f64 * g.cell_size[i]);
+                    emit(a, std::array::from_fn(|i| a[i] + g.cell_size[i]));
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn present(ctx: &WorldRef, id: &str) -> bool {
-    with_grid(ctx, id, |grid| grid.is_some_and(|g| g.water.liquid > 0))
+    if with_grid(ctx, id, |grid| grid.is_some_and(|g| g.water.liquid > 0)) {
+        return true;
+    }
+    let w = ctx.borrow();
+    let Some(lake) = Lake::read(&w, id) else {
+        return false;
+    };
+    // Avoid rescanning a dry snapshot on every frame.
+    thread_local! {
+        static LAST: RefCell<Option<(u64,String,u64,bool)>> = const { RefCell::new(None) };
+    }
+    let rev = world::get_property_revision(ctx, id, "CollisionGeometry").unwrap_or(0);
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        if let Some((uid, key, r, wet)) = last.as_ref() {
+            if *uid == w.uid && key == id && *r == rev {
+                return *wet;
+            }
+        }
+        let wet = (0..lake.grid.occupancy.len()).any(|i| lake.wet(i));
+        *last = Some((w.uid, id.to_owned(), rev, wet));
+        wet
+    })
 }
 
 pub(crate) fn only_water(ctx: &WorldRef, id: &str) -> bool {
     with_grid(ctx, id, |grid| {
-        grid.is_some_and(|g| g.water.only_water(g.len()))
+        // Snapshot solids already have their own static colliders.
+        grid.is_none_or(|g| g.water.only_water(g.len()))
     })
 }
 
@@ -72,7 +156,9 @@ pub(crate) fn sample(
     sensor: bool,
 ) -> Immersion {
     with_grid(ctx, id, |grid| {
-        let Some(grid) = grid.filter(|g| g.water.liquid > 0) else {
+        let w = ctx.borrow();
+        let lake = Lake::read(&w, id);
+        if lake.is_none() && !grid.is_some_and(|g| g.water.liquid > 0) {
             return Immersion::default();
         };
         let size: [f64; 3] = std::array::from_fn(|i| max[i] - min[i]);
@@ -89,41 +175,54 @@ pub(crate) fn sample(
         let Some((lo, hi)) = aabb_cell_bounds(low, high) else {
             return Immersion::default();
         };
-        let mut cost = 1_u64;
-        for i in 0..3 {
-            let first = lo[i].max(grid.bounds_min[i]);
-            let last = hi[i].min(grid.bounds_max[i]);
-            if last < first {
-                return Immersion::default();
+        let mut cost = u64::from(grid.is_some());
+        if let Some(grid) = grid {
+            for i in 0..3 {
+                let first = lo[i].max(grid.bounds_min[i]);
+                let last = hi[i].min(grid.bounds_max[i]);
+                if last < first {
+                    cost = 0;
+                    break;
+                }
+                cost = cost.saturating_mul((i64::from(last) - i64::from(first) + 1) as u64);
             }
-            cost = cost.saturating_mul((i64::from(last) - i64::from(first) + 1) as u64);
+            cost = cost.min(grid.len() as u64);
         }
-        if !sensor && cost.min(grid.len() as u64) > 512 {
-            return stratified(grid, min, size);
+        let lake = lake.as_ref().and_then(|l| {
+            let ranges = l.range(low, high);
+            let n = ranges.iter().map(|r| r.len()).product::<usize>();
+            cost += n as u64;
+            (n > 0).then_some((l, ranges))
+        });
+        if !sensor && cost > 512 {
+            return stratified(grid, lake.as_ref().map(|(l, _)| *l), min, size);
         }
         let mut wet = Immersion::default();
         let mut volume = 0.;
         let mut above = 0.;
-        for_each_cell_in_grid_aabb(grid, low, high, |cell, voxel| {
-            let Some((base, top)) = layer(voxel) else {
-                return true;
-            };
-            let [x, y, z] = cell.map(|n| f64::from(n) * CELL_SIZE);
-            let x0 = min[0].max(x);
-            let x1 = max[0].min(x + CELL_SIZE);
-            let z0 = min[2].max(z);
-            let z1 = max[2].min(z + CELL_SIZE);
-            let y0 = min[1].max(y + base);
-            let y1 = max[1].min(y + top);
+        let mut contact = [0.; 2];
+        let mut add = |a: [f64; 3], b: [f64; 3], sign: f64| {
+            let x0 = min[0].max(a[0]);
+            let x1 = max[0].min(b[0]);
+            let z0 = min[2].max(a[2]);
+            let z1 = max[2].min(b[2]);
+            let y0 = min[1].max(a[1]);
+            let y1 = max[1].min(b[1]);
             if x1 < x0 || z1 < z0 {
-                return true;
+                return;
             }
-            let area = (x1 - x0) * (z1 - z0);
+            let area = sign * (x1 - x0) * (z1 - z0);
             if sensor {
-                above += area * ((max[1] + CELL_SIZE).min(y + top) - max[1].max(y + base)).max(0.);
+                above += area * ((max[1] + CELL_SIZE).min(b[1]) - max[1].max(a[1])).max(0.);
             }
             if y1 >= y0 {
-                wet.touches = true;
+                // Include face-only contacts, but let local solid edits
+                // cancel snapshot contact inside their footprint.
+                if sensor {
+                    contact[usize::from(sign < 0.)] += (b[0].min(max[0] + pad) - a[0].max(low[0]))
+                        * (b[1].min(max[1] + pad) - a[1].max(low[1]))
+                        * (b[2].min(max[2] + pad) - a[2].max(low[2]));
+                }
                 if !sensor && y1 > y0 {
                     if y0 == min[1] {
                         wet.gradient += area;
@@ -139,8 +238,40 @@ pub(crate) fn sample(
                     *m += c * 0.5 * part;
                 }
             }
-            true
-        });
+        };
+        if let Some((l, ranges)) = &lake {
+            l.visit(ranges.clone(), |a, b| add(a, b, 1.));
+        }
+        if let Some(grid) = grid {
+            for_each_cell_in_grid_aabb(grid, low, high, |cell, voxel| {
+                let [x, y, z] = cell.map(|n| f64::from(n) * CELL_SIZE);
+                // A local cell replaces the snapshot within its footprint.
+                if let Some((l, _)) = &lake {
+                    let start = std::array::from_fn(|i| low[i].max([x, y, z][i]));
+                    let end = std::array::from_fn(|i| high[i].min([x, y, z][i] + CELL_SIZE));
+                    l.visit(l.range(start, end), |a, b| {
+                        add(
+                            std::array::from_fn(|i| a[i].max(start[i])),
+                            std::array::from_fn(|i| b[i].min(end[i])),
+                            -1.,
+                        )
+                    });
+                }
+                if let Some((base, top)) = layer(voxel) {
+                    add(
+                        [x, y + base, z],
+                        [x + CELL_SIZE, y + top, z + CELL_SIZE],
+                        1.,
+                    );
+                }
+                true
+            });
+        }
+        wet.touches = if sensor {
+            contact[0] > contact[1] * (1. + 1e-12)
+        } else {
+            volume > 0.
+        };
         if volume > 0. {
             wet.fraction = (volume / total).min(1.);
             wet.gradient = (wet.gradient / total).max(0.);
@@ -156,14 +287,19 @@ pub(crate) fn sample(
 // Bound the cost of a big raft to 512 cell lookups. Clip the depth of
 // each column exactly when the board spans at most eight vertical cells;
 // point sampling Y would make the lift jump in discrete 1/8 steps.
-fn stratified(grid: &TerrainGrid, min: [f64; 3], size: [f64; 3]) -> Immersion {
+fn stratified(
+    grid: Option<&TerrainGrid>,
+    lake: Option<&Lake>,
+    min: [f64; 3],
+    size: [f64; 3],
+) -> Immersion {
     const N: usize = 8;
     let point = |axis: usize, i: usize| min[axis] + size[axis] * (i as f64 + 0.5) / N as f64;
     let top = min[1] + size[1];
     let first = (min[1] / CELL_SIZE).floor() as i32;
     let last = ((top - 1e-9) / CELL_SIZE).floor() as i32;
     let vertical = i64::from(last) - i64::from(first) + 1;
-    let exact = (1..=N as i64).contains(&vertical);
+    let exact = lake.is_none() && (1..=N as i64).contains(&vertical);
     let mut depth = 0.;
     let mut slope = 0.;
     let mut center = [0.; 3];
@@ -181,8 +317,29 @@ fn stratified(grid: &TerrainGrid, min: [f64; 3], size: [f64; 3]) -> Immersion {
                 } else {
                     (y / CELL_SIZE).floor() as i32
                 };
-                let Some((base, end)) = grid.cells.get(&[cx, cy, cz]).copied().and_then(layer)
-                else {
+                let voxel = grid.and_then(|g| g.cells.get(&[cx, cy, cz])).copied();
+                if voxel.is_none()
+                    && lake.is_some_and(|l| {
+                        let g = &l.grid;
+                        let mut idx = 0;
+                        for (axis, p) in [x, y, z].into_iter().enumerate() {
+                            let n = ((p - g.origin[axis]) / g.cell_size[axis]).floor();
+                            if n < 0. || n >= g.shape[axis] as f64 {
+                                return false;
+                            }
+                            idx = idx * g.shape[axis] + n as usize;
+                        }
+                        l.wet(idx)
+                    })
+                {
+                    let h = size[1] / N as f64;
+                    depth += h;
+                    for (sum, value) in center.iter_mut().zip([x, y, z]) {
+                        *sum += value * h;
+                    }
+                    continue;
+                }
+                let Some((base, end)) = voxel.and_then(layer) else {
                     continue;
                 };
                 let low = f64::from(cy) * CELL_SIZE + base;
