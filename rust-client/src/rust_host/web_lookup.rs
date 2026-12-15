@@ -30,6 +30,7 @@ pub(crate) enum Request {
     PostJson(String, String),
     Users(Vec<i64>),
     GroupRoles(i64),
+    GroupInfo(i64),
 }
 
 impl Request {
@@ -38,6 +39,7 @@ impl Request {
             Request::Get(url) | Request::PostJson(url, _) => url,
             Request::Users(_) => "https://users.roblox.com/v1/users",
             Request::GroupRoles(_) => "https://groups.roblox.com/v2/users",
+            Request::GroupInfo(_) => "https://groups.roblox.com/v1/groups",
         }
     }
 }
@@ -60,7 +62,7 @@ impl Fetch for Https {
             return Err("refusing a request outside roblox.com".into());
         }
         let result = match request {
-            Request::Users(_) | Request::GroupRoles(_) => return Err("unexpanded lookup".into()),
+            Request::Users(_) | Request::GroupRoles(_) | Request::GroupInfo(_) => return Err("unexpanded lookup".into()),
             Request::Get(url) => self.0.get(url).set("Accept", "application/json").call(),
             Request::PostJson(url, body) => self
                 .0
@@ -93,6 +95,9 @@ pub(super) type Finish = Rc<dyn Fn(&Lua, &Json) -> mlua::Result<MultiValue>>;
 pub(super) type Resolve = Rc<dyn Fn(&Lua, mlua::Result<&Json>) -> mlua::Result<MultiValue>>;
 
 fn fetch_request(fetch: &dyn Fetch, request: &Request) -> Result<Json, String> {
+    if let Request::GroupInfo(group) = request {
+        return fetch_group_info(fetch, *group);
+    }
     if let Request::GroupRoles(user) = request {
         return fetch_groups(fetch, *user);
     }
@@ -615,6 +620,50 @@ fn group_roles_request(user_id: i64) -> Request {
     Request::GroupRoles(user_id)
 }
 
+fn group_info(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<Start> {
+    let id = integer(&args, 0, "GetGroupInfoAsync", "groupId")?;
+    if !(1..=9_007_199_254_740_991).contains(&id) { return Err(err("Invalid group id")); }
+    appearance_queries::lookup(
+        lua, ctx,
+        move |lua, ctx| Ok(super::client_data::keyed_record(lua, ctx, "groupInfo", &id.to_string())),
+        || Request::GroupInfo(id),
+        Rc::new(move |lua, row| {
+            let table = super::services::social_records::group(lua, id, row)?;
+            Ok(values(vec![Value::Table(table)]))
+        }),
+    )
+}
+
+fn fetch_group_info(fetch: &dyn Fetch, id: i64) -> Result<Json, String> {
+    let base = format!("https://groups.roblox.com/v1/groups/{id}");
+    let deadline = Instant::now() + REQUEST_DEADLINE;
+    let get = |url| {
+        if Instant::now() >= deadline { return Err("Group lookup timed out".to_owned()); }
+        fetch.fetch(&Request::Get(url))
+    };
+    let mut detail = get(base.clone())?;
+    if detail["id"].as_i64() != Some(id) || !detail["name"].is_string() {
+        return Err("Invalid group information".into());
+    }
+    let mut roles = get(format!("{base}/roles"))?;
+    if roles["groupId"].as_i64() != Some(id) || !roles["roles"].is_array() {
+        return Err("Invalid group roles".into());
+    }
+    let icons = get(format!("https://thumbnails.roblox.com/v1/groups/icons?groupIds={id}&size=150x150&format=Png&isCircular=false"))?;
+    let icon = icons["data"].as_array().and_then(|rows| rows.iter().find(|row| row["targetId"].as_i64() == Some(id)))
+        .ok_or("Missing group emblem")?;
+    let emblem = match icon["state"].as_str() {
+        Some("Completed") => icon["imageUrl"].as_str().filter(|s| !s.is_empty()).ok_or("Invalid group emblem")?,
+        Some("Blocked" | "Moderated") => "",
+        _ => return Err("Group emblem unavailable".into()),
+    };
+    // Do not retain unrelated fields such as the group shout in the cache.
+    detail.as_object_mut().unwrap().retain(|k, _| matches!(k.as_str(), "id" | "name" | "description" | "owner"));
+    detail["roles"] = roles["roles"].take();
+    detail["emblemUrl"] = Json::String(emblem.into());
+    Ok(detail)
+}
+
 fn group_list(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<Start> {
     use super::services::social_records::{groups, GroupSource};
     let user = integer(&args, 0, "GetGroupsAsync", "userId")?;
@@ -1093,6 +1142,7 @@ const METHODS: &[(&str, &str, Starter)] = &[
     ("Players", "GetHumanoidDescriptionFromOutfitId", appearance_queries::outfit),
     ("GroupService", "GetRolesInGroupAsync", appearance_queries::roles),
     ("GroupService", "GetGroupsAsync", group_list),
+    ("GroupService", "GetGroupInfoAsync", group_info),
     ("GroupService", "GetAlliesAsync", catalog_queries::allies),
     ("GroupService", "GetEnemiesAsync", catalog_queries::enemies),
     ("AssetService", "GetBundleDetailsAsync", catalog_queries::bundle),

@@ -164,9 +164,11 @@ pub(super) fn badge(lua: &Lua, ctx: &WorldRef, id: i64) -> Result<Table> {
     Ok(t)
 }
 
-pub(super) fn group(lua: &Lua, ctx: &WorldRef, id: i64) -> Result<Table> {
-    let v = record(lua, ctx, "groupInfo", id)?;
-    group_row(lua, id, &v, false)
+pub(in crate::rust_host) fn group(lua: &Lua, id: i64, v: &Json) -> Result<Table> {
+    if !v.is_object() || ["id", "Id"].iter().any(|k| v.get(*k).is_some_and(|n| n.as_i64() != Some(id))) {
+        return Err(Error::runtime("Invalid group information"));
+    }
+    group_row(lua, id, v, false)
 }
 
 pub(in crate::rust_host) fn related_group(

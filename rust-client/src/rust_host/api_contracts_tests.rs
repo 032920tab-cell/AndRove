@@ -654,6 +654,57 @@ fn cancelled_profile_queries_release_capacity_without_cancelling_shared_fetch() 
 }
 
 #[test]
+fn group_info_joins_public_roles_and_emblem_and_respects_host_overrides() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    struct Details(AtomicUsize);
+    impl Fetch for Details {
+        fn fetch(&self, req: &Request) -> std::result::Result<serde_json::Value, String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(match req.url() {
+                "https://groups.roblox.com/v1/groups/8" => json!({
+                    "id":8,"name":"Studio","description":"Hello","shout":"hidden",
+                    "owner":{"userId":55,"username":"Sky","displayName":"Skyler"}
+                }),
+                "https://groups.roblox.com/v1/groups/8/roles" => json!({"groupId":8,"roles":[
+                    {"name":"Hidden","rank":5,"isPublic":false},
+                    {"name":"Owner","rank":255,"memberCount":1}
+                ]}),
+                "https://thumbnails.roblox.com/v1/groups/icons?groupIds=8&size=150x150&format=Png&isCircular=false" =>
+                    json!({"data":[{"targetId":8,"state":"Completed","imageUrl":"https://tr.rbxcdn.com/icon"}]}),
+                _ => return Err("unexpected group lookup".into()),
+            })
+        }
+    }
+    let (lua,w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    let fetch = Arc::new(Details(AtomicUsize::new(0)));
+    set_fetch(&lua,fetch.clone());
+    lua.load(r#"
+        g=game:GetService("GroupService")
+        task.spawn(function() info=g:GetGroupInfoAsync(8) end)
+        task.spawn(function() copy=g:GetGroupInfoAsync(8) end)
+    "#).exec()?;
+    for _ in 0..200 {
+        tick(&lua,&s);
+        if lua.load("return info~=nil and copy~=nil").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load(r#"
+        assert(info and info.Id==8 and info.Name=="Studio" and info.Description=="Hello")
+        assert(info.Owner.Name=="Sky" and info.Owner.Id==55 and info.shout==nil)
+        assert(#info.Roles==1 and info.Roles[1].Rank==255 and info.Roles[1].memberCount==nil)
+        assert(info.EmblemUrl=="https://tr.rbxcdn.com/icon")
+        info.Roles[1].Name="Edited"
+        assert(copy.Roles[1].Name=="Owner")
+    "#).exec()?;
+    w.borrow_mut().snapshot["client_api"]["groupInfo"]=json!({"8":{"Name":"Local"},"9":null});
+    lua.load("assert(g:GetGroupInfoAsync(8).Name=='Local' and not pcall(g.GetGroupInfoAsync,g,9))").exec()?;
+    assert_eq!(fetch.0.load(Ordering::Relaxed),3);
+    Ok(())
+}
+
+#[test]
 fn public_membership_follows_encoded_cursors_and_caches_only_complete_lists() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
