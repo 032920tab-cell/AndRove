@@ -561,6 +561,54 @@ fn moving_floor_carries_a_stationary_character_and_is_cached_in_air() {
 }
 
 #[test]
+fn turntable_preserves_radius_and_tangent_velocity_across_full_turns() {
+    run(r#"
+        local turn=block(0,1,0,80,2,80)
+        root.CFrame=CFrame.new(6,5,0)
+        h:Move(Vector3.zero,false)
+        for _,sign in {1,-1} do
+            local omega=sign*math.pi
+            turn.AssemblyAngularVelocity=v(0,omega,0)
+            for quarter=1,8 do
+                steps(30)
+                local angle=sign*quarter*math.pi/2
+                local offset=v(6*math.cos(angle),0,-6*math.sin(angle))
+                assert((root.Position-v(0,5,0)-offset).Magnitude<.002,tostring(root.Position))
+                local tangent=v(0,omega,0):Cross(offset)
+                assert((root.AssemblyLinearVelocity-tangent).Magnitude<.01,tostring(root.AssemblyLinearVelocity))
+                assert(h:GetRelativeVelocityAtFloor().Magnitude<.01)
+            end
+        end
+    "#);
+}
+
+#[test]
+fn turntable_walk_and_takeoff_use_the_final_contact_point() {
+    run(r#"
+        local turn=block(0,1,0,80,2,80)
+        turn.AssemblyAngularVelocity=v(0,2,0)
+        turn.AssemblyLinearVelocity=v(3,0,0)
+        root.CFrame=CFrame.new(6,5,0)
+        walk()
+        steps(20)
+        local r=root.Position-v(0,5,0)
+        local base=v(3,0,0)+v(0,2,0):Cross(r)
+        local walking=v(16,0,0)
+        assert((h:GetRelativeVelocityAtFloor()-walking).Magnitude<.001)
+        assert((root.AssemblyLinearVelocity-base-walking).Magnitude<.001)
+        h.Jump=true
+        steps(2)
+        assert(h.FloorMaterial==Enum.Material.Air)
+        turn.AssemblyAngularVelocity=v(0,-2,0)
+        steps(4)
+        local horizontal=v(1,0,1)
+        assert(((root.AssemblyLinearVelocity-base-walking)*horizontal).Magnitude<.001,
+            tostring(root.AssemblyLinearVelocity))
+        assert((h:GetRelativeVelocityAtFloor()*horizontal-walking).Magnitude<.001)
+    "#);
+}
+
+#[test]
 fn spinning_platform_supplies_velocity_at_the_character_not_its_center() {
     run(r#"
         local turn=block(0,1,0,24,2,24)

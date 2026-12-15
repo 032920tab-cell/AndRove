@@ -180,7 +180,7 @@ impl Motion {
 
     /// One fixed step of `dt` seconds.
     pub(crate) fn step(&mut self, world: &CollisionWorld, dims: &Dimensions, params: &Params, input: &Input, dt: f64, scratch: &mut Vec<u32>) {
-        self.step_with_contacts(world, dims, params, input, dt, scratch, true, |_| [0.; 3], |_| {});
+        self.step_with_contacts(world, dims, params, input, dt, scratch, true, |_| ([0.; 3], 0.), |_| {});
     }
 
     /// Local simulation reports touches to scripts. Prediction needs only
@@ -189,7 +189,7 @@ impl Motion {
     pub(crate) fn step_with_contacts(
         &mut self, world: &CollisionWorld, dims: &Dimensions, params: &Params,
         input: &Input, dt: f64, scratch: &mut Vec<u32>, can_climb: bool,
-        support_velocity: impl FnOnce(Option<Floor>) -> Vec3, mut touch: impl FnMut(u32),
+        support_velocity: impl FnOnce(Option<Floor>) -> (Vec3, f64), mut touch: impl FnMut(u32),
     ) {
         if let Some(state) = input.forced {
             self.set_state(state);
@@ -300,8 +300,10 @@ impl Motion {
         // before resolving walls, so a belt cannot carry a body through
         // one. Height still follows the supporting surface, not the
         // vertical velocity of the belt.
+        let mut yaw = 0.;
         if climb.is_none() && input.mover_velocity.is_none() && !input.keep_velocity && !self.sliding {
-            let base = support_velocity(if grounded { floor } else { None });
+            let (base, spin) = support_velocity(if grounded { floor } else { None });
+            yaw = spin * dt;
             v[0] += base[0];
             v[2] += base[2];
         }
@@ -312,6 +314,19 @@ impl Motion {
         // Move.
         let vy_move = airborne_vy.map_or(v[1], |vy0| (vy0 + v[1]) * 0.5);
         let mut p = [self.position[0] + v[0] * dt, self.position[1] + vy_move * dt, self.position[2] + v[2] * dt];
+        if yaw.abs() > 1e-8 && yaw.is_finite() {
+            // With constant walking input and a fixed floor velocity field,
+            // horizontal velocity rotates at the floor's yaw rate. Integrate
+            // the arc, then clip its final tangent against contact normals.
+            let (sin, cos) = yaw.sin_cos();
+            let along = sin / yaw;
+            let across = (1. - cos) / yaw;
+            let [x, _, z] = v;
+            p[0] = self.position[0] + (along * x + across * z) * dt;
+            p[2] = self.position[2] + (along * z - across * x) * dt;
+            v[0] = cos * x + sin * z;
+            v[2] = cos * z - sin * x;
+        }
         if let Some(y) = target_y {
             if self.position[1] <= y || !was_grounded {
                 // Touchdown, step up or standing: the root sits at hip height.

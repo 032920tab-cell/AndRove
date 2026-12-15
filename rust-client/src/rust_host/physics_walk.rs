@@ -390,6 +390,7 @@ impl Nearby {
         let loose = std::mem::take(&mut walk.loose);
         for _ in 0..steps {
             let [px, py, pz] = m.position;
+            let mut rotating = None;
             m.step_with_contacts(
                 &self.world,
                 &dims,
@@ -408,11 +409,20 @@ impl Nearby {
                         let index = indices[floor.collider as usize];
                         let motion = surface_motion(&mut self.velocity, ctx, cols, index);
                         walk.base = motion.at([px, floor.height, pz]);
+                        if motion.angular[1] != 0. {
+                            rotating = Some((motion, floor.height));
+                            return (walk.base, motion.angular[1]);
+                        }
                     }
-                    walk.base
+                    (walk.base, 0.)
                 },
                 &mut touch,
             );
+            if let Some((surface, height)) = rotating {
+                // Use the actual destination after wall clipping for running
+                // feedback, relative velocity and subsequent takeoff.
+                walk.base = surface.at([m.position[0], height, m.position[2]]);
+            }
         }
         if m.state == motion::CLIMBING {
             walk.base = [0.; 3];
