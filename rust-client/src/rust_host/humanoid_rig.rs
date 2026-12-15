@@ -368,7 +368,7 @@ pub(super) fn replace(
     let swap = Swap { old, new, primary };
     crate::rust_host::humanoid_health::rebuilding(lua, humanoid, || {
         crate::rust_host::geometry::SplitMotion::during_rig_edit(lua, ctx, humanoid, || {
-            rebuild(lua, ctx, humanoid, &model, Some(&swap), None)
+            rebuild(lua, ctx, humanoid, &model, Some(&swap), None, false)
         })
     })?;
     answer(true)
@@ -388,7 +388,7 @@ pub(super) fn build(
         .ok_or_else(|| err("Humanoid has no character model"))?;
     crate::rust_host::humanoid_health::rebuilding(lua, humanoid, || {
         crate::rust_host::geometry::SplitMotion::during_rig_edit(lua, ctx, humanoid, || {
-            rebuild(lua, ctx, humanoid, &model, None, None)
+            rebuild(lua, ctx, humanoid, &model, None, None, false)
         })
     })?;
     Ok(MultiValue::new())
@@ -408,7 +408,48 @@ pub(in crate::rust_host) fn rebuild_appearance(
         let id = world::instance_id_in(&part, ctx).ok_or_else(|| err("invalid replacement"))?;
         offsets.insert(id, (row.raw_get::<String>(1)?, super::cframe_arg(&row.raw_get(2)?)?));
     }
-    rebuild(lua, ctx, humanoid, &model, None, Some(&offsets))
+    rebuild(lua, ctx, humanoid, &model, None, Some(&offsets), false)
+}
+
+pub(in crate::rust_host) fn scale_changed(
+    lua: &Lua, ctx: &WorldRef, id: &str, key: &str,
+) -> Result<()> {
+    let h = if key == "Value" {
+        let w = ctx.borrow();
+        let Some(name) = w.nodes.header_name(id) else { return Ok(()) };
+        if !matches!(name.as_ref(), "BodyWidthScale" | "BodyHeightScale" | "BodyDepthScale"
+            | "HeadScale" | "BodyTypeScale" | "BodyProportionScale") {
+            return Ok(());
+        }
+        let Some(parent) = w.nodes.live_parent(id) else { return Ok(()) };
+        if w.nodes.class_name(&parent) != Some("Humanoid")
+            || w.first_child_named(&parent, &name).as_deref() != Some(id) {
+            return Ok(());
+        }
+        parent
+    } else {
+        id.to_owned()
+    };
+    use crate::rust_host::{geometry::SplitMotion, humanoid_health};
+    // Applying a description sets several scales before its own single build.
+    if humanoid_health::is_rebuilding(lua, &h)
+        || enum_code(ctx, &h, "RigType") != Some(1)
+        || world::get_property(ctx, &h, "AutomaticScalingEnabled").ok() == Some(Json::Bool(false))
+    {
+        return Ok(());
+    }
+    let Some(model) = ctx.borrow().nodes.live_parent(&h) else { return Ok(()) };
+    let Some(root) = world::get_property(ctx, &h, "RootPart").ok().and_then(|v| world::ref_id(&v))
+        else { return Ok(()) };
+    // Wait for a built rig and a complete set of usable scale values.
+    if child(ctx, &root, "OriginalSize").is_none() || !scale::ready(ctx, &h) {
+        return Ok(());
+    }
+    humanoid_health::rebuilding(lua, &h, || {
+        SplitMotion::during_rig_edit(lua, ctx, &h, || {
+            rebuild(lua, ctx, &h, &model, None, None, true)
+        })
+    })
 }
 
 fn rebuild(
@@ -418,6 +459,7 @@ fn rebuild(
     model: &str,
     swap: Option<&Swap>,
     offsets: Option<&HashMap<String, (String, CFrameValue)>>,
+    scale_only: bool,
 ) -> Result<()> {
     let root = world::ref_id(&world::get_property(ctx, humanoid, "RootPart")?)
         .or_else(|| swap.map(|s| s.old.clone()))
@@ -440,8 +482,23 @@ fn rebuild(
         .iter()
         .position(|p| p.id == root)
         .ok_or_else(|| err("Humanoid root is outside its character"))?;
-    let links = tree(ctx, &parts, root);
-    let colors = paint(ctx, model, &parts, swap);
+    let mut links = tree(ctx, &parts, root);
+    if scale_only {
+        let mut connected = vec![false; parts.len()];
+        connected[root] = true;
+        let class = if upgraded { "AnimationConstraint" } else { "Motor6D" };
+        links.retain(|link| {
+            let from = &parts[link.parent];
+            let to = &parts[link.child];
+            let name = from.sockets[link.output].name.strip_suffix("RigAttachment").unwrap();
+            let active = connected[link.parent] && named_child_of_class(ctx, &to.id, name, class)
+                .and_then(|id| crate::rust_host::joint_graph::pending_endpoints(&ctx.borrow(), &id, "", &Json::Null))
+                .is_some_and(|[p,c]| p == from.id && c == to.id);
+            connected[link.child] = active;
+            active
+        });
+    }
+    let colors = if scale_only { Vec::new() } else { paint(ctx, model, &parts, swap) };
     let mut targets = vec![None; parts.len()];
     targets[root] = Some(read_cframe_or_identity(ctx, &parts[root].id, "CFrame"));
     let mut joints = Vec::with_capacity(links.len());
@@ -489,7 +546,7 @@ fn rebuild(
         // A rollout change can switch the joint class on a later rebuild.
         // Leave authored joints and repurposed endpoints alone.
         let other = if upgraded { "Motor6D" } else { "AnimationConstraint" };
-        let replaced = named_child_of_class(ctx, &to.id, name, other).filter(|id| {
+        let replaced = (!scale_only).then(|| named_child_of_class(ctx, &to.id, name, other)).flatten().filter(|id| {
             if ctx.borrow().nodes.server_owned(id) != Some(false)
                 || world::stored_property(ctx, id, GENERATED_JOINT) != Some(Json::Bool(true))
             {
@@ -546,6 +603,9 @@ fn rebuild(
             });
         }
         targets[link.child] = Some(target);
+        if scale_only && upgraded {
+            continue; // AnimationConstraint already follows its live sockets.
+        }
         let mut fields = if upgraded {
             Map::from_iter([
                 ("IsKinematic".into(), Json::Bool(true)),

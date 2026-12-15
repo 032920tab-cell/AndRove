@@ -6219,6 +6219,11 @@ fn set_property_value_watched(
     if character_property {
         super::player_lifecycle::local_character(lua, ctx, id, old_value.as_ref(), &value)?;
     } else if changed && key != "Parent" {
+        if (key == "Value" && class.as_deref() == Some("NumberValue"))
+            || (key == "AutomaticScalingEnabled" && class.as_deref() == Some("Humanoid") && value == true)
+        {
+            super::movement::scale_changed(lua, ctx, id, key)?;
+        }
         if constrained && matches!(key, "MinValue" | "MaxValue") {
             if let Ok(current) = get_property(ctx, id, "Value") {
                 if let Some(limit) = constrained_limit(ctx, id, &current) {

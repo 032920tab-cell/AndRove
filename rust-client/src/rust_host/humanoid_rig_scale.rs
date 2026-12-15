@@ -18,6 +18,10 @@ fn number(ctx: &WorldRef, h: &str, name: &str, default: f64) -> Result<f64> {
         .ok_or_else(|| err(format!("invalid {name}")))
 }
 
+pub(super) fn ready(ctx: &WorldRef, h: &str) -> bool {
+    Scales::read(ctx, h).is_ok()
+}
+
 struct Scales {
     body: Vec3,
     head: f64,

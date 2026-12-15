@@ -101,6 +101,50 @@ fn catalog_clothing_is_typed_and_bad_download_preserves_current_appearance() {
 }
 
 #[test]
+fn scale_values_resize_existing_r15_without_explicit_rebuild() {
+    let (lua, _ctx, _queue) = setup();
+    lua.load(r#"
+        d.BodyTypeScale=0
+        d.ProportionScale=0
+        local rig=players:CreateHumanoidModelFromDescriptionAsync(d,Enum.HumanoidRigType.R15)
+        local h=rig.Humanoid
+        local torso,head=rig.UpperTorso,rig.Head
+        local neck=head.Neck
+        local size=torso.Size
+        local headSize=head.Size
+        local color=Color3.new(0.25,0.5,0.75)
+        head.Color=color
+        h.BodyHeightScale.Value=2
+        assert(torso.Size.Y==size.Y*2,"height "..torso.Size.Y)
+        h.BodyWidthScale.Value=1.5
+        h.BodyDepthScale.Value=0.5
+        h.HeadScale.Value=1.25
+        assert(torso.Size==size*Vector3.new(1.5,2,0.5) and head.Size==headSize*1.25)
+        assert(head.Neck==neck and head.Color==color)
+        assert((neck.Attachment0.WorldPosition-neck.Attachment1.WorldPosition).Magnitude<0.001)
+        h.AutomaticScalingEnabled=false
+        h.BodyHeightScale.Value=1
+        assert(torso.Size.Y==size.Y*2)
+        h.AutomaticScalingEnabled=true
+        assert(torso.Size.Y==size.Y)
+        h.BodyWidthScale.Value=1
+        h.BodyDepthScale.Value=1
+        h.HeadScale.Value=1
+        assert(torso.Size==size and head.Size==headSize)
+        h.BodyTypeScale.Value=1
+        local normal=torso.Size
+        h.BodyProportionScale.Value=1
+        assert(normal~=size and torso.Size~=normal)
+        h.BodyTypeScale.Value=0
+        assert(torso.Size==size)
+        local before=rig.LeftHand.Size
+        rig.LeftHand.LeftWrist:Destroy()
+        h.BodyHeightScale.Value=1.5
+        assert(not rig.LeftHand:FindFirstChild("LeftWrist") and rig.LeftHand.Size==before)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn appearance_replacement_preserves_animated_neck_for_both_rigs() {
     let (lua, _ctx, _queue) = setup();
     lua.load(r#"

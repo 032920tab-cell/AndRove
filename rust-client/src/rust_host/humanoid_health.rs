@@ -229,6 +229,10 @@ fn neck_owner(ctx: &WorldRef, joint: &str) -> Option<String> {
 
 struct Rebuilding(String);
 
+pub(super) fn is_rebuilding(lua: &Lua, h: &str) -> bool {
+    lua.app_data_ref::<Rebuilding>().is_some_and(|scope| scope.0 == h)
+}
+
 // Only an engine-managed swap may temporarily detach a connected body part.
 // Restore the previous scope even if the replacement fails.
 pub(super) fn rebuilding<T>(
@@ -254,10 +258,7 @@ pub(super) fn neck_before(
     let w = ctx.borrow();
     let capture = |joint: &str| {
         let h = neck_owner(ctx, joint)?;
-        if lua
-            .app_data_ref::<Rebuilding>()
-            .is_some_and(|scope| scope.0 == h)
-        {
+        if is_rebuilding(lua, &h) {
             return None;
         }
         Some((joint.to_owned(), h))

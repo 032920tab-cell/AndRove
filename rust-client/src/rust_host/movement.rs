@@ -26,6 +26,7 @@ mod humanoid_walk_speed;
 #[path = "humanoid_rig.rs"]
 mod humanoid_rig;
 pub(super) use humanoid_rig::rebuild_appearance;
+pub(super) use humanoid_rig::scale_changed;
 #[path = "humanoid_walk_target.rs"]
 mod humanoid_walk_target;
 #[path = "humanoid_move_observation.rs"]
