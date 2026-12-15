@@ -1631,6 +1631,33 @@ fn cylinder_fixed_motor_uses_pivot_inertia_and_retains_slide() {
 }
 
 #[test]
+fn cylinder_angular_rebound_respects_free_and_locked_slide() {
+    run(r#"
+        p.Anchored = true
+        local q,b = body(3)
+        b.CFrame = CFrame.new(0,0,2)*CFrame.Angles(0,0,math.pi/2)
+        local c = Instance.new("CylindricalConstraint",workspace)
+        c.Attachment0,c.Attachment1 = a,b
+        c.InclinationAngle = 90
+        c.AngularLimitsEnabled,c.AngularRestitution = true,.5
+        c.LowerLimit,c.UpperLimit = 3,3
+        for _,locked in {false,true} do
+            c.LimitsEnabled = locked
+            for _,d in {1,-1} do
+                c.LowerAngle,c.UpperAngle = math.min(0,-45*d),math.max(0,-45*d)
+                q.CFrame = p.CFrame*CFrame.new(3,0,-2)
+                q.AssemblyAngularVelocity = v(0,4*d,0)
+                q.AssemblyLinearVelocity = v(-8*d,0,0)
+                workspace:StepPhysics(1/240)
+                near(q.AssemblyAngularVelocity,v(0,-2*d,0),"angular rebound locked="..tostring(locked))
+                near(q.AssemblyLinearVelocity,v(if locked then 4*d else -8*d,0,0),"center")
+                near(q:GetVelocityAtPosition(b.WorldPosition),v(if locked then 0 else -12*d,0,0),"pivot")
+            end
+        end
+    "#);
+}
+
+#[test]
 fn cylinder_inclined_stop_preserves_pivot_momentum() {
     run(r#"
         p.Anchored = true

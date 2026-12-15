@@ -5461,7 +5461,10 @@ fn project_mechanical_constraint(
             let vs = dot3(dv, axis);
             let mut vel_corr = sub3(dv, scale3(axis, vs));
             if let Some(target) = limit_hit.target(vs, restitution) {
-                if let Some(spin) = spin {
+                // A locked rail already uses the full pivot inertia in
+                // fixed_drive. Reapplying a slide impact here would undo
+                // the angular stop's rebound when the pivot is off-center.
+                if let (Some(spin), slider::Stop::Lower | slider::Stop::Upper) = (spin, limit_hit) {
                     spin.rail_impact(mc, assemblies, axis, target - vs);
                 }
                 vel_corr = add3(vel_corr, scale3(axis, vs - target));
