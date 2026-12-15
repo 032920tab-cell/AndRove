@@ -64,6 +64,44 @@ fn site_generation_groups_exterior_and_rejects_invalid_inputs() -> Result<()> {
 }
 
 #[test]
+fn localized_sites_remain_distinct_after_vector_rounding() -> Result<()> {
+    let (lua, _ctx) = setup()?;
+    lua.load(
+        r#"
+        local g=game:GetService("GeometryService")
+        local b=Instance.new("Part")
+        b.Size=Vector3.one*8
+        b.Position=Vector3.one*65540
+        local center=b.Position
+        local sites=g:GenerateFragmentSites(b,{Origin=center,Radius=.001,SiteSpacing=.001})
+        local seen={}
+        for i,entry in sites do
+            local outer=type(entry)=="table"
+            for _,point in (outer and entry or {entry}) do
+                assert(not seen[point],"duplicate rounded position")
+                seen[point]=true
+                assert(((point-center).Magnitude>.001)==outer,"incorrect radius group")
+            end
+        end
+        assert(seen[center] and #sites==2 and #sites[1]>0)
+        local result=g:FragmentAsync(b,sites)
+        local found={}
+        for _,row in result do found[row.Index]=true end
+        assert(found[1] and found[2])
+        b.Position=Vector3.zero
+        b.Size=p(7,6,6)
+        local dense=g:GenerateFragmentSites(b,{Origin=b.Position,Radius=5.45,SiteSpacing=1})
+        assert(type(dense[1])=="table" and #dense[1]>0)
+        assert(#dense[1]+#dense-1<=256)
+        for _,point in dense[1] do assert(point.Magnitude>5.45) end
+        local whole=g:GenerateFragmentSites(b,{Origin=b.Position,Radius=6,SiteSpacing=1})
+        assert(#whole==252 and typeof(whole[1])=="Vector3")
+    "#,
+    )
+    .exec()
+}
+
+#[test]
 fn fragment_local_coordinates_fidelity_and_collision() -> Result<()> {
     let (lua, _ctx) = setup()?;
     lua.load(

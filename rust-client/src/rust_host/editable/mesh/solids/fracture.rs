@@ -22,7 +22,7 @@ fn seed() -> impl FnMut() -> f64 {
 pub(super) fn sites(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<MultiValue> {
     let part = Input::from_arg(ctx, &args)?;
     let opts = options(args.get(1))?;
-    let (origin, radius) = match (option(opts, "Origin")?, option(opts, "Radius")?) {
+    let (world_origin, radius) = match (option(opts, "Origin")?, option(opts, "Radius")?) {
         (Value::Nil, Value::Nil) => ([0.; 3], None),
         (Value::Nil, _) | (_, Value::Nil) => {
             return Err(err("Origin and Radius must be supplied together"))
@@ -32,14 +32,14 @@ pub(super) fn sites(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Res
             if !(1e-5..=1e6).contains(&radius) {
                 return Err(err("Invalid fragment radius"));
             }
-            let origin = transform(
-                &movement::inverse(&part.cf),
-                point(Some(&v))?.map(f64::from),
-            );
-            (origin, Some(radius))
+            (point(Some(&v))?.map(f64::from), Some(radius))
         }
     };
     let half = mul(part.size, 0.5);
+    let origin = transform(&movement::inverse(&part.cf), world_origin);
+    // Classify exactly the Vector3 that FragmentAsync receives. At large
+    // coordinates several distinct local candidates can round to one point.
+    let rounded = |p| transform(&part.cf, p).map(|x| x as f32 as f64);
     let size = part.size;
     let mut spacing = match option(opts, "SiteSpacing")? {
         Value::Nil => radius.map_or_else(|| size.into_iter().fold(0., f64::max) / 4., |r| r * 0.55),
@@ -83,11 +83,11 @@ pub(super) fn sites(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Res
                     let cell = span[axis] / counts[axis] as f64;
                     low[axis] + cell * ([i, j, k][axis] as f64 + 0.5 + 0.6 * random())
                 });
-                let wp = transform(&part.cf, pos).map(|v| v as f32 as f64);
+                let wp = rounded(pos);
                 if !occupied.insert(key(wp)) {
                     continue;
                 }
-                if radius.is_some_and(|r| length(sub(pos, origin)) > r) {
+                if radius.is_some_and(|r| length(sub(wp, world_origin)) > r) {
                     outer.raw_push(vector64(wp))?;
                 } else {
                     result.raw_push(vector64(wp))?;
@@ -99,14 +99,33 @@ pub(super) fn sites(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Res
     if let Some(radius) = radius {
         if inner == 0 {
             let nearest = std::array::from_fn(|i| origin[i].clamp(-half[i], half[i]));
-            if length(sub(nearest, origin)) <= radius {
-                result.raw_push(vector64(transform(&part.cf, nearest)))?;
+            let wp = rounded(nearest);
+            if length(sub(wp, world_origin)) <= radius && occupied.insert(key(wp)) {
+                result.raw_push(vector64(wp))?;
             }
         }
         if outer.raw_len() == 0 {
-            // If the localized sphere contains the whole part, there is no
-            // exterior group to return.
-            result.raw_remove(1)?;
+            // A coarse grid or float rounding can miss all exterior sites.
+            // Keep the unbroken region grouped when corners still lie outside.
+            for bits in 0..8 {
+                if occupied.len() >= MAX_SITES {
+                    break;
+                }
+                let corner = std::array::from_fn(|i| {
+                    if bits & (1 << i) == 0 {
+                        -half[i]
+                    } else {
+                        half[i]
+                    }
+                });
+                let wp = rounded(corner);
+                if length(sub(wp, world_origin)) > radius && occupied.insert(key(wp)) {
+                    outer.raw_push(vector64(wp))?;
+                }
+            }
+            if outer.raw_len() == 0 {
+                result.raw_remove(1)?;
+            }
         }
     }
     Ok(MultiValue::from_vec(vec![Value::Table(result)]))
