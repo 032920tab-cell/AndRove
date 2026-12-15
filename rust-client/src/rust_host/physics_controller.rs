@@ -14,7 +14,7 @@ pub(super) fn install(ctx: &world::WorldRef) {
         };
         let active = world::is_a(ctx, &parent, "ControllerManager")
             && read_ref(ctx, &parent, "ActiveController").as_deref() == Some(id)
-            && Drive::read(lua, ctx, &parent)?.is_some();
+            && Drive::read(lua, ctx, &parent)?.is_some_and(|d| d.active());
         Ok(Some(Value::Boolean(active)))
     });
 }
@@ -45,7 +45,7 @@ pub(super) fn publish(
             match joint_graph::world_root(ctx, &manager) {
                 Some(root) if root != scene => continue,
                 Some(_) if read_ref(ctx, &manager, "ActiveController").as_deref() == Some(&id) => {
-                    active = Drive::read(lua, ctx, &manager)?.is_some();
+                    active = Drive::read(lua, ctx, &manager)?.is_some_and(|d| d.active());
                 }
                 _ => {}
             }
@@ -67,10 +67,16 @@ pub(super) fn publish(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct Contact {
+    normal: V,
+    point: V,
+    base: V,
+}
+
 enum Mode {
     Climb {
-        normal: V,
-        base: V,
+        contact: Option<Contact>,
         force: f64,
     },
     Swim {
@@ -84,9 +90,7 @@ enum Mode {
         torque: f64,
     },
     Ground {
-        normal: V,
-        point: V,
-        base: V,
+        contact: Option<Contact>,
         offset: f64,
         stand: f64,
         lift: f64,
@@ -120,6 +124,13 @@ fn plane(v: V, n: V) -> V {
 }
 
 impl Drive {
+    pub(super) fn active(&self) -> bool {
+        match self.mode {
+            Mode::Ground { contact, .. } | Mode::Climb { contact, .. } => contact.is_some(),
+            _ => true,
+        }
+    }
+
     pub(super) fn read(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<Option<Self>> {
         let Some(root) = read_ref(ctx, id, "RootPart") else {
             return Ok(None);
@@ -192,43 +203,43 @@ impl Drive {
                 return Ok(None);
             }
             part_sensor::update(lua, ctx, &sensor)?;
-            let Some(floor) = read_ref(ctx, &sensor, "SensedPart") else {
-                return Ok(None);
-            };
-            if floor == root || joint_graph::world_root(ctx, &floor).as_ref() != Some(&scene) {
-                return Ok(None);
-            }
-            let Some((point, _)) = world::get_property(ctx, &sensor, "HitFrame")
-                .ok()
-                .and_then(|v| parse_cframe_json(&v))
-            else {
-                return Ok(None);
-            };
-            let normal = normalize3(read_vec3_prop(ctx, &sensor, "HitNormal").unwrap_or(up));
-            let base = support_motion(ctx, &floor, point, point).0;
+            let contact = read_ref(ctx, &sensor, "SensedPart").and_then(|floor| {
+                if floor == root || joint_graph::world_root(ctx, &floor).as_ref() != Some(&scene) {
+                    return None;
+                }
+                let (point, _) =
+                    parse_cframe_json(&world::get_property(ctx, &sensor, "HitFrame").ok()?)?;
+                let normal = normalize3(read_vec3_prop(ctx, &sensor, "HitNormal").unwrap_or(up));
+                if climbing {
+                    facing = scale3(normalize3(plane(normal, up)), -1.);
+                    if facing == [0.; 3] {
+                        return None;
+                    }
+                } else if dot3(normal, up) <= 1e-6 {
+                    return None;
+                }
+                let base = support_motion(ctx, &floor, point, point).0;
+                Some(Contact {
+                    normal,
+                    point,
+                    base,
+                })
+            });
             if read_enum_val(ctx, &sensor, "UpdateType") != Some(1)
                 && ctx.borrow().nodes.live_parent_str(&sensor).as_deref() == Some(root.as_str())
             {
                 automatic = Some(sensor);
+            } else if contact.is_none() {
+                return Ok(None);
             }
             if climbing {
-                facing = scale3(normalize3(plane(normal, up)), -1.);
-                if facing == [0.; 3] {
-                    return Ok(None);
-                }
                 Mode::Climb {
-                    normal,
-                    base,
+                    contact,
                     force: prop("MoveMaxForce", 10000.),
                 }
             } else {
-                if dot3(normal, up) <= 1e-6 {
-                    return Ok(None);
-                }
                 Mode::Ground {
-                    normal,
-                    point,
-                    base,
+                    contact,
                     offset: prop("GroundOffset", 1.),
                     stand: prop("StandForce", 10000.),
                     lift: prop("StandSpeed", 100.),
@@ -279,17 +290,21 @@ impl Drive {
 
     // During a long explicit step the world still holds the starting
     // transform. Sample from the integrated pose without publishing it.
-    pub(super) fn supported(
+    pub(super) fn refresh(
         &mut self,
         ctx: &world::WorldRef,
         scene: &str,
         index: usize,
         bodies: &[SimulatedAssembly],
         lookup: &MemberLookup<'_>,
-    ) -> mlua::Result<bool> {
+    ) -> mlua::Result<()> {
         let Some(id) = &self.sensor else {
-            return Ok(true);
+            return Ok(());
         };
+        match &mut self.mode {
+            Mode::Climb { contact, .. } | Mode::Ground { contact, .. } => *contact = None,
+            _ => return Ok(()),
+        }
         let b = &bodies[index];
         let (_, member) = lookup[self.root.as_str()];
         let (p, rot) = b.members.get(member).map_or((b.pos, b.rot), |m| {
@@ -315,7 +330,7 @@ impl Drive {
         let Some((hit, position)) =
             part_sensor::probe_at(ctx, id, scene, &self.root, p, rot, &moving)?
         else {
-            return Ok(false);
+            return Ok(());
         };
         let velocity = if let Some(&(target, _)) = lookup.get(hit.id.as_str()) {
             let floor = &bodies[target];
@@ -326,37 +341,32 @@ impl Drive {
         } else {
             support_motion(ctx, &hit.id, position, position).0
         };
+        let sample = Contact {
+            normal: hit.normal,
+            point: position,
+            base: velocity,
+        };
         match &mut self.mode {
-            Mode::Climb { normal, base, .. } => {
-                *normal = hit.normal;
-                *base = velocity;
+            Mode::Climb { contact, .. } => {
                 self.facing = scale3(normalize3(plane(hit.normal, self.up)), -1.);
-                Ok(self.facing != [0.; 3])
+                *contact = (self.facing != [0.; 3]).then_some(sample);
             }
-            Mode::Ground {
-                normal,
-                base,
-                point,
-                ..
-            } => {
-                *normal = hit.normal;
-                *base = velocity;
-                *point = position;
-                Ok(dot3(hit.normal, self.up) > 1e-6)
+            Mode::Ground { contact, .. } => {
+                *contact = (dot3(hit.normal, self.up) > 1e-6).then_some(sample);
             }
-            _ => Ok(true),
+            _ => {}
         }
+        Ok(())
     }
 
-    pub(super) fn apply(&self, b: &mut SimulatedAssembly, h: f64) {
+    pub(super) fn apply(&self, b: &mut SimulatedAssembly, h: f64, gravity: f64) {
         let up = self.up;
         let desired = scale3(plane(self.input, up), self.speed);
         let (turn_limit, keep_spin) = match self.mode {
-            Mode::Climb {
-                normal,
-                base,
-                force,
-            } => {
+            Mode::Climb { contact, force } => {
+                let Some(Contact { normal, base, .. }) = contact else {
+                    return;
+                };
                 let target = add3(base, scale3(plane(self.input, normal), self.speed));
                 let change = bounded(sub3(target, b.lin_vel), force * h / b.mass);
                 b.lin_vel = add3(b.lin_vel, change);
@@ -380,9 +390,7 @@ impl Drive {
                 (torque, spin)
             }
             Mode::Ground {
-                normal,
-                point,
-                base,
+                contact,
                 offset,
                 stand,
                 lift,
@@ -390,6 +398,14 @@ impl Drive {
                 brake,
                 friction,
             } => {
+                let Some(Contact {
+                    normal,
+                    point,
+                    base,
+                }) = contact
+                else {
+                    return;
+                };
                 let relative = sub3(b.lin_vel, base);
                 let vertical = dot3(sub3(b.pos, point), normal) / dot3(normal, up);
                 let time = if desired == [0.; 3] { brake } else { accel };
@@ -406,7 +422,24 @@ impl Drive {
                 // climbing a ramp does not lag a full substep behind it.
                 let lateral = add3(plane(relative, up), change);
                 let slope_rate = -dot3(lateral, normal) / dot3(normal, up);
-                let rise = ((offset - vertical) / h + slope_rate).clamp(-lift, lift);
+                // Choose a speed that can still stop at GroundOffset. On
+                // descent the stand force brakes against gravity; on ascent
+                // gravity alone brakes because the support can't pull down.
+                let gap = offset - vertical;
+                let down = gravity * up[1];
+                let braking = if gap < 0. {
+                    stand / b.mass - down
+                } else {
+                    down
+                };
+                let mut correction = gap / h;
+                if braking > 0. {
+                    let half_step = 0.5 * braking * h;
+                    let safe =
+                        (half_step * half_step + 2. * braking * gap.abs()).sqrt() - half_step;
+                    correction = correction.clamp(-safe, safe);
+                }
+                let rise = (correction + slope_rate).clamp(-lift, lift);
                 let dv = (rise - dot3(relative, up)).clamp(0., stand * h / b.mass);
                 b.lin_vel = add3(b.lin_vel, add3(change, scale3(up, dv)));
                 (self.torque, false)
@@ -481,6 +514,36 @@ mod checks {
     fn run(body: &str) {
         let (lua, _, _) = tests::setup_world(vec![]);
         lua.load(format!("{SETUP}\n{body}")).exec().unwrap();
+    }
+    #[test]
+    fn manager_climb_catches_truss_during_fall_only_with_automatic_sensor() {
+        for mode in ["Manual", "OnRead"] {
+            run(&format!(
+                r#"
+                local c=Instance.new("ClimbController",m)
+                p.Position=v(0,9,0)
+                m.ActiveController=c
+                s.SensorMode=Enum.SensorMode.Ladder
+                s.UpdateType=Enum.SensorUpdateType.{mode}
+                s.LadderSearchOffset=1
+                s.LadderSearchHeight=2
+                m.ClimbSensor=s
+                local ladder=Instance.new("TrussPart",workspace)
+                ladder.Anchored=true
+                ladder.Size=v(2,4,2)
+                ladder.Position=v(0,2,-2.5)
+                m.MovingDirection=Vector3.zero
+                assert(not c.Active)
+                workspace:StepPhysics(.35)
+                if s.UpdateType==Enum.SensorUpdateType.Manual then
+                    assert(not c.Active and p.Position.Y<2,tostring(p.Position))
+                else
+                    assert(c.Active and p.Position.Y>3,tostring(p.Position))
+                    assert(math.abs(p.AssemblyLinearVelocity.Y)<.01)
+                end
+            "#
+            ))
+        }
     }
     #[test]
     fn manager_climb_releases_at_top_within_one_long_step() {
@@ -654,6 +717,24 @@ mod checks {
         lua.load("assert(not ground.Active and body.Position.Y<2,tostring(body.Position))")
             .exec()
             .unwrap();
+    }
+    #[test]
+    fn manager_ground_lands_and_walks_in_one_step() {
+        for steps in [1, 60] {
+            run(&format!(
+                r#"
+                p.Position=v(0,10,0)
+                m.ActiveController=g
+                assert(not g.Active)
+                workspace:StepPhysics(.1)
+                assert(not g.Active and math.abs(p.Position.X)<.001)
+                for i=1,{steps} do workspace:StepPhysics(.5/{steps}) end
+                assert(g.Active)
+                assert(p.Position.X>1.8 and p.Position.X<2.5,tostring(p.Position))
+                assert(math.abs(p.Position.Y-3)<.05,tostring(p.Position))
+            "#
+            ))
+        }
     }
     #[test]
     fn manager_ground_releases_sliding_platform_and_follows_moving_support() {

@@ -3679,8 +3679,10 @@ fn run_simulation(
         if let Some(&(index, _)) = member_lookup.get(drive.root.as_str()) {
             let body = &mut assemblies[index];
             body.controller_driven = true;
-            body.walk = None;
-            body.humanoid_walk_vel = None;
+            if drive.active() {
+                body.walk = None;
+                body.humanoid_walk_vel = None;
+            }
             body.ensure_inertia(ctx);
             bound_controllers.push((index, drive));
         }
@@ -3791,9 +3793,15 @@ fn run_simulation(
             water.step(ctx, &mut assemblies, gravity, h);
         }
         for (index, drive) in &mut bound_controllers {
-            if substep == 0 || drive.supported(ctx, world_root_id, *index, &assemblies,
-                controller_lookup.as_ref().unwrap())? {
-                drive.apply(&mut assemblies[*index], h);
+            if substep != 0 {
+                drive.refresh(ctx, world_root_id, *index, &assemblies,
+                    controller_lookup.as_ref().unwrap())?;
+            }
+            if drive.active() {
+                let body = &mut assemblies[*index];
+                body.walk = None;
+                body.humanoid_walk_vel = None;
+                drive.apply(body, h, gravity);
             }
         }
         for &(walker, _, _, point) in &moving_goals {
