@@ -385,7 +385,7 @@ pub(super) struct Walk {
     pub(super) loose: bool,
     pub(super) grip: Option<[f64; 2]>,
     pub(super) rotate: bool,
-    params: Params,
+    pub(super) params: Params,
     input: Input,
     climb: bool,
     pub(super) can_swim: bool,

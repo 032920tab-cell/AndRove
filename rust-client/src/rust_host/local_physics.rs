@@ -5470,7 +5470,14 @@ fn solve_dynamic_collisions(
                 blocks.moved(ra, i, a);
                 blocks.moved(rb, j, b);
             }
-            let (Aabb3 { min: min_a, max: max_a }, Aabb3 { min: min_b, max: max_b }, part_a, part_b) = if linked {
+            let landing = if a.walk.is_some() && b.humanoid_id.is_none() {
+                blocks.shapes.landing(a,b,j,no_collide).map(|(bb,m,d)| (a.contact_bounds(),bb,0,m,d,-1.))
+            } else if b.walk.is_some() && a.humanoid_id.is_none() {
+                blocks.shapes.landing(b,a,i,no_collide).map(|(ba,m,d)| (ba,b.contact_bounds(),m,0,d,1.))
+            } else { None };
+            let (Aabb3 { min: min_a, max: max_a }, Aabb3 { min: min_b, max: max_b }, part_a, part_b) = if let Some((ba,bb,ma,mb,_,_)) = landing {
+                (ba,bb,ma,mb)
+            } else if linked {
                 let Some(pair) = blocks.shapes.narrow(ctx, i, a, j, b, no_collide, substep_contacts, blocks.summaries.as_deref_mut()) else {
                     continue;
                 };
@@ -5492,7 +5499,7 @@ fn solve_dynamic_collisions(
                 continue;
             }
             let oy = max_a[1].min(max_b[1]) - min_a[1].max(min_b[1]);
-            if oy <= 0.0 {
+            if oy <= 0.0 && landing.is_none() {
                 continue;
             }
             let oz = max_a[2].min(max_b[2]) - min_a[2].max(min_b[2]);
@@ -5520,7 +5527,11 @@ fn solve_dynamic_collisions(
                 continue;
             }
 
-            if !linked && a.can_touch && b.can_touch {
+            if landing.is_some() {
+                let (aid, ta) = a.contact_id(part_a);
+                let (bid, tb) = b.contact_id(part_b);
+                if ta && tb { insert_ordered_pair(substep_contacts, aid, bid); }
+            } else if !linked && a.can_touch && b.can_touch {
                 insert_ordered_pair(substep_contacts, &a.root_id, &b.root_id);
             }
 
@@ -5532,11 +5543,17 @@ fn solve_dynamic_collisions(
             if overlaps[2] < overlaps[axis] {
                 axis = 2;
             }
-            let pen = overlaps[axis];
+            if landing.is_some() { axis = 1; }
+            let pen = landing.map_or(overlaps[axis], |hit| hit.4);
             let ca = 0.5 * (min_a[axis] + max_a[axis]);
             let cb = 0.5 * (min_b[axis] + max_b[axis]);
-            let sign = if cb >= ca { 1.0 } else { -1.0 };
-            if !linked {
+            let sign = landing.map_or(if cb >= ca { 1.0 } else { -1.0 }, |hit| hit.5);
+            if let Some((ba,bb,ma,mb,_,_)) = landing {
+                if let Some(frame) = blocks.summaries.as_deref_mut() {
+                    frame.pair(a.contact_id(ma).0, b.contact_id(mb).0, summaries::Motion::of(a),
+                        summaries::Motion::of(b), summaries::Face::between(ba, bb, axis, -sign));
+                }
+            } else if !linked {
                 if let Some(frame) = blocks.summaries.as_deref_mut() {
                     frame.pair(&a.root_id, &b.root_id, summaries::Motion::of(a), summaries::Motion::of(b),
                         summaries::Face::between(a.contact_bounds(), b.contact_bounds(), axis, -sign));

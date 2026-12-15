@@ -87,7 +87,7 @@ impl SimulatedAssembly {
         }
     }
 
-    fn contact_id(&self, part: usize) -> (&str, bool) {
+    pub(super) fn contact_id(&self, part: usize) -> (&str, bool) {
         if self.compound() {
             let m = &self.members[part];
             (&m.id, m.can_touch)
@@ -187,6 +187,52 @@ impl Shapes {
             index: p.index,
             bounds: p.bounds.offset(pos),
         }))
+    }
+
+    // A deck can cross the entire hip clearance in a single substep.
+    // Cast the same footprint as the floor probe in the deck's frame.
+    pub(super) fn landing(
+        &self, rider: &SimulatedAssembly, deck: &SimulatedAssembly, index: usize,
+        ignore: &CollisionFilter,
+    ) -> Option<(Aabb3, usize, f64)> {
+        use crate::collision_world::{Collider, ShapeKind};
+        let dy = rider.pos[1] - rider.step_start[1] - (deck.pos[1] - deck.step_start[1]);
+        if dy >= -TOUCH_MARGIN { return None; }
+        let half = rider.collision_half();
+        let mut end = rider.pos;
+        end[1] -= half[1] + rider.foot_clearance;
+        let mut delta = sub3(sub3(rider.pos, rider.step_start), sub3(deck.pos, deck.step_start));
+        delta[1] -= TOUCH_MARGIN;
+        let start = sub3(end, delta);
+        let path = Aabb3::from_center_extents(start, [half[0], 0., half[2]]).swept(delta);
+        if !path.overlaps(&self.bounds(index, deck), TOUCH_MARGIN) { return None; }
+        let length = len3(delta);
+        let dir = scale3(delta, 1. / length);
+        let slope = rider.walk.as_ref()?.params.max_slope_cos;
+        let mut best = None;
+        for p in self.pieces(index, deck) {
+            if !path.overlaps(&p.bounds, TOUCH_MARGIN)
+                || assembly_ignores_part(rider, deck.contact_id(p.index).0, ignore) { continue; }
+            let pose = precise::piece(deck, p.index);
+            let kind = ShapeKind::of("Part", Some(pose.shape));
+            let Some(c) = Collider::new(kind, pose.position, pose.rotation, pose.size, false) else { continue };
+            for (x,z) in std::iter::once((0.,0.)).chain(crate::humanoid_motion::floor_corners(half)) {
+                let offset = [x,0.,z];
+                let Some((_, n)) = c.raycast(add3(start, offset), dir, length) else { continue };
+                if n[1] < slope { continue; }
+                // The contact must still be under the rider at the endpoint.
+                let origin = [end[0]+x, start[1], end[2]+z];
+                let Some((t, normal)) = c.raycast(origin, [0.,-1.,0.], -delta[1]) else { continue };
+                let depth = -delta[1] - t;
+                if normal[1] >= slope && depth > 0. && best.is_none_or(|(_,_,d)| depth > d) {
+                    let mut bounds = p.bounds;
+                    bounds.max[1] = end[1] + depth;
+                    best = Some((bounds, p.index, depth));
+                }
+                break;
+            }
+        }
+        best
     }
 
     // The controller head extends above the root box. Resolve a moving

@@ -1195,6 +1195,41 @@ fn sleeping_loose_support_wakes_for_a_jump_and_catches_the_same_rider() {
 }
 
 #[test]
+fn fast_landings_catch_thin_moving_decks_and_welded_panels() {
+    for welded in [false,true] {
+        run(&format!(r#"
+            local deck=block(0,20,0,30,.1,12)
+            deck.Material=Enum.Material.Slate
+            deck.Anchored=false
+            deck.CustomPhysicalProperties=PhysicalProperties.new(50,0,0)
+            local base=deck
+            if {welded} then
+                base=block(12,18,0,2,2,2)
+                base.Anchored=false
+                base.RootPriority=100
+                local weld=Instance.new("WeldConstraint",base)
+                weld.Part0,weld.Part1=base,deck
+            end
+            local drive=Instance.new("BodyVelocity",base)
+            drive.MaxForce=v(1e9,1e9,1e9)
+            drive.P=1e9
+            drive.Velocity=v(4,2,0)
+            base.AssemblyLinearVelocity=drive.Velocity
+            root.CFrame=CFrame.new(0,25,0)
+            root.AssemblyLinearVelocity=v(0,-420,0)
+            h:Move(Vector3.zero,false)
+            for i=1,6 do
+                steps(1)
+                assert(math.abs(root.Position.Y-deck.Position.Y-3.05)<.02,tostring(root.Position))
+                assert(h.FloorMaterial==Enum.Material.Slate,tostring(h.FloorMaterial))
+                assert(table.find(root:GetTouchingParts(),deck))
+            end
+            assert(deck.Position.X>.3)
+        "#));
+    }
+}
+
+#[test]
 fn thin_moving_platform_wins_over_floor_below_within_ground_snap() {
     run(r#"
         local slide=block(0,0.25,0,28,0.5,12)
