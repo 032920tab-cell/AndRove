@@ -278,6 +278,33 @@ fn disabled_running_does_not_emit_a_rejected_entry_speed() {
 }
 
 #[test]
+fn moving_goal_tracks_spin_acquired_halfway_through_ball_flight() {
+    for side in [-1, 1] {
+        run(&format!(r#"
+        workspace.Gravity=0
+        local floor=block(0,18,0,60,2,20)
+        local target=block(0,22,0,2,2,2)
+        target.Shape=Enum.PartType.Ball
+        target.Anchored=false
+        target.CanTouch=false
+        target.CustomPhysicalProperties=PhysicalProperties.new(1,1,1)
+        floor.CustomPhysicalProperties=target.CustomPhysicalProperties
+        floor.AssemblyLinearVelocity=v(528,0,0)
+        target.AssemblyLinearVelocity=v(0,-240,0)
+        root.CFrame=CFrame.new(9,3,0)
+        local side={side}
+        h:MoveTo(target.Position+v(0,side*10,0),target)
+        workspace:StepPhysics(1/60)
+        -- Only the lower marker swings right past the rig. Both markers
+        -- miss at the start, impact and end of this step.
+        assert(target.CFrame.UpVector.Y<-.99,tostring(target.CFrame.UpVector))
+        assert(target.AssemblyAngularVelocity.Z>370,tostring(target.AssemblyAngularVelocity))
+        assert((h.MoveDirection==Vector3.zero)==(side<0),"wrong post-impact arc")
+    "#));
+    }
+}
+
+#[test]
 fn moving_goal_follows_wall_rebound_even_without_touch_events() {
     for shape in ["Block", "Ball"] {
         run(&format!(r#"

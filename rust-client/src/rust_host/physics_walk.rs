@@ -5,44 +5,6 @@ use super::*;
 use crate::collision_world::{Collider, CollisionWorld, ShapeKind};
 use crate::humanoid_motion::{self as motion, Dimensions, Input, Motion, Params};
 
-// Store just the curvature relative to the endpoint chord. The solved
-// endpoints include translation, support motion and positional corrections.
-pub(super) fn goal_arc(body: &SimulatedAssembly, offset: [f64; 3], h: f64, arc: &mut Vec<(f64, [f64; 3])>) {
-    arc.clear();
-    let arm = sub3(offset, body.inertia.as_ref().map_or([0.; 3], |m| m.center));
-    let speed = len3(body.ang_vel);
-    if speed <= 1e-8 || arm == [0.; 3] {
-        return;
-    }
-    let spin = physics_angular::FreeSpin::new(body, speed);
-    let start = mul_mat_vec(&body.rot, arm);
-    let axis = scale3(body.ang_vel, 1. / speed);
-    // The chord error is bounded by max acceleration * dt² / 8.
-    let acceleration = spin.as_ref().map_or_else(
-        || speed * speed * len3(cross3(axis, start)),
-        |s| {
-            let (rate, change) = s.angular_bounds();
-            (rate * rate + change) * len3(arm)
-        },
-    );
-    let count = ((h * (acceleration / (8. * 0.005)).sqrt()).ceil() as usize).min(512);
-    if count < 2 {
-        return;
-    }
-    let mut cursor = physics_angular::SpinCursor::default();
-    for i in 1..=count {
-        let t = h * i as f64 / count as f64;
-        let point = spin.as_ref().and_then(|s| s.sample_from(t, &mut cursor))
-            .map_or_else(|| mul_mat_vec(&axis_angle_matrix(axis, speed * t), start),
-                |(rot, _)| mul_mat_vec(&rot, arm));
-        arc.push((i as f64 / count as f64, sub3(point, start)));
-    }
-    let chord = arc.pop().unwrap().1;
-    for (t, point) in arc {
-        *point = sub3(*point, scale3(chord, *t));
-    }
-}
-
 #[derive(Default)]
 pub(super) struct Nearby<'a> {
     pub(super) water: Option<&'a str>,

@@ -535,7 +535,7 @@ impl Sweep {
                     let rotating = self.rotates(i);
                     if rotating {
                         let fixed_axis = !search || self.fallback.contains(&i);
-                        if trace {
+                        if trace || body.walk_target {
                             spin::record(body, duration - remaining, dt, fixed_axis);
                         }
                         let speed = len3(body.ang_vel);
@@ -555,6 +555,9 @@ impl Sweep {
                     }
                     if colliders.is_empty() || (search && rotating && !self.fallback.contains(&i)) {
                         if body.free_ball() {
+                            if body.walk_target {
+                                spin::record(body, duration - remaining, dt, true);
+                            }
                             integrate_rotation(body, dt);
                         }
                         body.pos = add3(body.pos, scale3(body.lin_vel, dt));
@@ -1558,16 +1561,26 @@ pub(super) fn advance(
         }
         hits.finish(contacts);
         let Some((index, face, depth)) = selected else {
+            if ball && body.walk_target {
+                if let Some((end, _)) = trace_end {
+                    spin::record(body, end - remaining, remaining, true);
+                }
+            }
             body.pos = add3(body.pos, path);
             break;
         };
         let n = face.normal;
-        body.pos = add3(add3(body.pos, scale3(dir, best)), scale3(n, depth));
         let elapsed = if stationary {
             0.
         } else {
             (best.max(0.) / speed).min(remaining)
         };
+        if ball && body.walk_target && elapsed > 0. {
+            if let Some((end, _)) = trace_end {
+                spin::record(body, end - remaining, elapsed, true);
+            }
+        }
+        body.pos = add3(add3(body.pos, scale3(dir, best)), scale3(n, depth));
         if ball && elapsed > 0. {
             integrate_rotation(body, elapsed);
         }

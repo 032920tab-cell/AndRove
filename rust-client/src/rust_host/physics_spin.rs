@@ -25,9 +25,9 @@ pub(super) struct ArcStep {
 }
 
 pub(super) fn record(b: &mut SimulatedAssembly, start: f64, duration: f64, fixed_axis: bool) {
-    if !b.can_touch
+    if (!b.can_touch && !b.walk_target)
         || b.humanoid_id.is_some()
-        || (!b.compound() && b.shape == 0)
+        || (!b.walk_target && !b.compound() && b.shape == 0)
         || (dot3(b.ang_vel, b.ang_vel) <= 1e-16 && !traced(b))
     {
         return;
@@ -90,36 +90,44 @@ pub(super) fn waypoint(b: &mut SimulatedAssembly, time: f64) {
         .push(step);
 }
 
-// Merge piecewise linear travel with the offset's rotational samples.
-// Both are relative to the chord between the solved endpoints.
-pub(super) fn goal_breakpoints(body: &SimulatedAssembly, h: f64, arc: &mut Vec<(f64, [f64; 3])>) {
+// Replay the solver's individual flights. A contact can change both
+// translation and spin, including on a sphere with no rotating geometry.
+pub(super) fn goal_breakpoints(
+    body: &SimulatedAssembly, offset: [f64; 3], from: [f64; 3], to: [f64; 3],
+    h: f64, arc: &mut Vec<(f64, [f64; 3])>,
+) {
+    arc.clear();
     let Some(path) = body.arcs.as_ref() else { return };
-    let chord = sub3(body.pos, body.step_start);
-    let mut index = 0;
-    let mut prev = (0., [0.; 3]);
-    let mut rotation = prev;
+    let chord = sub3(to, from);
     for step in path.iter() {
-        if step.angular != [0.; 3] { break; }
-        let t = (step.start + step.duration) / h;
-        if t >= 1. || t <= prev.0 { continue; }
-        let pos = add3(step.pos, scale3(step.linear, step.duration));
-        let bend = sub3(sub3(pos, body.step_start), scale3(chord, t));
-        while index < arc.len() && arc[index].0 < t {
-            rotation = arc[index];
-            let u = (rotation.0 - prev.0) / (t - prev.0);
-            arc[index].1 = add3(rotation.1, add3(prev.1, scale3(sub3(bend, prev.1), u)));
-            index += 1;
+        let position = add3(step.pos, mul_mat_vec(&step.rot, offset));
+        let flight = Flight {
+            part: Solid { position, rotation: step.rot, size: [0.; 3], shape: 0 },
+            tumble: step.tumble.as_deref().copied(),
+            offset: 0.,
+            center: step.center,
+            linear: step.linear,
+            angular: step.angular,
+        };
+        let arm = sub3(position, step.center);
+        // Bound curvature error to .005 studs, with a work cap for
+        // extreme angular velocities and very distant offsets.
+        let acceleration = flight.tumble.as_ref().map_or_else(
+            || len3(step.angular) * len3(cross3(step.angular, arm)),
+            |spin| {
+                let (rate, change) = spin.angular_bounds();
+                (rate * rate + change) * len3(arm)
+            },
+        );
+        let count = ((step.duration * (acceleration / (8. * 0.005)).sqrt()).ceil() as usize).clamp(1, 512);
+        let mut cursor = SpinCursor::default();
+        for i in 1..=count {
+            let elapsed = step.duration * i as f64 / count as f64;
+            let t = (step.start + elapsed) / h;
+            if t >= 1. - 1e-12 { break; }
+            let point = flight.sample(elapsed, &mut cursor).0.position;
+            arc.push((t, sub3(sub3(point, from), scale3(chord, t))));
         }
-        let next = arc.get(index).copied().unwrap_or((1., [0.; 3]));
-        let u = (t - rotation.0) / (next.0 - rotation.0);
-        rotation = (t, add3(rotation.1, scale3(sub3(next.1, rotation.1), u)));
-        let sample = (t, add3(rotation.1, bend));
-        if next.0 == t { arc[index] = sample; } else { arc.insert(index, sample); }
-        index += 1;
-        prev = (t, bend);
-    }
-    for (t, point) in &mut arc[index..] {
-        *point = add3(*point, scale3(prev.1, (1. - *t) / (1. - prev.0)));
     }
 }
 

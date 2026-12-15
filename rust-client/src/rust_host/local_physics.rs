@@ -4074,11 +4074,6 @@ fn run_simulation(
                 |b| project_plane(mc, b));
         }
         flights.begin();
-        for (_, target, offset, _, arc) in &mut moving_goals {
-            let body = &mut assemblies[*target];
-            clamp_motion(body);
-            physics_walk::goal_arc(body, *offset, h, arc);
-        }
         for (index, asm) in assemblies.iter_mut().enumerate() {
             clamp_motion(asm);
             // A sphere's orientation does not affect its swept geometry.
@@ -4089,7 +4084,7 @@ fn run_simulation(
                 && flights.defer_spin(index, asm) {
                 continue;
             }
-            if trace { spin::record(asm,0.,h,false); }
+            if trace || asm.walk_target { spin::record(asm,0.,h,false); }
             integrate_rotation(asm, h);
         }
         if has_hulls {
@@ -4155,7 +4150,7 @@ fn run_simulation(
         for (walker, target, offset, previous, arc) in &mut moving_goals {
             let body = &assemblies[*target];
             let current = add3(body.pos, mul_mat_vec(&body.rot, *offset));
-            spin::goal_breakpoints(body, h, arc);
+            spin::goal_breakpoints(body, *offset, *previous, current, h, arc);
             let rider = &mut assemblies[*walker];
             if let Some(walk) = &mut rider.walk {
                 if walk.outcome.is_none() {
@@ -4779,7 +4774,12 @@ fn integrate_assembly(
         return;
     }
     if !asm.can_collide || colliders.is_empty() {
-        if asm.free_ball() { integrate_rotation(asm, h); }
+        if asm.free_ball() {
+            if asm.walk_target {
+                spin::record(asm, trace_end.map_or(0., |(end, _)| end - h), h, true);
+            }
+            integrate_rotation(asm, h);
+        }
         asm.pos[0] += asm.lin_vel[0] * h;
         asm.pos[1] += asm.lin_vel[1] * h;
         asm.pos[2] += asm.lin_vel[2] * h;
