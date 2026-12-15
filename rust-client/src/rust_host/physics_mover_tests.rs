@@ -4470,6 +4470,39 @@ fn redundant_anchored_ropes_share_one_impact_without_duplicate_rebound() {
 }
 
 #[test]
+fn opposing_winches_balance_through_a_shared_socket() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(5)
+        local r,c=body(5)
+        local joint=Instance.new("BallSocketConstraint",workspace)
+        joint.Attachment0,joint.Attachment1=b,c
+        local function motor(tip)
+            local j=Instance.new("RopeConstraint",workspace)
+            j.Attachment0,j.Attachment1=a,tip
+            j.Length,j.WinchSpeed,j.WinchEnabled=10,2,true
+            return j
+        end
+        local left,right=motor(b),motor(c)
+        for _,reverse in {false,true} do
+            local strong,weak=if reverse then right else left,if reverse then left else right
+            for _,case in {{5000,-2,-2040},{600,-.5,-600},{120,0,-120}} do
+                local cap,speed,force=unpack(case)
+                q.Position,r.Position=v(5,50,0),v(5,50,0)
+                q.AssemblyLinearVelocity,r.AssemblyLinearVelocity=Vector3.zero,Vector3.zero
+                strong.WinchTarget,strong.WinchForce=4,cap
+                weak.WinchTarget,weak.WinchForce=6,120
+                step()
+                near(q.AssemblyLinearVelocity,v(speed,0,0),"first body")
+                near(r.AssemblyLinearVelocity,v(speed,0,0),"second body")
+                near(strong:GetDebugAppliedForce(1),v(force,0,0),"pull")
+                near(weak:GetDebugAppliedForce(1),v(120,0,0),"opposition")
+            end
+        end
+    "#);
+}
+
+#[test]
 fn parallel_winches_with_opposing_targets_respect_the_weaker_force_cap() {
     run(r#"
         p.Anchored = true

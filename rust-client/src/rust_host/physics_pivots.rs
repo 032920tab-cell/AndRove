@@ -293,6 +293,7 @@ struct Network {
 }
 
 struct Trial {
+    saturated: bool,
     cap: f64,
     fixed: V,
     axis: Option<V>,
@@ -447,6 +448,7 @@ fn balance(
             }
         }
         work.push(Trial {
+            saturated: false,
             cap,
             fixed: [0.; 3],
             gap,
@@ -469,7 +471,7 @@ fn balance(
         }
         let mut budget = (group.len() * 6 + 8).min(128);
         let mut capped = false;
-        loop {
+        'rebalance: loop {
             if capped {
                 for row in work.iter_mut() {
                     row.direction = row.fixed;
@@ -480,7 +482,9 @@ fn balance(
             for row in work.iter_mut() {
                 row.residual = if velocity {
                     row.impulse = row.fixed;
-                    if capped {
+                    if row.saturated {
+                        [0.; 3]
+                    } else if capped {
                         sub3(row.speed, row.product)
                     } else {
                         row.speed
@@ -499,12 +503,48 @@ fn balance(
                 }
                 budget -= 1;
                 let curvature = product(group, joints, bodies, motion, work, velocity);
-                if curvature <= 0. || !curvature.is_finite() {
+                if !curvature.is_finite() {
+                    return false;
+                }
+                // Incompatible commands can change internal tension without
+                // moving any pivot. Follow that direction to the first motor
+                // limit and solve the remaining commands against its reaction.
+                if velocity && drive.is_some() && curvature <= norm * 1e-14 {
+                    let mut nearest = f64::INFINITY;
+                    let mut bound = None;
+                    for (i, row) in work.iter().enumerate() {
+                        if row.saturated || !row.cap.is_finite() {
+                            continue;
+                        }
+                        let axis = row.axis.unwrap();
+                        let rate = dot3(row.direction, axis);
+                        if rate == 0. {
+                            continue;
+                        }
+                        let limit = row.cap.copysign(rate);
+                        let distance = (limit - dot3(row.impulse, axis)) / rate;
+                        if distance < nearest {
+                            nearest = distance;
+                            bound = Some((i, scale3(axis, limit)));
+                        }
+                    }
+                    let Some((i, limit)) = bound else {
+                        return false;
+                    };
+                    work[i].fixed = limit;
+                    work[i].saturated = true;
+                    capped = true;
+                    continue 'rebalance;
+                }
+                if curvature <= 0. {
                     return false;
                 }
                 let step = norm / curvature;
                 let mut next = 0.;
                 for row in work.iter_mut() {
+                    if row.saturated {
+                        continue;
+                    }
                     let x = if velocity {
                         &mut row.impulse
                     } else {
@@ -531,14 +571,15 @@ fn balance(
             if velocity {
                 // Freeze saturated motor impulses, then subtract their
                 // effect at all other pivots before solving the free rows.
-                for row in work.iter_mut().filter(|r| r.cap.is_finite()) {
+                for row in work
+                    .iter_mut()
+                    .filter(|r| !r.saturated && r.cap.is_finite())
+                {
                     let axis = row.axis.unwrap();
                     let force = dot3(row.impulse, axis);
                     if force.abs() > row.cap {
                         row.fixed = scale3(axis, force.clamp(-row.cap, row.cap));
-                        row.axis = Some([0.; 3]);
-                        row.speed = [0.; 3];
-                        row.cap = f64::INFINITY;
+                        row.saturated = true;
                         capped = true;
                         released = true;
                     }
@@ -558,6 +599,28 @@ fn balance(
                 }
             }
             if !released {
+                // A neighboring cap can make a previously saturated motor
+                // overshoot its target. Return it to the free set.
+                if capped {
+                    for row in work.iter_mut() {
+                        row.direction = row.impulse;
+                    }
+                    product(group, joints, bodies, motion, work, true);
+                    for row in work.iter_mut().filter(|r| r.saturated) {
+                        if dot3(sub3(row.speed, row.product), row.fixed) < -1e-9 * row.cap {
+                            row.fixed = [0.; 3];
+                            row.saturated = false;
+                            released = true;
+                        }
+                    }
+                    if released {
+                        if budget == 0 {
+                            return false;
+                        }
+                        budget -= 1;
+                        continue;
+                    }
+                }
                 break;
             }
         }
