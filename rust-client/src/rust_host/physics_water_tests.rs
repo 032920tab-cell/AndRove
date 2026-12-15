@@ -954,6 +954,65 @@ fn automatic_swimming_reports_changes_only_and_leaves_the_water_after_drain() {
 }
 
 #[test]
+fn dry_move_to_starts_diving_on_pool_entry_in_the_same_update() {
+    run(&format!(
+        "{RIG}\n{}",
+        r#"
+        workspace.Gravity=0
+        root.Position=v(-18,24,0)
+        h:MoveTo(v(-9,17,0))
+        workspace:StepPhysics(.5)
+        state(states.Swimming)
+        assert(root.Position.Y<21,tostring(root.Position))
+        assert(h.MoveDirection.X>.6 and h.MoveDirection.X<.8,tostring(h.MoveDirection))
+        near(root.AssemblyLinearVelocity.Magnitude,14)
+        workspace:StepPhysics(.5)
+        near((root.Position-v(-9,17,0)).Magnitude,0)
+        near(root.AssemblyLinearVelocity.Magnitude,0)
+    "#
+    ));
+}
+
+#[test]
+fn fast_move_to_dive_scans_below_the_initial_horizontal_path() {
+    run(&format!(
+        "{RIG}\n{}",
+        r#"
+        workspace.Gravity=0
+        root.Position=v(-17,24,0)
+        local shelf=Instance.new("Part",workspace)
+        shelf.Anchored=true
+        shelf.Size=v(12,.1,12)
+        shelf.Position=v(-14,15.95,0)
+        h.WalkSpeed=900
+        h:MoveTo(v(-14,10,0))
+        workspace:StepPhysics(1/60)
+        state(states.Swimming)
+        near(root.Position.Y,19)
+        near(root.AssemblyLinearVelocity.Y,0)
+        assert(h.MoveDirection.X>0,tostring(h.MoveDirection))
+    "#
+    ));
+}
+
+#[test]
+fn swim_move_to_regains_horizontal_speed_after_leaving_pool() {
+    run(&format!(
+        "{RIG}\n{}",
+        r#"
+        workspace.Gravity=0
+        root.Position=v(15,24,0)
+        h:MoveTo(v(27,12,0))
+        workspace:StepPhysics(.5)
+        state(states.Freefall)
+        near(root.AssemblyLinearVelocity.X,16)
+        near(h.MoveDirection.X,1)
+        assert(root.Position.X>21,tostring(root.Position))
+    "#
+    ));
+}
+
+#[test]
 fn moving_goal_tracks_underwater_height_during_a_long_step() {
     run(&format!(
         "{RIG}\n{}",

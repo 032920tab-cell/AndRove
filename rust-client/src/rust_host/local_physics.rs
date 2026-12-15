@@ -3458,6 +3458,7 @@ fn run_simulation(
                     if state == 12 { gait.grip = ctrl.grip; }
                     gait.base = ctrl.floor_velocity;
                     if let Some(goal) = ctrl.move_to.as_ref() {
+                        gait.goal_swimming = swim_goal;
                         gait.destination = resolve_move_to_goal(ctx, &hid, goal);
                         if let Some(part) = goal.part_id.as_deref().filter(|part|
                             gait.destination.is_some() && read_bool(ctx, part, "Anchored") != Some(true))
@@ -5633,6 +5634,15 @@ fn finalize_humanoid_step(
     }
 
     let arrived_after_step = arrival.is_some();
+    if let Some(walk) = asm.walk.as_ref().filter(|w| w.redirected && !arrived_after_step) {
+        if let Some(target) = walk.destination {
+            let mut delta = sub3(target, asm.pos);
+            if !swimming { delta[1] = 0.; }
+            let [x, _, z] = scale3(delta, 1. / len3(delta).max(1e-9));
+            world::set_engine_property(ctx, hid, "MoveDirection", json!({"$vector3": [x, 0., z]}), None)?;
+            world::set_engine_property(ctx, hid, "__HumanoidMoveInput", json!([x, 0., z]), None)?;
+        }
+    }
     let coasting = asm.walk.as_ref().is_some_and(|w| w.coasting);
     if let Some(sequence) = arrival {
         crate::rust_host::movement::finish_local_walk(ctx, hid, sequence)?;

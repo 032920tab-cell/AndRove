@@ -192,6 +192,8 @@ pub(super) struct Walk {
     pub(super) can_swim: bool,
     pub(super) swim_y: f64,
     pub(super) destination: Option<[f64; 3]>,
+    pub(super) goal_swimming: bool,
+    pub(super) redirected: bool,
     pub(super) passed_goal: bool,
     pub(super) coasting: bool,
 }
@@ -278,6 +280,8 @@ impl Walk {
             can_swim: false,
             swim_y: 0.,
             destination: None,
+            goal_swimming: false,
+            redirected: false,
             passed_goal: false,
             coasting: false,
         }
@@ -286,16 +290,21 @@ impl Walk {
     /// Re-evaluate each substep so a character can enter and leave a
     /// pool in one explicit step. The normal capsule still clips motion
     /// against floors, walls and ceilings; water isn't a solid floor.
-    pub(super) fn water(&mut self, fraction: f64) {
-        if !physics_water::deep_enough(self.motion.state as i32, fraction) {
-            self.input.forced = None;
+    pub(super) fn water(&mut self, fraction: f64, position: [f64; 3], dt: f64) {
+        let swimming = physics_water::deep_enough(self.motion.state as i32, fraction);
+        self.input.forced = swimming.then_some(motion::SWIMMING);
+        if let Some(target) = self.destination.filter(|_| self.goal_swimming != swimming) {
+            self.goal_swimming = swimming;
+            self.redirected = true;
+            self.steer(sub3(target, position), dt);
+        }
+        if !swimming {
             self.input.mover_velocity = None;
             return;
         }
         let [x, _, z] = self.input.move_dir;
         let stroke = [x, self.swim_y, z];
         let speed = self.params.walk_speed * physics_water::SWIM_SPEED / len3(stroke).max(1.);
-        self.input.forced = Some(motion::SWIMMING);
         self.input.mover_velocity = Some(scale3(stroke, speed));
         self.motion.sliding = false;
         self.grip = None;
@@ -381,7 +390,10 @@ impl Nearby<'_> {
         // movement and possible floor transport after crossing the bank.
         let stroke = walk.input.mover_velocity;
         let radius = motion::body_radius(&dims);
-        let dry_speed = horizontal_sq(walk.input.move_dir).sqrt() * speed;
+        // A fixed goal can turn a level walk into a dive (or vice versa)
+        // during the inner steps. Cover both directions in the query.
+        let can_redirect = walk.can_swim && walk.destination.is_some() && h * speed > radius;
+        let dry_speed = if can_redirect { speed } else { horizontal_sq(walk.input.move_dir).sqrt() * speed };
         let crossing = walk.can_swim && h * dry_speed > radius;
         let swimming_only = stroke.is_some() && !crossing;
         let horizontal = if swimming_only { r } else { reach(transport_sq.sqrt()) };
@@ -397,7 +409,9 @@ impl Nearby<'_> {
         area.min[1] -= dims.leg + motion::GROUND_SNAP + walk.params.gravity * h * h;
         // On entry a downward stroke may exceed the current fall speed.
         // The sweep already includes travel down to the old velocity.
-        if walk.can_swim && stroke.is_none() && walk.swim_y < 0. {
+        if can_redirect {
+            area.min[1] -= (h * (speed + travel[1].min(0.))).max(0.);
+        } else if walk.can_swim && stroke.is_none() && walk.swim_y < 0. {
             area.min[1] -= h * (vertical + travel[1].min(0.)).max(0.);
         }
         area.max[1] += dims.leg + motion::HEAD_ABOVE_ROOT;
@@ -477,7 +491,7 @@ impl Nearby<'_> {
             if let Some(id) = water.filter(|_| step != 0) {
                 let bounds = Aabb3::from_center_extents(walk.motion.position, asm.half_size);
                 let wet = geometry::terrain_voxels::water::sample(ctx, id, bounds.min, bounds.max, false);
-                walk.water(wet.fraction);
+                walk.water(wet.fraction, walk.motion.position, h / steps as f64);
                 if walk.input.mover_velocity.is_some() {
                     loose = false;
                 }
