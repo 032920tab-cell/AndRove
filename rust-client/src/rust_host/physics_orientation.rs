@@ -15,6 +15,25 @@ pub(super) struct Drive {
     torque: f64,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Target {
+    All([f64; 3]),
+    Angle([f64; 3], f64),
+    FreeTwist([f64; 3], [f64; 3]),
+}
+
+impl Target {
+    pub(super) fn correction(self, relative: [f64; 3]) -> [f64; 3] {
+        match self {
+            Self::All(speed) => sub3(speed, relative),
+            Self::Angle(axis, speed) => scale3(axis, speed - dot3(relative, axis)),
+            Self::FreeTwist(axis, speed) => {
+                add3(sub3(speed, relative), scale3(axis, dot3(relative, axis)))
+            }
+        }
+    }
+}
+
 impl Drive {
     pub(super) fn read(
         ctx: &world::WorldRef,
@@ -92,7 +111,14 @@ impl Drive {
         }
         let other = bound.filter(|_| self.frame.reaction_part().is_some());
         let reference = bound.map_or_else(|| self.frame.support_velocity(), |j| bodies[j].ang_vel);
-        let relative = sub3(body.ang_vel, reference);
+        let (target, cap) = self.target(body, h)?;
+        let delta = target.correction(sub3(body.ang_vel, reference));
+        Some((other, add3(body.ang_vel, delta), cap))
+    }
+
+    // Geometry stays fixed during velocity iterations; the free components
+    // of relative spin must still be sampled on every iteration.
+    pub(super) fn target(&self, body: &SimulatedAssembly, h: f64) -> Option<(Target, f64)> {
         let from = mul_mat(&body.rot, &self.rotation);
         let goal = if self.frame.has_reference() {
             self.frame.basis(&body.rot)
@@ -101,8 +127,8 @@ impl Drive {
         };
         let rate = |angle: f64| (angle * self.gain.min(1. / h)).clamp(-self.speed, self.speed);
         let desired = if self.kind == 5 {
-            slider::rotation_error(&from, &goal)
-                .map_or([0.; 3], |(axis, angle)| scale3(axis, rate(angle)))
+            Target::All(slider::rotation_error(&from, &goal)
+                .map_or([0.; 3], |(axis, angle)| scale3(axis, rate(angle))))
         } else {
             let x = col0(&from);
             let y = if let Some(point) = self.look {
@@ -125,11 +151,11 @@ impl Drive {
             if matches!(self.kind, 1 | 3) {
                 // Only the rate changing the angle between the axes is constrained.
                 let speed = rate(angle - std::f64::consts::FRAC_PI_2);
-                add3(relative, scale3(axis, speed - dot3(relative, axis)))
+                Target::Angle(axis, speed)
             } else {
-                add3(scale3(x, dot3(relative, x)), scale3(axis, rate(angle)))
+                Target::FreeTwist(x, scale3(axis, rate(angle)))
             }
         };
-        Some((other, add3(reference, desired), self.torque * h))
+        Some((desired, self.torque * h))
     }
 }

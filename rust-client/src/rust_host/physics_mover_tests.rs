@@ -4930,6 +4930,70 @@ fn align_orientation_signals_only_changed_axes() {
 }
 
 #[test]
+fn orientation_and_spin_share_load_without_constraining_free_twist() {
+    run(r#"
+        for _,reverse in {false,true} do
+            local function align()
+                local d = Instance.new("AlignOrientation",p)
+                d.Mode = Enum.OrientationAlignmentMode.OneAttachment
+                d.Attachment0 = a
+                d.MaxTorque = 640
+                d.CFrame = CFrame.Angles(0,0,1)
+                d.MaxAngularVelocity = 1
+                return d
+            end
+            local function motor()
+                local d = Instance.new("AngularVelocity",p)
+                d.Attachment0 = a
+                d.RelativeTo = Enum.ActuatorRelativeTo.World
+                d.AngularVelocity = v(0,0,-1)
+                d.MaxTorque = 640
+                return d
+            end
+            p.CFrame = CFrame.new(0,50,0)
+            p.AssemblyAngularVelocity = Vector3.zero
+            local d,m
+            if reverse then m,d = motor(),align() else d,m = align(),motor() end
+            step()
+            near(p.AssemblyAngularVelocity,Vector3.zero)
+            near(d:GetDebugAppliedTorque(0),v(0,0,640))
+            near(m:GetDebugAppliedTorque(0),v(0,0,-640))
+            d.CFrame = CFrame.identity
+            d.AlignType = Enum.AlignType.PrimaryAxisParallel
+            d.RigidityEnabled = true
+            m.AngularVelocity = v(2,0,0)
+            step()
+            near(p.AssemblyAngularVelocity,v(2,0,0))
+            near(d:GetDebugAppliedTorque(0),Vector3.zero)
+            m:Destroy()
+            d:Destroy()
+        end
+    "#);
+}
+
+#[test]
+fn rigid_orientation_transmits_a_driven_supports_spin() {
+    run(r#"
+        local q,b = body(10)
+        local d = Instance.new("AlignOrientation",p)
+        d.Attachment0,d.Attachment1 = a,b
+        d.ReactionTorqueEnabled = true
+        d.RigidityEnabled = true
+        local motor = Instance.new("AngularVelocity",q)
+        motor.Attachment0 = b
+        motor.RelativeTo = Enum.ActuatorRelativeTo.World
+        motor.AngularVelocity = v(0,0,3)
+        motor.MaxTorque = math.huge
+        step()
+        near(p.AssemblyAngularVelocity,v(0,0,3))
+        near(q.AssemblyAngularVelocity,v(0,0,3))
+        near(d:GetDebugAppliedTorque(0),v(0,0,960))
+        near(d:GetDebugAppliedTorque(1),v(0,0,-960))
+        near(motor:GetDebugAppliedTorque(0),v(0,0,1920))
+    "#);
+}
+
+#[test]
 fn align_orientation_axes_and_frame_share_one_goal() {
     run(r#"
         local d = Instance.new("AlignOrientation",p)

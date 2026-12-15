@@ -471,7 +471,6 @@ struct Row {
     reference: Option<usize>,
     reaction: Option<usize>,
     basis: [f64; 9],
-    angular_target: [f64; 3],
     impulse: [f64; 3],
     relaxation: f64,
 }
@@ -480,6 +479,7 @@ struct Row {
 pub(super) struct Coupled {
     rows: Vec<Row>,
     changes: Vec<[f64; 3]>,
+    targets: Vec<(orientation::Target, f64)>,
 }
 
 impl Coupled {
@@ -489,16 +489,17 @@ impl Coupled {
         }
         let drives = bodies.iter().enumerate().flat_map(|(i, b)| {
             b.movers.iter().enumerate().filter_map(move |(k, m)| {
-                let d = match m {
-                    MoverSpec::LinearVelocity(d) if !angular => d,
-                    MoverSpec::AngularVelocity(d) if angular => d,
+                let frame = match m {
+                    MoverSpec::LinearVelocity(d) if !angular => &d.frame,
+                    MoverSpec::AngularVelocity(d) if angular => &d.frame,
+                    MoverSpec::AlignOrientation(d) if angular => &d.frame,
                     _ => return None,
                 };
-                let reference = d.frame.bound_body();
+                let reference = frame.bound_body();
                 if reference == Some(i) {
                     return None;
                 }
-                let reaction = reference.filter(|_| d.frame.reaction_part().is_some());
+                let reaction = reference.filter(|_| frame.reaction_part().is_some());
                 Some((i, k, reference, reaction))
             })
         });
@@ -524,7 +525,6 @@ impl Coupled {
                 reference,
                 reaction,
                 basis: IDENTITY_ROT,
-                angular_target: [0.; 3],
                 impulse: [0.; 3],
                 relaxation: 1. / n.max(2) as f64,
             });
@@ -533,6 +533,7 @@ impl Coupled {
             return Self::default();
         }
         Self {
+            targets: Vec::with_capacity(if angular { rows.len() } else { 0 }),
             rows,
             changes: vec![[0.; 3]; bodies.len()],
         }
@@ -550,12 +551,20 @@ impl Coupled {
         // A substep rotates neither endpoint during velocity iterations.
         // Cache the effective inertia columns instead of repeatedly solving
         // the two-body tensor for each proposed change of angular speed.
+        self.targets.clear();
         for row in &mut self.rows {
             let b = &bodies[row.body];
-            let MoverSpec::AngularVelocity(d) = &b.movers[row.mover] else {
-                unreachable!()
+            let command = match &b.movers[row.mover] {
+                MoverSpec::AngularVelocity(d) => {
+                    let Limit::Magnitude(cap) = d.limit else { unreachable!() };
+                    let speed = mul_mat_vec(&d.frame.basis(&b.rot), d.target);
+                    (orientation::Target::All(speed), cap * h)
+                }
+                MoverSpec::AlignOrientation(d) => d.target(b, h)
+                    .unwrap_or((orientation::Target::All([0.; 3]), 0.)),
+                _ => unreachable!(),
             };
-            row.angular_target = mul_mat_vec(&d.frame.basis(&b.rot), d.target);
+            self.targets.push(command);
             let unit = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
             let columns = if let Some(j) = row.reaction {
                 let inverse = unit.map(|axis| add3(b.spin(axis), bodies[j].spin(axis)));
@@ -570,23 +579,19 @@ impl Coupled {
         }
         for _ in 0..96 {
             let mut largest = 0.0_f64;
-            for row in &mut self.rows {
+            for (row, &(target, cap)) in self.rows.iter_mut().zip(&self.targets) {
+                if cap == 0. {
+                    continue;
+                }
                 let i = row.body;
                 let b = &bodies[i];
-                let MoverSpec::AngularVelocity(d) = &b.movers[row.mover] else {
-                    unreachable!()
-                };
-                let Limit::Magnitude(cap) = d.limit else {
-                    unreachable!()
-                };
                 let reference = row
                     .reference
-                    .map_or_else(|| d.frame.support_velocity(), |j| bodies[j].ang_vel);
-                let target = add3(reference, row.angular_target);
-                let error = sub3(target, b.ang_vel);
+                    .map_or_else(|| b.movers[row.mover].frame().unwrap().support_velocity(), |j| bodies[j].ang_vel);
+                let error = target.correction(sub3(b.ang_vel, reference));
                 let correction = mul_mat_vec(&row.basis, error);
                 let proposed = add3(row.impulse, scale3(correction, row.relaxation));
-                let next = align::cap(proposed, cap * h);
+                let next = align::cap(proposed, cap);
                 let change = sub3(next, row.impulse);
                 row.impulse = next;
                 if cap.is_finite() {
@@ -613,10 +618,8 @@ impl Coupled {
             }
         }
         for row in &self.rows {
-            let MoverSpec::AngularVelocity(d) = &bodies[row.body].movers[row.mover] else {
-                unreachable!()
-            };
-            readings[d.frame.slot].1.record(
+            let frame = bodies[row.body].movers[row.mover].frame().unwrap();
+            readings[frame.slot].1.record(
                 [0.; 3],
                 scale3(row.impulse, 1. / h),
                 row.reaction.is_some(),
@@ -733,6 +736,11 @@ pub(super) fn solve(
                     bodies[i].lin_vel = s.solve(body, h);
                     continue;
                 }
+                MoverSpec::AlignOrientation(_) | MoverSpec::AngularVelocity(_)
+                    if angular_pending.next_if(|row| (row.body, row.mover) == (i, k)).is_some() =>
+                {
+                    continue;
+                }
                 MoverSpec::AlignOrientation(d) => {
                     let sample = &mut readings[d.frame.slot].1;
                     sample.record([0.; 3], [0.; 3], false);
@@ -753,7 +761,6 @@ pub(super) fn solve(
                 }
                 MoverSpec::LinearVelocity(_) if pending.next_if(|row| (row.body,row.mover)==(i,k)).is_some() => continue,
                 MoverSpec::LinearVelocity(d) => (d, false),
-                MoverSpec::AngularVelocity(_) if angular_pending.next_if(|row| (row.body,row.mover)==(i,k)).is_some() => continue,
                 MoverSpec::AngularVelocity(d) => (d, true),
                 _ => continue,
             };
