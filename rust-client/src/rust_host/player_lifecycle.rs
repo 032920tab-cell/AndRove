@@ -17,6 +17,9 @@ struct Player {
     parent: Option<String>,
     character: Option<String>,
     announced: Option<String>,
+    // A retained reference after removal isn't a first-time pending spawn.
+    // Ignore late completion events until the model resolves again.
+    retired: bool,
     appearance_loaded: bool,
 }
 
@@ -78,6 +81,7 @@ fn state(lua: &Lua, ctx: &WorldRef) -> StateRef {
                         id.to_owned(),
                         Player {
                             parent: node.parent.clone(),
+                            retired: false,
                             appearance_loaded: character.is_some() && APPEARANCE_FLAGS.iter()
                                 .find_map(|key| world::node_property(node, key)?.as_bool()).unwrap_or(false),
                             character,
@@ -199,6 +203,7 @@ fn change_character(
         events.push(Event::new(id, "CharacterRemoving", Some(old)));
     }
     player.character = new;
+    player.retired = false;
     player.appearance_loaded = false;
     if available {
         player.announced = player.character.clone();
@@ -218,6 +223,7 @@ fn retire_characters(
         .collect();
     affected.sort_unstable_by_key(|(id, _)| *id);
     for (id, player) in affected {
+        player.retired = true;
         player.appearance_loaded = false;
         events.push(Event::new(id, "property:Character", None));
         events.push(Event::new(id, "CharacterRemoving", player.announced.take()));
@@ -251,6 +257,7 @@ fn resolve(players: &mut HashMap<String, Player>, id: &str, events: &mut Vec<Eve
     for player_id in ids {
         let player = players.get_mut(&player_id).unwrap();
         player.announced = Some(id.into());
+        player.retired = false;
         events.push(Event::new(&player_id, "property:Character", None));
         events.push(Event::new(&player_id, "CharacterAdded", Some(id.into())));
     }
@@ -465,7 +472,9 @@ pub(super) fn prepare(
                 if let Some(player) = players.get_mut(id) {
                     // Like the replicated flags, completion can precede the
                     // streamed model. appearance_loaded still requires it live.
-                    if player.character.is_some() && reference(&action["arguments"][0]) == player.character {
+                    if !player.retired && player.character.is_some()
+                        && reference(&action["arguments"][0]) == player.character
+                    {
                         player.appearance_loaded = true;
                     }
                 }
@@ -561,13 +570,11 @@ pub(super) fn consumes_event(
     if state.consumed.remove(&sequence) {
         return true;
     }
-    // A reflected spawn cannot wake a waiter with nil while the matching
-    // Character reference is still unresolved. The model receipt completes it.
+    // Unpaired reflected spawns can only announce the current live model.
+    // A superseded or still-streaming reference must not wake a waiter.
     name == "CharacterAdded"
         && state.players.get(id).is_some_and(|player| {
-            player.character.is_some()
-                && player.announced.is_none()
-                && args.first().and_then(reference) == player.character
+            player.announced.is_none() || args.first().and_then(reference) != player.announced
         })
 }
 
@@ -591,6 +598,7 @@ pub(super) fn local_character(
             Player {
                 parent: ctx.borrow().nodes.parent(id).flatten(),
                 announced: character.as_ref().filter(|id| model(ctx, id)).cloned(),
+                retired: false,
                 appearance_loaded: false,
                 character,
             }

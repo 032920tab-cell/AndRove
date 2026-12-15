@@ -616,6 +616,36 @@ fn a_reflected_spawn_waits_for_its_missing_model_and_a_departed_player_cannot_sp
 }
 
 #[test]
+fn superseded_spawn_cannot_wake_waiters_or_finish_the_replacement_appearance() {
+    let mut vm = Runtime::new(snapshot(Value::Null), 32).unwrap();
+    execute(&mut vm, r#"
+        p=game.Players.LocalPlayer
+        spawned=0
+        p.CharacterAdded:Connect(function() spawned+=1 end)
+        task.spawn(function() waited=p.CharacterAdded:Wait() end)
+    "#);
+    let reflected = |n, name| json!({"kind":"event","sequence":n,"id":"p",
+        "name":name,"arguments":[{"$ref":"old"}]});
+    update(&mut vm, vec![
+        character(Some("old"), 1),
+        reflected(2, "CharacterAppearanceLoaded"),
+        character(Some("new"), 3),
+        model("old", 4),
+        reflected(5, "CharacterAdded"),
+    ]);
+    assert_eq!(execute(&mut vm, "return spawned,waited==nil"), json!([0.0,true]));
+    update(&mut vm, vec![
+        model("new", 6),
+        reflected(7, "CharacterAdded"),
+        reflected(8, "CharacterAppearanceLoaded"),
+    ]);
+    assert_eq!(
+        execute(&mut vm, "return spawned,waited==p.Character,p:HasAppearanceLoaded()"),
+        json!([1.0,true,false])
+    );
+}
+
+#[test]
 fn lifecycle_uses_the_same_property_precedence_as_the_world_transaction() {
     let mut vm = Runtime::new(snapshot(Value::Null), 32).unwrap();
     execute(
