@@ -47,6 +47,7 @@ impl Cache {
             + q.url().len()
             + match &q {
                 Request::PostJson(_, b) => b.len(),
+                Request::Users(ids) => std::mem::size_of_val(ids.as_slice()),
                 _ => 0,
             };
         if bytes > MAX_BYTES / 2 {

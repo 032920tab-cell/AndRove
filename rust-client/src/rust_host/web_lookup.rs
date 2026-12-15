@@ -28,12 +28,14 @@ pub(crate) trait Fetch: Send + Sync {
 pub(crate) enum Request {
     Get(String),
     PostJson(String, String),
+    Users(Vec<i64>),
 }
 
 impl Request {
     pub(crate) fn url(&self) -> &str {
         match self {
             Request::Get(url) | Request::PostJson(url, _) => url,
+            Request::Users(_) => "https://users.roblox.com/v1/users",
         }
     }
 }
@@ -56,6 +58,7 @@ impl Fetch for Https {
             return Err("refusing a request outside roblox.com".into());
         }
         let result = match request {
+            Request::Users(_) => return Err("unexpanded user batch".into()),
             Request::Get(url) => self.0.get(url).set("Accept", "application/json").call(),
             Request::PostJson(url, body) => self
                 .0
@@ -83,7 +86,21 @@ impl Fetch for Https {
 }
 
 type Slot = Arc<OnceLock<Result<Arc<Json>, String>>>;
-type Finish = Rc<dyn Fn(&Lua, &Json) -> mlua::Result<MultiValue>>;
+pub(super) type Finish = Rc<dyn Fn(&Lua, &Json) -> mlua::Result<MultiValue>>;
+
+fn fetch_request(fetch: &dyn Fetch, request: &Request) -> Result<Json, String> {
+    let Request::Users(ids) = request else { return fetch.fetch(request) };
+    let mut rows = Vec::with_capacity(ids.len());
+    for chunk in ids.chunks(100) {
+        let body = serde_json::json!({"userIds": chunk, "excludeBannedUsers": false});
+        let mut response = fetch.fetch(&Request::PostJson(request.url().into(), body.to_string()))?;
+        let Some(batch) = response.get_mut("data").and_then(Json::as_array_mut) else {
+            return Err("Invalid user information reply".into());
+        };
+        rows.extend(batch.drain(..).filter(|row| row["id"].as_i64().is_some_and(|id| chunk.contains(&id))));
+    }
+    Ok(Json::Array(rows))
+}
 
 #[path = "lookup_cache.rs"]
 mod lookup_cache;
@@ -188,7 +205,7 @@ fn begin(lua: &Lua, start: Start, can_wait: bool) -> mlua::Result<MultiValue> {
         std::thread::Builder::new()
             .name("rove-web-lookup".into())
             .spawn(move || {
-                let result = fetch.fetch(&thread_request);
+                let result = fetch_request(fetch.as_ref(), &thread_request);
                 let _ = thread_slot.set(result.map(Arc::new));
             })
             .map_err(|_| err("could not start a web request"))?;
@@ -479,6 +496,14 @@ fn role_in_group(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua:
 
 // ---------- users ----------
 
+fn user_infos(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<Start> {
+    let (ids, finish) = super::services::user_profiles(lua, ctx, id, args)?;
+    if ids.is_empty() || ctx.borrow().snapshot["offline_sandbox"] == true {
+        return Ok(Start::Ready(finish(lua, &Json::Null)?));
+    }
+    Ok(Start::Fetch(Request::Users(ids), finish))
+}
+
 fn name_from_user_id(lua: &Lua, ctx: &WorldRef, players: &str, args: MultiValue) -> mlua::Result<Start> {
     let user = integer(&args, 0, "GetNameFromUserIdAsync", "userId")?;
     if let Some(username) = super::client_data::username(lua, ctx, players, user) {
@@ -738,6 +763,7 @@ pub(super) use catalog_queries::search_rows;
 mod store_queries;
 
 const METHODS: &[(&str, &str, Starter)] = &[
+    ("UserService", "GetUserInfosByUserIdsAsync", user_infos),
     ("Player", "IsInGroup", is_in_group),
     ("Player", "GetRankInGroup", rank_in_group),
     ("Player", "GetRankInGroupAsync", rank_in_group),

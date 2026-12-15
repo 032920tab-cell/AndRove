@@ -478,6 +478,15 @@ pub(super) fn profiles(
     ids: impl IntoIterator<Item = i64>,
     players: Option<&str>,
 ) -> std::collections::HashMap<i64, UserInfo> {
+    resolve_profiles(lua, ctx, ids, players).0
+}
+
+pub(super) fn resolve_profiles(
+    lua: &Lua,
+    ctx: &super::world::WorldRef,
+    ids: impl IntoIterator<Item = i64>,
+    players: Option<&str>,
+) -> (std::collections::HashMap<i64, UserInfo>, std::collections::HashSet<i64>) {
     use super::world;
     use std::collections::{HashMap, HashSet};
     let mut out = HashMap::new();
@@ -498,7 +507,7 @@ pub(super) fn profiles(
         }
     }
     let Some(players) = players.filter(|_| !missing.is_empty()) else {
-        return out;
+        return (out, missing);
     };
     let mut roster = HashMap::new();
     for child in world::children(ctx, players) {
@@ -517,6 +526,7 @@ pub(super) fn profiles(
         }
     }
     for (uid, child) in roster {
+        missing.remove(&uid);
         let Some(child) = child else { continue };
         let Some(username) = ctx
             .borrow()
@@ -548,7 +558,7 @@ pub(super) fn profiles(
             },
         );
     }
-    out
+    (out, missing)
 }
 
 fn profile_names(row: &Value, uid: i64) -> Option<(&str, &str)> {

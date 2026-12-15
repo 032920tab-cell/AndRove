@@ -3981,29 +3981,21 @@ fn player_display_name(lua: &Lua, ctx: &WorldRef, id: &str, _: &str) -> mlua::Re
     Ok(Some(Value::String(lua.create_string(name.as_ref())?)))
 }
 
-fn user_service_method(
-    lua: &Lua,
-    ctx: &WorldRef,
-    id: &str,
-    method: &str,
-    args: MultiValue,
-) -> mlua::Result<MultiValue> {
+pub(super) fn user_profiles(
+    lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue,
+) -> mlua::Result<(Vec<i64>, super::web_lookup::Finish)> {
     {
         let world = ctx.borrow();
         if world.nodes.class_name(id) != Some("UserService") || !world.nodes.is_live(id) {
-            return Err(expected("UserService", method));
+            return Err(expected("UserService", "GetUserInfosByUserIdsAsync"));
         }
     }
-    if method != "GetUserInfosByUserIdsAsync" {
-        return Err(expected("UserService", method));
-    }
-    let values = collect_args(args);
-    if values.len() != 1 {
+    let Some(first) = args.front() else {
         return Err(mlua::Error::RuntimeError(
             "GetUserInfosByUserIdsAsync expects one table argument".into(),
         ));
-    }
-    let Value::Table(user_ids_table) = &values[0] else {
+    };
+    let Value::Table(user_ids_table) = first else {
         return Err(mlua::Error::RuntimeError(
             "GetUserInfosByUserIdsAsync expects an array table of userIds".into(),
         ));
@@ -4061,11 +4053,26 @@ fn user_service_method(
             .cloned()
             .or_else(|| world.nodes.first_live_id_of_class("Players"))
     };
-    let known_players = super::client_data::profiles(lua, ctx, requested.iter().copied(), players_service.as_deref());
+    let (known, missing) = super::client_data::resolve_profiles(lua, ctx, requested.iter().copied(), players_service.as_deref());
+    let ids = requested.iter().copied().filter(|id| missing.contains(id) && *id < 1 << 53).collect();
+    Ok((ids, Rc::new(move |lua, data| profile_rows(lua, &requested, &known, data))))
+}
+
+fn profile_rows(lua: &Lua, requested: &[i64], known: &HashMap<i64, super::client_data::UserInfo>, data: &Json) -> mlua::Result<MultiValue> {
+    let mut public = HashMap::new();
+    for row in data.as_array().into_iter().flatten() {
+        let Some(id) = row["id"].as_i64() else { continue };
+        let Some(name) = row["name"].as_str().filter(|s| !s.is_empty() && s.len() <= 64) else { continue };
+        let display = row["displayName"].as_str().filter(|s| !s.is_empty() && s.len() <= 256).unwrap_or(name);
+        public.entry(id).or_insert_with(|| super::client_data::UserInfo {
+            username: name.to_owned(), display: display.to_owned(),
+            verified: row["hasVerifiedBadge"].as_bool().unwrap_or(false),
+        });
+    }
     let result = lua.create_table()?;
     let mut out_idx = 0usize;
-    for uid in requested {
-        if let Some(profile) = known_players.get(&uid) {
+    for &uid in requested {
+        if let Some(profile) = known.get(&uid).or_else(|| public.get(&uid)) {
             out_idx += 1;
             let entry = lua.create_table_with_capacity(0, 4)?;
             entry.raw_set("Id", uid)?;
@@ -6022,11 +6029,6 @@ method_wrapper!(
     policy_get_info,
     policy_service_method,
     "GetPolicyInfoForPlayerAsync"
-);
-method_wrapper!(
-    user_get_infos,
-    user_service_method,
-    "GetUserInfosByUserIdsAsync"
 );
 method_wrapper!(cas_bind_action, context_action_service_method, "BindAction");
 method_wrapper!(
@@ -9241,12 +9243,6 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         policy_get_info,
     );
     world::register_class_keyed_getter(ctx, "Player", "DisplayName", player_display_name);
-    world::register_method(
-        ctx,
-        "UserService",
-        "GetUserInfosByUserIdsAsync",
-        user_get_infos,
-    );
     super::gui::install_selection(ctx);
     world::register_method(ctx, "GuiService", "SetMenuIsOpen", gui_service_set_menu_is_open);
     for (key, getter) in [

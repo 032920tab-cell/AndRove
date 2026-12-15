@@ -427,6 +427,54 @@ fn recorder_capture_and_media_pin_contracts() -> Result<()> {
 }
 
 #[test]
+fn public_user_batches_merge_only_requested_unmasked_profiles() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::{Arc, Mutex};
+    struct Users(Mutex<Vec<Vec<i64>>>);
+    impl Fetch for Users {
+        fn fetch(&self, req: &Request) -> std::result::Result<serde_json::Value, String> {
+            let Request::PostJson(url, body) = req else { return Err("unexpected request".into()) };
+            assert_eq!(url, "https://users.roblox.com/v1/users");
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            let ids: Vec<i64> = serde_json::from_value(body["userIds"].clone()).unwrap();
+            let mut rows = vec![json!({"id":9,"name":"Masked"}),json!({"id":8,"name":"Overwrite"})];
+            for id in ids.iter().rev() {
+                rows.push(json!({"id":id,"name":format!("User{id}"),"displayName":"Sky",
+                    "hasVerifiedBadge":true,"private":"ignored"}));
+            }
+            self.0.lock().unwrap().push(ids);
+            Ok(json!({"data":rows}))
+        }
+    }
+    let (lua,w) = setup()?;
+    w.borrow_mut().snapshot["client_api"] = json!({"userInfo":{"8":{"Username":"Host"},"9":null}});
+    let s = scheduler_for(&lua)?;
+    let calls = Arc::new(Users(Mutex::default()));
+    set_fetch(&lua,calls.clone());
+    lua.load(r#"
+        done=0
+        for i=1,2 do task.spawn(function()
+            local ids={101,8,9,101,0}
+            for j=102,201 do table.insert(ids,j) end
+            local rows=game:GetService("UserService"):GetUserInfosByUserIdsAsync(ids)
+            assert(#rows==102,tostring(#rows))
+            assert(rows[1].Username=="User101" and rows[1].HasVerifiedBadge and rows[1].private==nil)
+            assert(rows[2].Username=="Host" and rows[102].Id==201 and rows[102].DisplayName=="Sky")
+            rows[1].Username="Changed"
+            done+=1
+        end) end
+    "#).exec()?;
+    for _ in 0..400 {
+        tick(&lua,&s);
+        if lua.globals().get::<i64>("done")? == 2 { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(lua.globals().get::<i64>("done")?,2);
+    assert_eq!(*calls.0.lock().unwrap(),vec![(101..=200).collect::<Vec<_>>(),vec![201]]);
+    Ok(())
+}
+
+#[test]
 fn public_catalog_decodes_typed_fields_and_unblocks_all_waiters() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::{Arc, Mutex};
