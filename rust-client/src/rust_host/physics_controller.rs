@@ -507,7 +507,8 @@ impl Drive {
                     return;
                 };
                 let relative = sub3(b.lin_vel, base);
-                let vertical = dot3(sub3(pos, point), normal) / dot3(normal, up);
+                let alignment = dot3(normal, up);
+                let vertical = dot3(sub3(pos, point), normal) / alignment;
                 let time = if desired == [0.; 3] { brake } else { accel };
                 let limit = if time > 0. {
                     self.speed * h / time
@@ -521,7 +522,7 @@ impl Drive {
                 // Predict the floor height under the next footprint, so
                 // climbing a ramp does not lag a full substep behind it.
                 let lateral = add3(plane(relative, up), change);
-                let slope_rate = -dot3(lateral, normal) / dot3(normal, up);
+                let slope_rate = -dot3(lateral, normal) / alignment;
                 // Choose a speed that can still stop at GroundOffset. On
                 // descent the stand force brakes against gravity; on ascent
                 // gravity alone brakes because the support can't pull down.
@@ -541,7 +542,19 @@ impl Drive {
                 }
                 let rise = (correction + slope_rate).clamp(-lift, lift);
                 let dv = (rise - dot3(relative, up)).clamp(0., stand * h / b.mass);
-                b.lin_vel = add3(b.lin_vel, add3(change, scale3(up, dv)));
+                let requested = add3(change, scale3(up, dv));
+                // A vertical stand impulse includes an uphill component on
+                // inclines. The floor can only supply that component through
+                // traction. Keep the normal correction so a slipping rider
+                // follows the plane instead of falling through it.
+                let response = if alignment < 1. - 1e-9 {
+                    let load = dot3(requested, normal).max(0.);
+                    let tangent = bounded(plane(requested, normal), traction.coefficient * load);
+                    add3(scale3(normal, load), tangent)
+                } else {
+                    requested
+                };
+                b.lin_vel = add3(b.lin_vel, response);
                 (self.torque, false)
             }
         };
@@ -900,6 +913,53 @@ mod checks {
             ))
         }
     }
+    #[test]
+    fn ground_controller_limits_slope_hold_by_surface_traction() {
+        for (friction, input) in [(0., 0), (0.25, 0), (1., 0), (1., 1)] {
+            run(&format!(r#"
+                workspace.Gravity=20
+                local angle=math.pi/6
+                local ramp=Instance.new("Part",workspace)
+                ramp.Size=v(40,1,20)
+                ramp.Anchored=true
+                ramp.CFrame=CFrame.new(0,10,0)*CFrame.Angles(0,0,angle)*CFrame.new(0,-.5,0)
+                ramp.CustomPhysicalProperties=PhysicalProperties.new(1,{friction},0,1,1)
+                p.Position=v(0,13,0)
+                g.Friction={friction}
+                m.MovingDirection=v({input},0,0)
+                m.ActiveController=g
+                assert(s.SensedPart==ramp and g.Active)
+                workspace:StepPhysics(.3)
+                local velocity=p.AssemblyLinearVelocity
+                local slide=math.max(0,math.sin(angle)-{friction}*math.cos(angle))*20*.3
+                if {input}==0 then
+                    assert((velocity+ramp.CFrame.RightVector*slide).Magnitude<.03,tostring(velocity))
+                else
+                    assert(velocity.X>1 and velocity.Y>0,tostring(velocity))
+                end
+                assert(math.abs(p.Position.Y-13-p.Position.X*math.tan(angle))<.02,tostring(p.Position))
+            "#))
+        }
+    }
+
+    #[test]
+    fn ground_controller_custom_up_does_not_push_sideways_on_ice() {
+        run(r#"
+            workspace.Gravity=20
+            local up=v(.6,.8,0)
+            m.UpDirection=up
+            m.MovingDirection=Vector3.zero
+            m.ActiveController=g
+            g.Friction=0
+            workspace.Baseplate.CustomPhysicalProperties=PhysicalProperties.new(1,0,0,1,1)
+            p.Position=up*g.GroundOffset
+            workspace:StepPhysics(.3)
+            assert((p.CFrame.UpVector-up).Magnitude<.001,tostring(p.CFrame.UpVector))
+            assert((p.Position-up*g.GroundOffset).Magnitude<.001,tostring(p.Position))
+            assert(p.AssemblyLinearVelocity.Magnitude<.001,tostring(p.AssemblyLinearVelocity))
+        "#)
+    }
+
     #[test]
     fn ground_controller_blends_conveyor_traction_by_weight() {
         for (controller, floor, expected) in [(0, 1, 0.), (1, 3, 1.), (1, 0, 4.), (0, 0, 2.)] {
