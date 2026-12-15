@@ -308,12 +308,19 @@ pub(super) fn pin(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly
 // A single pass is exact for an isolated joint. With a chain the last
 // projection can separate a joint solved earlier. Revisit just those
 // sockets; never repeat motors, friction budgets, or limit bounces.
-pub(super) fn linked(joints: &[MechanicalConstraintSpec]) -> Vec<usize> {
+pub(super) fn linked(joints: &[MechanicalConstraintSpec], body_count: usize) -> Vec<usize> {
     let mut out = Vec::new();
     if joints.len() < 2 {
         return out;
     }
-    let mut counts = [0u8; MAX_SIMULATED_ASSEMBLIES];
+    let mut inline = [0u8; MAX_SIMULATED_ASSEMBLIES];
+    let mut overflow;
+    let counts = if body_count <= inline.len() {
+        &mut inline[..body_count]
+    } else {
+        overflow = vec![0u8; body_count];
+        overflow.as_mut_slice()
+    };
     let ends = |mc: &MechanicalConstraintSpec| [mc.ep0.body(), mc.ep1.body()].into_iter().flatten();
     for mc in joints {
         if matches!(mc.kind, ConstraintKind::Socket(_)) {

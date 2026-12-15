@@ -25,6 +25,7 @@ pub(super) fn deep_enough(state: i32, fraction: f64) -> bool {
 pub(super) struct Water<'a> {
     terrain: &'a str,
     resting: [u64; MAX_SIMULATED_ASSEMBLIES.div_ceil(64)],
+    extra_resting: Vec<u64>,
     // Read shape and mesh volume only on the first wet substep. A single
     // scratch array spans all bodies and is never stored in the world.
     volumes: Vec<f64>,
@@ -37,12 +38,22 @@ impl<'a> Water<'a> {
         Some(Self {
             terrain,
             resting: [0; MAX_SIMULATED_ASSEMBLIES.div_ceil(64)],
+            extra_resting: Vec::new(),
             volumes: Vec::new(),
         })
     }
 
     pub(super) fn support(&self, index: usize) -> Option<&str> {
-        (self.resting[index / 64] & (1 << (index % 64)) != 0).then_some(self.terrain)
+        let word = index / 64;
+        let bits = self.resting.get(word).unwrap_or_else(|| &self.extra_resting[word - self.resting.len()]);
+        (bits & (1 << (index % 64)) != 0).then_some(self.terrain)
+    }
+
+    fn mark_resting(&mut self, index: usize) {
+        let word = index / 64;
+        let inline = self.resting.len();
+        let bits = self.resting.get_mut(word).unwrap_or_else(|| &mut self.extra_resting[word - inline]);
+        *bits |= 1 << (index % 64);
     }
 
     pub(super) fn depth(&self, ctx: &world::WorldRef, pos: [f64; 3], half: [f64; 3]) -> f64 {
@@ -72,6 +83,8 @@ impl<'a> Water<'a> {
     ) {
         let mut i = 0;
         self.resting.fill(0);
+        self.extra_resting.clear();
+        self.extra_resting.resize(bodies.len().div_ceil(64).saturating_sub(self.resting.len()), 0);
         for (index, body) in bodies.iter_mut().enumerate() {
             if body.humanoid_id.is_some() {
                 if let Some(gait) = &mut body.walk {
@@ -80,7 +93,7 @@ impl<'a> Water<'a> {
                         // Same terrain support journal as a buoy. Movement
                         // and a pending goal still keep the controller awake.
                         if gait.resting_in_water() {
-                            self.resting[index / 64] |= 1 << (index % 64);
+                            self.mark_resting(index);
                         }
                     }
                 }
@@ -123,7 +136,7 @@ impl<'a> Water<'a> {
                     && (1. - displaced / body.mass).abs() < 0.0002
                     && moment[0].abs() + moment[2].abs() < 1.0e-6 * displaced
                 {
-                    self.resting[index / 64] |= 1 << (index % 64);
+                    self.mark_resting(index);
                 }
             }
         }

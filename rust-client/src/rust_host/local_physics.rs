@@ -95,7 +95,9 @@ const MAX_SUBSTEP_DT: f64 = 1.0 / 60.0;
 // without silently discarding time or enlarging the integrator's timestep.
 const MAX_EXPLICIT_SUBSTEPS: usize = 60 * 60;
 const MAX_SIMULATED_ASSEMBLIES: usize = 512;
+const MAX_EXPLICIT_PARTS: usize = 4096;
 const MAX_EXPLICIT_BODY_STEPS: usize = MAX_SIMULATED_ASSEMBLIES * 120;
+const MAX_EXPLICIT_PAIR_WORK: usize = MAX_EXPLICIT_BODY_STEPS * MAX_SIMULATED_ASSEMBLIES;
 
 fn substep_count(dt: f64) -> usize {
     ((dt / MAX_SUBSTEP_DT).ceil() as usize).max(1)
@@ -961,7 +963,7 @@ fn step_physics_method(
         None | Some(Value::Nil) => None,
         Some(Value::Table(tbl)) => {
             let len = tbl.raw_len();
-            if len > 4_096 {
+            if len > MAX_EXPLICIT_PARTS {
                 return Err(err("StepPhysics parts table exceeds 4096 entries"));
             }
             let mut ids = HashSet::with_capacity(len);
@@ -990,20 +992,29 @@ fn step_physics_method(
     if steps > MAX_EXPLICIT_SUBSTEPS {
         return Err(err("StepPhysics exceeds the 60 second simulation limit"));
     }
-    if steps > MAX_EXPLICIT_BODY_STEPS / MAX_SIMULATED_ASSEMBLIES {
+    // Trade the unused substeps of a short request for more bodies, while
+    // bounding both integration work and worst-case pair comparisons.
+    let limit = MAX_EXPLICIT_PARTS.min(MAX_EXPLICIT_BODY_STEPS / steps)
+        .min((MAX_EXPLICIT_PAIR_WORK / steps).isqrt());
+    let state_ref = ensure_state(lua);
+    if filter_parts.as_ref().map_or_else(|| ctx.borrow().nodes.len(), HashSet::len) > limit {
         // Validate before advancing motors or the workspace clock. Each
         // selected unanchored part can start at most one assembly.
-        let w = ctx.borrow();
-        let candidate = |id: &str| {
-            in_world_root(&w, id, root_id)
-                && matches!(world::get_property_from_world(&w, id, "Anchored"), Ok(Json::Bool(false)))
-        };
-        let limit = MAX_EXPLICIT_BODY_STEPS / steps;
+        let candidate = |id: &str| read_bool(ctx, id, "Anchored") == Some(false);
         let count = if let Some(parts) = &filter_parts {
-            parts.iter().filter(|id| candidate(id)).take(limit + 1).count()
+            let w = ctx.borrow();
+            parts.iter().filter(|id| in_world_root(&w, id, root_id) && candidate(id))
+                .take(limit + 1).count()
         } else {
-            w.nodes.matching_class_ids(|c| matches!(scan_role(c), ScanRole::Part))
-                .filter(|id| candidate(id)).take(limit + 1).count()
+            state_ref.borrow_mut().ensure_world(ctx);
+            let scan = workspace_scan(ctx, &state_ref, root_id);
+            if scan.parts.len() <= limit {
+                scan.parts.len()
+            } else {
+                // Reuse the solver's dynamic index, including on repeated
+                // short calls in maps with many thousands of anchored parts.
+                sample_scene(ctx, &scan, &mut state_ref.borrow_mut()).dynamic.len()
+            }
         };
         if count > limit {
             return Err(err("StepPhysics exceeds the simulation work limit; use shorter steps or fewer parts"));
@@ -1016,7 +1027,6 @@ fn step_physics_method(
         )?;
         crate::rust_host::movement::flush_joint_poses(lua, ctx)?;
     }
-    let state_ref = ensure_state(lua);
     {
         let mut st = state_ref.borrow_mut();
         prepare_commands(ctx, &mut st);
@@ -2763,14 +2773,15 @@ fn run_simulation(
     let mut nearby = physics_walk::Nearby::default();
     let surface_rows = state_rc.borrow().surfaces.rows.clone();
     let mut visited_members = HashSet::<String>::new();
+    let assembly_limit = if explicit_call { MAX_EXPLICIT_PARTS } else { MAX_SIMULATED_ASSEMBLIES };
     let mut assemblies = if graph.incident.is_empty() {
-        Vec::with_capacity(unanchored_candidates.len().min(MAX_SIMULATED_ASSEMBLIES))
+        Vec::with_capacity(unanchored_candidates.len().min(assembly_limit))
     } else {
         Vec::new()
     };
 
     for &cand_id in &unanchored_candidates {
-        if assemblies.len() >= MAX_SIMULATED_ASSEMBLIES {
+        if assemblies.len() >= assembly_limit {
             break;
         }
         if visited_members.contains(cand_id) {
@@ -3186,7 +3197,7 @@ fn run_simulation(
 
     let atmosphere = air::Air::simulation(ctx, world_root_id);
     let colliders = Colliders { scene: &scene, frozen, terrain: &terrain.cells, terrain_triggers: terrain.has_triggers };
-    let linked_sockets = physics_socket::linked(&mech_constraints);
+    let linked_sockets = physics_socket::linked(&mech_constraints, assemblies.len());
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
     let substeps = substep_count(dt);
     let h = dt / (substeps as f64);

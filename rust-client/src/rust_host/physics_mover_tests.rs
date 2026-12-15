@@ -35,6 +35,38 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn manual_step_reaches_late_bodies_with_water_and_socket_chains() {
+    run(r#"
+        workspace.Terrain:FillBlock(CFrame.new(0,8,0),v(4,4,4),Enum.Material.Water)
+        local parts = {}
+        for i=1,520 do
+            local q = body(i*5)
+            q.CanTouch = false
+            q.AssemblyLinearVelocity = v(6,0,0)
+            parts[i] = q
+        end
+        for i=518,519 do
+            local c = Instance.new("BallSocketConstraint",workspace)
+            c.Attachment0 = parts[i].Attachment
+            c.Attachment1 = parts[i+1].Attachment
+        end
+        for _,selection in {parts,false} do
+            local ok,msg = pcall(function() workspace:StepPhysics(2,selection or nil) end)
+            assert(not ok and string.find(msg,"work limit"),tostring(msg))
+            near(parts[1].Position,v(5,50,0),"partial step")
+            near(parts[520].Position,v(2600,50,0),"partial socket step")
+        end
+        workspace:StepPhysics(1/60,parts)
+        for i=1,517 do
+            near(parts[i].Position,v(i*5+.1,50,0),"filtered body "..i)
+        end
+        assert((parts[518].Position-parts[520].Position).Magnitude < .01,"late sockets")
+        workspace:StepPhysics(1/60)
+        near(parts[517].Position,v(2585.2,50,0),"unfiltered body")
+    "#);
+}
+
+#[test]
 fn long_steps_check_work_before_mutation_and_only_charge_selected_bodies() {
     run(r#"
         p.AssemblyLinearVelocity = v(1,0,0)
