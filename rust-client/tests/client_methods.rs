@@ -40,6 +40,18 @@ fn run(vm: &mut Runtime, source: &str) -> Value {
     call(vm, json!({"op":"execute","source":source,"timeout_ms":500}))
 }
 
+// execute can return while the script is still waiting on a later frame.
+fn run_to_completion(vm: &mut Runtime, source: &str) {
+    run(vm, &format!("_G.finishedChecks=false\n{source}\n_G.finishedChecks=true"));
+    for _ in 0..32 {
+        if run(vm, "return _G.finishedChecks") == json!([true]) {
+            return;
+        }
+        call(vm, json!({"op":"poll","timeout_ms":100}));
+    }
+    panic!("script did not reach the end of its assertions");
+}
+
 struct Records(u32);
 
 #[test]
@@ -1531,7 +1543,7 @@ fn decal_layers_use_host_pixels_and_preserve_maps_on_failure() {
     initial["client_api"]["assetVersionHistory"] = json!({"11":{"2":77}});
     initial["client_api"]["imageVersions"] = json!({"77":{"Width":1,"Height":1,"RgbaBase64":"AAD/gA=="}});
     let mut vm = Runtime::new(initial,32).unwrap();
-    run(&mut vm,r#"
+    run_to_completion(&mut vm,r#"
         local a=game:GetService("AssetService")
         local red,blue=Content.fromAssetId(11),Content.fromUri("rbxassetid://11?version=2")
         local function bytes(map)
@@ -1569,7 +1581,7 @@ fn editable_image_uri_resolves_independent_bounded_host_pixels() {
         "imageVersions":{"99":{"Width":1,"Height":1,"RgbaBase64":"AAD//w=="},
             "101":{"Width":1,"Height":1,"RgbaBase64":"/wAA/w=="}}
     }))))).unwrap();
-    run(&mut vm,r#"
+    run_to_completion(&mut vm,r#"
         local a=game:GetService("AssetService")
         local function image(uri) return a:CreateEditableImageAsync(Content.fromUri(uri)) end
         local function bytes(im) return buffer.tostring(im:ReadPixelsBuffer(Vector2.zero,im.Size)) end
@@ -1611,7 +1623,7 @@ fn package_and_version_records_project_only_matching_asset_fields() {
         },
         "latestVersionUri":{"43":"rbxassetid://43?version=11"}
     }))))).unwrap();
-    run(&mut vm,r#"
+    run_to_completion(&mut vm,r#"
         local assets=game:GetService("AssetService")
         local insert=game:GetService("InsertService")
         local ids=assets:GetAssetIdsForPackageAsync(7)
@@ -1862,7 +1874,7 @@ fn insert_service_reads_archived_sets_without_granting_asset_access() {
                                 "8":{"AssetId":88,"Name":"Wrong"}}},
         "modelAssets":{"7":false}
     }))))).unwrap();
-    run(&mut vm,r#"
+    run_to_completion(&mut vm,r#"
         local s=game:GetService("InsertService")
         local base=s:GetBaseSets()[1]
         assert(base.AssetSetId=="11" and base.CategoryId=="11" and not base.Private)
@@ -1883,7 +1895,7 @@ fn insert_service_reads_archived_sets_without_granting_asset_access() {
     "#);
     vm.patch_client_data(json!({"userCategories":{"4":[]},"baseCategories":[],
         "assetCollections":{"12":[]},"userSets":{"4":[{"AssetSetId":1,"CategoryId":2}]}})).unwrap();
-    run(&mut vm,r#"
+    run_to_completion(&mut vm,r#"
         local s=game.InsertService
         assert(#s:GetUserCategories(4)==0 and #s:GetBaseCategories()==0 and #s:GetCollection(12)==0)
         assert(not pcall(s.GetUserSets,s,4))
@@ -3007,7 +3019,7 @@ fn provider_resolves_media_events_and_read_only_service_queries() {
     });
     vm.set_client_data_provider(Some(Box::new(LocalCatalog(data))))
         .unwrap();
-    run(
+    run_to_completion(
         &mut vm,
         r#"
         local p=game.Players.LocalPlayer

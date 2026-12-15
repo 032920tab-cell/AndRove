@@ -1,26 +1,33 @@
 local _,set,_,_,_,read=...
 local M={}
+local function pause()
+    if task and coroutine.isyieldable() then task.wait() end
+end
 local maps={"ColorMap","RoughnessMap","MetalnessMap","NormalMap"}
 local function decal(service,class,content)
     local fields={}
-    local resolved={}
     for _,key in maps do
         local v=content[key]
         if v~=nil then
-            if typeof(v)=="Content" and v.Uri then
-                local uri=v.Uri
-                if not resolved[uri] then
-                    local image=assert(service:CreateEditableImageAsync(v),"Image memory exhausted")
-                    resolved[uri]=Content.fromObject(image)
-                end
-                v=resolved[uri]
-            end
-            assert(typeof(v)=="Content" and v.Object and v.Object:IsA("EditableImage"),"Expected EditableImage content for "..key)
-            local _=v.Object.Size
+            assert(typeof(v)=="Content" and (v.Uri or (v.Object and v.Object:IsA("EditableImage"))),"Expected EditableImage content for "..key)
             fields[key.."Content"]=v
         end
     end
     assert(next(fields),"At least one image map is required")
+    pause()
+    local resolved={}
+    for name,v in fields do
+        if v.Uri then
+            local uri=v.Uri
+            if not resolved[uri] then
+                local image=assert(service:CreateEditableImageAsync(v),"Image memory exhausted")
+                resolved[uri]=Content.fromObject(image)
+            end
+            v=resolved[uri]
+            fields[name]=v
+        end
+        local _=v.Object.Size
+    end
     local d=Instance.new(class)
     for name,value in fields do d[name]=value end
     return d
@@ -51,6 +58,7 @@ end
 
 -- The old sets service no longer exists. Only use archived public rows.
 local function archive(topic,key,fallback)
+    pause()
     local rows=read(topic,key)
     if rows==nil and fallback then rows=read(fallback,key) end
     if rows==nil then return {} end
@@ -140,12 +148,15 @@ local function historicalVersion(asset,number)
     return id(versionId)
 end
 function M.GetLatestAssetVersionAsync(_,asset)
-    local versionId=version(id(asset))
+    id(asset)
+    pause()
+    local versionId=version(asset)
     return id(assert(versionId,"No version available for this asset"))
 end
 function M.GetLatestVersionUriAsync(_,asset)
     assert(typeof(asset)=="Content","Expected content")
     local n=assetUri(asset.Uri)
+    pause()
     local pinned=latestPin(n)
     if pinned==nil then
         local _,number=version(n)
@@ -166,7 +177,9 @@ local function admitted(original)
     return original
 end
 local function load(topic,n)
-    local original=read(topic,id(n))
+    id(n)
+    pause()
+    local original=read(topic,n)
     -- Only an absent direct entry may fall back. Version numbers in
     -- pinned URIs are not version IDs.
     if original==nil and topic=="modelAssets" then
@@ -235,6 +248,7 @@ function M.meshContent(uri)
     return meshSource(uri).MeshContent
 end
 function M.CreateMeshPartAsync(_,uri,collision,render)
+    pause()
     local source=meshSource(uri)
     local part=Instance.new("MeshPart")
     part:ApplyMesh(source)

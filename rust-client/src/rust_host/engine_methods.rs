@@ -373,10 +373,24 @@ pub(super) fn install(ctx: &WorldRef) {
             ],
         )],
     );
+    const ASSETS: &str = include_str!("asset_operations.luau");
+    for name in ["CreateDecalAsync", "CreateTextureAsync", "GetLatestVersionUriAsync", "LoadAssetAsync"] {
+        world::register_class_keyed_getter(ctx, "AssetService", name, |lua, ctx, _, key| {
+            yielding(lua, ctx, "AssetService", key, library(lua, ctx, "Rove.AssetOperations", ASSETS)?)
+        });
+    }
+    for name in [
+        "GetBaseCategories", "GetBaseSets", "GetUserCategories", "GetUserSets", "GetCollection",
+        "GetLatestAssetVersionAsync", "LoadAsset", "loadAsset", "LoadAssetVersion", "CreateMeshPartAsync",
+    ] {
+        world::register_class_keyed_getter(ctx, "InsertService", name, |lua, ctx, _, key| {
+            yielding(lua, ctx, "InsertService", key, library(lua, ctx, "Rove.AssetOperations", ASSETS)?)
+        });
+    }
     local_methods(
         ctx,
         "Rove.AssetOperations",
-        include_str!("asset_operations.luau"),
+        ASSETS,
         &[
             ("Player", &["LoadCharacterAppearance"]),
             (
@@ -384,10 +398,6 @@ pub(super) fn install(ctx: &WorldRef) {
                 &[
                     "CreateAssetAsync",
                     "CreateAssetVersionAsync",
-                    "CreateDecalAsync",
-                    "CreateTextureAsync",
-                    "GetLatestVersionUriAsync",
-                    "LoadAssetAsync",
                 ],
             ),
             (
@@ -395,17 +405,7 @@ pub(super) fn install(ctx: &WorldRef) {
                 &[
                     "ApproveAssetId",
                     "ApproveAssetVersionId",
-                    "GetBaseCategories",
-                    "GetBaseSets",
-                    "GetUserCategories",
-                    "GetUserSets",
-                    "GetCollection",
                     "Insert",
-                    "GetLatestAssetVersionAsync",
-                    "LoadAsset",
-                    "loadAsset",
-                    "LoadAssetVersion",
-                    "CreateMeshPartAsync",
                 ],
             ),
         ],

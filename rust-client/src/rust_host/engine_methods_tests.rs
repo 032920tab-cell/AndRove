@@ -1067,6 +1067,66 @@ fn explicit_asset_pins_round_trip_without_relabeling_older_versions() -> Result<
 }
 
 #[test]
+fn asset_requests_suspend_before_host_reads_and_capture_map_inputs() -> Result<()> {
+    let (lua, w) = setup()?;
+    let sched = scheduler_for(&lua)?;
+    lua.load(r#"
+        local s=game:GetService("InsertService")
+        source=Instance.new("Part")
+        source.Name="Template"
+        original=Content.fromObject(assets:CreateEditableImage({Size=v(1,1)}))
+        local maps={ColorMap=original}
+        results={}
+        local calls={
+            function() return s:GetLatestAssetVersionAsync(30) end,
+            function() return assets:GetLatestVersionUriAsync(Content.fromAssetId(30)) end,
+            function() return assets:LoadAssetAsync(30) end,
+            function() return s:LoadAsset(30) end,
+            function() return s:loadAsset(30) end,
+            function() return s:LoadAssetVersion(123) end,
+            function() return assets:CreateDecalAsync(maps) end,
+            function() return assets:CreateTextureAsync(maps) end,
+            function() return s:GetBaseSets() end,
+            function() return s:GetBaseCategories() end,
+            function() return s:GetUserSets(1) end,
+            function() return s:GetUserCategories(1) end,
+            function() return s:GetCollection(1) end,
+            function() return pcall(s.CreateMeshPartAsync,s,"rbxassetid://30",Enum.CollisionFidelity.Box,Enum.RenderFidelity.Performance) end
+        }
+        for i,call in calls do
+            task.spawn(function() results[i]=call() end)
+        end
+        table.clear(maps)
+        task.spawn(function()
+            assert(not pcall(s.LoadAsset,assets,30))
+            assert(not pcall(s.LoadAsset,s,-1))
+            checked=true
+        end)
+        assert(checked and not next(results))
+    "#).exec()?;
+    let id = super::world::instance_id(&lua.globals().get::<mlua::Value>("source")?).unwrap();
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({
+        "assetVersions":{"30":{"AssetVersionId":123,"VersionNumber":5}},
+        "modelVersions":{"123":{"$ref":id}},
+        "baseSets":[{"AssetSetId":7}]
+    });
+    tick(&lua, &sched);
+    lua.load(r#"
+        assert(results[1]==123 and results[2].Uri=="rbxassetid://30?version=5")
+        local seen={[source]=true}
+        for i=3,6 do
+            local copy=results[i].Template
+            assert(not seen[copy])
+            seen[copy]=true
+        end
+        assert(results[7].ColorMapContent==original and results[8].ColorMapContent==original)
+        assert(results[9][1].AssetSetId=="7" and results[10][1].CategoryId=="7")
+        for i=11,13 do assert(#results[i]==0) end
+        assert(results[14]==false)
+    "#).exec()
+}
+
+#[test]
 fn versioned_asset_templates_are_cloned_and_can_create_mesh_parts() -> Result<()> {
     let (lua, w) = setup()?;
     lua.load(
