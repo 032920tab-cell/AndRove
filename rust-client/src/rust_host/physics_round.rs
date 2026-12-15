@@ -1688,7 +1688,10 @@ fn convex_boundary(mut points: Vec<[f64; 3]>) -> Vec<[f64; 3]> {
     hull
 }
 
-pub(super) fn welded_ledge(
+// True means the contact was resolved, including a balanced support.
+// Falling through to the centroid impulse in that case would tip a
+// level assembly whenever its feet have unequal areas.
+pub(super) fn welded_support(
     ctx: &world::WorldRef, body: &mut SimulatedAssembly, colliders: Colliders<'_>,
     surfaces: &[SurfaceProps], load: f64, patches: impl Iterator<Item = (usize, usize, f64)>,
 ) -> bool {
@@ -1697,7 +1700,8 @@ pub(super) fn welded_ledge(
     { return false; }
     let mut points = Vec::new();
     let mut friction = None;
-    let mut height = 0.;
+    let mut mixed = false;
+    let mut height: f64 = 0.;
     for (member, index, area) in patches {
         let floor = colliders.get(index);
         let piece = precise::piece(body, member);
@@ -1705,20 +1709,26 @@ pub(super) fn welded_ledge(
         let Some(tile) = precise::posed(ctx, &floor.id, floor.shape, floor.bounds) else { return false };
         if tile.shape != 1 { return false; }
         let h = body.center()[1] - tile.position[1] - world_extents(&tile.rotation, scale3(tile.size, 0.5))[1];
-        if h <= 0. { return false; }
+        if h <= 0. || (height > 0. && (h - height).abs() > 1e-6) { return false; }
         let motion = summaries::Motion::fixed(ctx, floor);
         if motion.angular != [0.; 3] || motion.at(tile.position) != [0.; 3] { return false; }
         let props = read_surface_props(ctx, &body.members[member].id);
         let (mu, bounce) = combine_surface_props(props, floor.surface(surfaces));
-        if contact_restitution(load, bounce) != 0. || friction.is_some_and(|f| f != mu) {
-            return false;
-        }
+        if contact_restitution(load, bounce) != 0. { return false; }
+        mixed |= friction.is_some_and(|f| f != mu);
         friction = Some(mu);
         height = h;
         if !box_contact::floor_points(body, &piece, &tile, &mut points) { return false; }
     }
     let boundary = convex_boundary(points);
-    solve_ledge(body, [0.; 3], Some(&boundary), load, friction.unwrap_or_default(), height)
+    if boundary.len() < 4 { return false; }
+    // With the center supported there is no tangential impulse, even
+    // if the feet have different friction coefficients.
+    if boundary.windows(2).all(|pair| cross3(pair[0], pair[1])[1] <= 0.) {
+        body.lin_vel[1] = 0.;
+        return true;
+    }
+    !mixed && solve_ledge(body, [0.; 3], Some(&boundary), load, friction.unwrap_or_default(), height)
 }
 
 fn vertical_box_support(
@@ -1735,8 +1745,12 @@ fn vertical_box_support(
             .filter_map(|(i, m)| m.can_collide.then_some(i)).collect();
         let patches = std::iter::once(&first).chain(ties)
             .map(|&(ordinal, index, face)| (members[ordinal], index, face.area));
-        if !welded_ledge(ctx, body, colliders, surfaces, -vy, patches) { return false; }
-        body.grounded = false;
+        if !welded_support(ctx, body, colliders, surfaces, -vy, patches) { return false; }
+        body.grounded = body.lin_vel[1] == 0.;
+        body.floor_index = Some(first.1);
+        body.other_supports = (!ties.is_empty()).then(|| {
+            ties.iter().map(|&(_, i, _)| colliders.get(i).id.clone()).collect()
+        });
         return true;
     }
     if body.shape != 1 || body.local_mesh.is_some()

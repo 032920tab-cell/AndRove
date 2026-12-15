@@ -35,6 +35,38 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn welded_feet_balance_across_unequal_rotated_supports() {
+    run(r#"
+        workspace.Gravity=120
+        for _,angle in {.57,-1.12,0} do
+            local rot=CFrame.Angles(0,angle,0)
+            local left,right=body(-2),body(2)
+            local a,b=body(-2),body(2)
+            left.Anchored,right.Anchored=true,true
+            left.CanCollide,right.CanCollide=true,true
+            left.CFrame=rot*CFrame.new(-2,48,0)
+            right.CFrame=rot*CFrame.new(3.5,48,0)
+            if angle<0 then right.CustomPhysicalProperties=PhysicalProperties.new(1,.7,0) end
+            a.CanCollide,b.CanCollide=true,true
+            a.CFrame=rot*CFrame.new(-2,50,0)
+            b.CFrame=rot*CFrame.new(2,50,0)
+            local weld=Instance.new("WeldConstraint",a)
+            weld.Part0,weld.Part1=a,b
+            -- Unequal contact areas must not dictate the load split.
+            for _=1,3 do step() end
+            near(a.AssemblyAngularVelocity,Vector3.zero,"balanced spin")
+            near(b.AssemblyLinearVelocity,Vector3.zero,"balanced motion")
+            right:Destroy()
+            step()
+            assert((rot:VectorToObjectSpace(a.AssemblyAngularVelocity)).Z<-.01,"lost support")
+            a:Destroy()
+            b:Destroy()
+            left:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn welded_load_tips_about_the_support_independent_of_root() {
     run(r#"
         workspace.Gravity=120
