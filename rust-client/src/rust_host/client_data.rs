@@ -804,7 +804,10 @@ impl Runtime {
     }
 
     /// Owner-thread update without a replication delta. Replace whole topics
-    /// atomically; null removes a topic and allows provider fallback again.
+    /// including optional `serverTime` (estimated server Unix seconds at
+    /// receipt). Supply it in the initial snapshot for an immediate anchor;
+    /// later corrections are rate limited. Null cancels pending correction.
+    /// Updates are atomic; null removes a topic and allows provider fallback again.
     /// This is a trusted host operation, never a script command.
     pub fn patch_client_data(&mut self, patch: Value) -> Result<(), String> {
         let Value::Object(patch) = patch else {

@@ -10,6 +10,43 @@
 
 use serde_json::{Map as JsonMap, Value as Json};
 use std::rc::Rc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+// Shared by value with Actor snapshots. Anchor corrections at receipt,
+// never at the first script read (which may come much later).
+#[derive(Clone, Copy)]
+struct ServerClock {
+    at: Instant,
+    epoch: f64,
+    correction: f64,
+}
+
+impl Default for ServerClock {
+    fn default() -> Self {
+        Self {
+            at: Instant::now(),
+            epoch: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64(),
+            correction: 0.,
+        }
+    }
+}
+
+impl ServerClock {
+    fn read(self, now: Instant) -> f64 {
+        let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
+        let limit = elapsed * 0.006;
+        self.epoch + (elapsed + self.correction.clamp(-limit, limit))
+    }
+
+    fn update(&mut self, value: &Json, now: Instant, initial: bool) {
+        let sample = value.as_f64().filter(|s| (0.0..253402300800.).contains(s));
+        if sample.is_none() && !value.is_null() { return; }
+        let current = self.read(now);
+        self.at = now;
+        self.epoch = if initial { sample.unwrap_or(current) } else { current };
+        self.correction = sample.map_or(0., |s| s - self.epoch);
+    }
+}
 
 static NULL: Json = Json::Null;
 
@@ -23,6 +60,7 @@ fn next_generation() -> u64 {
 
 #[derive(Clone, Default)]
 pub struct SnapshotMeta {
+    server_clock: ServerClock,
     small: JsonMap<String, Json>,
     large: Rc<JsonMap<String, Json>>,
     /// `class_event_signatures`, kept compact (see `EventSignatures`); while set,
@@ -158,6 +196,10 @@ pub(super) fn large_value(value: &Json) -> bool {
 }
 
 impl SnapshotMeta {
+    pub(crate) fn server_time(&self) -> f64 {
+        self.server_clock.read(Instant::now())
+    }
+
     pub(crate) fn invalidate_media(&mut self) {
         self.generation = next_generation();
         self.client_api_revision = self.generation;
@@ -165,6 +207,9 @@ impl SnapshotMeta {
     }
 
     pub(crate) fn patch_client_data(&mut self, patch: JsonMap<String, Json>) {
+        if let Some(sample) = patch.get("serverTime") {
+            self.server_clock.update(sample, Instant::now(), false);
+        }
         let keep_profiles = (!patch.contains_key("userInfo")).then(|| self.profile_index.clone());
         let media = patch.contains_key("speech") || patch.contains_key("video");
         let previous = self.client_api_revision;
@@ -194,6 +239,9 @@ impl SnapshotMeta {
 
     pub fn from_map(map: JsonMap<String, Json>) -> Self {
         let mut meta = Self::default();
+        if let Some(sample) = map.get(CLIENT_API).and_then(|api| api.get("serverTime")) {
+            meta.server_clock.update(sample, Instant::now(), true);
+        }
         for (key, value) in map {
             meta.insert(key, value);
         }
@@ -378,6 +426,7 @@ impl SnapshotMeta {
             return;
         }
         self.generation = other.generation;
+        self.server_clock = other.server_clock;
         self.client_api_revision = other.client_api_revision;
         self.lookup_revision = other.lookup_revision;
         self.profile_index = other.profile_index.clone();
@@ -426,6 +475,39 @@ impl std::fmt::Debug for SnapshotMeta {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn server_clock_slews_both_ways_and_stops_at_target() {
+        use std::time::Duration;
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut clock = ServerClock::default();
+        clock.update(&json!(1000.), start, true);
+        clock.update(&json!(1001.03), at(1), false);
+        assert_eq!(clock.read(at(1)), 1001.);
+        assert!((clock.read(at(3)) - 1003.012).abs() < 1e-9);
+        assert!((clock.read(at(10)) - 1010.03).abs() < 1e-9);
+        clock.update(&json!(900), at(10), false);
+        clock.update(&json!("bad"), at(11), false);
+        assert!((clock.read(at(20)) - 1019.97).abs() < 1e-9);
+        clock.update(&Json::Null, at(20), false);
+        assert!((clock.read(at(30)) - 1029.97).abs() < 1e-9);
+    }
+
+    #[test]
+    fn server_clock_sync_preserves_sample_age_across_unrelated_updates() {
+        let mut root = SnapshotMeta::from_map(JsonMap::from_iter([
+            (CLIENT_API.into(), json!({"serverTime":1700000000.5})),
+        ]));
+        let mut actor = root.clone();
+        root.patch_client_data(JsonMap::from_iter([("serverTime".into(), json!(1700000100))]));
+        let anchor = root.server_clock.at;
+        root.patch_client_data(JsonMap::from_iter([("items".into(), json!({}))]));
+        actor.sync_from(&root);
+        assert_eq!(actor.server_clock.at, anchor);
+        assert!(actor.server_clock.correction > 90.);
+        assert_eq!(actor.server_clock.read(anchor), root.server_clock.read(anchor));
+    }
 
     fn big() -> Json {
         Json::Object((0..20).map(|i| (format!("C{i}"), json!({"E":[i]}))).collect())

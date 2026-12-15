@@ -246,20 +246,13 @@ type TeleportServiceStates =
 
 struct WorkspaceRuntimeState {
     base_instant: Instant,
-    base_epoch_secs: f64,
-    last_server_time: f64,
     fps_getter: Option<mlua::Function>,
 }
 
 impl WorkspaceRuntimeState {
     fn new(fps_getter: Option<mlua::Function>) -> Self {
-        let base_epoch_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0.0, |d| d.as_secs_f64());
         Self {
             base_instant: Instant::now(),
-            base_epoch_secs,
-            last_server_time: base_epoch_secs,
             fps_getter,
         }
     }
@@ -7135,17 +7128,7 @@ fn workspace_method(
     let mut out = MultiValue::new();
     match method {
         "GetServerTimeNow" => {
-            let now_secs = with_workspace_runtime_state(lua, ctx, |state| {
-                let candidate = state.base_epoch_secs + state.base_instant.elapsed().as_secs_f64();
-                let next = if candidate > state.last_server_time {
-                    candidate
-                } else {
-                    state.last_server_time
-                };
-                state.last_server_time = next;
-                next
-            });
-            out.push_back(Value::Number(now_secs));
+            out.push_back(Value::Number(ctx.borrow().snapshot.server_time()));
         }
         "GetRealPhysicsFPS" => {
             let frame = super::frame_phases::last_frame(lua, ctx);

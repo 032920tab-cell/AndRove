@@ -178,6 +178,27 @@ fn subscription_reads_filter_private_fields_and_follow_host_updates() {
     "#);
 }
 
+#[test]
+fn workspace_clock_uses_session_samples_without_stepping_or_resetting_uptime() {
+    let mut initial = snapshot();
+    initial["client_api"]["serverTime"] = json!(1700000000.25);
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    run(&mut vm, r#"
+        firstStamp=workspace:GetServerTimeNow()
+        assert(firstStamp>=1700000000.25 and firstStamp<1700000005)
+        assert(workspace.DistributedGameTime<5)
+    "#);
+    for patch in [json!({"serverTime":1600000000}), json!({"serverTime":1900000000}),
+                  json!({"region":{"4":"CA"}}), json!({"serverTime":null})] {
+        vm.patch_client_data(patch).unwrap();
+        run(&mut vm, r#"
+            local t=workspace:GetServerTimeNow()
+            assert(t>=firstStamp and t-firstStamp<5)
+            firstStamp=t
+        "#);
+    }
+}
+
 fn policy_record() -> Value {
     json!({
         "UserId":4,"AreAdsAllowed":true,"ArePaidRandomItemsRestricted":true,
