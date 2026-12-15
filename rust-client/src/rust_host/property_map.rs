@@ -388,6 +388,18 @@ impl PropertyMap {
         })
     }
 
+    /// Inspect raw backing storage for accounting, without decoding record
+    /// properties or materializing constructor defaults.
+    pub(super) fn resident_raw(&self, key: &str) -> Option<&Value> {
+        if let Some(Stored::Plain(value)) = self.own.get(key) {
+            return Some(value);
+        }
+        match self.shared.as_deref()? {
+            Shared::Values(fields) => fields.get(key),
+            Shared::Record(base) => base.resident(key),
+        }
+    }
+
     /// `local` values as a map.
     pub fn local_map(&self) -> JsonMap {
         let mut map = self.own_map();

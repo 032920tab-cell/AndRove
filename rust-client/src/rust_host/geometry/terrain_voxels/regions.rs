@@ -7,7 +7,7 @@ use crate::rust_host::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 
-const DATA: &str = "__RoveTerrainSnapshot";
+pub(super) const DATA: &str = "__RoveTerrainSnapshot";
 const HEADER: usize = 6; // three u16 extents
 const RECORD: usize = 13; // three u16 offsets, material i32, occupancy, liquid, custom slot
 const MAX_BYTES: usize = HEADER + RECORD * MAX_TERRAIN_CELLS;

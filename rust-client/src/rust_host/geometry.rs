@@ -5961,9 +5961,49 @@ pub(crate) mod terrain_voxels {
             RefCell::new(HashMap::new());
     }
 
-    // Sparse edits only. Received geometry is backed by scene properties.
+    #[derive(Default)]
+    struct VoxelStorage {
+        bytes: usize,
+        seen: std::collections::HashSet<*const Json>,
+        first: Option<*const Json>,
+    }
+
+    impl VoxelStorage {
+        fn measure(&mut self, class: &str, data: &world::NodeData) {
+            let region = class == "TerrainRegion";
+            let key = if region { regions::DATA } else { "CollisionGeometry" };
+            // A cut keeps the original and an edited copy. Cloned regions
+            // may instead point to the same immutable payload.
+            for value in [data.properties.resident_raw(key), data.local_overrides.get(key)]
+                .into_iter().flatten()
+            {
+                // Most scenes have one grid and no region copies.
+                if let Some(first) = self.first {
+                    if std::ptr::eq(first, value) || !self.seen.insert(value) { continue; }
+                } else {
+                    self.first = Some(value);
+                }
+                if region {
+                    if let Json::String(encoded) = value {
+                        self.bytes += encoded.capacity();
+                    }
+                } else if value.get("kind").and_then(Json::as_str) == Some("voxel_grid") {
+                    for field in ["occupancy", "materials"] {
+                        if let Some(Json::Array(values)) = value.get(field) {
+                            self.bytes += values.capacity() * std::mem::size_of::<Json>();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn storage_bytes(ctx: &WorldRef) -> usize {
-        TERRAIN_STORE.with(|store| {
+        let mut storage = VoxelStorage::default();
+        ctx.borrow().nodes.visit_resident_data(
+            &["Terrain", "TerrainRegion"], &mut storage, VoxelStorage::measure,
+        );
+        storage.bytes + TERRAIN_STORE.with(|store| {
             let guard = store.borrow();
             let Some(entry) = guard.get(&(Rc::as_ptr(ctx) as usize)) else { return 0 };
             if entry.uid != ctx.borrow().uid || !std::ptr::eq(entry.world.as_ptr(), Rc::as_ptr(ctx)) {

@@ -153,6 +153,10 @@ impl RecordBase {
         self.index(key).map(|index| self.at(index))
     }
 
+    pub(super) fn resident(&self, key: &str) -> Option<&Value> {
+        self.decoded_at(self.index(key)?)
+    }
+
     /// The value for `key` without keeping a decoded copy.
     pub fn peek(&self, key: &str) -> Option<std::borrow::Cow<'_, Value>> {
         let index = self.index(key)?;

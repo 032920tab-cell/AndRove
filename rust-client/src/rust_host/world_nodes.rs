@@ -1227,6 +1227,29 @@ impl NodeMap {
         }
         out
     }
+    /// Inspect retained data, including destroyed nodes still held by scripts.
+    /// A plain function cannot reenter the map and expand the borrowed overlay.
+    pub(in crate::rust_host) fn visit_resident_data<T: 'static>(
+        &self,
+        classes: &[&str],
+        state: &mut T,
+        visit: fn(&mut T, &str, &super::NodeData),
+    ) {
+        let mut tracked = self.tracked_classes.borrow_mut();
+        self.track_classes(&mut tracked, classes);
+        for &class in classes {
+            let Some(ids) = tracked.get(class) else { continue };
+            for id in ids {
+                let Some(entry) = self.entry(id) else { continue };
+                if let Some(data) = entry.full_node().and_then(|n| n.data.as_deref())
+                    .or_else(|| entry.overlay_data())
+                {
+                    visit(state, class, data);
+                }
+            }
+        }
+    }
+
     /// Keep only the best matching live ids in scratch storage. The ids in
     /// the returned vector borrow the records, not the RefCell class index.
     /// This lets a bounded preview avoid cloning/sorting an entire class.

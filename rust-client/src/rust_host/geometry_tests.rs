@@ -1687,6 +1687,41 @@ fn terrain_region_limits_cross_axis_expansion_before_copy() -> mlua::Result<()> 
 }
 
 #[test]
+fn terrain_stats_include_backing_grids_edits_and_retained_regions() -> mlua::Result<()> {
+    let (lua, world) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[0,0,0],"cell_size":[4,4,4],
+            "dimensions":[8,1,1],"occupancy":vec![true;8],"materials":vec![896;8]
+        }}
+    })]);
+    lua.load(r#"
+        local stats, t = game:GetService("Stats"), workspace.Terrain
+        local function bytes() return stats:GetMemoryUsageMbForTag(19)*1048576 end
+        local original = bytes()
+        assert(original > 0)
+        t:FillBlock(CFrame.new(2,2,2), Vector3.new(4,4,4), Enum.Material.Sand)
+        local edited = bytes()
+        assert(edited > original)
+        local copy = t:CopyRegion(t.MaxExtents)
+        local payload = bytes() - edited
+        assert(payload > 0)
+        t:Clear()
+        assert(bytes() >= original + payload and bytes() < edited + payload)
+        local retained = bytes()
+        copy:Destroy()
+        assert(bytes() == retained)
+    "#).exec()?;
+    let before = super::terrain_voxels::storage_bytes(&world);
+    let mut w = world.borrow_mut();
+    let ids = w.nodes.class_ids("TerrainRegion");
+    assert_eq!(w.forget_destroyed(&ids), 1);
+    drop(w);
+    assert!(super::terrain_voxels::storage_bytes(&world) < before);
+    Ok(())
+}
+
+#[test]
 fn terrain_region_round_trip_includes_snapshot_and_local_overrides() -> mlua::Result<()> {
     let (lua, _world) = spatial_test_world(vec![json!({
         "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
