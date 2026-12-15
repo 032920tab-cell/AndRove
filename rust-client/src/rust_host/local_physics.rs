@@ -4862,18 +4862,13 @@ fn axis_response(
         let mut n = [0.; 3];
         n[axis] = -speed.signum();
         let patches = std::iter::once(&hit.first).chain(&hit.ties);
-        if patches.clone().any(|p| {
-            read_vec3_prop(ctx, &colliders.get(p.index).id, "AssemblyAngularVelocity")
-                .is_some_and(|spin| len3(cross3(spin, n)) >= 1e-8)
-        }) {
-            body.lin_vel[axis] = speed;
-            if round::oriented_box_support(ctx, body, colliders, surfaces, n,
-                patches.map(|p| (p.member,p.index,p.area))).is_some()
-            {
-                return body.lin_vel[axis] * n[axis] > 1e-8;
-            }
-            body.lin_vel[axis] = 0.;
+        body.lin_vel[axis] = speed;
+        if round::oriented_box_support(ctx, body, colliders, surfaces, n,
+            patches.map(|p| (p.member, p.index, p.area))).is_some()
+        {
+            return body.lin_vel[axis] * n[axis] > 1e-8;
         }
+        body.lin_vel[axis] = 0.;
     }
     if axis == 1 && speed < 0. && body.ang_vel == [0.; 3]
         && (body.compound()

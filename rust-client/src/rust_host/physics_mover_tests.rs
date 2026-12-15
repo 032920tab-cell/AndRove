@@ -208,6 +208,39 @@ fn rotating_overhang_cannot_push_off_empty_space() {
 }
 
 #[test]
+fn unequal_wall_panels_rebound_independently() {
+    run(r#"
+        for i,rot in {CFrame.Angles(0,0,math.pi/2),CFrame.Angles(math.pi,0,0),
+                      CFrame.Angles(.31,.45,.76)} do
+            for _,sign in {-1,1} do
+                local origin=CFrame.new(0,50,0)*rot
+                local a,b=body(0),body(0)
+                local cube=body(0)
+                cube.CFrame=origin*CFrame.new(0,.125,0)
+                cube.CanCollide=true
+                cube.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                if i<=2 then cube.CFrame=CFrame.new(cube.Position) end
+                for side,panel in {[-1]=a,[1]=b} do
+                    panel.Anchored,panel.CanCollide=true,true
+                    panel.CFrame=origin*CFrame.new(side*1.5,-2,0)
+                    if i<=2 then panel.CFrame=CFrame.new(panel.Position) end
+                    panel.CustomPhysicalProperties=PhysicalProperties.new(1,0,if side==sign then 1 else 0)
+                end
+                cube.AssemblyLinearVelocity=rot*v(0,-15,0)
+                step()
+                -- The strong inner and weak outer edges separate at
+                -- 11.25 and 3.75, respectively, across a 1.5 stud span.
+                near(cube.AssemblyLinearVelocity,rot*v(0,8.75,0),"panel rebound")
+                near(cube.AssemblyAngularVelocity,rot*v(0,0,sign*5),"panel roll")
+                cube:Destroy()
+                a:Destroy()
+                b:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
 fn straight_impacts_pick_up_pitch_from_walls_and_ceilings() {
     run(r#"
         for i,rot in {CFrame.Angles(0,0,math.pi/2),CFrame.Angles(math.pi,0,0),

@@ -1545,15 +1545,23 @@ pub(super) fn advance(
                 if !eligible(body, col, bounds, excluded) {
                     continue;
                 }
+                // Rotated panels authored in one plane can land a few
+                // float ulps apart. Don't truncate the next cast at the
+                // first panel before checking whether it shares the face.
+                let margin = if part.shape == 1 && selected.is_some() { 2e-6 } else { 1e-7 };
+                let limit = (best + margin).min(distance);
                 let Some((d, face, depth)) =
-                    precise::fixed_cast(ctx, colliders.scene, body, member, &part, col, dir, best)
+                    precise::fixed_cast(ctx, colliders.scene, body, member, &part, col, dir, limit)
                 else {
                     continue;
                 };
-                if d > best + 1e-7 {
+                let tolerance = if selected.is_some_and(|(_, other, _)| {
+                    other.area > 0. && face.area > 0. && dot3(other.normal, face.normal) > 1. - 1e-12
+                }) { margin } else { 1e-7 };
+                if d > best + tolerance {
                     continue;
                 }
-                let closer = d < best - 1e-7;
+                let closer = d < best - tolerance;
                 hits.consider(member, touch, col, closer);
                 if let Some(frame) = summaries.as_deref_mut() {
                     if closer {
@@ -2006,27 +2014,30 @@ pub(super) fn rotating_face_support(
     let n = normalize3(first.2.normal);
     if first.2.area <= 0. || (!body.compound() && body.shape != 1) { return None; }
     let patches = std::iter::once(&first).chain(ties);
-    if len3(cross3(body.ang_vel, n)) < 1e-8 && !patches.clone().any(|&(_, index, _)| {
-        let col = colliders.get(index);
-        read_vec3_prop(ctx, &col.id, "AssemblyAngularVelocity")
-            .is_some_and(|spin| len3(cross3(spin, n)) >= 1e-8)
-    }) { return None; }
     // Swept casts number only collidable members; axis casts already
     // supply the member index including non-colliding welded parts.
     let members: Vec<_> = body.members.iter().enumerate()
         .filter_map(|(i, m)| m.can_collide.then_some(i)).collect();
-    let patches = patches.map(|&(ordinal,index,face)| {
-        (members.get(ordinal).copied().unwrap_or(ordinal),index,face.area)
+    let patches = patches.map(|&(ordinal, index, face)| {
+        (members.get(ordinal).copied().unwrap_or(ordinal), index, face.area)
     });
     oriented_box_support(ctx, body, colliders, surfaces, n, patches)
 }
 
 pub(super) fn oriented_box_support(
     ctx: &world::WorldRef, body: &mut SimulatedAssembly, colliders: Colliders<'_>,
-    surfaces: &[SurfaceProps], n: [f64;3], patches: impl Iterator<Item=(usize,usize,f64)>,
+    surfaces: &[SurfaceProps], n: [f64; 3], patches: impl Iterator<Item = (usize, usize, f64)>,
 ) -> Option<Support> {
     if body.horizontal_drive || body.local_mesh.is_some() || body.humanoid_id.is_some()
     { return None; }
+    let mut patches = patches.peekable();
+    let first = patches.next()?;
+    let tilting = len3(cross3(body.ang_vel, n)) >= 1e-8;
+    if !tilting && patches.peek().is_none() {
+        let col = colliders.get(first.1);
+        let spin = read_vec3_prop(ctx, &col.id, "AssemblyAngularVelocity")?;
+        if len3(cross3(spin, n)) < 1e-8 { return None; }
+    }
     let seed = if n[0].abs() < 0.8 { [1.,0.,0.] } else { [0.,0.,1.] };
     let z = normalize3(cross3(seed, n));
     let x = cross3(n, z);
@@ -2034,7 +2045,7 @@ pub(super) fn oriented_box_support(
     let linear = mul_mat_vec(&local, body.lin_vel);
     let center = body.center();
     let mut contacts = Vec::new();
-    for (member, index, area) in patches {
+    for (member, index, area) in std::iter::once(first).chain(patches) {
         let col = colliders.get(index);
         if area <= 0. || col.shape & precise::MESH != 0 { return None; }
         let piece = precise::piece(body, member);
@@ -2049,6 +2060,10 @@ pub(super) fn oriented_box_support(
             target[1] = (target[1] + approach * contact_restitution(approach, bounce)).max(0.);
             contacts.push((mul_mat_vec(&local, arm), mu, target));
         }) { return None; }
+    }
+    // Preserve the shared friction and twist budget for uniform panels.
+    if !tilting && contacts.iter().all(|c| (c.2[1] - contacts[0].2[1]).abs() < 1e-8) {
+        return None;
     }
     contacts.sort_unstable_by(|a,b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     contacts.dedup();

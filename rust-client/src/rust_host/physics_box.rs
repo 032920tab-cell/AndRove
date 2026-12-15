@@ -203,7 +203,7 @@ fn hull_support_uses_face_boundaries_not_vertex_order() {
     }
 }
 
-fn clipped_face(reference: &BoxPose, k: usize, incident: &BoxPose, outward: V) -> (V, [V; 10], usize) {
+fn clipped_face(reference: &BoxPose, k: usize, incident: &BoxPose, outward: V, margin: f64) -> (V, [V; 10], usize) {
     let origin = add3(reference.center, scale3(outward, reference.half[k]));
     let facing = |i: usize| dot3(incident.axes[i], outward).abs();
     let mut j = 0;
@@ -246,9 +246,9 @@ fn clipped_face(reference: &BoxPose, k: usize, incident: &BoxPose, outward: V) -
     // from that tilt rather than selecting a single corner at first touch.
     let tilt = len3(cross3(axis, outward));
     let tolerance = if tilt < 4e-6 {
-        1e-7 + 2. * tilt * (len3(u) + len3(v))
+        margin + 2. * tilt * (len3(u) + len3(v))
     } else {
-        1e-7
+        margin
     };
     count = clip(&mut poly, count, outward, tolerance);
     (origin, poly, count)
@@ -265,7 +265,9 @@ pub(super) fn face_points(
     // Use the actual face normal so the clipping tolerance accounts
     // for float roundoff in quarter-turn CFrames on either part.
     let outward = scale3(base.axes[k], -dot3(base.axes[k], normal).signum());
-    let (origin, poly, count) = clipped_face(&base, k, &floor, outward);
+    // These contacts already passed the sweep. Match its coplanar tie
+    // tolerance so float rounding cannot discard an accepted panel.
+    let (origin, poly, count) = clipped_face(&base, k, &floor, outward, 2e-6);
     if count < 3 { return false; }
     let offset = sub3(origin, center);
     for &p in &poly[..count] {
@@ -275,7 +277,7 @@ pub(super) fn face_points(
 }
 
 fn patch(reference: &BoxPose, k: usize, incident: &BoxPose, outward: V, depth: f64) -> (V, f64) {
-    let (origin, poly, count) = clipped_face(reference, k, incident, outward);
+    let (origin, poly, count) = clipped_face(reference, k, incident, outward, 1e-7);
     let mut area = 0.;
     let mut sum = [0.; 3];
     for i in 2..count {
