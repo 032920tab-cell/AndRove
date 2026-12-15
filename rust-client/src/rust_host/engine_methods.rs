@@ -9,6 +9,8 @@ use mlua::{Function, Lua, MultiValue, Result, Table, Value};
 mod facts;
 #[path = "commerce.rs"]
 mod commerce;
+#[path = "feature_params.rs"]
+mod feature_params;
 
 // Keep payloads in Lua user values so cycles between callbacks and their
 // containing service results can be collected by the VM.
@@ -228,6 +230,7 @@ pub(super) fn watch_generator(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<()>
 
 pub(super) fn install(ctx: &WorldRef) {
     commerce::install(ctx);
+    feature_params::install(ctx);
     const RECS: &str = include_str!("recommendations.luau");
     local_methods(ctx, "Rove.Recommendations", RECS, &[
         ("RecommendationService", &["LogActionEvent", "LogImpressionEvent", "LogPreferenceEvent"]),

@@ -64,6 +64,52 @@ fn restricted_methods_are_callable_but_reject_client_requests() -> Result<()> {
 }
 
 #[test]
+fn feature_search_parameters_keep_independent_typed_snapshots() -> Result<()> {
+    let (lua, _w) = setup()?;
+    lua.load(r#"
+        local svc=game:GetService("FeatureMatchingService")
+        local p,q=svc:CreateSearchParams(),svc:CreateSearchParams()
+        assert(p~=q and p.ClassName=="FeatureSearchParams" and p:IsA("Object"))
+        p.AnchorCostScale,p.AnchorIgnoresTagFilters,p.AnchorRow=.3,true,11
+        p.MaxDistance,p.MaxResults,p.NormalizationKey=4.5,8,4294967297
+        p.ReturnChannelCosts,p.SelectionMode=true,Enum.FeatureSelectionMode.WeightedRandom
+        p.SelectionSeed,p.SelectionTemperature=4294967298,.5
+        assert(p.MaxResults==8 and p.NormalizationKey==4294967297 and p.SelectionSeed==4294967298)
+        assert(p.SelectionMode==Enum.FeatureSelectionMode.WeightedRandom and p.ReturnChannelCosts)
+        assert(p.AnchorIgnoresTagFilters and p.AnchorRow==11 and math.abs(p.AnchorCostScale-.3)<.00001)
+        assert(p.SelectionTemperature==.5 and p.MaxDistance==4.5)
+        p.MaxDistance=math.huge
+        assert(p.MaxDistance==math.huge)
+        assert(not pcall(function() p.AnchorRow=2^32 end) and p.AnchorRow==11)
+        assert(not pcall(function() p.SelectionTemperature=0/0 end))
+        assert(not pcall(function() p.ClassName="Folder" end))
+        local weights={Speed=.5,Facing=2}
+        local filters={Surface={"Grass","Stone"}}
+        p:SetChannelWeights(weights)
+        p:SetFilters(filters)
+        p:SetReturnedFields({"Clip","Time"})
+        p:SetCostBiases({{Tag="Idle",Bias=.2}})
+        weights.Speed=100
+        filters.Surface[1]="Water"
+        p:GetCostBiases()[1].Tag="Other"
+        p:GetReturnedFields()[1]="Other"
+        assert(p:GetChannelWeights().Speed==.5 and p:GetFilters().Surface[1]=="Grass")
+        assert(p:GetCostBiases()[1].Tag=="Idle" and p:GetReturnedFields()[1]=="Clip")
+        assert(next(q:GetFilters())==nil and #q:GetReturnedFields()==0)
+        local cyclic={}
+        cyclic.loop=cyclic
+        assert(not pcall(p.SetFilters,p,cyclic))
+        assert(not pcall(p.SetChannelWeights,p,{Speed="bad"}))
+        assert(not pcall(p.SetReturnedFields,p,{[2]="hole"}))
+        assert(not pcall(function() p.SelectionMode=Enum.CreatorType.User end))
+        assert(not pcall(function() p.ReturnChannelCosts=1 end))
+        assert(p:GetFilters().Surface[1]=="Grass" and p:GetChannelWeights().Speed==.5)
+        p:SetFilters({})
+        assert(next(p:GetFilters())==nil)
+    "#).exec()
+}
+
+#[test]
 fn recommendation_pages_follow_ranked_session_data_and_recheck_scope() -> Result<()> {
     let (lua, w) = setup()?;
     let s = scheduler_for(&lua)?;

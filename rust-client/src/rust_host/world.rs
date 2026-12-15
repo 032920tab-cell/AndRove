@@ -7158,6 +7158,7 @@ fn local_service_supported(class: &str) -> bool {
             | "MarketplaceService"
             | "CommerceService"
             | "ConfigService"
+            | "FeatureMatchingService"
             | "RecommendationService"
             | "BadgeService"
             | "GroupService"
