@@ -20,6 +20,15 @@ pub(super) fn install(ctx: &world::WorldRef) {
 }
 
 enum Mode {
+    Climb {
+        normal: V,
+        base: V,
+        force: f64,
+    },
+    Swim {
+        rates: V,
+        torques: V,
+    },
     Air {
         force: f64,
         coast: bool,
@@ -40,6 +49,7 @@ enum Mode {
 }
 pub(super) struct Drive {
     pub(super) root: String,
+    sensor: Option<String>,
     mode: Mode,
     up: V,
     facing: V,
@@ -83,15 +93,49 @@ impl Drive {
         if up == [0.; 3] {
             return Ok(None);
         }
-        let mode = if world::is_a(ctx, &active, "AirController") {
+        let turn = read_number(ctx, id, "BaseTurnSpeed").unwrap_or(8.).max(0.);
+        let rigid = read_bool(ctx, &active, "BalanceRigidityEnabled") == Some(true);
+        let mut facing = normalize3(read_vec3_prop(ctx, id, "FacingDirection").unwrap_or_default());
+        let climbing = world::is_a(ctx, &active, "ClimbController");
+        let mut automatic = None;
+        let mode = if world::is_a(ctx, &active, "SwimController") {
+            Mode::Swim {
+                rates: if rigid {
+                    [f64::INFINITY; 3]
+                } else {
+                    [
+                        turn * prop("PitchSpeedFactor", 1.),
+                        turn,
+                        turn * prop("RollSpeedFactor", 1.),
+                    ]
+                },
+                torques: if rigid {
+                    [f64::INFINITY; 3]
+                } else {
+                    [
+                        prop("PitchMaxTorque", 10000.),
+                        f64::INFINITY,
+                        prop("RollMaxTorque", 10000.),
+                    ]
+                },
+            }
+        } else if world::is_a(ctx, &active, "AirController") {
             Mode::Air {
                 force: prop("MoveMaxForce", 1000.),
                 coast: read_bool(ctx, &active, "MaintainLinearMomentum") != Some(false),
                 spin: read_bool(ctx, &active, "MaintainAngularMomentum") != Some(false),
                 torque: prop("TurnMaxTorque", 10000.),
             }
-        } else if world::is_a(ctx, &active, "GroundController") {
-            let Some(sensor) = read_ref(ctx, id, "GroundSensor") else {
+        } else if climbing || world::is_a(ctx, &active, "GroundController") {
+            let Some(sensor) = read_ref(
+                ctx,
+                id,
+                if climbing {
+                    "ClimbSensor"
+                } else {
+                    "GroundSensor"
+                },
+            ) else {
                 return Ok(None);
             };
             if !world::is_a(ctx, &sensor, "ControllerPartSensor")
@@ -113,39 +157,64 @@ impl Drive {
                 return Ok(None);
             };
             let normal = normalize3(read_vec3_prop(ctx, &sensor, "HitNormal").unwrap_or(up));
-            if dot3(normal, up) <= 1e-6 {
-                return Ok(None);
-            }
             let base = support_motion(ctx, &floor, point, point).0;
-            Mode::Ground {
-                normal,
-                point,
-                base,
-                offset: prop("GroundOffset", 1.),
-                stand: prop("StandForce", 10000.),
-                lift: prop("StandSpeed", 100.),
-                accel: prop("AccelerationTime", 0.),
-                brake: prop("DecelerationTime", 0.),
-                friction: prop("Friction", 2.),
+            if read_enum_val(ctx, &sensor, "UpdateType") != Some(1)
+                && ctx.borrow().nodes.live_parent_str(&sensor).as_deref() == Some(root.as_str())
+                && read_bool(ctx, &floor, "Anchored") == Some(true)
+            {
+                automatic = Some(sensor);
+            }
+            if climbing {
+                facing = scale3(normalize3(plane(normal, up)), -1.);
+                if facing == [0.; 3] {
+                    return Ok(None);
+                }
+                Mode::Climb {
+                    normal,
+                    base,
+                    force: prop("MoveMaxForce", 10000.),
+                }
+            } else {
+                if dot3(normal, up) <= 1e-6 {
+                    return Ok(None);
+                }
+                Mode::Ground {
+                    normal,
+                    point,
+                    base,
+                    offset: prop("GroundOffset", 1.),
+                    stand: prop("StandForce", 10000.),
+                    lift: prop("StandSpeed", 100.),
+                    accel: prop("AccelerationTime", 0.),
+                    brake: prop("DecelerationTime", 0.),
+                    friction: prop("Friction", 2.),
+                }
             }
         } else {
             return Ok(None);
         };
-        let rigid = read_bool(ctx, &active, "BalanceRigidityEnabled") == Some(true);
+        if !matches!(mode, Mode::Swim { .. }) {
+            facing = normalize3(plane(facing, up));
+        }
         Ok(Some(Self {
             root,
+            sensor: automatic,
             mode,
             up,
             input: bounded(
                 read_vec3_prop(ctx, id, "MovingDirection").unwrap_or_default(),
                 1.,
             ),
-            facing: normalize3(plane(
-                read_vec3_prop(ctx, id, "FacingDirection").unwrap_or_default(),
-                up,
-            )),
-            turn: read_number(ctx, id, "BaseTurnSpeed").unwrap_or(8.).max(0.)
-                * prop("TurnSpeedFactor", 1.),
+            facing,
+            turn: if climbing {
+                if rigid {
+                    f64::INFINITY
+                } else {
+                    prop("BalanceSpeed", 100.)
+                }
+            } else {
+                turn * prop("TurnSpeedFactor", 1.)
+            },
             speed: read_number(ctx, id, "BaseMoveSpeed").unwrap_or(16.).max(0.)
                 * prop("MoveSpeedFactor", 1.),
             balance: if rigid {
@@ -161,10 +230,67 @@ impl Drive {
         }))
     }
 
+    // During a long explicit step the world still holds the starting
+    // transform. Sample from the integrated pose without publishing it.
+    pub(super) fn supported(
+        &mut self,
+        ctx: &world::WorldRef,
+        scene: &str,
+        b: &SimulatedAssembly,
+    ) -> mlua::Result<bool> {
+        let Some(id) = &self.sensor else {
+            return Ok(true);
+        };
+        if self.root != b.root_id.as_ref() {
+            return Ok(true);
+        }
+        let Some((hit, position)) =
+            part_sensor::probe_at(ctx, id, scene, &self.root, b.pos, b.rot)?
+        else {
+            return Ok(false);
+        };
+        let velocity = support_motion(ctx, &hit.id, position, position).0;
+        match &mut self.mode {
+            Mode::Climb { normal, base, .. } => {
+                *normal = hit.normal;
+                *base = velocity;
+                self.facing = scale3(normalize3(plane(hit.normal, self.up)), -1.);
+                Ok(self.facing != [0.; 3])
+            }
+            Mode::Ground {
+                normal,
+                base,
+                point,
+                ..
+            } => {
+                *normal = hit.normal;
+                *base = velocity;
+                *point = position;
+                Ok(dot3(hit.normal, self.up) > 1e-6)
+            }
+            _ => Ok(true),
+        }
+    }
+
     pub(super) fn apply(&self, b: &mut SimulatedAssembly, h: f64) {
         let up = self.up;
         let desired = scale3(plane(self.input, up), self.speed);
         let (turn_limit, keep_spin) = match self.mode {
+            Mode::Climb {
+                normal,
+                base,
+                force,
+            } => {
+                let target = add3(base, scale3(plane(self.input, normal), self.speed));
+                let change = bounded(sub3(target, b.lin_vel), force * h / b.mass);
+                b.lin_vel = add3(b.lin_vel, change);
+                (self.torque, false)
+            }
+            Mode::Swim { rates, torques } => {
+                b.lin_vel = scale3(self.input, self.speed);
+                self.swim_turn(b, h, rates, torques);
+                return;
+            }
             Mode::Air {
                 force,
                 coast,
@@ -230,6 +356,29 @@ impl Drive {
         }
         b.ang_vel = add3(b.ang_vel, b.spin(impulse));
     }
+
+    fn swim_turn(&self, b: &mut SimulatedAssembly, h: f64, rates: V, torques: V) {
+        // Pitch and roll are limited in the root's local axes, not world X/Z.
+        let inverse = transpose_mat(&b.rot);
+        let [x, y, z] = mul_mat_vec(&inverse, self.facing);
+        let [ux, uy, _] = mul_mat_vec(&inverse, self.up);
+        let yaw = if x.hypot(z) > 1e-9 {
+            (-x).atan2(-z)
+        } else {
+            0.
+        };
+        let roll = if ux.hypot(uy) > 1e-9 {
+            (-ux).atan2(uy)
+        } else {
+            0.
+        };
+        let angles = [y.atan2(x.hypot(z)), yaw, roll];
+        let local: V = std::array::from_fn(|i| (angles[i] / h).clamp(-rates[i], rates[i]));
+        let change = sub3(mul_mat_vec(&b.rot, local), b.ang_vel);
+        let impulse = mul_mat_vec(&inverse, b.momentum(change));
+        let limited = std::array::from_fn(|i| impulse[i].clamp(-torques[i] * h, torques[i] * h));
+        b.ang_vel = add3(b.ang_vel, b.spin(mul_mat_vec(&b.rot, limited)));
+    }
 }
 
 #[cfg(test)]
@@ -257,6 +406,99 @@ mod checks {
         let (lua, _, _) = tests::setup_world(vec![]);
         lua.load(format!("{SETUP}\n{body}")).exec().unwrap();
     }
+    #[test]
+    fn manager_climb_releases_at_top_within_one_long_step() {
+        run(r#"
+            local c=Instance.new("ClimbController",m)
+            m.ActiveController=c
+            s.SensorMode=Enum.SensorMode.Ladder
+            s.LadderSearchOffset=1
+            s.LadderSearchHeight=2
+            m.ClimbSensor=s
+            local ladder=Instance.new("TrussPart",workspace)
+            ladder.Anchored=true
+            ladder.Size=v(2,4,2)
+            ladder.Position=v(0,2,-2.5)
+            m.MovingDirection=Vector3.yAxis
+            workspace:StepPhysics(.25)
+            assert(p.Position.Y<5.7,tostring(p.Position))
+            assert(p.AssemblyLinearVelocity.Y<0,tostring(p.AssemblyLinearVelocity))
+        "#)
+    }
+
+    #[test]
+    fn manager_climb_requires_contact_and_tracks_moving_truss() {
+        run(r#"
+            local c=Instance.new("ClimbController",m)
+            m.ActiveController=c
+            assert(not c.Active)
+            s.SensorMode=Enum.SensorMode.Ladder
+            m.ClimbSensor=s
+            assert(not c.Active)
+            local ladder=Instance.new("TrussPart",workspace)
+            ladder.Anchored=true
+            ladder.Size=v(2,30,2)
+            ladder.Position=v(0,15,-2.5)
+            ladder.AssemblyLinearVelocity=v(0,2,0)
+            c.MoveSpeedFactor=.5
+            c.AccelerationTime=100
+            m.MovingDirection=Vector3.yAxis
+            assert(c.Active)
+            workspace:StepPhysics(.25)
+            assert((p.Position-v(0,5,0)).Magnitude<.01,tostring(p.Position))
+            m.MovingDirection=Vector3.zero
+            workspace:StepPhysics(.25)
+            assert(math.abs(p.AssemblyLinearVelocity.Y-2)<.01)
+            c.MoveMaxForce=0
+            workspace:StepPhysics(.05)
+            assert(p.AssemblyLinearVelocity.Y<0)
+            ladder:Destroy()
+            assert(not c.Active)
+        "#)
+    }
+
+    #[test]
+    fn manager_swim_tracks_three_axes_pitch_and_release() {
+        run(r#"
+            workspace.Terrain:FillBlock(CFrame.new(0,24,0),v(32,32,32),Enum.Material.Water)
+            p.Position=v(0,24,0)
+            local swim=Instance.new("SwimController",m)
+            m.ActiveController=swim
+            m.BaseTurnSpeed=2
+            swim.PitchSpeedFactor=.5
+            swim.MoveSpeedFactor=.75
+            m.MovingDirection=v(0,3,-4).Unit
+            m.FacingDirection=m.MovingDirection
+            assert(swim.Active)
+            workspace:StepPhysics(.25)
+            assert((p.AssemblyLinearVelocity-v(0,5.4,-7.2)).Magnitude<.01,tostring(p.AssemblyLinearVelocity))
+            assert(math.abs(p.CFrame.LookVector.Y-math.sin(.25))<.01,tostring(p.CFrame))
+            workspace:StepPhysics(.6)
+            assert(p.CFrame.LookVector:Dot(m.FacingDirection)>.999)
+            m.MovingDirection=Vector3.zero
+            workspace:StepPhysics(.1)
+            assert(p.AssemblyLinearVelocity.Magnitude<.001)
+            m.ActiveController=nil
+            assert(not swim.Active)
+        "#)
+    }
+
+    #[test]
+    fn manager_swim_roll_respects_local_torque() {
+        run(r#"
+            local swim=Instance.new("SwimController",m)
+            m.ActiveController=swim
+            m.MovingDirection=Vector3.zero
+            p.CFrame=CFrame.new(0,12,0)*CFrame.Angles(0,0,.6)
+            swim.RollMaxTorque=0
+            workspace:StepPhysics(.25)
+            assert(math.abs(p.CFrame.UpVector.X+math.sin(.6))<.01)
+            swim.RollMaxTorque=10000
+            workspace:StepPhysics(.25)
+            assert(p.CFrame.UpVector.Y>.999,tostring(p.CFrame.UpVector))
+        "#)
+    }
+
     #[test]
     fn manager_automatic_steps_turn_accelerate_and_release() {
         let (lua, ctx, sched) = tests::setup_world(vec![]);

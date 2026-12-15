@@ -3788,8 +3788,11 @@ fn run_simulation(
         if let Some(water) = &mut water {
             water.step(ctx, &mut assemblies, gravity, h);
         }
-        for (index, drive) in &bound_controllers {
-            drive.apply(&mut assemblies[*index], h);
+        for (index, drive) in &mut bound_controllers {
+            let body = &mut assemblies[*index];
+            if substep == 0 || drive.supported(ctx,world_root_id,body)? {
+                drive.apply(body, h);
+            }
         }
         for &(walker, _, _, point) in &moving_goals {
             let rider = &mut assemblies[walker];
