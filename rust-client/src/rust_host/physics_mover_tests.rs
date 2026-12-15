@@ -1556,6 +1556,77 @@ fn tall_box_tips_about_the_loaded_edge_only_after_traction_exceeds_support() {
 }
 
 #[test]
+fn tilted_roller_and_platform_share_one_rebound_plane() {
+    run(r#"
+        for _,rot in {CFrame.Angles(.31,.45,.76),CFrame.Angles(0,.8,1.1)} do
+            for _,reverse in {false,true} do
+                local a,b=body(0),body(0)
+                if reverse then a,b=b,a end
+                local box=body(0)
+                local origin=CFrame.new(0,50,0)*rot
+                box.Size=v(4,2,8)
+                box.CFrame=origin*CFrame.new(0,.125,0)
+                a.Shape=Enum.PartType.Cylinder
+                a.CFrame=origin*CFrame.new(0,-2,-1.5)
+                b.CFrame=origin*CFrame.new(0,-2,2.5)
+                for _,part in {a,b,box} do
+                    part.Anchored=part~=box
+                    part.CanCollide=true
+                    part.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                end
+                box.AssemblyLinearVelocity=rot*v(0,-15,0)
+                workspace:StepPhysics(1/60,{box})
+                near(box.AssemblyLinearVelocity,rot*v(0,7.5,0),"angled rebound")
+                near(box.AssemblyAngularVelocity,Vector3.zero,"angled pitch")
+                for _,part in {a,b,box} do part:Destroy() end
+            end
+        end
+    "#)
+}
+
+#[test]
+fn roller_and_flat_support_share_resting_and_impact_loads_in_either_order() {
+    run(r#"
+        for _,post in {false,true} do
+            for _,reverse in {false,true} do
+                local roller,flat=body(0),body(0)
+                if reverse then roller,flat=flat,roller end
+                roller.Shape=Enum.PartType.Cylinder
+                roller.Position=v(0,48,-1.5)
+                flat.Position=v(0,48,2.5)
+                if post then
+                    flat.Shape=Enum.PartType.Cylinder
+                    flat.CFrame*=CFrame.Angles(0,0,math.pi/2)
+                end
+                for _,part in {roller,flat} do
+                    part.Anchored=true
+                    part.CanCollide=true
+                end
+                for _,impact in {false,true} do
+                    local box=body(0)
+                    box.Size=v(4,2,8)
+                    box.CanCollide=true
+                    workspace.Gravity=if impact then 0 else 120
+                    for _,part in {box,roller,flat} do
+                        part.CustomPhysicalProperties=PhysicalProperties.new(1,0,if impact then .5 else 0)
+                    end
+                    if impact then
+                        box.Position+=v(0,.125,0)
+                        box.AssemblyLinearVelocity=v(0,-15,0)
+                    end
+                    workspace:StepPhysics(1/60,{box})
+                    near(box.AssemblyLinearVelocity,v(0,if impact then 7.5 else 0,0),"mixed support lift")
+                    near(box.AssemblyAngularVelocity,Vector3.zero,"mixed support pitch")
+                    box:Destroy()
+                end
+                roller:Destroy()
+                flat:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
 fn a_short_roller_supports_an_axially_offset_box() {
     run(r#"
         workspace.Gravity=120

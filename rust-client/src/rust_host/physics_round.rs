@@ -1645,7 +1645,9 @@ pub(super) fn advance(
                     continue;
                 };
                 let tolerance = if selected.is_some_and(|(_, other, _)| {
-                    other.area > 0. && face.area > 0. && dot3(other.normal, face.normal) > 1. - 1e-12
+                    (other.area > 0. || other.length > 1e-7)
+                        && (face.area > 0. || face.length > 1e-7)
+                        && dot3(normalize3(other.normal), normalize3(face.normal)) > 1. - 1e-12
                 }) { margin } else { 1e-7 };
                 if d > best + tolerance {
                     continue;
@@ -1664,7 +1666,13 @@ pub(super) fn advance(
                 // Adjacent coplanar tiles form a single support patch. Taking
                 // just one tile's centroid tips a balanced crate at a seam.
                 if let Some((_, mut patch, _)) = selected {
-                    if !closer && patch.merge_support(face) {
+                    // A roller and a flat tile share a plane but not a
+                    // measure. Keep both for the vertex solve without
+                    // adding a length to an area in merge_support.
+                    let mixed = ((patch.area > 0. && face.length > 1e-7)
+                        || (face.area > 0. && patch.length > 1e-7))
+                        && dot3(normalize3(patch.normal), normalize3(face.normal)) > 1. - 1e-8;
+                    if !closer && (mixed || patch.merge_support(face)) {
                         ties.push((ordinal, index, face));
                         best = best.min(d);
                         continue;
@@ -2478,7 +2486,8 @@ fn cylinder_patch_impulse(
     let member = |ordinal: usize| if body.compound() { members.get(ordinal).copied() } else { Some(0) };
     let piece = precise::piece(body, member(first.0)?);
     let cap = first.2.area > 0.;
-    let seed = if cap {
+    let mixed = ties.iter().any(|(_, _, face)| (face.area > 0.) != cap);
+    let seed = if cap || mixed {
         if n[0].abs() < 0.8 { [1.,0.,0.] } else { [0.,0.,1.] }
     } else {
         let rotation = if piece.shape == 2 { piece.rotation } else {
@@ -2515,12 +2524,12 @@ fn cylinder_patch_impulse(
         for &(_, _, face) in ties { combined.merge_support(face); }
         len3(cross3(n, sub3(combined.point, center))) > 1e-6
     };
-    let resolve_rim = offset_cap || redistribute || tilting(body.ang_vel) || (body.compound() && !ties.is_empty()
+    let resolve_rim = mixed || offset_cap || redistribute || tilting(body.ang_vel) || (body.compound() && !ties.is_empty()
         && len3(cross3(n, body.ang_vel)) >= 1e-8);
     let mut contacts = Vec::new();
     let mut restitution = 0_f64;
     for &(ordinal, index, face) in std::iter::once(&first).chain(ties) {
-        if (face.area > 0.) != cap || (!cap && face.length <= 1e-7) { return None; }
+        if face.area <= 0. && face.length <= 1e-7 { return None; }
         let col = colliders.get(index);
         let motion = summaries::Motion::fixed(ctx, col);
         if ties.is_empty() && !resolve_rim && !tilting(motion.angular) {
@@ -2576,7 +2585,7 @@ fn cylinder_patch_impulse(
             if !drum::boundary(&part, &tile, face, sub3(body.ang_vel, motion.angular), add) {
                 return None;
             }
-        } else if cap {
+        } else if face.area > 0. {
             if col.shape & precise::MESH != 0 { return None; }
             let tile = precise::posed(ctx, &col.id, col.shape, col.bounds)?;
             match part.shape {
@@ -2586,8 +2595,8 @@ fn cylinder_patch_impulse(
                     let radius = part.size[1].min(part.size[2]) * 0.5;
                     poly::cap_boundary(part.position, radius, face, &tile, x, z, add)?;
                 }
-                1 if tile.shape == 1 => {
-                    if !box_contact::face_points(center, n, &part, &tile,
+                1 | 3 | 4 => {
+                    if !poly::face_points(center, n, &part, &tile,
                         |arm| add(add3(center, arm))) { return None; }
                 }
                 _ => return None,
