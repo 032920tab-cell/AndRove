@@ -471,6 +471,7 @@ struct Row {
     reference: Option<usize>,
     reaction: Option<usize>,
     basis: [f64; 9],
+    angular_target: [f64; 3],
     impulse: [f64; 3],
     relaxation: f64,
 }
@@ -482,14 +483,16 @@ pub(super) struct Coupled {
 }
 
 impl Coupled {
-    pub(super) fn prepare(bodies: &[SimulatedAssembly], slots: usize) -> Self {
+    pub(super) fn prepare(bodies: &[SimulatedAssembly], slots: usize, angular: bool) -> Self {
         if slots < 2 {
             return Self::default();
         }
         let drives = bodies.iter().enumerate().flat_map(|(i, b)| {
             b.movers.iter().enumerate().filter_map(move |(k, m)| {
-                let MoverSpec::LinearVelocity(d) = m else {
-                    return None;
+                let d = match m {
+                    MoverSpec::LinearVelocity(d) if !angular => d,
+                    MoverSpec::AngularVelocity(d) if angular => d,
+                    _ => return None,
                 };
                 let reference = d.frame.bound_body();
                 if reference == Some(i) {
@@ -521,6 +524,7 @@ impl Coupled {
                 reference,
                 reaction,
                 basis: IDENTITY_ROT,
+                angular_target: [0.; 3],
                 impulse: [0.; 3],
                 relaxation: 1. / n.max(2) as f64,
             });
@@ -531,6 +535,92 @@ impl Coupled {
         Self {
             rows,
             changes: vec![[0.; 3]; bodies.len()],
+        }
+    }
+
+    fn apply_angular(
+        &mut self,
+        bodies: &mut [SimulatedAssembly],
+        h: f64,
+        readings: &mut loads::Readings,
+    ) {
+        if self.rows.is_empty() {
+            return;
+        }
+        // A substep rotates neither endpoint during velocity iterations.
+        // Cache the effective inertia columns instead of repeatedly solving
+        // the two-body tensor for each proposed change of angular speed.
+        for row in &mut self.rows {
+            let b = &bodies[row.body];
+            let MoverSpec::AngularVelocity(d) = &b.movers[row.mover] else {
+                unreachable!()
+            };
+            row.angular_target = mul_mat_vec(&d.frame.basis(&b.rot), d.target);
+            let unit = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+            let columns = if let Some(j) = row.reaction {
+                let inverse = unit.map(|axis| add3(b.spin(axis), bodies[j].spin(axis)));
+                unit.map(|axis| {
+                    geometry::assembly_inertia::solve(inverse, axis).unwrap_or_default()
+                })
+            } else {
+                unit.map(|axis| b.momentum(axis))
+            };
+            row.basis = axes(columns[0], columns[1], columns[2]);
+            row.impulse = [0.; 3];
+        }
+        for _ in 0..96 {
+            let mut largest = 0.0_f64;
+            for row in &mut self.rows {
+                let i = row.body;
+                let b = &bodies[i];
+                let MoverSpec::AngularVelocity(d) = &b.movers[row.mover] else {
+                    unreachable!()
+                };
+                let Limit::Magnitude(cap) = d.limit else {
+                    unreachable!()
+                };
+                let reference = row
+                    .reference
+                    .map_or_else(|| d.frame.support_velocity(), |j| bodies[j].ang_vel);
+                let target = add3(reference, row.angular_target);
+                let error = sub3(target, b.ang_vel);
+                let correction = mul_mat_vec(&row.basis, error);
+                let proposed = add3(row.impulse, scale3(correction, row.relaxation));
+                let next = align::cap(proposed, cap * h);
+                let change = sub3(next, row.impulse);
+                row.impulse = next;
+                if cap.is_finite() {
+                    largest = largest.max(dot3(change, change));
+                }
+                self.changes[i] = add3(self.changes[i], change);
+                if let Some(j) = row.reaction {
+                    self.changes[j] = sub3(self.changes[j], change);
+                }
+            }
+            for row in &self.rows {
+                for i in [Some(row.body), row.reaction].into_iter().flatten() {
+                    let impulse = std::mem::take(&mut self.changes[i]);
+                    if impulse == [0.; 3] {
+                        continue;
+                    }
+                    let dw = bodies[i].spin(impulse);
+                    largest = largest.max(dot3(dw, dw));
+                    bodies[i].ang_vel = add3(bodies[i].ang_vel, dw);
+                }
+            }
+            if largest < 1e-22 {
+                break;
+            }
+        }
+        for row in &self.rows {
+            let MoverSpec::AngularVelocity(d) = &bodies[row.body].movers[row.mover] else {
+                unreachable!()
+            };
+            readings[d.frame.slot].1.record(
+                [0.; 3],
+                scale3(row.impulse, 1. / h),
+                row.reaction.is_some(),
+            );
         }
     }
 
@@ -619,8 +709,10 @@ pub(super) fn solve(
     h: f64,
     readings: &mut loads::Readings,
     coupled: &mut Coupled,
+    spins: &mut Coupled,
 ) {
-    let mut pending=coupled.rows.iter().peekable();
+    let mut pending = coupled.rows.iter().peekable();
+    let mut angular_pending = spins.rows.iter().peekable();
     for i in 0..bodies.len() {
         for k in 0..bodies[i].movers.len() {
             let body = &bodies[i];
@@ -661,6 +753,7 @@ pub(super) fn solve(
                 }
                 MoverSpec::LinearVelocity(_) if pending.next_if(|row| (row.body,row.mover)==(i,k)).is_some() => continue,
                 MoverSpec::LinearVelocity(d) => (d, false),
+                MoverSpec::AngularVelocity(_) if angular_pending.next_if(|row| (row.body,row.mover)==(i,k)).is_some() => continue,
                 MoverSpec::AngularVelocity(d) => (d, true),
                 _ => continue,
             };
@@ -708,5 +801,6 @@ pub(super) fn solve(
             }
         }
     }
-    coupled.apply(bodies,h,readings);
+    coupled.apply(bodies, h, readings);
+    spins.apply_angular(bodies, h, readings);
 }

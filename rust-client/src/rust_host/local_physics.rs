@@ -4195,7 +4195,8 @@ fn run_simulation(
     let mut chains = chain::Chains::prepare(&mech_constraints, &linked_stops, &assemblies);
     let mut spring_system = springs::System::prepare(&mech_constraints, assemblies.len());
     let first_joint = readings.len() - mech_constraints.len();
-    let mut drives = velocity::Coupled::prepare(&assemblies, first_joint);
+    let mut drives = velocity::Coupled::prepare(&assemblies, first_joint, false);
+    let mut spins = velocity::Coupled::prepare(&assemblies, first_joint, true);
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
     let regular_steps = substep_count(dt);
     let regular_h = dt / regular_steps as f64;
@@ -4325,7 +4326,7 @@ fn run_simulation(
             }
         }
         if has_drives {
-            velocity::solve(&mut assemblies, h, mover_loads, &mut drives);
+            velocity::solve(&mut assemblies, h, mover_loads, &mut drives, &mut spins);
         }
         // Include gravity and other external forces in the pivot and winch
         // solves so a motor holding its target can react in this substep.

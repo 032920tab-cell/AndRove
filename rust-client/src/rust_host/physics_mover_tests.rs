@@ -7717,6 +7717,68 @@ fn welded_child_drives_in_its_own_axes_and_spins_the_pair_about_center_of_mass()
 }
 
 #[test]
+fn overlapping_angular_motors_share_torque_independent_of_order() {
+    run(r#"
+        local function motor(speed,cap)
+            local d = Instance.new("AngularVelocity",p)
+            d.Attachment0 = a
+            d.RelativeTo = Enum.ActuatorRelativeTo.World
+            d.AngularVelocity = v(0,0,speed)
+            d.MaxTorque = cap
+            return d
+        end
+        for _,reverse in {false,true} do
+            p.AssemblyAngularVelocity = Vector3.zero
+            local first = motor(3,reverse and math.huge or 120)
+            local second = motor(3,reverse and 120 or math.huge)
+            step()
+            near(p.AssemblyAngularVelocity,v(0,0,3))
+            near(first:GetDebugAppliedTorque(0),v(0,0,reverse and 840 or 120))
+            near(second:GetDebugAppliedTorque(0),v(0,0,reverse and 120 or 840))
+            first:Destroy()
+            second:Destroy()
+        end
+        p.AssemblyAngularVelocity = Vector3.zero
+        local left = motor(-1,640)
+        local right = motor(1,640)
+        step()
+        near(p.AssemblyAngularVelocity,Vector3.zero)
+        near(left:GetDebugAppliedTorque(0),v(0,0,-640))
+        near(right:GetDebugAppliedTorque(0),v(0,0,640))
+    "#);
+}
+
+#[test]
+fn angular_motor_chain_preserves_momentum_across_unequal_inertia() {
+    run(r#"
+        local q,b = body(10)
+        local r,c = body(20)
+        r.Size = v(2,4,2)
+        local function motor(x,y)
+            local d = Instance.new("AngularVelocity",x.Parent)
+            d.Attachment0,d.Attachment1 = x,y
+            d.RelativeTo = Enum.ActuatorRelativeTo.Attachment1
+            d.AngularVelocity = v(0,0,3)
+            d.MaxTorque = math.huge
+            d.ReactionTorqueEnabled = true
+            return d
+        end
+        local first,second = motor(a,b),motor(b,c)
+        local function inertia(part)
+            return part:AngularAccelerationToTorque(Vector3.zAxis).Z
+        end
+        local i,j,k = inertia(p),inertia(q),inertia(r)
+        local middle = 3*(k-i)/(i+j+k)
+        step()
+        near(p.AssemblyAngularVelocity,v(0,0,middle+3))
+        near(q.AssemblyAngularVelocity,v(0,0,middle))
+        near(r.AssemblyAngularVelocity,v(0,0,middle-3))
+        near(first:GetDebugAppliedTorque(0),v(0,0,i*(middle+3)*60))
+        near(second:GetDebugAppliedTorque(1),v(0,0,k*(middle-3)*60))
+    "#);
+}
+
+#[test]
 fn angular_motor_can_transfer_equal_opposite_angular_impulses() {
     run(r#"
         local q,b = body(10)
