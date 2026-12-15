@@ -35,6 +35,33 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn legacy_part_velocity_tracks_spin_impulses_and_steps() {
+    run(r#"
+        p.Velocity = v(6,0,0)
+        near(p.AssemblyLinearVelocity,v(6,0,0),"legacy linear write")
+        near(p.Velocity,v(6,0,0),"non-spinning velocity")
+        near(p.RotVelocity,Vector3.zero,"initial spin")
+        step()
+        assert(math.abs(p.Position.X-.1)<.001)
+        local q = body(6.1)
+        q.AssemblyLinearVelocity = p.Velocity
+        local w = Instance.new("WeldConstraint",workspace)
+        w.Part0,w.Part1 = p,q
+        p.RotVelocity = v(0,0,2)
+        near(q.AssemblyAngularVelocity,v(0,0,2),"legacy spin write")
+        near(q.RotVelocity,p.AssemblyAngularVelocity,"legacy spin read")
+        near(p.Velocity,v(6,-6,0),"left velocity")
+        near(q.Velocity,v(6,6,0),"right velocity")
+        p:ApplyImpulse(v(0,16,0))
+        step()
+        for _,part in {p,q} do
+            near(part.Velocity,part:GetVelocityAtPosition(part.Position),"stepped velocity")
+        end
+        assert(not pcall(function() p.RotVelocity = v(0,math.huge,0) end))
+    "#);
+}
+
+#[test]
 fn anchor_changes_preserve_spin_and_restore_the_surviving_anchors_motion() {
     run(r#"
         local q = body(6)

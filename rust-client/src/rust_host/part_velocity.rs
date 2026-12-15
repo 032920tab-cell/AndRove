@@ -833,6 +833,10 @@ fn at_position(_lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::
     if position.iter().any(|v| !v.is_finite()) {
         return Err(err("GetVelocityAtPosition requires a finite Vector3"));
     }
+    Ok(MultiValue::from_vec(vec![velocity_at(ctx, id, position)?]))
+}
+
+fn velocity_at(ctx: &WorldRef, id: &str, position: [f64; 3]) -> mlua::Result<Value> {
     // Received members carry their assembly observations. Locally created rigid
     // members use the same root selection as the existing assembly mass APIs.
     let received = ctx
@@ -866,14 +870,51 @@ fn at_position(_lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::
     {
         return Err(err("point velocity exceeds finite Vector3 range"));
     }
-    Ok(MultiValue::from_vec(vec![Value::Vector(Vector::new(
+    Ok(Value::Vector(Vector::new(
         linear[0] as f32,
         linear[1] as f32,
         linear[2] as f32,
-    ))]))
+    )))
+}
+
+fn legacy_get(_: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
+    if ctx.borrow().nodes.server_owned(id) != Some(false) {
+        return Ok(None);
+    }
+    let angular = current_motion_or_zero(ctx, id, "AssemblyAngularVelocity")?;
+    // Local writes and solver updates mirror assembly motion onto members.
+    // Only a spinning assembly needs a center of mass and a point transform.
+    if key == "RotVelocity" || angular == [0.; 3] {
+        let [x, y, z] = if key == "RotVelocity" {
+            angular
+        } else {
+            current_motion_or_zero(ctx, id, "AssemblyLinearVelocity")?
+        };
+        return Ok(Some(Value::Vector(Vector::new(x as f32, y as f32, z as f32))));
+    }
+    let pos = motion_vector(&world::get_property(ctx, id, "Position")?, "Position")?;
+    velocity_at(ctx, id, pos).map(Some)
+}
+
+fn legacy_set(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Value) -> mlua::Result<bool> {
+    if ctx.borrow().nodes.server_owned(id) != Some(false) || !world::is_a(ctx, id, "BasePart") {
+        return Ok(false);
+    }
+    let velocity = finite_vector_arg(Some(&value), key)?;
+    let field = if key == "RotVelocity" {
+        "AssemblyAngularVelocity"
+    } else {
+        "AssemblyLinearVelocity"
+    };
+    world::set_assembly_velocity(lua, ctx, id, field, json!({"$vector3": velocity}))?;
+    Ok(true)
 }
 
 pub(super) fn install(ctx: &WorldRef) {
+    for key in ["Velocity", "RotVelocity"] {
+        world::register_class_keyed_getter(ctx, "BasePart", key, legacy_get);
+        world::register_keyed_setter(ctx, key, legacy_set);
+    }
     world::register_method(ctx, "BasePart", "GetVelocityAtPosition", at_position);
     world::register_method(ctx, "BasePart", "ApplyImpulse", apply_impulse);
     world::register_method(ctx, "BasePart", "ApplyAngularImpulse", apply_angular_impulse);
