@@ -16,6 +16,36 @@ fn has_mesh_size(class: &str) -> bool {
     class == "MeshPart" || is_a(class, "PartOperation")
 }
 
+// Keep decoding, override clearing and signal routing on the same names.
+macro_rules! numeric_aliases {
+    ($(($class:literal, $stored:literal, $public:literal)),+ $(,)?) => {
+        fn numeric_public(class: &str, key: &str) -> Option<&'static str> {
+            match (class, key) {
+                $(($class, $stored) => Some($public),)+
+                _ => None,
+            }
+        }
+        fn numeric_wire(class: &str, key: &str) -> Option<&'static str> {
+            match (class, key) {
+                $(($class, $public) => Some($stored),)+
+                _ => None,
+            }
+        }
+    };
+}
+
+numeric_aliases! {
+    ("Fire", "heat_xml", "Heat"),
+    ("Fire", "size_xml", "Size"),
+    ("Smoke", "opacity_xml", "Opacity"),
+    ("Smoke", "riseVelocity_xml", "RiseVelocity"),
+    ("Smoke", "size_xml", "Size"),
+    ("Sound", "xmlRead_MinDistance_3", "RollOffMinDistance"),
+    ("Sound", "xmlRead_MaxDistance_3", "RollOffMaxDistance"),
+    ("Humanoid", "Health_XML", "Health"),
+    ("BallSocketConstraint", "MaxFrictionTorqueXml", "MaxFrictionTorque"),
+}
+
 pub(crate) fn from_wire(class: &str, key: &str, value: &Value) -> Result<Option<Value>, String> {
     match (class, key) {
         (_, "archivable") => value.as_bool().map(|v| Some(json!(v)))
@@ -26,11 +56,11 @@ pub(crate) fn from_wire(class: &str, key: &str, value: &Value) -> Result<Option<
             .map(|name| Some(json!(name)))
             .ok_or_else(|| "received MaterialVariantSerialized must be a string".into()),
         ("Humanoid", "MoveDirectionInternal") => Ok(Some(value.clone())),
-        ("Humanoid", "Health_XML") => {
+        _ if numeric_public(class, key).is_some() => {
             if value.is_number() || matches!(value["$number"].as_str(), Some("inf" | "-inf")) {
                 Ok(Some(value.clone()))
             } else {
-                Err("received Health_XML must be a number".into())
+                Err(format!("received {key} must be a number"))
             }
         }
         (_, "shape") if is_a(class, "Part") => part_enum(value, "PartType"),
@@ -42,13 +72,6 @@ pub(crate) fn from_wire(class: &str, key: &str, value: &Value) -> Result<Option<
                 Ok(Some(value.clone()))
             } else {
                 Err("received InitialSize must be a Vector3".into())
-            }
-        }
-        ("BallSocketConstraint", "MaxFrictionTorqueXml") => {
-            if value.is_number() || matches!(value["$number"].as_str(), Some("inf" | "-inf")) {
-                Ok(Some(value.clone()))
-            } else {
-                Err("received MaxFrictionTorqueXml must be a number".into())
             }
         }
         ("Players", "MaxPlayersInternal" | "PreferredPlayersInternal") => value.as_i64()
@@ -189,9 +212,6 @@ pub(crate) fn canonical_key(class: &str, wire_key: &str) -> Option<&'static str>
         "InitialSize" if has_mesh_size(class) => return Some("MeshSize"),
         _ => {}
     }
-    if class == "BallSocketConstraint" && wire_key == "MaxFrictionTorqueXml" {
-        return Some("MaxFrictionTorque");
-    }
     if class == "Players" {
         match wire_key {
             "MaxPlayersInternal" => return Some("MaxPlayers"),
@@ -209,7 +229,6 @@ pub(crate) fn canonical_key(class: &str, wire_key: &str) -> Option<&'static str>
     }
     if wire_key == "archivable" { return Some("Archivable"); }
     if class == "Humanoid" && wire_key == "MoveDirectionInternal" { return Some("MoveDirection"); }
-    if class == "Humanoid" && wire_key == "Health_XML" { return Some("Health"); }
     if class == "WeldConstraint" {
         match wire_key {
             "Part0Internal" => return Some("Part0"),
@@ -221,7 +240,7 @@ pub(crate) fn canonical_key(class: &str, wire_key: &str) -> Option<&'static str>
         "Color3uint8" => "Color",
         "CollisionGroupReplicate" => "CollisionGroup",
         "MaterialVariantSerialized" => "MaterialVariant",
-        _ => return None,
+        _ => return numeric_public(class, wire_key),
     };
     is_part(class).then_some(key)
 }
@@ -237,9 +256,6 @@ pub(crate) fn wire_key(class: &str, public_key: &str) -> Option<&'static str> {
         "FluidFidelity" if is_a(class, "TriangleMeshPart") => return Some("FluidFidelityInternal"),
         "MeshSize" if has_mesh_size(class) => return Some("InitialSize"),
         _ => {}
-    }
-    if class == "BallSocketConstraint" && public_key == "MaxFrictionTorque" {
-        return Some("MaxFrictionTorqueXml");
     }
     if class == "Players" {
         match public_key {
@@ -258,7 +274,6 @@ pub(crate) fn wire_key(class: &str, public_key: &str) -> Option<&'static str> {
     }
     if public_key == "Archivable" { return Some("archivable"); }
     if class == "Humanoid" && public_key == "MoveDirection" { return Some("MoveDirectionInternal"); }
-    if class == "Humanoid" && public_key == "Health" { return Some("Health_XML"); }
     // A WeldConstraint replicates its parts as Part0Internal and Part1Internal
     // (Part0 and Part1 are their accessors); read without them, a server-made
     // weld had no parts, so weird strict dad's door leaf never followed its
@@ -274,7 +289,7 @@ pub(crate) fn wire_key(class: &str, public_key: &str) -> Option<&'static str> {
         "Color" => "Color3uint8",
         "CollisionGroup" => "CollisionGroupReplicate",
         "MaterialVariant" => "MaterialVariantSerialized",
-        _ => return None,
+        _ => return numeric_wire(class, public_key),
     };
     is_part(class).then_some(key)
 }

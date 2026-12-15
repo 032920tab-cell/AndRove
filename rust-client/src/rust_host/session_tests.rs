@@ -71,6 +71,71 @@ fn streamed_appearance_completion_updates_state_without_client_signal() {
 }
 
 #[test]
+fn received_effect_properties_replace_local_edits_and_deduplicate_events() {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    use std::collections::HashMap;
+    let schema = Schema {
+        version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![],
+        events: vec![], strings: vec![], names: vec![], lr_types: vec![],
+        parent_property_id: 0, decoded_bytes: 0,
+    };
+    let context = ProjectionContext::new(&schema, HashMap::new()).unwrap();
+    for shared in [false, true] {
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"f","class_name":"Fire","name":"F","parent":"ws","received_creation_complete":true,
+             "properties":{"heat_xml":-3,"size_xml":8}},
+            {"id":"s","class_name":"Smoke","name":"S","parent":"ws","received_creation_complete":true,
+             "properties":{"opacity_xml":0.25,"size_xml":6,"riseVelocity_xml":-4}},
+            {"id":"a","class_name":"Sound","name":"A","parent":"ws","received_creation_complete":true,
+             "properties":{"xmlRead_MinDistance_3":4,"xmlRead_MaxDistance_3":200}}
+        ]})).unwrap();
+        let view = SharedWorldView::projected(store.view(), context.clone());
+        let mut session = Session::new();
+        let mut snapshot = store.to_snapshot();
+        snapshot["services"] = json!({"Workspace":"ws"});
+        session.request_value_with_world(&json!({"op":"init","memory_mb":32,"snapshot":snapshot}), shared.then_some(&view)).unwrap();
+        let first = command(&mut session, json!({"op":"execute","source":r#"
+            f,s,a=workspace.F,workspace.S,workspace.A
+            fields={{f,"Heat"},{f,"Size"},{s,"Opacity"},{s,"Size"},{s,"RiseVelocity"},
+                    {a,"RollOffMinDistance"},{a,"RollOffMaxDistance"}}
+            function read()
+                local values={}
+                for i,p in fields do values[i]=p[1][p[2]] end
+                return table.unpack(values)
+            end
+            return read()
+        "#}));
+        assert_eq!(first["values"], json!([-3.0,8.0,0.25,6.0,-4.0,4.0,200.0]), "shared={shared}: {first}");
+        let edit = command(&mut session, json!({"op":"execute","source":r#"
+            f.Size,s.Opacity,a.RollOffMinDistance=9,0.75,7
+            counts={}
+            for i,p in fields do
+                counts[i]=0
+                p[1]:GetPropertyChangedSignal(p[2]):Connect(function() counts[i]+=1 end)
+            end
+            return f.Size,s.Opacity,a.RollOffMinDistance
+        "#}));
+        assert_eq!(edit["values"], json!([9.0,0.75,7.0]), "{edit}");
+        for seq in [2,5] {
+            let delta = json!({"version":1,"delta":true,"sequence":seq+2,"actions":[
+                {"kind":"set","sequence":seq,"id":"f","fields":{"heat_xml":5,"size_xml":8}},
+                {"kind":"set","sequence":seq+1,"id":"s","fields":{"opacity_xml":0.75,"size_xml":4,"riseVelocity_xml":2}},
+                {"kind":"set","sequence":seq+2,"id":"a","fields":{"xmlRead_MinDistance_3":6,"xmlRead_MaxDistance_3":150}}
+            ]});
+            store.apply_delta(&delta).unwrap();
+            let next = SharedWorldView::projected(store.view(), context.clone());
+            let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":50,"delta":delta}), shared.then_some(&next)).unwrap();
+            assert_eq!(update["ok"], true, "{update}");
+            let result = command(&mut session, json!({"op":"execute","source":"return table.concat(counts,','),read()"}));
+            assert_eq!(result["values"], json!(["1,1,0,1,1,1,1",5.0,8.0,0.75,4.0,2.0,6.0,150.0]), "shared={shared}: {result}");
+        }
+    }
+}
+
+#[test]
 fn stored_humanoid_health_preserves_intermediate_events_and_death() {
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};
