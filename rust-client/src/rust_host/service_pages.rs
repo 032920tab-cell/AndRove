@@ -75,17 +75,7 @@ impl UserData for LocalPages {
 use crate::rust_host::{client_data, scoped_user};
 
 fn rows(lua: &Lua, ctx: &WorldRef, topic: &str, id: i64) -> mlua::Result<Vec<Json>> {
-    let record = client_data::keyed_record(lua, ctx, topic, &id.to_string()).or_else(|| {
-        // An explicit empty list (or null) masks the legacy local list.
-        if topic != "friendPages" || id <= 0 {
-            return None;
-        }
-        let local = ctx.borrow().snapshot["local_player"].as_str()?.to_owned();
-        if player_user_id(ctx, &local) != id {
-            return None;
-        }
-        ctx.borrow().snapshot.get("friends").cloned()
-    });
+    let record = client_data::keyed_record(lua, ctx, topic, &id.to_string());
     match record {
         None | Some(Json::Null) => Ok(Vec::new()),
         Some(Json::Array(rows)) if rows.len() <= 10000 => Ok(rows),
@@ -93,25 +83,21 @@ fn rows(lua: &Lua, ctx: &WorldRef, topic: &str, id: i64) -> mlua::Result<Vec<Jso
     }
 }
 
-fn friend_id(row: &Json) -> Option<i64> {
-    row.as_i64()
-        .or_else(|| row["Id"].as_i64())
-        .filter(|n| *n > 0)
+pub(super) fn friend_id(row: &Json) -> Option<i64> {
+    let id = row.as_i64().or_else(|| row["Id"].as_i64()).or_else(|| row["id"].as_i64())?;
+    ((1..=9_007_199_254_740_991).contains(&id)
+        && ["Id", "id", "UserId", "userId"].iter()
+            .all(|key| row.get(*key).is_none_or(|v| v.as_i64() == Some(id))))
+        .then_some(id)
 }
 
-pub(super) fn contains_friend(lua: &Lua, ctx: &WorldRef, uid: i64, target: i64) -> Option<bool> {
-    let key = uid.to_string();
-    let contains = |value: &Json| {
-        value.as_array().is_some_and(|rows| {
-            rows.len() <= 10000 && rows.iter().any(|row| friend_id(row) == Some(target))
-        })
-    };
-    if let Some(record) = ctx.borrow().snapshot["client_api"]["friendPages"].get(&key) {
-        return Some(contains(record));
-    }
-    client_data::lookup(lua, "friendPages", Some(&key), None)
-        .as_ref()
-        .map(contains)
+pub(super) fn contains_friend(lua: &Lua, ctx: &WorldRef, uid: i64, target: i64) -> mlua::Result<Option<bool>> {
+    let mut found = false;
+    let supplied = client_data::visit_membership(lua, ctx, uid, "friendPages", "friendPageChunks", |row| {
+        found = friend_id(row) == Some(target);
+        Ok(!found)
+    })?;
+    Ok(supplied.then_some(found))
 }
 
 pub(super) fn friends(
@@ -120,36 +106,53 @@ pub(super) fn friends(
     players: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
-    let id = nonnegative_i64_arg(args.front(), "GetFriendsAsync", "userId")?;
+    let id = match scoped_user::argument(ctx, args.front())? {
+        Some(uid) => uid,
+        None => nonnegative_i64_arg(args.front(), "GetFriendsAsync", "userId")?,
+    };
     let mut pages = LocalPages::empty("FriendPages");
-    let rows = rows(lua, ctx, "friendPages", id)?;
-    let mut seen = std::collections::HashSet::new();
-    let direct = |row: &Json| row["Username"].as_str().is_some_and(|s| !s.is_empty());
-    let missing = rows
-        .iter()
-        .filter(|row| !direct(row))
-        .filter_map(friend_id)
-        .filter(|uid| *uid != id && seen.insert(*uid));
+    // Project each chunk before releasing it. Do not retain private fields
+    // or duplicate the entire host list while resolving missing profiles.
+    let mut rows = Vec::new();
+    let mut collect = |row: &Json| {
+        if let Some(uid) = friend_id(row).filter(|&uid| uid != id) {
+            let name = row.get("Username").or_else(|| row.get("name"))
+                .and_then(Json::as_str).filter(|s| !s.is_empty());
+            let direct = name.map(|name| {
+                let display = row.get("DisplayName").or_else(|| row.get("displayName"))
+                    .and_then(Json::as_str).filter(|s| !s.is_empty()).unwrap_or(name);
+                json!({"Id":uid,"Username":name,"DisplayName":display})
+            });
+            rows.push((uid, direct));
+        }
+        Ok(true)
+    };
+    if !client_data::visit_membership(lua, ctx, id, "friendPages", "friendPageChunks", &mut collect)? {
+        let w = ctx.borrow();
+        if id > 0 && w.snapshot["local_player"].as_str().is_some_and(|local| player_user_id(ctx, local) == id) {
+            if let Some(list) = w.snapshot.get("friends").filter(|v| !v.is_null()) {
+                for row in list.as_array().filter(|a| a.len() <= 10000)
+                    .ok_or_else(|| mlua::Error::runtime("Invalid friends list"))? {
+                    collect(row)?;
+                }
+            }
+        }
+    }
     let roster = (ctx.borrow().snapshot["offline_sandbox"] == true).then_some(players);
+    let mut seen = std::collections::HashSet::new();
+    let missing = rows.iter().filter_map(|(uid, direct)| {
+        (direct.is_none() && seen.insert(*uid)).then_some(*uid)
+    });
     let profiles = client_data::profiles(lua, ctx, missing, roster);
     seen.clear();
-    for row in rows {
-        let Some(uid) = friend_id(&row) else {
-            continue;
-        };
-        if uid == id || seen.contains(&uid) {
+    for (uid, direct) in rows {
+        if seen.contains(&uid) {
             continue;
         }
-        let item = if let Some(name) = row["Username"].as_str().filter(|s| !s.is_empty()) {
-            let display = row["DisplayName"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(name);
-            json!({"Id":uid,"Username":name,"DisplayName":display})
+        let item = if let Some(item) = direct {
+            item
         } else {
-            let Some(profile) = profiles.get(&uid) else {
-                continue;
-            };
+            let Some(profile) = profiles.get(&uid) else { continue };
             json!({"Id":uid,"Username":profile.username,"DisplayName":profile.display})
         };
         seen.insert(uid);

@@ -1481,6 +1481,41 @@ fn relationship_pages_keep_source_and_retry_missing_host_rows() {
 }
 
 #[test]
+fn friend_checks_and_pages_follow_the_same_user_scoped_chunks() {
+    let mut vm=Runtime::new(snapshot(),32).unwrap();
+    let first: Vec<_>=(10..60).map(|id| json!({"Id":id,"Username":format!("user{id}")})).collect();
+    let mut data=json!({
+        "friendPages":{"4":{"data":first,"nextPageCursor":"more"},
+            "8":{"data":[],"nextPageCursor":"more"}},
+        "friendPageChunks":{"8":{"more":{"data":[{"Id":90,"Username":"Other"}]}}}
+    });
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(data.clone())))).unwrap();
+    run(&mut vm,r#"
+        local p=game.Players.LocalPlayer
+        assert(p:IsFriendsWithAsync(10))
+        assert(not pcall(p.IsFriendsWith,p,90))
+        assert(not pcall(game.Players.GetFriendsAsync,game.Players,4))
+        assert(game.Players:GetFriendsAsync(8):GetCurrentPage()[1].Id==90)
+    "#);
+    data["friendPageChunks"]["4"]=json!({"more":{"userId":4,"data":[
+        {"id":10,"name":"Duplicate"},{"id":77,"name":"Sky","displayName":"Cloud","private":1},
+        {"Id":78,"id":79,"Username":"Conflicting"},4
+    ]}});
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(data)))).unwrap();
+    run(&mut vm,r#"
+        local p=game.Players.LocalPlayer
+        assert(p:IsFriendsWithAsync(77) and p:IsBestFriendsWith(User.fromId(77)))
+        assert(not p:IsBestFriendsWith(4) and not p:IsFriendsWith(78) and not p:IsFriendsWith(90))
+        local pages=game.Players:GetFriendsAsync(User.fromId(4))
+        assert(not pages.IsFinished and #pages:GetCurrentPage()==50)
+        pages:AdvanceToNextPageAsync()
+        local rows=pages:GetCurrentPage()
+        assert(pages.IsFinished and #rows==1 and rows[1].Id==77)
+        assert(rows[1].Username=="Sky" and rows[1].DisplayName=="Cloud" and rows[1].private==nil)
+    "#);
+}
+
+#[test]
 fn late_public_roles_fill_group_summaries_without_replacing_earlier_roles() {
     let mut initial = snapshot();
     initial["client_api"]["groupRoles"]=json!({"4":{"data":[

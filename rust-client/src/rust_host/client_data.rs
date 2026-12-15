@@ -164,6 +164,8 @@ pub trait Provider: 'static {
     /// of public {Id, Username, DisplayName} records or friend IDs. For
     /// ID-only entries, supply public profiles through `userInfo`. Missing
     /// profiles are omitted from pages, not from membership checks.
+    /// For {data, nextPageCursor} lists use `friendPageChunks` keyed
+    /// by user ID and cursor. Lowercase id/name/displayName are accepted.
     /// `userInfo` uses decimal user IDs; `userIds` uses lowercase usernames.
     /// Snapshot userInfo rows also allow reverse lookup when unambiguous.
     /// Unkeyed teleportArrival is read once per world. Supply only client-
@@ -259,6 +261,7 @@ pub(super) fn lookup(
         | "friendsInUniverse"
         | "friendsOnline"
         | "friendPages"
+        | "friendPageChunks"
         | "gamePlaces"
         | "developerProducts"
         | "productInfo"
@@ -311,6 +314,17 @@ pub(super) fn visit_groups(
     lua: &Lua,
     ctx: &world::WorldRef,
     user: i64,
+    visit: impl FnMut(&Value) -> mlua::Result<bool>,
+) -> mlua::Result<bool> {
+    visit_membership(lua, ctx, user, "groupRoles", "groupRolePages", visit)
+}
+
+pub(super) fn visit_membership(
+    lua: &Lua,
+    ctx: &world::WorldRef,
+    user: i64,
+    topic: &str,
+    continuations: &str,
     mut visit: impl FnMut(&Value) -> mlua::Result<bool>,
 ) -> mlua::Result<bool> {
     use mlua::Error;
@@ -318,22 +332,29 @@ pub(super) fn visit_groups(
     let world = ctx.borrow();
     let api = &world.snapshot["client_api"];
     let mut host;
-    let mut page = if let Some(row) = api["groupRoles"].get(&key) {
+    let mut page = if let Some(row) = api[topic].get(&key) {
         row
     } else {
-        let Some(first) = lookup(lua, "groupRoles", Some(&key), None) else {
+        let Some(first) = lookup(lua, topic, Some(&key), None) else {
             return Ok(false);
         };
         host = first;
         &host
     };
+    if topic == "friendPages" && page.is_null() {
+        return Ok(true);
+    }
     let mut seen = std::collections::HashSet::new();
     let mut remaining = 10_000;
     loop {
         if ["UserId", "userId"].iter().any(|k| page.get(*k).is_some_and(|v| v.as_i64() != Some(user))) {
             return Err(Error::runtime("Unexpected membership user"));
         }
-        let rows = page["data"].as_array().filter(|a| a.len() <= remaining)
+        let rows = if topic == "friendPages" && page.is_array() && seen.is_empty() {
+            page.as_array()
+        } else {
+            page["data"].as_array()
+        }.filter(|a| a.len() <= remaining)
             .ok_or_else(|| Error::runtime("Invalid membership data"))?;
         remaining -= rows.len();
         for row in rows {
@@ -347,11 +368,11 @@ pub(super) fn visit_groups(
             Value::String(s) if s.len() <= 512 && seen.len() < 1024 && seen.insert(s.clone()) => s,
             _ => return Err(Error::runtime("Invalid membership cursor")),
         };
-        page = if let Some(pages) = api.get("groupRolePages") {
+        page = if let Some(pages) = api.get(continuations) {
             pages.get(&key).and_then(|p| p.get(cursor))
                 .ok_or_else(|| Error::runtime("Membership page unavailable"))?
         } else {
-            host = lookup(lua, "groupRolePages", Some(&key), Some(cursor))
+            host = lookup(lua, continuations, Some(&key), Some(cursor))
                 .ok_or_else(|| Error::runtime("Membership page unavailable"))?;
             &host
         };

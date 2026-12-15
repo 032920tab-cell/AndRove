@@ -1693,7 +1693,7 @@ fn player_method(
             let is_friend = if own_uid == Some(requested_uid) {
                 false
             } else {
-                player_friend_override(lua, ctx, id, own_uid, requested_uid)
+                player_friend_override(lua, ctx, id, own_uid, requested_uid)?
             };
             result.push_back(Value::Boolean(is_friend));
         }
@@ -1788,7 +1788,7 @@ fn resolve_network_ping_seconds(ctx: &WorldRef) -> f64 {
         .map_or(0.045, |ms| ms / 1000.)
 }
 
-fn player_friend_override(lua: &Lua, ctx: &WorldRef, player_id: &str, own_uid: Option<i64>, target_uid: i64) -> bool {
+fn player_friend_override(lua: &Lua, ctx: &WorldRef, player_id: &str, own_uid: Option<i64>, target_uid: i64) -> mlua::Result<bool> {
     let world = ctx.borrow();
     if let Some(list) = world
         .nodes
@@ -1796,18 +1796,18 @@ fn player_friend_override(lua: &Lua, ctx: &WorldRef, player_id: &str, own_uid: O
         .and_then(|n| n.local_overrides.get("__Friends"))
         .and_then(Json::as_array)
     {
-        return list.iter().any(|v| v.as_i64() == Some(target_uid));
+        return Ok(list.iter().any(|v| service_pages::friend_id(v) == Some(target_uid)));
     }
     let local = world.snapshot.get("local_player").and_then(Json::as_str) == Some(player_id);
     let legacy = local && world.snapshot.get("friends").and_then(Json::as_array)
-        .is_some_and(|list| list.iter().any(|v| v.as_i64() == Some(target_uid)));
+        .is_some_and(|list| list.iter().any(|v| service_pages::friend_id(v) == Some(target_uid)));
     drop(world);
     if let Some(uid) = own_uid {
-        if let Some(found) = service_pages::contains_friend(lua, ctx, uid, target_uid) {
-            return found;
+        if let Some(found) = service_pages::contains_friend(lua, ctx, uid, target_uid)? {
+            return Ok(found);
         }
     }
-    legacy
+    Ok(legacy)
 }
 
 fn player_group_info(ctx: &WorldRef, player_id: &str, group_id: i64) -> (bool, i64, String) {
@@ -9420,6 +9420,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     for (name, method) in [
         ("GetNetworkPing", player_network_ping as world::Method),
         ("IsFriendsWith", player_is_friends_with),
+        ("IsBestFriendsWith", player_is_friends_with),
         ("isFriendsWith", player_is_friends_with),
         ("IsFriendsWithAsync", player_is_friends_with),
         ("IsInGroup", player_is_in_group),
