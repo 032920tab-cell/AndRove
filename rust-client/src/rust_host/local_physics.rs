@@ -2924,6 +2924,7 @@ struct SimulatedAssembly {
     humanoid_walk_vel: Option<[f64; 2]>,
     walk: Option<Box<physics_walk::Walk>>,
     horizontal_drive: bool,
+    plane_drift: bool,
     movers: Vec<MoverSpec>,
     members: Vec<MemberInit>,
 }
@@ -3693,6 +3694,7 @@ fn run_simulation(
             humanoid_walk_vel,
             walk,
             horizontal_drive: false,
+            plane_drift: false,
             movers: combined_movers,
             members,
         });
@@ -3793,10 +3795,19 @@ fn run_simulation(
 
     // Only the bound endpoints need angular response. Unrelated boxes
     // should not start allocating tensors just because a joint exists.
-    for mc in &mech_constraints {
+    let mut plane_steps = Vec::new();
+    for (index, mc) in mech_constraints.iter().enumerate() {
         // Constraint impulses must not be overwritten by walking input.
         for i in [mc.ep0.body(), mc.ep1.body()].into_iter().flatten() {
             assemblies[i].walk = None;
+        }
+        if gravity != 0. && matches!(mc.kind, ConstraintKind::Plane) {
+            plane_steps.push(index);
+            for i in [mc.ep0.body(), mc.ep1.body()].into_iter().flatten() {
+                let body = &mut assemblies[i];
+                body.plane_drift = body.movers.is_empty() && body.humanoid_id.is_none()
+                    && !body.controller_driven && !body.humanoid_flying;
+            }
         }
         let both = match mc.kind {
             ConstraintKind::Animation(_) | ConstraintKind::Prismatic { .. } | ConstraintKind::Rod { .. }
@@ -3814,6 +3825,20 @@ fn run_simulation(
         }
     }
 
+    // Split gravity only on passive plane bodies. Motors and other joint
+    // solvers need the full gravitational impulse when budgeting forces.
+    if !plane_steps.is_empty() {
+        for mc in &mech_constraints {
+            if matches!(mc.kind, ConstraintKind::Plane) { continue; }
+            for i in [mc.ep0.body(), mc.ep1.body()].into_iter().flatten() {
+                assemblies[i].plane_drift = false;
+            }
+        }
+        plane_steps.retain(|&index| {
+            let mc = &mech_constraints[index];
+            [mc.ep0.body(), mc.ep1.body()].into_iter().flatten().any(|i| assemblies[i].plane_drift)
+        });
+    }
     let atmosphere = air::Air::simulation(ctx, world_root_id);
     let colliders = Colliders { scene: &scene, frozen, terrain: &terrain.cells, terrain_triggers: terrain.has_triggers };
     let linked_sockets = physics_socket::linked(&mech_constraints, assemblies.len());
@@ -3881,7 +3906,8 @@ fn run_simulation(
         for asm in &mut assemblies {
             asm.step_start = asm.pos;
             if let Some(path) = &mut asm.arcs { path.clear(); }
-            accumulate_forces(ctx, asm, gravity, h, mover_loads);
+            let acceleration = if asm.plane_drift { 0.5 * gravity } else { gravity };
+            accumulate_forces(ctx, asm, acceleration, h, mover_loads);
             if let Some(air) = &atmosphere {
                 air.apply(ctx, asm, h, start_time + elapsed);
             }
@@ -3955,6 +3981,13 @@ fn run_simulation(
                     });
             }
         }
+        // Enforce the normal velocity at the initial lever arm before
+        // drifting. The final projection uses the rotated plane instead.
+        for &index in &plane_steps {
+            let mc = &mech_constraints[index];
+            loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
+                |b| project_plane(mc, b));
+        }
         flights.begin();
         for (index, asm) in assemblies.iter_mut().enumerate() {
             clamp_motion(asm);
@@ -3995,6 +4028,13 @@ fn run_simulation(
         if sweep {
             flights.advance(ctx, &mut assemblies, colliders, &surface_rows, &no_collide,
                 h, &mut substep_contacts, blocks.summaries.as_deref_mut(), &mut nearby, &mut blocks.shapes, trace);
+        }
+        if !plane_steps.is_empty() {
+            for asm in &mut assemblies {
+                if asm.plane_drift && !asm.grounded {
+                    asm.lin_vel[1] -= 0.5 * gravity * h;
+                }
+            }
         }
         if contact_order.len() > 1 {
             solve_dynamic_collisions(

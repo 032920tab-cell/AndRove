@@ -383,7 +383,7 @@ fn moving_rails_engage_only_outward_stops_and_hold_locked_sliders() {
 fn plane_gravity_uses_the_slide_direction_and_projected_support_point() {
     let coarse = plane_gravity_error(60);
     let fine = plane_gravity_error(240);
-    assert!(coarse < 0.25 && fine < 0.08 && fine <= coarse * 0.4,
+    assert!(coarse < 0.003 && fine < 0.001 && fine < coarse,
         "relative energy error at 60 Hz: {coarse}, 240 Hz: {fine}");
 }
 
@@ -2936,6 +2936,22 @@ fn plane_constraint_uses_first_axis_and_allows_sliding_and_spinning() {
         q.AssemblyLinearVelocity = v(0,6,0)
         step()
         near(q.Position,v(4.05,52.1,.15))
+    "#);
+}
+
+#[test]
+fn plane_gravity_split_preserves_reaction_load_and_constant_acceleration() {
+    run(r#"
+        workspace.Gravity = 60
+        p.Anchored = true
+        local q,b = body(0)
+        a.CFrame = CFrame.Angles(0,0,math.pi/4)
+        local joint = Instance.new("PlaneConstraint",p)
+        joint.Attachment0,joint.Attachment1 = a,b
+        step()
+        near(q.Position,p.Position+v(15,-15,0)/3600,"midpoint drift")
+        near(joint:GetDebugAppliedForce(1),v(30,30,0)*q.AssemblyMass,"support")
+        near(joint:GetDebugAppliedForce(0),-joint:GetDebugAppliedForce(1),"reaction")
     "#);
 }
 

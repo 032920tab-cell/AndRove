@@ -151,6 +151,7 @@ mod tests {
             humanoid_walk_vel: None,
             walk: None,
             horizontal_drive: false,
+            plane_drift: false,
             movers: vec![],
             members: vec![],
         }
