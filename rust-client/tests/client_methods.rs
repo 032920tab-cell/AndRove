@@ -1386,6 +1386,34 @@ impl headless_luau::rust_host::client_data::Provider for Records {
 }
 
 #[test]
+fn badge_provider_is_called_once_per_unique_validated_id() {
+    use headless_luau::rust_host::client_data::{Provider, Query};
+    use std::sync::{Arc, Mutex};
+    struct Awards(Arc<Mutex<Vec<String>>>);
+    impl Provider for Awards {
+        fn lookup(&self, q: Query<'_>) -> Option<Value> {
+            if q.topic != "badges" { return None; }
+            assert_eq!(q.key, Some("4"));
+            let key = q.subkey.unwrap();
+            self.0.lock().unwrap().push(key.to_owned());
+            (key == "7").then(|| json!({"badgeId":7,"awardedDate":"2020-01-01T00:00:00.125Z"}))
+        }
+    }
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    vm.set_client_data_provider(Some(Box::new(Awards(calls.clone())))).unwrap();
+    vm.patch_client_data(json!({"badges":{"4":{"8":false}}})).unwrap();
+    run(&mut vm, r#"
+        local b=game:GetService("BadgeService")
+        assert(not pcall(b.CheckUserBadgesAsync,b,4,{7,-1}))
+        assert(not pcall(b.GetUserBadgesAsync,b,5,{7}))
+        local rows=b:GetUserBadgesAsync(4,{7,7,8,9,9})
+        assert(#rows==1 and rows[1].AwardedDate.UnixTimestampMillis==1577836800125)
+    "#);
+    assert_eq!(*calls.lock().unwrap(), ["7", "9"]);
+}
+
+#[test]
 fn lookup_and_patch_are_session_local_and_preserve_consent() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     vm.set_client_data_provider(Some(Box::new(Records(4))))

@@ -6190,6 +6190,8 @@ method_wrapper!(
     "UserHasBadgeAsync"
 );
 method_wrapper!(badge_user_has, badge_service_method, "UserHasBadge");
+method_wrapper!(badge_check_many, badge_service_method, "CheckUserBadgesAsync");
+method_wrapper!(badge_get_many, badge_service_method, "GetUserBadgesAsync");
 method_wrapper!(badge_get_info, badge_service_method, "GetBadgeInfoAsync");
 method_wrapper!(group_get_groups, group_service_method, "GetGroupsAsync");
 method_wrapper!(group_get_info, group_service_method, "GetGroupInfoAsync");
@@ -7837,14 +7839,11 @@ fn badge_service_method(
             }
             let user_id = social_records::user(ctx, values.first(), method)?;
             let badge_id = nonnegative_i64_arg(values.get(1), method, "badgeId")?;
-            let has_badge = social_records::award(lua, ctx, user_id, badge_id).or_else(|| bool_attribute_override(
-                ctx,
-                id,
-                &format!("Badge_{user_id}_{badge_id}"),
-                &format!("Badge_{badge_id}"),
-            ))
-            .unwrap_or(false);
-            out.push_back(Value::Boolean(has_badge));
+            let award = social_records::award(lua, ctx, id, user_id, badge_id);
+            out.push_back(Value::Boolean(!matches!(award, social_records::Award::Absent)));
+        }
+        "CheckUserBadgesAsync" | "GetUserBadgesAsync" => {
+            out.push_back(Value::Table(social_records::batch(lua, ctx, id, &values, method)?));
         }
         "GetBadgeInfoAsync" => {
             if values.len() != 1 {
@@ -9333,6 +9332,8 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     for (name, method) in [
         ("UserHasBadgeAsync", badge_user_has_async as world::Method),
         ("UserHasBadge", badge_user_has),
+        ("CheckUserBadgesAsync", badge_check_many),
+        ("GetUserBadgesAsync", badge_get_many),
         ("GetBadgeInfoAsync", badge_get_info),
     ] {
         world::register_method(ctx, "BadgeService", name, method);

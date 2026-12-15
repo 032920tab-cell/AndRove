@@ -510,10 +510,6 @@ pub(super) fn install(ctx: &WorldRef) {
             ("Dialog", &["GetCurrentPlayers"]),
             ("PlayerViewService", &["GetDeviceCameraCFrame"]),
             (
-                "BadgeService",
-                &["CheckUserBadgesAsync", "GetUserBadgesAsync"],
-            ),
-            (
                 "TextChatService",
                 &[
                     "CanUserChatAsync",

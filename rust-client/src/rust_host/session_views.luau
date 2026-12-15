@@ -95,32 +95,6 @@ function M.GetCurrentPlayers(o)
     return list
 end
 
-local function awards(o,user,ids,details)
-    user=uid(user)
-    assert(user==game:GetService("Players").LocalPlayer.UserId,"Badges may be checked only for the local player")
-    local result,seen={},{}
-    local limit=if details then 100 else 10
-    assert(#ids<=limit,"Maximum "..limit.." badges per request")
-    for i=1,#ids do
-        local id=rawget(ids,i)
-        assert(type(id)=="number" and id%1==0 and id>0,"Expected positive badge id")
-        if not seen[id] then
-            seen[id]=true
-            local award=read("badges",user,id)
-            if type(award)=="number" or award==true or (award==nil and o:UserHasBadgeAsync(user,id)) then
-                if details then
-                    assert(type(award)=="number","Badge award date unavailable")
-                    table.insert(result,{BadgeId=id,AwardedDate=DateTime.fromUnixTimestamp(award)})
-                else
-                    table.insert(result,id)
-                end
-            end
-        end
-    end
-    return result
-end
-function M.CheckUserBadgesAsync(o,user,ids) return awards(o,user,ids,false) end
-function M.GetUserBadgesAsync(o,user,ids) return awards(o,user,ids,true) end
 function M.CanUserChatAsync(_,id)
     assert(member(id),"Player not in this server")
     return read("canChat",uid(id))==true

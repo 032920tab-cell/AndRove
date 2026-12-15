@@ -20,7 +20,8 @@ pub trait Provider: 'static {
     /// Group and badge topics use decimal keys. `groupInfo` and `badgeInfo`
     /// take the object ID; `groupRoles` takes a user ID and returns the
     /// groups/roles response (`data` array). `badges` takes user ID and
-    /// badge ID as key/subkey and returns a bool or Unix award timestamp.
+    /// badge ID as key/subkey. Return a bool for ownership only, Unix
+    /// seconds, an ISO date or a {badgeId, awardedDate} award record.
     /// `allies` and `enemies` take the group ID and a decimal start index
     /// for a relatedGroups page, or just the group ID for a full array.
     /// `appearance` takes a user ID and returns an avatar record;

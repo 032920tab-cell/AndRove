@@ -20,6 +20,22 @@ const MULTIPLIER: u64 = 6_364_136_223_846_793_005;
 const INCREMENT: u64 = 105;
 const MAX_SEED: f64 = 9_007_199_254_740_991.0;
 
+pub(super) fn award_millis(value: &serde_json::Value) -> Option<i64> {
+    let ms = if let Some(seconds) = value.as_f64() {
+        if seconds < 0. { return None; }
+        (seconds * 1000.).floor() as i64
+    } else {
+        let iso = value.as_str()?;
+        if iso.len() < 10 || iso.len() > 64 || iso.contains('\0') { return None; }
+        parse_iso(iso.as_bytes())?.div_euclid(1000)
+    };
+    (0..=MAX_MS).contains(&ms).then_some(ms)
+}
+
+pub(super) fn from_millis(lua: &Lua, ms: i64) -> Result<Value> {
+    Ok(Value::UserData(lua.create_userdata(DateTimeValue::from_millis(ms))?))
+}
+
 /// Roblox keeps a DateTime as two boost ptimes with microsecond ticks: the
 /// UTC time and the local wall time, each computed when the value is made
 /// (decompiled player, checked on a server). Equality, the timestamps and

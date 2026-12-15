@@ -11,7 +11,13 @@ pub(super) fn user(ctx: &WorldRef, arg: Option<&Value>, method: &str) -> Result<
     }
 }
 
-pub(super) fn award(lua: &Lua, ctx: &WorldRef, user: i64, badge: i64) -> Option<bool> {
+pub(super) enum Award {
+    Absent,
+    Owned,
+    Dated(i64),
+}
+
+fn host_award(lua: &Lua, ctx: &WorldRef, user: i64, badge: i64) -> Option<Award> {
     let player = local_player_id(ctx)?;
     if world::get_property(ctx, &player, "UserId").ok()?.as_i64()? != user {
         return None;
@@ -22,7 +28,89 @@ pub(super) fn award(lua: &Lua, ctx: &WorldRef, user: i64, badge: i64) -> Option<
         .and_then(|row| row.get(&b))
         .cloned();
     let v = stored.or_else(|| client_data::lookup(lua, "badges", Some(&u), Some(&b)))?;
-    v.as_bool().or_else(|| v.as_u64().map(|_| true))
+    if let Some(flag) = v.as_bool() {
+        return Some(if flag { Award::Owned } else { Award::Absent });
+    }
+    if ["badgeId", "BadgeId"]
+        .iter()
+        .any(|key| v.get(*key).is_some_and(|id| id.as_i64() != Some(badge)))
+    {
+        return Some(Award::Absent);
+    }
+    let date = v
+        .get("AwardedDate")
+        .or_else(|| v.get("awardedDate"))
+        .unwrap_or(&v);
+    Some(crate::rust_host::temporal::award_millis(date).map_or(Award::Absent, Award::Dated))
+}
+
+pub(super) fn award(lua: &Lua, ctx: &WorldRef, service: &str, user: i64, badge: i64) -> Award {
+    host_award(lua, ctx, user, badge).unwrap_or_else(|| {
+        if bool_attribute_override(
+            ctx,
+            service,
+            &format!("Badge_{user}_{badge}"),
+            &format!("Badge_{badge}"),
+        ) == Some(true)
+        {
+            Award::Owned
+        } else {
+            Award::Absent
+        }
+    })
+}
+
+pub(super) fn batch(
+    lua: &Lua,
+    ctx: &WorldRef,
+    service: &str,
+    args: &[Value],
+    method: &str,
+) -> Result<Table> {
+    let uid = user(ctx, args.first(), method)?;
+    if local_player_id(ctx).is_none_or(|p| player_user_id(ctx, &p) != uid) {
+        return Err(Error::runtime(
+            "Badges may be checked only for the local player",
+        ));
+    }
+    let Some(Value::Table(ids)) = args.get(1) else {
+        return Err(Error::runtime("Expected badge ids"));
+    };
+    let details = method == "GetUserBadgesAsync";
+    let limit = if details { 100 } else { 10 };
+    if ids.raw_len() > limit {
+        return Err(Error::runtime(format!(
+            "Maximum {limit} badges per request"
+        )));
+    }
+    let mut unique = Vec::with_capacity(ids.raw_len());
+    for i in 1..=ids.raw_len() {
+        let badge = service_i64_arg(Some(&ids.raw_get::<Value>(i)?), method, "badgeId")?;
+        if !(1..=9_007_199_254_740_991).contains(&badge) {
+            return Err(Error::runtime("Expected positive badge id"));
+        }
+        if !unique.contains(&badge) {
+            unique.push(badge);
+        }
+    }
+    let result = lua.create_table()?;
+    for badge in unique {
+        match award(lua, ctx, service, uid, badge) {
+            Award::Absent => continue,
+            _ if !details => result.raw_push(badge)?,
+            Award::Owned => return Err(Error::runtime("Badge award date unavailable")),
+            Award::Dated(ms) => {
+                let row = lua.create_table_with_capacity(0, 2)?;
+                row.raw_set("BadgeId", badge)?;
+                row.raw_set(
+                    "AwardedDate",
+                    crate::rust_host::temporal::from_millis(lua, ms)?,
+                )?;
+                result.raw_push(row)?;
+            }
+        }
+    }
+    Ok(result)
 }
 
 fn record(lua: &Lua, ctx: &WorldRef, topic: &str, id: i64) -> Result<Json> {

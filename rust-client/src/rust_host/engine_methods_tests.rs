@@ -384,6 +384,31 @@ fn friend_history_projects_public_ids_and_distinguishes_server_from_universe() -
 }
 
 #[test]
+fn badge_queries_share_host_awards_and_preserve_milliseconds() -> Result<()> {
+    use serde_json::json;
+    let (lua, w) = setup()?;
+    super::world::set_engine_property(&w, "player", "UserId", json!(10), None)?;
+    w.borrow_mut().snapshot["client_api"] = json!({"badges":{"10":{
+        "2":{"badgeId":2,"awardedDate":"2020-01-01T00:00:00.125Z","Other":1},
+        "3":{"BadgeId":3,"AwardedDate":1700000000.25},
+        "4":{"BadgeId":5,"AwardedDate":123},
+        "5":true, "6":false, "7":-1, "8":"invalid", "9":0
+    }}});
+    lua.load(r#"
+        local b=game:GetService("BadgeService")
+        assert(b:UserHasBadgeAsync(10,2) and b:UserHasBadgeAsync(10,3))
+        assert(not b:UserHasBadgeAsync(10,4) and not b:UserHasBadgeAsync(11,2))
+        assert(table.concat(b:CheckUserBadgesAsync(10,{3,2,2,4,5,6,7,8,9}),",")=="3,2,5,9")
+        local rows=b:GetUserBadgesAsync(10,{2,3,2,4,6,7,8,9})
+        assert(#rows==3 and rows[1].BadgeId==2 and rows[1].Other==nil)
+        assert(rows[1].AwardedDate.UnixTimestampMillis==1577836800125)
+        assert(rows[2].AwardedDate.UnixTimestampMillis==1700000000250)
+        assert(rows[3].AwardedDate.UnixTimestamp==0)
+        assert(not pcall(b.GetUserBadgesAsync,b,10,{5}))
+    "#).exec()
+}
+
+#[test]
 fn session_results_follow_the_current_world() -> Result<()> {
     use serde_json::json;
     let (lua, w) = setup()?;
