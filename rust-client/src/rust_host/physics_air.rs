@@ -1,5 +1,5 @@
 //! Local normal-pressure model. The explicit evaluator and the solver use the
-//! same world-space sample points, including the velocity due to spin.
+//! same surface loads, including the velocity due to spin.
 use super::*;
 use crate::rust_host::values;
 type V = [f64; 3];
@@ -97,32 +97,30 @@ impl Load {
             self.weight += weight;
             return;
         }
+        if w != ZERO {
+            let local_flow = add3(flow, cross3(w, offset));
+            poly::visit_faces(1, rot, half, |normal, face| {
+                self.face(air.density, normal, face, offset, local_flow, w);
+            });
+            return;
+        }
+        // Uniform speed: exactly one face per moving axis is windward.
+        // The force passes through the part center, even on a welded offset.
         let axes = [col0(&rot), col1(&rot), [rot[2], rot[5], rot[8]]];
-        for i in 0..3 {
-            let (j, k) = ((i + 1) % 3, (i + 2) % 3);
-            let coefficient = 0.5 * air.density * half[j] * half[k];
-            for side in [-1., 1.] {
-                let n = scale3(axes[i], side);
-                let face = add3(offset, scale3(n, half[i]));
-                for a in [-0.5, 0.5] {
-                    for b in [-0.5, 0.5] {
-                        let arm = add3(
-                            face,
-                            add3(scale3(axes[j], half[j] * a), scale3(axes[k], half[k] * b)),
-                        );
-                        let speed = dot3(add3(flow, cross3(w, arm)), n);
-                        if speed <= 0. {
-                            continue;
-                        }
-                        let pressure = coefficient * speed * speed;
-                        let force = scale3(n, -pressure);
-                        self.force = add3(self.force, force);
-                        self.torque = add3(self.torque, cross3(arm, force));
-                        self.moment = add3(self.moment, scale3(arm, pressure));
-                        self.weight += pressure;
-                    }
-                }
+        for (i, axis) in axes.into_iter().enumerate() {
+            let speed = dot3(flow, axis);
+            if speed == 0. {
+                continue;
             }
+            let area = 4. * half[(i + 1) % 3] * half[(i + 2) % 3];
+            let weight = 0.5 * air.density * area * speed * speed;
+            let normal = scale3(axis, speed.signum());
+            let force = scale3(normal, -weight);
+            let center = add3(offset, scale3(normal, half[i]));
+            self.force = add3(self.force, force);
+            self.torque = add3(self.torque, cross3(offset, force));
+            self.moment = add3(self.moment, scale3(center, weight));
+            self.weight += weight;
         }
     }
 
@@ -869,6 +867,42 @@ mod checks {
                 mesh:Destroy()
             end
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn spinning_cube_integrates_four_half_faces() {
+        let (lua, ctx, _) = tests::setup_world(vec![]);
+        world::set_engine_property(
+            &ctx,
+            "ws",
+            "FluidForces",
+            json!({"$enum":{"type":"FluidForces","value":1}}),
+            None,
+        )
+        .unwrap();
+        lua.load(
+            r#"
+            workspace.Gravity=0
+            local p=Instance.new("Part",workspace)
+            p.Size=Vector3.one*2
+            p.Position=Vector3.new(0,50,0)
+            local sensor=Instance.new("FluidForceSensor",p)
+            local rho=Instance.new("AtmosphereSensor",p).AirDensity
+            -- Each of four faces contributes rho*w^2*integral_0^1(x^3 dx).
+            local spin=Vector3.new(0,0,10)
+            local expected=Vector3.new(0,0,-100*rho)
+            local f,t,c=sensor:EvaluateAsync(Vector3.zero,spin,p.CFrame)
+            assert(rho>0 and (t-expected).Magnitude<rho*.001,tostring(t))
+            assert(f.Magnitude<1e-6 and c.Magnitude<1e-6)
+            p.AssemblyAngularVelocity=spin
+            assert((sensor.Torque-expected).Magnitude<rho*.001)
+            workspace:StepPhysics(1/240,{p})
+            assert(p.AssemblyLinearVelocity.Magnitude<1e-6)
+            assert(p.AssemblyAngularVelocity.Z<10 and p.AssemblyAngularVelocity.Z>0)
+        "#,
+        )
+        .exec()
+        .unwrap();
     }
 
     #[test]
