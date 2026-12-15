@@ -281,45 +281,73 @@ pub(crate) fn sample_bounds(
             wet.fraction = (volume / total).min(1.);
             wet.gradient = (wet.gradient / total).max(0.);
             wet.center = wet.center.map(|v| v / volume);
-            wet.submerged = sensor
-                && wet.fraction >= 1. - 1e-9
-                && above >= size[0] * size[2] * CELL_SIZE * (1. - 1e-9);
-            if let Some((p, r)) = sphere.filter(|_| !sensor && wet.fraction < 1.) {
-                if !sphere::plane(&mut wet, p, r) {
-                    let mut cut = sphere::Cut::default();
-                    visit(&mut |a, b, sign| cut.add(p, r, a, b, sign));
-                    return cut.finish(p, r);
-                }
-            }
-            if !sensor && wet.fraction < 1. && (cylinder_axis.is_some() || oriented.is_some() || mesh.is_some()) {
-                let p = std::array::from_fn(|i| min[i] + size[i] * 0.5);
-                // A single planar shore already has a cheaper analytic solution
-                // in the controller. Revisit cells only for compound boundaries.
-                if (0..3).any(|i| {
-                    let offset = (wet.center[i] - p[i]).abs();
-                    (offset - size[i] * 0.5 * (1. - wet.fraction)).abs() <= size[i] * 5e-9
-                }) {
-                    return wet;
-                }
+            const FULL: f64 = 1. - 1e-9;
+            let p = std::array::from_fn(|i| min[i] + size[i] * 0.5);
+            let shaped = cylinder_axis.is_some() || oriented.is_some() || mesh.is_some();
+            let clip_cells = || {
                 if let Some((part, center, rotation, half)) = mesh {
                     if let Some(cut) = box_cut::mesh(&w, part, center, rotation, half, visit) {
-                        return cut;
+                        return Some(cut);
                     }
                 }
                 if let Some(axis) = cylinder_axis {
                     let mut cut = CylinderCut::default();
                     visit(&mut |a, b, sign| cut.add(axis, p, size, a, b, sign));
-                    return cut.finish(p);
+                    return Some(cut.finish(p));
                 }
                 if let Some(body) = oriented {
                     if body.shape == 2 {
                         let mut cut = CylinderCut::default();
                         visit(&mut |a,b,sign| tilted::add(&mut cut, body, a, b, sign));
-                        return cut.finish(body.center);
+                        return Some(cut.finish(body.center));
                     }
                     let mut cut = box_cut::Cut::default();
                     visit(&mut |a,b,sign| cut.add(body,a,b,sign));
-                    return cut.finish(body);
+                    return Some(cut.finish(body));
+                }
+                None
+            };
+            if sensor {
+                let mut covered = above >= size[0] * size[2] * CELL_SIZE * FULL;
+                if !covered && above > 0. && cost <= 512 && (sphere.is_some() || cylinder_axis == Some(1)) {
+                    // The overhead column has the same disk as the silhouette.
+                    let top = [p[0], max[1] + CELL_SIZE * 0.5, p[2]];
+                    let span = [size[0], CELL_SIZE, size[2]];
+                    let mut column = CylinderCut::default();
+                    visit(&mut |a,b,sign| column.add(1, top, span, a, b, sign));
+                    covered = column.fraction >= FULL;
+                }
+                // Full box coverage already proves immersion. Only revisit
+                // partial boxes when a dry corner could be outside the body.
+                if covered && wet.touches {
+                    wet.submerged = if wet.fraction >= FULL {
+                        true
+                    } else if cost > 512 {
+                        false
+                    } else if let Some((center, r)) = sphere {
+                        let mut cut = sphere::Cut::default();
+                        visit(&mut |a,b,sign| cut.add(center, r, a, b, sign));
+                        cut.finish(center, r).fraction >= FULL
+                    } else {
+                        clip_cells().is_some_and(|cut| cut.fraction >= FULL)
+                    };
+                }
+                return wet;
+            }
+            if wet.fraction < 1. {
+                if let Some((center, r)) = sphere {
+                    if !sphere::plane(&mut wet, center, r) {
+                        let mut cut = sphere::Cut::default();
+                        visit(&mut |a,b,sign| cut.add(center, r, a, b, sign));
+                        return cut.finish(center, r);
+                    }
+                } else if shaped {
+                    // A single planar shore has a cheaper analytic solution.
+                    let planar = (0..3).any(|i| {
+                        let offset = (wet.center[i] - p[i]).abs();
+                        (offset - size[i] * 0.5 * (1. - wet.fraction)).abs() <= size[i] * 5e-9
+                    });
+                    if !planar { return clip_cells().unwrap_or(wet); }
                 }
             }
         }

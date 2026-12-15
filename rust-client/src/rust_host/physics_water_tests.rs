@@ -97,6 +97,13 @@ fn closed_mesh_waterline_tracks_rotation_and_center_of_lift() {
         near(s.BuoyancyForce.Y,0,.01)
         mesh.CFrame=cf(0,24,0)
         assert(probe.TouchingSurface and probe.FullySubmerged)
+        mesh.Size=v(10,10,10)
+        t:FillBlock(cf(6,26,6),v(4,4,4),Enum.Material.Air)
+        assert(probe.FullySubmerged,"empty tetrahedron corner")
+        t:FillBlock(cf(-2,22,-2),v(4,4,4),Enum.Material.Air)
+        assert(not probe.FullySubmerged,"dry voxel crosses tetrahedron")
+        fill()
+        mesh.Size=v(2,2,2)
         near(s.BuoyancyTorque.Magnitude,0,.01)
         workspace:StepPhysics(.1,{mesh})
         near(mesh.AssemblyAngularVelocity.Magnitude,0)
@@ -650,6 +657,53 @@ fn snapshot_water_drives_buoyancy_drag_and_sensors() {
         t:FillBlock(cf(-6,22,2),v(4,4,4),Enum.Material.Water)
         assert(probe.FullySubmerged,"water edit")
     "#)).exec().unwrap();
+}
+
+#[test]
+fn sloped_submersion_excludes_empty_space_beneath_the_overhead_layer() {
+    run(r#"
+        fill()
+        local p,s=part(0,24,1)
+        p.Anchored=true
+        p.Size=v(10,18,18)
+        t:FillBlock(cf(2,26,-10),v(4,4,4),Enum.Material.Air)
+        for _,shape in {Enum.PartType.Wedge,Enum.PartType.Cylinder} do
+            p.Shape=shape
+            p.CFrame=cf(0,19,0)
+            assert(s.FullySubmerged,tostring(shape))
+            p.CFrame=cf(0,26,0)*CFrame.Angles(0,math.pi,0)
+            assert(not s.FullySubmerged,tostring(shape))
+        end
+    "#)
+}
+
+#[test]
+fn round_submersion_ignores_dry_corners_but_requires_water_over_the_rim() {
+    run(r#"
+        fill()
+        local p,s=part(0,24,1)
+        p.Anchored=true
+        p.Size=v(10,10,10)
+        local function cell(x,y,z,mat)
+            t:FillBlock(cf(x,y,z),v(4,4,4),mat)
+        end
+        for _,shape in {Enum.PartType.Ball,Enum.PartType.Cylinder} do
+            p.Shape=shape
+            p.CFrame=cf(0,24,0)*CFrame.Angles(0,0,math.pi/2)
+            cell(6,26,6,Enum.Material.Air)
+            cell(6,34,6,Enum.Material.Air)
+            assert(s.FullySubmerged,"dry corner outside circular footprint")
+            cell(6,34,2,Enum.Material.Air)
+            assert(not s.FullySubmerged,"missing water over the rim")
+            cell(6,34,2,Enum.Material.Water)
+            assert(s.FullySubmerged,"overhead repaired")
+            cell(6,26,2,Enum.Material.Air)
+            assert(not s.FullySubmerged,"missing water inside the rim")
+            cell(6,26,2,Enum.Material.Water)
+        end
+        p.Shape=Enum.PartType.Block
+        assert(not s.FullySubmerged,"the same dry corner cuts a box")
+    "#);
 }
 
 #[test]
