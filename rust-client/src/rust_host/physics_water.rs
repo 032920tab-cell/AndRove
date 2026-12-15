@@ -9,28 +9,26 @@ mod wedge;
 pub(super) const SWIM_SPEED: f64 = 0.875;
 const LINEAR_DRAG: f64 = 10.;
 
-// A spinning round part must not change its waterline as the corners of
-// its local bounding box rotate. Cylinders run along the local X axis.
+// Match the physical volume, inertia and contact solver. A stretched Size
+// does not enlarge a ball or cylinder beyond its smallest radial diameter.
+fn physical_half(shape: u8, [x, y, z]: [f64; 3]) -> [f64; 3] {
+    match shape {
+        0 => [x.min(y).min(z); 3],
+        2 => [x, y.min(z), y.min(z)],
+        _ => [x, y, z],
+    }
+}
+
 fn extents(shape: u8, rot: &[f64; 9], half: [f64; 3]) -> [f64; 3] {
-    if !matches!(shape, 0 | 2) {
-        return world_extents(rot, half);
+    match shape {
+        0 => half,
+        // Spin about the cylinder's local X axis cannot change its rim.
+        2 => std::array::from_fn(|i| {
+            let axis = rot[3 * i];
+            half[0] * axis.abs() + half[1] * (1. - axis * axis).max(0.).sqrt()
+        }),
+        _ => world_extents(rot, half),
     }
-    if shape == 0 && half[0] == half[1] && half[1] == half[2] {
-        return half;
-    }
-    std::array::from_fn(|i| {
-        let axis = rot[3 * i];
-        let x = axis * half[0];
-        if shape == 2 && half[1] == half[2] {
-            // Spin around X cannot change a circular rim. Avoid rounding
-            // the two radial columns independently at tangent contacts.
-            return x.abs() + half[1] * (1. - axis * axis).max(0.).sqrt();
-        }
-        let y = rot[3 * i + 1] * half[1];
-        let z = rot[3 * i + 2] * half[2];
-        let radial = y * y + z * z;
-        if shape == 2 { x.abs() + radial.sqrt() } else { (x * x + radial).sqrt() }
-    })
 }
 
 pub(super) fn immersion(
@@ -43,9 +41,10 @@ pub(super) fn immersion(
     half: [f64; 3],
     sensor: bool,
 ) -> water::Immersion {
+    let half = physical_half(shape, half);
     let ext = extents(shape, rot, half);
     let bounds = Aabb3::from_center_extents(pos, ext);
-    let sphere = shape == 0 && half[0] == half[1] && half[1] == half[2];
+    let sphere = shape == 0;
     let mut wet = water::sample_bounds(ctx, terrain, bounds.min, bounds.max, sensor,
         sphere.then_some((pos, half[0])));
     if sensor || wet.fraction <= 0. || sphere { return wet; }

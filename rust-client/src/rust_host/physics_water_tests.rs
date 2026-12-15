@@ -201,6 +201,36 @@ fn dry_ball_beyond_water_corner_gets_no_lift() {
 }
 
 #[test]
+fn stretched_round_parts_displace_only_their_physical_radius() {
+    run(r#"
+        fill()
+        for _,case in {
+            {Enum.PartType.Ball, v(2,6,4), 5/32},
+            {Enum.PartType.Ball, v(4,6,2), 5/32},
+            {Enum.PartType.Cylinder, v(4,6,2), 1/3-math.sqrt(3)/(4*math.pi)},
+            {Enum.PartType.Cylinder, v(4,2,6), 1/3-math.sqrt(3)/(4*math.pi)},
+        } do
+            local body,probe=part(0,42,case[3])
+            body.Shape=case[1]
+            body.Size=case[2]
+            local sensor=Instance.new("FluidForceSensor",body)
+            for _,angle in {0,.7,math.pi/2} do
+                body.CFrame=cf(0,42,0)*CFrame.Angles(angle,0,0)
+                near(sensor.BuoyancyForce.Y,0)
+                assert(not probe.TouchingSurface)
+                body.CFrame=cf(0,40.5,0)*CFrame.Angles(angle,0,0)
+                near(sensor.BuoyancyForce.Y,workspace.Gravity*body.Mass,.01)
+                near(sensor.BuoyancyTorque.Magnitude,0,.01)
+            end
+            workspace:StepPhysics(.25,{body})
+            near(body.Position.Y,40.5)
+            near(body.AssemblyLinearVelocity.Magnitude,0)
+            body:Destroy()
+        end
+    "#)
+}
+
+#[test]
 fn round_waterlines_ignore_spin_and_spheres_displace_a_cap() {
     run(r#"
         fill()
