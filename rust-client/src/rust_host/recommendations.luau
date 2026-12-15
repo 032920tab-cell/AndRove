@@ -28,9 +28,13 @@ local function item(row,owner,config,author)
         assert(result.Creator and result.Creator.CreatorType==Enum.CreatorType.User
             and result.Creator.CreatorId==(author or owner),"Creator mismatch")
     end
-    if row.Visibility~=nil and row.Visibility~="Public" and row.Visibility~=Enum.RecommendationItemVisibility.Public then
-        assert(config=="PlayerOwnedItems" and (row.Visibility=="Private" or
-            row.Visibility==Enum.RecommendationItemVisibility.Private),"Unexpected item visibility")
+    if row.Visibility~=nil then
+        local visibility=row.Visibility
+        if type(visibility)=="string" then visibility=Enum.RecommendationItemVisibility[visibility] end
+        assert(visibility==Enum.RecommendationItemVisibility.Public or
+            (config=="PlayerOwnedItems" and visibility==Enum.RecommendationItemVisibility.Private),
+            "Unexpected item visibility")
+        result.Visibility=visibility
     end
     if row.CustomTags then
         result.CustomTags={}
@@ -174,8 +178,11 @@ function M.LogImpressionEvent(_,action,id,trace,details)
     event("RecommendationImpression",action,id,trace,details)
 end
 function M.LogPreferenceEvent(_,action,target,id,trace,itemId)
+    -- Preferences outside a recommendation feed have no card identifiers.
+    if trace~=nil and trace~="" then text(trace) end
+    if itemId~=nil and itemId~="" then text(itemId) end
     emit("analytics",{kind="RecommendationPreference",Type=action.Name,TargetType=target.Name,
-        TargetId=text(id),TracingId=trace and text(trace),ItemId=itemId and text(itemId)})
+        TargetId=text(id),TracingId=trace,ItemId=itemId})
 end
 function M.RemoveItemAsync(_,id)
     text(id)

@@ -252,6 +252,50 @@ fn feature_search_parameters_keep_independent_typed_snapshots() -> Result<()> {
 }
 
 #[test]
+fn recommendation_preferences_and_owned_visibility_survive_host_projection() -> Result<()> {
+    let (lua, w) = setup()?;
+    let game = w.borrow().nodes.first_live_id_of_class("DataModel").unwrap();
+    world::set_engine_property(&w, &game, "GameId", json!(12), None)?;
+    world::set_engine_property(&w, "player", "UserId", json!(7), None)?;
+    w.borrow_mut().snapshot["client_api"] = json!({"recommendations":{"7":{
+        "PlayerOwnedItems":{"UniverseId":12,"UserId":7,"data":[{
+            "ItemId":"A","TracingId":"trace","ReferenceId":"own",
+            "Creator":{"CreatorType":"User","CreatorId":7},"Visibility":"Private",
+            "Attributes":[{"Text":"hello","PrivateField":"hidden"}],"CustomTags":["red"]
+        }]},
+        "RecentlyAdded":{"UniverseId":12,"UserId":7,"data":[{
+            "ItemId":"B","TracingId":"t","ReferenceId":"other","Visibility":"Private"
+        }]}
+    }}});
+    lua.load(r#"
+        local svc=game:GetService("RecommendationService")
+        local action=Enum.RecommendationPreferenceType.AddMute
+        local target=Enum.RecommendationPreferenceTargetType.CustomTag
+        svc:LogPreferenceEvent(action,target,"red","","")
+        svc:LogPreferenceEvent(action,target,"red","trace","A")
+        local request={ConfigName="PlayerOwnedItems",LocationId="Gallery"}
+        local pages=svc:GenerateItemListAsync(request)
+        local row=pages:GetCurrentPage()[1]
+        assert(row.Visibility==Enum.RecommendationItemVisibility.Private)
+        assert(row.Attributes[1].PrivateField==nil)
+        row.Attributes[1].Text="edited"
+        row.CustomTags[1]="edited"
+        local again=pages:GetCurrentPage()[1]
+        assert(again.Attributes[1].Text=="hello" and again.CustomTags[1]=="red")
+        request.ConfigName="RecentlyAdded"
+        assert(not pcall(svc.GenerateItemListAsync,svc,request))
+    "#).exec()?;
+    let world = w.borrow();
+    let events = world.effects["client_analytics"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["TracingId"], "");
+    assert_eq!(events[0]["ItemId"], "");
+    assert_eq!(events[1]["TracingId"], "trace");
+    assert_eq!(events[1]["ItemId"], "A");
+    Ok(())
+}
+
+#[test]
 fn recommendation_pages_follow_ranked_session_data_and_recheck_scope() -> Result<()> {
     let (lua, w) = setup()?;
     let s = scheduler_for(&lua)?;
