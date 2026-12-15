@@ -1735,12 +1735,55 @@ fn sliding_pair_converts_transverse_motion_into_orbital_rotation() {
 }
 
 #[test]
-fn sliding_pair_offset_motor_preserves_total_momentum() {
+fn cylindrical_pair_preserves_orbital_momentum_and_independent_spin() {
+    run(r#"
+        local q,b = body(4)
+        local c = Instance.new("CylindricalConstraint",workspace)
+        c.Attachment0,c.Attachment1 = a,b
+        q.AssemblyLinearVelocity = v(0,7,0)
+        q.AssemblyAngularVelocity = v(3,0,0)
+        step()
+        local spin = q.AssemblyAngularVelocity-p.AssemblyAngularVelocity
+        near(spin,b.WorldAxis*3,"free spin")
+        near(p.AssemblyLinearVelocity+q.AssemblyLinearVelocity,v(0,7,0),"linear momentum")
+        local r = q.Position-p.Position
+        local dv = q.AssemblyLinearVelocity-p.AssemblyLinearVelocity
+        local angular = p.AssemblyAngularVelocity+q.AssemblyAngularVelocity
+        near(r:Cross(dv)*4+angular*(16/3),v(16,0,112),"angular momentum")
+        assert(p.AssemblyAngularVelocity.Z>1.49,"orbital motion")
+    "#);
+}
+
+#[test]
+fn cylindrical_pair_tracks_offset_spin_at_the_attachment() {
     run(r#"
         local q,b = body(4)
         q.Position = v(4,51,0)
+        b.Position = v(0,-1,0)
+        local c = Instance.new("CylindricalConstraint",workspace)
+        c.Attachment0,c.Attachment1 = a,b
+        q.AssemblyAngularVelocity = v(3,0,0)
+        step()
+        local station = b.WorldPosition
+        local dv = q:GetVelocityAtPosition(station)-p:GetVelocityAtPosition(station)
+        near(dv:Cross(a.WorldAxis),v(0,0,0),"no transverse slip")
+        local relative = q.AssemblyAngularVelocity-p.AssemblyAngularVelocity
+        near(relative,b.WorldAxis*3,"offset twist")
+        local r = q.Position-p.Position
+        local linear = q.AssemblyLinearVelocity-p.AssemblyLinearVelocity
+        local spin = p.AssemblyAngularVelocity+q.AssemblyAngularVelocity
+        near(r:Cross(linear)*4+spin*(16/3),v(16,0,0),"offset momentum")
+    "#);
+}
+
+#[test]
+fn sliding_pair_offset_motor_preserves_total_momentum() {
+    for class in ["PrismaticConstraint", "CylindricalConstraint"] {
+        run(&r#"
+        local q,b = body(4)
+        q.Position = v(4,51,0)
         a.Position = v(0,1,0)
-        local c = Instance.new("PrismaticConstraint",workspace)
+        local c = Instance.new("CLASS",workspace)
         c.Attachment0,c.Attachment1 = a,b
         c.ActuatorType = Enum.ActuatorType.Motor
         c.Velocity,c.MotorMaxForce = 5,48
@@ -1752,7 +1795,8 @@ fn sliding_pair_offset_motor_preserves_total_momentum() {
         near(dp:Cross(dv)*4 + spin*(16/3),v(0,0,0))
         near(p.AssemblyAngularVelocity,q.AssemblyAngularVelocity)
         assert(spin.Z > 0)
-    "#);
+    "#.replace("CLASS", class));
+    }
 }
 
 #[test]

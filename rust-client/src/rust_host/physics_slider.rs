@@ -1,4 +1,5 @@
-//! A free prismatic pair has one common rotation and one relative slide.
+//! Sliding pairs share a rotation and a relative slide. A cylinder also
+//! permits relative spin around the second attachment's axis.
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -80,18 +81,30 @@ pub(super) fn velocity(
     position_error: [f64; 3],
     stop: Stop,
     bounce: f64,
+    pivot: Option<[f64; 3]>,
 ) {
     let total = a.mass + b.mass;
     let mu = a.mass * b.mass / total;
     let r = sub3(b.center(), a.center());
     let dv = sub3(b.lin_vel, a.lin_vel);
-    let axial = dot3(axis, dv);
+    // The angular solver has already applied the motor and angular stops.
+    // Preserve its relative spin, including the velocity of an offset COM.
+    let (twist, drift) = if let Some(point) = pivot {
+        let twist = sub3(b.ang_vel, a.ang_vel);
+        (twist, cross3(twist, sub3(b.center(), point)))
+    } else {
+        ([0.; 3], [0.; 3])
+    };
+    let axial = dot3(axis, sub3(dv, drift));
     let c = cross3(r, axis);
     let momentum = add3(
-        add3(a.momentum(a.ang_vel), b.momentum(b.ang_vel)),
+        add3(a.momentum(a.ang_vel), b.momentum(sub3(b.ang_vel, twist))),
         // The positional correction is not an external torque. Preserve
         // the momentum measured before the two centers were shifted.
-        scale3(cross3(add3(r, position_error), dv), mu),
+        scale3(
+            sub3(cross3(add3(r, position_error), dv), cross3(r, drift)),
+            mu,
+        ),
     );
     let basis = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
     let inertia = basis.map(|n| {
@@ -117,10 +130,10 @@ pub(super) fn velocity(
         };
         omega = locked;
     }
-    let relative = add3(cross3(omega, r), scale3(axis, slide));
+    let relative = add3(add3(cross3(omega, r), scale3(axis, slide)), drift);
     let correction = sub3(dv, relative);
     a.lin_vel = add3(a.lin_vel, scale3(correction, b.mass / total));
     b.lin_vel = sub3(b.lin_vel, scale3(correction, a.mass / total));
     a.ang_vel = omega;
-    b.ang_vel = omega;
+    b.ang_vel = add3(omega, twist);
 }

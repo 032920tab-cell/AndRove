@@ -5171,7 +5171,7 @@ fn apply_constraint_actuators(
             } else {
                 diff_v.signum() * limit_dv
             };
-            if spin.is_none() && inv_m0 > 0. && inv_m1 > 0. {
+            if inv_m0 > 0. && inv_m1 > 0. {
                 // Use one line of action even if the rail is offset from
                 // the centers of mass. A motor cannot add net momentum.
                 let impulse = scale3(axis, applied_dv / inv_sum);
@@ -5437,12 +5437,11 @@ fn project_mechanical_constraint(
                 );
             }
 
-            if spin.is_none() {
-                if let (Some(i), Some(j)) = (mc.ep0.body(), mc.ep1.body()) {
-                    if let Ok([a, b]) = assemblies.get_disjoint_mut([i, j]) {
-                        slider::velocity(a, b, axis, total_pos_err, limit_hit, restitution);
-                        return;
-                    }
+            if let (Some(i), Some(j)) = (mc.ep0.body(), mc.ep1.body()) {
+                if let Ok([a, b]) = assemblies.get_disjoint_mut([i, j]) {
+                    let pivot = spin.as_ref().map(|_| sub3(p1, scale3(total_pos_err, inv_m1 / inv_sum)));
+                    slider::velocity(a, b, axis, total_pos_err, limit_hit, restitution, pivot);
+                    return;
                 }
             }
             // The rail carries the slider at its corrected station, not
