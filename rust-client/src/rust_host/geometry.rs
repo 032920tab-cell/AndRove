@@ -6247,6 +6247,15 @@ pub(crate) mod terrain_voxels {
         out
     }
 
+    // Borrow the received grid once for a batch of sleeping-body probes.
+    // Local sparse edits use a different cell size and are checked separately.
+    pub(crate) fn snapshot_solids<'a>(
+        w: &'a world::World, id: &str,
+    ) -> Option<impl Fn([f64; 3], [f64; 3]) -> bool + 'a> {
+        let grid = snapshot::Snapshot::read(w, id)?;
+        Some(move |low, high| grid.any_solid(low, high))
+    }
+
     pub(crate) fn any_solid_cell(
         ctx: &WorldRef,
         terrain_id: Option<&str>,

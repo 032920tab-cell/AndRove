@@ -1289,8 +1289,10 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
             if w.nodes.class_name(id) == Some("Terrain") {
                 // Terrain's instance bounds are not its occupied volume.
                 // A new cell can penetrate a body resting on a part.
-                if geometry::terrain_has_sparse_voxels(ctx, id) {
-                    terrain_edits.push(id.as_ref());
+                let sparse = geometry::terrain_has_sparse_voxels(ctx, id);
+                let grid = geometry::terrain_voxels::snapshot_solids(&w, id);
+                if sparse || grid.is_some() {
+                    terrain_edits.push((id.as_ref(), sparse, grid));
                 }
                 continue;
             }
@@ -1329,7 +1331,14 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
             && body.humanoid.as_ref().is_none_or(|id| !changed.contains(id.as_str()))
             && !edits.nearby_from(&nearby, body.bounds, 0)
                 .any(|(_, bounds)| bounds.overlaps(&body.bounds, TOUCH_MARGIN))
-            && !terrain_edits.iter().any(|id| solid_terrain_near(ctx, id, body.bounds))
+            && !terrain_edits.iter().any(|(id, sparse, grid)| {
+                let low = sub3(body.bounds.min, [TOUCH_MARGIN; 3]);
+                let high = add3(body.bounds.max, [TOUCH_MARGIN; 3]);
+                grid.as_ref().is_some_and(|solid| solid(low, high))
+                    || (*sparse && geometry::terrain_voxels::any_solid_cell(
+                        ctx, Some(id), low, high, |_, _, _, _| true,
+                    ))
+            })
             && (same_hierarchy || (in_world_root(&w, root, workspace)
                 && in_world_root(&w, &body.support, workspace)))
         {
@@ -1369,13 +1378,6 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
         };
         part_world_aabb(ctx, part).is_none_or(edited)
     }))
-}
-
-fn solid_terrain_near(ctx: &world::WorldRef, id: &str, bounds: Aabb3) -> bool {
-    geometry::terrain_voxels::any_solid_cell(
-        ctx, Some(id), sub3(bounds.min, [TOUCH_MARGIN; 3]),
-        add3(bounds.max, [TOUCH_MARGIN; 3]), |_, _, _, _| true,
-    )
 }
 
 pub(crate) fn physics_throttling(lua: &Lua, ctx: &world::WorldRef) -> i64 {
@@ -13936,6 +13938,58 @@ mod tests {
             workspace.Terrain:Clear()
             workspace:StepPhysics(0.3)
             assert(probe.Position.Y < 20 and crate.Position.Y < 24, "removed floors still collide")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn host_grid_changes_wake_only_overlapping_sleepers_on_parts() {
+        let grid = |solid| json!({
+            "kind":"voxel_grid","origin":[-7,0,-2],"cell_size":[5,3,4],
+            "dimensions":[4,1,1],"occupancy":[true,false,solid,true],
+            "materials":[1792,896,896,2048]
+        });
+        let (lua,ctx,sched) = setup_world(vec![json!({
+            "id":"land","name":"Terrain","class_name":"Terrain","parent":"ws","server_owned":true,
+            "properties":{"CanCollide":true,"CanTouch":true,"CollisionGeometry":grid(false)}
+        })]);
+        lua.load(r#"
+            function box(x)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one*2
+                p.Position=Vector3.new(x,4,0)
+                p.AssemblyLinearVelocity=-Vector3.yAxis
+                return p
+            end
+            hit,air,empty,outside=box(2.5),box(-5),box(-1),box(-15)
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,40,1./60.);
+        let st=ensure_state(&lua);
+        assert_eq!(st.borrow().sleeping.len(),4);
+        world::set_engine_property(&ctx,"land","CollisionGeometry",grid(true),None).unwrap();
+        refresh_sleepers(&ctx,&mut st.borrow_mut(),"ws");
+        assert_eq!(st.borrow().sleeping.len(),3);
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        lua.load(r#"
+            assert(math.abs(hit.Position.X-2)<.01,tostring(hit.Position))
+            assert(table.find(hit:GetTouchingParts(),workspace.Terrain))
+        "#).exec().unwrap();
+        world::set_engine_property(&ctx,"land","CollisionGeometry",grid(false),None).unwrap();
+        pump_frames(&lua,&ctx,&sched,2,1./60.);
+        lua.load("assert(not table.find(hit:GetTouchingParts(),workspace.Terrain))").exec().unwrap();
+        assert_eq!(st.borrow().sleeping.len(),4);
+        // Exercise the automatic path with no direct refresh. Shift the
+        // grid left by half a stud and use the common material instead.
+        let mut shifted = grid(true);
+        shifted["origin"] = json!([-7.5,0,-2]);
+        shifted["occupancy"] = json!([false,false,true,false]);
+        shifted.as_object_mut().unwrap().remove("materials");
+        shifted["material"] = json!({"$enum":{"type":"Material","value":896}});
+        world::set_engine_property(&ctx,"land","CollisionGeometry",shifted,None).unwrap();
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        lua.load(r#"
+            assert(math.abs(hit.Position.X-1.5)<.01,tostring(hit.Position))
+            assert(math.abs(empty.Position.X+1)<.01)
+            assert(table.find(hit:GetTouchingParts(),workspace.Terrain))
         "#).exec().unwrap();
     }
 

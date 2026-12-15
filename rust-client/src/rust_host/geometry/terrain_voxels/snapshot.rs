@@ -241,6 +241,23 @@ impl<'a> Snapshot<'a> {
         self.material(i) == MATERIAL_WATER
     }
 
+    pub(super) fn any_solid(&self, low: [f64; 3], high: [f64; 3]) -> bool {
+        let [xs, ys, zs] = self.range(low, high);
+        if xs.is_empty() || ys.is_empty() || zs.is_empty() {
+            return false;
+        }
+        let [_, height, depth] = self.grid.shape;
+        for x in xs {
+            for y in ys.clone() {
+                let row = (x * height + y) * depth;
+                if zs.clone().any(|z| !matches!(self.material(row + z), MATERIAL_AIR | MATERIAL_WATER)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub(super) fn range(&self, low: [f64; 3], high: [f64; 3]) -> [std::ops::Range<usize>; 3] {
         let g = &self.grid;
         std::array::from_fn(|i| {
