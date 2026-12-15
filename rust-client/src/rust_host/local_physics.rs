@@ -1157,8 +1157,10 @@ fn include_sleeping_stack(sleeping: &HashMap<String, SleepingBody>, wake: &mut H
     }
     let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
     for (id, body) in sleeping {
-        if sleeping.contains_key(body.support.as_ref()) {
-            children.entry(&body.support).or_default().push(id);
+        for support in body.supports() {
+            if sleeping.contains_key(support) {
+                children.entry(support).or_default().push(id);
+            }
         }
     }
     if children.is_empty() {
@@ -1168,15 +1170,24 @@ fn include_sleeping_stack(sleeping: &HashMap<String, SleepingBody>, wake: &mut H
         sleeping.get_key_value(id).map(|(key, _)| key.as_str())
     }).collect();
     while let Some(id) = pending.pop() {
-        let support = sleeping[id].support.as_ref();
-        if sleeping.contains_key(support) && wake.insert(support.to_owned()) {
-            pending.push(support);
+        for support in sleeping[id].supports() {
+            if sleeping.contains_key(support) && !wake.contains(support) {
+                wake.insert(support.to_owned());
+                pending.push(support);
+            }
         }
         for &child in children.get(id).into_iter().flatten() {
             if wake.insert(child.to_owned()) {
                 pending.push(child);
             }
         }
+    }
+}
+
+impl SleepingBody {
+    fn supports(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.support.as_ref())
+            .chain(self.other_supports.iter().flat_map(|ids| ids.iter().map(AsRef::as_ref)))
     }
 }
 
@@ -14033,6 +14044,42 @@ mod tests {
     }
 
     #[test]
+    fn grounded_stack_respects_a_low_ceiling_and_expands_when_lifted() {
+        for reverse in [false, true] {
+            let (lua, ctx, sched) = setup_world(Vec::new());
+            lua.globals().set("reverse", reverse).unwrap();
+            lua.load(r#"
+                local function box(y, fixed)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.one*2
+                    p.Position=Vector3.new(0,y,0)
+                    p.Anchored=fixed
+                    p.CanTouch=false
+                    if not fixed then p.AssemblyLinearVelocity=-Vector3.yAxis end
+                    return p
+                end
+                roof=box(4.75,true)
+                if reverse then
+                    upper,lower=box(2.5,false),box(1,false)
+                else
+                    lower,upper=box(1,false),box(2.5,false)
+                end
+                function check(y)
+                    assert(math.abs(lower.Position.Y-1)<.001,tostring(lower.Position))
+                    assert(math.abs(upper.Position.Y-y)<.001,tostring(upper.Position))
+                end
+            "#).exec().unwrap();
+            pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+            lua.load("check(2.75)").exec().unwrap();
+            assert_eq!(ensure_state(&lua).borrow().sleeping.len(), 2);
+            lua.load("roof.Position=Vector3.new(0,10,0)").exec().unwrap();
+            pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+            lua.load("check(3)").exec().unwrap();
+            assert_eq!(ensure_state(&lua).borrow().sleeping.len(), 2);
+        }
+    }
+
+    #[test]
     fn cancelling_corrections_in_a_confined_row_allow_sleep() {
         let (lua, ctx, sched) = setup_world(Vec::new());
         lua.load(r#"
@@ -14045,13 +14092,22 @@ mod tests {
                 return p
             end
             box(-4,true)
-            box(3.5,true)
+            wall=box(3.5,true)
+            wall.CanTouch=false
             a,b,c=box(-2,false),box(0,false),box(1.5,false)
         "#).exec().unwrap();
         pump_frames(&lua, &ctx, &sched, 20, 1./60.);
         lua.load(r#"
             assert(a.Position.X>=-2.001 and c.Position.X<=1.501)
             assert(a.Position.X<b.Position.X and b.Position.X<c.Position.X)
+        "#).exec().unwrap();
+        assert_eq!(ensure_state(&lua).borrow().sleeping.len(), 3);
+        lua.load("wall:Destroy()").exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 30, 1./60.);
+        lua.load(r#"
+            assert(math.abs(a.Position.X+2)<.001,tostring(a.Position))
+            assert(math.abs(b.Position.X)<.001,tostring(b.Position))
+            assert(math.abs(c.Position.X-2)<.001,tostring(c.Position))
         "#).exec().unwrap();
         assert_eq!(ensure_state(&lua).borrow().sleeping.len(), 3);
     }

@@ -1714,34 +1714,49 @@ pub(super) fn fixed_impulse(
 
 pub(super) type Limits<'a> = Option<(Colliders<'a>, &'a CollisionFilter)>;
 
+fn remember_support(body: &mut SimulatedAssembly, id: &Arc<str>) {
+    let old = body.other_supports.as_deref().unwrap_or_default();
+    if !old.contains(id) {
+        body.other_supports = Some(old.iter().chain(std::iter::once(id)).cloned().collect());
+    }
+}
+
 // A positional correction is not a second impact. Clip the displacement
 // against fixed geometry without applying friction or restitution again.
 fn clearance(
     ctx: &world::WorldRef,
-    body: &SimulatedAssembly,
+    body: &mut SimulatedAssembly,
     dir: [f64; 3],
     mut distance: f64,
     colliders: Colliders<'_>,
     ignore: &CollisionFilter,
 ) -> f64 {
-    for (member, _, part, area) in solids(body) {
+    let mut blocker = None;
+    'pieces: for (member, _, part, area) in solids(body) {
         let bounds = area.swept(scale3(dir, distance));
         let excluded = ignore.get(member);
         for (_, col) in colliders.nearby(bounds) {
-            if !eligible(body, col, bounds, excluded) {
+            // Skip the supporting floor and tangent walls before casting.
+            if !bounds.overlaps(&col.bounds, -1e-8) || !eligible(body, col, bounds, excluded) {
                 continue;
             }
             if let Some((d, face, _)) =
                 precise::fixed_cast(ctx, colliders.scene, body, member, &part, col, dir, distance)
             {
-                if dot3(dir, face.normal) < -1e-7 {
-                    distance = distance.min(d.max(0.));
+                if d < distance && dot3(dir, face.normal) < -1e-7 {
+                    blocker = Some(&col.id);
+                    distance = d.max(0.);
                     if distance == 0. {
-                        return 0.;
+                        break 'pieces;
                     }
                 }
             }
         }
+    }
+    // A resting stack may still be compressed. Reconsider its separation
+    // if the obstacle moves away, even with touch events disabled.
+    if let Some(id) = blocker {
+        remember_support(body, id);
     }
     distance
 }
@@ -1833,19 +1848,25 @@ pub(super) fn resolve_material(
     let correction = depth / (left.inverse + right.inverse);
     let mut da = correction * left.inverse;
     let mut db = correction * right.inverse;
-    if let Some((fixed, ignore)) = limits.filter(|(c, _)| {
-        depth > 1e-6 && !support_a && !support_b && !c.is_empty()
-    }) {
+    if let Some((fixed, ignore)) = limits.filter(|(c, _)| depth > 1e-6 && !c.is_empty()) {
         // Give a blocked body's share to its neighbor, but never push
         // either through a wall if the pair cannot fit in the gap.
-        let available = clearance(ctx, a, n, da, fixed, ignore);
         let opposite = scale3(n, -1.);
-        if available < da {
+        let available = if support_a { 0. } else { clearance(ctx, a, n, da, fixed, ignore) };
+        if support_b {
+            da = available;
+        } else if support_a || available < da {
+            if !support_a && a.grounded && b.grounded {
+                remember_support(b, &a.root_id);
+            }
             da = available;
             db = clearance(ctx, b, opposite, depth - da, fixed, ignore);
         } else {
             let room = clearance(ctx, b, opposite, db, fixed, ignore);
             if room < db {
+                if a.grounded && b.grounded {
+                    remember_support(a, &b.root_id);
+                }
                 db = room;
                 da = clearance(ctx, a, n, depth - db, fixed, ignore);
             }
