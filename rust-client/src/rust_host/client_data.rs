@@ -433,13 +433,22 @@ pub(super) fn visit_list(
             Value::String(s) if s.len() <= 512 && seen.len() < 1024 && seen.insert(s.clone()) => s,
             _ => return Err(Error::runtime("Invalid list cursor")),
         };
-        page = if let Some(pages) = api.get(continuations) {
-            pages.get(&key).and_then(|p| p.get(cursor))
-                .ok_or_else(|| Error::runtime("List page unavailable"))?
-        } else {
-            host = lookup(lua, continuations, Some(&key), Some(cursor))
-                .ok_or_else(|| Error::runtime("List page unavailable"))?;
-            &host
+        // A snapshot can supply pages for just one owner. Once that
+        // owner's map is present, never mix its cursors with another
+        // provider's version of the list, even for a missing page.
+        let unavailable = || Error::runtime("List page unavailable");
+        let saved = match api.get(continuations) {
+            Some(Value::Object(owners)) => owners.get(&key),
+            Some(_) => return Err(unavailable()),
+            None => None,
+        };
+        page = match saved {
+            Some(pages) => pages.get(cursor).ok_or_else(unavailable)?,
+            None => {
+                host = lookup(lua, continuations, Some(&key), Some(cursor))
+                    .ok_or_else(unavailable)?;
+                &host
+            }
         };
     }
     Ok(true)

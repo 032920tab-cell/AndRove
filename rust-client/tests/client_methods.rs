@@ -1988,6 +1988,46 @@ fn late_public_roles_fill_group_summaries_without_replacing_earlier_roles() {
 }
 
 #[test]
+fn continuation_overrides_are_scoped_to_their_owner() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "groupRoles":{"4":{"data":[],"nextPageCursor":"tail"}},
+        "groupRolePages":{"4":{"tail":{"userId":4,"data":[
+            {"group":{"id":21},"role":{"id":3,"rank":5,"name":"Artist"}}
+        ]}}},
+        "friendPages":{"4":{"data":[],"nextPageCursor":"tail"}},
+        "friendPageChunks":{"4":{"tail":{"userId":4,"data":[{"Id":77,"Username":"Sky"}]}}}
+    }))))).unwrap();
+    vm.patch_client_data(json!({
+        "groupRolePages":{"5":{"tail":{"data":[]}}},
+        "friendPageChunks":{"5":{"tail":{"data":[]}}}
+    })).unwrap();
+    run(&mut vm,r#"
+        local g=game:GetService("GroupService")
+        local p=game.Players.LocalPlayer
+        assert(p:GetRoleInGroupAsync(21)=="Artist")
+        assert(g:GetGroupsAsync(4)[1].Id==21)
+        assert(g:GetRolesInGroupAsync(4,21).Roles[1].Rank==5)
+        assert(p:IsFriendsWithAsync(77))
+        assert(game.Players:GetFriendsAsync(4):GetCurrentPage()[1].Username=="Sky")
+    "#);
+    vm.patch_client_data(json!({
+        "groupRolePages":{"4":{"different":{"data":[]}}},
+        "friendPageChunks":{"4":{"tail":null}}
+    })).unwrap();
+    run(&mut vm,r#"
+        local p=game.Players.LocalPlayer
+        assert(not pcall(p.GetRoleInGroupAsync,p,21))
+        assert(not pcall(p.IsFriendsWithAsync,p,77))
+    "#);
+    vm.patch_client_data(json!({"groupRolePages":{"4":null}})).unwrap();
+    run(&mut vm,r#"
+        local g=game:GetService("GroupService")
+        assert(not pcall(g.GetGroupsAsync,g,4))
+    "#);
+}
+
+#[test]
 fn paged_group_membership_is_user_scoped_and_retries_incomplete_lists() {
     let mut vm=Runtime::new(snapshot(),32).unwrap();
     let mut data=json!({
