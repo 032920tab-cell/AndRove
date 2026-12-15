@@ -125,9 +125,18 @@ impl System {
         }
         if !result.network.groups.is_empty() {
             result.network.motion.resize(count, [[0.; 3]; 2]);
+            result.network.members.resize(joints.len(), false);
+            for &i in result.network.groups.iter().flatten() {
+                result.network.members[i] = true;
+            }
         }
         result
     }
+
+    pub(super) fn deferred(&self, index: usize) -> bool {
+        self.network.members.get(index).copied().unwrap_or(false)
+    }
+
     pub(super) fn solve(
         &mut self,
         joints: &[MechanicalConstraintSpec],
@@ -149,6 +158,15 @@ impl System {
                         readings,
                         h,
                     );
+                }
+            } else {
+                // Contradictory anchors or exhausted iteration budget: retain
+                // the ordinary pin pass before iterative geometric cleanup.
+                for &i in group {
+                    let mc = &joints[i];
+                    loads::solve(readings.get_mut(i).map(|r| &mut r.1), mc, bodies, h, |b| {
+                        physics_socket::pin(mc, b)
+                    });
                 }
             }
         }
@@ -218,6 +236,7 @@ fn apply(
 // of materializing a dense 3N by 3N matrix.
 #[derive(Default)]
 struct Network {
+    members: Vec<bool>,
     groups: Vec<Vec<usize>>,
     motion: Vec<[V; 2]>,
     work: Vec<Trial>,

@@ -720,6 +720,39 @@ fn socket_follows_unstepped_attachment_velocity_without_moving_its_owner() {
 }
 
 #[test]
+fn redundant_pivots_share_reactions_independently_of_link_order() {
+    run(r#"
+        workspace.Gravity = 60
+        p.Anchored = true
+        local q,b = body(0)
+        local function join(class,x,y)
+            local j = Instance.new(class,workspace)
+            if class=="RodConstraint" then j.Length=0 end
+            j.Attachment0,j.Attachment1 = x,y
+            return j
+        end
+        local first = join("BallSocketConstraint",a,b)
+        local second = join("RodConstraint",b,a)
+        step()
+        near(q.AssemblyLinearVelocity,Vector3.zero,"held")
+        near(first:GetDebugAppliedForce(1),v(0,240,0),"first support")
+        near(second:GetDebugAppliedForce(0),v(0,240,0),"second support")
+        p.Anchored = false
+        p.AssemblyLinearVelocity = v(2,0,0)
+        step()
+        near(q.AssemblyLinearVelocity,v(1,-1,0),"shared motion")
+        near(first:GetDebugAppliedForce(1),v(240,0,0),"first impulse")
+        near(second:GetDebugAppliedForce(0),v(240,0,0),"second impulse")
+        second.Enabled = false
+        p.Anchored = true
+        p.AssemblyLinearVelocity = Vector3.zero
+        q.AssemblyLinearVelocity = Vector3.zero
+        step()
+        near(first:GetDebugAppliedForce(1),v(0,480,0),"single support")
+    "#);
+}
+
+#[test]
 fn socket_ring_shares_a_three_axis_impact_across_both_paths() {
     run(r#"
         local parts,points = {p},{a}

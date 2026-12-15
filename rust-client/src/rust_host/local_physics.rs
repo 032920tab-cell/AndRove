@@ -4077,6 +4077,15 @@ fn run_simulation(
         for (index, mc) in mech_constraints.iter().enumerate() {
             // Linked stops still get non-bouncing geometric cleanup below.
             if chains.solved(index) { continue; }
+            // A sequential pin would give the first of several redundant
+            // supports the entire reaction before the network sees the load.
+            if pivots.deferred(index) {
+                if let ConstraintKind::Socket(socket) = mc.kind {
+                    loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
+                        |b| socket.project_angles(mc, b));
+                }
+                continue;
+            }
             loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
                 |b| project_mechanical_constraint(mc, b));
         }
@@ -5480,7 +5489,10 @@ fn project_mechanical_constraint(
     match mc.kind {
         ConstraintKind::Torsion(spring) => spring.project(mc, assemblies),
         ConstraintKind::Plane => { project_plane(mc, assemblies); }
-        ConstraintKind::Socket(socket) => socket.project(mc, assemblies),
+        ConstraintKind::Socket(socket) => {
+            socket.project_angles(mc, assemblies);
+            physics_socket::pin(mc, assemblies);
+        }
         ConstraintKind::Line(_) | ConstraintKind::Animation(_) => {}
         ConstraintKind::Spring {
             limits_enabled,

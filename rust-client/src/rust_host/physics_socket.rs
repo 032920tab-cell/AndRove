@@ -147,7 +147,7 @@ impl Socket {
         }
     }
 
-    pub(super) fn project(self, mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
+    pub(super) fn project_angles(self, mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
         if self.universal {
             perpendicular(mc, bodies);
         }
@@ -189,7 +189,6 @@ impl Socket {
                     Some((stop, self.restitution)));
             }
         }
-        pin(mc, bodies);
     }
 
     // A collapsed cone removes two angular degrees of freedom. Its
