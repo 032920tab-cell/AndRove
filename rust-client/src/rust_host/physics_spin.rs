@@ -90,6 +90,43 @@ pub(super) fn waypoint(b: &mut SimulatedAssembly, time: f64) {
         .push(step);
 }
 
+// Axis sweeps run in solver order, not time order. Merge their breakpoints
+// so a touch test sees all three coordinates at the same instant.
+#[derive(Default)]
+pub(super) struct AxisPath([Vec<(f64, f64)>; 3]);
+
+impl AxisPath {
+    pub(super) fn hit(&mut self, axis: usize, time: f64, position: f64) {
+        self.0[axis].push((time, position));
+    }
+
+    pub(super) fn record(self, body: &mut SimulatedAssembly, origin: [f64; 3], end: f64, h: f64) {
+        if self.0.iter().all(Vec::is_empty) {
+            return;
+        }
+        let dest = body.pos;
+        let mut paths = self.0.each_ref().map(|v| v.as_slice());
+        let mut previous = origin.map(|x| (0., x));
+        loop {
+            let t = paths.iter().filter_map(|p| p.first().map(|s| s.0)).fold(h, f64::min);
+            if t >= h { break; }
+            for axis in 0..3 {
+                let (a, from) = previous[axis];
+                let (b, to) = paths[axis].first().copied().unwrap_or((h, dest[axis]));
+                if t == b {
+                    previous[axis] = (b, to);
+                    paths[axis] = &paths[axis][1..];
+                    body.pos[axis] = to;
+                } else {
+                    body.pos[axis] = from + (to - from) * ((t - a) / (b - a));
+                }
+            }
+            waypoint(body, end - h + t);
+        }
+        body.pos = dest;
+    }
+}
+
 impl ArcStep {
     fn flight(&self, m: MemberView<'_>) -> Flight {
         let (position, rotation) = compose_frame(self.pos, self.rot, *m.rel_pos, *m.rel_rot);

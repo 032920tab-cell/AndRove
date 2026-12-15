@@ -4089,6 +4089,8 @@ fn integrate_assembly(
     // Resolve floor traction first, then sweep the horizontal displacement.
     // Each axis owns the same interval; a rebound consumes only its time
     // to impact. Recast the remainder so a second obstacle cannot be skipped.
+    let origin = asm.pos;
+    let mut path = spin::AxisPath::default();
     for axis in [1, 0, 2] {
         let mut remaining = h;
         let mut stalled = false;
@@ -4104,6 +4106,12 @@ fn integrate_assembly(
             };
             asm.pos[axis] = position;
             let Some(hit) = hit else { break };
+            let elapsed = if speed == 0. { 0. } else {
+                ((position - start) / speed).clamp(0., remaining)
+            };
+            if trace_end.is_some() && asm.can_touch && elapsed > 1e-12 && remaining > elapsed {
+                path.hit(axis, h - remaining + elapsed, position);
+            }
             let floor = axis == 1 && speed <= 0.;
             if floor {
                 asm.floor_index = Some(hit.first.index);
@@ -4114,7 +4122,6 @@ fn integrate_assembly(
                 if floor { asm.grounded = true; }
                 break;
             }
-            let elapsed = ((position - start) / speed).max(0.);
             if stalled && elapsed <= 1e-9 {
                 // Opposing faces leave no room for movement on this axis.
                 asm.lin_vel[axis] = 0.;
@@ -4124,6 +4131,9 @@ fn integrate_assembly(
             remaining -= elapsed;
             if remaining <= 1e-12 { break; }
         }
+    }
+    if let Some((end, _)) = trace_end {
+        path.record(asm, origin, end, h);
     }
 }
 
@@ -12156,6 +12166,37 @@ mod tests {
                 assert(table.concat(list,",")=="moving,wall",i..": "..table.concat(list,","))
             end
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn short_axis_rebounds_touch_only_sensors_on_the_actual_path() {
+        let (lua, ctx, sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            hits={}
+            local function block(x,size)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one*size
+                p.Position=Vector3.new(x,40,0)
+                p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                return p
+            end
+            local wall=block(2.125,2)
+            wall.Anchored=true
+            local box=block(0,2)
+            for i,x in {1.08,1.18} do
+                local sensor=block(x,.05)
+                sensor.Anchored=true
+                sensor.CanCollide=false
+                sensor.Touched:Connect(function(p) if p==box then table.insert(hits,i) end end)
+            end
+            box.AssemblyLinearVelocity=Vector3.xAxis*15
+            workspace:StepPhysics(1/60,{box})
+            assert(math.abs(box.Position.X)<.001,tostring(box.Position))
+            box.AssemblyLinearVelocity=Vector3.zero
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        lua.load("assert(table.concat(hits,',')=='1','hits: '..table.concat(hits,','))").exec().unwrap();
     }
 
     #[test]
