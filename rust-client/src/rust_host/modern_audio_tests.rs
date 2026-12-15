@@ -142,6 +142,10 @@ fn luau_transport_regions_cancel_and_asset_replacement() {
 #[test]
 fn idle_audio_drops_samples_and_the_last_destroyed_player_releases_the_cache() {
     let (lua, ctx, _) = setup();
+    let bytes = || lua.load("return stats():GetMemoryUsageMbForTag('Sounds')*1048576")
+        .eval::<usize>().unwrap();
+    let loaded = bytes();
+    assert!(loaded >= 48000 * 2);
     lua.load(
         r#"
         local duplicate=Instance.new("AudioPlayer",audio)
@@ -153,6 +157,7 @@ fn idle_audio_drops_samples_and_the_last_destroyed_player_releases_the_cache() {
     .exec()
     .unwrap();
     super::super::step(&lua, &ctx, 6.).unwrap();
+    assert!(bytes() > 0 && bytes() < loaded);
     {
         let store = ensure_store(&lua);
         let mixer = store.mixer.as_ref().unwrap();
@@ -164,6 +169,7 @@ fn idle_audio_drops_samples_and_the_last_destroyed_player_releases_the_cache() {
     lua.load("p:Destroy()").exec().unwrap();
     super::super::step(&lua, &ctx, 0.01).unwrap();
     assert!(ensure_store(&lua).mixer.is_none());
+    assert_eq!(bytes(), 0);
 }
 
 #[test]
@@ -365,12 +371,18 @@ fn recording_roundtrips_pcm_and_rejects_upstream_device_input() {
     lua.load(r#"
         rec:Stop()
         assert(not rec.IsRecording and math.abs(rec.TimeLength-.25)<.0001)
+        local function bytes() return stats():GetMemoryUsageMbForTag("Sounds")*1048576 end
+        local before = bytes()
         local data=rec:GetTemporaryContent()
+        assert(bytes()==before, "temporary content counted the same recording twice")
         assert(data==rec:GetTemporaryContent() and data~=Content.none)
         replay=Instance.new("AudioPlayer",audio)
         replay.AudioContent=data
         assert(replay.IsReady and replay.TimeLength==rec.TimeLength)
+        assert(bytes()-before < 12000*2, "replay double-counted the recording")
+        local shared = bytes()
         rec:Clear()
+        assert(bytes()==shared, "replay still owns the samples")
         assert(rec.TimeLength==0 and rec:GetTemporaryContent()==Content.none)
         task.spawn(function() recorded=replay:GetWaveformAsync(NumberRange.new(0,32/48000),32) end)
         local device=Instance.new("AudioDeviceInput",audio)

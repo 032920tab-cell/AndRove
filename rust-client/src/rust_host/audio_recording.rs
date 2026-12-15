@@ -26,6 +26,16 @@ struct State {
     next: u64,
 }
 type Shared = Rc<RefCell<State>>;
+pub(super) fn visit_samples(lua: &Lua, mut visit: impl FnMut(&Rc<Pcm>)) {
+    let Some(shared) = lua.app_data_ref::<Shared>() else { return };
+    let Ok(state) = shared.try_borrow() else { return };
+    for pcm in state.takes.values().filter_map(|take| take.samples.as_ref()) {
+        visit(pcm);
+    }
+    for (_, pcm) in &state.playback {
+        visit(pcm);
+    }
+}
 fn state(lua: &Lua) -> Shared {
     if let Some(saved) = lua.app_data_ref::<Shared>() {
         return saved.clone();

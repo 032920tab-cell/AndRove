@@ -10,6 +10,13 @@ struct Clips {
     loaded: HashMap<(String, String), Weak<Pcm>>,
 }
 struct Clip(Rc<Pcm>);
+pub(super) fn visit_samples(lua: &Lua, mut visit: impl FnMut(&Rc<Pcm>)) {
+    if let Some(clips) = lua.app_data_ref::<Clips>() {
+        for pcm in clips.loaded.values().filter_map(Weak::upgrade) {
+            visit(&pcm);
+        }
+    }
+}
 impl Clip {
     fn duration(&self) -> f64 {
         self.0.samples.len() as f64 / self.0.rate as f64

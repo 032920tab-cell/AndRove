@@ -225,6 +225,33 @@ pub(super) struct Mixer {
     assets: HashMap<String, Asset>,
     players: HashMap<String, Player>,
 }
+// A recording, its temporary URI and a player can all hold the same PCM.
+// The decoder budget is process-wide and cannot be charged to this VM.
+pub(super) fn storage_bytes(lua: &Lua, mixer: Option<&Mixer>) -> usize {
+    use std::mem::size_of;
+    let mut seen = HashSet::new();
+    let mut pcm_bytes = 0;
+    let mut count = |pcm: &Rc<audio_samples::Pcm>| {
+        if seen.insert(Rc::as_ptr(pcm)) {
+            pcm_bytes += size_of::<audio_samples::Pcm>() + pcm.samples.capacity() * size_of::<i16>();
+        }
+    };
+    recording::visit_samples(lua, &mut count);
+    speech::visit_samples(lua, &mut count);
+    let Some(m) = mixer else { return pcm_bytes };
+    let mut bytes = size_of::<Mixer>()
+        + m.assets.capacity() * size_of::<(String, Asset)>()
+        + m.players.capacity() * size_of::<(String, Player)>();
+    for (id, asset) in &m.assets {
+        bytes += id.capacity();
+        if let Some(pcm) = &asset.samples { count(pcm); }
+    }
+    for (id, player) in &m.players {
+        bytes += id.capacity() + player.uri.capacity() + player.actions.capacity() * size_of::<Action>();
+    }
+    bytes + pcm_bytes + m.window.as_ref().map_or(0, |w| w.storage_bytes())
+}
+
 impl Mixer {
     pub(super) fn pending_uris(&self) -> impl Iterator<Item = &str> {
         self.assets.iter().filter_map(|(uri, asset)| {

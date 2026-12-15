@@ -225,6 +225,19 @@ struct Store {
     next_tween_id: u64,
 }
 
+pub(super) fn sound_bytes(lua: &Lua) -> usize {
+    let store = lua.app_data_ref::<Store>();
+    let mut bytes = modern_audio::storage_bytes(lua, store.as_ref().and_then(|s| s.mixer.as_deref()));
+    if let Some(store) = store {
+        bytes += store.sounds.capacity() * std::mem::size_of::<SoundState>();
+        for sound in &store.sounds {
+            bytes += sound.id.capacity() + sound.asset.capacity()
+                + sound.pending_action.as_ref().map_or(0, String::capacity);
+        }
+    }
+    bytes
+}
+
 pub(super) fn animation_bytes(lua: &Lua) -> usize {
     use std::mem::size_of;
     let Some(store) = lua.app_data_ref::<Store>() else { return 0 };

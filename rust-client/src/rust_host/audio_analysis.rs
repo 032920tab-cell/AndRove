@@ -12,6 +12,14 @@ pub(super) struct Window {
     bins: OnceCell<Vec<f64>>,
 }
 
+impl Window {
+    pub(super) fn storage_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.id.capacity()
+            + (self.signal.capacity() + self.bins.get().map_or(0, Vec::capacity))
+                * std::mem::size_of::<f64>()
+    }
+}
+
 pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<(String, f64)>> {
     let links = audio_wiring::audio_inputs(lua, ctx);
     let mut incoming: HashMap<&str, Vec<&str>> = HashMap::new();
