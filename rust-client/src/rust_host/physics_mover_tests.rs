@@ -4673,19 +4673,23 @@ fn winch_drives_the_whole_linked_load_with_one_force_budget() {
         local winch=Instance.new("RopeConstraint",workspace)
         winch.Attachment0,winch.Attachment1=a,b
         winch.Length,winch.WinchSpeed,winch.WinchEnabled=10,3,true
-        for _,kind in {"RodConstraint","RopeConstraint"} do
+        for _,kind in {"RodConstraint","RopeConstraint","BallSocketConstraint"} do
             local link=Instance.new(kind,workspace)
             link.Attachment0,link.Attachment1=c,b
-            link.Length=4
+            local y=45
+            if kind~="BallSocketConstraint" then
+                link.Length=4
+                y=41
+            end
             for _,case in {{5,1e5,0,1920},{4,1e5,3,7680},{4,960,-.5,960}} do
-                q.Position,r.Position=v(0,45,0),v(0,41,0)
+                q.Position,r.Position=v(0,45,0),v(0,y,0)
                 q.AssemblyLinearVelocity,r.AssemblyLinearVelocity=Vector3.zero,Vector3.zero
                 local target,cap,speed,force=unpack(case)
                 winch.WinchTarget,winch.WinchForce=target,cap
                 step()
                 near(q.AssemblyLinearVelocity,v(0,speed,0),kind.." winch")
                 near(r.AssemblyLinearVelocity,v(0,speed,0),kind.." payload")
-                near(r.Position,v(0,41+speed/60,0),kind.." displacement")
+                near(r.Position,v(0,y+speed/60,0),kind.." displacement")
                 near(winch:GetDebugAppliedForce(1),v(0,force,0),"winch force")
                 near(link:GetDebugAppliedForce(0),v(0,.75*force,0),"load force")
             end

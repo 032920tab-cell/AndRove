@@ -3979,9 +3979,10 @@ fn run_simulation(
         }
         // Include gravity and other external forces in the pivot and winch
         // solves so a motor holding its target can react in this substep.
+        pivots.drive(&mech_constraints, &mut assemblies, joint_loads, h);
         chains.solve(&mech_constraints, &mut assemblies, joint_loads, h, true, &pivots);
         for (index, mc) in mech_constraints.iter().enumerate() {
-            if matches!(mc.kind, ConstraintKind::Rope { winch: Some(_), .. }) && chains.solved(index) {
+            if matches!(mc.kind, ConstraintKind::Rope { winch: Some(_), .. }) && (chains.solved(index) || pivots.driven(index)) {
                 continue;
             }
             let fixed_cylinder = matches!(mc.kind, ConstraintKind::Prismatic { spin: Some(_), .. })

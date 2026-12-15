@@ -428,7 +428,7 @@ fn ends(mc: &MechanicalConstraintSpec) -> [Option<usize>; 2] {
     [mc.ep0.body(), mc.ep1.body()]
 }
 
-fn motor(mc: &MechanicalConstraintSpec) -> Option<physics_winch::Winch> {
+pub(super) fn motor(mc: &MechanicalConstraintSpec) -> Option<physics_winch::Winch> {
     match mc.kind {
         ConstraintKind::Rope { winch, .. } => winch,
         _ => None,
@@ -581,10 +581,17 @@ impl Chains {
             return;
         }
         self.solved.fill(false);
+        // Mixed components defer projection to the pivot solver. For a motor
+        // pass, retain the distance solver if the coupled drive did not converge.
+        let handled = |i| {
+            if drive {
+                pivots.driven(i)
+            } else {
+                pivots.deferred(i)
+            }
+        };
         for group in &self.branches {
-            // The pivot network owns the entire connected component for
-            // geometric projection. Keep the earlier winch drive pass intact.
-            if !drive && pivots.deferred(group[0]) {
+            if handled(group[0]) {
                 continue;
             }
             self.selected.clear();
@@ -617,7 +624,7 @@ impl Chains {
             }
         }
         for chain in &self.paths {
-            if !drive && pivots.deferred(chain[0]) {
+            if handled(chain[0]) {
                 continue;
             }
             // A slack link cuts the system in two. Keep solving both taut

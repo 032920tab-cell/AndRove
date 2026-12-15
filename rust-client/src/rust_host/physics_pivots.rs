@@ -132,12 +132,53 @@ impl System {
             for &i in result.network.groups.iter().flatten() {
                 result.network.members[i] = true;
             }
+            for (k, group) in result.network.groups.iter().enumerate() {
+                if group.iter().any(|&i| chain::motor(&joints[i]).is_some()) {
+                    result.network.drives.push(k);
+                }
+            }
+            if !result.network.drives.is_empty() {
+                result.network.driven.resize(joints.len(), false);
+            }
         }
         result
     }
 
     pub(super) fn deferred(&self, index: usize) -> bool {
         self.network.members.get(index).copied().unwrap_or(false)
+    }
+
+    pub(super) fn driven(&self, index: usize) -> bool {
+        self.network.driven.get(index).copied().unwrap_or(false)
+    }
+
+    pub(super) fn drive(
+        &mut self,
+        joints: &[MechanicalConstraintSpec],
+        bodies: &mut [SimulatedAssembly],
+        readings: &mut loads::Readings,
+        h: f64,
+    ) {
+        let net = &mut self.network;
+        for &k in &net.drives {
+            let group = &net.groups[k];
+            let ok = balance(
+                group,
+                joints,
+                bodies,
+                &mut net.motion,
+                &mut net.work,
+                Some(h),
+            );
+            for &i in group {
+                net.driven[i] = ok;
+            }
+            if ok {
+                for (&i, row) in group.iter().zip(&net.work) {
+                    apply(i, false, [0.; 3], row.impulse, joints, bodies, readings, h);
+                }
+            }
+        }
     }
 
     pub(super) fn solve(
@@ -149,7 +190,7 @@ impl System {
     ) {
         let net = &mut self.network;
         for group in &net.groups {
-            if balance(group, joints, bodies, &mut net.motion, &mut net.work) {
+            if balance(group, joints, bodies, &mut net.motion, &mut net.work, None) {
                 for (&i, row) in group.iter().zip(&net.work) {
                     apply(
                         i,
@@ -243,6 +284,8 @@ fn apply(
 // of materializing a dense 3N by 3N matrix.
 #[derive(Default)]
 struct Network {
+    drives: Vec<usize>,
+    driven: Vec<bool>,
     members: Vec<bool>,
     groups: Vec<Vec<usize>>,
     motion: Vec<[V; 2]>,
@@ -250,6 +293,8 @@ struct Network {
 }
 
 struct Trial {
+    cap: f64,
+    fixed: V,
     axis: Option<V>,
     unilateral: bool,
     gap: V,
@@ -299,12 +344,61 @@ impl Network {
     }
 }
 
+fn product(
+    group: &[usize],
+    joints: &[MechanicalConstraintSpec],
+    bodies: &[SimulatedAssembly],
+    motion: &mut [[V; 2]],
+    work: &mut [Trial],
+    velocity: bool,
+) -> f64 {
+    for &i in group {
+        for id in ends(&joints[i], false).iter().filter_map(|ep| ep.body()) {
+            motion[id] = [[0.; 3]; 2];
+        }
+    }
+    for (&i, row) in group.iter().zip(work.iter()) {
+        for ((ep, arm), sign) in ends(&joints[i], false)
+            .into_iter()
+            .zip(row.arms)
+            .zip([1., -1.])
+        {
+            let Some(id) = ep.body() else { continue };
+            let body = &bodies[id];
+            let [v, w] = &mut motion[id];
+            *v = add3(*v, scale3(row.direction, sign / body.mass));
+            if velocity && arm != [0.; 3] {
+                *w = add3(*w, scale3(body.spin(cross3(arm, row.direction)), sign));
+            }
+        }
+    }
+    let mut curvature = 0.;
+    for (&i, row) in group.iter().zip(work.iter_mut()) {
+        row.product = [0.; 3];
+        for ((ep, arm), sign) in ends(&joints[i], false)
+            .into_iter()
+            .zip(row.arms)
+            .zip([1., -1.])
+        {
+            let Some(id) = ep.body() else { continue };
+            let [v, w] = motion[id];
+            row.product = add3(row.product, scale3(add3(v, cross3(w, arm)), sign));
+        }
+        if let Some(n) = row.axis {
+            row.product = scale3(n, dot3(n, row.product));
+        }
+        curvature += dot3(row.product, row.direction);
+    }
+    curvature
+}
+
 fn balance(
     group: &[usize],
     joints: &[MechanicalConstraintSpec],
     bodies: &[SimulatedAssembly],
     motion: &mut [[V; 2]],
     work: &mut Vec<Trial>,
+    drive: Option<f64>,
 ) -> bool {
     work.clear();
     for &i in group {
@@ -319,9 +413,19 @@ fn balance(
         let mut speed = sub3(u, v);
         let mut axis = None;
         let mut unilateral = false;
+        let mut cap = f64::INFINITY;
         if !pivot(&joints[i]) {
             let d = len3(gap);
-            if let Some((target, sign, limited)) = chain::stop(&joints[i], d) {
+            if let Some((motor, h)) = chain::motor(&joints[i]).zip(drive) {
+                if d < 1e-9 {
+                    return false;
+                }
+                let n = scale3(gap, d.recip());
+                let (desired, limit) = motor.command(d, h);
+                cap = limit;
+                axis = Some(n);
+                speed = scale3(n, dot3(speed, n) - desired);
+            } else if let Some((target, sign, limited)) = chain::stop(&joints[i], d) {
                 if d < 1e-9 {
                     return false;
                 }
@@ -343,6 +447,8 @@ fn balance(
             }
         }
         work.push(Trial {
+            cap,
+            fixed: [0.; 3],
             gap,
             axis,
             unilateral,
@@ -358,13 +464,27 @@ fn balance(
     // Linear position correction and full velocity response are independent.
     // Each pass starts from zero and commits only after both converge.
     for velocity in [false, true] {
+        if !velocity && drive.is_some() {
+            continue;
+        }
         let mut budget = (group.len() * 6 + 8).min(128);
+        let mut capped = false;
         loop {
+            if capped {
+                for row in work.iter_mut() {
+                    row.direction = row.fixed;
+                }
+                product(group, joints, bodies, motion, work, true);
+            }
             let mut norm = 0.;
             for row in work.iter_mut() {
                 row.residual = if velocity {
-                    row.impulse = [0.; 3];
-                    row.speed
+                    row.impulse = row.fixed;
+                    if capped {
+                        sub3(row.speed, row.product)
+                    } else {
+                        row.speed
+                    }
                 } else {
                     row.shift = [0.; 3];
                     row.gap
@@ -378,43 +498,7 @@ fn balance(
                     break;
                 }
                 budget -= 1;
-                for &i in group {
-                    for id in ends(&joints[i], false).iter().filter_map(|ep| ep.body()) {
-                        motion[id] = [[0.; 3]; 2];
-                    }
-                }
-                for (&i, row) in group.iter().zip(work.iter()) {
-                    for ((ep, arm), sign) in ends(&joints[i], false)
-                        .into_iter()
-                        .zip(row.arms)
-                        .zip([1., -1.])
-                    {
-                        let Some(id) = ep.body() else { continue };
-                        let body = &bodies[id];
-                        let [v, w] = &mut motion[id];
-                        *v = add3(*v, scale3(row.direction, sign / body.mass));
-                        if velocity && arm != [0.; 3] {
-                            *w = add3(*w, scale3(body.spin(cross3(arm, row.direction)), sign));
-                        }
-                    }
-                }
-                let mut curvature = 0.;
-                for (&i, row) in group.iter().zip(work.iter_mut()) {
-                    row.product = [0.; 3];
-                    for ((ep, arm), sign) in ends(&joints[i], false)
-                        .into_iter()
-                        .zip(row.arms)
-                        .zip([1., -1.])
-                    {
-                        let Some(id) = ep.body() else { continue };
-                        let [v, w] = motion[id];
-                        row.product = add3(row.product, scale3(add3(v, cross3(w, arm)), sign));
-                    }
-                    if let Some(n) = row.axis {
-                        row.product = scale3(n, dot3(n, row.product));
-                    }
-                    curvature += dot3(row.product, row.direction);
-                }
+                let curvature = product(group, joints, bodies, motion, work, velocity);
                 if curvature <= 0. || !curvature.is_finite() {
                     return false;
                 }
@@ -444,6 +528,25 @@ fn balance(
             // Release a one-sided stop instead of letting a rope push or a
             // spring pull at its minimum. Rebalance the remaining rows.
             let mut released = false;
+            if velocity {
+                // Freeze saturated motor impulses, then subtract their
+                // effect at all other pivots before solving the free rows.
+                for row in work.iter_mut().filter(|r| r.cap.is_finite()) {
+                    let axis = row.axis.unwrap();
+                    let force = dot3(row.impulse, axis);
+                    if force.abs() > row.cap {
+                        row.fixed = scale3(axis, force.clamp(-row.cap, row.cap));
+                        row.axis = Some([0.; 3]);
+                        row.speed = [0.; 3];
+                        row.cap = f64::INFINITY;
+                        capped = true;
+                        released = true;
+                    }
+                }
+                if released {
+                    continue;
+                }
+            }
             for row in work.iter_mut().filter(|r| r.unilateral) {
                 let reaction = if velocity { row.impulse } else { row.shift };
                 if dot3(reaction, row.axis.unwrap()) < -1e-11 {
