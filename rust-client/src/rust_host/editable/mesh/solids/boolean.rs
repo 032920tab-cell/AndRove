@@ -223,7 +223,7 @@ fn bounds(s: &Surface) -> (V, V) {
     }
     (min, max)
 }
-fn connected(s: Surface, split: bool) -> Result<Vec<Surface>> {
+pub(super) fn connected(s: Surface, split: bool) -> Result<Vec<Surface>> {
     if s.is_empty() {
         return Ok(vec![]);
     }

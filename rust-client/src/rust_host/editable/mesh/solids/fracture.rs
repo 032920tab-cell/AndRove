@@ -162,6 +162,8 @@ impl Boundary {
         other: usize,
         work: &mut usize,
     ) -> Result<()> {
+        let mut outlines = Vec::new();
+        let mut holes = Vec::new();
         while let Some(((first, mut last), (a, b))) = self.edges.pop_first() {
             let mut poly = vec![a, b];
             while first != last {
@@ -186,12 +188,87 @@ impl Boundary {
                 continue;
             }
             if dot(normal(&poly), axis) < 0. {
-                return Err(err("Unsupported hollow or inverted mesh section"));
+                holes.push(poly);
+            } else {
+                outlines.push(poly);
             }
+        }
+        if !holes.is_empty() {
+            bridge_holes(&mut outlines, holes, axis, work)?;
+        }
+        for poly in outlines {
             triangulate(poly, axis, other, cell, work)?;
         }
         Ok(())
     }
+}
+
+// Open each clockwise loop into its enclosing rim along a doubled seam.
+// Rightmost first: an unprocessed hole cannot block a ray to the right.
+// The two copies of the seam cancel when the resulting triangles are cut.
+fn bridge_holes(
+    outlines: &mut [Polygon],
+    mut holes: Vec<Polygon>,
+    axis: V,
+    work: &mut usize,
+) -> Result<()> {
+    let seed = if axis[0].abs() < 0.8 {
+        [1., 0., 0.]
+    } else {
+        [0., 1., 0.]
+    };
+    let right = unit(cross(seed, axis));
+    let up = cross(axis, right);
+    let x = |p: V| dot(right, p);
+    for hole in &mut holes {
+        let i = (0..hole.len())
+            .max_by(|&i, &j| x(hole[i]).total_cmp(&x(hole[j])))
+            .unwrap();
+        hole.rotate_left(i);
+    }
+    holes.sort_by(|a, b| x(b[0]).total_cmp(&x(a[0])));
+    for hole in holes {
+        let start = hole[0];
+        let y = dot(up, start);
+        let mut nearest = f64::INFINITY;
+        let mut hit = None;
+        for (index, poly) in outlines.iter().enumerate() {
+            *work += poly.len();
+            if *work > MAX_VISITS {
+                return Err(err("Fragment operation exceeds work budget"));
+            }
+            for i in 0..poly.len() {
+                let a = poly[i];
+                let b = poly[(i + 1) % poly.len()];
+                let (ya, yb) = (dot(up, a), dot(up, b));
+                if (ya > y) == (yb > y) {
+                    continue;
+                }
+                let p = add(a, mul(sub(b, a), (y - ya) / (yb - ya)));
+                let distance = x(p) - x(start);
+                if distance > EPS && distance < nearest {
+                    nearest = distance;
+                    hit = Some((index, i, p, yb > ya));
+                }
+            }
+        }
+        let Some((index, i, p, true)) = hit else {
+            return Err(err("Cannot enclose inverted mesh section"));
+        };
+        let poly = &mut outlines[index];
+        let next = (i + 1) % poly.len();
+        let at = if length(sub(p, poly[i])) < EPS {
+            i
+        } else if length(sub(p, poly[next])) < EPS {
+            next
+        } else {
+            poly.insert(i + 1, p);
+            i + 1
+        };
+        let end = poly[at];
+        poly.splice(at + 1..at + 1, hole.into_iter().chain([start, end]));
+    }
+    Ok(())
 }
 // Every face passed to the next half-space must be convex. Keep the
 // normal convex fast path and ear-clip only a concave cut.
@@ -397,7 +474,11 @@ pub(super) fn pieces(
             continue;
         }
         if split_apart {
-            result.extend(components(surface).into_iter().map(|s| (group, s)));
+            result.extend(
+                boolean::connected(surface, true)?
+                    .into_iter()
+                    .map(|s| (group, s)),
+            );
         } else {
             result.push((group, surface));
         }

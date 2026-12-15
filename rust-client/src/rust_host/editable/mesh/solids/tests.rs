@@ -128,6 +128,53 @@ fn clipping_a_baked_model_keeps_separate_islands_and_empty_space() -> Result<()>
 }
 
 #[test]
+fn hollow_fragments_keep_closed_cavities_and_open_cut_rims() -> Result<()> {
+    let (lua, _ctx) = setup()?;
+    lua.load(
+        r#"
+        local g=game:GetService("GeometryService")
+        local block=Instance.new("Part")
+        block.Size=p(8,6,4)
+        block.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+        local hole=Instance.new("Part")
+        hole.Size=p(2,2,2)
+        local shell=g:SubtractAsync(block,{hole})[1]
+        local function check(sites, expected)
+            local rows=g:FragmentAsync(shell,sites)
+            assert(#rows==#expected,"pieces "..#rows)
+            for _,row in rows do
+                local piece=row.Instance
+                assert(math.abs(piece.Mass-expected[row.Index])<.001,tostring(piece.Mass))
+                piece.Anchored=true
+                piece.Parent=workspace
+            end
+            assert(not workspace:Raycast(p(-.75,0,0),p(1.5,0,0)),"sealed cavity")
+            for _,row in rows do row.Instance:Destroy() end
+        end
+        check({p(-2,0,0),p(2,0,0)},{92,92})
+        check({p(-3,0,0),p(-1,0,0)},{48,136})
+        check({Vector3.zero},{184})
+        local other=hole:Clone()
+        hole.Position=p(0,-1.5,0)
+        other.Position=p(0,1.5,0)
+        shell=g:SubtractAsync(block,{hole,other})[1]
+        local halves=g:FragmentAsync(shell,{p(-2,0,0),p(2,0,0)})
+        assert(#halves==2)
+        for _,row in halves do
+            assert(math.abs(row.Instance.Mass-88)<.001,tostring(row.Instance.Mass))
+            row.Instance.Anchored=true
+            row.Instance.Parent=workspace
+        end
+        for _,y in {-1.5,1.5} do
+            assert(not workspace:Raycast(p(-.75,y,0),p(1.5,0,0)))
+        end
+        assert(workspace:Raycast(p(-.75,0,0),p(1.5,0,0)),"missing divider")
+    "#,
+    )
+    .exec()
+}
+
+#[test]
 fn bake_primitives_and_model_preserves_bounds_and_local_mesh_source() -> Result<()> {
     let (lua, _ctx) = setup()?;
     lua.load(
