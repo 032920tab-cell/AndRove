@@ -94,6 +94,35 @@ fn tilted_plank_lifts_its_low_end_without_vertical_drift() {
 }
 
 #[test]
+fn wedge_buoyancy_only_tips_partially_immersed_parts() {
+    run(r#"
+        fill()
+        for _,class in {"WedgePart","CornerWedgePart"} do
+            local p = Instance.new(class, workspace)
+            p.Size = v(4,2,4)
+            p.CustomPhysicalProperties = PhysicalProperties.new(1,0,0)
+            p.CFrame = cf(0,24,0)*CFrame.Angles(.4,.7,.6)
+            workspace:StepPhysics(.25,{p})
+            near(p.AssemblyAngularVelocity.Magnitude,0)
+            near(p.AssemblyLinearVelocity.Magnitude,0)
+            local wedge = class == "WedgePart"
+            p.CustomPhysicalProperties = PhysicalProperties.new(wedge and .75 or .875,0,0)
+            p.CFrame = cf(0,40,0)
+            workspace:StepPhysics(1/60,{p})
+            near(p.AssemblyLinearVelocity.Y,0)
+            local spin = p.AssemblyAngularVelocity
+            if wedge then
+                assert(spin.X > .01, "expected lift under the thin edge")
+                near(spin.Z,0)
+            else
+                assert(spin.X < -.01 and spin.Z < -.01, "expected lift opposite the apex")
+            end
+            p:Destroy()
+        end
+    "#)
+}
+
+#[test]
 fn mixed_cell_replacements_preserve_unmatched_channels_and_water_counts() {
     let (lua,ctx,_sched)=tests::setup_world(vec![]);
     lua.load(format!("{SETUP}\n{}",r#"

@@ -3,6 +3,9 @@
 use super::*;
 use geometry::terrain_voxels::water;
 
+#[path = "physics_water_wedge.rs"]
+mod wedge;
+
 pub(super) const SWIM_SPEED: f64 = 0.875;
 const LINEAR_DRAG: f64 = 10.;
 
@@ -385,7 +388,11 @@ impl<'a> Water<'a> {
                 if wet.fraction <= 0. {
                     continue;
                 }
-                if part.shape <= 2 && flat_surface(&wet, pos, ext[1]) {
+                if matches!(part.shape, 3 | 4) {
+                    if wet.fraction >= 1. || flat_surface(&wet, pos, ext[1]) {
+                        wedge::apply(&mut wet, part.shape, pos, &rot, half, ext[1]);
+                    }
+                } else if part.shape <= 2 && flat_surface(&wet, pos, ext[1]) {
                     if part.shape == 1 {
                         box_cap(&mut wet, pos, &rot, half, ext[1]);
                     } else if part.shape == 2 {
@@ -408,6 +415,12 @@ impl<'a> Water<'a> {
                 moment = add3(moment, scale3(sub3(wet.center, center), volume));
             }
             if displaced > 0. && displaced.is_finite() {
+                // A free stationary wedge can lack an inertia tensor. Shift
+                // the moment to its mass center only once it displaces water.
+                if matches!(body.shape, 3 | 4) && body.inertia.is_none() {
+                    body.ensure_inertia(ctx);
+                    moment = add3(moment, scale3(sub3(center, body.center()), displaced));
+                }
                 respond(ctx, body, gravity, h, displaced, moment, gradient);
                 // A turning point at the top of a bob is not equilibrium.
                 if gravity > 0.
