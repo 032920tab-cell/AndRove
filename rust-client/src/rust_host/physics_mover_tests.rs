@@ -720,6 +720,41 @@ fn socket_follows_unstepped_attachment_velocity_without_moving_its_owner() {
 }
 
 #[test]
+fn socket_branches_balance_heavy_offset_loads_across_a_shared_hub() {
+    run(r#"
+        workspace.Gravity = 60
+        p.Anchored = true
+        local hub,b = body(0)
+        local function join(x,y)
+            local j = Instance.new("BallSocketConstraint",workspace)
+            j.Attachment0,j.Attachment1 = x,y
+            return j
+        end
+        local base = join(a,b)
+        local weights,joints = {},{}
+        for i,x in {-3,3,-1,1} do
+            local q,c = body(x)
+            q.CustomPhysicalProperties = PhysicalProperties.new(if i<=2 then 30 else 10,0,0)
+            local hook = Instance.new("Attachment",hub)
+            hook.Position = v(x,0,0)
+            joints[i] = if i%2==1 then join(hook,c) else join(c,hook)
+            weights[i] = q
+        end
+        step()
+        near(hub.AssemblyLinearVelocity,Vector3.zero,"hub velocity")
+        near(hub.AssemblyAngularVelocity,Vector3.zero,"balanced torque")
+        near(hub.Position,p.Position,"support position")
+        local load = hub.AssemblyMass*60
+        for i,q in weights do
+            load += q.AssemblyMass*60
+            near(q.AssemblyLinearVelocity,Vector3.zero,"payload "..i)
+            near(joints[i]:GetDebugAppliedForce(i%2),v(0,q.AssemblyMass*60,0),"branch "..i)
+        end
+        near(base:GetDebugAppliedForce(1),v(0,load,0),"total")
+    "#);
+}
+
+#[test]
 fn socket_chain_transfers_an_oblique_impact_without_locking_spin() {
     run(r#"
         local parts,links = {p},{}

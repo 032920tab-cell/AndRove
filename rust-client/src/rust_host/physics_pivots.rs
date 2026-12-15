@@ -9,6 +9,7 @@ const AXES: [V; 3] = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
 
 #[derive(Default)]
 pub(super) struct System {
+    network: Network,
     paths: Vec<Vec<(usize, bool)>>,
     rows: Vec<Row>,
 }
@@ -73,6 +74,9 @@ impl System {
             }
         }
         let mut seen = vec![false; joints.len()];
+        if degree.iter().any(|&n| n > 2) {
+            result.network.collect(joints, linked, &degree, &mut seen);
+        }
         for &start in linked {
             if seen[start] || !pivot(&joints[start]) {
                 continue;
@@ -112,6 +116,23 @@ impl System {
         readings: &mut loads::Readings,
         h: f64,
     ) {
+        let net = &mut self.network;
+        for group in &net.groups {
+            if balance(group, joints, bodies, &mut net.motion, &mut net.work) {
+                for (&i, row) in group.iter().zip(&net.work) {
+                    apply(
+                        i,
+                        false,
+                        row.shift,
+                        row.impulse,
+                        joints,
+                        bodies,
+                        readings,
+                        h,
+                    );
+                }
+            }
+        }
         for path in &self.paths {
             self.rows.clear();
             if !factor(path, joints, bodies, &mut self.rows) {
@@ -134,30 +155,207 @@ impl System {
                 );
             }
             for (&(i, rev), row) in path.iter().zip(&self.rows) {
-                let mc = &joints[i];
-                loads::solve(
-                    readings.get_mut(i).map(|r| &mut r.1),
-                    mc,
-                    bodies,
-                    h,
-                    |bodies| {
-                        for (ep, sign) in ends(mc, rev).into_iter().zip([1., -1.]) {
-                            if let Some(id) = ep.body() {
-                                let body = &mut bodies[id];
-                                let delta = scale3(row.shift, sign / body.mass);
-                                body.pos = add3(body.pos, delta);
-                                if delta[1] > 1e-4 {
-                                    body.grounded = false;
-                                }
-                                let point = eval_endpoint(ep, bodies).0;
-                                ep.push(bodies, point, scale3(row.impulse, sign));
-                            }
-                        }
-                    },
-                );
+                apply(i, rev, row.shift, row.impulse, joints, bodies, readings, h);
             }
         }
     }
+}
+
+fn apply(
+    i: usize,
+    rev: bool,
+    shift: V,
+    impulse: V,
+    joints: &[MechanicalConstraintSpec],
+    bodies: &mut [SimulatedAssembly],
+    readings: &mut loads::Readings,
+    h: f64,
+) {
+    let mc = &joints[i];
+    loads::solve(
+        readings.get_mut(i).map(|r| &mut r.1),
+        mc,
+        bodies,
+        h,
+        |bodies| {
+            for (ep, sign) in ends(mc, rev).into_iter().zip([1., -1.]) {
+                if let Some(id) = ep.body() {
+                    let body = &mut bodies[id];
+                    let delta = scale3(shift, sign / body.mass);
+                    body.pos = add3(body.pos, delta);
+                    if delta[1] > 1e-4 {
+                        body.grounded = false;
+                    }
+                    let point = eval_endpoint(ep, bodies).0;
+                    ep.push(bodies, point, scale3(impulse, sign));
+                }
+            }
+        },
+    );
+}
+
+// Branched components need coupling between every pair of joints sharing
+// a moving body. Scatter trial reactions, then gather pivot motion instead
+// of materializing a dense 3N by 3N matrix.
+#[derive(Default)]
+struct Network {
+    groups: Vec<Vec<usize>>,
+    motion: Vec<[V; 2]>,
+    work: Vec<Trial>,
+}
+
+struct Trial {
+    arms: [V; 2],
+    speed: V,
+    residual: V,
+    direction: V,
+    product: V,
+    shift: V,
+    impulse: V,
+}
+
+impl Network {
+    fn collect(
+        &mut self,
+        joints: &[MechanicalConstraintSpec],
+        linked: &[usize],
+        degree: &[usize],
+        seen: &mut [bool],
+    ) {
+        let mut incident = vec![Vec::new(); degree.len()];
+        for &i in linked {
+            if pivot(&joints[i]) {
+                for b in ends(&joints[i], false).iter().filter_map(|ep| ep.body()) {
+                    incident[b].push(i);
+                }
+            }
+        }
+        for (id, &n) in degree.iter().enumerate() {
+            if n < 3 || incident[id].is_empty() {
+                continue;
+            }
+            let mut stack = vec![id];
+            let mut group = Vec::new();
+            while let Some(b) = stack.pop() {
+                for i in incident[b].drain(..) {
+                    if seen[i] {
+                        continue;
+                    }
+                    seen[i] = true;
+                    group.push(i);
+                    stack.extend(ends(&joints[i], false).iter().filter_map(|ep| ep.body()));
+                }
+            }
+            self.groups.push(group);
+        }
+        self.motion.resize(degree.len(), [[0.; 3]; 2]);
+    }
+}
+
+fn balance(
+    group: &[usize],
+    joints: &[MechanicalConstraintSpec],
+    bodies: &[SimulatedAssembly],
+    motion: &mut [[V; 2]],
+    work: &mut Vec<Trial>,
+) -> bool {
+    work.clear();
+    for &i in group {
+        let [a, b] = ends(&joints[i], false);
+        let (p, _, v, ..) = eval_endpoint(a, bodies);
+        let (q, _, u, ..) = eval_endpoint(b, bodies);
+        let arm = |ep: &ConstraintEndpoint, point| {
+            ep.body()
+                .map_or([0.; 3], |id| sub3(point, bodies[id].center()))
+        };
+        work.push(Trial {
+            arms: [arm(a, p), arm(b, q)],
+            residual: sub3(q, p),
+            speed: sub3(u, v),
+            direction: [0.; 3],
+            product: [0.; 3],
+            shift: [0.; 3],
+            impulse: [0.; 3],
+        });
+    }
+    // Linear position correction and full velocity response are independent.
+    // Each pass starts from zero and commits only after both converge.
+    for velocity in [false, true] {
+        let mut norm = 0.;
+        for row in work.iter_mut() {
+            if velocity {
+                row.residual = row.speed;
+            }
+            row.direction = row.residual;
+            norm += dot3(row.residual, row.residual);
+        }
+        let tolerance = (norm * 1e-24).max(1e-26);
+        for _ in 0..(group.len() * 6 + 8).min(128) {
+            if norm <= tolerance {
+                break;
+            }
+            for &i in group {
+                for id in ends(&joints[i], false).iter().filter_map(|ep| ep.body()) {
+                    motion[id] = [[0.; 3]; 2];
+                }
+            }
+            for (&i, row) in group.iter().zip(work.iter()) {
+                for ((ep, arm), sign) in ends(&joints[i], false)
+                    .into_iter()
+                    .zip(row.arms)
+                    .zip([1., -1.])
+                {
+                    let Some(id) = ep.body() else { continue };
+                    let body = &bodies[id];
+                    let [v, w] = &mut motion[id];
+                    *v = add3(*v, scale3(row.direction, sign / body.mass));
+                    if velocity && arm != [0.; 3] {
+                        *w = add3(*w, scale3(body.spin(cross3(arm, row.direction)), sign));
+                    }
+                }
+            }
+            let mut curvature = 0.;
+            for (&i, row) in group.iter().zip(work.iter_mut()) {
+                row.product = [0.; 3];
+                for ((ep, arm), sign) in ends(&joints[i], false)
+                    .into_iter()
+                    .zip(row.arms)
+                    .zip([1., -1.])
+                {
+                    let Some(id) = ep.body() else { continue };
+                    let [v, w] = motion[id];
+                    row.product = add3(row.product, scale3(add3(v, cross3(w, arm)), sign));
+                }
+                curvature += dot3(row.product, row.direction);
+            }
+            if curvature <= 0. || !curvature.is_finite() {
+                return false;
+            }
+            let step = norm / curvature;
+            let mut next = 0.;
+            for row in work.iter_mut() {
+                let x = if velocity {
+                    &mut row.impulse
+                } else {
+                    &mut row.shift
+                };
+                *x = add3(*x, scale3(row.direction, step));
+                row.residual = sub3(row.residual, scale3(row.product, step));
+                next += dot3(row.residual, row.residual);
+            }
+            if !next.is_finite() {
+                return false;
+            }
+            for row in work.iter_mut() {
+                row.direction = add3(row.residual, scale3(row.direction, next / norm));
+            }
+            norm = next;
+        }
+        if norm > tolerance {
+            return false;
+        }
+    }
+    true
 }
 
 // Block Thomas elimination. Position correction translates centers only,
