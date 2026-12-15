@@ -381,6 +381,12 @@ pub(super) struct Impact {
 }
 
 impl Impact {
+    pub(super) fn relative_point(
+        &self, face: summaries::Face, a: &SimulatedAssembly, b: &SimulatedAssembly,
+    ) -> [f64; 3] {
+        sub3(add3(face.point, sub3(b.center(), self.origin)), a.center())
+    }
+
     pub(super) fn patches(&self) -> impl Iterator<Item = (usize, usize, summaries::Face)> + '_ {
         std::iter::once((self.left, self.right, self.face)).chain(self.tied.iter().copied())
     }

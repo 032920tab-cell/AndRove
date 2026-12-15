@@ -235,6 +235,45 @@ fn sliding_box_edge_shares_friction_with_a_heavier_partner() {
 }
 
 #[test]
+fn separated_welded_feet_share_drag_but_turn_in_opposite_directions() {
+    run(r#"
+        local function pair(y,sign)
+            local a,b=body(0),body(0)
+            for side,part in {[-1]=a,[1]=b} do
+                part.Size=v(1,2,2)
+                part.Position=v(side*1.5,y,0)
+                part.CanCollide=true
+                part.CustomPhysicalProperties=PhysicalProperties.new(1,if side==sign then .4 else 0,.5)
+            end
+            local weld=Instance.new("WeldConstraint",a)
+            weld.Part0,weld.Part1=a,b
+            return a,b
+        end
+        for _,sign in {-1,1} do
+            local a,c=pair(52,sign)
+            local b,d=pair(50,0)
+            a.AssemblyLinearVelocity=v(0,-16,80)
+            step()
+            -- Each foot carries half the 12 stud/s impulse. Only one
+            -- has friction, giving 6*.2 drag at a 1.5 stud offset.
+            local yaw=sign*1.5*1.2/(2.25+5/12)
+            near(a.AssemblyLinearVelocity,v(0,-4,78.8),"upper traction")
+            near(b.AssemblyLinearVelocity,v(0,-12,1.2),"lower traction")
+            -- The long assembly precesses during the remaining flight.
+            -- World angular momentum, not angular speed, stays fixed.
+            local function momentum(part)
+                local cf=part.CFrame
+                local localSpin=cf:VectorToObjectSpace(part.AssemblyAngularVelocity)
+                return cf:VectorToWorldSpace(localSpin*v(2/3,8/3,8/3))
+            end
+            near(momentum(c),v(1.2,yaw*8/3,0),"upper yaw")
+            near(momentum(d),v(1.2,-yaw*8/3,0),"lower yaw")
+            for _,part in {a,b,c,d} do part:Destroy() end
+        end
+    "#)
+}
+
+#[test]
 fn separated_welded_feet_transfer_opposite_roll_on_impact() {
     run(r#"
         local function pair(y,sign)

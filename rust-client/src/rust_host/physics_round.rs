@@ -2586,6 +2586,7 @@ pub(super) struct Material {
     bounce: f64,
     extra_drag: f64,
     mixed_bounce: bool,
+    mixed_friction: bool,
 }
 
 impl Material {
@@ -2595,11 +2596,13 @@ impl Material {
             bounce,
             extra_drag: friction * bounce,
             mixed_bounce: false,
+            mixed_friction: false,
         }
     }
 
     pub(super) fn blend(&mut self, other: Self, share: f64) {
         self.mixed_bounce |= other.mixed_bounce || self.bounce != other.bounce;
+        self.mixed_friction |= other.mixed_friction || self.friction != other.friction;
         self.friction += share * (other.friction - self.friction);
         self.bounce += share * (other.bounce - self.bounce);
         self.extra_drag += share * (other.extra_drag - self.extra_drag);
@@ -2658,28 +2661,34 @@ fn resolve_box_edges(
     b.ensure_inertia(ctx);
     let offset = sub3(a.center(), b.center());
     let straight = len3(cross3(sub3(a.ang_vel, b.ang_vel), n)) <= 1e-8;
-    let mut footprints: Vec<(f64, Vec<[f64; 3]>)> = Vec::new();
-    let mut add_patch = |i, j, props: &Material| {
+    let mut footprints: Vec<(f64, f64, Vec<[f64; 3]>)> = Vec::new();
+    let mut centers = Vec::new();
+    let mut add_patch = |i, j, props: &Material, center: Option<[f64; 3]>| {
         let p = precise::piece(a, i);
         let q = precise::piece(b, j);
         if p.shape != 1 || q.shape != 1 { return false; }
         let mut points = Vec::new();
-        if !box_contact::face_points(a.center(), n, &p, &q, |arm| {
-            if straight { points.push(arm); }
+        let contact = |arm| {
             let left = ContactArm { arm, inverse: inverse[0] };
             let right = ContactArm { arm: add3(offset, arm), inverse: inverse[1] };
             let approach = dot3(sub3(right.velocity(b), left.velocity(a)), n).max(0.);
             let gain = 1. / (left.response(a, n) + right.response(b, n));
             let (friction, bounce) = props.response(approach);
-            edges.push(Edge { left, right, gain, friction, target: approach * bounce,
-                normal: 0., drag: [0.; 3] });
+            Edge { left, right, gain, friction, target: approach * bounce,
+                normal: 0., drag: [0.; 3] }
+        };
+        if !box_contact::face_points(a.center(), n, &p, &q, |arm| {
+            if straight { points.push(arm); }
+            edges.push(contact(arm));
         }) { return false; }
         if straight {
-            let target = edges.last().unwrap().target;
-            if footprints.iter().any(|(other, polygon)| {
-                (target - other).abs() > 1e-7 && !separated_patches(&points, polygon, n)
+            let edge = edges.last().unwrap();
+            if footprints.iter().any(|(target, mu, polygon)| {
+                ((edge.target - target).abs() > 1e-7 || edge.friction != *mu)
+                    && !separated_patches(&points, polygon, n)
             }) { return false; }
-            footprints.push((target, points));
+            footprints.push((edge.target, edge.friction, points));
+            if let Some(arm) = center { centers.push(contact(arm)); }
         }
         true
     };
@@ -2687,15 +2696,20 @@ fn resolve_box_edges(
         for (i, j, face) in hit.patches() {
             if face.area <= 0. { continue; }
             let props = compound::MemberContact::material(ctx, a, b, i, j);
-            if !add_patch(i, j, &props) { return false; }
+            let arm = hit.relative_point(face, a, b);
+            if !add_patch(i, j, &props, Some(arm)) { return false; }
         }
         if edges.is_empty() { return false; }
         if straight && edges.iter().all(|e| (e.target - edges[0].target).abs() <= 1e-7) {
-            return false;
+            // With a common normal target, distribute sliding traction
+            // at patch centroids. A vertex solve otherwise assigns more
+            // pressure to whichever corners it visits first.
+            if !material.mixed_friction { return false; }
+            edges = centers;
         }
         edges.sort_unstable_by(|a,b| a.left.arm.partial_cmp(&b.left.arm).unwrap_or(std::cmp::Ordering::Equal));
         edges.dedup_by(|a,b| a.left.arm == b.left.arm && a.target == b.target && a.friction == b.friction);
-    } else if !add_patch(0, 0, material) { return false; }
+    } else if !add_patch(0, 0, material, None) { return false; }
     for _ in 0..64 {
         let mut largest = 0_f64;
         for e in &mut edges {
@@ -2802,7 +2816,7 @@ pub(super) fn resolve_material(
     if face.area > 0. && (impact.is_some() || (!a.compound() && !b.compound() && a.shape == 1 && b.shape == 1))
         && a.local_mesh.is_none() && b.local_mesh.is_none()
         && (len3(cross3(sub3(a.ang_vel, b.ang_vel), n)) > 1e-8
-            || (impact.is_some() && material.mixed_bounce && vn < 0.))
+            || (impact.is_some() && (material.mixed_bounce || material.mixed_friction) && vn < 0.))
         && resolve_box_edges(ctx, a, b, n, &material, [left.inverse, right.inverse], impact)
     { return; }
     if vn >= 0. {
