@@ -224,7 +224,7 @@ struct LocalPhysicsState {
     local_owned_humanoids: HashSet<String>,
     // A preview WorldModel has its own simulation clock. Stepping it cannot
     // end the Workspace's contacts, or keep the automatic simulation awake.
-    active_touches: HashMap<String, BTreeSet<(String, String)>>,
+    active_touches: HashMap<String, ContactSample>,
     /// The last world root scan (see `WorkspaceScan`).
     scan: Option<Rc<WorkspaceScan>>,
     /// Geometry sampled once per step, shared across unchanged frames.
@@ -1187,6 +1187,8 @@ fn include_sleeping_stack(sleeping: &HashMap<String, SleepingBody>, wake: &mut H
 /// against sensors that don't support a body.
 fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, workspace: &str) -> bool {
     let contacts = state.active_touches.contains_key(workspace);
+    let rewired = state.active_touches.get(workspace)
+        .is_some_and(|sample| sample.topology != joint_graph::Graph::topology_mark(ctx));
     if state.sleeping.is_empty() && !contacts {
         return false;
     }
@@ -1252,7 +1254,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
     let mut wake = HashSet::new();
     state.sleeping_groups.disturb(&w, &changed, &mut wake, &mut state.active_roots);
     if known && same_hierarchy && changed.is_empty() && wake.is_empty() {
-        return false;
+        return rewired;
     }
     for (root, body) in &state.sleeping {
         if known && !changed.contains(root.as_str()) && !changed.contains(body.support.as_ref())
@@ -1285,7 +1287,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
             }
         }
     }
-    contacts && (!known || !same_hierarchy || state.active_touches[workspace].iter().any(|(a, b)| {
+    contacts && (rewired || !known || !same_hierarchy || state.active_touches[workspace].pairs.iter().any(|(a, b)| {
         changed.contains(a.as_str()) || changed.contains(b.as_str())
     }))
 }
@@ -1406,7 +1408,8 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         if st.idle_header_epoch != header_epoch {
             st.idle_header_epoch = header_epoch;
             st.local_owned_humanoids.retain(|id| w.nodes.is_live(id));
-            st.active_touches.retain(|root, pairs| {
+            st.active_touches.retain(|root, sample| {
+                let pairs = &mut sample.pairs;
                 if !w.nodes.is_live(root) {
                     return false;
                 }
@@ -3694,7 +3697,7 @@ fn run_simulation(
         let mut st = state_rc.borrow_mut();
         st.active_roots.remove(fallen_id);
         if let Some(contacts) = st.active_touches.get_mut(world_root_id) {
-            contacts.retain(|(a, b)| a != fallen_id && b != fallen_id);
+            contacts.pairs.retain(|(a, b)| a != fallen_id && b != fallen_id);
         }
     }
     if !fallen_to_destroy.is_empty() {
@@ -3843,6 +3846,7 @@ fn run_simulation(
         &visits,
         &no_collide,
         root_set,
+        &graph,
         &mut blocks,
     )?;
 
@@ -5677,7 +5681,7 @@ pub(crate) fn storage_bytes(lua: &Lua, ctx: &world::WorldRef) -> (usize, usize) 
     }
     let mut collision = st.surfaces.rows.capacity() * size_of::<SurfaceProps>()
         + st.surfaces.index.capacity() * size_of::<([u64; 6], u32)>()
-        + st.active_touches.values().map(|pairs| pairs.len()).sum::<usize>() * size_of::<TouchPair>();
+        + st.active_touches.values().map(|s| s.pairs.len()).sum::<usize>() * size_of::<TouchPair>();
     if let Some(scene) = &st.scene {
         parts += scene.dynamic.capacity() * size_of::<DynamicPart>()
             + scene.slots.capacity() * size_of::<SlotIndex>()
@@ -5698,8 +5702,8 @@ pub(crate) fn contact_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str) -
     let Ok(st) = state.0.try_borrow() else { return 0 };
     let w = ctx.borrow();
     if st.world_uid != w.uid { return 0; }
-    let Some(pairs) = st.active_touches.get(workspace) else { return 0 };
-    pairs.iter().filter(|(a, b)|
+    let Some(sample) = st.active_touches.get(workspace) else { return 0 };
+    sample.pairs.iter().filter(|(a, b)|
         in_world_root(&w, a, workspace) && in_world_root(&w, b, workspace)
     ).count() as i64
 }
@@ -5717,10 +5721,10 @@ pub(crate) fn touching_parts(lua: &Lua, ctx: &world::WorldRef, id: &str) -> Vec<
     let Some(root) = joint_graph::world_root(ctx, id) else {
         return Vec::new();
     };
-    let Some(pairs) = state.active_touches.get(&root) else {
+    let Some(sample) = state.active_touches.get(&root) else {
         return Vec::new();
     };
-    pairs.iter().filter_map(|(a, b)| {
+    sample.pairs.iter().filter_map(|(a, b)| {
         let other = if a == id { b } else if b == id { a } else { return None };
         (ctx.borrow().nodes.is_live(other)
             && joint_graph::world_root(ctx, other).as_deref() == Some(root.as_str()))
@@ -5750,6 +5754,11 @@ fn resting_terrain_contact(
 }
 
 type TouchPair = (String, String);
+
+struct ContactSample {
+    topology: (u64, usize),
+    pairs: BTreeSet<TouchPair>,
+}
 
 // A swept hit spanning adjacent substeps is one visit. A later sweep
 // after a gap closes and reopens the pair, even if both visits are over
@@ -5794,13 +5803,19 @@ fn process_touch_events(
     visits: &SensorVisits,
     filter: &CollisionFilter,
     root_set: &RootSet,
+    graph: &joint_graph::Graph,
     blocks: &mut ContactBlocks,
 ) -> mlua::Result<()> {
     let mut new_overlaps = BTreeSet::<(String, String)>::new();
     // Recheck sleeping pairs. The main pass below already tests every
     // stepped part; don't build a hash map of all the scenery every frame.
     let mut st = state_rc.borrow_mut();
-    let existing = st.active_touches.get(world_root_id);
+    let topology = colliders.scene.topology.get();
+    let sample = st.active_touches.get(world_root_id);
+    let rewired = sample.is_some_and(|s| s.topology != topology);
+    let existing = sample.map(|s| &s.pairs);
+    let mut components = HashMap::<&str, usize, foldhash::fast::RandomState>::default();
+    let mut covered = HashSet::<&str, foldhash::fast::RandomState>::default();
     let mut stepped = HashSet::<&str, foldhash::fast::RandomState>::default();
     if existing.is_some() {
         stepped.extend(candidates.iter().map(|c| c.id));
@@ -5828,6 +5843,21 @@ fn process_touch_events(
             }
             if !root_set.contains_key(a.as_str()) || !root_set.contains_key(b.as_str()) {
                 continue;
+            }
+            // A weld can join two previously touching bodies without moving
+            // either. Label only components involved in resting pairs, once
+            // per topology change, including indirect and pinned connections.
+            if rewired && graph.incident.contains_key(a) && graph.incident.contains_key(b) {
+                if !covered.contains(a.as_str()) {
+                    let label = components.len();
+                    if let Ok(others) = graph.connected_ids(a, &mut covered) {
+                        components.insert(a, label);
+                        for part in others { components.insert(part, label); }
+                    }
+                }
+                if components.get(a.as_str()).is_some_and(|label| Some(label) == components.get(b.as_str())) {
+                    continue;
+                }
             }
             if let (Some(ba), Some(bb)) = (part_world_aabb(ctx, a), part_world_aabb(ctx, b)) {
                 if ba.overlaps(&bb, TOUCH_MARGIN) && precise::stationary(ctx,a)
@@ -5905,9 +5935,9 @@ fn process_touch_events(
     if new_overlaps.is_empty() {
         st.active_touches.remove(world_root_id);
     } else if let Some(slot) = st.active_touches.get_mut(world_root_id) {
-        *slot = new_overlaps;
+        *slot = ContactSample { topology, pairs: new_overlaps };
     } else {
-        st.active_touches.insert(world_root_id.to_owned(), new_overlaps);
+        st.active_touches.insert(world_root_id.to_owned(), ContactSample { topology, pairs: new_overlaps });
     }
     drop(st);
 
@@ -10060,6 +10090,53 @@ mod tests {
         "#).exec().unwrap();
         pump_frames(&lua, &ctx, &sched, 1, 1.0 / 60.0);
         lua.load("assert(table.concat(seen, ',') == 'end', table.concat(seen, ','))").exec().unwrap();
+    }
+
+    #[test]
+    fn filtered_step_retires_contacts_inside_newly_pinned_weld_chains() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 0
+            local function box(x, fixed)
+                local p = Instance.new("Part", workspace)
+                p.Size = Vector3.one*2
+                p.Position = Vector3.new(x,50,0)
+                p.Anchored,p.CanCollide = fixed,false
+                return p
+            end
+            anchor,bridge,tip,other,driver = box(0,true),box(6,false),box(0,false),box(0,true),box(20,false)
+            ended = 0
+            tip.TouchEnded:Connect(function(p) if p==anchor then ended+=1 end end)
+            workspace:StepPhysics(1/60,{tip})
+            assert(#tip:GetTouchingParts()==2)
+            local function weld(a,b)
+                local w=Instance.new("WeldConstraint",workspace)
+                w.Part0,w.Part1=a,b
+                return w
+            end
+            weld(anchor,bridge)
+            link=weld(bridge,tip)
+            assert(tip.AssemblyRootPart==anchor)
+            workspace:StepPhysics(1/60,{driver})
+            local hits=tip:GetTouchingParts()
+            assert(#hits==1 and hits[1]==other,"stale internal contact: "..#hits)
+            assert(#anchor:GetTouchingParts()==0)
+            assert(game:GetService("Stats").ContactsCount==1)
+            workspace:StepPhysics(1/60,{driver})
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+        lua.load(r#"
+            assert(ended==1,"end events: "..ended)
+            link.Enabled=false
+            workspace:StepPhysics(1/60,{tip})
+            assert(#tip:GetTouchingParts()==2)
+            link.Enabled=true
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        lua.load(r#"
+            assert(ended==2,"automatic end events: "..ended)
+            assert(#tip:GetTouchingParts()==1 and tip:GetTouchingParts()[1]==other)
+        "#).exec().unwrap();
     }
 
     #[test]
