@@ -73,7 +73,8 @@ fn welded_load_tips_about_the_support_independent_of_root() {
         local floor=body(0)
         floor.Anchored,floor.CanCollide=true,true
         floor.Size=v(10,2,10)
-        for _,case in {{false,0},{true,0},{false,.73},{true,-.46}} do
+        for _,case in {{false,0},{true,0},{false,.73},{true,-.46},
+                       {true,0,math.pi/2},{true,.4,-.87},{false,.4,-.87}} do
             local reverse,rot=case[1],CFrame.Angles(0,case[2],0)
             floor.CFrame=rot*CFrame.new(-4.5,48,0)
             for _,mu in {0,.05,.8} do
@@ -81,13 +82,15 @@ fn welded_load_tips_about_the_support_independent_of_root() {
                 floor.CustomPhysicalProperties=props
                 local base,weight=body(0),body(2)
                 base.CFrame=rot*CFrame.new(0,50,0)
-                weight.CFrame=rot*CFrame.new(2,50,0)
+                -- Rotating a non-colliding cube leaves its inertia unchanged.
+                weight.CFrame=rot*CFrame.new(2,50,0)*CFrame.Angles(case[3] or 0,0,0)
                 base.CanCollide=true
                 base.CustomPhysicalProperties=props
                 weight.RootPriority=if reverse then 10 else -10
                 local weld=Instance.new("WeldConstraint",base)
                 weld.Part0,weld.Part1=base,weight
                 step()
+                assert(base.AssemblyRootPart==(if reverse then weight else base))
                 -- Two cubes have Izz/m=2/3+1 and center x=1.
                 local drag=math.min(mu,.5/(1+5/3))
                 local spin=(.5-drag)/(5/3)

@@ -1696,7 +1696,6 @@ pub(super) fn welded_support(
     surfaces: &[SurfaceProps], load: f64, patches: impl Iterator<Item = (usize, usize, f64)>,
 ) -> bool {
     if body.horizontal_drive || body.local_mesh.is_some() || body.inertia.is_none()
-        || len3(sub3(col1(&body.rot), [0., 1., 0.])) > 1e-7
     { return false; }
     let mut points = Vec::new();
     let mut friction = None;
@@ -1812,10 +1811,10 @@ fn solve_ledge(
     // Project the assembly inverse inertia into this basis. Welded
     // payloads need not be aligned with either horizontal axis.
     let [xx, xz, zz] = if body.compound() {
-        let Some(inertia) = &body.inertia else { return false };
-        let solve = geometry::assembly_inertia::solve;
-        let Ok(x) = solve(inertia.tensor, [0., 0., body.mass]) else { return false };
-        let Ok(z) = solve(inertia.tensor, [-body.mass, 0., 0.]) else { return false };
+        // spin maps world torque through the root's local inertia tensor
+        // and back. The contact polygon is in the same world XZ plane.
+        let x = body.spin([0., 0., body.mass]);
+        let z = body.spin([-body.mass, 0., 0.]);
         [x[2], z[2], -z[0]]
     } else {
         let [x, _, z] = body.half_size;
@@ -1870,13 +1869,15 @@ fn solve_ledge(
         }
     }
     let normal = load / (1. + compliance);
-    body.lin_vel = mul_mat_vec(&body.rot, scale3(drag, normal));
-    body.lin_vel[1] = normal - load;
-    body.ang_vel = mul_mat_vec(&body.rot, scale3([-tilt[2], 0., tilt[0]], normal));
     if body.compound() {
         let torque = cross3(sub3(pivot, [0., h, 0.]), add3(drag, [0., 1., 0.]));
-        body.ang_vel = body.spin(mul_mat_vec(&body.rot, scale3(torque, normal * body.mass)));
+        body.lin_vel = scale3(drag, normal);
+        body.ang_vel = body.spin(scale3(torque, normal * body.mass));
+    } else {
+        body.lin_vel = mul_mat_vec(&body.rot, scale3(drag, normal));
+        body.ang_vel = mul_mat_vec(&body.rot, scale3([-tilt[2], 0., tilt[0]], normal));
     }
+    body.lin_vel[1] = normal - load;
     true
 }
 
