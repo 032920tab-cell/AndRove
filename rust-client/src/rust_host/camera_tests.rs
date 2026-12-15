@@ -99,6 +99,39 @@ fn zoom_to_extents_fits_rotated_boxes_and_respects_the_near_plane() {
 }
 
 #[test]
+fn stretched_lenses_preserve_pinned_spans_and_invert_screen_rays() {
+    let (root, _) = setup();
+    root.run(r#"
+        local function close(x,y) assert(math.abs(x-y)<.001,tostring(x).." vs "..tostring(y)) end
+        c.ViewStretch=2
+        c.FieldOfViewMode=Enum.FieldOfViewMode.Diagonal
+        local ray=c:ViewportPointToRay(800,0)
+        close(math.abs(ray.Direction.X/ray.Direction.Y),2/3)
+        close(-ray.Direction.Z,3/math.sqrt(34))
+        local p=c:WorldToViewportPoint(ray.Origin+ray.Direction*10)
+        close(p.X,800)
+        close(p.Y,0)
+        c.ProjectionType=Enum.ProjectionType.Orthographic
+        c.OrthographicSize=20
+        for mode,expected in {Vertical={60,30},Horizontal={40,80},MaxAxis={40,80},
+                Diagonal={math.sqrt(5200),math.sqrt(1300)}} do
+            c.OrthographicMode=Enum.OrthographicMode[mode]
+            local point=c:WorldToViewportPoint(Vector3.new(1,1,-2))
+            close(point.X-400,expected[1])
+            close(300-point.Y,expected[2])
+            local r=c:ViewportPointToRay(point.X,point.Y)
+            close(r.Origin.X,1)
+            close(r.Origin.Y,1)
+        end
+        c.OrthographicMode=Enum.OrthographicMode.Vertical
+        c:ZoomToExtents(CFrame.new(),Vector3.new(8,1,2))
+        close(c.OrthographicSize,12)
+        c.ViewStretch=1
+        close(c:WorldToViewportPoint(Vector3.new(1,0,0)).X,450)
+    "#);
+}
+
+#[test]
 fn orthographic_points_and_parallel_rays_follow_the_selected_axis() {
     let (root, _) = setup();
     root.run(r#"

@@ -87,7 +87,7 @@ struct Projection {
 #[derive(Clone, Copy)]
 enum Lens {
     Perspective([f64; 2]),
-    Orthographic(f64), // pixels per stud, independent of depth
+    Orthographic([f64; 2]), // pixels per stud on each axis, independent of depth
 }
 impl CameraState {
     // The fork receives current poses through its node graph. Only the
@@ -672,10 +672,31 @@ fn local_perspective_fov(ctx: &WorldRef, id: &str) -> Option<f64> {
     read("FieldOfView")?.as_f64().filter(|v| (1. ..=120.).contains(v))
 }
 
+fn stretched_axes(scale: f64, stretch: f64, [w, h]: [f64; 2], axis: i64) -> [f64; 2] {
+    if stretch == 1. {
+        return [scale; 2];
+    }
+    match axis {
+        1 => [scale, scale * stretch],
+        2 => {
+            // Keep the corner-to-corner span fixed in view space while
+            // changing the ratio of horizontal to vertical pixel density.
+            let y = scale * (w / stretch).hypot(h) / w.hypot(h);
+            [y * stretch, y]
+        }
+        3 if w > h => [scale, scale * stretch],
+        _ => [scale * stretch, scale],
+    }
+}
+
 fn lens(ctx: &WorldRef, id: &str, vp: Surface) -> mlua::Result<Lens> {
     let focal = |fov: f64| vp.size[1] / (2. * (fov.to_radians() / 2.).tan());
     if let Some(fov) = local_perspective_fov(ctx, id) {
         return Ok(Lens::Perspective([focal(fov); 2]));
+    }
+    let stretch = scalar(ctx, id, "ViewStretch")?;
+    if stretch <= 0. {
+        return Err(error("camera ViewStretch must be positive"));
     }
     let code = |v: &Json| v.as_i64().or_else(|| v["$enum"]["value"].as_i64());
     if let Ok(kind) = world::get_property(ctx, id, "ProjectionType") {
@@ -684,38 +705,33 @@ fn lens(ctx: &WorldRef, id: &str, vp: Surface) -> mlua::Result<Lens> {
             Some(1) => {
                 let size = scalar(ctx, id, "OrthographicSize")?;
                 let [width, height] = vp.size;
-                let span = match code(&world::get_property(ctx, id, "OrthographicMode")?) {
-                    Some(0) => height,
-                    Some(1) => width,
-                    Some(2) => width.hypot(height),
-                    Some(3) => width.max(height),
+                let axis = code(&world::get_property(ctx, id, "OrthographicMode")?).unwrap_or(-1);
+                let span = match axis {
+                    0 => height,
+                    1 => width,
+                    2 => width.hypot(height),
+                    3 => width.max(height),
                     _ => return Err(error("invalid OrthographicMode")),
                 };
                 let scale = span / size;
                 if scale <= 0. || !scale.is_finite() {
                     return Err(error("invalid orthographic camera scale"));
                 }
-                return Ok(Lens::Orthographic(scale));
+                return Ok(Lens::Orthographic(stretched_axes(scale, stretch, vp.size, axis)));
             }
             _ => return Err(error("invalid ProjectionType")),
         }
     }
     let f = focal(vertical(ctx, id)?);
-    let stretch = scalar(ctx, id, "ViewStretch")?;
-    if stretch <= 0. {
-        return Err(error("camera ViewStretch must be positive"));
-    }
     if stretch == 1. {
         return Ok(Lens::Perspective([f, f]));
     }
-    match mode(ctx, id)? {
-        0 => Ok(Lens::Perspective([f * stretch, f])),
-        2 if vp.size[0] > vp.size[1] => Ok(Lens::Perspective([f, f * stretch])),
-        2 => Ok(Lens::Perspective([f * stretch, f])),
-        _ => Err(error(
-            "non-unit ViewStretch with Diagonal FieldOfViewMode is not implemented",
-        )),
-    }
+    let axis = match mode(ctx, id)? {
+        1 => 2, // Diagonal
+        2 => 3, // MaxAxis
+        _ => 0,
+    };
+    Ok(Lens::Perspective(stretched_axes(f, stretch, vp.size, axis)))
 }
 fn projection(
     lua: &Lua,
@@ -788,7 +804,7 @@ fn project(
     let depth = -local[2];
     let (dx, dy) = match focal {
         Lens::Perspective([fx, fy]) => (fx * local[0] / depth, fy * local[1] / depth),
-        Lens::Orthographic(scale) => (scale * local[0], scale * local[1]),
+        Lens::Orthographic([sx, sy]) => (sx * local[0], sy * local[1]),
     };
     let x = vp.size[0] / 2. + dx;
     let y = vp.size[1] / 2. - dy;
@@ -829,8 +845,8 @@ pub(crate) fn screen_ray(
     let mut start = cf.position;
     let mut direction = match focal {
         Lens::Perspective([fx, fy]) => rotate(cf.rotation, [dx / fx, dy / fy, -1.]),
-        Lens::Orthographic(scale) => {
-            let offset = rotate(cf.rotation, [dx / scale, dy / scale, 0.]);
+        Lens::Orthographic([sx, sy]) => {
+            let offset = rotate(cf.rotation, [dx / sx, dy / sy, 0.]);
             start = std::array::from_fn(|i| start[i] + offset[i]);
             [-cf.rotation[2], -cf.rotation[5], -cf.rotation[8]]
         }
@@ -1354,7 +1370,7 @@ fn zoom_to_extents(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
         distance = distance.max(z + near);
         match lens {
             Lens::Perspective([fx, fy]) => distance = distance.max(z + (dx * fx).max(dy * fy)),
-            Lens::Orthographic(scale) => fraction = fraction.max(dx.max(dy) * scale),
+            Lens::Orthographic([sx, sy]) => fraction = fraction.max((dx * sx).max(dy * sy)),
         }
     }
     // Leave room for the f32 round trip of a corner on a frustum plane.
