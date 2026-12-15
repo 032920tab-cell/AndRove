@@ -126,23 +126,26 @@ pub(in crate::rust_host) fn metadata<T>(
         .map(read)
 }
 
-// Project catalog detail rows into the existing public product schema.
-// Do not forward host dictionaries, ownership flags, or bundled contents.
-fn catalog_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Table> {
-    let field = |name: &str, alias: &str| row.get(name).unwrap_or(&row[alias]);
+pub(in crate::rust_host) fn matches_catalog_item(row: &Json, kind: &str, id: i64) -> bool {
     let (target, alias) = if kind == "Asset" {
         ("AssetId", "assetId")
     } else {
         ("BundleId", "bundleId")
     };
-    if field("Id", "id").as_i64() != Some(id)
-        || ["Id", "id", "TargetId", "targetId", target, alias]
+    row.get("Id").or_else(|| row.get("id")).and_then(Json::as_i64) == Some(id)
+        && ["Id", "id", "TargetId", "targetId", target, alias]
             .iter()
-            .any(|key| row.get(*key).is_some_and(|v| v.as_i64() != Some(id)))
-        || ["ItemType", "itemType", "InfoType", "infoType"]
+            .all(|key| row.get(*key).is_none_or(|v| v.as_i64() == Some(id)))
+        && ["ItemType", "itemType", "InfoType", "infoType"]
             .iter()
-            .any(|key| row.get(*key).is_some_and(|v| v != kind))
-    {
+            .all(|key| row.get(*key).is_none_or(|v| v == kind))
+}
+
+// Project catalog detail rows into the existing public product schema.
+// Do not forward host dictionaries, ownership flags, or bundled contents.
+fn catalog_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Table> {
+    let field = |name: &str, alias: &str| row.get(name).unwrap_or(&row[alias]);
+    if !matches_catalog_item(row, kind, id) {
         return Err(invalid());
     }
     let product = field("Product", "product");

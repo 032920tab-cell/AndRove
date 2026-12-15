@@ -31,12 +31,6 @@ fn has_topic(ctx: &WorldRef, key: &str) -> bool {
 fn ready(lua: &Lua, v: Json) -> Result<Start> {
     Ok(Start::Ready(values(vec![codec::from_json(lua, &v)?])))
 }
-fn require(lua: &Lua, ctx: &WorldRef, key: &str, n: i64) -> Result<Start> {
-    ready(
-        lua,
-        session(ctx, key, n).ok_or_else(|| err("Item not available in this session"))?,
-    )
-}
 fn field_name(key: &str) -> String {
     let mut s = key.to_string();
     if let Some(first) = s.get_mut(..1) {
@@ -348,19 +342,6 @@ fn visit_scoped_catalog(
     Ok(())
 }
 
-fn host_item(lua: &Lua, key: &str, n: i64) -> Result<Option<Value>> {
-    let Some(row) = client_data::lookup(lua, key, Some(&n.to_string()), None) else {
-        return Ok(None);
-    };
-    let kind = if key == "items" { "Asset" } else { "Bundle" };
-    if row.get("Id").or_else(|| row.get("id")).and_then(Json::as_i64) != Some(n)
-        || row.get("ItemType").or_else(|| row.get("itemType")).is_some_and(|v| v != kind)
-    {
-        return Err(err("Unexpected catalog record"));
-    }
-    convert(lua, &row, 0).map(Some)
-}
-
 fn recommendations_ready(
     lua: &Lua,
     ctx: &WorldRef,
@@ -457,12 +438,24 @@ pub(super) fn item(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Resu
 fn read_item(lua: &Lua, ctx: &WorldRef, args: MultiValue, batch: bool) -> Result<Start> {
     let n = id(&args, 0)?;
     let (kind, key) = item_type(lua, &args)?;
-    if has_topic(ctx, key) {
-        return require(lua, ctx, key, n);
+    let world = ctx.borrow();
+    let records = world.snapshot["client_api"].get(key);
+    let provider;
+    let row = if let Some(records) = records {
+        records.get(n.to_string())
+    } else {
+        provider = client_data::lookup(lua, key, Some(&n.to_string()), None);
+        provider.as_ref()
+    };
+    if records.is_some() || row.is_some() {
+        let value = match row.filter(|v| product_info::matches_catalog_item(v, kind, n)) {
+            Some(v) => convert(lua, v, 0)?,
+            None if batch => Value::Boolean(false),
+            None => return Err(err("Item not available in this session")),
+        };
+        return Ok(Start::Ready(values(vec![value])));
     }
-    if let Some(row) = host_item(lua, key, n)? {
-        return Ok(Start::Ready(values(vec![row])));
-    }
+    drop(world);
     let detail = product_detail(lua, ctx, kind, n);
     if let Some(row) = detail.as_ref().filter(|v| !v.is_null()) {
         return Ok(Start::Ready(values(vec![convert(lua, row, 0)?])));
@@ -497,7 +490,7 @@ pub(super) fn batch(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Res
     let Some(Value::Table(ids)) = args.front() else {
         return Err(err("Expected item ids"));
     };
-    let (_, key) = item_type(lua, &args)?;
+    let (kind, key) = item_type(lua, &args)?;
     if ids.raw_len() > 100 {
         return Err(err("Expected at most 100 ids"));
     }
@@ -509,15 +502,16 @@ pub(super) fn batch(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Res
         }
         selected.push(n as i64);
     }
-    if selected.is_empty() || has_topic(ctx, key) {
-        let out: Vec<_> = selected
-            .iter()
-            .filter_map(|n| session(ctx, key, *n))
-            .collect();
-        return Ok(Start::Ready(values(vec![
-            Value::Boolean(true),
-            codec::from_json(lua, &Json::Array(out))?,
-        ])));
+    if let Some(records) = ctx.borrow().snapshot["client_api"].get(key) {
+        let out = lua.create_table_with_capacity(selected.len(), 0)?;
+        for n in selected {
+            if let Some(row) = records.get(n.to_string())
+                .filter(|v| product_info::matches_catalog_item(v, kind, n))
+            {
+                out.raw_push(convert(lua, row, 0)?)?;
+            }
+        }
+        return Ok(Start::Ready(values(vec![Value::Boolean(true), Value::Table(out)])));
     }
     let pending = lua.create_sequence_from(selected)?;
     Ok(Start::Ready(values(vec![

@@ -480,6 +480,39 @@ fn marketplace_reads_public_catalog_fields_without_guessing_sale_status() {
 }
 
 #[test]
+fn catalog_details_validate_snapshot_and_provider_records_consistently() {
+    let data = json!({
+        "items":{
+            "7":{"id":7,"name":"Hat","assetType":8,"owned":true,"creator":{"isEditable":true,"name":"Maker"}},
+            "8":{"Id":8,"assetId":9},"9":{"Id":9,"itemType":"Bundle"},
+            "10":{"Id":10,"id":11},"11":{"Id":11,"targetId":7}
+        },
+        "bundles":{"7":{"id":7,"name":"Set"},"8":{"Id":8,"bundleId":9}}
+    });
+    let mut vm=Runtime::new(snapshot(),32).unwrap();
+    vm.patch_client_data(data.clone()).unwrap();
+    let check=r#"
+        local a=game:GetService("AvatarEditorService")
+        local kind=Enum.AvatarItemType
+        local hat=a:GetItemDetails(7,kind.Asset)
+        assert(hat.Id==7 and hat.Name=="Hat" and hat.AssetType=="Hat")
+        assert(hat.Owned==nil and hat.Creator.IsEditable==nil and hat.Creator.Name=="Maker")
+        for id=8,11 do assert(not pcall(a.GetItemDetailsAsync,a,id,kind.Asset)) end
+        local rows=a:GetBatchItemDetailsAsync({8,7,9,10,11,7},kind.Asset)
+        assert(#rows==2 and rows[1].Name=="Hat" and rows[2].AssetType=="Hat")
+        rows[1].Creator.Name="changed"
+        assert(rows[2].Creator.Name=="Maker" and rows[2].Owned==nil)
+        assert(not pcall(a.GetItemDetails,a,8,kind.Bundle))
+        local sets=a:GetBatchItemDetails({7,8},kind.Bundle)
+        assert(#sets==1 and sets[1].Name=="Set")
+    "#;
+    run(&mut vm,check);
+    vm.patch_client_data(json!({"items":null,"bundles":null})).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(data)))).unwrap();
+    run(&mut vm,check);
+}
+
+#[test]
 fn avatar_catalog_uses_typed_marketplace_rows_for_missing_details() {
     let mut initial=snapshot();
     initial["client_api"].as_object_mut().unwrap().remove("items");
