@@ -22,6 +22,8 @@ pub(crate) mod terrain_materials;
 pub(super) mod assembly_inertia;
 #[path = "part_velocity.rs"]
 mod part_velocity;
+#[path = "explosion.rs"]
+pub(super) mod explosion;
 pub(crate) use part_velocity::{current_motion_or_zero, JoinMotion, ParentMotion, SplitMotion};
 #[path = "part_grounded.rs"]
 mod part_grounded;
@@ -4859,6 +4861,13 @@ fn closest_point(
         return Err(err("GetClosestPointOnSurface expects one Vector3"));
     }
     let p = read_vec(&args[0])?;
+    let result = nearest_part_point(ctx,id,p)?;
+    Ok(MultiValue::from_vec(vec![Value::Vector(Vector::new(
+        result[0] as f32, result[1] as f32, result[2] as f32,
+    ))]))
+}
+
+fn nearest_part_point(ctx:&WorldRef,id:&str,p:[f64;3])->mlua::Result<[f64;3]> {
     let class = ctx
         .borrow()
         .nodes
@@ -4869,10 +4878,8 @@ fn closest_point(
         return Err(err("GetClosestPointOnSurface requires a BasePart"));
     }
     if part_class_info(&class) == PartClass::TriangleMesh {
-        if let Some([x,y,z]) = FixedGeometry::closest_point(ctx,id,p)? {
-            return Ok(MultiValue::from_vec(vec![Value::Vector(Vector::new(
-                x as f32, y as f32, z as f32,
-            ))]));
+        if let Some(hit) = FixedGeometry::closest_point(ctx,id,p)? {
+            return Ok(hit);
         }
     }
     let size = point(&world::get_property(ctx, id, "Size")?)?;
@@ -4906,11 +4913,7 @@ fn closest_point(
                 + frame.position[2],
         ]
     };
-    Ok(MultiValue::from_vec(vec![Value::Vector(Vector::new(
-        result[0] as f32,
-        result[1] as f32,
-        result[2] as f32,
-    ))]))
+    Ok(result)
 }
 
 fn get_mass(_lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) -> mlua::Result<MultiValue> {
@@ -7089,6 +7092,29 @@ pub(crate) mod terrain_voxels {
     }
 
     const SUB_OFFSETS: [f64; 4] = [0.5, 1.5, 2.5, 3.5];
+
+    pub(super) fn crater(ctx:&WorldRef,id:&str,center:[f64;3],radius:f64)->mlua::Result<()> {
+        let Some((lo,hi))=checked_scan_bounds(center.map(|x|x-radius),center.map(|x|x+radius))? else {return Ok(())};
+        mutate_grid(ctx,id,false,|grid|{
+            let w=ctx.borrow();
+            let source=snapshot::Snapshot::read(&w,id);
+            for x in lo[0]..=hi[0] {
+                for y in lo[1]..=hi[1] {
+                    for z in lo[2]..=hi[2] {
+                        let cell=[x,y,z];
+                        let d2:f64=(0..3).map(|k|((cell[k] as f64+0.5)*CELL_SIZE-center[k]).powi(2)).sum();
+                        if d2>radius*radius {continue}
+                        let Some(v)=snapshot::lookup(Some(grid),source.as_ref(),cell) else {continue};
+                        if matches!(v.material,MATERIAL_WATER|MATERIAL_AIR) {continue}
+                        let material=if v.liquid==0 {MATERIAL_AIR} else {MATERIAL_WATER};
+                        grid.set_voxel(cell,material,v.liquid)?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
 
     fn fill_block(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
         ensure_terrain_receiver(ctx, id)?;

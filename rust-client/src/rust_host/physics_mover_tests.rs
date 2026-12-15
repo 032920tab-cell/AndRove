@@ -5981,6 +5981,121 @@ fn gravity_starts_offset_sockets_and_welded_pendulums_in_both_orders() {
 }
 
 #[test]
+fn explosion_craters_preserve_water_and_respect_mode() {
+    let (lua,ctx,sched)=tests::setup_world(vec![json!({
+        "id":"land","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CollisionGeometry":{"kind":"voxel_grid","origin":[-8,8,-4],
+            "cell_size":[4,4,4],"dimensions":[3,1,1],"occupancy":[true,true,true],
+            "materials":[896,2048,896]}}
+    })]);
+    lua.load(r#"
+        local v=Vector3.new
+        function check(first)
+            local m=workspace.Terrain:ReadVoxels(Region3.new(v(-8,8,-4),v(4,12,0)),4)
+            assert(m[1][1][1]==first,tostring(m[1][1][1]))
+            assert(m[2][1][1]==Enum.Material.Water and m[3][1][1]==Enum.Material.Rock)
+        end
+        function blast(mode,pressure)
+            local e=Instance.new("Explosion")
+            e.Position=v(-6,10,-2)
+            e.BlastRadius=5
+            e.ExplosionType=mode
+            e.BlastPressure=pressure
+            e.Parent=workspace
+        end
+        check(Enum.Material.Rock)
+        blast(Enum.ExplosionType.NoCraters,1)
+        blast(Enum.ExplosionType.Craters,0)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
+    lua.load("check(Enum.Material.Rock); blast(Enum.ExplosionType.Craters,1)").exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
+    lua.load("check(Enum.Material.Air)").exec().unwrap();
+}
+
+#[test]
+fn explosion_hit_partial_overlap_once_without_pressure_and_unparents() {
+    let (lua,ctx,sched)=tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=0
+        function part(x,parent)
+            local p=Instance.new("Part",parent or workspace)
+            p.Size=Vector3.new(4,2,2)
+            p.CFrame=CFrame.new(x,50,0)
+            p.CanCollide,p.CanQuery=false,false
+            return p
+        end
+        wall=part(1)
+        wall.Anchored=true
+        edge=part(5)
+        far=part(7)
+        nested=part(1,Instance.new("WorldModel",workspace))
+        hits={}
+        count=0
+        e=Instance.new("Explosion")
+        e.Position=Vector3.new(0,50,0)
+        e.BlastRadius=4
+        e.BlastPressure=0
+        conn=e.Hit:Connect(function(p,d) hits[p]=d count+=1 end)
+        e.Parent=Instance.new("Folder",workspace)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,3,1./60.);
+    lua.load(r#"
+        assert(count==2,count)
+        assert(hits[wall]==0 and hits[edge]==3 and not hits[far] and not hits[nested],
+            tostring(hits[wall]).."/"..tostring(hits[edge]).."/"..tostring(hits[far]).."/"..tostring(hits[nested]))
+        assert(edge.AssemblyLinearVelocity.Magnitude==0)
+        e.Position=far.Position
+    "#).exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,32,0.1);
+    lua.load("assert(count==2 and e.Parent==nil and conn.Connected); e.Parent=workspace").exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
+    lua.load("assert(count==2)").exec().unwrap();
+}
+
+#[test]
+fn explosion_respects_joint_radius_fields_and_anchoring() {
+    let (lua,ctx,sched)=tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=0
+        function linked(x,protection)
+            local model=Instance.new("Model",workspace)
+            local a,b=Instance.new("Part",model),Instance.new("Part",model)
+            a.Size,b.Size=Vector3.one,Vector3.one
+            a.CanCollide,b.CanCollide=false,false
+            a.CFrame=CFrame.new(x,50,0)
+            b.CFrame=CFrame.new(x,51,0)
+            b.Anchored=true
+            if protection==1 then Instance.new("ForceField",model)
+            elseif protection>=2 then
+                Instance.new("ForceField",a)
+                if protection==3 then Instance.new("ForceField",b) end
+            end
+            local j=Instance.new("WeldConstraint",model)
+            j.Part0,j.Part1=a,b
+            return j,a,b
+        end
+        broken,free,fixed=linked(2,0)
+        shield=linked(-2,1)
+        single=linked(3,2)
+        both=linked(-3,3)
+        outer=linked(8,0)
+        local e=Instance.new("Explosion")
+        e.Position=Vector3.new(0,50,0)
+        e.BlastPressure=120
+        e.BlastRadius=10
+        e.DestroyJointRadiusPercent=.5
+        e.Parent=workspace
+    "#).exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
+    lua.load(r#"
+        assert(not broken.Parent and not single.Parent,"unprotected")
+        assert(shield.Parent and both.Parent and outer.Parent,"protected")
+        assert(free.AssemblyLinearVelocity.X>0 and fixed.AssemblyLinearVelocity.Magnitude==0,"motion")
+    "#).exec().unwrap();
+}
+
+#[test]
 fn make_joints_cap_rims_distinguish_positive_overlap_from_tangency() {
     run(r#"
         p.Shape=Enum.PartType.Cylinder

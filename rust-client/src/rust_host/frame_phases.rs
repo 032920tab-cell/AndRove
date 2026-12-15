@@ -283,6 +283,7 @@ pub(crate) fn step(
     movement::flush_joint_poses(lua, ctx)?;
     observe(lua, "joints", stage);
     let physics_started = Instant::now();
+    super::geometry::explosion::step(lua,ctx,elapsed)?;
     local_physics::step_auto(lua, ctx, elapsed)?;
     character_touch::step(lua, ctx)?;
     let physics_time = physics_started.elapsed().as_secs_f64();

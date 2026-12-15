@@ -60,7 +60,7 @@ fn part_endpoints(class: &str) -> bool {
             .iter()
             .any(|c| c == "JointInstance")
 }
-fn breakable_joint_class(class: &str) -> bool {
+pub(super) fn breakable_joint_class(class: &str) -> bool {
     class == "WeldConstraint"
         || world::class_chain(class)
             .iter()

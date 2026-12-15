@@ -234,6 +234,10 @@ fn apply_impulse_at_position(
     }
     let impulse = finite_vector_arg(args.get(0), "ApplyImpulseAtPosition")?;
     let position = finite_vector_arg(args.get(1), "ApplyImpulseAtPosition")?;
+    impulse_at(lua,ctx,id,impulse,position)
+}
+
+pub(super) fn impulse_at(lua:&Lua,ctx:&WorldRef,id:&str,impulse:[f64;3],position:[f64;3]) -> mlua::Result<MultiValue> {
     let (source, members, anchored) = resolve_impulse_assembly(ctx, id, "ApplyImpulseAtPosition")?;
     if anchored {
         return Ok(MultiValue::new());
