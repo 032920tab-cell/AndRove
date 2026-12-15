@@ -3347,6 +3347,67 @@ fn line_force_wakes_only_the_receiving_end_until_reaction_is_enabled() {
 }
 
 #[test]
+fn opposite_levers_on_a_shared_body_reverse_the_rotational_coupling() {
+    run(r#"
+        p.Anchored = true
+        workspace.Gravity = 60
+        local mid,b = body(-1)
+        local bottom,c = body(-2)
+        mid.Position = p.Position-v(1,4,0)
+        bottom.Position = p.Position-v(2,8,0)
+        b.Position = v(1,0,0)
+        local d = Instance.new("Attachment",mid)
+        d.Position = v(-1,0,0)
+        local top = Instance.new("RodConstraint",workspace)
+        top.Attachment0,top.Attachment1,top.Length = a,b,4
+        local lower = Instance.new("RodConstraint",workspace)
+        lower.Attachment0,lower.Attachment1,lower.Length = c,d,4
+        -- Opposite levers give 2.5x+0.5y=1 and 0.5x+3.5y=0,
+        -- where x,y are signed tensions divided by the cube weight.
+        near(mid.Position,v(-1,46,0))
+        step()
+        near(top:GetDebugAppliedForce(1),v(0,480*7/17,0),"upper tension")
+        near(lower:GetDebugAppliedForce(0),v(0,-480/17,0),"compression")
+        near(mid.AssemblyAngularVelocity,v(0,0,9/17),"opposed levers")
+        near(bottom.AssemblyLinearVelocity,v(0,-18/17,0),"bottom")
+    "#)
+}
+
+#[test]
+fn offset_chains_transfer_tension_and_torque_through_distinct_attachments() {
+    run(r#"
+        workspace.Gravity = 60
+        p.Anchored = true
+        for _,cls in {"RodConstraint","RopeConstraint"} do
+            local previous, parts, links = a,{},{}
+            for i=1,12 do
+                local q,b = body(-1)
+                q.Position = p.Position-v(1,4*i,0)
+                local j = Instance.new(cls,workspace)
+                j.Length = 3
+                b.Position = v(1,1,0)
+                j.Attachment0,j.Attachment1 = previous,b
+                if i%2==0 then j.Attachment0,j.Attachment1 = b,previous end
+                previous = Instance.new("Attachment",q)
+                previous.Position = v(1,0,0)
+                parts[i],links[i] = q,j
+            end
+            step()
+            -- Each cube has Izz/m=2/3. An upward impulse at x=1 cancels
+            -- the point's unit fall with 0.4 translation and 0.6 spin.
+            for i,q in parts do
+                near(q.Position,p.Position-v(1,4*i,0),"offset position "..i)
+                near(q.AssemblyLinearVelocity,v(0,-.6,0),"center "..i)
+                near(q.AssemblyAngularVelocity,v(0,0,.6),"spin "..i)
+                near(links[i]:GetDebugAppliedForce(i%2),v(0,192*(13-i),0),"tension "..i)
+                near(links[i]:GetDebugAppliedTorque(i%2),v(0,0,192*(13-i)),"torque "..i)
+            end
+            for i,q in parts do links[i]:Destroy() q:Destroy() end
+        end
+    "#)
+}
+
+#[test]
 fn long_distance_chains_support_unequal_weights_in_any_link_order() {
     run(r#"
         workspace.Gravity = 60

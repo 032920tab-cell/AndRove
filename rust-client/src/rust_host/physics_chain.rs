@@ -1,4 +1,4 @@
-//! Direct distance solve for open chains of centered joints. Neighbors
+//! Direct distance solve for open chains of distance joints. Neighbors
 //! share one body, so the effective inverse mass matrix is tridiagonal.
 use super::*;
 
@@ -11,6 +11,9 @@ pub(super) struct Chains {
 struct Row {
     axis: [f64; 3],
     inverse: [f64; 2],
+    spins: [[f64; 3]; 2],
+    velocity_diagonal: f64,
+    velocity_coupling: f64,
     diagonal: f64,
     coupling: f64,
     shift: f64,
@@ -57,17 +60,11 @@ impl Chains {
             if length(mc).is_none() {
                 continue;
             }
-            let centered = [&mc.ep0, &mc.ep1].into_iter().all(|ep| match ep {
-                ConstraintEndpoint::Static { .. } => true,
-                ConstraintEndpoint::Assembly {
-                    asm_idx, local_pos, ..
-                } => {
-                    let body = &bodies[*asm_idx];
-                    let center = body.inertia.as_ref().map_or([0.; 3], |m| m.center);
-                    body.joint_count <= 2 && len3(sub3(*local_pos, center)) < 1e-8
-                }
-            });
-            if !centered {
+            if ends(mc)
+                .into_iter()
+                .flatten()
+                .any(|id| bodies[id].joint_count > 2)
+            {
                 continue;
             }
             for id in ends(mc).into_iter().flatten() {
@@ -168,15 +165,35 @@ impl Chains {
                 break;
             }
             let axis = scale3(delta, dist.recip());
+            let current = ends(mc);
+            // Pose projection translates the centers. Velocity impulses at
+            // the actual attachments also rotate each body. Cache I^-1(r×n)
+            // for both adjacent rows and for the final angular update.
+            let mut moments = [[0.; 3]; 2];
+            let mut spins = [[0.; 3]; 2];
+            let mut response = a + b;
+            for (side, point) in [p, q].into_iter().enumerate() {
+                if let Some(id) = current[side] {
+                    let body = &bodies[id];
+                    let moment = cross3(sub3(point, body.center()), axis);
+                    if moment != [0.; 3] {
+                        moments[side] = moment;
+                        spins[side] = body.spin(moment);
+                        response += dot3(moment, spins[side]);
+                    }
+                }
+            }
             let mut row = Row {
                 axis,
                 inverse: [a, b],
+                spins,
+                velocity_diagonal: response,
+                velocity_coupling: 0.,
                 diagonal: a + b,
                 coupling: 0.,
                 shift: error,
                 impulse: dot3(sub3(u, v), axis),
             };
-            let current = ends(mc);
             if let Some(last) = rows.last() {
                 // Reversing either attachment order reverses the shared
                 // endpoint sign as well as that link's direction.
@@ -187,14 +204,18 @@ impl Chains {
                     if let Some(other) = previous.iter().position(|x| x == id) {
                         let sign = if side == other { 1. } else { -1. };
                         row.coupling = sign * row.inverse[side] * dot3(axis, last.axis);
+                        row.velocity_coupling =
+                            row.coupling + sign * dot3(moments[side], last.spins[other]);
                     }
                 }
                 let factor = row.coupling / last.diagonal;
                 row.diagonal -= factor * row.coupling;
                 row.shift -= factor * last.shift;
-                row.impulse -= factor * last.impulse;
+                let velocity_factor = row.velocity_coupling / last.velocity_diagonal;
+                row.velocity_diagonal -= velocity_factor * row.velocity_coupling;
+                row.impulse -= velocity_factor * last.impulse;
             }
-            if row.diagonal <= (a + b) * 1e-10 {
+            if row.diagonal <= (a + b) * 1e-10 || row.velocity_diagonal <= response * 1e-10 {
                 break;
             }
             rows.push(row);
@@ -208,25 +229,32 @@ impl Chains {
         let mut next = (0., 0.);
         for (&i, row) in path.iter().zip(rows.iter_mut()).rev() {
             row.shift = (row.shift - next.0) / row.diagonal;
-            row.impulse = (row.impulse - next.1) / row.diagonal;
+            row.impulse = (row.impulse - next.1) / row.velocity_diagonal;
             if matches!(joints[i].kind, ConstraintKind::Rope { .. })
                 && (row.shift < 0. || row.impulse < 0.)
             {
                 return;
             }
-            next = (row.coupling * row.shift, row.coupling * row.impulse);
+            next = (
+                row.coupling * row.shift,
+                row.velocity_coupling * row.impulse,
+            );
         }
         for (&i, row) in path.iter().zip(rows.iter()) {
             let mc = &joints[i];
             loads::solve(readings.get_mut(i).map(|r| &mut r.1), mc, bodies, h, |b| {
-                for (id, weight) in ends(mc).into_iter().zip([row.inverse[0], -row.inverse[1]]) {
+                for (side, id) in ends(mc).into_iter().enumerate() {
                     if let Some(id) = id {
+                        let sign = if side == 0 { 1. } else { -1. };
+                        let weight = sign * row.inverse[side];
                         let shift = scale3(row.axis, weight * row.shift);
                         b[id].pos = add3(b[id].pos, shift);
                         if shift[1] > 1e-4 {
                             b[id].grounded = false;
                         }
                         b[id].lin_vel = add3(b[id].lin_vel, scale3(row.axis, weight * row.impulse));
+                        b[id].ang_vel =
+                            add3(b[id].ang_vel, scale3(row.spins[side], sign * row.impulse));
                     }
                 }
             });
