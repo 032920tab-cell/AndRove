@@ -25,6 +25,7 @@ mod part_velocity;
 #[path = "explosion.rs"]
 pub(super) mod explosion;
 pub(crate) use part_velocity::{current_motion_or_zero, JoinMotion, ParentMotion, SplitMotion};
+pub(crate) use part_velocity::velocity_at_point;
 #[path = "part_grounded.rs"]
 mod part_grounded;
 #[path = "part_mass_properties.rs"]
@@ -2476,6 +2477,7 @@ impl<'a> IdSet<'a> {
 }
 
 struct CompiledFilter<'a> {
+    exact_exclude: bool,
     exclude: IdSet<'a>,
     include: IdSet<'a>,
     include_active: bool,
@@ -2529,6 +2531,7 @@ impl<'a> CompiledFilter<'a> {
             };
 
         Ok(Self {
+            exact_exclude: false,
             exclude,
             include,
             include_active: f.include_active,
@@ -2669,7 +2672,7 @@ fn instance_passes_ancestor_filters(
     let mut steps = 0usize;
 
     loop {
-        if cf.exclude.contains(cur) {
+        if (!cf.exact_exclude || steps == 0) && cf.exclude.contains(cur) {
             return false;
         }
         if !hit_include && cf.include.contains(cur) {
@@ -2682,7 +2685,7 @@ fn instance_passes_ancestor_filters(
             }
         }
         // Early exit if no exclusion sets exist and all positive requirements are satisfied.
-        if cf.exclude.is_empty()
+        if (cf.exact_exclude || cf.exclude.is_empty())
             && hit_include
             && (!need_legacy || (cf.legacy_include && hit_legacy))
         {
@@ -3369,7 +3372,7 @@ pub(crate) struct SensorFilter {
     groups: Rc<GroupTable>,
 }
 
-pub(super) fn sensor_exclusions(ctx: &WorldRef, root: &str, part: &str) -> mlua::Result<Vec<String>> {
+fn sensor_exclusions(ctx: &WorldRef, root: &str, part: &str) -> mlua::Result<Vec<String>> {
     let mut exclude = super::joint_graph::Graph::build(ctx, super::joint_graph::Scope::Rigid)?
         .connected(part, true)?;
     exclude.push(part.to_owned());
@@ -3425,6 +3428,12 @@ pub(crate) fn sensor_filter(ctx: &WorldRef, root: &str, part: &str) -> mlua::Res
     Ok(SensorFilter { filter, groups })
 }
 
+impl SensorFilter {
+    pub(crate) fn exclude_character(&mut self, character: String) {
+        self.filter.legacy.push(character);
+    }
+}
+
 /// Share the compiled filter and geometry budget across a sensor's full
 /// footprint or vertical ladder scan.
 pub(crate) fn sensor_rays<'a>(
@@ -3432,7 +3441,10 @@ pub(crate) fn sensor_rays<'a>(
     moving: Option<(&'a SensorScene<'a>, usize)>,
 ) -> mlua::Result<impl FnMut([f64; 3], [f64; 3]) -> mlua::Result<Option<RayPick<i64>>> + 'a> {
     let world = ctx.borrow();
-    let cf = CompiledFilter::new(&query.filter, Some(&query.groups))?;
+    let mut cf = CompiledFilter::new(&query.filter, Some(&query.groups))?;
+    // Assembly membership and collision pairs name individual parts.
+    // Only a character exclusion should extend to descendants.
+    cf.exact_exclude = true;
     let mut work = 0;
     Ok(move |origin, direction| {
         let mut hit = cast_ray_selected(ctx, &world, root, origin, direction, length.min(MAX_DISTANCE),

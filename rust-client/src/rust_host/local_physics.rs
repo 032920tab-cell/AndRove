@@ -7441,12 +7441,47 @@ fn estimate_part_mass(ctx: &world::WorldRef, id: &str, size: [f64; 3], surface: 
     (size[0] * size[1] * size[2] * density).max(0.1)
 }
 
-pub(crate) fn floor_clearance(ctx: &world::WorldRef, hid: &str) -> f64 {
-    let w = ctx.borrow();
-    let Some((_, true, Some(parent))) = w.nodes.ancestry_header(hid) else {
-        return 0.;
+pub(crate) fn unsampled_relative_velocity(
+    ctx: &world::WorldRef,
+    hid: &str,
+) -> mlua::Result<[f64; 3]> {
+    let Some(character) = ctx.borrow().nodes.live_parent(hid) else {
+        return Ok([0.; 3]);
     };
-    compute_humanoid_foot_clearance(ctx, hid, &parent)
+    let Some(part) = read_ref(ctx, hid, "RootPart") else {
+        return Ok([0.; 3]);
+    };
+    let velocity = read_vec3_prop(ctx, &part, "AssemblyLinearVelocity").unwrap_or_default();
+    // A constructor default of Air isn't a sampled floor. Use only a
+    // published material or an observed airborne state, like the getter.
+    let material = ctx.borrow().nodes.with_node(hid, |n| world::node_property(n, "FloorMaterial")).flatten();
+    let air = material.as_ref().and_then(|v| {
+        v.get("$enum").and_then(|e| e.get("value")).unwrap_or(v).as_i64()
+    }) == Some(geometry::terrain_voxels::MATERIAL_AIR.into());
+    if air || matches!(humanoid_state::observed(ctx, hid)?, Some(3 | 5 | 6)) {
+        return Ok(velocity);
+    }
+    let (Some(scene), Some((origin, _)), Some(size)) = (
+        joint_graph::world_root(ctx, &part),
+        read_part_frame(ctx, &part),
+        read_part_size(ctx, &part),
+    ) else {
+        return Ok(velocity);
+    };
+    let reach = compute_humanoid_foot_clearance(ctx, hid, &character) + size[1] * 0.5 + 1.5;
+    let mut filter = geometry::sensor_filter(ctx, &scene, &part)?;
+    filter.exclude_character(character);
+    let hit = geometry::sensor_rays(ctx, &scene, &filter, reach, None)?(origin, [0., -1., 0.])?;
+    let Some(hit) = hit else { return Ok(velocity) };
+    let point = sub3(origin, [0., hit.distance, 0.]);
+    let base = geometry::velocity_at_point(ctx, &hit.id, point).unwrap_or_else(|_| {
+        // Partial snapshots may lack assembly mass or angular velocity.
+        let linear = read_vec3_prop(ctx, &hit.id, "AssemblyLinearVelocity").unwrap_or_default();
+        let angular = read_vec3_prop(ctx, &hit.id, "AssemblyAngularVelocity").unwrap_or_default();
+        let center = read_part_frame(ctx, &hit.id).map_or(point, |(p, _)| p);
+        add3(linear, cross3(angular, sub3(point, center)))
+    });
+    Ok(sub3(velocity, base))
 }
 
 fn compute_humanoid_foot_clearance(ctx: &world::WorldRef, hid: &str, char_id: &str) -> f64 {

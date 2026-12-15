@@ -894,6 +894,11 @@ fn at_position(_lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::
 }
 
 fn velocity_at(ctx: &WorldRef, id: &str, position: [f64; 3]) -> mlua::Result<Value> {
+    let [x, y, z] = velocity_at_point(ctx, id, position)?;
+    Ok(Value::Vector(Vector::new(x as f32, y as f32, z as f32)))
+}
+
+pub(crate) fn velocity_at_point(ctx: &WorldRef, id: &str, position: [f64; 3]) -> mlua::Result<[f64; 3]> {
     // Received members carry their assembly observations. Locally created rigid
     // members use the same root selection as the existing assembly mass APIs.
     let received = ctx
@@ -927,11 +932,7 @@ fn velocity_at(ctx: &WorldRef, id: &str, position: [f64; 3]) -> mlua::Result<Val
     {
         return Err(err("point velocity exceeds finite Vector3 range"));
     }
-    Ok(Value::Vector(Vector::new(
-        linear[0] as f32,
-        linear[1] as f32,
-        linear[2] as f32,
-    )))
+    Ok(linear)
 }
 
 fn legacy_get(_: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {

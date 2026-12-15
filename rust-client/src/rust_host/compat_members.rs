@@ -95,49 +95,6 @@ function M.GetUserCFrameEnabled()
 end
 function M.Nothing() end
 
--- Humanoid:GetRelativeVelocityAtFloor(): the root's velocity relative to the
--- part it stands on (moving platforms), zero without a root.
-function M.GetRelativeVelocityAtFloor(humanoid, clearance, exclude)
-    local root = humanoid.RootPart
-    if not root then
-        return Vector3.zero
-    end
-    local velocity = root.AssemblyLinearVelocity
-    if humanoid.FloorMaterial == Enum.Material.Air then
-        return velocity
-    end
-    local scene = root:FindFirstAncestorWhichIsA("WorldRoot")
-    if not scene then return velocity end
-    local params = RaycastParams.new()
-    params.FilterType = Enum.RaycastFilterType.Exclude
-    table.insert(exclude, humanoid.Parent)
-    params.FilterDescendantsInstances = exclude
-    params.RespectCanCollide = true
-    params.CollisionGroup = root.CollisionGroup
-    local reach = clearance + root.Size.Y / 2 + 1.5
-    local hit = scene:Raycast(root.Position, Vector3.new(0, -reach, 0), params)
-    if hit and hit.Instance then
-        local ok, floor = pcall(hit.Instance.GetVelocityAtPosition, hit.Instance, hit.Position)
-        -- Partial snapshots can omit angular velocity or assembly mass data.
-        -- Match the walk solver's fallback to the collider center.
-        if not ok then
-            ok, floor = pcall(function() return hit.Instance.AssemblyLinearVelocity end)
-            local spinning, tangent = pcall(function()
-                local angular = hit.Instance.AssemblyAngularVelocity
-                return angular:Cross(hit.Position - hit.Instance.Position)
-            end)
-            if spinning then
-                floor = (ok and floor or Vector3.zero) + tangent
-                ok = true
-            end
-        end
-        if ok and typeof(floor) == "Vector3" then
-            return velocity - floor
-        end
-    end
-    return velocity
-end
-
 -- Player:GetCameraState(): the camera the player's input is relative to.
 function M.GetCameraState(player)
     local camera = workspace.CurrentCamera
@@ -647,18 +604,10 @@ fn relative_velocity_at_floor(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue
         let v = mlua::Vector::new(x as f32, y as f32, z as f32);
         return Ok(MultiValue::from_vec(vec![Value::Vector(v)]));
     }
-    let clearance = super::frame_phases::local_physics::floor_clearance(ctx, id);
-    let exclude = lua.create_table()?;
-    if let Some(part) = world::get_property(ctx, id, "RootPart").ok().as_ref().and_then(world::ref_id) {
-        if let Some(scene) = super::joint_graph::world_root(ctx, &part) {
-            for other in super::geometry::sensor_exclusions(ctx, &scene, &part)? {
-                exclude.raw_push(world::instance(lua, ctx, &other)?)?;
-            }
-        }
-    }
-    call(lua, ctx, id, "GetRelativeVelocityAtFloor", MultiValue::from_vec(vec![
-        Value::Number(clearance), Value::Table(exclude),
-    ]))
+    let [x, y, z] = super::frame_phases::local_physics::unsampled_relative_velocity(ctx, id)?;
+    Ok(MultiValue::from_vec(vec![Value::Vector(mlua::Vector::new(
+        x as f32, y as f32, z as f32,
+    ))]))
 }
 compat_method!(get_camera_state, "GetCameraState");
 compat_method!(zero_speed, "ZeroSpeed");

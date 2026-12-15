@@ -104,6 +104,13 @@ fn unsampled_floor_and_controller_sensor_observe_enabled_collision_pairs() {
             assert(sensor.SensedPart==part,tostring(sensor.SensedPart))
         end
         check(workspace.Baseplate,3)
+        local child = Instance.new("Part",belt)
+        child.Anchored = true
+        child.Size = Vector3.new(10,.25,10)
+        child.Position = Vector3.new(0,.5,0)
+        child.AssemblyLinearVelocity = Vector3.new(12,0,0)
+        check(child,-12)
+        child:Destroy()
         pair.Enabled = false
         check(belt,-8)
         pair.Enabled = true
