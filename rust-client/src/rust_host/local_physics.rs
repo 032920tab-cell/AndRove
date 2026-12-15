@@ -215,6 +215,8 @@ struct LocalPhysicsState {
     idle_header_epoch: u64,
     idle_record_epoch: u64,
     idle_node_count: usize,
+    // A slack joint may engage at a later sample if the frame length changes.
+    idle_support_dt: Option<f64>,
     last_mutations_stamp: (usize, usize),
     last_intent_sequence: u64,
     active_roots: ActiveRoots,
@@ -1476,6 +1478,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         && st.idle_topology_revision == topology_rev
         && st.idle_header_epoch == header_epoch
         && st.idle_node_count == node_count
+        && st.idle_support_dt.is_none_or(|dt| dt == elapsed.clamp(MAX_SUBSTEP_DT, MAX_AUTO_DT))
         && st.last_mutations_stamp == mutations_stamp
         && intents_max_seq <= st.last_intent_sequence
     {
@@ -1523,6 +1526,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         topology_rev,
         node_count,
         mutations_stamp,
+        elapsed.min(MAX_AUTO_DT),
     );
 
     let should_run = {
@@ -1849,6 +1853,7 @@ fn harvest_activity(
     topology_rev: u64,
     node_count: usize,
     mutations_stamp: (usize, usize),
+    dt: f64,
 ) {
     let excluded_root = excluded.and_then(|e| e.root_id.as_deref());
     let excluded_hum = excluded.and_then(|e| e.humanoid_id.as_deref());
@@ -1877,8 +1882,9 @@ fn harvest_activity(
         .borrow()
         .nodes
         .class_ids_unordered(MECHANICAL_CONSTRAINT_CLASSES);
+    state.idle_support_dt = None;
     for cid in constraint_ids {
-        if let Some(parts) = active_mechanical_constraint_parts(ctx, &cid, workspace_id) {
+        if let Some(parts) = active_mechanical_constraint_parts(ctx, &cid, workspace_id, dt, &mut state.idle_support_dt) {
             for part_id in parts.into_iter().flatten() {
                 if excluded_root != Some(part_id.as_str()) {
                     state.active_roots.insert(part_id);
@@ -2137,6 +2143,8 @@ fn active_mechanical_constraint_parts(
     ctx: &world::WorldRef,
     cid: &str,
     world_root_id: &str,
+    dt: f64,
+    idle_support_dt: &mut Option<f64>,
 ) -> Option<[Option<String>; 2]> {
     let (class, server_owned, local_rev) = {
         let w = ctx.borrow();
@@ -2176,7 +2184,7 @@ fn active_mechanical_constraint_parts(
     }
     if !mechanical_constraint_wants_wake(ctx, cid, &class, &att0, &att1)
         && !(u0 != u1 && moving_support_load(ctx, cid, &class,
-            if u0 { &part1 } else { &part0 }, [&att0, &att1], u0))
+            if u0 { &part1 } else { &part0 }, [&att0, &att1], u0, dt, idle_support_dt))
         && !(u0 != u1 && matches!(class.as_str(), "HingeConstraint" | "BallSocketConstraint"
                 | "UniversalConstraint" | "PrismaticConstraint" | "CylindricalConstraint"
                 | "SpringConstraint" | "RopeConstraint" | "RodConstraint" | "PlaneConstraint")
@@ -2191,6 +2199,7 @@ fn active_mechanical_constraint_parts(
 // free axis so an idle slider or a centered bearing can stay asleep.
 fn moving_support_load(
     ctx: &world::WorldRef, id: &str, class: &str, part: &str, attachments: [&str; 2], reversed: bool,
+    dt: f64, idle_support_dt: &mut Option<f64>,
 ) -> bool {
     if !matches!(class, "PrismaticConstraint" | "CylindricalConstraint" | "HingeConstraint" | "BallSocketConstraint"
         | "RodConstraint" | "RopeConstraint" | "SpringConstraint" | "PlaneConstraint"
@@ -2268,32 +2277,55 @@ fn moving_support_load(
                 };
                 return normal_speed.abs() > 1e-6;
             }
-            let dist = len3(delta);
-            let rate = if dist > 1e-6 {
-                -dot3(velocity, delta) / dist
-            } else if reversed {
-                velocity[1]
-            } else {
-                -velocity[1]
-            };
-            if class == "SpringConstraint" {
-                if read_bool(ctx, id, "LimitsEnabled") == Some(true) {
-                    let lo = read_number(ctx, id, "MinLength").unwrap_or(0.).max(0.);
-                    let hi = read_number(ctx, id, "MaxLength").unwrap_or(5.).max(lo);
-                    if hi == 0. { return non_zero_vec3(velocity); }
-                    if (dist <= lo && lo > 0. && rate < -1e-6) || (dist >= hi && rate > 1e-6) {
+            // Test the same virtual pin samples as the solver without
+            // advancing the anchored part or waking a still-slack joint.
+            // Single-step frames all sample the same initial pose.
+            *idle_support_dt = Some(dt.max(MAX_SUBSTEP_DT));
+            let steps = substep_count(dt);
+            let h = dt / steps as f64;
+            let linear = if steps > 1 && angular != [0.; 3] {
+                read_vec3_prop(ctx, part, "AssemblyLinearVelocity").unwrap_or_default()
+            } else { velocity };
+            let mut offset = delta;
+            let mut speed = velocity;
+            let mut basis = frame;
+            let mut loaded = |lo: f64, hi: f64, driven: bool| {
+                for step in 0..steps {
+                    if step > 0 {
+                        let travel = advance_support(&mut basis, angular, Some((&mut speed, linear)), h);
+                        offset = sub3(offset, travel);
+                    }
+                    let dist = len3(offset);
+                    let rate = if dist > 1e-6 {
+                        -dot3(speed, offset) / dist
+                    } else if reversed { speed[1] } else { -speed[1] };
+                    if (hi == 0. && non_zero_vec3(speed))
+                        || (step > 0 && (dist < lo - 1e-6 || dist > hi + 1e-6))
+                        || (dist <= lo && lo > 0. && rate < -1e-6)
+                        || (dist >= hi && rate > 1e-6)
+                        || (driven && rate.abs() > 1e-6)
+                    {
                         return true;
                     }
                 }
-                return rate.abs() > 1e-6
-                    && read_number_allow_inf(ctx, id, "MaxForce").unwrap_or(f64::INFINITY) > 0.
+                false
+            };
+            if class == "SpringConstraint" {
+                let (lo, hi) = if read_bool(ctx, id, "LimitsEnabled") == Some(true) {
+                    let lo = read_number(ctx, id, "MinLength").unwrap_or(0.).max(0.);
+                    let hi = read_number(ctx, id, "MaxLength").unwrap_or(5.).max(lo);
+                    (lo, hi)
+                } else { (0., f64::INFINITY) };
+                let driven = read_number_allow_inf(ctx, id, "MaxForce").unwrap_or(f64::INFINITY) > 0.
                     && (read_number(ctx, id, "Damping").unwrap_or(0.) > 0.
                         || read_number(ctx, id, "Stiffness").unwrap_or(0.) > 0.);
+                return loaded(lo, hi, driven);
             }
             let length = read_number(ctx, id, "Length").unwrap_or(5.).max(0.);
-            if length == 0. { return non_zero_vec3(velocity); }
-            if class != "RodConstraint" { return dist >= length && rate > 1e-6; }
-            if rate.abs() > 1e-6 { return true; }
+            if class != "RodConstraint" {
+                return loaded(0., length, physics_winch::Winch::read(ctx, id, length).is_some());
+            }
+            if loaded(length, length, true) { return true; }
             rod::limits(ctx, id).is_some_and(|angles| {
                 let fixed = usize::from(reversed);
                 // The support's frame sweeps the entire rod. At the sleeping

@@ -2693,6 +2693,66 @@ fn rotating_plane_wakes_at_the_projected_point() {
 }
 
 #[test]
+fn slack_stops_engage_when_a_later_substep_reaches_the_limit() {
+    let simulate = |automatic: bool| {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=0
+            cases={}
+            local v=Vector3.new
+            local function pair(cls,reverse,distance,speed)
+                local base=Instance.new("Part",workspace)
+                base.Anchored,base.CanCollide=true,false
+                base.Position=v(0,50,#cases*20)
+                local tip=Instance.new("Part",workspace)
+                tip.CanCollide=false
+                tip.Position=base.Position+v(distance,0,0)
+                local a,b=Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                local joint=Instance.new(cls,workspace)
+                joint.Attachment0,joint.Attachment1=if reverse then b else a,if reverse then a else b
+                if cls=="SpringConstraint" then
+                    joint.Stiffness,joint.Damping=0,0
+                    joint.LimitsEnabled,joint.MinLength,joint.MaxLength=true,2,5
+                else
+                    joint.Length=5
+                end
+                table.insert(cases,{base,tip,speed})
+                return joint
+            end
+            for _,reverse in {false,true} do
+                pair("RopeConstraint",reverse,4,v(-30,0,0))
+                local winch=pair("RopeConstraint",reverse,4,v(0,0,8))
+                winch.WinchEnabled,winch.WinchTarget=true,4
+                pair("RopeConstraint",reverse,4,v(0,0,80))
+                pair("SpringConstraint",reverse,4,v(-30,0,0))
+                pair("SpringConstraint",reverse,3,v(30,0,0))
+                pair("RodConstraint",reverse,5,v(0,0,8))
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 6, 1./60.);
+        lua.load("for _,t in cases do t[1].AssemblyLinearVelocity=t[3] end").exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+        lua.load("for _,t in cases do assert(t[2].AssemblyLinearVelocity==Vector3.zero) end").exec().unwrap();
+        if automatic {
+            tests::pump_frames(&lua, &ctx, &sched, 1, 1./15.);
+        } else {
+            lua.load("workspace:StepPhysics(1/15)").exec().unwrap();
+        }
+        lua.load(r#"
+            local speeds={}
+            for i,t in cases do
+                local speed=t[2].AssemblyLinearVelocity
+                assert(speed.Magnitude>0,i)
+                table.insert(speeds,speed)
+            end
+            return speeds
+        "#).eval::<Vec<mlua::Vector>>().unwrap()
+    };
+    let expected = simulate(false);
+    assert_eq!(simulate(true), expected);
+}
+
+#[test]
 fn moving_supports_load_only_engaged_distance_stops_during_normal_frames() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"
