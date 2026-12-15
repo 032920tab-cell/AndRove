@@ -74,13 +74,7 @@ impl UserData for LocalPages {
 
 use crate::rust_host::{client_data, scoped_user};
 
-pub(super) fn friend_id(row: &Json) -> Option<i64> {
-    let id = row.as_i64().or_else(|| row["Id"].as_i64()).or_else(|| row["id"].as_i64())?;
-    ((1..=9_007_199_254_740_991).contains(&id)
-        && ["Id", "id", "UserId", "userId"].iter()
-            .all(|key| row.get(*key).is_none_or(|v| v.as_i64() == Some(id))))
-        .then_some(id)
-}
+pub(super) use client_data::friend_id;
 
 pub(super) fn friends(
     lua: &Lua,
@@ -101,7 +95,7 @@ pub(super) fn friends(
             let name = row.get("Username").or_else(|| row.get("name"))
                 .and_then(Json::as_str).filter(|s| !s.is_empty());
             let direct = name.map(|name| {
-                let display = row.get("DisplayName").or_else(|| row.get("displayName"))
+                let display = row.get("DisplayName").or_else(|| row.get("displayName")).or_else(|| row.get("display_name"))
                     .and_then(Json::as_str).filter(|s| !s.is_empty()).unwrap_or(name);
                 json!({"Id":uid,"Username":name,"DisplayName":display})
             });

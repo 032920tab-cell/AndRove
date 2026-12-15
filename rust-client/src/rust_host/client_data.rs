@@ -257,6 +257,8 @@ pub trait Provider: 'static {
     /// profiles are omitted from pages, not from membership checks.
     /// For {data, nextPageCursor} lists use `friendPageChunks` keyed
     /// by user ID and cursor. Lowercase id/name/displayName are accepted.
+    /// Desktop FriendsPage uses {friends, offset, next, total} with
+    /// user_id/name/display_name rows and decimal offset keys for chunks.
     /// `blockedUserIds`/`blockedUserPages` and `mutedUserIds`/`mutedUserPages` use the same paging format
     /// for the local user's blocked and muted IDs. `gameInvites` maps the local user
     /// ID to a general boolean or {userId,canInvite,recipients:{id:bool}}.
@@ -458,6 +460,15 @@ pub(super) fn visit_list(
     visit_list_inner(lua, ctx, owner, topic, false, visit)
 }
 
+pub(super) fn friend_id(row: &Value) -> Option<i64> {
+    let keys = ["Id", "id", "UserId", "userId", "user_id"];
+    let id = row.as_i64().or_else(|| keys.iter().find_map(|k| row[*k].as_i64()))?;
+    ((1..=9_007_199_254_740_991).contains(&id)
+        && keys.iter()
+            .all(|key| row.get(*key).is_none_or(|v| v.as_i64() == Some(id))))
+        .then_some(id)
+}
+
 pub(super) fn visit_social_list(
     lua: &Lua, ctx: &world::WorldRef, owner: i64, topic: &str,
     visit: impl FnMut(&Value) -> mlua::Result<bool>,
@@ -502,26 +513,60 @@ fn visit_list_inner(
     }
     let mut seen = std::collections::HashSet::new();
     let mut remaining = 10_000;
+    let desktop = topic == "friendPages" && page.get("friends").is_some();
+    let mut desktop_ids = std::collections::HashSet::new();
+    let total = page["total"].as_u64();
     loop {
         if fields.iter().any(|k| page.get(*k).is_some_and(|v| v.as_i64() != Some(owner))) {
             return Err(Error::runtime("Unexpected list owner"));
         }
-        let rows = if topic != "groupRoles" && page.is_array() && seen.is_empty() {
+        let rows = if desktop {
+            page["friends"].as_array()
+        } else if topic != "groupRoles" && page.is_array() && seen.is_empty() {
             page.as_array()
         } else {
             page["data"].as_array()
         }.filter(|a| a.len() <= remaining)
             .ok_or_else(|| Error::runtime("Invalid list data"))?;
+        // An offset page is not a complete list. Never interpret a missing
+        // tail or a shifted page as a set of removed friendships.
+        let offset = 10_000 - remaining;
         remaining -= rows.len();
+        let next_offset = if desktop {
+            let end = (offset + rows.len()) as u64;
+            let invalid = || Error::runtime("Invalid desktop friends page");
+            let count = total.filter(|n| (end..=10_000).contains(n)).ok_or_else(invalid)?;
+            if page["total"].as_u64() != total || page["offset"].as_u64() != Some(offset as u64)
+                || page.get("user_id").is_some_and(|v| v.as_i64() != Some(owner))
+                || page.get("data").is_some() || !page["nextPageCursor"].is_null()
+            {
+                return Err(invalid());
+            }
+            match &page["next"] {
+                Value::Null if end == count => None,
+                n if end < count && !rows.is_empty() && n.as_u64() == Some(end) => Some(end.to_string()),
+                _ => return Err(invalid()),
+            }
+        } else {
+            None
+        };
         for row in rows {
+            if desktop {
+                // A changing sort order can repeat a friend across offsets
+                // while leaving total unchanged. That list is incomplete.
+                friend_id(row)
+                    .filter(|&id| id != owner && desktop_ids.insert(id))
+                    .ok_or_else(|| Error::runtime("Invalid desktop friend identity"))?;
+            }
             if !visit(row)? {
                 return Ok(true);
             }
         }
-        let cursor = match &page["nextPageCursor"] {
-            Value::Null => break,
-            Value::String(s) if s.is_empty() => break,
-            Value::String(s) if s.len() <= 512 && seen.len() < 1024 && seen.insert(s.clone()) => s,
+        let cursor = match (next_offset.as_ref(), &page["nextPageCursor"]) {
+            (Some(s), _) if seen.len() < 1024 && seen.insert(s.clone()) => s,
+            (None, Value::Null) => break,
+            (None, Value::String(s)) if s.is_empty() => break,
+            (None, Value::String(s)) if s.len() <= 512 && seen.len() < 1024 && seen.insert(s.clone()) => s,
             _ => return Err(Error::runtime("Invalid list cursor")),
         };
         // A snapshot can supply pages for just one owner. Once that

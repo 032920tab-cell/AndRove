@@ -2198,6 +2198,40 @@ fn server_friend_queries_read_each_host_page_once_per_call() {
 }
 
 #[test]
+fn desktop_friend_pages_validate_continuity_and_project_only_public_fields() {
+    let mut initial = snapshot();
+    initial["nodes"].as_array_mut().unwrap().push(json!({
+        "id":"other","name":"Other","class_name":"Player","parent":"players","properties":{"UserId":8}
+    }));
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    let first = json!({"offset":0,"next":1,"total":2,"friends":[{"user_id":7,"name":"Sky","display_name":"Cloud","presence":{"kind":2}}]});
+    let tail = json!({"offset":1,"next":null,"total":2,"friends":[{"user_id":8,"name":"Other"}]});
+    vm.patch_client_data(json!({"friendPages":{"4":first},"friendPageChunks":{"4":{"1":tail}}})).unwrap();
+    run(&mut vm, r#"
+        local p=game.Players
+        assert(p.LocalPlayer:IsFriendsWithAsync(8))
+        local rows=p:GetFriendsAsync(4):GetCurrentPage()
+        assert(#rows==2 and rows[1].DisplayName=="Cloud" and rows[1].presence==nil)
+        assert(rows[2].Id==8 and rows[2].Username=="Other")
+        lost=0
+        game:GetService("StarterGui"):GetCore("PlayerUnfriendedEvent").Event:Connect(function() lost+=1 end)
+    "#);
+    for bad in [
+        json!({"offset":0,"total":2,"friends":[7]}),
+        json!({"offset":1,"total":3,"friends":[7,9]}),
+        json!({"offset":1,"total":2,"friends":[7],"user_id":9}),
+        json!({"offset":1,"total":2,"friends":[{"user_id":7,"name":"Sky"}]}),
+        json!({"offset":1,"total":2,"friends":[{"user_id":9,"Id":8}]}),
+        json!({"offset":1,"total":2,"friends":[]}),
+    ] {
+        vm.patch_client_data(json!({"friendPageChunks":{"4":{"1":bad}}})).unwrap();
+        run(&mut vm, r#"assert(not pcall(game.Players.GetFriendsAsync,game.Players,4))"#);
+        vm.patch_client_data(json!({"friendPageChunks":{"4":{"1":tail}}})).unwrap();
+    }
+    run(&mut vm, "task.wait(); assert(lost==0)");
+}
+
+#[test]
 fn friend_checks_and_pages_follow_the_same_user_scoped_chunks() {
     let mut vm=Runtime::new(snapshot(),32).unwrap();
     let first: Vec<_>=(10..60).map(|id| json!({"Id":id,"Username":format!("user{id}")})).collect();
