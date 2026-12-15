@@ -60,14 +60,10 @@ impl FloorMotion {
 
 /// Moving bodies are solved after the static walk. Carry their velocity
 /// into the next integration step, including the frame a rider jumps.
-pub(super) fn ride(rider: &mut SimulatedAssembly, platform: &SimulatedAssembly) {
+pub(super) fn ride(rider: &mut SimulatedAssembly, platform: &SimulatedAssembly, height: f64) {
     let Some(walk) = &mut rider.walk else { return };
     walk.loose = true;
-    let point = [
-        rider.pos[0],
-        platform.pos[1] + platform.step_extents[1],
-        rider.pos[2],
-    ];
+    let point = [rider.pos[0], height, rider.pos[2]];
     walk.base = FloorMotion {
         linear: platform.lin_vel,
         angular: platform.ang_vel,
@@ -618,8 +614,8 @@ pub(super) fn publish_floor(
     };
     let next = if !asm.grounded {
         geometry::terrain_voxels::MATERIAL_AIR
-    } else if let Some(body) = asm.resting_on {
-        material_of(&assemblies[body].root_id)
+    } else if let Some((body, member)) = asm.resting_on {
+        material_of(assemblies[body].support_id(member))
     } else if let Some(index) = asm.floor_index {
         if let Some((_, material)) = last.filter(|(i, _)| *i == index) {
             material

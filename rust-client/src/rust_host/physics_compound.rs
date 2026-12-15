@@ -72,6 +72,21 @@ impl SimulatedAssembly {
         self.humanoid_id.is_none() && !self.members.is_empty()
     }
 
+    pub(super) fn support_id(&self, member: Option<usize>) -> &Arc<str> {
+        match member {
+            Some(i) if self.compound() => &self.members[i].id,
+            _ => &self.root_id,
+        }
+    }
+
+    pub(super) fn contact_surface(&self, ctx: &world::WorldRef, index: usize) -> SurfaceProps {
+        if self.compound() {
+            read_surface_props(ctx, &self.members[index].id)
+        } else {
+            self.surface
+        }
+    }
+
     fn contact_id(&self, part: usize) -> (&str, bool) {
         if self.compound() {
             let m = &self.members[part];
@@ -278,7 +293,7 @@ impl Shapes {
                             depth,
                         ))
                     } else {
-                        Contact::Character(x, y)
+                        Contact::Character(x, y, left.index, right.index)
                     });
                     deepest = depth;
                 }
@@ -289,7 +304,7 @@ impl Shapes {
 }
 
 pub(super) enum Contact {
-    Character(Aabb3, Aabb3),
+    Character(Aabb3, Aabb3, usize, usize),
     Members(MemberContact),
 }
 
@@ -307,14 +322,8 @@ impl MemberContact {
         left: usize,
         right: usize,
     ) -> round::Material {
-        let surface = |body: &SimulatedAssembly, index| {
-            if body.compound() {
-                read_surface_props(ctx, body.contact_id(index).0)
-            } else {
-                body.surface
-            }
-        };
-        round::Material::new(combine_surface_props(surface(a, left), surface(b, right)))
+        round::Material::new(combine_surface_props(
+            a.contact_surface(ctx, left), b.contact_surface(ctx, right)))
     }
 
     fn new(

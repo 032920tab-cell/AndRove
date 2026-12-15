@@ -1234,6 +1234,39 @@ fn high_speed_belt_acceleration_cannot_skip_a_wall() {
 }
 
 #[test]
+fn moving_welded_platform_reports_the_deck_instead_of_the_chassis() {
+    run(r#"
+        local chassis = block(0,.5,0,24,1,12)
+        local deck = block(0,1.5,0,24,1,12)
+        chassis.RootPriority = 100
+        chassis.Material = Enum.Material.Metal
+        deck.Material = Enum.Material.Slate
+        for _,part in {chassis,deck} do
+            part.CustomPhysicalProperties = PhysicalProperties.new(5,0,0)
+            part.Anchored = false
+        end
+        local weld = Instance.new("WeldConstraint",chassis)
+        weld.Part0,weld.Part1 = chassis,deck
+        chassis.AssemblyLinearVelocity = v(4,0,0)
+        root.CFrame = CFrame.new(0,5,0)
+        h:Move(Vector3.zero,false)
+        steps(5)
+        assert(deck.AssemblyRootPart==chassis)
+        assert(h.FloorMaterial==Enum.Material.Slate,tostring(h.FloorMaterial))
+        deck.Material = Enum.Material.Brick
+        for i=1,30 do
+            steps(1)
+            assert(h.FloorMaterial==Enum.Material.Brick,tostring(h.FloorMaterial))
+        end
+        assert(h:GetRelativeVelocityAtFloor().Magnitude<.05)
+        h.Jump = true
+        steps(6)
+        assert(root.Position.Y>7,tostring(root.Position))
+        assert(math.abs(root.AssemblyLinearVelocity.X-4)<.1,tostring(root.AssemblyLinearVelocity))
+    "#);
+}
+
+#[test]
 fn dynamic_platform_rider_can_jump_after_being_carried() {
     run(r#"
         local slide=block(0,1,0,28,2,12)

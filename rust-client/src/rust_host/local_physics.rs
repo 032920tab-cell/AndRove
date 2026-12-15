@@ -3199,7 +3199,8 @@ struct SimulatedAssembly {
     shifted_by_contact: bool,
     floor_index: Option<usize>,
     other_supports: Option<Rc<[Arc<str>]>>,
-    resting_on: Option<usize>,
+    // Dynamic support assembly and single contact member, if known.
+    resting_on: Option<(usize, Option<usize>)>,
     was_grounded: bool,
     humanoid_flying: bool,
     humanoid_physics_state: bool,
@@ -4648,7 +4649,7 @@ fn run_simulation(
 
         if let Some(ref hid) = asm.humanoid_id {
             physics_walk::publish_floor(lua, ctx, hid, asm, colliders, &assemblies, &mut last_floor)?;
-            let loose_support = asm.resting_on.map(|idx| &assemblies[idx].root_id);
+            let loose_support = asm.resting_on.map(|(idx, member)| assemblies[idx].support_id(member));
             finalize_humanoid_step(lua, ctx, state_rc, asm, hid, loose_support)?;
         } else {
             let passive = passive_rigs.get(asm.root_id.as_ref()).copied();
@@ -4677,10 +4678,18 @@ fn run_simulation(
             st.sleeping_groups.forget(&asm.root_id);
             let sleeping = (asm.grounded || afloat.is_some()) && !st.active_roots.contains(asm.root_id.as_ref())
                 && asm.humanoid_id.as_ref().is_none_or(|id| !st.active_humanoids.contains_key(id));
-            let floor_id = asm.resting_on.map(|index| assemblies[index].root_id.as_ref())
+            let floor_id = asm.resting_on.map(|(idx, member)| assemblies[idx].support_id(member).as_ref())
                 .or_else(|| asm.floor_index.map(|index| colliders.get(index).id.as_ref()))
                 .or(afloat);
             if let Some(support) = floor_id.filter(|_| sleeping) {
+                let mut other_supports = asm.other_supports.clone();
+                if let Some((idx, _)) = asm.resting_on {
+                    let root = &assemblies[idx].root_id;
+                    let old = other_supports.as_deref().unwrap_or_default();
+                    if root.as_ref() != support && !old.contains(root) {
+                        other_supports = Some(old.iter().chain(std::iter::once(root)).cloned().collect());
+                    }
+                }
                 let watched = asm.humanoid_id.as_deref()
                     .or_else(|| passive_rigs.get(asm.root_id.as_ref()).copied());
                 let mut bounds = Aabb3::from_center_extents(asm.pos, world_extents(&asm.rot, asm.collision_half()));
@@ -4693,11 +4702,11 @@ fn run_simulation(
                     old.support.as_ref() == support && old.humanoid.as_deref() == watched
                 }) {
                     old.bounds = bounds;
-                    old.other_supports = asm.other_supports.clone();
+                    old.other_supports = other_supports;
                 } else {
                     st.sleeping.insert(asm.root_id.to_string(), SleepingBody {
                         support: support.into(),
-                        other_supports: asm.other_supports.clone(),
+                        other_supports,
                         humanoid: watched.map(str::to_owned),
                         bounds,
                     });
@@ -5410,12 +5419,12 @@ fn solve_dynamic_collisions(
             let linked = (has_hulls && (a.compound() || b.compound()))
                 || a.local_mesh.is_some() || b.local_mesh.is_some();
             let (ra, rb) = if first == i { (rank, next - 1) } else { (next - 1, rank) };
-            let (Aabb3 { min: min_a, max: max_a }, Aabb3 { min: min_b, max: max_b }) = if linked {
+            let (Aabb3 { min: min_a, max: max_a }, Aabb3 { min: min_b, max: max_b }, part_a, part_b) = if linked {
                 let Some(pair) = blocks.shapes.narrow(ctx, i, a, j, b, no_collide, substep_contacts, blocks.summaries.as_deref_mut()) else {
                     continue;
                 };
                 match pair {
-                    compound::Contact::Character(x,y) => (x,y),
+                    compound::Contact::Character(x,y,left,right) => (x,y,left,right),
                     compound::Contact::Members(hit) => {
                         hit.resolve(ctx,a,b,i,j,limits);
                         blocks.moved(ra,i,a);
@@ -5424,7 +5433,7 @@ fn solve_dynamic_collisions(
                     }
                 }
             } else {
-                (a.contact_bounds(), b.contact_bounds())
+                (a.contact_bounds(), b.contact_bounds(), 0, 0)
             };
 
             let ox = max_a[0].min(max_b[0]) - min_a[0].max(min_b[0]);
@@ -5495,11 +5504,11 @@ fn solve_dynamic_collisions(
             if support_a {
                 b.pos[1] += pen;
                 b.grounded = true;
-                b.resting_on = Some(i);
+                b.resting_on = Some((i, Some(part_a)));
             } else if support_b {
                 a.pos[1] += pen;
                 a.grounded = true;
-                a.resting_on = Some(j);
+                a.resting_on = Some((j, Some(part_b)));
             } else {
                 a.pos[axis] -= sign * pen * (inv_ma / inv_sum);
                 b.pos[axis] += sign * pen * (inv_mb / inv_sum);
@@ -5513,7 +5522,8 @@ fn solve_dynamic_collisions(
             let rv = sub3(b.lin_vel, a.lin_vel);
             let vn = dot3(rv, normal);
             if vn < 0.0 {
-                let (fric, mut elast) = combine_surface_props(a.surface, b.surface);
+                let (fric, mut elast) = combine_surface_props(
+                    a.contact_surface(ctx, part_a), b.contact_surface(ctx, part_b));
                 elast = if a.humanoid_id.is_some() || b.humanoid_id.is_some() {
                     0.
                 } else {
@@ -5536,9 +5546,9 @@ fn solve_dynamic_collisions(
                 }
             }
             if support_a && b.walk.is_some() {
-                physics_walk::ride(b, a);
+                physics_walk::ride(b, a, max_a[1]);
             } else if support_b && a.walk.is_some() {
-                physics_walk::ride(a, b);
+                physics_walk::ride(a, b, max_b[1]);
             }
         }
     }

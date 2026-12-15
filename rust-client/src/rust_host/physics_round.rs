@@ -2228,6 +2228,10 @@ fn solve_face(
         }
         if largest <= 1e-18 * load * load { break; }
     }
+    // A settled patch can retain iteration noise. Exact zero is used
+    // downstream for grounding and selecting the non-rotating solver.
+    if linear[1].abs() < 1e-8 { linear[1] = 0.; }
+    if dot3(angular, angular) < 1e-16 { angular = [0.; 3]; }
     body.lin_vel = mul_mat_vec(&frame, linear);
     body.ang_vel = mul_mat_vec(&frame, angular);
     // A descending center is compatible with free flight only if
@@ -3247,10 +3251,10 @@ pub(super) fn resolve_material(
     let support_b = b.grounded && n[1] > 0.99999;
     if support_a {
         b.grounded = true;
-        b.resting_on = Some(i);
+        b.resting_on = Some((i, None));
     } else if support_b {
         a.grounded = true;
-        a.resting_on = Some(j);
+        a.resting_on = Some((j, None));
     }
     let half = scale3(n, depth * 0.5);
     // Wedge centers are offset even without an initial angular velocity.
