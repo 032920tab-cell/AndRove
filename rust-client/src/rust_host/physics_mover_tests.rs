@@ -35,6 +35,54 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn long_steps_check_work_before_mutation_and_only_charge_selected_bodies() {
+    run(r#"
+        p.AssemblyLinearVelocity = v(1,0,0)
+        local parts = {p}
+        for i=1,18 do
+            local q = body(100+i*5)
+            table.insert(parts,q)
+        end
+        for _,selection in {parts, false} do
+            local ok,msg = pcall(function()
+                workspace:StepPhysics(60,selection or nil)
+            end)
+            assert(not ok and string.find(msg,"work limit"),tostring(msg))
+            near(p.Position,v(0,50,0),"failed preflight")
+        end
+        workspace:StepPhysics(60,{p,p})
+        near(p.Position,v(60,50,0),"full duration")
+        near(parts[2].Position,v(105,50,0),"unselected")
+    "#);
+}
+
+#[test]
+fn long_manual_step_advances_motion_and_motors_for_the_same_duration() {
+    run(r#"
+        local q = body(30)
+        local pin = body(60)
+        local arm = body(60)
+        pin.Anchored = true
+        local motor = Instance.new("Motor6D", pin)
+        motor.Part0,motor.Part1 = pin,arm
+        motor.MaxVelocity = .005
+        motor.DesiredAngle = 2
+        p.AssemblyLinearVelocity = v(4,0,0)
+        q.AssemblyLinearVelocity = v(4,0,0)
+        workspace:StepPhysics(3.25,{p,arm})
+        near(p.Position,v(13,50,0),"long step")
+        near(q.Position,v(30,50,0),"unselected")
+        assert(math.abs(motor.CurrentAngle-.975)<.001, motor.CurrentAngle)
+        for i=1,13 do workspace:StepPhysics(.25,{q}) end
+        near(q.Position-p.Position,v(30,0,0),"split steps")
+        local before = motor.CurrentAngle
+        assert(not pcall(function() workspace:StepPhysics(1e30) end),"unbounded step")
+        near(p.Position,v(13,50,0),"rejected step")
+        assert(motor.CurrentAngle==before)
+    "#);
+}
+
+#[test]
 fn explicit_steps_include_received_drives_and_joints_only_for_selected_parts() {
     let mut nodes = Vec::new();
     for (id, x, anchored) in [("Driven",0,false), ("Pin",20,true), ("Bob",30,false)] {

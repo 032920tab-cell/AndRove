@@ -90,11 +90,16 @@ const DEFAULT_JUMP_HEIGHT: f64 = 7.2;
 const MOVE_TO_ARRIVAL_RADIUS: f64 = 1.5;
 const MOVE_TO_TIMEOUT_SECONDS: f64 = 8.0;
 const MAX_AUTO_DT: f64 = 0.25;
-const MAX_EXPLICIT_DT: f64 = 2.0;
 const MAX_SUBSTEP_DT: f64 = 1.0 / 60.0;
-const MAX_AUTO_SUBSTEPS: usize = 16;
-const MAX_EXPLICIT_SUBSTEPS: usize = 120;
+// Manual calls run synchronously. Bound both duration and aggregate work
+// without silently discarding time or enlarging the integrator's timestep.
+const MAX_EXPLICIT_SUBSTEPS: usize = 60 * 60;
 const MAX_SIMULATED_ASSEMBLIES: usize = 512;
+const MAX_EXPLICIT_BODY_STEPS: usize = MAX_SIMULATED_ASSEMBLIES * 120;
+
+fn substep_count(dt: f64) -> usize {
+    ((dt / MAX_SUBSTEP_DT).ceil() as usize).max(1)
+}
 // Sparse terrain generates additional geometry. Existing map parts must never
 // consume that budget or lose collisions because of their creation order.
 const MAX_TERRAIN_CELLS: usize = 8_192;
@@ -981,10 +986,33 @@ fn step_physics_method(
     if dt == 0.0 {
         return Ok(MultiValue::new());
     }
+    let steps = substep_count(dt);
+    if steps > MAX_EXPLICIT_SUBSTEPS {
+        return Err(err("StepPhysics exceeds the 60 second simulation limit"));
+    }
+    if steps > MAX_EXPLICIT_BODY_STEPS / MAX_SIMULATED_ASSEMBLIES {
+        // Validate before advancing motors or the workspace clock. Each
+        // selected unanchored part can start at most one assembly.
+        let w = ctx.borrow();
+        let candidate = |id: &str| {
+            in_world_root(&w, id, root_id)
+                && matches!(world::get_property_from_world(&w, id, "Anchored"), Ok(Json::Bool(false)))
+        };
+        let limit = MAX_EXPLICIT_BODY_STEPS / steps;
+        let count = if let Some(parts) = &filter_parts {
+            parts.iter().filter(|id| candidate(id)).take(limit + 1).count()
+        } else {
+            w.nodes.matching_class_ids(|c| matches!(scan_role(c), ScanRole::Part))
+                .filter(|id| candidate(id)).take(limit + 1).count()
+        };
+        if count > limit {
+            return Err(err("StepPhysics exceeds the simulation work limit; use shorter steps or fewer parts"));
+        }
+    }
     // Capture assembly offsets only after newly joined sockets have aligned.
     if ctx.borrow().nodes.class_count(&["RigidConstraint", "Motor", "Motor6D"]) != 0 {
         crate::rust_host::movement::advance_motors(
-            lua, ctx, dt.min(MAX_EXPLICIT_DT), Some(root_id), filter_parts.as_ref(),
+            lua, ctx, dt, Some(root_id), filter_parts.as_ref(),
         )?;
         crate::rust_host::movement::flush_joint_poses(lua, ctx)?;
     }
@@ -1004,8 +1032,7 @@ fn step_physics_method(
         ctx,
         &state_ref,
         root_id,
-        dt.min(MAX_EXPLICIT_DT),
-        MAX_EXPLICIT_SUBSTEPS,
+        dt,
         true,
         filter_parts.as_ref(),
     )?;
@@ -1319,7 +1346,6 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         &state_rc,
         &workspace_id,
         elapsed.min(MAX_AUTO_DT),
-        MAX_AUTO_SUBSTEPS,
         false,
         None,
     )
@@ -2471,7 +2497,6 @@ fn run_simulation(
     state_rc: &Rc<RefCell<LocalPhysicsState>>,
     world_root_id: &str,
     dt: f64,
-    max_substeps: usize,
     explicit_call: bool,
     filter_parts: Option<&HashSet<String>>,
 ) -> mlua::Result<()> {
@@ -3163,7 +3188,7 @@ fn run_simulation(
     let colliders = Colliders { scene: &scene, frozen, terrain: &terrain.cells, terrain_triggers: terrain.has_triggers };
     let linked_sockets = physics_socket::linked(&mech_constraints);
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
-    let substeps = ((dt / MAX_SUBSTEP_DT).ceil() as usize).clamp(1, max_substeps);
+    let substeps = substep_count(dt);
     let h = dt / (substeps as f64);
     let mut substep_contacts = BTreeSet::<(String, String)>::new();
     let mut blocks = ContactBlocks::default();
