@@ -3685,7 +3685,7 @@ fn run_simulation(
             bound_controllers.push((index, drive));
         }
     }
-    drop(member_lookup);
+    let controller_lookup = (!bound_controllers.is_empty()).then_some(member_lookup);
 
     // Only the bound endpoints need angular response. Unrelated boxes
     // should not start allocating tensors just because a joint exists.
@@ -3791,9 +3791,9 @@ fn run_simulation(
             water.step(ctx, &mut assemblies, gravity, h);
         }
         for (index, drive) in &mut bound_controllers {
-            let body = &mut assemblies[*index];
-            if substep == 0 || drive.supported(ctx,world_root_id,body)? {
-                drive.apply(body, h);
+            if substep == 0 || drive.supported(ctx, world_root_id, *index, &assemblies,
+                controller_lookup.as_ref().unwrap())? {
+                drive.apply(&mut assemblies[*index], h);
             }
         }
         for &(walker, _, _, point) in &moving_goals {

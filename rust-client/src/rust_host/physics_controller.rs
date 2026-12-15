@@ -208,7 +208,6 @@ impl Drive {
             let base = support_motion(ctx, &floor, point, point).0;
             if read_enum_val(ctx, &sensor, "UpdateType") != Some(1)
                 && ctx.borrow().nodes.live_parent_str(&sensor).as_deref() == Some(root.as_str())
-                && read_bool(ctx, &floor, "Anchored") == Some(true)
             {
                 automatic = Some(sensor);
             }
@@ -284,20 +283,49 @@ impl Drive {
         &mut self,
         ctx: &world::WorldRef,
         scene: &str,
-        b: &SimulatedAssembly,
+        index: usize,
+        bodies: &[SimulatedAssembly],
+        lookup: &MemberLookup<'_>,
     ) -> mlua::Result<bool> {
         let Some(id) = &self.sensor else {
             return Ok(true);
         };
-        if self.root != b.root_id.as_ref() {
-            return Ok(true);
+        let b = &bodies[index];
+        let (_, member) = lookup[self.root.as_str()];
+        let (p, rot) = b.members.get(member).map_or((b.pos, b.rot), |m| {
+            (
+                add3(b.pos, mul_mat_vec(&b.rot, m.rel_pos)),
+                mul_mat(&b.rot, &m.rel_rot),
+            )
+        });
+        let mut moving = Vec::new();
+        for (other, body) in bodies.iter().enumerate() {
+            if index == other {
+                continue;
+            }
+            for m in body.parts().filter(|m| m.can_collide) {
+                moving.push(geometry::SensorPose {
+                    id: m.id,
+                    pos: add3(body.pos, mul_mat_vec(&body.rot, *m.rel_pos)),
+                    rot: mul_mat(&body.rot, m.rel_rot),
+                    radius: len3(m.half_size),
+                });
+            }
         }
         let Some((hit, position)) =
-            part_sensor::probe_at(ctx, id, scene, &self.root, b.pos, b.rot)?
+            part_sensor::probe_at(ctx, id, scene, &self.root, p, rot, &moving)?
         else {
             return Ok(false);
         };
-        let velocity = support_motion(ctx, &hit.id, position, position).0;
+        let velocity = if let Some(&(target, _)) = lookup.get(hit.id.as_str()) {
+            let floor = &bodies[target];
+            add3(
+                floor.lin_vel,
+                cross3(floor.ang_vel, sub3(position, floor.center())),
+            )
+        } else {
+            support_motion(ctx, &hit.id, position, position).0
+        };
         match &mut self.mode {
             Mode::Climb { normal, base, .. } => {
                 *normal = hit.normal;
@@ -626,6 +654,34 @@ mod checks {
         lua.load("assert(not ground.Active and body.Position.Y<2,tostring(body.Position))")
             .exec()
             .unwrap();
+    }
+    #[test]
+    fn manager_ground_releases_sliding_platform_and_follows_moving_support() {
+        for friction in [0, 2] {
+            run(&format!(
+                r#"
+                local floor=Instance.new("Part",workspace)
+                floor.Size=v(2,1,6)
+                floor.CustomPhysicalProperties=PhysicalProperties.new(1,0,0,100,100)
+                workspace.Baseplate.CustomPhysicalProperties=PhysicalProperties.new(1,0,0,100,100)
+                floor.Position=v(0,.5,0)
+                floor.AssemblyLinearVelocity=v(12,0,0)
+                p.Position=v(0,4,0)
+                s.SearchDistance=3.5
+                m.MovingDirection=Vector3.zero
+                m.ActiveController=g
+                g.Friction={friction}
+                assert(g.Active and s.SensedPart==floor)
+                workspace:StepPhysics(.35)
+                assert(floor.Position.X>3.9,tostring(floor.Position))
+                if g.Friction==0 then
+                    assert(p.Position.Y<3.6,tostring(p.Position))
+                else
+                    assert((p.Position-floor.Position-v(0,3.5,0)).Magnitude<.1,tostring(p.Position))
+                end
+            "#
+            ))
+        }
     }
     #[test]
     fn manager_ground_conveyor_support_and_manual_sensor() {

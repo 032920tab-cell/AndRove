@@ -2908,6 +2908,15 @@ fn cast_ray_in_world(
     work: &mut usize,
 ) -> mlua::Result<Option<RayPick<Option<Json>>>> {
     let cf = CompiledFilter::new(filter, groups)?;
+    cast_ray_selected(ctx, world, root, origin, direction, length, &cf, work, |_| true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cast_ray_selected(
+    ctx: &WorldRef, world: &world::World, root: &str, origin: [f64; 3],
+    direction: [f64; 3], length: f64, cf: &CompiledFilter<'_>, work: &mut usize,
+    accept: impl Fn(&CachedPart) -> bool,
+) -> mlua::Result<Option<RayPick<Option<Json>>>> {
     if cf.impossible {
         return Ok(None);
     }
@@ -2925,9 +2934,9 @@ fn cast_ray_in_world(
     if use_window {
         let rows = &cache.window.as_ref().unwrap().rows;
         let candidates = rows.iter().map(|&i| &cache.parts[i as usize]);
-        cast_ray_rows(ctx, world, root, origin, direction, length, &cf, work, candidates)
+        cast_ray_rows(ctx, world, root, origin, direction, length, cf, work, candidates.filter(|p| accept(p)))
     } else {
-        cast_ray_rows(ctx, world, root, origin, direction, length, &cf, work, cache.parts.iter())
+        cast_ray_rows(ctx, world, root, origin, direction, length, cf, work, cache.parts.iter().filter(|p| accept(p)))
     }
 }
 
@@ -3317,10 +3326,18 @@ fn raycast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::Res
     Ok(single_return(value))
 }
 
+pub(crate) struct SensorPose<'a> {
+    pub id: &'a str,
+    pub pos: [f64; 3],
+    pub rot: [f64; 9],
+    pub radius: f64,
+}
+
 /// Share filtering, collision groups and the geometry work budget across a
 /// sensor's full footprint or vertical ladder scan.
 pub(crate) fn sensor_rays<'a>(
     ctx: &'a WorldRef, root: &'a str, part: &str, length: f64,
+    moving: &'a [SensorPose<'a>],
 ) -> mlua::Result<impl FnMut([f64; 3], [f64; 3]) -> mlua::Result<Option<RayPick<i64>>> + 'a> {
     let mut exclude = super::joint_graph::Graph::build(ctx, super::joint_graph::Scope::Rigid)?
         .connected(part, true)?;
@@ -3335,10 +3352,38 @@ pub(crate) fn sensor_rays<'a>(
         ..Filter::default()
     };
     let groups = query_groups(&world, root)?;
+    let mut displaced = std::collections::HashSet::<_, foldhash::fast::RandomState>::default();
+    displaced.extend(moving.iter().map(|m| m.id));
     let mut work = 0;
     Ok(move |origin, direction| {
-        let hit = cast_ray_in_world(ctx, &world, root, origin, direction, length.min(MAX_DISTANCE),
-            &filter, Some(&groups), &mut work)?;
+        let cf = CompiledFilter::new(&filter, Some(&groups))?;
+        let mut hit = cast_ray_selected(ctx, &world, root, origin, direction, length.min(MAX_DISTANCE),
+            &cf, &mut work, |p| displaced.is_empty() || !displaced.contains(p.id.as_ref()))?;
+        if !moving.is_empty() && !cf.impossible {
+            // Map the ray into each moving part's original frame. This keeps
+            // mesh, wedge, group and material tests identical to a world ray.
+            let cache = world.ray_cache.borrow();
+            let bounds = WorldAabb::from_ray(origin, direction, length.min(MAX_DISTANCE));
+            for pose in moving {
+                if !bounds.overlaps_center_extents(pose.pos, [pose.radius; 3]) { continue; }
+                let Some(i) = cache.find(pose.id) else { continue };
+                let row = &cache.parts[i];
+                let rotate = |r: [f64; 9], v: [f64; 3]| {
+                    std::array::from_fn(|j| r[j*3]*v[0]+r[j*3+1]*v[1]+r[j*3+2]*v[2])
+                };
+                let into_old = |v| rotate(row.rotation(), mul_t(pose.rot, v));
+                let start = add3(row.pos, into_old(sub3(origin, pose.pos)));
+                let limit = hit.as_ref().map_or(length.min(MAX_DISTANCE), |h| h.distance);
+                if let Some(mut candidate) = cast_ray_rows(ctx, &world, root, start,
+                    into_old(direction), limit, &cf, &mut work, std::iter::once(row))? {
+                    if hit.as_ref().is_none_or(|h| candidate.distance < h.distance
+                        || (candidate.distance == h.distance && candidate.id < h.id)) {
+                        candidate.normal = rotate(pose.rot, mul_t(row.rotation(), candidate.normal));
+                        hit = Some(candidate);
+                    }
+                }
+            }
+        }
         Ok(hit.map(|h| RayPick {
             material: h.material_number(&world),
             id: h.id, distance: h.distance, normal: h.normal,

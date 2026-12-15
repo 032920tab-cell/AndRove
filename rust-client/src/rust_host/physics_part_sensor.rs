@@ -19,7 +19,7 @@ fn probe(ctx: &world::WorldRef, id: &str) -> mlua::Result<Option<Hit>> {
     let Some((p, rot)) = read_part_frame(ctx, &part) else {
         return Ok(None);
     };
-    probe_at(ctx, id, &root, &part, p, rot)
+    probe_at(ctx, id, &root, &part, p, rot, &[])
 }
 
 pub(super) fn probe_at(
@@ -29,12 +29,13 @@ pub(super) fn probe_at(
     part: &str,
     p: Point,
     rot: [f64; 9],
+    moving: &[geometry::SensorPose<'_>],
 ) -> mlua::Result<Option<Hit>> {
     let reach = read_number(ctx, id, "SearchDistance").unwrap_or_default();
     if reach <= 0. {
         return Ok(None);
     }
-    let mut ray = geometry::sensor_rays(ctx, root, part, reach)?;
+    let mut ray = geometry::sensor_rays(ctx, root, part, reach, moving)?;
     let mut cast = |origin, dir| -> mlua::Result<Option<Hit>> {
         Ok(ray(origin, dir)?.map(|hit| {
             let pos = add3(origin, scale3(dir, hit.distance));
