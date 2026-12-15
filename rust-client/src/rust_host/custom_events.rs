@@ -27,7 +27,8 @@ pub(super) fn watch(lua: &Lua, key: &str) {
     }
 }
 
-// Retain pre-commit wiring only for batches that touch these two fields.
+// Preserve unresolved references as well as live edges. The committed world
+// alone cannot tell whether a source existed at a particular receipt row.
 // Replay after a successful commit rather than queuing callbacks during
 // validation or copying every receiver for every value change.
 #[derive(Default)]
@@ -52,29 +53,35 @@ impl Replay {
             if !replay.accept(row) {
                 continue;
             }
+            if matches!(row["kind"].as_str(), Some("create" | "remove" | "destroy")) {
+                relevant = true;
+                break;
+            }
             let Some(id) = row["id"].as_str() else {
                 continue;
             };
-            let receiver = ctx.borrow().nodes.class_name(id) == Some(RECEIVER);
-            let event = ctx.borrow().nodes.class_name(id) == Some(EVENT);
-            if !receiver && !event {
-                continue;
-            }
-            let fields = super::property_events::fields(row);
-            if event && fields.contains_key(CURRENT) {
-                replay
-                    .values
-                    .entry(id.to_owned())
-                    .or_insert_with(|| current(ctx, id));
+            let key = match ctx.borrow().nodes.class_name(id) {
+                Some(EVENT) => CURRENT,
+                Some(RECEIVER) => "Source",
+                _ => continue,
+            };
+            if super::property_events::fields(row).contains_key(key) {
                 relevant = true;
+                break;
             }
-            relevant |= receiver && fields.contains_key("Source");
         }
         if !relevant {
             return None;
         }
+        for id in ctx.borrow().nodes.class_ids(EVENT) {
+            let value = current(ctx, &id);
+            replay.values.insert(id, value);
+        }
         for id in ctx.borrow().nodes.class_ids(RECEIVER) {
-            if let Some(src) = source(ctx, &id) {
+            if let Some(src) = world::stored_property(ctx, &id, "Source")
+                .as_ref()
+                .and_then(world::ref_id)
+            {
                 replay.sources.insert(id.clone(), src.clone());
                 replay.attached.entry(src).or_default().insert(id);
             }
@@ -83,12 +90,87 @@ impl Replay {
     }
 
     fn accept(&self, row: &Json) -> bool {
-        super::property_events::relevant(row)
+        (super::property_events::relevant(row)
+            || match row["kind"].as_str() {
+                Some("create") => {
+                    matches!(row["node"]["class_name"].as_str(), Some(EVENT | RECEIVER))
+                }
+                Some("destroy" | "remove") => true,
+                _ => false,
+            })
             && row["sequence"].as_u64().is_none_or(|n| n > self.first)
     }
 
-    pub(super) fn publish(&mut self, lua: &Lua, ctx: &WorldRef, row: &Json) -> Result<()> {
+    fn link(&mut self, lua: &Lua, ctx: &WorldRef, id: &str, new: &Json) -> Result<()> {
+        let old = self.sources.remove(id);
+        let next = world::ref_id(new);
+        if let Some(src) = old.as_ref() {
+            if let Some(set) = self.attached.get_mut(src) {
+                set.remove(id);
+            }
+            if old != next && self.values.contains_key(src) {
+                fire(lua, ctx, src, "ReceiverDisconnected", id)?;
+                fire(lua, ctx, id, "EventDisconnected", src)?;
+            }
+        }
+        if let Some(src) = next {
+            self.sources.insert(id.into(), src.clone());
+            self.attached
+                .entry(src.clone())
+                .or_default()
+                .insert(id.into());
+            if old.as_ref() != Some(&src) && self.values.contains_key(&src) {
+                fire(lua, ctx, &src, "ReceiverConnected", id)?;
+                fire(lua, ctx, id, "EventConnected", &src)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn publish(
+        &mut self,
+        lua: &Lua,
+        ctx: &WorldRef,
+        row: &Json,
+        destroyed: &[String],
+    ) -> Result<()> {
         if !self.accept(row) {
+            return Ok(());
+        }
+        for id in destroyed {
+            if self.values.remove(id).is_some() {
+                for receiver in self.attached.get(id).into_iter().flatten() {
+                    if ctx.borrow().nodes.is_live(receiver) {
+                        fire(lua, ctx, receiver, "EventDisconnected", id)?;
+                    }
+                }
+            } else if let Some(src) = self.sources.remove(id) {
+                if let Some(set) = self.attached.get_mut(&src) {
+                    set.remove(id);
+                }
+                if self.values.contains_key(&src) && ctx.borrow().nodes.is_live(&src) {
+                    fire(lua, ctx, &src, "ReceiverDisconnected", id)?;
+                }
+            }
+        }
+        if row["kind"] == "create" {
+            let node = &row["node"];
+            let Some(id) = node["id"].as_str() else {
+                return Ok(());
+            };
+            let props = &node["properties"];
+            if node["class_name"] == RECEIVER {
+                self.link(lua, ctx, id, &props["Source"])?;
+            } else if self
+                .values
+                .insert(id.into(), props[CURRENT].as_f64().unwrap_or_default())
+                .is_none()
+            {
+                for r in self.attached.get(id).into_iter().flatten() {
+                    fire(lua, ctx, id, "ReceiverConnected", r)?;
+                    fire(lua, ctx, r, "EventConnected", id)?;
+                }
+            }
             return Ok(());
         }
         let Some(id) = row["id"].as_str() else {
@@ -114,15 +196,7 @@ impl Replay {
             }
         } else if ctx.borrow().nodes.live_class_name(id) == Some(RECEIVER) {
             if let Some(new) = super::property_events::fields(row).get("Source") {
-                let old = self.sources.remove(id);
-                if let Some(set) = old.as_ref().and_then(|src| self.attached.get_mut(src)) {
-                    set.remove(id);
-                }
-                if let Some(src) = event(ctx, new) {
-                    self.sources.insert(id.to_owned(), src.clone());
-                    self.attached.entry(src).or_default().insert(id.to_owned());
-                }
-                changed(lua, ctx, id, old.map(Json::String).as_ref(), new)?;
+                self.link(lua, ctx, id, new)?;
             }
         }
         Ok(())

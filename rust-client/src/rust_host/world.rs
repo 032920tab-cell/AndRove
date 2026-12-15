@@ -2652,7 +2652,7 @@ pub fn apply_delta_with_lua(
         attribute_events.publish(lua, ctx, action_index)?;
         let destroyed = hierarchy_events.publish(lua, ctx, action_index)?;
         if let Some(replay) = &mut custom {
-            replay.publish(lua, ctx, action)?;
+            replay.publish(lua, ctx, action, &destroyed)?;
         }
         property_events.publish(lua, ctx, action_index)?;
         health_events.publish(lua, ctx, action_index)?;
@@ -3049,11 +3049,12 @@ pub fn sync_actor_fork_with_lua(
         player_events.publish(lua, actor_world, row_index)?;
         collection_events.publish(lua, actor_world, row_index)?;
         attribute_events.publish(lua, actor_world, row_index)?;
-        for id in hierarchy_events.publish(lua, actor_world, row_index)? {
-            cleanup_destroyed_bindings(lua, actor_world, &id);
-        }
+        let destroyed = hierarchy_events.publish(lua, actor_world, row_index)?;
         if let Some(replay) = &mut custom {
-            replay.publish(lua, actor_world, row)?;
+            replay.publish(lua, actor_world, row, &destroyed)?;
+        }
+        for id in destroyed {
+            cleanup_destroyed_bindings(lua, actor_world, &id);
         }
         property_events.publish(lua, actor_world, row_index)?;
         health_events.publish(lua, actor_world, row_index)?;

@@ -1125,6 +1125,57 @@ fn custom_events_replay_committed_host_changes_in_order() -> mlua::Result<()> {
 }
 
 #[test]
+fn custom_event_late_source_and_subtree_disconnect() -> mlua::Result<()> {
+    use std::time::{Duration, Instant};
+    let lua = Lua::new();
+    let world = fixture();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::install_bindings(&lua, &world)?;
+    let apply = |sequence: u64, actions: Json| super::world::apply_delta_with_lua(
+        &lua, &world, &json!({"version":1,"delta":true,"sequence":sequence,"actions":actions}), None
+    );
+    let tick = || {
+        let report=super::scheduler::step(&lua,&queue,Instant::now(),Duration::from_secs(1));
+        assert!(report.errors.is_empty(),"{:?}",report.errors);
+    };
+    apply(4,json!([
+        {"sequence":4,"kind":"create","node":{"id":"r","name":"R","class_name":"CustomEventReceiver","parent":"ws","properties":{"Source":{"$ref":"late"}}}}
+    ]))?;
+    lua.load(r#"
+        r=workspace.R
+        assert(r:GetCurrentValue()==0)
+        log={}
+        r.EventConnected:Connect(function(e) table.insert(log,e) end)
+        r.EventDisconnected:Connect(function(e) table.insert(log,e) end)
+        r.SourceValueChanged:Connect(function(n) table.insert(log,n) end)
+    "#).exec()?;
+    apply(7,json!([
+        {"sequence":5,"kind":"create","node":{"id":"folder","name":"Folder","class_name":"Folder","parent":"ws"}},
+        {"sequence":6,"kind":"create","node":{"id":"late","name":"Late","class_name":"CustomEvent","parent":"folder","properties":{"PersistedCurrentValue":0.25}}},
+        {"sequence":7,"kind":"set","id":"late","property":"PersistedCurrentValue","value":0.75}
+    ]))?;
+    tick();
+    lua.load(r#"
+        event=workspace.Folder.Late
+        assert(r:GetCurrentValue()==.75 and #log==2 and log[1]==event and log[2]==.75,#log)
+        event.ReceiverConnected:Connect(function(x) attached=x end)
+        event.ReceiverDisconnected:Connect(function(x) detached=x end)
+    "#).exec()?;
+    apply(8,json!([
+        {"sequence":8,"kind":"create","node":{"id":"q","name":"Q","class_name":"CustomEventReceiver","parent":"ws","properties":{"Source":{"$ref":"late"}}}}
+    ]))?;
+    tick();
+    lua.load("q=workspace.Q;assert(attached==q)").exec()?;
+    apply(9,json!([{"sequence":9,"kind":"destroy","id":"q"}]))?;
+    tick();
+    lua.load("assert(detached==q)").exec()?;
+    apply(10,json!([{"sequence":10,"kind":"destroy","id":"folder"}]))?;
+    tick();
+    lua.load("assert(#log==3 and log[3]==event and r:GetCurrentValue()==0)").exec()
+}
+
+#[test]
 fn audio_received_wires_resolve_late_endpoints_and_publish_after_commit() -> mlua::Result<()> {
     use std::time::{Duration, Instant};
 
