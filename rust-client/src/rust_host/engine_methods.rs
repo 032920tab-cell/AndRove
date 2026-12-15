@@ -894,6 +894,8 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
             Some(super::capture_host::binding(lua, ctx)?)
         } else if slot == "Rove.AvatarRules" {
             Some(super::avatar_collision::binding(lua,ctx)?)
+        } else if slot == "Rove.SessionViews" {
+            Some(super::services::server_friends(lua, ctx)?)
         } else {
             None
         },

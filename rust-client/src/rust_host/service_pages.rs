@@ -82,15 +82,6 @@ pub(super) fn friend_id(row: &Json) -> Option<i64> {
         .then_some(id)
 }
 
-pub(super) fn contains_friend(lua: &Lua, ctx: &WorldRef, uid: i64, target: i64) -> mlua::Result<Option<bool>> {
-    let mut found = false;
-    let supplied = client_data::visit_list(lua, ctx, uid, "friendPages", |row| {
-        found = friend_id(row) == Some(target);
-        Ok(!found)
-    })?;
-    Ok(supplied.then_some(found))
-}
-
 pub(super) fn friends(
     lua: &Lua,
     ctx: &WorldRef,

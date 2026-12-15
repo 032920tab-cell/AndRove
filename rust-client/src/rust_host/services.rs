@@ -1789,6 +1789,17 @@ fn resolve_network_ping_seconds(ctx: &WorldRef) -> f64 {
 }
 
 fn player_friend_override(lua: &Lua, ctx: &WorldRef, player_id: &str, own_uid: Option<i64>, target_uid: i64) -> mlua::Result<bool> {
+    let mut found = false;
+    visit_friend_ids(lua, ctx, player_id, own_uid, |id| {
+        found = id == target_uid;
+        !found
+    })?;
+    Ok(found)
+}
+
+fn visit_friend_ids(
+    lua: &Lua, ctx: &WorldRef, player_id: &str, own_uid: Option<i64>, mut visit: impl FnMut(i64) -> bool,
+) -> mlua::Result<()> {
     let world = ctx.borrow();
     if let Some(list) = world
         .nodes
@@ -1796,18 +1807,66 @@ fn player_friend_override(lua: &Lua, ctx: &WorldRef, player_id: &str, own_uid: O
         .and_then(|n| n.local_overrides.get("__Friends"))
         .and_then(Json::as_array)
     {
-        return Ok(list.iter().any(|v| service_pages::friend_id(v) == Some(target_uid)));
+        list.iter().filter_map(service_pages::friend_id).all(visit);
+        return Ok(());
     }
-    let local = world.snapshot.get("local_player").and_then(Json::as_str) == Some(player_id);
-    let legacy = local && world.snapshot.get("friends").and_then(Json::as_array)
-        .is_some_and(|list| list.iter().any(|v| service_pages::friend_id(v) == Some(target_uid)));
     drop(world);
     if let Some(uid) = own_uid {
-        if let Some(found) = service_pages::contains_friend(lua, ctx, uid, target_uid)? {
-            return Ok(found);
+        if super::client_data::visit_list(lua, ctx, uid, "friendPages", |row| {
+            Ok(service_pages::friend_id(row).is_none_or(&mut visit))
+        })? {
+            return Ok(());
         }
     }
-    Ok(legacy)
+    let world = ctx.borrow();
+    if world.snapshot["local_player"].as_str() == Some(player_id) {
+        if let Some(list) = world.snapshot["friends"].as_array() {
+            list.iter().filter_map(service_pages::friend_id).all(visit);
+        }
+    }
+    Ok(())
+}
+
+// Intersect one host traversal with the roster, not one traversal per player.
+// Only stop early if the first requested roster slots are all confirmed.
+pub(super) fn server_friends(lua: &Lua, ctx: &WorldRef) -> mlua::Result<mlua::Function> {
+    let weak = Rc::downgrade(ctx);
+    lua.create_function(move |lua, (owner, players, seen, limit): (Value, Value, Option<mlua::Table>, Option<usize>)| {
+        let ctx = weak.upgrade().ok_or_else(|| mlua::Error::runtime("World released"))?;
+        let instance = |v: &Value| world::instance_id_in(v, &ctx)
+            .ok_or_else(|| mlua::Error::runtime("Expected Player"));
+        let player = instance(&owner)?;
+        let uid = player_user_id(&ctx, &player);
+        let mut roster = Vec::new();
+        let mut matched = HashMap::new();
+        for item in world::children(&ctx, &instance(&players)?) {
+            if item == player || ctx.borrow().nodes.class_name(&item) != Some("Player") {
+                continue;
+            }
+            let id = player_user_id(&ctx, &item);
+            if let Some(seen) = &seen {
+                if seen.raw_get::<bool>(id)? { continue; }
+            }
+            if id > 0 && id != uid && matched.insert(id, false).is_none() {
+                roster.push((id, item));
+            }
+        }
+        let out = lua.create_table()?;
+        let limit = limit.unwrap_or(roster.len()).min(roster.len());
+        if limit == 0 { return Ok(out); }
+        let mut prefix = 0;
+        visit_friend_ids(lua, &ctx, &player, Some(uid), |id| {
+            if let Some(hit) = matched.get_mut(&id) {
+                *hit = true;
+                while prefix < limit && matched[&roster[prefix].0] { prefix += 1; }
+            }
+            prefix < limit
+        })?;
+        for (_, item) in roster.into_iter().filter(|(id, _)| matched[id]).take(limit) {
+            out.raw_push(world::instance(lua, &ctx, &item)?)?;
+        }
+        Ok(out)
+    })
 }
 
 fn player_group_info(

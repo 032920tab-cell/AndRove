@@ -1,4 +1,4 @@
-local _,_,_,state,_,read=...
+local _,_,_,state,_,read,_,_,_,_,_,serverFriends=...
 local M={}
 local function uid(id)
     if typeof(id)=="User" then
@@ -19,12 +19,11 @@ local function localPlayer(p)
     assert(p==game:GetService("Players").LocalPlayer,"Expected the local player")
     return player(p)
 end
+local function inServer(p,seen,limit)
+    return serverFriends(p,game:GetService("Players"),seen,limit)
+end
 function M.GetFriendsInServerAsync(p)
-    local found={}
-    for _,v in game:GetService("Players"):GetPlayers() do
-        if v~=p and p:IsFriendsWithAsync(v.UserId) then table.insert(found,v) end
-    end
-    return found
+    return inServer(p)
 end
 local function online(p,limit,here)
     assert(limit>=0 and limit<=200,"maxFriends must be between 0 and 200")
@@ -38,8 +37,7 @@ local function online(p,limit,here)
     local extra=read(if here then "friendsInUniverse" else "friendsOnline",p.UserId,limit)
     for _,row in extra do add(row) end
     if #list>=limit then return list end
-    for _,v in game:GetService("Players"):GetPlayers() do
-        if v==p or seen[v.UserId] or not p:IsFriendsWithAsync(v.UserId) then continue end
+    for _,v in inServer(p,seen,limit-#list) do
         local ok,display=pcall(function() return v.DisplayName end)
         add({VisitorId=v.UserId,UserName=v.Name,DisplayName=if ok then display else v.Name,IsOnline=true,PlaceId=game.PlaceId,LocationType=4})
         if #list>=limit then break end

@@ -1852,6 +1852,49 @@ fn relationship_pages_keep_source_and_retry_missing_host_rows() {
 }
 
 #[test]
+fn server_friend_queries_read_each_host_page_once_per_call() {
+    use std::{cell::Cell, rc::Rc};
+    struct Pages(Rc<Cell<usize>>);
+    impl headless_luau::rust_host::client_data::Provider for Pages {
+        fn lookup(&self, q: headless_luau::rust_host::client_data::Query<'_>) -> Option<Value> {
+            let page = match (q.topic, q.key, q.subkey) {
+                ("friendPages", Some("4"), _) => json!({"data":[4,10],"nextPageCursor":"tail"}),
+                ("friendPageChunks", Some("4"), Some("tail")) => json!({"data":[8,8]}),
+                _ => return None,
+            };
+            self.0.set(self.0.get()+1);
+            Some(page)
+        }
+    }
+    let mut initial = snapshot();
+    for uid in 8..=12 {
+        initial["nodes"].as_array_mut().unwrap().push(json!({
+            "id":format!("p{uid}"),"class_name":"Player","name":format!("P{uid}"),
+            "parent":"players","properties":{"UserId":uid}
+        }));
+    }
+    let calls = Rc::new(Cell::new(0));
+    let mut vm = Runtime::new(initial,32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(Pages(calls.clone())))).unwrap();
+    run(&mut vm,r#"
+        local p=game.Players.LocalPlayer
+        local list=p:GetFriendsInServerAsync()
+        assert(#list==2 and list[1]==game.Players.P8 and list[2]==game.Players.P10)
+    "#);
+    assert_eq!(calls.get(),2);
+    run(&mut vm,r#"
+        local p=game.Players.LocalPlayer
+        local rows=p:GetFriendsOnlineAsync(1)
+        assert(#rows==1 and rows[1].VisitorId==8)
+        assert(#p:GetFriendsInUniverseAsync()==2)
+    "#);
+    assert_eq!(calls.get(),6);
+    vm.patch_client_data(json!({"friendPages":{"4":[]}})).unwrap();
+    run(&mut vm,"assert(#game.Players.LocalPlayer:GetFriendsInServerAsync()==0)");
+    assert_eq!(calls.get(),6);
+}
+
+#[test]
 fn friend_checks_and_pages_follow_the_same_user_scoped_chunks() {
     let mut vm=Runtime::new(snapshot(),32).unwrap();
     let first: Vec<_>=(10..60).map(|id| json!({"Id":id,"Username":format!("user{id}")})).collect();
