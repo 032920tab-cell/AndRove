@@ -35,6 +35,61 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn explicit_steps_include_received_drives_and_joints_only_for_selected_parts() {
+    let mut nodes = Vec::new();
+    for (id, x, anchored) in [("Driven",0,false), ("Pin",20,true), ("Bob",30,false)] {
+        nodes.push(json!({
+            "id":id,"name":id,"class_name":"Part","parent":"ws","server_owned":true,
+            "properties":{"Anchored":anchored,"CanCollide":false,"CanTouch":true,
+                "Size":{"$vector3":[2,2,2]},"Position":{"$vector3":[x,50,0]},
+                "CFrame":{"$cframe":{"position":[x,50,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}
+        }));
+        nodes.push(json!({
+            "id":format!("att{id}"),"name":"Socket","class_name":"Attachment",
+            "parent":id,"server_owned":true,"properties":{"Position":{"$vector3":[0,0,0]}}
+        }));
+    }
+    nodes.push(json!({
+        "id":"drive","name":"Drive","class_name":"LinearVelocity","parent":"Driven","server_owned":true,
+        "properties":{"Enabled":true,"Attachment0":{"$ref":"attDriven"},"ForceLimitsEnabled":false,
+            "RelativeTo":{"$enum":{"type":"ActuatorRelativeTo","name":"World","value":2}},
+            "VelocityConstraintMode":2,"VectorVelocity":{"$vector3":[10,0,0]}}
+    }));
+    nodes.push(json!({
+        "id":"rod","name":"Rod","class_name":"RodConstraint","parent":"Pin","server_owned":true,
+        "properties":{"Enabled":true,"Attachment0":{"$ref":"attPin"},"Attachment1":{"$ref":"attBob"},"Length":4}
+    }));
+    let (lua,ctx,sched) = tests::setup_world(nodes);
+    lua.load("workspace.Gravity = 0").exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
+    lua.load(r#"
+        local p,b,r = workspace.Driven,workspace.Bob,workspace.Pin.Rod
+        assert(p.Drive.Active and r.Active)
+        assert(p.Position.X == 0 and b.Position.X == 30, "automatic step adopted snapshot")
+        workspace:StepPhysics(.1,{p})
+        assert(math.abs(p.Position.X-1)<.001, "drive ignored: "..p.Position.X)
+        assert(b.Position.X == 30, "unselected joint stepped")
+        workspace:StepPhysics(.1,{b})
+        assert(math.abs(r.CurrentDistance-4)<.001, "rod ignored: "..r.CurrentDistance)
+        assert(math.abs(p.Position.X-1)<.001, "unselected drive stepped")
+        local preview = Instance.new("WorldModel", workspace)
+        workspace.Pin.Parent = preview
+        p.Drive.Enabled = false
+        p.AssemblyLinearVelocity = Vector3.zero
+        b.Position = Vector3.new(30,50,0)
+        b.AssemblyLinearVelocity = Vector3.zero
+        assert(not r.Active and not p.Drive.Active)
+        workspace:StepPhysics(.1)
+        assert(math.abs(p.Position.X-1)<.001, "disabled drive stepped")
+        assert(math.abs(b.Position.X-30)<.001, "cross-world rod stepped")
+        workspace.Bob.Parent = preview
+        assert(r.Active)
+        preview:StepPhysics(.1)
+        assert(math.abs(r.CurrentDistance-4)<.001, "preview rod ignored")
+    "#).exec().unwrap();
+}
+
+#[test]
 fn constraint_readings_follow_stationary_attachments_without_a_step() {
     run(r#"
         local q,b = body(4)

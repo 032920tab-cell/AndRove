@@ -2526,40 +2526,33 @@ fn run_simulation(
 
     for (id, cls) in &scan.controls {
         let cls = *cls;
+        // Explicit steps integrate the requested snapshot bodies, including
+        // their unedited controls. Automatic steps leave remote controls
+        // passive. NoCollisionConstraint filters apply in either mode.
+        if !explicit_call && cls != "NoCollisionConstraint" {
+            let w = ctx.borrow();
+            if w.nodes.server_owned(id) == Some(true) && w.nodes.local_revision(id).unwrap_or(0) == 0 {
+                continue;
+            }
+        }
         if MOVER_CLASSES.contains(&cls) {
-            let (server_owned, local_rev) = {
-                let w = ctx.borrow();
-                (
-                    w.nodes.server_owned(id) == Some(true),
-                    w.nodes.local_revision(id).unwrap_or(0),
-                )
-            };
-            if !(server_owned && local_rev == 0) {
-                if let Some((target_part, spec)) = build_mover_spec(ctx, id, cls, |p| root_set.contains_key(p)) {
-                    has_positions |= matches!(spec, MoverSpec::BodyPosition(_));
-                    has_drives |= has_positions || matches!(spec, MoverSpec::BodyVelocity { .. }
-                        | MoverSpec::LinearVelocity(_) | MoverSpec::AngularVelocity(_)
-                        | MoverSpec::AlignPosition(_) | MoverSpec::AlignOrientation(_));
-                    if let Some(drive) = spec.frame() {
-                        drive_references += usize::from(drive.has_reference());
-                        if let Some(other) = drive.reaction_part() {
-                            mech_woken_parts.insert(other.to_owned());
-                        }
+            if let Some((target_part, spec)) = build_mover_spec(ctx, id, cls, |p| root_set.contains_key(p)) {
+                has_positions |= matches!(spec, MoverSpec::BodyPosition(_));
+                has_drives |= has_positions || matches!(spec, MoverSpec::BodyVelocity { .. }
+                    | MoverSpec::LinearVelocity(_) | MoverSpec::AngularVelocity(_)
+                    | MoverSpec::AlignPosition(_) | MoverSpec::AlignOrientation(_));
+                if let Some(drive) = spec.frame() {
+                    drive_references += usize::from(drive.has_reference());
+                    if let Some(other) = drive.reaction_part() {
+                        mech_woken_parts.insert(other.to_owned());
                     }
-                    movers_by_part.entry(target_part).or_default().push(spec);
                 }
+                movers_by_part.entry(target_part).or_default().push(spec);
             }
         } else if cls == "NoCollisionConstraint" {
             add_exclusion(ctx, id, &mut no_collide.pairs);
         } else if MECHANICAL_CONSTRAINT_CLASSES.contains(&cls) {
-            let (server_owned, local_rev) = {
-                let w = ctx.borrow();
-                (
-                    w.nodes.server_owned(id) == Some(true),
-                    w.nodes.local_revision(id).unwrap_or(0),
-                )
-            };
-            if !(server_owned && local_rev == 0) && read_bool(ctx, id, "Enabled") != Some(false) {
+            if read_bool(ctx, id, "Enabled") != Some(false) {
                 let Some(joint) = JointInputs::read(ctx, id, cls, &scan) else { continue };
                 if !full_gravity && mechanical_constraint_wants_wake(
                     ctx, id, cls, &joint.att0, &joint.att1,
