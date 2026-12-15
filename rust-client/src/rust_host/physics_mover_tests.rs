@@ -693,6 +693,48 @@ fn spinning_box_keeps_yaw_while_picking_up_floor_pitch() {
 }
 
 #[test]
+fn welded_cylinder_supports_follow_pitch_and_member_restitution() {
+    run(r#"
+        for _,mode in {"side","cap","mixed"} do
+            for _,sign in {-1,1} do
+                local floor,a,b=body(0),body(0),body(0)
+                floor.Size=v(10,2,10)
+                floor.Position=v(0,48,0)
+                floor.CanCollide,floor.Anchored=true,true
+                floor.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                for side,part in {[-1]=a,[1]=b} do
+                    part.Position=v(side*1.5,50.125,0)
+                    if mode=="mixed" and side==1 then
+                        part.Size=v(1,2,1)
+                    else
+                        part.Shape=Enum.PartType.Cylinder
+                        part.Size=if mode=="side" then v(1,2,2) else v(2,1,1)
+                        if mode~="side" then part.CFrame=part.CFrame*CFrame.Angles(0,0,math.pi/2) end
+                    end
+                    part.RootPriority=side*sign
+                    part.CanCollide=true
+                    part.CustomPhysicalProperties=PhysicalProperties.new(1,0,
+                        if mode=="mixed" then .5 elseif side==sign then 1 else 0)
+                end
+                local weld=Instance.new("WeldConstraint",a)
+                weld.Part0,weld.Part1=a,b
+                if mode=="mixed" then floor.AssemblyAngularVelocity=v(2,0,0) end
+                a.AssemblyLinearVelocity=v(0,-15,0)
+                step()
+                if mode=="mixed" then
+                    near(a.AssemblyLinearVelocity,v(0,7.5,0),"mixed lift")
+                    near(b.AssemblyAngularVelocity,v(3,0,0),"mixed pitch")
+                else
+                    near(a.AssemblyLinearVelocity,v(0,8.75,0),mode.." lift")
+                    near(b.AssemblyAngularVelocity,v(0,0,sign*2.5),mode.." pitch")
+                end
+                for _,part in {floor,a,b} do part:Destroy() end
+            end
+        end
+    "#)
+}
+
+#[test]
 fn cylinder_cap_transfers_two_axis_tilt_on_clipped_faces() {
     run(r#"
         for _,rot in {CFrame.identity,CFrame.Angles(.31,.45,.76),CFrame.Angles(math.pi,0,0)} do

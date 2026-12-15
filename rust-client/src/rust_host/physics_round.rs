@@ -1933,7 +1933,13 @@ fn solve_face(
         vertices.push(Vertex { mu, surface, arm, spin, normal_gain, tangent_gain, impulse: [0.; 3] });
     }
     let mut angular = mul_mat_vec(&local, body.ang_vel);
-    for _ in 0..64 {
+    // Multiple clipped caps can load opposite edges of the assembly.
+    // Keep the early exit for balanced contacts, but allow the pressure
+    // to migrate between adjacent rim samples before ending the solve.
+    let iterations = if body.compound() && vertices.len() > 8
+        && vertices.iter().any(|v| (v.surface[1] - vertices[0].surface[1]).abs() > 1e-7)
+    { 192 } else { 64 };
+    for _ in 0..iterations {
         let mut largest = 0_f64;
         for v in &mut vertices {
             let old = v.impulse;
@@ -2369,10 +2375,15 @@ fn cylinder_patch_impulse(
     surfaces: &[SurfaceProps], first: Patch, ties: &[Patch],
 ) -> Option<f64> {
     let n = normalize3(first.2.normal);
-    let axis = normalize3([body.rot[0], body.rot[3], body.rot[6]]);
+    // Sweep ordinals count collidable members only. Map once so a
+    // non-colliding root cannot supply another member's pose or material.
+    let members: Vec<_> = body.members.iter().enumerate()
+        .filter_map(|(i,m)| m.can_collide.then_some(i)).collect();
+    let member = |ordinal: usize| if body.compound() { members.get(ordinal).copied() } else { Some(0) };
+    let piece = precise::piece(body, member(first.0)?);
+    let axis = normalize3([piece.rotation[0], piece.rotation[3], piece.rotation[6]]);
     let cap = first.2.area > 0.;
     let seed = if cap {
-        if len3(cross3(axis, n)) > 2e-6 { return None; }
         if n[0].abs() < 0.8 { [1.,0.,0.] } else { [0.,0.,1.] }
     } else {
         if dot3(axis, n).abs() > 2e-6 { return None; }
@@ -2384,17 +2395,27 @@ fn cylinder_patch_impulse(
     let linear = mul_mat_vec(&local, body.lin_vel);
     let center = body.center();
     let tilting = |w| if cap { len3(cross3(n, w)) >= 1e-8 } else { dot3(z, w).abs() >= 1e-8 };
-    let moving = tilting(body.ang_vel);
+    let moving = tilting(body.ang_vel) || (body.compound() && !ties.is_empty()
+        && len3(cross3(n, body.ang_vel)) >= 1e-8);
     let mut contacts = Vec::new();
     let mut restitution = 0_f64;
-    for &(_, index, face) in std::iter::once(&first).chain(ties) {
+    for &(ordinal, index, face) in std::iter::once(&first).chain(ties) {
         if (face.area > 0.) != cap || (!cap && face.length <= 1e-7) { return None; }
         let col = colliders.get(index);
         let motion = summaries::Motion::fixed(ctx, col);
         if ties.is_empty() && !moving && !tilting(motion.angular) {
             return None;
         }
-        let (mu, bounce) = combine_surface_props(body.surface, col.surface(surfaces));
+        let i = member(ordinal)?;
+        let part = precise::piece(body, i);
+        let material = if body.compound() {
+            let id = &body.members[i].id;
+            if body.local_geometry(ctx, id).is_some() { return None; }
+            read_surface_props(ctx, id)
+        } else {
+            body.surface
+        };
+        let (mu, bounce) = combine_surface_props(material, col.surface(surfaces));
         let mut add = |point| {
             let arm = sub3(point, center);
             let mut target = mul_mat_vec(&local, motion.at(point));
@@ -2407,11 +2428,25 @@ fn cylinder_patch_impulse(
         if cap {
             if col.shape & precise::MESH != 0 { return None; }
             let tile = precise::posed(ctx, &col.id, col.shape, col.bounds)?;
-            let half = body.collision_half();
-            poly::cap_boundary(body.pos, half[1].min(half[2]), face, &tile, x, z, add)?;
+            match part.shape {
+                2 => {
+                    let axis = [part.rotation[0], part.rotation[3], part.rotation[6]];
+                    if len3(cross3(axis, n)) > 2e-6 { return None; }
+                    let radius = part.size[1].min(part.size[2]) * 0.5;
+                    poly::cap_boundary(part.position, radius, face, &tile, x, z, add)?;
+                }
+                1 if tile.shape == 1 => {
+                    if !box_contact::face_points(center, n, &part, &tile,
+                        |arm| add(add3(center, arm))) { return None; }
+                }
+                _ => return None,
+            }
         } else {
+            if part.shape != 2 { return None; }
+            let axis = normalize3([part.rotation[0], part.rotation[3], part.rotation[6]]);
+            if dot3(axis, n).abs() > 2e-6 { return None; }
             for sign in [-0.5, 0.5] {
-                add(add3(face.point, scale3(x, sign * face.length)));
+                add(add3(face.point, scale3(axis, sign * face.length)));
             }
         }
     }
@@ -2440,7 +2475,8 @@ pub(super) fn fixed_impulse(
     first: Patch,
     ties: &[Patch],
 ) -> f64 {
-    if body.shape == 2 && !body.compound() && (first.2.length > 1e-7 || first.2.area > 0.)
+    if (first.2.length > 1e-7 || first.2.area > 0.)
+        && (body.shape == 2 || body.members.iter().any(|m| m.can_collide && m.shape == 2))
         && !body.horizontal_drive && body.local_mesh.is_none() && body.humanoid_id.is_none()
     {
         if let Some(e) = cylinder_patch_impulse(ctx, body, colliders, surfaces, first, ties) {
