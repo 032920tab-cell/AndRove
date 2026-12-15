@@ -1627,6 +1627,7 @@ pub(super) fn advance(
         let mut selected: Option<(usize, summaries::Face, f64)> = None;
         let mut struck = 0;
         let mut ties = Vec::new();
+        let mut paired_depth = 0.;
         for (ordinal, (member, touch, part, area)) in solids(body).enumerate() {
             let bounds = area.swept(path);
             let excluded = ignore.get(member);
@@ -1666,9 +1667,11 @@ pub(super) fn advance(
                 // Adjacent coplanar tiles form a single support patch. Taking
                 // just one tile's centroid tips a balanced crate at a seam.
                 if let Some((_, mut patch, previous_depth)) = selected {
-                    if ball && !closer && depth.max(previous_depth) <= margin
+                    if ball && !closer && (depth.max(previous_depth) <= margin
+                        || (d == 0. && best == 0. && ties.is_empty()))
                         && dot3(patch.normal, face.normal).abs() < 1. - 1e-6
                     {
+                        paired_depth = depth;
                         ties.push((ordinal, index, face));
                         best = best.min(d);
                         continue;
@@ -1715,7 +1718,20 @@ pub(super) fn advance(
                 spin::record(body, end - remaining, elapsed, true);
             }
         }
-        body.pos = add3(add3(body.pos, scale3(dir, best)), scale3(n, depth));
+        body.pos = add3(body.pos, scale3(dir, best));
+        let mut correction = scale3(n, depth);
+        if ball && best == 0. && ties.len() == 1 && depth.max(paired_depth) > 1e-7 {
+            let other = ties[0].2;
+            let a = normalize3(n);
+            let b = normalize3(other.normal);
+            if let Some((u, v)) = paired_loads(dot3(a, b), depth, paired_depth) {
+                let shift = add3(scale3(a, u), scale3(b, v));
+                // Near-opposed planes may intersect far outside the
+                // local track. Don't teleport across unchecked scenery.
+                if len3(shift) <= radius(body) { correction = shift; }
+            }
+        }
+        body.pos = add3(body.pos, correction);
         if ball && elapsed > 0. {
             integrate_rotation(body, elapsed);
         }
@@ -1792,6 +1808,20 @@ pub(super) fn advance(
 
 type Patch = (usize, usize, summaries::Face);
 
+// Minimum correction satisfying both normal constraints. A negative
+// multiplier would pull toward a wall, so release that constraint.
+fn paired_loads(c: f64, da: f64, db: f64) -> Option<(f64, f64)> {
+    let det = 1. - c*c;
+    if det <= 1e-10 { return None; }
+    Some(if da <= c * db.max(0.) {
+        (0., db.max(0.))
+    } else if db <= c * da.max(0.) {
+        (da.max(0.), 0.)
+    } else {
+        ((da - c*db) / det, (db - c*da) / det)
+    })
+}
+
 // Sample all closing speeds before applying any impulse. Sequential
 // reflections otherwise kick a centered ball sideways in a V-shaped track.
 fn ball_corner(
@@ -1825,17 +1855,10 @@ fn ball_corner(
     let mut iterations = 96;
     if let [a, b] = rows {
         let c = dot3(a.0, b.0);
-        let det = 1. - c*c;
-        if det > 1e-10 {
-            let da = a.3 - dot3(body.lin_vel, a.0);
-            let db = b.3 - dot3(body.lin_vel, b.0);
-            (a.5, b.5) = if da <= c * db.max(0.) {
-                (0., db.max(0.))
-            } else if db <= c * da.max(0.) {
-                (da.max(0.), 0.)
-            } else {
-                ((da - c*db) / det, (db - c*da) / det)
-            };
+        let da = a.3 - dot3(body.lin_vel, a.0);
+        let db = b.3 - dot3(body.lin_vel, b.0);
+        if let Some(loads) = paired_loads(c, da, db) {
+            (a.5, b.5) = loads;
             body.lin_vel = add3(body.lin_vel, add3(scale3(a.0, a.5), scale3(b.0, b.5)));
             if a.2 == 0. && b.2 == 0. { iterations = 0; }
         }

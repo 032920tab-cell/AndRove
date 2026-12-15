@@ -1586,6 +1586,30 @@ fn ball_rolls_without_slipping_on_both_faces_of_a_trough() {
 }
 
 #[test]
+fn embedded_ball_recovers_both_track_planes_without_losing_travel() {
+    run(r#"
+        for _,angle in {30,60,85} do
+            for _,sign in {-1,1} do
+                local ball,left,right=body(0),body(0),body(0)
+                for i,part in {left,right} do
+                    part.Anchored,part.CanCollide=true,true
+                    part.Size=v(20,2,20)
+                    part.CFrame=CFrame.new(0,8,0)*CFrame.Angles(0,0,math.rad(angle*sign*(2*i-3)))*CFrame.new(0,-2,0)
+                end
+                ball.Shape=Enum.PartType.Ball
+                ball.CanCollide=true
+                ball.Position=v(.002,7.9,0)
+                ball.AssemblyLinearVelocity=v(0,-3,6)
+                workspace:StepPhysics(1/60,{ball})
+                near(ball.Position,v(0,8,.1),"embedded track "..angle)
+                near(ball.AssemblyLinearVelocity,v(0,0,6),"embedded velocity")
+                for _,part in {ball,left,right} do part:Destroy() end
+            end
+        end
+    "#)
+}
+
+#[test]
 fn glancing_trough_impact_releases_the_unloaded_wall() {
     run(r#"
         for _,sign in {-1,1} do
