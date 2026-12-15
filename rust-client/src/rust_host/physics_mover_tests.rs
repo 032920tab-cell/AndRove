@@ -4388,6 +4388,59 @@ fn welded_supports_wake_free_animation_and_distance_loads_in_both_orders() {
 }
 
 #[test]
+fn pinned_movers_and_conveyor_motion_wait_for_release_without_stepping() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=0
+        local v=Vector3.new
+        cases={}
+        for _,class in {"BodyForce","VectorForce","Torque","LinearVelocity","conveyor"} do
+            local base=Instance.new("Part",workspace)
+            base.Anchored=true
+            base.Position=v(0,50,#cases*10)
+            local tip=Instance.new("Part",workspace)
+            tip.CanCollide=false
+            tip.Position=base.Position+v(4,0,0)
+            local weld=Instance.new("WeldConstraint",workspace)
+            weld.Part0,weld.Part1=base,tip
+            local drive
+            if class=="conveyor" then
+                base.AssemblyLinearVelocity=v(5,0,0)
+            else
+                drive=Instance.new(class,tip)
+                if class~="BodyForce" then drive.Attachment0=Instance.new("Attachment",tip) end
+                if class=="Torque" then drive.Torque=v(60,0,0)
+                elseif class=="LinearVelocity" then drive.VectorVelocity=v(4,0,0)
+                else drive.Force=v(60,0,0) end
+            end
+            table.insert(cases,{base,tip,weld,class,drive})
+        end
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+    lua.load(r#"
+        for _,row in cases do
+            local base,tip,weld,class,drive=unpack(row)
+            assert(tip.Position.X==4,class)
+            if class=="conveyor" then assert(tip.AssemblyLinearVelocity.X==5)
+            elseif class=="VectorForce" then drive.Force=Vector3.new(120,0,0) end
+        end
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+    assert_eq!(ensure_state(&lua).borrow().runs, 0);
+    lua.load("for _,row in cases do row[3].Enabled=false end").exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+    lua.load(r#"
+        for _,row in cases do
+            local base,tip,weld,class,drive=unpack(row)
+            assert(base.Position.X==0)
+            if class=="Torque" then assert(tip.AssemblyAngularVelocity.X>0)
+            else assert(tip.AssemblyLinearVelocity.X>0,class) end
+            if class=="VectorForce" then assert(drive:GetDebugAppliedForce(0).X==120) end
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn welded_fixed_endpoints_stay_idle_until_the_weld_is_disabled() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

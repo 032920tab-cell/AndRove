@@ -1517,7 +1517,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         live_excluded_char.as_ref().and_then(|e| e.root_id.as_deref()));
     air::wake(ctx, &mut state_rc.borrow_mut(), &workspace_id,
         live_excluded_char.as_ref().and_then(|e| e.root_id.as_deref()));
-    harvest_activity(
+    let mut pins = harvest_activity(
         ctx,
         &mut state_rc.borrow_mut(),
         &workspace_id,
@@ -1561,7 +1561,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
             || st.active_roots.iter().any(|id| {
                 live_excluded_char.as_ref().and_then(|c| c.root_id.as_ref()) != Some(id)
                     && in_world_root(&w, id, &workspace_id)
-                    && read_bool(ctx, id, "Anchored") != Some(true)
+                    && pins.free(ctx, id)
             })
             || st.active_humanoids.keys().any(|id| {
                 live_excluded_char.as_ref().and_then(|c| c.humanoid_id.as_ref()) != Some(id)
@@ -1570,6 +1570,8 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         st.paused_activity = !run && !(st.active_roots.is_empty() && st.active_humanoids.is_empty());
         run
     };
+    // Release shared scene/graph handles before updating either cache.
+    drop(pins);
     if !should_run {
         state_rc.borrow_mut().workspace_time += elapsed.min(MAX_AUTO_DT);
         return controller::publish(lua, ctx, &workspace_id, false);
@@ -1854,7 +1856,7 @@ fn harvest_activity(
     node_count: usize,
     mutations_stamp: (usize, usize),
     dt: f64,
-) {
+) -> WakePins {
     let excluded_root = excluded.and_then(|e| e.root_id.as_deref());
     let excluded_hum = excluded.and_then(|e| e.humanoid_id.as_deref());
     observe_commands(ctx, state, excluded);
@@ -1871,24 +1873,27 @@ fn harvest_activity(
         }
     }
     let mover_ids = ctx.borrow().nodes.class_ids_unordered(MOVER_CLASSES);
-    for mover_id in mover_ids {
-        if let Some(part_id) = active_mover_target_part(ctx, &mover_id, workspace_id) {
-            if excluded_root != Some(part_id.as_str()) {
-                state.active_roots.insert(part_id);
-            }
-        }
-    }
     let constraint_ids = ctx
         .borrow()
         .nodes
         .class_ids_unordered(MECHANICAL_CONSTRAINT_CLASSES);
     state.idle_support_dt = None;
     let mut pins = WakePins::default();
-    if !constraint_ids.is_empty() {
-        pins.cached = state.scan.as_deref().zip(state.scene.as_deref()).filter(|(scan, scene)| {
-            scan.root.as_ref() == workspace_id && scene.topology.get() == joint_graph::Graph::topology_mark(ctx)
-                && scan.current(&ctx.borrow())
-        });
+    // current() advances the header cursor. Leave edits for refresh_sleepers
+    // to classify before it decides whether resting contacts need a pass.
+    if let Some((scan, scene)) = state.scan.as_ref().zip(state.scene.as_ref()).filter(|(scan, scene)| {
+        scan.root.as_ref() == workspace_id && scan.stamp.get().1 == ctx.borrow().nodes.header_epoch()
+            && scene.topology.get() == joint_graph::Graph::topology_mark(ctx)
+            && scan.current(&ctx.borrow())
+    }) {
+        pins.cached = Some((scan.clone(), scene.clone()));
+    }
+    for mover_id in mover_ids {
+        if let Some(part_id) = active_mover_target_part(ctx, &mover_id, workspace_id, &mut pins) {
+            if excluded_root != Some(part_id.as_str()) {
+                state.active_roots.insert(part_id);
+            }
+        }
     }
     for cid in constraint_ids {
         if let Some(parts) = active_mechanical_constraint_parts(ctx, &cid, workspace_id, dt, &mut state.idle_support_dt, &mut pins) {
@@ -1954,6 +1959,7 @@ fn harvest_activity(
     state.idle_topology_revision = topology_rev;
     state.idle_node_count = node_count;
     state.last_mutations_stamp = mutations_stamp;
+    pins
 }
 
 fn apply_humanoid_intent(
@@ -2105,6 +2111,7 @@ fn active_mover_target_part(
     ctx: &world::WorldRef,
     mover_id: &str,
     world_root_id: &str,
+    pins: &mut WakePins,
 ) -> Option<String> {
     let (class, server_mover, mover_local_rev) = {
         let w = ctx.borrow();
@@ -2137,7 +2144,7 @@ fn active_mover_target_part(
     {
         return None;
     }
-    if read_bool(ctx, &part_id, "Anchored").unwrap_or(true) {
+    if !pins.free(ctx, &part_id) {
         return None;
     }
     build_mover_spec(ctx, mover_id, &class, |part| {
@@ -2149,18 +2156,18 @@ fn active_mover_target_part(
 // Wake selection runs before scene sampling. Reuse the solver's pin list
 // when possible; after rewiring, visit only queried rigid components.
 #[derive(Default)]
-struct WakePins<'a> {
-    cached: Option<(&'a WorkspaceScan, &'a Scene)>,
+struct WakePins {
+    cached: Option<(Rc<WorkspaceScan>, Rc<Scene>)>,
     graph: std::cell::OnceCell<Option<Rc<joint_graph::Graph>>>,
     components: HashMap<String, bool, foldhash::fast::RandomState>,
 }
 
-impl WakePins<'_> {
+impl WakePins {
     fn free(&mut self, ctx: &world::WorldRef, id: &str) -> bool {
         if read_bool(ctx, id, "Anchored") != Some(false) {
             return false;
         }
-        if let Some((scan, scene)) = self.cached {
+        if let Some((scan, scene)) = &self.cached {
             if let Some(index) = scan.set.get(id) {
                 return scene.pinned.binary_search(index).is_err();
             }
@@ -2188,7 +2195,7 @@ fn active_mechanical_constraint_parts(
     world_root_id: &str,
     dt: f64,
     idle_support_dt: &mut Option<f64>,
-    pins: &mut WakePins<'_>,
+    pins: &mut WakePins,
 ) -> Option<[Option<String>; 2]> {
     let (class, server_owned, local_rev) = {
         let w = ctx.borrow();
