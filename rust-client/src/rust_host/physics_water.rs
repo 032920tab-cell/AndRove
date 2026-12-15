@@ -36,6 +36,7 @@ fn extents(shape: u8, rot: &[f64; 9], half: [f64; 3]) -> [f64; 3] {
 pub(super) fn immersion(
     ctx: &world::WorldRef,
     terrain: &str,
+    id: &str,
     shape: u8,
     pos: [f64; 3],
     rot: &[f64; 9],
@@ -48,6 +49,12 @@ pub(super) fn immersion(
     let mut wet = water::sample_bounds(ctx, terrain, bounds.min, bounds.max, sensor,
         sphere.then_some((pos, half[0])));
     if sensor || wet.fraction <= 0. { return wet; }
+    if shape == 1 && (wet.fraction >= 1. || flat_surface(&wet, pos, ext[1]))
+        && geometry::assembly_inertia::is_mesh(ctx, id)
+        && wedge::mesh(ctx, id, &mut wet, pos, rot, half, ext[1]).is_some()
+    {
+        return wet;
+    }
     if matches!(shape, 3 | 4) {
         if wet.fraction >= 1. || flat_surface(&wet, pos, ext[1]) {
             wedge::apply(&mut wet, shape, pos, rot, half, ext[1]);
@@ -66,7 +73,7 @@ pub(super) fn probe_part(ctx: &world::WorldRef, terrain: &str, id: &str, sensor:
     let (pos, rot) = read_part_frame(ctx, id)?;
     let half = scale3(read_part_size(ctx, id)?, 0.5);
     let shape = geometry::simulation_shape(&ctx.borrow(), id);
-    Some(immersion(ctx, terrain, shape, pos, &rot, half, sensor))
+    Some(immersion(ctx, terrain, id, shape, pos, &rot, half, sensor))
 }
 
 // At a flat waterline the wet box occupies exactly its lowest f layers.
@@ -402,7 +409,7 @@ impl<'a> Water<'a> {
                 } else {
                     compose_frame(body.pos, body.rot, *part.rel_pos, *part.rel_rot)
                 };
-                let wet = immersion(ctx, self.terrain, part.shape, pos, &rot, part.half_size, false);
+                let wet = immersion(ctx, self.terrain, part.id, part.shape, pos, &rot, part.half_size, false);
                 if wet.fraction <= 0. {
                     continue;
                 }
@@ -420,9 +427,10 @@ impl<'a> Water<'a> {
                 moment = add3(moment, scale3(sub3(wet.center, center), volume));
             }
             if displaced > 0. && displaced.is_finite() {
-                // A free stationary wedge can lack an inertia tensor. Shift
+                // A stationary wedge or mesh can lack an inertia tensor. Shift
                 // the moment to its mass center only once it displaces water.
-                if matches!(body.shape, 3 | 4) && body.inertia.is_none() {
+                if body.inertia.is_none() && (matches!(body.shape, 3 | 4)
+                    || geometry::assembly_inertia::is_mesh(ctx, &body.root_id)) {
                     body.ensure_inertia(ctx);
                     moment = add3(moment, scale3(sub3(center, body.center()), displaced));
                 }
@@ -545,7 +553,7 @@ pub(super) fn wake(
             }
         }
         let shape = geometry::simulation_shape(&w, id);
-        if immersion(ctx, tid, shape, pos, &rot, half, false).fraction > 0. {
+        if immersion(ctx, tid, id, shape, pos, &rot, half, false).fraction > 0. {
             state.active_roots.insert(id.to_owned());
         }
     };

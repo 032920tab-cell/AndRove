@@ -402,7 +402,7 @@ fn vector3(value: &Json) -> Option<[f64; 3]> {
     Some(out)
 }
 /// A TriangleMeshPart's centre of mass from its mesh geometry, if it has some.
-pub(super) fn mesh_center(ctx: &WorldRef, id: &str) -> Option<[f64; 3]> {
+pub(in crate::rust_host) fn mesh_center(ctx: &WorldRef, id: &str) -> Option<[f64; 3]> {
     let class = ctx.borrow().nodes.class_name(id)?.to_owned();
     if !is_triangle_mesh(&class) {
         return None;

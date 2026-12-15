@@ -385,7 +385,7 @@ fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
                     }
                     if let Some(t) = &terrain {
                         let shape = geometry::simulation_shape(&ctx.borrow(), &p);
-                        let wet = physics_water::immersion(ctx, t, shape, pos, &rot, half, false);
+                        let wet = physics_water::immersion(ctx, t, &p, shape, pos, &rot, half, false);
                         if wet.fraction > 0. {
                             let force = [
                                 0.,

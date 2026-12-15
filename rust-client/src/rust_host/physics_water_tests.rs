@@ -26,6 +26,58 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn underwater_channel_subtracts_displacement_on_the_cut_side_only() {
+    run(r#"
+        fill()
+        local block=part(0,40,1)
+        block.Size=v(6,6,4)
+        local tool=part(1,38.5,1)
+        tool.Size=v(2,2,6)
+        local cut=game:GetService("GeometryService"):SubtractAsync(block,{tool})[1]
+        block:Destroy()
+        tool:Destroy()
+        cut.Parent=workspace
+        local s=Instance.new("FluidForceSensor",cut)
+        local g=workspace.Gravity
+        near(s.BuoyancyForce.Y,56*g,.01)
+        near(s.BuoyancyTorque.Z,(-16+56/8)*g,.01)
+        cut.CFrame=cf(0,40,0)*CFrame.Angles(math.pi,0,0)
+        near(s.BuoyancyForce.Y,72*g,.01)
+        near(s.BuoyancyTorque.Z,72/8*g,.01)
+    "#)
+}
+
+#[test]
+fn closed_mesh_waterline_tracks_rotation_and_center_of_lift() {
+    run(r#"
+        fill()
+        local assets=game:GetService("AssetService")
+        local m=assets:CreateEditableMesh()
+        local a,b,c,d=m:AddVertex(Vector3.zero),m:AddVertex(v(2,0,0)),m:AddVertex(v(0,2,0)),m:AddVertex(v(0,0,2))
+        m:AddTriangle(a,c,b);m:AddTriangle(a,b,d);m:AddTriangle(a,d,c);m:AddTriangle(b,c,d)
+        local mesh=assets:CreateMeshPartAsync(Content.fromObject(m))
+        mesh.Parent=workspace
+        mesh.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+        mesh.CFrame=cf(0,40,0)
+        local s=Instance.new("FluidForceSensor",mesh)
+        local weight=mesh.Mass*workspace.Gravity
+        near(s.BuoyancyForce.Y,weight*7/8,.01)
+        near(s.BuoyancyTorque.Z,weight/32,.01)
+        near(s.BuoyancyTorque.X,-weight/32,.01)
+        mesh.CFrame=cf(0,40,0)*CFrame.Angles(0,0,math.pi)
+        near(s.BuoyancyForce.Y,weight/8,.01)
+        mesh.CFrame=cf(0,24,0)
+        near(s.BuoyancyTorque.Magnitude,0,.01)
+        workspace:StepPhysics(.1,{mesh})
+        near(mesh.AssemblyAngularVelocity.Magnitude,0)
+        near(mesh.AssemblyLinearVelocity.Magnitude,0)
+        mesh.CFrame=cf(0,40,0)
+        workspace:StepPhysics(1/240,{mesh})
+        assert(mesh.AssemblyAngularVelocity.Z>0 and mesh.AssemblyAngularVelocity.X<0)
+    "#)
+}
+
+#[test]
 fn fluid_sensor_uses_the_solver_displacement_and_center() {
     run(r#"
         fill()

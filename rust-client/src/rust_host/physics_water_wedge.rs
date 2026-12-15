@@ -66,6 +66,58 @@ impl Cut {
     }
 }
 
+// Closed baked surfaces are oriented. Signed tetrahedra subtract cavities
+// and the regions outside concave faces even when the origin is not inside.
+pub(super) fn mesh(
+    ctx: &world::WorldRef, id: &str, wet: &mut water::Immersion,
+    pos: V, rot: &[f64; 9], half: V, extent: f64,
+) -> Option<()> {
+    if wet.fraction >= 1. {
+        let center = geometry::part_mass_properties::mesh_center(ctx, id)?;
+        wet.center = add3(pos, mul_mat_vec(rot, center));
+        return Some(());
+    }
+    let w = ctx.borrow();
+    let data = world::local_data(&w, id)?;
+    let get = |key| data.local_overrides.get(key).or_else(|| data.properties.get(key));
+    get("__MeshCovariance")?.as_array()?;
+    let geo = get("CollisionGeometry")?;
+    if geo["local_scaled"] != true { return None; }
+    let vertices = geo["vertices"].as_array()?;
+    let triangles = geo["triangles"].as_array()?;
+    let vertex = |index: &Json| -> Option<V> {
+        let v = vertices.get(index.as_u64()? as usize)?;
+        Some(mul_mat_vec(rot, [
+            v[0].as_f64()? * 2. * half[0],
+            v[1].as_f64()? * 2. * half[1],
+            v[2].as_f64()? * 2. * half[2],
+        ]))
+    };
+    let level = (2. * wet.fraction - 1.) * extent;
+    let mut total = 0.;
+    let mut cut = Cut::default();
+    for tri in triangles {
+        let (a,b,c) = (vertex(&tri[0])?, vertex(&tri[1])?, vertex(&tri[2])?);
+        let dv = dot3(a, cross3(b,c)) / 6.;
+        if dv == 0. { continue; }
+        total += dv;
+        let mut piece = Cut::default();
+        piece.clip([[0.;3], a,b,c], level);
+        let sign = dv.signum();
+        cut.volume += sign * piece.volume;
+        cut.area += sign * piece.area;
+        cut.moment = add3(cut.moment, scale3(piece.moment, sign));
+    }
+    if !total.is_finite() || total == 0. { return None; }
+    let fraction = cut.volume / total;
+    wet.fraction = if fraction < 1e-12 { 0. } else { fraction.min(1.) };
+    wet.gradient = (cut.area / total).max(0.);
+    if wet.fraction > 0. {
+        wet.center = add3(pos, scale3(cut.moment, cut.volume.recip()));
+    }
+    Some(())
+}
+
 pub(super) fn apply(
     wet: &mut water::Immersion,
     shape: u8,
