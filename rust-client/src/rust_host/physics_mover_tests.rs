@@ -187,6 +187,37 @@ fn tilted_ballast_couples_rebound_roll_to_yaw() {
 }
 
 #[test]
+fn pitching_floor_transfers_normal_speed_across_the_contact_face() {
+    run(r#"
+        for _,angle in {0,.42} do
+            local rot=CFrame.Angles(0,angle,0)
+            for _,width in {1.5,8} do
+                for _,rate in {-3,3} do
+                    local floor,cube=body(0),body(0)
+                    floor.Anchored,floor.CanCollide=true,true
+                    floor.Size=v(width,2,8)
+                    floor.CFrame=rot*CFrame.new(0,48,0)
+                    floor.AssemblyAngularVelocity=rot*v(0,0,rate)
+                    cube.CanCollide=true
+                    cube.CFrame=rot*CFrame.new(0,50.125,0)
+                    for _,part in {floor,cube} do
+                        part.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                    end
+                    cube.AssemblyLinearVelocity=v(0,-15,0)
+                    step()
+                    -- At each x the separating speed is .5*(15+rate*x)
+                    -- relative to the floor, whose own speed is rate*x.
+                    near(cube.AssemblyLinearVelocity,v(0,7.5,0),"pitch lift")
+                    near(cube.AssemblyAngularVelocity,rot*v(0,0,1.5*rate),"pitch spin")
+                    cube:Destroy()
+                    floor:Destroy()
+                end
+            end
+        end
+    "#)
+}
+
+#[test]
 fn lifting_rails_use_relative_approach_at_each_contact() {
     run(r#"
         for _,angle in {0,.42} do

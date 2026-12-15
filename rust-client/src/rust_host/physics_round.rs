@@ -1746,7 +1746,7 @@ pub(super) fn box_support(
         if h <= 0. || (height > 0. && (h - height).abs() > 1e-6) { return None; }
         let motion = summaries::Motion::fixed(ctx, floor);
         let belt = motion.at(tile.position);
-        if motion.angular[0] != 0. || motion.angular[2] != 0. { return None; }
+        let pitching = motion.angular[0] != 0. || motion.angular[2] != 0.;
         let props = if body.compound() {
             read_surface_props(ctx, &body.members[member].id)
         } else {
@@ -1757,11 +1757,14 @@ pub(super) fn box_support(
         // not at the center. Give each patch its own normal target.
         // Compute separation relative to this belt, then return to
         // world space. The anchored geometry itself never recedes.
-        let approach = (load + belt[1]).max(0.);
-        let rebound = (belt[1] + approach * contact_restitution(approach, bounce)).max(0.);
+        let separation = |speed: f64| {
+            let approach = (load + speed).max(0.);
+            (speed + approach * contact_restitution(approach, bounce)).max(0.)
+        };
+        let rebound = separation(belt[1]);
         // Frictionless patches cannot transmit belt translation or yaw.
-        let moving = mu > 0. && (belt[0] != 0. || belt[2] != 0. || motion.angular[1] != 0.);
-        let targeted = moving || rebound > 0.;
+        let moving = mu > 0. && (belt[0] != 0. || belt[2] != 0. || motion.angular != [0.; 3]);
+        let targeted = pitching || moving || rebound > 0.;
         if let Some(previous) = friction {
             if (previous != mu || targeted) && contacts.is_empty() {
                 contacts.extend(points.iter().map(|&p| (p, previous, [0.; 3])));
@@ -1775,8 +1778,9 @@ pub(super) fn box_support(
         if targeted || !contacts.is_empty() {
             let origin = sub3(body.center(), [0., h, 0.]);
             contacts.extend(points[start..].iter().map(|&p| {
-                let mut target = if moving { motion.at(add3(origin, p)) } else { [0.; 3] };
-                target[1] = rebound;
+                let velocity = if moving || pitching { motion.at(add3(origin, p)) } else { [0.; 3] };
+                let mut target = if moving { velocity } else { [0.; 3] };
+                target[1] = if pitching { separation(velocity[1]) } else { rebound };
                 (p, mu, target)
             }));
         }
@@ -1989,7 +1993,9 @@ fn vertical_box_support(
             };
             let half = body.collision_half();
             if first.2.area >= 4. * half[(k + 1) % 3] * half[(k + 2) % 3] {
-                return None;
+                let floor = colliders.get(first.1);
+                let spin = read_vec3_prop(ctx, &floor.id, "AssemblyAngularVelocity").unwrap_or_default();
+                if spin[0] == 0. && spin[2] == 0. { return None; }
             }
         }
         let patches = std::iter::once(&first).chain(ties)

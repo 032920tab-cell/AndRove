@@ -4902,6 +4902,17 @@ fn axis_response(
         let (mu, elasticity) = combine_surface_props(material, col.surface(surfaces));
         let motion = summaries::Motion::fixed(ctx, col);
         let surface = motion.at(patch.point);
+        // Even a fully covered face can have unequal normal speeds.
+        // The centroid alone would cancel a pitching platform's torque.
+        if axis == 1 && speed < 0. && hit.ties.is_empty()
+            && (motion.angular[0] != 0. || motion.angular[2] != 0.)
+            && body.ang_vel == [0.; 3] && !body.compound() && body.shape == 1
+            && patch.area >= 4. * body.half_size[0] * body.half_size[2]
+            && round::box_support(ctx, body, colliders, surfaces, -speed,
+                std::iter::once((patch.member, patch.index, patch.area))).is_some()
+        {
+            return body.lin_vel[axis] > 1e-8;
+        }
         let approach = ((speed - surface[axis]) * speed.signum()).max(0.);
         // A low-restitution floor must not bounce forever on the
         // gravitational velocity accumulated in one integration step.
