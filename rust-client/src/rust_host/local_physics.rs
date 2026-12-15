@@ -1256,10 +1256,32 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
     if known && same_hierarchy && changed.is_empty() && wake.is_empty() {
         return rewired;
     }
+    // A newly overlapping fixed part need not be an existing contact or
+    // support. Check only edited bounds, not every collider in the world.
+    let mut nearby = Vec::new();
+    if known && !state.sleeping.is_empty() {
+        for id in &changed {
+            if !w.nodes.is_live(id) || w.nodes.class_name(id) == Some("Terrain")
+                || read_bool(ctx, id, "Anchored") != Some(true)
+                || !in_world_root(&w, id, workspace)
+                || (read_bool(ctx, id, "CanCollide") == Some(false)
+                    && read_bool(ctx, id, "CanTouch") == Some(false))
+            {
+                continue;
+            }
+            if let Some(bounds) = part_world_aabb(ctx, id) {
+                nearby.push(bounds);
+            }
+        }
+    }
+    let mut edits = ContactBlocks::default();
+    edits.rebuild(&nearby, |bounds| *bounds);
     for (root, body) in &state.sleeping {
         if known && !changed.contains(root.as_str()) && !changed.contains(body.support.as_ref())
             && !body.other_supports.as_ref().is_some_and(|ids| ids.iter().any(|id| changed.contains(id)))
             && body.humanoid.as_ref().is_none_or(|id| !changed.contains(id.as_str()))
+            && !edits.nearby_from(&nearby, body.bounds, 0)
+                .any(|(_, bounds)| bounds.overlaps(&body.bounds, TOUCH_MARGIN))
             && (same_hierarchy || (in_world_root(&w, root, workspace)
                 && in_world_root(&w, &body.support, workspace)))
         {
@@ -10292,6 +10314,71 @@ mod tests {
         "#).exec().unwrap();
         pump_frames(&lua,&ctx,&sched,8,1./60.);
         lua.load("assert(math.abs(top.Position.Y-10)<.01)").exec().unwrap();
+    }
+
+    #[test]
+    fn fixed_edits_reach_offset_touch_only_members_of_sleeping_assemblies() {
+        let (lua,ctx,sched) = setup_world(Vec::new());
+        lua.load(r#"
+            local function part(x,y)
+                local p = Instance.new("Part",workspace)
+                p.Size = Vector3.one*2
+                p.Position = Vector3.new(x,y,0)
+                return p
+            end
+            box = part(0,4)
+            probe = part(10,4)
+            probe.CanCollide,probe.Massless = false,true
+            local weld = Instance.new("WeldConstraint",workspace)
+            weld.Part0,weld.Part1 = box,probe
+            target = part(30,1)
+            target.Anchored = true
+            box.AssemblyLinearVelocity = -Vector3.yAxis
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,40,1./60.);
+        assert_eq!(ensure_state(&lua).borrow().sleeping.len(),1);
+        lua.load("target.Position=probe.Position").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,2,1./60.);
+        lua.load(r#"
+            assert(table.find(probe:GetTouchingParts(),target))
+            assert(not table.find(box:GetTouchingParts(),target))
+            assert(math.abs(box.Position.Y-1)<.01)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn sleeping_parts_notice_nearby_sensor_edits_and_ignore_distant_ones() {
+        let (lua,ctx,sched) = setup_world(Vec::new());
+        world::set_engine_property(&ctx,"ws","CollisionGroups",json!("Default^0^1\\Ghost^1^2"),None).unwrap();
+        world::set_engine_property(&ctx,"ws","TouchesUseCollisionGroups",json!(true),None).unwrap();
+        lua.load(r#"
+            sensor=Instance.new("Part",workspace)
+            sensor.Anchored,sensor.CanCollide=true,false
+            sensor.CollisionGroup="Ghost"
+            sensor.Size=Vector3.one*4
+            sensor.Position=Vector3.yAxis
+            box=Instance.new("Part",workspace)
+            box.Size=Vector3.one*2
+            box.Position=Vector3.yAxis*4
+            box.AssemblyLinearVelocity=-Vector3.yAxis
+            events={}
+            sensor.Touched:Connect(function(p) if p==box then table.insert(events,"enter") end end)
+            sensor.TouchEnded:Connect(function(p) if p==box then table.insert(events,"exit") end end)
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,40,1./60.);
+        let state=ensure_state(&lua);
+        assert_eq!(state.borrow().sleeping.len(),1);
+        lua.load("assert(#events==0); sensor.CollisionGroup='Default'").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,2,1./60.);
+        lua.load("assert(#events==1,'sensor missed group change'); sensor.Position=Vector3.xAxis*20").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,2,1./60.);
+        let before=state.borrow().runs;
+        lua.load("sensor.Position=Vector3.xAxis*40").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,2,1./60.);
+        assert_eq!(state.borrow().runs,before);
+        lua.load("sensor.Position=Vector3.yAxis").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,2,1./60.);
+        lua.load("assert(table.concat(events,',')=='enter,exit,enter',table.concat(events,','))").exec().unwrap();
     }
 
     #[test]

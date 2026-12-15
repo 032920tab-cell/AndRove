@@ -997,7 +997,7 @@ impl SleepingGroups {
             if part.id == body.root_id {
                 continue;
             }
-            if part.can_collide {
+            if part.can_collide || part.can_touch {
                 bounds.include(part.relative_box(body.rot).offset(body.pos));
             }
             children.push(part.id.clone());
