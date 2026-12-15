@@ -4426,10 +4426,14 @@ fn get_property_from_entry(
     entry: &world_nodes::NodeEntry,
 ) -> mlua::Result<Json> {
     if matches!(key,
-        "AccountAge" | "FollowUserId" | "HasVerifiedBadge" | "MembershipType" | "HasRobloxSubscription"
+        "AccountAge" | "CharacterAppearanceId" | "FollowUserId" | "HasVerifiedBadge"
+            | "MembershipType" | "HasRobloxSubscription"
     ) && entry.class_name() == "Player" {
         if let Some(value) = session_player_default(world, id, key) {
             return Ok(value);
+        }
+        if key == "CharacterAppearanceId" && matches!(stored_parts(world, id, key), (None, None)) {
+            return get_property_from_entry(world, id, "UserId", entry);
         }
     }
     if key != "Character" || entry.class_name() != "Player" {

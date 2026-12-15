@@ -3026,12 +3026,13 @@ impl SessionPlayer {
                 properties.insert(key.into(), Value::Bool(value));
             }
         }
-        for (key, max) in [
-            ("AccountAge", i32::MAX as u64),
-            ("FollowUserId", 9_007_199_254_740_991),
-            ("MembershipType", 4),
+        for (source, key, max) in [
+            ("AccountAge", "AccountAge", i32::MAX as u64),
+            ("FollowUserId", "FollowUserId", 9_007_199_254_740_991),
+            ("characterAppearanceId", "CharacterAppearanceId", 9_007_199_254_740_991),
+            ("MembershipType", "MembershipType", 4),
         ] {
-            if let Some(value) = fields[key].as_u64().filter(|n| *n <= max) {
+            if let Some(value) = fields[source].as_u64().filter(|n| *n <= max) {
                 properties.insert(key.into(), value.into());
             }
         }
@@ -3245,6 +3246,9 @@ mod tests {
     #[cfg(feature="rust-host")]
     fn session_player_properties_reach_only_the_issued_player() {
         use super::*;
+        for invalid in [json!(-1), json!(1.5), json!("123"), json!(9_007_199_254_740_992_u64)] {
+            assert!(SessionPlayer::from_fields(7, &json!({"characterAppearanceId":invalid})).is_none());
+        }
         let mut snapshot = json!({
             "version":1,"sequence":0,"offline_sandbox":true,"initial_replication_complete":true,
             "services":{"Players":"players","Workspace":"ws"},"local_player":"p",
@@ -3259,9 +3263,10 @@ mod tests {
         install_session_locale(&mut snapshot,session_locale("pt-BR").unwrap());
         SessionPlayer::from_fields(7, &json!({
             "CountryCode":"cA","PartyId":"team","AccountAge":456,"HasVerifiedBadge":true,
-            "HasRobloxSubscription":true,"MembershipType":4,"FollowUserId":8,"Other":"ignored"
+            "HasRobloxSubscription":true,"MembershipType":4,"FollowUserId":8,"Other":"ignored",
+            "characterAppearanceId":9000000002_u64
         })).unwrap().install(&mut snapshot);
-        assert_eq!(snapshot["session_player"]["properties"].as_object().unwrap().len(),5);
+        assert_eq!(snapshot["session_player"]["properties"].as_object().unwrap().len(),6);
         assert_eq!(snapshot["client_api"],json!({"clientSettings":{"RobloxLocaleId":"pt-br"},"region":{"7":"CA"},"initialPartyId":{"7":"team"}}));
         let view = fixture_shared_view(&snapshot);
         compact_snapshot(&mut snapshot, &view).unwrap();
@@ -3271,6 +3276,10 @@ mod tests {
             local p=game:GetService("Players").LocalPlayer
             local guest=game.Players.Guest
             assert(guest.UserId==8 and guest.LocaleId=="en-us")
+            assert(p.UserId==7 and p.CharacterAppearanceId==9000000002)
+            assert(guest.CharacterAppearanceId==guest.UserId)
+            p.CharacterAppearanceId=0
+            assert(p.CharacterAppearanceId==0 and p.UserId==7)
             assert(p.AccountAge==456 and guest.AccountAge==0)
             assert(p.HasVerifiedBadge and not guest.HasVerifiedBadge)
             assert(p.HasRobloxSubscription and not guest.HasRobloxSubscription)
