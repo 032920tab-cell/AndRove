@@ -468,7 +468,6 @@ pub(super) fn install(ctx: &WorldRef) {
                 "MarketplaceService",
                 &[
                     "CanUsersTransferRobuxAsync",
-                    "GetPassOwnershipAsync",
                     "GetRobloxSubscriptionDetailsAsync",
                     "GetSubscriptionProductInfoAsync",
                     "GetUserSubscriptionDetailsAsync",

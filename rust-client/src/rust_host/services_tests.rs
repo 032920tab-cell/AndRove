@@ -2988,12 +2988,14 @@ fn marketplace_service_auto_provisions_ownership_overrides_product_info_pages_an
         -- GamePass ownership: false default, internal VM overrides, and attribute overrides
         assert(mps:UserOwnsGamePassAsync(4242, 100) == false)
         assert(mps:UserOwnsGamePassAsync(4242, 777) == true)
+        assert(mps:GetPassOwnershipAsync(plr, 777).IsOwned == true)
         assert(mps:UserOwnsGamePassAsync(9999, 777) == false)
         assert(mps:UserOwnsGamePassAsync(9999, 888) == true)
 
         mps:SetAttribute("GamePass_4242_555", true)
         mps:SetAttribute("GamePass_666", true)
         assert(mps:UserOwnsGamePassAsync(4242, 555) == true)
+        assert(mps:GetPassOwnershipAsync(plr, 555).IsOwned == true)
         assert(mps:UserOwnsGamePassAsync(1111, 555) == false)
         assert(mps:UserOwnsGamePassAsync(1111, 666) == true)
 

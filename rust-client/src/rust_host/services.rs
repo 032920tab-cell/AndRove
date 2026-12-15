@@ -6125,6 +6125,7 @@ fn ws_physics_throttling(lua: &Lua, ctx: &WorldRef, _: &str, _: MultiValue) -> m
 }
 method_wrapper!(ws_real_physics_fps, workspace_method, "GetRealPhysicsFPS");
 method_wrapper!(ws_num_awake_parts, workspace_method, "GetNumAwakeParts");
+method_wrapper!(mps_pass_details, marketplace_service_method, "GetPassOwnershipAsync");
 method_wrapper!(
     mps_owns_gamepass,
     marketplace_service_method,
@@ -7541,6 +7542,32 @@ fn bool_attribute_override(
     None
 }
 
+// Missing rows allow the provider or legacy offline fixtures to answer.
+// Explicit nulls and malformed rows must not fall through to a positive answer.
+fn pass_record(lua: &Lua, ctx: &WorldRef, user: i64, pass: i64) -> Option<Json> {
+    if user <= 0 || pass <= 0 {
+        return None;
+    }
+    let u = user.to_string();
+    let p = pass.to_string();
+    let supplied = ctx.borrow().snapshot["client_api"]["passOwnership"]
+        .get(&u).and_then(|rows| rows.get(&p)).cloned();
+    let row = supplied.or_else(|| {
+        super::client_data::lookup(lua, "passOwnership", Some(&u), Some(&p))
+    })?;
+    let matches = |keys: &[&str], id| {
+        keys.iter().all(|k| row.get(*k).is_none_or(|v| v.as_i64() == Some(id)))
+    };
+    if row["IsOwned"].is_boolean()
+        && matches(&["UserId", "userId"], user)
+        && matches(&["PassId", "passId", "GamePassId", "gamePassId"], pass)
+    {
+        Some(row)
+    } else {
+        Some(Json::Null)
+    }
+}
+
 fn marketplace_service_method(
     lua: &Lua,
     ctx: &WorldRef,
@@ -7554,26 +7581,35 @@ fn marketplace_service_method(
     let values = collect_args(args);
     let mut out = MultiValue::new();
     match method {
-        "UserOwnsGamePassAsync" => {
+        "UserOwnsGamePassAsync" | "GetPassOwnershipAsync" => {
+            let details = method == "GetPassOwnershipAsync";
             if values.len() != 2 {
-                return Err(mlua::Error::RuntimeError(
-                    "UserOwnsGamePassAsync expects (userId, gamePassId)".into(),
-                ));
+                let first = if details { "player" } else { "userId" };
+                return Err(mlua::Error::runtime(format!("{method} expects ({first}, gamePassId)")));
             }
             // Roblox (checked): a nil userId is a missing argument.
             if values.first().is_none_or(Value::is_nil) {
                 return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()));
             }
-            let user_id = service_i64_arg(values.first(), method, "userId")?;
+            let user_id = if details {
+                let player = live_player_arg(ctx, values.first(), method)?;
+                player_user_id(ctx, &player)
+            } else {
+                service_i64_arg(values.first(), method, "userId")?
+            };
             let pass_id = nonnegative_i64_arg(values.get(1), method, "gamePassId")?;
-            let state_override = with_marketplace_service_state(lua, ctx, |state| {
-                state
-                    .user_gamepasses
-                    .get(&(user_id, pass_id))
-                    .copied()
-                    .or_else(|| state.wildcard_gamepasses.get(&pass_id).copied())
-            });
-            let owned = state_override
+            if details && !(1..(1_i64 << 53)).contains(&pass_id) {
+                return Err(mlua::Error::runtime("Expected a positive integer"));
+            }
+            let record = pass_record(lua, ctx, user_id, pass_id);
+            let owned = record.as_ref()
+                .map(|r| r["IsOwned"] == true)
+                .or_else(|| {
+                    with_marketplace_service_state(lua, ctx, |state| {
+                        state.user_gamepasses.get(&(user_id, pass_id)).copied()
+                            .or_else(|| state.wildcard_gamepasses.get(&pass_id).copied())
+                    })
+                })
                 .or_else(|| {
                     bool_attribute_override(
                         ctx,
@@ -7583,7 +7619,17 @@ fn marketplace_service_method(
                     )
                 })
                 .unwrap_or(false);
-            out.push_back(Value::Boolean(owned));
+            if details {
+                if let Some(row) = record.filter(Json::is_object) {
+                    out.push_back(values::from_json(lua, &row)?);
+                } else {
+                    let row = lua.create_table_with_capacity(0, 1)?;
+                    row.raw_set("IsOwned", owned)?;
+                    out.push_back(Value::Table(row));
+                }
+            } else {
+                out.push_back(Value::Boolean(owned));
+            }
         }
         "PlayerOwnsAsset" | "PlayerOwnsAssetAsync" => {
             if values.len() != 2 {
@@ -9217,6 +9263,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_method(ctx, "DataModel", "GetJobsInfo", dm_get_jobs_info);
     for (name, method) in [
         ("UserOwnsGamePassAsync", mps_owns_gamepass as world::Method),
+        ("GetPassOwnershipAsync", mps_pass_details),
         ("PlayerOwnsAsset", mps_player_owns_asset),
         ("PlayerOwnsAssetAsync", mps_player_owns_asset_async),
         ("PlayerOwnsBundle", mps_player_owns_bundle),

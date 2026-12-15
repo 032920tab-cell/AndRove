@@ -145,13 +145,6 @@ function M.CanUsersTransferRobuxAsync(_,p,receiver)
     local status=read("transferEligibility",user,positive(receiver))
     return Enum.RobuxTransferEligibility[status or "Unknown"]
 end
-function M.GetPassOwnershipAsync(o,p,id)
-    local user=requireClass(p,"Player").UserId
-    id=positive(id)
-    local data=read("passOwnership",user,id)
-    if data then return data end
-    return {IsOwned=o:UserOwnsGamePassAsync(user,id)}
-end
 function M.GetSubscriptionProductInfoAsync(_,id)
     local value=read("subscriptionProduct",text(id))
     assert(value,"No subscription product information available")

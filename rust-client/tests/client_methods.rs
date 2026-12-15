@@ -53,6 +53,45 @@ impl headless_luau::rust_host::client_data::Provider for LocalCatalog {
     }
 }
 
+#[test]
+fn pass_ownership_tracks_session_changes_and_validates_both_ids() {
+    let mut initial = snapshot();
+    initial["client_api"]["passOwnership"] = json!({"4":{
+        "7":{"IsOwned":true,"UserId":4,"GamePassId":7,"Source":"snapshot"},
+        "8":{"IsOwned":true,"UserId":5},
+        "9":{"IsOwned":true,"PassId":10},
+        "10":{"IsOwned":"true"},
+        "11":null
+    }});
+    let mut vm = Runtime::new(initial,32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({"passOwnership":{"4":{
+        "7":{"IsOwned":false},"11":{"IsOwned":true},"12":{"IsOwned":true}
+    }}}))))).unwrap();
+    run(&mut vm, r#"
+        local s=game:GetService("MarketplaceService")
+        local p=game.Players.LocalPlayer
+        local record=s:GetPassOwnershipAsync(p,7)
+        s:SetAttribute("GamePass_4_11",true)
+        s:SetAttribute("GamePass_4_12",true)
+        assert(record.IsOwned and record.Source=="snapshot")
+        record.IsOwned=false
+        assert(s:UserOwnsGamePassAsync(4,7))
+        assert(not s:UserOwnsGamePassAsync(5,7))
+        assert(s:UserOwnsGamePassAsync(4,12) and s:GetPassOwnershipAsync(p,12).IsOwned)
+        for id=8,11 do
+            assert(s:UserOwnsGamePassAsync(4,id)==false)
+            assert(s:GetPassOwnershipAsync(p,id).IsOwned==false)
+        end
+        assert(not pcall(s.GetPassOwnershipAsync,s,p,0))
+    "#);
+    vm.patch_client_data(json!({"passOwnership":{"4":{"12":{"IsOwned":false}}}})).unwrap();
+    run(&mut vm, r#"
+        local s=game:GetService("MarketplaceService")
+        assert(not s:UserOwnsGamePassAsync(4,12))
+        assert(not s:GetPassOwnershipAsync(game.Players.LocalPlayer,12).IsOwned)
+    "#);
+}
+
 fn policy_record() -> Value {
     json!({
         "UserId":4,"AreAdsAllowed":true,"ArePaidRandomItemsRestricted":true,
