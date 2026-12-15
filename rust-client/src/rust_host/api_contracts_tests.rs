@@ -358,6 +358,45 @@ fn recommendation_pages_follow_ranked_session_data_and_recheck_scope() -> Result
 }
 
 #[test]
+fn private_catalog_pages_recheck_access_and_player_before_reading_cached_rows() -> Result<()> {
+    let (lua, w) = setup()?;
+    world::set_engine_property(&w, "player", "UserId", json!(19), None)?;
+    let rows: Vec<_> = (1..=51).map(|id| json!({"AssetId":id,"AssetTypeId":24,"Name":"Walk"})).collect();
+    w.borrow_mut().snapshot["client_api"] = json!({
+        "inventoryAccess":true,"inventory":rows,"outfits":[{"Id":4,"Name":"Fit"}],
+        "animations":{"42":[{"Id":7,"Name":"Public"}]}
+    });
+    lua.load(r#"
+        local a=game:GetService("AvatarEditorService")
+        local clips=game:GetService("AnimationClipProvider")
+        private={a:GetInventoryAsync({}),a:GetOutfitsAsync(),clips:GetAnimationsAsync(19)}
+        public=clips:GetAnimationsAsync(42)
+        function checkDenied()
+            for i,page in private do
+                assert(not pcall(page.GetCurrentPage,page),"stale read "..i)
+                assert(not pcall(page.AdvanceToNextPageAsync,page),"stale advance "..i)
+            end
+            assert(public:GetCurrentPage()[1].Id==7)
+        end
+        assert(#private[1]:GetCurrentPage()==50 and not private[1].IsFinished)
+    "#).exec()?;
+    w.borrow_mut().snapshot["client_api"]["inventoryAccess"] = json!(false);
+    lua.load("checkDenied()").exec()?;
+    w.borrow_mut().snapshot["client_api"]["inventoryAccess"] = json!(true);
+    world::set_engine_property(&w, "player", "UserId", json!(20), None)?;
+    lua.load("checkDenied()").exec()?;
+    world::set_engine_property(&w, "player", "UserId", json!(19), None)?;
+    lua.load(r#"
+        for _,i in {1,3} do
+            local page=private[i]
+            assert(page:GetCurrentPage()[1].AssetId==1)
+            page:AdvanceToNextPageAsync()
+            assert(page.IsFinished and page:GetCurrentPage()[1].AssetId==51)
+        end
+    "#).exec()
+}
+
+#[test]
 fn inventory_and_outfit_pages_resolve_only_authorized_local_references() -> Result<()> {
     let (lua, w) = setup()?;
     world::set_engine_property(&w, "player", "UserId", json!(19), None)?;

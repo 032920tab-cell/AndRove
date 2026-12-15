@@ -12,7 +12,7 @@ local function copy(value)
     for k,v in value do out[k]=copy(v) end
     return out
 end
-local function pages(name,items,limit,fetch,cursor)
+local function pages(name,items,limit,fetch,cursor,checkAccess)
     limit=limit or 50
     assert(limit%1==0 and limit>=1 and (limit<=100 or (name=="CatalogPages" and limit==120)),"Invalid page size")
     local page={Name=name,ClassName=name,IsFinished=#items<=limit and not cursor}
@@ -23,12 +23,14 @@ local function pages(name,items,limit,fetch,cursor)
     end
     function page.GetCurrentPage(self,...)
         assert(self==result and select("#",...)==0,"Invalid page arguments")
+        if checkAccess then checkAccess() end
         local out={}
         for i=index,math.min(index+limit-1,#items) do table.insert(out,copy(items[i])) end
         return out
     end
     function page.AdvanceToNextPageAsync(self,...)
         assert(self==result and select("#",...)==0,"Invalid page arguments")
+        if checkAccess then checkAccess() end
         if page.IsFinished then return end
         if index+limit<=#items then
             index+=limit
@@ -143,7 +145,29 @@ local function summary(topic,id,outfit)
     end
     return out
 end
+local function readUserId(player)
+    return player.UserId
+end
+local function pageOwnerId(player)
+    -- Partial snapshots can expose LocalPlayer before its ID arrives.
+    if not player then return nil end
+    local ok,id=pcall(readUserId,player)
+    return if ok then id else nil
+end
 local function entryPages(outfit,accept,user,initial)
+    -- Explicit user animation lists have their own source. Only inventory,
+    -- outfits and inventory-derived animations depend on local permission.
+    local checkAccess
+    if not user then
+        local players=game:GetService("Players")
+        local owner=players.LocalPlayer
+        local id=pageOwnerId(owner)
+        checkAccess=function()
+            inventory()
+            assert(players.LocalPlayer==owner and pageOwnerId(owner)==id,
+                "Inventory player changed")
+        end
+    end
     local seen={}
     local function resolve(value,cache)
         local row=if type(value)=="table" then value else {}
@@ -188,7 +212,6 @@ local function entryPages(outfit,accept,user,initial)
     -- Look ahead by one matching record so a filtered tail doesn't
     -- create an empty final page. Keep the cursor intact on failure.
     local function fetch(cursor)
-        if cursor and not user then inventory() end
         local list,after,first
         if cursor then
             list,after,first=cursor.list,cursor.after,cursor.index
@@ -219,7 +242,7 @@ local function entryPages(outfit,accept,user,initial)
         end
     end
     local rows,cursor=fetch(nil)
-    return pages(if outfit then "OutfitPages" else "InventoryPages",rows,50,fetch,cursor)
+    return pages(if outfit then "OutfitPages" else "InventoryPages",rows,50,fetch,cursor,checkAccess)
 end
 
 function M.GetAnimationsAsync(_,user)

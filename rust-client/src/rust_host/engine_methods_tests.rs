@@ -826,13 +826,16 @@ fn catalog_pages_filter_copy_and_guard_inventory() -> Result<()> {
     lua.load(
         r#"
         local a=game:GetService("AvatarEditorService")
-        local items=a:GetInventoryAsync({Enum.AvatarAssetType.Hat}):GetCurrentPage()
+        earlyPage=a:GetInventoryAsync({Enum.AvatarAssetType.Hat})
+        local items=earlyPage:GetCurrentPage()
         assert(#items==1 and items[1].Id==123)
         local outfits=a:GetOutfitsAsync(Enum.OutfitSource.Purchased):GetCurrentPage()
         assert(#outfits==1 and outfits[1].Id==3)
     "#,
     )
-    .exec()
+    .exec()?;
+    super::world::set_engine_property(&w, "player", "UserId", serde_json::json!(10), None)?;
+    lua.load("assert(not pcall(earlyPage.GetCurrentPage,earlyPage))").exec()
 }
 
 #[test]
