@@ -3316,7 +3316,7 @@ fn run_simulation(
     // Index active movers, mechanical constraints, and NoCollisionConstraints.
     let mut movers_by_part: HashMap<String, Vec<MoverSpec>> = HashMap::new();
     let mut controllers = Vec::new();
-    let mut has_drives = false;
+    let mut drive_count = 0;
     let mut drive_references = 0;
     let mut joints = Vec::new();
     let mut no_collide = CollisionFilter::read(ctx, world_root_id);
@@ -3360,9 +3360,10 @@ fn run_simulation(
                     }
                 }
                 has_positions |= matches!(spec, MoverSpec::BodyPosition(_));
-                has_drives |= has_positions || matches!(spec, MoverSpec::BodyVelocity { .. }
+                drive_count += usize::from(matches!(spec, MoverSpec::BodyVelocity { .. }
+                    | MoverSpec::BodyPosition(_)
                     | MoverSpec::LinearVelocity(_) | MoverSpec::AngularVelocity(_)
-                    | MoverSpec::AlignPosition(_) | MoverSpec::AlignOrientation(_));
+                    | MoverSpec::AlignPosition(_) | MoverSpec::AlignOrientation(_)));
                 if let Some(drive) = spec.frame() {
                     drive_references += usize::from(drive.has_reference());
                     if let Some(other) = drive.reaction_part() {
@@ -4195,7 +4196,7 @@ fn run_simulation(
     let mut chains = chain::Chains::prepare(&mech_constraints, &linked_stops, &assemblies);
     let mut spring_system = springs::System::prepare(&mech_constraints, assemblies.len());
     let first_joint = readings.len() - mech_constraints.len();
-    let (mut drives, mut spins) = velocity::Coupled::prepare(&assemblies, first_joint);
+    let (mut drives, mut spins) = velocity::Coupled::prepare(&assemblies, drive_count);
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
     let regular_steps = substep_count(dt);
     let regular_h = dt / regular_steps as f64;
@@ -4324,7 +4325,7 @@ fn run_simulation(
                     |b| apply_constraint_actuators(mc, b, h));
             }
         }
-        if has_drives {
+        if drive_count != 0 {
             velocity::solve(&mut assemblies, h, mover_loads, &mut drives, &mut spins);
         }
         // Include gravity and other external forces in the pivot and winch

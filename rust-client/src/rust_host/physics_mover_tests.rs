@@ -4762,6 +4762,50 @@ fn physical_animation_joint_tracks_local_transform_and_releases_axes() {
 }
 
 #[test]
+fn opposing_legacy_velocity_drives_cancel_in_either_order() {
+    run(r#"
+        for _,sign in {-1,1} do
+            local function drive(speed)
+                local m = Instance.new("BodyVelocity",p)
+                m.MaxForce = v(960,0,0)
+                m.P = 1250
+                m.Velocity = v(speed,0,0)
+                return m
+            end
+            local left,right = drive(sign),drive(-sign)
+            step()
+            near(p.AssemblyLinearVelocity,Vector3.zero)
+            left:Destroy()
+            right:Destroy()
+        end
+    "#);
+}
+
+#[test]
+fn legacy_position_reports_the_force_balanced_by_a_modern_drive() {
+    run(r#"
+        for _,reverse in {false,true} do
+            local function servo()
+                local s = Instance.new("BodyPosition",p)
+                s.Position = p.Position + v(1,0,0)
+                s.P,s.D = 480,952
+                s.MaxForce = v(1000,0,0)
+                return s
+            end
+            local m,s
+            if reverse then m,s = linear(),servo() else s,m = servo(),linear() end
+            m.VectorVelocity = Vector3.zero
+            step()
+            near(p.AssemblyLinearVelocity,Vector3.zero)
+            near(s:GetLastForce(),v(480,0,0))
+            near(m:GetDebugAppliedForce(0),v(-480,0,0))
+            s:Destroy()
+            m:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn legacy_velocity_respects_gain_mass_and_lift_budget() {
     run(r#"
         workspace.Gravity = 60

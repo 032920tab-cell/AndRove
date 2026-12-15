@@ -30,6 +30,18 @@ impl Servo {
     }
 
     pub(super) fn solve(&self, body: &SimulatedAssembly, h: f64) -> [f64; 3] {
+        let impulse = self.project(body, h, [0.; 3], 1.);
+        self.force.set(scale3(impulse, 1. / h));
+        add3(body.lin_vel, scale3(impulse, 1. / body.mass))
+    }
+
+    pub(super) fn project(
+        &self,
+        body: &SimulatedAssembly,
+        h: f64,
+        previous: [f64; 3],
+        relaxation: f64,
+    ) -> [f64; 3] {
         // Implicit spring/damper, including gravity and external impulses.
         // Measure the parent part's position even when it isn't the root.
         let arm = sub3(
@@ -40,12 +52,13 @@ impl Servo {
         let damping = self.d + self.p * h;
         let request = sub3(scale3(self.error(body), self.p), scale3(speed, damping));
         let factor = body.mass / (body.mass + damping * h);
-        let force = std::array::from_fn(|i| {
-            let cap = self.limits[i].max(0.);
-            (request[i] * factor).clamp(-cap, cap)
-        });
-        self.force.set(force);
-        add3(body.lin_vel, scale3(force, h / body.mass))
+        // Speed already includes the previous impulse, so solve only for
+        // the difference from the force requested at this speed.
+        std::array::from_fn(|i| {
+            let cap = self.limits[i].max(0.) * h;
+            let delta = (request[i] * h - previous[i]) * factor;
+            (previous[i] + relaxation * delta).clamp(-cap, cap)
+        })
     }
 }
 

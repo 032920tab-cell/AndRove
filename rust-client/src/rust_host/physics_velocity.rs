@@ -491,6 +491,8 @@ impl Coupled {
         let drives = bodies.iter().enumerate().flat_map(|(i, b)| {
             b.movers.iter().enumerate().filter_map(move |(k, m)| {
                 let (frame, angular, position) = match m {
+                    MoverSpec::BodyVelocity { .. } => return Some((i, k, None, None, false, false)),
+                    MoverSpec::BodyPosition(_) => return Some((i, k, None, None, false, true)),
                     MoverSpec::LinearVelocity(d) => (&d.frame, false, false),
                     MoverSpec::AlignPosition(d) => (&d.frame, false, true),
                     MoverSpec::AngularVelocity(d) => (&d.frame, true, false),
@@ -511,10 +513,14 @@ impl Coupled {
         #[derive(Clone, Copy, Default)]
         struct Degree {
             count: [usize; 2],
+            servos: usize,
             position: bool,
         }
         let mut degree = vec![Degree::default(); bodies.len()];
-        for (i, _, _, reaction, angular, position) in drives.clone() {
+        for (i, k, _, reaction, angular, position) in drives.clone() {
+            if matches!(bodies[i].movers[k], MoverSpec::BodyPosition(_)) {
+                degree[i].servos += 1;
+            }
             for j in [Some(i), reaction].into_iter().flatten() {
                 degree[j].count[angular as usize] += 1;
                 degree[j].position |= position;
@@ -536,6 +542,14 @@ impl Coupled {
                 continue;
             }
             let group = if angular { &mut spins } else { &mut linear };
+            let block_size = if angular {
+                n
+            } else if matches!(bodies[i].movers[k], MoverSpec::BodyPosition(_)) {
+                degree[i].servos
+            } else {
+                let motors = |j: usize| count(j) - degree[j].servos;
+                motors(i).max(reaction.map_or(0, motors))
+            };
             group.rows.push(Row {
                 body: i,
                 mover: k,
@@ -543,7 +557,7 @@ impl Coupled {
                 reaction,
                 basis: IDENTITY_ROT,
                 impulse: [0.; 3],
-                relaxation: 1. / (if follows { n.max(2) } else { n }) as f64,
+                relaxation: 1. / (if follows { block_size.max(2) } else { block_size }) as f64,
             });
         }
         for group in [&mut linear, &mut spins] {
@@ -647,8 +661,10 @@ impl Coupled {
             return;
         }
         spins.prepare_angular(bodies, h);
+        let mut has_servos = false;
         for row in &mut self.rows {
             let b = &bodies[row.body];
+            has_servos |= matches!(b.movers[row.mover], MoverSpec::BodyPosition(_));
             if let MoverSpec::LinearVelocity(d) = &b.movers[row.mover] {
                 row.basis = d.frame.basis(&b.rot);
             } else {
@@ -661,9 +677,49 @@ impl Coupled {
         // drive can saturate while another takes the remaining load.
         for pass in 0..96 {
             let mut largest = 0.0_f64;
+            // Resolve compliant springs first, so a stiff velocity drive
+            // can respond to their new force within the same iteration.
+            if has_servos {
+                for row in &mut self.rows {
+                    let b = &bodies[row.body];
+                    if let MoverSpec::BodyPosition(s) = &b.movers[row.mover] {
+                        let next = s.project(b, h, row.impulse, row.relaxation);
+                        let dv = scale3(sub3(next, row.impulse), 1. / b.mass);
+                        row.impulse = next;
+                        self.changes[row.body] = add3(self.changes[row.body], dv);
+                        largest = largest.max(dot3(dv, dv));
+                    }
+                }
+                for row in &self.rows {
+                    let dv = std::mem::take(&mut self.changes[row.body]);
+                    let b = &mut bodies[row.body];
+                    b.lin_vel = add3(b.lin_vel, dv);
+                }
+            }
             for row in &mut self.rows {
                 let i = row.body;
                 let b = &bodies[i];
+                let legacy = match &b.movers[row.mover] {
+                    MoverSpec::BodyVelocity { velocity, max_force, p } => {
+                        let gain = (p * h / b.mass).min(1.);
+                        Some(std::array::from_fn(|axis| {
+                            let limit = max_force[axis].max(0.) * h;
+                            let old = row.impulse[axis];
+                            let error = (velocity[axis] - b.lin_vel[axis]) * b.mass;
+                            let delta = gain * error - (1. - gain) * old;
+                            (old + row.relaxation * delta).clamp(-limit, limit)
+                        }))
+                    }
+                    MoverSpec::BodyPosition(_) => continue,
+                    _ => None,
+                };
+                if let Some(next) = legacy {
+                    let change = sub3(next, row.impulse);
+                    row.impulse = next;
+                    self.changes[i] = add3(self.changes[i], change);
+                    largest = largest.max(dot3(change, change) / (b.mass * b.mass));
+                    continue;
+                }
                 if let MoverSpec::AlignPosition(d) = &b.movers[row.mover] {
                     let sample = &mut readings[d.frame.slot].1;
                     if let Some(mut push) = d.project(
@@ -742,6 +798,10 @@ impl Coupled {
         }
         spins.report_angular(bodies, h, readings);
         for row in &self.rows {
+            if let MoverSpec::BodyPosition(s) = &bodies[row.body].movers[row.mover] {
+                s.force.set(scale3(row.impulse, 1. / h));
+                continue;
+            }
             let MoverSpec::LinearVelocity(d) = &bodies[row.body].movers[row.mover] else {
                 continue;
             };
@@ -767,6 +827,12 @@ pub(super) fn solve(
         for k in 0..bodies[i].movers.len() {
             let body = &bodies[i];
             let (d, angular) = match &body.movers[k] {
+                MoverSpec::BodyVelocity { .. } | MoverSpec::BodyPosition(_)
+                | MoverSpec::AlignPosition(_) | MoverSpec::LinearVelocity(_)
+                    if pending.next_if(|row| (row.body, row.mover) == (i, k)).is_some() =>
+                {
+                    continue;
+                }
                 MoverSpec::BodyVelocity { velocity, max_force, p } => {
                     // Limit proportional feedback to the impulse needed to reach
                     // the target this step. Even high gains must respect MaxForce.
@@ -795,11 +861,6 @@ pub(super) fn solve(
                         physics_angular::apply_impulse(bodies, i, other, impulse);
                         sample.record([0.; 3], scale3(impulse, 1./h), other.is_some());
                     }
-                    continue;
-                }
-                MoverSpec::AlignPosition(_) | MoverSpec::LinearVelocity(_)
-                    if pending.next_if(|row| (row.body, row.mover) == (i, k)).is_some() =>
-                {
                     continue;
                 }
                 MoverSpec::AlignPosition(d) => {
