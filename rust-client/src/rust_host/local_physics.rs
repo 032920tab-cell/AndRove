@@ -5132,8 +5132,17 @@ fn build_mechanical_constraint_spec(
             }
             if line.centered {
                 for (endpoint, part) in [(&mut ep0, part0), (&mut ep1, part1)] {
-                    if let ConstraintEndpoint::Static { world_pos, .. } = endpoint {
-                        *world_pos = read_part_frame(ctx, part)?.0;
+                    if let ConstraintEndpoint::Static { world_pos, velocity, angular, .. } = endpoint {
+                        // The center translates without the orbital velocity
+                        // of the welded member or its offset attachment.
+                        if ctx.borrow().nodes.class_name(part) == Some("Terrain") {
+                            *world_pos = read_part_frame(ctx, part)?.0;
+                        } else {
+                            *world_pos = geometry::assembly_center_for_motion(ctx, part)
+                                .or_else(|| read_part_frame(ctx, part).map(|frame| frame.0))?;
+                            *velocity = read_vec3_prop(ctx, part, "AssemblyLinearVelocity").unwrap_or_default();
+                        }
+                        *angular = [0.; 3];
                     }
                 }
             }

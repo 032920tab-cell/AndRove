@@ -4122,6 +4122,30 @@ fn line_force_respects_reaction_inverse_square_and_caps() {
 }
 
 #[test]
+fn centered_line_tracks_unstepped_assembly_center_without_attachment_spin() {
+    run(r#"
+        local q,b=body(10)
+        local other=body(10)
+        other.Position=v(10,54,0)
+        local weld=Instance.new("WeldConstraint",q)
+        weld.Part0,weld.Part1=q,other
+        b.Position=v(4,1,0)
+        local center=v(10,52,0)
+        near(q.AssemblyCenterOfMass,center,"welded center")
+        local direction=(center-p.Position).Unit
+        q.AssemblyAngularVelocity=v(0,0,8)
+        q.AssemblyLinearVelocity=direction*3
+        local line=Instance.new("LineForce",p)
+        line.Attachment0,line.Attachment1=a,b
+        line.ApplyAtCenterOfMass=true
+        line.Magnitude=480
+        workspace:StepPhysics(1/15,{p})
+        near(p.AssemblyLinearVelocity,direction*4,"center pull")
+        near(q.AssemblyCenterOfMass,center,"excluded support")
+    "#);
+}
+
+#[test]
 fn line_force_follows_its_attachment_and_center_switch() {
     run(r#"
         local q,b = body(10)
