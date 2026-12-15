@@ -4863,6 +4863,17 @@ fn axis_response(
     // incoming velocity for every patch so opposing belts cancel at a seam.
     let mut weight = 0.;
     let mut response = [0.; 3];
+    let mut hit = hit;
+    if !hit.ties.is_empty() && hit.first.area > 0. && round::uniform_support(
+        ctx, colliders, surfaces, hit.first.member, hit.first.index, hit.first.point,
+        hit.ties.iter().map(|p| (p.member, p.index, p.area)),
+    ) {
+        for patch in hit.ties.drain(..) {
+            hit.first.area += patch.area;
+            let delta = sub3(patch.point, hit.first.point);
+            hit.first.point = add3(hit.first.point, scale3(delta, patch.area / hit.first.area));
+        }
+    }
     let split = !hit.ties.is_empty() && !body.horizontal_drive;
     let origin = hit.first.point;
     let mut centroid = [0.; 3];

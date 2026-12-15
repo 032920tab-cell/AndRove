@@ -63,6 +63,46 @@ fn centered_turntable_grips_flat_faces_and_releases_point_contacts() {
 }
 
 #[test]
+fn tiled_floors_preserve_spin_braking_and_slide_on_asymmetric_seams() {
+    run(r#"
+        workspace.Gravity=120
+        local props=PhysicalProperties.new(1,.5,0)
+        local function sample(edges,speed)
+            local floor={}
+            for i=2,#edges do
+                local l,r=edges[i-1],edges[i]
+                local tile=body((l+r)/2)
+                tile.Size=v(r-l,2,40)
+                tile.Position=v((l+r)/2,48,0)
+                tile.Anchored,tile.CanCollide=true,true
+                tile.CustomPhysicalProperties=props
+                table.insert(floor,tile)
+            end
+            local box=body(0)
+            box.CanCollide=true
+            box.CustomPhysicalProperties=props
+            box.AssemblyAngularVelocity=v(0,8,0)
+            box.AssemblyLinearVelocity=v(0,0,speed)
+            workspace:StepPhysics(1/60,{box})
+            local w,u=box.AssemblyAngularVelocity,box.AssemblyLinearVelocity
+            box:Destroy()
+            for _,tile in floor do tile:Destroy() end
+            return w,u
+        end
+        for _,speed in {0,.6,1} do
+            local w,u=sample({-20,20},speed)
+            near(w,v(0,8-math.sqrt(1-speed^2)*2/math.sqrt(math.pi),0),"solid spin")
+            near(u,Vector3.zero,"solid slide")
+            for _,edges in {{-20,0,20},{-20,-.75,.25,20}} do
+                local spin,velocity=sample(edges,speed)
+                near(spin,w,"tiled spin")
+                near(velocity,u,"tiled slide")
+            end
+        end
+    "#);
+}
+
+#[test]
 fn sliding_and_twist_share_one_friction_limit() {
     run(r#"
         workspace.Gravity=120

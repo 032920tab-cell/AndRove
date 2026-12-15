@@ -1635,6 +1635,34 @@ pub(super) fn advance(
 
 type Patch = (usize, usize, summaries::Face);
 
+// Tiling a flat support must not replace one finite friction patch with
+// several independent brakes. Compare velocities at the same world point:
+// rotating tiles can have different center speeds but one rigid motion.
+pub(super) fn uniform_support(
+    ctx: &world::WorldRef, colliders: Colliders<'_>, surfaces: &[SurfaceProps],
+    member: usize, index: usize, point: [f64; 3],
+    others: impl Iterator<Item = (usize, usize, f64)>,
+) -> bool {
+    let first = colliders.get(index);
+    let material = first.surface(surfaces);
+    let motion = summaries::Motion::fixed(ctx, first);
+    let speed = motion.at(point);
+    for (other, i, area) in others {
+        if member != other || area <= 0. { return false; }
+        let tile = colliders.get(i);
+        let props = tile.surface(surfaces);
+        if props.friction != material.friction || props.elasticity != material.elasticity
+            || props.friction_weight != material.friction_weight || props.elasticity_weight != material.elasticity_weight
+            || props.customized != material.customized
+        { return false; }
+        let next = summaries::Motion::fixed(ctx, tile);
+        if next.angular != motion.angular || len3(sub3(next.at(point), speed)) > 1e-7 {
+            return false;
+        }
+    }
+    true
+}
+
 // Uniform pressure over a disk of equal area gives a mean lever of 2R/3.
 // Translation and twist share the friction ellipse. A point has no lever.
 pub(super) fn twist_limit(area: f64, budget: f64, drag: f64) -> f64 {
@@ -1701,7 +1729,16 @@ pub(super) fn fixed_impulse(
     // keeps a balanced object from tipping on a seam between identical tiles.
     let mut extra = Vec::new();
     let mut primary = None;
-    for (ordinal, index, face) in std::iter::once(first).chain(ties.iter().copied()) {
+    let uniform = !ties.is_empty() && first.2.area > 0. && uniform_support(
+        ctx, colliders, surfaces, first.0, first.1, combined.point,
+        ties.iter().map(|(member, index, face)| (*member, *index, face.area)),
+    );
+    let (contact, rest) = if uniform {
+        ((first.0, first.1, combined), &[][..])
+    } else {
+        (first, ties)
+    };
+    for (ordinal, index, face) in std::iter::once(contact).chain(rest.iter().copied()) {
         let col = colliders.get(index);
         let material = if body.compound() {
             let Some((id, _, _, _)) = solids(body).nth(ordinal) else {
@@ -1755,10 +1792,33 @@ pub(super) fn fixed_impulse(
         if speed > 1e-7 {
             body.ensure_inertia(ctx);
             let axis = scale3(tangent, 1. / speed);
-            drag = (share * speed / local.response(body, axis)).min(budget);
+            // On a fully supported box the pressure center can shift to
+            // balance the tipping moment of sliding friction. Only do so
+            // while the resultant still passes through the contact face.
+            let slide = (speed / arm.inverse).min(budget);
+            let balanced = (body.was_grounded || dot3(sub3(body.pos, body.step_start), n).abs() < 1e-6)
+                && body.shape == 1 && !body.compound() && body.local_mesh.is_none()
+                && share == 1. && area > 0. && restitution == 0. && impulse > 0.
+                && len3(cross3(local.arm, n)) < 1e-6
+                && len3(cross3(body.ang_vel, n)) < 1e-7
+                && {
+                    let rot = transpose_mat(&body.rot);
+                    let normal = mul_mat_vec(&rot, n);
+                    let shift = mul_mat_vec(&rot, scale3(axis, len3(local.arm) * slide / impulse));
+                    (0..3).any(|k| {
+                        let u = (k + 1) % 3;
+                        let v = (k + 2) % 3;
+                        normal[k].abs() > 1. - 1e-8
+                            && area >= 4. * body.half_size[u] * body.half_size[v] * (1. - 1e-6)
+                            && shift[u].abs() <= body.half_size[u] && shift[v].abs() <= body.half_size[v]
+                    })
+                };
+            drag = if balanced { slide } else { (share * speed / local.response(body, axis)).min(budget) };
             let push = scale3(axis, -drag);
             linear = add3(linear, push);
-            angular = add3(angular, cross3(local.arm, push));
+            if !balanced {
+                angular = add3(angular, cross3(local.arm, push));
+            }
         }
         let rate = dot3(sub3(spin, body.ang_vel), n);
         if area > 0. && rate.abs() > 1e-8 && drag < budget {
