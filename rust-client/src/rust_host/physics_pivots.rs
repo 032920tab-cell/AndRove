@@ -166,7 +166,26 @@ impl System {
         }
         let mut active = vec![false; bodies.len()];
         for mc in joints {
-            if !matches!(mc.kind, ConstraintKind::Plane) && !pivot(mc) {
+            // Passive stops can react to each half of gravity. Motors and
+            // spring forces budget a whole step; a bouncing rope must see
+            // the incoming impact velocity only once, after the drift.
+            if !matches!(
+                mc.kind,
+                ConstraintKind::Plane
+                    | ConstraintKind::Socket(_)
+                    | ConstraintKind::Rod { .. }
+                    | ConstraintKind::Rope {
+                        winch: None,
+                        restitution: 0.,
+                        ..
+                    }
+                    | ConstraintKind::Spring {
+                        limits_enabled: true,
+                        stiffness: 0.,
+                        damping: 0.,
+                        ..
+                    }
+            ) {
                 for id in ends(mc, false).iter().filter_map(|ep| ep.body()) {
                     active[id] = true;
                 }

@@ -3143,6 +3143,45 @@ fn socket_payload_turns_a_free_plane_about_the_projected_point() {
 }
 
 #[test]
+fn inclined_plane_carries_passive_distance_links_and_releases_slack() {
+    run(r#"
+        workspace.Gravity=60
+        p.Anchored=true
+        a.CFrame=CFrame.Angles(0,0,math.pi/4)
+        local q,b=body(0)
+        local r,c=body(-3)
+        local guide=Instance.new("PlaneConstraint",workspace)
+        guide.Attachment0,guide.Attachment1=a,b
+        for _,kind in {"RodConstraint","RopeConstraint","SpringConstraint"} do
+            q.Position,r.Position=p.Position,p.Position-v(3,3,0)
+            q.AssemblyLinearVelocity,r.AssemblyLinearVelocity=Vector3.zero,Vector3.zero
+            local link=Instance.new(kind,workspace)
+            link.Attachment0,link.Attachment1=c,b
+            if kind=="SpringConstraint" then
+                link.Stiffness,link.Damping=0,0
+                link.LimitsEnabled,link.MaxLength=true,math.sqrt(18)
+            else
+                link.Length=math.sqrt(18)
+            end
+            step()
+            local drift=v(15,-15,0)/3600
+            near(q.Position,p.Position+drift,kind.." guide drift")
+            near(r.Position,p.Position-v(3,3,0)+drift,kind.." load drift")
+            near(r.AssemblyLinearVelocity,v(.5,-.5,0),kind.." velocity")
+            near(link:GetDebugAppliedForce(0),v(240,240,0),kind.." tension")
+            near(guide:GetDebugAppliedForce(1),v(480,480,0),kind.." support")
+            if kind=="RopeConstraint" then
+                link.Length=6
+                step()
+                near(r.Position,p.Position-v(3,3,0)+drift*3-v(0,1/120,0),"slack fall")
+                near(link:GetDebugAppliedForce(0),Vector3.zero,"released")
+            end
+            link:Destroy()
+        end
+    "#)
+}
+
+#[test]
 fn inclined_plane_socket_chain_uses_midpoint_gravity_and_full_reaction() {
     run(r#"
         workspace.Gravity=60
