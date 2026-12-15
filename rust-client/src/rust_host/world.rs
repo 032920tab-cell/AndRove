@@ -160,6 +160,30 @@ pub struct Node {
 /// change to one script never copies the others.
 pub(crate) type ScriptCatalog = Arc<HashMap<String, Arc<CatalogEntry>>>;
 
+// Keep only a weak reference: Stats must not force a full copy of the map
+// on the next delta. Arc::make_mut detaches weak references even for an
+// in-place update, so a changed catalog cannot hit the old measurement.
+struct ScriptStorage(std::sync::Weak<HashMap<String, Arc<CatalogEntry>>>, usize);
+
+pub(super) fn script_storage_bytes(lua: &mlua::Lua, catalog: &ScriptCatalog) -> usize {
+    if let Some(cache) = lua.app_data_ref::<ScriptStorage>() {
+        if cache.0.as_ptr() == Arc::as_ptr(catalog) {
+            return cache.1;
+        }
+    }
+    // Count the shared catalog once, not once per Actor. VM allocations
+    // belong to LuaHeap. Never read cold pages or expand compressed frames.
+    let slots = catalog.capacity() * std::mem::size_of::<(String, Arc<CatalogEntry>)>();
+    let bytes = catalog.iter().fold(slots, |total, (key, entry)| {
+        let payload = if entry.bytecode_is_paged() { 0 } else { entry.stored_bytecode_len() };
+        total + key.capacity() + std::mem::size_of::<CatalogEntry>() + entry.meta.len() + payload
+    });
+    // A nested callback may already hold an app-data borrow. The cache
+    // is optional; still return the measurement in that case.
+    let _ = lua.try_set_app_data(ScriptStorage(Arc::downgrade(catalog), bytes));
+    bytes
+}
+
 /// One admitted script: its metadata plus its bytecode, kept as bytes (half
 /// the size of the hex text it arrives as) and, when that pays off,
 /// zstd-compressed: a big game holds thousands of scripts for the whole
@@ -220,7 +244,6 @@ impl StoredBytecode {
         }
     }
     /// Bytes held at rest (in memory or in the backing file).
-    #[cfg(test)]
     fn stored_len(&self) -> usize {
         match self {
             Self::Raw(bytes) | Self::Zstd(bytes, _) => bytes.len(),
@@ -271,12 +294,10 @@ impl CatalogEntry {
             || self.bytecode.as_ref().is_some_and(|b| !b.is_empty())
     }
     /// Bytes the bytecode occupies at rest (compressed when that was smaller).
-    #[cfg(test)]
     pub(crate) fn stored_bytecode_len(&self) -> usize {
         self.bytecode.as_ref().map_or(0, StoredBytecode::stored_len)
     }
     /// The bytecode is in the backing file, not in memory.
-    #[cfg(test)]
     pub(crate) fn bytecode_is_paged(&self) -> bool {
         self.bytecode.as_ref().is_some_and(|b| match b {
             StoredBytecode::Raw(bytes) | StoredBytecode::Zstd(bytes, _) => bytes.is_paged(),

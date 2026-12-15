@@ -662,6 +662,7 @@ fn stats_memory_for_tag(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) ->
     let bytes = match super::enums::catalog_name("DeveloperMemoryTag", value.into()) {
         Some("LuaHeap") => lua.used_memory().saturating_add(super::actors::memory_used(lua)),
         Some("Instances") => ctx.borrow().nodes.record_bytes(),
+        Some("Script") => world::script_storage_bytes(lua, &ctx.borrow().script_catalog),
         Some("Signals") => super::signals::storage_bytes(lua),
         Some("TerrainVoxels") => super::geometry::terrain_voxels::storage_bytes(ctx),
         Some("Navigation") => super::pathfinding::storage_bytes(lua, ctx),

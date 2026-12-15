@@ -124,6 +124,39 @@ fn bind_to_render_step_casts_arguments_like_reflection() {
 }
 
 #[test]
+fn script_tag_tracks_catalog_changes_without_charging_paged_payloads() {
+    let (lua, ctx, _) = setup();
+    let bytes = || lua.load("return game:GetService('Stats'):GetMemoryUsageMbForTag(Enum.DeveloperMemoryTag.Script)*1048576")
+        .eval::<usize>().unwrap();
+    let update = |value| super::lifecycle::apply_catalog_update(
+        &mut ctx.borrow_mut().script_catalog, &value,
+    ).unwrap();
+    assert_eq!(bytes(), 0);
+    update(json!({"m":{"source":"x"}}));
+    let base = bytes();
+    assert!(base > 0);
+    assert_eq!(std::sync::Arc::strong_count(&ctx.borrow().script_catalog), 1);
+    update(json!({"$catalog_delta":true,"upsert":{"m":{"source":"x".repeat(4097)}},"remove":[]}));
+    assert_eq!(bytes(), base + 4096);
+    let shared = ctx.borrow().script_catalog.clone();
+    assert_eq!(bytes(), base + 4096);
+    for size in [32, 16384] {
+        update(json!({"m":{"source":"x","signature_verified":true,"bytecode_hex":"ab".repeat(size)}}));
+        let world = ctx.borrow();
+        let entry = &world.script_catalog["m"];
+        let payload = if entry.bytecode_is_paged() { 0 } else { entry.stored_bytecode_len() };
+        if size > 256 { assert!(entry.stored_bytecode_len() < size); }
+        assert_eq!(bytes(), base + r#","signature_verified":true"#.len() + payload);
+    }
+    ctx.borrow_mut().script_catalog = shared;
+    assert_eq!(bytes(), base + 4096);
+    update(json!({"$catalog_delta":true,"upsert":{},"remove":["m"]}));
+    assert!(bytes() < base);
+    update(json!({}));
+    assert_eq!(bytes(), 0);
+}
+
+#[test]
 fn memory_tags_track_owned_storage_instead_of_fixed_rss_shares() {
     let (lua, _ctx, sched) = setup();
     run(&lua, &sched, r#"
