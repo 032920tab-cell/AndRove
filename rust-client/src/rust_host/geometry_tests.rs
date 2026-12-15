@@ -1486,6 +1486,45 @@ fn terrain_partial_shapes_keep_uncovered_layers_from_host_and_local_edits() -> m
 }
 
 #[test]
+fn terrain_legacy_cells_share_snapshot_smooth_channels_and_checked_edits() -> mlua::Result<()> {
+    let (lua,_world) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{"kind":"voxel_grid","origin":[-4,0,0],
+            "cell_size":[4,4,4],"dimensions":[2,1,1],"occupancy":[true,true],
+            "materials":[1296,2048]}}
+    })]);
+    lua.load(r#"
+        local t,c,b,o=workspace.Terrain,Enum.CellMaterial,Enum.CellBlock,Enum.CellOrientation
+        local v,i=Vector3.new,Vector3int16.new
+        local function read(x)
+            local mat,block,orientation=t:GetCell(x,0,0)
+            assert(block==b.Solid and orientation==o.NegZ)
+            return mat
+        end
+        assert(read(-1)==c.Sand and read(0)==c.Water and read(1)==c.Empty)
+        assert(t:GetWaterCell(0,0,0) and not t:GetWaterCell(-1,0,0))
+        t:SetCell(0,0,0,c.Grass,b.VerticalWedge,o.X)
+        assert(not t:GetWaterCell(0,0,0))
+        local r=Region3.new(v(-4,0,0),v(8,4,4))
+        local mat,occ=t:ReadVoxels(r,4)
+        assert(mat[2][1][1]==Enum.Material.Grass and occ[2][1][1]==1)
+        t:SetCells(Region3int16.new(i(-1,0,0),i(1,0,0)),c.Brick,b.Solid,o.Z)
+        assert(read(-1)==c.Brick and read(0)==c.Brick and read(1)==c.Brick and read(2)==c.Empty)
+        t:SetWaterCell(0,0,0,Enum.WaterForce.Strong,Enum.WaterDirection.Z)
+        local wet,force,direction=t:GetWaterCell(0,0,0)
+        assert(wet and force==Enum.WaterForce.None and typeof(direction)=="EnumItem")
+        assert(read(0)==c.Water)
+        t:FillBlock(CFrame.new(2,1,2),v(4,2,4),Enum.Material.Sand)
+        assert(read(0)==c.Sand and t:GetWaterCell(0,0,0))
+        assert(not pcall(function() t:SetCell(0,0,0,c.Empty,b.Solid,Enum.Material.Air) end))
+        assert(not pcall(function() t:SetCells(t.MaxExtents,c.Empty,b.Solid,o.Z) end))
+        assert(read(0)==c.Sand and t:GetWaterCell(0,0,0))
+        t:SetCell(0,0,0,c.Empty,b.Solid,o.NegZ)
+        assert(read(0)==c.Empty and not t:GetWaterCell(0,0,0))
+    "#).exec()
+}
+
+#[test]
 fn terrain_thin_rotated_brushes_and_split_ball_conserve_volume() -> mlua::Result<()> {
     let (lua, _world) = spatial_test_world(vec![]);
     lua.load(r#"

@@ -5914,6 +5914,7 @@ pub(crate) mod terrain_voxels {
     use super::*;
     use std::collections::HashMap;
     mod channels;
+    mod legacy;
     mod regions;
     mod snapshot;
     pub(crate) mod water;
@@ -7496,6 +7497,10 @@ pub(crate) mod terrain_voxels {
         if dims.contains(&0) {
             return Ok(MultiValue::new());
         }
+        fill_cells(ctx, id, mat, c_min, dims)
+    }
+
+    fn fill_cells(ctx: &WorldRef, id: &str, mat: i32, c_min: [i32;3], dims: [usize;3]) -> mlua::Result<MultiValue> {
         let hi = std::array::from_fn(|i| c_min[i] + dims[i] as i32 - 1);
         fill_checked(ctx, id, mat, c_min, hi, |emit| {
             for ix in 0..dims[0] {
@@ -7899,6 +7904,11 @@ pub(crate) mod terrain_voxels {
             ("CellCornerToWorld", cell_to_world),
             ("AutowedgeCell", autowedge_cell),
             ("AutowedgeCells", autowedge_cells),
+            ("GetCell", legacy::get),
+            ("GetWaterCell", legacy::get_water),
+            ("SetCell", legacy::set),
+            ("SetCells", legacy::set_region),
+            ("SetWaterCell", legacy::set_water),
             ("CellCenterToWorld", cell_center_to_world),
             ("CopyRegion", regions::copy),
             ("PasteRegion", regions::paste),
