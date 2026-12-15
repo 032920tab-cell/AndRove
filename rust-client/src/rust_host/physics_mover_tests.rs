@@ -2595,6 +2595,35 @@ fn torsion_spring_limits_secondary_axes_and_rebounds_only_outward() {
 }
 
 #[test]
+fn torsion_spring_damps_both_swing_axes_of_an_oblong_body() {
+    for cap in [1200, 3000] {
+        run(&format!(r#"
+            p.Anchored=true
+            local q,b=body(6)
+            q.Size=v(4,2,2)
+            local t=Instance.new("TorsionSpringConstraint",workspace)
+            t.Attachment0,t.Attachment1=a,b
+            t.Stiffness,t.Damping,t.MaxTorque=0,2560,{cap}
+            q.AssemblyAngularVelocity=v(1,2,1)
+            workspace:StepPhysics(1/240)
+            -- Free rotation after the impulse changes angular velocity but
+            -- preserves world momentum. Recover the pre-rotation velocity.
+            local spin=q.CFrame:VectorToObjectSpace(q.AssemblyAngularVelocity)
+            local momentum=q.CFrame:VectorToWorldSpace(spin*v(32/3,80/3,80/3))
+            local w=momentum/v(32/3,80/3,80/3)
+            local swing=v(w.X,0,w.Z)
+            local torque=t:GetDebugAppliedTorque(1)
+            near(torque,-swing.Unit*math.min({cap},2560*swing.Magnitude),"final damping")
+            near(torque,-t:GetDebugAppliedTorque(0),"reaction")
+            assert(math.abs(w.Y-2)<.001)
+            -- Ixx=32/3, Izz=80/3 at unit density.
+            near(w,v(1+torque.X/2560,2,1+torque.Z/6400),"inertia")
+            if {cap}==3000 then near(w,v(.5,2,5/7),"uncapped swing") end
+        "#));
+    }
+}
+
+#[test]
 fn torsion_spring_damps_swing_but_not_axial_spin() {
     run(r#"
         p.Anchored = true

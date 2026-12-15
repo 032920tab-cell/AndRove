@@ -79,16 +79,36 @@ impl Spring {
         let relative = sub3(wb, wa);
         let n = axis(&a, &b, relative);
         let rate = dot3(n, relative);
-        let response =
-            |ep: &ConstraintEndpoint| ep.body().map_or(0., |i| dot3(n, bodies[i].spin(n)));
-        let inverse = response(&mc.ep0) + response(&mc.ep1);
-        // Implicit spring and damper avoid injecting energy on light assemblies.
-        let drag = self.damping + h * self.stiffness;
-        let torque = (self.stiffness * angle(&a, &b) + drag * rate) / (1. + h * inverse * drag);
-        if !torque.is_finite() {
+        let displacement = angle(&a, &b);
+        if displacement == 0. && rate == 0. {
             return;
         }
-        let impulse = scale3(n, h * torque.clamp(-self.cap, self.cap));
+        let response = |axis| {
+            let spin =
+                |ep: &ConstraintEndpoint| ep.body().map_or([0.; 3], |i| bodies[i].spin(axis));
+            add3(spin(&mc.ep0), spin(&mc.ep1))
+        };
+        let along = response(n);
+        let inverse = dot3(n, along);
+        // Implicit spring and damper avoid injecting energy on light assemblies.
+        let drag = self.damping + h * self.stiffness;
+        let drive = self.stiffness * displacement + drag * rate;
+        let diagonal = 1. + h * inverse * drag;
+        if !drive.is_finite() || !diagonal.is_finite() {
+            return;
+        }
+        let mut impulse = scale3(n, h * (drive / diagonal).clamp(-self.cap, self.cap));
+        if displacement < 1e-10 {
+            // At alignment n follows the initial swing. An asymmetric inertia
+            // can turn the final swing away from n during this very step.
+            let tangent = normalize3(cross3(col1(&a), n));
+            let coupling = h * drag * dot3(tangent, along);
+            if coupling.abs() > 1e-12 * diagonal {
+                let transverse = 1. + h * drag * dot3(tangent, response(tangent));
+                let [x, y] = swing_torque(diagonal, transverse, coupling, drive, self.cap);
+                impulse = add3(scale3(n, h * x), scale3(tangent, h * y));
+            }
+        }
         for (ep, sign) in [(&mc.ep0, 1.), (&mc.ep1, -1.)] {
             if let Some(i) = ep.body() {
                 let body = &mut bodies[i];
@@ -114,4 +134,31 @@ impl Spring {
             );
         }
     }
+}
+
+// Solve the implicit two-axis damper with a single circular torque limit.
+// A nonnegative diagonal shift keeps torque opposite the final swing even
+// when saturated. The unshifted matrix is identity plus a PSD response.
+fn swing_torque(a: f64, c: f64, b: f64, drive: f64, cap: f64) -> [f64; 2] {
+    let solve = |shift: f64| {
+        let ratio = -b / (c + shift);
+        let x = drive / (a + shift + b * ratio);
+        [x, x * ratio]
+    };
+    let [x, y] = solve(0.);
+    if x.hypot(y) <= cap {
+        return [x, y];
+    }
+    let mut lo = 0.;
+    let mut hi = drive.abs() / cap;
+    for _ in 0..40 {
+        let mid = (lo + hi) * 0.5;
+        let [x, y] = solve(mid);
+        if x.hypot(y) > cap {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    solve(hi)
 }
