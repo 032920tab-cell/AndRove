@@ -6245,7 +6245,6 @@ method_wrapper!(
 method_wrapper!(badge_user_has, badge_service_method, "UserHasBadge");
 method_wrapper!(badge_check_many, badge_service_method, "CheckUserBadgesAsync");
 method_wrapper!(badge_get_many, badge_service_method, "GetUserBadgesAsync");
-method_wrapper!(badge_get_info, badge_service_method, "GetBadgeInfoAsync");
 method_wrapper!(
     lighting_get_minutes,
     lighting_service_method,
@@ -7896,15 +7895,6 @@ fn badge_service_method(
         "CheckUserBadgesAsync" | "GetUserBadgesAsync" => {
             out.push_back(Value::Table(social_records::batch(lua, ctx, id, &values, method)?));
         }
-        "GetBadgeInfoAsync" => {
-            if values.len() != 1 {
-                return Err(mlua::Error::RuntimeError(
-                    "GetBadgeInfoAsync expects one badgeId".into(),
-                ));
-            }
-            let badge_id = nonnegative_i64_arg(values.first(), method, "badgeId")?;
-            out.push_back(Value::Table(social_records::badge(lua, ctx, badge_id)?));
-        }
         _ => return Err(expected("BadgeService", method)),
     }
     Ok(out)
@@ -9343,7 +9333,6 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         ("UserHasBadge", badge_user_has),
         ("CheckUserBadgesAsync", badge_check_many),
         ("GetUserBadgesAsync", badge_get_many),
-        ("GetBadgeInfoAsync", badge_get_info),
     ] {
         world::register_method(ctx, "BadgeService", name, method);
     }

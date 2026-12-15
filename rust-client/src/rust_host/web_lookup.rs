@@ -31,6 +31,7 @@ pub(crate) enum Request {
     Users(Vec<i64>),
     GroupRoles(i64),
     GroupInfo(i64),
+    BadgeInfo(i64),
 }
 
 impl Request {
@@ -40,6 +41,7 @@ impl Request {
             Request::Users(_) => "https://users.roblox.com/v1/users",
             Request::GroupRoles(_) => "https://groups.roblox.com/v2/users",
             Request::GroupInfo(_) => "https://groups.roblox.com/v1/groups",
+            Request::BadgeInfo(_) => "https://badges.roblox.com/v1/badges",
         }
     }
 }
@@ -62,7 +64,8 @@ impl Fetch for Https {
             return Err("refusing a request outside roblox.com".into());
         }
         let result = match request {
-            Request::Users(_) | Request::GroupRoles(_) | Request::GroupInfo(_) => return Err("unexpanded lookup".into()),
+            Request::Users(_) | Request::GroupRoles(_) | Request::GroupInfo(_) | Request::BadgeInfo(_) =>
+                return Err("unexpanded lookup".into()),
             Request::Get(url) => self.0.get(url).set("Accept", "application/json").call(),
             Request::PostJson(url, body) => self
                 .0
@@ -95,6 +98,21 @@ pub(super) type Finish = Rc<dyn Fn(&Lua, &Json) -> mlua::Result<MultiValue>>;
 pub(super) type Resolve = Rc<dyn Fn(&Lua, mlua::Result<&Json>) -> mlua::Result<MultiValue>>;
 
 fn fetch_request(fetch: &dyn Fetch, request: &Request) -> Result<Json, String> {
+    if let Request::BadgeInfo(id) = request {
+        let mut row = fetch.fetch(&Request::Get(format!("{}/{id}", request.url())))?;
+        if row["id"].as_i64() != Some(*id)
+            || row.get("Id").is_some_and(|v| v.as_i64() != Some(*id))
+            || !row["name"].is_string() || !row["enabled"].is_boolean()
+            || !row["iconImageId"].is_u64()
+        {
+            return Err("Invalid badge information".into());
+        }
+        // Cache display metadata only. Award history and ownership are
+        // separate, user-scoped queries.
+        row.as_object_mut().unwrap().retain(|k, _|
+            matches!(k.as_str(), "id" | "name" | "description" | "iconImageId" | "enabled"));
+        return Ok(row);
+    }
     if let Request::GroupInfo(group) = request {
         return fetch_group_info(fetch, *group);
     }
@@ -620,6 +638,20 @@ fn group_roles_request(user_id: i64) -> Request {
     Request::GroupRoles(user_id)
 }
 
+fn badge_info(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<Start> {
+    let id = integer(&args, 0, "GetBadgeInfoAsync", "badgeId")?;
+    if !(1..=9_007_199_254_740_991).contains(&id) { return Err(err("Invalid badge id")); }
+    appearance_queries::lookup(
+        lua, ctx,
+        move |lua, ctx| Ok(super::client_data::keyed_record(lua, ctx, "badgeInfo", &id.to_string())),
+        || Request::BadgeInfo(id),
+        Rc::new(move |lua, row| {
+            let table = super::services::social_records::badge(lua, id, row)?;
+            Ok(values(vec![Value::Table(table)]))
+        }),
+    )
+}
+
 fn group_info(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<Start> {
     let id = integer(&args, 0, "GetGroupInfoAsync", "groupId")?;
     if !(1..=9_007_199_254_740_991).contains(&id) { return Err(err("Invalid group id")); }
@@ -1143,6 +1175,7 @@ const METHODS: &[(&str, &str, Starter)] = &[
     ("GroupService", "GetRolesInGroupAsync", appearance_queries::roles),
     ("GroupService", "GetGroupsAsync", group_list),
     ("GroupService", "GetGroupInfoAsync", group_info),
+    ("BadgeService", "GetBadgeInfoAsync", badge_info),
     ("GroupService", "GetAlliesAsync", catalog_queries::allies),
     ("GroupService", "GetEnemiesAsync", catalog_queries::enemies),
     ("AssetService", "GetBundleDetailsAsync", catalog_queries::bundle),

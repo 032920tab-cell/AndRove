@@ -654,6 +654,56 @@ fn cancelled_profile_queries_release_capacity_without_cancelling_shared_fetch() 
 }
 
 #[test]
+fn badge_details_retry_mismatches_share_reads_and_prefer_session_data() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    struct Badges(AtomicUsize);
+    impl Fetch for Badges {
+        fn fetch(&self, req: &Request) -> std::result::Result<serde_json::Value, String> {
+            let call = self.0.fetch_add(1, Ordering::Relaxed);
+            if req.url() != "https://badges.roblox.com/v1/badges/81" {
+                return Err("unexpected badge lookup".into());
+            }
+            let id = if call==0 { 82 } else { 81 };
+            Ok(json!({"id":id,"name":"First","description":"Finish","iconImageId":912,
+                "enabled":false,"statistics":{"awardedCount":500}}))
+        }
+    }
+    let (lua,w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    let fetch = Arc::new(Badges(AtomicUsize::new(0)));
+    set_fetch(&lua,fetch.clone());
+    lua.load(r#"
+        b=game:GetService("BadgeService")
+        task.spawn(function()
+            mismatch=pcall(b.GetBadgeInfoAsync,b,81)
+            info=b:GetBadgeInfoAsync(81)
+            copy=b:GetBadgeInfoAsync(81)
+        end)
+    "#).exec()?;
+    for _ in 0..200 {
+        tick(&lua,&s);
+        if lua.load("return copy~=nil").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load(r#"
+        assert(mismatch==false and info and info.Name=="First" and info.Description=="Finish")
+        assert(info.IconImageId==912 and info.IsEnabled==false and info.statistics==nil)
+        info.Name="Modified"
+        assert(copy.Name=="First")
+    "#).exec()?;
+    w.borrow_mut().snapshot["client_api"]["badgeInfo"]=json!({
+        "81":{"Name":"Local","IconImageId":1,"IsEnabled":true},"82":null
+    });
+    lua.load(r#"
+        assert(b:GetBadgeInfoAsync(81).Name=="Local")
+        assert(not pcall(b.GetBadgeInfoAsync,b,82))
+    "#).exec()?;
+    assert_eq!(fetch.0.load(Ordering::Relaxed),2);
+    Ok(())
+}
+
+#[test]
 fn group_info_joins_public_roles_and_emblem_and_respects_host_overrides() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};

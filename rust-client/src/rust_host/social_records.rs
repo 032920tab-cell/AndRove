@@ -127,11 +127,6 @@ fn local_record(lua: &Lua, ctx: &WorldRef, topic: &str, id: i64) -> Option<Json>
         })
 }
 
-fn record(lua: &Lua, ctx: &WorldRef, topic: &str, id: i64) -> Result<Json> {
-    local_record(lua, ctx, topic, id)
-        .ok_or_else(|| Error::runtime(format!("{topic} unavailable for {id}")))
-}
-
 fn text<'a>(row: &'a Json, key: &str, alias: &str) -> Result<&'a str> {
     row.get(key)
         .or_else(|| row.get(alias))
@@ -139,13 +134,15 @@ fn text<'a>(row: &'a Json, key: &str, alias: &str) -> Result<&'a str> {
         .ok_or_else(|| Error::runtime(format!("Missing {key} in host record")))
 }
 
-pub(super) fn badge(lua: &Lua, ctx: &WorldRef, id: i64) -> Result<Table> {
-    let v = record(lua, ctx, "badgeInfo", id)?;
+pub(in crate::rust_host) fn badge(lua: &Lua, id: i64, v: &Json) -> Result<Table> {
+    if !v.is_object() || ["id", "Id"].iter().any(|k| v.get(*k).is_some_and(|n| n.as_i64() != Some(id))) {
+        return Err(Error::runtime("Invalid badge information"));
+    }
     let t = lua.create_table_with_capacity(0, 4)?;
-    t.raw_set("Name", text(&v, "Name", "name")?)?;
+    t.raw_set("Name", text(v, "Name", "name")?)?;
     t.raw_set(
         "Description",
-        text(&v, "Description", "description").unwrap_or_default(),
+        text(v, "Description", "description").unwrap_or_default(),
     )?;
     t.raw_set(
         "IconImageId",
