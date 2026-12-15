@@ -60,6 +60,10 @@ type ObservedProperty = (String, &'static str, String);
 fn host_value(lua: &Lua, ctx: &world::WorldRef, id: &str, key: &str) -> Option<String> {
     match key {
         "PartyId" => Some(party_id(lua, ctx, id)),
+        "CreatorId" | "CreatorType" => {
+            let (owner, kind) = services::product_info::place_creator(lua, ctx, id).unwrap_or((0, "User"));
+            Some(if key == "CreatorId" { owner.to_string() } else { kind.to_owned() })
+        }
         _ => services::host_locale(lua, ctx, id, key),
     }
 }
@@ -70,7 +74,10 @@ fn observed_properties(
     changed: impl Fn(&str) -> bool,
 ) -> Vec<ObservedProperty> {
     let settings = changed("clientSettings");
+    let products = changed("productInfo");
     let fields = [
+        ("DataModel", "CreatorId", "property:CreatorId", products),
+        ("DataModel", "CreatorType", "property:CreatorType", products),
         ("Player", "PartyId", "property:PartyId", changed("partyId") || changed("initialPartyId")),
         ("Player", "LocaleId", "property:LocaleId", settings || changed("playerLocales")),
         ("LocalizationService", "RobloxLocaleId", "property:RobloxLocaleId", settings),
@@ -215,6 +222,8 @@ pub trait Provider: 'static {
     /// with an explicit zero price and matching AssetTypeId (10 or 13).
     /// `productInfo` uses the InfoType name and decimal target ID as key
     /// and subkey. Return a public MarketplaceService product dictionary.
+    /// A matching place asset (type 9) can supply missing DataModel creator
+    /// fields through Creator.CreatorTargetId and Creator.CreatorType.
     /// Asset and Bundle records can fill missing avatar catalog details;
     /// an explicit items or bundles snapshot still takes precedence.
     /// `gamePlaces` and `developerProducts` take a decimal universe ID.

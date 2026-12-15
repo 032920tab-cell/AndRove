@@ -42,6 +42,37 @@ fn run(vm: &mut Runtime, source: &str) -> Value {
 
 struct Records(u32);
 
+#[test]
+fn place_creator_tracks_valid_public_asset_records_without_overriding_join_data() {
+    let mut data = snapshot();
+    data["nodes"][0]["properties"]["PlaceId"] = json!(71);
+    let mut vm = Runtime::new(data.clone(),32).unwrap();
+    run(&mut vm, r#"
+        ids,types=0,0
+        game:GetPropertyChangedSignal("CreatorId"):Connect(function() ids+=1 end)
+        game:GetPropertyChangedSignal("CreatorType"):Connect(function() types+=1 end)
+    "#);
+    let read = "task.wait(); return game.CreatorId,game.CreatorType==Enum.CreatorType.Group,ids,types";
+    let group = json!({"productInfo":{"Asset":{"71":{"AssetTypeId":9,"AssetId":71,"UniverseId":12,
+        "Creator":{"CreatorTargetId":9000000001_u64,"CreatorType":"Group","Id":42}}}}});
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(group.clone())))).unwrap();
+    assert_eq!(run(&mut vm,read),json!([9000000001.0,true,1.0,1.0]));
+    vm.patch_client_data(group.clone()).unwrap();
+    assert_eq!(run(&mut vm,read),json!([9000000001.0,true,1.0,1.0]));
+    for (key,value) in [("UniverseId",13),("AssetId",72),("AssetTypeId",8),("PlaceId",72)] {
+        let mut invalid=group.clone();
+        invalid["productInfo"]["Asset"]["71"][key]=json!(value);
+        vm.patch_client_data(invalid).unwrap();
+        assert_eq!(run(&mut vm,read),json!([0.0,false,2.0,2.0]));
+    }
+    vm.patch_client_data(json!({"productInfo":null})).unwrap();
+    assert_eq!(run(&mut vm,read),json!([9000000001.0,true,3.0,3.0]));
+    data["session_place"]=json!({"PlaceId":71,"CreatorId":7,"CreatorType":0});
+    let mut issued=Runtime::new(data,32).unwrap();
+    issued.patch_client_data(group).unwrap();
+    assert_eq!(run(&mut issued,"return game.CreatorId,game.CreatorType==Enum.CreatorType.User"),json!([7.0,true]));
+}
+
 struct LocalCatalog(Value);
 impl headless_luau::rust_host::client_data::Provider for LocalCatalog {
     fn lookup(&self, q: headless_luau::rust_host::client_data::Query<'_>) -> Option<Value> {

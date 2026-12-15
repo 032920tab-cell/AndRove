@@ -126,6 +126,48 @@ pub(in crate::rust_host) fn metadata<T>(
         .map(read)
 }
 
+// Only fill an absent pair. Mixing an issued group ID with a product's
+// user type (or vice versa) would identify an unrelated owner.
+pub(in crate::rust_host) fn place_creator(
+    lua: &Lua, ctx: &WorldRef, game: &str,
+) -> Option<(i64, &'static str)> {
+    if world::stored_property(ctx, game, "CreatorId").is_some()
+        || world::stored_property(ctx, game, "CreatorType").is_some()
+        || world::get_property(ctx, game, "CreatorId").ok()?.as_i64()? != 0
+    {
+        return None;
+    }
+    let place = world::get_property(ctx, game, "PlaceId").ok()?.as_i64()?;
+    if place <= 0 { return None; }
+    let universe = scoped_user::experience(ctx);
+    metadata(lua, ctx, "Asset", place, |row| {
+        validate_target(row, "Asset", place).ok()?;
+        if row["AssetTypeId"] != 9 || !matches_universe(row, universe)
+            || row.get("PlaceId").is_some_and(|id| id.as_i64() != Some(place))
+        {
+            return None;
+        }
+        let creator = &row["Creator"];
+        let kind = match creator["CreatorType"].as_str()? {
+            "Group" => "Group",
+            "User" => "User",
+            _ => return None,
+        };
+        Some((positive(creator, "CreatorTargetId")?, kind))
+    })?
+}
+
+pub(super) fn creator_property(
+    lua: &Lua, ctx: &WorldRef, game: &str, key: &str,
+) -> mlua::Result<Option<Value>> {
+    let Some((id, kind)) = place_creator(lua, ctx, game) else { return Ok(None) };
+    Ok(Some(if key == "CreatorId" {
+        Value::Number(id as f64)
+    } else {
+        Value::UserData(crate::rust_host::enums::enum_item(lua, "CreatorType", kind)?)
+    }))
+}
+
 pub(in crate::rust_host) fn matches_catalog_item(row: &Json, kind: &str, id: i64) -> bool {
     row.get("Id").or_else(|| row.get("id")).and_then(Json::as_i64) == Some(id)
         && catalog_fields_match(row, kind, id)

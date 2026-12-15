@@ -9110,6 +9110,9 @@ mod player_stream;
 pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_getter(ctx, "RequestStreamAroundAsync", player_stream::getter);
     player_stream::install_settings(ctx);
+    for key in ["CreatorId", "CreatorType"] {
+        world::register_class_keyed_getter(ctx, "DataModel", key, product_info::creator_property);
+    }
     ensure_enums(lua)?;
     ensure_value_types(lua)?;
     {
