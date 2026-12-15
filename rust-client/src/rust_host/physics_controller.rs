@@ -8,6 +8,9 @@ pub(super) fn local(ctx: &world::WorldRef, manager: &str) -> bool {
 }
 
 pub(super) fn install(ctx: &world::WorldRef) {
+    for key in ["FacingDirection", "UpDirection", "MovingDirection"] {
+        world::register_keyed_setter(ctx, key, set_direction);
+    }
     world::register_class_keyed_getter(ctx, "ControllerBase", "Active", |lua, ctx, id, _| {
         let Some(parent) = ctx.borrow().nodes.live_parent(id) else {
             return Ok(Some(Value::Boolean(false)));
@@ -17,6 +20,38 @@ pub(super) fn install(ctx: &world::WorldRef) {
             && Drive::read(lua, ctx, &parent)?.is_some_and(|d| d.active());
         Ok(Some(Value::Boolean(active)))
     });
+}
+
+fn set_direction(
+    lua: &Lua,
+    ctx: &world::WorldRef,
+    id: &str,
+    key: &str,
+    value: Value,
+) -> mlua::Result<bool> {
+    if !world::is_a(ctx, id, "ControllerManager") {
+        return Ok(false);
+    }
+    let Value::Vector(v) = value else {
+        return Err(mlua::Error::runtime(format!("{key} expects Vector3")));
+    };
+    // Work in f64 so even very large or tiny finite Vector3 inputs can
+    // be normalized without overflowing or underflowing the squared length.
+    let input = [v.x(), v.y(), v.z()].map(f64::from);
+    let length = len3(input);
+    if !length.is_finite() || (key == "UpDirection" && length == 0.) {
+        return Ok(true);
+    }
+    // A zero facing vector releases yaw control. MovingDirection also
+    // retains analog input below full speed.
+    let result = if length > 0. && (key != "MovingDirection" || length > 1.) {
+        scale3(input, length.recip())
+    } else {
+        input
+    };
+    let stored = result.map(|n| f64::from(n as f32));
+    world::set_property(lua, ctx, id, key, json!({"$vector3":stored}))?;
+    Ok(true)
 }
 
 // Store the last published state separately from the live getter. Reading Active
@@ -522,9 +557,14 @@ impl Drive {
             self.torque * h,
         );
         if !keep_spin || self.facing != [0.; 3] {
-            let look = normalize3(plane([-rot[2], -rot[5], -rot[8]], up));
-            let yaw = dot3(up, cross3(look, self.facing)).atan2(dot3(look, self.facing));
-            let rate = (yaw / h).clamp(-self.turn, self.turn);
+            let rate = if self.facing == [0.; 3] {
+                // Brake toward rest, never interpret signed zero as a half turn.
+                0.
+            } else {
+                let look = normalize3(plane([-rot[2], -rot[5], -rot[8]], up));
+                let yaw = dot3(up, cross3(look, self.facing)).atan2(dot3(look, self.facing));
+                (yaw / h).clamp(-self.turn, self.turn)
+            };
             let change = scale3(up, rate - dot3(b.ang_vel, up));
             impulse = add3(impulse, bounded(b.momentum(change), turn_limit * h));
         }
@@ -952,6 +992,59 @@ mod checks {
             assert(not a.Active)
         "#)
     }
+    #[test]
+    fn manager_direction_properties_publish_normalized_values_and_ignore_invalid_up() {
+        let (lua, ctx, sched) = tests::setup_world(vec![]);
+        lua.load(format!("{SETUP}\n{}", r#"
+            changes=0
+            m:GetPropertyChangedSignal("UpDirection"):Connect(function()
+                changes+=1
+                assert(m.UpDirection==v(0,.6,.8))
+            end)
+            m.UpDirection=v(0,3,4)
+            m.UpDirection=v(0,6,8)
+            m.UpDirection=Vector3.zero
+            m.UpDirection=v(1,math.huge,2)
+            m.UpDirection=v(0/0,0,0)
+            assert(m.UpDirection==v(0,.6,.8))
+            assert(not pcall(function() m.UpDirection=3 end))
+            m.FacingDirection=v(1e30,0,0)
+            assert(m.FacingDirection==Vector3.xAxis)
+            m.FacingDirection=v(0,0,-1e-25)
+            assert(m.FacingDirection==-Vector3.zAxis)
+            m.MovingDirection=v(3,4,0)
+            assert(m.MovingDirection==v(.6,.8,0))
+            m.MovingDirection=v(.25,0,0)
+            assert(m.MovingDirection==v(.25,0,0))
+            m.MovingDirection=Vector3.zero
+            assert(m.MovingDirection==Vector3.zero)
+        "#)).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 1, 1. / 60.);
+        lua.load("assert(changes==1,tostring(changes))").exec().unwrap();
+    }
+
+    #[test]
+    fn air_controller_released_facing_coasts_or_brakes_without_turning() {
+        run(r#"
+            workspace.Gravity=0
+            p.CFrame=CFrame.new(0,12,0)*CFrame.Angles(0,1,0)
+            m.MovingDirection=Vector3.zero
+            m.FacingDirection=Vector3.zero
+            m.ActiveController=a
+            p.AssemblyAngularVelocity=v(0,3,0)
+            a.MaintainAngularMomentum=true
+            workspace:StepPhysics(.1)
+            assert(math.abs(p.AssemblyAngularVelocity.Y-3)<.001)
+            a.MaintainAngularMomentum=false
+            a.TurnMaxTorque=0
+            workspace:StepPhysics(.1)
+            assert(math.abs(p.AssemblyAngularVelocity.Y-3)<.001)
+            a.TurnMaxTorque=10000
+            workspace:StepPhysics(.1)
+            assert(p.AssemblyAngularVelocity.Magnitude<.001,tostring(p.AssemblyAngularVelocity))
+        "#)
+    }
+
     #[test]
     fn manager_air_respects_force_and_momentum() {
         run(r#"
