@@ -1734,6 +1734,7 @@ fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> 
                 error
             }
         })?;
+        super::web_lookup::cancel_waiter(lua, thread_key(&thread));
         if let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() {
             let scheduler = scheduler.clone();
             let key = thread_key(&thread);

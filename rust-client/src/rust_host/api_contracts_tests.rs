@@ -606,6 +606,51 @@ fn individual_user_lookups_respect_masks_and_pending_host_updates() -> Result<()
 }
 
 #[test]
+fn cancelled_profile_queries_release_capacity_without_cancelling_shared_fetch() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
+    #[derive(Default)]
+    struct Delayed(Mutex<()>, AtomicUsize);
+    impl Fetch for Delayed {
+        fn fetch(&self, _: &Request) -> std::result::Result<serde_json::Value, String> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            let _guard = self.0.lock().unwrap();
+            Ok(json!({"id":92,"name":"Current"}))
+        }
+    }
+    let (lua,_w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    let fetch = Arc::new(Delayed::default());
+    let guard = fetch.0.lock().unwrap();
+    set_fetch(&lua,fetch.clone());
+    lua.load(r#"
+        local function lookup()
+            return game.Players:GetNameFromUserIdAsync(92)
+        end
+        task.spawn(function() first=lookup() end)
+        for i=1,300 do
+            local t=task.spawn(function()
+                local ok,value=pcall(lookup)
+                if not ok then problem=value end
+                unexpected=true
+            end)
+            assert(not problem,problem)
+            task.cancel(t)
+        end
+        task.spawn(function() last=lookup() end)
+    "#).exec()?;
+    drop(guard);
+    for _ in 0..400 {
+        tick(&lua,&s);
+        if lua.load("return first~=nil and last~=nil").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load("assert(first=='Current' and last==first and not unexpected)").exec()?;
+    assert_eq!(fetch.1.load(Ordering::Relaxed),1);
+    Ok(())
+}
+
+#[test]
 fn group_override_finishes_one_waiter_and_preserves_the_shared_request() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};

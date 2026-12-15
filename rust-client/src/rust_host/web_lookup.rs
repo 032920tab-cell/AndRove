@@ -134,6 +134,7 @@ fn lookup_revision(ctx: &WorldRef, name: &str) -> LookupRevision {
 }
 
 struct Pending {
+    owner: usize,
     revision: std::cell::Cell<LookupRevision>,
     request: Request,
     slot: Slot,
@@ -144,7 +145,9 @@ struct Pending {
 struct State {
     fetch: Arc<dyn Fetch>,
     cache: lookup_cache::Cache,
-    in_flight: HashMap<Request, Slot>,
+    // Only workers and waiters own replies. An abandoned fetch releases
+    // its response on completion even if this VM never looks up another ID.
+    in_flight: HashMap<Request, std::sync::Weak<Reply>>,
     // Invalidated lookups still consume a worker until the fetch ends.
     detached: Vec<std::sync::Weak<Reply>>,
     waiting: HashMap<u64, Rc<Pending>>,
@@ -154,11 +157,28 @@ struct State {
 
 type StateRef = Rc<RefCell<State>>;
 
+/// A closed task will never poll its token again. Keep only a numeric
+/// thread key so the lookup cannot keep a suspended Luau stack alive.
+pub(super) fn cancel_waiter(lua: &Lua, owner: usize) {
+    let Some(state) = lua.app_data_ref::<StateRef>() else { return };
+    let mut s = state.borrow_mut();
+    if s.waiting.is_empty() { return; }
+    let before = s.waiting.len();
+    s.waiting.retain(|_, p| p.owner != owner);
+    if before != s.waiting.len() {
+        s.prune_abandoned();
+    }
+}
+
 impl State {
+    fn prune_abandoned(&mut self) {
+        self.in_flight.retain(|_, slot| slot.strong_count() != 0);
+    }
+
     fn detach(&mut self, request: &Request) {
         if let Some(slot) = self.in_flight.remove(request) {
-            if slot.get().is_none() {
-                self.detached.push(Arc::downgrade(&slot));
+            if slot.upgrade().is_some_and(|reply| reply.get().is_none()) {
+                self.detached.push(slot);
             }
         }
     }
@@ -257,14 +277,17 @@ fn begin(lua: &Lua, start: Start, can_wait: bool, revision: LookupRevision) -> m
     // Allow a resumed caller to observe its own timeout even if another
     // script starts a lookup earlier in the same scheduler frame.
     s.waiting.retain(|_, p| p.deadline + REQUEST_DEADLINE > now);
-    s.in_flight.retain(|_, slot| slot.get().is_none() || Arc::strong_count(slot) > 1);
     if s.waiting.len() >= 256 {
         s.waiting.retain(|_, p| p.deadline > now);
     }
+    s.prune_abandoned();
     if s.waiting.len() >= 256 {
         return Err(err("too many pending web queries"));
     }
-    if !s.in_flight.contains_key(&request) {
+    let slot = if let Some(slot) = s.in_flight.get(&request).and_then(std::sync::Weak::upgrade) {
+        slot
+    } else {
+        s.in_flight.remove(&request);
         s.detached.retain(|slot| slot.upgrade().is_some_and(|reply| reply.get().is_none()));
         if s.in_flight.len() + s.detached.len() >= MAX_IN_FLIGHT {
             return Err(err("too many Roblox web requests at once; try again shortly"));
@@ -280,12 +303,13 @@ fn begin(lua: &Lua, start: Start, can_wait: bool, revision: LookupRevision) -> m
                 let _ = thread_slot.set(result.map(Arc::new));
             })
             .map_err(|_| err("could not start a web request"))?;
-        s.in_flight.insert(request.clone(), slot);
-    }
+        s.in_flight.insert(request.clone(), Arc::downgrade(&slot));
+        slot
+    };
     let token = s.next_token;
     s.next_token += 1;
-    let slot = s.in_flight[&request].clone();
     s.waiting.insert(token, Rc::new(Pending {
+        owner: lua.current_thread().to_pointer() as usize,
         request, slot, finish, deadline: now + REQUEST_DEADLINE, revision: revision.into(),
     }));
     Ok(MultiValue::from_vec(vec![Value::Boolean(false), Value::Number(token as f64)]))
@@ -320,7 +344,7 @@ fn poll(lua: &Lua, token: u64, revision: LookupRevision) -> mlua::Result<MultiVa
         s.waiting.remove(&token);
         // Late joiners still own their slot. A retry after a failure may have
         // already installed a different slot for the same request.
-        if s.in_flight.get(&p.request).is_some_and(|slot| Arc::ptr_eq(slot, &p.slot)) {
+        if s.in_flight.get(&p.request).is_some_and(|slot| slot.as_ptr() == Arc::as_ptr(&p.slot)) {
             if let Some(reply) = reply {
                 s.in_flight.remove(&p.request);
                 if let Ok(row) = reply {
@@ -357,7 +381,7 @@ mod deadline_tests {
         for i in 0..MAX_IN_FLIGHT {
             let request = avatar_request(i as i64 + 1);
             let slot = Arc::new(OnceLock::new());
-            state.borrow_mut().in_flight.insert(request.clone(), slot.clone());
+            state.borrow_mut().in_flight.insert(request.clone(), Arc::downgrade(&slot));
             workers.push(slot);
             begin(&lua, start(&request), true, (0,0))?;
             let token = i as u64 + 1;
@@ -379,7 +403,7 @@ mod deadline_tests {
         let state = state(&lua);
         let request = avatar_request(12);
         let slot = Arc::new(OnceLock::new());
-        state.borrow_mut().in_flight.insert(request.clone(), slot.clone());
+        state.borrow_mut().in_flight.insert(request.clone(), Arc::downgrade(&slot));
         begin(&lua, start(&request), true, (0,0))?;
         begin(&lua, start(&request), true, (0,0))?;
         Rc::get_mut(state.borrow_mut().waiting.get_mut(&1).unwrap()).unwrap().deadline =
@@ -394,6 +418,23 @@ mod deadline_tests {
             assert_eq!(poll(&lua, token, (0,0))?[1], Value::Boolean(true));
         }
         assert!(state.borrow().cache.get(&request).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn abandoned_reply_drops_when_worker_finishes_without_another_poll() -> mlua::Result<()> {
+        let lua = Lua::new();
+        let state = state(&lua);
+        let request = avatar_request(72);
+        let worker = Arc::new(OnceLock::new());
+        state.borrow_mut().in_flight.insert(request.clone(), Arc::downgrade(&worker));
+        begin(&lua, start(&request), true, (0,0))?;
+        cancel_waiter(&lua, lua.current_thread().to_pointer() as usize);
+        let reply = Arc::new(Json::Bool(true));
+        let observer = Arc::downgrade(&reply);
+        worker.set(Ok(reply)).unwrap();
+        drop(worker);
+        assert!(observer.upgrade().is_none());
         Ok(())
     }
 }
