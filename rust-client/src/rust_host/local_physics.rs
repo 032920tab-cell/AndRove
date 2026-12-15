@@ -5126,17 +5126,14 @@ fn apply_constraint_actuators(
         }
         ConstraintKind::Prismatic {
             ref spin,
-            responsiveness,
             actuator_type,
-            velocity,
-            speed,
-            motor_max_force,
-            motor_max_accel,
-            servo_max_force,
-            target_position,
             ..
         } => {
-            if let Some(spin) = spin.as_ref().filter(|_| inv_m0 > 0. && inv_m1 > 0.) {
+            if let Some(spin) = spin {
+                // Fixed cylinders solve both motors together after gravity.
+                if inv_m0 == 0. || inv_m1 == 0. {
+                    return;
+                }
                 spin.drive(mc, assemblies, h, &r0, &r1, p1);
             }
             let inv_sum = inv_m0 + inv_m1;
@@ -5149,17 +5146,8 @@ fn apply_constraint_actuators(
             }
             let s = dot3(sub3(p1, p0), axis);
             let vs = dot3(sub3(v1, v0), axis);
-            let (desired_v, max_change, max_force) = if actuator_type == 1 {
-                if motor_max_force <= 0.0 {
-                    return;
-                }
-                (velocity, motor_max_accel.max(0.) * h, motor_max_force)
-            } else {
-                if servo_max_force <= 0.0 {
-                    return;
-                }
-                let dv = ((target_position - s) * responsiveness.min(1. / h)).clamp(-speed, speed);
-                (dv, f64::INFINITY, servo_max_force)
+            let Some((desired_v, max_change, max_impulse)) = slider::drive_limits(&mc.kind, s, h) else {
+                return;
             };
             if let (Some(i), Some(j)) = (mc.ep0.body(), mc.ep1.body()) {
                 if let Ok([a, b]) = assemblies.get_disjoint_mut([i, j]) {
@@ -5168,11 +5156,11 @@ fn apply_constraint_actuators(
                         axis: col0(&r1),
                         stop: spin.angular_stop(&r0, &r1),
                     });
-                    slider::drive_pair(a, b, axis, p1, pivot, desired_v, max_change, max_force * h);
+                    slider::drive_pair(a, b, axis, p1, pivot, desired_v, max_change, max_impulse);
                 }
                 return;
             }
-            let limit_dv = max_change.min(max_force * inv_sum * h);
+            let limit_dv = max_change.min(max_impulse * inv_sum);
             let diff_v = desired_v - vs;
             let applied_dv = if limit_dv >= diff_v.abs() {
                 diff_v

@@ -72,6 +72,35 @@ pub(super) fn rotation_error(a: &[f64; 9], b: &[f64; 9]) -> Option<([f64; 3], f6
     Some((axis, sine.atan2(cosine)))
 }
 
+pub(super) fn drive_limits(kind: &ConstraintKind, station: f64, h: f64) -> Option<(f64, f64, f64)> {
+    let ConstraintKind::Prismatic {
+        actuator_type,
+        velocity,
+        motor_max_force,
+        motor_max_accel,
+        servo_max_force,
+        speed,
+        responsiveness,
+        target_position,
+        ..
+    } = *kind
+    else {
+        return None;
+    };
+    match actuator_type {
+        1 if motor_max_force > 0. => Some((velocity, motor_max_accel * h, motor_max_force * h)),
+        2 if servo_max_force > 0. => {
+            let request = (target_position - station) * responsiveness.min(1. / h);
+            Some((
+                request.clamp(-speed, speed),
+                f64::INFINITY,
+                servo_max_force * h,
+            ))
+        }
+        _ => None,
+    }
+}
+
 // Response to a unit slide impulse. Eliminate axial translation first,
 // then solve common rotation and (for cylinders) independent twist.
 pub(super) fn drive_pair(

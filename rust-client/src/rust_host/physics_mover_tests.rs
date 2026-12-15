@@ -1751,6 +1751,59 @@ fn cylinder_free_spin_responds_to_gravity_about_an_offset_rail() {
 }
 
 #[test]
+fn cylinder_fixed_linear_motor_shares_impulse_with_twist() {
+    run(r#"
+        p.Anchored = true
+        local q,b = body(0)
+        b.CFrame = CFrame.new(0,0,2)*CFrame.Angles(0,0,math.pi/2)
+        local c = Instance.new("CylindricalConstraint",workspace)
+        c.Attachment0,c.Attachment1 = a,b
+        c.InclinationAngle = 90
+        c.ActuatorType,c.AngularActuatorType = Enum.ActuatorType.Motor,Enum.ActuatorType.Motor
+        c.AngularVelocity = 0
+        -- Slide change = J/8 + 2*spin; spin = (2*J + K)/(16/3).
+        for _,case in {{240,0,5,.125,.375},{10000,0,1,1/7,3/7},
+                       {10000,10000,1,1,0},{240,160,5,.125,.25}} do
+            q.CFrame = p.CFrame*CFrame.new(0,0,-2)
+            q.AssemblyAngularVelocity,q.AssemblyLinearVelocity = Vector3.zero,Vector3.zero
+            c.MotorMaxForce,c.MotorMaxTorque,c.Velocity = case[1],case[2],case[3]
+            workspace:StepPhysics(1/240)
+            near(q.AssemblyAngularVelocity,v(0,case[5],0),"offset spin")
+            local slide = v(case[4]+2*case[5],0,0)
+            local orbit = v(0,case[5],0):Cross(q.Position-b.WorldPosition)
+            near(q.AssemblyLinearVelocity,slide+orbit,"center speed")
+            near(q:GetVelocityAtPosition(b.WorldPosition),v(case[4]+2*case[5],0,0),"slide")
+        end
+    "#);
+}
+
+#[test]
+fn cylinder_moving_rail_servo_uses_fixed_pivot_and_angular_stop() {
+    run(r#"
+        local q,b = body(3)
+        q.Anchored = true
+        b.CFrame = CFrame.Angles(0,0,math.pi/2)
+        a.Position = v(-3,0,2)
+        local c = Instance.new("CylindricalConstraint",workspace)
+        c.Attachment0,c.Attachment1 = a,b
+        c.InclinationAngle = 90
+        c.ActuatorType = Enum.ActuatorType.Servo
+        c.TargetPosition,c.Speed,c.ServoMaxForce = 5,1,10000
+        c.LowerAngle,c.UpperAngle = 0,0
+        for _,locked in {false,true} do
+            c.AngularLimitsEnabled = locked
+            p.CFrame = q.CFrame*CFrame.new(0,0,-2)
+            p.AssemblyAngularVelocity,p.AssemblyLinearVelocity = Vector3.zero,Vector3.zero
+            workspace:StepPhysics(1/240)
+            near(p.AssemblyAngularVelocity,v(0,if locked then 0 else -3/7,0),"rail twist")
+            local orbit = v(0,if locked then 0 else -3/7,0):Cross(p.Position-b.WorldPosition)
+            near(p.AssemblyLinearVelocity,orbit-a.WorldAxis,"rail speed")
+            near(p:GetVelocityAtPosition(b.WorldPosition),-a.WorldAxis,"servo speed")
+        end
+    "#);
+}
+
+#[test]
 fn cylinder_motor_slides_along_rail_and_spins_about_inclined_axis() {
     run(r#"
         p.Anchored = true
