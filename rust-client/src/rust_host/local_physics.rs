@@ -2046,7 +2046,8 @@ fn moving_support_load(
     ctx: &world::WorldRef, id: &str, class: &str, part: &str, attachments: [&str; 2], reversed: bool,
 ) -> bool {
     if !matches!(class, "PrismaticConstraint" | "CylindricalConstraint" | "HingeConstraint" | "BallSocketConstraint"
-        | "RodConstraint" | "RopeConstraint" | "SpringConstraint" | "PlaneConstraint")
+        | "RodConstraint" | "RopeConstraint" | "SpringConstraint" | "PlaneConstraint"
+        | "UniversalConstraint" | "TorsionSpringConstraint")
         || !part_has_active_local_velocity(ctx, part)
     {
         return false;
@@ -2055,13 +2056,15 @@ fn moving_support_load(
     let Some((point, frame)) = read_attachment_world_frame(ctx, att) else { return false };
     let Some((origin, _)) = read_part_frame(ctx, part) else { return false };
     let (velocity, angular) = support_motion(ctx, part, origin, point);
-    if non_zero_vec3(angular) && matches!(class, "HingeConstraint" | "CylindricalConstraint" | "BallSocketConstraint") {
+    if non_zero_vec3(angular) && matches!(class, "HingeConstraint" | "CylindricalConstraint"
+        | "BallSocketConstraint" | "UniversalConstraint" | "TorsionSpringConstraint") {
         let Some((_, other)) = read_attachment_world_frame(ctx, other_att) else { return false };
         let (a, b, relative) = if reversed { (other, frame, angular) }
             else { (frame, other, scale3(angular, -1.)) };
         let loaded = match class {
             "HingeConstraint" => cylinder::Spin::hinge(ctx, id).spin_load(&a, &b, relative),
             "CylindricalConstraint" => cylinder::Spin::read(ctx, id).spin_load(&a, &b, relative),
+            "TorsionSpringConstraint" => torsion::Spring::read(ctx, id).spin_load(&a, &b, relative),
             _ => physics_socket::Socket::read(ctx, id, class).spin_load(&a, &b, relative),
         };
         if loaded { return true; }
@@ -2094,7 +2097,8 @@ fn moving_support_load(
                 _ => false,
             }
         }
-        "HingeConstraint" | "BallSocketConstraint" => non_zero_vec3(velocity),
+        "TorsionSpringConstraint" => false,
+        "HingeConstraint" | "BallSocketConstraint" | "UniversalConstraint" => non_zero_vec3(velocity),
         _ => {
             let Some((tip, other)) = read_attachment_world_frame(ctx, other_att)
                 else { return false };

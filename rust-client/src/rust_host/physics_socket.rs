@@ -85,6 +85,17 @@ impl Socket {
     }
 
     pub(super) fn spin_load(self, a: &[f64; 9], b: &[f64; 9], relative: [f64; 3]) -> bool {
+        if self.universal && dot3(cross3(col1(a), col1(b)), relative).abs() > 1e-6 {
+            return true;
+        }
+        if let Some(max) = self.cone {
+            if max == 0. {
+                if non_zero_vec3(cross3(col0(a), relative)) { return true; }
+            } else if max < std::f64::consts::PI {
+                let (axis, angle) = swing(a, b);
+                if angle >= max - 1e-7 && dot3(relative, axis) > 1e-6 { return true; }
+            }
+        }
         self.friction > 0. || self.twist.is_some_and(|(lo, hi)| {
             AngularStop::at(twist(a, b), lo, hi)
                 .is_some_and(|side| side.blocks(dot3(relative, col0(b))))
@@ -116,8 +127,12 @@ impl Socket {
             let (_, r0, ..) = eval_endpoint(&mc.ep0, bodies);
             let (_, r1, ..) = eval_endpoint(&mc.ep1, bodies);
             let (axis, angle) = swing(&r0, &r1);
-            if angle > max {
-                Self::limit(mc, bodies, axis, angle - max, self.restitution);
+            if max < std::f64::consts::PI && angle >= max - 1e-7 {
+                if max == 0. {
+                    Self::lock_swing(mc, bodies, axis, angle, col0);
+                } else {
+                    Self::limit(mc, bodies, axis, (angle - max).max(0.), self.restitution);
+                }
                 if self.universal {
                     // Restore perpendicularity by twisting around the second
                     // primary axis. This leaves the corrected tilt unchanged.
@@ -147,6 +162,38 @@ impl Socket {
             }
         }
         pin(mc, bodies);
+    }
+
+    // A collapsed cone removes two angular degrees of freedom. Its
+    // boundary has no unique normal, so a single stop impulse is insufficient.
+    pub(super) fn lock_swing(
+        mc: &MechanicalConstraintSpec,
+        bodies: &mut [SimulatedAssembly],
+        axis: [f64; 3],
+        angle: f64,
+        primary: fn(&[f64; 9]) -> [f64; 3],
+    ) {
+        if angle > 1e-10 {
+            Self::rotate(mc, bodies, axis, angle, 0.);
+        }
+        let (_, frame, _, wa, ..) = eval_endpoint(&mc.ep0, bodies);
+        let relative = sub3(mc.ep1.angular(bodies), wa);
+        let tangent = cross3(primary(&frame), axis);
+        let ids = [mc.ep0.body(), mc.ep1.body()];
+        let response = |n| ids.into_iter().flatten()
+            .fold([0.; 3], |sum, i| add3(sum, bodies[i].spin(n)));
+        let u = response(axis);
+        let v = response(tangent);
+        let (aa, ab, bb) = (dot3(axis, u), dot3(axis, v), dot3(tangent, v));
+        let det = aa * bb - ab * ab;
+        if det <= 0. { return; }
+        let (x, y) = (dot3(axis, relative), dot3(tangent, relative));
+        let impulse = add3(scale3(axis, (bb*x - ab*y)/det), scale3(tangent, (aa*y - ab*x)/det));
+        for (id, sign) in ids.into_iter().zip([1., -1.]) {
+            if let Some(i) = id {
+                bodies[i].ang_vel = add3(bodies[i].ang_vel, bodies[i].spin(scale3(impulse, sign)));
+            }
+        }
     }
 
     pub(super) fn limit(

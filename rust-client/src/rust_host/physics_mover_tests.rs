@@ -204,6 +204,78 @@ fn hinge_uses_support_motion_and_motor_speed_relative_to_the_pivot() {
 }
 
 #[test]
+fn zero_swing_cones_share_tilt_momentum_between_free_bodies() {
+    for cls in ["BallSocketConstraint", "TorsionSpringConstraint"] {
+        run(&format!(r#"
+            local q,b = body(0)
+            local c = Instance.new("{cls}",workspace)
+            c.Attachment0,c.Attachment1 = a,b
+            if c:IsA("BallSocketConstraint") then
+                c.UpperAngle = 0
+            else
+                c.MaxAngle,c.Stiffness,c.Damping = 0,0,0
+            end
+            c.LimitsEnabled,c.Restitution = true,1
+            p.AssemblyAngularVelocity = v(0,0,-2)
+            q.AssemblyAngularVelocity = v(0,0,6)
+            step()
+            near(p.AssemblyAngularVelocity,v(0,0,2))
+            near(q.AssemblyAngularVelocity,v(0,0,2))
+            near(a.WorldAxis,b.WorldAxis)
+        "#));
+    }
+}
+
+#[test]
+fn moving_support_respects_swing_cones_free_spin_and_universal_axes() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 0
+        cases = {}
+        local v = Vector3.new
+        local function pair(cls,reverse,angle,limit,spin,want)
+            local base = Instance.new("Part",workspace)
+            base.Anchored,base.CanCollide = true,false
+            base.Position = v(0,50,#cases*10)
+            local tip = Instance.new("Part",workspace)
+            tip.Anchored,tip.CanCollide = false,false
+            tip.Position = base.Position
+            local a,b = Instance.new("Attachment",base),Instance.new("Attachment",tip)
+            b.CFrame = CFrame.Angles(0,0,math.rad(angle))
+            local c = Instance.new(cls,workspace)
+            if cls == "UniversalConstraint" then
+                b.CFrame *= CFrame.Angles(math.pi/2,0,0)
+            elseif cls == "TorsionSpringConstraint" then
+                c.Stiffness,c.Damping = 0,0
+            end
+            c.Attachment0,c.Attachment1 = if reverse then b else a,if reverse then a else b
+            c.LimitsEnabled,c.Restitution = true,.5
+            c[if cls == "BallSocketConstraint" then "UpperAngle" else "MaxAngle"] = limit
+            table.insert(cases,{base,tip,spin,want,cls})
+        end
+        for _,reverse in {false,true} do
+            for _,cls in {"BallSocketConstraint","UniversalConstraint","TorsionSpringConstraint"} do
+                pair(cls,reverse,45,45,v(0,0,-4),v(0,0,-6))
+                pair(cls,reverse,45,45,v(0,0,4),Vector3.zero)
+                pair(cls,reverse,0,45,v(0,0,-4),Vector3.zero)
+            end
+            pair("UniversalConstraint",reverse,0,45,v(3,2,1),v(3,0,0))
+            pair("BallSocketConstraint",reverse,0,0,v(3,2,1),v(0,2,1))
+            pair("TorsionSpringConstraint",reverse,0,0,v(3,2,1),v(3,0,1))
+        end
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 6, 1./60.);
+    lua.load("for _,t in cases do t[1].AssemblyAngularVelocity = t[3] end").exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+    lua.load(r#"
+        for i,t in cases do
+            local actual = t[2].AssemblyAngularVelocity
+            assert((actual-t[4]).Magnitude<1e-4, i.." "..t[5].." got "..tostring(actual).." expected "..tostring(t[4]))
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn angular_stops_and_brakes_use_support_spin_in_either_order() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

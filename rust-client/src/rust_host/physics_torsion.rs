@@ -58,6 +58,13 @@ impl Spring {
             || self.limit.is_some_and(|max| displacement > max + 1e-5)
     }
 
+    pub(super) fn spin_load(self, a: &[f64; 9], b: &[f64; 9], relative: [f64; 3]) -> bool {
+        let rate = dot3(axis(a, b, relative), relative);
+        (self.cap > 0. && (self.damping > 0. || self.stiffness > 0.) && rate.abs() > 1e-6)
+            || self.limit.is_some_and(|max| max < std::f64::consts::PI
+                && angle(a, b) >= max - 1e-7 && rate > 1e-6)
+    }
+
     pub(super) fn apply(
         self,
         mc: &MechanicalConstraintSpec,
@@ -95,12 +102,14 @@ impl Spring {
         let (_, a, _, wa, ..) = eval_endpoint(&mc.ep0, bodies);
         let (_, b, _, wb, ..) = eval_endpoint(&mc.ep1, bodies);
         let error = angle(&a, &b) - max;
-        if error > 1e-10 {
+        if max == 0. {
+            physics_socket::Socket::lock_swing(mc, bodies, axis(&a, &b, sub3(wb, wa)), error, col1);
+        } else if max < std::f64::consts::PI && error >= -1e-7 {
             physics_socket::Socket::limit(
                 mc,
                 bodies,
                 axis(&a, &b, sub3(wb, wa)),
-                error,
+                error.max(0.),
                 self.restitution,
             );
         }
