@@ -17,6 +17,17 @@ struct Player {
     parent: Option<String>,
     character: Option<String>,
     announced: Option<String>,
+    appearance_loaded: bool,
+}
+
+const APPEARANCE_FLAGS: [&str; 2] = ["InternalCharacterAppearanceLoaded", "AppearanceDidLoad"];
+
+pub(super) fn appearance_loaded(lua: &Lua, ctx: &WorldRef, id: &str) -> bool {
+    let registry = state(lua, ctx);
+    let players = registry.borrow();
+    players.players.get(id).is_some_and(|p| {
+        p.appearance_loaded && p.announced.as_deref().is_some_and(|char| ctx.borrow().nodes.is_live(char))
+    })
 }
 
 #[derive(Default)]
@@ -67,6 +78,8 @@ fn state(lua: &Lua, ctx: &WorldRef) -> StateRef {
                         id.to_owned(),
                         Player {
                             parent: node.parent.clone(),
+                            appearance_loaded: character.is_some() && APPEARANCE_FLAGS.iter()
+                                .find_map(|key| world::node_property(node, key)?.as_bool()).unwrap_or(false),
                             character,
                             announced,
                         },
@@ -186,6 +199,7 @@ fn change_character(
         events.push(Event::new(id, "CharacterRemoving", Some(old)));
     }
     player.character = new;
+    player.appearance_loaded = false;
     if available {
         player.announced = player.character.clone();
         events.push(Event::new(id, "CharacterAdded", player.character.clone()));
@@ -299,8 +313,10 @@ pub(super) fn prepare(
         .any(|a| match a["kind"].as_str() {
             Some("create") => pending || a["node"]["class_name"] == "Player",
             Some("remove" | "destroy") => true,
+            Some("event") => a["name"] == "CharacterAppearanceLoaded",
             Some("set" | "set_property") => {
-                (field(a, "Character").is_some() || field(a, "Parent").is_some())
+                (field(a, "Character").is_some() || field(a, "Parent").is_some()
+                    || APPEARANCE_FLAGS.iter().any(|key| field(a, key).is_some()))
                     && a["id"]
                         .as_str()
                         .is_some_and(|id| state.borrow().players.contains_key(id))
@@ -371,6 +387,15 @@ pub(super) fn prepare(
                         .as_ref()
                         .is_some_and(|id| available.get(id) == Some(&true));
                     change_character(id, player, character, present, &mut events);
+                    if let Some(loaded) = APPEARANCE_FLAGS.iter().find_map(|key| {
+                        if let Some(props) = action["node"].get("properties") {
+                            props.get(key)?.as_bool()
+                        } else {
+                            shared?.lookup_node(id)?.property(key).ok()??.as_bool()
+                        }
+                    }) {
+                        player.appearance_loaded = loaded && player.character.is_some();
+                    }
                 } else if let Some(mut player) = players.remove(id) {
                     membership(id, &mut player, None, service.as_deref(), &mut events);
                 }
@@ -396,6 +421,16 @@ pub(super) fn prepare(
                             .is_some_and(|id| available.get(id) == Some(&true));
                         change_character(id, player, character, present, &mut events);
                     }
+                    if let Some(loaded) = APPEARANCE_FLAGS.iter().find_map(|key| field(action, key)?.as_bool()) {
+                        player.appearance_loaded = loaded && player.character.is_some();
+                    }
+                }
+            }
+            Some("event") if action["name"] == "CharacterAppearanceLoaded" => {
+                if let Some(player) = players.get_mut(id) {
+                    if player.character.is_some() && reference(&action["arguments"][0]) == player.character {
+                        player.appearance_loaded = true;
+                    }
                 }
             }
             Some("remove" | "destroy") => {
@@ -406,6 +441,9 @@ pub(super) fn prepare(
                 for (id, present) in &mut available {
                     if *present && inside(ctx, &parents, id, &roots) {
                         *present = false;
+                        for player in players.values_mut().filter(|p| p.character.as_ref() == Some(id)) {
+                            player.appearance_loaded = false;
+                        }
                     }
                 }
                 let mut removed = players
@@ -507,6 +545,7 @@ pub(super) fn local_character(
             Player {
                 parent: ctx.borrow().nodes.parent(id).flatten(),
                 announced: character.as_ref().filter(|id| model(ctx, id)).cloned(),
+                appearance_loaded: false,
                 character,
             }
         });

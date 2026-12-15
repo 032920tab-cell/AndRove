@@ -1709,10 +1709,7 @@ fn player_method(
                     "HasAppearanceLoaded takes no arguments".into(),
                 ));
             }
-            let loaded = world::get_property(ctx, id, "CharacterAppearanceLoaded")
-                .ok()
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+            let loaded = super::player_lifecycle::appearance_loaded(lua, ctx, id);
             result.push_back(Value::Boolean(loaded));
         }
         "ClearCharacterAppearance" => {

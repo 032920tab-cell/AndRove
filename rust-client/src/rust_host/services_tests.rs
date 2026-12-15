@@ -2569,6 +2569,49 @@ fn teleport_service_auto_provisions_records_bounded_requests_options_settings_gu
 }
 
 #[test]
+fn appearance_completion_is_bound_to_the_current_character() {
+    let snapshot = json!({"version":1,"sequence":0,"services":{"Players":"players"},
+        "local_player":"p","nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"players","class_name":"Players","name":"Players","parent":"game"},
+            {"id":"p","class_name":"Player","name":"Tester","parent":"players",
+             "properties":{"Character":{"$ref":"a"},"InternalCharacterAppearanceLoaded":true}},
+            {"id":"a","class_name":"Model","name":"A","parent":"game"},
+            {"id":"b","class_name":"Model","name":"B","parent":"game"}
+        ]});
+    let ctx = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    crate::rust_host::install_bindings(&lua, &ctx).unwrap();
+    let loaded = || lua.load("return game.Players.LocalPlayer:HasAppearanceLoaded()").eval::<bool>().unwrap();
+    let apply = |sequence: u64, actions| world::apply_delta_with_lua(
+        &lua, &ctx, &json!({"version":1,"delta":true,"sequence":sequence,"actions":actions}), None
+    ).unwrap();
+    assert!(loaded());
+    apply(1,json!([{"kind":"set","sequence":1,"id":"p","fields":{"Character":{"$ref":"b"}}}]));
+    assert!(!loaded());
+    apply(2,json!([{"kind":"event","sequence":2,"id":"p","name":"CharacterAppearanceLoaded","arguments":[{"$ref":"a"}]}]));
+    assert!(!loaded());
+    apply(3,json!([{"kind":"event","sequence":3,"id":"p","name":"CharacterAppearanceLoaded","arguments":[{"$ref":"b"}]}]));
+    assert!(loaded());
+    apply(4,json!([{"kind":"set","sequence":4,"id":"p","fields":{"InternalCharacterAppearanceLoaded":false}}]));
+    assert!(!loaded());
+    apply(5,json!([{"kind":"set","sequence":5,"id":"p","fields":{"AppearanceDidLoad":true}}]));
+    assert!(loaded());
+    apply(6,json!([{"kind":"set","sequence":6,"id":"p","fields":{"Character":null}}]));
+    assert!(!loaded());
+    apply(7,json!([{"kind":"set","sequence":7,"id":"p","fields":{
+        "Character":{"$ref":"late"},"InternalCharacterAppearanceLoaded":true
+    }}]));
+    assert!(!loaded());
+    apply(8,json!([{"kind":"create","sequence":8,"node":{
+        "id":"late","class_name":"Model","name":"Late","properties":{}
+    }}]));
+    assert!(loaded());
+    apply(9,json!([{"kind":"destroy","sequence":9,"id":"late"}]));
+    assert!(!loaded());
+}
+
+#[test]
 fn player_distance_tracks_head_motion_and_absent_characters() {
     let snapshot = json!({"version":1,"sequence":1,"services":{"Players":"players"},
         "nodes":[
@@ -2623,7 +2666,7 @@ fn player_and_players_expose_ping_social_group_appearance_and_fallback_propertie
             {"id": "colors", "class_name": "BodyColors", "name": "Body Colors", "parent": "char", "properties": {}, "server_owned": true},
             {"id": "cmesh", "class_name": "CharacterMesh", "name": "TorsoMesh", "parent": "char", "properties": {}, "server_owned": true},
             {"id": "tool", "class_name": "Tool", "name": "Sword", "parent": "char", "properties": {}, "server_owned": true},
-            {"id": "plr", "class_name": "Player", "name": "Tester", "parent": "players", "properties": {"UserId": 42, "Character": {"$ref": "char"}}, "server_owned": true},
+            {"id": "plr", "class_name": "Player", "name": "Tester", "parent": "players", "properties": {"UserId": 42, "Character": {"$ref": "char"}, "AppearanceDidLoad": true}, "server_owned": true},
             {"id": "plr_no_char", "class_name": "Player", "name": "Spectator", "parent": "players", "properties": {"UserId": 77}, "server_owned": true}
         ]
     });
@@ -2659,7 +2702,7 @@ fn player_and_players_expose_ping_social_group_appearance_and_fallback_propertie
 
         -- Appearance helpers
         assert(plr:HasAppearanceLoaded() == true)
-        assert(spec:HasAppearanceLoaded() == true)
+        assert(spec:HasAppearanceLoaded() == false)
         assert(pcall(function() plr:HasAppearanceLoaded(true) end))
 
         -- ClearCharacterAppearance removes appearance items while keeping rig & tools
