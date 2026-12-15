@@ -3059,6 +3059,70 @@ fn automatic_motion_shares_momentum_with_resting_springs_and_taut_ropes() {
 }
 
 #[test]
+fn linked_springs_balance_an_offset_load_with_torsion() {
+    run(r#"
+        workspace.Gravity=60
+        p.Anchored=true
+        local q,b=body(0)
+        q.Position=p.Position-v(0,10,0)
+        a.Position,b.Position=v(1,0,0),v(1,0,0)
+        local s=Instance.new("SpringConstraint",workspace)
+        s.Attachment0,s.Attachment1=a,b
+        s.FreeLength,s.Stiffness,s.Damping=8,240,1920
+        local t=Instance.new("TorsionSpringConstraint",workspace)
+        b.CFrame=CFrame.new(1,0,0)*CFrame.Angles(0,0,math.pi/2)
+        t.Attachment0,t.Attachment1=a,b
+        t.Stiffness,t.Damping=960/math.pi,1280
+        workspace:StepPhysics(1/240)
+        near(q.AssemblyAngularVelocity,Vector3.zero,"balanced twist")
+        near(q.AssemblyLinearVelocity,Vector3.zero,"balanced weight")
+        near(s:GetDebugAppliedTorque(1),v(0,0,480),"lever")
+        near(t:GetDebugAppliedTorque(1),v(0,0,-480),"torsion")
+        near(t:GetDebugAppliedForce(1),Vector3.zero,"no pinning")
+    "#);
+}
+
+#[test]
+fn linked_springs_limit_combined_swing_torque() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        q.Position=p.Position-v(0,10,0)
+        a.Position,b.Position=v(1,0,0),v(1,0,0)
+        local s=Instance.new("SpringConstraint",workspace)
+        s.Attachment0,s.Attachment1=a,b
+        s.FreeLength,s.Stiffness,s.Damping=8,240,0
+        local t=Instance.new("TorsionSpringConstraint",workspace)
+        t.Attachment0,t.Attachment1=a,b
+        t.Stiffness,t.Damping,t.MaxTorque=0,1280,160
+        q.AssemblyAngularVelocity=v(.25,2,0)
+        workspace:StepPhysics(1/240)
+        local torque=t:GetDebugAppliedTorque(1)
+        assert(torque.X<0 and torque.Z<0 and math.abs(torque.Magnitude-160)<.001,tostring(torque))
+        assert(math.abs(q.AssemblyAngularVelocity.Y-2)<.001)
+        near(torque,-t:GetDebugAppliedTorque(0),"torque reaction")
+    "#);
+}
+
+#[test]
+fn linked_springs_transmit_swing_without_damping_axial_spin() {
+    run(r#"
+        local q,b=body(5)
+        local r,c=body(10)
+        for _,ends in {{a,b},{b,c}} do
+            local s=Instance.new("TorsionSpringConstraint",workspace)
+            s.Attachment0,s.Attachment1=ends[1],ends[2]
+            s.Stiffness,s.Damping=0,1280
+        end
+        p.AssemblyAngularVelocity=v(0,2,8)
+        workspace:StepPhysics(1/240)
+        near(p.AssemblyAngularVelocity,v(0,2,5),"chain head")
+        near(q.AssemblyAngularVelocity,v(0,0,2),"chain center")
+        near(r.AssemblyAngularVelocity,v(0,0,1),"chain tail")
+    "#);
+}
+
+#[test]
 fn linked_springs_transmit_damping_through_a_chain() {
     run(r#"
         local q,b=body(5)

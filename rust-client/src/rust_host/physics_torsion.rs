@@ -3,9 +3,9 @@ use super::*;
 
 #[derive(Clone, Copy)]
 pub(super) struct Spring {
-    stiffness: f64,
-    damping: f64,
-    cap: f64,
+    pub(super) stiffness: f64,
+    pub(super) damping: f64,
+    pub(super) cap: f64,
     limit: Option<f64>,
     restitution: f64,
 }
@@ -15,7 +15,7 @@ pub(super) fn angle(a: &[f64; 9], b: &[f64; 9]) -> f64 {
     len3(cross3(u, v)).atan2(dot3(u, v))
 }
 
-fn axis(a: &[f64; 9], b: &[f64; 9], relative: [f64; 3]) -> [f64; 3] {
+pub(super) fn axis(a: &[f64; 9], b: &[f64; 9], relative: [f64; 3]) -> [f64; 3] {
     let u = col1(a);
     let cross = cross3(u, col1(b));
     if len3(cross) > 1e-10 {

@@ -1,5 +1,5 @@
 //! Simultaneous implicit spring forces. A row is a signed pair of point
-//! forces; the shared body scratch also accounts for off-center torques.
+//! forces or pure torques. Both contribute to shared angular velocity.
 use super::*;
 
 type V = [f64; 3];
@@ -14,6 +14,8 @@ struct Row {
     index: usize,
     points: [V; 2],
     axis: V,
+    angular: bool,
+    partner: usize,
     compliance: f64,
     cap: f64,
     force: f64,
@@ -24,16 +26,22 @@ struct Row {
 
 #[derive(Default)]
 pub(super) struct System {
+    primary: usize,
     rows: Vec<Row>,
     motion: Vec<Motion>,
 }
 
 impl System {
     pub(super) fn prepare(joints: &[MechanicalConstraintSpec], count: usize) -> Self {
-        let active = |mc: &MechanicalConstraintSpec| {
-            matches!(mc.kind,
-            ConstraintKind::Spring { stiffness, damping, max_force, .. }
-            if max_force > 0. && (stiffness > 0. || damping > 0.))
+        let active = |mc: &MechanicalConstraintSpec| match mc.kind {
+            ConstraintKind::Spring {
+                stiffness,
+                damping,
+                max_force,
+                ..
+            } => max_force > 0. && (stiffness > 0. || damping > 0.),
+            ConstraintKind::Torsion(t) => t.cap > 0. && (t.stiffness > 0. || t.damping > 0.),
+            _ => false,
         };
         let mut system = Self::default();
         if joints.iter().filter(|j| active(j)).nth(1).is_none() {
@@ -58,6 +66,7 @@ impl System {
                 });
             }
         }
+        system.primary = system.rows.len();
         if !system.rows.is_empty() {
             system.motion.resize(count, Motion::default());
         }
@@ -65,7 +74,7 @@ impl System {
     }
 
     pub(super) fn indices(&self) -> impl Iterator<Item = usize> + '_ {
-        self.rows.iter().map(|r| r.index)
+        self.rows[..self.primary].iter().map(|r| r.index)
     }
 
     pub(super) fn solve(
@@ -78,8 +87,45 @@ impl System {
         if self.rows.is_empty() {
             return;
         }
-        for row in &mut self.rows {
+        // Keep one primary row per joint for the actuator skip list.
+        // At alignment both perpendicular swing directions can receive
+        // torque from neighboring joints, even from rest.
+        self.rows.truncate(self.primary);
+        for i in 0..self.primary {
+            let row = &mut self.rows[i];
             let mc = &joints[row.index];
+            if let ConstraintKind::Torsion(t) = mc.kind {
+                let (_, a, _, wa, ..) = eval_endpoint(&mc.ep0, bodies);
+                let (_, b, _, wb, ..) = eval_endpoint(&mc.ep1, bodies);
+                let relative = sub3(wb, wa);
+                let axis = torsion::axis(&a, &b, relative);
+                let angle = torsion::angle(&a, &b);
+                let compliance = 1. / (t.damping + h * t.stiffness);
+                let index = row.index;
+                *row = Row {
+                    index,
+                    axis,
+                    angular: true,
+                    compliance,
+                    cap: t.cap,
+                    residual: -(t.stiffness * compliance * angle + dot3(axis, relative)),
+                    ..Row::default()
+                };
+                if angle < 1e-10 {
+                    let normal = normalize3(cross3(col1(&a), axis));
+                    self.rows.push(Row {
+                        index,
+                        axis: normal,
+                        angular: true,
+                        compliance,
+                        cap: t.cap,
+                        residual: -dot3(normal, relative),
+                        partner: i,
+                        ..Row::default()
+                    });
+                }
+                continue;
+            }
             let ConstraintKind::Spring {
                 stiffness,
                 damping,
@@ -168,6 +214,16 @@ impl System {
                 r.residual -= step * r.product;
             }
         }
+        // The two swing components share a single torque budget.
+        for i in self.primary..self.rows.len() {
+            let j = self.rows[i].partner;
+            let magnitude = self.rows[i].force.hypot(self.rows[j].force);
+            let cap = self.rows[i].cap;
+            if magnitude > cap {
+                self.rows[i].force *= cap / magnitude;
+                self.rows[j].force *= cap / magnitude;
+            }
+        }
         for r in &self.rows {
             let mc = &joints[r.index];
             let impulse = scale3(r.axis, h * r.force);
@@ -177,6 +233,15 @@ impl System {
                 bodies,
                 h,
                 |b| {
+                    if r.angular {
+                        for (ep, sign) in [(&mc.ep0, -1.), (&mc.ep1, 1.)] {
+                            if let Some(i) = ep.body() {
+                                let delta = b[i].spin(scale3(impulse, sign));
+                                b[i].ang_vel = add3(b[i].ang_vel, delta);
+                            }
+                        }
+                        return;
+                    }
                     mc.ep0.push(b, r.points[0], scale3(impulse, -1.));
                     mc.ep1.push(b, r.points[1], impulse);
                 },
@@ -205,7 +270,11 @@ impl Row {
         ] {
             if let Some(i) = ep.body() {
                 let axis = scale3(self.axis, sign);
-                f(i, axis, cross3(sub3(p, bodies[i].center()), axis));
+                if self.angular {
+                    f(i, [0.; 3], axis);
+                } else {
+                    f(i, axis, cross3(sub3(p, bodies[i].center()), axis));
+                }
             }
         }
     }
