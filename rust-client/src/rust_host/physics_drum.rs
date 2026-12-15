@@ -109,6 +109,7 @@ fn extruded(
     };
     let depth = dx.min(dr);
     let mut area = 0.;
+    let mut length = 0.;
     let mut point;
     if dx < dr {
         area = std::f64::consts::PI * r * r;
@@ -133,17 +134,45 @@ fn extruded(
         point[k] = n[k] * (h[k] - dx * 0.5);
     } else {
         point = sub3(delta, scale3(n, r - dr * 0.5));
-        point[k] = ((delta[k] - half).max(-h[k]) + (delta[k] + half).min(h[k])) * 0.5;
+        let lo = (delta[k] - half).max(-h[k]);
+        let hi = (delta[k] + half).min(h[k]);
+        length = (hi - lo).max(0.);
+        point[k] = (lo + hi) * 0.5;
     }
     Some((
         summaries::Face {
-            length: 0.,
+            length,
             normal: mul_mat_vec(&rot, n),
             point: add3(b.position, mul_mat_vec(&rot, point)),
             area,
         },
         depth,
     ))
+}
+
+// Use the same clipped boundary for detecting an approaching rim and
+// for resolving it. Align a cap diameter with the relative speed gradient.
+pub(super) fn boundary(
+    p: &geometry::PosedPrimitive, q: &geometry::PosedPrimitive,
+    face: summaries::Face, spin: V, mut emit: impl FnMut(V),
+) -> bool {
+    let (cylinder, other) = if p.shape == 2 { (p,q) } else if q.shape == 2 { (q,p) } else {
+        return false;
+    };
+    let axis = normalize3(col0(&cylinder.rotation));
+    let n = normalize3(face.normal);
+    if face.length > 1e-7 && dot3(axis, n).abs() <= 2e-6 {
+        let delta = scale3(axis, face.length * 0.5);
+        emit(sub3(face.point, delta));
+        emit(add3(face.point, delta));
+        return true;
+    }
+    if face.area <= 0. || len3(cross3(axis, n)) > 2e-6 { return false; }
+    let gradient = cross3(n, spin);
+    if len3(gradient) <= 1e-8 { return false; }
+    let x = normalize3(gradient);
+    poly::cap_boundary(cylinder.position, posed_dimensions(cylinder).1, face, other,
+        x, cross3(x, n), emit).is_some()
 }
 
 // For skew axes, the common perpendicular locates a side/side

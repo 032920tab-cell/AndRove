@@ -344,6 +344,70 @@ fn welded_boxes_exchange_impulses_across_both_halves() {
 }
 
 #[test]
+fn rotating_cylinder_and_free_box_share_a_closing_rim() {
+    run(r#"
+        for _,cap in {false,true} do
+            for _,rate in {-12,12} do
+                local a,b=body(0),body(0)
+                if rate<0 then a,b=b,a end
+                a.Position=v(0,52,0)
+                a.Shape=Enum.PartType.Cylinder
+                if cap then a.CFrame=a.CFrame*CFrame.Angles(0,0,math.pi/2) end
+                for _,part in {a,b} do
+                    part.CanCollide=true
+                    part.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                end
+                a.AssemblyAngularVelocity=v(0,0,rate)
+                a.AssemblyLinearVelocity=v(0,2,0)
+                local ma,mb=a.AssemblyMass,b.AssemblyMass
+                step()
+                local impulse=15/((1+12/7)/ma+(1+1.5)/mb)
+                near(a.AssemblyLinearVelocity,v(0,2+impulse/ma,0),"cylinder rebound")
+                near(b.AssemblyLinearVelocity,v(0,-impulse/mb,0),"box rebound")
+                near(a.AssemblyAngularVelocity,v(0,0,rate-math.sign(rate)*impulse*12/7/ma),"cylinder tilt")
+                near(b.AssemblyAngularVelocity,v(0,0,math.sign(rate)*impulse*1.5/mb),"box tilt")
+                a:Destroy()
+                b:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
+fn parallel_free_cylinders_exchange_pitch_at_caps_and_sides() {
+    run(r#"
+        for _,cap in {false,true} do
+            for _,rate in {-12,12} do
+                for _,speed in {0,2,-20} do
+                    local a,b=body(0),body(0)
+                    if rate<0 then a,b=b,a end
+                    a.Position=v(0,52,0)
+                    for _,part in {a,b} do
+                        part.Shape=Enum.PartType.Cylinder
+                        if cap then part.CFrame=part.CFrame*CFrame.Angles(0,0,math.pi/2) end
+                        part.CanCollide=true
+                        part.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                    end
+                    a.AssemblyAngularVelocity=v(0,0,rate)
+                    a.AssemblyLinearVelocity=v(0,speed,0)
+                    step()
+                    -- Transverse inertia/mass = (3*r^2 + length^2)/12.
+                    local gain=12/7
+                    local kick=if speed<0 then -speed*.75 else (12-speed)*1.5/(2*(1+gain))
+                    local transfer=if speed<0 then rate*.75 else math.sign(rate)*kick*gain
+                    near(a.AssemblyLinearVelocity,v(0,speed+kick,0),"upper rebound")
+                    near(b.AssemblyLinearVelocity,v(0,-kick,0),"lower rebound")
+                    near(a.AssemblyAngularVelocity,v(0,0,rate-transfer),"upper spin")
+                    near(b.AssemblyAngularVelocity,v(0,0,transfer),"lower spin")
+                    a:Destroy()
+                    b:Destroy()
+                end
+            end
+        end
+    "#)
+}
+
+#[test]
 fn free_box_edges_exchange_equal_and_opposite_impulses() {
     run(r#"
         for _,rate in {-12,12} do

@@ -2718,11 +2718,12 @@ fn separated_patches(a: &[[f64; 3]], b: &[[f64; 3]], n: [f64; 3]) -> bool {
 
 // A centroid impulse cannot reverse relative tilt: one side of the
 // shared face may be closing while the other is already separating.
-fn resolve_box_edges(
+fn resolve_patch_edges(
     ctx: &world::WorldRef, a: &mut SimulatedAssembly, b: &mut SimulatedAssembly,
-    n: [f64; 3], material: &Material, inverse: [f64; 2],
+    face: summaries::Face, material: &Material, inverse: [f64; 2],
     impact: Option<&compound::Impact>,
 ) -> bool {
+    let n = face.normal;
     struct Edge {
         friction: f64,
         left: ContactArm,
@@ -2742,7 +2743,6 @@ fn resolve_box_edges(
     let mut add_patch = |i, j, props: &Material, center: Option<[f64; 3]>| {
         let p = precise::piece(a, i);
         let q = precise::piece(b, j);
-        if p.shape != 1 || q.shape != 1 { return false; }
         let mut points = Vec::new();
         let contact = |arm| {
             let left = ContactArm { arm, inverse: inverse[0] };
@@ -2753,6 +2753,12 @@ fn resolve_box_edges(
             Edge { left, right, gain, friction, target: approach * bounce,
                 normal: 0., drag: [0.; 3] }
         };
+        if impact.is_none() && (p.shape == 2 || q.shape == 2) {
+            return drum::boundary(&p, &q, face, sub3(a.ang_vel, b.ang_vel), |point| {
+                edges.push(contact(sub3(point, a.center())));
+            });
+        }
+        if p.shape != 1 || q.shape != 1 { return false; }
         if !box_contact::face_points(a.center(), n, &p, &q, |arm| {
             if straight { points.push(arm); }
             edges.push(contact(arm));
@@ -2889,11 +2895,21 @@ pub(super) fn resolve_material(
         b.shifted_by_contact |= db > 1e-4;
     }
     let vn = dot3(sub3(left.velocity(a), right.velocity(b)), n);
-    if face.area > 0. && (impact.is_some() || (!a.compound() && !b.compound() && a.shape == 1 && b.shape == 1))
+    let patch = if impact.is_some() {
+        face.area > 0.
+    } else if a.compound() || b.compound() {
+        false
+    } else if a.shape == 2 || b.shape == 2 {
+        face.area > 0. || face.length > 1e-7
+    } else {
+        face.area > 0. && a.shape == 1 && b.shape == 1
+    };
+    if patch
         && a.local_mesh.is_none() && b.local_mesh.is_none()
         && (len3(cross3(sub3(a.ang_vel, b.ang_vel), n)) > 1e-8
             || (impact.is_some() && (material.mixed_bounce || material.mixed_friction) && vn < 0.))
-        && resolve_box_edges(ctx, a, b, n, &material, [left.inverse, right.inverse], impact)
+        && resolve_patch_edges(ctx, a, b, summaries::Face { point: add3(a.center(), left.arm), ..face },
+            &material, [left.inverse, right.inverse], impact)
     { return; }
     if vn >= 0. {
         return;

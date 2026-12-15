@@ -492,17 +492,22 @@ fn cast(a: Flight, b: Flight, limit: f64, check_edges: bool) -> Result<Option<(f
                     b.velocity(time, face.point, wb),
                 );
                 if dot3(relative, face.normal) >= -1e-9 {
-                    // Either box can rotate into the other even as their
+                    // Either body can rotate into the other even as their
                     // centers retreat. Test only the clipped footprint.
-                    if check_edges && p.shape == 1 && q.shape == 1 && face.area > 0.
+                    if check_edges && (face.area > 0. || face.length > 1e-7)
                         && len3(cross3(sub3(wa, wb), face.normal)) > 1e-8
                     {
                         let mut closing = false;
-                        box_contact::face_points(a.pivot(time), face.normal, &p, &q, |arm| {
-                            let point = add3(a.pivot(time), arm);
+                        let mut check = |point| {
                             let slip = sub3(a.velocity(time, point, wa), b.velocity(time, point, wb));
                             closing |= dot3(slip, face.normal) < -1e-8;
-                        });
+                        };
+                        if p.shape == 1 && q.shape == 1 {
+                            box_contact::face_points(a.pivot(time), face.normal, &p, &q,
+                                |arm| check(add3(a.pivot(time), arm)));
+                        } else {
+                            drum::boundary(&p, &q, face, sub3(wa, wb), check);
+                        }
                         if closing { return Ok(Some((time, face))); }
                     }
                     // A rebounding tip can be moving away while the opposite
