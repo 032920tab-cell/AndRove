@@ -91,6 +91,22 @@ local function load(topic,n)
     return result
 end
 function M.LoadAsset(_,n) return load("modelAssets",n) end
+M.loadAsset=M.LoadAsset
+function M.LoadCharacterAppearance(player,asset)
+    assert(typeof(asset)=="Instance","Expected an appearance instance")
+    local target
+    if asset:IsA("Tool") then
+        target=player:FindFirstChildOfClass("StarterGear")
+    elseif asset:IsA("Accoutrement") or asset:IsA("Shirt") or asset:IsA("ShirtGraphic")
+        or asset:IsA("CharacterMesh") or asset:IsA("BodyColors") then
+        target=player.Character
+    elseif asset:IsA("Decal") or asset:IsA("FileMesh") or asset:IsA("BlockMesh")
+        or asset:IsA("CylinderMesh") then
+        local character=player.Character
+        target=character and character:FindFirstChild("Head")
+    end
+    if target then asset.Parent=target end
+end
 function M.LoadAssetAsync(_,n) return load("modelAssets",n) end
 function M.LoadAssetVersion(_,n) return load("modelVersions",n) end
 local function assetSource(uri,topic,versions)

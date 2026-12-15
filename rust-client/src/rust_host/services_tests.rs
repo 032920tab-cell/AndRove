@@ -2745,6 +2745,27 @@ fn player_and_players_expose_ping_social_group_appearance_and_fallback_propertie
         local char = plr.Character
         assert(char:FindFirstChild("CoolHair") ~= nil)
         assert(char:FindFirstChild("TopShirt") ~= nil)
+        local head=Instance.new("Part",char)
+        head.Name="Head"
+        local gear=Instance.new("StarterGear",plr)
+        for _,class in {"Accessory","Shirt","ShirtGraphic","CharacterMesh","BodyColors"} do
+            local item=Instance.new(class)
+            assert(select('#',plr:LoadCharacterAppearance(item))==0)
+            assert(item.Parent==char,class)
+        end
+        for _,class in {"Decal","Texture","SpecialMesh","BlockMesh","CylinderMesh"} do
+            local item=Instance.new(class)
+            plr:LoadCharacterAppearance(item)
+            assert(item.Parent==head,class)
+        end
+        local tool=Instance.new("Tool")
+        plr:LoadCharacterAppearance(tool)
+        assert(tool.Parent==gear)
+        local ignored=Instance.new("Folder",head)
+        plr:LoadCharacterAppearance(ignored)
+        assert(ignored.Parent==head and plr.Character==char and char.TopShirt~=nil)
+        assert(not pcall(plr.LoadCharacterAppearance,plr,{}))
+        assert(plr:isFriendsWith(77)==plr:IsFriendsWith(77))
         plr:ClearCharacterAppearance()
         assert(char:FindFirstChild("CoolHair") == nil)
         assert(char:FindFirstChild("TopShirt") == nil)

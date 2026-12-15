@@ -9420,6 +9420,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     for (name, method) in [
         ("GetNetworkPing", player_network_ping as world::Method),
         ("IsFriendsWith", player_is_friends_with),
+        ("isFriendsWith", player_is_friends_with),
         ("IsFriendsWithAsync", player_is_friends_with),
         ("IsInGroup", player_is_in_group),
         ("GetRankInGroup", player_get_rank_in_group),

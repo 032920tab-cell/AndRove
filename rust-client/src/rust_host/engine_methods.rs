@@ -350,6 +350,7 @@ pub(super) fn install(ctx: &WorldRef) {
         "Rove.AssetOperations",
         include_str!("asset_operations.luau"),
         &[
+            ("Player", &["LoadCharacterAppearance"]),
             (
                 "AssetService",
                 &[
@@ -366,6 +367,7 @@ pub(super) fn install(ctx: &WorldRef) {
                 &[
                     "GetLatestAssetVersionAsync",
                     "LoadAsset",
+                    "loadAsset",
                     "LoadAssetVersion",
                     "CreateMeshPartAsync",
                 ],

@@ -763,6 +763,7 @@ fn latest_asset_templates_use_version_ids_and_preserve_explicit_denials() -> Res
         assert(a.Parent==nil and a.Versioned.Piece~=source.Piece)
         a.Versioned.Piece.Name="Changed"
         assert(insert:LoadAsset(31).Versioned.Piece.Name=="Piece")
+        assert(insert:loadAsset(31).Versioned.Piece.Name=="Piece")
         assert(assets:LoadAssetAsync(32).Direct.Name=="Direct")
         for _,bad in {33,34,36,123} do
             assert(not pcall(assets.LoadAssetAsync,assets,bad))
