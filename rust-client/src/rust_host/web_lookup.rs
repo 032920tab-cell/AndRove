@@ -119,8 +119,21 @@ fn fetch_request(fetch: &dyn Fetch, request: &Request) -> Result<Json, String> {
 #[path = "lookup_cache.rs"]
 mod lookup_cache;
 
+type LookupRevision = (u64, u64);
+
+fn lookup_revision(ctx: &WorldRef, name: &str) -> LookupRevision {
+    let w = ctx.borrow();
+    let roster = match name {
+        "GetUserInfosByUserIdsAsync"
+        | "IsInGroup" | "IsInGroupAsync" | "GetRankInGroup" | "GetRankInGroupAsync"
+        | "GetRoleInGroup" | "GetRoleInGroupAsync" => w.nodes.roster_epoch,
+        _ => 0,
+    };
+    (w.snapshot.lookup_revision, roster)
+}
+
 struct Pending {
-    revision: std::cell::Cell<u64>,
+    revision: std::cell::Cell<LookupRevision>,
     request: Request,
     slot: Slot,
     finish: Resolve,
@@ -200,7 +213,7 @@ fn err(message: impl Into<String>) -> mlua::Error {
 
 /// Begin: answer from the cache if possible, otherwise start (or join) the
 /// request and hand back a token to poll.
-fn begin(lua: &Lua, start: Start, can_wait: bool, revision: u64) -> mlua::Result<MultiValue> {
+fn begin(lua: &Lua, start: Start, can_wait: bool, revision: LookupRevision) -> mlua::Result<MultiValue> {
     let (request, finish) = match start {
         Start::Ready(values) => {
             let mut out = vec![Value::Boolean(true)];
@@ -259,7 +272,7 @@ fn begin(lua: &Lua, start: Start, can_wait: bool, revision: u64) -> mlua::Result
 }
 
 /// Poll: "pending", or "ok" plus the answer, or "err" plus the reason.
-fn poll(lua: &Lua, token: u64, revision: u64) -> mlua::Result<MultiValue> {
+fn poll(lua: &Lua, token: u64, revision: LookupRevision) -> mlua::Result<MultiValue> {
     let state = state(lua);
     let Some(p) = state.borrow().waiting.get(&token).cloned() else {
         return Err(err("unknown web request"));
@@ -377,13 +390,13 @@ fn driver(lua: &Lua, ctx: &WorldRef, class: &'static str, name: &'static str, st
         {
             return Err(err("Web lookup unavailable in the offline sandbox"));
         }
-        let revision = ctx.borrow().snapshot.lookup_revision;
+        let revision = lookup_revision(&ctx, name);
         begin(lua, start, can_wait, revision)
     })?;
     let weak = Rc::downgrade(ctx);
     let poll_fn = lua.create_function(move |lua, token: f64| {
         let ctx = weak.upgrade().ok_or_else(|| err("world was released"))?;
-        let revision = ctx.borrow().snapshot.lookup_revision;
+        let revision = lookup_revision(&ctx, name);
         poll(lua, token as u64, revision)
     })?;
     let factory: Function = lua.load(DRIVER).eval()?;

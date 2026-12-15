@@ -76,6 +76,8 @@ pub struct NodeMap {
     epoch: u64,
     /// Both received terrain and sparse edits can wake loose bodies.
     terrain_epoch: u64,
+    /// Player records used by pending identity lookups, independent of pose writes.
+    pub(crate) roster_epoch: u64,
     /// Changes whenever a header (name, parent, class, lifecycle) or the set of
     /// records changes; property-only writes (`data_mut`, pruning) keep it. Drawn
     /// from `NEXT_EPOCH` too, so it is never shared by two maps.
@@ -390,6 +392,7 @@ impl Clone for NodeMap {
         Self {
             epoch: self.epoch,
             terrain_epoch: self.terrain_epoch,
+            roster_epoch: self.roster_epoch,
             header_epoch: std::cell::Cell::new(NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
             records: self.records.clone(),
             hashes: self.hashes.clone(),
@@ -575,6 +578,7 @@ impl NodeMap {
     /// A mutation that may touch any node.
     fn bump_epoch_all(&mut self) {
         self.bump_epoch();
+        self.roster_epoch = self.epoch;
         self.terrain_epoch = self.epoch;
         if let Some(log) = self.sync_log.get_mut() {
             log.reset();
@@ -878,6 +882,10 @@ impl NodeMap {
     pub(super) fn restore_entry(&mut self, id: &str, saved: SavedEntry) {
         self.bump_header_for(id);
         self.bump_epoch_for(id);
+        if saved.0.as_ref().is_some_and(|e| e.class_name() == "Player")
+            || self.class_name(id) == Some("Player") {
+            self.roster_epoch = self.epoch;
+        }
         if saved.0.as_ref().is_some_and(|e| e.class_name() == "Terrain")
             || self.class_name(id) == Some("Terrain") {
             self.terrain_epoch = self.epoch;
@@ -954,6 +962,7 @@ impl NodeMap {
             }
         }
         if entry.class_name() == "Terrain" { self.terrain_epoch = self.epoch; }
+        if entry.class_name() == "Player" { self.roster_epoch = self.epoch; }
         self.forget_class(entry.class_name());
         if let Some(slot) = self.records.find_mut(hash, |e| e.id() == id) {
             *slot = entry;
@@ -988,6 +997,7 @@ impl NodeMap {
         self.bump_header_for(projected.id());
         self.bump_epoch_for(projected.id());
         if projected.class_name() == "Terrain" { self.terrain_epoch = self.epoch; }
+        if projected.class_name() == "Player" { self.roster_epoch = self.epoch; }
         if !self.tracked_classes.get_mut().is_empty() {
             let old = self.class_name(projected.id()).map(str::to_owned);
             self.track_class_change(projected.id(), old.as_deref(), Some(projected.class_name()));
@@ -1010,6 +1020,7 @@ impl NodeMap {
         self.bump_header_for(projected.id());
         self.bump_epoch_for(projected.id());
         if projected.class_name() == "Terrain" { self.terrain_epoch = self.epoch; }
+        if projected.class_name() == "Player" { self.roster_epoch = self.epoch; }
         if self.contains_key(projected.id()) {
             self.mark_child_index_dirty(projected.id());
         }
@@ -1049,6 +1060,7 @@ impl NodeMap {
             .find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)
         {
             if projected.class_name() == "Terrain" { self.terrain_epoch = self.epoch; }
+            if projected.class_name() == "Player" { self.roster_epoch = self.epoch; }
             Rc::make_mut(entry).update_stub_projected(projected);
         }
     }
@@ -1059,6 +1071,7 @@ impl NodeMap {
         self.note_header_write(id);
         self.note_mutation(id);
         if let Some(entry) = self.records.find_mut(self.hashes.hash_one(id), |entry| entry.id() == id) {
+            if entry.class_name() == "Player" { self.roster_epoch = self.epoch; }
             Rc::make_mut(entry).destroy_by_script();
         }
     }
@@ -1078,6 +1091,7 @@ impl NodeMap {
             .find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)
         {
             if entry.class_name() == "Terrain" { self.terrain_epoch = self.epoch; }
+            if entry.class_name() == "Player" { self.roster_epoch = self.epoch; }
             Rc::make_mut(entry).mark_stub_destroyed();
             return true;
         }
@@ -1119,6 +1133,7 @@ impl NodeMap {
         self.note_mutation(id);
         let entry = self.records.find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)?;
         if entry.class_name() == "Terrain" { self.terrain_epoch = self.epoch; }
+        if entry.class_name() == "Player" { self.roster_epoch = self.epoch; }
         Some(Rc::make_mut(entry).node_mut())
     }
     /// Clear an orphan's parent without expanding its shared record (same
@@ -1129,6 +1144,7 @@ impl NodeMap {
         match self.records.find_mut(self.hashes.hash_one(id), |entry| entry.id() == id) {
             Some(entry) => {
                 if entry.class_name() == "Terrain" { self.terrain_epoch = self.epoch; }
+                if entry.class_name() == "Player" { self.roster_epoch = self.epoch; }
                 Rc::make_mut(entry).detach_orphan();
                 true
             }
@@ -1143,6 +1159,7 @@ impl NodeMap {
         self.note_mutation(id);
         let entry = self.records.find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)?;
         if entry.class_name() == "Terrain" { self.terrain_epoch = self.epoch; }
+        if entry.class_name() == "Player" { self.roster_epoch = self.epoch; }
         Some(Rc::make_mut(entry).data_mut())
     }
     /// Only for motion that leaves shape, rank, joint references and
@@ -1400,6 +1417,7 @@ impl NodeMap {
         self.bump_header_for(&id);
         self.bump_epoch_for(&id);
         if node.class_name == "Terrain" { self.terrain_epoch = self.epoch; }
+        if node.class_name == "Player" { self.roster_epoch = self.epoch; }
         // A brand-new id joins the child index when the order slice grows
         // (`ensure_child_index` extends it); a replacement may move parents.
         if self.contains_key(&id) {
@@ -1582,7 +1600,11 @@ impl NodeMap {
     fn remove_entry(&mut self, id: &str) -> Option<Rc<NodeEntry>> {
         self.bump_header_for(id);
         self.bump_epoch_for(id);
-        if self.class_name(id) == Some("Terrain") { self.terrain_epoch = self.epoch; }
+        match self.class_name(id) {
+            Some("Terrain") => self.terrain_epoch = self.epoch,
+            Some("Player") => self.roster_epoch = self.epoch,
+            _ => {}
+        }
         if !self.tracked_classes.get_mut().is_empty() {
             let old = self.class_name(id).map(str::to_owned);
             self.track_class_change(id, old.as_deref(), None);
@@ -2347,6 +2369,32 @@ impl NodeMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roster_epoch_tracks_player_edits_and_actor_sync_but_not_parts() {
+        let mut map = NodeMap::default();
+        let mut player = node("p", "players");
+        player.class_name = "Player".into();
+        map.insert("p".into(), player);
+        let initial = map.roster_epoch;
+        assert_ne!(initial, 0);
+        let saved = map.save_entry("p");
+        let mut fork = map.clone();
+        map.insert("part".into(), node("part", "ws"));
+        map.data_mut("part").unwrap();
+        map.pose_data_mut("part").unwrap();
+        assert_eq!(map.roster_epoch, initial);
+        map.data_mut("p").unwrap();
+        let changed = map.roster_epoch;
+        assert_ne!(changed, initial);
+        fork.adopt_entry("p", &map);
+        assert_ne!(fork.roster_epoch, initial);
+        map.restore_entry("p", saved);
+        let restored = map.roster_epoch;
+        assert_ne!(restored, changed);
+        map.remove("p");
+        assert_ne!(map.roster_epoch, restored);
+    }
 
     #[test]
     fn terrain_epoch_follows_host_updates_and_forks_but_not_other_parts() {

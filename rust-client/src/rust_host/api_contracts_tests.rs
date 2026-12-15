@@ -649,8 +649,11 @@ fn pending_profile_batch_tracks_roster_without_a_snapshot_patch() -> Result<()> 
     use std::sync::{Arc, Mutex};
     struct Delayed(Arc<Mutex<()>>);
     impl Fetch for Delayed {
-        fn fetch(&self, _: &Request) -> std::result::Result<serde_json::Value, String> {
+        fn fetch(&self, request: &Request) -> std::result::Result<serde_json::Value, String> {
             let _guard = self.0.lock().unwrap();
+            if matches!(request, Request::Get(_)) {
+                return Ok(json!({"id":12,"name":"AccountName"}));
+            }
             Ok(json!({"data":[{"id":12,"name":"Stale"},{"id":13,"name":"Public"}]}))
         }
     }
@@ -664,17 +667,29 @@ fn pending_profile_batch_tracks_roster_without_a_snapshot_patch() -> Result<()> 
         task.spawn(function()
             rows=game:GetService("UserService"):GetUserInfosByUserIdsAsync({11,12,13})
         end)
+        task.spawn(function()
+            liveRows=game:GetService("UserService"):GetUserInfosByUserIdsAsync({12})
+        end)
+        task.spawn(function() liveName=game.Players:GetNameFromUserIdAsync(12) end)
     "#).exec()?;
     tick(&lua,&s);
+    lua.load("assert(not liveRows and not liveName and not rows)").exec()?;
     world::set_engine_property(&w, "player", "UserId", json!(12), None)?;
     world::set_engine_property(&w, "player", "DisplayName", json!("Live"), None)?;
+    for _ in 0..4 { tick(&lua,&s); }
+    lua.load(r#"
+        -- Live account names cannot be inferred from script-editable roster names.
+        assert(not liveName)
+        assert(#liveRows==1 and liveRows[1].DisplayName=="Live" and not rows)
+    "#).exec()?;
     drop(guard);
     for _ in 0..400 {
         tick(&lua,&s);
-        if lua.load("return rows~=nil").eval::<bool>()? { break; }
+        if lua.load("return rows~=nil and liveName~=nil").eval::<bool>()? { break; }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     lua.load(r#"
+        assert(liveName=="AccountName",tostring(liveName))
         assert(#rows==2,tostring(#rows))
         assert(rows[1].Id==12 and rows[1].DisplayName=="Live",rows[1].DisplayName)
         assert(rows[2].Id==13 and rows[2].Username=="Public")
