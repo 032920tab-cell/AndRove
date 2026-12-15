@@ -1201,8 +1201,19 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
         });
     let mut workspace_changed = false;
     let mut constraints_changed = false;
+    let mut regions = Vec::new();
     let known = state.sleep_cursor.is_some_and(|cursor| {
-        w.nodes.changes_since(cursor, |id| {
+        w.nodes.physics_changes_since(cursor, |id, bounds| {
+            if let Some([lo, hi]) = bounds {
+                if in_world_root(&w, id, workspace) {
+                    let scale = geometry::terrain_voxels::CELL_SIZE;
+                    regions.push(Aabb3 {
+                        min: lo.map(|v| f64::from(v) * scale),
+                        max: hi.map(|v| (f64::from(v) + 1.) * scale),
+                    });
+                }
+                return;
+            }
             if id == workspace {
                 workspace_changed = true;
                 return;
@@ -1253,7 +1264,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
         state.sleep_rules == CollisionFilter::read(ctx, workspace).rules());
     let mut wake = HashSet::new();
     state.sleeping_groups.disturb(&w, &changed, &mut wake, &mut state.active_roots);
-    if known && same_hierarchy && changed.is_empty() && wake.is_empty() {
+    if known && same_hierarchy && changed.is_empty() && wake.is_empty() && regions.is_empty() {
         return rewired;
     }
     // A newly overlapping fixed part need not be an existing contact or
@@ -1314,8 +1325,10 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
     }
     let mut edits = ContactBlocks::default();
     edits.rebuild(&nearby, |bounds| *bounds);
+    let edited = |bounds: Aabb3| regions.iter().any(|r| r.overlaps(&bounds, TOUCH_MARGIN));
     for (root, body) in &state.sleeping {
         if known && !changed.contains(root.as_str()) && !changed.contains(body.support.as_ref())
+            && !edited(body.bounds)
             && !body.other_supports.as_ref().is_some_and(|ids| ids.iter().any(|id| changed.contains(id)))
             && body.humanoid.as_ref().is_none_or(|id| !changed.contains(id.as_str()))
             && !edits.nearby_from(&nearby, body.bounds, 0)
@@ -1349,7 +1362,16 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
         }
     }
     contacts && (rewired || !known || !same_hierarchy || state.active_touches[workspace].pairs.iter().any(|(a, b)| {
-        changed.contains(a.as_str()) || changed.contains(b.as_str())
+        if changed.contains(a.as_str()) || changed.contains(b.as_str()) { return true; }
+        if regions.is_empty() { return false; }
+        // An old sensor pair may outlive the moving body that established
+        // it. A cut through that pair still needs a TouchEnded pass.
+        let part = match (w.nodes.class_name(a), w.nodes.class_name(b)) {
+            (Some("Terrain"), _) => b,
+            (_, Some("Terrain")) => a,
+            _ => return false,
+        };
+        part_world_aabb(ctx, part).is_none_or(edited)
     }))
 }
 
@@ -3853,6 +3875,7 @@ fn run_simulation(
                 .or(afloat);
             if let Some(support) = floor_id.filter(|_| sleeping) {
                 let mut bounds = Aabb3::from_center_extents(asm.pos, world_extents(&asm.rot, asm.collision_half()));
+                bounds.min[1] -= asm.foot_clearance;
                 if asm.compound() {
                     st.sleeping_groups.record(asm, &mut bounds, ctx.borrow().joint_topology_revision);
                 }
@@ -13908,6 +13931,41 @@ mod tests {
             workspace.Terrain:Clear()
             workspace:StepPhysics(0.3)
             assert(probe.Position.Y < 20 and crate.Position.Y < 24, "removed floors still collide")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn distant_voxel_writes_leave_terrain_sleepers_idle() {
+        let (lua,ctx,sched) = setup_world(Vec::new());
+        lua.load(r#"
+            t=workspace.Terrain
+            function cell(x,mat)
+                t:FillBlock(CFrame.new(x,22,2),Vector3.one*4,mat)
+            end
+            function box(x)
+                cell(x,Enum.Material.Rock)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one*2
+                p.Position=Vector3.new(x,28,2)
+                p.AssemblyLinearVelocity=-Vector3.yAxis
+                return p
+            end
+            a,b=box(2),box(22)
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,40,1./60.);
+        let state=ensure_state(&lua);
+        assert_eq!(state.borrow().sleeping.len(),2);
+        let before=state.borrow().runs;
+        lua.load("cell(82,Enum.Material.Rock); cell(86,Enum.Material.Grass)").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        assert_eq!(state.borrow().runs,before,"distant terrain edit");
+        lua.load("cell(2,Enum.Material.Air); cell(6,Enum.Material.Rock)").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,2,1./60.);
+        assert_eq!(state.borrow().sleeping.len(),1);
+        lua.load(r#"
+            assert(a.Position.Y<25 and math.abs(b.Position.Y-25)<.01)
+            assert(table.find(b:GetTouchingParts(),t))
+            assert(not table.find(a:GetTouchingParts(),t))
         "#).exec().unwrap();
     }
 

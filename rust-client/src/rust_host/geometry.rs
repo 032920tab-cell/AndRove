@@ -5832,6 +5832,7 @@ pub(crate) mod terrain_voxels {
 
     #[derive(Default)]
     pub(crate) struct TerrainGrid {
+        edited: Option<[[i32; 3]; 2]>,
         cells: HashMap<[i32; 3], Voxel>,
         cuts: Option<snapshot::Cuts>,
         water: water::Counts,
@@ -5865,6 +5866,11 @@ pub(crate) mod terrain_voxels {
         }
 
         fn set_cell(&mut self, cell: [i32; 3], voxel: Voxel) -> mlua::Result<()> {
+            let [lo, hi] = self.edited.get_or_insert([cell; 2]);
+            for i in 0..3 {
+                lo[i] = lo[i].min(cell[i]);
+                hi[i] = hi[i].max(cell[i]);
+            }
             if let Some(cuts) = &mut self.cuts {
                 if self.cells.len() < MAX_TERRAIN_CELLS || self.cells.contains_key(&cell)
                     || voxel.material == MATERIAL_AIR || voxel.occupancy == 0 {
@@ -6087,6 +6093,7 @@ pub(crate) mod terrain_voxels {
             let grid = entry.grids.entry(terrain_id.to_owned()).or_default();
             grid.cuts = cuts;
             let res = f(grid);
+            let edited = grid.edited.take();
             if let Some(cuts) = grid.cuts.take() {
                 cuts.apply(ctx, terrain_id);
             }
@@ -6108,7 +6115,11 @@ pub(crate) mod terrain_voxels {
             }
             // Also notify on a partially completed edit. A failed bulk
             // write may already have changed the cells under a body.
-            ctx.borrow_mut().nodes.note_terrain_edit(terrain_id);
+            if let Some(bounds) = edited {
+                ctx.borrow_mut().nodes.note_terrain_region(terrain_id, bounds);
+            } else {
+                ctx.borrow_mut().nodes.note_terrain_edit(terrain_id);
+            }
             res.map(Some)
         })
     }
@@ -7406,6 +7417,7 @@ pub(crate) mod terrain_voxels {
                     }
                 }
             } else {
+                grid.edited = Some([c_min, c_max_excl.map(|v| v - 1)]);
                 let replace = |voxel: &mut Voxel, water: &mut water::Counts| {
                     let Some(next) = voxel.replaced(src_mat, dst_mat) else { return true };
                     water.remove(*voxel);

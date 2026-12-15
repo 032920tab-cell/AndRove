@@ -194,6 +194,8 @@ struct SyncLog {
     poses: Vec<u64>,
     /// Last position handed out: an id logged before it is not repeated after it.
     handed_out: u64,
+    // Sparse writes only. Missing or evicted bounds mean a general edit.
+    terrain: std::collections::VecDeque<(u64, [[i32; 3]; 2])>,
 }
 
 const SYNC_LOG_LIMIT: usize = 32_768;
@@ -228,6 +230,7 @@ impl SyncLog {
     /// A change the log cannot name: every earlier position becomes unreadable.
     fn reset(&mut self) {
         self.start = self.end() + 1;
+        self.terrain.clear();
         self.ids = LoggedIds::default();
         self.poses = Vec::new();
     }
@@ -552,6 +555,20 @@ impl NodeMap {
         self.terrain_epoch = self.epoch;
     }
 
+    pub(crate) fn note_terrain_region(&mut self, id: &str, bounds: [[i32; 3]; 2]) {
+        // Keep ordinary property writes on the same terrain node separate:
+        // e.g. changing CanCollide still invalidates every support.
+        if let Some(log) = self.sync_log.get_mut() {
+            log.handed_out = log.end();
+        }
+        self.note_terrain_edit(id);
+        if let Some(log) = self.sync_log.get_mut() {
+            log.handed_out = log.end();
+            if log.terrain.len() == 32 { log.terrain.pop_front(); }
+            log.terrain.push_back((log.end() - 1, bounds));
+        }
+    }
+
     pub(crate) fn terrain_epoch(&self) -> u64 {
         self.terrain_epoch
     }
@@ -582,6 +599,7 @@ impl NodeMap {
             ids: LoggedIds::default(),
             poses: Vec::new(),
             handed_out: 0,
+            terrain: Default::default(),
         });
         log.handed_out = log.end();
         (log.id, log.end())
@@ -591,6 +609,17 @@ impl NodeMap {
     /// a position already dropped, or a bulk change since.
     pub(crate) fn changes_since(&self, cursor: SyncCursor, mut visit: impl FnMut(&str)) -> bool {
         self.changes_with_pose_since(cursor, |id, _| visit(id))
+    }
+    pub(crate) fn physics_changes_since(
+        &self, cursor: SyncCursor, mut visit: impl FnMut(&str, Option<[[i32; 3]; 2]>),
+    ) -> bool {
+        self.visit_changes(cursor, |log, start| {
+            let mut regions = log.terrain.iter().skip_while(|(pos, _)| *pos < cursor.1).peekable();
+            for i in start..log.ids.len() {
+                let bounds = regions.next_if(|(pos, _)| *pos == log.start + i as u64);
+                visit(log.ids.get(i), bounds.map(|(_, region)| *region));
+            }
+        })
     }
     /// Like changes_since, with true only for exclusively pose-related writes.
     pub(crate) fn changes_with_pose_since(&self, cursor: SyncCursor, mut visit: impl FnMut(&str, bool)) -> bool {
@@ -2306,6 +2335,32 @@ impl NodeMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terrain_regions_do_not_hide_general_writes_or_evicted_edits() {
+        let mut map = NodeMap::default();
+        let start = map.sync_cursor();
+        map.bump_epoch_for("grid");
+        map.note_terrain_region("grid", [[1; 3]; 2]);
+        map.bump_epoch_for("grid");
+        let mut edits = Vec::new();
+        assert!(map.physics_changes_since(start, |id, region| {
+            assert_eq!(id, "grid");
+            edits.push(region);
+        }));
+        assert_eq!(edits, [None, Some([[1; 3]; 2]), None]);
+        let start = map.sync_cursor();
+        for x in 0..40 {
+            map.note_terrain_region("grid", [[x; 3]; 2]);
+        }
+        edits.clear();
+        assert!(map.physics_changes_since(start, |_, region| edits.push(region)));
+        assert_eq!(edits.len(), 40);
+        assert_eq!(edits[0], None);
+        assert_eq!(edits[39], Some([[39; 3]; 2]));
+        map.bump_epoch_all();
+        assert!(!map.physics_changes_since(start, |_, _| panic!("stale history")));
+    }
 
     #[test]
     fn conditional_marker_writes_detach_only_a_matching_actor_record() {
