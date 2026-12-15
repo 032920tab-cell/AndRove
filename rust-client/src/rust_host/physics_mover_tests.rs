@@ -187,6 +187,52 @@ fn tilted_ballast_couples_rebound_roll_to_yaw() {
 }
 
 #[test]
+fn lifting_rails_use_relative_approach_at_each_contact() {
+    run(r#"
+        for _,angle in {0,.42} do
+            local rot=CFrame.Angles(0,angle,0)
+            for _,slow in {2,-20} do
+                for _,sign in {-1,1} do
+                    local a,b=body(0),body(0)
+                    for side,rail in {[-1]=a,[1]=b} do
+                        rail.Anchored,rail.CanCollide=true,true
+                        rail.CFrame=rot*CFrame.new(side*1.5,48,0)
+                        rail.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                        rail.AssemblyLinearVelocity=v(0,if side==sign then 8 else slow,0)
+                    end
+                    local cube=body(0)
+                    cube.CanCollide=true
+                    cube.CFrame=rot*CFrame.new(0,50.125,0)
+                    cube.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                    local half
+                    if sign<0 then
+                        cube.Size=v(1,2,2)
+                        half=cube:Clone()
+                        half.Parent=workspace
+                        cube.CFrame*=CFrame.new(-.5,0,0)
+                        half.CFrame*=CFrame.new(.5,0,0)
+                        local weld=Instance.new("WeldConstraint",cube)
+                        weld.Part0,weld.Part1=cube,half
+                    end
+                    cube.AssemblyLinearVelocity=v(0,-15,0)
+                    step()
+                    -- Fast inner edge and slow outer edge are 1.5 apart.
+                    -- A receding belt cannot pull through the fixed floor.
+                    local fast=8+.5*23
+                    local roll=(fast-math.max(0,slow+.5*(15+slow)))/1.5
+                    near(cube.AssemblyLinearVelocity,v(0,fast-.5*roll,0),"rail lift")
+                    near(cube.AssemblyAngularVelocity,rot*v(0,0,sign*roll),"rail rotation")
+                    if half then half:Destroy() end
+                    cube:Destroy()
+                    a:Destroy()
+                    b:Destroy()
+                end
+            end
+        end
+    "#)
+}
+
+#[test]
 fn mixed_rebound_uses_relative_belt_motion_and_friction() {
     run(r#"
         for _,angle in {0,.42,-1.2,math.pi/2} do

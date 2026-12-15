@@ -1746,7 +1746,7 @@ pub(super) fn box_support(
         if h <= 0. || (height > 0. && (h - height).abs() > 1e-6) { return None; }
         let motion = summaries::Motion::fixed(ctx, floor);
         let belt = motion.at(tile.position);
-        if motion.angular[0] != 0. || motion.angular[2] != 0. || belt[1] != 0. { return None; }
+        if motion.angular[0] != 0. || motion.angular[2] != 0. { return None; }
         let props = if body.compound() {
             read_surface_props(ctx, &body.members[member].id)
         } else {
@@ -1755,9 +1755,12 @@ pub(super) fn box_support(
         let (mu, bounce) = combine_surface_props(props, floor.surface(surfaces));
         // Restitution prescribes the separating speed at the contact,
         // not at the center. Give each patch its own normal target.
-        let rebound = load * contact_restitution(load, bounce);
+        // Compute separation relative to this belt, then return to
+        // world space. The anchored geometry itself never recedes.
+        let approach = (load + belt[1]).max(0.);
+        let rebound = (belt[1] + approach * contact_restitution(approach, bounce)).max(0.);
         // Frictionless patches cannot transmit belt translation or yaw.
-        let moving = mu > 0. && (belt != [0.; 3] || motion.angular[1] != 0.);
+        let moving = mu > 0. && (belt[0] != 0. || belt[2] != 0. || motion.angular[1] != 0.);
         let targeted = moving || rebound > 0.;
         if let Some(previous) = friction {
             if (previous != mu || targeted) && contacts.is_empty() {
