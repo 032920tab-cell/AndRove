@@ -3524,6 +3524,30 @@ fn spring_stops_carry_long_chains_in_compression_and_tension() {
 }
 
 #[test]
+fn linked_rod_cone_supports_a_hanging_load_without_transverse_drift() {
+    run(r#"
+        workspace.Gravity = 60
+        p.Anchored = true
+        local mid,b = body(3)
+        local bob,c = body(3)
+        bob.Position -= v(0,3,0)
+        local arm = Instance.new("RodConstraint",workspace)
+        arm.Length = 3
+        arm.Attachment0,arm.Attachment1 = a,b
+        arm.LimitsEnabled = true
+        arm.LimitAngle0,arm.LimitAngle1 = 0,180
+        local rope = Instance.new("RopeConstraint",workspace)
+        rope.Length = 3
+        rope.Attachment0,rope.Attachment1 = b,c
+        step()
+        near(mid.AssemblyLinearVelocity,Vector3.zero,"arm velocity")
+        near(bob.AssemblyLinearVelocity,Vector3.zero,"load velocity")
+        near(mid.Position,p.Position+v(3,0,0),"arm pose")
+        near(arm:GetDebugAppliedForce(1),v(0,960,0),"support")
+    "#)
+}
+
+#[test]
 fn long_distance_chains_support_unequal_weights_in_any_link_order() {
     run(r#"
         workspace.Gravity = 60

@@ -476,6 +476,10 @@ pub(super) fn settle(
                 |b| match mc.kind {
                     ConstraintKind::Socket(_) => pin(mc, b),
                     ConstraintKind::Plane => project_plane(mc, b),
+                    // Neighboring links can push a rod back through either cone
+                    // even when the distance between its attachments is exact.
+                    ConstraintKind::Rod { length, limits: Some(angles) } =>
+                        rod::project(mc, b, length, Some(angles)),
                     ConstraintKind::Rod { length, .. } if length <= 1e-9 => pin(mc, b),
                     ConstraintKind::Rod { length, .. } =>
                         project_distance_constraint(&mc.ep0, &mc.ep1, b, length, 0., false, false),

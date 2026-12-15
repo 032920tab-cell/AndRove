@@ -88,14 +88,14 @@ fn cone_pose(
     other: &ConstraintEndpoint,
     bodies: &mut [SimulatedAssembly],
     limit: f64,
-) {
+) -> bool {
     let (p, r, ..) = eval_endpoint(end, bodies);
     let (q, ..) = eval_endpoint(other, bodies);
     let dir = normalize3(sub3(q, p));
     let axis = col0(&r);
     let cosine = dot3(axis, dir);
     if cosine >= limit.cos() {
-        return;
+        return false;
     }
     let cross = cross3(axis, dir);
     let len = len3(cross);
@@ -115,6 +115,7 @@ fn cone_pose(
         let target = mul_mat_vec(&axis_angle_matrix(normal, -excess), sub3(q, p));
         bodies[i].pos = add3(bodies[i].pos, sub3(target, sub3(q, p)));
     }
+    excess > 1e-8
 }
 
 // Both impulses act on the same line of action. Measuring at the opposite
@@ -143,9 +144,9 @@ fn cone_speed(
     other: &ConstraintEndpoint,
     bodies: &mut [SimulatedAssembly],
     limit: f64,
-) {
+) -> bool {
     if limit >= std::f64::consts::PI {
-        return;
+        return false;
     }
     let (p, r, v, w, ..) = eval_endpoint(end, bodies);
     let (q, _, u, ..) = eval_endpoint(other, bodies);
@@ -155,6 +156,7 @@ fn cone_speed(
     if speed > 0. {
         constrain(end, other, bodies, q, tangent, speed);
     }
+    speed > 1e-8
 }
 
 // Use the same outward velocity test during wake detection and projection.
@@ -183,16 +185,15 @@ pub(super) fn project(
     bodies: &mut [SimulatedAssembly],
     length: f64,
     limits: Option<[f64; 2]>,
-) {
+) -> bool {
     if length <= 1e-9 {
-        physics_socket::pin(mc, bodies);
-        return;
+        return physics_socket::pin(mc, bodies);
     }
     let (a, b) = (&mc.ep0, &mc.ep1);
     let (p, r, _, _, ma, _) = eval_endpoint(a, bodies);
     let (q, _, _, _, mb, _) = eval_endpoint(b, bodies);
     if ma + mb <= 0. {
-        return;
+        return false;
     }
     let delta = sub3(q, p);
     let dist = len3(delta);
@@ -210,19 +211,22 @@ pub(super) fn project(
             }
         }
     }
+    let mut changed = (dist - length).abs() > 1e-8;
     if let Some([lo, hi]) = limits {
         if b.body().is_none() {
-            cone_pose(b, a, bodies, hi);
-            cone_pose(a, b, bodies, lo);
+            changed |= cone_pose(b, a, bodies, hi);
+            changed |= cone_pose(a, b, bodies, lo);
         } else {
-            cone_pose(a, b, bodies, lo);
-            cone_pose(b, a, bodies, hi);
+            changed |= cone_pose(a, b, bodies, lo);
+            changed |= cone_pose(b, a, bodies, hi);
         }
-        cone_speed(a, b, bodies, lo);
-        cone_speed(b, a, bodies, hi);
+        changed |= cone_speed(a, b, bodies, lo);
+        changed |= cone_speed(b, a, bodies, hi);
     }
     let (p, _, v, ..) = eval_endpoint(a, bodies);
     let (q, _, u, ..) = eval_endpoint(b, bodies);
     let dir = normalize3(sub3(q, p));
-    constrain(a, b, bodies, q, dir, dot3(sub3(u, v), dir));
+    let speed = dot3(sub3(u, v), dir);
+    constrain(a, b, bodies, q, dir, speed);
+    changed || speed.abs() > 1e-8
 }
