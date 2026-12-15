@@ -2325,6 +2325,8 @@ enum ConstraintEndpoint {
     Static {
         world_pos: [f64; 3],
         world_rot: [f64; 9],
+        velocity: [f64; 3],
+        angular: [f64; 3],
     },
     Assembly {
         asm_idx: usize,
@@ -3287,14 +3289,18 @@ fn run_simulation(
         let w = ctx.borrow();
         let mut state = state_rc.borrow_mut();
         state.loads.retain(|id, _| w.nodes.is_live(id));
-        for (id, _) in &scan.controls {
+        for (id, class) in &scan.controls {
             if !state.loads.contains_key(id) {
                 continue;
             }
             let selected = filter_parts.is_none_or(|filter| {
-                let Some(att) = read_ref(ctx, id, "Attachment0") else { return true };
-                attachment_owner(&w, &att, |_| {}).is_none_or(|part|
-                    filter.contains(part.as_ref()) || visited_members.contains(part.as_ref()))
+                let affected = |key| {
+                    let Some(att) = read_ref(ctx, id, key) else { return true };
+                    attachment_owner(&w, &att, |_| {}).is_none_or(|part|
+                        filter.contains(part.as_ref()) || visited_members.contains(part.as_ref()))
+                };
+                affected("Attachment0") ||
+                    (MECHANICAL_CONSTRAINT_CLASSES.contains(class) && affected("Attachment1"))
             });
             if selected {
                 state.loads.remove(id);
@@ -4519,9 +4525,21 @@ fn resolve_constraint_endpoint(
     }
     let (pp, pr) = read_part_frame(ctx, part_id)?;
     let (world_pos, world_rot) = compose_frame(pp, pr, att_lp, att_lr);
+    // Infinite effective mass prevents writes, but a moving anchor or an
+    // omitted body still contributes its point speed to relative motion.
+    let linear = read_vec3_prop(ctx, part_id, "AssemblyLinearVelocity").unwrap_or_default();
+    let angular = read_vec3_prop(ctx, part_id, "AssemblyAngularVelocity").unwrap_or_default();
+    let velocity = if angular == [0.; 3] {
+        linear
+    } else {
+        let center = geometry::assembly_center_for_motion(ctx, part_id).unwrap_or(pp);
+        add3(linear, cross3(angular, sub3(world_pos, center)))
+    };
     Some(ConstraintEndpoint::Static {
         world_pos,
         world_rot,
+        velocity,
+        angular,
     })
 }
 
@@ -4533,7 +4551,9 @@ fn eval_endpoint(
         ConstraintEndpoint::Static {
             world_pos,
             world_rot,
-        } => (world_pos, world_rot, [0.0; 3], [0.0; 3], 0.0, 0.0),
+            velocity,
+            angular,
+        } => (world_pos, world_rot, velocity, angular, 0.0, 0.0),
         ConstraintEndpoint::Assembly {
             asm_idx,
             local_pos,

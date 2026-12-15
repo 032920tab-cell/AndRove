@@ -35,6 +35,32 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn socket_follows_unstepped_attachment_velocity_without_moving_its_owner() {
+    run(r#"
+        for i,anchored in {true,false} do
+            local base,pivot = body(30*i)
+            local tip,socket = body(30*i+3)
+            pivot.Position = v(3,0,0)
+            base.Anchored = anchored
+            base.AssemblyLinearVelocity = v(1,2,0)
+            base.AssemblyAngularVelocity = v(0,0,2)
+            local before = base.CFrame
+            local joint = Instance.new("BallSocketConstraint",workspace)
+            joint.Attachment0,joint.Attachment1 = pivot,socket
+            workspace:StepPhysics(1/60,{tip})
+            near(tip.AssemblyLinearVelocity,v(1,8,0),"moving socket")
+            near(joint:GetDebugAppliedForce(1),v(480,3840,0),"tip reaction")
+            assert(base.CFrame == before)
+            near(base.AssemblyLinearVelocity,v(1,2,0),"source velocity")
+            near(base.AssemblyAngularVelocity,v(0,0,2),"source spin")
+            joint.Attachment1 = nil
+            workspace:StepPhysics(1/60,{tip})
+            near(joint:GetDebugAppliedForce(1),Vector3.zero,"detached endpoint")
+        end
+    "#);
+}
+
+#[test]
 fn mechanical_loads_isolate_gravity_and_accumulate_linked_socket_passes() {
     run(r#"
         local q,b = body(0)
