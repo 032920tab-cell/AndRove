@@ -204,6 +204,83 @@ fn hinge_uses_support_motion_and_motor_speed_relative_to_the_pivot() {
 }
 
 #[test]
+fn rotating_plane_wakes_at_the_projected_point() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 0
+        base = Instance.new("Part",workspace)
+        base.Anchored,base.CanCollide = true,false
+        base.Position = Vector3.new(0,50,0)
+        tip = Instance.new("Part",workspace)
+        tip.Anchored,tip.CanCollide = false,false
+        tip.Position = Vector3.new(0,53,0)
+        local c = Instance.new("PlaneConstraint",workspace)
+        c.Attachment0 = Instance.new("Attachment",base)
+        c.Attachment1 = Instance.new("Attachment",tip)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 6, 1./60.);
+    lua.load("base.AssemblyAngularVelocity = Vector3.new(0,0,2)").exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+    lua.load(r#"
+        assert(math.abs(tip.AssemblyLinearVelocity.X+6)<1e-4,tostring(tip.AssemblyLinearVelocity))
+    "#).exec().unwrap();
+}
+
+#[test]
+fn moving_supports_load_only_engaged_distance_stops_during_normal_frames() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 0
+        cases = {}
+        local function pair(cls, distance, speed, expected, reverse)
+            local base = Instance.new("Part",workspace)
+            base.Anchored,base.CanCollide = true,false
+            base.Position = Vector3.new(0,50,#cases*10)
+            local tip = Instance.new("Part",workspace)
+            tip.Anchored,tip.CanCollide = false,false
+            tip.Position = base.Position+Vector3.new(distance,0,0)
+            local a,b = Instance.new("Attachment",base),Instance.new("Attachment",tip)
+            local c = Instance.new(cls,workspace)
+            c.Attachment0,c.Attachment1 = if reverse then b else a,if reverse then a else b
+            if cls == "SpringConstraint" then
+                c.Stiffness,c.Damping = 0,0
+                c.LimitsEnabled,c.MinLength,c.MaxLength = true,2,5
+            else
+                c.Length = 5
+                if cls == "RopeConstraint" then c.Restitution = .5 end
+            end
+            table.insert(cases,{base,tip,speed,expected,cls})
+            return c
+        end
+        for _,reverse in {false,true} do
+            pair("RodConstraint",5,4,4,reverse)
+            pair("RopeConstraint",5,-4,-6,reverse)
+            pair("RopeConstraint",5,4,0,reverse)
+            pair("RopeConstraint",4,-4,0,reverse)
+            pair("SpringConstraint",2,4,4,reverse)
+            pair("SpringConstraint",5,-4,-4,reverse)
+            pair("SpringConstraint",2,-4,0,reverse)
+            local damper = pair("SpringConstraint",3,4,nil,reverse)
+            damper.FreeLength,damper.Damping,damper.MaxForce = 3,50,100
+        end
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 6, 1./60.);
+    lua.load("for _,t in cases do t[1].AssemblyLinearVelocity = Vector3.new(t[3],0,0) end")
+        .exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+    lua.load(r#"
+        for i,t in cases do
+            local actual = t[2].AssemblyLinearVelocity.X
+            if t[4] then
+                assert(math.abs(actual-t[4])<1e-4, i.." "..t[5].." got "..actual.." expected "..t[4])
+            else
+                assert(actual>0 and actual<4, "damper speed "..actual)
+            end
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn offset_pivots_wake_aligned_hinges_and_sockets() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

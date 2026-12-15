@@ -2030,8 +2030,8 @@ fn active_mechanical_constraint_parts(
         return None;
     }
     if !mechanical_constraint_wants_wake(ctx, cid, &class, &att0, &att1)
-        && !(u0 != u1 && moving_support_load(ctx, &class,
-            if u0 { &part1 } else { &part0 }, if u0 { &att1 } else { &att0 }))
+        && !(u0 != u1 && moving_support_load(ctx, cid, &class,
+            if u0 { &part1 } else { &part0 }, [&att0, &att1], u0))
         && !(class == "HingeConstraint" && u0 != u1
             && read_gravity(ctx, world_root_id) > 0.
             && hinge_gravity_load(ctx, if u0 {&part0} else {&part1}, if u0 {&att0} else {&att1})) {
@@ -2042,12 +2042,16 @@ fn active_mechanical_constraint_parts(
 
 // An aligned joint can still transmit motion. Ignore velocity along a
 // free axis so an idle slider or a centered bearing can stay asleep.
-fn moving_support_load(ctx: &world::WorldRef, class: &str, part: &str, att: &str) -> bool {
-    if !matches!(class, "PrismaticConstraint" | "HingeConstraint" | "BallSocketConstraint")
+fn moving_support_load(
+    ctx: &world::WorldRef, id: &str, class: &str, part: &str, attachments: [&str; 2], reversed: bool,
+) -> bool {
+    if !matches!(class, "PrismaticConstraint" | "HingeConstraint" | "BallSocketConstraint"
+        | "RodConstraint" | "RopeConstraint" | "SpringConstraint" | "PlaneConstraint")
         || !part_has_active_local_velocity(ctx, part)
     {
         return false;
     }
+    let [att, other_att] = if reversed { [attachments[1], attachments[0]] } else { attachments };
     let Some((point, frame)) = read_attachment_world_frame(ctx, att) else { return false };
     let Some((origin, _)) = read_part_frame(ctx, part) else { return false };
     let (velocity, angular) = support_motion(ctx, part, origin, point);
@@ -2056,7 +2060,45 @@ fn moving_support_load(ctx: &world::WorldRef, class: &str, part: &str, att: &str
             || non_zero_vec3(cross3(col0(&frame), velocity)),
         "HingeConstraint" => non_zero_vec3(velocity)
             || non_zero_vec3(cross3(col0(&frame), angular)),
-        _ => non_zero_vec3(velocity),
+        "BallSocketConstraint" => non_zero_vec3(velocity),
+        _ => {
+            let Some((tip, other)) = read_attachment_world_frame(ctx, other_att)
+                else { return false };
+            let delta = sub3(tip, point);
+            if class == "PlaneConstraint" {
+                let normal_speed = if reversed {
+                    dot3(velocity, col0(&other))
+                } else {
+                    dot3(add3(velocity, cross3(angular, delta)), col0(&frame))
+                };
+                return normal_speed.abs() > 1e-6;
+            }
+            let dist = len3(delta);
+            let rate = if dist > 1e-6 {
+                -dot3(velocity, delta) / dist
+            } else if reversed {
+                velocity[1]
+            } else {
+                -velocity[1]
+            };
+            if class == "SpringConstraint" {
+                if read_bool(ctx, id, "LimitsEnabled") == Some(true) {
+                    let lo = read_number(ctx, id, "MinLength").unwrap_or(0.).max(0.);
+                    let hi = read_number(ctx, id, "MaxLength").unwrap_or(5.).max(lo);
+                    if hi == 0. { return non_zero_vec3(velocity); }
+                    if (dist <= lo && lo > 0. && rate < -1e-6) || (dist >= hi && rate > 1e-6) {
+                        return true;
+                    }
+                }
+                return rate.abs() > 1e-6
+                    && read_number_allow_inf(ctx, id, "MaxForce").unwrap_or(f64::INFINITY) > 0.
+                    && (read_number(ctx, id, "Damping").unwrap_or(0.) > 0.
+                        || read_number(ctx, id, "Stiffness").unwrap_or(0.) > 0.);
+            }
+            let length = read_number(ctx, id, "Length").unwrap_or(5.).max(0.);
+            if length == 0. { return non_zero_vec3(velocity); }
+            if class == "RodConstraint" { rate.abs() > 1e-6 } else { dist >= length && rate > 1e-6 }
+        }
     }
 }
 
@@ -4802,10 +4844,12 @@ fn project_distance_constraint(
     }
     let delta = sub3(p1, p0);
     let dist = len3(delta);
-    if only_when_greater && dist <= target_len {
+    // At the stop, relative speed can violate the limit even when the
+    // position needs no correction. A zero lower bound cannot be crossed.
+    if only_when_greater && dist < target_len {
         return;
     }
-    if only_when_less && dist >= target_len {
+    if only_when_less && (target_len == 0. || dist > target_len) {
         return;
     }
     let dir = if dist > 1.0e-6 {
