@@ -3428,6 +3428,39 @@ fn rope_shortened_by_neighbor_pose_correction_exerts_no_impulse() {
 }
 
 #[test]
+fn chain_restitution_uses_each_links_incoming_speed_once() {
+    run(r#"
+        p.Anchored = true
+        local mid,b = body(4)
+        local tip,c = body(8)
+        for _,reverse in {false,true} do
+            local top = Instance.new("RopeConstraint",workspace)
+            local lower = Instance.new("RopeConstraint",workspace)
+            top.Attachment0,top.Attachment1 = if reverse then b else a,if reverse then a else b
+            lower.Attachment0,lower.Attachment1 = b,c
+            top.Length,lower.Length = 4,4
+            top.Restitution,lower.Restitution = .25,.5
+            for _,speed in {0,4,.5} do
+                mid.Position,tip.Position = p.Position+v(4,0,0),p.Position+v(8,0,0)
+                mid.AssemblyLinearVelocity = v(speed,0,0)
+                tip.AssemblyLinearVelocity = v(speed+6,0,0)
+                step()
+                -- The lower link always stretches at 6. The upper link
+                -- only rebounds if its own incoming speed clears the threshold.
+                local upper = if speed>1 then -speed*.25 else 0
+                near(mid.AssemblyLinearVelocity,v(upper,0,0),"upper rebound")
+                near(tip.AssemblyLinearVelocity,v(upper-3,0,0),"lower rebound")
+                near(lower:GetDebugAppliedForce(1),v(-480*(speed+9-upper),0,0),"lower impulse")
+                near(top:GetDebugAppliedForce(if reverse then 0 else 1),
+                    v(-480*(2*speed+9-2*upper),0,0),"anchor reaction")
+            end
+            top:Destroy()
+            lower:Destroy()
+        end
+    "#)
+}
+
+#[test]
 fn taut_rope_releases_without_unloading_the_supporting_chain() {
     run(r#"
         workspace.Gravity = 60

@@ -4068,6 +4068,8 @@ fn run_simulation(
         }
         chains.solve(&mech_constraints, &mut assemblies, joint_loads, h);
         for (index, mc) in mech_constraints.iter().enumerate() {
+            // Linked stops still get non-bouncing geometric cleanup below.
+            if chains.solved(index) { continue; }
             loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
                 |b| project_mechanical_constraint(mc, b));
         }

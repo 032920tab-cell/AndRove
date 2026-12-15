@@ -7,6 +7,7 @@ pub(super) struct Chains {
     paths: Vec<Vec<usize>>,
     scratch: Vec<Row>,
     work: Vec<Equation>,
+    solved: Vec<bool>,
 }
 
 struct Equation {
@@ -99,7 +100,7 @@ fn length(mc: &MechanicalConstraintSpec) -> Option<f64> {
         | ConstraintKind::Rope {
             length,
             winch: None,
-            restitution: 0.,
+            ..
         } if length > 1e-6 => Some(length),
         _ => None,
     }
@@ -176,7 +177,14 @@ impl Chains {
             }
             result.paths.push(path);
         }
+        if !result.paths.is_empty() {
+            result.solved.resize(joints.len(), false);
+        }
         result
+    }
+
+    pub(super) fn solved(&self, index: usize) -> bool {
+        self.solved.get(index).copied().unwrap_or(false)
     }
 
     pub(super) fn solve(
@@ -186,6 +194,7 @@ impl Chains {
         readings: &mut loads::Readings,
         h: f64,
     ) {
+        self.solved.fill(false);
         for chain in &self.paths {
             // A slack link cuts the system in two. Keep solving both taut
             // spans instead of reverting the entire chain to iteration.
@@ -203,8 +212,8 @@ impl Chains {
                         len3(sub3(q, p)) < length - 1e-10
                     })
                     .unwrap_or(path.len());
-                if n >= 2 {
-                    Self::span(
+                if n >= 2
+                    && Self::span(
                         &path[..n],
                         &mut self.scratch,
                         &mut self.work,
@@ -212,7 +221,11 @@ impl Chains {
                         bodies,
                         readings,
                         h,
-                    );
+                    )
+                {
+                    for &i in &path[..n] {
+                        self.solved[i] = true;
+                    }
                 }
                 if n == path.len() {
                     break;
@@ -230,7 +243,7 @@ impl Chains {
         bodies: &mut [SimulatedAssembly],
         readings: &mut loads::Readings,
         h: f64,
-    ) {
+    ) -> bool {
         rows.clear();
         let mut previous = [None; 2];
         for &i in path {
@@ -262,6 +275,16 @@ impl Chains {
                     }
                 }
             }
+            // Restitution targets are relative to the incoming speed, not
+            // the speed left after another link's reaction. Subsequent
+            // geometric cleanup must not apply this bounce a second time.
+            let speed = dot3(sub3(u, v), axis);
+            let rebound = match mc.kind {
+                ConstraintKind::Rope { restitution, .. } if speed > BOUNCE_VELOCITY_THRESHOLD => {
+                    speed * restitution
+                }
+                _ => 0.,
+            };
             let mut row = Row {
                 axis,
                 inverse: [a, b],
@@ -271,7 +294,7 @@ impl Chains {
                 diagonal: a + b,
                 coupling: 0.,
                 shift: error,
-                impulse: dot3(sub3(u, v), axis),
+                impulse: speed + rebound,
                 slack: false,
             };
             if let Some(last) = rows.last() {
@@ -295,7 +318,7 @@ impl Chains {
         // Fall back to regular projection on singular paths or if a stop
         // set does not converge. Do not apply a partial solution.
         if rows.len() != path.len() {
-            return;
+            return false;
         }
         for velocity in [false, true] {
             work.clear();
@@ -316,7 +339,7 @@ impl Chains {
                 });
             }
             if !solve_stops(work) {
-                return;
+                return false;
             }
             for (k, (eq, row)) in work.iter().zip(rows.iter_mut()).enumerate() {
                 if velocity {
@@ -356,5 +379,6 @@ impl Chains {
                 }
             });
         }
+        true
     }
 }
