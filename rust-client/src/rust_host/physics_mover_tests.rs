@@ -35,6 +35,43 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn constraint_readings_follow_stationary_attachments_without_a_step() {
+    run(r#"
+        local q,b = body(4)
+        p.Anchored, q.Anchored = true, true
+        local function joint(class)
+            local c = Instance.new(class,p)
+            c.Attachment0, c.Attachment1 = a,b
+            return c
+        end
+        local rope = joint("RopeConstraint")
+        local rod = joint("RodConstraint")
+        local spring = joint("SpringConstraint")
+        local slider = joint("PrismaticConstraint")
+        local cylinder = joint("CylindricalConstraint")
+        local hinge = joint("HingeConstraint")
+        local torsion = joint("TorsionSpringConstraint")
+        local function check(length,position,angle)
+            assert(math.abs(rope.CurrentDistance-length)<.001,"rope")
+            assert(math.abs(rod.CurrentDistance-length)<.001,"rod")
+            assert(math.abs(spring.CurrentLength-length)<.001,"spring")
+            assert(math.abs(slider.CurrentPosition-position)<.001,"slider")
+            assert(math.abs(cylinder.CurrentPosition-position)<.001,"cylinder slide")
+            assert(math.abs(cylinder.CurrentAngle-angle)<.001,"cylinder angle")
+            assert(math.abs(hinge.CurrentAngle-angle)<.001,"hinge")
+            assert(math.abs(torsion.CurrentAngle-math.abs(angle))<.001,"torsion")
+        end
+        check(4,4,0)
+        b.CFrame = CFrame.new(-7,4,0)*CFrame.Angles(math.rad(35),0,0)
+        check(5,-3,35)
+        q.CFrame = CFrame.new(10,50,0)
+        check(5,3,35)
+        rope.Attachment1 = nil
+        assert(rope.CurrentDistance == 0)
+    "#);
+}
+
+#[test]
 fn direct_bone_constraint_applies_animated_force_at_the_moving_tip() {
     run(r#"
         local bone = Instance.new("Bone",p)

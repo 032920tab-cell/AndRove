@@ -9,6 +9,10 @@ fn inclination(ctx: &world::WorldRef, id: &str) -> Frame {
     axis_angle_matrix([0., 0., 1.], angle)
 }
 
+pub(super) fn current_angle(ctx: &world::WorldRef, id: &str, a: &Frame, b: &Frame) -> f64 {
+    hinge_angle_rad(&mul_mat(a, &inclination(ctx, id)), b)
+}
+
 pub(super) fn world_axis(
     lua: &Lua,
     ctx: &world::WorldRef,

@@ -888,6 +888,18 @@ pub(crate) fn install_world(ctx: &world::WorldRef) {
         position::install(ctx);
         air::install(ctx);
         world::register_class_keyed_getter(ctx, "CylindricalConstraint", "WorldRotationAxis", cylinder::world_axis);
+        for (class, key) in [
+            ("RopeConstraint", "CurrentDistance"),
+            ("RodConstraint", "CurrentDistance"),
+            ("SpringConstraint", "CurrentLength"),
+            ("PrismaticConstraint", "CurrentPosition"),
+            ("CylindricalConstraint", "CurrentPosition"),
+            ("CylindricalConstraint", "CurrentAngle"),
+            ("HingeConstraint", "CurrentAngle"),
+            ("TorsionSpringConstraint", "CurrentAngle"),
+        ] {
+            world::register_class_keyed_getter(ctx, class, key, constraint_reading);
+        }
     }
 }
 
@@ -3288,9 +3300,6 @@ fn run_simulation(
             st.parts_cursor = Some(ctx.borrow().nodes.sync_cursor());
         }
     }
-    for mc in &mech_constraints {
-        update_constraint_telemetry(ctx, mc, &assemblies);
-    }
 
     for fallen_id in &fallen_to_destroy {
         if ctx.borrow().nodes.is_live(fallen_id) {
@@ -4699,45 +4708,31 @@ fn project_mechanical_constraint(
     }
 }
 
-fn update_constraint_telemetry(
-    ctx: &world::WorldRef,
-    mc: &MechanicalConstraintSpec,
-    assemblies: &[SimulatedAssembly],
-) {
-    if matches!(mc.kind, ConstraintKind::Plane | ConstraintKind::Line(_) | ConstraintKind::Socket(_))
-        || !ctx.borrow().nodes.is_live(&mc.id) {
-        return;
-    }
-    let (p0, r0, _, _, _, _) = eval_endpoint(&mc.ep0, assemblies);
-    let (p1, r1, _, _, _, _) = eval_endpoint(&mc.ep1, assemblies);
-    let delta = sub3(p1, p0);
-    match mc.kind {
-        ConstraintKind::Plane | ConstraintKind::Line(_) | ConstraintKind::Socket(_) | ConstraintKind::Animation(_) => {}
-        ConstraintKind::Torsion(_) => {
-            let deg = torsion::angle(&r0, &r1).to_degrees();
-            let _ = world::set_engine_property(ctx, &mc.id, "CurrentAngle", json!(deg), None);
-        }
-        ConstraintKind::Spring { .. } => {
-            let _ = world::set_engine_property(ctx, &mc.id, "CurrentLength", json!(len3(delta)), None);
-        }
-        ConstraintKind::Rope { .. } | ConstraintKind::Rod { .. } => {
-            let _ =
-                world::set_engine_property(ctx, &mc.id, "CurrentDistance", json!(len3(delta)), None);
-        }
-        ConstraintKind::Hinge(_) => {
-            let deg = hinge_angle_rad(&r0, &r1).to_degrees();
-            let _ = world::set_engine_property(ctx, &mc.id, "CurrentAngle", json!(deg), None);
-        }
-        ConstraintKind::Prismatic { ref spin, .. } => {
-            if let Some(spin) = spin {
-                let deg = spin.angle(&r0, &r1).to_degrees();
-                let _ = world::set_engine_property(ctx, &mc.id, "CurrentAngle", json!(deg), None);
-            }
-            let axis = normalize3(col0(&r0));
-            let s = dot3(delta, axis);
-            let _ = world::set_engine_property(ctx, &mc.id, "CurrentPosition", json!(s), None);
-        }
-    }
+// Both endpoints may be anchored or asleep. Read the same attachment poses
+// used by the solver without publishing an extra property write per step.
+fn constraint_reading(
+    _: &Lua, ctx: &world::WorldRef, id: &str, key: &str,
+) -> mlua::Result<Option<Value>> {
+    let endpoint = |name| {
+        let att = read_ref(ctx, id, name)?;
+        read_attachment_world_frame(ctx, &att)
+    };
+    let (Some((p0, r0)), Some((p1, r1))) = (endpoint("Attachment0"), endpoint("Attachment1")) else {
+        // Incomplete snapshots may still supply a measurement.
+        return Ok(None);
+    };
+    let value = match key {
+        "CurrentLength" | "CurrentDistance" => len3(sub3(p1, p0)),
+        "CurrentPosition" => dot3(sub3(p1, p0), normalize3(col0(&r0))),
+        "CurrentAngle" => match ctx.borrow().nodes.class_name(id) {
+            Some("TorsionSpringConstraint") => torsion::angle(&r0, &r1),
+            Some("CylindricalConstraint") => cylinder::current_angle(ctx, id, &r0, &r1),
+            Some("HingeConstraint") => hinge_angle_rad(&r0, &r1),
+            _ => return Ok(None),
+        }.to_degrees(),
+        _ => return Ok(None),
+    };
+    Ok(Some(Value::Number(value)))
 }
 
 fn read_fallen_parts_destroy_height(ctx: &world::WorldRef, world_root_id: &str) -> Option<f64> {
