@@ -776,6 +776,51 @@ fn disabled_swimming_respects_gravity_and_a_dry_jump_stays_ballistic() {
 }
 
 #[test]
+fn fast_dive_checks_platforms_below_the_previous_stroke() {
+    run(&format!(
+        "{RIG}\n{}",
+        r#"
+        local shelf = Instance.new("Part", workspace)
+        shelf.Anchored = true
+        shelf.Size = v(16,.1,16)
+        shelf.CFrame = cf(0,17.95,0)
+        h.WalkSpeed = 480
+        h:Move(v(0,1,0))
+        workspace:StepPhysics(1/240)
+        near(root.Position.Y,25.75)
+        h:Move(v(0,-1,0))
+        workspace:StepPhysics(1/60)
+        state(states.Swimming)
+        near(root.Position.Y,21)
+        near(root.AssemblyLinearVelocity.Y,0)
+        assert(h.FloorMaterial == Enum.Material.Air)
+    "#
+    ));
+}
+
+#[test]
+fn fast_ascent_after_diving_hits_a_thin_submerged_ceiling() {
+    run(&format!(
+        "{RIG}\n{}",
+        r#"
+        local roof = Instance.new("Part", workspace)
+        roof.Anchored = true
+        roof.Size = v(16,.1,16)
+        roof.CFrame = cf(0,29.05,0)
+        h.WalkSpeed = 480
+        h:Move(v(0,-1,0))
+        workspace:StepPhysics(1/240)
+        near(root.Position.Y,22.25)
+        h:Move(v(0,1,0))
+        workspace:StepPhysics(1/60)
+        state(states.Swimming)
+        near(root.Position.Y,27)
+        near(root.AssemblyLinearVelocity.Y,0)
+    "#
+    ));
+}
+
+#[test]
 fn swimmer_collides_with_walls_then_exits_the_side_of_the_pool() {
     run(&format!(
         "{RIG}\n{}",

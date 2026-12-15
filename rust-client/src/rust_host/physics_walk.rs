@@ -326,12 +326,19 @@ impl Nearby {
         let mut transport_sq = horizontal_sq(walk.base);
         let max_speed = motion::TERMINAL_SPEED * 4. * std::f64::consts::SQRT_2;
         let reach = |transport: f64| r + h * (speed + transport).min(max_speed);
-        let horizontal = reach(transport_sq.sqrt());
+        // A swim stroke replaces walking and belt transport, and can
+        // reverse between frames. Bound only the commanded displacement.
+        let stroke = walk.input.mover_velocity;
+        let horizontal = if stroke.is_some() { r } else { reach(transport_sq.sqrt()) };
+        let travel = stroke.unwrap_or(asm.lin_vel);
         let mut area =
             Aabb3::from_center_extents(asm.pos, [horizontal, dims.root_half[1], horizontal])
-                .swept(scale3(asm.lin_vel, h));
+                .swept(scale3(travel, h));
         area.min[1] -= dims.leg + motion::GROUND_SNAP + walk.params.gravity * h * h;
-        area.max[1] += dims.leg + motion::HEAD_ABOVE_ROOT + h * speed;
+        area.max[1] += dims.leg + motion::HEAD_ABOVE_ROOT;
+        if stroke.is_none() {
+            area.max[1] += h * speed;
+        }
         self.fill(ctx, cols, area, asm.character_id, |id| {
             assembly_ignores_part(asm, id, no_collide)
         });
@@ -340,7 +347,8 @@ impl Nearby {
         // The common shared floor is already cached for the body solver.
         let [px, py, pz] = asm.pos;
         let feet = py - dims.root_half[1] - dims.leg;
-        for &index in &self.indices {
+        let prospective = if stroke.is_some() { &[][..] } else { self.indices.as_slice() };
+        for &index in prospective {
             let b = &cols.get(index).bounds;
             if b.min[1] > py || b.max[1] < feet - motion::GROUND_SNAP {
                 continue;
@@ -350,7 +358,7 @@ impl Nearby {
             transport_sq = transport_sq.max(horizontal_sq(velocity));
         }
         let transport = transport_sq.sqrt();
-        let extra = reach(transport) - horizontal;
+        let extra = if stroke.is_some() { 0. } else { reach(transport) - horizontal };
         if extra > 0.0 {
             for axis in [0, 2] {
                 area.min[axis] -= extra;
@@ -385,7 +393,10 @@ impl Nearby {
         // Keep consecutive body samples close enough that a thin obstacle
         // cannot fall between them. Normal walks still need just one step.
         // Reuse the swept candidate set and bound work for extreme input.
-        let stride = (horizontal_sq(walk.input.move_dir).sqrt() * speed + transport) * h;
+        let stride = h * match stroke {
+            Some(v) => horizontal_sq(v).sqrt(),
+            None => horizontal_sq(walk.input.move_dir).sqrt() * speed + transport,
+        };
         let radius = motion::body_radius(&dims);
         let steps = if stride <= radius {
             1
