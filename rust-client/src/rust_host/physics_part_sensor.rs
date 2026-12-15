@@ -6,6 +6,63 @@ const KEYS: [&str; 4] = ["SensedPart", "HitFrame", "HitNormal", "SensedMaterial"
 type Point = [f64; 3];
 pub(super) type Hit = (geometry::RayPick<i64>, Point);
 
+fn reach(ctx: &world::WorldRef, id: &str) -> f64 {
+    read_number(ctx, id, "SearchDistance")
+        .unwrap_or_default()
+        .clamp(0., geometry::MAX_DISTANCE)
+}
+
+fn ladder(ctx: &world::WorldRef, id: &str, rot: [f64; 9]) -> Option<(Point, f64, f64)> {
+    if !matches!(read_enum_val(ctx, id, "SensorMode"), Some(1 | 3)) {
+        return None;
+    }
+    let offset = read_number(ctx, id, "LadderSearchOffset")
+        .unwrap_or(5.)
+        .max(0.);
+    let height = read_number(ctx, id, "LadderSearchHeight")
+        .unwrap_or(6.)
+        .max(0.);
+    Some(([-rot[2], -rot[5], -rot[8]], offset, height))
+}
+
+fn floor_offsets(rot: [f64; 9], size: Point) -> impl Iterator<Item = Point> {
+    [(1., 1.), (1., -1.), (-1., 1.), (-1., -1.)]
+        .into_iter()
+        .map(move |(x, z)| mul_mat_vec(&rot, [x * size[0] * 0.45, 0., z * size[2] * 0.45]))
+}
+
+// World-space search envelope, independent of whether a ray has a hit.
+fn extents(ctx: &world::WorldRef, id: &str) -> Option<Aabb3> {
+    let part = ctx.borrow().nodes.live_parent(id)?;
+    if !world::is_a(ctx, &part, "BasePart") {
+        return None;
+    }
+    let (p, rot) = read_part_frame(ctx, &part)?;
+    let reach = reach(ctx, id);
+    let mut bounds = Aabb3 { min: p, max: p };
+    if reach <= 0. {
+        return Some(bounds);
+    }
+    if let Some((dir, offset, height)) = ladder(ctx, id, rot) {
+        if height > 0. {
+            bounds.min[1] -= offset;
+            bounds.max[1] = bounds.min[1] + height;
+            bounds = bounds.swept(scale3(dir, reach));
+        }
+    } else {
+        if let Some(size) = read_part_size(ctx, &part) {
+            for offset in floor_offsets(rot, size) {
+                for i in [0, 2] {
+                    bounds.min[i] = bounds.min[i].min(p[i] + offset[i]);
+                    bounds.max[i] = bounds.max[i].max(p[i] + offset[i]);
+                }
+            }
+        }
+        bounds.min[1] -= reach;
+    }
+    Some(bounds)
+}
+
 fn probe(ctx: &world::WorldRef, id: &str) -> mlua::Result<Option<Hit>> {
     let Some(part) = ctx.borrow().nodes.live_parent(id) else {
         return Ok(None);
@@ -31,7 +88,7 @@ pub(super) fn probe_at(
     rot: [f64; 9],
     moving: &[geometry::SensorPose<'_>],
 ) -> mlua::Result<Option<Hit>> {
-    let reach = read_number(ctx, id, "SearchDistance").unwrap_or_default();
+    let reach = reach(ctx, id);
     if reach <= 0. {
         return Ok(None);
     }
@@ -42,14 +99,7 @@ pub(super) fn probe_at(
             (hit, pos)
         }))
     };
-    if matches!(read_enum_val(ctx, id, "SensorMode"), Some(1 | 3)) {
-        let dir = [-rot[2], -rot[5], -rot[8]];
-        let offset = read_number(ctx, id, "LadderSearchOffset")
-            .unwrap_or(5.)
-            .max(0.);
-        let height = read_number(ctx, id, "LadderSearchHeight")
-            .unwrap_or(6.)
-            .max(0.);
+    if let Some((dir, offset, height)) = ladder(ctx, id, rot) {
         if height == 0. {
             return Ok(None);
         }
@@ -86,8 +136,7 @@ pub(super) fn probe_at(
         return Ok(None);
     };
     let mut best: Option<Hit> = None;
-    for (x, z) in [(1., 1.), (1., -1.), (-1., 1.), (-1., -1.)] {
-        let offset = mul_mat_vec(&rot, [x * size[0] * 0.45, 0., z * size[2] * 0.45]);
+    for offset in floor_offsets(rot, size) {
         if let Some(hit) = cast([p[0] + offset[0], p[1], p[2] + offset[2]], down)? {
             if hit.0.distance >= size[1] * 0.5
                 && best.as_ref().is_none_or(|b| hit.0.distance < b.0.distance)
@@ -166,6 +215,22 @@ fn get(lua: &Lua, ctx: &world::WorldRef, id: &str, key: &str) -> mlua::Result<Op
 }
 
 pub(super) fn install(ctx: &world::WorldRef) {
+    world::register_method(
+        ctx,
+        "ControllerPartSensor",
+        "GetExtents",
+        |lua, ctx, id, _| {
+            let bounds = extents(ctx, id).unwrap_or(Aabb3 {
+                min: [0.; 3],
+                max: [0.; 3],
+            });
+            let mut out = MultiValue::new();
+            for point in [bounds.min, bounds.max] {
+                out.push_back(values::from_json(lua, &json!({"$vector3":point}))?);
+            }
+            Ok(out)
+        },
+    );
     for key in KEYS {
         world::register_class_keyed_getter(ctx, "ControllerPartSensor", key, get);
     }
@@ -182,6 +247,42 @@ pub(super) fn init(lua: &Lua) {
 #[cfg(test)]
 mod checks {
     use super::*;
+    #[test]
+    fn extents_follow_floor_and_ladder_search_geometry() {
+        let (lua, _, _) = tests::setup_world(vec![]);
+        lua.load(
+            r#"
+            local v=Vector3.new
+            local p=Instance.new("Part",workspace)
+            p.Size=v(4,2,2)
+            p.CFrame=CFrame.new(10,8,3)
+            local s=Instance.new("ControllerPartSensor",p)
+            s.SearchDistance=6
+            local function check(a,b)
+                local lo,hi=s:GetExtents()
+                assert((lo-a).Magnitude<.0001,tostring(lo))
+                assert((hi-b).Magnitude<.0001,tostring(hi))
+            end
+            check(v(8.2,2,2.1),v(11.8,8,3.9))
+            s.SensorMode=Enum.SensorMode.Ladder
+            s.LadderSearchOffset=2
+            s.LadderSearchHeight=5
+            check(v(10,6,-3),v(10,11,3))
+            p.CFrame=CFrame.new(10,8,3)*CFrame.Angles(0,math.pi/2,0)
+            s.SensorMode=Enum.SensorMode.ClassicLadder
+            check(v(4,6,3),v(10,11,3))
+            s.SensorMode=Enum.SensorMode.ClassicFloor
+            check(v(9.1,2,1.2),v(10.9,8,4.8))
+            s.SearchDistance=0
+            check(p.Position,p.Position)
+            s.Parent=nil
+            check(Vector3.zero,Vector3.zero)
+        "#,
+        )
+        .exec()
+        .unwrap();
+    }
+
     #[test]
     fn controller_sensor_manual_and_automatic_changes_are_coherent() {
         let (lua, ctx, sched) = tests::hero_world();

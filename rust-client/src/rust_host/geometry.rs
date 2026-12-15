@@ -41,7 +41,7 @@ use std::{
 // Compared with the whole world's instance count: large games have well over
 // 100k instances, and the per-query work limits still bound each query.
 const MAX_CANDIDATES: usize = 4_000_000;
-const MAX_DISTANCE: f64 = 15_000.0;
+pub(super) const MAX_DISTANCE: f64 = 15_000.0;
 
 // A legacy query passes a temporary array, whereas RaycastParams owns a
 // reusable list. Never allocate a shared wrapper or sort a one-shot list.
