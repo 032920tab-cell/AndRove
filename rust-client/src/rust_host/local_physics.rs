@@ -2775,19 +2775,64 @@ fn run_simulation(
         seen: HashSet::new(), cells: Vec::new(), has_triggers: false,
     };
 
-    // Manual filters freeze omitted bodies for this step only. Keep their
+    // Decide which rigid groups fit before sampling the temporary colliders.
+    // A deferred body can have welded children already in passive_parts.
+    let mut selected = HashSet::<&str, foldhash::fast::RandomState>::default();
+    let mut deferred = HashSet::<&str, foldhash::fast::RandomState>::default();
+    if !explicit_call && unanchored_candidates.len() > assembly_limit {
+        let mut groups = 0;
+        let mut deferred_active = 0;
+        let mut resume = None;
+        for (rank, &id) in unanchored_candidates.iter().enumerate() {
+            if selected.contains(id) {
+                continue;
+            }
+            if groups < assembly_limit {
+                if graph.incident.contains_key(id) {
+                    let _ = graph.connected_ids(id, &mut selected);
+                }
+                groups += 1;
+                continue;
+            }
+            if rank < active_count {
+                resume.get_or_insert(rank);
+                deferred_active += 1;
+            }
+            if graph.incident.contains_key(id) {
+                let _ = graph.connected_ids(id, &mut deferred);
+            }
+            deferred.insert(id);
+            if let Some(part) = scene.moving_part(root_set, id) {
+                passive_parts.push(part);
+            }
+        }
+        if let Some(rank) = resume {
+            let mut state = state_rc.borrow_mut();
+            state.auto_cursor = (start + rank) % active_count;
+            state.auto_throttle = Some(state.auto_throttle.unwrap_or(1.)
+                * (active_count - deferred_active) as f64 / active_count as f64);
+        }
+        unanchored_candidates.retain(|id| !deferred.contains(id));
+    }
+
+    // Freeze omitted or deferred bodies for this step only. Keep their
     // broad phase separate so the cached scene and its indices stay valid.
     let mut frozen = None;
-    if filter_parts.is_some() && !passive_parts.is_empty() && !unanchored_candidates.is_empty() {
-        let mut selected = HashSet::<&str, foldhash::fast::RandomState>::default();
-        for &id in &unanchored_candidates {
-            if graph.incident.contains_key(id) && !selected.contains(id) {
-                let _ = graph.connected_ids(id, &mut selected);
+    if (filter_parts.is_some() || !deferred.is_empty())
+        && !passive_parts.is_empty() && !unanchored_candidates.is_empty() {
+        if filter_parts.is_some() {
+            for &id in &unanchored_candidates {
+                if graph.incident.contains_key(id) && !selected.contains(id) {
+                    let _ = graph.connected_ids(id, &mut selected);
+                }
             }
         }
         let mut state = state_rc.borrow_mut();
         passive_parts.retain(|&part| {
             let id = &scan.parts[part.index];
+            if !explicit_call && !deferred.contains(id.as_ref()) {
+                return true;
+            }
             if selected.contains(id.as_ref()) {
                 return false;
             }
@@ -2811,6 +2856,8 @@ fn run_simulation(
         }
     }
     let frozen = frozen.as_ref();
+    drop(selected);
+    drop(deferred);
 
     // Group unanchored candidates into rigid welded assemblies.
     let mut nearby = physics_walk::Nearby::default();
@@ -2822,25 +2869,11 @@ fn run_simulation(
         Vec::new()
     };
 
-    for (rank, &cand_id) in unanchored_candidates.iter().enumerate() {
+    for &cand_id in &unanchored_candidates {
         if visited_members.contains(cand_id) {
             continue;
         }
         if assemblies.len() >= assembly_limit {
-            if !explicit_call && rank < active_count {
-                let mut state = state_rc.borrow_mut();
-                state.auto_cursor = (start + rank) % active_count;
-                let deferred = unanchored_candidates[rank..active_count].iter()
-                    .filter(|id| !visited_members.contains(**id)).count();
-                state.auto_throttle = Some(state.auto_throttle.unwrap_or(1.)
-                    * (active_count - deferred) as f64 / active_count as f64);
-            }
-            // Deferred bodies can still participate in touch detection.
-            for &id in &unanchored_candidates[rank..] {
-                if let Some(part) = scene.moving_part(root_set, id) {
-                    passive_parts.push(part);
-                }
-            }
             break;
         }
         let mut connected = graph.connected(cand_id, true).unwrap_or_default();

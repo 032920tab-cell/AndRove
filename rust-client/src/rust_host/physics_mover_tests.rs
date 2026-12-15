@@ -35,6 +35,45 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn overloaded_frame_keeps_deferred_solids_and_welded_members_in_the_scene() {
+    let (lua,ctx,sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 0
+        setphysicsenabled(true)
+        local function box(x,z)
+            local p = Instance.new("Part",workspace)
+            p.Size = Vector3.one*2
+            p.Position = Vector3.new(x,50,z)
+            p.CustomPhysicalProperties = PhysicalProperties.new(1,0,0)
+            return p
+        end
+        moving = box(0,0)
+        moving.AssemblyLinearVelocity = Vector3.xAxis*40
+        for i=1,511 do
+            local p = box(0,i*5)
+            p.CanCollide,p.CanTouch = false,false
+        end
+        support = box(6,-5)
+        wall = box(6,0)
+        wall.CanTouch = false
+        local weld = Instance.new("WeldConstraint",support)
+        weld.Part0,weld.Part1 = support,wall
+    "#).exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,1,0.25);
+    lua.load(r#"
+        assert(math.abs(moving.Position.X-4)<.01,"missed deferred wall: "..moving.Position.X)
+        assert(wall.Position.X==6 and support.Position.X==6)
+        assert(#moving:GetTouchingParts()==0)
+        support.AssemblyLinearVelocity = Vector3.xAxis*8
+    "#).exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,1,0.25);
+    lua.load(r#"
+        assert(math.abs(wall.Position.X-8)<.01,"deferred wall stayed fixed")
+        assert(math.abs(support.Position.X-wall.Position.X)<.001,"split welded assembly")
+    "#).exec().unwrap();
+}
+
+#[test]
 fn automatic_frames_advance_late_bodies_and_share_overloaded_frames() {
     let (lua,ctx,sched) = tests::setup_world(Vec::new());
     lua.load(r#"
