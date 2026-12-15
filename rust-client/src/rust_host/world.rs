@@ -2591,9 +2591,13 @@ pub fn apply_delta_with_lua(
     let seats = super::seats::prepare(ctx, actions, starting_sequence);
     let wiring = super::audio_wiring::before_delta(lua, ctx, actions, starting_sequence);
     let mut destroyed_nodes = Vec::new();
+    let collision = super::avatar_collision::prepare(lua,ctx,actions,starting_sequence);
     ctx.borrow_mut()
         .apply_delta(delta, shared)
         .map_err(mlua::Error::RuntimeError)?;
+    if let Some(receipt) = collision {
+        receipt.commit(lua,ctx,&mut property_events)?;
+    }
     player_events.commit();
     live_collections::refresh(lua, ctx)?;
     super::geometry::mass_events::synchronize(lua, ctx, &property_events)?;

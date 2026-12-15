@@ -726,6 +726,67 @@ fn versioned_asset_templates_are_cloned_and_can_create_mesh_parts() -> Result<()
 }
 
 #[test]
+fn avatar_collider_tracks_received_tools_without_echoing_server_changes() -> Result<()> {
+    use serde_json::json;
+    use super::world;
+    let (lua,ctx)=setup()?;
+    let sched=scheduler_for(&lua)?;
+    lua.load(r#"
+        function rig(mode)
+            local m=game.Players:CreateHumanoidModelFromDescriptionAsync(Instance.new("HumanoidDescription"),Enum.HumanoidRigType.R15)
+            m.Parent=workspace
+            m.Humanoid:ApplyAvatarRulesAsync({AvatarCollisionRules={CollisionMode="SingleCollider",TouchAndQueryDetectionMode=mode}})
+            return m
+        end
+        a,b=rig("UseCollider"),rig("UseParts")
+    "#).exec()?;
+    let id=|name:&str| world::instance_id(&lua.globals().get(name).unwrap()).unwrap();
+    let apply=|seq:u64,actions| world::apply_delta_with_lua(&lua,&ctx,&json!({
+        "version":1,"sequence":seq,"delta":true,"actions":actions
+    }),None);
+    let mutations=||ctx.borrow().effects["mutations"].as_array().unwrap().len();
+    let initial=mutations();
+    apply(3,json!([
+        {"sequence":2,"kind":"create","node":{"id":"tool","name":"Gear","class_name":"Tool","parent":id("a")}},
+        {"sequence":3,"kind":"create","node":{"id":"handle","name":"Handle","class_name":"Part","parent":"tool",
+            "properties":{"CanCollide":true,"CanTouch":true,"CanQuery":true}}}
+    ]))?;
+    lua.load(r#"
+        handle=a.Gear.Handle
+        assert(not handle.CanCollide and not handle.CanTouch and not handle.CanQuery,"received equip")
+        count=0
+        handle:GetPropertyChangedSignal("CanTouch"):Connect(function() count+=1 end)
+    "#).exec()?;
+    apply(4,json!([{"sequence":4,"kind":"set","id":"handle","fields":{"CanTouch":true,"CanCollide":false}}]))?;
+    tick(&lua,&sched);
+    lua.load("assert(not handle.CanTouch and count==0,'masked update')").exec()?;
+    apply(5,json!([{"sequence":5,"kind":"set","id":"tool","property":"Parent","value":{"$ref":id("b")}}]))?;
+    tick(&lua,&sched);
+    lua.load("assert(handle.CanTouch and handle.CanQuery and not handle.CanCollide and count==1,'transfer')").exec()?;
+    apply(7,json!([
+        {"sequence":6,"kind":"set","id":"handle","fields":{"CanTouch":false}},
+        {"sequence":7,"kind":"set","id":"tool","fields":{"Parent":{"$ref":"ws"}}}
+    ]))?;
+    tick(&lua,&sched);
+    lua.load("assert(not handle.CanTouch and not handle.CanCollide and handle.CanQuery and count==2,'restore')").exec()?;
+    assert_eq!(mutations(),initial);
+    lua.load("a.Humanoid.Health=0; assert(a.Head.CanCollide)").exec()?;
+    let head=world::instance_id(&lua.load("return a.Head").eval()?).unwrap();
+    apply(9,json!([
+        {"sequence":8,"kind":"set","id":"tool","fields":{"Parent":{"$ref":id("a")}}},
+        {"sequence":9,"kind":"set","id":head,"fields":{"CanTouch":true}}
+    ]))?;
+    lua.load("assert(a.Head.CanCollide and not a.Head.CanTouch and not handle.CanQuery,'preserve death collision')").exec()?;
+    assert!(apply(11,json!([
+        {"sequence":10,"kind":"set","id":"handle","fields":{"CanCollide":true}},
+        {"sequence":11,"kind":"create","node":{"name":"missing id"}}
+    ])).is_err());
+    apply(10,json!([{"sequence":10,"kind":"remove","id":world::instance_id(&lua.load("return a.CollisionPart").eval()?).unwrap()}]))?;
+    lua.load("assert(not a.Humanoid.UsesAvatarCollider and not handle.CanCollide and handle.CanQuery)").exec()?;
+    Ok(())
+}
+
+#[test]
 fn avatar_collider_tracks_equipment_across_rigs_and_restores_detached_parts() -> Result<()> {
     let (lua, _w) = setup()?;
     lua.load(r#"
@@ -759,6 +820,15 @@ fn avatar_collider_tracks_equipment_across_rigs_and_restores_detached_parts() ->
         c.CollisionPart:Destroy()
         assert(not c.Humanoid.UsesAvatarCollider and c.Head.CanCollide)
         assert(p.CanCollide and p.CanTouch and p.CanQuery)
+        local d=rig("UseCollider")
+        tool.Parent=d
+        d.CollisionPart.Parent=workspace
+        assert(not d.Humanoid.UsesAvatarCollider and p.CanCollide and p.CanTouch,"detach collider")
+        local e=rig("UseParts")
+        tool.Parent=e
+        local h=e.Humanoid
+        h.Parent=nil
+        assert(not h.UsesAvatarCollider and p.CanCollide,"detach humanoid")
     "#).exec()
 }
 

@@ -18,6 +18,14 @@ struct Change<'a> {
     value: Option<&'a Json>,
 }
 impl Receipt<'_> {
+    // A single collider replaces raw property receipts with the effective
+    // flags visible after the entire hierarchy update.
+    pub(super) fn suppress_collision_flags(&mut self, parts: &HashSet<String>) {
+        for changes in self.0.values_mut() {
+            changes.retain(|c| !matches!(c.key.as_str(),"CanCollide"|"CanTouch"|"CanQuery")
+                || !parts.contains(&c.id));
+        }
+    }
     /// Rows with at least one planned change.
     #[cfg(test)]
     pub(super) fn rows(&self) -> usize {
