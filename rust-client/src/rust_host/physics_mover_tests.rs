@@ -105,6 +105,48 @@ fn welded_load_tips_about_the_support_independent_of_root() {
 }
 
 #[test]
+fn ledge_response_is_independent_of_which_box_face_is_down() {
+    run(r#"
+        workspace.Gravity=120
+        local floor=body(0)
+        floor.Size=v(10,2,10)
+        floor.Anchored,floor.CanCollide=true,true
+        for _,angle in {0,.61} do
+            local rot=CFrame.Angles(0,angle,0)
+            for _,mu in {0,.06,.8} do
+                local props=PhysicalProperties.new(1,mu,0)
+                floor.CustomPhysicalProperties=props
+                for _,d in {.5,-.25} do
+                    floor.CFrame=rot*CFrame.new(-5-d,47,0)
+                    for _,face in {
+                        {v(4,2,6),CFrame.Angles(0,0,math.pi/2)},
+                        {v(4,2,6),CFrame.Angles(0,0,-math.pi/2)},
+                        {v(2,6,4),CFrame.Angles(math.pi/2,0,0)},
+                        {v(2,6,4),CFrame.Angles(-math.pi/2,0,0)},
+                        {v(2,4,6),CFrame.Angles(math.pi,0,0)},
+                        {v(2,4,6),CFrame.identity}
+                    } do
+                        local box=body(0)
+                        box.Size=face[1]
+                        box.CFrame=CFrame.new(0,50,0)*rot*face[2]
+                        box.CustomPhysicalProperties=props
+                        box.CanCollide=true
+                        workspace:StepPhysics(1/60,{box})
+                        local arm=math.max(d,0)
+                        local drag=math.min(mu,2*arm/(5/3+4))
+                        local spin=(arm-2*drag)/(5/3)
+                        local n=2/(1+arm*spin)
+                        near(box.AssemblyAngularVelocity,rot*v(0,0,-n*spin),"face spin "..tostring(face[2]).." d="..d.." mu="..mu)
+                        near(box.AssemblyLinearVelocity,rot*v(n*drag,n-2,0),"face motion")
+                        box:Destroy()
+                    end
+                end
+            end
+        end
+    "#);
+}
+
+#[test]
 fn rotated_ledges_preserve_gravity_and_support_balance() {
     run(r#"
         workspace.Gravity=120

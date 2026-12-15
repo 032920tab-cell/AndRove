@@ -262,15 +262,14 @@ pub(super) fn floor_points(
     if !floor.axes.iter().any(|a| a[1].abs() > 1. - 1e-12) { return false; }
     let base = BoxPose::from_frame(member.position, member.rotation, scale3(member.size, 0.5));
     let Some(k) = base.axes.iter().position(|a| a[1].abs() > 1. - 1e-12) else { return false };
-    let (origin, poly, count) = clipped_face(&base, k, &floor, [0., -1., 0.]);
+    // Use the actual face normal so the clipping tolerance accounts
+    // for float roundoff in quarter-turn CFrames on either part.
+    let outward = scale3(base.axes[k], -base.axes[k][1].signum());
+    let (origin, poly, count) = clipped_face(&base, k, &floor, outward);
     if count < 3 { return false; }
-    // A welded root may have any orientation, independent of the actual
-    // support faces. Only a single upright box uses its local XZ frame.
-    let inverse = (!body.compound()).then(|| transpose_mat(&body.rot));
     let offset = sub3(origin, body.center());
     for &p in &poly[..count] {
-        let world = add3(p, offset);
-        let [x, _, z] = inverse.as_ref().map_or(world, |rot| mul_mat_vec(rot, world));
+        let [x, _, z] = add3(p, offset);
         points.push([x, 0., z]);
     }
     true
