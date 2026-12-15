@@ -3511,6 +3511,7 @@ fn run_simulation(
         let swept = if track_visits { &mut visits.current } else { &mut substep_contacts };
         swept_trigger_contacts(
             ctx, &assemblies, colliders, &passive, swept, &mut blocks, h, moving_sensor, touch_groups,
+            visits.check_resting,
         );
         if track_visits {
             visits.finish(substep, &mut substep_contacts);
@@ -3781,11 +3782,12 @@ fn swept_trigger_contacts(
     h: f64,
     triggers: bool,
     touch_groups: Option<&geometry::PhysicsGroups>,
+    check_resting: bool,
 ) {
-    // Equal translations give every moving pair a zero relative sweep.
-    // Still test static/passive targets and final overlaps as usual.
+    // Equal translations normally need no sweep. During a multi-step
+    // visit they can mean continued contact rather than separation.
     let mut deltas = bodies.iter().filter(|b| b.can_touch).map(|b| sub3(b.pos, b.step_start));
-    let relative_motion = triggers && (bodies.iter().any(spin::traced)
+    let relative_motion = triggers && (check_resting || bodies.iter().any(spin::traced)
         || deltas.next().is_some_and(|first| deltas.any(|d| d != first)));
     let scene = colliders.scene;
     if !relative_motion && colliders.is_empty() && passive.is_empty() {
@@ -3797,7 +3799,7 @@ fn swept_trigger_contacts(
     }
     for (index, body) in bodies.iter().enumerate() {
         let rotating=spin::traced(body);
-        let moved = rotating || body.step_start != body.pos;
+        let moved = check_resting || rotating || body.step_start != body.pos;
         if !body.can_touch || (!moved && !relative_motion) {
             continue;
         }
@@ -3834,7 +3836,7 @@ fn swept_trigger_contacts(
                         }
                         continue;
                     }
-                    if relative == [0.; 3] {
+                    if !check_resting && relative == [0.; 3] {
                         continue;
                     }
                     for target in targets {
@@ -5626,6 +5628,7 @@ type TouchPair = (String, String);
 // by the time final contacts are published.
 #[derive(Default)]
 struct SensorVisits {
+    check_resting: bool,
     current: BTreeSet<TouchPair>,
     last: HashMap<TouchPair, usize>,
     repeated: Vec<TouchPair>,
@@ -5633,6 +5636,9 @@ struct SensorVisits {
 
 impl SensorVisits {
     fn finish(&mut self, step: usize, contacts: &mut BTreeSet<TouchPair>) {
+        // Once a substep has no sensor contacts, the next stationary
+        // interval cannot extend a visit. Resume the motion-only fast path.
+        self.check_resting = !self.current.is_empty();
         for pair in std::mem::take(&mut self.current) {
             if let Some(last) = self.last.get_mut(&pair) {
                 if step > *last + 1 && self.repeated.len() < MAX_ACTIVE_TOUCHES {
@@ -12208,6 +12214,38 @@ mod tests {
                 assert(table.concat(list,",")=="moving,wall",i..": "..table.concat(list,","))
             end
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn stopping_inside_a_sensor_then_moving_again_is_one_visit() {
+        let (lua, ctx, sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local function ball(x,speed)
+                local p=Instance.new("Part",workspace)
+                p.Shape=Enum.PartType.Ball
+                p.Size=Vector3.one
+                p.Position=Vector3.new(x,40,0)
+                p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                p.AssemblyLinearVelocity=Vector3.xAxis*speed
+                return p
+            end
+            local box=ball(-3,60)
+            local target=ball(1,0)
+            local follower=ball(-8,60)
+            local gate=Instance.new("Part",workspace)
+            gate.Anchored=true
+            gate.CanCollide=false
+            gate.Size=Vector3.one*2
+            gate.Position=Vector3.yAxis*40
+            events={}
+            gate.Touched:Connect(function(p) if p==box then table.insert(events,"in") end end)
+            gate.TouchEnded:Connect(function(p) if p==box then table.insert(events,"out") end end)
+            workspace:StepPhysics(.2,{box,target,follower})
+            assert(box.Position.X>3,tostring(box.Position))
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,1,1./60.);
+        lua.load("assert(table.concat(events,',')=='in,out',table.concat(events,','))").exec().unwrap();
     }
 
     #[test]

@@ -286,6 +286,7 @@ mod tests {
                 1. / 60.,
                 bodies.iter().any(SimulatedAssembly::has_sensor),
                 None,
+                false,
             );
             assert!(!contacts.is_empty() && !crossings.is_empty());
             assert!(crossings.iter().any(|(a, _)| a.starts_with("extended-")));
