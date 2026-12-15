@@ -470,8 +470,6 @@ pub(super) fn install(ctx: &WorldRef) {
                     "CanUsersTransferRobuxAsync",
                     "GetRobloxSubscriptionDetailsAsync",
                     "GetSubscriptionProductInfoAsync",
-                    "GetUserSubscriptionDetailsAsync",
-                    "GetUserSubscriptionPaymentHistoryAsync",
                     "GetUserSubscriptionStatusAsync",
                     "OpenShop",
                     "PromptBulkPurchase",

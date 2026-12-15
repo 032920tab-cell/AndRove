@@ -10044,6 +10044,8 @@ const SERVER_ONLY_METHODS: &[(&str, &[&str], &str)] = &[
     ("HttpService", &["GetAsync", "PostAsync", "RequestAsync"], "Http requests can only be executed by game server"),
     ("MarketplaceService", &["BindReceiptHandler"], "BindReceiptHandler can only be called from the server"),
     ("MarketplaceService", &["GetUsersPriceLevelsAsync"], "MarketplaceService:GetUsersPriceLevelsAsync() can only be called on the server"),
+    ("MarketplaceService", &["GetUserSubscriptionDetailsAsync"], "MarketplaceService:GetUserSubscriptionDetailsAsync() can only be called on the server"),
+    ("MarketplaceService", &["GetUserSubscriptionPaymentHistoryAsync"], "MarketplaceService:GetUserSubscriptionPaymentHistoryAsync() can only be called on the server"),
     ("RemoteEvent", &["FireAllClients"], "FireAllClients can only be called from the server"),
     ("RemoteEvent", &["FireClient"], "FireClient can only be called from the server"),
     ("UnreliableRemoteEvent", &["FireAllClients"], "FireAllClients can only be called from the server"),

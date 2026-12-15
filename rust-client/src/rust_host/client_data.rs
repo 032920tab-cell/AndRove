@@ -340,7 +340,6 @@ pub(super) fn lookup(
         | "robloxSubscription"
         | "subscriptionProduct"
         | "subscription"
-        | "subscriptionPayments"
         | "productScore"
         | "topProducts"
         | "friendsInUniverse"

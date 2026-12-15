@@ -138,6 +138,46 @@ fn marketplace_checks_typed_ownership_and_consent_scoped_inventory() {
     "#);
 }
 
+#[test]
+fn subscription_reads_filter_private_fields_and_follow_host_updates() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "subscriptionProduct":{"basic":{"Name":"Basic","SubscriptionPeriod":"Month","PriceInRobux":0,"Hidden":true}},
+        "subscription":{"4":{"basic":{"IsSubscribed":true,"IsRenewing":false,"Hidden":true},
+            "other":{"SubscriptionId":"wrong","IsSubscribed":true,"IsRenewing":true}}},
+        "robloxSubscription":{"4":{"IsSubscribed":true,"IsOriginExperience":false,"StartTime":100,"Hidden":true}}
+    }))))).unwrap();
+    run(&mut vm,r#"
+        local s,p=game:GetService("MarketplaceService"),game.Players.LocalPlayer
+        local info=s:GetSubscriptionProductInfoAsync("basic")
+        assert(info.SubscriptionPeriod==Enum.SubscriptionPeriod.Month and info.PriceInRobux==0 and not info.Hidden)
+        local a=s:GetRobloxSubscriptionDetailsAsync(p)
+        assert(a.IsSubscribed and not a.IsOriginExperience and a.StartTime==nil and not a.Hidden)
+        local b=s:GetUserSubscriptionStatusAsync(p,"basic")
+        assert(b.IsSubscribed and b.IsRenewing==false and not b.Hidden)
+        assert(not pcall(s.GetUserSubscriptionStatusAsync,s,p,"other"))
+    "#);
+    vm.patch_client_data(json!({
+        "robloxSubscription":{"4":{"IsSubscribed":true,"IsOriginExperience":true,"StartTime":"2025-01-01T00:00:00Z"}},
+        "subscription":{"4":{"basic":{"IsSubscribed":false,"IsRenewing":false}}}
+    })).unwrap();
+    run(&mut vm,r#"
+        local s,p=game.MarketplaceService,game.Players.LocalPlayer
+        local a=s:GetRobloxSubscriptionDetailsAsync(p)
+        assert(a.IsOriginExperience and a.StartTime.UnixTimestamp==1735689600)
+        assert(s:GetUserSubscriptionStatusAsync(p,"basic").IsSubscribed==false)
+    "#);
+    vm.patch_client_data(json!({
+        "robloxSubscription":{"4":{"UserId":5,"IsSubscribed":true}},
+        "subscription":{"4":{"basic":{"IsSubscribed":"false","IsRenewing":false}}}
+    })).unwrap();
+    run(&mut vm,r#"
+        local s,p=game.MarketplaceService,game.Players.LocalPlayer
+        assert(not pcall(s.GetRobloxSubscriptionDetailsAsync,s,p))
+        assert(not pcall(s.GetUserSubscriptionStatusAsync,s,p,"basic"))
+    "#);
+}
+
 fn policy_record() -> Value {
     json!({
         "UserId":4,"AreAdsAllowed":true,"ArePaidRandomItemsRestricted":true,
@@ -2710,8 +2750,8 @@ fn provider_resolves_media_events_and_read_only_service_queries() {
         assert(not store:GetPassOwnershipAsync(p,7).IsOwned)
         assert(store:GetSubscriptionProductInfoAsync("basic").Name=="Basic")
         assert(not store:GetUserSubscriptionStatusAsync(p,"basic").IsSubscribed)
-        assert(not store:GetUserSubscriptionDetailsAsync(p,"basic").IsRenewing)
-        assert(#store:GetUserSubscriptionPaymentHistoryAsync(p,"basic")==0)
+        assert(not pcall(store.GetUserSubscriptionDetailsAsync,store,p,"basic"))
+        assert(not pcall(store.GetUserSubscriptionPaymentHistoryAsync,store,p,"basic"))
         assert(not store:GetRobloxSubscriptionDetailsAsync(p).IsSubscribed)
         assert(store:CanUsersTransferRobuxAsync(p,8)==Enum.RobuxTransferEligibility.SenderNotEligible)
         local c=game:GetService("CaptureService")

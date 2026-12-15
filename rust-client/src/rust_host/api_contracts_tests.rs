@@ -222,8 +222,11 @@ fn commerce_status_is_separate_from_local_prompts() -> Result<()> {
         assert(store:GetPassOwnershipAsync(me,3).IsOwned)
         assert(store:GetSubscriptionProductInfoAsync("demo").Name=="Basic")
         assert(store:GetRobloxSubscriptionDetailsAsync(me).IsSubscribed==false)
-        assert(not store:GetUserSubscriptionDetailsAsync(me,"demo").IsSubscribed)
-        assert(#store:GetUserSubscriptionPaymentHistoryAsync(me,"demo")==0)
+        assert(not store:GetUserSubscriptionStatusAsync(me,"demo").IsSubscribed)
+        for _,name in {"GetUserSubscriptionDetailsAsync","GetUserSubscriptionPaymentHistoryAsync"} do
+            local ok,err=pcall(store[name],store,me,"demo")
+            assert(not ok and string.find(err,"server",1,true),tostring(err))
+        end
         assert(store:RecommendTopProductsAsync({Enum.InfoType.Asset})[1].Id==2)
         store:OpenShop(me)
         store:PromptCancelSubscription(me,"demo")

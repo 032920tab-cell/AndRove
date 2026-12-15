@@ -145,28 +145,52 @@ function M.CanUsersTransferRobuxAsync(_,p,receiver)
     local status=read("transferEligibility",user,positive(receiver))
     return Enum.RobuxTransferEligibility[status or "Unknown"]
 end
+local function subscriptionRecord(row,user,id)
+    assert(type(row)=="table","Subscription record unavailable")
+    assert((row.UserId==nil or row.UserId==user) and (row.userId==nil or row.userId==user)
+        and (row.SubscriptionId==nil or row.SubscriptionId==id)
+        and (row.subscriptionId==nil or row.subscriptionId==id),"Unexpected subscription record")
+    return row
+end
 function M.GetSubscriptionProductInfoAsync(_,id)
-    local value=read("subscriptionProduct",text(id))
-    assert(value,"No subscription product information available")
-    return value
+    local row=subscriptionRecord(read("subscriptionProduct",text(id)),nil,id)
+    local out={}
+    for _,key in {"Name","Description","DisplayPrice","DisplaySubscriptionPeriod","SubscriptionProviderName"} do
+        if type(row[key])=="string" then out[key]=row[key] end
+    end
+    for _,key in {"IconImageAssetId","PriceTier","PriceInRobux"} do
+        if type(row[key])=="number" and row[key]>=0 and row[key]<2^53 then out[key]=row[key] end
+    end
+    if type(row.IsForSale)=="boolean" then out.IsForSale=row.IsForSale end
+    local period=row.SubscriptionPeriod
+    if period~=nil then
+        for _,item in Enum.SubscriptionPeriod:GetEnumItems() do
+            if period==item.Name or period==item.Value or period==item then out.SubscriptionPeriod=item; break end
+        end
+        assert(out.SubscriptionPeriod,"Invalid subscription period")
+    end
+    assert(next(out),"No subscription product information available")
+    return out
 end
 function M.GetRobloxSubscriptionDetailsAsync(_,p)
-    local value=read("robloxSubscription",requireClass(p,"Player").UserId)
-    assert(value,"Subscription details unavailable")
-    return value
+    local user=requireClass(p,"Player").UserId
+    local row=subscriptionRecord(read("robloxSubscription",user),user,nil)
+    assert(type(row.IsSubscribed)=="boolean","Subscription details unavailable")
+    local out={IsSubscribed=row.IsSubscribed,IsOriginExperience=row.IsOriginExperience==true}
+    if out.IsOriginExperience and row.StartTime~=nil then
+        local start=row.StartTime
+        if type(start)=="number" then start=DateTime.fromUnixTimestampMillis(math.floor(start*1000))
+        elseif type(start)=="string" then start=DateTime.fromIsoDate(start) end
+        assert(typeof(start)=="DateTime","Invalid subscription start time")
+        out.StartTime=start
+    end
+    return out
 end
-function M.GetUserSubscriptionDetailsAsync(_,p,id)
-    local details=read("subscription",requireClass(p,"Player").UserId,text(id))
-    assert(details,"Subscription details unavailable")
-    return details
-end
-function M.GetUserSubscriptionPaymentHistoryAsync(_,p,id)
-    local data=read("subscriptionPayments",requireClass(p,"Player").UserId,text(id))
-    assert(data,"Payment history unavailable")
-    return data
-end
-function M.GetUserSubscriptionStatusAsync(o,p,id)
-    local data=M.GetUserSubscriptionDetailsAsync(o,p,id)
+function M.GetUserSubscriptionStatusAsync(_,p,id)
+    local user=requireClass(p,"Player").UserId
+    local data=subscriptionRecord(read("subscription",user,text(id)),user,id)
+    assert(type(data.IsSubscribed)=="boolean" and type(data.IsRenewing)=="boolean",
+        "Subscription status unavailable")
     return {IsSubscribed=data.IsSubscribed,IsRenewing=data.IsRenewing}
 end
 function M.RankProductsAsync(_,identifiers)
