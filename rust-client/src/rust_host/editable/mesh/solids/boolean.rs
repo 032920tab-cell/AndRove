@@ -414,6 +414,7 @@ fn substitute(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result<M
         "InitialSize",
         "VertexCount",
         "__EditableMeshCenter",
+        "__MeshCovariance",
         "PhysicsData",
         "PhysicalConfigData",
         "UnscaledVolume",

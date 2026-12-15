@@ -892,6 +892,65 @@ fn part_from_geometry(
     solid_from_geometry(lua, ctx, mesh, opts, fields, "MeshPart")
 }
 
+// Signed tetrahedra about the bounds center. Work in unit-box coordinates
+// so the six central moments can be rescaled without revisiting triangles.
+fn bake_mass(
+    vertices: &[V],
+    faces: &[[usize; 3]],
+    size: Point,
+    fields: &mut serde_json::Map<String, Json>,
+) {
+    if faces.len() < 4 {
+        return;
+    }
+    let mut edges = HashMap::new();
+    let mut volume = 0.;
+    let mut first = [0.; 3];
+    let mut second = [0.; 6];
+    let axes = [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)];
+    for &face in faces {
+        let [a, b, c] = face.map(|i| vertices[i]);
+        // Match coincident seams even if visual faces use separate vertex IDs.
+        let [u, v, w] = [a, b, c].map(|p| p.map(|x| if x == 0. { 0 } else { x.to_bits() }));
+        for (i, j) in [(u, v), (v, w), (w, u)] {
+            let entry = edges.entry((i.min(j), i.max(j))).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += if i < j { 1 } else { -1 };
+        }
+        let dv = query::dot(a, query::cross(b, c)) / 6.;
+        volume += dv;
+        let sum = query::add(query::add(a, b), c);
+        first = query::add(first, query::mul(sum, dv / 4.));
+        for (k, (i, j)) in axes.into_iter().enumerate() {
+            second[k] += dv * (sum[i] * sum[j] + a[i] * a[j] + b[i] * b[j] + c[i] * c[j]) / 20.;
+        }
+    }
+    if edges.values().any(|&e| e != (2, 0)) || !(1e-12..=1.000001).contains(&volume.abs()) {
+        return;
+    }
+    let mean = query::mul(first, volume.recip());
+    let center: V = std::array::from_fn(|i| mean[i] * size[i] as f64);
+    for (k, (i, j)) in axes.into_iter().enumerate() {
+        second[k] = second[k] / volume - mean[i] * mean[j];
+    }
+    // Inconsistent winding between shells can yield impossible moments.
+    let [xx, yy, zz, xy, xz, yz] = second;
+    let determinant = xx * yy * zz + 2. * xy * xz * yz - xx * yz * yz - yy * xz * xz - zz * xy * xy;
+    if mean.iter().any(|x| x.abs() > 0.500001)
+        || second[..3].iter().any(|&x| x <= 0. || x > 0.250001)
+        || xx * yy <= xy * xy
+        || determinant <= 0.
+    {
+        return;
+    }
+    fields.insert(
+        "UnscaledVolume".into(),
+        json!(volume.abs() * size.into_iter().map(f64::from).product::<f64>()),
+    );
+    fields.insert("UnscaledCofm".into(), json!({"$vector3":center}));
+    fields.insert("__MeshCovariance".into(), json!(second));
+}
+
 fn solid_from_geometry(
     lua: &Lua, ctx: &WorldRef, mesh: Mesh, opts: Option<&Table>,
     mut fields: serde_json::Map<String, Json>,
@@ -916,7 +975,7 @@ fn solid_from_geometry(
         // Visual edits use the same origin/scale as the baked collision,
         // even when the linked vertices move outside the initial bounds.
         fields.insert("__EditableMeshCenter".into(), json!(center));
-        if !is_box {
+        {
             let mut positions = Vec::<[f64; 3]>::new();
             let mut indices = HashMap::new();
             let mut triangles = Vec::with_capacity(g.triangles);
@@ -939,14 +998,17 @@ fn solid_from_geometry(
                     triangles.push(tri);
                 }
             }
-            if triangles.is_empty() {
+            bake_mass(&positions, &triangles, size, &mut fields);
+            if !is_box && triangles.is_empty() {
                 return Err(err("Cannot create collision for a degenerate mesh"));
             }
-            let collider = json!({
-                "kind": "triangle_mesh", "local_scaled": true,
-                "vertices": positions, "triangles": triangles,
-            });
-            fields.insert("CollisionGeometry".into(), collider);
+            if !is_box {
+                let collider = json!({
+                    "kind": "triangle_mesh", "local_scaled": true,
+                    "vertices": positions, "triangles": triangles,
+                });
+                fields.insert("CollisionGeometry".into(), collider);
+            }
         }
         fields.insert("MeshContent".into(), mesh.0.content());
         fields.insert("VertexCount".into(), json!(g.vertices.len()));

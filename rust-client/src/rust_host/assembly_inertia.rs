@@ -173,11 +173,15 @@ impl Accumulator {
         pos: [f64; 3],
         rot: [f64; 9],
     ) -> mlua::Result<()> {
-        let (mut local, c) = primitive(size, shape)?;
-        // Mesh intrinsic covariance is still approximated by the size box.
-        // Use the actual scaled centroid for its parallel-axis contribution.
+        let (mut local, mut c) = primitive(size, shape)?;
         if shape == 1 && is_mesh(ctx, id) {
             local = mass_local_center(ctx, id)?;
+            if let Some(raw) = world::stored_property(ctx, id, "__MeshCovariance") {
+                if let Ok([xx, yy, zz, xy, xz, yz]) = serde_json::from_value::<[f64; 6]>(raw) {
+                    let unit = [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]];
+                    c = std::array::from_fn(|i| std::array::from_fn(|j| unit[i][j]*size[i]*size[j]));
+                }
+            }
         }
         let position = add3(pos, transform(rot, local));
         let rotated = rotate(c, rot);

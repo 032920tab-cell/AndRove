@@ -432,6 +432,42 @@ fn mesh_batch_apis_preserve_order_types_and_partial_write_semantics() -> Result<
 }
 
 #[test]
+fn closed_mesh_mass_and_inertia_follow_nonuniform_scaling_and_apply_mesh() -> Result<()> {
+    let (lua, _) = setup()?;
+    lua.load(r#"
+        local m=assets:CreateEditableMesh()
+        local a,b,c,d=m:AddVertex(Vector3.zero),m:AddVertex(p(2,0,0)),m:AddVertex(p(0,3,0)),m:AddVertex(p(0,0,4))
+        m:AddTriangle(a,c,b);m:AddTriangle(a,b,d);m:AddTriangle(a,d,c);local face=m:AddTriangle(b,c,d)
+        local function near(a,b) assert((a-b).Magnitude<.001,tostring(a).." vs "..tostring(b)) end
+        local function check(part)
+            part.Parent=workspace
+            part.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            part.CFrame=CFrame.identity
+            part.Size=p(2,3,4)
+            assert(math.abs(part.Mass-4)<.001,tostring(part.Mass))
+            near(part.CenterOfMass,p(-.5,-.75,-1))
+            near(part:AngularAccelerationToTorque(Vector3.xAxis),p(3.75,.3,.4))
+            part.Size=p(4,3,2)
+            near(part.CenterOfMass,p(-1,-.75,-.5))
+            near(part:AngularAccelerationToTorque(Vector3.xAxis),p(1.95,.6,.4))
+            part:ApplyAngularImpulse(p(1.95,.6,.4))
+            near(part.AssemblyAngularVelocity,Vector3.xAxis)
+        end
+        local part=assets:CreateMeshPartAsync(Content.fromObject(m))
+        check(part)
+        local copy=Instance.new("MeshPart")
+        copy:ApplyMesh(part)
+        check(copy)
+        check(assets:CreateMeshPartAsync(Content.fromObject(m),{CollisionFidelity=Enum.CollisionFidelity.Box}))
+        m:RemoveFace(face)
+        copy:ApplyMesh(assets:CreateMeshPartAsync(Content.fromObject(m)))
+        assert(math.abs(copy.Mass-24)<.001,tostring(copy.Mass))
+        near(copy.CenterOfMass,Vector3.zero)
+        near(copy:AngularAccelerationToTorque(Vector3.xAxis),p(26,0,0))
+    "#).exec()
+}
+
+#[test]
 fn generated_meshpart_keeps_content_and_bakes_collision_until_reapplied() -> Result<()> {
     let (lua, world) = setup()?;
     lua.load(r#"

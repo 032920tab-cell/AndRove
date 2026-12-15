@@ -24,6 +24,7 @@ const GEOMETRY: &[&str] = &[
     "InertiaMigrated",
     "CollisionGeometry",
     "__EditableMeshCenter",
+    "__MeshCovariance",
 ];
 
 fn read(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
