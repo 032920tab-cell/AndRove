@@ -63,7 +63,89 @@ fn death_allowed(
     }
     false
 }
+struct DeathCollision {
+    character: String,
+    body: bool,
+}
+
+impl DeathCollision {
+    fn read(ctx: &WorldRef, id: &str) -> Option<Self> {
+        let single =
+            world::stored_property(ctx, id, "UsesAvatarCollider") == Some(Json::Bool(true));
+        let body = world::stored_property(ctx, id, "BodyPartsCollidableOnDeath")
+            != Some(Json::Bool(false));
+        if !single && body {
+            return None;
+        }
+        let rig = world::get_property(ctx, id, "RigType").ok()?;
+        if rig.as_i64().or_else(|| rig["$enum"]["value"].as_i64()) != Some(1)
+            && rig.as_str() != Some("R15")
+        {
+            return None;
+        }
+        let character = ctx.borrow().nodes.live_parent(id)?;
+        world::is_a(ctx, &character, "Model").then_some(Self { character, body })
+    }
+
+    fn decision(&self, ctx: &WorldRef, part: &str) -> Option<bool> {
+        let w = ctx.borrow();
+        if w.nodes.live_parent_str(part).as_deref() != Some(self.character.as_str()) {
+            return None;
+        }
+        let name = w.nodes.header_name(part)?;
+        world::R15_PARTS
+            .contains(&name.as_ref())
+            .then_some(self.body && name != "HumanoidRootPart")
+    }
+
+    fn apply(&self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+        let mut changed = Vec::new();
+        for part in world::children(ctx, &self.character) {
+            let Some(collide) = self.decision(ctx, &part) else {
+                continue;
+            };
+            if !world::is_a(ctx, &part, "BasePart")
+                || world::get_property(ctx, &part, "CanCollide").ok() == Some(Json::Bool(collide))
+            {
+                continue;
+            }
+            world::set_engine_property(ctx, &part, "CanCollide", Json::Bool(collide), None)?;
+            changed.push(part);
+        }
+        for part in changed {
+            world::emit_property_changed_direct(lua, ctx, &part, "CanCollide")?;
+        }
+        Ok(())
+    }
+}
+
+fn get_death_collision(
+    _lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
+    let part = args
+        .front()
+        .and_then(|arg| world::instance_id_in(arg, ctx))
+        .filter(|p| world::is_a(ctx, p, "BasePart"))
+        .ok_or_else(|| err("Expected a BasePart"))?;
+    let Some(Value::Boolean(fallback)) = args.get(1) else {
+        return Err(err("Expected a boolean fallback"));
+    };
+    let value = DeathCollision::read(ctx, id)
+        .and_then(|rule| rule.decision(ctx, &part))
+        .unwrap_or(*fallback);
+    Ok(MultiValue::from_vec(vec![Value::Boolean(value)]))
+}
+
 fn fire(lua: &Lua, ctx: &WorldRef, id: &str, health: f64, died: bool) -> mlua::Result<()> {
+    if died && world::get_property(ctx, id, "EvaluateStateMachine").ok() != Some(Json::Bool(false))
+    {
+        if let Some(rule) = DeathCollision::read(ctx, id) {
+            rule.apply(lua, ctx)?;
+        }
+    }
     signals::fire(
         lua,
         ctx,
@@ -256,6 +338,7 @@ pub(super) fn install(ctx: &WorldRef) {
         });
     }
     world::register_method(ctx, "Humanoid", "TakeDamage", take_damage);
+    world::register_method(ctx, "Humanoid", "GetCanCollideOnDeath", get_death_collision);
 }
 #[derive(Default)]
 pub(super) struct Receipt(HashMap<usize, (String, f64, bool)>);

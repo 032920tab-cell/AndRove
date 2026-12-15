@@ -726,6 +726,60 @@ fn versioned_asset_templates_are_cloned_and_can_create_mesh_parts() -> Result<()
 }
 
 #[test]
+fn avatar_death_collision_respects_rig_rules_and_manual_state_machines() -> Result<()> {
+    let (lua, _w) = setup()?;
+    let sched = scheduler_for(&lua)?;
+    lua.load(r#"
+        local function rig(kind)
+            local model=game.Players:CreateHumanoidModelFromDescriptionAsync(Instance.new("HumanoidDescription"),kind)
+            model.Parent=workspace
+            return model,model.Humanoid
+        end
+        local r,h=rig(Enum.HumanoidRigType.R15)
+        assert(h:GetCanCollideOnDeath(r.Head,true) and not h:GetCanCollideOnDeath(r.Head,false))
+        assert(not pcall(h.GetCanCollideOnDeath,h,nil,true))
+        assert(not pcall(h.GetCanCollideOnDeath,h,h,true))
+        h:ApplyAvatarRulesAsync({AvatarCollisionRules={CollisionMode="SingleCollider"}})
+        assert(h:GetCanCollideOnDeath(r.LeftHand,false))
+        assert(not h:GetCanCollideOnDeath(r.HumanoidRootPart,true))
+        assert(not h:GetCanCollideOnDeath(r.AvatarCollider,false))
+        local other=Instance.new("Part",r)
+        assert(not h:GetCanCollideOnDeath(other,false))
+        other.Parent=Instance.new("Accessory",r)
+        other.Name="Head"
+        assert(not h:GetCanCollideOnDeath(other,false))
+        events={}
+        r.LeftHand:GetPropertyChangedSignal("CanCollide"):Connect(function()
+            table.insert(events,"hand")
+        end)
+        h.Died:Connect(function()
+            assert(r.LeftHand.CanCollide and r.Head.CanCollide and not r.HumanoidRootPart.CanCollide)
+            table.insert(events,"died")
+        end)
+        h.Health=0
+        h.Health=0
+        assert(r.Head.CanCollide and r.LeftHand.CanCollide and not r.HumanoidRootPart.CanCollide)
+        assert(h:GetCanCollideOnDeath(r.Head,false))
+        local b,k=rig(Enum.HumanoidRigType.R15)
+        k:ApplyAvatarRulesAsync({AvatarCollisionRules={BodyPartsCollidableOnDeath=false}})
+        assert(not k:GetCanCollideOnDeath(b.Head,true))
+        assert(k:GetCanCollideOnDeath(r.Head,true))
+        b.Head.CanCollide=true
+        k:TakeDamage(200)
+        assert(not b.Head.CanCollide)
+        local c,m=rig(Enum.HumanoidRigType.R15)
+        m:ApplyAvatarRulesAsync({AvatarCollisionRules={CollisionMode="SingleCollider"}})
+        m.EvaluateStateMachine=false
+        m.Health=0
+        assert(not c.Head.CanCollide and m:GetCanCollideOnDeath(c.Head,false))
+        local old,o=rig(Enum.HumanoidRigType.R6)
+        assert(o:GetCanCollideOnDeath(old.HumanoidRootPart,true) and not o:GetCanCollideOnDeath(old.Head,false))
+    "#).exec()?;
+    tick(&lua,&sched);
+    lua.load("assert(table.concat(events,',')=='hand,died',table.concat(events,','))").exec()
+}
+
+#[test]
 fn avatar_rules_apply_atomically_and_makeup_tracks_the_rendered_decal() -> Result<()> {
     let (lua, _w) = setup()?;
     lua.load(r#"

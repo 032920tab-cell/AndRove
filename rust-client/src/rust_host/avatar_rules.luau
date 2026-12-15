@@ -240,6 +240,7 @@ local function collision(h,model,rule)
         part.Parent=model
         cache.collider,cache.original=part,original
     end
+    set(h,"BodyPartsCollidableOnDeath",rule.BodyPartsCollidableOnDeath~=false)
     set(h,"UsesAvatarCollider",single)
 end
 function M.ApplyAvatarRulesAsync(h,config)
