@@ -610,13 +610,27 @@ fn group_roles_request(user_id: i64) -> Request {
     Request::Get(format!("https://groups.roblox.com/v2/users/{user_id}/groups/roles"))
 }
 
+pub(super) fn public_roles(item: &Json) -> impl Iterator<Item = &Json> {
+    let ordered = item["roles"].as_array().map_or(&[][..], Vec::as_slice);
+    // A legacy summary can lack visibility flags. It must not reintroduce
+    // a private or base role already described by the ordered list.
+    let legacy = item.get("role").into_iter().filter(move |r| {
+        !ordered.iter().any(|entry| match (entry["id"].as_i64(), r["id"].as_i64()) {
+            (Some(a), Some(b)) => a == b,
+            _ => entry["name"] == r["name"] && entry["rank"] == r["rank"],
+        })
+    });
+    ordered.iter().chain(legacy).filter(|r| {
+        ["isPublic", "IsPublic"].iter().all(|k| r.get(*k).is_none_or(|v| v == true))
+            && ["isBaseRole", "IsBaseRole"].iter().all(|k| r.get(*k).is_none_or(|v| v == false))
+            && r["rank"].as_i64().is_some_and(|rank| (0..=255).contains(&rank))
+            && r["name"].is_string()
+    })
+}
+
 /// Legacy rank and role methods display the first public non-base role.
 pub(super) fn public_role(item: &Json) -> Option<&Json> {
-    item.get("roles").and_then(Json::as_array).into_iter().flatten()
-        .chain(item.get("role"))
-        .find(|r| r["isPublic"] != false && r["isBaseRole"] != true
-            && r["rank"].as_i64().is_some_and(|rank| (0..=255).contains(&rank))
-            && r["name"].is_string())
+    public_roles(item).next()
 }
 
 #[derive(Default)]

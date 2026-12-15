@@ -1958,6 +1958,38 @@ fn session_groups_are_local_fallbacks_not_other_players_roles() {
 }
 
 #[test]
+fn group_role_visibility_is_consistent_across_summaries_and_pages() {
+    let mut initial = snapshot();
+    initial["client_api"]["groupRoles"]=json!({"4":{"data":[
+        {"group":{"id":21,"name":"Studio"},"roles":[
+            {"id":1,"rank":100,"name":"Private","IsPublic":false},
+            {"id":2,"rank":1,"name":"Default","IsBaseRole":true},
+            {"id":3,"rank":99,"name":"Hidden","isPublic":false}
+        ],"role":{"id":3,"rank":99,"name":"Hidden"}}
+    ],"nextPageCursor":"tail"}});
+    initial["client_api"]["groupRolePages"]=json!({"4":{"tail":{"data":[
+        {"group":{"id":21},"roles":[{"id":4,"rank":5,"name":"Artist","extra":true},
+                                    {"id":4,"rank":6,"name":"Duplicate"}],
+         "role":{"id":5,"rank":7,"name":"Builder"}}
+    ]}}});
+    let mut vm=Runtime::new(initial,32).unwrap();
+    run(&mut vm,r#"
+        local p=game.Players.LocalPlayer
+        local g=game:GetService("GroupService")
+        assert(p:IsInGroupAsync(21))
+        assert(p:GetRoleInGroup(21)=="Artist" and p:GetRankInGroupAsync(21)==5)
+        local list=g:GetGroupsAsync(4)
+        assert(#list==1 and list[1].Role=="Artist" and list[1].Rank==5)
+        local result=g:GetRolesInGroupAsync(4,21)
+        assert(result.IsMember and #result.Roles==2)
+        assert(result.Roles[1].Name=="Artist" and result.Roles[1].extra==nil)
+        assert(result.Roles[2].Name=="Builder")
+        result.Roles[1].Name="Edited"
+        assert(g:GetRolesInGroupAsync(4,21).Roles[1].Name=="Artist")
+    "#);
+}
+
+#[test]
 fn late_public_roles_fill_group_summaries_without_replacing_earlier_roles() {
     let mut initial = snapshot();
     initial["client_api"]["groupRoles"]=json!({"4":{"data":[

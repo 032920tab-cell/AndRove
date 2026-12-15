@@ -2,7 +2,6 @@
 //! Session fixtures take precedence so offline replay does not require HTTP.
 use super::*;
 use mlua::{LuaSerdeExt, Result};
-use serde_json::json;
 
 pub(super) fn session(ctx: &WorldRef, topic: &str, id: i64) -> Option<Json> {
     ctx.borrow()
@@ -120,67 +119,62 @@ pub(super) fn outfit(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Re
     )
 }
 
+struct RoleList {
+    member: bool,
+    seen: std::collections::HashSet<i64>,
+    rows: mlua::Table,
+}
+
+impl RoleList {
+    fn new(lua: &Lua) -> Result<Self> {
+        Ok(Self { member: false, seen: Default::default(), rows: lua.create_table()? })
+    }
+
+    fn visit(&mut self, lua: &Lua, group: i64, item: &Json) -> Result<()> {
+        if item["group"]["id"].as_i64() != Some(group) || item["isMember"] == false {
+            return Ok(());
+        }
+        self.member = true;
+        for role in public_roles(item) {
+            let Some(id) = role["id"].as_i64().filter(|id| *id > 0) else { continue };
+            if !self.seen.insert(id) { continue; }
+            let row = lua.create_table_with_capacity(0, 3)?;
+            row.raw_set("Id", id)?;
+            row.raw_set("Name", role["name"].as_str())?;
+            row.raw_set("Rank", role["rank"].as_i64())?;
+            self.rows.raw_push(row)?;
+        }
+        Ok(())
+    }
+
+    fn finish(self, lua: &Lua) -> Result<MultiValue> {
+        let result = lua.create_table_with_capacity(0, 2)?;
+        result.raw_set("IsMember", self.member)?;
+        result.raw_set("Roles", self.rows)?;
+        Ok(values(vec![Value::Table(result)]))
+    }
+}
+
 pub(super) fn roles(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Start> {
     let user = positive(&args, 0, "userId")?;
     let group = positive(&args, 1, "groupId")?;
-    let parse: Finish = Rc::new(move |lua, json| {
-        let mut roles = Vec::new();
-        let mut member = false;
-        let mut seen = std::collections::HashSet::new();
-        for item in json
-            .get("data")
-            .and_then(Json::as_array)
-            .into_iter()
-            .flatten()
-        {
-            if item.pointer("/group/id").and_then(Json::as_i64) != Some(group)
-                || item["isMember"] == false
-            {
-                continue;
+    Start::session_first(
+        lua, ctx,
+        move |lua, ctx| {
+            let mut list = RoleList::new(lua)?;
+            let supplied = crate::rust_host::client_data::visit_groups(lua, ctx, user, |row| {
+                list.visit(lua, group, row)?;
+                Ok(true)
+            })?;
+            supplied.then(|| list.finish(lua)).transpose()
+        },
+        || Ok(group_roles_request(user)),
+        Rc::new(move |lua, json| {
+            let mut list = RoleList::new(lua)?;
+            for row in json["data"].as_array().into_iter().flatten() {
+                list.visit(lua, group, row)?;
             }
-            // A membership may have no non-base public roles. The ordered
-            // list, when supplied, is authoritative; rank is legacy metadata.
-            member = true;
-            let ordered = item.get("roles").and_then(Json::as_array);
-            for entry in ordered.into_iter().flatten().chain(item.get("role")) {
-                let (Some(rank), Some(id), Some(name)) = (
-                    entry.get("rank").and_then(Json::as_i64),
-                    entry.get("id").and_then(Json::as_i64),
-                    entry.get("name").and_then(Json::as_str),
-                ) else {
-                    continue;
-                };
-                if !(0..=255).contains(&rank)
-                    || id <= 0
-                    || entry["isPublic"] == false
-                    || entry["isBaseRole"] == true
-                    || !seen.insert(id)
-                {
-                    continue;
-                }
-                roles.push((rank, id, name));
-            }
-        }
-        let entries: Vec<_> = roles
-            .iter()
-            .map(|(rank, id, name)| json!({"Rank":rank,"Id":id,"Name":name}))
-            .collect();
-        Ok(values(vec![
-            lua.to_value(&json!({"IsMember":member,"Roles":entries}))?
-        ]))
-    });
-    lookup(lua, ctx, move |lua, ctx| {
-        let mut matches = Vec::new();
-        let supplied = crate::rust_host::client_data::visit_groups(lua, ctx, user, |row| {
-            if row.pointer("/group/id").and_then(Json::as_i64) == Some(group) {
-                matches.push(row.clone());
-            }
-            Ok(true)
-        })?;
-        Ok(supplied.then(|| {
-            let mut data = json!({});
-            data["data"] = Json::Array(matches);
-            data
-        }))
-    }, || group_roles_request(user), parse)
+            list.finish(lua)
+        }),
+    )
 }
