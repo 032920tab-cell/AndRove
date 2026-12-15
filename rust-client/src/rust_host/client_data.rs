@@ -76,6 +76,9 @@ pub trait Provider: 'static {
     /// `assetVersions` takes an asset ID and returns its latest version ID
     /// or {AssetId, AssetVersionId, VersionNumber}. Only VersionNumber can
     /// supply a version query when no explicit latestVersionUri is present.
+    /// `modelAssets` and `modelVersions` map asset IDs and asset version
+    /// IDs respectively to admitted template references. An absent asset
+    /// can use its latest version template. Return false to deny fallback.
     /// `experienceAvatarRules` supplies the experience's AvatarRules categories.
     /// `dynamicHeads` maps decimal head and face asset IDs to {Id}.
     /// `appearance` takes a user ID and returns an avatar record;

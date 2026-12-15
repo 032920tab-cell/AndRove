@@ -50,14 +50,24 @@ function M.GetLatestVersionUriAsync(_,asset)
 end
 -- Assets admitted by the host are immutable templates. Never execute a
 -- downloaded script or add anything directly to the live DataModel.
-local function load(topic,n)
-    local original=read(topic,id(n))
+local function admitted(original)
     assert(typeof(original)=="Instance" and original.Archivable,"Asset unavailable")
     local function allowed(node)
         assert(not node:IsA("LuaSourceContainer"),"Scripted assets cannot be inserted")
     end
     allowed(original)
     for _,node in original:GetDescendants() do allowed(node) end
+    return original
+end
+local function load(topic,n)
+    local original=read(topic,id(n))
+    -- Only an absent direct entry may fall back. Version numbers in
+    -- pinned URIs are not version IDs.
+    if original==nil and topic=="modelAssets" then
+        local versionId=version(n)
+        if versionId~=nil then original=read("modelVersions",id(versionId)) end
+    end
+    admitted(original)
     local copy=assert(original:Clone(),"Asset could not be copied")
     local result=Instance.new("Model")
     copy.Parent=result
@@ -67,7 +77,16 @@ function M.LoadAsset(_,n) return load("modelAssets",n) end
 function M.LoadAssetAsync(_,n) return load("modelAssets",n) end
 function M.LoadAssetVersion(_,n) return load("modelVersions",n) end
 function M.CreateMeshPartAsync(_,uri,collision,render)
-    local source=read("meshParts",assetUri(uri))
+    local asset,pin=uri:match("^rbxassetid://(%d+)%?version=(%d+)$")
+    local n=if asset then id(tonumber(asset)) else assetUri(uri)
+    local source=read("meshParts",n)
+    if pin or source==nil then
+        local versionId,number=version(n)
+        if pin then
+            assert(id(tonumber(pin))==number,"Mesh version unavailable")
+        end
+        if source==nil and versionId~=nil then source=admitted(read("modelVersions",id(versionId))) end
+    end
     assert(typeof(source)=="Instance" and source:IsA("MeshPart"),"Mesh unavailable")
     local part=Instance.new("MeshPart")
     part:ApplyMesh(source)

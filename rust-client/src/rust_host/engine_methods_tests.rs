@@ -694,6 +694,49 @@ fn layers_blend_with_color_coverage_and_opaque_contents_are_snapshots() -> Resul
 }
 
 #[test]
+fn latest_asset_templates_use_version_ids_and_preserve_explicit_denials() -> Result<()> {
+    let (lua, w) = setup()?;
+    lua.load(r#"
+        source=Instance.new("Folder")
+        source.Name="Versioned"
+        Instance.new("Part",source).Name="Piece"
+        direct=Instance.new("Part")
+        direct.Name="Direct"
+    "#).exec()?;
+    let node = |name: &str| {
+        super::world::instance_id(&lua.globals().get::<mlua::Value>(name).unwrap()).unwrap()
+    };
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({
+        "assetVersions":{
+            "30":{"AssetId":30,"AssetVersionId":123,"VersionNumber":5},
+            "31":123,"32":123,"33":123,"34":{"AssetId":35,"AssetVersionId":123},
+            "36":{"VersionNumber":123}
+        },
+        "modelAssets":{"32":{"$ref":node("direct")},"33":false},
+        "modelVersions":{"123":{"$ref":node("source")},"5":{"$ref":node("direct")}}
+    });
+    lua.load(r#"
+        local insert=game:GetService("InsertService")
+        local a=assets:LoadAssetAsync(30)
+        assert(a.Parent==nil and a.Versioned.Piece~=source.Piece)
+        a.Versioned.Piece.Name="Changed"
+        assert(insert:LoadAsset(31).Versioned.Piece.Name=="Piece")
+        assert(assets:LoadAssetAsync(32).Direct.Name=="Direct")
+        for _,bad in {33,34,36,123} do
+            assert(not pcall(assets.LoadAssetAsync,assets,bad))
+        end
+        assert(not pcall(insert.LoadAssetVersion,insert,30))
+        source.Archivable=false
+        assert(not pcall(insert.LoadAsset,insert,30))
+        source.Archivable=true
+        Instance.new("ModuleScript",source.Piece)
+        assert(not pcall(assets.LoadAssetAsync,assets,30))
+        assert(not pcall(insert.LoadAssetVersion,insert,123))
+        assert(source.Parent==nil)
+    "#).exec()
+}
+
+#[test]
 fn versioned_asset_templates_are_cloned_and_can_create_mesh_parts() -> Result<()> {
     let (lua, w) = setup()?;
     lua.load(
@@ -707,7 +750,8 @@ fn versioned_asset_templates_are_cloned_and_can_create_mesh_parts() -> Result<()
     .exec()?;
     let id = super::world::instance_id(&lua.globals().get::<mlua::Value>("template")?).unwrap();
     w.borrow_mut().snapshot["client_api"] = serde_json::json!({
-        "assetVersions":{"30":123},"latestVersionUri":{"30":"rbxassetid://30?version=5"},
+        "assetVersions":{"30":{"AssetVersionId":123,"VersionNumber":5},"31":123},
+        "latestVersionUri":{"30":"rbxassetid://30?version=5"},
         "meshParts":{"30":{"$ref":id}},
         "modelAssets":{"30":{"$ref":id}},"modelVersions":{"123":{"$ref":id}}
     });
@@ -721,6 +765,13 @@ fn versioned_asset_templates_are_cloned_and_can_create_mesh_parts() -> Result<()
         assert(a.Template~=template and b.Template~=a.Template and template.Parent==nil)
         local c=insert:CreateMeshPartAsync("rbxassetid://30",Enum.CollisionFidelity.Box,Enum.RenderFidelity.Performance)
         assert(c.Size==template.Size and c.CollisionFidelity==Enum.CollisionFidelity.Box)
+        local function mesh(uri)
+            return insert:CreateMeshPartAsync(uri,Enum.CollisionFidelity.Box,Enum.RenderFidelity.Performance)
+        end
+        assert(mesh(uri.Uri).Size==template.Size)
+        assert(mesh("rbxassetid://31").Size==template.Size)
+        assert(not pcall(mesh,"rbxassetid://30?version=123"))
+        assert(not pcall(mesh,"rbxassetid://31?version=5"))
         assert(not pcall(insert.LoadAsset,insert,123))
     "#).exec()
 }
