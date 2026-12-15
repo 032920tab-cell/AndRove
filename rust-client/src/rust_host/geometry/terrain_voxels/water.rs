@@ -1,6 +1,7 @@
 //! Read sparse edits and snapshot cells in-place. Water is not a solid contact.
 //! Keep just two counters per terrain, not another map of voxel positions.
 use super::*;
+mod sphere;
 
 #[derive(Default)]
 pub(super) struct Counts {
@@ -141,7 +142,11 @@ pub(crate) fn sample_bounds(
             (n > 0).then_some((l, ranges))
         });
         if !sensor && cost > 512 {
-            return stratified(grid, lake.as_ref().map(|(l, _)| *l), min, size);
+            let mut wet = stratified(grid, lake.as_ref().map(|(l, _)| *l), min, size);
+            if let Some((p, r)) = sphere.filter(|_| wet.fraction > 0. && wet.fraction < 1.) {
+                sphere::plane(&mut wet, p, r);
+            }
+            return wet;
         }
         let mut wet = Immersion::default();
         let mut volume = 0.;
@@ -200,34 +205,37 @@ pub(crate) fn sample_bounds(
                 }
             }
         };
-        if let Some((l, ranges)) = &lake {
-            l.visit(ranges.clone(), |a, b| add(a, b, 1.));
-        }
-        if let Some(grid) = grid {
-            for_each_cell_in_grid_aabb(grid, low, high, |cell, voxel| {
-                let [x, y, z] = cell.map(|n| f64::from(n) * CELL_SIZE);
-                // A local cell replaces the snapshot within its footprint.
-                if let Some((l, _)) = &lake {
-                    let start = std::array::from_fn(|i| low[i].max([x, y, z][i]));
-                    let end = std::array::from_fn(|i| high[i].min([x, y, z][i] + CELL_SIZE));
-                    l.visit(l.range(start, end), |a, b| {
+        let visit = |add: &mut dyn FnMut([f64; 3], [f64; 3], f64)| {
+            if let Some((l, ranges)) = &lake {
+                l.visit(ranges.clone(), |a, b| add(a, b, 1.));
+            }
+            if let Some(grid) = grid {
+                for_each_cell_in_grid_aabb(grid, low, high, |cell, voxel| {
+                    let [x, y, z] = cell.map(|n| f64::from(n) * CELL_SIZE);
+                    // A local cell replaces the snapshot within its footprint.
+                    if let Some((l, _)) = &lake {
+                        let start = std::array::from_fn(|i| low[i].max([x, y, z][i]));
+                        let end = std::array::from_fn(|i| high[i].min([x, y, z][i] + CELL_SIZE));
+                        l.visit(l.range(start, end), |a, b| {
+                            add(
+                                std::array::from_fn(|i| a[i].max(start[i])),
+                                std::array::from_fn(|i| b[i].min(end[i])),
+                                -1.,
+                            )
+                        });
+                    }
+                    if let Some((base, top)) = layer(voxel) {
                         add(
-                            std::array::from_fn(|i| a[i].max(start[i])),
-                            std::array::from_fn(|i| b[i].min(end[i])),
-                            -1.,
-                        )
-                    });
-                }
-                if let Some((base, top)) = layer(voxel) {
-                    add(
-                        [x, y + base, z],
-                        [x + CELL_SIZE, y + top, z + CELL_SIZE],
-                        1.,
-                    );
-                }
-                true
-            });
-        }
+                            [x, y + base, z],
+                            [x + CELL_SIZE, y + top, z + CELL_SIZE],
+                            1.,
+                        );
+                    }
+                    true
+                });
+            }
+        };
+        visit(&mut add);
         if !sensor && !intersects {
             return Immersion::default();
         }
@@ -243,6 +251,13 @@ pub(crate) fn sample_bounds(
             wet.submerged = sensor
                 && wet.fraction >= 1. - 1e-9
                 && above >= size[0] * size[2] * CELL_SIZE * (1. - 1e-9);
+            if let Some((p, r)) = sphere.filter(|_| !sensor && wet.fraction < 1.) {
+                if !sphere::plane(&mut wet, p, r) {
+                    let mut cut = sphere::Cut::default();
+                    visit(&mut |a, b, sign| cut.add(p, r, a, b, sign));
+                    return cut.finish(p, r);
+                }
+            }
         }
         wet
     })

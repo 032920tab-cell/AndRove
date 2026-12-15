@@ -48,9 +48,7 @@ pub(super) fn immersion(
     let mut wet = water::sample_bounds(ctx, terrain, bounds.min, bounds.max, sensor,
         sphere.then_some((pos, half[0])));
     if sensor || wet.fraction <= 0. { return wet; }
-    if sphere && wet.fraction < 1. {
-        sphere_cap(&mut wet, pos, half[0]);
-    } else if matches!(shape, 3 | 4) {
+    if matches!(shape, 3 | 4) {
         if wet.fraction >= 1. || flat_surface(&wet, pos, ext[1]) {
             wedge::apply(&mut wet, shape, pos, rot, half, ext[1]);
         }
@@ -172,26 +170,6 @@ fn box_cap(
         });
         wet.center = add3(pos, mul_mat_vec(rot, local));
     }
-}
-
-fn sphere_cap(wet: &mut water::Immersion, pos: [f64; 3], radius: f64) {
-    let f = wet.fraction;
-    // A straight bank can clip either side of X or Z. A layer with
-    // air underneath can also clip the upper half instead of the lower.
-    let offset = sub3(wet.center, pos);
-    let Some(axis) = [1, 0, 2].into_iter().find(|&i| {
-        (offset[i].abs() - radius * (1. - f)).abs() <= radius * 1e-8
-    }) else { return };
-    wet.fraction = f * f * (3. - 2. * f);
-    // The implicit restoring term is only for decreasing displacement
-    // on upward motion. Moving along a bank does not change the volume.
-    wet.gradient = if axis == 1 && offset[1] < 0. {
-        3. * f * (1. - f) / radius
-    } else {
-        0.
-    };
-    wet.center = pos;
-    wet.center[axis] += offset[axis].signum() * 3. * radius * (1. - f).powi(2) / (3. - 2. * f);
 }
 
 // Area, first and second moments below t on a unit disk, divided by pi.

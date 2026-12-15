@@ -72,6 +72,31 @@ fn sphere_bank_force_and_torque_follow_the_wet_cap() {
 }
 
 #[test]
+fn sphere_at_a_stepped_shore_uses_octant_moments() {
+    run(r#"
+        local p = part(0,24,1)
+        p.Shape = Enum.PartType.Ball
+        local s = Instance.new("FluidForceSensor",p)
+        local lift = workspace.Gravity*p.Mass/8
+        local function cell(x,y,z)
+            t:FillBlock(cf(x,y,z),v(4,4,4),Enum.Material.Water)
+        end
+        cell(2,22,2)
+        near(s.BuoyancyForce.Y,lift,.005)
+        near(s.BuoyancyTorque.X,-.375*lift,.01)
+        near(s.BuoyancyTorque.Z,.375*lift,.01)
+        cell(-2,26,2)
+        near(s.BuoyancyForce.Y,2*lift,.005)
+        near(s.BuoyancyTorque.X,-.75*lift,.02)
+        near(s.BuoyancyTorque.Z,0,.01)
+        p.CustomPhysicalProperties = PhysicalProperties.new(.25,0,0)
+        workspace:StepPhysics(1/60,{p})
+        near(p.AssemblyLinearVelocity.Y,0)
+        assert(p.AssemblyAngularVelocity.X<0)
+    "#)
+}
+
+#[test]
 fn dry_ball_beyond_water_corner_gets_no_lift() {
     run(r#"
         t:FillBlock(cf(2,22,2),v(4,4,4),Enum.Material.Water)
