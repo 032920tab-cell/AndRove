@@ -3846,10 +3846,6 @@ fn run_simulation(
                 assemblies[i].split_gravity = false;
             }
         }
-        plane_steps.retain(|&index| {
-            let mc = &mech_constraints[index];
-            [mc.ep0.body(), mc.ep1.body()].into_iter().flatten().any(|i| assemblies[i].split_gravity)
-        });
     }
     pendulums.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
     for &index in &pendulums {
@@ -3862,6 +3858,13 @@ fn run_simulation(
     let colliders = Colliders { scene: &scene, frozen, terrain: &terrain.cells, terrain_triggers: terrain.has_triggers };
     let linked_stops = physics_socket::linked(&mech_constraints, assemblies.len());
     let mut pivots = pivots::System::prepare(&mech_constraints, &linked_stops, assemblies.len());
+    if !plane_steps.is_empty() {
+        pivots.prepare_planes(&mech_constraints, &mut assemblies, &mut plane_steps);
+        plane_steps.retain(|&index| {
+            let mc = &mech_constraints[index];
+            [mc.ep0.body(), mc.ep1.body()].into_iter().flatten().any(|i| assemblies[i].split_gravity)
+        });
+    }
     let mut chains = chain::Chains::prepare(&mech_constraints, &linked_stops, &assemblies);
     let mut spring_system = springs::System::prepare(&mech_constraints, assemblies.len());
     let first_joint = readings.len();
@@ -4014,6 +4017,7 @@ fn run_simulation(
         }
         // Enforce the normal velocity at the initial lever arm before
         // drifting. The final projection uses the rotated plane instead.
+        pivots.project_planes(&mech_constraints, &mut assemblies, joint_loads, h);
         for &index in &plane_steps {
             let mc = &mech_constraints[index];
             loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
@@ -4060,7 +4064,7 @@ fn run_simulation(
             flights.advance(ctx, &mut assemblies, colliders, &surface_rows, &no_collide,
                 h, &mut substep_contacts, blocks.summaries.as_deref_mut(), &mut nearby, &mut blocks.shapes, trace);
         }
-        if !plane_steps.is_empty() || !pendulums.is_empty() {
+        if !plane_steps.is_empty() || !pendulums.is_empty() || pivots.has_planes() {
             for asm in &mut assemblies {
                 if asm.split_gravity && !asm.grounded {
                     asm.lin_vel[1] -= 0.5 * gravity * h;

@@ -152,6 +152,87 @@ impl System {
         self.network.members.get(index).copied().unwrap_or(false)
     }
 
+    // Half-step gravity is an island decision: applying it only to the
+    // slider would create relative motion at every connected pivot.
+    pub(super) fn prepare_planes(
+        &mut self,
+        joints: &[MechanicalConstraintSpec],
+        bodies: &mut [SimulatedAssembly],
+        planes: &mut Vec<usize>,
+    ) {
+        let net = &mut self.network;
+        if net.groups.is_empty() {
+            return;
+        }
+        let mut active = vec![false; bodies.len()];
+        for mc in joints {
+            if !matches!(mc.kind, ConstraintKind::Plane) && !pivot(mc) {
+                for id in ends(mc, false).iter().filter_map(|ep| ep.body()) {
+                    active[id] = true;
+                }
+            }
+        }
+        for (k, group) in net.groups.iter().enumerate() {
+            if !group
+                .iter()
+                .any(|&i| matches!(joints[i].kind, ConstraintKind::Plane))
+            {
+                continue;
+            }
+            let ids = group.iter().flat_map(|&i| {
+                ends(&joints[i], false)
+                    .into_iter()
+                    .filter_map(|ep| ep.body())
+            });
+            let passive = ids.clone().all(|id| {
+                let b = &bodies[id];
+                !active[id]
+                    && b.movers.is_empty()
+                    && b.humanoid_id.is_none()
+                    && !b.controller_driven
+                    && !b.humanoid_flying
+            });
+            for id in ids {
+                bodies[id].split_gravity = passive;
+            }
+            if passive {
+                net.planes.push(k);
+            }
+        }
+        planes.retain(|&i| !self.deferred(i));
+    }
+
+    pub(super) fn has_planes(&self) -> bool {
+        !self.network.planes.is_empty()
+    }
+
+    pub(super) fn project_planes(
+        &mut self,
+        joints: &[MechanicalConstraintSpec],
+        bodies: &mut [SimulatedAssembly],
+        readings: &mut loads::Readings,
+        h: f64,
+    ) {
+        let net = &mut self.network;
+        for &k in &net.planes {
+            let group = &net.groups[k];
+            if balance(group, joints, bodies, &mut net.motion, &mut net.work, None) {
+                for (&i, row) in group.iter().zip(&net.work) {
+                    apply(
+                        i,
+                        false,
+                        row.shift,
+                        row.impulse,
+                        joints,
+                        bodies,
+                        readings,
+                        h,
+                    );
+                }
+            }
+        }
+    }
+
     pub(super) fn driven(&self, index: usize) -> bool {
         self.network.driven.get(index).copied().unwrap_or(false)
     }
@@ -302,6 +383,7 @@ fn apply(
 // of materializing a dense 3N by 3N matrix.
 #[derive(Default)]
 struct Network {
+    planes: Vec<usize>,
     drives: Vec<usize>,
     driven: Vec<bool>,
     members: Vec<bool>,

@@ -3143,6 +3143,38 @@ fn socket_payload_turns_a_free_plane_about_the_projected_point() {
 }
 
 #[test]
+fn inclined_plane_socket_chain_uses_midpoint_gravity_and_full_reaction() {
+    run(r#"
+        workspace.Gravity=60
+        p.Anchored=true
+        a.CFrame=CFrame.Angles(0,0,math.pi/4)
+        local q,b=body(0)
+        local r,c=body(0)
+        local t,d=body(0)
+        t.CustomPhysicalProperties=PhysicalProperties.new(8,0,0)
+        local function join(kind,x,y)
+            local joint=Instance.new(kind,workspace)
+            joint.Attachment0,joint.Attachment1=x,y
+            return joint
+        end
+        local lower=join("BallSocketConstraint",c,d)
+        local plane=join("PlaneConstraint",a,b)
+        local upper=join("BallSocketConstraint",b,c)
+        for i=1,12 do
+            step()
+            local time=i/60
+            for _,part in {q,r,t} do
+                near(part.Position,p.Position+v(15,-15,0)*time*time,"drift "..i)
+                near(part.AssemblyLinearVelocity,v(30,-30,0)*time,"velocity "..i)
+            end
+            near(plane:GetDebugAppliedForce(1),v(2400,2400,0),"total")
+            near(upper:GetDebugAppliedForce(1),v(2160,2160,0),"upper")
+            near(lower:GetDebugAppliedForce(1),v(1920,1920,0),"lower")
+        end
+    "#)
+}
+
+#[test]
 fn plane_supports_socket_payload_without_resisting_slide() {
     run(r#"
         workspace.Gravity=60
