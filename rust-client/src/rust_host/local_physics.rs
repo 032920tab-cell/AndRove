@@ -5508,6 +5508,15 @@ fn support_motion(
     pp: [f64; 3],
     world_pos: [f64; 3],
 ) -> ([f64; 3], [f64; 3]) {
+    support_point_motion(ctx, part_id, world_pos, || pp)
+}
+
+fn support_point_motion(
+    ctx: &world::WorldRef,
+    part_id: &str,
+    world_pos: [f64; 3],
+    fallback_center: impl FnOnce() -> [f64; 3],
+) -> ([f64; 3], [f64; 3]) {
     if ctx.borrow().nodes.class_name(part_id) == Some("Terrain") {
         return ([0.; 3], [0.; 3]);
     }
@@ -5518,7 +5527,7 @@ fn support_motion(
     let velocity = if angular == [0.; 3] {
         linear
     } else {
-        let center = geometry::assembly_center_for_motion(ctx, part_id).unwrap_or(pp);
+        let center = geometry::assembly_center_for_motion(ctx, part_id).unwrap_or_else(fallback_center);
         add3(linear, cross3(angular, sub3(world_pos, center)))
     };
     (velocity, angular)

@@ -112,8 +112,9 @@ struct Contact {
 }
 
 fn floor_motion(ctx: &world::WorldRef, floor: &str, point: V) -> (V, V) {
-    let center = read_part_frame(ctx, floor).map_or(point, |(p, _)| p);
-    support_motion(ctx, floor, center, point)
+    support_point_motion(ctx, floor, point, || {
+        read_part_frame(ctx, floor).map_or(point, |(p, _)| p)
+    })
 }
 
 enum Mode {
@@ -554,9 +555,10 @@ impl Drive {
                 } else {
                     f64::INFINITY
                 };
+                let grip = traction.coefficient * stand * h / b.mass;
                 let mut change = bounded(
                     sub3(desired, plane(relative, up)),
-                    limit.min(traction.coefficient * stand * h / b.mass),
+                    limit.min(grip),
                 );
                 if gap < -tolerance {
                     // The solver advances position using the updated velocity.
@@ -602,10 +604,21 @@ impl Drive {
                     && len3(sub3(lateral, desired)) < 1e-8
                 {
                     let v = plane(sub3(b.lin_vel, transport), up);
+                    // Picking up belt speed and following its curvature both
+                    // consume traction. The integrated turn costs speed times
+                    // swept angle, even if the final tangent wraps around.
+                    let remaining = (grip - len3(change)).max(0.);
+                    let speed = len3(v);
+                    if remaining == 0. || speed == 0. {
+                        break 'ground (self.torque, false);
+                    }
+                    let max_turn = remaining / speed;
+                    let angle = angle.clamp(-max_turn, max_turn);
                     let side = cross3(up, v);
                     let (sin, cos) = angle.sin_cos();
+                    let across = if angle.abs() < 1e-6 { angle * 0.5 } else { (1. - cos) / angle };
                     let chord = add3(b.lin_vel, add3(scale3(v, sin / angle - 1.),
-                        scale3(side, (1. - cos) / angle)));
+                        scale3(side, across)));
                     let tangent = add3(b.lin_vel, add3(scale3(v, cos - 1.), scale3(side, sin)));
                     b.lin_vel = chord;
                     self.arc = Some((chord, tangent));
@@ -1126,6 +1139,36 @@ mod checks {
             local velocity=v(12,0,0)+v(0,3,0):Cross(radius)
             assert((p.AssemblyLinearVelocity-velocity).Magnitude<.004,tostring(p.AssemblyLinearVelocity))
         "#)
+    }
+
+    #[test]
+    fn controller_turntable_spends_one_traction_budget_on_pickup_and_turning() {
+        for pickup in [0., 0.1] {
+            run(&format!(r#"
+                workspace.Gravity=0
+                local belt=workspace.Baseplate
+                belt.CustomPhysicalProperties=PhysicalProperties.new(1,1,0,1,1)
+                belt.AssemblyAngularVelocity=v(0,4,0)
+                p.Position=v(6,3,0)
+                local initial=v(0,0,-24+{pickup})
+                p.AssemblyLinearVelocity=initial
+                m.ActiveController=g
+                m.MovingDirection=Vector3.zero
+                g.Friction=1
+                g.StandForce=p.AssemblyMass*10
+                workspace:StepPhysics(.01)
+                local delta=p.AssemblyLinearVelocity-initial
+                assert(delta.Magnitude<=.1001,tostring(delta))
+                if {pickup}==0 then
+                    assert(delta.X<-.099,tostring(delta))
+                    assert(math.abs(p.Position.X-5.9995)<.0001,tostring(p.Position))
+                else
+                    assert(delta.Z<-.099 and math.abs(delta.X)<.001,tostring(delta))
+                end
+                workspace:StepPhysics(.3)
+                assert((p.Position-v(0,3,0)).Magnitude>8,tostring(p.Position))
+            "#))
+        }
     }
 
     #[test]
