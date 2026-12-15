@@ -5780,11 +5780,11 @@ pub fn set_property(
     };
     let neck = match key {
         "Part0" | "Part1" | "Attachment0" | "Attachment1" | "Enabled" | "Parent" =>
-            super::humanoid_health::neck_owner(ctx, id),
+            super::humanoid_health::neck_before(lua, ctx, id, key == "Parent"),
         _ => None,
     };
     set_property_value(lua, ctx, id, key, value)?;
-    super::humanoid_health::check_neck(lua, ctx, id, neck)?;
+    super::humanoid_health::check_neck(lua, ctx, neck)?;
     release_address_twin(ctx, id, key);
     if previous_load.is_some_and(|was| ctx.borrow().assets.image_loaded(id) != was) {
         emit_property_changed_direct(lua, ctx, id, "IsLoaded")?;
@@ -7852,7 +7852,7 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
     if !ctx.borrow().nodes.is_live(root_id) {
         return Ok(());
     }
-    let neck = journal.then(|| super::humanoid_health::neck_owner(ctx, root_id)).flatten();
+    let neck = journal.then(|| super::humanoid_health::neck_before(lua, ctx, root_id, true)).flatten();
     super::gui::note_page_destroying(lua, ctx, root_id);
     let material_before = super::material_history::capture(&ctx.borrow(), None);
     let mut removes_model = false;
@@ -8017,7 +8017,7 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
     for motion in splits {
         motion.apply(lua, ctx)?;
     }
-    super::humanoid_health::check_neck(lua, ctx, root_id, neck)?;
+    super::humanoid_health::check_neck(lua, ctx, neck)?;
     live_collections::refresh(lua, ctx)?;
     super::audio_wiring::publish(lua, ctx, wiring)?;
     Ok(())

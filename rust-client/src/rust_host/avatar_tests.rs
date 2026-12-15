@@ -119,7 +119,9 @@ fn custom_heads_select_rig_variant_and_failed_replacements_preserve_appearance()
         desc.BodyPart=Enum.BodyPart.Head
         desc.Color=Color3.new(1,0.5,0.25)
         desc.Instance=pack
+        rig.Parent=workspace
         h:ApplyDescriptionAsync(d)
+        assert(h.Health>0,"appearance replacement is not neck removal")
         local installed=rig.Head
         assert(installed.MyHead and installed~=head and installed.Color==desc.Color)
         assert(head.Parent==folder)

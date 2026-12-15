@@ -343,7 +343,9 @@ pub(super) fn replace(
         .as_ref()
         == Some(&old);
     let swap = Swap { old, new, primary };
-    rebuild(lua, ctx, humanoid, &model, Some(&swap))?;
+    crate::rust_host::humanoid_health::rebuilding(lua, humanoid, || {
+        rebuild(lua, ctx, humanoid, &model, Some(&swap))
+    })?;
     answer(true)
 }
 

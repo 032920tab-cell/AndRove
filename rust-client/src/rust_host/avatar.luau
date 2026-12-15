@@ -1,5 +1,5 @@
 -- Local avatar assembly. This module is only built on the first method read.
-return function(fetch, finished, copyDescription, animationReady, setMesh, accessoryOwner, emoteTrack)
+return function(fetch, finished, copyDescription, animationReady, setMesh, accessoryOwner, emoteTrack, replaceParts)
 local M = {}
 local V, CF = Vector3.new, CFrame.new
 local function assertInstance(obj, class)
@@ -369,7 +369,11 @@ local function apply(h,plan,creating,reset)
         end
     end
     for _,item in plan.items do item.Parent=model end
-    rigParts(model,h,plan,creating,reset)
+    if creating then
+        rigParts(model,h,plan,creating,reset)
+    else
+        replaceParts(rigParts,model,h,plan,creating,reset)
+    end
     if previous then
         for _,item in model.Head:GetChildren() do
             if item:IsA("Decal") and accessoryOwner(item,previous,false) then item:Destroy() end

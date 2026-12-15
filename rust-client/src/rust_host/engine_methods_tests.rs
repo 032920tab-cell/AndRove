@@ -934,6 +934,32 @@ fn avatar_requires_neck_observes_transient_disconnects_and_opt_out() -> Result<(
         e.BreakJointsOnDeath=true
         f.Parent=nil
         assert(e.Health==0 and not e.Parent:FindFirstChildWhichIsA("Motor6D",true),"detach")
+        local i,joint=rig(r6)
+        joint.Parent=i.Parent.Torso
+        i.Parent.Head:Destroy()
+        assert(i.Health==0,"destroy endpoint outside joint subtree")
+        local n,neck=rig(r15)
+        neck.Attachment0:Destroy()
+        assert(n.Health==0,"destroy socket")
+        local m,link=rig(r15)
+        local unrelated=Instance.new("Attachment",m.Parent.Head)
+        unrelated:Destroy()
+        assert(m.Health>0,"unrelated attachment")
+        link.Attachment1.Parent=workspace
+        assert(m.Health==0,"detach socket")
+        local nested,socket=rig(r15)
+        local outer=Instance.new("Attachment",nested.Parent.Head)
+        local inner=Instance.new("Attachment",outer)
+        socket.Attachment1.Parent=inner
+        assert(nested.Health>0,"socket remains on head")
+        inner:Destroy()
+        assert(nested.Health==0,"nested socket removed")
+        local p,q=rig(r15)
+        local replacement=p.Parent.Head:Clone()
+        assert(p:ReplaceBodyPartR15(Enum.BodyPartR15.Head,replacement))
+        assert(p.Health>0,"atomic head swap")
+        replacement.Parent=nil
+        assert(p.Health==0,"detach replacement")
     "#).exec()
 }
 

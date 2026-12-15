@@ -146,6 +146,24 @@ fn load(lua: &Lua, ctx: &WorldRef) -> mlua::Result<mlua::Table> {
             Ok(owner == source
                 || ctx.borrow().nodes.live_parent(&owner).as_deref() == Some(source.as_str()))
         })?;
+    let replace_parts = lua.create_function(
+        move |lua,
+              (apply, model, h, plan, creating, reset): (
+            Function,
+            Value,
+            Value,
+            Value,
+            bool,
+            bool,
+        )| {
+            let ctx = current()?;
+            let id = world::instance_id_in(&h, &ctx)
+                .ok_or_else(|| mlua::Error::runtime("invalid Humanoid"))?;
+            super::humanoid_health::rebuilding(lua, &id, || {
+                apply.call::<()>((model, h, plan, creating, reset))
+            })
+        },
+    )?;
     init.call((
         lua.create_function(assets::load)?,
         finished,
@@ -154,6 +172,7 @@ fn load(lua: &Lua, ctx: &WorldRef) -> mlua::Result<mlua::Table> {
         mesh,
         accessory_owner,
         emote_track,
+        replace_parts,
     ))
 }
 fn getter(lua: &Lua, ctx: &WorldRef, _: &str, name: &str) -> mlua::Result<Option<Value>> {

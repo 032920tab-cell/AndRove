@@ -186,7 +186,7 @@ fn fire(
 }
 // Only inspect a previously connected neck. Initial construction (including
 // incomplete streamed rigs) must never count as disconnection.
-pub(super) fn neck_owner(ctx: &WorldRef, joint: &str) -> Option<String> {
+fn neck_owner(ctx: &WorldRef, joint: &str) -> Option<String> {
     let w = ctx.borrow();
     if !matches!(
         w.nodes.live_class_name(joint)?,
@@ -227,14 +227,93 @@ pub(super) fn neck_owner(ctx: &WorldRef, joint: &str) -> Option<String> {
     .then_some(h)
 }
 
+struct Rebuilding(String);
+
+// Only an engine-managed swap may temporarily detach a connected body part.
+// Restore the previous scope even if the replacement fails.
+pub(super) fn rebuilding<T>(
+    lua: &Lua,
+    h: &str,
+    apply: impl FnOnce() -> mlua::Result<T>,
+) -> mlua::Result<T> {
+    let previous = lua.set_app_data(Rebuilding(h.to_owned()));
+    let result = apply();
+    lua.remove_app_data::<Rebuilding>();
+    if let Some(old) = previous {
+        lua.set_app_data(old);
+    }
+    result
+}
+
+pub(super) fn neck_before(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    hierarchy: bool,
+) -> Option<(String, String)> {
+    let w = ctx.borrow();
+    let capture = |joint: &str| {
+        let h = neck_owner(ctx, joint)?;
+        if lua
+            .app_data_ref::<Rebuilding>()
+            .is_some_and(|scope| scope.0 == h)
+        {
+            return None;
+        }
+        Some((joint.to_owned(), h))
+    };
+    let class = w.nodes.live_class_name(id)?;
+    if matches!(class, "Motor6D" | "AnimationConstraint") {
+        return capture(id);
+    }
+    if !hierarchy {
+        return None;
+    }
+    let mut part = std::borrow::Cow::Borrowed(id);
+    if matches!(class, "Attachment" | "Bone") {
+        for _ in 0..256 {
+            part = w.nodes.live_parent_str(&part)?;
+            if !matches!(w.nodes.live_class_name(&part)?, "Attachment" | "Bone") {
+                break;
+            }
+        }
+    }
+    if !matches!(
+        w.nodes.header_name(&part)?.as_ref(),
+        "Head" | "Torso" | "UpperTorso"
+    ) {
+        return None;
+    }
+    let model = w.nodes.live_parent_str(&part)?;
+    w.first_child_of_class(&model, "Humanoid")?;
+    // A neck may live on either endpoint, or directly on the character.
+    if let Some(neck) = w
+        .first_child_named(&model, "Neck")
+        .and_then(|j| capture(&j))
+    {
+        return Some(neck);
+    }
+    for parent in ["Head", "Torso", "UpperTorso"]
+        .into_iter()
+        .filter_map(|name| w.first_child_named(&model, name))
+    {
+        if let Some(neck) = w
+            .first_child_named(&parent, "Neck")
+            .and_then(|j| capture(&j))
+        {
+            return Some(neck);
+        }
+    }
+    None
+}
+
 pub(super) fn check_neck(
     lua: &Lua,
     ctx: &WorldRef,
-    joint: &str,
-    owner: Option<String>,
+    owner: Option<(String, String)>,
 ) -> mlua::Result<()> {
-    if let Some(h) = owner {
-        if neck_owner(ctx, joint).as_ref() != Some(&h) && ctx.borrow().nodes.is_live(&h) {
+    if let Some((joint, h)) = owner {
+        if neck_owner(ctx, &joint).as_ref() != Some(&h) && ctx.borrow().nodes.is_live(&h) {
             request_death(lua, ctx, &h)?;
         }
     }
