@@ -1883,8 +1883,15 @@ fn harvest_activity(
         .nodes
         .class_ids_unordered(MECHANICAL_CONSTRAINT_CLASSES);
     state.idle_support_dt = None;
+    let mut pins = WakePins::default();
+    if !constraint_ids.is_empty() {
+        pins.cached = state.scan.as_deref().zip(state.scene.as_deref()).filter(|(scan, scene)| {
+            scan.root.as_ref() == workspace_id && scene.topology.get() == joint_graph::Graph::topology_mark(ctx)
+                && scan.current(&ctx.borrow())
+        });
+    }
     for cid in constraint_ids {
-        if let Some(parts) = active_mechanical_constraint_parts(ctx, &cid, workspace_id, dt, &mut state.idle_support_dt) {
+        if let Some(parts) = active_mechanical_constraint_parts(ctx, &cid, workspace_id, dt, &mut state.idle_support_dt, &mut pins) {
             for part_id in parts.into_iter().flatten() {
                 if excluded_root != Some(part_id.as_str()) {
                     state.active_roots.insert(part_id);
@@ -2139,12 +2146,49 @@ fn active_mover_target_part(
     Some(part_id)
 }
 
+// Wake selection runs before scene sampling. Reuse the solver's pin list
+// when possible; after rewiring, visit only queried rigid components.
+#[derive(Default)]
+struct WakePins<'a> {
+    cached: Option<(&'a WorkspaceScan, &'a Scene)>,
+    graph: std::cell::OnceCell<Option<Rc<joint_graph::Graph>>>,
+    components: HashMap<String, bool, foldhash::fast::RandomState>,
+}
+
+impl WakePins<'_> {
+    fn free(&mut self, ctx: &world::WorldRef, id: &str) -> bool {
+        if read_bool(ctx, id, "Anchored") != Some(false) {
+            return false;
+        }
+        if let Some((scan, scene)) = self.cached {
+            if let Some(index) = scan.set.get(id) {
+                return scene.pinned.binary_search(index).is_err();
+            }
+        }
+        let Some(graph) = self.graph.get_or_init(|| {
+            joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid).ok()
+        }) else { return true };
+        if !graph.incident.contains_key(id) {
+            return true;
+        }
+        if let Some(&free) = self.components.get(id) {
+            return free;
+        }
+        let Ok(members) = graph.connected(id, true) else { return true };
+        let fixed = members.iter().any(|part| read_bool(ctx, part, "Anchored") == Some(true));
+        self.components.insert(id.to_owned(), !fixed);
+        self.components.extend(members.into_iter().map(|part| (part, !fixed)));
+        !fixed
+    }
+}
+
 fn active_mechanical_constraint_parts(
     ctx: &world::WorldRef,
     cid: &str,
     world_root_id: &str,
     dt: f64,
     idle_support_dt: &mut Option<f64>,
+    pins: &mut WakePins<'_>,
 ) -> Option<[Option<String>; 2]> {
     let (class, server_owned, local_rev) = {
         let w = ctx.borrow();
@@ -2183,9 +2227,9 @@ fn active_mechanical_constraint_parts(
     {
         return None;
     }
-    let u0 = !read_bool(ctx, &part0, "Anchored").unwrap_or(true);
+    let u0 = pins.free(ctx, &part0);
     let u1 = (class != "LineForce" || read_bool(ctx, cid, "ReactionForceEnabled") == Some(true))
-        && !read_bool(ctx, &part1, "Anchored").unwrap_or(true);
+        && pins.free(ctx, &part1);
     if !u0 && !u1 {
         return None;
     }

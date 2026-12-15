@@ -4343,6 +4343,77 @@ fn physical_animation_follows_moving_supports_and_offset_targets() {
 }
 
 #[test]
+fn welded_supports_wake_free_animation_and_distance_loads_in_both_orders() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=60
+        cases={}
+        for _,class in {"AnimationConstraint","RopeConstraint","RodConstraint","SpringConstraint"} do
+            for _,reverse in {false,true} do
+                local function part(x)
+                    local p=Instance.new("Part",workspace)
+                    p.Position=Vector3.new(x,50,#cases*10)
+                    p.CanCollide=false
+                    return p
+                end
+                local base,hub,endPart,tip=part(-4),part(-2),part(0),part(4)
+                base.Anchored=true
+                local function weld(a,b)
+                    local w=Instance.new("WeldConstraint",workspace)
+                    w.Part0,w.Part1=a,b
+                end
+                weld(base,hub)
+                weld(hub,endPart)
+                local a,b=Instance.new("Attachment",endPart),Instance.new("Attachment",tip)
+                local j=Instance.new(class,workspace)
+                if class=="AnimationConstraint" then
+                    j.IsKinematic=false
+                    j.MaxForce=1
+                    j.Transform=CFrame.new(if reverse then -4 else 4,0,0)
+                elseif class=="SpringConstraint" then j.FreeLength=4
+                else j.Length=4 end
+                j.Attachment0,j.Attachment1=if reverse then b else a,if reverse then a else b
+                table.insert(cases,{endPart,tip,j})
+            end
+        end
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+    lua.load(r#"
+        for i,case in cases do
+            local hub,tip,j=unpack(case)
+            assert(hub.Position.Y==50 and hub.AssemblyLinearVelocity.Y==0)
+            assert(tip.AssemblyLinearVelocity.Y<0,j.ClassName.." "..i)
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
+fn welded_fixed_endpoints_stay_idle_until_the_weld_is_disabled() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=0
+        local base=Instance.new("Part",workspace)
+        base.Anchored=true
+        local fixed=Instance.new("Part",workspace)
+        fixed.Anchored=true
+        tip=Instance.new("Part",workspace)
+        tip.CanCollide=false
+        tip.Position=Vector3.new(5,0,0)
+        weld=Instance.new("WeldConstraint",workspace)
+        weld.Part0,weld.Part1=base,tip
+        local joint=Instance.new("SpringConstraint",workspace)
+        joint.FreeLength,joint.Stiffness=1,100
+        joint.Attachment0=Instance.new("Attachment",fixed)
+        joint.Attachment1=Instance.new("Attachment",tip)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+    assert_eq!(ensure_state(&lua).borrow().runs, 0);
+    lua.load("weld.Enabled=false").exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+    lua.load("assert(tip.AssemblyLinearVelocity.X<0)").exec().unwrap();
+}
+
+#[test]
 fn aligned_animation_drives_wake_under_gravity_after_force_is_enabled() {
     let simulate = |automatic: bool| {
         let (lua, ctx, sched) = tests::setup_world(Vec::new());
