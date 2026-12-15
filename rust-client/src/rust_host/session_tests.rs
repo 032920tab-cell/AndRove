@@ -229,6 +229,7 @@ fn stored_service_settings_select_r15_joints_and_track_updates() {
                 local a,b=Instance.new("Attachment",root),Instance.new("Attachment",head)
                 a.Name,b.Name="NeckRigAttachment","NeckRigAttachment"
                 h:BuildRigFromAttachments()
+                firstRig = firstRig or rig
                 return head.Neck.ClassName
             end
             return build()
@@ -251,8 +252,40 @@ fn stored_service_settings_select_r15_joints_and_track_updates() {
         let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":50,"delta":delta}), shared.then_some(&next)).unwrap();
         assert_eq!(update["ok"], true, "{update}");
         assert_eq!(settings(&mut session), json!([false,"Generate",4294967298_i64,"Enabled"]));
-        let result = command(&mut session, json!({"op":"execute","source":"return build()"}));
+        let result = command(&mut session, json!({"op":"execute","source":r#"
+            local head,h=firstRig.Head,firstRig.Humanoid
+            deaths=0
+            h.Died:Connect(function() deaths+=1 end)
+            local original=head.Neck
+            original.Transform=CFrame.new(0,0.25,0)
+            local custom=Instance.new("Motor6D",head)
+            custom.Name="Custom"
+            h:BuildRigFromAttachments()
+            assert(original.Parent==nil,"old rig joint still connected")
+            assert(custom.Parent==head and h.Health>0)
+            local current=head.Neck
+            assert(current:IsA("AnimationConstraint") and current.Transform==CFrame.new(0,0.25,0))
+            h:BuildRigFromAttachments()
+            assert(head.Neck==current and custom.Parent==head)
+            return build()
+        "#}));
         assert_eq!(result["values"], json!(["AnimationConstraint"]), "shared={shared}: {result}");
+        let reset = json!({"version":1,"delta":true,"sequence":6,"actions":[
+            {"kind":"set","sequence":6,"id":"sp","fields":{"AvatarJointUpgrade_SerializedRollout":1}}
+        ]});
+        store.apply_delta(&reset).unwrap();
+        let next = SharedWorldView::projected(store.view(), context.clone());
+        let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":50,"delta":reset}), shared.then_some(&next)).unwrap();
+        assert_eq!(update["ok"], true, "{update}");
+        let result = command(&mut session, json!({"op":"execute","source":r#"
+            local head,h=firstRig.Head,firstRig.Humanoid
+            local constraint=head.Neck
+            h:BuildRigFromAttachments()
+            assert(constraint.Parent==nil and head.Custom:IsA("Motor6D"))
+            assert(head.Neck.Transform==CFrame.new(0,0.25,0))
+            return head.Neck.ClassName,h.Health>0,deaths
+        "#}));
+        assert_eq!(result["values"], json!(["Motor6D",true,0.0]), "shared={shared}: {result}");
     }
 }
 

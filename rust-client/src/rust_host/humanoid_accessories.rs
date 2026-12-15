@@ -101,6 +101,7 @@ impl Body {
             }
         }
         Joint {
+            replaced: None,
             name: "AccessoryWeld".into(),
             parent: handle.clone(),
             class: "Weld",

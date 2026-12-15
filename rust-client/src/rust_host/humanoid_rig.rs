@@ -236,7 +236,10 @@ fn tree(ctx: &WorldRef, parts: &[Part], root: usize) -> Vec<Link> {
     links
 }
 
+const GENERATED_JOINT: &str = "__RigBuilderJoint";
+
 struct Joint {
+    replaced: Option<String>,
     name: String,
     parent: String,
     class: &'static str,
@@ -272,14 +275,21 @@ impl Joint {
                 }
             }
         } else {
+            let mut fields = self.fields;
+            if matches!(self.class, "AnimationConstraint" | "Motor6D") {
+                fields.insert(GENERATED_JOINT.into(), Json::Bool(true));
+            }
             world::create_initialized_instance(
                 lua,
                 ctx,
                 self.class,
                 Some(&self.parent),
-                Some((&self.name, self.fields)),
+                Some((&self.name, fields)),
                 None,
             )?;
+        }
+        if let Some(id) = self.replaced {
+            world::destroy_instance(lua, ctx, &id)?;
         }
         Ok(())
     }
@@ -361,7 +371,9 @@ pub(super) fn build(
         .live_parent(humanoid)
         .filter(|p| world::is_a(ctx, p, "Model"))
         .ok_or_else(|| err("Humanoid has no character model"))?;
-    rebuild(lua, ctx, humanoid, &model, None)?;
+    crate::rust_host::humanoid_health::rebuilding(lua, humanoid, || {
+        rebuild(lua, ctx, humanoid, &model, None)
+    })?;
     Ok(MultiValue::new())
 }
 
@@ -433,9 +445,30 @@ fn rebuild(
             "Motor6D"
         };
         let old = named_child_of_class(ctx, &to.id, name, class);
+        // A rollout change can switch the joint class on a later rebuild.
+        // Leave authored joints and repurposed endpoints alone.
+        let other = if upgraded { "Motor6D" } else { "AnimationConstraint" };
+        let replaced = named_child_of_class(ctx, &to.id, name, other).filter(|id| {
+            if ctx.borrow().nodes.server_owned(id) != Some(false)
+                || world::stored_property(ctx, id, GENERATED_JOINT) != Some(Json::Bool(true))
+            {
+                return false;
+            }
+            let points_to = |key, target: &str| {
+                world::get_property(ctx, id, key).ok().and_then(|v| world::ref_id(&v))
+                    .as_deref() == Some(target)
+            };
+            if upgraded {
+                points_to("Part0", &from.id) && points_to("Part1", &to.id)
+            } else {
+                points_to("Attachment0", &a.id) && points_to("Attachment1", &b.id)
+            }
+        });
         let mut pose = compose(targets[link.parent].as_ref().unwrap(), &a.frame);
-        if let Some(j) = old {
-            pose = compose(&pose, &read_cframe_or_identity(ctx, &j, "Transform"));
+        let transform = old.as_ref().or(replaced.as_ref())
+            .map(|j| read_cframe_or_identity(ctx, j, "Transform"));
+        if let Some(transform) = &transform {
+            pose = compose(&pose, transform);
         }
         let target = compose(&pose, &inverse(&b.frame)).to_f32();
         if !target
@@ -456,7 +489,7 @@ fn rebuild(
             });
         }
         targets[link.child] = Some(target);
-        let fields = if upgraded {
+        let mut fields = if upgraded {
             Map::from_iter([
                 ("IsKinematic".into(), Json::Bool(true)),
                 ("Attachment0".into(), json!({"$ref":a.id})),
@@ -470,7 +503,13 @@ fn rebuild(
                 ("C1".into(), encode_frame(&b.frame)),
             ])
         };
+        if old.is_none() {
+            if let Some(transform) = transform {
+                fields.insert("Transform".into(), encode_frame(&transform));
+            }
+        }
         joints.push(Joint {
+            replaced,
             name: name.into(),
             parent: to.id.clone(),
             class,
