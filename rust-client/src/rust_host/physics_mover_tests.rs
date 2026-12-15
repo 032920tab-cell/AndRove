@@ -187,6 +187,58 @@ fn tilted_ballast_couples_rebound_roll_to_yaw() {
 }
 
 #[test]
+fn flat_impact_reverses_incoming_tilt_relative_to_floor() {
+    run(r#"
+        for _,rate in {-3,3} do
+            for _,pitch in {0,1} do
+                local floor,cube=body(0),body(0)
+                floor.Anchored,floor.CanCollide=true,true
+                floor.Size=v(8,2,8)
+                floor.Position=v(0,48,0)
+                floor.AssemblyAngularVelocity=v(pitch,0,0)
+                cube.CanCollide=true
+                for _,part in {floor,cube} do
+                    part.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                end
+                cube.AssemblyLinearVelocity=v(0,-15,0)
+                cube.AssemblyAngularVelocity=v(rate,0,0)
+                step()
+                near(cube.AssemblyLinearVelocity,v(0,7.5,0),"tilt lift")
+                near(cube.AssemblyAngularVelocity,v(pitch-.5*(rate-pitch),0,0),"relative tilt")
+                cube:Destroy()
+                floor:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
+fn spinning_box_keeps_yaw_while_picking_up_floor_pitch() {
+    run(r#"
+        for _,yaw in {-6,6} do
+            local floor,cube=body(0),body(0)
+            floor.Anchored,floor.CanCollide=true,true
+            floor.Size=v(8,2,8)
+            floor.Position=v(0,48,0)
+            floor.AssemblyAngularVelocity=v(0,0,3)
+            cube.CanCollide=true
+            cube.CFrame=CFrame.new(0,50.125,0)*CFrame.Angles(0,.37,0)
+            for _,part in {floor,cube} do
+                part.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+            end
+            cube.AssemblyLinearVelocity=v(0,-15,0)
+            cube.AssemblyAngularVelocity=v(0,yaw,0)
+            step()
+            -- Frictionless normal impulses cannot change yaw.
+            near(cube.AssemblyLinearVelocity,v(0,7.5,0),"spinning lift")
+            near(cube.AssemblyAngularVelocity,v(0,yaw,4.5),"spinning pitch")
+            cube:Destroy()
+            floor:Destroy()
+        end
+    "#)
+}
+
+#[test]
 fn pitching_floor_transfers_normal_speed_across_the_contact_face() {
     run(r#"
         for _,angle in {0,.42} do

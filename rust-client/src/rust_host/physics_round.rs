@@ -1735,6 +1735,8 @@ pub(super) fn box_support(
     // alone cannot tell us where tangential impulses are allowed.
     let mut contacts: Vec<([f64; 3], f64, [f64; 3])> = Vec::new();
     let mut support_frame = body.rot;
+    let spinning = body.ang_vel != [0.; 3];
+    let tilting = body.ang_vel[0] != 0. || body.ang_vel[2] != 0.;
     let mut height: f64 = 0.;
     for (member, index, area) in patches {
         let floor = colliders.get(index);
@@ -1757,14 +1759,14 @@ pub(super) fn box_support(
         // not at the center. Give each patch its own normal target.
         // Compute separation relative to this belt, then return to
         // world space. The anchored geometry itself never recedes.
-        let separation = |speed: f64| {
-            let approach = (load + speed).max(0.);
+        let separation = |speed: f64, incoming_spin: f64| {
+            let approach = (load + speed - incoming_spin).max(0.);
             (speed + approach * contact_restitution(approach, bounce)).max(0.)
         };
-        let rebound = separation(belt[1]);
+        let rebound = separation(belt[1], 0.);
         // Frictionless patches cannot transmit belt translation or yaw.
         let moving = mu > 0. && (belt[0] != 0. || belt[2] != 0. || motion.angular != [0.; 3]);
-        let targeted = pitching || moving || rebound > 0.;
+        let targeted = tilting || pitching || moving || rebound > 0.;
         if let Some(previous) = friction {
             if (previous != mu || targeted) && contacts.is_empty() {
                 contacts.extend(points.iter().map(|&p| (p, previous, [0.; 3])));
@@ -1780,7 +1782,10 @@ pub(super) fn box_support(
             contacts.extend(points[start..].iter().map(|&p| {
                 let velocity = if moving || pitching { motion.at(add3(origin, p)) } else { [0.; 3] };
                 let mut target = if moving { velocity } else { [0.; 3] };
-                target[1] = if pitching { separation(velocity[1]) } else { rebound };
+                target[1] = if pitching || tilting {
+                    let speed = if pitching { velocity[1] } else { belt[1] };
+                    separation(speed, cross3(body.ang_vel, p)[1])
+                } else { rebound };
                 (p, mu, target)
             }));
         }
@@ -1793,7 +1798,10 @@ pub(super) fn box_support(
     let balanced = boundary.windows(2).all(|pair| cross3(pair[0], pair[1])[1] <= 0.);
     let split_rebound = contacts.first().is_some_and(|first|
         contacts.iter().any(|c| c.2[1] != first.2[1]));
-    if !split_rebound && balanced {
+    // Equal targets can still require unequal impulses to arrest tilt.
+    // Pure yaw on a uniform patch uses the shared spin braking budget.
+    if spinning && !tilting && !split_rebound { return None; }
+    if !tilting && !split_rebound && balanced {
         if travel != [0.; 3] || contacts.iter().any(|c| c.2 != [0.; 3]) { return None; }
         body.lin_vel[1] = 0.;
         return Some(Support::Pivot);
@@ -1817,7 +1825,7 @@ pub(super) fn box_support(
         // Mirror pairs carry equal loads in a planar impact. Solving
         // their resultant at the midline prevents iteration order from
         // assigning unequal friction torques to opposite ends of a rail.
-        if balanced && contacts.len() <= 32 {
+        if balanced && !spinning && contacts.len() <= 32 {
             // Only faces touching the floor define the support frame.
             // A planar response also requires the normal
             // to be a principal axis of the whole assembly's inertia.
@@ -1895,7 +1903,7 @@ fn vertex_ledge(
         vertices.push(Vertex { mu, surface, arm, spin, normal_gain, tangent_gain, impulse: [0.; 3] });
     }
     let mut linear = [travel[0], -load, travel[2]];
-    let mut angular = [0.; 3];
+    let mut angular = body.ang_vel;
     for _ in 0..64 {
         let mut largest = 0_f64;
         for v in &mut vertices {
@@ -1968,12 +1976,12 @@ fn sliding_ledge(
     false
 }
 
-fn vertical_box_support(
+pub(super) fn vertical_box_support(
     ctx: &world::WorldRef, body: &mut SimulatedAssembly, colliders: Colliders<'_>,
     surfaces: &[SurfaceProps], first: Patch, ties: &[Patch],
 ) -> Option<Support> {
     let vy = body.lin_vel[1];
-    if vy >= 0. || body.ang_vel != [0.; 3]
+    if vy >= 0.
         || first.2.area <= 0. || first.2.normal[1] < 1. - 1e-12
     { return None; }
     let resolved = if body.compound() {
@@ -1987,7 +1995,7 @@ fn vertical_box_support(
         if body.shape != 1 { return None; }
         // Only skip a fully supported face when we know which local
         // dimension is vertical. Sideways boxes can rest on X or Z.
-        if ties.is_empty() {
+        if ties.is_empty() && body.ang_vel[0] == 0. && body.ang_vel[2] == 0. {
             let Some(k) = body.rot[3..6].iter().position(|y| y.abs() > 1. - 1e-12) else {
                 return None;
             };

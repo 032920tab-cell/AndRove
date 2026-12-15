@@ -595,6 +595,11 @@ impl Wall {
             }
         }
         body.ensure_inertia(ctx);
+        if round::vertical_box_support(
+            ctx, body, colliders, surfaces, (self.member, self.collider, self.face), &self.tied,
+        ).is_some() {
+            return;
+        }
         round::fixed_impulse(
             ctx,
             body,
