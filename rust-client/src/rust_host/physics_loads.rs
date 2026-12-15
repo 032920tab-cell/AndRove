@@ -3,6 +3,12 @@ use super::*;
 
 pub(super) type Readings = [(Arc<str>, Sample)];
 
+// Only published readings need an owner, not every substep's scratch slot.
+pub(super) struct Reading {
+    pub root: Arc<str>,
+    pub sample: Sample,
+}
+
 #[derive(Default)]
 pub(super) struct Sample {
     pub applied: bool,
@@ -113,11 +119,12 @@ fn read(
     let value = st
         .loads
         .get(id)
+        .filter(|reading| in_world_root(&ctx.borrow(), id, &reading.root))
+        .map(|reading| &reading.sample)
         .filter(|s| {
             st.world_uid == ctx.borrow().uid
                 && (!second || s.reaction)
                 && read_bool(ctx, id, "Enabled") != Some(false)
-                && joint_graph::world_root(ctx, id).is_some()
         })
         .map_or([0.; 3], |s| match (torque, second) {
             (true, true) => s.other_torque,

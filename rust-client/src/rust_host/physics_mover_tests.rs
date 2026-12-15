@@ -4388,6 +4388,44 @@ fn welded_supports_wake_free_animation_and_distance_loads_in_both_orders() {
 }
 
 #[test]
+fn applied_loads_belong_to_the_world_that_stepped_the_rig() {
+    run(r#"
+        local outer=Instance.new("WorldModel",workspace)
+        local inner=Instance.new("WorldModel",outer)
+        local rig=Instance.new("Model",workspace)
+        p.Parent=rig
+        local force=Instance.new("VectorForce",p)
+        force.Attachment0=a
+        force.RelativeTo=Enum.ActuatorRelativeTo.World
+        force.Force=v(25,0,0)
+        local torque=Instance.new("Torque",p)
+        torque.Attachment0=a
+        torque.RelativeTo=Enum.ActuatorRelativeTo.World
+        torque.Torque=v(0,1,0)
+        local servo=Instance.new("BodyPosition",p)
+        servo.MaxForce=v(0,20,0)
+        servo.Position=v(0,200,0)
+        local function check(scale)
+            near(force:GetDebugAppliedForce(0),v(25*scale,0,0),"force")
+            near(torque:GetDebugAppliedTorque(0),v(0,scale,0),"torque")
+            near(servo:GetLastForce(),v(0,20*scale,0),"servo")
+        end
+        step()
+        check(1)
+        for _,root in {outer,inner,workspace} do
+            rig.Parent=root
+            check(0)
+            root:StepPhysics(1/60)
+            check(1)
+            rig.Parent=Instance.new("Folder",root)
+            check(1)
+        end
+        rig.Parent=nil
+        check(0)
+    "#);
+}
+
+#[test]
 fn idle_welds_clear_applied_loads_without_erasing_preview_or_arrival_state() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

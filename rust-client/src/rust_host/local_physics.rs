@@ -202,7 +202,7 @@ struct HumanoidController {
 #[derive(Default)]
 struct LocalPhysicsState {
     positions: HashMap<String, position::Record>,
-    loads: HashMap<Arc<str>, loads::Sample>,
+    loads: HashMap<Arc<str>, loads::Reading>,
     workspace_time: f64,
     full_gravity_enabled: bool,
     world_uid: u64,
@@ -2171,11 +2171,10 @@ impl WakePins {
     // support when the other endpoint is still a free (sleeping) body.
     fn retire_fixed_loads(&mut self, ctx: &world::WorldRef, root: &str, state: &mut LocalPhysicsState) {
         let w = ctx.borrow();
-        state.loads.retain(|id, _| {
+        state.loads.retain(|id, reading| {
             if !w.nodes.is_live(id) { return false; }
-            if !in_world_root(&w, id, root) {
-                return joint_graph::world_root(ctx, id).is_some();
-            }
+            if !in_world_root(&w, id, &reading.root) { return false; }
+            if reading.root.as_ref() != root { return true; }
             if read_bool(ctx, id, "Enabled") == Some(false) { return false; }
             let endpoint = |key| {
                 read_ref(ctx, id, key)
@@ -4657,11 +4656,17 @@ fn run_simulation(
     }
 
     // Evaluate `.Touched` and `.TouchEnded` signals for active assemblies & tracked overlaps.
-    if !readings.is_empty() {
-        state_rc.borrow_mut().loads.extend(readings.into_iter().filter(|(_, s)| s.applied));
-    }
-    if has_positions || !state_rc.borrow().positions.is_empty() {
-        position::publish(lua, ctx, state_rc, &assemblies)?;
+    if !readings.is_empty() || has_positions || !state_rc.borrow().positions.is_empty() {
+        let root = ctx.borrow().nodes.shared_id(world_root_id);
+        if let Some(root) = root {
+            if !readings.is_empty() {
+                state_rc.borrow_mut().loads.extend(readings.into_iter().filter(|(_, s)| s.applied)
+                    .map(|(id, sample)| (id, loads::Reading { root: root.clone(), sample })));
+            }
+            if has_positions || !state_rc.borrow().positions.is_empty() {
+                position::publish(lua, ctx, state_rc, &assemblies, &root)?;
+            }
+        }
     }
     if let Some(frame) = blocks.summaries.take() {
         frame.flush(lua)?;
@@ -6736,7 +6741,7 @@ pub(crate) fn storage_bytes(lua: &Lua, ctx: &world::WorldRef) -> (usize, usize) 
     let Ok(st) = state.0.try_borrow() else { return (0, 0) };
     if st.world_uid != ctx.borrow().uid { return (0, 0); }
     let mut parts = st.positions.capacity() * size_of::<(String, position::Record)>()
-        + st.loads.capacity() * size_of::<(Arc<str>, loads::Sample)>()
+        + st.loads.capacity() * size_of::<(Arc<str>, loads::Reading)>()
         + st.sleeping.capacity() * size_of::<(String, SleepingBody)>();
     if let Some(scan) = &st.scan {
         parts += scan.parts.capacity() * size_of::<Arc<str>>()
