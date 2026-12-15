@@ -186,13 +186,53 @@ impl HeldOut {
     }
 }
 
+// Application payload bytes only: the transport's per-connection UDP
+// counters cannot attribute shared overhead to a particular subsystem.
+#[derive(Default)]
+struct PhysicsTraffic {
+    received: u64,
+    sent: u64,
+    meter: crate::live_runtime::DataRateMeter,
+}
+
+impl PhysicsTraffic {
+    fn receive(&mut self, app: u8, payload: &[u8]) {
+        if app == 4 && matches!(crate::net_inspector::payload_id(payload), 133 | 134 | 189 | 231) {
+            self.received = self.received.saturating_add(payload.len() as u64);
+        }
+    }
+
+    fn sent(&mut self, bytes: usize) {
+        self.sent = self.sent.saturating_add(bytes as u64);
+    }
+
+    fn publish(&mut self, now: Instant, runtime: &crate::live_runtime::SessionRtt) {
+        if let Some((rx, tx)) = self.meter.sample(now, self.received, self.sent) {
+            runtime.observe_physics_rates(rx, tx);
+        }
+    }
+}
+
+impl HeldOut {
+    fn physics_bytes(&self) -> usize {
+        match self {
+            Self::Reliable { application: 4, channel: 7, .. }
+            | Self::Datagram { wire: physics_sender::WIRE_ID, .. }
+            | Self::Tracked { wire: crate::isr_sender::WIRE_ID, .. } => self.size(),
+            _ => 0,
+        }
+    }
+}
+
 async fn send_held(
     item: HeldOut,
     sender: &ReliableSender,
     connection: &Connection,
     delivery: &rove_client_core::transport::delivery::DatagramDelivery,
     ping_writer: &mut PingWriter,
+    traffic: &mut PhysicsTraffic,
 ) -> Result<(), &'static str> {
+    let bytes = item.physics_bytes();
     match item {
         HeldOut::Reliable { application, channel, payload } => sender
             .send(application, channel, &payload)
@@ -205,7 +245,9 @@ async fn send_held(
             rove_client_core::transport::delivery::send_tracked(connection, delivery, wire, sequence, &payload, step)
         }
         HeldOut::Unreliable { payload } => ping_writer.send_unreliable(sender, connection, &payload).await,
-    }
+    }?;
+    traffic.sent(bytes);
+    Ok(())
 }
 
 /// What the send loop does with one controllable outgoing message: drop it
@@ -4543,6 +4585,7 @@ pub fn run_with_options(
         let mut send_error: Option<String>=None;
         let mut dashboard_at=Instant::now();
         let mut data_rates=crate::live_runtime::DataRateMeter::default();
+        let mut physics_traffic=PhysicsTraffic::default();
         let mut transport_ping_at=Instant::now();
         let mut ram_budget=crate::memory_budget::GrowingMemoryBudget::default();
         let mut ram_sample_at=Instant::now();
@@ -4606,7 +4649,7 @@ pub fn run_with_options(
                             let due=held_out.due(Instant::now(),crate::net_inspector::hold_policy());
                             if !due.is_empty() {
                                 let count=due.len() as u64;
-                                for item in due { send_held(item,&sender,&connection,&delivery,&mut ping_writer).await?; }
+                                for item in due { send_held(item,&sender,&connection,&delivery,&mut ping_writer,&mut physics_traffic).await?; }
                                 crate::net_inspector::note_released(count);
                                 crate::net_inspector::set_hold_queue(held_out.len(),held_out.bytes());
                             }
@@ -4634,7 +4677,9 @@ pub fn run_with_options(
                         }
                         if let Some(runtime)=&runtime_rtt {
                             let stats=connection.quic_connection().stats();
-                            if let Some((receive,send))=data_rates.sample(Instant::now(),stats.udp_rx.bytes,stats.udp_tx.bytes) {
+                            let now=Instant::now();
+                            physics_traffic.publish(now,runtime);
+                            if let Some((receive,send))=data_rates.sample(now,stats.udp_rx.bytes,stats.udp_tx.bytes) {
                                 runtime.observe_data_rates(receive,send);
                             }
                             // On this transport a Roblox client takes its ping
@@ -4727,11 +4772,12 @@ pub fn run_with_options(
                                     crate::net_inspector::format_value(&json!({"$vector3":frame.position}),&|_| None,false)));
                                 if held {
                                     for item in hold_message(&mut held_out,HeldOut::Datagram{wire:physics_sender::WIRE_ID,sequence:physics_sequence,payload}) {
-                                        send_held(item,&sender,&connection,&delivery,&mut ping_writer).await?;
+                                        send_held(item,&sender,&connection,&delivery,&mut ping_writer,&mut physics_traffic).await?;
                                     }
                                 } else {
                                     send_unreliable(&connection,physics_sender::WIRE_ID,physics_sequence,&payload)
                                         .map_err(|_| "physics-send-failed")?;
+                                    physics_traffic.sent(payload.len());
                                 }
                                 physics_send_returns+=1;
                             }
@@ -4750,7 +4796,7 @@ pub fn run_with_options(
                             record_out(&payload,category,held.then_some(crate::net_inspector::Action::Held),|| "Character touch transitions".into());
                             if held {
                                 for item in hold_message(&mut held_out,HeldOut::Reliable{application:4,channel:7,payload}) {
-                                    send_held(item,&sender,&connection,&delivery,&mut ping_writer).await?;
+                                    send_held(item,&sender,&connection,&delivery,&mut ping_writer,&mut physics_traffic).await?;
                                 }
                             } else {
                                 sender.send(4,7,&payload).await.map_err(|_|"character-contact-send-failed")?;
@@ -4816,7 +4862,7 @@ pub fn run_with_options(
                                 record_out(&payload,category,held.then_some(crate::net_inspector::Action::Held),|| format!("Input frame ({} frames)",frames.len()));
                                 if held {
                                     for item in hold_message(&mut held_out,HeldOut::Datagram{wire:crate::input_sender::WIRE_ID,sequence:input_sequence,payload}) {
-                                        send_held(item,&sender,&connection,&delivery,&mut ping_writer).await?;
+                                        send_held(item,&sender,&connection,&delivery,&mut ping_writer,&mut physics_traffic).await?;
                                     }
                                 } else {
                                     send_unreliable(&connection,crate::input_sender::WIRE_ID,input_sequence,&payload)
@@ -4879,11 +4925,12 @@ pub fn run_with_options(
                                 record_out(&payload,category,held.then_some(crate::net_inspector::Action::Held),|| format!("Owned-part physics ({} parts)",batch.len()));
                                 if held {
                                     for item in hold_message(&mut held_out,HeldOut::Tracked{wire:crate::isr_sender::WIRE_ID,sequence,payload,step}) {
-                                        send_held(item,&sender,&connection,&delivery,&mut ping_writer).await?;
+                                        send_held(item,&sender,&connection,&delivery,&mut ping_writer,&mut physics_traffic).await?;
                                     }
                                 } else {
                                     rove_client_core::transport::delivery::send_tracked(&connection,&delivery,
                                         crate::isr_sender::WIRE_ID,sequence,&payload,step)?;
+                                    physics_traffic.sent(payload.len());
                                 }
                                 owned_part_packets_sent=sequence;owned_part_records_sent+=batch.len() as u64;
                             }
@@ -4892,10 +4939,11 @@ pub fn run_with_options(
                                 record_out(&payload,category,held.then_some(crate::net_inspector::Action::Held),|| "Owned-part touch transitions".into());
                                 if held {
                                     for item in hold_message(&mut held_out,HeldOut::Reliable{application:4,channel:7,payload}) {
-                                        send_held(item,&sender,&connection,&delivery,&mut ping_writer).await?;
+                                        send_held(item,&sender,&connection,&delivery,&mut ping_writer,&mut physics_traffic).await?;
                                     }
                                 } else {
                                     sender.send(4,7,&payload).await.map_err(|_|"physics-contact-send-failed")?;
+                                    physics_traffic.sent(payload.len());
                                 }
                                 physics_contacts_sent+=1;
                             }
@@ -4923,14 +4971,16 @@ pub fn run_with_options(
                                 };
                                 if held {
                                     for item in hold_message(&mut held_out,item) {
-                                        send_held(item,&sender,&connection,&delivery,&mut ping_writer).await?;
+                                        send_held(item,&sender,&connection,&delivery,&mut ping_writer,&mut physics_traffic).await?;
                                     }
                                 } else {
+                                    let bytes=item.physics_bytes();
                                     match item {
                                         HeldOut::Reliable{channel,payload,..} => sender.send(4,channel,&payload).await.map_err(|_| "remote-rpc-send-failed")?,
                                         HeldOut::Unreliable{payload} => ping_writer.send_unreliable(&sender,&connection,&payload).await?,
                                         _ => return Err("remote-rpc-channel-invalid"),
                                     }
+                                    physics_traffic.sent(bytes);
                                 }
                                 match packet.kind {
                                     RpcOutboundKind::ClientReply => remote_client_replies_sent+=1,
@@ -4949,6 +4999,9 @@ pub fn run_with_options(
                     }
                     message=network_rx.recv(), if pending_world.is_none() => {
                         let message=message.ok_or("network-receiver-stopped")?;
+                        if message.channel!=CONTROL_CHANNEL {
+                            physics_traffic.receive(message.application,&message.payload);
+                        }
                         ping_telemetry.observe_packet(message.application,&message.payload);
                         if message.application==4 && message.payload.first()==Some(&0x1b) && message.payload.len()>=18 {
                             ping_telemetry.observe_packet(4,&message.payload[17..]);
@@ -4991,6 +5044,7 @@ pub fn run_with_options(
                         let Some(&(app,channel))=channels.get(&datagram.wire_id) else {unknown_datagrams+=1;continue;};
                         *unreliable_channels_received.entry(format!("{app}:{channel}")).or_default()+=1;
                         ping_telemetry.observe_packet(app,&datagram.payload);
+                        physics_traffic.receive(app,&datagram.payload);
                         if app==4 && datagram.payload.first()==Some(&0x1b) && datagram.payload.len()>=18 {
                             ping_telemetry.observe_packet(4,&datagram.payload[17..]);
                         }
@@ -5177,6 +5231,34 @@ fn parse_application_close(payload: &[u8], application: u8) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn physics_traffic_measures_only_physics_payloads() {
+        let mut meter = PhysicsTraffic::default();
+        let start = Instant::now();
+        assert_eq!(meter.meter.sample(start, 0, 0), None);
+        meter.receive(4, &[133; 500]);
+        meter.receive(4, &[134; 100]);
+        let mut wrapped = [0; 400];
+        wrapped[0] = 27;
+        wrapped[17] = 231;
+        meter.receive(4, &wrapped);
+        meter.receive(6, &wrapped);
+        meter.receive(4, &[129; 1024]);
+        let packets = [
+            HeldOut::Datagram { wire: physics_sender::WIRE_ID, sequence: 1, payload: vec![0; 200] },
+            HeldOut::Tracked { wire: crate::isr_sender::WIRE_ID, sequence: 2, step: 1, payload: vec![0; 250] },
+            HeldOut::Reliable { application: 4, channel: 7, payload: vec![0; 50] },
+            HeldOut::Datagram { wire: crate::input_sender::WIRE_ID, sequence: 1, payload: vec![0; 100] },
+            HeldOut::Unreliable { payload: vec![0; 100] },
+        ];
+        assert_eq!(meter.sent, 0);
+        for item in packets {
+            meter.sent(item.physics_bytes());
+        }
+        assert_eq!(meter.meter.sample(start + Duration::from_secs(1), meter.received, meter.sent), Some((1., 0.5)));
+        assert_eq!(meter.meter.sample(start + Duration::from_secs(2), meter.received, meter.sent), Some((0.5, 0.25)));
+    }
+
     fn owned_world() -> ReceivedWorld {
         use rove_client_core::schema::{ClassDesc, PropertyDesc, Schema};
         let schema = Schema {

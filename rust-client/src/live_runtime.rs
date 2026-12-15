@@ -1276,11 +1276,10 @@ impl PhysicsFeedbackQueue {
 /// means no measurement; cloning shares the current session, while a fresh
 /// default starts unknown.
 #[derive(Clone)]
-pub(crate) struct SessionRtt(Arc<[AtomicU64; 3]>);
+pub(crate) struct SessionRtt(Arc<[AtomicU64; 5]>);
 impl Default for SessionRtt {
     fn default() -> Self {
-        let unknown = || AtomicU64::new(f64::NAN.to_bits());
-        Self(Arc::new([unknown(), unknown(), unknown()]))
+        Self(Arc::new(std::array::from_fn(|_| AtomicU64::new(f64::NAN.to_bits()))))
     }
 }
 impl SessionRtt {
@@ -1298,6 +1297,12 @@ impl SessionRtt {
             }
         }
     }
+    pub(crate) fn observe_physics_rates(&self, receive: f64, send: f64) {
+        if receive.is_finite() && send.is_finite() && receive >= 0. && send >= 0. {
+            self.0[3].store(receive.to_bits(), Ordering::Relaxed);
+            self.0[4].store(send.to_bits(), Ordering::Relaxed);
+        }
+    }
     fn statistics(&self) -> Option<Value> {
         let read = |slot: usize| {
             Some(f64::from_bits(self.0[slot].load(Ordering::Relaxed))).filter(|value| value.is_finite())
@@ -1310,6 +1315,10 @@ impl SessionRtt {
         if let (Some(receive), Some(send)) = (read(1), read(2)) {
             stats.insert("data_receive_kbps".into(), json!(receive));
             stats.insert("data_send_kbps".into(), json!(send));
+        }
+        if let (Some(receive), Some(send)) = (read(3), read(4)) {
+            stats.insert("physics_receive_kbps".into(), json!(receive));
+            stats.insert("physics_send_kbps".into(), json!(send));
         }
         (!stats.is_empty()).then_some(Value::Object(stats))
     }
@@ -3084,6 +3093,24 @@ mod tests {
         }
         assert!(other_session.statistics().is_none());
         assert_eq!(sample.clone().statistics(),sample.statistics());
+    }
+
+    #[test]
+    fn physics_rates_reach_luau_independently_of_transport_totals() {
+        use super::*;
+        let sample = SessionRtt::default();
+        let mut vm = Runtime::new(json!({"version":1,"sequence":0,"nodes":[],"services":{}}),32).unwrap();
+        let read = "local s=stats() return s.PhysicsReceiveKbps,s.PhysicsSendKbps,s.DataReceiveKbps,s.DataSendKbps";
+        assert_eq!(vm.execute_control(read.into(),100).unwrap()["values"], json!([0.,0.,0.,0.]));
+        sample.observe_data_rates(80., 12.);
+        for (rx, tx) in [(10.5, 1.75), (5.25, 0.875), (0., 0.)] {
+            sample.observe_physics_rates(rx, tx);
+            sample.observe_physics_rates(f64::NAN, -1.);
+            let delta = json!({"version":1,"delta":true,"sequence":0,"actions":[],"session_stats":sample.statistics().unwrap()});
+            successful(&vm.call(json!({"op":"update","timeout_ms":100,"delta":delta})).unwrap()).unwrap();
+            assert_eq!(vm.execute_control(read.into(),100).unwrap()["values"], json!([rx,tx,80.,12.]));
+        }
+        assert!(SessionRtt::default().statistics().is_none());
     }
 
     #[test]

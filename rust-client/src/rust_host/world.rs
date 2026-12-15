@@ -4626,11 +4626,13 @@ fn get_property_from_entry(
 /// server id and owner (DataModel). None leaves the ordinary lookup in charge.
 fn session_property(world: &World, class_name: &str, key: &str) -> Option<Json> {
     match (class_name, key) {
-        ("Stats", "DataReceiveKbps" | "DataSendKbps") => {
-            let field = if key == "DataReceiveKbps" {
-                "data_receive_kbps"
-            } else {
-                "data_send_kbps"
+        ("Stats", key) => {
+            let field = match key {
+                "DataReceiveKbps" => "data_receive_kbps",
+                "DataSendKbps" => "data_send_kbps",
+                "PhysicsReceiveKbps" => "physics_receive_kbps",
+                "PhysicsSendKbps" => "physics_send_kbps",
+                _ => return None,
             };
             world
                 .snapshot
