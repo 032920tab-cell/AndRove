@@ -300,6 +300,41 @@ M.GetFavorite=M.GetFavoriteAsync
 M.GetInventory=M.GetInventoryAsync
 M.GetOutfits=M.GetOutfitsAsync
 
+function M.GetCharacterAppearanceAsync(players,id)
+    if typeof(id)~="User" then positive(id) end
+    local info=players:GetCharacterAppearanceInfoAsync(id)
+    assert(type(info.assets)=="table","Appearance assets unavailable")
+    local insert=game:GetService("InsertService")
+    local model=Instance.new("Model")
+    local wrapper
+    local ok,reason=pcall(function()
+        for _,asset in ipairs(info.assets) do
+            local kind=asset.assetType
+            if kind=="Gear" or kind==19 or asset.assetTypeId==19
+                or (type(kind)=="table" and (kind.id==19 or kind.name=="Gear")) then
+                continue
+            end
+            -- LoadAsset clones an admitted, script-free template into a
+            -- temporary Model. Transfer the clone, never the host original.
+            wrapper=insert:LoadAsset(positive(asset.id))
+            for _,child in wrapper:GetChildren() do
+                if not child:IsA("BackpackItem") then child.Parent=model end
+            end
+            wrapper:Destroy()
+            wrapper=nil
+        end
+        for _,child in model:GetDescendants() do
+            if child:IsA("BackpackItem") then child:Destroy() end
+        end
+    end)
+    if not ok then
+        if wrapper then wrapper:Destroy() end
+        model:Destroy()
+        error(reason,2)
+    end
+    return model
+end
+
 function M.CreateHumanoidModelFromUserIdAsync(players,id)
     assert(typeof(players)=="Instance" and players:IsA("Players"),"Expected Players")
     if typeof(id)~="User" then positive(id) end

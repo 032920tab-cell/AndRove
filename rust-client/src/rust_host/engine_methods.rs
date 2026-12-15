@@ -392,6 +392,7 @@ pub(super) fn install(ctx: &WorldRef) {
             ("AssetService", &["GetAssetIdsForPackage", "GetAssetIdsForPackageAsync"]),
         ],
     );
+    world::register_class_keyed_getter(ctx, "Players", "GetCharacterAppearanceAsync", catalog);
     world::register_class_keyed_getter(ctx, "Players", "CreateHumanoidModelFromUserId", catalog);
     world::register_class_keyed_getter(
         ctx,

@@ -694,6 +694,48 @@ fn layers_blend_with_color_coverage_and_opaque_contents_are_snapshots() -> Resul
 }
 
 #[test]
+fn appearance_model_clones_worn_assets_without_gear_or_character_rig() -> Result<()> {
+    let (lua, w) = setup()?;
+    lua.load(r#"
+        shirt=Instance.new("Shirt")
+        hat=Instance.new("Accessory")
+        hat.Name="Cap"
+        Instance.new("Part",hat).Name="Handle"
+        tool=Instance.new("Tool")
+    "#).exec()?;
+    let node = |name: &str| {
+        super::world::instance_id(&lua.globals().get::<mlua::Value>(name).unwrap()).unwrap()
+    };
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({
+        "appearance":{
+            "10":{"assets":[{"id":2,"assetType":{"id":11}},{"id":3,"assetType":{"id":19}},
+                            {"id":4,"assetType":{"name":"Gear"}},{"id":5,"assetType":{"id":8}},
+                            {"id":6,"assetType":{"id":8}}]},
+            "11":{"assets":[]},
+            "12":{"assets":[{"id":2},{"id":99}]},
+            "13":{"userId":15,"assets":[]}
+        },
+        "modelAssets":{"2":{"$ref":node("shirt")},"6":{"$ref":node("tool")}},
+        "assetVersions":{"5":123},"modelVersions":{"123":{"$ref":node("hat")}}
+    });
+    lua.load(r#"
+        local p=game.Players
+        local m=p:GetCharacterAppearanceAsync(10)
+        assert(m:IsA("Model") and not m.Parent and #m:GetChildren()==2)
+        local worn=m:FindFirstChildOfClass("Shirt")
+        assert(worn and worn~=shirt and m.Cap.Handle~=hat.Handle and not m:FindFirstChildOfClass("Tool"))
+        m.Cap.Handle.Name="Changed"
+        m:Destroy()
+        assert(p:GetCharacterAppearanceAsync(User.fromId(10)).Cap.Handle.Name=="Handle")
+        assert(#p:GetCharacterAppearanceAsync(11):GetChildren()==0)
+        for _,id in {0,12,13} do assert(not pcall(p.GetCharacterAppearanceAsync,p,id)) end
+        Instance.new("ModuleScript",hat)
+        assert(not pcall(p.GetCharacterAppearanceAsync,p,10))
+        assert(not shirt.Parent and not hat.Parent and not tool.Parent)
+    "#).exec()
+}
+
+#[test]
 fn latest_asset_templates_use_version_ids_and_preserve_explicit_denials() -> Result<()> {
     let (lua, w) = setup()?;
     lua.load(r#"
