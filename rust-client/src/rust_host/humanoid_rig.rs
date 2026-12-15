@@ -354,7 +354,7 @@ pub(super) fn replace(
         == Some(&old);
     let swap = Swap { old, new, primary };
     crate::rust_host::humanoid_health::rebuilding(lua, humanoid, || {
-        rebuild(lua, ctx, humanoid, &model, Some(&swap))
+        rebuild(lua, ctx, humanoid, &model, Some(&swap), None)
     })?;
     answer(true)
 }
@@ -372,9 +372,26 @@ pub(super) fn build(
         .filter(|p| world::is_a(ctx, p, "Model"))
         .ok_or_else(|| err("Humanoid has no character model"))?;
     crate::rust_host::humanoid_health::rebuilding(lua, humanoid, || {
-        rebuild(lua, ctx, humanoid, &model, None)
+        rebuild(lua, ctx, humanoid, &model, None, None)
     })?;
     Ok(MultiValue::new())
+}
+
+pub(in crate::rust_host) fn rebuild_appearance(
+    lua: &Lua,
+    ctx: &WorldRef,
+    humanoid: &str,
+    poses: mlua::Table,
+) -> Result<()> {
+    let model = ctx.borrow().nodes.live_parent(humanoid)
+        .ok_or_else(|| err("Humanoid has no character model"))?;
+    let mut offsets = HashMap::new();
+    for pair in poses.pairs::<mlua::Value, mlua::Table>() {
+        let (part, row) = pair?;
+        let id = world::instance_id_in(&part, ctx).ok_or_else(|| err("invalid replacement"))?;
+        offsets.insert(id, (row.raw_get::<String>(1)?, super::cframe_arg(&row.raw_get(2)?)?));
+    }
+    rebuild(lua, ctx, humanoid, &model, None, Some(&offsets))
 }
 
 fn rebuild(
@@ -383,6 +400,7 @@ fn rebuild(
     humanoid: &str,
     model: &str,
     swap: Option<&Swap>,
+    offsets: Option<&HashMap<String, (String, CFrameValue)>>,
 ) -> Result<()> {
     let root = world::ref_id(&world::get_property(ctx, humanoid, "RootPart")?)
         .or_else(|| swap.map(|s| s.old.clone()))
@@ -485,7 +503,10 @@ fn rebuild(
             })
         });
         let transform = old.as_ref().or(replaced.as_ref()).or(source.as_ref())
-            .map(|j| read_cframe_or_identity(ctx, j, "Transform"));
+            .map(|j| read_cframe_or_identity(ctx, j, "Transform"))
+            .or_else(|| offsets?.get(&to.id)
+                .filter(|(joint, _)| joint == name)
+                .map(|(_, frame)| frame.clone()));
         if let Some(transform) = &transform {
             pose = compose(&pose, transform);
         }

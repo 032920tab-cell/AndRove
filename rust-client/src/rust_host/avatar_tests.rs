@@ -101,6 +101,54 @@ fn catalog_clothing_is_typed_and_bad_download_preserves_current_appearance() {
 }
 
 #[test]
+fn appearance_replacement_preserves_animated_neck_for_both_rigs() {
+    let (lua, _ctx, _queue) = setup();
+    lua.load(r#"
+        for _,kind in {Enum.HumanoidRigType.R6, Enum.HumanoidRigType.R15} do
+            local desc=Instance.new("HumanoidDescription")
+            local rig=players:CreateHumanoidModelFromDescriptionAsync(desc,kind)
+            rig.Parent=workspace
+            local h,head=rig.Humanoid,rig.Head
+            local pose=CFrame.new(0.25,0,0)*CFrame.Angles(0,0.4,0)
+            head.Neck.Transform=pose
+            local torsoName=if kind==Enum.HumanoidRigType.R6 then "Torso" else "UpperTorso"
+            local jointName=if torsoName=="Torso" then "RootJoint" else "Waist"
+            local torso=rig[torsoName]
+            local tilt=CFrame.Angles(0.25,0,0)
+            torso[jointName].Transform=tilt
+            h:BuildRigFromAttachments()
+            local target=head.CFrame
+            local custom=Instance.new("BodyPartDescription",desc)
+            custom.BodyPart=Enum.BodyPart.Head
+            local replacement=Instance.new("Part")
+            replacement.Name="Head"
+            replacement.Size=head.Size
+            custom.Instance=replacement
+            local body=Instance.new("BodyPartDescription",desc)
+            body.BodyPart=Enum.BodyPart.Torso
+            local pack=Instance.new("Folder")
+            for _,name in {"Torso","LowerTorso","UpperTorso"} do
+                if rig:FindFirstChild(name) then
+                    local part=Instance.new("Part",pack)
+                    part.Name,part.Size=name,rig[name].Size
+                end
+            end
+            body.Instance=pack
+            h:ApplyDescriptionAsync(desc)
+            assert(rig[torsoName]~=torso and rig[torsoName][jointName].Transform==tilt)
+            assert(rig.Head~=head and h.Health>0)
+            assert(rig.Head.Neck.Transform==pose,"lost neck pose "..kind.Name)
+            assert(rig.Head.CFrame==target,"head moved "..kind.Name)
+            custom:Destroy()
+            body:Destroy()
+            h:ApplyDescriptionResetAsync(desc)
+            assert(rig[torsoName][jointName].Transform==tilt)
+            assert(rig.Head.Neck.Transform==pose and rig.Head.CFrame==target,"reset "..kind.Name)
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn custom_heads_select_rig_variant_and_failed_replacements_preserve_appearance() {
     let (lua, _ctx, _) = setup();
     lua.load(r#"

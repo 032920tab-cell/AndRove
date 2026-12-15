@@ -146,6 +146,13 @@ fn load(lua: &Lua, ctx: &WorldRef) -> mlua::Result<mlua::Table> {
             Ok(owner == source
                 || ctx.borrow().nodes.live_parent(&owner).as_deref() == Some(source.as_str()))
         })?;
+    let world = current.clone();
+    let rebuild_appearance = lua.create_function(move |lua, (h, poses): (Value, mlua::Table)| {
+        let ctx = world()?;
+        let id = world::instance_id_in(&h, &ctx)
+            .ok_or_else(|| mlua::Error::runtime("invalid Humanoid"))?;
+        super::movement::rebuild_appearance(lua, &ctx, &id, poses)
+    })?;
     let replace_parts = lua.create_function(
         move |lua,
               (apply, model, h, plan, creating, reset): (
@@ -173,6 +180,7 @@ fn load(lua: &Lua, ctx: &WorldRef) -> mlua::Result<mlua::Table> {
         accessory_owner,
         emote_track,
         replace_parts,
+        rebuild_appearance,
     ))
 }
 fn getter(lua: &Lua, ctx: &WorldRef, _: &str, name: &str) -> mlua::Result<Option<Value>> {

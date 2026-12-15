@@ -25,6 +25,7 @@ pub(crate) use owned_part_transform::discard_invalid as discard_invalid_owned_pa
 mod humanoid_walk_speed;
 #[path = "humanoid_rig.rs"]
 mod humanoid_rig;
+pub(super) use humanoid_rig::rebuild_appearance;
 #[path = "humanoid_walk_target.rs"]
 mod humanoid_walk_target;
 #[path = "humanoid_move_observation.rs"]

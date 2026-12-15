@@ -1,5 +1,5 @@
 -- Local avatar assembly. This module is only built on the first method read.
-return function(fetch, finished, copyDescription, animationReady, setMesh, accessoryOwner, emoteTrack, replaceParts)
+return function(fetch, finished, copyDescription, animationReady, setMesh, accessoryOwner, emoteTrack, replaceParts, rebuildAppearance)
 local M = {}
 local V, CF = Vector3.new, CFrame.new
 local function assertInstance(obj, class)
@@ -312,6 +312,27 @@ local function rigParts(model,h,plan,creating,reset)
         model.PrimaryPart=root
     end
     local edited=creating
+    -- Capture before destroying any parent: a torso and its head can both
+    -- be replaced in one appearance update.
+    local poses
+    if not creating then
+        for _,def in spec do
+            local replacement=plan.body[def[1]]
+            if not replacement then continue end
+            local old=model:FindFirstChild(def[1])
+            if not old then continue end
+            local parent=model:FindFirstChild(def[4])
+            if not parent then continue end
+            for _,joint in old:GetChildren() do
+                if joint.Name==def[5] and (joint:IsA("Motor6D") or joint:IsA("AnimationConstraint"))
+                    and joint.Part0==parent and joint.Part1==old then
+                    poses=poses or {}
+                    poses[replacement]={def[5],joint.Transform}
+                    break
+                end
+            end
+        end
+    end
     for _,def in spec do
         local name,slot=def[1],def[2]
         local part=model:FindFirstChild(name)
@@ -349,7 +370,7 @@ local function rigParts(model,h,plan,creating,reset)
             v.Value=plan.d[s[1]]
         end
     end
-    h:BuildRigFromAttachments()
+    if poses then rebuildAppearance(h,poses) else h:BuildRigFromAttachments() end
     if spec==r15 and h.AutomaticScalingEnabled then
         local legLength=model.LeftUpperLeg.Size.Y+model.LeftLowerLeg.Size.Y+model.LeftFoot.Size.Y
         h.HipHeight=legLength
