@@ -107,6 +107,30 @@ pub(super) fn entries(
     values::from_json(lua, &Json::Array(groups))
 }
 
+/// Core dictionaries are explicitly supplied by the host. A game table
+/// with the same name or parent must not become a core dictionary.
+pub(super) fn corescript_tables(lua: &Lua, ctx: &WorldRef) -> mlua::Result<Value> {
+    let result = lua.create_table()?;
+    let Some(Json::Array(ids)) =
+        client_data::keyed_record(lua, ctx, "clientSettings", "CorescriptLocalizations")
+    else {
+        return Ok(Value::Table(result));
+    };
+    if ids.len() > 4096 {
+        return Ok(Value::Table(result));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for id in ids.iter().filter_map(Json::as_str) {
+        if ctx.borrow().nodes.class_name(id) == Some("LocalizationTable")
+            && ctx.borrow().nodes.is_live(id)
+            && seen.insert(id)
+        {
+            result.raw_set(seen.len(), world::instance(lua, ctx, id)?)?;
+        }
+    }
+    Ok(Value::Table(result))
+}
+
 fn tag(value: Json) -> Option<String> {
     let s = value.as_str()?;
     if !(2..=63).contains(&s.len())

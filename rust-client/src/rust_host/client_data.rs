@@ -192,6 +192,8 @@ pub trait Provider: 'static {
     /// Return a string or a map keyed by instance path ("" for default).
     /// `localizationEntries` takes the decimal experience ID and returns
     /// a loaded cloud LocalizationTable as an array of GetEntries rows.
+    /// `clientSettings.CorescriptLocalizations` lists world node IDs of
+    /// public core LocalizationTables in lookup order (at most 4096).
     /// `friendsOnline` and `friendsInUniverse` take a decimal user ID and
     /// return ordered online friend IDs or presence records with VisitorId.
     /// Missing names use public userInfo. Only explicit UniverseId matches

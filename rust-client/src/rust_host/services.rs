@@ -2191,7 +2191,7 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
             out.push_back(translator);
         }
         ("LocalizationService", "GetCorescriptLocalizations") => {
-            out.push_back(Value::Table(lua.create_table()?));
+            out.push_back(locale_data::corescript_tables(lua, ctx)?);
         }
         ("LocalizationService", "GetTableEntries") => {
             out.push_back(locale_data::entries(lua, ctx, id, values.first())?);

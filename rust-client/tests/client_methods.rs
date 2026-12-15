@@ -545,6 +545,43 @@ fn translator_formats_typed_parameters_and_rejects_missing_values() {
 }
 
 #[test]
+fn corescript_localizations_follow_host_order_and_live_instance_identity() {
+    let mut initial = snapshot();
+    for id in ["first", "second", "unlisted"] {
+        initial["nodes"].as_array_mut().unwrap().push(json!({
+            "id":id,"class_name":"LocalizationTable","name":id,"parent":"ws"
+        }));
+    }
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    run(&mut vm, r#"
+        assert(#game:GetService("LocalizationService"):GetCorescriptLocalizations()==0)
+    "#);
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "clientSettings":{"CorescriptLocalizations":["second","ws","missing","first","second",42]}
+    }))))).unwrap();
+    run(&mut vm, r#"
+        local l=game:GetService("LocalizationService")
+        local list=l:GetCorescriptLocalizations()
+        assert(#list==2 and list[1]==workspace.second and list[2]==workspace.first)
+        list[1]:SetEntries({{Key="exit",Source="Exit",Values={fr="Sortir"}}})
+        table.clear(list)
+        assert(l:GetCorescriptLocalizations()[1]:GetTranslator("fr"):FormatByKey("exit")=="Sortir")
+        workspace.second:Destroy()
+        local remaining=l:GetCorescriptLocalizations()
+        assert(#remaining==1 and remaining[1]==workspace.first)
+    "#);
+    vm.patch_client_data(json!({"clientSettings":{"CorescriptLocalizations":["unlisted"]}})).unwrap();
+    run(&mut vm, r#"
+        local list=game:GetService("LocalizationService"):GetCorescriptLocalizations()
+        assert(#list==1 and list[1]==workspace.unlisted)
+    "#);
+    vm.patch_client_data(json!({"clientSettings":{"CorescriptLocalizations":[]}})).unwrap();
+    run(&mut vm, r#"
+        assert(#game:GetService("LocalizationService"):GetCorescriptLocalizations()==0)
+    "#);
+}
+
+#[test]
 fn localization_table_search_orders_gui_service_and_loaded_host_entries() {
     let data=json!({"localizationEntries":{"12":[
         {"Key":"hello","Source":"Welcome","Values":{"FR-FR":"Bienvenue {name}"},"Private":"omit"}
