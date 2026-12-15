@@ -145,6 +145,7 @@ mod tests {
             floor_index: None,
             other_supports: None,
             resting_on: None,
+            freefall_y: 0.,
             was_grounded: false,
             humanoid_flying: false,
             humanoid_physics_state: false,

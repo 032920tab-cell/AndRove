@@ -3180,6 +3180,8 @@ struct SimulatedAssembly {
     character_id: Option<CharacterId>,
     humanoid_id: Option<String>,
     step_start: [f64; 3],
+    // Vertical speed without support forces at the end of this substep.
+    freefall_y: f64,
     arcs: Option<Box<Vec<spin::ArcStep>>>,
     walk_target: bool,
     // Recomputed after angular integration, once per substep rather than
@@ -3974,6 +3976,7 @@ fn run_simulation(
             character_id,
             humanoid_id,
             step_start: root_pos,
+            freefall_y: 0.,
             arcs: None,
             walk_target: false,
             step_extents: root_half,
@@ -4289,6 +4292,7 @@ fn run_simulation(
         let joint_loads = if substep + 1 == substeps { joint_loads } else { &mut [] };
         for asm in &mut assemblies {
             asm.step_start = asm.pos;
+            asm.freefall_y = asm.lin_vel[1] - gravity * h;
             if let Some(path) = &mut asm.arcs { path.clear(); }
             let acceleration = if asm.split_gravity { 0.5 * gravity } else { gravity };
             accumulate_forces(ctx, asm, acceleration, h, mover_loads);
@@ -5547,10 +5551,24 @@ fn solve_dynamic_collisions(
                     }
                 }
             }
-            if support_a && b.walk.is_some() {
-                physics_walk::ride(b, a, max_a[1]);
-            } else if support_b && a.walk.is_some() {
-                physics_walk::ride(a, b, max_b[1]);
+            // A driven lift can support a walker without standing on a
+            // floor itself. Keep its finite mass in the impulse above;
+            // only report support while it resists free fall and the
+            // rider is not separating from the deck.
+            if axis == 1 && (a.walk.is_some() || b.walk.is_some()) {
+                let (rider, deck, index, part, top, inverse) = if sign > 0. {
+                    (b, a, i, part_a, max_a[1], inv_ma)
+                } else {
+                    (a, b, j, part_b, max_b[1], inv_mb)
+                };
+                if rider.walk.is_some() && (deck.grounded || (deck.walk.is_none()
+                    && deck.lin_vel[1] > deck.freefall_y + 1e-7
+                    && rider.lin_vel[1] <= deck.lin_vel[1] + 1e-7))
+                {
+                    rider.grounded = true;
+                    rider.resting_on = Some((index, Some(part)));
+                    physics_walk::ride(rider, deck, top - pen * (inverse / inv_sum));
+                }
             }
         }
     }

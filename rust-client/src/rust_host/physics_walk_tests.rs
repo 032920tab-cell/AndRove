@@ -1347,6 +1347,63 @@ fn moving_welded_platform_reports_the_deck_instead_of_the_chassis() {
 }
 
 #[test]
+fn unpowered_lift_does_not_ground_a_falling_rider() {
+    run(r#"
+        local lift=block(0,30,0,20,2,20)
+        lift.Anchored=false
+        lift.Material=Enum.Material.Slate
+        local drive=Instance.new("BodyVelocity",lift)
+        drive.MaxForce=v(0,1e8,0)
+        drive.P=1e8
+        drive.Velocity=Vector3.zero
+        root.CFrame=CFrame.new(0,34,0)
+        h:Move(Vector3.zero,false)
+        steps(8)
+        assert(h.FloorMaterial==Enum.Material.Slate,tostring(h.FloorMaterial))
+        drive:Destroy()
+        steps(3)
+        assert(h.FloorMaterial==Enum.Material.Air,tostring(h.FloorMaterial))
+        assert(root.AssemblyLinearVelocity.Y < -8,tostring(root.AssemblyLinearVelocity))
+        h.Jump=true
+        steps(2)
+        assert(root.AssemblyLinearVelocity.Y < -14,tostring(root.AssemblyLinearVelocity))
+    "#);
+}
+
+#[test]
+fn powered_lift_supports_riders_in_both_directions() {
+    for speed in [6, -6] {
+        run(&format!(r#"
+            local lift=block(0,20,0,20,2,20)
+            lift.Anchored=false
+            lift.Material=Enum.Material.Slate
+            lift.CustomPhysicalProperties=PhysicalProperties.new(5,0,0)
+            local drive=Instance.new("BodyVelocity",lift)
+            drive.MaxForce=v(1e8,1e8,1e8)
+            drive.P=1e8
+            drive.Velocity=v(3,{speed},0)
+            lift.AssemblyLinearVelocity=drive.Velocity
+            root.CFrame=CFrame.new(0,24,0)
+            root.AssemblyLinearVelocity=drive.Velocity
+            h:Move(Vector3.zero,false)
+            steps(3)
+            for i=1,30 do
+                steps(1)
+                assert(h.FloorMaterial==Enum.Material.Slate,tostring(h.FloorMaterial))
+                assert(math.abs(root.Position.Y-lift.Position.Y-4)<.05,tostring(root.Position))
+                assert(h:GetRelativeVelocityAtFloor().Magnitude<.05,tostring(h:GetRelativeVelocityAtFloor()))
+            end
+            assert(math.abs(lift.Position.Y-20-({speed})*33/60)<.1,tostring(lift.Position))
+            assert(math.abs(lift.Position.X-root.Position.X)<.15,tostring(root.Position))
+            h.Jump=true
+            steps(5)
+            assert(root.Position.Y-lift.Position.Y>6,tostring(root.Position))
+            assert(h.FloorMaterial==Enum.Material.Air)
+        "#));
+    }
+}
+
+#[test]
 fn dynamic_platform_rider_can_jump_after_being_carried() {
     run(r#"
         local slide=block(0,1,0,28,2,12)
