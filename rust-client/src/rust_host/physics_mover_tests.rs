@@ -35,6 +35,33 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn axis_contacts_use_relative_normal_speed_for_restitution_and_friction() {
+    run(r#"
+        for i,sign in {1,-1} do
+            local floor = body(40*i)
+            floor.Size = v(20,2,20)
+            floor.Anchored = true
+            floor.CanCollide = true
+            floor.AssemblyLinearVelocity = v(20,sign*4,0)
+            local q = body(40*i)
+            q.Position += v(0,sign*2,0)
+            q.CanCollide = true
+            q.CustomPhysicalProperties = PhysicalProperties.new(1,.5,.5)
+            floor.CustomPhysicalProperties = q.CustomPhysicalProperties
+            q.AssemblyLinearVelocity = v(0,-sign*8,0)
+            workspace:StepPhysics(1/60,{q})
+            -- Relative approach 12, bounce 6, friction budget .5*(12+6).
+            near(q.AssemblyLinearVelocity,v(9,sign*10,0),"moving face")
+            q.Position = floor.Position+v(0,sign*2,0)
+            floor.AssemblyLinearVelocity = v(20,-sign*12,0)
+            q.AssemblyLinearVelocity = v(0,-sign*8,0)
+            workspace:StepPhysics(1/60,{q})
+            near(q.AssemblyLinearVelocity,Vector3.zero,"separating face")
+        end
+    "#);
+}
+
+#[test]
 fn socket_follows_unstepped_attachment_velocity_without_moving_its_owner() {
     run(r#"
         for i,anchored in {true,false} do

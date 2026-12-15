@@ -4136,21 +4136,26 @@ fn axis_response(
             body.surface
         };
         let (mu, elasticity) = combine_surface_props(material, col.surface(surfaces));
+        let surface = summaries::Motion::fixed(ctx, col).at(patch.point);
+        let approach = ((speed - surface[axis]) * speed.signum()).max(0.);
         // A low-restitution floor must not bounce forever on the
         // gravitational velocity accumulated in one integration step.
-        let bounce = if speed.abs() * elasticity > BOUNCE_VELOCITY_THRESHOLD { elasticity } else { 0. };
+        let rebound = approach * elasticity;
+        let rebound = if rebound > BOUNCE_VELOCITY_THRESHOLD { rebound } else { 0. };
+        let normal_delta = approach + rebound;
         let mut change = [0.; 3];
-        if mu > 0. && !body.horizontal_drive {
-            let surface = summaries::Motion::fixed(ctx, col).at(patch.point);
+        if mu > 0. && normal_delta > 0. && !body.horizontal_drive {
             let mut slip = sub3(surface, body.lin_vel);
             slip[axis] = 0.;
             let magnitude = len3(slip);
             if magnitude > 1e-9 {
-                let budget = mu * (1. + bounce) * speed.abs();
+                let budget = mu * normal_delta;
                 change = scale3(slip, (budget / magnitude).min(1.));
             }
         }
-        change[axis] = -speed * bounce;
+        // Surface velocity transfers momentum, but the collider geometry
+        // stays fixed. Never carry a body through a receding surface.
+        change[axis] = -speed.signum() * (normal_delta - speed.abs()).max(0.);
         let area = patch.area.max(1e-12);
         weight += area;
         response = add3(response, scale3(change, area));
