@@ -35,6 +35,31 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn anchor_changes_preserve_spin_and_restore_the_surviving_anchors_motion() {
+    run(r#"
+        local q = body(6)
+        local w = Instance.new("WeldConstraint",workspace)
+        w.Part0,w.Part1 = p,q
+        p.AssemblyLinearVelocity = v(1,8,0)
+        p.AssemblyAngularVelocity = v(0,0,2)
+        local left,right = p:GetVelocityAtPosition(p.Position),p:GetVelocityAtPosition(q.Position)
+        p.Anchored = true
+        near(q.AssemblyLinearVelocity,left,"first anchor")
+        near(q:GetVelocityAtPosition(q.Position),right,"tip after anchoring")
+        q.Anchored = true
+        assert(p.AssemblyRootPart ~= q.AssemblyRootPart)
+        near(p.AssemblyLinearVelocity,left,"original anchor")
+        near(q.AssemblyLinearVelocity,right,"second anchor")
+        q.AssemblyLinearVelocity = v(99,0,0)
+        q.AssemblyAngularVelocity = Vector3.zero
+        q.Anchored = false
+        assert(q.AssemblyRootPart == p)
+        near(q.AssemblyLinearVelocity,left,"rejoined translation")
+        near(q.AssemblyAngularVelocity,v(0,0,2),"rejoined spin")
+    "#);
+}
+
+#[test]
 fn unanchoring_preserves_point_motion_when_the_root_changes() {
     run(r#"
         local pin,q = body(0),body(6)

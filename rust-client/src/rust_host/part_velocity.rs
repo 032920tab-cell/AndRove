@@ -307,6 +307,7 @@ pub(crate) struct JoinMotion(Option<[IncomingBody; 2]>);
 // body's momentum. Only copy into components controlled entirely by this host.
 fn pinned_motion(ctx: &WorldRef, root: String, members: &[String]) -> Option<(String, [f64; 3], [f64; 3])> {
     if !part_mass_properties::anchored(ctx, &root).ok()?
+        || ctx.borrow().nodes.server_owned(&root) != Some(false)
         || members.iter().any(|p| ctx.borrow().nodes.server_owned(p) != Some(false))
     {
         return None;
@@ -486,6 +487,50 @@ pub(crate) struct SplitMotion {
 }
 
 impl SplitMotion {
+    // Only the component containing the edited part changes its anchor.
+    // A previously blocked weld can become active when one anchor is removed.
+    pub(crate) fn anchor_changed(
+        lua: &Lua, ctx: &WorldRef, id: &str, old: Option<Self>,
+    ) -> mlua::Result<()> {
+        let members = mass_assembly_members(ctx, id)?;
+        let root = mass_assembly_root(ctx, &members, id)?;
+        if part_mass_properties::anchored(ctx, &root)? {
+            if root != id {
+                return JoinMotion::publish(lua, ctx, pinned_motion(ctx, root, &members));
+            }
+        } else {
+            crate::rust_host::frame_phases::local_physics::wake_released(lua, ctx, &root);
+        }
+        let Some(old) = old else { return Ok(()) };
+        if members.iter().any(|p| !old.parts.contains(p)) {
+            return Ok(());
+        }
+        old.sync_motion(lua, ctx, &root, id, &members)
+    }
+
+    fn sync_motion(
+        &self, lua: &Lua, ctx: &WorldRef, root: &str, id: &str, members: &[String],
+    ) -> mlua::Result<()> {
+        let linear = if self.angular == [0.; 3] {
+            self.linear
+        } else {
+            let Some(center) = assembly_center_for_motion(ctx, root) else { return Ok(()) };
+            point_velocity(self.linear, self.angular, sub3(center, self.center))
+        };
+        for (key, velocity) in [
+            ("AssemblyLinearVelocity", linear),
+            ("AssemblyAngularVelocity", self.angular),
+        ] {
+            if velocity.iter().all(|x| x.is_finite() && x.abs() <= f32::MAX as f64)
+                && std::iter::once(id).chain(members.iter().map(String::as_str)).any(|part|
+                    current_motion_or_zero(ctx, part, key).ok() != Some(velocity))
+            {
+                world::set_assembly_velocity(lua, ctx, root, key, json!({"$vector3":velocity}))?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn capture(ctx: &WorldRef, joint: &str, prior: &[Self]) -> Option<Self> {
         use crate::rust_host::joint_graph::{Graph, Scope};
         let graph = Graph::build(ctx, Scope::Rigid).ok()?;
@@ -553,8 +598,7 @@ impl SplitMotion {
             for p in &members {
                 subset &= self.parts.remove(p);
             }
-            // Unanchoring can move the center of mass without losing a member.
-            if !subset || (!self.was_anchored && members.len() + 1 == original_count) {
+            if !subset || members.len() + 1 == original_count {
                 continue;
             }
             if self.was_anchored {
@@ -563,26 +607,7 @@ impl SplitMotion {
                     continue;
                 }
                 crate::rust_host::frame_phases::local_physics::wake_released(lua, ctx, &root);
-                // An anchor may already have been moving when joined. Its
-                // velocity field then lives only on the old root, while the
-                // detached members can still carry their pre-weld motion.
-                let linear = if self.angular == [0.; 3] {
-                    self.linear
-                } else {
-                    let Some(center) = assembly_center_for_motion(ctx, &root) else { continue };
-                    point_velocity(self.linear, self.angular, sub3(center, self.center))
-                };
-                for (key, velocity) in [
-                    ("AssemblyLinearVelocity", linear),
-                    ("AssemblyAngularVelocity", self.angular),
-                ] {
-                    if velocity.iter().all(|x| x.is_finite() && x.abs() <= f32::MAX as f64)
-                        && std::iter::once(&id).chain(&members).any(|part|
-                            current_motion_or_zero(ctx, part, key).ok() != Some(velocity))
-                    {
-                        world::set_assembly_velocity(lua, ctx, &root, key, json!({"$vector3":velocity}))?;
-                    }
-                }
+                self.sync_motion(lua, ctx, &root, &id, &members)?;
                 continue;
             }
             let Some(center) = assembly_center_for_motion(ctx, &id) else {
