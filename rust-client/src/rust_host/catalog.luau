@@ -50,10 +50,6 @@ local function inventory()
     assert(read("inventoryAccess")==true,"Inventory read access has not been granted")
 end
 
-local function required(row)
-    assert(row~=nil,"Item not available in this session")
-    return row
-end
 local function matches(value,kind)
     return value==kind or value==kind.Name or value==kind.Value
 end
@@ -199,7 +195,26 @@ function M.GetAnimationsAsync(_,user)
     return pages("InventoryPages",{})
 end
 
-function M.GetAssetIdsForPackageAsync(_,id) return required(read("packages",positive(id))) end
+function M.GetAssetIdsForPackageAsync(_,id)
+    local record=read("packages",positive(id))
+    assert(type(record)=="table","Package not available in this session")
+    assert((record.PackageId==nil or record.PackageId==id)
+        and (record.packageId==nil or record.packageId==id),"Mismatched package id")
+    local items=record.AssetIds or record.assetIds or record.Items or record.items or record.data or record
+    assert(type(items)=="table","Invalid package contents")
+    local ids={}
+    for index,item in items do
+        assert(type(index)=="number" and index%1==0 and index>=1 and index<=#items,"Invalid package list")
+        if type(item)=="table" then
+            local kind=item.ItemType or item.itemType or item.Type or item.type
+            assert(kind==nil or kind=="Asset","Expected package asset")
+            item=item.AssetId or item.assetId or item.Id or item.id
+        end
+        ids[index]=positive(item)
+    end
+    for i=1,#items do assert(ids[i],"Incomplete package list") end
+    return ids
+end
 
 function M.bundleReader(getPage)
     return function(o,id,limit)

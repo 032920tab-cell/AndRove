@@ -71,6 +71,11 @@ pub trait Provider: 'static {
     /// `allies` and `enemies` take the group ID and a decimal start index
     /// for a relatedGroups page, or just the group ID for a full array.
     /// Unkeyed `avatarRules` supplies AvatarEditorService's public rules.
+    /// `packages` takes a decimal package ID and returns an ordered array
+    /// of asset IDs or asset rows, optionally under AssetIds, Items or data.
+    /// `assetVersions` takes an asset ID and returns its latest version ID
+    /// or {AssetId, AssetVersionId, VersionNumber}. Only VersionNumber can
+    /// supply a version query when no explicit latestVersionUri is present.
     /// `experienceAvatarRules` supplies the experience's AvatarRules categories.
     /// `dynamicHeads` maps decimal head and face asset IDs to {Id}.
     /// `appearance` takes a user ID and returns an avatar record;

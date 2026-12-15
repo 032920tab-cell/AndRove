@@ -26,13 +26,25 @@ local function assetUri(uri)
     assert(type(uri)=="string","Expected content URI")
     return id(tonumber(uri:match("^rbxassetid://(%d+)$") or uri:match("^https://www%.roblox%.com/asset/%?id=(%d+)$")))
 end
+local function version(asset)
+    local record=read("assetVersions",asset)
+    if type(record)~="table" then return record,nil end
+    assert((record.AssetId==nil or record.AssetId==asset)
+        and (record.assetId==nil or record.assetId==asset),"Mismatched version asset")
+    return record.AssetVersionId or record.assetVersionId,record.VersionNumber or record.versionNumber
+end
 function M.GetLatestAssetVersionAsync(_,asset)
-    return id(assert(read("assetVersions",id(asset)),"No version available for this asset"))
+    local versionId=version(id(asset))
+    return id(assert(versionId,"No version available for this asset"))
 end
 function M.GetLatestVersionUriAsync(_,asset)
     assert(typeof(asset)=="Content","Expected content")
     local n=assetUri(asset.Uri)
     local pinned=read("latestVersionUri",n)
+    if pinned==nil then
+        local _,number=version(n)
+        if number~=nil then pinned=string.format("rbxassetid://%.0f?version=%.0f",n,id(number)) end
+    end
     assert(pinned,"No pinned version available for this asset")
     return Content.fromUri(pinned)
 end

@@ -649,6 +649,43 @@ fn audio_lists_and_metadata_share_validated_local_records() {
 }
 
 #[test]
+fn package_and_version_records_project_only_matching_asset_fields() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "packages":{
+            "7":{"PackageId":7,"Items":[42,{"AssetId":81,"Name":"a"},{"Id":42,"Type":"Asset"}]},
+            "8":{"data":[{"assetId":12}]},
+            "9":{"PackageId":8,"AssetIds":[1]},
+            "10":[42,{"Id":3,"Type":"UserOutfit"}],
+            "11":[0]
+        },
+        "assetVersions":{
+            "42":{"AssetId":42,"AssetVersionId":1200,"VersionNumber":6},
+            "43":{"assetId":43,"assetVersionId":1300,"versionNumber":7},
+            "44":{"AssetId":99,"AssetVersionId":1400,"VersionNumber":8},
+            "45":{"VersionNumber":9},"46":1600
+        },
+        "latestVersionUri":{"43":"rbxassetid://43?version=11"}
+    }))))).unwrap();
+    run(&mut vm,r#"
+        local assets=game:GetService("AssetService")
+        local insert=game:GetService("InsertService")
+        local ids=assets:GetAssetIdsForPackageAsync(7)
+        assert(#ids==3 and ids[1]==42 and ids[2]==81 and ids[3]==42 and ids.PackageId==nil)
+        ids[1]=0
+        assert(assets:GetAssetIdsForPackage(7)[1]==42 and assets:GetAssetIdsForPackage(8)[1]==12)
+        for _,n in {9,10,11} do assert(not pcall(assets.GetAssetIdsForPackageAsync,assets,n)) end
+        assert(insert:GetLatestAssetVersionAsync(42)==1200 and insert:GetLatestAssetVersionAsync(43)==1300)
+        assert(assets:GetLatestVersionUriAsync(Content.fromAssetId(42)).Uri=="rbxassetid://42?version=6")
+        assert(assets:GetLatestVersionUriAsync(Content.fromAssetId(43)).Uri=="rbxassetid://43?version=11")
+        assert(not pcall(insert.GetLatestAssetVersionAsync,insert,44))
+        assert(not pcall(assets.GetLatestVersionUriAsync,assets,Content.fromAssetId(44)))
+        assert(not pcall(insert.GetLatestAssetVersionAsync,insert,45))
+        assert(not pcall(assets.GetLatestVersionUriAsync,assets,Content.fromAssetId(46)))
+    "#);
+}
+
+#[test]
 fn animation_pages_follow_user_scoped_chunks_without_inventory_fallback() {
     let mut initial = snapshot();
     initial["client_api"]["inventoryAccess"] = json!(false);
