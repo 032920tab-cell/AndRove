@@ -380,6 +380,74 @@ fn moving_rails_engage_only_outward_stops_and_hold_locked_sliders() {
 }
 
 #[test]
+fn plane_gravity_uses_the_slide_direction_and_projected_support_point() {
+    let coarse = plane_gravity_error(60);
+    let fine = plane_gravity_error(240);
+    assert!(coarse < 0.25 && fine < 0.08 && fine <= coarse * 0.4,
+        "relative energy error at 60 Hz: {coarse}, 240 Hz: {fine}");
+}
+
+fn plane_gravity_error(hz: usize) -> f64 {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 0
+        cases = {}
+        for _,movingPlane in {false,true} do
+            for _,mode in {"slope","wall","offset","level"} do
+                local base = Instance.new("Part",workspace)
+                base.Anchored,base.CanCollide = true,false
+                base.Position = Vector3.new(0,50,#cases*10)
+                local body = Instance.new("Part",workspace)
+                body.Size,body.CanCollide = Vector3.one,false
+                body.Position = base.Position
+                local a = Instance.new("Attachment",if movingPlane then body else base)
+                local b = Instance.new("Attachment",if movingPlane then base else body)
+                local angle = if mode=="slope" then 45 elseif mode=="wall" then 0 else 90
+                a.CFrame = CFrame.Angles(0,0,math.rad(angle))
+                if mode=="offset" then
+                    b.Position = Vector3.xAxis*2
+                elseif mode=="level" then
+                    a.Position = Vector3.xAxis*2
+                end
+                local c = Instance.new("PlaneConstraint",workspace)
+                c.Attachment0,c.Attachment1 = a,b
+                table.insert(cases,{body,a,b,mode})
+            end
+        end
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 4, 1./60.);
+    lua.load("workspace.Gravity = 60").exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, hz / 10, 1. / hz as f64);
+    lua.load(r#"
+        local energyError
+        for i,t in cases do
+            local body,a,b,mode = unpack(t)
+            local v,w = body.AssemblyLinearVelocity,body.AssemblyAngularVelocity
+            local msg = i.." "..mode.." "..tostring(v).." "..tostring(w)
+            assert(math.abs((b.WorldPosition-a.WorldPosition):Dot(a.WorldAxis))<.001,msg)
+            if mode=="offset" then
+                assert(w.Z > .1 and v.Y < -1,msg)
+            elseif mode=="slope" and a.Parent==body then
+                -- The moving plane slides past the fixed point. Its support
+                -- develops a lever arm, so the plane must also rotate.
+                assert(v.X>0 and v.Y<0 and w.Z<-.1,msg)
+                local atSupport = body:GetVelocityAtPosition(b.WorldPosition)
+                assert(math.abs(atSupport:Dot(a.WorldAxis))<.001,msg)
+                -- Unit cube: I/m = 1/6. Allow finite-step integration error.
+                local kinetic = (v:Dot(v)+w:Dot(w)/6)/2
+                local drop = 60*(50-body.Position.Y)
+                energyError = math.abs(kinetic-drop)/drop
+            else
+                local expected = if mode=="slope" then Vector3.new(3,-3,0)
+                    elseif mode=="wall" then Vector3.new(0,-6,0) else Vector3.zero
+                assert((v-expected).Magnitude<.001 and w.Magnitude<.001,msg)
+            end
+        end
+        return energyError
+    "#).eval().unwrap()
+}
+
+#[test]
 fn rotating_plane_wakes_at_the_projected_point() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

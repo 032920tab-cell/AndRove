@@ -2158,7 +2158,7 @@ fn active_mechanical_constraint_parts(
             if u0 { &part1 } else { &part0 }, [&att0, &att1], u0))
         && !(u0 != u1 && matches!(class.as_str(), "HingeConstraint" | "BallSocketConstraint"
                 | "UniversalConstraint" | "PrismaticConstraint" | "CylindricalConstraint"
-                | "SpringConstraint" | "RopeConstraint" | "RodConstraint")
+                | "SpringConstraint" | "RopeConstraint" | "RodConstraint" | "PlaneConstraint")
             && read_gravity(ctx, world_root_id) > 0.
             && pivot_gravity_load(ctx, cid, &class, if u0 { &part0 } else { &part1 }, [&att0, &att1], u0)) {
         return None;
@@ -2327,6 +2327,15 @@ fn pivot_gravity_load(
 ) -> bool {
     let Some((p, a)) = read_attachment_world_frame(ctx, attachments[0]) else { return false };
     let Some((q, b)) = read_attachment_world_frame(ctx, attachments[1]) else { return false };
+    if class == "PlaneConstraint" {
+        let normal = col0(&a);
+        // A nonhorizontal plane leaves a downhill component. On a level
+        // plane the reaction acts through attachment 1 in either order,
+        // not through the arbitrary origin of the plane.
+        if normal[0].hypot(normal[2]) > 1e-6 { return true; }
+        return geometry::assembly_center_for_motion(ctx, part)
+            .is_some_and(|center| len3(cross3(sub3(center, q), normal)) > 1e-4);
+    }
     if matches!(class, "SpringConstraint" | "RopeConstraint" | "RodConstraint") {
         let fixed = usize::from(reversed);
         let ends = [(p, a), (q, b)];
