@@ -418,7 +418,7 @@ fn record(lua: &Lua, ctx: &WorldRef, kind: &str, message: &ChatMessage) {
 }
 
 fn record_entry(lua: &Lua, ctx: &WorldRef, mut entry: Json) {
-    let place = current_place();
+    let place = current_place(ctx);
     entry["place_id"] = json!(place);
     entry["job_id"] = ctx.borrow().snapshot.get("job_id").cloned().unwrap_or(Json::Null);
     let all = states(lua);
@@ -473,12 +473,12 @@ const HISTORY_FILE_LIMIT: u64 = 16 * 1024 * 1024;
 thread_local!(static TEST_PLACE: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) });
 
 /// The place this client is in (0 or unknown in a sandbox).
-fn current_place() -> Option<i64> {
+fn current_place(ctx: &WorldRef) -> Option<i64> {
     #[cfg(test)]
     if let Some(place) = TEST_PLACE.with(|c| c.get()) {
         return Some(place);
     }
-    crate::session_control::place_ids().map(|(place, _)| place).filter(|p| *p > 0)
+    ctx.borrow().snapshot.get("session_place")?.get("PlaceId")?.as_i64().filter(|p| *p > 0)
 }
 
 fn history_root() -> Option<PathBuf> {
@@ -751,8 +751,7 @@ pub fn send(lua: &Lua, ctx: &WorldRef, channel: &str, args: MultiValue) -> mlua:
     }
     run_incoming_callbacks(lua, ctx, Some(channel), &instance)?;
     signals::fire(lua, ctx, &service, "SendingMessage", MultiValue::from_vec(vec![instance.clone()]))?;
-    let escaped = crate::session_control::place_ids()
-        .is_some_and(|(place, _)| ESCAPE_POST_FILTER_PLACES.contains(&place));
+    let escaped = current_place(ctx).is_some_and(|place| ESCAPE_POST_FILTER_PLACES.contains(&place));
     let mut wire = vec![
         Value::String(lua.create_string(&text)?),
         Value::String(lua.create_string(&metadata)?),
@@ -853,7 +852,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         let since = options.as_ref().map(|o| o.get::<Option<f64>>("since")).transpose()?.flatten().filter(|n| n.is_finite());
         let place_option = options.as_ref().map(|o| o.get::<Option<f64>>("place_id")).transpose()?.flatten().filter(|n| n.is_finite() && *n > 0.0).map(|n| n as i64);
         let all_places = options.as_ref().map(|o| o.get::<Option<bool>>("all_places")).transpose()?.flatten() == Some(true);
-        let place = place_option.or_else(current_place);
+        let place = place_option.or_else(|| current_place(&ctx));
         let entries = match (history_root(), local_user_id(&ctx)) {
             (Some(root), Some(user)) if all_places || place.is_some() => {
                 let limit = limit.filter(|n| n.is_finite() && *n >= 1.0).map_or(HISTORY_KEEP, |n| (n as usize).min(HISTORY_KEEP));

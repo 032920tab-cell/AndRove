@@ -4468,12 +4468,9 @@ pub fn run_with_options(
     // Seed any encryption material the join carried before the first fetch.
     seed_asset_keys(issued);
     // game:HttpGet sends the join's session headers, as a real client does.
-    if let Some(obj) = issued.game_join_fields.as_object() {
-        crate::session_control::set_roblox_session(
-            obj.get("SessionId").and_then(serde_json::Value::as_str),
-            obj.get("GameId").and_then(serde_json::Value::as_str),
-        );
-    }
+    let session_place = crate::session_control::configure_session(
+        Some(issued.session_id()), issued.game_id.as_deref(), Some(issued.place_id),
+    );
     let allocation = live_transport_allocation(issued)?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let trust = PublicTrust::from_files(
@@ -4528,6 +4525,7 @@ pub fn run_with_options(
             )?;
             engine.set_roblox_locale(issued.game_join_fields.get("RobloxLocale").and_then(serde_json::Value::as_str));
             engine.set_session_player(issued.user_id, &issued.game_join_fields);
+            engine.session_place = session_place;
             if let Some(id) = issued.private_server_routing_id() {
                 engine.set_private_server(id, issued.private_server_owner_id.unwrap_or(0));
             }

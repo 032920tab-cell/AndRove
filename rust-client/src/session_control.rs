@@ -81,25 +81,38 @@ pub fn take_send_error() -> Option<String> {
 /// IP address, location and age, which every site a script calls would get.
 /// (Luarmor's executor guide asks for `{"GameId": game.JobId, ...}`.)
 pub fn set_roblox_session(session_json: Option<&str>, game_id: Option<&str>) {
+    configure_session(session_json, game_id, None);
+}
+
+// Capture the public numeric IDs at join, before another world can replace
+// process-level session state. GameId in the join is a job, not a universe.
+pub(crate) fn configure_session(
+    session_json: Option<&str>, game_id: Option<&str>, allocated_place: Option<u64>,
+) -> Option<(i64, i64)> {
     let session = session_json.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
-    if let Some(s) = &session {
-        let place = s.get("PlaceId").and_then(serde_json::Value::as_i64);
-        let universe = s.get("UniverseId").and_then(serde_json::Value::as_i64);
-        if let Some(place) = place {
-            *PLACE.lock().unwrap() = Some((place, universe.unwrap_or(0)));
-        }
-    }
+    let valid = |id: &u64| (1..=9_007_199_254_740_991).contains(id);
+    let number = |key: &str| session.as_ref()?.get(key)?.as_u64().filter(valid);
+    let reported = number("PlaceId");
+    let ids = allocated_place.or(reported).filter(valid).map(|place| {
+        let universe = if reported == Some(place) { number("UniverseId").unwrap_or(0) } else { 0 };
+        (place as i64, universe as i64)
+    });
+    *PLACE.lock().unwrap() = ids;
     // The join puts the JobId inside SessionId ("GameId").
     let game_id = game_id
         .map(str::to_owned)
         .or_else(|| session.as_ref()?.get("GameId")?.as_str().map(str::to_owned))
         .filter(|g| !g.is_empty() && header_safe(g));
-    let Some(game_id) = game_id else { return };
+    let Some(game_id) = game_id else {
+        *ROBLOX_HEADERS.lock().unwrap() = None;
+        return ids;
+    };
     let mut header = serde_json::json!({ "GameId": game_id });
     if let Some(place) = session.as_ref().and_then(|s| s.get("PlaceId")).filter(|p| p.is_number()) {
         header["PlaceId"] = place.clone();
     }
     *ROBLOX_HEADERS.lock().unwrap() = Some((header.to_string(), game_id));
+    ids
 }
 
 pub(crate) fn roblox_headers() -> Option<(String, String)> {
@@ -112,6 +125,17 @@ fn header_safe(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn incomplete_join_does_not_inherit_previous_place_or_universe() {
+        let data = Some(r#"{"PlaceId":17,"UniverseId":9000000001,"GameId":"job"}"#);
+        assert_eq!(super::configure_session(data, None, Some(17)), Some((17,9000000001)));
+        assert_eq!(super::configure_session(data, None, Some(18)), Some((18,0)));
+        assert_eq!(super::configure_session(None, None, Some(19)), Some((19,0)));
+        assert!(super::roblox_headers().is_none());
+        super::set_roblox_session(None, None);
+        assert_eq!(super::place_ids(), None);
+    }
+
     #[test]
     fn session_header_keeps_only_game_and_place() {
         super::set_roblox_session(Some(r#"{"GameId":"job-1","PlaceId":5,"RandomSeed2":"secret","ClientIpAddress":"1.2.3.4","Latitude":1.5}"#), Some("job-1"));

@@ -1429,6 +1429,7 @@ pub struct LiveRuntime {
     session_rtt: SessionRtt,
     last_session_stats: Option<Value>,
     private_server: Option<Value>,
+    pub(crate) session_place: Option<(i64, i64)>,
     roblox_locale: Option<String>,
     session_player: Option<SessionPlayer>,
 }
@@ -1554,6 +1555,7 @@ impl LiveRuntime {
             session_rtt: SessionRtt::default(),
             last_session_stats: None,
             private_server: None,
+            session_place: None,
             roblox_locale: None,
             session_player: None,
         })
@@ -1708,6 +1710,9 @@ impl LiveRuntime {
             }
             if let Some(player) = self.session_player.take() {
                 player.install(&mut snapshot);
+            }
+            if let Some((place, universe)) = self.session_place {
+                snapshot["session_place"] = json!({"PlaceId":place, "GameId":universe});
             }
             if let Some(private_server) = &self.private_server {
                 snapshot
@@ -3198,6 +3203,37 @@ mod tests {
         let before = snapshot.clone();
         install_session_locale(&mut snapshot, "es".into());
         assert_eq!(snapshot, before);
+    }
+
+    #[test]
+    #[cfg(feature="rust-host")]
+    fn session_place_stays_with_its_world_and_respects_explicit_properties() {
+        use super::*;
+        let runtime = |ids: Value, properties: Value| {
+            let mut snapshot = json!({
+                "version":1,"sequence":0,"offline_sandbox":true,"initial_replication_complete":true,
+                "session_place":ids,"nodes":[
+                    {"id":"game","class_name":"DataModel","name":"game","properties":properties}
+                ]
+            });
+            let view = fixture_shared_view(&snapshot);
+            compact_snapshot(&mut snapshot, &view).unwrap();
+            Runtime::new_with_shared_world(snapshot, 32, &view).unwrap()
+        };
+        let ids = json!({"PlaceId":9000000001_u64,"GameId":77});
+        let mut first = runtime(ids.clone(), json!({}));
+        let mut second = runtime(ids, json!({"PlaceId":42,"GameId":0}));
+        let mut offline = runtime(Value::Null, json!({}));
+        for (vm, expected) in [
+            (&mut first, json!([9000000001.0,77.0])),
+            (&mut second, json!([42.0,0.0])),
+            (&mut offline, json!([0.0,0.0])),
+        ] {
+            let reply = vm.call(json!({"op":"execute","timeout_ms":500,
+                "source":"return game.PlaceId,game.GameId"})).unwrap();
+            successful(&reply).unwrap();
+            assert_eq!(reply["values"], expected);
+        }
     }
 
     #[test]

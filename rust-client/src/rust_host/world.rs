@@ -4425,6 +4425,15 @@ fn get_property_from_entry(
     key: &str,
     entry: &world_nodes::NodeEntry,
 ) -> mlua::Result<Json> {
+    if matches!(key, "PlaceId" | "GameId") && entry.class_name() == "DataModel"
+        && matches!(stored_parts(world, id, key), (None, None))
+    {
+        if let Some(value) = world.snapshot.get("session_place").and_then(|row| row.get(key))
+            .and_then(Json::as_u64).filter(|id| *id <= 9_007_199_254_740_991)
+        {
+            return Ok(value.into());
+        }
+    }
     if matches!(key,
         "AccountAge" | "CharacterAppearanceId" | "FollowUserId" | "HasVerifiedBadge"
             | "MembershipType" | "HasRobloxSubscription"
@@ -5251,8 +5260,7 @@ fn client_omitted_default(class: &str, key: &str, complete: bool, local: bool) -
             "CreatorType" => Some(json!({"$enum":{"type":"CreatorType","name":"User","value":0}})),
             "CreatorId" => Some(json!(0)),
             // The joined server's place and universe (0 offline, as in Studio).
-            "PlaceId" => Some(json!(crate::session_control::place_ids().map_or(0, |p| p.0))),
-            "GameId" => Some(json!(crate::session_control::place_ids().map_or(0, |p| p.1))),
+            "PlaceId" | "GameId" => Some(json!(0)),
             "PlaceVersion" => Some(json!(0)),
             "Genre" => Some(json!({"$enum":{"type":"Genre","name":"All","value":1}})),
             _ => None,
