@@ -7947,11 +7947,15 @@ pub fn clone_instance_tree(
         }
     }
     for (source_id, clone_id) in &id_map {
-        let is_script = ctx.borrow().nodes.class_name(source_id).is_some_and(|class| {
-            matches!(class, "Script" | "LocalScript" | "ModuleScript")
-        });
+        let is_script = match ctx.borrow().nodes.class_name(source_id) {
+            Some("Script" | "LocalScript" | "ModuleScript") => true,
+            Some("HapticEffect") => false,
+            _ => continue,
+        };
         if is_script {
             super::lifecycle::record_clone(lua, source_id, clone_id)?;
+        } else {
+            super::engine_methods::clone_waveform(lua, source_id, clone_id)?;
         }
     }
     super::styling::record_clone(lua, ctx, &id_map)?;

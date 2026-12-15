@@ -317,7 +317,7 @@ pub(super) fn install(ctx: &WorldRef) {
                 &["LoadAsync", "Play", "Pause", "Unload", "GetWaveformAsync"],
             ),
             ("VideoPlayer", &["LoadAsync", "Play", "Pause", "Unload"]),
-            ("HapticEffect", &["Play", "Stop", "SetWaveformKeys"]),
+            ("HapticEffect", &["Play", "Stop", "SetWaveformKeys", "GetWaveformKeys"]),
             ("SoundService", &["SetInputDevice"]),
             ("VideoService", &["CreateVideoSamplerAsync"]),
         ],
@@ -747,6 +747,22 @@ fn local_methods(ctx: &WorldRef, slot: &'static str, source: &'static str, group
 }
 
 const STATE: &str = "Rove.Engine.InstanceState";
+
+// Only the immutable key data follows a clone, never active playback.
+pub(super) fn clone_waveform(lua: &Lua, source: &str, target: &str) -> Result<()> {
+    let Some(objects) = lua.named_registry_value::<Option<Table>>(STATE)? else {
+        return Ok(());
+    };
+    if let Some(state) = objects.raw_get::<Option<Table>>(source)? {
+        if let Some(keys) = state.raw_get::<Option<Table>>("waveform")? {
+            let copy = lua.create_table_with_capacity(0, 1)?;
+            copy.raw_set("waveform", keys)?;
+            objects.raw_set(target, copy)?;
+        }
+    }
+    Ok(())
+}
+
 // The private table holds the lifetime of loaded media, including while
 // paused. Reads from a disconnected wire must not create instance state.
 pub(super) fn media_clip(lua: &Lua, id: &str) -> Option<mlua::AnyUserData> {

@@ -63,9 +63,22 @@ function M.SetWaveformKeys(h,keys)
         assert(typeof(k)=="FloatCurveKey" and k.Time>=0 and k.Time>time and k.Time<=60000
             and k.Value>=0 and k.Value<=1,"Invalid haptic waveform")
         time=k.Time
-        copy[i]={Time=k.Time,Value=k.Value,Interpolation=k.Interpolation.Name}
+        copy[i]=table.freeze({Time=k.Time,Value=k.Value,Interpolation=k.Interpolation.Name,
+            LeftTangent=k.LeftTangent,RightTangent=k.RightTangent})
     end
-    state(h).waveform=copy
+    state(h).waveform=if #copy>0 then table.freeze(copy) else nil
+end
+function M.GetWaveformKeys(h)
+    local waveform=state(h).waveform
+    if not waveform then return {} end
+    local keys=table.create(#waveform)
+    for i,k in ipairs(waveform) do
+        local key=FloatCurveKey.new(k.Time,k.Value,Enum.KeyInterpolationMode[k.Interpolation])
+        if k.LeftTangent~=nil then key.LeftTangent=k.LeftTangent end
+        if k.RightTangent~=nil then key.RightTangent=k.RightTangent end
+        keys[i]=key
+    end
+    return keys
 end
 function M.Stop(h)
     running(h,false)

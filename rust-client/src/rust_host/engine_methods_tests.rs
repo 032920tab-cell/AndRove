@@ -1504,6 +1504,37 @@ fn wrap_field_moves_positions_and_uv_transfer_round_trips() -> Result<()> {
 }
 
 #[test]
+fn haptic_waveforms_round_trip_without_sharing_mutable_keys() -> Result<()> {
+    let (lua, _w) = setup()?;
+    lua.load(r#"
+        local group=Instance.new("Folder")
+        local effect=Instance.new("HapticEffect",group)
+        effect.Type=Enum.HapticEffectType.Custom
+        assert(#effect:GetWaveformKeys()==0)
+        local a=FloatCurveKey.new(0,0.5)
+        a.LeftTangent,a.RightTangent=-2,3
+        local b=FloatCurveKey.new(100,1,Enum.KeyInterpolationMode.Linear)
+        effect:SetWaveformKeys({a,b})
+        a.Value=0
+        local keys=effect:GetWaveformKeys()
+        assert(#keys==2 and typeof(keys[1])=="FloatCurveKey")
+        assert(keys[1].Value==0.5 and keys[1].LeftTangent==-2 and keys[1].RightTangent==3)
+        assert(keys[2].Time==100 and keys[2].Interpolation==Enum.KeyInterpolationMode.Linear)
+        keys[1].Value=1
+        keys[2]=nil
+        assert(not pcall(effect.SetWaveformKeys,effect,{b,a}))
+        local copy=group:Clone().HapticEffect
+        effect:SetWaveformKeys({})
+        assert(#effect:GetWaveformKeys()==0)
+        local saved=copy:GetWaveformKeys()
+        assert(#saved==2 and saved[1].Value==0.5 and saved[1].RightTangent==3)
+        saved[1].Value=0.25
+        copy:SetWaveformKeys(saved)
+        assert(copy:GetWaveformKeys()[1].Value==0.25 and #effect:GetWaveformKeys()==0)
+    "#).exec()
+}
+
+#[test]
 fn media_timelines_sample_pause_and_signal_completion() -> Result<()> {
     let (lua, w) = setup()?;
     let s = scheduler_for(&lua)?;
