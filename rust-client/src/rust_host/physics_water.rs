@@ -46,6 +46,100 @@ fn flat_surface(wet: &water::Immersion, pos: [f64; 3], extent: f64) -> bool {
     f > 0. && f < 1. && extent > 0. && (wet.center[1] - expected).abs() <= extent * 1e-8
 }
 
+// Measure a box from its lowest corner. In unit local coordinates the
+// submerged part satisfies sum(span[i]*u[i]) <= depth. Subtract the bits
+// of that simplex past each upper face, adding back pairwise overlaps.
+// Reflect a more-than-half-full box to avoid subtracting large volumes.
+fn box_cap(
+    wet: &mut water::Immersion,
+    pos: [f64; 3],
+    rot: &[f64; 9],
+    half: [f64; 3],
+    extent: f64,
+) {
+    let mut span = [0.; 3];
+    let mut mask = 0usize;
+    let mut height = 0.;
+    for i in 0..3 {
+        let length = 2. * half[i] * rot[3 + i].abs();
+        if length > extent * 1e-7 {
+            span[i] = length;
+            mask |= 1 << i;
+            height += length;
+        }
+    }
+    let n = mask.count_ones();
+    if n < 2 { return; } // A level box already has the correct sample.
+    let reflect = wet.fraction > 0.5;
+    let depth = 2. * extent * wet.fraction.min(1. - wet.fraction) - (extent - height * 0.5);
+    if depth <= 0. { return; }
+    let mut volume = 0.;
+    let mut slope = 0.;
+    let mut moment = [0.; 3];
+    let longest = if span[0] >= span[1].max(span[2]) { 0 }
+        else if span[1] >= span[2] { 1 } else { 2 };
+    let axis = span[longest];
+    if depth >= height - axis {
+        // The plane intersects every column parallel to the longest
+        // projected edge. Integrate their linear fill directly: this
+        // stays well conditioned even for nearly level planks.
+        volume = (depth - 0.5 * (height - axis)) / axis;
+        slope = 1. / axis;
+        moment[longest] = volume * (volume - 1.) / 2.;
+        for i in 0..3 {
+            if i != longest {
+                let ratio = span[i] / axis;
+                moment[i] = -ratio / 12.;
+                moment[longest] += ratio * ratio / 24.;
+            }
+        }
+    } else {
+        // Integrate along the shortest edge before differencing corners.
+        // Otherwise two nearly coincident tetrahedra lose precision twice
+        // in that edge's moment, creating spurious torque near zero tilt.
+        let short = if span[0] <= span[1].min(span[2]) { 0 }
+            else if span[1] <= span[2] { 1 } else { 2 };
+        let d = span[short];
+        let norm = 0.5 / (span[(short + 1) % 3] * span[(short + 2) % 3]);
+        let faces = mask & !(1 << short);
+        let mut corner = faces;
+        loop {
+            let mut h = depth;
+            for i in 0..3 {
+                if corner & (1 << i) != 0 { h -= span[i]; }
+            }
+            if h > 0. {
+                let sign = if corner.count_ones() % 2 == 0 { 1. } else { -1. };
+                let width = if h >= d { 1. } else { h / d };
+                let mid = h - 0.5 * width * d;
+                let variance = (width * d).powi(2) / 12.;
+                let weight = sign * norm * width;
+                let v = weight * (mid * mid + variance);
+                volume += v;
+                slope += 2. * weight * mid;
+                moment[short] += (width - 1.) * 0.5 * v - weight * mid * d * width * width / 6.;
+                for i in 0..3 {
+                    if i == short { continue; }
+                    let base = if corner & (1 << i) == 0 { -0.5 } else { 0.5 };
+                    moment[i] += base * v + weight * mid * (mid * mid + 3. * variance) / (3. * span[i]);
+                }
+            }
+            if corner == 0 { break; }
+            corner = (corner - 1) & faces;
+        }
+    }
+    // Reflection flips the missing cap's moment, then subtracting it
+    // flips it back. Only the volume changes.
+    wet.fraction = if reflect { 1. - volume } else { volume };
+    wet.gradient = slope.max(0.);
+    if wet.fraction > 0. {
+        let local = std::array::from_fn(|i| {
+            2. * half[i] * rot[3 + i].signum() * moment[i] / wet.fraction
+        });
+        wet.center = add3(pos, mul_mat_vec(rot, local));
+    }
+}
+
 fn sphere_cap(wet: &mut water::Immersion, pos: [f64; 3], radius: f64) {
     let f = wet.fraction;
     wet.fraction = f * f * (3. - 2. * f);
@@ -110,6 +204,43 @@ fn cylinder_cap(
     wet.fraction = fraction.min(1.);
     wet.gradient = gradient.max(0.);
     wet.center = add3(pos, scale3(offset, 1. / fraction));
+}
+
+#[cfg(test)]
+#[test]
+fn box_waterline_matches_integrated_columns() {
+    let half = [2., 1., 1.5];
+    for (roll, pitch) in [
+        (0.5_f64, 0_f64), (-0.47, 0.61), (0.04, -0.03),
+        (0.8, 0.00001), (0.8, 0.0000003), (0.0000002, 0.35),
+    ] {
+        let (s, c) = roll.sin_cos();
+        let (u, v) = pitch.sin_cos();
+        let rot = [c, -s*v, s*u, s, c*v, -c*u, 0., u, v];
+        let extent = world_extents(&rot, half)[1];
+        for f in [0.04, 0.22, 0.5, 0.68, 0.93] {
+            let mut wet = water::Immersion { fraction: f, ..Default::default() };
+            box_cap(&mut wet, [0.; 3], &rot, half, extent);
+            let mut sum = [0.; 3];
+            let mut volume = 0.;
+            let n = 300;
+            for i in 0..n {
+                let x = ((2*i+1) as f64 / n as f64 - 1.) * half[0];
+                for j in 0..n {
+                    let z = ((2*j+1) as f64 / n as f64 - 1.) * half[2];
+                    let y = ((2.*f - 1.)*extent - x*rot[3] - z*rot[5]) / rot[4];
+                    let depth = (0.5 + y*0.5).clamp(0., 1.);
+                    volume += depth;
+                    sum = add3(sum, scale3([x, depth - 1., z], depth));
+                }
+            }
+            let norm = 1. / (n*n) as f64;
+            let reference = mul_mat_vec(&rot, scale3(sum, norm));
+            let error = len3(sub3(scale3(wet.center, wet.fraction), reference));
+            assert!((wet.fraction - volume*norm).abs() < 2e-5 && error < 2e-5,
+                "{roll} {pitch} {f}: {wet:?} vs {reference:?}, error {error}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -254,8 +385,10 @@ impl<'a> Water<'a> {
                 if wet.fraction <= 0. {
                     continue;
                 }
-                if matches!(part.shape, 0 | 2) && flat_surface(&wet, pos, ext[1]) {
-                    if part.shape == 2 {
+                if part.shape <= 2 && flat_surface(&wet, pos, ext[1]) {
+                    if part.shape == 1 {
+                        box_cap(&mut wet, pos, &rot, half, ext[1]);
+                    } else if part.shape == 2 {
                         cylinder_cap(&mut wet, pos, &rot, half, ext[1]);
                     } else if half[0] == half[1] && half[1] == half[2] {
                         sphere_cap(&mut wet, pos, half[0]);
