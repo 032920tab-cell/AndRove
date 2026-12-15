@@ -1419,11 +1419,16 @@ fn sleeping_welded_beam_notices_loss_of_its_only_solid_foot() {
     lua.load(format!(
         "{SETUP}\n{}",
         r#"
-        shelf = part(5,12,1)
+        shelf = part(0,12,1)
         shelf.Anchored = true
         shelf.CanTouch = false
-        core = part(0,20,1)
-        foot = part(5,20,1)
+        -- Balance both ends about the only foot so the beam can sleep
+        -- on the shelf and land level after the foot stops colliding.
+        core = part(-5,20,1)
+        counter = part(5,20,1)
+        foot = part(0,20,1)
+        local balance = Instance.new("WeldConstraint",counter)
+        balance.Part0,balance.Part1 = core,counter
         core.RootPriority = 100
         weld = Instance.new("WeldConstraint",core)
         weld.Part0,weld.Part1 = core,foot

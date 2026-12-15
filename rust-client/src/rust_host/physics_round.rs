@@ -1688,16 +1688,60 @@ fn convex_boundary(mut points: Vec<[f64; 3]>) -> Vec<[f64; 3]> {
     hull
 }
 
+pub(super) fn welded_ledge(
+    ctx: &world::WorldRef, body: &mut SimulatedAssembly, colliders: Colliders<'_>,
+    surfaces: &[SurfaceProps], load: f64, patches: impl Iterator<Item = (usize, usize, f64)>,
+) -> bool {
+    if body.horizontal_drive || body.local_mesh.is_some() || body.inertia.is_none()
+        || len3(sub3(col1(&body.rot), [0., 1., 0.])) > 1e-7
+    { return false; }
+    let mut points = Vec::new();
+    let mut friction = None;
+    let mut height = 0.;
+    for (member, index, area) in patches {
+        let floor = colliders.get(index);
+        let piece = precise::piece(body, member);
+        if area <= 0. || piece.shape != 1 || floor.shape & precise::MESH != 0 { return false; }
+        let Some(tile) = precise::posed(ctx, &floor.id, floor.shape, floor.bounds) else { return false };
+        if tile.shape != 1 { return false; }
+        let h = body.center()[1] - tile.position[1] - world_extents(&tile.rotation, scale3(tile.size, 0.5))[1];
+        if h <= 0. { return false; }
+        let motion = summaries::Motion::fixed(ctx, floor);
+        if motion.angular != [0.; 3] || motion.at(tile.position) != [0.; 3] { return false; }
+        let props = read_surface_props(ctx, &body.members[member].id);
+        let (mu, bounce) = combine_surface_props(props, floor.surface(surfaces));
+        if contact_restitution(load, bounce) != 0. || friction.is_some_and(|f| f != mu) {
+            return false;
+        }
+        friction = Some(mu);
+        height = h;
+        if !box_contact::floor_points(body, &piece, &tile, &mut points) { return false; }
+    }
+    let boundary = convex_boundary(points);
+    solve_ledge(body, [0.; 3], Some(&boundary), load, friction.unwrap_or_default(), height)
+}
+
 fn vertical_box_support(
     ctx: &world::WorldRef, body: &mut SimulatedAssembly, colliders: Colliders<'_>,
     surfaces: &[SurfaceProps], first: Patch, ties: &[Patch],
 ) -> bool {
     let [vx, vy, vz] = body.lin_vel;
     if vy >= 0. || vx != 0. || vz != 0. || body.ang_vel != [0.; 3]
-        || body.shape != 1 || body.compound() || body.local_mesh.is_some()
+        || first.2.area <= 0. || first.2.normal[1] < 1. - 1e-12
+    { return false; }
+    if body.compound() {
+        // Swept contacts number colliding solids, not all welded members.
+        let members: Vec<_> = body.members.iter().enumerate()
+            .filter_map(|(i, m)| m.can_collide.then_some(i)).collect();
+        let patches = std::iter::once(&first).chain(ties)
+            .map(|&(ordinal, index, face)| (members[ordinal], index, face.area));
+        if !welded_ledge(ctx, body, colliders, surfaces, -vy, patches) { return false; }
+        body.grounded = false;
+        return true;
+    }
+    if body.shape != 1 || body.local_mesh.is_some()
         || body.horizontal_drive || body.humanoid_id.is_some()
         || len3(sub3(col1(&body.rot), [0., 1., 0.])) > 1e-7
-        || first.2.area <= 0. || first.2.normal[1] < 1. - 1e-12
         || (ties.is_empty() && first.2.area >= 4. * body.half_size[0] * body.half_size[2])
     { return false; }
     let floor = colliders.get(first.1);
@@ -1716,7 +1760,7 @@ fn vertical_box_support(
         let Some(part) = precise::posed(ctx, &tile.id, tile.shape, tile.bounds) else {
             return false;
         };
-        if part.shape != 1 || !box_contact::floor_points(body, &part, &mut points) {
+        if part.shape != 1 || !box_contact::floor_points(body, &precise::piece(body, 0), &part, &mut points) {
             return false;
         }
     }
@@ -1725,7 +1769,7 @@ fn vertical_box_support(
     body.other_supports = (!ties.is_empty()).then(|| {
         ties.iter().map(|&(_, i, _)| colliders.get(i).id.clone()).collect()
     });
-    body.grounded = !solve_ledge(body, [0.; 3], Some(&boundary), -vy, mu);
+    body.grounded = !solve_ledge(body, [0.; 3], Some(&boundary), -vy, mu, body.half_size[1]);
     if body.grounded { body.lin_vel[1] = 0.; }
     true
 }
@@ -1741,23 +1785,35 @@ pub(super) fn ledge_tip(
     }
     if dot3(r, r) <= 1e-16 { return false; }
     let hull = if hit.ties.is_empty() { None } else { Some(support_hull(body, hit, colliders)) };
-    solve_ledge(body, r, hull.as_deref(), load, mu)
+    solve_ledge(body, r, hull.as_deref(), load, mu, body.half_size[1])
 }
 
 // Gravity acting on an initially still box. The nearest supported point
 // is the pivot. Solve per unit normal impulse: I*w = r - h*drag,
 // drag = f*h*w, where both horizontal axes share one Coulomb limit.
 fn solve_ledge(
-    body: &mut SimulatedAssembly, r: [f64; 3], hull: Option<&[[f64; 3]]>, load: f64, mu: f64,
+    body: &mut SimulatedAssembly, r: [f64; 3], hull: Option<&[[f64; 3]]>, load: f64, mu: f64, h: f64,
 ) -> bool {
-    let h = body.half_size[1];
+    // Tilt coordinates (x,z) represent angular velocity (-z,0,x).
+    // Project the assembly inverse inertia into this basis. Welded
+    // payloads need not be aligned with either horizontal axis.
+    let [xx, xz, zz] = if body.compound() {
+        let Some(inertia) = &body.inertia else { return false };
+        let solve = geometry::assembly_inertia::solve;
+        let Ok(x) = solve(inertia.tensor, [0., 0., body.mass]) else { return false };
+        let Ok(z) = solve(inertia.tensor, [-body.mass, 0., 0.]) else { return false };
+        [x[2], z[2], -z[0]]
+    } else {
+        let [x, _, z] = body.half_size;
+        [3. / (x*x + h*h), 0., 3. / (z*z + h*h)]
+    };
     let solve = |f: f64| {
-        let mut inv = [0.; 3];
-        for i in [0, 2] {
-            let width = body.half_size[i];
-            inv[i] = 1. / ((width * width + h * h) / 3. + f * h * h);
-        }
-        let weighted = |v: [f64; 3]| [v[0]*inv[0], 0., v[2]*inv[2]];
+        let b = f*h*h;
+        let shift = b * (xx*zz - xz*xz);
+        let det = 1. + b * (xx + zz + shift);
+        let weighted = |[x, _, z]: [f64; 3]| [
+            ((xx + shift)*x + xz*z) / det, 0., (xz*x + (zz + shift)*z) / det,
+        ];
         let mut pivot = r;
         if let Some(edges) = &hull {
             // Minimize rotational compliance on the visible boundary.
@@ -1779,12 +1835,12 @@ fn solve_ledge(
             }
         }
         let tilt = weighted(pivot);
-        (tilt, scale3(tilt, -f * h), dot3(pivot, tilt))
+        (tilt, scale3(tilt, -f * h), dot3(pivot, tilt), pivot)
     };
-    let (mut tilt, mut drag, mut compliance) = solve(1.);
-    if compliance == 0. { return false; }
+    let (mut tilt, mut drag, mut compliance, mut pivot) = solve(1.);
+    if compliance <= 1e-15 { return false; }
     if len3(drag) > mu {
-        (tilt, drag, compliance) = solve(0.);
+        (tilt, drag, compliance, pivot) = solve(0.);
         if mu > 0. {
             let (mut lo, mut hi) = (0., 1.);
             for _ in 0..36 {
@@ -1794,7 +1850,7 @@ fn solve_ledge(
                     hi = mid;
                 } else {
                     lo = mid;
-                    (tilt, drag, compliance) = trial;
+                    (tilt, drag, compliance, pivot) = trial;
                 }
             }
         }
@@ -1803,6 +1859,10 @@ fn solve_ledge(
     body.lin_vel = mul_mat_vec(&body.rot, scale3(drag, normal));
     body.lin_vel[1] = normal - load;
     body.ang_vel = mul_mat_vec(&body.rot, scale3([-tilt[2], 0., tilt[0]], normal));
+    if body.compound() {
+        let torque = cross3(sub3(pivot, [0., h, 0.]), add3(drag, [0., 1., 0.]));
+        body.ang_vel = body.spin(mul_mat_vec(&body.rot, scale3(torque, normal * body.mass)));
+    }
     true
 }
 

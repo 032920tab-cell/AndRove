@@ -254,14 +254,20 @@ fn clipped_face(reference: &BoxPose, k: usize, incident: &BoxPose, outward: V) -
     (origin, poly, count)
 }
 
-pub(super) fn floor_points(body: &SimulatedAssembly, tile: &geometry::PosedPrimitive, points: &mut Vec<V>) -> bool {
+pub(super) fn floor_points(
+    body: &SimulatedAssembly, member: &geometry::PosedPrimitive,
+    tile: &geometry::PosedPrimitive, points: &mut Vec<V>,
+) -> bool {
     let floor = BoxPose::from_frame(tile.position, tile.rotation, scale3(tile.size, 0.5));
     if !floor.axes.iter().any(|a| a[1].abs() > 1. - 1e-12) { return false; }
-    let (_, poly, count) = clipped_face(&BoxPose::new(body), 1, &floor, [0., -1., 0.]);
+    let base = BoxPose::from_frame(member.position, member.rotation, scale3(member.size, 0.5));
+    let Some(k) = base.axes.iter().position(|a| a[1].abs() > 1. - 1e-12) else { return false };
+    let (origin, poly, count) = clipped_face(&base, k, &floor, [0., -1., 0.]);
     if count < 3 { return false; }
     let inverse = transpose_mat(&body.rot);
+    let offset = sub3(origin, body.center());
     for &p in &poly[..count] {
-        let [x, _, z] = mul_mat_vec(&inverse, p);
+        let [x, _, z] = mul_mat_vec(&inverse, add3(p, offset));
         points.push([x, 0., z]);
     }
     true

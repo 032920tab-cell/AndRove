@@ -35,6 +35,41 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn welded_load_tips_about_the_support_independent_of_root() {
+    run(r#"
+        workspace.Gravity=120
+        local floor=body(0)
+        floor.Anchored,floor.CanCollide=true,true
+        floor.Size=v(10,2,10)
+        for _,case in {{false,0},{true,0},{false,.73},{true,-.46}} do
+            local reverse,rot=case[1],CFrame.Angles(0,case[2],0)
+            floor.CFrame=rot*CFrame.new(-4.5,48,0)
+            for _,mu in {0,.05,.8} do
+                local props=PhysicalProperties.new(1,mu,0)
+                floor.CustomPhysicalProperties=props
+                local base,weight=body(0),body(2)
+                base.CFrame=rot*CFrame.new(0,50,0)
+                weight.CFrame=rot*CFrame.new(2,50,0)
+                base.CanCollide=true
+                base.CustomPhysicalProperties=props
+                weight.RootPriority=if reverse then 10 else -10
+                local weld=Instance.new("WeldConstraint",base)
+                weld.Part0,weld.Part1=base,weight
+                step()
+                -- Two cubes have Izz/m=2/3+1 and center x=1.
+                local drag=math.min(mu,.5/(1+5/3))
+                local spin=(.5-drag)/(5/3)
+                local n=2/(1+.5*spin)
+                near(base.AssemblyAngularVelocity,rot*v(0,0,-spin*n),"welded spin")
+                near(weight.AssemblyLinearVelocity,rot*v(drag*n,n-2,0),"welded motion")
+                base:Destroy()
+                weight:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
 fn rotated_ledges_preserve_gravity_and_support_balance() {
     run(r#"
         workspace.Gravity=120

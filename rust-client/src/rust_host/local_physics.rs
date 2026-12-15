@@ -4858,6 +4858,13 @@ fn axis_response(
     let speed = body.lin_vel[axis];
     body.lin_vel[axis] = 0.;
     if body.humanoid_id.is_some() || speed == 0. { return false; }
+    if axis == 1 && speed < 0. && body.compound()
+        && body.lin_vel == [0.; 3] && body.ang_vel == [0.; 3]
+        && round::welded_ledge(ctx, body, colliders, surfaces, -speed,
+            std::iter::once(&hit.first).chain(&hit.ties).map(|p| (p.member, p.index, p.area)))
+    {
+        return false;
+    }
 
     // Each patch gets a share of the load. Evaluate slip against the same
     // incoming velocity for every patch so opposing belts cancel at a seam.
