@@ -476,6 +476,11 @@ impl Stepper {
 /// wall the body is pressed against, its top 0.6 above the bottom, stays out.
 const CORNER_FLOOR_SLACK: f64 = 0.25;
 
+pub(crate) fn floor_corners(root_half: Vec3) -> [(f64, f64); 4] {
+    let (hx, hz) = (root_half[0] * 0.9, root_half[2] * 0.9);
+    [(hx, hz), (hx, -hz), (-hx, hz), (-hx, -hz)]
+}
+
 /// Highest walkable floor hit by the rays under the root (centre first, then
 /// the footprint's corners for edges), within `reach` below the root's bottom.
 ///
@@ -500,9 +505,8 @@ pub(crate) fn probe_floor(world: &CollisionWorld, position: Vec3, dims: &Dimensi
         return Some(center);
     }
     let bottom = position[1] - dims.root_half[1];
-    let (hx, hz) = (dims.root_half[0] * 0.9, dims.root_half[2] * 0.9);
     let mut best: Option<Floor> = None;
-    for (dx, dz) in [(hx, hz), (hx, -hz), (-hx, hz), (-hx, -hz)] {
+    for (dx, dz) in floor_corners(dims.root_half) {
         if world.point_inside([position[0] + dx, position[1], position[2] + dz], scratch) {
             continue;
         }

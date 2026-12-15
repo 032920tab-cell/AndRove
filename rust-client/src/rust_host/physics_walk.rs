@@ -121,6 +121,18 @@ fn underside(c: Collider, center: [f64; 3], probe: f64) -> bool {
         .is_some_and(|(normal, depth)| normal[1] < -1e-6 && depth <= 2. * TOUCH_MARGIN)
 }
 
+// Test one surface without building a temporary collision world. The main
+// floor probe selects a support; other tiles can touch the same footprint.
+fn touches_feet(c: Collider, pos: [f64; 3], half: [f64; 3], leg: f64, params: &Params) -> bool {
+    let reach = half[1] + leg;
+    let hit = |(dx, dz): (f64, f64)| {
+        c.raycast([pos[0]+dx, pos[1], pos[2]+dz], [0.,-1.,0.], reach + TOUCH_MARGIN)
+            .is_some_and(|(distance, normal)| normal[1] >= params.max_slope_cos
+                && (distance - reach).abs() <= TOUCH_MARGIN)
+    };
+    hit((0., 0.)) || motion::floor_corners(half).into_iter().any(hit)
+}
+
 // Keep identities only for actual controller contacts. A filtered step may omit
 // the whole rig; neither its last pose nor a scan-local index is reusable.
 #[derive(Clone)]
@@ -166,11 +178,7 @@ impl ControllerContact {
         } else { Aabb3::from_center_extents(center, [probe; 3]) };
         let touching = |c| {
             if !self.floor { return underside(c, center, probe); }
-            let mut world = CollisionWorld::default();
-            world.local_set().push(c);
-            motion::probe_floor(&world, pos, &Dimensions { root_half, leg }, &settings.params,
-                leg + TOUCH_MARGIN, &mut Vec::new())
-                .is_some_and(|f| (pos[1] - root_half[1] - leg - f.height).abs() <= TOUCH_MARGIN)
+            touches_feet(c, pos, root_half, leg, &settings.params)
         };
         let character = scan.characters.get(model.as_str()).copied();
         if cols.nearby(area).any(|(_, col)| col.id == self.surface && col.can_touch && col.can_collide
@@ -219,15 +227,27 @@ pub(super) fn controller_contacts(
     }
     let (center, radius) = head_sphere(rider);
     let probe = radius + TOUCH_MARGIN;
-    let area = Aabb3::from_center_extents(center, [probe; 3]);
-    for (_, col) in cols.nearby(area) {
-        if !col.can_collide || !col.can_touch || !col.bounds.overlaps(&area, 0.)
+    let head = Aabb3::from_center_extents(center, [probe; 3]);
+    let half = rider.collision_half();
+    let mut feet = rider.pos;
+    feet[1] -= half[1] + rider.foot_clearance;
+    let sole = Aabb3::from_center_extents(feet, [half[0], TOUCH_MARGIN, half[2]]);
+    let mut area = head;
+    if rider.grounded { area.include(sole); }
+    for (index, col) in cols.nearby(area) {
+        let at_head = col.bounds.overlaps(&head, 0.);
+        let at_feet = rider.grounded && rider.floor_index != Some(index) && col.bounds.overlaps(&sole, 0.);
+        if (!at_head && !at_feet) || !col.can_collide || !col.can_touch
             || (rider.character_id.is_some() && rider.character_id == col.character_ancestor)
             || assembly_ignores_part(rider, &col.id, ignore)
         {
             continue;
         }
-        if shape(ctx, col).is_some_and(|c| underside(c, center, probe)) && record(&col.id, false) { break; }
+        let Some(c) = shape(ctx, col) else { continue };
+        if at_head && underside(c, center, probe) && record(&col.id, false) { break; }
+        if at_feet && rider.walk.as_ref().is_some_and(|w|
+            touches_feet(c, rider.pos, half, rider.foot_clearance, &w.params))
+            && record(&col.id, true) { break; }
     }
 }
 

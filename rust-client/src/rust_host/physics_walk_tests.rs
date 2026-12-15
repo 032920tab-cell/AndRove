@@ -1468,6 +1468,40 @@ fn unpowered_lift_does_not_ground_a_falling_rider() {
 }
 
 #[test]
+fn floor_seam_keeps_both_contacts_without_changing_the_primary_support() {
+    run_after(r#"
+        workspace.Baseplate.Position=v(0,-12,0)
+        local left=block(-2.2,-.5,0,4,1,6)
+        local right=block(1.8,-.5,0,4,1,6)
+        right.Material=Enum.Material.Slate
+        local below=block(0,-.55,0,6,1,6)
+        local excluded=block(-.9,-.5,0,.3,1,6)
+        local rule=Instance.new("NoCollisionConstraint",excluded)
+        rule.Part0,rule.Part1=root,excluded
+        local remote=block(40,20,0,1,1,1)
+        remote.Anchored=false
+        seam={}
+        root.Touched:Connect(function(p) if p==left then table.insert(seam,"begin") end end)
+        root.TouchEnded:Connect(function(p) if p==left then table.insert(seam,"end") end end)
+        h:Move(Vector3.zero,false)
+        steps(4)
+        local function check()
+            local parts=root:GetTouchingParts()
+            assert(table.find(parts,left) and table.find(parts,right),"missing seam contact")
+            assert(not table.find(parts,below) and not table.find(parts,excluded))
+            assert(h.FloorMaterial==Enum.Material.Slate,tostring(h.FloorMaterial))
+        end
+        check()
+        workspace:StepPhysics(1/60,{remote})
+        check()
+        walk()
+        steps(10)
+        local parts=root:GetTouchingParts()
+        assert(not table.find(parts,left) and table.find(parts,right),"crossed seam")
+    "#, r#"assert(table.concat(seam,",")=="begin,end",table.concat(seam,","))"#);
+}
+
+#[test]
 fn rider_retains_floor_contacts_until_jump_or_support_removal() {
     for moving in [false,true] {
         run_after(&format!(r#"
