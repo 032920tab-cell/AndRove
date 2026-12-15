@@ -1808,15 +1808,25 @@ pub(super) fn box_support(
         // Mirror pairs carry equal loads in a planar impact. Solving
         // their resultant at the midline prevents iteration order from
         // assigning unequal friction torques to opposite ends of a rail.
-        if balanced && !body.compound() && body.rot == IDENTITY_ROT && contacts.len() <= 32 {
-            for k in [0, 2] {
-                if travel[k] != 0. || !contacts.iter().all(|&(mut p, mu, target)| {
-                    p[k] = -p[k];
-                    target[k] == 0. && contacts.contains(&(p, mu, target))
+        if balanced && !body.compound() && contacts.len() <= 32 {
+            // The symmetry planes follow the box, including when a
+            // different local face is down. Allow CFrame float roundoff.
+            for axis in transpose_mat(&body.rot).chunks_exact(3) {
+                if axis[1].abs() > 1e-6 { continue; }
+                let n = normalize3([axis[0], 0., axis[2]]);
+                let tolerance2 = |v| 4e-14 * dot3(v, v).max(1.);
+                let planar = |v| dot3(v, n).powi(2) <= tolerance2(v);
+                if !planar(travel) || !contacts.iter().all(|&(p, mu, target)| {
+                    let mirror = sub3(p, scale3(n, 2. * dot3(p, n)));
+                    planar(target) && contacts.iter().any(|&(q, other_mu, other_target)| {
+                        let d = sub3(q, mirror);
+                        mu == other_mu && target == other_target && dot3(d, d) <= tolerance2(p)
+                    })
                 }) { continue; }
                 contacts.retain_mut(|(p, _, _)| {
-                    let keep = p[k] >= 0.;
-                    p[k] = 0.;
+                    let offset = dot3(*p, n);
+                    let keep = offset >= 0. || planar(*p);
+                    *p = sub3(*p, scale3(n, offset));
                     keep
                 });
                 contacts.dedup();

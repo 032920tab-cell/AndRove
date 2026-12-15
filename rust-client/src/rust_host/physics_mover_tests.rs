@@ -107,36 +107,40 @@ fn welded_load_tips_about_the_support_independent_of_root() {
 #[test]
 fn mixed_rebound_uses_relative_belt_motion_and_friction() {
     run(r#"
-        for _,case in {{0,.1},{40,.1},{150,0},{150,.1}} do
-            local spread,mu=case[1],case[2]
-            for _,sign in {-1,1} do
-                local a,b=body(0),body(0)
-                for side,belt in {[-1]=a,[1]=b} do
-                    belt.Anchored,belt.CanCollide=true,true
-                    belt.Position=v(side*1.5,48,0)
-                    belt.CustomPhysicalProperties=PhysicalProperties.new(1,mu,if side==sign then 1 else 0)
-                    belt.AssemblyLinearVelocity=v(100*sign+side*spread,0,if mu==0 then side*50 else 0)
-                    if mu==0 then belt.AssemblyAngularVelocity=v(0,side*3,0) end
+        for _,angle in {0,.42,-1.2,math.pi/2} do
+            local rot=CFrame.Angles(0,angle,0)
+            for _,case in {{0,.1},{40,.1},{150,0},{150,.1}} do
+                local spread,mu=case[1],case[2]
+                for _,sign in {-1,1} do
+                    local a,b=body(0),body(0)
+                    for side,belt in {[-1]=a,[1]=b} do
+                        belt.Anchored,belt.CanCollide=true,true
+                        belt.CFrame=rot*CFrame.new(side*1.5,48,0)
+                        belt.CustomPhysicalProperties=PhysicalProperties.new(1,mu,if side==sign then 1 else 0)
+                        belt.AssemblyLinearVelocity=rot*v(100*sign+side*spread,0,if mu==0 then side*50 else 0)
+                        if mu==0 then belt.AssemblyAngularVelocity=v(0,side*3,0) end
+                    end
+                    local box=body(0)
+                    box.CFrame=rot*CFrame.new(0,50.125,0)
+                    if sign<0 then box.CFrame*=CFrame.Angles(math.pi/2,0,0) end
+                    box.CanCollide=true
+                    box.CustomPhysicalProperties=PhysicalProperties.new(1,mu,.5)
+                    box.AssemblyLinearVelocity=v(0,-15,0)
+                    workspace:StepPhysics(1/60,{box})
+                    -- Opposing belts subtract traction. Solve for the load
+                    -- on the bouncier rail using the two normal moment arms
+                    -- (.5 and -1) and the unit lever arm of friction.
+                    local traction=mu*23.75
+                    if spread>100 then
+                        local strong=(5*2/3+(1+mu)*23.75)/(1.5+2*mu)
+                        traction=mu*(2*strong-23.75)
+                    end
+                    near(box.AssemblyLinearVelocity,rot*v(sign*traction,8.75,0),"belt lift and traction")
+                    near(box.AssemblyAngularVelocity,rot*v(0,0,sign*5),"belt roll")
+                    box:Destroy()
+                    a:Destroy()
+                    b:Destroy()
                 end
-                local box=body(0)
-                box.Position=v(0,50.125,0)
-                box.CanCollide=true
-                box.CustomPhysicalProperties=PhysicalProperties.new(1,mu,.5)
-                box.AssemblyLinearVelocity=v(0,-15,0)
-                workspace:StepPhysics(1/60,{box})
-                -- Opposing belts subtract traction. Solve for the load
-                -- on the bouncier rail using the two normal moment arms
-                -- (.5 and -1) and the unit lever arm of friction.
-                local traction=mu*23.75
-                if spread>100 then
-                    local strong=(5*2/3+(1+mu)*23.75)/(1.5+2*mu)
-                    traction=mu*(2*strong-23.75)
-                end
-                near(box.AssemblyLinearVelocity,v(sign*traction,8.75,0),"belt lift and traction")
-                near(box.AssemblyAngularVelocity,v(0,0,sign*5),"belt roll")
-                box:Destroy()
-                a:Destroy()
-                b:Destroy()
             end
         end
     "#);
