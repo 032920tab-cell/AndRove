@@ -819,7 +819,13 @@ impl Shapes {
                     }
                     let mut offset = [0.; 3];
                     offset[AXIS] = candidate - initial;
+                    let end = frame.time;
+                    if delta != 0. {
+                        let fraction = (offset[AXIS] / delta).clamp(0., 1.);
+                        frame.time -= (1. - fraction) * (delta / body.lin_vel[AXIS]);
+                    }
                     frame.fixed(member, summaries::Motion::of(body).translated(offset), col, face);
+                    frame.time = end;
                 }
                 next = if positive {
                     next.min(candidate)

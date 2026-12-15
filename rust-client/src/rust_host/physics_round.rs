@@ -1395,14 +1395,28 @@ pub(super) fn swept_fixed(
     }
     // Even an axis-aligned box needs the actual obstacle normal to slide
     // on ramps. A compound's bounds include followers far from its root.
-    let path = bounds.swept(scale3(body.lin_vel, h));
+    let travel = scale3(body.lin_vel, h);
+    let path = bounds.swept(travel);
+    // A diagonal approach to a wall must advance both horizontal axes
+    // to the first hit before computing the next contact. Sequential axis
+    // clipping would report a later X hit before an earlier Z hit. Keep
+    // existing face contacts on the resting-contact friction path.
+    let diagonal = travel[0].abs() > 1e-9 && travel[2].abs() > 1e-9;
     let stationary = dot3(body.lin_vel, body.lin_vel) < 1e-18;
     colliders.nearby(path).any(|(_, col)| {
         col.can_collide
             && ((bounds.overlaps(&col.bounds, -1e-7)
                 && (!body.compound()
                     || solids(body).any(|(_, _, _, area)| area.overlaps(&col.bounds, -1e-7))))
-                || (!stationary && col.shape != 1 && path.overlaps(&col.bounds, 1e-6)))
+                || (!stationary && col.shape != 1 && path.overlaps(&col.bounds, 1e-6))
+                || (diagonal && path.overlaps(&col.bounds, 1e-6)
+                    && [0, 2].into_iter().any(|k| {
+                        if travel[k] > 0. {
+                            bounds.max[k] < col.bounds.min[k] - 1e-7
+                        } else {
+                            bounds.min[k] > col.bounds.max[k] + 1e-7
+                        }
+                    })))
     })
 }
 

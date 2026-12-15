@@ -9495,6 +9495,44 @@ mod tests {
     }
 
     #[test]
+    fn slow_box_reports_each_axis_at_its_contact_time() {
+        let (lua, _ctx, sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity = 0
+            local v = Vector3.new
+            local function block(pos,size,fixed)
+                local p = Instance.new("Part",workspace)
+                p.Size,p.Position,p.Anchored = size,pos,fixed
+                p.CustomPhysicalProperties = PhysicalProperties.new(1,0,0)
+                return p
+            end
+            local origin = v(0,40,0)
+            xwall = block(origin+v(2.125,0,0),v(2,20,20),true)
+            zwall = block(origin-v(0,0,2.0625),v(20,20,2),true)
+            local box = block(origin,v(2,2,2),false)
+            box:BindToCollisionSummaries(function(rows) reports=rows end)
+            box.AssemblyLinearVelocity = v(12,0,-12)
+            workspace:StepPhysics(1/60,{box})
+            local second = block(origin+v(0,4,0),v(2,2,2),false)
+            second:BindToCollisionSummaries(function(rows) straight=rows end)
+            second.AssemblyLinearVelocity = v(12,0,0)
+            workspace:StepPhysics(1/60,{second})
+        "#).exec().unwrap();
+        let poll = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(30));
+        assert!(poll.errors.is_empty(), "{:?}", poll.errors);
+        lua.load(r#"
+            assert(#reports==2,#reports)
+            assert(math.abs(reports[1].Time-1/192)<1e-7,reports[1].Time)
+            assert(math.abs(reports[2].Time-1/96)<1e-7,reports[2].Time)
+            assert(reports[1].Part1==zwall and reports[2].Part1==xwall)
+            assert(math.abs(reports[1].Point.X-.0625)<1e-5,tostring(reports[1].Point))
+            assert(reports[1].RelativeVelocity==Vector3.new(-12,0,12))
+            assert(reports[2].RelativeVelocity==Vector3.new(-12,0,0))
+            assert(#straight==1 and math.abs(straight[1].Time-1/60-1/96)<1e-7)
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn collision_summary_clock_tracks_wall_then_dynamic_rebound() {
         let (lua, _ctx, sched) = setup_world(vec![]);
         lua.load(r#"
