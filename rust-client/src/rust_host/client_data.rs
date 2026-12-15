@@ -76,6 +76,10 @@ pub trait Provider: 'static {
     /// `appearance` takes a user ID and returns an avatar record;
     /// `outfitAvatar` takes an outfit ID and accepts a record or outfitModel wrapper.
     /// `outfitDetails` uses the same key and accepts PascalCase outfit records.
+    /// With inventory consent, unkeyed `inventory` and `outfits` accept
+    /// arrays or {data: [...]} of rows or numeric IDs. Missing names and
+    /// types may come from items/productInfo.Asset or outfitDetails/outfitAvatar.
+    /// Only the supplied list determines membership and order.
     /// `items` and `bundles` take decimal IDs. Their public catalog fields
     /// also supply marketplace details when productInfo is absent.
     /// Bundle Items or BundledItems accept public records or asset IDs.

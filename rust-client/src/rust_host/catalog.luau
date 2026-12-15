@@ -57,6 +57,64 @@ end
 local function matches(value,kind)
     return value==kind or value==kind.Name or value==kind.Value
 end
+-- Membership always comes from the authorized list. Resolve only local
+-- metadata, never an ownership flag or a whole public detail record.
+local function listed(topic)
+    local list=read(topic)
+    if type(list)~="table" then return {} end
+    return if type(list.data)=="table" then list.data else list
+end
+local function reference(value)
+    if type(value)=="number" and value>0 and value<2^53 and value%1==0 then return value end
+end
+local function summary(topic,id,outfit)
+    local row=if topic=="productInfo" then read(topic,"Asset",id) else read(topic,id)
+    if type(row)~="table" then return end
+    if outfit and type(row.outfitModel)=="table" then row=row.outfitModel end
+    if topic=="productInfo" then
+        if row.TargetId~=nil and row.TargetId~=id then return end
+    elseif (row.Id~=nil and row.Id~=id) or (row.id~=nil and row.id~=id) then return end
+    if not outfit and row.AssetId~=nil and row.AssetId~=id then return end
+    local name=row.Name or row.name
+    local out={Id=id,Name=if type(name)=="string" then name else nil}
+    if outfit then
+        out.Source=row.OutfitSource or row.Source or row.source
+        out.Type=row.OutfitType or row.Type or row.type
+    else
+        out.AssetType=row.AssetType or row.assetType
+        out.AssetTypeId=row.AssetTypeId or row.assetTypeId
+    end
+    for key,value in out do
+        if type(value)~="string" and type(value)~="number" and typeof(value)~="EnumItem" then
+            out[key]=nil
+        end
+    end
+    return out
+end
+local function entries(outfit)
+    local rows,cache={},{}
+    for _,value in ipairs(listed(if outfit then "outfits" else "inventory")) do
+        local row=if type(value)=="table" then value else {}
+        local id=reference(if type(value)=="number" then value else
+            (if outfit then row.OutfitId else row.AssetId) or row.Id)
+        local complete=if outfit then (row.Source or row.OutfitSource) and (row.Type or row.OutfitType)
+            else row.AssetType or row.AssetTypeId
+        if id and (not complete or not row.Name) then
+            local details=cache[id]
+            if details==nil then
+                details=if outfit then summary("outfitDetails",id,true) or summary("outfitAvatar",id,true)
+                    else summary("items",id,false) or summary("productInfo",id,false)
+                cache[id]=details or false
+            end
+            if details then
+                for key,v in details do if row[key]==nil then row[key]=v end end
+            end
+        end
+        if next(row) then table.insert(rows,row) end
+    end
+    return rows
+end
+
 function M.GetAnimationsAsync(_,user)
     if typeof(user)=="User" then
         assert(user.DomainId==game.GameId,"User belongs to another experience")
@@ -71,7 +129,7 @@ function M.GetAnimationsAsync(_,user)
             for _,item in Enum.AvatarAssetType:GetEnumItems() do
                 if item.Name:match("Animation$") then types[item.Name],types[item.Value]=true,true end
             end
-            for _,row in read("inventory") or {} do
+            for _,row in entries(false) do
                 local kind=row.AssetType or row.AssetTypeId
                 if types[kind] or (typeof(kind)=="EnumItem" and types[kind.Name]) then
                     table.insert(rows,row)
@@ -99,8 +157,8 @@ function M.GetFavoriteAsync(_,id,kind)
     local value=read("favorites",kind.Name,positive(id))
     if value~=nil then return value==true end
     if kind==Enum.AvatarItemType.Asset then
-        for _,item in read("inventory") or {} do
-            if (item.AssetId or item.Id)==id then return item.IsFavorite==true end
+        for _,item in ipairs(listed("inventory")) do
+            if type(item)=="table" and (item.AssetId or item.Id)==id then return item.IsFavorite==true end
         end
     end
     return false
@@ -122,7 +180,7 @@ function M.GetInventoryAsync(_,types)
         select[t.Name],select[t.Value]=true,true
     end
     local rows={}
-    for _,row in read("inventory") or {} do
+    for _,row in entries(false) do
         local kind=row.AssetType or row.AssetTypeId
         if not next(select) or select[kind] or (typeof(kind)=="EnumItem" and select[kind.Name]) then
             table.insert(rows,row)
@@ -133,7 +191,7 @@ end
 function M.GetOutfitsAsync(_,source,kind)
     inventory()
     local rows={}
-    for _,row in read("outfits") or {} do
+    for _,row in entries(true) do
         if (not source or source==Enum.OutfitSource.All or matches(row.OutfitSource or row.Source,source))
         and (not kind or kind==Enum.OutfitType.All or matches(row.OutfitType or row.Type,kind)) then
             table.insert(rows,row)

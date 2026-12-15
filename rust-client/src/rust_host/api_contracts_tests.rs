@@ -57,6 +57,47 @@ fn restricted_methods_are_callable_but_reject_client_requests() -> Result<()> {
 }
 
 #[test]
+fn inventory_and_outfit_pages_resolve_only_authorized_local_references() -> Result<()> {
+    let (lua, w) = setup()?;
+    world::set_engine_property(&w, "player", "UserId", json!(19), None)?;
+    w.borrow_mut().snapshot["client_api"] = json!({
+        "inventory":{"data":[11,{"AssetId":12,"IsFavorite":true,"Name":"mine"},13,14,11,16]},
+        "items":{"11":{"Name":"Cap","AssetType":"Hat","Internal":"hidden"},
+                 "12":{"Name":"Walk","AssetTypeId":24},"13":{"Id":99,"AssetType":"Hat"},
+                 "15":{"Name":"Not owned","AssetType":"Hat"}},
+        "productInfo":{"Asset":{"14":{"AssetId":14,"Name":"Brim","AssetTypeId":8},
+                                "16":{"AssetId":16,"TargetId":99,"AssetTypeId":8}}},
+        "outfits":[5,{"Id":6,"Source":"Purchased"}],
+        "outfitDetails":{"5":{"Name":"Fit","Source":"Created","Type":"Avatar","Private":1}},
+        "outfitAvatar":{"6":{"outfitModel":{"id":6,"name":"Boots","type":"Shoes","assets":[]}}}
+    });
+    lua.load(r#"
+        local a=game:GetService("AvatarEditorService")
+        assert(not pcall(a.GetInventoryAsync,a,{}))
+        assert(not pcall(a.GetOutfitsAsync,a))
+        assert(not pcall(a.GetFavoriteAsync,a,12,Enum.AvatarItemType.Asset))
+    "#).exec()?;
+    w.borrow_mut().snapshot["client_api"]["inventoryAccess"] = json!(true);
+    lua.load(r#"
+        local a=game:GetService("AvatarEditorService")
+        local page=a:GetInventoryAsync({Enum.AvatarAssetType.Hat})
+        local rows=page:GetCurrentPage()
+        assert(#rows==3 and rows[1].Name=="Cap" and rows[2].Name=="Brim" and rows[3].Id==11)
+        assert(rows[1].Internal==nil)
+        rows[1].Name="edited"
+        assert(rows[3].Name=="Cap" and page:GetCurrentPage()[1].Name=="Cap")
+        assert(a:GetFavorite(12,Enum.AvatarItemType.Asset))
+        assert(not a:GetFavorite(15,Enum.AvatarItemType.Asset))
+        local animations=game:GetService("AnimationClipProvider"):GetAnimationsAsync(19):GetCurrentPage()
+        assert(#animations==1 and animations[1].Name=="mine")
+        local fits=a:GetOutfits(Enum.OutfitSource.Created):GetCurrentPage()
+        assert(#fits==1 and fits[1].Name=="Fit" and fits[1].Private==nil)
+        local boots=a:GetOutfitsAsync(Enum.OutfitSource.Purchased):GetCurrentPage()
+        assert(#boots==1 and boots[1].Name=="Boots" and boots[1].Assets==nil)
+    "#).exec()
+}
+
+#[test]
 fn client_catalogs_respect_user_choices_and_missing_items() -> Result<()> {
     let (lua, w) = setup()?;
     w.borrow_mut().snapshot["client_api"] = json!({
