@@ -478,6 +478,7 @@ struct Row {
 enum AngularCommand {
     Modern(orientation::Target, f64),
     Legacy(physics_angular::LegacyMotor),
+    Resolved,
 }
 
 fn inverse_inertia(body: &SimulatedAssembly) -> [[f64; 3]; 3] {
@@ -490,6 +491,7 @@ pub(super) struct Coupled {
     changes: Vec<[f64; 3]>,
     targets: Vec<AngularCommand>,
     pushes: Vec<align::Push>,
+    isolated: Vec<std::ops::Range<usize>>,
 }
 
 impl Coupled {
@@ -526,12 +528,16 @@ impl Coupled {
         struct Degree {
             count: [usize; 2],
             servos: usize,
+            legacy_spin: usize,
             position: bool,
         }
         let mut degree = vec![Degree::default(); bodies.len()];
         for (i, k, _, reaction, angular, position) in drives.clone() {
             if matches!(bodies[i].movers[k], MoverSpec::BodyPosition(_)) {
                 degree[i].servos += 1;
+            }
+            if angular && bodies[i].movers[k].frame().is_none() {
+                degree[i].legacy_spin += 1;
             }
             for j in [Some(i), reaction].into_iter().flatten() {
                 degree[j].count[angular as usize] += 1;
@@ -554,6 +560,15 @@ impl Coupled {
                 continue;
             }
             let group = if angular { &mut spins } else { &mut linear };
+            // Rows are ordered by body. With one fixed-reference speed
+            // constraint and only local legacy motors, the final speed is
+            // known if the constraint has enough torque to maintain it.
+            if angular && !mixed && reference.is_none() && degree[i].legacy_spin + 1 == n
+                && bodies[i].movers[k].frame().is_some()
+            {
+                let start = group.rows.partition_point(|row| row.body < i);
+                group.isolated.push(start..start + n);
+            }
             let block_size = if angular {
                 n
             } else if matches!(bodies[i].movers[k], MoverSpec::BodyPosition(_)) {
@@ -581,7 +596,7 @@ impl Coupled {
         (linear, spins)
     }
 
-    fn prepare_angular(&mut self, bodies: &[SimulatedAssembly], h: f64) {
+    fn prepare_angular(&mut self, bodies: &mut [SimulatedAssembly], h: f64) {
         if self.rows.is_empty() {
             return;
         }
@@ -616,12 +631,43 @@ impl Coupled {
             row.basis = axes(columns[0], columns[1], columns[2]);
             row.impulse = [0.; 3];
         }
+        for range in &self.isolated {
+            let rows = &mut self.rows[range.clone()];
+            let commands = &mut self.targets[range.clone()];
+            let Some((index, speed, cap)) = commands.iter().enumerate().find_map(|(k, c)| {
+                match c {
+                    AngularCommand::Modern(orientation::Target::All(speed), cap) if *cap > 0. =>
+                        Some((k, *speed, *cap)),
+                    _ => None,
+                }
+            }) else { continue };
+            let body = &mut bodies[rows[index].body];
+            if body.inertia.is_none() {
+                continue;
+            }
+            let frame = body.movers[rows[index].mover].frame().unwrap();
+            let speed = add3(speed, frame.support_velocity());
+            let mut required = body.momentum(sub3(speed, body.ang_vel));
+            for command in commands.iter() {
+                if let AngularCommand::Legacy(motor) = command {
+                    required = sub3(required, motor.at_speed(speed));
+                }
+            }
+            if len3(required) <= cap {
+                rows[index].impulse = required;
+                body.ang_vel = speed;
+                for command in commands {
+                    *command = AngularCommand::Resolved;
+                }
+            }
+        }
     }
 
     fn angular_pass(&mut self, bodies: &mut [SimulatedAssembly]) -> f64 {
         let mut largest = 0.0_f64;
         for (row, command) in self.rows.iter_mut().zip(&self.targets) {
             let (target, cap) = match command {
+                AngularCommand::Resolved => continue,
                 AngularCommand::Modern(target, cap) => (*target, *cap),
                 AngularCommand::Legacy(motor) => {
                     let inverse = std::array::from_fn(|i| std::array::from_fn(|j| row.basis[3*i+j]));

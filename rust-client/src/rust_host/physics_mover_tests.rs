@@ -4905,6 +4905,48 @@ fn legacy_position_notifies_once_per_target_at_point_one_stud() {
 }
 
 #[test]
+fn stiff_legacy_motors_balance_at_imposed_nonzero_spin() {
+    run(r#"
+        for _,reverse in {false,true} do
+            p.CFrame = CFrame.new(0,50,0)
+            p.AssemblyAngularVelocity = Vector3.zero
+            local function brake()
+                local m = Instance.new("AngularVelocity",p)
+                m.Attachment0 = a
+                m.RelativeTo = Enum.ActuatorRelativeTo.World
+                m.MaxTorque = 10000
+                m.AngularVelocity = v(0,0,2)
+                return m
+            end
+            local m = reverse and brake()
+            local g = Instance.new("BodyGyro",p)
+            g.MaxTorque = v(0,0,1200)
+            g.D,g.P = 100000,0
+            local s = Instance.new("BodyAngularVelocity",p)
+            s.MaxTorque = v(0,0,600)
+            s.AngularVelocity = v(0,0,2.015625)
+            s.P = 16384
+            if not reverse then m = brake() end
+            step()
+            near(p.AssemblyAngularVelocity,v(0,0,2))
+            -- Required net torque 640; damping -1200; spin drive +256.
+            near(m:GetDebugAppliedTorque(0),v(0,0,1584))
+            -- With the spin drive removed and damping equal to I/h,
+            -- 320 torque can sustain only 0.5 rad/s from rest this step.
+            s:Destroy()
+            p.AssemblyAngularVelocity = Vector3.zero
+            g.D = 320
+            m.MaxTorque = 320
+            step()
+            near(p.AssemblyAngularVelocity,v(0,0,.5))
+            near(m:GetDebugAppliedTorque(0),v(0,0,320))
+            m:Destroy()
+            g:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn legacy_spin_and_gyro_balance_and_transfer_full_load_to_brakes() {
     run(r#"
         local function spin()

@@ -10,6 +10,13 @@ pub(super) struct LegacyMotor {
 }
 
 impl LegacyMotor {
+    pub(super) fn at_speed(&self, speed: [f64; 3]) -> [f64; 3] {
+        std::array::from_fn(|i| {
+            let value = self.drive[i] - self.damping * speed[i];
+            value.clamp(-self.limits[i], self.limits[i])
+        })
+    }
+
     pub(super) fn project(
         &self,
         body: &SimulatedAssembly,
