@@ -72,6 +72,70 @@ pub(super) fn rotation_error(a: &[f64; 9], b: &[f64; 9]) -> Option<([f64; 3], f6
     Some((axis, sine.atan2(cosine)))
 }
 
+// Response to a unit slide impulse. Eliminate axial translation first,
+// then solve common rotation and (for cylinders) independent twist.
+pub(super) fn drive_pair(
+    a: &mut SimulatedAssembly,
+    b: &mut SimulatedAssembly,
+    axis: [f64; 3],
+    point: [f64; 3],
+    pivot: Option<Pivot>,
+    desired: f64,
+    max_change: f64,
+    max_impulse: f64,
+) {
+    let total = a.mass + b.mass;
+    let mu = a.mass * b.mass / total;
+    let r = sub3(b.center(), a.center());
+    let project = |v| sub3(v, scale3(axis, dot3(axis, v)));
+    let c = cross3(r, axis);
+    let arm = sub3(b.center(), point);
+    let relative = sub3(b.ang_vel, a.ang_vel);
+    let drift = add3(cross3(a.ang_vel, r), cross3(relative, arm));
+    let speed = dot3(axis, sub3(sub3(b.lin_vel, a.lin_vel), drift));
+    if desired == speed || max_impulse <= 0. {
+        return;
+    }
+    let inertia = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]].map(|n| {
+        add3(
+            add3(a.momentum(n), b.momentum(n)),
+            scale3(cross3(r, project(cross3(n, r))), mu),
+        )
+    });
+    let Ok(mut omega) = geometry::assembly_inertia::solve(inertia, scale3(c, -1.)) else {
+        return;
+    };
+    let mut twist = [0.; 3];
+    if let Some(p) = pivot {
+        let tangent = cross3(p.axis, arm);
+        let spin = b.momentum(p.axis);
+        let coupling = add3(spin, scale3(cross3(r, project(tangent)), mu));
+        if let Ok(response) = geometry::assembly_inertia::solve(inertia, coupling) {
+            let effective = dot3(p.axis, spin) + mu * dot3(tangent, project(tangent))
+                - dot3(coupling, response);
+            if effective > 0. {
+                let rate = -(dot3(tangent, axis) + dot3(coupling, omega)) / effective;
+                if !p.stop.is_some_and(|s| s.blocks(rate * (desired - speed))) {
+                    omega = sub3(omega, scale3(response, rate));
+                    twist = scale3(p.axis, rate);
+                }
+            }
+        }
+    }
+    let motion = add3(cross3(omega, r), cross3(twist, arm));
+    let inverse = 1. / mu - dot3(axis, motion);
+    if inverse <= 0. {
+        return;
+    }
+    let change = (desired - speed).clamp(-max_change, max_change);
+    let impulse = (change / inverse).clamp(-max_impulse, max_impulse);
+    let dv = scale3(add3(scale3(axis, 1. / mu), project(motion)), impulse);
+    a.lin_vel = sub3(a.lin_vel, scale3(dv, b.mass / total));
+    b.lin_vel = add3(b.lin_vel, scale3(dv, a.mass / total));
+    a.ang_vel = add3(a.ang_vel, scale3(omega, impulse));
+    b.ang_vel = add3(b.ang_vel, scale3(add3(omega, twist), impulse));
+}
+
 pub(super) struct Pivot {
     pub point: [f64; 3],
     pub axis: [f64; 3],

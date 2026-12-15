@@ -5149,47 +5149,36 @@ fn apply_constraint_actuators(
             }
             let s = dot3(sub3(p1, p0), axis);
             let vs = dot3(sub3(v1, v0), axis);
-            let (desired_v, limit_dv) = if actuator_type == 1 {
+            let (desired_v, max_change, max_force) = if actuator_type == 1 {
                 if motor_max_force <= 0.0 {
                     return;
                 }
-                let dv_f = if motor_max_force.is_finite() {
-                    motor_max_force * inv_sum * h
-                } else {
-                    f64::INFINITY
-                };
-                let dv_a = if motor_max_accel.is_finite() {
-                    motor_max_accel * h
-                } else {
-                    f64::INFINITY
-                };
-                (velocity, dv_f.min(dv_a))
+                (velocity, motor_max_accel.max(0.) * h, motor_max_force)
             } else {
                 if servo_max_force <= 0.0 {
                     return;
                 }
                 let dv = ((target_position - s) * responsiveness.min(1. / h)).clamp(-speed, speed);
-                let max_dv = if servo_max_force.is_finite() {
-                    servo_max_force * inv_sum * h
-                } else {
-                    f64::INFINITY
-                };
-                (dv, max_dv)
+                (dv, f64::INFINITY, servo_max_force)
             };
+            if let (Some(i), Some(j)) = (mc.ep0.body(), mc.ep1.body()) {
+                if let Ok([a, b]) = assemblies.get_disjoint_mut([i, j]) {
+                    let pivot = spin.as_ref().map(|spin| slider::Pivot {
+                        point: p1,
+                        axis: col0(&r1),
+                        stop: spin.angular_stop(&r0, &r1),
+                    });
+                    slider::drive_pair(a, b, axis, p1, pivot, desired_v, max_change, max_force * h);
+                }
+                return;
+            }
+            let limit_dv = max_change.min(max_force * inv_sum * h);
             let diff_v = desired_v - vs;
             let applied_dv = if limit_dv >= diff_v.abs() {
                 diff_v
             } else {
                 diff_v.signum() * limit_dv
             };
-            if inv_m0 > 0. && inv_m1 > 0. {
-                // Use one line of action even if the rail is offset from
-                // the centers of mass. A motor cannot add net momentum.
-                let impulse = scale3(axis, applied_dv / inv_sum);
-                mc.ep0.push(assemblies, p1, scale3(impulse, -1.));
-                mc.ep1.push(assemblies, p1, impulse);
-                return;
-            }
             if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
                 assemblies[asm_idx].lin_vel = sub3(
                     assemblies[asm_idx].lin_vel,

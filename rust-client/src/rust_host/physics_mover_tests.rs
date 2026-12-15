@@ -2005,6 +2005,57 @@ fn cylindrical_pair_tracks_offset_spin_at_the_attachment() {
 }
 
 #[test]
+fn cylindrical_pair_linear_drive_obeys_force_acceleration_and_servo_caps() {
+    run(r#"
+        local q,b = body(0)
+        b.CFrame = CFrame.new(0,0,2)*CFrame.Angles(0,0,math.pi/2)
+        local c = Instance.new("CylindricalConstraint",workspace)
+        c.Attachment0,c.Attachment1 = a,b
+        c.InclinationAngle = 90
+        c.Velocity,c.Speed,c.TargetPosition,c.ServoMaxForce = 5,1,4,10000
+        -- Only q rotates: inverse slide mass = 1/4 + 2^2/(16/3) = 1.
+        for _,case in {{192,10000,.8},{10000,60,.25},{10000,10000,1,true}} do
+            c.ActuatorType = if case[4] then Enum.ActuatorType.Servo else Enum.ActuatorType.Motor
+            c.MotorMaxForce,c.MotorMaxAcceleration = case[1],case[2]
+            p.CFrame = CFrame.new(0,50,0)
+            q.CFrame = p.CFrame*CFrame.new(0,0,-2)
+            p.AssemblyAngularVelocity,q.AssemblyAngularVelocity = Vector3.zero,Vector3.zero
+            p.AssemblyLinearVelocity,q.AssemblyLinearVelocity = Vector3.zero,Vector3.zero
+            workspace:StepPhysics(1/240)
+            local speed = case[3]
+            near(q:GetVelocityAtPosition(b.WorldPosition)-p:GetVelocityAtPosition(b.WorldPosition),
+                a.WorldAxis*speed,"slide speed")
+            near(p.AssemblyAngularVelocity,Vector3.zero,"centered reaction")
+            near(q.AssemblyAngularVelocity,v(0,.375*speed,0),"offset torque")
+            near(q.AssemblyLinearVelocity,v(.125*speed,0,0),"center velocity")
+        end
+    "#);
+}
+
+#[test]
+fn sliding_pair_offset_motor_caps_attachment_speed_not_center_speed() {
+    for class in ["PrismaticConstraint", "CylindricalConstraint"] {
+        run(&r#"
+            local q,b = body(0)
+            q.Position = v(0,52,0)
+            a.Position = v(0,2,0)
+            local c = Instance.new("CLASS",workspace)
+            c.Attachment0,c.Attachment1 = a,b
+            c.ActuatorType = Enum.ActuatorType.Motor
+            c.Velocity,c.MotorMaxForce = 1,10000
+            workspace:StepPhysics(1/240)
+            local relative = q:GetVelocityAtPosition(b.WorldPosition)-p:GetVelocityAtPosition(b.WorldPosition)
+            near(relative,a.WorldAxis,"attachment speed")
+            -- Inverse slide mass = 1/4 + 2^2/(32/3) = 5/8.
+            near(q.AssemblyLinearVelocity,v(.2,0,0),"slider center")
+            near(p.AssemblyLinearVelocity,-q.AssemblyLinearVelocity,"rail reaction")
+            near(p.AssemblyAngularVelocity,v(0,0,.3),"rail rotation")
+            near(q.AssemblyAngularVelocity,p.AssemblyAngularVelocity,"shared rotation")
+        "#.replace("CLASS", class));
+    }
+}
+
+#[test]
 fn sliding_pair_offset_motor_preserves_total_momentum() {
     for class in ["PrismaticConstraint", "CylindricalConstraint"] {
         run(&r#"
