@@ -3910,6 +3910,9 @@ fn web_backed_methods_answer_from_roblox_and_cache() {
                 ]}),
                 "https://inventory.roblox.com/v1/users/77/items/GamePass/555" => json!({"data": [{"id": 555}]}),
                 "https://inventory.roblox.com/v1/users/77/items/GamePass/556" => json!({"data": []}),
+                "https://inventory.roblox.com/v1/users/77/items/GamePass/557" => json!({"data":[{"id":555}]}),
+                "https://inventory.roblox.com/v1/users/77/items/GamePass/558" => json!({"data":[{"id":558,"userId":78}]}),
+                "https://inventory.roblox.com/v1/users/77/items/GamePass/559" => json!({"data":[],"nextPageCursor":"more"}),
                 "https://users.roblox.com/v1/users/1" => json!({"id": 1, "name": "Roblox"}),
                 "https://users.roblox.com/v1/users/404" => return Err("HTTP 404 (Not Found)".into()),
                 "https://badges.roblox.com/v1/users/77/badges/awarded-dates?badgeIds=42" => json!({"data": [{"badgeId": 42}]}),
@@ -3946,6 +3949,12 @@ fn web_backed_methods_answer_from_roblox_and_cache() {
             results.notIn = p:IsInGroup(999)
             local m = game:GetService("MarketplaceService")
             results.asset = m:GetProductInfo(1818)
+            results.owned = m:UserOwnsGamePassAsync(77,555)
+            results.detail = m:GetPassOwnershipAsync(p,555)
+            results.absent = m:GetPassOwnershipAsync(p,556)
+            for i=557,559 do
+                assert(not pcall(m.UserOwnsGamePassAsync,m,77,i))
+            end
             results.asset.Name = "changed"
             results.fresh = m:GetProductInfoAsync(1818,Enum.InfoType.Asset)
             results.wrong = pcall(m.GetProductInfoAsync,m,1819)
@@ -3970,6 +3979,7 @@ fn web_backed_methods_answer_from_roblox_and_cache() {
         assert(results.notIn == false, "not in another group")
         assert(results.fresh.Name=="Classic Sword" and results.fresh.PriceInRobux==0)
         assert(results.fresh.Owned==nil and results.fresh.Creator==nil)
+        assert(results.owned and results.detail.IsOwned and results.absent.IsOwned==false)
         assert(results.wrong==false and results.pass==false)
         assert(results.name == "Roblox", "GetNameFromUserIdAsync")
         assert(results.failed and results.failed:find("404"), "a missing user fails: " .. tostring(results.failed))
@@ -3977,6 +3987,7 @@ fn web_backed_methods_answer_from_roblox_and_cache() {
     let urls = canned.0.lock().unwrap().clone();
     let roles = urls.iter().filter(|u| u.ends_with("/groups/roles")).count();
     assert_eq!(urls.iter().filter(|u| u.ends_with("/1818/details")).count(), 1);
+    assert_eq!(urls.iter().filter(|u| u.ends_with("/GamePass/555")).count(), 1);
     assert_eq!(roles, 1, "the user's groups are fetched once and reused: {urls:?}");
 }
 

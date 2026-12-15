@@ -55,6 +55,8 @@ impl Cache {
         // awarded later in this same session.
         if matches!(q, Request::BadgeAwards(..) | Request::Friends(_) | Request::FriendIds(_)) { return; }
         if matches!(q, Request::Thumbnail(..)) && v.is_null() { return; }
+        // A negative lookup must not hide a pass acquired later.
+        if matches!(q, Request::GamePass(..)) && *v != true { return; }
         self.remove(&q);
         let bytes = estimate(&v)
             + q.url().len()

@@ -6245,12 +6245,6 @@ fn ws_physics_throttling(lua: &Lua, ctx: &WorldRef, _: &str, _: MultiValue) -> m
 }
 method_wrapper!(ws_real_physics_fps, workspace_method, "GetRealPhysicsFPS");
 method_wrapper!(ws_num_awake_parts, workspace_method, "GetNumAwakeParts");
-method_wrapper!(mps_pass_details, marketplace_service_method, "GetPassOwnershipAsync");
-method_wrapper!(
-    mps_owns_gamepass,
-    marketplace_service_method,
-    "UserOwnsGamePassAsync"
-);
 method_wrapper!(
     mps_player_owns_asset,
     marketplace_service_method,
@@ -7782,6 +7776,63 @@ fn inventory_has_asset(lua: &Lua, ctx: &WorldRef, player: &str, user: i64, asset
     false
 }
 
+pub(super) fn pass_ownership(
+    lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue, details: bool,
+) -> mlua::Result<super::web_lookup::Start> {
+    use super::web_lookup::{Request, Start};
+    let method = if details { "GetPassOwnershipAsync" } else { "UserOwnsGamePassAsync" };
+    if args.len() != 2 {
+        let first = if details { "player" } else { "userId" };
+        return Err(mlua::Error::runtime(format!("{method} expects ({first}, gamePassId)")));
+    }
+    if args.front().is_none_or(Value::is_nil) {
+        return Err(mlua::Error::runtime("Argument 1 missing or nil"));
+    }
+    let user = if details {
+        player_user_id(ctx, &live_player_arg(ctx, args.front(), method)?)
+    } else {
+        service_i64_arg(args.front(), method, "userId")?
+    };
+    let pass = nonnegative_i64_arg(args.get(1), method, "gamePassId")?;
+    let valid = 1..(1_i64 << 53);
+    if details && !valid.contains(&pass) {
+        return Err(mlua::Error::runtime("Expected a positive integer"));
+    }
+    let answer = move |lua: &Lua, owned: bool| -> mlua::Result<MultiValue> {
+        let value = if details {
+            let row = lua.create_table_with_capacity(0, 1)?;
+            row.raw_set("IsOwned", owned)?;
+            Value::Table(row)
+        } else {
+            Value::Boolean(owned)
+        };
+        Ok(MultiValue::from_vec(vec![value]))
+    };
+    let service = id.to_owned();
+    Start::session_first(lua, ctx, move |lua, ctx| {
+        if let Some(row) = ownership_record(lua, ctx, "passOwnership", user, pass) {
+            if details && row.is_object() {
+                return Ok(Some(MultiValue::from_vec(vec![values::from_json(lua, &row)?])));
+            }
+            return answer(lua, row["IsOwned"] == true).map(Some);
+        }
+        let owned = with_marketplace_service_state(lua, ctx, |state| {
+            state.user_gamepasses.get(&(user, pass)).copied()
+                .or_else(|| state.wildcard_gamepasses.get(&pass).copied())
+        }).or_else(|| bool_attribute_override(ctx, &service,
+            &format!("GamePass_{user}_{pass}"), &format!("GamePass_{pass}")));
+        if let Some(flag) = owned {
+            return answer(lua, flag).map(Some);
+        }
+        if !valid.contains(&user) || !valid.contains(&pass) || ctx.borrow().snapshot["offline_sandbox"] == true {
+            return answer(lua, false).map(Some);
+        }
+        Ok(None)
+    }, || Ok(Request::GamePass(user, pass)), Rc::new(move |lua, row| {
+        answer(lua, row.as_bool().ok_or_else(|| mlua::Error::runtime("Game pass ownership unavailable"))?)
+    }))
+}
+
 fn marketplace_service_method(
     lua: &Lua,
     ctx: &WorldRef,
@@ -7795,56 +7846,6 @@ fn marketplace_service_method(
     let values = collect_args(args);
     let mut out = MultiValue::new();
     match method {
-        "UserOwnsGamePassAsync" | "GetPassOwnershipAsync" => {
-            let details = method == "GetPassOwnershipAsync";
-            if values.len() != 2 {
-                let first = if details { "player" } else { "userId" };
-                return Err(mlua::Error::runtime(format!("{method} expects ({first}, gamePassId)")));
-            }
-            // Roblox (checked): a nil userId is a missing argument.
-            if values.first().is_none_or(Value::is_nil) {
-                return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()));
-            }
-            let user_id = if details {
-                let player = live_player_arg(ctx, values.first(), method)?;
-                player_user_id(ctx, &player)
-            } else {
-                service_i64_arg(values.first(), method, "userId")?
-            };
-            let pass_id = nonnegative_i64_arg(values.get(1), method, "gamePassId")?;
-            if details && !(1..(1_i64 << 53)).contains(&pass_id) {
-                return Err(mlua::Error::runtime("Expected a positive integer"));
-            }
-            let record = ownership_record(lua, ctx, "passOwnership", user_id, pass_id);
-            let owned = record.as_ref()
-                .map(|r| r["IsOwned"] == true)
-                .or_else(|| {
-                    with_marketplace_service_state(lua, ctx, |state| {
-                        state.user_gamepasses.get(&(user_id, pass_id)).copied()
-                            .or_else(|| state.wildcard_gamepasses.get(&pass_id).copied())
-                    })
-                })
-                .or_else(|| {
-                    bool_attribute_override(
-                        ctx,
-                        id,
-                        &format!("GamePass_{user_id}_{pass_id}"),
-                        &format!("GamePass_{pass_id}"),
-                    )
-                })
-                .unwrap_or(false);
-            if details {
-                if let Some(row) = record.filter(Json::is_object) {
-                    out.push_back(values::from_json(lua, &row)?);
-                } else {
-                    let row = lua.create_table_with_capacity(0, 1)?;
-                    row.raw_set("IsOwned", owned)?;
-                    out.push_back(Value::Table(row));
-                }
-            } else {
-                out.push_back(Value::Boolean(owned));
-            }
-        }
         "PlayerOwnsAsset" | "PlayerOwnsAssetAsync" => {
             if values.len() != 2 {
                 return Err(mlua::Error::RuntimeError(format!(
@@ -9446,9 +9447,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_method(ctx, "DataModel", "GetJobsInfo", dm_get_jobs_info);
     world::register_class_keyed_getter(ctx, "GamePassService", "PlayerHasPass", legacy_pass_method);
     for (name, method) in [
-        ("UserOwnsGamePassAsync", mps_owns_gamepass as world::Method),
-        ("GetPassOwnershipAsync", mps_pass_details),
-        ("PlayerOwnsAsset", mps_player_owns_asset),
+        ("PlayerOwnsAsset", mps_player_owns_asset as world::Method),
         ("PlayerOwnsAssetAsync", mps_player_owns_asset_async),
         ("PlayerOwnsBundle", mps_player_owns_bundle),
         ("PlayerOwnsBundleAsync", mps_player_owns_bundle_async),

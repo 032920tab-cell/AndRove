@@ -1078,6 +1078,51 @@ fn replaced_badge_reader_cannot_supply_late_ownership() -> Result<()> {
 }
 
 #[test]
+fn game_pass_rechecks_absence_and_prefers_host_denials_over_cached_results() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    struct Changing(AtomicUsize);
+    impl Fetch for Changing {
+        fn fetch(&self, req: &Request) -> std::result::Result<serde_json::Value, String> {
+            if req.url() != "https://inventory.roblox.com/v1/users/19/items/GamePass/9" {
+                return Err("unexpected pass request".into());
+            }
+            Ok(if self.0.fetch_add(1, Ordering::Relaxed)==0 {
+                json!({"data":[]})
+            } else {
+                json!({"data":[{"id":9,"type":"GamePass","private":"hidden"}]})
+            })
+        }
+    }
+    let (lua, w) = setup()?;
+    world::set_engine_property(&w, "player", "UserId", json!(19), None)?;
+    let s = scheduler_for(&lua)?;
+    let fetch = Arc::new(Changing(AtomicUsize::new(0)));
+    set_fetch(&lua,fetch.clone());
+    lua.load(r#"
+        m=game:GetService("MarketplaceService")
+        p=game.Players.LocalPlayer
+        task.spawn(function()
+            assert(not m:UserOwnsGamePassAsync(19,9))
+            local record=m:GetPassOwnershipAsync(p,9)
+            assert(record.IsOwned and record.private==nil)
+            assert(m:UserOwnsGamePassAsync(19,9))
+            done=true
+        end)
+    "#).exec()?;
+    for _ in 0..200 {
+        tick(&lua, &s);
+        if lua.load("return done==true").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load("assert(done)").exec()?;
+    w.borrow_mut().snapshot["client_api"]["passOwnership"] = json!({"19":{"9":{"IsOwned":false}}});
+    lua.load("assert(not m:GetPassOwnershipAsync(p,9).IsOwned and not m:UserOwnsGamePassAsync(19,9))").exec()?;
+    assert_eq!(fetch.0.load(Ordering::Relaxed),2);
+    Ok(())
+}
+
+#[test]
 fn marketplace_patch_resolves_pending_assets_before_web_reply() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, pending_count, Fetch, Request};
     use std::sync::{Arc, Mutex};

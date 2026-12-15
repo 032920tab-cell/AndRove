@@ -51,6 +51,7 @@ pub(crate) enum Request {
     GroupRoles(i64),
     GroupInfo(i64),
     BadgeInfo(i64),
+    GamePass(i64, i64),
     BadgeAwards(u64, i64, Vec<i64>),
     Friends(i64),
     FriendIds(i64),
@@ -69,6 +70,7 @@ impl Request {
             Request::GroupRoles(_) => "https://groups.roblox.com/v2/users",
             Request::GroupInfo(_) => "https://groups.roblox.com/v1/groups",
             Request::BadgeInfo(_) => "https://badges.roblox.com/v1/badges",
+            Request::GamePass(..) => "https://inventory.roblox.com/v1/users",
             Request::BadgeAwards(..) => "host:badge-awards",
             Request::Friends(_) | Request::FriendIds(_) => "host:friends",
         }
@@ -93,6 +95,7 @@ impl Fetch for Https {
             return Err("refusing a request outside roblox.com".into());
         }
         let result = match request {
+            Request::GamePass(..) => return Err("unexpanded lookup".into()),
             Request::FriendIds(_) | Request::Friends(_) | Request::Users(_) | Request::GroupRoles(_) | Request::GroupInfo(_) | Request::BadgeInfo(_) | Request::BadgeAwards(..) | Request::Thumbnail(..) =>
                 return Err("unexpanded lookup".into()),
             Request::Get(url) => self.0.get(url).set("Accept", "application/json").call(),
@@ -157,6 +160,27 @@ fn fetch_awards(reader: &dyn super::client_data::BadgeAwardReader, user: i64, id
 }
 
 fn fetch_request(fetch: &dyn Fetch, request: &Request) -> Result<Json, String> {
+    if let Request::GamePass(user, pass) = request {
+        let response = fetch.fetch(&Request::Get(format!(
+            "{}/{user}/items/GamePass/{pass}", request.url()
+        )))?;
+        let matches = |row: &Json| {
+            ["UserId", "userId"].iter().all(|k| row.get(*k).is_none_or(|n| n.as_i64() == Some(*user)))
+                && ["GamePassId", "gamePassId", "PassId", "passId"].iter()
+                    .all(|k| row.get(*k).is_none_or(|n| n.as_i64() == Some(*pass)))
+        };
+        if matches(&response) {
+            match response["data"].as_array().map(Vec::as_slice) {
+                Some([row]) if matches(row) && row["id"].as_i64() == Some(*pass)
+                    && row.get("Id").is_none_or(|n| n.as_i64() == Some(*pass))
+                    && row.get("type").is_none_or(|v| v == "GamePass") => return Ok(Json::Bool(true)),
+                Some([]) if ["nextPageCursor", "previousPageCursor"].iter()
+                    .all(|k| response[*k].is_null() || response[*k] == "") => return Ok(Json::Bool(false)),
+                _ => {}
+            }
+        }
+        return Err("Invalid game pass ownership response".into());
+    }
     if let Request::Thumbnail(user, url) = request {
         let response = fetch.fetch(&Request::Get(url.clone()))?;
         let row = response["data"].as_array().and_then(|rows| match rows.as_slice() {
@@ -1396,6 +1420,8 @@ pub(super) use catalog_queries::search_rows;
 mod store_queries;
 
 const METHODS: &[(&str, &str, Starter)] = &[
+    ("MarketplaceService", "UserOwnsGamePassAsync", |l,c,s,a| super::services::pass_ownership(l,c,s,a,false)),
+    ("MarketplaceService", "GetPassOwnershipAsync", |l,c,s,a| super::services::pass_ownership(l,c,s,a,true)),
     ("MarketplaceService", "GetProductInfo", |l,c,_,a| super::services::product_info::start(l,c,"GetProductInfo",a)),
     ("MarketplaceService", "GetProductInfoAsync", |l,c,_,a| super::services::product_info::start(l,c,"GetProductInfoAsync",a)),
     ("UserService", "GetUserInfosByUserIdsAsync", user_infos),

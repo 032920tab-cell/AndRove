@@ -2956,6 +2956,7 @@ fn marketplace_service_auto_provisions_ownership_overrides_product_info_pages_an
         "version": 1,
         "sequence": 1,
         "local_player": "plr",
+        "offline_sandbox": true,
         "client_api": {"productInfo": {
             "Asset": {"1818": {"Name":"Classic Sword","ProductId":54,"PriceInRobux":0,
                 "Creator":{"Id":1,"Name":"Roblox","CreatorType":"User","HasVerifiedBadge":true}}},
