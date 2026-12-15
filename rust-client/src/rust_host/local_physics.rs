@@ -4904,6 +4904,21 @@ fn axis_response(
             if magnitude > 1e-9 {
                 change = scale3(slip, (budget / magnitude).min(1.));
             }
+            if axis == 1 && speed < 0. && surface[axis] == 0. && rebound == 0.
+                && (body.pos[axis] - body.step_start[axis]).abs() < 1e-6
+                && !split && body.shape == 1 && !body.compound() && body.rot == IDENTITY_ROT
+                && body.ang_vel == [0.; 3] && body.local_mesh.is_none()
+                && patch.area >= 4. * body.half_size[0] * body.half_size[2] * (1. - 1e-6)
+            {
+                if let Some((dir, drag, lift, rate)) =
+                    round::edge_tip(body.half_size, axis, slip, normal_delta, mu)
+                {
+                    body.lin_vel[dir] += drag;
+                    body.lin_vel[axis] = lift;
+                    body.ang_vel[2-dir] = if dir == 0 { rate } else { -rate };
+                    return true;
+                }
+            }
             let rate = motion.angular[axis] - body.ang_vel[axis];
             if rate.abs() > 1e-8 && patch.area > 0. && magnitude < budget {
                 body.ensure_inertia(ctx);

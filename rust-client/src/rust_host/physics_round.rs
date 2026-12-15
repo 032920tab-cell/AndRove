@@ -1635,6 +1635,34 @@ pub(super) fn advance(
 
 type Patch = (usize, usize, summaries::Face);
 
+// A box supported across its base can shift pressure up to the trailing
+// edge. Beyond that point solve the edge's no-penetration and friction
+// conditions together. All impulses here are per unit mass.
+pub(super) fn edge_tip(
+    half: [f64; 3], normal: usize, slip: [f64; 3], load: f64, mu: f64,
+) -> Option<(usize, f64, f64, f64)> {
+    let u = (normal + 1) % 3;
+    let v = (normal + 2) % 3;
+    let axis = if slip[u].abs() > slip[v].abs() { u } else { v };
+    if slip[3 - normal - axis].abs() > 1e-7 { return None; }
+    let (height, width) = (half[normal], half[axis]);
+    let speed = slip[axis].abs();
+    if height * speed.min(mu * load) <= width * load { return None; }
+    // I*w = height*drag - width*N, N = load + width*w.
+    // Stick if drag + height*w = speed, else slide with drag = mu*N.
+    let pivot = (height * height + width * width) / 3. + width * width;
+    let stick = (height * speed - width * load) / (pivot + height * height);
+    let slope = mu * height - width;
+    let denom = pivot - width * mu * height;
+    // A nonpositive sliding response admits no finite positive normal
+    // load in this edge model. Leave it to the ordinary contact solver.
+    if denom <= 1e-10 * pivot { return None; }
+    let rate = stick.min(load * slope / denom);
+    let drag = (speed - height * rate).min(mu * (load + width * rate));
+    let sign = slip[axis].signum();
+    Some((axis, sign * drag, width * rate, sign * rate))
+}
+
 // Tiling a flat support must not replace one finite friction patch with
 // several independent brakes. Compare velocities at the same world point:
 // rotating tiles can have different center speeds but one rigid motion.
@@ -1796,22 +1824,39 @@ pub(super) fn fixed_impulse(
             // balance the tipping moment of sliding friction. Only do so
             // while the resultant still passes through the contact face.
             let slide = (speed / arm.inverse).min(budget);
-            let balanced = (body.was_grounded || dot3(sub3(body.pos, body.step_start), n).abs() < 1e-6)
+            let supported = (body.was_grounded || dot3(sub3(body.pos, body.step_start), n).abs() < 1e-6)
                 && body.shape == 1 && !body.compound() && body.local_mesh.is_none()
                 && share == 1. && area > 0. && restitution == 0. && impulse > 0.
                 && len3(cross3(local.arm, n)) < 1e-6
-                && len3(cross3(body.ang_vel, n)) < 1e-7
-                && {
+                && len3(cross3(body.ang_vel, n)) < 1e-7;
+            let balanced = supported && {
                     let rot = transpose_mat(&body.rot);
                     let normal = mul_mat_vec(&rot, n);
                     let shift = mul_mat_vec(&rot, scale3(axis, len3(local.arm) * slide / impulse));
-                    (0..3).any(|k| {
+                    let face = (0..3).find(|&k| {
                         let u = (k + 1) % 3;
                         let v = (k + 2) % 3;
                         normal[k].abs() > 1. - 1e-8
                             && area >= 4. * body.half_size[u] * body.half_size[v] * (1. - 1e-6)
-                            && shift[u].abs() <= body.half_size[u] && shift[v].abs() <= body.half_size[v]
-                    })
+                    });
+                    if let Some(k) = face {
+                        let slip = mul_mat_vec(&rot, scale3(tangent, -1.));
+                        if let Some((dir, push, lift, rate)) = edge_tip(
+                            body.half_size, k, slip, impulse * arm.inverse, budget / impulse,
+                        ).filter(|_| dot3(surface, n).abs() < 1e-7)
+                        {
+                            let mut unit = [0.; 3];
+                            unit[dir] = 1.;
+                            let along = mul_mat_vec(&body.rot, unit);
+                            body.lin_vel = add3(body.lin_vel, add3(scale3(along, push), scale3(n, lift)));
+                            body.ang_vel = add3(body.ang_vel, scale3(cross3(along, n), rate));
+                            body.grounded = false;
+                            body.floor_index = None;
+                            body.other_supports = None;
+                            return restitution;
+                        }
+                        (0..3).all(|i| shift[i].abs() <= body.half_size[i])
+                    } else { false }
                 };
             drag = if balanced { slide } else { (share * speed / local.response(body, axis)).min(budget) };
             let push = scale3(axis, -drag);

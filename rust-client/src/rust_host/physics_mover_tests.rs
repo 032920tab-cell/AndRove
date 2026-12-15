@@ -35,6 +35,39 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn tall_box_tips_about_the_loaded_edge_only_after_traction_exceeds_support() {
+    run(r#"
+        workspace.Gravity=120
+        local floor=body(0)
+        floor.Size=v(50,2,50)
+        floor.Position=v(0,45,0)
+        floor.Anchored,floor.CanCollide=true,true
+        local props=PhysicalProperties.new(1,.5,0)
+        floor.CustomPhysicalProperties=props
+        for _,axis in {Vector3.xAxis,-Vector3.zAxis,v(1,0,-1).Unit} do
+            for _,speed in {.4,.5,1,10} do
+                local box=body(0)
+                box.Size=v(2,8,2)
+                if axis.X~=0 and axis.Z~=0 then
+                    box.CFrame=CFrame.new(0,50,0)*CFrame.Angles(0,math.pi/4,0)
+                end
+                box.CanCollide=true
+                box.CustomPhysicalProperties=props
+                floor.AssemblyLinearVelocity=axis*speed
+                workspace:StepPhysics(1/60,{box})
+                -- I/m = 17/3. The trailing edge stays at zero normal
+                -- velocity and the base cannot outrun the conveyor.
+                local w=math.clamp((4*speed-2)/(17/3+1+16),0,2/(17/3+1-2))
+                local drag=math.min(speed-4*w,.5*(2+w))
+                near(box.AssemblyAngularVelocity,axis:Cross(Vector3.yAxis)*w,"tip")
+                near(box.AssemblyLinearVelocity,axis*drag+Vector3.yAxis*w,"edge lift")
+                box:Destroy()
+            end
+        end
+    "#);
+}
+
+#[test]
 fn centered_turntable_grips_flat_faces_and_releases_point_contacts() {
     run(r#"
         workspace.Gravity=120
