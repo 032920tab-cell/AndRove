@@ -75,7 +75,9 @@ pub trait Provider: 'static {
     /// `dynamicHeads` maps decimal head and face asset IDs to {Id}.
     /// `appearance` takes a user ID and returns an avatar record;
     /// `outfitAvatar` takes an outfit ID and accepts a record or outfitModel wrapper.
-    /// `items` and `bundles` take decimal IDs. `bundlesByAsset` returns
+    /// `items` and `bundles` take decimal IDs. Their public catalog fields
+    /// also supply marketplace details when productInfo is absent.
+    /// `bundlesByAsset` returns
     /// bundle IDs or rows for an asset ID. `recommendedBundles` takes a
     /// bundle ID; `recommendedAssets` takes a type name and context ID
     /// ("0" for defaults). Both accept arrays of public rows or numeric

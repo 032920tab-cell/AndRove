@@ -126,6 +126,90 @@ pub(in crate::rust_host) fn metadata<T>(
         .map(read)
 }
 
+// Project catalog detail rows into the existing public product schema.
+// Do not forward host dictionaries, ownership flags, or bundled contents.
+fn catalog_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Table> {
+    let field = |name: &str, alias: &str| row.get(name).unwrap_or(&row[alias]);
+    let (target, alias) = if kind == "Asset" {
+        ("AssetId", "assetId")
+    } else {
+        ("BundleId", "bundleId")
+    };
+    if field("Id", "id").as_i64() != Some(id)
+        || ["Id", "id", "TargetId", "targetId", target, alias]
+            .iter()
+            .any(|key| row.get(*key).is_some_and(|v| v.as_i64() != Some(id)))
+        || ["ItemType", "itemType", "InfoType", "infoType"]
+            .iter()
+            .any(|key| row.get(*key).is_some_and(|v| v != kind))
+    {
+        return Err(invalid());
+    }
+    let product = field("Product", "product");
+    let creator = field("Creator", "creator");
+    let mut info = serde_json::json!({});
+    for (name, alias) in [
+        ("Name", "name"),
+        ("Description", "description"),
+        ("ProductId", "productId"),
+        ("PriceInRobux", "priceInRobux"),
+        ("PriceStatus", "priceStatus"),
+        ("IsForSale", "isForSale"),
+        ("Created", "created"),
+        ("Updated", "updated"),
+        ("CollectibleItemId", "collectibleItemId"),
+        ("CollectibleProductId", "collectibleProductId"),
+    ] {
+        let value = field(name, alias);
+        if value.is_string() || value.is_boolean() || value.is_number() {
+            info[name] = value.clone();
+        }
+    }
+    if kind == "Asset" {
+        let ty = field("AssetType", "assetType");
+        if let Some(code) = ty.as_i64().or_else(|| {
+            let name = ty.as_str()?;
+            crate::rust_host::enums::catalog_iter("AssetType")?
+                .find(|(s, _)| *s == name)
+                .map(|(_, v)| i64::from(v))
+        }) {
+            info["AssetTypeId"] = code.into();
+        }
+    }
+    for (name, value) in [
+        ("PriceInRobux", field("Price", "price")),
+        ("PriceInRobux", &product["priceInRobux"]),
+        ("ProductId", &product["id"]),
+    ] {
+        if info[name].is_null() && value.is_i64() {
+            info[name] = value.clone();
+        }
+    }
+    for (key, flat, alias, nested) in [
+        (
+            "CreatorTargetId",
+            "CreatorTargetId",
+            "creatorTargetId",
+            "id",
+        ),
+        ("CreatorType", "CreatorType", "creatorType", "type"),
+        ("Name", "CreatorName", "creatorName", "name"),
+        (
+            "HasVerifiedBadge",
+            "CreatorHasVerifiedBadge",
+            "creatorHasVerifiedBadge",
+            "hasVerifiedBadge",
+        ),
+    ] {
+        let v = field(flat, alias);
+        let v = if v.is_null() { &creator[nested] } else { v };
+        if v.is_string() || v.is_boolean() || v.is_number() {
+            info["Creator"][key] = v.clone();
+        }
+    }
+    public_info(lua, &info, kind, id)
+}
+
 pub(super) fn lookup(
     lua: &Lua,
     ctx: &WorldRef,
@@ -134,6 +218,16 @@ pub(super) fn lookup(
 ) -> mlua::Result<Option<Table>> {
     if let Some(result) = metadata(lua, ctx, kind, id, |row| public_info(lua, row, kind, id)) {
         return result.map(Some);
+    }
+    if matches!(kind, "Asset" | "Bundle") {
+        let topic = if kind == "Asset" { "items" } else { "bundles" };
+        let key = id.to_string();
+        if let Some(data) = ctx.borrow().snapshot["client_api"].get(topic) {
+            return catalog_info(lua, &data[&key], kind, id).map(Some);
+        }
+        if let Some(row) = client_data::lookup(lua, topic, Some(&key), None) {
+            return catalog_info(lua, &row, kind, id).map(Some);
+        }
     }
     if kind == "Product" {
         let game = scoped_user::experience(ctx);

@@ -438,6 +438,48 @@ fn marketplace_metadata_separates_targets_and_scopes_developer_products() {
 }
 
 #[test]
+fn marketplace_reads_public_catalog_fields_without_guessing_sale_status() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    vm.patch_client_data(json!({"items":null})).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "items":{
+            "7":{"id":7,"name":"Blue Hat","assetType":8,"price":25,"productId":123,
+                "creatorTargetId":9,"creatorName":"Artist","creatorType":"Group",
+                "creatorHasVerifiedBadge":true,"owned":true,"debug":"hidden"},
+            "8":{"Id":9,"Name":"Wrong ID"},
+            "9":{"Id":9,"ItemType":"Bundle","Name":"Wrong type"},
+            "10":{"Id":10,"Name":"Catalog name"},
+            "11":{"Id":11,"Name":"Red","AssetType":"Hat","Price":0},
+            "12":{"Id":12,"Name":"Conflicting asset","assetId":13}
+        },
+        "bundles":{"7":{"id":7,"name":"Blue Set","product":{"id":555,"priceInRobux":50},
+            "creator":{"id":27,"name":"Designer","type":"User","private":1}}},
+        "productInfo":{"Asset":{"10":{"Name":"Preferred"}}}
+    }))))).unwrap();
+    run(&mut vm, r#"
+        local m=game:GetService("MarketplaceService")
+        local a=m:GetProductInfoAsync(7)
+        assert(a.Name=="Blue Hat" and a.AssetTypeId==8 and a.PriceInRobux==25)
+        assert(a.TargetId==7 and a.ProductId==123 and a.AssetId==7)
+        assert(a.Creator.CreatorTargetId==9 and a.Creator.HasVerifiedBadge and a.Creator.Name=="Artist")
+        assert(a.Owned==nil and a.Debug==nil and a.IsForSale==nil)
+        local b=m:GetProductInfo(7,Enum.InfoType.Bundle)
+        assert(b.Name=="Blue Set" and b.ProductId==555 and b.PriceInRobux==50 and b.AssetId==nil)
+        assert(b.Creator.Name=="Designer" and b.Creator.CreatorTargetId==27 and b.Creator.private==nil)
+        assert(not pcall(m.GetProductInfo,m,8) and not pcall(m.GetProductInfo,m,9))
+        assert(m:GetProductInfo(10).Name=="Preferred")
+        assert(m:GetProductInfo(11).AssetTypeId==8 and m:GetProductInfo(11).PriceInRobux==0)
+        assert(not pcall(m.GetProductInfo,m,12))
+    "#);
+    vm.patch_client_data(json!({"items":{"7":{"Id":7,"Name":"Updated"}}})).unwrap();
+    run(&mut vm, r#"
+        local m=game:GetService("MarketplaceService")
+        assert(m:GetProductInfoAsync(7).Name=="Updated")
+        assert(not pcall(m.GetProductInfo,m,11))
+    "#);
+}
+
+#[test]
 fn catalog_id_lists_resolve_by_kind_without_crossing_snapshot_topics() {
     let mut initial=snapshot();
     initial["client_api"]["items"]=json!({
