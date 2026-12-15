@@ -35,6 +35,56 @@ fn authored_environment_is_an_overlay_over_persistent_executor_globals() {
 }
 
 #[test]
+fn received_player_aliases_track_changes_in_shared_and_eager_worlds() {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    use std::collections::HashMap;
+    for shared in [false,true] {
+        let mut store=WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"p","class_name":"Player","name":"Tester","parent":"game","received_creation_complete":true,
+             "properties":{"UserId":7,"HasVerifiedBadge":false,"AccountAgeReplicate":235,"FollowUserIdReplicated":9000000001_i64,"MembershipTypeReplicate":4}}
+        ]})).unwrap();
+        let schema=Schema {version:3,flags:0,enums:vec![],classes:vec![],properties:vec![],events:vec![],strings:vec![],names:vec![],lr_types:vec![],parent_property_id:0,decoded_bytes:0};
+        let context=ProjectionContext::new(&schema,HashMap::new()).unwrap();
+        let view=SharedWorldView::projected(store.view(),context.clone());
+        let mut session=Session::new();
+        let mut initial_world = store.to_snapshot();
+        initial_world["local_player"] = json!("p");
+        initial_world["session_player"] = json!({"user":7,"properties":{
+            "AccountAge":1,"MembershipType":1,"FollowUserId":2,"HasVerifiedBadge":true
+        }});
+        session.request_value_with_world(&json!({"op":"init","memory_mb":32,"snapshot":initial_world}),shared.then_some(&view)).unwrap();
+        let initial=command(&mut session,json!({"op":"execute","source":r#"
+            p=game.Tester
+            assert(p.HasVerifiedBadge==false)
+            changes={}
+            for _,key in {"AccountAge","FollowUserId","MembershipType"} do
+                changes[key]=0
+                p:GetPropertyChangedSignal(key):Connect(function() changes[key]+=1 end)
+            end
+            return p.AccountAge,p.FollowUserId,p.MembershipType==Enum.MembershipType.Premium
+        "#}));
+        assert_eq!(initial["values"],json!([235.0,9000000001.0,true]),"{initial}");
+        for sequence in 2..=3 {
+            let delta=json!({"version":1,"delta":true,"sequence":sequence,"actions":[
+                {"kind":"set","sequence":sequence,"id":"p","fields":{
+                    "AccountAgeReplicate":236,"FollowUserIdReplicated":0,"MembershipTypeReplicate":0}}
+            ]});
+            store.apply_delta(&delta).unwrap();
+            let next=SharedWorldView::projected(store.view(),context.clone());
+            let update=session.request_value_with_world(&json!({"op":"update","timeout_ms":50,"delta":delta}),shared.then_some(&next)).unwrap();
+            assert_eq!(update["ok"],true,"{update}");
+            let result=command(&mut session,json!({"op":"execute","source":r#"
+                return p.AccountAge,p.FollowUserId,p.MembershipType==Enum.MembershipType.None,
+                    changes.AccountAge,changes.FollowUserId,changes.MembershipType
+            "#}));
+            assert_eq!(result["values"],json!([236.0,0.0,true,1.0,1.0,1.0]),"{result}");
+        }
+    }
+}
+
+#[test]
 fn received_archivable_alias_tracks_server_changes_in_shared_and_eager_worlds() {
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};

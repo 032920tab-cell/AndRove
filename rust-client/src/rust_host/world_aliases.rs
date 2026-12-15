@@ -8,6 +8,14 @@ pub(crate) fn from_wire(class: &str, key: &str, value: &Value) -> Result<Option<
         (_, "Color3uint8") if is_part(class) => Ok(Some(color3uint8(value)?)),
         (_, "CollisionGroupReplicate") if is_part(class) => Ok(Some(collision_group(value)?)),
         ("Humanoid", "MoveDirectionInternal") => Ok(Some(value.clone())),
+        ("Player", "AccountAgeReplicate" | "FollowUserIdReplicated") => Ok(Some(value.clone())),
+        ("Player", "MembershipTypeReplicate") => {
+            let Some(n) = value.as_i64() else { return Ok(Some(value.clone())) };
+            let Some(name) = super::enums::catalog_name("MembershipType", n) else {
+                return Ok(Some(value.clone()));
+            };
+            Ok(Some(json!({"$enum":{"type":"MembershipType","name":name,"value":n}})))
+        }
         ("WeldConstraint", "Part0Internal" | "Part1Internal") => Ok(Some(value.clone())),
         _ => Ok(None),
     }
@@ -126,6 +134,14 @@ fn is_part(class: &str) -> bool {
         .any(|base| base == "BasePart")
 }
 pub(crate) fn canonical_key(class: &str, wire_key: &str) -> Option<&'static str> {
+    if class == "Player" {
+        match wire_key {
+            "AccountAgeReplicate" => return Some("AccountAge"),
+            "FollowUserIdReplicated" => return Some("FollowUserId"),
+            "MembershipTypeReplicate" => return Some("MembershipType"),
+            _ => {}
+        }
+    }
     if wire_key == "archivable" { return Some("Archivable"); }
     if class == "Humanoid" && wire_key == "MoveDirectionInternal" { return Some("MoveDirection"); }
     if class == "WeldConstraint" {
@@ -147,6 +163,14 @@ pub(crate) fn canonical_key(class: &str, wire_key: &str) -> Option<&'static str>
 /// `sub_1004E9A4C`), so another player's Humanoid reads the direction its
 /// owner (or, in server-authority places, the server) replicated.
 pub(crate) fn wire_key(class: &str, public_key: &str) -> Option<&'static str> {
+    if class == "Player" {
+        match public_key {
+            "AccountAge" => return Some("AccountAgeReplicate"),
+            "FollowUserId" => return Some("FollowUserIdReplicated"),
+            "MembershipType" => return Some("MembershipTypeReplicate"),
+            _ => {}
+        }
+    }
     if public_key == "Archivable" { return Some("archivable"); }
     if class == "Humanoid" && public_key == "MoveDirection" { return Some("MoveDirectionInternal"); }
     // A WeldConstraint replicates its parts as Part0Internal and Part1Internal

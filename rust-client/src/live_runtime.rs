@@ -1522,8 +1522,8 @@ impl LiveRuntime {
         self.roblox_locale = locale.and_then(session_locale);
     }
 
-    pub(crate) fn set_session_player(&mut self, user: u64, code: Option<&str>, party: Option<&str>) {
-        self.session_player = SessionPlayer::new(user, code, party);
+    pub(crate) fn set_session_player(&mut self, user: u64, fields: &Value) {
+        self.session_player = SessionPlayer::from_fields(user, fields);
     }
     /// The join's private server id and owner, which a Roblox client shows as
     /// game.PrivateServerId / PrivateServerOwnerId. Set before the first world.
@@ -2965,24 +2965,46 @@ struct SessionPlayer {
     user: u64,
     region: Option<String>,
     party: Option<String>,
+    properties: serde_json::Map<String, Value>,
 }
 
 impl SessionPlayer {
-    fn new(user: u64, code: Option<&str>, party: Option<&str>) -> Option<Self> {
+    fn from_fields(user: u64, fields: &Value) -> Option<Self> {
         if !(1..=9_007_199_254_740_991).contains(&user) {
             return None;
         }
-        let region = code
+        let region = fields["CountryCode"].as_str()
             .filter(|s| s.len() == 2 && s.bytes().all(|c| c.is_ascii_alphabetic()))
             .map(str::to_ascii_uppercase);
-        let party = party
+        let party = fields["PartyId"].as_str()
             .filter(|s| (1..=512).contains(&s.len()) && !s.chars().any(char::is_control))
             .map(str::to_owned);
-        (region.is_some() || party.is_some()).then_some(Self { user, region, party })
+        let mut properties = serde_json::Map::new();
+        for key in ["HasVerifiedBadge", "HasRobloxSubscription"] {
+            if let Some(value) = fields[key].as_bool() {
+                properties.insert(key.into(), Value::Bool(value));
+            }
+        }
+        for (key, max) in [
+            ("AccountAge", i32::MAX as u64),
+            ("FollowUserId", 9_007_199_254_740_991),
+            ("MembershipType", 4),
+        ] {
+            if let Some(value) = fields[key].as_u64().filter(|n| *n <= max) {
+                properties.insert(key.into(), value.into());
+            }
+        }
+        (region.is_some() || party.is_some() || !properties.is_empty())
+            .then_some(Self { user, region, party, properties })
     }
 
     fn install(self, snapshot: &mut Value) {
         let Some(root) = snapshot.as_object_mut() else { return };
+        if !self.properties.is_empty() {
+            root.entry("session_player").or_insert_with(|| json!({
+                "user": self.user, "properties": self.properties
+            }));
+        }
         let Some(api) = root.entry("client_api").or_insert_with(|| json!({})).as_object_mut() else { return };
         for (topic, value) in [("region", self.region), ("initialPartyId", self.party)] {
             let Some(value) = value else { continue };
@@ -3019,17 +3041,21 @@ mod tests {
     #[test]
     fn session_region_validates_input_and_preserves_host_overrides() {
         use super::*;
-        assert!(SessionPlayer::new(0, Some("US"), Some("team")).is_none());
+        assert!(SessionPlayer::from_fields(0, &json!({"CountryCode":"US","PartyId":"team"})).is_none());
+        assert!(SessionPlayer::from_fields(7, &json!({
+            "AccountAge":-1,"HasVerifiedBadge":"true","HasRobloxSubscription":1,
+            "MembershipType":5,"FollowUserId":1.5,"Other":"ignored"
+        })).is_none());
         for invalid in ["", "x", "FR ", "US\n", "en-US", "é", "1A", "A!"] {
-            assert!(SessionPlayer::new(7, Some(invalid), None).is_none());
+            assert!(SessionPlayer::from_fields(7, &json!({"CountryCode":invalid})).is_none());
         }
         for invalid in ["", "foo\n", "a\0b", &"x".repeat(513)] {
-            assert!(SessionPlayer::new(7, None, Some(invalid)).is_none());
+            assert!(SessionPlayer::from_fields(7, &json!({"PartyId":invalid})).is_none());
         }
         for value in [json!(null), json!("FR"), json!(false)] {
             let mut snapshot = json!({"client_api":{"region":{"7":value,"8":"GB"}}});
             let before = snapshot.clone();
-            SessionPlayer::new(7, Some("cA"), None).unwrap().install(&mut snapshot);
+            SessionPlayer::from_fields(7, &json!({"CountryCode":"cA"})).unwrap().install(&mut snapshot);
             assert_eq!(snapshot, before);
         }
     }
@@ -3049,7 +3075,7 @@ mod tests {
 
     #[test]
     #[cfg(feature="rust-host")]
-    fn session_locale_and_region_reach_only_the_issued_player() {
+    fn session_player_properties_reach_only_the_issued_player() {
         use super::*;
         let mut snapshot = json!({
             "version":1,"sequence":0,"offline_sandbox":true,"initial_replication_complete":true,
@@ -3063,7 +3089,11 @@ mod tests {
             ]
         });
         install_session_locale(&mut snapshot,session_locale("pt-BR").unwrap());
-        SessionPlayer::new(7, Some("cA"), Some("team")).unwrap().install(&mut snapshot);
+        SessionPlayer::from_fields(7, &json!({
+            "CountryCode":"cA","PartyId":"team","AccountAge":456,"HasVerifiedBadge":true,
+            "HasRobloxSubscription":true,"MembershipType":4,"FollowUserId":8,"Other":"ignored"
+        })).unwrap().install(&mut snapshot);
+        assert_eq!(snapshot["session_player"]["properties"].as_object().unwrap().len(),5);
         assert_eq!(snapshot["client_api"],json!({"clientSettings":{"RobloxLocaleId":"pt-br"},"region":{"7":"CA"},"initialPartyId":{"7":"team"}}));
         let view = fixture_shared_view(&snapshot);
         compact_snapshot(&mut snapshot, &view).unwrap();
@@ -3073,6 +3103,11 @@ mod tests {
             local p=game:GetService("Players").LocalPlayer
             local guest=game.Players.Guest
             assert(guest.UserId==8 and guest.LocaleId=="en-us")
+            assert(p.AccountAge==456 and guest.AccountAge==0)
+            assert(p.HasVerifiedBadge and not guest.HasVerifiedBadge)
+            assert(p.HasRobloxSubscription and not guest.HasRobloxSubscription)
+            assert(p.FollowUserId==8 and guest.FollowUserId==0)
+            assert(p.MembershipType==Enum.MembershipType.Premium)
             assert(not pcall(l.GetCountryRegionForPlayerAsync,l,guest))
             local social=game:GetService("SocialService")
             assert(p.PartyId=="team" and guest.PartyId=="")

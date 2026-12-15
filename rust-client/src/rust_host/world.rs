@@ -4425,6 +4425,13 @@ fn get_property_from_entry(
     key: &str,
     entry: &world_nodes::NodeEntry,
 ) -> mlua::Result<Json> {
+    if matches!(key,
+        "AccountAge" | "FollowUserId" | "HasVerifiedBadge" | "MembershipType" | "HasRobloxSubscription"
+    ) && entry.class_name() == "Player" {
+        if let Some(value) = session_player_default(world, id, key) {
+            return Ok(value);
+        }
+    }
     if key != "Character" || entry.class_name() != "Player" {
         return read_entry_property(world, id, key, entry);
     }
@@ -4436,6 +4443,27 @@ fn get_property_from_entry(
         return Ok(Json::Null);
     }
     Ok(value)
+}
+
+// A join-time value fills gaps only. Server fields (including aliases)
+// and later local changes remain authoritative, even when false or zero.
+fn session_player_default(world: &World, id: &str, key: &str) -> Option<Json> {
+    let session = world.snapshot.get("session_player")?;
+    let value = session.get("properties")?.get(key)?;
+    if world.snapshot.get("local_player")?.as_str()? != id {
+        return None;
+    }
+    let user = get_property_from_world(world, id, "UserId").ok()?.as_f64()?;
+    let present = |name| !matches!(stored_parts(world, id, name), (None, None));
+    if session.get("user")?.as_f64()? != user || present(key)
+        || super::world_aliases::wire_key("Player", key).is_some_and(present)
+    {
+        return None;
+    }
+    if key == "MembershipType" {
+        return enum_item_for("Player", key, value.as_i64()?);
+    }
+    Some(value.clone())
 }
 
 fn read_entry_property(
