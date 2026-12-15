@@ -7682,7 +7682,7 @@ fn legacy_pass_method(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> mlua::Re
             let uid = player_user_id(&ctx, &pid);
             Ok(ownership_record(lua, &ctx, "assetOwnership", uid, asset)
                 .map(|row| row["IsOwned"] == true && is_pass_asset(&row))
-                .unwrap_or_else(|| inventory_has_asset(lua, &ctx, &pid, uid, asset, true) == Some(true)))
+                .unwrap_or_else(|| inventory_has_item(lua, &ctx, &pid, uid, asset, InventoryKind::Pass) == Some(true)))
         })?;
         let t = lua.load(r#"
             local lookup = ...
@@ -7698,18 +7698,27 @@ fn legacy_pass_method(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> mlua::Re
     super::engine_methods::yielding(lua, ctx, "GamePassService", key, module)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum InventoryKind { Asset, Bundle, Pass }
+
 // Scan borrowed snapshot pages without cloning the inventory. The provider
 // can supply missing pages, but never inventory permission.
 // None means no local source. Once a page was supplied, missing or invalid
 // continuations must not cause a switch to another source.
-fn inventory_has_asset(lua: &Lua, ctx: &WorldRef, player: &str, user: i64, asset: i64, pass_only: bool) -> Option<bool> {
+fn inventory_has_item(lua: &Lua, ctx: &WorldRef, player: &str, user: i64, item: i64, kind: InventoryKind) -> Option<bool> {
     let world = ctx.borrow();
     let api = &world.snapshot["client_api"];
-    if user <= 0 || asset <= 0 || live_local_player(&world) != Some(player)
+    if user <= 0 || item <= 0 || live_local_player(&world) != Some(player)
         || api["inventoryAccess"] != true
     {
         return None;
     }
+    let bundle = kind == InventoryKind::Bundle;
+    let (key, alias, other, other_alias, name, code, ownership_topic) = if bundle {
+        ("BundleId", "bundleId", "AssetId", "assetId", "Bundle", 2, "bundleOwnership")
+    } else {
+        ("AssetId", "assetId", "BundleId", "bundleId", "Asset", 1, "assetOwnership")
+    };
     let mut cursor: Option<String> = None;
     let mut seen = HashSet::new();
     for _ in 0..=1024 {
@@ -7732,20 +7741,21 @@ fn inventory_has_asset(lua: &Lua, ctx: &WorldRef, player: &str, user: i64, asset
         let Some(rows) = rows.as_array() else { return Some(false) };
         if rows.iter().any(|row| {
             if row.is_number() {
-                return !pass_only && row.as_i64() == Some(asset);
+                return kind == InventoryKind::Asset && row.as_i64() == Some(item);
             }
-            // A generic Id can be the inventory entry, not the asset.
-            if row.get("BundleId").is_some() || row.get("bundleId").is_some()
-                || ["ItemType", "itemType"].iter().any(|k| row.get(*k).is_some_and(|v| v != "Asset" && v != 1))
+            // A generic Id may identify the entry. Untyped IDs are assets only.
+            if row.get(other).is_some() || row.get(other_alias).is_some()
+                || ["ItemType", "itemType"].iter().any(|k| row.get(*k).is_some_and(|v| v != name && v != code))
                 || ["IsOwned", "isOwned"].iter().any(|k| row.get(*k).is_some_and(|v| v != true))
-                || !ownership_ids_match(row, user, asset, "assetOwnership")
+                || !ownership_ids_match(row, user, item, ownership_topic)
             {
                 return false;
             }
-            let matches = row.get("AssetId").is_some() || row.get("assetId").is_some()
-                || (row.get("Id").or_else(|| row.get("id")).and_then(Json::as_i64) == Some(asset)
-                    && row.get("id").is_none_or(|id| id.as_i64() == Some(asset)));
-            matches && (!pass_only || is_pass_asset(row))
+            let matches = row.get(key).is_some() || row.get(alias).is_some()
+                || ((!bundle || row.get("ItemType").is_some() || row.get("itemType").is_some())
+                    && row.get("Id").or_else(|| row.get("id")).and_then(Json::as_i64) == Some(item)
+                    && row.get("id").is_none_or(|id| id.as_i64() == Some(item)));
+            matches && (kind != InventoryKind::Pass || is_pass_asset(row))
         }) {
             return Some(true);
         }
@@ -7790,8 +7800,12 @@ pub(super) fn item_ownership(
             return Ok(Some(answer(row["IsOwned"] == true)));
         }
         let inventory = if kind == "Asset" {
-            inventory_has_asset(lua, ctx, &player, user, item, false)
-        } else { None };
+            inventory_has_item(lua, ctx, &player, user, item, InventoryKind::Asset)
+        } else {
+            // An asset list can confirm explicit bundle rows, but absence
+            // doesn't rule out a bundle in the dedicated ownership service.
+            inventory_has_item(lua, ctx, &player, user, item, InventoryKind::Bundle).filter(|v| *v)
+        };
         if inventory == Some(true) {
             return Ok(Some(answer(true)));
         }

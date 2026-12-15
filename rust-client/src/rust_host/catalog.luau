@@ -97,15 +97,18 @@ end
 local function reference(value)
     if type(value)=="number" and value>0 and value<2^53 and value%1==0 then return value end
 end
-local function assetKind(kind)
-    return kind==nil or kind=="Asset" or kind==1 or kind==Enum.AvatarItemType.Asset
-end
-local function assetId(row)
-    if row.BundleId~=nil or row.bundleId~=nil or not assetKind(row.ItemType)
-        or not assetKind(row.itemType) or (row.IsOwned~=nil and row.IsOwned~=true)
+local function inventoryId(row,kind)
+    if (row.ItemType~=nil and not matches(row.ItemType,kind))
+        or (row.itemType~=nil and not matches(row.itemType,kind))
+        or (row.IsOwned~=nil and row.IsOwned~=true)
         or (row.isOwned~=nil and row.isOwned~=true) then return nil end
-    -- An inventory entry's Id may be distinct from its AssetId.
+    -- Generic IDs default to assets. A typed ID takes priority over the entry ID.
     local a,b=row.AssetId,row.assetId
+    if kind==Enum.AvatarItemType.Bundle then
+        if a~=nil or b~=nil then return nil end
+        a,b=row.BundleId,row.bundleId
+        if a==nil and b==nil and row.ItemType==nil and row.itemType==nil then return nil end
+    elseif row.BundleId~=nil or row.bundleId~=nil then return nil end
     if a==nil and b==nil then a,b=row.Id,row.id end
     if a~=nil and b~=nil and a~=b then return nil end
     return if a~=nil then a else b
@@ -147,7 +150,7 @@ local function entryPages(outfit,accept,user,initial)
         if not ownerMatches(row,user) then return end
         local id=reference(if type(value)=="number" then value
             elseif outfit then row.OutfitId or row.outfitId or row.Id or row.id
-            else assetId(row))
+            else inventoryId(row,Enum.AvatarItemType.Asset))
         -- The authorized list is sufficient evidence of membership even
         -- when no name or type can be resolved for a numeric reference.
         -- An inline outfit can have a name and source without an ID.
@@ -275,20 +278,19 @@ function M.bundleReader(getPage)
 end
 function M.GetFavoriteAsync(_,id,kind)
     inventory()
+    assert(kind==Enum.AvatarItemType.Asset or kind==Enum.AvatarItemType.Bundle,"Invalid AvatarItemType")
     local value=read("favorites",kind.Name,positive(id))
     if value~=nil then return value==true end
-    if kind==Enum.AvatarItemType.Asset then
-        local list,after=listed(false)
-        local seen={}
-        while true do
-            for _,item in ipairs(list) do
-                if type(item)=="table" and ownerMatches(item) and assetId(item)==id then
-                    return favorite(item)==true
-                end
+    local list,after=listed(false)
+    local seen={}
+    while true do
+        for _,item in ipairs(list) do
+            if type(item)=="table" and ownerMatches(item) and inventoryId(item,kind)==id then
+                return favorite(item)==true
             end
-            if not after then break end
-            list,after=continuation(false,after,seen,seen)
         end
+        if not after then break end
+        list,after=continuation(false,after,seen,seen)
     end
     return false
 end

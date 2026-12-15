@@ -1078,6 +1078,47 @@ fn replaced_badge_reader_cannot_supply_late_ownership() -> Result<()> {
 }
 
 #[test]
+fn bundle_inventory_pages_resolve_ownership_and_favorites_by_kind() -> Result<()> {
+    let (lua, w) = setup()?;
+    world::set_engine_property(&w, "player", "UserId", json!(19), None)?;
+    w.borrow_mut().snapshot["offline_sandbox"] = json!(true);
+    w.borrow_mut().snapshot["client_api"] = json!({
+        "inventoryAccess":true,"inventory":{"UserId":19,"data":[4,{"AssetId":5,"IsFavorite":true}],
+            "nextPageCursor":"tail"},
+        "inventoryPages":{"tail":{"userId":19,"data":[
+            {"Id":99,"bundleId":4,"isFavorite":true},
+            {"id":6,"itemType":2,"isFavorite":true},
+            {"Id":7,"ItemType":"Bundle","IsFavorite":true},
+            {"BundleId":8,"UserId":20,"IsFavorite":true},
+            {"BundleId":9,"assetId":9,"IsFavorite":true},
+            {"BundleId":10,"ItemType":"Asset","IsFavorite":true},
+            {"BundleId":11,"bundleId":12,"IsFavorite":true},
+            {"BundleId":13,"isOwned":false,"IsFavorite":true},
+            {"BundleId":14,"IsFavorite":true}
+        ]}},
+        "bundleOwnership":{"19":{"14":{"IsOwned":false}}},
+        "favorites":{"Bundle":{"14":false}}
+    });
+    lua.load(r#"
+        local m=game:GetService("MarketplaceService")
+        local p=game.Players.LocalPlayer
+        local a=game:GetService("AvatarEditorService")
+        local bundle,asset=Enum.AvatarItemType.Bundle,Enum.AvatarItemType.Asset
+        assert(m:PlayerOwnsBundle(p,4),"bundle page")
+        assert(a:GetFavorite(4,bundle) and not a:GetFavorite(4,asset))
+        assert(a:GetFavoriteAsync(5,asset))
+        for _,id in {6,7} do
+            assert(m:PlayerOwnsBundleAsync(p,id) and a:GetFavoriteAsync(id,bundle),id)
+            assert(not m:PlayerOwnsAsset(p,id) and not a:GetFavorite(id,asset),id)
+        end
+        for _,id in {5,8,9,10,11,12,13,14,99} do
+            assert(not m:PlayerOwnsBundle(p,id) and not a:GetFavorite(id,bundle),id)
+        end
+        assert(#a:GetInventoryAsync({}):GetCurrentPage()==2)
+    "#).exec()
+}
+
+#[test]
 fn item_ownership_separates_kinds_and_rejects_stale_players() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, pending_count, Fetch, Request};
     use std::sync::{Arc, Mutex};
