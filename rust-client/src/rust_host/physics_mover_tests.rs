@@ -10194,7 +10194,7 @@ fn replacing_the_world_in_place_resets_motion_and_old_contacts() {
     let state = ensure_state(&lua);
     state.borrow_mut().active_touches.insert(
         "ws".into(),
-        ContactSample { topology: (0, 0), pairs: BTreeSet::from([("floor".into(), "part".into())]) },
+        ContactSample { topology: (0, 0), pairs: BTreeSet::from([("floor".into(), "part".into())]), heads: Vec::new() },
     );
     state.borrow_mut().last_intent_sequence = 99;
     let fresh = ctx.borrow().fork_for_vm();

@@ -4725,9 +4725,24 @@ fn run_simulation(
     // Sample controller contacts before moving exclusions into the sleep
     // cache and before any callback can edit the scene.
     let mut head_pairs = BTreeSet::new();
+    let mut heads = Vec::new();
+    let mut stepped = HashSet::<&str, foldhash::fast::RandomState>::default();
+    if let Some(sample) = state_rc.borrow().active_touches.get(world_root_id) {
+        stepped.extend(touch_candidates.iter().map(|c| c.id));
+        if !sample.heads.is_empty() {
+            for head in &sample.heads {
+                if !stepped.contains(head.root.as_ref()) && !stepped.contains(head.roof.as_ref())
+                    && head.persists(ctx, &scan, colliders, &graph, &no_collide)
+                {
+                    insert_ordered_pair(&mut head_pairs, &head.root, &head.roof);
+                    heads.push(head.clone());
+                }
+            }
+        }
+    }
     for rider in &assemblies {
         if rider.walk.is_some() && rider.can_touch && !fallen_to_destroy.iter().any(|id| id == rider.root_id.as_ref()) {
-            physics_walk::head_contacts(ctx, colliders, rider, &no_collide, &mut head_pairs);
+            physics_walk::head_contacts(ctx, colliders, rider, &no_collide, &mut head_pairs, &mut heads);
         }
     }
     if workspace_step {
@@ -4782,6 +4797,8 @@ fn run_simulation(
         &assemblies,
         &touch_candidates,
         head_pairs,
+        heads,
+        &stepped,
         &substep_contacts,
         &visits,
         &no_collide,
@@ -6887,7 +6904,8 @@ pub(crate) fn storage_bytes(lua: &Lua, ctx: &world::WorldRef) -> (usize, usize) 
     }
     let mut collision = st.surfaces.rows.capacity() * size_of::<SurfaceProps>()
         + st.surfaces.index.capacity() * size_of::<([u64; 6], u32)>()
-        + st.active_touches.values().map(|s| s.pairs.len()).sum::<usize>() * size_of::<TouchPair>();
+        + st.active_touches.values().map(|s| s.pairs.len() * size_of::<TouchPair>()
+            + s.heads.capacity() * size_of::<physics_walk::HeadContact>()).sum::<usize>();
     if let Some(scene) = &st.scene {
         parts += scene.dynamic.capacity() * size_of::<DynamicPart>()
             + scene.slots.capacity() * size_of::<SlotIndex>()
@@ -6964,6 +6982,7 @@ type TouchPair = (String, String);
 struct ContactSample {
     topology: (u64, usize),
     pairs: BTreeSet<TouchPair>,
+    heads: Vec<physics_walk::HeadContact>,
 }
 
 // A swept hit spanning adjacent substeps is one visit. A later sweep
@@ -7006,6 +7025,8 @@ fn process_touch_events(
     assemblies: &[SimulatedAssembly],
     candidates: &[TouchCandidate],
     mut new_overlaps: BTreeSet<TouchPair>,
+    heads: Vec<physics_walk::HeadContact>,
+    stepped: &HashSet<&str, foldhash::fast::RandomState>,
     substep_contacts: &BTreeSet<(String, String)>,
     visits: &SensorVisits,
     filter: &CollisionFilter,
@@ -7022,10 +7043,6 @@ fn process_touch_events(
     let existing = sample.map(|s| &s.pairs);
     let mut components = HashMap::<&str, usize, foldhash::fast::RandomState>::default();
     let mut covered = HashSet::<&str, foldhash::fast::RandomState>::default();
-    let mut stepped = HashSet::<&str, foldhash::fast::RandomState>::default();
-    if existing.is_some() {
-        stepped.extend(candidates.iter().map(|c| c.id));
-    }
     for (a, b) in existing.into_iter().flatten() {
         if !stepped.contains(a.as_str()) && !stepped.contains(b.as_str())
             && read_bool(ctx, a, "CanTouch") != Some(false)
@@ -7141,9 +7158,9 @@ fn process_touch_events(
     if new_overlaps.is_empty() {
         st.active_touches.remove(world_root_id);
     } else if let Some(slot) = st.active_touches.get_mut(world_root_id) {
-        *slot = ContactSample { topology, pairs: new_overlaps };
+        *slot = ContactSample { topology, pairs: new_overlaps, heads };
     } else {
-        st.active_touches.insert(world_root_id.to_owned(), ContactSample { topology, pairs: new_overlaps });
+        st.active_touches.insert(world_root_id.to_owned(), ContactSample { topology, pairs: new_overlaps, heads });
     }
     drop(st);
 

@@ -1423,6 +1423,27 @@ fn head_contacts_follow_roof_seams_and_touch_filters_without_a_lift() {
 }
 
 #[test]
+fn filtered_steps_recheck_omitted_character_head_contacts() {
+    run_after(r#"
+        block(0,-1,0,20,2,20)
+        local roof=block(0,5.05,0,4,.1,4)
+        local remote=block(30,20,0,1,1,1)
+        remote.Anchored=false
+        events={}
+        root.Touched:Connect(function(p) if p==roof then table.insert(events,"begin") end end)
+        root.TouchEnded:Connect(function(p) if p==roof then table.insert(events,"end") end end)
+        h:Move(Vector3.zero,false)
+        steps(1)
+        assert(table.find(root:GetTouchingParts(),roof),"initial")
+        workspace:StepPhysics(1/60,{remote})
+        assert(table.find(root:GetTouchingParts(),roof),"omitted")
+        roof.Position=v(0,6,0)
+        workspace:StepPhysics(1/60,{remote})
+        assert(not table.find(root:GetTouchingParts(),roof),"moved")
+    "#, r#"assert(table.concat(events,",")=="begin,end",table.concat(events,","))"#);
+}
+
+#[test]
 fn unpowered_lift_does_not_ground_a_falling_rider() {
     run(r#"
         local lift=block(0,30,0,20,2,20)
