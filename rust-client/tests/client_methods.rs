@@ -1309,6 +1309,68 @@ fn host_asset_recommendations_match_the_public_item_creator_product_shape() {
 }
 
 #[test]
+fn recommendation_provider_segments_creators_boosts_and_cursor_chains() {
+    let item = |id: &str, creator: i64| json!({
+        "ItemId":id,"ReferenceId":id,"TracingId":"trace",
+        "Creator":{"CreatorId":creator,"CreatorType":"User"}
+    });
+    let mut vm=Runtime::new(snapshot(),32).unwrap();
+    let records=json!({
+        "recommendations":{"4":{
+            "PlayerSpecific:17:":{"UniverseId":12,"UserId":4,"TargetUserId":17,
+                "data":[item("first",17)],"nextPageCursor":"a"},
+            "PlayerSpecific:18:":{"UniverseId":12,"UserId":4,"TargetUserId":18,
+                "data":[item("second",18)]},
+            "PlayerSpecific:17:fast:tracks":{"UniverseId":12,"UserId":4,"TargetUserId":17,
+                "BoostCustomTag":"fast:tracks","data":[item("boosted",17)]},
+            "PlayerOwnedItems":{"UniverseId":12,"UserId":4,"data":[item("foreign",17)]}
+        }},
+        "recommendationPages":{"4":{
+            "a":{"UserId":4,"UniverseId":12,"ConfigName":"PlayerSpecific","TargetUserId":17,
+                "data":[item("two",17),item("three",17)],"nextPageCursor":"b"},
+            "b":{"UserId":4,"UniverseId":12,"ConfigName":"PlayerSpecific","TargetUserId":17,
+                "data":[item("four",17)],"nextPageCursor":"a"}
+        }}
+    });
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(records)))).unwrap();
+    run(&mut vm,r#"
+        local service=game:GetService("RecommendationService")
+        local function feed(id,tag)
+            return service:GenerateItemListAsync({ConfigName="PlayerSpecific",LocationId="lobby",
+                CustomContexts={UserId=tostring(id)},BoostCustomTags={tag},PageSize=2})
+        end
+        local p=feed(17)
+        local first=p:GetCurrentPage()
+        assert(#first==2 and first[1].ItemId=="first" and first[2].ItemId=="two")
+        assert(feed(18):GetCurrentPage()[1].ItemId=="second")
+        assert(feed(17,"fast:tracks"):GetCurrentPage()[1].ItemId=="boosted")
+        assert(not pcall(feed,19))
+        assert(not pcall(service.GenerateItemListAsync,service,{ConfigName="PlayerOwnedItems",LocationId="lobby"}))
+        assert(not pcall(p.AdvanceToNextPageAsync,p))
+        assert(p:GetCurrentPage()[1].ItemId=="first" and not p.IsFinished)
+        _G.saved=p
+    "#);
+    for _ in 0..10 {
+        call(&mut vm,json!({"op":"poll","timeout_ms":100}));
+        if run(&mut vm,"return _G.saved~=nil")==json!([true]) { break; }
+    }
+    assert_eq!(run(&mut vm,"return _G.saved~=nil"),json!([true]));
+    vm.patch_client_data(json!({"recommendationPages":{"4":{"b":{
+        "UserId":4,"UniverseId":12,"ConfigName":"PlayerSpecific","TargetUserId":17,
+        "data":[item("four",17)]
+    }}}})).unwrap();
+    run(&mut vm,r#"
+        local saved=_G.saved
+        saved:AdvanceToNextPageAsync()
+        local rows=saved:GetCurrentPage()
+        assert(saved.IsFinished and #rows==2 and rows[1].ItemId=="three" and rows[2].ItemId=="four")
+        _G.retried=true
+    "#);
+    call(&mut vm,json!({"op":"poll","timeout_ms":100}));
+    assert_eq!(run(&mut vm,"return _G.retried"),json!([true]));
+}
+
+#[test]
 fn recommendation_chunks_follow_the_selected_context_and_deduplicate() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     let first = json!({"data":[{"Id":10,"Name":"First"}],"nextPageCursor":"same"});

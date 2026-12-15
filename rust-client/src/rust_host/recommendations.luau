@@ -64,29 +64,61 @@ function M.GenerateItemListAsync(_,request)
     local tags=request.BoostCustomTags or {}
     assert(type(tags)=="table" and #tags<=1,"Expected at most one boost tag")
     local tag=if #tags==1 then text(tags[1]) else nil
+    -- Config names and decimal IDs contain no colons. The tag occupies
+    -- the remaining suffix so embedded separators cannot alias a creator.
+    local key=config
+    if author or tag then
+        key=config..":"..(author and string.format("%.0f",author) or "")..":"..(tag or "")
+        assert(#key<=512,"Recommendation query too long")
+    end
+    local ownerKey=string.format("%.0f",owner)
     local function scope()
         assert(game.GameId==universe and game.Players.LocalPlayer.UserId==owner,"Recommendation session changed")
     end
     local function fetch(cursor)
         scope()
-        local row=read(if cursor then "recommendationPages" else "recommendations",tostring(owner),cursor or config)
+        local row=read(if cursor then "recommendationPages" else "recommendations",ownerKey,cursor or key)
+        if row==nil and not cursor and key~=config then
+            row=read("recommendations",ownerKey,config)
+        end
         assert(type(row)=="table" and row.UserId==owner and row.UniverseId==universe
             and (row.ConfigName==config or (not cursor and row.ConfigName==nil))
             and row.BoostCustomTag==tag and row.TargetUserId==author
             and type(row.data)=="table","Recommendation data unavailable")
         local nextKey=row.nextPageCursor
         if nextKey=="" then nextKey=nil end
-        if nextKey then assert(text(nextKey)~=cursor,"Repeated recommendation cursor") end
+        if nextKey~=nil then assert(text(nextKey)~=cursor,"Repeated recommendation cursor") end
         local items={}
         for i,raw in ipairs(row.data) do items[i]=item(raw,owner,config,author) end
         return items,nextKey
     end
     pause()
     local rows,cursor=fetch(nil)
-    local index,result=1
+    local index,result,current=1
+    local seen,count={},0
     local page={Name="RecommendationPages",ClassName="RecommendationPages"}
-    local function update()
-        page.IsFinished=index+limit>#rows and not cursor
+    -- Stage a complete logical page. Neither the current page nor the
+    -- cursor history changes if a later host chunk is bad or unavailable.
+    local function advance()
+        local chunk,at,nextKey=rows,index,cursor
+        local pending,list={},{}
+        while #list<limit do
+            if at<=#chunk then
+                table.insert(list,chunk[at])
+                at+=1
+            elseif nextKey then
+                assert(count+#pending<1024 and #pending<128,"Recommendation cursor limit reached")
+                table.insert(pending,nextKey)
+                chunk,nextKey=fetch(nextKey)
+                assert(not nextKey or (not seen[nextKey] and not table.find(pending,nextKey)),
+                    "Repeated recommendation cursor")
+                at=1
+            else break end
+        end
+        for _,token in pending do seen[token]=true end
+        count+=#pending
+        current,rows,index,cursor=list,chunk,at,nextKey
+        page.IsFinished=index>#rows and not cursor
     end
     function page.IsA(self,name)
         assert(self==result)
@@ -96,8 +128,8 @@ function M.GenerateItemListAsync(_,request)
         assert(self==result)
         scope()
         local list={}
-        for i=index,math.min(index+limit-1,#rows) do
-            table.insert(list,item(rows[i],owner,config,author))
+        for i,row in ipairs(current) do
+            list[i]=item(row,owner,config,author)
         end
         return list
     end
@@ -105,18 +137,12 @@ function M.GenerateItemListAsync(_,request)
         assert(self==result)
         scope()
         if page.IsFinished then return end
-        local before,at=rows,index
+        local before=current
         pause()
         scope()
-        if before~=rows or at~=index then return end
-        if index+limit<=#rows then index+=limit
-        else
-            rows,cursor=fetch(cursor)
-            index=1
-        end
-        update()
+        if before==current then advance() end
     end
-    update()
+    advance()
     result=pageObject(page)
     return result
 end

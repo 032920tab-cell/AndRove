@@ -138,7 +138,10 @@ pub trait Provider: 'static {
     ///
     /// Return only a record the active client may see. Keys are untrusted
     /// input, not requests to open a path, fetch a URL or identify an account.
-    /// `recommendations` uses local user ID and ConfigName; continuation
+    /// `recommendations` uses local user ID and ConfigName. For a creator
+    /// or boost, use "ConfigName:TargetUserId:BoostCustomTag" with absent
+    /// fields empty (plain ConfigName remains a validated fallback). The
+    /// tag may contain colons. Continuation
     /// `recommendationPages` uses local user ID and opaque cursor. Supply
     /// {UserId, UniverseId, ConfigName, data, nextPageCursor?} in ranked
     /// order. Include TargetUserId for PlayerSpecific and BoostCustomTag
