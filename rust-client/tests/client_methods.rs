@@ -649,6 +649,56 @@ fn audio_lists_and_metadata_share_validated_local_records() {
 }
 
 #[test]
+fn inventory_pages_resolve_one_matching_row_ahead_and_recheck_access() {
+    use std::{cell::Cell, rc::Rc};
+    struct Counting(Rc<Cell<usize>>);
+    impl headless_luau::rust_host::client_data::Provider for Counting {
+        fn lookup(&self, q: headless_luau::rust_host::client_data::Query<'_>) -> Option<Value> {
+            if q.topic != "items" { return None; }
+            let id = q.key?.parse::<usize>().ok()?;
+            self.0.set(self.0.get()+1);
+            Some(json!({"Name":"entry","AssetType":if id%2==0 {"Hat"} else {"Shirt"}}))
+        }
+    }
+    let count = Rc::new(Cell::new(0));
+    let mut initial = snapshot();
+    initial["client_api"]["items"] = json!({});
+    initial["client_api"]["inventory"] = json!((1..=205).collect::<Vec<_>>());
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(Counting(count.clone())))).unwrap();
+    run(&mut vm,r#"
+        _G.bag=game:GetService("AvatarEditorService"):GetInventoryAsync({Enum.AvatarAssetType.Hat})
+        local rows=_G.bag:GetCurrentPage()
+        assert(#rows==50 and rows[50].Id==100 and not _G.bag.IsFinished)
+    "#);
+    assert_eq!(count.get(),102);
+    vm.patch_client_data(json!({"inventoryAccess":false})).unwrap();
+    run(&mut vm,r#"
+        assert(not pcall(_G.bag.AdvanceToNextPageAsync,_G.bag))
+        assert(_G.bag:GetCurrentPage()[1].Id==2)
+    "#);
+    assert_eq!(count.get(),102);
+    vm.patch_client_data(json!({"inventoryAccess":true})).unwrap();
+    run(&mut vm,r#"
+        _G.bag:AdvanceToNextPageAsync()
+        assert(_G.bag:GetCurrentPage()[1].Id==102 and not _G.bag.IsFinished)
+        _G.bag:AdvanceToNextPageAsync()
+        local last=_G.bag:GetCurrentPage()
+        assert(#last==2 and last[2].Id==204 and _G.bag.IsFinished)
+    "#);
+    assert_eq!(count.get(),205);
+    let mut outfits = vec![json!({"Source":"Created","Type":"Avatar","Name":"fit"}); 50];
+    outfits.push(json!({"Source":"Purchased","Type":"Avatar","Name":"skip"}));
+    vm.patch_client_data(json!({"outfits":outfits})).unwrap();
+    run(&mut vm,r#"
+        local page=game:GetService("AvatarEditorService"):GetOutfitsAsync(Enum.OutfitSource.Created)
+        assert(page.IsFinished and #page:GetCurrentPage()==50)
+        page:AdvanceToNextPageAsync()
+        assert(#page:GetCurrentPage()==50)
+    "#);
+}
+
+#[test]
 fn free_search_pages_filter_before_offset_and_stop_after_one_page() {
     struct UnexpectedLookup;
     impl headless_luau::rust_host::client_data::Provider for UnexpectedLookup {

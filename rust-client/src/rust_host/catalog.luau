@@ -91,9 +91,9 @@ local function summary(topic,id,outfit)
     end
     return out
 end
-local function entries(outfit)
-    local rows,cache={},{}
-    for _,value in ipairs(listed(if outfit then "outfits" else "inventory")) do
+local function entryPages(outfit,accept)
+    local list=listed(if outfit then "outfits" else "inventory")
+    local function resolve(value,cache)
         local row=if type(value)=="table" then value else {}
         local id=reference(if type(value)=="number" then value else
             (if outfit then row.OutfitId else row.AssetId) or row.Id)
@@ -110,9 +110,31 @@ local function entries(outfit)
                 for key,v in details do if row[key]==nil then row[key]=v end end
             end
         end
-        if next(row) then table.insert(rows,row) end
+        if next(row) and accept(row) then return row end
     end
-    return rows
+    -- Look ahead by one matching record so a filtered tail doesn't
+    -- create an empty final page. Keep the cursor intact on failure.
+    local function fetch(cursor)
+        if cursor then inventory() end
+        local first=if cursor then cursor.index else 1
+        local rows=if cursor then {cursor.row} else {}
+        local cache={}
+        for i=first,#list do
+            if i>first and (i-first)%256==0 then table.clear(cache) end
+            local row=resolve(list[i],cache)
+            if row then
+                if #rows==50 then
+                    for done=first,i do list[done]=false end
+                    return rows,{index=i+1,row=row}
+                end
+                table.insert(rows,row)
+            end
+        end
+        list=nil
+        return rows,nil
+    end
+    local rows,cursor=fetch(nil)
+    return pages(if outfit then "OutfitPages" else "InventoryPages",rows,50,fetch,cursor)
 end
 
 function M.GetAnimationsAsync(_,user)
@@ -124,17 +146,14 @@ function M.GetAnimationsAsync(_,user)
     if rows==nil and read("inventoryAccess")==true then
         local p=game:GetService("Players").LocalPlayer
         if p and p.UserId==id then
-            rows={}
             local types={Animation=true,[24]=true}
             for _,item in Enum.AvatarAssetType:GetEnumItems() do
                 if item.Name:match("Animation$") then types[item.Name],types[item.Value]=true,true end
             end
-            for _,row in entries(false) do
+            return entryPages(false,function(row)
                 local kind=row.AssetType or row.AssetTypeId
-                if types[kind] or (typeof(kind)=="EnumItem" and types[kind.Name]) then
-                    table.insert(rows,row)
-                end
-            end
+                return types[kind] or (typeof(kind)=="EnumItem" and types[kind.Name])
+            end)
         end
     end
     return pages("InventoryPages",rows or {})
@@ -179,25 +198,17 @@ function M.GetInventoryAsync(_,types)
         assert(typeof(t)=="EnumItem" and t.EnumType==Enum.AvatarAssetType,"Invalid AvatarAssetType")
         select[t.Name],select[t.Value]=true,true
     end
-    local rows={}
-    for _,row in entries(false) do
+    return entryPages(false,function(row)
         local kind=row.AssetType or row.AssetTypeId
-        if not next(select) or select[kind] or (typeof(kind)=="EnumItem" and select[kind.Name]) then
-            table.insert(rows,row)
-        end
-    end
-    return pages("InventoryPages",rows)
+        return not next(select) or select[kind] or (typeof(kind)=="EnumItem" and select[kind.Name])
+    end)
 end
 function M.GetOutfitsAsync(_,source,kind)
     inventory()
-    local rows={}
-    for _,row in entries(true) do
-        if (not source or source==Enum.OutfitSource.All or matches(row.OutfitSource or row.Source,source))
-        and (not kind or kind==Enum.OutfitType.All or matches(row.OutfitType or row.Type,kind)) then
-            table.insert(rows,row)
-        end
-    end
-    return pages("OutfitPages",rows)
+    return entryPages(true,function(row)
+        return (not source or source==Enum.OutfitSource.All or matches(row.OutfitSource or row.Source,source))
+            and (not kind or kind==Enum.OutfitType.All or matches(row.OutfitType or row.Type,kind))
+    end)
 end
 
 M.GetFavorite=M.GetFavoriteAsync
