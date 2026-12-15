@@ -4064,6 +4064,65 @@ fn stiff_spring_converges_without_unbounded_force_or_speed() {
 }
 
 #[test]
+fn coupled_winches_rebalance_when_one_reaches_its_force_limit() {
+    run(r#"
+        p.Anchored = true
+        local q,b = body(5)
+        local r,c = body(10)
+        local function motor(x,y,cap)
+            local j = Instance.new("RopeConstraint",workspace)
+            j.Attachment0,j.Attachment1 = x,y
+            j.Length,j.WinchEnabled,j.WinchSpeed,j.WinchForce = 10,true,4,cap
+            return j
+        end
+        local upper,lower = motor(a,b,1e5),motor(c,b,480)
+        upper.WinchTarget = 5
+        for _,sign in {-1,1} do
+            q.Position,r.Position = v(5,50,0),v(10,50,0)
+            q.AssemblyLinearVelocity,r.AssemblyLinearVelocity = Vector3.zero,Vector3.zero
+            lower.WinchTarget = 5+sign
+            step()
+            near(q.AssemblyLinearVelocity,Vector3.zero,"upper holds")
+            near(r.AssemblyLinearVelocity,v(sign,0,0),"limited lower drive")
+            near(lower:GetDebugAppliedForce(0),v(480*sign,0,0),"lower budget")
+            near(upper:GetDebugAppliedForce(1),v(480*sign,0,0),"upper reaction")
+        end
+    "#)
+}
+
+#[test]
+fn winch_drives_the_whole_linked_load_with_one_force_budget() {
+    run(r#"
+        workspace.Gravity=60
+        p.Anchored=true
+        local q,b=body(0)
+        local r,c=body(0)
+        r.CustomPhysicalProperties=PhysicalProperties.new(3,0,0)
+        local winch=Instance.new("RopeConstraint",workspace)
+        winch.Attachment0,winch.Attachment1=a,b
+        winch.Length,winch.WinchSpeed,winch.WinchEnabled=10,3,true
+        for _,kind in {"RodConstraint","RopeConstraint"} do
+            local link=Instance.new(kind,workspace)
+            link.Attachment0,link.Attachment1=c,b
+            link.Length=4
+            for _,case in {{5,1e5,0,1920},{4,1e5,3,7680},{4,960,-.5,960}} do
+                q.Position,r.Position=v(0,45,0),v(0,41,0)
+                q.AssemblyLinearVelocity,r.AssemblyLinearVelocity=Vector3.zero,Vector3.zero
+                local target,cap,speed,force=unpack(case)
+                winch.WinchTarget,winch.WinchForce=target,cap
+                step()
+                near(q.AssemblyLinearVelocity,v(0,speed,0),kind.." winch")
+                near(r.AssemblyLinearVelocity,v(0,speed,0),kind.." payload")
+                near(r.Position,v(0,41+speed/60,0),kind.." displacement")
+                near(winch:GetDebugAppliedForce(1),v(0,force,0),"winch force")
+                near(link:GetDebugAppliedForce(0),v(0,.75*force,0),"load force")
+            end
+            link:Destroy()
+        end
+    "#)
+}
+
+#[test]
 fn rope_winch_holds_gravity_and_respects_force_at_an_offset() {
     run(r#"
         workspace.Gravity=60

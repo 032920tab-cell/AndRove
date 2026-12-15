@@ -35,6 +35,12 @@ impl Winch {
         (distance - self.target).abs() > 1e-4
     }
 
+    pub(super) fn command(self, distance: f64, h: f64) -> (f64, f64) {
+        let desired =
+            ((self.target - distance) * self.response.min(1. / h)).clamp(-self.speed, self.speed);
+        (desired, self.force * h)
+    }
+
     pub(super) fn apply(
         self,
         mc: &MechanicalConstraintSpec,
@@ -54,10 +60,8 @@ impl Winch {
             return;
         }
         // Slow down near the target without commanding a step past it.
-        let desired =
-            ((self.target - distance) * self.response.min(1. / h)).clamp(-self.speed, self.speed);
+        let (desired, cap) = self.command(distance, h);
         let current = dot3(sub3(v1, v0), axis);
-        let cap = self.force * h;
         let impulse = scale3(axis, ((desired - current) / inv).clamp(-cap, cap));
         mc.ep0.push(bodies, p0, scale3(impulse, -1.));
         mc.ep1.push(bodies, p1, impulse);

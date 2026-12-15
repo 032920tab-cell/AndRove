@@ -8,6 +8,7 @@ pub(super) struct Chains {
     scratch: Vec<Row>,
     work: Vec<Equation>,
     solved: Vec<bool>,
+    drives: bool,
 }
 
 struct Equation {
@@ -16,20 +17,20 @@ struct Equation {
     rhs: f64,
     pivot: f64,
     value: f64,
-    unilateral: bool,
+    lower: f64,
+    upper: f64,
     active: bool,
 }
 
-// A released stop has zero reaction and a nonpositive remaining violation
-// (or separation speed). Solve the remaining tridiagonal blocks together,
-// rechecking released neighbors after each change of the active set.
+// Fix released stops at zero and saturated winches at their impulse cap.
+// Include those fixed impulses in both neighboring equations, then check
+// whether any bound should release after the free rows have rebalanced.
 fn solve_stops(work: &mut [Equation]) -> bool {
     for _ in 0..24 {
         let mut previous = (0., 0.);
         for eq in work.iter_mut() {
             if !eq.active {
-                eq.value = 0.;
-                previous = (0., 0.);
+                previous = (0., eq.value);
                 continue;
             }
             eq.pivot = eq.diagonal - eq.coupling * eq.coupling * previous.0;
@@ -43,12 +44,13 @@ fn solve_stops(work: &mut [Equation]) -> bool {
         let mut changed = false;
         for eq in work.iter_mut().rev() {
             if !eq.active {
-                next = 0.;
+                next = eq.coupling * eq.value;
                 continue;
             }
             eq.value -= next / eq.pivot;
             next = eq.coupling * eq.value;
-            if eq.unilateral && eq.value < 0. {
+            if eq.value < eq.lower || eq.value > eq.upper {
+                eq.value = eq.value.clamp(eq.lower, eq.upper);
                 eq.active = false;
                 changed = true;
             }
@@ -57,7 +59,7 @@ fn solve_stops(work: &mut [Equation]) -> bool {
             continue;
         }
         for i in 0..work.len() {
-            if work[i].active || !work[i].unilateral {
+            if work[i].active || work[i].lower == work[i].upper {
                 continue;
             }
             let left = if i == 0 {
@@ -66,7 +68,11 @@ fn solve_stops(work: &mut [Equation]) -> bool {
                 work[i].coupling * work[i - 1].value
             };
             let right = work.get(i + 1).map_or(0., |r| r.coupling * r.value);
-            if work[i].rhs - left - right > 1e-10 {
+            let eq = &work[i];
+            let residual = eq.rhs - left - right - eq.diagonal * eq.value;
+            if (eq.value == eq.lower && residual > 1e-10)
+                || (eq.value == eq.upper && residual < -1e-10)
+            {
                 work[i].active = true;
                 changed = true;
             }
@@ -90,6 +96,7 @@ struct Row {
     impulse: f64,
     slack: bool,
     unilateral: bool,
+    cap: f64,
 }
 
 fn bounds(mc: &MechanicalConstraintSpec) -> Option<(f64, f64)> {
@@ -98,11 +105,7 @@ fn bounds(mc: &MechanicalConstraintSpec) -> Option<(f64, f64)> {
             length,
             limits: None,
         } if length > 1e-6 => Some((length, length)),
-        ConstraintKind::Rope {
-            length,
-            winch: None,
-            ..
-        } if length > 1e-6 => Some((0., length)),
+        ConstraintKind::Rope { length, .. } if length > 1e-6 => Some((0., length)),
         ConstraintKind::Spring {
             limits_enabled: true,
             min_length,
@@ -130,6 +133,13 @@ fn stop(mc: &MechanicalConstraintSpec, distance: f64) -> Option<(f64, f64, bool)
 
 fn ends(mc: &MechanicalConstraintSpec) -> [Option<usize>; 2] {
     [mc.ep0.body(), mc.ep1.body()]
+}
+
+fn motor(mc: &MechanicalConstraintSpec) -> Option<physics_winch::Winch> {
+    match mc.kind {
+        ConstraintKind::Rope { winch, .. } => winch,
+        _ => None,
+    }
 }
 
 impl Chains {
@@ -197,6 +207,7 @@ impl Chains {
                 path.push(i);
                 next = neighbors(i).into_iter().flatten().find(|&n| !seen[n]);
             }
+            result.drives |= path.iter().any(|&i| motor(&joints[i]).is_some());
             result.paths.push(path);
         }
         if !result.paths.is_empty() {
@@ -215,7 +226,11 @@ impl Chains {
         bodies: &mut [SimulatedAssembly],
         readings: &mut loads::Readings,
         h: f64,
+        drive: bool,
     ) {
+        if drive && !self.drives {
+            return;
+        }
         self.solved.fill(false);
         for chain in &self.paths {
             // A slack link cuts the system in two. Keep solving both taut
@@ -226,7 +241,9 @@ impl Chains {
                     .iter()
                     .position(|&i| {
                         let mc = &joints[i];
-                        if matches!(mc.kind, ConstraintKind::Rod { .. }) {
+                        if matches!(mc.kind, ConstraintKind::Rod { .. })
+                            || (drive && motor(mc).is_some())
+                        {
                             return false;
                         }
                         let p = eval_endpoint(&mc.ep0, bodies).0;
@@ -235,6 +252,7 @@ impl Chains {
                     })
                     .unwrap_or(path.len());
                 if n >= 2
+                    && (!drive || path[..n].iter().any(|&i| motor(&joints[i]).is_some()))
                     && Self::span(
                         &path[..n],
                         &mut self.scratch,
@@ -243,6 +261,7 @@ impl Chains {
                         bodies,
                         readings,
                         h,
+                        drive,
                     )
                 {
                     for &i in &path[..n] {
@@ -265,6 +284,7 @@ impl Chains {
         bodies: &mut [SimulatedAssembly],
         readings: &mut loads::Readings,
         h: f64,
+        drive: bool,
     ) -> bool {
         rows.clear();
         let mut previous = [None; 2];
@@ -274,7 +294,11 @@ impl Chains {
             let (q, _, u, _, b, _) = eval_endpoint(&mc.ep1, bodies);
             let delta = sub3(q, p);
             let dist = len3(delta);
-            let Some((target, sign, unilateral)) = stop(mc, dist) else {
+            let command = motor(mc).filter(|_| drive).map(|m| m.command(dist, h));
+            let Some((target, sign, unilateral)) = command
+                .map(|_| (dist, 1., false))
+                .or_else(|| stop(mc, dist))
+            else {
                 break;
             };
             let error = sign * (dist - target);
@@ -304,9 +328,12 @@ impl Chains {
             // the speed left after another link's reaction. Subsequent
             // geometric cleanup must not apply this bounce a second time.
             let speed = dot3(sub3(u, v), axis);
-            let rebound = match mc.kind {
-                ConstraintKind::Rope { restitution, .. } if speed > BOUNCE_VELOCITY_THRESHOLD => {
-                    speed * restitution
+            let desired = match (command, &mc.kind) {
+                (Some((target, _)), _) => target,
+                (_, ConstraintKind::Rope { restitution, .. })
+                    if speed > BOUNCE_VELOCITY_THRESHOLD =>
+                {
+                    -speed * restitution
                 }
                 _ => 0.,
             };
@@ -318,8 +345,9 @@ impl Chains {
                 velocity_coupling: 0.,
                 diagonal: a + b,
                 coupling: 0.,
-                shift: error,
-                impulse: speed + rebound,
+                shift: if drive { 0. } else { error },
+                impulse: speed - desired,
+                cap: command.map_or(f64::INFINITY, |(_, cap)| cap),
                 slack: false,
                 unilateral,
             };
@@ -347,6 +375,9 @@ impl Chains {
             return false;
         }
         for velocity in [false, true] {
+            if drive && !velocity {
+                continue;
+            }
             work.clear();
             for row in rows.iter() {
                 let (diagonal, coupling, rhs) = if velocity {
@@ -360,7 +391,12 @@ impl Chains {
                     rhs,
                     pivot: 0.,
                     value: 0.,
-                    unilateral: !row.slack && row.unilateral,
+                    lower: if row.slack || row.unilateral {
+                        0.
+                    } else {
+                        -row.cap
+                    },
+                    upper: if row.slack { 0. } else { row.cap },
                     active: !row.slack,
                 });
             }

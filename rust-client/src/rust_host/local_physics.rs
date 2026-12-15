@@ -3976,7 +3976,11 @@ fn run_simulation(
         }
         // Include gravity and other external forces in the pivot and winch
         // solves so a motor holding its target can react in this substep.
+        chains.solve(&mech_constraints, &mut assemblies, joint_loads, h, true);
         for (index, mc) in mech_constraints.iter().enumerate() {
+            if matches!(mc.kind, ConstraintKind::Rope { winch: Some(_), .. }) && chains.solved(index) {
+                continue;
+            }
             let fixed_cylinder = matches!(mc.kind, ConstraintKind::Prismatic { spin: Some(_), .. })
                 && (mc.ep0.body().is_none() || mc.ep1.body().is_none());
             if fixed_cylinder || matches!(mc.kind, ConstraintKind::Animation(_) | ConstraintKind::Hinge(_)
@@ -4066,7 +4070,7 @@ fn run_simulation(
                 Some(colliders),
             );
         }
-        chains.solve(&mech_constraints, &mut assemblies, joint_loads, h);
+        chains.solve(&mech_constraints, &mut assemblies, joint_loads, h, false);
         for (index, mc) in mech_constraints.iter().enumerate() {
             // Linked stops still get non-bouncing geometric cleanup below.
             if chains.solved(index) { continue; }
