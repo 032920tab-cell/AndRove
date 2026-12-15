@@ -4130,6 +4130,73 @@ fn large_branch_releases_opposing_loads_and_balances_offset_torques() {
 }
 
 #[test]
+fn expanding_rope_ring_shares_tension_across_the_closing_link() {
+    run(r#"
+        p.Anchored = true
+        local n = 60
+        local points,links = {},{}
+        for i=1,n do
+            local angle = 2*math.pi*i/n
+            local radial = v(math.cos(angle),0,math.sin(angle))
+            local q,b = body(0)
+            q.Position = p.Position + radial*10
+            q.AssemblyLinearVelocity = radial*2
+            points[i] = b
+        end
+        local half = math.sin(math.pi/n)
+        for i=1,n do
+            local j = Instance.new("RopeConstraint",workspace)
+            j.Length = 20*half
+            j.Attachment0,j.Attachment1 = points[i],points[i%n+1]
+            links[i] = j
+        end
+        step()
+        -- Two equal tensions supply each body's inward impulse.
+        local tension = 8*2*60/(2*half)
+        for i,j in links do
+            near(points[i].Parent.AssemblyLinearVelocity,Vector3.zero,"ring velocity "..i)
+            assert(math.abs(j.CurrentDistance-j.Length)<.0001,"ring length "..i)
+            assert(math.abs(j:GetDebugAppliedForce(0).Magnitude/tension-1)<.0001,"ring tension "..i)
+        end
+    "#)
+}
+
+#[test]
+fn closed_triangle_winch_respects_both_rods_and_conserves_momentum() {
+    run(r#"
+        local q,b = body(3)
+        local r,c = body(0)
+        local function rod(x,y,length)
+            local j = Instance.new("RodConstraint",workspace)
+            j.Attachment0,j.Attachment1,j.Length = x,y,length
+        end
+        rod(a,b,3)
+        rod(c,a,4)
+        local motor = Instance.new("RopeConstraint",workspace)
+        motor.Length,motor.WinchTarget,motor.WinchSpeed,motor.WinchEnabled = 10,4,5,true
+        for _,reverse in {false,true} do
+            motor.Attachment0,motor.Attachment1 = if reverse then c else b,if reverse then b else c
+            for _,cap in {1e5,800} do
+                p.Position,q.Position,r.Position = v(0,50,0),v(3,50,0),v(0,54,0)
+                p.AssemblyLinearVelocity,q.AssemblyLinearVelocity,r.AssemblyLinearVelocity =
+                    Vector3.zero,Vector3.zero,Vector3.zero
+                motor.WinchForce = cap
+                step()
+                -- Removing the two rod directions leaves inverse mass
+                -- (2 - (.6^2 + .8^2)/2)/8 along the hypotenuse.
+                local force = math.min(cap,1600)
+                near(motor:GetDebugAppliedForce(if reverse then 1 else 0),
+                    v(-.6,.8,0)*force,"winch reaction")
+                near(p.AssemblyLinearVelocity+q.AssemblyLinearVelocity+r.AssemblyLinearVelocity,
+                    Vector3.zero,"momentum")
+                assert(math.abs((p.Position-q.Position).Magnitude-3)<.0001)
+                assert(math.abs((p.Position-r.Position).Magnitude-4)<.0001)
+            end
+        end
+    "#)
+}
+
+#[test]
 fn large_branch_network_supports_multiple_levels_and_a_capped_winch() {
     run(r#"
         workspace.Gravity = 60

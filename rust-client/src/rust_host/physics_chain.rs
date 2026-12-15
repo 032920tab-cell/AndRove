@@ -1,4 +1,4 @@
-//! Open chains use a tridiagonal solve. Small branched groups use a dense
+//! Open chains use a tridiagonal solve. Small branches and loops use a dense
 //! solve to include interactions between all links meeting at each body.
 use super::*;
 
@@ -401,6 +401,14 @@ fn motor(mc: &MechanicalConstraintSpec) -> Option<physics_winch::Winch> {
 }
 
 impl Chains {
+    fn network(&mut self, group: Vec<usize>, joints: &[MechanicalConstraintSpec], count: usize) {
+        if group.len() > 48 {
+            self.matrix.motion.resize(count, [[0.; 3]; 2]);
+        }
+        self.drives |= group.iter().any(|&i| motor(&joints[i]).is_some());
+        self.branches.push(group);
+    }
+
     pub(super) fn prepare(
         joints: &[MechanicalConstraintSpec],
         linked: &[usize],
@@ -449,11 +457,7 @@ impl Chains {
                         stack.extend(ends(&joints[i]).into_iter().flatten());
                     }
                 }
-                if group.len() > 48 {
-                    result.matrix.motion.resize(bodies.len(), [[0.; 3]; 2]);
-                }
-                result.drives |= group.iter().any(|&i| motor(&joints[i]).is_some());
-                result.branches.push(group);
+                result.network(group, joints, bodies.len());
             }
         }
         for &i in linked {
@@ -485,27 +489,39 @@ impl Chains {
                 }
             })
         };
-        for &start in linked {
-            if seen[start] {
-                continue;
-            }
-            let [left, right] = neighbors(start);
-            if left.is_some() == right.is_some() {
-                continue;
-            }
-            let mut path = vec![start];
-            seen[start] = true;
-            let mut next = left.or(right);
-            while let Some(i) = next {
-                if seen[i] {
-                    break;
+        // Consume open paths from their ends first. Any remaining link
+        // with two neighbors belongs to a loop, whose first and last rows
+        // interact and cannot be treated as a tridiagonal system.
+        for closed in [false, true] {
+            for &start in linked {
+                if seen[start] {
+                    continue;
                 }
-                seen[i] = true;
-                path.push(i);
-                next = neighbors(i).into_iter().flatten().find(|&n| !seen[n]);
+                let [left, right] = neighbors(start);
+                let Some(first) = left.or(right) else {
+                    continue;
+                };
+                if closed != (left.is_some() && right.is_some()) {
+                    continue;
+                }
+                let mut path = vec![start];
+                seen[start] = true;
+                let mut next = Some(first);
+                while let Some(i) = next {
+                    if seen[i] {
+                        break;
+                    }
+                    seen[i] = true;
+                    path.push(i);
+                    next = neighbors(i).into_iter().flatten().find(|&n| !seen[n]);
+                }
+                if closed {
+                    result.network(path, joints, bodies.len());
+                } else {
+                    result.drives |= path.iter().any(|&i| motor(&joints[i]).is_some());
+                    result.paths.push(path);
+                }
             }
-            result.drives |= path.iter().any(|&i| motor(&joints[i]).is_some());
-            result.paths.push(path);
         }
         if !result.paths.is_empty() || !result.branches.is_empty() {
             result.solved.resize(joints.len(), false);
