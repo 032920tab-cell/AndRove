@@ -428,12 +428,18 @@ fn recorder_capture_and_media_pin_contracts() -> Result<()> {
 
 #[test]
 fn pending_avatar_and_group_queries_use_current_session_records() -> Result<()> {
+    check_pending_session(false)?;
+    check_pending_session(true)
+}
+
+fn check_pending_session(fail: bool) -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::{Arc, Mutex};
-    struct Old(Arc<Mutex<()>>);
+    struct Old(Arc<Mutex<()>>, bool);
     impl Fetch for Old {
         fn fetch(&self, _: &Request) -> std::result::Result<serde_json::Value, String> {
             let _gate = self.0.lock().unwrap();
+            if self.1 { return Err("public request failed".into()); }
             Ok(json!({"data":[],"assets":[],"playerAvatarType":"R15","scales":{"height":1}}))
         }
     }
@@ -444,7 +450,7 @@ fn pending_avatar_and_group_queries_use_current_session_records() -> Result<()> 
     // finishing synchronously before the session update.
     let gate = Arc::new(Mutex::new(()));
     let guard = gate.lock().unwrap();
-    set_fetch(&lua, Arc::new(Old(gate.clone())));
+    set_fetch(&lua, Arc::new(Old(gate.clone(), fail)));
     lua.load(r#"
         replies={}
         local p=game.Players.LocalPlayer
@@ -457,6 +463,7 @@ fn pending_avatar_and_group_queries_use_current_session_records() -> Result<()> 
             appearance=function() return game.Players:GetCharacterAppearanceInfoAsync(71) end,
             desc=function() return game.Players:GetHumanoidDescriptionFromUserIdAsync(71) end,
             outfit=function() return game.Players:GetHumanoidDescriptionFromOutfitId(73) end,
+            details=function() return game:GetService("AvatarEditorService"):GetOutfitDetailsAsync(73) end,
             masked=function() return game.Players:GetCharacterAppearanceInfoAsync(72) end,
         }
         for key,job in jobs do
@@ -465,14 +472,14 @@ fn pending_avatar_and_group_queries_use_current_session_records() -> Result<()> 
     "#).exec()?;
     w.borrow_mut().snapshot.patch_client_data(serde_json::Map::from_iter([
         ("appearance".into(),json!({"71":{"assets":[],"playerAvatarType":"R6","scales":{"height":0.9}},"72":null})),
-        ("outfitDetails".into(),json!({"73":{"assets":[],"scales":{"height":1.05}}})),
+        ("outfitDetails".into(),json!({"73":{"id":73,"name":"New","assets":[],"scales":{"height":1.05}}})),
         ("groupRoles".into(),json!({"71":{"data":[{"group":{"id":9},
             "role":{"name":"Builder","rank":12,"id":900}}]}})),
     ]));
     drop(guard);
     for _ in 0..400 {
         tick(&lua,&s);
-        if lua.load("local n=0 for _ in replies do n+=1 end return n==8").eval::<bool>()? { break; }
+        if lua.load("local n=0 for _ in replies do n+=1 end return n==9").eval::<bool>()? { break; }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     lua.load(r#"
@@ -484,6 +491,53 @@ fn pending_avatar_and_group_queries_use_current_session_records() -> Result<()> 
         assert(replies.appearance[2].playerAvatarType=="R6")
         assert(math.abs(replies.desc[2].HeightScale-.9)<.001)
         assert(math.abs(replies.outfit[2].HeightScale-1.05)<.001)
+        assert(replies.details[2].Name=="New" and not replies.details[2].IsEditable)
+    "#).exec()
+}
+
+#[test]
+fn failed_identity_requests_require_complete_local_answers() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::{Arc, Mutex};
+    struct Failure(Arc<Mutex<()>>);
+    impl Fetch for Failure {
+        fn fetch(&self, _: &Request) -> std::result::Result<serde_json::Value, String> {
+            let _gate = self.0.lock().unwrap();
+            Err("public request failed".into())
+        }
+    }
+    let (lua,w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    let gate = Arc::new(Mutex::new(()));
+    let guard = gate.lock().unwrap();
+    set_fetch(&lua, Arc::new(Failure(gate.clone())));
+    lua.load(r#"
+        replies={}
+        local p=game.Players
+        local u=game:GetService("UserService")
+        for k,job in {
+            name=function() return p:GetNameFromUserIdAsync(31) end,
+            id=function() return p:GetUserIdFromNameAsync("Host") end,
+            missing=function() return p:GetNameFromUserIdAsync(32) end,
+            batch=function() return u:GetUserInfosByUserIdsAsync({31,33}) end,
+            partial=function() return u:GetUserInfosByUserIdsAsync({31,32}) end,
+        } do task.spawn(function() replies[k]=table.pack(pcall(job)) end) end
+    "#).exec()?;
+    w.borrow_mut().snapshot.patch_client_data(serde_json::Map::from_iter([
+        ("userInfo".into(),json!({"31":{"Username":"Host"},"33":null})),
+    ]));
+    drop(guard);
+    for _ in 0..400 {
+        tick(&lua,&s);
+        if lua.load("local n=0 for _ in replies do n+=1 end return n==5").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load(r#"
+        assert(replies.name[2]=="Host" and replies.id[2]==31)
+        assert(replies.batch[1] and #replies.batch[2]==1 and replies.batch[2][1].Id==31)
+        for _,k in {"missing","partial"} do
+            assert(not replies[k][1] and tostring(replies[k][2]):find("public request failed"))
+        end
     "#).exec()
 }
 

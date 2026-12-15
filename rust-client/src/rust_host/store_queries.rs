@@ -293,7 +293,7 @@ pub(super) fn metadata(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> 
     if ctx.borrow().snapshot["offline_sandbox"] == true {
         return Ok(Start::Ready(values(vec![Value::Nil])));
     }
-    Ok(Start::Fetch(
+    Ok(Start::public(
         Request::Get(format!("{ROOT}/assets/{id}")),
         Rc::new(move |lua, row| {
             if row["asset"]["id"].as_i64() != Some(id) {
@@ -515,7 +515,7 @@ fn search(
             fields.append_pair("pageToken", &token.to_str()?);
         }
     }
-    Ok(Start::Fetch(
+    Ok(Start::public(
         Request::Get(url.into()),
         Rc::new(move |lua, v| {
             let rows = v["creatorStoreAssets"]

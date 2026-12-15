@@ -35,7 +35,10 @@ pub(super) fn lookup(
     Ok(Start::Fetch(request(), Rc::new(move |lua, public| {
         let ctx = weak.upgrade().ok_or_else(|| err("world was released"))?;
         let current = local(lua, &ctx)?;
-        finish(lua, current.as_ref().unwrap_or(public))
+        match current {
+            Some(row) => finish(lua, &row),
+            None => finish(lua, public?),
+        }
     })))
 }
 

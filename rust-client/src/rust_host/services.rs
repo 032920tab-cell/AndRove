@@ -3983,7 +3983,7 @@ fn player_display_name(lua: &Lua, ctx: &WorldRef, id: &str, _: &str) -> mlua::Re
 
 pub(super) fn user_profiles(
     lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue,
-) -> mlua::Result<(Vec<i64>, super::web_lookup::Finish)> {
+) -> mlua::Result<(Vec<i64>, super::web_lookup::Resolve)> {
     {
         let world = ctx.borrow();
         if world.nodes.class_name(id) != Some("UserService") || !world.nodes.is_live(id) {
@@ -4061,13 +4061,18 @@ pub(super) fn user_profiles(
     let revision = Rc::downgrade(&ctx.borrow().snapshot.profile_index);
     Ok((ids, Rc::new(move |lua, data| {
         let ctx = world.upgrade().ok_or_else(|| mlua::Error::runtime("world released"))?;
-        if !Weak::ptr_eq(&revision, &Rc::downgrade(&ctx.borrow().snapshot.profile_index)) {
+        if data.is_err() || !Weak::ptr_eq(&revision, &Rc::downgrade(&ctx.borrow().snapshot.profile_index)) {
             let (current, missing) = super::client_data::resolve_profiles(
                 lua, &ctx, requested.iter().copied(), players_service.as_deref(),
             );
+            // Never report a partial batch as a successful public lookup.
+            let data = match data {
+                Err(_) if missing.is_empty() => &Json::Null,
+                other => other?,
+            };
             return profile_rows(lua, &requested, &current, data, Some(&missing));
         }
-        profile_rows(lua, &requested, &known, data, None)
+        profile_rows(lua, &requested, &known, data?, None)
     })))
 }
 

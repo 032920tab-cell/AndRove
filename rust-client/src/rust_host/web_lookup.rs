@@ -87,6 +87,7 @@ impl Fetch for Https {
 
 type Slot = Arc<OnceLock<Result<Arc<Json>, String>>>;
 pub(super) type Finish = Rc<dyn Fn(&Lua, &Json) -> mlua::Result<MultiValue>>;
+pub(super) type Resolve = Rc<dyn Fn(&Lua, mlua::Result<&Json>) -> mlua::Result<MultiValue>>;
 
 fn fetch_request(fetch: &dyn Fetch, request: &Request) -> Result<Json, String> {
     let Request::Users(ids) = request else { return fetch.fetch(request) };
@@ -121,7 +122,7 @@ mod lookup_cache;
 struct Pending {
     request: Request,
     slot: Slot,
-    finish: Finish,
+    finish: Resolve,
     deadline: Instant,
 }
 
@@ -166,7 +167,14 @@ pub(crate) fn set_fetch(lua: &Lua, fetch: Arc<dyn Fetch>) {
 /// What a method needs: an answer now, or the reply to one web request.
 enum Start {
     Ready(MultiValue),
-    Fetch(Request, Finish),
+    Fetch(Request, Resolve),
+}
+
+impl Start {
+    // Purely public lookups propagate transport errors without parsing.
+    fn public(request: Request, finish: Finish) -> Self {
+        Self::Fetch(request, Rc::new(move |lua, reply| finish(lua, reply?)))
+    }
 }
 
 fn err(message: impl Into<String>) -> mlua::Error {
@@ -188,14 +196,14 @@ fn begin(lua: &Lua, start: Start, can_wait: bool) -> mlua::Result<MultiValue> {
     let cached = state.borrow().cache.get(&request);
     if let Some(result) = cached {
         let mut out = vec![Value::Boolean(true)];
-        out.extend(finish(lua, &result)?);
+        out.extend(finish(lua, Ok(&result))?);
         return Ok(MultiValue::from_vec(out));
     }
     if !can_wait {
         // Outside a yieldable thread: answer as if Roblox had nothing on
         // record (not in the group, rank 0, "Guest"), like Rove did before.
         let mut out = vec![Value::Boolean(true)];
-        out.extend(finish(lua, &Json::Null)?);
+        out.extend(finish(lua, Ok(&Json::Null))?);
         return Ok(MultiValue::from_vec(out));
     }
     let mut s = state.borrow_mut();
@@ -237,15 +245,10 @@ fn poll(lua: &Lua, token: u64) -> mlua::Result<MultiValue> {
     let Some(p) = state.borrow().waiting.get(&token).cloned() else {
         return Err(err("unknown web request"));
     };
-    let Some(result) = p.slot.get() else {
-        if Instant::now() > p.deadline {
-            state.borrow_mut().waiting.remove(&token);
-            return Ok(MultiValue::from_vec(vec![
-                Value::String(lua.create_string("err")?),
-                Value::String(lua.create_string("Roblox did not answer in time")?),
-            ]));
-        }
-        return Ok(MultiValue::from_vec(vec![Value::String(lua.create_string("pending")?)]));
+    let result = match p.slot.get() {
+        Some(result) => result.as_ref().map_err(|msg| err(msg.clone())),
+        None if Instant::now() > p.deadline => Err(err("Roblox did not answer in time")),
+        None => return Ok(MultiValue::from_vec(vec![Value::String(lua.create_string("pending")?)])),
     };
     {
         let mut s = state.borrow_mut();
@@ -254,12 +257,12 @@ fn poll(lua: &Lua, token: u64) -> mlua::Result<MultiValue> {
         // already installed a different slot for the same request.
         if s.in_flight.get(&p.request).is_some_and(|slot| Arc::ptr_eq(slot, &p.slot)) {
             s.in_flight.remove(&p.request);
-            if let Ok(row) = result {
-                s.cache.insert(p.request.clone(), row.clone());
+            if let Ok(row) = &result {
+                s.cache.insert(p.request.clone(), Arc::clone(row));
             }
         }
     }
-    match result.as_ref().map_err(|msg| err(msg.clone())).and_then(|row| (p.finish)(lua,row)) {
+    match (p.finish)(lua, result.map(Arc::as_ref)) {
         Ok(values) => {
             let mut out = vec![Value::String(lua.create_string("ok")?)];
             out.extend(values);
@@ -489,6 +492,7 @@ fn group_starter(lua: &Lua, ctx: &WorldRef, player: &str, args: MultiValue, meth
             if let Some(known) = known_group(lua, &ctx, &player, user, group, membership_only)? {
                 return Ok(values(vec![pick(lua, known)?]));
             }
+            let json = json?;
             let mut found = Membership::default();
             for row in json["data"].as_array().into_iter().flatten() {
                 if !found.needs_more(row, group, membership_only) {
@@ -521,7 +525,7 @@ fn role_in_group(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua:
 fn user_infos(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<Start> {
     let (ids, finish) = super::services::user_profiles(lua, ctx, id, args)?;
     if ids.is_empty() || ctx.borrow().snapshot["offline_sandbox"] == true {
-        return Ok(Start::Ready(finish(lua, &Json::Null)?));
+        return Ok(Start::Ready(finish(lua, Ok(&Json::Null))?));
     }
     Ok(Start::Fetch(Request::Users(ids), finish))
 }
@@ -537,11 +541,12 @@ fn name_from_user_id(lua: &Lua, ctx: &WorldRef, players: &str, args: MultiValue)
         Request::Get(format!("https://users.roblox.com/v1/users/{user}")),
         Rc::new(move |lua, json| {
             let ctx = weak.upgrade().ok_or_else(|| err("world was released"))?;
-            let current = super::client_data::username(lua, &ctx, &players, user)?;
-            let name = current.as_deref().or_else(|| {
-                json.get("name")?.as_str().filter(|n| !n.is_empty() && n.len() <= 64
-                    && json["id"].as_i64() == Some(user))
-            }).ok_or_else(|| err("user not found"))?;
+            if let Some(current) = super::client_data::username(lua, &ctx, &players, user)? {
+                return Ok(values(vec![Value::String(lua.create_string(current)?)]));
+            }
+            let json = json?;
+            let name = json["name"].as_str().filter(|n| !n.is_empty() && n.len() <= 64
+                && json["id"].as_i64() == Some(user)).ok_or_else(|| err("user not found"))?;
             Ok(values(vec![Value::String(lua.create_string(name)?)]))
         }),
     ))
@@ -565,8 +570,12 @@ fn user_id_from_name(lua: &Lua, ctx: &WorldRef, players: &str, args: MultiValue)
         Request::PostJson("https://users.roblox.com/v1/usernames/users".into(), body),
         Rc::new(move |lua, json| {
             let ctx = weak.upgrade().ok_or_else(|| err("world was released"))?;
-            let id = super::client_data::user_id(lua, &ctx, &players, &name)?.or_else(|| {
-                let [row] = json["data"].as_array()?.as_slice() else { return None };
+            if let Some(id) = super::client_data::user_id(lua, &ctx, &players, &name)? {
+                return Ok(values(vec![Value::Integer(id)]));
+            }
+            let json = json?;
+            let id = json["data"].as_array().and_then(|rows| {
+                let [row] = rows.as_slice() else { return None };
                 let requested = row.get("requestedUsername").unwrap_or(&row["name"]);
                 if !requested.as_str()?.eq_ignore_ascii_case(&name) { return None; }
                 row["id"].as_i64().filter(|id| *id > 0)

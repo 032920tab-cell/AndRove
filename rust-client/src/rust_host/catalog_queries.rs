@@ -396,7 +396,7 @@ pub(super) fn bundle(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Re
         let result = bundles::view(lua, Some(ctx), &row, n, false)?;
         return Ok(Start::Ready(values(vec![Value::Table(result)])));
     }
-    Ok(Start::Fetch(
+    Ok(Start::public(
         Request::Get(format!("https://catalog.roblox.com/v1/bundles/{n}/details")),
         Rc::new(move |lua, v| {
             check(v, n)?;
@@ -423,7 +423,7 @@ pub(super) fn recommendations(
     if let Some(rows) = client_data::lookup(lua, "recommendedBundles", Some(&key), None) {
         return recommendations_ready(lua, ctx, None, &key, &rows);
     }
-    Ok(Start::Fetch(
+    Ok(Start::public(
         Request::Get(format!(
             "https://catalog.roblox.com/v1/bundles/{n}/recommendations?numItems=10"
         )),
@@ -473,7 +473,7 @@ fn read_item(lua: &Lua, ctx: &WorldRef, args: MultiValue, batch: bool) -> Result
     if detail.is_some() {
         return Err(err("Item not available in this session"));
     }
-    Ok(Start::Fetch(
+    Ok(Start::public(
         Request::Get(format!(
             "https://catalog.roblox.com/v1/catalog/items/{n}/details?itemType={kind}"
         )),
@@ -537,13 +537,11 @@ pub(super) fn outfit(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Re
         }
         Ok(values(vec![t]))
     });
-    if let Some(row) = appearance_queries::outfit_record(lua, ctx, n)? {
-        return Ok(Start::Ready(finish(lua, &row)?));
-    }
-    Ok(Start::Fetch(
-        Request::Get(format!("https://avatar.roblox.com/v4/outfits/{n}/details")),
+    appearance_queries::lookup(
+        lua, ctx, move |lua, ctx| appearance_queries::outfit_record(lua, ctx, n),
+        || Request::Get(format!("https://avatar.roblox.com/v4/outfits/{n}/details")),
         finish,
-    ))
+    )
 }
 
 pub(super) fn bundles_by_asset(
@@ -579,7 +577,7 @@ pub(super) fn bundles_by_asset(
         url.push_str("&cursor=");
         url.extend(url::form_urlencoded::byte_serialize(&bytes));
     }
-    Ok(Start::Fetch(
+    Ok(Start::public(
         Request::Get(url),
         Rc::new(move |lua, v| {
             let list = v["data"]
@@ -668,7 +666,7 @@ fn relationships(lua: &Lua, ctx: &WorldRef, args: MultiValue, kind: &'static str
         }
     }
     let url=format!("https://groups.roblox.com/v1/groups/{group}/relationships/{kind}?StartRowIndex={start}&MaxRows=50");
-    Ok(Start::Fetch(Request::Get(url), Rc::new(move |lua, v| parse(lua, v, "web", None))))
+    Ok(Start::public(Request::Get(url), Rc::new(move |lua, v| parse(lua, v, "web", None))))
 }
 
 // Both flat host details and public rows expose the same nested result.
@@ -741,7 +739,7 @@ pub(super) fn asset_recommendations(
         }
     }
     let url=format!("https://catalog.roblox.com/v2/recommendations/assets?assetTypeId={ty}&assetId={n}&numItems=10&details=true");
-    Ok(Start::Fetch(
+    Ok(Start::public(
         Request::Get(url),
         Rc::new(|lua, v| {
             let rows = v["data"]
