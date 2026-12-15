@@ -107,6 +107,13 @@ struct Contact {
     normal: V,
     point: V,
     base: V,
+    spin: V,
+    transport: V,
+}
+
+fn floor_motion(ctx: &world::WorldRef, floor: &str, point: V) -> (V, V) {
+    let center = read_part_frame(ctx, floor).map_or(point, |(p, _)| p);
+    support_motion(ctx, floor, center, point)
 }
 
 enum Mode {
@@ -165,6 +172,7 @@ impl Traction {
 
 pub(super) struct Drive {
     pub(super) root: String,
+    arc: Option<(V, V)>,
     sensor: Option<(String, String)>,
     mode: Mode,
     up: V,
@@ -316,11 +324,18 @@ impl Drive {
                 } else {
                     traction.sample(ctx, &floor, read_enum_val(ctx, &sensor, "SensedMaterial").unwrap_or(-1));
                 }
-                let base = support_motion(ctx, &floor, point, point).0;
+                let (base, spin) = floor_motion(ctx, &floor, point);
+                let transport = if spin != [0.; 3] && read_bool(ctx, &floor, "Anchored") == Some(false) {
+                    read_vec3_prop(ctx, &floor, "AssemblyLinearVelocity").unwrap_or_default()
+                } else {
+                    [0.; 3]
+                };
                 Some(Contact {
                     normal,
                     point,
                     base,
+                    spin,
+                    transport,
                 })
             });
             if read_enum_val(ctx, &sensor, "UpdateType") != Some(1) {
@@ -358,6 +373,7 @@ impl Drive {
         }
         Ok(Some(Self {
             root,
+            arc: None,
             sensor: automatic,
             mode,
             up,
@@ -430,19 +446,22 @@ impl Drive {
         else {
             return Ok(());
         };
-        let velocity = if let Some(&(target, _)) = lookup.get(hit.id.as_str()) {
+        let (velocity, spin, transport) = if let Some(&(target, _)) = lookup.get(hit.id.as_str()) {
             let floor = &bodies[target];
-            add3(
+            (add3(
                 floor.lin_vel,
                 cross3(floor.ang_vel, sub3(position, floor.center())),
-            )
+            ), floor.ang_vel, floor.lin_vel)
         } else {
-            support_motion(ctx, &hit.id, position, position).0
+            let (velocity, spin) = floor_motion(ctx, &hit.id, position);
+            (velocity, spin, [0.; 3])
         };
         let sample = Contact {
             normal: hit.normal,
             point: position,
             base: velocity,
+            spin,
+            transport,
         };
         match &mut self.mode {
             Mode::Climb { contact, .. } => {
@@ -458,7 +477,16 @@ impl Drive {
         Ok(())
     }
 
-    pub(super) fn apply(&self, b: &mut SimulatedAssembly, member: usize, h: f64, gravity: f64) {
+    pub(super) fn finish_arc(&mut self, b: &mut SimulatedAssembly) {
+        if let Some((chord, tangent)) = self.arc.take() {
+            // Contacts, joints and later actuators have priority.
+            if b.lin_vel == chord {
+                b.lin_vel = tangent;
+            }
+        }
+    }
+
+    pub(super) fn apply(&mut self, b: &mut SimulatedAssembly, member: usize, h: f64, gravity: f64) {
         let (pos, rot) = Self::frame(b, member);
         let up = self.up;
         let desired = scale3(plane(self.input, up), self.speed);
@@ -502,6 +530,8 @@ impl Drive {
                     normal,
                     point,
                     base,
+                    spin,
+                    transport,
                 }) = contact
                 else {
                     return;
@@ -563,6 +593,23 @@ impl Drive {
                     requested
                 };
                 b.lin_vel = add3(b.lin_vel, response);
+                // A planted foot follows the rotating velocity field. Sweep
+                // the chord through collision detection and keep the exit
+                // tangent for the next step, including an immediate jump.
+                let angle = dot3(spin, up) * h;
+                if angle.abs() > 1e-8 && alignment >= 1. - 1e-9 && gap.abs() <= tolerance
+                    && self.sensor.is_some() && traction.coefficient > 0.
+                    && len3(sub3(lateral, desired)) < 1e-8
+                {
+                    let v = plane(sub3(b.lin_vel, transport), up);
+                    let side = cross3(up, v);
+                    let (sin, cos) = angle.sin_cos();
+                    let chord = add3(b.lin_vel, add3(scale3(v, sin / angle - 1.),
+                        scale3(side, (1. - cos) / angle)));
+                    let tangent = add3(b.lin_vel, add3(scale3(v, cos - 1.), scale3(side, sin)));
+                    b.lin_vel = chord;
+                    self.arc = Some((chord, tangent));
+                }
                 (self.torque, false)
             }
         };
@@ -1060,6 +1107,49 @@ mod checks {
             ))
         }
     }
+    #[test]
+    fn spinning_controller_platform_translates_its_center_without_curving_its_travel() {
+        run(r#"
+            workspace.Gravity=0
+            local belt=Instance.new("Part",workspace)
+            belt.Size=v(24,2,24)
+            belt.Position=v(0,5,0)
+            belt.AssemblyLinearVelocity=v(12,0,0)
+            belt.AssemblyAngularVelocity=v(0,3,0)
+            p.Position=v(6,9,0)
+            m.ActiveController=g
+            m.MovingDirection=Vector3.zero
+            g.StandForce=100000
+            workspace:StepPhysics(.5)
+            local radius=v(6*math.cos(1.5),4,-6*math.sin(1.5))
+            assert((p.Position-belt.Position-radius).Magnitude<.004,tostring(p.Position))
+            local velocity=v(12,0,0)+v(0,3,0):Cross(radius)
+            assert((p.AssemblyLinearVelocity-velocity).Magnitude<.004,tostring(p.AssemblyLinearVelocity))
+        "#)
+    }
+
+    #[test]
+    fn controller_turntable_preserves_radius_and_exit_tangent() {
+        for steps in [1, 30] {
+            run(&format!(r#"
+                local belt=workspace.Baseplate
+                belt.AssemblyAngularVelocity=v(0,3,0)
+                p.Position=v(6,3,0)
+                m.ActiveController=g
+                m.MovingDirection=Vector3.zero
+                for i=1,{steps} do workspace:StepPhysics(.5/{steps}) end
+                local endPoint=v(6*math.cos(1.5),3,-6*math.sin(1.5))
+                local tangent=v(0,3,0):Cross(endPoint)
+                assert((p.Position-endPoint).Magnitude<.003,tostring(p.Position))
+                assert((p.AssemblyLinearVelocity-tangent).Magnitude<.003,tostring(p.AssemblyLinearVelocity))
+                m.ActiveController=nil
+                workspace.Gravity=0
+                workspace:StepPhysics(.05)
+                assert((p.Position-endPoint-tangent*.05).Magnitude<.004,tostring(p.Position))
+            "#))
+        }
+    }
+
     #[test]
     fn manager_ground_conveyor_support_and_manual_sensor() {
         run(r#"

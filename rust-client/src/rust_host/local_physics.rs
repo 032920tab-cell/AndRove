@@ -4251,6 +4251,9 @@ fn run_simulation(
         }
         pivots.solve(&mech_constraints, &mut assemblies, joint_loads, h, gravity);
         physics_socket::settle(&mech_constraints, &linked_stops, &mut assemblies, joint_loads, h);
+        for (index, _, drive) in &mut bound_controllers {
+            drive.finish_arc(&mut assemblies[*index]);
+        }
         // Use both solved poses, independent of assembly writeback order.
         for (walker, target, offset, previous, arc) in &mut moving_goals {
             let body = &assemblies[*target];
