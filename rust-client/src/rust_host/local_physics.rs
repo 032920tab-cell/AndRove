@@ -5364,7 +5364,7 @@ fn apply_constraint_actuators(
             let s = dot3(sub3(p1, p0), axis);
             let vs = dot3(sub3(v1, v0), axis);
             let drive = slider::drive_limits(&mc.kind, s, h).filter(|_| !locked);
-            let Some((desired_v, max_change, max_impulse)) = drive else {
+            let Some(drive) = drive else {
                 if let Some(spin) = spin {
                     spin.drive(mc, assemblies, h, &r0, &r1, p1);
                 }
@@ -5378,17 +5378,12 @@ fn apply_constraint_actuators(
                         let pivot = slider::Pivot { point: p1, axis, stop: spin.angular_stop(&r0, &r1) };
                         (pivot, spin.request(rate, h, &r0, &r1))
                     });
-                    slider::drive_pair(a, b, axis, p1, pivot, desired_v, max_change, max_impulse);
+                    slider::drive_pair(a, b, axis, p1, pivot, drive);
                 }
                 return;
             }
-            let limit_dv = max_change.min(max_impulse * inv_sum);
-            let diff_v = desired_v - vs;
-            let applied_dv = if limit_dv >= diff_v.abs() {
-                diff_v
-            } else {
-                diff_v.signum() * limit_dv
-            };
+            let limit_dv = drive.max_impulse * inv_sum;
+            let applied_dv = drive.change(vs).clamp(-limit_dv, limit_dv);
             if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
                 assemblies[asm_idx].lin_vel = sub3(
                     assemblies[asm_idx].lin_vel,

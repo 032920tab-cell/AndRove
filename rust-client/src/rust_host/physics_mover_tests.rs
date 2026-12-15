@@ -1432,6 +1432,37 @@ fn explicit_steps_include_received_drives_and_joints_only_for_selected_parts() {
 }
 
 #[test]
+fn braking_at_stops_respects_force_torque_and_acceleration_budgets() {
+    run(r#"
+        p.Anchored=true
+        for _,angular in {false,true} do
+            local q,b=body(0)
+            local c=Instance.new("CylindricalConstraint",q)
+            c.Attachment0,c.Attachment1=a,b
+            c[angular and "AngularActuatorType" or "ActuatorType"]=Enum.ActuatorType.Motor
+            c[angular and "AngularLimitsEnabled" or "LimitsEnabled"]=true
+            c[angular and "LowerAngle" or "LowerLimit"]=0
+            c[angular and "UpperAngle" or "UpperLimit"]=10
+            c[angular and "AngularVelocity" or "Velocity"]=-10
+            local k=angular and "AssemblyAngularVelocity" or "AssemblyLinearVelocity"
+            local cap=angular and "MotorMaxTorque" or "MotorMaxForce"
+            local accel=angular and "MotorMaxAngularAcceleration" or "MotorMaxAcceleration"
+            -- Mass 8 and axial inertia 16/3. In 1/240 s the first
+            -- impulse can brake by 1, the second by only 0.5.
+            for _,limited in {false,true} do
+                q.CFrame=p.CFrame
+                q[k]=v(4,0,0)
+                c[cap]=angular and 1280 or 1920
+                c[accel]=limited and 120 or 10000
+                workspace:StepPhysics(1/240)
+                near(q[k],v(limited and 3.5 or 3,0,0),cap)
+            end
+            q:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn powered_stops_do_not_launch_stationary_bodies_but_release_inward() {
     run(r#"
         p.Anchored=true
@@ -1466,6 +1497,10 @@ fn powered_stops_do_not_launch_stationary_bodies_but_release_inward() {
                             local blocked=drive(direction)
                             assert(math.abs(blocked)<.001,label.." launched "..blocked)
                             local velocity=angular and "AssemblyAngularVelocity" or "AssemblyLinearVelocity"
+                            right[velocity]=v(-4*direction,0,0)
+                            local braking=drive(direction)
+                            assert(math.abs(braking)<.001,label.." failed to brake "..braking)
+                            left[velocity]=Vector3.zero
                             right[velocity]=v(4*direction,0,0)
                             local impact=drive(direction)
                             assert(math.abs(impact+4*direction)<.01,label.." impact "..impact)

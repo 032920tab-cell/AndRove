@@ -244,21 +244,20 @@ impl Spin {
     }
 
     fn change(&self, speed: f64, h: f64, a: &Frame, b: &Frame) -> f64 {
-        if self.mode == 1 {
-            if self.limits.is_some() && self.blocked(self.angle(a, b), self.speed) {
-                return 0.;
-            }
-            let cap = self.acceleration * h;
-            (self.speed - speed).clamp(-cap, cap)
+        let angle = if self.mode == 1 && self.limits.is_none() { 0. } else { self.angle(a, b) };
+        let (wanted, cap) = if self.mode == 1 {
+            (self.speed, self.acceleration * h)
         } else {
-            let angle = self.angle(a, b);
-            let error = self.servo_error(angle);
-            if self.blocked(angle, error) {
-                return 0.;
-            }
-            let wanted = error * self.gain.min(1. / h);
-            wanted.clamp(-self.speed, self.speed) - speed
-        }
+            let wanted = self.servo_error(angle) * self.gain.min(1. / h);
+            (wanted.clamp(-self.speed, self.speed), f64::INFINITY)
+        };
+        let target = if self.blocked(angle, wanted) {
+            if self.blocked(angle, speed) { return 0.; }
+            0.
+        } else {
+            wanted
+        };
+        (target - speed).clamp(-cap, cap)
     }
 
     // A hinge has a fixed pivot; a cylinder can also slide along the rail.
@@ -317,14 +316,14 @@ impl Spin {
         let drive = matches!(rail_position, Some(slider::Stop::Free))
             .then(|| slider::drive_limits(&mc.kind, dot3(station, rail), h))
             .flatten();
-        if let Some((target, max_change, max_impulse)) = drive {
+        if let Some(drive) = drive {
             let slide = center_speed - lever * speed;
-            let ds = (target - slide).clamp(-max_change, max_change);
+            let ds = drive.change(slide);
             let (j, delta) = slider::coupled_drive(
                 1. / body.mass,
                 inertia,
                 lever,
-                (ds, max_impulse),
+                (ds, drive.max_impulse),
                 (angular, cap),
                 speed,
                 self.angular_stop(&a, &b),

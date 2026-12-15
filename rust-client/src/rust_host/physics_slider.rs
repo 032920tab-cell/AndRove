@@ -81,7 +81,29 @@ pub(super) fn rotation_error(a: &[f64; 9], b: &[f64; 9]) -> Option<([f64; 3], f6
     Some((axis, sine.atan2(cosine)))
 }
 
-pub(super) fn drive_limits(kind: &ConstraintKind, station: f64, h: f64) -> Option<(f64, f64, f64)> {
+pub(super) struct Drive {
+    target: f64,
+    max_change: f64,
+    pub(super) max_impulse: f64,
+    stop: Stop,
+}
+
+impl Drive {
+    pub(super) fn change(&self, speed: f64) -> f64 {
+        // A blocked command can brake motion away from the stop, but
+        // cannot reverse it or absorb an incoming impact before restitution.
+        let target = if self.stop.permits(self.target) {
+            self.target
+        } else if self.stop.permits(speed) {
+            0.
+        } else {
+            return 0.;
+        };
+        (target - speed).clamp(-self.max_change, self.max_change)
+    }
+}
+
+pub(super) fn drive_limits(kind: &ConstraintKind, station: f64, h: f64) -> Option<Drive> {
     let ConstraintKind::Prismatic {
         actuator_type,
         velocity,
@@ -104,22 +126,19 @@ pub(super) fn drive_limits(kind: &ConstraintKind, station: f64, h: f64) -> Optio
     } else {
         Stop::Free
     };
-    // A drive pushing into an already engaged stop cannot create a new
-    // impact. Leave any incoming momentum to the restitution solver.
-    match actuator_type {
-        1 if !stop.permits(velocity) => None,
-        2 if !stop.permits(target_position - station) => None,
-        1 if motor_max_force > 0. => Some((velocity, motor_max_accel * h, motor_max_force * h)),
+    let (target, max_change, max_impulse) = match actuator_type {
+        1 if motor_max_force > 0. => (velocity, motor_max_accel * h, motor_max_force * h),
         2 if servo_max_force > 0. => {
             let request = (target_position - station) * responsiveness.min(1. / h);
-            Some((
+            (
                 request.clamp(-speed, speed),
                 f64::INFINITY,
                 servo_max_force * h,
-            ))
+            )
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(Drive { target, max_change, max_impulse, stop })
 }
 
 // After eliminating common rotation, slide and twist obey
@@ -157,9 +176,7 @@ pub(super) fn drive_pair(
     axis: [f64; 3],
     point: [f64; 3],
     pivot: Option<(Pivot, (f64, f64))>,
-    desired: f64,
-    max_change: f64,
-    max_impulse: f64,
+    drive: Drive,
 ) {
     let total = a.mass + b.mass;
     let mu = a.mass * b.mass / total;
@@ -170,7 +187,8 @@ pub(super) fn drive_pair(
     let relative = sub3(b.ang_vel, a.ang_vel);
     let drift = add3(cross3(a.ang_vel, r), cross3(relative, arm));
     let speed = dot3(axis, sub3(sub3(b.lin_vel, a.lin_vel), drift));
-    if desired == speed && pivot.as_ref().is_none_or(|(_, (dw, _))| *dw == 0.) {
+    let change = drive.change(speed);
+    if change == 0. && pivot.as_ref().is_none_or(|(_, (dw, _))| *dw == 0.) {
         return;
     }
     let inertia = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]].map(|n| {
@@ -186,7 +204,7 @@ pub(super) fn drive_pair(
     if inverse <= 0. {
         return;
     }
-    let change = (desired - speed).clamp(-max_change, max_change);
+    let max_impulse = drive.max_impulse;
     let mut impulse = (change / inverse).clamp(-max_impulse, max_impulse);
     let mut twist = [0.; 3];
     let mut reaction = [0.; 3];
