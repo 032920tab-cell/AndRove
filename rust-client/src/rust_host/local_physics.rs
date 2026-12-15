@@ -856,6 +856,18 @@ fn workspace_scan(
         set: RootSet::default(),
     };
     collect_world_root_descendants(ctx, world_root_id, &mut scan);
+    // Lazily created Workspace.Terrain can be absent from receipt order.
+    // Index it as a static endpoint just like a received Terrain.
+    for id in w.nodes.class_ids("Terrain") {
+        if !scan.set.contains_key(id.as_str())
+            && w.nodes.live_parent_str(&id).as_deref() == Some(world_root_id)
+        {
+            let id: Arc<str> = id.into();
+            scan.terrain.push(scan.parts.len());
+            scan.set.insert(id.clone(), scan.parts.len());
+            scan.parts.push(id);
+        }
+    }
     scan.parts.shrink_to_fit();
     for id in &scan.humanoids {
         let Some(model) = w.nodes.live_parent_str(id) else { continue };
@@ -2487,7 +2499,9 @@ fn attachment_owner<'a>(
             return None;
         };
         if world::class_is_a_pub(class, "BasePart") {
-            return (class != "Terrain").then_some(id);
+            // Terrain can own attachments. The world scan keeps its ID
+            // for joint resolution but never creates a dynamic body for it.
+            return Some(id);
         }
         if world::class_is_a_pub(class, "Attachment") {
             visit_parent(&id);
@@ -5219,6 +5233,9 @@ fn support_motion(
     pp: [f64; 3],
     world_pos: [f64; 3],
 ) -> ([f64; 3], [f64; 3]) {
+    if ctx.borrow().nodes.class_name(part_id) == Some("Terrain") {
+        return ([0.; 3], [0.; 3]);
+    }
     // Infinite effective mass prevents writes, but a moving anchor or an
     // omitted body still contributes its point speed to relative motion.
     let linear = read_vec3_prop(ctx, part_id, "AssemblyLinearVelocity").unwrap_or_default();
@@ -7154,6 +7171,9 @@ pub(super) fn read_part_frame(ctx: &world::WorldRef, id: &str) -> Option<([f64; 
     }
     if let Some(cf) = read_cframe_prop(ctx, id, "CFrame") {
         return Some(cf);
+    }
+    if ctx.borrow().nodes.class_name(id) == Some("Terrain") {
+        return Some(([0.; 3], IDENTITY_ROT));
     }
     let pos = read_vec3_prop(ctx, id, "Position")?;
     Some((pos, IDENTITY_ROT))

@@ -1432,6 +1432,28 @@ fn explicit_steps_include_received_drives_and_joints_only_for_selected_parts() {
 }
 
 #[test]
+fn terrain_attachments_provide_fixed_constraint_endpoints() {
+    run(r#"
+        local pin = Instance.new("Attachment",workspace.Terrain)
+        pin.Position = v(10,50,0)
+        local rod = Instance.new("RodConstraint",p)
+        rod.Attachment0,rod.Attachment1 = a,pin
+        rod.Length = 4
+        assert(math.abs(rod.CurrentDistance-10)<.001,tostring(rod.CurrentDistance))
+        step()
+        near(p.Position,v(6,50,0),"terrain pin")
+        near(pin.WorldPosition,v(10,50,0),"fixed endpoint")
+        local inner = Instance.new("Attachment",pin)
+        inner.Position = v(3,0,0)
+        rod.Attachment0,rod.Attachment1 = inner,a
+        workspace:StepPhysics(1/60,{p})
+        near(p.Position,v(9,50,0),"nested terrain pin")
+        near(inner.WorldPosition,v(13,50,0),"nested fixed endpoint")
+        assert(math.abs(rod.CurrentDistance-4)<.001)
+    "#);
+}
+
+#[test]
 fn constraint_readings_follow_stationary_attachments_without_a_step() {
     run(r#"
         local q,b = body(4)
