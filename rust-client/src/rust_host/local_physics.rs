@@ -3792,7 +3792,8 @@ fn run_simulation(
         }
     }
     if drive_references != 0 {
-        velocity::bind(ctx, &mut assemblies, &member_lookup);
+        velocity::bind(ctx, &mut assemblies, &member_lookup,
+            dt > MAX_SUBSTEP_DT || !deadlines.is_empty());
     }
     let mut moving_goals = Vec::with_capacity(goal_parts.len());
     for (walker, part, point) in goal_parts {

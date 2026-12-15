@@ -153,6 +153,7 @@ struct Reference {
 enum Motion {
     Fixed,
     Bound(usize, [f64; 9]),
+    Rotating([f64; 3]),
     Support { angular: [f64; 3], linear: [f64; 3] },
 }
 
@@ -336,6 +337,7 @@ pub(super) fn bind(
     ctx: &world::WorldRef,
     bodies: &mut [SimulatedAssembly],
     lookup: &MemberLookup<'_>,
+    may_substep: bool,
 ) {
     for i in 0..bodies.len() {
         for k in 0..bodies[i].movers.len() {
@@ -364,7 +366,7 @@ pub(super) fn bind(
                         if let Some((origin, _)) = read_part_frame(ctx, &r.part) {
                             let (velocity, angular) = support_motion(ctx, &r.part, origin, d.target);
                             r.velocity = velocity;
-                            if angular != [0.; 3] || velocity != [0.; 3] {
+                            if may_substep && (angular != [0.; 3] || velocity != [0.; 3]) {
                                 let linear = if angular == [0.; 3] { velocity } else {
                                     read_vec3_prop(ctx, &r.part, "AssemblyLinearVelocity").unwrap_or_default()
                                 };
@@ -372,14 +374,20 @@ pub(super) fn bind(
                             }
                         }
                     }
-                    MoverSpec::AlignOrientation(d) => {
-                        if let Some(r) = d.frame.reference.as_mut() {
-                            if r.velocity != [0.; 3] {
-                                r.motion = Motion::Support { angular: r.velocity, linear: [0.; 3] };
-                            }
+                    mover => {
+                        if !may_substep { continue; }
+                        let spin_reference = matches!(mover,
+                            MoverSpec::AlignOrientation(_) | MoverSpec::AngularVelocity(_));
+                        let Some(r) = mover.frame_mut().and_then(|f| f.reference.as_mut()) else { continue };
+                        let angular = if spin_reference {
+                            r.velocity
+                        } else {
+                            read_vec3_prop(ctx, &r.part, "AssemblyAngularVelocity").unwrap_or_default()
+                        };
+                        if angular != [0.; 3] {
+                            r.motion = Motion::Rotating(angular);
                         }
                     }
-                    _ => {}
                 }
                 continue;
             };
@@ -416,25 +424,29 @@ pub(super) fn refresh_frames(bodies: &mut [SimulatedAssembly], previous_h: f64) 
                 continue;
             };
             let Motion::Bound(j, local) = motion else {
-                if let Motion::Support { angular, linear } = motion {
-                    if previous_h == 0. { continue; }
-                    let mover = &mut bodies[i].movers[k];
-                    let Some(r) = mover.frame_mut().and_then(|f| f.reference.as_mut()) else { continue };
-                    let mut travel = scale3(linear, previous_h);
-                    let speed = len3(angular);
-                    if speed > 1e-8 {
-                        let axis = scale3(angular, 1. / speed);
-                        let rotation = axis_angle_matrix(axis, speed * previous_h);
-                        r.rotation = mul_mat(&rotation, &r.rotation);
+                if previous_h == 0. { continue; }
+                let (Motion::Rotating(angular) | Motion::Support { angular, .. }) = motion else {
+                    continue;
+                };
+                let mover = &mut bodies[i].movers[k];
+                let Some(r) = mover.frame_mut().and_then(|f| f.reference.as_mut()) else { continue };
+                let speed = len3(angular);
+                let mut arc = [0.; 3];
+                if speed > 1e-8 {
+                    let axis = scale3(angular, 1. / speed);
+                    let rotation = axis_angle_matrix(axis, speed * previous_h);
+                    r.rotation = mul_mat(&rotation, &r.rotation);
+                    // Only an offset point orbits the support. World-space
+                    // linear and angular velocity references stay unchanged.
+                    if let Motion::Support { linear, .. } = motion {
                         let tangent = sub3(r.velocity, linear);
                         let next = mul_mat_vec(&rotation, tangent);
-                        // Integrate the rotating point velocity along its arc.
-                        travel = add3(travel, scale3(cross3(axis, sub3(tangent, next)), 1. / speed));
+                        arc = scale3(cross3(axis, sub3(tangent, next)), 1. / speed);
                         r.velocity = add3(linear, next);
                     }
-                    if let MoverSpec::AlignPosition(d) = mover {
-                        d.target = add3(d.target, travel);
-                    }
+                }
+                if let (Motion::Support { linear, .. }, MoverSpec::AlignPosition(d)) = (motion, mover) {
+                    d.target = add3(d.target, add3(scale3(linear, previous_h), arc));
                 }
                 continue;
             };

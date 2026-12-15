@@ -2533,6 +2533,55 @@ fn align_position_uses_attachment_torque_unless_centered() {
 }
 
 #[test]
+fn rotating_unstepped_axes_drive_forces_and_velocities_without_rotating_world_speed() {
+    run(r#"
+        for _,anchored in {true,false} do
+            local q,b=body(10)
+            q.Anchored=anchored
+            b.CFrame=CFrame.Angles(0,0,math.pi/2)
+            local drift,spin=v(3,2,1),v(0,0,6)
+            q.AssemblyLinearVelocity,q.AssemblyAngularVelocity=drift,spin
+            local total,last=Vector3.zero,nil
+            for i=0,3 do
+                last=CFrame.Angles(0,0,math.pi/2+i*6/60).RightVector
+                total+=last
+            end
+            for _,class in {"VectorForce","Torque","LinearVelocity","AngularVelocity"} do
+                local f,x=body(0)
+                local d=Instance.new(class,f)
+                d.Attachment0,d.Attachment1=x,b
+                d.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+                if class=="VectorForce" then
+                    d.Force=v(480,0,0)
+                elseif class=="Torque" then
+                    d.Torque=v(320,0,0)
+                elseif class=="LinearVelocity" then
+                    d.VectorVelocity=v(4,0,0)
+                    d.ForceLimitsEnabled=false
+                else
+                    d.AngularVelocity=v(4,0,0)
+                    d.MaxTorque=math.huge
+                end
+                workspace:StepPhysics(1/15,{f})
+                if class=="VectorForce" then
+                    near(f.AssemblyLinearVelocity,total,class)
+                elseif class=="Torque" then
+                    near(f.AssemblyAngularVelocity,total,class)
+                elseif class=="LinearVelocity" then
+                    near(f.AssemblyLinearVelocity,drift+last*4,class)
+                else
+                    near(f.AssemblyAngularVelocity,spin+last*4,class)
+                end
+                near(q.Position,v(10,50,0),"support position")
+                near(q.CFrame.RightVector,v(1,0,0),"support rotation")
+                f:Destroy()
+            end
+            q:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn alignment_follows_unstepped_support_through_all_substeps() {
     run(r#"
         for _,anchored in {true,false} do
