@@ -231,10 +231,14 @@ pub(super) fn watch_generator(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<()>
 pub(super) fn install(ctx: &WorldRef) {
     commerce::install(ctx);
     feature_params::install(ctx);
+    const FEATURES: &str = include_str!("feature_tables.luau");
+    world::register_class_keyed_getter(ctx, "FeatureMatchingService", "LoadAsync", |lua, ctx, _, key| {
+        yielding(lua, ctx, "FeatureMatchingService", key, library(lua, ctx, "Rove.FeatureTables", FEATURES)?)
+    });
     local_methods(
         ctx,
         "Rove.FeatureTables",
-        include_str!("feature_tables.luau"),
+        FEATURES,
         &[
             ("FeatureMatchingService", &["CreateTable", "Load"]),
             ("FeatureMatchingTable", &["GetSchema"]),

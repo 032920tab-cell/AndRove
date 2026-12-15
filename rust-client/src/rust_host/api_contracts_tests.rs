@@ -109,6 +109,42 @@ fn feature_tables_keep_authored_buffers_and_schema_across_clones() -> Result<()>
 }
 
 #[test]
+fn feature_load_async_yields_for_objects_and_admitted_host_buffers() -> Result<()> {
+    let (lua,w)=setup()?;
+    let s=scheduler_for(&lua)?;
+    w.borrow_mut().snapshot["client_api"]=json!({"featureTables":{
+        "42":{"AssetId":42,"Schema":{"Name":"Velocity","Channels":[{"Name":"X","Dimensions":1}]},
+            "RawFeatures":{"$buffer_hex":"0000803f00000040"},"Offset":{"$buffer_hex":"00000000"},
+            "Scale":{"$buffer_hex":"0000803f"},"MetadataColumns":{"Label":["slow","fast"]}},
+        "43":{"AssetId":42},
+        "44":{"AssetId":44,"Schema":{"Name":"Bad","Channels":[{"Name":"X","Dimensions":1}]},
+            "RawFeatures":{"$buffer_hex":"00"},"Offset":{"$buffer_hex":"00000000"},
+            "Scale":{"$buffer_hex":"0000803f"}}
+    }});
+    lua.load(r#"
+        svc=game:GetService("FeatureMatchingService")
+        local b=buffer.create(4)
+        buffer.writef32(b,0,3)
+        local t=svc:CreateTable({Name="Own",Channels={{Name="V",Dimensions=1}}},b,b,b)
+        task.spawn(function() own=svc:LoadAsync(Content.fromObject(t)) end)
+        task.spawn(function() host=svc:LoadAsync(Content.fromAssetId(42)) end)
+        assert(not own and not host)
+        t:Destroy()
+    "#).exec()?;
+    tick(&lua,&s);
+    lua.load(r#"
+        assert(own:GetSchemaName()=="Own" and buffer.readf32(own:GetFeatureRow(0),0)==3)
+        assert(host:GetSchemaName()=="Velocity" and host:GetRowCount()==2)
+        assert(host:GetMetadataRow(1).Label=="fast")
+        assert(host:Search(host:GetFeatureRow(1)).Results[1].Row==1)
+        for _,id in {43,44,45} do assert(not pcall(svc.LoadAsync,svc,Content.fromAssetId(id))) end
+        assert(not pcall(svc.LoadAsync,svc,Content.fromObject(workspace)))
+        assert(not pcall(svc.LoadAsync,svc,Content.fromUri("rbxassetid://42?invalid")))
+        assert(not pcall(svc.LoadAsync,svc,{Uri="rbxassetid://42"}))
+    "#).exec()
+}
+
+#[test]
 fn local_feature_search_ranks_filters_and_batches_independent_queries() -> Result<()> {
     let (lua, _w) = setup()?;
     lua.load(r#"

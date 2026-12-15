@@ -1,4 +1,4 @@
-local _,set,_,internal,object,_,_,_,_,_,_,check = ...
+local _,set,_,internal,object,readHost,_,_,_,_,_,check = ...
 local M = {}
 local maxBytes = 64*1024*1024
 
@@ -45,7 +45,7 @@ local function length(a)
 end
 
 -- Local authoring layout: contiguous float32 rows, one offset and scale per dimension.
-function M.CreateTable(_,schema,raw,offset,scale,columns)
+local function featureData(schema,raw,offset,scale,columns,hostOwned)
     local data=snapshot({schema=schema,columns=columns or {}})
     schema=data.schema
     assert(type(schema.Name)=="string" and length(schema.Channels)>0,"Invalid feature schema")
@@ -64,13 +64,19 @@ function M.CreateTable(_,schema,raw,offset,scale,columns)
     for key,values in data.columns do
         assert(type(key)=="string" and length(values)==count,"Invalid metadata column")
     end
-    data.raw=slice(raw,0,size)
-    data.offset=slice(offset,0,stride)
-    data.scale=slice(scale,0,stride)
+    -- Host decoding already allocated private buffers for this call.
+    data.raw=hostOwned and raw or slice(raw,0,size)
+    data.offset=hostOwned and offset or slice(offset,0,stride)
+    data.scale=hostOwned and scale or slice(scale,0,stride)
     data.stride=stride
     data.count=count
+    return data
+end
+
+function M.CreateTable(_,schema,raw,offset,scale,columns)
+    local data=featureData(schema,raw,offset,scale,columns,false)
     local t=Instance.new("FeatureMatchingTable")
-    set(t,"SchemaName",schema.Name)
+    set(t,"SchemaName",data.schema.Name)
     internal(t).features=data
     return t
 end
@@ -241,9 +247,7 @@ local function search(data,query,plan)
     return {Results=hits}
 end
 
-function M.Load(svc,t)
-    assert(typeof(t)=="Instance" and t:IsA("FeatureMatchingTable"),"Expected FeatureMatchingTable")
-    local data=assert(internal(t).features,"No local feature data")
+local function makeSession(svc,data)
     local methods={ClassName="FeatureMatchingSession"}
     local session
     function methods:IsA(class)
@@ -304,5 +308,33 @@ function M.Load(svc,t)
     end)
     session=object(methods)
     return session
+end
+
+local function authored(t)
+    assert(typeof(t)=="Instance" and t:IsA("FeatureMatchingTable"),"Expected FeatureMatchingTable")
+    return assert(internal(t).features,"No local feature data")
+end
+
+function M.Load(svc,t)
+    return makeSession(svc,authored(t))
+end
+
+function M.LoadAsync(svc,source)
+    assert(typeof(source)=="Content","Expected Content")
+    local data,key
+    if source.SourceType==Enum.ContentSourceType.Object then
+        data=authored(source.Object)
+    else
+        local uri=source.Uri
+        key=uri and #uri<=32 and string.match(uri,"^rbxassetid://([1-9]%d*)$")
+        assert(key and tonumber(key)<2^53,"Expected feature table asset ID")
+    end
+    if task and coroutine.isyieldable() then task.wait() end
+    if key then
+        local asset=readHost("featureTables",key)
+        assert(type(asset)=="table" and asset.AssetId==tonumber(key),"Feature table unavailable")
+        data=featureData(asset.Schema,asset.RawFeatures,asset.Offset,asset.Scale,asset.MetadataColumns,true)
+    end
+    return makeSession(svc,data)
 end
 return M

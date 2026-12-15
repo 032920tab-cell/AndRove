@@ -90,6 +90,7 @@ fn feature_sessions_recheck_capability_on_each_read() {
         setthreadidentity(2)
         for _,call in {
             function() svc:CreateSearchParams() end,
+            function() svc:LoadAsync(Content.fromObject(t)) end,
             function() session:Search(b,params) end,
             function() session:SearchBatch({b},params) end,
             function() params.MaxDistance=2 end,

@@ -172,6 +172,10 @@ pub trait Provider: 'static {
     /// `assetVersionHistory` takes asset ID and version number as decimal
     /// key/subkey. Return a version ID or matching version record for a
     /// pinned asset. Supply its template in modelVersions or imageVersions.
+    /// `featureTables` takes a decimal asset ID. Return only session-admitted
+    /// {AssetId, Schema, RawFeatures, Offset, Scale, MetadataColumns?} records.
+    /// Use $buffer_hex for little-endian float32 rows and per-dimension
+    /// transforms. Schema has Name, Channels[{Name, Dimensions}], TagColumns?.
     /// `imageAssets` and `imageVersions` take asset and asset version IDs
     /// respectively. Supply {Width, Height, RgbaBase64} with 1–1024 pixels
     /// per side and tightly packed row-major RGBA8 bytes (standard Base64).
@@ -314,6 +318,7 @@ pub(super) fn lookup(
         | "modelAssets"
         | "modelVersions"
         | "meshParts"
+        | "featureTables"
         | "imageAssets"
         | "imageVersions"
         | "speech"
