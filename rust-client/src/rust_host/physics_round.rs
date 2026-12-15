@@ -1746,7 +1746,6 @@ pub(super) fn box_support(
         let motion = summaries::Motion::fixed(ctx, floor);
         let belt = motion.at(tile.position);
         if motion.angular[0] != 0. || motion.angular[2] != 0. || belt[1] != 0. { return None; }
-        let moving = belt != [0.; 3] || motion.angular[1] != 0.;
         let props = if body.compound() {
             read_surface_props(ctx, &body.members[member].id)
         } else {
@@ -1756,6 +1755,8 @@ pub(super) fn box_support(
         // Restitution prescribes the separating speed at the contact,
         // not at the center. Give each patch its own normal target.
         let rebound = load * contact_restitution(load, bounce);
+        // Frictionless patches cannot transmit belt translation or yaw.
+        let moving = mu > 0. && (belt != [0.; 3] || motion.angular[1] != 0.);
         let targeted = moving || rebound > 0.;
         if let Some(previous) = friction {
             if (previous != mu || targeted) && contacts.is_empty() {
@@ -1769,7 +1770,7 @@ pub(super) fn box_support(
         if targeted || !contacts.is_empty() {
             let origin = sub3(body.center(), [0., h, 0.]);
             contacts.extend(points[start..].iter().map(|&p| {
-                let mut target = motion.at(add3(origin, p));
+                let mut target = if moving { motion.at(add3(origin, p)) } else { [0.; 3] };
                 target[1] = rebound;
                 (p, mu, target)
             }));
@@ -1780,11 +1781,13 @@ pub(super) fn box_support(
     let travel = [body.lin_vel[0], 0., body.lin_vel[2]];
     // Averaging unequal normal targets can leave one patch separating
     // too slowly and erase roll even on a balanced footprint.
-    // Moving belts still need the shared traction and twist budget
-    // used by the spinning contact solver.
-    let split_rebound = contacts.first().is_some_and(|first|
+    // A common belt velocity gives one translating contact frame.
+    // Differential traction still needs the spinning solver's twist budget.
+    let split_rebound = contacts.first().is_some_and(|first| {
+        let mut belts = contacts.iter().filter(|c| c.1 > 0.).map(|c| [c.2[0], c.2[2]]);
         contacts.iter().any(|c| c.2[1] != first.2[1])
-            && contacts.iter().all(|c| c.2[0] == 0. && c.2[2] == 0.));
+            && belts.next().is_none_or(|belt| belts.all(|other| other == belt))
+    });
     if !split_rebound && boundary.windows(2).all(|pair| cross3(pair[0], pair[1])[1] <= 0.) {
         if travel != [0.; 3] || contacts.iter().any(|c| c.2 != [0.; 3]) { return None; }
         body.lin_vel[1] = 0.;

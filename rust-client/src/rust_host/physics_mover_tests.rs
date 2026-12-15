@@ -105,6 +105,37 @@ fn welded_load_tips_about_the_support_independent_of_root() {
 }
 
 #[test]
+fn mixed_rebound_uses_relative_belt_motion_and_friction() {
+    run(r#"
+        for _,mu in {0,.1} do
+            for _,sign in {-1,1} do
+                local a,b=body(0),body(0)
+                for side,belt in {[-1]=a,[1]=b} do
+                    belt.Anchored,belt.CanCollide=true,true
+                    belt.Position=v(side*1.5,48,0)
+                    belt.CustomPhysicalProperties=PhysicalProperties.new(1,mu,if side==sign then 1 else 0)
+                    belt.AssemblyLinearVelocity=v(100*sign,0,if mu==0 then side*50 else 0)
+                    if mu==0 then belt.AssemblyAngularVelocity=v(0,side*3,0) end
+                end
+                local box=body(0)
+                box.Position=v(0,50.125,0)
+                box.CanCollide=true
+                box.CustomPhysicalProperties=PhysicalProperties.new(1,mu,.5)
+                box.AssemblyLinearVelocity=v(0,-15,0)
+                workspace:StepPhysics(1/60,{box})
+                -- Both rails slide under the box. Their combined
+                -- traction is mu times the total change in Y speed.
+                near(box.AssemblyLinearVelocity,v(sign*mu*23.75,8.75,0),"belt lift and traction")
+                near(box.AssemblyAngularVelocity,v(0,0,sign*5),"belt roll")
+                box:Destroy()
+                a:Destroy()
+                b:Destroy()
+            end
+        end
+    "#);
+}
+
+#[test]
 fn split_restitution_resolves_both_sides_of_a_balanced_box() {
     run(r#"
         for _,angle in {0,.42} do
