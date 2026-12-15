@@ -97,6 +97,59 @@ impl headless_luau::rust_host::client_data::Provider for LocalCatalog {
 }
 
 #[test]
+fn subscription_events_follow_confirmed_roster_status_changes() {
+    let mut initial = snapshot();
+    initial["client_api"]["subscription"] = json!({"4":{
+        "basic":{"IsSubscribed":false,"IsRenewing":false},
+        "other":{"IsSubscribed":true,"IsRenewing":true}
+    }});
+    let mut vm = Runtime::new(initial,32).unwrap();
+    run(&mut vm,r#"
+        changes={}
+        game.Players.UserSubscriptionStatusChanged:Connect(function(p,id)
+            assert(p==game.Players.LocalPlayer and id=="basic")
+            table.insert(changes,id)
+        end)
+    "#);
+    let active = json!({"subscription":{"4":{
+        "basic":{"UserId":4,"SubscriptionId":"basic","IsSubscribed":true,"IsRenewing":true},
+        "other":{"UserId":8,"IsSubscribed":false,"IsRenewing":false}
+    }}});
+    vm.patch_client_data(active.clone()).unwrap();
+    vm.patch_client_data(active.clone()).unwrap();
+    run_to_completion(&mut vm,r#"
+        task.wait()
+        assert(#changes==1,#changes)
+        local m=game:GetService("MarketplaceService")
+        assert(m:GetUserSubscriptionStatusAsync(game.Players.LocalPlayer,"basic").IsSubscribed)
+    "#);
+    vm.patch_client_data(json!({"subscription":{"4":{"basic":{
+        "IsSubscribed":true,"IsRenewing":false
+    }}}})).unwrap();
+    vm.patch_client_data(json!({"subscription":null})).unwrap();
+    vm.patch_client_data(active).unwrap();
+    run_to_completion(&mut vm,"task.wait(); assert(#changes==2,#changes)");
+    // Removing a snapshot entry can reveal a provider status, but a
+    // per-plan null is a mask and must not reveal that provider entry.
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "subscription":{"4":{"basic":{"IsSubscribed":false,"IsRenewing":false}}}
+    }))))).unwrap();
+    vm.patch_client_data(json!({"subscription":null})).unwrap();
+    run_to_completion(&mut vm,r#"
+        task.wait()
+        assert(#changes==3,#changes)
+        assert(not game.MarketplaceService:GetUserSubscriptionStatusAsync(game.Players.LocalPlayer,"basic").IsSubscribed)
+    "#);
+    vm.patch_client_data(json!({"subscription":{"4":{"basic":null}}})).unwrap();
+    run_to_completion(&mut vm,r#"
+        task.wait()
+        assert(#changes==3,#changes)
+        local m=game.MarketplaceService
+        assert(not pcall(m.GetUserSubscriptionStatusAsync,m,game.Players.LocalPlayer,"basic"))
+    "#);
+}
+
+#[test]
 fn local_social_events_track_roster_deltas_without_fabricating_removals() {
     let mut initial = snapshot();
     initial["nodes"].as_array_mut().unwrap().push(json!({
