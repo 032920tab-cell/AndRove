@@ -4274,6 +4274,7 @@ fn run_simulation(
         elapsed = end;
         if let Some(frame) = blocks.summaries.as_deref_mut() {
             frame.time = start_time + elapsed;
+            frame.substep = h;
         }
         if drive_references != 0 {
             velocity::refresh_frames(&mut assemblies, previous_h);
@@ -5477,9 +5478,9 @@ fn solve_dynamic_collisions(
                         if earlier { continue; }
                     }
                     landing = Some(if r == i {
-                        (rider.contact_bounds(), hit.bounds, 0, hit.member, hit.depth, -1.)
+                        (rider.contact_bounds(), hit.bounds, 0, hit.member, hit.depth, -1., hit.time)
                     } else {
-                        (hit.bounds, rider.contact_bounds(), hit.member, 0, hit.depth, 1.)
+                        (hit.bounds, rider.contact_bounds(), hit.member, 0, hit.depth, 1., hit.time)
                     });
                 } else if let Some(hit) = blocks.shapes.moving_body_hit(rider, &assemblies[d], d, no_collide) {
                     // The root of a welded ceiling can sit above a later
@@ -5505,13 +5506,14 @@ fn solve_dynamic_collisions(
             let (ra, rb) = if first == i { (rank, next - 1) } else { (next - 1, rank) };
             if let Some((r, hit)) = body_hit {
                 let room = limits.map(|(cols,filter)| (ctx,cols,filter));
-                if r == i { hit.resolve(a,b,r,substep_contacts,room); }
-                else { hit.resolve(b,a,r,substep_contacts,room); }
+                let frame = blocks.summaries.as_deref_mut();
+                if r == i { hit.resolve(a,b,r,substep_contacts,room,frame); }
+                else { hit.resolve(b,a,r,substep_contacts,room,frame); }
                 blocks.moved(ra, i, a);
                 blocks.moved(rb, j, b);
                 continue;
             }
-            let (Aabb3 { min: min_a, max: max_a }, Aabb3 { min: min_b, max: max_b }, part_a, part_b) = if let Some((ba,bb,ma,mb,_,_)) = landing {
+            let (Aabb3 { min: min_a, max: max_a }, Aabb3 { min: min_b, max: max_b }, part_a, part_b) = if let Some((ba,bb,ma,mb,..)) = landing {
                 (ba,bb,ma,mb)
             } else if linked {
                 let Some(pair) = blocks.shapes.narrow(ctx, i, a, j, b, no_collide, substep_contacts, blocks.summaries.as_deref_mut()) else {
@@ -5584,10 +5586,14 @@ fn solve_dynamic_collisions(
             let ca = 0.5 * (min_a[axis] + max_a[axis]);
             let cb = 0.5 * (min_b[axis] + max_b[axis]);
             let sign = landing.map_or(if cb >= ca { 1.0 } else { -1.0 }, |hit| hit.5);
-            if let Some((ba,bb,ma,mb,_,_)) = landing {
+            if let Some((ba,bb,ma,mb,_,_,time)) = landing {
                 if let Some(frame) = blocks.summaries.as_deref_mut() {
-                    frame.pair(a.contact_id(ma).0, b.contact_id(mb).0, summaries::Motion::of(a),
-                        summaries::Motion::of(b), summaries::Face::between(ba, bb, axis, -sign));
+                    // Express B at impact relative to A's final frame;
+                    // swept_pair translates both back to the hit instant.
+                    let shift = scale3(sub3(sub3(b.step_start,b.pos), sub3(a.step_start,a.pos)), 1.-time);
+                    let other = Aabb3 { min: add3(bb.min,shift), max: add3(bb.max,shift) };
+                    frame.swept_pair(a,b,a.contact_id(ma).0,b.contact_id(mb).0,time,
+                        summaries::Face::between(ba, other, axis, -sign));
                 }
             } else if !linked {
                 if let Some(frame) = blocks.summaries.as_deref_mut() {

@@ -1463,6 +1463,71 @@ fn moving_welded_platform_reports_the_deck_instead_of_the_chassis() {
 }
 
 #[test]
+fn landing_summary_uses_the_moving_deck_at_contact_not_frame_end() {
+    run_after(r#"
+        workspace.Gravity=0
+        local deck=block(0,20,0,20,.2,10)
+        deck.Anchored=false
+        deck.AssemblyLinearVelocity=v(0,30,0)
+        root.CFrame=CFrame.new(0,25,0)
+        root.AssemblyLinearVelocity=v(0,-270,0)
+        h:Move(Vector3.zero,false)
+        deck:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==root then landing=landing or p end end
+        end)
+        steps(1)
+    "#,r#"
+        assert(landing,"missing landing")
+        local t=1.9/300
+        assert(math.abs(landing.Time-t)<.00001,tostring(landing.Time))
+        assert(math.abs(landing.Point.Y-20.1-30*t)<.001,tostring(landing.Point))
+        assert(landing.Normal.Y<-.99 and landing.RelativeVelocity.Y==-300)
+    "#);
+}
+
+#[test]
+fn swept_character_summaries_use_hit_member_time_and_preimpact_motion() {
+    for side in [false,true] {
+        run_after(&format!(r#"
+            workspace.Gravity=0
+            sideways={side}
+            local panel=if sideways then block(-4,3,0,.1,5,8) else block(0,7,0,6,.1,6)
+            local frame=block(0,10,10,1,1,1)
+            frame.RootPriority=100
+            frame.Anchored=false
+            panel.Anchored=false
+            panel.CanTouch=false
+            local link=Instance.new("WeldConstraint",frame)
+            link.Part0,link.Part1=frame,panel
+            incoming=if sideways then v(480,0,0) else v(0,-240,0)
+            frame.AssemblyLinearVelocity=incoming
+            h:Move(Vector3.zero,false)
+            root:BindToCollisionSummaries(function(rows)
+                for _,p in rows do if p.Part1==panel then impact=impact or p end end
+            end)
+            panel:BindToCollisionSummaries(function(rows)
+                for _,p in rows do if p.Part1==root then reaction=reaction or p end end
+            end)
+            steps(1)
+            assert(not table.find(root:GetTouchingParts(),panel))
+        "#),r#"
+            assert(impact and reaction,"missing reciprocal report")
+            assert(impact.Part0==reaction.Part1 and impact.Part1==reaction.Part0)
+            assert(impact.Point==reaction.Point and impact.Normal==-reaction.Normal)
+            assert(impact.RelativeVelocity==incoming and reaction.RelativeVelocity==-incoming)
+            assert(impact.Time==reaction.Time and impact.Area==0)
+            local t=if sideways then 3.2/480 else 1.95/240
+            assert(math.abs(impact.Time-t)<.00001,tostring(impact.Time))
+            if sideways then
+                assert(math.abs(impact.Point.X+.75)<.001 and impact.Normal.X>.99)
+            else
+                assert(math.abs(impact.Point.Y-5)<.001 and impact.Normal.Y<-.99)
+            end
+        "#);
+    }
+}
+
+#[test]
 fn sideways_push_stops_at_head_height_beam_and_respects_exclusions() {
     run_after(r#"
         local beam=block(2.5,4.3,0,.1,.3,10)

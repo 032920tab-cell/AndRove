@@ -57,6 +57,7 @@ pub(super) struct Landing {
 #[derive(Clone, Copy)]
 pub(super) struct BodyHit {
     pub time: f64,
+    sphere_y: f64,
     normal: [f64; 3],
     depth: f64,
     member: usize,
@@ -67,9 +68,17 @@ impl BodyHit {
         self, rider: &mut SimulatedAssembly, object: &mut SimulatedAssembly,
         rider_index: usize, contacts: &mut BTreeSet<(String, String)>,
         limits: Option<(&world::WorldRef, Colliders<'_>, &CollisionFilter)>,
+        frame: Option<&mut summaries::Frame>,
     ) {
-        let Self { normal, depth, member, .. } = self;
+        let Self { normal, depth, member, time, sphere_y } = self;
         let (id, touch) = object.contact_id(member);
+        if let Some(frame) = frame {
+            let (_, radius) = physics_walk::head_sphere(rider);
+            let center = [rider.pos[0], sphere_y, rider.pos[2]];
+            frame.swept_pair(rider, object, &rider.root_id, id, time, summaries::Face {
+                point: sub3(center, scale3(normal, radius)), normal, area: 0., length: 0.,
+            });
+        }
         if touch && rider.can_touch { insert_ordered_pair(contacts, &rider.root_id, id); }
         // A grounded walker can move sideways but not down through its floor.
         let mut response = scale3(normal, 1. / rider.mass);
@@ -331,7 +340,7 @@ impl Shapes {
                     let time = distance / travel;
                     let depth = (travel - distance).max(0.) * -dot3(dir, normal);
                     if best.is_none_or(|old: BodyHit| time < old.time) {
-                        best = Some(BodyHit { time, normal, depth, member: piece.index });
+                        best = Some(BodyHit { time, normal, depth, member: piece.index, sphere_y: y });
                     }
                 }
             }
@@ -344,7 +353,7 @@ impl Shapes {
                 c.sphere_contact(center, radius).map(|(n,d)| (1.,n,d))) else { continue };
             if normal[1] >= -1e-6 { continue; }
             if best.is_none_or(|old: BodyHit| time < old.time || (time == old.time && depth > old.depth)) {
-                best = Some(BodyHit { time, normal, depth, member: piece.index });
+                best = Some(BodyHit { time, normal, depth, member: piece.index, sphere_y: center[1] });
             }
         }
         best

@@ -59,6 +59,7 @@ pub(super) struct Frame {
     watched: HashSet<String>,
     patches: Vec<Patch>,
     pub(super) time: f64,
+    pub(super) substep: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -176,6 +177,7 @@ impl Frame {
             watched,
             patches: Vec::new(),
             time: 0.,
+            substep: 0.,
         }))
     }
     pub(super) fn mark(&self) -> usize {
@@ -217,6 +219,22 @@ impl Frame {
                 scale3(relative, -1.),
             );
         }
+    }
+    // Controller sweeps discover the hit after integration. Move the patch
+    // and both velocity origins back to the same instant before reporting.
+    pub(super) fn swept_pair(
+        &mut self, a: &SimulatedAssembly, b: &SimulatedAssembly, aid: &str, bid: &str,
+        fraction: f64, mut face: Face,
+    ) {
+        if !self.watched.contains(aid) && !self.watched.contains(bid) { return; }
+        let end = self.time;
+        let remaining = 1. - fraction;
+        let da = scale3(sub3(a.step_start, a.pos), remaining);
+        let db = scale3(sub3(b.step_start, b.pos), remaining);
+        face.point = add3(face.point, da);
+        self.time = end - self.substep * remaining;
+        self.pair(aid, bid, Motion::of(a).translated(da), Motion::of(b).translated(db), face);
+        self.time = end;
     }
     pub(super) fn fixed(&mut self, a: &str, ma: Motion, b: &StaticCollider, face: Face) {
         if !self.watched.contains(a) && !self.watched.contains(b.id.as_ref()) {
