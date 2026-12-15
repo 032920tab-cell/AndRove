@@ -35,6 +35,42 @@ fn authored_environment_is_an_overlay_over_persistent_executor_globals() {
 }
 
 #[test]
+fn streamed_appearance_completion_updates_state_without_client_signal() {
+    let mut session = Session::new();
+    command(&mut session, json!({"op":"init","memory_mb":32,"snapshot":{
+        "version":1,"sequence":0,"local_player":"p","services":{"Players":"players"},"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"players","class_name":"Players","name":"Players","parent":"game"},
+            {"id":"p","class_name":"Player","name":"Tester","parent":"players",
+             "properties":{"Character":{"$ref":"late"}}}
+        ]}}));
+    let initial = command(&mut session, json!({"op":"execute","source":r#"
+        p=game.Players.LocalPlayer
+        added,completed=0,0
+        p.CharacterAdded:Connect(function(model) if model==p.Character then added+=1 end end)
+        p.CharacterAppearanceLoaded:Connect(function() completed+=1 end)
+    "#}));
+    assert_eq!(initial["ok"], true, "{initial}");
+    for (sequence, action, expected) in [
+        (1, json!({"kind":"event","sequence":1,"id":"p","name":"CharacterAppearanceLoaded",
+            "arguments":[{"$ref":"late"}]}), json!([false,0.0,0.0])),
+        (2, json!({"kind":"create","sequence":2,"node":{
+            "id":"late","class_name":"Model","name":"Late","parent":"game","properties":{}
+        }}), json!([true,1.0,0.0])),
+        (3, json!({"kind":"event","sequence":3,"id":"p","name":"CharacterAppearanceLoaded",
+            "arguments":[{"$ref":"late"}]}), json!([true,1.0,0.0])),
+    ] {
+        let update = command(&mut session, json!({"op":"update","timeout_ms":50,"delta":{
+            "version":1,"delta":true,"sequence":sequence,"actions":[action]
+        }}));
+        assert_eq!(update["ok"], true, "{update}");
+        let result = command(&mut session, json!({"op":"execute","source":
+            "return p:HasAppearanceLoaded(),added,completed"}));
+        assert_eq!(result["values"], expected, "sequence {sequence}: {result}");
+    }
+}
+
+#[test]
 fn received_player_aliases_track_changes_in_shared_and_eager_worlds() {
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};

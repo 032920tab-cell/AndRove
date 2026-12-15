@@ -463,7 +463,9 @@ pub(super) fn prepare(
             }
             Some("event") if action["name"] == "CharacterAppearanceLoaded" => {
                 if let Some(player) = players.get_mut(id) {
-                    if player.announced.is_some() && reference(&action["arguments"][0]) == player.announced {
+                    // Like the replicated flags, completion can precede the
+                    // streamed model. appearance_loaded still requires it live.
+                    if player.character.is_some() && reference(&action["arguments"][0]) == player.character {
                         player.appearance_loaded = true;
                     }
                 }
@@ -543,6 +545,11 @@ pub(super) fn consumes_event(
     name: &str,
     args: &[Json],
 ) -> bool {
+    // CharacterAppearanceLoaded is server-only. The receipt has already
+    // recorded the state for HasAppearanceLoaded; never relay it to clients.
+    if name == "CharacterAppearanceLoaded" && ctx.borrow().nodes.class_name(id) == Some("Player") {
+        return true;
+    }
     if !matches!(
         name,
         "CharacterAdded" | "CharacterRemoving" | "PlayerAdded" | "PlayerRemoving"
