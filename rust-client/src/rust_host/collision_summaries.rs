@@ -65,7 +65,7 @@ pub(super) struct Frame {
 pub(super) struct Motion {
     center: [f64; 3],
     linear: [f64; 3],
-    angular: [f64; 3],
+    pub(super) angular: [f64; 3],
 }
 impl Motion {
     pub(super) fn of(body: &SimulatedAssembly) -> Self {

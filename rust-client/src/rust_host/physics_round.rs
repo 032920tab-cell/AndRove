@@ -1626,6 +1626,13 @@ pub(super) fn advance(
 
 type Patch = (usize, usize, summaries::Face);
 
+// Uniform pressure over a disk of equal area gives a mean lever of 2R/3.
+// Translation and twist share the friction ellipse. A point has no lever.
+pub(super) fn twist_limit(area: f64, budget: f64, drag: f64) -> f64 {
+    if area <= 0. || drag >= budget { return 0.; }
+    (2. / 3.) * (area / std::f64::consts::PI * (budget - drag) * (budget + drag)).sqrt()
+}
+
 pub(super) fn fixed_impulse(
     ctx: &world::WorldRef,
     body: &mut SimulatedAssembly,
@@ -1673,7 +1680,8 @@ pub(super) fn fixed_impulse(
             body.surface
         };
         let (mu, bounce) = combine_surface_props(material, col.surface(surfaces));
-        let surface = summaries::Motion::fixed(ctx, col).at(face.point);
+        let motion = summaries::Motion::fixed(ctx, col);
+        let surface = motion.at(face.point);
         let approach = -dot3(sub3(arm.velocity(body), surface), n);
         let e = contact_restitution(approach, bounce);
         let share = weight(face);
@@ -1681,7 +1689,7 @@ pub(super) fn fixed_impulse(
         restitution += share * e;
         impulse += load;
         if mu > 0. && load > 0. && !body.horizontal_drive {
-            let row = (face.point, surface, mu * load, share);
+            let row = (face.point, surface, mu * load, share, face.area, motion.angular);
             if primary.is_none() {
                 primary = Some(row);
             } else {
@@ -1703,7 +1711,7 @@ pub(super) fn fixed_impulse(
     // would let whichever belt was visited last dominate the result.
     let mut linear = [0.; 3];
     let mut angular = [0.; 3];
-    for (point, surface, budget, share) in primary.into_iter().chain(extra) {
+    for (point, surface, budget, share, area, spin) in primary.into_iter().chain(extra) {
         let local = ContactArm {
             arm: sub3(point, body.center()),
             inverse: arm.inverse,
@@ -1711,13 +1719,22 @@ pub(super) fn fixed_impulse(
         let slip = sub3(local.velocity(body), surface);
         let tangent = sub3(slip, scale3(n, dot3(slip, n)));
         let speed = len3(tangent);
+        let mut drag = 0.;
         if speed > 1e-7 {
             body.ensure_inertia(ctx);
             let axis = scale3(tangent, 1. / speed);
-            let drag = (share * speed / local.response(body, axis)).min(budget);
+            drag = (share * speed / local.response(body, axis)).min(budget);
             let push = scale3(axis, -drag);
             linear = add3(linear, push);
             angular = add3(angular, cross3(local.arm, push));
+        }
+        let rate = dot3(sub3(spin, body.ang_vel), n);
+        if area > 0. && rate.abs() > 1e-8 && drag < budget {
+            let inverse = dot3(n, body.spin(n));
+            if inverse > 0. {
+                let cap = twist_limit(area, budget, drag);
+                angular = add3(angular, scale3(n, (share * rate / inverse).clamp(-cap, cap)));
+            }
         }
     }
     body.lin_vel = add3(body.lin_vel, scale3(linear, arm.inverse));
@@ -1907,11 +1924,24 @@ pub(super) fn resolve_material(
     let relative = sub3(left.velocity(a), right.velocity(b));
     let tangent = sub3(relative, scale3(n, dot3(relative, n)));
     let speed = len3(tangent);
+    let mut drag = 0.;
     if speed > 1e-6 {
         let dir = scale3(tangent, 1. / speed);
-        let drag =
+        drag =
             (speed / (left.response(a, dir) + right.response(b, dir))).min(friction * impulse);
         left.push(a, scale3(dir, -drag));
         right.push(b, scale3(dir, drag));
+    }
+    let rate = dot3(sub3(b.ang_vel, a.ang_vel), n);
+    if face.area > 0. && rate.abs() > 1e-8 && drag < friction * impulse {
+        let wa = if support_a { [0.; 3] } else { a.spin(n) };
+        let wb = if support_b { [0.; 3] } else { b.spin(n) };
+        let inverse = dot3(n, add3(wa, wb));
+        if inverse > 0. {
+            let cap = twist_limit(face.area, friction * impulse, drag);
+            let twist = (rate / inverse).clamp(-cap, cap);
+            a.ang_vel = add3(a.ang_vel, scale3(wa, twist));
+            b.ang_vel = sub3(b.ang_vel, scale3(wb, twist));
+        }
     }
 }

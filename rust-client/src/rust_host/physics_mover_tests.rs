@@ -35,6 +35,76 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn centered_turntable_grips_flat_faces_and_releases_point_contacts() {
+    run(r#"
+        workspace.Gravity=120
+        local floor=body(0)
+        floor.Size=v(40,2,40)
+        floor.Position=v(0,48,0)
+        floor.Anchored,floor.CanCollide=true,true
+        local rubber=PhysicalProperties.new(1,1,0)
+        floor.CustomPhysicalProperties=rubber
+        floor.AssemblyAngularVelocity=v(0,1,0)
+        p.CanCollide=true
+        p.CustomPhysicalProperties=rubber
+        step()
+        near(p.AssemblyAngularVelocity,v(0,1,0),"turntable pickup")
+        near(p.AssemblyLinearVelocity,Vector3.zero,"no lateral force")
+        step()
+        near(p.AssemblyAngularVelocity,v(0,1,0),"co-rotation")
+        floor.AssemblyAngularVelocity=Vector3.zero
+        step()
+        near(p.AssemblyAngularVelocity,Vector3.zero,"torsional braking")
+        p.Shape=Enum.PartType.Ball
+        p.AssemblyAngularVelocity=v(0,3,0)
+        step()
+        near(p.AssemblyAngularVelocity,v(0,3,0),"point contact")
+    "#);
+}
+
+#[test]
+fn sliding_and_twist_share_one_friction_limit() {
+    run(r#"
+        workspace.Gravity=120
+        local floor=body(0)
+        floor.Size=v(40,2,40)
+        floor.Position=v(0,48,0)
+        floor.Anchored,floor.CanCollide=true,true
+        local props=PhysicalProperties.new(1,.5,0)
+        floor.CustomPhysicalProperties=props
+        floor.AssemblyAngularVelocity=v(0,20,0)
+        for _,speed in {0,.6,1,5} do
+            local box=body(0)
+            box.CanCollide=true
+            box.CustomPhysicalProperties=props
+            floor.AssemblyLinearVelocity=v(speed,0,0)
+            workspace:StepPhysics(1/60,{box})
+            local drag=math.min(1,speed)
+            local spin=math.sqrt(1-drag^2)*2/math.sqrt(math.pi)
+            near(box.AssemblyLinearVelocity,v(drag,0,0),"translation")
+            near(box.AssemblyAngularVelocity,v(0,spin,0),"remaining twist")
+            box:Destroy()
+        end
+    "#);
+}
+
+#[test]
+fn twisting_face_impact_shares_spin_without_reversing_slip() {
+    run(r#"
+        local q=body(0)
+        q.Position=v(0,53,0)
+        p.CanCollide,q.CanCollide=true,true
+        local rubber=PhysicalProperties.new(1,1,0)
+        p.CustomPhysicalProperties,q.CustomPhysicalProperties=rubber,rubber
+        p.AssemblyAngularVelocity=v(0,4,0)
+        q.AssemblyLinearVelocity=v(0,-120,0)
+        step()
+        near(p.AssemblyAngularVelocity,v(0,2,0),"lower spin")
+        near(q.AssemblyAngularVelocity,v(0,2,0),"upper spin")
+    "#);
+}
+
+#[test]
 fn opposing_flush_faces_stop_rebounds_without_erasing_slide() {
     run(r#"
         p.CanCollide = true

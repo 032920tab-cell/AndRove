@@ -4868,6 +4868,7 @@ fn axis_response(
     let mut centroid = [0.; 3];
     let mut moment = 0.;
     let mut spread = 0.;
+    let mut twist = 0.;
     for patch in std::iter::once(hit.first).chain(hit.ties) {
         let col = colliders.get(patch.index);
         let material = if body.compound() {
@@ -4876,7 +4877,8 @@ fn axis_response(
             body.surface
         };
         let (mu, elasticity) = combine_surface_props(material, col.surface(surfaces));
-        let surface = summaries::Motion::fixed(ctx, col).at(patch.point);
+        let motion = summaries::Motion::fixed(ctx, col);
+        let surface = motion.at(patch.point);
         let approach = ((speed - surface[axis]) * speed.signum()).max(0.);
         // A low-restitution floor must not bounce forever on the
         // gravitational velocity accumulated in one integration step.
@@ -4887,9 +4889,18 @@ fn axis_response(
             let mut slip = sub3(surface, body.lin_vel);
             slip[axis] = 0.;
             let magnitude = len3(slip);
+            let budget = mu * normal_delta;
             if magnitude > 1e-9 {
-                let budget = mu * normal_delta;
                 change = scale3(slip, (budget / magnitude).min(1.));
+            }
+            let rate = motion.angular[axis] - body.ang_vel[axis];
+            if rate.abs() > 1e-8 && patch.area > 0. && magnitude < budget {
+                body.ensure_inertia(ctx);
+                let mut normal = [0.; 3];
+                normal[axis] = 1.;
+                let cap = round::twist_limit(patch.area, budget, magnitude)
+                    * body.mass * body.spin(normal)[axis];
+                twist += patch.area * rate.clamp(-cap, cap);
             }
         }
         // Surface velocity transfers momentum, but the collider geometry
@@ -4911,6 +4922,7 @@ fn axis_response(
     }
     let translation = scale3(response, 1. / weight);
     body.lin_vel = add3(body.lin_vel, translation);
+    body.ang_vel[axis] += twist / weight;
     if split {
         let couple = moment - cross3(centroid, translation)[axis];
         if couple.abs() > 1e-10 * weight {
