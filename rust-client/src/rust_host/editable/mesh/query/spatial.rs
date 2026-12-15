@@ -10,6 +10,14 @@ pub(in super::super) struct Cache {
     tree: OnceCell<Rc<Tree>>,
 }
 impl Cache {
+    pub(in super::super) fn storage_bytes(&self, shared: &mut std::collections::HashSet<*const ()>) -> usize {
+        use std::mem::size_of;
+        let Some(tree) = self.tree.get() else { return 0 };
+        if !shared.insert(Rc::as_ptr(tree).cast()) { return 0; }
+        size_of::<Tree>() + tree.nodes.capacity() * size_of::<Node>()
+            + tree.ids.capacity() * size_of::<Id>()
+    }
+
     pub(in super::super) fn invalidate(&mut self) {
         self.tree.take();
         self.calls.set(0);

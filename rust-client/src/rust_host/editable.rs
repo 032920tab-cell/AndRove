@@ -46,6 +46,7 @@ fn err(message: impl Into<String>) -> mlua::Error {
 struct Registry {
     by_id: RefCell<HashMap<String, Weak<Core>>>,
     used: Cell<usize>,
+    pixels: Cell<usize>,
     next: Cell<u64>,
     preview_bytes: Cell<usize>,
 }
@@ -58,6 +59,25 @@ pub(super) struct Assets {
     bindings: Rc<HashMap<String, super::small_map::SmallMap<Object>>>,
 }
 impl Assets {
+    pub(super) fn texture_bytes(&self) -> usize {
+        self.registry.pixels.get()
+    }
+
+    // The registry has one weak entry per asset, independent of the number
+    // of Content references, property bindings and Actor wrappers.
+    pub(super) fn mesh_bytes(&self) -> usize {
+        let mut shared = std::collections::HashSet::new();
+        let mut bytes = 0;
+        for core in self.registry.by_id.borrow().values().filter_map(Weak::upgrade) {
+            if let Ok(payload) = core.payload.try_borrow() {
+                if let Some(Payload::Mesh(g)) = payload.as_ref() {
+                    bytes += g.storage_bytes(&mut shared);
+                }
+            }
+        }
+        bytes
+    }
+
     pub(super) fn find(&self, id: &str) -> Option<Object> {
         self.registry.by_id.borrow().get(id)?.upgrade().map(Object)
     }
@@ -192,6 +212,11 @@ impl Core {
         if size > LIMIT - used {
             return false;
         }
+        // Image reservations are exactly the RGBA8 buffer length. Mesh
+        // reservations include growth headroom and are not a byte reading.
+        if self.class == "EditableImage" {
+            r.pixels.set(r.pixels.get() - self.bytes.get() + size);
+        }
         self.bytes.set(size);
         r.used.set(used + size);
         true
@@ -202,6 +227,9 @@ impl Drop for Core {
         self.invalidate();
         if let Some(r) = self.registry.upgrade() {
             r.used.set(r.used.get() - self.bytes.get());
+            if self.class == "EditableImage" {
+                r.pixels.set(r.pixels.get() - self.bytes.get());
+            }
             r.by_id.borrow_mut().remove(&self.id);
         }
     }

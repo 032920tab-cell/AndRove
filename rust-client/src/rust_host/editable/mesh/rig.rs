@@ -68,6 +68,18 @@ fn action(lua: &Lua, i: i32) -> Result<AnyUserData> {
     enums::enum_item_by_value(lua, "FacsActionUnit", i)?.ok_or_else(invalid)
 }
 impl Rig {
+    pub(super) fn storage_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.bones.len() * size_of::<(Id, Bone)>()
+            + self.bones.values().map(|b| b.name.capacity()).sum::<usize>()
+            + self.weights.len() * size_of::<(Id, Vec<(Id, f32)>)>()
+            + self.weights.values().map(Vec::capacity).sum::<usize>() * size_of::<(Id, f32)>()
+            + self.poses.len() * size_of::<(Key, Pose)>()
+            + self.poses.iter().map(|(key, pose)| {
+                key.capacity() * size_of::<i32>() + pose.capacity() * size_of::<(Id, CFrameValue)>()
+            }).sum::<usize>()
+    }
+
     pub(super) fn has_bone(&self, id: Id) -> bool {
         self.bones.contains_key(&id)
     }

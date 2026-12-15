@@ -25,6 +25,45 @@ pub(super) fn setup() -> Result<(Lua, WorldRef)> {
 }
 
 #[test]
+fn graphics_memory_tracks_pixels_meshes_and_shared_indexes() -> Result<()> {
+    let (lua, _world) = setup()?;
+    lua.load(r#"
+        local s = game:GetService("Stats")
+        function bytes(tag) return s:GetMemoryUsageMbForTag(tag)*1048576 end
+        local texture,mesh = "GraphicsTexture","GraphicsMeshParts"
+        assert(bytes(texture)==0 and bytes(mesh)==0)
+        local im = assets:CreateEditableImage({Size=v(128,64)})
+        local label = Instance.new("ImageLabel")
+        label.ImageContent = Content.fromObject(im)
+        local clone = label:Clone()
+        assert(bytes(texture)==32768)
+        local cp = assets:CreateEditableImageAsync(clone.ImageContent)
+        assert(bytes(texture)==65536)
+        im:Destroy()
+        im:Destroy()
+        assert(bytes(texture)==32768)
+        local m = assets:CreateEditableMesh()
+        local empty = bytes(mesh)
+        assert(empty>0)
+        for i=1,256 do m:AddVertex(p(i,0,0)) end
+        local raw = bytes(mesh)
+        assert(raw>empty and bytes(mesh)==raw)
+        for i=1,4 do m:FindClosestVertex(p(i,0,0)) end
+        local indexed = bytes(mesh)
+        assert(indexed>raw)
+        local other = assets:CreateEditableMeshAsync(Content.fromObject(m))
+        assert(bytes(mesh)==indexed+raw, "shared spatial tree charged twice")
+        m:Destroy()
+        assert(bytes(mesh)==indexed)
+        other:Destroy()
+        assert(bytes(mesh)==0 and bytes(texture)==32768)
+    "#).exec()?;
+    lua.gc_collect()?;
+    lua.gc_collect()?;
+    lua.load("assert(bytes('GraphicsTexture')==0)").exec()
+}
+
+#[test]
 fn rgba_rectangles_preserve_stride_and_invalid_writes_are_atomic() -> Result<()> {
     let (lua, _world) = setup()?;
     lua.load(

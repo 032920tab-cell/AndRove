@@ -665,6 +665,8 @@ fn stats_memory_for_tag(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) ->
         Some("Signals") => super::signals::storage_bytes(lua),
         Some("TerrainVoxels") => super::geometry::terrain_voxels::storage_bytes(ctx),
         Some("Navigation") => super::pathfinding::storage_bytes(lua, ctx),
+        Some("GraphicsTexture") => ctx.borrow().assets.texture_bytes(),
+        Some("GraphicsMeshParts") => ctx.borrow().assets.mesh_bytes(),
         Some("BaseParts") => super::frame_phases::local_physics::storage_bytes(lua, ctx).0,
         Some("PhysicsCollision") => super::frame_phases::local_physics::storage_bytes(lua, ctx).1,
         _ => 0,

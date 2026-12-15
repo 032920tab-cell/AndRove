@@ -216,6 +216,31 @@ impl Mesh {
     }
 }
 impl Geometry {
+    // Count live B-tree keys and values (not allocator/node padding),
+    // plus reserved buffers. Never populate a lazy index to measure it.
+    pub(super) fn storage_bytes(&self, shared: &mut std::collections::HashSet<*const ()>) -> usize {
+        use std::mem::size_of;
+        let mut bytes = size_of::<Self>()
+            + self.vertices.len() * size_of::<(Id, Vertex)>()
+            + self.faces.len() * size_of::<(Id, Face)>()
+            + self.normals.len() * size_of::<(Id, Option<Point>)>()
+            + self.colors.len() * size_of::<(Id, [f32; 4])>()
+            + self.uvs.len() * size_of::<(Id, [f32; 2])>()
+            + self.rig.storage_bytes()
+            + self.vertex_index.storage_bytes(shared)
+            + self.face_index.storage_bytes(shared);
+        bytes += self.vertices.values().map(|v| v.faces.capacity()).sum::<usize>() * size_of::<Id>();
+        if let Some(auto) = self.auto.get() {
+            bytes += auto.capacity() * size_of::<(Id, Point)>();
+        }
+        for index in self.reverse.iter().filter_map(OnceCell::get) {
+            if shared.insert(Rc::as_ptr(index).cast()) {
+                bytes += size_of::<Vec<(Id, Id, Id)>>() + index.capacity() * size_of::<(Id, Id, Id)>();
+            }
+        }
+        bytes
+    }
+
     fn cost(&self) -> usize {
         HEADROOM
             + self.rig.cost()
