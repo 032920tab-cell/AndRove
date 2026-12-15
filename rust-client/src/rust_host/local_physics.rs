@@ -102,6 +102,13 @@ const MAX_EXPLICIT_PAIR_WORK: usize = MAX_EXPLICIT_BODY_STEPS * MAX_SIMULATED_AS
 fn substep_count(dt: f64) -> usize {
     ((dt / MAX_SUBSTEP_DT).ceil() as usize).max(1)
 }
+
+// Preserve the old worst-case 512-body, quarter-second pair budget.
+// Ordinary frames need fewer passes and can fit more bodies.
+fn automatic_capacity(dt: f64) -> usize {
+    let work = MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT);
+    (work / substep_count(dt)).isqrt()
+}
 // Sparse terrain generates additional geometry. Existing map parts must never
 // consume that budget or lose collisions because of their creation order.
 const MAX_TERRAIN_CELLS: usize = 8_192;
@@ -190,6 +197,8 @@ struct LocalPhysicsState {
     last_mutations_stamp: (usize, usize),
     last_intent_sequence: u64,
     active_roots: ActiveRoots,
+    auto_cursor: usize,
+    auto_throttle: Option<f64>,
     // The last support of a sleeping body. CanTouch is independent of
     // collision, so this cannot be inferred from active_touches.
     sleeping: HashMap<String, SleepingBody>,
@@ -817,6 +826,8 @@ impl LocalPhysicsState {
         self.last_mutations_stamp = (0, 0);
         self.last_intent_sequence = 0;
         self.active_roots.clear();
+        self.auto_cursor = 0;
+        self.auto_throttle = None;
         self.sleeping.clear();
         self.sleeping_groups = compound::SleepingGroups::default();
         self.water = physics_water::Watch::default();
@@ -1211,6 +1222,13 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
     }))
 }
 
+pub(crate) fn physics_throttling(lua: &Lua, ctx: &world::WorldRef) -> i64 {
+    let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return 100 };
+    let Ok(st) = state.0.try_borrow() else { return 100 };
+    if st.world_uid != ctx.borrow().uid { return 100; }
+    (st.auto_throttle.unwrap_or(1.) * 100.).round().clamp(0., 100.) as i64
+}
+
 /// Automatic per-frame simulation hook called by `frame_phases::step`.
 /// Executes in `O(1)` (`0` heap allocations) when no local physics activity exists.
 pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua::Result<()> {
@@ -1222,6 +1240,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
     };
     let mut st = state_app.0.borrow_mut();
     st.ensure_world(ctx);
+    st.auto_throttle = None;
     let (sequence, topology_rev, node_count, mutations_stamp, intents_max_seq, header_epoch, record_epoch) = {
         let w = ctx.borrow();
         let mut_stamp = w
@@ -1350,6 +1369,9 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         return Ok(());
     }
 
+    // Fraction of elapsed time advanced per active candidate. Manual steps
+    // are independent of wall time and must not replace this measurement.
+    state_rc.borrow_mut().auto_throttle = Some(elapsed.min(MAX_AUTO_DT) / elapsed);
     run_simulation(
         lua,
         ctx,
@@ -2650,12 +2672,33 @@ fn run_simulation(
             &mut unanchored_candidates, &mut passive_parts);
     }
 
+    let assembly_limit = if explicit_call {
+        MAX_EXPLICIT_PARTS
+    } else if unanchored_candidates.len() <= MAX_SIMULATED_ASSEMBLIES
+        && state_rc.borrow().sleeping.is_empty() {
+        MAX_SIMULATED_ASSEMBLIES
+    } else {
+        automatic_capacity(dt)
+    };
+    // Resume at the first deferred candidate. Preserve normal world order
+    // when all bodies fit, and never let a filtered manual step consume a turn.
+    let mut start = 0;
+    if !explicit_call {
+        let mut state = state_rc.borrow_mut();
+        if unanchored_candidates.len() > assembly_limit {
+            start = state.auto_cursor % unanchored_candidates.len();
+            unanchored_candidates.rotate_left(start);
+        }
+        state.auto_cursor = 0;
+    }
+    let active_count = unanchored_candidates.len();
+
     // Sleeping boxes are still solid. Include nearby ones in the dynamic
     // solve (after the active candidates, to keep their priority). Untouched
     // snapshot parts remain passive, as do bodies omitted by an explicit filter.
     if !explicit_call && !unanchored_candidates.is_empty() && !state_rc.borrow().sleeping.is_empty() {
         let state = state_rc.borrow();
-        let paths: Vec<_> = unanchored_candidates.iter().take(MAX_SIMULATED_ASSEMBLIES)
+        let paths: Vec<_> = unanchored_candidates.iter().take(assembly_limit)
             .filter_map(|id| {
                 // A non-blocking trigger can report overlap without
                 // turning a sleeping stack back into a dynamic load.
@@ -2773,19 +2816,32 @@ fn run_simulation(
     let mut nearby = physics_walk::Nearby::default();
     let surface_rows = state_rc.borrow().surfaces.rows.clone();
     let mut visited_members = HashSet::<String>::new();
-    let assembly_limit = if explicit_call { MAX_EXPLICIT_PARTS } else { MAX_SIMULATED_ASSEMBLIES };
     let mut assemblies = if graph.incident.is_empty() {
         Vec::with_capacity(unanchored_candidates.len().min(assembly_limit))
     } else {
         Vec::new()
     };
 
-    for &cand_id in &unanchored_candidates {
-        if assemblies.len() >= assembly_limit {
-            break;
-        }
+    for (rank, &cand_id) in unanchored_candidates.iter().enumerate() {
         if visited_members.contains(cand_id) {
             continue;
+        }
+        if assemblies.len() >= assembly_limit {
+            if !explicit_call && rank < active_count {
+                let mut state = state_rc.borrow_mut();
+                state.auto_cursor = (start + rank) % active_count;
+                let deferred = unanchored_candidates[rank..active_count].iter()
+                    .filter(|id| !visited_members.contains(**id)).count();
+                state.auto_throttle = Some(state.auto_throttle.unwrap_or(1.)
+                    * (active_count - deferred) as f64 / active_count as f64);
+            }
+            // Deferred bodies can still participate in touch detection.
+            for &id in &unanchored_candidates[rank..] {
+                if let Some(part) = scene.moving_part(root_set, id) {
+                    passive_parts.push(part);
+                }
+            }
+            break;
         }
         let mut connected = graph.connected(cand_id, true).unwrap_or_default();
         connected.retain(|m| root_set.contains_key(m.as_str()));

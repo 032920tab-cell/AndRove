@@ -35,6 +35,43 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn automatic_frames_advance_late_bodies_and_share_overloaded_frames() {
+    let (lua,ctx,sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 0
+        parts = {}
+        for i=1,530 do
+            local p = Instance.new("Part",workspace)
+            p.CanCollide,p.CanTouch = false,false
+            p.Position = Vector3.new(0,50,i*4)
+            p.AssemblyLinearVelocity = Vector3.xAxis*6
+            parts[i] = p
+        end
+    "#).exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
+    lua.load(r#"
+        for i,p in parts do
+            assert(math.abs(p.Position.X-.2)<.001,"normal frame skipped "..i)
+        end
+        assert(workspace:GetPhysicsThrottling()==100)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,2,0.25);
+    lua.load(r#"
+        for i,p in parts do
+            assert(p.Position.X>1.69,"overload starved "..i)
+        end
+        assert(workspace:GetPhysicsThrottling()==97,workspace:GetPhysicsThrottling())
+        workspace:StepPhysics(.01,{parts[1]})
+        assert(workspace:GetPhysicsThrottling()==97)
+        for i=2,#parts do parts[i]:Destroy() end
+    "#).exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,1,0.5);
+    lua.load("assert(workspace:GetPhysicsThrottling()==50)").exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+    lua.load("assert(workspace:GetPhysicsThrottling()==100)").exec().unwrap();
+}
+
+#[test]
 fn manual_step_reaches_late_bodies_with_water_and_socket_chains() {
     run(r#"
         workspace.Terrain:FillBlock(CFrame.new(0,8,0),v(4,4,4),Enum.Material.Water)

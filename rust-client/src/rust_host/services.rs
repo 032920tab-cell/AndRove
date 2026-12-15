@@ -6125,11 +6125,9 @@ fn playergui_get_topbar_transparency(_: &Lua, ctx: &WorldRef, id: &str, _: Multi
     Ok(MultiValue::from_vec(vec![Value::Number(value)]))
 }
 
-/// `Workspace:GetPhysicsThrottling()`: the percentage of physics steps run.
-/// Rove never throttles physics, which reads 100 (Roblox, checked: an
-/// unthrottled place gives 100).
-fn ws_physics_throttling(_: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
-    Ok(MultiValue::from_vec(vec![Value::Integer(100)]))
+fn ws_physics_throttling(lua: &Lua, ctx: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
+    let percent = super::frame_phases::local_physics::physics_throttling(lua, ctx);
+    Ok(MultiValue::from_vec(vec![Value::Integer(percent)]))
 }
 method_wrapper!(ws_real_physics_fps, workspace_method, "GetRealPhysicsFPS");
 method_wrapper!(ws_num_awake_parts, workspace_method, "GetNumAwakeParts");
