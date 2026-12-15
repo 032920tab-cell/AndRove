@@ -139,6 +139,32 @@ fn marketplace_checks_typed_ownership_and_consent_scoped_inventory() {
 }
 
 #[test]
+fn platform_subscription_fallback_needs_a_matching_local_source() {
+    for (owner, received, expected) in [
+        (5, None, None), (4, Some(false), Some(false)), (4, None, Some(true)),
+    ] {
+        let mut initial = snapshot();
+        initial["session_player"] = json!({"user":owner,"properties":{"HasRobloxSubscription":true}});
+        if let Some(value) = received {
+            initial["nodes"][3]["properties"]["HasRobloxSubscription"] = json!(value);
+        }
+        let mut vm = Runtime::new(initial, 32).unwrap();
+        let query = r#"
+            local m=game:GetService("MarketplaceService")
+            local p=game.Players.LocalPlayer
+            local ok,row=pcall(m.GetRobloxSubscriptionDetailsAsync,m,p)
+            if not ok then return "missing" end
+            assert(row.StartTime==nil and not row.IsOriginExperience)
+            return row.IsSubscribed
+        "#;
+        let want = expected.map_or_else(|| json!(["missing"]), |v| json!([v]));
+        assert_eq!(run(&mut vm, query), want);
+        vm.patch_client_data(json!({"robloxSubscription":{"4":null}})).unwrap();
+        assert_eq!(run(&mut vm, query), json!(["missing"]));
+    }
+}
+
+#[test]
 fn subscription_reads_filter_private_fields_and_follow_host_updates() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({

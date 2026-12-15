@@ -174,7 +174,8 @@ function M.GetSubscriptionProductInfoAsync(_,id)
 end
 function M.GetRobloxSubscriptionDetailsAsync(_,p)
     local user=requireClass(p,"Player").UserId
-    local row=subscriptionRecord(read("robloxSubscription",user),user,nil)
+    local topic=if p==game:GetService("Players").LocalPlayer then "localRobloxSubscription" else "robloxSubscription"
+    local row=subscriptionRecord(read(topic,user),user,nil)
     assert(type(row.IsSubscribed)=="boolean","Subscription details unavailable")
     local out={IsSubscribed=row.IsSubscribed,IsOriginExperience=row.IsOriginExperience==true}
     if out.IsOriginExperience and row.StartTime~=nil then

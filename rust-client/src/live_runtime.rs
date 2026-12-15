@@ -3228,6 +3228,10 @@ mod tests {
             assert(p.AccountAge==456 and guest.AccountAge==0)
             assert(p.HasVerifiedBadge and not guest.HasVerifiedBadge)
             assert(p.HasRobloxSubscription and not guest.HasRobloxSubscription)
+            local store=game:GetService("MarketplaceService")
+            local details=store:GetRobloxSubscriptionDetailsAsync(p)
+            assert(details.IsSubscribed and details.StartTime==nil and not details.IsOriginExperience)
+            assert(not pcall(store.GetRobloxSubscriptionDetailsAsync,store,guest))
             assert(p.FollowUserId==8 and guest.FollowUserId==0)
             assert(p.MembershipType==Enum.MembershipType.Premium)
             assert(not pcall(l.GetCountryRegionForPlayerAsync,l,guest))
@@ -3241,6 +3245,12 @@ mod tests {
         "#})).unwrap();
         successful(&reply).unwrap();
         assert_eq!(reply["values"],json!(["pt-br","pt-br","pt-br","CA"]));
+        vm.patch_client_data(json!({"robloxSubscription":{"7":{"IsSubscribed":false}}})).unwrap();
+        let reply=vm.call(json!({"op":"execute","timeout_ms":500,"source":r#"
+            return game.MarketplaceService:GetRobloxSubscriptionDetailsAsync(game.Players.LocalPlayer).IsSubscribed
+        "#})).unwrap();
+        successful(&reply).unwrap();
+        assert_eq!(reply["values"],json!([false]));
         vm.patch_client_data(json!({"partyId":{"7":""}})).unwrap();
         let reply=vm.call(json!({"op":"execute","timeout_ms":500,"source":r#"
             return game.Players.LocalPlayer.PartyId,#game:GetService("SocialService"):GetPlayersByPartyId("team")

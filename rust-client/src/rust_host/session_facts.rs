@@ -237,6 +237,27 @@ fn party_roster(lua: &Lua, ctx: &WorldRef, party: &str) -> Result<Value> {
     Ok(Value::Table(out))
 }
 
+// Only an actual received value or a join field for this account is
+// evidence. The Player class default and script overrides are not.
+fn local_subscription(ctx: &WorldRef, key: &str) -> Option<Json> {
+    let user = key.parse::<u64>().ok().filter(|u| (1..=9_007_199_254_740_991).contains(u))?;
+    let world = ctx.borrow();
+    let id = services::live_local_player(&world)?;
+    if world::get_property_from_world(&world, id, "UserId").ok()?.as_f64()? != user as f64 {
+        return None;
+    }
+    let received = world::stored_parts(&world, id, "HasRobloxSubscription").1;
+    let subscribed = match received {
+        Some(value) => value.as_bool()?,
+        None => {
+            let session = world.snapshot.get("session_player")?;
+            if session["user"].as_u64()? != user { return None; }
+            session["properties"]["HasRobloxSubscription"].as_bool()?
+        }
+    };
+    Some(json!({"IsSubscribed":subscribed}))
+}
+
 pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
     let weak = std::rc::Rc::downgrade(ctx);
     lua.create_function(
@@ -281,6 +302,8 @@ pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
                     ctx.borrow().snapshot.client_api_revision() as i64
                 ));
             }
+            let local_subscription_query = topic == "localRobloxSubscription";
+            let topic = if local_subscription_query { "robloxSubscription".to_owned() } else { topic };
             let value = {
                 let w = ctx.borrow();
                 // A UI testing root alone must not opt a connected game
@@ -299,6 +322,8 @@ pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
             };
             let Some(value) = value.or_else(|| {
                 super::super::client_data::lookup(lua, &topic, a.as_deref(), b.as_deref())
+            }).or_else(|| {
+                if local_subscription_query { local_subscription(&ctx, a.as_deref()?) } else { None }
             }) else {
                 return Ok(Value::Nil);
             };
