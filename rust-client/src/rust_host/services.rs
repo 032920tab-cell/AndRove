@@ -2152,9 +2152,10 @@ fn translate_source(lua: &Lua, ctx: &WorldRef, id: &str, locale: &str, source: &
         for entry in localization_entries(ctx, &table) {
             if entry["Source"].as_str() != Some(source) { continue; }
             let context = entry["Context"].as_str().unwrap_or_default();
-            if locale_data::applies(context, path) && best.is_none_or(|n| context.len() > n) {
+            let Some(rank) = locale_data::context_rank(context, path) else { continue };
+            if best.is_none_or(|n| rank > n) {
                 result = localized_value(ctx, &table, &entry, locale);
-                best = Some(context.len());
+                best = Some(rank);
             }
         }
         if result.is_some() { return result; }

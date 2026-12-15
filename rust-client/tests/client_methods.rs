@@ -422,6 +422,61 @@ fn arrival_waits_for_load_and_never_replays_or_fires_on_normal_join() {
 }
 
 #[test]
+fn translator_context_prefers_matching_leaf_then_nearest_ancestors() {
+    let data=json!({
+        "localizationEntries":{"12":[
+            {"Source":"Cloud","Context":"workspace.WindowScreen.SurfaceGui.TextLabel","Values":{"es":"Mosquitero"}},
+            {"Source":"Cloud","Context":"playerGui.ScreenGui.TextButton","Values":{"es":"Pantalla"}},
+            {"Source":"Cloud","Context":"Other.Panel.Title","Values":{"es":"Panel"}},
+            {"Source":"Cloud","Context":"Other.ScreenGui.Title","Values":{"es":"Title"}},
+            {"Source":"Cloud","Values":{"es":"Default"}}
+        ]},
+        "translations":{"es":{"source:Host":{
+            "workspace.WindowScreen.SurfaceGui.TextLabel":"Mosquitero",
+            "playerGui.ScreenGui.TextButton":"Pantalla",
+            "Other.Panel.Title":"Panel",
+            "Other.ScreenGui.Title":"Title",
+            "":"Default"
+        }}}
+    });
+    for provider in [false,true] {
+        let mut initial=snapshot();
+        if !provider {initial["client_api"]=data.clone();}
+        let mut vm=Runtime::new(initial,32).unwrap();
+        if provider {vm.set_client_data_provider(Some(Box::new(LocalCatalog(data.clone())))).unwrap();}
+        run(&mut vm,r#"
+            local t=Instance.new("LocalizationTable")
+            t:SetEntries({
+                {Source="Screen",Context="workspace.WindowScreen.SurfaceGui.TextLabel",Values={es="Mosquitero"}},
+                {Source="Screen",Context="playerGui.ScreenGui.TextButton",Values={es="Pantalla"}},
+                {Source="Screen",Context="Other.Panel.Title",Values={es="Panel"}},
+                {Source="Screen",Context="Other.ScreenGui.Title",Values={es="Title"}},
+                {Source="Screen",Values={es="Default"}}
+            })
+            local own=t:GetTranslator("es")
+            local service=game:GetService("LocalizationService"):GetTranslatorForLocaleAsync("es")
+            local root=Instance.new("Folder",workspace)
+            root.Name="playerGui"
+            local panel=Instance.new("Folder",root)
+            panel.Name="ScreenGui"
+            local target=Instance.new("Folder",panel)
+            local function check(name,expected)
+                target.Name=name
+                assert(own:Translate(target,"Screen")==expected,"own "..name)
+                assert(service:Translate(target,"Cloud")==expected,"cloud "..name)
+                assert(service:Translate(target,"Host")==expected,"host "..name)
+            end
+            check("TextLabel","Mosquitero")
+            check("TextButton","Pantalla")
+            check("OtherTextLabel","Default")
+            check("Title","Title")
+            panel.Name="Panel"
+            check("Title","Panel")
+        "#);
+    }
+}
+
+#[test]
 fn translator_formats_typed_parameters_and_rejects_missing_values() {
     let mut vm=Runtime::new(snapshot(),32).unwrap();
     run(&mut vm,r#"
@@ -533,6 +588,8 @@ fn locale_provider_selects_players_contexts_and_live_translation_updates() {
         assert(tr:Translate(folder,"Play")=="Lire")
         assert(tr:Translate(video,"Play")=="Démarrer")
         folder.Name="Musical"
+        assert(tr:Translate(video,"Play")=="Démarrer")
+        video.Name="Preview"
         assert(tr:Translate(video,"Play")=="Jouer")
         assert(l:GetTranslatorForLocaleAsync("ES-MX"):Translate(workspace,"Play")=="Jugar")
         local t=Instance.new("LocalizationTable")

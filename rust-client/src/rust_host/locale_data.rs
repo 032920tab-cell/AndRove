@@ -155,14 +155,27 @@ pub(in crate::rust_host) fn locale_property(
         .transpose()
 }
 
-pub(super) fn applies(context: &str, path: Option<&str>) -> bool {
-    context.is_empty()
-        || path.is_some_and(|path| {
-            path == context
-                || path
-                    .strip_prefix(context)
-                    .is_some_and(|tail| tail.starts_with('.'))
-        })
+// Compare complete object names from the leaf toward the root. Keep
+// inherited subtree entries as a fallback ahead of the default entry.
+pub(super) fn context_rank(context: &str, path: Option<&str>) -> Option<(u8, usize)> {
+    if context.is_empty() {
+        return Some((0, 0));
+    }
+    let path = path?;
+    if path == context {
+        return Some((3, 0));
+    }
+    let matches = path
+        .rsplit('.')
+        .zip(context.rsplit('.'))
+        .take_while(|(a, b)| a == b && !a.is_empty())
+        .count();
+    if matches > 0 {
+        return Some((2, matches));
+    }
+    path.strip_prefix(context)
+        .filter(|tail| tail.starts_with('.'))
+        .map(|_| (1, context.len()))
 }
 
 pub(super) fn translation(
@@ -183,29 +196,30 @@ pub(super) fn translation(
     // selected record, not every language of every string in the game.
     if let Some(result) = cloud(lua, ctx, |rows| {
         let field = if kind == "key" { "Key" } else { "Source" };
-        let context = |row: &Json| {
-            row.get("context")
-                .or_else(|| row.get("Context"))
-                .and_then(Json::as_str)
-                .map_or(0, str::len)
-        };
         let selected = rows
             .iter()
+            .rev()
             .filter(|row| {
                 row.get(kind)
                     .or_else(|| row.get(field))
                     .and_then(Json::as_str)
                     == Some(text)
-                    && (kind == "key"
-                        || applies(
-                            row.get("context")
-                                .or_else(|| row.get("Context"))
-                                .and_then(Json::as_str)
-                                .unwrap_or_default(),
-                            path,
-                        ))
             })
-            .max_by_key(|row| context(row))?;
+            .filter_map(|row| {
+                let context = row
+                    .get("context")
+                    .or_else(|| row.get("Context"))
+                    .and_then(Json::as_str)
+                    .unwrap_or_default();
+                let rank = if kind == "key" {
+                    (0, 0)
+                } else {
+                    context_rank(context, path)?
+                };
+                Some((rank, row))
+            })
+            .max_by_key(|(rank, _)| *rank)?
+            .1;
         let row = localization_contents::normalize(std::iter::once(selected.clone()))
             .ok()?
             .pop()?;
@@ -228,14 +242,17 @@ pub(super) fn translation(
     };
     let result = match value {
         Json::String(s) => s.as_str(),
-        Json::Object(rows) => rows
-            .iter()
-            .filter(|(context, v)| {
-                applies(context, path) && v.as_str().is_some_and(|s| !s.is_empty())
-            })
-            .max_by_key(|(context, _)| context.len())?
-            .1
-            .as_str()?,
+        Json::Object(rows) => {
+            rows.iter()
+                .filter_map(|(context, v)| {
+                    Some((
+                        context_rank(context, path)?,
+                        v.as_str().filter(|s| !s.is_empty())?,
+                    ))
+                })
+                .max_by_key(|(rank, _)| *rank)?
+                .1
+        }
         _ => return None,
     };
     (!result.is_empty()).then(|| result.to_owned())
