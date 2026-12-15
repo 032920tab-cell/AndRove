@@ -1083,6 +1083,12 @@ fn humanoid_change_state(
     if node.local_overrides.get(&key).and_then(Json::as_bool) == Some(false) {
         return Ok(MultiValue::new());
     }
+    if state.value == 15
+        && (!node.server_owned || super::client_replication::controls_humanoid(ctx, id))
+        && super::humanoid_health::request_death(_lua, ctx, id)?
+    {
+        return Ok(MultiValue::new());
+    }
     if world::get_property(ctx, id, "Health")
         .ok()
         .and_then(|v| v.as_f64())
@@ -1158,7 +1164,7 @@ fn set_humanoid_pose_bool(
     if key == "Sit" && was != value {
         let old = super::humanoid_state::observed(ctx, id)?.or(Some(8));
         let next = if value { 13 } else { 8 };
-        if old != Some(next) {
+        if old != Some(next) && old != Some(15) {
             world::set_engine_property(ctx, id, "__HumanoidStateFeedback", json!(next), None)?;
             super::humanoid_state::emit(lua, ctx, id, old, next)?;
         }

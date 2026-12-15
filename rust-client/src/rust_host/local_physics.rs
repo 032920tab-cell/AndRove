@@ -2894,7 +2894,8 @@ fn run_simulation(
                 // Without automatic evaluation the rig is an ordinary assembly:
                 // no hip clearance, floor sensors, forced collision or drive.
                 // A scripted state still produces local events.
-                if !humanoid_state::evaluates(ctx, id) {
+                let dead = read_humanoid_state(ctx, id) == 15;
+                if dead || !humanoid_state::evaluates(ctx, id) {
                     let mut expired = None;
                     let pending = {
                         let mut st = state_rc.borrow_mut();
@@ -2912,7 +2913,7 @@ fn run_simulation(
                             ctrl.pending_state.take()
                         })
                     };
-                    if let Some(next) = pending {
+                    if let Some(next) = pending.filter(|_| !dead) {
                         emit_humanoid_state_change(lua, ctx, id, next)?;
                     }
                     if let Some(sequence) = expired {
@@ -13417,6 +13418,48 @@ mod tests {
         lua.load("assert(#touched_names == 1 and #ended_names == 1 and ended_names[1] == 'Probe')")
             .exec()
             .unwrap();
+    }
+
+    #[test]
+    fn dead_rigs_ignore_pending_flight_and_fall_without_character_drive() {
+        let (lua, ctx, sched) = setup_world(vec![]);
+        lua.load(r#"
+            local function rig(x)
+                local m=Instance.new("Model",workspace)
+                local root=Instance.new("Part",m)
+                root.Name="HumanoidRootPart"
+                root.Size=Vector3.new(2,2,1)
+                root.CFrame=CFrame.new(x,12,0)
+                m.PrimaryPart=root
+                local h=Instance.new("Humanoid",m)
+                h.BreakJointsOnDeath=false
+                h:ChangeState(Enum.HumanoidStateType.Flying)
+                return h,root
+            end
+            h,a=rig(0)
+            k,b=rig(10)
+            deaths=0
+            h.Died:Connect(function() deaths+=1 end)
+            h:ChangeState(Enum.HumanoidStateType.Dead)
+            h:ChangeState(Enum.HumanoidStateType.Dead)
+            k.Health=0
+            for _,hum in {h,k} do
+                hum:Move(Vector3.new(0,0,1))
+                hum.Jump=true
+            end
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,35,1./60.);
+        lua.load(r#"
+            assert(h.Health==0 and deaths==1,"scripted death")
+            for _,hum in {h,k} do
+                assert(hum:GetState()==Enum.HumanoidStateType.Dead,"stale flight")
+                hum.Sit=true
+                assert(hum:GetState()==Enum.HumanoidStateType.Dead,"seated after death")
+            end
+            for _,p in {a,b} do
+                assert(p.Position.Y<1.1 and math.abs(p.Position.Z)<0.01,"passive body "..tostring(p.Position))
+            end
+        "#).exec().unwrap();
     }
 
     #[test]

@@ -19,6 +19,10 @@ const QUEUE: &str = "remote_server_events";
 /// Shared with the other client-to-server rows of one tick.
 const QUEUE_ROWS: usize = 64;
 
+pub(super) fn controls_humanoid(ctx: &WorldRef, id: &str) -> bool {
+    local_humanoid(ctx, id) && !server_authority(ctx)
+}
+
 fn local_humanoid(ctx: &WorldRef, id: &str) -> bool {
     if !world::is_a(ctx, id, "Humanoid") {
         return false;
@@ -65,7 +69,7 @@ fn server_authority(ctx: &WorldRef) -> bool {
 }
 
 fn queue(ctx: &WorldRef, humanoid: &str, property: &str, value: Json) {
-    if !local_humanoid(ctx, humanoid) || server_authority(ctx) {
+    if !controls_humanoid(ctx, humanoid) {
         return;
     }
     let mut world = ctx.borrow_mut();

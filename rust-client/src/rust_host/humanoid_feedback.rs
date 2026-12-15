@@ -115,11 +115,7 @@ fn prepare<'a>(ctx: &WorldRef, feedback: &'a Json) -> mlua::Result<Option<Observ
         }
     }
     let state = if jumped { raw_state } else { state };
-    let old_state = if state.is_some() {
-        humanoid_state::observed(ctx, id)?
-    } else {
-        None
-    };
+    let old_state = humanoid_state::observed(ctx, id)?;
     let old_speed = ctx
         .borrow()
         .nodes
@@ -200,6 +196,10 @@ fn prepare<'a>(ctx: &WorldRef, feedback: &'a Json) -> mlua::Result<Option<Observ
     }))
 }
 fn commit(lua: &Lua, ctx: &WorldRef, o: &Observation<'_>) -> mlua::Result<()> {
+    // A delayed movement frame cannot revive a dead character.
+    if o.old_state == Some(15) {
+        return finish_walks(lua, ctx, o);
+    }
     if let Some(speed) = o.speed {
         world::set_engine_property(ctx, o.id, "__HumanoidRunningFeedback", json!(speed), None)?;
     }
@@ -270,6 +270,10 @@ fn commit(lua: &Lua, ctx: &WorldRef, o: &Observation<'_>) -> mlua::Result<()> {
             MultiValue::from_vec(vec![Value::Number(speed)]),
         )?;
     }
+    finish_walks(lua, ctx, o)
+}
+
+fn finish_walks(lua: &Lua, ctx: &WorldRef, o: &Observation<'_>) -> mlua::Result<()> {
     for &(sequence, reached) in &o.move_to_finished {
         let cursor = ctx.borrow().nodes.get(o.id)
             .and_then(|node| node.local_overrides.get("__HumanoidMoveToFeedback"))

@@ -184,6 +184,16 @@ fn fire(
     }
     Ok(())
 }
+// Resolve before the solver collects assemblies: death can split a rig.
+pub(super) fn request_death(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<bool> {
+    if !death_allowed(ctx, id, &HashMap::new(), &HashMap::new())
+        || !super::humanoid_state::evaluates(ctx, id)
+    {
+        return Ok(false);
+    }
+    set_humanoid_health(lua, ctx, id, "Health", Value::Number(0.))
+}
+
 fn set_humanoid_health(
     lua: &Lua,
     ctx: &WorldRef,

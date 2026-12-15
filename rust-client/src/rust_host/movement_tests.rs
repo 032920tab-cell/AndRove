@@ -831,6 +831,27 @@ fn local_humanoid_facing_writes_reach_the_predictor() {
 }
 
 #[test]
+fn delayed_physics_feedback_does_not_revive_the_local_character() {
+    let (lua, ctx) = runtime();
+    super::super::humanoid_health::install(&ctx);
+    lua.load(r#"
+        h=game:GetService("Players"):FindFirstChild("LocalPlayer").Character:FindFirstChildOfClass("Humanoid")
+        h:ChangeState(Enum.HumanoidStateType.Dead)
+        assert(h.Health==0 and h:GetState()==Enum.HumanoidStateType.Dead)
+    "#).exec().unwrap();
+    let before=ctx.borrow().effects["remote_server_events"].clone();
+    for feedback in [
+        json!({"humanoid_id":"hum","state":{"name":"Running","value":8},"running_speed":12.0}),
+        json!({"humanoid_id":"hum","running_speed":22.0}),
+    ] {
+        super::apply_physics_feedback(&lua,&ctx,&feedback).unwrap();
+    }
+    lua.load("assert(h:GetState()==Enum.HumanoidStateType.Dead)").exec().unwrap();
+    assert_eq!(ctx.borrow().effects["remote_server_events"],before);
+    assert!(world::stored_property(&ctx,"hum","__HumanoidRunningFeedback").is_none());
+}
+
+#[test]
 fn physics_feedback_replicates_state_and_move_direction_and_takeoff_clears_jump() {
     let (lua, world) = runtime();
     lua.load("local h=game:GetService('Players'):FindFirstChild('LocalPlayer').Character:FindFirstChildOfClass('Humanoid'); h.Jump=true").exec().unwrap();
