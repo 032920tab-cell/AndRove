@@ -1322,6 +1322,41 @@ fn high_speed_belt_acceleration_cannot_skip_a_wall() {
 }
 
 #[test]
+fn welded_floor_seam_keeps_each_moving_panel_until_the_rider_leaves() {
+    run_after(r#"
+        local chassis=block(0,.5,0,24,1,12)
+        local left=block(-6,1.5,0,12,1,12)
+        local right=block(6,1.5,0,12,1,12)
+        chassis.RootPriority=100
+        for _,p in {chassis,left,right} do
+            p.CustomPhysicalProperties=PhysicalProperties.new(5,0,0)
+            p.Anchored=false
+            if p~=chassis then
+                local weld=Instance.new("WeldConstraint",chassis)
+                weld.Part0,weld.Part1=chassis,p
+            end
+        end
+        chassis.AssemblyLinearVelocity=v(4,0,0)
+        root.CFrame=CFrame.new(0,5,0)
+        h:Move(Vector3.zero,false)
+        visits={}
+        root.Touched:Connect(function(p) if p==right then table.insert(visits,"begin") end end)
+        root.TouchEnded:Connect(function(p) if p==right then table.insert(visits,"end") end end)
+        for i=1,15 do
+            steps(1)
+            local t=root:GetTouchingParts()
+            assert(table.find(t,left) and table.find(t,right),"moving seam "..i)
+            assert(not table.find(t,chassis))
+        end
+        assert(chassis.Position.X>.8)
+        h:Move(v(-1,0,0),false)
+        steps(10)
+        local t=root:GetTouchingParts()
+        assert(table.find(t,left) and not table.find(t,right))
+    "#, r#"assert(table.concat(visits,",")=="begin,end",table.concat(visits,","))"#);
+}
+
+#[test]
 fn moving_welded_platform_reports_the_deck_instead_of_the_chassis() {
     run(r#"
         local chassis = block(0,.5,0,24,1,12)

@@ -3015,6 +3015,7 @@ struct MechanicalConstraintSpec {
 #[derive(Clone)]
 struct TouchCandidate<'a> {
     shape: u8,
+    can_collide: bool,
     id: &'a str,
     assembly_idx: u32, // One per assembly; bounded by the world node limit.
     bounds: Aabb3,
@@ -4557,6 +4558,7 @@ fn run_simulation(
             if member.can_touch {
                 touch_candidates.push(TouchCandidate {
                     shape: precise::oriented(member.shape, &m_rot),
+                    can_collide: member.can_collide,
                     id: member.id,
                     assembly_idx: asm_idx as u32,
                     bounds: Aabb3::from_center_extents(
@@ -4740,9 +4742,13 @@ fn run_simulation(
             }
         }
     }
+    // Both the controller footprint and ordinary part touches need the
+    // same final moving-part bounds. Build the index once for both.
+    blocks.rebuild(&touch_candidates, |c| c.bounds);
     for rider in &assemblies {
         if rider.walk.is_some() && rider.can_touch && !fallen_to_destroy.iter().any(|id| id == rider.root_id.as_ref()) {
-            physics_walk::controller_contacts(ctx, colliders, rider, &assemblies, &no_collide, &mut controller_pairs, &mut controller_contacts);
+            physics_walk::controller_contacts(ctx, colliders, rider, &assemblies, &touch_candidates,
+                &blocks, &no_collide, &mut controller_pairs, &mut controller_contacts);
         }
     }
     if workspace_step {
@@ -7093,7 +7099,6 @@ fn process_touch_events(
     }
 
     // 2. Check stepped assembly members against all touch candidates.
-    blocks.rebuild(candidates, |c| c.bounds);
     for (i, ca) in candidates.iter().enumerate() {
         for (_, part) in colliders.nearby(ca.bounds) {
             if new_overlaps.len() >= MAX_ACTIVE_TOUCHES {
