@@ -521,7 +521,7 @@ pub(super) fn wake(
     let Some(tid) = watch.terrain.as_deref() else {
         return;
     };
-    let mut consider = |id: &str| {
+    let mut consider = |id: &str, regions: &[Aabb3]| {
         if excluded == Some(id)
             || state.active_roots.contains(id)
             || (!edited && state.sleeping.contains_key(id))
@@ -533,7 +533,17 @@ pub(super) fn wake(
         {
             return;
         }
-        if probe_part(ctx, tid, id, false).is_some_and(|wet| wet.fraction > 0.) {
+        let Some((pos, rot)) = read_part_frame(ctx, id) else { return };
+        let Some(size) = read_part_size(ctx, id) else { return };
+        let half = scale3(size, 0.5);
+        if !regions.is_empty() {
+            let bounds = Aabb3::from_center_extents(pos, world_extents(&rot, half));
+            if !regions.iter().any(|area| area.overlaps(&bounds, TOUCH_MARGIN)) {
+                return;
+            }
+        }
+        let shape = geometry::simulation_shape(&w, id);
+        if immersion(ctx, tid, shape, pos, &rot, half, false).fraction > 0. {
             state.active_roots.insert(id.to_owned());
         }
     };
@@ -545,18 +555,31 @@ pub(super) fn wake(
             )
         }) != Some(false)
     });
-    if edited
-        || moved_container
-        || !watch
-            .cursor
-            .is_some_and(|c| w.nodes.changes_since(c, &mut consider))
-    {
+    // Changed parts may have moved into unchanged water in the same
+    // frame. Only restrict the extra flood scan, never those direct edits.
+    let mut regions = Vec::new();
+    let mut general = false;
+    let known = !moved_container && watch.cursor.is_some_and(|cursor| {
+        w.nodes.physics_changes_since(cursor, |id, bounds| {
+            if id == tid {
+                if let Some(cells) = bounds {
+                    regions.push(Aabb3::voxel_region(cells));
+                } else {
+                    general = true;
+                }
+            } else {
+                consider(id, &[]);
+            }
+        })
+    });
+    if edited || !known {
+        if !known || general { regions.clear(); }
         for n in w
             .nodes
             .materialized_values()
             .filter(|n| !n.server_owned && !n.destroyed)
         {
-            consider(&n.id);
+            consider(&n.id, &regions);
         }
     }
     watch.header = Some(w.nodes.header_mark());

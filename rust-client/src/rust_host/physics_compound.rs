@@ -988,7 +988,9 @@ impl SleepingGroups {
         self.members.remove(id);
     }
 
-    pub(super) fn record(&mut self, body: &SimulatedAssembly, bounds: &mut Aabb3, revision: u64) {
+    pub(super) fn record(
+        &mut self, body: &SimulatedAssembly, bounds: &mut Aabb3, revision: u64, water: bool,
+    ) {
         if self.members.is_empty() {
             self.topology = revision;
         }
@@ -997,7 +999,9 @@ impl SleepingGroups {
             if part.id == body.root_id {
                 continue;
             }
-            if part.can_collide || part.can_touch {
+            // Every member displaces water. After a drain the dry member
+            // cannot be found by probing the remaining liquid.
+            if water || part.can_collide || part.can_touch {
                 bounds.include(part.relative_box(body.rot).offset(body.pos));
             }
             children.push(part.id.clone());

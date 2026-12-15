@@ -993,6 +993,55 @@ const FLOAT_PAIR: &str = r#"
 "#;
 
 #[test]
+fn distant_edits_leave_rafts_idle_but_flood_and_part_edits_still_wake() {
+    let (lua, ctx, sched) = tests::setup_world(vec![]);
+    lua.load(format!("{SETUP}\n{FLOAT_PAIR}\n{}", r#"
+        dry = part(82, 22, .5)
+        function pond(x, material)
+            t:FillBlock(cf(x,22,2),v(4,4,8),material)
+        end
+    "#)).exec().unwrap();
+    let step = |n| tests::pump_frames(&lua, &ctx, &sched, n, 1. / 60.);
+    step(8);
+    let state = ensure_state(&lua);
+    assert_eq!(state.borrow().sleeping.len(), 1);
+    let before = state.borrow().runs;
+    lua.load("pond(62, Enum.Material.Water); pond(66, Enum.Material.Rock)").exec().unwrap();
+    step(3);
+    assert_eq!(state.borrow().runs, before, "distant cells restarted raft physics");
+    lua.load("pond(82, Enum.Material.Water)").exec().unwrap();
+    step(3);
+    lua.load("assert(dry.Position.Y > 22, 'new pond ignored')").exec().unwrap();
+    lua.load(r#"
+        dry:Destroy()
+        local p = Instance.new("Part",workspace)
+        p.Size = Vector3.one*2
+        p.Position = Vector3.new(100,22,0)
+        p.CustomPhysicalProperties = PhysicalProperties.new(.5,0,0)
+        moved = p
+    "#).exec().unwrap();
+    step(2);
+    lua.load("moved.Position=Vector3.new(0,24,0); pond(62, Enum.Material.Air)").exec().unwrap();
+    step(3);
+    lua.load("assert(moved.Position.Y > 24, 'part moved into existing water ignored')").exec().unwrap();
+}
+
+#[test]
+fn draining_water_under_a_noncontact_pontoon_wakes_the_raft() {
+    let (lua, ctx, sched) = tests::setup_world(vec![]);
+    lua.load(format!("{SETUP}\n{FLOAT_PAIR}\nright.CanTouch=false; right.CanCollide=false"))
+        .exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 8, 1./60.);
+    assert_eq!(ensure_state(&lua).borrow().sleeping.len(), 1);
+    lua.load(r#"
+        workspace.Terrain:FillBlock(CFrame.new(2,38,0),Vector3.new(4,4,8),Enum.Material.Air)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 4, 1./60.);
+    lua.load("assert(right.Position.Y < left.Position.Y-.02, 'loss of buoyancy ignored')")
+        .exec().unwrap();
+}
+
+#[test]
 fn balanced_raft_sleeps_until_a_member_changes_mass() {
     let (lua, ctx, sched) = tests::setup_world(vec![]);
     lua.load(format!("{SETUP}\n{FLOAT_PAIR}")).exec().unwrap();

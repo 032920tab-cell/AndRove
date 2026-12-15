@@ -1204,13 +1204,9 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
     let mut regions = Vec::new();
     let known = state.sleep_cursor.is_some_and(|cursor| {
         w.nodes.physics_changes_since(cursor, |id, bounds| {
-            if let Some([lo, hi]) = bounds {
+            if let Some(bounds) = bounds {
                 if in_world_root(&w, id, workspace) {
-                    let scale = geometry::terrain_voxels::CELL_SIZE;
-                    regions.push(Aabb3 {
-                        min: lo.map(|v| f64::from(v) * scale),
-                        max: hi.map(|v| (f64::from(v) + 1.) * scale),
-                    });
+                    regions.push(Aabb3::voxel_region(bounds));
                 }
                 return;
             }
@@ -2376,6 +2372,14 @@ struct Aabb3 {
 }
 
 impl Aabb3 {
+    fn voxel_region([lo, hi]: [[i32; 3]; 2]) -> Self {
+        let scale = geometry::terrain_voxels::CELL_SIZE;
+        Self {
+            min: lo.map(|v| f64::from(v) * scale),
+            max: hi.map(|v| (f64::from(v) + 1.) * scale),
+        }
+    }
+
     #[inline]
     fn from_center_extents(center: [f64; 3], ext: [f64; 3]) -> Self {
         Self {
@@ -3877,7 +3881,8 @@ fn run_simulation(
                 let mut bounds = Aabb3::from_center_extents(asm.pos, world_extents(&asm.rot, asm.collision_half()));
                 bounds.min[1] -= asm.foot_clearance;
                 if asm.compound() {
-                    st.sleeping_groups.record(asm, &mut bounds, ctx.borrow().joint_topology_revision);
+                    st.sleeping_groups.record(asm, &mut bounds, ctx.borrow().joint_topology_revision,
+                        water.is_some());
                 }
                 if let Some(old) = st.sleeping.get_mut(asm.root_id.as_ref()).filter(|old| {
                     old.support.as_ref() == support && old.humanoid == asm.humanoid_id
