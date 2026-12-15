@@ -456,6 +456,7 @@ impl Sweep {
             0
         };
         let duration = remaining;
+        let step_end = summaries.as_ref().map_or(0., |frame| frame.time);
         // Repeated contacts at one instant must not stall all flights.
         // Distinct rebounds still need pair checks for the remaining time.
         let mut stalls = 0;
@@ -525,6 +526,9 @@ impl Sweep {
                 }
             }
             stalls = if dt <= 1e-9 { stalls + 1 } else { 0 };
+            if let Some(frame) = summaries.as_deref_mut() {
+                frame.time = step_end - (remaining - dt).max(0.);
+            }
             if dt > 0. {
                 for &(i, _) in &self.rows {
                     let body = &mut bodies[i];
@@ -662,6 +666,9 @@ impl Sweep {
             if remaining <= 1e-10 {
                 break;
             }
+        }
+        if let Some(frame) = summaries {
+            frame.time = step_end;
         }
     }
 }
@@ -1420,6 +1427,7 @@ pub(super) fn advance(
     trace_end: Option<(f64, f64)>,
 ) {
     let ball = body.free_ball();
+    let flight_end = summaries.as_ref().map_or(0., |frame| frame.time);
     if ball {
         body.step_extents = [radius(body); 3];
     }
@@ -1460,6 +1468,9 @@ pub(super) fn advance(
                 body.pos = add3(body.pos, scale3(body.lin_vel, dt));
                 remaining -= dt;
                 if let Some(hit) = hit {
+                    if let Some(frame) = summaries.as_deref_mut() {
+                        frame.time = flight_end - remaining;
+                    }
                     hit.apply(
                         ctx,
                         body,
@@ -1510,6 +1521,8 @@ pub(super) fn advance(
                         frame.rollback(mark);
                     }
                     let offset = add3(scale3(dir, d), scale3(face.normal, depth));
+                    let elapsed = if stationary { 0. } else { (d / speed).clamp(0., remaining) };
+                    frame.time = flight_end - (remaining - elapsed);
                     frame.fixed(member, summaries::Motion::of(body).translated(offset), col, face);
                 }
                 // Adjacent coplanar tiles form a single support patch. Taking
@@ -1576,6 +1589,9 @@ pub(super) fn advance(
         }
     }
     // Include time spent spinning in place after linear motion stops.
+    if let Some(frame) = summaries {
+        frame.time = flight_end;
+    }
     if ball && remaining > 0. {
         integrate_rotation(body, remaining);
     }

@@ -225,7 +225,10 @@ impl Frame {
         let mb = Motion::fixed(&self.ctx, b);
         self.pair(a, &b.id, ma, mb, face);
     }
-    pub(super) fn flush(self, lua: &Lua) -> mlua::Result<()> {
+    pub(super) fn flush(mut self, lua: &Lua) -> mlua::Result<()> {
+        // Independent flights may visit the same support in body order.
+        // Keep simultaneous rows stable, then deduplicate only at that instant.
+        self.patches.sort_by(|a, b| a.time.total_cmp(&b.time));
         let mut by_part = BTreeMap::<String, Vec<Patch>>::new();
         for mut p in self.patches {
             let key = std::mem::take(&mut p.part);

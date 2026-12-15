@@ -9495,6 +9495,74 @@ mod tests {
     }
 
     #[test]
+    fn collision_summary_clock_tracks_wall_then_dynamic_rebound() {
+        let (lua, _ctx, sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity = 0
+            local function ball(x)
+                local p = Instance.new("Part",workspace)
+                p.Size = Vector3.one
+                p.Shape = Enum.PartType.Ball
+                p.Position = Vector3.new(x,40,0)
+                p.CustomPhysicalProperties = PhysicalProperties.new(1,0,1)
+                return p
+            end
+            wall = ball(2)
+            wall.Anchored = true
+            wall.Shape = Enum.PartType.Block
+            local p = ball(0)
+            target = ball(-3)
+            p.AssemblyLinearVelocity = Vector3.xAxis*360
+            target.AssemblyLinearVelocity = Vector3.xAxis*60
+            p:BindToCollisionSummaries(function(rows) trail=rows end)
+            workspace:StepPhysics(1/60,{p,target})
+        "#).exec().unwrap();
+        let poll = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(30));
+        assert!(poll.errors.is_empty(), "{:?}", poll.errors);
+        lua.load(r#"
+            assert(#trail==2,#trail)
+            assert(trail[1].Part1==wall and trail[2].Part1==target)
+            assert(math.abs(trail[1].Time-1/360)<1e-7,trail[1].Time)
+            assert(math.abs(trail[2].Time-4/420)<1e-7,trail[2].Time)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn collision_summaries_keep_repeated_impacts_in_flight_order() {
+        let (lua, _ctx, sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity = 0
+            local function part(x,y)
+                local p = Instance.new("Part",workspace)
+                p.Size = Vector3.one
+                p.Position = Vector3.new(x,y,0)
+                p.CustomPhysicalProperties = PhysicalProperties.new(1,0,1)
+                return p
+            end
+            for _,x in {-1.5,1.5} do
+                local wall = part(x,40)
+                wall.Anchored = true
+                wall.Size = Vector3.new(1,20,10)
+                if x>0 then wall:BindToCollisionSummaries(function(rows) hits=rows end) end
+            end
+            local ball = part(0,40)
+            ball.Shape = Enum.PartType.Ball
+            ball.AssemblyLinearVelocity = Vector3.xAxis*240
+            ball:BindToCollisionSummaries(function(rows) trail=rows end)
+            workspace:StepPhysics(1/60,{ball})
+        "#).exec().unwrap();
+        let poll = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(30));
+        assert!(poll.errors.is_empty(), "{:?}", poll.errors);
+        lua.load(r#"
+            assert(#trail==4 and #hits==2, #trail.."/"..#hits)
+            for i,row in trail do
+                assert(math.abs(row.Time-(i-.5)/240)<1e-7,tostring(row.Time))
+                if i%2==1 then assert(row.Time==hits[(i+1)/2].Time) end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn swept_ball_reports_relative_velocity_at_impact_not_launch() {
         let (lua, _world, sched) = setup_world(vec![]);
         lua.load(r#"
