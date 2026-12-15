@@ -39,6 +39,27 @@ fn run(body: &str) {
 }
 
 #[test]
+fn complete_jump_in_one_step_preserves_landing_events() {
+    let (lua, ctx, sched) = tests::hero_world();
+    lua.load(r#"
+        local h = workspace.Hero.Humanoid
+        states, airborne = {}, {}
+        h.StateChanged:Connect(function(_,new) table.insert(states,new.Name) end)
+        h.FreeFalling:Connect(function(on) table.insert(airborne,tostring(on)) end)
+        h.JumpPower = 30
+        h.Jump = true
+        workspace:StepPhysics(.45)
+        assert(h:GetState().Name=="Running", h:GetState().Name)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+    lua.load(r#"
+        local log = table.concat(states,",")
+        assert(log=="Jumping,Freefall,Landed,Running",log)
+        assert(table.concat(airborne,",")=="true,false",table.concat(airborne,","))
+    "#).exec().unwrap();
+}
+
+#[test]
 fn steps_onto_ledge_lower_than_the_hips() {
     run(r#"
         block(12,0.75,0,16,1.5,10)

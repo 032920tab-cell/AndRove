@@ -776,6 +776,33 @@ fn disabled_swimming_respects_gravity_and_a_dry_jump_stays_ballistic() {
 }
 
 #[test]
+fn pool_visit_between_dry_endpoints_reports_ordered_state_changes() {
+    let (lua, ctx, sched) = tests::setup_world(vec![]);
+    lua.load(format!(
+        "{SETUP}\n{RIG}\n{}",
+        r#"
+        root.Position = v(-20,24,0)
+        h.WalkSpeed = 240
+        h:Move(v(1,0,0))
+        changes, falling = {}, {}
+        h.StateChanged:Connect(function(old,new)
+            table.insert(changes,old.Name..">"..new.Name)
+        end)
+        h.FreeFalling:Connect(function(on) table.insert(falling,tostring(on)) end)
+        workspace:StepPhysics(.2)
+        assert(root.Position.X>16,tostring(root.Position))
+        state(states.Freefall)
+    "#
+    )).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+    lua.load(r#"
+        local log = table.concat(changes,",")
+        assert(log=="Running>Freefall,Freefall>Swimming,Swimming>Freefall",log)
+        assert(table.concat(falling,",")=="true,false,true",table.concat(falling,","))
+    "#).exec().unwrap();
+}
+
+#[test]
 fn fast_vertical_stroke_leaves_the_surface_and_falls_back_into_water() {
     run(&format!(
         "{RIG}\n{}",

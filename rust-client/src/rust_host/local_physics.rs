@@ -5567,13 +5567,25 @@ fn finalize_humanoid_step(
         )?;
     }
 
-    let cur_state = read_humanoid_state(ctx, hid);
+    let mut cur_state = read_humanoid_state(ctx, hid);
     if !asm.humanoid_flying && !asm.humanoid_physics_state && cur_state != 15
         && read_bool(ctx, hid, "Sit") != Some(true)
         && read_bool(ctx, hid, "PlatformStand") != Some(true)
     {
+        // One explicit step can cross a pool, climb and release a ladder,
+        // or land and leave a ledge. Preserve intermediate edges; the final
+        // state below also accounts for contacts with moving assemblies.
+        if let Some((_, prior)) = asm.walk.as_ref().and_then(|w| w.motion.transitions().split_last()) {
+            for &state in prior {
+                if i32::from(state) != cur_state {
+                    emit_humanoid_state_change(lua, ctx, hid, i32::from(state))?;
+                    cur_state = read_humanoid_state(ctx, hid);
+                }
+            }
+        }
         if asm.grounded {
-            if !asm.was_grounded && matches!(cur_state, 3 | 5) {
+            if matches!(cur_state, 3 | 5) && (!asm.was_grounded
+                || asm.walk.as_ref().is_some_and(|w| w.motion.state == 7)) {
                 emit_humanoid_state_change(lua, ctx, hid, 7)?;
             }
             let entered_running = cur_state != 8;

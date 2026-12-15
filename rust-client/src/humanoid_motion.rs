@@ -148,6 +148,10 @@ impl Motion {
     }
 
     /// State changes since the last call, oldest first.
+    pub(crate) fn transitions(&self) -> &[u8] {
+        &self.transitions
+    }
+
     pub(crate) fn take_transitions(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.transitions)
     }
