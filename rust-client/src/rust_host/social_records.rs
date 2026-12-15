@@ -251,13 +251,25 @@ fn group_row(lua: &Lua, id: i64, v: &Json, sparse: bool) -> Result<Table> {
 
 pub(super) fn groups(lua: &Lua, ctx: &WorldRef, user: i64) -> Result<Table> {
     let out = lua.create_table()?;
-    let mut seen = HashSet::new();
+    // Retain the output index only until the first public role is known.
+    let mut seen = std::collections::HashMap::<i64, Option<usize>>::new();
     client_data::visit_groups(lua, ctx, user, |item| {
         let g = &item["group"];
         let Some(id) = g["id"].as_i64().filter(|id| *id > 0) else {
             return Ok(true);
         };
-        if item["isMember"] == false || !seen.insert(id) {
+        if item["isMember"] == false {
+            return Ok(true);
+        }
+        if let Some(pending) = seen.get_mut(&id) {
+            if let Some(index) = *pending {
+                if let Some(role) = web_lookup::public_role(item) {
+                    let t: Table = out.raw_get(index)?;
+                    t.raw_set("Rank", role["rank"].as_i64())?;
+                    t.raw_set("Role", role["name"].as_str())?;
+                    *pending = None;
+                }
+            }
             return Ok(true);
         }
         let role = web_lookup::public_role(item);
@@ -274,6 +286,7 @@ pub(super) fn groups(lua: &Lua, ctx: &WorldRef, user: i64) -> Result<Table> {
             role.and_then(|r| r["name"].as_str()).unwrap_or("Member"),
         )?;
         out.raw_push(t)?;
+        seen.insert(id, role.is_none().then_some(out.raw_len()));
         Ok(true)
     })?;
     Ok(out)

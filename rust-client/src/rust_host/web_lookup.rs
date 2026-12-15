@@ -389,23 +389,38 @@ pub(super) fn public_role(item: &Json) -> Option<&Json> {
             && r["name"].is_string())
 }
 
-/// (in group, rank, role) for one group from a user's groups/roles reply.
-fn membership(json: &Json, group: i64) -> (bool, i64, String) {
-    json.get("data")
-        .and_then(Json::as_array)
-        .and_then(|list| list.iter().find(|item| item.get("group").and_then(|v| v.get("id")).and_then(Json::as_i64) == Some(group)))
-        .map(member_role)
-        .unwrap_or((false, 0, "Guest".to_owned()))
+#[derive(Default)]
+struct Membership {
+    member: bool,
+    role: Option<(i64, String)>,
 }
 
-fn member_role(item: &Json) -> (bool, i64, String) {
-    if item["isMember"] == false {
-        return (false, 0, "Guest".to_owned());
+impl Membership {
+    // Membership alone is conclusive for IsInGroup. Rank and name may
+    // arrive in a later chunk when the first contains only private roles.
+    fn needs_more(&mut self, item: &Json, group: i64, membership_only: bool) -> bool {
+        if item.pointer("/group/id").and_then(Json::as_i64) != Some(group)
+            || item["isMember"] == false
+        {
+            return true;
+        }
+        self.member = true;
+        if membership_only {
+            return false;
+        }
+        if let Some(role) = public_role(item) {
+            self.role = Some((role["rank"].as_i64().unwrap(), role["name"].as_str().unwrap().to_owned()));
+            return false;
+        }
+        true
     }
-    let role = public_role(item);
-    let rank = role.and_then(|r| r["rank"].as_i64()).unwrap_or(0);
-    let name = role.and_then(|r| r["name"].as_str()).unwrap_or("Member");
-    (true, rank, name.to_owned())
+
+    fn result(self) -> (bool, i64, String) {
+        let (rank, name) = self.role.unwrap_or_else(|| {
+            (0, if self.member { "Member" } else { "Guest" }.to_owned())
+        });
+        (self.member, rank, name)
+    }
 }
 
 fn group_starter(lua: &Lua, ctx: &WorldRef, player: &str, args: MultiValue, method: &'static str, pick: fn(&Lua, (bool, i64, String)) -> mlua::Result<Value>) -> mlua::Result<Start> {
@@ -414,22 +429,27 @@ fn group_starter(lua: &Lua, ctx: &WorldRef, player: &str, args: MultiValue, meth
         return Ok(Start::Ready(values(vec![pick(lua, known)?])));
     }
     let user = user_id_of(ctx, player)?;
-    let mut found = None;
+    let membership_only = method == "IsInGroup";
+    let mut found = Membership::default();
     if super::client_data::visit_groups(lua, ctx, user, |row| {
-        if row.pointer("/group/id").and_then(Json::as_i64) == Some(group) {
-            found = Some(member_role(row));
-        }
-        Ok(found.is_none())
+        Ok(found.needs_more(row, group, membership_only))
     })? {
-        let result = found.unwrap_or_else(|| (false, 0, "Guest".into()));
-        return Ok(Start::Ready(values(vec![pick(lua, result)?])));
+        return Ok(Start::Ready(values(vec![pick(lua, found.result())?])));
     }
     if user <= 0 {
         return Ok(Start::Ready(values(vec![pick(lua, (false, 0, "Guest".into()))?])));
     }
     Ok(Start::Fetch(
         group_roles_request(user),
-        Rc::new(move |lua, json| Ok(values(vec![pick(lua, membership(json, group))?]))),
+        Rc::new(move |lua, json| {
+            let mut found = Membership::default();
+            for row in json["data"].as_array().into_iter().flatten() {
+                if !found.needs_more(row, group, membership_only) {
+                    break;
+                }
+            }
+            Ok(values(vec![pick(lua, found.result())?]))
+        }),
     ))
 }
 
@@ -712,7 +732,9 @@ mod store_queries;
 const METHODS: &[(&str, &str, Starter)] = &[
     ("Player", "IsInGroup", is_in_group),
     ("Player", "GetRankInGroup", rank_in_group),
+    ("Player", "GetRankInGroupAsync", rank_in_group),
     ("Player", "GetRoleInGroup", role_in_group),
+    ("Player", "GetRoleInGroupAsync", role_in_group),
     ("Players", "GetNameFromUserIdAsync", name_from_user_id),
     ("Players", "GetUserIdFromNameAsync", user_id_from_name),
     ("Players", "GetHumanoidDescriptionFromUserId", humanoid_description_from_user_id),

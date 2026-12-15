@@ -1442,6 +1442,36 @@ fn relationship_pages_keep_source_and_retry_missing_host_rows() {
 }
 
 #[test]
+fn late_public_roles_fill_group_summaries_without_replacing_earlier_roles() {
+    let mut initial = snapshot();
+    initial["client_api"]["groupRoles"]=json!({"4":{"data":[
+        {"group":{"id":21,"name":"Studio"},"isPrimary":true,
+         "roles":[{"id":1,"rank":99,"name":"Hidden","isPublic":false}]},
+        {"group":{"id":22,"name":"Club"},"role":{"id":4,"rank":1,"name":"First"}}
+    ],"nextPageCursor":"tail"}});
+    initial["client_api"]["groupRolePages"]=json!({"4":{"tail":{"data":[
+        {"group":{"id":21},"roles":[{"id":2,"rank":1,"name":"Base","isBaseRole":true},
+                                     {"id":3,"rank":5,"name":"Artist"}]},
+        {"group":{"id":22},"role":{"id":5,"rank":7,"name":"Second"}}
+    ]}}});
+    let mut vm=Runtime::new(initial,32).unwrap();
+    run(&mut vm,r#"
+        local p=game.Players.LocalPlayer
+        local g=game:GetService("GroupService")
+        assert(p:IsInGroupAsync(21) and p:GetRankInGroupAsync(21)==5 and p:GetRoleInGroup(21)=="Artist")
+        assert(p:GetRoleInGroupAsync(21)=="Artist" and p:GetRankInGroup(21)==5)
+        assert(p:GetRoleInGroupAsync(99)=="Guest" and p:GetRankInGroupAsync(99)==0)
+        local list=g:GetGroupsAsync(4)
+        assert(#list==2 and list[1].Name=="Studio" and list[1].IsPrimary)
+        assert(list[1].Rank==5 and list[1].Role=="Artist")
+        assert(list[2].Role=="First" and p:GetRankInGroup(22)==1)
+        local r=g:GetRolesInGroupAsync(4,21)
+        assert(r.IsMember and #r.Roles==1 and r.Roles[1].Name=="Artist")
+        assert(#g:GetRolesInGroupAsync(4,22).Roles==2)
+    "#);
+}
+
+#[test]
 fn paged_group_membership_is_user_scoped_and_retries_incomplete_lists() {
     let mut vm=Runtime::new(snapshot(),32).unwrap();
     let mut data=json!({
