@@ -1459,6 +1459,7 @@ pub(super) fn advance(
     }
     // Bound the work for a ball trapped between simultaneous contacts.
     let initially_straight = dot3(body.ang_vel, body.ang_vel) <= 1e-16;
+    let mut pivot_motion = None;
     let mut last_remaining = remaining;
     let mut stalls = 0;
     // Opposite supports at the same position leave no room for a
@@ -1599,7 +1600,17 @@ pub(super) fn advance(
                 spin::waypoint(body, end - remaining);
             }
         }
+        let sliding = body.lin_vel[0] != 0. || body.lin_vel[2] != 0.;
         if vertical_box_support(ctx, body, colliders, surfaces, (struck, index, face), &ties) {
+            if sliding {
+                // As in the axis solver, sweep the remaining horizontal
+                // travel now and integrate the new tilt on the next step.
+                // A straight downward recast would hit the same support.
+                pivot_motion = Some((body.lin_vel[1], body.ang_vel));
+                body.lin_vel[1] = 0.;
+                body.ang_vel = [0.; 3];
+                continue;
+            }
             // The pivot, not the center, has zero normal speed. Don't
             // cancel the center's descent by recasting the same face.
             break;
@@ -1628,6 +1639,10 @@ pub(super) fn advance(
         if body.shape == 1 && face.area == 0. && inward < -1e-6 && restitution == 0. {
             break;
         }
+    }
+    if let Some((descent, tilt)) = pivot_motion {
+        body.lin_vel[1] += descent;
+        body.ang_vel = add3(body.ang_vel, tilt);
     }
     // Include time spent spinning in place after linear motion stops.
     if let Some(frame) = summaries {
@@ -1726,6 +1741,11 @@ pub(super) fn box_support(
     }
     let boundary = convex_boundary(points);
     if boundary.len() < 4 { return false; }
+    let travel = [body.lin_vel[0], 0., body.lin_vel[2]];
+    if travel != [0.; 3] {
+        if mixed || body.compound() { return false; }
+        return sliding_ledge(body, &boundary, travel, height, load, friction.unwrap_or_default());
+    }
     // With the center supported there is no tangential impulse, even
     // if the feet have different friction coefficients.
     if boundary.windows(2).all(|pair| cross3(pair[0], pair[1])[1] <= 0.) {
@@ -1737,15 +1757,56 @@ pub(super) fn box_support(
     solve_ledge(body, [0.; 3], Some(&boundary), load, friction.unwrap_or_default(), height)
 }
 
+// Resolve an outward slide perpendicular to a supporting edge. The
+// center can descend while the point on the edge stays at floor height.
+fn sliding_ledge(
+    body: &mut SimulatedAssembly, boundary: &[[f64; 3]], travel: [f64; 3],
+    h: f64, load: f64, mu: f64,
+) -> bool {
+    let speed = len3(travel);
+    if speed < 1e-8 { return false; }
+    let dir = scale3(travel, 1. / speed);
+    let local = mul_mat_vec(&transpose_mat(&body.rot), dir);
+    let Some(axis) = local.iter().position(|s| s.abs() > 1. - 1e-7) else { return false };
+    let width = body.half_size[axis];
+    let inertia = (width*width + h*h) / 3.;
+    for pair in boundary.windows(2) {
+        let a = pair[0];
+        let edge = sub3(pair[1], a);
+        if cross3(a, pair[1])[1] <= 0. || dot3(edge, dir).abs() > 1e-6 * len3(edge) {
+            continue;
+        }
+        let d = -dot3(a, dir);
+        let along = -dot3(a, edge);
+        if d <= 1e-8 || along < -1e-8 || along > dot3(edge, edge) + 1e-8 { continue; }
+        // I*w=d*N+h*drag, N=load-d*w. Sticking requires
+        // drag=speed-h*w; sliding saturates either side of the cone.
+        let stick = (d*load + h*speed) / (inertia + d*d + h*h);
+        let limit = |f: f64| {
+            let arm = (d + h*f).max(0.);
+            load * arm / (inertia + d*arm)
+        };
+        let rate = stick.clamp(limit(-mu), limit(mu));
+        let normal = (load - d*rate).max(0.);
+        let drag = (speed - h*rate).clamp(-mu*normal, mu*normal);
+        body.lin_vel = scale3(dir, speed - drag);
+        body.lin_vel[1] = -d*rate;
+        body.ang_vel = scale3(cross3([0., 1., 0.], dir), rate);
+        return true;
+    }
+    false
+}
+
 fn vertical_box_support(
     ctx: &world::WorldRef, body: &mut SimulatedAssembly, colliders: Colliders<'_>,
     surfaces: &[SurfaceProps], first: Patch, ties: &[Patch],
 ) -> bool {
-    let [vx, vy, vz] = body.lin_vel;
-    if vy >= 0. || vx != 0. || vz != 0. || body.ang_vel != [0.; 3]
+    let vy = body.lin_vel[1];
+    if vy >= 0. || body.ang_vel != [0.; 3]
         || first.2.area <= 0. || first.2.normal[1] < 1. - 1e-12
     { return false; }
     let resolved = if body.compound() {
+        if body.lin_vel[0] != 0. || body.lin_vel[2] != 0. { return false; }
         // Swept contacts number colliding solids, not all welded members.
         let members: Vec<_> = body.members.iter().enumerate()
             .filter_map(|(i, m)| m.can_collide.then_some(i)).collect();

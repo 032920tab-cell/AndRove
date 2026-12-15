@@ -105,6 +105,51 @@ fn welded_load_tips_about_the_support_independent_of_root() {
 }
 
 #[test]
+fn sliding_box_keeps_momentum_and_tips_at_the_ledge() {
+    run(r#"
+        workspace.Gravity=120
+        local floor=body(0)
+        floor.Anchored,floor.CanCollide=true,true
+        floor.Size=v(10,2,10)
+        for _,angle in {0,.63} do
+            local rot=CFrame.Angles(0,angle,0)
+            floor.CFrame=rot*CFrame.new(-5.5,48,0)
+            for _,case in {{3,0},{3,.15},{3,1},{.1,.1},{.1,1}} do
+                local speed,mu=case[1],case[2]
+                local props=PhysicalProperties.new(1,mu,0)
+                floor.CustomPhysicalProperties=props
+                local box=body(0)
+                box.CFrame=rot*CFrame.new(0,50,0)
+                box.CanCollide=true
+                box.CustomPhysicalProperties=props
+                box.AssemblyLinearVelocity=rot*v(speed,0,0)
+                workspace:StepPhysics(1/60,{box})
+                -- Check impulse balance and friction against the final
+                -- velocity at the edge, not the velocity at the center.
+                local u=rot:VectorToObjectSpace(box.AssemblyLinearVelocity)
+                local n=2+u.Y
+                local drag=speed-u.X
+                local w=(.5*n+drag)/(2/3)
+                assert(n>0 and w>0 and math.abs(drag)<=mu*n+.001)
+                local slip=u.X-w
+                if math.abs(slip)>.001 then
+                    assert(math.abs(drag-math.sign(slip)*mu*n)<.001,"slip limit")
+                end
+                near(box.AssemblyAngularVelocity,rot*v(0,0,-w),"moving spin")
+                near(box.AssemblyLinearVelocity,rot*v(u.X,-.5*w,0),"moving velocity")
+                assert((rot:VectorToObjectSpace(box.Position)).X>u.X/65,"lost travel")
+                if speed==3 and mu==0 then
+                    for _=1,15 do workspace:StepPhysics(1/60,{box}) end
+                    local pos=rot:VectorToObjectSpace(box.Position)
+                    assert(pos.X>.7 and pos.Y<49.8,"stalled at edge "..tostring(pos))
+                end
+                box:Destroy()
+            end
+        end
+    "#);
+}
+
+#[test]
 fn ledge_response_is_independent_of_which_box_face_is_down() {
     run(r#"
         workspace.Gravity=120
