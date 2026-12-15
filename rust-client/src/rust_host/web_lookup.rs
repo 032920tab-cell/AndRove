@@ -519,13 +519,20 @@ fn user_infos(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Re
 
 fn name_from_user_id(lua: &Lua, ctx: &WorldRef, players: &str, args: MultiValue) -> mlua::Result<Start> {
     let user = integer(&args, 0, "GetNameFromUserIdAsync", "userId")?;
-    if let Some(username) = super::client_data::username(lua, ctx, players, user) {
+    if let Some(username) = super::client_data::username(lua, ctx, players, user)? {
         return Ok(Start::Ready(values(vec![Value::String(lua.create_string(username)?)])));
     }
+    let weak = Rc::downgrade(ctx);
+    let players = players.to_owned();
     Ok(Start::Fetch(
         Request::Get(format!("https://users.roblox.com/v1/users/{user}")),
-        Rc::new(|lua, json| {
-            let name = json.get("name").and_then(Json::as_str).ok_or_else(|| err("user not found"))?;
+        Rc::new(move |lua, json| {
+            let ctx = weak.upgrade().ok_or_else(|| err("world was released"))?;
+            let current = super::client_data::username(lua, &ctx, &players, user)?;
+            let name = current.as_deref().or_else(|| {
+                json.get("name")?.as_str().filter(|n| !n.is_empty() && n.len() <= 64
+                    && json["id"].as_i64() == Some(user))
+            }).ok_or_else(|| err("user not found"))?;
             Ok(values(vec![Value::String(lua.create_string(name)?)]))
         }),
     ))
@@ -539,17 +546,22 @@ fn user_id_from_name(lua: &Lua, ctx: &WorldRef, players: &str, args: MultiValue)
     if name.is_empty() || name.len() > 64 {
         return Err(err("GetUserIdFromNameAsync: invalid user name"));
     }
-    if let Some(id) = super::client_data::user_id(lua, ctx, players, &name) {
+    if let Some(id) = super::client_data::user_id(lua, ctx, players, &name)? {
         return Ok(Start::Ready(values(vec![Value::Integer(id)])));
     }
     let body = serde_json::json!({"usernames": [name], "excludeBannedUsers": true}).to_string();
+    let weak = Rc::downgrade(ctx);
+    let players = players.to_owned();
     Ok(Start::Fetch(
         Request::PostJson("https://users.roblox.com/v1/usernames/users".into(), body),
-        Rc::new(|_, json| {
-            let id = json
-                .pointer("/data/0/id")
-                .and_then(Json::as_i64)
-                .ok_or_else(|| err("user not found"))?;
+        Rc::new(move |lua, json| {
+            let ctx = weak.upgrade().ok_or_else(|| err("world was released"))?;
+            let id = super::client_data::user_id(lua, &ctx, &players, &name)?.or_else(|| {
+                let [row] = json["data"].as_array()?.as_slice() else { return None };
+                let requested = row.get("requestedUsername").unwrap_or(&row["name"]);
+                if !requested.as_str()?.eq_ignore_ascii_case(&name) { return None; }
+                row["id"].as_i64().filter(|id| *id > 0)
+            }).ok_or_else(|| err("user not found"))?;
             Ok(values(vec![Value::Integer(id)]))
         }),
     ))

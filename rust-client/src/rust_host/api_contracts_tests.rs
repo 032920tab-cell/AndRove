@@ -427,6 +427,68 @@ fn recorder_capture_and_media_pin_contracts() -> Result<()> {
 }
 
 #[test]
+fn individual_user_lookups_respect_masks_and_pending_host_updates() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::{Arc, Mutex};
+    #[derive(Default)]
+    struct Users(Mutex<Vec<String>>);
+    impl Fetch for Users {
+        fn fetch(&self, req: &Request) -> std::result::Result<serde_json::Value, String> {
+            match req {
+                Request::Get(url) => {
+                    let id = url.rsplit('/').next().unwrap().parse::<i64>().unwrap();
+                    self.0.lock().unwrap().push(id.to_string());
+                    Ok(json!({"id":id,"name":"Old"}))
+                }
+                Request::PostJson(_, body) => {
+                    let query: serde_json::Value = serde_json::from_str(body).unwrap();
+                    let name = query["usernames"][0].as_str().unwrap();
+                    self.0.lock().unwrap().push(name.to_owned());
+                    Ok(json!({"data":[{"id":77,"requestedUsername":name}]}))
+                }
+                _ => Err("unexpected request".into()),
+            }
+        }
+    }
+    let (lua,w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    let mock = Arc::new(Users::default());
+    set_fetch(&lua, mock.clone());
+    w.borrow_mut().snapshot["client_api"] = json!({
+        "userInfo":{"11":null, "12":{"Id":99,"Username":"Wrong"}},
+        "userIds":{"masked":null}
+    });
+    lua.load(r#"
+        results={}
+        local p=game.Players
+        for _,key in {11,12,13,14,15,"Masked","Updated","Hidden","Public"} do
+            task.spawn(function()
+                local f=if type(key)=="number" then p.GetNameFromUserIdAsync else p.GetUserIdFromNameAsync
+                local ok,v=pcall(f,p,key)
+                results[key]=ok and v or false
+            end)
+        end
+    "#).exec()?;
+    w.borrow_mut().snapshot.patch_client_data(serde_json::Map::from_iter([
+        ("userInfo".into(),json!({"13":{"Username":"New"},"14":null})),
+        ("userIds".into(),json!({"updated":42,"hidden":null})),
+    ]));
+    for _ in 0..400 {
+        tick(&lua,&s);
+        if lua.load("local n=0 for _ in results do n+=1 end return n==9").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let mut requests = mock.0.lock().unwrap().clone();
+    requests.sort();
+    assert_eq!(requests, ["13","14","15","Hidden","Public","Updated"]);
+    lua.load(r#"
+        assert(results[11]==false and results[12]==false and results.Masked==false)
+        assert(results[13]=="New" and results[14]==false and results[15]=="Old")
+        assert(results.Updated==42 and results.Hidden==false and results.Public==77)
+    "#).exec()
+}
+
+#[test]
 fn pending_profile_batch_obeys_new_host_masks_and_omits_absent_rows() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::{Arc, Mutex, mpsc};

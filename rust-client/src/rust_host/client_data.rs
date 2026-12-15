@@ -657,14 +657,16 @@ pub(super) fn username(
     ctx: &super::world::WorldRef,
     players: &str,
     uid: i64,
-) -> Option<String> {
+) -> mlua::Result<Option<String>> {
     if uid <= 0 {
-        return None;
+        return Err(mlua::Error::runtime("user not found"));
     }
     if let Some(row) = keyed_record(lua, ctx, "userInfo", &uid.to_string()) {
-        return Some(profile_names(&row, uid)?.0.to_owned());
+        return profile_names(&row, uid)
+            .map(|(name, _)| Some(name.to_owned()))
+            .ok_or_else(|| mlua::Error::runtime("user not found"));
     }
-    roster_entry(ctx, players, Some(uid), None).map(|(_, name)| name)
+    Ok(roster_entry(ctx, players, Some(uid), None).map(|(_, name)| name))
 }
 
 pub(super) fn user_id(
@@ -672,10 +674,11 @@ pub(super) fn user_id(
     ctx: &super::world::WorldRef,
     players: &str,
     name: &str,
-) -> Option<i64> {
+) -> mlua::Result<Option<i64>> {
+    let missing = || mlua::Error::runtime("user not found");
     let key = name.to_ascii_lowercase();
     if let Some(record) = keyed_record(lua, ctx, "userIds", &key) {
-        return record.as_i64().filter(|id| *id > 0);
+        return record.as_i64().filter(|id| *id > 0).map(Some).ok_or_else(missing);
     }
     let world = ctx.borrow();
     let snapshot = &world.snapshot;
@@ -683,16 +686,18 @@ pub(super) fn user_id(
         .profile_index
         .lookup(&snapshot["client_api"]["userInfo"], &key)
     {
-        return (id > 0).then_some(id);
+        return (id > 0).then_some(Some(id)).ok_or_else(missing);
     }
     drop(world);
-    let (uid, _) = roster_entry(ctx, players, None, Some(name))?;
+    let Some((uid, _)) = roster_entry(ctx, players, None, Some(name)) else {
+        return Ok(None);
+    };
     if let Some(row) = keyed_record(lua, ctx, "userInfo", &uid.to_string()) {
-        if !profile_names(&row, uid)?.0.eq_ignore_ascii_case(name) {
-            return None;
+        if !profile_names(&row, uid).is_some_and(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            return Err(missing());
         }
     }
-    Some(uid)
+    Ok(Some(uid))
 }
 
 impl Runtime {
