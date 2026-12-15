@@ -445,6 +445,12 @@ fn rebuild(
             "Motor6D"
         };
         let old = named_child_of_class(ctx, &to.id, name, class);
+        let parent_swap = swap.filter(|s| from.id == s.new);
+        let child_swap = swap.filter(|s| to.id == s.new);
+        let connects = |joint: &str, parent: &str, child: &str| {
+            crate::rust_host::joint_graph::pending_endpoints(&ctx.borrow(), joint, "", &Json::Null)
+                .is_some_and(|[p, c]| p == parent && c == child)
+        };
         // A rollout change can switch the joint class on a later rebuild.
         // Leave authored joints and repurposed endpoints alone.
         let other = if upgraded { "Motor6D" } else { "AnimationConstraint" };
@@ -458,6 +464,11 @@ fn rebuild(
                 world::get_property(ctx, id, key).ok().and_then(|v| world::ref_id(&v))
                     .as_deref() == Some(target)
             };
+            if let Some(s) = parent_swap {
+                if connects(id, &s.old, &to.id) {
+                    return true;
+                }
+            }
             if upgraded {
                 points_to("Part0", &from.id) && points_to("Part1", &to.id)
             } else {
@@ -465,7 +476,15 @@ fn rebuild(
             }
         });
         let mut pose = compose(targets[link.parent].as_ref().unwrap(), &a.frame);
-        let transform = old.as_ref().or(replaced.as_ref())
+        // A fresh replacement has no joint of its own. Preserve the animation
+        // offset, but use the new part's sockets for the bind pose.
+        let source = child_swap.and_then(|s| {
+            [class, other].into_iter().find_map(|kind| {
+                named_child_of_class(ctx, &s.old, name, kind)
+                    .filter(|id| connects(id, &from.id, &s.old))
+            })
+        });
+        let transform = old.as_ref().or(replaced.as_ref()).or(source.as_ref())
             .map(|j| read_cframe_or_identity(ctx, j, "Transform"));
         if let Some(transform) = &transform {
             pose = compose(&pose, transform);

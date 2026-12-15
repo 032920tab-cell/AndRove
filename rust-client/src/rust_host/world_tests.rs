@@ -291,6 +291,55 @@ fn humanoid_rig_replace_relinks_neighbors_scales_and_rejects_invalid_swaps() -> 
 }
 
 #[test]
+fn animated_torso_swap_keeps_pose_and_retargets_generated_neck() -> mlua::Result<()> {
+    for (before, after) in [(1,1), (2,2), (1,2), (2,1)] {
+        let lua = Lua::new();
+        let world = fixture();
+        super::install_bindings(&lua, &world)?;
+        let starter = super::world::ensure_client_service(&lua, &world, "StarterPlayer")?;
+        let id = instance_id(&starter).unwrap();
+        let rollout = |v: i32| set_property(&lua, &world, &id, "AvatarJointUpgrade",
+            json!({"$enum":{"type":"RolloutState","value":v}}));
+        rollout(before)?;
+        lua.load(r#"
+            rig=Instance.new("Model",workspace)
+            h=Instance.new("Humanoid",rig)
+            h.RigType,h.AutomaticScalingEnabled=Enum.HumanoidRigType.R15,false
+            function part(name,parent,...)
+                local p=Instance.new("Part",parent)
+                p.Name=name
+                for _,socket in {...} do
+                    Instance.new("Attachment",p).Name=socket.."RigAttachment"
+                end
+                return p
+            end
+            root=part("HumanoidRootPart",rig,"Root")
+            torso=part("UpperTorso",rig,"Root","Neck")
+            head=part("Head",rig,"Neck")
+            h:BuildRigFromAttachments()
+            torso.Root.Transform=CFrame.new(0,1,0)*CFrame.Angles(0,0.5,0)
+            head.Neck.Transform=CFrame.new(0,2,0)
+            h:BuildRigFromAttachments()
+            pose,headPose=torso.CFrame,head.CFrame
+            oldNeck=head.Neck
+        "#).exec()?;
+        rollout(after)?;
+        lua.globals().set("expected", if after==1 {"Motor6D"} else {"AnimationConstraint"})?;
+        lua.load(r#"
+            local next=part("UpperTorso",nil,"Root","Neck")
+            assert(h:ReplaceBodyPartR15(Enum.BodyPartR15.UpperTorso,next))
+            assert(next.Root.Transform==torso.Root.Transform,"torso transform lost")
+            assert(next.CFrame==pose and head.CFrame==headPose,"pose changed")
+            assert(head.Neck.ClassName==expected and head.Neck.Part0==next,"neck still points to old torso")
+            assert(head.Neck.Transform==CFrame.new(0,2,0))
+            assert(oldNeck==head.Neck or oldNeck.Parent==nil)
+            assert(h.Health>0 and torso.Parent==nil and torso.Root.Parent==torso)
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn humanoid_rig_binds_named_joint_once_and_replaces_a_root() -> mlua::Result<()> {
     let lua = Lua::new();
     let world = fixture();
