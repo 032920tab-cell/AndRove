@@ -82,6 +82,8 @@ mod velocity;
 mod buoyancy_sensor;
 #[path = "physics_part_sensor.rs"]
 mod part_sensor;
+#[path = "physics_controller.rs"]
+mod controller;
 #[path = "physics_water.rs"]
 mod physics_water;
 #[path = "physics_air.rs"]
@@ -806,6 +808,7 @@ enum ScanRole {
 fn scan_role(class: &str) -> ScanRole {
     match class {
         "Humanoid" => ScanRole::Humanoid,
+        "ControllerManager" => ScanRole::Control("ControllerManager"),
         "Terrain" => ScanRole::Terrain,
         "Model" => ScanRole::Model,
         "NoCollisionConstraint" => ScanRole::Control("NoCollisionConstraint"),
@@ -965,6 +968,7 @@ pub(crate) fn install_world(ctx: &world::WorldRef) {
         world::register_method(ctx, "BasePart", "BindToCollisionSummaries", summaries::bind);
         buoyancy_sensor::install(ctx);
         part_sensor::install(ctx);
+        controller::install(ctx);
         position::install(ctx);
         loads::install(ctx);
         air::install(ctx);
@@ -1826,6 +1830,16 @@ fn harvest_activity(
     observe_commands(ctx, state, excluded);
 
     // 2. Check cached mover/constraint instances (`NodeMap::class_ids_any` is cached!).
+    for manager in ctx.borrow().nodes.class_ids_unordered(&["ControllerManager"]) {
+        if !controller::local(ctx, &manager) || joint_graph::world_root(ctx, &manager).as_deref() != Some(workspace_id) {
+            continue;
+        }
+        if let Some(part) = read_ref(ctx, &manager, "RootPart").filter(|p|
+            excluded_root != Some(p.as_str()) && read_ref(ctx, &manager, "ActiveController").is_some())
+        {
+            state.active_roots.insert(part);
+        }
+    }
     let mover_ids = ctx.borrow().nodes.class_ids_unordered(MOVER_CLASSES);
     for mover_id in mover_ids {
         if let Some(part_id) = active_mover_target_part(ctx, &mover_id, workspace_id) {
@@ -2803,6 +2817,7 @@ struct SimulatedAssembly {
     was_grounded: bool,
     humanoid_flying: bool,
     humanoid_physics_state: bool,
+    controller_driven: bool,
     humanoid_walk_vel: Option<[f64; 2]>,
     walk: Option<Box<physics_walk::Walk>>,
     horizontal_drive: bool,
@@ -2913,6 +2928,7 @@ fn run_simulation(
 
     // Index active movers, mechanical constraints, and NoCollisionConstraints.
     let mut movers_by_part: HashMap<String, Vec<MoverSpec>> = HashMap::new();
+    let mut controllers = Vec::new();
     let mut has_drives = false;
     let mut drive_references = 0;
     let mut joints = Vec::new();
@@ -2923,6 +2939,17 @@ fn run_simulation(
 
     for (id, cls) in &scan.controls {
         let cls = *cls;
+        if cls == "ControllerManager" {
+            if explicit_call || controller::local(ctx, id) {
+                if let Some(drive) = controller::Drive::read(lua, ctx, id)? {
+                    if excluded_root != Some(drive.root.as_str()) && root_set.contains_key(drive.root.as_str()) {
+                        mech_woken_parts.insert(drive.root.clone());
+                        controllers.push(drive);
+                    }
+                }
+            }
+            continue;
+        }
         // Explicit steps integrate the requested snapshot bodies, including
         // their unedited controls. Automatic steps leave remote controls
         // passive. NoCollisionConstraint filters apply in either mode.
@@ -3558,6 +3585,7 @@ fn run_simulation(
             was_grounded,
             humanoid_flying,
             humanoid_physics_state,
+            controller_driven: false,
             humanoid_walk_vel,
             walk,
             horizontal_drive: false,
@@ -3615,7 +3643,7 @@ fn run_simulation(
     // Build mechanical constraint specs bound to simulated assemblies / static endpoints.
     let mut mech_constraints = Vec::<MechanicalConstraintSpec>::new();
     let mut member_lookup = MemberLookup::default();
-    if !joints.is_empty() || drive_references > 3 || !goal_parts.is_empty() {
+    if !joints.is_empty() || drive_references > 3 || !goal_parts.is_empty() || !controllers.is_empty() {
         member_lookup.reserve(assemblies.len());
         for (asm_idx, asm) in assemblies.iter().enumerate() {
             for (index, member) in asm.parts().enumerate() {
@@ -3642,6 +3670,17 @@ fn run_simulation(
         if let Some(walk) = &mut assemblies[walker].walk {
             walk.destination = None;
             moving_goals.push((walker, target, offset, start));
+        }
+    }
+    let mut bound_controllers = Vec::with_capacity(controllers.len());
+    for drive in controllers {
+        if let Some(&(index, _)) = member_lookup.get(drive.root.as_str()) {
+            let body = &mut assemblies[index];
+            body.controller_driven = true;
+            body.walk = None;
+            body.humanoid_walk_vel = None;
+            body.ensure_inertia(ctx);
+            bound_controllers.push((index, drive));
         }
     }
     drop(member_lookup);
@@ -3748,6 +3787,9 @@ fn run_simulation(
         }
         if let Some(water) = &mut water {
             water.step(ctx, &mut assemblies, gravity, h);
+        }
+        for (index, drive) in &bound_controllers {
+            drive.apply(&mut assemblies[*index], h);
         }
         for &(walker, _, _, point) in &moving_goals {
             let rider = &mut assemblies[walker];
@@ -4004,6 +4046,7 @@ fn run_simulation(
             + asm.ang_vel[2] * asm.ang_vel[2];
         let afloat = water.as_ref().and_then(|w| w.support(asm_idx));
         let awake = !asm.movers.is_empty()
+            || asm.controller_driven
             // Opposing contacts in a tight gap can cancel. Only the net
             // displacement can bring a new sleeper into the next sweep.
             || (!explicit_call && asm.shifted_by_contact

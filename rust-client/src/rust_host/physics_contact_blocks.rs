@@ -147,6 +147,7 @@ mod tests {
             was_grounded: false,
             humanoid_flying: false,
             humanoid_physics_state: false,
+            controller_driven: false,
             humanoid_walk_vel: None,
             walk: None,
             horizontal_drive: false,

@@ -90,7 +90,7 @@ fn probe(ctx: &world::WorldRef, id: &str) -> mlua::Result<Option<Hit>> {
 #[derive(Default)]
 struct Last(RefCell<Option<(u64, u64, Arc<str>)>>);
 
-fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
+pub(super) fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
     {
         let w = ctx.borrow();
         if lua.app_data_ref::<Last>().is_some_and(|last| {
