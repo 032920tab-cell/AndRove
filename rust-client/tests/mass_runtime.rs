@@ -203,6 +203,33 @@ fn received_primitives_derive_mass_and_follow_received_size_and_density() {
     }
 }
 #[test]
+fn mesh_centroid_offsets_shift_welded_inertia_and_impulses() {
+    for shared in [false, true] {
+        let mut mesh = part("q", 4.);
+        mesh["class_name"] = json!("MeshPart");
+        mesh["properties"]["InitialSize"] = json!({"$vector3":[2,2,2]});
+        mesh["properties"]["UnscaledVolume"] = json!(8.);
+        mesh["properties"]["UnscaledCofm"] = json!({"$vector3":[0.5,0,0]});
+        let mut p = part("p", 0.);
+        p["properties"]["RootPriority"] = json!(10);
+        let mut h = Harness::new(shared, vec![
+            p, mesh,
+            json!({"id":"j","class_name":"WeldConstraint","name":"j","parent":"ws","properties":{"Enabled":true,"Part0":{"$ref":"p"},"Part1":{"$ref":"q"}}}),
+        ]);
+        assert_eq!(h.run(r#"
+            local p=workspace.p
+            assert(math.abs(p.AssemblyCenterOfMass.X-2.25)<.001)
+            local torque=p:AngularAccelerationToTorque(Vector3.yAxis)
+            -- Each cube contributes 16/3 about its own center and 8*2.25^2 about the weld.
+            local expected=32/3+81
+            assert(math.abs(torque.Y-expected)<.001,tostring(torque))
+            p:ApplyAngularImpulse(Vector3.yAxis*expected)
+            return math.round(p.AssemblyAngularVelocity.Y*100)
+        "#), json!([100.]));
+    }
+}
+
+#[test]
 fn welded_mass_only_needs_root_ranking_when_every_part_is_massless() {
     for shared in [false, true] {
         let mut p = part("p", 0.);

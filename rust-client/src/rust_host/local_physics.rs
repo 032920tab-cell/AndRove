@@ -3438,7 +3438,8 @@ fn run_simulation(
                 .get(root_part)
                 .is_some_and(|ms| ms.iter().any(MoverSpec::needs_inertia))
             || (ang_vel != [0.; 3] && root_shape != 0
-                && !(root_shape == 1 && root_size[0] == root_size[1] && root_size[1] == root_size[2]));
+                && !(root_shape == 1 && root_size[0] == root_size[1] && root_size[1] == root_size[2]
+                    && !geometry::assembly_inertia::is_mesh(ctx, root_part)));
         let mut inertia = need_inertia.then(geometry::assembly_inertia::Accumulator::default);
         let mut combined_movers = Vec::new();
         let mut members = if count > 1 {
@@ -3491,7 +3492,7 @@ fn run_simulation(
                 if part_mass > 0. {
                     if let Some(acc) = &mut inertia {
                         let shape = geometry::part_mass_properties::shape(ctx, m).unwrap_or(1);
-                        if acc.add(part_mass, m_size, shape, rel_pos, rel_rot).is_err() {
+                        if acc.add((ctx, m), part_mass, m_size, shape, rel_pos, rel_rot).is_err() {
                             inertia = None;
                         }
                     }
@@ -9197,6 +9198,29 @@ mod tests {
                 assert((target.CFrame.RightVector-expected).Magnitude<.0001,
                     i..": "..tostring(target.CFrame.RightVector).." vs "..tostring(expected))
             end
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn spinning_mesh_keeps_its_offset_center_stationary() {
+        let (lua, _ctx, _sched) = setup_world(vec![json!({
+            "id":"offset","name":"Offset","class_name":"MeshPart","parent":"ws",
+            "properties":{
+                "Size":{"$vector3":[2,2,2]},"InitialSize":{"$vector3":[2,2,2]},
+                "UnscaledVolume":8,"UnscaledCofm":{"$vector3":[0.5,0,0]},
+                "Anchored":false,"CanCollide":false,"Massless":false,
+                "CFrame":{"$cframe":{"position":[0,20,0],"rotation":[1,0,0,0,1,0,0,0,1]}}
+            }
+        })]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local p=workspace.Offset
+            p.AssemblyAngularVelocity=Vector3.yAxis*3
+            local center=p.AssemblyCenterOfMass
+            assert(math.abs(center.X-.5)<.001)
+            workspace:StepPhysics(.5,{p})
+            assert(math.abs(p.CFrame.RightVector.Z)>.9,tostring(p.CFrame))
+            assert((p.AssemblyCenterOfMass-center).Magnitude<.001,tostring(p.AssemblyCenterOfMass))
         "#).exec().unwrap();
     }
 

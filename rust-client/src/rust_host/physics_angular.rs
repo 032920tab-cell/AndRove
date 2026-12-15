@@ -285,7 +285,7 @@ impl SimulatedAssembly {
         let mut acc = assembly_inertia::Accumulator::default();
         let size = scale3(self.half_size, 2.);
         if acc
-            .add(self.mass, size, shape, [0.; 3], IDENTITY_ROT)
+            .add((ctx, &self.root_id), self.mass, size, shape, [0.; 3], IDENTITY_ROT)
             .is_ok()
         {
             self.inertia = acc.finish().ok().map(Box::new);

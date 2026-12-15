@@ -139,7 +139,7 @@ fn component_inertia(ctx: &WorldRef, id: &str, members: &[String], root: Option<
         {
             return Err(err("assembly inertia requires a finite CFrame"));
         }
-        combined.add(mass, size, shape, frame.position, frame.rotation)
+        combined.add((ctx, part), mass, size, shape, frame.position, frame.rotation)
     })?;
     Ok((combined.mass, combined.finish()?))
 }
@@ -158,16 +158,27 @@ pub(in crate::rust_host) struct Inertia {
     pub tensor: Matrix,
 }
 
+pub(in crate::rust_host) fn is_mesh(ctx: &WorldRef, id: &str) -> bool {
+    ctx.borrow().nodes.class_name(id)
+        .is_some_and(|class| matches!(part_class_info(class), PartClass::TriangleMesh))
+}
+
 impl Accumulator {
     pub(in crate::rust_host) fn add(
         &mut self,
+        (ctx, id): (&WorldRef, &str),
         mass: f64,
         size: [f64; 3],
         shape: i64,
         pos: [f64; 3],
         rot: [f64; 9],
     ) -> mlua::Result<()> {
-        let (local, c) = primitive(size, shape)?;
+        let (mut local, c) = primitive(size, shape)?;
+        // Mesh intrinsic covariance is still approximated by the size box.
+        // Use the actual scaled centroid for its parallel-axis contribution.
+        if shape == 1 && is_mesh(ctx, id) {
+            local = mass_local_center(ctx, id)?;
+        }
         let position = add3(pos, transform(rot, local));
         let rotated = rotate(c, rot);
         let next = self.mass + mass;

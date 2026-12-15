@@ -147,7 +147,7 @@ fn angular_velocity_delta_from_impulse(
             .and_then(|cf| read_frame(&cf).ok())
             .map(|f| (f.position, f.rotation))
             .unwrap_or(([0.0; 3], [1., 0., 0., 0., 1., 0., 0., 0., 1.]));
-        combined.add(mass, s, shape, pos, rot)?;
+        combined.add((ctx, part), mass, s, shape, pos, rot)?;
     }
     let Ok(inertia) = combined.finish() else {
         return Ok([0.; 3]);
