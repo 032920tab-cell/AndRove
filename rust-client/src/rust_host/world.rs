@@ -7839,6 +7839,10 @@ fn world_identity(ctx: &WorldRef) -> usize {
 }
 
 pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Result<()> {
+    destroy_with_journal(lua, ctx, root_id, true)
+}
+
+pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, journal: bool) -> mlua::Result<()> {
     if !ctx.borrow().nodes.is_live(root_id) {
         return Ok(());
     }
@@ -7865,7 +7869,7 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
     }
     let character_candidates = removes_model.then_some(seen);
     let wiring = super::audio_wiring::before_destroy(lua, ctx, &selected);
-    let actor_internal_revision = uses_actor_namespace(ctx);
+    let actor_internal_revision = journal && uses_actor_namespace(ctx);
     let base_revisions = if actor_internal_revision {
         let world = ctx.borrow();
         selected
@@ -7982,7 +7986,6 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
         w.material_history
             .record(material_before, after, false, sequence);
     }
-    let mut mutation = json!({"kind":"destroy","ids":selected});
     for id in &selected {
         ctx.borrow_mut().scale_state.remove(id);
     }
@@ -7995,10 +7998,13 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
         w.styling.remove(id);
         w.fingers.remove(id);
     }
-    if actor_internal_revision {
-        mutation["_base_local_revisions"] = Json::Object(base_revisions);
+    if journal {
+        let mut mutation = json!({"kind":"destroy","ids":selected});
+        if actor_internal_revision {
+            mutation["_base_local_revisions"] = Json::Object(base_revisions);
+        }
+        emit(ctx, "mutations", mutation);
     }
-    emit(ctx, "mutations", mutation);
     resolve_instance_handle_waiters(lua, ctx)?;
     super::movement::joint_pose_changed(lua, ctx, root_id, "Parent")?;
     for motion in splits {

@@ -890,6 +890,53 @@ fn single_collider_separates_physics_from_avatar_queries() -> Result<()> {
 }
 
 #[test]
+fn avatar_death_breaks_only_character_joints_when_enabled() -> Result<()> {
+    let (lua, ctx) = setup()?;
+    lua.load(r#"
+        function deathRig()
+            local model=Instance.new("Model",workspace)
+            local h=Instance.new("Humanoid",model)
+            local a,b=Instance.new("Part",model),Instance.new("Part",model)
+            local motor=Instance.new("Motor6D",a)
+            motor.Part0=a
+            motor.Part1=b
+            return h,motor
+        end
+        local h,j=deathRig()
+        local k,w=deathRig()
+        local stray=Instance.new("Humanoid",workspace)
+        stray.Health=0
+        assert(j.Parent and w.Parent,"workspace is not a character")
+        h:TakeDamage(100)
+        assert(j.Parent==nil and w.Parent~=nil,"break only dead character")
+        assert(h:GetState()==Enum.HumanoidStateType.Dead,"dead state")
+        k.BreakJointsOnDeath=false
+        k.Health=0
+        assert(w.Parent and k:GetState()==Enum.HumanoidStateType.Dead,"opt out")
+        local m,p=deathRig()
+        m:SetStateEnabled(Enum.HumanoidStateType.Dead,false)
+        m.Health=0
+        assert(p.Parent and m:GetState()~=Enum.HumanoidStateType.Dead,"disabled")
+        local n,q=deathRig()
+        n.EvaluateStateMachine=false
+        n.Health=0
+        assert(q.Parent,"manual state machine")
+        received,joint=deathRig()
+    "#).exec()?;
+    let id=super::world::instance_id(&lua.globals().get("received")?).unwrap();
+    let mutations=||ctx.borrow().effects["mutations"].as_array().unwrap().len();
+    let before=mutations();
+    super::world::apply_delta_with_lua(&lua,&ctx,&serde_json::json!({
+        "version":1,"sequence":2,"delta":true,"actions":[
+            {"sequence":2,"kind":"set","id":id,"fields":{"Health":0}}
+        ]
+    }),None)?;
+    lua.load("assert(joint.Parent==nil and received:GetState()==Enum.HumanoidStateType.Dead)").exec()?;
+    assert_eq!(mutations(),before);
+    Ok(())
+}
+
+#[test]
 fn avatar_death_collision_respects_rig_rules_and_manual_state_machines() -> Result<()> {
     let (lua, _w) = setup()?;
     let sched = scheduler_for(&lua)?;

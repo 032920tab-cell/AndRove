@@ -139,11 +139,37 @@ fn get_death_collision(
     Ok(MultiValue::from_vec(vec![Value::Boolean(value)]))
 }
 
-fn fire(lua: &Lua, ctx: &WorldRef, id: &str, health: f64, died: bool) -> mlua::Result<()> {
-    if died && world::get_property(ctx, id, "EvaluateStateMachine").ok() != Some(Json::Bool(false))
+fn fire(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    health: f64,
+    died: bool,
+    local: bool,
+) -> mlua::Result<()> {
+    if died
+        && ctx.borrow().nodes.is_live(id)
+        && world::get_property(ctx, id, "EvaluateStateMachine").ok() != Some(Json::Bool(false))
     {
+        let old = super::humanoid_state::observed(ctx, id)?.or(Some(8));
+        if old != Some(15) {
+            world::set_engine_property(ctx, id, "__HumanoidStateFeedback", json!(15), None)?;
+            if local {
+                super::humanoid_state::emit(lua, ctx, id, old, 15)?;
+            } else {
+                super::humanoid_state::notify(lua, ctx, id, old, 15)?;
+            }
+        }
         if let Some(rule) = DeathCollision::read(ctx, id) {
             rule.apply(lua, ctx)?;
+        }
+        if world::get_property(ctx, id, "BreakJointsOnDeath").ok() != Some(Json::Bool(false)) {
+            let parent = ctx.borrow().nodes.live_parent(id);
+            if let Some(model) =
+                parent.filter(|p| world::is_a(ctx, p, "Model") && !world::is_a(ctx, p, "Workspace"))
+            {
+                super::joint_graph::break_attached_joints(lua, ctx, &model, local)?;
+            }
         }
     }
     signals::fire(
@@ -239,7 +265,7 @@ fn set_humanoid_health(
                 row["_humanoid_died"] = json!(died);
             }
         }
-        fire(lua, ctx, id, next, died)?;
+        fire(lua, ctx, id, next, died, true)?;
     }
     Ok(true)
 }
@@ -345,7 +371,7 @@ pub(super) struct Receipt(HashMap<usize, (String, f64, bool)>);
 impl Receipt {
     pub(super) fn publish(&mut self, lua: &Lua, ctx: &WorldRef, index: usize) -> mlua::Result<()> {
         if let Some((id, health, died)) = self.0.remove(&index) {
-            fire(lua, ctx, &id, health, died)?;
+            fire(lua, ctx, &id, health, died, false)?;
         }
         Ok(())
     }

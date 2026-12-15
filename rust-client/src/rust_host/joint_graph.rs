@@ -1592,6 +1592,15 @@ pub(crate) fn break_joints(
     if !args.is_empty() {
         return Err(err("BreakJoints expects no arguments"));
     }
+    break_attached_joints(lua, ctx, id, true)
+}
+
+pub(super) fn break_attached_joints(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    journal: bool,
+) -> mlua::Result<MultiValue> {
     let is_part = world::is_a(ctx, id, "BasePart");
     let is_model = !is_part && world::is_a(ctx, id, "Model");
     if !is_part && !is_model {
@@ -1639,7 +1648,7 @@ pub(crate) fn break_joints(
     };
     if !to_destroy.is_empty() {
         for jid in &to_destroy {
-            world::destroy_instance(lua, ctx, jid)?;
+            world::destroy_with_journal(lua, ctx, jid, journal)?;
         }
         invalidate_cache(ctx);
         world::refresh_derived_properties(lua)?;

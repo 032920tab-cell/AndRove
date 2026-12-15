@@ -80,6 +80,16 @@ pub(super) fn emit(
     if old != Some(next) && evaluates(ctx, id) {
         super::client_replication::state(ctx, id, next);
     }
+    notify(lua, ctx, id, old, next)
+}
+
+pub(super) fn notify(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    old: Option<i32>,
+    next: i32,
+) -> mlua::Result<()> {
     let Some(old) = old.filter(|old| *old != next) else {
         return Ok(());
     };
