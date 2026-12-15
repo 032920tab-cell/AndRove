@@ -4162,6 +4162,55 @@ fn expanding_rope_ring_shares_tension_across_the_closing_link() {
 }
 
 #[test]
+fn redundant_anchored_ropes_share_one_impact_without_duplicate_rebound() {
+    run(r#"
+        p.Anchored = true
+        local q,b = body(5)
+        local function rope(x,y)
+            local j = Instance.new("RopeConstraint",workspace)
+            j.Attachment0,j.Attachment1 = x,y
+            j.Length,j.Restitution = 5,.5
+            return j
+        end
+        local first,second = rope(a,b),rope(b,a)
+        q.AssemblyLinearVelocity = v(6,0,0)
+        step()
+        near(q.AssemblyLinearVelocity,v(-3,0,0),"single rebound")
+        near(first:GetDebugAppliedForce(1),v(-2160,0,0),"first half")
+        near(second:GetDebugAppliedForce(0),v(-2160,0,0),"second half")
+        step()
+        near(first:GetDebugAppliedForce(1),Vector3.zero,"first released")
+        near(second:GetDebugAppliedForce(0),Vector3.zero,"second released")
+    "#)
+}
+
+#[test]
+fn parallel_winches_share_the_load_and_redistribute_a_capped_reaction() {
+    run(r#"
+        local q,b = body(5)
+        local function motor(x,y)
+            local j = Instance.new("RopeConstraint",workspace)
+            j.Attachment0,j.Attachment1 = x,y
+            j.Length,j.WinchTarget,j.WinchSpeed = 10,4,4
+            j.WinchEnabled,j.WinchForce = true,10000
+            return j
+        end
+        local left,right = motor(a,b),motor(b,a)
+        for _,limit in {10000,120} do
+            left.WinchForce = limit
+            p.Position,q.Position = v(0,50,0),v(5,50,0)
+            p.AssemblyLinearVelocity,q.AssemblyLinearVelocity = Vector3.zero,Vector3.zero
+            step()
+            near(p.AssemblyLinearVelocity,v(2,0,0),"first body")
+            near(q.AssemblyLinearVelocity,v(-2,0,0),"second body")
+            local share = math.min(480,limit)
+            near(left:GetDebugAppliedForce(0),v(share,0,0),"first motor")
+            near(right:GetDebugAppliedForce(1),v(960-share,0,0),"second motor")
+        end
+    "#)
+}
+
+#[test]
 fn closed_triangle_winch_respects_both_rods_and_conserves_momentum() {
     run(r#"
         local q,b = body(3)

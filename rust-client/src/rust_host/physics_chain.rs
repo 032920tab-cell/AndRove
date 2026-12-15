@@ -566,7 +566,8 @@ impl Chains {
                     readings,
                     h,
                     drive,
-                    Some(&mut self.matrix),
+                    &mut self.matrix,
+                    true,
                 )
             {
                 for &i in &self.selected {
@@ -604,7 +605,8 @@ impl Chains {
                         readings,
                         h,
                         drive,
-                        None,
+                        &mut self.matrix,
+                        false,
                     )
                 {
                     for &i in &path[..n] {
@@ -628,7 +630,8 @@ impl Chains {
         readings: &mut loads::Readings,
         h: f64,
         drive: bool,
-        mut matrix: Option<&mut BranchStorage>,
+        matrix: &mut BranchStorage,
+        network: bool,
     ) -> bool {
         rows.clear();
         let mut previous = [None; 2];
@@ -745,13 +748,26 @@ impl Chains {
                     active: !row.slack,
                 });
             }
-            let success = if let Some(storage) = matrix.as_deref_mut() {
-                solve_branch(path, joints, rows, work, storage, velocity)
+            let success = if network {
+                solve_branch(path, joints, rows, work, matrix, velocity)
             } else {
                 solve_stops(work)
             };
+            // Duplicate constraints can have a consistent right-hand side
+            // even when elimination encounters a zero pivot. Starting CG
+            // from zero shares identical rows equally, up to their caps.
             if !success {
-                return false;
+                if network && path.len() > 48 {
+                    return false;
+                }
+                for eq in work.iter_mut() {
+                    eq.value = 0.;
+                    eq.active = eq.lower != eq.upper;
+                }
+                matrix.motion.resize(bodies.len(), [[0.; 3]; 2]);
+                if !large_branch(path, joints, rows, work, matrix, velocity) {
+                    return false;
+                }
             }
             for (k, (eq, row)) in work.iter().zip(rows.iter_mut()).enumerate() {
                 if velocity {
@@ -761,7 +777,7 @@ impl Chains {
                     // A neighboring correction can release a distance stop.
                     // Keep it out of the velocity solve until contact.
                     if !eq.active {
-                        if matrix.is_some() {
+                        if network || !success {
                             row.slack = eq.pivot < -1e-10;
                             continue;
                         }
