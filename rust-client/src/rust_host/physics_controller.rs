@@ -489,9 +489,62 @@ impl Drive {
 
     pub(super) fn apply(&mut self, b: &mut SimulatedAssembly, member: usize, h: f64, gravity: f64) {
         let (pos, rot) = Self::frame(b, member);
+        match self.mode {
+            Mode::Swim { rates, torques } => self.swim_turn(b, &rot, h, rates, torques),
+            Mode::Air { torque, spin, .. } => self.turn_body(b, rot, h, torque, spin),
+            _ => self.turn_body(b, rot, h, self.torque, false),
+        }
+        // Drives target the selected part, but the integrator translates
+        // the center of mass. Solve in the part's average velocity frame
+        // so the correction still consumes the usual force budget.
+        let arm = sub3(pos, b.center());
+        let speed = len3(b.ang_vel);
+        if arm == [0.; 3] || speed <= 1e-8 {
+            self.translate(b, pos, h, gravity);
+            return;
+        }
+        let (end, omega) = physics_angular::FreeSpin::new(b, speed)
+            .and_then(|spin| spin.sample(h))
+            .map(|(r, w)| (mul_mat_vec(&r, mul_mat_vec(&transpose_mat(&b.rot), arm)), w))
+            .unwrap_or_else(|| {
+                let turn = axis_angle_matrix(scale3(b.ang_vel, speed.recip()), speed * h);
+                (mul_mat_vec(&turn, arm), b.ang_vel)
+            });
+        let drift = scale3(sub3(end, arm), h.recip());
+        let original = b.lin_vel;
+        let point = add3(original, drift);
+        b.lin_vel = point;
+        self.translate(b, pos, h, gravity);
+        if b.lin_vel == point && self.arc.is_none() {
+            b.lin_vel = original;
+            return;
+        }
+        let tangent = self.arc.take().map_or(b.lin_vel, |(_, v)| v);
+        b.lin_vel = sub3(b.lin_vel, drift);
+        let exit = sub3(tangent, cross3(omega, end));
+        // Converting the chord to a tangent must not introduce extra drive
+        // authority, especially along the free axis of an air controller.
+        let delta = sub3(exit, original);
+        let exit = match &self.mode {
+            Mode::Air { force, .. } => {
+                add3(original, bounded(plane(delta, self.up), force * h / b.mass))
+            }
+            Mode::Climb { force, .. } => add3(original, bounded(delta, force * h / b.mass)),
+            Mode::Ground { stand, traction, .. } => {
+                let cap = stand * h / b.mass;
+                let side = bounded(plane(delta, self.up), traction.coefficient * cap);
+                let lift = dot3(delta, self.up).clamp(0., cap);
+                add3(original, add3(side, scale3(self.up, lift)))
+            }
+            Mode::Swim { .. } => exit,
+        };
+        self.arc = Some((b.lin_vel, exit));
+    }
+
+    fn translate(&mut self, b: &mut SimulatedAssembly, pos: V, h: f64, gravity: f64) {
         let up = self.up;
         let desired = scale3(plane(self.input, up), self.speed);
-        let (turn_limit, keep_spin) = match self.mode {
+        match self.mode {
             Mode::Climb { contact, force } => {
                 let Some(Contact { normal, base, .. }) = contact else {
                     return;
@@ -499,24 +552,15 @@ impl Drive {
                 let target = add3(base, scale3(plane(self.input, normal), self.speed));
                 let change = bounded(sub3(target, b.lin_vel), force * h / b.mass);
                 b.lin_vel = add3(b.lin_vel, change);
-                (self.torque, false)
             }
-            Mode::Swim { rates, torques } => {
+            Mode::Swim { .. } => {
                 b.lin_vel = scale3(self.input, self.speed);
-                self.swim_turn(b, &rot, h, rates, torques);
-                return;
             }
-            Mode::Air {
-                force,
-                coast,
-                spin,
-                torque,
-            } => {
+            Mode::Air { force, coast, .. } => {
                 if !coast || desired != [0.; 3] {
                     let diff = sub3(desired, plane(b.lin_vel, up));
                     b.lin_vel = add3(b.lin_vel, bounded(diff, force * h / b.mass));
                 }
-                (torque, spin)
             }
             Mode::Ground {
                 contact,
@@ -526,7 +570,7 @@ impl Drive {
                 accel,
                 brake,
                 ref traction,
-            } => 'ground: {
+            } => {
                 let Some(Contact {
                     normal,
                     point,
@@ -547,7 +591,7 @@ impl Drive {
                 let approach = -dot3(relative, normal) / alignment;
                 let tolerance = 4. * f32::EPSILON as f64 * offset.max(1.);
                 if gap + approach * h < -tolerance {
-                    break 'ground (self.torque, false);
+                    return;
                 }
                 let time = if desired == [0.; 3] { brake } else { accel };
                 let limit = if time > 0. {
@@ -610,7 +654,7 @@ impl Drive {
                     let remaining = (grip - len3(change)).max(0.);
                     let speed = len3(v);
                     if remaining == 0. || speed == 0. {
-                        break 'ground (self.torque, false);
+                        return;
                     }
                     let max_turn = remaining / speed;
                     let angle = angle.clamp(-max_turn, max_turn);
@@ -623,9 +667,12 @@ impl Drive {
                     b.lin_vel = chord;
                     self.arc = Some((chord, tangent));
                 }
-                (self.torque, false)
             }
-        };
+        }
+    }
+
+    fn turn_body(&self, b: &mut SimulatedAssembly, rot: [f64; 9], h: f64, turn_limit: f64, keep_spin: bool) {
+        let up = self.up;
         let current_up = [rot[1], rot[4], rot[7]];
         let mut axis = cross3(current_up, up);
         let angle = len3(axis).atan2(dot3(current_up, up));
@@ -947,6 +994,57 @@ mod checks {
             assert(g.Active)
         "#)
     }
+    #[test]
+    fn offset_air_turn_respects_force_budget_and_free_vertical_motion() {
+        run(r#"
+            workspace.Gravity=0
+            local q=Instance.new("Part",workspace)
+            q.Position=p.Position+v(4,0,0)
+            local weld=Instance.new("WeldConstraint",p)
+            weld.Part0,weld.Part1=p,q
+            m.BaseTurnSpeed=10
+            m.FacingDirection=Vector3.xAxis
+            m.ActiveController=a
+            a.TurnMaxTorque=100000
+            a.MoveMaxForce=p.AssemblyMass*2
+            p.AssemblyLinearVelocity=v(0,3,0)
+            workspace:StepPhysics(.01)
+            local velocity=p.AssemblyLinearVelocity
+            assert(math.abs(velocity.Y-3)<.001,tostring(velocity))
+            assert((velocity-v(0,3,0)).Magnitude<=.0201,tostring(velocity))
+            assert(p.AssemblyAngularVelocity.Magnitude>1)
+        "#)
+    }
+
+    #[test]
+    fn turning_offset_controller_keeps_selected_root_on_its_path() {
+        for mode in ["GroundController", "SwimController"] {
+            run(&format!(r#"
+                local q=Instance.new("Part",workspace)
+                q.Size=p.Size
+                q.RootPriority=100
+                q.Position=p.Position+v(4,0,0)
+                local weld=Instance.new("WeldConstraint",p)
+                weld.Part0,weld.Part1=p,q
+                assert(p.AssemblyRootPart==q)
+                local drive=if "{mode}"=="GroundController" then g else Instance.new("SwimController",m)
+                m.ActiveController=drive
+                drive.MoveSpeedFactor=.5
+                m.BaseTurnSpeed=2
+                m.FacingDirection=Vector3.xAxis
+                m.MovingDirection=Vector3.zero
+                workspace:StepPhysics(.25)
+                assert((p.Position-v(0,3,0)).Magnitude<.002,tostring(p.Position))
+                assert(p:GetVelocityAtPosition(p.Position).Magnitude<.002,tostring(p.Velocity))
+                assert(math.abs(p.CFrame.LookVector.X-math.sin(.5))<.002)
+                m.MovingDirection=Vector3.xAxis
+                workspace:StepPhysics(.25)
+                assert((p.Position-v(1.5,3,0)).Magnitude<.002,tostring(p.Position))
+                assert((p:GetVelocityAtPosition(p.Position)-v(6,0,0)).Magnitude<.002,tostring(p.Velocity))
+            "#))
+        }
+    }
+
     #[test]
     fn manager_swim_uses_selected_weld_axes() {
         run(r#"
