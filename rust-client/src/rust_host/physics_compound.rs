@@ -46,6 +46,14 @@ pub(super) struct Shapes {
     pieces: Vec<Piece>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Landing {
+    pub bounds: Aabb3,
+    pub member: usize,
+    pub depth: f64,
+    pub time: f64,
+}
+
 struct Range {
     area: Aabb3,
     first: usize,
@@ -194,7 +202,7 @@ impl Shapes {
     pub(super) fn landing(
         &self, rider: &SimulatedAssembly, deck: &SimulatedAssembly, index: usize,
         ignore: &CollisionFilter,
-    ) -> Option<(Aabb3, usize, f64)> {
+    ) -> Option<Landing> {
         use crate::collision_world::{Collider, ShapeKind};
         let dy = rider.pos[1] - rider.step_start[1] - (deck.pos[1] - deck.step_start[1]);
         if dy >= -TOUCH_MARGIN { return None; }
@@ -218,16 +226,18 @@ impl Shapes {
             let Some(c) = Collider::new(kind, pose.position, pose.rotation, pose.size, false) else { continue };
             for (x,z) in std::iter::once((0.,0.)).chain(crate::humanoid_motion::floor_corners(half)) {
                 let offset = [x,0.,z];
-                let Some((_, n)) = c.raycast(add3(start, offset), dir, length) else { continue };
+                let Some((distance, n)) = c.raycast(add3(start, offset), dir, length) else { continue };
                 if n[1] < slope { continue; }
                 // The contact must still be under the rider at the endpoint.
                 let origin = [end[0]+x, start[1], end[2]+z];
                 let Some((t, normal)) = c.raycast(origin, [0.,-1.,0.], -delta[1]) else { continue };
                 let depth = -delta[1] - t;
-                if normal[1] >= slope && depth > 0. && best.is_none_or(|(_,_,d)| depth > d) {
+                let time = ((distance / length * -delta[1] - TOUCH_MARGIN) / -dy).clamp(0., 1.);
+                if normal[1] >= slope && depth > 0. && best.is_none_or(|old: Landing|
+                    time < old.time || (time == old.time && depth > old.depth)) {
                     let mut bounds = p.bounds;
                     bounds.max[1] = end[1] + depth;
-                    best = Some((bounds, p.index, depth));
+                    best = Some(Landing { bounds, member: p.index, depth, time });
                 }
                 break;
             }

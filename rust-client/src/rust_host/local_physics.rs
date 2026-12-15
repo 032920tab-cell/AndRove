@@ -5454,6 +5454,34 @@ fn solve_dynamic_collisions(
             let second = order[next];
             next += 1;
             let (i, j) = (first.min(second), first.max(second));
+            // Bottom-up order is right for stacks, but a falling rider may
+            // have crossed several decks. Never load a surface hidden behind
+            // an earlier landing, even if the final pose overlaps it.
+            let walker = if assemblies[i].walk.is_some() && assemblies[j].humanoid_id.is_none() {
+                Some((i,j))
+            } else if assemblies[j].walk.is_some() && assemblies[i].humanoid_id.is_none() {
+                Some((j,i))
+            } else { None };
+            let mut landing = None;
+            if let Some((r, d)) = walker {
+                let rider = &assemblies[r];
+                if let Some(hit) = blocks.shapes.landing(rider, &assemblies[d], d, no_collide) {
+                    if hit.time > 1e-7 && order.len() > 2 {
+                        let path = rider.contact_bounds().swept(sub3(rider.step_start, rider.pos));
+                        let earlier = blocks.nearby_from(order, path, 0).any(|(_, &k)| {
+                            k != d && assemblies[k].humanoid_id.is_none()
+                                && blocks.shapes.landing(rider, &assemblies[k], k, no_collide)
+                                    .is_some_and(|other| other.time + 1e-7 < hit.time)
+                        });
+                        if earlier { continue; }
+                    }
+                    landing = Some(if r == i {
+                        (rider.contact_bounds(), hit.bounds, 0, hit.member, hit.depth, -1.)
+                    } else {
+                        (hit.bounds, rider.contact_bounds(), hit.member, 0, hit.depth, 1.)
+                    });
+                }
+            }
             let (left, right) = assemblies.split_at_mut(j);
             let a = &mut left[i];
             let b = &mut right[0];
@@ -5461,7 +5489,9 @@ fn solve_dynamic_collisions(
             let linked = (has_hulls && (a.compound() || b.compound()))
                 || a.local_mesh.is_some() || b.local_mesh.is_some();
             let (ra, rb) = if first == i { (rank, next - 1) } else { (next - 1, rank) };
-            let head_hit = if a.walk.is_some() && b.humanoid_id.is_none() {
+            let head_hit = if landing.is_some() {
+                false
+            } else if a.walk.is_some() && b.humanoid_id.is_none() {
                 blocks.shapes.moving_ceiling(a, b, i, j, no_collide, substep_contacts)
             } else if b.walk.is_some() && a.humanoid_id.is_none() {
                 blocks.shapes.moving_ceiling(b, a, j, i, no_collide, substep_contacts)
@@ -5470,11 +5500,6 @@ fn solve_dynamic_collisions(
                 blocks.moved(ra, i, a);
                 blocks.moved(rb, j, b);
             }
-            let landing = if a.walk.is_some() && b.humanoid_id.is_none() {
-                blocks.shapes.landing(a,b,j,no_collide).map(|(bb,m,d)| (a.contact_bounds(),bb,0,m,d,-1.))
-            } else if b.walk.is_some() && a.humanoid_id.is_none() {
-                blocks.shapes.landing(b,a,i,no_collide).map(|(ba,m,d)| (ba,b.contact_bounds(),m,0,d,1.))
-            } else { None };
             let (Aabb3 { min: min_a, max: max_a }, Aabb3 { min: min_b, max: max_b }, part_a, part_b) = if let Some((ba,bb,ma,mb,_,_)) = landing {
                 (ba,bb,ma,mb)
             } else if linked {

@@ -1195,6 +1195,44 @@ fn sleeping_loose_support_wakes_for_a_jump_and_catches_the_same_rider() {
 }
 
 #[test]
+fn fast_landing_stops_at_first_deck_without_loading_the_lower_one() {
+    for reverse in [false,true] {
+        run_after(&format!(r#"
+            local function lift(y,material)
+                local p=block(0,y,0,20,.2,10)
+                p.Anchored=false
+                p.Material=material
+                p.CustomPhysicalProperties=PhysicalProperties.new(50,0,0)
+                local drive=Instance.new("BodyVelocity",p)
+                drive.MaxForce=v(1e9,1e9,1e9)
+                drive.P=1e9
+                drive.Velocity=v(3,0,0)
+                p.AssemblyLinearVelocity=drive.Velocity
+                return p
+            end
+            local top,bottom
+            if {reverse} then
+                top=lift(22,Enum.Material.Slate)
+                bottom=lift(19,Enum.Material.Brick)
+            else
+                bottom=lift(19,Enum.Material.Brick)
+                top=lift(22,Enum.Material.Slate)
+            end
+            touchedLower=false
+            root.Touched:Connect(function(p) if p==bottom then touchedLower=true end end)
+            root.CFrame=CFrame.new(0,27,0)
+            root.AssemblyLinearVelocity=v(0,-600,0)
+            h:Move(Vector3.zero,false)
+            steps(1)
+            assert(math.abs(bottom.AssemblyLinearVelocity.Y)<.001,tostring(bottom.AssemblyLinearVelocity))
+            assert(math.abs(root.Position.Y-top.Position.Y-3.1)<.01,tostring(root.Position))
+            assert(h.FloorMaterial==Enum.Material.Slate,tostring(h.FloorMaterial))
+            assert(table.find(root:GetTouchingParts(),top))
+        "#),r#"assert(not touchedLower,"touched lower deck")"#);
+    }
+}
+
+#[test]
 fn fast_landings_catch_thin_moving_decks_and_welded_panels() {
     for welded in [false,true] {
         run(&format!(r#"
