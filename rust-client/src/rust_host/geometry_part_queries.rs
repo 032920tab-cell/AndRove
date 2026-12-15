@@ -1981,6 +1981,7 @@ fn sweep_world(
                             continue;
                         }
                         if part_class == PartClass::Terrain {
+                            let exposed = terrain_voxels::sweep_surface(ctx, &world, candidate, cf.ignore_water);
                             for (center, half_y, mat_val) in terrain_voxels::terrain_cells_in_aabb(
                                 ctx,
                                 candidate,
@@ -2001,7 +2002,9 @@ fn sweep_world(
                                 if let Some(hit) =
                                     sweep(source, &target, motion, cur_limit, &mut work)?
                                 {
-                                    if better(hit.distance, candidate, &best) {
+                                    if better(hit.distance, candidate, &best)
+                                        && exposed(&hit, center, half, mat_val == terrain_voxels::MATERIAL_WATER)
+                                    {
                                         let mat =
                                             json!({"$enum":{"type":"Material","value":mat_val}});
                                         cur_limit = hit.distance;
@@ -2067,9 +2070,10 @@ fn sweep_world(
                                         if let Some(hit) =
                                             sweep(source, &target, motion, cur_limit, &mut work)?
                                         {
-                                            if better(hit.distance, candidate, &best)
+                                            if (better(hit.distance, candidate, &best)
                                                 || (best_index != usize::MAX && index < best_index
-                                                    && hit.distance == cur_limit)
+                                                    && hit.distance == cur_limit))
+                                                && exposed(&hit, center, half, material == Some(i64::from(terrain_voxels::MATERIAL_WATER)))
                                             {
                                                 best_index = index;
                                                 let mat = material.ok_or_else(|| {

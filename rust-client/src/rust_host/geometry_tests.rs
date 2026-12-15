@@ -2247,6 +2247,51 @@ fn raycast_cache_after_churn_matches_a_fresh_cache() -> mlua::Result<()> {
 /// the surface being left is not a hit, and faces between two filled voxels are
 /// not surfaces at all. Each line is `case: material distance normalY` or `nil`.
 #[test]
+fn terrain_sweeps_skip_internal_faces_but_find_reentry_and_partial_layers() -> mlua::Result<()> {
+    let (lua,_world) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{"kind":"voxel_grid","origin":[-8,0,0],
+            "cell_size":[2,4,4],"dimensions":[4,1,1],"occupancy":[true,true,true,true],
+            "materials":[896,896,896,896]}}
+    })]);
+    lua.load(r#"
+        local t,m,v=workspace.Terrain,Enum.Material,Vector3.new
+        t:FillBlock(CFrame.new(4,2,2),v(8,4,4),m.Sand)
+        t:FillBlock(CFrame.new(14,2,2),v(4,4,4),m.Grass)
+        local dry=RaycastParams.new()
+        dry.IgnoreWater=true
+        local probe=Instance.new("Part")
+        probe.Size=v(1,1,1)
+        local casts={
+            function(p,d,r) return workspace:Spherecast(p,.5,d,r) end,
+            function(p,d,r) return workspace:Blockcast(CFrame.new(p),v(1,1,1),d,r) end,
+            function(p,d,r)
+                probe.CFrame=CFrame.new(p)*CFrame.Angles(math.pi/6,0,0)
+                return workspace:Shapecast(probe,d,r)
+            end,
+        }
+        for _,cast in casts do
+            local hit=cast(v(-7,2,2),v(24,0,0))
+            assert(hit and hit.Material==m.Grass and math.abs(hit.Distance-18.5)<.001,
+                tostring(hit and hit.Distance))
+            assert(not cast(v(6,2,2),v(-20,0,0)),"reverse buried face")
+        end
+        t:FillBlock(CFrame.new(4,3,2),v(8,2,4),m.Water)
+        for i,cast in casts do
+            assert(not cast(v(1,3,2),v(6,0,0)),"water seam")
+            assert(not cast(v(1,1,2),v(0,5,0)),"solid exit")
+            local ground=cast(v(1,3,2),v(0,-4,0))
+            assert(ground and ground.Material==m.Sand)
+            local floor=cast(v(1,8,2),v(0,-10,0),dry)
+            local halfHeight=i==3 and (1+math.sqrt(3))/4 or .5
+            assert(floor and floor.Material==m.Sand and math.abs(floor.Distance-(6-halfHeight))<.01)
+            local wall=cast(v(1,3,2),v(-4,0,0))
+            assert(wall and wall.Material==m.Rock)
+        end
+    "#).exec()
+}
+
+#[test]
 fn terrain_rays_cross_received_and_edited_seams_in_both_directions() -> mlua::Result<()> {
     let (lua,_world) = spatial_test_world(vec![json!({
         "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",

@@ -6683,9 +6683,41 @@ pub(crate) mod terrain_voxels {
         with_grid(ctx, id, |grid| {
             let Some(grid) = grid else { return 0 };
             let cell = std::array::from_fn(|i| outside_index(point[i]/CELL_SIZE, normal[i]) as i32);
-            let height = (point[1] - f64::from(cell[1])*CELL_SIZE).clamp(0., CELL_SIZE);
+            // Select the outward side of a partial solid or liquid layer.
+            // The smallest representable layer is four studs / 255.
+            let height = (point[1] - f64::from(cell[1])*CELL_SIZE + normal[1]*1e-9)
+                .clamp(0., CELL_SIZE);
             terrain_ray_class(grid.cells.get(&cell), height, ignore_water)
         })
+    }
+
+    pub(super) fn sweep_surface<'a>(
+        ctx: &'a WorldRef, world: &'a world::World, id: &'a str, ignore_water: bool,
+    ) -> impl Fn(&ConvexHit, [f64;3], [f64;3], bool) -> bool + 'a {
+        let received = snapshot::Snapshot::read(world, id);
+        let edited = terrain_has_sparse_voxels(ctx, id);
+        move |hit, center, half, water| {
+            // Snap the contact witness to its supporting faces. An edge
+            // contact can point out of two faces at once; sample the
+            // corresponding outside quadrant, not an arbitrary neighbor.
+            let mut point = hit.point;
+            let mut normal = [0.; 3];
+            for i in 0..3 {
+                if hit.normal[i].abs() <= 1e-8 { continue; }
+                let sign = hit.normal[i].signum();
+                let face = center[i] + sign * half[i];
+                if (point[i] - face).abs() <= 1e-6 {
+                    point[i] = face;
+                    normal[i] = sign;
+                }
+            }
+            if normal == [0.; 3] { return true; }
+            let here = if water { 1 } else { 2 };
+            if edited && edited_ray_class(ctx, id, point, normal, ignore_water) >= here {
+                return false;
+            }
+            received.as_ref().is_none_or(|s| s.outside_class(point, normal, ignore_water) < here)
+        }
     }
 
     /// 3D Amanatides-Woo DDA voxel raycast over the sparse `4x4x4`-stud `TerrainGrid`.
