@@ -24,6 +24,24 @@ fn cloud<T>(lua: &Lua, ctx: &WorldRef, visit: impl FnOnce(&[Json]) -> Option<T>)
     visit(rows)
 }
 
+/// Resolve at lookup time: an existing translator follows reparenting.
+/// Only localization tables in the ancestry participate, never siblings.
+pub(super) fn ancestors(ctx: &WorldRef, root: String) -> Vec<String> {
+    let w = ctx.borrow();
+    let mut tables = Vec::new();
+    let mut next = Some(root);
+    while let Some(id) = next {
+        if !w.nodes.is_live(&id) {
+            break;
+        }
+        next = w.nodes.parent(&id).flatten();
+        if w.nodes.class_name(&id) == Some("LocalizationTable") {
+            tables.push(id);
+        }
+    }
+    tables
+}
+
 pub(super) fn ordered(ctx: &WorldRef, service: &str, mut object: Option<String>) -> Vec<String> {
     let mut tables = Vec::new();
     let parent = |id: &str| ctx.borrow().nodes.parent(id).flatten();
@@ -33,14 +51,11 @@ pub(super) fn ordered(ctx: &WorldRef, service: &str, mut object: Option<String>)
     };
     while let Some(id) = object {
         if world::is_a(ctx, &id, "GuiBase2d") {
-            let mut root = world::stored_property(ctx, &id, "RootLocalizationTable")
+            let root = world::stored_property(ctx, &id, "RootLocalizationTable")
                 .and_then(|v| world::ref_id(&v))
                 .filter(|t| table(t));
-            if root.is_some() {
-                while let Some(t) = root {
-                    root = parent(&t).filter(|id| table(id));
-                    tables.push(t);
-                }
+            if let Some(root) = root {
+                tables = ancestors(ctx, root);
                 break;
             }
         }

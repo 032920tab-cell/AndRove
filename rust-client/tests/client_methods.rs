@@ -422,6 +422,40 @@ fn arrival_waits_for_load_and_never_replays_or_fires_on_normal_join() {
 }
 
 #[test]
+fn table_translator_follows_live_ancestors_without_reading_siblings() {
+    let mut vm=Runtime::new(snapshot(),32).unwrap();
+    run(&mut vm,r#"
+        local function make(parent,text)
+            local t=Instance.new("LocalizationTable",parent)
+            t:SetEntries({{Key="city",Source="City",Values={es=text}}})
+            return t
+        end
+        local root=make(nil,"Raíz")
+        local mid=make(root,"Ciudad")
+        local leaf=Instance.new("LocalizationTable",mid)
+        leaf:SetEntries({{Key="home",Source="From {place:translate}",Values={es="De {place:translate}"}}})
+        local sibling=Instance.new("LocalizationTable",mid)
+        sibling:SetEntries({{Key="hidden",Source="Hidden",Values={es="Oculto"}}})
+        local tr=leaf:GetTranslator("es")
+        local function check(text)
+            assert(tr:Translate(workspace,"City")==text)
+            assert(tr:FormatByKey("city")==text)
+            assert(tr:FormatByKey("home",{place="City"})=="De "..text)
+            assert(not pcall(tr.FormatByKey,tr,"hidden"))
+        end
+        check("Ciudad")
+        mid:RemoveKey("city")
+        check("Raíz")
+        local other=make(nil,"Otra")
+        leaf.Parent=other
+        check("Otra")
+        leaf.Parent=nil
+        assert(tr:Translate(workspace,"City")=="City")
+        assert(not pcall(tr.FormatByKey,tr,"city"))
+    "#);
+}
+
+#[test]
 fn translator_context_prefers_matching_leaf_then_nearest_ancestors() {
     let data=json!({
         "localizationEntries":{"12":[

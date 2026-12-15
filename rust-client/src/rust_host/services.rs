@@ -2110,13 +2110,13 @@ fn translator_locale(ctx: &WorldRef, id: &str) -> String {
         .unwrap_or_else(|| "en-us".into())
 }
 
-/// The tables a Translator reads: its own LocalizationTable (GetTranslator),
-/// else every LocalizationTable under LocalizationService.
+/// A table translator searches outward from its own table. A service
+/// translator searches the service hierarchy instead.
 fn translator_tables(ctx: &WorldRef, id: &str) -> Vec<String> {
     if let Some(table) = world::stored_property(ctx, id, "__LocalizationTable")
         .and_then(|v| v.as_str().map(str::to_owned))
     {
-        return vec![table];
+        return locale_data::ancestors(ctx, table);
     }
     let service = ctx.borrow().nodes.first_live_id_of_class("LocalizationService");
     service.map(|s| locale_data::ordered(ctx, &s, None)).unwrap_or_default()
