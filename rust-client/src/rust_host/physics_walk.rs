@@ -121,83 +121,113 @@ fn underside(c: Collider, center: [f64; 3], probe: f64) -> bool {
         .is_some_and(|(normal, depth)| normal[1] < -1e-6 && depth <= 2. * TOUCH_MARGIN)
 }
 
-// Keep identities only for actual head contacts. A filtered step may omit
+// Keep identities only for actual controller contacts. A filtered step may omit
 // the whole rig; neither its last pose nor a scan-local index is reusable.
 #[derive(Clone)]
-pub(super) struct HeadContact {
+pub(super) struct ControllerContact {
     pub root: Arc<str>,
-    pub roof: Arc<str>,
+    pub surface: Arc<str>,
     humanoid: Arc<str>,
+    floor: bool,
 }
 
-impl HeadContact {
+impl ControllerContact {
     pub(super) fn persists(
         &self, ctx: &world::WorldRef, scan: &WorkspaceScan, cols: Colliders<'_>,
         graph: &joint_graph::Graph, filter: &CollisionFilter,
     ) -> bool {
-        let (root, roof, hid) = (&*self.root, &*self.roof, &*self.humanoid);
+        let (root, surface, hid) = (&*self.root, &*self.surface, &*self.humanoid);
         let Some(model) = ctx.borrow().nodes.live_parent(hid) else { return false };
         if !scan.set.contains_key(root) || !scan.characters.contains_key(model.as_str())
             || resolve_character_root(ctx, &model, Some(hid), None).as_deref() != Some(root)
             || !humanoid_state::evaluates(ctx, hid) || read_bool(ctx, root, "CanTouch") == Some(false)
-            || read_bool(ctx, roof, "CanTouch") == Some(false)
-            || read_bool(ctx, roof, "CanCollide") == Some(false)
+            || read_bool(ctx, surface, "CanTouch") == Some(false)
+            || read_bool(ctx, surface, "CanCollide") == Some(false)
         { return false; }
         let state = read_humanoid_state(ctx, hid);
         let settings = Settings::read(ctx, hid, state, read_gravity(ctx, &scan.root));
         if !matches!(state, 3 | 4 | 5 | 7 | 8 | 12) || !settings.enabled || settings.stopped {
             return false;
         }
-        let excluded = |id: &str| id == roof || filter.get(id).is_some_and(|f| f.contains(roof));
+        let excluded = |id: &str| id == surface || filter.get(id).is_some_and(|f| f.contains(surface));
         if excluded(root) || (graph.incident.contains_key(root)
             && graph.connected(root, true).map_or(true, |v| v.iter().any(|id| excluded(id))))
         { return false; }
         let (Some((pos, _)), Some(size)) = (read_part_frame(ctx, root), read_part_size(ctx, root))
             else { return false };
-        let (center, radius) = sphere_at(pos, size.map(|n| (n * 0.5).max(0.05)));
+        let root_half = size.map(|n| (n * 0.5).max(0.05));
+        let (center, radius) = sphere_at(pos, root_half);
         let probe = radius + TOUCH_MARGIN;
-        let area = Aabb3::from_center_extents(center, [probe; 3]);
+        let leg = if self.floor { compute_humanoid_foot_clearance(ctx, hid, &model) } else { 0. };
+        let area = if self.floor {
+            let mut area = Aabb3::from_center_extents(pos, root_half);
+            area.min[1] -= leg + TOUCH_MARGIN;
+            area
+        } else { Aabb3::from_center_extents(center, [probe; 3]) };
+        let touching = |c| {
+            if !self.floor { return underside(c, center, probe); }
+            let mut world = CollisionWorld::default();
+            world.local_set().push(c);
+            motion::probe_floor(&world, pos, &Dimensions { root_half, leg }, &settings.params,
+                leg + TOUCH_MARGIN, &mut Vec::new())
+                .is_some_and(|f| (pos[1] - root_half[1] - leg - f.height).abs() <= TOUCH_MARGIN)
+        };
         let character = scan.characters.get(model.as_str()).copied();
-        if cols.nearby(area).any(|(_, col)| col.id == self.roof && col.can_touch && col.can_collide
+        if cols.nearby(area).any(|(_, col)| col.id == self.surface && col.can_touch && col.can_collide
             && col.character_ancestor != character && col.bounds.overlaps(&area, 0.)
-            && shape(ctx, col).is_some_and(|c| underside(c, center, probe)))
+            && shape(ctx, col).is_some_and(touching))
         { return true; }
-        ctx.borrow().nodes.class_name(roof) == Some("Terrain")
-            && joint_graph::world_root(ctx, roof).as_deref() == Some(&*scan.root)
-            && geometry::terrain_voxels::any_solid_cell(ctx, Some(roof), area.min, area.max, |min,max,_,_| {
+        ctx.borrow().nodes.class_name(surface) == Some("Terrain")
+            && joint_graph::world_root(ctx, surface).as_deref() == Some(&*scan.root)
+            && geometry::terrain_voxels::any_solid_cell(ctx, Some(surface), area.min, area.max, |min,max,_,_| {
                 Collider::new(ShapeKind::Block, scale3(add3(min,max),0.5), IDENTITY_ROT, sub3(max,min), false)
-                    .is_some_and(|c| underside(c, center, probe))
+                    .is_some_and(touching)
             })
     }
 }
 
-// The controller's head lies above the root part's bounds. A sweep only
+// The controller's head and feet extend beyond the root bounds. A sweep only
 // records a transient hit; check the final pose for sustained contact.
-pub(super) fn head_contacts(
+pub(super) fn controller_contacts(
     ctx: &world::WorldRef, cols: Colliders<'_>, rider: &SimulatedAssembly,
+    assemblies: &[SimulatedAssembly],
     ignore: &CollisionFilter, contacts: &mut BTreeSet<(String, String)>,
-    heads: &mut Vec<HeadContact>,
+    controller_contacts: &mut Vec<ControllerContact>,
 ) {
+    let mut record = |surface: &Arc<str>, floor: bool| {
+        let before = contacts.len();
+        insert_ordered_pair(contacts, &rider.root_id, surface);
+        if contacts.len() != before {
+            if let Some(humanoid) = rider.humanoid_id.as_deref().and_then(|id| ctx.borrow().nodes.shared_id(id)) {
+                controller_contacts.push(ControllerContact { root: rider.root_id.clone(), surface: surface.clone(), humanoid, floor });
+            }
+        }
+        contacts.len() >= MAX_ACTIVE_TOUCHES
+    };
+    if rider.grounded {
+        if let Some((body, member)) = rider.resting_on {
+            let deck = &assemblies[body];
+            let touch = member.filter(|_| deck.compound()).map_or(deck.can_touch, |i| deck.members[i].can_touch);
+            if touch && record(deck.support_id(member), true) { return; }
+        } else if let Some(index) = rider.floor_index {
+            let col = cols.get(index);
+            let feet = rider.pos[1] - rider.collision_half()[1] - rider.foot_clearance;
+            if col.can_touch && rider.walk.as_ref().and_then(|w| w.motion.floor)
+                .is_some_and(|f| (feet - f.height).abs() <= TOUCH_MARGIN)
+                && record(&col.id, true) { return; }
+        }
+    }
     let (center, radius) = head_sphere(rider);
     let probe = radius + TOUCH_MARGIN;
     let area = Aabb3::from_center_extents(center, [probe; 3]);
     for (_, col) in cols.nearby(area) {
-        if contacts.len() >= MAX_ACTIVE_TOUCHES { break; }
         if !col.can_collide || !col.can_touch || !col.bounds.overlaps(&area, 0.)
             || (rider.character_id.is_some() && rider.character_id == col.character_ancestor)
             || assembly_ignores_part(rider, &col.id, ignore)
         {
             continue;
         }
-        if shape(ctx, col).is_some_and(|c| underside(c, center, probe)) {
-            let before = contacts.len();
-            insert_ordered_pair(contacts, &rider.root_id, &col.id);
-            if contacts.len() != before {
-                if let Some(humanoid) = rider.humanoid_id.as_deref().and_then(|id| ctx.borrow().nodes.shared_id(id)) {
-                    heads.push(HeadContact { root: rider.root_id.clone(), roof: col.id.clone(), humanoid });
-                }
-            }
-        }
+        if shape(ctx, col).is_some_and(|c| underside(c, center, probe)) && record(&col.id, false) { break; }
     }
 }
 

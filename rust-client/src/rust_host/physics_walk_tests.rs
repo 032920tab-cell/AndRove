@@ -1468,6 +1468,44 @@ fn unpowered_lift_does_not_ground_a_falling_rider() {
 }
 
 #[test]
+fn rider_retains_floor_contacts_until_jump_or_support_removal() {
+    for moving in [false,true] {
+        run_after(&format!(r#"
+            local deck=block(0,20,0,20,2,20)
+            local distant=block(40,30,0,1,1,1)
+            distant.Anchored=false
+            if {moving} then
+                deck.Anchored=false
+                local drive=Instance.new("BodyVelocity",deck)
+                drive.MaxForce=v(1e8,1e8,1e8)
+                drive.P=1e8
+                drive.Velocity=v(3,2,0)
+            end
+            root.CFrame=CFrame.new(0,24,0)
+            h:Move(Vector3.zero,false)
+            floorEvents={{}}
+            root.Touched:Connect(function(p) if p==deck then table.insert(floorEvents,"begin") end end)
+            root.TouchEnded:Connect(function(p) if p==deck then table.insert(floorEvents,"end") end end)
+            for i=1,12 do
+                steps(1)
+                assert(table.find(root:GetTouchingParts(),deck),"missing floor "..i)
+                assert(table.find(deck:GetTouchingParts(),root),"missing rider")
+            end
+            workspace:StepPhysics(1/60,{{distant}})
+            assert(table.find(root:GetTouchingParts(),deck),"omitted floor")
+            if {moving} then
+                h.Jump=true
+                steps(4)
+            else
+                deck.Position=v(0,15,0)
+                workspace:StepPhysics(1/60,{{distant}})
+            end
+            assert(not table.find(root:GetTouchingParts(),deck),"stale floor")
+        "#), r#"assert(table.concat(floorEvents,",")=="begin,end",table.concat(floorEvents,","))"#);
+    }
+}
+
+#[test]
 fn powered_lift_supports_riders_in_both_directions() {
     for speed in [6, -6] {
         run(&format!(r#"

@@ -4724,25 +4724,25 @@ fn run_simulation(
     }
     // Sample controller contacts before moving exclusions into the sleep
     // cache and before any callback can edit the scene.
-    let mut head_pairs = BTreeSet::new();
-    let mut heads = Vec::new();
+    let mut controller_pairs = BTreeSet::new();
+    let mut controller_contacts = Vec::new();
     let mut stepped = HashSet::<&str, foldhash::fast::RandomState>::default();
     if let Some(sample) = state_rc.borrow().active_touches.get(world_root_id) {
         stepped.extend(touch_candidates.iter().map(|c| c.id));
-        if !sample.heads.is_empty() {
-            for head in &sample.heads {
-                if !stepped.contains(head.root.as_ref()) && !stepped.contains(head.roof.as_ref())
-                    && head.persists(ctx, &scan, colliders, &graph, &no_collide)
+        if !sample.controller_contacts.is_empty() {
+            for contact in &sample.controller_contacts {
+                if !stepped.contains(contact.root.as_ref()) && !stepped.contains(contact.surface.as_ref())
+                    && contact.persists(ctx, &scan, colliders, &graph, &no_collide)
                 {
-                    insert_ordered_pair(&mut head_pairs, &head.root, &head.roof);
-                    heads.push(head.clone());
+                    insert_ordered_pair(&mut controller_pairs, &contact.root, &contact.surface);
+                    controller_contacts.push(contact.clone());
                 }
             }
         }
     }
     for rider in &assemblies {
         if rider.walk.is_some() && rider.can_touch && !fallen_to_destroy.iter().any(|id| id == rider.root_id.as_ref()) {
-            physics_walk::head_contacts(ctx, colliders, rider, &no_collide, &mut head_pairs, &mut heads);
+            physics_walk::controller_contacts(ctx, colliders, rider, &assemblies, &no_collide, &mut controller_pairs, &mut controller_contacts);
         }
     }
     if workspace_step {
@@ -4796,8 +4796,8 @@ fn run_simulation(
         &passive,
         &assemblies,
         &touch_candidates,
-        head_pairs,
-        heads,
+        controller_pairs,
+        controller_contacts,
         &stepped,
         &substep_contacts,
         &visits,
@@ -6905,7 +6905,7 @@ pub(crate) fn storage_bytes(lua: &Lua, ctx: &world::WorldRef) -> (usize, usize) 
     let mut collision = st.surfaces.rows.capacity() * size_of::<SurfaceProps>()
         + st.surfaces.index.capacity() * size_of::<([u64; 6], u32)>()
         + st.active_touches.values().map(|s| s.pairs.len() * size_of::<TouchPair>()
-            + s.heads.capacity() * size_of::<physics_walk::HeadContact>()).sum::<usize>();
+            + s.controller_contacts.capacity() * size_of::<physics_walk::ControllerContact>()).sum::<usize>();
     if let Some(scene) = &st.scene {
         parts += scene.dynamic.capacity() * size_of::<DynamicPart>()
             + scene.slots.capacity() * size_of::<SlotIndex>()
@@ -6982,7 +6982,7 @@ type TouchPair = (String, String);
 struct ContactSample {
     topology: (u64, usize),
     pairs: BTreeSet<TouchPair>,
-    heads: Vec<physics_walk::HeadContact>,
+    controller_contacts: Vec<physics_walk::ControllerContact>,
 }
 
 // A swept hit spanning adjacent substeps is one visit. A later sweep
@@ -7025,7 +7025,7 @@ fn process_touch_events(
     assemblies: &[SimulatedAssembly],
     candidates: &[TouchCandidate],
     mut new_overlaps: BTreeSet<TouchPair>,
-    heads: Vec<physics_walk::HeadContact>,
+    controller_contacts: Vec<physics_walk::ControllerContact>,
     stepped: &HashSet<&str, foldhash::fast::RandomState>,
     substep_contacts: &BTreeSet<(String, String)>,
     visits: &SensorVisits,
@@ -7158,9 +7158,9 @@ fn process_touch_events(
     if new_overlaps.is_empty() {
         st.active_touches.remove(world_root_id);
     } else if let Some(slot) = st.active_touches.get_mut(world_root_id) {
-        *slot = ContactSample { topology, pairs: new_overlaps, heads };
+        *slot = ContactSample { topology, pairs: new_overlaps, controller_contacts };
     } else {
-        st.active_touches.insert(world_root_id.to_owned(), ContactSample { topology, pairs: new_overlaps, heads });
+        st.active_touches.insert(world_root_id.to_owned(), ContactSample { topology, pairs: new_overlaps, controller_contacts });
     }
     drop(st);
 
