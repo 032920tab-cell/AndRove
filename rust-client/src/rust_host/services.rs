@@ -2077,53 +2077,6 @@ pub(crate) fn local_mouse(lua: &Lua, ctx: &WorldRef, player: &str) -> mlua::Resu
     Ok(mouse_id)
 }
 
-/// The host supplies an optional {Content, IsReady} record per exact variant.
-/// A local content reference alone does not establish that the image is ready.
-fn players_thumbnail(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    const METHOD: &str = "GetUserThumbnailAsync";
-    if !service_is_live(ctx, id, "Players") {
-        return Err(expected("Players", METHOD));
-    }
-    let scoped = super::scoped_user::argument(ctx, args.front())?;
-    let user = match scoped {
-        Some(uid) => uid,
-        None => nonnegative_i64_arg(args.front(), METHOD, "userId")?,
-    };
-    let variant = |index, class: &str| match args.get(index) {
-        Some(Value::UserData(item)) if super::enums::enum_item_type(item) == Some(class) =>
-            super::enums::enum_item_name(item),
-        _ => Err(mlua::Error::runtime(format!("{METHOD} expects Enum.{class}"))),
-    };
-    let kind = variant(1, "ThumbnailType")?;
-    let size = variant(2, "ThumbnailSize")?;
-    let image = match kind.as_str() {
-        "HeadShot" => "AvatarHeadShot",
-        "AvatarBust" => "AvatarBust",
-        "AvatarThumbnail" => "Avatar",
-        _ => return Err(mlua::Error::runtime("Invalid thumbnail type")),
-    };
-    let pixels = size.strip_prefix("Size").and_then(|s| s.split_once('x'))
-        .filter(|(w, h)| w == h).map(|(w, _)| w)
-        .ok_or_else(|| mlua::Error::runtime("Invalid thumbnail size"))?;
-    let key = match scoped {
-        Some(_) => format!("scoped/{}/{user}/{kind}/{size}", super::scoped_user::experience(ctx)),
-        None => format!("{user}/{kind}/{size}"),
-    };
-    let row = super::client_data::keyed_record(lua, ctx, "userThumbnails", &key);
-    let content = row.as_ref().and_then(|v| v.get("Content")).and_then(Json::as_str)
-        .filter(|s| !s.is_empty() && s.len() <= 8192 && !s.chars().any(char::is_control));
-    let ready = content.is_some() && row.as_ref().is_some_and(|v| v["IsReady"] == true);
-    let uri = match content {
-        Some(s) => lua.create_string(s)?,
-        // A scoped User is not a global user ID. Also, the avatar bust
-        // thumbnail service has no 48px variant.
-        None if scoped.is_some() || (image == "AvatarBust" && pixels == "48") =>
-            lua.create_string("")?,
-        None => lua.create_string(format!("rbxthumb://type={image}&id={user}&w={pixels}&h={pixels}"))?,
-    };
-    Ok(MultiValue::from_vec(vec![Value::String(uri), Value::Boolean(ready)]))
-}
-
 #[path = "localization_contents.rs"]
 mod localization_contents;
 #[path = "locale_data.rs"]
@@ -9400,7 +9353,6 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         ("getPlayers", players_get_players_lower),
         ("players", players_players),
         ("GetPlayerByUserId", players_by_user_id),
-        ("GetUserThumbnailAsync", players_thumbnail),
         ("GetPlayerFromCharacter", players_from_character),
         ("playerFromCharacter", players_from_character),
     ] {

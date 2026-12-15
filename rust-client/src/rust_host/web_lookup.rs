@@ -32,12 +32,13 @@ pub(crate) enum Request {
     GroupRoles(i64),
     GroupInfo(i64),
     BadgeInfo(i64),
+    Thumbnail(i64, String),
 }
 
 impl Request {
     pub(crate) fn url(&self) -> &str {
         match self {
-            Request::Get(url) | Request::PostJson(url, _) => url,
+            Request::Get(url) | Request::PostJson(url, _) | Request::Thumbnail(_, url) => url,
             Request::Users(_) => "https://users.roblox.com/v1/users",
             Request::GroupRoles(_) => "https://groups.roblox.com/v2/users",
             Request::GroupInfo(_) => "https://groups.roblox.com/v1/groups",
@@ -64,7 +65,7 @@ impl Fetch for Https {
             return Err("refusing a request outside roblox.com".into());
         }
         let result = match request {
-            Request::Users(_) | Request::GroupRoles(_) | Request::GroupInfo(_) | Request::BadgeInfo(_) =>
+            Request::Users(_) | Request::GroupRoles(_) | Request::GroupInfo(_) | Request::BadgeInfo(_) | Request::Thumbnail(..) =>
                 return Err("unexpanded lookup".into()),
             Request::Get(url) => self.0.get(url).set("Accept", "application/json").call(),
             Request::PostJson(url, body) => self
@@ -98,6 +99,25 @@ pub(super) type Finish = Rc<dyn Fn(&Lua, &Json) -> mlua::Result<MultiValue>>;
 pub(super) type Resolve = Rc<dyn Fn(&Lua, mlua::Result<&Json>) -> mlua::Result<MultiValue>>;
 
 fn fetch_request(fetch: &dyn Fetch, request: &Request) -> Result<Json, String> {
+    if let Request::Thumbnail(user, url) = request {
+        let response = fetch.fetch(&Request::Get(url.clone()))?;
+        let row = response["data"].as_array().and_then(|rows| match rows.as_slice() {
+            [row] if row["targetId"].as_i64() == Some(*user) => Some(row),
+            _ => None,
+        }).ok_or("Invalid thumbnail target")?;
+        return match row["state"].as_str() {
+            Some("Completed") => {
+                let image = row["imageUrl"].as_str().filter(|s|
+                    s.len() <= 8192 && !s.chars().any(char::is_control)
+                    && url::Url::parse(s).is_ok_and(|u| u.scheme() == "https"
+                        && u.domain().is_some_and(|d| d.ends_with(".rbxcdn.com"))))
+                    .ok_or("Invalid thumbnail image")?;
+                Ok(Json::String(image.to_owned()))
+            }
+            Some("Pending" | "InReview" | "Blocked" | "TemporarilyUnavailable") => Ok(Json::Null),
+            _ => Err("Thumbnail unavailable".into()),
+        };
+    }
     if let Request::BadgeInfo(id) = request {
         let mut row = fetch.fetch(&Request::Get(format!("{}/{id}", request.url())))?;
         if row["id"].as_i64() != Some(*id)
@@ -597,6 +617,67 @@ fn integer(args: &MultiValue, index: usize, method: &str, what: &str) -> mlua::R
     }
 }
 
+
+/// The host supplies an optional {Content, IsReady} record per exact variant.
+/// A local content reference alone does not establish that the image is ready.
+fn thumbnail(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<Start> {
+    const METHOD: &str = "GetUserThumbnailAsync";
+    let scoped = super::scoped_user::argument(ctx, args.front())?;
+    let user = match scoped {
+        Some(uid) => uid,
+        None => integer(&args, 0, METHOD, "userId")?,
+    };
+    let variant = |index, class: &str| match args.get(index) {
+        Some(Value::UserData(item)) if super::enums::enum_item_type(item) == Some(class) =>
+            super::enums::enum_item_name(item),
+        _ => Err(mlua::Error::runtime(format!("{METHOD} expects Enum.{class}"))),
+    };
+    let kind = variant(1, "ThumbnailType")?;
+    let size = variant(2, "ThumbnailSize")?;
+    let image = match kind.as_str() {
+        "HeadShot" => "AvatarHeadShot",
+        "AvatarBust" => "AvatarBust",
+        "AvatarThumbnail" => "Avatar",
+        _ => return Err(mlua::Error::runtime("Invalid thumbnail type")),
+    };
+    let pixels = size.strip_prefix("Size").and_then(|s| s.split_once('x'))
+        .filter(|(w, h)| w == h).map(|(w, _)| w)
+        .ok_or_else(|| mlua::Error::runtime("Invalid thumbnail size"))?;
+    let key = match scoped {
+        Some(_) => format!("scoped/{}/{user}/{kind}/{size}", super::scoped_user::experience(ctx)),
+        None => format!("{user}/{kind}/{size}"),
+    };
+    if !(0..=9_007_199_254_740_991).contains(&user) { return Err(err("Invalid user id")); }
+    let path = match image {
+        "AvatarHeadShot" => "avatar-headshot",
+        "AvatarBust" => "avatar-bust",
+        _ => "avatar",
+    };
+    let unsupported = scoped.is_some() || (image == "AvatarBust" && pixels == "48");
+    let fallback = if unsupported { String::new() } else {
+        format!("rbxthumb://type={image}&id={user}&w={pixels}&h={pixels}")
+    };
+    let local_only = unsupported || user == 0 || ctx.borrow().snapshot["offline_sandbox"] == true;
+    let result = |lua: &Lua, content: &str, ready: bool| -> mlua::Result<MultiValue> {
+        Ok(values(vec![Value::String(lua.create_string(content)?), Value::Boolean(ready)]))
+    };
+    let pending = fallback.clone();
+    Start::session_first(
+        lua, ctx,
+        move |lua, ctx| {
+            let row = super::client_data::keyed_record(lua, ctx, "userThumbnails", &key);
+            if row.is_none() && !local_only { return Ok(None); }
+            let content = row.as_ref().and_then(|v| v.get("Content")).and_then(Json::as_str)
+                .filter(|s| !s.is_empty() && s.len() <= 8192 && !s.chars().any(char::is_control));
+            let ready = content.is_some() && row.as_ref().is_some_and(|v| v["IsReady"] == true);
+            result(lua, content.unwrap_or(&pending), ready).map(Some)
+        },
+        || Ok(Request::Thumbnail(user, format!(
+            "https://thumbnails.roblox.com/v1/users/{path}?userIds={user}&size={pixels}x{pixels}&format=Png&isCircular=false"
+        ))),
+        Rc::new(move |lua, row| result(lua, row.as_str().unwrap_or(&fallback), row.is_string())),
+    )
+}
 
 fn user_id_of(ctx: &WorldRef, player: &str) -> mlua::Result<i64> {
     Ok(super::services::player_user_id(ctx,player))
@@ -1165,6 +1246,7 @@ const METHODS: &[(&str, &str, Starter)] = &[
     ("Player", "GetRoleInGroup", role_in_group),
     ("Player", "GetRoleInGroupAsync", role_in_group),
     ("Players", "GetNameFromUserIdAsync", name_from_user_id),
+    ("Players", "GetUserThumbnailAsync", thumbnail),
     ("Players", "GetUserIdFromNameAsync", user_id_from_name),
     ("Players", "GetHumanoidDescriptionFromUserId", humanoid_description_from_user_id),
     ("Players", "GetHumanoidDescriptionFromUserIdAsync", humanoid_description_from_user_id),

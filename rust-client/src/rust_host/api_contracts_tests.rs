@@ -654,6 +654,56 @@ fn cancelled_profile_queries_release_capacity_without_cancelling_shared_fetch() 
 }
 
 #[test]
+fn thumbnail_lookup_retries_pending_and_isolates_scoped_users_and_variants() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    struct Images(AtomicUsize);
+    impl Fetch for Images {
+        fn fetch(&self, req: &Request) -> std::result::Result<serde_json::Value, String> {
+            let n = self.0.fetch_add(1, Ordering::Relaxed);
+            match req.url() {
+                "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=4&size=48x48&format=Png&isCircular=false" => {
+                    if n == 0 { return Ok(json!({"data":[{"targetId":4,"state":"Pending"}]})); }
+                    Ok(json!({"data":[{"targetId":4,"state":"Completed","imageUrl":"https://tr.rbxcdn.com/head"}]}))
+                }
+                "https://thumbnails.roblox.com/v1/users/avatar?userIds=4&size=420x420&format=Png&isCircular=false" =>
+                    Ok(json!({"data":[{"targetId":5,"state":"Completed","imageUrl":"https://tr.rbxcdn.com/wrong"}]})),
+                _ => Err("unexpected thumbnail query".into()),
+            }
+        }
+    }
+    let (lua,w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    let fetch = Arc::new(Images(AtomicUsize::new(0)));
+    set_fetch(&lua,fetch.clone());
+    w.borrow_mut().snapshot["client_api"]["userThumbnails"]=json!({"5/HeadShot/Size48x48":null});
+    lua.load(r#"
+        task.spawn(function()
+            local p,t,s=game.Players,Enum.ThumbnailType,Enum.ThumbnailSize
+            local function head(id) return p:GetUserThumbnailAsync(id,t.HeadShot,s.Size48x48) end
+            local uri,ready=head(User.fromId(4))
+            assert(uri=="" and not ready)
+            assert(not select(2,head(5)))
+            uri,ready=head(4)
+            assert(not ready and uri=="rbxthumb://type=AvatarHeadShot&id=4&w=48&h=48")
+            uri,ready=head(4)
+            assert(ready and uri=="https://tr.rbxcdn.com/head")
+            assert(select(2,head(4)))
+            assert(not pcall(p.GetUserThumbnailAsync,p,4,t.AvatarThumbnail,s.Size420x420))
+            done=true
+        end)
+    "#).exec()?;
+    for _ in 0..200 {
+        tick(&lua,&s);
+        if lua.load("return done==true").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load("assert(done)").exec()?;
+    assert_eq!(fetch.0.load(Ordering::Relaxed),3);
+    Ok(())
+}
+
+#[test]
 fn badge_details_retry_mismatches_share_reads_and_prefer_session_data() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};

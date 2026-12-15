@@ -42,6 +42,7 @@ impl Cache {
         }
     }
     pub(super) fn insert(&mut self, q: Request, v: Arc<Json>) {
+        if matches!(q, Request::Thumbnail(..)) && v.is_null() { return; }
         self.remove(&q);
         let bytes = estimate(&v)
             + q.url().len()
