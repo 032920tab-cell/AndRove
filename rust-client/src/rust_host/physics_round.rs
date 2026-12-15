@@ -2495,7 +2495,15 @@ fn cylinder_patch_impulse(
     let linear = mul_mat_vec(&local, body.lin_vel);
     let center = body.center();
     let tilting = |w| if cap { len3(cross3(n, w)) >= 1e-8 } else { dot3(z, w).abs() >= 1e-8 };
-    let moving = tilting(body.ang_vel) || (body.compound() && !ties.is_empty()
+    // An off-center cap can support a stationary body without pitching it.
+    // Resolve pressure around the rim instead of forcing the normal impulse
+    // through the patch centroid, which creates a spurious tipping moment.
+    let offset = sub3(center, first.2.point);
+    let radial = sub3(offset, scale3(n, dot3(offset, n)));
+    // Keep the clipped centroid for a fresh impact after free flight.
+    let offset_cap = cap && ties.is_empty() && len3(radial) > 1e-6
+        && (body.was_grounded || dot3(sub3(body.pos, body.step_start), n).abs() < 1e-6);
+    let resolve_rim = offset_cap || tilting(body.ang_vel) || (body.compound() && !ties.is_empty()
         && len3(cross3(n, body.ang_vel)) >= 1e-8);
     let mut contacts = Vec::new();
     let mut restitution = 0_f64;
@@ -2503,7 +2511,7 @@ fn cylinder_patch_impulse(
         if (face.area > 0.) != cap || (!cap && face.length <= 1e-7) { return None; }
         let col = colliders.get(index);
         let motion = summaries::Motion::fixed(ctx, col);
-        if ties.is_empty() && !moving && !tilting(motion.angular) {
+        if ties.is_empty() && !resolve_rim && !tilting(motion.angular) {
             return None;
         }
         let i = member(ordinal)?;
@@ -2527,7 +2535,31 @@ fn cylinder_patch_impulse(
         };
         // A fixed drum has the same clipped contact boundary as a free
         // drum. Its angular velocity varies the target across that boundary.
-        if part.shape != 2 && col.shape & 7 == 2 && col.shape & precise::MESH == 0 {
+        if offset_cap && col.shape & precise::MESH == 0 {
+            let tile = precise::posed(ctx, &col.id, col.shape, col.bounds)?;
+            let (drum, other) = if part.shape == 2 { (&part, &tile) }
+                else if tile.shape == 2 { (&tile, &part) } else { return None };
+            if len3(cross3(col0(&drum.rotation), n)) > 2e-6 { return None; }
+            // Include the true edge in the direction of the projected mass
+            // center. A fixed octagon otherwise tips balanced diagonal loads.
+            let dir = normalize3(radial);
+            let radius = drum.size[1].min(drum.size[2]) * 0.5;
+            let mut edge = None;
+            poly::cap_boundary(drum.position, radius, face, other, dir, cross3(dir, n), |point| {
+                // The first sample lies on the ray toward the mass center.
+                edge.get_or_insert(point);
+                add(point);
+            })?;
+            // Concentrating all pressure at the center would leave no
+            // friction torque for a turntable. Only seed it for pure lift.
+            let slip = sub3(body.lin_vel, motion.at(center));
+            if dot3(sub3(edge?, center), dir) >= -1e-9
+                && len3(sub3(body.ang_vel, motion.angular)) < 1e-8
+                && (mu == 0. || len3(cross3(n, slip)) < 1e-8)
+            {
+                add(add3(face.point, radial));
+            }
+        } else if part.shape != 2 && col.shape & 7 == 2 && col.shape & precise::MESH == 0 {
             let tile = precise::posed(ctx, &col.id, col.shape, col.bounds)?;
             if !drum::boundary(&part, &tile, face, sub3(body.ang_vel, motion.angular), add) {
                 return None;
@@ -2559,7 +2591,14 @@ fn cylinder_patch_impulse(
     }
     contacts.sort_unstable_by(|a,b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     contacts.dedup();
-    if !moving && contacts.iter().all(|c| (c.2[1] - contacts[0].2[1]).abs() < 1e-8) {
+    if offset_cap {
+        // Start at the zero-torque support when possible, before distributing
+        // any remaining tilt or friction load around the perimeter.
+        if let Some(i) = contacts.iter().position(|(r,_,_)| r[0].abs() + r[2].abs() < 1e-9) {
+            contacts.swap(0, i);
+        }
+    }
+    if !resolve_rim && contacts.iter().all(|c| (c.2[1] - contacts[0].2[1]).abs() < 1e-8) {
         return None;
     }
     body.ensure_inertia(ctx);

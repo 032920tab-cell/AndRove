@@ -1556,6 +1556,61 @@ fn tall_box_tips_about_the_loaded_edge_only_after_traction_exceeds_support() {
 }
 
 #[test]
+fn circular_support_reaches_the_actual_rim_between_samples() {
+    run(r#"
+        workspace.Gravity=120
+        local drum=body(0)
+        drum.Anchored=true
+        drum.CanCollide=true
+        drum.Shape=Enum.PartType.Cylinder
+        drum.CFrame=CFrame.new(0,48,0)*CFrame.Angles(0,0,math.pi/2)
+        for _,angle in {0,math.pi/8,1.2,2.7} do
+            local dir=v(math.cos(angle),0,math.sin(angle))
+            for _,radius in {.96,1.15} do
+                local box=body(0)
+                box.Position+=dir*radius
+                box.Size=v(5,2,5)
+                box.CanCollide=true
+                workspace:StepPhysics(1/60,{box})
+                if radius<1 then
+                    near(box.AssemblyLinearVelocity,Vector3.zero,"balanced")
+                    near(box.AssemblyAngularVelocity,Vector3.zero,"no false tipping")
+                else
+                    assert(box.AssemblyAngularVelocity:Dot(Vector3.yAxis:Cross(dir))>.05)
+                end
+                box:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
+fn offset_box_can_grip_a_smaller_turntable_without_tipping() {
+    run(r#"
+        workspace.Gravity=120
+        for _,offset in {0,.4,-.4} do
+            for _,rate in {0,.3,-.3} do
+                local drum,box=body(0),body(offset)
+                drum.Anchored=true
+                drum.Shape=Enum.PartType.Cylinder
+                drum.CFrame=CFrame.new(0,48,0)*CFrame.Angles(0,0,math.pi/2)
+                box.Size=v(3,2,3)
+                for _,part in {drum,box} do
+                    part.CanCollide=true
+                    part.CustomPhysicalProperties=PhysicalProperties.new(1,1,0)
+                end
+                drum.AssemblyAngularVelocity=v(0,rate,0)
+                workspace:StepPhysics(1/60,{box})
+                near(box.AssemblyLinearVelocity,v(0,0,-offset*rate),"turntable tangent")
+                near(box.AssemblyAngularVelocity,v(0,rate,0),"turntable spin")
+                box:Destroy()
+                drum:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
 fn centered_turntable_grips_flat_faces_and_releases_point_contacts() {
     run(r#"
         workspace.Gravity=120
