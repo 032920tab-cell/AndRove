@@ -81,22 +81,39 @@ pub fn take_send_error() -> Option<String> {
 /// IP address, location and age, which every site a script calls would get.
 /// (Luarmor's executor guide asks for `{"GameId": game.JobId, ...}`.)
 pub fn set_roblox_session(session_json: Option<&str>, game_id: Option<&str>) {
-    configure_session(session_json, game_id, None);
+    let _ = configure_session(session_json, game_id, None);
+}
+
+// A job string is not a universe ID. Only use numeric universe claims
+// bound to the allocated place; never resolve a conflict by dropping the
+// experience constraint for the host while Luau sees a different value.
+pub(crate) fn resolve_place(
+    session: Option<&serde_json::Value>,
+    allocation: Option<(u64, &serde_json::Value)>,
+) -> Result<Option<(i64, i64)>, &'static str> {
+    let number = |row: &serde_json::Value, key: &str| row.get(key).and_then(crate::login::public_place_id);
+    let reported = session.and_then(|s| number(s, "PlaceId"));
+    let Some(place) = allocation.map(|(place, _)| place).or(reported) else { return Ok(None) };
+    if !(1..=9_007_199_254_740_991).contains(&place) { return Err("invalid-place-id"); }
+    let nested = session.filter(|_| reported == Some(place)).and_then(|s| number(s, "UniverseId"));
+    let issued = allocation.filter(|(_, fields)| number(fields, "PlaceId") == Some(place))
+        .and_then(|(_, fields)| number(fields, "UniverseId"));
+    if matches!((nested, issued), (Some(a), Some(b)) if a != b) {
+        return Err("conflicting-universe-ids");
+    }
+    Ok(Some((place as i64, nested.or(issued).unwrap_or(0) as i64)))
 }
 
 // Capture the public numeric IDs at join, before another world can replace
 // process-level session state. GameId in the join is a job, not a universe.
 pub(crate) fn configure_session(
-    session_json: Option<&str>, game_id: Option<&str>, allocated_place: Option<u64>,
-) -> Option<(i64, i64)> {
+    session_json: Option<&str>, game_id: Option<&str>, allocation: Option<(u64, &serde_json::Value)>,
+) -> Result<Option<(i64, i64)>, &'static str> {
     let session = session_json.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
-    let valid = |id: &u64| (1..=9_007_199_254_740_991).contains(id);
-    let number = |key: &str| crate::login::public_place_id(session.as_ref()?.get(key)?);
-    let reported = number("PlaceId");
-    let ids = allocated_place.or(reported).filter(valid).map(|place| {
-        let universe = if reported == Some(place) { number("UniverseId").unwrap_or(0) } else { 0 };
-        (place as i64, universe as i64)
-    });
+    let ids = resolve_place(session.as_ref(), allocation).inspect_err(|_| {
+        *PLACE.lock().unwrap() = None;
+        *ROBLOX_HEADERS.lock().unwrap() = None;
+    })?;
     *PLACE.lock().unwrap() = ids;
     // The join puts the JobId inside SessionId ("GameId").
     let game_id = game_id
@@ -105,14 +122,15 @@ pub(crate) fn configure_session(
         .filter(|g| !g.is_empty() && header_safe(g));
     let Some(game_id) = game_id else {
         *ROBLOX_HEADERS.lock().unwrap() = None;
-        return ids;
+        return Ok(ids);
     };
     let mut header = serde_json::json!({ "GameId": game_id });
-    if let Some(place) = session.as_ref().and_then(|s| s.get("PlaceId")).filter(|p| p.is_number()) {
-        header["PlaceId"] = place.clone();
+    if let Some(place) = session.as_ref().and_then(|s| s.get("PlaceId"))
+        .and_then(serde_json::Value::as_i64).filter(|&p| Some(p) == ids.map(|pair| pair.0)) {
+        header["PlaceId"] = place.into();
     }
     *ROBLOX_HEADERS.lock().unwrap() = Some((header.to_string(), game_id));
-    ids
+    Ok(ids)
 }
 
 pub(crate) fn roblox_headers() -> Option<(String, String)> {
@@ -128,12 +146,19 @@ mod tests {
     #[test]
     fn incomplete_join_does_not_inherit_previous_place_or_universe() {
         let data = Some(r#"{"PlaceId":17,"UniverseId":9000000001,"GameId":"job"}"#);
-        assert_eq!(super::configure_session(data, None, Some(17)), Some((17,9000000001)));
+        let fields = serde_json::json!({"PlaceId":17,"UniverseId":9000000001_u64});
+        let join = |s, place| super::configure_session(s, None, Some((place, &fields))).unwrap();
+        assert_eq!(join(data, 17), Some((17,9000000001)));
         let decimal = Some(r#"{"PlaceId":"17","UniverseId":"9000000001"}"#);
-        assert_eq!(super::configure_session(decimal, None, Some(17)), Some((17,9000000001)));
-        assert_eq!(super::configure_session(data, None, Some(18)), Some((18,0)));
-        assert_eq!(super::configure_session(None, None, Some(19)), Some((19,0)));
+        assert_eq!(join(decimal, 17), Some((17,9000000001)));
+        assert_eq!(join(data, 18), Some((18,0)));
+        assert_eq!(join(None, 19), Some((19,0)));
         assert!(super::roblox_headers().is_none());
+        assert_eq!(join(None, 17), super::place_ids());
+        assert_eq!(super::place_ids(), Some((17,9000000001)));
+        let other = serde_json::json!({"PlaceId":17,"UniverseId":11});
+        assert_eq!(super::configure_session(data, None, Some((17,&other))), Err("conflicting-universe-ids"));
+        assert_eq!(super::place_ids(), None);
         super::set_roblox_session(None, None);
         assert_eq!(super::place_ids(), None);
     }

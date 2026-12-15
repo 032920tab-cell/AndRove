@@ -4469,8 +4469,8 @@ pub fn run_with_options(
     seed_asset_keys(issued);
     // game:HttpGet sends the join's session headers, as a real client does.
     let session_place = crate::session_control::configure_session(
-        Some(issued.session_id()), issued.game_id.as_deref(), Some(issued.place_id),
-    );
+        Some(issued.session_id()), issued.game_id.as_deref(), Some((issued.place_id, &issued.game_join_fields)),
+    )?;
     let allocation = live_transport_allocation(issued)?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let trust = PublicTrust::from_files(

@@ -3010,12 +3010,6 @@ pub(crate) fn session_place_metadata((place, universe): (i64, i64), fields: &Val
     if fields.get("PlaceId").is_some_and(|id| id.as_i64() != Some(place)) {
         return json!({"PlaceId":place, "GameId":universe});
     }
-    let universe = match fields.get("UniverseId").and_then(crate::login::public_place_id) {
-        Some(id) if fields["PlaceId"].as_i64() == Some(place) => {
-            if universe == 0 || universe == id as i64 { id as i64 } else { 0 }
-        }
-        _ => universe,
-    };
     let mut row = json!({"PlaceId":place, "GameId":universe});
     for key in ["PlaceVersion", "CreatorId", "CreatorType"] {
         if let Some(value) = fields[key].as_u64() {
@@ -3244,7 +3238,8 @@ mod tests {
             "PlaceVersion":819,"CreatorId":9000000002_u64,"CreatorType":"Group",
             "ServerRegion":"IAD","CountryCode":"US"});
         let fields = crate::login::retain_issued_game_fields(issued.as_object().unwrap());
-        let ids = session_place_metadata((9000000001,0), &fields);
+        let resolved = crate::session_control::resolve_place(None, Some((9000000001, &fields))).unwrap().unwrap();
+        let ids = session_place_metadata(resolved, &fields);
         assert_eq!(ids.as_object().unwrap().len(), 5);
         let mut first = runtime(ids.clone(), json!({}));
         let mut reassigned = runtime(ids.clone(), json!({"PlaceId":43}));
