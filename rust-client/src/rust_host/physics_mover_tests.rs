@@ -3059,6 +3059,79 @@ fn automatic_motion_shares_momentum_with_resting_springs_and_taut_ropes() {
 }
 
 #[test]
+fn linked_springs_transmit_damping_through_a_chain() {
+    run(r#"
+        local q,b=body(5)
+        local r,c=body(10)
+        for _,ends in {{a,b},{b,c}} do
+            local s=Instance.new("SpringConstraint",workspace)
+            s.Attachment0,s.Attachment1=ends[1],ends[2]
+            s.FreeLength,s.Stiffness,s.Damping=5,0,1920
+        end
+        p.AssemblyLinearVelocity=v(8,0,0)
+        workspace:StepPhysics(1/240)
+        -- At damping*dt/mass=1 the implicit velocities solve
+        -- 2x-y=8, -x+3y-z=0, -y+2z=0.
+        near(p.AssemblyLinearVelocity,v(5,0,0),"chain head")
+        near(q.AssemblyLinearVelocity,v(2,0,0),"chain center")
+        near(r.AssemblyLinearVelocity,v(1,0,0),"chain tail")
+    "#);
+}
+
+#[test]
+fn linked_springs_cancel_symmetric_lever_torques() {
+    run(r#"
+        workspace.Gravity=60
+        p.Anchored=true
+        local q=body(0)
+        q.Position=p.Position-v(0,10,0)
+        for _,d in {-1,1} do
+            local top,bottom=Instance.new("Attachment",p),Instance.new("Attachment",q)
+            top.Position,bottom.Position=v(d,0,0),v(d,0,0)
+            local s=Instance.new("SpringConstraint",workspace)
+            s.Attachment0,s.Attachment1=top,bottom
+            s.FreeLength,s.Stiffness,s.Damping=8,120,1920
+        end
+        step()
+        near(q.AssemblyLinearVelocity,Vector3.zero,"suspension")
+        near(q.AssemblyAngularVelocity,Vector3.zero,"balanced torque")
+    "#);
+}
+
+#[test]
+fn linked_springs_share_support_and_keep_individual_force_caps() {
+    run(r#"
+        workspace.Gravity=60
+        p.Anchored=true
+        local q,b=body(0)
+        local function spring(reverse)
+            local s=Instance.new("SpringConstraint",workspace)
+            s.Attachment0,s.Attachment1=if reverse then b else a,if reverse then a else b
+            s.FreeLength,s.Stiffness,s.Damping=8,120,1920
+            return s
+        end
+        local first,second=spring(false),spring(true)
+        for _,swap in {false,true} do
+            q.Position=p.Position-v(0,10,0)
+            q.AssemblyLinearVelocity=Vector3.zero
+            local weak,strong=if swap then second else first,if swap then first else second
+            weak.MaxForce,strong.MaxForce=120,1000
+            strong.Stiffness,weak.Stiffness=180,120
+            workspace:StepPhysics(1/240)
+            near(q.AssemblyLinearVelocity,Vector3.zero,"balanced shared load")
+            near(weak:GetDebugAppliedForce(if swap then 0 else 1),v(0,120,0),"limited support")
+            near(strong:GetDebugAppliedForce(if swap then 1 else 0),v(0,360,0),"remaining support")
+        end
+        first.Stiffness,second.Stiffness=120,120
+        first.MaxForce,second.MaxForce=1000,1000
+        first.Damping,second.Damping=1e6,1e6
+        workspace:StepPhysics(1/240)
+        near(first:GetDebugAppliedForce(1),v(0,240,0),"equal support")
+        near(second:GetDebugAppliedForce(0),v(0,240,0),"equal reaction")
+    "#);
+}
+
+#[test]
 fn spring_holds_equilibrium_under_gravity_without_damping_drift() {
     run(r#"
         workspace.Gravity=60

@@ -44,6 +44,8 @@ mod slider;
 mod rod;
 #[path = "physics_winch.rs"]
 mod physics_winch;
+#[path = "physics_springs.rs"]
+mod springs;
 #[path = "physics_socket.rs"]
 mod physics_socket;
 #[path = "physics_joints.rs"]
@@ -3716,6 +3718,7 @@ fn run_simulation(
     let atmosphere = air::Air::simulation(ctx, world_root_id);
     let colliders = Colliders { scene: &scene, frozen, terrain: &terrain.cells, terrain_triggers: terrain.has_triggers };
     let linked_sockets = physics_socket::linked(&mech_constraints, assemblies.len());
+    let mut spring_system = springs::System::prepare(&mech_constraints, assemblies.len());
     let first_joint = readings.len();
     readings.extend(mech_constraints.iter().map(|mc| (Arc::from(mc.id.as_str()), loads::Sample::default())));
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
@@ -3814,7 +3817,12 @@ fn run_simulation(
         // Implicit springs and dampers need the free velocity for this
         // substep, including gravity, buoyancy, external forces and torque.
         // Keep velocity drives after these loads so they can counter them.
+        spring_system.solve(&mech_constraints, &mut assemblies, joint_loads, h);
+        let mut coupled = spring_system.indices().peekable();
         for (index, mc) in mech_constraints.iter().enumerate() {
+            if coupled.next_if_eq(&index).is_some() {
+                continue;
+            }
             if !matches!(mc.kind, ConstraintKind::Animation(_) | ConstraintKind::Rope { .. }) {
                 loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
                     |b| apply_constraint_actuators(mc, b, h));
