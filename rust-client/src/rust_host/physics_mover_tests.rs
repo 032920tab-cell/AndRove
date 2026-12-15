@@ -7835,6 +7835,46 @@ fn ball_socket_limits_swing_twist_and_bounces_only_at_outward_limit() {
 }
 
 #[test]
+fn received_socket_torque_drives_physics_and_tracks_updates() {
+    let (lua, ctx, _sched) = tests::setup_world(vec![json!({
+        "id":"socket","class_name":"BallSocketConstraint","name":"Socket","parent":"ws",
+        "properties":{"Enabled":true,"MaxFrictionTorqueXml":32.0}
+    })]);
+    lua.load(r#"
+        workspace.Gravity=0
+        joint=workspace.Socket
+        p=Instance.new("Part",workspace)
+        p.Size=Vector3.new(2,2,2)
+        p.Position=Vector3.new(0,50,0)
+        p.CanCollide=false
+        p.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+        local anchor=p:Clone()
+        anchor.Anchored=true
+        anchor.Parent=workspace
+        joint.Attachment0=Instance.new("Attachment",anchor)
+        joint.Attachment1=Instance.new("Attachment",p)
+        p.AssemblyAngularVelocity=Vector3.new(6,0,0)
+        function check(torque, expected)
+            workspace:StepPhysics(1/60)
+            local speed=p.AssemblyAngularVelocity.X
+            assert(math.abs(speed-expected)<.001,tostring(speed))
+            assert(joint.MaxFrictionTorque==torque)
+        end
+        -- I = 8*(2^2+2^2)/12, so 32 units of torque remove .1 rad/s.
+        check(32,5.9)
+    "#).exec().unwrap();
+    for (sequence, torque, expected) in [(1,0,5.9),(2,64,5.7)] {
+        world::apply_delta_with_lua(&lua, &ctx, &json!({
+            "version":1,"delta":true,"sequence":sequence,"actions":[
+                {"kind":"set","sequence":sequence,"id":"socket","fields":{"MaxFrictionTorqueXml":torque}}
+            ]
+        }), None).unwrap();
+        lua.load(format!("check({torque},{expected})")).exec().unwrap();
+    }
+    lua.load("joint.MaxFrictionTorque=32; check(32,5.6)").exec().unwrap();
+}
+
+#[test]
 fn ball_socket_shares_corrections_and_caps_frictional_torque() {
     run(r#"
         local q,b=body(6)

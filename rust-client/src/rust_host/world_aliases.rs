@@ -8,6 +8,13 @@ pub(crate) fn from_wire(class: &str, key: &str, value: &Value) -> Result<Option<
         (_, "Color3uint8") if is_part(class) => Ok(Some(color3uint8(value)?)),
         (_, "CollisionGroupReplicate") if is_part(class) => Ok(Some(collision_group(value)?)),
         ("Humanoid", "MoveDirectionInternal") => Ok(Some(value.clone())),
+        ("BallSocketConstraint", "MaxFrictionTorqueXml") => {
+            if value.is_number() || matches!(value["$number"].as_str(), Some("inf" | "-inf")) {
+                Ok(Some(value.clone()))
+            } else {
+                Err("received MaxFrictionTorqueXml must be a number".into())
+            }
+        }
         ("Players", "MaxPlayersInternal" | "PreferredPlayersInternal") => value.as_i64()
             .filter(|n| i32::try_from(*n).is_ok())
             .map(|n| Some(json!(n)))
@@ -138,6 +145,9 @@ fn is_part(class: &str) -> bool {
         .any(|base| base == "BasePart")
 }
 pub(crate) fn canonical_key(class: &str, wire_key: &str) -> Option<&'static str> {
+    if class == "BallSocketConstraint" && wire_key == "MaxFrictionTorqueXml" {
+        return Some("MaxFrictionTorque");
+    }
     if class == "Players" {
         match wire_key {
             "MaxPlayersInternal" => return Some("MaxPlayers"),
@@ -174,6 +184,9 @@ pub(crate) fn canonical_key(class: &str, wire_key: &str) -> Option<&'static str>
 /// `sub_1004E9A4C`), so another player's Humanoid reads the direction its
 /// owner (or, in server-authority places, the server) replicated.
 pub(crate) fn wire_key(class: &str, public_key: &str) -> Option<&'static str> {
+    if class == "BallSocketConstraint" && public_key == "MaxFrictionTorque" {
+        return Some("MaxFrictionTorqueXml");
+    }
     if class == "Players" {
         match public_key {
             "MaxPlayers" => return Some("MaxPlayersInternal"),
