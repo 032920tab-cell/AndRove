@@ -1260,14 +1260,43 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
     // support. Check only edited bounds, not every collider in the world.
     let mut nearby = Vec::new();
     if known && !state.sleeping.is_empty() {
+        // A welded sensor can be fixed without its own Anchored flag.
+        // Preview steps may have replaced the scan, and a new weld can
+        // change membership before the scene is sampled again.
+        let cached = state.scan.as_ref().zip(state.scene.as_ref()).filter(|(scan, scene)| {
+            scan.root.as_ref() == workspace && scene.topology.get() == joint_graph::Graph::topology_mark(ctx)
+                && scan.current(&w)
+        });
+        let graph = std::cell::OnceCell::new();
+        let mut covered = HashSet::<&str, foldhash::fast::RandomState>::default();
+        let mut pinned = HashSet::<&str, foldhash::fast::RandomState>::default();
         for id in &changed {
-            if !w.nodes.is_live(id) || w.nodes.class_name(id) == Some("Terrain")
-                || read_bool(ctx, id, "Anchored") != Some(true)
+            if !w.nodes.is_live(id) || matches!(w.nodes.class_name(id), Some("Terrain" | "Humanoid"))
                 || !in_world_root(&w, id, workspace)
                 || (read_bool(ctx, id, "CanCollide") == Some(false)
                     && read_bool(ctx, id, "CanTouch") == Some(false))
             {
                 continue;
+            }
+            if read_bool(ctx, id, "Anchored") != Some(true) {
+                if let Some((scan, scene)) = cached {
+                    if !scan.set.get(id).is_some_and(|i| scene.pinned.binary_search(i).is_ok()) {
+                        continue;
+                    }
+                } else {
+                    let Some(g) = graph.get_or_init(|| {
+                        joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid).ok()
+                    }).as_ref() else { continue };
+                    if !covered.contains(id.as_ref()) {
+                        if let Ok(parts) = g.connected_ids(id, &mut covered) {
+                            if parts.iter().any(|p| read_bool(ctx, p, "Anchored") == Some(true)) {
+                                pinned.insert(id);
+                                pinned.extend(parts);
+                            }
+                        }
+                    }
+                    if !pinned.contains(id.as_ref()) { continue; }
+                }
             }
             if let Some(bounds) = part_world_aabb(ctx, id) {
                 nearby.push(bounds);
@@ -10314,6 +10343,62 @@ mod tests {
         "#).exec().unwrap();
         pump_frames(&lua,&ctx,&sched,8,1./60.);
         lua.load("assert(math.abs(top.Position.Y-10)<.01)").exec().unwrap();
+    }
+
+    #[test]
+    fn anchored_chains_wake_sleepers_on_member_edits_and_new_connections() {
+        for (connected, touch, preview) in [
+            (true, false, false), (false, false, false), (false, true, false), (true, false, true),
+        ] {
+            let (lua,ctx,sched) = setup_world(Vec::new());
+            lua.globals().set("connected", connected).unwrap();
+            lua.globals().set("touch", touch).unwrap();
+            lua.globals().set("preview", preview).unwrap();
+            lua.load(r#"
+                local function box(x,y)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.one*2
+                    p.Position=Vector3.new(x,y,0)
+                    return p
+                end
+                local function weld(a,b,enabled)
+                    local w=Instance.new("WeldConstraint",workspace)
+                    w.Enabled=enabled
+                    w.Part0,w.Part1=a,b
+                    return w
+                end
+                anchor=box(30,1)
+                anchor.Anchored=true
+                bridge=box(20,1)
+                sensor=box(0,1)
+                sensor.CanCollide,sensor.CanTouch=false,touch
+                weld(bridge,sensor,true)
+                link=weld(anchor,bridge,connected)
+                body=box(0,4)
+                body.AssemblyLinearVelocity=-Vector3.yAxis
+                hits=0
+                body.Touched:Connect(function(p) if p==sensor then hits+=1 end end)
+            "#).exec().unwrap();
+            pump_frames(&lua,&ctx,&sched,40,1./60.);
+            lua.load(r#"
+                -- A previously enabled sensor already touched the falling
+                -- body. Pinning it must not emit a duplicate event.
+                assert(hits==(if touch then 1 else 0))
+                if preview then
+                    local model=Instance.new("WorldModel",workspace)
+                    Instance.new("Part",model)
+                    model:StepPhysics(1/60)
+                end
+                link.Enabled=true
+                if not touch then sensor.CanTouch=true end
+                assert(sensor.AssemblyRootPart==anchor)
+            "#).exec().unwrap();
+            pump_frames(&lua,&ctx,&sched,3,1./60.);
+            lua.load(r#"
+                assert(hits==1,"missed fixed member, connected="..tostring(connected))
+                assert(table.find(body:GetTouchingParts(),sensor))
+            "#).exec().unwrap();
+        }
     }
 
     #[test]
