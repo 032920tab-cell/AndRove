@@ -72,6 +72,12 @@ pub(super) fn rotation_error(a: &[f64; 9], b: &[f64; 9]) -> Option<([f64; 3], f6
     Some((axis, sine.atan2(cosine)))
 }
 
+pub(super) struct Pivot {
+    pub point: [f64; 3],
+    pub axis: [f64; 3],
+    pub stop: Option<physics_socket::AngularStop>,
+}
+
 // Solve the three angular momentum equations in the pair's center-of-mass
 // frame. Eliminate the free slide speed unless a stop prescribes it.
 pub(super) fn velocity(
@@ -81,7 +87,7 @@ pub(super) fn velocity(
     position_error: [f64; 3],
     stop: Stop,
     bounce: f64,
-    pivot: Option<[f64; 3]>,
+    pivot: Option<Pivot>,
 ) {
     let total = a.mass + b.mass;
     let mu = a.mass * b.mass / total;
@@ -89,9 +95,9 @@ pub(super) fn velocity(
     let dv = sub3(b.lin_vel, a.lin_vel);
     // The angular solver has already applied the motor and angular stops.
     // Preserve its relative spin, including the velocity of an offset COM.
-    let (twist, drift) = if let Some(point) = pivot {
+    let (mut twist, mut drift) = if let Some(ref pivot) = pivot {
         let twist = sub3(b.ang_vel, a.ang_vel);
-        (twist, cross3(twist, sub3(b.center(), point)))
+        (twist, cross3(twist, sub3(b.center(), pivot.point)))
     } else {
         ([0.; 3], [0.; 3])
     };
@@ -122,12 +128,36 @@ pub(super) fn velocity(
     };
     let mut slide = axial - dot3(c, omega);
     if let Some(target) = stop.target(slide, bounce) {
-        slide = target;
-        let Ok(locked) =
-            geometry::assembly_inertia::solve(inertia, sub3(momentum, scale3(c, mu * slide)))
+        let Ok(mut locked) =
+            geometry::assembly_inertia::solve(inertia, sub3(momentum, scale3(c, mu * target)))
         else {
             return;
         };
+        // A slide impact cannot supply torque about the cylinder's free
+        // axis. Eliminate common rotation from the twist momentum equation,
+        // then apply its equal and opposite reaction to the pair.
+        if let Some(p) = pivot.filter(|_| matches!(stop, Stop::Lower | Stop::Upper)) {
+            let tangent = cross3(p.axis, sub3(b.center(), p.point));
+            let spin = b.momentum(p.axis);
+            let coupling = add3(spin, scale3(cross3(r, tangent), mu));
+            if let Ok(response) = geometry::assembly_inertia::solve(inertia, coupling) {
+                let effective =
+                    dot3(p.axis, spin) + mu * dot3(tangent, tangent) - dot3(coupling, response);
+                if effective > 0. {
+                    let loss = dot3(coupling, sub3(omega, locked))
+                        + mu * dot3(tangent, axis) * (slide - target);
+                    let mut change = loss / effective;
+                    let rate = dot3(twist, p.axis);
+                    if p.stop.is_some_and(|s| s.blocks(rate + change)) {
+                        change = -rate;
+                    }
+                    locked = sub3(locked, scale3(response, change));
+                    twist = add3(twist, scale3(p.axis, change));
+                    drift = add3(drift, scale3(tangent, change));
+                }
+            }
+        }
+        slide = target;
         omega = locked;
     }
     let relative = add3(add3(cross3(omega, r), scale3(axis, slide)), drift);

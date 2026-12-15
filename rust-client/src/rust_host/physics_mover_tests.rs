@@ -1878,6 +1878,38 @@ fn sliding_pair_converts_transverse_motion_into_orbital_rotation() {
 }
 
 #[test]
+fn cylindrical_pair_end_stop_transfers_slide_to_independent_spin() {
+    run(r#"
+        local q,b = body(0)
+        b.CFrame = CFrame.new(0,0,2)*CFrame.Angles(0,0,math.pi/2)
+        local c = Instance.new("CylindricalConstraint",workspace)
+        c.Attachment0,c.Attachment1 = a,b
+        c.InclinationAngle = 90
+        c.LimitsEnabled,c.LowerLimit,c.UpperLimit = true,-3,3
+        c.Restitution = .5
+        c.LowerAngle,c.UpperAngle = 0,0
+        for _,locked in {false,true} do
+            c.AngularLimitsEnabled = locked
+            for _,d in {1,-1} do
+                p.CFrame = CFrame.new(0,50,0)
+                a.Position = v(-3*d,0,0)
+                q.CFrame = p.CFrame*CFrame.new(0,0,-2)
+                p.AssemblyAngularVelocity,q.AssemblyAngularVelocity = Vector3.zero,Vector3.zero
+                p.AssemblyLinearVelocity,q.AssemblyLinearVelocity = Vector3.zero,v(7*d,0,0)
+                workspace:StepPhysics(1/240)
+                local pivot = b.WorldPosition
+                near(q:GetVelocityAtPosition(pivot)-p:GetVelocityAtPosition(pivot),v(-3.5*d,0,0),"slide")
+                near(p.AssemblyLinearVelocity+q.AssemblyLinearVelocity,v(7*d,0,0),"momentum")
+                -- The stop impulse passes through p's center. For free twist
+                -- only q spins: 4*2*(-10.5)/(16/3 + 4*4) = -3.9375.
+                near(p.AssemblyAngularVelocity,v(0,if locked then -3.15*d else 0,0),"rail spin")
+                near(q.AssemblyAngularVelocity,v(0,if locked then -3.15*d else -3.9375*d,0),"slider spin")
+            end
+        end
+    "#);
+}
+
+#[test]
 fn cylindrical_pair_preserves_orbital_momentum_and_independent_spin() {
     run(r#"
         local q,b = body(4)

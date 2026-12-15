@@ -123,6 +123,11 @@ impl Spin {
         hinge_angle_rad(&mul_mat(a, &self.incline), b)
     }
 
+    pub(super) fn angular_stop(&self, a: &Frame, b: &Frame) -> Option<physics_socket::AngularStop> {
+        let (lo, hi, _) = self.limits?;
+        physics_socket::AngularStop::at(self.angle(a, b), lo, hi)
+    }
+
     pub(super) fn wake(&self, a: &Frame, b: &Frame) -> bool {
         let angle = self.angle(a, b);
         len3(sub3(col0(&mul_mat(a, &self.incline)), col0(b))) > 1e-5

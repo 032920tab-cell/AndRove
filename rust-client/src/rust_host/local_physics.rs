@@ -5415,7 +5415,7 @@ fn project_mechanical_constraint(
 
             // 2. Project perpendicular position & velocity onto Attachment0 X-axis, plus linear limits.
             let (p0, r0, v0, w0, _, _) = eval_endpoint(&mc.ep0, assemblies);
-            let (p1, _, v1, _, _, _) = eval_endpoint(&mc.ep1, assemblies);
+            let (p1, r1, v1, _, _, _) = eval_endpoint(&mc.ep1, assemblies);
             let inv_sum = inv_m0 + inv_m1;
             if inv_sum <= 0.0 {
                 return;
@@ -5450,7 +5450,15 @@ fn project_mechanical_constraint(
 
             if let (Some(i), Some(j)) = (mc.ep0.body(), mc.ep1.body()) {
                 if let Ok([a, b]) = assemblies.get_disjoint_mut([i, j]) {
-                    let pivot = spin.as_ref().map(|_| sub3(p1, scale3(total_pos_err, inv_m1 / inv_sum)));
+                    let pivot = spin.as_ref().map(|spin| slider::Pivot {
+                        point: sub3(p1, scale3(total_pos_err, inv_m1 / inv_sum)),
+                        axis: col0(&r1),
+                        stop: if matches!(limit_hit, slider::Stop::Lower | slider::Stop::Upper) {
+                            spin.angular_stop(&r0, &r1)
+                        } else {
+                            None
+                        },
+                    });
                     slider::velocity(a, b, axis, total_pos_err, limit_hit, restitution, pivot);
                     return;
                 }
