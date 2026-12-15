@@ -5461,6 +5461,9 @@ fn project_mechanical_constraint(
             let vs = dot3(dv, axis);
             let mut vel_corr = sub3(dv, scale3(axis, vs));
             if let Some(target) = limit_hit.target(vs, restitution) {
+                if let Some(spin) = spin {
+                    spin.rail_impact(mc, assemblies, axis, target - vs);
+                }
                 vel_corr = add3(vel_corr, scale3(axis, vs - target));
             }
             if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {

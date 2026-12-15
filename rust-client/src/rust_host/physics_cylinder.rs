@@ -256,6 +256,45 @@ impl Spin {
         body.lin_vel = add3(carried, scale3(tangent, sign * speed));
     }
 
+    // A rail impulse acts at Attachment1, so it cannot change angular
+    // momentum about that pivot unless an angular stop also reacts.
+    pub(super) fn rail_impact(
+        &self,
+        mc: &MechanicalConstraintSpec,
+        bodies: &mut [SimulatedAssembly],
+        rail: [f64; 3],
+        slide_change: f64,
+    ) {
+        if slide_change == 0. {
+            return;
+        }
+        let (i, sign) = match (mc.ep0.body(), mc.ep1.body()) {
+            (None, Some(i)) => (i, 1.),
+            (Some(i), None) => (i, -1.),
+            _ => return,
+        };
+        let (_, a, _, w0, ..) = eval_endpoint(&mc.ep0, bodies);
+        let (pivot, b, _, w1, ..) = eval_endpoint(&mc.ep1, bodies);
+        let axis = col0(&b);
+        let body = &mut bodies[i];
+        let tangent = cross3(axis, sub3(body.center(), pivot));
+        let inertia = dot3(axis, body.momentum(axis)) + body.mass * dot3(tangent, tangent);
+        if inertia <= 0. {
+            return;
+        }
+        let mut change = -body.mass * dot3(tangent, rail) * slide_change / inertia;
+        if let Some((lo, hi, _)) = self.limits {
+            if let Some(stop) = physics_socket::AngularStop::at(self.angle(&a, &b), lo, hi) {
+                let speed = dot3(sub3(w1, w0), axis);
+                if stop.blocks(speed + change) {
+                    change = -speed;
+                }
+            }
+        }
+        body.ang_vel = add3(body.ang_vel, scale3(axis, sign * change));
+        body.lin_vel = add3(body.lin_vel, scale3(tangent, sign * change));
+    }
+
     pub(super) fn hinge_project(
         &self,
         mc: &MechanicalConstraintSpec,

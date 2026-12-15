@@ -1631,6 +1631,55 @@ fn cylinder_fixed_motor_uses_pivot_inertia_and_retains_slide() {
 }
 
 #[test]
+fn cylinder_inclined_stop_preserves_pivot_momentum() {
+    run(r#"
+        p.Anchored = true
+        local q,b = body(3)
+        b.CFrame = CFrame.new(0,0,2)*CFrame.Angles(0,0,math.pi/2)
+        local c = Instance.new("CylindricalConstraint",workspace)
+        c.Attachment0,c.Attachment1 = a,b
+        c.InclinationAngle = 90
+        c.LimitsEnabled,c.LowerLimit,c.UpperLimit = true,-3,3
+        c.Restitution = .5
+        c.LowerAngle,c.UpperAngle = 0,0
+        for _,locked in {false,true} do
+            c.AngularLimitsEnabled = locked
+            for _,d in {1,-1} do
+                q.CFrame = p.CFrame*CFrame.new(3*d,0,-2)
+                q.AssemblyAngularVelocity = Vector3.zero
+                q.AssemblyLinearVelocity = v(7*d,0,0)
+                workspace:StepPhysics(1/240)
+                near(q:GetVelocityAtPosition(b.WorldPosition),v(-3.5*d,0,0),"rebound")
+                -- I about the pivot is 16/3 + 8*4. The slide loses 10.5 studs/s.
+                near(q.AssemblyAngularVelocity,v(0,if locked then 0 else -4.5*d,0),"impact spin")
+                near(q.AssemblyLinearVelocity,v(if locked then -3.5*d else 5.5*d,0,0),"center")
+            end
+        end
+    "#);
+}
+
+#[test]
+fn cylinder_impact_on_moving_rail_uses_fixed_attachment_as_pivot() {
+    run(r#"
+        local q,b = body(3)
+        q.Anchored = true
+        b.CFrame = CFrame.Angles(0,0,math.pi/2)
+        p.Position = q.Position + v(0,0,-2)
+        a.Position = v(-3,0,2)
+        local c = Instance.new("CylindricalConstraint",workspace)
+        c.Attachment0,c.Attachment1 = a,b
+        c.InclinationAngle = 90
+        c.LimitsEnabled,c.LowerLimit,c.UpperLimit = true,-3,3
+        c.Restitution = .5
+        p.AssemblyLinearVelocity = v(-7,0,0)
+        workspace:StepPhysics(1/240)
+        near(p:GetVelocityAtPosition(b.WorldPosition),v(3.5,0,0),"moving rail rebound")
+        near(p.AssemblyAngularVelocity,v(0,4.5,0),"moving rail spin")
+        near(p.AssemblyLinearVelocity,v(-5.5,0,0),"moving rail center")
+    "#);
+}
+
+#[test]
 fn cylinder_inclined_spin_distinguishes_locked_and_free_slide() {
     run(r#"
         p.Anchored = true
