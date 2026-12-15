@@ -71,6 +71,50 @@ fn streamed_appearance_completion_updates_state_without_client_signal() {
 }
 
 #[test]
+fn received_players_capacity_tracks_internal_fields_in_shared_and_eager_worlds() {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    use std::collections::HashMap;
+    for shared in [false, true] {
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"players","class_name":"Players","name":"Players","parent":"game",
+             "received_creation_complete":true,"properties":{"MaxPlayersInternal":32,"PreferredPlayersInternal":24}}
+        ]})).unwrap();
+        let schema=Schema {version:3,flags:0,enums:vec![],classes:vec![],properties:vec![],events:vec![],strings:vec![],names:vec![],lr_types:vec![],parent_property_id:0,decoded_bytes:0};
+        let context = ProjectionContext::new(&schema, HashMap::new()).unwrap();
+        let view = SharedWorldView::projected(store.view(), context.clone());
+        let mut session = Session::new();
+        let mut snapshot = store.to_snapshot();
+        snapshot["services"] = json!({"Players":"players"});
+        session.request_value_with_world(&json!({"op":"init","memory_mb":32,"snapshot":snapshot}),shared.then_some(&view)).unwrap();
+        let initial = command(&mut session, json!({"op":"execute","source":r#"
+            players=game:GetService("Players")
+            maxChanges,prefChanges=0,0
+            players:GetPropertyChangedSignal("MaxPlayers"):Connect(function() maxChanges+=1 end)
+            players:GetPropertyChangedSignal("PreferredPlayers"):Connect(function() prefChanges+=1 end)
+            assert(not pcall(function() players.MaxPlayers=10 end))
+            assert(not pcall(function() players.PreferredPlayers=10 end))
+            return players.MaxPlayers,players.PreferredPlayers
+        "#}));
+        assert_eq!(initial["values"], json!([32.0,24.0]), "shared={shared}: {initial}");
+        for sequence in 2..=3 {
+            let delta = json!({"version":1,"delta":true,"sequence":sequence,"actions":[
+                {"kind":"set","sequence":sequence,"id":"players","fields":{
+                    "MaxPlayersInternal":100,"PreferredPlayersInternal":0}}
+            ]});
+            store.apply_delta(&delta).unwrap();
+            let next = SharedWorldView::projected(store.view(), context.clone());
+            let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":50,"delta":delta}),shared.then_some(&next)).unwrap();
+            assert_eq!(update["ok"],true,"{update}");
+            let result = command(&mut session,json!({"op":"execute","source":
+                "return players.MaxPlayers,players.PreferredPlayers,maxChanges,prefChanges"}));
+            assert_eq!(result["values"], json!([100.0,0.0,1.0,1.0]), "shared={shared}: {result}");
+        }
+    }
+}
+
+#[test]
 fn received_player_aliases_track_changes_in_shared_and_eager_worlds() {
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};

@@ -8,6 +8,10 @@ pub(crate) fn from_wire(class: &str, key: &str, value: &Value) -> Result<Option<
         (_, "Color3uint8") if is_part(class) => Ok(Some(color3uint8(value)?)),
         (_, "CollisionGroupReplicate") if is_part(class) => Ok(Some(collision_group(value)?)),
         ("Humanoid", "MoveDirectionInternal") => Ok(Some(value.clone())),
+        ("Players", "MaxPlayersInternal" | "PreferredPlayersInternal") => value.as_i64()
+            .filter(|n| i32::try_from(*n).is_ok())
+            .map(|n| Some(json!(n)))
+            .ok_or_else(|| format!("received {key} must be an int32")),
         ("Player", "AccountAgeReplicate" | "FollowUserIdReplicated") => Ok(Some(value.clone())),
         ("Player", "MembershipTypeReplicate") => {
             let Some(n) = value.as_i64() else { return Ok(Some(value.clone())) };
@@ -134,6 +138,13 @@ fn is_part(class: &str) -> bool {
         .any(|base| base == "BasePart")
 }
 pub(crate) fn canonical_key(class: &str, wire_key: &str) -> Option<&'static str> {
+    if class == "Players" {
+        match wire_key {
+            "MaxPlayersInternal" => return Some("MaxPlayers"),
+            "PreferredPlayersInternal" => return Some("PreferredPlayers"),
+            _ => {}
+        }
+    }
     if class == "Player" {
         match wire_key {
             "AccountAgeReplicate" => return Some("AccountAge"),
@@ -163,6 +174,13 @@ pub(crate) fn canonical_key(class: &str, wire_key: &str) -> Option<&'static str>
 /// `sub_1004E9A4C`), so another player's Humanoid reads the direction its
 /// owner (or, in server-authority places, the server) replicated.
 pub(crate) fn wire_key(class: &str, public_key: &str) -> Option<&'static str> {
+    if class == "Players" {
+        match public_key {
+            "MaxPlayers" => return Some("MaxPlayersInternal"),
+            "PreferredPlayers" => return Some("PreferredPlayersInternal"),
+            _ => {}
+        }
+    }
     if class == "Player" {
         match public_key {
             "AccountAge" => return Some("AccountAgeReplicate"),
