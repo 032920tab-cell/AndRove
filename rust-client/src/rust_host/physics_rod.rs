@@ -1,7 +1,20 @@
 //! Fixed separation and optional independent cones at the rod ends.
 use super::*;
 
-// RATTLE position impulse for a passive bob about a stationary support.
+pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly]) -> bool {
+    [&mc.ep0, &mc.ep1].into_iter().all(|ep| match ep {
+        ConstraintEndpoint::Static { velocity, angular, .. } =>
+            !non_zero_vec3(*velocity) && !non_zero_vec3(*angular),
+        ConstraintEndpoint::Assembly { asm_idx, local_pos, .. } => {
+            let body = &bodies[*asm_idx];
+            let center = body.inertia.as_ref().map_or([0.; 3], |mass| mass.center);
+            body.joint_count == 1 && body.movers.is_empty() && body.humanoid_id.is_none()
+                && !body.controller_driven && len3(sub3(*local_pos, center)) < 1e-8
+        }
+    })
+}
+
+// RATTLE position impulse in the relative frame of two centered ends.
 // Preserve the tangential half-step velocity. The radial component must
 // put the end of the straight drift on the sphere, not on its tangent.
 pub(super) fn drift(
@@ -12,32 +25,42 @@ pub(super) fn drift(
         ConstraintKind::Rope { length, winch: None, .. } => (length, true),
         _ => return,
     };
-    let (i, base) = match (&mc.ep0, &mc.ep1) {
-        (ConstraintEndpoint::Static { world_pos, .. }, ConstraintEndpoint::Assembly { asm_idx, .. })
-        | (ConstraintEndpoint::Assembly { asm_idx, .. }, ConstraintEndpoint::Static { world_pos, .. }) =>
-            (*asm_idx, *world_pos),
-        _ => return,
+    let state = |ep: &ConstraintEndpoint| match *ep {
+        ConstraintEndpoint::Static { world_pos, .. } => (world_pos, [0.; 3], 0.),
+        ConstraintEndpoint::Assembly { asm_idx, .. } => {
+            let body = &bodies[asm_idx];
+            (body.center(), body.lin_vel, body.mass.recip())
+        }
     };
-    let body = &mut bodies[i];
-    let delta = sub3(body.center(), base);
+    let (p, v, ma) = state(&mc.ep0);
+    let (q, u, mb) = state(&mc.ep1);
+    if ma + mb <= 0. { return; }
+    let delta = sub3(q, p);
+    let relative = sub3(u, v);
     let distance = len3(delta);
     if distance < 1e-6 || (distance - length).abs() > 1e-5 { return; }
     let axis = scale3(delta, distance.recip());
-    let radial = dot3(body.lin_vel, axis);
+    let radial = dot3(relative, axis);
     // Leave an actual outward impact to the restitution solver. A resting
     // bob's first half-kick is not an impact, even at high gravity.
+    let relative_g = if ma == 0. { gravity } else if mb == 0. { -gravity } else { 0. };
     if matches!(mc.kind, ConstraintKind::Rope { restitution, .. } if restitution > 0.)
-        && radial + axis[1] * gravity * h * 0.5 > BOUNCE_VELOCITY_THRESHOLD {
+        && radial + axis[1] * relative_g * h * 0.5 > BOUNCE_VELOCITY_THRESHOLD {
         return;
     }
-    let tangent = sub3(body.lin_vel, scale3(axis, radial));
+    let tangent = sub3(relative, scale3(axis, radial));
     let travel2 = dot3(tangent, tangent) * h * h;
     if travel2 >= length * length { return; }
     // Rationalize sqrt(L² - travel²) - L for short steps.
     let inward = travel2 / (length + (length * length - travel2).sqrt());
     let target = (length - distance - inward) / h;
     if rope && radial <= target { return; }
-    body.lin_vel = add3(body.lin_vel, scale3(axis, target - radial));
+    let impulse = (target - radial) / (ma + mb);
+    for (ep, weight) in [(&mc.ep0, -ma), (&mc.ep1, mb)] {
+        if let Some(i) = ep.body() {
+            bodies[i].lin_vel = add3(bodies[i].lin_vel, scale3(axis, weight * impulse));
+        }
+    }
 }
 
 pub(super) fn limits(ctx: &world::WorldRef, id: &str) -> Option<[f64; 2]> {

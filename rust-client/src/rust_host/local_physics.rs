@@ -3829,15 +3829,7 @@ fn run_simulation(
         }
         if matches!(mc.kind, ConstraintKind::Rod { limits: None, .. }
             | ConstraintKind::Rope { winch: None, .. }) {
-            let (fixed, moving) = if mc.ep0.body().is_none() { (&mc.ep0,&mc.ep1) } else { (&mc.ep1,&mc.ep0) };
-            if let (ConstraintEndpoint::Static { velocity, angular, .. }, Some(i)) = (fixed, moving.body()) {
-                let body = &assemblies[i];
-                if !non_zero_vec3(*velocity) && !non_zero_vec3(*angular)
-                    && body.movers.is_empty() && body.humanoid_id.is_none() && !body.controller_driven
-                    && len3(sub3(eval_endpoint(moving, &assemblies).0, body.center())) < 1e-8 {
-                    pendulums.push((index, i));
-                }
-            }
+            pendulums.push(index);
         }
     }
 
@@ -3855,8 +3847,13 @@ fn run_simulation(
             [mc.ep0.body(), mc.ep1.body()].into_iter().flatten().any(|i| assemblies[i].split_gravity)
         });
     }
-    pendulums.retain(|&(_, i)| assemblies[i].joint_count == 1);
-    for &(_, i) in &pendulums { assemblies[i].split_gravity = true; }
+    pendulums.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
+    for &index in &pendulums {
+        let mc = &mech_constraints[index];
+        for i in [mc.ep0.body(), mc.ep1.body()].into_iter().flatten() {
+            assemblies[i].split_gravity = true;
+        }
+    }
     let atmosphere = air::Air::simulation(ctx, world_root_id);
     let colliders = Colliders { scene: &scene, frozen, terrain: &terrain.cells, terrain_triggers: terrain.has_triggers };
     let linked_sockets = physics_socket::linked(&mech_constraints, assemblies.len());
@@ -3999,7 +3996,7 @@ fn run_simulation(
                     });
             }
         }
-        for &(index, _) in &pendulums {
+        for &index in &pendulums {
             let mc = &mech_constraints[index];
             loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
                 |b| rod::drift(mc, b, h, gravity));

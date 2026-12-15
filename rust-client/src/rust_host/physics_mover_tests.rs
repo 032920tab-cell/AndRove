@@ -3347,6 +3347,42 @@ fn line_force_wakes_only_the_receiving_end_until_reaction_is_enabled() {
 }
 
 #[test]
+fn orbiting_passive_pairs_keep_relative_energy_and_fall_together() {
+    run(r#"
+        workspace.Gravity = 30
+        local q,b = body(5)
+        q.CustomPhysicalProperties = PhysicalProperties.new(3,0,0)
+        for _,cls in {"RodConstraint","RopeConstraint"} do
+            for _,reverse in {false,true} do
+                p.Position,q.Position = v(0,50,0),v(5,50,0)
+                p.AssemblyLinearVelocity,q.AssemblyLinearVelocity = v(2,0,-9),v(2,0,3)
+                local joint = Instance.new(cls,workspace)
+                joint.Attachment0,joint.Attachment1 = if reverse then b else a,if reverse then a else b
+                joint.Length = 5
+                local peak = 0
+                for i=1,60 do
+                    step()
+                    local u,w = p.AssemblyLinearVelocity,q.AssemblyLinearVelocity
+                    local t = i/60
+                    near((u+3*w)/4,v(2,-30*t,0),"center velocity")
+                    local delta = q.Position-p.Position
+                    local relative = w-u
+                    assert(math.abs(delta.Magnitude-5)<.0001,cls.." length")
+                    assert(math.abs(relative:Dot(delta.Unit))<.001,cls.." radial motion")
+                    peak = math.max(peak,math.abs(relative:Dot(relative)/144-1))
+                    near(joint:GetDebugAppliedForce(0),-joint:GetDebugAppliedForce(1),"reaction")
+                end
+                assert(peak<.001,cls.." energy error "..peak)
+                near((p.Position+3*q.Position)/4,v(5.75,35,0),"free fall")
+                near((q.Position-p.Position):Cross(q.AssemblyLinearVelocity-p.AssemblyLinearVelocity),
+                    v(0,-60,0),"angular momentum")
+                joint:Destroy()
+            end
+        end
+    "#);
+}
+
+#[test]
 fn passive_rope_keeps_impact_restitution_and_releases_inward_motion() {
     run(r#"
         p.Anchored = true
