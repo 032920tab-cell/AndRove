@@ -190,6 +190,42 @@ fn presence(lua: &Lua, ctx: &WorldRef, owner: &str, limit: usize, here: bool) ->
     Ok(Value::Table(out))
 }
 
+fn party_roster(lua: &Lua, ctx: &WorldRef, party: &str) -> Result<Value> {
+    let Some(data) = crate::rust_host::client_data::keyed_record(lua, ctx, "party", party) else {
+        return Ok(Value::Nil);
+    };
+    let out = lua.create_table()?;
+    let mut seen = std::collections::HashSet::new();
+    for row in data.as_array().into_iter().flatten() {
+        let Some(user) = row.as_i64().or_else(|| row["UserId"].as_i64()) else {
+            continue;
+        };
+        if !(1..=9_007_199_254_740_991).contains(&user)
+            || row
+                .get("PartyId")
+                .is_some_and(|id| id.as_str() != Some(party))
+            || !seen.insert(user)
+        {
+            continue;
+        }
+        let item = lua.create_table()?;
+        item.raw_set("UserId", user)?;
+        if let Some(place) = row["PlaceId"]
+            .as_i64()
+            .filter(|id| (0..=9_007_199_254_740_991).contains(id))
+        {
+            item.raw_set("PlaceId", place)?;
+        }
+        for field in ["JobId", "PrivateServerId", "ReservedServerAccessCode"] {
+            if let Some(value) = row[field].as_str() {
+                item.raw_set(field, value)?;
+            }
+        }
+        out.raw_push(item)?;
+    }
+    Ok(Value::Table(out))
+}
+
 pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
     let weak = std::rc::Rc::downgrade(ctx);
     lua.create_function(
@@ -207,6 +243,13 @@ pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
             }
             if topic == "friendsWhoPlayed" {
                 return friend_history(lua, &ctx, a.as_deref().unwrap_or_default());
+            }
+            if topic == "party" {
+                let id = a.as_deref().unwrap_or_default();
+                if id.is_empty() || id.len() > 512 {
+                    return Err(mlua::Error::runtime("Invalid party ID"));
+                }
+                return party_roster(lua, &ctx, id);
             }
             if matches!(topic.as_str(), "friendsOnline" | "friendsInUniverse") {
                 let limit = b
@@ -277,6 +320,21 @@ fn player_data(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> Result<Mul
 }
 
 pub(super) fn install(ctx: &WorldRef) {
+    world::register_class_keyed_getter(ctx, "Player", "PartyId", |lua, ctx, id, _| {
+        let user = services::player_user_id(ctx, id);
+        let party = (user > 0)
+            .then(|| {
+                crate::rust_host::client_data::keyed_record(lua, ctx, "partyId", &user.to_string())
+            })
+            .flatten()
+            .or_else(|| world::stored_property(ctx, id, "PartyId"));
+        let value = party
+            .as_ref()
+            .and_then(Json::as_str)
+            .filter(|s| s.len() <= 512)
+            .unwrap_or_default();
+        Ok(Some(Value::String(lua.create_string(value)?)))
+    });
     world::register_method(
         ctx,
         "AdService",

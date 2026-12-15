@@ -54,6 +54,9 @@ pub trait Provider: 'static {
     /// `friendsWhoPlayed` takes a decimal user ID and returns ordered friend
     /// IDs or records with VisitorId, Id or UserId. Offline friends are valid.
     /// An empty array overrides the current-universe fallback.
+    /// `partyId` maps decimal player IDs to a party ID ("" for no party).
+    /// `party` maps a party ID to an ordered array of user IDs or public
+    /// party member records. Supply only rosters visible to the client.
     /// `friendPages` takes a decimal user ID and returns an ordered array
     /// of public {Id, Username, DisplayName} records or friend IDs. For
     /// ID-only entries, supply public profiles through `userInfo`. Missing
@@ -134,6 +137,8 @@ pub(super) fn lookup(
         | "developerProducts"
         | "productInfo"
         | "friendsWhoPlayed"
+        | "partyId"
+        | "party"
         | "joinData"
         | "teleportArrival"
         | "deviceCamera"

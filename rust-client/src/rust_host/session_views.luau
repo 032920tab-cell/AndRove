@@ -115,20 +115,33 @@ function M.CanUsersDirectChatAsync(o,from,ids)
     return result
 end
 function M.GetPlayersByPartyId(_,id)
+    assert(type(id)=="string" and #id<=512,"Invalid party ID")
     local list={}
     if id~="" then
         for _,p in game:GetService("Players"):GetPlayers() do
-            local ok,current=pcall(function() return p.PartyId end)
-            if (ok and current==id) or read("partyId",p.UserId)==id then table.insert(list,p) end
+            if p.PartyId==id then table.insert(list,p) end
         end
     end
     return list
 end
 function M.GetPartyAsync(o,id)
+    assert(type(id)=="string" and #id<=512,"Invalid party ID")
+    if id=="" then return {} end
     local roster=read("party",id)
     if roster then return roster end
     roster={}
-    for _,p in M.GetPlayersByPartyId(o,id) do table.insert(roster,{UserId=p.UserId}) end
+    local connected=M.GetPlayersByPartyId(o,id)
+    if #connected==0 then return roster end
+    local _,place=pcall(function() return game.PlaceId end)
+    local hasJob,job=pcall(function() return game.JobId end)
+    local hasPrivate,private=pcall(function() return game.PrivateServerId end)
+    for _,p in connected do
+        local row={UserId=p.UserId}
+        if type(place)=="number" and place>0 then row.PlaceId=place end
+        if hasJob and type(job)=="string" then row.JobId=job end
+        if hasPrivate and type(private)=="string" then row.PrivateServerId=private end
+        table.insert(roster,row)
+    end
     return roster
 end
 -- Hosts may supply Unix seconds, ISO strings, or already decomposed UTC

@@ -1386,6 +1386,46 @@ impl headless_luau::rust_host::client_data::Provider for Records {
 }
 
 #[test]
+fn party_provider_separates_server_players_from_the_full_roster() {
+    let mut world = snapshot();
+    world["nodes"][0]["properties"]["PlaceId"] = json!(77);
+    world["nodes"][0]["properties"]["JobId"] = json!("here");
+    let mut vm = Runtime::new(world, 32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "partyId":{"4":"alpha"},
+        "party":{"alpha":[
+            {"UserId":4,"PlaceId":77,"JobId":"here","Extra":true},
+            {"UserId":5,"PlaceId":78,"JobId":"there","PrivateServerId":"private"},
+            {"UserId":5},6,{"UserId":7,"PartyId":"beta"},0,{},false
+        ]}
+    }))))).unwrap();
+    run(&mut vm,r#"
+        local s=game:GetService("SocialService")
+        local p=game.Players.LocalPlayer
+        assert(p.PartyId=="alpha")
+        local connected=s:GetPlayersByPartyId(p.PartyId)
+        assert(#connected==1 and connected[1]==p)
+        local rows=s:GetPartyAsync(p.PartyId)
+        assert(#rows==3 and rows[1].UserId==4 and not rows[1].Extra)
+        assert(rows[2].PlaceId==78 and rows[2].JobId=="there" and rows[2].PrivateServerId=="private")
+        assert(rows[3].UserId==6 and rows[3].JobId==nil)
+        rows[1].UserId=99
+        assert(s:GetPartyAsync("alpha")[1].UserId==4)
+        assert(not pcall(s.GetPartyAsync,s,string.rep("x",513)))
+        assert(not pcall(s.GetPlayersByPartyId,s,string.rep("x",513)))
+    "#);
+    vm.patch_client_data(json!({"partyId":{"4":"beta"},"party":{"alpha":[]}})).unwrap();
+    run(&mut vm,r#"
+        local s=game:GetService("SocialService")
+        local p=game.Players.LocalPlayer
+        assert(p.PartyId=="beta" and #s:GetPlayersByPartyId("alpha")==0)
+        local row=s:GetPartyAsync("beta")[1]
+        assert(#s:GetPartyAsync("alpha")==0 and row.UserId==4)
+        assert(row.PlaceId==77 and row.JobId=="here")
+    "#);
+}
+
+#[test]
 fn badge_provider_is_called_once_per_unique_validated_id() {
     use headless_luau::rust_host::client_data::{Provider, Query};
     use std::sync::{Arc, Mutex};
