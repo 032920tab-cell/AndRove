@@ -106,6 +106,29 @@ fn shape(ctx: &world::WorldRef, part: &StaticCollider) -> Option<Collider> {
 }
 
 impl Nearby<'_> {
+    // Dynamic pairs separate after the normal walking sweep. Recheck
+    // the head only along the additional upward displacement.
+    pub(super) fn lift_blocked(
+        &mut self, ctx: &world::WorldRef, cols: Colliders<'_>, rider: &mut SimulatedAssembly,
+        rise: f64, ignore: &CollisionFilter, contacts: &mut BTreeSet<(String, String)>,
+    ) -> f64 {
+        if rise <= 1e-7 { return 0.; }
+        let dims = Dimensions { root_half: rider.collision_half(), leg: rider.foot_clearance };
+        let radius = motion::body_radius(&dims);
+        let mut end = rider.pos;
+        end[1] += dims.root_half[1] + motion::HEAD_ABOVE_ROOT - radius;
+        let start = sub3(end, [0., rise, 0.]);
+        let area = Aabb3::from_center_extents(start, [radius; 3]).swept([0., rise, 0.]);
+        self.fill(ctx, cols, area, rider.character_id, |id| assembly_ignores_part(rider, id, ignore));
+        let Some(hit) = self.world.sweep_head(start, end, radius, &mut self.scratch) else { return 0. };
+        let col = cols.get(self.indices[hit.collider as usize]);
+        if rider.can_touch && col.can_touch {
+            insert_ordered_pair(contacts, &rider.root_id, &col.id);
+        }
+        round::remember_support(rider, &col.id);
+        (rise - hit.distance).max(0.)
+    }
+
     fn fill(
         &mut self,
         ctx: &world::WorldRef,

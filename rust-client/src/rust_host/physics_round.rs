@@ -2986,7 +2986,7 @@ pub(super) fn fixed_impulse(
 
 pub(super) type Limits<'a> = Option<(Colliders<'a>, &'a CollisionFilter)>;
 
-fn remember_support(body: &mut SimulatedAssembly, id: &Arc<str>) {
+pub(super) fn remember_support(body: &mut SimulatedAssembly, id: &Arc<str>) {
     let old = body.other_supports.as_deref().unwrap_or_default();
     if !old.contains(id) {
         body.other_supports = Some(old.iter().chain(std::iter::once(id)).cloned().collect());
@@ -2995,7 +2995,7 @@ fn remember_support(body: &mut SimulatedAssembly, id: &Arc<str>) {
 
 // A positional correction is not a second impact. Clip the displacement
 // against fixed geometry without applying friction or restitution again.
-fn clearance(
+pub(super) fn clearance(
     ctx: &world::WorldRef,
     body: &mut SimulatedAssembly,
     dir: [f64; 3],

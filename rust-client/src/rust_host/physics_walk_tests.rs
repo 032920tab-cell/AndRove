@@ -2,7 +2,11 @@
 use super::*;
 
 fn run(body: &str) {
-    let (lua, _world, _sched) = tests::setup_world(vec![]);
+    run_after(body, "");
+}
+
+fn run_after(body: &str, after: &str) {
+    let (lua, world, sched) = tests::setup_world(vec![]);
     let setup = r#"
         local v = Vector3.new
         local function block(x, y, z, sx, sy, sz, class)
@@ -36,6 +40,10 @@ fn run(body: &str) {
         .set_name("walk")
         .exec()
         .unwrap();
+    if !after.is_empty() {
+        tests::pump_frames(&lua, &world, &sched, 1, 1./60.);
+        lua.load(after).exec().unwrap();
+    }
 }
 
 #[test]
@@ -1344,6 +1352,43 @@ fn moving_welded_platform_reports_the_deck_instead_of_the_chassis() {
         assert(root.Position.Y>7,tostring(root.Position))
         assert(math.abs(root.AssemblyLinearVelocity.X-4)<.1,tostring(root.AssemblyLinearVelocity))
     "#);
+}
+
+#[test]
+fn rising_lift_stops_at_head_clearance_and_resumes_after_roof_removal() {
+    run_after(r#"
+        local lift=block(0,20,0,20,2,20)
+        local roof=block(0,27.05,0,12,.1,12)
+        local ignored=block(0,26.45,0,12,.1,12)
+        local exclusion=Instance.new("NoCollisionConstraint",ignored)
+        exclusion.Part0,exclusion.Part1=root,ignored
+        local sensor=block(0,26.75,0,12,.1,12)
+        sensor.CanCollide=false
+        touched=false
+        root.Touched:Connect(function(part)
+            if part==roof then touched=true end
+        end)
+        lift.Anchored=false
+        lift.Material=Enum.Material.Slate
+        local drive=Instance.new("BodyVelocity",lift)
+        drive.MaxForce=v(0,1e8,0)
+        drive.P=1e8
+        drive.Velocity=v(0,6,0)
+        root.CFrame=CFrame.new(0,24,0)
+        h:Move(Vector3.zero,false)
+        steps(12)
+        for i=1,16 do
+            steps(1)
+            assert(math.abs(root.Position.Y-25)<.02,tostring(root.Position))
+            assert(math.abs(lift.Position.Y-21)<.02,tostring(lift.Position))
+            assert(math.abs(root.AssemblyLinearVelocity.Y)<.02,tostring(root.AssemblyLinearVelocity))
+            assert(math.abs(lift.AssemblyLinearVelocity.Y)<.02,tostring(lift.AssemblyLinearVelocity))
+            assert(h.FloorMaterial==Enum.Material.Slate,tostring(h.FloorMaterial))
+        end
+        roof.CanCollide=false
+        steps(12)
+        assert(root.Position.Y>26 and lift.Position.Y>22,tostring(root.Position))
+    "#, r#"assert(touched,"missing head contact")"#);
 }
 
 #[test]

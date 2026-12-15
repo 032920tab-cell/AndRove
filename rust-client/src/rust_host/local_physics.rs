@@ -4442,7 +4442,7 @@ fn run_simulation(
             solve_dynamic_collisions(
                 ctx, &mut assemblies, &mut contact_order, &no_collide,
                 &mut substep_contacts, &mut blocks,
-                Some(colliders),
+                Some((colliders, &mut nearby)),
             );
         }
         chains.solve(&mech_constraints, &mut assemblies, joint_loads, h, false, &pivots);
@@ -5397,7 +5397,7 @@ fn solve_dynamic_collisions(
     no_collide: &CollisionFilter,
     substep_contacts: &mut BTreeSet<(String, String)>,
     blocks: &mut ContactBlocks,
-    fixed: Option<Colliders<'_>>,
+    mut fixed: Option<(Colliders<'_>, &mut physics_walk::Nearby<'_>)>,
 ) {
     // Resolve supports bottom-up, even when a falling box entered the solver
     // before the sleeping stack. Keep assembly indices stable for constraints.
@@ -5406,7 +5406,7 @@ fn solve_dynamic_collisions(
             .then(i.cmp(&j)));
     }
     let has_hulls = blocks.shapes.present();
-    let limits = fixed.map(|c| (c, no_collide));
+    let limits = fixed.as_ref().map(|(c, _)| (*c, no_collide));
     blocks.rebuild_solids(order, assemblies);
     for (rank, &first) in order.iter().enumerate() {
         let mut next = rank + 1;
@@ -5520,9 +5520,6 @@ fn solve_dynamic_collisions(
                 b.pos[axis] += sign * pen * (inv_mb / inv_sum);
             }
 
-            blocks.moved(ra, i, a);
-            blocks.moved(rb, j, b);
-
             let mut normal = [0.0; 3];
             normal[axis] = sign;
             let rv = sub3(b.lin_vel, a.lin_vel);
@@ -5557,19 +5554,37 @@ fn solve_dynamic_collisions(
             // rider is not separating from the deck.
             if axis == 1 && (a.walk.is_some() || b.walk.is_some()) {
                 let (rider, deck, index, part, top, inverse) = if sign > 0. {
-                    (b, a, i, part_a, max_a[1], inv_ma)
+                    (&mut *b, &mut *a, i, part_a, max_a[1], inv_ma)
                 } else {
-                    (a, b, j, part_b, max_b[1], inv_mb)
+                    (&mut *a, &mut *b, j, part_b, max_b[1], inv_mb)
                 };
-                if rider.walk.is_some() && (deck.grounded || (deck.walk.is_none()
+                let supported = deck.grounded || (deck.walk.is_none()
                     && deck.lin_vel[1] > deck.freefall_y + 1e-7
-                    && rider.lin_vel[1] <= deck.lin_vel[1] + 1e-7))
-                {
-                    rider.grounded = true;
-                    rider.resting_on = Some((index, Some(part)));
-                    physics_walk::ride(rider, deck, top - pen * (inverse / inv_sum));
+                    && rider.lin_vel[1] <= deck.lin_vel[1] + 1e-7);
+                if rider.walk.is_some() {
+                    let mut drop = pen * (inverse / inv_sum);
+                    if let Some((cols, nearby)) = fixed.as_mut() {
+                        let blocked = nearby.lift_blocked(ctx, *cols, rider, pen - drop, no_collide, substep_contacts);
+                        if blocked > 0. {
+                            rider.pos[1] -= blocked;
+                            rider.lin_vel[1] = rider.lin_vel[1].min(0.);
+                            if !deck.grounded {
+                                let room = round::clearance(ctx, deck, [0.,-1.,0.], blocked, *cols, no_collide);
+                                deck.pos[1] -= room;
+                                deck.lin_vel[1] = deck.lin_vel[1].min(0.);
+                                drop += room;
+                            }
+                        }
+                    }
+                    if supported {
+                        rider.grounded = true;
+                        rider.resting_on = Some((index, Some(part)));
+                        physics_walk::ride(rider, deck, top - drop);
+                    }
                 }
             }
+            blocks.moved(ra, i, a);
+            blocks.moved(rb, j, b);
         }
     }
 }
