@@ -73,6 +73,71 @@ impl<const MODE: u8> UserData for Operation<MODE> {
     }
 }
 
+// Material codes from incoming geometry aren't limited to the built-in
+// terrain palette. Preserve all 32 bits when the script requests them.
+struct Layout {
+    material: bool,
+    index: bool,
+    solid: bool,
+    liquid: bool,
+    width: usize,
+}
+
+impl Layout {
+    fn new(channels: &[Channel]) -> Self {
+        let material = channels.contains(&Channel::Material);
+        Self {
+            material,
+            index: channels.contains(&Channel::Index),
+            solid: channels.contains(&Channel::Solid),
+            liquid: channels.contains(&Channel::Liquid),
+            width: channels.len() + 3 * usize::from(material),
+        }
+    }
+
+    fn pack(&self, cell: Cell) -> [u8; 7] {
+        let mut bytes = [0; 7];
+        let mut i = 0;
+        if self.material {
+            bytes[..4].copy_from_slice(&cell.material.to_le_bytes());
+            i = 4;
+        }
+        if self.index {
+            bytes[i] = cell.index();
+            i += 1;
+        }
+        if self.solid {
+            bytes[i] = cell.solid;
+            i += 1;
+        }
+        if self.liquid {
+            bytes[i] = cell.liquid;
+        }
+        bytes
+    }
+
+    fn unpack(&self, bytes: &[u8]) -> Cell {
+        let mut cell = Cell::from_voxel(None);
+        let mut i = 0;
+        if self.material {
+            cell.material = i32::from_le_bytes(bytes[..4].try_into().unwrap());
+            i = 4;
+        }
+        if self.index {
+            cell.custom_slot = bytes[i];
+            i += 1;
+        }
+        if self.solid {
+            cell.solid = bytes[i];
+            i += 1;
+        }
+        if self.liquid {
+            cell.liquid = bytes[i];
+        }
+        cell
+    }
+}
+
 fn start<const MODE: u8>(
     lua: &Lua,
     ctx: &WorldRef,
@@ -97,47 +162,93 @@ fn start<const MODE: u8>(
         // per pending operation. Charge the packed data to the VM heap.
         let size = op.region.size;
         let channels = op.channels.clone();
-        let packed = lua.create_buffer_with_capacity(7 * op.region.len())?;
-        with_grid(ctx, id, |grid| {
+        let layout = Layout::new(&channels);
+        let (packed, runs) = with_grid(ctx, id, |grid| {
             let w = ctx.borrow();
             let source = snapshot::Snapshot::read(&w, id);
-            let mut offset = 0;
+            let mut data = Vec::new();
+            let count = op.region.len();
+            // A region completely outside both grids needs no cell probes.
+            let end = std::array::from_fn::<_, 3, _>(|i| op.region.start[i] + size[i] as i32);
+            let local = grid.is_some_and(|g| {
+                (0..3).all(|i| op.region.start[i] <= g.bounds_max[i] && end[i] > g.bounds_min[i])
+            });
+            let received = source.as_ref().is_some_and(|s| {
+                let world = |pos: [i32; 3]| pos.map(|v| f64::from(v) * CELL_SIZE);
+                s.range(world(op.region.start), world(end))
+                    .iter()
+                    .all(|r| !r.is_empty())
+            });
+            if !local && !received && count > 1 {
+                let air = layout.pack(Cell::from_voxel(None));
+                for start in (0..count).step_by(256) {
+                    data.extend_from_slice(&air[..layout.width]);
+                    data.push(((count - start).min(256) - 1) as u8);
+                }
+                return (data, true);
+            }
+            let mut previous = [0; 7];
+            let mut run = 0usize;
+            let mut runs = true;
             for x in 0..size[0] {
                 for y in 0..size[1] {
                     for z in 0..size[2] {
-                        let cell = Cell::from_voxel(
-                            snapshot::lookup(grid, source.as_ref(), op.region.at(x, y, z)).as_ref(),
-                        );
-                        let [a, b, c, d] = cell.material.to_le_bytes();
-                        packed.write_bytes(
-                            offset,
-                            &[a, b, c, d, cell.custom_slot, cell.solid, cell.liquid],
-                        );
-                        offset += 7;
+                        let voxel = snapshot::lookup(grid, source.as_ref(), op.region.at(x, y, z));
+                        let bytes = layout.pack(Cell::from_voxel(voxel.as_ref()));
+                        if runs && run != 0 && bytes == previous && run < 256 {
+                            run += 1;
+                            *data.last_mut().unwrap() = (run - 1) as u8;
+                            continue;
+                        }
+                        // A fragmented region can cost more as runs. Switch
+                        // once to fixed-width records, never reread the grid.
+                        if runs && data.len() + layout.width + 1 > count * layout.width {
+                            let mut raw = Vec::with_capacity(count * layout.width);
+                            for record in data.chunks_exact(layout.width + 1) {
+                                for _ in 0..=record[layout.width] {
+                                    raw.extend_from_slice(&record[..layout.width]);
+                                }
+                            }
+                            data = raw;
+                            runs = false;
+                        }
+                        data.extend_from_slice(&bytes[..layout.width]);
+                        if runs {
+                            data.push(0);
+                            previous = bytes;
+                            run = 1;
+                        }
                     }
                 }
             }
+            (data, runs)
         });
+        // An immutable Luau string charges pending bytes to the VM and
+        // allows a single borrowed slice during sequential decoding.
+        let payload = lua.create_string(&packed)?;
         Some(signals::deferred_once(
             lua,
             ctx,
-            single_return(Value::Buffer(packed)),
+            single_return(Value::String(payload)),
             move |lua, args| {
-                let Some(Value::Buffer(packed)) = args.front() else {
+                let Some(Value::String(data)) = args.front() else {
                     return Err(err("Missing voxel snapshot"));
                 };
-                if packed.len() != 7 * size.iter().product::<usize>() {
-                    return Err(err("Invalid voxel snapshot"));
-                }
-                channel_tables(lua, size, &channels, |x, y, z| {
-                    let [a, b, c, d, custom_slot, solid, liquid] =
-                        packed.read_bytes(7 * ((x * size[1] + y) * size[2] + z));
-                    Cell {
-                        material: i32::from_le_bytes([a, b, c, d]),
-                        custom_slot,
-                        solid,
-                        liquid,
+                let bytes = data.as_bytes();
+                let mut records = bytes.chunks_exact(layout.width + usize::from(runs));
+                let mut remaining = 0;
+                let mut cell = Cell::from_voxel(None);
+                channel_tables(lua, size, &channels, |_, _, _| {
+                    if remaining == 0 {
+                        let record = records.next().expect("one packed record per voxel or run");
+                        cell = layout.unpack(record);
+                        if runs {
+                            remaining = record[layout.width];
+                        }
+                    } else {
+                        remaining -= 1;
                     }
+                    cell
                 })
             },
         )?)

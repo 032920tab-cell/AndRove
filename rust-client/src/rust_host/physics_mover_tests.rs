@@ -6049,11 +6049,58 @@ fn terrain_pending_read_uses_less_vm_heap_than_expanded_channels() {
     lua.gc_collect().unwrap();
     let expanded=lua.used_memory().saturating_sub(before);
     eprintln!("terrain VM heap: queued={queued} expanded={expanded}");
-    assert!(queued*2<expanded);
+    assert!(queued*20<expanded);
     lua.load("block=nil").exec().unwrap();
     tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
     lua.gc_collect().unwrap();
-    assert!(lua.used_memory().saturating_sub(base)<queued);
+    assert!(lua.used_memory().saturating_sub(base)<expanded/8);
+}
+
+#[test]
+fn terrain_pending_reads_preserve_every_channel_subset_and_fragmented_runs() {
+    let (lua,ctx,sched)=tests::setup_world(vec![]);
+    lua.load(r#"
+        local t,v,m=workspace.Terrain,Vector3.new,Enum.Material
+        local r=Region3.new(Vector3.zero,v(4,4,4096))
+        local names={"LiquidOccupancy","SolidOccupancy","SolidMaterialIndex","SolidMaterial"}
+        t:SetMaterialSlot(45,m.Rock,"",Color3.new())
+        local mat,solid,water={},{},{}
+        for z=1,1024 do
+            local odd=z<=300 or z%2==1
+            mat[z]=odd and 45 or 6
+            solid[z]=odd and .25 or .5
+            water[z]=odd and .5 or 0
+        end
+        t:WriteVoxelChannels(r,4,{SolidMaterialIndex={{mat}},SolidOccupancy={{solid}},LiquidOccupancy={{water}}})
+        local expected=t:ReadVoxelChannels(r,4,names)
+        deliveries=0
+        local outside=Region3.new(v(-4,0,0),v(0,4,1028))
+        t:ReadVoxelsAsync_beta(outside,4,names).Ready:Connect(function(block)
+            assert(block.SolidMaterial[1][1][257]==m.Air and block.SolidOccupancy[1][1][257]==0)
+            deliveries+=1
+        end)
+        for mask=1,15 do
+            local selected={}
+            for i,name in names do
+                if bit32.btest(mask,2^(i-1)) then table.insert(selected,name) end
+            end
+            local op=t:ReadVoxelsAsync_beta(r,4,selected)
+            op.Ready:Connect(function(block)
+                for _,name in names do
+                    if table.find(selected,name) then
+                        local actual,want=block[name][1][1],expected[name][1][1]
+                        for z=1,1024 do assert(actual[z]==want[z],name) end
+                    else
+                        assert(block[name]==nil)
+                    end
+                end
+                deliveries+=1
+            end)
+        end
+        t:Clear()
+    "#).exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,10,1./60.);
+    lua.load("assert(deliveries==16,tostring(deliveries))").exec().unwrap();
 }
 
 #[test]
