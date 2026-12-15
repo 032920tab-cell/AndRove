@@ -71,6 +71,7 @@ mod spin;
 mod box_contact;
 #[path = "physics_poly.rs"]
 mod poly;
+pub(in crate::rust_host) use poly::visit_faces as visit_poly_faces;
 pub(in crate::rust_host) use poly::disc_patch;
 #[path = "physics_drum.rs"]
 mod drum;

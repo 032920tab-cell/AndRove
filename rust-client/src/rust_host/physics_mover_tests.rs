@@ -5981,6 +5981,72 @@ fn gravity_starts_offset_sockets_and_welded_pendulums_in_both_orders() {
 }
 
 #[test]
+fn make_joints_cap_rims_distinguish_positive_overlap_from_tangency() {
+    run(r#"
+        p.Shape=Enum.PartType.Cylinder
+        p.Size=v(2,40,40)
+        p.RightSurface=Enum.SurfaceType.Weld
+        local q=body(0)
+        local rot=CFrame.Angles(math.pi/32,0,0)
+        for _,shape in {Enum.PartType.Block,Enum.PartType.Cylinder} do
+            q.Shape=shape
+            q.Size=v(2,2,1)
+            for _,delta in {0,.03,-.03} do
+                q.CFrame=p.CFrame*rot*CFrame.new(2,21+delta,0)
+                p:MakeJoints({q})
+                assert(#q:GetJoints()==(delta<0 and 1 or 0),tostring(shape).."/"..delta)
+                p:BreakJoints()
+            end
+        end
+        p.Size=v(2,8,4)
+        q.Size=v(2,6,2)
+        q.CFrame=p.CFrame*CFrame.new(2,4.99,0)*CFrame.Angles(math.pi/2,0,0)
+        q:MakeJoints({p})
+        assert(#p:GetJoints()==1)
+    "#);
+}
+
+#[test]
+fn make_joints_drives_steep_wedge_and_clips_both_corner_slopes() {
+    run(r#"
+        p.Shape=Enum.PartType.Wedge
+        p.Size=v(6,8,2)
+        p.CFrame=CFrame.new(0,30,0)*CFrame.Angles(.2,.7,.3)
+        p.Anchored=true
+        local function pad(pt,n)
+            local q=body(0)
+            q.Size=Vector3.one
+            local normal=p.CFrame:VectorToWorldSpace(n.Unit)
+            q.CFrame=CFrame.lookAt(p.CFrame:PointToWorldSpace(pt)+normal*.5,p.CFrame:PointToWorldSpace(pt))
+            return q,normal
+        end
+        p.TopSurface=Enum.SurfaceType.Motor
+        p.TopSurfaceInput=Enum.InputType.Constant
+        p.TopParamB=.1
+        local wheel,axis=pad(Vector3.zero,v(0,1,-4))
+        local start=wheel.Position
+        p:MakeJoints({wheel})
+        assert(#wheel:GetJoints()==1)
+        step()
+        near(wheel.Position,start)
+        near(wheel.AssemblyAngularVelocity,axis*6)
+        p:BreakJoints()
+        p.Shape=Enum.PartType.CornerWedge
+        p.Size=v(6,6,6)
+        local left=pad(v(-1,-1,-1),v(-1,1,0))
+        local back=pad(v(1,-1,1),v(0,1,1))
+        local miss=pad(v(2,2,2),v(-1,1,0))
+        for _,part in {left,back,miss} do part.FrontSurface=Enum.SurfaceType.Weld end
+        local before=left.CFrame
+        p:MakeJoints({left,back,miss})
+        assert(#left:GetJoints()==1 and #back:GetJoints()==1)
+        assert(#miss:GetJoints()==0,"outside triangular patch")
+        near(left.Position,before.Position)
+        near(left.CFrame.RightVector,before.RightVector)
+    "#);
+}
+
+#[test]
 fn make_joints_wedge_back_and_part_hinge_exclude_nonplanar_contacts() {
     run(r#"
         p.BackSurface=Enum.SurfaceType.Hinge

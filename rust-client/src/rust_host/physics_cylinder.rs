@@ -49,8 +49,9 @@ impl Spin {
             return Self::passive_hinge();
         };
         let axis = col0(&frame);
-        let i = (0..3).max_by(|&a,&b| axis[a].abs().total_cmp(&axis[b].abs())).unwrap();
-        let face = if axis[i] >= 0. { ["Right","Top","Back"][i] } else { ["Left","Bottom","Front"][i] };
+        let shape = geometry::simulation_shape(&ctx.borrow(),part);
+        let i = geometry::surface_joints::surface_axis(shape,axis);
+        let face = ["Right","Top","Back","Left","Bottom","Front"][i];
         let param = |suffix, default| read_number(ctx, part, &format!("{face}Param{suffix}")).unwrap_or(default);
         let input = match read_enum_val(ctx, part, &format!("{face}SurfaceInput")) {
             Some(12) => param("B", 0.5),

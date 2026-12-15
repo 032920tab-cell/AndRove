@@ -36,7 +36,34 @@ struct Face {
     center: V,
     tangent: V,
     vertices: Vec<V>,
+    radii: Option<[f64; 2]>,
     kind: i64,
+}
+
+// Use the same surface key when building a joint and when the motor
+// samples its C0 axis. The slope does not change identity with aspect ratio.
+pub(in crate::rust_host) fn surface_axis(shape: u8, axis: V) -> usize {
+    if axis[1] > 1e-6 {
+        if shape == 3 && axis[2] < -1e-6 {
+            return 1;
+        }
+        if shape == 4 {
+            if axis[0] < -1e-6 {
+                return 3;
+            }
+            if axis[2] > 1e-6 {
+                return 2;
+            }
+        }
+    }
+    let i = (0..3)
+        .max_by(|&a, &b| axis[a].abs().total_cmp(&axis[b].abs()))
+        .unwrap();
+    if axis[i] < 0. {
+        i + 3
+    } else {
+        i
+    }
 }
 
 fn faces(ctx: &WorldRef, w: &world::World, p: &CachedPart) -> Vec<Face> {
@@ -54,9 +81,44 @@ fn faces(ctx: &WorldRef, w: &world::World, p: &CachedPart) -> Vec<Face> {
     }
     // Use the same orthonormal basis as FixedGeometry. A raw float32
     // normal drifts off the hull support plane across wide rotated parts.
-    let axes = axes_rot(&orthonormal_rotation(p.rotation()));
+    let rotation = orthonormal_rotation(p.rotation());
+    let axes = axes_rot(&rotation);
     let half = p.size.map(|s| s * 0.5);
     let mut result = Vec::new();
+    let surface = |key: &str| {
+        joint_graph::property_in_world(w, &p.id, key)
+            .ok()
+            .and_then(|value| value.get("$enum")?.get("value")?.as_i64())
+            .unwrap_or(0)
+    };
+    if mesh.is_none() && shape != 2 {
+        crate::rust_host::frame_phases::local_physics::visit_poly_faces(
+            shape,
+            rotation,
+            half,
+            |normal, points| {
+                let index = surface_axis(shape, mul_t(rotation, normal));
+                let center = add3(
+                    p.pos,
+                    scale3(
+                        points.iter().copied().fold([0.; 3], add3),
+                        1. / points.len() as f64,
+                    ),
+                );
+                let edge = sub3(points[1], points[0]);
+                let tangent = scale3(edge, 1. / length3(edge));
+                result.push(Face {
+                    normal,
+                    center,
+                    tangent,
+                    vertices: points.iter().map(|&pt| add3(p.pos, pt)).collect(),
+                    radii: None,
+                    kind: surface(KEYS[index]),
+                });
+            },
+        );
+        return result;
+    }
     for (face, key) in KEYS.iter().enumerate() {
         let i = face % 3;
         if shape == 2 && i != 0 {
@@ -66,10 +128,7 @@ fn faces(ctx: &WorldRef, w: &world::World, p: &CachedPart) -> Vec<Face> {
         let normal = scale3(axes[i], sign);
         let center = add3(p.pos, scale3(normal, half[i]));
         let tangent = axes[(i + 1) % 3];
-        let kind = joint_graph::property_in_world(w, &p.id, key)
-            .ok()
-            .and_then(|value| value.get("$enum")?.get("value")?.as_i64())
-            .unwrap_or(0);
+        let kind = surface(key);
         if let Some(mesh) = &mesh {
             for tri in mesh.face_triangles(None, normal) {
                 // Decoded triangle winding can be inconsistent. Only accept
@@ -87,54 +146,99 @@ fn faces(ctx: &WorldRef, w: &world::World, p: &CachedPart) -> Vec<Face> {
                     center: add3(p.pos, scale3(normal, depth)),
                     tangent,
                     vertices: tri.to_vec(),
+                    radii: None,
                     kind,
                 });
             }
-            continue;
-        }
-        let mut vertices = Vec::new();
-        if shape == 2 {
-            for k in 0..32 {
-                let (s, c) = (std::f64::consts::TAU * k as f64 / 32.).sin_cos();
-                vertices.push(add3(
-                    center,
-                    add3(scale3(axes[1], half[1] * c), scale3(axes[2], half[2] * s)),
-                ));
-            }
-        } else {
-            for (u, v) in [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)] {
-                let mut corner = [0.; 3];
-                corner[i] = sign;
-                corner[(i + 1) % 3] = u;
-                corner[(i + 2) % 3] = v;
-                if corner[1] > 0.
-                    && ((shape == 3 && corner[2] < 0.)
-                        || (shape == 4 && (corner[0] < 0. || corner[2] > 0.)))
-                {
-                    continue;
-                }
-                vertices
-                    .push((0..3).fold(p.pos, |x, j| add3(x, scale3(axes[j], corner[j] * half[j]))));
-            }
-        }
-        if vertices.len() < 3 {
             continue;
         }
         result.push(Face {
             normal,
             center,
             tangent,
-            vertices,
+            vertices: Vec::new(),
+            radii: Some([half[1], half[2]]),
             kind,
         });
     }
     result
 }
 
+// Scale one cap into the unit circle. A polygon intersects it if it
+// contains the origin or any of its edges passes through the disk.
+fn cap_overlap(cap: &Face, radii: [f64; 2], other: &Face) -> bool {
+    let [rx, ry] = radii;
+    let limit = 1. - EPS / rx.min(ry);
+    if limit <= 0. {
+        return false;
+    }
+    let y = cross(cap.normal, cap.tangent);
+    let map = |v| [dot3(v, cap.tangent) / rx, dot3(v, y) / ry, 0.];
+    if let Some([u, v]) = other.radii {
+        let center = map(sub3(other.center, cap.center));
+        if dot3(center, center) < limit * limit {
+            return true;
+        }
+        let a = map(scale3(other.tangent, u));
+        let b = map(scale3(cross(other.normal, other.tangent), v));
+        // Minimize |center + a*s + b*t|^2 subject to s^2+t^2 <= 1.
+        // For an exterior point the multiplier increases monotonically
+        // as the admissible radius shrinks.
+        let (aa, ab, bb) = (dot3(a, a), dot3(a, b), dot3(b, b));
+        let (ac, bc) = (-dot3(a, center), -dot3(b, center));
+        let det = (a[0] * b[1] - a[1] * b[0]).powi(2);
+        let solve = |k: f64| {
+            let d = det + k * (aa + bb + k);
+            [((bb + k) * ac - ab * bc) / d, ((aa + k) * bc - ab * ac) / d]
+        };
+        let [s, t] = solve(0.);
+        if s * s + t * t <= 1. {
+            return true;
+        }
+        let (mut lo, mut hi) = (0., ac.hypot(bc));
+        for _ in 0..52 {
+            let mid = (lo + hi) * 0.5;
+            let [s, t] = solve(mid);
+            if s * s + t * t > 1. {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        let [s, t] = solve(hi);
+        let closest = add3(center, add3(scale3(a, s), scale3(b, t)));
+        return dot3(closest, closest) < limit * limit;
+    }
+    let mut signs = 0;
+    let mut prev = map(sub3(*other.vertices.last().unwrap(), cap.center));
+    for &vertex in &other.vertices {
+        let next = map(sub3(vertex, cap.center));
+        let edge = sub3(next, prev);
+        let t = (-dot3(prev, edge) / dot3(edge, edge)).clamp(0., 1.);
+        let q = add3(prev, scale3(edge, t));
+        if dot3(q, q) < limit * limit {
+            return true;
+        }
+        signs |= if prev[0] * next[1] > prev[1] * next[0] {
+            1
+        } else {
+            2
+        };
+        prev = next;
+    }
+    signs != 3
+}
+
 fn overlaps(a: &Face, b: &Face) -> bool {
     if dot3(a.normal, b.normal) > -1. + 1e-8 || dot3(a.normal, sub3(a.center, b.center)).abs() > EPS
     {
         return false;
+    }
+    if let Some(r) = a.radii {
+        return cap_overlap(a, r, b);
+    }
+    if let Some(r) = b.radii {
+        return cap_overlap(b, r, a);
     }
     for f in [a, b] {
         for (i, &v) in f.vertices.iter().enumerate() {

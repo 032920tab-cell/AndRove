@@ -26,7 +26,7 @@ const CORNER: &[&[usize]] = &[
 ];
 
 // Pressure queries only need oriented faces, not the edge axes used for SAT.
-pub(super) fn visit_faces(shape: u8, rot: [f64; 9], half: V, mut visit: impl FnMut(V, &[V])) {
+pub(in crate::rust_host) fn visit_faces(shape: u8, rot: [f64; 9], half: V, mut visit: impl FnMut(V, &[V])) {
     let hull = Hull::faces_only(shape, rot, half);
     for (face, normal) in hull.faces.iter().zip(hull.normals) {
         let mut points = [[0.; 3]; 4];
