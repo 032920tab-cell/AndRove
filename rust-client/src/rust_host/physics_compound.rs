@@ -198,8 +198,14 @@ impl Shapes {
     ) -> bool {
         use crate::collision_world::{Collider, ShapeKind};
         let (center, radius) = physics_walk::head_sphere(rider);
-        let area = Aabb3::from_center_extents(center, [radius; 3]);
+        // Trace the head relative to the object's final frame. A thin panel
+        // may have crossed the entire sphere before the endpoint check.
+        let relative = sub3(sub3(rider.pos, rider.step_start), sub3(object.pos, object.step_start));
+        let sweep = relative[1] > 1e-7;
+        let mut area = Aabb3::from_center_extents(center, [radius; 3]);
+        if sweep { area = area.swept(scale3(relative, -1.)); }
         if !area.overlaps(&self.bounds(object_index, object), 0.) { return false; }
+        let travel = if sweep { len3(relative) } else { 0. };
         let mut best = None;
         for piece in self.pieces(object_index, object) {
             if !piece.bounds.overlaps(&area, 0.) { continue; }
@@ -208,7 +214,12 @@ impl Shapes {
             let pose = precise::piece(object, piece.index);
             let kind = ShapeKind::of("Part", Some(pose.shape));
             let Some(c) = Collider::new(kind, pose.position, pose.rotation, pose.size, false) else { continue };
-            let Some((n, depth)) = c.sphere_contact(center, radius) else { continue };
+            let swept = if sweep {
+                let dir = scale3(relative, 1. / travel);
+                c.head_impact(sub3(center, relative), dir, radius, travel)
+                    .map(|(distance, normal)| (normal, (travel - distance).max(0.) * -dot3(dir, normal)))
+            } else { None };
+            let Some((n, depth)) = swept.or_else(|| c.sphere_contact(center, radius)) else { continue };
             if n[1] >= -1e-6 { continue; }
             if touch && rider.can_touch { insert_ordered_pair(contacts, &rider.root_id, id); }
             if best.is_none_or(|(_, d)| depth > d) { best = Some((n, depth)); }

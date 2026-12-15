@@ -1390,6 +1390,37 @@ fn moving_welded_platform_reports_the_deck_instead_of_the_chassis() {
 }
 
 #[test]
+fn fast_falling_panels_cannot_cross_the_head_between_steps() {
+    run(r#"
+        -- Put distant bodies between the panel and rider in height order,
+        -- so the collision must survive block culling.
+        for i=1,64 do
+            local p=block(50+i*3,2.99+i*.0008,0,1,1,1)
+            p.Anchored=false
+        end
+        local panel=block(0,7,0,4,.1,4)
+        local miss=block(.72,7,.72,.1,.1,.1)
+        local ignored=block(0,7,0,2,.1,2)
+        for _,pair in {{panel,miss},{panel,ignored},{miss,ignored}} do
+            local skip=Instance.new("NoCollisionConstraint",pair[1])
+            skip.Part0,skip.Part1=pair[1],pair[2]
+        end
+        local rule=Instance.new("NoCollisionConstraint",ignored)
+        rule.Part0,rule.Part1=root,ignored
+        for _,p in {panel,miss,ignored} do
+            p.Anchored=false
+            p.AssemblyLinearVelocity=v(0,-240,0)
+        end
+        h:Move(Vector3.zero,false)
+        steps(1)
+        assert(math.abs(panel.Position.Y-5.05)<.01,tostring(panel.Position))
+        assert(math.abs(panel.AssemblyLinearVelocity.Y)<.01)
+        assert(table.find(root:GetTouchingParts(),panel))
+        assert(miss.Position.Y<4 and ignored.Position.Y<4)
+    "#);
+}
+
+#[test]
 fn falling_platform_rests_on_controller_head_and_releases_on_departure() {
     for welded in [false,true] {
         run_after(&format!(r#"

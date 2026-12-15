@@ -5439,11 +5439,15 @@ fn solve_dynamic_collisions(
     }
     let has_hulls = blocks.shapes.present();
     let limits = fixed.as_ref().map(|(c, _)| (*c, no_collide));
-    blocks.rebuild_solids(order, assemblies);
+    let sweep_heads = blocks.rebuild_solids(order, assemblies);
     for (rank, &first) in order.iter().enumerate() {
         let mut next = rank + 1;
         while next < order.len() {
-            if next % RUN == 0 && blocks.misses(next / RUN, blocks.shapes.bounds(first, &assemblies[first])) {
+            if next % RUN == 0 && blocks.misses(next / RUN, {
+                let body = &assemblies[first];
+                let bounds = blocks.shapes.bounds(first, body);
+                if sweep_heads { bounds.swept(sub3(body.step_start, body.pos)) } else { bounds }
+            }) {
                 next += RUN;
                 continue;
             }

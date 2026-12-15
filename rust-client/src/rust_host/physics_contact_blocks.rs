@@ -54,8 +54,14 @@ impl SimulatedAssembly {
 }
 
 impl ContactBlocks {
-    pub(super) fn rebuild_solids(&mut self, order: &[usize], bodies: &[SimulatedAssembly]) {
-        self.fill(order, |shapes, &idx| shapes.bounds(idx, &bodies[idx]));
+    pub(super) fn rebuild_solids(&mut self, order: &[usize], bodies: &[SimulatedAssembly]) -> bool {
+        let walking = order.len() >= MIN_BODIES && order.iter().any(|&i| bodies[i].walk.is_some());
+        self.fill(order, |shapes, &idx| {
+            let body = &bodies[idx];
+            let bounds = shapes.bounds(idx, body);
+            if walking { bounds.swept(sub3(body.step_start, body.pos)) } else { bounds }
+        });
+        walking
     }
 
     pub(super) fn rebuild<T>(&mut self, rows: &[T], bounds: impl Fn(&T) -> Aabb3) {

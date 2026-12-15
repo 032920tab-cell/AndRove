@@ -100,6 +100,28 @@ fn cross(a: Vec3, b: Vec3) -> Vec3 {
 }
 
 impl Collider {
+    /// Distance and outward normal for a sphere approaching an underside.
+    /// The caller supplies a unit direction in the collider's rest frame.
+    pub(crate) fn head_impact(&self, start: Vec3, dir: Vec3, radius: f64, limit: f64) -> Option<(f64, Vec3)> {
+        let mut t = 0.0;
+        for _ in 0..20 {
+            let position = std::array::from_fn(|k| start[k] + dir[k] * t);
+            // Inflating by the remaining travel gives the surface gap.
+            let probe = radius + (limit - t) + 1e-6;
+            let (normal, depth) = self.sphere_contact(position, probe)?;
+            let approach = -dot(dir, normal);
+            if approach <= EPS { return None; }
+            let gap = probe - depth - radius;
+            if gap <= 1e-7 {
+                return (normal[1] < -1e-6 && (t > 0.0 || gap >= -1e-6)).then_some((t, normal));
+            }
+            // Convex shapes cannot be hit before the supporting plane.
+            t += gap / approach;
+            if t > limit { break; }
+        }
+        None
+    }
+
     pub(crate) fn new(kind: ShapeKind, center: Vec3, rotation: [f64; 9], size: Vec3, climbable: bool) -> Option<Self> {
         if !center.iter().chain(rotation.iter()).chain(size.iter()).all(|v| v.is_finite())
             || size.iter().any(|v| *v <= 0.0)
@@ -620,31 +642,10 @@ impl CollisionWorld {
         let mut best = None;
         for &i in scratch.iter() {
             let shape = &self.colliders[i as usize];
-            let mut t = 0.0;
-            for _ in 0..20 {
+            if let Some((t, normal)) = shape.head_impact(start, dir, radius, limit) {
                 let position = std::array::from_fn(|k| start[k] + dir[k] * t);
-                // Inflating by the remaining travel gives the surface gap
-                // for every reachable shape, using the regular contact math.
-                let probe = radius + (limit - t) + 1e-6;
-                let Some((normal, depth)) = shape.sphere_contact(position, probe) else { break };
-                let approach = -dot(dir, normal);
-                if approach <= EPS {
-                    break;
-                }
-                let gap = probe - depth - radius;
-                if gap <= 1e-7 {
-                    // Leave pre-existing penetrations to the overlap solver.
-                    if normal[1] < -1e-6 && (t > 0.0 || gap >= -1e-6) {
-                        best = Some(RayHit { distance: t, position, normal, collider: i });
-                        limit = t;
-                    }
-                    break;
-                }
-                // Convex shapes cannot be hit before the supporting plane.
-                t += gap / approach;
-                if t > limit {
-                    break;
-                }
+                best = Some(RayHit { distance: t, position, normal, collider: i });
+                limit = t;
             }
         }
         best
