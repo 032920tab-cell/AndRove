@@ -2844,6 +2844,9 @@ fn run_simulation(
 
     // Map Humanoids under `world_root_id` by their resolved character root part.
     let mut humanoid_by_root: HashMap<String, (String, String)> = HashMap::new();
+    // Passive rigs use normal part physics, but their sleeping record still
+    // watches the Humanoid so enabling evaluation wakes the controller.
+    let mut passive_rigs = HashMap::new();
     for id in &scan.humanoids {
         if excluded_hum == Some(&**id) {
             continue;
@@ -2867,6 +2870,38 @@ fn run_simulation(
                 continue;
             }
             if filter_parts.is_none_or(|f| f.contains(&hrp)) {
+                // Without automatic evaluation the rig is an ordinary assembly:
+                // no hip clearance, floor sensors, forced collision or drive.
+                // A scripted state still produces local events.
+                if !humanoid_state::evaluates(ctx, id) {
+                    let mut expired = None;
+                    let pending = {
+                        let mut st = state_rc.borrow_mut();
+                        st.active_roots.insert(hrp.clone());
+                        passive_rigs.insert(hrp, id.as_ref());
+                        st.active_humanoids.get_mut(&**id).and_then(|ctrl| {
+                            expired = advance_move_timeout(ctrl, dt);
+                            ctrl.initialized = false;
+                            ctrl.sampled_floor = false;
+                            ctrl.floor_velocity = [0.; 3];
+                            ctrl.loose_support = None;
+                            ctrl.grip = None;
+                            ctrl.sliding = false;
+                            ctrl.last_speed = -1.;
+                            ctrl.pending_state.take()
+                        })
+                    };
+                    if let Some(next) = pending {
+                        emit_humanoid_state_change(lua, ctx, id, next)?;
+                    }
+                    if let Some(sequence) = expired {
+                        crate::rust_host::movement::finish_local_walk(ctx, id, sequence)?;
+                        clear_walk_input(ctx, id);
+                        signals::fire(lua, ctx, id, "MoveToFinished",
+                            MultiValue::from_vec(vec![Value::Boolean(false)]))?;
+                    }
+                    continue;
+                }
                 humanoid_by_root.insert(hrp, (id.to_string(), char_id));
             }
         }
@@ -3890,6 +3925,13 @@ fn run_simulation(
             if awake && !st.active_roots.contains(asm.root_id.as_ref()) {
                 st.active_roots.insert(asm.root_id.to_string());
             }
+            if !awake {
+                if let Some(&hid) = passive_rigs.get(asm.root_id.as_ref()) {
+                    if st.active_humanoids.get(hid).is_some_and(|ctrl| ctrl.move_to.is_none()) {
+                        st.active_humanoids.remove(hid);
+                    }
+                }
+            }
         }
         if workspace_step {
             let mut st = state_rc.borrow_mut();
@@ -3900,6 +3942,8 @@ fn run_simulation(
                 .or_else(|| asm.floor_index.map(|index| colliders.get(index).id.as_ref()))
                 .or(afloat);
             if let Some(support) = floor_id.filter(|_| sleeping) {
+                let watched = asm.humanoid_id.as_deref()
+                    .or_else(|| passive_rigs.get(asm.root_id.as_ref()).copied());
                 let mut bounds = Aabb3::from_center_extents(asm.pos, world_extents(&asm.rot, asm.collision_half()));
                 bounds.min[1] -= asm.foot_clearance;
                 if asm.compound() {
@@ -3907,7 +3951,7 @@ fn run_simulation(
                         water.is_some());
                 }
                 if let Some(old) = st.sleeping.get_mut(asm.root_id.as_ref()).filter(|old| {
-                    old.support.as_ref() == support && old.humanoid == asm.humanoid_id
+                    old.support.as_ref() == support && old.humanoid.as_deref() == watched
                 }) {
                     old.bounds = bounds;
                     old.other_supports = asm.other_supports.clone();
@@ -3915,7 +3959,7 @@ fn run_simulation(
                     st.sleeping.insert(asm.root_id.to_string(), SleepingBody {
                         support: support.into(),
                         other_supports: asm.other_supports.clone(),
-                        humanoid: asm.humanoid_id.clone(),
+                        humanoid: watched.map(str::to_owned),
                         bounds,
                     });
                 }
@@ -5421,15 +5465,8 @@ fn prepare_humanoid_controls(
     // Sitting or standing on a platform stops the walking controller. It
     // does not freeze gravity, BodyMovers or a free-physics character.
     let controller_stop = settings.enabled.then_some([0.; 2]);
-    if let Some(goal) = ctrl.move_to.as_mut() {
-        ctrl.swim_y = 0.;
-        goal.elapsed += dt;
-        if goal.elapsed >= MOVE_TO_TIMEOUT_SECONDS {
-            let sequence = goal.sequence;
-            ctrl.move_to = None;
-            // The time limit still applies when the controller cannot walk.
-            return (controller_stop, None, Some((sequence, false)));
-        }
+    if let Some(sequence) = advance_move_timeout(ctrl, dt) {
+        return (controller_stop, None, Some((sequence, false)));
     }
     if !settings.enabled || settings.stopped {
         if ctrl.move_to.is_some() {
@@ -5665,6 +5702,9 @@ fn emit_gait_speed(
         12 => "Climbing",
         _ => return Ok(()),
     };
+    if !read_humanoid_state_enabled(ctx, hid, i32::from(state)) {
+        return Ok(());
+    }
     if let Some(ctrl) = state_rc.borrow_mut().active_humanoids.get_mut(hid) {
         if !entered && (speed - ctrl.last_speed).abs() <= 1.0e-3 {
             return Ok(());
@@ -6428,6 +6468,17 @@ fn compute_humanoid_foot_clearance(ctx: &world::WorldRef, hid: &str, char_id: &s
     hip + leg.and_then(|id| read_part_size(ctx, &id)).map_or(0., |size| size[1])
 }
 
+// The time limit still applies when the controller cannot walk.
+fn advance_move_timeout(ctrl: &mut HumanoidController, dt: f64) -> Option<u64> {
+    let goal = ctrl.move_to.as_mut()?;
+    ctrl.swim_y = 0.;
+    goal.elapsed += dt;
+    if goal.elapsed < MOVE_TO_TIMEOUT_SECONDS {
+        return None;
+    }
+    ctrl.move_to.take().map(|goal| goal.sequence)
+}
+
 fn clear_walk_input(ctx: &world::WorldRef, hid: &str) {
     let _ = world::set_engine_property(ctx, hid, "MoveDirection", json!({"$vector3":[0.,0.,0.]}), None);
     let _ = world::set_engine_property(ctx, hid, "__HumanoidMoveInput", json!([0.,0.,0.]), None);
@@ -6476,6 +6527,9 @@ fn read_humanoid_state_enabled(ctx: &world::WorldRef, hid: &str, state_val: i32)
     let key = match state_val {
         3 => "__HumanoidStateEnabled_3",
         4 => "__HumanoidStateEnabled_4",
+        5 => "__HumanoidStateEnabled_5",
+        7 => "__HumanoidStateEnabled_7",
+        8 => "__HumanoidStateEnabled_8",
         12 => "__HumanoidStateEnabled_12",
         _ => {
             other = format!("__HumanoidStateEnabled_{state_val}");

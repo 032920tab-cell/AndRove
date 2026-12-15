@@ -62,6 +62,14 @@ fn active_event(value: i32) -> Option<&'static str> {
         _ => None,
     }
 }
+pub(super) fn evaluates(ctx: &WorldRef, id: &str) -> bool {
+    let w = ctx.borrow();
+    w.nodes.get(id).and_then(|node| {
+        node.local_overrides.get("EvaluateStateMachine")
+            .or_else(|| node.properties.get("EvaluateStateMachine"))
+    }).and_then(Json::as_bool) != Some(false)
+}
+
 pub(super) fn emit(
     lua: &Lua,
     ctx: &WorldRef,
@@ -69,7 +77,7 @@ pub(super) fn emit(
     old: Option<i32>,
     next: i32,
 ) -> mlua::Result<()> {
-    if old != Some(next) {
+    if old != Some(next) && evaluates(ctx, id) {
         super::client_replication::state(ctx, id, next);
     }
     let Some(old) = old.filter(|old| *old != next) else {

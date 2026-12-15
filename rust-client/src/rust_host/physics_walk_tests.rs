@@ -39,6 +39,107 @@ fn run(body: &str) {
 }
 
 #[test]
+fn disabled_state_machine_leaves_motion_and_collision_to_parts() {
+    run(r#"
+        h.EvaluateStateMachine=false
+        h.Jump=true
+        walk()
+        steps(20)
+        assert(math.abs(root.Position.X)<.001,tostring(root.Position))
+        assert(math.abs(root.Position.Y-1)<.01,tostring(root.Position))
+        assert(h.MoveDirection.X>.9,tostring(h.MoveDirection))
+        h.Jump=false
+        root.CanCollide=false
+        steps(15)
+        assert(root.Position.Y<0,tostring(root.Position))
+        root.CFrame=CFrame.new(0,3,0)
+        root.AssemblyLinearVelocity=v(0,0,0)
+        h.EvaluateStateMachine=true
+        steps(10)
+        assert(root.Position.X>2 and math.abs(root.Position.Y-3)<.01,tostring(root.Position))
+    "#);
+}
+
+#[test]
+fn toggling_evaluation_wakes_and_resettles_a_sleeping_rig() {
+    let (lua, ctx, sched) = tests::hero_world();
+    let step = |n| tests::pump_frames(&lua, &ctx, &sched, n, 1./60.);
+    lua.load(r#"
+        h=workspace.Hero.Humanoid
+        root=workspace.Hero.HumanoidRootPart
+        root.CanCollide=true
+        h:Move(Vector3.zero)
+    "#).exec().unwrap();
+    step(5);
+    lua.load("h.EvaluateStateMachine=false").exec().unwrap();
+    step(30);
+    lua.load("assert(math.abs(root.Position.Y-1)<.01,tostring(root.Position))").exec().unwrap();
+    let state = ensure_state(&lua);
+    let runs = state.borrow().runs;
+    step(10);
+    assert_eq!(state.borrow().runs, runs, "disabled controller kept stepping");
+    lua.load("h.EvaluateStateMachine=true").exec().unwrap();
+    step(5);
+    lua.load("assert(math.abs(root.Position.Y-3)<.01,tostring(root.Position))").exec().unwrap();
+}
+
+#[test]
+fn passive_move_to_expires_without_driving_the_body() {
+    let (lua, ctx, sched) = tests::hero_world();
+    lua.load(r#"
+        local h=workspace.Hero.Humanoid
+        local root=workspace.Hero.HumanoidRootPart
+        root.CanCollide=true
+        h.EvaluateStateMachine=false
+        results={}
+        h.MoveToFinished:Connect(function(ok) table.insert(results,tostring(ok)) end)
+        h:MoveTo(Vector3.new(30,3,0))
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 85, 0.1);
+    lua.load(r#"
+        assert(table.concat(results,",")=="false",table.concat(results,","))
+        assert(math.abs(workspace.Hero.HumanoidRootPart.Position.X)<.001)
+    "#).exec().unwrap();
+}
+
+#[test]
+fn manual_states_still_fire_without_automatic_evaluation() {
+    let (lua, ctx, sched) = tests::hero_world();
+    lua.load(r#"
+        local h=workspace.Hero.Humanoid
+        h.EvaluateStateMachine=false
+        states={}
+        h.StateChanged:Connect(function(_,new) table.insert(states,new.Name) end)
+        h:ChangeState(Enum.HumanoidStateType.Flying)
+        workspace:StepPhysics(.2)
+        assert(h:GetState().Name=="Flying",h:GetState().Name)
+        assert(workspace.Hero.HumanoidRootPart.Position.Y<0)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+    lua.load("assert(table.concat(states,',')=='Flying',table.concat(states,','))").exec().unwrap();
+}
+
+#[test]
+fn disabled_running_does_not_emit_a_rejected_entry_speed() {
+    let (lua, ctx, sched) = tests::hero_world();
+    lua.load(r#"
+        h=workspace.Hero.Humanoid
+        speeds={}
+        h.Running:Connect(function(speed) table.insert(speeds,speed) end)
+        h:SetStateEnabled(Enum.HumanoidStateType.Running,false)
+        h:ChangeState(Enum.HumanoidStateType.Freefall)
+        h:Move(Vector3.xAxis)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 4, 1./60.);
+    lua.load(r#"
+        assert(#speeds==0,table.concat(speeds,","))
+        h:SetStateEnabled(Enum.HumanoidStateType.Running,true)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+    lua.load("assert(#speeds==1 and speeds[1]==20,table.concat(speeds,','))").exec().unwrap();
+}
+
+#[test]
 fn complete_jump_in_one_step_preserves_landing_events() {
     let (lua, ctx, sched) = tests::hero_world();
     lua.load(r#"
