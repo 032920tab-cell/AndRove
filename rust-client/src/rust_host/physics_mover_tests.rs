@@ -2732,6 +2732,64 @@ fn plane_gravity_error(hz: usize) -> f64 {
 }
 
 #[test]
+fn rotating_planes_and_rod_cones_pick_up_idle_bodies_on_later_samples() {
+    let simulate = |automatic: bool| {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=0
+            cases={}
+            local v=Vector3.new
+            for _,reverse in {false,true} do
+                for _,rod in {false,true} do
+                    local base=Instance.new("Part",workspace)
+                    base.Anchored,base.CanCollide=true,false
+                    base.Position=v(0,50,#cases*20)
+                    local tip=Instance.new("Part",workspace)
+                    tip.CanCollide=false
+                    tip.Position=base.Position+v(if rod or reverse then 5 else 0,0,0)
+                    local a,b=Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                    local c=Instance.new(if rod then "RodConstraint" else "PlaneConstraint",workspace)
+                    c.Attachment0,c.Attachment1=if reverse then b else a,if reverse then a else b
+                    if rod then
+                        b.CFrame=CFrame.Angles(0,math.pi,0)
+                        c.Length,c.LimitsEnabled=5,true
+                        c.LimitAngle0,c.LimitAngle1=if reverse then 90 else 10,if reverse then 10 else 90
+                    elseif reverse then
+                        a.Position=v(5,0,0)
+                    end
+                    table.insert(cases,{base,tip,not rod and not reverse})
+                end
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 6, 1./60.);
+        lua.load(r#"
+            for _,t in cases do
+                t[1].AssemblyAngularVelocity=Vector3.new(0,0,5)
+                if t[3] then t[1].AssemblyLinearVelocity=Vector3.new(0,10,0) end
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+        lua.load("for i,t in cases do assert(t[2].AssemblyLinearVelocity.Magnitude<1e-5,i) end").exec().unwrap();
+        if automatic {
+            tests::pump_frames(&lua, &ctx, &sched, 1, 1./15.);
+        } else {
+            lua.load("workspace:StepPhysics(1/15)").exec().unwrap();
+        }
+        lua.load(r#"
+            local result={}
+            for i,t in cases do
+                local v=t[2].AssemblyLinearVelocity
+                assert(v.Magnitude>.001,i.." "..tostring(v))
+                table.insert(result,v)
+            end
+            return result
+        "#).eval::<Vec<mlua::Vector>>().unwrap()
+    };
+    let expected = simulate(false);
+    assert_eq!(simulate(true), expected);
+}
+
+#[test]
 fn rotating_plane_wakes_at_the_projected_point() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

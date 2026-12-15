@@ -2308,14 +2308,33 @@ fn moving_support_load(
             let Some((tip, other)) = read_attachment_world_frame(ctx, other_att)
                 else { return false };
             let delta = sub3(tip, point);
-            if class == "PlaneConstraint" {
-                let normal_speed = if reversed {
-                    dot3(velocity, col0(&other))
-                } else {
-                    dot3(add3(velocity, cross3(angular, delta)), col0(&frame))
-                };
-                return normal_speed.abs() > 1e-6;
+            let plane = class == "PlaneConstraint";
+            // Translation alone cannot change a plane's normal or turn
+            // tangential travel into a load, regardless of frame duration.
+            if plane && angular == [0.; 3] {
+                let normal = if reversed { col0(&other) } else { col0(&frame) };
+                return dot3(velocity, normal).abs() > 1e-6;
             }
+            let (lo, hi, driven, cones) = if plane {
+                (0., 0., false, None)
+            } else if class == "SpringConstraint" {
+                let (lo, hi) = if read_bool(ctx, id, "LimitsEnabled") == Some(true) {
+                    let lo = read_number(ctx, id, "MinLength").unwrap_or(0.).max(0.);
+                    let hi = read_number(ctx, id, "MaxLength").unwrap_or(5.).max(lo);
+                    (lo, hi)
+                } else { (0., f64::INFINITY) };
+                let driven = read_number_allow_inf(ctx, id, "MaxForce").unwrap_or(f64::INFINITY) > 0.
+                    && (read_number(ctx, id, "Damping").unwrap_or(0.) > 0.
+                        || read_number(ctx, id, "Stiffness").unwrap_or(0.) > 0.);
+                (lo, hi, driven, None)
+            } else {
+                let length = read_number(ctx, id, "Length").unwrap_or(5.).max(0.);
+                if class == "RodConstraint" {
+                    (length, length, true, rod::limits(ctx, id))
+                } else {
+                    (0., length, physics_winch::Winch::read(ctx, id, length).is_some(), None)
+                }
+            };
             // Test the same virtual pin samples as the solver without
             // advancing the anchored part or waking a still-slack joint.
             // Single-step frames all sample the same initial pose.
@@ -2328,51 +2347,51 @@ fn moving_support_load(
             let mut offset = delta;
             let mut speed = velocity;
             let mut basis = frame;
-            let mut loaded = |lo: f64, hi: f64, driven: bool| {
-                for step in 0..steps {
-                    if step > 0 {
-                        let travel = advance_support(&mut basis, angular, Some((&mut speed, linear)), h);
-                        offset = sub3(offset, travel);
+            for step in 0..steps {
+                if step > 0 {
+                    let travel = advance_support(&mut basis, angular, Some((&mut speed, linear)), h);
+                    offset = sub3(offset, travel);
+                }
+                if plane {
+                    // Attachment0 owns the plane; only its angular velocity
+                    // contributes to the normal speed at the opposite point.
+                    let (normal, relative) = if reversed {
+                        (col0(&other), speed)
+                    } else {
+                        (col0(&basis), add3(speed, cross3(angular, offset)))
+                    };
+                    if dot3(relative, normal).abs() > 1e-6
+                        || (step > 0 && dot3(offset, normal).abs() > 1e-4)
+                    {
+                        return true;
                     }
-                    let dist = len3(offset);
-                    let rate = if dist > 1e-6 {
-                        -dot3(speed, offset) / dist
-                    } else if reversed { speed[1] } else { -speed[1] };
-                    if (hi == 0. && non_zero_vec3(speed))
-                        || (step > 0 && (dist < lo - 1e-6 || dist > hi + 1e-6))
-                        || (dist <= lo && lo > 0. && rate < -1e-6)
-                        || (dist >= hi && rate > 1e-6)
-                        || (driven && rate.abs() > 1e-6)
+                    continue;
+                }
+                let dist = len3(offset);
+                let rate = if dist > 1e-6 {
+                    -dot3(speed, offset) / dist
+                } else if reversed { speed[1] } else { -speed[1] };
+                if (hi == 0. && non_zero_vec3(speed))
+                    || (step > 0 && (dist < lo - 1e-6 || dist > hi + 1e-6))
+                    || (dist <= lo && lo > 0. && rate < -1e-6)
+                    || (dist >= hi && rate > 1e-6)
+                    || (driven && rate.abs() > 1e-6)
+                {
+                    return true;
+                }
+                if let Some(angles) = cones {
+                    let fixed = usize::from(reversed);
+                    let limits = [angles[fixed], angles[1 - fixed]];
+                    let relative = scale3(add3(speed, cross3(angular, offset)), -1.);
+                    if (step > 0 && rod::outside(offset, &basis, &other, limits))
+                        || rod::cone_rate(offset, &basis, relative, limits[0]).1 > 1e-6
+                        || rod::cone_rate(scale3(offset, -1.), &other, speed, limits[1]).1 > 1e-6
                     {
                         return true;
                     }
                 }
-                false
-            };
-            if class == "SpringConstraint" {
-                let (lo, hi) = if read_bool(ctx, id, "LimitsEnabled") == Some(true) {
-                    let lo = read_number(ctx, id, "MinLength").unwrap_or(0.).max(0.);
-                    let hi = read_number(ctx, id, "MaxLength").unwrap_or(5.).max(lo);
-                    (lo, hi)
-                } else { (0., f64::INFINITY) };
-                let driven = read_number_allow_inf(ctx, id, "MaxForce").unwrap_or(f64::INFINITY) > 0.
-                    && (read_number(ctx, id, "Damping").unwrap_or(0.) > 0.
-                        || read_number(ctx, id, "Stiffness").unwrap_or(0.) > 0.);
-                return loaded(lo, hi, driven);
             }
-            let length = read_number(ctx, id, "Length").unwrap_or(5.).max(0.);
-            if class != "RodConstraint" {
-                return loaded(0., length, physics_winch::Winch::read(ctx, id, length).is_some());
-            }
-            if loaded(length, length, true) { return true; }
-            rod::limits(ctx, id).is_some_and(|angles| {
-                let fixed = usize::from(reversed);
-                // The support's frame sweeps the entire rod. At the sleeping
-                // end only the velocity of the support attachment matters.
-                let relative = scale3(add3(velocity, cross3(angular, delta)), -1.);
-                rod::cone_rate(delta, &frame, relative, angles[fixed]).1 > 1e-6
-                    || rod::cone_rate(scale3(delta, -1.), &other, velocity, angles[1 - fixed]).1 > 1e-6
-            })
+            false
         }
     }
 }
