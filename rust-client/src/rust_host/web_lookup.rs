@@ -19,6 +19,12 @@ const MAX_IN_FLIGHT: usize = 8;
 const MAX_BODY: u64 = 1024 * 1024;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 
+#[derive(Clone)]
+pub(crate) struct SessionFriends {
+    pub user: u64,
+    pub assets: Arc<crate::animation_assets::AnimationAssetBackend>,
+}
+
 /// Fetches one Roblox web endpoint. Swappable so tests never use the network.
 pub(crate) trait Fetch: Send + Sync {
     fn fetch(&self, request: &Request) -> Result<Json, String>;
@@ -33,6 +39,7 @@ pub(crate) enum Request {
     GroupInfo(i64),
     BadgeInfo(i64),
     BadgeAwards(u64, i64, Vec<i64>),
+    Friends(i64),
     Thumbnail(i64, String),
 }
 
@@ -49,6 +56,7 @@ impl Request {
             Request::GroupInfo(_) => "https://groups.roblox.com/v1/groups",
             Request::BadgeInfo(_) => "https://badges.roblox.com/v1/badges",
             Request::BadgeAwards(..) => "host:badge-awards",
+            Request::Friends(_) => "host:friends",
         }
     }
 }
@@ -71,7 +79,7 @@ impl Fetch for Https {
             return Err("refusing a request outside roblox.com".into());
         }
         let result = match request {
-            Request::Users(_) | Request::GroupRoles(_) | Request::GroupInfo(_) | Request::BadgeInfo(_) | Request::BadgeAwards(..) | Request::Thumbnail(..) =>
+            Request::Friends(_) | Request::Users(_) | Request::GroupRoles(_) | Request::GroupInfo(_) | Request::BadgeInfo(_) | Request::BadgeAwards(..) | Request::Thumbnail(..) =>
                 return Err("unexpanded lookup".into()),
             Request::Get(url) => self.0.get(url).set("Accept", "application/json").call(),
             Request::PostJson(url, body) => self
@@ -388,6 +396,9 @@ fn begin(lua: &Lua, start: Start, can_wait: bool, revision: LookupRevision) -> m
         let fetch = s.fetch.clone();
         let thread_slot = slot.clone();
         let thread_request = request.clone();
+        let friends = if matches!(request, Request::Friends(_)) {
+            lua.app_data_ref::<SessionFriends>().map(|s| s.clone())
+        } else { None };
         let reader = if matches!(request, Request::BadgeAwards(..)) {
             super::client_data::award_reader(lua)
         } else { None };
@@ -395,6 +406,7 @@ fn begin(lua: &Lua, start: Start, can_wait: bool, revision: LookupRevision) -> m
             .name("rove-web-lookup".into())
             .spawn(move || {
                 let result = match &thread_request {
+                    Request::Friends(user) => fetch_friends(friends, *user, fetch.as_ref()),
                     Request::BadgeAwards(generation, user, ids) => match reader {
                         Some((current, reader)) if current == *generation => fetch_awards(reader.as_ref(), *user, ids),
                         _ => Err("Badge reader disconnected".into()),
@@ -1058,6 +1070,15 @@ fn role_in_group(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua:
 
 
 // ---------- users ----------
+
+fn fetch_friends(source: Option<SessionFriends>, user: i64, fetch: &dyn Fetch) -> Result<Json, String> {
+    let source = source.filter(|s| u64::try_from(user) == Ok(s.user)).ok_or("Friend reader unavailable")?;
+    let ids = source.assets.friend_ids(source.user).map_err(|_| "Friend list unavailable")?;
+    let mut sorted = ids.clone();
+    sorted.sort_unstable();
+    let profiles = fetch_request(fetch, &Request::Users(sorted))?;
+    Ok(serde_json::json!({"ids": ids, "profiles": profiles}))
+}
 
 fn user_infos(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<Start> {
     let (ids, finish) = super::services::user_profiles(lua, ctx, id, args)?;

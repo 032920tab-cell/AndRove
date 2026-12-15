@@ -70,6 +70,13 @@ impl RuntimeConfig {
         #[cfg(feature = "rust-host")]
         if let Some(reader) = &self.awards {
             vm.set_badge_award_reader(Some(reader.clone()))?;
+            vm.with_host_world(|lua, _| {
+                lua.set_app_data(crate::rust_host::web_lookup::SessionFriends {
+                    user: reader.user,
+                    assets: reader.assets.clone(),
+                });
+                Ok(())
+            })?.ok_or_else(|| "Client closed".to_owned())?;
         }
         Ok(vm)
     }
@@ -3102,6 +3109,70 @@ fn install_session_locale(snapshot: &mut Value, locale: String) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "rust-host")]
+    #[test]
+    fn session_friends_reach_only_the_joined_player_through_read_only_pages() {
+        use super::*;
+        use crate::rust_host::web_lookup::{Fetch, Request, set_fetch};
+        struct Profiles;
+        impl Fetch for Profiles {
+            fn fetch(&self, req: &Request) -> Result<Value, String> {
+                let Request::PostJson(url, body) = req else { return Err("unexpected request".into()) };
+                assert_eq!(url, "https://users.roblox.com/v1/users");
+                assert_eq!(serde_json::from_str::<Value>(body).unwrap()["userIds"], json!([7,11]));
+                Ok(json!({"data":[{"id":7,"name":"Seven"},{"id":11,"name":"Eleven","displayName":"Sky"}]}))
+            }
+        }
+        let (session, log) = crate::allocation::scripted_web_session(vec![
+            (200, None, json!({"PageItems":[{"id":11,"presence":"hidden"}],"NextCursor":"a+/=&b"}).to_string()),
+            (200, None, json!({"PageItems":[{"id":7}],"NextCursor":null}).to_string()),
+            (403, None, "{}".into()),
+            (200, None, json!({"PageItems":[{"id":11},{"id":11}]}).to_string()),
+        ]);
+        let assets = Arc::new(crate::animation_assets::AnimationAssetBackend::authenticated(None, session));
+        let config = RuntimeConfig::owned_fixture("").with_session_assets(19, assets);
+        let mut vm = config.create_vm(json!({
+            "version":1,"sequence":0,"initial_replication_complete":true,
+            "services":{"Players":"players","Workspace":"ws"},"local_player":"p",
+            "nodes":[
+                {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+                {"id":"players","class_name":"Players","name":"Players","parent":"game"},
+                {"id":"p","class_name":"Player","name":"Tester","parent":"players","properties":{"UserId":19}}
+            ]
+        }), None).unwrap();
+        vm.with_host_world(|lua, _| { set_fetch(lua, Arc::new(Profiles)); Ok(()) }).unwrap().unwrap();
+        let reply = vm.call(json!({"op":"execute","timeout_ms":1000,"source":r#"
+            local p=game.Players
+            assert(#p:GetFriendsAsync(20):GetCurrentPage()==0)
+            assert(#p:GetFriendsAsync(User.fromId(19)):GetCurrentPage()==0)
+            local rows=p:GetFriendsAsync(19):GetCurrentPage()
+            assert(rows[1].presence==nil and rows[1].DisplayName=="Sky")
+            assert(not pcall(p.GetFriendsAsync,p,19))
+            assert(not pcall(p.GetFriendsAsync,p,19))
+            return #rows,rows[1].Id,rows[2].Username
+        "#})).unwrap();
+        successful(&reply).unwrap();
+        let job = reply["job_id"].as_u64().unwrap();
+        let mut reply = vm.status(job).unwrap();
+        for _ in 0..100 {
+            if reply["completed"] == true { break; }
+            thread::sleep(Duration::from_millis(2));
+            vm.poll_with_budget(50).unwrap();
+            reply = vm.status(job).unwrap();
+        }
+        assert_eq!(reply["values"], json!([2.,11.,"Seven"]), "{reply}");
+        let calls = log.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        for (i, (host, method, path, _, body)) in calls.iter().enumerate() {
+            assert_eq!(host, "friends.roblox.com");
+            assert_eq!(method, "GET");
+            assert!(body.is_none());
+            let suffix = if i == 1 { "&cursor=a%2B%2F%3D%26b" } else { "" };
+            assert_eq!(path, &format!("/v1/users/19/friends/find?limit=50{suffix}"));
+        }
+    }
+
     #[cfg(feature = "rust-host")]
     #[test]
     fn session_badges_reach_luau_through_the_configured_transport() {

@@ -172,6 +172,46 @@ pub struct AnimationAssetBackend {
 }
 impl AnimationAssetBackend {
     #[cfg(feature = "rust-host")]
+    pub(crate) fn friend_ids(&self, user: u64) -> Result<Vec<i64>, ()> {
+        if !(1..=9_007_199_254_740_991).contains(&user) { return Err(()); }
+        let account = self.account.as_ref().ok_or(())?;
+        let mut ids = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut cursors = std::collections::HashSet::new();
+        let base = format!("/v1/users/{user}/friends/find?limit=50");
+        let mut path = base.clone();
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            if start.elapsed().as_secs() >= 15 { return Err(()); }
+            let reply = account.send_request("friends.roblox.com", &path, "GET", None, false, &[])
+                .map_err(|_| ())?;
+            if reply.challenge_present || reply.http_status != 200 { return Err(()); }
+            let page = reply.data.ok_or(())?;
+            if ["userId", "UserId"].iter().any(|k| page.get(*k).is_some_and(|v| v.as_u64() != Some(user))) {
+                return Err(());
+            }
+            let rows = page["PageItems"].as_array().filter(|a| a.len() <= 50).ok_or(())?;
+            for row in rows {
+                let id = row["id"].as_i64().filter(|n| (1..=9_007_199_254_740_991).contains(n)).ok_or(())?;
+                if id == user as i64 || !seen.insert(id)
+                    || ["Id", "UserId", "userId"].iter().any(|k| row.get(*k).is_some_and(|v| v.as_i64() != Some(id)))
+                { return Err(()); }
+                ids.push(id);
+            }
+            match &page["NextCursor"] {
+                serde_json::Value::Null => return Ok(ids),
+                serde_json::Value::String(s) if s.is_empty() => return Ok(ids),
+                serde_json::Value::String(s) if s.len() <= 1024 && cursors.insert(s.clone()) => {
+                    let cursor: String = url::form_urlencoded::byte_serialize(s.as_bytes()).collect();
+                    path = format!("{base}&cursor={cursor}");
+                }
+                _ => return Err(()),
+            }
+        }
+        Err(())
+    }
+
+    #[cfg(feature = "rust-host")]
     pub(crate) fn badge_awards(&self, user: u64, ids: &[i64]) -> Result<serde_json::Value, ()> {
         if user == 0 || ids.is_empty() || ids.len() > 100
             || ids.iter().any(|id| !(1..=9_007_199_254_740_991).contains(id))

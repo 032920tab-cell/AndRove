@@ -89,7 +89,23 @@ pub(in crate::rust_host) fn friends(
         Some(uid) => uid,
         None => nonnegative_i64_arg(args.front(), "GetFriendsAsync", "userId")?,
     };
-    let list = friend_list(lua, ctx, players, id)?;
+    let list = friend_list(lua, ctx, players, id, None)?;
+    if !list.known && scoped.is_none() && session_owner(lua, ctx, id) {
+        let weak = Rc::downgrade(ctx);
+        let players = players.to_owned();
+        return Ok(Start::Fetch(Request::Friends(id), Rc::new(move |lua, reply| {
+            let ctx = weak.upgrade().ok_or_else(|| mlua::Error::runtime("world released"))?;
+            if !session_owner(lua, &ctx, id) {
+                return Err(mlua::Error::runtime("Local player changed during friend lookup"));
+            }
+            let data = reply.as_ref().ok().copied();
+            let list = friend_list(lua, &ctx, &players, id, data.and_then(|v| v["ids"].as_array()))?;
+            if list.known { return list.pages(lua, &Json::Null); }
+            let data = reply?;
+            if !data["ids"].is_array() { return Err(mlua::Error::runtime("Friend list unavailable")); }
+            list.pages(lua, &data["profiles"])
+        })));
+    }
     if scoped.is_some() || list.missing.is_empty() || ctx.borrow().snapshot["offline_sandbox"] == true {
         return list.pages(lua, &Json::Null).map(Start::Ready);
     }
@@ -103,19 +119,27 @@ pub(in crate::rust_host) fn friends(
     Ok(Start::Fetch(Request::Users(ids), Rc::new(move |lua, reply| {
         // The list may have changed while the profile batch was in flight.
         let ctx = weak.upgrade().ok_or_else(|| mlua::Error::runtime("world released"))?;
-        let current = friend_list(lua, &ctx, &players, id)?;
+        let current = friend_list(lua, &ctx, &players, id, None)?;
         let data = if current.missing.is_empty() { &Json::Null } else { reply? };
         current.pages(lua, data)
     })))
 }
 
+fn session_owner(lua: &Lua, ctx: &WorldRef, id: i64) -> bool {
+    id > 0 && ctx.borrow().snapshot["offline_sandbox"] != true
+        && local_player_id(ctx).is_some_and(|p| player_user_id(ctx, &p) == id)
+        && lua.app_data_ref::<crate::rust_host::web_lookup::SessionFriends>()
+            .is_some_and(|s| s.user == id as u64)
+}
+
 struct FriendList {
+    known: bool,
     rows: Vec<(i64, Option<Json>)>,
     profiles: HashMap<i64, client_data::UserInfo>,
     missing: HashSet<i64>,
 }
 
-fn friend_list(lua: &Lua, ctx: &WorldRef, players: &str, id: i64) -> mlua::Result<FriendList> {
+fn friend_list(lua: &Lua, ctx: &WorldRef, players: &str, id: i64, fallback: Option<&Vec<Json>>) -> mlua::Result<FriendList> {
     // Project each chunk before releasing it. Do not retain private fields
     // or duplicate the entire host list while resolving missing profiles.
     let mut rows = Vec::new();
@@ -132,16 +156,21 @@ fn friend_list(lua: &Lua, ctx: &WorldRef, players: &str, id: i64) -> mlua::Resul
         }
         Ok(true)
     };
-    if !client_data::visit_list(lua, ctx, id, "friendPages", &mut collect)? {
+    let mut known = client_data::visit_list(lua, ctx, id, "friendPages", &mut collect)?;
+    if !known {
         let w = ctx.borrow();
         if id > 0 && w.snapshot["local_player"].as_str().is_some_and(|local| player_user_id(ctx, local) == id) {
             if let Some(list) = w.snapshot.get("friends").filter(|v| !v.is_null()) {
+                known = true;
                 for row in list.as_array().filter(|a| a.len() <= 10000)
                     .ok_or_else(|| mlua::Error::runtime("Invalid friends list"))? {
                     collect(row)?;
                 }
             }
         }
+    }
+    if !known {
+        for row in fallback.into_iter().flatten() { collect(row)?; }
     }
     let mut direct = HashMap::new();
     for (uid, item) in &mut rows {
@@ -156,7 +185,7 @@ fn friend_list(lua: &Lua, ctx: &WorldRef, players: &str, id: i64) -> mlua::Resul
     });
     let ids = rows.iter().filter_map(|(uid, item)| item.is_none().then_some(*uid));
     let (profiles, missing) = client_data::resolve_profiles(lua, ctx, ids, Some(players));
-    Ok(FriendList { rows, profiles, missing })
+    Ok(FriendList { known, rows, profiles, missing })
 }
 
 impl FriendList {
