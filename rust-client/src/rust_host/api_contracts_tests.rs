@@ -606,6 +606,44 @@ fn individual_user_lookups_respect_masks_and_pending_host_updates() -> Result<()
 }
 
 #[test]
+fn pending_profile_batch_tracks_roster_without_a_snapshot_patch() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::{Arc, Mutex};
+    struct Delayed(Arc<Mutex<()>>);
+    impl Fetch for Delayed {
+        fn fetch(&self, _: &Request) -> std::result::Result<serde_json::Value, String> {
+            let _guard = self.0.lock().unwrap();
+            Ok(json!({"data":[{"id":12,"name":"Stale"},{"id":13,"name":"Public"}]}))
+        }
+    }
+    let (lua,w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    world::set_engine_property(&w, "player", "UserId", json!(11), None)?;
+    let gate = Arc::new(Mutex::new(()));
+    let guard = gate.lock().unwrap();
+    set_fetch(&lua, Arc::new(Delayed(gate.clone())));
+    lua.load(r#"
+        task.spawn(function()
+            rows=game:GetService("UserService"):GetUserInfosByUserIdsAsync({11,12,13})
+        end)
+    "#).exec()?;
+    tick(&lua,&s);
+    world::set_engine_property(&w, "player", "UserId", json!(12), None)?;
+    world::set_engine_property(&w, "player", "DisplayName", json!("Live"), None)?;
+    drop(guard);
+    for _ in 0..400 {
+        tick(&lua,&s);
+        if lua.load("return rows~=nil").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load(r#"
+        assert(#rows==2,tostring(#rows))
+        assert(rows[1].Id==12 and rows[1].DisplayName=="Live",rows[1].DisplayName)
+        assert(rows[2].Id==13 and rows[2].Username=="Public")
+    "#).exec()
+}
+
+#[test]
 fn pending_profile_batch_obeys_new_host_masks_and_omits_absent_rows() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::{Arc, Mutex, mpsc};

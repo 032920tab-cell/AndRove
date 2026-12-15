@@ -4057,22 +4057,25 @@ pub(super) fn user_profiles(
     // A stable request key lets callers share a batch even in different orders.
     let mut ids: Vec<_> = missing.into_iter().filter(|id| *id < 1 << 53).collect();
     ids.sort_unstable();
+    if ids.is_empty() || ctx.borrow().snapshot["offline_sandbox"] == true {
+        return Ok((Vec::new(), Rc::new(move |lua, _| {
+            profile_rows(lua, &requested, &known, &Json::Null, None)
+        })));
+    }
+    // The profile index tracks snapshot records, not live Players or
+    // provider changes. Don't retain a stale roster across a yield.
     let world = Rc::downgrade(ctx);
-    let revision = Rc::downgrade(&ctx.borrow().snapshot.profile_index);
     Ok((ids, Rc::new(move |lua, data| {
         let ctx = world.upgrade().ok_or_else(|| mlua::Error::runtime("world released"))?;
-        if data.is_err() || !Weak::ptr_eq(&revision, &Rc::downgrade(&ctx.borrow().snapshot.profile_index)) {
-            let (current, missing) = super::client_data::resolve_profiles(
-                lua, &ctx, requested.iter().copied(), players_service.as_deref(),
-            );
-            // Never report a partial batch as a successful public lookup.
-            let data = match data {
-                Err(_) if missing.is_empty() => &Json::Null,
-                other => other?,
-            };
-            return profile_rows(lua, &requested, &current, data, Some(&missing));
-        }
-        profile_rows(lua, &requested, &known, data?, None)
+        let (current, missing) = super::client_data::resolve_profiles(
+            lua, &ctx, requested.iter().copied(), players_service.as_deref(),
+        );
+        // Never report a partial batch as a successful public lookup.
+        let data = match data {
+            Err(_) if missing.is_empty() => &Json::Null,
+            other => other?,
+        };
+        profile_rows(lua, &requested, &current, data, Some(&missing))
     })))
 }
 

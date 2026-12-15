@@ -540,7 +540,7 @@ fn role_in_group(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua:
 
 fn user_infos(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<Start> {
     let (ids, finish) = super::services::user_profiles(lua, ctx, id, args)?;
-    if ids.is_empty() || ctx.borrow().snapshot["offline_sandbox"] == true {
+    if ids.is_empty() {
         return Ok(Start::Ready(finish(lua, Ok(&Json::Null))?));
     }
     Ok(Start::Fetch(Request::Users(ids), finish))
