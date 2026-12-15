@@ -1503,13 +1503,39 @@ impl Graph {
         }
         geometry::mass_assembly_root(ctx, &self.connected(id, true)?, id).map(Some)
     }
+
+    // A surface hinge is a Rotate joint, not a modern HingeConstraint.
+    // Only edges crossing the chassis boundary can turn a separate wheel.
+    fn vehicle_hinges(&self, seat: &str) -> mlua::Result<usize> {
+        let mut chassis = HashSet::default();
+        self.connected_ids(seat, &mut chassis)?;
+        let mut count = 0;
+        for part in &chassis {
+            for &index in self.incident.get(*part).into_iter().flatten() {
+                let edge = &self.edges[index];
+                if edge.class != "Rotate" || !edge.active || edge.error.is_some() {
+                    continue;
+                }
+                if let (Some(a), Some(b)) = (edge.a.as_deref(), edge.b.as_deref()) {
+                    if chassis.contains(a) != chassis.contains(b) {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        Ok(count)
+    }
 }
 
 pub(crate) fn derived_property(ctx: &WorldRef, id: &str, key: &str) -> bool {
     key == "Active" && is_joint(ctx, id)
         || key == "AssemblyRootPart" && world::is_a(ctx, id, "BasePart")
+        || key == "AreHingesDetected" && ctx.borrow().nodes.class_name(id) == Some("VehicleSeat")
 }
 fn observed_value(ctx: &WorldRef, graph: &Graph, id: &str, key: &str) -> mlua::Result<Json> {
+    if key == "AreHingesDetected" {
+        return Ok(json!(graph.vehicle_hinges(id)?));
+    }
     if key == "Active" {
         return Ok(json!(graph.active(id)?));
     }
@@ -2101,14 +2127,14 @@ pub(crate) fn install(ctx: &WorldRef) {
             None => Value::Nil,
         }]))
     });
-    for key in ["Active", "AssemblyRootPart"] {
+    for key in ["Active", "AssemblyRootPart", "AreHingesDetected"] {
         world::register_keyed_getter(ctx, key, |lua, ctx, id, key| {
             if !derived_property(ctx, id, key) {
                 return Ok(None);
             }
             let graph = Graph::build(
                 ctx,
-                if key == "Active" {
+                if key != "AssemblyRootPart" {
                     Scope::All
                 } else {
                     Scope::Rigid

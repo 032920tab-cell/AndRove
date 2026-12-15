@@ -49,6 +49,14 @@ pub(crate) fn watch_signal(lua: &Lua, ctx: &WorldRef, id: &str, signal: &str) ->
     };
     refresh(lua)?;
     let r = registry(lua);
+    // Register both before the listener is attached. A second refresh
+    // here would prune the first watch as not yet having any listeners.
+    if signal == "Changed" && ctx.borrow().nodes.class_name(id) == Some("VehicleSeat") {
+        watch_property(lua, ctx, id, "AreHingesDetected", &r)?;
+    }
+    watch_property(lua, ctx, id, key, &r)
+}
+fn watch_property(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, r: &Registry) -> mlua::Result<()> {
     let token = (Rc::as_ptr(ctx) as usize, id.into(), key.into());
     if !r.0.borrow().entries.contains_key(&token) || !interested(lua, ctx, id, key)? {
         if r.0.borrow().entries.len() >= LIMIT && !r.0.borrow().entries.contains_key(&token) {
@@ -56,7 +64,7 @@ pub(crate) fn watch_signal(lua: &Lua, ctx: &WorldRef, id: &str, signal: &str) ->
         }
         let last = Graph::build(
             ctx,
-            if key == "Active" {
+            if key != "AssemblyRootPart" {
                 Scope::All
             } else {
                 Scope::Rigid
@@ -111,7 +119,7 @@ pub(crate) fn refresh(lua: &Lua) -> mlua::Result<()> {
         }
         let mut changes = Vec::new();
         for (_, (ctx, keys)) in worlds {
-            let scope = if keys.iter().any(|k| k.2 == "Active") {
+            let scope = if keys.iter().any(|k| k.2 != "AssemblyRootPart") {
                 Scope::All
             } else {
                 Scope::Rigid

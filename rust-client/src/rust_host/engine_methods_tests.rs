@@ -20,6 +20,50 @@ fn tick(lua: &mlua::Lua, s: &scheduler::SchedulerRef) {
 }
 
 #[test]
+fn vehicle_seat_tracks_legacy_hinges_across_rigid_chassis_only() -> Result<()> {
+    let (lua, _w) = setup()?;
+    let sched = scheduler_for(&lua)?;
+    lua.load(r#"
+        seat=Instance.new("VehicleSeat",workspace)
+        local function link(kind,a,b)
+            local j=Instance.new(kind,workspace)
+            j.Part0,j.Part1=a,b
+            return j
+        end
+        hub=Instance.new("Part",workspace)
+        wheel=Instance.new("Part",workspace)
+        local other=Instance.new("Part",workspace)
+        weld=link("WeldConstraint",seat,hub)
+        axle=link("Rotate",wheel,hub)
+        link("Rotate",wheel,other)
+        link("Rotate",seat,hub)
+        local modern=Instance.new("HingeConstraint",workspace)
+        modern.Attachment0=Instance.new("Attachment",seat)
+        modern.Attachment1=Instance.new("Attachment",other)
+        assert(seat.AreHingesDetected==1,seat.AreHingesDetected)
+        assert(not pcall(function() seat.AreHingesDetected=5 end))
+        changes=0
+        seat.Changed:Connect(function(k) if k=="AreHingesDetected" then changes+=1 end end)
+        axle.Enabled=false
+        assert(seat.AreHingesDetected==0)
+    "#).exec()?;
+    tick(&lua,&sched);
+    lua.load(r#"
+        assert(changes==1,changes)
+        signalsSeen=0
+        seat:GetPropertyChangedSignal("AreHingesDetected"):Connect(function() signalsSeen+=1 end)
+        weld.Enabled=false
+        assert(seat.AreHingesDetected==1)
+        axle.Enabled=true
+        assert(seat.AreHingesDetected==1)
+        hub.Parent=Instance.new("WorldModel",workspace)
+        assert(seat.AreHingesDetected==0)
+    "#).exec()?;
+    tick(&lua,&sched);
+    lua.load("assert(signalsSeen==2 and changes==3,signalsSeen..':'..changes)").exec()
+}
+
+#[test]
 fn authors_rigs_and_orders_pins() -> Result<()> {
     let (lua, _world) = setup()?;
     lua.load(
