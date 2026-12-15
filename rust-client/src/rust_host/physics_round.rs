@@ -1627,6 +1627,14 @@ pub(super) fn advance(
             // cancel the center's descent by recasting the same face.
             break;
         }
+        if n[1] < 1. - 1e-12 {
+            if let Some(support) = rotating_face_support(ctx, body, colliders, surfaces,
+                (struck, index, face), &ties)
+            {
+                if support == Support::Rebound || dot3(body.lin_vel, n) > 1e-8 { continue; }
+                break;
+            }
+        }
         let restitution =
             fixed_impulse(ctx, body, colliders, surfaces, (struck, index, face), &ties);
         if ball || dot3(body.ang_vel, body.ang_vel) <= 1e-16 {
@@ -1996,8 +2004,28 @@ pub(super) fn rotating_face_support(
     surfaces: &[SurfaceProps], first: Patch, ties: &[Patch],
 ) -> Option<Support> {
     let n = normalize3(first.2.normal);
-    if first.2.area <= 0. || body.horizontal_drive || body.local_mesh.is_some()
-        || body.humanoid_id.is_some() || len3(cross3(body.ang_vel, n)) < 1e-8
+    if first.2.area <= 0. || (!body.compound() && body.shape != 1) { return None; }
+    let patches = std::iter::once(&first).chain(ties);
+    if len3(cross3(body.ang_vel, n)) < 1e-8 && !patches.clone().any(|&(_, index, _)| {
+        let col = colliders.get(index);
+        read_vec3_prop(ctx, &col.id, "AssemblyAngularVelocity")
+            .is_some_and(|spin| len3(cross3(spin, n)) >= 1e-8)
+    }) { return None; }
+    // Swept casts number only collidable members; axis casts already
+    // supply the member index including non-colliding welded parts.
+    let members: Vec<_> = body.members.iter().enumerate()
+        .filter_map(|(i, m)| m.can_collide.then_some(i)).collect();
+    let patches = patches.map(|&(ordinal,index,face)| {
+        (members.get(ordinal).copied().unwrap_or(ordinal),index,face.area)
+    });
+    oriented_box_support(ctx, body, colliders, surfaces, n, patches)
+}
+
+pub(super) fn oriented_box_support(
+    ctx: &world::WorldRef, body: &mut SimulatedAssembly, colliders: Colliders<'_>,
+    surfaces: &[SurfaceProps], n: [f64;3], patches: impl Iterator<Item=(usize,usize,f64)>,
+) -> Option<Support> {
+    if body.horizontal_drive || body.local_mesh.is_some() || body.humanoid_id.is_some()
     { return None; }
     let seed = if n[0].abs() < 0.8 { [1.,0.,0.] } else { [0.,0.,1.] };
     let z = normalize3(cross3(seed, n));
@@ -2006,13 +2034,13 @@ pub(super) fn rotating_face_support(
     let linear = mul_mat_vec(&local, body.lin_vel);
     let center = body.center();
     let mut contacts = Vec::new();
-    for &(member, index, face) in std::iter::once(&first).chain(ties) {
+    for (member, index, area) in patches {
         let col = colliders.get(index);
-        if face.area <= 0. || col.shape & precise::MESH != 0 { return None; }
-        let (id, _, piece, _) = solids(body).nth(member)?;
+        if area <= 0. || col.shape & precise::MESH != 0 { return None; }
+        let piece = precise::piece(body, member);
         let tile = precise::posed(ctx, &col.id, col.shape, col.bounds)?;
         if piece.shape != 1 || tile.shape != 1 { return None; }
-        let props = if body.compound() { read_surface_props(ctx, id) } else { body.surface };
+        let props = if body.compound() { read_surface_props(ctx, &body.members[member].id) } else { body.surface };
         let (mu, bounce) = combine_surface_props(props, col.surface(surfaces));
         let motion = summaries::Motion::fixed(ctx, col);
         if !box_contact::face_points(center, n, &piece, &tile, |arm| {
@@ -2024,6 +2052,7 @@ pub(super) fn rotating_face_support(
     }
     contacts.sort_unstable_by(|a,b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     contacts.dedup();
+    body.ensure_inertia(ctx);
     solve_face(body, contacts.into_iter(), linear, transpose_mat(&local))
 }
 

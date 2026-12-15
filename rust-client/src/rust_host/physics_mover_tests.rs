@@ -208,6 +208,41 @@ fn rotating_overhang_cannot_push_off_empty_space() {
 }
 
 #[test]
+fn straight_impacts_pick_up_pitch_from_walls_and_ceilings() {
+    run(r#"
+        for i,rot in {CFrame.Angles(0,0,math.pi/2),CFrame.Angles(math.pi,0,0),
+                      CFrame.Angles(.31,.45,.76)} do
+            for _,rate in {-3,3} do
+                local wall,cube=body(0),body(0)
+                wall.Anchored,wall.CanCollide=true,true
+                wall.Size=v(8,2,8)
+                local origin=CFrame.new(0,50,0)*rot
+                cube.CFrame=origin*CFrame.new(0,.125,0)
+                wall.CFrame=origin*CFrame.new(0,-2,0)
+                if rate>0 and i<=2 then
+                    local n=if i==1 then v(-1,0,0) else v(0,-1,0)
+                    wall.Size=if i==1 then v(2,8,8) else v(8,2,8)
+                    wall.CFrame=CFrame.new(origin.Position-2*n)
+                    cube.CFrame=CFrame.new(origin.Position+.125*n)
+                end
+                cube.CanCollide=true
+                for _,part in {wall,cube} do
+                    part.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                end
+                wall.AssemblyAngularVelocity=rot*v(0,0,rate)
+                cube.AssemblyLinearVelocity=rot*v(0,-15,0)
+                step()
+                near(cube.AssemblyLinearVelocity,rot*v(0,7.5,0),"wall lift")
+                near(cube.AssemblyAngularVelocity,rot*v(0,0,rate*1.5),"wall pitch")
+                near(cube.Position,origin.Position+rot*v(0,7.5/120,0),"wall flight")
+                cube:Destroy()
+                wall:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
 fn rotating_edges_rebound_from_walls_ceilings_and_inclines() {
     run(r#"
         for _,rot in {CFrame.Angles(0,0,math.pi/2),CFrame.Angles(math.pi,0,0),
