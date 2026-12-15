@@ -7099,6 +7099,9 @@ pub(crate) mod terrain_voxels {
         }
 
         fn paint(self, old: Voxel, mat: i32, occ: u8) -> Voxel {
+            if occ == 255 {
+                return Voxel::new(mat, if mat == MATERIAL_AIR { 0 } else { 255 });
+            }
             let solid = old.solid_height();
             let liquid = water::layer(old).map_or(0., |(a,b)| b-a);
             let retain = |lo,hi| ((hi-lo)/CELL_SIZE-self.between(lo,hi)).max(0.);
@@ -7126,6 +7129,48 @@ pub(crate) mod terrain_voxels {
         }
     }
 
+    // Removing material from received terrain can leave a partial cell
+    // requiring sparse storage. At capacity commit removals first, regardless
+    // of whether the shape scanner encountered the new cells first.
+    fn cut_checked(
+        ctx: &WorldRef, id: &str, lo: [i32;3], hi: [i32;3],
+        visit: impl FnOnce(&mut dyn FnMut([i32;3], &dyn Fn(Voxel) -> Voxel) -> mlua::Result<()>) -> mlua::Result<()>,
+    ) -> mlua::Result<()> {
+        let volume = (0..3).map(|i| (hi[i]-lo[i]+1) as usize).product::<usize>();
+        let stage = with_grid(ctx,id,|grid| {
+            volume > MAX_TERRAIN_CELLS - grid.map_or(0,TerrainGrid::len)
+                && snapshot::Snapshot::read(&ctx.borrow(),id).is_some()
+        });
+        if stage {
+            let mut edits = Vec::new();
+            with_grid(ctx,id,|grid| {
+                let w = ctx.borrow();
+                let source = snapshot::Snapshot::read(&w,id);
+                visit(&mut |cell,cut| {
+                    if let Some(old) = snapshot::lookup(grid,source.as_ref(),cell) {
+                        let next = cut(old);
+                        if old != next { edits.push((cell,next)); }
+                    }
+                    Ok(())
+                })
+            })?;
+            if edits.is_empty() {return Ok(())}
+            return channels::commit_edits(ctx,id,edits.iter().copied());
+        }
+        mutate_grid(ctx,id,false,|grid| {
+            let w = ctx.borrow();
+            let source = snapshot::Snapshot::read(&w,id);
+            visit(&mut |cell,cut| {
+                if let Some(old) = snapshot::lookup(Some(grid),source.as_ref(),cell) {
+                    let next = cut(old);
+                    if old != next { grid.set_cell(cell,next)?; }
+                }
+                Ok(())
+            })
+        })?;
+        Ok(())
+    }
+
     // Shape scans visit each cell once. When the bounding box might exceed
     // capacity, count only actual insertions before changing any cell or
     // cutting the received grid. A second scan avoids a full edit buffer.
@@ -7133,8 +7178,12 @@ pub(crate) mod terrain_voxels {
         ctx: &WorldRef, id: &str, mat: i32, lo: [i32;3], hi: [i32;3],
         visit: impl Fn(&mut dyn FnMut([i32;3],u8,Coverage) -> mlua::Result<()>) -> mlua::Result<()>,
     ) -> mlua::Result<()> {
-        // Partial air cuts can turn a received cell into a sparse remainder.
-        if mat != MATERIAL_AIR || snapshot::Snapshot::read(&ctx.borrow(),id).is_some() {
+        if mat == MATERIAL_AIR {
+            return cut_checked(ctx,id,lo,hi,|emit| {
+                visit(&mut |cell,occ,coverage| emit(cell,&|old| coverage.paint(old,mat,occ)))
+            });
+        }
+        {
             let volume = (0..3).map(|i| (hi[i]-lo[i]+1) as usize).product::<usize>();
             with_grid(ctx,id,|grid| {
                 let mut free = MAX_TERRAIN_CELLS - grid.map_or(0,TerrainGrid::len);
@@ -7143,9 +7192,7 @@ pub(crate) mod terrain_voxels {
                 let source = snapshot::Snapshot::read(&w,id);
                 visit(&mut |cell,occ,coverage| {
                     if grid.is_some_and(|g|g.cells.contains_key(&cell)) {return Ok(())}
-                    if occ == 255 {
-                        if mat == MATERIAL_AIR {return Ok(())}
-                    } else {
+                    if occ != 255 || source.is_some() {
                         let old = snapshot::lookup(None,source.as_ref(),cell)
                             .unwrap_or_else(||Voxel::new(MATERIAL_AIR,0));
                         let next = coverage.paint(old,mat,occ);
@@ -7156,11 +7203,11 @@ pub(crate) mod terrain_voxels {
                 })
             })?;
         }
-        mutate_grid(ctx,id,mat != MATERIAL_AIR,|grid| {
+        mutate_grid(ctx,id,true,|grid| {
             let w = ctx.borrow();
             let source = snapshot::Snapshot::read(&w,id);
             visit(&mut |cell,occ,coverage| {
-                if occ==255 {return grid.set_voxel(cell,mat,if mat==MATERIAL_AIR {0} else {255})}
+                if occ==255 && source.is_none() {return grid.set_voxel(cell,mat,255)}
                 let old = snapshot::lookup(Some(grid),source.as_ref(),cell)
                     .unwrap_or_else(||Voxel::new(MATERIAL_AIR,0));
                 let next = coverage.paint(old,mat,occ);
@@ -7173,19 +7220,18 @@ pub(crate) mod terrain_voxels {
 
     pub(super) fn crater(ctx:&WorldRef,id:&str,center:[f64;3],radius:f64)->mlua::Result<()> {
         let Some((lo,hi))=checked_scan_bounds(center.map(|x|x-radius),center.map(|x|x+radius))? else {return Ok(())};
-        mutate_grid(ctx,id,false,|grid|{
-            let w=ctx.borrow();
-            let source=snapshot::Snapshot::read(&w,id);
+        cut_checked(ctx,id,lo,hi,|emit|{
             for x in lo[0]..=hi[0] {
                 for y in lo[1]..=hi[1] {
                     for z in lo[2]..=hi[2] {
                         let cell=[x,y,z];
                         let d2:f64=(0..3).map(|k|((cell[k] as f64+0.5)*CELL_SIZE-center[k]).powi(2)).sum();
                         if d2>radius*radius {continue}
-                        let Some(v)=snapshot::lookup(Some(grid),source.as_ref(),cell) else {continue};
-                        if matches!(v.material,MATERIAL_WATER|MATERIAL_AIR) {continue}
-                        let material=if v.liquid==0 {MATERIAL_AIR} else {MATERIAL_WATER};
-                        grid.set_voxel(cell,material,v.liquid)?;
+                        emit(cell,&|v| {
+                            if matches!(v.material,MATERIAL_WATER|MATERIAL_AIR) {return v}
+                            let material=if v.liquid==0 {MATERIAL_AIR} else {MATERIAL_WATER};
+                            Voxel::new(material,v.liquid)
+                        })?;
                     }
                 }
             }

@@ -1659,8 +1659,22 @@ fn terrain_failed_fill_keeps_received_water_and_uses_only_real_air_slots() -> ml
         assert(after[1][1][1]==m.Water and after[2][1][1]==m.Sand,"water counted as air")
         -- Repainting a fraction of the existing water needs no sparse slot.
         t:FillBlock(CFrame.new(258,1,2),v(4,2,4),m.Water)
+        t:FillRegion(Region3.new(v(256,0,0),v(260,4,4)),4,m.Water)
         assert(not pcall(function() t:FillBlock(CFrame.new(258,1,2),v(4,2,4),m.Air) end))
         assert(t:ReadVoxels(r,4)[1][1][1]==m.Water)
+        -- Editing the earlier local cell without freeing it cannot pay for
+        -- the received remainder. Neither edit should be visible on failure.
+        assert(not pcall(function() t:FillBlock(CFrame.new(256,1,2),v(8,2,4),m.Air) end))
+        local pair=Region3.new(v(252,0,0),v(260,4,4))
+        local unchanged,levels=t:ReadVoxels(pair,4)
+        assert(unchanged[1][1][1]==m.Grass and unchanged[2][1][1]==m.Water)
+        assert(levels[1][1][1]==1 and levels[2][1][1]==1)
+        -- The first cell needs a sparse remainder. The second releases
+        -- its slot later in scan order, so the whole cut fits exactly.
+        t:FillBlock(CFrame.new(261,2,2),v(6,4,4),m.Air)
+        local result,occ=t:ReadVoxels(r,4)
+        assert(result[1][1][1]==m.Water and math.abs(occ[1][1][1]-.5)<.005)
+        assert(result[2][1][1]==m.Air and t:CountCells()==65536)
     "#).exec()
 }
 
