@@ -451,6 +451,54 @@ fn sleeping_rider_wakes_on_a_belt_start_and_runs_relative_to_support() {
 }
 
 #[test]
+fn diagonal_walk_and_fast_small_rigs_stop_on_the_near_side() {
+    run(r#"
+        local dir=v(1,0,-1).Unit
+        local wall=block(0,3,0,12,12,.05)
+        local center=v(0,3,0)+dir*.88
+        wall.CFrame=CFrame.lookAt(center,center+dir)
+        h.WalkSpeed=62
+        h:Move(dir,false)
+        steps(1)
+        assert(math.abs((center-root.Position):Dot(dir)-.775)<.01,tostring(root.Position))
+    "#);
+    run(r#"
+        local belt=block(0,1,0,100,2,12)
+        belt.AssemblyLinearVelocity=v(1500,0,0)
+        block(.6,7,0,.05,14,12)
+        root.Size=v(.5,2,.5)
+        root.CFrame=CFrame.new(0,5,0)
+        h:Move(Vector3.zero,false)
+        steps(1)
+        assert(math.abs(root.Position.X-.325)<.01,tostring(root.Position))
+    "#);
+}
+
+#[test]
+fn diagonal_turntable_reversal_cannot_cross_a_thin_wall() {
+    run(r#"
+        local turn=block(0,1,0,80,2,80)
+        local start=v(10,5,10)
+        local dir=v(1,0,-1).Unit
+        local wall=block(0,7,0,12,14,.05)
+        local center=start+dir*.88
+        wall.CFrame=CFrame.lookAt(center,center+dir)
+        root.CFrame=CFrame.new(start)
+        turn.AssemblyAngularVelocity=v(0,-.1,0)
+        h:Move(Vector3.zero,false)
+        steps(1)
+        turn.AssemblyAngularVelocity=v(0,4.45,0)
+        steps(1)
+        local gap=(center-root.Position):Dot(dir)
+        assert(math.abs(gap-.775)<.01,tostring(gap))
+        assert(root.AssemblyLinearVelocity:Dot(dir)<.01,tostring(root.AssemblyLinearVelocity))
+        turn.AssemblyAngularVelocity=v(0,-4.45,0)
+        steps(1)
+        assert((center-root.Position):Dot(dir)>1.7,tostring(root.Position))
+    "#);
+}
+
+#[test]
 fn high_speed_belt_acceleration_cannot_skip_a_wall() {
     run(r#"
         local belt=block(0,1,0,120,2,12)

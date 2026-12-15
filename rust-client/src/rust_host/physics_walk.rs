@@ -320,8 +320,13 @@ impl Nearby {
         let walk = asm.walk.as_ref().unwrap();
         let speed = walk.params.walk_speed;
         let r = dims.root_half[0].max(dims.root_half[2]).max(0.25) + 1.0;
-        let mut transport = walk.base[0].abs().max(walk.base[2].abs());
-        let horizontal = r + h * (speed + transport);
+        // A diagonal wall can be crossed even when neither coordinate
+        // moves by a full body radius. Bound arc length, not axis length.
+        let horizontal_sq = |v: [f64; 3]| v[0] * v[0] + v[2] * v[2];
+        let mut transport_sq = horizontal_sq(walk.base);
+        let max_speed = motion::TERMINAL_SPEED * 4. * std::f64::consts::SQRT_2;
+        let reach = |transport: f64| r + h * (speed + transport).min(max_speed);
+        let horizontal = reach(transport_sq.sqrt());
         let mut area =
             Aabb3::from_center_extents(asm.pos, [horizontal, dims.root_half[1], horizontal])
                 .swept(scale3(asm.lin_vel, h));
@@ -342,9 +347,10 @@ impl Nearby {
             }
             let surface = surface_motion(&mut self.velocity, ctx, cols, index);
             let velocity = surface.at([px, b.max[1], pz]);
-            transport = transport.max(velocity[0].abs()).max(velocity[2].abs());
+            transport_sq = transport_sq.max(horizontal_sq(velocity));
         }
-        let extra = r + h * (speed + transport) - horizontal;
+        let transport = transport_sq.sqrt();
+        let extra = reach(transport) - horizontal;
         if extra > 0.0 {
             for axis in [0, 2] {
                 area.min[axis] -= extra;
@@ -379,13 +385,14 @@ impl Nearby {
         // Keep consecutive body samples close enough that a thin obstacle
         // cannot fall between them. Normal walks still need just one step.
         // Reuse the swept candidate set and bound work for extreme input.
-        let [x, _, z] = walk.input.move_dir;
-        let stride = (x.abs().max(z.abs()) * speed + transport) * h;
+        let stride = (horizontal_sq(walk.input.move_dir).sqrt() * speed + transport) * h;
         let radius = motion::body_radius(&dims);
         let steps = if stride <= radius {
             1
         } else {
-            (stride / radius).ceil().min(32.) as usize
+            // Motion clamps each component before moving. A fixed 32-step
+            // cap left small rigs able to tunnel on fast conveyors.
+            (stride.min(max_speed * h) / radius).ceil().max(1.) as usize
         };
         let loose = std::mem::take(&mut walk.loose);
         for _ in 0..steps {
