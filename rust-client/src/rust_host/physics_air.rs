@@ -27,6 +27,21 @@ impl Load {
     }
     fn sample(&mut self, air: &Air, shape: u8, half: V, rot: [f64; 9], offset: V, v: V, w: V) {
         let flow = sub3(v, air.wind);
+        if shape == 2 {
+            let axis = col0(&rot);
+            let length = len3(axis);
+            if length > 0. {
+                self.cylinder(
+                    air.density,
+                    half,
+                    scale3(axis, length.recip()),
+                    offset,
+                    add3(flow, cross3(w, offset)),
+                    w,
+                );
+            }
+            return;
+        }
         if shape == 0 {
             // Spin about the sphere's own center is tangent everywhere.
             // Welded spheres still move with the assembly's angular velocity.
@@ -72,6 +87,101 @@ impl Load {
                     }
                 }
             }
+        }
+    }
+
+    fn cylinder(&mut self, density: f64, half: V, axis: V, offset: V, velocity: V, spin: V) {
+        use std::f64::consts::PI;
+        let h = half[0];
+        let r = half[1].min(half[2]);
+        let q = 0.5 * density;
+        let axial = dot3(velocity, axis);
+        let lateral = sub3(velocity, scale3(axis, axial));
+        let turn = cross3(spin, axis);
+        let rate = len3(turn);
+
+        // Across the two disks the normal speed is axial + sweep*x,
+        // x in [-1,1]. Its sign selects which end receives pressure.
+        let sweep = rate * r;
+        let weight = q * r * r * PI * (axial * axial + 0.25 * sweep * sweep);
+        if weight > 0. {
+            let gradient = if rate > 0. {
+                scale3(turn, -r / rate)
+            } else {
+                ZERO
+            };
+            let moment = 0.5 * q * r * r * PI * axial * sweep;
+            let (signed, signed_moment) = if axial.abs() >= sweep {
+                (axial.signum() * weight, axial.signum() * moment)
+            } else {
+                // Subtract twice the negative-speed segment. These are
+                // integrals of x^0..x^3 times the unit disk chord.
+                let x = -axial / sweep;
+                let y = (1. - x * x).max(0.).sqrt();
+                let angle = x.asin() + PI / 2.;
+                let i0 = angle + x * y;
+                let i1 = -2. * y.powi(3) / 3.;
+                let i2 = (angle - x * y * (1. - 2. * x * x)) / 4.;
+                let i3 = i1 + 2. * y.powi(5) / 5.;
+                let segment = |a, b, c| {
+                    2. * q
+                        * r
+                        * r
+                        * (axial * axial * a + 2. * axial * sweep * b + sweep * sweep * c)
+                };
+                (weight - segment(i0, i1, i2), moment - segment(i1, i2, i3))
+            };
+            let force = scale3(axis, -signed);
+            self.force = add3(self.force, force);
+            self.torque = add3(
+                self.torque,
+                add3(
+                    cross3(offset, force),
+                    scale3(cross3(axis, gradient), signed_moment),
+                ),
+            );
+            self.moment = add3(
+                self.moment,
+                add3(
+                    scale3(offset, weight),
+                    add3(scale3(axis, h * signed), scale3(gradient, moment)),
+                ),
+            );
+            self.weight += weight;
+        }
+
+        // Integrate the leading semicircle analytically at each axial
+        // station. Axial spin is tangent to both the barrel and caps.
+        let mut strip = |at: f64, width: f64| {
+            let speed = add3(lateral, scale3(turn, at));
+            let magnitude = len3(speed);
+            if magnitude == 0. {
+                return;
+            }
+            let arm = add3(offset, scale3(axis, at));
+            let force = scale3(speed, -q * r * width * magnitude * 4. / 3.);
+            let weight = q * r * width * magnitude * magnitude * PI / 2.;
+            self.force = add3(self.force, force);
+            self.torque = add3(self.torque, cross3(arm, force));
+            self.moment = add3(self.moment, sub3(scale3(arm, weight), scale3(force, r)));
+            self.weight += weight;
+        };
+        if rate == 0. {
+            strip(0., 2. * h);
+            return;
+        }
+        // Split at minimum crossflow to resolve reversals during tumbling.
+        let split = (-dot3(lateral, turn) / (rate * rate)).clamp(-h, h);
+        for (a, b) in [(-h, split), (split, h)] {
+            if b <= a {
+                continue;
+            }
+            let mid = (a + b) * 0.5;
+            let span = (b - a) * 0.5;
+            let d = span * 0.7745966692414834;
+            strip(mid - d, span * 5. / 9.);
+            strip(mid, span * 8. / 9.);
+            strip(mid + d, span * 5. / 9.);
         }
     }
 }
@@ -600,6 +710,107 @@ mod checks {
             workspace:StepPhysics(1/60,{p})
             assert(p.AssemblyLinearVelocity.Magnitude<.001)
             assert(p.AssemblyAngularVelocity.Y<5 and p.AssemblyAngularVelocity.Y>0)
+        "#,
+        )
+        .exec()
+        .unwrap();
+    }
+
+    #[test]
+    fn tumbling_cylinder_matches_independent_surface_samples() {
+        use std::f64::consts::TAU;
+        let offset = [0.2, -0.35, 0.52];
+        let spin = [1.1, 2., -3.];
+        let (h, r) = (1.8, 0.9);
+        for axial in [-5., -1., 0.3, 2.8, 5.] {
+            let velocity = [axial, 0.7, -1.4];
+            let mut load = Load::default();
+            load.cylinder(2., [h, r, r], [1., 0., 0.], offset, velocity, spin);
+            let mut reference = Load::default();
+            let mut sample = |point: V, normal: V, area: f64| {
+                let speed = dot3(add3(velocity, cross3(spin, point)), normal).max(0.);
+                let pressure = area * speed * speed;
+                let force = scale3(normal, -pressure);
+                let arm = add3(offset, point);
+                reference.force = add3(reference.force, force);
+                reference.torque = add3(reference.torque, cross3(arm, force));
+                reference.moment = add3(reference.moment, scale3(arm, pressure));
+                reference.weight += pressure;
+            };
+            let da = TAU / 128.;
+            for i in 0..128 {
+                let (s, c) = (i as f64 * da).sin_cos();
+                for j in 0..128 {
+                    let t = (j as f64 + 0.5) / 128.;
+                    sample(
+                        [(2. * t - 1.) * h, c * r, s * r],
+                        [0., c, s],
+                        2. * h * r * da / 128.,
+                    );
+                    for side in [-1., 1.] {
+                        sample(
+                            [side * h, c * r * t, s * r * t],
+                            [side, 0., 0.],
+                            r * r * t * da / 128.,
+                        );
+                    }
+                }
+            }
+            for (a, b) in [
+                (load.force, reference.force),
+                (load.torque, reference.torque),
+                (load.center(), reference.center()),
+            ] {
+                assert!(
+                    len3(sub3(a, b)) < 0.001 * len3(b).max(1.),
+                    "{axial}: {a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cylinder_caps_and_barrel_ignore_axial_spin_and_resist_tumbling() {
+        let (lua, ctx, _) = tests::setup_world(vec![]);
+        world::set_engine_property(
+            &ctx,
+            "ws",
+            "FluidForces",
+            json!({"$enum":{"type":"FluidForces","value":1}}),
+            None,
+        )
+        .unwrap();
+        lua.load(
+            r#"
+            workspace.Gravity=0
+            local p=Instance.new("Part",workspace)
+            p.Shape=Enum.PartType.Cylinder
+            p.Size=Vector3.new(8,4,6)
+            local f=Instance.new("FluidForceSensor",p)
+            local rho=Instance.new("AtmosphereSensor",p).AirDensity
+            local x,y,z=Vector3.xAxis,Vector3.yAxis,Vector3.zAxis
+            local zero=Vector3.zero
+            local function near(a,b)
+                assert((a-b).Magnitude<.0001,tostring(a).." vs "..tostring(b))
+            end
+            local cap=-x*(.5*rho*math.pi*4*30^2)
+            local side=-y*(.5*rho*8*2*4/3*40^2)
+            for _,spin in {0,1.1,2.3} do
+                local pose=CFrame.Angles(spin,0,0)
+                local a,b,c=f:EvaluateAsync(x*30,x*17,pose)
+                near(a,cap); near(b,zero); near(c,x*4)
+                a,b,c=f:EvaluateAsync(y*40,x*17,pose)
+                near(a,side); near(b,zero); near(c,y*(16/(3*math.pi)))
+                a,b,c=f:EvaluateAsync(zero,z*5+x*17,pose)
+                near(a,zero); near(c,zero)
+                near(b,-z*(.5*rho*25*(4/3*2*4^4/2+8/15*2^5)))
+            end
+            p.AssemblyLinearVelocity=x*30+y*40
+            p.AssemblyAngularVelocity=x*17
+            near(f.Force,cap+side); near(f.Torque,zero)
+            local v=p.AssemblyLinearVelocity
+            workspace:StepPhysics(1/240,{p})
+            near(p.AssemblyLinearVelocity,v+(cap+side)/(240*p.Mass))
         "#,
         )
         .exec()
