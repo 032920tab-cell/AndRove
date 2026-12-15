@@ -2454,7 +2454,9 @@ fn mechanical_constraint_wants_wake(
                     .unwrap_or(0.0)
                     .max(0.0);
                 let vel = read_number(ctx, id, "Velocity").unwrap_or(0.0);
-                if max_f > 0.0 && vel.abs() > 1.0e-5 {
+                if max_f > 0.0 && vel.abs() > 1.0e-5
+                    && read_number_allow_inf(ctx, id, "MotorMaxAcceleration").unwrap_or(f64::INFINITY) > 0.
+                {
                     return true;
                 }
             } else if act == 2 {
@@ -2462,7 +2464,10 @@ fn mechanical_constraint_wants_wake(
                     .unwrap_or(0.0)
                     .max(0.0);
                 let target = read_number(ctx, id, "TargetPosition").unwrap_or(0.0);
-                if max_f > 0.0 && (target - s).abs() > 1.0e-3 {
+                if max_f > 0.0 && (target - s).abs() > 1.0e-3
+                    && read_number_allow_inf(ctx, id, "Speed").unwrap_or(0.) > 0.
+                    && read_number(ctx, id, "LinearResponsiveness").unwrap_or(18.) > 0.
+                {
                     return true;
                 }
             }

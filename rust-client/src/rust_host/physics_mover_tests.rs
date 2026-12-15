@@ -1432,6 +1432,67 @@ fn explicit_steps_include_received_drives_and_joints_only_for_selected_parts() {
 }
 
 #[test]
+fn automatic_terrain_drives_sleep_without_motion_and_wake_when_reenabled() {
+    for (class, angular) in [
+        ("PrismaticConstraint", false),
+        ("CylindricalConstraint", false),
+        ("CylindricalConstraint", true),
+        ("HingeConstraint", true),
+    ] {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.globals().set("class",class).unwrap();
+        lua.globals().set("angular",angular).unwrap();
+        let joint = lua.load(r#"
+            workspace.Gravity=0
+            p=Instance.new("Part",workspace)
+            p.Position=Vector3.new(0,50,0)
+            p.CanCollide=false
+            c=Instance.new(class,workspace)
+            c.Attachment0=Instance.new("Attachment",workspace.Terrain)
+            c.Attachment0.Position=p.Position
+            c.Attachment1=Instance.new("Attachment",p)
+            mode=angular and class=="CylindricalConstraint" and "AngularActuatorType" or "ActuatorType"
+            accel=mode=="AngularActuatorType" and "MotorMaxAngularAcceleration" or "MotorMaxAcceleration"
+            speed=angular and "AngularSpeed" or "Speed"
+            gain=angular and "AngularResponsiveness" or "LinearResponsiveness"
+            c[mode]=Enum.ActuatorType.Motor
+            c[angular and "MotorMaxTorque" or "MotorMaxForce"]=1000
+            c[angular and "AngularVelocity" or "Velocity"]=2
+            c[accel]=0
+            return c
+        "#).eval::<Value>().unwrap();
+        let id = world::instance_id(&joint).unwrap();
+        let awake = || mechanical_constraint_wants_wake(&ctx, &id, class,
+            &read_ref(&ctx,&id,"Attachment0").unwrap(), &read_ref(&ctx,&id,"Attachment1").unwrap());
+        assert!(!awake(),"{class} zero acceleration");
+        lua.load("c[accel]=100").exec().unwrap();
+        assert!(awake());
+        lua.load(r#"
+            c[mode]=Enum.ActuatorType.Servo
+            c[angular and "ServoMaxTorque" or "ServoMaxForce"]=1000
+            c[angular and "TargetAngle" or "TargetPosition"]=10
+            c[speed]=0
+        "#).exec().unwrap();
+        assert!(!awake(),"{class} zero speed");
+        lua.load("c[speed]=2; c[gain]=0").exec().unwrap();
+        assert!(!awake(),"{class} zero gain");
+        lua.load("c.Attachment0.Position=Vector3.new(0,51,0)").exec().unwrap();
+        assert!(awake(),"{class} displaced pin still needs correction");
+        lua.load("c.Attachment0.Position=Vector3.new(0,50,0)").exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,3,1./60.);
+        lua.load("c[gain]=20").exec().unwrap();
+        if angular {
+            lua.load("c.TargetAngle=360").exec().unwrap();
+            assert!(!awake(),"{class} equivalent angle");
+            lua.load("c.TargetAngle=10").exec().unwrap();
+        }
+        assert!(awake());
+        tests::pump_frames(&lua,&ctx,&sched,3,1./60.);
+        lua.load("assert((angular and c.CurrentAngle or c.CurrentPosition) > .01,class)").exec().unwrap();
+    }
+}
+
+#[test]
 fn terrain_attachments_provide_fixed_constraint_endpoints() {
     run(r#"
         local pin = Instance.new("Attachment",workspace.Terrain)

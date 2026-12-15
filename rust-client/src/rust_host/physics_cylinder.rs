@@ -134,9 +134,11 @@ impl Spin {
             || self
                 .limits
                 .is_some_and(|(lo, hi, _)| angle < lo - 1e-5 || angle > hi + 1e-5)
-            || (self.torque > 0.
-                && self.speed != 0.
-                && (self.mode == 1 || (self.target - angle).abs() > 1e-5))
+            || (self.torque > 0. && self.speed != 0. && match self.mode {
+                1 => self.acceleration > 0.,
+                2 => self.gain > 0. && self.servo_error(angle).abs() > 1e-5,
+                _ => false,
+            })
     }
 
     pub(super) fn spin_load(&self, a: &Frame, b: &Frame, relative: [f64; 3]) -> bool {
@@ -230,17 +232,17 @@ impl Spin {
         }
     }
 
+    fn servo_error(&self, angle: f64) -> f64 {
+        let error = self.target - angle;
+        if self.limits.is_none() { wrap_pi(error) } else { error }
+    }
+
     fn change(&self, speed: f64, h: f64, a: &Frame, b: &Frame) -> f64 {
         if self.mode == 1 {
             let cap = self.acceleration * h;
             (self.speed - speed).clamp(-cap, cap)
         } else {
-            let error = self.target - self.angle(a, b);
-            let wanted = (if self.limits.is_none() {
-                wrap_pi(error)
-            } else {
-                error
-            }) * self.gain.min(1. / h);
+            let wanted = self.servo_error(self.angle(a, b)) * self.gain.min(1. / h);
             wanted.clamp(-self.speed, self.speed) - speed
         }
     }
