@@ -66,7 +66,7 @@ impl Surface {
 #[derive(Clone, Default)]
 pub(crate) struct CameraState {
     surfaces: HashMap<String, Surface>,
-    interp_seq: HashMap<String, u64>,
+    motions: HashMap<String, Box<CameraMotion>>,
     projection: std::cell::RefCell<Option<Box<Projection>>>,
 }
 
@@ -90,6 +90,12 @@ enum Lens {
     Orthographic(f64), // pixels per stud, independent of depth
 }
 impl CameraState {
+    // The fork receives current poses through its node graph. Only the
+    // initiating VM should advance a motion and signal its completion.
+    pub(super) fn fork_for_vm(&self) -> Self {
+        Self { surfaces: self.surfaces.clone(), ..Self::default() }
+    }
+
     pub(crate) fn sync_from_root(&mut self, root: &Self, local_namespace: &str) {
         self.projection.get_mut().take();
         let prefix = format!("{local_namespace}:");
@@ -368,13 +374,13 @@ fn update_surface(ctx: &WorldRef, supplied_fov: &[&str]) -> mlua::Result<Vec<(St
             .camera_state
             .surfaces
             .keys()
-            .chain(w.camera_state.interp_seq.keys())
+            .chain(w.camera_state.motions.keys())
             .filter(|id| !w.nodes.is_live(id))
             .cloned()
             .collect::<Vec<_>>();
         for id in dead {
             w.camera_state.surfaces.remove(&id);
-            w.camera_state.interp_seq.remove(&id);
+            w.camera_state.motions.remove(&id);
         }
     }
     let (Some(id), Some(next)) = (current, display.filter(|d| d.attached())) else {
@@ -1397,6 +1403,56 @@ fn zoom(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<M
     Ok(MultiValue::from_vec(vec![Value::Boolean(true)]))
 }
 
+#[derive(Clone)]
+struct CameraMotion {
+    from: CFrameValue,
+    to: CFrameValue,
+    focus_from: CFrameValue,
+    focus_to: CFrameValue,
+    elapsed: f64,
+    duration: f64,
+}
+
+pub(super) fn step_interpolations(lua: &Lua, ctx: &WorldRef, dt: f64) -> mlua::Result<()> {
+    if dt == 0. || ctx.borrow().camera_state.motions.is_empty() {
+        return Ok(());
+    }
+    // Drop the world borrow before publishing poses or firing signals.
+    let mut active = std::mem::take(&mut ctx.borrow_mut().camera_state.motions);
+    let result = (|| {
+        for (id, motion) in &mut active {
+            if !ctx.borrow().nodes.is_live(id) {
+                motion.elapsed = motion.duration;
+                continue;
+            }
+            motion.elapsed += dt;
+            let t = (motion.elapsed / motion.duration).min(1.) as f32;
+            let focus = super::cframe::lerp_frame(&motion.focus_from, &motion.focus_to, t);
+            let position = std::array::from_fn(|i| {
+                motion.from.position[i] * (1. - t as f64) + motion.to.position[i] * t as f64
+            });
+            let eye = position.map(|v| v as f32);
+            let target = focus.position.map(|v| v as f32);
+            let pose = if eye != target {
+                CFrameValue::new(position, super::cframe::g3d_look_at(eye, target))
+            } else {
+                super::cframe::lerp_frame(&motion.from, &motion.to, t)
+            };
+            set_camera_cframe(lua, ctx, id, pose)?;
+            world::set_property(lua, ctx, id, "Focus", super::movement::encode_frame(&focus))?;
+            if motion.elapsed >= motion.duration {
+                super::signals::fire(lua, ctx, id, "InterpolationFinished", MultiValue::new())?;
+            }
+        }
+        Ok(())
+    })();
+    active.retain(|_, m| m.elapsed < m.duration);
+    let mut w = ctx.borrow_mut();
+    active.extend(w.camera_state.motions.drain());
+    w.camera_state.motions = active;
+    result
+}
+
 fn interpolate(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     camera(ctx, id)?;
     if args.len() != 3 {
@@ -1408,62 +1464,21 @@ fn interpolate(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::R
     let end_focus = cframe_arg(args.get(1), "Interpolate endFocus")?;
     let duration = finite_number_arg(args.get(2), "Interpolate duration")?;
 
-    set_camera_cframe(lua, ctx, id, end_pos)?;
-    let focus_ud = Value::UserData(super::cframe::new_userdata(lua, end_focus)?);
-    let focus_json = values::to_json(lua, &focus_ud)?;
-    world::set_property(lua, ctx, id, "Focus", focus_json)?;
-
-    let seq = {
-        let mut w = ctx.borrow_mut();
-        let entry = w.camera_state.interp_seq.entry(id.to_owned()).or_insert(0);
-        *entry = entry.wrapping_add(1).max(1);
-        *entry
-    };
-
-    let has_scheduler = lua
-        .app_data_ref::<super::scheduler::SchedulerRef>()
-        .is_some();
-    if duration > 0. && has_scheduler {
-        let delay_fn = lua
-            .globals()
-            .get::<mlua::Table>("task")
-            .ok()
-            .and_then(|t| t.get::<mlua::Function>("delay").ok());
-        if let Some(delay_fn) = delay_fn {
-            let weak = std::rc::Rc::downgrade(ctx);
-            let cam_id = id.to_owned();
-            let clamped_duration = duration.min(3600.0);
-            let cb = lua.create_function(move |lua, ()| {
-                let Some(ctx) = weak.upgrade() else {
-                    return Ok(());
-                };
-                let current_seq = ctx
-                    .borrow()
-                    .camera_state
-                    .interp_seq
-                    .get(&cam_id)
-                    .copied()
-                    .unwrap_or(0);
-                if current_seq != seq {
-                    return Ok(());
-                }
-                ctx.borrow_mut().camera_state.interp_seq.remove(&cam_id);
-                if camera(&ctx, &cam_id).is_ok() {
-                    super::signals::fire(
-                        lua,
-                        &ctx,
-                        &cam_id,
-                        "InterpolationFinished",
-                        MultiValue::new(),
-                    )?;
-                }
-                Ok(())
-            })?;
-            delay_fn.call::<Value>((clamped_duration, cb))?;
-            return Ok(MultiValue::new());
-        }
+    if duration > 0. {
+        let motion = CameraMotion {
+            from: frame(lua, ctx, id)?,
+            to: end_pos,
+            focus_from: focus_frame(lua, ctx, id)?,
+            focus_to: end_focus,
+            elapsed: 0.,
+            duration,
+        };
+        ctx.borrow_mut().camera_state.motions.insert(id.to_owned(), Box::new(motion));
+        return Ok(MultiValue::new());
     }
-    ctx.borrow_mut().camera_state.interp_seq.remove(id);
+    ctx.borrow_mut().camera_state.motions.remove(id);
+    set_camera_cframe(lua, ctx, id, end_pos)?;
+    world::set_property(lua, ctx, id, "Focus", super::movement::encode_frame(&end_focus))?;
     super::signals::fire(lua, ctx, id, "InterpolationFinished", MultiValue::new())?;
     Ok(MultiValue::new())
 }

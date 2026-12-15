@@ -636,7 +636,7 @@ impl World {
             pending_sets: self.pending_sets.clone(),
             services: self.services.clone(),
             snapshot: self.snapshot.clone(),
-            camera_state: self.camera_state.clone(),
+            camera_state: self.camera_state.fork_for_vm(),
             scale_state: self.scale_state.clone(),
             material_history: self.material_history.clone(),
             assembly_history: self.assembly_history.clone(),

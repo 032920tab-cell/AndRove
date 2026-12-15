@@ -789,7 +789,7 @@ fn fuzzy_eq(a: &CFrameValue, b: &CFrameValue, eps: f32) -> bool {
     }
     sum.sqrt() / std::f32::consts::SQRT_2 <= eps
 }
-fn lerp_frame(a: &CFrameValue, b: &CFrameValue, t: f32) -> CFrameValue {
+pub(super) fn lerp_frame(a: &CFrameValue, b: &CFrameValue, t: f32) -> CFrameValue {
     if t == 1.0 {
         return CFrameValue::new(b.position, b.rotation);
     }
@@ -1480,7 +1480,7 @@ fn unitize_f(a: F3) -> F3 {
 }
 /// CFrame.new(position, lookAt): G3D's CoordinateFrame::lookAt with up = Y,
 /// matched bit for bit against Roblox (including its signed zeros).
-fn g3d_look_at(pos: F3, target: F3) -> [f64; 9] {
+pub(super) fn g3d_look_at(pos: F3, target: F3) -> [f64; 9] {
     let look = direction_f(sub_f(target, pos));
     let mut up = Y_AXIS;
     if dot_f(look, up).abs() > 0.99 {

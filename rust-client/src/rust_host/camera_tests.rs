@@ -711,22 +711,42 @@ fn interpolate_updates_pose_and_fires_interpolation_finished_sync_and_delayed() 
         r#"
         assert(finished == 1)
 
-        -- Delayed fire via scheduler: superseded first call does not double-fire
-        c:Interpolate(CFrame.new(10, 10, 10), CFrame.new(0, 0, 0), 0.05)
-        c:Interpolate(CFrame.new(20, 25, 30), CFrame.new(2, 3, 4), 0.02)
-        assert(c.CFrame == CFrame.new(20, 25, 30))
-        assert(c.Focus == CFrame.new(2, 3, 4))
+        c.CameraType=Enum.CameraType.Scriptable
+        c:Interpolate(CFrame.new(10, 10, 10), CFrame.new(3, 4, 5), 1)
+        assert(c.CFrame == CFrame.new(4, 8, 12))
+        assert(c.Focus == CFrame.new(1, 2, 3))
         assert(finished == 1, "InterpolationFinished should wait for duration > 0")
     "#,
     );
-    scheduler::step(
-        &root.lua,
-        &root.scheduler,
-        Instant::now() + Duration::from_millis(60),
-        Duration::from_millis(30),
-    );
-    assert!(scheduler::drain_errors(&root.scheduler).is_empty());
+    let advance = |dt| {
+        super::super::playback::step(&root.lua, &root.world, dt).unwrap();
+        root.drain();
+    };
+    advance(0.5);
+    let actor = Vm::new(root.world.borrow().fork_for_actor("midway"));
+    super::super::playback::step(&actor.lua, &actor.world, 1.).unwrap();
+    actor.run("assert(workspace.CurrentCamera.CFrame.Position==Vector3.new(7,9,11))");
+    root.run(r#"
+        assert(c.CFrame.Position==Vector3.new(7,9,11) and c.Focus.Position==Vector3.new(2,3,4))
+        assert(c.CFrame.LookVector:Dot((c.Focus.Position-c.CFrame.Position).Unit)>.99999)
+        assert(finished==1)
+        c:Interpolate(CFrame.new(21,25,31), CFrame.new(2,3,4), 2)
+    "#);
+    advance(1.);
+    root.run("assert(finished==1 and c.CFrame.Position==Vector3.new(14,17,21))");
+    advance(1.5);
+    root.run("assert(c.CFrame.Position==Vector3.new(21,25,31) and c.Focus==CFrame.new(2,3,4))");
+    advance(2.);
     root.run("assert(finished == 2)");
+    root.run(r#"
+        c:Interpolate(CFrame.new(1,2,3),CFrame.new(),1)
+        c:Interpolate(CFrame.new(),CFrame.new(),0)
+        other.InterpolationFinished:Connect(function() finished+=100 end)
+        other:Interpolate(CFrame.new(4,5,6),CFrame.new(),1)
+        other:Destroy()
+    "#);
+    advance(2.);
+    root.run("assert(finished==3 and c.CFrame==CFrame.new())");
 }
 
 #[test]
