@@ -24,6 +24,15 @@ pub(super) struct Push {
 }
 
 impl Push {
+    pub(super) fn measure(&self, bodies: &[SimulatedAssembly], i: usize, h: f64, sample: &mut loads::Sample) {
+        let force = scale3(self.impulse, 1./h);
+        let other = self.second.as_ref().and_then(ConstraintEndpoint::body);
+        sample.record(force, cross3(sub3(self.p, bodies[i].center()), force), other.is_some());
+        if let Some(j) = other {
+            sample.other_torque = cross3(sub3(bodies[j].center(), self.q), force);
+        }
+    }
+
     pub(super) fn apply(self, bodies: &mut [SimulatedAssembly]) {
         self.first.push(bodies, self.p, self.impulse);
         if let Some(second) = self.second {

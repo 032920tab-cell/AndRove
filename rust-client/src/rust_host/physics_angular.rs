@@ -336,7 +336,7 @@ pub(super) fn drive(
     other: Option<usize>,
     target: [f64; 3],
     cap: f64,
-) {
+) -> [f64; 3] {
     let delta = sub3(target, bodies[i].ang_vel);
     let mut impulse = if let Some(j) = other {
         // For coupled motors the effective inverse inertia is I0^-1 + I1^-1.
@@ -354,6 +354,7 @@ pub(super) fn drive(
     if let Some(j) = other {
         bodies[j].ang_vel = sub3(bodies[j].ang_vel, bodies[j].spin(impulse));
     }
+    impulse
 }
 
 impl MoverSpec {

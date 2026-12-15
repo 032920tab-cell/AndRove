@@ -17,6 +17,7 @@ pub(super) enum ReferenceKind {
 
 #[derive(Clone)]
 pub(super) struct Frame {
+    pub(super) slot: usize,
     axes: [f64; 9],
     follows_self: bool,
     reference: Option<Box<Reference>>,
@@ -26,6 +27,7 @@ impl Frame {
     pub(super) fn simple(local: bool) -> Self {
         Self {
             axes: IDENTITY_ROT,
+            slot: usize::MAX,
             follows_self: local,
             reference: None,
         }
@@ -377,7 +379,7 @@ pub(super) fn refresh_frames(bodies: &mut [SimulatedAssembly]) {
     }
 }
 
-pub(super) fn solve(bodies: &mut [SimulatedAssembly], h: f64) {
+pub(super) fn solve(bodies: &mut [SimulatedAssembly], h: f64, readings: &mut loads::Readings) {
     for i in 0..bodies.len() {
         for k in 0..bodies[i].movers.len() {
             let body = &bodies[i];
@@ -399,13 +401,19 @@ pub(super) fn solve(bodies: &mut [SimulatedAssembly], h: f64) {
                     continue;
                 }
                 MoverSpec::AlignOrientation(d) => {
+                    let sample = &mut readings[d.frame.slot].1;
+                    sample.record([0.; 3], [0.; 3], false);
                     if let Some((other, target, cap)) = d.command(bodies, i, h) {
-                        physics_angular::drive(bodies, i, other, target, cap);
+                        let impulse = physics_angular::drive(bodies, i, other, target, cap);
+                        sample.record([0.; 3], scale3(impulse, 1./h), other.is_some());
                     }
                     continue;
                 }
                 MoverSpec::AlignPosition(d) => {
+                    let sample = &mut readings[d.frame.slot].1;
+                    sample.record([0.; 3], [0.; 3], false);
                     if let Some(push) = d.impulse(bodies, i, h) {
+                        push.measure(bodies, i, h, sample);
                         push.apply(bodies);
                     }
                     continue;
@@ -414,6 +422,8 @@ pub(super) fn solve(bodies: &mut [SimulatedAssembly], h: f64) {
                 MoverSpec::AngularVelocity(d) => (d, true),
                 _ => continue,
             };
+            let sample = &mut readings[d.frame.slot].1;
+            sample.record([0.; 3], [0.; 3], false);
             let mut reference = [0.; 3];
             let mut other = None;
             if let Some(r) = &d.frame.reference {
@@ -439,13 +449,15 @@ pub(super) fn solve(bodies: &mut [SimulatedAssembly], h: f64) {
                     continue;
                 };
                 let target = add3(mul_mat_vec(&basis, d.target), reference);
-                physics_angular::drive(bodies, i, other, target, max * h);
+                let impulse = physics_angular::drive(bodies, i, other, target, max * h);
+                sample.record([0.; 3], scale3(impulse, 1./h), other.is_some());
                 continue;
             }
             let inv0 = 1. / body.mass;
             let inv1 = other.map_or(0., |j| 1. / bodies[j].mass);
             let sum = inv0 + inv1;
             let (delta, horizontal) = d.correction(&basis, sub3(body.lin_vel, reference), h * sum);
+            sample.record(scale3(delta, 1./(sum*h)), [0.; 3], other.is_some());
             bodies[i].lin_vel = add3(body.lin_vel, scale3(delta, inv0 / sum));
             bodies[i].horizontal_drive |= horizontal;
             if let Some(j) = other {

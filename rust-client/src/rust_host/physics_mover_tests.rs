@@ -35,6 +35,42 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn constraint_debug_loads_measure_world_forces_moments_and_limited_drives() {
+    run(r#"
+        local f = Instance.new("VectorForce",p)
+        f.Attachment0 = a
+        f.RelativeTo = Enum.ActuatorRelativeTo.World
+        a.Position = v(0,2,0)
+        f.Force = v(8,0,0)
+        local t = Instance.new("Torque",p)
+        t.Attachment0 = a
+        t.RelativeTo = Enum.ActuatorRelativeTo.World
+        t.Torque = v(0,0,16)
+        step()
+        near(f:GetDebugAppliedForce(0),v(8,0,0),"applied force")
+        near(f:GetDebugAppliedTorque(0),v(0,0,-16),"lever moment")
+        near(t:GetDebugAppliedTorque(0),v(0,0,16),"counter torque")
+        near(p.AssemblyAngularVelocity,Vector3.zero,"balanced torque")
+        assert(not pcall(function() f:GetDebugAppliedForce(2) end))
+        local q = body(30)
+        f.Force = Vector3.zero
+        workspace:StepPhysics(1/60,{q})
+        near(f:GetDebugAppliedForce(0),v(8,0,0),"unselected")
+        workspace:StepPhysics(1/60,{p})
+        near(f:GetDebugAppliedForce(0),Vector3.zero,"cleared force")
+        f.Enabled,t.Enabled = false,false
+        local lv = linear()
+        lv.RelativeTo = Enum.ActuatorRelativeTo.World
+        lv.ForceLimitsEnabled = true
+        lv.MaxForce = 24
+        lv.VectorVelocity = v(100,0,0)
+        step()
+        near(lv:GetDebugAppliedForce(0),v(24,0,0),"capped drive")
+        near(f:GetDebugAppliedForce(0),Vector3.zero,"disabled")
+    "#);
+}
+
+#[test]
 fn legacy_part_velocity_tracks_spin_impulses_and_steps() {
     run(r#"
         p.Velocity = v(6,0,0)
@@ -973,6 +1009,8 @@ fn align_orientation_reacts_on_second_attachment_and_tracks_spin() {
         d.ReactionTorqueEnabled = true
         d.MaxTorque = 32
         step()
+        near(d:GetDebugAppliedTorque(0),v(0,0,32),"alignment torque")
+        near(d:GetDebugAppliedTorque(1),v(0,0,-32),"alignment reaction")
         near(p.AssemblyAngularVelocity,v(0,0,.1))
         near(q.AssemblyAngularVelocity,v(0,0,-.1))
         d.RigidityEnabled = true
@@ -1090,6 +1128,8 @@ fn align_position_shares_reaction_and_never_pulls_toward_a_missing_target() {
         near(p.AssemblyLinearVelocity,Vector3.zero)
         d.Attachment1=b
         step()
+        near(d:GetDebugAppliedForce(0),v(48,0,0),"alignment force")
+        near(d:GetDebugAppliedForce(1),v(-48,0,0),"alignment reaction")
         near(p.AssemblyLinearVelocity,v(.1,0,0))
         near(q.AssemblyLinearVelocity,v(-.1,0,0))
         d.RigidityEnabled=true
@@ -1891,6 +1931,12 @@ fn angular_motor_can_transfer_equal_opposite_angular_impulses() {
         step()
         near(q.AssemblyAngularVelocity,spin,"no reaction")
         near(p.AssemblyAngularVelocity - spin,v(0,0,-5),"new speed")
+        d.ReactionTorqueEnabled = true
+        d.MaxTorque = 12
+        d.AngularVelocity = v(0,0,10)
+        step()
+        near(d:GetDebugAppliedTorque(0),v(0,0,12),"motor torque")
+        near(d:GetDebugAppliedTorque(1),v(0,0,-12),"motor reaction")
     "#);
 }
 

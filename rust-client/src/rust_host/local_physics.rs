@@ -26,6 +26,8 @@ mod physics_angular;
 mod animation;
 #[path = "physics_position.rs"]
 mod position;
+#[path = "physics_loads.rs"]
+mod loads;
 #[path = "physics_align.rs"]
 mod align;
 #[path = "physics_orientation.rs"]
@@ -182,6 +184,7 @@ struct HumanoidController {
 #[derive(Default)]
 struct LocalPhysicsState {
     positions: HashMap<String, position::Record>,
+    loads: HashMap<Arc<str>, loads::Sample>,
     workspace_time: f64,
     full_gravity_enabled: bool,
     world_uid: u64,
@@ -862,6 +865,7 @@ impl LocalPhysicsState {
         install_world(ctx);
         self.world_uid = uid;
         self.positions.clear();
+        self.loads.clear();
         self.workspace_time = 0.;
         self.initial_scan_done = false;
         self.paused_activity = false;
@@ -951,6 +955,7 @@ pub(crate) fn install_world(ctx: &world::WorldRef) {
         world::register_method(ctx, "BasePart", "BindToCollisionSummaries", summaries::bind);
         buoyancy_sensor::install(ctx);
         position::install(ctx);
+        loads::install(ctx);
         air::install(ctx);
         world::register_class_keyed_getter(ctx, "CylindricalConstraint", "WorldRotationAxis", cylinder::world_axis);
         for (class, key) in [
@@ -2652,6 +2657,7 @@ fn run_simulation(
     let mut no_collide = CollisionFilter::read(ctx, world_root_id);
     let mut mech_woken_parts = HashSet::<String>::new();
     let mut has_positions = false;
+    let mut readings = Vec::new();
 
     for (id, cls) in &scan.controls {
         let cls = *cls;
@@ -2665,7 +2671,13 @@ fn run_simulation(
             }
         }
         if MOVER_CLASSES.contains(&cls) {
-            if let Some((target_part, spec)) = build_mover_spec(ctx, id, cls, |p| root_set.contains_key(p)) {
+            if let Some((target_part, mut spec)) = build_mover_spec(ctx, id, cls, |p| root_set.contains_key(p)) {
+                if !cls.starts_with("Body") {
+                    if let Some(frame) = spec.frame_mut() {
+                        frame.slot = readings.len();
+                        readings.push((id.clone(), loads::Sample::default()));
+                    }
+                }
                 has_positions |= matches!(spec, MoverSpec::BodyPosition(_));
                 has_drives |= has_positions || matches!(spec, MoverSpec::BodyVelocity { .. }
                     | MoverSpec::LinearVelocity(_) | MoverSpec::AngularVelocity(_)
@@ -3271,6 +3283,24 @@ fn run_simulation(
         });
     }
 
+    if !state_rc.borrow().loads.is_empty() {
+        let w = ctx.borrow();
+        let mut state = state_rc.borrow_mut();
+        state.loads.retain(|id, _| w.nodes.is_live(id));
+        for (id, _) in &scan.controls {
+            if !state.loads.contains_key(id) {
+                continue;
+            }
+            let selected = filter_parts.is_none_or(|filter| {
+                let Some(att) = read_ref(ctx, id, "Attachment0") else { return true };
+                attachment_owner(&w, &att, |_| {}).is_none_or(|part|
+                    filter.contains(part.as_ref()) || visited_members.contains(part.as_ref()))
+            });
+            if selected {
+                state.loads.remove(id);
+            }
+        }
+    }
     if assemblies.is_empty() {
         if !explicit_call {
             // Anchored welded assemblies and characters awaiting a root do
@@ -3376,7 +3406,7 @@ fn run_simulation(
         for asm in &mut assemblies {
             asm.step_start = asm.pos;
             if let Some(path) = &mut asm.arcs { path.clear(); }
-            accumulate_forces(ctx, asm, gravity, h);
+            accumulate_forces(ctx, asm, gravity, h, &mut readings);
             if let Some(air) = &atmosphere {
                 air.apply(ctx, asm, h, start_time + (substep+1) as f64*h);
             }
@@ -3385,7 +3415,7 @@ fn run_simulation(
             water.step(ctx, &mut assemblies, gravity, h);
         }
         if has_drives {
-            velocity::solve(&mut assemblies, h);
+            velocity::solve(&mut assemblies, h, &mut readings);
         }
         // Include gravity and other external forces in the fixed pivot solve.
         for mc in &mech_constraints {
@@ -3661,6 +3691,9 @@ fn run_simulation(
     }
 
     // Evaluate `.Touched` and `.TouchEnded` signals for active assemblies & tracked overlaps.
+    if !readings.is_empty() {
+        state_rc.borrow_mut().loads.extend(readings.into_iter().filter(|(_, s)| s.applied));
+    }
     if has_positions || !state_rc.borrow().positions.is_empty() {
         position::publish(lua, ctx, state_rc, &assemblies)?;
     }
@@ -3884,7 +3917,7 @@ impl<'a> SweepContacts<'a> {
     }
 }
 
-fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity: f64, h: f64) {
+fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity: f64, h: f64, readings: &mut loads::Readings) {
     // The walking controller integrates gravity and horizontal speed itself.
     if asm.walk.is_some() {
         return;
@@ -3920,12 +3953,18 @@ fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity
                 frame,
                 location,
             } => {
-                let impulse = scale3(mul_mat_vec(&frame.basis(&asm.rot), *force), h);
+                let force = mul_mat_vec(&frame.basis(&asm.rot), *force);
+                let impulse = scale3(force, h);
+                let mut torque = [0.; 3];
                 has_horiz_mover |= impulse[0] != 0. || impulse[2] != 0.;
                 asm.lin_vel = add3(asm.lin_vel, scale3(impulse, 1. / asm.mass));
                 if let (Some(point), Some(mass)) = (location, &asm.inertia) {
                     let arm = mul_mat_vec(&asm.rot, sub3(*point, mass.center));
+                    torque = cross3(arm, force);
                     asm.ang_vel = add3(asm.ang_vel, asm.spin(cross3(arm, impulse)));
+                }
+                if let Some((_, sample)) = readings.get_mut(frame.slot) {
+                    sample.record(force, torque, false);
                 }
             }
             MoverSpec::BodyAngularVelocity { ang_vel, max_torque, p } => {
@@ -3938,6 +3977,7 @@ fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity
             MoverSpec::AlignOrientation(_) => {}
             MoverSpec::Torque { torque, frame } => {
                 let world_t = mul_mat_vec(&frame.basis(&asm.rot), *torque);
+                readings[frame.slot].1.record([0.; 3], world_t, false);
                 asm.ang_vel = add3(asm.ang_vel, asm.spin(scale3(world_t, h)));
             }
         }
