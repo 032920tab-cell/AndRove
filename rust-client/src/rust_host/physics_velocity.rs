@@ -475,11 +475,20 @@ struct Row {
     relaxation: f64,
 }
 
+enum AngularCommand {
+    Modern(orientation::Target, f64),
+    Legacy(physics_angular::LegacyMotor),
+}
+
+fn inverse_inertia(body: &SimulatedAssembly) -> [[f64; 3]; 3] {
+    [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]].map(|axis| body.spin(axis))
+}
+
 #[derive(Default)]
 pub(super) struct Coupled {
     rows: Vec<Row>,
     changes: Vec<[f64; 3]>,
-    targets: Vec<(orientation::Target, f64)>,
+    targets: Vec<AngularCommand>,
     pushes: Vec<align::Push>,
 }
 
@@ -493,6 +502,9 @@ impl Coupled {
                 let (frame, angular, position) = match m {
                     MoverSpec::BodyVelocity { .. } => return Some((i, k, None, None, false, false)),
                     MoverSpec::BodyPosition(_) => return Some((i, k, None, None, false, true)),
+                    MoverSpec::BodyGyro { .. } | MoverSpec::BodyAngularVelocity { .. } => {
+                        return Some((i, k, None, None, true, false));
+                    }
                     MoverSpec::LinearVelocity(d) => (&d.frame, false, false),
                     MoverSpec::AlignPosition(d) => (&d.frame, false, true),
                     MoverSpec::AngularVelocity(d) => (&d.frame, true, false),
@@ -580,6 +592,13 @@ impl Coupled {
         for row in &mut self.rows {
             let b = &bodies[row.body];
             let command = match &b.movers[row.mover] {
+                m @ (MoverSpec::BodyGyro { .. } | MoverSpec::BodyAngularVelocity { .. }) => {
+                    self.targets.push(AngularCommand::Legacy(b.legacy_motor(m, h)));
+                    let [x, y, z] = inverse_inertia(b);
+                    row.basis = axes(x, y, z);
+                    row.impulse = [0.; 3];
+                    continue;
+                }
                 MoverSpec::AngularVelocity(d) => {
                     let Limit::Magnitude(cap) = d.limit else {
                         unreachable!()
@@ -592,7 +611,7 @@ impl Coupled {
                     .unwrap_or((orientation::Target::All([0.; 3]), 0.)),
                 _ => unreachable!(),
             };
-            self.targets.push(command);
+            self.targets.push(AngularCommand::Modern(command.0, command.1));
             let columns = command.0.response(b, row.reaction.map(|j| &bodies[j]));
             row.basis = axes(columns[0], columns[1], columns[2]);
             row.impulse = [0.; 3];
@@ -601,7 +620,19 @@ impl Coupled {
 
     fn angular_pass(&mut self, bodies: &mut [SimulatedAssembly]) -> f64 {
         let mut largest = 0.0_f64;
-        for (row, &(target, cap)) in self.rows.iter_mut().zip(&self.targets) {
+        for (row, command) in self.rows.iter_mut().zip(&self.targets) {
+            let (target, cap) = match command {
+                AngularCommand::Modern(target, cap) => (*target, *cap),
+                AngularCommand::Legacy(motor) => {
+                    let inverse = std::array::from_fn(|i| std::array::from_fn(|j| row.basis[3*i+j]));
+                    let next = motor.project(&bodies[row.body], row.impulse, row.relaxation, inverse);
+                    let change = sub3(next, row.impulse);
+                    row.impulse = next;
+                    largest = largest.max(dot3(change, change));
+                    self.changes[row.body] = add3(self.changes[row.body], change);
+                    continue;
+                }
+            };
             if cap == 0. {
                 continue;
             }
@@ -641,7 +672,9 @@ impl Coupled {
 
     fn report_angular(&self, bodies: &[SimulatedAssembly], h: f64, readings: &mut loads::Readings) {
         for row in &self.rows {
-            let frame = bodies[row.body].movers[row.mover].frame().unwrap();
+            let Some(frame) = bodies[row.body].movers[row.mover].frame() else {
+                continue;
+            };
             readings[frame.slot].1.record(
                 [0.; 3],
                 scale3(row.impulse, 1. / h),
@@ -850,8 +883,15 @@ pub(super) fn solve(
                     continue;
                 }
                 MoverSpec::AlignOrientation(_) | MoverSpec::AngularVelocity(_)
+                | MoverSpec::BodyGyro { .. } | MoverSpec::BodyAngularVelocity { .. }
                     if angular_pending.next_if(|row| (row.body, row.mover) == (i, k)).is_some() =>
                 {
+                    continue;
+                }
+                m @ (MoverSpec::BodyGyro { .. } | MoverSpec::BodyAngularVelocity { .. }) => {
+                    let motor = body.legacy_motor(m, h);
+                    let impulse = motor.project(body, [0.; 3], 1., inverse_inertia(body));
+                    bodies[i].ang_vel = add3(body.ang_vel, body.spin(impulse));
                     continue;
                 }
                 MoverSpec::AlignOrientation(d) => {

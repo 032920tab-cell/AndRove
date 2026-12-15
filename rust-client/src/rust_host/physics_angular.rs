@@ -3,6 +3,33 @@
 use super::*;
 use geometry::assembly_inertia;
 
+pub(super) struct LegacyMotor {
+    drive: [f64; 3],
+    damping: f64,
+    limits: [f64; 3],
+}
+
+impl LegacyMotor {
+    pub(super) fn project(
+        &self,
+        body: &SimulatedAssembly,
+        previous: [f64; 3],
+        relaxation: f64,
+        inverse: [[f64; 3]; 3],
+    ) -> [f64; 3] {
+        // Remove only this motor's old impulse. Other drives and external
+        // torques remain in the free angular velocity for implicit damping.
+        let free = sub3(body.ang_vel, assembly_inertia::multiply(inverse, previous));
+        let rhs = sub3(self.drive, scale3(free, self.damping));
+        let mut matrix = inverse.map(|axis| scale3(axis, self.damping));
+        for (i, row) in matrix.iter_mut().enumerate() {
+            row[i] += 1.;
+        }
+        let impulse = align::bounded_impulse(matrix, rhs, self.limits).unwrap_or_default();
+        add3(previous, scale3(sub3(impulse, previous), relaxation))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct FreeSpin {
     pub(super) rotation: [f64; 9],
@@ -238,43 +265,23 @@ impl SimulatedAssembly {
         true
     }
 
-    // Evaluate damping at the end of the step so stiff motors stay stable.
-    // Solve (Id + h*damping*inverse_inertia) J = h*torque with box limits
-    // on world impulse J. A saturated axis still affects the other axes.
-    pub(super) fn motor_velocity(
-        &self,
-        torque: [f64; 3],
-        damping: f64,
-        limits: [f64; 3],
-        h: f64,
-    ) -> [f64; 3] {
-        if torque == [0.; 3] {
-            return self.ang_vel;
-        }
-        let response = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]].map(|a| self.spin(a));
-        let mut impulse = [0.; 3];
-        let mut delta = [0.; 3];
-        let k = damping * h;
-        for _ in 0..8 {
-            let mut largest: f64 = 0.;
-            for i in 0..3 {
-                let cap = limits[i].max(0.) * h;
-                if cap == 0. {
-                    continue;
-                }
-                let residual = h * torque[i] - impulse[i] - k * delta[i];
-                let correction = residual / (1. + k * response[i][i]);
-                let next = (impulse[i] + correction).clamp(-cap, cap);
-                let change = next - impulse[i];
-                impulse[i] = next;
-                delta = add3(delta, scale3(response[i], change));
-                largest = largest.max(change.abs());
+    pub(super) fn legacy_motor(&self, mover: &MoverSpec, h: f64) -> LegacyMotor {
+        let (drive, damping, limits) = match mover {
+            MoverSpec::BodyGyro { target_rot, max_torque, p, d } => {
+                let error = slider::rotation_error(&self.rot, target_rot)
+                    .map_or([0.; 3], |(axis, angle)| scale3(axis, angle));
+                (scale3(error, *p), d + p * h, *max_torque)
             }
-            if largest < 1e-10 {
-                break;
+            MoverSpec::BodyAngularVelocity { ang_vel, max_torque, p } => {
+                (scale3(*ang_vel, *p), *p, *max_torque)
             }
+            _ => unreachable!(),
+        };
+        LegacyMotor {
+            drive: scale3(drive, h),
+            damping: damping * h,
+            limits: limits.map(|v| v.max(0.) * h),
         }
-        add3(self.ang_vel, delta)
     }
 
     pub(super) fn ensure_inertia(&mut self, ctx: &world::WorldRef) {

@@ -3361,6 +3361,7 @@ fn run_simulation(
                 }
                 has_positions |= matches!(spec, MoverSpec::BodyPosition(_));
                 drive_count += usize::from(matches!(spec, MoverSpec::BodyVelocity { .. }
+                    | MoverSpec::BodyGyro { .. } | MoverSpec::BodyAngularVelocity { .. }
                     | MoverSpec::BodyPosition(_)
                     | MoverSpec::LinearVelocity(_) | MoverSpec::AngularVelocity(_)
                     | MoverSpec::AlignPosition(_) | MoverSpec::AlignOrientation(_)));
@@ -4982,12 +4983,6 @@ fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity
             MoverSpec::BodyPosition(s) => {
                 has_horiz_mover |= (s.p > 0. || s.d > 0.) && (s.limits[0] > 0. || s.limits[2] > 0.);
             }
-            MoverSpec::BodyGyro { target_rot, max_torque, p, d } => {
-                let error = slider::rotation_error(&asm.rot, target_rot)
-                    .map_or([0.; 3], |(axis, angle)| scale3(axis, angle));
-                let torque = sub3(scale3(error, *p), scale3(asm.ang_vel, d + p * h));
-                asm.ang_vel = asm.motor_velocity(torque, d + p * h, *max_torque, h);
-            }
             MoverSpec::Force {
                 force,
                 frame,
@@ -5007,11 +5002,8 @@ fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity
                     sample.record(force, torque, false);
                 }
             }
-            MoverSpec::BodyAngularVelocity { ang_vel, max_torque, p } => {
-                let torque = scale3(sub3(*ang_vel, asm.ang_vel), *p);
-                asm.ang_vel = asm.motor_velocity(torque, *p, *max_torque, h);
-            }
             // Velocity drives must see gravity and all other external forces.
+            MoverSpec::BodyGyro { .. } | MoverSpec::BodyAngularVelocity { .. } => {}
             MoverSpec::LinearVelocity(_) | MoverSpec::AngularVelocity(_) => {}
             MoverSpec::AlignPosition(_) => has_horiz_mover = true,
             MoverSpec::AlignOrientation(_) => {}

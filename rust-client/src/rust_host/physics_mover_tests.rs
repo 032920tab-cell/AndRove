@@ -4905,6 +4905,43 @@ fn legacy_position_notifies_once_per_target_at_point_one_stud() {
 }
 
 #[test]
+fn legacy_spin_and_gyro_balance_and_transfer_full_load_to_brakes() {
+    run(r#"
+        local function spin()
+            local m = Instance.new("BodyAngularVelocity",p)
+            m.AngularVelocity = v(0,0,1)
+            m.P = 320
+            m.MaxTorque = v(0,0,640)
+            return m
+        end
+        local function gyro()
+            local m = Instance.new("BodyGyro",p)
+            m.CFrame = CFrame.Angles(0,0,-1)
+            m.P,m.D = 320,320
+            m.MaxTorque = v(0,0,640)
+            return m
+        end
+        for _,reverse in {true,false} do
+            local s,g
+            if reverse then s,g = spin(),gyro() else g,s = gyro(),spin() end
+            step()
+            near(p.AssemblyAngularVelocity,Vector3.zero,"opposing torque")
+            local brake = Instance.new("AngularVelocity",p)
+            brake.Attachment0 = a
+            brake.RelativeTo = Enum.ActuatorRelativeTo.World
+            brake.AngularVelocity = Vector3.zero
+            brake.MaxTorque = math.huge
+            if reverse then s:Destroy() else g:Destroy() end
+            step()
+            near(p.AssemblyAngularVelocity,Vector3.zero)
+            near(brake:GetDebugAppliedTorque(0),v(0,0,reverse and 320 or -320))
+            brake:Destroy()
+            if reverse then g:Destroy() else s:Destroy() end
+        end
+    "#);
+}
+
+#[test]
 fn legacy_angular_velocity_respects_gain_and_world_torque_caps() {
     run(r#"
         local m = Instance.new("BodyAngularVelocity",p)

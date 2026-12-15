@@ -262,7 +262,7 @@ impl Position {
 // An off-center impulse couples the axes through angular velocity. When
 // one axis saturates, the others must solve for the remaining point speed.
 // Search the faces crossed by the unconstrained solution (depth <= 3).
-fn bounded_impulse(
+pub(super) fn bounded_impulse(
     response: [[f64; 3]; 3],
     rhs: [f64; 3],
     limits: [f64; 3],
