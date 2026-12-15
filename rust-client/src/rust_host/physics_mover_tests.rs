@@ -3059,6 +3059,47 @@ fn automatic_motion_shares_momentum_with_resting_springs_and_taut_ropes() {
 }
 
 #[test]
+fn spring_holds_equilibrium_under_gravity_without_damping_drift() {
+    run(r#"
+        workspace.Gravity=60
+        p.Anchored=true
+        local q,b=body(0)
+        q.Position=p.Position-v(0,10,0)
+        local joint=Instance.new("SpringConstraint",workspace)
+        joint.Attachment0,joint.Attachment1=a,b
+        -- Extension 2 * stiffness 240 balances mass 8 * gravity 60.
+        joint.FreeLength,joint.Stiffness,joint.Damping=8,240,1920
+        workspace:StepPhysics(1/240)
+        near(q.AssemblyLinearVelocity,Vector3.zero,"balanced spring")
+        near(joint:GetDebugAppliedForce(1),v(0,480,0),"support")
+        workspace:StepPhysics(.25)
+        near(q.Position,p.Position-v(0,10,0),"steady extension")
+        joint.MaxForce=240
+        workspace:StepPhysics(1/240)
+        near(q.AssemblyLinearVelocity,v(0,-.125,0),"force cap")
+    "#);
+}
+
+#[test]
+fn torsion_spring_damps_external_torque_in_the_same_substep() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(6)
+        local joint=Instance.new("TorsionSpringConstraint",workspace)
+        joint.Attachment0,joint.Attachment1=a,b
+        joint.Stiffness,joint.Damping=0,1280
+        local motor=Instance.new("Torque",q)
+        motor.Attachment0=b
+        motor.RelativeTo=Enum.ActuatorRelativeTo.World
+        motor.Torque=v(0,128,256)
+        -- Damping * dt equals Izz, so swing halves and twist is unchanged.
+        workspace:StepPhysics(1/240)
+        near(q.AssemblyAngularVelocity,v(0,.1,.1),"damped external swing")
+        near(joint:GetDebugAppliedTorque(1),v(0,0,-128),"damper torque")
+    "#);
+}
+
+#[test]
 fn spring_offset_applies_capped_opposite_impulses_and_torques() {
     run(r#"
         local q,b = body(10)

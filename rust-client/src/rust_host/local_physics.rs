@@ -3776,12 +3776,6 @@ fn run_simulation(
         }
         let (mover_loads, joint_loads) = readings.split_at_mut(first_joint);
         let joint_loads = if substep + 1 == substeps { joint_loads } else { &mut [] };
-        for (index, mc) in mech_constraints.iter().enumerate() {
-            if !matches!(mc.kind, ConstraintKind::Animation(_) | ConstraintKind::Rope { .. }) {
-                loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
-                    |b| apply_constraint_actuators(mc, b, h));
-            }
-        }
         for asm in &mut assemblies {
             asm.step_start = asm.pos;
             if let Some(path) = &mut asm.arcs { path.clear(); }
@@ -3815,6 +3809,15 @@ fn run_simulation(
                     world::set_engine_property(ctx, hid, "MoveDirection", json!({"$vector3": direction}), None)?;
                     world::set_engine_property(ctx, hid, "__HumanoidMoveInput", json!(direction), None)?;
                 }
+            }
+        }
+        // Implicit springs and dampers need the free velocity for this
+        // substep, including gravity, buoyancy, external forces and torque.
+        // Keep velocity drives after these loads so they can counter them.
+        for (index, mc) in mech_constraints.iter().enumerate() {
+            if !matches!(mc.kind, ConstraintKind::Animation(_) | ConstraintKind::Rope { .. }) {
+                loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
+                    |b| apply_constraint_actuators(mc, b, h));
             }
         }
         if has_drives {
