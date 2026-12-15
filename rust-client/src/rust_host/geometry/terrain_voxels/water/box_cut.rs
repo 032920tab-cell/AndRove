@@ -84,6 +84,60 @@ impl Bounds {
         }
     }
 
+    // The upward faces of a convex solid tile its horizontal silhouette.
+    // Flatten them about the part origin to measure projected area.
+    pub(super) fn overhead(self, top: f64, visit: impl FnOnce(&mut dyn FnMut(V, V, f64))) -> bool {
+        let points = Self {
+            center: [0.; 3],
+            ..self
+        }
+        .corners();
+        let planes = self.planes(&points);
+        let area = |limits: &[(V, f64)]| {
+            let mut projected = 0.;
+            for (face, (normal, _)) in self.faces().iter().zip(planes) {
+                if normal[1] <= 0. {
+                    continue;
+                }
+                let mut poly = [[0.; 3]; 10];
+                let n = if face[2] == face[3] { 3 } else { 4 };
+                for i in 0..n {
+                    let [x, _, z] = points[face[i]];
+                    poly[i] = [x, 0., z];
+                }
+                let n = Cut::clip(&mut poly, n, limits);
+                if n < 3 {
+                    continue;
+                }
+                for pair in poly[1..n].windows(2) {
+                    let a = sub3(pair[0], poly[0]);
+                    let b = sub3(pair[1], poly[0]);
+                    projected += (a[0] * b[2] - a[2] * b[0]).abs() * 0.5;
+                }
+            }
+            projected
+        };
+        let total = area(&[]) * CELL_SIZE;
+        let mut covered = 0.;
+        visit(&mut |a, b, sign| {
+            let h = b[1].min(top + CELL_SIZE) - a[1].max(top);
+            if h <= 0. {
+                return;
+            }
+            let lo = sub3(a, self.center);
+            let hi = sub3(b, self.center);
+            covered += sign
+                * h
+                * area(&[
+                    (WORLD[0], hi[0]),
+                    ([-1., 0., 0.], -lo[0]),
+                    (WORLD[2], hi[2]),
+                    ([0., 0., -1.], -lo[2]),
+                ]);
+        });
+        total > 0. && covered >= total * (1. - 1e-9)
+    }
+
     pub(super) fn touches(self, a: V, b: V) -> bool {
         let cell = Self::cell(a, b);
         if self.shape != 1 {
@@ -155,23 +209,9 @@ impl Cut {
         }
     }
 
-    fn face(
-        &mut self,
-        mut poly: [V; 10],
-        mut n: usize,
-        normal: V,
-        limits: &[(V, f64)],
-        sign: f64,
-        water: bool,
-    ) {
-        let center = poly[0];
+    fn clip(poly: &mut [V; 10], mut n: usize, limits: &[(V, f64)]) -> usize {
         for &(dir, limit) in limits {
-            // Only count coincident outward faces once.
-            if water && dot3(normal, dir) > 1. - 1e-12 && (dot3(dir, center) - limit).abs() < 1e-10
-            {
-                return;
-            }
-            let old = poly;
+            let old = *poly;
             let mut prev = old[n - 1];
             let mut d = dot3(dir, prev) - limit;
             let count = n;
@@ -190,8 +230,33 @@ impl Cut {
                 d = next;
             }
             if n < 3 {
-                return;
+                return 0;
             }
+        }
+        n
+    }
+
+    fn face(
+        &mut self,
+        mut poly: [V; 10],
+        n: usize,
+        normal: V,
+        limits: &[(V, f64)],
+        sign: f64,
+        water: bool,
+    ) {
+        let center = poly[0];
+        // Only count coincident outward faces once.
+        if water
+            && limits.iter().any(|&(dir, limit)| {
+                dot3(normal, dir) > 1. - 1e-12 && (dot3(dir, center) - limit).abs() < 1e-10
+            })
+        {
+            return;
+        }
+        let n = Self::clip(&mut poly, n, limits);
+        if n < 3 {
+            return;
         }
         let h = dot3(normal, center);
         for pair in poly[1..n].windows(2) {

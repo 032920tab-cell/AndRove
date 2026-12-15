@@ -42,6 +42,17 @@ pub(super) fn immersion(
     sensor: bool,
 ) -> water::Immersion {
     let half = physical_half(shape, half);
+    // A Luau quarter turn can retain a tiny cosine after conversion to
+    // f32. Snap only cardinal frames, before computing either bounds or
+    // clipping planes, so a voxel face coincides in both calculations.
+    let cardinal;
+    let rot = if matches!(shape, 1 | 3 | 4)
+        && rot.iter().all(|v| (v - v.round()).abs() < 1e-7)
+        && rot.iter().any(|v| *v != v.round())
+    {
+        cardinal = rot.map(f64::round);
+        &cardinal
+    } else { rot };
     let ext = extents(shape, rot, half);
     let bounds = Aabb3::from_center_extents(pos, ext);
     let sphere = shape == 0;

@@ -678,6 +678,35 @@ fn sloped_submersion_excludes_empty_space_beneath_the_overhead_layer() {
 }
 
 #[test]
+fn overhead_coverage_follows_rotated_polyhedron_footprints() {
+    run(r#"
+        local p,s=part(0,24,1)
+        p.Anchored=true
+        p.Size=v(8,8,8)
+        for _,shape in {Enum.PartType.Block,Enum.PartType.Wedge,Enum.PartType.CornerWedge} do
+            fill()
+            p.Shape=shape
+            p.CFrame=cf(0,24,0)*CFrame.Angles(0,math.pi/4,0)
+            t:FillBlock(cf(6,30,6),v(4,4,4),Enum.Material.Air)
+            assert(s.FullySubmerged,"dry cell outside rotated footprint: "..tostring(shape))
+            t:FillBlock(cf(6,30,2),v(4,4,4),Enum.Material.Air)
+            assert(not s.FullySubmerged,"dry strip over projected tip: "..tostring(shape))
+            t:FillBlock(cf(6,30,2),v(4,4,4),Enum.Material.Water)
+            assert(s.FullySubmerged,"refilled tip: "..tostring(shape))
+        end
+        -- On its side a wedge casts a triangular, not rectangular, footprint.
+        fill()
+        p.Shape=Enum.PartType.Wedge
+        p.Size=v(8,16,16)
+        p.CFrame=cf(0,24,0)*CFrame.Angles(0,0,math.pi/2)
+        t:FillBlock(cf(-6,30,-6),v(4,4,4),Enum.Material.Air)
+        assert(s.FullySubmerged,"gap above empty side of wedge")
+        p.CFrame=cf(0,24,0)*CFrame.Angles(0,0,-math.pi/2)
+        assert(not s.FullySubmerged,"gap above solid side of wedge")
+    "#);
+}
+
+#[test]
 fn round_submersion_ignores_dry_corners_but_requires_water_over_the_rim() {
     run(r#"
         fill()
