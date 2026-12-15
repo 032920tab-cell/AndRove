@@ -1556,6 +1556,91 @@ fn tall_box_tips_about_the_loaded_edge_only_after_traction_exceeds_support() {
 }
 
 #[test]
+fn a_short_roller_supports_an_axially_offset_box() {
+    run(r#"
+        workspace.Gravity=120
+        local roller=body(0)
+        roller.Anchored=true
+        roller.CanCollide=true
+        roller.Shape=Enum.PartType.Cylinder
+        roller.Position=v(0,48,0)
+        for _,x in {-.5,.5} do
+            local box=body(x)
+            box.Size=v(4,2,2)
+            box.CanCollide=true
+            workspace:StepPhysics(1/60,{box})
+            near(box.AssemblyLinearVelocity,Vector3.zero,"roller lift")
+            near(box.AssemblyAngularVelocity,Vector3.zero,"roller torque")
+            box:Destroy()
+        end
+    "#)
+}
+
+#[test]
+fn driven_roller_traction_depends_on_its_share_of_the_load() {
+    run(r#"
+        workspace.Gravity=120
+        local a,b=body(0),body(0)
+        for i,part in {a,b} do
+            part.Anchored=true
+            part.CanCollide=true
+            part.Shape=Enum.PartType.Cylinder
+            part.Position=v(0,48,if i==1 then -1 else 3)
+        end
+        for _,distance in {3,1} do
+          b.Position=v(0,48,distance)
+          for _,drive in {a,b} do
+            for _,sign in {-1,1} do
+                local box=body(0)
+                box.Size=v(4,2,10)
+                box.CanCollide=true
+                for _,part in {a,b} do
+                    part.CustomPhysicalProperties=PhysicalProperties.new(1,if part==drive then .8 else 0,0)
+                    part.AssemblyAngularVelocity=v(if part==drive then 20*sign else 0,0,0)
+                end
+                workspace:StepPhysics(1/60,{box})
+                -- Equal material weights give mu=.4. Friction at y=-1
+                -- shifts normal load toward the roller opposite the push.
+                local span=1+distance
+                local fraction=if drive==a then distance/(span-.4*sign) else 1/(span+.4*sign)
+                near(box.AssemblyLinearVelocity,v(0,0,sign*.4*2*fraction),"roller traction")
+                near(box.AssemblyAngularVelocity,Vector3.zero,"no pitch")
+                box:Destroy()
+            end
+          end
+        end
+    "#)
+}
+
+#[test]
+fn unevenly_spaced_posts_and_rollers_balance_a_shared_load() {
+    run(r#"
+        workspace.Gravity=120
+        for _,cap in {false,true} do
+            for _,sign in {-1,1} do
+                local a,b=body(0),body(0)
+                local box=body(0)
+                box.Size=v(4,2,10)
+                box.CanCollide=true
+                for i,part in {a,b} do
+                    part.Anchored=true
+                    part.CanCollide=true
+                    part.Shape=Enum.PartType.Cylinder
+                    part.CFrame=CFrame.new(0,48,sign*(if i==1 then -1 else 3))
+                    if cap then part.CFrame*=CFrame.Angles(0,0,math.pi/2) end
+                end
+                workspace:StepPhysics(1/60,{box})
+                near(box.AssemblyLinearVelocity,Vector3.zero,"balanced bridge")
+                near(box.AssemblyAngularVelocity,Vector3.zero,"balanced torque")
+                box:Destroy()
+                a:Destroy()
+                b:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
 fn circular_support_reaches_the_actual_rim_between_samples() {
     run(r#"
         workspace.Gravity=120

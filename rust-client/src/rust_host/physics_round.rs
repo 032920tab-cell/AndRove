@@ -2501,9 +2501,21 @@ fn cylinder_patch_impulse(
     let offset = sub3(center, first.2.point);
     let radial = sub3(offset, scale3(n, dot3(offset, n)));
     // Keep the clipped centroid for a fresh impact after free flight.
-    let offset_cap = cap && ties.is_empty() && len3(radial) > 1e-6
-        && (body.was_grounded || dot3(sub3(body.pos, body.step_start), n).abs() < 1e-6);
-    let resolve_rim = offset_cap || tilting(body.ang_vel) || (body.compound() && !ties.is_empty()
+    let resting = body.was_grounded || dot3(sub3(body.pos, body.step_start), n).abs() < 1e-6;
+    let offset_cap = resting && cap && ties.is_empty() && len3(radial) > 1e-6;
+    // Equal pressure on separated supports can leave an unbalanced moment.
+    // Even symmetric rollers need separate loads: traction below the center
+    // shifts weight between the lines. Keep a shared budget on flat seams.
+    let redistribute = resting && if ties.is_empty() {
+        !cap && dot3(radial, x).abs() > 1e-6
+    } else if !cap {
+        true
+    } else {
+        let mut combined = first.2;
+        for &(_, _, face) in ties { combined.merge_support(face); }
+        len3(cross3(n, sub3(combined.point, center))) > 1e-6
+    };
+    let resolve_rim = offset_cap || redistribute || tilting(body.ang_vel) || (body.compound() && !ties.is_empty()
         && len3(cross3(n, body.ang_vel)) >= 1e-8);
     let mut contacts = Vec::new();
     let mut restitution = 0_f64;
