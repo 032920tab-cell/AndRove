@@ -9,6 +9,7 @@ pub(super) struct Binding {
     pub id: Arc<str>,
     pub first: usize,
     pub second: Option<usize>,
+    pub sockets: [Option<Arc<str>>; 2],
 }
 
 // Only published readings need an owner, not every substep's scratch slot.
@@ -16,20 +17,23 @@ pub(super) struct Reading {
     pub root: Arc<str>,
     pub first: Arc<str>,
     pub second: Option<Arc<str>>,
+    pub sockets: [Option<Arc<str>>; 2],
     pub sample: Sample,
 }
 
 impl Reading {
     fn matches(&self, ctx: &world::WorldRef, id: &str) -> bool {
         let w = ctx.borrow();
-        let bound = |key, part: &str| {
+        let bound = |key, part: &str, socket: Option<&str>| {
             read_ref(ctx, id, key).is_some_and(|att| {
-                attachment_owner(&w, &att, |_| {}).as_deref() == Some(part)
+                socket == Some(att.as_str())
+                    && attachment_owner(&w, &att, |_| {}).as_deref() == Some(part)
                     && in_world_root(&w, part, &self.root)
             })
         };
-        in_world_root(&w, id, &self.root) && bound("Attachment0", &self.first)
-            && self.second.as_deref().is_none_or(|part| bound("Attachment1", part))
+        in_world_root(&w, id, &self.root)
+            && bound("Attachment0", &self.first, self.sockets[0].as_deref())
+            && self.second.as_deref().is_none_or(|part| bound("Attachment1", part, self.sockets[1].as_deref()))
     }
 }
 

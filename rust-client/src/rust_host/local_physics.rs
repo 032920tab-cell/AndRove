@@ -3347,7 +3347,7 @@ fn run_simulation(
             }
         }
         if MOVER_CLASSES.contains(&cls) {
-            if let Some((target_part, mut spec)) = build_mover_spec(ctx, id, cls, |p| root_set.contains_key(p)) {
+            if let Some((target_part, mut spec, sockets)) = build_mover_spec(ctx, id, cls, |p| root_set.contains_key(p)) {
                 if !cls.starts_with("Body") {
                     if let Some(frame) = spec.frame_mut() {
                         frame.slot = readings.len();
@@ -3355,6 +3355,7 @@ fn run_simulation(
                             id: id.clone(),
                             first: root_set[target_part.as_str()],
                             second: frame.reference_part().map(|part| root_set[part]),
+                            sockets: sockets.map(|att| att.and_then(|a| ctx.borrow().nodes.shared_id(&a))),
                         }, loads::Sample::default()));
                     }
                 }
@@ -4086,6 +4087,9 @@ fn run_simulation(
                     id: ctx.borrow().nodes.shared_id(&spec.id).expect("scanned constraint"),
                     first: root_set[parts[0]],
                     second: Some(root_set[parts[1]]),
+                    sockets: if legacy_axis(&spec.class) { [None, None] } else {
+                        [&spec.att0_id, &spec.att1_id].map(|a| ctx.borrow().nodes.shared_id(a))
+                    },
                 }, loads::Sample::default()));
                 mech_constraints.push(spec);
             }
@@ -4719,6 +4723,7 @@ fn run_simulation(
                         root: root.clone(),
                         first: scan.parts[binding.first].clone(),
                         second: binding.second.map(|i| scan.parts[i].clone()),
+                        sockets: binding.sockets,
                         sample,
                     })));
             }
@@ -7124,7 +7129,7 @@ fn build_mover_spec(
     id: &str,
     cls: &str,
     in_scope: impl Fn(&str) -> bool,
-) -> Option<(String, MoverSpec)> {
+) -> Option<(String, MoverSpec, [Option<String>; 2])> {
     if cls.starts_with("Body") {
         let part_id = ctx.borrow().nodes.live_parent(id)?;
         if !in_scope(&part_id)
@@ -7206,7 +7211,7 @@ fn build_mover_spec(
             }
             _ => return None,
         };
-        return Some((part_id, spec));
+        return Some((part_id, spec, [None, None]));
     }
 
     if read_bool(ctx, id, "Enabled") == Some(false) {
@@ -7287,7 +7292,8 @@ fn build_mover_spec(
         _ => return None,
     };
 
-    Some((part0_id, spec))
+    let reference = if spec.frame().is_some_and(|f| f.has_reference()) { att1_id } else { None };
+    Some((part0_id, spec, [Some(att0_id), reference]))
 }
 
 

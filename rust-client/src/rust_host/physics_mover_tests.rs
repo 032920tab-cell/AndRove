@@ -4388,6 +4388,41 @@ fn welded_supports_wake_free_animation_and_distance_loads_in_both_orders() {
 }
 
 #[test]
+fn loads_do_not_transfer_between_sockets_on_the_same_body() {
+    run(r#"
+        local q,b=body(10)
+        local newA=Instance.new("Attachment",p)
+        local newB=Instance.new("Attachment",q)
+        newA.Position=v(0,1,0)
+        newB.Position=v(0,2,0)
+        local f=Instance.new("VectorForce",p)
+        f.Attachment0=a
+        f.RelativeTo=Enum.ActuatorRelativeTo.World
+        f.Force=v(8,0,0)
+        local line=Instance.new("LineForce",p)
+        line.Attachment0,line.Attachment1=a,b
+        line.Magnitude=50
+        line.ReactionForceEnabled=true
+        step()
+        near(f:GetDebugAppliedForce(0),v(8,0,0))
+        near(line:GetDebugAppliedForce(1),v(-50,0,0))
+        line.Attachment1=newB
+        near(line:GetDebugAppliedForce(0),Vector3.zero,"old line")
+        near(line:GetDebugAppliedForce(1),Vector3.zero,"old reaction")
+        f.Attachment1=newB
+        near(f:GetDebugAppliedForce(0),v(8,0,0),"unused reference")
+        f.Attachment0=newA
+        near(f:GetDebugAppliedForce(0),Vector3.zero,"old force socket")
+        step()
+        near(f:GetDebugAppliedTorque(0),v(0,0,-8),"new lever")
+        assert(line:GetDebugAppliedForce(1).Magnitude>49)
+        line.Attachment0=newA
+        near(line:GetDebugAppliedTorque(1),Vector3.zero,"replaced other end")
+        near(f:GetDebugAppliedTorque(0),v(0,0,-8),"separate binding")
+    "#);
+}
+
+#[test]
 fn readings_do_not_follow_rebound_attachments_or_reparented_servos() {
     run(r#"
         local q,b=body(10)
