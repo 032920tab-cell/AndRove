@@ -49,8 +49,9 @@ pub(super) fn immersion(
         (0..3).find(|&i| (rot[3*i].abs() - 1.).abs() < 1e-12
             && (0..3).all(|j| j == i || rot[3*j].abs() < 1e-7))
     } else { None };
-    let oriented = (shape == 1 && rot.iter().any(|v| v.abs() > 1e-7 && v.abs() < 1.-1e-7)
-        && !geometry::assembly_inertia::is_mesh(ctx, id)).then_some((pos, *rot, half));
+    let oriented = (matches!(shape, 3 | 4) || (shape == 1
+        && rot.iter().any(|v| v.abs() > 1e-7 && v.abs() < 1.-1e-7)
+        && !geometry::assembly_inertia::is_mesh(ctx, id))).then_some((pos, *rot, half, shape));
     let mut wet = water::sample_bounds(ctx, terrain, bounds.min, bounds.max, sensor,
         sphere.then_some((pos, half[0])), cylinder_axis, oriented);
     if sensor || wet.fraction <= 0. || sphere || wet.shape_clipped { return wet; }

@@ -184,6 +184,36 @@ fn sphere_at_a_stepped_shore_uses_octant_moments() {
 }
 
 #[test]
+fn sloped_parts_at_water_corners_exclude_empty_space() {
+    run(r#"
+        t:FillBlock(cf(2,22,2),v(4,4,4),Enum.Material.Water)
+        local body,probe=part(0,24,1)
+        local s=Instance.new("FluidForceSensor",body)
+        for _,shape in {Enum.PartType.Wedge,Enum.PartType.CornerWedge} do
+            body.Shape=shape
+            if shape==Enum.PartType.Wedge then
+                body.Position=v(0,19.25,4.75)
+            else
+                body.Position=v(0,19.25,-.75)
+            end
+            assert(not probe.TouchingSurface,tostring(shape))
+            near(s.BuoyancyForce.Y,0)
+            body.Position=v(0,24,0)
+            local g=workspace.Gravity
+            if shape==Enum.PartType.Wedge then
+                near(s.BuoyancyForce.Y,g,.01)
+                near(s.BuoyancyTorque.X,-g/6,.01)
+                near(s.BuoyancyTorque.Z,g/2,.01)
+            else
+                near(s.BuoyancyForce.Y,g/2,.01)
+                near(s.BuoyancyTorque.X,-7*g/24,.01)
+                near(s.BuoyancyTorque.Z,g/8,.01)
+            end
+        end
+    "#)
+}
+
+#[test]
 fn rotated_box_at_a_water_corner_uses_triangle_centroid_and_rejects_empty_corners() {
     run(r#"
         t:FillBlock(cf(2,22,2),v(4,4,4),Enum.Material.Water)

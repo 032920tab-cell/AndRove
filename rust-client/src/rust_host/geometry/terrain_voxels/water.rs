@@ -105,7 +105,7 @@ pub(crate) fn sample_bounds(
     sensor: bool,
     sphere: Option<([f64; 3], f64)>,
     cylinder_axis: Option<usize>,
-    oriented: Option<([f64; 3], [f64; 9], [f64; 3])>,
+    oriented: Option<([f64; 3], [f64; 9], [f64; 3], u8)>,
 ) -> Immersion {
     with_grid(ctx, id, |grid| {
         let w = ctx.borrow();
@@ -153,8 +153,8 @@ pub(crate) fn sample_bounds(
             }
             return wet;
         }
-        let oriented = oriented.map(|(center, rotation, half)| box_cut::Bounds {
-            center, axes: axes_rot(&rotation), half,
+        let oriented = oriented.map(|(center, rotation, half, shape)| box_cut::Bounds {
+            center, axes: axes_rot(&rotation), half, shape,
         });
         let mut wet = Immersion::default();
         let mut volume = 0.;
