@@ -92,6 +92,8 @@ pub trait Provider: 'static {
     /// with an explicit zero price and matching AssetTypeId (10 or 13).
     /// `productInfo` uses the InfoType name and decimal target ID as key
     /// and subkey. Return a public MarketplaceService product dictionary.
+    /// Asset and Bundle records can fill missing avatar catalog details;
+    /// an explicit items or bundles snapshot still takes precedence.
     /// `gamePlaces` and `developerProducts` take a decimal universe ID.
     /// Supply ordered rows or IDs; bare IDs use productInfo.Asset (place
     /// asset type 9 only) or productInfo.Product, respectively.

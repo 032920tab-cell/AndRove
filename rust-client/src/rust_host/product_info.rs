@@ -14,7 +14,7 @@ fn positive(row: &Json, field: &str) -> Option<i64> {
         .filter(|n| (1..=9_007_199_254_740_991).contains(n))
 }
 
-pub(super) fn validate_target(row: &Json, kind: &str, id: i64) -> mlua::Result<&'static str> {
+pub(in crate::rust_host) fn validate_target(row: &Json, kind: &str, id: i64) -> mlua::Result<&'static str> {
     let target = match kind {
         "Asset" => "AssetId",
         "Product" => "ProductId",

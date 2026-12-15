@@ -3,6 +3,7 @@
 //! prove a player's ownership, spending eligibility, or editing permissions.
 use super::{appearance_queries::session, *};
 use crate::rust_host::{client_data, enums, values as codec};
+use crate::rust_host::services::product_info;
 use mlua::{LuaSerdeExt, Result};
 use serde_json::json;
 
@@ -97,6 +98,47 @@ fn convert(lua: &Lua, v: &Json, depth: u8) -> Result<Value> {
     }
 }
 
+// Read only the typed record, never the marketplace fallback (which can
+// itself consult the catalog). A supplied but unusable record is a miss,
+// not permission to retry against the web.
+fn product_detail(lua: &Lua, ctx: &WorldRef, kind: &str, id: i64) -> Option<Json> {
+    product_info::metadata(lua, ctx, kind, id, |row| {
+        let Some(name) = row["Name"].as_str() else { return Json::Null };
+        if product_info::validate_target(row, kind, id).is_err() {
+            return Json::Null;
+        }
+        let mut out = json!({"Id":id,"ItemType":kind,"Name":name});
+        let creator = &row["Creator"];
+        for (key, v) in [
+            ("Description", &row["Description"]),
+            ("PriceStatus", &row["PriceStatus"]),
+            ("CreatorName", &creator["Name"]),
+            ("CreatorType", &creator["CreatorType"]),
+            ("CollectibleItemId", &row["CollectibleItemId"]),
+        ] {
+            if v.is_string() { out[key] = v.clone(); }
+        }
+        for (key, v) in [
+            ("Price", &row["PriceInRobux"]),
+            ("ProductId", &row["ProductId"]),
+            ("CreatorTargetId", creator.get("CreatorTargetId").unwrap_or(&creator["Id"])),
+        ] {
+            if v.as_i64().is_some_and(|n| (0..=9_007_199_254_740_991).contains(&n)) {
+                out[key] = v.clone();
+            }
+        }
+        if let Some(flag) = creator["HasVerifiedBadge"].as_bool() {
+            out["CreatorHasVerifiedBadge"] = flag.into();
+        }
+        if kind == "Asset" {
+            if let Some(ty) = row["AssetTypeId"].as_i64().and_then(|v| enums::catalog_name("AssetType", v)) {
+                out["AssetType"] = ty.into();
+            }
+        }
+        out
+    })
+}
+
 // Resolve only explicit list entries, never enumerate the detail topics or
 // fall through to web requests. Asset and bundle numbers can overlap.
 fn local_list(
@@ -159,7 +201,8 @@ fn local_list(
             let detail = if let Some(records) = api.get(topic) {
                 records.get(&key)
             } else {
-                host = client_data::lookup(lua, topic, Some(&key), None);
+                host = client_data::lookup(lua, topic, Some(&key), None)
+                    .or_else(|| product_detail(lua, ctx, kind, id));
                 host.as_ref()
             };
             if let Some(detail) = detail {
@@ -293,6 +336,10 @@ pub(super) fn recommendations(
 }
 
 pub(super) fn item(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Start> {
+    read_item(lua, ctx, args, false)
+}
+
+fn read_item(lua: &Lua, ctx: &WorldRef, args: MultiValue, batch: bool) -> Result<Start> {
     let n = id(&args, 0)?;
     let (kind, key) = item_type(lua, &args)?;
     if has_topic(ctx, key) {
@@ -300,6 +347,17 @@ pub(super) fn item(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Resu
     }
     if let Some(row) = host_item(lua, key, n)? {
         return Ok(Start::Ready(values(vec![row])));
+    }
+    let detail = product_detail(lua, ctx, kind, n);
+    if let Some(row) = detail.as_ref().filter(|v| !v.is_null()) {
+        return Ok(Start::Ready(values(vec![convert(lua, row, 0)?])));
+    }
+    if batch && (detail.is_some() ||
+        (client_data::installed(lua) && ctx.borrow().snapshot["offline_sandbox"] == true)) {
+        return Ok(Start::Ready(values(vec![Value::Boolean(false)])));
+    }
+    if detail.is_some() {
+        return Err(err("Item not available in this session"));
     }
     Ok(Start::Fetch(
         Request::Get(format!(
@@ -315,17 +373,11 @@ pub(super) fn item(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Resu
     ))
 }
 
-pub(super) fn batch(lua: &Lua, ctx: &WorldRef, receiver: &str, args: MultiValue) -> Result<Start> {
+pub(super) fn batch(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Start> {
     // Only the internal reader can issue step two. Use the same fixed
     // route, conversion, shared cache and in-flight slot as a single lookup.
     if matches!(args.get(2), Some(Value::Boolean(true))) {
-        if client_data::installed(lua) && ctx.borrow().snapshot["offline_sandbox"] == true {
-            let n = id(&args, 0)?;
-            let (_, key) = item_type(lua, &args)?;
-            let row = host_item(lua, key, n)?.unwrap_or(Value::Boolean(false));
-            return Ok(Start::Ready(values(vec![row])));
-        }
-        return item(lua, ctx, receiver, args);
+        return read_item(lua, ctx, args, true);
     }
     let Some(Value::Table(ids)) = args.front() else {
         return Err(err("Expected item ids"));

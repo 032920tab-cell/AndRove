@@ -480,6 +480,59 @@ fn marketplace_reads_public_catalog_fields_without_guessing_sale_status() {
 }
 
 #[test]
+fn avatar_catalog_uses_typed_marketplace_rows_for_missing_details() {
+    let mut initial=snapshot();
+    initial["client_api"].as_object_mut().unwrap().remove("items");
+    initial["client_api"]["avatarCatalog"]=json!([7,{"Id":7,"ItemType":"Bundle"},8,9]);
+    initial["client_api"]["recommendedAssets"]=json!({"Hat":{"0":[7,9]}});
+    initial["client_api"]["productInfo"]=json!({
+        "Asset":{"7":{"AssetId":7,"Name":"Blue Hat","AssetTypeId":8,"PriceInRobux":15,
+            "ProductId":41,"Owned":true,"Other":"hidden",
+            "Creator":{"Name":"Studio","CreatorTargetId":33,"CreatorType":"Group","Private":true}},
+            "8":{"Name":"Wrong","TargetId":10},"9":{"Name":"Wrong kind","InfoType":"Bundle"}},
+        "Bundle":{"7":{"BundleId":7,"Name":"Blue Set","PriceInRobux":0}}
+    });
+    let mut vm=Runtime::new(initial,32).unwrap();
+    run(&mut vm,r#"
+        local a=game:GetService("AvatarEditorService")
+        local ty=Enum.AvatarItemType
+        local hat=a:GetItemDetailsAsync(7,ty.Asset)
+        assert(hat.Id==7 and hat.Name=="Blue Hat" and hat.ItemType=="Asset" and hat.AssetType=="Hat")
+        assert(hat.Price==15 and hat.ProductId==41 and hat.CreatorName=="Studio" and hat.CreatorTargetId==33)
+        assert(hat.Owned==nil and hat.Other==nil and hat.Creator==nil)
+        local set=a:GetItemDetailsAsync(7,ty.Bundle)
+        assert(set.Name=="Blue Set" and set.Price==0 and set.AssetType==nil)
+        assert(not pcall(a.GetItemDetailsAsync,a,8,ty.Asset))
+        local rows=a:GetBatchItemDetailsAsync({7,8,9,10,7},ty.Asset)
+        assert(#rows==2 and rows[1]~=rows[2] and rows[2].Name=="Blue Hat")
+        assert(#a:SearchCatalogAsync({SearchKeyword="Blue"}):GetCurrentPage()==2)
+        assert(#a:GetRecommendedAssetsAsync(Enum.AvatarAssetType.Hat,0)==1)
+    "#);
+    vm.patch_client_data(json!({"items":{},"bundles":{}})).unwrap();
+    run(&mut vm,r#"
+        local a=game:GetService("AvatarEditorService")
+        assert(not pcall(a.GetItemDetailsAsync,a,7,Enum.AvatarItemType.Asset))
+        assert(#a:SearchCatalog():GetCurrentPage()==0)
+    "#);
+    vm.patch_client_data(json!({"items":null,"bundles":null,"productInfo":null})).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "items":{"7":{"Id":7,"Name":"Primary"}},
+        "productInfo":{
+            "Asset":{"7":{"Name":"Secondary"},"8":{"Name":"From provider","AssetTypeId":8}},
+            "Bundle":{"7":{"Name":"Provider bundle","BundleId":7}}
+        }
+    }))))).unwrap();
+    run(&mut vm,r#"
+        local a=game:GetService("AvatarEditorService")
+        local ty=Enum.AvatarItemType
+        local rows=a:GetBatchItemDetailsAsync({7,8,10},ty.Asset)
+        assert(#rows==2 and rows[1].Name=="Primary" and rows[2].Name=="From provider")
+        assert(a:GetItemDetailsAsync(7,ty.Bundle).Name=="Provider bundle")
+        assert(#a:SearchCatalog():GetCurrentPage()==3)
+    "#);
+}
+
+#[test]
 fn catalog_id_lists_resolve_by_kind_without_crossing_snapshot_topics() {
     let mut initial=snapshot();
     initial["client_api"]["items"]=json!({
