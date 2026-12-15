@@ -1399,7 +1399,7 @@ fn get_humanoid_floor_material(
         return Ok(None);
     }
     // Roblox (checked): a Humanoid in no model stands on nothing.
-    if ctx.borrow().nodes.parent(id) == Some(None) {
+    if ctx.borrow().nodes.parent(id) == Some(None) || !super::humanoid_state::evaluates(ctx, id) {
         return Ok(Some(Value::UserData(super::enums::enum_item(lua, "Material", "Air")?)));
     }
     let observed_state = super::humanoid_state::observed(ctx, id)?.or_else(|| {
@@ -1428,13 +1428,21 @@ fn get_humanoid_floor_material(
             .flatten()
     };
     if let Some(prop) = explicit {
+        if let Some(code) = prop.as_i64().and_then(|n| i32::try_from(n).ok()) {
+            if let Some(item) = super::enums::enum_item_by_value(lua, "Material", code)? {
+                return Ok(Some(Value::UserData(item)));
+            }
+        }
         if !prop.is_null() {
             return Ok(Some(values::from_json(lua, &prop)?));
         }
     }
-    Ok(Some(Value::UserData(super::enums::enum_item(
-        lua, "Material", "Plastic",
-    )?)))
+    if let Some(code) = super::frame_phases::local_physics::unsampled_floor_material(ctx, id) {
+        if let Some(item) = super::enums::enum_item_by_value(lua, "Material", code)? {
+            return Ok(Some(Value::UserData(item)));
+        }
+    }
+    Ok(Some(Value::UserData(super::enums::enum_item(lua, "Material", "Plastic")?)))
 }
 
 #[derive(Clone, Default)]

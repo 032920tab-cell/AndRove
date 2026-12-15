@@ -81,6 +81,37 @@ fn moving_between_worlds_discards_the_last_conveyor_sample() {
 }
 
 #[test]
+fn floor_material_before_first_step_tracks_local_support_and_air() {
+    run(r#"
+        local scene = Instance.new("WorldModel",workspace)
+        rig.Parent = scene
+        local function check(material)
+            assert(h.FloorMaterial==material,tostring(h.FloorMaterial).." expected "..tostring(material))
+        end
+        check(Enum.Material.Air)
+        local belt = block(0,-1,0,16,2,16)
+        belt.Material = Enum.Material.Slate
+        belt.Parent = scene
+        check(Enum.Material.Slate)
+        belt.Material = Enum.Material.Grass
+        check(Enum.Material.Grass)
+        local pair = Instance.new("NoCollisionConstraint",scene)
+        pair.Part0,pair.Part1 = root,belt
+        check(Enum.Material.Air)
+        pair:Destroy()
+        belt.CanCollide = false
+        check(Enum.Material.Air)
+        belt.CanCollide = true
+        root.CFrame = CFrame.new(0,30,0)
+        check(Enum.Material.Air)
+        root.CFrame = CFrame.new(0,3,0)
+        check(Enum.Material.Grass)
+        h.EvaluateStateMachine = false
+        check(Enum.Material.Air)
+    "#);
+}
+
+#[test]
 fn unsampled_floor_and_controller_sensor_observe_enabled_collision_pairs() {
     let (lua, ctx, _) = tests::hero_world();
     world::set_engine_property(&ctx, "hum", "FloorMaterial", json!(256), None).unwrap();
@@ -182,7 +213,7 @@ fn unsampled_r6_floor_velocity_reaches_past_the_leg_and_ignores_decoration() {
         trim.CanCollide=false
         trim.Size=Vector3.new(8,0.2,8)
         trim.Position=Vector3.new(0,1,0)
-        assert(h.FloorMaterial~=Enum.Material.Air and h.RigType==Enum.HumanoidRigType.R6)
+        assert(h.FloorMaterial==Enum.Material.Plastic and h.RigType==Enum.HumanoidRigType.R6)
         local rel=h:GetRelativeVelocityAtFloor()
         assert(math.abs(rel.X+6)<0.01,tostring(rel))
         workspace.Baseplate.AssemblyAngularVelocity=Vector3.new(0,2,0)

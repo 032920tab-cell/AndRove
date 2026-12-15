@@ -7461,19 +7461,7 @@ pub(crate) fn unsampled_relative_velocity(
     if air || matches!(humanoid_state::observed(ctx, hid)?, Some(3 | 5 | 6)) {
         return Ok(velocity);
     }
-    let (Some(scene), Some((origin, _)), Some(size)) = (
-        joint_graph::world_root(ctx, &part),
-        read_part_frame(ctx, &part),
-        read_part_size(ctx, &part),
-    ) else {
-        return Ok(velocity);
-    };
-    let reach = compute_humanoid_foot_clearance(ctx, hid, &character) + size[1] * 0.5 + 1.5;
-    let mut filter = geometry::sensor_filter(ctx, &scene, &part)?;
-    filter.exclude_character(character);
-    let hit = geometry::sensor_rays(ctx, &scene, &filter, reach, None)?(origin, [0., -1., 0.])?;
-    let Some(hit) = hit else { return Ok(velocity) };
-    let point = sub3(origin, [0., hit.distance, 0.]);
+    let Some((hit, point)) = floor_probe(ctx, hid, character, &part)? else { return Ok(velocity) };
     let base = geometry::velocity_at_point(ctx, &hit.id, point).unwrap_or_else(|_| {
         // Partial snapshots may lack assembly mass or angular velocity.
         let linear = read_vec3_prop(ctx, &hit.id, "AssemblyLinearVelocity").unwrap_or_default();
@@ -7482,6 +7470,36 @@ pub(crate) fn unsampled_relative_velocity(
         add3(linear, cross3(angular, sub3(point, center)))
     });
     Ok(sub3(velocity, base))
+}
+
+fn floor_probe(
+    ctx: &world::WorldRef,
+    hid: &str,
+    character: String,
+    part: &str,
+) -> mlua::Result<Option<(geometry::RayPick<i64>, [f64; 3])>> {
+    let (Some(scene), Some((origin, _)), Some(size)) = (
+        joint_graph::world_root(ctx, part),
+        read_part_frame(ctx, part),
+        read_part_size(ctx, part),
+    ) else {
+        return Ok(None);
+    };
+    let reach = compute_humanoid_foot_clearance(ctx, hid, &character) + size[1] * 0.5 + 1.5;
+    let mut filter = geometry::sensor_filter(ctx, &scene, part)?;
+    filter.exclude_character(character);
+    let hit = geometry::sensor_rays(ctx, &scene, &filter, reach, None)?(origin, [0., -1., 0.])?;
+    Ok(hit.map(|hit| {
+        let point = sub3(origin, [0., hit.distance, 0.]);
+        (hit, point)
+    }))
+}
+
+pub(crate) fn unsampled_floor_material(ctx: &world::WorldRef, hid: &str) -> Option<i32> {
+    let character = ctx.borrow().nodes.live_parent(hid)?;
+    let part = read_ref(ctx, hid, "RootPart")?;
+    let hit = floor_probe(ctx, hid, character, &part).ok()?;
+    Some(hit.map_or(geometry::terrain_voxels::MATERIAL_AIR, |(hit, _)| hit.material as i32))
 }
 
 fn compute_humanoid_foot_clearance(ctx: &world::WorldRef, hid: &str, char_id: &str) -> f64 {
