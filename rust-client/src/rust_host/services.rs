@@ -1578,7 +1578,9 @@ fn player_method(
                     "DistanceFromCharacter expects Vector3".into(),
                 ));
             };
-            let character = world::get_property(ctx, id, "Character")?;
+            // Partial snapshots may omit the reference until spawn. Use
+            // the world's normal name-based resolution before returning 0.
+            let character = world::get_property(ctx, id, "Character").unwrap_or(Json::Null);
             let Some(character_id) = character.get("$ref").and_then(Json::as_str) else {
                 if character.is_null() {
                     result.push_back(Value::Number(0.0));
@@ -1588,9 +1590,12 @@ fn player_method(
                     "Character is unavailable in snapshot".into(),
                 ));
             };
-            let mut root = world::children(ctx, character_id)
-                .into_iter()
-                .find(|child| ctx.borrow().nodes.name_matches(child, "HumanoidRootPart"));
+            // Prefer the current head, not the assembly pivot. Headless rigs
+            // retain the root/primary-part fallback while streaming in.
+            let mut root = ["Head", "HumanoidRootPart"].into_iter().find_map(|name| {
+                ctx.borrow().first_child_named(character_id, name)
+                    .filter(|part| world::is_a(ctx, part, "BasePart"))
+            });
             if root.is_none() {
                 root = world::get_property(ctx, character_id, "PrimaryPart")
                     .ok()
@@ -1615,7 +1620,7 @@ fn player_method(
                 .and_then(Json::as_array)
                 .filter(|v| v.len() == 3)
                 .ok_or_else(|| {
-                    mlua::Error::RuntimeError("HumanoidRootPart.Position is unavailable".into())
+                    mlua::Error::RuntimeError("Character part position is unavailable".into())
                 })?;
             let xyz = [
                 coords[0]
@@ -1628,14 +1633,10 @@ fn player_method(
                     .as_f64()
                     .ok_or_else(|| mlua::Error::RuntimeError("position z is unavailable".into()))?,
             ];
-            let delta = [
-                f64::from(point.x()) - xyz[0],
-                f64::from(point.y()) - xyz[1],
-                f64::from(point.z()) - xyz[2],
-            ];
-            result.push_back(Value::Number(
-                (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt(),
-            ));
+            let dx = point.x() - xyz[0] as f32;
+            let dy = point.y() - xyz[1] as f32;
+            let dz = point.z() - xyz[2] as f32;
+            result.push_back(Value::Number((dx * dx + dy * dy + dz * dz).sqrt() as f64));
         }
         "GetMouse" => {
             if !values.is_empty() {
@@ -1657,9 +1658,12 @@ fn player_method(
                     "GetNetworkPing takes no arguments".into(),
                 ));
             }
-            // Roblox keeps the ping as a float (Player+0x588, set from the
-            // network stats every 0.5 s as RTT ms / 1000, not halved), so
-            // the value scripts see is single precision.
+            // Session RTT describes this client, never another player.
+            if live_local_player(&ctx.borrow()) != Some(id) {
+                return Err(mlua::Error::RuntimeError(
+                    "GetNetworkPing requires LocalPlayer".into(),
+                ));
+            }
             let ping_secs = resolve_network_ping_seconds(ctx) as f32 as f64;
             result.push_back(Value::Number(ping_secs));
         }
@@ -9056,12 +9060,15 @@ fn register_method_if_absent(
 }
 
 fn local_player_id(ctx: &WorldRef) -> Option<String> {
-    let world = ctx.borrow();
+    live_local_player(&ctx.borrow()).map(str::to_owned)
+}
+
+fn live_local_player(world: &world::World) -> Option<&str> {
     let id = world.snapshot.get("local_player")?.as_str()?;
     if world.nodes.class_name(id) != Some("Player") || !world.nodes.is_live(id) {
         return None;
     }
-    Some(id.to_owned())
+    Some(id)
 }
 
 fn player_local_player(

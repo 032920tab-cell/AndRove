@@ -200,7 +200,7 @@ fn stats_reads_only_fixture_measured_rtt() {
 
 #[test]
 fn stats_ping_tracks_only_the_active_network_item() {
-    let snapshot = json!({"version":1,"sequence":1,"services":{"Stats":"stats","Players":"players"},
+    let snapshot = json!({"version":1,"sequence":1,"local_player":"player","services":{"Stats":"stats","Players":"players"},
         "nodes":[
             {"id":"game","class_name":"DataModel","name":"game"},
             {"id":"players","class_name":"Players","name":"Players","parent":"game"},
@@ -2569,6 +2569,39 @@ fn teleport_service_auto_provisions_records_bounded_requests_options_settings_gu
 }
 
 #[test]
+fn player_distance_tracks_head_motion_and_absent_characters() {
+    let snapshot = json!({"version":1,"sequence":1,"services":{"Players":"players"},
+        "nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"players","class_name":"Players","name":"Players","parent":"game"},
+            {"id":"player","class_name":"Player","name":"Tester","parent":"players",
+             "properties":{"Character":{"$ref":"rig"}}},
+            {"id":"other","class_name":"Player","name":"Other","parent":"players"},
+            {"id":"rig","class_name":"Model","name":"Rig","parent":"game"},
+            {"id":"root","class_name":"Part","name":"HumanoidRootPart","parent":"rig",
+             "properties":{"Position":{"$vector3":[0,1,0]}}},
+            {"id":"head","class_name":"MeshPart","name":"Head","parent":"rig",
+             "properties":{"Position":{"$vector3":[0,4,0]}}}
+        ]});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    crate::rust_host::install_bindings(&lua, &world).unwrap();
+    lua.load(r#"
+        local p=game.Players.Tester
+        local v=Vector3.new(3,0,0)
+        assert(p:DistanceFromCharacter(v)==5)
+        p.Character.Head.CFrame=CFrame.new(3,0,0)
+        assert(p:DistanceFromCharacter(v)==0)
+        p.Character.Head:Destroy()
+        assert(p:DistanceFromCharacter(Vector3.yAxis)==0)
+        assert(p:DistanceFromCharacter(Vector3.zero)==1)
+        assert(game.Players.Other:DistanceFromCharacter(v)==0)
+        assert(not pcall(p.GetNetworkPing,p))
+        assert(not pcall(p.DistanceFromCharacter,p,"bad"))
+    "#).exec().unwrap();
+}
+
+#[test]
 fn player_and_players_expose_ping_social_group_appearance_and_fallback_properties() {
     let snapshot = json!({
         "version": 1,
@@ -2673,6 +2706,11 @@ fn player_and_players_expose_ping_social_group_appearance_and_fallback_propertie
         .eval()
         .unwrap();
     assert_eq!(measured_ping, 0.0325f32 as f64);
+    lua.load(r#"
+        local spec=game.Players.Spectator
+        assert(not pcall(function() return spec:GetNetworkPing() end))
+        assert(not pcall(spec.GetNetworkPing,spec))
+    "#).exec().unwrap();
 
     // Explicit snapshot properties on Players take precedence over fallback defaults
     let custom_snapshot = json!({
