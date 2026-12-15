@@ -1,10 +1,13 @@
-//! Direct distance solve for open chains of distance joints. Neighbors
-//! share one body, so the effective inverse mass matrix is tridiagonal.
+//! Open chains use a tridiagonal solve. Small branched groups use a dense
+//! solve to include interactions between all links meeting at each body.
 use super::*;
 
 #[derive(Default)]
 pub(super) struct Chains {
     paths: Vec<Vec<usize>>,
+    branches: Vec<Vec<usize>>,
+    selected: Vec<usize>,
+    matrix: Vec<f64>,
     scratch: Vec<Row>,
     work: Vec<Equation>,
     solved: Vec<bool>,
@@ -85,6 +88,7 @@ fn solve_stops(work: &mut [Equation]) -> bool {
 }
 
 struct Row {
+    moments: [[f64; 3]; 2],
     axis: [f64; 3],
     inverse: [f64; 2],
     spins: [[f64; 3]; 2],
@@ -97,6 +101,119 @@ struct Row {
     slack: bool,
     unilateral: bool,
     cap: f64,
+}
+
+// Branched graphs have nonzero entries beyond the neighboring diagonals.
+// Factor the free rows, subtracting the known reactions of clamped rows.
+fn solve_branch(
+    path: &[usize],
+    joints: &[MechanicalConstraintSpec],
+    rows: &[Row],
+    work: &mut [Equation],
+    storage: &mut Vec<f64>,
+    velocity: bool,
+) -> bool {
+    let n = path.len();
+    storage.resize(2 * n * n, 0.);
+    let (mass, factor) = storage.split_at_mut(n * n);
+    for i in 0..n {
+        mass[i * n + i] = work[i].diagonal;
+        for j in 0..i {
+            let mut entry = 0.;
+            for (a, id) in ends(&joints[path[i]]).into_iter().enumerate() {
+                if id.is_none() {
+                    continue;
+                }
+                for (b, other) in ends(&joints[path[j]]).into_iter().enumerate() {
+                    if id != other {
+                        continue;
+                    }
+                    let mut response = rows[i].inverse[a] * dot3(rows[i].axis, rows[j].axis);
+                    if velocity {
+                        response += dot3(rows[i].moments[a], rows[j].spins[b]);
+                    }
+                    entry += if a == b { response } else { -response };
+                }
+            }
+            mass[i * n + j] = entry;
+            mass[j * n + i] = entry;
+        }
+    }
+    for _ in 0..24 {
+        for i in 0..n {
+            if !work[i].active {
+                continue;
+            }
+            let mut rhs = work[i].rhs;
+            for j in 0..n {
+                if !work[j].active {
+                    rhs -= mass[i * n + j] * work[j].value;
+                    continue;
+                }
+                if j > i {
+                    continue;
+                }
+                let mut value = mass[i * n + j];
+                for k in 0..j {
+                    if work[k].active {
+                        value -= factor[i * n + k] * factor[j * n + k];
+                    }
+                }
+                if i == j {
+                    if value <= work[i].diagonal * 1e-10 {
+                        return false;
+                    }
+                    factor[i * n + i] = value.sqrt();
+                } else {
+                    factor[i * n + j] = value / factor[j * n + j];
+                    rhs -= factor[i * n + j] * work[j].value;
+                }
+            }
+            work[i].value = rhs / factor[i * n + i];
+        }
+        for i in (0..n).rev() {
+            if !work[i].active {
+                continue;
+            }
+            for j in i + 1..n {
+                if work[j].active {
+                    work[i].value -= factor[j * n + i] * work[j].value;
+                }
+            }
+            work[i].value /= factor[i * n + i];
+        }
+        let mut changed = false;
+        for eq in work.iter_mut().filter(|e| e.active) {
+            if eq.value < eq.lower || eq.value > eq.upper {
+                eq.value = eq.value.clamp(eq.lower, eq.upper);
+                eq.active = false;
+                changed = true;
+            }
+        }
+        if changed {
+            continue;
+        }
+        for i in 0..n {
+            if work[i].active {
+                continue;
+            }
+            let residual =
+                work[i].rhs - (0..n).map(|j| mass[i * n + j] * work[j].value).sum::<f64>();
+            let eq = &mut work[i];
+            eq.pivot = residual;
+            if eq.lower != eq.upper
+                && ((eq.value == eq.lower && residual > 1e-10)
+                    || (eq.value == eq.upper && residual < -1e-10))
+            {
+                eq.active = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return true;
+        }
+    }
+    false
 }
 
 fn bounds(mc: &MechanicalConstraintSpec) -> Option<(f64, f64)> {
@@ -158,9 +275,52 @@ impl Chains {
             return result;
         }
         let mut adjacent = vec![[None; 2]; bodies.len()];
+        let mut seen = vec![false; joints.len()];
+        if linked.iter().any(|&i| {
+            ends(&joints[i])
+                .into_iter()
+                .flatten()
+                .any(|id| bodies[id].joint_count > 2)
+        }) {
+            // Follow only dynamic endpoints: sharing an anchor does not
+            // couple two independent loads. Keep cubic work bounded.
+            let mut incident = vec![Vec::new(); bodies.len()];
+            for &i in linked {
+                if bounds(&joints[i]).is_some() {
+                    for id in ends(&joints[i]).into_iter().flatten() {
+                        incident[id].push(i);
+                    }
+                }
+            }
+            for id in 0..incident.len() {
+                if incident[id].len() < 3 {
+                    continue;
+                }
+                let mut group = Vec::new();
+                let mut stack = vec![id];
+                while let Some(body) = stack.pop() {
+                    for i in incident[body].drain(..) {
+                        if seen[i] {
+                            continue;
+                        }
+                        seen[i] = true;
+                        group.push(i);
+                        stack.extend(ends(&joints[i]).into_iter().flatten());
+                    }
+                }
+                if group.len() <= 48 {
+                    result.drives |= group.iter().any(|&i| motor(&joints[i]).is_some());
+                    result.branches.push(group);
+                } else {
+                    for i in group {
+                        seen[i] = false;
+                    }
+                }
+            }
+        }
         for &i in linked {
             let mc = &joints[i];
-            if bounds(mc).is_none() {
+            if seen[i] || bounds(mc).is_none() {
                 continue;
             }
             if ends(mc)
@@ -187,7 +347,6 @@ impl Chains {
                 }
             })
         };
-        let mut seen = vec![false; joints.len()];
         for &start in linked {
             if seen[start] {
                 continue;
@@ -210,7 +369,7 @@ impl Chains {
             result.drives |= path.iter().any(|&i| motor(&joints[i]).is_some());
             result.paths.push(path);
         }
-        if !result.paths.is_empty() {
+        if !result.paths.is_empty() || !result.branches.is_empty() {
             result.solved.resize(joints.len(), false);
         }
         result
@@ -232,6 +391,35 @@ impl Chains {
             return;
         }
         self.solved.fill(false);
+        for group in &self.branches {
+            self.selected.clear();
+            for &i in group {
+                let mc = &joints[i];
+                let p = eval_endpoint(&mc.ep0, bodies).0;
+                let q = eval_endpoint(&mc.ep1, bodies).0;
+                if (drive && motor(mc).is_some()) || stop(mc, len3(sub3(q, p))).is_some() {
+                    self.selected.push(i);
+                }
+            }
+            if self.selected.len() >= 2
+                && (!drive || self.selected.iter().any(|&i| motor(&joints[i]).is_some()))
+                && Self::span(
+                    &self.selected,
+                    &mut self.scratch,
+                    &mut self.work,
+                    joints,
+                    bodies,
+                    readings,
+                    h,
+                    drive,
+                    Some(&mut self.matrix),
+                )
+            {
+                for &i in &self.selected {
+                    self.solved[i] = true;
+                }
+            }
+        }
         for chain in &self.paths {
             // A slack link cuts the system in two. Keep solving both taut
             // spans instead of reverting the entire chain to iteration.
@@ -262,6 +450,7 @@ impl Chains {
                         readings,
                         h,
                         drive,
+                        None,
                     )
                 {
                     for &i in &path[..n] {
@@ -285,6 +474,7 @@ impl Chains {
         readings: &mut loads::Readings,
         h: f64,
         drive: bool,
+        mut matrix: Option<&mut Vec<f64>>,
     ) -> bool {
         rows.clear();
         let mut previous = [None; 2];
@@ -338,6 +528,7 @@ impl Chains {
                 _ => 0.,
             };
             let mut row = Row {
+                moments,
                 axis,
                 inverse: [a, b],
                 spins,
@@ -400,7 +591,12 @@ impl Chains {
                     active: !row.slack,
                 });
             }
-            if !solve_stops(work) {
+            let success = if let Some(storage) = matrix.as_deref_mut() {
+                solve_branch(path, joints, rows, work, storage, velocity)
+            } else {
+                solve_stops(work)
+            };
+            if !success {
                 return false;
             }
             for (k, (eq, row)) in work.iter().zip(rows.iter_mut()).enumerate() {
@@ -411,6 +607,10 @@ impl Chains {
                     // A neighboring correction can release a distance stop.
                     // Keep it out of the velocity solve until contact.
                     if !eq.active {
+                        if matrix.is_some() {
+                            row.slack = eq.pivot < -1e-10;
+                            continue;
+                        }
                         let left = if k == 0 {
                             0.
                         } else {

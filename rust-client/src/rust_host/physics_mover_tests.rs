@@ -4064,6 +4064,73 @@ fn stiff_spring_converges_without_unbounded_force_or_speed() {
 }
 
 #[test]
+fn branched_support_balances_offset_loads_and_releases_upward_rope() {
+    run(r#"
+        workspace.Gravity = 60
+        p.Anchored = true
+        local hub,b = body(0)
+        hub.Position = v(0,45,0)
+        local top = Instance.new("RodConstraint",workspace)
+        top.Attachment0,top.Attachment1,top.Length = a,b,5
+        local links = {}
+        for _,x in {-1,1,0} do
+            local at = Instance.new("Attachment",hub)
+            at.Position = v(x,0,0)
+            local q,c = body(x)
+            q.Position = v(x,if x==0 then 48 else 42,0)
+            local rope = Instance.new("RopeConstraint",workspace)
+            rope.Attachment0,rope.Attachment1,rope.Length = at,c,3
+            links[x] = rope
+        end
+        step()
+        near(hub.AssemblyLinearVelocity,Vector3.zero,"held")
+        near(hub.AssemblyAngularVelocity,Vector3.zero,"balanced")
+        near(top:GetDebugAppliedForce(1),v(0,1440,0),"support")
+        for x,j in links do
+            near(j:GetDebugAppliedTorque(0),v(0,0,-480*x),"moment")
+            near(j:GetDebugAppliedForce(1),v(0,480*math.abs(x),0),"branch")
+        end
+    "#)
+}
+
+#[test]
+fn branching_winch_accounts_for_every_taut_payload_but_not_slack_branches() {
+    run(r#"
+        workspace.Gravity = 60
+        p.Anchored = true
+        local hub,b = body(0)
+        local winch = Instance.new("RopeConstraint",workspace)
+        winch.Attachment0,winch.Attachment1 = a,b
+        winch.Length,winch.WinchTarget,winch.WinchSpeed,winch.WinchEnabled = 12,3,2,true
+        local parts,links = {},{}
+        for i=1,5 do
+            local q,c = body(0)
+            q.CustomPhysicalProperties = PhysicalProperties.new(i,0,0)
+            local j = Instance.new(if i==2 then "RodConstraint" else "RopeConstraint",workspace)
+            j.Length = if i==5 then 10 else i
+            j.Attachment0,j.Attachment1 = if i%2==0 then c else b,if i%2==0 then b else c
+            parts[i],links[i] = q,j
+        end
+        for _,case in {{1e5,2,15840},{2640,-.5,2640}} do
+            hub.Position,hub.AssemblyLinearVelocity = v(0,45,0),Vector3.zero
+            for i,q in parts do
+                q.Position,q.AssemblyLinearVelocity = v(0,45-i,0),Vector3.zero
+            end
+            local cap,speed,force = unpack(case)
+            winch.WinchForce = cap
+            step()
+            near(hub.AssemblyLinearVelocity,v(0,speed,0),"hub")
+            near(winch:GetDebugAppliedForce(1),v(0,force,0),"motor")
+            for i,q in parts do
+                local dy = if i==5 then -1 else speed
+                near(q.AssemblyLinearVelocity,v(0,dy,0),"branch "..i)
+                near(links[i]:GetDebugAppliedForce(i%2),v(0,480*i*(dy+1),0),"reaction "..i)
+            end
+        end
+    "#)
+}
+
+#[test]
 fn coupled_winches_rebalance_when_one_reaches_its_force_limit() {
     run(r#"
         p.Anchored = true
