@@ -26,6 +26,13 @@ pub(crate) fn from_wire(class: &str, key: &str, value: &Value) -> Result<Option<
             .map(|name| Some(json!(name)))
             .ok_or_else(|| "received MaterialVariantSerialized must be a string".into()),
         ("Humanoid", "MoveDirectionInternal") => Ok(Some(value.clone())),
+        ("Humanoid", "Health_XML") => {
+            if value.is_number() || matches!(value["$number"].as_str(), Some("inf" | "-inf")) {
+                Ok(Some(value.clone()))
+            } else {
+                Err("received Health_XML must be a number".into())
+            }
+        }
         (_, "shape") if is_a(class, "Part") => part_enum(value, "PartType"),
         (_, "formFactorRaw") if is_a(class, "FormFactorPart") => part_enum(value, "FormFactor"),
         ("TrussPart", "style") => part_enum(value, "Style"),
@@ -202,6 +209,7 @@ pub(crate) fn canonical_key(class: &str, wire_key: &str) -> Option<&'static str>
     }
     if wire_key == "archivable" { return Some("Archivable"); }
     if class == "Humanoid" && wire_key == "MoveDirectionInternal" { return Some("MoveDirection"); }
+    if class == "Humanoid" && wire_key == "Health_XML" { return Some("Health"); }
     if class == "WeldConstraint" {
         match wire_key {
             "Part0Internal" => return Some("Part0"),
@@ -250,6 +258,7 @@ pub(crate) fn wire_key(class: &str, public_key: &str) -> Option<&'static str> {
     }
     if public_key == "Archivable" { return Some("archivable"); }
     if class == "Humanoid" && public_key == "MoveDirection" { return Some("MoveDirectionInternal"); }
+    if class == "Humanoid" && public_key == "Health" { return Some("Health_XML"); }
     // A WeldConstraint replicates its parts as Part0Internal and Part1Internal
     // (Part0 and Part1 are their accessors); read without them, a server-made
     // weld had no parts, so weird strict dad's door leaf never followed its

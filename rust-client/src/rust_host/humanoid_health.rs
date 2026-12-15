@@ -525,6 +525,9 @@ impl Receipt {
 #[derive(Default)]
 struct Health {
     value: Option<f64>,
+    // Received public Health takes precedence over Health_XML, unlike a
+    // local override which an incoming update clears.
+    public: Option<Json>,
     max: Option<f64>,
 }
 pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -> Receipt {
@@ -534,12 +537,13 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -
         fresh(a)
             && property_events::relevant(a)
             && (a["fields"].get("Health").is_some()
+                || a["fields"].get("Health_XML").is_some()
                 || a["fields"].get("MaxHealth").is_some()
                 || matches!(
                     a.get("property")
                         .or_else(|| a.get("key"))
                         .and_then(Json::as_str),
-                    Some("Health" | "MaxHealth")
+                    Some("Health" | "Health_XML" | "MaxHealth")
                 ))
     }) {
         return receipt;
@@ -557,7 +561,8 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -
                     state.insert(
                         id.to_owned(),
                         Health {
-                            value: number(&n["properties"]["Health"]),
+                            value: number(n["properties"].get("Health").unwrap_or(&n["properties"]["Health_XML"])),
+                            public: n["properties"].get("Health").cloned(),
                             max: number(&n["properties"]["MaxHealth"]),
                         },
                     );
@@ -577,7 +582,10 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -
         if let Some(parent) = fields.get("Parent") {
             parents.insert(id.to_owned(), reference(parent));
         }
-        if !fields.contains_key("Health") && !fields.contains_key("MaxHealth") {
+        let local = previous.is_none() && a["sequence"].as_u64().is_none();
+        let health_changed = fields.contains_key("Health")
+            || (!local && fields.contains_key("Health_XML"));
+        if !health_changed && !fields.contains_key("MaxHealth") {
             continue;
         }
         if !classes.get(id).map_or_else(
@@ -588,6 +596,7 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -
         }
         let h = state.entry(id.to_owned()).or_insert_with(|| Health {
             value: known(ctx, id, "Health").ok(),
+            public: world::stored_parts(&ctx.borrow(), id, "Health").1,
             max: known(ctx, id, "MaxHealth").ok(),
         });
         let old = h.value;
@@ -597,16 +606,22 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -
         }
         if let Some(value) = fields.get("Health") {
             h.value = number(value);
+            if !local {
+                h.public = Some((*value).clone());
+            }
+        } else if !local {
+            if let Some(value) = fields.get("Health_XML") {
+                h.value = number(h.public.as_ref().unwrap_or(value));
+            }
         }
         let Some(next) = h.value else { continue };
-        let local = previous.is_none() && a["sequence"].as_u64().is_none();
         let max_changed = fields.contains_key("MaxHealth")
             && h.max != old_max
             && !(local && a["_humanoid_health_silent"] == true);
         let increasing_above_max = old
             .zip(h.max)
             .is_some_and(|(old, max)| old >= max && next > old);
-        if (fields.contains_key("Health") && old != Some(next) && !increasing_above_max)
+        if (health_changed && old != Some(next) && !increasing_above_max)
             || max_changed
         {
             let died = old.is_some_and(|old| old > 0.)

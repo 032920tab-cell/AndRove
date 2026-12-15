@@ -71,6 +71,61 @@ fn streamed_appearance_completion_updates_state_without_client_signal() {
 }
 
 #[test]
+fn stored_humanoid_health_preserves_intermediate_events_and_death() {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    use std::collections::HashMap;
+    let schema = Schema {
+        version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![],
+        events: vec![], strings: vec![], names: vec![], lr_types: vec![],
+        parent_property_id: 0, decoded_bytes: 0,
+    };
+    let context = ProjectionContext::new(&schema, HashMap::new()).unwrap();
+    for shared in [false, true] {
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"rig","class_name":"Model","name":"Rig","parent":"ws"},
+            {"id":"h","class_name":"Humanoid","name":"H","parent":"rig","received_creation_complete":true,
+             "properties":{"Health_XML":75,"MaxHealth":100,"BreakJointsOnDeath":false}},
+            {"id":"b","class_name":"Humanoid","name":"B","parent":"rig",
+             "properties":{"Health":90,"Health_XML":80,"MaxHealth":100}}
+        ]})).unwrap();
+        let view = SharedWorldView::projected(store.view(), context.clone());
+        let mut session = Session::new();
+        let mut snapshot = store.to_snapshot();
+        snapshot["services"] = json!({"Workspace":"ws"});
+        session.request_value_with_world(&json!({"op":"init","memory_mb":32,"snapshot":snapshot}), shared.then_some(&view)).unwrap();
+        let first = command(&mut session, json!({"op":"execute","source":r#"
+            h,b=workspace.Rig.H,workspace.Rig.B
+            changes,deaths,values,other=0,0,{},0
+            h:GetPropertyChangedSignal("Health"):Connect(function() changes+=1 end)
+            h.HealthChanged:Connect(function(v) table.insert(values,v) end)
+            h.Died:Connect(function() deaths+=1 end)
+            b.HealthChanged:Connect(function() other+=1 end)
+            b.Died:Connect(function() other+=1 end)
+            return h.Health,b.Health
+        "#}));
+        assert_eq!(first["values"], json!([75.0,90.0]), "shared={shared}: {first}");
+        let delta = json!({"version":1,"delta":true,"sequence":6,"actions":[
+            {"kind":"set","sequence":2,"id":"h","fields":{"Health_XML":40}},
+            {"kind":"set","sequence":3,"id":"h","fields":{"Health_XML":40}},
+            {"kind":"set","sequence":4,"id":"h","fields":{"Health_XML":0}},
+            {"kind":"set","sequence":5,"id":"h","fields":{"Health_XML":0}},
+            {"kind":"set","sequence":6,"id":"b","fields":{"Health_XML":0}}
+        ]});
+        store.apply_delta(&delta).unwrap();
+        let next = SharedWorldView::projected(store.view(), context.clone());
+        let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":50,"delta":delta}), shared.then_some(&next)).unwrap();
+        assert_eq!(update["ok"], true, "{update}");
+        let result = command(&mut session, json!({"op":"execute","source":r#"
+            return h.Health,changes,table.concat(values,","),deaths,h:GetState()==Enum.HumanoidStateType.Dead,b.Health,other
+        "#}));
+        assert_eq!(result["values"], json!([0.0,2.0,"40,0",1.0,true,90.0,0.0]), "shared={shared}: {result}");
+    }
+}
+
+#[test]
 fn received_mesh_and_part_fields_track_geometry_and_public_signals() {
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};
