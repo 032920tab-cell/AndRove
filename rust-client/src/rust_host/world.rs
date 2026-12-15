@@ -7157,6 +7157,7 @@ fn local_service_supported(class: &str) -> bool {
             // still fail when called, as in Roblox.
             | "MarketplaceService"
             | "CommerceService"
+            | "ConfigService"
             | "BadgeService"
             | "GroupService"
             | "SocialService"
@@ -10123,7 +10124,7 @@ const SERVER_ONLY_METHODS: &[(&str, &[&str], &str)] = &[
     ("DataStoreService", &["SetRateLimitForRequestType"], "DataStore can't be accessed from client"),
     ("MemoryStoreService", &["GetDistributedCounter"], "MemoryStoreService must be called from a Server."),
     ("HttpService", &["GetSecret", "CreateWebStreamClient"], "Http requests can only be executed by game server"),
-    ("BadgeService", &["AwardBadgeAsync"], "Badges can only be awarded by the server."),
+    ("BadgeService", &["AwardBadge", "AwardBadgeAsync"], "Badges can only be awarded by the server."),
     ("Player", &["IsVerified", "LoadCharacterWithAvatarRulesAsync", "LoadCharacterWithHumanoidDescriptionAsync"], "This player operation requires the backend server."),
     ("TextChannel", &["AddUserAsync", "SetDirectChatRequester"], "TextChannel: This method can only be called from the server."),
     ("TextService", &["FilterAndTranslateStringAsync", "FilterStringAsync"], "TextService: This method can only be called from the server."),
@@ -10173,6 +10174,11 @@ fn register_method_if_missing(ctx: &WorldRef, class: &'static str, name: &'stati
 }
 
 fn register_server_only_methods(ctx: &WorldRef) {
+    for name in ["GetConfigAsync", "GetConfigForPlayerAsync", "SetTestingValue", "ClearTestingValue"] {
+        register_method_if_missing(ctx, "ConfigService", name, |_, _, _, _| {
+            Err(mlua::Error::runtime("ConfigService can only be accessed by the game server"))
+        });
+    }
     for (class, methods, message) in SERVER_ONLY_METHODS {
         for name in *methods {
             let message: &'static str = message;

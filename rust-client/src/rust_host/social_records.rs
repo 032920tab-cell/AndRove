@@ -168,9 +168,32 @@ fn text<'a>(row: &'a Json, key: &str, alias: &str) -> Result<&'a str> {
         .ok_or_else(|| Error::runtime(format!("Missing {key} in host record")))
 }
 
-pub(in crate::rust_host) fn badge(lua: &Lua, id: i64, v: &Json) -> Result<Table> {
+pub(in crate::rust_host) fn badge(lua: &Lua, id: i64, v: &Json, method: &str, game: i64) -> Result<Value> {
     if !v.is_object() || ["id", "Id"].iter().any(|k| v.get(*k).is_some_and(|n| n.as_i64() != Some(id))) {
         return Err(Error::runtime("Invalid badge information"));
+    }
+    if method == "IsLegal" {
+        let mut universe = None;
+        for value in [v.get("UniverseId"), v.get("universeId"), v.get("awardingUniverse").map(|u| &u["id"])]
+            .into_iter().flatten()
+        {
+            let n = value.as_i64().filter(|n| *n > 0)
+                .ok_or_else(|| Error::runtime("Invalid badge universe"))?;
+            if universe.replace(n).is_some_and(|old| old != n) {
+                return Err(Error::runtime("Conflicting badge universes"));
+            }
+        }
+        if game <= 0 || universe.is_none() {
+            return Err(Error::runtime("Badge universe unavailable"));
+        }
+        return Ok(Value::Boolean(universe == Some(game)));
+    }
+    let enabled = v.get("IsEnabled").or_else(|| v.get("enabled"))
+        .and_then(Json::as_bool)
+        .filter(|flag| v.get("enabled").is_none_or(|raw| raw.as_bool() == Some(*flag)))
+        .ok_or_else(|| Error::runtime("Missing or conflicting badge enabled state"))?;
+    if method == "IsDisabled" {
+        return Ok(Value::Boolean(!enabled));
     }
     let t = lua.create_table_with_capacity(0, 4)?;
     t.raw_set("Name", text(v, "Name", "name")?)?;
@@ -185,14 +208,8 @@ pub(in crate::rust_host) fn badge(lua: &Lua, id: i64, v: &Json) -> Result<Table>
             .and_then(Json::as_u64)
             .ok_or_else(|| Error::runtime("Missing badge icon"))?,
     )?;
-    t.raw_set(
-        "IsEnabled",
-        v.get("IsEnabled")
-            .or_else(|| v.get("enabled"))
-            .and_then(Json::as_bool)
-            .ok_or_else(|| Error::runtime("Missing badge enabled state"))?,
-    )?;
-    Ok(t)
+    t.raw_set("IsEnabled", enabled)?;
+    Ok(Value::Table(t))
 }
 
 pub(in crate::rust_host) fn group(lua: &Lua, id: i64, v: &Json) -> Result<Table> {

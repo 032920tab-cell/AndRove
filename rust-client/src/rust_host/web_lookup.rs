@@ -185,10 +185,13 @@ fn fetch_request(fetch: &dyn Fetch, request: &Request) -> Result<Json, String> {
         {
             return Err("Invalid badge information".into());
         }
-        // Cache display metadata only. Award history and ownership are
-        // separate, user-scoped queries.
+        // Keep only the experience ID for IsLegal, never the full universe.
+        let universe = row["awardingUniverse"]["id"].as_i64().filter(|id| *id > 0);
         row.as_object_mut().unwrap().retain(|k, _|
             matches!(k.as_str(), "id" | "name" | "description" | "iconImageId" | "enabled"));
+        if let Some(id) = universe {
+            row["UniverseId"] = Json::from(id);
+        }
         return Ok(row);
     }
     if let Request::GroupInfo(group) = request {
@@ -853,16 +856,20 @@ fn badge_awards(lua: &Lua, ctx: &WorldRef, service: &str, args: MultiValue, meth
     })))
 }
 
-fn badge_info(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<Start> {
-    let id = integer(&args, 0, "GetBadgeInfoAsync", "badgeId")?;
+fn badge_info(lua: &Lua, ctx: &WorldRef, method: &'static str, args: MultiValue) -> mlua::Result<Start> {
+    let id = integer(&args, 0, method, "badgeId")?;
     if !(1..=9_007_199_254_740_991).contains(&id) { return Err(err("Invalid badge id")); }
+    let weak = Rc::downgrade(ctx);
     appearance_queries::lookup(
         lua, ctx,
         move |lua, ctx| Ok(super::client_data::keyed_record(lua, ctx, "badgeInfo", &id.to_string())),
         || Request::BadgeInfo(id),
         Rc::new(move |lua, row| {
-            let table = super::services::social_records::badge(lua, id, row)?;
-            Ok(values(vec![Value::Table(table)]))
+            let game = if method == "IsLegal" {
+                let ctx = weak.upgrade().ok_or_else(|| err("world was released"))?;
+                super::scoped_user::experience(&ctx)
+            } else { 0 };
+            Ok(values(vec![super::services::social_records::badge(lua, id, row, method, game)?]))
         }),
     )
 }
@@ -1412,7 +1419,9 @@ const METHODS: &[(&str, &str, Starter)] = &[
     ("GroupService", "GetRolesInGroupAsync", appearance_queries::roles),
     ("GroupService", "GetGroupsAsync", group_list),
     ("GroupService", "GetGroupInfoAsync", group_info),
-    ("BadgeService", "GetBadgeInfoAsync", badge_info),
+    ("BadgeService", "GetBadgeInfoAsync", |l,c,_,a| badge_info(l,c,"GetBadgeInfoAsync",a)),
+    ("BadgeService", "IsDisabled", |l,c,_,a| badge_info(l,c,"IsDisabled",a)),
+    ("BadgeService", "IsLegal", |l,c,_,a| badge_info(l,c,"IsLegal",a)),
     ("BadgeService", "UserHasBadge", |l,c,s,a| badge_awards(l,c,s,a,"UserHasBadge")),
     ("BadgeService", "UserHasBadgeAsync", |l,c,s,a| badge_awards(l,c,s,a,"UserHasBadgeAsync")),
     ("BadgeService", "CheckUserBadgesAsync", |l,c,s,a| badge_awards(l,c,s,a,"CheckUserBadgesAsync")),

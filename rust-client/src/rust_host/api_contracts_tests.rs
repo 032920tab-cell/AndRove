@@ -25,6 +25,13 @@ fn restricted_methods_are_callable_but_reject_client_requests() -> Result<()> {
         blocked(svc,svc.CreateWebStreamClient,Enum.WebStreamClientType.SSE,{})
         svc=game:GetService("BadgeService")
         blocked(svc,svc.AwardBadgeAsync,1,1)
+        blocked(svc,svc.AwardBadge,1,1)
+        svc=game:GetService("ConfigService")
+        assert(svc==game:FindService("ConfigService"))
+        blocked(svc,svc.GetConfigAsync)
+        blocked(svc,svc.GetConfigForPlayerAsync,p)
+        blocked(svc,svc.SetTestingValue,"weather",true)
+        blocked(svc,svc.ClearTestingValue,"weather")
         blocked(p,p.IsVerified)
         blocked(p,p.LoadCharacterWithAvatarRulesAsync,{})
         blocked(p,p.LoadCharacterWithHumanoidDescriptionAsync,d)
@@ -877,18 +884,23 @@ fn badge_details_retry_mismatches_share_reads_and_prefer_session_data() -> Resul
             }
             let id = if call==0 { 82 } else { 81 };
             Ok(json!({"id":id,"name":"First","description":"Finish","iconImageId":912,
-                "enabled":false,"statistics":{"awardedCount":500}}))
+                "enabled":false,"awardingUniverse":{"id":42,"name":"Hidden"},
+                "statistics":{"awardedCount":500}}))
         }
     }
     let (lua,w) = setup()?;
     let s = scheduler_for(&lua)?;
     let fetch = Arc::new(Badges(AtomicUsize::new(0)));
+    let game = w.borrow().nodes.first_live_id_of_class("DataModel").unwrap();
+    world::set_engine_property(&w, &game, "GameId", json!(42), None)?;
     set_fetch(&lua,fetch.clone());
     lua.load(r#"
         b=game:GetService("BadgeService")
         task.spawn(function()
             mismatch=pcall(b.GetBadgeInfoAsync,b,81)
             info=b:GetBadgeInfoAsync(81)
+            disabled=b:IsDisabled(81)
+            legal=b:IsLegal(81)
             copy=b:GetBadgeInfoAsync(81)
         end)
     "#).exec()?;
@@ -900,14 +912,23 @@ fn badge_details_retry_mismatches_share_reads_and_prefer_session_data() -> Resul
     lua.load(r#"
         assert(mismatch==false and info and info.Name=="First" and info.Description=="Finish")
         assert(info.IconImageId==912 and info.IsEnabled==false and info.statistics==nil)
+        assert(disabled and legal and info.awardingUniverse==nil)
         info.Name="Modified"
         assert(copy.Name=="First")
     "#).exec()?;
     w.borrow_mut().snapshot["client_api"]["badgeInfo"]=json!({
-        "81":{"Name":"Local","IconImageId":1,"IsEnabled":true},"82":null
+        "81":{"Name":"Local","IconImageId":1,"IsEnabled":true,"UniverseId":43},"82":null,
+        "83":{"Id":84,"IsEnabled":true,"UniverseId":42},
+        "84":{"IsEnabled":false,"enabled":true,"UniverseId":42,"awardingUniverse":{"id":43}},
+        "85":{"IsEnabled":false}
     });
     lua.load(r#"
         assert(b:GetBadgeInfoAsync(81).Name=="Local")
+        assert(not b:IsDisabled(81) and not b:IsLegal(81))
+        for _,id in {0,82,83,84} do
+            assert(not pcall(b.IsDisabled,b,id) and not pcall(b.IsLegal,b,id))
+        end
+        assert(b:IsDisabled(85) and not pcall(b.IsLegal,b,85))
         assert(not pcall(b.GetBadgeInfoAsync,b,82))
     "#).exec()?;
     assert_eq!(fetch.0.load(Ordering::Relaxed),2);
