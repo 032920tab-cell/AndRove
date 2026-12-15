@@ -159,6 +159,8 @@ pub trait Provider: 'static {
     /// `playerLocales` maps decimal user IDs to locale tags. `translations`
     /// uses a lowercase locale and a "key:..." or "source:..." subkey.
     /// Return a string or a map keyed by instance path ("" for default).
+    /// `localizationEntries` takes the decimal experience ID and returns
+    /// a loaded cloud LocalizationTable as an array of GetEntries rows.
     /// `friendsOnline` and `friendsInUniverse` take a decimal user ID and
     /// return ordered online friend IDs or presence records with VisitorId.
     /// Missing names use public userInfo. Only explicit UniverseId matches
@@ -292,6 +294,7 @@ pub(super) fn lookup(
         | "clientSettings"
         | "playerLocales"
         | "translations"
+        | "localizationEntries"
         | "frustumStreaming"
         | "userIds"
         | "callInvites"

@@ -2,6 +2,96 @@
 use super::*;
 use crate::rust_host::client_data;
 
+fn cloud<T>(lua: &Lua, ctx: &WorldRef, visit: impl FnOnce(&[Json]) -> Option<T>) -> Option<T> {
+    let game = crate::rust_host::scoped_user::experience(ctx);
+    if game <= 0 {
+        return None;
+    }
+    let key = game.to_string();
+    let w = ctx.borrow();
+    let provided;
+    let value = if let Some(v) = w.snapshot["client_api"]["localizationEntries"].get(&key) {
+        v
+    } else {
+        drop(w);
+        provided = client_data::lookup(lua, "localizationEntries", Some(&key), None)?;
+        &provided
+    };
+    let rows = value.as_array()?;
+    if rows.len() > 65536 {
+        return None;
+    }
+    visit(rows)
+}
+
+pub(super) fn ordered(ctx: &WorldRef, service: &str, mut object: Option<String>) -> Vec<String> {
+    let mut tables = Vec::new();
+    let parent = |id: &str| ctx.borrow().nodes.parent(id).flatten();
+    let table = |id: &str| {
+        let w = ctx.borrow();
+        w.nodes.is_live(id) && w.nodes.class_name(id) == Some("LocalizationTable")
+    };
+    while let Some(id) = object {
+        if world::is_a(ctx, &id, "GuiBase2d") {
+            let mut root = world::stored_property(ctx, &id, "RootLocalizationTable")
+                .and_then(|v| world::ref_id(&v))
+                .filter(|t| table(t));
+            if root.is_some() {
+                while let Some(t) = root {
+                    root = parent(&t).filter(|id| table(id));
+                    tables.push(t);
+                }
+                break;
+            }
+        }
+        object = parent(&id);
+    }
+    // Iterative postorder: child translations shadow their parents.
+    let mut stack = vec![(service.to_owned(), false)];
+    while let Some((id, visited)) = stack.pop() {
+        if visited {
+            tables.push(id);
+            continue;
+        }
+        if id != service {
+            stack.push((id.clone(), true));
+        }
+        stack.extend(
+            world::children(ctx, &id)
+                .into_iter()
+                .rev()
+                .filter(|id| table(id))
+                .map(|id| (id, false)),
+        );
+    }
+    tables
+}
+
+pub(super) fn entries(
+    lua: &Lua,
+    ctx: &WorldRef,
+    service: &str,
+    arg: Option<&Value>,
+) -> mlua::Result<Value> {
+    let object = match arg {
+        None | Some(Value::Nil) => None,
+        Some(v) => Some(
+            world::instance_id_in(v, ctx)
+                .ok_or_else(|| mlua::Error::runtime("Unable to cast value to Object"))?,
+        ),
+    };
+    let mut groups: Vec<_> = ordered(ctx, service, object)
+        .iter()
+        .map(|t| Json::Array(localization_entries(ctx, t)))
+        .collect();
+    if let Some(rows) = cloud(lua, ctx, |rows| {
+        localization_contents::normalize(rows.iter().cloned()).ok()
+    }) {
+        groups.push(Json::Array(rows));
+    }
+    values::from_json(lua, &Json::Array(groups))
+}
+
 fn tag(value: Json) -> Option<String> {
     let s = value.as_str()?;
     if !(2..=63).contains(&s.len())
@@ -89,6 +179,44 @@ pub(super) fn translation(
     }
     let key = format!("{kind}:{text}");
     let locale = tag(json!(locale))?;
+    // For a single lookup, borrow the snapshot and normalize just the
+    // selected record, not every language of every string in the game.
+    if let Some(result) = cloud(lua, ctx, |rows| {
+        let field = if kind == "key" { "Key" } else { "Source" };
+        let context = |row: &Json| {
+            row.get("context")
+                .or_else(|| row.get("Context"))
+                .and_then(Json::as_str)
+                .map_or(0, str::len)
+        };
+        let selected = rows
+            .iter()
+            .filter(|row| {
+                row.get(kind)
+                    .or_else(|| row.get(field))
+                    .and_then(Json::as_str)
+                    == Some(text)
+                    && (kind == "key"
+                        || applies(
+                            row.get("context")
+                                .or_else(|| row.get("Context"))
+                                .and_then(Json::as_str)
+                                .unwrap_or_default(),
+                            path,
+                        ))
+            })
+            .max_by_key(|row| context(row))?;
+        let row = localization_contents::normalize(std::iter::once(selected.clone()))
+            .ok()?
+            .pop()?;
+        row["Values"][&locale]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| row["Source"].as_str().filter(|s| !s.is_empty()))
+            .map(str::to_owned)
+    }) {
+        return Some(result);
+    }
     let w = ctx.borrow();
     let host;
     let value = if let Some(rows) = w.snapshot["client_api"].get("translations") {

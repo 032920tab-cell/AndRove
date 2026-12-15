@@ -2118,24 +2118,8 @@ fn translator_tables(ctx: &WorldRef, id: &str) -> Vec<String> {
     {
         return vec![table];
     }
-    let world = ctx.borrow();
-    let Some(service) = world.nodes.ids().find(|n| world.nodes.class_name(n) == Some("LocalizationService")).map(str::to_owned) else {
-        return Vec::new();
-    };
-    world
-        .nodes
-        .ids()
-        .filter(|n| world.nodes.class_name(n) == Some("LocalizationTable") && world.nodes.is_live(n))
-        .filter(|n| {
-            let mut cur = world.nodes.parent(n).flatten();
-            while let Some(p) = cur {
-                if p == service { return true; }
-                cur = world.nodes.parent(&p).flatten();
-            }
-            false
-        })
-        .map(str::to_owned)
-        .collect()
+    let service = ctx.borrow().nodes.first_live_id_of_class("LocalizationService");
+    service.map(|s| locale_data::ordered(ctx, &s, None)).unwrap_or_default()
 }
 
 /// The entry's text for `locale`: its translation, or its Source for the
@@ -2221,7 +2205,7 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
             out.push_back(Value::Table(lua.create_table()?));
         }
         ("LocalizationService", "GetTableEntries") => {
-            out.push_back(Value::Table(lua.create_table()?));
+            out.push_back(locale_data::entries(lua, ctx, id, values.first())?);
         }
         ("LocalizationService", "GetIsLoadingInternalTranslations") => {
             out.push_back(Value::Boolean(false));
@@ -2256,6 +2240,7 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
                         best = Some(context.len());
                     }
                 }
+                if result.is_some() { break; }
             }
             if result.is_none() {
                 result = locale_data::translation(lua, ctx, id, &locale, "source", &source, path.as_deref());

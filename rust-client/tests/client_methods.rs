@@ -422,6 +422,56 @@ fn arrival_waits_for_load_and_never_replays_or_fires_on_normal_join() {
 }
 
 #[test]
+fn localization_table_search_orders_gui_service_and_loaded_host_entries() {
+    let data=json!({"localizationEntries":{"12":[
+        {"Key":"hello","Source":"Welcome","Values":{"FR-FR":"Bienvenue {name}"},"Private":"omit"}
+    ]}});
+    for provider in [false,true] {
+        let mut initial=snapshot();
+        if !provider { initial["client_api"]=data.clone(); }
+        let mut vm=Runtime::new(initial,32).unwrap();
+        if provider {vm.set_client_data_provider(Some(Box::new(LocalCatalog(data.clone())))).unwrap();}
+        run(&mut vm,r#"
+            local l=game:GetService("LocalizationService")
+            local function make(parent,text)
+                local t=Instance.new("LocalizationTable",parent)
+                t:SetEntries({{Key="play",Source="Play",Values={["fr-fr"]=text}}})
+                return t
+            end
+            local root=make(l,"Root")
+            local child=make(root,"Child")
+            local outer=make(nil,"Outer")
+            local inner=make(outer,"Inner")
+            local frame=Instance.new("Frame")
+            local label=Instance.new("TextLabel",frame)
+            label.AutoLocalize=false
+            frame.RootLocalizationTable=inner
+            local function check(o,expected)
+                local rows=l:GetTableEntries(o)
+                assert(#rows==#expected,tostring(#rows))
+                for i,text in expected do
+                    assert(rows[i][1].Values["fr-fr"]==text and not rows[i][1].Private)
+                    rows[i][1].Values["fr-fr"]="mutated"
+                end
+            end
+            check(label,{"Inner","Outer","Child","Root","Bienvenue {name}"})
+            check(nil,{"Child","Root","Bienvenue {name}"})
+            label.RootLocalizationTable=outer
+            check(label,{"Outer","Child","Root","Bienvenue {name}"})
+            assert(not pcall(l.GetTableEntries,l,42))
+            local tr=l:GetTranslatorForLocaleAsync("fr-fr")
+            assert(tr:FormatByKey("play")=="Child" and tr:Translate(workspace,"Play")=="Child")
+            assert(tr:FormatByKey("hello",{name="Sam"})=="Bienvenue Sam")
+            assert(tr:Translate(workspace,"Welcome")=="Bienvenue {name}")
+            assert(not pcall(function() child:GetTranslator("fr-fr"):FormatByKey("hello") end))
+            child:Destroy()
+            check(nil,{"Root","Bienvenue {name}"})
+            assert(tr:FormatByKey("play")=="Root")
+        "#);
+    }
+}
+
+#[test]
 fn locale_provider_selects_players_contexts_and_live_translation_updates() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     let data = json!({

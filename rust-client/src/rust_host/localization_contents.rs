@@ -17,9 +17,15 @@ fn invalid() -> Error {
 
 pub(super) fn decode(text: &[u8]) -> Result<Vec<Json>> {
     let entries: Vec<Map<String, Json>> = serde_json::from_slice(text).map_err(|_| invalid())?;
+    normalize(entries.into_iter().map(Json::Object))
+}
+
+pub(super) fn normalize(entries: impl Iterator<Item = Json>) -> Result<Vec<Json>> {
     entries
-        .into_iter()
-        .map(|mut raw| {
+        .map(|entry| {
+            let Json::Object(mut raw) = entry else {
+                return Err(invalid());
+            };
             let mut row = Map::new();
             for &(legacy, field) in FIELDS {
                 let value = raw
