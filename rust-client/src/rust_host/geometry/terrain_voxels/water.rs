@@ -3,6 +3,7 @@
 use super::*;
 mod sphere;
 mod box_cut;
+mod tilted;
 
 #[derive(Default)]
 pub(super) struct Counts {
@@ -295,6 +296,11 @@ pub(crate) fn sample_bounds(
                     return cut.finish(p);
                 }
                 if let Some(body) = oriented {
+                    if body.shape == 2 {
+                        let mut cut = CylinderCut::default();
+                        visit(&mut |a,b,sign| tilted::add(&mut cut, body, a, b, sign));
+                        return cut.finish(body.center);
+                    }
                     let mut cut = box_cut::Cut::default();
                     visit(&mut |a,b,sign| cut.add(body,a,b,sign));
                     return cut.finish(body);

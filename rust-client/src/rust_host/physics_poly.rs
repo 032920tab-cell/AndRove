@@ -262,7 +262,7 @@ pub(super) fn mesh_planes(
 // Signed area and first moment of a disc clipped by a convex face.
 // Split each edge at the circle. Inside pieces contribute triangles;
 // outside pieces contribute sectors. Either winding gives the same centroid.
-pub(super) fn disc_patch(center: V, r: f64, n: V, face: &[V]) -> Option<(V, f64)> {
+pub(in crate::rust_host) fn disc_patch(center: V, r: f64, n: V, face: &[V]) -> Option<(V, f64)> {
     let mut area = 0.;
     let mut moment = [0.; 3];
     let mut a = sub3(*face.last()?, center);

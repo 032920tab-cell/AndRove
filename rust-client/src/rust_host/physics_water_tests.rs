@@ -235,6 +235,29 @@ fn rotated_box_at_a_water_corner_uses_triangle_centroid_and_rejects_empty_corner
 }
 
 #[test]
+fn tilted_cylinder_uses_the_wet_section_of_each_disk() {
+    run(r#"
+        t:FillBlock(cf(2,22,2),v(4,4,4),Enum.Material.Water)
+        local body,probe=part(0,22,1)
+        body.Shape=Enum.PartType.Cylinder
+        body.Size=v(4,2,2)
+        local sensor=Instance.new("FluidForceSensor",body)
+        for _,spin in {0,.4,1.7} do
+            body.CFrame=cf(0,22,0)*CFrame.Angles(0,-math.pi/4,0)*CFrame.Angles(spin,0,0)
+            -- The wet axial interval is [abs(radial horizontal coordinate),2].
+            local g=workspace.Gravity
+            local torque=g*15*math.pi/(8*math.sqrt(2))
+            near(sensor.BuoyancyForce.Y,g*(2*math.pi-4/3),.08)
+            near(sensor.BuoyancyTorque.X,-torque,.08)
+            near(sensor.BuoyancyTorque.Z,torque,.08)
+        end
+        body.CFrame=cf(-1,22,-1)*CFrame.Angles(0,math.pi/4,0)
+        assert(not probe.TouchingSurface)
+        near(sensor.BuoyancyForce.Y,0)
+    "#)
+}
+
+#[test]
 fn cylinders_at_water_corners_clip_the_disk_and_axial_span() {
     run(r#"
         t:FillBlock(cf(2,22,2),v(4,4,4),Enum.Material.Water)
