@@ -3934,6 +3934,7 @@ fn run_simulation(
     let moving_sensor = touch_groups.is_some() || assemblies.iter().any(SimulatedAssembly::has_sensor);
     let trace = moving_sensor || colliders.has_triggers() || !passive.is_empty();
     let track_visits = trace && substeps > 1 && signals::may_observe_touches(lua);
+    let mut previous_h = 0.;
     for substep in 0..substeps {
         let (end, h) = if let Some(&end) = boundaries.get(substep) {
             (end, end - elapsed)
@@ -3945,7 +3946,8 @@ fn run_simulation(
             frame.time = start_time + elapsed;
         }
         if drive_references != 0 {
-            velocity::refresh_frames(&mut assemblies);
+            velocity::refresh_frames(&mut assemblies, previous_h);
+            previous_h = h;
         }
         let (mover_loads, joint_loads) = readings.split_at_mut(first_joint);
         let joint_loads = if substep + 1 == substeps { joint_loads } else { &mut [] };

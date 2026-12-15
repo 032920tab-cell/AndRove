@@ -70,7 +70,7 @@ impl Frame {
                 rotation,
                 velocity,
                 reaction,
-                bound: None,
+                motion: Motion::Fixed,
             }));
         }
         Some(frame)
@@ -94,7 +94,7 @@ impl Frame {
         self.reference.is_some()
     }
     pub(super) fn bound_body(&self) -> Option<usize> {
-        self.reference.as_ref()?.bound.map(|(i,_)|i)
+        self.reference.as_ref()?.motion.bound().map(|(i,_)|i)
     }
     pub(super) fn support_velocity(&self) -> [f64; 3] {
         self.reference.as_ref().map_or([0.; 3], |r| r.velocity)
@@ -144,7 +144,25 @@ struct Reference {
     rotation: [f64; 9],
     velocity: [f64; 3],
     reaction: bool,
-    bound: Option<(usize, [f64; 9])>,
+    motion: Motion,
+}
+
+// Reuse the space reserved for a simulated reference's local rotation.
+// Excluded supports only advance virtually within the current step.
+#[derive(Clone, Copy)]
+enum Motion {
+    Fixed,
+    Bound(usize, [f64; 9]),
+    Support { angular: [f64; 3], linear: [f64; 3] },
+}
+
+impl Motion {
+    fn bound(self) -> Option<(usize, [f64; 9])> {
+        match self {
+            Self::Bound(i, local) => Some((i, local)),
+            _ => None,
+        }
+    }
 }
 
 fn pair(ctx: &world::WorldRef, id: &str, name: &str) -> Option<[f64; 2]> {
@@ -340,10 +358,28 @@ pub(super) fn bind(
                 // Position drives follow the offset point, not the COM.
                 // Only sample supports outside this step: simulated bodies
                 // already supply live point velocities on every substep.
-                let MoverSpec::AlignPosition(d) = &mut bodies[i].movers[k] else { continue };
-                let Some(reference) = d.frame.reference.as_mut() else { continue };
-                if let Some((origin, _)) = read_part_frame(ctx, &reference.part) {
-                    reference.velocity = support_motion(ctx, &reference.part, origin, d.target).0;
+                match &mut bodies[i].movers[k] {
+                    MoverSpec::AlignPosition(d) => {
+                        let Some(r) = d.frame.reference.as_mut() else { continue };
+                        if let Some((origin, _)) = read_part_frame(ctx, &r.part) {
+                            let (velocity, angular) = support_motion(ctx, &r.part, origin, d.target);
+                            r.velocity = velocity;
+                            if angular != [0.; 3] || velocity != [0.; 3] {
+                                let linear = if angular == [0.; 3] { velocity } else {
+                                    read_vec3_prop(ctx, &r.part, "AssemblyLinearVelocity").unwrap_or_default()
+                                };
+                                r.motion = Motion::Support { angular, linear };
+                            }
+                        }
+                    }
+                    MoverSpec::AlignOrientation(d) => {
+                        if let Some(r) = d.frame.reference.as_mut() {
+                            if r.velocity != [0.; 3] {
+                                r.motion = Motion::Support { angular: r.velocity, linear: [0.; 3] };
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 continue;
             };
@@ -361,7 +397,7 @@ pub(super) fn bind(
                 .frame_mut()
                 .and_then(|f| f.reference.as_mut())
             {
-                r.bound = Some((j, relative));
+                r.motion = Motion::Bound(j, relative);
             }
         }
     }
@@ -369,14 +405,37 @@ pub(super) fn bind(
 
 // Snapshot the current rotations before the force pass. The numeric index
 // is bound once per step; re-read only the pose during subsequent substeps.
-pub(super) fn refresh_frames(bodies: &mut [SimulatedAssembly]) {
+pub(super) fn refresh_frames(bodies: &mut [SimulatedAssembly], previous_h: f64) {
     for i in 0..bodies.len() {
         for k in 0..bodies[i].movers.len() {
-            let Some((j, local)) = bodies[i].movers[k]
+            let Some(motion) = bodies[i].movers[k]
                 .frame()
                 .and_then(|f| f.reference.as_ref())
-                .and_then(|r| r.bound)
+                .map(|r| r.motion)
             else {
+                continue;
+            };
+            let Motion::Bound(j, local) = motion else {
+                if let Motion::Support { angular, linear } = motion {
+                    if previous_h == 0. { continue; }
+                    let mover = &mut bodies[i].movers[k];
+                    let Some(r) = mover.frame_mut().and_then(|f| f.reference.as_mut()) else { continue };
+                    let mut travel = scale3(linear, previous_h);
+                    let speed = len3(angular);
+                    if speed > 1e-8 {
+                        let axis = scale3(angular, 1. / speed);
+                        let rotation = axis_angle_matrix(axis, speed * previous_h);
+                        r.rotation = mul_mat(&rotation, &r.rotation);
+                        let tangent = sub3(r.velocity, linear);
+                        let next = mul_mat_vec(&rotation, tangent);
+                        // Integrate the rotating point velocity along its arc.
+                        travel = add3(travel, scale3(cross3(axis, sub3(tangent, next)), 1. / speed));
+                        r.velocity = add3(linear, next);
+                    }
+                    if let MoverSpec::AlignPosition(d) = mover {
+                        d.target = add3(d.target, travel);
+                    }
+                }
                 continue;
             };
             let rotation = mul_mat(&bodies[j].rot, &local);
@@ -438,7 +497,7 @@ pub(super) fn solve(bodies: &mut [SimulatedAssembly], h: f64, readings: &mut loa
             let mut reference = [0.; 3];
             let mut other = None;
             if let Some(r) = &d.frame.reference {
-                if let Some((j, _)) = r.bound {
+                if let Some((j, _)) = r.motion.bound() {
                     if j == i {
                         continue;
                     }

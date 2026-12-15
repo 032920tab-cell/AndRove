@@ -2533,6 +2533,46 @@ fn align_position_uses_attachment_torque_unless_centered() {
 }
 
 #[test]
+fn alignment_follows_unstepped_support_through_all_substeps() {
+    run(r#"
+        for _,anchored in {true,false} do
+            for _,spin in {0,3,-3} do
+                local q,b=body(2)
+                q.Anchored=anchored
+                b.Position=v(-2,0,0)
+                local linear=v(1,2,-3)
+                q.AssemblyLinearVelocity=linear
+                q.AssemblyAngularVelocity=v(0,spin,0)
+                local follower,x=body(0)
+                for _,class in {"AlignPosition","AlignOrientation"} do
+                    local drive=Instance.new(class,follower)
+                    drive.Attachment0,drive.Attachment1=x,b
+                    drive.RigidityEnabled=true
+                end
+                local dt=1/15
+                workspace:StepPhysics(dt,{follower})
+                local rotation=CFrame.Angles(0,spin*dt,0)
+                -- Each rigid solve removes the previous position error
+                -- and advances one tangent step from the current goal.
+                local h=1/60
+                local function expected(t)
+                    local arm=CFrame.Angles(0,spin*(t-h),0)*b.Position
+                    return q.Position+linear*t+arm+v(0,spin,0):Cross(arm)*h
+                end
+                near(follower.Position,expected(dt),"point path")
+                near(follower.AssemblyLinearVelocity,(expected(dt)-expected(dt-h))/h,"point velocity")
+                near(follower.CFrame.RightVector,rotation.RightVector,"rotation path")
+                near(follower.AssemblyAngularVelocity,v(0,spin,0),"spin")
+                near(q.Position,v(2,50,0),"support stayed fixed")
+                near(q.CFrame.RightVector,v(1,0,0),"support orientation")
+                follower:Destroy()
+                q:Destroy()
+            end
+        end
+    "#);
+}
+
+#[test]
 fn alignment_tracks_unstepped_reference_point_motion_without_writing_support() {
     run(r#"
         for _,anchored in {true,false} do
