@@ -1808,12 +1808,20 @@ pub(super) fn box_support(
         // Mirror pairs carry equal loads in a planar impact. Solving
         // their resultant at the midline prevents iteration order from
         // assigning unequal friction torques to opposite ends of a rail.
-        if balanced && !body.compound() && contacts.len() <= 32 {
-            // The symmetry planes follow the box, including when a
-            // different local face is down. Allow CFrame float roundoff.
-            for axis in transpose_mat(&body.rot).chunks_exact(3) {
+        if balanced && contacts.len() <= 32 {
+            // Follow a colliding face rather than a potentially unrelated
+            // welded root. A planar response also requires the normal
+            // to be a principal axis of the whole assembly's inertia.
+            let frame = body.members.iter().find(|m| m.can_collide)
+                .map_or(body.rot, |m| mul_mat(&body.rot, &m.rel_rot));
+            for axis in transpose_mat(&frame).chunks_exact(3) {
                 if axis[1].abs() > 1e-6 { continue; }
                 let n = normalize3([axis[0], 0., axis[2]]);
+                if body.compound() {
+                    let momentum = body.momentum(n);
+                    let skew = cross3(n, momentum);
+                    if dot3(skew, skew) > 4e-14 * dot3(momentum, momentum) { continue; }
+                }
                 let tolerance2 = |v| 4e-14 * dot3(v, v).max(1.);
                 let planar = |v| dot3(v, n).powi(2) <= tolerance2(v);
                 if !planar(travel) || !contacts.iter().all(|&(p, mu, target)| {

@@ -105,6 +105,46 @@ fn welded_load_tips_about_the_support_independent_of_root() {
 }
 
 #[test]
+fn welded_halves_preserve_planar_rebound_on_opposing_rails() {
+    run(r#"
+        for _,angle in {0,.42,-1.2} do
+            local rot=CFrame.Angles(0,angle,0)
+            for _,sign in {-1,1} do
+                local left,right=body(0),body(0)
+                local a,b=body(0),body(0)
+                for side,rail in {[-1]=left,[1]=right} do
+                    rail.Anchored,rail.CanCollide=true,true
+                    rail.CFrame=rot*CFrame.new(side*1.5,48,0)
+                    rail.CustomPhysicalProperties=PhysicalProperties.new(1,.1,if side==sign then 1 else 0)
+                    rail.AssemblyLinearVelocity=rot*v(100*sign+side*150,0,0)
+                    local half=if side<0 then a else b
+                    half.Size=v(1,2,2)
+                    half.CFrame=rot*CFrame.new(side*.5,50.125,0)
+                    half.CustomPhysicalProperties=PhysicalProperties.new(1,.1,.5)
+                    half.CanCollide=true
+                    half.RootPriority=side*sign
+                end
+                local weld=Instance.new("WeldConstraint",a)
+                weld.Part0,weld.Part1=a,b
+                a.AssemblyLinearVelocity=v(0,-15,0)
+                step()
+                -- Same mass distribution and contacts as one solid cube.
+                assert(a.AssemblyRootPart==(if sign<0 then a else b))
+                local strong=(5*2/3+1.1*23.75)/1.7
+                local velocity=rot*v(sign*.1*(2*strong-23.75),8.75,0)
+                near(a.AssemblyLinearVelocity,velocity,"welded belt traction")
+                near(b.AssemblyAngularVelocity,rot*v(0,0,sign*5),"welded belt spin")
+                near((a.Position+b.Position)/2,v(0,50,0)+velocity/120,"welded flight")
+                a:Destroy()
+                b:Destroy()
+                left:Destroy()
+                right:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
 fn mixed_rebound_uses_relative_belt_motion_and_friction() {
     run(r#"
         for _,angle in {0,.42,-1.2,math.pi/2} do
