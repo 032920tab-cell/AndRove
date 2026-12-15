@@ -2404,7 +2404,8 @@ fn mechanical_constraint_wants_wake(
     att1_id: &str,
 ) -> bool {
     if cls == "LineForce" {
-        return physics_line::Line::read(ctx, id).is_some();
+        return physics_line::Line::read(ctx, id)
+            .is_some_and(|line| line.wants_wake(ctx, att0_id, att1_id));
     }
     let Some((p0, r0)) = read_attachment_world_frame(ctx, att0_id) else {
         return false;
@@ -5276,11 +5277,8 @@ fn build_mechanical_constraint_spec(
                     if let ConstraintEndpoint::Static { world_pos, velocity, angular, .. } = endpoint {
                         // The center translates without the orbital velocity
                         // of the welded member or its offset attachment.
-                        if ctx.borrow().nodes.class_name(part) == Some("Terrain") {
-                            *world_pos = read_part_frame(ctx, part)?.0;
-                        } else {
-                            *world_pos = geometry::assembly_center_for_motion(ctx, part)
-                                .or_else(|| read_part_frame(ctx, part).map(|frame| frame.0))?;
+                        *world_pos = physics_line::Line::center(ctx, part)?;
+                        if ctx.borrow().nodes.class_name(part) != Some("Terrain") {
                             *velocity = read_vec3_prop(ctx, part, "AssemblyLinearVelocity").unwrap_or_default();
                         }
                         *angular = [0.; 3];

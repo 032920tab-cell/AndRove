@@ -6466,6 +6466,49 @@ fn line_force_guards_zero_distance_and_does_not_move_an_excluded_target() {
 }
 
 #[test]
+fn coincident_line_force_only_wakes_when_its_force_points_separate() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=60
+        local function pair(z,centered,offset)
+            local p=Instance.new("Part",workspace)
+            local q=Instance.new("Part",workspace)
+            p.CanCollide,q.CanCollide=false,false
+            p.Position=Vector3.new(0,100,z)
+            q.Position=Vector3.new(offset,100,z)
+            q.Anchored=true
+            local line=Instance.new("LineForce",workspace)
+            local a,b=Instance.new("Attachment",p),Instance.new("Attachment",q)
+            b.Position=Vector3.new(if centered then 3 else -offset,0,0)
+            line.Attachment0,line.Attachment1=a,b
+            line.ApplyAtCenterOfMass=centered
+            line.Magnitude=p:GetMass()*60
+            return p,q,b
+        end
+        tip,base,socket=pair(0,false,10)
+        centered,anchor=pair(20,true,0)
+        anchor.AssemblyAngularVelocity=Vector3.new(0,0,3)
+        moving,driver=pair(40,true,0)
+        orbit,rotor=pair(60,false,10)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+    lua.load(r#"
+        assert(tip.Position.Y==100 and centered.Position.Y==100)
+        assert(moving.Position.Y==100 and orbit.Position.Y==100)
+        driver.AssemblyLinearVelocity=Vector3.new(20,0,0)
+        rotor.AssemblyAngularVelocity=Vector3.new(0,2,0)
+        socket.Position=Vector3.zero
+        anchor.Position+=Vector3.new(5,0,0)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+    lua.load("assert(tip.AssemblyLinearVelocity.X>.99 and centered.AssemblyLinearVelocity.X>.99)")
+        .exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./15.);
+    lua.load("assert(moving.AssemblyLinearVelocity.X>0 and orbit.AssemblyLinearVelocity.Z>0)")
+        .exec().unwrap();
+}
+
+#[test]
 fn line_force_wakes_only_the_receiving_end_until_reaction_is_enabled() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(

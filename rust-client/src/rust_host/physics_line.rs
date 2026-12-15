@@ -10,6 +10,45 @@ pub(super) struct Line {
 }
 
 impl Line {
+    fn separation(delta: [f64; 3]) -> Option<f64> {
+        let square = dot3(delta, delta);
+        (square > 1.0e-20 && square.is_finite()).then_some(square)
+    }
+
+    pub(super) fn wants_wake(self, ctx: &world::WorldRef, a: &str, b: &str) -> bool {
+        let point = |att: &str| {
+            if !self.centered {
+                return read_attachment_world_frame(ctx, att).map(|frame| frame.0);
+            }
+            let part = resolve_attachment_part(ctx, att)?;
+            Self::center(ctx, &part)
+        };
+        let (Some(start), Some(end)) = (point(a), point(b)) else { return false };
+        if Self::separation(sub3(end, start)).is_some() {
+            return true;
+        }
+        // Coincident points can separate before the next substep. Spin
+        // moves an offset socket, but never the assembly center itself.
+        let motion = |att: &str, point| {
+            let part = resolve_attachment_part(ctx, att)?;
+            if self.centered {
+                return read_vec3_prop(ctx, &part, "AssemblyLinearVelocity");
+            }
+            let origin = read_part_frame(ctx, &part)?.0;
+            Some(support_motion(ctx, &part, origin, point).0)
+        };
+        non_zero_vec3(sub3(motion(b, end).unwrap_or_default(), motion(a, start).unwrap_or_default()))
+    }
+
+    pub(super) fn center(ctx: &world::WorldRef, part: &str) -> Option<[f64; 3]> {
+        if ctx.borrow().nodes.class_name(part) != Some("Terrain") {
+            if let Some(center) = geometry::assembly_center_for_motion(ctx, part) {
+                return Some(center);
+            }
+        }
+        read_part_frame(ctx, part).map(|frame| frame.0)
+    }
+
     pub(super) fn read(ctx: &world::WorldRef, id: &str) -> Option<Self> {
         let magnitude = read_number(ctx, id, "Magnitude").unwrap_or(1000.);
         if magnitude == 0. {
@@ -41,10 +80,7 @@ impl Line {
         let start = mc.ep0.force_point(bodies, self.centered);
         let end = mc.ep1.force_point(bodies, self.centered);
         let delta = sub3(end, start);
-        let square = dot3(delta, delta);
-        if square <= 1.0e-20 || !square.is_finite() {
-            return;
-        }
+        let Some(square) = Self::separation(delta) else { return };
         let force = match self.inverse_cap {
             Some(cap) => (self.magnitude / square).clamp(-cap, cap),
             None => self.magnitude,
