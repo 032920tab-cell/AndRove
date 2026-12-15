@@ -188,7 +188,37 @@ impl Position {
                     dv
                 }
             });
-            if let Some(matrix) = effective_mass {
+            if let Some((limits, relative)) = self.axes {
+                let basis = match relative {
+                    0 => rot,
+                    1 => self.frame.basis(&bodies[i].rot),
+                    _ => IDENTITY_ROT,
+                };
+                let local = transpose_mat(&basis);
+                let mut scratch = [0.; 9];
+                let matrix = effective_mass.unwrap_or(&mut scratch);
+                if *matrix == [0.; 9] {
+                    let world = response();
+                    for (row, axis) in matrix.chunks_exact_mut(3).zip(unit) {
+                        let dv = geometry::assembly_inertia::multiply(world, mul_mat_vec(&basis, axis));
+                        row.copy_from_slice(&mul_mat_vec(&local, dv));
+                    }
+                }
+                let response = std::array::from_fn(|i| std::array::from_fn(|j| matrix[3 * i + j]));
+                let old = mul_mat_vec(&local, previous);
+                let rhs = add3(
+                    geometry::assembly_inertia::multiply(response, old),
+                    scale3(mul_mat_vec(&local, delta), relaxation),
+                );
+                let limited = bounded_impulse(response, rhs, scale3(limits, h))?;
+                return Some(Push {
+                    first,
+                    second,
+                    p,
+                    q,
+                    impulse: mul_mat_vec(&basis, limited),
+                });
+            } else if let Some(matrix) = effective_mass {
                 // Rotations and lever arms are constant for the substep.
                 // Reuse the row's otherwise unused basis for the inverse.
                 if *matrix == [0.; 9] {
@@ -226,6 +256,74 @@ impl Position {
             q,
             impulse,
         })
+    }
+}
+
+// An off-center impulse couples the axes through angular velocity. When
+// one axis saturates, the others must solve for the remaining point speed.
+// Search the faces crossed by the unconstrained solution (depth <= 3).
+fn bounded_impulse(
+    response: [[f64; 3]; 3],
+    rhs: [f64; 3],
+    limits: [f64; 3],
+) -> Option<[f64; 3]> {
+    if response[0][1] == 0. && response[0][2] == 0. && response[1][2] == 0. {
+        return Some(std::array::from_fn(|i| {
+            (rhs[i] / response[i][i]).clamp(-limits[i], limits[i])
+        }));
+    }
+    let free = geometry::assembly_inertia::solve(response, rhs).ok()?;
+    let mut best = None;
+    let mut cost = f64::INFINITY;
+    for i in 0..3 {
+        if free[i].abs() <= limits[i] {
+            continue;
+        }
+        let fixed = limits[i].copysign(free[i]);
+        let mut reduced = response;
+        let mut remaining = sub3(rhs, scale3(response[i], fixed));
+        let mut bounds = limits;
+        for row in &mut reduced {
+            row[i] = 0.;
+        }
+        reduced[i] = [0.; 3];
+        reduced[i][i] = 1.;
+        remaining[i] = fixed;
+        bounds[i] = f64::INFINITY;
+        let mut trial = bounded_impulse(reduced, remaining, bounds)?;
+        trial[i] = fixed;
+        let error = sub3(trial, free);
+        let value = dot3(error, geometry::assembly_inertia::multiply(response, error));
+        if best.is_none() || value < cost {
+            cost = value;
+            best = Some(trial);
+        }
+        if limits[i] == 0. {
+            return Some(trial);
+        }
+    }
+    Some(best.unwrap_or(free))
+}
+
+#[test]
+fn bounded_point_impulses_leave_error_only_against_active_limits() {
+    let response = [[5., -3., 1.], [-3., 6., 2.], [1., 2., 4.]];
+    for limits in [[1., 2., 3.], [0., 1., f64::INFINITY], [1., 0., 0.]] {
+        for x in -3..=3 {
+            for y in -3..=3 {
+                for z in -3..=3 {
+                    let rhs = [x as f64 * 5., y as f64 * 7., z as f64 * 4.];
+                    let impulse = bounded_impulse(response, rhs, limits).unwrap();
+                    let error = sub3(rhs, geometry::assembly_inertia::multiply(response, impulse));
+                    for i in 0..3 {
+                        assert!(impulse[i].abs() <= limits[i] + 1e-9);
+                        if error[i].abs() > 1e-9 {
+                            assert!((impulse[i] - limits[i].copysign(error[i])).abs() < 1e-9);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

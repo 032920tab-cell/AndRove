@@ -5798,6 +5798,36 @@ fn alignment_tracks_unstepped_reference_point_motion_without_writing_support() {
 }
 
 #[test]
+fn align_position_rebalances_unrestricted_axes_after_force_saturation() {
+    run(r#"
+        local d = Instance.new("AlignPosition",p)
+        d.Mode = Enum.PositionAlignmentMode.OneAttachment
+        d.Attachment0 = a
+        d.ForceLimitMode = Enum.ForceLimitMode.PerAxis
+        d.ForceRelativeTo = Enum.ActuatorRelativeTo.Attachment0
+        d.MaxVelocity = 1
+        for _,angle in {0,math.pi/2} do
+            local frame = CFrame.Angles(0,0,angle)
+            for _,limit in {0,48,math.huge} do
+                p.CFrame = CFrame.new(0,50,0)
+                p.AssemblyLinearVelocity = Vector3.zero
+                p.AssemblyAngularVelocity = Vector3.zero
+                a.CFrame = frame*CFrame.new(1,1,0)
+                d.Position = a.WorldPosition + frame.RightVector*10
+                d.MaxAxesForce = v(math.huge,limit,0)
+                step()
+                -- At (1,1,0), the attachment's x speed changes by
+                -- (5 Fx - 3 Fy) / (16 * 60) over a frame.
+                local fy = math.min(limit,180)
+                local fx = (960+3*fy)/5
+                near(d:GetDebugAppliedForce(0),frame:VectorToWorldSpace(v(fx,fy,0)))
+                near(d:GetDebugAppliedTorque(0),v(0,0,fy-fx))
+            end
+        end
+    "#);
+}
+
+#[test]
 fn align_position_uses_rotated_axis_caps_and_moving_target() {
     run(r#"
         local q,b=body(10)
