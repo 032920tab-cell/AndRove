@@ -763,6 +763,76 @@ mod checks {
         .unwrap();
     }
     #[test]
+    fn idle_atmosphere_advances_without_running_physics() {
+        let (lua, ctx, sched) = tests::setup_world(vec![]);
+        lua.load(
+            r#"
+            workspace.AirTurbulenceIntensity=1
+            local p=Instance.new("Part",workspace)
+            p.Anchored=true
+            sensor=Instance.new("AtmosphereSensor",p)
+        "#,
+        )
+        .exec()
+        .unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 3, 1. / 60.);
+        lua.load("before=sensor.RelativeWindVelocity")
+            .exec()
+            .unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 6, 1. / 60.);
+        lua.load("assert((before-sensor.RelativeWindVelocity).Magnitude>0.1)")
+            .exec()
+            .unwrap();
+        assert!(lua
+            .app_data_ref::<LocalPhysicsRef>()
+            .unwrap()
+            .0
+            .borrow()
+            .auto_throttle
+            .is_none());
+    }
+
+    #[test]
+    fn strengthening_gust_lifts_a_resting_part_after_turbulence_is_enabled() {
+        let (lua, ctx, sched) = tests::setup_world(vec![]);
+        world::set_engine_property(
+            &ctx,
+            "ws",
+            "FluidForces",
+            json!({"$enum":{"type":"FluidForces","value":1}}),
+            None,
+        )
+        .unwrap();
+        lua.load(
+            r#"
+            workspace.Gravity=2
+            local floor=Instance.new("Part",workspace)
+            floor.Anchored=true
+            floor.Size=Vector3.new(100,2,100)
+            floor.CFrame=CFrame.new(0,-1,0)
+            p=Instance.new("Part",workspace)
+            p.Size=Vector3.one*2
+            p.CFrame=CFrame.new(0,1,0)
+            p.CustomPhysicalProperties=PhysicalProperties.new(.01,2,0)
+        "#,
+        )
+        .exec()
+        .unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 4, 1. / 240.);
+        lua.load("workspace.AirTurbulenceIntensity=1")
+            .exec()
+            .unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 1, 1. / 240.);
+        lua.load("assert(math.abs(p.Position.Y-1)<.001,tostring(p.Position))")
+            .exec()
+            .unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 36, 1. / 60.);
+        lua.load("assert(p.Position.Y>1.01,tostring(p.Position))")
+            .exec()
+            .unwrap();
+    }
+
+    #[test]
     fn automatic_wind_wakes_only_local_enabled_parts_and_samples_height() {
         let (lua, ctx, sched) = tests::setup_world(vec![]);
         world::set_engine_property(

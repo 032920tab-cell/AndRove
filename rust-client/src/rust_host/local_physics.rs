@@ -1479,6 +1479,9 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         && st.last_mutations_stamp == mutations_stamp
         && intents_max_seq <= st.last_intent_sequence
     {
+        // Atmospheric sensors still observe evolving gusts in a static
+        // workspace. Active frames advance this clock in run_simulation.
+        st.workspace_time += elapsed.min(MAX_AUTO_DT);
         return Ok(());
     }
 
@@ -1564,6 +1567,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         run
     };
     if !should_run {
+        state_rc.borrow_mut().workspace_time += elapsed.min(MAX_AUTO_DT);
         return controller::publish(lua, ctx, &workspace_id, false);
     }
 
