@@ -492,14 +492,16 @@ fn cast(a: Flight, b: Flight, limit: f64, check_edges: bool) -> Result<Option<(f
                     b.velocity(time, face.point, wb),
                 );
                 if dot3(relative, face.normal) >= -1e-9 {
-                    // A box can rotate into a fixed face even as its
-                    // centroid retreats. Test only the clipped footprint.
+                    // Either box can rotate into the other even as their
+                    // centers retreat. Test only the clipped footprint.
                     if check_edges && p.shape == 1 && q.shape == 1 && face.area > 0.
-                        && len3(cross3(wa, face.normal)) > 1e-8
+                        && len3(cross3(sub3(wa, wb), face.normal)) > 1e-8
                     {
                         let mut closing = false;
                         box_contact::face_points(a.pivot(time), face.normal, &p, &q, |arm| {
-                            closing |= dot3(add3(a.linear, cross3(wa, arm)), face.normal) < -1e-8;
+                            let point = add3(a.pivot(time), arm);
+                            let slip = sub3(a.velocity(time, point, wa), b.velocity(time, point, wb));
+                            closing |= dot3(slip, face.normal) < -1e-8;
                         });
                         if closing { return Ok(Some((time, face))); }
                     }
@@ -558,7 +560,7 @@ pub(super) fn members(
         right.angular = [0.; 3];
         right.tumble = None;
     }
-    cast(left, right, limit, false).ok().flatten()
+    cast(left, right, limit, !a.compound() && !b.compound()).ok().flatten()
 }
 
 pub(super) struct Wall {

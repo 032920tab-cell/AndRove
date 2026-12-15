@@ -2614,6 +2614,63 @@ impl Material {
     }
 }
 
+// A centroid impulse cannot reverse relative tilt: one side of the
+// shared face may be closing while the other is already separating.
+fn resolve_box_edges(
+    ctx: &world::WorldRef, a: &mut SimulatedAssembly, b: &mut SimulatedAssembly,
+    n: [f64; 3], material: &Material, inverse: [f64; 2],
+) -> bool {
+    struct Edge {
+        left: ContactArm,
+        right: ContactArm,
+        target: f64,
+        gain: f64,
+        normal: f64,
+        drag: [f64; 3],
+    }
+    let mut edges = Vec::with_capacity(4);
+    a.ensure_inertia(ctx);
+    b.ensure_inertia(ctx);
+    let offset = sub3(a.center(), b.center());
+    if !box_contact::face_points(a.center(), n, &precise::piece(a, 0), &precise::piece(b, 0), |arm| {
+        let left = ContactArm { arm, inverse: inverse[0] };
+        let right = ContactArm { arm: add3(offset, arm), inverse: inverse[1] };
+        let approach = dot3(sub3(right.velocity(b), left.velocity(a)), n).max(0.);
+        let gain = 1. / (left.response(a, n) + right.response(b, n));
+        edges.push(Edge { left, right, gain, target: approach * material.response(approach).1,
+            normal: 0., drag: [0.; 3] });
+    }) { return false; }
+    for _ in 0..64 {
+        let mut largest = 0_f64;
+        for e in &mut edges {
+            let relative = sub3(e.left.velocity(a), e.right.velocity(b));
+            let change = ((e.target - dot3(relative, n)) * e.gain).max(-e.normal);
+            e.normal += change;
+            e.left.push(a, scale3(n, change));
+            e.right.push(b, scale3(n, -change));
+            largest = largest.max(change.abs());
+            if material.friction <= 0. { continue; }
+            let slip = sub3(e.left.velocity(a), e.right.velocity(b));
+            let tangent = sub3(slip, scale3(n, dot3(slip, n)));
+            let mut drag = e.drag;
+            if len3(tangent) > 1e-10 {
+                let dir = normalize3(tangent);
+                let gain = 1. / (e.left.response(a, dir) + e.right.response(b, dir));
+                drag = sub3(drag, scale3(tangent, gain));
+            }
+            let cap = material.friction * e.normal;
+            if len3(drag) > cap { drag = scale3(drag, cap / len3(drag)); }
+            let delta = sub3(drag, e.drag);
+            e.left.push(a, delta);
+            e.right.push(b, scale3(delta, -1.));
+            e.drag = drag;
+            largest = largest.max(len3(delta));
+        }
+        if largest * (inverse[0] + inverse[1]) < 1e-9 { break; }
+    }
+    true
+}
+
 pub(super) fn resolve_material(
     ctx: &world::WorldRef,
     a: &mut SimulatedAssembly,
@@ -2685,6 +2742,11 @@ pub(super) fn resolve_material(
         b.shifted_by_contact |= db > 1e-4;
     }
     let vn = dot3(sub3(left.velocity(a), right.velocity(b)), n);
+    if face.area > 0. && a.shape == 1 && b.shape == 1 && !a.compound() && !b.compound()
+        && a.local_mesh.is_none() && b.local_mesh.is_none()
+        && len3(cross3(sub3(a.ang_vel, b.ang_vel), n)) > 1e-8
+        && resolve_box_edges(ctx, a, b, n, &material, [left.inverse, right.inverse])
+    { return; }
     if vn >= 0. {
         return;
     }

@@ -208,6 +208,64 @@ fn rotating_overhang_cannot_push_off_empty_space() {
 }
 
 #[test]
+fn sliding_box_edge_shares_friction_with_a_heavier_partner() {
+    run(r#"
+        for _,sign in {-1,1} do
+            local a,b=body(0),body(0)
+            a.Position=v(0,52,0)
+            a.CanCollide,b.CanCollide=true,true
+            a.CustomPhysicalProperties=PhysicalProperties.new(1,.2,.5)
+            b.CustomPhysicalProperties=PhysicalProperties.new(2,.2,.5)
+            a.AssemblyAngularVelocity=v(0,0,12)
+            a.AssemblyLinearVelocity=v(sign*100,0,0)
+            step()
+            -- The same friction impulse turns both boxes in the same
+            -- direction, but turns the lighter box twice as fast.
+            local mu=sign*.2
+            local kick=18/(3.75+.75*mu)
+            local delta=v(-mu*kick,kick,0)
+            near(a.AssemblyLinearVelocity,v(sign*100,0,0)+delta,"light kick")
+            near(b.AssemblyLinearVelocity,-delta/2,"heavy kick")
+            near(a.AssemblyAngularVelocity,v(0,0,12-1.5*(1+mu)*kick),"light spin")
+            near(b.AssemblyAngularVelocity,v(0,0,.75*(1-mu)*kick),"heavy spin")
+            a:Destroy()
+            b:Destroy()
+        end
+    "#)
+}
+
+#[test]
+fn free_box_edges_exchange_equal_and_opposite_impulses() {
+    run(r#"
+        for _,rate in {-12,12} do
+            for _,speed in {0,2,-20} do
+                local a,b=body(0),body(0)
+                if rate<0 then a,b=b,a end
+                a.Position=v(0,52,0)
+                for _,part in {a,b} do
+                    part.CanCollide=true
+                    part.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                end
+                a.AssemblyAngularVelocity=v(0,0,rate)
+                a.AssemblyLinearVelocity=v(0,speed,0)
+                step()
+                -- At one edge both bodies contribute 1 + 1/(2/3)
+                -- to the relative response. At high closing speed both
+                -- edges load, reversing half the relative spin.
+                local kick=if speed<0 then -speed*.75 else (12-speed)*1.5/5
+                local transfer=if speed<0 then rate*.75 else math.sign(rate)*kick*1.5
+                near(a.AssemblyLinearVelocity,v(0,speed+kick,0),"upper rebound")
+                near(b.AssemblyLinearVelocity,v(0,-kick,0),"lower rebound")
+                near(a.AssemblyAngularVelocity,v(0,0,rate-transfer),"upper spin")
+                near(b.AssemblyAngularVelocity,v(0,0,transfer),"lower spin")
+                a:Destroy()
+                b:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
 fn unequal_wall_panels_rebound_independently() {
     run(r#"
         for i,rot in {CFrame.Angles(0,0,math.pi/2),CFrame.Angles(math.pi,0,0),
