@@ -4094,6 +4094,85 @@ fn branched_support_balances_offset_loads_and_releases_upward_rope() {
 }
 
 #[test]
+fn large_branch_releases_opposing_loads_and_balances_offset_torques() {
+    run(r#"
+        workspace.Gravity = 60
+        p.Anchored = true
+        local hub,b = body(0)
+        hub.Position = v(0,46,0)
+        local anchor = Instance.new("RodConstraint",workspace)
+        anchor.Attachment0,anchor.Attachment1,anchor.Length = a,b,4
+        local links = {}
+        for i=1,60 do
+            local x = if i%2==0 then 1 else -1
+            local up = i>50
+            local point = Instance.new("Attachment",hub)
+            point.Position = v(x,0,0)
+            local q,c = body(x)
+            q.Position = hub.Position+v(x,if up then 3 else -3,0)
+            q.CustomPhysicalProperties = PhysicalProperties.new(math.ceil(i/2)%3+1,0,0)
+            local rope = Instance.new("RopeConstraint",workspace)
+            rope.Attachment0,rope.Attachment1,rope.Length = point,c,3
+            table.insert(links,{q,rope,up,x})
+        end
+        step()
+        local total = 480
+        for _,t in links do
+            local q,j,up,x = unpack(t)
+            local force = if up then 0 else q.AssemblyMass*60
+            total += force
+            near(q.AssemblyLinearVelocity,v(0,if up then -1 else 0,0),"release")
+            near(j:GetDebugAppliedTorque(0),v(0,0,-x*force),"torque")
+        end
+        near(hub.AssemblyAngularVelocity,Vector3.zero,"balance")
+        near(anchor:GetDebugAppliedForce(1),v(0,total,0),"support")
+    "#)
+}
+
+#[test]
+fn large_branch_network_supports_multiple_levels_and_a_capped_winch() {
+    run(r#"
+        workspace.Gravity = 60
+        p.Anchored = true
+        local hub,b = body(0)
+        local motor = Instance.new("RopeConstraint",workspace)
+        motor.Attachment0,motor.Attachment1 = a,b
+        motor.Length,motor.WinchTarget,motor.WinchSpeed,motor.WinchEnabled = 10,4,2,true
+        local parts,links = {hub},{}
+        local function connect(parent,depth)
+            local q,c = body(0)
+            local j = Instance.new("RopeConstraint",workspace)
+            j.Attachment0,j.Attachment1 = parent,c
+            j.Length = 2
+            table.insert(parts,q)
+            table.insert(links,{j,depth})
+            return c
+        end
+        for i=1,12 do
+            local branch = connect(b,1)
+            for k=1,5 do connect(branch,2) end
+        end
+        for _,speed in {2,-.5} do
+            local force = 480*(speed+1)
+            motor.WinchForce = if speed>0 then 1e6 else force*#parts
+            for i,q in parts do
+                local depth = if i==1 then 0 else links[i-1][2]
+                q.Position,q.AssemblyLinearVelocity = v(0,45-depth*2,0),Vector3.zero
+            end
+            step()
+            near(motor:GetDebugAppliedForce(1),v(0,force*#parts,0),"total load")
+            for i,q in parts do
+                near(q.AssemblyLinearVelocity,v(0,speed,0),"payload "..i)
+            end
+            for _,entry in links do
+                local count = if entry[2]==1 then 6 else 1
+                near(entry[1]:GetDebugAppliedForce(1),v(0,force*count,0),"branch load")
+            end
+        end
+    "#)
+}
+
+#[test]
 fn branching_winch_accounts_for_every_taut_payload_but_not_slack_branches() {
     run(r#"
         workspace.Gravity = 60

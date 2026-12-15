@@ -7,7 +7,7 @@ pub(super) struct Chains {
     paths: Vec<Vec<usize>>,
     branches: Vec<Vec<usize>>,
     selected: Vec<usize>,
-    matrix: Vec<f64>,
+    matrix: BranchStorage,
     scratch: Vec<Row>,
     work: Vec<Equation>,
     solved: Vec<bool>,
@@ -103,6 +103,143 @@ struct Row {
     cap: f64,
 }
 
+#[derive(Default)]
+struct BranchStorage {
+    dense: Vec<f64>,
+    motion: Vec<[[f64; 3]; 2]>,
+    vectors: Vec<[f64; 3]>,
+}
+
+// Apply J M^-1 J^T without materializing pairs of links. Scatter each
+// signed impulse into body motion, then sample both attachment speeds.
+fn product(
+    path: &[usize],
+    joints: &[MechanicalConstraintSpec],
+    rows: &[Row],
+    storage: &mut BranchStorage,
+    velocity: bool,
+) {
+    for &i in path {
+        for id in ends(&joints[i]).into_iter().flatten() {
+            storage.motion[id] = [[0.; 3]; 2];
+        }
+    }
+    for ((&i, row), vector) in path.iter().zip(rows).zip(&storage.vectors) {
+        for (side, id) in ends(&joints[i]).into_iter().enumerate() {
+            let Some(id) = id else { continue };
+            let impulse = if side == 0 { vector[0] } else { -vector[0] };
+            let [v, w] = &mut storage.motion[id];
+            *v = add3(*v, scale3(row.axis, row.inverse[side] * impulse));
+            if velocity {
+                *w = add3(*w, scale3(row.spins[side], impulse));
+            }
+        }
+    }
+    for ((&i, row), vector) in path.iter().zip(rows).zip(&mut storage.vectors) {
+        vector[1] = 0.;
+        for (side, id) in ends(&joints[i]).into_iter().enumerate() {
+            let Some(id) = id else { continue };
+            let [v, w] = storage.motion[id];
+            let mut speed = dot3(v, row.axis);
+            if velocity {
+                speed += dot3(w, row.moments[side]);
+            }
+            vector[1] += if side == 0 { speed } else { -speed };
+        }
+    }
+}
+
+// Diagonally preconditioned conjugate gradients on the free links.
+// Bound total products across all active-set changes, not per change.
+fn large_branch(
+    path: &[usize],
+    joints: &[MechanicalConstraintSpec],
+    rows: &[Row],
+    work: &mut [Equation],
+    storage: &mut BranchStorage,
+    velocity: bool,
+) -> bool {
+    storage.vectors.resize(path.len(), [0.; 3]);
+    let mut budget = 160;
+    for _ in 0..24 {
+        for (eq, x) in work.iter().zip(&mut storage.vectors) {
+            x[0] = eq.value;
+        }
+        product(path, joints, rows, storage, velocity);
+        let mut norm = 0.;
+        for (eq, x) in work.iter().zip(&mut storage.vectors) {
+            x[2] = if eq.active { eq.rhs - x[1] } else { 0. };
+            x[0] = x[2] / eq.diagonal;
+            norm += x[2] * x[0];
+        }
+        let tolerance = 1e-22 * norm.max(1.);
+        while norm > tolerance {
+            if budget == 0 {
+                return false;
+            }
+            budget -= 1;
+            product(path, joints, rows, storage, velocity);
+            let curvature = storage.vectors.iter().map(|x| x[0] * x[1]).sum::<f64>();
+            if curvature <= 0. || !curvature.is_finite() {
+                return false;
+            }
+            let step = norm / curvature;
+            let mut next = 0.;
+            for (eq, x) in work.iter_mut().zip(&mut storage.vectors) {
+                if !eq.active {
+                    continue;
+                }
+                eq.value += step * x[0];
+                x[2] -= step * x[1];
+                next += x[2] * x[2] / eq.diagonal;
+            }
+            if !next.is_finite() {
+                return false;
+            }
+            for (eq, x) in work.iter().zip(&mut storage.vectors) {
+                x[0] = x[2] / eq.diagonal + (next / norm) * x[0];
+            }
+            norm = next;
+        }
+        let mut changed = false;
+        for eq in work.iter_mut().filter(|e| e.active) {
+            if eq.value < eq.lower || eq.value > eq.upper {
+                eq.value = eq.value.clamp(eq.lower, eq.upper);
+                eq.active = false;
+                changed = true;
+            }
+        }
+        if changed {
+            continue;
+        }
+        for (eq, x) in work.iter().zip(&mut storage.vectors) {
+            x[0] = eq.value;
+        }
+        product(path, joints, rows, storage, velocity);
+        for (eq, x) in work.iter_mut().zip(&storage.vectors) {
+            eq.pivot = eq.rhs - x[1];
+            if !eq.pivot.is_finite() {
+                return false;
+            }
+            if eq.active {
+                if eq.pivot.abs() > 1e-7 * eq.rhs.abs().max(1.) {
+                    return false;
+                }
+            } else if eq.lower != eq.upper
+                && ((eq.value == eq.lower && eq.pivot > 1e-10)
+                    || (eq.value == eq.upper && eq.pivot < -1e-10))
+            {
+                eq.active = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return true;
+        }
+    }
+    false
+}
+
 // Branched graphs have nonzero entries beyond the neighboring diagonals.
 // Factor the free rows, subtracting the known reactions of clamped rows.
 fn solve_branch(
@@ -110,10 +247,14 @@ fn solve_branch(
     joints: &[MechanicalConstraintSpec],
     rows: &[Row],
     work: &mut [Equation],
-    storage: &mut Vec<f64>,
+    storage: &mut BranchStorage,
     velocity: bool,
 ) -> bool {
     let n = path.len();
+    if n > 48 {
+        return large_branch(path, joints, rows, work, storage, velocity);
+    }
+    let storage = &mut storage.dense;
     storage.resize(2 * n * n, 0.);
     let (mass, factor) = storage.split_at_mut(n * n);
     for i in 0..n {
@@ -308,14 +449,11 @@ impl Chains {
                         stack.extend(ends(&joints[i]).into_iter().flatten());
                     }
                 }
-                if group.len() <= 48 {
-                    result.drives |= group.iter().any(|&i| motor(&joints[i]).is_some());
-                    result.branches.push(group);
-                } else {
-                    for i in group {
-                        seen[i] = false;
-                    }
+                if group.len() > 48 {
+                    result.matrix.motion.resize(bodies.len(), [[0.; 3]; 2]);
                 }
+                result.drives |= group.iter().any(|&i| motor(&joints[i]).is_some());
+                result.branches.push(group);
             }
         }
         for &i in linked {
@@ -474,7 +612,7 @@ impl Chains {
         readings: &mut loads::Readings,
         h: f64,
         drive: bool,
-        mut matrix: Option<&mut Vec<f64>>,
+        mut matrix: Option<&mut BranchStorage>,
     ) -> bool {
         rows.clear();
         let mut previous = [None; 2];
