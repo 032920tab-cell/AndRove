@@ -438,14 +438,18 @@ do
     joint.Enabled = false
     joint.Transform = CFrame.new(0,2,0)
     runService.Heartbeat:Wait()
-    check(newPart.CFrame == oldPose + Vector3.yAxis - Vector3.zAxis, "disabled constraint holds position")
+    local released = newPart.Position - (oldPose.Position + Vector3.yAxis - Vector3.zAxis)
+    check(released.X == 0 and released.Z == 0 and released.Y <= 0 and newPart.AssemblyLinearVelocity.Y < 0,
+        "disabled constraint releases the limb to gravity instead of driving it upward")
     joint.Enabled = true
     runService.Heartbeat:Wait()
     check(newPart.CFrame == oldPose + Vector3.yAxis * 3 - Vector3.zAxis, "re-enabled constraint catches up")
     joint.IsKinematic = false
     joint.Transform = CFrame.new(0,3,0)
     runService.Heartbeat:Wait()
-    check(newPart.CFrame == oldPose + Vector3.yAxis * 3 - Vector3.zAxis, "force-based joint does not snap")
+    local rise = newPart.Position.Y - (oldPose.Position.Y + 3)
+    check(rise >= 0 and rise < 1 and newPart.AssemblyLinearVelocity.Y > 0,
+        "force-based joint accelerates toward its target without snapping")
     joint.IsKinematic = true
     runService.Heartbeat:Wait()
     check(newPart.CFrame == oldPose + Vector3.yAxis * 4 - Vector3.zAxis, "returning to kinematic mode applies latest target")
