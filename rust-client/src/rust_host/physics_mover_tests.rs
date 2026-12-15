@@ -4782,6 +4782,43 @@ fn opposing_legacy_velocity_drives_cancel_in_either_order() {
 }
 
 #[test]
+fn stiff_position_damping_balances_drives_with_and_without_force_limits() {
+    run(r#"
+        for _,reverse in {true,false} do
+            local m = reverse and linear()
+            local servo = Instance.new("BodyPosition",p)
+            servo.P,servo.D = 0,100000
+            servo.MaxForce = v(300000,0,0)
+            if not reverse then m = linear() end
+            m.VectorVelocity = v(2,0,0)
+            p.AssemblyLinearVelocity = Vector3.zero
+            step()
+            near(p.AssemblyLinearVelocity,v(2,0,0))
+            near(servo:GetLastForce(),v(-200000,0,0))
+            near(m:GetDebugAppliedForce(0),v(200960,0,0))
+            m.ForceLimitsEnabled = true
+            m.MaxForce = 100480
+            p.AssemblyLinearVelocity = Vector3.zero
+            step()
+            near(p.AssemblyLinearVelocity,v(1,0,0))
+            near(servo:GetLastForce(),v(-100000,0,0))
+            near(m:GetDebugAppliedForce(0),v(100480,0,0))
+            m.ForceLimitMode = Enum.ForceLimitMode.PerAxis
+            m.MaxAxesForce = v(100480,300000,0)
+            m.VectorVelocity = v(2,-2,0)
+            servo.MaxForce = v(300000,300000,0)
+            p.AssemblyLinearVelocity = Vector3.zero
+            step()
+            near(p.AssemblyLinearVelocity,v(1,-2,0))
+            near(servo:GetLastForce(),v(-100000,200000,0))
+            near(m:GetDebugAppliedForce(0),v(100480,-200960,0))
+            m:Destroy()
+            servo:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn legacy_position_reports_the_force_balanced_by_a_modern_drive() {
     run(r#"
         for _,reverse in {false,true} do

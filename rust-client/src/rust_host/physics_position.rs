@@ -35,6 +35,28 @@ impl Servo {
         add3(body.lin_vel, scale3(impulse, 1. / body.mass))
     }
 
+    fn request(&self, body: &SimulatedAssembly, velocity: [f64; 3], h: f64) -> [f64; 3] {
+        let arm = sub3(
+            mul_mat_vec(&body.rot, self.offset),
+            sub3(body.center(), body.pos),
+        );
+        let speed = add3(velocity, cross3(body.ang_vel, arm));
+        sub3(scale3(self.error(body), self.p), scale3(speed, self.d + self.p * h))
+    }
+
+    pub(super) fn at_speed(
+        &self,
+        body: &SimulatedAssembly,
+        velocity: [f64; 3],
+        h: f64,
+    ) -> [f64; 3] {
+        let request = self.request(body, velocity, h);
+        std::array::from_fn(|i| {
+            let limit = self.limits[i].max(0.);
+            request[i].clamp(-limit, limit) * h
+        })
+    }
+
     pub(super) fn project(
         &self,
         body: &SimulatedAssembly,
@@ -44,13 +66,8 @@ impl Servo {
     ) -> [f64; 3] {
         // Implicit spring/damper, including gravity and external impulses.
         // Measure the parent part's position even when it isn't the root.
-        let arm = sub3(
-            mul_mat_vec(&body.rot, self.offset),
-            sub3(body.center(), body.pos),
-        );
-        let speed = add3(body.lin_vel, cross3(body.ang_vel, arm));
         let damping = self.d + self.p * h;
-        let request = sub3(scale3(self.error(body), self.p), scale3(speed, damping));
+        let request = self.request(body, body.lin_vel, h);
         let factor = body.mass / (body.mass + damping * h);
         // Speed already includes the previous impulse, so solve only for
         // the difference from the force requested at this speed.

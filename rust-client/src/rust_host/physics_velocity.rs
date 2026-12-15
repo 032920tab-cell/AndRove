@@ -562,10 +562,14 @@ impl Coupled {
             let group = if angular { &mut spins } else { &mut linear };
             // Rows are ordered by body. With one fixed-reference speed
             // constraint and only local legacy motors, the final speed is
-            // known if the constraint has enough torque to maintain it.
-            if angular && !mixed && reference.is_none() && degree[i].legacy_spin + 1 == n
-                && bodies[i].movers[k].frame().is_some()
-            {
+            // known if the constraint can supply the required load.
+            let isolated = if angular {
+                degree[i].legacy_spin + 1 == n && bodies[i].movers[k].frame().is_some()
+            } else {
+                degree[i].count[1] == 0 && degree[i].servos + 1 == n
+                    && matches!(&bodies[i].movers[k], MoverSpec::LinearVelocity(d) if d.dimensions == 3)
+            };
+            if isolated && !mixed && reference.is_none() {
                 let start = group.rows.partition_point(|row| row.body < i);
                 group.isolated.push(start..start + n);
             }
@@ -729,6 +733,45 @@ impl Coupled {
         }
     }
 
+    // Start stiff position servos at the commanded speed. Starting from
+    // zero impulse can spend the entire iteration budget rebuilding two
+    // large opposing loads even when the net acceleration is tiny.
+    fn seed_linear(&mut self, bodies: &mut [SimulatedAssembly], h: f64) {
+        for range in &self.isolated {
+            let rows = &mut self.rows[range.clone()];
+            let body = &mut bodies[rows[0].body];
+            let Some((index, drive)) = rows.iter().enumerate().find_map(|(i, row)| {
+                match &body.movers[row.mover] {
+                    MoverSpec::LinearVelocity(d) => Some((i, d)),
+                    _ => None,
+                }
+            }) else { continue };
+            let basis = rows[index].basis;
+            let target = add3(mul_mat_vec(&basis, drive.target), drive.frame.support_velocity());
+            let mut required = scale3(sub3(target, body.lin_vel), body.mass);
+            for row in rows.iter_mut() {
+                if let MoverSpec::BodyPosition(s) = &body.movers[row.mover] {
+                    row.impulse = s.at_speed(body, target, h);
+                    required = sub3(required, row.impulse);
+                }
+            }
+            let limited = match drive.limit {
+                Limit::Magnitude(max) => align::cap(required, max * h),
+                Limit::Axes(limits) => {
+                    let local = mul_mat_vec(&transpose_mat(&basis), required);
+                    let bounded = std::array::from_fn(|i| {
+                        local[i].clamp(-limits[i] * h, limits[i] * h)
+                    });
+                    mul_mat_vec(&basis, bounded)
+                }
+            };
+            // Retain the balanced load on unconstrained axes. Only the
+            // missing impulse changes the velocity from its target.
+            body.lin_vel = add3(target, scale3(sub3(limited, required), 1. / body.mass));
+            rows[index].impulse = limited;
+        }
+    }
+
     fn apply(
         &mut self,
         spins: &mut Self,
@@ -751,6 +794,7 @@ impl Coupled {
             }
             row.impulse = [0.; 3];
         }
+        self.seed_linear(bodies, h);
         // Jacobi updates use the same velocity snapshot for every drive.
         // Project the accumulated impulse, not the increment. A capped
         // drive can saturate while another takes the remaining load.
