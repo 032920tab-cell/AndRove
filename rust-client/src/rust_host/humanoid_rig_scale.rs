@@ -125,6 +125,7 @@ impl Scales {
 pub(super) struct Plan {
     originals: Vec<(String, &'static str, Vec3)>,
     sizes: Vec<(String, Vec3)>,
+    pub(super) leg_delta: f64,
 }
 
 impl Plan {
@@ -168,6 +169,9 @@ impl Plan {
             return Ok(plan);
         }
         let scales = Scales::read(ctx, h)?;
+        // Use the same leg as avatar.luau, but retain any authored height offset.
+        // Only members connected to the root participate in automatic scaling.
+        let mut leg = [None; 3];
         for i in members {
             let part = &mut parts[i];
             let Some(factor) = scales.factor(ctx, part) else {
@@ -175,6 +179,12 @@ impl Plan {
             };
             let old = read_part_size(ctx, &part.id)?;
             let size = plan.scaled(ctx, &part.id, "OriginalSize", old, factor)?;
+            match part.name.as_str() {
+                "LeftUpperLeg" => leg[0] = Some(size[1] - old[1]),
+                "LeftLowerLeg" => leg[1] = Some(size[1] - old[1]),
+                "LeftFoot" => leg[2] = Some(size[1] - old[1]),
+                _ => {}
+            }
             if size != old {
                 plan.sizes.push((part.id.clone(), size));
             }
@@ -205,6 +215,9 @@ impl Plan {
                     };
                 }
             }
+        }
+        if let [Some(upper), Some(lower), Some(foot)] = leg {
+            plan.leg_delta = upper + lower + foot;
         }
         Ok(plan)
     }

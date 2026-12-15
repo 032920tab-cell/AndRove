@@ -634,7 +634,13 @@ fn rebuild(
         });
     }
     let changes = world::apply_pose_batch(ctx, writes, false)?;
+    let leg_delta = scale.leg_delta;
     scale.publish(lua, ctx)?;
+    if scale_only && leg_delta != 0.0 {
+        if let Some(height) = world::get_property(ctx, humanoid, "HipHeight")?.as_f64() {
+            put(lua, ctx, humanoid, "HipHeight", json!(height + leg_delta))?;
+        }
+    }
     if let Some(s) = swap {
         world::set_property(lua, ctx, &s.new, "Parent", json!({"$ref":model}))?;
         if s.primary {

@@ -114,7 +114,11 @@ fn scale_values_resize_existing_r15_without_explicit_rebuild() {
         local headSize=head.Size
         local color=Color3.new(0.25,0.5,0.75)
         head.Color=color
+        local standing=h.HipHeight
+        assert(standing>0)
         h.BodyHeightScale.Value=2
+        assert(math.abs(h.HipHeight-standing*2)<0.0001,"standing height "..h.HipHeight)
+        h.HipHeight+=0.25
         assert(torso.Size.Y==size.Y*2,"height "..torso.Size.Y)
         h.BodyWidthScale.Value=1.5
         h.BodyDepthScale.Value=0.5
@@ -125,7 +129,9 @@ fn scale_values_resize_existing_r15_without_explicit_rebuild() {
         h.AutomaticScalingEnabled=false
         h.BodyHeightScale.Value=1
         assert(torso.Size.Y==size.Y*2)
+        assert(math.abs(h.HipHeight-standing*2-0.25)<0.0001)
         h.AutomaticScalingEnabled=true
+        assert(math.abs(h.HipHeight-standing-0.25)<0.0001)
         assert(torso.Size.Y==size.Y)
         h.BodyWidthScale.Value=1
         h.BodyDepthScale.Value=1
@@ -137,9 +143,12 @@ fn scale_values_resize_existing_r15_without_explicit_rebuild() {
         assert(normal~=size and torso.Size~=normal)
         h.BodyTypeScale.Value=0
         assert(torso.Size==size)
+        assert(math.abs(h.HipHeight-standing-0.25)<0.0001)
+        rig.LeftFoot.LeftAnkle:Destroy()
         local before=rig.LeftHand.Size
         rig.LeftHand.LeftWrist:Destroy()
         h.BodyHeightScale.Value=1.5
+        assert(math.abs(h.HipHeight-standing-0.25)<0.0001)
         assert(not rig.LeftHand:FindFirstChild("LeftWrist") and rig.LeftHand.Size==before)
     "#).exec().unwrap();
 }
