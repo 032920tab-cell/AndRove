@@ -1556,6 +1556,70 @@ fn tall_box_tips_about_the_loaded_edge_only_after_traction_exceeds_support() {
 }
 
 #[test]
+fn tripod_keeps_individual_ball_restitution_and_order_independent_pitch() {
+    run(r#"
+        for _,order in {{1,2,3},{3,2,1}} do
+            local box=body(0)
+            box.Size=v(8,2,8)
+            box.CanCollide=true
+            box.Position+=v(0,.125,0)
+            box.AssemblyLinearVelocity=v(0,-15,0)
+            local points={v(-2,48,-2),v(2,48,-2),v(0,48,3)}
+            local supports={}
+            for _,i in order do
+                local part=body(0)
+                part.Shape=Enum.PartType.Ball
+                part.Position=points[i]
+                part.CanCollide,part.Anchored=true,true
+                part.CustomPhysicalProperties=PhysicalProperties.new(1,0,if i==3 then 1 else 0)
+                table.insert(supports,part)
+            end
+            workspace:StepPhysics(1/60,{box})
+            -- Equal elasticity weights give speeds 0 at z=-2 and 7.5 at z=3.
+            -- v_y(z) = v_y(0) - omega_x*z.
+            near(box.AssemblyLinearVelocity,v(0,3,0),"tripod rebound")
+            near(box.AssemblyAngularVelocity,v(-1.5,0,0),"tripod pitch")
+            box:Destroy()
+            for _,part in supports do part:Destroy() end
+        end
+    "#)
+}
+
+#[test]
+fn tripod_of_ball_contacts_balances_a_box_and_returns_a_flat_rebound() {
+    run(r#"
+        for _,reverse in {false,true} do
+            for _,impact in {false,true} do
+                local box=body(0)
+                box.Size=v(8,2,8)
+                box.CanCollide=true
+                local props=PhysicalProperties.new(1,0,if impact then .5 else 0)
+                box.CustomPhysicalProperties=props
+                local supports={}
+                for _,pos in {v(-2,48,-2),v(2,48,-2),v(0,48,3)} do
+                    local part=body(0)
+                    part.Position=if reverse then v(pos.X,pos.Y,-pos.Z) else pos
+                    part.Shape=Enum.PartType.Ball
+                    part.CanCollide,part.Anchored=true,true
+                    part.CustomPhysicalProperties=props
+                    table.insert(supports,part)
+                end
+                workspace.Gravity=if impact then 0 else 120
+                if impact then
+                    box.Position+=v(0,.125,0)
+                    box.AssemblyLinearVelocity=v(0,-15,0)
+                end
+                workspace:StepPhysics(1/60,{box})
+                near(box.AssemblyLinearVelocity,v(0,if impact then 7.5 else 0,0),"tripod lift")
+                near(box.AssemblyAngularVelocity,Vector3.zero,"tripod tilt")
+                box:Destroy()
+                for _,part in supports do part:Destroy() end
+            end
+        end
+    "#)
+}
+
+#[test]
 fn tilted_roller_and_platform_share_one_rebound_plane() {
     run(r#"
         for _,rot in {CFrame.Angles(.31,.45,.76),CFrame.Angles(0,.8,1.1)} do

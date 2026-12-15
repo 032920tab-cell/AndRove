@@ -1644,11 +1644,11 @@ pub(super) fn advance(
                 else {
                     continue;
                 };
-                let tolerance = if selected.is_some_and(|(_, other, _)| {
-                    (other.area > 0. || other.length > 1e-7)
-                        && (face.area > 0. || face.length > 1e-7)
+                let coplanar = selected.is_some_and(|(_, other, previous_depth)| {
+                    (depth - previous_depth).abs() <= margin
                         && dot3(normalize3(other.normal), normalize3(face.normal)) > 1. - 1e-12
-                }) { margin } else { 1e-7 };
+                });
+                let tolerance = if coplanar { margin } else { 1e-7 };
                 if d > best + tolerance {
                     continue;
                 }
@@ -1672,7 +1672,8 @@ pub(super) fn advance(
                     let mixed = ((patch.area > 0. && face.length > 1e-7)
                         || (face.area > 0. && patch.length > 1e-7))
                         && dot3(normalize3(patch.normal), normalize3(face.normal)) > 1. - 1e-8;
-                    if !closer && (mixed || patch.merge_support(face)) {
+                    let points = !ball && coplanar && (point_contact(face) || point_contact(patch));
+                    if !closer && (points || mixed || patch.merge_support(face)) {
                         ties.push((ordinal, index, face));
                         best = best.min(d);
                         continue;
@@ -2473,8 +2474,12 @@ fn transfer_twist(
     (next, delta.abs() * inverse)
 }
 
-// Resolve relative tilt across the supported segment or clipped end cap.
-fn cylinder_patch_impulse(
+fn point_contact(face: summaries::Face) -> bool {
+    face.area <= 0. && face.length <= 1e-7
+}
+
+// Resolve relative tilt across point, segment and clipped face contacts.
+fn support_patch_impulse(
     ctx: &world::WorldRef, body: &mut SimulatedAssembly, colliders: Colliders<'_>,
     surfaces: &[SurfaceProps], first: Patch, ties: &[Patch],
 ) -> Option<f64> {
@@ -2486,7 +2491,9 @@ fn cylinder_patch_impulse(
     let member = |ordinal: usize| if body.compound() { members.get(ordinal).copied() } else { Some(0) };
     let piece = precise::piece(body, member(first.0)?);
     let cap = first.2.area > 0.;
-    let mixed = ties.iter().any(|(_, _, face)| (face.area > 0.) != cap);
+    let mixed = ties.iter().any(|(_, _, face)| {
+        (face.area > 0.) != cap || point_contact(*face) || point_contact(first.2)
+    });
     let seed = if cap || mixed {
         if n[0].abs() < 0.8 { [1.,0.,0.] } else { [0.,0.,1.] }
     } else {
@@ -2529,7 +2536,6 @@ fn cylinder_patch_impulse(
     let mut contacts = Vec::new();
     let mut restitution = 0_f64;
     for &(ordinal, index, face) in std::iter::once(&first).chain(ties) {
-        if face.area <= 0. && face.length <= 1e-7 { return None; }
         let col = colliders.get(index);
         let motion = summaries::Motion::fixed(ctx, col);
         if ties.is_empty() && !resolve_rim && !tilting(motion.angular) {
@@ -2556,7 +2562,9 @@ fn cylinder_patch_impulse(
         };
         // A fixed drum has the same clipped contact boundary as a free
         // drum. Its angular velocity varies the target across that boundary.
-        if offset_cap && col.shape & precise::MESH == 0 {
+        if point_contact(face) {
+            add(face.point);
+        } else if offset_cap && col.shape & precise::MESH == 0 {
             let tile = precise::posed(ctx, &col.id, col.shape, col.bounds)?;
             let (drum, other) = if part.shape == 2 { (&part, &tile) }
                 else if tile.shape == 2 { (&tile, &part) } else { return None };
@@ -2642,13 +2650,16 @@ pub(super) fn fixed_impulse(
     first: Patch,
     ties: &[Patch],
 ) -> f64 {
-    if (first.2.length > 1e-7 || first.2.area > 0.)
+    let shared_points = !ties.is_empty() && !body.free_ball()
+        && (point_contact(first.2) || ties.iter().any(|&(_, _, face)| point_contact(face)));
+    let cylinder = !point_contact(first.2)
         && (body.shape == 2 || colliders.get(first.1).shape & 7 == 2
             || body.members.iter().any(|m| m.can_collide && m.shape == 2)
-            || ties.iter().any(|&(_, i, _)| colliders.get(i).shape & 7 == 2))
+            || ties.iter().any(|&(_, i, _)| colliders.get(i).shape & 7 == 2));
+    if (shared_points || cylinder)
         && !body.horizontal_drive && body.local_mesh.is_none() && body.humanoid_id.is_none()
     {
-        if let Some(e) = cylinder_patch_impulse(ctx, body, colliders, surfaces, first, ties) {
+        if let Some(e) = support_patch_impulse(ctx, body, colliders, surfaces, first, ties) {
             return e;
         }
     }
