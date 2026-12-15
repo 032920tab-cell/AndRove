@@ -32,6 +32,31 @@ pub(super) fn award_millis(value: &serde_json::Value) -> Option<i64> {
     (0..=MAX_MS).contains(&ms).then_some(ms)
 }
 
+pub(super) fn translation_time(seconds:f64, spec:&str, locale:&str)->Result<String> {
+    let seconds=seconds.trunc() as i64;
+    if !(MIN_MS/1000..=MAX_MS/1000).contains(&seconds) {
+        return Err(error("Translation timestamp out of range"));
+    }
+    let utc=seconds*US;
+    let local=spec.starts_with("short");
+    let us=if local {local_of(utc)}else{utc};
+    let (year,month,day,hour,minute,second,millisecond)=us_parts(us)?;
+    let fmt:&[u8]=match spec {
+        "datetime"=>b"YYYY-MM-DD HH:mm:ss",
+        "iso8601"=>b"YYYY-MM-DD[T]HH:mm:ss[Z]",
+        "shortdate"=>b"l",
+        "shorttime"=>b"LT",
+        _=>b"l LT",
+    };
+    let parts=crate::engine_datetime::DateTimeParts {
+        year,month,day,hour,minute,second,millisecond,
+        offset_seconds:((us-utc).div_euclid(US)) as i32,
+    };
+    let result=crate::engine_datetime::format_roblox(parts,fmt,locale.as_bytes())
+        .map_err(|_|error("Invalid translation date"))?;
+    String::from_utf8(result).map_err(mlua::Error::external)
+}
+
 pub(super) fn from_millis(lua: &Lua, ms: i64) -> Result<Value> {
     Ok(Value::UserData(lua.create_userdata(DateTimeValue::from_millis(ms))?))
 }

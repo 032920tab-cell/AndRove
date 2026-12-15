@@ -2142,37 +2142,25 @@ fn localized_value(ctx: &WorldRef, table: &str, entry: &Json, locale: &str) -> O
         .or(source)
 }
 
-/// FormatByKey's `{name}` and `{1}` placeholders.
-fn fill_placeholders(template: &str, args: &Json) -> String {
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(open) = rest.find('{') {
-        out.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        let Some(close) = after.find('}') else {
-            out.push_str(&rest[open..]);
-            return out;
-        };
-        let name = &after[..close];
-        let value = match args {
-            Json::Object(map) => map.get(name).cloned(),
-            Json::Array(list) => name.parse::<usize>().ok().and_then(|i| list.get(i.wrapping_sub(1)).cloned()),
-            _ => None,
-        };
-        match value {
-            Some(Json::String(t)) => out.push_str(&t),
-            Some(v) if !v.is_null() => out.push_str(&v.to_string()),
-            _ => { out.push('{'); out.push_str(name); out.push('}'); }
-        }
-        rest = &after[close + 1..];
-    }
-    out.push_str(rest);
-    out
-}
+#[path = "localization_format.rs"]
+mod localization_format;
 
-/// LocalizationService + Translator. Without downloaded translations every
-/// Translate/FormatByKey passes the source text straight through, which is
-/// what the engine does when no localization table matches.
+fn translate_source(lua: &Lua, ctx: &WorldRef, id: &str, locale: &str, source: &str, path: Option<&str>) -> Option<String> {
+    for table in translator_tables(ctx, id) {
+        let mut best = None;
+        let mut result = None;
+        for entry in localization_entries(ctx, &table) {
+            if entry["Source"].as_str() != Some(source) { continue; }
+            let context = entry["Context"].as_str().unwrap_or_default();
+            if locale_data::applies(context, path) && best.is_none_or(|n| context.len() > n) {
+                result = localized_value(ctx, &table, &entry, locale);
+                best = Some(context.len());
+            }
+        }
+        if result.is_some() { return result; }
+    }
+    locale_data::translation(lua, ctx, id, locale, "source", source, path)
+}
 fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     let class = ctx
         .borrow()
@@ -2229,22 +2217,7 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
             let locale = translator_locale(ctx, id);
             let path = values.first().and_then(|v| world::instance_id_in(v, ctx))
                 .map(|instance| world::instance_full_name(&ctx.borrow(), &instance)).transpose()?;
-            let mut result = None;
-            let mut best = None;
-            for table in translator_tables(ctx, id) {
-                for entry in localization_entries(ctx, &table) {
-                    if entry["Source"].as_str() != Some(&source) { continue; }
-                    let context = entry["Context"].as_str().unwrap_or_default();
-                    if locale_data::applies(context, path.as_deref()) && best.is_none_or(|n| context.len() > n) {
-                        result = localized_value(ctx, &table, &entry, &locale);
-                        best = Some(context.len());
-                    }
-                }
-                if result.is_some() { break; }
-            }
-            if result.is_none() {
-                result = locale_data::translation(lua, ctx, id, &locale, "source", &source, path.as_deref());
-            }
+            let result = translate_source(lua, ctx, id, &locale, &source, path.as_deref());
             out.push_back(Value::String(lua.create_string(result.unwrap_or(source))?));
         }
         ("Translator", "FormatByKey") => {
@@ -2269,11 +2242,11 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
             let Some(template) = template.or_else(|| locale_data::translation(lua, ctx, id, &locale, "key", &key, None)) else {
                 return Err(mlua::Error::RuntimeError(format!("Key {key} not found for locale {locale}")));
             };
-            let args = match values.get(1) {
-                Some(v @ Value::Table(_)) => values::to_json(lua, v)?,
-                _ => Json::Null,
-            };
-            out.push_back(Value::String(lua.create_string(fill_placeholders(&template, &args))?));
+            let args = values.get(1).and_then(Value::as_table);
+            let formatted = localization_format::fill(lua, &template, args, &locale, |source| {
+                translate_source(lua, ctx, id, &locale, source, None).unwrap_or_else(|| source.to_owned())
+            })?;
+            out.push_back(Value::String(lua.create_string(formatted)?));
         }
         ("LocalizationService", "GetTranslatorForLocaleAsync") => {
             let locale = values.first().map(|v| match v {

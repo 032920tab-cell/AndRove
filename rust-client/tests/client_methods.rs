@@ -422,6 +422,40 @@ fn arrival_waits_for_load_and_never_replays_or_fires_on_normal_join() {
 }
 
 #[test]
+fn translator_formats_typed_parameters_and_rejects_missing_values() {
+    let mut vm=Runtime::new(snapshot(),32).unwrap();
+    run(&mut vm,r#"
+        local t=Instance.new("LocalizationTable")
+        t:SetEntries({
+            {Key="cost",Source="${1:num} cash and {2:int} jewels",Values={es="${1:num} dinero y {2:int} joyas"}},
+            {Key="race",Source="{seconds:fixed} seconds",Values={es="{seconds:fixed} segundos"}},
+            {Key="hex",Source="{1:hex} {1:HEX} {2:hex}"},
+            {Key="date",Source="{1:datetime} {1:iso8601}"},
+            {Key="short",Source="{1:shortdate} {1:shorttime} / {1:shortdatetime}"},
+            {Key="home",Source="From {place:translate}",Values={es="De {place:translate}"}},
+            {Source="Brazil",Values={es="Brasil"}},
+            {Key="plain",Source="{name} scored {n}"}
+        })
+        local en,es=t:GetTranslator("en-us"),t:GetTranslator("es")
+        assert(es:FormatByKey("cost",{2500.5,99.8})=="$2.500,50 dinero y 100 joyas")
+        assert(en:FormatByKey("cost",{-2500.5,99.8})=="$-2,500.50 cash and 100 jewels")
+        assert(es:FormatByKey("race",{seconds=75.202844})=="75,20 segundos")
+        assert(en:FormatByKey("hex",{1023,-1})=="3ff 3FF ffffffffffffffff")
+        assert(en:FormatByKey("date",{0})=="1970-01-01 00:00:00 1970-01-01T00:00:00Z")
+        local date=DateTime.fromUnixTimestamp(0)
+        local dt=date:FormatLocalTime("l LT","en-us")
+        assert(en:FormatByKey("short",{0})==dt.." / "..dt)
+        assert(es:FormatByKey("home",{place="Brazil"})=="De Brasil")
+        assert(es:FormatByKey("home",{place="Mars"})=="De Mars")
+        assert(en:FormatByKey("plain",{name="{n}",n=7})=="{n} scored 7")
+        assert(not pcall(en.FormatByKey,en,"plain",{name="Bob"}))
+        assert(not pcall(en.FormatByKey,en,"cost",{["1"]=3,["2"]=5}))
+        assert(not pcall(en.FormatByKey,en,"race",{seconds="bad"}))
+        assert(not pcall(en.FormatByKey,en,"hex"))
+    "#);
+}
+
+#[test]
 fn localization_table_search_orders_gui_service_and_loaded_host_entries() {
     let data=json!({"localizationEntries":{"12":[
         {"Key":"hello","Source":"Welcome","Values":{"FR-FR":"Bienvenue {name}"},"Private":"omit"}
