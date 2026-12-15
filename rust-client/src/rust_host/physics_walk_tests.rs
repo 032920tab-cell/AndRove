@@ -278,6 +278,36 @@ fn disabled_running_does_not_emit_a_rejected_entry_speed() {
 }
 
 #[test]
+fn moving_goal_checks_the_rotated_offset_not_the_chord() {
+    run(r#"
+        workspace.Gravity=0
+        local target=block(0,3,0,1,1,1)
+        target.CanCollide=false
+        target.CanTouch=false
+        target.Anchored=false
+        target.AssemblyAngularVelocity=v(0,60*math.pi,0)
+        h:MoveTo(v(10,3,0),target)
+        workspace:StepPhysics(1/60)
+        assert(h.MoveDirection.Magnitude>.9,"chord crossed but goal stayed ten studs away")
+    "#);
+}
+
+#[test]
+fn moving_goal_detects_mid_orbit_arrival_even_after_a_full_turn() {
+    run(r#"
+        workspace.Gravity=0
+        local target=block(0,3,10,1,1,1)
+        target.CanCollide=false
+        target.CanTouch=false
+        target.Anchored=false
+        target.AssemblyAngularVelocity=v(0,120*math.pi,0)
+        h:MoveTo(v(10,3,10),target)
+        workspace:StepPhysics(1/60)
+        assert(h.MoveDirection==Vector3.zero,tostring(h.MoveDirection))
+    "#);
+}
+
+#[test]
 fn moving_goal_steers_each_substep_like_individual_frames() {
     run(r#"
         workspace.Gravity=0

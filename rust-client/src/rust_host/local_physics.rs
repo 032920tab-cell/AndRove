@@ -3816,7 +3816,7 @@ fn run_simulation(
         let start = add3(body.pos, mul_mat_vec(&body.rot, offset));
         if let Some(walk) = &mut assemblies[walker].walk {
             walk.destination = None;
-            moving_goals.push((walker, target, offset, start));
+            moving_goals.push((walker, target, offset, start, Vec::new()));
         }
     }
     let mut bound_controllers = Vec::with_capacity(controllers.len());
@@ -3998,7 +3998,7 @@ fn run_simulation(
                 drive.apply(body, *member, h, gravity);
             }
         }
-        for &(walker, _, _, point) in &moving_goals {
+        for &(walker, _, _, point, _) in &moving_goals {
             let rider = &mut assemblies[walker];
             let Some(walk) = rider.walk.as_mut().filter(|w| w.outcome.is_none()) else { continue };
             let direction = walk.steer(sub3(point, rider.pos), h);
@@ -4071,6 +4071,11 @@ fn run_simulation(
                 |b| project_plane(mc, b));
         }
         flights.begin();
+        for (_, target, offset, _, arc) in &mut moving_goals {
+            let body = &mut assemblies[*target];
+            clamp_motion(body);
+            physics_walk::goal_arc(body, *offset, h, arc);
+        }
         for (index, asm) in assemblies.iter_mut().enumerate() {
             clamp_motion(asm);
             // A sphere's orientation does not affect its swept geometry.
@@ -4144,13 +4149,13 @@ fn run_simulation(
         pivots.solve(&mech_constraints, &mut assemblies, joint_loads, h, gravity);
         physics_socket::settle(&mech_constraints, &linked_stops, &mut assemblies, joint_loads, h);
         // Use both solved poses, independent of assembly writeback order.
-        for (walker, target, offset, previous) in &mut moving_goals {
+        for (walker, target, offset, previous, arc) in &mut moving_goals {
             let body = &assemblies[*target];
             let current = add3(body.pos, mul_mat_vec(&body.rot, *offset));
             let rider = &mut assemblies[*walker];
             if let Some(walk) = &mut rider.walk {
                 if walk.outcome.is_none() {
-                    walk.check_goal(sub3(*previous, rider.step_start), sub3(current, rider.pos));
+                    walk.check_moving_goal(sub3(*previous, rider.step_start), sub3(current, rider.pos), arc);
                     walk.moving_point = Some(current);
                 }
             }

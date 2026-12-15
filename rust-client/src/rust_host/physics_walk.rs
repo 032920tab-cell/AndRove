@@ -5,6 +5,44 @@ use super::*;
 use crate::collision_world::{Collider, CollisionWorld, ShapeKind};
 use crate::humanoid_motion::{self as motion, Dimensions, Input, Motion, Params};
 
+// Store just the curvature relative to the endpoint chord. The solved
+// endpoints include translation, support motion and positional corrections.
+pub(super) fn goal_arc(body: &SimulatedAssembly, offset: [f64; 3], h: f64, arc: &mut Vec<[f64; 3]>) {
+    arc.clear();
+    let arm = sub3(offset, body.inertia.as_ref().map_or([0.; 3], |m| m.center));
+    let speed = len3(body.ang_vel);
+    if speed <= 1e-8 || arm == [0.; 3] {
+        return;
+    }
+    let spin = physics_angular::FreeSpin::new(body, speed);
+    let start = mul_mat_vec(&body.rot, arm);
+    let axis = scale3(body.ang_vel, 1. / speed);
+    // The chord error is bounded by max acceleration * dt² / 8.
+    let acceleration = spin.as_ref().map_or_else(
+        || speed * speed * len3(cross3(axis, start)),
+        |s| {
+            let (rate, change) = s.angular_bounds();
+            (rate * rate + change) * len3(arm)
+        },
+    );
+    let count = ((h * (acceleration / (8. * 0.005)).sqrt()).ceil() as usize).min(512);
+    if count < 2 {
+        return;
+    }
+    let mut cursor = physics_angular::SpinCursor::default();
+    for i in 1..=count {
+        let t = h * i as f64 / count as f64;
+        let point = spin.as_ref().and_then(|s| s.sample_from(t, &mut cursor))
+            .map_or_else(|| mul_mat_vec(&axis_angle_matrix(axis, speed * t), start),
+                |(rot, _)| mul_mat_vec(&rot, arm));
+        arc.push(sub3(point, start));
+    }
+    let chord = arc.pop().unwrap();
+    for (i, point) in arc.iter_mut().enumerate() {
+        *point = sub3(*point, scale3(chord, (i + 1) as f64 / count as f64));
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Nearby<'a> {
     pub(super) water: Option<&'a str>,
@@ -332,6 +370,20 @@ impl Walk {
             self.input.mover_velocity = Some(scale3([x, y, z], speed));
         }
         [direction[0], 0., direction[2]]
+    }
+
+    pub(super) fn check_moving_goal(&mut self, from: [f64; 3], to: [f64; 3], arc: &[[f64; 3]]) {
+        let mut last = from;
+        for (i, &bend) in arc.iter().enumerate() {
+            let t = (i + 1) as f64 / (arc.len() + 1) as f64;
+            let point = add3(add3(from, scale3(sub3(to, from), t)), bend);
+            self.check_goal(last, point);
+            if self.outcome.is_some() {
+                return;
+            }
+            last = point;
+        }
+        self.check_goal(last, to);
     }
 
     // Test closest approach in target-relative space. Wait for the
