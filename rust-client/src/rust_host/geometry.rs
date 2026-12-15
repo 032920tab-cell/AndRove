@@ -3332,16 +3332,24 @@ fn raycast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::Res
 
 pub(crate) struct SensorPose<'a> {
     pub id: &'a str,
+    pub owner: usize,
+    pub member: usize,
     pub pos: [f64; 3],
     pub rot: [f64; 9],
     pub radius: f64,
+}
+
+#[derive(Default)]
+pub(crate) struct SensorScene<'a> {
+    pub poses: Vec<SensorPose<'a>>,
+    pub displaced: std::collections::HashSet<&'a str, foldhash::fast::RandomState>,
 }
 
 /// Share filtering, collision groups and the geometry work budget across a
 /// sensor's full footprint or vertical ladder scan.
 pub(crate) fn sensor_rays<'a>(
     ctx: &'a WorldRef, root: &'a str, part: &str, length: f64,
-    moving: &'a [SensorPose<'a>],
+    moving: Option<(&'a SensorScene<'a>, usize)>,
 ) -> mlua::Result<impl FnMut([f64; 3], [f64; 3]) -> mlua::Result<Option<RayPick<i64>>> + 'a> {
     let mut exclude = super::joint_graph::Graph::build(ctx, super::joint_graph::Scope::Rigid)?
         .connected(part, true)?;
@@ -3356,19 +3364,18 @@ pub(crate) fn sensor_rays<'a>(
         ..Filter::default()
     };
     let groups = query_groups(&world, root)?;
-    let mut displaced = std::collections::HashSet::<_, foldhash::fast::RandomState>::default();
-    displaced.extend(moving.iter().map(|m| m.id));
     let mut work = 0;
     Ok(move |origin, direction| {
         let cf = CompiledFilter::new(&filter, Some(&groups))?;
         let mut hit = cast_ray_selected(ctx, &world, root, origin, direction, length.min(MAX_DISTANCE),
-            &cf, &mut work, |p| displaced.is_empty() || !displaced.contains(p.id.as_ref()))?;
-        if !moving.is_empty() && !cf.impossible {
+            &cf, &mut work, |p| moving.is_none_or(|(scene, _)| !scene.displaced.contains(p.id.as_ref())))?;
+        if let Some((scene, owner)) = moving.filter(|_| !cf.impossible) {
             // Map the ray into each moving part's original frame. This keeps
             // mesh, wedge, group and material tests identical to a world ray.
             let cache = world.ray_cache.borrow();
             let bounds = WorldAabb::from_ray(origin, direction, length.min(MAX_DISTANCE));
-            for pose in moving {
+            for pose in &scene.poses {
+                if pose.owner == owner { continue; }
                 if !bounds.overlaps_center_extents(pose.pos, [pose.radius; 3]) { continue; }
                 let Some(i) = cache.find(pose.id) else { continue };
                 let row = &cache.parts[i];

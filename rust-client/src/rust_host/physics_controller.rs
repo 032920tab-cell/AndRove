@@ -196,7 +196,40 @@ fn plane(v: V, n: V) -> V {
     sub3(v, scale3(n, dot3(v, n)))
 }
 
+// Membership and dimensions are fixed for this solve. Borrow IDs from the
+// world scan, not the assemblies, so the solver can mutate bodies between probes.
+pub(super) fn sensor_scene<'a>(
+    bodies: &[SimulatedAssembly],
+    lookup: &MemberLookup<'a>,
+) -> geometry::SensorScene<'a> {
+    let mut scene = geometry::SensorScene::default();
+    for (owner, body) in bodies.iter().enumerate() {
+        for (member, m) in body.parts().enumerate().filter(|(_, m)| m.can_collide) {
+            let (&id, _) = lookup.get_key_value(m.id).expect("indexed controller scene member");
+            scene.displaced.insert(id);
+            scene.poses.push(geometry::SensorPose {
+                id,
+                owner,
+                member,
+                pos: [0.; 3],
+                rot: IDENTITY_ROT,
+                radius: len3(m.half_size),
+            });
+        }
+    }
+    scene
+}
+
 impl Drive {
+    pub(super) fn needs_probe(&self) -> bool {
+        self.sensor.is_some()
+    }
+
+    pub(super) fn sample_poses(scene: &mut geometry::SensorScene<'_>, bodies: &[SimulatedAssembly]) {
+        for pose in &mut scene.poses {
+            (pose.pos, pose.rot) = Self::frame(&bodies[pose.owner], pose.member);
+        }
+    }
     fn frame(body: &SimulatedAssembly, member: usize) -> (V, [f64; 9]) {
         body.members.get(member).map_or((body.pos, body.rot), |m| {
             (
@@ -416,6 +449,7 @@ impl Drive {
         index: usize,
         bodies: &[SimulatedAssembly],
         lookup: &MemberLookup<'_>,
+        moving: &geometry::SensorScene<'_>,
     ) -> mlua::Result<()> {
         let Some((id, mount)) = &self.sensor else {
             return Ok(());
@@ -429,21 +463,7 @@ impl Drive {
             return Ok(());
         };
         let (p, rot) = Self::frame(b, member);
-        let mut moving = Vec::new();
-        for (other, body) in bodies.iter().enumerate() {
-            if index == other {
-                continue;
-            }
-            for m in body.parts().filter(|m| m.can_collide) {
-                moving.push(geometry::SensorPose {
-                    id: m.id,
-                    pos: add3(body.pos, mul_mat_vec(&body.rot, *m.rel_pos)),
-                    rot: mul_mat(&body.rot, m.rel_rot),
-                    radius: len3(m.half_size),
-                });
-            }
-        }
-        let Some((hit, position)) = part_sensor::probe_at(ctx, id, scene, mount, p, rot, &moving)?
+        let Some((hit, position)) = part_sensor::probe_at(ctx, id, scene, mount, p, rot, Some((moving, index)))?
         else {
             return Ok(());
         };
@@ -1289,6 +1309,50 @@ mod checks {
                 assert((p.Position-endPoint-tangent*.05).Magnitude<.004,tostring(p.Position))
             "#))
         }
+    }
+
+    #[test]
+    fn simultaneous_riders_sample_one_platform_before_controller_impulses() {
+        run(r#"
+            workspace.Gravity=0
+            local platform=Instance.new("Part",workspace)
+            platform.Size=v(30,2,20)
+            platform.Position=v(0,5,0)
+            local driver=Instance.new("ControllerManager",workspace)
+            driver.RootPart=platform
+            driver.FacingDirection=-Vector3.zAxis
+            driver.MovingDirection=Vector3.xAxis
+            local motor=Instance.new("AirController",driver)
+            motor.MoveMaxForce=platform.AssemblyMass*24
+            driver.ActiveController=motor
+            local second=Instance.new("Part",workspace)
+            second.Size=p.Size
+            local manager=Instance.new("ControllerManager",workspace)
+            manager.RootPart=second
+            manager.GroundSensor=Instance.new("ControllerPartSensor",second)
+            manager.GroundSensor.SearchDistance=5
+            manager.FacingDirection=-Vector3.zAxis
+            local ground=Instance.new("GroundController",manager)
+            ground.GroundOffset=3
+            manager.ActiveController=ground
+            m.ActiveController=g
+            m.MovingDirection=Vector3.zero
+            for i,body in {p,second} do
+                body.Position=v(0,9,6*i-9)
+                local foot=Instance.new("Part",workspace)
+                foot.Size=v(1,.25,1)
+                foot.Position=body.Position-v(0,1.5,0)
+                local weld=Instance.new("WeldConstraint",body)
+                weld.Part0,weld.Part1=body,foot
+            end
+            workspace:StepPhysics(.25)
+            assert(s.SensedPart==platform and manager.GroundSensor.SensedPart==platform)
+            assert(math.abs(platform.AssemblyLinearVelocity.X-6)<.01)
+            for _,body in {p,second} do
+                assert(math.abs(body.Position.Y-9)<.001,tostring(body.Position))
+                assert(math.abs(body.AssemblyLinearVelocity.X-5.6)<.01,tostring(body.AssemblyLinearVelocity))
+            end
+        "#)
     }
 
     #[test]

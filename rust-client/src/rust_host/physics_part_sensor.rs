@@ -76,7 +76,7 @@ fn probe(ctx: &world::WorldRef, id: &str) -> mlua::Result<Option<Hit>> {
     let Some((p, rot)) = read_part_frame(ctx, &part) else {
         return Ok(None);
     };
-    probe_at(ctx, id, &root, &part, p, rot, &[])
+    probe_at(ctx, id, &root, &part, p, rot, None)
 }
 
 pub(super) fn probe_at(
@@ -86,7 +86,7 @@ pub(super) fn probe_at(
     part: &str,
     p: Point,
     rot: [f64; 9],
-    moving: &[geometry::SensorPose<'_>],
+    moving: Option<(&geometry::SensorScene<'_>, usize)>,
 ) -> mlua::Result<Option<Hit>> {
     let reach = reach(ctx, id);
     if reach <= 0. {

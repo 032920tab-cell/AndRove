@@ -4033,6 +4033,8 @@ fn run_simulation(
         }
     }
     let substeps = regular_steps.max(boundaries.len());
+    let mut sensor_scene = (substeps > 1 && bound_controllers.iter().any(|(_, _, d)| d.needs_probe()))
+        .then(|| controller::sensor_scene(&assemblies, controller_lookup.as_ref().unwrap()));
     let mut elapsed = 0.;
     let mut pending_deadlines = deadlines.as_slice();
     let mut substep_contacts = BTreeSet::<(String, String)>::new();
@@ -4094,11 +4096,14 @@ fn run_simulation(
         if let Some(water) = &mut water {
             water.step(ctx, &mut assemblies, gravity, h);
         }
-        for (index, member, drive) in &mut bound_controllers {
-            if substep != 0 {
-                drive.refresh(ctx, world_root_id, *index, &assemblies,
-                    controller_lookup.as_ref().unwrap())?;
+        if let Some(scene) = sensor_scene.as_mut().filter(|_| substep != 0) {
+            let lookup = controller_lookup.as_ref().unwrap();
+            controller::Drive::sample_poses(scene, &assemblies);
+            for (index, _, drive) in &mut bound_controllers {
+                drive.refresh(ctx, world_root_id, *index, &assemblies, lookup, scene)?;
             }
+        }
+        for (index, member, drive) in &mut bound_controllers {
             if drive.active() {
                 let body = &mut assemblies[*index];
                 body.walk = None;
