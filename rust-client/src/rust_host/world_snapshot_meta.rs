@@ -32,6 +32,8 @@ pub struct SnapshotMeta {
     generation: u64,
     // Host media caches must ignore ordinary delta/sequence updates.
     client_api_revision: u64,
+    // Unlike the media revision, this includes non-media topic patches.
+    pub(crate) lookup_revision: u64,
     pub(crate) profile_index: Rc<crate::rust_host::client_data::ProfileIndex>,
 }
 
@@ -159,6 +161,7 @@ impl SnapshotMeta {
     pub(crate) fn invalidate_media(&mut self) {
         self.generation = next_generation();
         self.client_api_revision = self.generation;
+        self.lookup_revision = self.generation;
     }
 
     pub(crate) fn patch_client_data(&mut self, patch: JsonMap<String, Json>) {
@@ -271,6 +274,7 @@ impl SnapshotMeta {
         if key == CLIENT_API {
             self.profile_index = Rc::default();
             self.client_api_revision = self.generation;
+            self.lookup_revision = self.generation;
             return Rc::make_mut(&mut self.large).entry(key.to_owned()).or_insert(Json::Null);
         }
         if self.large.contains_key(key) {
@@ -284,6 +288,7 @@ impl SnapshotMeta {
         if key == CLIENT_API {
             self.profile_index = Rc::default();
             self.client_api_revision = self.generation;
+            self.lookup_revision = self.generation;
         }
         if key == SIGNATURES_KEY {
             let previous = self.signatures.take().map(|signatures| signatures.json().clone());
@@ -325,6 +330,7 @@ impl SnapshotMeta {
         if key == CLIENT_API {
             self.profile_index = Rc::default();
             self.client_api_revision = self.generation;
+            self.lookup_revision = self.generation;
         }
         if key == SIGNATURES_KEY {
             if let Some(signatures) = self.signatures.take() {
@@ -373,6 +379,7 @@ impl SnapshotMeta {
         }
         self.generation = other.generation;
         self.client_api_revision = other.client_api_revision;
+        self.lookup_revision = other.lookup_revision;
         self.profile_index = other.profile_index.clone();
         self.small.retain(|key, _| other.small.contains_key(key));
         for (key, value) in &other.small {

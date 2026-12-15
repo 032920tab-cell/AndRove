@@ -606,6 +606,44 @@ fn individual_user_lookups_respect_masks_and_pending_host_updates() -> Result<()
 }
 
 #[test]
+fn host_patch_completes_only_satisfied_lookups_before_public_reply() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::{Arc, Mutex};
+    struct Delayed(Arc<Mutex<()>>);
+    impl Fetch for Delayed {
+        fn fetch(&self, _: &Request) -> std::result::Result<serde_json::Value, String> {
+            let _guard = self.0.lock().unwrap();
+            Ok(json!({"data":[{"id":22,"name":"Public"}]}))
+        }
+    }
+    let (lua,w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    let gate = Arc::new(Mutex::new(()));
+    let guard = gate.lock().unwrap();
+    set_fetch(&lua, Arc::new(Delayed(gate.clone())));
+    lua.load(r#"
+        task.spawn(function() name=game.Players:GetNameFromUserIdAsync(21) end)
+        task.spawn(function() batch=game:GetService("UserService"):GetUserInfosByUserIdsAsync({21,22}) end)
+        task.spawn(function() avatar=game.Players:GetCharacterAppearanceInfoAsync(21) end)
+    "#).exec()?;
+    tick(&lua,&s);
+    lua.load("assert(not name and not batch and not avatar)").exec()?;
+    w.borrow_mut().snapshot.patch_client_data(serde_json::Map::from_iter([
+        ("userInfo".into(),json!({"21":{"Username":"Current"}})),
+        ("appearance".into(),json!({"21":{"assets":[],"playerAvatarType":"R6"}})),
+    ]));
+    for _ in 0..4 { tick(&lua,&s); }
+    lua.load("assert(name=='Current' and avatar.playerAvatarType=='R6' and not batch)").exec()?;
+    drop(guard);
+    for _ in 0..400 {
+        tick(&lua,&s);
+        if lua.load("return batch~=nil").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load("assert(#batch==2 and batch[1].Username=='Current' and batch[2].Username=='Public')").exec()
+}
+
+#[test]
 fn pending_profile_batch_tracks_roster_without_a_snapshot_patch() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::{Arc, Mutex};

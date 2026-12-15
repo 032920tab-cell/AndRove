@@ -120,6 +120,7 @@ fn fetch_request(fetch: &dyn Fetch, request: &Request) -> Result<Json, String> {
 mod lookup_cache;
 
 struct Pending {
+    revision: std::cell::Cell<u64>,
     request: Request,
     slot: Slot,
     finish: Resolve,
@@ -199,7 +200,7 @@ fn err(message: impl Into<String>) -> mlua::Error {
 
 /// Begin: answer from the cache if possible, otherwise start (or join) the
 /// request and hand back a token to poll.
-fn begin(lua: &Lua, start: Start, can_wait: bool) -> mlua::Result<MultiValue> {
+fn begin(lua: &Lua, start: Start, can_wait: bool, revision: u64) -> mlua::Result<MultiValue> {
     let (request, finish) = match start {
         Start::Ready(values) => {
             let mut out = vec![Value::Boolean(true)];
@@ -251,12 +252,14 @@ fn begin(lua: &Lua, start: Start, can_wait: bool) -> mlua::Result<MultiValue> {
     let token = s.next_token;
     s.next_token += 1;
     let slot = s.in_flight[&request].clone();
-    s.waiting.insert(token, Rc::new(Pending { request, slot, finish, deadline: now + REQUEST_DEADLINE }));
+    s.waiting.insert(token, Rc::new(Pending {
+        request, slot, finish, deadline: now + REQUEST_DEADLINE, revision: revision.into(),
+    }));
     Ok(MultiValue::from_vec(vec![Value::Boolean(false), Value::Number(token as f64)]))
 }
 
 /// Poll: "pending", or "ok" plus the answer, or "err" plus the reason.
-fn poll(lua: &Lua, token: u64) -> mlua::Result<MultiValue> {
+fn poll(lua: &Lua, token: u64, revision: u64) -> mlua::Result<MultiValue> {
     let state = state(lua);
     let Some(p) = state.borrow().waiting.get(&token).cloned() else {
         return Err(err("unknown web request"));
@@ -264,7 +267,19 @@ fn poll(lua: &Lua, token: u64) -> mlua::Result<MultiValue> {
     let result = match p.slot.get() {
         Some(result) => result.as_ref().map_err(|msg| err(msg.clone())),
         None if Instant::now() > p.deadline => Err(err("Roblox did not answer in time")),
-        None => return Ok(MultiValue::from_vec(vec![Value::String(lua.create_string("pending")?)])),
+        None => {
+            if p.revision.replace(revision) != revision {
+                // Resolvers consult host records first and propagate the
+                // supplied error only when a public reply is still needed.
+                let local = (p.finish)(lua, Err(mlua::Error::external(AwaitingReply)));
+                if !matches!(&local, Err(e) if e.downcast_ref::<AwaitingReply>().is_some()) {
+                    // Other callers can still need this same public slot.
+                    state.borrow_mut().waiting.remove(&token);
+                    return poll_result(lua, local);
+                }
+            }
+            return Ok(MultiValue::from_vec(vec![Value::String(lua.create_string("pending")?)]));
+        }
     };
     {
         let mut s = state.borrow_mut();
@@ -278,7 +293,20 @@ fn poll(lua: &Lua, token: u64) -> mlua::Result<MultiValue> {
             }
         }
     }
-    match (p.finish)(lua, result.map(Arc::as_ref)) {
+    poll_result(lua, (p.finish)(lua, result.map(Arc::as_ref)))
+}
+
+#[derive(Debug)]
+struct AwaitingReply;
+impl std::fmt::Display for AwaitingReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("awaiting public reply")
+    }
+}
+impl std::error::Error for AwaitingReply {}
+
+fn poll_result(lua: &Lua, result: mlua::Result<MultiValue>) -> mlua::Result<MultiValue> {
+    match result {
         Ok(values) => {
             let mut out = vec![Value::String(lua.create_string("ok")?)];
             out.extend(values);
@@ -349,9 +377,15 @@ fn driver(lua: &Lua, ctx: &WorldRef, class: &'static str, name: &'static str, st
         {
             return Err(err("Web lookup unavailable in the offline sandbox"));
         }
-        begin(lua, start, can_wait)
+        let revision = ctx.borrow().snapshot.lookup_revision;
+        begin(lua, start, can_wait, revision)
     })?;
-    let poll_fn = lua.create_function(|lua, token: f64| poll(lua, token as u64))?;
+    let weak = Rc::downgrade(ctx);
+    let poll_fn = lua.create_function(move |lua, token: f64| {
+        let ctx = weak.upgrade().ok_or_else(|| err("world was released"))?;
+        let revision = ctx.borrow().snapshot.lookup_revision;
+        poll(lua, token as u64, revision)
+    })?;
     let factory: Function = lua.load(DRIVER).eval()?;
     let function: Function = factory.call((name, start, poll_fn))?;
     let reader = match name {
