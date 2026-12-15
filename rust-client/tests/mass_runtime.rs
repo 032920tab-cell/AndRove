@@ -203,6 +203,33 @@ fn received_primitives_derive_mass_and_follow_received_size_and_density() {
     }
 }
 #[test]
+fn welded_mass_only_needs_root_ranking_when_every_part_is_massless() {
+    for shared in [false, true] {
+        let mut p = part("p", 0.);
+        let mut q = part("q", 6.);
+        for node in [&mut p, &mut q] {
+            node["properties"].as_object_mut().unwrap().remove("RootPriority");
+        }
+        q["properties"]["Size"] = json!({"$vector3":[4,2,2]});
+        let mut h = Harness::new(shared, vec![
+            p, q,
+            json!({"id":"j","class_name":"WeldConstraint","name":"j","parent":"ws","properties":{"Enabled":true,"Part0":{"$ref":"p"},"Part1":{"$ref":"q"}}}),
+        ]);
+        let sample = "return workspace.p.AssemblyMass,workspace.q.AssemblyCenterOfMass.X";
+        assert_eq!(h.run(sample), json!([24., 4.]));
+        h.update("q", json!({"Massless":true}));
+        assert_eq!(h.run(sample), json!([8., 0.]));
+        h.update("p", json!({"Massless":true}));
+        assert_eq!(h.run("local ok=pcall(function() return workspace.p.AssemblyMass end);return ok"), json!([false]));
+        h.update("q", json!({"Anchored":true}));
+        assert_eq!(h.run("return workspace.p.AssemblyMass==math.huge,workspace.p.AssemblyCenterOfMass.X"), json!([true, 6.]));
+        h.update("q", json!({"Anchored":false,"RootPriority":10}));
+        h.update("p", json!({"RootPriority":0}));
+        assert_eq!(h.run(sample), json!([16., 6.]));
+    }
+}
+
+#[test]
 fn received_assemblies_derive_mass_center_and_point_velocity() {
     for shared in [false, true] {
         let mut p = part("p", 0.);

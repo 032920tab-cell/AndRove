@@ -5166,10 +5166,8 @@ fn mass_assembly_value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json
     if is_center && members.is_empty() {
         return Ok(json!({"$vector3":mass_world_center(ctx, id)?}));
     }
-    let mut component = members.clone();
-    component.push(id.to_owned());
-    let root = mass_assembly_root(ctx, &members, id)?;
-    for part in &component {
+    let component = members.iter().map(String::as_str).chain(std::iter::once(id));
+    for part in component.clone() {
         if part_mass_properties::anchored(ctx, part)? {
             if is_center {
                 return Ok(json!({"$vector3":mass_world_center(ctx, part)?}));
@@ -5178,15 +5176,9 @@ fn mass_assembly_value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json
         }
     }
     let mut total = 0.;
+    let mut total32 = 0f32;
     let mut weighted = [0.; 3];
-    for part in &component {
-        if part != &root
-            && world::get_property(ctx, part, "Massless")?
-                .as_bool()
-                .ok_or_else(|| err("assembly Massless state is unavailable"))?
-        {
-            continue;
-        }
+    let mut accumulate = |part: &str| -> mlua::Result<()> {
         let mass = part_mass_properties::read(ctx, part)?;
         total += mass;
         if is_center {
@@ -5194,18 +5186,31 @@ fn mass_assembly_value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json
             for axis in 0..3 {
                 weighted[axis] += mass * center[axis];
             }
+        } else {
+            // Roblox sums the float32 part masses at float32 precision.
+            total32 += mass as f32;
         }
+        Ok(())
+    };
+    // A non-massless member always outranks a massless one. The root
+    // contributes despite Massless only when the entire assembly is massless.
+    let mut contributed = false;
+    for part in component {
+        if !members.is_empty() && world::get_property(ctx, part, "Massless")?
+            .as_bool().ok_or_else(|| err("assembly Massless state is unavailable"))?
+        {
+            continue;
+        }
+        accumulate(part)?;
+        contributed = true;
     }
-    if !total.is_finite() || total <= 0. || total > f32::MAX as f64 {
+    if !contributed {
+        accumulate(&mass_assembly_root(ctx, &members, id)?)?;
+    }
+    if !total.is_finite() || total <= 0. || total > f32::MAX as f64 || !total32.is_finite() {
         return Err(err("assembly mass exceeds finite range"));
     }
     if !is_center {
-        // Roblox (checked): a float32 sum of the float32 part masses.
-        let total32 = component
-            .iter()
-            .filter(|part| *part == &root || !world::get_property(ctx, part, "Massless").ok().and_then(|v| v.as_bool()).unwrap_or(false))
-            .map(|part| part_mass_properties::read(ctx, part).map(|m| m as f32))
-            .sum::<mlua::Result<f32>>()?;
         return Ok(json!(total32 as f64));
     }
     for value in &mut weighted {
