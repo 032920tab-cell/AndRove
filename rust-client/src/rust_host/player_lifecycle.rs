@@ -206,6 +206,41 @@ fn change_character(
     }
 }
 
+// Retain the wire reference: a later create can satisfy it without a
+// second Player.Character update. Only retire previously announced models.
+fn retire_characters(
+    players: &mut HashMap<String, Player>,
+    removed: impl Fn(&str) -> bool,
+    events: &mut Vec<Event>,
+) {
+    let mut affected: Vec<_> = players.iter_mut()
+        .filter(|(_, p)| p.announced.as_deref().is_some_and(&removed))
+        .collect();
+    affected.sort_unstable_by_key(|(id, _)| *id);
+    for (id, player) in affected {
+        player.appearance_loaded = false;
+        events.push(Event::new(id, "property:Character", None));
+        events.push(Event::new(id, "CharacterRemoving", player.announced.take()));
+    }
+}
+
+pub(super) fn local_destroy(
+    lua: &Lua,
+    ctx: &WorldRef,
+    selected: &HashSet<String>,
+) -> mlua::Result<()> {
+    let mut events = Vec::new();
+    retire_characters(
+        &mut state(lua, ctx).borrow_mut().players,
+        |id| selected.contains(id),
+        &mut events,
+    );
+    for event in events {
+        event.publish(lua, ctx)?;
+    }
+    Ok(())
+}
+
 fn resolve(players: &mut HashMap<String, Player>, id: &str, events: &mut Vec<Event>) {
     let mut ids = players
         .iter()
@@ -448,17 +483,7 @@ pub(super) fn prepare(
                     }
                 }
                 if lost_model {
-                    // Retain the wire reference: a later create can satisfy it
-                    // without a second Player.Character property update.
-                    let mut affected: Vec<_> = players.iter_mut().filter(|(_, p)| {
-                        p.announced.as_ref().is_some_and(|id| available.get(id) == Some(&false))
-                    }).collect();
-                    affected.sort_unstable_by_key(|(id, _)| *id);
-                    for (id, player) in affected {
-                        player.appearance_loaded = false;
-                        events.push(Event::new(id, "property:Character", None));
-                        events.push(Event::new(id, "CharacterRemoving", player.announced.take()));
-                    }
+                    retire_characters(&mut players, |id| available.get(id) == Some(&false), &mut events);
                 }
                 let mut removed = players
                     .keys()

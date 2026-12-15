@@ -7858,12 +7858,16 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
     }
     super::gui::note_page_destroying(lua, ctx, root_id);
     let material_before = super::material_history::capture(&ctx.borrow(), None);
+    let mut removes_model = false;
     let mut selected = Vec::new();
     let mut pending = vec![root_id.to_owned()];
     let mut seen = std::collections::HashSet::new();
     while let Some(id) = pending.pop() {
         if !seen.insert(id.clone()) {
             continue;
+        }
+        if !removes_model {
+            removes_model = ctx.borrow().nodes.class_name(&id).is_some_and(|c| class_is_a(c, "Model"));
         }
         pending.extend(children(ctx, &id).into_iter().rev());
         selected.push(id);
@@ -7873,7 +7877,7 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
             ));
         }
     }
-    drop(seen);
+    let character_candidates = removes_model.then_some(seen);
     let wiring = super::audio_wiring::before_destroy(lua, ctx, &selected);
     let actor_internal_revision = uses_actor_namespace(ctx);
     let base_revisions = if actor_internal_revision {
@@ -7899,8 +7903,17 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
         None,
     )?;
     super::collection_events::destroying(lua, ctx, root_id)?;
+    if let Some(ids) = character_candidates {
+        super::player_lifecycle::local_destroy(lua, ctx, &ids)?;
+    }
     for id in &selected {
-        let old_parent = ctx.borrow().nodes.parent(id).flatten();
+        let old_parent = {
+            let world = ctx.borrow();
+            if world.nodes.class_name(id) != Some("Player") {
+                continue;
+            }
+            world.nodes.parent(id).flatten()
+        };
         super::player_lifecycle::local_parent(lua, ctx, id, old_parent, None)?;
     }
     hierarchy_events.publish(lua, ctx, 0)?;

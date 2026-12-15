@@ -288,6 +288,37 @@ fn invalid_receipt_leaves_character_waiters_and_pending_references_unchanged() {
 }
 
 #[test]
+fn local_model_and_subtree_destruction_retire_the_current_character_once() {
+    let mut vm = Runtime::new(snapshot(Value::Null), 32).unwrap();
+    execute(&mut vm, r#"
+        p=game.Players.LocalPlayer
+        events={}
+        changes=0
+        p:GetPropertyChangedSignal("Character"):Connect(function() changes+=1 end)
+        p.CharacterAdded:Connect(function(c) table.insert(events,"+"..c.Name) end)
+        p.CharacterRemoving:Connect(function(c) table.insert(events,"-"..c.Name) end)
+        holder=Instance.new("Folder",workspace)
+        a=Instance.new("Model",holder)
+        a.Name="A"
+        p.Character=a
+        Instance.new("Model",a):Destroy()
+    "#);
+    let status = "return table.concat(events,','),changes,p.Character==nil";
+    assert_eq!(execute(&mut vm,status),json!(["+A",1.0,false]));
+    execute(&mut vm,"holder:Destroy()");
+    assert_eq!(execute(&mut vm,status),json!(["+A,-A",2.0,true]));
+    execute(&mut vm,r#"
+        p.Character=nil
+        b=Instance.new("Model",workspace)
+        b.Name="B"
+        p.Character=b
+        b:Destroy()
+        b:Destroy()
+    "#);
+    assert_eq!(execute(&mut vm,status),json!(["+A,-A,+B,-B",4.0,true]));
+}
+
+#[test]
 fn local_character_changes_validate_models_and_reparenting_has_player_events() {
     let mut vm = Runtime::new(snapshot(Value::Null), 32).unwrap();
     execute(
