@@ -1635,27 +1635,99 @@ pub(super) fn advance(
 
 type Patch = (usize, usize, summaries::Face);
 
+// Build the convex support polygon from clipped contact rectangles.
+// Only needed when no individual tile supports the center.
+fn support_hull(
+    body: &SimulatedAssembly, hit: &compound::AxisHit, colliders: Colliders<'_>,
+) -> Vec<[f64; 3]> {
+    let mut points = Vec::with_capacity(4 * (1 + hit.ties.len()));
+    for patch in std::iter::once(&hit.first).chain(&hit.ties) {
+        let tile = colliders.get(patch.index);
+        if tile.shape != 1 { return Vec::new(); }
+        let span = |i: usize| [
+            (tile.bounds.min[i] - body.pos[i]).max(-body.half_size[i]),
+            (tile.bounds.max[i] - body.pos[i]).min(body.half_size[i]),
+        ];
+        let xs = span(0);
+        let zs = span(2);
+        if xs[0] <= 0. && xs[1] >= 0. && zs[0] <= 0. && zs[1] >= 0. {
+            return Vec::new();
+        }
+        for x in xs {
+            for z in zs { points.push([x, 0., z]); }
+        }
+    }
+    points.sort_unstable_by(|a,b| a[0].total_cmp(&b[0]).then(a[2].total_cmp(&b[2])));
+    points.dedup();
+    let mut hull = Vec::with_capacity(points.len() + 1);
+    for _ in 0..2 {
+        let start = hull.len();
+        for &p in &points {
+            while hull.len() >= start + 2 {
+                let n = hull.len();
+                let a = hull[n-2];
+                let b = hull[n-1];
+                if cross3(sub3(b, a), sub3(p, a))[1] < 0. { break; }
+                hull.pop();
+            }
+            hull.push(p);
+        }
+        hull.pop();
+        points.reverse();
+    }
+    if let Some(&first) = hull.first() { hull.push(first); }
+    hull
+}
+
 // Gravity acting on an initially still box. The nearest supported point
 // is the pivot. Solve per unit normal impulse: I*w = r - h*drag,
 // drag = f*h*w, where both horizontal axes share one Coulomb limit.
-pub(super) fn ledge_tip(body: &mut SimulatedAssembly, floor: Aabb3, load: f64, mu: f64) -> bool {
+pub(super) fn ledge_tip(
+    body: &mut SimulatedAssembly, hit: &compound::AxisHit, colliders: Colliders<'_>,
+    load: f64, mu: f64,
+) -> bool {
+    let floor = colliders.get(hit.first.index).bounds;
     let mut r = [0.; 3];
     for i in [0, 2] {
         r[i] = body.pos[i].clamp(floor.min[i], floor.max[i]) - body.pos[i];
     }
     if dot3(r, r) <= 1e-16 { return false; }
+    let hull = if hit.ties.is_empty() { None } else { Some(support_hull(body, hit, colliders)) };
     let h = body.half_size[1];
     let solve = |f: f64| {
-        let mut tilt = [0.; 3];
+        let mut inv = [0.; 3];
         for i in [0, 2] {
             let width = body.half_size[i];
-            tilt[i] = r[i] / ((width * width + h * h) / 3. + f * h * h);
+            inv[i] = 1. / ((width * width + h * h) / 3. + f * h * h);
         }
-        (tilt, scale3(tilt, -f * h))
+        let weighted = |v: [f64; 3]| [v[0]*inv[0], 0., v[2]*inv[2]];
+        let mut pivot = r;
+        if let Some(edges) = &hull {
+            // Minimize rotational compliance on the visible boundary.
+            // No visible edge means the center is inside the polygon.
+            let mut best = f64::INFINITY;
+            pivot = [0.; 3];
+            for pair in edges.windows(2) {
+                let a = pair[0];
+                if cross3(a, pair[1])[1] <= 0. { continue; }
+                let d = sub3(pair[1], a);
+                let wd = weighted(d);
+                let t = (-dot3(a, wd) / dot3(d, wd)).clamp(0., 1.);
+                let p = add3(a, scale3(d, t));
+                let cost = dot3(p, weighted(p));
+                if cost < best {
+                    best = cost;
+                    pivot = p;
+                }
+            }
+        }
+        let tilt = weighted(pivot);
+        (tilt, scale3(tilt, -f * h), dot3(pivot, tilt))
     };
-    let (mut tilt, mut drag) = solve(1.);
+    let (mut tilt, mut drag, mut compliance) = solve(1.);
+    if compliance == 0. { return false; }
     if len3(drag) > mu {
-        (tilt, drag) = solve(0.);
+        (tilt, drag, compliance) = solve(0.);
         if mu > 0. {
             let (mut lo, mut hi) = (0., 1.);
             for _ in 0..36 {
@@ -1665,12 +1737,12 @@ pub(super) fn ledge_tip(body: &mut SimulatedAssembly, floor: Aabb3, load: f64, m
                     hi = mid;
                 } else {
                     lo = mid;
-                    (tilt, drag) = trial;
+                    (tilt, drag, compliance) = trial;
                 }
             }
         }
     }
-    let normal = load / (1. + dot3(r, tilt));
+    let normal = load / (1. + compliance);
     body.lin_vel = scale3(drag, normal);
     body.lin_vel[1] = normal - load;
     body.ang_vel = scale3([-tilt[2], 0., tilt[0]], normal);

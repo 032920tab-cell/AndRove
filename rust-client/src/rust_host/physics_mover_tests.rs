@@ -35,6 +35,35 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn tiled_ledges_tip_about_the_common_support_line() {
+    run(r#"
+        workspace.Gravity=120
+        for _,reverse in {false,true} do
+            local a,b=body(0),body(0)
+            if reverse then a,b=b,a end
+            a.Anchored,b.Anchored=true,true
+            a.CanCollide,b.CanCollide=true,true
+            for _,diagonal in {false,true} do
+                -- Nearest corners (-.75,.25) and (.25,-.75) support
+                -- the diagonal x+z=-.5, even though neither spans x=z.
+                a.Position=v(diagonal and -1.75 or -1.5,48,-.75)
+                b.Position=diagonal and v(-.75,48,-1.75) or v(-1.5,48,1.25)
+                local box=body(0)
+                box.CanCollide=true
+                workspace:StepPhysics(1/60,{box})
+                local r=diagonal and v(-.25,0,-.25) or v(-.5,0,0)
+                local n=2/(1+r:Dot(r)*1.5)
+                near(box.AssemblyAngularVelocity,r:Cross(Vector3.yAxis)*(1.5*n),"shared pivot")
+                near(box.AssemblyLinearVelocity,v(0,n-2,0),"shared load")
+                box:Destroy()
+            end
+            a:Destroy()
+            b:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn gravity_tips_boxes_about_the_nearest_ledge_or_corner() {
     run(r#"
         workspace.Gravity=120
