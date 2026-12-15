@@ -524,6 +524,49 @@ fn local_interactions_do_not_imply_consent_or_purchases() -> Result<()> {
 }
 
 #[test]
+fn geometry_operations_suspend_independently_and_keep_call_time_inputs() -> Result<()> {
+    let (lua, _world) = setup()?;
+    let sched = scheduler_for(&lua)?;
+    lua.load(
+        r#"
+        local g=game:GetService("GeometryService")
+        local a=Instance.new("Part")
+        a.Size=p(2,2,2)
+        local b=a:Clone()
+        b.Position=p(1,0,0)
+        results={}
+        for method,args in {
+            UnionAsync={a,{b}}, IntersectAsync={a,{b}}, SubtractAsync={a,{b}},
+            BakeToMeshAsync={a}, SweepPartAsync={a,{CFrame.identity,CFrame.new(4,0,0)}},
+            FragmentAsync={a,{{p(-.5,0,0)},p(.5,0,0)}}
+        } do
+            task.spawn(function()
+                results[method]=g[method](g,table.unpack(args))
+            end)
+            assert(results[method]==nil,method)
+        end
+        a:Destroy()
+        b:Destroy()
+    "#,
+    ).exec()?;
+    tick(&lua, &sched);
+    tick(&lua, &sched);
+    lua.load(
+        r#"
+        assert(results.UnionAsync[1].Size.X==3)
+        assert(results.IntersectAsync[1].Position.X==.5)
+        assert(results.SubtractAsync[1].Position.X==-.5)
+        assert(results.BakeToMeshAsync.Size.X==2)
+        assert(results.SweepPartAsync.Size.X==6)
+        assert(#results.FragmentAsync==2)
+        for i,row in results.FragmentAsync do
+            assert(row.Index==i and row.Instance.CollisionFidelity==Enum.CollisionFidelity.Hull)
+        end
+    "#,
+    ).exec()
+}
+
+#[test]
 fn split_apart_yields_and_returns_independent_meshes() -> Result<()> {
     let (lua, _world) = setup()?;
     let sched = scheduler_for(&lua)?;

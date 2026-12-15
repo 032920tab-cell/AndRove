@@ -337,7 +337,5 @@ fn basic(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<MultiVa
 pub(in crate::rust_host::editable) fn install(ctx: &WorldRef) {
     boolean::install(ctx);
     world::register_method(ctx, SERVICE, "GenerateFragmentSites", fracture::sites);
-    world::register_method(ctx, SERVICE, "FragmentAsync", fracture::fragment);
-    world::register_method(ctx, SERVICE, "BakeToMeshAsync", bake);
     world::register_method(ctx, SERVICE, "CreateBasicMeshPart", basic);
 }

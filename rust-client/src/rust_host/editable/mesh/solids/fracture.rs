@@ -408,8 +408,9 @@ pub(super) fn pieces(
     Ok(result)
 }
 
-fn parse(sites: &Table, inverse: &CFrameValue) -> Result<Vec<(usize, V)>> {
+fn parse(sites: &Table, inverse: &CFrameValue) -> Result<(Vec<(usize, V)>, bool)> {
     let mut all = Vec::new();
+    let mut jagged = false;
     if sites.raw_len() > MAX_SITES {
         return Err(err("Too many fragment sites"));
     }
@@ -424,6 +425,7 @@ fn parse(sites: &Table, inverse: &CFrameValue) -> Result<Vec<(usize, V)>> {
     for i in 1..=sites.raw_len() {
         match sites.raw_get::<Value>(i)? {
             Value::Table(group) => {
+                jagged = true;
                 if group.raw_len() == 0 || group.raw_len() > MAX_SITES {
                     return Err(err("Expected non-empty fragment group"));
                 }
@@ -437,12 +439,12 @@ fn parse(sites: &Table, inverse: &CFrameValue) -> Result<Vec<(usize, V)>> {
     if all.is_empty() {
         return Err(err("Expected at least one site"));
     }
-    Ok(all)
+    Ok((all, jagged))
 }
 
 pub(super) fn fragment(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<MultiValue> {
     let input = Input::from_arg(ctx, &args)?;
-    let sites = parse(table(args.get(1))?, &movement::inverse(&input.cf))?;
+    let (sites, jagged) = parse(table(args.get(1))?, &movement::inverse(&input.cf))?;
     let opts = options(args.get(2))?;
     let split = match option(opts, "SplitApart")? {
         Value::Nil => true,
@@ -453,7 +455,6 @@ pub(super) fn fragment(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> 
     for &(id, _) in &sites {
         *counts.entry(id).or_insert(0usize) += 1;
     }
-    let jagged = counts.len() != sites.len();
     let groups = pieces(&input.surface(ctx)?, &sites, split)?;
     let mut created = Vec::<String>::new();
     let result = (|| {

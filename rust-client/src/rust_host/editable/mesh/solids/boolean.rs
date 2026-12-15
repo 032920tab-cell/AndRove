@@ -392,29 +392,46 @@ fn batch(lua: &Lua, ctx: &WorldRef, args: MultiValue, negate: bool) -> Result<Ta
     Ok(list)
 }
 
-fn batch_method(lua: &Lua, ctx: &WorldRef, _: &str, name: &str) -> Result<Option<Value>> {
-    let negate = name == "NegateAsync";
-    let separate = name == "SeparateAsync";
-    let key = match name {
-        "NegateAsync" => "Rove.GeometryNegate",
-        "SeparateAsync" => "Rove.GeometrySeparate",
-        _ => "Rove.GeometrySplitApart",
+const ASYNC: &[&str] = &[
+    "UnionAsync",
+    "SubtractAsync",
+    "IntersectAsync",
+    "SweepPartAsync",
+    "FragmentAsync",
+    "BakeToMeshAsync",
+    "SplitApartAsync",
+    "NegateAsync",
+    "SeparateAsync",
+];
+
+fn async_method(lua: &Lua, ctx: &WorldRef, _: &str, name: &str) -> Result<Option<Value>> {
+    let Some(&method) = ASYNC.iter().find(|&&m| m == name) else {
+        return Ok(None);
     };
-    if let Some(f) = lua.named_registry_value::<Option<mlua::Function>>(key)? {
+    let key = format!("Rove.Geometry.{method}");
+    if let Some(f) = lua.named_registry_value::<Option<mlua::Function>>(&key)? {
         return Ok(Some(Value::Function(f)));
     }
     let weak = std::rc::Rc::downgrade(ctx);
     let run = lua.create_function(move |lua, mut args: MultiValue| {
         let ctx = weak.upgrade().ok_or_else(|| err("world was released"))?;
-        args.pop_front()
+        let id = args
+            .pop_front()
             .and_then(|v| world::instance_id_in(&v, &ctx))
             .filter(|id| world::is_a(&ctx, id, SERVICE))
             .ok_or_else(|| err("Expected GeometryService"))?;
-        if separate {
-            history::separate(lua, &ctx, args)
-        } else {
-            batch(lua, &ctx, args, negate)
-        }
+        let list = match method {
+            "UnionAsync" => return operate(lua, &ctx, args, Op::Union),
+            "SubtractAsync" => return operate(lua, &ctx, args, Op::Minus),
+            "IntersectAsync" => return operate(lua, &ctx, args, Op::Intersection),
+            "SweepPartAsync" => return sweep(lua, &ctx, &id, args),
+            "BakeToMeshAsync" => return bake(lua, &ctx, &id, args),
+            "FragmentAsync" => return fracture::fragment(lua, &ctx, &id, args),
+            "SeparateAsync" => history::separate(lua, &ctx, args)?,
+            "SplitApartAsync" | "NegateAsync" => batch(lua, &ctx, args, method == "NegateAsync")?,
+            _ => unreachable!(),
+        };
+        Ok(MultiValue::from_vec(vec![Value::Table(list)]))
     })?;
     let factory = lua
         .load(
@@ -429,7 +446,7 @@ fn batch_method(lua: &Lua, ctx: &WorldRef, _: &str, name: &str) -> Result<Option
         )
         .eval::<mlua::Function>()?;
     let f = factory.call::<mlua::Function>(run)?;
-    lua.set_named_registry_value(key, &f)?;
+    lua.set_named_registry_value(&key, &f)?;
     Ok(Some(Value::Function(f)))
 }
 
@@ -565,18 +582,8 @@ fn substitute(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result<M
 }
 
 pub(super) fn install(ctx: &WorldRef) {
-    for (name, op) in [
-        ("UnionAsync", Op::Union),
-        ("SubtractAsync", Op::Minus),
-        ("IntersectAsync", Op::Intersection),
-    ] {
-        world::register_method_closure(ctx, SERVICE, name, move |lua, ctx, _, args| {
-            operate(lua, ctx, args, op)
-        });
-    }
-    world::register_method(ctx, SERVICE, "SweepPartAsync", sweep);
-    for name in ["SplitApartAsync", "NegateAsync", "SeparateAsync"] {
-        world::register_class_keyed_getter(ctx, SERVICE, name, batch_method);
+    for &name in ASYNC {
+        world::register_class_keyed_getter(ctx, SERVICE, name, async_method);
     }
     world::register_method(ctx, "PartOperation", "SubstituteGeometry", substitute);
 }
