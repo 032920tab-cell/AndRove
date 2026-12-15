@@ -53,6 +53,67 @@ impl headless_luau::rust_host::client_data::Provider for LocalCatalog {
     }
 }
 
+fn policy_record() -> Value {
+    json!({
+        "UserId":4,"AreAdsAllowed":true,"ArePaidRandomItemsRestricted":true,
+        "IsPaidItemTradingAllowed":false,"IsSubjectToChinaPolicies":true,
+        "IsContentSharingAllowed":true,"IsPhotoToAvatarAllowed":false,
+        "IsEligibleToPurchaseCommerceProduct":false,"IsEligibleToPurchaseSubscription":true,
+        "IsEndlessContentLoadAllowed":true,"IsEndlessContentAutoplayAllowed":false,
+        "AllowedExternalLinkReferences":["hidden"],"Internal":"hidden"
+    })
+}
+
+#[test]
+fn policy_uses_only_typed_host_fields_for_the_live_local_player() {
+    let mut other = policy_record();
+    other["UserId"] = json!(5);
+    let data = json!({"playerPolicy":{"4":policy_record(),"5":other}});
+    for provider in [false,true] {
+        let mut initial=snapshot();
+        initial["nodes"].as_array_mut().unwrap().push(json!({
+            "id":"other","class_name":"Player","parent":"players","name":"Other","properties":{"UserId":5}
+        }));
+        if !provider { initial["client_api"]=data.clone(); }
+        let mut vm=Runtime::new(initial,32).unwrap();
+        if provider {vm.set_client_data_provider(Some(Box::new(LocalCatalog(data.clone())))).unwrap();}
+        run(&mut vm,r#"
+            local s=game:GetService("PolicyService")
+            local p=game:GetService("Players")
+            local ok,err=pcall(s.GetPolicyInfoForPlayerAsync,s,p.Other)
+            assert(not ok and string.find(err,"non-local player",1,true))
+            local t=s:GetPolicyInfoForPlayerAsync(p.LocalPlayer)
+            assert(t.AreAdsAllowed and t.ArePaidRandomItemsRestricted and t.IsSubjectToChinaPolicies)
+            assert(t.IsPaidItemTradingAllowed==false and t.IsContentSharingAllowed)
+            assert(t.IsPhotoToAvatarAllowed==false and t.IsEligibleToPurchaseCommerceProduct==false)
+            assert(t.IsEligibleToPurchaseSubscription and t.IsEndlessContentLoadAllowed)
+            assert(t.IsEndlessContentAutoplayAllowed==false)
+            assert(not t.UserId and not t.Internal and #t.AllowedExternalLinkReferences==0)
+            t.IsContentSharingAllowed=false
+            assert(s:GetPolicyInfoForPlayerAsync(p.LocalPlayer).IsContentSharingAllowed)
+        "#);
+    }
+}
+
+#[test]
+fn policy_rejects_missing_malformed_or_foreign_records() {
+    let mut malformed = policy_record();
+    malformed["AreAdsAllowed"] = json!("yes");
+    let mut foreign = policy_record();
+    foreign["UserId"] = json!(5);
+    let mut incomplete = policy_record();
+    incomplete.as_object_mut().unwrap().remove("ArePaidRandomItemsRestricted");
+    for row in [json!(null),malformed,foreign,incomplete] {
+        let mut initial=snapshot();
+        initial["client_api"]["playerPolicy"]["4"]=row;
+        let mut vm=Runtime::new(initial,32).unwrap();
+        run(&mut vm,r#"
+            local s=game:GetService("PolicyService")
+            assert(not pcall(s.GetPolicyInfoForPlayerAsync,s,game:GetService("Players").LocalPlayer))
+        "#);
+    }
+}
+
 #[test]
 fn commerce_uses_local_product_and_eligibility_records_only() {
     let data = json!({

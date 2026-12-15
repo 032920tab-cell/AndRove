@@ -57,6 +57,9 @@ fn notify_parties(
 }
 
 pub trait Provider: 'static {
+    /// `playerPolicy` takes the local user's decimal ID and returns the
+    /// complete PolicyService boolean dictionary for this session. Do not
+    /// synthesize a policy when a host decision is unavailable.
     /// Read-only commerce display data: `commerceProducts` uses decimal
     /// experience and product IDs as key/subkey. `commerceEligibility`
     /// takes the local user ID and returns a boolean, never purchase rights.
@@ -256,6 +259,7 @@ pub(super) fn lookup(
         | "startPlaces"
         | "canPromptOptIn"
         | "region"
+        | "playerPolicy"
         | "transferEligibility"
         | "passOwnership"
         | "robloxSubscription"

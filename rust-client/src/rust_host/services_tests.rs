@@ -1433,6 +1433,14 @@ fn log_service_tracks_message_out_in_bounded_ring_buffer_and_clears_output() {
 #[test]
 fn policy_service_validates_player_and_returns_client_policy_table() {
     let (lua, world) = setup();
+    world.borrow_mut().snapshot["local_player"] = json!("player");
+    world.borrow_mut().snapshot["client_api"]["playerPolicy"]["42"] = json!({
+        "AreAdsAllowed":false, "ArePaidRandomItemsRestricted":false,
+        "IsPaidItemTradingAllowed":true, "IsSubjectToChinaPolicies":false,
+        "IsContentSharingAllowed":true, "IsPhotoToAvatarAllowed":false,
+        "IsEligibleToPurchaseCommerceProduct":false, "IsEligibleToPurchaseSubscription":false,
+        "IsEndlessContentLoadAllowed":false, "IsEndlessContentAutoplayAllowed":false
+    });
     let other_world = fixture();
     let foreign_player = world::instance(&lua, &other_world, "player").unwrap();
     lua.globals().set("foreign_player", foreign_player).unwrap();

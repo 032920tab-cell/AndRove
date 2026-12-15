@@ -3931,12 +3931,40 @@ fn policy_service_method(
     if !ctx.borrow().nodes.is_live(&player_id) {
         return Err(mlua::Error::RuntimeError("Player is destroyed".into()));
     }
-    let info = lua.create_table_with_capacity(0, 5)?;
-    info.raw_set("AreAdsAllowed", false)?;
-    info.raw_set("ArePaidRandomItemsRestricted", false)?;
+    if live_local_player(&ctx.borrow()) != Some(player_id.as_str()) {
+        return Err(mlua::Error::runtime("This method cannot be called on the client for a non-local player"));
+    }
+    let user = player_user_id(ctx, &player_id);
+    let unavailable = || mlua::Error::runtime("Player policy unavailable");
+    if user <= 0 {
+        return Err(unavailable());
+    }
+    let record = super::client_data::keyed_record(lua, ctx, "playerPolicy", &user.to_string())
+        .ok_or_else(unavailable)?;
+    if ["UserId", "userId"].iter().any(|key| {
+        record.get(*key).is_some_and(|value| value.as_i64() != Some(user))
+    }) {
+        return Err(unavailable());
+    }
+    // Missing values cannot safely default to false: some flags are
+    // restrictions while others grant permission.
+    const FLAGS: [&str; 10] = [
+        "AreAdsAllowed",
+        "ArePaidRandomItemsRestricted",
+        "IsContentSharingAllowed",
+        "IsEligibleToPurchaseCommerceProduct",
+        "IsEligibleToPurchaseSubscription",
+        "IsPaidItemTradingAllowed",
+        "IsPhotoToAvatarAllowed",
+        "IsSubjectToChinaPolicies",
+        "IsEndlessContentLoadAllowed",
+        "IsEndlessContentAutoplayAllowed",
+    ];
+    let info = lua.create_table_with_capacity(0, FLAGS.len()+1)?;
+    for flag in FLAGS {
+        info.raw_set(flag, record[flag].as_bool().ok_or_else(unavailable)?)?;
+    }
     info.raw_set("AllowedExternalLinkReferences", lua.create_table()?)?;
-    info.raw_set("IsPaidItemTradingAllowed", true)?;
-    info.raw_set("IsSubjectToChinaPolicies", false)?;
     Ok(MultiValue::from_vec(vec![Value::Table(info)]))
 }
 
