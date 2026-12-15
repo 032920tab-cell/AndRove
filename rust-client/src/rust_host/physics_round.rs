@@ -493,7 +493,7 @@ impl Sweep {
                         continue;
                     }
                     let dir = scale3(body.lin_vel, 1. / speed);
-                    if !swept_fixed(body, remaining, colliders, shapes.bounds(i, body)) {
+                    if !swept_fixed(body, remaining, colliders, surfaces, shapes.bounds(i, body)) {
                         continue;
                     }
                     for (member, _, part, area) in solids(body) {
@@ -561,7 +561,7 @@ impl Sweep {
                             integrate_rotation(body, dt);
                         }
                         body.pos = add3(body.pos, scale3(body.lin_vel, dt));
-                    } else if !swept_fixed(body, remaining, colliders, shapes.bounds(i, body)) {
+                    } else if !swept_fixed(body, remaining, colliders, surfaces, shapes.bounds(i, body)) {
                         integrate_assembly(
                             ctx,
                             nearby,
@@ -1389,6 +1389,7 @@ pub(super) fn swept_fixed(
     body: &SimulatedAssembly,
     h: f64,
     colliders: Colliders<'_>,
+    surfaces: &[SurfaceProps],
     bounds: Aabb3,
 ) -> bool {
     let timed = body.local_mesh.is_some()
@@ -1415,9 +1416,20 @@ pub(super) fn swept_fixed(
     // existing face contacts on the resting-contact friction path.
     let diagonal = travel[0].abs() > 1e-9 && travel[2].abs() > 1e-9;
     let stationary = dot3(body.lin_vel, body.lin_vel) < 1e-18;
+    // An elastic edge hit can start a rotating flight midway through
+    // the step. Independent axis sweeps cannot follow that arc.
+    let falling = body.lin_vel[1] < -BOUNCE_VELOCITY_THRESHOLD
+        && (body.compound() || body.shape == 1);
     colliders.nearby(path).any(|(_, col)| {
         col.can_collide
-            && ((bounds.overlaps(&col.bounds, -1e-7)
+            && ((falling && bounds.min[1] >= col.bounds.max[1] - 1e-7
+                && path.min[1] <= col.bounds.max[1] + 1e-7
+                && path.overlaps(&col.bounds, 1e-6)
+                && (body.compound() || ([0, 2].into_iter().any(|k|
+                    path.min[k] < col.bounds.min[k] || path.max[k] > col.bounds.max[k])
+                    && contact_restitution(-body.lin_vel[1],
+                        combine_surface_props(body.surface, col.surface(surfaces)).1) > 0.)))
+                || (bounds.overlaps(&col.bounds, -1e-7)
                 && (!body.compound()
                     || solids(body).any(|(_, _, _, area)| area.overlaps(&col.bounds, -1e-7))))
                 || (!stationary && col.shape != 1 && path.overlaps(&col.bounds, 1e-6))
@@ -1600,9 +1612,8 @@ pub(super) fn advance(
                 spin::waypoint(body, end - remaining);
             }
         }
-        if vertical_box_support(ctx, body, colliders, surfaces, (struck, index, face), &ties) {
-            // A separating center has room to continue its rebound arc.
-            if body.lin_vel[1] > 1e-8 { continue; }
+        if let Some(support) = vertical_box_support(ctx, body, colliders, surfaces, (struck, index, face), &ties) {
+            if support == Support::Rebound || body.lin_vel[1] > 1e-8 { continue; }
             if body.lin_vel[0] != 0. || body.lin_vel[2] != 0. {
                 // As in the axis solver, sweep the remaining horizontal
                 // travel now and integrate the new tilt on the next step.
@@ -1704,16 +1715,19 @@ fn convex_boundary(mut points: Vec<[f64; 3]>) -> Vec<[f64; 3]> {
     hull
 }
 
-// True means the contact was resolved, including a balanced support.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Support { Pivot, Rebound }
+
+// Some means the contact was resolved, including a balanced support.
 // Falling through to the centroid impulse in that case would tip a
 // level assembly whenever its feet have unequal areas.
 pub(super) fn box_support(
     ctx: &world::WorldRef, body: &mut SimulatedAssembly, colliders: Colliders<'_>,
     surfaces: &[SurfaceProps], load: f64, patches: impl Iterator<Item = (usize, usize, f64)>,
-) -> bool {
+) -> Option<Support> {
     if body.horizontal_drive || body.local_mesh.is_some() || body.humanoid_id.is_some()
         || (body.compound() && body.inertia.is_none())
-    { return false; }
+    { return None; }
     let mut points = Vec::new();
     let mut friction = None;
     // Keep the common uniform case allocation-free beyond the footprint.
@@ -1724,14 +1738,14 @@ pub(super) fn box_support(
     for (member, index, area) in patches {
         let floor = colliders.get(index);
         let piece = precise::piece(body, member);
-        if area <= 0. || piece.shape != 1 || floor.shape & precise::MESH != 0 { return false; }
-        let Some(tile) = precise::posed(ctx, &floor.id, floor.shape, floor.bounds) else { return false };
-        if tile.shape != 1 { return false; }
+        if area <= 0. || piece.shape != 1 || floor.shape & precise::MESH != 0 { return None; }
+        let Some(tile) = precise::posed(ctx, &floor.id, floor.shape, floor.bounds) else { return None };
+        if tile.shape != 1 { return None; }
         let h = body.center()[1] - tile.position[1] - world_extents(&tile.rotation, scale3(tile.size, 0.5))[1];
-        if h <= 0. || (height > 0. && (h - height).abs() > 1e-6) { return false; }
+        if h <= 0. || (height > 0. && (h - height).abs() > 1e-6) { return None; }
         let motion = summaries::Motion::fixed(ctx, floor);
         let belt = motion.at(tile.position);
-        if motion.angular[0] != 0. || motion.angular[2] != 0. || belt[1] != 0. { return false; }
+        if motion.angular[0] != 0. || motion.angular[2] != 0. || belt[1] != 0. { return None; }
         let moving = belt != [0.; 3] || motion.angular[1] != 0.;
         let props = if body.compound() {
             read_surface_props(ctx, &body.members[member].id)
@@ -1751,7 +1765,7 @@ pub(super) fn box_support(
         friction = Some(mu);
         height = h;
         let start = points.len();
-        if !box_contact::floor_points(body, &piece, &tile, &mut points) { return false; }
+        if !box_contact::floor_points(body, &piece, &tile, &mut points) { return None; }
         if targeted || !contacts.is_empty() {
             let origin = sub3(body.center(), [0., h, 0.]);
             contacts.extend(points[start..].iter().map(|&p| {
@@ -1762,14 +1776,14 @@ pub(super) fn box_support(
         }
     }
     let boundary = convex_boundary(points);
-    if boundary.len() < 4 { return false; }
+    if boundary.len() < 4 { return None; }
     let travel = [body.lin_vel[0], 0., body.lin_vel[2]];
     // With the center supported there is no tangential impulse, even
     // if the feet have different friction coefficients, unless sliding.
     if boundary.windows(2).all(|pair| cross3(pair[0], pair[1])[1] <= 0.) {
-        if travel != [0.; 3] || contacts.iter().any(|c| c.2 != [0.; 3]) { return false; }
+        if travel != [0.; 3] || contacts.iter().any(|c| c.2 != [0.; 3]) { return None; }
         body.lin_vel[1] = 0.;
-        return true;
+        return Some(Support::Pivot);
     }
     if !contacts.is_empty() {
         // Use geometric order, independent of the scene's insertion order.
@@ -1785,13 +1799,13 @@ pub(super) fn box_support(
     let mu = friction.unwrap_or_default();
     if travel != [0.; 3] {
         if !body.compound() && sliding_ledge(body, &boundary, travel, height, load, mu) {
-            return true;
+            return Some(Support::Pivot);
         }
         body.ensure_inertia(ctx);
         return vertex_ledge(body, boundary[1..].iter().map(|&p| (p, mu, [0.; 3])), travel, height, load);
     }
     body.ensure_inertia(ctx);
-    solve_ledge(body, [0.; 3], Some(&boundary), load, mu, height)
+    solve_ledge(body, [0.; 3], Some(&boundary), load, mu, height).then_some(Support::Pivot)
 }
 
 // For oblique motion the friction impulse can also cause yaw. Solve
@@ -1800,8 +1814,8 @@ pub(super) fn box_support(
 fn vertex_ledge(
     body: &mut SimulatedAssembly, contacts: impl ExactSizeIterator<Item = ([f64; 3], f64, [f64; 3])>,
     travel: [f64; 3], h: f64, load: f64,
-) -> bool {
-    if body.inertia.is_none() { return false; }
+) -> Option<Support> {
+    if body.inertia.is_none() { return None; }
     struct Vertex {
         mu: f64,
         surface: [f64; 3],
@@ -1850,7 +1864,13 @@ fn vertex_ledge(
     }
     body.lin_vel = linear;
     body.ang_vel = angular;
-    true
+    // A descending center is compatible with free flight only if
+    // every point of the contact patch is moving away from the floor.
+    Some(if vertices.iter().all(|v| linear[1] + cross3(angular, v.arm)[1] > 1e-7) {
+        Support::Rebound
+    } else {
+        Support::Pivot
+    })
 }
 
 // Resolve an outward slide perpendicular to a supporting edge. The
@@ -1896,11 +1916,11 @@ fn sliding_ledge(
 fn vertical_box_support(
     ctx: &world::WorldRef, body: &mut SimulatedAssembly, colliders: Colliders<'_>,
     surfaces: &[SurfaceProps], first: Patch, ties: &[Patch],
-) -> bool {
+) -> Option<Support> {
     let vy = body.lin_vel[1];
     if vy >= 0. || body.ang_vel != [0.; 3]
         || first.2.area <= 0. || first.2.normal[1] < 1. - 1e-12
-    { return false; }
+    { return None; }
     let resolved = if body.compound() {
         // Swept contacts number colliding solids, not all welded members.
         let members: Vec<_> = body.members.iter().enumerate()
@@ -1909,29 +1929,28 @@ fn vertical_box_support(
             .map(|&(ordinal, index, face)| (members[ordinal], index, face.area));
         box_support(ctx, body, colliders, surfaces, -vy, patches)
     } else {
-        if body.shape != 1 { return false; }
+        if body.shape != 1 { return None; }
         // Only skip a fully supported face when we know which local
         // dimension is vertical. Sideways boxes can rest on X or Z.
         if ties.is_empty() {
             let Some(k) = body.rot[3..6].iter().position(|y| y.abs() > 1. - 1e-12) else {
-                return false;
+                return None;
             };
             let half = body.collision_half();
             if first.2.area >= 4. * half[(k + 1) % 3] * half[(k + 2) % 3] {
-                return false;
+                return None;
             }
         }
         let patches = std::iter::once(&first).chain(ties)
             .map(|&(_, index, face)| (0, index, face.area));
         box_support(ctx, body, colliders, surfaces, -vy, patches)
-    };
-    if !resolved { return false; }
+    }?;
     body.grounded = body.lin_vel[1] == 0.;
     body.floor_index = Some(first.1);
     body.other_supports = (!ties.is_empty()).then(|| {
         ties.iter().map(|&(_, i, _)| colliders.get(i).id.clone()).collect()
     });
-    true
+    Some(resolved)
 }
 
 pub(super) fn ledge_tip(

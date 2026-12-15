@@ -4787,7 +4787,7 @@ fn integrate_assembly(
         return;
     }
 
-    if asm.humanoid_id.is_none() && round::swept_fixed(asm,h,colliders,shapes.bounds(index,asm)) {
+    if asm.humanoid_id.is_none() && round::swept_fixed(asm,h,colliders,surface_rows,shapes.bounds(index,asm)) {
         asm.grounded = false;
         return round::advance(ctx, asm, colliders, surface_rows, no_collide, h, substep_contacts, summaries, trace_end);
     }
@@ -4863,7 +4863,7 @@ fn axis_response(
             || (body.shape == 1 && (!hit.ties.is_empty() || body.lin_vel != [0.; 3])
                 && hit.first.area < 4. * body.half_size[0] * body.half_size[2]))
         && round::box_support(ctx, body, colliders, surfaces, -speed,
-            std::iter::once(&hit.first).chain(&hit.ties).map(|p| (p.member, p.index, p.area)))
+            std::iter::once(&hit.first).chain(&hit.ties).map(|p| (p.member, p.index, p.area))).is_some()
     {
         return body.lin_vel[axis] > 1e-8;
     }
@@ -4916,7 +4916,7 @@ fn axis_response(
                 round::ledge_tip(body, &hit, colliders, normal_delta, mu)
             } else {
                 hit.ties.is_empty() && round::box_support(ctx, body, colliders, surfaces,
-                    -speed, std::iter::once((patch.member, patch.index, patch.area)))
+                    -speed, std::iter::once((patch.member, patch.index, patch.area))).is_some()
             })
         {
             // Only recast a rising center. A descending center can still

@@ -130,6 +130,11 @@ fn ledge_rebound_targets_the_contact_not_the_center() {
                     near(u,v(0,impulse-15,0),"rebound translation")
                     near(w,r:Cross(v(0,impulse,0))*1.5,"rebound rotation")
                     assert(math.abs((u+w:Cross(r)).Y-15*e)<.001,"contact speed")
+                    -- Contact occurs halfway through the frame. A separating
+                    -- corner can leave the center moving down as it rotates.
+                    near(box.Position,v(0,50+u.Y/120,0),"remaining translation")
+                    local turn=CFrame.fromAxisAngle(w.Unit,w.Magnitude/120)
+                    near(box.CFrame.UpVector,rot*turn.UpVector,"remaining rotation")
                     if e==1 then
                         assert(math.abs(u:Dot(u)+2/3*w:Dot(w)-225)<.01,"energy")
                         assert(box.Position.Y>50.01,"lost remaining flight")
