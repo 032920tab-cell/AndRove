@@ -2259,7 +2259,16 @@ fn moving_support_load(
             }
             let length = read_number(ctx, id, "Length").unwrap_or(5.).max(0.);
             if length == 0. { return non_zero_vec3(velocity); }
-            if class == "RodConstraint" { rate.abs() > 1e-6 } else { dist >= length && rate > 1e-6 }
+            if class != "RodConstraint" { return dist >= length && rate > 1e-6; }
+            if rate.abs() > 1e-6 { return true; }
+            rod::limits(ctx, id).is_some_and(|angles| {
+                let fixed = usize::from(reversed);
+                // The support's frame sweeps the entire rod. At the sleeping
+                // end only the velocity of the support attachment matters.
+                let relative = scale3(add3(velocity, cross3(angular, delta)), -1.);
+                rod::cone_rate(delta, &frame, relative, angles[fixed]).1 > 1e-6
+                    || rod::cone_rate(scale3(delta, -1.), &other, velocity, angles[1 - fixed]).1 > 1e-6
+            })
         }
     }
 }

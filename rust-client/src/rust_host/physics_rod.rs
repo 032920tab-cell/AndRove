@@ -88,22 +88,32 @@ fn cone_speed(
     let (p, r, v, w, ..) = eval_endpoint(end, bodies);
     let (q, _, u, ..) = eval_endpoint(other, bodies);
     let delta = sub3(q, p);
-    let dir = normalize3(delta);
-    let axis = col0(&r);
-    let cosine = dot3(axis, dir);
-    if cosine > limit.cos() + 1e-8 {
-        return;
-    }
     let relative = sub3(sub3(u, v), cross3(w, delta));
+    let (tangent, speed) = cone_rate(delta, &r, relative, limit);
+    if speed > 0. {
+        constrain(end, other, bodies, q, tangent, speed);
+    }
+}
+
+// Use the same outward velocity test during wake detection and projection.
+pub(super) fn cone_rate(
+    delta: [f64; 3],
+    r: &[f64; 9],
+    relative: [f64; 3],
+    limit: f64,
+) -> ([f64; 3], f64) {
+    let dir = normalize3(delta);
+    let axis = col0(r);
+    let cosine = dot3(axis, dir);
+    if limit >= std::f64::consts::PI || cosine > limit.cos() + 1e-8 {
+        return ([0.; 3], 0.);
+    }
     let tangent = if limit < 1e-8 {
         normalize3(sub3(relative, scale3(dir, dot3(relative, dir))))
     } else {
         normalize3(sub3(scale3(dir, cosine), axis))
     };
-    let speed = dot3(relative, tangent);
-    if speed > 0. {
-        constrain(end, other, bodies, q, tangent, speed);
-    }
+    (tangent, dot3(relative, tangent))
 }
 
 pub(super) fn project(

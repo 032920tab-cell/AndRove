@@ -2284,6 +2284,49 @@ fn hinge_realigns_opposed_axes_and_shares_angular_momentum() {
 }
 
 #[test]
+fn rod_cones_wake_on_transverse_support_motion_at_either_end() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 0
+        cases = {}
+        for _,reverse in {false,true} do
+            for _,fixedCone in {false,true} do
+                local base = Instance.new("Part",workspace)
+                base.Anchored,base.CanCollide = true,false
+                base.Position = Vector3.new(0,50,#cases*10)
+                local tip = Instance.new("Part",workspace)
+                tip.Anchored,tip.CanCollide = false,false
+                tip.Position = base.Position + Vector3.new(4,0,0)
+                local a,b = Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                b.Axis = -Vector3.xAxis
+                local rod = Instance.new("RodConstraint",workspace)
+                rod.Length,rod.LimitsEnabled = 4,true
+                rod.Attachment0,rod.Attachment1 = if reverse then b else a,if reverse then a else b
+                rod.LimitAngle0 = if reverse == fixedCone then 180 else 0
+                rod.LimitAngle1 = 180 - rod.LimitAngle0
+                table.insert(cases,{base,tip,fixedCone})
+            end
+        end
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 6, 1./60.);
+    lua.load(r#"
+        for _,t in cases do
+            if t[3] then t[1].AssemblyAngularVelocity = Vector3.zAxis * 2
+            else t[1].AssemblyLinearVelocity = Vector3.yAxis * 8 end
+        end
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+    lua.load(r#"
+        for i,t in cases do
+            local tip = t[2]
+            local speed = tip.AssemblyLinearVelocity.Y
+            if not t[3] then speed -= 4 * tip.AssemblyAngularVelocity.Z end
+            assert(math.abs(speed-8)<.02,i.." got "..speed)
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn rod_angle_alone_wakes_a_stationary_assembly() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"
