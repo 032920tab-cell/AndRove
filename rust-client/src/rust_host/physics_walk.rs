@@ -510,6 +510,8 @@ impl Nearby<'_> {
     }
 }
 
+const PLASTIC: i32 = 256;
+
 /// Use the support actually selected by the solver. A terrain cell and
 /// another moving assembly can be floors too; a nearby wall cannot.
 pub(super) fn publish_floor(
@@ -521,7 +523,6 @@ pub(super) fn publish_floor(
     assemblies: &[SimulatedAssembly],
     last: &mut Option<(usize, i32)>,
 ) -> mlua::Result<()> {
-    const PLASTIC: i32 = 256;
     let material_of = |id| {
         read_enum_val(ctx, id, "Material")
             .and_then(|v| i32::try_from(v).ok())
@@ -547,6 +548,10 @@ pub(super) fn publish_floor(
     } else {
         PLASTIC
     };
+    publish_material(lua, ctx, hid, next)
+}
+
+pub(super) fn publish_material(lua: &Lua, ctx: &world::WorldRef, hid: &str, next: i32) -> mlua::Result<()> {
     let current = {
         let w = ctx.borrow();
         let Some(node) = w.nodes.peek(hid) else {

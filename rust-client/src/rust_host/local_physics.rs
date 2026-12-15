@@ -3916,6 +3916,10 @@ fn run_simulation(
             let loose_support = asm.resting_on.map(|idx| &assemblies[idx].root_id);
             finalize_humanoid_step(lua, ctx, state_rc, asm, hid, loose_support)?;
         } else {
+            let passive = passive_rigs.get(asm.root_id.as_ref()).copied();
+            if let Some(hid) = passive {
+                physics_walk::publish_material(lua, ctx, hid, geometry::terrain_voxels::MATERIAL_AIR)?;
+            }
             let mut st = state_rc.borrow_mut();
             for m in asm.parts() {
                 if !awake || m.id != asm.root_id.as_ref() {
@@ -3926,7 +3930,7 @@ fn run_simulation(
                 st.active_roots.insert(asm.root_id.to_string());
             }
             if !awake {
-                if let Some(&hid) = passive_rigs.get(asm.root_id.as_ref()) {
+                if let Some(hid) = passive {
                     if st.active_humanoids.get(hid).is_some_and(|ctrl| ctrl.move_to.is_none()) {
                         st.active_humanoids.remove(hid);
                     }
@@ -5738,6 +5742,12 @@ fn emit_humanoid_state_change(
 /// after takeoff. Read current root velocity so writes since the last
 /// step take effect immediately. Unsimulated rigs retain their fallback.
 pub(crate) fn relative_velocity(lua: &Lua, ctx: &world::WorldRef, id: &str) -> Option<[f64;3]> {
+    // No floor sensor means neither a cached conveyor nor a fallback ray
+    // should contribute velocity, even before the next simulation step.
+    if !humanoid_state::evaluates(ctx, id) {
+        let root = world::ref_id(&world::get_property(ctx, id, "RootPart").ok()?);
+        return Some(root.and_then(|r| read_vec3_prop(ctx, &r, "AssemblyLinearVelocity")).unwrap_or_default());
+    }
     let state = lua.app_data_ref::<LocalPhysicsRef>()?;
     let st = state.0.try_borrow().ok()?;
     if st.world_uid != ctx.borrow().uid || !st.local_owned_humanoids.contains(id) {

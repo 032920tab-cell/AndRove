@@ -68,6 +68,11 @@ fn toggling_evaluation_wakes_and_resettles_a_sleeping_rig() {
         h=workspace.Hero.Humanoid
         root=workspace.Hero.HumanoidRootPart
         root.CanCollide=true
+        materials={}
+        h:GetPropertyChangedSignal("FloorMaterial"):Connect(function()
+            table.insert(materials,h.FloorMaterial.Name)
+        end)
+        workspace.Baseplate.Material=Enum.Material.Brick
         h:Move(Vector3.zero)
     "#).exec().unwrap();
     step(5);
@@ -78,8 +83,17 @@ fn toggling_evaluation_wakes_and_resettles_a_sleeping_rig() {
     let runs = state.borrow().runs;
     step(10);
     assert_eq!(state.borrow().runs, runs, "disabled controller kept stepping");
-    lua.load("h.EvaluateStateMachine=true").exec().unwrap();
+    lua.load(r#"
+        assert(table.concat(materials,",")=="Brick,Air",table.concat(materials,","))
+        workspace.Baseplate.Material=Enum.Material.Slate
+    "#).exec().unwrap();
     step(5);
+    lua.load(r#"
+        assert(h.FloorMaterial==Enum.Material.Air and #materials==2)
+        h.EvaluateStateMachine=true
+    "#).exec().unwrap();
+    step(5);
+    lua.load("assert(table.concat(materials,',')=='Brick,Air,Slate',table.concat(materials,','))").exec().unwrap();
     lua.load("assert(math.abs(root.Position.Y-3)<.01,tostring(root.Position))").exec().unwrap();
 }
 
@@ -372,6 +386,37 @@ fn fast_walking_does_not_skip_thin_walls() {
         walk()
         steps(4)
         assert(math.abs(root.Position.X-4.20)<0.02,tostring(root.Position))
+    "#);
+}
+
+#[test]
+fn passive_rig_releases_floor_material_and_conveyor_velocity() {
+    run(r#"
+        local belt=block(0,1,0,60,2,12)
+        belt.Material=Enum.Material.Slate
+        belt.AssemblyLinearVelocity=v(9,0,0)
+        root.CFrame=CFrame.new(0,5,0)
+        h:Move(v(0,0,0),false)
+        steps(2)
+        assert(h.FloorMaterial==Enum.Material.Slate)
+        assert(h:GetRelativeVelocityAtFloor().Magnitude<.01)
+        h.EvaluateStateMachine=false
+        root.CanCollide=false
+        root.AssemblyLinearVelocity=v(13,0,0)
+        assert(h:GetRelativeVelocityAtFloor()==root.AssemblyLinearVelocity)
+        steps(1)
+        local relative=h:GetRelativeVelocityAtFloor()
+        assert((relative-root.AssemblyLinearVelocity).Magnitude<.01,tostring(relative))
+        belt:Destroy()
+        steps(15)
+        assert(h.FloorMaterial==Enum.Material.Air,tostring(h.FloorMaterial))
+        local replacement=block(0,1,0,60,2,12)
+        replacement.Material=Enum.Material.Brick
+        h.EvaluateStateMachine=true
+        root.CFrame=CFrame.new(0,5,0)
+        root.AssemblyLinearVelocity=v(0,0,0)
+        steps(2)
+        assert(h.FloorMaterial==Enum.Material.Brick,tostring(h.FloorMaterial))
     "#);
 }
 
