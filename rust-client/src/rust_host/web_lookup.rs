@@ -36,6 +36,10 @@ pub(crate) enum Request {
 }
 
 impl Request {
+    fn is_appearance(&self, user: i64, avatar: &Request) -> bool {
+        self == avatar || matches!(self, Request::Thumbnail(id, _) if *id == user)
+    }
+
     pub(crate) fn url(&self) -> &str {
         match self {
             Request::Get(url) | Request::PostJson(url, _) | Request::Thumbnail(_, url) => url,
@@ -478,6 +482,38 @@ mod deadline_tests {
     }
 
     #[test]
+    fn clearing_appearance_isolates_thumbnail_variants_and_late_replies() -> mlua::Result<()> {
+        let lua = Lua::new();
+        let state = state(&lua);
+        let head = Request::Thumbnail(71, "head".into());
+        let bust = Request::Thumbnail(71, "bust".into());
+        let other = Request::Thumbnail(72, "head".into());
+        let pending = Request::Thumbnail(71, "full".into());
+        let worker = Arc::new(OnceLock::new());
+        {
+            let mut s = state.borrow_mut();
+            for key in [&head, &bust, &other] {
+                s.cache.insert(key.clone(), Arc::new(Json::String("cached".into())));
+            }
+            s.in_flight.insert(pending.clone(), Arc::downgrade(&worker));
+        }
+        begin(&lua, start(&pending), true, (0,0))?;
+        clear_appearance(&lua, 71);
+        {
+            let mut s = state.borrow_mut();
+            assert!(s.cache.get(&head).is_none() && s.cache.get(&bust).is_none());
+            assert!(s.cache.get(&other).is_some());
+            assert!(!s.in_flight.contains_key(&pending));
+            assert_eq!(s.detached.len(), 1);
+            s.cache.insert(pending.clone(), Arc::new(Json::String("new".into())));
+        }
+        worker.set(Ok(Arc::new(Json::String("old".into())))).unwrap();
+        poll(&lua, 1, (0,0))?;
+        assert_eq!(state.borrow().cache.get(&pending).unwrap().as_str(), Some("new"));
+        Ok(())
+    }
+
+    #[test]
     fn abandoned_reply_drops_when_worker_finishes_without_another_poll() -> mlua::Result<()> {
         let lua = Lua::new();
         let state = state(&lua);
@@ -691,10 +727,17 @@ pub(super) fn clear_appearance(lua: &Lua, user: i64) {
     if let Some(state) = lua.app_data_ref::<StateRef>() {
         let mut s = state.borrow_mut();
         let request = avatar_request(user);
-        s.cache.remove(&request);
+        s.cache.clear_appearance(user, &request);
         // Existing waiters own the old slot. Removing its key prevents
         // new joins and poll's pointer check keeps stale replies out.
-        s.detach(&request);
+        let State { in_flight, detached, .. } = &mut *s;
+        in_flight.retain(|key, slot| {
+            if !key.is_appearance(user, &request) { return true; }
+            if slot.upgrade().is_some_and(|reply| reply.get().is_none()) {
+                detached.push(slot.clone());
+            }
+            false
+        });
     }
 }
 

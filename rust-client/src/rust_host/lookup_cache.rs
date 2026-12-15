@@ -41,6 +41,15 @@ impl Cache {
             self.bytes -= row.bytes;
         }
     }
+    pub(super) fn clear_appearance(&mut self, user: i64, avatar: &Request) {
+        self.rows.retain(|key, row| {
+            if key.is_appearance(user, avatar) {
+                self.bytes -= row.bytes;
+                return false;
+            }
+            true
+        });
+    }
     pub(super) fn insert(&mut self, q: Request, v: Arc<Json>) {
         if matches!(q, Request::Thumbnail(..)) && v.is_null() { return; }
         self.remove(&q);
