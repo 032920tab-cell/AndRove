@@ -134,6 +134,21 @@ impl Spin {
                 && (self.mode == 1 || (self.target - angle).abs() > 1e-5))
     }
 
+    pub(super) fn spin_load(&self, a: &Frame, b: &Frame, relative: [f64; 3]) -> bool {
+        let axis = col0(&mul_mat(a, &self.incline));
+        let rate = dot3(relative, axis);
+        non_zero_vec3(cross3(axis, relative))
+            || self.limits.is_some_and(|(lo, hi, _)| {
+                physics_socket::AngularStop::at(self.angle(a, b), lo, hi)
+                    .is_some_and(|side| side.blocks(rate))
+            })
+            || (self.torque > 0. && match self.mode {
+                1 => self.acceleration > 0. && (self.speed - rate).abs() > 1e-6,
+                2 => rate.abs() > 1e-6,
+                _ => false,
+            })
+    }
+
     pub(super) fn drive(
         &self,
         mc: &MechanicalConstraintSpec,
@@ -269,9 +284,8 @@ impl Spin {
         }
         if let Some((lo, hi, bounce)) = self.limits {
             let angle = self.angle(&a, &b);
-            let error = angle - angle.clamp(lo, hi);
-            if error.abs() > 1e-10 {
-                Socket::limit(mc, bodies, axis, error, bounce);
+            if let Some(stop) = physics_socket::AngularStop::at(angle, lo, hi) {
+                Socket::correct(mc, bodies, axis, angle - angle.clamp(lo, hi), Some((stop, bounce)));
             }
         }
     }

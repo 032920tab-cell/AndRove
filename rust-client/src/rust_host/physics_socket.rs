@@ -2,6 +2,35 @@
 use super::*;
 
 #[derive(Clone, Copy)]
+pub(super) enum AngularStop {
+    Lower,
+    Upper,
+    Locked,
+}
+
+impl AngularStop {
+    pub(super) fn at(angle: f64, lo: f64, hi: f64) -> Option<Self> {
+        if lo == hi {
+            Some(Self::Locked)
+        } else if angle <= lo + 1e-10 {
+            Some(Self::Lower)
+        } else if angle >= hi - 1e-10 {
+            Some(Self::Upper)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn blocks(self, rate: f64) -> bool {
+        match self {
+            Self::Locked => rate != 0.,
+            Self::Lower => rate < 0.,
+            Self::Upper => rate > 0.,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Socket {
     universal: bool,
     cone: Option<f64>,
@@ -55,6 +84,13 @@ impl Socket {
             })
     }
 
+    pub(super) fn spin_load(self, a: &[f64; 9], b: &[f64; 9], relative: [f64; 3]) -> bool {
+        self.friction > 0. || self.twist.is_some_and(|(lo, hi)| {
+            AngularStop::at(twist(a, b), lo, hi)
+                .is_some_and(|side| side.blocks(dot3(relative, col0(b))))
+        })
+    }
+
     pub(super) fn damp(
         self,
         mc: &MechanicalConstraintSpec,
@@ -67,7 +103,7 @@ impl Socket {
         let (a, b) = (mc.ep0.body(), mc.ep1.body());
         if let Some(i) = a.or(b) {
             let other = if a.is_some() { b } else { None };
-            let target = other.map_or([0.; 3], |j| bodies[j].ang_vel);
+            let target = if a.is_some() { &mc.ep1 } else { &mc.ep0 }.angular(bodies);
             physics_angular::drive(bodies, i, other, target, self.friction * h);
         }
     }
@@ -105,9 +141,9 @@ impl Socket {
             let (_, r0, ..) = eval_endpoint(&mc.ep0, bodies);
             let (_, r1, ..) = eval_endpoint(&mc.ep1, bodies);
             let angle = twist(&r0, &r1);
-            let correction = angle - angle.clamp(lo, hi);
-            if correction.abs() > 1e-10 {
-                Self::limit(mc, bodies, col0(&r1), correction, self.restitution);
+            if let Some(stop) = AngularStop::at(angle, lo, hi) {
+                Self::correct(mc, bodies, col0(&r1), angle - angle.clamp(lo, hi),
+                    Some((stop, self.restitution)));
             }
         }
         pin(mc, bodies);
@@ -120,15 +156,15 @@ impl Socket {
         error: f64,
         restitution: f64,
     ) {
-        Self::correct(mc, bodies, axis, error, Some(restitution));
+        Self::correct(mc, bodies, axis, error, Some((AngularStop::Upper, restitution)));
     }
 
-    fn correct(
+    pub(super) fn correct(
         mc: &MechanicalConstraintSpec,
         bodies: &mut [SimulatedAssembly],
         axis: [f64; 3],
         error: f64,
-        stop: Option<f64>,
+        stop: Option<(AngularStop, f64)>,
     ) {
         let (a, b) = (mc.ep0.body(), mc.ep1.body());
         let response = |id: Option<usize>| id.map_or(0., |i| dot3(axis, bodies[i].spin(axis)));
@@ -137,13 +173,12 @@ impl Socket {
         if sum <= 0. {
             return;
         }
-        let speed = |id: Option<usize>| id.map_or(0., |i| dot3(axis, bodies[i].ang_vel));
-        let rate = speed(b) - speed(a);
+        let rate = dot3(axis, sub3(mc.ep1.angular(bodies), mc.ep0.angular(bodies)));
         // Only an outward velocity should bounce off a stop.
         let impulse = match stop {
-            Some(restitution) if rate * error > 0. => rate * (1. + restitution) / sum,
+            Some((AngularStop::Locked, _)) | None => rate / sum,
+            Some((side, restitution)) if side.blocks(rate) => rate * (1. + restitution) / sum,
             Some(_) => 0.,
-            None => rate / sum,
         };
         if impulse.abs() < 1e-14 && error.abs() < 1e-12 {
             return;
@@ -229,6 +264,12 @@ fn twist(r0: &[f64; 9], r1: &[f64; 9]) -> f64 {
 }
 
 impl ConstraintEndpoint {
+    fn angular(&self, bodies: &[SimulatedAssembly]) -> [f64; 3] {
+        match self {
+            Self::Static { angular, .. } => *angular,
+            Self::Assembly { asm_idx, .. } => bodies[*asm_idx].ang_vel,
+        }
+    }
     pub(super) fn body(&self) -> Option<usize> {
         match self {
             Self::Static { .. } => None,

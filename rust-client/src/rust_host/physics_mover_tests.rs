@@ -204,6 +204,63 @@ fn hinge_uses_support_motion_and_motor_speed_relative_to_the_pivot() {
 }
 
 #[test]
+fn angular_stops_and_brakes_use_support_spin_in_either_order() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 0
+        cases = {}
+        local function pair(cls,reverse,mode,rate,expected)
+            local base = Instance.new("Part",workspace)
+            base.Anchored,base.CanCollide = true,false
+            base.Position = Vector3.new(0,50,#cases*10)
+            local tip = Instance.new("Part",workspace)
+            tip.Anchored,tip.CanCollide = false,false
+            tip.Position = base.Position
+            local a,b = Instance.new("Attachment",base),Instance.new("Attachment",tip)
+            local c = Instance.new(cls,workspace)
+            c.Attachment0,c.Attachment1 = if reverse then b else a,if reverse then a else b
+            local prefix = if cls == "CylindricalConstraint" then "Angular" else ""
+            if mode == "brake" then
+                if cls == "BallSocketConstraint" then
+                    c.MaxFrictionTorque = 1e6
+                else
+                    c[prefix.."ActuatorType"] = Enum.ActuatorType.Motor
+                    c.AngularVelocity,c.MotorMaxTorque = 0,1e6
+                end
+            else
+                local key = if cls == "BallSocketConstraint" then "Twist" else ""
+                c[key.."LowerAngle"] = if mode == "upper" then -60 else 0
+                c[key.."UpperAngle"] = if mode == "lower" then 60 else 0
+                c[key..prefix.."LimitsEnabled"] = true
+                c[prefix.."Restitution"] = .5
+            end
+            local sign = if reverse then -1 else 1
+            table.insert(cases,{base,tip,rate*sign,expected*sign,cls,mode})
+        end
+        for _,cls in {"HingeConstraint","CylindricalConstraint","BallSocketConstraint"} do
+            for _,reverse in {false,true} do
+                pair(cls,reverse,"lower",4,6)
+                pair(cls,reverse,"lower",-4,0)
+                pair(cls,reverse,"upper",-4,-6)
+                pair(cls,reverse,"upper",4,0)
+                pair(cls,reverse,"locked",-4,-4)
+                pair(cls,reverse,"brake",4,4)
+            end
+        end
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 6, 1./60.);
+    lua.load("for _,t in cases do t[1].AssemblyAngularVelocity = Vector3.new(t[3],0,0) end")
+        .exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+    lua.load(r#"
+        for i,t in cases do
+            local actual = t[2].AssemblyAngularVelocity.X
+            assert(math.abs(actual-t[4])<1e-4, i.." "..t[5].." "..t[6].." got "..actual.." expected "..t[4])
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn moving_rails_engage_only_outward_stops_and_hold_locked_sliders() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

@@ -2055,20 +2055,28 @@ fn moving_support_load(
     let Some((point, frame)) = read_attachment_world_frame(ctx, att) else { return false };
     let Some((origin, _)) = read_part_frame(ctx, part) else { return false };
     let (velocity, angular) = support_motion(ctx, part, origin, point);
+    if non_zero_vec3(angular) && matches!(class, "HingeConstraint" | "CylindricalConstraint" | "BallSocketConstraint") {
+        let Some((_, other)) = read_attachment_world_frame(ctx, other_att) else { return false };
+        let (a, b, relative) = if reversed { (other, frame, angular) }
+            else { (frame, other, scale3(angular, -1.)) };
+        let loaded = match class {
+            "HingeConstraint" => cylinder::Spin::hinge(ctx, id).spin_load(&a, &b, relative),
+            "CylindricalConstraint" => cylinder::Spin::read(ctx, id).spin_load(&a, &b, relative),
+            _ => physics_socket::Socket::read(ctx, id, class).spin_load(&a, &b, relative),
+        };
+        if loaded { return true; }
+    }
     match class {
         "PrismaticConstraint" | "CylindricalConstraint" => {
             let Some((tip, other)) = read_attachment_world_frame(ctx, other_att) else { return false };
-            let (rail, slider) = if reversed { (other, frame) } else { (frame, other) };
+            let rail = if reversed { other } else { frame };
             let axis = col0(&rail);
             let delta = if reversed { sub3(point, tip) } else { sub3(tip, point) };
             let relative = if reversed { velocity } else {
                 scale3(add3(velocity, cross3(angular, delta)), -1.)
             };
-            if non_zero_vec3(cross3(axis, relative)) || (if class == "PrismaticConstraint" {
-                non_zero_vec3(angular)
-            } else {
-                non_zero_vec3(cross3(col0(&slider), angular))
-            }) {
+            if non_zero_vec3(cross3(axis, relative))
+                || (class == "PrismaticConstraint" && non_zero_vec3(angular)) {
                 return true;
             }
             let speed = dot3(relative, axis);
@@ -2086,9 +2094,7 @@ fn moving_support_load(
                 _ => false,
             }
         }
-        "HingeConstraint" => non_zero_vec3(velocity)
-            || non_zero_vec3(cross3(col0(&frame), angular)),
-        "BallSocketConstraint" => non_zero_vec3(velocity),
+        "HingeConstraint" | "BallSocketConstraint" => non_zero_vec3(velocity),
         _ => {
             let Some((tip, other)) = read_attachment_world_frame(ctx, other_att)
                 else { return false };
