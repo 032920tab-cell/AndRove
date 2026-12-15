@@ -1907,6 +1907,10 @@ fn public_catalog_decodes_typed_fields_and_unblocks_all_waiters() -> Result<()> 
             assert(b.Name=="Body" and b.Items[1].AssetType=="Hat")
             b.Items[1].Id=3
             assert(assets:GetBundleDetailsAsync(4).Items[1].Id==42)
+            local m=game:GetService("MarketplaceService")
+            local bundle=m:GetProductInfoAsync(4,Enum.InfoType.Bundle)
+            assert(bundle.BundleId==4 and bundle.Name=="Body" and bundle.Items==nil)
+            assert(bundle.AssetId==nil and bundle.IsForSale==nil)
             assert(a:GetRecommendedBundlesAsync(4)[1].Items[1].Id==42)
             local page=a:GetBundlesByAssetIdAsync(42)
             assert(page:IsA("CatalogPages") and not page.IsFinished)
@@ -1950,6 +1954,55 @@ fn public_catalog_decodes_typed_fields_and_unblocks_all_waiters() -> Result<()> 
         "shared lookups should coalesce or hit cache: {log:?}"
     );
     Ok(())
+}
+
+#[test]
+fn marketplace_public_ids_are_scoped_by_kind_and_experience() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::Arc;
+    struct Canned;
+    impl Fetch for Canned {
+        fn fetch(&self, req: &Request) -> std::result::Result<serde_json::Value, String> {
+            Ok(match req.url() {
+                "https://apis.roblox.com/game-passes/v1/game-passes/42/product-info" =>
+                    json!({"TargetId":42,"ProductId":100,"Name":"Access","PriceInRobux":5,"Owned":true}),
+                "https://apis.roblox.com/game-passes/v1/game-passes/43/product-info" =>
+                    json!({"TargetId":42,"ProductId":43,"Name":"Wrong pass"}),
+                "https://apis.roblox.com/developer-products/v1/developer-products/42/details" =>
+                    json!({"ProductId":42,"DisplayName":"Paint","UniverseId":301,"PriceInRobux":3}),
+                "https://apis.roblox.com/developer-products/v1/developer-products/43/details" =>
+                    json!({"ProductId":43,"Name":"Wrong game","UniverseId":302}),
+                "https://apis.roblox.com/developer-products/v1/developer-products/44/details" =>
+                    json!({"ProductId":43,"TargetId":44,"Name":"Wrong product","UniverseId":301}),
+                _ => return Err("unexpected request".into()),
+            })
+        }
+    }
+    let (lua, w) = setup()?;
+    world::set_engine_property(&w, "game", "GameId", json!(301), None)?;
+    let s = scheduler_for(&lua)?;
+    set_fetch(&lua, Arc::new(Canned));
+    lua.load(r#"
+        task.spawn(function()
+            local m=game:GetService("MarketplaceService")
+            local t=Enum.InfoType
+            local pass=m:GetProductInfo(42,t.GamePass)
+            assert(pass.Name=="Access" and pass.GamePassId==42 and pass.ProductId==100)
+            assert(pass.TargetId==42 and pass.Owned==nil and pass.PriceInRobux==5)
+            local item=m:GetProductInfoAsync(42,t.Product)
+            assert(item.Name=="Paint" and item.ProductId==42 and item.UniverseId==301)
+            assert(not pcall(m.GetProductInfo,m,43,t.GamePass))
+            assert(not pcall(m.GetProductInfo,m,43,t.Product))
+            assert(not pcall(m.GetProductInfo,m,44,t.Product))
+            done=true
+        end)
+    "#).exec()?;
+    for _ in 0..150 {
+        tick(&lua, &s);
+        if lua.load("return done==true").eval::<bool>()? { return Ok(()); }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load("assert(done)").exec()
 }
 
 #[test]

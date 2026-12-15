@@ -3915,6 +3915,8 @@ fn web_backed_methods_answer_from_roblox_and_cache() {
                 "https://badges.roblox.com/v1/users/77/badges/awarded-dates?badgeIds=42" => json!({"data": [{"badgeId": 42}]}),
                 "https://economy.roblox.com/v2/assets/1818/details" => json!({"Name": "Classic Sword", "AssetId": 1818, "PriceInRobux": 0, "Owned":true}),
                 "https://economy.roblox.com/v2/assets/1819/details" => json!({"Name": "Wrong", "AssetId": 1818}),
+                "https://apis.roblox.com/game-passes/v1/game-passes/1818/product-info" =>
+                    json!({"TargetId":1819, "ProductId":1818, "Name":"Wrong pass"}),
                 other => return Err(format!("unexpected request {other}")),
             })
         }

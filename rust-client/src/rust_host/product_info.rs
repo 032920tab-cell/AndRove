@@ -12,6 +12,7 @@ pub(in crate::rust_host) fn start(
     lua: &Lua, ctx: &WorldRef, method: &str, args: MultiValue,
 ) -> mlua::Result<crate::rust_host::web_lookup::Start> {
     use crate::rust_host::web_lookup::{Request, Start};
+    use crate::rust_host::enums;
     if !(1..=2).contains(&args.len()) {
         return Err(mlua::Error::runtime(format!("{method} expects (assetId, infoType?)")));
     }
@@ -20,25 +21,39 @@ pub(in crate::rust_host) fn start(
         return Err(invalid());
     }
     let kind = match args.get(1) {
-        None | Some(Value::Nil) => "Asset".to_owned(),
-        Some(Value::UserData(ud)) if crate::rust_host::enums::enum_item_matches(ud, "InfoType")? =>
-            crate::rust_host::enums::enum_item_name(ud)?,
+        None | Some(Value::Nil) => "Asset",
+        Some(Value::UserData(ud)) if enums::enum_item_matches(ud, "InfoType")? =>
+            enums::catalog_name("InfoType", enums::enum_item_value(ud)?.into()).ok_or_else(invalid)?,
         _ => return Err(mlua::Error::runtime(format!("{method} infoType must be an Enum.InfoType item"))),
     };
-    let asset = kind == "Asset";
+    let weak = std::rc::Rc::downgrade(ctx);
     Start::session_first(
         lua, ctx,
-        move |lua, ctx| Ok(lookup(lua, ctx, &kind, id)?
+        move |lua, ctx| Ok(lookup(lua, ctx, kind, id)?
             .map(|info| MultiValue::from_vec(vec![Value::Table(info)]))),
-        move || {
-            if !asset { return Err(invalid()); }
-            Ok(Request::Get(format!("https://economy.roblox.com/v2/assets/{id}/details")))
-        },
+        move || Ok(Request::Get(match kind {
+            "Asset" => format!("https://economy.roblox.com/v2/assets/{id}/details"),
+            "Bundle" => format!("https://catalog.roblox.com/v1/bundles/{id}/details"),
+            "GamePass" => format!("https://apis.roblox.com/game-passes/v1/game-passes/{id}/product-info"),
+            "Product" => format!("https://apis.roblox.com/developer-products/v1/developer-products/{id}/details"),
+            _ => return Err(invalid()),
+        })),
         std::rc::Rc::new(move |lua, row| {
-            if positive(row, "AssetId") != Some(id) || !catalog_fields_match(row, "Asset", id) {
-                return Err(invalid());
-            }
-            Ok(MultiValue::from_vec(vec![Value::Table(public_info(lua, row, "Asset", id)?)]))
+            let info = match kind {
+                "Bundle" => catalog_info(lua, row, kind, id)?,
+                "Asset" if positive(row, "AssetId") == Some(id)
+                    && catalog_fields_match(row, kind, id) => public_info(lua, row, kind, id)?,
+                // A pass's ProductId is a separate identifier, not the pass ID.
+                "GamePass" if positive(row, "TargetId").or_else(|| positive(row, "GamePassId")) == Some(id)
+                    && positive(row, "ProductId").is_some() => public_info(lua, row, kind, id)?,
+                "Product" if positive(row, "ProductId") == Some(id) => {
+                    let ctx = weak.upgrade().ok_or_else(invalid)?;
+                    if !matches_universe(row, scoped_user::experience(&ctx)) { return Err(invalid()); }
+                    public_info(lua, row, kind, id)?
+                }
+                _ => return Err(invalid()),
+            };
+            Ok(MultiValue::from_vec(vec![Value::Table(info)]))
         }),
     )
 }
@@ -74,7 +89,8 @@ pub(in crate::rust_host) fn validate_target(row: &Json, kind: &str, id: i64) -> 
 fn public_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Table> {
     let target = validate_target(row, kind, id)?;
     let out = lua.create_table()?;
-    out.raw_set("Name", row["Name"].as_str().ok_or_else(invalid)?)?;
+    let name = row.get("Name").unwrap_or(&row["DisplayName"]);
+    out.raw_set("Name", name.as_str().ok_or_else(invalid)?)?;
     out.raw_set(target, id)?;
     out.raw_set("TargetId", id)?;
     for key in [
