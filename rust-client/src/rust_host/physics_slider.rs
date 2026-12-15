@@ -11,6 +11,15 @@ pub(super) enum Stop {
 }
 
 impl Stop {
+    pub(super) fn permits(self, direction: f64) -> bool {
+        match self {
+            Self::Locked => false,
+            Self::Lower => direction >= 0.,
+            Self::Upper => direction <= 0.,
+            Self::Free => true,
+        }
+    }
+
     pub(super) fn at(position: f64, lo: f64, hi: f64) -> Self {
         if lo == hi {
             Self::Locked
@@ -82,12 +91,24 @@ pub(super) fn drive_limits(kind: &ConstraintKind, station: f64, h: f64) -> Optio
         speed,
         responsiveness,
         target_position,
+        limits_enabled,
+        lower_limit,
+        upper_limit,
         ..
     } = *kind
     else {
         return None;
     };
+    let stop = if limits_enabled {
+        Stop::at(station, lower_limit.min(upper_limit), lower_limit.max(upper_limit))
+    } else {
+        Stop::Free
+    };
+    // A drive pushing into an already engaged stop cannot create a new
+    // impact. Leave any incoming momentum to the restitution solver.
     match actuator_type {
+        1 if !stop.permits(velocity) => None,
+        2 if !stop.permits(target_position - station) => None,
         1 if motor_max_force > 0. => Some((velocity, motor_max_accel * h, motor_max_force * h)),
         2 if servo_max_force > 0. => {
             let request = (target_position - station) * responsiveness.min(1. / h);

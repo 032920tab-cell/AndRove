@@ -1432,6 +1432,55 @@ fn explicit_steps_include_received_drives_and_joints_only_for_selected_parts() {
 }
 
 #[test]
+fn powered_stops_do_not_launch_stationary_bodies_but_release_inward() {
+    run(r#"
+        p.Anchored=true
+        for _,class in {"PrismaticConstraint","HingeConstraint","CylindricalConstraint"} do
+            for _,angular in {false,true} do
+                if angular and class=="PrismaticConstraint" or not angular and class=="HingeConstraint" then continue end
+                for _,fixed in {true,false} do
+                    for _,direction in {-1,1} do
+                        for _,mode in {Enum.ActuatorType.Motor,Enum.ActuatorType.Servo} do
+                            local left,x=body(0)
+                            left.Anchored=fixed
+                            local right,y=body(0)
+                            local c=Instance.new(class,left)
+                            c.Attachment0,c.Attachment1=x,y
+                            local spin=angular and class=="CylindricalConstraint"
+                            c[spin and "AngularActuatorType" or "ActuatorType"]=mode
+                            c[spin and "AngularLimitsEnabled" or "LimitsEnabled"]=true
+                            c[spin and "AngularRestitution" or "Restitution"]=1
+                            c[angular and "LowerAngle" or "LowerLimit"]=direction==1 and -20 or 0
+                            c[angular and "UpperAngle" or "UpperLimit"]=direction==1 and 0 or 20
+                            c[angular and "MotorMaxTorque" or "MotorMaxForce"]=1e6
+                            c[angular and "ServoMaxTorque" or "ServoMaxForce"]=1e6
+                            c[angular and "AngularSpeed" or "Speed"]=8
+                            local function drive(d)
+                                c[angular and "AngularVelocity" or "Velocity"]=8*d
+                                c[angular and "TargetAngle" or "TargetPosition"]=10*d
+                                workspace:StepPhysics(1/240)
+                                local k=angular and "AssemblyAngularVelocity" or "AssemblyLinearVelocity"
+                                return (right[k]-left[k]).X
+                            end
+                            local label=class.." "..tostring(mode).." "..tostring(fixed).." "..direction
+                            local blocked=drive(direction)
+                            assert(math.abs(blocked)<.001,label.." launched "..blocked)
+                            local velocity=angular and "AssemblyAngularVelocity" or "AssemblyLinearVelocity"
+                            right[velocity]=v(4*direction,0,0)
+                            local impact=drive(direction)
+                            assert(math.abs(impact+4*direction)<.01,label.." impact "..impact)
+                            assert(drive(-direction)*direction<-.1,label.." stuck")
+                            left:Destroy()
+                            right:Destroy()
+                        end
+                    end
+                end
+            end
+        end
+    "#);
+}
+
+#[test]
 fn automatic_terrain_drives_sleep_without_motion_and_wake_when_reenabled() {
     for (class, angular) in [
         ("PrismaticConstraint", false),
@@ -1481,6 +1530,13 @@ fn automatic_terrain_drives_sleep_without_motion_and_wake_when_reenabled() {
         lua.load("c.Attachment0.Position=Vector3.new(0,50,0)").exec().unwrap();
         tests::pump_frames(&lua,&ctx,&sched,3,1./60.);
         lua.load("c[gain]=20").exec().unwrap();
+        lua.load(r#"
+            c[mode=="AngularActuatorType" and "AngularLimitsEnabled" or "LimitsEnabled"]=true
+            c[angular and "LowerAngle" or "LowerLimit"]=-20
+            c[angular and "UpperAngle" or "UpperLimit"]=0
+        "#).exec().unwrap();
+        assert!(!awake(),"{class} drive blocked by upper stop");
+        lua.load("c[mode=='AngularActuatorType' and 'AngularLimitsEnabled' or 'LimitsEnabled']=false").exec().unwrap();
         if angular {
             lua.load("c.TargetAngle=360").exec().unwrap();
             assert!(!awake(),"{class} equivalent angle");

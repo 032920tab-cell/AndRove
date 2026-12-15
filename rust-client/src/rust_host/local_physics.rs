@@ -2448,13 +2448,24 @@ fn mechanical_constraint_wants_wake(
             if len3(perp) > 1.0e-3 {
                 return true;
             }
+            let stop = if read_bool(ctx, id, "LimitsEnabled") == Some(true) {
+                let a = read_number(ctx, id, "LowerLimit").unwrap_or(0.);
+                let b = read_number(ctx, id, "UpperLimit").unwrap_or(5.);
+                let (lo, hi) = (a.min(b), a.max(b));
+                if s < lo - 1.0e-3 || s > hi + 1.0e-3 {
+                    return true;
+                }
+                slider::Stop::at(s, lo, hi)
+            } else {
+                slider::Stop::Free
+            };
             let act = read_enum_val(ctx, id, "ActuatorType").unwrap_or(0);
             if act == 1 {
                 let max_f = read_number_allow_inf(ctx, id, "MotorMaxForce")
                     .unwrap_or(0.0)
                     .max(0.0);
                 let vel = read_number(ctx, id, "Velocity").unwrap_or(0.0);
-                if max_f > 0.0 && vel.abs() > 1.0e-5
+                if max_f > 0.0 && vel.abs() > 1.0e-5 && stop.permits(vel)
                     && read_number_allow_inf(ctx, id, "MotorMaxAcceleration").unwrap_or(f64::INFINITY) > 0.
                 {
                     return true;
@@ -2464,18 +2475,10 @@ fn mechanical_constraint_wants_wake(
                     .unwrap_or(0.0)
                     .max(0.0);
                 let target = read_number(ctx, id, "TargetPosition").unwrap_or(0.0);
-                if max_f > 0.0 && (target - s).abs() > 1.0e-3
+                if max_f > 0.0 && (target - s).abs() > 1.0e-3 && stop.permits(target - s)
                     && read_number_allow_inf(ctx, id, "Speed").unwrap_or(0.) > 0.
                     && read_number(ctx, id, "LinearResponsiveness").unwrap_or(18.) > 0.
                 {
-                    return true;
-                }
-            }
-            if read_bool(ctx, id, "LimitsEnabled").unwrap_or(false) {
-                let raw_lo = read_number(ctx, id, "LowerLimit").unwrap_or(0.0);
-                let raw_hi = read_number(ctx, id, "UpperLimit").unwrap_or(5.0);
-                let (lo, hi) = (raw_lo.min(raw_hi), raw_lo.max(raw_hi));
-                if s < lo - 1.0e-3 || s > hi + 1.0e-3 {
                     return true;
                 }
             }

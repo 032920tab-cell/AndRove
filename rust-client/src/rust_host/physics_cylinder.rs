@@ -135,8 +135,9 @@ impl Spin {
                 .limits
                 .is_some_and(|(lo, hi, _)| angle < lo - 1e-5 || angle > hi + 1e-5)
             || (self.torque > 0. && self.speed != 0. && match self.mode {
-                1 => self.acceleration > 0.,
-                2 => self.gain > 0. && self.servo_error(angle).abs() > 1e-5,
+                1 => self.acceleration > 0. && !self.blocked(angle, self.speed),
+                2 => self.gain > 0. && self.servo_error(angle).abs() > 1e-5
+                    && !self.blocked(angle, self.servo_error(angle)),
                 _ => false,
             })
     }
@@ -232,6 +233,11 @@ impl Spin {
         }
     }
 
+    fn blocked(&self, angle: f64, direction: f64) -> bool {
+        self.limits.and_then(|(lo, hi, _)| physics_socket::AngularStop::at(angle, lo, hi))
+            .is_some_and(|stop| stop.blocks(direction))
+    }
+
     fn servo_error(&self, angle: f64) -> f64 {
         let error = self.target - angle;
         if self.limits.is_none() { wrap_pi(error) } else { error }
@@ -239,10 +245,18 @@ impl Spin {
 
     fn change(&self, speed: f64, h: f64, a: &Frame, b: &Frame) -> f64 {
         if self.mode == 1 {
+            if self.limits.is_some() && self.blocked(self.angle(a, b), self.speed) {
+                return 0.;
+            }
             let cap = self.acceleration * h;
             (self.speed - speed).clamp(-cap, cap)
         } else {
-            let wanted = self.servo_error(self.angle(a, b)) * self.gain.min(1. / h);
+            let angle = self.angle(a, b);
+            let error = self.servo_error(angle);
+            if self.blocked(angle, error) {
+                return 0.;
+            }
+            let wanted = error * self.gain.min(1. / h);
             wanted.clamp(-self.speed, self.speed) - speed
         }
     }
