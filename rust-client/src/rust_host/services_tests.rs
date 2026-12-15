@@ -199,6 +199,45 @@ fn stats_reads_only_fixture_measured_rtt() {
 }
 
 #[test]
+fn stats_ping_tracks_only_the_active_network_item() {
+    let snapshot = json!({"version":1,"sequence":1,"services":{"Stats":"stats","Players":"players"},
+        "nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"players","class_name":"Players","name":"Players","parent":"game"},
+            {"id":"player","class_name":"Player","name":"Tester","parent":"players"},
+            {"id":"stats","class_name":"Stats","name":"Stats","parent":"game"},
+            {"id":"network","class_name":"StatsItem","name":"Network","parent":"stats"},
+            {"id":"server","class_name":"StatsItem","name":"ServerStatsItem","parent":"network"},
+            {"id":"ping","class_name":"StatsItem","name":"Data Ping","parent":"server",
+             "properties":{"Value":14.0,"ValueString":"14 ms"}},
+            {"id":"other","class_name":"StatsItem","name":"Data Ping","parent":"stats",
+             "properties":{"Value":87.0,"ValueString":"87 ms"}}
+        ]});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    crate::rust_host::install_bindings(&lua, &world).unwrap();
+    lua.load(r#"
+        item=stats().Network.ServerStatsItem["Data Ping"]
+        other=stats()["Data Ping"]
+        player=game:GetService("Players").Tester
+        function check(ms,str)
+            assert(item:GetValue()==ms and item:GetValueString()==str)
+            assert(math.abs(player:GetNetworkPing()-ms/1000)<1e-7)
+            assert(other:GetValue()==87 and other:GetValueString()=="87 ms")
+        end
+    "#).exec().unwrap();
+    for (sample, check) in [
+        (json!(14.25), "check(14.25,'14.250 ms')"),
+        (json!(0.), "check(0,'0.000 ms')"),
+        (json!(-1.), "check(14,'14 ms')"),
+        (json!(null), "check(14,'14 ms')"),
+    ] {
+        world.borrow_mut().snapshot["session_stats"] = json!({"network_rtt_ms":sample});
+        lua.load(check).exec().unwrap();
+    }
+}
+
+#[test]
 fn stats_data_rates_come_from_the_session() {
     let (lua, world) = setup();
     let read = "local s = game:GetService('Stats') return s.DataReceiveKbps, s.DataSendKbps";

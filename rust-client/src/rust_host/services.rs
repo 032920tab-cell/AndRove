@@ -1289,7 +1289,7 @@ fn stats_item_method(
             "{method} takes no arguments"
         )));
     }
-    let is_data_ping = {
+    let measured_rtt = {
         let world = ctx.borrow();
         let Some(class_name) = world.nodes.class_name(id) else {
             return Err(mlua::Error::RuntimeError("StatsItem is unavailable".into()));
@@ -1297,17 +1297,10 @@ fn stats_item_method(
         if class_name != "StatsItem" {
             return Err(expected("StatsItem", method));
         }
-        world.nodes.name_matches(id, "Data Ping")
-    };
-    let measured_rtt = if is_data_ping {
-        ctx.borrow()
-            .snapshot
-            .get("session_stats")
-            .and_then(|stats| stats.get("network_rtt_ms"))
-            .and_then(Json::as_f64)
-            .filter(|v| v.is_finite() && *v >= 0.0)
-    } else {
-        None
+        session_ping_ms(&world).filter(|_| {
+            world.nodes.name_matches(id, "Data Ping")
+                && network_ping_item(&world).as_deref() == Some(id)
+        })
     };
     let mut out = MultiValue::new();
     match method {
@@ -1346,9 +1339,9 @@ fn stats_network(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Val
         return Ok(None);
     }
     fn item(lua: &Lua, ctx: &WorldRef, parent: &str, name: &str) -> mlua::Result<String> {
-        if let Some(child) = world::children(ctx, parent).into_iter().find(|child| {
-            ctx.borrow().nodes.name_matches(child, name)
-        }) { return Ok(child); }
+        if let Some(child) = ctx.borrow().first_child_named(parent, name) {
+            return Ok(child);
+        }
         // Engine-owned StatsItems are not script-creatable. No default numeric
         // value is supplied: GetValue still requires an actual measurement.
         let value = world::create_internal_node(lua, ctx, "StatsItem", Some(parent), Default::default())?;
@@ -1753,51 +1746,36 @@ fn exact_i64_arg(values: &[Value], method: &str, name: &str) -> mlua::Result<i64
     }
 }
 
+fn session_ping_ms(world: &world::World) -> Option<f64> {
+    world.snapshot.get("session_stats")?.get("network_rtt_ms")?.as_f64()
+        .filter(|ms| ms.is_finite() && *ms >= 0.)
+}
+
+// Resolve the same item as Stats.Network.ServerStatsItem["Data Ping"].
+// A similarly named item elsewhere retains its own snapshot values.
+fn network_ping_item(world: &world::World) -> Option<String> {
+    let stats = world.services.get("Stats")
+        .filter(|sid| world.nodes.class_name(sid) == Some("Stats") && world.nodes.is_live(sid))
+        .cloned()
+        .or_else(|| world.nodes.first_live_id_of_class("Stats"))?;
+    let network = world.first_child_named(&stats, "Network")?;
+    let server = world.first_child_named(&network, "ServerStatsItem")?;
+    world.first_child_named(&server, "Data Ping")
+        .filter(|id| world.nodes.class_name(id) == Some("StatsItem"))
+}
+
 fn resolve_network_ping_seconds(ctx: &WorldRef) -> f64 {
-    let session_rtt_ms = {
+    let item = {
         let world = ctx.borrow();
-        world
-            .snapshot
-            .get("session_stats")
-            .and_then(|stats| stats.get("network_rtt_ms"))
-            .and_then(Json::as_f64)
-            .filter(|v| v.is_finite() && *v >= 0.0)
-    };
-    if let Some(ms) = session_rtt_ms {
-        return ms / 1000.0;
-    }
-    let stats_id = {
-        let world = ctx.borrow();
-        world
-            .services
-            .get("Stats")
-            .filter(|sid| world.nodes.class_name(sid) == Some("Stats") && world.nodes.is_live(sid))
-            .cloned()
-            .or_else(|| world.nodes.first_live_id_of_class("Stats"))
-    };
-    if let Some(stats_id) = stats_id {
-        let network_id = world::children(ctx, &stats_id)
-            .into_iter()
-            .find(|c| ctx.borrow().nodes.name_matches(c, "Network"));
-        let server_id = network_id.and_then(|nid| {
-            world::children(ctx, &nid)
-                .into_iter()
-                .find(|c| ctx.borrow().nodes.name_matches(c, "ServerStatsItem"))
-        });
-        let ping_id = server_id.and_then(|sid| {
-            world::children(ctx, &sid)
-                .into_iter()
-                .find(|c| ctx.borrow().nodes.name_matches(c, "Data Ping"))
-        });
-        if let Some(ping_id) = ping_id {
-            if let Ok(val) = world::get_property(ctx, &ping_id, "Value") {
-                if let Some(ms) = val.as_f64().filter(|v| v.is_finite() && *v >= 0.0) {
-                    return ms / 1000.0;
-                }
-            }
+        if let Some(ms) = session_ping_ms(&world) {
+            return ms / 1000.;
         }
-    }
-    0.045
+        network_ping_item(&world)
+    };
+    item.and_then(|id| world::get_property(ctx, &id, "Value").ok())
+        .and_then(|value| value.as_f64())
+        .filter(|ms| ms.is_finite() && *ms >= 0.)
+        .map_or(0.045, |ms| ms / 1000.)
 }
 
 fn player_friend_override(lua: &Lua, ctx: &WorldRef, player_id: &str, own_uid: Option<i64>, target_uid: i64) -> bool {
