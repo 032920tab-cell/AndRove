@@ -116,6 +116,9 @@ pub(crate) fn spec(class: &str, name: &str) -> Option<Spec> {
     if matches!(
         (class, name),
         ("CollectionService", "HasTag")
+            // The legacy part list documented for BasePart:MakeJoints is
+            // absent from the reflected zero-argument signature.
+            | ("BasePart", "MakeJoints")
             | ("AudioEmitter" | "AudioListener", "SetDistanceAttenuation")
             // A Luau string check (checked: "invalid argument #2 (string expected, got nil)").
             | ("LogService", "GetLogger")

@@ -24,7 +24,7 @@ pub(crate) enum Scope {
     Rigid,
 }
 pub(crate) const RIGID_CLASSES: &[&str] = &[
-    "Weld", "Snap", "ManualWeld", "Motor", "Motor6D", "WeldConstraint",
+    "Weld", "Snap", "Glue", "ManualWeld", "Motor", "Motor6D", "WeldConstraint",
     "AnimationConstraint", "RigidConstraint",
 ];
 pub(crate) fn rigid_class(class: &str) -> bool {
@@ -2025,7 +2025,46 @@ pub(crate) fn can_collide_with(
     Ok(MultiValue::from_vec(vec![Value::Boolean(collidable)]))
 }
 
-fn make_joints(_: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
+fn make_joints(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    let Some(root) = world_root(ctx,id) else { return Ok(MultiValue::new()) };
+    if !world::is_a(ctx,&root,"Workspace") { return Ok(MultiValue::new()); }
+    let mut targets = HashSet::new();
+    let mut filter = None;
+    if world::is_a(ctx,id,"BasePart") {
+        targets.insert(id.to_owned());
+        if let Some(Value::Table(parts)) = args.front() {
+            let mut ids = HashSet::new();
+            for item in parts.clone().sequence_values::<Value>() {
+                let value = item?;
+                if let Some(part) = world::instance_id(&value).filter(|_| world::instance_belongs_to(&value,ctx)) {
+                    ids.insert(part);
+                }
+            }
+            filter = Some(ids);
+        }
+    } else {
+        targets.extend(world::descendants(ctx,id).into_iter()
+            .filter(|part| world::is_a(ctx,part,"BasePart")));
+    }
+    if targets.is_empty() { return Ok(MultiValue::new()); }
+    let pairs = geometry::surface_joints::contacts(ctx, &targets, filter.as_ref());
+    if pairs.is_empty() { return Ok(MultiValue::new()); }
+    let graph = Graph::build(ctx,Scope::All)?;
+    for pair in pairs {
+        let (a,b) = (&pair.a,&pair.b);
+        if [a,b].iter().any(|part| world_root(ctx,part).as_ref()!=Some(&root)) { continue; }
+        if graph.incident.get(a.as_str()).into_iter().flatten().any(|&i| {
+            let edge = &graph.edges[i];
+            edge.connected && breakable_joint_class(&edge.class)
+                && (edge.a.as_ref()==Some(b) || edge.b.as_ref()==Some(b))
+        }) { continue; }
+        let joint = world::create_instance(lua,ctx,pair.class,None)?;
+        let jid = world::instance_id(&joint).ok_or_else(|| err("missing joint instance"))?;
+        for (key,value) in [("C0",pair.c0), ("C1",pair.c1),
+            ("Part0",json!({"$ref":a})), ("Part1",json!({"$ref":b})), ("Parent",json!({"$ref":a}))] {
+            world::set_property(lua,ctx,&jid,key,value)?;
+        }
+    }
     Ok(MultiValue::new())
 }
 
@@ -2049,8 +2088,6 @@ pub(crate) fn install(ctx: &WorldRef) {
     }
     world::register_method(ctx, "BasePart", "BreakJoints", break_joints);
     world::register_method(ctx, "Model", "BreakJoints", break_joints);
-    // Deprecated surface welding: Roblox (checked) runs MakeJoints without
-    // error. Rove makes no surface joints, so it does nothing here.
     world::register_method(ctx, "BasePart", "MakeJoints", make_joints);
     world::register_method(ctx, "Model", "MakeJoints", make_joints);
     if ctx

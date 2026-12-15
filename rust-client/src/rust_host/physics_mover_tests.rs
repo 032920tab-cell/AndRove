@@ -5981,6 +5981,86 @@ fn gravity_starts_offset_sockets_and_welded_pendulums_in_both_orders() {
 }
 
 #[test]
+fn make_joints_wedge_back_and_part_hinge_exclude_nonplanar_contacts() {
+    run(r#"
+        p.BackSurface=Enum.SurfaceType.Hinge
+        local wedge=body(0)
+        wedge.Shape=Enum.PartType.Wedge
+        wedge.CFrame=p.CFrame*CFrame.new(0,0,-2)
+        local ball=body(2)
+        ball.Shape=Enum.PartType.Ball
+        p.RightSurface=Enum.SurfaceType.Weld
+        local wheel=body(0)
+        wheel.CFrame=p.CFrame*CFrame.new(0,0,2)
+        wedge.BackSurface=Enum.SurfaceType.SteppingMotor
+        p:MakeJoints()
+        assert(#ball:GetJoints()==0)
+        assert(#p:GetJoints()==2)
+        assert(wedge:GetJoints()[1]:IsA("RotateP"))
+        assert(wheel:GetJoints()[1]:IsA("Rotate"))
+    "#);
+}
+
+#[test]
+fn make_joints_filters_faces_and_drives_generated_motor() {
+    run(r#"
+        local q=body(2)
+        local other=body(-2)
+        p.Anchored=true
+        p.LeftSurface=Enum.SurfaceType.Weld
+        p.RightSurface=Enum.SurfaceType.Motor
+        p.RightSurfaceInput=Enum.InputType.Constant
+        p.RightParamB=.1
+        q.Shape=Enum.PartType.Cylinder
+        p:MakeJoints({q})
+        p:MakeJoints({q})
+        assert(#p:GetJoints()==1 and #other:GetJoints()==0, #p:GetJoints().."/"..#other:GetJoints())
+        local j=p:GetJoints()[1]
+        assert(j:IsA("RotateV") and j.Part0==p and j.Part1==q)
+        step()
+        near(q.AssemblyAngularVelocity,v(6,0,0))
+        near(q.Position,v(2,50,0))
+        p:BreakJoints()
+        assert(#p:GetJoints()==0)
+    "#);
+}
+
+#[test]
+fn make_joints_model_snap_glue_weld_rejects_edges_and_gaps() {
+    run(r#"
+        local m=Instance.new("Model")
+        p.Parent=m
+        p.TopSurface=Enum.SurfaceType.Studs
+        p.RightSurface=Enum.SurfaceType.Weld
+        p.LeftSurface=Enum.SurfaceType.Glue
+        local q=body(0)
+        q.BottomSurface=Enum.SurfaceType.Inlet
+        local frame=CFrame.new(1,50,0)*CFrame.Angles(.3,.6,.9)
+        p.CFrame=frame
+        q.CFrame=frame*CFrame.new(0,2,0)*CFrame.Angles(0,.6,0)
+        local left,right,edge,gap=body(0),body(0),body(0),body(0)
+        left.CFrame=frame*CFrame.new(-2,0,0)
+        right.CFrame=frame*CFrame.new(2,0,0)
+        edge.CFrame=frame*CFrame.new(2,0,2)
+        gap.CFrame=frame*CFrame.new(-2.02,0,0)
+        m:MakeJoints()
+        assert(#p:GetJoints()==0)
+        m.Parent=workspace
+        m:MakeJoints()
+        m:MakeJoints()
+        assert(#p:GetJoints()==3,#p:GetJoints())
+        assert(q:GetJoints()[1]:IsA("Snap"))
+        assert(left:GetJoints()[1]:IsA("Glue"))
+        assert(right:GetJoints()[1]:IsA("Weld"))
+        assert(#edge:GetJoints()==0 and #gap:GetJoints()==0)
+        assert(#p:GetConnectedParts(true)==4 and p:GetConnectedParts(true)[1]==p)
+        near(right.Position,(frame*CFrame.new(2,0,0)).Position)
+        m:BreakJoints()
+        assert(#p:GetJoints()==0)
+    "#);
+}
+
+#[test]
 fn surface_rotate_wakes_on_input_after_idle_and_zero_crossing() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"
