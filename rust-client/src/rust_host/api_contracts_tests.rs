@@ -109,6 +109,67 @@ fn feature_tables_keep_authored_buffers_and_schema_across_clones() -> Result<()>
 }
 
 #[test]
+fn local_feature_search_ranks_filters_and_batches_independent_queries() -> Result<()> {
+    let (lua, _w) = setup()?;
+    lua.load(r#"
+        local svc=game:GetService("FeatureMatchingService")
+        local function floats(...)
+            local b=buffer.create(select('#',...)*4)
+            for i,n in {...} do buffer.writef32(b,(i-1)*4,n) end
+            return b
+        end
+        local t=svc:CreateTable({Name="Motion",Channels={{Name="X",Dimensions=1},{Name="Y",Dimensions=1}}},
+            floats(0,2,4,0,0,1,0,1),floats(2,1),floats(2,1),
+            {Surface={"Road","Road","Grass","Grass"},Clip={{1},{2},{3},{4}}})
+        local s=svc:Load(t)
+        local q=floats(0,0)
+        local standardized=s:StandardizeQuery(q)
+        assert(buffer.readf32(standardized,0)==-1 and buffer.readf32(q,0)==0)
+        assert(s:Search(q).Results[1].Row==2)
+        local p=svc:CreateSearchParams()
+        p.MaxResults=2
+        p.ReturnChannelCosts=true
+        p:SetChannelWeights({X=.0625})
+        p:SetReturnedFields({"Clip"})
+        local hits=s:Search(q,p).Results
+        assert(#hits==2 and hits[1].Row==1 and hits[2].Row==2)
+        assert(hits[1].Distance==.5 and hits[1].ChannelCosts.X==.25)
+        hits[1].Metadata.Clip[1]=100
+        assert(s:GetMetadataRow(1).Clip[1]==2 and hits[1].Metadata.Surface==nil)
+        p:SetFilters({Surface={"Road"}})
+        p.MaxDistance=.25
+        assert(#s:Search(q,p).Results==0)
+        local batch=s:SearchBatch({q,floats(4,0)},p)
+        assert(#batch[1].Results==0 and batch[2].Results[1].Row==1)
+        local other=svc:CreateSearchParams()
+        batch=s:SearchBatch({q,q},p,{other,p})
+        assert(batch[1].Results[1].Row==2 and #batch[2].Results==0)
+        assert(not pcall(s.Search,s,buffer.create(4)))
+        assert(not pcall(s.Search,s,q,{}))
+        assert(not pcall(s.SearchBatch,s,{q,q},p,{other}))
+        local exact=svc:Load(svc:CreateTable({Name="X",Channels={{Name="X",Dimensions=1}}},
+            floats(1,8,2,4,3),floats(0),floats(3.5)))
+        other.MaxDistance=0
+        assert(exact:Search(floats(1),other).Results[1].Distance==0)
+        other.MaxDistance=math.huge
+        other.MaxResults=3
+        local nearest=exact:Search(floats(3),other).Results
+        assert(nearest[1].Row==4 and nearest[2].Row==2 and nearest[3].Row==3)
+        other.SelectionMode=Enum.FeatureSelectionMode.WeightedRandom
+        other.SelectionSeed=42
+        local a,b=exact:Search(floats(2),other),exact:Search(floats(2),other)
+        assert(#a.Results==3)
+        for i,v in a.Results do assert(v.Row==b.Results[i].Row) end
+        p.MaxDistance=math.huge
+        p.AnchorRow=3
+        p.AnchorIgnoresTagFilters=true
+        p.AnchorCostScale=0
+        assert(s:Search(q,p).Results[1].Row==3)
+        assert(not pcall(s.Search,s,floats(0/0,0)))
+    "#).exec()
+}
+
+#[test]
 fn feature_search_parameters_keep_independent_typed_snapshots() -> Result<()> {
     let (lua, _w) = setup()?;
     lua.load(r#"

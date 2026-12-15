@@ -936,9 +936,7 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
         } else if slot == "Rove.SessionViews" {
             Some(super::web_lookup::server_friends(lua, ctx)?)
         } else if slot == "Rove.FeatureTables" {
-            Some(lua.create_function(|lua, name: String| {
-                super::reflection::check_method_capability(lua, "FeatureMatchingSession", &name)
-            })?)
+            Some(lua.create_function(feature_params::check_session)?)
         } else {
             None
         },

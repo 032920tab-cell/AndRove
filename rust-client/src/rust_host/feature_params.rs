@@ -4,6 +4,24 @@ use super::*;
 use crate::rust_host::enums;
 use mlua::{Error, UserData, UserDataFields, UserDataMethods};
 
+// The bundled method security dump predates the 746 search API.
+fn require_test(lua: &Lua, action: &str, name: &str) -> Result<()> {
+    if !crate::rust_host::scheduler::has_capability(lua, "InternalTest") {
+        return Err(Error::runtime(format!(
+            "The current thread cannot {action} '{name}' (lacking capability InternalTest)"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn check_session(lua: &Lua, name: String) -> Result<()> {
+    if matches!(name.as_str(), "Search" | "SearchBatch") {
+        require_test(lua, "call", &name)
+    } else {
+        crate::rust_host::reflection::check_method_capability(lua, "FeatureMatchingSession", &name)
+    }
+}
+
 #[derive(Default)]
 struct Params {
     floats: [f32; 3],
@@ -69,8 +87,12 @@ impl UserData for Params {
             .into_iter()
             .enumerate()
         {
-            f.add_field_method_get(name, move |_, p| Ok(p.floats[i]));
-            f.add_field_method_set(name, move |_, p, v: Value| {
+            f.add_field_method_get(name, move |lua, p| {
+                require_test(lua, "read", name)?;
+                Ok(p.floats[i])
+            });
+            f.add_field_method_set(name, move |lua, p, v: Value| {
+                require_test(lua, "write", name)?;
                 if name == "MaxDistance" && matches!(v, Value::Number(n) if n == f64::INFINITY) {
                     p.floats[i] = f32::INFINITY;
                     return Ok(());
@@ -87,8 +109,12 @@ impl UserData for Params {
             .into_iter()
             .enumerate()
         {
-            f.add_field_method_get(name, move |_, p| Ok(p.flags[i]));
-            f.add_field_method_set(name, move |_, p, v: Value| {
+            f.add_field_method_get(name, move |lua, p| {
+                require_test(lua, "read", name)?;
+                Ok(p.flags[i])
+            });
+            f.add_field_method_set(name, move |lua, p, v: Value| {
+                require_test(lua, "write", name)?;
                 let Value::Boolean(flag) = v else {
                     return Err(Error::runtime("Expected boolean"));
                 };
@@ -105,8 +131,12 @@ impl UserData for Params {
         .into_iter()
         .enumerate()
         {
-            f.add_field_method_get(name, move |_, p| Ok(p.integers[i]));
-            f.add_field_method_set(name, move |_, p, v: Value| {
+            f.add_field_method_get(name, move |lua, p| {
+                require_test(lua, "read", name)?;
+                Ok(p.integers[i])
+            });
+            f.add_field_method_set(name, move |lua, p, v: Value| {
+                require_test(lua, "write", name)?;
                 let n = number(&v)?;
                 if n.fract() != 0.
                     || n.abs() >= 2_f64.powi(53)
@@ -119,9 +149,11 @@ impl UserData for Params {
             });
         }
         f.add_field_method_get("SelectionMode", |lua, p| {
+            require_test(lua, "read", "SelectionMode")?;
             enums::enum_item_by_value(lua, "FeatureSelectionMode", p.mode)
         });
         f.add_field_method_set("SelectionMode", |lua, p, v: Value| {
+            require_test(lua, "write", "SelectionMode")?;
             p.mode = enums::cast_enum_arg(lua, "FeatureSelectionMode", Some(&v), 1)?;
             Ok(())
         });
@@ -139,12 +171,14 @@ impl UserData for Params {
             .enumerate()
         {
             m.add_method(format!("Get{key}"), move |lua, p, ()| {
+                require_test(lua, "call", &format!("Get{key}"))?;
                 match &p.collections[i] {
                     Some(src) => snapshot(lua, src, i, 0, &mut 16384),
                     None => lua.create_table(),
                 }
             });
             m.add_method_mut(format!("Set{key}"), move |lua, p, src: Table| {
+                require_test(lua, "call", &format!("Set{key}"))?;
                 let copy = snapshot(lua, &src, i, 0, &mut 16384)?;
                 p.collections[i] = Some(copy);
                 Ok(())
@@ -159,6 +193,7 @@ pub(super) fn install(ctx: &WorldRef) {
         "FeatureMatchingService",
         "CreateSearchParams",
         |lua, _, _, _| {
+            require_test(lua, "call", "CreateSearchParams")?;
             let params = Params {
                 floats: [1., f32::INFINITY, 1.],
                 integers: [-1, 1, 0, 0],

@@ -86,7 +86,19 @@ fn feature_sessions_recheck_capability_on_each_read() {
         local t=svc:CreateTable(schema,b,b,b)
         local session=svc:Load(t)
         local read=session.GetFeatureRow
+        local params=svc:CreateSearchParams()
         setthreadidentity(2)
+        for _,call in {
+            function() svc:CreateSearchParams() end,
+            function() session:Search(b,params) end,
+            function() session:SearchBatch({b},params) end,
+            function() params.MaxDistance=2 end,
+            function() return params.SelectionMode end,
+            function() params:GetFilters() end,
+        } do
+            local allowed,reason=pcall(call)
+            assert(not allowed and tostring(reason):find("lacking capability InternalTest",1,true),tostring(reason))
+        end
         local ok,err=pcall(svc.Load,svc,t)
         assert(not ok and tostring(err):find("lacking capability InternalTest",1,true),tostring(err))
         ok,err=pcall(read,session,0)
