@@ -2,6 +2,24 @@
 //! ids from this WorldRoot; cross-world joints never enter the solver.
 use super::*;
 
+// Legacy surface hinges use the joint frame's Z axis (as in the Motor
+// pose path). Reorder Z,X,Y into the solver's X-axis hinge convention.
+pub(super) fn rotate_offset(ctx: &world::WorldRef, id: &str, key: &str) -> Option<AttachmentPose> {
+    let (pos, r) = read_cframe_prop(ctx, id, key)?;
+    Some((pos, [r[2],r[0],r[1],r[5],r[3],r[4],r[8],r[6],r[7]]))
+}
+
+pub(super) fn rotate_frames(ctx: &world::WorldRef, id: &str, a: &str, b: &str)
+    -> Option<(AttachmentPose, AttachmentPose)>
+{
+    let frame = |part, key| {
+        let (p,r) = read_part_frame(ctx, part)?;
+        let (offset, basis) = rotate_offset(ctx, id, key)?;
+        Some(compose_frame(p,r,offset,basis))
+    };
+    Some((frame(a,"C0")?,frame(b,"C1")?))
+}
+
 pub(super) struct JointInputs<'a> {
     pub id: &'a str,
     pub cls: &'a str,
@@ -22,13 +40,17 @@ impl<'a> JointInputs<'a> {
             return None;
         }
         let part = |att: &str| {
-            let id = resolve_attachment_part(ctx, att)?;
+            let resolved;
+            let id = if cls == "Rotate" { att } else {
+                resolved = resolve_attachment_part(ctx, att)?;
+                resolved.as_str()
+            };
             scan.parts
-                .get(*scan.set.get(id.as_str())?)
+                .get(*scan.set.get(id)?)
                 .map(AsRef::as_ref)
         };
-        let att0 = read_ref(ctx, id, "Attachment0")?;
-        let att1 = read_ref(ctx, id, "Attachment1")?;
+        let att0 = read_ref(ctx, id, if cls=="Rotate" { "Part0" } else { "Attachment0" })?;
+        let att1 = read_ref(ctx, id, if cls=="Rotate" { "Part1" } else { "Attachment1" })?;
         let part0 = part(&att0)?;
         let part1 = part(&att1)?;
         (part0 != part1).then_some(Self {
@@ -69,6 +91,7 @@ impl<'a> JointInputs<'a> {
                 | "AnimationConstraint"
                 | "RodConstraint"
                 | "HingeConstraint"
+                | "Rotate"
                 | "PrismaticConstraint"
                 | "PlaneConstraint"
                 | "TorsionSpringConstraint"

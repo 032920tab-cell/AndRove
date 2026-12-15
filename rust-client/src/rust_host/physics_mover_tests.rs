@@ -5981,6 +5981,61 @@ fn gravity_starts_offset_sockets_and_welded_pendulums_in_both_orders() {
 }
 
 #[test]
+fn legacy_rotate_pins_offset_wheels_and_allows_only_axial_spin() {
+    run(r#"
+        p.Anchored=true
+        local q=body(2)
+        local j=Instance.new("Rotate",workspace)
+        j.Part0,j.Part1=p,q
+        local axis=CFrame.Angles(0,math.pi/2,0)
+        j.C0,j.C1=CFrame.new(2,0,0)*axis,axis
+        q.AssemblyAngularVelocity=v(3,4,5)
+        q.AssemblyLinearVelocity=v(0,1,0)
+        step()
+        near(q.Position,v(2,50,0),"pin")
+        near(q.AssemblyAngularVelocity,v(3,0,0),"spin")
+        near(q.AssemblyLinearVelocity,Vector3.zero,"stationary center")
+        j.C0=CFrame.new(3,0,0)*axis
+        step()
+        near(q.Position,v(3,50,0),"updated socket")
+        j.Enabled=false
+        q.AssemblyLinearVelocity=v(0,6,0)
+        step()
+        near(q.Position,v(3,50.1,0),"release")
+    "#);
+}
+
+#[test]
+fn legacy_rotate_wakes_under_gravity_with_either_fixed_endpoint() {
+    for reverse in [false,true] {
+        let (lua,ctx,sched)=tests::setup_world(Vec::new());
+        lua.globals().set("reverse",reverse).unwrap();
+        lua.load(r#"
+            workspace.Gravity=60
+            base=Instance.new("Part",workspace)
+            base.Anchored,base.CanCollide=true,false
+            base.Position=Vector3.new(0,50,0)
+            wheel=Instance.new("Part",workspace)
+            wheel.CanCollide=false
+            wheel.Position=Vector3.new(2,50,0)
+            j=Instance.new("Rotate",base)
+            if reverse then
+                j.Part0,j.Part1=wheel,base
+                j.C0=CFrame.new(-2,0,0)
+            else
+                j.Part0,j.Part1=base,wheel
+                j.C1=CFrame.new(-2,0,0)
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+        lua.load(r#"
+            assert(wheel.Position.Y<49.95 and wheel.AssemblyAngularVelocity.Z<0)
+            assert(((j.Part0.CFrame*j.C0).Position-(j.Part1.CFrame*j.C1).Position).Magnitude<.001)
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn hinge_offset_wakes_from_gravity_in_the_normal_frame_loop() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

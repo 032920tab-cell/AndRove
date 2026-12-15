@@ -156,6 +156,7 @@ const MOVER_CLASSES: &[&str] = &[
 ];
 
 const MECHANICAL_CONSTRAINT_CLASSES: &[&str] = &[
+    "Rotate",
     "AnimationConstraint",
     "CylindricalConstraint",
     "UniversalConstraint",
@@ -2263,10 +2264,11 @@ fn active_mechanical_constraint_parts(
     } else {
         None
     };
-    let att0 = read_ref(ctx, cid, "Attachment0")?;
-    let att1 = read_ref(ctx, cid, "Attachment1")?;
-    let part0 = resolve_attachment_part(ctx, &att0)?;
-    let part1 = resolve_attachment_part(ctx, &att1)?;
+    let legacy = class == "Rotate";
+    let att0 = read_ref(ctx, cid, if legacy { "Part0" } else { "Attachment0" })?;
+    let att1 = read_ref(ctx, cid, if legacy { "Part1" } else { "Attachment1" })?;
+    let part0 = if legacy { att0.clone() } else { resolve_attachment_part(ctx, &att0)? };
+    let part1 = if legacy { att1.clone() } else { resolve_attachment_part(ctx, &att1)? };
     if part0 == part1 {
         return None;
     }
@@ -2281,7 +2283,24 @@ fn active_mechanical_constraint_parts(
     if !u0 && !u1 {
         return None;
     }
-    if let Some(drive) = drive {
+    if legacy {
+        let ((p,r),(q,s)) = physics_joints::rotate_frames(ctx, cid, &part0, &part1)?;
+        let spin = cylinder::Spin::passive_hinge();
+        if len3(sub3(p,q)) <= 1e-4 && !spin.wake(&r,&s) {
+            if u0 == u1 { return None; }
+            let (base, tip, pivot) = if u0 { (&part1,&part0,q) } else { (&part0,&part1,p) };
+            let moving = part_has_active_local_velocity(ctx, base) && {
+                let (origin,_) = read_part_frame(ctx, base)?;
+                let (v,w) = support_motion(ctx, base, origin, pivot);
+                support_point_moves(ctx, base, v, w) || spin.spin_load(&r,&s,w)
+            };
+            if !moving {
+                if read_gravity(ctx, world_root_id) == 0. { return None; }
+                let arm = sub3(geometry::assembly_center_for_motion(ctx, tip)?, pivot);
+                if dot3(col0(&r), [arm[2],0.,-arm[0]]).abs() <= 1e-4 { return None; }
+            }
+        }
+    } else if let Some(drive) = drive {
         let (p, r) = read_attachment_world_frame(ctx, &att0)?;
         let (q, s) = read_attachment_world_frame(ctx, &att1)?;
         // A compliant drive at zero error has no preload. With one end
@@ -2618,6 +2637,10 @@ fn mechanical_constraint_wants_wake(
     att0_id: &str,
     att1_id: &str,
 ) -> bool {
+    if cls == "Rotate" {
+        return physics_joints::rotate_frames(ctx,id,att0_id,att1_id).is_some_and(|((p,r),(q,s))|
+            len3(sub3(p,q)) > 1e-4 || cylinder::Spin::passive_hinge().wake(&r,&s));
+    }
     if cls == "LineForce" {
         return physics_line::Line::read(ctx, id)
             .is_some_and(|line| line.wants_wake(ctx, att0_id, att1_id));
@@ -4668,7 +4691,10 @@ fn run_simulation(
         let root = ctx.borrow().nodes.shared_id(world_root_id);
         if let Some(root) = root {
             if !readings.is_empty() {
-                state_rc.borrow_mut().loads.extend(readings.into_iter().filter(|(_, s)| s.applied)
+                // Legacy JointInstances have no constraint debug-load API.
+                state_rc.borrow_mut().loads.extend(readings.into_iter().enumerate()
+                    .filter(|(i, (_, s))| s.applied && (*i < first_joint || mech_constraints[*i-first_joint].class != "Rotate"))
+                    .map(|(_, reading)| reading)
                     .map(|(binding, sample)| (binding.id, loads::Reading {
                         root: root.clone(),
                         first: scan.parts[binding.first].clone(),
@@ -5499,8 +5525,9 @@ fn build_mechanical_constraint_spec(
     bodies: &[SimulatedAssembly],
 ) -> Option<MechanicalConstraintSpec> {
     let JointInputs { id, cls, att0: att0_id, att1: att1_id, part0, part1 } = joint;
-    let mut ep0 = resolve_constraint_endpoint(ctx, &att0_id, part0, member_lookup, bodies)?;
-    let mut ep1 = resolve_constraint_endpoint(ctx, &att1_id, part1, member_lookup, bodies)?;
+    let legacy = cls == "Rotate";
+    let mut ep0 = resolve_constraint_endpoint(ctx, &att0_id, part0, member_lookup, bodies, legacy.then_some((id,"C0")))?;
+    let mut ep1 = resolve_constraint_endpoint(ctx, &att1_id, part1, member_lookup, bodies, legacy.then_some((id,"C1")))?;
     match (&ep0, &ep1) {
         (ConstraintEndpoint::Static { .. }, ConstraintEndpoint::Static { .. }) => return None,
         (
@@ -5574,6 +5601,7 @@ fn build_mechanical_constraint_spec(
             ConstraintKind::Rod { length, limits: rod::limits(ctx, id) }
         }
         "HingeConstraint" => ConstraintKind::Hinge(Box::new(cylinder::Spin::hinge(ctx, id))),
+        "Rotate" => ConstraintKind::Hinge(Box::new(cylinder::Spin::passive_hinge())),
         "PrismaticConstraint" | "CylindricalConstraint" => {
             let actuator_type = read_enum_val(ctx, id, "ActuatorType").unwrap_or(0);
             let velocity = read_number(ctx, id, "Velocity").unwrap_or(0.0);
@@ -5632,10 +5660,13 @@ fn resolve_constraint_endpoint(
     part_id: &str,
     member_lookup: &MemberLookup<'_>,
     bodies: &[SimulatedAssembly],
+    legacy: Option<(&str,&str)>,
 ) -> Option<ConstraintEndpoint> {
     // JointInputs already resolved both parts. Only walk back up the
     // hierarchy when a nested attachment contributes to the local pose.
-    let (att_lp, att_lr) = if ctx.borrow().nodes.live_parent_str(att_id).as_deref() == Some(part_id) {
+    let (att_lp, att_lr) = if let Some((id,key)) = legacy {
+        physics_joints::rotate_offset(ctx,id,key)?
+    } else if ctx.borrow().nodes.live_parent_str(att_id).as_deref() == Some(part_id) {
         read_constraint_offset(ctx, att_id, true)
     } else {
         attachment_on_body(ctx, &ctx.borrow(), att_id)?.1

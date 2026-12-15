@@ -53,6 +53,20 @@ impl Spin {
         Self::settings(ctx, id, true)
     }
 
+    // Rotate has neither modern actuator properties nor angular stops.
+    pub(super) fn passive_hinge() -> Self {
+        Self {
+            incline: IDENTITY_ROT,
+            mode: 0,
+            torque: 0.,
+            acceleration: 0.,
+            speed: 0.,
+            target: 0.,
+            gain: 0.,
+            limits: None,
+        }
+    }
+
     fn settings(ctx: &world::WorldRef, id: &str, hinge: bool) -> Self {
         let n = |key, d| read_number(ctx, id, key).unwrap_or(d);
         let cap = |key, d| read_number_allow_inf(ctx, id, key).unwrap_or(d).max(0.);
