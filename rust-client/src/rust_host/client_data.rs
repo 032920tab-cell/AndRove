@@ -93,7 +93,9 @@ pub trait Provider: 'static {
     /// With inventory consent, unkeyed `inventory` and `outfits` accept
     /// arrays or {data: [...]} of rows or numeric IDs. Missing names and
     /// types may come from items/productInfo.Asset or outfitDetails/outfitAvatar.
-    /// Only the supplied list determines membership and order.
+    /// Only the supplied list determines membership and order. PascalCase
+    /// and camelCase rows are accepted. Unresolved IDs remain visible
+    /// without filters; a type filter requires a known matching type.
     /// To stream membership in chunks, include nextPageCursor in a data
     /// wrapper. Key inventoryPages or outfitPages by that opaque string
     /// (1–512 bytes). Omit the cursor on the final chunk. A single page

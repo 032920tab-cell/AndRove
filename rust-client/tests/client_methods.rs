@@ -785,6 +785,34 @@ fn animation_pages_follow_user_scoped_chunks_without_inventory_fallback() {
 }
 
 #[test]
+fn inventory_membership_survives_missing_metadata_and_normalizes_host_rows() {
+    let mut initial = snapshot();
+    initial["client_api"] = json!({
+        "inventoryAccess":true,
+        "inventory":{"data":[90,{"assetId":91,"assetTypeId":8,"name":"Mine","isFavorite":true}],
+                     "nextPageCursor":"tail"},
+        "inventoryPages":{"tail":{"data":[92,90,{"assetId":93,"assetType":"Animation"}]}},
+        "items":{"91":{"Name":"Other","AssetType":"Shirt"},"92":{"Id":99,"Name":"Wrong"}},
+        "outfits":[87,{"outfitId":88,"name":"Summer","source":"Created","type":"Avatar"}],
+        "outfitDetails":{"88":{"Source":"Purchased","Type":"Shoes"}}
+    });
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    run(&mut vm,r#"
+        local a=game:GetService("AvatarEditorService")
+        local bag=a:GetInventoryAsync({}):GetCurrentPage()
+        assert(#bag==5 and bag[1].Id==90 and bag[3].Id==92 and bag[4].Id==90)
+        assert(bag[3].Name==nil and bag[2].Name=="Mine" and bag[2].AssetId==91)
+        local hats=a:GetInventory({Enum.AvatarAssetType.Hat}):GetCurrentPage()
+        assert(#hats==1 and hats[1].Id==91 and hats[1].AssetTypeId==8)
+        assert(a:GetFavoriteAsync(91,Enum.AvatarItemType.Asset))
+        local fits=a:GetOutfitsAsync():GetCurrentPage()
+        assert(#fits==2 and fits[1].Id==87)
+        local created=a:GetOutfits(Enum.OutfitSource.Created,Enum.OutfitType.Avatar):GetCurrentPage()
+        assert(#created==1 and created[1].Id==88 and created[1].Name=="Summer")
+    "#);
+}
+
+#[test]
 fn host_inventory_chunks_filter_retry_and_reject_cursor_cycles() {
     let mut initial = snapshot();
     let first: Vec<_> = (1..=51).map(|id| json!({"Id":id,"Name":"Cap","AssetType":"Hat"})).collect();

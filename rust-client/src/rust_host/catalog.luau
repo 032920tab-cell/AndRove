@@ -87,6 +87,12 @@ end
 local function reference(value)
     if type(value)=="number" and value>0 and value<2^53 and value%1==0 then return value end
 end
+local function assetId(row)
+    return row.AssetId or row.assetId or row.Id or row.id
+end
+local function favorite(row)
+    return if row.IsFavorite~=nil then row.IsFavorite else row.isFavorite
+end
 local function summary(topic,id,outfit)
     local row=if topic=="productInfo" then read(topic,"Asset",id) else read(topic,id)
     if type(row)~="table" then return end
@@ -94,12 +100,15 @@ local function summary(topic,id,outfit)
     if topic=="productInfo" then
         if row.TargetId~=nil and row.TargetId~=id then return end
     elseif (row.Id~=nil and row.Id~=id) or (row.id~=nil and row.id~=id) then return end
-    if not outfit and row.AssetId~=nil and row.AssetId~=id then return end
+    if not outfit and ((row.AssetId~=nil and row.AssetId~=id)
+        or (row.assetId~=nil and row.assetId~=id)) then return end
+    if outfit and ((row.OutfitId~=nil and row.OutfitId~=id)
+        or (row.outfitId~=nil and row.outfitId~=id)) then return end
     local name=row.Name or row.name
     local out={Id=id,Name=if type(name)=="string" then name else nil}
     if outfit then
-        out.Source=row.OutfitSource or row.Source or row.source
-        out.Type=row.OutfitType or row.Type or row.type
+        out.Source=row.OutfitSource or row.outfitSource or row.Source or row.source
+        out.Type=row.OutfitType or row.outfitType or row.Type or row.type
     else
         out.AssetType=row.AssetType or row.assetType
         out.AssetTypeId=row.AssetTypeId or row.assetTypeId
@@ -115,8 +124,22 @@ local function entryPages(outfit,accept,user,initial)
     local seen={}
     local function resolve(value,cache)
         local row=if type(value)=="table" then value else {}
-        local id=reference(if type(value)=="number" then value else
-            (if outfit then row.OutfitId else row.AssetId) or row.Id)
+        local id=reference(if type(value)=="number" then value
+            elseif outfit then row.OutfitId or row.outfitId or row.Id or row.id
+            else assetId(row))
+        -- The authorized list is sufficient evidence of membership even
+        -- when no name or type can be resolved for a numeric reference.
+        if id then row.Id=row.Id or id end
+        row.Name=row.Name or row.name
+        if outfit then
+            row.Source=row.OutfitSource or row.outfitSource or row.Source or row.source
+            row.Type=row.OutfitType or row.outfitType or row.Type or row.type
+        else
+            row.AssetId=row.AssetId or row.assetId
+            row.AssetType=row.AssetType or row.assetType
+            row.AssetTypeId=row.AssetTypeId or row.assetTypeId
+            row.IsFavorite=favorite(row)
+        end
         local complete=if outfit then (row.Source or row.OutfitSource) and (row.Type or row.OutfitType)
             else row.AssetType or row.AssetTypeId
         if id and (not complete or not row.Name) then
@@ -127,12 +150,13 @@ local function entryPages(outfit,accept,user,initial)
                 cache[id]=details or false
             end
             if details then
-                for key,v in details do if row[key]==nil then row[key]=v end end
+                for key,v in details do
+                    -- A catalog type name must not override an explicit type ID.
+                    if not outfit and complete and (key=="AssetType" or key=="AssetTypeId") then continue end
+                    if row[key]==nil then row[key]=v end
+                end
             end
         end
-        -- Explicit animation membership already identifies the asset,
-        -- even if the host has no optional catalog metadata for it.
-        if user and id and not next(row) then row.Id=id end
         if next(row) and (not accept or accept(row)) then return row end
     end
     -- Look ahead by one matching record so a filtered tail doesn't
@@ -235,7 +259,7 @@ function M.GetFavoriteAsync(_,id,kind)
         local seen={}
         while true do
             for _,item in ipairs(list) do
-                if type(item)=="table" and (item.AssetId or item.Id)==id then return item.IsFavorite==true end
+                if type(item)=="table" and assetId(item)==id then return favorite(item)==true end
             end
             if not after then break end
             list,after=continuation(false,after,seen,seen)
