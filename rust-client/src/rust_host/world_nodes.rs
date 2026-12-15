@@ -1758,7 +1758,7 @@ impl NodeMap {
                 return found.as_deref().map(str::to_owned);
             }
         }
-        let found = self.child_named_uncached(parent, name, order);
+        let found = self.child_named_in_class(parent, name, order, None);
         let mut known = self.named_children.borrow_mut();
         if known.found.len() >= MAX_NAMED_CHILDREN {
             known.found.clear();
@@ -1771,19 +1771,21 @@ impl NodeMap {
         );
         found
     }
-    fn child_named_uncached<S: AsRef<str>>(
+    pub(super) fn child_named_in_class<S: AsRef<str>>(
         &self,
         parent: &str,
         name: &str,
         order: &[S],
+        class: Option<&str>,
     ) -> Option<String> {
-        if let Some(found) = self.indexed_child_named(parent, name, order) {
+        if let Some(found) = self.indexed_child_named(parent, name, order, class) {
             return found;
         }
         self.children(parent, order).into_iter().find(|id| {
             self.records
                 .find(self.hashes.hash_one(id), |entry| entry.id() == id)
-                .is_some_and(|entry| entry.matches_child_name(parent, name))
+                .is_some_and(|entry| entry.matches_child_name(parent, name)
+                    && class.is_none_or(|c| entry.class_name() == c))
         })
     }
     /// `child_named` from the child index without listing the children: the same
@@ -1794,6 +1796,7 @@ impl NodeMap {
         parent: &str,
         name: &str,
         order: &[S],
+        class: Option<&str>,
     ) -> Option<Option<String>> {
         if !self.ensure_child_index(order, false) {
             return None;
@@ -1812,7 +1815,8 @@ impl NodeMap {
             let entry = self.records.find(self.hashes.hash_one(id), |entry| entry.id() == id);
             match entry.filter(|entry| entry.is_child(parent)) {
                 Some(entry) => {
-                    if best.is_none() && entry.matches_child_name(parent, name) {
+                    if best.is_none() && entry.matches_child_name(parent, name)
+                        && class.is_none_or(|c| entry.class_name() == c) {
                         best = Some((position as usize, entry.id()));
                     }
                 }
@@ -1829,7 +1833,8 @@ impl NodeMap {
             let Some(entry) = self.records.find(self.hashes.hash_one(dirty), |entry| entry.id() == dirty) else {
                 continue;
             };
-            if !entry.is_child(parent) || !entry.matches_child_name(parent, name) {
+            if !entry.is_child(parent) || !entry.matches_child_name(parent, name)
+                || class.is_some_and(|c| entry.class_name() != c) {
                 continue;
             }
             if positions.iter().any(|&position| order.get(position as usize).is_some_and(|id| id.as_ref() == dirty)) {

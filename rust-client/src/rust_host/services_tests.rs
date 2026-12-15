@@ -40,6 +40,41 @@ fn setup() -> (Lua, WorldRef) {
 }
 
 #[test]
+fn streamed_character_lookup_tracks_local_changes_between_receipts() {
+    let snapshot = json!({"version":1,"sequence":1,"services":{"Players":"players","Workspace":"ws"},
+        "nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"players","class_name":"Players","name":"Players","parent":"game"},
+            {"id":"player","class_name":"Player","name":"Tester","parent":"players"},
+            {"id":"folder","class_name":"Folder","name":"Tester","parent":"ws"}
+        ]});
+    let ctx = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    crate::rust_host::install_bindings(&lua, &ctx).unwrap();
+    lua.load(r#"
+        local players=game.Players
+        local p=players.Tester
+        local early=Instance.new("Model",workspace)
+        local rig=Instance.new("Model",workspace)
+        assert(players:GetPlayerFromCharacter(rig)==nil)
+        rig.Name="Tester"
+        assert(players:GetPlayerFromCharacter(rig)==p,"miss cached across rename")
+        assert(p.Character==rig)
+        early.Name="Tester"
+        assert(p.Character==early and players:GetPlayerFromCharacter(rig)==nil)
+        early:Destroy()
+        assert(players:GetPlayerFromCharacter(early)==nil and p.Character==rig)
+        rig.Parent=nil
+        assert(players:GetPlayerFromCharacter(rig)==nil)
+        rig.Parent=workspace
+        assert(p.Character==rig and players:GetPlayerFromCharacter(rig)==p)
+        p.Character=nil
+        assert(p.Character==nil and players:GetPlayerFromCharacter(rig)==nil)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn legacy_player_from_character_uses_the_current_character_and_argument_rules() {
     let (lua, world) = setup();
     let rig = world::create_instance(&lua, &world, "Model", Some("game")).unwrap();

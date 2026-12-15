@@ -348,8 +348,7 @@ pub struct World {
     /// Admitted script code by network id. Shared (not copied) with VM and
     /// Actor forks; replaced copy-on-write when scripts change.
     pub(crate) script_catalog: ScriptCatalog,
-    /// Last `Player.Character` fallback lookup by name: (sequence, node
-    /// count, player name) -> result. Hierarchy events in one delta read
+    /// Last `Player.Character` fallback lookup by name. Hierarchy events in one delta read
     /// Character thousands of times; this keeps that from being a world scan
     /// each time.
     character_lookup: std::cell::RefCell<CharacterLookups>,
@@ -4327,26 +4326,20 @@ pub(crate) fn received_creation_complete(ctx: &WorldRef, id: &str) -> bool {
 }
 
 /// Find a Workspace child Model whose name matches `player_name`.
-/// `Player.Character` answers per player name: (received sequence when looked up, result).
-pub(crate) type CharacterLookups = HashMap<Box<str>, (u64, Option<String>)>;
+type CharacterLookups = HashMap<Box<str>, (HeaderMark, Option<String>)>;
 const MAX_CHARACTER_LOOKUPS: usize = 256;
 
 fn character_named_for(world: &World, player_name: &str) -> Option<String> {
-    if let Some((sequence, result)) = world.character_lookup.borrow().get(player_name) {
-        let still_valid = result.as_deref().is_none_or(|id| {
-            world.nodes.is_live(id)
-                && world.nodes.name_matches(id, player_name)
-                && world.nodes.class_name(id) == Some("Model")
-                && world
-                    .nodes
-                    .parent(id)
-                    .flatten()
-                    .and_then(|parent| world.nodes.class_name(&parent).map(|c| c == "Workspace"))
-                    == Some(true)
-        });
-        // A found character is checked again above, so it is reused across received
-        // batches; only "not found" waits for the next batch (an arriving character).
-        if still_valid && (result.is_some() || *sequence == world.sequence) {
+    let current = world.nodes.header_mark();
+    if let Some((mark, result)) = world.character_lookup.borrow_mut().get_mut(player_name) {
+        // A local rename or reparent doesn't advance the server sequence.
+        // A newly matching earlier sibling can also displace a valid hit.
+        if *mark == current || world.nodes.header_changes_since(*mark, |id| {
+            result.as_deref() == Some(id)
+                || world.nodes.class_name(id) == Some("Workspace")
+                || (world.nodes.class_name(id) == Some("Model") && world.nodes.name_matches(id, player_name))
+        }) == Some(false) {
+            *mark = current;
             return result.clone();
         }
     }
@@ -4355,7 +4348,7 @@ fn character_named_for(world: &World, player_name: &str) -> Option<String> {
     if lookups.len() >= MAX_CHARACTER_LOOKUPS && !lookups.contains_key(player_name) {
         lookups.clear();
     }
-    lookups.insert(player_name.into(), (world.sequence, result.clone()));
+    lookups.insert(player_name.into(), (current, result.clone()));
     result
 }
 
@@ -4364,14 +4357,7 @@ fn character_named_for_uncached(world: &World, player_name: &str) -> Option<Stri
     // (child index) instead of every Model in the world.
     if let Some(workspace) = world.services.get("Workspace") {
         if world.nodes.class_name(workspace) == Some("Workspace") {
-            return world
-                .children_of(workspace)
-                .into_iter()
-                .find(|id| {
-                    world.nodes.class_name(id) == Some("Model")
-                        && world.nodes.is_live(id)
-                        && world.nodes.name_matches(id, player_name)
-                });
+            return world.nodes.child_named_in_class(workspace, player_name, &world.node_order, Some("Model"));
         }
     }
     for id in world.nodes.matching_class_ids(|class| class == "Model") {
