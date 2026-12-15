@@ -65,6 +65,40 @@ fn setup() -> (Vm, Vm) {
 }
 
 #[test]
+fn zoom_to_extents_fits_rotated_boxes_and_respects_the_near_plane() {
+    let (root, _) = setup();
+    root.run(r#"
+        local function fit(box,size)
+            local look=c.CFrame.LookVector
+            assert(select('#',c:ZoomToExtents(box,size))==0)
+            assert((look-c.CFrame.LookVector).Magnitude<1e-5)
+            local center=c:WorldToViewportPoint(box.Position)
+            assert(math.abs(center.X-400)<0.001 and math.abs(center.Y-300)<0.001)
+            for x=-1,1,2 do for y=-1,1,2 do for z=-1,1,2 do
+                local p,visible=c:WorldToViewportPoint(box*(Vector3.new(x,y,z)*size*0.5))
+                assert(visible and p.Z>=-c.NearPlaneZ-0.0001,tostring(p))
+            end end end
+        end
+        fit(CFrame.new(1,2,3),Vector3.new(16,2,4))
+        assert(math.abs(c.CFrame.Z-11)<0.001)
+        c.CFrame=CFrame.Angles(.3,-.2,.5)
+        c.FieldOfView=42
+        local box=CFrame.new(-22,9,13)*CFrame.Angles(.8,.7,-.9)
+        fit(box,Vector3.new(6,19,8))
+        c.ProjectionType=Enum.ProjectionType.Orthographic
+        c.OrthographicMode=Enum.OrthographicMode.Horizontal
+        c.OrthographicSize=1
+        fit(box,Vector3.new(6,19,8))
+        c.CFrame=CFrame.new()
+        fit(CFrame.new(),Vector3.new(8,3,10))
+        assert(math.abs(c.OrthographicSize-8)<0.001)
+        local before=c.CFrame
+        assert(not pcall(c.ZoomToExtents,c,box,Vector3.new(math.huge,1,1)))
+        assert(c.CFrame==before)
+    "#);
+}
+
+#[test]
 fn orthographic_points_and_parallel_rays_follow_the_selected_axis() {
     let (root, _) = setup();
     root.run(r#"

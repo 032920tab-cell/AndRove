@@ -10088,9 +10088,6 @@ fn camera_set_roll(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
     }
     Ok(MultiValue::new())
 }
-fn camera_zoom_to_extents(_: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
-    Ok(MultiValue::new())
-}
 
 fn empty_list(lua: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
     Ok(MultiValue::from_vec(vec![Value::Table(lua.create_table()?)]))
@@ -10189,7 +10186,6 @@ fn register_effect_methods(ctx: &WorldRef) {
     register_method_if_missing(ctx, "MarketplaceService", "PromptSubscriptionPurchase", mps_prompt_subscription);
     register_method_if_missing(ctx, "Camera", "GetRoll", camera_get_roll);
     register_method_if_missing(ctx, "Camera", "SetRoll", camera_set_roll);
-    register_method_if_missing(ctx, "Camera", "ZoomToExtents", camera_zoom_to_extents);
     // Roblox (checked on a server): without a gamepad the cursor stays off;
     // EnableGamepadCursor takes nil or an Instance, else "Unable to cast value to Object".
     register_method_if_missing(ctx, "GamepadService", "DisableGamepadCursor", |_, _, _, _| Ok(MultiValue::new()));

@@ -1317,6 +1317,57 @@ fn zoom_limits(ctx: &WorldRef, id: &str) -> (f64, f64) {
     (min_zoom, max_zoom)
 }
 
+fn zoom_to_extents(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    camera(ctx, id)?;
+    let bounds = cframe_arg(args.front(), "ZoomToExtents")?;
+    let Some(Value::Vector(size)) = args.get(1) else {
+        return Err(error("ZoomToExtents expects a Vector3 size"));
+    };
+    let half = [size.x(), size.y(), size.z()].map(|n| n.abs() as f64 * 0.5);
+    if !half.iter().all(|n| n.is_finite()) {
+        return Err(error("ZoomToExtents requires finite dimensions"));
+    }
+    let (cf, vp, lens, _) = projection(lua, ctx, id, false)?;
+    let near = -scalar(ctx, id, "NearPlaneZ")?;
+    let [w, h] = vp.size;
+    let [left, top, right, bottom] = vp.device;
+    let x_room = w * 0.5 - left.max(right);
+    let y_room = h * 0.5 - top.max(bottom);
+    if x_room <= 0. || y_room <= 0. || near < 0. {
+        return Err(error("invalid camera frustum"));
+    }
+    // Hold the viewing axes fixed. Each corner is distance - z studs
+    // ahead of the lens; solve both screen inequalities at that depth.
+    let mut distance = 0_f64;
+    let mut fraction = 0_f64;
+    for bits in 0..8 {
+        let corner = std::array::from_fn(|i| if bits & (1 << i) == 0 { half[i] } else { -half[i] });
+        let [x, y, z] = mul_transpose(cf.rotation, rotate(bounds.rotation, corner));
+        let dx = x.abs() / x_room;
+        let dy = y.abs() / y_room;
+        distance = distance.max(z + near);
+        match lens {
+            Lens::Perspective([fx, fy]) => distance = distance.max(z + (dx * fx).max(dy * fy)),
+            Lens::Orthographic(scale) => fraction = fraction.max(dx.max(dy) * scale),
+        }
+    }
+    // Leave room for the f32 round trip of a corner on a frustum plane.
+    let margin = 1. + 8. * f32::EPSILON as f64;
+    let position = std::array::from_fn(|i| bounds.position[i] + cf.rotation[i * 3 + 2] * distance * margin);
+    if position.iter().any(|v| !v.is_finite() || v.abs() > f32::MAX as f64) {
+        return Err(error("ZoomToExtents exceeds camera range"));
+    }
+    if fraction > 0. {
+        let span = scalar(ctx, id, "OrthographicSize")? * fraction * margin;
+        if !span.is_finite() || span > f32::MAX as f64 {
+            return Err(error("ZoomToExtents exceeds orthographic range"));
+        }
+        world::set_property(lua, ctx, id, "OrthographicSize", json!(span))?;
+    }
+    set_camera_cframe(lua, ctx, id, CFrameValue::new(position, cf.rotation))?;
+    Ok(MultiValue::new())
+}
+
 fn zoom(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     camera(ctx, id)?;
     if args.len() != 1 {
@@ -2700,6 +2751,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_method(ctx, "Camera", "PanUnits", pan_units);
     world::register_method(ctx, "Camera", "TiltUnits", tilt_units);
     world::register_method(ctx, "Camera", "Zoom", zoom);
+    world::register_method(ctx, "Camera", "ZoomToExtents", zoom_to_extents);
     world::register_method(ctx, "Camera", "Interpolate", interpolate);
     world::register_getter(ctx, "CameraSubject", camera_subject);
     world::register_getter(ctx, "ViewportSize", |lua, ctx, id| {
