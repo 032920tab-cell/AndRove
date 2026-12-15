@@ -374,6 +374,81 @@ fn rotating_cylinder_and_free_box_share_a_closing_rim() {
 }
 
 #[test]
+fn welded_drum_sweeps_preserve_distinct_rebound_speeds() {
+    run(r#"
+        local function pair(y,sign,cap)
+            local a,b=body(0),body(0)
+            for side,part in {[-1]=a,[1]=b} do
+                part.Shape=Enum.PartType.Cylinder
+                part.Size=if cap then v(2,1,1) else v(1,2,2)
+                part.Position=v(side*1.5,y,0)
+                if cap then part.CFrame=part.CFrame*CFrame.Angles(0,0,math.pi/2) end
+                part.CanCollide=true
+                local bounce=if sign==0 then .5 elseif side==sign then 1 else 0
+                part.CustomPhysicalProperties=PhysicalProperties.new(1,0,bounce)
+            end
+            local weld=Instance.new("WeldConstraint",a)
+            weld.Part0,weld.Part1=a,b
+            return a,b
+        end
+        for _,cap in {false,true} do
+            for _,sign in {-1,1} do
+                local a,c=pair(52.125,sign,cap)
+                local b,d=pair(50,0,cap)
+                a.AssemblyLinearVelocity=v(0,-15,0)
+                step()
+                near(a.AssemblyLinearVelocity,v(0,-3.125,0),"upper drum")
+                near(b.AssemblyLinearVelocity,v(0,-11.875,0),"lower drum")
+                near(c.AssemblyAngularVelocity,v(0,0,sign*1.25),"upper rebound tilt")
+                near(d.AssemblyAngularVelocity,v(0,0,-sign*1.25),"lower rebound tilt")
+                for _,part in {a,b,c,d} do part:Destroy() end
+            end
+        end
+    "#)
+}
+
+#[test]
+fn welded_cylinder_pairs_resolve_closing_rims_on_each_member() {
+    run(r#"
+        local function pair(y,sign,cap)
+            local a,b=body(0),body(0)
+            for side,part in {[-1]=a,[1]=b} do
+                part.Shape=Enum.PartType.Cylinder
+                part.Position=v(0,y,side*1.5)
+                if cap then part.CFrame=part.CFrame*CFrame.Angles(0,0,math.pi/2) end
+                part.RootPriority=side*sign
+                part.CanCollide=true
+                part.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+            end
+            local weld=Instance.new("WeldConstraint",a)
+            weld.Part0,weld.Part1=a,b
+            return a,b
+        end
+        for _,cap in {false,true} do
+            for _,sign in {-1,1} do
+                for _,speed in {0,2,-20} do
+                    local a,c=pair(52,sign,cap)
+                    local b,d=pair(50,-sign,cap)
+                    a.AssemblyAngularVelocity=v(0,0,sign*12)
+                    a.AssemblyLinearVelocity=v(0,speed,0)
+                    step()
+                    -- Separation along Z does not change the inertia per
+                    -- unit mass about Z. Both cylinders must share the load.
+                    local gain=12/7
+                    local kick=if speed<0 then -speed*.75 else (12-speed)*1.5/(2*(1+gain))
+                    local transfer=if speed<0 then sign*9 else sign*kick*gain
+                    near(a.AssemblyLinearVelocity,v(0,speed+kick,0),"upper welded drum")
+                    near(b.AssemblyLinearVelocity,v(0,-kick,0),"lower welded drum")
+                    near(c.AssemblyAngularVelocity,v(0,0,sign*12-transfer),"upper welded pitch")
+                    near(d.AssemblyAngularVelocity,v(0,0,transfer),"lower welded pitch")
+                    for _,part in {a,b,c,d} do part:Destroy() end
+                end
+            end
+        end
+    "#)
+}
+
+#[test]
 fn parallel_free_cylinders_exchange_pitch_at_caps_and_sides() {
     run(r#"
         for _,cap in {false,true} do

@@ -169,8 +169,12 @@ pub(super) fn boundary(
     }
     if face.area <= 0. || len3(cross3(axis, n)) > 2e-6 { return false; }
     let gradient = cross3(n, spin);
-    if len3(gradient) <= 1e-8 { return false; }
-    let x = normalize3(gradient);
+    let x = if len3(gradient) > 1e-8 {
+        normalize3(gradient)
+    } else {
+        // Unequal restitution can tilt a welded pair even without spin.
+        normalize3(cross3(n, if n[0].abs() < 0.8 { [1.,0.,0.] } else { [0.,0.,1.] }))
+    };
     poly::cap_boundary(cylinder.position, posed_dimensions(cylinder).1, face, other,
         x, cross3(x, n), emit).is_some()
 }

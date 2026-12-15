@@ -2700,8 +2700,11 @@ impl Material {
 // separates their projections. A shared seam counts as continuous.
 fn separated_patches(a: &[[f64; 3]], b: &[[f64; 3]], n: [f64; 3]) -> bool {
     let separates = |p: &[[f64; 3]], q: &[[f64; 3]]| {
-        p.iter().zip(p.iter().cycle().skip(1)).any(|(&u, &v)| {
-            let axis = cross3(n, sub3(v, u));
+        p.iter().zip(p.iter().cycle().skip(1)).enumerate().any(|(i, (&u, &v))| {
+            let edge = sub3(v, u);
+            // Collinear, disjoint contact segments also separate along
+            // their length, not just perpendicular to their edges.
+            let axis = if p.len() == 2 && i == 1 { edge } else { cross3(n, edge) };
             let margin = len3(axis) * 2e-6;
             let span = |points: &[[f64; 3]]| points.iter().fold(
                 (f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &point| {
@@ -2740,7 +2743,7 @@ fn resolve_patch_edges(
     let straight = len3(cross3(sub3(a.ang_vel, b.ang_vel), n)) <= 1e-8;
     let mut footprints: Vec<(f64, f64, Vec<[f64; 3]>)> = Vec::new();
     let mut centers = Vec::new();
-    let mut add_patch = |i, j, props: &Material, center: Option<[f64; 3]>| {
+    let mut add_patch = |i, j, props: &Material, patch: summaries::Face| {
         let p = precise::piece(a, i);
         let q = precise::piece(b, j);
         let mut points = Vec::new();
@@ -2753,16 +2756,19 @@ fn resolve_patch_edges(
             Edge { left, right, gain, friction, target: approach * bounce,
                 normal: 0., drag: [0.; 3] }
         };
-        if impact.is_none() && (p.shape == 2 || q.shape == 2) {
-            return drum::boundary(&p, &q, face, sub3(a.ang_vel, b.ang_vel), |point| {
-                edges.push(contact(sub3(point, a.center())));
-            });
-        }
-        if p.shape != 1 || q.shape != 1 { return false; }
-        if !box_contact::face_points(a.center(), n, &p, &q, |arm| {
+        let mut emit = |arm| {
             if straight { points.push(arm); }
             edges.push(contact(arm));
-        }) { return false; }
+        };
+        let center = impact.map(|hit| hit.relative_point(patch));
+        if p.shape == 2 || q.shape == 2 {
+            let point = center.map_or(patch.point, |arm| add3(a.center(), arm));
+            let corrected = summaries::Face { point, ..patch };
+            if !drum::boundary(&p, &q, corrected, sub3(a.ang_vel, b.ang_vel),
+                |point| emit(sub3(point, a.center()))) { return false; }
+        } else if p.shape != 1 || q.shape != 1
+            || !box_contact::face_points(a.center(), n, &p, &q, emit)
+        { return false; }
         if straight {
             let edge = edges.last().unwrap();
             if footprints.iter().any(|(target, mu, polygon)| {
@@ -2776,10 +2782,9 @@ fn resolve_patch_edges(
     };
     if let Some(hit) = impact {
         for (i, j, face) in hit.patches() {
-            if face.area <= 0. { continue; }
+            if face.area <= 0. && face.length <= 1e-7 { continue; }
             let props = compound::MemberContact::material(ctx, a, b, i, j);
-            let arm = hit.relative_point(face);
-            if !add_patch(i, j, &props, Some(arm)) { return false; }
+            if !add_patch(i, j, &props, face) { return false; }
         }
         if edges.is_empty() { return false; }
         if straight && edges.iter().all(|e| (e.target - edges[0].target).abs() <= 1e-7) {
@@ -2791,8 +2796,11 @@ fn resolve_patch_edges(
         }
         edges.sort_unstable_by(|a,b| a.left.arm.partial_cmp(&b.left.arm).unwrap_or(std::cmp::Ordering::Equal));
         edges.dedup_by(|a,b| a.left.arm == b.left.arm && a.target == b.target && a.friction == b.friction);
-    } else if !add_patch(0, 0, material, None) { return false; }
-    for _ in 0..64 {
+    } else if !add_patch(0, 0, material, face) { return false; }
+    // Closely spaced rim points can exchange pressure slowly when the
+    // two ends of a welded assembly have different rebound targets.
+    let iterations = if material.mixed_bounce && edges.len() > 8 { 192 } else { 64 };
+    for _ in 0..iterations {
         let mut largest = 0_f64;
         for e in &mut edges {
             let relative = sub3(e.left.velocity(a), e.right.velocity(b));
@@ -2896,7 +2904,7 @@ pub(super) fn resolve_material(
     }
     let vn = dot3(sub3(left.velocity(a), right.velocity(b)), n);
     let patch = if impact.is_some() {
-        face.area > 0.
+        face.area > 0. || face.length > 1e-7
     } else if a.compound() || b.compound() {
         false
     } else if a.shape == 2 || b.shape == 2 {

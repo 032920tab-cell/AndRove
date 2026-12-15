@@ -334,8 +334,10 @@ pub(super) fn cap_boundary(
         _ => return None,
     };
     let offset = sub3(face.point, tile.position);
-    for axis in [x, z, normalize3(add3(x,z)), normalize3(sub3(x,z))] {
-        for dir in [axis, scale3(axis, -1.)] {
+    // Preserve perimeter order for separating-axis tests on welded patches.
+    for sign in [1., -1.] {
+        for axis in [x, normalize3(add3(x,z)), z, normalize3(sub3(z,x))] {
+            let dir = scale3(axis, sign);
             let mut limit = circle(center, radius, dir);
             if let Some(hull) = &hull {
                 for (i, side) in hull.faces.iter().enumerate() {

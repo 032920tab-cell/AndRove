@@ -501,6 +501,19 @@ fn cast_pair(
     if d > speed * limit || dot3(dir, normal) >= -1e-8 {
         return None;
     }
+    // The convex sweep reports a single witness. Recover the actual
+    // segment or disc at entry before merging simultaneous member hits.
+    if a.shape == 2 || b.shape == 2 {
+        let mut moved = *a;
+        moved.position = add3(a.position, scale3(dir, d));
+        if let Some((face, depth)) = round::member_contact(&moved, b, v) {
+            if depth.abs() <= 1e-6 && (face.length > 1e-7 || face.area > 0.)
+                && dot3(dir, face.normal) < -1e-8
+            {
+                return Some((d / speed, face));
+            }
+        }
+    }
     Some((
         d / speed,
         summaries::Face {
@@ -656,8 +669,10 @@ impl Shapes {
                 // Angular casts already check the clipped contact edges.
                 // Rechecking just the centroid would discard tip impacts.
                 if time <= 1e-9 && !closing(&face)
-                    && !(angular && moving.shape == 1 && target_piece.shape == 1
-                        && left_mesh.is_none() && right_mesh.is_none() && face.area > 0.)
+                    && !(angular && left_mesh.is_none() && right_mesh.is_none()
+                        && ((moving.shape == 1 && target_piece.shape == 1 && face.area > 0.)
+                            || ((moving.shape == 2 || target_piece.shape == 2)
+                                && (face.area > 0. || face.length > 1e-7))))
                 {
                     continue;
                 }
