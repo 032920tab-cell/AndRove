@@ -3708,6 +3708,18 @@ fn run_simulation(
         if let Some(water) = &mut water {
             water.step(ctx, &mut assemblies, gravity, h);
         }
+        for &(walker, _, _, point) in &moving_goals {
+            let rider = &mut assemblies[walker];
+            let Some(walk) = rider.walk.as_mut().filter(|w| !w.passed_goal) else { continue };
+            let direction = walk.steer(sub3(point, rider.pos), h);
+            // Only the final observation needs to cross into the script world.
+            if substep + 1 == substeps && substep > 0 {
+                if let Some(hid) = &rider.humanoid_id {
+                    world::set_engine_property(ctx, hid, "MoveDirection", json!({"$vector3": direction}), None)?;
+                    world::set_engine_property(ctx, hid, "__HumanoidMoveInput", json!(direction), None)?;
+                }
+            }
+        }
         if has_drives {
             velocity::solve(&mut assemblies, h, mover_loads);
         }

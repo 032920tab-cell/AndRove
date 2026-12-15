@@ -154,6 +154,30 @@ fn disabled_running_does_not_emit_a_rejected_entry_speed() {
 }
 
 #[test]
+fn moving_goal_steers_each_substep_like_individual_frames() {
+    run(r#"
+        workspace.Gravity=0
+        local target=block(18,3,0,1,1,1)
+        target.CanCollide=false
+        target.Anchored=false
+        target.AssemblyLinearVelocity=v(0,0,30)
+        h:MoveTo(target.Position,target)
+        workspace:StepPhysics(.5)
+        local pos,vel,dir=root.Position,root.AssemblyLinearVelocity,h.MoveDirection
+        assert(pos.Z>2 and dir.Z>.5,tostring(pos).." "..tostring(dir))
+        root.CFrame=CFrame.new(0,3,0)
+        root.AssemblyLinearVelocity=v(0,0,0)
+        target.CFrame=CFrame.new(18,3,0)
+        target.AssemblyLinearVelocity=v(0,0,30)
+        h:MoveTo(target.Position,target)
+        steps(30)
+        assert((pos-root.Position).Magnitude<.01,tostring(root.Position))
+        assert((vel-root.AssemblyLinearVelocity).Magnitude<.01,tostring(root.AssemblyLinearVelocity))
+        assert((dir-h.MoveDirection).Magnitude<.01,tostring(h.MoveDirection))
+    "#);
+}
+
+#[test]
 fn moving_goal_crosses_walker_and_finishes_once_inside_a_long_step() {
     let (lua, ctx, sched) = tests::hero_world();
     lua.load(r#"

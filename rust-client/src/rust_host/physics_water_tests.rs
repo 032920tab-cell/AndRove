@@ -954,6 +954,28 @@ fn automatic_swimming_reports_changes_only_and_leaves_the_water_after_drain() {
 }
 
 #[test]
+fn moving_goal_tracks_underwater_height_during_a_long_step() {
+    run(&format!(
+        "{RIG}\n{}",
+        r#"
+        workspace.Gravity=0
+        -- Keep the target moving through the water despite drag.
+        local marker=part(11,24,10)
+        marker.CanCollide=false
+        marker.AssemblyLinearVelocity=v(0,12,0)
+        h:MoveTo(marker.Position,marker)
+        workspace:StepPhysics(.5)
+        state(states.Swimming)
+        assert(marker.Position.Y>26,tostring(marker.Position))
+        assert(root.Position.Y>24.5 and root.Position.X>5,tostring(root.Position))
+        near(root.AssemblyLinearVelocity.Magnitude,14)
+        local delta=marker.Position-root.Position
+        assert(root.AssemblyLinearVelocity.Unit:Dot(delta.Unit)>.99,tostring(root.AssemblyLinearVelocity))
+    "#
+    ));
+}
+
+#[test]
 fn vertical_swim_goal_tracks_height_and_stops_without_overshoot() {
     run(&format!(
         "{RIG}\n{}",

@@ -303,6 +303,26 @@ impl Walk {
         self.base = [0.; 3];
     }
 
+    /// Re-aim at a moving part using its most recent solved pose. The
+    /// command is limited by this substep, not the whole outer frame.
+    pub(super) fn steer(&mut self, mut delta: [f64; 3], dt: f64) -> [f64; 3] {
+        let swimming = self.input.forced == Some(motion::SWIMMING);
+        if !swimming {
+            delta[1] = 0.;
+        }
+        let distance = len3(delta);
+        let direction = if distance > 1e-9 { scale3(delta, 1. / distance) } else { [0.; 3] };
+        let speed = self.params.walk_speed * if swimming { physics_water::SWIM_SPEED } else { 1. };
+        let fraction = if speed > 0. { (distance / (speed * dt)).min(1.) } else { 0. };
+        let [x, y, z] = scale3(direction, fraction);
+        self.input.move_dir = [x, 0., z];
+        self.swim_y = y;
+        if swimming {
+            self.input.mover_velocity = Some(scale3([x, y, z], speed));
+        }
+        [direction[0], 0., direction[2]]
+    }
+
     // Test closest approach in target-relative space. Wait for the
     // crossing so short strides can still reach their exact endpoint.
     pub(super) fn check_goal(&mut self, mut from: [f64; 3], mut to: [f64; 3]) {
