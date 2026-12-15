@@ -5085,8 +5085,8 @@ fn apply_constraint_actuators(
         }
         return;
     }
-    let (p0, r0, v0, w0, inv_m0, _) = eval_endpoint(&mc.ep0, assemblies);
-    let (p1, r1, v1, w1, inv_m1, _) = eval_endpoint(&mc.ep1, assemblies);
+    let (p0, r0, v0, _, inv_m0, _) = eval_endpoint(&mc.ep0, assemblies);
+    let (p1, r1, v1, _, inv_m1, _) = eval_endpoint(&mc.ep1, assemblies);
 
     match mc.kind {
         ConstraintKind::Spring {
@@ -5121,7 +5121,7 @@ fn apply_constraint_actuators(
         }
         ConstraintKind::Hinge(ref spin) => {
             if mc.ep0.body().is_some() && mc.ep1.body().is_some() {
-                spin.drive(mc, assemblies, h, &r0, &r1, sub3(w1, w0));
+                spin.drive(mc, assemblies, h, &r0, &r1, p1);
             }
         }
         ConstraintKind::Prismatic {
@@ -5137,7 +5137,7 @@ fn apply_constraint_actuators(
             ..
         } => {
             if let Some(spin) = spin.as_ref().filter(|_| inv_m0 > 0. && inv_m1 > 0.) {
-                spin.drive(mc, assemblies, h, &r0, &r1, sub3(w1, w0));
+                spin.drive(mc, assemblies, h, &r0, &r1, p1);
             }
             let inv_sum = inv_m0 + inv_m1;
             if inv_sum <= 0.0 || !matches!(actuator_type, 1 | 2) {

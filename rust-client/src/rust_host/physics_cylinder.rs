@@ -162,27 +162,64 @@ impl Spin {
         h: f64,
         a: &Frame,
         b: &Frame,
-        relative: [f64; 3],
+        pivot: [f64; 3],
     ) {
         if self.torque == 0. {
             return;
         }
         let axis = col0(&mul_mat(a, &self.incline));
-        let speed = dot3(relative, axis);
+        let (Some(i), Some(j)) = (mc.ep0.body(), mc.ep1.body()) else {
+            return;
+        };
+        let Ok([left, right]) = bodies.get_disjoint_mut([i, j]) else {
+            return;
+        };
+        let speed = dot3(sub3(right.ang_vel, left.ang_vel), axis);
         let change = self.change(speed, h, a, b);
-        let response =
-            |ep: &ConstraintEndpoint| ep.body().map_or(0., |i| dot3(axis, bodies[i].spin(axis)));
-        let sum = response(&mc.ep0) + response(&mc.ep1);
-        if sum <= 0. {
+        if change == 0. {
             return;
         }
-        let cap = h * self.torque;
-        let impulse = scale3(axis, (change / sum).clamp(-cap, cap));
-        for (ep, sign) in [(&mc.ep0, -1.), (&mc.ep1, 1.)] {
-            if let Some(i) = ep.body() {
-                bodies[i].ang_vel = add3(bodies[i].ang_vel, bodies[i].spin(scale3(impulse, sign)));
-            }
+        // Eliminate unconstrained travel: the angular motor cannot supply
+        // linear impulse along a free rail.
+        let rail = match mc.kind {
+            ConstraintKind::Prismatic {
+                limits_enabled,
+                lower_limit,
+                upper_limit,
+                ..
+            } if !limits_enabled || lower_limit != upper_limit => col0(a),
+            _ => [0.; 3],
+        };
+        let project = |v| sub3(v, scale3(rail, dot3(rail, v)));
+        let total = left.mass + right.mass;
+        let mu = left.mass * right.mass / total;
+        let r = sub3(right.center(), left.center());
+        let tangent = project(cross3(axis, sub3(right.center(), pivot)));
+        // Find the common rotation that keeps total angular momentum
+        // unchanged for one unit of relative angular speed.
+        let inertia = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]].map(|n| {
+            add3(
+                add3(left.momentum(n), right.momentum(n)),
+                scale3(cross3(r, project(cross3(n, r))), mu),
+            )
+        });
+        let spin = right.momentum(axis);
+        let coupling = add3(spin, scale3(cross3(r, tangent), mu));
+        let Ok(response) = geometry::assembly_inertia::solve(inertia, coupling) else {
+            return;
+        };
+        let effective = dot3(axis, spin) + mu * dot3(tangent, tangent) - dot3(coupling, response);
+        if effective <= 0. {
+            return;
         }
+        let cap = h * self.torque / effective;
+        let delta = change.clamp(-cap, cap);
+        let common = scale3(response, -delta);
+        let dv = add3(project(cross3(common, r)), scale3(tangent, delta));
+        left.ang_vel = add3(left.ang_vel, common);
+        right.ang_vel = add3(right.ang_vel, add3(common, scale3(axis, delta)));
+        left.lin_vel = sub3(left.lin_vel, scale3(dv, right.mass / total));
+        right.lin_vel = add3(right.lin_vel, scale3(dv, left.mass / total));
     }
 
     fn change(&self, speed: f64, h: f64, a: &Frame, b: &Frame) -> f64 {

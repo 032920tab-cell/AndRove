@@ -1878,6 +1878,59 @@ fn sliding_pair_converts_transverse_motion_into_orbital_rotation() {
 }
 
 #[test]
+fn cylindrical_pair_inclined_motor_only_carries_locked_slide_inertia() {
+    run(r#"
+        local q,b = body(0)
+        b.CFrame = CFrame.new(0,0,2)*CFrame.Angles(0,0,math.pi/2)
+        local c = Instance.new("CylindricalConstraint",workspace)
+        c.Attachment0,c.Attachment1 = a,b
+        c.InclinationAngle = 90
+        c.AngularActuatorType = Enum.ActuatorType.Motor
+        c.AngularVelocity,c.MotorMaxTorque = 10,256
+        c.LowerLimit,c.UpperLimit = 0,0
+        for _,locked in {false,true} do
+            c.LimitsEnabled = locked
+            p.CFrame = CFrame.new(0,50,0)
+            q.CFrame = p.CFrame*CFrame.new(0,0,-2)
+            p.AssemblyAngularVelocity,q.AssemblyAngularVelocity = Vector3.zero,Vector3.zero
+            p.AssemblyLinearVelocity,q.AssemblyLinearVelocity = Vector3.zero,Vector3.zero
+            workspace:StepPhysics(1/240)
+            near(p.AssemblyAngularVelocity,v(0,-.2,0),"rail reaction")
+            near(q.AssemblyAngularVelocity,v(0,if locked then .05 else .2,0),"inclined motor")
+            near(q.AssemblyLinearVelocity,v(if locked then -.05 else 0,0,0),"slide")
+            near(p.AssemblyLinearVelocity,-q.AssemblyLinearVelocity,"linear momentum")
+        end
+    "#);
+}
+
+#[test]
+fn cylindrical_pair_motor_includes_orbital_inertia_before_integration() {
+    for class in ["HingeConstraint", "CylindricalConstraint"] {
+        run(&r#"
+            local q,b = body(0)
+            q.Position = p.Position+v(0,2,0)
+            b.Position = v(0,-2,0)
+            local c = Instance.new("CLASS",workspace)
+            c.Attachment0,c.Attachment1 = a,b
+            if c:IsA("HingeConstraint") then
+                c.ActuatorType = Enum.ActuatorType.Motor
+            else
+                c.AngularActuatorType = Enum.ActuatorType.Motor
+            end
+            c.AngularVelocity,c.MotorMaxTorque = 10,256
+            workspace:StepPhysics(1/240)
+            -- p spins about its center, q also carries the pair's orbital
+            -- inertia. I0 = 16/3; I1 = 16/3 + 4*2^2.
+            near(p.AssemblyAngularVelocity,v(-.2,0,0),"rail reaction")
+            near(q.AssemblyAngularVelocity,v(.05,0,0),"offset response")
+            near(p.AssemblyLinearVelocity,v(0,0,-.05),"rail translation")
+            near(q.AssemblyLinearVelocity,v(0,0,.05),"slider translation")
+            assert(math.abs(c.CurrentAngle-math.deg(.25/240))<.0001,tostring(c.CurrentAngle))
+        "#.replace("CLASS", class));
+    }
+}
+
+#[test]
 fn cylindrical_pair_end_stop_transfers_slide_to_independent_spin() {
     run(r#"
         local q,b = body(0)
