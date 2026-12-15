@@ -1427,6 +1427,24 @@ fn text_service_get_text_size(
     Ok(MultiValue::from_vec(vec![Value::UserData(vector)]))
 }
 
+pub(super) fn player_from_character(
+    world: &world::World,
+    players: &str,
+    character: &str,
+) -> Option<String> {
+    if !world.nodes.is_live(character)
+        || !world.nodes.class_name(character).is_some_and(|c| world::class_is_a_pub(c, "Model"))
+    {
+        return None;
+    }
+    world.children_of(players).into_iter().find(|id| {
+        world.nodes.class_name(id) == Some("Player")
+            && world::get_property_from_world(world, id, "Character").is_ok_and(|v| {
+                v.get("$ref").and_then(Json::as_str) == Some(character)
+            })
+    })
+}
+
 fn players(
     lua: &Lua,
     ctx: &WorldRef,
@@ -1435,7 +1453,7 @@ fn players(
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
     let values = collect_args(args);
-    let list = {
+    {
         let world = ctx.borrow();
         let Some(class_name) = world.nodes.class_name(id) else {
             return Err(mlua::Error::RuntimeError("instance is not in this world".into()));
@@ -1443,7 +1461,8 @@ fn players(
         if class_name != "Players" {
             return Err(expected("Players", method));
         }
-        drop(world);
+    }
+    let list = || {
         world::children(ctx, id)
             .into_iter()
             .filter(|child| ctx.borrow().nodes.class_name(child) == Some("Player"))
@@ -1457,6 +1476,7 @@ fn players(
                     "GetPlayers takes no arguments".into(),
                 ));
             }
+            let list = list();
             let table = lua.create_table_with_capacity(list.len(), 0)?;
             for (index, player) in list.iter().enumerate() {
                 table.raw_set(index + 1, world::instance(lua, ctx, player)?)?;
@@ -1502,7 +1522,7 @@ fn players(
                     )))
                 }
             };
-            let found = list.into_iter().find(|player| {
+            let found = list().into_iter().find(|player| {
                 world::get_property(ctx, player, "UserId")
                     .ok()
                     .and_then(|value| value.as_f64())
@@ -1522,22 +1542,11 @@ fn players(
                 .first()
                 .filter(|value| world::instance_belongs_to(value, ctx))
                 .and_then(world::instance_id)
-                .filter(|id| ctx.borrow().nodes.contains_key(id))
             else {
                 result.push_back(Value::Nil);
                 return Ok(result);
             };
-            if !world::is_a(ctx, &character, "Model") {
-                result.push_back(Value::Nil);
-                return Ok(result);
-            }
-            let found = list.into_iter().find(|player| {
-                world::get_property(ctx, player, "Character")
-                    .ok()
-                    .and_then(|v| v.get("$ref").and_then(Json::as_str).map(ToOwned::to_owned))
-                    .as_deref()
-                    == Some(character.as_str())
-            });
+            let found = player_from_character(&ctx.borrow(), id, &character);
             result.push_back(match found {
                 Some(player) => world::instance(lua, ctx, &player)?,
                 None => Value::Nil,

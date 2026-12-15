@@ -1305,25 +1305,9 @@ fn set_humanoid_jump(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua:
 }
 
 fn find_player_backpack_for_character(ctx: &WorldRef, character: &str) -> Option<String> {
-    let player_id = {
-        let w = ctx.borrow();
-        w.nodes.class_ids("Player").iter().find_map(|pid| {
-            if !w.nodes.is_live(pid) {
-                return None;
-            }
-            let char_ref = w
-                .nodes
-                .with_node(pid, |n| {
-                    world::node_property(n, "Character")
-                        .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned))
-                })
-                .flatten();
-            (char_ref.as_deref() == Some(character)).then(|| pid.clone())
-        })
-    }?;
-    world::children(ctx, &player_id)
-        .into_iter()
-        .find(|child| world::is_a(ctx, child, "Backpack"))
+    let w = ctx.borrow();
+    let player = super::services::player_from_character(&w, w.services.get("Players")?, character)?;
+    w.first_child_of_class(&player, "Backpack")
 }
 
 fn humanoid_equip_tool(
@@ -1384,14 +1368,14 @@ fn humanoid_unequip_tools(
     let Some(character) = ctx.borrow().nodes.live_parent(id) else {
         return Ok(MultiValue::new());
     };
-    let dest = find_player_backpack_for_character(ctx, &character)
-        .map_or(Json::Null, |bp| json!({"$ref": bp}));
+    // NPCs and partially received players have no unequip destination.
+    let Some(backpack) = find_player_backpack_for_character(ctx, &character) else {
+        return Ok(MultiValue::new());
+    };
     for child in world::children(ctx, &character) {
         if world::is_a(ctx, &child, "Tool") {
-            world::set_property(lua, ctx, &child, "Parent", dest.clone())?;
-            if let Some(backpack) = dest.get("$ref").and_then(Json::as_str) {
-                super::client_replication::tool_parent(ctx, &child, backpack);
-            }
+            world::set_property(lua, ctx, &child, "Parent", json!({"$ref": backpack}))?;
+            super::client_replication::tool_parent(ctx, &child, &backpack);
         }
     }
     Ok(MultiValue::new())
@@ -2862,6 +2846,49 @@ mod wave9_teleport_mover_tests {
             assert_eq!(intents[0]["kind"], "PivotTo");
             assert_eq!(intents[0]["instance_id"], "lchar");
         }
+    }
+
+    #[test]
+    fn unequip_requires_a_current_player_backpack_and_handles_streamed_rigs() {
+        let snapshot = json!({"version":1,"sequence":1,"local_player":"p",
+            "services":{"Workspace":"ws","Players":"players"},"nodes":[
+                {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+                {"id":"players","class_name":"Players","name":"Players","parent":"game"},
+                {"id":"p","class_name":"Player","name":"Tester","parent":"players"},
+                {"id":"bag","class_name":"Backpack","name":"Inventory","parent":"p"},
+                {"id":"rig","class_name":"Model","name":"Tester","parent":"ws"},
+                {"id":"hum","class_name":"Humanoid","name":"Humanoid","parent":"rig"}
+            ]});
+        let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+        let lua = Lua::new();
+        crate::rust_host::install_bindings(&lua, &world).unwrap();
+        lua.load(r#"
+            local p=game.Players.LocalPlayer
+            local bag,rig=p.Inventory,workspace.Tester
+            local h=rig.Humanoid
+            local a,b=Instance.new("Tool",rig),Instance.new("Tool",bag)
+            assert(game.Players:GetPlayerFromCharacter(rig)==p)
+            h:EquipTool(b)
+            assert(a.Parent==bag and b.Parent==rig,"streamed equip")
+            h:UnequipTools()
+            assert(b.Parent==bag,"streamed unequip")
+            a.Parent=rig
+            bag.Parent=nil
+            h:UnequipTools()
+            assert(a.Parent==rig,"missing backpack")
+            bag.Parent=p
+            p.Character=nil
+            h:UnequipTools()
+            assert(a.Parent==rig,"unowned rig")
+            p.Character=rig
+            p.Parent=nil
+            h:UnequipTools()
+            assert(a.Parent==rig,"departed player")
+            p.Parent=game.Players
+            h:UnequipTools()
+            assert(a.Parent==bag)
+        "#).exec().unwrap();
     }
 
     #[test]

@@ -574,7 +574,12 @@ fn tool_lifecycle_signals_local_mouse_cas_and_grip_basis_sync() {
         assert(#casEquipped == 1 and casEquipped[1] == tool and #casUnequipped == 0)
 
         hum:UnequipTools()
-        assert(tool.Parent == nil)
+        assert(tool.Parent == char)
+        settle()
+        assert(unequippedCount == 0 and #casUnequipped == 0)
+        local bag = Instance.new("Backpack", lp)
+        hum:UnequipTools()
+        assert(tool.Parent == bag)
         settle()
         assert(equippedCount == 1 and unequippedCount == 1)
         assert(#casUnequipped == 1 and casUnequipped[1] == tool)
@@ -587,6 +592,9 @@ fn tool_lifecycle_signals_local_mouse_cas_and_grip_basis_sync() {
         assert(equippedCount == 2 and lastMouse == nil)
         assert(#casEquipped == 1)
         npcHum:UnequipTools()
+        settle()
+        assert(tool.Parent == npc and unequippedCount == 1 and #casUnequipped == 1)
+        tool.Parent = nil
         settle()
         assert(unequippedCount == 2 and #casUnequipped == 1)
 
