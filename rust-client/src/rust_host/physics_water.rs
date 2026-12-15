@@ -33,11 +33,42 @@ fn extents(shape: u8, rot: &[f64; 9], half: [f64; 3]) -> [f64; 3] {
     })
 }
 
-pub(super) fn bounds(ctx: &world::WorldRef, id: &str) -> Option<Aabb3> {
+pub(super) fn immersion(
+    ctx: &world::WorldRef,
+    terrain: &str,
+    shape: u8,
+    pos: [f64; 3],
+    rot: &[f64; 9],
+    half: [f64; 3],
+    sensor: bool,
+) -> water::Immersion {
+    let ext = extents(shape, rot, half);
+    let bounds = Aabb3::from_center_extents(pos, ext);
+    let sphere = shape == 0 && half[0] == half[1] && half[1] == half[2];
+    let mut wet = water::sample_bounds(ctx, terrain, bounds.min, bounds.max, sensor,
+        sphere.then_some((pos, half[0])));
+    if sensor || wet.fraction <= 0. { return wet; }
+    if sphere && wet.fraction < 1. {
+        sphere_cap(&mut wet, pos, half[0]);
+    } else if matches!(shape, 3 | 4) {
+        if wet.fraction >= 1. || flat_surface(&wet, pos, ext[1]) {
+            wedge::apply(&mut wet, shape, pos, rot, half, ext[1]);
+        }
+    } else if shape <= 2 && flat_surface(&wet, pos, ext[1]) {
+        if shape == 1 {
+            box_cap(&mut wet, pos, rot, half, ext[1]);
+        } else if shape == 2 {
+            cylinder_cap(&mut wet, pos, rot, half, ext[1]);
+        }
+    }
+    wet
+}
+
+pub(super) fn probe_part(ctx: &world::WorldRef, terrain: &str, id: &str, sensor: bool) -> Option<water::Immersion> {
     let (pos, rot) = read_part_frame(ctx, id)?;
     let half = scale3(read_part_size(ctx, id)?, 0.5);
     let shape = geometry::simulation_shape(&ctx.borrow(), id);
-    Some(Aabb3::from_center_extents(pos, extents(shape, &rot, half)))
+    Some(immersion(ctx, terrain, shape, pos, &rot, half, sensor))
 }
 
 // At a flat waterline the wet box occupies exactly its lowest f layers.
@@ -145,10 +176,22 @@ fn box_cap(
 
 fn sphere_cap(wet: &mut water::Immersion, pos: [f64; 3], radius: f64) {
     let f = wet.fraction;
+    // A straight bank can clip either side of X or Z. A layer with
+    // air underneath can also clip the upper half instead of the lower.
+    let offset = sub3(wet.center, pos);
+    let Some(axis) = [1, 0, 2].into_iter().find(|&i| {
+        (offset[i].abs() - radius * (1. - f)).abs() <= radius * 1e-8
+    }) else { return };
     wet.fraction = f * f * (3. - 2. * f);
-    wet.gradient = 3. * f * (1. - f) / radius;
+    // The implicit restoring term is only for decreasing displacement
+    // on upward motion. Moving along a bank does not change the volume.
+    wet.gradient = if axis == 1 && offset[1] < 0. {
+        3. * f * (1. - f) / radius
+    } else {
+        0.
+    };
     wet.center = pos;
-    wet.center[1] -= 3. * radius * (1. - f).powi(2) / (3. - 2. * f);
+    wet.center[axis] += offset[axis].signum() * 3. * radius * (1. - f).powi(2) / (3. - 2. * f);
 }
 
 // Area, first and second moments below t on a unit disk, divided by pi.
@@ -381,25 +424,9 @@ impl<'a> Water<'a> {
                 } else {
                     compose_frame(body.pos, body.rot, *part.rel_pos, *part.rel_rot)
                 };
-                let half = part.half_size;
-                let ext = extents(part.shape, &rot, half);
-                let bounds = Aabb3::from_center_extents(pos, ext);
-                let mut wet = water::sample(ctx, self.terrain, bounds.min, bounds.max, false);
+                let wet = immersion(ctx, self.terrain, part.shape, pos, &rot, part.half_size, false);
                 if wet.fraction <= 0. {
                     continue;
-                }
-                if matches!(part.shape, 3 | 4) {
-                    if wet.fraction >= 1. || flat_surface(&wet, pos, ext[1]) {
-                        wedge::apply(&mut wet, part.shape, pos, &rot, half, ext[1]);
-                    }
-                } else if part.shape <= 2 && flat_surface(&wet, pos, ext[1]) {
-                    if part.shape == 1 {
-                        box_cap(&mut wet, pos, &rot, half, ext[1]);
-                    } else if part.shape == 2 {
-                        cylinder_cap(&mut wet, pos, &rot, half, ext[1]);
-                    } else if half[0] == half[1] && half[1] == half[2] {
-                        sphere_cap(&mut wet, pos, half[0]);
-                    }
                 }
                 if self.volumes.len() <= index {
                     self.volumes.resize(index + 1, 0.);
@@ -528,10 +555,8 @@ pub(super) fn wake(
         {
             return;
         }
-        if let Some(b) = bounds(ctx, id) {
-            if water::sample(ctx, tid, b.min, b.max, false).fraction > 0. {
-                state.active_roots.insert(id.to_owned());
-            }
+        if probe_part(ctx, tid, id, false).is_some_and(|wet| wet.fraction > 0.) {
+            state.active_roots.insert(id.to_owned());
         }
     };
     let moved_container = watch.header.is_some_and(|mark| {

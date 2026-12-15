@@ -90,6 +90,17 @@ pub(crate) fn sample(
     max: [f64; 3],
     sensor: bool,
 ) -> Immersion {
+    sample_bounds(ctx, id, min, max, sensor, None)
+}
+
+pub(crate) fn sample_bounds(
+    ctx: &WorldRef,
+    id: &str,
+    min: [f64; 3],
+    max: [f64; 3],
+    sensor: bool,
+    sphere: Option<([f64; 3], f64)>,
+) -> Immersion {
     with_grid(ctx, id, |grid| {
         let w = ctx.borrow();
         let lake = Snapshot::water(&w, id);
@@ -136,6 +147,9 @@ pub(crate) fn sample(
         let mut volume = 0.;
         let mut above = 0.;
         let mut contact = [0.; 2];
+        // Keep box moments intact for the analytic plane cuts. Separately
+        // reject water confined to empty corners of the bounding cube.
+        let mut intersects = sphere.is_none();
         let mut add = |a: [f64; 3], b: [f64; 3], sign: f64| {
             let x0 = min[0].max(a[0]);
             let x1 = max[0].min(b[0]);
@@ -151,9 +165,21 @@ pub(crate) fn sample(
                 above += area * ((max[1] + CELL_SIZE).min(b[1]) - max[1].max(a[1])).max(0.);
             }
             if y1 >= y0 {
+                let mut touches = true;
+                if let Some((p, r)) = sphere.filter(|_| sensor || !intersects) {
+                    let mut distance = 0.;
+                    for i in 0..3 {
+                        let delta = (a[i] - p[i]).max(p[i] - b[i]).max(0.);
+                        distance += delta * delta;
+                    }
+                    touches = distance <= r * r;
+                    if sign > 0. && distance < r * r {
+                        intersects = true;
+                    }
+                }
                 // Include face-only contacts, but let local solid edits
                 // cancel snapshot contact inside their footprint.
-                if sensor {
+                if sensor && touches {
                     contact[usize::from(sign < 0.)] += (b[0].min(max[0] + pad) - a[0].max(low[0]))
                         * (b[1].min(max[1] + pad) - a[1].max(low[1]))
                         * (b[2].min(max[2] + pad) - a[2].max(low[2]));
@@ -201,6 +227,9 @@ pub(crate) fn sample(
                 }
                 true
             });
+        }
+        if !sensor && !intersects {
+            return Immersion::default();
         }
         wet.touches = if sensor {
             contact[0] > contact[1] * (1. + 1e-12)

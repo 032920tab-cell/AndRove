@@ -1,7 +1,6 @@
 //! BuoyancySensor samples its parent on demand, including anchored parts.
 //! No per-frame scan of sensors or subscriptions to every moving part.
 use super::*;
-use geometry::terrain_voxels::water;
 
 const OUTPUTS: [&str; 2] = ["TouchingSurface", "FullySubmerged"];
 
@@ -31,8 +30,7 @@ fn probe(ctx: &world::WorldRef, id: &str) -> Option<[bool; 2]> {
     if !world::is_a(ctx, &part, "BasePart") || w.nodes.class_name(&part) == Some("Terrain") {
         return None;
     }
-    let aabb = physics_water::bounds(ctx, &part)?;
-    let mut cur = part;
+    let mut cur = part.clone();
     for _ in 0..=w.nodes.len() {
         let (class, true, parent) = w.nodes.ancestry_header(&cur)? else {
             return None;
@@ -41,7 +39,7 @@ fn probe(ctx: &world::WorldRef, id: &str) -> Option<[bool; 2]> {
             let mut out = [false; 2];
             for tid in w.nodes.class_ids("Terrain") {
                 if w.nodes.live_parent_str(&tid).as_deref() == Some(cur.as_ref()) {
-                    let wet = water::sample(ctx, &tid, aabb.min, aabb.max, true);
+                    let wet = physics_water::probe_part(ctx, &tid, &part, true)?;
                     out[0] |= wet.touches;
                     out[1] |= wet.submerged;
                 }

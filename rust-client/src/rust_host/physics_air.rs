@@ -384,9 +384,8 @@ fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
                         load.sample(&air, half, rot, sub3(pos, center), v, w);
                     }
                     if let Some(t) = &terrain {
-                        let b = Aabb3::from_center_extents(pos, world_extents(&rot, half));
-                        let wet =
-                            geometry::terrain_voxels::water::sample(ctx, t, b.min, b.max, false);
+                        let shape = geometry::simulation_shape(&ctx.borrow(), &p);
+                        let wet = physics_water::immersion(ctx, t, shape, pos, &rot, half, false);
                         if wet.fraction > 0. {
                             let force = [
                                 0.,

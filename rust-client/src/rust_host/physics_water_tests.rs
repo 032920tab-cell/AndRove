@@ -26,6 +26,69 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn fluid_sensor_uses_the_solver_displacement_and_center() {
+    run(r#"
+        fill()
+        for _,case in {
+            {Enum.PartType.Ball, .5, 5/32},
+            {Enum.PartType.Cylinder, .5, 1/3-math.sqrt(3)/(4*math.pi)},
+            {Enum.PartType.Wedge, 0, .75},
+            {Enum.PartType.CornerWedge, 0, .875},
+        } do
+            local p = part(0,40+case[2],1)
+            p.Shape = case[1]
+            local s = Instance.new("FluidForceSensor", p)
+            near(s.BuoyancyForce.Y, p.Mass*workspace.Gravity*case[3], .01)
+            if case[1] == Enum.PartType.Wedge then
+                assert(s.BuoyancyTorque.X > 0)
+            end
+            p.Position = v(0,24,0)
+            near(s.BuoyancyTorque.Magnitude, 0, .01)
+            p:Destroy()
+        end
+    "#)
+}
+
+#[test]
+fn sphere_bank_force_and_torque_follow_the_wet_cap() {
+    run(r#"
+        fill()
+        local p = part(0,24,1)
+        p.Shape = Enum.PartType.Ball
+        local sensor = Instance.new("FluidForceSensor", p)
+        -- A cap of height 0.5 on a unit sphere has its centroid 0.675
+        -- studs from the center, pointing toward the water.
+        local force = p.Mass * workspace.Gravity * 5/32
+        for _,axis in {v(1,0,0),v(-1,0,0),v(0,0,1),v(0,0,-1)} do
+            p.Position = v(0,24,0)+axis*16.5
+            near(sensor.BuoyancyForce.Y, force, .01)
+            local expected = (-axis*.675):Cross(v(0,force,0))
+            near((sensor.BuoyancyTorque-expected).Magnitude,0,.01)
+        end
+        p.Position = v(0,7.5,0)
+        near(sensor.BuoyancyForce.Y, force, .01)
+        near(sensor.BuoyancyTorque.Magnitude,0)
+    "#)
+}
+
+#[test]
+fn dry_ball_beyond_water_corner_gets_no_lift() {
+    run(r#"
+        t:FillBlock(cf(2,22,2),v(4,4,4),Enum.Material.Water)
+        local p,probe = part(0,22,1)
+        p.Shape = Enum.PartType.Ball
+        local s = Instance.new("FluidForceSensor", p)
+        p.Position = v(-.8,22,-.8)
+        assert(not probe.TouchingSurface)
+        assert(s.BuoyancyForce == Vector3.zero)
+        workspace:StepPhysics(1/60,{p})
+        near(p.AssemblyLinearVelocity.Y,-workspace.Gravity/60)
+        p.Position = v(-.6,22,-.6)
+        assert(probe.TouchingSurface and s.BuoyancyForce.Y > 0)
+    "#)
+}
+
+#[test]
 fn round_waterlines_ignore_spin_and_spheres_displace_a_cap() {
     run(r#"
         fill()
