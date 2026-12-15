@@ -5,6 +5,31 @@ use super::{services, signals, world};
 use crate::runtime_owner::Runtime;
 use mlua::Lua;
 use serde_json::Value;
+use std::sync::Arc;
+
+/// Optional, session-owned batch reader for the local player's badge awards.
+/// Runs on a lookup worker, never on the simulation thread. Only return
+/// awards visible to this session, as {"data":[{"badgeId":7,"awardedDate":...}]}.
+/// Omit unowned badges. Return Err(()) if the source is unavailable.
+pub trait BadgeAwardReader: Send + Sync + 'static {
+    fn read(&self, local_user: i64, badge_ids: &[i64]) -> Result<Value, ()>;
+}
+
+#[derive(Default)]
+struct AwardSource {
+    generation: u64,
+    reader: Option<Arc<dyn BadgeAwardReader>>,
+}
+
+pub(super) fn award_reader(lua: &Lua) -> Option<(u64, Arc<dyn BadgeAwardReader>)> {
+    let source = lua.app_data_ref::<AwardSource>()?;
+    Some((source.generation, source.reader.clone()?))
+}
+
+pub(super) fn set_award_reader(lua: &Lua, reader: Option<Arc<dyn BadgeAwardReader>>) {
+    let generation = lua.app_data_ref::<AwardSource>().map_or(1, |s| s.generation.wrapping_add(1));
+    lua.set_app_data(AwardSource { generation, reader });
+}
 
 pub struct Query<'a> {
     pub topic: &'a str,
@@ -735,6 +760,16 @@ pub(super) fn user_id(
 }
 
 impl Runtime {
+    /// Replace or disconnect the session's badge reader. Outstanding
+    /// responses from a previous reader are never reused by a new one.
+    pub fn set_badge_award_reader(&mut self, reader: Option<Arc<dyn BadgeAwardReader>>) -> Result<(), String> {
+        self.with_host_world(|lua, world| {
+            set_award_reader(lua, reader);
+            world.borrow_mut().note_snapshot_write();
+            Ok(())
+        })?.ok_or_else(|| "Client closed".to_owned())
+    }
+
     /// Register a per-session provider, or disconnect it with None. Explicit
     /// snapshot values (including false and null) always take precedence.
     /// The provider is not shared with worker Actors. Use patch_client_data

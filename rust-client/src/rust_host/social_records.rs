@@ -86,7 +86,7 @@ impl BadgeQuery {
         }
         let local_key = self.local.then(|| uid.to_string());
         let online = self.local && !self.scoped && (1..=9_007_199_254_740_991).contains(&uid)
-            && !client_data::installed(lua) && ctx.borrow().snapshot["offline_sandbox"] != true;
+            && client_data::award_reader(lua).is_some() && ctx.borrow().snapshot["offline_sandbox"] != true;
         let mut missing = Vec::new();
         let result = lua.create_table()?;
         for &badge in &self.ids {

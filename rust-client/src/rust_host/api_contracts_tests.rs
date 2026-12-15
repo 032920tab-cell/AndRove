@@ -704,13 +704,47 @@ fn thumbnail_lookup_retries_pending_and_isolates_scoped_users_and_variants() -> 
 }
 
 #[test]
+fn replaced_badge_reader_cannot_supply_late_ownership() -> Result<()> {
+    use crate::rust_host::client_data::{set_award_reader, BadgeAwardReader};
+    use std::sync::{Arc, Mutex};
+    struct Awards(Mutex<()>, bool);
+    impl BadgeAwardReader for Awards {
+        fn read(&self, _: i64, _: &[i64]) -> std::result::Result<serde_json::Value, ()> {
+            let _guard = self.0.lock().unwrap();
+            Ok(if self.1 { json!({"data":[{"badgeId":7}]}) } else { json!({"data":[]}) })
+        }
+    }
+    let (lua,w) = setup()?;
+    world::set_engine_property(&w, "player", "UserId", json!(19), None)?;
+    let s = scheduler_for(&lua)?;
+    let first = Arc::new(Awards(Mutex::new(()),true));
+    let guard = first.0.lock().unwrap();
+    set_award_reader(&lua,Some(first.clone()));
+    lua.load(r#"
+        b=game:GetService("BadgeService")
+        task.spawn(function() old=pcall(b.UserHasBadgeAsync,b,19,7) end)
+    "#).exec()?;
+    tick(&lua,&s);
+    assert_eq!(crate::rust_host::web_lookup::pending_count(&lua),1);
+    set_award_reader(&lua,Some(Arc::new(Awards(Mutex::new(()),false))));
+    lua.load("task.spawn(function() current=b:UserHasBadgeAsync(19,7) end)").exec()?;
+    drop(guard);
+    for _ in 0..200 {
+        tick(&lua,&s);
+        if lua.load("return old~=nil and current~=nil").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load("assert(old==false and current==false)").exec()
+}
+
+#[test]
 fn badge_readers_share_pending_requests_and_respect_late_host_denials() -> Result<()> {
-    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use crate::rust_host::client_data::{set_award_reader, BadgeAwardReader};
     use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
     #[derive(Default)]
     struct Awards(Mutex<()>, AtomicUsize);
-    impl Fetch for Awards {
-        fn fetch(&self, _: &Request) -> std::result::Result<serde_json::Value, String> {
+    impl BadgeAwardReader for Awards {
+        fn read(&self, _: i64, _: &[i64]) -> std::result::Result<serde_json::Value, ()> {
             self.1.fetch_add(1, Ordering::Relaxed);
             let _guard = self.0.lock().unwrap();
             Ok(json!({"data":[{"badgeId":7,"awardedDate":123}]}))
@@ -721,7 +755,7 @@ fn badge_readers_share_pending_requests_and_respect_late_host_denials() -> Resul
     let s = scheduler_for(&lua)?;
     let fetch = Arc::new(Awards::default());
     let guard = fetch.0.lock().unwrap();
-    set_fetch(&lua,fetch.clone());
+    set_award_reader(&lua,Some(fetch.clone()));
     lua.load(r#"
         local b=game:GetService("BadgeService")
         task.spawn(function() owned=b:UserHasBadgeAsync(19,7) end)
@@ -742,21 +776,20 @@ fn badge_readers_share_pending_requests_and_respect_late_host_denials() -> Resul
 }
 
 #[test]
-fn badge_awards_merge_local_and_public_dates_and_retry_missing_ids() -> Result<()> {
-    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+fn badge_awards_merge_local_and_host_dates_and_retry_missing_ids() -> Result<()> {
+    use crate::rust_host::client_data::{set_award_reader, BadgeAwardReader};
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
     struct Awards(AtomicUsize);
-    impl Fetch for Awards {
-        fn fetch(&self, req: &Request) -> std::result::Result<serde_json::Value, String> {
+    impl BadgeAwardReader for Awards {
+        fn read(&self, user: i64, ids: &[i64]) -> std::result::Result<serde_json::Value, ()> {
             let count = self.0.fetch_add(1, Ordering::Relaxed);
-            let ids = req.url().strip_prefix("https://badges.roblox.com/v1/users/19/badges/awarded-dates?badgeIds=")
-                .ok_or("wrong user")?;
+            if user != 19 { return Err(()); }
             Ok(match (count, ids) {
-                (0, "2,4") => json!({"data":[{"badgeId":2,"userId":18,"awardedDate":123}]}),
-                (1, "2,4") => json!({"data":[{"badgeId":4,"awardedDate":"2020-01-01T00:00:00.125Z"}]}),
-                (2, "2") => json!({"data":[]}),
-                (3, "2") => json!({"data":[{"badgeId":2,"awardedDate":123}]}),
-                _ => return Err("unexpected request".into()),
+                (0, [2,4]) => json!({"data":[{"badgeId":2,"userId":18,"awardedDate":123}]}),
+                (1, [2,4]) => json!({"data":[{"badgeId":4,"awardedDate":"2020-01-01T00:00:00.125Z"}]}),
+                (2, [2]) => json!({"data":[]}),
+                (3, [2]) => json!({"data":[{"badgeId":2,"awardedDate":123}]}),
+                _ => return Err(()),
             })
         }
     }
@@ -765,7 +798,7 @@ fn badge_awards_merge_local_and_public_dates_and_retry_missing_ids() -> Result<(
     w.borrow_mut().snapshot["client_api"]["badges"]=json!({"19":{"1":12,"3":false}});
     let s = scheduler_for(&lua)?;
     let fetch = Arc::new(Awards(AtomicUsize::new(0)));
-    set_fetch(&lua,fetch.clone());
+    set_award_reader(&lua,Some(fetch.clone()));
     lua.load(r#"
         local b=game:GetService("BadgeService")
         task.spawn(function()

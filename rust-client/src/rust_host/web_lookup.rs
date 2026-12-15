@@ -32,7 +32,7 @@ pub(crate) enum Request {
     GroupRoles(i64),
     GroupInfo(i64),
     BadgeInfo(i64),
-    BadgeAwards(i64, Vec<i64>),
+    BadgeAwards(u64, i64, Vec<i64>),
     Thumbnail(i64, String),
 }
 
@@ -48,7 +48,7 @@ impl Request {
             Request::GroupRoles(_) => "https://groups.roblox.com/v2/users",
             Request::GroupInfo(_) => "https://groups.roblox.com/v1/groups",
             Request::BadgeInfo(_) => "https://badges.roblox.com/v1/badges",
-            Request::BadgeAwards(..) => "https://badges.roblox.com/v1/users",
+            Request::BadgeAwards(..) => "host:badge-awards",
         }
     }
 }
@@ -104,21 +104,17 @@ type Slot = Arc<Reply>;
 pub(super) type Finish = Rc<dyn Fn(&Lua, &Json) -> mlua::Result<MultiValue>>;
 pub(super) type Resolve = Rc<dyn Fn(&Lua, mlua::Result<&Json>) -> mlua::Result<MultiValue>>;
 
-fn fetch_request(fetch: &dyn Fetch, request: &Request) -> Result<Json, String> {
-    if let Request::BadgeAwards(user, ids) = request {
+fn fetch_awards(reader: &dyn super::client_data::BadgeAwardReader, user: i64, ids: &[i64]) -> Result<Json, String> {
         let mut awards = serde_json::Map::new();
         let deadline = Instant::now() + REQUEST_DEADLINE;
         for chunk in ids.chunks(100) {
             if Instant::now() >= deadline { return Err("Badge lookup timed out".into()); }
-            let query = chunk.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
-            let reply = fetch.fetch(&Request::Get(format!(
-                "{}/{user}/badges/awarded-dates?badgeIds={query}", request.url()
-            )))?;
+            let reply = reader.read(user, chunk).map_err(|_| "Badge awards unavailable")?;
             let rows = reply["data"].as_array().ok_or("Invalid badge awards")?;
             for row in rows {
                 let id = row["badgeId"].as_i64().filter(|id| chunk.contains(id))
                     .ok_or("Unexpected badge award")?;
-                if ["userId", "UserId"].iter().any(|k| row.get(*k).is_some_and(|v| v.as_i64() != Some(*user)))
+                if ["userId", "UserId"].iter().any(|k| row.get(*k).is_some_and(|v| v.as_i64() != Some(user)))
                     || row.get("BadgeId").is_some_and(|v| v.as_i64() != Some(id))
                 { return Err("Mismatched badge award".into()); }
                 let value = match row.get("awardedDate") {
@@ -130,8 +126,10 @@ fn fetch_request(fetch: &dyn Fetch, request: &Request) -> Result<Json, String> {
                 }
             }
         }
-        return Ok(Json::Object(awards));
-    }
+        Ok(Json::Object(awards))
+}
+
+fn fetch_request(fetch: &dyn Fetch, request: &Request) -> Result<Json, String> {
     if let Request::Thumbnail(user, url) = request {
         let response = fetch.fetch(&Request::Get(url.clone()))?;
         let row = response["data"].as_array().and_then(|rows| match rows.as_slice() {
@@ -385,10 +383,19 @@ fn begin(lua: &Lua, start: Start, can_wait: bool, revision: LookupRevision) -> m
         let fetch = s.fetch.clone();
         let thread_slot = slot.clone();
         let thread_request = request.clone();
+        let reader = if matches!(request, Request::BadgeAwards(..)) {
+            super::client_data::award_reader(lua)
+        } else { None };
         std::thread::Builder::new()
             .name("rove-web-lookup".into())
             .spawn(move || {
-                let result = fetch_request(fetch.as_ref(), &thread_request);
+                let result = match &thread_request {
+                    Request::BadgeAwards(generation, user, ids) => match reader {
+                        Some((current, reader)) if current == *generation => fetch_awards(reader.as_ref(), *user, ids),
+                        _ => Err("Badge reader disconnected".into()),
+                    },
+                    _ => fetch_request(fetch.as_ref(), &thread_request),
+                };
                 let _ = thread_slot.set(result.map(Arc::new));
             })
             .map_err(|_| err("could not start a web request"))?;
@@ -796,8 +803,12 @@ fn badge_awards(lua: &Lua, ctx: &WorldRef, service: &str, args: MultiValue, meth
     let (result, missing) = query.read(lua, ctx, None)?;
     if missing.is_empty() { return Ok(Start::Ready(values(vec![result]))); }
     let weak = Rc::downgrade(ctx);
-    Ok(Start::Fetch(Request::BadgeAwards(query.user, missing), Rc::new(move |lua, reply| {
+    let (generation, _) = super::client_data::award_reader(lua).ok_or_else(|| err("Badge reader disconnected"))?;
+    Ok(Start::Fetch(Request::BadgeAwards(generation, query.user, missing), Rc::new(move |lua, reply| {
         let ctx = weak.upgrade().ok_or_else(|| err("world was released"))?;
+        if super::client_data::award_reader(lua).is_none_or(|(current, _)| current != generation) {
+            return Err(err("Badge reader changed during lookup"));
+        }
         let (result, pending) = query.read(lua, &ctx, reply.as_ref().ok().copied())?;
         if !pending.is_empty() { reply?; }
         Ok(values(vec![result]))
