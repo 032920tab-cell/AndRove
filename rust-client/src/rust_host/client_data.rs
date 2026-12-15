@@ -57,6 +57,9 @@ fn notify_parties(
 }
 
 pub trait Provider: 'static {
+    /// Read-only commerce display data: `commerceProducts` uses decimal
+    /// experience and product IDs as key/subkey. `commerceEligibility`
+    /// takes the local user ID and returns a boolean, never purchase rights.
     /// Unkeyed `upcomingEvents` accepts full event records, string IDs or
     /// {Id} / {EventId} references. `experienceEvent` takes a string ID and
     /// returns a matching event record. `rsvp` takes the same event ID.
@@ -270,6 +273,8 @@ pub(super) fn lookup(
         | "developerProducts"
         | "developerProductPages"
         | "productInfo"
+        | "commerceProducts"
+        | "commerceEligibility"
         | "friendsWhoPlayed"
         | "partyId"
         | "party"

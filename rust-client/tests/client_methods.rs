@@ -54,6 +54,65 @@ impl headless_luau::rust_host::client_data::Provider for LocalCatalog {
 }
 
 #[test]
+fn commerce_uses_local_product_and_eligibility_records_only() {
+    let data = json!({
+        "commerceEligibility":{"4":true,"5":false},
+        "commerceProducts":{"12":{
+            "123":{"CommerceProductId":"COM-123","UniverseId":12,"IsForSale":true,
+                "Item":{"Name":"Notebook","Description":"Blue","IconImageAssetId":7,
+                    "DisplayPrice":"USD 8","IsPurchasable":false,"Private":"omit"},
+                "Benefits":[{"AssetId":9,"Name":"Hat","Private":"omit"}],"Private":"omit"},
+            "124":{"CommerceProductId":"COM-125","IsForSale":true,"Item":{"Name":"Wrong product"}},
+            "126":{"UniverseId":15,"IsForSale":false,"Item":{"Name":"Wrong game"}}
+        }}
+    });
+    for provider in [false,true] {
+        let mut initial=snapshot();
+        if provider {
+            initial["client_api"]["commerceProducts"] = json!({"15":{"123":{
+                "IsForSale":true,"Item":{"Name":"Another game's notebook"}
+            }}});
+        } else {
+            initial["client_api"] = data.clone();
+        }
+        let mut vm=Runtime::new(initial,32).unwrap();
+        if provider { vm.set_client_data_provider(Some(Box::new(LocalCatalog(data.clone())))).unwrap(); }
+        run(&mut vm,r#"
+            local s=game:GetService("CommerceService")
+            assert(s:UserEligibleForRealWorldCommerceAsync()==true)
+            local info=s:GetCommerceProductInfoAsync("COM-123")
+            assert(info.IsForSale and info.Item.IsPurchasable==false)
+            assert(info.Item.Name=="Notebook" and info.Item.Description=="Blue")
+            assert(info.Item.IconImageAssetId==7 and info.Item.DisplayPrice=="USD 8")
+            assert(info.Benefits[1].AssetId==9 and info.Benefits[1].Name=="Hat")
+            assert(not info.Private and not info.Item.Private and not info.Benefits[1].Private)
+            info.Item.Name="mutated"
+            assert(s:GetCommerceProductInfoAsync("123").Item.Name=="Notebook")
+            for _,id in {"124","126","COM-0","-123","COM-123x","999"} do
+                assert(not pcall(s.GetCommerceProductInfoAsync,s,id),id)
+            end
+        "#);
+    }
+}
+
+#[test]
+fn commerce_does_not_infer_eligibility_or_override_explicit_snapshot_records() {
+    let mut initial = snapshot();
+    initial["client_api"]["commerceEligibility"] = json!({"5":true});
+    initial["client_api"]["commerceProducts"] = json!({"12":{"123":null}});
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "commerceProducts":{"12":{"123":{"IsForSale":true,"Item":{"Name":"Old listing"}}}},
+        "commerceEligibility":{"5":true}
+    }))))).unwrap();
+    run(&mut vm, r#"
+        local s=game:GetService("CommerceService")
+        assert(s:UserEligibleForRealWorldCommerceAsync()==false)
+        assert(not pcall(s.GetCommerceProductInfoAsync,s,"123"))
+    "#);
+}
+
+#[test]
 fn malformed_arriving_screens_do_not_replace_the_teleport_payload() {
     for child in [
         json!({"class":"Frame","name":"Cycle","parent":1,"props":{}}),

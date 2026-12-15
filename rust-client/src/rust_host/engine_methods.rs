@@ -7,6 +7,8 @@ use super::{
 use mlua::{Function, Lua, MultiValue, Result, Table, Value};
 #[path = "session_facts.rs"]
 mod facts;
+#[path = "commerce.rs"]
+mod commerce;
 
 // Keep payloads in Lua user values so cycles between callbacks and their
 // containing service results can be collected by the VM.
@@ -225,6 +227,7 @@ pub(super) fn watch_generator(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<()>
 }
 
 pub(super) fn install(ctx: &WorldRef) {
+    commerce::install(ctx);
     super::lifecycle::script_coverage::install(ctx);
     // No AssetManagement provider on this client. Reject before interpreting
     // any input. Never treat a session-protected value as an ordinary asset id.

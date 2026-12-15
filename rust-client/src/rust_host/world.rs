@@ -7028,6 +7028,7 @@ fn local_service_supported(class: &str) -> bool {
             // the server never replicates them; their server-only methods
             // still fail when called, as in Roblox.
             | "MarketplaceService"
+            | "CommerceService"
             | "BadgeService"
             | "GroupService"
             | "SocialService"
