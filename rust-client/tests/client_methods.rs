@@ -649,6 +649,40 @@ fn audio_lists_and_metadata_share_validated_local_records() {
 }
 
 #[test]
+fn animation_pages_follow_user_scoped_chunks_without_inventory_fallback() {
+    let mut initial = snapshot();
+    initial["client_api"]["inventoryAccess"] = json!(false);
+    initial["client_api"]["animations"] = json!({
+        "7":{"data":[71,{"Id":72,"Name":"custom"}],"nextPageCursor":"shared"},
+        "8":{"data":[],"nextPageCursor":"shared"},
+        "9":{"data":[],"nextPageCursor":"missing"}
+    });
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "items":{"71":{"Name":"walk","AssetType":"WalkAnimation","Private":true}},
+        "animationPages":{
+            "7":{"shared":{"data":(73..=122).collect::<Vec<_>>()}},
+            "8":{"shared":{"data":[{"AssetId":81,"Name":"jump"}]}}
+        }
+    }))))).unwrap();
+    run(&mut vm,r#"
+        for _,class in {"AnimationClipProvider","KeyframeSequenceProvider"} do
+            local svc=game:GetService(class)
+            local page=svc:GetAnimationsAsync(7)
+            local first=page:GetCurrentPage()
+            assert(#first==50 and not page.IsFinished and first[50].Id==120)
+            assert(first[1].Name=="walk" and not first[1].Private and first[2].Name=="custom")
+            page:AdvanceToNextPageAsync()
+            assert(page.IsFinished and page:GetCurrentPage()[2].Id==122)
+            local other=svc:GetAnimations(8):GetCurrentPage()
+            assert(#other==1 and other[1].AssetId==81 and other[1].Name=="jump")
+            assert(not pcall(svc.GetAnimationsAsync,svc,9))
+            assert(#svc:GetAnimationsAsync(4):GetCurrentPage()==0)
+        end
+    "#);
+}
+
+#[test]
 fn host_inventory_chunks_filter_retry_and_reject_cursor_cycles() {
     let mut initial = snapshot();
     let first: Vec<_> = (1..=51).map(|id| json!({"Id":id,"Name":"Cap","AssetType":"Hat"})).collect();

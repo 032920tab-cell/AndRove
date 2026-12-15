@@ -59,9 +59,14 @@ local function matches(value,kind)
 end
 -- Membership always comes from the authorized list. Resolve only local
 -- metadata, never an ownership flag or a whole public detail record.
-local function listed(outfit,cursor)
+local function listed(outfit,cursor,user,initial)
     local list
-    if cursor then
+    if user then
+        list=if cursor then read("animationPages",user,cursor) else initial
+        if cursor then
+            assert(type(list)=="table" and type(list.data)=="table","Animation continuation unavailable")
+        elseif type(list)~="table" then return {},nil end
+    elseif cursor then
         inventory()
         list=read(if outfit then "outfitPages" else "inventoryPages",cursor)
         assert(type(list)=="table" and type(list.data)=="table","Inventory continuation unavailable")
@@ -75,13 +80,13 @@ local function listed(outfit,cursor)
         "Invalid inventory cursor")
     return if type(list.data)=="table" then list.data else list,after
 end
-local function continuation(outfit,key,seen,pending)
+local function continuation(outfit,key,seen,pending,user)
     -- Bound synchronous work even if a provider invents fresh cursors.
     assert((pending[1] or 0)<1024,"Too many inventory chunks in one read")
     pending[1]=(pending[1] or 0)+1
     assert(not seen[key] and not pending[key],"Inventory cursor did not advance")
     pending[key]=true
-    return listed(outfit,key)
+    return listed(outfit,key,user)
 end
 local function reference(value)
     if type(value)=="number" and value>0 and value<2^53 and value%1==0 then return value end
@@ -110,7 +115,7 @@ local function summary(topic,id,outfit)
     end
     return out
 end
-local function entryPages(outfit,accept)
+local function entryPages(outfit,accept,user,initial)
     local seen={}
     local function resolve(value,cache)
         local row=if type(value)=="table" then value else {}
@@ -129,17 +134,21 @@ local function entryPages(outfit,accept)
                 for key,v in details do if row[key]==nil then row[key]=v end end
             end
         end
-        if next(row) and accept(row) then return row end
+        -- Explicit animation membership already identifies the asset,
+        -- even if the host has no optional catalog metadata for it.
+        if user and id and not next(row) then row.Id=id end
+        if next(row) and (not accept or accept(row)) then return row end
     end
     -- Look ahead by one matching record so a filtered tail doesn't
     -- create an empty final page. Keep the cursor intact on failure.
     local function fetch(cursor)
-        if cursor then inventory() end
+        if cursor and not user then inventory() end
         local list,after,first
         if cursor then
             list,after,first=cursor.list,cursor.after,cursor.index
         else
-            list,after=listed(outfit)
+            list,after=listed(outfit,nil,user,initial)
+            initial=nil
             first=1
         end
         local rows=if cursor then {cursor.row} else {}
@@ -158,7 +167,7 @@ local function entryPages(outfit,accept)
                 end
             end
             if not after then return rows,nil end
-            list,after=continuation(outfit,after,seen,pending)
+            list,after=continuation(outfit,after,seen,pending,user)
             first=1
             table.clear(cache)
         end
@@ -173,7 +182,8 @@ function M.GetAnimationsAsync(_,user)
     end
     local id=if typeof(user)=="User" then user.Id else user
     local rows=read("animations",positive(id))
-    if rows==nil and read("inventoryAccess")==true then
+    if rows~=nil then return entryPages(false,nil,id,rows) end
+    if read("inventoryAccess")==true then
         local p=game:GetService("Players").LocalPlayer
         if p and p.UserId==id then
             local types={Animation=true,[24]=true}
@@ -186,7 +196,7 @@ function M.GetAnimationsAsync(_,user)
             end)
         end
     end
-    return pages("InventoryPages",rows or {})
+    return pages("InventoryPages",{})
 end
 
 function M.GetAssetIdsForPackageAsync(_,id) return required(read("packages",positive(id))) end

@@ -84,6 +84,10 @@ pub trait Provider: 'static {
     /// wrapper. Key inventoryPages or outfitPages by that opaque string
     /// (1–512 bytes). Omit the cursor on the final chunk. A single page
     /// read or favorite search can follow at most 1024 continuations.
+    /// `animations` takes a decimal user ID and accepts visible animation
+    /// rows or asset IDs, as an array or the same data wrapper. Supply
+    /// `animationPages` by user ID and cursor (key and subkey). These
+    /// lists are independent of the local player's inventory permission.
     /// `items` and `bundles` take decimal IDs. Their public catalog fields
     /// also supply marketplace details when productInfo is absent.
     /// Bundle Items or BundledItems accept public records or asset IDs.
@@ -152,6 +156,7 @@ pub(super) fn lookup(
     match topic {
         "campaign"
         | "animations"
+        | "animationPages"
         | "packages"
         | "assetVersions"
         | "latestVersionUri"
