@@ -48,6 +48,29 @@ fn underwater_channel_subtracts_displacement_on_the_cut_side_only() {
 }
 
 #[test]
+fn mesh_overhead_excludes_open_channels_but_not_solid_rims() {
+    run(r#"
+        fill()
+        local block=part(0,24,1)
+        block.Size=v(16,8,16)
+        local tool=part(0,24,1)
+        tool.Size=v(8,12,8)
+        local ring=game:GetService("GeometryService"):SubtractAsync(block,{tool})[1]
+        block:Destroy()
+        tool:Destroy()
+        ring.Parent=workspace
+        local probe=Instance.new("BuoyancySensor",ring)
+        assert(probe.FullySubmerged)
+        t:FillBlock(cf(0,30,0),v(8,4,8),Enum.Material.Air)
+        assert(probe.FullySubmerged,"air over open channel")
+        t:FillBlock(cf(6,30,2),v(4,4,4),Enum.Material.Air)
+        assert(not probe.FullySubmerged,"missing water over rim")
+        t:FillBlock(cf(6,30,2),v(4,4,4),Enum.Material.Water)
+        assert(probe.FullySubmerged,"restored rim")
+    "#)
+}
+
+#[test]
 fn closed_mesh_waterline_tracks_rotation_and_center_of_lift() {
     run(r#"
         fill()
@@ -100,6 +123,12 @@ fn closed_mesh_waterline_tracks_rotation_and_center_of_lift() {
         mesh.Size=v(10,10,10)
         t:FillBlock(cf(6,26,6),v(4,4,4),Enum.Material.Air)
         assert(probe.FullySubmerged,"empty tetrahedron corner")
+        t:FillBlock(cf(6,26,6),v(4,4,4),Enum.Material.Water)
+        t:FillBlock(cf(6,34,6),v(4,4,4),Enum.Material.Air)
+        assert(probe.FullySubmerged,"air above empty tetrahedron corner")
+        mesh.CFrame=cf(0,24,0)*CFrame.Angles(0,math.pi,0)
+        assert(not probe.FullySubmerged,"air above rotated solid corner")
+        mesh.CFrame=cf(0,24,0)
         t:FillBlock(cf(-2,22,-2),v(4,4,4),Enum.Material.Air)
         assert(not probe.FullySubmerged,"dry voxel crosses tetrahedron")
         fill()

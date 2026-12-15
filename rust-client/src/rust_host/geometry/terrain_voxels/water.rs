@@ -323,6 +323,8 @@ pub(crate) fn sample_bounds(
                         } else {
                             body.overhead(max[1], visit)
                         };
+                    } else if let Some(Some(probe)) = mesh_probe.get() {
+                        covered = probe.overhead(max[1], visit);
                     }
                 }
                 // Full box coverage already proves immersion. Only revisit

@@ -110,27 +110,38 @@ impl Bounds {
             }
             projected
         };
-        let total = area(&[]) * CELL_SIZE;
-        let mut covered = 0.;
-        visit(&mut |a, b, sign| {
-            let h = b[1].min(top + CELL_SIZE) - a[1].max(top);
-            if h <= 0. {
-                return;
-            }
-            let lo = sub3(a, self.center);
-            let hi = sub3(b, self.center);
-            covered += sign
-                * h
-                * area(&[
-                    (WORLD[0], hi[0]),
-                    ([-1., 0., 0.], -lo[0]),
-                    (WORLD[2], hi[2]),
-                    ([0., 0., -1.], -lo[2]),
-                ]);
-        });
-        total > 0. && covered >= total * (1. - 1e-9)
+        covered_projection(self.center, top, visit, area)
     }
+}
 
+fn covered_projection(
+    center: V,
+    top: f64,
+    visit: impl FnOnce(&mut dyn FnMut(V, V, f64)),
+    area: impl Fn(&[(V, f64)]) -> f64,
+) -> bool {
+    let total = area(&[]) * CELL_SIZE;
+    let mut covered = 0.;
+    visit(&mut |a, b, sign| {
+        let h = b[1].min(top + CELL_SIZE) - a[1].max(top);
+        if h <= 0. {
+            return;
+        }
+        let lo = sub3(a, center);
+        let hi = sub3(b, center);
+        covered += sign
+            * h
+            * area(&[
+                (WORLD[0], hi[0]),
+                ([-1., 0., 0.], -lo[0]),
+                (WORLD[2], hi[2]),
+                ([0., 0., -1.], -lo[2]),
+            ]);
+    });
+    total > 0. && covered >= total * (1. - 1e-9)
+}
+
+impl Bounds {
     pub(super) fn touches(self, a: V, b: V) -> bool {
         let cell = Self::cell(a, b);
         if self.shape != 1 {
@@ -397,6 +408,22 @@ impl MeshProbe {
             .map(|tri| surface.triangle(tri))
             .collect::<Option<_>>()?;
         Some(Self { center, triangles })
+    }
+
+    pub(super) fn overhead(&self, top: f64, visit: impl FnOnce(&mut dyn FnMut(V, V, f64))) -> bool {
+        // Coverage must hold for every projected face. Overlapping layers
+        // count equally on both sides of the comparison, so no polygon
+        // union is needed and a vertical through-hole stays empty.
+        covered_projection(self.center, top, visit, |limits| {
+            let mut area = 0.;
+            for tri in &self.triangles {
+                let mut poly = [[0.; 3]; 10];
+                poly[..3].copy_from_slice(tri);
+                let n = Cut::clip(&mut poly, 3, limits);
+                area += projected_area(&poly[..n]);
+            }
+            area
+        })
     }
 
     pub(super) fn touches(&self, a: V, b: V, work: &mut usize) -> bool {
