@@ -251,12 +251,12 @@ impl Spin {
             let wanted = self.servo_error(angle) * self.gain.min(1. / h);
             (wanted.clamp(-self.speed, self.speed), f64::INFINITY)
         };
-        let target = if self.blocked(angle, wanted) {
-            if self.blocked(angle, speed) { return 0.; }
-            0.
-        } else {
-            wanted
-        };
+        // The stop owns incoming motion for this substep. A brake must
+        // not consume the velocity used to calculate restitution.
+        if self.blocked(angle, speed) {
+            return 0.;
+        }
+        let target = if self.blocked(angle, wanted) { 0. } else { wanted };
         (target - speed).clamp(-cap, cap)
     }
 

@@ -90,15 +90,12 @@ pub(super) struct Drive {
 
 impl Drive {
     pub(super) fn change(&self, speed: f64) -> f64 {
-        // A blocked command can brake motion away from the stop, but
-        // cannot reverse it or absorb an incoming impact before restitution.
-        let target = if self.stop.permits(self.target) {
-            self.target
-        } else if self.stop.permits(speed) {
-            0.
-        } else {
+        // Resolve an existing impact before any motor command, even a
+        // zero-speed brake. Separating motion can still be braked to rest.
+        if !self.stop.permits(speed) {
             return 0.;
-        };
+        }
+        let target = if self.stop.permits(self.target) { self.target } else { 0. };
         (target - speed).clamp(-self.max_change, self.max_change)
     }
 }

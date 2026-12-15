@@ -1500,10 +1500,13 @@ fn powered_stops_do_not_launch_stationary_bodies_but_release_inward() {
                             right[velocity]=v(-4*direction,0,0)
                             local braking=drive(direction)
                             assert(math.abs(braking)<.001,label.." failed to brake "..braking)
-                            left[velocity]=Vector3.zero
-                            right[velocity]=v(4*direction,0,0)
-                            local impact=drive(direction)
-                            assert(math.abs(impact+4*direction)<.01,label.." impact "..impact)
+                            for _,command in {0,-direction,direction} do
+                                left.CFrame,right.CFrame=p.CFrame,p.CFrame
+                                left[velocity]=Vector3.zero
+                                right[velocity]=v(4*direction,0,0)
+                                local impact=drive(command)
+                                assert(math.abs(impact+4*direction)<.01,label.." impact "..impact.." command "..command)
+                            end
                             assert(drive(-direction)*direction<-.1,label.." stuck")
                             left:Destroy()
                             right:Destroy()
