@@ -121,9 +121,8 @@ impl Region {
     }
 }
 
-pub(super) fn read(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result<MultiValue> {
-    let region = Region::parse(ctx, id, &args, "ReadVoxelChannels")?;
-    let Value::Table(names) = &args[2] else {
+fn requested_channels(value: &Value) -> Result<Vec<Channel>> {
+    let Value::Table(names) = value else {
         return Err(err("Expected a voxel channel array"));
     };
     let mut requested = Vec::with_capacity(4);
@@ -133,6 +132,55 @@ pub(super) fn read(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Res
             requested.push(channel);
         }
     }
+    Ok(requested)
+}
+
+pub(super) fn clear(_: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result<MultiValue> {
+    ensure_terrain_receiver(ctx, id)?;
+    if args.len() != 2 {
+        return Err(err("ClearVoxelsAsync_beta expects region and channelIds"));
+    }
+    let (start, size) = parse_region_cells(
+        &args[0],
+        "ClearVoxelsAsync_beta",
+        true,
+        MAX_EDIT_SCAN_CELLS as usize,
+    )?;
+    let channels = requested_channels(&args[1])?;
+    if channels.is_empty() {
+        return Ok(MultiValue::new());
+    }
+    let liquid = channels.contains(&Channel::Liquid);
+    let solid = channels.iter().any(|c| *c != Channel::Liquid);
+    let end = std::array::from_fn(|i| start[i] + size[i] as i32);
+    edit_occupied(
+        ctx,
+        id,
+        start,
+        end,
+        |code| match code {
+            MATERIAL_AIR => false,
+            MATERIAL_WATER => liquid,
+            _ => solid,
+        },
+        MATERIAL_AIR,
+        |v| {
+            let mut cell = Cell::from_voxel(Some(&v));
+            if solid {
+                cell.solid = 0;
+            }
+            if liquid {
+                cell.liquid = 0;
+            }
+            let next = cell.voxel();
+            (next != v).then_some(next)
+        },
+    )
+}
+
+pub(super) fn read(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result<MultiValue> {
+    let region = Region::parse(ctx, id, &args, "ReadVoxelChannels")?;
+    let requested = requested_channels(&args[2])?;
     let [nx, ny, nz] = region.size;
     let result = lua.create_table_with_capacity(0, requested.len() + 1)?;
     result.raw_set("Size", Vector::new(nx as f32, ny as f32, nz as f32))?;

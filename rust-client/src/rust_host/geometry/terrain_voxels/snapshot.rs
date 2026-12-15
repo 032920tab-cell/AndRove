@@ -82,7 +82,7 @@ impl Cuts {
         id: &str,
         min: [i32; 3],
         max: [i32; 3],
-        from: i32,
+        matches: impl Fn(i32) -> bool,
         to: i32,
     ) {
         {
@@ -101,7 +101,7 @@ impl Cuts {
                 for y in ys.clone() {
                     for z in zs.clone() {
                         let i = (x * self.shape[1] + y) * self.shape[2] + z;
-                        if source.material(self.source_index(i)) == from {
+                        if matches(source.material(self.source_index(i))) {
                             self.indices.push(i as u32);
                         }
                     }

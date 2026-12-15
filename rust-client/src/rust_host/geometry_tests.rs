@@ -1486,6 +1486,40 @@ fn terrain_partial_shapes_keep_uncovered_layers_from_host_and_local_edits() -> m
 }
 
 #[test]
+fn terrain_clear_channels_preserves_native_layers_and_sparse_material_slots() -> mlua::Result<()> {
+    let (lua,_world) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{"kind":"voxel_grid","origin":[-4,0,0],
+            "cell_size":[4,2,4],"dimensions":[1,2,1],"occupancy":[true,true],
+            "materials":[896,2048]}}
+    })]);
+    lua.load(r#"
+        local t,v,m=workspace.Terrain,Vector3.new,Enum.Material
+        local localCell=Region3.new(v(0,0,0),v(4,4,4))
+        local host=Region3.new(v(-4,0,0),v(0,4,4))
+        local both=Region3.new(v(-4,0,0),v(4,4,4))
+        local ids={"SolidMaterialIndex","SolidOccupancy","LiquidOccupancy"}
+        t:SetMaterialSlot(45,m.Sand,"",Color3.new())
+        t:WriteVoxelChannels(localCell,4,{
+            SolidMaterialIndex={{{45}}},SolidOccupancy={{{.5}}},LiquidOccupancy={{{.25}}}
+        })
+        assert(not pcall(function() t:ClearVoxelsAsync_beta(both,{"LiquidOccupancy","bad"}) end))
+        local c=t:ReadVoxelChannels(both,4,ids)
+        assert(c.LiquidOccupancy[1][1][1]>.49 and c.LiquidOccupancy[2][1][1]>.24)
+        t:ClearVoxelsAsync_beta(host,{"SolidOccupancy"})
+        local hit=workspace:Raycast(v(-2,6,2),v(0,-8,0))
+        assert(hit.Material==m.Water and hit.Position.Y==4,"host water moved")
+        t:ClearVoxelsAsync_beta(both,{"LiquidOccupancy","LiquidOccupancy"})
+        assert(not workspace:Raycast(v(-2,6,2),v(0,-8,0)))
+        c=t:ReadVoxelChannels(localCell,4,ids)
+        assert(c.SolidMaterialIndex[1][1][1]==45 and c.SolidOccupancy[1][1][1]>.49)
+        assert(c.LiquidOccupancy[1][1][1]==0 and t:CountCells()==1)
+        t:ClearVoxelsAsync_beta(localCell,{"SolidMaterialIndex"})
+        assert(t:CountCells()==0)
+    "#).exec()
+}
+
+#[test]
 fn terrain_legacy_cells_share_snapshot_smooth_channels_and_checked_edits() -> mlua::Result<()> {
     let (lua,_world) = spatial_test_world(vec![json!({
         "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",

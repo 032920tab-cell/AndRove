@@ -7570,62 +7570,74 @@ pub(crate) mod terrain_voxels {
                 Ok(())
             })?;
         } else {
-            if let Some(cuts) = snapshot::Cuts::new(ctx, id) {
-                cuts.replace(ctx, id, c_min, c_max_excl, src_mat, dst_mat);
-            }
+            return edit_occupied(ctx, id, c_min, c_max_excl,
+                |code| code == src_mat, dst_mat, |v| v.replaced(src_mat, dst_mat));
         }
-        mutate_grid(ctx, id, src_mat == MATERIAL_AIR && dst_mat != MATERIAL_AIR, |grid| {
-            if src_mat == MATERIAL_AIR {
-                let w = ctx.borrow();
-                let source = snapshot::Snapshot::read(&w, id);
-                for ix in 0..dims[0] {
-                    for iy in 0..dims[1] {
-                        for iz in 0..dims[2] {
-                            let cell = [
-                                c_min[0] + ix as i32,
-                                c_min[1] + iy as i32,
-                                c_min[2] + iz as i32,
-                            ];
-                            if snapshot::lookup(Some(grid), source.as_ref(), cell).is_none() {
-                                grid.set_voxel(cell, dst_mat, 255)?;
+        mutate_grid(ctx, id, true, |grid| {
+            let w = ctx.borrow();
+            let source = snapshot::Snapshot::read(&w, id);
+            for ix in 0..dims[0] {
+                for iy in 0..dims[1] {
+                    for iz in 0..dims[2] {
+                        let cell = [
+                            c_min[0] + ix as i32,
+                            c_min[1] + iy as i32,
+                            c_min[2] + iz as i32,
+                        ];
+                        if snapshot::lookup(Some(grid), source.as_ref(), cell).is_none() {
+                            grid.set_voxel(cell, dst_mat, 255)?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(MultiValue::new())
+    }
+
+    // Edit native received layers in place; converting them into sparse
+    // four-stud averages would move surviving layers and consume edit slots.
+    fn edit_occupied(
+        ctx: &WorldRef, id: &str, c_min: [i32;3], c_max_excl: [i32;3],
+        matches: impl Fn(i32) -> bool, target: i32, transform: impl Fn(Voxel) -> Option<Voxel>,
+    ) -> mlua::Result<MultiValue> {
+        if let Some(cuts) = snapshot::Cuts::new(ctx, id) {
+            cuts.replace(ctx, id, c_min, c_max_excl, matches, target);
+        }
+        let volume = (0..3).map(|i| (c_max_excl[i] - c_min[i]) as usize).product::<usize>();
+        mutate_grid(ctx, id, false, |grid| {
+            grid.edited = Some([c_min, c_max_excl.map(|v| v - 1)]);
+            let replace = |voxel: &mut Voxel, water: &mut water::Counts| {
+                let Some(next) = transform(*voxel) else { return true };
+                water.remove(*voxel);
+                if next.occupancy == 0 {
+                    return false;
+                }
+                *voxel = next;
+                water.add(next);
+                true
+            };
+            if volume <= grid.len() {
+                for x in c_min[0]..c_max_excl[0] {
+                    for y in c_min[1]..c_max_excl[1] {
+                        for z in c_min[2]..c_max_excl[2] {
+                            let pos = [x, y, z];
+                            if let Some(v) = grid.cells.get_mut(&pos) {
+                                if !replace(v, &mut grid.water) {
+                                    grid.cells.remove(&pos);
+                                    grid.bounds_dirty = true;
+                                }
                             }
                         }
                     }
                 }
             } else {
-                grid.edited = Some([c_min, c_max_excl.map(|v| v - 1)]);
-                let replace = |voxel: &mut Voxel, water: &mut water::Counts| {
-                    let Some(next) = voxel.replaced(src_mat, dst_mat) else { return true };
-                    water.remove(*voxel);
-                    if next.occupancy == 0 {
-                        return false;
-                    }
-                    *voxel = next;
-                    water.add(next);
-                    true
-                };
-                if dims.iter().product::<usize>() <= grid.len() {
-                    for x in c_min[0]..c_max_excl[0] {
-                        for y in c_min[1]..c_max_excl[1] {
-                            for z in c_min[2]..c_max_excl[2] {
-                                let pos = [x, y, z];
-                                if let Some(v) = grid.cells.get_mut(&pos) {
-                                    if !replace(v, &mut grid.water) {
-                                        grid.cells.remove(&pos);
-                                        grid.bounds_dirty = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let before = grid.len();
-                    grid.cells.retain(|cell, v| {
-                        (0..3).any(|i| cell[i] < c_min[i] || cell[i] >= c_max_excl[i])
-                            || replace(v, &mut grid.water)
-                    });
-                    grid.bounds_dirty |= grid.len() != before;
-                }
+                let before = grid.len();
+                grid.cells.retain(|cell, v| {
+                    (0..3).any(|i| cell[i] < c_min[i] || cell[i] >= c_max_excl[i])
+                        || replace(v, &mut grid.water)
+                });
+                grid.bounds_dirty |= grid.len() != before;
             }
             Ok(())
         })?;
@@ -7919,6 +7931,7 @@ pub(crate) mod terrain_voxels {
             ("FillRegion", fill_region),
             ("ReplaceMaterial", replace_material),
             ("ReadVoxelChannels", channels::read),
+            ("ClearVoxelsAsync_beta", channels::clear),
             ("WriteVoxelChannels", channels::write),
             ("ReadVoxels", read_voxels),
             ("WriteVoxels", write_voxels),
