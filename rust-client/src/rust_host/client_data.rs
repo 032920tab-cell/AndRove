@@ -65,7 +65,9 @@ pub trait Provider: 'static {
     /// input, not requests to open a path, fetch a URL or identify an account.
     /// Group and badge topics use decimal keys. `groupInfo` and `badgeInfo`
     /// take the object ID; `groupRoles` takes a user ID and returns the
-    /// groups/roles response (`data` array). `badges` takes user ID and
+    /// groups/roles response (`data` array). If nextPageCursor is set,
+    /// supply `groupRolePages` keyed by user ID and cursor, with the same
+    /// shape. Optional userId fields must match. `badges` takes user ID and
     /// badge ID as key/subkey. Return a bool for ownership only, Unix
     /// seconds, an ISO date or a {badgeId, awardedDate} award record.
     /// `allies` and `enemies` take the group ID and a decimal start index
@@ -229,6 +231,7 @@ pub(super) fn lookup(
         | "badgeInfo"
         | "groupInfo"
         | "groupRoles"
+        | "groupRolePages"
         | "allies"
         | "enemies"
         | "playable"
@@ -290,6 +293,60 @@ pub(super) fn keyed_record(
         .and_then(|rows| rows.get(key))
         .cloned();
     supplied.or_else(|| lookup(lua, topic, Some(key), None))
+}
+
+/// Return false only when no local source exists. An incomplete local
+/// listing cannot establish non-membership or authorize a web fallback.
+pub(super) fn visit_groups(
+    lua: &Lua,
+    ctx: &world::WorldRef,
+    user: i64,
+    mut visit: impl FnMut(&Value) -> mlua::Result<bool>,
+) -> mlua::Result<bool> {
+    use mlua::Error;
+    let key = user.to_string();
+    let world = ctx.borrow();
+    let api = &world.snapshot["client_api"];
+    let mut host;
+    let mut page = if let Some(row) = api["groupRoles"].get(&key) {
+        row
+    } else {
+        let Some(first) = lookup(lua, "groupRoles", Some(&key), None) else {
+            return Ok(false);
+        };
+        host = first;
+        &host
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut remaining = 10_000;
+    loop {
+        if ["UserId", "userId"].iter().any(|k| page.get(*k).is_some_and(|v| v.as_i64() != Some(user))) {
+            return Err(Error::runtime("Unexpected membership user"));
+        }
+        let rows = page["data"].as_array().filter(|a| a.len() <= remaining)
+            .ok_or_else(|| Error::runtime("Invalid membership data"))?;
+        remaining -= rows.len();
+        for row in rows {
+            if !visit(row)? {
+                return Ok(true);
+            }
+        }
+        let cursor = match &page["nextPageCursor"] {
+            Value::Null => break,
+            Value::String(s) if s.is_empty() => break,
+            Value::String(s) if s.len() <= 512 && seen.len() < 1024 && seen.insert(s.clone()) => s,
+            _ => return Err(Error::runtime("Invalid membership cursor")),
+        };
+        page = if let Some(pages) = api.get("groupRolePages") {
+            pages.get(&key).and_then(|p| p.get(cursor))
+                .ok_or_else(|| Error::runtime("Membership page unavailable"))?
+        } else {
+            host = lookup(lua, "groupRolePages", Some(&key), Some(cursor))
+                .ok_or_else(|| Error::runtime("Membership page unavailable"))?;
+            &host
+        };
+    }
+    Ok(true)
 }
 
 pub(super) struct UserInfo {

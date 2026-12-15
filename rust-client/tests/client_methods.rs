@@ -1442,6 +1442,50 @@ fn relationship_pages_keep_source_and_retry_missing_host_rows() {
 }
 
 #[test]
+fn paged_group_membership_is_user_scoped_and_retries_incomplete_lists() {
+    let mut vm=Runtime::new(snapshot(),32).unwrap();
+    let mut data=json!({
+        "groupRoles":{
+            "4":{"data":[{"group":{"id":1,"name":"First"}}],"nextPageCursor":"next"},
+            "5":{"data":[],"nextPageCursor":"next"}
+        },
+        "groupRolePages":{"5":{"next":{"data":[{"group":{"id":99}}]}}}
+    });
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(data.clone())))).unwrap();
+    run(&mut vm,r#"
+        local g=game:GetService("GroupService")
+        local p=game.Players.LocalPlayer
+        assert(p:IsInGroupAsync(1))
+        assert(not pcall(g.GetGroupsAsync,g,4),"partial group list")
+        assert(not pcall(p.IsInGroupAsync,p,22),"unknown membership")
+        assert(g:GetGroupsAsync(5)[1].Id==99)
+    "#);
+    data["groupRolePages"]["4"]=json!({
+        "next":{"userId":4,"data":[{"group":{"id":22,"name":"Studio"},
+            "roles":[{"id":2,"rank":9,"name":"Private","isPublic":false},
+                     {"id":3,"rank":6,"name":"Artist"}]}],"nextPageCursor":"last"},
+        "last":{"data":[{"group":{"id":22},"roles":[{"id":3,"rank":6,"name":"Artist"},
+                    {"id":4,"rank":8,"name":"Builder"}]}]}
+    });
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(data)))).unwrap();
+    run(&mut vm,r#"
+        local g=game:GetService("GroupService")
+        local p=game.Players.LocalPlayer
+        local groups=g:GetGroupsAsync(4)
+        assert(#groups==2 and groups[2].Id==22 and groups[2].Role=="Artist")
+        assert(p:IsInGroupAsync(22) and p:GetRankInGroup(22)==6 and p:GetRoleInGroup(22)=="Artist")
+        assert(not p:IsInGroupAsync(99))
+        local r=g:GetRolesInGroupAsync(4,22)
+        assert(r.IsMember and #r.Roles==2 and r.Roles[2].Name=="Builder")
+    "#);
+    vm.patch_client_data(json!({"groupRolePages":{"4":{"next":{"userId":5,"data":[]}}}})).unwrap();
+    run(&mut vm,r#"
+        local g=game:GetService("GroupService")
+        assert(not pcall(g.GetRolesInGroupAsync,g,4,22))
+    "#);
+}
+
+#[test]
 fn group_and_badge_records_agree_across_service_and_player_methods() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     let data = json!({

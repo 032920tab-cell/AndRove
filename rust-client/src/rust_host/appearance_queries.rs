@@ -150,7 +150,15 @@ pub(super) fn roles(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Res
             lua.to_value(&json!({"IsMember":member,"Roles":entries}))?
         ]))
     });
-    if let Some(data) = crate::rust_host::client_data::keyed_record(lua, ctx, "groupRoles", &user.to_string()) {
+    let mut matches = Vec::new();
+    if crate::rust_host::client_data::visit_groups(lua, ctx, user, |row| {
+        if row.pointer("/group/id").and_then(Json::as_i64) == Some(group) {
+            matches.push(row.clone());
+        }
+        Ok(true)
+    })? {
+        let mut data = json!({});
+        data["data"] = Json::Array(matches);
         return Ok(Start::Ready(parse(lua, &data)?));
     }
     Ok(Start::Fetch(group_roles_request(user), parse))

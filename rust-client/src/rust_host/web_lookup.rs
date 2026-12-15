@@ -394,16 +394,18 @@ fn membership(json: &Json, group: i64) -> (bool, i64, String) {
     json.get("data")
         .and_then(Json::as_array)
         .and_then(|list| list.iter().find(|item| item.get("group").and_then(|v| v.get("id")).and_then(Json::as_i64) == Some(group)))
-        .map(|item| {
-            if item["isMember"] == false {
-                return (false, 0, "Guest".to_owned());
-            }
-            let role = public_role(item);
-            let rank = role.and_then(|r| r["rank"].as_i64()).unwrap_or(0);
-            let name = role.and_then(|r| r["name"].as_str()).unwrap_or("Member");
-            (true, rank, name.to_owned())
-        })
+        .map(member_role)
         .unwrap_or((false, 0, "Guest".to_owned()))
+}
+
+fn member_role(item: &Json) -> (bool, i64, String) {
+    if item["isMember"] == false {
+        return (false, 0, "Guest".to_owned());
+    }
+    let role = public_role(item);
+    let rank = role.and_then(|r| r["rank"].as_i64()).unwrap_or(0);
+    let name = role.and_then(|r| r["name"].as_str()).unwrap_or("Member");
+    (true, rank, name.to_owned())
 }
 
 fn group_starter(lua: &Lua, ctx: &WorldRef, player: &str, args: MultiValue, method: &'static str, pick: fn(&Lua, (bool, i64, String)) -> mlua::Result<Value>) -> mlua::Result<Start> {
@@ -412,8 +414,15 @@ fn group_starter(lua: &Lua, ctx: &WorldRef, player: &str, args: MultiValue, meth
         return Ok(Start::Ready(values(vec![pick(lua, known)?])));
     }
     let user = user_id_of(ctx, player)?;
-    if let Some(data) = super::client_data::keyed_record(lua, ctx, "groupRoles", &user.to_string()) {
-        return Ok(Start::Ready(values(vec![pick(lua, membership(&data, group))?])));
+    let mut found = None;
+    if super::client_data::visit_groups(lua, ctx, user, |row| {
+        if row.pointer("/group/id").and_then(Json::as_i64) == Some(group) {
+            found = Some(member_role(row));
+        }
+        Ok(found.is_none())
+    })? {
+        let result = found.unwrap_or_else(|| (false, 0, "Guest".into()));
+        return Ok(Start::Ready(values(vec![pick(lua, result)?])));
     }
     if user <= 0 {
         return Ok(Start::Ready(values(vec![pick(lua, (false, 0, "Guest".into()))?])));

@@ -251,20 +251,14 @@ fn group_row(lua: &Lua, id: i64, v: &Json, sparse: bool) -> Result<Table> {
 
 pub(super) fn groups(lua: &Lua, ctx: &WorldRef, user: i64) -> Result<Table> {
     let out = lua.create_table()?;
-    let Some(v) = client_data::keyed_record(lua, ctx, "groupRoles", &user.to_string()) else {
-        return Ok(out);
-    };
     let mut seen = HashSet::new();
-    for item in v["data"]
-        .as_array()
-        .ok_or_else(|| Error::runtime("Invalid membership data"))?
-    {
+    client_data::visit_groups(lua, ctx, user, |item| {
         let g = &item["group"];
         let Some(id) = g["id"].as_i64().filter(|id| *id > 0) else {
-            continue;
+            return Ok(true);
         };
         if item["isMember"] == false || !seen.insert(id) {
-            continue;
+            return Ok(true);
         }
         let role = web_lookup::public_role(item);
         let t = lua.create_table_with_capacity(0, 8)?;
@@ -280,6 +274,7 @@ pub(super) fn groups(lua: &Lua, ctx: &WorldRef, user: i64) -> Result<Table> {
             role.and_then(|r| r["name"].as_str()).unwrap_or("Member"),
         )?;
         out.raw_push(t)?;
-    }
+        Ok(true)
+    })?;
     Ok(out)
 }
