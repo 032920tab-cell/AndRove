@@ -616,7 +616,7 @@ fn relationships(lua: &Lua, ctx: &WorldRef, args: MultiValue, kind: &'static str
         return Err(err("Invalid group page"));
     }
     let source = args.get(2).and_then(Value::as_string).map(|v| v.to_str()).transpose()?;
-    let parse = move |lua: &Lua, v: &Json, source: &str| -> Result<MultiValue> {
+    let parse = move |lua: &Lua, v: &Json, source: &str, local: Option<&WorldRef>| -> Result<MultiValue> {
         let sparse = v.is_array() && source != "web" && start == 0;
         let rows = if sparse {
             v.as_array().unwrap()
@@ -631,9 +631,9 @@ fn relationships(lua: &Lua, ctx: &WorldRef, args: MultiValue, kind: &'static str
         };
         let out = lua.create_table_with_capacity(rows.len(), 0)?;
         for row in rows {
-            let id = row.get("Id").or_else(|| row.get("id")).and_then(Json::as_i64)
-                .filter(|n| *n > 0).ok_or_else(|| err("Invalid group id"))?;
-            out.raw_push(crate::rust_host::services::social_records::group_row(lua, id, row, sparse)?)?;
+            out.raw_push(crate::rust_host::services::social_records::related_group(
+                lua, local, row, sparse,
+            )?)?;
         }
         let next = match v.get("nextRowIndex") {
             None | Some(Json::Null) => Value::Nil,
@@ -653,7 +653,7 @@ fn relationships(lua: &Lua, ctx: &WorldRef, args: MultiValue, kind: &'static str
         if page.is_null() && start == 0 {
             return ready(lua, json!([]));
         }
-        return Ok(Start::Ready(parse(lua, page, "snapshot")?));
+        return Ok(Start::Ready(parse(lua, page, "snapshot", Some(ctx))?));
     }
     if source.as_deref() != Some("web") {
         let key = group.to_string();
@@ -661,14 +661,14 @@ fn relationships(lua: &Lua, ctx: &WorldRef, args: MultiValue, kind: &'static str
         let page = lookup(lua, kind, Some(&key), Some(&start.to_string()))
             .or_else(|| if start == 0 { lookup(lua, kind, Some(&key), None) } else { None });
         if let Some(v) = page {
-            return Ok(Start::Ready(parse(lua, &v, "host")?));
+            return Ok(Start::Ready(parse(lua, &v, "host", Some(ctx))?));
         }
         if start != 0 {
             return Err(err("Group relationship page unavailable"));
         }
     }
     let url=format!("https://groups.roblox.com/v1/groups/{group}/relationships/{kind}?StartRowIndex={start}&MaxRows=50");
-    Ok(Start::Fetch(Request::Get(url), Rc::new(move |lua, v| parse(lua, v, "web"))))
+    Ok(Start::Fetch(Request::Get(url), Rc::new(move |lua, v| parse(lua, v, "web", None))))
 }
 
 // Both flat host details and public rows expose the same nested result.

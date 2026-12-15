@@ -113,14 +113,18 @@ pub(super) fn batch(
     Ok(result)
 }
 
-fn record(lua: &Lua, ctx: &WorldRef, topic: &str, id: i64) -> Result<Json> {
+fn local_record(lua: &Lua, ctx: &WorldRef, topic: &str, id: i64) -> Option<Json> {
     client_data::keyed_record(lua, ctx, topic, &id.to_string())
         .filter(|v| {
             v.is_object()
-                && v.get("Id")
-                    .or_else(|| v.get("id"))
-                    .is_none_or(|n| n.as_i64() == Some(id))
+                && ["Id", "id"].iter().all(|key| {
+                    v.get(*key).is_none_or(|n| n.as_i64() == Some(id))
+                })
         })
+}
+
+fn record(lua: &Lua, ctx: &WorldRef, topic: &str, id: i64) -> Result<Json> {
+    local_record(lua, ctx, topic, id)
         .ok_or_else(|| Error::runtime(format!("{topic} unavailable for {id}")))
 }
 
@@ -161,7 +165,33 @@ pub(super) fn group(lua: &Lua, ctx: &WorldRef, id: i64) -> Result<Table> {
     group_row(lua, id, &v, false)
 }
 
-pub(in crate::rust_host) fn group_row(lua: &Lua, id: i64, v: &Json, sparse: bool) -> Result<Table> {
+pub(in crate::rust_host) fn related_group(
+    lua: &Lua,
+    ctx: Option<&WorldRef>,
+    row: &Json,
+    sparse: bool,
+) -> Result<Table> {
+    let id = row.get("Id").or_else(|| row.get("id")).unwrap_or(row)
+        .as_i64()
+        .filter(|n| (1..=9_007_199_254_740_991).contains(n))
+        .ok_or_else(|| Error::runtime("Invalid group id"))?;
+    if row.get("id").is_some_and(|v| v.as_i64() != Some(id)) {
+        return Err(Error::runtime("Conflicting group ids"));
+    }
+    // Only local relationship lists may use references. Never expand a
+    // public response using session metadata, or replace an inline record.
+    if let Some(ctx) = ctx {
+        if row.is_number() || row.as_object().is_some_and(|m| {
+            m.keys().all(|k| matches!(k.as_str(), "Id" | "id"))
+        }) {
+            let detail = local_record(lua, ctx, "groupInfo", id);
+            return group_row(lua, id, detail.as_ref().unwrap_or(row), true);
+        }
+    }
+    group_row(lua, id, row, sparse)
+}
+
+fn group_row(lua: &Lua, id: i64, v: &Json, sparse: bool) -> Result<Table> {
     let t = lua.create_table_with_capacity(0, 6)?;
     t.raw_set("Id", id)?;
     if !sparse || v.get("Name").or_else(|| v.get("name")).is_some() {

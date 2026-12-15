@@ -1375,6 +1375,36 @@ fn avatar_provider_drives_descriptions_rigs_and_outfit_details() {
 }
 
 #[test]
+fn relationships_resolve_local_group_references_on_each_page() {
+    let mut initial = snapshot();
+    initial["client_api"]["groupInfo"] = json!({
+        "21":{"id":21,"name":"Studio","roles":[{"name":"Secret","rank":1,"isPublic":false}]},
+        "22":{"Id":22,"id":23,"Name":"Incorrect"}
+    });
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "enemies":{"8":[21,{"Id":21,"Name":"Inline"},22,99]},
+        "allies":{"8":{"0":{"groupId":8,"relationshipType":"Allies","nextRowIndex":1,
+            "relatedGroups":[{"id":21}]},
+            "1":{"groupId":8,"relationshipType":"Allies","relatedGroups":[23]}}},
+        "groupInfo":{"23":{"name":"Last","owner":{"userId":7,"username":"Maker"},"private":1}}
+    }))))).unwrap();
+    run(&mut vm,r#"
+        local g=game:GetService("GroupService")
+        local enemies=g:GetEnemiesAsync(8):GetCurrentPage()
+        assert(#enemies==4 and enemies[1].Id==21 and enemies[1].Name=="Studio")
+        assert(#enemies[1].Roles==0 and enemies[2].Name=="Inline")
+        assert(enemies[3].Id==22 and enemies[3].Name==nil and enemies[4].Id==99)
+        assert(not pcall(g.GetGroupInfoAsync,g,22))
+        local p=g:GetAlliesAsync(8)
+        assert(not p.IsFinished and p:GetCurrentPage()[1].Name=="Studio")
+        p:AdvanceToNextPageAsync()
+        local last=p:GetCurrentPage()[1]
+        assert(p.IsFinished and last.Name=="Last" and last.Owner.Id==7 and last.private==nil)
+    "#);
+}
+
+#[test]
 fn relationship_pages_keep_source_and_retry_missing_host_rows() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     let mut data = json!({

@@ -70,6 +70,8 @@ pub trait Provider: 'static {
     /// seconds, an ISO date or a {badgeId, awardedDate} award record.
     /// `allies` and `enemies` take the group ID and a decimal start index
     /// for a relatedGroups page, or just the group ID for a full array.
+    /// Numeric IDs and ID-only entries resolve against local groupInfo;
+    /// missing details preserve the listed ID without a network lookup.
     /// Unkeyed `avatarRules` supplies AvatarEditorService's public rules.
     /// `packages` takes a decimal package ID and returns an ordered array
     /// of asset IDs or asset rows, optionally under AssetIds, Items or data.
