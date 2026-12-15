@@ -4085,34 +4085,44 @@ fn integrate_assembly(
     }
 
     // Resolve each axis in turn so subsequent sweeps use the corrected pose.
-    let pre_vy = asm.lin_vel[1];
-    let (next_y, hit) = shapes.sweep::<1>(index, asm, colliders, no_collide, pre_vy * h, substep_contacts, summaries.as_deref_mut(),ctx);
-    asm.pos[1] = next_y;
     asm.grounded = false;
-    if let Some(hit) = hit {
-        if pre_vy <= 0. {
-            asm.floor_index = Some(hit.first.index);
-            if !hit.ties.is_empty() {
-                asm.other_supports = Some(hit.ties.iter().map(|p|colliders.get(p.index).id.clone()).collect());
+    // Resolve floor traction first, then sweep the horizontal displacement.
+    // Each axis owns the same interval; a rebound consumes only its time
+    // to impact. Recast the remainder so a second obstacle cannot be skipped.
+    for axis in [1, 0, 2] {
+        let mut remaining = h;
+        let mut stalled = false;
+        for _ in 0..64 {
+            let speed = asm.lin_vel[axis];
+            let delta = speed * remaining;
+            if delta == 0. && axis != 1 { break; }
+            let start = asm.pos[axis];
+            let (position, hit) = match axis {
+                0 => shapes.sweep::<0>(index, asm, colliders, no_collide, delta, substep_contacts, summaries.as_deref_mut(), ctx),
+                1 => shapes.sweep::<1>(index, asm, colliders, no_collide, delta, substep_contacts, summaries.as_deref_mut(), ctx),
+                _ => shapes.sweep::<2>(index, asm, colliders, no_collide, delta, substep_contacts, summaries.as_deref_mut(), ctx),
+            };
+            asm.pos[axis] = position;
+            let Some(hit) = hit else { break };
+            let floor = axis == 1 && speed <= 0.;
+            if floor {
+                asm.floor_index = Some(hit.first.index);
+                asm.other_supports = (!hit.ties.is_empty()).then(||
+                    hit.ties.iter().map(|p| colliders.get(p.index).id.clone()).collect());
             }
-        }
-        let bounce = axis_response(ctx, asm, hit, 1, colliders, surface_rows);
-        asm.grounded = pre_vy <= 0. && !bounce;
-    }
-
-    // Apply floor traction before sweeping horizontally, so a belt cannot
-    // push the body through a wall or reintroduce speed after a wall hit.
-    for axis in [0, 2] {
-        let delta = asm.lin_vel[axis] * h;
-        if delta == 0. { continue; }
-        let (position, hit) = if axis == 0 {
-            shapes.sweep::<0>(index, asm, colliders, no_collide, delta, substep_contacts, summaries.as_deref_mut(), ctx)
-        } else {
-            shapes.sweep::<2>(index, asm, colliders, no_collide, delta, substep_contacts, summaries.as_deref_mut(), ctx)
-        };
-        asm.pos[axis] = position;
-        if let Some(hit) = hit {
-            axis_response(ctx, asm, hit, axis, colliders, surface_rows);
+            if !axis_response(ctx, asm, hit, axis, colliders, surface_rows) {
+                if floor { asm.grounded = true; }
+                break;
+            }
+            let elapsed = ((position - start) / speed).max(0.);
+            if stalled && elapsed <= 1e-9 {
+                // Opposing faces leave no room for movement on this axis.
+                asm.lin_vel[axis] = 0.;
+                break;
+            }
+            stalled = elapsed <= 1e-9;
+            remaining -= elapsed;
+            if remaining <= 1e-12 { break; }
         }
     }
 }

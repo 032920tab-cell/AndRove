@@ -35,6 +35,47 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn opposing_flush_faces_stop_rebounds_without_erasing_slide() {
+    run(r#"
+        p.CanCollide = true
+        p.CustomPhysicalProperties = PhysicalProperties.new(1,0,1)
+        for _,x in {-2,2} do
+            local wall = body(x)
+            wall.Anchored,wall.CanCollide = true,true
+            wall.Size = v(2,10,20)
+            wall.CustomPhysicalProperties = p.CustomPhysicalProperties
+        end
+        p.AssemblyLinearVelocity = v(12,0,6)
+        step()
+        near(p.Position,v(0,50,.1),"slide")
+        near(p.AssemblyLinearVelocity,v(0,0,6),"blocked axis")
+    "#);
+}
+
+#[test]
+fn short_axis_rebounds_spend_remaining_time_on_every_axis() {
+    run(r#"
+        for i,axis in {v(1,0,0),v(0,1,0),v(0,0,1)} do
+            local center = v(30*i,50,0)
+            local q = body(30*i)
+            q.CanCollide = true
+            q.CustomPhysicalProperties = PhysicalProperties.new(1,0,1)
+            for _,sign in {-1,1} do
+                local wall = body(30*i)
+                wall.Position = center+axis*sign*2.03125
+                wall.Anchored,wall.CanCollide = true,true
+                wall.CustomPhysicalProperties = q.CustomPhysicalProperties
+            end
+            q.AssemblyLinearVelocity = axis*12
+            workspace:StepPhysics(1/60,{q})
+            -- .2 studs: .03125 to first wall, two full crossings, then .04375 back.
+            near(q.Position,center-axis*.0125,"three bounces")
+            near(q.AssemblyLinearVelocity,-axis*12,"outgoing velocity")
+        end
+    "#);
+}
+
+#[test]
 fn low_rebound_pairs_share_velocity_without_losing_momentum() {
     run(r#"
         for i,impact in {2,10} do
