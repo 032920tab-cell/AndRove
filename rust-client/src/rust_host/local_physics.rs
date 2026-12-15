@@ -3671,8 +3671,31 @@ fn run_simulation(
     let first_joint = readings.len();
     readings.extend(mech_constraints.iter().map(|mc| (Arc::from(mc.id.as_str()), loads::Sample::default())));
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
-    let substeps = substep_count(dt);
-    let h = dt / (substeps as f64);
+    let regular_steps = substep_count(dt);
+    let regular_h = dt / regular_steps as f64;
+    // Split only steps containing an actual deadline. Scaling walk input
+    // alone would still count a belt or moving target's post-timeout travel.
+    // Keep the common no-deadline path allocation-free and at constant dt.
+    const TIME_EPS: f64 = 1e-9;
+    let mut boundaries = Vec::new();
+    if !deadlines.is_empty() {
+        deadlines.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+        for &(_, time) in &deadlines {
+            let nearest = (time / regular_h).round() * regular_h;
+            if (time - nearest).abs() > TIME_EPS
+                && boundaries.last().is_none_or(|&last| time - last > TIME_EPS)
+            {
+                boundaries.push(time);
+            }
+        }
+        if !boundaries.is_empty() {
+            boundaries.extend((1..=regular_steps).map(|i| i as f64 * regular_h));
+            boundaries.sort_unstable_by(f64::total_cmp);
+        }
+    }
+    let substeps = regular_steps.max(boundaries.len());
+    let mut elapsed = 0.;
+    let mut pending_deadlines = deadlines.as_slice();
     let mut substep_contacts = BTreeSet::<(String, String)>::new();
     let mut visits = SensorVisits::default();
     let mut blocks = ContactBlocks::default();
@@ -3691,8 +3714,14 @@ fn run_simulation(
     let trace = moving_sensor || colliders.has_triggers() || !passive.is_empty();
     let track_visits = trace && substeps > 1 && signals::may_observe_touches(lua);
     for substep in 0..substeps {
+        let (end, h) = if let Some(&end) = boundaries.get(substep) {
+            (end, end - elapsed)
+        } else {
+            ((substep + 1) as f64 * regular_h, regular_h)
+        };
+        elapsed = end;
         if let Some(frame) = blocks.summaries.as_deref_mut() {
-            frame.time = start_time + (substep + 1) as f64 * h;
+            frame.time = start_time + elapsed;
         }
         if drive_references != 0 {
             velocity::refresh_frames(&mut assemblies);
@@ -3710,7 +3739,7 @@ fn run_simulation(
             if let Some(path) = &mut asm.arcs { path.clear(); }
             accumulate_forces(ctx, asm, gravity, h, mover_loads);
             if let Some(air) = &atmosphere {
-                air.apply(ctx, asm, h, start_time + (substep+1) as f64*h);
+                air.apply(ctx, asm, h, start_time + elapsed);
             }
         }
         if let Some(water) = &mut water {
@@ -3725,14 +3754,6 @@ fn run_simulation(
                 if let Some(hid) = &rider.humanoid_id {
                     world::set_engine_property(ctx, hid, "MoveDirection", json!({"$vector3": direction}), None)?;
                     world::set_engine_property(ctx, hid, "__HumanoidMoveInput", json!(direction), None)?;
-                }
-            }
-        }
-        for &(index, remaining) in &deadlines {
-            let fraction = remaining / h - substep as f64;
-            if fraction > 0. && fraction < 1. {
-                if let Some(walk) = &mut assemblies[index].walk {
-                    walk.limit_input(fraction);
                 }
             }
         }
@@ -3816,17 +3837,17 @@ fn run_simulation(
             }
             *previous = current;
         }
-        for &(index, remaining) in &deadlines {
+        while let Some((&(index, remaining), rest)) = pending_deadlines.split_first() {
+            if remaining > elapsed + TIME_EPS { break; }
+            pending_deadlines = rest;
             let body = &mut assemblies[index];
-            if (substep + 1) as f64 * h + 1e-9 >= remaining {
-                if let Some(walk) = body.walk.as_mut().filter(|w| w.outcome.is_none()) {
-                    let reached = walk.destination.or(walk.moving_point).is_some_and(|point| {
-                        let mut delta = sub3(point, body.pos);
-                        if walk.motion.state != 4 { delta[1] = 0.; }
-                        len3(delta) <= MOVE_TO_ARRIVAL_RADIUS
-                    });
-                    walk.finish_goal(reached);
-                }
+            if let Some(walk) = body.walk.as_mut().filter(|w| w.outcome.is_none()) {
+                let reached = walk.destination.or(walk.moving_point).is_some_and(|point| {
+                    let mut delta = sub3(point, body.pos);
+                    if walk.motion.state != 4 { delta[1] = 0.; }
+                    len3(delta) <= MOVE_TO_ARRIVAL_RADIUS
+                });
+                walk.finish_goal(reached);
             }
         }
         if trace {

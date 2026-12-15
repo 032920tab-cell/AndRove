@@ -352,19 +352,14 @@ impl Walk {
         }
     }
 
-    // Clip only commanded displacement; gravity and belt motion continue.
-    pub(super) fn limit_input(&mut self, fraction: f64) {
-        self.input.move_dir = scale3(self.input.move_dir, fraction);
-        self.swim_y *= fraction;
-        if let Some(v) = &mut self.input.mover_velocity {
-            *v = scale3(*v, fraction);
-        }
-    }
-
     pub(super) fn finish_goal(&mut self, reached: bool) {
         self.outcome = Some(reached);
         self.destination = None;
-        self.limit_input(0.);
+        self.input.move_dir = [0.; 3];
+        self.swim_y = 0.;
+        if self.input.mover_velocity.is_some() {
+            self.input.mover_velocity = Some([0.; 3]);
+        }
     }
 
     pub(super) fn resting_in_water(&self) -> bool {

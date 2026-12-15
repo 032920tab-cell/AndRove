@@ -130,6 +130,75 @@ fn move_to_uses_only_the_remaining_time_before_its_deadline() {
 }
 
 #[test]
+fn crossings_after_the_fractional_deadline_do_not_turn_timeouts_into_arrivals() {
+    for moving in [false,true] {
+        let (lua, ctx, sched) = tests::hero_world();
+        lua.globals().set("moving",moving).unwrap();
+        lua.load(r#"
+            workspace.Gravity=0
+            local h=workspace.Hero.Humanoid
+            local root=workspace.Hero.HumanoidRootPart
+            local target=Instance.new("Part",workspace)
+            target.CanCollide=false
+            target.Position=Vector3.new(5,3,0)
+            h.WalkSpeed=0
+            results={}
+            h.MoveToFinished:Connect(function(ok) table.insert(results,tostring(ok)) end)
+            h:MoveTo(target.Position,if moving then target else nil)
+            for i=1,7 do workspace:StepPhysics(1) end
+            workspace:StepPhysics(.995)
+            -- At 5ms the separation is still 3 studs. At 12.5ms they cross.
+            if moving then
+                target.AssemblyLinearVelocity=Vector3.new(-400,0,0)
+            else
+                workspace.Baseplate.AssemblyLinearVelocity=Vector3.new(400,0,0)
+            end
+            workspace:StepPhysics(1/60)
+            assert(math.abs((root.Position.X-target.Position.X)-5/3)<.01)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        lua.load("assert(table.concat(results,',')=='false',table.concat(results,','))").exec().unwrap();
+    }
+}
+
+#[test]
+fn staggered_move_deadlines_share_a_frame_without_stopping_other_walkers() {
+    let (lua, ctx, sched) = tests::hero_world();
+    lua.load(r#"
+        local function walker(z)
+            local rig = Instance.new("Model",workspace)
+            local root = Instance.new("Part",rig)
+            root.Name="HumanoidRootPart"
+            root.Size=Vector3.new(2,2,1)
+            root.CFrame=CFrame.new(0,3,z)
+            local h=Instance.new("Humanoid",rig)
+            h.HipHeight=2
+            h.WalkSpeed=0
+            return h,root
+        end
+        local a,ra=walker(8)
+        local b,rb=walker(16)
+        local c,rc=walker(24)
+        a:MoveTo(Vector3.new(20,3,8))
+        workspace:StepPhysics(.006)
+        b:MoveTo(Vector3.new(20,3,16))
+        for i=1,7 do workspace:StepPhysics(1) end
+        workspace:StepPhysics(.99)
+        a.WalkSpeed=100
+        b.WalkSpeed=100
+        c.WalkSpeed=100
+        c:Move(Vector3.xAxis,false)
+        workspace:StepPhysics(1/60)
+        assert(math.abs(ra.Position.X-.4)<.001,tostring(ra.Position))
+        assert(math.abs(rb.Position.X-1)<.001,tostring(rb.Position))
+        assert(math.abs(rc.Position.X-100/60)<.001,tostring(rc.Position))
+        assert(a.MoveDirection==Vector3.zero and b.MoveDirection==Vector3.zero)
+        assert(c.MoveDirection==Vector3.xAxis)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+}
+
+#[test]
 fn fractional_deadline_stops_walking_but_not_conveyor_transport() {
     let (lua, ctx, sched) = tests::hero_world();
     lua.load(r#"
