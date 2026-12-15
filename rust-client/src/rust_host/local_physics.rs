@@ -2156,7 +2156,8 @@ fn active_mechanical_constraint_parts(
     if !mechanical_constraint_wants_wake(ctx, cid, &class, &att0, &att1)
         && !(u0 != u1 && moving_support_load(ctx, cid, &class,
             if u0 { &part1 } else { &part0 }, [&att0, &att1], u0))
-        && !(u0 != u1 && matches!(class.as_str(), "HingeConstraint" | "BallSocketConstraint" | "UniversalConstraint")
+        && !(u0 != u1 && matches!(class.as_str(), "HingeConstraint" | "BallSocketConstraint"
+                | "UniversalConstraint" | "PrismaticConstraint" | "CylindricalConstraint")
             && read_gravity(ctx, world_root_id) > 0.
             && pivot_gravity_load(ctx, cid, &class, if u0 { &part0 } else { &part1 }, [&att0, &att1], u0)) {
         return None;
@@ -2280,14 +2281,32 @@ fn pivot_gravity_load(
 ) -> bool {
     let Some((p, a)) = read_attachment_world_frame(ctx, attachments[0]) else { return false };
     let Some((q, b)) = read_attachment_world_frame(ctx, attachments[1]) else { return false };
+    let cylinder = class == "CylindricalConstraint";
+    if cylinder || class == "PrismaticConstraint" {
+        let axis = col0(&a);
+        let downhill = if reversed { axis[1] } else { -axis[1] };
+        if downhill.abs() > 1e-6 {
+            if read_bool(ctx, id, "LimitsEnabled") != Some(true) { return true; }
+            let lo = read_number(ctx, id, "LowerLimit").unwrap_or(0.);
+            let hi = read_number(ctx, id, "UpperLimit").unwrap_or(5.);
+            let station = dot3(sub3(q, p), axis);
+            let stop = slider::Stop::at(station, lo.min(hi), lo.max(hi));
+            if stop.target(downhill, 0.).is_none() { return true; }
+        }
+        if !cylinder { return false; }
+    }
     let Some(center) = geometry::assembly_center_for_motion(ctx, part) else { return false };
-    let arm = if reversed { sub3(p, center) } else { sub3(center, q) };
+    // A cylinder spins through attachment 1, even when the rail itself
+    // moves and attachment 0 is several studs away from that pivot.
+    let pivot = if reversed && !cylinder { p } else { q };
+    let arm = if reversed { sub3(pivot, center) } else { sub3(center, pivot) };
     let torque = [arm[2], 0., -arm[0]];
     if len3(torque) <= 1e-4 { return false; }
-    if class == "HingeConstraint" {
-        let drive = dot3(col0(&a), torque);
-        return drive.abs() > 1e-4 && !cylinder::Spin::hinge(ctx, id)
-            .angular_stop(&a, &b).is_some_and(|stop| stop.blocks(drive));
+    if cylinder || class == "HingeConstraint" {
+        let drive = dot3(col0(&b), torque);
+        if drive.abs() <= 1e-4 { return false; }
+        let spin = if cylinder { cylinder::Spin::read(ctx, id) } else { cylinder::Spin::hinge(ctx, id) };
+        return !spin.angular_stop(&a, &b).is_some_and(|stop| stop.blocks(drive));
     }
     physics_socket::Socket::read(ctx, id, class).gravity_load(&a, &b, torque)
 }

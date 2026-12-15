@@ -490,6 +490,97 @@ fn offset_pivots_wake_aligned_hinges_and_sockets() {
 }
 
 #[test]
+fn inclined_cylinder_gravity_uses_the_second_attachment_as_pivot() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 60
+        cases = {}
+        for _,reverse in {false,true} do
+            local rail = Instance.new("Part",workspace)
+            rail.Position = Vector3.new(0,50,#cases*10)
+            local axle = Instance.new("Part",workspace)
+            axle.Position = rail.Position + Vector3.xAxis * 3
+            rail.CanCollide,axle.CanCollide = false,false
+            rail.Anchored,axle.Anchored = not reverse,reverse
+            local a,b = Instance.new("Attachment",rail),Instance.new("Attachment",axle)
+            a.CFrame = CFrame.Angles(math.pi/2,0,0)
+            b.CFrame = a.CFrame * CFrame.Angles(0,0,math.pi/2)
+            local c = Instance.new("CylindricalConstraint",workspace)
+            c.Attachment0,c.Attachment1 = a,b
+            c.InclinationAngle = 90
+            c.LimitsEnabled,c.LowerLimit,c.UpperLimit = true,3,3
+            table.insert(cases,{rail,axle,b})
+        end
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+    lua.load(r#"
+        -- A centered axle is balanced. The moving rail hangs three studs
+        -- to the left of the fixed axle and should start turning.
+        assert(cases[1][2].AssemblyAngularVelocity.Magnitude < .001)
+        local rail,axle,b = unpack(cases[2])
+        assert(rail.AssemblyAngularVelocity.Z > .1,tostring(rail.AssemblyAngularVelocity))
+        assert(rail.Position.Y < 49.95)
+        assert(rail:GetVelocityAtPosition(b.WorldPosition).Magnitude < .001)
+    "#).exec().unwrap();
+}
+
+#[test]
+fn gravity_drives_rail_travel_and_independent_cylinder_spin() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 60
+        cases = {}
+        for _,reverse in {false,true} do
+            for _,mode in {"prism","cylinder","spin"} do
+                local base = Instance.new("Part",workspace)
+                base.Anchored,base.CanCollide = true,false
+                base.Position = Vector3.new(0,50,#cases*10)
+                local q = Instance.new("Part",workspace)
+                q.CanCollide = false
+                local a,b = Instance.new("Attachment",base),Instance.new("Attachment",q)
+                local c = Instance.new(if mode=="prism" then "PrismaticConstraint" else "CylindricalConstraint",workspace)
+                c.Attachment0,c.Attachment1 = if reverse then b else a,if reverse then a else b
+                c.LimitsEnabled = true
+                if mode == "spin" then
+                    -- Slide is locked, but the offset weight can rotate about X.
+                    q.Position = base.Position + Vector3.zAxis*3
+                    b.Position = -Vector3.zAxis*3
+                    c.LowerLimit,c.UpperLimit = 0,0
+                else
+                    q.Position = base.Position
+                    a.CFrame = CFrame.Angles(0,0,math.pi/4)
+                    b.CFrame = a.CFrame
+                    c.LowerLimit,c.UpperLimit = if reverse then -2 else 0,if reverse then 0 else 2
+                end
+                table.insert(cases,{q,c,mode,reverse})
+            end
+        end
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 4, 1./60.);
+    lua.load(r#"
+        for _,t in cases do
+            local q,c,mode,reverse = unpack(t)
+            if mode == "spin" then
+                assert(q.AssemblyAngularVelocity.X > 0, "no spin")
+            else
+                assert(math.abs(q.Position.Y-50)<.0001)
+                c.LowerLimit,c.UpperLimit = if reverse then 0 else -2,if reverse then 2 else 0
+            end
+        end
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 6, 1./60.);
+    lua.load(r#"
+        for _,t in cases do
+            local q,c,mode,reverse = unpack(t)
+            if mode ~= "spin" then
+                assert((q.AssemblyLinearVelocity-Vector3.new(-3,-3,0)).Magnitude < .001,
+                    mode.." "..tostring(reverse).." "..tostring(q.AssemblyLinearVelocity))
+            end
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn moving_rail_wakes_an_aligned_slider_during_normal_frames() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"
