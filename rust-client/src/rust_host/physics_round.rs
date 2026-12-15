@@ -1743,8 +1743,14 @@ pub(super) fn box_support(
     if boundary.len() < 4 { return false; }
     let travel = [body.lin_vel[0], 0., body.lin_vel[2]];
     if travel != [0.; 3] {
-        if mixed || body.compound() { return false; }
-        return sliding_ledge(body, &boundary, travel, height, load, friction.unwrap_or_default());
+        if mixed { return false; }
+        let mu = friction.unwrap_or_default();
+        if !boundary.windows(2).any(|p| cross3(p[0], p[1])[1] > 1e-9) { return false; }
+        if !body.compound() && sliding_ledge(body, &boundary, travel, height, load, mu) {
+            return true;
+        }
+        body.ensure_inertia(ctx);
+        return oblique_ledge(body, &boundary, travel, height, load, mu);
     }
     // With the center supported there is no tangential impulse, even
     // if the feet have different friction coefficients.
@@ -1755,6 +1761,63 @@ pub(super) fn box_support(
     if mixed { return false; }
     body.ensure_inertia(ctx);
     solve_ledge(body, [0.; 3], Some(&boundary), load, friction.unwrap_or_default(), height)
+}
+
+// For oblique motion the friction impulse can also cause yaw. Solve
+// normal and tangential impulses together at the support vertices.
+// Accumulate each impulse so a corner can unload as another takes over.
+fn oblique_ledge(
+    body: &mut SimulatedAssembly, boundary: &[[f64; 3]], travel: [f64; 3],
+    h: f64, load: f64, mu: f64,
+) -> bool {
+    if body.inertia.is_none() { return false; }
+    struct Vertex {
+        arm: [f64; 3],
+        spin: [[f64; 3]; 3],
+        normal_gain: f64,
+        tangent_gain: f64,
+        impulse: [f64; 3],
+    }
+    let mut vertices = Vec::with_capacity(boundary.len() - 1);
+    for &[x, _, z] in &boundary[1..] {
+        let arm = [x, -h, z];
+        // Map unit velocity changes at the center to angular changes
+        // once per vertex, outside the contact iterations.
+        let spin = [[1.,0.,0.], [0.,1.,0.], [0.,0.,1.]]
+            .map(|axis| body.spin(scale3(cross3(arm, axis), body.mass)));
+        let response = spin.map(|w| cross3(w, arm));
+        let normal_gain = 1. / (1. + response[1][1]);
+        // A shared tangent step preserves the direction of sliding
+        // friction when projecting onto the circular Coulomb limit.
+        let tangent_gain = 1. / (1. + response[0][0].max(response[2][2]) + response[0][2].abs());
+        vertices.push(Vertex { arm, spin, normal_gain, tangent_gain, impulse: [0.; 3] });
+    }
+    let mut linear = [travel[0], -load, travel[2]];
+    let mut angular = [0.; 3];
+    for _ in 0..64 {
+        let mut largest = 0_f64;
+        for v in &mut vertices {
+            let old = v.impulse;
+            let velocity = add3(linear, cross3(angular, v.arm));
+            let normal = (old[1] - velocity[1] * v.normal_gain).max(0.);
+            let tangent = [
+                old[0] - velocity[0] * v.tangent_gain, 0.,
+                old[2] - velocity[2] * v.tangent_gain,
+            ];
+            let fraction = (mu * normal / len3(tangent).max(1e-20)).min(1.);
+            v.impulse = [tangent[0]*fraction, normal, tangent[2]*fraction];
+            let delta = sub3(v.impulse, old);
+            largest = largest.max(dot3(delta, delta));
+            linear = add3(linear, delta);
+            for (axis, amount) in v.spin.iter().zip(delta) {
+                angular = add3(angular, scale3(*axis, amount));
+            }
+        }
+        if largest < 1e-18 * load * load { break; }
+    }
+    body.lin_vel = linear;
+    body.ang_vel = angular;
+    true
 }
 
 // Resolve an outward slide perpendicular to a supporting edge. The
@@ -1806,7 +1869,6 @@ fn vertical_box_support(
         || first.2.area <= 0. || first.2.normal[1] < 1. - 1e-12
     { return false; }
     let resolved = if body.compound() {
-        if body.lin_vel[0] != 0. || body.lin_vel[2] != 0. { return false; }
         // Swept contacts number colliding solids, not all welded members.
         let members: Vec<_> = body.members.iter().enumerate()
             .filter_map(|(i, m)| m.can_collide.then_some(i)).collect();

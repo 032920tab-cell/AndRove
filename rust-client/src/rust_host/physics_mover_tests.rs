@@ -105,6 +105,78 @@ fn welded_load_tips_about_the_support_independent_of_root() {
 }
 
 #[test]
+fn sliding_welded_load_uses_the_combined_pivot_inertia() {
+    run(r#"
+        workspace.Gravity=120
+        local floor=body(0)
+        floor.Anchored,floor.CanCollide=true,true
+        floor.Size=v(10,2,10)
+        for _,angle in {0,.7} do
+            local rot=CFrame.Angles(0,angle,0)
+            floor.CFrame=rot*CFrame.new(-4.5,48,0)
+            local base,weight=body(0),body(2)
+            base.CFrame=rot*CFrame.new(0,50,0)
+            weight.CFrame=rot*CFrame.new(2,50,0)
+            base.CanCollide=true
+            weight.RootPriority=10
+            local weld=Instance.new("WeldConstraint",base)
+            weld.Part0,weld.Part1=base,weight
+            base.AssemblyLinearVelocity=rot*v(3,0,2)
+            step()
+            local rate=1/(5/3+.25)
+            near(base.AssemblyLinearVelocity,rot*v(3,-.5*rate,2),"welded travel")
+            near(weight.AssemblyAngularVelocity,rot*v(0,0,-rate),"welded tip")
+            base:Destroy()
+            weight:Destroy()
+        end
+    "#);
+}
+
+#[test]
+fn oblique_slides_respect_edge_and_corner_impulses() {
+    run(r#"
+        workspace.Gravity=120
+        local floor=body(0)
+        floor.Anchored,floor.CanCollide=true,true
+        floor.Size=v(10,2,10)
+        for _,angle in {0,.53} do
+            local rot=CFrame.Angles(0,angle,0)
+            for _,corner in {false,true} do
+                floor.CFrame=rot*CFrame.new(-5.5,48,if corner then -5.5 else 0)
+                for _,mu in {0,.16,.8} do
+                    local props=PhysicalProperties.new(1,mu,0)
+                    floor.CustomPhysicalProperties=props
+                    local box=body(0)
+                    box.CFrame=rot*CFrame.new(0,50,0)
+                    box.CanCollide=true
+                    box.CustomPhysicalProperties=props
+                    local incoming=v(4,0,2)
+                    box.AssemblyLinearVelocity=rot*incoming
+                    workspace:StepPhysics(1/60,{box})
+                    local u=rot:VectorToObjectSpace(box.AssemblyLinearVelocity)
+                    local w=rot:VectorToObjectSpace(box.AssemblyAngularVelocity)
+                    local impulse=u-incoming+v(0,2,0)
+                    assert(u.Y<-.01 and w.Z<-.01,"no tipping: "..tostring(w))
+                    local drag=v(impulse.X,0,impulse.Z)
+                    assert(drag.Magnitude<=mu*impulse.Y+.001,"friction budget")
+                    local r=v(-.5,-1,if corner then -.5 else 0)
+                    local slip=u+w:Cross(r)
+                    assert(math.abs(slip.Y)<.001,"pivot penetration "..tostring(slip))
+                    if corner then
+                        near(w,r:Cross(impulse)*1.5,"corner torque")
+                        near(drag,-slip.Unit*mu*impulse.Y,"corner slip")
+                    else
+                        assert(math.abs(w.X)<.001,"lost line support")
+                        assert(math.abs(w.Z*2/3-(impulse.X-.5*impulse.Y))<.001,"edge torque")
+                    end
+                    box:Destroy()
+                end
+            end
+        end
+    "#);
+}
+
+#[test]
 fn sliding_box_keeps_momentum_and_tips_at_the_ledge() {
     run(r#"
         workspace.Gravity=120

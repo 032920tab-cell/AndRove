@@ -4859,8 +4859,8 @@ fn axis_response(
     body.lin_vel[axis] = 0.;
     if body.humanoid_id.is_some() || speed == 0. { return false; }
     if axis == 1 && speed < 0. && body.ang_vel == [0.; 3]
-        && ((body.compound() && body.lin_vel == [0.; 3])
-            || (!body.compound() && body.lin_vel != [0.; 3] && body.shape == 1
+        && (body.compound()
+            || (body.lin_vel != [0.; 3] && body.shape == 1
             && hit.first.area < 4. * body.half_size[0] * body.half_size[2]))
         && round::box_support(ctx, body, colliders, surfaces, -speed,
             std::iter::once(&hit.first).chain(&hit.ties).map(|p| (p.member, p.index, p.area)))
