@@ -2555,6 +2555,43 @@ fn provider_resolves_media_events_and_read_only_service_queries() {
 }
 
 #[test]
+fn presence_accepts_scoped_host_rows_and_excludes_hidden_or_conflicting_records() {
+    let mut initial = snapshot();
+    initial["client_api"]["friendsOnline"] = json!({"4":{"userPresences":[
+        {"userId":8,"userPresenceType":0,"universeId":12},
+        {"user_id":9,"kind":4,"location":"hidden"},
+        {"VisitorId":10,"userId":99,"userPresenceType":2},
+        {"VisitorId":11,"isOnline":false},
+        {"userId":12,"userPresenceType":2,"placeId":81,"gameId":"job-a","universeId":12,
+         "lastLocation":"Plaza","lastOnline":"yesterday","other":"private"},
+        {"user_id":13,"kind":2,"location":"Harbor","job_id":"job-b","place_id":82,"universe_id":12},
+        {"user_id":14,"kind":1,"location":"","job_id":null,"place_id":null,"universe_id":null},
+        {"userId":15,"userPresenceType":2,"gameId":"12","universeId":13},
+        {"VisitorId":16,"UniverseId":12,"universeId":13},
+        {"userId":17,"userPresenceType":4,"IsOnline":true},
+        {"userId":18,"kind":2,"userPresenceType":0}
+    ]}});
+    initial["client_api"]["userInfo"] = json!({"12":{"Username":"Sky","DisplayName":"Cloud"}});
+    let mut vm = Runtime::new(initial,32).unwrap();
+    run(&mut vm,r#"
+        local p=game.Players.LocalPlayer
+        local list=p:GetFriendsOnlineAsync()
+        assert(#list==4,tostring(#list))
+        local a,b,c=list[1],list[2],list[3]
+        assert(a.VisitorId==12 and a.UserName=="Sky" and a.DisplayName=="Cloud")
+        assert(a.GameId=="job-a" and a.UniverseId==12 and a.PlaceId==81)
+        assert(a.LastLocation=="Plaza" and a.LastOnline=="yesterday" and a.other==nil)
+        assert(b.VisitorId==13 and b.PresenceType==2 and b.LastLocation=="Harbor")
+        assert(b.PlaceId==82 and b.GameId=="job-b" and b.UniverseId==12)
+        assert(c.VisitorId==14 and c.IsOnline and not c.GameId and not c.PlaceId)
+        assert(list[4].VisitorId==15)
+        local here=p:GetFriendsInUniverseAsync()
+        assert(#here==2 and here[1].VisitorId==12 and here[2].VisitorId==13)
+        assert(p:GetFriendsWhoPlayedAsync()[2]==13)
+    "#);
+}
+
+#[test]
 fn presence_resolves_only_selected_online_friends() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({

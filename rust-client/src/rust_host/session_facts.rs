@@ -48,19 +48,21 @@ pub(super) fn output(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
     })
 }
 
-fn friend_id(row: &Json, owner: i64) -> Option<i64> {
-    let id = row
-        .as_i64()
-        .or_else(|| row["VisitorId"].as_i64())
-        .or_else(|| row["Id"].as_i64())
-        .or_else(|| row["UserId"].as_i64())?;
-    ((1..=9_007_199_254_740_991).contains(&id)
-        && id != owner
-        && ["VisitorId", "Id", "UserId"]
-            .iter()
-            .all(|k| row.get(*k).is_none_or(|v| v.as_i64() == Some(id))))
-    .then_some(id)
+fn field<'a>(row: &'a Json, names: &[&str]) -> Option<&'a Json> {
+    let mut fields = names.iter().filter_map(|name| row.get(*name));
+    let first = fields.next()?;
+    fields.all(|value| value == first).then_some(first)
 }
+
+fn friend_id(row: &Json, owner: i64) -> Option<i64> {
+    let id = row.as_i64().or_else(|| {
+        field(row, &["VisitorId", "Id", "UserId", "userId", "user_id"])?.as_i64()
+    })?;
+    ((1..=9_007_199_254_740_991).contains(&id) && id != owner).then_some(id)
+}
+
+const UNIVERSE: &[&str] = &["UniverseId", "universeId", "universe_id"];
+const PRESENCE: &[&str] = &["PresenceType", "userPresenceType", "kind"];
 
 fn friend_history(lua: &Lua, ctx: &WorldRef, owner: &str) -> Result<Value> {
     let Some(data) =
@@ -97,7 +99,7 @@ fn presence(lua: &Lua, ctx: &WorldRef, owner: &str, limit: usize, here: bool) ->
     if derived {
         source = client_data::keyed_record(lua, ctx, "friendsOnline", owner);
     }
-    let Some(rows) = source.as_ref().and_then(Json::as_array) else {
+    let Some(rows) = source.as_ref().and_then(|v| v.as_array().or_else(|| v["userPresences"].as_array())) else {
         return Ok(Value::Table(out));
     };
     let game_id = if here {
@@ -115,12 +117,21 @@ fn presence(lua: &Lua, ctx: &WorldRef, owner: &str, limit: usize, here: bool) ->
         let Some(id) = friend_id(row, owner) else {
             continue;
         };
-        if row.get("IsOnline").is_some_and(|v| v != true) {
+        if ["IsOnline", "isOnline"].iter().any(|k| row.get(*k).is_some_and(|v| v != true)) {
+            continue;
+        }
+        // Desktop Presence and the wire format also include offline and
+        // invisible users. Never project either into a public online list.
+        let kind = field(row, PRESENCE).and_then(Json::as_i64);
+        if PRESENCE.iter().any(|k| row.get(*k).is_some()) && !matches!(kind, Some(1..=3)) {
+            continue;
+        }
+        let universe = field(row, UNIVERSE);
+        if universe.is_none() && UNIVERSE.iter().any(|k| row.get(*k).is_some()) {
             continue;
         }
         if here {
-            let universe = row.get("UniverseId");
-            if derived && (game_id <= 0 || universe.is_none()) {
+            if kind.is_some_and(|k| k != 2) || (derived && (game_id <= 0 || universe.is_none())) {
                 continue;
             }
             if universe
@@ -172,17 +183,17 @@ fn presence(lua: &Lua, ctx: &WorldRef, owner: &str, limit: usize, here: bool) ->
                 .or_else(|| profile.map(|p| p.display.as_str()))
                 .or(username),
         )?;
-        for key in [
-            "UniverseId",
-            "GameId",
-            "PlaceId",
-            "LocationType",
-            "LastLocation",
-            "LastOnline",
-            "PresenceType",
+        for names in [
+            UNIVERSE,
+            &["GameId", "gameId", "job_id"],
+            &["PlaceId", "placeId", "place_id"],
+            &["LocationType", "locationType"],
+            &["LastLocation", "lastLocation", "location"],
+            &["LastOnline", "lastOnline"],
+            PRESENCE,
         ] {
-            if row[key].is_number() || row[key].is_string() {
-                item.raw_set(key, values::from_json(lua, &row[key])?)?;
+            if let Some(v) = field(row, names).filter(|v| v.is_number() || v.is_string()) {
+                item.raw_set(names[0], values::from_json(lua, v)?)?;
             }
         }
         out.raw_push(item)?;

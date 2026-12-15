@@ -202,6 +202,8 @@ pub trait Provider: 'static {
     /// public core LocalizationTables in lookup order (at most 4096).
     /// `friendsOnline` and `friendsInUniverse` take a decimal user ID and
     /// return ordered online friend IDs or presence records with VisitorId.
+    /// Also accepts desktop Presence rows or a userPresences response scoped
+    /// to this player's friends. Offline and invisible rows are excluded.
     /// Missing names use public userInfo. Only explicit UniverseId matches
     /// may be derived from the general online list; GameId identifies a session.
     /// `friendsWhoPlayed` takes a decimal user ID and returns ordered friend
