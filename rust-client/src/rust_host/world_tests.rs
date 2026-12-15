@@ -203,6 +203,47 @@ fn humanoid_rig_scales_from_baseline_and_aligns_scaled_sockets() -> mlua::Result
 }
 
 #[test]
+fn rebuild_uses_live_bone_offsets_on_both_ends_of_animation_constraints() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local rig=Instance.new("Model",workspace)
+        local h=Instance.new("Humanoid",rig)
+        h.RigType,h.AutomaticScalingEnabled=Enum.HumanoidRigType.R15,false
+        local root,head=Instance.new("Part",rig),Instance.new("Part",rig)
+        root.Name,head.Name="HumanoidRootPart","Head"
+        root.CFrame=CFrame.new(1,2,3)*CFrame.Angles(0,0.3,0)
+        local base=Instance.new("Bone",root)
+        base.CFrame=CFrame.new(0,2,0)
+        base.Transform=CFrame.Angles(0,0,0.6)
+        local tip=Instance.new("Bone",base)
+        tip.CFrame=CFrame.new(0,1,0)
+        tip.Transform=CFrame.new(0.25,0,0)
+        local a,b=Instance.new("Attachment",tip),Instance.new("Bone",head)
+        a.Name,b.Name="NeckRigAttachment","NeckRigAttachment"
+        a.CFrame=CFrame.new(0,0.5,0)
+        b.CFrame=CFrame.new(0,-0.5,0)
+        b.Transform=CFrame.Angles(0.2,0,0)
+        local function check()
+            h:BuildRigFromAttachments()
+            local target=tip.TransformedWorldCFrame*a.CFrame*head.Neck.Transform
+            local actual=head.CFrame*b.CFrame*b.Transform
+            assert((target.Position-actual.Position).Magnitude<1e-4,"animated socket position")
+            assert((target.UpVector-actual.UpVector).Magnitude<1e-4,"animated socket rotation")
+        end
+        check()
+        local neck=head.Neck
+        neck.Transform=CFrame.Angles(0.4,0,0)
+        base.Transform=CFrame.new(1,0,0)
+        tip.Transform=CFrame.Angles(0,0.3,0)
+        b.Transform=CFrame.new(0.2,0.1,0)
+        check()
+        assert(head.Neck==neck and b.CFrame==CFrame.new(0,-0.5,0))
+    "#).exec()
+}
+
+#[test]
 fn humanoid_rig_respects_opt_out_and_extended_skeletons() -> mlua::Result<()> {
     let lua = Lua::new();
     let world = fixture();
@@ -222,6 +263,7 @@ fn humanoid_rig_respects_opt_out_and_extended_skeletons() -> mlua::Result<()> {
         h:BuildRigFromAttachments()
         assert(head.Neck:IsA("AnimationConstraint") and head.Neck.Attachment0 == socket)
         assert(head.Position == Vector3.new(1,4,1))
+        bone.Transform = CFrame.new(2,0,0)
         head.Neck:Destroy()
     "#).exec()?;
     let starter = super::world::ensure_client_service(&lua, &world, "StarterPlayer")?;

@@ -35,8 +35,18 @@ struct Part {
     sockets: Vec<Socket>,
 }
 
-fn collect(ctx: &WorldRef, model: &str, swap: Option<&Swap>) -> Result<Vec<Part>> {
+fn collect(ctx: &WorldRef, model: &str, swap: Option<&Swap>, animated: bool) -> Result<Vec<Part>> {
     let w = ctx.borrow();
+    // Match the joint solver: an AnimationConstraint uses the live bone
+    // frame, whereas a Motor6D stores the unanimated bind frame in C0/C1.
+    let local_frame = |id: &str| -> Result<CFrameValue> {
+        let frame = cframe_from_json_lenient(&world::get_property(ctx, id, "CFrame")?)?;
+        if animated && w.nodes.class_name(id) == Some("Bone") {
+            Ok(compose(&frame, &read_cframe_or_identity(ctx, id, "Transform")))
+        } else {
+            Ok(frame)
+        }
+    };
     let mut parts = Vec::new();
     let mut count = 0usize;
     let mut ids = accessories::body_nodes(&w, model);
@@ -86,7 +96,7 @@ fn collect(ctx: &WorldRef, model: &str, swap: Option<&Swap>) -> Result<Vec<Part>
             if !name.ends_with("RigAttachment") || direct.contains_key(name.as_ref()) {
                 continue;
             }
-            let frame = cframe_from_json_lenient(&world::get_property(ctx, &att, "CFrame")?)?;
+            let frame = local_frame(&att)?;
             direct.insert(name.to_string(), sockets.len());
             sockets.push(Socket {
                 name: name.into_owned(),
@@ -104,7 +114,7 @@ fn collect(ctx: &WorldRef, model: &str, swap: Option<&Swap>) -> Result<Vec<Part>
                 if count > 65_536 {
                     return Err(err("character exceeds rig attachment limit"));
                 }
-                let local = cframe_from_json_lenient(&world::get_property(ctx, &node, "CFrame")?)?;
+                let local = local_frame(&node)?;
                 let frame = offset
                     .as_ref()
                     .map_or_else(|| local.clone(), |p| compose(p, &local));
@@ -420,7 +430,7 @@ fn rebuild(
             .filter(|id| w.nodes.is_live(id))
             .and_then(|id| enum_code(ctx, id, "AvatarJointUpgrade")) != Some(1)
     };
-    let mut parts = collect(ctx, model, swap)?;
+    let mut parts = collect(ctx, model, swap, upgraded)?;
     let root = parts
         .iter()
         .position(|p| p.id == root)
