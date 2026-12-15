@@ -308,6 +308,7 @@ type PhysicsServiceStates =
 
 #[path = "service_pages.rs"]
 mod service_pages;
+pub(super) use service_pages::friends as friend_pages;
 #[path = "product_info.rs"]
 pub(super) mod product_info;
 
@@ -9598,7 +9599,6 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         text_service_get_text_size,
     );
     world::register_method(ctx, "TestService", "Message", test_service_message);
-    world::register_method(ctx, "Players", "GetFriendsAsync", service_pages::friends);
     world::register_method(ctx, "AssetService", "GetGamePlacesAsync", service_pages::places);
     world::register_method(ctx, "Chat", "SetBubbleChatSettings", chat_set_bubble_chat_settings);
     world::register_method(ctx, "VoiceChatService", "IsVoiceEnabledForUserIdAsync", voice_is_enabled_for_user);

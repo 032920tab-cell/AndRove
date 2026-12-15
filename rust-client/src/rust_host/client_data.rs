@@ -253,8 +253,10 @@ pub trait Provider: 'static {
     /// party member records. Supply only rosters visible to the client.
     /// `friendPages` takes a decimal user ID and returns an ordered array
     /// of public {Id, Username, DisplayName} records or friend IDs. For
-    /// ID-only entries, supply public profiles through `userInfo`. Missing
-    /// profiles are omitted from pages, not from membership checks.
+    /// ID-only entries, supply public profiles through `userInfo`. Live
+    /// numeric queries can resolve absent profiles via public user batches.
+    /// Offline and scoped User queries stay local. Unresolved profiles are
+    /// omitted from pages, not from membership checks.
     /// For {data, nextPageCursor} lists use `friendPageChunks` keyed
     /// by user ID and cursor. Lowercase id/name/displayName are accepted.
     /// Desktop FriendsPage uses {friends, offset, next, total} with

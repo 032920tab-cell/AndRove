@@ -209,7 +209,7 @@ type LookupRevision = (u64, u64);
 fn lookup_revision(ctx: &WorldRef, name: &str) -> LookupRevision {
     let w = ctx.borrow();
     let roster = match name {
-        "GetUserInfosByUserIdsAsync"
+        "GetUserInfosByUserIdsAsync" | "GetFriendsAsync"
         | "IsInGroup" | "IsInGroupAsync" | "GetRankInGroup" | "GetRankInGroupAsync"
         | "GetRoleInGroup" | "GetRoleInGroupAsync" => w.nodes.roster_epoch,
         _ => 0,
@@ -302,7 +302,7 @@ pub(crate) fn pending_count(lua: &Lua) -> usize {
 }
 
 /// What a method needs: an answer now, or the reply to one web request.
-enum Start {
+pub(super) enum Start {
     Ready(MultiValue),
     Fetch(Request, Resolve),
 }
@@ -1341,6 +1341,7 @@ mod store_queries;
 
 const METHODS: &[(&str, &str, Starter)] = &[
     ("UserService", "GetUserInfosByUserIdsAsync", user_infos),
+    ("Players", "GetFriendsAsync", super::services::friend_pages),
     ("Player", "IsInGroup", is_in_group),
     ("Player", "GetRankInGroup", rank_in_group),
     ("Player", "GetRankInGroupAsync", rank_in_group),

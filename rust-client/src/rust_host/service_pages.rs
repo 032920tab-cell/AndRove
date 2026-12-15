@@ -76,17 +76,46 @@ use crate::rust_host::{client_data, scoped_user};
 
 pub(super) use client_data::friend_id;
 
-pub(super) fn friends(
+use crate::rust_host::web_lookup::{Request, Start};
+
+pub(in crate::rust_host) fn friends(
     lua: &Lua,
     ctx: &WorldRef,
     players: &str,
     args: MultiValue,
-) -> mlua::Result<MultiValue> {
-    let id = match scoped_user::argument(ctx, args.front())? {
+) -> mlua::Result<Start> {
+    let scoped = scoped_user::argument(ctx, args.front())?;
+    let id = match scoped {
         Some(uid) => uid,
         None => nonnegative_i64_arg(args.front(), "GetFriendsAsync", "userId")?,
     };
-    let mut pages = LocalPages::empty("FriendPages");
+    let list = friend_list(lua, ctx, players, id)?;
+    if scoped.is_some() || list.missing.is_empty() || ctx.borrow().snapshot["offline_sandbox"] == true {
+        return list.pages(lua, &Json::Null).map(Start::Ready);
+    }
+    let mut ids: Vec<_> = list.missing.into_iter().collect();
+    ids.sort_unstable();
+    if ids.len() > 1000 {
+        return Err(mlua::Error::runtime("Too many missing friend profiles"));
+    }
+    let weak = Rc::downgrade(ctx);
+    let players = players.to_owned();
+    Ok(Start::Fetch(Request::Users(ids), Rc::new(move |lua, reply| {
+        // The list may have changed while the profile batch was in flight.
+        let ctx = weak.upgrade().ok_or_else(|| mlua::Error::runtime("world released"))?;
+        let current = friend_list(lua, &ctx, &players, id)?;
+        let data = if current.missing.is_empty() { &Json::Null } else { reply? };
+        current.pages(lua, data)
+    })))
+}
+
+struct FriendList {
+    rows: Vec<(i64, Option<Json>)>,
+    profiles: HashMap<i64, client_data::UserInfo>,
+    missing: HashSet<i64>,
+}
+
+fn friend_list(lua: &Lua, ctx: &WorldRef, players: &str, id: i64) -> mlua::Result<FriendList> {
     // Project each chunk before releasing it. Do not retain private fields
     // or duplicate the entire host list while resolving missing profiles.
     let mut rows = Vec::new();
@@ -114,29 +143,41 @@ pub(super) fn friends(
             }
         }
     }
-    let roster = (ctx.borrow().snapshot["offline_sandbox"] == true).then_some(players);
-    let mut seen = std::collections::HashSet::new();
-    let missing = rows.iter().filter_map(|(uid, direct)| {
-        (direct.is_none() && seen.insert(*uid)).then_some(*uid)
-    });
-    let profiles = client_data::profiles(lua, ctx, missing, roster);
-    seen.clear();
-    for (uid, direct) in rows {
-        if seen.contains(&uid) {
-            continue;
+    let mut direct = HashMap::new();
+    for (uid, item) in &mut rows {
+        if let Some(profile) = item.take() {
+            direct.entry(*uid).or_insert(profile);
         }
-        let item = if let Some(item) = direct {
-            item
-        } else {
-            let Some(profile) = profiles.get(&uid) else { continue };
-            json!({"Id":uid,"Username":profile.username,"DisplayName":profile.display})
-        };
-        seen.insert(uid);
-        pages.rows.push(item);
     }
-    Ok(MultiValue::from_vec(vec![Value::UserData(
-        lua.create_userdata(pages)?,
-    )]))
+    let mut seen = HashSet::new();
+    rows.retain_mut(|(uid, item)| {
+        *item = direct.remove(uid);
+        seen.insert(*uid)
+    });
+    let ids = rows.iter().filter_map(|(uid, item)| item.is_none().then_some(*uid));
+    let (profiles, missing) = client_data::resolve_profiles(lua, ctx, ids, Some(players));
+    Ok(FriendList { rows, profiles, missing })
+}
+
+impl FriendList {
+    fn pages(self, lua: &Lua, data: &Json) -> mlua::Result<MultiValue> {
+        let mut pages = LocalPages::empty("FriendPages");
+        let public = data.as_array().map_or(&[][..], Vec::as_slice);
+        for (uid, direct) in self.rows {
+            let item = if let Some(item) = direct {
+                item
+            } else if let Some(profile) = self.profiles.get(&uid) {
+                json!({"Id":uid,"Username":profile.username,"DisplayName":profile.display})
+            } else {
+                if !self.missing.contains(&uid) { continue; }
+                let Ok(i) = public.binary_search_by_key(&uid, |row| row["id"].as_i64().unwrap_or(0)) else { continue };
+                let row = &public[i];
+                json!({"Id":uid,"Username":row["name"],"DisplayName":row["displayName"]})
+            };
+            pages.rows.push(item);
+        }
+        Ok(MultiValue::from_vec(vec![Value::UserData(lua.create_userdata(pages)?)]))
+    }
 }
 
 pub(super) fn experience(lua: &Lua, ctx: &WorldRef, topic: &str) -> mlua::Result<Value> {

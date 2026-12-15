@@ -930,6 +930,51 @@ fn group_info_joins_public_roles_and_emblem_and_respects_host_overrides() -> Res
 }
 
 #[test]
+fn friend_pages_request_only_absent_public_profiles_and_recheck_host_masks() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    struct Profiles(AtomicUsize);
+    impl Fetch for Profiles {
+        fn fetch(&self, req: &Request) -> std::result::Result<serde_json::Value, String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let Request::PostJson(url, body) = req else { return Err("unexpected request".into()) };
+            let payload: serde_json::Value = serde_json::from_str(body).unwrap();
+            if url != "https://users.roblox.com/v1/users" || payload["userIds"] != json!([7, 11, 14]) {
+                return Err("unexpected profile batch".into());
+            }
+            Ok(json!({"data":[{"id":7,"name":"Seven"},{"id":11,"name":"Eleven","displayName":"Sky"},
+                {"id":14,"name":"Removed"},{"id":9,"name":"Hidden"}]}))
+        }
+    }
+    let (lua,w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    w.borrow_mut().snapshot["client_api"]=json!({
+        "friendPages":{"4":[11,8,7,9,14,7,{"Id":8,"Username":"Eight"}]},
+        "userInfo":{"9":null}
+    });
+    let fetch = Arc::new(Profiles(AtomicUsize::new(0)));
+    set_fetch(&lua,fetch.clone());
+    lua.load(r#"
+        local p=game.Players
+        assert(#p:GetFriendsAsync(User.fromId(4)):GetCurrentPage()==1)
+        task.spawn(function() page=p:GetFriendsAsync(4):GetCurrentPage() end)
+    "#).exec()?;
+    w.borrow_mut().snapshot["client_api"]["userInfo"]["14"]=json!(null);
+    for _ in 0..200 {
+        tick(&lua,&s);
+        if lua.load("return page~=nil").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load(r#"
+        assert(page and #page==3)
+        assert(page[1].Id==11 and page[1].DisplayName=="Sky")
+        assert(page[2].Username=="Eight" and page[3].Username=="Seven")
+    "#).exec()?;
+    assert_eq!(fetch.0.load(Ordering::Relaxed),1);
+    Ok(())
+}
+
+#[test]
 fn public_membership_follows_encoded_cursors_and_caches_only_complete_lists() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
