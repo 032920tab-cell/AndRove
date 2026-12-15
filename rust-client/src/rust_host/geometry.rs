@@ -5003,12 +5003,15 @@ fn mass_local_center(ctx: &WorldRef, id: &str) -> mlua::Result<[f64; 3]> {
     if let Some(center) = part_mass_properties::mesh_center(ctx, id) {
         return Ok(center);
     }
-    let size = part_mass_properties::size(ctx, id)?;
     let shape = part_mass_properties::shape(ctx, id)?;
+    // A symmetric primitive's centroid is independent of its dimensions.
+    if matches!(shape, 0..=2) {
+        return Ok([0.; 3]);
+    }
+    let size = part_mass_properties::size(ctx, id)?;
     match shape {
         3 => Ok([0., -size[1] / 6., size[2] / 6.]),
         4 => Ok([size[0] / 8., -size[1] / 4., -size[2] / 8.]),
-        0..=2 => Ok([0.; 3]),
         _ => Err(err("unknown primitive shape")),
     }
 }
@@ -5158,6 +5161,10 @@ fn mass_assembly_value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json
             && mass_assembly_report_current(ctx, id, &members, key)? {
             return validate_assembly_report(value, is_center);
         }
+    }
+    // No mass weighting or root choice is needed for a single rigid part.
+    if is_center && members.is_empty() {
+        return Ok(json!({"$vector3":mass_world_center(ctx, id)?}));
     }
     let mut component = members.clone();
     component.push(id.to_owned());

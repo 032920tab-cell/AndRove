@@ -53,6 +53,20 @@ fn received_point_velocity_uses_world_offset_from_center_and_cross_product() {
     assert_eq!(run(&mut vm,"local v=workspace.Part:GetVelocityAtPosition(Vector3.new(-5,-14,-23));return v.X,v.Y,v.Z"),json!([-4.,4.,-6.]));
 }
 #[test]
+fn isolated_rotation_uses_geometry_without_density_or_mass_observations() {
+    let mut p = props();
+    p.as_object_mut().unwrap().remove("AssemblyCenterOfMass");
+    p["CFrame"] = json!({"$cframe":{"position":[10,20,30],"rotation":[1,0,0,0,1,0,0,0,1]}});
+    p["Shape"] = json!({"$enum":{"type":"PartType","value":1}});
+    let mut vm = fixture("Part", p.clone());
+    let sample = "local p=workspace.Part;local c=p.AssemblyCenterOfMass;local v=p:GetVelocityAtPosition(Vector3.new(13,20,34));return c.X,c.Y,c.Z,v.X,v.Y,v.Z";
+    assert_eq!(run(&mut vm, sample), json!([10.,20.,30.,9.,2.,-3.]));
+    p["Size"] = json!({"$vector3":[2,6,12]});
+    let mut vm = fixture("WedgePart", p);
+    assert_eq!(run(&mut vm, sample), json!([10.,19.,32.,5.,2.,-3.]));
+}
+
+#[test]
 fn pure_translation_needs_no_center_but_unknown_motion_is_not_zero() {
     let mut p = props();
     p.as_object_mut().unwrap().remove("AssemblyCenterOfMass");
