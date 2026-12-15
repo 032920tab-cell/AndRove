@@ -5067,6 +5067,46 @@ fn align_orientation_reacts_on_second_attachment_and_tracks_spin() {
 }
 
 #[test]
+fn tilted_alignment_on_asymmetric_parts_applies_no_free_axis_torque() {
+    run(r#"
+        p.Size = v(2,4,2)
+        a.CFrame = CFrame.Angles(0,0,math.pi/4)
+        local axis = a.WorldAxis
+        local tilt = a.WorldSecondaryAxis
+        local d = Instance.new("AlignOrientation",p)
+        d.Attachment0 = a
+        d.Mode = Enum.OrientationAlignmentMode.OneAttachment
+        d.RigidityEnabled = true
+        for _,coupled in {false,true} do
+            local motor
+            if coupled then
+                motor = Instance.new("AngularVelocity",p)
+                motor.Attachment0 = a
+                motor.RelativeTo = Enum.ActuatorRelativeTo.World
+                motor.AngularVelocity = axis*10
+                motor.MaxTorque = 24
+            end
+            for _,parallel in {true,false} do
+                p.CFrame = CFrame.new(0,50,0)
+                p.AssemblyAngularVelocity = tilt
+                if parallel then
+                    d.AlignType = Enum.AlignType.PrimaryAxisParallel
+                    d.CFrame = a.CFrame
+                else
+                    d.AlignType = Enum.AlignType.PrimaryAxisPerpendicular
+                    d.CFrame = CFrame.Angles(0,-math.pi/2,0)
+                end
+                step()
+                local torque = d:GetDebugAppliedTorque(0)
+                near(torque,tilt*torque:Dot(tilt),"unconstrained torque")
+                assert(math.abs(p.AssemblyAngularVelocity:Dot(tilt)) < .001)
+                assert(math.abs(p.AssemblyAngularVelocity:Dot(axis)) > .1)
+            end
+        end
+    "#);
+}
+
+#[test]
 fn align_orientation_axis_modes_allow_twist_and_use_attachment_origin() {
     run(r#"
         local d = Instance.new("AlignOrientation",p)

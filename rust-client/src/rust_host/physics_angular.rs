@@ -338,23 +338,37 @@ pub(super) fn drive(
     cap: f64,
 ) -> [f64; 3] {
     let delta = sub3(target, bodies[i].ang_vel);
-    let mut impulse = if let Some(j) = other {
+    let impulse = align::cap(drive_impulse(bodies, i, other, delta), cap);
+    apply_impulse(bodies, i, other, impulse);
+    impulse
+}
+
+pub(super) fn drive_impulse(
+    bodies: &[SimulatedAssembly],
+    i: usize,
+    other: Option<usize>,
+    delta: [f64; 3],
+) -> [f64; 3] {
+    if let Some(j) = other {
         // For coupled motors the effective inverse inertia is I0^-1 + I1^-1.
         let axes = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
         let inverse = axes.map(|axis| add3(bodies[i].spin(axis), bodies[j].spin(axis)));
         assembly_inertia::solve(inverse, delta).unwrap_or_default()
     } else {
         bodies[i].momentum(delta)
-    };
-    let amount = len3(impulse);
-    if amount > cap {
-        impulse = scale3(impulse, cap / amount);
     }
+}
+
+pub(super) fn apply_impulse(
+    bodies: &mut [SimulatedAssembly],
+    i: usize,
+    other: Option<usize>,
+    impulse: [f64; 3],
+) {
     bodies[i].ang_vel = add3(bodies[i].ang_vel, bodies[i].spin(impulse));
     if let Some(j) = other {
         bodies[j].ang_vel = sub3(bodies[j].ang_vel, bodies[j].spin(impulse));
     }
-    impulse
 }
 
 impl MoverSpec {

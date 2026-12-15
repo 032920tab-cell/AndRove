@@ -23,6 +23,45 @@ pub(super) enum Target {
 }
 
 impl Target {
+    // Map angular error to impulse only in the constrained subspace.
+    // On a tilted, asymmetric body, projecting velocity alone still lets
+    // the inertia tensor introduce torque about a free axis.
+    pub(super) fn response(
+        self,
+        body: &SimulatedAssembly,
+        other: Option<&SimulatedAssembly>,
+    ) -> [[f64; 3]; 3] {
+        let spin = |axis| {
+            let dw = body.spin(axis);
+            other.map_or(dw, |b| add3(dw, b.spin(axis)))
+        };
+        let unit = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        if let Self::Angle(axis, _) = self {
+            let inverse = dot3(axis, spin(axis));
+            if inverse <= 0. {
+                return [[0.; 3]; 3];
+            }
+            return axis.map(|component| scale3(axis, component / inverse));
+        }
+        let mut mass = if other.is_some() {
+            let inverse = unit.map(spin);
+            unit.map(|axis| geometry::assembly_inertia::solve(inverse, axis).unwrap_or_default())
+        } else {
+            unit.map(|axis| body.momentum(axis))
+        };
+        if let Self::FreeTwist(axis, _) = self {
+            // Let the twist rate change just enough to give zero axial impulse.
+            let axial = geometry::assembly_inertia::multiply(mass, axis);
+            let inertia = dot3(axis, axial);
+            if inertia > 0. {
+                for (column, component) in mass.iter_mut().zip(axial) {
+                    *column = sub3(*column, scale3(axial, component / inertia));
+                }
+            }
+        }
+        mass
+    }
+
     pub(super) fn correction(self, relative: [f64; 3]) -> [f64; 3] {
         match self {
             Self::All(speed) => sub3(speed, relative),
@@ -98,12 +137,12 @@ impl Drive {
         })
     }
 
-    pub(super) fn command(
+    pub(super) fn impulse(
         &self,
         bodies: &[SimulatedAssembly],
         i: usize,
         h: f64,
-    ) -> Option<(Option<usize>, [f64; 3], f64)> {
+    ) -> Option<(Option<usize>, [f64; 3])> {
         let body = &bodies[i];
         let bound = self.frame.bound_body();
         if bound == Some(i) {
@@ -113,7 +152,13 @@ impl Drive {
         let reference = bound.map_or_else(|| self.frame.support_velocity(), |j| bodies[j].ang_vel);
         let (target, cap) = self.target(body, h)?;
         let delta = target.correction(sub3(body.ang_vel, reference));
-        Some((other, add3(body.ang_vel, delta), cap))
+        let impulse = if matches!(target, Target::All(_)) {
+            physics_angular::drive_impulse(bodies, i, other, delta)
+        } else {
+            let mass = target.response(body, other.map(|j| &bodies[j]));
+            geometry::assembly_inertia::multiply(mass, delta)
+        };
+        Some((other, align::cap(impulse, cap)))
     }
 
     // Geometry stays fixed during velocity iterations; the free components

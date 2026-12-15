@@ -579,15 +579,7 @@ impl Coupled {
                 _ => unreachable!(),
             };
             self.targets.push(command);
-            let unit = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
-            let columns = if let Some(j) = row.reaction {
-                let inverse = unit.map(|axis| add3(b.spin(axis), bodies[j].spin(axis)));
-                unit.map(|axis| {
-                    geometry::assembly_inertia::solve(inverse, axis).unwrap_or_default()
-                })
-            } else {
-                unit.map(|axis| b.momentum(axis))
-            };
+            let columns = command.0.response(b, row.reaction.map(|j| &bodies[j]));
             row.basis = axes(columns[0], columns[1], columns[2]);
             row.impulse = [0.; 3];
         }
@@ -799,8 +791,8 @@ pub(super) fn solve(
                 MoverSpec::AlignOrientation(d) => {
                     let sample = &mut readings[d.frame.slot].1;
                     sample.record([0.; 3], [0.; 3], false);
-                    if let Some((other, target, cap)) = d.command(bodies, i, h) {
-                        let impulse = physics_angular::drive(bodies, i, other, target, cap);
+                    if let Some((other, impulse)) = d.impulse(bodies, i, h) {
+                        physics_angular::apply_impulse(bodies, i, other, impulse);
                         sample.record([0.; 3], scale3(impulse, 1./h), other.is_some());
                     }
                     continue;
