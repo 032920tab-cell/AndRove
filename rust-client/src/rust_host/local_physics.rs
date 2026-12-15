@@ -4827,7 +4827,7 @@ fn integrate_assembly(
                     hit.ties.iter().map(|p| colliders.get(p.index).id.clone()).collect());
             }
             if !axis_response(ctx, asm, hit, axis, colliders, surface_rows) {
-                if floor { asm.grounded = true; }
+                if floor && asm.lin_vel[axis] == 0. { asm.grounded = true; }
                 break;
             }
             if stalled && elapsed <= 1e-9 {
@@ -4863,6 +4863,7 @@ fn axis_response(
     // incoming velocity for every patch so opposing belts cancel at a seam.
     let mut weight = 0.;
     let mut response = [0.; 3];
+    let single_support = hit.ties.is_empty();
     let mut hit = hit;
     if !hit.ties.is_empty() && hit.first.area > 0. && round::uniform_support(
         ctx, colliders, surfaces, hit.first.member, hit.first.index, hit.first.point,
@@ -4895,6 +4896,20 @@ fn axis_response(
         // gravitational velocity accumulated in one integration step.
         let rebound = approach * contact_restitution(approach, elasticity);
         let normal_delta = approach + rebound;
+        // A single ledge may not reach the center of mass. Never use
+        // just the first tile to decide stability across multiple supports.
+        if single_support && axis == 1 && speed < 0. && rebound == 0.
+            && body.lin_vel == [0.; 3] && body.ang_vel == [0.; 3]
+            && surface == [0.; 3] && motion.angular == [0.; 3]
+            && !body.horizontal_drive && body.shape == 1 && col.shape == 1
+            && !body.compound() && body.rot == IDENTITY_ROT && body.local_mesh.is_none()
+            && patch.area > 0. && patch.area < 4. * body.half_size[0] * body.half_size[2]
+            && round::ledge_tip(body, col.bounds, normal_delta, mu)
+        {
+            // The pivot is stationary vertically even though the center
+            // descends. Recasting that descent would cancel the rotation.
+            return false;
+        }
         let mut change = [0.; 3];
         if mu > 0. && normal_delta > 0. && !body.horizontal_drive {
             let mut slip = sub3(surface, body.lin_vel);

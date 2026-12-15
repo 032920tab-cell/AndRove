@@ -1635,6 +1635,48 @@ pub(super) fn advance(
 
 type Patch = (usize, usize, summaries::Face);
 
+// Gravity acting on an initially still box. The nearest supported point
+// is the pivot. Solve per unit normal impulse: I*w = r - h*drag,
+// drag = f*h*w, where both horizontal axes share one Coulomb limit.
+pub(super) fn ledge_tip(body: &mut SimulatedAssembly, floor: Aabb3, load: f64, mu: f64) -> bool {
+    let mut r = [0.; 3];
+    for i in [0, 2] {
+        r[i] = body.pos[i].clamp(floor.min[i], floor.max[i]) - body.pos[i];
+    }
+    if dot3(r, r) <= 1e-16 { return false; }
+    let h = body.half_size[1];
+    let solve = |f: f64| {
+        let mut tilt = [0.; 3];
+        for i in [0, 2] {
+            let width = body.half_size[i];
+            tilt[i] = r[i] / ((width * width + h * h) / 3. + f * h * h);
+        }
+        (tilt, scale3(tilt, -f * h))
+    };
+    let (mut tilt, mut drag) = solve(1.);
+    if len3(drag) > mu {
+        (tilt, drag) = solve(0.);
+        if mu > 0. {
+            let (mut lo, mut hi) = (0., 1.);
+            for _ in 0..36 {
+                let mid = (lo + hi) * 0.5;
+                let trial = solve(mid);
+                if len3(trial.1) > mu {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                    (tilt, drag) = trial;
+                }
+            }
+        }
+    }
+    let normal = load / (1. + dot3(r, tilt));
+    body.lin_vel = scale3(drag, normal);
+    body.lin_vel[1] = normal - load;
+    body.ang_vel = scale3([-tilt[2], 0., tilt[0]], normal);
+    true
+}
+
 // A box supported across its base can shift pressure up to the trailing
 // edge. Beyond that point solve the edge's no-penetration and friction
 // conditions together. All impulses here are per unit mass.

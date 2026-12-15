@@ -35,6 +35,46 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn gravity_tips_boxes_about_the_nearest_ledge_or_corner() {
+    run(r#"
+        workspace.Gravity=120
+        local floor=body(0)
+        floor.Size=v(10,2,10)
+        floor.Anchored,floor.CanCollide=true,true
+        for _,mu in {0,.1,1} do
+            local props=PhysicalProperties.new(1,mu,0)
+            floor.CustomPhysicalProperties=props
+            for _,r in {v(-.5,0,0),v(0,0,.5),v(.5,0,-.5)} do
+                floor.Position=v(r.X+5*math.sign(r.X),48,r.Z+5*math.sign(r.Z))
+                local box=body(0)
+                box.CanCollide=true
+                box.CustomPhysicalProperties=props
+                workspace:StepPhysics(1/60,{box})
+                local d=r.Magnitude
+                local drag=math.min(mu,d/(1+2/3))
+                local slope=(d-drag)/(2/3)
+                local normal=2/(1+d*slope)
+                near(box.AssemblyAngularVelocity,r.Unit:Cross(Vector3.yAxis)*(normal*slope),"ledge spin")
+                near(box.AssemblyLinearVelocity,v(0,normal-2,0)-r.Unit*(drag*normal),"ledge velocity")
+                box:Destroy()
+            end
+        end
+        local second=floor:Clone()
+        second.Parent=workspace
+        floor.Position=v(-5.5,48,0)
+        second.Position=v(5.75,48,0)
+        p.CanCollide=true
+        step()
+        near(p.AssemblyAngularVelocity,Vector3.zero,"bridged gap")
+        near(p.AssemblyLinearVelocity,Vector3.zero,"supported")
+        second:Destroy()
+        for _=1,30 do step() end
+        assert(p.Position.Y<49 and p.CFrame.UpVector.X>.1,
+            "overhang stalled: "..tostring(p.CFrame))
+    "#);
+}
+
+#[test]
 fn diagonal_belt_tips_about_a_corner_with_one_friction_budget() {
     run(r#"
         workspace.Gravity=120
