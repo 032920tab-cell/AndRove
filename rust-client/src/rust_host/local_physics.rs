@@ -4863,6 +4863,11 @@ fn axis_response(
     // incoming velocity for every patch so opposing belts cancel at a seam.
     let mut weight = 0.;
     let mut response = [0.; 3];
+    let split = !hit.ties.is_empty() && !body.horizontal_drive;
+    let origin = hit.first.point;
+    let mut centroid = [0.; 3];
+    let mut moment = 0.;
+    let mut spread = 0.;
     for patch in std::iter::once(hit.first).chain(hit.ties) {
         let col = colliders.get(patch.index);
         let material = if body.compound() {
@@ -4891,10 +4896,35 @@ fn axis_response(
         // stays fixed. Never carry a body through a receding surface.
         change[axis] = -speed.signum() * (normal_delta - speed.abs()).max(0.);
         let area = patch.area.max(1e-12);
+        if split {
+            // Measure the friction couple separately from the common
+            // translation. Equal traction on tiled ground must not twist
+            // the body, even when the contact footprint is off-center.
+            let mut r = sub3(patch.point, origin);
+            r[axis] = 0.;
+            centroid = add3(centroid, scale3(r, area));
+            moment += area * cross3(r, change)[axis];
+            spread += area * dot3(r, r);
+        }
         weight += area;
         response = add3(response, scale3(change, area));
     }
-    body.lin_vel = add3(body.lin_vel, scale3(response, 1. / weight));
+    let translation = scale3(response, 1. / weight);
+    body.lin_vel = add3(body.lin_vel, translation);
+    if split {
+        let couple = moment - cross3(centroid, translation)[axis];
+        if couple.abs() > 1e-10 * weight {
+            body.ensure_inertia(ctx);
+            let mut normal = [0.; 3];
+            normal[axis] = 1.;
+            let inverse = body.spin(normal)[axis];
+            // Stop at the best-fit relative angular speed if the patch
+            // spacing would otherwise reverse the differential slip.
+            let variance = spread - dot3(centroid, centroid) / weight;
+            let gain = (body.mass * inverse / weight).min(1. / variance.max(1e-20));
+            body.ang_vel[axis] += couple * gain;
+        }
+    }
     body.lin_vel[axis] != 0.
 }
 
@@ -9551,6 +9581,37 @@ mod tests {
                 if not mixed then
                     assert(math.abs(v.Z)<.001,i..": "..tostring(v))
                 end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn split_belts_apply_a_friction_couple_without_artificial_translation() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=120
+            for i,mode in {1,-1,0} do
+                local center=Vector3.yAxis*(i*40)
+                local props=PhysicalProperties.new(1,.5,0)
+                for _,side in {-1,1} do
+                    local belt=Instance.new("Part",workspace)
+                    belt.Anchored=true
+                    belt.CustomPhysicalProperties=props
+                    belt.Size=Vector3.new(20,2,20)
+                    belt.Position=center+Vector3.new(10*side,-1,0)
+                    belt.AssemblyLinearVelocity=Vector3.zAxis*(if mode==0 then 10 else mode*side*10)
+                end
+                local box=Instance.new("Part",workspace)
+                box.Size=Vector3.new(4,2,4)
+                box.CustomPhysicalProperties=props
+                box.Position=center+Vector3.yAxis
+                workspace:StepPhysics(1/60,{box})
+                -- Normal impulse/mass = 2; each half supplies .5 at
+                -- a one-stud lever. Iyy/mass = (4^2+4^2)/12.
+                local expected=Vector3.yAxis*(-mode*3/8)
+                assert((box.AssemblyAngularVelocity-expected).Magnitude<.001,tostring(box.AssemblyAngularVelocity))
+                local speed=if mode==0 then Vector3.zAxis else Vector3.zero
+                assert((box.AssemblyLinearVelocity-speed).Magnitude<.001,tostring(box.AssemblyLinearVelocity))
             end
         "#).exec().unwrap();
     }
