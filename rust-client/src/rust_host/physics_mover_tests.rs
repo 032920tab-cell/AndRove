@@ -35,6 +35,45 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn low_rebound_pairs_share_velocity_without_losing_momentum() {
+    run(r#"
+        for i,impact in {2,10} do
+            local left,right = body(30*i),body(30*i+2.01)
+            left.CanCollide,right.CanCollide = true,true
+            left.CustomPhysicalProperties = PhysicalProperties.new(1,0,.2)
+            right.CustomPhysicalProperties = left.CustomPhysicalProperties
+            left.AssemblyLinearVelocity = v(impact+3,0,60)
+            right.AssemblyLinearVelocity = v(3,0,60)
+            workspace:StepPhysics(1/60,{left,right})
+            local a,b = left.AssemblyLinearVelocity,right.AssemblyLinearVelocity
+            near(a+b,v(impact+6,0,120),"pair momentum")
+            near(b-a,v(if impact==2 then 0 else 2,0,0),"pair separation")
+        end
+    "#);
+}
+
+#[test]
+fn sideways_speed_does_not_trigger_a_low_energy_rebound() {
+    run(r#"
+        for i,speed in {0,60} do
+            local wall = body(i*30)
+            wall.Size = v(2,20,40)
+            wall.Anchored,wall.CanCollide = true,true
+            wall.CustomPhysicalProperties = PhysicalProperties.new(1,0,.2)
+            for _,impact in {2,10} do
+                local q = body(i*30-2)
+                q.CanCollide = true
+                q.CustomPhysicalProperties = wall.CustomPhysicalProperties
+                q.AssemblyLinearVelocity = v(impact,0,speed)
+                workspace:StepPhysics(1/60,{q})
+                near(q.AssemblyLinearVelocity,v(if impact==2 then 0 else -2,0,speed),"grazing hit")
+                q:Destroy()
+            end
+        end
+    "#);
+}
+
+#[test]
 fn authored_plastic_and_small_weights_match_reported_material_properties() {
     run(r#"
         local wall = body(2)

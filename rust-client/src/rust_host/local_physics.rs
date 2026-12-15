@@ -120,6 +120,13 @@ const MAX_ANGULAR_SPEED: f64 = 1_024.0;
 const TOUCH_MARGIN: f64 = 2.0e-3;
 const DEFAULT_FALLEN_PARTS_DESTROY_HEIGHT: f64 = -500.0;
 const BOUNCE_VELOCITY_THRESHOLD: f64 = 1.0;
+
+// Classify contacts by the predicted separating speed. A tangential
+// velocity can switch the cast algorithm but must not change this cutoff.
+#[inline]
+fn contact_restitution(approach: f64, elasticity: f64) -> f64 {
+    if approach * elasticity > BOUNCE_VELOCITY_THRESHOLD { elasticity } else { 0. }
+}
 const IDENTITY_ROT: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
 const MOVER_CLASSES: &[&str] = &[
@@ -4140,8 +4147,7 @@ fn axis_response(
         let approach = ((speed - surface[axis]) * speed.signum()).max(0.);
         // A low-restitution floor must not bounce forever on the
         // gravitational velocity accumulated in one integration step.
-        let rebound = approach * elasticity;
-        let rebound = if rebound > BOUNCE_VELOCITY_THRESHOLD { rebound } else { 0. };
+        let rebound = approach * contact_restitution(approach, elasticity);
         let normal_delta = approach + rebound;
         let mut change = [0.; 3];
         if mu > 0. && normal_delta > 0. && !body.horizontal_drive {
@@ -4340,12 +4346,11 @@ fn solve_dynamic_collisions(
             let vn = dot3(rv, normal);
             if vn < 0.0 {
                 let (fric, mut elast) = combine_surface_props(a.surface, b.surface);
-                if a.humanoid_id.is_some()
-                    || b.humanoid_id.is_some()
-                    || (-vn) <= BOUNCE_VELOCITY_THRESHOLD
-                {
-                    elast = 0.0;
-                }
+                elast = if a.humanoid_id.is_some() || b.humanoid_id.is_some() {
+                    0.
+                } else {
+                    contact_restitution(-vn, elast)
+                };
                 let j_n = -(1.0 + elast) * vn / inv_sum;
                 a.lin_vel[axis] -= sign * j_n * inv_ma;
                 b.lin_vel[axis] += sign * j_n * inv_mb;

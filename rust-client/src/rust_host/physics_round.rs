@@ -1631,11 +1631,7 @@ pub(super) fn fixed_impulse(
         let (mu, bounce) = combine_surface_props(material, col.surface(surfaces));
         let surface = summaries::Motion::fixed(ctx, col).at(face.point);
         let approach = -dot3(sub3(arm.velocity(body), surface), n);
-        let e = if approach > BOUNCE_VELOCITY_THRESHOLD {
-            bounce
-        } else {
-            0.
-        };
+        let e = contact_restitution(approach, bounce);
         let share = weight(face);
         let load = share * approach.max(0.) * (1. + e) / response;
         restitution += share * e;
@@ -1720,7 +1716,7 @@ impl Material {
     }
     fn response(&self, speed: f64) -> (f64, f64) {
         // Each patch contributes friction in proportion to its own normal impulse.
-        if speed > BOUNCE_VELOCITY_THRESHOLD {
+        if contact_restitution(speed, self.bounce) > 0. {
             (
                 (self.friction + self.extra_drag) / (1. + self.bounce),
                 self.bounce,
