@@ -3959,6 +3959,9 @@ fn run_simulation(
         } else {
             ((substep + 1) as f64 * regular_h, regular_h)
         };
+        // The part frames used for air loads still describe the start of
+        // this substep. Sample gusts at that same instant, as sensors do.
+        let air_time = start_time + elapsed;
         elapsed = end;
         if let Some(frame) = blocks.summaries.as_deref_mut() {
             frame.time = start_time + elapsed;
@@ -3985,7 +3988,7 @@ fn run_simulation(
             let acceleration = if asm.split_gravity { 0.5 * gravity } else { gravity };
             accumulate_forces(ctx, asm, acceleration, h, mover_loads);
             if let Some(air) = &atmosphere {
-                air.apply(ctx, asm, h, start_time + elapsed);
+                air.apply(ctx, asm, h, air_time);
             }
         }
         if let Some(water) = &mut water {

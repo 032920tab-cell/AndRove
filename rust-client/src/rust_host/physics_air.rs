@@ -365,25 +365,26 @@ impl Air {
         {
             body.ensure_inertia(ctx);
         }
-        let air = self.at(body.center(), t);
-        air.apply_sample(ctx, body, h);
-    }
-    fn apply_sample(&self, ctx: &world::WorldRef, body: &mut SimulatedAssembly, h: f64) {
-        let flow = sub3(body.lin_vel, self.wind);
-        if !non_zero_vec3(flow) && !non_zero_vec3(body.ang_vel) {
+        if self.gust == 0.
+            && !non_zero_vec3(sub3(body.lin_vel, self.wind))
+            && !non_zero_vec3(body.ang_vel)
+        {
             return;
         }
         let mut load = Load::default();
+        let mut wind_power = 0.;
         let center = body.center();
         for p in body.parts() {
             if read_bool(ctx, p.id, "EnableFluidForces") == Some(false) {
                 continue;
             }
             let (pos, rot) = compose_frame(body.pos, body.rot, *p.rel_pos, *p.rel_rot);
+            let air = self.at(pos, t);
+            let previous = load.force;
             load.sample(
                 ctx,
                 p.id,
-                self,
+                &air,
                 p.shape,
                 p.half_size,
                 rot,
@@ -391,6 +392,7 @@ impl Air {
                 body.lin_vel,
                 body.ang_vel,
             );
+            wind_power += dot3(air.wind, sub3(load.force, previous));
         }
         if !(load.weight > 0. && load.weight.is_finite()) {
             return;
@@ -402,9 +404,9 @@ impl Air {
             body.ensure_inertia(ctx);
             body.spin(scale3(load.torque, h))
         };
-        // Bound the whole impulse, not its components: the work in the
-        // wind's rest frame must be nonpositive even for thin, light parts.
-        let power = dot3(flow, load.force) + dot3(body.ang_vel, load.torque);
+        // Bound the combined impulse by the work relative to each member's
+        // local air. A gust can drive rotation even when the net force is zero.
+        let power = dot3(body.lin_vel, load.force) + dot3(body.ang_vel, load.torque) - wind_power;
         let response = dot3(dv, load.force) + dot3(dw, load.torque);
         if power < 0. && response > 0. && response.is_finite() {
             let factor = (-power / response).min(1.);
@@ -622,10 +624,11 @@ fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
             let w = read_vec3_prop(ctx, &part, "AssemblyAngularVelocity").unwrap_or_default();
             let pos = read_part_frame(ctx, &part).unwrap_or_default().0;
             let center = geometry::assembly_center_for_motion(ctx, &part).unwrap_or(pos);
-            let air = air.at(center, at);
-            density = air.density;
-            relative = sub3(air.wind, add3(v, cross3(w, sub3(pos, center))));
-            if class == "FluidForceSensor" {
+            if class == "AtmosphereSensor" {
+                let local = air.at(pos, at);
+                density = local.density;
+                relative = sub3(local.wind, add3(v, cross3(w, sub3(pos, center))));
+            } else if class == "FluidForceSensor" {
                 let members = joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid)?
                     .connected(&part, true)?;
                 let terrain = ctx
@@ -652,7 +655,8 @@ fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
                     let half = scale3(size, 0.5);
                     let shape = geometry::simulation_shape(&ctx.borrow(), &p);
                     if aerodynamic {
-                        load.sample(ctx, &p, &air, shape, half, rot, sub3(pos, center), v, w);
+                        let local = air.at(pos, at);
+                        load.sample(ctx, &p, &local, shape, half, rot, sub3(pos, center), v, w);
                     }
                     if let Some(t) = &terrain {
                         let wet =
@@ -973,6 +977,57 @@ mod checks {
             workspace:StepPhysics(1/240,{p})
             assert(p.AssemblyAngularVelocity.X<0)
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn welded_parts_use_local_density_and_gusts() {
+        let (lua, ctx, _) = tests::setup_world(vec![]);
+        world::set_engine_property(
+            &ctx,
+            "ws",
+            "FluidForces",
+            json!({"$enum":{"type":"FluidForces","value":1}}),
+            None,
+        )
+        .unwrap();
+        lua.load(
+            r#"
+            workspace.Gravity=0
+            workspace.GlobalWind=Vector3.new(80,0,0)
+            local function block(y)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one*2
+                p.Position=Vector3.new(0,y,0)
+                return p,Instance.new("AtmosphereSensor",p),Instance.new("FluidForceSensor",p)
+            end
+            local p,a,f=block(0)
+            local q,b,g=block(1000)
+            local weld=Instance.new("WeldConstraint",p)
+            weld.Part0=p
+            weld.Part1=q
+            assert(a.AirDensity>b.AirDensity)
+            local zero=Vector3.zero
+            local function check()
+                local low=f:EvaluateAsync(zero,zero,p.CFrame)
+                local high=g:EvaluateAsync(zero,zero,q.CFrame)
+                local torque=Vector3.new(0,500,0):Cross(high-low)
+                assert((f.Force-low-high).Magnitude<.0001,tostring(f.Force))
+                assert((g.Torque-torque).Magnitude<.005,tostring(g.Torque))
+                return low+high,torque
+            end
+            check()
+            workspace.AirTurbulenceIntensity=.8
+            assert((a.RelativeWindVelocity-b.RelativeWindVelocity).Magnitude>1)
+            local force,torque=check()
+            workspace:StepPhysics(1/240,{p})
+            local expected=force/(240*p.AssemblyMass)
+            assert((p.AssemblyLinearVelocity-expected).Magnitude<.00001,
+                tostring(p.AssemblyLinearVelocity).." vs "..tostring(expected))
+            assert(p.AssemblyAngularVelocity:Dot(torque)>0)
+        "#,
+        )
+        .exec()
+        .unwrap();
     }
 
     #[test]
