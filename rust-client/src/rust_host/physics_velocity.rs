@@ -96,6 +96,9 @@ impl Frame {
     pub(super) fn bound_body(&self) -> Option<usize> {
         self.reference.as_ref()?.bound.map(|(i,_)|i)
     }
+    pub(super) fn support_velocity(&self) -> [f64; 3] {
+        self.reference.as_ref().map_or([0.; 3], |r| r.velocity)
+    }
     pub(super) fn reaction_part(&self) -> Option<&str> {
         self.reference
             .as_ref()
@@ -334,6 +337,14 @@ pub(super) fn bind(
                 lookup.get(part).map(|&(body, _)| body)
             };
             let Some(j) = target else {
+                // Position drives follow the offset point, not the COM.
+                // Only sample supports outside this step: simulated bodies
+                // already supply live point velocities on every substep.
+                let MoverSpec::AlignPosition(d) = &mut bodies[i].movers[k] else { continue };
+                let Some(reference) = d.frame.reference.as_mut() else { continue };
+                if let Some((origin, _)) = read_part_frame(ctx, &reference.part) {
+                    reference.velocity = support_motion(ctx, &reference.part, origin, d.target).0;
+                }
                 continue;
             };
             if r.reaction && matches!(bodies[i].movers[k], MoverSpec::AngularVelocity(_) | MoverSpec::AlignPosition(_) | MoverSpec::AlignOrientation(_)) {

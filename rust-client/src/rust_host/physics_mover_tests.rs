@@ -2533,6 +2533,46 @@ fn align_position_uses_attachment_torque_unless_centered() {
 }
 
 #[test]
+fn alignment_tracks_unstepped_reference_point_motion_without_writing_support() {
+    run(r#"
+        for _,anchored in {true,false} do
+            local q,b=body(2)
+            q.Anchored=anchored
+            b.Position=v(-2,0,0)
+            q.AssemblyLinearVelocity=v(1,2,3)
+            q.AssemblyAngularVelocity=v(0,2,0)
+            local follower,x=body(0)
+            local pos=Instance.new("AlignPosition",follower)
+            pos.Attachment0,pos.Attachment1=x,b
+            pos.RigidityEnabled,pos.ReactionForceEnabled=true,true
+            local rot=Instance.new("AlignOrientation",follower)
+            rot.Attachment0,rot.Attachment1=x,b
+            rot.RigidityEnabled,rot.ReactionTorqueEnabled=true,true
+            workspace:StepPhysics(1/240,{follower})
+            near(follower.AssemblyLinearVelocity,v(1,2,7),"offset point speed")
+            near(follower.AssemblyAngularVelocity,v(0,2,0),"support spin")
+            near(q.Position,v(2,50,0),"support position")
+            near(q.AssemblyLinearVelocity,v(1,2,3),"support speed")
+            near(q.AssemblyAngularVelocity,v(0,2,0),"support angular speed")
+            near(pos:GetDebugAppliedForce(1),Vector3.zero,"excluded reaction force")
+            near(rot:GetDebugAppliedTorque(1),Vector3.zero,"excluded reaction torque")
+            -- The next step must resample the reference, not reuse a
+            -- cached speed or apply the reaction to a filtered body.
+            follower.CFrame=p.CFrame
+            q.AssemblyAngularVelocity=v(0,-3,0)
+            q.AssemblyLinearVelocity=v(-2,0,1)
+            workspace:StepPhysics(1/240,{follower})
+            near(follower.AssemblyLinearVelocity,v(-2,0,-5),"changed point speed")
+            near(follower.AssemblyAngularVelocity,v(0,-3,0),"changed spin")
+            near(q.AssemblyLinearVelocity,v(-2,0,1),"unchanged support")
+            near(q.AssemblyAngularVelocity,v(0,-3,0),"unchanged support spin")
+            follower:Destroy()
+            q:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn align_position_uses_rotated_axis_caps_and_moving_target() {
     run(r#"
         local q,b=body(10)

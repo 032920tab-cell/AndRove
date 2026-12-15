@@ -144,7 +144,7 @@ impl Position {
             };
             (goal, vel, self.frame.reaction_part().map(|_| ep), q)
         } else {
-            (self.target, [0.; 3], None, self.target)
+            (self.target, self.frame.support_velocity(), None, self.target)
         };
         let desired = cap(scale3(sub3(goal, start), self.gain.min(1. / h)), self.speed);
         let delta = add3(desired, sub3(velocity, v));

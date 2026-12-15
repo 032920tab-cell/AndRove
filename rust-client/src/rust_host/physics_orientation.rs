@@ -91,7 +91,7 @@ impl Drive {
             return None;
         }
         let other = bound.filter(|_| self.frame.reaction_part().is_some());
-        let reference = bound.map_or([0.; 3], |j| bodies[j].ang_vel);
+        let reference = bound.map_or_else(|| self.frame.support_velocity(), |j| bodies[j].ang_vel);
         let relative = sub3(body.ang_vel, reference);
         let from = mul_mat(&body.rot, &self.rotation);
         let goal = if self.frame.has_reference() {
