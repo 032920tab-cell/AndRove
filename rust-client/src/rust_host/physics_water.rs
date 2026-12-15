@@ -48,25 +48,56 @@ pub(super) fn immersion(
     let sphere = shape == 0 && half[0] == half[1] && half[1] == half[2];
     let mut wet = water::sample_bounds(ctx, terrain, bounds.min, bounds.max, sensor,
         sphere.then_some((pos, half[0])));
-    if sensor || wet.fraction <= 0. { return wet; }
-    if shape == 1 && (wet.fraction >= 1. || flat_surface(&wet, pos, ext[1]))
-        && geometry::assembly_inertia::is_mesh(ctx, id)
-        && wedge::mesh(ctx, id, &mut wet, pos, rot, half, ext[1]).is_some()
-    {
+    if sensor || wet.fraction <= 0. || sphere { return wet; }
+    if wet.fraction >= 1. || flat_surface(&wet, pos, ext[1]) {
+        plane_cut(ctx, id, shape, &mut wet, pos, rot, half, ext[1]);
         return wet;
     }
-    if matches!(shape, 3 | 4) {
-        if wet.fraction >= 1. || flat_surface(&wet, pos, ext[1]) {
-            wedge::apply(&mut wet, shape, pos, rot, half, ext[1]);
+    // A slab against any bounding face has the extremal first moment
+    // along its normal. Transform just that axis to the waterline solver's Y.
+    for axis in [0, 2, 1] {
+        let offset = wet.center[axis] - pos[axis];
+        let distance = ext[axis] * (1. - wet.fraction);
+        if (offset.abs() - distance).abs() > ext[axis] * 1e-8 { continue; }
+        let sign = -offset.signum();
+        let mut basis = *rot;
+        for j in 0..3 {
+            basis.swap(3 + j, 3 * axis + j);
+            basis[3 + j] *= sign;
         }
-    } else if shape <= 2 && flat_surface(&wet, pos, ext[1]) {
-        if shape == 1 {
-            box_cap(&mut wet, pos, rot, half, ext[1]);
-        } else if shape == 2 {
-            cylinder_cap(&mut wet, pos, rot, half, ext[1]);
-        }
+        let mut origin = pos;
+        origin.swap(axis, 1);
+        origin[1] *= sign;
+        wet.center.swap(axis, 1);
+        wet.center[1] *= sign;
+        plane_cut(ctx, id, shape, &mut wet, origin, &basis, half, ext[axis]);
+        wet.center[1] *= sign;
+        wet.center.swap(axis, 1);
+        // Sliding vertically along a bank doesn't change the displaced volume.
+        // A lower water boundary has no positive restoring stiffness either.
+        wet.gradient = 0.;
+        break;
     }
     wet
+}
+
+fn plane_cut(
+    ctx: &world::WorldRef, id: &str, shape: u8, wet: &mut water::Immersion,
+    pos: [f64; 3], rot: &[f64; 9], half: [f64; 3], extent: f64,
+) {
+    if shape == 1 && geometry::assembly_inertia::is_mesh(ctx, id)
+        && wedge::mesh(ctx, id, wet, pos, rot, half, extent).is_some() {
+        return;
+    }
+    if matches!(shape, 3 | 4) {
+        wedge::apply(wet, shape, pos, rot, half, extent);
+    } else if wet.fraction < 1. {
+        if shape == 1 {
+            box_cap(wet, pos, rot, half, extent);
+        } else if shape == 2 {
+            cylinder_cap(wet, pos, rot, half, extent);
+        }
+    }
 }
 
 pub(super) fn probe_part(ctx: &world::WorldRef, terrain: &str, id: &str, sensor: bool) -> Option<water::Immersion> {

@@ -66,6 +66,12 @@ fn closed_mesh_waterline_tracks_rotation_and_center_of_lift() {
         near(s.BuoyancyTorque.X,-weight/32,.01)
         mesh.CFrame=cf(0,40,0)*CFrame.Angles(0,0,math.pi)
         near(s.BuoyancyForce.Y,weight/8,.01)
+        mesh.CFrame=cf(16,24,0)
+        near(s.BuoyancyForce.Y,weight*7/8,.01)
+        near(s.BuoyancyTorque.Z,-3*weight/32,.01)
+        mesh.CFrame=cf(-16,24,0)
+        near(s.BuoyancyForce.Y,weight/8,.01)
+        near(s.BuoyancyTorque.Z,3*weight/32,.01)
         mesh.CFrame=cf(0,24,0)
         near(s.BuoyancyTorque.Magnitude,0,.01)
         workspace:StepPhysics(.1,{mesh})
@@ -98,6 +104,35 @@ fn fluid_sensor_uses_the_solver_displacement_and_center() {
             near(s.BuoyancyTorque.Magnitude, 0, .01)
             p:Destroy()
         end
+    "#)
+}
+
+#[test]
+fn cylinder_and_wedge_bank_lift_follow_each_shore_normal() {
+    run(r#"
+        fill()
+        local p=part(0,24,1)
+        local sensor=Instance.new("FluidForceSensor",p)
+        local function check(axis, rotation, fraction, offset)
+            p.CFrame=cf(v(0,24,0)+axis*16.5)*rotation
+            local lift=p.Mass*workspace.Gravity*fraction
+            near(sensor.BuoyancyForce.Y,lift,.01)
+            local expected=(-axis*offset):Cross(v(0,lift,0))
+            near((sensor.BuoyancyTorque-expected).Magnitude,0,.02)
+        end
+        for _,axis in {v(1,0,0),v(-1,0,0),v(0,0,1),v(0,0,-1)} do
+            local r=CFrame.fromMatrix(Vector3.zero,axis:Cross(Vector3.yAxis),axis)
+            p.Shape=Enum.PartType.Cylinder
+            local f=1/3-math.sqrt(3)/(4*math.pi)
+            check(axis,r,f,math.sqrt(3)/(4*math.pi*f))
+            p.Shape=Enum.PartType.Wedge
+            -- The wet trapezoid is the bottom quarter of the prism.
+            check(axis,r,7/16,3/7)
+        end
+        p.Shape=Enum.PartType.Cylinder
+        p.CFrame=cf(0,7.5,0)
+        near(sensor.BuoyancyForce.Y,p.Mass*workspace.Gravity*(1/3-math.sqrt(3)/(4*math.pi)),.01)
+        near(sensor.BuoyancyTorque.Magnitude,0,.01)
     "#)
 }
 
