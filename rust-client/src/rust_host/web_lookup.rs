@@ -154,6 +154,16 @@ struct State {
 
 type StateRef = Rc<RefCell<State>>;
 
+impl State {
+    fn detach(&mut self, request: &Request) {
+        if let Some(slot) = self.in_flight.remove(request) {
+            if slot.get().is_none() {
+                self.detached.push(Arc::downgrade(&slot));
+            }
+        }
+    }
+}
+
 fn state(lua: &Lua) -> StateRef {
     if let Some(state) = lua.app_data_ref::<StateRef>() {
         return state.clone();
@@ -244,8 +254,13 @@ fn begin(lua: &Lua, start: Start, can_wait: bool, revision: LookupRevision) -> m
     // A canceled coroutine won't poll again. Don't let it hold a completed
     // response or prevent new requests indefinitely.
     let now = Instant::now();
-    s.waiting.retain(|_, p| p.deadline > now);
+    // Allow a resumed caller to observe its own timeout even if another
+    // script starts a lookup earlier in the same scheduler frame.
+    s.waiting.retain(|_, p| p.deadline + REQUEST_DEADLINE > now);
     s.in_flight.retain(|_, slot| slot.get().is_none() || Arc::strong_count(slot) > 1);
+    if s.waiting.len() >= 256 {
+        s.waiting.retain(|_, p| p.deadline > now);
+    }
     if s.waiting.len() >= 256 {
         return Err(err("too many pending web queries"));
     }
@@ -282,7 +297,8 @@ fn poll(lua: &Lua, token: u64, revision: LookupRevision) -> mlua::Result<MultiVa
     let Some(p) = state.borrow().waiting.get(&token).cloned() else {
         return Err(err("unknown web request"));
     };
-    let result = match p.slot.get() {
+    let reply = p.slot.get();
+    let result = match reply {
         Some(result) => result.as_ref().map_err(|msg| err(msg.clone())),
         None if Instant::now() > p.deadline => Err(err("Roblox did not answer in time")),
         None => {
@@ -305,9 +321,15 @@ fn poll(lua: &Lua, token: u64, revision: LookupRevision) -> mlua::Result<MultiVa
         // Late joiners still own their slot. A retry after a failure may have
         // already installed a different slot for the same request.
         if s.in_flight.get(&p.request).is_some_and(|slot| Arc::ptr_eq(slot, &p.slot)) {
-            s.in_flight.remove(&p.request);
-            if let Ok(row) = &result {
-                s.cache.insert(p.request.clone(), Arc::clone(row));
+            if let Some(reply) = reply {
+                s.in_flight.remove(&p.request);
+                if let Ok(row) = reply {
+                    s.cache.insert(p.request.clone(), Arc::clone(row));
+                }
+            } else if !s.waiting.values().any(|other| Arc::ptr_eq(&other.slot, &p.slot)) {
+                // A deadline belongs to one waiter, not the public fetch.
+                // A retry may start fresh, but the old worker still counts.
+                s.detach(&p.request);
             }
         }
     }
@@ -316,6 +338,65 @@ fn poll(lua: &Lua, token: u64, revision: LookupRevision) -> mlua::Result<MultiVa
 
 #[derive(Debug)]
 struct AwaitingReply;
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    fn start(request: &Request) -> Start {
+        Start::Fetch(request.clone(), Rc::new(|_, data| {
+            Ok(values(vec![Value::Boolean(data? == &Json::Bool(true))]))
+        }))
+    }
+
+    #[test]
+    fn timed_out_workers_still_count_until_they_finish() -> mlua::Result<()> {
+        let lua = Lua::new();
+        let state = state(&lua);
+        let mut workers = Vec::new();
+        for i in 0..MAX_IN_FLIGHT {
+            let request = avatar_request(i as i64 + 1);
+            let slot = Arc::new(OnceLock::new());
+            state.borrow_mut().in_flight.insert(request.clone(), slot.clone());
+            workers.push(slot);
+            begin(&lua, start(&request), true, (0,0))?;
+            let token = i as u64 + 1;
+            Rc::get_mut(state.borrow_mut().waiting.get_mut(&token).unwrap()).unwrap().deadline =
+                Instant::now() - Duration::from_secs(1);
+            poll(&lua, token, (0,0))?;
+        }
+        let retry = avatar_request(1);
+        assert!(begin(&lua, start(&retry), true, (0,0)).is_err());
+        workers[0].set(Ok(Arc::new(Json::Null))).unwrap();
+        begin(&lua, start(&retry), true, (0,0))?;
+        assert_eq!(state.borrow().detached.len(), MAX_IN_FLIGHT - 1);
+        Ok(())
+    }
+
+    #[test]
+    fn timeout_leaves_shared_reply_joinable_and_cacheable() -> mlua::Result<()> {
+        let lua = Lua::new();
+        let state = state(&lua);
+        let request = avatar_request(12);
+        let slot = Arc::new(OnceLock::new());
+        state.borrow_mut().in_flight.insert(request.clone(), slot.clone());
+        begin(&lua, start(&request), true, (0,0))?;
+        begin(&lua, start(&request), true, (0,0))?;
+        Rc::get_mut(state.borrow_mut().waiting.get_mut(&1).unwrap()).unwrap().deadline =
+            Instant::now() - Duration::from_secs(1);
+        begin(&lua, start(&request), true, (0,0))?;
+        let timeout = poll(&lua, 1, (0,0))?;
+        assert_eq!(timeout[0].as_string().unwrap().to_str()?, "err");
+        assert!(state.borrow().in_flight.contains_key(&request));
+        begin(&lua, start(&request), true, (0,0))?;
+        slot.set(Ok(Arc::new(Json::Bool(true)))).unwrap();
+        for token in [2,3,4] {
+            assert_eq!(poll(&lua, token, (0,0))?[1], Value::Boolean(true));
+        }
+        assert!(state.borrow().cache.get(&request).is_some());
+        Ok(())
+    }
+}
 impl std::fmt::Display for AwaitingReply {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("awaiting public reply")
@@ -455,11 +536,7 @@ pub(super) fn clear_appearance(lua: &Lua, user: i64) {
         s.cache.remove(&request);
         // Existing waiters own the old slot. Removing its key prevents
         // new joins and poll's pointer check keeps stale replies out.
-        if let Some(slot) = s.in_flight.remove(&request) {
-            if slot.get().is_none() {
-                s.detached.push(Arc::downgrade(&slot));
-            }
-        }
+        s.detach(&request);
     }
 }
 
