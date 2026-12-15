@@ -4782,6 +4782,46 @@ fn opposing_legacy_velocity_drives_cancel_in_either_order() {
 }
 
 #[test]
+fn stiff_position_damping_preserves_free_motion_on_oblique_lines_and_planes() {
+    run(r#"
+        local s = Instance.new("BodyPosition",p)
+        s.P,s.D = 0,100000
+        s.MaxForce = v(500000,0,0)
+        local m = linear()
+        m.LineDirection = v(1,1,0).Unit
+        m.PrimaryTangentAxis = m.LineDirection
+        m.SecondaryTangentAxis = Vector3.zAxis
+        m.LineVelocity = math.sqrt(2)
+        m.PlaneVelocity = Vector2.new(math.sqrt(2),-2)
+        for _,plane in {false,true} do
+            m.VelocityConstraintMode = if plane then Enum.VelocityConstraintMode.Plane else Enum.VelocityConstraintMode.Line
+            p.AssemblyLinearVelocity = v(0,0,3)
+            step()
+            -- The motor pushes equally along x and y. Only x is damped.
+            local x = 960/(100000+960)
+            local force = (2-x)*480
+            near(p.AssemblyLinearVelocity,v(x,2-x,plane and -2 or 3))
+            near(s:GetLastForce(),v(-100000*x,0,0))
+            near(m:GetDebugAppliedForce(0),v(force,force,plane and -2400 or 0))
+        end
+        s.MaxForce = v(500000,500000,0)
+        p.AssemblyLinearVelocity = v(0,0,3)
+        step()
+        near(p.AssemblyLinearVelocity,v(1,1,-2))
+        near(s:GetLastForce()/1000,v(-100,-100,0))
+        near(m:GetDebugAppliedForce(0)/1000,v(100.48,100.48,-2.4))
+        -- A capped x damper can no longer balance the full diagonal
+        -- load. The unconstrained normal must be allowed to drift.
+        s.MaxForce = v(480,0,0)
+        p.AssemblyLinearVelocity = v(0,0,3)
+        step()
+        near(p.AssemblyLinearVelocity,v(.5,1.5,-2))
+        near(s:GetLastForce(),v(-480,0,0))
+        near(m:GetDebugAppliedForce(0),v(720,720,-2400))
+    "#);
+}
+
+#[test]
 fn stiff_position_damping_balances_drives_with_and_without_force_limits() {
     run(r#"
         for _,reverse in {true,false} do

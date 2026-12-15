@@ -567,7 +567,7 @@ impl Coupled {
                 degree[i].legacy_spin + 1 == n && bodies[i].movers[k].frame().is_some()
             } else {
                 degree[i].count[1] == 0 && degree[i].servos + 1 == n
-                    && matches!(&bodies[i].movers[k], MoverSpec::LinearVelocity(d) if d.dimensions == 3)
+                    && matches!(&bodies[i].movers[k], MoverSpec::LinearVelocity(_))
             };
             if isolated && !mixed && reference.is_none() {
                 let start = group.rows.partition_point(|row| row.body < i);
@@ -733,6 +733,68 @@ impl Coupled {
         }
     }
 
+    // Solve the free directions of a line or plane drive. The force
+    // required to impose a full velocity must vanish on those directions.
+    // Within each servo's limits the derivative is mass + h * damping;
+    // saturated axes contribute a constant impulse instead.
+    fn partial_speed(
+        body: &SimulatedAssembly,
+        rows: &[Row],
+        drive: &Drive,
+        basis: &[f64; 9],
+        h: f64,
+    ) -> [f64; 3] {
+        let local = transpose_mat(basis);
+        let reference = drive.frame.support_velocity();
+        let mut speed = body.lin_vel;
+        for _ in 0..8 {
+            let mut mass = [body.mass; 3];
+            let mut rhs = scale3(body.lin_vel, body.mass);
+            for row in rows {
+                if let MoverSpec::BodyPosition(s) = &body.movers[row.mover] {
+                    let impulse = s.at_speed(body, speed, h);
+                    let damping = h * (s.d + s.p * h);
+                    for i in 0..3 {
+                        let slope = if impulse[i].abs() < s.limits[i] * h {
+                            damping
+                        } else {
+                            0.
+                        };
+                        mass[i] += slope;
+                        rhs[i] += impulse[i] + slope * speed[i];
+                    }
+                }
+            }
+            let free = std::array::from_fn(|i| rhs[i] / mass[i]);
+            let current = mul_mat_vec(&local, sub3(free, reference));
+            let mut error = sub3(drive.target, current);
+            let mut response = [[0.; 3]; 3];
+            for i in 0..3 {
+                if i >= drive.dimensions {
+                    response[i][i] = 1.;
+                    error[i] = 0.;
+                    continue;
+                }
+                for j in 0..drive.dimensions {
+                    for k in 0..3 {
+                        response[i][j] += basis[3 * k + i] * basis[3 * k + j] / mass[k];
+                    }
+                }
+            }
+            let Ok(load) = geometry::assembly_inertia::solve(response, error) else {
+                break;
+            };
+            let world = mul_mat_vec(basis, load);
+            let next = std::array::from_fn(|i| free[i] + world[i] / mass[i]);
+            let change = sub3(next, speed);
+            speed = next;
+            if dot3(change, change) < 1e-22 {
+                break;
+            }
+        }
+        speed
+    }
+
     // Start stiff position servos at the commanded speed. Starting from
     // zero impulse can spend the entire iteration budget rebuilding two
     // large opposing loads even when the net acceleration is tiny.
@@ -740,14 +802,25 @@ impl Coupled {
         for range in &self.isolated {
             let rows = &mut self.rows[range.clone()];
             let body = &mut bodies[rows[0].body];
-            let Some((index, drive)) = rows.iter().enumerate().find_map(|(i, row)| {
-                match &body.movers[row.mover] {
-                    MoverSpec::LinearVelocity(d) => Some((i, d)),
-                    _ => None,
-                }
-            }) else { continue };
+            let Some((index, drive)) =
+                rows.iter()
+                    .enumerate()
+                    .find_map(|(i, row)| match &body.movers[row.mover] {
+                        MoverSpec::LinearVelocity(d) => Some((i, d)),
+                        _ => None,
+                    })
+            else {
+                continue;
+            };
             let basis = rows[index].basis;
-            let target = add3(mul_mat_vec(&basis, drive.target), drive.frame.support_velocity());
+            let target = if drive.dimensions < 3 {
+                Self::partial_speed(body, rows, drive, &basis, h)
+            } else {
+                add3(
+                    mul_mat_vec(&basis, drive.target),
+                    drive.frame.support_velocity(),
+                )
+            };
             let mut required = scale3(sub3(target, body.lin_vel), body.mass);
             for row in rows.iter_mut() {
                 if let MoverSpec::BodyPosition(s) = &body.movers[row.mover] {
@@ -755,16 +828,17 @@ impl Coupled {
                     required = sub3(required, row.impulse);
                 }
             }
-            let limited = match drive.limit {
-                Limit::Magnitude(max) => align::cap(required, max * h),
-                Limit::Axes(limits) => {
-                    let local = mul_mat_vec(&transpose_mat(&basis), required);
-                    let bounded = std::array::from_fn(|i| {
-                        local[i].clamp(-limits[i] * h, limits[i] * h)
-                    });
-                    mul_mat_vec(&basis, bounded)
-                }
-            };
+            let mut local = mul_mat_vec(&transpose_mat(&basis), required);
+            local[drive.dimensions..].fill(0.);
+            let limited = mul_mat_vec(
+                &basis,
+                match drive.limit {
+                    Limit::Magnitude(max) => align::cap(local, max * h),
+                    Limit::Axes(limits) => {
+                        std::array::from_fn(|i| local[i].clamp(-limits[i] * h, limits[i] * h))
+                    }
+                },
+            );
             // Retain the balanced load on unconstrained axes. Only the
             // missing impulse changes the velocity from its target.
             body.lin_vel = add3(target, scale3(sub3(limited, required), 1. / body.mass));
