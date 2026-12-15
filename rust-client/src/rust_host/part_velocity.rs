@@ -486,6 +486,8 @@ pub(crate) struct SplitMotion {
     angular: [f64; 3],
 }
 
+struct RigEdit(String);
+
 impl SplitMotion {
     // Appearance edits temporarily split and rejoin the same moving character.
     // Do not treat a newly installed body part as a stationary incoming body.
@@ -495,6 +497,11 @@ impl SplitMotion {
         humanoid: &str,
         edit: impl FnOnce() -> mlua::Result<()>,
     ) -> mlua::Result<()> {
+        // An appearance update can issue several AddAccessory calls. Sample
+        // before the first removal and restore only after the final weld.
+        if lua.app_data_ref::<RigEdit>().is_some_and(|scope| scope.0 == humanoid) {
+            return edit();
+        }
         let root_part = || world::get_property(ctx, humanoid, "RootPart")
             .ok().and_then(|v| world::ref_id(&v));
         let before = root_part().and_then(|id| {
@@ -505,7 +512,13 @@ impl SplitMotion {
             }
             Some((motion, model))
         });
-        edit()?;
+        let previous = lua.set_app_data(RigEdit(humanoid.to_owned()));
+        let result = edit();
+        lua.remove_app_data::<RigEdit>();
+        if let Some(previous) = previous {
+            lua.set_app_data(previous);
+        }
+        result?;
         let Some((motion, model)) = before else { return Ok(()) };
         let Some(id) = root_part() else { return Ok(()) };
         let Ok(members) = mass_assembly_members(ctx, &id) else { return Ok(()) };

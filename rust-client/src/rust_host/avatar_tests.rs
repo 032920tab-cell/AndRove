@@ -261,6 +261,61 @@ fn emote_starts_only_after_asset_completion_and_unknown_names_fail() {
 }
 
 #[test]
+fn moving_character_keeps_point_velocity_when_equipping_accessories() {
+    let (lua, _ctx, _queue) = setup();
+    lua.load(r#"
+        local rig=players:CreateHumanoidModelFromDescriptionAsync(d,Enum.HumanoidRigType.R15)
+        rig.Parent=workspace
+        local h,root=rig.Humanoid,rig.HumanoidRootPart
+        local hat=Instance.new("Accessory")
+        local handle=Instance.new("Part",hat)
+        handle.Name="Handle"
+        handle.Size=Vector3.new(2,2,2)
+        handle.Massless=false
+        local pin=Instance.new("Attachment",handle)
+        pin.Name="HatAttachment"
+        pin.Position=Vector3.new(-2,0,0)
+        root.AssemblyLinearVelocity=Vector3.new(6,2,1)
+        root.AssemblyAngularVelocity=Vector3.new(0,0,2)
+        local point=root.Position
+        local v=root:GetVelocityAtPosition(point)
+        local function check(p,stage)
+            assert((p.AssemblyAngularVelocity-Vector3.new(0,0,2)).Magnitude<0.001,
+                stage.." spin "..tostring(p.AssemblyAngularVelocity))
+            assert((p:GetVelocityAtPosition(point)-v).Magnitude<0.001,
+                stage.." drift "..tostring(p:GetVelocityAtPosition(point)))
+        end
+        local center=root.AssemblyCenterOfMass
+        h:AddAccessory(hat)
+        assert((root.AssemblyCenterOfMass-center).Magnitude>0.01)
+        check(root,"equip")
+        check(handle,"handle")
+        h:RemoveAccessories()
+        check(root,"remove")
+        handle.AssemblyLinearVelocity=Vector3.new(-10,0,0)
+        h:AddAccessory(hat)
+        check(root,"reequip")
+        check(handle,"reattached")
+        h:RemoveAccessories()
+        local desc=Instance.new("AccessoryDescription",d)
+        desc.Instance=hat
+        desc.AccessoryType=Enum.AccessoryType.Hat
+        local second=desc:Clone()
+        second.Instance=hat:Clone()
+        second.Instance.Handle.HatAttachment.Position=Vector3.new(0,0,3)
+        second.Parent=d
+        h:ApplyDescriptionAsync(d)
+        check(root,"appearance")
+        assert(#h:GetAccessories()==2)
+        for _,item in h:GetAccessories() do check(item.Handle,"clone") end
+        desc:Destroy()
+        second:Destroy()
+        h:ApplyDescriptionResetAsync(d)
+        check(root,"reset")
+    "#).exec().unwrap();
+}
+
+#[test]
 fn attached_local_accessories_are_cloned_and_removed() {
     let (lua, _ctx, _) = setup();
     lua.load(

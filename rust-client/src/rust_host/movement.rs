@@ -1940,11 +1940,14 @@ fn humanoid_remove_accessories(
     let Some(character) = ctx.borrow().nodes.live_parent(id) else {
         return Ok(MultiValue::new());
     };
-    for child in world::children(ctx, &character) {
-        if ctx.borrow().nodes.is_live(&child) && world::is_a(ctx, &child, "Accoutrement") {
-            world::set_property(lua, ctx, &child, "Parent", Json::Null)?;
+    super::geometry::SplitMotion::during_rig_edit(lua, ctx, id, || {
+        for child in world::children(ctx, &character) {
+            if ctx.borrow().nodes.is_live(&child) && world::is_a(ctx, &child, "Accoutrement") {
+                world::set_property(lua, ctx, &child, "Parent", Json::Null)?;
+            }
         }
-    }
+        Ok(())
+    })?;
     Ok(MultiValue::new())
 }
 
@@ -1980,10 +1983,12 @@ fn humanoid_add_accessory(
     let Some(character) = ctx.borrow().nodes.live_parent(id) else {
         return Ok(MultiValue::new());
     };
-    if ctx.borrow().nodes.live_parent(&acc_id).as_deref() != Some(character.as_str()) {
-        world::set_property(lua, ctx, &acc_id, "Parent", json!({"$ref": character}))?;
-    }
-    humanoid_rig::attach_accessory(lua, ctx, &character, &acc_id)?;
+    super::geometry::SplitMotion::during_rig_edit(lua, ctx, id, || {
+        if ctx.borrow().nodes.live_parent(&acc_id).as_deref() != Some(character.as_str()) {
+            world::set_property(lua, ctx, &acc_id, "Parent", json!({"$ref": character}))?;
+        }
+        humanoid_rig::attach_accessory(lua, ctx, &character, &acc_id)
+    })?;
     Ok(MultiValue::new())
 }
 

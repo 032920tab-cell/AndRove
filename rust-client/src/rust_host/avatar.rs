@@ -155,9 +155,8 @@ fn load(lua: &Lua, ctx: &WorldRef) -> mlua::Result<mlua::Table> {
     })?;
     let replace_parts = lua.create_function(
         move |lua,
-              (apply, model, h, plan, creating, reset): (
+              (apply, h, plan, creating, reset): (
             Function,
-            Value,
             Value,
             Value,
             bool,
@@ -168,7 +167,7 @@ fn load(lua: &Lua, ctx: &WorldRef) -> mlua::Result<mlua::Table> {
                 .ok_or_else(|| mlua::Error::runtime("invalid Humanoid"))?;
             super::humanoid_health::rebuilding(lua, &id, || {
                 super::geometry::SplitMotion::during_rig_edit(lua, &ctx, &id, || {
-                    apply.call::<()>((model, h, plan, creating, reset))
+                    apply.call::<()>((h, plan, creating, reset))
                 })
             })
         },

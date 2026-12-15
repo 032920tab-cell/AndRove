@@ -390,11 +390,7 @@ local function apply(h,plan,creating,reset)
         end
     end
     for _,item in plan.items do item.Parent=model end
-    if creating then
-        rigParts(model,h,plan,creating,reset)
-    else
-        replaceParts(rigParts,model,h,plan,creating,reset)
-    end
+    rigParts(model,h,plan,creating,reset)
     if previous then
         for _,item in model.Head:GetChildren() do
             if item:IsA("Decal") and accessoryOwner(item,previous,false) then item:Destroy() end
@@ -439,7 +435,7 @@ local function build(players,d,rig,verify)
     local model=Instance.new("Model")
     local h=create("Humanoid","Humanoid",model)
     h.RigType=rig
-    local success,problem=pcall(apply,h,plan,true,true)
+    local success,problem=pcall(replaceParts,apply,h,plan,true,true)
     if not success then model:Destroy();snapshot:Destroy();error(problem,2) end
     return model
 end
@@ -454,7 +450,7 @@ local function change(reset)
         local snapshot=copyDescription(d)
         local ok,plan=pcall(prepare,snapshot,h.RigType)
         if not ok then snapshot:Destroy();error(plan,2) end
-        local success,problem=pcall(apply,h,plan,false,reset)
+        local success,problem=pcall(replaceParts,apply,h,plan,false,reset)
         if not success then snapshot:Destroy();error(problem,2) end
         finished(h,d)
     end
