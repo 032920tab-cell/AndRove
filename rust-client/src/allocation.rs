@@ -161,7 +161,7 @@ impl HttpTransport for UreqTransport {
 /// included in Debug output; callers should construct it from a secret store.
 pub struct RobloxSession {
     cookie: Secret,
-    csrf: HashMap<String, Secret>,
+    csrf: std::sync::Mutex<HashMap<String, Secret>>,
     transport: Box<dyn HttpTransport>,
     /// The place this session plays: asset delivery checks a game's private
     /// assets (its own animations ...) against the place, like Roblox's client.
@@ -171,7 +171,7 @@ impl fmt::Debug for RobloxSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RobloxSession")
             .field("cookie", &"[REDACTED]")
-            .field("csrf_hosts", &self.csrf.len())
+            .field("csrf_hosts", &self.csrf.lock().map(|m| m.len()).unwrap_or_default())
             .finish_non_exhaustive()
     }
 }
@@ -207,7 +207,7 @@ impl RobloxSession {
         }
         Ok(Self {
             cookie: Secret(cookie.to_owned()),
-            csrf: HashMap::new(),
+            csrf: std::sync::Mutex::default(),
             transport,
             asset_place_id: None,
         })
@@ -265,7 +265,8 @@ impl RobloxSession {
         for (key, value) in extra {
             headers.push(((*key).to_owned(), value.clone()));
         }
-        if let Some(token) = self.csrf.get(host) {
+        let csrf = self.csrf.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(token) = csrf.get(host) {
             headers.push(("X-CSRF-TOKEN".into(), if redact { "[redacted]".into() } else { token.expose().to_owned() }));
         } else if redact && host == "apis.roblox.com" {
             headers.push(("X-CSRF-TOKEN".into(), "[redacted: taken from Roblox's 403 answer to the first try]".into()));
@@ -294,6 +295,15 @@ impl RobloxSession {
         payload: Option<&Value>,
         csrf_retry: bool,
         extra: &[(&str, String)],
+    ) -> Result<HttpReply, SessionError> {
+        self.send_request(host, path, method, payload, csrf_retry, extra)
+    }
+
+    // The asset backend serializes delivery POSTs, but read-only badge
+    // calls need not wait for them. Never hold the token lock over I/O.
+    pub(crate) fn send_request(
+        &self, host: &str, path: &str, method: &str, payload: Option<&Value>,
+        csrf_retry: bool, extra: &[(&str, String)],
     ) -> Result<HttpReply, SessionError> {
         if extra.iter().any(|(key, value)| {
             !key.starts_with("Roblox-") || value.is_empty() || value.len() > 256 || !value.bytes().all(|b| (33..=126).contains(&b))
@@ -333,7 +343,8 @@ impl RobloxSession {
             }
             if wire.status == 403 && attempt == 0 && csrf_retry && !wire.challenge {
                 if let Some(token) = wire.csrf.as_ref().filter(|v| valid_csrf_token(v)) {
-                    self.csrf.insert(host.to_owned(), Secret(token.clone()));
+                    self.csrf.lock().unwrap_or_else(|e| e.into_inner())
+                        .insert(host.to_owned(), Secret(token.clone()));
                     continue;
                 }
             }

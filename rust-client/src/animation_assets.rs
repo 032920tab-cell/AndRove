@@ -166,7 +166,8 @@ pub fn default_backend() -> std::sync::Arc<dyn AnimationBackend> {
 
 pub struct AnimationAssetBackend {
     content_root: Option<PathBuf>,
-    account: Option<Mutex<RobloxSession>>,
+    account: Option<RobloxSession>,
+    delivery: Mutex<()>,
     cdn: ureq::Agent,
 }
 impl AnimationAssetBackend {
@@ -177,8 +178,8 @@ impl AnimationAssetBackend {
         { return Err(()); }
         let ids = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
         let path = format!("/v1/users/{user}/badges/awarded-dates?badgeIds={ids}");
-        let reply = self.account.as_ref().ok_or(())?.lock().map_err(|_| ())?
-            .request("badges.roblox.com", &path, "GET", None, false).map_err(|_| ())?;
+        let reply = self.account.as_ref().ok_or(())?
+            .send_request("badges.roblox.com", &path, "GET", None, false, &[]).map_err(|_| ())?;
         if reply.challenge_present || reply.http_status != 200 { return Err(()); }
         reply.data.ok_or(())
     }
@@ -194,7 +195,8 @@ impl AnimationAssetBackend {
             content_root: content_root
                 .and_then(|p| fs::canonicalize(p).ok())
                 .filter(|p| p.is_dir()),
-            account: account.map(Mutex::new),
+            account,
+            delivery: Mutex::new(()),
             cdn: ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(12))
                 .redirects(0)
@@ -262,17 +264,17 @@ impl AnimationAssetBackend {
         let mut wait = Duration::from_millis(500);
         let mut attempt = 0;
         let response = loop {
-            let response = account
-                .lock()
-                .map_err(|_| AssetError::DeliveryFailed)?
-                .request(
+            let guard = self.delivery.lock().map_err(|_| AssetError::DeliveryFailed)?;
+            let response = account.send_request(
                     "assetdelivery.roblox.com",
                     "/v1/assets/batch",
                     "POST",
                     Some(&body),
                     true,
+                    &[],
                 )
                 .map_err(|_| AssetError::DeliveryFailed)?;
+            drop(guard);
             let retry = response.http_status == 429 || (500..600).contains(&response.http_status);
             if !retry || attempt >= 5 {
                 break response;

@@ -1,5 +1,23 @@
 use super::*;
 
+#[cfg(feature = "rust-host")]
+#[test]
+fn badge_reads_do_not_queue_behind_asset_delivery() {
+    let (session, _) = crate::allocation::scripted_session(vec![(200, r#"{"data":[]}"#.into())]);
+    let assets = AnimationAssetBackend::authenticated(None, session);
+    std::thread::scope(|scope| {
+        let guard = assets.delivery.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let backend = &assets;
+        scope.spawn(move || {
+            let _ = tx.send(backend.badge_awards(19, &[7]));
+        });
+        let response = rx.recv_timeout(Duration::from_secs(2));
+        drop(guard);
+        assert_eq!(response.unwrap().unwrap(), json!({"data":[]}));
+    });
+}
+
 #[test]
 fn references_normalize_only_roblox_asset_ids() {
     for reference in [

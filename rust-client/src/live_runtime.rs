@@ -64,6 +64,16 @@ pub struct RuntimeConfig {
     pub(crate) dashboard: Option<crate::dashboard::DashboardControl>,
 }
 impl RuntimeConfig {
+    fn create_vm(&self, snapshot: Value, view: Option<&SharedProjectedWorldView>) -> Result<Runtime, String> {
+        let mut vm = Runtime::with_animation_backend(snapshot, self.memory,
+            self.animation_backend.clone().unwrap_or_else(crate::animation_assets::default_backend), view)?;
+        #[cfg(feature = "rust-host")]
+        if let Some(reader) = &self.awards {
+            vm.set_badge_award_reader(Some(reader.clone()))?;
+        }
+        Ok(vm)
+    }
+
     #[cfg(test)]
     pub(crate) fn owned_fixture(source: &str) -> Self {
         Self {
@@ -2586,7 +2596,7 @@ fn deliver_physics_feedback(
 
 fn vm_loop(
     queue: &Mailbox,
-    config: RuntimeConfig,
+    mut config: RuntimeConfig,
     integrity: &Arc<Mutex<Option<SessionIntegrityObserver>>>,
     remote_client_replies: &Arc<Mutex<Vec<Value>>>,
     remote_server_events: &Arc<Mutex<Vec<Value>>>,
@@ -2602,7 +2612,7 @@ fn vm_loop(
     const VM_SLICE_MS: u32 = 50;
     let mut dashboard = config.dashboard.clone().map(crate::dashboard::DashboardPump::new);
     let source_hash = format!("{:x}", Sha256::digest(config.source.as_bytes()));
-    let mut source = Some(config.source);
+    let mut source = Some(std::mem::take(&mut config.source));
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut script_catalog = crate::script_catalog::Catalog::new(root, config.pinned_session_code);
     let mut vm = None::<Runtime>;
@@ -2761,13 +2771,9 @@ fn vm_loop(
                     milestones.mark("vm_initial_replication_complete");
                 }
                 let stage = Instant::now();
-                vm = Some(Runtime::with_animation_backend(snapshot, config.memory,
-                    config.animation_backend.clone().unwrap_or_else(crate::animation_assets::default_backend), view.as_ref())?);
+                vm = Some(config.create_vm(snapshot, view.as_ref())?);
                 #[cfg(feature = "rust-host")]
                 if let Some(vm) = vm.as_mut() {
-                    if let Some(reader) = &config.awards {
-                        vm.set_badge_award_reader(Some(reader.clone()))?;
-                    }
                     vm.with_host_world(|lua, _| {
                         lua.set_app_data(queue.streams.clone());
                         Ok(())
@@ -3072,6 +3078,51 @@ fn install_session_locale(snapshot: &mut Value, locale: String) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "rust-host")]
+    #[test]
+    fn session_badges_reach_luau_through_the_configured_transport() {
+        use super::*;
+        let (session, log) = crate::allocation::scripted_web_session(vec![
+            (200, None, json!({"data":[{"badgeId":7,"awardedDate":"2020-01-01T00:00:00.125Z"}]}).to_string()),
+            (403, None, "{}".into()),
+        ]);
+        let assets = Arc::new(crate::animation_assets::AnimationAssetBackend::authenticated(None, session));
+        let config = RuntimeConfig::owned_fixture("").with_session_assets(19, assets);
+        let mut vm = config.create_vm(json!({
+            "version":1,"sequence":0,"initial_replication_complete":true,
+            "services":{"Players":"players","Workspace":"ws"},"local_player":"p",
+            "client_api":{"badges":{"19":{"9":123,"10":false}}},
+            "nodes":[
+                {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+                {"id":"players","class_name":"Players","name":"Players","parent":"game"},
+                {"id":"p","class_name":"Player","name":"Tester","parent":"players","properties":{"UserId":19}}
+            ]
+        }), None).unwrap();
+        let reply = vm.call(json!({"op":"execute","timeout_ms":1000,"source":r#"
+            local b=game:GetService("BadgeService")
+            local uid=game.Players.LocalPlayer.UserId
+            local rows=b:GetUserBadgesAsync(uid,{9,8,7,7,10})
+            local ok=pcall(b.UserHasBadgeAsync,b,uid,11)
+            return rows[1].BadgeId,rows[2].BadgeId,rows[2].AwardedDate.UnixTimestampMillis,ok
+        "#})).unwrap();
+        successful(&reply).unwrap();
+        let job = reply["job_id"].as_u64().unwrap();
+        let mut reply = vm.status(job).unwrap();
+        for _ in 0..100 {
+            if reply["completed"] == true { break; }
+            thread::sleep(Duration::from_millis(2));
+            vm.poll_with_budget(50).unwrap();
+            reply = vm.status(job).unwrap();
+        }
+        assert_eq!(reply["completed"], true);
+        assert_eq!(reply["values"], json!([9.,7.,1577836800125.,false]));
+        let calls = log.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].2, "/v1/users/19/badges/awarded-dates?badgeIds=7,8");
+        assert_eq!(calls[1].2, "/v1/users/19/badges/awarded-dates?badgeIds=11");
+    }
+
     #[cfg(feature = "rust-host")]
     #[test]
     fn session_badge_reader_is_bound_to_joined_user_and_read_only() {
