@@ -167,18 +167,13 @@ impl System {
         let mut active = vec![false; bodies.len()];
         for mc in joints {
             // Passive stops can react to each half of gravity. Motors and
-            // spring forces budget a whole step; a bouncing rope must see
-            // the incoming impact velocity only once, after the drift.
+            // spring forces budget a whole step.
             if !matches!(
                 mc.kind,
                 ConstraintKind::Plane
                     | ConstraintKind::Socket(_)
                     | ConstraintKind::Rod { .. }
-                    | ConstraintKind::Rope {
-                        winch: None,
-                        restitution: 0.,
-                        ..
-                    }
+                    | ConstraintKind::Rope { winch: None, .. }
                     | ConstraintKind::Spring {
                         limits_enabled: true,
                         stiffness: 0.,
@@ -231,11 +226,20 @@ impl System {
         bodies: &mut [SimulatedAssembly],
         readings: &mut loads::Readings,
         h: f64,
+        gravity: f64,
     ) {
         let net = &mut self.network;
         for &k in &net.planes {
             let group = &net.groups[k];
-            if balance(group, joints, bodies, &mut net.motion, &mut net.work, None) {
+            if balance(
+                group,
+                joints,
+                bodies,
+                &mut net.motion,
+                &mut net.work,
+                None,
+                0.5 * gravity * h,
+            ) {
                 for (&i, row) in group.iter().zip(&net.work) {
                     apply(
                         i,
@@ -273,6 +277,7 @@ impl System {
                 &mut net.motion,
                 &mut net.work,
                 Some(h),
+                0.,
             );
             for &i in group {
                 net.driven[i] = ok;
@@ -291,10 +296,19 @@ impl System {
         bodies: &mut [SimulatedAssembly],
         readings: &mut loads::Readings,
         h: f64,
+        gravity: f64,
     ) {
         let net = &mut self.network;
         for group in &net.groups {
-            if balance(group, joints, bodies, &mut net.motion, &mut net.work, None) {
+            if balance(
+                group,
+                joints,
+                bodies,
+                &mut net.motion,
+                &mut net.work,
+                None,
+                0.5 * gravity * h,
+            ) {
                 for (&i, row) in group.iter().zip(&net.work) {
                     apply(
                         i,
@@ -528,6 +542,7 @@ fn balance(
     motion: &mut [[V; 2]],
     work: &mut Vec<Trial>,
     drive: Option<f64>,
+    half_kick: f64,
 ) -> bool {
     work.clear();
     for &i in group {
@@ -571,8 +586,17 @@ fn balance(
                 gap = scale3(n, sign * (d - target));
                 let mut rate = dot3(speed, n);
                 if let ConstraintKind::Rope { restitution, .. } = joints[i].kind {
-                    if rate > BOUNCE_VELOCITY_THRESHOLD {
-                        rate *= 1. + restitution;
+                    // The gravity kick needs a support reaction, but it
+                    // isn't impact speed. Remove only the differential
+                    // kick (it cancels for two freely falling endpoints).
+                    let kick = |ep: &ConstraintEndpoint| {
+                        ep.body()
+                            .filter(|&id| bodies[id].split_gravity)
+                            .map_or(0., |_| half_kick)
+                    };
+                    let incoming = rate + n[1] * (kick(b) - kick(a));
+                    if rate > 0. && incoming > BOUNCE_VELOCITY_THRESHOLD {
+                        rate += incoming * restitution;
                     }
                 }
                 speed = scale3(n, rate);

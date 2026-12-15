@@ -4017,7 +4017,7 @@ fn run_simulation(
         }
         // Enforce the normal velocity at the initial lever arm before
         // drifting. The final projection uses the rotated plane instead.
-        pivots.project_planes(&mech_constraints, &mut assemblies, joint_loads, h);
+        pivots.project_planes(&mech_constraints, &mut assemblies, joint_loads, h, gravity);
         for &index in &plane_steps {
             let mc = &mech_constraints[index];
             loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
@@ -4094,7 +4094,7 @@ fn run_simulation(
             loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
                 |b| project_mechanical_constraint(mc, b));
         }
-        pivots.solve(&mech_constraints, &mut assemblies, joint_loads, h);
+        pivots.solve(&mech_constraints, &mut assemblies, joint_loads, h, gravity);
         physics_socket::settle(&mech_constraints, &linked_stops, &mut assemblies, joint_loads, h);
         // Use both solved poses, independent of assembly writeback order.
         for (walker, target, offset, previous) in &mut moving_goals {

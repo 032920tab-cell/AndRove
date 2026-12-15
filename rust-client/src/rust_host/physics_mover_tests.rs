@@ -3143,6 +3143,37 @@ fn socket_payload_turns_a_free_plane_about_the_projected_point() {
 }
 
 #[test]
+fn elastic_plane_tether_distinguishes_gravity_from_an_incoming_impact() {
+    run(r#"
+        workspace.Gravity=240
+        p.Anchored=true
+        a.CFrame=CFrame.fromMatrix(Vector3.zero,v(0,1,0),v(-1,0,0))
+        local q,b=body(0)
+        local guide=Instance.new("PlaneConstraint",workspace)
+        guide.Attachment0,guide.Attachment1=a,b
+        local r,c=body(0)
+        local rope=Instance.new("RopeConstraint",workspace)
+        rope.Length,rope.Restitution=4,.5
+        rope.Attachment0,rope.Attachment1=b,c
+        r.Position=p.Position-v(0,4,0)
+        step()
+        near(r.AssemblyLinearVelocity,Vector3.zero,"rest")
+        near(rope:GetDebugAppliedForce(1),v(0,1920,0),"rest tension")
+        workspace.Gravity=0
+        r.Position=p.Position-v(0,3.95,0)
+        r.AssemblyLinearVelocity=v(0,-10,0)
+        step()
+        near(r.AssemblyLinearVelocity,v(0,5,0),"catch after drift")
+        near(rope:GetDebugAppliedForce(1),v(0,7200,0),"single impact")
+        workspace.Gravity=240
+        step()
+        near(r.Position,p.Position-v(0,3.95,0),"free arc")
+        near(r.AssemblyLinearVelocity,v(0,1,0),"free speed")
+        near(rope:GetDebugAppliedForce(1),Vector3.zero,"released")
+    "#)
+}
+
+#[test]
 fn inclined_plane_carries_passive_distance_links_and_releases_slack() {
     run(r#"
         workspace.Gravity=60
@@ -3157,6 +3188,7 @@ fn inclined_plane_carries_passive_distance_links_and_releases_slack() {
             q.AssemblyLinearVelocity,r.AssemblyLinearVelocity=Vector3.zero,Vector3.zero
             local link=Instance.new(kind,workspace)
             link.Attachment0,link.Attachment1=c,b
+            if kind=="RopeConstraint" then link.Restitution=.5 end
             if kind=="SpringConstraint" then
                 link.Stiffness,link.Damping=0,0
                 link.LimitsEnabled,link.MaxLength=true,math.sqrt(18)
