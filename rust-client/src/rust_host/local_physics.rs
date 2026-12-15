@@ -3694,6 +3694,7 @@ fn run_simulation(
             solve_dynamic_collisions(
                 ctx, &mut assemblies, &mut contact_order, &no_collide,
                 &mut substep_contacts, &mut blocks,
+                Some(colliders),
             );
         }
         for (index, mc) in mech_constraints.iter().enumerate() {
@@ -4449,6 +4450,7 @@ fn solve_dynamic_collisions(
     no_collide: &CollisionFilter,
     substep_contacts: &mut BTreeSet<(String, String)>,
     blocks: &mut ContactBlocks,
+    fixed: Option<Colliders<'_>>,
 ) {
     // Resolve supports bottom-up, even when a falling box entered the solver
     // before the sleeping stack. Keep assembly indices stable for constraints.
@@ -4457,6 +4459,7 @@ fn solve_dynamic_collisions(
             .then(i.cmp(&j)));
     }
     let has_hulls = blocks.shapes.present();
+    let limits = fixed.map(|c| (c, no_collide));
     blocks.rebuild_solids(order, assemblies);
     for (rank, &first) in order.iter().enumerate() {
         let mut next = rank + 1;
@@ -4482,7 +4485,7 @@ fn solve_dynamic_collisions(
                 match pair {
                     compound::Contact::Character(x,y) => (x,y),
                     compound::Contact::Members(hit) => {
-                        hit.resolve(ctx,a,b,i,j);
+                        hit.resolve(ctx,a,b,i,j,limits);
                         blocks.moved(ra,i,a);
                         blocks.moved(rb,j,b);
                         continue;
@@ -4516,7 +4519,7 @@ fn solve_dynamic_collisions(
                 if let Some(frame) = blocks.summaries.as_deref_mut() {
                     frame.pair(&a.root_id, &b.root_id, summaries::Motion::of(a), summaries::Motion::of(b), face);
                 }
-                round::resolve(ctx, a, b, i, j, face, depth);
+                round::resolve(ctx, a, b, i, j, face, depth, limits);
                 blocks.moved(ra, i, a);
                 blocks.moved(rb, j, b);
                 continue;
@@ -13991,6 +13994,68 @@ mod tests {
             assert(math.abs(empty.Position.X+1)<.01)
             assert(table.find(hit:GetTouchingParts(),workspace.Terrain))
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn separation_uses_available_wall_clearance_and_respects_filters() {
+        let (lua, _, _) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=0
+            local function box(x)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one*2
+                p.Position=Vector3.new(x,20,0)
+                return p
+            end
+            local a,b,wall=box(0),box(1.5),box(3.625)
+            wall.Anchored=true
+            workspace:StepPhysics(1/240)
+            local function check(x,y)
+                local ax,bx=a.Position.X,b.Position.X
+                assert(math.abs(ax-x)<.001 and math.abs(bx-y)<.001,ax..", "..bx)
+            end
+            check(-.375,1.625)
+            local filter=Instance.new("NoCollisionConstraint",workspace)
+            filter.Part0=b
+            filter.Part1=wall
+            a.Position=Vector3.new(0,20,0)
+            b.Position=Vector3.new(1.5,20,0)
+            workspace:StepPhysics(1/240)
+            check(-.25,1.75)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn crowded_terrain_displaces_touching_neighbors() {
+        for reverse in [false, true] {
+            let grid = |solid| json!({
+                "kind":"voxel_grid","origin":[2.5,0,-2],"cell_size":[5,3,4],
+                "dimensions":[1,1,1],"occupancy":[solid],"materials":[896]
+            });
+            let (lua, ctx, sched) = setup_world(vec![json!({
+                "id":"land","name":"Terrain","class_name":"Terrain","parent":"ws","server_owned":true,
+                "properties":{"CanCollide":true,"CanTouch":true,"CollisionGeometry":grid(false)}
+            })]);
+            lua.globals().set("reverse", reverse).unwrap();
+            lua.load(r#"
+                local function box(x)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.one*2
+                    p.Position=Vector3.new(x,4,0)
+                    p.AssemblyLinearVelocity=-Vector3.yAxis
+                    return p
+                end
+                if reverse then right,left=box(2),box(0) else left,right=box(0),box(2) end
+            "#).exec().unwrap();
+            pump_frames(&lua, &ctx, &sched, 40, 1./60.);
+            assert_eq!(ensure_state(&lua).borrow().sleeping.len(), 2);
+            world::set_engine_property(&ctx, "land", "CollisionGeometry", grid(true), None).unwrap();
+            pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+            lua.load(r#"
+                local a,b=left.Position.X,right.Position.X
+                assert(b<=1.501 and b-a>=1.999, a..", "..b)
+            "#).exec().unwrap();
+        }
     }
 
     #[test]

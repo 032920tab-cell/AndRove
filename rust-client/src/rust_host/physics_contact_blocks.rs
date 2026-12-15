@@ -212,6 +212,7 @@ mod tests {
                 &CollisionFilter::default(),
                 &mut contacts,
                 &mut blocks,
+                None,
             );
             assert!(contacts.contains(&("part-007".into(), "part-008".into())));
             (
@@ -274,6 +275,7 @@ mod tests {
                 &CollisionFilter::default(),
                 &mut contacts,
                 &mut blocks,
+                None,
             );
             let mut crossings = BTreeSet::new();
             swept_trigger_contacts(

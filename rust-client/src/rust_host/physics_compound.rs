@@ -363,8 +363,9 @@ impl MemberContact {
         b: &mut SimulatedAssembly,
         i: usize,
         j: usize,
+        limits: round::Limits<'_>,
     ) {
-        round::resolve_material(ctx, a, b, i, j, self.face, self.depth, self.material);
+        round::resolve_material(ctx, a, b, i, j, self.face, self.depth, self.material, limits);
     }
 }
 
@@ -389,10 +390,11 @@ impl Impact {
         j: usize,
         contacts: &mut BTreeSet<(String, String)>,
         frame: Option<&mut summaries::Frame>,
+        limits: round::Limits<'_>,
     ) {
         if let Some((face, depth, material)) = self.prepare(ctx, a, b) {
             self.report(a, b, contacts, frame);
-            round::resolve_material(ctx, a, b, i, j, face, depth, material);
+            round::resolve_material(ctx, a, b, i, j, face, depth, material, limits);
         }
     }
 

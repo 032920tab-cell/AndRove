@@ -639,7 +639,7 @@ impl Sweep {
             // A fixed obstacle can interrupt either flight before the
             // predicted time. Never transfer an impulse across a gap.
             if let Some(hit) = self.member.take() {
-                hit.apply(ctx, a, b, i, j, contacts, summaries.as_deref_mut());
+                hit.apply(ctx, a, b, i, j, contacts, summaries.as_deref_mut(), Some((colliders, ignore)));
                 self.after_impact(i, a);
                 self.after_impact(j, b);
                 continue;
@@ -660,7 +660,7 @@ impl Sweep {
                     face,
                 );
             }
-            resolve(ctx, a, b, i, j, face, depth.max(0.));
+            resolve(ctx, a, b, i, j, face, depth.max(0.), Some((colliders, ignore)));
             self.after_impact(i, a);
             self.after_impact(j, b);
             if remaining <= 1e-10 {
@@ -1712,6 +1712,40 @@ pub(super) fn fixed_impulse(
     restitution
 }
 
+pub(super) type Limits<'a> = Option<(Colliders<'a>, &'a CollisionFilter)>;
+
+// A positional correction is not a second impact. Clip the displacement
+// against fixed geometry without applying friction or restitution again.
+fn clearance(
+    ctx: &world::WorldRef,
+    body: &SimulatedAssembly,
+    dir: [f64; 3],
+    mut distance: f64,
+    colliders: Colliders<'_>,
+    ignore: &CollisionFilter,
+) -> f64 {
+    for (member, _, part, area) in solids(body) {
+        let bounds = area.swept(scale3(dir, distance));
+        let excluded = ignore.get(member);
+        for (_, col) in colliders.nearby(bounds) {
+            if !eligible(body, col, bounds, excluded) {
+                continue;
+            }
+            if let Some((d, face, _)) =
+                precise::fixed_cast(ctx, colliders.scene, body, member, &part, col, dir, distance)
+            {
+                if dot3(dir, face.normal) < -1e-7 {
+                    distance = distance.min(d.max(0.));
+                    if distance == 0. {
+                        return 0.;
+                    }
+                }
+            }
+        }
+    }
+    distance
+}
+
 pub(super) fn resolve(
     ctx: &world::WorldRef,
     a: &mut SimulatedAssembly,
@@ -1720,9 +1754,10 @@ pub(super) fn resolve(
     j: usize,
     face: summaries::Face,
     depth: f64,
+    limits: Limits<'_>,
 ) {
     let props = combine_surface_props(a.surface, b.surface);
-    resolve_material(ctx, a, b, i, j, face, depth, Material::new(props));
+    resolve_material(ctx, a, b, i, j, face, depth, Material::new(props), limits);
 }
 
 pub(super) struct Material {
@@ -1767,6 +1802,7 @@ pub(super) fn resolve_material(
     face: summaries::Face,
     depth: f64,
     material: Material,
+    limits: Limits<'_>,
 ) {
     let n = face.normal;
     let support_a = a.grounded && n[1] < -0.99999;
@@ -1794,9 +1830,29 @@ pub(super) fn resolve_material(
         arm: sub3(add3(face.point, half), b.center()),
         inverse: if support_b { 0. } else { 1. / b.mass },
     };
-    let correction = scale3(n, depth / (left.inverse + right.inverse));
-    a.pos = add3(a.pos, scale3(correction, left.inverse));
-    b.pos = sub3(b.pos, scale3(correction, right.inverse));
+    let correction = depth / (left.inverse + right.inverse);
+    let mut da = correction * left.inverse;
+    let mut db = correction * right.inverse;
+    if let Some((fixed, ignore)) = limits.filter(|(c, _)| {
+        depth > 1e-6 && !support_a && !support_b && !c.is_empty()
+    }) {
+        // Give a blocked body's share to its neighbor, but never push
+        // either through a wall if the pair cannot fit in the gap.
+        let available = clearance(ctx, a, n, da, fixed, ignore);
+        let opposite = scale3(n, -1.);
+        if available < da {
+            da = available;
+            db = clearance(ctx, b, opposite, depth - da, fixed, ignore);
+        } else {
+            let room = clearance(ctx, b, opposite, db, fixed, ignore);
+            if room < db {
+                db = room;
+                da = clearance(ctx, a, n, depth - db, fixed, ignore);
+            }
+        }
+    }
+    a.pos = add3(a.pos, scale3(n, da));
+    b.pos = sub3(b.pos, scale3(n, db));
     let vn = dot3(sub3(left.velocity(a), right.velocity(b)), n);
     if vn >= 0. {
         return;
