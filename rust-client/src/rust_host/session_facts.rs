@@ -321,18 +321,7 @@ fn player_data(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> Result<Mul
 
 pub(super) fn install(ctx: &WorldRef) {
     world::register_class_keyed_getter(ctx, "Player", "PartyId", |lua, ctx, id, _| {
-        let user = services::player_user_id(ctx, id);
-        let party = (user > 0)
-            .then(|| {
-                crate::rust_host::client_data::keyed_record(lua, ctx, "partyId", &user.to_string())
-            })
-            .flatten()
-            .or_else(|| world::stored_property(ctx, id, "PartyId"));
-        let value = party
-            .as_ref()
-            .and_then(Json::as_str)
-            .filter(|s| s.len() <= 512)
-            .unwrap_or_default();
+        let value = crate::rust_host::client_data::party_id(lua, ctx, id);
         Ok(Some(Value::String(lua.create_string(value)?)))
     });
     world::register_method(

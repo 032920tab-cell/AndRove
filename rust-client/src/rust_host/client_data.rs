@@ -1,6 +1,7 @@
 //! Optional local data provider for the owning client VM. It must be a fast
 //! in-memory lookup: never block the simulation, log prompts, request a
 //! permission, or send data to a remote service from this callback.
+use super::{services, signals, world};
 use crate::runtime_owner::Runtime;
 use mlua::Lua;
 use serde_json::Value;
@@ -10,6 +11,51 @@ pub struct Query<'a> {
     pub key: Option<&'a str>,
     pub subkey: Option<&'a str>,
 }
+
+pub(super) fn party_id(lua: &Lua, ctx: &world::WorldRef, id: &str) -> String {
+    let user = services::player_user_id(ctx, id);
+    let value = (user > 0)
+        .then(|| keyed_record(lua, ctx, "partyId", &user.to_string()))
+        .flatten()
+        .or_else(|| world::stored_property(ctx, id, "PartyId"));
+    match value {
+        Some(Value::String(s)) if s.len() <= 512 => s,
+        _ => String::new(),
+    }
+}
+
+fn observed_parties(lua: &Lua, ctx: &world::WorldRef) -> Vec<(String, String)> {
+    let mut watched = signals::observed_ids(lua, ctx, &["Changed", "property:PartyId"]);
+    let mut players = watched.remove("property:PartyId").unwrap_or_default();
+    players.extend(watched.remove("Changed").into_iter().flatten());
+    let mut before: Vec<_> = players
+        .into_iter()
+        .filter(|id| {
+            ctx.borrow().nodes.class_name(id) == Some("Player") && ctx.borrow().nodes.is_live(id)
+        })
+        .map(|id| {
+            let old = party_id(lua, ctx, &id);
+            (id, old)
+        })
+        .collect();
+    before.sort_unstable();
+    before
+}
+
+fn notify_parties(
+    lua: &Lua,
+    ctx: &world::WorldRef,
+    before: Vec<(String, String)>,
+) -> Result<(), String> {
+    for (id, old) in before {
+        if party_id(lua, ctx, &id) != old {
+            world::emit_property_changed_direct(lua, ctx, &id, "PartyId")
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 pub trait Provider: 'static {
     /// Unkeyed `upcomingEvents` accepts full event records, string IDs or
     /// {Id} / {EventId} references. `experienceEvent` takes a string ID and
@@ -430,6 +476,7 @@ impl Runtime {
         provider: Option<Box<dyn Provider>>,
     ) -> Result<(), String> {
         self.with_host_world(|lua, world| {
+            let before = observed_parties(lua, world);
             match provider {
                 Some(p) => {
                     lua.set_app_data(Installed(p));
@@ -441,7 +488,8 @@ impl Runtime {
             let mut w = world.borrow_mut();
             w.note_snapshot_write();
             w.snapshot.invalidate_media();
-            Ok(())
+            drop(w);
+            notify_parties(lua, world, before)
         })?
         .ok_or_else(|| "Client closed".to_owned())
     }
@@ -460,20 +508,28 @@ impl Runtime {
         {
             return Err("Invalid client data topic".into());
         }
-        self.with_host_world(|_, world| {
-            let mut w = world.borrow_mut();
+        self.with_host_world(|lua, world| {
             if patch.is_empty() {
                 return Ok(());
             }
-            if w.snapshot
+            if world
+                .borrow()
+                .snapshot
                 .get("client_api")
                 .is_some_and(|v| !v.is_object() && !v.is_null())
             {
                 return Err("Invalid client data snapshot".into());
             }
+            let before = if patch.contains_key("partyId") {
+                observed_parties(lua, world)
+            } else {
+                Vec::new()
+            };
+            let mut w = world.borrow_mut();
             w.note_snapshot_write();
             w.snapshot.patch_client_data(patch);
-            Ok(())
+            drop(w);
+            notify_parties(lua, world, before)
         })?
         .ok_or_else(|| "Client closed".to_owned())
     }

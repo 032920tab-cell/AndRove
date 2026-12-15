@@ -1386,6 +1386,44 @@ impl headless_luau::rust_host::client_data::Provider for Records {
 }
 
 #[test]
+fn party_changes_notify_once_after_provider_and_snapshot_updates() {
+    let mut world = snapshot();
+    world["nodes"][1]["attributes"] = json!({"general":0,"specific":0});
+    let mut vm = Runtime::new(world, 32).unwrap();
+    run(&mut vm,r#"
+        local p=game.Players.LocalPlayer
+        local function count(key)
+            workspace:SetAttribute(key,(workspace:GetAttribute(key) or 0)+1)
+        end
+        p.Changed:Connect(function(key)
+            if key=="PartyId" then count("general") end
+        end)
+        p:GetPropertyChangedSignal("PartyId"):Connect(function()
+            count("specific")
+            workspace:SetAttribute("observed",p.PartyId)
+        end)
+    "#);
+    let check = |vm: &mut Runtime, n: usize, party: &str| {
+        run(vm,&format!(r#"
+            task.wait()
+            assert(workspace:GetAttribute("general")=={n},tostring(workspace:GetAttribute("general")))
+            assert(workspace:GetAttribute("specific")=={n})
+            assert(workspace:GetAttribute("observed")=="{party}")
+        "#));
+    };
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({"partyId":{"4":"a"}}))))).unwrap();
+    check(&mut vm,1,"a");
+    vm.patch_client_data(json!({"partyId":{"4":"a"}})).unwrap();
+    vm.patch_client_data(json!({"party":{"a":[4,5]}})).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({"partyId":{"4":"b"}}))))).unwrap();
+    check(&mut vm,1,"a");
+    vm.patch_client_data(json!({"partyId":null})).unwrap();
+    check(&mut vm,2,"b");
+    vm.set_client_data_provider(None).unwrap();
+    check(&mut vm,3,"");
+}
+
+#[test]
 fn party_provider_separates_server_players_from_the_full_roster() {
     let mut world = snapshot();
     world["nodes"][0]["properties"]["PlaceId"] = json!(77);
