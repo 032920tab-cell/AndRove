@@ -840,7 +840,7 @@ fn node_tags_known(world: &world::World, id: &str) -> bool {
         })
 }
 
-fn read_tags(ctx: &WorldRef, id: &str) -> mlua::Result<Vec<String>> {
+pub(super) fn read_tags(ctx: &WorldRef, id: &str) -> mlua::Result<Vec<String>> {
     let world = ctx.borrow();
     if !world.nodes.contains_key(id) {
         return Err(mlua::Error::RuntimeError(

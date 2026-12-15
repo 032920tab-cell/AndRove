@@ -6,6 +6,8 @@ struct Source {
     pose: CFrameValue,
     size: V,
     properties: serde_json::Map<String, Json>,
+    attributes: serde_json::Map<String, Json>,
+    tags: Vec<String>,
     // Keep nested geometry alive, not the source instance.
     _asset: Option<Object>,
 }
@@ -37,6 +39,15 @@ impl History {
             let id = &input.id;
             let class = ctx.borrow().nodes.class_name(id)?.to_owned();
             let name = ctx.borrow().nodes.header_name(id)?.into_owned();
+            let tags = crate::rust_host::services::read_tags(ctx, id).ok()?;
+            let attributes: serde_json::Map<String, Json> = ctx
+                .borrow()
+                .nodes
+                .get(id)?
+                .attributes
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             let mut properties = fields(ctx, id);
             for key in [
                 "Shape",
@@ -63,7 +74,11 @@ impl History {
             if let Some(parent) = object.as_ref().and_then(read) {
                 depth = depth.max(parent.depth + 1);
             }
-            bytes += 512 + name.len() + 4 * serde_json::to_vec(&properties).ok()?.len();
+            bytes += 512
+                + name.len()
+                + 4 * serde_json::to_vec(&(&properties, &attributes, &tags))
+                    .ok()?
+                    .len();
             if bytes > 4 * 1024 * 1024 || depth > 32 {
                 return None;
             }
@@ -71,6 +86,8 @@ impl History {
                 class,
                 name,
                 properties,
+                attributes,
+                tags,
                 pose: input.cf.clone(),
                 size: input.size,
                 _asset: object,
@@ -141,13 +158,14 @@ pub(super) fn separate(lua: &Lua, ctx: &WorldRef, args: MultiValue) -> Result<Ta
             for (key, value) in movement::part_fields(&pose) {
                 props.insert(key.into(), value);
             }
-            match world::create_initialized_instance(
+            match world::create_with_tags(
                 lua,
                 ctx,
                 &source.class,
                 None,
                 Some((&source.name, props)),
-                None,
+                Some(&source.attributes),
+                &source.tags,
             ) {
                 Ok(part) => list.raw_push(part)?,
                 Err(e) => {

@@ -6849,6 +6849,18 @@ pub(super) fn create_initialized_instance(
     initial: Option<(&str, JsonMap<String, Json>)>,
     attributes: Option<&JsonMap<String, Json>>,
 ) -> mlua::Result<Value> {
+    create_with_tags(lua, ctx, class, parent, initial, attributes, &[])
+}
+
+pub(super) fn create_with_tags(
+    lua: &Lua,
+    ctx: &WorldRef,
+    class: &str,
+    parent: Option<&str>,
+    initial: Option<(&str, JsonMap<String, Json>)>,
+    attributes: Option<&JsonMap<String, Json>>,
+    tags: &[String],
+) -> mlua::Result<Value> {
     let description = creatable_description(lua, class)?;
     let parent = parent.map(ToOwned::to_owned);
     // Roblox accepts a destroyed parent here (Instance.new("Folder", gone)
@@ -6906,7 +6918,7 @@ pub(super) fn create_initialized_instance(
             attributes: attributes.cloned().unwrap_or_default().into(),
             revisions: Default::default(),
             local_revision: 0,
-            collection_tags: Vec::new(),
+            collection_tags: tags.to_vec(),
         }
         .pack(),
     };
@@ -6928,7 +6940,7 @@ pub(super) fn create_initialized_instance(
         "mutations",
         {
             let mut row = json!({"kind":"create","node":{"id":id,"class_name":class,"name":name,"parent":initial_parent,
-                "attributes":{},"attributes_known":true,"collection_tags":[],"collection_tags_known":true,
+                "attributes":{},"attributes_known":true,"collection_tags":tags,"collection_tags_known":true,
                 "destroyed":false,"server_owned":false,"property_revisions":{}}});
             if let Some(attributes) = attributes {
                 row["node"]["attributes"] = Json::Object(attributes.clone());

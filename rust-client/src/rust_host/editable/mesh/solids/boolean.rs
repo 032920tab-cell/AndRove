@@ -728,6 +728,41 @@ mod tests {
     }
 
     #[test]
+    fn separated_tagged_cutter_rebuilds_the_same_cavity() -> Result<()> {
+        let (lua, _world) = crate::rust_host::editable_tests::setup()?;
+        lua.load(
+            r#"
+            local g=game:GetService("GeometryService")
+            local c=game:GetService("CollectionService")
+            local a=Instance.new("Part")
+            a.Size=p(6,4,4)
+            a.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            local b=a:Clone()
+            b.Size=p(2,2,2)
+            b.Position=p(1,0,0)
+            b:AddTag("rbxNegate")
+            b:AddTag("Carve")
+            b:SetAttribute("Axis",Vector3.xAxis)
+            local u=g:UnionAsync(a,{b})[1]
+            b:RemoveTag("rbxNegate")
+            b:SetAttribute("Axis",Vector3.yAxis)
+            b:Destroy()
+            local pieces=g:SeparateAsync({u})
+            local rebuilt=g:UnionAsync(pieces[1],{pieces[2]})[1]
+            assert(math.abs(rebuilt.Mass-88)<.001,tostring(rebuilt.Mass))
+            assert((u.CenterOfMass-rebuilt.CenterOfMass).Magnitude<.0001)
+            assert(pieces[2]:GetAttribute("Axis")==Vector3.xAxis)
+            assert(pieces[2]:HasTag("Carve") and #c:GetTagged("Carve")==0)
+            pieces[2].Parent=workspace
+            assert(c:GetTagged("Carve")[1]==pieces[2])
+            pieces[2]:RemoveTag("rbxNegate")
+            assert(g:SeparateAsync({u})[2]:HasTag("rbxNegate"))
+        "#,
+        )
+        .exec()
+    }
+
+    #[test]
     fn negative_operands_cut_after_all_positive_inputs() -> Result<()> {
         let (lua, _world) = crate::rust_host::editable_tests::setup()?;
         lua.load(
