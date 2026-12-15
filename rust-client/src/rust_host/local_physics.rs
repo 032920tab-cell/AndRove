@@ -3190,6 +3190,7 @@ fn run_simulation(
     nearby.water = water.as_ref().map(|w| w.terrain);
     let surface_rows = state_rc.borrow().surfaces.rows.clone();
     let mut visited_members = HashSet::<String>::new();
+    let mut goal_parts = Vec::new();
     let mut assemblies = if graph.incident.is_empty() {
         Vec::with_capacity(unanchored_candidates.len().min(assembly_limit))
     } else {
@@ -3456,12 +3457,16 @@ fn run_simulation(
                     );
                     if state == 12 { gait.grip = ctrl.grip; }
                     gait.base = ctrl.floor_velocity;
-                    // Anchored targets keep their pose during integration.
-                    // Moving assemblies still require a fresh pose at writeback.
-                    gait.destination = ctrl.move_to.as_ref()
-                        .filter(|goal| goal.part_id.as_deref().is_none_or(|part|
-                            read_bool(ctx, part, "Anchored") == Some(true)))
-                        .and_then(|goal| resolve_move_to_goal(ctx, &hid, goal));
+                    if let Some(goal) = ctrl.move_to.as_ref() {
+                        gait.destination = resolve_move_to_goal(ctx, &hid, goal);
+                        if let Some(part) = goal.part_id.as_deref().filter(|part|
+                            gait.destination.is_some() && read_bool(ctx, part, "Anchored") != Some(true))
+                        {
+                            if let Some((id, _)) = root_set.get_key_value(part) {
+                                goal_parts.push((assemblies.len(), id.as_ref(), goal.point));
+                            }
+                        }
+                    }
                     gait.loose = ctrl.loose_support.is_some() && was_grounded;
                     gait.rotate = settings.rotate;
                     if can_swim {
@@ -3598,7 +3603,7 @@ fn run_simulation(
     // Build mechanical constraint specs bound to simulated assemblies / static endpoints.
     let mut mech_constraints = Vec::<MechanicalConstraintSpec>::new();
     let mut member_lookup = MemberLookup::default();
-    if !joints.is_empty() || drive_references > 3 {
+    if !joints.is_empty() || drive_references > 3 || !goal_parts.is_empty() {
         member_lookup.reserve(assemblies.len());
         for (asm_idx, asm) in assemblies.iter().enumerate() {
             for (index, member) in asm.parts().enumerate() {
@@ -3614,6 +3619,18 @@ fn run_simulation(
     }
     if drive_references != 0 {
         velocity::bind(ctx, &mut assemblies, &member_lookup);
+    }
+    let mut moving_goals = Vec::with_capacity(goal_parts.len());
+    for (walker, part, point) in goal_parts {
+        let Some(&(target, index)) = member_lookup.get(part) else { continue };
+        let body = &assemblies[target];
+        let offset = body.members.get(index).map_or(point, |m|
+            add3(m.rel_pos, mul_mat_vec(&m.rel_rot, point)));
+        let start = add3(body.pos, mul_mat_vec(&body.rot, offset));
+        if let Some(walk) = &mut assemblies[walker].walk {
+            walk.destination = None;
+            moving_goals.push((walker, target, offset, start));
+        }
     }
     drop(member_lookup);
 
@@ -3758,6 +3775,21 @@ fn run_simulation(
                 |b| project_mechanical_constraint(mc, b));
         }
         physics_socket::settle(&mech_constraints, &linked_sockets, &mut assemblies, joint_loads, h);
+        // Use both solved poses, independent of assembly writeback order.
+        for (walker, target, offset, previous) in &mut moving_goals {
+            let body = &assemblies[*target];
+            let current = add3(body.pos, mul_mat_vec(&body.rot, *offset));
+            let rider = &mut assemblies[*walker];
+            if let Some(walk) = &mut rider.walk {
+                if !walk.passed_goal {
+                    walk.check_goal(sub3(*previous, rider.step_start), sub3(current, rider.pos));
+                    if substep + 1 == substeps {
+                        walk.destination = Some(current);
+                    }
+                }
+            }
+            *previous = current;
+        }
         if trace {
             for body in assemblies.iter_mut().filter(|b| spin::traced(b)) {
                 spin::waypoint(body,h);
@@ -5571,7 +5603,8 @@ fn finalize_humanoid_step(
                 ctrl.floor_velocity = [0.; 3];
             }
             if let Some(ref goal) = ctrl.move_to {
-                if let Some(target) = resolve_move_to_goal(ctx, hid, goal) {
+                if let Some(target) = asm.walk.as_ref().and_then(|w| w.destination)
+                    .or_else(|| resolve_move_to_goal(ctx, hid, goal)) {
                     let dist = if swimming {
                         len3(sub3(target, asm.pos))
                     } else {

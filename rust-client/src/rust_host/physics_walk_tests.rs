@@ -154,6 +154,70 @@ fn disabled_running_does_not_emit_a_rejected_entry_speed() {
 }
 
 #[test]
+fn moving_goal_crosses_walker_and_finishes_once_inside_a_long_step() {
+    let (lua, ctx, sched) = tests::hero_world();
+    lua.load(r#"
+        workspace.Gravity=0
+        local h=workspace.Hero.Humanoid
+        local root=workspace.Hero.HumanoidRootPart
+        local target=Instance.new("Part",workspace)
+        target.CanCollide=false
+        target.Position=Vector3.new(12,3,0)
+        target.AssemblyLinearVelocity=Vector3.new(-40,0,0)
+        results={}
+        h.MoveToFinished:Connect(function(ok) table.insert(results,tostring(ok)) end)
+        h:MoveTo(target.Position,target)
+        workspace:StepPhysics(.5)
+        assert(math.abs(target.Position.X+8)<.01,tostring(target.Position))
+        assert(math.abs(root.Position.X-4)<.35,tostring(root.Position))
+        assert(h.MoveDirection==Vector3.zero)
+        assert(root.AssemblyLinearVelocity.Magnitude<.01)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+    lua.load("assert(table.concat(results,',')=='true',table.concat(results,','))").exec().unwrap();
+}
+
+#[test]
+fn moving_goal_uses_rotated_weld_member_and_local_offset() {
+    run(r#"
+        workspace.Gravity=0
+        local carrier=block(12,3,10,2,2,2)
+        local marker=block(12,3,2,1,1,1)
+        marker.CFrame=marker.CFrame*CFrame.Angles(0,math.pi/2,0)
+        carrier.RootPriority=100
+        carrier.CanCollide=false
+        marker.CanCollide=false
+        local weld=Instance.new("WeldConstraint",carrier)
+        weld.Part0=carrier
+        weld.Part1=marker
+        carrier.Anchored=false
+        marker.Anchored=false
+        carrier.AssemblyLinearVelocity=v(-44,0,0)
+        h:MoveTo(v(12,3,0),marker)
+        workspace:StepPhysics(.5)
+        assert(math.abs(marker.Position.X+10)<.02,tostring(marker.Position))
+        assert(math.abs(root.Position.X-3.2)<.3,tostring(root.Position))
+        assert(h.MoveDirection==Vector3.zero)
+    "#);
+}
+
+#[test]
+fn moving_goal_escaping_the_original_destination_does_not_finish() {
+    run(r#"
+        workspace.Gravity=0
+        local target=block(8,3,0,1,1,1)
+        target.CanCollide=false
+        target.Anchored=false
+        target.AssemblyLinearVelocity=v(24,0,0)
+        h:MoveTo(target.Position,target)
+        workspace:StepPhysics(.5)
+        assert(target.Position.X>19,tostring(target.Position))
+        assert(h.MoveDirection.X>.9,tostring(h.MoveDirection))
+        assert(root.AssemblyLinearVelocity.X>15,tostring(root.AssemblyLinearVelocity))
+    "#);
+}
+
+#[test]
 fn conveyor_carries_character_past_a_move_goal_without_losing_arrival() {
     let (lua, ctx, sched) = tests::hero_world();
     lua.load(r#"

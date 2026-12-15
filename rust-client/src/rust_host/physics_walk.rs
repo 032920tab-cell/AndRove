@@ -303,6 +303,30 @@ impl Walk {
         self.base = [0.; 3];
     }
 
+    // Test closest approach in target-relative space. Wait for the
+    // crossing so short strides can still reach their exact endpoint.
+    pub(super) fn check_goal(&mut self, mut from: [f64; 3], mut to: [f64; 3]) {
+        if self.motion.state != motion::SWIMMING {
+            from[1] = 0.;
+            to[1] = 0.;
+        }
+        let delta = sub3(from, to);
+        let along = dot3(from, delta);
+        let length_sq = dot3(delta, delta);
+        if along > 0. && along <= length_sq {
+            let miss = sub3(from, scale3(delta, along / length_sq));
+            if dot3(miss, miss) <= MOVE_TO_ARRIVAL_RADIUS * MOVE_TO_ARRIVAL_RADIUS {
+                self.passed_goal = true;
+                self.destination = None;
+                self.input.move_dir = [0.; 3];
+                self.swim_y = 0.;
+                if self.motion.state == motion::SWIMMING {
+                    self.input.mover_velocity = Some([0.; 3]);
+                }
+            }
+        }
+    }
+
     pub(super) fn resting_in_water(&self) -> bool {
         self.input.forced == Some(motion::SWIMMING) && self.input.mover_velocity == Some([0.; 3])
     }
@@ -474,32 +498,6 @@ impl Nearby<'_> {
                 // feedback, relative velocity and subsequent takeoff.
                 walk.base = surface.at([m.position[0], height, m.position[2]]);
             }
-            if let Some(target) = walk.destination {
-                // Check the resolved segment, not the intended stride: a wall
-                // can block arrival and a conveyor can carry us past it.
-                // Wait for closest approach so short final strides still
-                // reach the exact goal instead of stopping a radius early.
-                let mut delta = sub3(m.position, [px, py, pz]);
-                let mut to = sub3(target, [px, py, pz]);
-                if m.state != motion::SWIMMING {
-                    delta[1] = 0.;
-                    to[1] = 0.;
-                }
-                let along = dot3(to, delta);
-                let length_sq = dot3(delta, delta);
-                if along > 0. && along <= length_sq {
-                    let miss = sub3(to, scale3(delta, along / length_sq));
-                    if dot3(miss, miss) <= MOVE_TO_ARRIVAL_RADIUS * MOVE_TO_ARRIVAL_RADIUS {
-                        walk.passed_goal = true;
-                        walk.destination = None;
-                        walk.input.move_dir = [0.; 3];
-                        walk.swim_y = 0.;
-                        if m.state == motion::SWIMMING {
-                            walk.input.mover_velocity = Some([0.; 3]);
-                        }
-                    }
-                }
-            }
             if m.state != previous {
                 match m.state {
                     motion::SWIMMING => m.record_entry_speed(len3(m.velocity)),
@@ -509,6 +507,10 @@ impl Nearby<'_> {
                     ),
                     _ => {}
                 }
+            }
+            if let Some(target) = walk.destination {
+                let end = m.position;
+                walk.check_goal(sub3(target, [px, py, pz]), sub3(target, end));
             }
         }
         let m = &walk.motion;
