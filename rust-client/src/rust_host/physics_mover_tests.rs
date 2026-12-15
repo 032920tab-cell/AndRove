@@ -795,6 +795,35 @@ fn welded_cylinder_supports_follow_pitch_and_member_restitution() {
 }
 
 #[test]
+fn falling_box_responds_to_rotating_cylinder_caps_and_sides() {
+    run(r#"
+        for _,cap in {true,false} do
+            for _,rot in {CFrame.identity,CFrame.Angles(.31,.45,.76),CFrame.Angles(math.pi,0,0)} do
+                local wall,box=body(0),body(0)
+                wall.Anchored=true
+                wall.Shape=Enum.PartType.Cylinder
+                local origin=CFrame.new(0,50,0)*rot
+                wall.CFrame=origin*CFrame.new(0,-2,0)
+                if cap then wall.CFrame=wall.CFrame*CFrame.Angles(0,0,math.pi/2) end
+                box.CFrame=origin*CFrame.new(0,.125,0)
+                for _,part in {wall,box} do
+                    part.CanCollide=true
+                    part.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                end
+                local tilt=v(if cap then 2 else 0,0,-3)
+                wall.AssemblyAngularVelocity=rot*tilt
+                box.AssemblyLinearVelocity=rot*v(0,-15,0)
+                step()
+                near(box.AssemblyLinearVelocity,rot*v(0,7.5,0),"box rebound")
+                near(box.AssemblyAngularVelocity,rot*(tilt*1.5),"box tilt")
+                box:Destroy()
+                wall:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
 fn cylinder_cap_transfers_two_axis_tilt_on_clipped_faces() {
     run(r#"
         for _,rot in {CFrame.identity,CFrame.Angles(.31,.45,.76),CFrame.Angles(math.pi,0,0)} do

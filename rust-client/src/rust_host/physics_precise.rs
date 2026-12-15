@@ -587,6 +587,16 @@ pub(super) fn fixed_cast(
                 return Some(hit);
             }
         }
+        if other.shape == 2 && matches!(body.shape, 1 | 3 | 4) {
+            // Cast the drum in the moving part's frame to retain the clipped
+            // cap or side instead of falling back to a single convex witness.
+            if let Some((d, mut face, depth)) = drum::fixed_face(other, body, scale3(dir, -1.), distance) {
+                face.normal = scale3(face.normal, -1.);
+                let offset = add3(scale3(dir, d), scale3(face.normal, depth));
+                face.point = add3(face.point, offset);
+                return Some((d, face, depth));
+            }
+        }
         if body.shape == 0 && other.shape <= 4 {
             let [x, y, z] = scale3(body.size, 0.5);
             let (d, normal, depth) =

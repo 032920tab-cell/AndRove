@@ -2477,11 +2477,15 @@ fn cylinder_patch_impulse(
         .filter_map(|(i,m)| m.can_collide.then_some(i)).collect();
     let member = |ordinal: usize| if body.compound() { members.get(ordinal).copied() } else { Some(0) };
     let piece = precise::piece(body, member(first.0)?);
-    let axis = normalize3([piece.rotation[0], piece.rotation[3], piece.rotation[6]]);
     let cap = first.2.area > 0.;
     let seed = if cap {
         if n[0].abs() < 0.8 { [1.,0.,0.] } else { [0.,0.,1.] }
     } else {
+        let rotation = if piece.shape == 2 { piece.rotation } else {
+            let col = colliders.get(first.1);
+            precise::posed(ctx, &col.id, col.shape, col.bounds)?.rotation
+        };
+        let axis = normalize3([rotation[0], rotation[3], rotation[6]]);
         if dot3(axis, n).abs() > 2e-6 { return None; }
         axis
     };
@@ -2521,7 +2525,14 @@ fn cylinder_patch_impulse(
             target[1] = (target[1] + speed * e).max(0.);
             contacts.push((mul_mat_vec(&local, arm), mu, target));
         };
-        if cap {
+        // A fixed drum has the same clipped contact boundary as a free
+        // drum. Its angular velocity varies the target across that boundary.
+        if part.shape != 2 && col.shape & 7 == 2 && col.shape & precise::MESH == 0 {
+            let tile = precise::posed(ctx, &col.id, col.shape, col.bounds)?;
+            if !drum::boundary(&part, &tile, face, sub3(body.ang_vel, motion.angular), add) {
+                return None;
+            }
+        } else if cap {
             if col.shape & precise::MESH != 0 { return None; }
             let tile = precise::posed(ctx, &col.id, col.shape, col.bounds)?;
             match part.shape {
@@ -2572,7 +2583,9 @@ pub(super) fn fixed_impulse(
     ties: &[Patch],
 ) -> f64 {
     if (first.2.length > 1e-7 || first.2.area > 0.)
-        && (body.shape == 2 || body.members.iter().any(|m| m.can_collide && m.shape == 2))
+        && (body.shape == 2 || colliders.get(first.1).shape & 7 == 2
+            || body.members.iter().any(|m| m.can_collide && m.shape == 2)
+            || ties.iter().any(|&(_, i, _)| colliders.get(i).shape & 7 == 2))
         && !body.horizontal_drive && body.local_mesh.is_none() && body.humanoid_id.is_none()
     {
         if let Some(e) = cylinder_patch_impulse(ctx, body, colliders, surfaces, first, ties) {
