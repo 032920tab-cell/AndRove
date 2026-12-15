@@ -151,10 +151,22 @@ fn local_list(
         .as_array()
         .filter(|a| a.len() <= 10000)
         .ok_or_else(|| err("Invalid catalog list"))?;
-    let world = ctx.borrow();
-    let api = &world.snapshot["client_api"];
     let out = lua.create_table_with_capacity(rows.len(), 0)?;
     let mut seen = std::collections::HashSet::new();
+    append_rows(lua, ctx, rows, fixed, &out, &mut seen)?;
+    Ok(Value::Table(out))
+}
+
+fn append_rows(
+    lua: &Lua,
+    ctx: &WorldRef,
+    rows: &[Json],
+    fixed: Option<&'static str>,
+    out: &mlua::Table,
+    seen: &mut std::collections::HashSet<(&'static str, i64)>,
+) -> Result<()> {
+    let world = ctx.borrow();
+    let api = &world.snapshot["client_api"];
     let identity = |row: &Json| {
         row.get("Id")
             .or_else(|| row.get("id"))
@@ -225,7 +237,7 @@ fn local_list(
         seen.insert((kind, id));
         out.raw_push(item)?;
     }
-    Ok(Value::Table(out))
+    Ok(())
 }
 
 pub(in crate::rust_host) fn search_rows(lua: &Lua, ctx: &WorldRef) -> Result<Value> {
@@ -239,6 +251,40 @@ pub(in crate::rust_host) fn search_rows(lua: &Lua, ctx: &WorldRef) -> Result<Val
     match snapshot.or(host.as_ref()) {
         None | Some(Json::Null) => Ok(Value::Table(lua.create_table()?)),
         Some(rows @ Json::Array(_)) => local_list(lua, ctx, rows, None),
+        Some(first @ Json::Object(_)) => {
+            // Sorting is global. Resolve one host chunk at a time into a
+            // single frozen result, sharing identity and input limits.
+            let pages = world.snapshot["client_api"].get("avatarCatalogPages");
+            let mut cursors = std::collections::HashSet::new();
+            let mut seen = std::collections::HashSet::new();
+            let out = lua.create_table()?;
+            let mut remaining = 10_000;
+            let mut page = first;
+            let mut fetched;
+            loop {
+                let rows = page.get("data").and_then(Json::as_array)
+                    .filter(|rows| rows.len() <= remaining)
+                    .ok_or_else(|| err("Invalid catalog list"))?;
+                remaining -= rows.len();
+                append_rows(lua, ctx, rows, None, &out, &mut seen)?;
+                let cursor = match page.get("nextPageCursor") {
+                    None | Some(Json::Null) => break,
+                    Some(Json::String(key)) if key.is_empty() => break,
+                    Some(Json::String(key)) if key.len() <= 512 => key,
+                    _ => return Err(err("Invalid avatar catalog cursor")),
+                };
+                if cursors.len() >= 1024 || !cursors.insert(cursor.clone()) {
+                    return Err(err("Invalid avatar catalog continuation"));
+                }
+                page = if let Some(records) = pages {
+                    records.get(cursor)
+                } else {
+                    fetched = client_data::lookup(lua, "avatarCatalogPages", Some(cursor), None);
+                    fetched.as_ref()
+                }.ok_or_else(|| err("Avatar catalog continuation unavailable"))?;
+            }
+            Ok(Value::Table(out))
+        }
         _ => Err(err("Invalid avatar catalog")),
     }
 }

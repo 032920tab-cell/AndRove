@@ -570,6 +570,43 @@ fn catalog_id_lists_resolve_by_kind_without_crossing_snapshot_topics() {
 }
 
 #[test]
+fn catalog_search_combines_host_chunks_before_sorting_and_paging() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    let rows: Vec<_> = (1..=10).map(|id| json!({"Id":id,"Name":"Hat","Price":id})).collect();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "avatarCatalog":{"data":rows,"nextPageCursor":"more"},
+        "avatarCatalogPages":{
+            "more":{"data":[],"nextPageCursor":"tail"},
+            "tail":{"data":[{"Id":1,"Name":"Duplicate","Price":0},
+                {"id":1,"name":"Set","itemType":"Bundle","price":0,"owned":true},
+                {"Id":11,"Name":"Last","Price":10}],"nextPageCursor":""}
+        }
+    }))))).unwrap();
+    run(&mut vm,r#"
+        local a=game:GetService("AvatarEditorService")
+        _G.search=a:SearchCatalogAsync({Limit=10,SortType=Enum.CatalogSortType.PriceLowToHigh})
+        local first=_G.search:GetCurrentPage()
+        assert(#first==10 and not _G.search.IsFinished)
+        assert(first[1].ItemType=="Bundle" and first[1].Name=="Set" and first[1].Owned==nil)
+        assert(first[2].Id==1 and first[2].Name=="Hat")
+        assert(a:SearchCatalog({SearchKeyword="last"}):GetCurrentPage()[1].Id==11)
+    "#);
+    vm.patch_client_data(json!({"avatarCatalogPages":{}})).unwrap();
+    run(&mut vm,r#"
+        _G.search:AdvanceToNextPageAsync()
+        local last=_G.search:GetCurrentPage()
+        assert(#last==2 and last[1].Id==10 and last[2].Id==11 and _G.search.IsFinished)
+        local a=game.AvatarEditorService
+        assert(not pcall(a.SearchCatalog,a),"missing continuation")
+    "#);
+    vm.patch_client_data(json!({"avatarCatalogPages":{"more":{"data":[],"nextPageCursor":"more"}}})).unwrap();
+    run(&mut vm,r#"
+        local a=game.AvatarEditorService
+        assert(not pcall(a.SearchCatalog,a),"cyclic continuation")
+    "#);
+}
+
+#[test]
 fn catalog_search_filters_sorts_and_freezes_host_results() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     let mut items: Vec<_> = (1..=12).map(|id| json!({

@@ -114,7 +114,10 @@ pub trait Provider: 'static {
     /// ("0" for defaults). Both accept arrays of public rows or numeric
     /// references into the matching detail topic. `avatarCatalog` accepts
     /// public rows, numeric asset IDs, or {Id, ItemType} references into
-    /// `items` or `bundles`. `audioCatalog`, `freeModels`
+    /// `items` or `bundles`. It can also return {data, nextPageCursor}
+    /// with `avatarCatalogPages` keyed by cursor. Global sorting and
+    /// filtering cover up to 10,000 input rows and 1,024 continuations.
+    /// `audioCatalog`, `freeModels`
     /// and `freeDecals` return Creator Store asset/creator records; these
     /// catalogs are unkeyed so searches stay local. `audioMetadata` takes
     /// a decimal asset ID and returns a single Creator Store record or
@@ -197,6 +200,7 @@ pub(super) fn lookup(
         | "outfitDetails"
         | "items"
         | "avatarCatalog"
+        | "avatarCatalogPages"
         | "audioCatalog"
         | "freeModels"
         | "freeDecals"
