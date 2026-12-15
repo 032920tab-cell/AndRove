@@ -235,6 +235,41 @@ fn sliding_box_edge_shares_friction_with_a_heavier_partner() {
 }
 
 #[test]
+fn welded_boxes_exchange_impulses_across_both_halves() {
+    run(r#"
+        local function pair(y,sign)
+            local a,b=body(0),body(0)
+            for side,part in {[-1]=a,[1]=b} do
+                part.Size=v(2,2,1)
+                part.Position=v(0,y,side*.5)
+                part.RootPriority=side*sign
+                part.CanCollide=true
+                part.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+            end
+            local weld=Instance.new("WeldConstraint",a)
+            weld.Part0,weld.Part1=a,b
+            return a,b
+        end
+        for _,sign in {-1,1} do
+            for _,speed in {0,2,-20} do
+                local a,c=pair(52,sign)
+                local b,d=pair(50,-sign)
+                a.AssemblyAngularVelocity=v(0,0,sign*12)
+                a.AssemblyLinearVelocity=v(0,speed,0)
+                step()
+                local kick=if speed<0 then -speed*.75 else (12-speed)*1.5/5
+                local transfer=if speed<0 then sign*9 else sign*kick*1.5
+                near(a.AssemblyLinearVelocity,v(0,speed+kick,0),"welded upper rebound")
+                near(b.AssemblyLinearVelocity,v(0,-kick,0),"welded lower rebound")
+                near(c.AssemblyAngularVelocity,v(0,0,sign*12-transfer),"welded upper spin")
+                near(d.AssemblyAngularVelocity,v(0,0,transfer),"welded lower spin")
+                for _,part in {a,b,c,d} do part:Destroy() end
+            end
+        end
+    "#)
+}
+
+#[test]
 fn free_box_edges_exchange_equal_and_opposite_impulses() {
     run(r#"
         for _,rate in {-12,12} do

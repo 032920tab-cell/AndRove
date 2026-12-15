@@ -2578,7 +2578,7 @@ pub(super) fn resolve(
     limits: Limits<'_>,
 ) {
     let props = combine_surface_props(a.surface, b.surface);
-    resolve_material(ctx, a, b, i, j, face, depth, Material::new(props), limits);
+    resolve_material(ctx, a, b, i, j, face, depth, Material::new(props), limits, None);
 }
 
 pub(super) struct Material {
@@ -2619,8 +2619,10 @@ impl Material {
 fn resolve_box_edges(
     ctx: &world::WorldRef, a: &mut SimulatedAssembly, b: &mut SimulatedAssembly,
     n: [f64; 3], material: &Material, inverse: [f64; 2],
+    impact: Option<&compound::Impact>,
 ) -> bool {
     struct Edge {
+        friction: f64,
         left: ContactArm,
         right: ContactArm,
         target: f64,
@@ -2632,14 +2634,30 @@ fn resolve_box_edges(
     a.ensure_inertia(ctx);
     b.ensure_inertia(ctx);
     let offset = sub3(a.center(), b.center());
-    if !box_contact::face_points(a.center(), n, &precise::piece(a, 0), &precise::piece(b, 0), |arm| {
-        let left = ContactArm { arm, inverse: inverse[0] };
-        let right = ContactArm { arm: add3(offset, arm), inverse: inverse[1] };
-        let approach = dot3(sub3(right.velocity(b), left.velocity(a)), n).max(0.);
-        let gain = 1. / (left.response(a, n) + right.response(b, n));
-        edges.push(Edge { left, right, gain, target: approach * material.response(approach).1,
-            normal: 0., drag: [0.; 3] });
-    }) { return false; }
+    let mut add_patch = |i, j, props: &Material| {
+        let p = precise::piece(a, i);
+        let q = precise::piece(b, j);
+        if p.shape != 1 || q.shape != 1 { return false; }
+        box_contact::face_points(a.center(), n, &p, &q, |arm| {
+            let left = ContactArm { arm, inverse: inverse[0] };
+            let right = ContactArm { arm: add3(offset, arm), inverse: inverse[1] };
+            let approach = dot3(sub3(right.velocity(b), left.velocity(a)), n).max(0.);
+            let gain = 1. / (left.response(a, n) + right.response(b, n));
+            let (friction, bounce) = props.response(approach);
+            edges.push(Edge { left, right, gain, friction, target: approach * bounce,
+                normal: 0., drag: [0.; 3] });
+        })
+    };
+    if let Some(hit) = impact {
+        for (i, j, face) in hit.patches() {
+            if face.area <= 0. { continue; }
+            let props = compound::MemberContact::material(ctx, a, b, i, j);
+            if !add_patch(i, j, &props) { return false; }
+        }
+        if edges.is_empty() { return false; }
+        edges.sort_unstable_by(|a,b| a.left.arm.partial_cmp(&b.left.arm).unwrap_or(std::cmp::Ordering::Equal));
+        edges.dedup_by(|a,b| a.left.arm == b.left.arm && a.target == b.target && a.friction == b.friction);
+    } else if !add_patch(0, 0, material) { return false; }
     for _ in 0..64 {
         let mut largest = 0_f64;
         for e in &mut edges {
@@ -2649,7 +2667,7 @@ fn resolve_box_edges(
             e.left.push(a, scale3(n, change));
             e.right.push(b, scale3(n, -change));
             largest = largest.max(change.abs());
-            if material.friction <= 0. { continue; }
+            if e.friction <= 0. { continue; }
             let slip = sub3(e.left.velocity(a), e.right.velocity(b));
             let tangent = sub3(slip, scale3(n, dot3(slip, n)));
             let mut drag = e.drag;
@@ -2658,7 +2676,7 @@ fn resolve_box_edges(
                 let gain = 1. / (e.left.response(a, dir) + e.right.response(b, dir));
                 drag = sub3(drag, scale3(tangent, gain));
             }
-            let cap = material.friction * e.normal;
+            let cap = e.friction * e.normal;
             if len3(drag) > cap { drag = scale3(drag, cap / len3(drag)); }
             let delta = sub3(drag, e.drag);
             e.left.push(a, delta);
@@ -2681,6 +2699,7 @@ pub(super) fn resolve_material(
     depth: f64,
     material: Material,
     limits: Limits<'_>,
+    impact: Option<&compound::Impact>,
 ) {
     let n = face.normal;
     let support_a = a.grounded && n[1] < -0.99999;
@@ -2742,10 +2761,10 @@ pub(super) fn resolve_material(
         b.shifted_by_contact |= db > 1e-4;
     }
     let vn = dot3(sub3(left.velocity(a), right.velocity(b)), n);
-    if face.area > 0. && a.shape == 1 && b.shape == 1 && !a.compound() && !b.compound()
+    if face.area > 0. && (impact.is_some() || (!a.compound() && !b.compound() && a.shape == 1 && b.shape == 1))
         && a.local_mesh.is_none() && b.local_mesh.is_none()
         && len3(cross3(sub3(a.ang_vel, b.ang_vel), n)) > 1e-8
-        && resolve_box_edges(ctx, a, b, n, &material, [left.inverse, right.inverse])
+        && resolve_box_edges(ctx, a, b, n, &material, [left.inverse, right.inverse], impact)
     { return; }
     if vn >= 0. {
         return;

@@ -300,7 +300,7 @@ pub(super) struct MemberContact {
 }
 
 impl MemberContact {
-    fn material(
+    pub(super) fn material(
         ctx: &world::WorldRef,
         a: &SimulatedAssembly,
         b: &SimulatedAssembly,
@@ -365,7 +365,7 @@ impl MemberContact {
         j: usize,
         limits: round::Limits<'_>,
     ) {
-        round::resolve_material(ctx, a, b, i, j, self.face, self.depth, self.material, limits);
+        round::resolve_material(ctx, a, b, i, j, self.face, self.depth, self.material, limits, None);
     }
 }
 
@@ -381,6 +381,10 @@ pub(super) struct Impact {
 }
 
 impl Impact {
+    pub(super) fn patches(&self) -> impl Iterator<Item = (usize, usize, summaries::Face)> + '_ {
+        std::iter::once((self.left, self.right, self.face)).chain(self.tied.iter().copied())
+    }
+
     pub(super) fn apply(
         self,
         ctx: &world::WorldRef,
@@ -394,7 +398,7 @@ impl Impact {
     ) {
         if let Some((face, depth, material)) = self.prepare(ctx, a, b) {
             self.report(a, b, contacts, frame);
-            round::resolve_material(ctx, a, b, i, j, face, depth, material, limits);
+            round::resolve_material(ctx, a, b, i, j, face, depth, material, limits, Some(&self));
         }
     }
 
@@ -642,7 +646,12 @@ impl Shapes {
                 }) else {
                     continue;
                 };
-                if time <= 1e-9 && !closing(&face) {
+                // Angular casts already check the clipped contact edges.
+                // Rechecking just the centroid would discard tip impacts.
+                if time <= 1e-9 && !closing(&face)
+                    && !(angular && moving.shape == 1 && target_piece.shape == 1
+                        && left_mesh.is_none() && right_mesh.is_none() && face.area > 0.)
+                {
                     continue;
                 }
                 if let Some(hit) = best.as_mut() {

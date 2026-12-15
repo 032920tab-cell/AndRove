@@ -560,7 +560,7 @@ pub(super) fn members(
         right.angular = [0.; 3];
         right.tumble = None;
     }
-    cast(left, right, limit, !a.compound() && !b.compound()).ok().flatten()
+    cast(left, right, limit, true).ok().flatten()
 }
 
 pub(super) struct Wall {
