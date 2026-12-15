@@ -1463,6 +1463,42 @@ fn moving_welded_platform_reports_the_deck_instead_of_the_chassis() {
 }
 
 #[test]
+fn fast_jump_only_hits_first_moving_underside_even_with_offset_roots() {
+    for welded in [false,true] {
+        run_after(&format!(r#"
+            local lower=block(0,6,0,10,.2,8)
+            local upper=block(0,8,0,10,.2,8)
+            local frame=block(12,12,0,3,3,3)
+            frame.RootPriority=100
+            for _,p in {{lower,upper,frame}} do
+                p.CustomPhysicalProperties=PhysicalProperties.new(50,0,0)
+                p.Anchored=false
+                if p==lower or (p==upper and {welded}) then
+                    local joint=Instance.new("WeldConstraint",frame)
+                    joint.Part0,joint.Part1=frame,p
+                end
+            end
+            frame.AssemblyLinearVelocity=v(2,0,0)
+            upper.AssemblyLinearVelocity=v(2,0,0)
+            hits={{}}
+            root.Touched:Connect(function(p)
+                if p==lower then table.insert(hits,"lower") end
+                if p==upper then table.insert(hits,"upper") end
+            end)
+            h.JumpPower=420
+            h.UseJumpPower=true
+            h.Jump=true
+            steps(1)
+            assert(math.abs(root.Position.Y+2.1-lower.Position.Y)<.01,tostring(root.Position))
+            assert(table.find(root:GetTouchingParts(),lower))
+            if not {welded} then
+                assert(math.abs(upper.AssemblyLinearVelocity.Y+workspace.Gravity/60)<.01,tostring(upper.AssemblyLinearVelocity))
+            end
+        "#),r#"assert(table.concat(hits,",")=="lower",table.concat(hits,","))"#);
+    }
+}
+
+#[test]
 fn fast_falling_panels_cannot_cross_the_head_between_steps() {
     run(r#"
         -- Put distant bodies between the panel and rider in height order,

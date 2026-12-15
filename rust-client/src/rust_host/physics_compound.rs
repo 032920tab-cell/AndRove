@@ -54,6 +54,41 @@ pub(super) struct Landing {
     pub time: f64,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct CeilingHit {
+    pub time: f64,
+    normal: [f64; 3],
+    depth: f64,
+    member: usize,
+}
+
+impl CeilingHit {
+    pub(super) fn resolve(
+        self, rider: &mut SimulatedAssembly, object: &mut SimulatedAssembly,
+        rider_index: usize, contacts: &mut BTreeSet<(String, String)>,
+    ) {
+        let Self { normal, depth, member, .. } = self;
+        let (id, touch) = object.contact_id(member);
+        if touch && rider.can_touch { insert_ordered_pair(contacts, &rider.root_id, id); }
+        // A grounded walker can move sideways but not down through its floor.
+        let mut response = scale3(normal, 1. / rider.mass);
+        if rider.grounded { response[1] = 0.; }
+        let inverse = 1. / object.mass + dot3(normal, response);
+        let push = scale3(normal, -1. / object.mass);
+        rider.pos = add3(rider.pos, scale3(response, depth / inverse));
+        object.pos = add3(object.pos, scale3(push, depth / inverse));
+        let speed = dot3(sub3(rider.lin_vel, object.lin_vel), normal);
+        if speed < 0. {
+            rider.lin_vel = add3(rider.lin_vel, scale3(response, -speed / inverse));
+            object.lin_vel = add3(object.lin_vel, scale3(push, -speed / inverse));
+        }
+        if rider.grounded && normal[1] < -0.9999 {
+            object.grounded = true;
+            object.resting_on = Some((rider_index, None));
+        }
+    }
+}
+
 struct Range {
     area: Aabb3,
     first: usize,
@@ -248,10 +283,9 @@ impl Shapes {
     // The controller head extends above the root box. Resolve a moving
     // underside against that sphere, never the corners of its broad box.
     pub(super) fn moving_ceiling(
-        &self, rider: &mut SimulatedAssembly, object: &mut SimulatedAssembly,
-        rider_index: usize, object_index: usize, ignore: &CollisionFilter,
-        contacts: &mut BTreeSet<(String, String)>,
-    ) -> bool {
+        &self, rider: &SimulatedAssembly, object: &SimulatedAssembly,
+        object_index: usize, ignore: &CollisionFilter,
+    ) -> Option<CeilingHit> {
         use crate::collision_world::{Collider, ShapeKind};
         let (center, radius) = physics_walk::head_sphere(rider);
         // Trace the head relative to the object's final frame. A thin panel
@@ -260,12 +294,12 @@ impl Shapes {
         let sweep = relative[1] > 1e-7;
         let mut area = Aabb3::from_center_extents(center, [radius; 3]);
         if sweep { area = area.swept(scale3(relative, -1.)); }
-        if !area.overlaps(&self.bounds(object_index, object), 0.) { return false; }
+        if !area.overlaps(&self.bounds(object_index, object), 0.) { return None; }
         let travel = if sweep { len3(relative) } else { 0. };
         let mut best = None;
         for piece in self.pieces(object_index, object) {
             if !piece.bounds.overlaps(&area, 0.) { continue; }
-            let (id, touch) = object.contact_id(piece.index);
+            let (id, _) = object.contact_id(piece.index);
             if assembly_ignores_part(rider, id, ignore) { continue; }
             let pose = precise::piece(object, piece.index);
             let kind = ShapeKind::of("Part", Some(pose.shape));
@@ -273,31 +307,16 @@ impl Shapes {
             let swept = if sweep {
                 let dir = scale3(relative, 1. / travel);
                 c.head_impact(sub3(center, relative), dir, radius, travel)
-                    .map(|(distance, normal)| (normal, (travel - distance).max(0.) * -dot3(dir, normal)))
+                    .map(|(distance, normal)| (distance / travel, normal, (travel - distance).max(0.) * -dot3(dir, normal)))
             } else { None };
-            let Some((n, depth)) = swept.or_else(|| c.sphere_contact(center, radius)) else { continue };
-            if n[1] >= -1e-6 { continue; }
-            if touch && rider.can_touch { insert_ordered_pair(contacts, &rider.root_id, id); }
-            if best.is_none_or(|(_, d)| depth > d) { best = Some((n, depth)); }
+            let Some((time, normal, depth)) = swept.or_else(||
+                c.sphere_contact(center, radius).map(|(n,d)| (1.,n,d))) else { continue };
+            if normal[1] >= -1e-6 { continue; }
+            if best.is_none_or(|old: CeilingHit| time < old.time || (time == old.time && depth > old.depth)) {
+                best = Some(CeilingHit { time, normal, depth, member: piece.index });
+            }
         }
-        let Some((normal, depth)) = best else { return false };
-        // A grounded walker can move sideways but not down through its floor.
-        let mut response = scale3(normal, 1. / rider.mass);
-        if rider.grounded { response[1] = 0.; }
-        let inverse = 1. / object.mass + dot3(normal, response);
-        let push = scale3(normal, -1. / object.mass);
-        rider.pos = add3(rider.pos, scale3(response, depth / inverse));
-        object.pos = add3(object.pos, scale3(push, depth / inverse));
-        let speed = dot3(sub3(rider.lin_vel, object.lin_vel), normal);
-        if speed < 0. {
-            rider.lin_vel = add3(rider.lin_vel, scale3(response, -speed / inverse));
-            object.lin_vel = add3(object.lin_vel, scale3(push, -speed / inverse));
-        }
-        if rider.grounded && normal[1] < -0.9999 {
-            object.grounded = true;
-            object.resting_on = Some((rider_index, None));
-        }
-        true
+        best
     }
 
     pub(super) fn narrow(
