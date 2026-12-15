@@ -3,6 +3,75 @@ use super::*;
 use crate::rust_host::frame_phases::local_physics::disc_patch;
 type V = [f64; 3];
 
+// In plan view the cylinder is an ellipse swept along the projected axis.
+// Clip the middle strip and two half-ellipses independently. The latter
+// become half-disks after undoing the axial foreshortening.
+pub(super) fn overhead(
+    body: box_cut::Bounds,
+    top: f64,
+    visit: impl FnOnce(&mut dyn FnMut(V, V, f64)),
+) -> bool {
+    let [x, y, z] = body.axes[0];
+    let horizontal = x.hypot(z);
+    if horizontal == 0. {
+        return false;
+    }
+    let u = [x / horizontal, 0., z / horizontal];
+    let v = [-u[2], 0., u[0]];
+    let h = body.half[0] * horizontal;
+    let r = body.half[1];
+    let k = y.abs();
+    let total = (4. * h * r + std::f64::consts::PI * r * r * k) * CELL_SIZE;
+    let mut covered = 0.;
+    visit(&mut |a, b, sign| {
+        let depth = b[1].min(top + CELL_SIZE) - a[1].max(top);
+        if depth <= 0. {
+            return;
+        }
+        let lo = sub3(a, body.center);
+        let hi = sub3(b, body.center);
+        let limits = [
+            ([1., 0., 0.], hi[0]),
+            ([-1., 0., 0.], -lo[0]),
+            ([0., 0., 1.], hi[2]),
+            ([0., 0., -1.], -lo[2]),
+        ];
+        let mut area = 0.;
+        for side in [0., -1., 1.] {
+            let (left, right) = if side == 0. {
+                (-h, h)
+            } else if k == 0. {
+                continue;
+            } else {
+                (side * h, side * (h + k * r))
+            };
+            let mut poly = [[0.; 3]; 10];
+            for (i, (s, t)) in [(left, -r), (right, -r), (right, r), (left, r)]
+                .into_iter()
+                .enumerate()
+            {
+                poly[i] = add3(scale3(u, s), scale3(v, t));
+            }
+            let n = box_cut::Cut::clip(&mut poly, 4, &limits);
+            if n < 3 {
+                continue;
+            }
+            if side == 0. {
+                area += box_cut::projected_area(&poly[..n]);
+            } else {
+                for p in &mut poly[..n] {
+                    *p = [(dot3(*p, u) - side * h) / k, dot3(*p, v), 0.];
+                }
+                if let Some((_, disk)) = disc_patch([0.; 3], r, [0., 0., 1.], &poly[..n]) {
+                    area += disk * k;
+                }
+            }
+        }
+        covered += sign * area * depth;
+    });
+    total > 0. && covered >= total * (1. - 1e-9)
+}
+
 fn section(body: box_cut::Bounds, lo: V, hi: V, t: f64) -> Option<(V, f64, f64)> {
     let [axis, u, v] = body.axes;
     let r = body.half[1];
@@ -152,6 +221,34 @@ pub(super) fn add(cut: &mut CylinderCut, body: box_cut::Bounds, a: V, b: V, sign
             }
         }
         start = stop;
+    }
+}
+
+#[test]
+fn projected_cylinder_partition_tracks_signed_water_edits() {
+    for i in 0..48 {
+        let (s, c) = (i as f64 * 0.37).sin_cos();
+        let (u, v) = (i as f64 * 0.19).sin_cos();
+        let body = box_cut::Bounds {
+            axes: [[c * v, s, -c * u], [-s * v, c, s * u], [u, 0., v]],
+            center: [0.03, 0., -0.02],
+            half: [1.65, 0.83, 0.83],
+            shape: 2,
+        };
+        for restore in [false, true] {
+            let full = overhead(body, 0., |visit| {
+                for x in [-3., 0.] {
+                    for z in [-3., 0.] {
+                        visit([x, 0., z], [x + 3., CELL_SIZE, z + 3.], 1.);
+                    }
+                }
+                visit([0., 0., 0.], [3., CELL_SIZE, 3.], -1.);
+                if restore {
+                    visit([0., 0., 0.], [3., CELL_SIZE, 3.], 1.);
+                }
+            });
+            assert_eq!(full, restore, "rotation {i}");
+        }
     }
 }
 

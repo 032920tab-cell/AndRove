@@ -106,14 +106,7 @@ impl Bounds {
                     poly[i] = [x, 0., z];
                 }
                 let n = Cut::clip(&mut poly, n, limits);
-                if n < 3 {
-                    continue;
-                }
-                for pair in poly[1..n].windows(2) {
-                    let a = sub3(pair[0], poly[0]);
-                    let b = sub3(pair[1], poly[0]);
-                    projected += (a[0] * b[2] - a[2] * b[0]).abs() * 0.5;
-                }
+                projected += projected_area(&poly[..n]);
             }
             projected
         };
@@ -209,7 +202,7 @@ impl Cut {
         }
     }
 
-    fn clip(poly: &mut [V; 10], mut n: usize, limits: &[(V, f64)]) -> usize {
+    pub(super) fn clip(poly: &mut [V; 10], mut n: usize, limits: &[(V, f64)]) -> usize {
         for &(dir, limit) in limits {
             let old = *poly;
             let mut prev = old[n - 1];
@@ -301,6 +294,19 @@ impl Cut {
             shape_clipped: true,
         }
     }
+}
+
+pub(super) fn projected_area(poly: &[V]) -> f64 {
+    let Some((&origin, tail)) = poly.split_first() else {
+        return 0.;
+    };
+    tail.windows(2)
+        .map(|pair| {
+            let a = sub3(pair[0], origin);
+            let b = sub3(pair[1], origin);
+            (a[0] * b[2] - a[2] * b[0]).abs() * 0.5
+        })
+        .sum()
 }
 
 fn cross(a: V, b: V) -> V {

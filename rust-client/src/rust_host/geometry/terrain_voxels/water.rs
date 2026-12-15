@@ -317,8 +317,12 @@ pub(crate) fn sample_bounds(
                     visit(&mut |a,b,sign| column.add(1, top, span, a, b, sign));
                     covered = column.fraction >= FULL;
                 } else if !covered && above > 0. && cost <= 512 {
-                    if let Some(body) = oriented.filter(|body| body.shape != 2) {
-                        covered = body.overhead(max[1], visit);
+                    if let Some(body) = oriented {
+                        covered = if body.shape == 2 {
+                            tilted::overhead(body, max[1], visit)
+                        } else {
+                            body.overhead(max[1], visit)
+                        };
                     }
                 }
                 // Full box coverage already proves immersion. Only revisit

@@ -678,6 +678,38 @@ fn sloped_submersion_excludes_empty_space_beneath_the_overhead_layer() {
 }
 
 #[test]
+fn cylinder_overhead_tracks_projected_barrel_and_elliptical_caps() {
+    run(r#"
+        local p,s=part(0,24,1)
+        p.Anchored=true
+        p.Shape=Enum.PartType.Cylinder
+        p.Size=v(16,4,4)
+        for _,tilt in {0,math.asin(.6),-math.asin(.6)} do
+            fill()
+            local y=if tilt==0 then 26 else 24
+            local gap=cf(6,if tilt==0 then 30 else 34,6)
+            t:FillBlock(gap,v(4,4,4),Enum.Material.Air)
+            for _,spin in {0,1.1} do
+                local pose=CFrame.Angles(0,0,tilt)*CFrame.Angles(spin,0,0)
+                p.CFrame=cf(0,y,0)*CFrame.Angles(0,math.pi/4,0)*pose
+                assert(s.FullySubmerged,"dry corner outside cylinder")
+                p.CFrame=cf(0,y,0)*CFrame.Angles(0,-math.pi/4,0)*pose
+                assert(not s.FullySubmerged,"missing water over barrel")
+            end
+        end
+        -- End of the projected barrel at x=6.4. Only the elliptical cap
+        -- reaches into the missing cell starting at x=8 after translation.
+        fill()
+        t:FillBlock(cf(10,34,2),v(4,4,4),Enum.Material.Air)
+        local rot=CFrame.Angles(0,0,math.asin(.6))
+        p.CFrame=cf(.6,24,0)*rot
+        assert(not s.FullySubmerged,"missing water over cap")
+        p.CFrame=cf(.6,24,-1.5)*rot
+        assert(s.FullySubmerged,"dry corner outside ellipse")
+    "#)
+}
+
+#[test]
 fn overhead_coverage_follows_rotated_polyhedron_footprints() {
     run(r#"
         local p,s=part(0,24,1)
