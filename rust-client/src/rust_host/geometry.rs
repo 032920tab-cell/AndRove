@@ -7093,6 +7093,32 @@ pub(crate) mod terrain_voxels {
 
     const SUB_OFFSETS: [f64; 4] = [0.5, 1.5, 2.5, 3.5];
 
+    // Shape scans visit each cell once. When the bounding box might exceed
+    // capacity, count only actual insertions before changing any cell or
+    // cutting the received grid. A second scan avoids a full edit buffer.
+    fn fill_checked(
+        ctx: &WorldRef, id: &str, mat: i32, lo: [i32;3], hi: [i32;3],
+        visit: impl Fn(&mut dyn FnMut([i32;3],u8) -> mlua::Result<()>) -> mlua::Result<()>,
+    ) -> mlua::Result<()> {
+        if mat != MATERIAL_AIR {
+            let volume = (0..3).map(|i| (hi[i]-lo[i]+1) as usize).product::<usize>();
+            with_grid(ctx,id,|grid| {
+                let mut free = MAX_TERRAIN_CELLS - grid.map_or(0,TerrainGrid::len);
+                if volume <= free {return Ok(())}
+                visit(&mut |cell,occ| {
+                    if occ != 0 && !grid.is_some_and(|g|g.cells.contains_key(&cell)) {
+                        free = free.checked_sub(1).ok_or_else(||err("Terrain sparse voxel cell limit (65536) exceeded"))?;
+                    }
+                    Ok(())
+                })
+            })?;
+        }
+        mutate_grid(ctx,id,mat != MATERIAL_AIR,|grid| {
+            visit(&mut |cell,occ|grid.fill_voxel(cell,mat,occ))
+        })?;
+        Ok(())
+    }
+
     pub(super) fn crater(ctx:&WorldRef,id:&str,center:[f64;3],radius:f64)->mlua::Result<()> {
         let Some((lo,hi))=checked_scan_bounds(center.map(|x|x-radius),center.map(|x|x+radius))? else {return Ok(())};
         mutate_grid(ctx,id,false,|grid|{
@@ -7155,7 +7181,7 @@ pub(crate) mod terrain_voxels {
             (half[2] - 1e-7).max(0.0),
         ];
 
-        mutate_grid(ctx, id, mat != MATERIAL_AIR, |grid| {
+        fill_checked(ctx, id, mat, lo, hi, |emit| {
             for cx in lo[0]..=hi[0] {
                 let x0 = cx as f64 * CELL_SIZE;
                 for cy in lo[1]..=hi[1] {
@@ -7212,7 +7238,7 @@ pub(crate) mod terrain_voxels {
                                 ((hits as f64 / 64.0) * 255.0).round().clamp(1.0, 255.0) as u8
                             }
                         };
-                        grid.fill_voxel([cx, cy, cz], mat, occ)?;
+                        emit([cx, cy, cz], occ)?;
                     }
                 }
             }
@@ -7242,7 +7268,7 @@ pub(crate) mod terrain_voxels {
             return Ok(MultiValue::new());
         };
         let r_sq = radius * radius;
-        mutate_grid(ctx, id, mat != MATERIAL_AIR, |grid| {
+        fill_checked(ctx, id, mat, lo, hi, |emit| {
             for cx in lo[0]..=hi[0] {
                 let x0 = cx as f64 * CELL_SIZE;
                 let x1 = x0 + CELL_SIZE;
@@ -7287,7 +7313,7 @@ pub(crate) mod terrain_voxels {
                                 ((hits as f64 / 64.0) * 255.0).round().clamp(1.0, 255.0) as u8
                             }
                         };
-                        grid.fill_voxel([cx, cy, cz], mat, occ)?;
+                        emit([cx, cy, cz], occ)?;
                     }
                 }
             }
@@ -7333,7 +7359,7 @@ pub(crate) mod terrain_voxels {
         let obb_axes = axes(&cf);
         let id_axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
-        mutate_grid(ctx, id, mat != MATERIAL_AIR, |grid| {
+        fill_checked(ctx, id, mat, lo, hi, |emit| {
             for cx in lo[0]..=hi[0] {
                 let x0 = cx as f64 * CELL_SIZE;
                 for cy in lo[1]..=hi[1] {
@@ -7373,7 +7399,7 @@ pub(crate) mod terrain_voxels {
                         }
                         if hits > 0 {
                             let occ = ((hits as f64 / 64.0) * 255.0).round().clamp(1.0, 255.0) as u8;
-                            grid.fill_voxel([cx, cy, cz], mat, occ)?;
+                            emit([cx, cy, cz], occ)?;
                         }
                     }
                 }
@@ -7417,7 +7443,7 @@ pub(crate) mod terrain_voxels {
         let obb_axes = axes(&cf);
         let id_axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
-        mutate_grid(ctx, id, mat != MATERIAL_AIR, |grid| {
+        fill_checked(ctx, id, mat, lo, hi, |emit| {
             for cx in lo[0]..=hi[0] {
                 let x0 = cx as f64 * CELL_SIZE;
                 for cy in lo[1]..=hi[1] {
@@ -7459,7 +7485,7 @@ pub(crate) mod terrain_voxels {
                         }
                         if hits > 0 {
                             let occ = ((hits as f64 / 64.0) * 255.0).round().clamp(1.0, 255.0) as u8;
-                            grid.fill_voxel([cx, cy, cz], mat, occ)?;
+                            emit([cx, cy, cz], occ)?;
                         }
                     }
                 }
@@ -7532,7 +7558,8 @@ pub(crate) mod terrain_voxels {
         if dims.contains(&0) {
             return Ok(MultiValue::new());
         }
-        mutate_grid(ctx, id, mat != MATERIAL_AIR, |grid| {
+        let hi = std::array::from_fn(|i| c_min[i] + dims[i] as i32 - 1);
+        fill_checked(ctx, id, mat, c_min, hi, |emit| {
             for ix in 0..dims[0] {
                 for iy in 0..dims[1] {
                     for iz in 0..dims[2] {
@@ -7541,7 +7568,7 @@ pub(crate) mod terrain_voxels {
                             c_min[1] + iy as i32,
                             c_min[2] + iz as i32,
                         ];
-                        grid.set_voxel(cell, mat, 255)?;
+                        emit(cell, 255)?;
                     }
                 }
             }
@@ -7578,7 +7605,28 @@ pub(crate) mod terrain_voxels {
             c_min[1] + dims[1] as i32,
             c_min[2] + dims[2] as i32,
         ];
-        if src_mat != MATERIAL_AIR {
+        if src_mat == MATERIAL_AIR {
+            // Existing received solids do not consume a sparse slot when
+            // replacing air. Count holes against the merged view.
+            with_grid(ctx,id,|grid| {
+                let free = MAX_TERRAIN_CELLS - grid.map_or(0,TerrainGrid::len);
+                if dims.iter().product::<usize>() <= free {return Ok(())}
+                let w=ctx.borrow();
+                let source=snapshot::Snapshot::read(&w,id);
+                let mut needed=0;
+                for x in c_min[0]..c_max_excl[0] {
+                    for y in c_min[1]..c_max_excl[1] {
+                        for z in c_min[2]..c_max_excl[2] {
+                            if snapshot::lookup(grid, source.as_ref(), [x,y,z]).is_none() {
+                                needed+=1;
+                                if needed>free {return Err(err("Terrain sparse voxel cell limit (65536) exceeded"))}
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        } else {
             if let Some(cuts) = snapshot::Cuts::new(ctx, id) {
                 cuts.replace(ctx, id, c_min, c_max_excl, src_mat, dst_mat);
             }

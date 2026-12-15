@@ -1600,6 +1600,29 @@ fn terrain_invalid_channel_edits_are_atomic_and_bounds_must_align() -> mlua::Res
 }
 
 #[test]
+fn terrain_failed_fill_keeps_received_water_and_uses_only_real_air_slots() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[256,0,0],"cell_size":[4,4,4],
+            "dimensions":[2,1,1],"occupancy":[true,false],"materials":[2048,896]
+        }}
+    })]);
+    lua.load(r#"
+        local t,v,m=workspace.Terrain,Vector3.new,Enum.Material
+        t:FillRegion(Region3.new(Vector3.zero,v(256,128,128)),4,m.Grass)
+        t:FillBlock(CFrame.new(2,2,2),v(4,4,4),m.Air)
+        local r=Region3.new(v(256,0,0),v(264,4,4))
+        assert(not pcall(function() t:FillRegion(r,4,m.Sand) end))
+        local before=t:ReadVoxels(r,4)
+        assert(before[1][1][1]==m.Water and before[2][1][1]==m.Air,"received layer lost")
+        t:ReplaceMaterial(r,4,m.Air,m.Sand)
+        local after=t:ReadVoxels(r,4)
+        assert(after[1][1][1]==m.Water and after[2][1][1]==m.Sand,"water counted as air")
+    "#).exec()
+}
+
+#[test]
 fn terrain_full_grid_rejects_growth_but_allows_in_place_voxel_swaps() -> mlua::Result<()> {
     let (lua, _world) = spatial_test_world(vec![]);
     lua.load(
@@ -1610,6 +1633,28 @@ fn terrain_full_grid_rejects_growth_but_allows_in_place_voxel_swaps() -> mlua::R
         assert(t:CountCells() == 65536)
         -- Touch an existing cell first, then overflow on the second update.
         local overflow = Region3.new(Vector3.new(252,0,0),Vector3.new(260,4,4))
+        local v,cf=Vector3.new,CFrame.new(256,2,2)
+        for _,fill in {
+            function() t:FillRegion(overflow,4,m.Rock) end,
+            function() t:FillBlock(cf,v(8,4,4),m.Rock) end,
+            function() t:FillWedge(cf,v(8,4,4),m.Rock) end,
+            function() t:FillCylinder(cf,4,2,m.Rock) end,
+            function() t:FillBall(cf.Position,2,m.Rock) end,
+        } do
+            local ok,msg=pcall(fill)
+            assert(not ok and string.find(msg,"sparse voxel cell limit"),tostring(msg))
+            local after=t:ReadVoxels(overflow,4)
+            assert(after[1][1][1]==m.Grass and after[2][1][1]==m.Air,"partial fill")
+        end
+        -- A bounding box crossing the limit is legal if no new voxel is occupied.
+        t:FillCylinder(CFrame.new(255,2,2),4,1.1,m.Rock)
+        assert(t:ReadVoxels(overflow,4)[1][1][1]==m.Rock)
+        t:FillBlock(CFrame.new(254,2,2),v(4,4,4),m.Grass)
+        t:FillBlock(CFrame.new(2,2,2),v(4,4,4),m.Air)
+        local holes=Region3.new(v(256,0,0),v(264,4,4))
+        assert(not pcall(function() t:ReplaceMaterial(holes,4,m.Air,m.Rock) end))
+        assert(t:CountCells()==65535 and t:ReadVoxels(holes,4)[1][1][1]==m.Air)
+        t:FillBlock(CFrame.new(2,2,2),v(4,4,4),m.Grass)
         local add, full = {{{m.Rock}},{{m.Sand}}}, {{{1}},{{1}}}
         assert(not pcall(function() t:WriteVoxels(overflow,4,add,full) end))
         assert(t:ReadVoxels(overflow,4)[1][1][1] == m.Grass)
