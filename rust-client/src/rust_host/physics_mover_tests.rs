@@ -37,7 +37,8 @@ fn run(scenario: &str) {
 #[test]
 fn releasing_stationary_anchored_chain_wakes_only_the_free_fragment() {
     for release in ["joint.Enabled=false", "joint:Destroy()", "anchor:Destroy()", "joint.Parent=nil",
-        "joint.Parent=workspace; anchor:Destroy()"] {
+        "joint.Parent=workspace; anchor:Destroy()", "anchor.Parent=nil",
+        "anchor.Anchored=false", "joint.Parent=holder; holder.Parent=nil"] {
         let (lua,ctx,sched) = tests::setup_world(Vec::new());
         lua.load(r#"
             workspace.Gravity = 100
@@ -56,6 +57,7 @@ fn releasing_stationary_anchored_chain_wakes_only_the_free_fragment() {
             anchor.Anchored = true
             joint = weld(anchor,link)
             weld(link,wall)
+            holder = Instance.new("Folder",workspace)
         "#).exec().unwrap();
         tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
         lua.load("assert(wall.Position.Y==50)").exec().unwrap();
@@ -65,7 +67,10 @@ fn releasing_stationary_anchored_chain_wakes_only_the_free_fragment() {
             assert(wall.Position.Y<49.6,"fragment did not fall")
             assert(math.abs(link.Position.Y-wall.Position.Y)<.001)
             assert(untouched.Position.Y==50)
-            if anchor.Parent then assert(anchor.Position.Y==50) end
+            if anchor.Parent and anchor.Anchored then assert(anchor.Position.Y==50) end
+            if anchor.Parent and not anchor.Anchored then
+                assert(math.abs(anchor.Position.Y-wall.Position.Y)<.001)
+            end
         "#).set_name(release).exec().unwrap();
     }
 }

@@ -500,9 +500,6 @@ impl SplitMotion {
         if !include_resting && !was_anchored && angular == [0.; 3] {
             return None;
         }
-        if include_resting && was_anchored {
-            return None;
-        }
         let linear = current_motion_or_zero(ctx, &root, "AssemblyLinearVelocity").ok()?;
         let center = assembly_center_for_motion(ctx, &root)?;
         let parts = members
@@ -580,6 +577,7 @@ fn moving(ctx: &WorldRef, id: &str) -> bool {
 /// A single parent edit may simultaneously detach and attach many
 /// rigid links. Intersect the old and new components to count each piece once.
 pub(crate) struct ParentMotion {
+    anchored: Vec<SplitMotion>,
     bodies: Vec<(usize, SplitMotion)>,
     pending: std::collections::BTreeMap<String, usize>,
 }
@@ -645,24 +643,50 @@ impl ParentMotion {
         Self::sample(ctx, parts)
     }
 
-    fn sample(ctx: &WorldRef, parts: std::collections::BTreeSet<String>) -> Option<Self> {
-        if !parts.iter().any(|p| moving(ctx, p)) {
-            return None;
+    fn sample(ctx: &WorldRef, mut parts: std::collections::BTreeSet<String>) -> Option<Self> {
+        let transfer = parts.iter().any(|p| moving(ctx, p));
+        if !transfer {
+            // Stationary groups need only a release check. Walk each rigid
+            // component once, even when moving a whole model of welds.
+            use crate::rust_host::joint_graph::{Graph, Scope};
+            let graph = Graph::build(ctx, Scope::Rigid).ok()?;
+            let mut visited = std::collections::HashSet::default();
+            let mut anchors = std::collections::BTreeSet::new();
+            for p in &parts {
+                if visited.contains(p.as_str()) { continue; }
+                let Ok(members) = graph.connected_ids(p, &mut visited) else { continue };
+                if members.is_empty() { continue; }
+                if let Some(anchor) = std::iter::once(p.as_str()).chain(members)
+                    .find(|id| part_mass_properties::anchored(ctx, id).ok() == Some(true))
+                {
+                    anchors.insert(anchor.to_owned());
+                }
+            }
+            parts = anchors;
         }
+        let mut anchored = Vec::new();
         let mut bodies = Vec::new();
         let mut pending = std::collections::BTreeMap::new();
-        for p in parts {
-            if pending.contains_key(&p) {
-                continue;
-            }
-            if let Some(mut body) = SplitMotion::sample(ctx, &p, &[], true) {
+        while let Some(p) = parts.pop_first() {
+            if let Some(mut body) = SplitMotion::sample(ctx, &p, &[], transfer) {
+                for member in &body.parts {
+                    parts.remove(member);
+                }
+                // Parent edits can remove a support without editing the weld.
+                // Keep pinned components out of the momentum-merge calculation.
+                if body.was_anchored {
+                    if body.parts.len() > 1 {
+                        anchored.push(body);
+                    }
+                    continue;
+                }
                 let ids = std::mem::take(&mut body.parts);
                 let len = ids.len();
                 pending.extend(ids.into_iter().map(|id| (id, bodies.len())));
                 bodies.push((len, body));
             }
         }
-        Some(Self { bodies, pending })
+        (!anchored.is_empty() || !pending.is_empty()).then_some(Self { anchored, bodies, pending })
     }
 
     fn resolve(
@@ -710,6 +734,9 @@ impl ParentMotion {
     }
 
     pub(crate) fn apply(mut self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+        for body in self.anchored.drain(..) {
+            body.apply(lua, ctx)?;
+        }
         while let Some((id, source)) = self.pending.pop_first() {
             let Ok(members) = mass_assembly_members(ctx, &id) else {
                 continue;
