@@ -17,47 +17,50 @@ pub(super) enum Award {
     Dated(i64),
 }
 
-fn host_award(lua: &Lua, ctx: &WorldRef, user: i64, badge: i64) -> Option<Award> {
-    let player = local_player_id(ctx)?;
-    if world::get_property(ctx, &player, "UserId").ok()?.as_i64()? != user {
-        return None;
-    }
-    let (u, b) = (user.to_string(), badge.to_string());
-    let stored = ctx.borrow().snapshot["client_api"]["badges"]
-        .get(&u)
-        .and_then(|row| row.get(&b))
-        .cloned();
-    let v = stored.or_else(|| client_data::lookup(lua, "badges", Some(&u), Some(&b)))?;
+fn parse_award(v: &Json, user: i64, badge: i64) -> Award {
     if let Some(flag) = v.as_bool() {
-        return Some(if flag { Award::Owned } else { Award::Absent });
+        return if flag { Award::Owned } else { Award::Absent };
     }
-    if ["badgeId", "BadgeId"]
-        .iter()
-        .any(|key| v.get(*key).is_some_and(|id| id.as_i64() != Some(badge)))
-    {
-        return Some(Award::Absent);
+    for (key, expected) in [("badgeId", badge), ("BadgeId", badge), ("userId", user), ("UserId", user)] {
+        if v.get(key).is_some_and(|id| id.as_i64() != Some(expected)) {
+            return Award::Absent;
+        }
     }
     let date = v
         .get("AwardedDate")
         .or_else(|| v.get("awardedDate"))
-        .unwrap_or(&v);
-    Some(crate::rust_host::temporal::award_millis(date).map_or(Award::Absent, Award::Dated))
+        .unwrap_or(v);
+    crate::rust_host::temporal::award_millis(date).map_or(Award::Absent, Award::Dated)
 }
 
 pub(super) fn award(lua: &Lua, ctx: &WorldRef, service: &str, user: i64, badge: i64) -> Award {
-    host_award(lua, ctx, user, badge).unwrap_or_else(|| {
-        if bool_attribute_override(
-            ctx,
-            service,
-            &format!("Badge_{user}_{badge}"),
-            &format!("Badge_{badge}"),
-        ) == Some(true)
+    let local = local_player_id(ctx).is_some_and(|p| player_user_id(ctx, &p) == user);
+    lookup_award(lua, ctx, service, user, local.then(|| user.to_string()).as_deref(), badge)
+}
+
+fn lookup_award(lua: &Lua, ctx: &WorldRef, service: &str, user: i64, local_key: Option<&str>, badge: i64) -> Award {
+    if let Some(key) = local_key {
+        let b = badge.to_string();
+        if let Some(row) = ctx.borrow().snapshot["client_api"]["badges"]
+            .get(key).and_then(|awards| awards.get(&b))
         {
-            Award::Owned
-        } else {
-            Award::Absent
+            return parse_award(row, user, badge);
         }
-    })
+        if let Some(row) = client_data::lookup(lua, "badges", Some(key), Some(&b)) {
+            return parse_award(&row, user, badge);
+        }
+    }
+    if bool_attribute_override(
+        ctx,
+        service,
+        &format!("Badge_{user}_{badge}"),
+        &format!("Badge_{badge}"),
+    ) == Some(true)
+    {
+        Award::Owned
+    } else {
+        Award::Absent
+    }
 }
 
 pub(super) fn batch(
@@ -94,8 +97,9 @@ pub(super) fn batch(
         }
     }
     let result = lua.create_table()?;
+    let local_key = uid.to_string();
     for badge in unique {
-        match award(lua, ctx, service, uid, badge) {
+        match lookup_award(lua, ctx, service, uid, Some(&local_key), badge) {
             Award::Absent => continue,
             _ if !details => result.raw_push(badge)?,
             Award::Owned => return Err(Error::runtime("Badge award date unavailable")),

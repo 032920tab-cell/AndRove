@@ -384,6 +384,32 @@ fn friend_history_projects_public_ids_and_distinguishes_server_from_universe() -
 }
 
 #[test]
+fn badge_queries_match_numeric_local_ids_and_reject_cross_user_awards() -> Result<()> {
+    use serde_json::json;
+    let (lua, w) = setup()?;
+    super::world::set_engine_property(&w, "player", "UserId", json!(10.0), None)?;
+    w.borrow_mut().snapshot["client_api"] = json!({"badges":{"10":{
+        "1":{"userId":10,"badgeId":1,"awardedDate":123},
+        "2":{"UserId":11,"BadgeId":2,"AwardedDate":124},
+        "3":{"userId":11,"UserId":10,"badgeId":3,"awardedDate":125},
+        "4":true
+    }}});
+    let check = lua.load(r#"
+        local b=game:GetService("BadgeService")
+        b:SetAttribute("Badge_10_2",true)
+        assert(b:UserHasBadgeAsync(10,1),"numeric local id")
+        assert(not b:UserHasBadgeAsync(10,2),"wrong owner")
+        assert(not b:UserHasBadgeAsync(10,3),"conflicting owner")
+        assert(table.concat(b:CheckUserBadgesAsync(10,{4,2,1,3,4}),",")=="4,1")
+        local rows=b:GetUserBadgesAsync(10,{2,1,3})
+        assert(#rows==1 and rows[1].BadgeId==1 and rows[1].AwardedDate.UnixTimestamp==123)
+    "#).into_function()?;
+    check.call::<()>(())?;
+    super::world::set_engine_property(&w, "player", "UserId", json!(10), None)?;
+    check.call::<()>(())
+}
+
+#[test]
 fn badge_queries_share_host_awards_and_preserve_milliseconds() -> Result<()> {
     use serde_json::json;
     let (lua, w) = setup()?;

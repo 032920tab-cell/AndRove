@@ -113,6 +113,7 @@ pub trait Provider: 'static {
     /// shape. Optional userId fields must match. `badges` takes user ID and
     /// badge ID as key/subkey. Return a bool for ownership only, Unix
     /// seconds, an ISO date or a {badgeId, awardedDate} award record.
+    /// Optional userId and badgeId fields must match both lookup keys.
     /// `allies` and `enemies` take the group ID and a decimal start index
     /// for a relatedGroups page, or just the group ID for a full array.
     /// Numeric IDs and ID-only entries resolve against local groupInfo;
