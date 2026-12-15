@@ -518,6 +518,34 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn subtracted_solids_preserve_channel_mass_and_offset_cavity_inertia() -> Result<()> {
+        let (lua, _world) = crate::rust_host::editable_tests::setup()?;
+        lua.load(r#"
+            local gs=game:GetService("GeometryService")
+            local block=Instance.new("Part")
+            block.Size=p(6,4,4)
+            block.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            local tool=Instance.new("Part")
+            tool.Size=p(2,2,6)
+            tool.Position=p(1,0,0)
+            local channel=gs:SubtractAsync(block,{tool})[1]
+            channel.Parent=workspace
+            assert(math.abs(channel.Mass-80)<.001,tostring(channel.Mass))
+            assert(math.abs(channel.CenterOfMass.X+.2)<.001,tostring(channel.CenterOfMass))
+            local torque=channel:AngularAccelerationToTorque(Vector3.xAxis)
+            assert(math.abs(torque.X-(256-80/3))<.001,tostring(torque))
+            tool.Size=p(2,2,2)
+            local cavity=gs:SubtractAsync(block,{tool})[1]
+            channel:SubstituteGeometry(cavity)
+            assert(math.abs(channel.Mass-88)<.001,tostring(channel.Mass))
+            assert(math.abs(channel.CenterOfMass.X+1/11)<.001,tostring(channel.CenterOfMass))
+            channel.Size=p(12,4,4)
+            assert(math.abs(channel.Mass-176)<.001,tostring(channel.Mass))
+            assert(math.abs(channel.CenterOfMass.X+2/11)<.001,tostring(channel.CenterOfMass))
+        "#).exec()
+    }
+
+    #[test]
     fn service_bakes_reusable_parts_and_pose_hulls() -> Result<()> {
         let (lua, _world) = crate::rust_host::editable_tests::setup()?;
         lua.load(

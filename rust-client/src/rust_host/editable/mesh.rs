@@ -892,6 +892,36 @@ fn part_from_geometry(
     solid_from_geometry(lua, ctx, mesh, opts, fields, "MeshPart")
 }
 
+type MeshEndpoint = [u64; 3];
+
+// BSP cuts can split a shared edge on only one of its faces. An oriented
+// segment contributes +1 at its start and -1 at its end along its line.
+// Balancing these events at every vertex cancels arbitrary subdivisions,
+// without comparing every unmatched edge to every other edge.
+fn closed_edges(edges: HashMap<(MeshEndpoint, MeshEndpoint), (i32, i32)>) -> bool {
+    let mut events = HashMap::<(MeshEndpoint, [i64; 3]), i32>::new();
+    for ((a, b), counts) in edges {
+        let sign = match counts {
+            (2, 0) => continue,
+            (1, sign) => sign,
+            _ => return false,
+        };
+        let delta = query::sub(b.map(f64::from_bits), a.map(f64::from_bits));
+        let length = query::dot(delta, delta).sqrt();
+        if length <= 1e-12 {
+            return false;
+        }
+        // Normalize the undirected line, retaining winding in the count.
+        let mut axis = delta.map(|x| (x / length * 1e6).round() as i64);
+        if axis < [0; 3] {
+            axis = axis.map(|x| -x);
+        }
+        *events.entry((a, axis)).or_default() += sign;
+        *events.entry((b, axis)).or_default() -= sign;
+    }
+    events.values().all(|&count| count == 0)
+}
+
 // Signed tetrahedra about the bounds center. Work in unit-box coordinates
 // so the six central moments can be rescaled without revisiting triangles.
 fn bake_mass(
@@ -925,7 +955,7 @@ fn bake_mass(
             second[k] += dv * (sum[i] * sum[j] + a[i] * a[j] + b[i] * b[j] + c[i] * c[j]) / 20.;
         }
     }
-    if edges.values().any(|&e| e != (2, 0)) || !(1e-12..=1.000001).contains(&volume.abs()) {
+    if !(1e-12..=1.000001).contains(&volume.abs()) || !closed_edges(edges) {
         return;
     }
     let mean = query::mul(first, volume.recip());
