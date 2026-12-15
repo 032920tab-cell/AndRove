@@ -16,11 +16,11 @@ struct Equation {
     rhs: f64,
     pivot: f64,
     value: f64,
-    rope: bool,
+    unilateral: bool,
     active: bool,
 }
 
-// A released rope has zero tension and a nonpositive remaining extension
+// A released stop has zero reaction and a nonpositive remaining violation
 // (or separation speed). Solve the remaining tridiagonal blocks together,
 // rechecking released neighbors after each change of the active set.
 fn solve_stops(work: &mut [Equation]) -> bool {
@@ -48,7 +48,7 @@ fn solve_stops(work: &mut [Equation]) -> bool {
             }
             eq.value -= next / eq.pivot;
             next = eq.coupling * eq.value;
-            if eq.rope && eq.value < 0. {
+            if eq.unilateral && eq.value < 0. {
                 eq.active = false;
                 changed = true;
             }
@@ -57,7 +57,7 @@ fn solve_stops(work: &mut [Equation]) -> bool {
             continue;
         }
         for i in 0..work.len() {
-            if work[i].active || !work[i].rope {
+            if work[i].active || !work[i].unilateral {
                 continue;
             }
             let left = if i == 0 {
@@ -89,20 +89,42 @@ struct Row {
     shift: f64,
     impulse: f64,
     slack: bool,
+    unilateral: bool,
 }
 
-fn length(mc: &MechanicalConstraintSpec) -> Option<f64> {
+fn bounds(mc: &MechanicalConstraintSpec) -> Option<(f64, f64)> {
     match mc.kind {
         ConstraintKind::Rod {
             length,
             limits: None,
-        }
-        | ConstraintKind::Rope {
+        } if length > 1e-6 => Some((length, length)),
+        ConstraintKind::Rope {
             length,
             winch: None,
             ..
-        } if length > 1e-6 => Some(length),
+        } if length > 1e-6 => Some((0., length)),
+        ConstraintKind::Spring {
+            limits_enabled: true,
+            min_length,
+            max_length,
+            ..
+        } if max_length > 1e-6 => Some((min_length, max_length)),
         _ => None,
+    }
+}
+
+// Orient the axis into the forbidden region. A positive reaction then
+// pulls at a maximum and pushes at a minimum. Locked stops allow both.
+fn stop(mc: &MechanicalConstraintSpec, distance: f64) -> Option<(f64, f64, bool)> {
+    let (lo, hi) = bounds(mc)?;
+    if lo == hi {
+        Some((hi, 1., false))
+    } else if distance >= hi - 1e-10 {
+        Some((hi, 1., true))
+    } else if lo > 0. && distance <= lo + 1e-10 {
+        Some((lo, -1., true))
+    } else {
+        None
     }
 }
 
@@ -119,7 +141,7 @@ impl Chains {
         let mut result = Self::default();
         if linked
             .iter()
-            .filter(|&&i| length(&joints[i]).is_some())
+            .filter(|&&i| bounds(&joints[i]).is_some())
             .nth(1)
             .is_none()
         {
@@ -128,7 +150,7 @@ impl Chains {
         let mut adjacent = vec![[None; 2]; bodies.len()];
         for &i in linked {
             let mc = &joints[i];
-            if length(mc).is_none() {
+            if bounds(mc).is_none() {
                 continue;
             }
             if ends(mc)
@@ -204,12 +226,12 @@ impl Chains {
                     .iter()
                     .position(|&i| {
                         let mc = &joints[i];
-                        let ConstraintKind::Rope { length, .. } = mc.kind else {
+                        if matches!(mc.kind, ConstraintKind::Rod { .. }) {
                             return false;
-                        };
+                        }
                         let p = eval_endpoint(&mc.ep0, bodies).0;
                         let q = eval_endpoint(&mc.ep1, bodies).0;
-                        len3(sub3(q, p)) < length - 1e-10
+                        stop(mc, len3(sub3(q, p))).is_none()
                     })
                     .unwrap_or(path.len());
                 if n >= 2
@@ -252,11 +274,14 @@ impl Chains {
             let (q, _, u, _, b, _) = eval_endpoint(&mc.ep1, bodies);
             let delta = sub3(q, p);
             let dist = len3(delta);
-            let error = dist - length(mc).unwrap();
-            if dist < 1e-8 || (matches!(mc.kind, ConstraintKind::Rope { .. }) && error < -1e-10) {
+            let Some((target, sign, unilateral)) = stop(mc, dist) else {
+                break;
+            };
+            let error = sign * (dist - target);
+            if dist < 1e-8 {
                 break;
             }
-            let axis = scale3(delta, dist.recip());
+            let axis = scale3(delta, sign / dist);
             let current = ends(mc);
             // Pose projection translates the centers. Velocity impulses at
             // the actual attachments also rotate each body. Cache I^-1(r×n)
@@ -296,6 +321,7 @@ impl Chains {
                 shift: error,
                 impulse: speed + rebound,
                 slack: false,
+                unilateral,
             };
             if let Some(last) = rows.last() {
                 // Reversing either attachment order reverses the shared
@@ -322,7 +348,7 @@ impl Chains {
         }
         for velocity in [false, true] {
             work.clear();
-            for (&i, row) in path.iter().zip(rows.iter()) {
+            for row in rows.iter() {
                 let (diagonal, coupling, rhs) = if velocity {
                     (row.velocity_diagonal, row.velocity_coupling, row.impulse)
                 } else {
@@ -334,7 +360,7 @@ impl Chains {
                     rhs,
                     pivot: 0.,
                     value: 0.,
-                    rope: !row.slack && matches!(joints[i].kind, ConstraintKind::Rope { .. }),
+                    unilateral: !row.slack && row.unilateral,
                     active: !row.slack,
                 });
             }
@@ -346,8 +372,8 @@ impl Chains {
                     row.impulse = eq.value;
                 } else {
                     row.shift = eq.value;
-                    // A neighboring correction can shorten a previously taut
-                    // rope. Keep it out of the velocity solve until contact.
+                    // A neighboring correction can release a distance stop.
+                    // Keep it out of the velocity solve until contact.
                     if !eq.active {
                         let left = if k == 0 {
                             0.

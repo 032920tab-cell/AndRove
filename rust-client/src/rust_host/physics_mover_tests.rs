@@ -3492,6 +3492,38 @@ fn taut_rope_releases_without_unloading_the_supporting_chain() {
 }
 
 #[test]
+fn spring_stops_carry_long_chains_in_compression_and_tension() {
+    run(r#"
+        workspace.Gravity = 60
+        p.Anchored = true
+        for _,sign in {-1,1} do
+            local previous,parts,links = a,{},{}
+            for i=1,10 do
+                local q,b = body(0)
+                q.Position = p.Position+v(0,sign*3*i,0)
+                local j = Instance.new("SpringConstraint",workspace)
+                j.Attachment0,j.Attachment1 = previous,b
+                j.LimitsEnabled,j.FreeLength,j.Stiffness,j.Damping = true,3,0,0
+                j.MinLength = if sign>0 or i%3==0 then 3 else 1
+                j.MaxLength = if sign<0 or i%3==0 then 3 else 5
+                previous,parts[i],links[i] = b,q,j
+            end
+            step()
+            for i,q in parts do
+                near(q.AssemblyLinearVelocity,Vector3.zero,"velocity "..i)
+                near(q.Position,p.Position+v(0,sign*3*i,0),"stop "..i)
+                near(links[i]:GetDebugAppliedForce(1),v(0,480*(11-i),0),"support "..i)
+            end
+            links[8].LimitsEnabled=false
+            step()
+            near(parts[7].AssemblyLinearVelocity,Vector3.zero,"supported span")
+            near(parts[10].AssemblyLinearVelocity,v(0,-1,0),"released span")
+            for i,q in parts do links[i]:Destroy() q:Destroy() end
+        end
+    "#)
+}
+
+#[test]
 fn long_distance_chains_support_unequal_weights_in_any_link_order() {
     run(r#"
         workspace.Gravity = 60
