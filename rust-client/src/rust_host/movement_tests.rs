@@ -656,6 +656,61 @@ fn tool_lifecycle_signals_local_mouse_cas_and_grip_basis_sync() {
 }
 
 #[test]
+fn accessory_weld_resolves_nested_bone_and_handle_offsets() {
+    let (lua, _world) = runtime();
+    lua.load(r#"
+        local char=game:GetService("Players").LocalPlayer.Character
+        local hum=char.Humanoid
+        local head=Instance.new("Part",char)
+        head.Name="Head"
+        head.CFrame=CFrame.new(4,5,6)*CFrame.Angles(0,0.4,0)
+        local skull=Instance.new("Bone",head)
+        skull.Name="Skull"
+        skull.CFrame=CFrame.new(0,1,0)*CFrame.Angles(0,0,0.5)
+        local top=Instance.new("Bone",skull)
+        top.Name="Top"
+        top.CFrame=CFrame.new(0.5,0,0)
+        local socket=Instance.new("Attachment",top)
+        socket.Name="CrownSocket"
+        socket.Position=Vector3.yAxis
+        local hat=Instance.new("Accessory")
+        local handle=Instance.new("Part",hat)
+        handle.Name="Handle"
+        local base=Instance.new("Bone",handle)
+        base.Name="HatBase"
+        base.CFrame=CFrame.new(0,-0.25,0)*CFrame.Angles(0.1,0,0)
+        local pin=Instance.new("Attachment",base)
+        pin.Name=socket.Name
+        pin.Position=Vector3.xAxis
+        hum:AddAccessory(hat)
+        local weld=assert(handle:FindFirstChild("AccessoryWeld"),"nested socket missed")
+        local function check()
+            assert(weld.Part0==handle and weld.Part1==head)
+            assert((weld.C0.Position-(base.CFrame*pin.CFrame).Position).Magnitude<1e-5)
+            assert((weld.C1.Position-(skull.CFrame*top.CFrame*socket.CFrame).Position).Magnitude<1e-5)
+            assert((pin.WorldPosition-socket.WorldPosition).Magnitude<1e-4)
+            assert((pin.WorldAxis-socket.WorldAxis).Magnitude<1e-4)
+        end
+        check()
+        skull.Position=Vector3.new(1,2,3)
+        hum:AddAccessory(hat)
+        assert(handle.AccessoryWeld==weld)
+        check()
+        local other=Instance.new("Part",char)
+        local direct=Instance.new("Attachment",other)
+        direct.Name=socket.Name
+        hum:AddAccessory(hat)
+        assert(weld.Part1==other,"direct socket should win")
+        direct:Destroy()
+        hum:AddAccessory(hat)
+        check()
+        socket:Destroy()
+        hum:AddAccessory(hat)
+        assert(weld.Part1==nil)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn humanoid_accessories_add_get_remove_and_weld_attachment_or_head_fallback() {
     let (lua, _world) = runtime();
     lua.load(

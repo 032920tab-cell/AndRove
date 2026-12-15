@@ -13,7 +13,42 @@ pub(super) fn body_nodes(w: &world::World, model: &str) -> Vec<String> {
 #[derive(Default)]
 struct Body {
     head: Option<String>,
-    sockets: HashMap<String, (String, String)>,
+    sockets: HashMap<String, (String, String, bool)>,
+}
+
+// Traverse attachment chains only, never a child part or a nested accessory.
+// Keep direct sockets first and resolve transforms only for the matched pair.
+fn sockets(w: &world::World, part: &str) -> (Vec<String>, usize) {
+    let mut ids = w.live_children(part);
+    ids.retain(|id| matches!(w.nodes.class_name(id), Some("Attachment" | "Bone")));
+    let direct = ids.len();
+    let mut cursor = 0;
+    let mut level_end = ids.len();
+    for _ in 1..256 {
+        while cursor < level_end {
+            let children = w.live_children(&ids[cursor]);
+            ids.extend(children.into_iter().filter(|id|
+                matches!(w.nodes.class_name(id), Some("Attachment" | "Bone"))));
+            cursor += 1;
+        }
+        if ids.len() == level_end { break; }
+        level_end = ids.len();
+    }
+    (ids, direct)
+}
+
+fn socket_offset(ctx: &WorldRef, part: &str, socket: &str) -> Option<CFrameValue> {
+    let w = ctx.borrow();
+    let mut id = socket.to_owned();
+    let mut frame = read_cframe_or_identity(ctx, &id, "CFrame");
+    for _ in 0..256 {
+        id = w.nodes.live_parent(&id)?;
+        if id == part {
+            return Some(frame);
+        }
+        frame = compose(&read_cframe_or_identity(ctx, &id, "CFrame"), &frame);
+    }
+    None
 }
 
 impl Body {
@@ -27,14 +62,13 @@ impl Body {
             {
                 body.head = Some(part.to_owned());
             }
-            for child in w.live_children(part) {
-                if !matches!(w.nodes.class_name(&child), Some("Attachment" | "Bone")) {
-                    continue;
-                }
+            let (ids, direct) = sockets(&w, part);
+            for (index, child) in ids.into_iter().enumerate() {
                 if let Some(name) = w.nodes.header_name(&child) {
-                    body.sockets
-                        .entry(name.into_owned())
-                        .or_insert_with(|| (part.to_owned(), child));
+                    let nested = index >= direct;
+                    if body.sockets.get(name.as_ref()).is_none_or(|entry| entry.2 && !nested) {
+                        body.sockets.insert(name.into_owned(), (part.to_owned(), child, nested));
+                    }
                 }
             }
         }
@@ -49,19 +83,16 @@ impl Body {
     ) -> Option<(String, CFrameValue, CFrameValue)> {
         let w = ctx.borrow();
         let mut named = false;
-        for pin in w.live_children(handle) {
-            if !matches!(w.nodes.class_name(&pin), Some("Attachment" | "Bone")) {
-                continue;
-            }
+        for pin in sockets(&w, handle).0 {
             named = true;
             let Some(name) = w.nodes.header_name(&pin) else {
                 continue;
             };
-            if let Some((part, socket)) = self.sockets.get(name.as_ref()) {
+            if let Some((part, socket, _)) = self.sockets.get(name.as_ref()) {
                 return Some((
                     part.clone(),
-                    read_cframe_or_identity(ctx, &pin, "CFrame"),
-                    read_cframe_or_identity(ctx, socket, "CFrame"),
+                    socket_offset(ctx, handle, &pin)?,
+                    socket_offset(ctx, part, socket)?,
                 ));
             }
         }
