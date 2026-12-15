@@ -420,25 +420,25 @@ fn slots(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> Result<MultiValu
 }
 pub(in crate::rust_host::editable) fn install(ctx: &WorldRef) {
     world::register_method(ctx, "WrapDeformer", "SetCageMeshContent", set_cage);
-    world::register_method(ctx, "WrapDeformer", "CreateEditableMeshAsync", deform);
-    world::register_method(ctx, "WrapDeformer", "GetDeformedCFrameAsync", deformed_pose);
-    world::register_method(
+    async_asset!(ctx, "WrapDeformer", "CreateEditableMeshAsync", deform);
+    async_asset!(ctx, "WrapDeformer", "GetDeformedCFrameAsync", deformed_pose);
+    async_asset!(
         ctx,
         "WrapTarget",
         "CreateTextureInCageSpaceAsync",
         |l, c, i, a| transfer(l, c, i, a, false),
     );
-    world::register_method(
+    async_asset!(
         ctx,
         "WrapTarget",
         "CreateTextureInTargetSpaceAsync",
         |l, c, i, a| transfer(l, c, i, a, true),
     );
-    world::register_method(
+    async_asset!(
         ctx,
         "WrapTextureTransfer",
         "PrepareProjectionMeshDataAsync",
         prepare,
     );
-    world::register_method(ctx, "MeshPart", "GetSurfaceSlotsAsync", slots);
+    async_asset!(ctx, "MeshPart", "GetSurfaceSlotsAsync", slots);
 }

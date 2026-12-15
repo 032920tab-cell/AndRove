@@ -1549,9 +1549,48 @@ fn avatar_rules_apply_atomically_and_makeup_tracks_the_rendered_decal() -> Resul
 }
 
 #[test]
+fn native_asset_jobs_capture_options_and_commit_after_resume() -> Result<()> {
+    let (lua, _w) = setup()?;
+    let sched = scheduler_for(&lua)?;
+    lua.load(r#"
+        local mesh=assets:CreateEditableMesh()
+        mesh:AddTriangle(mesh:AddVertex(p(0,0,0)),mesh:AddVertex(p(1,0,0)),mesh:AddVertex(p(0,1,0)))
+        local src=Content.fromObject(mesh)
+        local opts={FixedSize=false,CollisionFidelity=Enum.CollisionFidelity.Box}
+        pixel=Content.fromObject(assets:CreateEditableImage({Size=v(1,1)}))
+        local maps={ColorMap=pixel}
+        local layers={maps}
+        decal=Instance.new("Decal")
+        local deform=Instance.new("WrapDeformer")
+        assert(deform.CreateEditableMeshAsync~=assets.CreateEditableMeshAsync)
+        assert(not pcall(deform.CreateEditableMeshAsync,assets))
+        assert(not pcall(assets.CreateEditableMeshAsync,deform,src))
+        task.spawn(function() copy=assets:CreateEditableMeshAsync(src,opts) end)
+        task.spawn(function() part=assets:CreateMeshPartAsync(src,opts) end)
+        task.spawn(function() surface=assets:CreateSurfaceAppearanceAsync(maps) end)
+        task.spawn(function() image=assets:CreateEditableImageAsync(pixel) end)
+        task.spawn(function() status,saved=assets:CreateDataModelContentAsync(pixel) end)
+        task.spawn(function() composed=select('#',assets:ComposeDecalAsync(decal,layers)) end)
+        assert(not (copy or part or surface or image or status or composed or decal.ColorMapContent.Object))
+        table.clear(opts)
+        table.clear(maps)
+        table.clear(layers)
+    "#).exec()?;
+    tick(&lua, &sched);
+    lua.load(r#"
+        assert(not copy.FixedSize and part.CollisionFidelity==Enum.CollisionFidelity.Box)
+        assert(surface.ColorMapContent==pixel and image~=pixel.Object and image.Size==v(1,1))
+        assert(status==Enum.CreateContentResult.Success and saved.SourceType==Enum.ContentSourceType.Opaque)
+        assert(composed==0 and decal.ColorMapContent.Object.Size==v(1,1))
+    "#).exec()
+}
+
+#[test]
 fn wrap_field_moves_positions_and_uv_transfer_round_trips() -> Result<()> {
     let (lua, _w) = setup()?;
+    let sched = scheduler_for(&lua)?;
     lua.load(r#"
+        task.spawn(function()
         local function quad(z,flip)
             local m=assets:CreateEditableMesh()
             local a,b,c,d=m:AddVertex(p(-1,-1,z)),m:AddVertex(p(1,-1,z)),m:AddVertex(p(1,1,z)),m:AddVertex(p(-1,1,z))
@@ -1599,7 +1638,15 @@ fn wrap_field_moves_positions_and_uv_transfer_round_trips() -> Result<()> {
         assert(bytes(restored)==bytes(mirrored))
         cage:SetPosition(key,p(-2,-1,0))
         assert(not pcall(restored.DrawImageProjected,restored,transfer,cfg,brush))
-    "#).exec()
+        finishedWrap=true
+        end)
+    "#).exec()?;
+    // Mesh part creation followed by six independent mesh/wrap waits.
+    for _ in 0..7 {
+        lua.load("assert(not finishedWrap)").exec()?;
+        tick(&lua, &sched);
+    }
+    lua.load("assert(finishedWrap)").exec()
 }
 
 #[test]

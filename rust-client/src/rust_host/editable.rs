@@ -18,6 +18,15 @@ use std::{
     collections::HashMap,
     rc::{Rc, Weak},
 };
+// Register each binding with a non-capturing getter so the async wrapper is
+// built only if a script actually reads that member.
+macro_rules! async_asset {
+    ($ctx:expr, $class:literal, $name:literal, $method:expr $(,)?) => {
+        world::register_class_keyed_getter($ctx, $class, $name, |lua, ctx, _, _| {
+            async_asset_method(lua, ctx, $class, $name, $method)
+        })
+    };
+}
 mod image;
 pub(super) use mesh::wrap::forget_projection;
 mod preview;
@@ -546,26 +555,51 @@ fn data_model_content(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> 
         super::values::from_json(lua, &content)?,
     ]))
 }
+fn async_asset_method(
+    lua: &Lua,
+    ctx: &WorldRef,
+    class: &'static str,
+    name: &'static str,
+    method: world::Method,
+) -> Result<Option<Value>> {
+    // AssetService and WrapDeformer both expose CreateEditableMeshAsync.
+    let key = format!("Rove.Editable.{class}");
+    let module = match lua.named_registry_value::<Option<Table>>(&key)? {
+        Some(t) => t,
+        None => {
+            let t = lua.create_table()?;
+            lua.set_named_registry_value(&key, &t)?;
+            t
+        }
+    };
+    if !module.raw_get::<Value>(name)?.is_function() {
+        let weak = Rc::downgrade(ctx);
+        let run = lua.create_function(move |lua, mut args: MultiValue| {
+            let ctx = weak.upgrade().ok_or_else(|| err("World released"))?;
+            let id = args.pop_front()
+                .and_then(|v| world::instance_id_in(&v, &ctx))
+                .filter(|id| ctx.borrow().nodes.is_live(id) && world::is_a(&ctx, id, class))
+                .ok_or_else(|| err(format!("Expected live {class}")))?;
+            method(lua, &ctx, &id, args)
+        })?;
+        let body = lua.load(include_str!("editable/async.luau"))
+            .set_name(name)
+            .call::<mlua::Function>((name, run))?;
+        module.raw_set(name, body)?;
+    }
+    super::engine_methods::yielding(lua, ctx, class, name, module)
+}
+
 pub(super) fn install(ctx: &WorldRef) {
     image::wireframe::install(ctx);
     mesh::wrap::install(ctx);
-    world::register_method(
-        ctx,
-        "AssetService",
-        "CreateDataModelContentAsync",
-        data_model_content,
-    );
-    world::register_method(ctx, "AssetService", "ComposeDecalAsync", image::compose);
+    async_asset!(ctx, "AssetService", "CreateDataModelContentAsync", data_model_content);
+    async_asset!(ctx, "AssetService", "ComposeDecalAsync", image::compose);
     mesh::solids::install(ctx);
-    world::register_method(
-        ctx,
-        "AssetService",
-        "CreateSurfaceAppearanceAsync",
-        make_surface,
-    );
-    world::register_method(ctx, "AssetService", "CreateMeshPartAsync", mesh::make_part);
+    async_asset!(ctx, "AssetService", "CreateSurfaceAppearanceAsync", make_surface);
+    async_asset!(ctx, "AssetService", "CreateMeshPartAsync", mesh::make_part);
     world::register_method(ctx, "AssetService", "CreateEditableMesh", mesh::create);
-    world::register_method(ctx, "AssetService", "CreateEditableMeshAsync", mesh::copy);
+    async_asset!(ctx, "AssetService", "CreateEditableMeshAsync", mesh::copy);
     world::register_method(ctx, "AssetService", "CreateEditableImage", image::create);
-    world::register_method(ctx, "AssetService", "CreateEditableImageAsync", image::copy);
+    async_asset!(ctx, "AssetService", "CreateEditableImageAsync", image::copy);
 }
