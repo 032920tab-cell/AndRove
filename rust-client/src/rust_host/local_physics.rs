@@ -5582,8 +5582,26 @@ fn project_mechanical_constraint(
             ..
         } => {
             // 1. Lock relative orientation of slider Attachment1 to rail Attachment0.
-            let (_, r0_init, _, spin0, inv_m0, inv_i0) = eval_endpoint(&mc.ep0, assemblies);
-            let (_, r1_init, _, spin1, inv_m1, inv_i1) = eval_endpoint(&mc.ep1, assemblies);
+            let (start0, r0_init, vel0, spin0, inv_m0, inv_i0) = eval_endpoint(&mc.ep0, assemblies);
+            let (start1, r1_init, vel1, spin1, inv_m1, inv_i1) = eval_endpoint(&mc.ep1, assemblies);
+            // Both impacts use the same incoming pose and velocities. An
+            // angular rebound changes the speed at an offset attachment;
+            // that change isn't a second incoming rail impact.
+            let simultaneous = spin.as_ref().filter(|_| limits_enabled).and_then(|spin| {
+                let axis = col0(&r0_init);
+                let station = dot3(sub3(start1, start0), axis);
+                let rail = slider::Stop::at(station, lower_limit.min(upper_limit), lower_limit.max(upper_limit));
+                if !matches!(rail, slider::Stop::Lower | slider::Stop::Upper) {
+                    return None;
+                }
+                let angular = spin.angular_stop(&r0_init, &r1_init)?;
+                let rate = dot3(sub3(spin1, spin0), col0(&r1_init));
+                if !angular.blocks(rate) {
+                    return None;
+                }
+                let slide = dot3(sub3(vel1, vel0), axis);
+                Some(slider::Impact { slide, rate, target: rail.target(slide, restitution)?, angular })
+            });
             if let Some(spin) = spin {
                 spin.project(mc, assemblies);
             } else if inv_i0 > 0. && inv_i1 > 0. {
@@ -5614,7 +5632,7 @@ fn project_mechanical_constraint(
 
             // 2. Project perpendicular position & velocity onto Attachment0 X-axis, plus linear limits.
             let (p0, r0, v0, w0, _, _) = eval_endpoint(&mc.ep0, assemblies);
-            let (p1, r1, v1, _, _, _) = eval_endpoint(&mc.ep1, assemblies);
+            let (p1, r1, v1, w1, _, _) = eval_endpoint(&mc.ep1, assemblies);
             let inv_sum = inv_m0 + inv_m1;
             if inv_sum <= 0.0 {
                 return;
@@ -5658,7 +5676,7 @@ fn project_mechanical_constraint(
                             None
                         },
                     });
-                    slider::velocity(a, b, axis, total_pos_err, limit_hit, restitution, pivot);
+                    slider::velocity(a, b, axis, total_pos_err, limit_hit, restitution, pivot, simultaneous);
                     return;
                 }
             }
@@ -5667,11 +5685,25 @@ fn project_mechanical_constraint(
             let dv = sub3(sub3(v1, v0), cross3(w0, scale3(axis, station)));
             let vs = dot3(dv, axis);
             let mut vel_corr = sub3(dv, scale3(axis, vs));
-            if let Some(target) = limit_hit.target(vs, restitution) {
+            let target = simultaneous.map(|hit| {
+                let (i, sign) = if let Some(i) = mc.ep1.body() { (i, 1.) }
+                    else { (mc.ep0.body().unwrap(), -1.) };
+                let body = &mut assemblies[i];
+                let twist = col0(&r1);
+                let pivot = sub3(p1, scale3(total_pos_err, inv_m1 / inv_sum));
+                let tangent = cross3(twist, sub3(body.center(), pivot));
+                let rate = dot3(sub3(w1, w0), twist);
+                let (target, rebound) = hit.resolve(rate, body.mass, body.mass * dot3(tangent, axis),
+                    dot3(twist, body.momentum(twist)) + body.mass * dot3(tangent, tangent));
+                body.ang_vel = add3(body.ang_vel, scale3(twist, sign * (rebound - rate)));
+                body.lin_vel = add3(body.lin_vel, scale3(tangent, sign * (rebound - rate)));
+                target
+            });
+            if let Some(target) = target.or_else(|| limit_hit.target(vs, restitution)) {
                 // A locked rail already uses the full pivot inertia in
                 // fixed_drive. Reapplying a slide impact here would undo
                 // the angular stop's rebound when the pivot is off-center.
-                if let (Some(spin), slider::Stop::Lower | slider::Stop::Upper) = (spin, limit_hit) {
+                if let (None, Some(spin), slider::Stop::Lower | slider::Stop::Upper) = (simultaneous, spin, limit_hit) {
                     spin.rail_impact(mc, assemblies, axis, target - vs);
                 }
                 vel_corr = add3(vel_corr, scale3(axis, vs - target));

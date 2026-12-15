@@ -2197,6 +2197,55 @@ fn cylinder_angular_rebound_respects_free_and_locked_slide() {
 }
 
 #[test]
+fn inclined_cylinder_simultaneous_impacts_use_both_incoming_speeds() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        b.CFrame=CFrame.new(0,0,2)*CFrame.Angles(0,0,math.pi/2)
+        local c=Instance.new("CylindricalConstraint",workspace)
+        c.Attachment0,c.Attachment1=a,b
+        c.InclinationAngle=90
+        c.LimitsEnabled,c.AngularLimitsEnabled=true,true
+        c.Restitution,c.AngularRestitution=.5,.5
+        for _,d in {1,-1} do
+            c.LowerLimit,c.UpperLimit=math.min(0,-5*d),math.max(0,-5*d)
+            c.LowerAngle,c.UpperAngle=math.min(0,45*d),math.max(0,45*d)
+            q.CFrame=p.CFrame*CFrame.new(0,0,-2)
+            q.AssemblyLinearVelocity=v(11*d,0,0)
+            q.AssemblyAngularVelocity=v(0,-2*d,0)
+            -- Slide at the attachment is 11 - 2*2 = 7, not the
+            -- speed at the center or the speed after angular rebound.
+            workspace:StepPhysics(1/240)
+            near(q:GetVelocityAtPosition(b.WorldPosition),v(-3.5*d,0,0),"slide rebound")
+            near(q.AssemblyAngularVelocity,v(0,d,0),"twist rebound")
+            near(q.AssemblyLinearVelocity,v(-5.5*d,0,0),"center rebound")
+            -- With both incoming rates positive the rail impulse alone
+            -- separates the twist faster than its restitution target.
+            c.LowerAngle,c.UpperAngle=math.min(0,-45*d),math.max(0,-45*d)
+            q.CFrame=p.CFrame*CFrame.new(0,0,-2)
+            q.AssemblyLinearVelocity=v(3*d,0,0)
+            q.AssemblyAngularVelocity=v(0,2*d,0)
+            workspace:StepPhysics(1/240)
+            near(q:GetVelocityAtPosition(b.WorldPosition),v(-3.5*d,0,0),"released slide")
+            near(q.AssemblyAngularVelocity,v(0,-2.5*d,0),"released twist")
+            -- With two equal free bodies the reduced mass is 4.
+            p.Anchored=false
+            q.CFrame=p.CFrame*CFrame.new(0,0,-2)
+            q.AssemblyLinearVelocity=v(3*d,0,0)
+            q.AssemblyAngularVelocity=v(0,2*d,0)
+            workspace:StepPhysics(1/240)
+            near(q.AssemblyLinearVelocity+p.AssemblyLinearVelocity,v(3*d,0,0),"total momentum")
+            near(q:GetVelocityAtPosition(b.WorldPosition)-p:GetVelocityAtPosition(b.WorldPosition),
+                a.WorldAxis*(-3.5*d),"free slide")
+            near(q.AssemblyAngularVelocity-p.AssemblyAngularVelocity,v(0,-1.9375*d,0),"free twist")
+            p.Anchored=true
+            p.CFrame=CFrame.new(0,50,0)
+            p.AssemblyLinearVelocity,p.AssemblyAngularVelocity=Vector3.zero,Vector3.zero
+        end
+    "#);
+}
+
+#[test]
 fn cylinder_inclined_stop_preserves_pivot_momentum() {
     run(r#"
         p.Anchored = true

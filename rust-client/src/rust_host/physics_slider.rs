@@ -258,6 +258,30 @@ pub(super) fn drive_pair(
     b.ang_vel = add3(b.ang_vel, add3(omega, twist));
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Impact {
+    pub slide: f64,
+    pub rate: f64,
+    pub target: f64,
+    pub angular: physics_socket::AngularStop,
+}
+
+impl Impact {
+    // Test each single-stop impulse before enforcing both targets.
+    // A unilateral stop cannot pull a separating body back toward it.
+    pub fn resolve(self, rebound: f64, mass: f64, coupling: f64, inertia: f64) -> (f64, f64) {
+        let ds = self.target - self.slide;
+        let dw = rebound - self.rate;
+        if inertia > 0. && !self.angular.blocks(-coupling * ds / inertia - dw) {
+            return (self.target, self.rate - coupling * ds / inertia);
+        }
+        if mass > 0. && (-coupling * dw / mass - ds) * self.slide < 0. {
+            return (self.slide - coupling * dw / mass, rebound);
+        }
+        (self.target, rebound)
+    }
+}
+
 pub(super) struct Pivot {
     pub point: [f64; 3],
     pub axis: [f64; 3],
@@ -274,6 +298,7 @@ pub(super) fn velocity(
     stop: Stop,
     bounce: f64,
     pivot: Option<Pivot>,
+    simultaneous: Option<Impact>,
 ) {
     let total = a.mass + b.mass;
     let mu = a.mass * b.mass / total;
@@ -313,7 +338,26 @@ pub(super) fn velocity(
         return;
     };
     let mut slide = axial - dot3(c, omega);
-    if let Some(target) = stop.target(slide, bounce) {
+    if let (Some(hit), Some(p)) = (simultaneous, pivot.as_ref()) {
+        let tangent = cross3(p.axis, sub3(b.center(), p.point));
+        let spin = b.momentum(p.axis);
+        let coupling = add3(spin, scale3(cross3(r, tangent), mu));
+        if let (Ok(rot), Ok(axial)) = (
+            geometry::assembly_inertia::solve(inertia, coupling),
+            geometry::assembly_inertia::solve(inertia, c),
+        ) {
+            let rate = dot3(twist, p.axis);
+            let (target, rebound) = hit.resolve(rate,
+                mu * (1. - mu * dot3(c, axial)),
+                mu * (dot3(tangent, axis) - dot3(c, rot)),
+                dot3(p.axis, spin) + mu * dot3(tangent, tangent) - dot3(coupling, rot));
+            let change = rebound - rate;
+            omega = sub3(sub3(omega, scale3(axial, mu * (target - slide))), scale3(rot, change));
+            twist = add3(twist, scale3(p.axis, change));
+            drift = add3(drift, scale3(tangent, change));
+            slide = target;
+        }
+    } else if let Some(target) = stop.target(slide, bounce) {
         let Ok(mut locked) =
             geometry::assembly_inertia::solve(inertia, sub3(momentum, scale3(c, mu * target)))
         else {
