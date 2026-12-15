@@ -3263,6 +3263,65 @@ fn line_force_wakes_only_the_receiving_end_until_reaction_is_enabled() {
 }
 
 #[test]
+fn gravity_starts_pendulums_slack_ropes_and_unloaded_springs() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 60
+        cases = {}
+        for _,reverse in {false,true} do
+            for _,mode in {"rod","rope","slack","spring","offset","held","locked","limited","compressed"} do
+                local p = Instance.new("Part",workspace)
+                p.Anchored,p.CanCollide = true,false
+                p.Position = Vector3.new(0,50,#cases*10)
+                local q = Instance.new("Part",workspace)
+                q.CanCollide,q.Size = false,Vector3.one
+                local a,b = Instance.new("Attachment",p),Instance.new("Attachment",q)
+                local horizontal = mode=="rod" or mode=="rope" or mode=="locked"
+                q.Position = p.Position + (if horizontal then Vector3.xAxis else -Vector3.yAxis)*4
+                if mode=="offset" then
+                    q.Position += Vector3.xAxis*2
+                    b.Position = -Vector3.xAxis*2
+                end
+                if mode=="compressed" then q.Position = p.Position + Vector3.yAxis*4 end
+                local j = Instance.new(if mode=="spring" or mode=="limited" or mode=="compressed" then "SpringConstraint"
+                    elseif mode=="rod" or mode=="locked" then "RodConstraint" else "RopeConstraint",workspace)
+                j.Attachment0,j.Attachment1 = if reverse then b else a,if reverse then a else b
+                if j:IsA("SpringConstraint") then
+                    j.FreeLength,j.Stiffness,j.Damping = 4,50,0
+                    j.LimitsEnabled = mode~="spring"
+                    j.MinLength,j.MaxLength = if mode=="compressed" then 4 else 1,if mode=="compressed" then 8 else 4
+                else
+                    j.Length = if mode=="slack" then 8 else 4
+                    if mode=="locked" then
+                        j.LimitsEnabled = true
+                        j.LimitAngle0,j.LimitAngle1 = if reverse then 180 else 0,if reverse then 0 else 180
+                    end
+                end
+                table.insert(cases,{mode,q,j,q.Position})
+            end
+        end
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 6, 1./60.);
+    lua.load(r#"
+        for i,t in cases do
+            local mode,q,j,start = unpack(t)
+            local drop = start.Y-q.Position.Y
+            local msg = mode.." "..i.." drop "..drop
+            if mode=="held" or mode=="locked" or mode=="limited" or mode=="compressed" then
+                assert(math.abs(drop)<.001,msg)
+            elseif mode=="slack" then
+                assert(math.abs(q.AssemblyLinearVelocity.Y+6)<.001,msg)
+            elseif mode=="spring" then
+                assert(drop>.05 and q.AssemblyLinearVelocity.Y > -6,msg)
+            else
+                assert(drop>.05 and math.abs(j.CurrentDistance-4)<.001,msg)
+                if mode=="offset" then assert(q.AssemblyAngularVelocity.Z<0,msg) end
+            end
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn automatic_motion_shares_momentum_with_resting_springs_and_taut_ropes() {
     for kind in ["spring", "rope", "slack"] {
         let (lua, ctx, sched) = tests::setup_world(Vec::new());

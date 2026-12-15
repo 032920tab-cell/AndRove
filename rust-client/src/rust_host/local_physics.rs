@@ -2157,7 +2157,8 @@ fn active_mechanical_constraint_parts(
         && !(u0 != u1 && moving_support_load(ctx, cid, &class,
             if u0 { &part1 } else { &part0 }, [&att0, &att1], u0))
         && !(u0 != u1 && matches!(class.as_str(), "HingeConstraint" | "BallSocketConstraint"
-                | "UniversalConstraint" | "PrismaticConstraint" | "CylindricalConstraint")
+                | "UniversalConstraint" | "PrismaticConstraint" | "CylindricalConstraint"
+                | "SpringConstraint" | "RopeConstraint" | "RodConstraint")
             && read_gravity(ctx, world_root_id) > 0.
             && pivot_gravity_load(ctx, cid, &class, if u0 { &part0 } else { &part1 }, [&att0, &att1], u0)) {
         return None;
@@ -2274,6 +2275,51 @@ fn moving_support_load(
     }
 }
 
+// Remove the components of gravity supported by the distance stops and
+// the fixed rod cone. Even a fully supported pivot may have an offset load.
+fn distance_gravity_load(
+    ctx: &world::WorldRef, id: &str, class: &str, part: &str,
+    (base, frame): ([f64; 3], [f64; 9]), (tip, end): ([f64; 3], [f64; 9]), fixed: usize,
+) -> bool {
+    let delta = sub3(tip, base);
+    let distance = len3(delta);
+    let (lo, hi) = if class == "SpringConstraint" {
+        if read_bool(ctx, id, "LimitsEnabled") != Some(true) { return true; }
+        let lo = read_number(ctx, id, "MinLength").unwrap_or(0.).max(0.);
+        (lo, read_number(ctx, id, "MaxLength").unwrap_or(5.).max(lo))
+    } else {
+        let length = read_number(ctx, id, "Length").unwrap_or(5.).max(0.);
+        (if class == "RodConstraint" { length } else { 0. }, length)
+    };
+    let limits = if class == "RodConstraint" && hi > 1e-9 { rod::limits(ctx, id) } else { None };
+    if hi > 1e-9 {
+        if distance <= 1e-9 { return true; }
+        let axis = scale3(delta, distance.recip());
+        let radial = -axis[1];
+        if lo != hi && ((radial > 1e-6 && distance < hi) || (radial < -1e-6 && distance > lo)) {
+            return true;
+        }
+        let mut tangent = sub3([0., -1., 0.], scale3(axis, radial));
+        if let Some(angles) = limits {
+            let (normal, speed) = rod::cone_rate(delta, &frame, tangent, angles[fixed]);
+            tangent = sub3(tangent, scale3(normal, speed.max(0.)));
+        }
+        if len3(tangent) > 1e-6 { return true; }
+    }
+    let Some(center) = geometry::assembly_center_for_motion(ctx, part) else { return false };
+    let arm = sub3(center, tip);
+    let mut torque = [arm[2], 0., -arm[0]];
+    if let Some(angles) = limits {
+        let back = scale3(delta, -1.);
+        let (normal, speed) = rod::cone_rate(back, &end, cross3(torque, delta), angles[1 - fixed]);
+        if speed > 0. {
+            let blocked = normalize3(cross3(delta, normal));
+            torque = sub3(torque, scale3(blocked, dot3(torque, blocked)));
+        }
+    }
+    len3(torque) > 1e-4
+}
+
 // Gravity acts at the assembly center, which may be far from a welded hub.
 // Joint stops use the motion of attachment 1 relative to attachment 0.
 fn pivot_gravity_load(
@@ -2281,6 +2327,11 @@ fn pivot_gravity_load(
 ) -> bool {
     let Some((p, a)) = read_attachment_world_frame(ctx, attachments[0]) else { return false };
     let Some((q, b)) = read_attachment_world_frame(ctx, attachments[1]) else { return false };
+    if matches!(class, "SpringConstraint" | "RopeConstraint" | "RodConstraint") {
+        let fixed = usize::from(reversed);
+        let ends = [(p, a), (q, b)];
+        return distance_gravity_load(ctx, id, class, part, ends[fixed], ends[1 - fixed], fixed);
+    }
     let cylinder = class == "CylindricalConstraint";
     if cylinder || class == "PrismaticConstraint" {
         let axis = col0(&a);
