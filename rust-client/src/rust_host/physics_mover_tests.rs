@@ -554,6 +554,41 @@ fn spinning_box_keeps_yaw_while_picking_up_floor_pitch() {
 }
 
 #[test]
+fn cylinder_side_uses_both_ends_of_a_pitching_support() {
+    run(r#"
+        for _,rot in {CFrame.identity,CFrame.Angles(.31,.45,.76),CFrame.Angles(math.pi,0,0)} do
+            for i,width in {8,1.5,8,1.5,8} do
+                local wall,drum=body(0),body(0)
+                wall.Anchored=true
+                if i==3 or i==4 then wall.Shape=Enum.PartType.Cylinder end
+                wall.Size=v(width,2,if wall.Shape==Enum.PartType.Cylinder then 2 else 8)
+                drum.Shape=Enum.PartType.Cylinder
+                drum.Size=v(4,2,2)
+                local origin=CFrame.new(0,50,0)*rot
+                drum.CFrame=origin*CFrame.new(0,.125,0)
+                wall.CFrame=origin*CFrame.new(0,-2,0)
+                for _,part in {wall,drum} do
+                    part.CanCollide=true
+                    part.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                end
+                local rate=if i==5 then 3 else -2
+                wall.AssemblyAngularVelocity=rot*v(0,0,rate)
+                drum.AssemblyLinearVelocity=rot*v(0,-15,0)
+                step()
+                -- End speeds are 7.5 + 1.5*rate*x. Anchored geometry
+                -- cannot recede, so clamp the negative end speed to zero.
+                local lift=if i==5 then 8.25 else 7.5
+                local pitch=if i==5 then 4.125 else -3
+                near(drum.AssemblyLinearVelocity,rot*v(0,lift,0),"drum lift "..i)
+                near(drum.AssemblyAngularVelocity,rot*v(0,0,pitch),"drum pitch "..i)
+                drum:Destroy()
+                wall:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
 fn pitching_floor_transfers_normal_speed_across_the_contact_face() {
     run(r#"
         for _,angle in {0,.42} do

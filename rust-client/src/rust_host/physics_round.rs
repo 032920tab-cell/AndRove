@@ -2363,6 +2363,59 @@ fn transfer_twist(
     (next, delta.abs() * inverse)
 }
 
+// A cylinder resting on its side touches along a clipped segment. The
+// midpoint misses both relative pitch and unequal speeds along the rail.
+fn cylinder_line_impulse(
+    ctx: &world::WorldRef, body: &mut SimulatedAssembly, colliders: Colliders<'_>,
+    surfaces: &[SurfaceProps], first: Patch, ties: &[Patch],
+) -> Option<f64> {
+    let n = normalize3(first.2.normal);
+    let axis = normalize3([body.rot[0], body.rot[3], body.rot[6]]);
+    if dot3(axis, n).abs() > 2e-6 { return None; }
+    let z = normalize3(cross3(axis, n));
+    let x = cross3(n, z);
+    let local = [x[0],x[1],x[2], n[0],n[1],n[2], z[0],z[1],z[2]];
+    let linear = mul_mat_vec(&local, body.lin_vel);
+    let center = body.center();
+    let pitch = dot3(z, body.ang_vel);
+    let mut contacts = Vec::new();
+    let mut restitution = 0_f64;
+    for &(_, index, face) in std::iter::once(&first).chain(ties) {
+        if face.length <= 1e-7 || face.area > 0. { return None; }
+        let col = colliders.get(index);
+        let motion = summaries::Motion::fixed(ctx, col);
+        if ties.is_empty() && pitch.abs() < 1e-8 && dot3(z, motion.angular).abs() < 1e-8 {
+            return None;
+        }
+        let (mu, bounce) = combine_surface_props(body.surface, col.surface(surfaces));
+        for sign in [-0.5, 0.5] {
+            let point = add3(face.point, scale3(x, sign * face.length));
+            let arm = sub3(point, center);
+            let mut target = mul_mat_vec(&local, motion.at(point));
+            let speed = (target[1] - linear[1] - dot3(n, cross3(body.ang_vel, arm))).max(0.);
+            let e = contact_restitution(speed, bounce);
+            restitution = restitution.max(e);
+            target[1] = (target[1] + speed * e).max(0.);
+            contacts.push((mul_mat_vec(&local, arm), mu, target));
+        }
+    }
+    contacts.sort_unstable_by(|a,b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    contacts.dedup();
+    if pitch.abs() < 1e-8 && contacts.iter().all(|c| (c.2[1] - contacts[0].2[1]).abs() < 1e-8) {
+        return None;
+    }
+    body.ensure_inertia(ctx);
+    let support = solve_face(body, contacts.into_iter(), linear, transpose_mat(&local))?;
+    if n[1] > 0.7 && support != Support::Rebound && restitution == 0. {
+        body.grounded = true;
+        body.floor_index = Some(first.1);
+        body.other_supports = (!ties.is_empty()).then(|| {
+            ties.iter().map(|&(_, i, _)| colliders.get(i).id.clone()).collect()
+        });
+    }
+    Some(restitution)
+}
+
 pub(super) fn fixed_impulse(
     ctx: &world::WorldRef,
     body: &mut SimulatedAssembly,
@@ -2371,6 +2424,13 @@ pub(super) fn fixed_impulse(
     first: Patch,
     ties: &[Patch],
 ) -> f64 {
+    if body.shape == 2 && !body.compound() && first.2.length > 1e-7
+        && !body.horizontal_drive && body.local_mesh.is_none() && body.humanoid_id.is_none()
+    {
+        if let Some(e) = cylinder_line_impulse(ctx, body, colliders, surfaces, first, ties) {
+            return e;
+        }
+    }
     let mut combined = first.2;
     for &(_, _, face) in ties {
         combined.merge_support(face);

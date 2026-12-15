@@ -477,24 +477,26 @@ fn parallel_contact(
     if dx.min(dr) < -1e-7 {
         return None;
     }
-    let (normal, point, depth, area) = if dx < dr {
+    let (normal, point, depth, area, length) = if dx < dr {
         let n = scale3(axis, x.signum());
         let base = sub3(pos, scale3(n, ha - dx * 0.5));
         let (fraction, area) = lens(ra, rb, len);
-        (n, sub3(base, scale3(radial, fraction)), dx, area)
+        (n, sub3(base, scale3(radial, fraction)), dx, area, 0.)
     } else {
         let n = if len > 1e-10 {
             scale3(radial, 1. / len)
         } else {
             col1(&a.rotation)
         };
-        let offset = ((-ha).max(-x - hb) + ha.min(-x + hb)) * 0.5;
+        let lo = (-ha).max(-x - hb);
+        let hi = ha.min(-x + hb);
+        let offset = (lo + hi) * 0.5;
         let p = add3(sub3(pos, scale3(n, ra - dr * 0.5)), scale3(axis, offset));
-        (n, p, dr, 0.)
+        (n, p, dr, 0., (hi - lo).max(0.))
     };
     Some((
         summaries::Face {
-            length: 0.,
+            length,
             normal,
             point,
             area,
