@@ -19,6 +19,54 @@ pub(super) fn install(ctx: &world::WorldRef) {
     });
 }
 
+// Store the last published state separately from the live getter. Reading Active
+// between simulation boundaries must not consume the next notification.
+pub(super) fn publish(
+    lua: &Lua,
+    ctx: &world::WorldRef,
+    scene: &str,
+    explicit: bool,
+) -> mlua::Result<()> {
+    let ids = ctx.borrow().nodes.class_ids_unordered(&[
+        "GroundController",
+        "AirController",
+        "ClimbController",
+        "SwimController",
+    ]);
+    let mut changes = Vec::new();
+    for id in ids {
+        let previous = read_bool(ctx, &id, "Active") == Some(true);
+        let parent = ctx.borrow().nodes.live_parent(&id);
+        let mut active = false;
+        if let Some(manager) = parent.filter(|p| world::is_a(ctx, p, "ControllerManager")) {
+            if !explicit && !local(ctx, &manager) {
+                continue;
+            }
+            match joint_graph::world_root(ctx, &manager) {
+                Some(root) if root != scene => continue,
+                Some(_) if read_ref(ctx, &manager, "ActiveController").as_deref() == Some(&id) => {
+                    active = Drive::read(lua, ctx, &manager)?.is_some();
+                }
+                _ => {}
+            }
+        } else if ctx.borrow().nodes.server_owned(&id) == Some(true) {
+            continue;
+        }
+        if active != previous && ctx.borrow().nodes.is_live(&id) {
+            world::set_engine_property(ctx, &id, "Active", Json::Bool(active), None)?;
+            changes.push((active, id));
+        }
+    }
+    // Publish releases first, with both sides already updated on a switch.
+    changes.sort_unstable();
+    for (_, id) in changes {
+        if ctx.borrow().nodes.is_live(&id) {
+            world::emit_property_changed_direct(lua, ctx, &id, "Active")?;
+        }
+    }
+    Ok(())
+}
+
 enum Mode {
     Climb {
         normal: V,
@@ -499,6 +547,60 @@ mod checks {
         "#)
     }
 
+    #[test]
+    fn manager_ground_manual_active_events_follow_contact_loss() {
+        let (lua, ctx, sched) = tests::setup_world(vec![]);
+        lua.load(format!(
+            "{SETUP}\n{}",
+            r#"
+            count=0
+            g.Changed:Connect(function(key)
+                if key=="Active" then count+=1 end
+            end)
+            m.ActiveController=g
+            assert(g.Active)
+            workspace:StepPhysics(.01)
+            workspace:StepPhysics(.01)
+            s.SearchDistance=1
+            assert(not g.Active)
+            workspace:StepPhysics(.01)
+        "#
+        ))
+        .exec()
+        .unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 2, 1. / 60.);
+        lua.load("assert(count==2,tostring(count))").exec().unwrap();
+    }
+    #[test]
+    fn manager_automatic_active_events_only_on_transitions() {
+        let (lua, ctx, sched) = tests::setup_world(vec![]);
+        lua.load(format!(
+            "{SETUP}\n{}",
+            r#"
+            manager=m; body=p; air=a; ground=g
+            changes={}
+            local function watch(c,name)
+                c:GetPropertyChangedSignal("Active"):Connect(function()
+                    table.insert(changes,name..tostring(c.Active))
+                end)
+            end
+            watch(g,"g")
+            watch(a,"a")
+            m.ActiveController=g
+        "#
+        ))
+        .exec()
+        .unwrap();
+        let step = || tests::pump_frames(&lua, &ctx, &sched, 4, 1. / 60.);
+        step();
+        lua.load("assert(#changes==1 and changes[1]=='gtrue',table.concat(changes,',')); manager.ActiveController=air").exec().unwrap();
+        step();
+        lua.load("assert(#changes==3,table.concat(changes,',')); body.Anchored=true")
+            .exec()
+            .unwrap();
+        step();
+        lua.load("table.sort(changes); assert(table.concat(changes,',')=='afalse,atrue,gfalse,gtrue',table.concat(changes,','))").exec().unwrap();
+    }
     #[test]
     fn manager_automatic_steps_turn_accelerate_and_release() {
         let (lua, ctx, sched) = tests::setup_world(vec![]);

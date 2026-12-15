@@ -1123,6 +1123,7 @@ fn step_physics_method(
         true,
         filter_parts.as_ref(),
     )?;
+    controller::publish(lua, ctx, root_id, true)?;
     Ok(MultiValue::new())
 }
 
@@ -1544,7 +1545,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         run
     };
     if !should_run {
-        return Ok(());
+        return controller::publish(lua, ctx, &workspace_id, false);
     }
 
     // Fraction of elapsed time advanced per active candidate. Manual steps
@@ -1558,7 +1559,8 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         elapsed.min(MAX_AUTO_DT),
         false,
         None,
-    )
+    )?;
+    controller::publish(lua, ctx, &workspace_id, false)
 }
 
 /// `LocalPlayer.Character` when the live session's simulator drives it, so local physics
