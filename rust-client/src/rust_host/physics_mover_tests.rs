@@ -3121,6 +3121,53 @@ fn torsion_spring_damps_swing_but_not_axial_spin() {
 }
 
 #[test]
+fn socket_payload_turns_a_free_plane_about_the_projected_point() {
+    run(r#"
+        local q,b=body(0)
+        local r,c=body(0)
+        q.Position,r.Position=v(0,53,0),v(0,53,0)
+        q.AssemblyLinearVelocity,r.AssemblyLinearVelocity=v(3,0,0),v(3,0,0)
+        local guide=Instance.new("PlaneConstraint",workspace)
+        guide.Attachment0,guide.Attachment1=a,b
+        local link=Instance.new("BallSocketConstraint",workspace)
+        link.Attachment0,link.Attachment1=b,c
+        step()
+        -- The two sliders have mass 16. The plane has mass 8, inertia
+        -- 16/3 and lever arm 3, so the normal impulse is 3/(1/16+1/8+27/16).
+        near(p.AssemblyLinearVelocity,v(.2,0,0),"base")
+        near(p.AssemblyAngularVelocity,v(0,0,-.9),"base spin")
+        near(q.AssemblyLinearVelocity,v(2.9,0,0),"slider")
+        near(r.AssemblyLinearVelocity,v(2.9,0,0),"payload")
+        near(guide:GetDebugAppliedTorque(0),v(0,0,-288),"base torque")
+    "#)
+}
+
+#[test]
+fn plane_supports_socket_payload_without_resisting_slide() {
+    run(r#"
+        workspace.Gravity=60
+        p.Anchored=true
+        a.CFrame=CFrame.fromMatrix(Vector3.zero,v(0,1,0),v(-1,0,0))
+        local q,b=body(4)
+        local r,c=body(4)
+        r.CustomPhysicalProperties=PhysicalProperties.new(30,0,0)
+        local guide=Instance.new("PlaneConstraint",workspace)
+        guide.Attachment0,guide.Attachment1=a,b
+        local link=Instance.new("BallSocketConstraint",workspace)
+        link.Attachment0,link.Attachment1=b,c
+        local slide=v(3,0,-6)
+        q.AssemblyLinearVelocity,r.AssemblyLinearVelocity=slide,slide
+        step()
+        for _,part in {q,r} do
+            near(part.AssemblyLinearVelocity,slide,"slide")
+            near(part.Position,v(4,50,0)+slide/60,"pose")
+        end
+        near(guide:GetDebugAppliedForce(1),v(0,14880,0),"combined load")
+        near(link:GetDebugAppliedForce(1),v(0,14400,0),"payload")
+    "#)
+}
+
+#[test]
 fn plane_constraint_uses_first_axis_and_allows_sliding_and_spinning() {
     run(r#"
         local q,b = body(4)

@@ -52,7 +52,10 @@ impl System {
         count: usize,
     ) -> Self {
         let mut result = Self::default();
-        if !linked.iter().any(|&i| pivot(&joints[i])) {
+        let planes = linked
+            .iter()
+            .any(|&i| matches!(joints[i].kind, ConstraintKind::Plane));
+        if !planes && !linked.iter().any(|&i| pivot(&joints[i])) {
             return result;
         }
         let mut adjacent = vec![[None; 2]; count];
@@ -69,7 +72,8 @@ impl System {
             }
         }
         let mut seen = vec![false; joints.len()];
-        if degree.iter().any(|&n| n > 2)
+        if planes
+            || degree.iter().any(|&n| n > 2)
             || linked.iter().any(|&i| {
                 chain::bounds(&joints[i]).is_some()
                     && ends(&joints[i], false)
@@ -263,6 +267,17 @@ fn apply(
         bodies,
         h,
         |bodies| {
+            // A plane's normal reaction acts on the line through the slider,
+            // not the origin of the reference frame. Preserve that lever arm
+            // as the position correction translates the reference body.
+            let plane_offset = if matches!(mc.kind, ConstraintKind::Plane) {
+                sub3(
+                    eval_endpoint(&mc.ep1, bodies).0,
+                    eval_endpoint(&mc.ep0, bodies).0,
+                )
+            } else {
+                [0.; 3]
+            };
             for (ep, sign) in ends(mc, rev).into_iter().zip([1., -1.]) {
                 if let Some(id) = ep.body() {
                     let body = &mut bodies[id];
@@ -271,7 +286,10 @@ fn apply(
                     if delta[1] > 1e-4 {
                         body.grounded = false;
                     }
-                    let point = eval_endpoint(ep, bodies).0;
+                    let mut point = eval_endpoint(ep, bodies).0;
+                    if sign > 0. {
+                        point = add3(point, plane_offset);
+                    }
                     ep.push(bodies, point, scale3(impulse, sign));
                 }
             }
@@ -318,14 +336,23 @@ impl Network {
     ) {
         let mut incident = vec![Vec::new(); degree.len()];
         for &i in linked {
-            if pivot(&joints[i]) || chain::bounds(&joints[i]).is_some() {
+            if pivot(&joints[i])
+                || chain::bounds(&joints[i]).is_some()
+                || matches!(joints[i].kind, ConstraintKind::Plane)
+            {
                 for b in ends(&joints[i], false).iter().filter_map(|ep| ep.body()) {
                     incident[b].push(i);
                 }
             }
         }
         for (id, &n) in degree.iter().enumerate() {
-            if n == 0 || incident[id].is_empty() || (n < 3 && incident[id].len() == n) {
+            if incident[id].len() < 2 {
+                continue;
+            }
+            let plane = incident[id]
+                .iter()
+                .any(|&i| matches!(joints[i].kind, ConstraintKind::Plane));
+            if !plane && (n == 0 || (n < 3 && incident[id].len() == n)) {
                 continue;
             }
             let mut stack = vec![id];
@@ -404,7 +431,7 @@ fn balance(
     work.clear();
     for &i in group {
         let [a, b] = ends(&joints[i], false);
-        let (p, _, v, ..) = eval_endpoint(a, bodies);
+        let (p, frame, v, spin, ..) = eval_endpoint(a, bodies);
         let (q, _, u, ..) = eval_endpoint(b, bodies);
         let arm = |ep: &ConstraintEndpoint, point| {
             ep.body()
@@ -415,7 +442,14 @@ fn balance(
         let mut axis = None;
         let mut unilateral = false;
         let mut cap = f64::INFINITY;
-        if !pivot(&joints[i]) {
+        let mut reference = p;
+        if matches!(joints[i].kind, ConstraintKind::Plane) {
+            let n = col0(&frame);
+            reference = q;
+            axis = Some(n);
+            speed = scale3(n, dot3(n, sub3(speed, cross3(spin, gap))));
+            gap = scale3(n, dot3(n, gap));
+        } else if !pivot(&joints[i]) {
             let d = len3(gap);
             if let Some((motor, h)) = chain::motor(&joints[i]).zip(drive) {
                 if d < 1e-9 {
@@ -454,7 +488,7 @@ fn balance(
             gap,
             axis,
             unilateral,
-            arms: [arm(a, p), arm(b, q)],
+            arms: [arm(a, reference), arm(b, q)],
             residual: gap,
             speed,
             direction: [0.; 3],
