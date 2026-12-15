@@ -78,7 +78,7 @@ fn make_object(lua: &Lua, data: Table) -> Result<mlua::AnyUserData> {
 // Yielding implementations need to run as Luau functions. Perform the same
 // receiver, capability and argument checks as the native method path, then
 // return to Luau before invoking the body so task.wait() can suspend it.
-fn yielding(
+pub(super) fn yielding(
     lua: &Lua,
     ctx: &WorldRef,
     class: &'static str,

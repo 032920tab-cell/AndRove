@@ -203,6 +203,42 @@ fn notifications_and_offline_consent_have_terminal_events() -> Result<()> {
 }
 
 #[test]
+fn legacy_game_pass_uses_scoped_asset_records_and_typed_inventory() -> Result<()> {
+    let (lua, w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    world::set_engine_property(&w, "player", "UserId", json!(7), None)?;
+    w.borrow_mut().snapshot["client_api"] = json!({
+        "passOwnership":{"7":{"3":{"IsOwned":true}}},
+        "assetOwnership":{"7":{
+            "4":{"IsOwned":true,"AssetTypeId":34},
+            "5":{"IsOwned":false},
+            "6":{"IsOwned":true,"UserId":8},
+            "7":{"IsOwned":true,"AssetTypeId":8}
+        }},
+        "inventoryAccess":true,
+        "inventory":{"data":[3,{"AssetId":5,"AssetTypeId":34},{"AssetId":6,"AssetTypeId":34}],
+            "nextPageCursor":"more"},
+        "inventoryPages":{"more":{"UserId":7,"data":[{"assetId":8,"assetType":"GamePass"}]}}
+    });
+    lua.load(r#"
+        me=game.Players.LocalPlayer
+        legacy=game:GetService("GamePassService")
+        local check=legacy.PlayerHasPass
+        assert(check==legacy.PlayerHasPass)
+        assert(not pcall(check,game,me,4))
+        assert(not pcall(check,legacy,workspace,4))
+        assert(not pcall(check,legacy,me,-1))
+        for id=3,8 do assert(check(legacy,me,id)==(id==4 or id==8),id) end
+        assert(game:GetService("MarketplaceService"):PlayerOwnsAsset(me,7))
+        task.spawn(function() result=legacy:PlayerHasPass(me,8) end)
+        assert(result==nil)
+    "#).exec()?;
+    w.borrow_mut().snapshot["client_api"]["inventoryAccess"] = json!(false);
+    tick(&lua, &s);
+    lua.load("assert(result==false and not legacy:PlayerHasPass(me,8))").exec()
+}
+
+#[test]
 fn commerce_status_is_separate_from_local_prompts() -> Result<()> {
     let (lua, w) = setup()?;
     let s = scheduler_for(&lua)?;

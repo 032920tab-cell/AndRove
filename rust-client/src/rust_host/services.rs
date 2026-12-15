@@ -7566,7 +7566,8 @@ fn nonnegative_i64_arg(value: Option<&Value>, method: &str, label: &str) -> mlua
 fn live_player_arg(ctx: &WorldRef, value: Option<&Value>, method: &str) -> mlua::Result<String> {
     // Roblox's messages (checked on a server with PromptPurchase,
     // PromptProductPurchase and PromptGamePassPurchase).
-    let not_player = || mlua::Error::RuntimeError(format!("MarketplaceService:{method}(): player should be of type Player."));
+    let service = if method == "PlayerHasPass" { "GamePassService" } else { "MarketplaceService" };
+    let not_player = || mlua::Error::RuntimeError(format!("{service}:{method}(): player should be of type Player."));
     let Some(val) = value else {
         return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()));
     };
@@ -7685,9 +7686,53 @@ fn ownership_ids_match(row: &Json, user: i64, item: i64, topic: &str) -> bool {
         && ids.iter().all(|k| row.get(*k).is_none_or(|v| v.as_i64() == Some(item)))
 }
 
+// Legacy GamePassService uses asset IDs. A bare inventory ID could just
+// as easily be a hat; don't infer a pass from it or a modern pass ID.
+fn is_pass_asset(row: &Json) -> bool {
+    let mut typed = false;
+    for key in ["AssetTypeId", "assetTypeId", "AssetType", "assetType"] {
+        if let Some(kind) = row.get(key) {
+            if kind != 34 && kind != "GamePass" {
+                return false;
+            }
+            typed = true;
+        }
+    }
+    typed
+}
+
+fn legacy_pass_method(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> mlua::Result<Option<Value>> {
+    let slot = format!("Rove.LegacyPass.{}", world_key(ctx));
+    let module = if let Some(t) = lua.named_registry_value::<Option<mlua::Table>>(&slot)? {
+        t
+    } else {
+        let weak = Rc::downgrade(ctx);
+        let lookup = lua.create_function(move |lua, (player, item): (Value, Value)| {
+            let ctx = weak.upgrade().ok_or_else(|| mlua::Error::runtime("World released"))?;
+            let pid = live_player_arg(&ctx, Some(&player), "PlayerHasPass")?;
+            let asset = nonnegative_i64_arg(Some(&item), "PlayerHasPass", "gamePassId")?;
+            let uid = player_user_id(&ctx, &pid);
+            Ok(ownership_record(lua, &ctx, "assetOwnership", uid, asset)
+                .map(|row| row["IsOwned"] == true && is_pass_asset(&row))
+                .unwrap_or_else(|| inventory_has_asset(lua, &ctx, &pid, uid, asset, true)))
+        })?;
+        let t = lua.load(r#"
+            local lookup = ...
+            local wait, canYield = task and task.wait, coroutine.isyieldable
+            return { PlayerHasPass = function(self, player, asset)
+                if wait and canYield() then wait() end
+                return lookup(player, asset)
+            end }
+        "#).call::<mlua::Table>(lookup)?;
+        lua.set_named_registry_value(&slot, &t)?;
+        t
+    };
+    super::engine_methods::yielding(lua, ctx, "GamePassService", key, module)
+}
+
 // Scan borrowed snapshot pages without cloning the inventory. The provider
 // can supply missing pages, but never inventory permission.
-fn inventory_has_asset(lua: &Lua, ctx: &WorldRef, player: &str, user: i64, asset: i64) -> bool {
+fn inventory_has_asset(lua: &Lua, ctx: &WorldRef, player: &str, user: i64, asset: i64, pass_only: bool) -> bool {
     let world = ctx.borrow();
     let api = &world.snapshot["client_api"];
     if user <= 0 || asset <= 0 || live_local_player(&world) != Some(player)
@@ -7717,7 +7762,7 @@ fn inventory_has_asset(lua: &Lua, ctx: &WorldRef, player: &str, user: i64, asset
         let Some(rows) = rows.as_array() else { return false };
         if rows.iter().any(|row| {
             if row.is_number() {
-                return row.as_i64() == Some(asset);
+                return !pass_only && row.as_i64() == Some(asset);
             }
             // A generic Id can be the inventory entry, not the asset.
             if row.get("BundleId").is_some() || row.get("bundleId").is_some()
@@ -7726,11 +7771,10 @@ fn inventory_has_asset(lua: &Lua, ctx: &WorldRef, player: &str, user: i64, asset
             {
                 return false;
             }
-            if row.get("AssetId").is_some() || row.get("assetId").is_some() {
-                return true;
-            }
-            row.get("Id").or_else(|| row.get("id")).and_then(Json::as_i64) == Some(asset)
-                && row.get("id").is_none_or(|id| id.as_i64() == Some(asset))
+            let matches = row.get("AssetId").is_some() || row.get("assetId").is_some()
+                || (row.get("Id").or_else(|| row.get("id")).and_then(Json::as_i64) == Some(asset)
+                    && row.get("id").is_none_or(|id| id.as_i64() == Some(asset)));
+            matches && (!pass_only || (is_pass_asset(row) && row.get("IsOwned").is_none_or(|v| v == true)))
         }) {
             return true;
         }
@@ -7822,7 +7866,7 @@ fn marketplace_service_method(
             let owned = ownership_record(lua, ctx, "assetOwnership", uid, asset_id)
                 .map(|row| row["IsOwned"] == true)
                 .unwrap_or_else(|| {
-                    inventory_has_asset(lua, ctx, &player_id, uid, asset_id)
+                    inventory_has_asset(lua, ctx, &player_id, uid, asset_id, false)
                         || bool_attribute_override(
                             ctx, id, &format!("Asset_{uid}_{asset_id}"), &format!("Asset_{asset_id}"),
                         ).unwrap_or(false)
@@ -9458,6 +9502,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_method(ctx, "DataModel", "IsLoaded", datamodel_is_loaded);
     world::register_method(ctx, "DataModel", "BindToClose", dm_bind_to_close);
     world::register_method(ctx, "DataModel", "GetJobsInfo", dm_get_jobs_info);
+    world::register_class_keyed_getter(ctx, "GamePassService", "PlayerHasPass", legacy_pass_method);
     for (name, method) in [
         ("UserOwnsGamePassAsync", mps_owns_gamepass as world::Method),
         ("GetPassOwnershipAsync", mps_pass_details),
