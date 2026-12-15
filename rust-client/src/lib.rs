@@ -42,6 +42,7 @@ mod host_io;
 pub mod input_bridge;
 pub mod join_cli;
 pub mod join_coordinator;
+mod player_join_data;
 mod character_children;
 pub mod live_physics;
 pub(crate) mod collision_world;

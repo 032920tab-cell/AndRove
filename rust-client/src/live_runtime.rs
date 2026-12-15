@@ -3003,6 +3003,7 @@ fn vm_loop(
 // Retain only validated public values, bound to the issued account.
 struct SessionPlayer {
     user: u64,
+    join_data: Option<Value>,
     region: Option<String>,
     party: Option<String>,
     properties: serde_json::Map<String, Value>,
@@ -3034,16 +3035,19 @@ impl SessionPlayer {
                 properties.insert(key.into(), value.into());
             }
         }
-        (region.is_some() || party.is_some() || !properties.is_empty())
-            .then_some(Self { user, region, party, properties })
+        let join_data = crate::player_join_data::project(user, &fields["ClientJoinData"], &fields["GameJoinContext"]);
+        (region.is_some() || party.is_some() || !properties.is_empty() || join_data.is_some())
+            .then_some(Self { user, region, party, properties, join_data })
     }
 
     fn install(self, snapshot: &mut Value) {
         let Some(root) = snapshot.as_object_mut() else { return };
-        if !self.properties.is_empty() {
-            root.entry("session_player").or_insert_with(|| json!({
+        if !self.properties.is_empty() || self.join_data.is_some() {
+            let mut session = json!({
                 "user": self.user, "properties": self.properties
-            }));
+            });
+            if let Some(data) = self.join_data { session["joinData"] = data; }
+            root.entry("session_player").or_insert(session);
         }
         let Some(api) = root.entry("client_api").or_insert_with(|| json!({})).as_object_mut() else { return };
         for (topic, value) in [("region", self.region), ("initialPartyId", self.party)] {
@@ -3193,6 +3197,48 @@ mod tests {
         let before = snapshot.clone();
         install_session_locale(&mut snapshot, "es".into());
         assert_eq!(snapshot, before);
+    }
+
+    #[test]
+    #[cfg(feature="rust-host")]
+    fn session_join_data_is_scoped_and_typed_in_luau() {
+        use super::*;
+        let mut snapshot = json!({
+            "version":1,"sequence":0,"offline_sandbox":true,"initial_replication_complete":true,
+            "services":{"Players":"players","Workspace":"ws"},"local_player":"p",
+            "nodes":[
+                {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+                {"id":"players","class_name":"Players","name":"Players","parent":"game"},
+                {"id":"p","class_name":"Player","name":"Tester","parent":"players","properties":{"UserId":7}},
+                {"id":"q","class_name":"Player","name":"Guest","parent":"players","properties":{"UserId":8}}
+            ]
+        });
+        SessionPlayer::from_fields(7, &json!({
+            "CountryCode":"CA",
+            "ClientJoinData":json!({"launchData":"{\"room\":42}","referredByPlayerId":9,
+                "TeleportData":"hidden","Internal":"hidden","members":[7,8]}).to_string(),
+            "GameJoinContext":{"joinSource":1,"itemType":"Asset","assetType":8,"assetId":"123",
+                "Internal":"hidden"}
+        })).unwrap().install(&mut snapshot);
+        assert!(!snapshot.to_string().contains("hidden"));
+        let view=fixture_shared_view(&snapshot);
+        compact_snapshot(&mut snapshot,&view).unwrap();
+        let mut vm=Runtime::new_with_shared_world(snapshot,32,&view).unwrap();
+        let reply=vm.call(json!({"op":"execute","timeout_ms":500,"source":r#"
+            local p=game.Players.LocalPlayer
+            local row=p:GetJoinData()
+            assert(row.LaunchData=='{"room":42}' and row.ReferredByPlayerId==9)
+            assert(row.Members[2]==8 and not row.TeleportData and not row.Internal)
+            local c=row.GameJoinContext
+            assert(c.JoinSource==Enum.JoinSource.CreatedItemAttribution)
+            assert(c.ItemType==Enum.AvatarItemType.Asset and c.AssetType==Enum.AssetType.Hat)
+            assert(c.AssetId=="123" and not c.Internal)
+            row.Members[2]=99
+            assert(p:GetJoinData().Members[2]==8)
+            assert(next(game.Players.Guest:GetJoinData())==nil)
+        "#})).unwrap();
+        successful(&reply).unwrap();
     }
 
     #[test]

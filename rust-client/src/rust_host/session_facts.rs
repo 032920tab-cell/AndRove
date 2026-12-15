@@ -258,6 +258,45 @@ fn local_subscription(ctx: &WorldRef, key: &str) -> Option<Json> {
     Some(json!({"IsSubscribed":subscribed}))
 }
 
+fn player_join_data(lua: &Lua, ctx: &WorldRef, key: &str, local: bool) -> Result<Value> {
+    use crate::rust_host::enums;
+    let Ok(user) = key.parse::<u64>() else { return Ok(Value::Nil) };
+    let supplied = crate::rust_host::client_data::keyed_record(lua, ctx, "joinData", key);
+    let world = ctx.borrow();
+    let source = supplied.as_ref().or_else(|| {
+        if !local { return None; }
+        let session = world.snapshot.get("session_player")?;
+        let player = services::live_local_player(&world)?;
+        if session["user"].as_u64()? != user ||
+            world::get_property_from_world(&world, player, "UserId").ok()?.as_f64()? != user as f64 {
+            return None;
+        }
+        session.get("joinData")
+    });
+    let Some(mut row) = source.and_then(|v| crate::player_join_data::project(user,v,&Json::Null))
+        else { return Ok(Value::Nil) };
+    drop(world);
+    let context = row.as_object_mut().and_then(|r| r.remove("GameJoinContext"));
+    let Value::Table(out) = values::from_json(lua, &row)? else { return Ok(Value::Nil) };
+    if let Some(c) = context {
+        let data = lua.create_table()?;
+        for (field, kind) in [("JoinSource","JoinSource"),("AssetType","AssetType"),("ItemType","AvatarItemType")] {
+            let item = if let Some(name) = c[field].as_str() {
+                enums::enum_item(lua, kind, name).ok()
+            } else if let Some(n) = c[field].as_i64().and_then(|v| i32::try_from(v).ok()) {
+                enums::enum_item_by_value(lua, kind, n)?
+            } else { None };
+            if let Some(item) = item { data.raw_set(field,item)?; }
+            else if field=="JoinSource" { return Ok(Value::Table(out)); }
+        }
+        for field in ["AssetId","OutfitId"] {
+            if let Some(id) = c[field].as_str() { data.raw_set(field,id)?; }
+        }
+        out.raw_set("GameJoinContext",data)?;
+    }
+    Ok(Value::Table(out))
+}
+
 pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
     let weak = std::rc::Rc::downgrade(ctx);
     lua.create_function(
@@ -269,6 +308,9 @@ pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
                 let heap = lua.used_memory() as f64 / 1048576.;
                 let rss = compat_members::resident_mb();
                 return values::from_json(lua, &json!([heap, (rss - heap).max(0.)]));
+            }
+            if matches!(topic.as_str(), "joinData" | "localJoinData") {
+                return player_join_data(lua, &ctx, a.as_deref().unwrap_or_default(), topic=="localJoinData");
             }
             if topic == "speech" {
                 return super::super::playback::speech_clip(lua, &ctx, a, b);

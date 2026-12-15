@@ -55,10 +55,8 @@ function M.GetFriendsWhoPlayedAsync(p)
     return players
 end
 function M.GetJoinData(p)
-    local record=read("joinData",p.UserId) or {}
-    -- Teleport data belongs to the server and TeleportService.
-    record.TeleportData=nil
-    return record
+    local topic=if p==game:GetService("Players").LocalPlayer then "localJoinData" else "joinData"
+    return read(topic,p.UserId) or {}
 end
 function M.AddReplicationFocus(p,part)
     -- The client does not change the server's focus set.

@@ -225,6 +225,28 @@ fn workspace_clock_uses_session_samples_without_stepping_or_resetting_uptime() {
     }
 }
 
+#[test]
+fn join_records_filter_nested_fields_and_honor_explicit_removals() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({"joinData":{"4":{
+        "SourceGameId":19,"SourcePlaceId":12,"LaunchData":"example","Members":[4,5],
+        "Extra":123,"TeleportData":"hidden","GameJoinContext":{
+            "JoinSource":"CreatedItemAttribution","ItemType":2,"OutfitId":"55","Extra":true}
+    }}}))))).unwrap();
+    run(&mut vm,r#"
+        local row=game.Players.LocalPlayer:GetJoinData()
+        assert(row.LaunchData=="example" and row.SourceGameId==19 and row.SourcePlaceId==12)
+        assert(not row.Extra and not row.TeleportData)
+        local c=row.GameJoinContext
+        assert(c.ItemType==Enum.AvatarItemType.Bundle and c.OutfitId=="55" and not c.Extra)
+    "#);
+    for row in [json!(null),json!({"UserId":7,"LaunchData":"wrong"}),
+                json!({"Members":[4,-1],"GameJoinContext":{"JoinSource":-1}})] {
+        vm.patch_client_data(json!({"joinData":{"4":row}})).unwrap();
+        run(&mut vm,"assert(next(game.Players.LocalPlayer:GetJoinData())==nil)");
+    }
+}
+
 fn policy_record() -> Value {
     json!({
         "UserId":4,"AreAdsAllowed":true,"ArePaidRandomItemsRestricted":true,
