@@ -105,11 +105,30 @@ local function assetUri(uri)
     assert(type(uri)=="string","Expected content URI")
     return id(tonumber(uri:match("^rbxassetid://(%d+)$") or uri:match("^https://www%.roblox%.com/asset/%?id=(%d+)$")))
 end
+local function parsePin(uri)
+    assert(type(uri)=="string","Expected content URI")
+    local asset,pin=uri:match("^rbxassetid://(%d+)%?version=(%d+)$")
+    if not asset then asset,pin=uri:match("^https://www%.roblox%.com/asset/%?id=(%d+)&version=(%d+)$") end
+    if asset then return id(tonumber(asset)),id(tonumber(pin)) end
+end
+local function latestPin(asset)
+    local uri=read("latestVersionUri",asset)
+    if uri==nil then return nil,nil end
+    local owner,number=parsePin(uri)
+    assert(owner==asset,"Mismatched latest version URI")
+    return uri,number
+end
 local function versionFields(asset,record)
     if type(record)~="table" then return record,nil end
     assert((record.AssetId==nil or record.AssetId==asset)
         and (record.assetId==nil or record.assetId==asset),"Mismatched version asset")
-    return record.AssetVersionId or record.assetVersionId,record.VersionNumber or record.versionNumber
+    local function field(a,b)
+        if a==nil then a=b end
+        if a==nil then return nil end
+        assert(b==nil or b==a,"Conflicting asset version fields")
+        return id(a)
+    end
+    return field(record.AssetVersionId,record.assetVersionId),field(record.VersionNumber,record.versionNumber)
 end
 local function version(asset)
     return versionFields(asset,read("assetVersions",asset))
@@ -127,7 +146,7 @@ end
 function M.GetLatestVersionUriAsync(_,asset)
     assert(typeof(asset)=="Content","Expected content")
     local n=assetUri(asset.Uri)
-    local pinned=read("latestVersionUri",n)
+    local pinned=latestPin(n)
     if pinned==nil then
         local _,number=version(n)
         if number~=nil then pinned=string.format("rbxassetid://%.0f?version=%.0f",n,id(number)) end
@@ -180,17 +199,22 @@ end
 function M.LoadAssetAsync(_,n) return load("modelAssets",n) end
 function M.LoadAssetVersion(_,n) return load("modelVersions",n) end
 local function assetSource(uri,topic,versions)
-    local asset,pin=uri:match("^rbxassetid://(%d+)%?version=(%d+)$")
-    if not asset then asset,pin=uri:match("^https://www%.roblox%.com/asset/%?id=(%d+)&version=(%d+)$") end
-    local n=if asset then id(tonumber(asset)) else assetUri(uri)
+    local asset,pin=parsePin(uri)
+    local n=asset or assetUri(uri)
     local source=read(topic,n)
     assert(source~=false,"Asset unavailable")
     if pin or source==nil then
         local versionId,number=version(n)
-        if pin and id(tonumber(pin))~=number then
-            -- Never substitute the current asset for an older pinned URI.
-            versionId=historicalVersion(n,tonumber(pin))
-            source=nil
+        if pin then
+            -- Explicit pins identify the current direct template. Never
+            -- relabel a version ID with a different known version number.
+            local _,latest=latestPin(n)
+            if pin~=(latest or number) then
+                source=nil
+                if pin~=number then versionId=historicalVersion(n,pin) end
+            elseif source==nil and number~=nil and number~=pin then
+                versionId=historicalVersion(n,pin)
+            end
         end
         if source==nil and versionId~=nil then
             source=read(versions,id(versionId))

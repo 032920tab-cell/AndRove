@@ -169,6 +169,9 @@ pub trait Provider: 'static {
     /// `assetVersions` takes an asset ID and returns its latest version ID
     /// or {AssetId, AssetVersionId, VersionNumber}. Only VersionNumber can
     /// supply a version query when no explicit latestVersionUri is present.
+    /// `latestVersionUri` takes a decimal asset ID and identifies the current
+    /// direct template via rbxassetid://ID?version=N or the equivalent
+    /// https://www.roblox.com/asset/?id=ID&version=N URI for that same ID.
     /// `assetVersionHistory` takes asset ID and version number as decimal
     /// key/subkey. Return a version ID or matching version record for a
     /// pinned asset. Supply its template in modelVersions or imageVersions.

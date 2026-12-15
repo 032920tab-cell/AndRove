@@ -1028,6 +1028,45 @@ fn pinned_mesh_survives_latest_version_changes_without_substituting_other_assets
 }
 
 #[test]
+fn explicit_asset_pins_round_trip_without_relabeling_older_versions() -> Result<()> {
+    let (lua, w) = setup()?;
+    lua.load(r#"
+        local mesh=assets:CreateEditableMesh()
+        mesh:AddTriangle(mesh:AddVertex(p(0,0,0)),mesh:AddVertex(p(2,0,0)),mesh:AddVertex(p(0,3,0)))
+        template=assets:CreateMeshPartAsync(Content.fromObject(mesh))
+    "#).exec()?;
+    let node = super::world::instance_id(&lua.globals().get::<mlua::Value>("template")?).unwrap();
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({
+        "latestVersionUri":{
+            "30":"rbxassetid://30?version=5",
+            "31":"https://www.roblox.com/asset/?id=31&version=5",
+            "32":"rbxassetid://31?version=5",
+            "33":"rbxassetid://33",
+            "34":"rbxassetid://34?version=0",
+            "35":"rbxassetid://35?version=5"
+        },
+        "assetVersions":{
+            "31":123,"35":{"AssetVersionId":123,"VersionNumber":4},
+            "36":{"AssetVersionId":123,"assetVersionId":124},
+            "37":{"VersionNumber":4,"versionNumber":5}
+        },
+        "meshParts":{"30":{"$ref":node}},
+        "modelVersions":{"123":{"$ref":node}}
+    });
+    lua.load(r#"
+        local insert=game:GetService("InsertService")
+        local function pin(n) return assets:GetLatestVersionUriAsync(Content.fromAssetId(n)) end
+        for _,n in {30,31} do
+            local part=assets:CreateEditableMeshAsync(pin(n))
+            assert(#part:GetFaces()==1)
+        end
+        for _,n in {32,33,34,37} do assert(not pcall(pin,n),tostring(n)) end
+        assert(not pcall(assets.CreateEditableMeshAsync,assets,pin(35)))
+        assert(not pcall(insert.GetLatestAssetVersionAsync,insert,36))
+    "#).exec()
+}
+
+#[test]
 fn versioned_asset_templates_are_cloned_and_can_create_mesh_parts() -> Result<()> {
     let (lua, w) = setup()?;
     lua.load(

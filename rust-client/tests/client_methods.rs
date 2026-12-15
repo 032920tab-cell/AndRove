@@ -1562,9 +1562,12 @@ fn editable_image_uri_resolves_independent_bounded_host_pixels() {
             "14":{"Width":2,"Height":1,"RgbaBase64":"AAAAAA=="},
             "15":{"Width":1,"Height":1,"RgbaBase64":"!!!!AA=="}
         },
-        "assetVersions":{"11":{"VersionNumber":3,"AssetVersionId":100},"16":99},
-        "assetVersionHistory":{"11":{"2":99},"12":{"2":99}},
-        "imageVersions":{"99":{"Width":1,"Height":1,"RgbaBase64":"AAD//w=="}}
+        "assetVersions":{"11":{"VersionNumber":3,"AssetVersionId":100},"16":99,
+            "17":{"VersionNumber":2,"AssetVersionId":99}},
+        "latestVersionUri":{"17":"rbxassetid://17?version=3"},
+        "assetVersionHistory":{"11":{"2":99},"12":{"2":99},"17":{"3":101}},
+        "imageVersions":{"99":{"Width":1,"Height":1,"RgbaBase64":"AAD//w=="},
+            "101":{"Width":1,"Height":1,"RgbaBase64":"/wAA/w=="}}
     }))))).unwrap();
     run(&mut vm,r#"
         local a=game:GetService("AssetService")
@@ -1576,6 +1579,9 @@ fn editable_image_uri_resolves_independent_bounded_host_pixels() {
         assert(bytes(image("rbxassetid://11?version=3"))~=bytes(red))
         assert(bytes(image("rbxassetid://11?version=2"))==string.char(0,0,255,255))
         assert(bytes(image("https://www.roblox.com/asset/?id=16"))==string.char(0,0,255,255))
+        local latest=a:GetLatestVersionUriAsync(Content.fromAssetId(17))
+        assert(bytes(image(latest.Uri))==string.char(255,0,0,255))
+        assert(bytes(image("rbxassetid://17?version=2"))==string.char(0,0,255,255))
         local stats=game:GetService("Stats")
         local before=stats:GetMemoryUsageMbForTag("GraphicsTexture")
         for _,bad in {"11?version=99","12?version=2","13","14","15","99"} do
