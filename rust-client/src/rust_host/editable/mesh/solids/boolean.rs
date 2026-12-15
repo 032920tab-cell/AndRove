@@ -310,23 +310,33 @@ fn operate(lua: &Lua, ctx: &WorldRef, args: MultiValue, op: Op) -> Result<MultiV
     };
     let groups = connected(out, split)?;
     let list = lua.create_table_with_capacity(groups.len(), 0)?;
-    append_groups(lua, ctx, base, groups, opts, class, &list)?;
+    append_groups(lua, ctx, &inputs, groups, opts, class, &list)?;
     Ok(MultiValue::from_vec(vec![Value::Table(list)]))
 }
 
 fn append_groups(
     lua: &Lua,
     ctx: &WorldRef,
-    base: &Input,
+    inputs: &[Input],
     groups: Vec<Surface>,
     opts: Option<&Table>,
     class: &'static str,
     list: &Table,
 ) -> Result<()> {
+    let history = if class == "MeshPart" || groups.is_empty() {
+        None
+    } else {
+        History::capture(ctx, inputs)
+    };
     for s in groups {
-        let result = bake_as(lua, ctx, Some(base), s, opts, false, class);
+        let result = bake_as(lua, ctx, inputs.first(), s, opts, false, class);
         match result {
-            Ok(v) => list.raw_push(v)?,
+            Ok(v) => {
+                if let Some(history) = &history {
+                    history::attach(ctx, &v, history);
+                }
+                list.raw_push(v)?;
+            }
             Err(e) => {
                 for item in list.sequence_values::<Value>().flatten() {
                     if let Some(id) = world::instance_id(&item) {
@@ -377,17 +387,18 @@ fn batch(lua: &Lua, ctx: &WorldRef, args: MultiValue, negate: bool) -> Result<Ta
     }
     let list = lua.create_table_with_capacity(count, 0)?;
     for (base, groups, class) in pending {
-        append_groups(lua, ctx, &base, groups, opts, class, &list)?;
+        append_groups(lua, ctx, &[base], groups, opts, class, &list)?;
     }
     Ok(list)
 }
 
 fn batch_method(lua: &Lua, ctx: &WorldRef, _: &str, name: &str) -> Result<Option<Value>> {
     let negate = name == "NegateAsync";
-    let key = if negate {
-        "Rove.GeometryNegate"
-    } else {
-        "Rove.GeometrySplitApart"
+    let separate = name == "SeparateAsync";
+    let key = match name {
+        "NegateAsync" => "Rove.GeometryNegate",
+        "SeparateAsync" => "Rove.GeometrySeparate",
+        _ => "Rove.GeometrySplitApart",
     };
     if let Some(f) = lua.named_registry_value::<Option<mlua::Function>>(key)? {
         return Ok(Some(Value::Function(f)));
@@ -399,7 +410,11 @@ fn batch_method(lua: &Lua, ctx: &WorldRef, _: &str, name: &str) -> Result<Option
             .and_then(|v| world::instance_id_in(&v, &ctx))
             .filter(|id| world::is_a(&ctx, id, SERVICE))
             .ok_or_else(|| err("Expected GeometryService"))?;
-        batch(lua, &ctx, args, negate)
+        if separate {
+            history::separate(lua, &ctx, args)
+        } else {
+            batch(lua, &ctx, args, negate)
+        }
     })?;
     let factory = lua
         .load(
@@ -560,7 +575,7 @@ pub(super) fn install(ctx: &WorldRef) {
         });
     }
     world::register_method(ctx, SERVICE, "SweepPartAsync", sweep);
-    for name in ["SplitApartAsync", "NegateAsync"] {
+    for name in ["SplitApartAsync", "NegateAsync", "SeparateAsync"] {
         world::register_class_keyed_getter(ctx, SERVICE, name, batch_method);
     }
     world::register_method(ctx, "PartOperation", "SubstituteGeometry", substitute);
@@ -656,6 +671,57 @@ mod tests {
             channel.Size=p(12,4,4)
             assert(math.abs(channel.Mass-176)<.001,tostring(channel.Mass))
             assert(math.abs(channel.CenterOfMass.X+2/11)<.001,tostring(channel.CenterOfMass))
+        "#,
+        )
+        .exec()
+    }
+
+    #[test]
+    fn separate_restores_nested_inputs_relative_to_current_solid() -> Result<()> {
+        let (lua, _world) = crate::rust_host::editable_tests::setup()?;
+        lua.load(
+            r#"
+            local g=game:GetService("GeometryService")
+            local a=Instance.new("Part",workspace)
+            a.Size=p(4,4,4)
+            a.Name="Original"
+            a.Material=Enum.Material.Glass
+            local b=a:Clone()
+            b.Name="Second"
+            b.Position=p(2,0,0)
+            local u=g:UnionAsync(a,{b})[1]
+            local neg=g:NegateAsync({u})[1]
+            a:Destroy()
+            b:Destroy()
+            u:Destroy()
+            neg.Size=p(12,8,8)
+            neg.CFrame=CFrame.new(5,6,7)*CFrame.Angles(0,math.pi/2,0)
+            local restored=g:SeparateAsync({neg})[1]
+            assert(restored.ClassName=="UnionOperation" and restored.Size==neg.Size)
+            local list=g:SeparateAsync({restored})
+            assert(#list==2 and list[1].Name=="Original" and list[2].Name=="Second")
+            for i,part in list do
+                assert(not part.Parent and part.Material==Enum.Material.Glass)
+                assert(part.Size==p(8,8,8) and part.ClassName=="Part")
+                assert((part.Position-neg.CFrame*p(i*4-6,0,0)).Magnitude<.0001)
+            end
+            list[1].Size=Vector3.one
+            assert(g:SeparateAsync({restored})[1].Size==p(8,8,8))
+            assert(not pcall(g.SeparateAsync,g,{restored,Instance.new("UnionOperation")}))
+            local x,y=list[1],list[2]
+            x.Size=p(8,8,8)
+            local overlap=g:IntersectAsync(x,{y})[1]
+            local both=g:SeparateAsync({overlap,restored})
+            assert(#both==4 and (both[1].Position-x.Position).Magnitude<.001)
+            y.Position+=p(50,0,0)
+            local islands=g:UnionAsync(x,{y},{SplitApart=false})[1]
+            local pieces=g:SplitApartAsync({islands})
+            assert(#pieces==2)
+            for _,piece in pieces do
+                local previous=g:SeparateAsync({piece})[1]
+                assert((previous.Position-islands.Position).Magnitude<.001)
+                assert((previous.Size-islands.Size).Magnitude<.001)
+            end
         "#,
         )
         .exec()

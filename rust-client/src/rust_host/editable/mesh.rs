@@ -62,6 +62,7 @@ impl Face {
 }
 #[derive(Clone, Default)]
 pub(super) struct Geometry {
+    history: Option<Rc<solids::History>>,
     fixed: bool,
     rig: rig::Rig,
     // Low bits encode type; serial numbers never alias removed elements.
@@ -242,6 +243,11 @@ impl Geometry {
             + self.vertex_index.storage_bytes(shared)
             + self.face_index.storage_bytes(shared);
         bytes += self.vertices.values().map(|v| v.faces.capacity()).sum::<usize>() * size_of::<Id>();
+        if let Some(history) = &self.history {
+            if shared.insert(Rc::as_ptr(history).cast()) {
+                bytes += history.bytes;
+            }
+        }
         if let Some(auto) = self.auto.get() {
             bytes += auto.capacity() * size_of::<(Id, Point)>();
         }
@@ -255,6 +261,7 @@ impl Geometry {
 
     fn cost(&self) -> usize {
         HEADROOM
+            + self.history.as_ref().map_or(0, |h| h.bytes)
             + self.rig.cost()
             + self.vertices.len() * VERT_COST
             + self.faces.len() * FACE_COST

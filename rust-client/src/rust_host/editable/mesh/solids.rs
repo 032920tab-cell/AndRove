@@ -8,6 +8,8 @@ use crate::rust_host::{
 use query::{add, cross, dot, mul, sub, unit};
 mod fracture;
 mod boolean;
+mod history;
+pub(super) use history::History;
 mod primitives;
 #[cfg(test)]
 mod tests;
