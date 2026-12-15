@@ -166,21 +166,34 @@ pub(super) fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result
         return Ok(());
     }
     let (part, pos, normal, material) = match probe(ctx, id)? {
-        Some((hit, pos)) => (json!({"$ref":hit.id}), pos, hit.normal, hit.material),
-        None => (Json::Null, [0.; 3], [0., 1., 0.], 1792),
+        Some((hit, pos)) => (Some(hit.id), pos, hit.normal, hit.material),
+        None => (None, [0.; 3], [0., 1., 0.], 1792),
     };
-    let outputs = [
-        part,
-        json!({"$cframe":{"position":pos,"rotation":IDENTITY_ROT}}),
-        json!({"$vector3":normal}),
-        json!({"$enum":{"type":"Material","value":material}}),
+    // Compare at script precision before allocating output dictionaries.
+    // Constructor defaults and live probes can encode the same frame differently.
+    let vector = |v: Point| v.map(|n| n as f32);
+    let changed = [
+        read_ref(ctx, id, "SensedPart") != part,
+        read_cframe_prop(ctx, id, "HitFrame").is_none_or(|(p, r)| {
+            vector(p) != vector(pos) || r.map(|n| n as f32) != IDENTITY_ROT.map(|n| n as f32)
+        }),
+        read_vec3_prop(ctx, id, "HitNormal").map(vector) != Some(vector(normal)),
+        read_enum_val(ctx, id, "SensedMaterial") != Some(material),
     ];
-    let mut changed = [false; 4];
-    for (i, value) in outputs.into_iter().enumerate() {
-        if world::get_property(ctx, id, KEYS[i]).unwrap_or_default() != value {
-            world::set_engine_property(ctx, id, KEYS[i], value, None)?;
-            changed[i] = true;
-        }
+    if changed[0] {
+        let value = part.map_or(Json::Null, |part| json!({"$ref":part}));
+        world::set_engine_property(ctx, id, "SensedPart", value, None)?;
+    }
+    if changed[1] {
+        let frame = json!({"$cframe":{"position":pos,"rotation":IDENTITY_ROT}});
+        world::set_engine_property(ctx, id, "HitFrame", frame, None)?;
+    }
+    if changed[2] {
+        world::set_engine_property(ctx, id, "HitNormal", json!({"$vector3":normal}), None)?;
+    }
+    if changed[3] {
+        let value = json!({"$enum":{"type":"Material","value":material}});
+        world::set_engine_property(ctx, id, "SensedMaterial", value, None)?;
     }
     if let Some(last) = lua.app_data_ref::<Last>() {
         let w = ctx.borrow();
@@ -281,6 +294,34 @@ mod checks {
         )
         .exec()
         .unwrap();
+    }
+
+    #[test]
+    fn controller_sensor_only_signals_changes_visible_to_luau() {
+        let (lua, ctx, sched) = tests::hero_world();
+        lua.load(r#"
+            s=Instance.new("ControllerPartSensor",workspace.Hero.HumanoidRootPart)
+            changes={}
+            for _,key in {"HitNormal","HitFrame","SensedMaterial","SensedPart"} do
+                s:GetPropertyChangedSignal(key):Connect(function()
+                    changes[key]=(changes[key] or 0)+1
+                end)
+            end
+            s.OnSensorOutputChanged:Connect(function() changes.events=(changes.events or 0)+1 end)
+            s:Sense()
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 1, 1. / 60.);
+        lua.load(r#"
+            assert(next(changes)==nil,"empty probe changed "..tostring(next(changes)))
+            s.SearchDistance=5
+            s:Sense()
+            assert(s.SensedPart==workspace.Baseplate and s.HitFrame==CFrame.identity)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 1, 1. / 60.);
+        lua.load(r#"
+            assert(changes.events==1 and changes.SensedPart==1 and changes.SensedMaterial==1)
+            assert(not changes.HitNormal and not changes.HitFrame)
+        "#).exec().unwrap();
     }
 
     #[test]
