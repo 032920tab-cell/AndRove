@@ -7417,6 +7417,78 @@ fn plane_constraint_shares_normal_impulse_by_mass() {
 }
 
 #[test]
+fn simultaneous_velocity_drives_balance_oblique_axes_and_share_force_caps() {
+    run(r#"
+        local function line(axis,speed,cap)
+            local d=linear()
+            d.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+            d.LineDirection=axis
+            d.LineVelocity=speed
+            if cap then d.ForceLimitsEnabled=true d.MaxForce=cap end
+            return d
+        end
+        for _,reverse in {false,true} do
+            local x,diag
+            if reverse then diag=line(v(1,1,0).Unit,5/math.sqrt(2)) end
+            x=line(Vector3.xAxis,2)
+            if not reverse then diag=line(v(1,1,0).Unit,5/math.sqrt(2)) end
+            p.AssemblyLinearVelocity=v(0,0,7)
+            step()
+            near(p.AssemblyLinearVelocity,v(2,3,7),"oblique")
+            near(x:GetDebugAppliedForce(0),v(-480,0,0),"axial reaction")
+            near(diag:GetDebugAppliedForce(0),v(1440,1440,0),"diagonal reaction")
+            x:Destroy() diag:Destroy()
+            local weak,strong
+            if reverse then strong=line(Vector3.xAxis,2) end
+            weak=line(Vector3.xAxis,2,120)
+            if not reverse then strong=line(Vector3.xAxis,2) end
+            p.AssemblyLinearVelocity=Vector3.zero
+            step()
+            near(p.AssemblyLinearVelocity,v(2,0,0),"shared")
+            near(weak:GetDebugAppliedForce(0),v(120,0,0),"limited")
+            near(strong:GetDebugAppliedForce(0),v(840,0,0),"remaining")
+            weak:Destroy() strong:Destroy()
+        end
+    "#);
+}
+
+#[test]
+fn opposing_velocity_drives_reach_both_force_limits_at_rest() {
+    run(r#"
+        local left,right=linear(),linear()
+        for _,d in {left,right} do
+            d.ForceLimitsEnabled=true
+            d.MaxForce=960
+            d.VectorVelocity=v(if d==left then -1 else 1,0,0)
+        end
+        step()
+        near(p.AssemblyLinearVelocity,Vector3.zero)
+        near(left:GetDebugAppliedForce(0),v(-960,0,0))
+        near(right:GetDebugAppliedForce(0),v(960,0,0))
+    "#);
+}
+
+#[test]
+fn velocity_drives_share_reactions_across_three_moving_bodies() {
+    run(r#"
+        local q,b=body(6)
+        local r,c=body(12)
+        for _,pair in {{a,b},{b,c}} do
+            local d=Instance.new("LinearVelocity",pair[1].Parent)
+            d.Attachment0,d.Attachment1=pair[1],pair[2]
+            d.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+            d.VectorVelocity=v(3,0,0)
+            d.ForceLimitsEnabled=false
+            d.ReactionForceEnabled=true
+        end
+        step()
+        near(p.AssemblyLinearVelocity,v(3,0,0),"first")
+        near(q.AssemblyLinearVelocity,v(0,0,0),"shared")
+        near(r.AssemblyLinearVelocity,v(-3,0,0),"last")
+    "#);
+}
+
+#[test]
 fn plane_drives_two_axes_but_preserves_normal_velocity_and_gravity() {
     run(r#"
         workspace.Gravity = 60

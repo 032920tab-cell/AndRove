@@ -308,11 +308,22 @@ impl Drive {
         relative: [f64; 3],
         step_per_mass: f64,
     ) -> ([f64; 3], bool) {
+        self.project(basis,relative,step_per_mass,[0.;3],1.)
+    }
+
+    fn project(
+        &self,
+        basis: &[f64;9],
+        relative: [f64;3],
+        step_per_mass: f64,
+        previous: [f64;3],
+        relaxation: f64,
+    ) -> ([f64;3],bool) {
         let current = mul_mat_vec(&transpose_mat(basis), relative);
         let mut diff = [0.; 3];
         let mut horizontal = false;
         for i in 0..self.dimensions {
-            let mut d = self.target[i] - current[i];
+            let mut d = previous[i] + relaxation * (self.target[i] - current[i]);
             if let Limit::Axes(f) = self.limit {
                 if f[i] <= 0. {
                     continue;
@@ -454,7 +465,162 @@ pub(super) fn refresh_frames(bodies: &mut [SimulatedAssembly], previous_h: f64) 
     }
 }
 
-pub(super) fn solve(bodies: &mut [SimulatedAssembly], h: f64, readings: &mut loads::Readings) {
+struct Row {
+    body: usize,
+    mover: usize,
+    reference: Option<usize>,
+    reaction: Option<usize>,
+    basis: [f64; 9],
+    impulse: [f64; 3],
+    relaxation: f64,
+}
+
+#[derive(Default)]
+pub(super) struct Coupled {
+    rows: Vec<Row>,
+    changes: Vec<[f64; 3]>,
+}
+
+impl Coupled {
+    pub(super) fn prepare(bodies: &[SimulatedAssembly], slots: usize) -> Self {
+        if slots < 2 {
+            return Self::default();
+        }
+        let drives = bodies.iter().enumerate().flat_map(|(i, b)| {
+            b.movers.iter().enumerate().filter_map(move |(k, m)| {
+                let MoverSpec::LinearVelocity(d) = m else {
+                    return None;
+                };
+                let reference = d.frame.bound_body();
+                if reference == Some(i) {
+                    return None;
+                }
+                let reaction = reference.filter(|_| d.frame.reaction_part().is_some());
+                Some((i, k, reference, reaction))
+            })
+        });
+        if drives.clone().nth(1).is_none() {
+            return Self::default();
+        }
+        let mut degree = vec![0usize; bodies.len()];
+        for (i, _, _, reaction) in drives.clone() {
+            degree[i] += 1;
+            if let Some(j) = reaction {
+                degree[j] += 1;
+            }
+        }
+        let mut rows = Vec::new();
+        for (i, k, reference, reaction) in drives {
+            let n = degree[i].max(reaction.map_or(0, |j| degree[j]));
+            if n == 1 && reference.is_none_or(|j| reaction.is_some() || degree[j] == 0) {
+                continue;
+            }
+            rows.push(Row {
+                body: i,
+                mover: k,
+                reference,
+                reaction,
+                basis: IDENTITY_ROT,
+                impulse: [0.; 3],
+                relaxation: 1. / n.max(2) as f64,
+            });
+        }
+        if rows.is_empty() {
+            return Self::default();
+        }
+        Self {
+            rows,
+            changes: vec![[0.; 3]; bodies.len()],
+        }
+    }
+
+    fn apply(&mut self, bodies: &mut [SimulatedAssembly], h: f64, readings: &mut loads::Readings) {
+        if self.rows.is_empty() {
+            return;
+        }
+        for row in &mut self.rows {
+            let b = &bodies[row.body];
+            let MoverSpec::LinearVelocity(d) = &b.movers[row.mover] else {
+                unreachable!()
+            };
+            row.basis = d.frame.basis(&b.rot);
+            row.impulse = [0.; 3];
+        }
+        // Jacobi updates use the same velocity snapshot for every drive.
+        // Project the accumulated impulse, not the increment. A capped
+        // drive can saturate while another takes the remaining load.
+        for pass in 0..96 {
+            let mut largest = 0.0_f64;
+            for row in &mut self.rows {
+                let i = row.body;
+                let b = &bodies[i];
+                let MoverSpec::LinearVelocity(d) = &b.movers[row.mover] else {
+                    unreachable!()
+                };
+                let reference = row
+                    .reference
+                    .map_or_else(|| d.frame.support_velocity(), |j| bodies[j].lin_vel);
+                let inverse = 1. / b.mass + row.reaction.map_or(0., |j| 1. / bodies[j].mass);
+                let previous =
+                    mul_mat_vec(&transpose_mat(&row.basis), scale3(row.impulse, inverse));
+                let (delta, horizontal) = d.project(
+                    &row.basis,
+                    sub3(b.lin_vel, reference),
+                    h * inverse,
+                    previous,
+                    row.relaxation,
+                );
+                let next = scale3(delta, 1. / inverse);
+                let change = sub3(next, row.impulse);
+                row.impulse = next;
+                // Opposing drives may still be building equal and opposite
+                // loads even when the net acceleration is already zero.
+                if !matches!(d.limit, Limit::Magnitude(cap) if cap.is_infinite()) {
+                    largest = largest.max(dot3(change, change) * inverse * inverse);
+                }
+                self.changes[i] = add3(self.changes[i], change);
+                if pass == 0 {
+                    bodies[i].horizontal_drive |= horizontal;
+                }
+                if let Some(j) = row.reaction {
+                    self.changes[j] = sub3(self.changes[j], change);
+                    if pass == 0 {
+                        bodies[j].horizontal_drive |= horizontal;
+                    }
+                }
+            }
+            for row in &self.rows {
+                for i in [Some(row.body), row.reaction].into_iter().flatten() {
+                    let momentum = std::mem::take(&mut self.changes[i]);
+                    let dv = scale3(momentum, 1. / bodies[i].mass);
+                    largest = largest.max(dot3(dv, dv));
+                    bodies[i].lin_vel = add3(bodies[i].lin_vel, dv);
+                }
+            }
+            if largest < 1e-22 {
+                break;
+            }
+        }
+        for row in &self.rows {
+            let MoverSpec::LinearVelocity(d) = &bodies[row.body].movers[row.mover] else {
+                unreachable!()
+            };
+            readings[d.frame.slot].1.record(
+                scale3(row.impulse, 1. / h),
+                [0.; 3],
+                row.reaction.is_some(),
+            );
+        }
+    }
+}
+
+pub(super) fn solve(
+    bodies: &mut [SimulatedAssembly],
+    h: f64,
+    readings: &mut loads::Readings,
+    coupled: &mut Coupled,
+) {
+    let mut pending=coupled.rows.iter().peekable();
     for i in 0..bodies.len() {
         for k in 0..bodies[i].movers.len() {
             let body = &bodies[i];
@@ -493,6 +659,7 @@ pub(super) fn solve(bodies: &mut [SimulatedAssembly], h: f64, readings: &mut loa
                     }
                     continue;
                 }
+                MoverSpec::LinearVelocity(_) if pending.next_if(|row| (row.body,row.mover)==(i,k)).is_some() => continue,
                 MoverSpec::LinearVelocity(d) => (d, false),
                 MoverSpec::AngularVelocity(d) => (d, true),
                 _ => continue,
@@ -541,4 +708,5 @@ pub(super) fn solve(bodies: &mut [SimulatedAssembly], h: f64, readings: &mut loa
             }
         }
     }
+    coupled.apply(bodies,h,readings);
 }
