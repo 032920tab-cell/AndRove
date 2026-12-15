@@ -59,10 +59,29 @@ local function matches(value,kind)
 end
 -- Membership always comes from the authorized list. Resolve only local
 -- metadata, never an ownership flag or a whole public detail record.
-local function listed(topic)
-    local list=read(topic)
-    if type(list)~="table" then return {} end
-    return if type(list.data)=="table" then list.data else list
+local function listed(outfit,cursor)
+    local list
+    if cursor then
+        inventory()
+        list=read(if outfit then "outfitPages" else "inventoryPages",cursor)
+        assert(type(list)=="table" and type(list.data)=="table","Inventory continuation unavailable")
+    else
+        list=read(if outfit then "outfits" else "inventory")
+        if type(list)~="table" then return {},nil end
+    end
+    local after=list.nextPageCursor
+    if after=="" then after=nil end
+    assert(after==nil or (type(after)=="string" and #after<=512 and type(list.data)=="table"),
+        "Invalid inventory cursor")
+    return if type(list.data)=="table" then list.data else list,after
+end
+local function continuation(outfit,key,seen,pending)
+    -- Bound synchronous work even if a provider invents fresh cursors.
+    assert((pending[1] or 0)<1024,"Too many inventory chunks in one read")
+    pending[1]=(pending[1] or 0)+1
+    assert(not seen[key] and not pending[key],"Inventory cursor did not advance")
+    pending[key]=true
+    return listed(outfit,key)
 end
 local function reference(value)
     if type(value)=="number" and value>0 and value<2^53 and value%1==0 then return value end
@@ -92,7 +111,7 @@ local function summary(topic,id,outfit)
     return out
 end
 local function entryPages(outfit,accept)
-    local list=listed(if outfit then "outfits" else "inventory")
+    local seen={}
     local function resolve(value,cache)
         local row=if type(value)=="table" then value else {}
         local id=reference(if type(value)=="number" then value else
@@ -116,22 +135,33 @@ local function entryPages(outfit,accept)
     -- create an empty final page. Keep the cursor intact on failure.
     local function fetch(cursor)
         if cursor then inventory() end
-        local first=if cursor then cursor.index else 1
-        local rows=if cursor then {cursor.row} else {}
-        local cache={}
-        for i=first,#list do
-            if i>first and (i-first)%256==0 then table.clear(cache) end
-            local row=resolve(list[i],cache)
-            if row then
-                if #rows==50 then
-                    for done=first,i do list[done]=false end
-                    return rows,{index=i+1,row=row}
-                end
-                table.insert(rows,row)
-            end
+        local list,after,first
+        if cursor then
+            list,after,first=cursor.list,cursor.after,cursor.index
+        else
+            list,after=listed(outfit)
+            first=1
         end
-        list=nil
-        return rows,nil
+        local rows=if cursor then {cursor.row} else {}
+        local cache,pending={},{}
+        while true do
+            for i=first,#list do
+                if i>first and (i-first)%256==0 then table.clear(cache) end
+                local row=resolve(list[i],cache)
+                if row then
+                    if #rows==50 then
+                        for done=first,i do list[done]=false end
+                        for key in pending do if type(key)=="string" then seen[key]=true end end
+                        return rows,{index=i+1,row=row,list=list,after=after}
+                    end
+                    table.insert(rows,row)
+                end
+            end
+            if not after then return rows,nil end
+            list,after=continuation(outfit,after,seen,pending)
+            first=1
+            table.clear(cache)
+        end
     end
     local rows,cursor=fetch(nil)
     return pages(if outfit then "OutfitPages" else "InventoryPages",rows,50,fetch,cursor)
@@ -176,8 +206,14 @@ function M.GetFavoriteAsync(_,id,kind)
     local value=read("favorites",kind.Name,positive(id))
     if value~=nil then return value==true end
     if kind==Enum.AvatarItemType.Asset then
-        for _,item in ipairs(listed("inventory")) do
-            if type(item)=="table" and (item.AssetId or item.Id)==id then return item.IsFavorite==true end
+        local list,after=listed(false)
+        local seen={}
+        while true do
+            for _,item in ipairs(list) do
+                if type(item)=="table" and (item.AssetId or item.Id)==id then return item.IsFavorite==true end
+            end
+            if not after then break end
+            list,after=continuation(false,after,seen,seen)
         end
     end
     return false

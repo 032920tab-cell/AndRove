@@ -80,6 +80,10 @@ pub trait Provider: 'static {
     /// arrays or {data: [...]} of rows or numeric IDs. Missing names and
     /// types may come from items/productInfo.Asset or outfitDetails/outfitAvatar.
     /// Only the supplied list determines membership and order.
+    /// To stream membership in chunks, include nextPageCursor in a data
+    /// wrapper. Key inventoryPages or outfitPages by that opaque string
+    /// (1–512 bytes). Omit the cursor on the final chunk. A single page
+    /// read or favorite search can follow at most 1024 continuations.
     /// `items` and `bundles` take decimal IDs. Their public catalog fields
     /// also supply marketplace details when productInfo is absent.
     /// Bundle Items or BundledItems accept public records or asset IDs.
@@ -158,6 +162,8 @@ pub(super) fn lookup(
         | "video"
         | "favorites"
         | "inventory"
+        | "inventoryPages"
+        | "outfitPages"
         | "outfits"
         | "appearance"
         | "avatarRules"

@@ -649,6 +649,40 @@ fn audio_lists_and_metadata_share_validated_local_records() {
 }
 
 #[test]
+fn host_inventory_chunks_filter_retry_and_reject_cursor_cycles() {
+    let mut initial = snapshot();
+    let first: Vec<_> = (1..=51).map(|id| json!({"Id":id,"Name":"Cap","AssetType":"Hat"})).collect();
+    initial["client_api"]["inventory"] = json!({"data":first,"nextPageCursor":"more"});
+    initial["client_api"]["outfits"] = json!({"data":[],"nextPageCursor":"a"});
+    initial["client_api"]["outfitPages"] = json!({
+        "a":{"data":[],"nextPageCursor":"b"},"b":{"data":[],"nextPageCursor":"a"}
+    });
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    run(&mut vm,r#"
+        local a=game:GetService("AvatarEditorService")
+        _G.chunked=a:GetInventory({Enum.AvatarAssetType.Hat})
+        assert(#_G.chunked:GetCurrentPage()==50 and not _G.chunked.IsFinished)
+        assert(not pcall(_G.chunked.AdvanceToNextPageAsync,_G.chunked),"missing continuation")
+        assert(_G.chunked:GetCurrentPage()[1].Id==1 and not _G.chunked.IsFinished)
+        assert(not pcall(a.GetOutfitsAsync,a),"cycle")
+    "#);
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "inventoryPages":{
+            "more":{"data":[{"Id":52,"AssetType":"Shirt"}],"nextPageCursor":"end"},
+            "end":{"data":[{"Id":53,"AssetType":"Hat","IsFavorite":true},{"Id":54,"AssetTypeId":24}]}
+        }
+    }))))).unwrap();
+    run(&mut vm,r#"
+        _G.chunked:AdvanceToNextPageAsync()
+        local rows=_G.chunked:GetCurrentPage()
+        assert(_G.chunked.IsFinished and #rows==2 and rows[1].Id==51 and rows[2].Id==53)
+        assert(game:GetService("AvatarEditorService"):GetFavoriteAsync(53,Enum.AvatarItemType.Asset))
+        local clips=game:GetService("AnimationClipProvider"):GetAnimationsAsync(4):GetCurrentPage()
+        assert(#clips==1 and clips[1].Id==54)
+    "#);
+}
+
+#[test]
 fn inventory_pages_resolve_one_matching_row_ahead_and_recheck_access() {
     use std::{cell::Cell, rc::Rc};
     struct Counting(Rc<Cell<usize>>);
