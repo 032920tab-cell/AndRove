@@ -4865,7 +4865,7 @@ fn axis_response(
         && round::box_support(ctx, body, colliders, surfaces, -speed,
             std::iter::once(&hit.first).chain(&hit.ties).map(|p| (p.member, p.index, p.area)))
     {
-        return false;
+        return body.lin_vel[axis] > 1e-8;
     }
 
     // Each patch gets a share of the load. Evaluate slip against the same
@@ -4907,21 +4907,21 @@ fn axis_response(
         // gravitational velocity accumulated in one integration step.
         let rebound = approach * contact_restitution(approach, elasticity);
         let normal_delta = approach + rebound;
-        if uniform && axis == 1 && speed < 0. && rebound == 0.
+        if uniform && axis == 1 && speed < 0.
             && body.lin_vel == [0.; 3] && body.ang_vel == [0.; 3]
             && !body.horizontal_drive && body.shape == 1 && col.shape == 1
             && !body.compound() && body.rot == IDENTITY_ROT && body.local_mesh.is_none()
             && patch.area > 0. && patch.area < 4. * body.half_size[0] * body.half_size[2]
-            && (if surface == [0.; 3] && motion.angular == [0.; 3] {
+            && (if rebound == 0. && surface == [0.; 3] && motion.angular == [0.; 3] {
                 round::ledge_tip(body, &hit, colliders, normal_delta, mu)
             } else {
                 hit.ties.is_empty() && round::box_support(ctx, body, colliders, surfaces,
                     -speed, std::iter::once((patch.member, patch.index, patch.area)))
             })
         {
-            // The pivot is stationary vertically even though the center
-            // descends. Recasting that descent would cancel the rotation.
-            return false;
+            // Only recast a rising center. A descending center can still
+            // have a separating contact because of the new rotation.
+            return body.lin_vel[axis] > 1e-8;
         }
         let mut change = [0.; 3];
         if mu > 0. && normal_delta > 0. && !body.horizontal_drive {

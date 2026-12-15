@@ -105,6 +105,43 @@ fn welded_load_tips_about_the_support_independent_of_root() {
 }
 
 #[test]
+fn ledge_rebound_targets_the_contact_not_the_center() {
+    run(r#"
+        local floor=body(0)
+        floor.Anchored,floor.CanCollide=true,true
+        floor.Size=v(10,2,10)
+        for _,angle in {0,.42} do
+            local rot=CFrame.Angles(0,angle,0)
+            for _,corner in {false,true} do
+                floor.CFrame=rot*CFrame.new(-5.5,48,if corner then -5.5 else 0)
+                local r=v(-.5,-1,if corner then -.5 else 0)
+                for _,e in {.25,1} do
+                    local props=PhysicalProperties.new(1,0,e)
+                    floor.CustomPhysicalProperties=props
+                    local box=body(0)
+                    box.CFrame=rot*CFrame.new(0,50.125,0)
+                    box.CanCollide=true
+                    box.CustomPhysicalProperties=props
+                    box.AssemblyLinearVelocity=v(0,-15,0)
+                    workspace:StepPhysics(1/60,{box})
+                    local u=rot:VectorToObjectSpace(box.AssemblyLinearVelocity)
+                    local w=rot:VectorToObjectSpace(box.AssemblyAngularVelocity)
+                    local impulse=(15+15*e)/(1+1.5*(r.X*r.X+r.Z*r.Z))
+                    near(u,v(0,impulse-15,0),"rebound translation")
+                    near(w,r:Cross(v(0,impulse,0))*1.5,"rebound rotation")
+                    assert(math.abs((u+w:Cross(r)).Y-15*e)<.001,"contact speed")
+                    if e==1 then
+                        assert(math.abs(u:Dot(u)+2/3*w:Dot(w)-225)<.01,"energy")
+                        assert(box.Position.Y>50.01,"lost remaining flight")
+                    end
+                    box:Destroy()
+                end
+            end
+        end
+    "#);
+}
+
+#[test]
 fn split_belts_yaw_an_overhanging_box_while_it_tips() {
     run(r#"
         workspace.Gravity=120

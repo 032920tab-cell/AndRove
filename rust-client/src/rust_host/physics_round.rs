@@ -1601,6 +1601,8 @@ pub(super) fn advance(
             }
         }
         if vertical_box_support(ctx, body, colliders, surfaces, (struck, index, face), &ties) {
+            // A separating center has room to continue its rebound arc.
+            if body.lin_vel[1] > 1e-8 { continue; }
             if body.lin_vel[0] != 0. || body.lin_vel[2] != 0. {
                 // As in the axis solver, sweep the remaining horizontal
                 // travel now and integrate the new tilt on the next step.
@@ -1737,9 +1739,12 @@ pub(super) fn box_support(
             body.surface
         };
         let (mu, bounce) = combine_surface_props(props, floor.surface(surfaces));
-        if contact_restitution(load, bounce) != 0. { return false; }
+        // Restitution prescribes the separating speed at the contact,
+        // not at the center. Give each patch its own normal target.
+        let rebound = load * contact_restitution(load, bounce);
+        let targeted = moving || rebound > 0.;
         if let Some(previous) = friction {
-            if (previous != mu || moving) && contacts.is_empty() {
+            if (previous != mu || targeted) && contacts.is_empty() {
                 contacts.extend(points.iter().map(|&p| (p, previous, [0.; 3])));
             }
         }
@@ -1747,9 +1752,13 @@ pub(super) fn box_support(
         height = h;
         let start = points.len();
         if !box_contact::floor_points(body, &piece, &tile, &mut points) { return false; }
-        if moving || !contacts.is_empty() {
+        if targeted || !contacts.is_empty() {
             let origin = sub3(body.center(), [0., h, 0.]);
-            contacts.extend(points[start..].iter().map(|&p| (p, mu, motion.at(add3(origin, p)))));
+            contacts.extend(points[start..].iter().map(|&p| {
+                let mut target = motion.at(add3(origin, p));
+                target[1] = rebound;
+                (p, mu, target)
+            }));
         }
     }
     let boundary = convex_boundary(points);
@@ -1766,7 +1775,8 @@ pub(super) fn box_support(
         // Use geometric order, independent of the scene's insertion order.
         contacts.sort_unstable_by(|(a, ma, va), (b, mb, vb)| {
             a[0].total_cmp(&b[0]).then(a[2].total_cmp(&b[2])).then(ma.total_cmp(mb))
-                .then(va[0].total_cmp(&vb[0])).then(va[2].total_cmp(&vb[2]))
+                .then(va[0].total_cmp(&vb[0])).then(va[1].total_cmp(&vb[1]))
+                .then(va[2].total_cmp(&vb[2]))
         });
         contacts.dedup();
         body.ensure_inertia(ctx);
