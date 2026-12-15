@@ -969,7 +969,7 @@ fn step_physics_method(
                     || !world::is_a(ctx, &id, "BasePart")
                     || world::is_a(ctx, &id, "Terrain")
                 {
-                    return Err(err("StepPhysics parts must be live movable BaseParts"));
+                    continue;
                 }
                 ids.insert(id);
             }
@@ -2163,24 +2163,40 @@ impl StaticCollider {
 #[derive(Clone, Copy)]
 struct Colliders<'a> {
     scene: &'a Scene,
+    frozen: Option<&'a Scene>,
     terrain: &'a [StaticCollider],
     terrain_triggers: bool,
 }
 
 impl<'a> Colliders<'a> {
     fn nearby(self, area: Aabb3) -> impl Iterator<Item = (usize, &'a StaticCollider)> {
-        self.scene.nearby(area).chain((self.scene.fixed.len()..).zip(self.terrain))
+        let offset = self.scene.fixed.len();
+        self.scene.nearby(area)
+            .chain(self.frozen.into_iter().flat_map(move |s| s.nearby(area))
+                .map(move |(i, col)| (offset + i, col)))
+            .chain((offset + self.frozen.map_or(0, |s| s.fixed.len())..).zip(self.terrain))
     }
 
     fn is_empty(self) -> bool {
-        self.scene.fixed.is_empty() && self.terrain.is_empty()
+        self.scene.fixed.is_empty() && self.frozen.is_none() && self.terrain.is_empty()
+    }
+
+    fn has_triggers(self) -> bool {
+        self.terrain_triggers || !self.scene.triggers.is_empty()
     }
 
     fn get(self, index: usize) -> &'a StaticCollider {
         if index < self.scene.fixed.len() {
             &self.scene.fixed[index]
         } else {
-            &self.terrain[index - self.scene.fixed.len()]
+            let mut i = index - self.scene.fixed.len();
+            if let Some(frozen) = self.frozen {
+                if let Some(col) = frozen.fixed.get(i) {
+                    return col;
+                }
+                i -= frozen.fixed.len();
+            }
+            &self.terrain[i]
         }
     }
 }
@@ -2681,6 +2697,43 @@ fn run_simulation(
         seen: HashSet::new(), cells: Vec::new(), has_triggers: false,
     };
 
+    // Manual filters freeze omitted bodies for this step only. Keep their
+    // broad phase separate so the cached scene and its indices stay valid.
+    let mut frozen = None;
+    if filter_parts.is_some() && !passive_parts.is_empty() && !unanchored_candidates.is_empty() {
+        let mut selected = HashSet::<&str, foldhash::fast::RandomState>::default();
+        for &id in &unanchored_candidates {
+            if graph.incident.contains_key(id) && !selected.contains(id) {
+                let _ = graph.connected_ids(id, &mut selected);
+            }
+        }
+        let mut state = state_rc.borrow_mut();
+        passive_parts.retain(|&part| {
+            let id = &scan.parts[part.index];
+            if selected.contains(id.as_ref()) {
+                return false;
+            }
+            // Nonblocking sensors already have a reusable passive index.
+            if !DynamicPart::contact_flags(ctx, id, Some(part)).0 {
+                return true;
+            }
+            if let Some(col) = fixed_part(ctx, &scan, id, &mut state.surfaces) {
+                if !col.can_collide {
+                    return true;
+                }
+                if col.shape & precise::MESH != 0 {
+                    scene.meshes.borrow_mut().forget(id);
+                }
+                frozen.get_or_insert_with(Scene::default).fixed.push(col);
+            }
+            false
+        });
+        if let Some(frozen) = frozen.as_mut().filter(|s| s.fixed.len() > FIXED_BLOCK) {
+            frozen.blocks = frozen.fixed.chunks(FIXED_BLOCK).map(Scene::block_bounds).collect();
+        }
+    }
+    let frozen = frozen.as_ref();
+
     // Group unanchored candidates into rigid welded assemblies.
     let mut nearby = physics_walk::Nearby::default();
     let surface_rows = state_rc.borrow().surfaces.rows.clone();
@@ -2896,7 +2949,7 @@ fn run_simulation(
                 st.local_owned_humanoids.insert(hid.clone());
                 let ctrl = st.active_humanoids.entry(hid.clone()).or_default();
                 let initially_grounded = if !ctrl.initialized || settings.jump {
-                    let colliders = Colliders { scene: &scene, terrain: &terrain.cells, terrain_triggers: terrain.has_triggers };
+                    let colliders = Colliders { scene: &scene, frozen, terrain: &terrain.cells, terrain_triggers: terrain.has_triggers };
                     let floor = nearby.standing(ctx, colliders, root_pos, root_half, foot_clearance,
                         character_id, &settings.params, |id| !no_collide.is_empty() && component().any(|m|
                             no_collide.get(m).is_some_and(|ids| ids.contains(id))));
@@ -3107,7 +3160,7 @@ fn run_simulation(
     }
 
     let atmosphere = air::Air::simulation(ctx, world_root_id);
-    let colliders = Colliders { scene: &scene, terrain: &terrain.cells, terrain_triggers: terrain.has_triggers };
+    let colliders = Colliders { scene: &scene, frozen, terrain: &terrain.cells, terrain_triggers: terrain.has_triggers };
     let linked_sockets = physics_socket::linked(&mech_constraints);
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
     let substeps = ((dt / MAX_SUBSTEP_DT).ceil() as usize).clamp(1, max_substeps);
@@ -3126,8 +3179,7 @@ fn run_simulation(
     let mut flights = round::Sweep::default();
     let touch_groups = if no_collide.filter_touches { None } else { no_collide.groups.as_ref() };
     let moving_sensor = touch_groups.is_some() || assemblies.iter().any(SimulatedAssembly::has_sensor);
-    let trace = moving_sensor || !scene.triggers.is_empty() || !passive.is_empty()
-        || colliders.terrain_triggers;
+    let trace = moving_sensor || colliders.has_triggers() || !passive.is_empty();
     for substep in 0..substeps {
         if let Some(frame) = blocks.summaries.as_deref_mut() {
             frame.time = start_time + (substep + 1) as f64 * h;
@@ -3510,7 +3562,7 @@ fn swept_trigger_contacts(
         let delta = sub3(body.pos, body.step_start);
         for member in body.parts().filter(|m| m.can_touch) {
             if member.can_collide && touch_groups.is_none()
-                && (!moved || (scene.triggers.is_empty() && passive.is_empty() && !colliders.terrain_triggers)) {
+                && (!moved || (!colliders.has_triggers() && passive.is_empty())) {
                 continue;
             }
             let start = swept_member_bounds(body, member);
@@ -7559,7 +7611,10 @@ mod tests {
             assert(b.AssemblyLinearVelocity.Magnitude<.001,tostring(b.AssemblyLinearVelocity))
             assert((a.AssemblyLinearVelocity+c.AssemblyLinearVelocity).Magnitude<.001)
             assert(c.AssemblyLinearVelocity.Y>40,tostring(c.AssemblyLinearVelocity))
+            -- Run the single-step comparison away from the first trio,
+            -- which now acts as fixed scenery during the filtered step.
             local x,y,z=part(-1),part(0),part(1)
+            for _,p in {x,y,z} do p.Position += Vector3.zAxis*20 end
             workspace:StepPhysics(1/60,{y,z,x})
             assert(y.AssemblyLinearVelocity.Magnitude<.001,tostring(y.AssemblyLinearVelocity))
             assert((z.AssemblyLinearVelocity-c.AssemblyLinearVelocity).Magnitude<.01,tostring(z.AssemblyLinearVelocity))
@@ -9937,6 +9992,34 @@ mod tests {
         "#).exec().unwrap();
         pump_frames(&lua, &ctx, &sched, 1, 1./60.);
         lua.load("assert(hits[-1] and hits[1])").exec().unwrap();
+    }
+
+    #[test]
+    fn filtered_steps_collide_with_unselected_bodies_without_moving_them() {
+        let (lua, _, _) = setup_world(Vec::new());
+        lua.load(r#"
+            local v = Vector3.new
+            local floor = Instance.new("Part",workspace)
+            floor.Size = v(20,2,20)
+            floor.Position = v(0,20,0)
+            floor.CanTouch = false
+            local box = Instance.new("Part",workspace)
+            box.Size = v(2,2,2)
+            box.Position = v(0,26,0)
+            box.CustomPhysicalProperties = PhysicalProperties.new(1,0,0)
+            for i=1,5 do workspace:StepPhysics(.1,{box}) end
+            assert(math.abs(box.Position.Y-22)<.01,"fell through: "..box.Position.Y)
+            assert(floor.Position.Y==20 and not floor.Anchored)
+            assert(#box:GetTouchingParts()==0)
+            floor.CanTouch = true
+            workspace:StepPhysics(.05,{box,box,Instance.new("Folder"),workspace.Terrain})
+            assert(box:GetTouchingParts()[1]==floor,"missing floor")
+            floor.CanCollide = false
+            workspace:StepPhysics(.15,{box})
+            assert(box.Position.Y<21,"disabled floor still solid")
+            workspace:StepPhysics(.1,{floor})
+            assert(floor.Position.Y<20,"selection leaked between steps")
+        "#).exec().unwrap();
     }
 
     #[test]
