@@ -291,8 +291,21 @@ fn operate(lua: &Lua, ctx: &WorldRef, args: MultiValue, op: Op) -> Result<MultiV
     };
     let groups = connected(out, split)?;
     let list = lua.create_table_with_capacity(groups.len(), 0)?;
+    append_groups(lua, ctx, &base, groups, opts, class, &list)?;
+    Ok(MultiValue::from_vec(vec![Value::Table(list)]))
+}
+
+fn append_groups(
+    lua: &Lua,
+    ctx: &WorldRef,
+    base: &Input,
+    groups: Vec<Surface>,
+    opts: Option<&Table>,
+    class: &'static str,
+    list: &Table,
+) -> Result<()> {
     for s in groups {
-        let result = bake_as(lua, ctx, Some(&base), s, opts, false, class);
+        let result = bake_as(lua, ctx, Some(base), s, opts, false, class);
         match result {
             Ok(v) => list.raw_push(v)?,
             Err(e) => {
@@ -305,7 +318,78 @@ fn operate(lua: &Lua, ctx: &WorldRef, args: MultiValue, op: Op) -> Result<MultiV
             }
         }
     }
-    Ok(MultiValue::from_vec(vec![Value::Table(list)]))
+    Ok(())
+}
+
+fn split_apart(lua: &Lua, ctx: &WorldRef, args: MultiValue) -> Result<Table> {
+    let parts = table(args.front())?;
+    let opts = options(args.get(1))?;
+    if !(1..=128).contains(&parts.raw_len()) {
+        return Err(err("Expected 1..128 parts"));
+    }
+    // Partition in each source's own scaled coordinates, never across
+    // inputs. Validate the entire batch before creating any instances.
+    let mut pending = Vec::with_capacity(parts.raw_len());
+    let mut count = 0;
+    let mut budget = Budget(6_000_000);
+    for i in 1..=parts.raw_len() {
+        let id = world::instance_id_in(&parts.raw_get::<Value>(i)?, ctx)
+            .ok_or_else(|| err("Expected part"))?;
+        let base = Input::new(ctx, &id)?;
+        let class = if world::is_a(ctx, &id, "MeshPart") {
+            "MeshPart"
+        } else if world::is_a(ctx, &id, "NegateOperation") {
+            "NegateOperation"
+        } else if world::is_a(ctx, &id, "PartOperation") {
+            "UnionOperation"
+        } else {
+            return Err(err("Expected MeshPart or PartOperation"));
+        };
+        let surface = base.surface(ctx)?;
+        budget.spend(surface.iter().map(Vec::len).sum())?;
+        let groups = connected(surface, true)?;
+        count += groups.len();
+        if count > 256 {
+            return Err(err("Too many disjoint results"));
+        }
+        pending.push((base, groups, class));
+    }
+    let list = lua.create_table_with_capacity(count, 0)?;
+    for (base, groups, class) in pending {
+        append_groups(lua, ctx, &base, groups, opts, class, &list)?;
+    }
+    Ok(list)
+}
+
+fn split_method(lua: &Lua, ctx: &WorldRef, _: &str, _: &str) -> Result<Option<Value>> {
+    const KEY: &str = "Rove.GeometrySplitApart";
+    if let Some(f) = lua.named_registry_value::<Option<mlua::Function>>(KEY)? {
+        return Ok(Some(Value::Function(f)));
+    }
+    let weak = std::rc::Rc::downgrade(ctx);
+    let split = lua.create_function(move |lua, mut args: MultiValue| {
+        let ctx = weak.upgrade().ok_or_else(|| err("world was released"))?;
+        args.pop_front()
+            .and_then(|v| world::instance_id_in(&v, &ctx))
+            .filter(|id| world::is_a(&ctx, id, SERVICE))
+            .ok_or_else(|| err("Expected GeometryService"))?;
+        split_apart(lua, &ctx, args)
+    })?;
+    let factory = lua
+        .load(
+            r#"return function(split)
+        local wait, canYield = task and task.wait, coroutine.isyieldable
+        return function(self, ...)
+            local parts = split(self, ...)
+            if wait and canYield() then wait() end
+            return parts
+        end
+    end"#,
+        )
+        .eval::<mlua::Function>()?;
+    let f = factory.call::<mlua::Function>(split)?;
+    lua.set_named_registry_value(KEY, &f)?;
+    Ok(Some(Value::Function(f)))
 }
 
 // Incremental convex envelope of two adjacent poses. Horizon edges are
@@ -450,6 +534,7 @@ pub(super) fn install(ctx: &WorldRef) {
         });
     }
     world::register_method(ctx, SERVICE, "SweepPartAsync", sweep);
+    world::register_class_keyed_getter(ctx, SERVICE, "SplitApartAsync", split_method);
     world::register_method(ctx, "PartOperation", "SubstituteGeometry", substitute);
 }
 
@@ -520,7 +605,8 @@ mod tests {
     #[test]
     fn subtracted_solids_preserve_channel_mass_and_offset_cavity_inertia() -> Result<()> {
         let (lua, _world) = crate::rust_host::editable_tests::setup()?;
-        lua.load(r#"
+        lua.load(
+            r#"
             local gs=game:GetService("GeometryService")
             local block=Instance.new("Part")
             block.Size=p(6,4,4)
@@ -542,7 +628,51 @@ mod tests {
             channel.Size=p(12,4,4)
             assert(math.abs(channel.Mass-176)<.001,tostring(channel.Mass))
             assert(math.abs(channel.CenterOfMass.X+2/11)<.001,tostring(channel.CenterOfMass))
-        "#).exec()
+        "#,
+        )
+        .exec()
+    }
+
+    #[test]
+    fn split_apart_keeps_world_pose_and_input_kind() -> Result<()> {
+        let (lua, _world) = crate::rust_host::editable_tests::setup()?;
+        lua.load(
+            r#"
+            local gs=game:GetService("GeometryService")
+            local a=Instance.new("Part")
+            a.Size=p(2,2,2)
+            a.Anchored=true
+            local b=a:Clone()
+            b.Position=p(8,0,0)
+            local union=gs:UnionAsync(a,{b},{SplitApart=false})[1]
+            union.Size=p(20,2,2)
+            union.CFrame=CFrame.new(3,7,9)*CFrame.Angles(0,math.pi/2,0)
+            union.Parent=workspace
+            local mesh=gs:BakeToMeshAsync(union)
+            local pieces=gs:SplitApartAsync({union,mesh})
+            assert(#pieces==4,#pieces)
+            local seen={}
+            for _,piece in pieces do
+                assert(not piece.Parent and piece.Anchored)
+                assert((piece.Size-p(4,2,2)).Magnitude<.001,tostring(piece.Size))
+                local pos=union.CFrame:PointToObjectSpace(piece.Position)
+                assert(math.abs(math.abs(pos.X)-8)<.001 and math.abs(pos.Y)+math.abs(pos.Z)<.001)
+                local key=piece.ClassName..math.sign(pos.X)
+                assert(not seen[key])
+                seen[key]=true
+            end
+            assert(seen.UnionOperation1 and seen.MeshPart1)
+            assert(union.Parent==workspace and union.Size==p(20,2,2))
+            assert(not pcall(gs.SplitApartAsync,gs,{union,workspace}))
+            local outer=a:Clone()
+            outer.Size=p(4,4,4)
+            outer.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            local shell=gs:SubtractAsync(outer,{a})[1]
+            local result=gs:SplitApartAsync({shell})
+            assert(#result==1 and math.abs(result[1].Mass-56)<.001)
+        "#,
+        )
+        .exec()
     }
 
     #[test]

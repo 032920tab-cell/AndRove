@@ -524,6 +524,33 @@ fn local_interactions_do_not_imply_consent_or_purchases() -> Result<()> {
 }
 
 #[test]
+fn split_apart_yields_and_returns_independent_meshes() -> Result<()> {
+    let (lua, _world) = setup()?;
+    let sched = scheduler_for(&lua)?;
+    lua.load(
+        r#"
+        local g=game:GetService("GeometryService")
+        local part=Instance.new("Part")
+        part.Size=p(3,2,1)
+        local mesh=g:BakeToMeshAsync(part)
+        task.spawn(function()
+            split=g:SplitApartAsync({mesh},{CollisionFidelity=Enum.CollisionFidelity.Hull})
+        end)
+        assert(split==nil)
+        mesh:Destroy()
+    "#,
+    ).exec()?;
+    tick(&lua, &sched);
+    tick(&lua, &sched);
+    lua.load(
+        r#"
+        assert(#split==1 and split[1].Size==p(3,2,1))
+        assert(split[1].CollisionFidelity==Enum.CollisionFidelity.Hull)
+    "#,
+    ).exec()
+}
+
+#[test]
 fn drag_constraints_and_fluid_are_spatial() -> Result<()> {
     let (lua, _world) = setup()?;
     lua.load(r#"
