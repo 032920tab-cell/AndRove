@@ -484,17 +484,17 @@ pub(super) struct Coupled {
 }
 
 impl Coupled {
-    pub(super) fn prepare(bodies: &[SimulatedAssembly], slots: usize, angular: bool) -> Self {
+    pub(super) fn prepare(bodies: &[SimulatedAssembly], slots: usize) -> (Self, Self) {
         if slots < 2 {
-            return Self::default();
+            return Default::default();
         }
         let drives = bodies.iter().enumerate().flat_map(|(i, b)| {
             b.movers.iter().enumerate().filter_map(move |(k, m)| {
-                let frame = match m {
-                    MoverSpec::LinearVelocity(d) if !angular => &d.frame,
-                    MoverSpec::AlignPosition(d) if !angular => &d.frame,
-                    MoverSpec::AngularVelocity(d) if angular => &d.frame,
-                    MoverSpec::AlignOrientation(d) if angular => &d.frame,
+                let (frame, angular, position) = match m {
+                    MoverSpec::LinearVelocity(d) => (&d.frame, false, false),
+                    MoverSpec::AlignPosition(d) => (&d.frame, false, true),
+                    MoverSpec::AngularVelocity(d) => (&d.frame, true, false),
+                    MoverSpec::AlignOrientation(d) => (&d.frame, true, false),
                     _ => return None,
                 };
                 let reference = frame.bound_body();
@@ -502,52 +502,60 @@ impl Coupled {
                     return None;
                 }
                 let reaction = reference.filter(|_| frame.reaction_part().is_some());
-                Some((i, k, reference, reaction))
+                Some((i, k, reference, reaction, angular, position))
             })
         });
         if drives.clone().nth(1).is_none() {
-            return Self::default();
+            return Default::default();
         }
-        let mut degree = vec![0usize; bodies.len()];
-        for (i, _, _, reaction) in drives.clone() {
-            degree[i] += 1;
-            if let Some(j) = reaction {
-                degree[j] += 1;
+        #[derive(Clone, Copy, Default)]
+        struct Degree {
+            count: [usize; 2],
+            position: bool,
+        }
+        let mut degree = vec![Degree::default(); bodies.len()];
+        for (i, _, _, reaction, angular, position) in drives.clone() {
+            for j in [Some(i), reaction].into_iter().flatten() {
+                degree[j].count[angular as usize] += 1;
+                degree[j].position |= position;
             }
         }
-        let mut rows = Vec::new();
-        for (i, k, reference, reaction) in drives {
-            let n = degree[i].max(reaction.map_or(0, |j| degree[j]));
-            if n == 1 && reference.is_none_or(|j| reaction.is_some() || degree[j] == 0) {
+        let mut linear = Self::default();
+        let mut spins = Self::default();
+        for (i, k, reference, reaction, angular, position) in drives {
+            let count = |j: usize| degree[j].count[angular as usize];
+            let n = count(i).max(reaction.map_or(0, count));
+            // An attachment samples point velocity and can transmit torque.
+            // Include both drives even if each is alone in its own block.
+            let crosses =
+                |j: usize| (angular && degree[j].position) || (position && degree[j].count[1] > 0);
+            let mixed = crosses(i) || reaction.is_some_and(crosses);
+            let follows = reaction.is_none()
+                && reference.is_some_and(|j| count(j) > 0 || (position && degree[j].count[1] > 0));
+            if n == 1 && !mixed && !follows {
                 continue;
             }
-            rows.push(Row {
+            let group = if angular { &mut spins } else { &mut linear };
+            group.rows.push(Row {
                 body: i,
                 mover: k,
                 reference,
                 reaction,
                 basis: IDENTITY_ROT,
                 impulse: [0.; 3],
-                relaxation: 1. / n.max(2) as f64,
+                relaxation: 1. / (if follows { n.max(2) } else { n }) as f64,
             });
         }
-        if rows.is_empty() {
-            return Self::default();
+        for group in [&mut linear, &mut spins] {
+            if !group.rows.is_empty() {
+                group.changes.resize(bodies.len(), [0.; 3]);
+            }
         }
-        Self {
-            targets: Vec::with_capacity(if angular { rows.len() } else { 0 }),
-            pushes: Vec::new(),
-            rows,
-            changes: vec![[0.; 3]; bodies.len()],
-        }
+        spins.targets.reserve(spins.rows.len());
+        (linear, spins)
     }
 
-    fn apply_angular(
-        &mut self,
-        bodies: &mut [SimulatedAssembly],
-        h: f64,
-        readings: &mut loads::Readings,
-    ) {
+    fn prepare_angular(&mut self, bodies: &[SimulatedAssembly], h: f64) {
         if self.rows.is_empty() {
             return;
         }
@@ -559,11 +567,14 @@ impl Coupled {
             let b = &bodies[row.body];
             let command = match &b.movers[row.mover] {
                 MoverSpec::AngularVelocity(d) => {
-                    let Limit::Magnitude(cap) = d.limit else { unreachable!() };
+                    let Limit::Magnitude(cap) = d.limit else {
+                        unreachable!()
+                    };
                     let speed = mul_mat_vec(&d.frame.basis(&b.rot), d.target);
                     (orientation::Target::All(speed), cap * h)
                 }
-                MoverSpec::AlignOrientation(d) => d.target(b, h)
+                MoverSpec::AlignOrientation(d) => d
+                    .target(b, h)
                     .unwrap_or((orientation::Target::All([0.; 3]), 0.)),
                 _ => unreachable!(),
             };
@@ -580,46 +591,49 @@ impl Coupled {
             row.basis = axes(columns[0], columns[1], columns[2]);
             row.impulse = [0.; 3];
         }
-        for _ in 0..96 {
-            let mut largest = 0.0_f64;
-            for (row, &(target, cap)) in self.rows.iter_mut().zip(&self.targets) {
-                if cap == 0. {
-                    continue;
-                }
-                let i = row.body;
-                let b = &bodies[i];
-                let reference = row
-                    .reference
-                    .map_or_else(|| b.movers[row.mover].frame().unwrap().support_velocity(), |j| bodies[j].ang_vel);
-                let error = target.correction(sub3(b.ang_vel, reference));
-                let correction = mul_mat_vec(&row.basis, error);
-                let proposed = add3(row.impulse, scale3(correction, row.relaxation));
-                let next = align::cap(proposed, cap);
-                let change = sub3(next, row.impulse);
-                row.impulse = next;
-                if cap.is_finite() {
-                    largest = largest.max(dot3(change, change));
-                }
-                self.changes[i] = add3(self.changes[i], change);
-                if let Some(j) = row.reaction {
-                    self.changes[j] = sub3(self.changes[j], change);
-                }
+    }
+
+    fn angular_pass(&mut self, bodies: &mut [SimulatedAssembly]) -> f64 {
+        let mut largest = 0.0_f64;
+        for (row, &(target, cap)) in self.rows.iter_mut().zip(&self.targets) {
+            if cap == 0. {
+                continue;
             }
-            for row in &self.rows {
-                for i in [Some(row.body), row.reaction].into_iter().flatten() {
-                    let impulse = std::mem::take(&mut self.changes[i]);
-                    if impulse == [0.; 3] {
-                        continue;
-                    }
-                    let dw = bodies[i].spin(impulse);
-                    largest = largest.max(dot3(dw, dw));
-                    bodies[i].ang_vel = add3(bodies[i].ang_vel, dw);
-                }
+            let i = row.body;
+            let b = &bodies[i];
+            let reference = row.reference.map_or_else(
+                || b.movers[row.mover].frame().unwrap().support_velocity(),
+                |j| bodies[j].ang_vel,
+            );
+            let error = target.correction(sub3(b.ang_vel, reference));
+            let correction = mul_mat_vec(&row.basis, error);
+            let proposed = add3(row.impulse, scale3(correction, row.relaxation));
+            let next = align::cap(proposed, cap);
+            let change = sub3(next, row.impulse);
+            row.impulse = next;
+            if cap.is_finite() {
+                largest = largest.max(dot3(change, change));
             }
-            if largest < 1e-22 {
-                break;
+            self.changes[i] = add3(self.changes[i], change);
+            if let Some(j) = row.reaction {
+                self.changes[j] = sub3(self.changes[j], change);
             }
         }
+        for row in &self.rows {
+            for i in [Some(row.body), row.reaction].into_iter().flatten() {
+                let impulse = std::mem::take(&mut self.changes[i]);
+                if impulse == [0.; 3] {
+                    continue;
+                }
+                let dw = bodies[i].spin(impulse);
+                largest = largest.max(dot3(dw, dw));
+                bodies[i].ang_vel = add3(bodies[i].ang_vel, dw);
+            }
+        }
+        largest
+    }
+
+    fn report_angular(&self, bodies: &[SimulatedAssembly], h: f64, readings: &mut loads::Readings) {
         for row in &self.rows {
             let frame = bodies[row.body].movers[row.mover].frame().unwrap();
             readings[frame.slot].1.record(
@@ -630,10 +644,17 @@ impl Coupled {
         }
     }
 
-    fn apply(&mut self, bodies: &mut [SimulatedAssembly], h: f64, readings: &mut loads::Readings) {
-        if self.rows.is_empty() {
+    fn apply(
+        &mut self,
+        spins: &mut Self,
+        bodies: &mut [SimulatedAssembly],
+        h: f64,
+        readings: &mut loads::Readings,
+    ) {
+        if self.rows.is_empty() && spins.rows.is_empty() {
             return;
         }
+        spins.prepare_angular(bodies, h);
         for row in &mut self.rows {
             let b = &bodies[row.body];
             if let MoverSpec::LinearVelocity(d) = &b.movers[row.mover] {
@@ -654,13 +675,19 @@ impl Coupled {
                 if let MoverSpec::AlignPosition(d) = &b.movers[row.mover] {
                     let sample = &mut readings[d.frame.slot].1;
                     if let Some(mut push) = d.project(
-                        bodies, i, h, row.impulse, row.relaxation, Some(&mut row.basis),
+                        bodies,
+                        i,
+                        h,
+                        row.impulse,
+                        row.relaxation,
+                        Some(&mut row.basis),
                     ) {
                         // Report the total load, but apply only this iteration's
                         // change, after every drive has sampled the same motion.
                         push.measure(bodies, i, h, sample);
                         push.update(&mut row.impulse);
-                        let inverse = 1. / b.mass + row.reaction.map_or(0., |j| 1. / bodies[j].mass);
+                        let inverse =
+                            1. / b.mass + row.reaction.map_or(0., |j| 1. / bodies[j].mass);
                         largest = largest.max(push.magnitude_squared() * inverse * inverse);
                         self.pushes.push(push);
                     } else {
@@ -714,10 +741,14 @@ impl Coupled {
                     bodies[i].lin_vel = add3(bodies[i].lin_vel, dv);
                 }
             }
+            // Feed the torque from attachment forces to angular drives now.
+            // Their response changes attachment velocity on the next pass.
+            largest = largest.max(spins.angular_pass(bodies));
             if largest < 1e-22 {
                 break;
             }
         }
+        spins.report_angular(bodies, h, readings);
         for row in &self.rows {
             let MoverSpec::LinearVelocity(d) = &bodies[row.body].movers[row.mover] else {
                 continue;
@@ -836,6 +867,5 @@ pub(super) fn solve(
             }
         }
     }
-    coupled.apply(bodies, h, readings);
-    spins.apply_angular(bodies, h, readings);
+    coupled.apply(spins, bodies, h, readings);
 }

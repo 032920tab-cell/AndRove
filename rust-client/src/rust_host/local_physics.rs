@@ -4195,8 +4195,7 @@ fn run_simulation(
     let mut chains = chain::Chains::prepare(&mech_constraints, &linked_stops, &assemblies);
     let mut spring_system = springs::System::prepare(&mech_constraints, assemblies.len());
     let first_joint = readings.len() - mech_constraints.len();
-    let mut drives = velocity::Coupled::prepare(&assemblies, first_joint, false);
-    let mut spins = velocity::Coupled::prepare(&assemblies, first_joint, true);
+    let (mut drives, mut spins) = velocity::Coupled::prepare(&assemblies, first_joint);
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
     let regular_steps = substep_count(dt);
     let regular_h = dt / regular_steps as f64;

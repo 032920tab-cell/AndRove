@@ -5455,6 +5455,50 @@ fn cylinder_motor_slides_along_rail_and_spins_about_inclined_axis() {
 }
 
 #[test]
+fn offset_alignment_and_angular_brake_share_impulses_in_either_order() {
+    run(r#"
+        a.Position = v(0,1,0)
+        for _,reverse in {false,true} do
+            for _,limit in {math.huge,160} do
+                p.CFrame = CFrame.new(0,50,0)
+                p.AssemblyLinearVelocity = Vector3.zero
+                p.AssemblyAngularVelocity = Vector3.zero
+                local function align()
+                    local d = Instance.new("AlignPosition",p)
+                    d.Mode = Enum.PositionAlignmentMode.OneAttachment
+                    d.Attachment0 = a
+                    d.Position = v(10,51,0)
+                    d.MaxForce = math.huge
+                    d.MaxVelocity = 1
+                    return d
+                end
+                local function brake()
+                    local m = Instance.new("AngularVelocity",p)
+                    m.Attachment0 = a
+                    m.RelativeTo = Enum.ActuatorRelativeTo.World
+                    m.AngularVelocity = Vector3.zero
+                    m.MaxTorque = limit
+                    return m
+                end
+                local d,m
+                if reverse then m,d = brake(),align() else d,m = align(),brake() end
+                step()
+                -- At the attachment vx - wz = 1. The brake can fully
+                -- cancel the pull's torque only if it supplies 480.
+                local torque = math.min(480,limit)
+                local speed = (320+torque)/800
+                near(p.AssemblyLinearVelocity,v(speed,0,0))
+                near(p.AssemblyAngularVelocity,v(0,0,speed-1))
+                near(d:GetDebugAppliedForce(0),v(480*speed,0,0))
+                near(m:GetDebugAppliedTorque(0),v(0,0,torque))
+                m:Destroy()
+                d:Destroy()
+            end
+        end
+    "#);
+}
+
+#[test]
 fn align_position_shares_velocity_budget_and_preserves_offset_torque() {
     run(r#"
         for _,reverse in {false,true} do
