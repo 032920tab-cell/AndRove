@@ -287,14 +287,15 @@ pub(super) fn metadata(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> 
     if !(1..=9_007_199_254_740_991).contains(&id) {
         return Err(err("Invalid audio id"));
     }
-    if let Some(row) = audio_record(lua, ctx, id)? {
-        return Ok(Start::Ready(values(vec![row])));
-    }
-    if ctx.borrow().snapshot["offline_sandbox"] == true {
-        return Ok(Start::Ready(values(vec![Value::Nil])));
-    }
-    Ok(Start::public(
-        Request::Get(format!("{ROOT}/assets/{id}")),
+    Start::session_first(
+        lua, ctx, move |lua, ctx| {
+            if let Some(row) = audio_record(lua, ctx, id)? {
+                return Ok(Some(values(vec![row])));
+            }
+            Ok((ctx.borrow().snapshot["offline_sandbox"] == true)
+                .then(|| values(vec![Value::Nil])))
+        },
+        || Ok(Request::Get(format!("{ROOT}/assets/{id}"))),
         Rc::new(move |lua, row| {
             if row["asset"]["id"].as_i64() != Some(id) {
                 return Ok(values(vec![Value::Nil]));
@@ -303,7 +304,7 @@ pub(super) fn metadata(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> 
                 translate(lua, row, 3)?.map_or(Value::Nil, Value::Table)
             ]))
         }),
-    ))
+    )
 }
 
 fn free_row(

@@ -692,6 +692,64 @@ fn public_user_batches_merge_only_requested_unmasked_profiles() -> Result<()> {
 }
 
 #[test]
+fn catalog_queries_recheck_session_records_after_yielding() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::{Arc, Mutex};
+    struct Delayed(Arc<Mutex<()>>);
+    impl Fetch for Delayed {
+        fn fetch(&self, req: &Request) -> std::result::Result<serde_json::Value, String> {
+            let _guard = self.0.lock().unwrap();
+            if req.url().contains("/items/") {
+                return Ok(json!({"id":2,"itemType":"Asset","name":"Stale"}));
+            }
+            Err("public lookup failed".into())
+        }
+    }
+    let (lua,w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    let gate = Arc::new(Mutex::new(()));
+    let guard = gate.lock().unwrap();
+    set_fetch(&lua, Arc::new(Delayed(gate.clone())));
+    lua.load(r#"
+        replies={}
+        local a=game:GetService("AvatarEditorService")
+        local kind=Enum.AvatarItemType.Asset
+        for k,job in {
+            item=function() return a:GetItemDetailsAsync(2,kind) end,
+            batch=function() return a:GetBatchItemDetailsAsync({2,99,2},kind) end,
+            bundle=function() return assets:GetBundleDetailsAsync(3) end,
+            bundles=function() return a:GetRecommendedBundlesAsync(3) end,
+            hats=function() return a:GetRecommendedAssetsAsync(Enum.AvatarAssetType.Hat,2) end,
+            audio=function() return assets:GetAudioMetadataAsync({7}) end,
+            page=function() return a:GetBundlesByAssetIdAsync(2,10):GetCurrentPage() end,
+        } do task.spawn(function() replies[k]=table.pack(pcall(job)) end) end
+    "#).exec()?;
+    w.borrow_mut().snapshot.patch_client_data(serde_json::Map::from_iter([
+        ("items".into(),json!({"2":{"Id":2,"Name":"Fresh"}})),
+        ("bundles".into(),json!({"3":{"Id":3,"Name":"Set"}})),
+        ("recommendedAssets".into(),json!({"Hat":{"0":[{"id":8}]}})),
+        ("recommendedBundles".into(),json!({"3":[{"id":9}]})),
+        ("bundlesByAsset".into(),json!({"2":[3]})),
+        ("audioMetadata".into(),json!({"7":{"Title":"Rain","Duration":6}})),
+    ]));
+    drop(guard);
+    for _ in 0..400 {
+        tick(&lua,&s);
+        if lua.load("local n=0 for _ in replies do n+=1 end return n==7").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load(r#"
+        for k,r in replies do assert(r[1],k..": "..tostring(r[2])) end
+        assert(replies.item[2].Name=="Fresh")
+        local batch=replies.batch[2]
+        assert(#batch==2 and batch[1].Name=="Fresh" and batch[1]~=batch[2])
+        assert(replies.bundle[2].Name=="Set" and replies.page[2][1].Name=="Set")
+        assert(replies.bundles[2][1].Id==9 and replies.hats[2][1].Id==8)
+        assert(replies.audio[2][1].Title=="Rain")
+    "#).exec()
+}
+
+#[test]
 fn public_catalog_decodes_typed_fields_and_unblocks_all_waiters() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::{Arc, Mutex};

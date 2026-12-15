@@ -354,10 +354,10 @@ fn recommendations_ready(
     asset_type: Option<&str>,
     context: &str,
     rows: &Json,
-) -> Result<Start> {
+) -> Result<Option<MultiValue>> {
     let kind = if asset_type.is_some() { "Asset" } else { "Bundle" };
     if rows.is_array() {
-        return Ok(Start::Ready(values(vec![local_list(lua, ctx, rows, Some(kind))?])));
+        return Ok(Some(values(vec![local_list(lua, ctx, rows, Some(kind))?])));
     }
     let key;
     let (topic, scope) = if let Some(name) = asset_type {
@@ -372,7 +372,7 @@ fn recommendations_ready(
         append_rows(lua, ctx, chunk, Some(kind), &out, &mut seen)?;
         Ok(true)
     })?;
-    Ok(Start::Ready(values(vec![Value::Table(out)])))
+    Ok(Some(values(vec![Value::Table(out)])))
 }
 
 fn check(v: &Json, n: i64) -> Result<()> {
@@ -387,23 +387,26 @@ mod bundles;
 
 pub(super) fn bundle(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Start> {
     let n = id(&args, 0)?;
-    let detail = if has_topic(ctx, "bundles") {
-        Some(session(ctx, "bundles", n).ok_or_else(|| err("Item not available in this session"))?)
-    } else {
-        client_data::lookup(lua, "bundles", Some(&n.to_string()), None)
-    };
-    if let Some(row) = detail {
-        let result = bundles::view(lua, Some(ctx), &row, n, false)?;
-        return Ok(Start::Ready(values(vec![Value::Table(result)])));
-    }
-    Ok(Start::public(
-        Request::Get(format!("https://catalog.roblox.com/v1/bundles/{n}/details")),
+    Start::session_first(
+        lua, ctx, move |lua, ctx| {
+            let detail = if has_topic(ctx, "bundles") {
+                Some(session(ctx, "bundles", n).ok_or_else(|| err("Item not available in this session"))?)
+            } else {
+                client_data::lookup(lua, "bundles", Some(&n.to_string()), None)
+            };
+            if let Some(row) = detail {
+                let result = bundles::view(lua, Some(ctx), &row, n, false)?;
+                return Ok(Some(values(vec![Value::Table(result)])));
+            }
+            Ok(None)
+        },
+        || Ok(Request::Get(format!("https://catalog.roblox.com/v1/bundles/{n}/details"))),
         Rc::new(move |lua, v| {
             check(v, n)?;
             let t = bundles::view(lua, None, v, n, false)?;
             Ok(values(vec![Value::Table(t)]))
         }),
-    ))
+    )
 }
 
 pub(super) fn recommendations(
@@ -416,17 +419,18 @@ pub(super) fn recommendations(
     if !(0..=9_007_199_254_740_991).contains(&n) {
         return Err(err("Invalid bundle id"));
     }
-    let key = n.to_string();
-    if let Some(data) = ctx.borrow().snapshot["client_api"].get("recommendedBundles") {
-        return recommendations_ready(lua, ctx, None, &key, data.get(&key).unwrap_or(&json!([])));
-    }
-    if let Some(rows) = client_data::lookup(lua, "recommendedBundles", Some(&key), None) {
-        return recommendations_ready(lua, ctx, None, &key, &rows);
-    }
-    Ok(Start::public(
-        Request::Get(format!(
-            "https://catalog.roblox.com/v1/bundles/{n}/recommendations?numItems=10"
-        )),
+    Start::session_first(
+        lua, ctx, move |lua, ctx| {
+            let key = n.to_string();
+            if let Some(data) = ctx.borrow().snapshot["client_api"].get("recommendedBundles") {
+                return recommendations_ready(lua, ctx, None, &key, data.get(&key).unwrap_or(&json!([])));
+            }
+            if let Some(rows) = client_data::lookup(lua, "recommendedBundles", Some(&key), None) {
+                return recommendations_ready(lua, ctx, None, &key, &rows);
+            }
+            Ok(None)
+        },
+        || Ok(Request::Get(format!("https://catalog.roblox.com/v1/bundles/{n}/recommendations?numItems=10"))),
         Rc::new(|lua, v| {
             let rows = v
                 .get("data")
@@ -434,7 +438,7 @@ pub(super) fn recommendations(
                 .ok_or_else(|| err("Bundle recommendations unavailable"))?;
             Ok(values(vec![convert(lua, rows, 0)?]))
         }),
-    ))
+    )
 }
 
 pub(super) fn item(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Start> {
@@ -444,39 +448,40 @@ pub(super) fn item(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Resu
 fn read_item(lua: &Lua, ctx: &WorldRef, args: MultiValue, batch: bool) -> Result<Start> {
     let n = id(&args, 0)?;
     let (kind, key) = item_type(lua, &args)?;
-    let world = ctx.borrow();
-    let records = world.snapshot["client_api"].get(key);
-    let provider;
-    let row = if let Some(records) = records {
-        records.get(n.to_string())
-    } else {
-        provider = client_data::lookup(lua, key, Some(&n.to_string()), None);
-        provider.as_ref()
-    };
-    if records.is_some() || row.is_some() {
-        let value = match row.filter(|v| product_info::matches_catalog_item(v, kind, n)) {
-            Some(v) => convert(lua, v, 0)?,
-            None if batch => Value::Boolean(false),
-            None => return Err(err("Item not available in this session")),
-        };
-        return Ok(Start::Ready(values(vec![value])));
-    }
-    drop(world);
-    let detail = product_detail(lua, ctx, kind, n);
-    if let Some(row) = detail.as_ref().filter(|v| !v.is_null()) {
-        return Ok(Start::Ready(values(vec![convert(lua, row, 0)?])));
-    }
-    if batch && (detail.is_some() ||
-        (client_data::installed(lua) && ctx.borrow().snapshot["offline_sandbox"] == true)) {
-        return Ok(Start::Ready(values(vec![Value::Boolean(false)])));
-    }
-    if detail.is_some() {
-        return Err(err("Item not available in this session"));
-    }
-    Ok(Start::public(
-        Request::Get(format!(
-            "https://catalog.roblox.com/v1/catalog/items/{n}/details?itemType={kind}"
-        )),
+    Start::session_first(
+        lua, ctx, move |lua, ctx| {
+            let world = ctx.borrow();
+            let records = world.snapshot["client_api"].get(key);
+            let provider;
+            let row = if let Some(records) = records {
+                records.get(n.to_string())
+            } else {
+                provider = client_data::lookup(lua, key, Some(&n.to_string()), None);
+                provider.as_ref()
+            };
+            if records.is_some() || row.is_some() {
+                let value = match row.filter(|v| product_info::matches_catalog_item(v, kind, n)) {
+                    Some(v) => convert(lua, v, 0)?,
+                    None if batch => Value::Boolean(false),
+                    None => return Err(err("Item not available in this session")),
+                };
+                return Ok(Some(values(vec![value])));
+            }
+            drop(world);
+            let detail = product_detail(lua, ctx, kind, n);
+            if let Some(row) = detail.as_ref().filter(|v| !v.is_null()) {
+                return Ok(Some(values(vec![convert(lua, row, 0)?])));
+            }
+            if batch && (detail.is_some() ||
+                (client_data::installed(lua) && ctx.borrow().snapshot["offline_sandbox"] == true)) {
+                return Ok(Some(values(vec![Value::Boolean(false)])));
+            }
+            if detail.is_some() {
+                return Err(err("Item not available in this session"));
+            }
+            Ok(None)
+        },
+        || Ok(Request::Get(format!("https://catalog.roblox.com/v1/catalog/items/{n}/details?itemType={kind}"))),
         Rc::new(move |lua, v| {
             check(v, n)?;
             if v["itemType"] != kind {
@@ -484,7 +489,7 @@ fn read_item(lua: &Lua, ctx: &WorldRef, args: MultiValue, batch: bool) -> Result
             }
             Ok(values(vec![convert(lua, v, 0)?]))
         }),
-    ))
+    )
 }
 
 pub(super) fn batch(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Start> {
@@ -555,30 +560,40 @@ pub(super) fn bundles_by_asset(
     if !matches!(limit, 10 | 25 | 50 | 100) {
         return Err(err("Expected a page size of 10, 25, 50 or 100"));
     }
-    if !matches!(args.get(2), Some(Value::String(_))) {
-        let snapshot = has_topic(ctx, "bundlesByAsset");
-        let input = if snapshot {
-            Some(session(ctx, "bundlesByAsset", n).unwrap_or_else(|| json!([])))
-        } else {
-            client_data::lookup(lua, "bundlesByAsset", Some(&n.to_string()), None)
-        };
-        if let Some(input) = input {
-            let records = bundles::page(lua, ctx, &input, n)?;
-            return Ok(Start::Ready(values(vec![Value::Table(records)])));
-        }
-    }
-    let mut url =
-        format!("https://catalog.roblox.com/v1/assets/{n}/bundles?limit={limit}&sortOrder=Asc");
-    if let Some(Value::String(s)) = args.get(2) {
-        let bytes = s.as_bytes();
-        if bytes.len() > 2048 {
-            return Err(err("Catalog cursor too long"));
-        }
-        url.push_str("&cursor=");
-        url.extend(url::form_urlencoded::byte_serialize(&bytes));
-    }
-    Ok(Start::public(
-        Request::Get(url),
+    let cursor = match args.get(2) {
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => None,
+    };
+    // Keep public continuations on the same source as their first page.
+    let first = cursor.is_none();
+    Start::session_first(
+        lua, ctx, move |lua, ctx| {
+            if !first { return Ok(None); }
+            let snapshot = has_topic(ctx, "bundlesByAsset");
+            let input = if snapshot {
+                Some(session(ctx, "bundlesByAsset", n).unwrap_or_else(|| json!([])))
+            } else {
+                client_data::lookup(lua, "bundlesByAsset", Some(&n.to_string()), None)
+            };
+            if let Some(input) = input {
+                let records = bundles::page(lua, ctx, &input, n)?;
+                return Ok(Some(values(vec![Value::Table(records)])));
+            }
+            Ok(None)
+        },
+        || {
+            let mut url =
+                format!("https://catalog.roblox.com/v1/assets/{n}/bundles?limit={limit}&sortOrder=Asc");
+            if let Some(s) = cursor {
+                let bytes = s.as_bytes();
+                if bytes.len() > 2048 {
+                    return Err(err("Catalog cursor too long"));
+                }
+                url.push_str("&cursor=");
+                url.extend(url::form_urlencoded::byte_serialize(&bytes));
+            }
+            Ok(Request::Get(url))
+        },
         Rc::new(move |lua, v| {
             let list = v["data"]
                 .as_array()
@@ -597,7 +612,7 @@ pub(super) fn bundles_by_asset(
             };
             Ok(values(vec![Value::Table(rows), cursor]))
         }),
-    ))
+    )
 }
 
 pub(super) fn allies(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Start> {
@@ -723,24 +738,26 @@ pub(super) fn asset_recommendations(
     if !(0..=9_007_199_254_740_991).contains(&n) {
         return Err(err("Invalid context asset id"));
     }
-    let key = n.to_string();
-    // Continuations belong to the selected list, including a default
-    // list selected when no exact context exists.
-    if let Some(data) = ctx.borrow().snapshot["client_api"].get("recommendedAssets") {
-        let items = &data[name];
-        if let Some(rows) = items.get(&key) {
-            return recommendations_ready(lua, ctx, Some(name), &key, rows);
-        }
-        return recommendations_ready(lua, ctx, Some(name), "0", items.get("0").unwrap_or(&json!([])));
-    }
-    for context in [key.as_str(), "0"].into_iter().take(if n == 0 { 1 } else { 2 }) {
-        if let Some(rows) = client_data::lookup(lua, "recommendedAssets", Some(name), Some(context)) {
-            return recommendations_ready(lua, ctx, Some(name), context, &rows);
-        }
-    }
-    let url=format!("https://catalog.roblox.com/v2/recommendations/assets?assetTypeId={ty}&assetId={n}&numItems=10&details=true");
-    Ok(Start::public(
-        Request::Get(url),
+    Start::session_first(
+        lua, ctx, move |lua, ctx| {
+            let key = n.to_string();
+            // Continuations belong to the selected list, including a default
+            // list selected when no exact context exists.
+            if let Some(data) = ctx.borrow().snapshot["client_api"].get("recommendedAssets") {
+                let items = &data[name];
+                if let Some(rows) = items.get(&key) {
+                    return recommendations_ready(lua, ctx, Some(name), &key, rows);
+                }
+                return recommendations_ready(lua, ctx, Some(name), "0", items.get("0").unwrap_or(&json!([])));
+            }
+            for context in [key.as_str(), "0"].into_iter().take(if n == 0 { 1 } else { 2 }) {
+                if let Some(rows) = client_data::lookup(lua, "recommendedAssets", Some(name), Some(context)) {
+                    return recommendations_ready(lua, ctx, Some(name), context, &rows);
+                }
+            }
+            Ok(None)
+        },
+        || Ok(Request::Get(format!("https://catalog.roblox.com/v2/recommendations/assets?assetTypeId={ty}&assetId={n}&numItems=10&details=true"))),
         Rc::new(|lua, v| {
             let rows = v["data"]
                 .as_array()
@@ -757,5 +774,5 @@ pub(super) fn asset_recommendations(
             }
             Ok(values(vec![Value::Table(out)]))
         }),
-    ))
+    )
 }

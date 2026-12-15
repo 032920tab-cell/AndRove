@@ -171,6 +171,26 @@ enum Start {
 }
 
 impl Start {
+    // Session records can use a different schema from public replies.
+    // Re-run only the local reader on completion, never the request itself.
+    fn session_first(
+        lua: &Lua, ctx: &WorldRef,
+        local: impl Fn(&Lua, &WorldRef) -> mlua::Result<Option<MultiValue>> + 'static,
+        request: impl FnOnce() -> mlua::Result<Request>, public: Finish,
+    ) -> mlua::Result<Self> {
+        if let Some(values) = local(lua, ctx)? {
+            return Ok(Self::Ready(values));
+        }
+        let weak = Rc::downgrade(ctx);
+        Ok(Self::Fetch(request()?, Rc::new(move |lua, reply| {
+            let ctx = weak.upgrade().ok_or_else(|| err("world was released"))?;
+            match local(lua, &ctx)? {
+                Some(values) => Ok(values),
+                None => public(lua, reply?),
+            }
+        })))
+    }
+
     // Purely public lookups propagate transport errors without parsing.
     fn public(request: Request, finish: Finish) -> Self {
         Self::Fetch(request, Rc::new(move |lua, reply| finish(lua, reply?)))
