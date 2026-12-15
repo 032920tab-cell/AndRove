@@ -890,6 +890,54 @@ fn single_collider_separates_physics_from_avatar_queries() -> Result<()> {
 }
 
 #[test]
+fn avatar_requires_neck_observes_transient_disconnects_and_opt_out() -> Result<()> {
+    let (lua, _ctx) = setup()?;
+    lua.load(r#"
+        local function rig(kind)
+            local m=game.Players:CreateHumanoidModelFromDescriptionAsync(Instance.new("HumanoidDescription"),kind)
+            m.Parent=workspace
+            local h=m.Humanoid
+            h.BreakJointsOnDeath=false
+            local j=m:FindFirstChild("Neck",true)
+            assert(j and j:IsA(kind==Enum.HumanoidRigType.R6 and "Motor6D" or "AnimationConstraint") and h.Health>0,"neck fixture")
+            return h,j
+        end
+        local r6,r15=Enum.HumanoidRigType.R6,Enum.HumanoidRigType.R15
+        local h,j=rig(r6)
+        local head=j.Part1
+        j.Part1=head
+        j.Parent=j.Part0
+        assert(h.Health>0,"connected")
+        j.Part1=nil
+        j.Part1=head
+        assert(h.Health==0,"transient disconnect")
+        local k,w=rig(r6)
+        k.RequiresNeck=false
+        w.Enabled=false
+        w:Destroy()
+        assert(k.Health>0,"opt out")
+        local a,b=rig(r6)
+        b:Destroy()
+        assert(a.Health==0,"destroy")
+        local c,d=rig(r15)
+        d.Enabled=false
+        assert(c.Health==0,"disabled motor")
+        local g,t=rig(r15)
+        g.BreakJointsOnDeath=true
+        local spring=Instance.new("SpringConstraint",g.Parent.Head)
+        spring.Attachment0=t.Attachment0
+        spring.Attachment1=t.Attachment1
+        t.Attachment0=nil
+        assert(g.Health==0,"attachment disconnected")
+        assert(not g.Parent:FindFirstChildWhichIsA("AnimationConstraint",true) and spring.Parent,"upgraded joints")
+        local e,f=rig(r6)
+        e.BreakJointsOnDeath=true
+        f.Parent=nil
+        assert(e.Health==0 and not e.Parent:FindFirstChildWhichIsA("Motor6D",true),"detach")
+    "#).exec()
+}
+
+#[test]
 fn avatar_death_breaks_only_character_joints_when_enabled() -> Result<()> {
     let (lua, ctx) = setup()?;
     lua.load(r#"

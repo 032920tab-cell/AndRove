@@ -168,7 +168,7 @@ fn fire(
             if let Some(model) =
                 parent.filter(|p| world::is_a(ctx, p, "Model") && !world::is_a(ctx, p, "Workspace"))
             {
-                super::joint_graph::break_attached_joints(lua, ctx, &model, local)?;
+                super::joint_graph::break_attached_joints(lua, ctx, &model, local, true)?;
             }
         }
     }
@@ -184,6 +184,63 @@ fn fire(
     }
     Ok(())
 }
+// Only inspect a previously connected neck. Initial construction (including
+// incomplete streamed rigs) must never count as disconnection.
+pub(super) fn neck_owner(ctx: &WorldRef, joint: &str) -> Option<String> {
+    let w = ctx.borrow();
+    if !matches!(
+        w.nodes.live_class_name(joint)?,
+        "Motor6D" | "AnimationConstraint"
+    ) {
+        return None;
+    }
+    if !w.nodes.name_matches(joint, "Neck")
+        || world::get_property(ctx, joint, "Enabled").ok() == Some(Json::Bool(false))
+    {
+        return None;
+    }
+    let [a, b] = super::joint_graph::pending_endpoints(&w, joint, "", &Json::Null)?;
+    let (head, torso) = if w.nodes.name_matches(&a, "Head") {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let model = w.nodes.live_parent(&head)?;
+    if !w.nodes.name_matches(&head, "Head")
+        || !matches!(
+            w.nodes.header_name(&torso)?.as_ref(),
+            "Torso" | "UpperTorso"
+        )
+        || w.nodes.live_parent_str(&torso).as_deref() != Some(model.as_str())
+        || !world::is_inside(ctx, joint, &model)
+    {
+        return None;
+    }
+    let h = w.first_child_of_class(&model, "Humanoid")?;
+    if w.nodes.server_owned(&h) != Some(false)
+        && !super::client_replication::controls_humanoid(ctx, &h)
+    {
+        return None;
+    }
+    (known(ctx, &h, "Health").ok()? > 0.
+        && world::get_property(ctx, &h, "RequiresNeck").ok() != Some(Json::Bool(false)))
+    .then_some(h)
+}
+
+pub(super) fn check_neck(
+    lua: &Lua,
+    ctx: &WorldRef,
+    joint: &str,
+    owner: Option<String>,
+) -> mlua::Result<()> {
+    if let Some(h) = owner {
+        if neck_owner(ctx, joint).as_ref() != Some(&h) && ctx.borrow().nodes.is_live(&h) {
+            request_death(lua, ctx, &h)?;
+        }
+    }
+    Ok(())
+}
+
 // Resolve before the solver collects assemblies: death can split a rig.
 pub(super) fn request_death(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<bool> {
     if !death_allowed(ctx, id, &HashMap::new(), &HashMap::new())
