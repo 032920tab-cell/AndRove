@@ -1,4 +1,4 @@
-//! One-shot local Explosion effects, processed before the physics step.
+//! One-shot local Explosion effects and received Hit notifications.
 use super::*;
 use crate::rust_host::{joint_graph, signals};
 use std::collections::{HashMap, HashSet};
@@ -6,7 +6,37 @@ use std::collections::{HashMap, HashSet};
 #[derive(Default)]
 struct Fired {
     uid: u64,
+    epoch: u64,
+    pending: HashSet<String>,
+    ready: Vec<String>,
+    spent: HashSet<String>,
     ages: HashMap<String, f64>,
+}
+
+fn take(lua: &Lua, uid: u64) -> Fired {
+    lua.remove_app_data::<Fired>()
+        .filter(|s| s.uid == uid)
+        .unwrap_or_else(|| Fired {
+            uid,
+            ..Default::default()
+        })
+}
+
+// Only committed, post-load creates are eligible. A streamed snapshot
+// or a repeated delta must not fire historical hits on the client.
+pub(in crate::rust_host) fn received(lua: &Lua, ctx: &WorldRef, id: &str) {
+    let w = ctx.borrow();
+    if w.nodes.live_class_name(id) != Some("Explosion") || world::uses_actor_namespace(ctx) {
+        return;
+    }
+    let mut state = take(lua, w.uid);
+    if state.spent.contains(id) {
+        lua.set_app_data(state);
+        return;
+    }
+    state.pending.insert(id.to_owned());
+    state.epoch = 0;
+    lua.set_app_data(state);
 }
 
 pub(in crate::rust_host) fn step(lua: &Lua, ctx: &WorldRef, dt: f64) -> mlua::Result<()> {
@@ -17,42 +47,76 @@ pub(in crate::rust_host) fn step(lua: &Lua, ctx: &WorldRef, dt: f64) -> mlua::Re
     if world::uses_actor_namespace(ctx) {
         return Ok(());
     }
-    let mut state = lua.remove_app_data::<Fired>().unwrap_or_default();
+    if let Some(state) = lua.app_data_ref::<Fired>() {
+        let w = ctx.borrow();
+        if state.uid == w.uid
+            && state.ages.is_empty()
+            && state.ready.is_empty()
+            && state.epoch == w.nodes.header_epoch()
+        {
+            return Ok(());
+        }
+    }
+    let mut state = take(lua, ctx.borrow().uid);
     let mut start = Vec::new();
+    // ChildAdded and DescendantAdded callbacks from a receipt run in the
+    // scheduler after physics. Give them a turn to connect Hit listeners.
+    start.extend(state.ready.drain(..).map(|id| (id, false)));
     let mut expire = Vec::new();
     {
         let w = ctx.borrow();
-        if state.uid != w.uid {
-            state = Fired {
-                uid: w.uid,
-                ..Default::default()
+        state.ages.retain(|id, age| {
+            if !w.nodes.is_live(id) {
+                return false;
             }
-        }
-        state.ages.retain(|id, _| w.nodes.is_live(id));
-        for id in w.nodes.class_ids("Explosion") {
-            // The host owns received effects. Never replay them on a snapshot.
-            if w.nodes.server_owned(&id) != Some(false) || !world::in_data_model(&w, &id) {
-                continue;
-            }
-            if let Some(age) = state.ages.get_mut(&id) {
-                if *age < 3. {
-                    *age += dt;
-                    if *age >= 3. {
-                        expire.push(id)
-                    }
-                }
+            *age += dt;
+            if *age >= 3. {
+                expire.push(id.clone());
+                false
             } else {
-                state.ages.insert(id.clone(), 0.);
-                start.push(id);
+                true
+            }
+        });
+        // Only structural changes can introduce an effect into the data model.
+        let epoch = w.nodes.header_epoch();
+        if state.epoch != epoch {
+            state.epoch = epoch;
+            state
+                .spent
+                .retain(|id| w.nodes.live_class_name(id) == Some("Explosion"));
+            state
+                .pending
+                .retain(|id| w.nodes.live_class_name(id) == Some("Explosion"));
+            let (live, _) = w
+                .nodes
+                .live_class_subset(&["Explosion"], usize::MAX, |_| false);
+            for id in live {
+                if state.spent.contains(id) || !world::in_data_model(&w, id) {
+                    continue;
+                }
+                let local = w.nodes.server_owned(id) == Some(false);
+                if local {
+                    state.ages.insert(id.to_owned(), 0.);
+                    start.push((id.to_owned(), true));
+                } else {
+                    if !state.pending.remove(id) {
+                        continue;
+                    }
+                    state.ready.push(id.to_owned());
+                }
+                state.spent.insert(id.to_owned());
             }
         }
     }
     lua.set_app_data(state);
-    for id in start {
+    for (id, local) in start {
+        if ctx.borrow().nodes.live_class_name(&id) != Some("Explosion") {
+            continue;
+        }
         if let Some(root) =
             joint_graph::world_root(ctx, &id).filter(|r| world::is_a(ctx, r, "Workspace"))
         {
-            detonate(lua, ctx, &id, &root)?;
+            detonate(lua, ctx, &id, &root, local)?;
         }
     }
     for id in expire {
@@ -128,7 +192,7 @@ fn break_links(lua: &Lua, ctx: &WorldRef, parts: &HashSet<&str>) -> mlua::Result
     Ok(())
 }
 
-fn detonate(lua: &Lua, ctx: &WorldRef, id: &str, root: &str) -> mlua::Result<()> {
+fn detonate(lua: &Lua, ctx: &WorldRef, id: &str, root: &str, local: bool) -> mlua::Result<()> {
     let prop = |k| world::get_property(ctx, id, k).ok();
     let number = |k, d| {
         prop(k)
@@ -142,7 +206,13 @@ fn detonate(lua: &Lua, ctx: &WorldRef, id: &str, root: &str) -> mlua::Result<()>
         return Ok(());
     };
     let radius = number("BlastRadius", 4.).clamp(0., 100.);
-    let pressure = number("BlastPressure", 500000.).max(0.);
+    // Received effects already have authoritative motion, joint and terrain
+    // updates. Only notify listeners, never apply those changes twice.
+    let pressure = if local {
+        number("BlastPressure", 500000.).max(0.)
+    } else {
+        0.
+    };
     let cut = radius * number("DestroyJointRadiusPercent", 1.).clamp(0., 1.);
     let report = signals::has_receivers(lua, ctx, id, "Hit")?;
     if radius == 0. || (!report && pressure == 0.) {

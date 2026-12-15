@@ -5981,6 +5981,55 @@ fn gravity_starts_offset_sockets_and_welded_pendulums_in_both_orders() {
 }
 
 #[test]
+fn explosion_host_creates_notify_once_without_replaying_authoritative_physics() {
+    let (lua,ctx,sched)=tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=0
+        target=Instance.new("Part",workspace)
+        target.Size=Vector3.one
+        target.CFrame=CFrame.new(-7,50,0)
+        hits={}
+        function observe(e)
+            e.Hit:Connect(function(p,d)
+                assert(p==target and d==2.5)
+                hits[e.Name]=(hits[e.Name] or 0)+1
+            end)
+        end
+    "#).exec().unwrap();
+    let create=|seq:u64,id:&str,parent:Option<&str>|json!({
+        "kind":"create","sequence":seq,"node":{"id":id,"class_name":"Explosion",
+        "name":id,"parent":parent,"received_creation_complete":true,
+        "properties":{"Position":{"$vector3":[-10,50,0]},"BlastRadius":4,"BlastPressure":500000}}
+    });
+    let apply=|sequence:u64,actions:Vec<Json>|world::apply_delta_with_lua(&lua,&ctx,&json!({
+        "version":1,"delta":true,"sequence":sequence,"initial_replication_complete":true,
+        "actions":actions}),None).unwrap();
+    apply(1,vec![create(1,"OldEffect",Some("ws"))]);
+    lua.load(r#"
+        observe(workspace.OldEffect)
+        attached={}
+        workspace.ChildAdded:Connect(function(child)
+            if child:IsA("Explosion") then attached[child.Name]=true observe(child) end
+        end)
+    "#).exec().unwrap();
+    apply(3,vec![create(2,"NewEffect",Some("ws")),create(3,"LateEffect",None)]);
+    tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
+    lua.load(r#"
+        assert(attached.NewEffect,"no ChildAdded")
+        assert(hits.NewEffect==1 and not hits.OldEffect and not hits.LateEffect,"hit count "..tostring(hits.NewEffect))
+        assert(target.AssemblyLinearVelocity.Magnitude==0)
+    "#).exec().unwrap();
+    apply(4,vec![create(2,"NewEffect",Some("ws")),
+        json!({"kind":"set","sequence":4,"id":"LateEffect","property":"Parent","value":{"$ref":"ws"}})]);
+    tests::pump_frames(&lua,&ctx,&sched,33,0.1);
+    lua.load(r#"
+        assert(hits.NewEffect==1 and hits.LateEffect==1 and not hits.OldEffect)
+        assert(workspace.NewEffect.Parent==workspace and workspace.LateEffect.Parent==workspace)
+        assert(target.AssemblyLinearVelocity.Magnitude==0)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn explosion_craters_preserve_water_and_respect_mode() {
     let (lua,ctx,sched)=tests::setup_world(vec![json!({
         "id":"land","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,

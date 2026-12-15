@@ -2647,6 +2647,11 @@ pub fn apply_delta_with_lua(
         if sequence <= starting_sequence {
             continue;
         }
+        if previously_loaded && action["kind"] == "create" && action["node"]["class_name"] == "Explosion" {
+            if let Some(id) = action["node"]["id"].as_str() {
+                super::geometry::explosion::received(lua,ctx,id);
+            }
+        }
         player_events.publish(lua, ctx, action_index)?;
         collection_events.publish(lua, ctx, action_index)?;
         attribute_events.publish(lua, ctx, action_index)?;
