@@ -29,6 +29,7 @@ pub(crate) enum Request {
     Get(String),
     PostJson(String, String),
     Users(Vec<i64>),
+    GroupRoles(i64),
 }
 
 impl Request {
@@ -36,6 +37,7 @@ impl Request {
         match self {
             Request::Get(url) | Request::PostJson(url, _) => url,
             Request::Users(_) => "https://users.roblox.com/v1/users",
+            Request::GroupRoles(_) => "https://groups.roblox.com/v2/users",
         }
     }
 }
@@ -58,7 +60,7 @@ impl Fetch for Https {
             return Err("refusing a request outside roblox.com".into());
         }
         let result = match request {
-            Request::Users(_) => return Err("unexpanded user batch".into()),
+            Request::Users(_) | Request::GroupRoles(_) => return Err("unexpanded lookup".into()),
             Request::Get(url) => self.0.get(url).set("Accept", "application/json").call(),
             Request::PostJson(url, body) => self
                 .0
@@ -91,6 +93,9 @@ pub(super) type Finish = Rc<dyn Fn(&Lua, &Json) -> mlua::Result<MultiValue>>;
 pub(super) type Resolve = Rc<dyn Fn(&Lua, mlua::Result<&Json>) -> mlua::Result<MultiValue>>;
 
 fn fetch_request(fetch: &dyn Fetch, request: &Request) -> Result<Json, String> {
+    if let Request::GroupRoles(user) = request {
+        return fetch_groups(fetch, *user);
+    }
     let Request::Users(ids) = request else { return fetch.fetch(request) };
     let mut rows = Vec::with_capacity(ids.len());
     for chunk in ids.chunks(100) {
@@ -508,7 +513,7 @@ fn driver(lua: &Lua, ctx: &WorldRef, class: &'static str, name: &'static str, st
         world::note_dispatch(&ctx, &id, name);
         // User values identify a player in this experience only. They can
         // use local records, never the anonymous global-account endpoints.
-        let scoped = matches!(name, "GetRolesInGroupAsync" | "GetCharacterAppearanceInfoAsync"
+        let scoped = matches!(name, "GetGroupsAsync" | "GetRolesInGroupAsync" | "GetCharacterAppearanceInfoAsync"
             | "GetHumanoidDescriptionFromUserId" | "GetHumanoidDescriptionFromUserIdAsync")
             && if let Some(user) = super::scoped_user::argument(&ctx, args.front())? {
                 args[0] = Value::Integer(user);
@@ -607,7 +612,55 @@ fn legacy_group(entry: &Json) -> (bool, i64, String) {
 }
 
 fn group_roles_request(user_id: i64) -> Request {
-    Request::Get(format!("https://groups.roblox.com/v2/users/{user_id}/groups/roles"))
+    Request::GroupRoles(user_id)
+}
+
+fn group_list(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<Start> {
+    use super::services::social_records::{groups, GroupSource};
+    let user = integer(&args, 0, "GetGroupsAsync", "userId")?;
+    let result = |table| values(vec![Value::Table(table)]);
+    Start::session_first(
+        lua, ctx,
+        move |lua, ctx| Ok(groups(lua, GroupSource::Session(ctx, user))?.map(result)),
+        || Ok(group_roles_request(user)),
+        Rc::new(move |lua, page| groups(lua, GroupSource::Public(page))?.map(result).ok_or_else(|| err("Missing group list"))),
+    )
+}
+
+// Complete and validate the list on the worker before publishing anything
+// to the shared cache. A truncated list cannot prove non-membership.
+fn fetch_groups(fetch: &dyn Fetch, user: i64) -> Result<Json, String> {
+    let deadline = Instant::now() + REQUEST_DEADLINE;
+    let base = format!("https://groups.roblox.com/v2/users/{user}/groups/roles");
+    let mut url = base.clone();
+    let mut seen = std::collections::HashSet::new();
+    let mut all = Vec::new();
+    for _ in 0..16 {
+        if Instant::now() >= deadline { return Err("Group lookup timed out".into()); }
+        let mut page = fetch.fetch(&Request::Get(url))?;
+        super::client_data::check_group_owner(&page, user).map_err(|e| e.to_string())?;
+        let rows = page.get_mut("data").and_then(Json::as_array_mut)
+            .filter(|rows| rows.len() <= 10_000 - all.len())
+            .ok_or("Invalid group membership page")?;
+        for row in rows.iter() {
+            super::client_data::check_membership(row, user).map_err(|e| e.to_string())?;
+        }
+        all.append(rows);
+        match &page["nextPageCursor"] {
+            Json::Null => {}
+            Json::String(cursor) if cursor.is_empty() => {}
+            Json::String(cursor) if cursor.len() <= 512 && seen.insert(cursor.clone()) => {
+                url = format!("{base}?cursor=");
+                url.extend(url::form_urlencoded::byte_serialize(cursor.as_bytes()));
+                continue;
+            }
+            _ => return Err("Invalid group membership cursor".into()),
+        }
+        let mut result = Json::Object(Default::default());
+        result["data"] = Json::Array(all);
+        return Ok(result);
+    }
+    Err("Too many group membership pages".into())
 }
 
 pub(super) fn public_roles(item: &Json) -> impl Iterator<Item = &Json> {
@@ -714,10 +767,8 @@ fn group_starter(lua: &Lua, ctx: &WorldRef, player: &str, args: MultiValue, meth
                 return Ok(values(vec![pick(lua, known)?]));
             }
             let json = json?;
-            super::client_data::check_group_owner(json, user)?;
             let mut found = Membership::default();
             for row in json["data"].as_array().into_iter().flatten() {
-                super::client_data::check_membership(row, user)?;
                 if !found.needs_more(row, group, membership_only) {
                     break;
                 }
@@ -1041,6 +1092,7 @@ const METHODS: &[(&str, &str, Starter)] = &[
     ("Players", "GetHumanoidDescriptionFromOutfitIdAsync", appearance_queries::outfit),
     ("Players", "GetHumanoidDescriptionFromOutfitId", appearance_queries::outfit),
     ("GroupService", "GetRolesInGroupAsync", appearance_queries::roles),
+    ("GroupService", "GetGroupsAsync", group_list),
     ("GroupService", "GetAlliesAsync", catalog_queries::allies),
     ("GroupService", "GetEnemiesAsync", catalog_queries::enemies),
     ("AssetService", "GetBundleDetailsAsync", catalog_queries::bundle),

@@ -654,6 +654,52 @@ fn cancelled_profile_queries_release_capacity_without_cancelling_shared_fetch() 
 }
 
 #[test]
+fn public_membership_follows_encoded_cursors_and_caches_only_complete_lists() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    struct Pages(AtomicUsize);
+    impl Fetch for Pages {
+        fn fetch(&self, req: &Request) -> std::result::Result<serde_json::Value, String> {
+            let call = self.0.fetch_add(1, Ordering::Relaxed);
+            match req.url() {
+                "https://groups.roblox.com/v2/users/4/groups/roles" =>
+                    Ok(json!({"userId":4,"data":[{"group":{"id":2}}],"nextPageCursor":"a+/=&b"})),
+                "https://groups.roblox.com/v2/users/4/groups/roles?cursor=a%2B%2F%3D%26b" if call==1 =>
+                    Ok(json!({"data":[],"nextPageCursor":"a+/=&b"})),
+                "https://groups.roblox.com/v2/users/4/groups/roles?cursor=a%2B%2F%3D%26b" =>
+                    Ok(json!({"userId":4,"data":[{"group":{"id":21},"isPrimaryGroup":true,
+                        "role":{"id":9,"rank":42,"name":"Artist"}}]})),
+                _ => Err("unexpected page".into()),
+            }
+        }
+    }
+    let (lua,w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    world::set_engine_property(&w, "player", "UserId", json!(4), None)?;
+    let fetch = Arc::new(Pages(AtomicUsize::new(0)));
+    set_fetch(&lua,fetch.clone());
+    lua.load(r#"
+        task.spawn(function()
+            local p=game.Players.LocalPlayer
+            cycle=pcall(p.IsInGroupAsync,p,21)
+            groups=game:GetService("GroupService"):GetGroupsAsync(4)
+            member=p:IsInGroupAsync(21)
+            role=p:GetRoleInGroupAsync(21)
+            roles=game:GetService("GroupService"):GetRolesInGroupAsync(4,21)
+        end)
+    "#).exec()?;
+    for _ in 0..400 {
+        tick(&lua,&s);
+        if lua.load("return roles~=nil").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load("assert(cycle==false and member and role=='Artist' and roles.Roles[1].Rank==42)").exec()?;
+    lua.load("assert(#groups==2 and groups[2].Id==21 and groups[2].IsPrimary and groups[2].Role=='Artist')").exec()?;
+    assert_eq!(fetch.0.load(Ordering::Relaxed),4);
+    Ok(())
+}
+
+#[test]
 fn public_membership_checks_validate_owner_on_both_page_and_row() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     struct Mixed(serde_json::Value);

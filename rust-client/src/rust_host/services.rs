@@ -6246,7 +6246,6 @@ method_wrapper!(badge_user_has, badge_service_method, "UserHasBadge");
 method_wrapper!(badge_check_many, badge_service_method, "CheckUserBadgesAsync");
 method_wrapper!(badge_get_many, badge_service_method, "GetUserBadgesAsync");
 method_wrapper!(badge_get_info, badge_service_method, "GetBadgeInfoAsync");
-method_wrapper!(group_get_groups, group_service_method, "GetGroupsAsync");
 method_wrapper!(group_get_info, group_service_method, "GetGroupInfoAsync");
 method_wrapper!(
     lighting_get_minutes,
@@ -7925,15 +7924,6 @@ fn group_service_method(
     let values = collect_args(args);
     let mut out = MultiValue::new();
     match method {
-        "GetGroupsAsync" => {
-            if values.len() != 1 {
-                return Err(mlua::Error::RuntimeError(
-                    "GetGroupsAsync expects one userId".into(),
-                ));
-            }
-            let user_id = social_records::user(ctx, values.first(), method)?;
-            out.push_back(Value::Table(social_records::groups(lua, ctx, user_id)?));
-        }
         "GetGroupInfoAsync" => {
             if values.len() != 1 {
                 return Err(mlua::Error::RuntimeError(
@@ -9385,12 +9375,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     ] {
         world::register_method(ctx, "BadgeService", name, method);
     }
-    for (name, method) in [
-        ("GetGroupsAsync", group_get_groups as world::Method),
-        ("GetGroupInfoAsync", group_get_info),
-    ] {
-        world::register_method(ctx, "GroupService", name, method);
-    }
+    world::register_method(ctx, "GroupService", "GetGroupInfoAsync", group_get_info);
     for (name, method) in [
         ("GetMinutesAfterMidnight", lighting_get_minutes as world::Method),
         ("getMinutesAfterMidnight", lighting_get_minutes_lower),

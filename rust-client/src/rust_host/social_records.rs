@@ -253,11 +253,16 @@ fn group_row(lua: &Lua, id: i64, v: &Json, sparse: bool) -> Result<Table> {
     Ok(t)
 }
 
-pub(super) fn groups(lua: &Lua, ctx: &WorldRef, user: i64) -> Result<Table> {
+pub(in crate::rust_host) enum GroupSource<'a> {
+    Session(&'a WorldRef, i64),
+    Public(&'a Json),
+}
+
+pub(in crate::rust_host) fn groups(lua: &Lua, source: GroupSource<'_>) -> Result<Option<Table>> {
     let out = lua.create_table()?;
     // Retain the output index only until the first public role is known.
     let mut seen = std::collections::HashMap::<i64, Option<usize>>::new();
-    client_data::visit_groups(lua, ctx, user, |item| {
+    let mut visit = |item: &Json| -> Result<bool> {
         let g = &item["group"];
         let Some(id) = g["id"].as_i64().filter(|id| *id > 0) else {
             return Ok(true);
@@ -282,7 +287,7 @@ pub(super) fn groups(lua: &Lua, ctx: &WorldRef, user: i64) -> Result<Table> {
         t.raw_set("Name", g["name"].as_str().unwrap_or_default())?;
         t.raw_set("EmblemUrl", g["emblemUrl"].as_str().unwrap_or_default())?;
         t.raw_set("EmblemId", g["emblemId"].as_u64().unwrap_or_default())?;
-        t.raw_set("IsPrimary", item["isPrimary"] == true)?;
+        t.raw_set("IsPrimary", item.get("isPrimary").unwrap_or(&item["isPrimaryGroup"]) == true)?;
         t.raw_set("IsInClan", false)?;
         t.raw_set("Rank", role.and_then(|r| r["rank"].as_i64()).unwrap_or(0))?;
         t.raw_set(
@@ -292,6 +297,17 @@ pub(super) fn groups(lua: &Lua, ctx: &WorldRef, user: i64) -> Result<Table> {
         out.raw_push(t)?;
         seen.insert(id, role.is_none().then_some(out.raw_len()));
         Ok(true)
-    })?;
-    Ok(out)
+    };
+    if let GroupSource::Session(ctx, user) = source {
+        if !client_data::visit_groups(lua, ctx, user, &mut visit)?
+            && ctx.borrow().snapshot["offline_sandbox"] != true && user > 0
+        {
+            return Ok(None);
+        }
+    } else if let GroupSource::Public(public) = source {
+        for row in public["data"].as_array().into_iter().flatten() {
+            visit(row)?;
+        }
+    }
+    Ok(Some(out))
 }
