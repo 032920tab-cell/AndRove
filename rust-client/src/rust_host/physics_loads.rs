@@ -1,12 +1,36 @@
 //! World-space loads from the last solver substep, keyed by constraint.
 use super::*;
 
-pub(super) type Readings = [(Arc<str>, Sample)];
+pub(super) type Readings = [(Binding, Sample)];
+
+// Snapshot body indices at bind time, before callbacks can reparent a
+// socket. Only published samples retain shared part IDs beyond the step.
+pub(super) struct Binding {
+    pub id: Arc<str>,
+    pub first: usize,
+    pub second: Option<usize>,
+}
 
 // Only published readings need an owner, not every substep's scratch slot.
 pub(super) struct Reading {
     pub root: Arc<str>,
+    pub first: Arc<str>,
+    pub second: Option<Arc<str>>,
     pub sample: Sample,
+}
+
+impl Reading {
+    fn matches(&self, ctx: &world::WorldRef, id: &str) -> bool {
+        let w = ctx.borrow();
+        let bound = |key, part: &str| {
+            read_ref(ctx, id, key).is_some_and(|att| {
+                attachment_owner(&w, &att, |_| {}).as_deref() == Some(part)
+                    && in_world_root(&w, part, &self.root)
+            })
+        };
+        in_world_root(&w, id, &self.root) && bound("Attachment0", &self.first)
+            && self.second.as_deref().is_none_or(|part| bound("Attachment1", part))
+    }
 }
 
 #[derive(Default)]
@@ -119,7 +143,7 @@ fn read(
     let value = st
         .loads
         .get(id)
-        .filter(|reading| in_world_root(&ctx.borrow(), id, &reading.root))
+        .filter(|reading| reading.matches(ctx, id))
         .map(|reading| &reading.sample)
         .filter(|s| {
             st.world_uid == ctx.borrow().uid

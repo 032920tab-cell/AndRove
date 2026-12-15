@@ -4388,6 +4388,43 @@ fn welded_supports_wake_free_animation_and_distance_loads_in_both_orders() {
 }
 
 #[test]
+fn readings_do_not_follow_rebound_attachments_or_reparented_servos() {
+    run(r#"
+        local q,b=body(10)
+        local r,c=body(20)
+        local f=Instance.new("VectorForce",workspace)
+        f.Attachment0=a
+        f.Force=v(8,0,0)
+        local line=Instance.new("LineForce",workspace)
+        line.Attachment0,line.Attachment1=a,b
+        line.ReactionForceEnabled=true
+        line.Magnitude=50
+        local servo=Instance.new("BodyPosition",p)
+        servo.MaxForce=v(0,20,0)
+        servo.Position=v(0,200,0)
+        step()
+        near(f:GetDebugAppliedForce(0),v(8,0,0))
+        near(line:GetDebugAppliedForce(1),v(-50,0,0))
+        near(servo:GetLastForce(),v(0,20,0))
+        line.Attachment1=c
+        near(line:GetDebugAppliedForce(0),Vector3.zero,"replaced target")
+        near(line:GetDebugAppliedForce(1),Vector3.zero,"replaced reaction")
+        near(f:GetDebugAppliedForce(0),v(8,0,0),"unrelated binding")
+        a.Parent=q
+        servo.Parent=q
+        near(f:GetDebugAppliedForce(0),Vector3.zero,"moved socket")
+        near(servo:lastForce(),Vector3.zero,"moved servo")
+        step()
+        near(f:GetDebugAppliedForce(0),v(8,0,0))
+        near(servo:GetLastForce(),v(0,20,0))
+        assert(line:GetDebugAppliedForce(1).Magnitude>49)
+        a.Parent=nil
+        near(line:GetDebugAppliedForce(1),Vector3.zero,"detached source")
+        near(f:GetDebugAppliedForce(0),Vector3.zero,"detached socket")
+    "#);
+}
+
+#[test]
 fn applied_loads_belong_to_the_world_that_stepped_the_rig() {
     run(r#"
         local outer=Instance.new("WorldModel",workspace)

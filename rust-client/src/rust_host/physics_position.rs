@@ -4,6 +4,7 @@ use super::*;
 #[derive(Clone)]
 pub(super) struct Servo {
     pub id: String,
+    pub part: Arc<str>,
     pub goal: [f64; 3],
     pub offset: [f64; 3],
     pub limits: [f64; 3],
@@ -15,6 +16,7 @@ pub(super) struct Servo {
 
 pub(super) struct Record {
     root: Arc<str>,
+    part: Arc<str>,
     pub goal: Option<[f64; 3]>,
     pub force: [f64; 3],
 }
@@ -82,11 +84,15 @@ pub(super) fn publish(
                 let record = match st.positions.get_mut(&s.id) {
                     Some(r) => r,
                     None => st.positions.entry(s.id.clone()).or_insert_with(|| Record {
-                        root: root.clone(), goal: None, force: [0.; 3],
+                        root: root.clone(), part: s.part.clone(), goal: None, force: [0.; 3],
                     }),
                 };
                 if record.root != *root {
                     record.root = root.clone();
+                }
+                if record.part != s.part {
+                    record.part = s.part.clone();
+                    record.goal = None;
                 }
                 record.force = s.force.get();
                 if record.goal != Some(s.goal) {
@@ -113,7 +119,11 @@ pub(super) fn install(ctx: &world::WorldRef) {
             let force = st
                 .positions
                 .get(id)
-                .filter(|r| st.world_uid == ctx.borrow().uid && in_world_root(&ctx.borrow(), id, &r.root))
+                .filter(|r| {
+                    let w = ctx.borrow();
+                    st.world_uid == w.uid && w.nodes.live_parent_str(id).as_deref() == Some(r.part.as_ref())
+                        && in_world_root(&w, id, &r.root)
+                })
                 .map_or([0.; 3], |r| r.force);
             let [x, y, z] = force.map(|v| v as f32);
             Ok(MultiValue::from_vec(vec![Value::Vector(

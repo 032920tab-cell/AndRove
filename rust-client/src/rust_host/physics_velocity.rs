@@ -93,6 +93,9 @@ impl Frame {
     pub(super) fn has_reference(&self) -> bool {
         self.reference.is_some()
     }
+    pub(super) fn reference_part(&self) -> Option<&str> {
+        self.reference.as_ref().map(|r| r.part.as_str())
+    }
     pub(super) fn bound_body(&self) -> Option<usize> {
         self.reference.as_ref()?.motion.bound().map(|(i,_)|i)
     }
