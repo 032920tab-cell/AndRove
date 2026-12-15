@@ -1778,9 +1778,14 @@ pub(super) fn box_support(
     let boundary = convex_boundary(points);
     if boundary.len() < 4 { return None; }
     let travel = [body.lin_vel[0], 0., body.lin_vel[2]];
-    // With the center supported there is no tangential impulse, even
-    // if the feet have different friction coefficients, unless sliding.
-    if boundary.windows(2).all(|pair| cross3(pair[0], pair[1])[1] <= 0.) {
+    // Averaging unequal normal targets can leave one patch separating
+    // too slowly and erase roll even on a balanced footprint.
+    // Moving belts still need the shared traction and twist budget
+    // used by the spinning contact solver.
+    let split_rebound = contacts.first().is_some_and(|first|
+        contacts.iter().any(|c| c.2[1] != first.2[1])
+            && contacts.iter().all(|c| c.2[0] == 0. && c.2[2] == 0.));
+    if !split_rebound && boundary.windows(2).all(|pair| cross3(pair[0], pair[1])[1] <= 0.) {
         if travel != [0.; 3] || contacts.iter().any(|c| c.2 != [0.; 3]) { return None; }
         body.lin_vel[1] = 0.;
         return Some(Support::Pivot);

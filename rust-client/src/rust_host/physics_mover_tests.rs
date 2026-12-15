@@ -105,6 +105,50 @@ fn welded_load_tips_about_the_support_independent_of_root() {
 }
 
 #[test]
+fn split_restitution_resolves_both_sides_of_a_balanced_box() {
+    run(r#"
+        for _,angle in {0,.42} do
+            local rot=CFrame.Angles(0,angle,0)
+            for _,sign in {-1,1} do
+                local left,right=body(0),body(0)
+                for side,rail in {[-1]=left,[1]=right} do
+                    rail.Anchored,rail.CanCollide=true,true
+                    rail.CFrame=rot*CFrame.new(side*1.5,48,0)
+                    rail.CustomPhysicalProperties=PhysicalProperties.new(1,0,if side==sign then 1 else 0)
+                end
+                local box=body(0)
+                box.CFrame=rot*CFrame.new(0,50.125,0)
+                box.CanCollide=true
+                box.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                box.AssemblyLinearVelocity=v(0,-15,0)
+                workspace:StepPhysics(1/60,{box})
+                -- Minimum speeds on the two patches occur on opposite
+                -- ends: u - w = .25*15 and u + .5*w = .75*15.
+                near(box.AssemblyLinearVelocity,v(0,8.75,0),"split lift")
+                near(box.AssemblyAngularVelocity,rot*v(0,0,sign*5),"split roll")
+                near(box.Position,v(0,50+8.75/120,0),"split flight")
+                box:Destroy()
+                -- With the rails touching, the stronger patch reaches
+                -- the center and can supply the full impulse by itself.
+                left.CFrame=rot*CFrame.new(-1,48,0)
+                right.CFrame=rot*CFrame.new(1,48,0)
+                local flat=body(0)
+                flat.CFrame=rot*CFrame.new(0,50.125,0)
+                flat.CanCollide=true
+                flat.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                flat.AssemblyLinearVelocity=v(0,-15,0)
+                workspace:StepPhysics(1/60,{flat})
+                near(flat.AssemblyLinearVelocity,v(0,11.25,0),"seam lift")
+                near(flat.AssemblyAngularVelocity,v(0,0,0),"seam balance")
+                flat:Destroy()
+                left:Destroy()
+                right:Destroy()
+            end
+        end
+    "#);
+}
+
+#[test]
 fn ledge_rebound_targets_the_contact_not_the_center() {
     run(r#"
         local floor=body(0)
