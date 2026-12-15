@@ -237,28 +237,31 @@ fn sliding_box_edge_shares_friction_with_a_heavier_partner() {
 #[test]
 fn separated_welded_feet_share_drag_but_turn_in_opposite_directions() {
     run(r#"
-        local function pair(y,sign)
+        local function pair(y,sign,density)
             local a,b=body(0),body(0)
             for side,part in {[-1]=a,[1]=b} do
                 part.Size=v(1,2,2)
                 part.Position=v(side*1.5,y,0)
                 part.CanCollide=true
-                part.CustomPhysicalProperties=PhysicalProperties.new(1,if side==sign then .4 else 0,.5)
+                part.CustomPhysicalProperties=PhysicalProperties.new(density,if side==sign then .4 else 0,.5)
             end
             local weld=Instance.new("WeldConstraint",a)
             weld.Part0,weld.Part1=a,b
             return a,b
         end
-        for _,sign in {-1,1} do
-            local a,c=pair(52,sign)
-            local b,d=pair(50,0)
+        for _,case in {{-1,0,1},{1,0,1},{-1,.125,1},{1,.125,1},{-1,.25,2},{1,.25,.5}} do
+            local sign,depth,ratio=case[1],case[2],case[3]
+            local a,c=pair(52-depth,sign,1)
+            local b,d=pair(50,0,ratio)
             a.AssemblyLinearVelocity=v(0,-16,80)
             step()
-            -- Each foot carries half the 12 stud/s impulse. Only one
-            -- has friction, giving 6*.2 drag at a 1.5 stud offset.
-            local yaw=sign*1.5*1.2/(2.25+5/12)
-            near(a.AssemblyLinearVelocity,v(0,-4,78.8),"upper traction")
-            near(b.AssemblyLinearVelocity,v(0,-12,1.2),"lower traction")
+            -- Each foot carries half the normal impulse. Only one
+            -- has friction, with a 1.5 stud offset.
+            local kick=24/(1+1/ratio)
+            local drag=.2*kick/2
+            local twist=sign*1.5*drag
+            near(a.AssemblyLinearVelocity,v(0,-16+kick,80-drag),"upper traction")
+            near(b.AssemblyLinearVelocity,v(0,-kick,drag)/ratio,"lower traction")
             -- The long assembly precesses during the remaining flight.
             -- World angular momentum, not angular speed, stays fixed.
             local function momentum(part)
@@ -266,8 +269,8 @@ fn separated_welded_feet_share_drag_but_turn_in_opposite_directions() {
                 local localSpin=cf:VectorToObjectSpace(part.AssemblyAngularVelocity)
                 return cf:VectorToWorldSpace(localSpin*v(2/3,8/3,8/3))
             end
-            near(momentum(c),v(1.2,yaw*8/3,0),"upper yaw")
-            near(momentum(d),v(1.2,-yaw*8/3,0),"lower yaw")
+            near(momentum(c),v(drag,twist,0),"upper yaw")
+            near(momentum(d),v(drag,-twist,0)/ratio,"lower yaw")
             for _,part in {a,b,c,d} do part:Destroy() end
         end
     "#)

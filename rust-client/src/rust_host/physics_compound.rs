@@ -381,10 +381,11 @@ pub(super) struct Impact {
 }
 
 impl Impact {
-    pub(super) fn relative_point(
-        &self, face: summaries::Face, a: &SimulatedAssembly, b: &SimulatedAssembly,
-    ) -> [f64; 3] {
-        sub3(add3(face.point, sub3(b.center(), self.origin)), a.center())
+    pub(super) fn relative_point(&self, face: summaries::Face) -> [f64; 3] {
+        // The recorded point bisects the penetration in B's translating
+        // frame. Recover A's surface before either center is corrected.
+        let midpoint = sub3(sub3(face.point, self.origin), self.delta);
+        sub3(midpoint, scale3(face.normal, self.depth * 0.5))
     }
 
     pub(super) fn patches(&self) -> impl Iterator<Item = (usize, usize, summaries::Face)> + '_ {

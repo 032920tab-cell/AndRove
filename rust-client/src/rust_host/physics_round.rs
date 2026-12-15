@@ -2696,7 +2696,7 @@ fn resolve_box_edges(
         for (i, j, face) in hit.patches() {
             if face.area <= 0. { continue; }
             let props = compound::MemberContact::material(ctx, a, b, i, j);
-            let arm = hit.relative_point(face, a, b);
+            let arm = hit.relative_point(face);
             if !add_patch(i, j, &props, Some(arm)) { return false; }
         }
         if edges.is_empty() { return false; }
