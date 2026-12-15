@@ -353,6 +353,45 @@ fn locale_provider_selects_players_contexts_and_live_translation_updates() {
 }
 
 #[test]
+fn experience_chunks_share_universe_checks_with_product_lookup() {
+    let mut vm=Runtime::new(snapshot(),32).unwrap();
+    let first: Vec<_>=(1..=50).map(|id| json!({"PlaceId":id,"Name":"Lobby"})).collect();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "gamePlaces":{"12":{"data":first,"nextPageCursor":"tail"}},
+        "gamePlacePages":{"12":{"tail":{"universeId":12,"data":[1,51,{"PlaceId":52,"Name":"Wrong","universeId":99}]}}},
+        "productInfo":{"Asset":{"51":{"AssetTypeId":9,"Name":"Park"}}},
+        "developerProducts":{"12":{"data":[{"ProductId":10,"Name":"Start"}],"nextPageCursor":"tail"}},
+        "developerProductPages":{"12":{"tail":{"UniverseId":12,"data":[
+            {"ProductId":10,"Name":"Duplicate"},{"ProductId":11,"Name":"Wrong","universeId":99},
+            {"ProductId":11,"Name":"Paint","PriceInRobux":3,"Owned":true}
+        ]}}}
+    }))))).unwrap();
+    run(&mut vm,r#"
+        local a=game:GetService("AssetService")
+        local p=a:GetGamePlacesAsync()
+        assert(#p:GetCurrentPage()==50 and not p.IsFinished)
+        p:AdvanceToNextPageAsync()
+        assert(p.IsFinished and #p:GetCurrentPage()==1 and p:GetCurrentPage()[1].Name=="Park")
+        local m=game:GetService("MarketplaceService")
+        local rows=m:GetDeveloperProductsAsync():GetCurrentPage()
+        assert(#rows==2 and rows[1].Name=="Start" and rows[2].Name=="Paint")
+        local paint=m:GetProductInfoAsync(11,Enum.InfoType.Product)
+        assert(paint.Name=="Paint" and paint.PriceInRobux==3 and paint.Owned==nil)
+    "#);
+    vm.patch_client_data(json!({
+        "developerProductPages":{"12":{"tail":{"UniverseId":99,"data":[]}}},
+        "gamePlacePages":{"12":{"tail":{"data":[],"nextPageCursor":"tail"}}}
+    })).unwrap();
+    run(&mut vm,r#"
+        local m=game.MarketplaceService
+        assert(m:GetProductInfo(10,Enum.InfoType.Product).Name=="Start")
+        assert(not pcall(m.GetDeveloperProductsAsync,m))
+        assert(not pcall(m.GetProductInfo,m,11,Enum.InfoType.Product))
+        assert(not pcall(game.AssetService.GetGamePlacesAsync,game.AssetService))
+    "#);
+}
+
+#[test]
 fn experience_pages_resolve_typed_ids_and_reject_foreign_records() {
     let mut vm=Runtime::new(snapshot(),32).unwrap();
     vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({

@@ -145,6 +145,9 @@ pub trait Provider: 'static {
     /// Asset and Bundle records can fill missing avatar catalog details;
     /// an explicit items or bundles snapshot still takes precedence.
     /// `gamePlaces` and `developerProducts` take a decimal universe ID.
+    /// For {data, nextPageCursor} lists supply `gamePlacePages` or
+    /// `developerProductPages` by universe ID and cursor. Optional
+    /// UniverseId/universeId fields must match the active experience.
     /// Supply ordered rows or IDs; bare IDs use productInfo.Asset (place
     /// asset type 9 only) or productInfo.Product, respectively.
     /// `playerLocales` maps decimal user IDs to locale tags. `translations`
@@ -263,7 +266,9 @@ pub(super) fn lookup(
         | "friendPages"
         | "friendPageChunks"
         | "gamePlaces"
+        | "gamePlacePages"
         | "developerProducts"
+        | "developerProductPages"
         | "productInfo"
         | "friendsWhoPlayed"
         | "partyId"
@@ -316,19 +321,25 @@ pub(super) fn visit_groups(
     user: i64,
     visit: impl FnMut(&Value) -> mlua::Result<bool>,
 ) -> mlua::Result<bool> {
-    visit_membership(lua, ctx, user, "groupRoles", "groupRolePages", visit)
+    visit_list(lua, ctx, user, "groupRoles", visit)
 }
 
-pub(super) fn visit_membership(
+pub(super) fn visit_list(
     lua: &Lua,
     ctx: &world::WorldRef,
-    user: i64,
+    owner: i64,
     topic: &str,
-    continuations: &str,
     mut visit: impl FnMut(&Value) -> mlua::Result<bool>,
 ) -> mlua::Result<bool> {
     use mlua::Error;
-    let key = user.to_string();
+    let (continuations, fields) = match topic {
+        "groupRoles" => ("groupRolePages", ["UserId", "userId"]),
+        "friendPages" => ("friendPageChunks", ["UserId", "userId"]),
+        "gamePlaces" => ("gamePlacePages", ["UniverseId", "universeId"]),
+        "developerProducts" => ("developerProductPages", ["UniverseId", "universeId"]),
+        _ => return Err(Error::runtime("Unknown list topic")),
+    };
+    let key = owner.to_string();
     let world = ctx.borrow();
     let api = &world.snapshot["client_api"];
     let mut host;
@@ -341,21 +352,21 @@ pub(super) fn visit_membership(
         host = first;
         &host
     };
-    if topic == "friendPages" && page.is_null() {
+    if topic != "groupRoles" && page.is_null() {
         return Ok(true);
     }
     let mut seen = std::collections::HashSet::new();
     let mut remaining = 10_000;
     loop {
-        if ["UserId", "userId"].iter().any(|k| page.get(*k).is_some_and(|v| v.as_i64() != Some(user))) {
-            return Err(Error::runtime("Unexpected membership user"));
+        if fields.iter().any(|k| page.get(*k).is_some_and(|v| v.as_i64() != Some(owner))) {
+            return Err(Error::runtime("Unexpected list owner"));
         }
-        let rows = if topic == "friendPages" && page.is_array() && seen.is_empty() {
+        let rows = if topic != "groupRoles" && page.is_array() && seen.is_empty() {
             page.as_array()
         } else {
             page["data"].as_array()
         }.filter(|a| a.len() <= remaining)
-            .ok_or_else(|| Error::runtime("Invalid membership data"))?;
+            .ok_or_else(|| Error::runtime("Invalid list data"))?;
         remaining -= rows.len();
         for row in rows {
             if !visit(row)? {
@@ -366,14 +377,14 @@ pub(super) fn visit_membership(
             Value::Null => break,
             Value::String(s) if s.is_empty() => break,
             Value::String(s) if s.len() <= 512 && seen.len() < 1024 && seen.insert(s.clone()) => s,
-            _ => return Err(Error::runtime("Invalid membership cursor")),
+            _ => return Err(Error::runtime("Invalid list cursor")),
         };
         page = if let Some(pages) = api.get(continuations) {
             pages.get(&key).and_then(|p| p.get(cursor))
-                .ok_or_else(|| Error::runtime("Membership page unavailable"))?
+                .ok_or_else(|| Error::runtime("List page unavailable"))?
         } else {
             host = lookup(lua, continuations, Some(&key), Some(cursor))
-                .ok_or_else(|| Error::runtime("Membership page unavailable"))?;
+                .ok_or_else(|| Error::runtime("List page unavailable"))?;
             &host
         };
     }

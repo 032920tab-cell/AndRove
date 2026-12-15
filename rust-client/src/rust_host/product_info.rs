@@ -222,13 +222,24 @@ fn catalog_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Tabl
     public_info(lua, &info, kind, id)
 }
 
+pub(super) fn matches_universe(row: &Json, game: i64) -> bool {
+    ["UniverseId", "universeId"].iter().all(|key| {
+        row.get(*key).is_none_or(|v| v.as_i64() == Some(game))
+    })
+}
+
 pub(super) fn lookup(
     lua: &Lua,
     ctx: &WorldRef,
     kind: &str,
     id: i64,
 ) -> mlua::Result<Option<Table>> {
-    if let Some(result) = metadata(lua, ctx, kind, id, |row| public_info(lua, row, kind, id)) {
+    if let Some(result) = metadata(lua, ctx, kind, id, |row| {
+        if kind == "Product" && !matches_universe(row, scoped_user::experience(ctx)) {
+            return Err(invalid());
+        }
+        public_info(lua, row, kind, id)
+    }) {
         return result.map(Some);
     }
     if matches!(kind, "Asset" | "Bundle") {
@@ -243,23 +254,18 @@ pub(super) fn lookup(
     }
     if kind == "Product" {
         let game = scoped_user::experience(ctx);
-        if let Some(data) =
-            client_data::keyed_record(lua, ctx, "developerProducts", &game.to_string())
-        {
-            let rows = data
-                .as_array()
-                .filter(|rows| rows.len() <= 10000)
-                .ok_or_else(invalid)?;
-            let row = rows
-                .iter()
-                .find(|row| {
-                    positive(row, "ProductId") == Some(id)
-                        && row
-                            .get("UniverseId")
-                            .is_none_or(|v| v.as_i64() == Some(game))
-                })
-                .ok_or_else(invalid)?;
-            return public_info(lua, row, kind, id).map(Some);
+        let mut found = None;
+        if client_data::visit_list(lua, ctx, game, "developerProducts", |row| {
+            if positive(row, "ProductId") == Some(id)
+                && matches_universe(row, game)
+                && validate_target(row, kind, id).is_ok()
+                && row["Name"].as_str().is_some_and(|name| !name.is_empty())
+            {
+                found = Some(public_info(lua, row, kind, id)?);
+            }
+            Ok(found.is_none())
+        })? {
+            return found.ok_or_else(invalid).map(Some);
         }
     }
     Ok(None)

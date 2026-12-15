@@ -74,15 +74,6 @@ impl UserData for LocalPages {
 
 use crate::rust_host::{client_data, scoped_user};
 
-fn rows(lua: &Lua, ctx: &WorldRef, topic: &str, id: i64) -> mlua::Result<Vec<Json>> {
-    let record = client_data::keyed_record(lua, ctx, topic, &id.to_string());
-    match record {
-        None | Some(Json::Null) => Ok(Vec::new()),
-        Some(Json::Array(rows)) if rows.len() <= 10000 => Ok(rows),
-        _ => Err(mlua::Error::runtime(format!("Invalid {topic} page data"))),
-    }
-}
-
 pub(super) fn friend_id(row: &Json) -> Option<i64> {
     let id = row.as_i64().or_else(|| row["Id"].as_i64()).or_else(|| row["id"].as_i64())?;
     ((1..=9_007_199_254_740_991).contains(&id)
@@ -93,7 +84,7 @@ pub(super) fn friend_id(row: &Json) -> Option<i64> {
 
 pub(super) fn contains_friend(lua: &Lua, ctx: &WorldRef, uid: i64, target: i64) -> mlua::Result<Option<bool>> {
     let mut found = false;
-    let supplied = client_data::visit_membership(lua, ctx, uid, "friendPages", "friendPageChunks", |row| {
+    let supplied = client_data::visit_list(lua, ctx, uid, "friendPages", |row| {
         found = friend_id(row) == Some(target);
         Ok(!found)
     })?;
@@ -127,7 +118,7 @@ pub(super) fn friends(
         }
         Ok(true)
     };
-    if !client_data::visit_membership(lua, ctx, id, "friendPages", "friendPageChunks", &mut collect)? {
+    if !client_data::visit_list(lua, ctx, id, "friendPages", &mut collect)? {
         let w = ctx.borrow();
         if id > 0 && w.snapshot["local_player"].as_str().is_some_and(|local| player_user_id(ctx, local) == id) {
             if let Some(list) = w.snapshot.get("friends").filter(|v| !v.is_null()) {
@@ -173,20 +164,18 @@ pub(super) fn experience(lua: &Lua, ctx: &WorldRef, topic: &str) -> mlua::Result
         ("ProductId", "Product")
     };
     let mut seen = std::collections::HashSet::new();
-    for source in rows(lua, ctx, topic, game)? {
+    client_data::visit_list(lua, ctx, game, topic, |source| {
         let Some(id) = source.as_i64().or_else(|| source[field].as_i64()) else {
-            continue;
+            return Ok(true);
         };
         let valid = |row: &Json| {
             product_info::validate_target(row, kind, id).is_ok()
-                && row
-                    .get("UniverseId")
-                    .is_none_or(|v| v.as_i64() == Some(game))
+                && product_info::matches_universe(row, game)
                 && row.get(field).is_none_or(|v| v.as_i64() == Some(id))
                 && (!place || row.get("AssetTypeId").is_none_or(|v| v.as_i64() == Some(9)))
         };
-        if seen.contains(&id) || !valid(&source) {
-            continue;
+        if seen.contains(&id) || !valid(source) {
+            return Ok(true);
         }
         let project = |row: &Json| {
             let name = row["Name"].as_str().filter(|s| !s.is_empty())?;
@@ -205,7 +194,7 @@ pub(super) fn experience(lua: &Lua, ctx: &WorldRef, topic: &str) -> mlua::Result
             Some(item)
         };
         let entry = if source.get("Name").is_some() {
-            project(&source)
+            project(source)
         } else {
             product_info::metadata(lua, ctx, kind, id, |record| {
                 if !valid(record) || (place && record["AssetTypeId"].as_i64() != Some(9)) {
@@ -219,7 +208,8 @@ pub(super) fn experience(lua: &Lua, ctx: &WorldRef, topic: &str) -> mlua::Result
             seen.insert(id);
             pages.rows.push(item);
         }
-    }
+        Ok(true)
+    })?;
     Ok(Value::UserData(lua.create_userdata(pages)?))
 }
 
