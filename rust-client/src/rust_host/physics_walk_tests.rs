@@ -211,6 +211,20 @@ fn walks_turn_gradually_unless_auto_rotate_is_off() {
 }
 
 #[test]
+fn stair_clearance_includes_the_sides_of_the_head() {
+    run(r#"
+        block(12,.75,0,16,1.5,10)
+        local roof=block(9,5.5,.7,22,.2,.8)
+        walk()
+        steps(45)
+        assert(root.Position.X<=4.01 and math.abs(root.Position.Y-3)<.05,tostring(root.Position))
+        roof.Position=v(9,5.5,1.3)
+        steps(35)
+        assert(root.Position.X>9 and math.abs(root.Position.Y-4.5)<.05,tostring(root.Position))
+    "#);
+}
+
+#[test]
 fn low_ceiling_stops_steps_without_trapping_a_character() {
     run(r#"
         block(12,0.75,0,16,1.5,10)

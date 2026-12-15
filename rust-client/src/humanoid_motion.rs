@@ -348,14 +348,19 @@ impl Motion {
         // at the next footprint before accepting horizontal motion onto a
         // ledge: after snapping up, the body may already be above a thin
         // ceiling and a penetration test would push it the wrong way.
+        let radius = body_radius(dims);
+        let offset = dims.root_half[1] + HEAD_ABOVE_ROOT - radius;
+        let center = |pos: Vec3| [pos[0], pos[1] + offset, pos[2]];
         if grounded && world.len() > 1 && (v[0] != 0.0 || v[2] != 0.0) {
-            let head = dims.root_half[1] + HEAD_ABOVE_ROOT;
-            let y = p[1];
-            if let Some(roof) = world.raycast(p, [0., 1., 0.], head + dims.leg, scratch) {
-                if let Some(step) = world.raycast(p, [0., -1., 0.], dims.root_half[1] + dims.leg, scratch) {
-                    let lift = step.position[1] + dims.leg + dims.root_half[1] - y;
-                    if step.normal[1] >= params.max_slope_cos && lift > 1e-6 && head + lift > roof.distance + 1e-6 {
+            let height = dims.root_half[1] + dims.leg;
+            if let Some(step) = world.raycast(p, [0., -1., 0.], height, scratch) {
+                let lift = height - step.distance;
+                if step.normal[1] >= params.max_slope_cos && lift > 1e-6 {
+                    let mut raised = center(p);
+                    raised[1] += lift - 1e-6;
+                    if let Some(roof) = world.sweep_head(center(p), raised, radius, scratch) {
                         touch(step.collider);
+                        touch(roof.collider);
                         p[0] = self.position[0];
                         p[2] = self.position[2];
                         v[0] = 0.;
@@ -367,10 +372,7 @@ impl Motion {
         // If the head travels farther than its radius, the upper sphere
         // may already be on the far side of a thin ceiling at the new pose.
         let rise = p[1] - self.position[1];
-        let radius = body_radius(dims);
         if !grounded && rise > radius {
-            let offset = dims.root_half[1] + HEAD_ABOVE_ROOT - radius;
-            let center = |pos: Vec3| [pos[0], pos[1] + offset, pos[2]];
             if let Some(hit) = world.sweep_head(center(self.position), center(p), radius, scratch) {
                 touch(hit.collider);
                 p[1] = (hit.position[1] - offset).max(self.position[1]);
