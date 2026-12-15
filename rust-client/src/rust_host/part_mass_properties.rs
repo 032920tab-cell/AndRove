@@ -16,7 +16,11 @@ const KEYS: [&str; 9] = [
 /// Every input but the received Mass itself.
 const SHAPE_INPUTS: u16 = (1 << KEYS.len()) - 2;
 pub(crate) fn is_input(key: &str) -> bool {
-    KEYS.contains(&key)
+    key == "shape" || KEYS.contains(&key)
+}
+
+fn stored_shape(class: &str, value: &Json) -> Option<Json> {
+    crate::rust_host::world_aliases::from_wire(class, "shape", value).ok().flatten()
 }
 
 pub(crate) struct Observation {
@@ -63,6 +67,11 @@ impl Observation {
         let received = node["server_owned"].as_bool().unwrap_or(true);
         let values = std::array::from_fn(|i| {
             node["properties"].get(KEYS[i]).cloned().or_else(|| {
+                if KEYS[i] != "Shape" {
+                    return None;
+                }
+                stored_shape(&class, node["properties"].get("shape")?)
+            }).or_else(|| {
                 (!received)
                     .then(|| {
                         world::constructor_default(&class, KEYS[i])
@@ -87,7 +96,12 @@ impl Observation {
         for (i, key) in KEYS.iter().enumerate() {
             // Schema-typed wire size is projected into Size before the host.
             // An untyped raw field must not change a public mass observation.
-            let value = fields.get(key).copied();
+            let shape = if *key == "Shape" && !fields.contains_key(key) {
+                fields.get("shape").and_then(|value| stored_shape(&self.class, value))
+            } else {
+                None
+            };
+            let value = fields.get(key).copied().or(shape.as_ref());
             if let Some(value) = value {
                 self.values[i] = Some(value.clone());
                 if let Some(sequence) = sequence {

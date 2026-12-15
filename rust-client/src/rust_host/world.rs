@@ -5058,11 +5058,7 @@ fn not_replicated_default(class: &str, key: &str, face: impl FnOnce() -> Option<
 pub(crate) fn instance_new_default(class: &str, key: &str) -> Option<Json> {
     // Physics state Rove computes (assembly motion and mass, pose): a fixed
     // default here would shadow the live value for parts scripts create.
-    if matches!(
-        key,
-        "AssemblyLinearVelocity" | "AssemblyAngularVelocity" | "AssemblyCenterOfMass" | "AssemblyMass"
-            | "AssemblyRootPart" | "Velocity" | "RotVelocity" | "Mass" | "CenterOfMass"
-    ) {
+    if computed_physics_property(key) {
         return None;
     }
     let index = INSTANCE_NEW_DEFAULTS
@@ -5113,6 +5109,14 @@ pub(crate) fn holds_all_it_received(ctx: &WorldRef, id: &str) -> bool {
         }
     }
     received_creation_complete(ctx, id)
+}
+
+fn computed_physics_property(key: &str) -> bool {
+    matches!(
+        key,
+        "AssemblyLinearVelocity" | "AssemblyAngularVelocity" | "AssemblyCenterOfMass" | "AssemblyMass"
+            | "AssemblyRootPart" | "Velocity" | "RotVelocity" | "Mass" | "CenterOfMass"
+    )
 }
 
 fn get_property_from_projected(
@@ -5170,8 +5174,10 @@ fn get_property_from_projected(
         if let Some(value) = player_constructor_default(class_name, key) {
             return Ok(value);
         }
-        if let Ok((value, _)) = constructor_default(class_name, key) {
-            return Ok(value);
+        if !computed_physics_property(key) || !class_is_a(class_name, "BasePart") {
+            if let Ok((value, _)) = constructor_default(class_name, key) {
+                return Ok(value);
+            }
         }
         // The server leaves out properties that still hold their default
         // when it creates an object; a Roblox client fills them from the

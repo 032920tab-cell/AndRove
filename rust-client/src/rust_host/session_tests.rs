@@ -71,6 +71,64 @@ fn streamed_appearance_completion_updates_state_without_client_signal() {
 }
 
 #[test]
+fn stored_part_shape_tracks_geometry_mass_and_luau_in_both_world_modes() {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    use std::collections::HashMap;
+    for shared in [false, true] {
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"part","class_name":"Part","name":"Target","parent":"ws","received_creation_complete":true,
+             "properties":{"shape":0,"Size":{"$vector3":[2,2,2]},"Anchored":true,
+                "CanQuery":true,"CanCollide":true,"CollisionGroup":"Default",
+                "CustomPhysicalProperties":{"$physical_properties":[1,0.3,0.5,1,1]},
+                "CFrame":{"$cframe":{"position":[0,10,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}}
+        ]})).unwrap();
+        let schema=Schema {version:3,flags:0,enums:vec![],classes:vec![],properties:vec![],events:vec![],strings:vec![],names:vec![],lr_types:vec![],parent_property_id:0,decoded_bytes:0};
+        let context = ProjectionContext::new(&schema, HashMap::new()).unwrap();
+        let view = SharedWorldView::projected(store.view(), context.clone());
+        let mut session = Session::new();
+        let mut snapshot = store.to_snapshot();
+        snapshot["services"] = json!({"Workspace":"ws"});
+        session.request_value_with_world(&json!({"op":"init","memory_mb":32,"snapshot":snapshot}),shared.then_some(&view)).unwrap();
+        let initial = command(&mut session, json!({"op":"execute","source":r#"
+            p=workspace.Target
+            changes=0
+            massChanges=0
+            p:GetPropertyChangedSignal("Mass"):Connect(function() massChanges+=1 end)
+            p:GetPropertyChangedSignal("Shape"):Connect(function() changes+=1 end)
+            function check(kind,volume,corner)
+                local hit=workspace:Raycast(Vector3.new(.9,15,.9),Vector3.new(0,-10,0))
+                assert(p.Shape==kind,tostring(p.Shape))
+                assert(math.abs(p:GetMass()-volume)<.001,tostring(p:GetMass()))
+                assert((hit~=nil)==corner,"corner")
+                assert(massChanges==changes,tostring(massChanges))
+                return changes
+            end
+            return check(Enum.PartType.Ball,4*math.pi/3,false)
+        "#}));
+        assert_eq!(initial["values"],json!([0.0]),"shared={shared}: {initial}");
+        for (sequence, shape, source) in [
+            (2,2,"return check(Enum.PartType.Cylinder,2*math.pi,true)"),
+            (3,1,"return check(Enum.PartType.Block,8,true)"),
+            (4,0,"return check(Enum.PartType.Ball,4*math.pi/3,false)"),
+            (5,0,"return check(Enum.PartType.Ball,4*math.pi/3,false)"),
+        ] {
+            let delta=json!({"version":1,"delta":true,"sequence":sequence,"actions":[
+                {"kind":"set","sequence":sequence,"id":"part","fields":{"shape":shape}}
+            ]});
+            store.apply_delta(&delta).unwrap();
+            let next=SharedWorldView::projected(store.view(),context.clone());
+            let update=session.request_value_with_world(&json!({"op":"update","timeout_ms":50,"delta":delta}),shared.then_some(&next)).unwrap();
+            assert_eq!(update["ok"],true,"{update}");
+            let result=command(&mut session,json!({"op":"execute","source":source}));
+            assert_eq!(result["values"],json!([(sequence-1).min(3) as f64]),"shared={shared}: {result}");
+        }
+    }
+}
+
+#[test]
 fn received_players_capacity_tracks_internal_fields_in_shared_and_eager_worlds() {
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};

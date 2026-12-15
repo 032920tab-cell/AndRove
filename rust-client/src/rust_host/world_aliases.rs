@@ -8,6 +8,15 @@ pub(crate) fn from_wire(class: &str, key: &str, value: &Value) -> Result<Option<
         (_, "Color3uint8") if is_part(class) => Ok(Some(color3uint8(value)?)),
         (_, "CollisionGroupReplicate") if is_part(class) => Ok(Some(collision_group(value)?)),
         ("Humanoid", "MoveDirectionInternal") => Ok(Some(value.clone())),
+        (_, "shape") if has_part_shape(class) => {
+            if value.get("$enum").is_some_and(|item| item["type"] != "PartType") {
+                return Err("received shape must be a PartType".into());
+            }
+            let kind = value.get("$enum").map_or(value, |item| &item["value"]);
+            let n = kind.as_i64().ok_or("received shape must be a PartType")?;
+            let name = super::enums::catalog_name("PartType", n).ok_or("invalid PartType")?;
+            Ok(Some(json!({"$enum":{"type":"PartType","name":name,"value":n}})))
+        }
         ("BallSocketConstraint", "MaxFrictionTorqueXml") => {
             if value.is_number() || matches!(value["$number"].as_str(), Some("inf" | "-inf")) {
                 Ok(Some(value.clone()))
@@ -127,6 +136,10 @@ fn collision_group(value: &Value) -> Result<Value, String> {
     })
 }
 
+fn has_part_shape(class: &str) -> bool {
+    class == "Part" || super::world::class_is_a_pub(class, "Part")
+}
+
 fn is_part(class: &str) -> bool {
     matches!(
         class,
@@ -145,6 +158,7 @@ fn is_part(class: &str) -> bool {
         .any(|base| base == "BasePart")
 }
 pub(crate) fn canonical_key(class: &str, wire_key: &str) -> Option<&'static str> {
+    if wire_key == "shape" && has_part_shape(class) { return Some("Shape"); }
     if class == "BallSocketConstraint" && wire_key == "MaxFrictionTorqueXml" {
         return Some("MaxFrictionTorque");
     }
@@ -184,6 +198,7 @@ pub(crate) fn canonical_key(class: &str, wire_key: &str) -> Option<&'static str>
 /// `sub_1004E9A4C`), so another player's Humanoid reads the direction its
 /// owner (or, in server-authority places, the server) replicated.
 pub(crate) fn wire_key(class: &str, public_key: &str) -> Option<&'static str> {
+    if public_key == "Shape" && has_part_shape(class) { return Some("shape"); }
     if class == "BallSocketConstraint" && public_key == "MaxFrictionTorque" {
         return Some("MaxFrictionTorqueXml");
     }

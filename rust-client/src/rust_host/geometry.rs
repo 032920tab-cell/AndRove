@@ -2214,17 +2214,17 @@ fn read_part_shape_fast(
             if !world.nodes.is_materialized(id) {
                 let proj = world.nodes.projected(id)?;
                 let raw = proj.raw();
-                if !raw.has_property("Shape") {
-                    return Some(1);
-                }
-                if let Some(n) = raw.property_i64("Shape") {
+                let key = if raw.has_property("Shape") { "Shape" }
+                    else if raw.has_property("shape") { "shape" }
+                    else { return Some(1) };
+                if let Some(n) = raw.property_i64(key) {
                     return match mode {
                         ShapeMode::Ignore => Some(1),
                         ShapeMode::Lenient => Some(if (0..=4).contains(&n) { n } else { 1 }),
                         ShapeMode::Strict => (0..=4).contains(&n).then_some(n),
                     };
                 }
-                let v = raw.property("Shape")?;
+                let v = raw.property(key)?;
                 return parse_shape_json(&v, mode);
             }
             if world.nodes.projected(id).is_none() {
@@ -2234,6 +2234,7 @@ fn read_part_shape_fast(
                     .get("Shape")
                     .or_else(|| received_joint_field(node, "Shape"))
                     .or_else(|| node.properties.get("Shape"))
+                    .or_else(|| node.properties.get("shape"))
                 else {
                     return Some(1);
                 };
