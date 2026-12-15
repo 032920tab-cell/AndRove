@@ -74,6 +74,25 @@ impl Drive {
                 && slider::rotation_error(&s, &basis).is_some_and(|(_, a)| a > 1e-4))
     }
 
+    pub(super) fn support_load(
+        &self,
+        frame: [f64; 9],
+        velocity: [f64; 3],
+        angular: [f64; 3],
+        reversed: bool,
+    ) -> bool {
+        if self.angular.active() && non_zero_vec3(angular) {
+            return true;
+        }
+        // Transform offsets the goal on Attachment0 only. A spinning
+        // support can therefore translate the goal even at a fixed socket.
+        self.linear.active() && non_zero_vec3(if reversed {
+            velocity
+        } else {
+            add3(velocity, cross3(angular, mul_mat_vec(&frame, self.pos)))
+        })
+    }
+
     pub(super) fn apply(
         &self,
         mc: &MechanicalConstraintSpec,
@@ -81,7 +100,7 @@ impl Drive {
         h: f64,
     ) {
         let (p, r, v, w, ..) = eval_endpoint(&mc.ep0, bodies);
-        let (q, s, u, ..) = eval_endpoint(&mc.ep1, bodies);
+        let (q, s, u, other_spin, ..) = eval_endpoint(&mc.ep1, bodies);
         let (goal, basis) = compose_frame(p, r, self.pos, self.rot);
         if self.linear.active() {
             let velocity = add3(v, cross3(w, sub3(goal, p)));
@@ -103,13 +122,16 @@ impl Drive {
                 slider::rotation_error(&s, &basis).map_or([0.; 3], |(axis, a)| scale3(axis, a));
             let a = mc.ep0.body();
             let b = mc.ep1.body();
-            let spin = |i: Option<usize>| i.map_or([0.; 3], |j| bodies[j].ang_vel);
-            let delta = self.angular.delta(error, sub3(spin(b), spin(a)), h);
+            // The linear impulse above may have changed either dynamic
+            // body's spin. Static endpoints retain their supplied motion.
+            let spin_a = a.map_or(w, |i| bodies[i].ang_vel);
+            let spin_b = b.map_or(other_spin, |i| bodies[i].ang_vel);
+            let delta = self.angular.delta(error, sub3(spin_b, spin_a), h);
             let cap = self.angular.limit * h;
             if let Some(j) = b {
-                physics_angular::drive(bodies, j, a, add3(spin(b), delta), cap);
+                physics_angular::drive(bodies, j, a, add3(spin_b, delta), cap);
             } else if let Some(i) = a {
-                physics_angular::drive(bodies, i, None, sub3(spin(a), delta), cap);
+                physics_angular::drive(bodies, i, None, sub3(spin_a, delta), cap);
             }
         }
     }

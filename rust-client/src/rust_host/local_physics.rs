@@ -2194,7 +2194,7 @@ fn moving_support_load(
 ) -> bool {
     if !matches!(class, "PrismaticConstraint" | "CylindricalConstraint" | "HingeConstraint" | "BallSocketConstraint"
         | "RodConstraint" | "RopeConstraint" | "SpringConstraint" | "PlaneConstraint"
-        | "UniversalConstraint" | "TorsionSpringConstraint")
+        | "UniversalConstraint" | "TorsionSpringConstraint" | "AnimationConstraint")
         || !part_has_active_local_velocity(ctx, part)
     {
         return false;
@@ -2203,6 +2203,10 @@ fn moving_support_load(
     let Some((point, frame)) = read_attachment_world_frame(ctx, att) else { return false };
     let Some((origin, _)) = read_part_frame(ctx, part) else { return false };
     let (velocity, angular) = support_motion(ctx, part, origin, point);
+    if class == "AnimationConstraint" {
+        return animation::Drive::read(ctx, id)
+            .is_some_and(|drive| drive.support_load(frame, velocity, angular, reversed));
+    }
     if non_zero_vec3(angular) && matches!(class, "HingeConstraint" | "CylindricalConstraint"
         | "BallSocketConstraint" | "UniversalConstraint" | "TorsionSpringConstraint") {
         let Some((_, other)) = read_attachment_world_frame(ctx, other_att) else { return false };

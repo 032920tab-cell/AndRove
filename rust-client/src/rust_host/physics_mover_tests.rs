@@ -4056,6 +4056,56 @@ fn rigid_constraint_follows_nested_socket_and_rewires_on_frames() {
 }
 
 #[test]
+fn physical_animation_follows_moving_supports_and_offset_targets() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=0
+        cases={}
+        local v=Vector3.new
+        local function pair(reverse,offset,linear,angular,velocity,spin,expected)
+            local base=Instance.new("Part",workspace)
+            base.Anchored,base.CanCollide=true,false
+            base.Position=v(0,50,#cases*10)
+            local tip=Instance.new("Part",workspace)
+            tip.Anchored,tip.CanCollide=false,false
+            tip.Position=base.Position+offset
+            local a,b=Instance.new("Attachment",base),Instance.new("Attachment",tip)
+            local j=Instance.new("AnimationConstraint",workspace)
+            j.Attachment0,j.Attachment1=if reverse then b else a,if reverse then a else b
+            j.Transform=CFrame.new(if reverse then -offset else offset)
+            j.IsKinematic=false
+            j.LinearStrength,j.AngularStrength=linear,angular
+            table.insert(cases,{base,tip,velocity,spin,expected})
+        end
+        local zero=Vector3.zero
+        for _,reverse in {false,true} do
+            pair(reverse,zero,0,1,zero,v(0,0,2),"spin")
+            pair(reverse,zero,1,0,v(0,4,0),zero,"move")
+            pair(reverse,zero,1,0,zero,v(0,0,2),"still")
+            pair(reverse,zero,0,1,v(0,4,0),zero,"still")
+        end
+        pair(false,v(2,0,0),1,0,zero,v(0,0,2),"move")
+        pair(false,v(2,0,0),1,0,v(0,-4,0),v(0,0,2),"still")
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 6, 1./60.);
+    lua.load(r#"
+        for _,t in cases do
+            t[1].AssemblyLinearVelocity=t[3]
+            t[1].AssemblyAngularVelocity=t[4]
+        end
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+    lua.load(r#"
+        for i,t in cases do
+            local v,w=t[2].AssemblyLinearVelocity,t[2].AssemblyAngularVelocity
+            if t[5]=="spin" then assert(w.Z>0 and v.Magnitude==0,i.." "..tostring(w))
+            elseif t[5]=="move" then assert(v.Y>0 and w.Magnitude==0,i.." "..tostring(v))
+            else assert(v.Magnitude==0 and w.Magnitude==0,i) end
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn physical_animation_wakes_only_when_a_drive_can_apply_force() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"
