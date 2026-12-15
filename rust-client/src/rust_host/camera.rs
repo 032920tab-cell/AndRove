@@ -924,65 +924,32 @@ fn set_lens(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Value) -> mlu
     Ok(true)
 }
 
-/// CameraSubject defaults to the local character's Humanoid once it exists;
-/// the engine always reports something for a client camera.
+/// An explicit subject can belong to another player. Automatic selection
+/// only follows the current local character, including during streaming.
 fn camera_subject(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
     if !world::is_a(ctx, id, "Camera") {
         return Ok(None);
     }
-    if let Ok(value) = world::get_property(ctx, id, "CameraSubject") {
-        if !value.is_null() {
-            return values::from_json(lua, &value).map(Some);
-        }
-    }
-    let Some(player) = ctx
-        .borrow()
-        .snapshot
-        .get("local_player")
-        .and_then(Json::as_str)
-        .map(str::to_owned)
-    else {
-        return Ok(Some(Value::Nil));
-    };
-    let character = world::get_property(ctx, &player, "Character")
-        .ok()
-        .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned));
-    // The Character ref lags on streaming servers; match the model by name.
-    let character = character.or_else(|| {
-        let world = ctx.borrow();
-        let name = world.nodes.header_name(&player)?.into_owned();
-        let workspace = world.services.get("Workspace")?.clone();
-        // Cached and checked again on every use, unlike listing Workspace's children
-        // (thousands in a big game) on every read of CameraSubject.
-        if let Some(found) = world::character_model_named(&world, &name) {
-            if world.nodes.is_live(&found)
-                && world.nodes.parent(&found).flatten().as_deref() == Some(workspace.as_str())
-            {
-                return Some(found);
+    let w = ctx.borrow();
+    if let Ok(value) = world::get_property_from_world(&w, id, "CameraSubject") {
+        if let Some(target) = value.get("$ref").and_then(Json::as_str) {
+            if w.nodes.is_live(target) {
+                return world::instance(lua, ctx, target).map(Some);
             }
         }
-        drop(world);
-        world::children(ctx, &workspace).into_iter().find(|child| {
-            let w = ctx.borrow();
-            w.nodes.is_live(child)
-                && w.nodes.class_name(child) == Some("Model")
-                && w.nodes.name_matches(child, &name)
-        })
-    });
-    let Some(character) = character else {
-        return Ok(Some(Value::Nil));
-    };
-    let humanoid = world::children(ctx, &character)
-        .into_iter()
-        .find(|child| world::is_a(ctx, child, "Humanoid"));
-    if let Some(humanoid) = humanoid {
-        return world::instance(lua, ctx, &humanoid).map(Some);
     }
-    // Before the character arrives the engine still reports a subject for a
-    // local camera; use any character Humanoid so `.Position` never nils.
-    let fallback = world::first_ordered_matching_id(ctx, |class| class == "Humanoid");
-    match fallback {
-        Some(humanoid) => world::instance(lua, ctx, &humanoid).map(Some),
+    // Player.Character already resolves a missing reference by name, but
+    // respects an explicit nil. A second name lookup would undo a despawn.
+    let subject = super::services::live_local_player(&w)
+        .and_then(|player| world::get_property_from_world(&w, player, "Character").ok())
+        .and_then(|value| {
+            let rig = value.get("$ref")?.as_str()?;
+            if !w.nodes.is_live(rig) { return None; }
+            w.first_child_of_class(rig, "Humanoid")
+        });
+    drop(w);
+    match subject {
+        Some(id) => world::instance(lua, ctx, &id).map(Some),
         None => Ok(Some(Value::Nil)),
     }
 }

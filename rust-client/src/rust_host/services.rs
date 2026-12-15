@@ -9060,7 +9060,7 @@ fn local_player_id(ctx: &WorldRef) -> Option<String> {
     live_local_player(&ctx.borrow()).map(str::to_owned)
 }
 
-fn live_local_player(world: &world::World) -> Option<&str> {
+pub(super) fn live_local_player(world: &world::World) -> Option<&str> {
     let id = world.snapshot.get("local_player")?.as_str()?;
     if world.nodes.class_name(id) != Some("Player") || !world.nodes.is_live(id) {
         return None;

@@ -65,6 +65,39 @@ fn setup() -> (Vm, Vm) {
 }
 
 #[test]
+fn camera_subject_waits_for_the_local_rig_and_preserves_explicit_targets() {
+    let root = Vm::new(world::World::from_snapshot(&json!({"version":1,"sequence":1,
+        "services":{"Workspace":"ws","Players":"players"},"local_player":"p","nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"players","class_name":"Players","name":"Players","parent":"game"},
+            {"id":"p","class_name":"Player","name":"Tester","parent":"players"},
+            {"id":"remote","class_name":"Model","name":"Other","parent":"ws"},
+            {"id":"npc","class_name":"Humanoid","name":"Humanoid","parent":"remote"},
+            {"id":"rig","class_name":"Model","name":"Tester","parent":"ws"}
+        ]}), None).unwrap());
+    root.run(r#"
+        local p=game.Players.LocalPlayer
+        local c=workspace.CurrentCamera
+        assert(p.Character==workspace.Tester)
+        assert(c.CameraSubject==nil,"borrowed another character")
+        local h=Instance.new("Humanoid",p.Character)
+        h.Name="Controller"
+        assert(c.CameraSubject==h)
+        p.Character=nil
+        assert(c.CameraSubject==nil,"reattached to cleared character")
+        p.Character=workspace.Tester
+        assert(c.CameraSubject==h)
+        c.CameraSubject=workspace.Other.Humanoid
+        assert(c.CameraSubject==workspace.Other.Humanoid)
+        workspace.Other:Destroy()
+        assert(c.CameraSubject==h,"kept destroyed subject")
+        h:Destroy()
+        assert(c.CameraSubject==nil)
+    "#);
+}
+
+#[test]
 fn client_camera_is_created_once_and_shared_with_actor() {
     let root = Vm::new(world::World::from_snapshot(&json!({"version":1,"sequence":1,
         "services":{"Workspace":"ws"},"nodes":[{"id":"ws","class_name":"Workspace",

@@ -573,6 +573,9 @@ impl World {
     pub(crate) fn first_child_named(&self, parent: &str, name: &str) -> Option<String> {
         self.nodes.child_named(parent, name, &self.node_order)
     }
+    pub(crate) fn first_child_of_class(&self, parent: &str, class: &str) -> Option<String> {
+        self.nodes.first_matching_child(parent, &self.node_order, |entry| entry.class_name() == class)
+    }
     pub(crate) fn header_order_from(&self, start: usize) -> impl Iterator<Item = &str> {
         self.node_order[start.min(self.node_order.len())..].iter().map(AsRef::as_ref)
     }
@@ -4357,7 +4360,9 @@ fn character_named_for_uncached(world: &World, player_name: &str) -> Option<Stri
     // (child index) instead of every Model in the world.
     if let Some(workspace) = world.services.get("Workspace") {
         if world.nodes.class_name(workspace) == Some("Workspace") {
-            return world.nodes.child_named_in_class(workspace, player_name, &world.node_order, Some("Model"));
+            return world.nodes.first_matching_child(workspace, &world.node_order, |entry| {
+                entry.class_name() == "Model" && entry.name_matches(player_name)
+            });
         }
     }
     for id in world.nodes.matching_class_ids(|class| class == "Model") {
@@ -6283,22 +6288,6 @@ pub(crate) fn first_ordered_id_in(ctx: &WorldRef, ids: &std::collections::HashSe
         .iter()
         .find(|id| ids.contains(id.as_ref()))
         .map(|id| id.to_string())
-}
-
-/// The first id in world order whose class `matches`, without listing the rest.
-pub(crate) fn first_ordered_matching_id(ctx: &WorldRef, matches: impl Fn(&str) -> bool) -> Option<String> {
-    let world = ctx.borrow();
-    world
-        .node_order
-        .iter()
-        .find(|id| world.nodes.class_name(id.as_ref()).is_some_and(&matches))
-        .map(|id| id.to_string())
-}
-
-/// The character model named `player_name` under Workspace (cached; see
-/// `character_named_for`).
-pub(crate) fn character_model_named(world: &World, player_name: &str) -> Option<String> {
-    character_named_for(world, player_name)
 }
 
 pub(crate) fn ordered_matching_ids(ctx: &WorldRef, matches: impl Fn(&str) -> bool) -> Vec<String> {
