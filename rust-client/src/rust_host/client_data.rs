@@ -197,6 +197,10 @@ pub trait Provider: 'static {
     /// With inventory consent, unkeyed `inventory` and `outfits` accept
     /// arrays or {data: [...]} of rows or numeric IDs. Missing names and
     /// types may come from items/productInfo.Asset or outfitDetails/outfitAvatar.
+    /// Optional UserId/userId fields on inventory, outfit and animation
+    /// pages and rows must identify the requested owner. Bundle records,
+    /// conflicting asset IDs and explicitly unowned items are not assets
+    /// in the player's inventory. An entry Id may differ from AssetId.
     /// Only the supplied list determines membership and order. PascalCase
     /// and camelCase rows are accepted. Unresolved IDs remain visible
     /// without filters; a type filter requires a known matching type.

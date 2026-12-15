@@ -7760,7 +7760,8 @@ fn inventory_has_asset(lua: &Lua, ctx: &WorldRef, player: &str, user: i64, asset
             }
             // A generic Id can be the inventory entry, not the asset.
             if row.get("BundleId").is_some() || row.get("bundleId").is_some()
-                || ["ItemType", "itemType"].iter().any(|k| row.get(*k).is_some_and(|v| v == "Bundle"))
+                || ["ItemType", "itemType"].iter().any(|k| row.get(*k).is_some_and(|v| v != "Asset" && v != 1))
+                || ["IsOwned", "isOwned"].iter().any(|k| row.get(*k).is_some_and(|v| v != true))
                 || !ownership_ids_match(row, user, asset, "assetOwnership")
             {
                 return false;
@@ -7768,7 +7769,7 @@ fn inventory_has_asset(lua: &Lua, ctx: &WorldRef, player: &str, user: i64, asset
             let matches = row.get("AssetId").is_some() || row.get("assetId").is_some()
                 || (row.get("Id").or_else(|| row.get("id")).and_then(Json::as_i64) == Some(asset)
                     && row.get("id").is_none_or(|id| id.as_i64() == Some(asset)));
-            matches && (!pass_only || (is_pass_asset(row) && row.get("IsOwned").is_none_or(|v| v == true)))
+            matches && (!pass_only || is_pass_asset(row))
         }) {
             return true;
         }

@@ -53,6 +53,15 @@ end
 local function matches(value,kind)
     return value==kind or value==kind.Name or value==kind.Value
 end
+local function ownerMatches(row,user)
+    if row.UserId==nil and row.userId==nil then return true end
+    if not user then
+        local player=game:GetService("Players").LocalPlayer
+        user=player and player.UserId
+    end
+    return user and user>0 and (row.UserId==nil or row.UserId==user)
+        and (row.userId==nil or row.userId==user)
+end
 -- Membership always comes from the authorized list. Resolve only local
 -- metadata, never an ownership flag or a whole public detail record.
 local function listed(outfit,cursor,user,initial)
@@ -70,6 +79,7 @@ local function listed(outfit,cursor,user,initial)
         list=read(if outfit then "outfits" else "inventory")
         if type(list)~="table" then return {},nil end
     end
+    assert(ownerMatches(list,user),"Unexpected list owner")
     local after=list.nextPageCursor
     if after=="" then after=nil end
     assert(after==nil or (type(after)=="string" and #after<=512 and type(list.data)=="table"),
@@ -87,8 +97,18 @@ end
 local function reference(value)
     if type(value)=="number" and value>0 and value<2^53 and value%1==0 then return value end
 end
+local function assetKind(kind)
+    return kind==nil or kind=="Asset" or kind==1 or kind==Enum.AvatarItemType.Asset
+end
 local function assetId(row)
-    return row.AssetId or row.assetId or row.Id or row.id
+    if row.BundleId~=nil or row.bundleId~=nil or not assetKind(row.ItemType)
+        or not assetKind(row.itemType) or (row.IsOwned~=nil and row.IsOwned~=true)
+        or (row.isOwned~=nil and row.isOwned~=true) then return nil end
+    -- An inventory entry's Id may be distinct from its AssetId.
+    local a,b=row.AssetId,row.assetId
+    if a==nil and b==nil then a,b=row.Id,row.id end
+    if a~=nil and b~=nil and a~=b then return nil end
+    return if a~=nil then a else b
 end
 local function favorite(row)
     return if row.IsFavorite~=nil then row.IsFavorite else row.isFavorite
@@ -124,11 +144,14 @@ local function entryPages(outfit,accept,user,initial)
     local seen={}
     local function resolve(value,cache)
         local row=if type(value)=="table" then value else {}
+        if not ownerMatches(row,user) then return end
         local id=reference(if type(value)=="number" then value
             elseif outfit then row.OutfitId or row.outfitId or row.Id or row.id
             else assetId(row))
         -- The authorized list is sufficient evidence of membership even
         -- when no name or type can be resolved for a numeric reference.
+        -- An inline outfit can have a name and source without an ID.
+        if not outfit and not id then return end
         if id then row.Id=row.Id or id end
         row.Name=row.Name or row.name
         if outfit then
@@ -259,7 +282,9 @@ function M.GetFavoriteAsync(_,id,kind)
         local seen={}
         while true do
             for _,item in ipairs(list) do
-                if type(item)=="table" and assetId(item)==id then return favorite(item)==true end
+                if type(item)=="table" and ownerMatches(item) and assetId(item)==id then
+                    return favorite(item)==true
+                end
             end
             if not after then break end
             list,after=continuation(false,after,seen,seen)

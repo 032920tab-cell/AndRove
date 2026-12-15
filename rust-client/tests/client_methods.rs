@@ -1706,6 +1706,48 @@ fn animation_pages_follow_user_scoped_chunks_without_inventory_fallback() {
 }
 
 #[test]
+fn inventory_readers_reject_foreign_owners_and_ambiguous_items() {
+    let mut initial = snapshot();
+    initial["client_api"]["inventory"] = json!({"UserId":4,"data":[
+        {"AssetId":12,"Id":120,"IsFavorite":true},
+        {"Id":13,"UserId":5,"IsFavorite":true},
+        {"Id":14,"ItemType":2,"IsFavorite":true},
+        {"AssetId":15,"assetId":16,"IsFavorite":true},
+        {"Id":17,"id":18,"IsFavorite":true},
+        {"Id":19,"IsOwned":false,"IsFavorite":true},
+        {"Id":20,"BundleId":20,"IsFavorite":true},
+        {"Id":21,"ItemType":"Asset","userId":4}
+    ]});
+    initial["client_api"]["outfits"] = json!({"userId":5,"data":[33]});
+    initial["client_api"]["animations"] = json!({"7":{"UserId":7,"data":[{"Id":71,"UserId":8},72]}});
+    let mut vm=Runtime::new(initial,32).unwrap();
+    run(&mut vm,r#"
+        local a=game:GetService("AvatarEditorService")
+        local m=game:GetService("MarketplaceService")
+        local p=game.Players.LocalPlayer
+        local bag=a:GetInventoryAsync({}):GetCurrentPage()
+        assert(#bag==2 and bag[1].AssetId==12 and bag[2].Id==21,#bag)
+        assert(m:PlayerOwnsAsset(p,12) and m:PlayerOwnsAsset(p,21))
+        assert(a:GetFavoriteAsync(12,Enum.AvatarItemType.Asset))
+        for id=13,20 do
+            assert(not m:PlayerOwnsAssetAsync(p,id),id)
+            assert(not a:GetFavoriteAsync(id,Enum.AvatarItemType.Asset),id)
+        end
+        assert(not pcall(a.GetOutfitsAsync,a))
+        local anim=game:GetService("AnimationClipProvider"):GetAnimationsAsync(7):GetCurrentPage()
+        assert(#anim==1 and anim[1].Id==72)
+    "#);
+    vm.patch_client_data(json!({"inventory":{"data":[1],"nextPageCursor":"more"},
+        "inventoryPages":{"more":{"userId":4,"UserId":5,"data":[{"Id":22,"IsFavorite":true}]}}})).unwrap();
+    run(&mut vm,r#"
+        local a=game:GetService("AvatarEditorService")
+        assert(not pcall(a.GetInventoryAsync,a,{}))
+        assert(not pcall(a.GetFavoriteAsync,a,22,Enum.AvatarItemType.Asset))
+        assert(not game.MarketplaceService:PlayerOwnsAsset(game.Players.LocalPlayer,22))
+    "#);
+}
+
+#[test]
 fn inventory_membership_survives_missing_metadata_and_normalizes_host_rows() {
     let mut initial = snapshot();
     initial["client_api"] = json!({
