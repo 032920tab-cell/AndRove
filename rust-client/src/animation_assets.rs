@@ -170,6 +170,19 @@ pub struct AnimationAssetBackend {
     cdn: ureq::Agent,
 }
 impl AnimationAssetBackend {
+    #[cfg(feature = "rust-host")]
+    pub(crate) fn badge_awards(&self, user: u64, ids: &[i64]) -> Result<serde_json::Value, ()> {
+        if user == 0 || ids.is_empty() || ids.len() > 100
+            || ids.iter().any(|id| !(1..=9_007_199_254_740_991).contains(id))
+        { return Err(()); }
+        let ids = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+        let path = format!("/v1/users/{user}/badges/awarded-dates?badgeIds={ids}");
+        let reply = self.account.as_ref().ok_or(())?.lock().map_err(|_| ())?
+            .request("badges.roblox.com", &path, "GET", None, false).map_err(|_| ())?;
+        if reply.challenge_present || reply.http_status != 200 { return Err(()); }
+        reply.data.ok_or(())
+    }
+
     pub fn local(content_root: Option<PathBuf>) -> Self {
         Self::new(content_root, None)
     }

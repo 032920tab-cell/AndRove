@@ -316,7 +316,7 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                     if let Some(seconds) = session_seconds {
                         let base_config = runtime_config.clone();
                         let asset_session = session.fork().map_err(safe_session_error)?;
-                        let runtime_config = runtime_config.map(|config| config.with_animation_backend(
+                        let runtime_config = runtime_config.map(|config| config.with_session_assets(user_id,
                             std::sync::Arc::new(crate::animation_assets::AnimationAssetBackend::authenticated(
                                 crate::engine_services::local_text::default_content_root(), asset_session.with_asset_place(allocation.place_id)))));
                         let started = std::time::Instant::now();
@@ -359,7 +359,7 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                                     hop["allocation_attempts"] = json!(attempts);
                                     hop["job_id"] = json!(next.game_id);
                                     let asset_session = session.fork().map_err(safe_session_error)?;
-                                    let config = base_config.clone().map(|config| config.with_animation_backend(
+                                    let config = base_config.clone().map(|config| config.with_session_assets(user_id,
                                         std::sync::Arc::new(crate::animation_assets::AnimationAssetBackend::authenticated(
                                             crate::engine_services::local_text::default_content_root(), asset_session.with_asset_place(next.place_id)))));
                                     let resolver = crate::join_coordinator::TeleportResolver::spawn(

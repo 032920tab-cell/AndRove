@@ -300,7 +300,14 @@ impl RobloxSession {
         }) {
             return Err(SessionError::new("Request header is not allowed"));
         }
-        if !ALLOWED_HOSTS.contains(&host) || !valid_path(path) {
+        let badge_read = host == "badges.roblox.com" && method == "GET" && payload.is_none()
+            && path.strip_prefix("/v1/users/")
+                .and_then(|s| s.split_once("/badges/awarded-dates?badgeIds="))
+                .is_some_and(|(user, ids)| {
+                    let decimal = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+                    decimal(user) && ids.split(',').all(decimal)
+                });
+        if !(badge_read || ALLOWED_HOSTS.contains(&host)) || !valid_path(path) {
             return Err(SessionError::new("Request destination is not allowed"));
         }
         if method != "GET"

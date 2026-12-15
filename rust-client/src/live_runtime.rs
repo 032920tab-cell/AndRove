@@ -39,12 +39,28 @@ const LARGE_SHARED_BYTES: usize = 256 * 1024;
 const MAILBOX_SHRINK_MIN_CAPACITY: usize = 16;
 const MAILBOX_IDLE_CAPACITY: usize = 8;
 
+#[cfg(feature = "rust-host")]
+struct SessionAwards {
+    user: u64,
+    assets: Arc<crate::animation_assets::AnimationAssetBackend>,
+}
+
+#[cfg(feature = "rust-host")]
+impl crate::rust_host::client_data::BadgeAwardReader for SessionAwards {
+    fn read(&self, local_user: i64, ids: &[i64]) -> Result<Value, ()> {
+        if u64::try_from(local_user) != Ok(self.user) { return Err(()); }
+        self.assets.badge_awards(self.user, ids)
+    }
+}
+
 #[derive(Clone)]
 pub struct RuntimeConfig {
     source: String,
     memory: u32,
     pub(crate) pinned_session_code: bool,
     animation_backend: Option<Arc<dyn crate::animation_assets::AnimationBackend>>,
+    #[cfg(feature = "rust-host")]
+    awards: Option<Arc<SessionAwards>>,
     pub(crate) dashboard: Option<crate::dashboard::DashboardControl>,
 }
 impl RuntimeConfig {
@@ -55,6 +71,8 @@ impl RuntimeConfig {
             pinned_session_code: false,
             memory: 32,
             animation_backend: None,
+            #[cfg(feature = "rust-host")]
+            awards: None,
             dashboard: None,
         }
     }
@@ -75,14 +93,27 @@ impl RuntimeConfig {
             return Err("script exceeds 100 MiB".into());
         }
         let source = String::from_utf8(bytes).map_err(|_| "script must be UTF-8")?;
-        Ok(Self { source, memory, pinned_session_code: false, animation_backend: None, dashboard: None })
+        Ok(Self { source, memory, pinned_session_code: false, animation_backend: None, dashboard: None,
+            #[cfg(feature = "rust-host")]
+            awards: None })
     }
     pub fn interactive(memory: u32, dashboard: crate::dashboard::DashboardControl) -> Result<Self, String> {
         if !(8..=1536).contains(&memory) { return Err("Lua memory limit must be 8..512 MiB".into()); }
-        Ok(Self { source: String::new(), memory, pinned_session_code: false, animation_backend: None, dashboard: Some(dashboard) })
+        Ok(Self { source: String::new(), memory, pinned_session_code: false, animation_backend: None, dashboard: Some(dashboard),
+            #[cfg(feature = "rust-host")]
+            awards: None })
     }
     pub fn with_animation_backend(mut self, backend: Arc<dyn crate::animation_assets::AnimationBackend>) -> Self {
+        #[cfg(feature = "rust-host")]
+        { self.awards = None; }
         self.animation_backend = Some(backend);
+        self
+    }
+
+    pub fn with_session_assets(mut self, user: u64, assets: Arc<crate::animation_assets::AnimationAssetBackend>) -> Self {
+        #[cfg(feature = "rust-host")]
+        { self.awards = Some(Arc::new(SessionAwards { user, assets: assets.clone() })); }
+        self.animation_backend = Some(assets);
         self
     }
 }
@@ -2734,6 +2765,9 @@ fn vm_loop(
                     config.animation_backend.clone().unwrap_or_else(crate::animation_assets::default_backend), view.as_ref())?);
                 #[cfg(feature = "rust-host")]
                 if let Some(vm) = vm.as_mut() {
+                    if let Some(reader) = &config.awards {
+                        vm.set_badge_award_reader(Some(reader.clone()))?;
+                    }
                     vm.with_host_world(|lua, _| {
                         lua.set_app_data(queue.streams.clone());
                         Ok(())
@@ -3038,6 +3072,37 @@ fn install_session_locale(snapshot: &mut Value, locale: String) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "rust-host")]
+    #[test]
+    fn session_badge_reader_is_bound_to_joined_user_and_read_only() {
+        use super::*;
+        use crate::rust_host::client_data::BadgeAwardReader;
+        let data = json!({"data":[{"badgeId":7,"awardedDate":123}]});
+        let (mut session, log) = crate::allocation::scripted_web_session(vec![
+            (200, None, data.to_string()), (403, None, "{}".into()),
+        ]);
+        let path = "/v1/users/19/badges/awarded-dates?badgeIds=7,8";
+        assert!(session.request("badges.roblox.com", path, "POST", None, false).is_err());
+        assert!(session.request("badges.roblox.com", "/v1/users/19", "GET", None, false).is_err());
+        let assets = Arc::new(crate::animation_assets::AnimationAssetBackend::authenticated(None, session));
+        let config = RuntimeConfig::owned_fixture("").with_session_assets(19, assets);
+        let reader = config.awards.as_ref().unwrap();
+        assert!(reader.read(20, &[7]).is_err());
+        assert!(reader.read(19, &[-1]).is_err());
+        assert!(reader.read(19, &[1;101]).is_err());
+        assert!(log.lock().unwrap().is_empty());
+        assert_eq!(reader.read(19, &[7,8]).unwrap(), data);
+        assert!(reader.read(19, &[7,8]).is_err());
+        let calls = log.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        for (host, method, url, _, body) in calls.iter() {
+            assert_eq!(host, "badges.roblox.com");
+            assert_eq!(method, "GET");
+            assert_eq!(url, path);
+            assert!(body.is_none());
+        }
+    }
+
     #[test]
     fn session_region_validates_input_and_preserves_host_overrides() {
         use super::*;

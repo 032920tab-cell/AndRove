@@ -567,7 +567,7 @@ fn join_session(
                 if let Some(ui) = control.ui() {
                     ui.set_image_backend(assets.clone());
                 }
-                let config = RuntimeConfig::interactive(options.memory_mib, control.clone())?.with_animation_backend(assets);
+                let config = RuntimeConfig::interactive(options.memory_mib, control.clone())?.with_session_assets(user_id, assets);
                 let left = options.seconds.saturating_sub(started.elapsed().as_secs()).max(1);
                 let resolver = join_coordinator::TeleportResolver::spawn(account.fork().map_err(|e| e.to_string())?, user_id, cancel.clone());
                 headless_luau::purchases::configure(purchases.clone(), account.fork().map_err(|e| e.to_string())?, user_id, allocation.place_id, None, Some(control.clone()));
