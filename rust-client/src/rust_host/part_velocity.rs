@@ -530,7 +530,8 @@ impl SplitMotion {
             for p in &members {
                 subset &= self.parts.remove(p);
             }
-            if !subset || members.len() + 1 == original_count {
+            // Unanchoring can move the center of mass without losing a member.
+            if !subset || (!self.was_anchored && members.len() + 1 == original_count) {
                 continue;
             }
             if self.was_anchored {
@@ -539,9 +540,27 @@ impl SplitMotion {
                     continue;
                 }
                 crate::rust_host::frame_phases::local_physics::wake_released(lua, ctx, &root);
-                if self.angular == [0.; 3] {
-                    continue;
+                // An anchor may already have been moving when joined. Its
+                // velocity field then lives only on the old root, while the
+                // detached members can still carry their pre-weld motion.
+                let linear = if self.angular == [0.; 3] {
+                    self.linear
+                } else {
+                    let Some(center) = assembly_center_for_motion(ctx, &root) else { continue };
+                    point_velocity(self.linear, self.angular, sub3(center, self.center))
+                };
+                for (key, velocity) in [
+                    ("AssemblyLinearVelocity", linear),
+                    ("AssemblyAngularVelocity", self.angular),
+                ] {
+                    if velocity.iter().all(|x| x.is_finite() && x.abs() <= f32::MAX as f64)
+                        && std::iter::once(&id).chain(&members).any(|part|
+                            current_motion_or_zero(ctx, part, key).ok() != Some(velocity))
+                    {
+                        world::set_assembly_velocity(lua, ctx, &root, key, json!({"$vector3":velocity}))?;
+                    }
                 }
+                continue;
             }
             let Some(center) = assembly_center_for_motion(ctx, &id) else {
                 continue;

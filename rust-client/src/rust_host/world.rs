@@ -5889,6 +5889,14 @@ fn set_property_value_watched(
     };
     let wiring = super::audio_wiring::before_edit(lua, ctx, class.as_deref(), key);
     let old_value = get_property(ctx, id, key).ok();
+    let unanchoring = key == "Anchored" && old_value == Some(Json::Bool(true))
+        && value == Json::Bool(false) && ctx.borrow().nodes.server_owned(id) == Some(false)
+        && class.as_deref().is_some_and(|c| class_is_a_pub(c, "BasePart"));
+    let release_motion = if unanchoring
+        && ctx.borrow().nodes.static_class_count(super::joint_graph::RIGID_CLASSES) != 0
+    {
+        super::geometry::SplitMotion::from_part(ctx, id, &[])
+    } else { None };
     let parent_motion = if key == "Parent" && old_value.as_ref() != Some(&value)
         && ctx.borrow().nodes.server_owned(id) == Some(false)
         && !class.as_deref().is_some_and(super::joint_graph::rigid_class)
@@ -6063,10 +6071,9 @@ fn set_property_value_watched(
     if character_property {
         super::player_lifecycle::local_character(lua, ctx, id, old_value.as_ref(), &value)?;
     } else if changed && key != "Parent" {
-        if key == "Anchored" && old_value == Some(Json::Bool(true)) && value == Json::Bool(false)
-            && ctx.borrow().nodes.server_owned(id) == Some(false)
-            && class.as_deref().is_some_and(|c| class_is_a_pub(c, "BasePart"))
-        {
+        if let Some(motion) = release_motion {
+            motion.apply(lua, ctx)?;
+        } else if unanchoring {
             super::frame_phases::local_physics::wake_released(lua, ctx, id);
         }
         if key == "Position" && class.as_deref() == Some("BodyPosition") {

@@ -35,6 +35,62 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn unanchoring_preserves_point_motion_when_the_root_changes() {
+    run(r#"
+        local pin,q = body(0),body(6)
+        pin.Anchored = true
+        q.RootPriority = 100
+        pin.AssemblyLinearVelocity = v(3,4,0)
+        pin.AssemblyAngularVelocity = v(0,0,2)
+        local weld = Instance.new("WeldConstraint",workspace)
+        weld.Part0,weld.Part1 = pin,q
+        local tip = pin:GetVelocityAtPosition(q.Position)
+        pin.Anchored = false
+        assert(pin.AssemblyRootPart == q)
+        near(q.AssemblyLinearVelocity,v(3,10,0),"new center")
+        near(q.AssemblyAngularVelocity,v(0,0,2),"spin")
+        near(q:GetVelocityAtPosition(pin.Position),v(3,4,0),"old center")
+        near(q:GetVelocityAtPosition(q.Position),tip,"tip")
+    "#);
+}
+
+#[test]
+fn released_fragment_inherits_preexisting_anchor_motion_at_its_center() {
+    run(r#"
+        for i,spin in {0,2,-2,0} do
+            local pin = body(30*i)
+            pin.Anchored = true
+            local base = if i==4 then Vector3.zero else v(3,4,0)
+            pin.AssemblyLinearVelocity = base
+            pin.AssemblyAngularVelocity = v(0,0,spin)
+            local a,b = body(30*i+4),body(30*i+8)
+            local function weld(x,y)
+                local w = Instance.new("WeldConstraint",workspace)
+                w.Part0,w.Part1 = x,y
+                return w
+            end
+            weld(a,b)
+            if i>=3 then
+                a.AssemblyLinearVelocity = v(-9,0,1)
+                a.AssemblyAngularVelocity = v(1,0,0)
+            end
+            local cut = weld(pin,a)
+            local expected = pin:GetVelocityAtPosition(a.Position:Lerp(b.Position,.5))
+            near(expected,base+v(0,6*spin,0),"anchor point velocity")
+            if i==1 then cut.Enabled = false
+            elseif i==2 then cut:Destroy()
+            elseif i==3 then pin.Parent = nil
+            else cut.Parent = nil end
+            for _,part in {a,b} do
+                near(part.AssemblyLinearVelocity,expected,"released translation")
+                near(part.AssemblyAngularVelocity,v(0,0,spin),"released spin")
+            end
+            near(pin.AssemblyLinearVelocity,base,"anchor unchanged")
+        end
+    "#);
+}
+
+#[test]
 fn releasing_stationary_anchored_chain_wakes_only_the_free_fragment() {
     for release in ["joint.Enabled=false", "joint:Destroy()", "anchor:Destroy()", "joint.Parent=nil",
         "joint.Parent=workspace; anchor:Destroy()", "anchor.Parent=nil",
