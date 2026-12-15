@@ -1463,6 +1463,34 @@ fn moving_welded_platform_reports_the_deck_instead_of_the_chassis() {
 }
 
 #[test]
+fn fixed_floor_summary_tracks_ballistic_touchdown_on_a_corner_probe() {
+    run_after(r#"
+        workspace.Gravity=180
+        local deck=block(.9,19.5,.45,.25,1,.25)
+        deck.AssemblyLinearVelocity=v(3,0,0)
+        deck.CanTouch=false
+        root.CFrame=CFrame.new(0,25,0)
+        root.AssemblyLinearVelocity=v(0,-180,0)
+        h:Move(Vector3.zero,false)
+        root:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==deck then first=first or p end end
+        end)
+        deck:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==root then second=second or p end end
+        end)
+        steps(1)
+    "#,r#"
+        assert(first and second,"missing touchdown report")
+        local speed=math.sqrt(180^2+2*180*2)
+        assert(math.abs(first.Time-4/(180+speed))<.000001,tostring(first.Time))
+        assert((first.Point-Vector3.new(.9,20,.45)).Magnitude<.001,tostring(first.Point))
+        assert(first.Normal.Y>.99 and second.Normal.Y<-.99)
+        assert((first.RelativeVelocity-Vector3.new(3,speed,0)).Magnitude<.001,tostring(first.RelativeVelocity))
+        assert(second.RelativeVelocity==-first.RelativeVelocity and second.Point==first.Point)
+    "#);
+}
+
+#[test]
 fn fixed_ceiling_report_uses_sphere_impact_point_time_and_jump_velocity() {
     run_after(r#"
         workspace.Gravity=0

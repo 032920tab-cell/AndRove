@@ -103,6 +103,35 @@ pub(crate) struct Floor {
     pub height: f64,
     pub normal: Vec3,
     pub collider: u32,
+    // Zero is the center ray; 1..=4 index floor_corners.
+    probe: u8,
+}
+
+impl Floor {
+    fn touchdown(self, origin: Vec3, dims: &Dimensions, mut velocity: Vec3, end_vy: f64, dt: f64) -> BodyContact {
+        // Invert the trapezoidal fall, including the controller's speed cap.
+        let y = self.height + dims.leg + dims.root_half[1];
+        let distance = (origin[1] - y).max(0.);
+        let down = -velocity[1];
+        let accel = (velocity[1] - end_vy) / dt;
+        let speed = (down * down + 2. * accel * distance).max(0.).sqrt();
+        let elapsed = if distance == 0. { 0. } else if down + speed > 0. {
+            (2. * distance / (down + speed)).min(dt)
+        } else {
+            dt // Within landing tolerance without a downward crossing.
+        };
+        let fraction = elapsed / dt;
+        velocity[1] += (end_vy - velocity[1]) * fraction;
+        let (dx, dz) = match self.probe {
+            0 => (0., 0.),
+            i => floor_corners(dims.root_half)[i as usize - 1],
+        };
+        BodyContact {
+            point: [origin[0] + dx, self.height, origin[2] + dz],
+            normal: self.normal, velocity, fraction,
+            position: [origin[0] + velocity[0] * elapsed, y, origin[2] + velocity[2] * elapsed],
+        }
+    }
 }
 
 /// The controller's own state; `Clone` so a predictor can save and replay it.
@@ -199,7 +228,7 @@ impl Motion {
 
     /// One fixed step of `dt` seconds.
     pub(crate) fn step(&mut self, world: &CollisionWorld, dims: &Dimensions, params: &Params, input: &Input, dt: f64, scratch: &mut Vec<u32>) {
-        self.step_with_contacts(world, dims, params, input, dt, scratch, true, |_| ([0.; 3], 0., [0.; 2]), |_,_| {});
+        let _ = self.step_with_contacts(world, dims, params, input, dt, scratch, true, false, |_| ([0.; 3], 0., [0.; 2]), |_,_| {});
     }
 
     /// Local simulation reports touches to scripts. Prediction needs only
@@ -207,9 +236,9 @@ impl Motion {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step_with_contacts(
         &mut self, world: &CollisionWorld, dims: &Dimensions, params: &Params,
-        input: &Input, dt: f64, scratch: &mut Vec<u32>, can_climb: bool,
+        input: &Input, dt: f64, scratch: &mut Vec<u32>, can_climb: bool, report_landing: bool,
         support_velocity: impl FnOnce(Option<Floor>) -> (Vec3, f64, [f64; 2]), mut touch: impl FnMut(u32, Option<BodyContact>),
-    ) {
+    ) -> Option<BodyContact> {
         if let Some(state) = input.forced {
             self.set_state(state);
         }
@@ -239,7 +268,7 @@ impl Motion {
             // Under the root (a step up at most) and within the floor rays' reach.
             let reachable = top <= self.position[1] && bottom - dims.leg - top <= reach - dims.leg;
             if top.is_finite() && inside && reachable && floor.is_none_or(|f| top > f.height) {
-                floor = Some(Floor { height: top, normal: [0.0, 1.0, 0.0], collider: u32::MAX });
+                floor = Some(Floor { height: top, normal: [0.0, 1.0, 0.0], collider: u32::MAX, probe: 0 });
             }
         }
         let bottom = self.position[1] - dims.root_half[1];
@@ -279,6 +308,7 @@ impl Motion {
         }
 
         // Climbing down onto a floor ends the climb.
+        let mut landing = None;
         let climb = climb.filter(|n| !(grounded && -(input.move_dir[0] * n[0] + input.move_dir[2] * n[2]) <= 0.0));
         if let Some(climb_normal) = climb {
             // Up the truss at 0.7 WalkSpeed while pushing toward it, down while
@@ -295,6 +325,9 @@ impl Motion {
             grounded = false;
             target_y = None;
         } else if grounded {
+            if report_landing && !was_grounded && dt > 0. {
+                landing = floor.map(|f| f.touchdown(self.position, dims, v, end_vy, dt));
+            }
             if input.mover_velocity.is_none() {
                 v[1] = 0.0;
                 if !forced {
@@ -445,6 +478,7 @@ impl Motion {
         self.velocity = v;
         self.grounded = grounded;
         self.floor = if grounded { floor } else { None };
+        landing
     }
 }
 
@@ -512,22 +546,22 @@ pub(crate) fn floor_corners(root_half: Vec3) -> [(f64, f64); 4] {
 /// the ceiling (weird strict dad, 6 Dec 2026).
 pub(crate) fn probe_floor(world: &CollisionWorld, position: Vec3, dims: &Dimensions, params: &Params, reach: f64, scratch: &mut Vec<u32>) -> Option<Floor> {
     let length = dims.root_half[1] + reach.max(0.0);
-    let cast = |dx: f64, dz: f64, scratch: &mut Vec<u32>| {
+    let cast = |dx: f64, dz: f64, probe: u8, scratch: &mut Vec<u32>| {
         world
             .raycast([position[0] + dx, position[1], position[2] + dz], [0.0, -1.0, 0.0], length, scratch)
             .filter(|hit| hit.normal[1] >= params.max_slope_cos)
-            .map(|hit| Floor { height: hit.position[1], normal: hit.normal, collider: hit.collider })
+            .map(|hit| Floor { height: hit.position[1], normal: hit.normal, collider: hit.collider, probe })
     };
-    if let Some(center) = cast(0.0, 0.0, scratch) {
+    if let Some(center) = cast(0.0, 0.0, 0, scratch) {
         return Some(center);
     }
     let bottom = position[1] - dims.root_half[1];
     let mut best: Option<Floor> = None;
-    for (dx, dz) in floor_corners(dims.root_half) {
+    for (i, (dx, dz)) in floor_corners(dims.root_half).into_iter().enumerate() {
         if world.point_inside([position[0] + dx, position[1], position[2] + dz], scratch) {
             continue;
         }
-        if let Some(hit) = cast(dx, dz, scratch).filter(|hit| hit.height <= bottom + CORNER_FLOOR_SLACK) {
+        if let Some(hit) = cast(dx, dz, i as u8 + 1, scratch).filter(|hit| hit.height <= bottom + CORNER_FLOOR_SLACK) {
             if best.is_none_or(|b| hit.height > b.height) {
                 best = Some(hit);
             }

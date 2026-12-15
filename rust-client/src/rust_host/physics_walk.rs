@@ -752,6 +752,7 @@ impl Nearby<'_> {
         let mut loose = std::mem::take(&mut walk.loose);
         let turn = std::mem::take(&mut walk.turn);
         let water = self.water.filter(|_| walk.can_swim);
+        let mut last_landing = None;
         for step in 0..steps {
             walk.coasting = walk.outcome.is_some();
             // Water::step already sampled the initial footprint.
@@ -767,7 +768,7 @@ impl Nearby<'_> {
             let previous = m.state;
             let [px, py, pz] = m.position;
             let mut rotating = None;
-            m.step_with_contacts(
+            let landing = m.step_with_contacts(
                 &self.world,
                 &dims,
                 &walk.params,
@@ -775,6 +776,7 @@ impl Nearby<'_> {
                 h / steps as f64,
                 &mut self.scratch,
                 climb,
+                sample.is_some(),
                 |floor| {
                     // A thin loose platform can be within ground-snap
                     // range of the map below. It wins until the pair
@@ -801,6 +803,11 @@ impl Nearby<'_> {
                     touch(index, hit, remaining);
                 },
             );
+            if let (Some(floor), Some(hit)) = (m.floor, landing) {
+                let remaining = (steps as f64 - step as f64 - hit.fraction) * (h / steps as f64);
+                touch(floor.collider, Some(hit), remaining);
+                last_landing = Some(floor.collider);
+            }
             if let Some((surface, height)) = rotating {
                 // Use the actual destination after wall clipping for running
                 // feedback, relative velocity and subsequent takeoff.
@@ -850,7 +857,8 @@ impl Nearby<'_> {
         }
         if let Some(floor) = m.floor {
             asm.floor_index = Some(indices[floor.collider as usize]);
-            if (asm.pos[1] - dims.root_half[1] - dims.leg - floor.height).abs() < TOUCH_MARGIN {
+            if last_landing != Some(floor.collider)
+                && (asm.pos[1] - dims.root_half[1] - dims.leg - floor.height).abs() < TOUCH_MARGIN {
                 touch(floor.collider, None, 0.);
             }
         }
