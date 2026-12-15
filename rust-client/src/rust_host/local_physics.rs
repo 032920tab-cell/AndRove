@@ -313,6 +313,9 @@ impl SlotIndex {
 #[derive(Default, Clone)]
 struct Scene {
     meshes: RefCell<precise::MeshCache>,
+    // Sorted scan indices of unanchored members held by a rigid anchor.
+    pinned: Vec<usize>,
+    topology: Cell<(u64, usize)>,
     slots: Vec<SlotIndex>,
     fixed: Vec<StaticCollider>,
     // One conservative bound per consecutive run of static parts. Scanning
@@ -509,9 +512,37 @@ impl DynamicPart {
     }
 }
 
-fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut SurfaceTable) -> Scene {
+fn pinned_members(ctx: &world::WorldRef, scan: &WorkspaceScan) -> Vec<usize> {
+    let mut pinned = Vec::new();
+    let Ok(graph) = joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid) else {
+        return pinned;
+    };
+    let mut covered = HashSet::<&str, foldhash::fast::RandomState>::default();
+    for id in graph.incident.keys() {
+        if !scan.set.contains_key(id.as_str()) || covered.contains(id.as_str())
+            || read_bool(ctx, id, "Anchored") != Some(true) {
+            continue;
+        }
+        if let Ok(parts) = graph.connected_ids(id, &mut covered) {
+            for part in parts {
+                if let Some(&index) = scan.set.get(part) {
+                    if index < scan.parts.len() && read_bool(ctx, part, "Anchored") == Some(false) {
+                        pinned.push(index);
+                    }
+                }
+            }
+        }
+    }
+    pinned.sort_unstable();
+    pinned
+}
+
+fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut SurfaceTable,
+    pinned: Vec<usize>, topology: (u64, usize)) -> Scene {
     surfaces.clear();
     let mut scene = Scene::default();
+    scene.topology.set(topology);
+    let mut held = pinned.iter().copied().peekable();
     scene.slots.reserve_exact(scan.parts.len());
     // Workspace.Terrain may be synthesized outside receipt order, so
     // collect its slots even when it is absent from scan.parts.
@@ -550,7 +581,9 @@ fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut Surfa
             }
             PartSlot::Resample
         } else {
-            match read_bool(ctx, id, "Anchored") {
+            let anchored = if held.next_if_eq(&index).is_some() { Some(true) }
+                else { read_bool(ctx, id, "Anchored") };
+            match anchored {
                 Some(false) => {
                     let slot = u32::try_from(scene.dynamic.len())
                         .map(PartSlot::Dynamic).unwrap_or(PartSlot::Resample);
@@ -576,6 +609,7 @@ fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut Surfa
         scene.blocks = scene.fixed.chunks(FIXED_BLOCK).map(Scene::block_bounds).collect();
     }
     scene.dynamic.shrink_to_fit();
+    scene.pinned = pinned;
     scene
 }
 
@@ -586,6 +620,16 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
     let stamp = (w.nodes.header_epoch(), w.snapshot["initial_replication_complete"] == true,
         w.nodes.class_count(&["MaterialVariant"]) != 0);
     let mut rebuild = st.scene.is_none() || st.surfaces.rows.len() > 1024 + scan.parts.len();
+    let topology = joint_graph::Graph::topology_mark(ctx);
+    let mut pinned = None;
+    if let Some(scene) = &st.scene {
+        if scene.topology.get() != topology {
+            let current = pinned_members(ctx, scan);
+            rebuild |= scene.pinned != current;
+            scene.topology.set(topology);
+            pinned = Some(current);
+        }
+    }
     if !rebuild {
         let scene = st.scene.as_mut().unwrap();
         let mut material_changed = stamp != st.material_stamp;
@@ -599,7 +643,9 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
                 return;
             };
             let Some(&slot) = scene.slots.get(index) else { return };
-            match (slot.unpack(), read_bool(ctx, id, "Anchored")) {
+            let anchored = if scene.pinned.binary_search(&index).is_ok() { Some(true) }
+                else { read_bool(ctx, id, "Anchored") };
+            match (slot.unpack(), anchored) {
                 // A moving decoration is still absent from both sweeps.
                 // Sample its new bounds only when it starts participating.
                 (PartSlot::Omitted, Some(true))
@@ -646,7 +692,8 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
         }
     }
     if rebuild {
-        st.scene = Some(Rc::new(build_scene(ctx, scan, &mut st.surfaces)));
+        let pinned = pinned.unwrap_or_else(|| pinned_members(ctx, scan));
+        st.scene = Some(Rc::new(build_scene(ctx, scan, &mut st.surfaces, pinned, topology)));
     }
     st.parts_cursor = Some(w.nodes.sync_cursor());
     st.material_stamp = stamp;
@@ -1011,20 +1058,19 @@ fn step_physics_method(
     if filter_parts.as_ref().map_or_else(|| ctx.borrow().nodes.len(), HashSet::len) > limit {
         // Validate before advancing motors or the workspace clock. Each
         // selected unanchored part can start at most one assembly.
-        let candidate = |id: &str| read_bool(ctx, id, "Anchored") == Some(false);
-        let count = if let Some(parts) = &filter_parts {
-            let w = ctx.borrow();
-            parts.iter().filter(|id| in_world_root(&w, id, root_id) && candidate(id))
-                .take(limit + 1).count()
+        state_ref.borrow_mut().ensure_world(ctx);
+        let scan = workspace_scan(ctx, &state_ref, root_id);
+        let count = if scan.parts.len() <= limit {
+            scan.parts.len()
         } else {
-            state_ref.borrow_mut().ensure_world(ctx);
-            let scan = workspace_scan(ctx, &state_ref, root_id);
-            if scan.parts.len() <= limit {
-                scan.parts.len()
+            // Use the same dynamic index as the solver so rigidly anchored
+            // members do not consume the budget in either selection mode.
+            let scene = sample_scene(ctx, &scan, &mut state_ref.borrow_mut());
+            if let Some(parts) = &filter_parts {
+                parts.iter().filter(|id| scene.moving_part(&scan.set, id).is_some())
+                    .take(limit + 1).count()
             } else {
-                // Reuse the solver's dynamic index, including on repeated
-                // short calls in maps with many thousands of anchored parts.
-                sample_scene(ctx, &scan, &mut state_ref.borrow_mut()).dynamic.len()
+                scene.dynamic.len()
             }
         };
         if count > limit {

@@ -35,6 +35,78 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn pinned_members_do_not_spend_manual_work_budget() {
+    run(r#"
+        local parts = {p}
+        local anchor = body(100)
+        anchor.Anchored = true
+        for i=1,18 do
+            local q = body(100+i*5)
+            local weld = Instance.new("WeldConstraint",q)
+            weld.Part0,weld.Part1 = anchor,q
+            table.insert(parts,q)
+        end
+        p.AssemblyLinearVelocity = v(1,0,0)
+        workspace:StepPhysics(60,parts)
+        workspace:StepPhysics(60)
+        near(p.Position,v(120,50,0),"free body")
+        near(parts[2].Position,v(105,50,0),"pinned body")
+        anchor.Anchored = false
+        local ok,msg = pcall(function() workspace:StepPhysics(60,parts) end)
+        assert(not ok and string.find(msg,"work limit"),tostring(msg))
+    "#);
+}
+
+#[test]
+fn anchored_weld_chain_blocks_motion_until_detached() {
+    let (lua,ctx,sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 0
+        local function box(x,z)
+            local p = Instance.new("Part",workspace)
+            p.Size = Vector3.one*2
+            p.Position = Vector3.new(x,50,z)
+            p.CustomPhysicalProperties = PhysicalProperties.new(1,0,0)
+            return p
+        end
+        local function weld(a,b)
+            local w = Instance.new("WeldConstraint",a)
+            w.Part0,w.Part1 = a,b
+            return w
+        end
+        anchor,link,wall = box(6,8),box(6,4),box(6,0)
+        anchor.Anchored = true
+        joint = weld(anchor,link)
+        weld(link,wall)
+        moving = box(0,0)
+        function launch()
+            moving.Position = Vector3.new(0,50,0)
+            moving.AssemblyLinearVelocity = Vector3.xAxis*40
+        end
+        function stopped()
+            assert(math.abs(moving.Position.X-4)<.01,"missed welded wall: "..moving.Position.X)
+            assert(moving:GetTouchingParts()[1]==wall,"wrong contact")
+            assert(not wall.Anchored and wall.Position.X==6)
+        end
+        launch()
+        workspace:StepPhysics(.2)
+        stopped()
+        launch()
+        workspace:StepPhysics(.2,{moving,wall})
+        stopped()
+        launch()
+    "#).exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,12,1./60.);
+    lua.load(r#"
+        stopped()
+        joint.Enabled = false
+        launch()
+        workspace:StepPhysics(.2)
+        assert(wall.Position.X>6.1,"detached wall stayed fixed")
+    "#).exec().unwrap();
+}
+
+#[test]
 fn overloaded_frame_keeps_deferred_solids_and_welded_members_in_the_scene() {
     let (lua,ctx,sched) = tests::setup_world(Vec::new());
     lua.load(r#"
