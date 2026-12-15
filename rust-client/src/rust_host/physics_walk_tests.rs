@@ -1491,6 +1491,31 @@ fn fixed_floor_summary_tracks_ballistic_touchdown_on_a_corner_probe() {
 }
 
 #[test]
+fn walking_jump_reports_ballistic_ceiling_contact_even_on_short_rises() {
+    for (power, gap) in [(180, 1.), (36, 0.25)] {
+        run_after(&format!(r#"
+            workspace.Gravity=180
+            local roof=block(0,5.25+{gap},0,8,.5,8)
+            root:BindToCollisionSummaries(function(rows)
+                for _,p in rows do if p.Part1==roof then hit=hit or p end end
+            end)
+            walk()
+            h.JumpPower={power}
+            h.UseJumpPower=true
+            h.Jump=true
+            expectedSpeed=math.sqrt({power}^2-360*{gap})
+            expectedTime=2*{gap}/({power}+expectedSpeed)
+            steps(1)
+        "#), &format!(r#"
+            assert(hit,"missing ceiling report")
+            assert(math.abs(hit.Time-expectedTime)<1e-6,tostring(hit.Time))
+            assert((hit.Point-Vector3.new(16*expectedTime,5+{gap},0)).Magnitude<.0001,tostring(hit.Point))
+            assert((hit.RelativeVelocity-Vector3.new(-16,-expectedSpeed,0)).Magnitude<.001,tostring(hit.RelativeVelocity))
+        "#));
+    }
+}
+
+#[test]
 fn fixed_ceiling_report_uses_sphere_impact_point_time_and_jump_velocity() {
     run_after(r#"
         workspace.Gravity=0

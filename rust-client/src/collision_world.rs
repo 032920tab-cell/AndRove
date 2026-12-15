@@ -655,6 +655,52 @@ impl CollisionWorld {
         best
     }
 
+    /// Follow the rising part of a jump, using fractions of the whole step.
+    /// The displacement at t is linear*t + [0, bend*t², 0].
+    pub(crate) fn jump_head(&self, start: Vec3, linear: Vec3, bend: f64, radius: f64, scratch: &mut Vec<u32>) -> Option<(f64, RayHit)> {
+        let at = |t: f64| [
+            start[0] + linear[0] * t,
+            start[1] + (linear[1] + bend * t) * t,
+            start[2] + linear[2] * t,
+        ];
+        let mut limit = if bend < 0. { (-linear[1] / (2. * bend)).min(1.) } else { 1. };
+        let end = at(limit);
+        self.query(
+            std::array::from_fn(|i| start[i].min(end[i]) - radius),
+            std::array::from_fn(|i| start[i].max(end[i]) + radius),
+            scratch,
+        );
+        let mut best = None;
+        for &i in scratch.iter() {
+            let shape = &self.colliders[i as usize];
+            let mut t = 0.;
+            for _ in 0..20 {
+                let position = at(t);
+                // The rising arc is monotone on each axis, so the box
+                // diagonal bounds the distance to any remaining contact.
+                let probe = radius + length(sub(at(limit), position)) + 1e-6;
+                let Some((normal, depth)) = shape.sphere_contact(position, probe) else { break };
+                let gap = probe - depth - radius;
+                let approach = -dot(linear, normal) - 2. * bend * t * normal[1];
+                if gap <= 1e-7 {
+                    if normal[1] < -1e-6 && approach > EPS && (t > 0. || gap >= -1e-6) {
+                        limit = t;
+                        best = Some((t, RayHit { position, normal, collider: i, distance: length(sub(position, start)) }));
+                    }
+                    break;
+                }
+                // Earliest crossing of the convex supporting plane.
+                let disc = approach * approach - 4. * bend * normal[1] * gap;
+                if disc < 0. { break; }
+                let denom = approach + disc.sqrt();
+                if denom <= EPS { break; }
+                t += 2. * gap / denom;
+                if t > limit { break; }
+            }
+        }
+        best
+    }
+
     /// The deepest contact of a sphere with any collider.
     pub(crate) fn sphere_contact(&self, center: Vec3, radius: f64, scratch: &mut Vec<u32>) -> Option<Contact> {
         let lo = [center[0] - radius, center[1] - radius, center[2] - radius];
@@ -748,6 +794,22 @@ mod tests {
         assert_eq!(hit.collider, 2);
         assert!((hit.distance - 2.5).abs() < 1e-7);
         assert!(world.sweep_head([1.51, 0., 0.], [1.51, 10., 0.], 0.5, &mut s).is_none());
+    }
+
+    #[test]
+    fn jump_arc_finds_first_underside_before_returning_below_it() {
+        let roof = |y| Collider::new(ShapeKind::Block, [1., y + 0.25, 0.], I, [4., 0.5, 4.], false).unwrap();
+        let mut scratch = Vec::new();
+        // y(t) = 4t(1-t), with peak 1 and sphere radius 0.5.
+        let cast = |world: &CollisionWorld, scratch: &mut Vec<u32>| {
+            world.jump_head([0.; 3], [2., 4., 0.], -4., 0.5, scratch)
+        };
+        let world = CollisionWorld::new(vec![roof(1.49), roof(1.25)]);
+        let (time, hit) = cast(&world, &mut scratch).unwrap();
+        assert_eq!(hit.collider, 1);
+        assert!((time - 0.25).abs() < 1e-7);
+        assert!(length(sub(hit.position, [0.5, 0.75, 0.])) < 1e-7);
+        assert!(cast(&CollisionWorld::new(vec![roof(1.51)]), &mut scratch).is_none());
     }
 
     #[test]

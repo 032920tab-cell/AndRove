@@ -442,12 +442,20 @@ impl Motion {
                 }
             }
         }
-        // If the head travels farther than its radius, the upper sphere
-        // may already be on the far side of a thin ceiling at the new pose.
+        // Sweep even a short rise: penetration at the final pose cannot
+        // recover the time of impact or a roof grazed at the jump apex.
         let rise = p[1] - self.position[1];
-        if !grounded && rise > radius {
-            if let Some(hit) = world.sweep_head(center(self.position), center(p), radius, scratch) {
-                let fraction = ((hit.position[1] - offset - self.position[1]) / rise).clamp(0., 1.);
+        if !grounded && (rise > 0. || airborne_vy.is_some_and(|vy| vy > 0.)) {
+            let start = center(self.position);
+            let impact = if let Some(initial) = airborne_vy.filter(|&vy| vy > 0. && vy != v[1]) {
+                let linear = [p[0] - start[0], initial * dt, p[2] - start[2]];
+                world.jump_head(start, linear, (v[1] - initial) * dt * 0.5, radius, scratch)
+            } else {
+                world.sweep_head(start, center(p), radius, scratch).map(|hit| {
+                    (((hit.position[1] - start[1]) / rise).clamp(0., 1.), hit)
+                })
+            };
+            if let Some((fraction, hit)) = impact {
                 let mut velocity = v;
                 if let Some(initial) = airborne_vy {
                     velocity[1] = initial + (v[1] - initial) * fraction;
