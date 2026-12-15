@@ -1,4 +1,4 @@
-//! Local box-pressure model. The explicit evaluator and the solver use the
+//! Local normal-pressure model. The explicit evaluator and the solver use the
 //! same world-space sample points, including the velocity due to spin.
 use super::*;
 use crate::rust_host::values;
@@ -25,9 +25,28 @@ impl Load {
             ZERO
         }
     }
-    fn sample(&mut self, air: &Air, half: V, rot: [f64; 9], offset: V, v: V, w: V) {
-        let axes = [col0(&rot), col1(&rot), [rot[2], rot[5], rot[8]]];
+    fn sample(&mut self, air: &Air, shape: u8, half: V, rot: [f64; 9], offset: V, v: V, w: V) {
         let flow = sub3(v, air.wind);
+        if shape == 0 {
+            // Spin about the sphere's own center is tangent everywhere.
+            // Welded spheres still move with the assembly's angular velocity.
+            let velocity = add3(flow, cross3(w, offset));
+            let speed = len3(velocity);
+            if speed <= 0. {
+                return;
+            }
+            let r = half[0].min(half[1]).min(half[2]);
+            // Integrate q*cos² over the leading hemisphere. The resultant
+            // is 3/4 of the pressure weight and acts through the center.
+            let weight = air.density * std::f64::consts::FRAC_PI_3 * (r * speed).powi(2);
+            let force = scale3(velocity, -0.75 * weight / speed);
+            self.force = add3(self.force, force);
+            self.torque = add3(self.torque, cross3(offset, force));
+            self.moment = add3(self.moment, sub3(scale3(offset, weight), scale3(force, r)));
+            self.weight += weight;
+            return;
+        }
+        let axes = [col0(&rot), col1(&rot), [rot[2], rot[5], rot[8]]];
         for i in 0..3 {
             let (j, k) = ((i + 1) % 3, (i + 2) % 3);
             let coefficient = 0.5 * air.density * half[j] * half[k];
@@ -123,6 +142,7 @@ impl Air {
             let (pos, rot) = compose_frame(body.pos, body.rot, *p.rel_pos, *p.rel_rot);
             load.sample(
                 self,
+                p.shape,
                 p.half_size,
                 rot,
                 sub3(pos, center),
@@ -244,6 +264,7 @@ fn evaluate(
     let mut load = Load::default();
     load.sample(
         &Air::read(ctx, &ws).at(pos, time(lua)),
+        geometry::simulation_shape(&ctx.borrow(), &part),
         half,
         rot,
         ZERO,
@@ -379,13 +400,19 @@ fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
                     else {
                         continue;
                     };
+                    let aerodynamic =
+                        enabled && read_bool(ctx, &p, "EnableFluidForces") != Some(false);
+                    if !aerodynamic && terrain.is_none() {
+                        continue;
+                    }
                     let half = scale3(size, 0.5);
-                    if enabled && read_bool(ctx, &p, "EnableFluidForces") != Some(false) {
-                        load.sample(&air, half, rot, sub3(pos, center), v, w);
+                    let shape = geometry::simulation_shape(&ctx.borrow(), &p);
+                    if aerodynamic {
+                        load.sample(&air, shape, half, rot, sub3(pos, center), v, w);
                     }
                     if let Some(t) = &terrain {
-                        let shape = geometry::simulation_shape(&ctx.borrow(), &p);
-                        let wet = physics_water::immersion(ctx, t, &p, shape, pos, &rot, half, false);
+                        let wet =
+                            physics_water::immersion(ctx, t, &p, shape, pos, &rot, half, false);
                         if wet.fraction > 0. {
                             let force = [
                                 0.,
@@ -538,6 +565,90 @@ mod checks {
         .exec()
         .unwrap();
     }
+    #[test]
+    fn welded_orbiting_spheres_resist_rotation_without_net_translation() {
+        let (lua, ctx, _) = tests::setup_world(vec![]);
+        world::set_engine_property(
+            &ctx,
+            "ws",
+            "FluidForces",
+            json!({"$enum":{"type":"FluidForces","value":1}}),
+            None,
+        )
+        .unwrap();
+        lua.load(
+            r#"
+            workspace.Gravity=0
+            local function ball(x)
+                local p=Instance.new("Part",workspace)
+                p.Shape=Enum.PartType.Ball
+                p.Size=Vector3.one*2
+                p.Position=Vector3.new(x,0,0)
+                return p
+            end
+            local p,q=ball(-4),ball(4)
+            local weld=Instance.new("WeldConstraint",p)
+            weld.Part0=p
+            weld.Part1=q
+            local f=Instance.new("FluidForceSensor",p)
+            local a=Instance.new("AtmosphereSensor",p)
+            p.AssemblyAngularVelocity=Vector3.new(0,5,0)
+            local drag=a.AirDensity*math.pi*20^2/4
+            assert(f.Force.Magnitude<.001,tostring(f.Force))
+            assert(math.abs(f.Torque.Y+8*drag)<.001,tostring(f.Torque))
+            assert(f.CenterOfPressure.Magnitude<.001)
+            workspace:StepPhysics(1/60,{p})
+            assert(p.AssemblyLinearVelocity.Magnitude<.001)
+            assert(p.AssemblyAngularVelocity.Y<5 and p.AssemblyAngularVelocity.Y>0)
+        "#,
+        )
+        .exec()
+        .unwrap();
+    }
+
+    #[test]
+    fn spherical_pressure_is_independent_of_spin_and_orientation() {
+        let (lua, ctx, _) = tests::setup_world(vec![]);
+        world::set_engine_property(
+            &ctx,
+            "ws",
+            "FluidForces",
+            json!({"$enum":{"type":"FluidForces","value":1}}),
+            None,
+        )
+        .unwrap();
+        lua.load(
+            r#"
+            workspace.Gravity=0
+            local p=Instance.new("Part",workspace)
+            p.Shape=Enum.PartType.Ball
+            p.Size=Vector3.new(4,6,8)
+            p.CFrame=CFrame.Angles(.7,.3,.2)
+            local f=Instance.new("FluidForceSensor",p)
+            local a=Instance.new("AtmosphereSensor",p)
+            local v=Vector3.new(30,40,0)
+            local spin=Vector3.new(3,8,-6)
+            local expected=-v.Unit*(a.AirDensity*math.pi*50^2)
+            for _,pose in {CFrame.identity,p.CFrame} do
+                local force,torque,center=f:EvaluateAsync(v,spin,pose)
+                assert((force-expected).Magnitude<.001,tostring(force))
+                assert(torque.Magnitude<.001)
+                assert((center-v.Unit*1.5).Magnitude<.001)
+            end
+            p.AssemblyLinearVelocity=v
+            p.AssemblyAngularVelocity=spin
+            assert((f.Force-expected).Magnitude<.001 and f.Torque.Magnitude<.001)
+            local dt=1/240
+            workspace:StepPhysics(dt,{p})
+            assert((p.AssemblyLinearVelocity-v-expected*dt/p.Mass).Magnitude<.00001)
+            p.AssemblyLinearVelocity=Vector3.zero
+            assert(f.Force.Magnitude<.001 and f.Torque.Magnitude<.001)
+        "#,
+        )
+        .exec()
+        .unwrap();
+    }
+
     #[test]
     fn air_sensor_reads_and_explicit_steps() {
         let (lua, ctx, _) = tests::setup_world(vec![]);
