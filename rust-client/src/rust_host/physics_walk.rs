@@ -6,7 +6,8 @@ use crate::collision_world::{Collider, CollisionWorld, ShapeKind};
 use crate::humanoid_motion::{self as motion, Dimensions, Input, Motion, Params};
 
 #[derive(Default)]
-pub(super) struct Nearby {
+pub(super) struct Nearby<'a> {
+    pub(super) water: Option<&'a str>,
     world: CollisionWorld,
     indices: Vec<usize>,
     scratch: Vec<u32>,
@@ -104,7 +105,7 @@ fn shape(ctx: &world::WorldRef, part: &StaticCollider) -> Option<Collider> {
     )
 }
 
-impl Nearby {
+impl Nearby<'_> {
     fn fill(
         &mut self,
         ctx: &world::WorldRef,
@@ -301,7 +302,7 @@ impl Walk {
     }
 }
 
-impl Nearby {
+impl Nearby<'_> {
     pub(super) fn advance(
         &mut self,
         ctx: &world::WorldRef,
@@ -326,15 +327,29 @@ impl Nearby {
         let mut transport_sq = horizontal_sq(walk.base);
         let max_speed = motion::TERMINAL_SPEED * 4. * std::f64::consts::SQRT_2;
         let reach = |transport: f64| r + h * (speed + transport).min(max_speed);
-        // A swim stroke replaces walking and belt transport, and can
-        // reverse between frames. Bound only the commanded displacement.
+        // A fast stroke can end on dry land. Include the faster dry
+        // movement and possible floor transport after crossing the bank.
         let stroke = walk.input.mover_velocity;
-        let horizontal = if stroke.is_some() { r } else { reach(transport_sq.sqrt()) };
+        let radius = motion::body_radius(&dims);
+        let dry_speed = horizontal_sq(walk.input.move_dir).sqrt() * speed;
+        let crossing = walk.can_swim && h * dry_speed > radius;
+        let swimming_only = stroke.is_some() && !crossing;
+        let horizontal = if swimming_only { r } else { reach(transport_sq.sqrt()) };
         let travel = stroke.unwrap_or(asm.lin_vel);
+        let vertical = if walk.can_swim {
+            travel[1].abs().max(walk.swim_y.abs().min(1.) * speed * physics_water::SWIM_SPEED)
+        } else {
+            0.
+        };
         let mut area =
             Aabb3::from_center_extents(asm.pos, [horizontal, dims.root_half[1], horizontal])
                 .swept(scale3(travel, h));
         area.min[1] -= dims.leg + motion::GROUND_SNAP + walk.params.gravity * h * h;
+        // On entry a downward stroke may exceed the current fall speed.
+        // The sweep already includes travel down to the old velocity.
+        if walk.can_swim && stroke.is_none() && walk.swim_y < 0. {
+            area.min[1] -= h * (vertical + travel[1].min(0.)).max(0.);
+        }
         area.max[1] += dims.leg + motion::HEAD_ABOVE_ROOT;
         if stroke.is_none() {
             area.max[1] += h * speed;
@@ -347,7 +362,7 @@ impl Nearby {
         // The common shared floor is already cached for the body solver.
         let [px, py, pz] = asm.pos;
         let feet = py - dims.root_half[1] - dims.leg;
-        let prospective = if stroke.is_some() { &[][..] } else { self.indices.as_slice() };
+        let prospective = if swimming_only { &[][..] } else { self.indices.as_slice() };
         for &index in prospective {
             let b = &cols.get(index).bounds;
             if b.min[1] > py || b.max[1] < feet - motion::GROUND_SNAP {
@@ -358,7 +373,7 @@ impl Nearby {
             transport_sq = transport_sq.max(horizontal_sq(velocity));
         }
         let transport = transport_sq.sqrt();
-        let extra = if stroke.is_some() { 0. } else { reach(transport) - horizontal };
+        let extra = if swimming_only { 0. } else { reach(transport) - horizontal };
         if extra > 0.0 {
             for axis in [0, 2] {
                 area.min[axis] -= extra;
@@ -369,10 +384,9 @@ impl Nearby {
             });
         }
         let walk = asm.walk.as_mut().unwrap();
-        let m = &mut walk.motion;
-        m.position = asm.pos;
-        m.velocity = asm.lin_vel;
-        m.grounded = asm.grounded;
+        walk.motion.position = asm.pos;
+        walk.motion.velocity = asm.lin_vel;
+        walk.motion.grounded = asm.grounded;
         walk.input.facing = walk.grip.unwrap_or([-asm.rot[2], -asm.rot[8]]);
         let indices = &self.indices;
         let mut touch = |index: u32| {
@@ -393,11 +407,11 @@ impl Nearby {
         // Keep consecutive body samples close enough that a thin obstacle
         // cannot fall between them. Normal walks still need just one step.
         // Reuse the swept candidate set and bound work for extreme input.
-        let stride = h * match stroke {
-            Some(v) => horizontal_sq(v).sqrt(),
-            None => horizontal_sq(walk.input.move_dir).sqrt() * speed + transport,
+        let horizontal_speed = match stroke {
+            Some(v) if swimming_only => horizontal_sq(v).sqrt(),
+            _ => dry_speed + transport,
         };
-        let radius = motion::body_radius(&dims);
+        let stride = h * horizontal_speed.max(vertical);
         let steps = if stride <= radius {
             1
         } else {
@@ -405,8 +419,19 @@ impl Nearby {
             // cap left small rigs able to tunnel on fast conveyors.
             (stride.min(max_speed * h) / radius).ceil().max(1.) as usize
         };
-        let loose = std::mem::take(&mut walk.loose);
-        for _ in 0..steps {
+        let mut loose = std::mem::take(&mut walk.loose);
+        let water = self.water.filter(|_| walk.can_swim);
+        for step in 0..steps {
+            // Water::step already sampled the initial footprint.
+            if let Some(id) = water.filter(|_| step != 0) {
+                let bounds = Aabb3::from_center_extents(walk.motion.position, asm.half_size);
+                let wet = geometry::terrain_voxels::water::sample(ctx, id, bounds.min, bounds.max, false);
+                walk.water(wet.fraction);
+                if walk.input.mover_velocity.is_some() {
+                    loose = false;
+                }
+            }
+            let m = &mut walk.motion;
             let [px, py, pz] = m.position;
             let mut rotating = None;
             m.step_with_contacts(
@@ -442,6 +467,7 @@ impl Nearby {
                 walk.base = surface.at([m.position[0], height, m.position[2]]);
             }
         }
+        let m = &walk.motion;
         if m.state == motion::CLIMBING {
             walk.base = [0.; 3];
         }

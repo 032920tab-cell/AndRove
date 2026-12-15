@@ -3152,6 +3152,7 @@ fn run_simulation(
 
     // Group unanchored candidates into rigid welded assemblies.
     let mut nearby = physics_walk::Nearby::default();
+    nearby.water = water.as_ref().map(|w| w.terrain);
     let surface_rows = state_rc.borrow().surfaces.rows.clone();
     let mut visited_members = HashSet::<String>::new();
     let mut assemblies = if graph.incident.is_empty() {

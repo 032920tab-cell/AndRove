@@ -314,7 +314,7 @@ pub(super) fn deep_enough(state: i32, fraction: f64) -> bool {
 }
 
 pub(super) struct Water<'a> {
-    terrain: &'a str,
+    pub(super) terrain: &'a str,
     resting: [u64; MAX_SIMULATED_ASSEMBLIES.div_ceil(64)],
     extra_resting: Vec<u64>,
     // Read shape and mesh volume only on the first wet substep. A single

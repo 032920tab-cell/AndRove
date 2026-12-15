@@ -776,6 +776,48 @@ fn disabled_swimming_respects_gravity_and_a_dry_jump_stays_ballistic() {
 }
 
 #[test]
+fn fast_vertical_stroke_leaves_the_surface_and_falls_back_into_water() {
+    run(&format!(
+        "{RIG}\n{}",
+        r#"
+        root.Position = v(0,38,0)
+        h.WalkSpeed = 480
+        h:Move(v(0,1,0))
+        workspace:StepPhysics(1/60)
+        state(states.Freefall)
+        assert(root.Position.Y>44 and root.AssemblyLinearVelocity.Y<420, tostring(root.Position))
+        root.AssemblyLinearVelocity = v(0,-480,0)
+        h:Move(v(0,0,0))
+        workspace:StepPhysics(1/60)
+        state(states.Swimming)
+        assert(root.Position.Y>39 and root.Position.Y<=40, tostring(root.Position))
+        near(root.AssemblyLinearVelocity.Y,0)
+    "#
+    ));
+}
+
+#[test]
+fn fast_pool_crossings_switch_gait_within_one_frame() {
+    run(&format!(
+        "{RIG}\n{}",
+        r#"
+        root.Position = v(14,24,0)
+        h.WalkSpeed = 480
+        h:Move(v(1,0,0))
+        workspace:StepPhysics(1/60)
+        state(states.Freefall)
+        assert(root.Position.X>21 and root.Position.Y<24, tostring(root.Position))
+        near(root.AssemblyLinearVelocity.X,480)
+        h:Move(v(-1,0,0))
+        workspace:StepPhysics(1/60)
+        state(states.Swimming)
+        near(root.AssemblyLinearVelocity.X,-420)
+        near(root.AssemblyLinearVelocity.Y,0)
+    "#
+    ));
+}
+
+#[test]
 fn fast_dive_checks_platforms_below_the_previous_stroke() {
     run(&format!(
         "{RIG}\n{}",
