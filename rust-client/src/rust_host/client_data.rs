@@ -168,6 +168,10 @@ pub trait Provider: 'static {
     /// `appearance` takes a user ID and returns an avatar record;
     /// `outfitAvatar` takes an outfit ID and accepts a record or outfitModel wrapper.
     /// `outfitDetails` uses the same key and accepts PascalCase outfit records.
+    /// `assetOwnership`, `bundleOwnership`, and `passOwnership` take decimal
+    /// user and item IDs as key/subkey. Return a session-visible {IsOwned: bool}
+    /// record. Explicit false or null prevents fallback. Public item metadata
+    /// never supplies ownership.
     /// With inventory consent, unkeyed `inventory` and `outfits` accept
     /// arrays or {data: [...]} of rows or numeric IDs. Missing names and
     /// types may come from items/productInfo.Asset or outfitDetails/outfitAvatar.
@@ -331,6 +335,8 @@ pub(super) fn lookup(
         | "playerPolicy"
         | "transferEligibility"
         | "passOwnership"
+        | "assetOwnership"
+        | "bundleOwnership"
         | "robloxSubscription"
         | "subscriptionProduct"
         | "subscription"

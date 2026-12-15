@@ -92,6 +92,52 @@ fn pass_ownership_tracks_session_changes_and_validates_both_ids() {
     "#);
 }
 
+#[test]
+fn marketplace_checks_typed_ownership_and_consent_scoped_inventory() {
+    let mut initial = snapshot();
+    initial["nodes"].as_array_mut().unwrap().push(json!({
+        "id":"other","class_name":"Player","parent":"players","name":"Other","properties":{"UserId":5}
+    }));
+    initial["client_api"]["inventory"] = json!({"data":[1,{"assetId":2},{"AssetId":3,"Id":30},
+        {"Id":7,"ItemType":"Bundle"},{"Id":8,"id":9},{"AssetId":9,"assetId":8}],
+        "nextPageCursor":"tail"});
+    initial["client_api"]["assetOwnership"] = json!({"4":{"1":{"IsOwned":false},"2":null}});
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "inventoryPages":{"tail":{"data":[4,{"Id":5,"UserId":6}],"nextPageCursor":"tail"}},
+        "assetOwnership":{"4":{"1":{"IsOwned":true},"2":{"IsOwned":true}},"5":{"6":{"IsOwned":true}}},
+        "bundleOwnership":{"4":{"7":{"BundleId":7,"IsOwned":true},"8":{"BundleId":9,"IsOwned":true}}},
+        "items":{"10":{"Owned":true}},"bundles":{"10":{"Owned":true}}
+    }))))).unwrap();
+    run(&mut vm, r#"
+        local m=game:GetService("MarketplaceService")
+        local p,q=game.Players.LocalPlayer,game.Players.Other
+        for _,check in {m.PlayerOwnsAsset,m.PlayerOwnsAssetAsync} do
+            assert(not check(m,p,1) and not check(m,p,2))
+            assert(check(m,p,3) and not check(m,p,30))
+            assert(check(m,p,4) and not check(m,q,4))
+            assert(not check(m,p,5) and check(m,q,6))
+            assert(not check(m,p,7) and not check(m,p,10))
+            assert(not check(m,p,8) and not check(m,p,9))
+        end
+        for _,check in {m.PlayerOwnsBundle,m.PlayerOwnsBundleAsync} do
+            assert(check(m,p,7) and not check(m,q,7))
+            assert(not check(m,p,8) and not check(m,p,10) and not check(m,p,4))
+        end
+    "#);
+    vm.patch_client_data(json!({"inventory":{"UserId":5,"data":[4]}})).unwrap();
+    run(&mut vm, r#"
+        assert(not game.MarketplaceService:PlayerOwnsAsset(game.Players.LocalPlayer,4))
+    "#);
+    vm.patch_client_data(json!({"inventoryAccess":false,"inventory":[4],
+        "bundleOwnership":{"4":{"7":null}}})).unwrap();
+    run(&mut vm, r#"
+        local m=game:GetService("MarketplaceService")
+        local p=game.Players.LocalPlayer
+        assert(not m:PlayerOwnsAssetAsync(p,4) and not m:PlayerOwnsBundle(p,7))
+    "#);
+}
+
 fn policy_record() -> Value {
     json!({
         "UserId":4,"AreAdsAllowed":true,"ArePaidRandomItemsRestricted":true,

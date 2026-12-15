@@ -7544,28 +7544,93 @@ fn bool_attribute_override(
 
 // Missing rows allow the provider or legacy offline fixtures to answer.
 // Explicit nulls and malformed rows must not fall through to a positive answer.
-fn pass_record(lua: &Lua, ctx: &WorldRef, user: i64, pass: i64) -> Option<Json> {
-    if user <= 0 || pass <= 0 {
+fn ownership_record(lua: &Lua, ctx: &WorldRef, topic: &str, user: i64, item: i64) -> Option<Json> {
+    if user <= 0 || item <= 0 {
         return None;
     }
     let u = user.to_string();
-    let p = pass.to_string();
-    let supplied = ctx.borrow().snapshot["client_api"]["passOwnership"]
+    let p = item.to_string();
+    let supplied = ctx.borrow().snapshot["client_api"][topic]
         .get(&u).and_then(|rows| rows.get(&p)).cloned();
     let row = supplied.or_else(|| {
-        super::client_data::lookup(lua, "passOwnership", Some(&u), Some(&p))
+        super::client_data::lookup(lua, topic, Some(&u), Some(&p))
     })?;
-    let matches = |keys: &[&str], id| {
-        keys.iter().all(|k| row.get(*k).is_none_or(|v| v.as_i64() == Some(id)))
-    };
     if row["IsOwned"].is_boolean()
-        && matches(&["UserId", "userId"], user)
-        && matches(&["PassId", "passId", "GamePassId", "gamePassId"], pass)
+        && ownership_ids_match(&row, user, item, topic)
     {
         Some(row)
     } else {
         Some(Json::Null)
     }
+}
+
+fn ownership_ids_match(row: &Json, user: i64, item: i64, topic: &str) -> bool {
+    let ids: &[&str] = match topic {
+        "assetOwnership" => &["AssetId", "assetId"],
+        "bundleOwnership" => &["BundleId", "bundleId"],
+        "passOwnership" => &["PassId", "passId", "GamePassId", "gamePassId"],
+        _ => return false,
+    };
+    ["UserId", "userId"].iter().all(|k| row.get(*k).is_none_or(|v| v.as_i64() == Some(user)))
+        && ids.iter().all(|k| row.get(*k).is_none_or(|v| v.as_i64() == Some(item)))
+}
+
+// Scan borrowed snapshot pages without cloning the inventory. The provider
+// can supply missing pages, but never inventory permission.
+fn inventory_has_asset(lua: &Lua, ctx: &WorldRef, player: &str, user: i64, asset: i64) -> bool {
+    let world = ctx.borrow();
+    let api = &world.snapshot["client_api"];
+    if user <= 0 || asset <= 0 || live_local_player(&world) != Some(player)
+        || api["inventoryAccess"] != true
+    {
+        return false;
+    }
+    let mut cursor: Option<String> = None;
+    let mut seen = HashSet::new();
+    for _ in 0..=1024 {
+        let (topic, supplied) = match &cursor {
+            None => ("inventory", api.get("inventory")),
+            Some(key) => ("inventoryPages", api["inventoryPages"].get(key)),
+        };
+        let provided;
+        let page = if let Some(page) = supplied {
+            page
+        } else {
+            provided = super::client_data::lookup(lua, topic, cursor.as_deref(), None);
+            let Some(page) = provided.as_ref() else { return false };
+            page
+        };
+        if ["UserId", "userId"].iter().any(|k| page.get(*k).is_some_and(|v| v.as_i64() != Some(user))) {
+            return false;
+        }
+        let rows = if cursor.is_none() && page.is_array() { page } else { &page["data"] };
+        let Some(rows) = rows.as_array() else { return false };
+        if rows.iter().any(|row| {
+            if row.is_number() {
+                return row.as_i64() == Some(asset);
+            }
+            // A generic Id can be the inventory entry, not the asset.
+            if row.get("BundleId").is_some() || row.get("bundleId").is_some()
+                || ["ItemType", "itemType"].iter().any(|k| row.get(*k).is_some_and(|v| v == "Bundle"))
+                || !ownership_ids_match(row, user, asset, "assetOwnership")
+            {
+                return false;
+            }
+            if row.get("AssetId").is_some() || row.get("assetId").is_some() {
+                return true;
+            }
+            row.get("Id").or_else(|| row.get("id")).and_then(Json::as_i64) == Some(asset)
+                && row.get("id").is_none_or(|id| id.as_i64() == Some(asset))
+        }) {
+            return true;
+        }
+        let Some(next) = page["nextPageCursor"].as_str() else { return false };
+        if next.is_empty() || next.len() > 512 || !seen.insert(next.to_owned()) {
+            return false;
+        }
+        cursor = Some(next.to_owned());
+    }
+    false
 }
 
 fn marketplace_service_method(
@@ -7601,7 +7666,7 @@ fn marketplace_service_method(
             if details && !(1..(1_i64 << 53)).contains(&pass_id) {
                 return Err(mlua::Error::runtime("Expected a positive integer"));
             }
-            let record = pass_record(lua, ctx, user_id, pass_id);
+            let record = ownership_record(lua, ctx, "passOwnership", user_id, pass_id);
             let owned = record.as_ref()
                 .map(|r| r["IsOwned"] == true)
                 .or_else(|| {
@@ -7644,13 +7709,14 @@ fn marketplace_service_method(
             let player_id = live_player_arg(ctx, values.first(), method)?;
             let asset_id = nonnegative_i64_arg(values.get(1), method, "assetId")?;
             let uid = player_user_id(ctx, &player_id);
-            let owned = bool_attribute_override(
-                ctx,
-                id,
-                &format!("Asset_{uid}_{asset_id}"),
-                &format!("Asset_{asset_id}"),
-            )
-            .unwrap_or(false);
+            let owned = ownership_record(lua, ctx, "assetOwnership", uid, asset_id)
+                .map(|row| row["IsOwned"] == true)
+                .unwrap_or_else(|| {
+                    inventory_has_asset(lua, ctx, &player_id, uid, asset_id)
+                        || bool_attribute_override(
+                            ctx, id, &format!("Asset_{uid}_{asset_id}"), &format!("Asset_{asset_id}"),
+                        ).unwrap_or(false)
+                });
             out.push_back(Value::Boolean(owned));
         }
         "PlayerOwnsBundle" | "PlayerOwnsBundleAsync" => {
@@ -7662,13 +7728,12 @@ fn marketplace_service_method(
             let player_id = live_player_arg(ctx, values.first(), method)?;
             let bundle_id = nonnegative_i64_arg(values.get(1), method, "bundleId")?;
             let uid = player_user_id(ctx, &player_id);
-            let owned = bool_attribute_override(
-                ctx,
-                id,
-                &format!("Bundle_{uid}_{bundle_id}"),
-                &format!("Bundle_{bundle_id}"),
-            )
-            .unwrap_or(false);
+            let owned = ownership_record(lua, ctx, "bundleOwnership", uid, bundle_id)
+                .map(|row| row["IsOwned"] == true)
+                .or_else(|| bool_attribute_override(
+                    ctx, id, &format!("Bundle_{uid}_{bundle_id}"), &format!("Bundle_{bundle_id}"),
+                ))
+                .unwrap_or(false);
             out.push_back(Value::Boolean(owned));
         }
         "GetProductInfo" | "GetProductInfoAsync" => {
