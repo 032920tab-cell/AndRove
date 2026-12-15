@@ -536,6 +536,29 @@ fn dynamic_platform_rider_can_jump_after_being_carried() {
 }
 
 #[test]
+fn high_jump_clips_an_offset_ceiling_without_a_center_ray_hit() {
+    run(r#"
+        local roof=block(0,6.3,.7,20,.1,.8)
+        h.JumpPower=180
+        h.UseJumpPower=true
+        h.Jump=true
+        walk()
+        steps(1)
+        assert(root.Position.Y<4.55,tostring(root.Position))
+        assert(root.Position.X>.2,tostring(root.Position))
+        assert(root.AssemblyLinearVelocity.Y<50,tostring(root.AssemblyLinearVelocity))
+    "#);
+    run(r#"
+        block(0,6.3,1.3,20,.1,.8)
+        h.JumpPower=180
+        h.UseJumpPower=true
+        h.Jump=true
+        steps(1)
+        assert(root.Position.Y>5.9,tostring(root.Position))
+    "#);
+}
+
+#[test]
 fn jumping_does_not_tunnel_through_a_thin_ceiling() {
     run(r#"
         block(0,6.3,0,40,0.1,16)

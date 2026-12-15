@@ -367,15 +367,14 @@ impl Motion {
         // If the head travels farther than its radius, the upper sphere
         // may already be on the far side of a thin ceiling at the new pose.
         let rise = p[1] - self.position[1];
-        if !grounded && rise > body_radius(dims) {
-            let head = dims.root_half[1] + HEAD_ABOVE_ROOT;
-            let origin = [p[0], self.position[1], p[2]];
-            if let Some(hit) = world.raycast(origin, [0., 1., 0.], rise + head, scratch) {
-                if hit.normal[1] < 0.0 && hit.distance >= head - 1e-6 {
-                    touch(hit.collider);
-                    p[1] = (hit.position[1] - head).max(self.position[1]);
-                    v[1] = v[1].min(0.);
-                }
+        let radius = body_radius(dims);
+        if !grounded && rise > radius {
+            let offset = dims.root_half[1] + HEAD_ABOVE_ROOT - radius;
+            let center = |pos: Vec3| [pos[0], pos[1] + offset, pos[2]];
+            if let Some(hit) = world.sweep_head(center(self.position), center(p), radius, scratch) {
+                touch(hit.collider);
+                p[1] = (hit.position[1] - offset).max(self.position[1]);
+                v[1] = v[1].min(0.);
             }
         }
         let (resolved, landed_on_body, steep) = resolve_body(world, p, &mut v, dims, params, grounded, scratch, touch);

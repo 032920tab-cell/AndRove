@@ -605,6 +605,51 @@ impl CollisionWorld {
         best
     }
 
+    /// First underside reached by a rising sphere. Position is the sphere
+    /// center at impact. Side contacts are handled by the body solver.
+    pub(crate) fn sweep_head(&self, start: Vec3, end: Vec3, radius: f64, scratch: &mut Vec<u32>) -> Option<RayHit> {
+        let delta = sub(end, start);
+        let mut limit = length(delta);
+        if limit <= EPS {
+            return None;
+        }
+        let dir = scale(delta, 1.0 / limit);
+        let lo = std::array::from_fn(|i| start[i].min(end[i]) - radius);
+        let hi = std::array::from_fn(|i| start[i].max(end[i]) + radius);
+        self.query(lo, hi, scratch);
+        let mut best = None;
+        for &i in scratch.iter() {
+            let shape = &self.colliders[i as usize];
+            let mut t = 0.0;
+            for _ in 0..20 {
+                let position = std::array::from_fn(|k| start[k] + dir[k] * t);
+                // Inflating by the remaining travel gives the surface gap
+                // for every reachable shape, using the regular contact math.
+                let probe = radius + (limit - t) + 1e-6;
+                let Some((normal, depth)) = shape.sphere_contact(position, probe) else { break };
+                let approach = -dot(dir, normal);
+                if approach <= EPS {
+                    break;
+                }
+                let gap = probe - depth - radius;
+                if gap <= 1e-7 {
+                    // Leave pre-existing penetrations to the overlap solver.
+                    if normal[1] < -1e-6 && (t > 0.0 || gap >= -1e-6) {
+                        best = Some(RayHit { distance: t, position, normal, collider: i });
+                        limit = t;
+                    }
+                    break;
+                }
+                // Convex shapes cannot be hit before the supporting plane.
+                t += gap / approach;
+                if t > limit {
+                    break;
+                }
+            }
+        }
+        best
+    }
+
     /// The deepest contact of a sphere with any collider.
     pub(crate) fn sphere_contact(&self, center: Vec3, radius: f64, scratch: &mut Vec<u32>) -> Option<Contact> {
         let lo = [center[0] - radius, center[1] - radius, center[2] - radius];
@@ -687,6 +732,17 @@ mod tests {
         assert!(hit.normal[1] > 0.0 && hit.normal[2] < 0.0);
         let hit = wedge.raycast([0.0, 500.4, 50.0], [0.0, 0.0, -1.0], 100.0, &mut s).unwrap();
         assert!((hit.position[2] - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn head_sweep_selects_nearest_approaching_surface() {
+        let ball = |y| Collider::new(ShapeKind::Ball, [0., y, 0.], I, [2.; 3], false).unwrap();
+        let world = CollisionWorld::new(vec![ball(7.), ball(-1.5), ball(4.)]);
+        let mut s = Vec::new();
+        let hit = world.sweep_head([0.; 3], [0., 10., 0.], 0.5, &mut s).unwrap();
+        assert_eq!(hit.collider, 2);
+        assert!((hit.distance - 2.5).abs() < 1e-7);
+        assert!(world.sweep_head([1.51, 0., 0.], [1.51, 10., 0.], 0.5, &mut s).is_none());
     }
 
     #[test]
