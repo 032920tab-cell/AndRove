@@ -4343,6 +4343,66 @@ fn physical_animation_follows_moving_supports_and_offset_targets() {
 }
 
 #[test]
+fn aligned_animation_drives_wake_under_gravity_after_force_is_enabled() {
+    let simulate = |automatic: bool| {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=60
+            cases={}
+            for _,reverse in {false,true} do
+                for _,mode in {"weak","strong","angular","off","rigid"} do
+                    local base=Instance.new("Part",workspace)
+                    base.Anchored,base.CanCollide=true,false
+                    base.Position=Vector3.new(0,50,#cases*20)
+                    local tip=Instance.new("Part",workspace)
+                    tip.CanCollide=false
+                    tip.Position=base.Position
+                    local a,b=Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                    local joint=Instance.new("AnimationConstraint",workspace)
+                    joint.Attachment0,joint.Attachment1=if reverse then b else a,if reverse then a else b
+                    joint.IsKinematic=mode=="rigid"
+                    joint.MaxForce,joint.MaxTorque=0,0
+                    table.insert(cases,{tip,joint,mode})
+                end
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+        lua.load(r#"
+            for _,case in cases do
+                local tip,joint,mode=unpack(case)
+                assert(tip.Position.Y==50 and tip.AssemblyLinearVelocity.Y==0,mode)
+                if mode=="angular" then joint.MaxTorque=1000
+                elseif mode=="weak" then joint.MaxForce=1
+                elseif mode~="off" then joint.MaxForce=10000 end
+            end
+        "#).exec().unwrap();
+        if automatic {
+            tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+        } else {
+            lua.load("workspace:StepPhysics(1/60)").exec().unwrap();
+        }
+        lua.globals().set("automatic",automatic).unwrap();
+        lua.load(r#"
+            local speeds={}
+            for _,case in cases do
+                local tip,_,mode=unpack(case)
+                local vy=tip.AssemblyLinearVelocity.Y
+                if mode=="rigid" or mode=="off" then
+                    if automatic then assert(vy==0,mode) end
+                else
+                    assert(vy<0,mode.." "..vy)
+                    table.insert(speeds,vy)
+                end
+            end
+            assert(speeds[1]<speeds[2] and speeds[3]<speeds[1])
+            return speeds
+        "#).eval::<Vec<f64>>().unwrap()
+    };
+    let expected = simulate(false);
+    assert_eq!(simulate(true),expected);
+}
+
+#[test]
 fn physical_animation_wakes_only_when_a_drive_can_apply_force() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

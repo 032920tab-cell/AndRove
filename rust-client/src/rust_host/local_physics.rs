@@ -2163,6 +2163,13 @@ fn active_mechanical_constraint_parts(
     if read_bool(ctx, cid, "Enabled") == Some(false) {
         return None;
     }
+    // Kinematic links belong to the pose graph. Skip their endpoint
+    // traversal entirely when looking for physical loads.
+    let drive = if class == "AnimationConstraint" {
+        Some(animation::Drive::read(ctx, cid)?)
+    } else {
+        None
+    };
     let att0 = read_ref(ctx, cid, "Attachment0")?;
     let att1 = read_ref(ctx, cid, "Attachment1")?;
     let part0 = resolve_attachment_part(ctx, &att0)?;
@@ -2182,7 +2189,29 @@ fn active_mechanical_constraint_parts(
     if !u0 && !u1 {
         return None;
     }
-    if !mechanical_constraint_wants_wake(ctx, cid, &class, &att0, &att1)
+    if let Some(drive) = drive {
+        let (p, r) = read_attachment_world_frame(ctx, &att0)?;
+        let (q, s) = read_attachment_world_frame(ctx, &att1)?;
+        // A compliant drive at zero error has no preload. With one end
+        // fixed, gravity creates relative motion on the first substep.
+        if drive.wants_wake(p, r, q, s) || (u0 != u1 && read_gravity(ctx, world_root_id) > 0.) {
+            return Some([u0.then_some(part0), u1.then_some(part1)]);
+        }
+        if u0 == u1 {
+            return None;
+        }
+        let (support, point, frame) = if u0 { (&part1, q, s) } else { (&part0, p, r) };
+        if !part_has_active_local_velocity(ctx, support) {
+            return None;
+        }
+        let (origin, _) = read_part_frame(ctx, support)?;
+        let (velocity, angular) = support_motion(ctx, support, origin, point);
+        if !drive.support_load(frame, velocity, angular, u0, |speed| {
+            support_point_moves(ctx, support, speed, angular)
+        }) {
+            return None;
+        }
+    } else if !mechanical_constraint_wants_wake(ctx, cid, &class, &att0, &att1)
         && !(u0 != u1 && moving_support_load(ctx, cid, &class,
             if u0 { &part1 } else { &part0 }, [&att0, &att1], u0, dt, idle_support_dt))
         && !(u0 != u1 && matches!(class.as_str(), "HingeConstraint" | "BallSocketConstraint"
@@ -2195,6 +2224,13 @@ fn active_mechanical_constraint_parts(
     Some([u0.then_some(part0), u1.then_some(part1)])
 }
 
+// If translation cancels orbital velocity at this instant, only the latter
+// rotates on the next substep.
+fn support_point_moves(ctx: &world::WorldRef, part: &str, speed: [f64; 3], angular: [f64; 3]) -> bool {
+    non_zero_vec3(speed) || (non_zero_vec3(angular)
+        && read_vec3_prop(ctx, part, "AssemblyLinearVelocity").is_some_and(non_zero_vec3))
+}
+
 // An aligned joint can still transmit motion. Ignore velocity along a
 // free axis so an idle slider or a centered bearing can stay asleep.
 fn moving_support_load(
@@ -2203,7 +2239,7 @@ fn moving_support_load(
 ) -> bool {
     if !matches!(class, "PrismaticConstraint" | "CylindricalConstraint" | "HingeConstraint" | "BallSocketConstraint"
         | "RodConstraint" | "RopeConstraint" | "SpringConstraint" | "PlaneConstraint"
-        | "UniversalConstraint" | "TorsionSpringConstraint" | "AnimationConstraint")
+        | "UniversalConstraint" | "TorsionSpringConstraint")
         || !part_has_active_local_velocity(ctx, part)
     {
         return false;
@@ -2212,16 +2248,7 @@ fn moving_support_load(
     let Some((point, frame)) = read_attachment_world_frame(ctx, att) else { return false };
     let Some((origin, _)) = read_part_frame(ctx, part) else { return false };
     let (velocity, angular) = support_motion(ctx, part, origin, point);
-    // If the point is instantaneously still, translation may be cancelling
-    // its orbital velocity. Only the latter rotates on the next substep.
-    let point_moves = |speed| {
-        non_zero_vec3(speed) || (non_zero_vec3(angular)
-            && read_vec3_prop(ctx, part, "AssemblyLinearVelocity").is_some_and(non_zero_vec3))
-    };
-    if class == "AnimationConstraint" {
-        return animation::Drive::read(ctx, id)
-            .is_some_and(|drive| drive.support_load(frame, velocity, angular, reversed, point_moves));
-    }
+    let point_moves = |speed| support_point_moves(ctx, part, speed, angular);
     if non_zero_vec3(angular) && matches!(class, "HingeConstraint" | "CylindricalConstraint"
         | "BallSocketConstraint" | "UniversalConstraint" | "TorsionSpringConstraint") {
         let Some((_, other)) = read_attachment_world_frame(ctx, other_att) else { return false };
