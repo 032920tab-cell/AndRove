@@ -184,6 +184,27 @@ fn sphere_at_a_stepped_shore_uses_octant_moments() {
 }
 
 #[test]
+fn rotated_box_at_a_water_corner_uses_triangle_centroid_and_rejects_empty_corners() {
+    run(r#"
+        t:FillBlock(cf(2,22,2),v(4,4,4),Enum.Material.Water)
+        local body,probe=part(0,22,1)
+        local s=Instance.new("FluidForceSensor",body)
+        local yaw=CFrame.Angles(0,math.pi/4,0)
+        body.CFrame=cf(-.8,22,-.8)*yaw
+        assert(not probe.TouchingSurface)
+        near(s.BuoyancyForce.Y,0)
+        for _,offset in {0,.25,.5} do
+            body.CFrame=cf(-offset,22,-offset)*yaw
+            local leg=math.sqrt(2)-2*offset
+            local lift=workspace.Gravity*leg*leg
+            near(s.BuoyancyForce.Y,lift,.01)
+            near(s.BuoyancyTorque.X,-lift*(leg/3+offset),.01)
+            near(s.BuoyancyTorque.Z,lift*(leg/3+offset),.01)
+        end
+    "#)
+}
+
+#[test]
 fn cylinders_at_water_corners_clip_the_disk_and_axial_span() {
     run(r#"
         t:FillBlock(cf(2,22,2),v(4,4,4),Enum.Material.Water)

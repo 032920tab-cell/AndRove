@@ -2,6 +2,7 @@
 //! Keep just two counters per terrain, not another map of voxel positions.
 use super::*;
 mod sphere;
+mod box_cut;
 
 #[derive(Default)]
 pub(super) struct Counts {
@@ -63,7 +64,7 @@ pub(crate) fn only_water(ctx: &WorldRef, id: &str) -> bool {
 
 #[derive(Default, Debug)]
 pub(crate) struct Immersion {
-    pub cylinder_clipped: bool,
+    pub shape_clipped: bool,
     pub fraction: f64,
     /// Loss in immersed fraction per stud of upward travel.
     pub gradient: f64,
@@ -93,7 +94,7 @@ pub(crate) fn sample(
     max: [f64; 3],
     sensor: bool,
 ) -> Immersion {
-    sample_bounds(ctx, id, min, max, sensor, None, None)
+    sample_bounds(ctx, id, min, max, sensor, None, None, None)
 }
 
 pub(crate) fn sample_bounds(
@@ -104,6 +105,7 @@ pub(crate) fn sample_bounds(
     sensor: bool,
     sphere: Option<([f64; 3], f64)>,
     cylinder_axis: Option<usize>,
+    oriented: Option<([f64; 3], [f64; 9], [f64; 3])>,
 ) -> Immersion {
     with_grid(ctx, id, |grid| {
         let w = ctx.borrow();
@@ -151,6 +153,9 @@ pub(crate) fn sample_bounds(
             }
             return wet;
         }
+        let oriented = oriented.map(|(center, rotation, half)| box_cut::Bounds {
+            center, axes: axes_rot(&rotation), half,
+        });
         let mut wet = Immersion::default();
         let mut volume = 0.;
         let mut above = 0.;
@@ -174,6 +179,9 @@ pub(crate) fn sample_bounds(
             }
             if y1 >= y0 {
                 let mut touches = true;
+                if let Some(body) = oriented.filter(|_| sensor) {
+                    touches = body.touches(a, b);
+                }
                 if let Some(axis) = cylinder_axis.filter(|_| sensor) {
                     let radial_distance = |i: usize| {
                         let center = (min[i] + max[i]) * 0.5;
@@ -271,8 +279,7 @@ pub(crate) fn sample_bounds(
                     return cut.finish(p, r);
                 }
             }
-            if let Some(axis) = cylinder_axis.filter(|_| !sensor && wet.fraction < 1.) {
-                let mut cut = CylinderCut::default();
+            if !sensor && wet.fraction < 1. && (cylinder_axis.is_some() || oriented.is_some()) {
                 let p = std::array::from_fn(|i| min[i] + size[i] * 0.5);
                 // A single planar shore already has a cheaper analytic solution
                 // in the controller. Revisit cells only for compound boundaries.
@@ -282,8 +289,16 @@ pub(crate) fn sample_bounds(
                 }) {
                     return wet;
                 }
-                visit(&mut |a, b, sign| cut.add(axis, p, size, a, b, sign));
-                return cut.finish(p);
+                if let Some(axis) = cylinder_axis {
+                    let mut cut = CylinderCut::default();
+                    visit(&mut |a, b, sign| cut.add(axis, p, size, a, b, sign));
+                    return cut.finish(p);
+                }
+                if let Some(body) = oriented {
+                    let mut cut = box_cut::Cut::default();
+                    visit(&mut |a,b,sign| cut.add(body,a,b,sign));
+                    return cut.finish(body);
+                }
             }
         }
         wet
@@ -336,7 +351,7 @@ impl CylinderCut {
     fn finish(self, p: [f64; 3]) -> Immersion {
         if self.fraction <= 1e-12 { return Immersion::default(); }
         Immersion {
-            cylinder_clipped: true,
+            shape_clipped: true,
             fraction: self.fraction.min(1.),
             gradient: self.slope.max(0.),
             center: std::array::from_fn(|i| p[i] + self.moment[i] / self.fraction),
@@ -484,7 +499,7 @@ fn stratified(
     }
     let scale = 1. / (size[1] * (N * N) as f64);
     Immersion {
-        cylinder_clipped: false,
+        shape_clipped: false,
         fraction: (depth * scale).min(1.),
         gradient: (slope * scale).max(0.),
         center: center.map(|x| x / depth),

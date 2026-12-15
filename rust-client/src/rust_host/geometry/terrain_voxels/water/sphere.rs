@@ -147,7 +147,7 @@ impl Cut {
         }
         let scale = 0.75 / PI;
         Immersion {
-            cylinder_clipped: false,
+            shape_clipped: false,
             fraction: (self.volume * scale).min(1.),
             gradient: self.slope.max(0.) * scale / r,
             center: std::array::from_fn(|i| p[i] + r * self.moment[i] / self.volume),
