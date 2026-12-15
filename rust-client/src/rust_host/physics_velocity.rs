@@ -480,6 +480,7 @@ pub(super) struct Coupled {
     rows: Vec<Row>,
     changes: Vec<[f64; 3]>,
     targets: Vec<(orientation::Target, f64)>,
+    pushes: Vec<align::Push>,
 }
 
 impl Coupled {
@@ -491,6 +492,7 @@ impl Coupled {
             b.movers.iter().enumerate().filter_map(move |(k, m)| {
                 let frame = match m {
                     MoverSpec::LinearVelocity(d) if !angular => &d.frame,
+                    MoverSpec::AlignPosition(d) if !angular => &d.frame,
                     MoverSpec::AngularVelocity(d) if angular => &d.frame,
                     MoverSpec::AlignOrientation(d) if angular => &d.frame,
                     _ => return None,
@@ -534,6 +536,7 @@ impl Coupled {
         }
         Self {
             targets: Vec::with_capacity(if angular { rows.len() } else { 0 }),
+            pushes: Vec::new(),
             rows,
             changes: vec![[0.; 3]; bodies.len()],
         }
@@ -633,10 +636,11 @@ impl Coupled {
         }
         for row in &mut self.rows {
             let b = &bodies[row.body];
-            let MoverSpec::LinearVelocity(d) = &b.movers[row.mover] else {
-                unreachable!()
-            };
-            row.basis = d.frame.basis(&b.rot);
+            if let MoverSpec::LinearVelocity(d) = &b.movers[row.mover] {
+                row.basis = d.frame.basis(&b.rot);
+            } else {
+                row.basis = [0.; 9];
+            }
             row.impulse = [0.; 3];
         }
         // Jacobi updates use the same velocity snapshot for every drive.
@@ -647,6 +651,23 @@ impl Coupled {
             for row in &mut self.rows {
                 let i = row.body;
                 let b = &bodies[i];
+                if let MoverSpec::AlignPosition(d) = &b.movers[row.mover] {
+                    let sample = &mut readings[d.frame.slot].1;
+                    if let Some(mut push) = d.project(
+                        bodies, i, h, row.impulse, row.relaxation, Some(&mut row.basis),
+                    ) {
+                        // Report the total load, but apply only this iteration's
+                        // change, after every drive has sampled the same motion.
+                        push.measure(bodies, i, h, sample);
+                        push.update(&mut row.impulse);
+                        let inverse = 1. / b.mass + row.reaction.map_or(0., |j| 1. / bodies[j].mass);
+                        largest = largest.max(push.magnitude_squared() * inverse * inverse);
+                        self.pushes.push(push);
+                    } else {
+                        sample.record([0.; 3], [0.; 3], false);
+                    }
+                    continue;
+                }
                 let MoverSpec::LinearVelocity(d) = &b.movers[row.mover] else {
                     unreachable!()
                 };
@@ -682,6 +703,9 @@ impl Coupled {
                     }
                 }
             }
+            for push in self.pushes.drain(..) {
+                push.apply(bodies);
+            }
             for row in &self.rows {
                 for i in [Some(row.body), row.reaction].into_iter().flatten() {
                     let momentum = std::mem::take(&mut self.changes[i]);
@@ -696,7 +720,7 @@ impl Coupled {
         }
         for row in &self.rows {
             let MoverSpec::LinearVelocity(d) = &bodies[row.body].movers[row.mover] else {
-                unreachable!()
+                continue;
             };
             readings[d.frame.slot].1.record(
                 scale3(row.impulse, 1. / h),
@@ -750,6 +774,11 @@ pub(super) fn solve(
                     }
                     continue;
                 }
+                MoverSpec::AlignPosition(_) | MoverSpec::LinearVelocity(_)
+                    if pending.next_if(|row| (row.body, row.mover) == (i, k)).is_some() =>
+                {
+                    continue;
+                }
                 MoverSpec::AlignPosition(d) => {
                     let sample = &mut readings[d.frame.slot].1;
                     sample.record([0.; 3], [0.; 3], false);
@@ -759,7 +788,6 @@ pub(super) fn solve(
                     }
                     continue;
                 }
-                MoverSpec::LinearVelocity(_) if pending.next_if(|row| (row.body,row.mover)==(i,k)).is_some() => continue,
                 MoverSpec::LinearVelocity(d) => (d, false),
                 MoverSpec::AngularVelocity(d) => (d, true),
                 _ => continue,

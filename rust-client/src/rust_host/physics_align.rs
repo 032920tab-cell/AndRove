@@ -24,6 +24,15 @@ pub(super) struct Push {
 }
 
 impl Push {
+    pub(super) fn update(&mut self, previous: &mut [f64; 3]) {
+        let old = std::mem::replace(previous, self.impulse);
+        self.impulse = sub3(self.impulse, old);
+    }
+
+    pub(super) fn magnitude_squared(&self) -> f64 {
+        dot3(self.impulse, self.impulse)
+    }
+
     pub(super) fn measure(&self, bodies: &[SimulatedAssembly], i: usize, h: f64, sample: &mut loads::Sample) {
         let force = scale3(self.impulse, 1./h);
         let other = self.second.as_ref().and_then(ConstraintEndpoint::body);
@@ -115,6 +124,18 @@ impl Position {
     }
 
     pub(super) fn impulse(&self, bodies: &[SimulatedAssembly], i: usize, h: f64) -> Option<Push> {
+        self.project(bodies, i, h, [0.; 3], 1., None)
+    }
+
+    pub(super) fn project(
+        &self,
+        bodies: &[SimulatedAssembly],
+        i: usize,
+        h: f64,
+        previous: [f64; 3],
+        relaxation: f64,
+        effective_mass: Option<&mut [f64; 9]>,
+    ) -> Option<Push> {
         let j = self.frame.bound_body();
         if j == Some(i) {
             return None;
@@ -158,7 +179,8 @@ impl Position {
                         .map_or(0., |j| 1. / bodies[j].mass)),
             )
         } else {
-            let response = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]].map(|axis| {
+            let unit = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+            let response = || unit.map(|axis| {
                 let dv = first.point_delta(bodies, p, axis);
                 if let Some(other) = &second {
                     add3(dv, other.point_delta(bodies, q, axis))
@@ -166,8 +188,23 @@ impl Position {
                     dv
                 }
             });
-            geometry::assembly_inertia::solve(response, delta).ok()?
+            if let Some(matrix) = effective_mass {
+                // Rotations and lever arms are constant for the substep.
+                // Reuse the row's otherwise unused basis for the inverse.
+                if *matrix == [0.; 9] {
+                    let response = response();
+                    let mut inverse = [0.; 9];
+                    for (row, axis) in inverse.chunks_exact_mut(3).zip(unit) {
+                        row.copy_from_slice(&geometry::assembly_inertia::solve(response, axis).ok()?);
+                    }
+                    *matrix = inverse;
+                }
+                mul_mat_vec(matrix, delta)
+            } else {
+                geometry::assembly_inertia::solve(response(), delta).ok()?
+            }
         };
+        impulse = add3(previous, scale3(impulse, relaxation));
         if let Some((limits, relative)) = self.axes {
             let basis = match relative {
                 0 => rot,

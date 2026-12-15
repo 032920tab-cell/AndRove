@@ -5455,6 +5455,60 @@ fn cylinder_motor_slides_along_rail_and_spins_about_inclined_axis() {
 }
 
 #[test]
+fn align_position_shares_velocity_budget_and_preserves_offset_torque() {
+    run(r#"
+        for _,reverse in {false,true} do
+            p.CFrame = CFrame.new(0,50,0)
+            p.AssemblyLinearVelocity = Vector3.zero
+            p.AssemblyAngularVelocity = Vector3.zero
+            a.Position = v(0,1,0)
+            local function align()
+                local d = Instance.new("AlignPosition",p)
+                d.Mode = Enum.PositionAlignmentMode.OneAttachment
+                d.Attachment0 = a
+                d.Position = v(10,51,0)
+                d.MaxForce = 960
+                d.MaxVelocity = 1
+                return d
+            end
+            local d,m
+            if reverse then m,d = linear(),align() else d,m = align(),linear() end
+            m.VectorVelocity = Vector3.zero
+            step()
+            near(p.AssemblyLinearVelocity,Vector3.zero)
+            near(p.AssemblyAngularVelocity,v(0,0,-1))
+            near(d:GetDebugAppliedTorque(0),v(0,0,-320))
+            near(d:GetDebugAppliedForce(0),v(320,0,0))
+            near(m:GetDebugAppliedForce(0),v(-320,0,0))
+            d:Destroy()
+            m:Destroy()
+        end
+    "#);
+}
+
+#[test]
+fn align_position_reacts_to_velocity_drive_on_moving_target() {
+    run(r#"
+        local q,b = body(0)
+        local d = Instance.new("AlignPosition",p)
+        d.Attachment0,d.Attachment1 = a,b
+        d.ReactionForceEnabled = true
+        d.RigidityEnabled = true
+        local m = Instance.new("LinearVelocity",q)
+        m.Attachment0 = b
+        m.ForceLimitsEnabled = false
+        m.VectorVelocity = v(3,0,0)
+        step()
+        near(a.WorldPosition,b.WorldPosition)
+        near(p.AssemblyLinearVelocity,v(3,0,0))
+        near(q.AssemblyLinearVelocity,v(3,0,0))
+        near(d:GetDebugAppliedForce(0),v(1440,0,0))
+        near(d:GetDebugAppliedForce(1),v(-1440,0,0))
+        near(m:GetDebugAppliedForce(0),v(2880,0,0))
+    "#);
+}
+
+#[test]
 fn align_position_uses_attachment_torque_unless_centered() {
     run(r#"
         a.Position=v(0,1,0)
