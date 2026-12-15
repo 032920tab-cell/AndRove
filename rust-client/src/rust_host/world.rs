@@ -7158,6 +7158,7 @@ fn local_service_supported(class: &str) -> bool {
             | "MarketplaceService"
             | "CommerceService"
             | "ConfigService"
+            | "RecommendationService"
             | "BadgeService"
             | "GroupService"
             | "SocialService"
@@ -10174,6 +10175,11 @@ fn register_method_if_missing(ctx: &WorldRef, class: &'static str, name: &'stati
 }
 
 fn register_server_only_methods(ctx: &WorldRef) {
+    for name in ["GetRecommendationItemAsync", "RegisterItemAsync", "UpdateItemAsync"] {
+        register_method_if_missing(ctx, "RecommendationService", name, |_, _, _, _| {
+            Err(mlua::Error::runtime("This recommendation operation requires the game server"))
+        });
+    }
     for name in ["GetConfigAsync", "GetConfigForPlayerAsync", "SetTestingValue", "ClearTestingValue"] {
         register_method_if_missing(ctx, "ConfigService", name, |_, _, _, _| {
             Err(mlua::Error::runtime("ConfigService can only be accessed by the game server"))

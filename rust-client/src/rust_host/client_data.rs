@@ -138,6 +138,11 @@ pub trait Provider: 'static {
     ///
     /// Return only a record the active client may see. Keys are untrusted
     /// input, not requests to open a path, fetch a URL or identify an account.
+    /// `recommendations` uses local user ID and ConfigName; continuation
+    /// `recommendationPages` uses local user ID and opaque cursor. Supply
+    /// {UserId, UniverseId, ConfigName, data, nextPageCursor?} in ranked
+    /// order. Include TargetUserId for PlayerSpecific and BoostCustomTag
+    /// for a boosted ranking. Never return another user's private items.
     /// Group and badge topics use decimal keys. `groupInfo` and `badgeInfo`
     /// take the object ID; `groupRoles` takes a user ID and returns the
     /// groups/roles response (`data` array). If nextPageCursor is set,
@@ -336,6 +341,8 @@ pub(super) fn lookup(
         | "bundlesByAssetPages"
         | "recommendedBundles"
         | "recommendedAssets"
+        | "recommendations"
+        | "recommendationPages"
         | "recommendedBundlePages"
         | "recommendedAssetPages"
         | "headShapes"

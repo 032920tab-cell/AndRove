@@ -64,6 +64,68 @@ fn restricted_methods_are_callable_but_reject_client_requests() -> Result<()> {
 }
 
 #[test]
+fn recommendation_pages_follow_ranked_session_data_and_recheck_scope() -> Result<()> {
+    let (lua, w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    let game = w.borrow().nodes.first_live_id_of_class("DataModel").unwrap();
+    world::set_engine_property(&w, &game, "GameId", json!(12), None)?;
+    world::set_engine_property(&w, "player", "UserId", json!(7), None)?;
+    w.borrow_mut().snapshot["client_api"] = json!({
+        "recommendations":{"7":{"MaximizeEngagement":{
+            "UniverseId":12,"UserId":7,"data":[
+                {"ItemId":"B","ReferenceId":"b","TracingId":"t","Internal":"drop",
+                 "Creator":{"CreatorId":23,"CreatorType":"User"},"CustomTags":["race"],
+                 "Attributes":[{"AssetId":42,"Text":"test","Hidden":true}]},
+                {"ItemId":"A","ReferenceId":"a","TracingId":"u"}
+            ],"nextPageCursor":"tail"
+        }}},"recommendationPages":{"7":{"tail":{"UniverseId":12,"UserId":8,
+            "ConfigName":"MaximizeEngagement","data":[]}}}
+    });
+    lua.load(r#"
+        rec=game:GetService("RecommendationService")
+        query={ConfigName="MaximizeEngagement",LocationId="Lobby",PageSize=1}
+        task.spawn(function() pages=rec:GenerateItemListAsync(query) end)
+        assert(pages==nil)
+        query.PageSize=2
+    "#).exec()?;
+    tick(&lua,&s);
+    lua.load(r#"
+        assert(pages:IsA("RecommendationPages") and pages:IsA("Pages") and not pages.IsFinished)
+        local rows=pages:GetCurrentPage()
+        assert(#rows==1 and rows[1].ItemId=="B" and not rows[1].Internal)
+        assert(rows[1].Creator.CreatorType==Enum.CreatorType.User and rows[1].Attributes[1].Hidden==nil)
+        rows[1].Attributes[1].Text="changed"
+        assert(pages:GetCurrentPage()[1].Attributes[1].Text=="test")
+        pages:AdvanceToNextPageAsync()
+        assert(pages:GetCurrentPage()[1].ItemId=="A")
+        assert(not pcall(pages.AdvanceToNextPageAsync,pages))
+        assert(pages:GetCurrentPage()[1].ItemId=="A" and not pages.IsFinished)
+        rec:LogActionEvent(Enum.RecommendationActionType.Play,"B","t",{Weight=2,Internal="drop"})
+        rec:LogImpressionEvent(Enum.RecommendationImpressionType.View,"B","t",{Duration=3})
+        rec:LogPreferenceEvent(Enum.RecommendationPreferenceType.AddFollow,Enum.RecommendationPreferenceTargetType.User,"23")
+        assert(not pcall(rec.RemoveItemAsync,rec,"B"))
+        assert(not pcall(rec.GetRecommendationItemAsync,rec,"B"))
+        query.LocationId="Other"
+        assert(not pcall(rec.GenerateItemListAsync,rec,query))
+    "#).exec()?;
+    {
+        let w = w.borrow();
+        let events = w.effects["client_analytics"].as_array().unwrap();
+        assert_eq!(events.len(),3);
+        assert_eq!(events[0]["Type"],"Play");
+        assert_eq!(events[0]["Weight"].as_f64(),Some(2.));
+        assert!(events[0].get("Internal").is_none());
+    }
+    w.borrow_mut().snapshot["client_api"]["recommendationPages"]["7"]["tail"] = json!({
+        "UniverseId":12,"UserId":7,"ConfigName":"MaximizeEngagement",
+        "data":[{"ItemId":"C","ReferenceId":"c","TracingId":"v"}]
+    });
+    lua.load("pages:AdvanceToNextPageAsync(); assert(pages.IsFinished and pages:GetCurrentPage()[1].ItemId=='C')").exec()?;
+    world::set_engine_property(&w, "player", "UserId", json!(8), None)?;
+    lua.load("assert(not pcall(pages.GetCurrentPage,pages))").exec()
+}
+
+#[test]
 fn inventory_and_outfit_pages_resolve_only_authorized_local_references() -> Result<()> {
     let (lua, w) = setup()?;
     world::set_engine_property(&w, "player", "UserId", json!(19), None)?;

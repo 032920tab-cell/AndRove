@@ -228,6 +228,15 @@ pub(super) fn watch_generator(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<()>
 
 pub(super) fn install(ctx: &WorldRef) {
     commerce::install(ctx);
+    const RECS: &str = include_str!("recommendations.luau");
+    local_methods(ctx, "Rove.Recommendations", RECS, &[
+        ("RecommendationService", &["LogActionEvent", "LogImpressionEvent", "LogPreferenceEvent"]),
+    ]);
+    for name in ["GenerateItemListAsync", "RemoveItemAsync"] {
+        world::register_class_keyed_getter(ctx, "RecommendationService", name, |lua, ctx, _, key| {
+            yielding(lua, ctx, "RecommendationService", key, library(lua, ctx, "Rove.Recommendations", RECS)?)
+        });
+    }
     super::lifecycle::script_coverage::install(ctx);
     // No AssetManagement provider on this client. Reject before interpreting
     // any input. Never treat a session-protected value as an ordinary asset id.
