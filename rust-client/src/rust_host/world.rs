@@ -591,7 +591,14 @@ impl World {
         self.order_epoch = self.order_epoch.wrapping_add(1);
         gone.len()
     }
-    fn record_order(&mut self, id: &str) {
+    pub(super) fn forget_unreferenced_paths(&mut self, ids: &[String]) {
+        for id in ids {
+            self.nodes.destroy_by_script(id);
+        }
+        self.forget_destroyed(ids);
+    }
+
+    pub(super) fn record_order(&mut self, id: &str) {
         self.node_order
             .push(self.nodes.shared_id(id).unwrap_or_else(|| Arc::from(id)));
     }
@@ -5713,6 +5720,8 @@ fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str) {
     let _ = super::bindables::cleanup_instance(lua, ctx, id);
     if ctx.borrow().nodes.class_name(id) == Some("RemoteFunction") {
         let _ = super::remotes::cleanup_instance(lua, ctx, id);
+    } else if ctx.borrow().nodes.class_name(id) == Some("Path") {
+        super::pathfinding::forget(lua, ctx, id);
     }
     let _ = super::signals::cleanup_instance(lua, ctx, id);
 }

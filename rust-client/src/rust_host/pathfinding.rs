@@ -150,6 +150,35 @@ struct PathRegistryState {
 
 type PathRegistry = Rc<RefCell<PathRegistryState>>;
 
+// Count per-route buffers, not shared registry slots or temporary search grids.
+pub(super) fn storage_bytes(lua: &Lua, ctx: &WorldRef) -> usize {
+    use std::mem::size_of;
+    let Some(reg) = lua.app_data_ref::<PathRegistry>() else { return 0 };
+    let Ok(state) = reg.try_borrow() else { return 0 };
+    state.paths.iter().filter(|((owner, _), route)| {
+        *owner == world_key(ctx) && std::ptr::eq(route.world.as_ptr(), Rc::as_ptr(ctx))
+    }).map(|(_, route)| {
+        let costs = &route.params.costs;
+        costs.capacity() * size_of::<(String, f64)>()
+            + costs.keys().map(String::capacity).sum::<usize>()
+            + route.waypoints.capacity() * size_of::<ComputedWaypoint>()
+            + route.waypoints.iter().map(|p| p.label.capacity()).sum::<usize>()
+            + route.occluded.capacity() * size_of::<monitor::Block>()
+    }).sum()
+}
+
+pub(super) fn forget(lua: &Lua, ctx: &WorldRef, id: &str) {
+    let Some(reg) = lua.app_data_ref::<PathRegistry>() else { return };
+    let mut state = reg.borrow_mut();
+    state.paths.remove(&(world_key(ctx), id.to_owned()));
+    if state.paths.is_empty() {
+        state.monitor = monitor::Monitor::default();
+        if state.paths.capacity() > 16 {
+            state.paths.shrink_to_fit();
+        }
+    }
+}
+
 fn err(message: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(message.into())
 }
@@ -267,7 +296,6 @@ fn parse_agent_parameters(value: Option<Value>) -> mlua::Result<AgentParameters>
 
 fn prune_paths(lua: &Lua, ctx: &WorldRef, reg: &PathRegistry) -> mlua::Result<()> {
     let wkey = world_key(ctx);
-    let mut dead_world_ids = Vec::new();
     {
         let mut state = reg.borrow_mut();
         let world_borrow = ctx.borrow();
@@ -278,24 +306,8 @@ fn prune_paths(lua: &Lua, ctx: &WorldRef, reg: &PathRegistry) -> mlua::Result<()
             if *owner != wkey || !Rc::ptr_eq(&world_rc, ctx) {
                 return true;
             }
-            if !world_borrow.nodes.is_live(id) {
-                dead_world_ids.push(id.clone());
-                return false;
-            }
-            true
+            world_borrow.nodes.is_live(id)
         });
-    }
-    if !dead_world_ids.is_empty() {
-        let mut world_borrow = ctx.borrow_mut();
-        for id in dead_world_ids {
-            if world_borrow
-                .nodes
-                .peek(&id)
-                .is_some_and(|n| n.destroyed && n.parent.is_none())
-            {
-                world_borrow.nodes.remove(&id);
-            }
-        }
     }
 
     let world_count = reg
@@ -326,17 +338,17 @@ fn prune_paths(lua: &Lua, ctx: &WorldRef, reg: &PathRegistry) -> mlua::Result<()
                 || signals::has_listeners(lua, ctx, &id, "Unblocked")?
                 || signals::has_listeners(lua, ctx, &id, "Changed")?
                 || signals::has_listeners(lua, ctx, &id, "property:Status")?;
-            if !has_listeners {
+            if !has_listeners && ctx.borrow().live_children(&id).is_empty() {
                 removable.push(id);
             }
         }
         if !removable.is_empty() {
             let mut state = reg.borrow_mut();
             let mut world_borrow = ctx.borrow_mut();
-            for id in removable {
+            for id in &removable {
                 state.paths.remove(&(wkey, id.clone()));
-                world_borrow.nodes.remove(&id);
             }
+            world_borrow.forget_unreferenced_paths(&removable);
             if state.paths.capacity() > state.paths.len().saturating_mul(2).max(16) {
                 state.paths.shrink_to_fit();
             }
@@ -394,7 +406,11 @@ fn create_path_instance(
         }
         .pack(),
     };
-    ctx.borrow_mut().nodes.insert(id.clone(), node);
+    {
+        let mut world = ctx.borrow_mut();
+        world.nodes.insert(id.clone(), node);
+        world.record_order(&id);
+    }
     reg.borrow_mut().paths.insert(
         (wkey, id.clone()),
         PathRecord {

@@ -663,6 +663,8 @@ fn stats_memory_for_tag(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) ->
         Some("LuaHeap") => lua.used_memory().saturating_add(super::actors::memory_used(lua)),
         Some("Instances") => ctx.borrow().nodes.record_bytes(),
         Some("Signals") => super::signals::storage_bytes(lua),
+        Some("TerrainVoxels") => super::geometry::terrain_voxels::storage_bytes(ctx),
+        Some("Navigation") => super::pathfinding::storage_bytes(lua, ctx),
         Some("BaseParts") => super::frame_phases::local_physics::storage_bytes(lua, ctx).0,
         Some("PhysicsCollision") => super::frame_phases::local_physics::storage_bytes(lua, ctx).1,
         _ => 0,

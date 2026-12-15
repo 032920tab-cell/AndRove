@@ -5961,6 +5961,21 @@ pub(crate) mod terrain_voxels {
             RefCell::new(HashMap::new());
     }
 
+    // Sparse edits only. Received geometry is backed by scene properties.
+    pub(crate) fn storage_bytes(ctx: &WorldRef) -> usize {
+        TERRAIN_STORE.with(|store| {
+            let guard = store.borrow();
+            let Some(entry) = guard.get(&(Rc::as_ptr(ctx) as usize)) else { return 0 };
+            if entry.uid != ctx.borrow().uid || !std::ptr::eq(entry.world.as_ptr(), Rc::as_ptr(ctx)) {
+                return 0;
+            }
+            entry.grids.capacity() * std::mem::size_of::<(String, TerrainGrid)>()
+                + entry.grids.iter().map(|(id, grid)| {
+                    id.capacity() + grid.cells.capacity() * std::mem::size_of::<([i32; 3], Voxel)>()
+                }).sum::<usize>()
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn debug_store_world_count() -> usize {
         TERRAIN_STORE.with(|store| store.borrow().len())

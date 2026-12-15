@@ -563,6 +563,7 @@ fn material_costs_and_unreferenced_path_pruning_stay_bounded() -> mlua::Result<(
         .ids()
         .filter(|id| id.starts_with("__path_"))
         .count();
+    assert_eq!(world.borrow().header_order().filter(|id| id.starts_with("__path_")).count(), path_nodes);
     assert!(
         path_nodes < 64,
         "expected unreferenced Path nodes to be pruned, found {path_nodes}"

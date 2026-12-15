@@ -13712,6 +13712,33 @@ mod tests {
     }
 
     #[test]
+    fn terrain_navigation_memory_tracks_edits_routes_and_destruction() {
+        let (lua, _ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            local stats = game:GetService("Stats")
+            local function mb(tag) return stats:GetMemoryUsageMbForTag(tag) end
+            local terrain, nav = mb("TerrainVoxels"), mb("Navigation")
+            local t = workspace.Terrain
+            t:FillBlock(CFrame.new(0,20,0), Vector3.new(32,8,32), Enum.Material.Rock)
+            assert(mb("TerrainVoxels") > terrain and mb("Navigation") == nav)
+            t:Clear()
+            assert(mb("TerrainVoxels") == terrain)
+            local service = game:GetService("PathfindingService")
+            local path = service:CreatePath({Costs={Grass=3}})
+            local costs = mb("Navigation")
+            assert(costs > nav)
+            path:ComputeAsync(Vector3.new(0,2,0), Vector3.new(80,2,0))
+            assert(#path:GetWaypoints() > 1 and mb("Navigation") > costs)
+            local folder = Instance.new("Folder")
+            path.Parent = folder
+            assert(folder:FindFirstChild("Path") == path and #folder:GetChildren() == 1)
+            folder:Destroy()
+            assert(path.Parent == nil)
+            assert(mb("Navigation") == nav)
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn falling_parts_land_on_sparse_terrain_fill_block_and_drop_when_cleared() {
         let (lua, ctx, sched) = setup_world(vec![]);
         lua.load(
