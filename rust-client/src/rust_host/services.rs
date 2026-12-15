@@ -4054,33 +4054,47 @@ pub(super) fn user_profiles(
             .or_else(|| world.nodes.first_live_id_of_class("Players"))
     };
     let (known, missing) = super::client_data::resolve_profiles(lua, ctx, requested.iter().copied(), players_service.as_deref());
-    let ids = requested.iter().copied().filter(|id| missing.contains(id) && *id < 1 << 53).collect();
-    Ok((ids, Rc::new(move |lua, data| profile_rows(lua, &requested, &known, data))))
+    // A stable request key lets callers share a batch even in different orders.
+    let mut ids: Vec<_> = missing.into_iter().filter(|id| *id < 1 << 53).collect();
+    ids.sort_unstable();
+    let world = Rc::downgrade(ctx);
+    let revision = Rc::downgrade(&ctx.borrow().snapshot.profile_index);
+    Ok((ids, Rc::new(move |lua, data| {
+        let ctx = world.upgrade().ok_or_else(|| mlua::Error::runtime("world released"))?;
+        if !Weak::ptr_eq(&revision, &Rc::downgrade(&ctx.borrow().snapshot.profile_index)) {
+            let (current, missing) = super::client_data::resolve_profiles(
+                lua, &ctx, requested.iter().copied(), players_service.as_deref(),
+            );
+            return profile_rows(lua, &requested, &current, data, Some(&missing));
+        }
+        profile_rows(lua, &requested, &known, data, None)
+    })))
 }
 
-fn profile_rows(lua: &Lua, requested: &[i64], known: &HashMap<i64, super::client_data::UserInfo>, data: &Json) -> mlua::Result<MultiValue> {
-    let mut public = HashMap::new();
-    for row in data.as_array().into_iter().flatten() {
-        let Some(id) = row["id"].as_i64() else { continue };
-        let Some(name) = row["name"].as_str().filter(|s| !s.is_empty() && s.len() <= 64) else { continue };
-        let display = row["displayName"].as_str().filter(|s| !s.is_empty() && s.len() <= 256).unwrap_or(name);
-        public.entry(id).or_insert_with(|| super::client_data::UserInfo {
-            username: name.to_owned(), display: display.to_owned(),
-            verified: row["hasVerifiedBadge"].as_bool().unwrap_or(false),
-        });
-    }
+fn profile_rows(
+    lua: &Lua, requested: &[i64], known: &HashMap<i64, super::client_data::UserInfo>,
+    data: &Json, missing: Option<&HashSet<i64>>,
+) -> mlua::Result<MultiValue> {
+    let public = data.as_array().map_or(&[][..], Vec::as_slice);
     let result = lua.create_table()?;
     let mut out_idx = 0usize;
     for &uid in requested {
-        if let Some(profile) = known.get(&uid).or_else(|| public.get(&uid)) {
-            out_idx += 1;
-            let entry = lua.create_table_with_capacity(0, 4)?;
-            entry.raw_set("Id", uid)?;
-            entry.raw_set("Username", profile.username.as_str())?;
-            entry.raw_set("DisplayName", profile.display.as_str())?;
-            entry.raw_set("HasVerifiedBadge", profile.verified)?;
-            result.raw_set(out_idx, entry)?;
-        }
+        let (name, display, verified) = if let Some(profile) = known.get(&uid) {
+            (profile.username.as_str(), profile.display.as_str(), profile.verified)
+        } else {
+            if missing.is_some_and(|ids| !ids.contains(&uid)) { continue; }
+            let Ok(i) = public.binary_search_by_key(&uid, |row| row["id"].as_i64().unwrap_or(0)) else { continue };
+            let row = &public[i];
+            let Some(name) = row["name"].as_str() else { continue };
+            (name, row["displayName"].as_str().unwrap_or(name), row["hasVerifiedBadge"] == true)
+        };
+        out_idx += 1;
+        let entry = lua.create_table_with_capacity(0, 4)?;
+        entry.raw_set("Id", uid)?;
+        entry.raw_set("Username", name)?;
+        entry.raw_set("DisplayName", display)?;
+        entry.raw_set("HasVerifiedBadge", verified)?;
+        result.raw_set(out_idx, entry)?;
     }
     Ok(MultiValue::from_vec(vec![Value::Table(result)]))
 }

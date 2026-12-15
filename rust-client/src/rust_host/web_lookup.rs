@@ -97,8 +97,21 @@ fn fetch_request(fetch: &dyn Fetch, request: &Request) -> Result<Json, String> {
         let Some(batch) = response.get_mut("data").and_then(Json::as_array_mut) else {
             return Err("Invalid user information reply".into());
         };
-        rows.extend(batch.drain(..).filter(|row| row["id"].as_i64().is_some_and(|id| chunk.contains(&id))));
+        // Keep only public scalar fields in the shared cache. Reject
+        // conflicting identities and never accept an ID from another chunk.
+        for row in batch.drain(..) {
+            let Some(id) = row["id"].as_i64() else { continue };
+            if chunk.binary_search(&id).is_err()
+                || ["Id","UserId","userId"].iter().any(|k| row.get(*k).is_some_and(|v| v.as_i64() != Some(id)))
+            { continue; }
+            let Some(name) = row["name"].as_str().filter(|s| !s.is_empty() && s.len() <= 64) else { continue };
+            let display = row["displayName"].as_str().filter(|s| !s.is_empty() && s.len() <= 256).unwrap_or(name);
+            rows.push(serde_json::json!({"id":id,"name":name,"displayName":display,
+                "hasVerifiedBadge":row["hasVerifiedBadge"] == true}));
+        }
     }
+    rows.sort_by_key(|row| row["id"].as_i64());
+    rows.dedup_by_key(|row| row["id"].as_i64());
     Ok(Json::Array(rows))
 }
 

@@ -427,6 +427,44 @@ fn recorder_capture_and_media_pin_contracts() -> Result<()> {
 }
 
 #[test]
+fn pending_profile_batch_obeys_new_host_masks_and_omits_absent_rows() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::{Arc, Mutex, mpsc};
+    struct Delayed(Mutex<mpsc::Receiver<()>>);
+    impl Fetch for Delayed {
+        fn fetch(&self, _: &Request) -> std::result::Result<serde_json::Value, String> {
+            self.0.lock().unwrap().recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            Ok(json!({"data":[{"id":11,"name":"Hidden"},{"id":12,"name":"Old"},
+                {"id":13,"name":"Public","hasVerifiedBadge":true},{"id":14,"UserId":15,"name":"Mismatch"}]}))
+        }
+    }
+    let (lua,w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    let (release, wait) = mpsc::channel();
+    set_fetch(&lua,Arc::new(Delayed(Mutex::new(wait))));
+    lua.load(r#"
+        task.spawn(function()
+            pendingRows=game:GetService("UserService"):GetUserInfosByUserIdsAsync({11,12,13,14})
+        end)
+    "#).exec()?;
+    tick(&lua,&s);
+    w.borrow_mut().snapshot.patch_client_data(serde_json::Map::from_iter([
+        ("userInfo".into(),json!({"11":null,"12":{"Username":"Updated"}}))
+    ]));
+    release.send(()).unwrap();
+    for _ in 0..400 {
+        tick(&lua,&s);
+        if lua.load("return pendingRows~=nil").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load(r#"
+        assert(#pendingRows==2,tostring(#pendingRows))
+        assert(pendingRows[1].Id==12 and pendingRows[1].Username=="Updated")
+        assert(pendingRows[2].Id==13 and pendingRows[2].HasVerifiedBadge)
+    "#).exec()
+}
+
+#[test]
 fn public_user_batches_merge_only_requested_unmasked_profiles() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::{Arc, Mutex};
@@ -454,12 +492,12 @@ fn public_user_batches_merge_only_requested_unmasked_profiles() -> Result<()> {
     lua.load(r#"
         done=0
         for i=1,2 do task.spawn(function()
-            local ids={101,8,9,101,0}
+            local ids={if i==1 then 101 else 201,8,9,101,0}
             for j=102,201 do table.insert(ids,j) end
             local rows=game:GetService("UserService"):GetUserInfosByUserIdsAsync(ids)
             assert(#rows==102,tostring(#rows))
-            assert(rows[1].Username=="User101" and rows[1].HasVerifiedBadge and rows[1].private==nil)
-            assert(rows[2].Username=="Host" and rows[102].Id==201 and rows[102].DisplayName=="Sky")
+            assert(rows[1].Username=="User"..ids[1] and rows[1].HasVerifiedBadge and rows[1].private==nil)
+            assert(rows[2].Username=="Host" and rows[102].Id==202-i and rows[102].DisplayName=="Sky")
             rows[1].Username="Changed"
             done+=1
         end) end

@@ -717,6 +717,7 @@ impl Runtime {
             let mut w = world.borrow_mut();
             w.note_snapshot_write();
             w.snapshot.invalidate_media();
+            w.snapshot.profile_index = std::rc::Rc::default();
             drop(w);
             notify_properties(lua, world, before)
         })?
