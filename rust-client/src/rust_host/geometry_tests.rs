@@ -1474,16 +1474,43 @@ fn terrain_partial_shapes_keep_uncovered_layers_from_host_and_local_edits() -> m
         check(0,m.Sand,.5,.5)
         t:FillBlock(CFrame.new(-2,3,2),v(4,2,4),m.Water)
         check(-4,m.Rock,.5,.5)
-        -- The four-by-four sample centers fit inside this radius without
-        -- touching any sample of the neighboring cell.
-        t:FillCylinder(CFrame.new(-2,3,2),2,2.2,m.Air)
-        check(-4,m.Rock,.5,0)
+        t:FillCylinder(CFrame.new(-2,3,2),2,2,m.Air)
+        check(-4,m.Rock,.5,.5-math.pi/8)
         t:FillBall(v(2,3,2),1,m.Air)
-        check(0,m.Sand,.5,.375)
+        local gap=math.pi/48
+        check(0,m.Sand,.5,.5-gap)
         t:FillWedge(CFrame.new(2,3,2),v(4,2,4),m.Water)
-        -- The lower row of the wedge covers 3/4 of its layer; the
-        -- upper row adds water to 1/4 of the remaining half-stud gap.
-        check(0,m.Sand,.5,.40625)
+        -- Only the triangular tip above the remaining water adds volume.
+        check(0,m.Sand,.5,.5-gap+gap*gap)
+    "#).exec()
+}
+
+#[test]
+fn terrain_thin_rotated_brushes_and_split_ball_conserve_volume() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local t,m,v=workspace.Terrain,Enum.Material,Vector3.new
+        local p=v(2,2,2)
+        local cf=CFrame.new(p)*CFrame.Angles(.4,.7,.3)
+        local region=Region3.new(Vector3.zero,v(4,4,4))
+        local function check(volume)
+            local _,o=t:ReadVoxels(region,4)
+            assert(math.abs(o[1][1][1]-volume/64)<.0021,tostring(o[1][1][1]))
+            t:Clear()
+        end
+        t:FillBall(p,.6,m.Rock)
+        check(4*math.pi*.6^3/3)
+        t:FillCylinder(cf,2,.4,m.Rock)
+        check(2*math.pi*.4^2)
+        t:FillBlock(cf,v(2,.2,2),m.Rock)
+        check(.8)
+        t:FillWedge(cf,v(2,.2,2),m.Rock)
+        check(.4)
+        t:FillBall(Vector3.zero,.75,m.Rock)
+        local _,o=t:ReadVoxels(Region3.new(v(-4,-4,-4),v(4,4,4)),4)
+        for x=1,2 do for y=1,2 do for z=1,2 do
+            assert(math.abs(o[x][y][z]-math.pi*.75^3/384)<.0021,tostring(o[x][y][z]))
+        end end end
     "#).exec()
 }
 
@@ -1695,6 +1722,9 @@ fn terrain_full_grid_rejects_growth_but_allows_in_place_voxel_swaps() -> mlua::R
             function() t:FillBlock(cf,v(8,4,4),m.Rock) end,
             function() t:FillWedge(cf,v(8,4,4),m.Rock) end,
             function() t:FillCylinder(cf,4,2,m.Rock) end,
+            -- The disk extends only .1 studs into the next cell, missing
+            -- all the old sample points but covering one occupancy unit.
+            function() t:FillCylinder(CFrame.new(255,2,2),4,1.1,m.Rock) end,
             function() t:FillBall(cf.Position,2,m.Rock) end,
         } do
             local ok,msg=pcall(fill)
@@ -1703,7 +1733,7 @@ fn terrain_full_grid_rejects_growth_but_allows_in_place_voxel_swaps() -> mlua::R
             assert(after[1][1][1]==m.Grass and after[2][1][1]==m.Air,"partial fill")
         end
         -- A bounding box crossing the limit is legal if no new voxel is occupied.
-        t:FillCylinder(CFrame.new(255,2,2),4,1.1,m.Rock)
+        t:FillCylinder(CFrame.new(255,2,2)*CFrame.Angles(0,.785,0),4,.9,m.Rock)
         assert(t:ReadVoxels(overflow,4)[1][1][1]==m.Rock)
         t:FillBlock(CFrame.new(254,2,2),v(4,4,4),m.Grass)
         t:FillBlock(CFrame.new(2,2,2),v(4,4,4),m.Air)

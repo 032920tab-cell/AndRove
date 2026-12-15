@@ -7077,24 +7077,23 @@ pub(crate) mod terrain_voxels {
         Ok(Some((lo, hi)))
     }
 
-    const SUB_OFFSETS: [f64; 4] = [0.5, 1.5, 2.5, 3.5];
-
     #[derive(Clone, Copy)]
     enum Coverage {
         Full,
         Slab { bottom: f64, top: f64, area: f64 },
-        Samples([u8; 4]),
+        Shape { brush: water::Brush, fraction: f64 },
     }
 
     impl Coverage {
         // Fraction of the voxel covered between two heights in cell-local studs.
-        fn between(self, lo: f64, hi: f64) -> f64 {
+        fn between(&self, lo: f64, hi: f64) -> f64 {
+            if hi <= lo { return 0.; }
             let overlap = |a: f64, b: f64| (hi.min(b) - lo.max(a)).max(0.);
-            match self {
+            match *self {
                 Self::Full => (hi-lo)/CELL_SIZE,
                 Self::Slab {bottom,top,area} => overlap(bottom,top)*area/64.,
-                Self::Samples(rows) => rows.into_iter().enumerate()
-                    .map(|(i,n)| overlap(i as f64,i as f64+1.)*f64::from(n)/64.).sum(),
+                Self::Shape { fraction, .. } if lo == 0. && hi == CELL_SIZE => fraction,
+                Self::Shape { brush, .. } => brush.between(lo,hi),
             }
         }
 
@@ -7240,6 +7239,45 @@ pub(crate) mod terrain_voxels {
         Ok(())
     }
 
+    fn fill_shape(
+        ctx: &WorldRef, id: &str, mat: i32, shape: u8,
+        center: [f64; 3], rotation: [f64; 9], half: [f64; 3],
+    ) -> mlua::Result<MultiValue> {
+        let aligned = rotation == IDENTITY_ROT;
+        let ext = obb_world_extents(&rotation, half, aligned);
+        let min = sub3(center, ext);
+        let max = add3(center, ext);
+        let Some((lo, hi)) = checked_scan_bounds(min, max)? else {
+            return Ok(MultiValue::new());
+        };
+        fill_checked(ctx, id, mat, lo, hi, |emit| {
+            for x in lo[0]..=hi[0] {
+                for y in lo[1]..=hi[1] {
+                    for z in lo[2]..=hi[2] {
+                        let cell = [x, y, z];
+                        let low = cell.map(|i| f64::from(i) * CELL_SIZE);
+                        let coverage = if shape == 1 && aligned {
+                            let span = |i: usize| (max[i].min(low[i]+CELL_SIZE)-min[i].max(low[i])).max(0.);
+                            Coverage::Slab {
+                                bottom: min[1]-low[1], top: max[1]-low[1],
+                                area: span(0)*span(2),
+                            }
+                        } else {
+                            let brush = water::Brush::new(shape, sub3(center, low), &rotation, half);
+                            Coverage::Shape { brush, fraction: brush.between(0., CELL_SIZE) }
+                        };
+                        let occ = (coverage.between(0., CELL_SIZE)*255.).round() as u8;
+                        if occ != 0 {
+                            emit(cell, occ, coverage)?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(MultiValue::new())
+    }
+
     fn fill_block(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
         ensure_terrain_receiver(ctx, id)?;
         if args.len() != 3 {
@@ -7255,99 +7293,7 @@ pub(crate) mod terrain_voxels {
         if size.iter().any(|&v| v == 0.0) {
             return Ok(MultiValue::new());
         }
-        let is_id = cf.rotation == IDENTITY_ROT;
-        let half = [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5];
-        let ext = obb_world_extents(&cf.rotation, half, is_id);
-        let world_min = [
-            cf.position[0] - ext[0],
-            cf.position[1] - ext[1],
-            cf.position[2] - ext[2],
-        ];
-        let world_max = [
-            cf.position[0] + ext[0],
-            cf.position[1] + ext[1],
-            cf.position[2] + ext[2],
-        ];
-        let Some((lo, hi)) = checked_scan_bounds(world_min, world_max)? else {
-            return Ok(MultiValue::new());
-        };
-        let obb_axes = axes(&cf);
-        let id_axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        let shrunk_half = [
-            (half[0] - 1e-7).max(0.0),
-            (half[1] - 1e-7).max(0.0),
-            (half[2] - 1e-7).max(0.0),
-        ];
-
-        fill_checked(ctx, id, mat, lo, hi, |emit| {
-            for cx in lo[0]..=hi[0] {
-                let x0 = cx as f64 * CELL_SIZE;
-                for cy in lo[1]..=hi[1] {
-                    let y0 = cy as f64 * CELL_SIZE;
-                    for cz in lo[2]..=hi[2] {
-                        let z0 = cz as f64 * CELL_SIZE;
-                        let mut rows=[0u8;4];
-                        let coverage;
-                        let occ = if is_id {
-                            let ox = (world_max[0].min(x0 + CELL_SIZE) - world_min[0].max(x0)).max(0.0);
-                            let oy = (world_max[1].min(y0 + CELL_SIZE) - world_min[1].max(y0)).max(0.0);
-                            let oz = (world_max[2].min(z0 + CELL_SIZE) - world_min[2].max(z0)).max(0.0);
-                            let frac = (ox * oy * oz) / 64.0;
-                            coverage=Coverage::Slab{bottom:world_min[1]-y0,top:world_max[1]-y0,area:ox*oz};
-                            if frac <= 1e-9 {
-                                continue;
-                            }
-                            (frac * 255.0).round().clamp(1.0, 255.0) as u8
-                        } else {
-                            let cell_center = [x0 + HALF_CELL, y0 + HALF_CELL, z0 + HALF_CELL];
-                            if !boxes_overlap_with_axes(
-                                cf.position,
-                                obb_axes,
-                                shrunk_half,
-                                cell_center,
-                                id_axes,
-                                [HALF_CELL; 3],
-                            ) {
-                                continue;
-                            }
-                            let mut hits = 0u32;
-                            for sx in SUB_OFFSETS {
-                                for sy in SUB_OFFSETS {
-                                    for sz in SUB_OFFSETS {
-                                        let d = [
-                                            x0 + sx - cf.position[0],
-                                            y0 + sy - cf.position[1],
-                                            z0 + sz - cf.position[2],
-                                        ];
-                                        let loc = mul_t(cf.rotation, d);
-                                        if loc[0].abs() <= half[0] + 1e-9
-                                            && loc[1].abs() <= half[1] + 1e-9
-                                            && loc[2].abs() <= half[2] + 1e-9
-                                        {
-                                            hits += 1;
-                                            rows[sy as usize]+=1;
-                                        }
-                                    }
-                                }
-                            }
-                            coverage=Coverage::Samples(rows);
-                            if hits == 0 {
-                                let approx = (size[0].min(CELL_SIZE)
-                                    * size[1].min(CELL_SIZE)
-                                    * size[2].min(CELL_SIZE))
-                                    / 64.0;
-                                (approx * 255.0).ceil().clamp(1.0, 255.0) as u8
-                            } else {
-                                ((hits as f64 / 64.0) * 255.0).round().clamp(1.0, 255.0) as u8
-                            }
-                        };
-                        emit([cx, cy, cz], occ,coverage)?;
-                    }
-                }
-            }
-            Ok(())
-        })?;
-        Ok(MultiValue::new())
+        fill_shape(ctx, id, mat, 1, cf.position, orthonormal_rotation(cf.rotation), size.map(|s| s * 0.5))
     }
 
     fn fill_ball(_lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
@@ -7365,66 +7311,7 @@ pub(crate) mod terrain_voxels {
         if radius == 0.0 {
             return Ok(MultiValue::new());
         }
-        let world_min = [center[0] - radius, center[1] - radius, center[2] - radius];
-        let world_max = [center[0] + radius, center[1] + radius, center[2] + radius];
-        let Some((lo, hi)) = checked_scan_bounds(world_min, world_max)? else {
-            return Ok(MultiValue::new());
-        };
-        let r_sq = radius * radius;
-        fill_checked(ctx, id, mat, lo, hi, |emit| {
-            for cx in lo[0]..=hi[0] {
-                let x0 = cx as f64 * CELL_SIZE;
-                let x1 = x0 + CELL_SIZE;
-                let dx_min = (center[0] - center[0].clamp(x0, x1)).powi(2);
-                let dx_max = (center[0] - x0).abs().max((center[0] - x1).abs()).powi(2);
-                for cy in lo[1]..=hi[1] {
-                    let y0 = cy as f64 * CELL_SIZE;
-                    let y1 = y0 + CELL_SIZE;
-                    let dy_min = (center[1] - center[1].clamp(y0, y1)).powi(2);
-                    if dx_min + dy_min >= r_sq - 1e-9 {
-                        continue;
-                    }
-                    let dy_max = (center[1] - y0).abs().max((center[1] - y1).abs()).powi(2);
-                    for cz in lo[2]..=hi[2] {
-                        let z0 = cz as f64 * CELL_SIZE;
-                        let z1 = z0 + CELL_SIZE;
-                        let dz_min = (center[2] - center[2].clamp(z0, z1)).powi(2);
-                        if dx_min + dy_min + dz_min >= r_sq - 1e-9 {
-                            continue;
-                        }
-                        let dz_max = (center[2] - z0).abs().max((center[2] - z1).abs()).powi(2);
-                        let mut rows=[0u8;4];
-                        let occ = if dx_max + dy_max + dz_max <= r_sq {
-                            255
-                        } else {
-                            let mut hits = 0u32;
-                            for sx in SUB_OFFSETS {
-                                let dxs = (x0 + sx - center[0]).powi(2);
-                                for sy in SUB_OFFSETS {
-                                    let dys = (y0 + sy - center[1]).powi(2);
-                                    for sz in SUB_OFFSETS {
-                                        let dzs = (z0 + sz - center[2]).powi(2);
-                                        if dxs + dys + dzs <= r_sq {
-                                            hits += 1;
-                                            rows[sy as usize]+=1;
-                                        }
-                                    }
-                                }
-                            }
-                            if hits == 0 {
-                                let vol = (4.0 / 3.0) * std::f64::consts::PI * radius.powi(3);
-                                ((vol / 64.0) * 255.0).ceil().clamp(1.0, 255.0) as u8
-                            } else {
-                                ((hits as f64 / 64.0) * 255.0).round().clamp(1.0, 255.0) as u8
-                            }
-                        };
-                        emit([cx, cy, cz], occ,Coverage::Samples(rows))?;
-                    }
-                }
-            }
-            Ok(())
-        })?;
-        Ok(MultiValue::new())
+        fill_shape(ctx, id, mat, 0, center, IDENTITY_ROT, [radius; 3])
     }
 
     fn fill_cylinder(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
@@ -7443,77 +7330,7 @@ pub(crate) mod terrain_voxels {
         if height == 0.0 || radius == 0.0 {
             return Ok(MultiValue::new());
         }
-        let is_id = cf.rotation == IDENTITY_ROT;
-        let half_h = height * 0.5;
-        let half = [radius, half_h, radius];
-        let ext = obb_world_extents(&cf.rotation, half, is_id);
-        let world_min = [
-            cf.position[0] - ext[0],
-            cf.position[1] - ext[1],
-            cf.position[2] - ext[2],
-        ];
-        let world_max = [
-            cf.position[0] + ext[0],
-            cf.position[1] + ext[1],
-            cf.position[2] + ext[2],
-        ];
-        let Some((lo, hi)) = checked_scan_bounds(world_min, world_max)? else {
-            return Ok(MultiValue::new());
-        };
-        let r_sq = radius * radius;
-        let obb_axes = axes(&cf);
-        let id_axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-
-        fill_checked(ctx, id, mat, lo, hi, |emit| {
-            for cx in lo[0]..=hi[0] {
-                let x0 = cx as f64 * CELL_SIZE;
-                for cy in lo[1]..=hi[1] {
-                    let y0 = cy as f64 * CELL_SIZE;
-                    for cz in lo[2]..=hi[2] {
-                        let z0 = cz as f64 * CELL_SIZE;
-                        if !is_id {
-                            let c = [x0 + HALF_CELL, y0 + HALF_CELL, z0 + HALF_CELL];
-                            if !boxes_overlap_with_axes(
-                                cf.position,
-                                obb_axes,
-                                half,
-                                c,
-                                id_axes,
-                                [HALF_CELL; 3],
-                            ) {
-                                continue;
-                            }
-                        }
-                        let mut hits = 0u32;
-                        let mut rows=[0u8;4];
-                        for sx in SUB_OFFSETS {
-                            for sy in SUB_OFFSETS {
-                                for sz in SUB_OFFSETS {
-                                    let d = [
-                                        x0 + sx - cf.position[0],
-                                        y0 + sy - cf.position[1],
-                                        z0 + sz - cf.position[2],
-                                    ];
-                                    let loc = if is_id { d } else { mul_t(cf.rotation, d) };
-                                    if loc[1].abs() <= half_h + 1e-9
-                                        && loc[0] * loc[0] + loc[2] * loc[2] <= r_sq + 1e-9
-                                    {
-                                        hits += 1;
-                                        rows[sy as usize]+=1;
-                                    }
-                                }
-                            }
-                        }
-                        if hits > 0 {
-                            let occ = ((hits as f64 / 64.0) * 255.0).round().clamp(1.0, 255.0) as u8;
-                            emit([cx, cy, cz], occ,Coverage::Samples(rows))?;
-                        }
-                    }
-                }
-            }
-            Ok(())
-        })?;
-        Ok(MultiValue::new())
+        fill_shape(ctx, id, mat, 2, cf.position, orthonormal_rotation(cf.rotation), [radius, height * 0.5, radius])
     }
 
     fn fill_wedge(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
@@ -7531,77 +7348,7 @@ pub(crate) mod terrain_voxels {
         if size.iter().any(|&v| v == 0.0) {
             return Ok(MultiValue::new());
         }
-        let is_id = cf.rotation == IDENTITY_ROT;
-        let half = [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5];
-        let ext = obb_world_extents(&cf.rotation, half, is_id);
-        let world_min = [
-            cf.position[0] - ext[0],
-            cf.position[1] - ext[1],
-            cf.position[2] - ext[2],
-        ];
-        let world_max = [
-            cf.position[0] + ext[0],
-            cf.position[1] + ext[1],
-            cf.position[2] + ext[2],
-        ];
-        let Some((lo, hi)) = checked_scan_bounds(world_min, world_max)? else {
-            return Ok(MultiValue::new());
-        };
-        let obb_axes = axes(&cf);
-        let id_axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-
-        fill_checked(ctx, id, mat, lo, hi, |emit| {
-            for cx in lo[0]..=hi[0] {
-                let x0 = cx as f64 * CELL_SIZE;
-                for cy in lo[1]..=hi[1] {
-                    let y0 = cy as f64 * CELL_SIZE;
-                    for cz in lo[2]..=hi[2] {
-                        let z0 = cz as f64 * CELL_SIZE;
-                        if !is_id {
-                            let c = [x0 + HALF_CELL, y0 + HALF_CELL, z0 + HALF_CELL];
-                            if !boxes_overlap_with_axes(
-                                cf.position,
-                                obb_axes,
-                                half,
-                                c,
-                                id_axes,
-                                [HALF_CELL; 3],
-                            ) {
-                                continue;
-                            }
-                        }
-                        let mut hits = 0u32;
-                        let mut rows=[0u8;4];
-                        for sx in SUB_OFFSETS {
-                            for sy in SUB_OFFSETS {
-                                for sz in SUB_OFFSETS {
-                                    let d = [
-                                        x0 + sx - cf.position[0],
-                                        y0 + sy - cf.position[1],
-                                        z0 + sz - cf.position[2],
-                                    ];
-                                    let loc = if is_id { d } else { mul_t(cf.rotation, d) };
-                                    if loc[0].abs() <= half[0] + 1e-9
-                                        && loc[1].abs() <= half[1] + 1e-9
-                                        && loc[2].abs() <= half[2] + 1e-9
-                                        && loc[1] * half[2] - loc[2] * half[1] <= 1e-9
-                                    {
-                                        hits += 1;
-                                        rows[sy as usize]+=1;
-                                    }
-                                }
-                            }
-                        }
-                        if hits > 0 {
-                            let occ = ((hits as f64 / 64.0) * 255.0).round().clamp(1.0, 255.0) as u8;
-                            emit([cx, cy, cz], occ,Coverage::Samples(rows))?;
-                        }
-                    }
-                }
-            }
-            Ok(())
-        })?;
-        Ok(MultiValue::new())
+        fill_shape(ctx, id, mat, 3, cf.position, orthonormal_rotation(cf.rotation), size.map(|s| s * 0.5))
     }
 
     fn parse_region_cells(

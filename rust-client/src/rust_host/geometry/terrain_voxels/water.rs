@@ -5,6 +5,95 @@ mod sphere;
 mod box_cut;
 mod tilted;
 
+// Reuse the same cell intersections for terrain painting and displacement.
+// Brush centers are relative to the voxel's lower corner.
+#[derive(Clone, Copy)]
+pub(super) struct Brush(box_cut::Bounds);
+
+impl Brush {
+    pub(super) fn new(shape: u8, center: [f64; 3], rotation: &[f64; 9], half: [f64; 3]) -> Self {
+        let mut axes = axes_rot(rotation);
+        let mut half = half;
+        if shape == 2 {
+            // FillCylinder uses local Y; the physics cylinder uses local X.
+            axes.rotate_left(1);
+            half.rotate_left(1);
+        }
+        Self(box_cut::Bounds { shape, center, axes, half })
+    }
+
+    pub(super) fn between(&self, lo: f64, hi: f64) -> f64 {
+        use std::f64::consts::PI;
+        let body = self.0;
+        let box_cut::Bounds { shape, center, axes, half } = body;
+        let a = [0., lo, 0.];
+        let b = [CELL_SIZE, hi, CELL_SIZE];
+        let full = (hi - lo) / CELL_SIZE;
+        // Bound the slab in brush space. Only boundary cells need clipping.
+        if shape != 0 {
+            let delta = sub3(scale3(add3(a, b), 0.5), center);
+            let extent = scale3(sub3(b, a), 0.5);
+            let offset = axes.map(|axis| dot3(axis, delta));
+            let reach = axes.map(|axis| dot3(axis.map(f64::abs), extent));
+            let near = |i: usize| (offset[i].abs() - reach[i]).max(0.);
+            let far = |i: usize| offset[i].abs() + reach[i];
+            if (0..3).any(|i| near(i) >= half[i]) {
+                return 0.;
+            }
+            if shape == 2 {
+                let rr = half[1].powi(2);
+                if near(1).powi(2) + near(2).powi(2) >= rr {
+                    return 0.;
+                }
+                if far(0) <= half[0] && far(1).powi(2) + far(2).powi(2) <= rr {
+                    return full;
+                }
+            } else {
+                let inside = (0..3).all(|i| far(i) <= half[i]);
+                if shape == 3 {
+                    let normal = sub3(scale3(axes[1], half[2]), scale3(axes[2], half[1]));
+                    let distance = dot3(normal, delta);
+                    let span = dot3(normal.map(f64::abs), extent);
+                    if distance >= span { return 0.; }
+                    if inside && distance <= -span { return full; }
+                } else if inside {
+                    return full;
+                }
+            }
+        }
+        let volume = match shape {
+            0 => {
+                let r = half[0];
+                let far = |i: usize| (center[i]-a[i]).abs().max((center[i]-b[i]).abs());
+                if (0..3).map(|i| far(i).powi(2)).sum::<f64>() <= r*r {
+                    return full;
+                }
+                let mut cut = sphere::Cut::default();
+                cut.add(center, r, a, b, 1.);
+                cut.finish(center, r).fraction * (4. / 3.) * PI * r.powi(3)
+            }
+            2 => {
+                let mut cut = CylinderCut::default();
+                if let Some(axis) = axes[0].iter().position(|x| x.abs() == 1.) {
+                    let mut size = [half[1]*2.; 3];
+                    size[axis] = half[0]*2.;
+                    cut.add(axis, center, size, a, b, 1.);
+                } else {
+                    tilted::add(&mut cut, body, a, b, 1.);
+                }
+                cut.fraction * 2. * half[0] * PI * half[1].powi(2)
+            }
+            _ => {
+                let mut cut = box_cut::Cut::default();
+                cut.add(body, a, b, 1.);
+                let factor = if shape == 3 { 4. } else { 8. };
+                cut.finish(body).fraction * factor * half.into_iter().product::<f64>()
+            }
+        };
+        (volume / CELL_SIZE.powi(3)).clamp(0., full)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Counts {
     liquid: u32,
