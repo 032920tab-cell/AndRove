@@ -4421,6 +4421,41 @@ fn expanding_rope_ring_shares_tension_across_the_closing_link() {
 }
 
 #[test]
+fn socket_linked_ropes_resolve_competing_lengths_and_rebounds() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(6)
+        local r,c=body(6)
+        local joint=Instance.new("BallSocketConstraint",workspace)
+        joint.Attachment0,joint.Attachment1=b,c
+        local function rope(tip)
+            local j=Instance.new("RopeConstraint",workspace)
+            j.Attachment0,j.Attachment1=a,tip
+            return j
+        end
+        local first,second=rope(b),rope(c)
+        for _,reverse in {false,true} do
+            local tight,loose=if reverse then second else first,if reverse then first else second
+            for _,length in {5,4} do
+                tight.Length,tight.Restitution=4,.5
+                loose.Length,loose.Restitution=length,1
+                q.Position,r.Position=v(6,50,0),v(6,50,0)
+                q.AssemblyLinearVelocity,r.AssemblyLinearVelocity=v(6,0,0),v(6,0,0)
+                step()
+                local speed=if length==5 then -3 else -6
+                for _,part in {q,r} do
+                    near(part.Position,v(4,50,0),"catch position")
+                    near(part.AssemblyLinearVelocity,v(speed,0,0),"rebound")
+                end
+                local active,inactive=if length==5 then tight else loose,if length==5 then loose else tight
+                near(inactive:GetDebugAppliedForce(1),Vector3.zero,"released")
+                near(active:GetDebugAppliedForce(1),v((speed-6)*960,0,0),"reaction")
+            end
+        end
+    "#);
+}
+
+#[test]
 fn parallel_ropes_release_the_looser_stop_before_rebound() {
     run(r#"
         p.Anchored = true

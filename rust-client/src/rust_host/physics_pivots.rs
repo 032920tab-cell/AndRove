@@ -491,7 +491,11 @@ fn balance(
                     }
                 } else {
                     row.shift = [0.; 3];
-                    row.gap
+                    if row.saturated {
+                        [0.; 3]
+                    } else {
+                        row.gap
+                    }
                 };
                 row.direction = row.residual;
                 norm += dot3(row.residual, row.residual);
@@ -506,23 +510,28 @@ fn balance(
                 if !curvature.is_finite() {
                     return false;
                 }
-                // Incompatible commands can change internal tension without
-                // moving any pivot. Follow that direction to the first motor
-                // limit and solve the remaining commands against its reaction.
-                if velocity && drive.is_some() && curvature <= norm * 1e-14 {
+                // Redundant stops and incompatible commands can change
+                // internal tension without moving any pivot. Follow that
+                // direction to zero tension or the first finite motor cap.
+                if curvature <= norm * 1e-14 {
                     let mut nearest = f64::INFINITY;
                     let mut bound = None;
                     for (i, row) in work.iter().enumerate() {
-                        if row.saturated || !row.cap.is_finite() {
+                        if row.saturated || (!row.unilateral && !row.cap.is_finite()) {
                             continue;
                         }
                         let axis = row.axis.unwrap();
                         let rate = dot3(row.direction, axis);
-                        if rate == 0. {
+                        if rate == 0. || (row.unilateral && rate > 0.) {
                             continue;
                         }
-                        let limit = row.cap.copysign(rate);
-                        let distance = (limit - dot3(row.impulse, axis)) / rate;
+                        let limit = if row.unilateral {
+                            0.
+                        } else {
+                            row.cap.copysign(rate)
+                        };
+                        let reaction = if velocity { row.impulse } else { row.shift };
+                        let distance = (limit - dot3(reaction, axis)) / rate;
                         if distance < nearest {
                             nearest = distance;
                             bound = Some((i, scale3(axis, limit)));
@@ -533,11 +542,8 @@ fn balance(
                     };
                     work[i].fixed = limit;
                     work[i].saturated = true;
-                    capped = true;
+                    capped |= !work[i].unilateral;
                     continue 'rebalance;
-                }
-                if curvature <= 0. {
-                    return false;
                 }
                 let step = norm / curvature;
                 let mut next = 0.;
@@ -588,26 +594,30 @@ fn balance(
                     continue;
                 }
             }
-            for row in work.iter_mut().filter(|r| r.unilateral) {
+            for row in work.iter_mut().filter(|r| r.unilateral && !r.saturated) {
                 let reaction = if velocity { row.impulse } else { row.shift };
                 if dot3(reaction, row.axis.unwrap()) < -1e-11 {
-                    row.axis = Some([0.; 3]);
-                    row.gap = [0.; 3];
-                    row.speed = [0.; 3];
-                    row.unilateral = false;
+                    row.saturated = true;
                     released = true;
                 }
             }
             if !released {
                 // A neighboring cap can make a previously saturated motor
                 // overshoot its target. Return it to the free set.
-                if capped {
+                if capped || work.iter().any(|r| r.saturated) {
                     for row in work.iter_mut() {
-                        row.direction = row.impulse;
+                        row.direction = if velocity { row.impulse } else { row.shift };
                     }
-                    product(group, joints, bodies, motion, work, true);
+                    product(group, joints, bodies, motion, work, velocity);
                     for row in work.iter_mut().filter(|r| r.saturated) {
-                        if dot3(sub3(row.speed, row.product), row.fixed) < -1e-9 * row.cap {
+                        let rhs = if velocity { row.speed } else { row.gap };
+                        let error = sub3(rhs, row.product);
+                        let release = if row.unilateral {
+                            dot3(error, row.axis.unwrap()) > 1e-10
+                        } else {
+                            dot3(error, row.fixed) < -1e-9 * row.cap
+                        };
+                        if release {
                             row.fixed = [0.; 3];
                             row.saturated = false;
                             released = true;
@@ -619,6 +629,20 @@ fn balance(
                         }
                         budget -= 1;
                         continue;
+                    }
+                }
+                // Only a positive gap excludes a stop from the velocity
+                // solve. A motionless taut rope may still need an impulse.
+                if !velocity {
+                    for row in work.iter_mut().filter(|r| r.saturated) {
+                        if dot3(sub3(row.gap, row.product), row.axis.unwrap()) >= -1e-10 {
+                            row.saturated = false;
+                        } else {
+                            row.axis = Some([0.; 3]);
+                            row.speed = [0.; 3];
+                            row.unilateral = false;
+                            row.saturated = false;
+                        }
                     }
                 }
                 break;
