@@ -56,7 +56,7 @@ mod pivots;
 mod physics_joints;
 #[path = "physics_vehicle.rs"]
 mod vehicle;
-use physics_joints::{wake_connected, JointInputs};
+use physics_joints::{legacy_axis, wake_connected, JointInputs};
 #[path = "physics_contact_blocks.rs"]
 mod contact_blocks;
 #[path = "collision_summaries.rs"]
@@ -159,6 +159,8 @@ const MOVER_CLASSES: &[&str] = &[
 
 const MECHANICAL_CONSTRAINT_CLASSES: &[&str] = &[
     "Rotate",
+    "RotateP",
+    "RotateV",
     "AnimationConstraint",
     "CylindricalConstraint",
     "UniversalConstraint",
@@ -2267,7 +2269,7 @@ fn active_mechanical_constraint_parts(
     } else {
         None
     };
-    let legacy = class == "Rotate";
+    let legacy = legacy_axis(&class);
     let att0 = read_ref(ctx, cid, if legacy { "Part0" } else { "Attachment0" })?;
     let att1 = read_ref(ctx, cid, if legacy { "Part1" } else { "Attachment1" })?;
     let part0 = if legacy { att0.clone() } else { resolve_attachment_part(ctx, &att0)? };
@@ -2288,8 +2290,12 @@ fn active_mechanical_constraint_parts(
     }
     if legacy {
         let ((p,r),(q,s)) = physics_joints::rotate_frames(ctx, cid, &part0, &part1)?;
-        let spin = pins.vehicles.get_or_init(|| vehicle::Vehicles::read(ctx, world_root_id))
-            .motor(ctx, cid, &part0, &part1);
+        let spin = if class == "Rotate" {
+            pins.vehicles.get_or_init(|| vehicle::Vehicles::read(ctx, world_root_id))
+                .motor(ctx, cid, &part0, &part1)
+        } else {
+            cylinder::Spin::surface(ctx, cid, &class, &part0, None)
+        };
         if len3(sub3(p,q)) <= 1e-4 && !spin.wake(&r,&s) {
             if u0 == u1 { return None; }
             let (base, tip, pivot) = if u0 { (&part1,&part0,q) } else { (&part0,&part1,p) };
@@ -2641,9 +2647,9 @@ fn mechanical_constraint_wants_wake(
     att0_id: &str,
     att1_id: &str,
 ) -> bool {
-    if cls == "Rotate" {
+    if legacy_axis(cls) {
         return physics_joints::rotate_frames(ctx,id,att0_id,att1_id).is_some_and(|((p,r),(q,s))|
-            len3(sub3(p,q)) > 1e-4 || cylinder::Spin::passive_hinge().wake(&r,&s));
+            len3(sub3(p,q)) > 1e-4 || cylinder::Spin::surface(ctx,id,cls,att0_id,None).wake(&r,&s));
     }
     if cls == "LineForce" {
         return physics_line::Line::read(ctx, id)
@@ -4054,9 +4060,11 @@ fn run_simulation(
             }
         }
         let vehicles = std::cell::OnceCell::new();
+        let game_time = std::cell::OnceCell::new();
+        let clock = || *game_time.get_or_init(|| super::super::services::distributed_time(lua, ctx));
         for joint in joints {
             let parts = [joint.part0, joint.part1];
-            if let Some(mut spec) = build_mechanical_constraint_spec(ctx, joint, &member_lookup, &assemblies) {
+            if let Some(mut spec) = build_mechanical_constraint_spec(ctx, joint, &member_lookup, &assemblies, &clock) {
                 if spec.class == "Rotate" {
                     if let ConstraintKind::Hinge(spin) = &mut spec.kind {
                         **spin = vehicles.get_or_init(|| vehicle::Vehicles::read(ctx, world_root_id))
@@ -4704,7 +4712,7 @@ fn run_simulation(
             if !readings.is_empty() {
                 // Legacy JointInstances have no constraint debug-load API.
                 state_rc.borrow_mut().loads.extend(readings.into_iter().enumerate()
-                    .filter(|(i, (_, s))| s.applied && (*i < first_joint || mech_constraints[*i-first_joint].class != "Rotate"))
+                    .filter(|(i, (_, s))| s.applied && (*i < first_joint || !legacy_axis(&mech_constraints[*i-first_joint].class)))
                     .map(|(_, reading)| reading)
                     .map(|(binding, sample)| (binding.id, loads::Reading {
                         root: root.clone(),
@@ -5534,9 +5542,10 @@ fn build_mechanical_constraint_spec(
     joint: JointInputs<'_>,
     member_lookup: &MemberLookup<'_>,
     bodies: &[SimulatedAssembly],
+    clock: &dyn Fn() -> f64,
 ) -> Option<MechanicalConstraintSpec> {
     let JointInputs { id, cls, att0: att0_id, att1: att1_id, part0, part1 } = joint;
-    let legacy = cls == "Rotate";
+    let legacy = legacy_axis(cls);
     let mut ep0 = resolve_constraint_endpoint(ctx, &att0_id, part0, member_lookup, bodies, legacy.then_some((id,"C0")))?;
     let mut ep1 = resolve_constraint_endpoint(ctx, &att1_id, part1, member_lookup, bodies, legacy.then_some((id,"C1")))?;
     match (&ep0, &ep1) {
@@ -5612,7 +5621,8 @@ fn build_mechanical_constraint_spec(
             ConstraintKind::Rod { length, limits: rod::limits(ctx, id) }
         }
         "HingeConstraint" => ConstraintKind::Hinge(Box::new(cylinder::Spin::hinge(ctx, id))),
-        "Rotate" => ConstraintKind::Hinge(Box::new(cylinder::Spin::passive_hinge())),
+        "Rotate" | "RotateV" | "RotateP" =>
+            ConstraintKind::Hinge(Box::new(cylinder::Spin::surface(ctx, id, cls, part0, Some(clock)))),
         "PrismaticConstraint" | "CylindricalConstraint" => {
             let actuator_type = read_enum_val(ctx, id, "ActuatorType").unwrap_or(0);
             let velocity = read_number(ctx, id, "Velocity").unwrap_or(0.0);

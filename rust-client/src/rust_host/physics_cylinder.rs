@@ -41,6 +41,44 @@ pub(super) struct Spin {
 }
 
 impl Spin {
+    pub(super) fn surface(
+        ctx: &world::WorldRef, id: &str, cls: &str, part: &str, clock: Option<&dyn Fn() -> f64>,
+    ) -> Self {
+        if cls == "Rotate" { return Self::passive_hinge(); }
+        let Some((_, frame)) = physics_joints::rotate_offset(ctx, id, "C0") else {
+            return Self::passive_hinge();
+        };
+        let axis = col0(&frame);
+        let i = (0..3).max_by(|&a,&b| axis[a].abs().total_cmp(&axis[b].abs())).unwrap();
+        let face = if axis[i] >= 0. { ["Right","Top","Back"][i] } else { ["Left","Bottom","Front"][i] };
+        let param = |suffix, default| read_number(ctx, part, &format!("{face}Param{suffix}")).unwrap_or(default);
+        let input = match read_enum_val(ctx, part, &format!("{face}SurfaceInput")) {
+            Some(12) => param("B", 0.5),
+            Some(13) => {
+                let (a,b) = (param("A", -0.5),param("B", 0.5));
+                // Wake checks need to keep oscillators alive at zero crossings.
+                if clock.is_none() && a != 0. && b != 0. {
+                    return Self::wheel(1., f64::INFINITY);
+                }
+                a * (clock.map_or(0., |now| now()) * b).sin()
+            }
+            _ => return Self::passive_hinge(),
+        };
+        if !input.is_finite() { return Self::passive_hinge(); }
+        if cls == "RotateV" {
+            Self::wheel(input * 60., f64::INFINITY)
+        } else {
+            Self {
+                mode: 2,
+                target: read_number(ctx, id, "BaseAngle").unwrap_or(0.) + input,
+                speed: f64::INFINITY,
+                torque: f64::INFINITY,
+                gain: 60.,
+                ..Self::passive_hinge()
+            }
+        }
+    }
+
     pub(super) fn wheel(speed: f64, torque: f64) -> Self {
         Self {
             mode: 1,

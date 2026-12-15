@@ -5981,6 +5981,79 @@ fn gravity_starts_offset_sockets_and_welded_pendulums_in_both_orders() {
 }
 
 #[test]
+fn surface_rotate_wakes_on_input_after_idle_and_zero_crossing() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=0
+        p=Instance.new("Part",workspace)
+        p.Anchored,p.CanCollide=true,false
+        q=Instance.new("Part",workspace)
+        q.CanCollide=false
+        local j=Instance.new("RotateV",p)
+        j.Part0,j.Part1=p,q
+        j.C0=CFrame.Angles(-math.pi/2,0,0)
+        j.C1=j.C0
+        p.TopParamA,p.TopParamB=.1,math.pi/2
+    "#).exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,4,1./60.);
+    lua.load("workspace.DistributedGameTime=0; p.TopSurfaceInput=Enum.InputType.Sin").exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,3,1./60.);
+    lua.load("assert(q.AssemblyAngularVelocity.Magnitude<.001); workspace.DistributedGameTime=1").exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+    lua.load("assert(math.abs(q.AssemblyAngularVelocity.Y-6)<.001, tostring(q.AssemblyAngularVelocity))").exec().unwrap();
+}
+
+#[test]
+fn surface_rotate_velocity_tracks_face_clock_and_passive_release() {
+    run(r#"
+        p.Anchored=true
+        local q=body(-3)
+        local j=Instance.new("RotateV",p)
+        j.Part0,j.Part1=p,q
+        j.C1=CFrame.Angles(0,-math.pi/2,0)
+        j.C0=CFrame.new(-3,0,0)*j.C1
+        p.RightSurfaceInput=Enum.InputType.Constant
+        q.LeftSurfaceInput=Enum.InputType.Constant
+        step()
+        near(q.AssemblyAngularVelocity,v(0,0,0))
+        p.LeftParamB=.1
+        p.LeftSurfaceInput=Enum.InputType.Constant
+        step()
+        near(q.AssemblyAngularVelocity,v(-6,0,0))
+        p.LeftSurfaceInput=Enum.InputType.NoInput
+        step()
+        near(q.AssemblyAngularVelocity,v(-6,0,0))
+        p.LeftParamA,p.LeftParamB=.2,math.pi/2
+        p.LeftSurfaceInput=Enum.InputType.Sin
+        workspace.DistributedGameTime=3
+        step()
+        near(q.AssemblyAngularVelocity,v(12,0,0))
+        workspace.DistributedGameTime=1
+        step()
+        near(q.AssemblyAngularVelocity,v(-12,0,0))
+    "#);
+}
+
+#[test]
+fn surface_rotate_position_holds_and_retargets_relative_to_base() {
+    run(r#"
+        p.Anchored=true
+        local q=body(0)
+        local j=Instance.new("RotateP",p)
+        j.Part0,j.Part1=p,q
+        j.BaseAngle=.25
+        p.BackParamB=.5
+        p.BackSurfaceInput=Enum.InputType.Constant
+        for i=1,12 do step() end
+        near(q.CFrame.RightVector,CFrame.Angles(0,0,.75).RightVector)
+        near(q.AssemblyAngularVelocity,v(0,0,0))
+        p.BackParamB=-.5
+        for i=1,12 do step() end
+        near(q.CFrame.RightVector,CFrame.Angles(0,0,-.25).RightVector)
+    "#);
+}
+
+#[test]
 fn vehicle_seat_motor_conserves_momentum_and_limits_drive_torque() {
     run(r#"
         local seat=Instance.new("VehicleSeat",workspace)

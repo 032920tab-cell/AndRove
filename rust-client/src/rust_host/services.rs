@@ -7271,6 +7271,20 @@ fn workspace_method(
     Ok(out)
 }
 
+pub(super) fn distributed_time(lua: &Lua, ctx: &WorldRef) -> f64 {
+    let workspace = {
+        let w = ctx.borrow();
+        w.services.get("Workspace").cloned().or_else(|| w.nodes.first_live_id_of_class("Workspace"))
+    };
+    workspace_time(lua, ctx, workspace.as_deref())
+}
+
+fn workspace_time(lua: &Lua, ctx: &WorldRef, workspace: Option<&str>) -> f64 {
+    workspace.and_then(|id| world::get_property(ctx, id, "DistributedGameTime").ok()?.as_f64())
+        .filter(|n| n.is_finite())
+        .unwrap_or_else(|| with_workspace_runtime_state(lua, ctx, |s| s.base_instant.elapsed().as_secs_f64()))
+}
+
 fn workspace_property_getter(
     lua: &Lua,
     ctx: &WorldRef,
@@ -7281,17 +7295,7 @@ fn workspace_property_getter(
         return Ok(None);
     }
     match key {
-        "DistributedGameTime" => {
-            if let Ok(val) = world::get_property(ctx, id, "DistributedGameTime") {
-                if let Some(num) = val.as_f64().filter(|n| n.is_finite()) {
-                    return Ok(Some(Value::Number(num)));
-                }
-            }
-            let elapsed = with_workspace_runtime_state(lua, ctx, |state| {
-                state.base_instant.elapsed().as_secs_f64()
-            });
-            Ok(Some(Value::Number(elapsed)))
-        }
+        "DistributedGameTime" => Ok(Some(Value::Number(workspace_time(lua, ctx, Some(id))))),
         "FallenPartsDestroyHeight" => {
             if let Ok(val) = world::get_property(ctx, id, "FallenPartsDestroyHeight") {
                 if let Some(num) = val.as_f64().filter(|n| n.is_finite()) {

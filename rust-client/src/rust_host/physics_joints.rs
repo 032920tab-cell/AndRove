@@ -2,6 +2,10 @@
 //! ids from this WorldRoot; cross-world joints never enter the solver.
 use super::*;
 
+pub(super) fn legacy_axis(cls: &str) -> bool {
+    matches!(cls, "Rotate" | "RotateP" | "RotateV")
+}
+
 // Legacy surface hinges use the joint frame's Z axis (as in the Motor
 // pose path). Reorder Z,X,Y into the solver's X-axis hinge convention.
 pub(super) fn rotate_offset(ctx: &world::WorldRef, id: &str, key: &str) -> Option<AttachmentPose> {
@@ -41,7 +45,7 @@ impl<'a> JointInputs<'a> {
         }
         let part = |att: &str| {
             let resolved;
-            let id = if cls == "Rotate" { att } else {
+            let id = if legacy_axis(cls) { att } else {
                 resolved = resolve_attachment_part(ctx, att)?;
                 resolved.as_str()
             };
@@ -49,8 +53,8 @@ impl<'a> JointInputs<'a> {
                 .get(*scan.set.get(id)?)
                 .map(AsRef::as_ref)
         };
-        let att0 = read_ref(ctx, id, if cls=="Rotate" { "Part0" } else { "Attachment0" })?;
-        let att1 = read_ref(ctx, id, if cls=="Rotate" { "Part1" } else { "Attachment1" })?;
+        let att0 = read_ref(ctx, id, if legacy_axis(cls) { "Part0" } else { "Attachment0" })?;
+        let att1 = read_ref(ctx, id, if legacy_axis(cls) { "Part1" } else { "Attachment1" })?;
         let part0 = part(&att0)?;
         let part1 = part(&att1)?;
         (part0 != part1).then_some(Self {
@@ -92,6 +96,8 @@ impl<'a> JointInputs<'a> {
                 | "RodConstraint"
                 | "HingeConstraint"
                 | "Rotate"
+                | "RotateP"
+                | "RotateV"
                 | "PrismaticConstraint"
                 | "PlaneConstraint"
                 | "TorsionSpringConstraint"
