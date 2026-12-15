@@ -325,6 +325,7 @@ impl Spin {
                 lever,
                 (ds, drive.max_impulse),
                 (angular, cap),
+                (slide, drive.stop),
                 speed,
                 self.angular_stop(&a, &b),
             );

@@ -85,7 +85,7 @@ pub(super) struct Drive {
     target: f64,
     max_change: f64,
     pub(super) max_impulse: f64,
-    stop: Stop,
+    pub(super) stop: Stop,
 }
 
 impl Drive {
@@ -133,6 +133,11 @@ pub(super) fn drive_limits(kind: &ConstraintKind, station: f64, h: f64) -> Optio
                 servo_max_force * h,
             )
         }
+        // Even without a linear motor an inclined spin motor can push
+        // against the rail. Include the stop in the coupled solve.
+        _ if matches!(stop, Stop::Lower | Stop::Upper)
+            && matches!(kind, ConstraintKind::Prismatic { spin: Some(_), .. }) =>
+            (0., 0., 0.),
         _ => return None,
     };
     Some(Drive { target, max_change, max_impulse, stop })
@@ -147,6 +152,7 @@ pub(super) fn coupled_drive(
     lever: f64,
     (change, max_impulse): (f64, f64),
     (angular, cap): (f64, f64),
+    (slide, rail): (f64, Stop),
     rate: f64,
     stop: Option<physics_socket::AngularStop>,
 ) -> (f64, f64) {
@@ -158,9 +164,22 @@ pub(super) fn coupled_drive(
         let free = inverse + lever * lever / inertia;
         impulse = ((change + lever * torque / inertia) / free).clamp(-max_impulse, max_impulse);
     }
-    let delta = (torque - lever * impulse) / inertia;
+    let mut delta = (torque - lever * impulse) / inertia;
     if stop.is_some_and(|s| !s.blocks(rate) && s.blocks(rate + delta)) {
-        return (linear(-rate), -rate);
+        delta = -rate;
+        impulse = linear(delta);
+    }
+    if rail.permits(slide) && !rail.permits(slide + inverse * impulse - lever * delta) {
+        // Enforce ds = -slide. The rail supplies the reaction beyond the
+        // motor budget, while the spin motor still has its torque limit.
+        let fixed = inertia + lever * lever / inverse;
+        let bias = lever * slide / inverse;
+        let torque = (fixed * angular - bias).clamp(-cap, cap);
+        delta = (torque + bias) / fixed;
+        if stop.is_some_and(|s| !s.blocks(rate) && s.blocks(rate + delta)) {
+            delta = -rate;
+        }
+        impulse = (lever * delta - slide) / inverse;
     }
     (impulse, delta)
 }
@@ -220,6 +239,7 @@ pub(super) fn drive_pair(
                     lever,
                     (change, max_impulse),
                     (angular, cap),
+                    (speed, drive.stop),
                     dot3(relative, p.axis),
                     p.stop,
                 );

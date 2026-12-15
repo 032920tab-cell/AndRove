@@ -2290,6 +2290,55 @@ fn cylinder_free_spin_responds_to_gravity_about_an_offset_rail() {
 }
 
 #[test]
+fn inclined_spin_motor_cannot_launch_an_engaged_rail_stop() {
+    run(r#"
+        p.Anchored=true
+        for _,fixed in {true,false} do
+            for _,direction in {-1,1} do
+                for _,force in {0,24,100000} do
+                    local left,x=body(0)
+                    left.Anchored=fixed
+                    local right,y=body(0)
+                    right.Position=left.Position+v(0,0,-2)
+                    y.CFrame=CFrame.new(0,0,2)*CFrame.Angles(0,0,math.pi/2)
+                    local c=Instance.new("CylindricalConstraint",left)
+                    c.Attachment0,c.Attachment1=x,y
+                    c.InclinationAngle=90
+                    c.LimitsEnabled,c.Restitution=true,1
+                    c.LowerLimit,c.UpperLimit=math.min(0,-10*direction),math.max(0,-10*direction)
+                    c.AngularActuatorType=Enum.ActuatorType.Motor
+                    c.MotorMaxTorque,c.AngularVelocity=11200,10*direction
+                    c.ActuatorType,c.MotorMaxForce=Enum.ActuatorType.Motor,force
+                    c.Velocity=direction*5
+                    workspace:StepPhysics(1/240)
+                    local relative=right:GetVelocityAtPosition(y.WorldPosition)-left:GetVelocityAtPosition(x.WorldPosition)
+                    local label=tostring(fixed).." force="..force.." direction="..direction
+                    if fixed then
+                        near(relative,Vector3.zero,label)
+                    else
+                        -- Both axes rotate over the step. Allow small drift
+                        -- away from the stop, but no launch or net impulse.
+                        assert(relative.Magnitude<.01,label.." drift "..tostring(relative))
+                        near(left.AssemblyLinearVelocity+right.AssemblyLinearVelocity,Vector3.zero,label)
+                    end
+                    local spin=(right.AssemblyAngularVelocity-left.AssemblyAngularVelocity).Y
+                    assert(spin*direction>0,label)
+                    if fixed then
+                        -- The stop makes the pivot inertia 16/3 + 8*4.
+                        assert(math.abs(spin-direction*1.25)<.001,label.." spin="..spin)
+                    end
+                    c.AngularVelocity,c.Velocity=-10*direction,-5*direction
+                    workspace:StepPhysics(1/240)
+                    assert(c.CurrentPosition*direction<-.001,label.." jammed")
+                    left:Destroy()
+                    right:Destroy()
+                end
+            end
+        end
+    "#);
+}
+
+#[test]
 fn cylinder_fixed_linear_motor_shares_impulse_with_twist() {
     run(r#"
         p.Anchored = true
