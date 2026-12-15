@@ -6466,6 +6466,46 @@ fn line_force_guards_zero_distance_and_does_not_move_an_excluded_target() {
 }
 
 #[test]
+fn line_force_follows_a_rolling_socket_at_instantaneous_rest() {
+    let simulate = |automatic: bool| {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.load(r#"
+        workspace.Gravity=0
+        local v=Vector3.new
+        tip=Instance.new("Part",workspace)
+        tip.CanCollide=false
+        tip.Position=v(0,50,0)
+        base=Instance.new("Part",workspace)
+        base.Anchored,base.CanCollide=true,false
+        base.Position=v(10,50,0)
+        local line=Instance.new("LineForce",workspace)
+        line.Attachment0=Instance.new("Attachment",tip)
+        line.Attachment1=Instance.new("Attachment",base)
+        line.Attachment1.Position=v(-10,0,0)
+        line.Magnitude=tip:GetMass()*60
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 6, 1./60.);
+        lua.load(r#"
+        base.AssemblyAngularVelocity=Vector3.new(0,2,0)
+        base.AssemblyLinearVelocity=Vector3.new(0,0,-20)
+        assert(base:GetVelocityAtPosition(tip.Position).Magnitude<1e-5)
+        "#).exec().unwrap();
+        if automatic {
+            tests::pump_frames(&lua, &ctx, &sched, 1, 1./15.);
+        } else {
+            lua.load("workspace:StepPhysics(1/15,{tip})").exec().unwrap();
+        }
+        lua.load(r#"
+        local speed=tip.AssemblyLinearVelocity
+        assert(speed.X>0 and speed.Z<0,tostring(speed))
+        assert(base.Position==Vector3.new(10,50,0))
+        return speed,tip.Position
+        "#).eval::<(mlua::Vector, mlua::Vector)>().unwrap()
+    };
+    assert_eq!(simulate(true), simulate(false));
+}
+
+#[test]
 fn coincident_line_force_only_wakes_when_its_force_points_separate() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

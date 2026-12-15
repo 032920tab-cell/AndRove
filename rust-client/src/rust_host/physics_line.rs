@@ -31,13 +31,26 @@ impl Line {
         // moves an offset socket, but never the assembly center itself.
         let motion = |att: &str, point| {
             let part = resolve_attachment_part(ctx, att)?;
-            if self.centered {
-                return read_vec3_prop(ctx, &part, "AssemblyLinearVelocity");
+            if ctx.borrow().nodes.class_name(&part) == Some("Terrain") {
+                return None;
             }
-            let origin = read_part_frame(ctx, &part)?.0;
-            Some(support_motion(ctx, &part, origin, point).0)
+            let linear = read_vec3_prop(ctx, &part, "AssemblyLinearVelocity").unwrap_or_default();
+            let angular = if self.centered { [0.; 3] } else {
+                read_vec3_prop(ctx, &part, "AssemblyAngularVelocity").unwrap_or_default()
+            };
+            if angular == [0.; 3] {
+                return Some([linear, [0.; 3], [0.; 3]]);
+            }
+            // Translation can cancel the tangent at a rolling contact.
+            // Compare curvature and its rotation as well: opposite spins
+            // can share both instantaneous velocity and acceleration.
+            let tangent = cross3(angular, sub3(point, Self::center(ctx, &part)?));
+            let acceleration = cross3(angular, tangent);
+            Some([add3(linear, tangent), acceleration, cross3(angular, acceleration)])
         };
-        non_zero_vec3(sub3(motion(b, end).unwrap_or_default(), motion(a, start).unwrap_or_default()))
+        let first = motion(a, start).unwrap_or_default();
+        let second = motion(b, end).unwrap_or_default();
+        first.into_iter().zip(second).any(|(u, v)| non_zero_vec3(sub3(u, v)))
     }
 
     pub(super) fn center(ctx: &world::WorldRef, part: &str) -> Option<[f64; 3]> {
