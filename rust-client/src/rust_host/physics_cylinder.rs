@@ -222,6 +222,14 @@ impl Spin {
         right.lin_vel = add3(right.lin_vel, scale3(dv, left.mass / total));
     }
 
+    pub(super) fn request(&self, speed: f64, h: f64, a: &Frame, b: &Frame) -> (f64, f64) {
+        if self.torque > 0. {
+            (self.change(speed, h, a, b), self.torque * h)
+        } else {
+            (0., 0.)
+        }
+    }
+
     fn change(&self, speed: f64, h: f64, a: &Frame, b: &Frame) -> f64 {
         if self.mode == 1 {
             let cap = self.acceleration * h;
@@ -289,39 +297,23 @@ impl Spin {
         let momentum = dot3(axis, body.momentum(sub3(body.ang_vel, support_spin)))
             + body.mass * dot3(tangent, sub3(body.lin_vel, carried));
         let mut speed = sign * momentum / inertia;
-        let angular = if self.torque > 0. {
-            self.change(speed, h, &a, &b)
-        } else {
-            0.
-        };
-        let cap = self.torque * h;
+        let (angular, cap) = self.request(speed, h, &a, &b);
         let drive = matches!(rail_position, Some(slider::Stop::Free))
             .then(|| slider::drive_limits(&mc.kind, dot3(station, rail), h))
             .flatten();
         if let Some((target, max_change, max_impulse)) = drive {
-            // For slide impulse J and torque impulse K:
-            // dw = (K - lever*J)/inertia, ds = J/m - lever*dw.
-            // First hold the requested spin, then resolve the slide if
-            // the torque budget cannot sustain it.
             let slide = center_speed - lever * speed;
             let ds = (target - slide).clamp(-max_change, max_change);
-            let impulse =
-                |dw: f64| (body.mass * (ds + lever * dw)).clamp(-max_impulse, max_impulse);
-            let mut j = impulse(angular);
-            let wanted = inertia * angular + lever * j;
-            let k = wanted.clamp(-cap, cap);
-            if k != wanted {
-                let inverse = 1. / body.mass + lever * lever / inertia;
-                j = ((ds + lever * k / inertia) / inverse).clamp(-max_impulse, max_impulse);
-            }
-            speed += (k - lever * j) / inertia;
-            if self
-                .angular_stop(&a, &b)
-                .is_some_and(|stop| stop.blocks(speed) && !stop.blocks(sign * momentum / inertia))
-            {
-                j = impulse(-sign * momentum / inertia);
-                speed = 0.;
-            }
+            let (j, delta) = slider::coupled_drive(
+                1. / body.mass,
+                inertia,
+                lever,
+                (ds, max_impulse),
+                (angular, cap),
+                speed,
+                self.angular_stop(&a, &b),
+            );
+            speed += delta;
             carried = add3(carried, scale3(rail, sign * j / body.mass));
         } else if self.torque > 0. {
             speed += angular.clamp(-cap / inertia, cap / inertia);

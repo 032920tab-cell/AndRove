@@ -2058,6 +2058,36 @@ fn cylindrical_pair_tracks_offset_spin_at_the_attachment() {
 }
 
 #[test]
+fn cylindrical_pair_linear_and_angular_motors_share_their_budgets() {
+    run(r#"
+        local q,b = body(0)
+        b.CFrame = CFrame.new(0,0,2)*CFrame.Angles(0,0,math.pi/2)
+        local c = Instance.new("CylindricalConstraint",workspace)
+        c.Attachment0,c.Attachment1 = a,b
+        c.InclinationAngle = 90
+        c.ActuatorType,c.AngularActuatorType = Enum.ActuatorType.Motor,Enum.ActuatorType.Motor
+        -- For impulses J,K, rail spin = -3K/16, slider spin = 3(2J+K)/16.
+        -- Slide speed is J/4 plus twice the slider spin.
+        for _,case in {{10000,10000,1,0,.3,.3},{192,96,5,0,.075,.225},
+                       {10000,10000,0,.5,-.4,.1}} do
+            p.CFrame = CFrame.new(0,50,0)
+            q.CFrame = p.CFrame*CFrame.new(0,0,-2)
+            p.AssemblyAngularVelocity,q.AssemblyAngularVelocity = Vector3.zero,Vector3.zero
+            p.AssemblyLinearVelocity,q.AssemblyLinearVelocity = Vector3.zero,Vector3.zero
+            c.MotorMaxForce,c.MotorMaxTorque = case[1],case[2]
+            c.Velocity,c.AngularVelocity = case[3],case[4]
+            workspace:StepPhysics(1/240)
+            near(p.AssemblyAngularVelocity,v(0,case[5],0),"rail spin")
+            near(q.AssemblyAngularVelocity,v(0,case[6],0),"slider spin")
+            near(q.AssemblyLinearVelocity,-p.AssemblyLinearVelocity,"momentum")
+            local point = b.WorldPosition
+            local speed = if case[1]==192 then .65 else case[3]
+            near(q:GetVelocityAtPosition(point)-p:GetVelocityAtPosition(point),a.WorldAxis*speed,"slide")
+        end
+    "#);
+}
+
+#[test]
 fn cylindrical_pair_linear_drive_obeys_force_acceleration_and_servo_caps() {
     run(r#"
         local q,b = body(0)

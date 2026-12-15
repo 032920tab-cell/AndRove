@@ -5126,35 +5126,37 @@ fn apply_constraint_actuators(
         }
         ConstraintKind::Prismatic {
             ref spin,
-            actuator_type,
+            limits_enabled,
+            lower_limit,
+            upper_limit,
             ..
         } => {
-            if let Some(spin) = spin {
-                // Fixed cylinders solve both motors together after gravity.
-                if inv_m0 == 0. || inv_m1 == 0. {
-                    return;
-                }
-                spin.drive(mc, assemblies, h, &r0, &r1, p1);
-            }
+            // Fixed cylinders solve both motors together after gravity.
             let inv_sum = inv_m0 + inv_m1;
-            if inv_sum <= 0.0 || !matches!(actuator_type, 1 | 2) {
+            if inv_sum <= 0. || (spin.is_some() && (inv_m0 == 0. || inv_m1 == 0.)) {
                 return;
             }
+            let locked = limits_enabled && lower_limit == upper_limit;
             let mut axis = normalize3(col0(&r0));
             if axis == [0.0; 3] {
                 axis = [1.0, 0.0, 0.0];
             }
             let s = dot3(sub3(p1, p0), axis);
             let vs = dot3(sub3(v1, v0), axis);
-            let Some((desired_v, max_change, max_impulse)) = slider::drive_limits(&mc.kind, s, h) else {
+            let drive = slider::drive_limits(&mc.kind, s, h).filter(|_| !locked);
+            let Some((desired_v, max_change, max_impulse)) = drive else {
+                if let Some(spin) = spin {
+                    spin.drive(mc, assemblies, h, &r0, &r1, p1);
+                }
                 return;
             };
             if let (Some(i), Some(j)) = (mc.ep0.body(), mc.ep1.body()) {
                 if let Ok([a, b]) = assemblies.get_disjoint_mut([i, j]) {
-                    let pivot = spin.as_ref().map(|spin| slider::Pivot {
-                        point: p1,
-                        axis: col0(&r1),
-                        stop: spin.angular_stop(&r0, &r1),
+                    let pivot = spin.as_ref().map(|spin| {
+                        let axis = col0(&r1);
+                        let rate = dot3(axis, sub3(b.ang_vel, a.ang_vel));
+                        let pivot = slider::Pivot { point: p1, axis, stop: spin.angular_stop(&r0, &r1) };
+                        (pivot, spin.request(rate, h, &r0, &r1))
                     });
                     slider::drive_pair(a, b, axis, p1, pivot, desired_v, max_change, max_impulse);
                 }
