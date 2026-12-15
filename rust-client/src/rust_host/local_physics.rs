@@ -1307,7 +1307,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
     let known = known && (!workspace_changed ||
         state.sleep_rules == CollisionFilter::read(ctx, workspace).rules());
     let mut wake = HashSet::new();
-    state.sleeping_groups.disturb(&w, &changed, &mut wake, &mut state.active_roots);
+    state.sleeping_groups.disturb(ctx, &w, &changed, &mut wake, &mut state.active_roots);
     if known && same_hierarchy && changed.is_empty() && wake.is_empty() && regions.is_empty() {
         return rewired;
     }
@@ -4695,7 +4695,7 @@ fn run_simulation(
                 let mut bounds = Aabb3::from_center_extents(asm.pos, world_extents(&asm.rot, asm.collision_half()));
                 bounds.min[1] -= asm.foot_clearance;
                 if asm.compound() {
-                    st.sleeping_groups.record(asm, &mut bounds, ctx.borrow().joint_topology_revision,
+                    st.sleeping_groups.record(asm, &mut bounds, &ctx.borrow(),
                         water.is_some());
                 }
                 if let Some(old) = st.sleeping.get_mut(asm.root_id.as_ref()).filter(|old| {

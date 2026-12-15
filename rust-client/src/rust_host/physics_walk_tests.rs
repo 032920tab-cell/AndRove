@@ -1052,6 +1052,86 @@ fn climbing_signal_tracks_hanging_and_reversing() {
 }
 
 #[test]
+fn sleeping_welded_rider_tracks_deck_edits_and_chassis_motion() {
+    let (lua, ctx, sched) = tests::hero_world();
+    let step = |n| tests::pump_frames(&lua, &ctx, &sched, n, 1. / 60.);
+    lua.load(r#"
+        h = workspace.Hero.Humanoid
+        root = workspace.Hero.HumanoidRootPart
+        root.CFrame = CFrame.new(0,5,0)
+        chassis = Instance.new("Part",workspace)
+        deck = Instance.new("Part",workspace)
+        for _,part in {chassis,deck} do
+            part.Size = Vector3.new(18,1,14)
+            part.CustomPhysicalProperties = PhysicalProperties.new(5,0,0)
+        end
+        chassis.RootPriority = 100
+        chassis.CFrame = CFrame.new(0,.5,0)
+        root.CanTouch, chassis.CanTouch, deck.CanTouch = false, false, false
+        local a,b = Instance.new("Part",workspace), Instance.new("Part",workspace)
+        a.Anchored,b.Anchored = true,true
+        a.CFrame,b.CFrame = CFrame.new(50,1,0),CFrame.new(52,1,0)
+        unrelated = Instance.new("WeldConstraint",a)
+        unrelated.Part0,unrelated.Part1 = a,b
+        deck.CFrame = CFrame.new(0,1.5,0)
+        deck.Material = Enum.Material.Slate
+        local weld = Instance.new("WeldConstraint",chassis)
+        weld.Part0,weld.Part1 = chassis,deck
+        chassis.AssemblyLinearVelocity = Vector3.new(0,-1,0)
+        h:Move(Vector3.xAxis,false)
+    "#).exec().unwrap();
+    step(3);
+    lua.load("h:Move(Vector3.zero,false)").exec().unwrap();
+    step(16);
+    let state = ensure_state(&lua);
+    let before = state.borrow().runs;
+    step(10);
+    assert_eq!(before, state.borrow().runs, "resting rider never slept");
+    lua.load("unrelated.Enabled=false").exec().unwrap();
+    step(3);
+    assert_eq!(before, state.borrow().runs, "unrelated weld woke the platform");
+    lua.load(r#"
+        assert(h.FloorMaterial==Enum.Material.Slate,tostring(h.FloorMaterial))
+        changes = {}
+        h:GetPropertyChangedSignal("FloorMaterial"):Connect(function()
+            table.insert(changes,h.FloorMaterial.Name)
+        end)
+        deck.Material = Enum.Material.Brick
+    "#).exec().unwrap();
+    step(8);
+    lua.load(r#"
+        assert(table.concat(changes,",")=="Brick",table.concat(changes,","))
+        offset = root.Position.X - deck.Position.X
+        chassis.AssemblyLinearVelocity = Vector3.new(4,0,0)
+    "#).exec().unwrap();
+    step(30);
+    lua.load(r#"
+        assert(deck.Position.X>1.9,tostring(deck.Position))
+        assert(math.abs(root.Position.X-deck.Position.X-offset)<.15,tostring(root.Position))
+        assert(table.concat(changes,",")=="Brick",table.concat(changes,","))
+        chassis.AssemblyLinearVelocity = Vector3.zero
+    "#).exec().unwrap();
+    step(16);
+    let stopped = state.borrow().runs;
+    step(10);
+    assert_eq!(stopped, state.borrow().runs, "rider stayed active after stopping");
+    lua.load("chassis.WeldConstraint.Enabled=false").exec().unwrap();
+    step(12);
+    lua.load(r#"
+        assert(deck.AssemblyRootPart==deck)
+        assert(math.abs(root.Position.Y-5)<.05,tostring(root.Position))
+        assert(table.concat(changes,",")=="Brick",table.concat(changes,","))
+        chassis:Destroy()
+    "#).exec().unwrap();
+    step(30);
+    lua.load(r#"
+        assert(math.abs(deck.Position.Y-.5)<.05,tostring(deck.Position))
+        assert(math.abs(root.Position.Y-4)<.05,tostring(root.Position))
+        assert(h.FloorMaterial==Enum.Material.Brick,tostring(h.FloorMaterial))
+    "#).exec().unwrap();
+}
+
+#[test]
 fn sleeping_loose_support_wakes_for_a_jump_and_catches_the_same_rider() {
     let (lua, ctx, sched) = tests::hero_world();
     let step = |n| tests::pump_frames(&lua, &ctx, &sched, n, 1. / 60.);

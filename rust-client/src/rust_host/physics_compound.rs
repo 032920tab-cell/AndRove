@@ -994,11 +994,13 @@ impl TerrainSweep<'_> {
 pub(super) struct SleepingGroups {
     members: HashMap<Arc<str>, Box<[Arc<str>]>>,
     topology: u64,
+    cursor: Option<(u64, u64)>,
 }
 
 impl SleepingGroups {
     pub(super) fn disturb(
         &mut self,
+        ctx: &world::WorldRef,
         w: &world::World,
         changed: &HashSet<Arc<str>, foldhash::fast::RandomState>,
         wake: &mut HashSet<String>,
@@ -1006,10 +1008,38 @@ impl SleepingGroups {
     ) {
         let split = self.topology != w.joint_topology_revision;
         self.topology = w.joint_topology_revision;
+        let previous = self.cursor.replace(joint_graph::topology_cursor(w));
         if self.members.is_empty() || (!split && changed.is_empty()) {
             return;
         }
+        // A retargeted weld can lose its old endpoints. Check the current
+        // component against the sleeping membership as well as the new
+        // endpoints. Unknown edits still wake both sides conservatively.
+        let graph = if split {
+            joint_graph::topology_ids_since(w, previous)
+                .filter(|ids| !ids.is_empty() && ids.iter().all(|id|
+                    w.nodes.class_name(id) == Some("WeldConstraint")))
+                .and_then(|ids| {
+                    let graph = joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid).ok()?;
+                    let mut endpoints = HashSet::new();
+                    for id in ids {
+                        let edge = graph.edge(&id)?;
+                        endpoints.extend(edge.a.iter().chain(&edge.b).cloned());
+                    }
+                    Some((graph, endpoints))
+                })
+        } else {
+            None
+        };
+        let mut seen = HashSet::default();
         for (root, children) in &self.members {
+            let split = split && !graph.as_ref().is_some_and(|(g, endpoints)| {
+                seen.clear();
+                !endpoints.contains(root.as_ref())
+                    && g.connected_ids(root, &mut seen).is_ok_and(|parts|
+                        parts.len() == children.len() && children.iter().all(|id|
+                            seen.contains(id.as_ref()) && !endpoints.contains(id.as_ref())))
+            });
             if split || children.iter().any(|m| changed.contains(m)) {
                 wake.insert(root.to_string());
             }
@@ -1031,10 +1061,11 @@ impl SleepingGroups {
     }
 
     pub(super) fn record(
-        &mut self, body: &SimulatedAssembly, bounds: &mut Aabb3, revision: u64, water: bool,
+        &mut self, body: &SimulatedAssembly, bounds: &mut Aabb3, w: &world::World, water: bool,
     ) {
         if self.members.is_empty() {
-            self.topology = revision;
+            self.topology = w.joint_topology_revision;
+            self.cursor = Some(joint_graph::topology_cursor(w));
         }
         let mut children = Vec::with_capacity(body.members.len() - 1);
         for part in &body.members {
