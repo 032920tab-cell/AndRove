@@ -2030,12 +2030,34 @@ fn active_mechanical_constraint_parts(
         return None;
     }
     if !mechanical_constraint_wants_wake(ctx, cid, &class, &att0, &att1)
+        && !(u0 != u1 && moving_support_load(ctx, &class,
+            if u0 { &part1 } else { &part0 }, if u0 { &att1 } else { &att0 }))
         && !(class == "HingeConstraint" && u0 != u1
             && read_gravity(ctx, world_root_id) > 0.
             && hinge_gravity_load(ctx, if u0 {&part0} else {&part1}, if u0 {&att0} else {&att1})) {
         return None;
     }
     Some([u0.then_some(part0), u1.then_some(part1)])
+}
+
+// An aligned joint can still transmit motion. Ignore velocity along a
+// free axis so an idle slider or a centered bearing can stay asleep.
+fn moving_support_load(ctx: &world::WorldRef, class: &str, part: &str, att: &str) -> bool {
+    if !matches!(class, "PrismaticConstraint" | "HingeConstraint" | "BallSocketConstraint")
+        || !part_has_active_local_velocity(ctx, part)
+    {
+        return false;
+    }
+    let Some((point, frame)) = read_attachment_world_frame(ctx, att) else { return false };
+    let Some((origin, _)) = read_part_frame(ctx, part) else { return false };
+    let (velocity, angular) = support_motion(ctx, part, origin, point);
+    match class {
+        "PrismaticConstraint" => non_zero_vec3(angular)
+            || non_zero_vec3(cross3(col0(&frame), velocity)),
+        "HingeConstraint" => non_zero_vec3(velocity)
+            || non_zero_vec3(cross3(col0(&frame), angular)),
+        _ => non_zero_vec3(velocity),
+    }
 }
 
 // Gravity only starts a fixed hinge if the offset produces torque
@@ -4564,6 +4586,16 @@ fn resolve_constraint_endpoint(
     }
     let (pp, pr) = read_part_frame(ctx, part_id)?;
     let (world_pos, world_rot) = compose_frame(pp, pr, att_lp, att_lr);
+    let (velocity, angular) = support_motion(ctx, part_id, pp, world_pos);
+    Some(ConstraintEndpoint::Static { world_pos, world_rot, velocity, angular })
+}
+
+fn support_motion(
+    ctx: &world::WorldRef,
+    part_id: &str,
+    pp: [f64; 3],
+    world_pos: [f64; 3],
+) -> ([f64; 3], [f64; 3]) {
     // Infinite effective mass prevents writes, but a moving anchor or an
     // omitted body still contributes its point speed to relative motion.
     let linear = read_vec3_prop(ctx, part_id, "AssemblyLinearVelocity").unwrap_or_default();
@@ -4574,12 +4606,7 @@ fn resolve_constraint_endpoint(
         let center = geometry::assembly_center_for_motion(ctx, part_id).unwrap_or(pp);
         add3(linear, cross3(angular, sub3(world_pos, center)))
     };
-    Some(ConstraintEndpoint::Static {
-        world_pos,
-        world_rot,
-        velocity,
-        angular,
-    })
+    (velocity, angular)
 }
 
 fn eval_endpoint(
@@ -4932,8 +4959,8 @@ fn project_mechanical_constraint(
             ..
         } => {
             // 1. Lock relative orientation of slider Attachment1 to rail Attachment0.
-            let (_, r0_init, _, _, inv_m0, inv_i0) = eval_endpoint(&mc.ep0, assemblies);
-            let (_, _, _, _, inv_m1, inv_i1) = eval_endpoint(&mc.ep1, assemblies);
+            let (_, r0_init, _, spin0, inv_m0, inv_i0) = eval_endpoint(&mc.ep0, assemblies);
+            let (_, r1_init, _, spin1, inv_m1, inv_i1) = eval_endpoint(&mc.ep1, assemblies);
             if let Some(spin) = spin {
                 spin.project(mc, assemblies);
             } else if inv_i0 > 0. && inv_i1 > 0. {
@@ -4947,10 +4974,9 @@ fn project_mechanical_constraint(
                 {
                     assemblies[asm_idx].rot =
                         orthonormalize(mul_mat(&r0_init, &transpose_mat(&local_rot)));
-                    assemblies[asm_idx].ang_vel = [0.0; 3];
+                    assemblies[asm_idx].ang_vel = spin0;
                 }
             } else if inv_i0 > 0.0 && inv_i1 == 0.0 {
-                let (_, r1_init, _, _, _, _) = eval_endpoint(&mc.ep1, assemblies);
                 if let ConstraintEndpoint::Assembly {
                     asm_idx,
                     local_rot,
@@ -4959,7 +4985,7 @@ fn project_mechanical_constraint(
                 {
                     assemblies[asm_idx].rot =
                         orthonormalize(mul_mat(&r1_init, &transpose_mat(&local_rot)));
-                    assemblies[asm_idx].ang_vel = [0.0; 3];
+                    assemblies[asm_idx].ang_vel = spin1;
                 }
             }
 
@@ -5012,7 +5038,10 @@ fn project_mechanical_constraint(
                     }
                 }
             }
-            let dv = sub3(sub3(v1, v0), cross3(w0, scale3(axis, s)));
+            // The rail carries the slider at its corrected station, not
+            // the overshoot distance it had before the end stop.
+            let station = if limits_enabled { s.clamp(lo, hi) } else { s };
+            let dv = sub3(sub3(v1, v0), cross3(w0, scale3(axis, station)));
             let vs = dot3(dv, axis);
             let mut vel_corr = sub3(dv, scale3(axis, vs));
             if let Some(is_lower) = limit_hit {

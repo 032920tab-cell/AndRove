@@ -176,6 +176,112 @@ fn axis_contacts_use_relative_normal_speed_for_restitution_and_friction() {
 }
 
 #[test]
+fn hinge_uses_support_motion_and_motor_speed_relative_to_the_pivot() {
+    run(r#"
+        for i,reverse in {false,true} do
+            local base,pivot = body(i*20)
+            local q,b = body(i*20+3)
+            pivot.Position = v(3,0,0)
+            base.Anchored = reverse
+            base.AssemblyLinearVelocity = v(1,2,0)
+            base.AssemblyAngularVelocity = v(4,0,2)
+            local before = base.CFrame
+            local c = Instance.new("HingeConstraint",workspace)
+            c.Attachment0,c.Attachment1 = if reverse then b else pivot,if reverse then pivot else b
+            workspace:StepPhysics(1/60,{q})
+            near(q.AssemblyAngularVelocity,v(0,0,2),"free hinge")
+            near(q.AssemblyLinearVelocity,v(1,8,0),"pivot speed")
+            c.ActuatorType = Enum.ActuatorType.Motor
+            c.AngularVelocity,c.MotorMaxTorque = 3,1e6
+            b.Position = v(0,-2,0)
+            q.CFrame = pivot.WorldCFrame*CFrame.new(0,2,0)
+            workspace:StepPhysics(1/60,{q})
+            near(q.AssemblyAngularVelocity,v(if reverse then 1 else 7,0,2),"relative motor")
+            near(q:GetVelocityAtPosition(b.WorldPosition),v(1,8,0),"offset pivot")
+            assert(base.CFrame == before)
+        end
+    "#)
+}
+
+#[test]
+fn offset_pivots_wake_aligned_hinges_and_sockets() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 0
+        base = Instance.new("Part",workspace)
+        base.Anchored,base.CanCollide = true,false
+        base.Position = Vector3.new(0,50,0)
+        local pivot = Instance.new("Attachment",base)
+        pivot.Position = Vector3.new(3,0,0)
+        tips = {}
+        for i,cls in {"HingeConstraint","BallSocketConstraint"} do
+            local tip = Instance.new("Part",workspace)
+            tip.Anchored,tip.CanCollide = false,false
+            tip.Position = pivot.WorldPosition
+            local joint = Instance.new(cls,workspace)
+            joint.Attachment0 = Instance.new("Attachment",tip)
+            joint.Attachment1 = pivot
+            tips[i] = tip
+        end
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 6, 1./60.);
+    lua.load("base.AssemblyAngularVelocity = Vector3.new(0,0,2)").exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+    lua.load(r#"
+        for _,tip in tips do
+            assert(math.abs(tip.AssemblyLinearVelocity.Y-6)<1e-4,tostring(tip.AssemblyLinearVelocity))
+        end
+        assert(math.abs(tips[1].AssemblyAngularVelocity.Z-2)<1e-4)
+        assert(tips[2].AssemblyAngularVelocity == Vector3.zero)
+    "#).exec().unwrap();
+}
+
+#[test]
+fn moving_rail_wakes_an_aligned_slider_during_normal_frames() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 0
+        base = Instance.new("Part",workspace)
+        base.Anchored,base.CanCollide = true,false
+        base.Position = Vector3.new(0,50,0)
+        q = Instance.new("Part",workspace)
+        q.Anchored,q.CanCollide = false,false
+        q.Position = Vector3.new(4,50,0)
+        local joint = Instance.new("PrismaticConstraint",workspace)
+        joint.Attachment0 = Instance.new("Attachment",base)
+        joint.Attachment1 = Instance.new("Attachment",q)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 6, 1./60.);
+    lua.load("base.AssemblyAngularVelocity = Vector3.new(0,0,2)").exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+    lua.load(r#"
+        assert(math.abs(q.AssemblyAngularVelocity.Z-2)<1e-4,tostring(q.AssemblyAngularVelocity))
+        assert(math.abs(q.AssemblyLinearVelocity.Y-8)<1e-4,tostring(q.AssemblyLinearVelocity))
+    "#).exec().unwrap();
+}
+
+#[test]
+fn prismatic_tracks_rotating_support_at_the_clamped_station() {
+    run(r#"
+        for i,reverse in {false,true} do
+            local base,rail = body(i*20)
+            local q,b = body(i*20+6)
+            base.Anchored = reverse
+            base.AssemblyLinearVelocity = v(0,3,0)
+            base.AssemblyAngularVelocity = v(0,0,2)
+            local c = Instance.new("PrismaticConstraint",workspace)
+            c.Attachment0,c.Attachment1 = if reverse then b else rail,if reverse then rail else b
+            c.LimitsEnabled,c.LowerLimit,c.UpperLimit = true,-4,4
+            workspace:StepPhysics(1/60,{q})
+            near(q.Position,base.Position+v(4,0,0))
+            near(q.AssemblyAngularVelocity,v(0,0,2),"rail spin")
+            near(q.AssemblyLinearVelocity,v(0,11,0),"clamped orbital speed")
+            near(c:GetDebugAppliedTorque(if reverse then 0 else 1),v(0,0,640),"rail torque")
+        end
+    "#)
+}
+
+#[test]
 fn socket_follows_unstepped_attachment_velocity_without_moving_its_owner() {
     run(r#"
         for i,anchored in {true,false} do

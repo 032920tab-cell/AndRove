@@ -192,8 +192,9 @@ impl Spin {
             (Some(i), None) => (i, -1.),
             _ => return,
         };
-        let (p, a, ..) = eval_endpoint(&mc.ep0, bodies);
-        let (q, b, ..) = eval_endpoint(&mc.ep1, bodies);
+        let (p, a, v0, w0, ..) = eval_endpoint(&mc.ep0, bodies);
+        let (q, b, v1, w1, ..) = eval_endpoint(&mc.ep1, bodies);
+        let (pivot_velocity, support_spin) = if sign > 0. { (v0, w0) } else { (v1, w1) };
         let body = &mut bodies[i];
         let axis = if sign > 0. { col0(&a) } else { col0(&b) };
         let arm = sub3(body.center(), if sign > 0. { q } else { p });
@@ -202,15 +203,18 @@ impl Spin {
         if inertia <= 0. {
             return;
         }
-        let momentum =
-            dot3(axis, body.momentum(body.ang_vel)) + body.mass * dot3(tangent, body.lin_vel);
+        // Project relative to the support's rigid motion. A passive hinge
+        // transmits transverse spin but cannot drive the free axis.
+        let carried = add3(pivot_velocity, cross3(support_spin, arm));
+        let momentum = dot3(axis, body.momentum(sub3(body.ang_vel, support_spin)))
+            + body.mass * dot3(tangent, sub3(body.lin_vel, carried));
         let mut speed = sign * momentum / inertia;
         if self.torque > 0. {
             let max = self.torque * h / inertia;
             speed += self.change(speed, h, &a, &b).clamp(-max, max);
         }
-        body.ang_vel = scale3(axis, sign * speed);
-        body.lin_vel = scale3(tangent, sign * speed);
+        body.ang_vel = add3(support_spin, scale3(axis, sign * speed));
+        body.lin_vel = add3(carried, scale3(tangent, sign * speed));
     }
 
     pub(super) fn hinge_project(
@@ -227,13 +231,13 @@ impl Spin {
                 return;
             }
         };
-        let (pivot, frame, ..) = eval_endpoint(anchor, bodies);
+        let (pivot, frame, velocity, angular, ..) = eval_endpoint(anchor, bodies);
         let (position, ..) = eval_endpoint(point, bodies);
         let body = &mut bodies[i];
         body.pos = add3(body.pos, sub3(pivot, position));
         let axis = col0(&frame);
-        body.ang_vel = scale3(axis, dot3(axis, body.ang_vel));
-        body.lin_vel = cross3(body.ang_vel, sub3(body.center(), pivot));
+        body.ang_vel = add3(angular, scale3(axis, dot3(axis, sub3(body.ang_vel, angular))));
+        body.lin_vel = add3(velocity, cross3(body.ang_vel, sub3(body.center(), pivot)));
     }
 
     pub(super) fn project(&self, mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
