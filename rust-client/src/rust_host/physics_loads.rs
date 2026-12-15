@@ -7,6 +7,7 @@ pub(super) type Readings = [(Arc<str>, Sample)];
 pub(super) struct Sample {
     pub applied: bool,
     force: [f64; 3],
+    other_force: [f64; 3],
     torque: [f64; 3],
     reaction: bool,
     pub other_torque: [f64; 3],
@@ -16,10 +17,65 @@ impl Sample {
     pub fn record(&mut self, force: [f64; 3], torque: [f64; 3], reaction: bool) {
         self.applied = true;
         self.force = force;
+        self.other_force = scale3(force, -1.);
         self.torque = torque;
         self.reaction = reaction;
         self.other_torque = scale3(torque, -1.);
     }
+}
+
+// Observe one solver operation, not the whole frame: contacts, gravity and
+// other joints may all change the same bodies between passes.
+pub(super) fn solve<T>(
+    sample: Option<&mut Sample>,
+    joint: &MechanicalConstraintSpec,
+    bodies: &mut [SimulatedAssembly],
+    h: f64,
+    operation: impl FnOnce(&mut [SimulatedAssembly]) -> T,
+) -> T {
+    let Some(sample) = sample else {
+        return operation(bodies);
+    };
+    let endpoints = [&joint.ep0, &joint.ep1];
+    let before = endpoints.map(|ep| {
+        ep.body().map(|i| {
+            let b = &bodies[i];
+            (i, b.lin_vel, b.ang_vel)
+        })
+    });
+    let result = operation(bodies);
+    let mut forces = [[0.; 3]; 2];
+    let mut torques = [[0.; 3]; 2];
+    for (n, old) in before.into_iter().enumerate() {
+        if let Some((i, v, w)) = old {
+            let b = &bodies[i];
+            forces[n] = scale3(sub3(b.lin_vel, v), b.mass / h);
+            torques[n] = scale3(b.momentum(sub3(b.ang_vel, w)), 1. / h);
+        }
+    }
+    let reaction = !matches!(&joint.kind, ConstraintKind::Line(line) if !line.reaction);
+    if reaction {
+        // A fixed endpoint receives no velocity update. Balance the dynamic
+        // body's wrench about the fixed attachment, including its lever arm.
+        for n in 0..2 {
+            if let ConstraintEndpoint::Static { world_pos, .. } = endpoints[n] {
+                if let Some((i, _, _)) = before[1 - n] {
+                    forces[n] = scale3(forces[1 - n], -1.);
+                    torques[n] = sub3(
+                        cross3(sub3(bodies[i].center(), *world_pos), forces[n]),
+                        torques[1 - n],
+                    );
+                }
+            }
+        }
+    }
+    sample.applied = true;
+    sample.reaction = reaction;
+    sample.force = add3(sample.force, forces[0]);
+    sample.other_force = add3(sample.other_force, forces[1]);
+    sample.torque = add3(sample.torque, torques[0]);
+    sample.other_torque = add3(sample.other_torque, torques[1]);
+    result
 }
 
 fn read(
@@ -44,7 +100,12 @@ fn read(
                 | "LinearVelocity"
                 | "AngularVelocity"
         )
-    ) {
+    ) && !ctx
+        .borrow()
+        .nodes
+        .class_name(id)
+        .is_some_and(|c| MECHANICAL_CONSTRAINT_CLASSES.contains(&c))
+    {
         return Err(err("constraint does not expose solver loads"));
     }
     let state = ensure_state(lua);
@@ -60,7 +121,7 @@ fn read(
         .map_or([0.; 3], |s| match (torque, second) {
             (true, true) => s.other_torque,
             (true, false) => s.torque,
-            (false, true) => scale3(s.force, -1.),
+            (false, true) => s.other_force,
             (false, false) => s.force,
         });
     let [x, y, z] = value.map(|v| v as f32);

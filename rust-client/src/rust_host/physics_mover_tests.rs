@@ -35,6 +35,38 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn mechanical_loads_isolate_gravity_and_accumulate_linked_socket_passes() {
+    run(r#"
+        local q,b = body(0)
+        local r,c = body(0)
+        local function link(x,y)
+            local j = Instance.new("BallSocketConstraint",workspace)
+            j.Attachment0,j.Attachment1 = x,y
+            return j
+        end
+        local left,right = link(a,b), link(b,c)
+        workspace.Gravity = 60
+        p.AssemblyLinearVelocity = v(3,0,0)
+        step()
+        local free = v(0,-1,0)
+        local function delta(part,initial)
+            return (part.AssemblyLinearVelocity-initial-free)*480
+        end
+        near(left:GetDebugAppliedForce(0),delta(p,v(3,0,0)),"left")
+        near(right:GetDebugAppliedForce(1),delta(r,Vector3.zero),"right")
+        near(left:GetDebugAppliedForce(1)+right:GetDebugAppliedForce(0),delta(q,Vector3.zero),"shared")
+        right.Enabled = false
+        p.Anchored = true
+        p.AssemblyLinearVelocity = Vector3.zero
+        q.AssemblyLinearVelocity = Vector3.zero
+        workspace:StepPhysics(1/30)
+        near(left:GetDebugAppliedForce(0),v(0,-480,0),"fixed reaction")
+        near(left:GetDebugAppliedForce(1),v(0,480,0),"supported load")
+        near(right:GetDebugAppliedForce(1),Vector3.zero,"disabled")
+    "#);
+}
+
+#[test]
 fn constraint_debug_loads_measure_world_forces_moments_and_limited_drives() {
     run(r#"
         local f = Instance.new("VectorForce",p)
@@ -1171,6 +1203,8 @@ fn sliding_pair_converts_transverse_motion_into_orbital_rotation() {
         near(q.AssemblyAngularVelocity,v(0,0,1.5))
         near(p.AssemblyLinearVelocity,v(0,.5,0))
         near(q.AssemblyLinearVelocity,v(0,6.5,0))
+        near(c:GetDebugAppliedForce(0),v(0,240,0),"transverse reaction")
+        near(c:GetDebugAppliedTorque(1),v(0,0,480),"slider moment")
     "#);
 }
 
@@ -1951,6 +1985,8 @@ fn line_force_respects_reaction_inverse_square_and_caps() {
         step()
         near(p.AssemblyLinearVelocity,v(1,0,0),"constant ignores maximum")
         near(q.AssemblyLinearVelocity,v(0,0,0),"one way")
+        near(line:GetDebugAppliedForce(0),v(480,0,0),"one-way load")
+        near(line:GetDebugAppliedForce(1),Vector3.zero,"no reaction")
         p.Position=v(0,50,0)
         p.AssemblyLinearVelocity=v(0,0,0)
         line.InverseSquareLaw=true
@@ -1960,6 +1996,7 @@ fn line_force_respects_reaction_inverse_square_and_caps() {
         step()
         near(p.AssemblyLinearVelocity,v(.5,0,0),"capped")
         near(q.AssemblyLinearVelocity,v(-.5,0,0),"reaction")
+        near(line:GetDebugAppliedForce(1),v(-240,0,0),"capped reaction")
         p.Position=v(0,50,0)
         p.AssemblyLinearVelocity=v(0,0,0)
         q.Position=v(20,50,0)
@@ -2098,6 +2135,10 @@ fn spring_offset_applies_capped_opposite_impulses_and_torques() {
         spring.Attachment0,spring.Attachment1 = a,b
         spring.FreeLength,spring.Stiffness,spring.MaxForce = 3,1000,48
         step()
+        near(spring:GetDebugAppliedForce(0),v(48,0,0),"spring load")
+        near(spring:GetDebugAppliedForce(1),v(-48,0,0),"spring reaction")
+        near(spring:GetDebugAppliedTorque(0),v(0,0,-48),"first moment")
+        near(spring:GetDebugAppliedTorque(1),v(0,0,48),"second moment")
         near(p.AssemblyLinearVelocity,v(.1,0,0))
         near(q.AssemblyLinearVelocity,v(-.1,0,0))
         near(p.AssemblyAngularVelocity,v(0,0,-.15))

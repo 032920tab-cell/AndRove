@@ -341,6 +341,8 @@ pub(super) fn settle(
     joints: &[MechanicalConstraintSpec],
     linked: &[usize],
     bodies: &mut [SimulatedAssembly],
+    readings: &mut loads::Readings,
+    h: f64,
 ) {
     if linked.is_empty() {
         return;
@@ -348,7 +350,9 @@ pub(super) fn settle(
     for _ in 0..6 {
         let mut changed = false;
         for &index in linked {
-            changed |= pin(&joints[index], bodies);
+            let mc = &joints[index];
+            changed |= loads::solve(readings.get_mut(index).map(|r| &mut r.1), mc, bodies, h,
+                |b| pin(mc, b));
         }
         if !changed {
             break;

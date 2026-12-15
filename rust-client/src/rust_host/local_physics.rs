@@ -3373,6 +3373,8 @@ fn run_simulation(
     let atmosphere = air::Air::simulation(ctx, world_root_id);
     let colliders = Colliders { scene: &scene, frozen, terrain: &terrain.cells, terrain_triggers: terrain.has_triggers };
     let linked_sockets = physics_socket::linked(&mech_constraints, assemblies.len());
+    let first_joint = readings.len();
+    readings.extend(mech_constraints.iter().map(|mc| (Arc::from(mc.id.as_str()), loads::Sample::default())));
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
     let substeps = substep_count(dt);
     let h = dt / (substeps as f64);
@@ -3398,15 +3400,18 @@ fn run_simulation(
         if drive_references != 0 {
             velocity::refresh_frames(&mut assemblies);
         }
-        for mc in &mech_constraints {
+        let (mover_loads, joint_loads) = readings.split_at_mut(first_joint);
+        let joint_loads = if substep + 1 == substeps { joint_loads } else { &mut [] };
+        for (index, mc) in mech_constraints.iter().enumerate() {
             if !matches!(mc.kind, ConstraintKind::Animation(_)) {
-                apply_constraint_actuators(mc, &mut assemblies, h);
+                loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
+                    |b| apply_constraint_actuators(mc, b, h));
             }
         }
         for asm in &mut assemblies {
             asm.step_start = asm.pos;
             if let Some(path) = &mut asm.arcs { path.clear(); }
-            accumulate_forces(ctx, asm, gravity, h, &mut readings);
+            accumulate_forces(ctx, asm, gravity, h, mover_loads);
             if let Some(air) = &atmosphere {
                 air.apply(ctx, asm, h, start_time + (substep+1) as f64*h);
             }
@@ -3415,15 +3420,17 @@ fn run_simulation(
             water.step(ctx, &mut assemblies, gravity, h);
         }
         if has_drives {
-            velocity::solve(&mut assemblies, h, &mut readings);
+            velocity::solve(&mut assemblies, h, mover_loads);
         }
         // Include gravity and other external forces in the fixed pivot solve.
-        for mc in &mech_constraints {
-            if let ConstraintKind::Animation(ref drive) = mc.kind {
-                drive.apply(mc, &mut assemblies, h);
-            }
-            if let ConstraintKind::Hinge(ref spin) = mc.kind {
-                spin.fixed_drive(mc, &mut assemblies, h);
+        for (index, mc) in mech_constraints.iter().enumerate() {
+            if matches!(mc.kind, ConstraintKind::Animation(_) | ConstraintKind::Hinge(_)) {
+                loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
+                    |b| match &mc.kind {
+                        ConstraintKind::Animation(drive) => drive.apply(mc, b, h),
+                        ConstraintKind::Hinge(spin) => spin.fixed_drive(mc, b, h),
+                        _ => unreachable!(),
+                    });
             }
         }
         flights.begin();
@@ -3473,10 +3480,11 @@ fn run_simulation(
                 &mut substep_contacts, &mut blocks,
             );
         }
-        for mc in &mech_constraints {
-            project_mechanical_constraint(mc, &mut assemblies);
+        for (index, mc) in mech_constraints.iter().enumerate() {
+            loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
+                |b| project_mechanical_constraint(mc, b));
         }
-        physics_socket::settle(&mech_constraints, &linked_sockets, &mut assemblies);
+        physics_socket::settle(&mech_constraints, &linked_sockets, &mut assemblies, joint_loads, h);
         if trace {
             for body in assemblies.iter_mut().filter(|b| spin::traced(b)) {
                 spin::waypoint(body,h);
