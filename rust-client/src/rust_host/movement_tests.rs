@@ -533,6 +533,12 @@ fn tool_lifecycle_signals_local_mouse_cas_and_grip_basis_sync() {
         tool.Deactivated:Connect(function() deactivated += 1 end)
 
         tool:Activate()
+        tool:Deactivate()
+        settle()
+        assert(activated == 0 and deactivated == 0)
+        tool.RequiresHandle = false
+        tool.Parent = char
+        tool:Activate()
         settle()
         assert(activated == 1)
         tool.Enabled = false
@@ -541,11 +547,14 @@ fn tool_lifecycle_signals_local_mouse_cas_and_grip_basis_sync() {
         assert(activated == 1) -- suppressed while disabled
         tool:Deactivate()
         settle()
-        assert(deactivated == 1)
+        assert(deactivated == 0)
         tool.Enabled = true
+        tool:Deactivate()
         tool:Activate()
         settle()
-        assert(activated == 2)
+        assert(activated == 2 and deactivated == 1)
+        tool.Parent = nil
+        settle()
 
         -- Equipping & Unequipping via EquipTool, UnequipTools, and direct Parent assignment
         local equippedCount, unequippedCount = 0, 0
@@ -566,12 +575,32 @@ fn tool_lifecycle_signals_local_mouse_cas_and_grip_basis_sync() {
             table.insert(casUnequipped, t)
         end)
 
+        tool.RequiresHandle = true
+        local dummy = Instance.new("Folder",tool)
+        dummy.Name = "Handle"
+        hum:EquipTool(tool)
+        tool:Activate()
+        tool.Parent = nil
+        settle()
+        assert(equippedCount == 0 and unequippedCount == 0)
+        assert(#casEquipped == 0 and #casUnequipped == 0 and activated == 2)
+        dummy:Destroy()
+        local handle = Instance.new("Part",tool)
+        handle.Name = "Handle"
         hum:EquipTool(tool)
         assert(tool.Parent == char)
         settle()
         assert(equippedCount == 1 and unequippedCount == 0)
         assert(typeof(lastMouse) == "Instance" and lastMouse.ClassName == "PlayerMouse")
         assert(#casEquipped == 1 and casEquipped[1] == tool and #casUnequipped == 0)
+        handle.Name = "Pending"
+        tool:Activate()
+        settle()
+        assert(activated == 2)
+        handle.Name = "Handle"
+        tool:Activate()
+        settle()
+        assert(activated == 3)
 
         hum:UnequipTools()
         assert(tool.Parent == char)

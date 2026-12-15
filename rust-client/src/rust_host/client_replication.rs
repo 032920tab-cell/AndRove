@@ -289,7 +289,7 @@ mod tests {
                 {"id":"other_hum","class_name":"Humanoid","name":"Humanoid","parent":"other"},
                 {"id":"backpack","class_name":"Backpack","name":"Backpack","parent":"player"},
                 {"id":"sword","class_name":"Tool","name":"Sword","parent":"backpack"},
-                {"id":"held","class_name":"Tool","name":"Held","parent":"char"},
+                {"id":"held","class_name":"Tool","name":"Held","parent":"char","properties":{"RequiresHandle":false}},
                 {"id":"dropped","class_name":"Tool","name":"Dropped","parent":"workspace"}
             ]
         });
@@ -384,7 +384,7 @@ mod tests {
              local held = workspace.Mover.Held
              held:Activate()
              held:Deactivate()
-             game.Players.Mover.Backpack.Sword:Activate() -- not held: local only
+             game.Players.Mover.Backpack.Sword:Activate() -- not held: ignored
              h:EquipTool(workspace.Dropped)
              stillInWorkspace = workspace:FindFirstChild('Dropped') ~= nil
              h:EquipTool(game.Players.Mover.Backpack.Sword)

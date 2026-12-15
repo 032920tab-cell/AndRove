@@ -3478,7 +3478,7 @@ fn headless_methods_for_prompts_tools_camera_and_input() {
     lua.load(r#"
         assert(results.pass and results.pass[2] == 123 and results.pass[3] == false, "game pass prompt finished")
         assert(results.product and results.product[1] == 77 and results.product[3] == false, "product prompt finished with UserId")
-        assert(activated == 1, "Tool:Activate fires Activated")
+        assert(activated == 0, "unequipped Tool:Activate must not fire Activated")
     "#).exec().unwrap();
 }
 

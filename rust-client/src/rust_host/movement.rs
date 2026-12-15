@@ -1445,9 +1445,23 @@ fn world_ptr_key(ctx: &WorldRef) -> usize {
 fn is_character_model(ctx: &WorldRef, id: &str) -> bool {
     ctx.borrow().nodes.is_live(id)
         && world::is_a(ctx, id, "Model")
-        && world::children(ctx, id)
-            .iter()
-            .any(|child| ctx.borrow().nodes.is_live(child) && world::is_a(ctx, child, "Humanoid"))
+        && ctx.borrow().first_child_of_class(id, "Humanoid").is_some()
+}
+
+fn tool_handle_ready(ctx: &WorldRef, id: &str) -> bool {
+    let world = ctx.borrow();
+    world::get_property_from_world(&world, id, "RequiresHandle")
+        .is_ok_and(|v| v.as_bool() == Some(false))
+        || world.first_child_named(id, "Handle")
+            .is_some_and(|part| world.nodes.class_name(&part).is_some_and(|c| world::class_is_a_pub(c, "BasePart")))
+}
+
+fn tool_can_activate(ctx: &WorldRef, id: &str) -> bool {
+    // Handles can arrive after the tool, or disappear while it is held.
+    // Check the current hierarchy rather than a cached equip notification.
+    ctx.borrow().nodes.live_parent_str(id).is_some_and(|parent| is_character_model(ctx, &parent))
+        && tool_handle_ready(ctx, id)
+        && !world::get_property(ctx, id, "Enabled").is_ok_and(|v| v.as_bool() == Some(false))
 }
 
 fn local_player_id(ctx: &WorldRef) -> Option<String> {
@@ -1559,6 +1573,9 @@ fn sync_tool_equip_parent(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<(
     if old_char.is_some() {
         tool_grip::release(lua, ctx, id)?;
     }
+    if !tool_handle_ready(ctx, id) {
+        return Ok(());
+    }
     // The client that holds the character welds the tool into its hand,
     // whoever moved the tool there (the server waits for that weld).
     if let Some(new_c) = new_char.as_deref().filter(|c| is_local_player_character(ctx, c)) {
@@ -1660,14 +1677,7 @@ fn tool_activate(
     if !world::is_a(ctx, id, "Tool") {
         return Err(err("Activate requires a Tool"));
     }
-    if !ctx.borrow().nodes.is_live(id) {
-        return Ok(MultiValue::new());
-    }
-    let enabled = world::get_property(ctx, id, "Enabled")
-        .ok()
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    if enabled {
+    if tool_can_activate(ctx, id) {
         super::signals::fire(lua, ctx, id, "Activated", MultiValue::new())?;
         super::client_replication::tool_event(ctx, id, "Activated");
     }
@@ -1686,7 +1696,7 @@ fn tool_deactivate(
     if !world::is_a(ctx, id, "Tool") {
         return Err(err("Deactivate requires a Tool"));
     }
-    if ctx.borrow().nodes.is_live(id) {
+    if tool_can_activate(ctx, id) {
         super::signals::fire(lua, ctx, id, "Deactivated", MultiValue::new())?;
         super::client_replication::tool_event(ctx, id, "Deactivated");
     }
