@@ -203,6 +203,50 @@ fn humanoid_rig_scales_from_baseline_and_aligns_scaled_sockets() -> mlua::Result
 }
 
 #[test]
+fn incoming_nested_rig_socket_connects_limb_and_descendants() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        for _,kind in {Enum.HumanoidRigType.R15,Enum.HumanoidRigType.R6} do
+            local rig=Instance.new("Model",workspace)
+            local h=Instance.new("Humanoid",rig)
+            h.RigType,h.AutomaticScalingEnabled=kind,false
+            local root=Instance.new("Part",rig)
+            root.Name,root.Anchored="HumanoidRootPart",true
+            root.CFrame=CFrame.new(3,4,5)*CFrame.Angles(0.25,0,0)
+            local limb,tip=Instance.new("Part",rig),Instance.new("Part",rig)
+            limb.Name,tip.Name="Arm","Hand"
+            local a=Instance.new("Attachment",root)
+            a.Name,a.Position="ArmRigAttachment",Vector3.xAxis
+            local bone=Instance.new("Bone",limb)
+            bone.CFrame=CFrame.new(0,2,0)*CFrame.Angles(0,0.5,0)
+            bone.Transform=CFrame.new(0,0,1)
+            local b=Instance.new("Attachment",bone)
+            b.Name,b.Position=a.Name,Vector3.xAxis
+            local c,d=Instance.new("Attachment",limb),Instance.new("Attachment",tip)
+            c.Name,d.Name="WristRigAttachment","WristRigAttachment"
+            c.Position=Vector3.new(0,-2,0)
+            h:BuildRigFromAttachments()
+            local arm=assert(limb:FindFirstChild("Arm"),"missing nested input "..kind.Name)
+            local offset=bone.CFrame*b.CFrame
+            if kind==Enum.HumanoidRigType.R15 then
+                offset=bone.CFrame*bone.Transform*b.CFrame
+                assert(arm.Attachment1==b and arm.Part1==limb)
+            else
+                assert(arm.Part1==limb and (arm.C1.Position-offset.Position).Magnitude<1e-5)
+            end
+            local goal=a.WorldCFrame*offset:Inverse()
+            assert((limb.Position-goal.Position).Magnitude<1e-4)
+            assert((tip.Position-(goal*c.CFrame).Position).Magnitude<1e-4)
+            assert(tip.AssemblyRootPart==root)
+            h:BuildRigFromAttachments()
+            assert(limb.Arm==arm and #limb:GetChildren()==3)
+        end
+    "#).exec()
+}
+
+#[test]
 fn rebuild_uses_live_bone_offsets_on_both_ends_of_animation_constraints() -> mlua::Result<()> {
     let lua = Lua::new();
     let world = fixture();
@@ -678,6 +722,13 @@ fn animation_constraint_views_follow_live_attachments_and_reparenting() -> mlua:
         x.CFrame = CFrame.Angles(0,1,2)
         y.Parent = a
         assert(joint.C0 == x.CFrame and joint.Part1 == a, "live update")
+        local bone = Instance.new("Bone",b)
+        x.Parent=bone
+        assert(joint.Part0==b and joint.C0==x.CFrame)
+        bone.Parent=a
+        assert(joint.Part0==a)
+        bone.Parent=nil
+        assert(joint.Part0==nil)
         assert(not pcall(function() joint.C0 = CFrame.identity end), "C0 is read only")
         assert(not pcall(function() joint.Part1 = b end), "Part1 is read only")
         joint.Attachment0 = nil

@@ -239,7 +239,7 @@ fn endpoint_value(
     if value.is_null() {
         return Ok(None);
     }
-    let mut id = value
+    let id = value
         .get("$ref")
         .and_then(Json::as_str)
         .ok_or_else(|| err("invalid joint endpoint reference"))?
@@ -262,18 +262,21 @@ fn endpoint_value(
     if !attachment {
         return Ok(Some(id));
     }
+    attachment_part(ctx, id, |parent| deps.push(parent.to_owned()))
+}
+
+pub(super) fn attachment_part(
+    ctx: &world::World,
+    mut id: String,
+    mut visit: impl FnMut(&str),
+) -> mlua::Result<Option<String>> {
     let mut seen = HashSet::new();
     loop {
-        if !seen.insert(id.clone()) || seen.len() > 100_000 {
-            return Err(err(
-                "attachment endpoint ancestry contains a cycle or exceeds its limit",
-            ));
-        }
         let Some(parent) = ctx.nodes.parent(&id).flatten() else {
             return Ok(None);
         };
         id = parent;
-        deps.push(id.clone());
+        visit(&id);
         if !ctx.nodes.contains_key(&id) {
             return Err(err("attachment endpoint ancestor is unresolved"));
         }
@@ -285,6 +288,11 @@ fn endpoint_value(
         }
         if is_a_in(ctx, &id, "WorldRoot") {
             return Ok(None);
+        }
+        if !seen.insert(id.clone()) || seen.len() >= 100_000 {
+            return Err(err(
+                "attachment endpoint ancestry contains a cycle or exceeds its limit",
+            ));
         }
     }
 }

@@ -4540,7 +4540,9 @@ fn read_entry_property(
             if key.starts_with('C') {
                 return get_property_from_world(world, &att, "CFrame");
             }
-            return Ok(world.nodes.parent(&att).flatten().map_or(Json::Null, |p| json!({"$ref": p})));
+            // Part0/Part1 refer to the physics endpoint, not an intervening bone.
+            let part = super::joint_graph::attachment_part(world, att, |_| {}).ok().flatten();
+            return Ok(part.map_or(Json::Null, |p| json!({"$ref": p})));
         }
         return constructor_default(class_name, key).map(|(value, _)| value);
     }

@@ -105,7 +105,7 @@ fn collect(ctx: &WorldRef, model: &str, swap: Option<&Swap>, animated: bool) -> 
                 direct: true,
             });
         }
-        // Extended skeletons can put an outgoing socket beneath a bone.
+        // Extended skeletons can put either end of a link beneath a bone.
         // Use its transform relative to the part, not just the last local offset.
         while let Some(bone) = bones.pop_front() {
             let mut nested = vec![(bone, None::<CFrameValue>)];
@@ -205,9 +205,9 @@ fn tree(ctx: &WorldRef, parts: &[Part], root: usize) -> Vec<Link> {
     let mut inputs = HashMap::<&str, VecDeque<(usize, usize)>>::new();
     for (i, part) in parts.iter().enumerate() {
         for (j, socket) in part.sockets.iter().enumerate() {
-            if socket.direct {
-                inputs.entry(&socket.name).or_default().push_back((i, j));
-            }
+            // Collection already resolved duplicate names on this part.
+            // Nested sockets carry a part-relative frame just like direct ones.
+            inputs.entry(&socket.name).or_default().push_back((i, j));
         }
     }
     let mut visited = vec![false; parts.len()];
