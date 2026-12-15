@@ -5981,6 +5981,105 @@ fn gravity_starts_offset_sockets_and_welded_pendulums_in_both_orders() {
 }
 
 #[test]
+fn vehicle_seat_motor_conserves_momentum_and_limits_drive_torque() {
+    run(r#"
+        local seat=Instance.new("VehicleSeat",workspace)
+        seat.CanCollide=false
+        seat.Size=p.Size
+        seat.CustomPhysicalProperties=p.CustomPhysicalProperties
+        seat.CFrame=p.CFrame*CFrame.new(-3,0,0)
+        local axle=Instance.new("Rotate",seat)
+        axle.Part0,axle.Part1=seat,p
+        axle.C1=CFrame.Angles(0,math.pi/2,0)
+        axle.C0=CFrame.new(3,0,0)*axle.C1
+        seat.MaxSpeed,seat.Torque,seat.Throttle=20,32,1
+        step()
+        -- Two free cubes: Ixx = 8*(4+4)/12. One frame of 32 torque
+        -- adds opposite angular velocities of 0.1 rad/s.
+        near(p.AssemblyAngularVelocity,v(-.1,0,0),"wheel")
+        near(seat.AssemblyAngularVelocity,v(.1,0,0),"chassis")
+        near(p.AssemblyLinearVelocity,v(0,0,0))
+        near(seat.AssemblyLinearVelocity,v(0,0,0))
+        seat.ThrottleFloat=-1
+        step()
+        near(p.AssemblyAngularVelocity,v(0,0,0),"reverse wheel")
+        near(seat.AssemblyAngularVelocity,v(0,0,0),"reverse chassis")
+    "#);
+}
+
+#[test]
+fn vehicle_seat_drives_mirrored_legacy_axles_through_a_weld() {
+    let (lua,ctx,sched)=tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=0
+        seat=Instance.new("VehicleSeat",workspace)
+        seat.Anchored,seat.CanCollide=true,false
+        seat.CFrame=CFrame.new(0,50,0)*CFrame.Angles(0,.7,0)
+        seat.MaxSpeed,seat.Torque,seat.TurnSpeed=20,100000,2
+        local chassis=Instance.new("Part",workspace)
+        chassis.CFrame=seat.CFrame
+        chassis.CanCollide=false
+        local weld=Instance.new("WeldConstraint",workspace)
+        weld.Part0,weld.Part1=seat,chassis
+        wheels={}
+        for _,side in {-1,1} do
+            local wheel=Instance.new("Part",workspace)
+            wheel.CanCollide=false
+            wheel.Size=Vector3.new(1,4,4)
+            wheel.CFrame=seat.CFrame*CFrame.new(side*3,0,0)
+            local axle=Instance.new("Rotate",chassis)
+            local basis=CFrame.Angles(0,side*math.pi/2,0)
+            local offset=CFrame.new(side*3,0,0)*basis
+            if side==1 then
+                axle.Part0,axle.Part1=chassis,wheel
+                axle.C0,axle.C1=offset,basis
+            else
+                axle.Part0,axle.Part1=wheel,chassis
+                axle.C0,axle.C1=basis,offset
+            end
+            wheels[side]=wheel
+        end
+        function speed(side,expected)
+            local actual=wheels[side].AssemblyAngularVelocity:Dot(seat.CFrame.RightVector)
+            assert(math.abs(actual-expected)<.001,side..": "..actual.." expected "..expected)
+        end
+        assert(seat.AreHingesDetected==2)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,3,1./60.);
+    lua.load("seat.ThrottleFloat=.5").exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+    lua.load(r#"
+        speed(-1,-5) speed(1,-5)
+        seat.SteerFloat=.5
+        workspace:StepPhysics(1/60)
+        speed(-1,-6.5) speed(1,-3.5)
+        seat.SteerFloat=0
+        seat.Throttle=-1
+        assert(seat.ThrottleFloat==-1 and seat.Throttle==-1)
+        workspace:StepPhysics(1/60)
+        speed(-1,10) speed(1,10)
+        seat.Disabled=true
+        seat.ThrottleFloat=1
+        assert(seat.Throttle==1)
+        workspace:StepPhysics(1/60)
+        speed(-1,10) speed(1,10)
+        seat.Disabled=false
+        seat.Torque=0
+        workspace:StepPhysics(1/60)
+        speed(-1,10) speed(1,10)
+        seat.Torque=100000
+        workspace:StepPhysics(1/60)
+        speed(-1,-10) speed(1,-10)
+        seat.Steer=-1
+        assert(seat.SteerFloat==-1)
+        seat.SteerFloat=1
+        assert(seat.Steer==1)
+        seat.Steer=0
+        assert(seat.SteerFloat==0)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn legacy_rotate_pins_offset_wheels_and_allows_only_axial_spin() {
     run(r#"
         p.Anchored=true

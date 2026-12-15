@@ -54,6 +54,8 @@ mod physics_socket;
 mod pivots;
 #[path = "physics_joints.rs"]
 mod physics_joints;
+#[path = "physics_vehicle.rs"]
+mod vehicle;
 use physics_joints::{wake_connected, JointInputs};
 #[path = "physics_contact_blocks.rs"]
 mod contact_blocks;
@@ -2161,6 +2163,7 @@ fn active_mover_target_part(
 // when possible; after rewiring, visit only queried rigid components.
 #[derive(Default)]
 struct WakePins {
+    vehicles: std::cell::OnceCell<vehicle::Vehicles>,
     cached: Option<(Rc<WorkspaceScan>, Rc<Scene>)>,
     graph: std::cell::OnceCell<Option<Rc<joint_graph::Graph>>>,
     components: HashMap<String, bool, foldhash::fast::RandomState>,
@@ -2285,7 +2288,8 @@ fn active_mechanical_constraint_parts(
     }
     if legacy {
         let ((p,r),(q,s)) = physics_joints::rotate_frames(ctx, cid, &part0, &part1)?;
-        let spin = cylinder::Spin::passive_hinge();
+        let spin = pins.vehicles.get_or_init(|| vehicle::Vehicles::read(ctx, world_root_id))
+            .motor(ctx, cid, &part0, &part1);
         if len3(sub3(p,q)) <= 1e-4 && !spin.wake(&r,&s) {
             if u0 == u1 { return None; }
             let (base, tip, pivot) = if u0 { (&part1,&part0,q) } else { (&part0,&part1,p) };
@@ -4049,9 +4053,16 @@ fn run_simulation(
                 member_lookup.insert(id.as_ref(), (asm_idx, index));
             }
         }
+        let vehicles = std::cell::OnceCell::new();
         for joint in joints {
             let parts = [joint.part0, joint.part1];
-            if let Some(spec) = build_mechanical_constraint_spec(ctx, joint, &member_lookup, &assemblies) {
+            if let Some(mut spec) = build_mechanical_constraint_spec(ctx, joint, &member_lookup, &assemblies) {
+                if spec.class == "Rotate" {
+                    if let ConstraintKind::Hinge(spin) = &mut spec.kind {
+                        **spin = vehicles.get_or_init(|| vehicle::Vehicles::read(ctx, world_root_id))
+                            .motor(ctx, &spec.id, parts[0], parts[1]);
+                    }
+                }
                 if may_substep {
                     for (side, ep) in [&spec.ep0, &spec.ep1].into_iter().enumerate() {
                         let ConstraintEndpoint::Static { velocity, angular, .. } = ep else { continue };

@@ -4964,6 +4964,11 @@ fn derived_view(
         return super::sequences::closest_brick_json(&color).ok();
     }
     match key {
+        "Throttle" | "Steer" if class == "VehicleSeat" => {
+            let source = if key == "Throttle" { "ThrottleFloat" } else { "SteerFloat" };
+            let input = get_property_from_entry(world, id, source, entry).ok()?.as_f64()?;
+            Some(Json::from(input.clamp(-1., 1.).round() as i64))
+        }
         "PrimaryAxis" | "SecondaryAxis" if class == "AlignOrientation" => {
             let goal = get_property_from_entry(world, id, "CFrame", entry).ok()?;
             super::movement::goal_axis(&goal, key).ok()
@@ -5023,6 +5028,8 @@ fn derived_of(class: &str, key: &str) -> Option<(String, bool)> {
         return None;
     }
     match key {
+        "ThrottleFloat" if class == "VehicleSeat" => Some(("Throttle".into(), false)),
+        "SteerFloat" if class == "VehicleSeat" => Some(("Steer".into(), false)),
         "FontFace" if super::reflection::derives_font(class) => Some(("Font".into(), false)),
         "TextSize" if super::reflection::derives_font(class) => Some(("FontSize".into(), false)),
         "Interactable" if class_is_a(class, "GuiObject") => Some(("GuiState".into(), false)),
@@ -5034,6 +5041,15 @@ fn derived_of(class: &str, key: &str) -> Option<(String, bool)> {
 
 /// A write of a computed property goes to the property it is computed from.
 fn derived_write(class: &str, key: &str, value: &Json) -> mlua::Result<Option<(&'static str, Json)>> {
+    // Local writes have no per-property network revision. Keep one source
+    // of truth even when switching input APIs several times in one frame.
+    if class == "VehicleSeat" && matches!(key, "Throttle" | "Steer") {
+        let source = if key == "Throttle" { "ThrottleFloat" } else { "SteerFloat" };
+        let input = value.as_f64().ok_or_else(|| mlua::Error::RuntimeError(
+            format!("VehicleSeat.{key} expects a number")
+        ))?;
+        return Ok(Some((source, Json::from(input.trunc().clamp(-1., 1.)))));
+    }
     if let Some(twin) = super::reflection::brick_color_twin(class, key) {
         return Ok(Some((twin, super::sequences::brick_color3_json(value)?)));
     }

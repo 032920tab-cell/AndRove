@@ -41,6 +41,16 @@ pub(super) struct Spin {
 }
 
 impl Spin {
+    pub(super) fn wheel(speed: f64, torque: f64) -> Self {
+        Self {
+            mode: 1,
+            speed,
+            torque,
+            acceleration: f64::INFINITY,
+            ..Self::passive_hinge()
+        }
+    }
+
     pub(super) fn has_stops(&self) -> bool {
         self.limits.is_some()
     }
