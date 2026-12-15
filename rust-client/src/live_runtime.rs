@@ -1429,7 +1429,7 @@ pub struct LiveRuntime {
     session_rtt: SessionRtt,
     last_session_stats: Option<Value>,
     private_server: Option<Value>,
-    pub(crate) session_place: Option<(i64, i64)>,
+    pub(crate) session_place: Option<Value>,
     roblox_locale: Option<String>,
     session_player: Option<SessionPlayer>,
 }
@@ -1711,8 +1711,8 @@ impl LiveRuntime {
             if let Some(player) = self.session_player.take() {
                 player.install(&mut snapshot);
             }
-            if let Some((place, universe)) = self.session_place {
-                snapshot["session_place"] = json!({"PlaceId":place, "GameId":universe});
+            if let Some(place) = self.session_place.take() {
+                snapshot["session_place"] = place;
             }
             if let Some(private_server) = &self.private_server {
                 snapshot
@@ -3005,6 +3005,16 @@ fn vm_loop(
     report
 }
 
+pub(crate) fn session_place_metadata((place, universe): (i64, i64), fields: &Value) -> Value {
+    let mut row = json!({"PlaceId":place, "GameId":universe});
+    for key in ["PlaceVersion", "CreatorId", "CreatorType"] {
+        if let Some(value) = fields[key].as_u64() {
+            row[key] = value.into();
+        }
+    }
+    row
+}
+
 // Retain only validated public values, bound to the issued account.
 struct SessionPlayer {
     user: u64,
@@ -3220,17 +3230,24 @@ mod tests {
             compact_snapshot(&mut snapshot, &view).unwrap();
             Runtime::new_with_shared_world(snapshot, 32, &view).unwrap()
         };
-        let ids = json!({"PlaceId":9000000001_u64,"GameId":77});
+        let issued = json!({"PlaceVersion":819,"CreatorId":9000000002_u64,"CreatorType":"Group",
+            "ServerRegion":"IAD","CountryCode":"US"});
+        let fields = crate::login::retain_issued_game_fields(issued.as_object().unwrap());
+        let ids = session_place_metadata((9000000001,77), &fields);
+        assert_eq!(ids.as_object().unwrap().len(), 5);
         let mut first = runtime(ids.clone(), json!({}));
-        let mut second = runtime(ids, json!({"PlaceId":42,"GameId":0}));
+        let mut reassigned = runtime(ids.clone(), json!({"PlaceId":43}));
+        let mut second = runtime(ids, json!({"PlaceId":42,"GameId":0,"PlaceVersion":0,
+            "CreatorId":7,"CreatorType":{"$enum":{"type":"CreatorType","name":"User","value":0}}}));
         let mut offline = runtime(Value::Null, json!({}));
         for (vm, expected) in [
-            (&mut first, json!([9000000001.0,77.0])),
-            (&mut second, json!([42.0,0.0])),
-            (&mut offline, json!([0.0,0.0])),
+            (&mut first, json!([9000000001.0,77.0,819.0,9000000002.0,true,""])),
+            (&mut reassigned, json!([43.0,0.0,0.0,0.0,false,""])),
+            (&mut second, json!([42.0,0.0,0.0,7.0,false,""])),
+            (&mut offline, json!([0.0,0.0,0.0,0.0,false,""])),
         ] {
             let reply = vm.call(json!({"op":"execute","timeout_ms":500,
-                "source":"return game.PlaceId,game.GameId"})).unwrap();
+                "source":"return game.PlaceId,game.GameId,game.PlaceVersion,game.CreatorId,game.CreatorType==Enum.CreatorType.Group,game.ServerRegion"})).unwrap();
             successful(&reply).unwrap();
             assert_eq!(reply["values"], expected);
         }

@@ -246,7 +246,7 @@ const ISSUED_JOIN_FIELDS: &[&str] = &[
     "ImageTranslationContentVariantType",
 ];
 
-/// Keep only issued fields needed by packets 138/144, rather than retaining
+/// Keep only issued fields needed by packets 138/144 and the runtime, rather than retaining
 /// the whole HTTPS allocation document and its unrelated transport metadata.
 pub(crate) fn retain_issued_game_fields(join: &serde_json::Map<String, Value>) -> Value {
     let mut fields=serde_json::Map::new();
@@ -255,6 +255,24 @@ pub(crate) fn retain_issued_game_fields(join: &serde_json::Map<String, Value>) -
         "RawJoinData","ClientJoinData","GameJoinContext","ClientTicket","SessionId",
     ]) {
         if let Some(value)=join.get(key) {fields.insert(key.to_owned(),value.clone());}
+    }
+    // Public DataModel fields only. These are not packet-144 properties.
+    if let Some(version) = join.get("PlaceVersion").and_then(Value::as_u64)
+        .filter(|v| *v <= i32::MAX as u64)
+    {
+        fields.insert("PlaceVersion".into(), version.into());
+    }
+    let creator_type = match join.get("CreatorType") {
+        Some(Value::String(kind)) if kind == "User" => Some(0),
+        Some(Value::String(kind)) if kind == "Group" => Some(1),
+        Some(kind) => kind.as_u64().filter(|k| *k <= 1),
+        None => None,
+    };
+    if let (Some(kind), Some(id)) = (creator_type, join.get("CreatorId").and_then(Value::as_u64)
+        .filter(|id| (1..=9_007_199_254_740_991).contains(id)))
+    {
+        fields.insert("CreatorId".into(), id.into());
+        fields.insert("CreatorType".into(), kind.into());
     }
     Value::Object(fields)
 }
@@ -720,11 +738,22 @@ mod tests {
         let mut join=json!({"UserId":42,"ClientTicket":"owned-ticket","SessionId":"owned-session",
             "RawJoinData":"issued-data","CountryCode":"US","AgeChecked":1,"NetStackTokenValue":"do-not-retain"});
         join["ExtraLargeUnrelatedObject"]=json!(["ignored"]);
+        join["CreatorType"]=json!("Group");
+        join["CreatorId"]=json!(9000000001_u64);
+        join["PlaceVersion"]=json!(823);
         let compact=retain_issued_game_fields(join.as_object().unwrap());
+        assert_eq!(compact["CreatorType"],1);
+        assert_eq!(compact["CreatorId"],9000000001_u64);
+        assert_eq!(compact["PlaceVersion"],823);
         assert_eq!(protocol_sync(&join,None,Some((13,14))).unwrap(),protocol_sync(&compact,None,Some((13,14))).unwrap());
         assert_eq!(ticket_packet(&join).unwrap(),ticket_packet(&compact).unwrap());
         assert!(compact.get("NetStackTokenValue").is_none());
         assert!(compact.get("ExtraLargeUnrelatedObject").is_none());
+        for (id, kind) in [(json!(0),json!(1)),(json!(42),json!(2)),
+            (json!(9007199254740992_u64),json!("User")),(json!(42),Value::Null)] {
+            let input=json!({"CreatorId":id,"CreatorType":kind,"PlaceVersion":2147483648_u64});
+            assert_eq!(retain_issued_game_fields(input.as_object().unwrap()),json!({}));
+        }
     }
 
     #[test]

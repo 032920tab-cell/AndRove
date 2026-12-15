@@ -4525,7 +4525,8 @@ pub fn run_with_options(
             )?;
             engine.set_roblox_locale(issued.game_join_fields.get("RobloxLocale").and_then(serde_json::Value::as_str));
             engine.set_session_player(issued.user_id, &issued.game_join_fields);
-            engine.session_place = session_place;
+            engine.session_place = session_place.map(|ids|
+                crate::live_runtime::session_place_metadata(ids, &issued.game_join_fields));
             if let Some(id) = issued.private_server_routing_id() {
                 engine.set_private_server(id, issued.private_server_owner_id.unwrap_or(0));
             }

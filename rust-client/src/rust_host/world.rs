@@ -4425,13 +4425,30 @@ fn get_property_from_entry(
     key: &str,
     entry: &world_nodes::NodeEntry,
 ) -> mlua::Result<Json> {
-    if matches!(key, "PlaceId" | "GameId") && entry.class_name() == "DataModel"
+    if matches!(key, "PlaceId" | "GameId" | "PlaceVersion" | "CreatorType" | "CreatorId")
+        && entry.class_name() == "DataModel"
         && matches!(stored_parts(world, id, key), (None, None))
     {
-        if let Some(value) = world.snapshot.get("session_place").and_then(|row| row.get(key))
-            .and_then(Json::as_u64).filter(|id| *id <= 9_007_199_254_740_991)
-        {
-            return Ok(value.into());
+        if let Some(row) = world.snapshot.get("session_place") {
+            let number = |field: &str| row[field].as_u64().filter(|id| *id <= 9_007_199_254_740_991);
+            if key != "PlaceId" {
+                let (local, received) = stored_parts(world, id, "PlaceId");
+                if let Some(place) = local.or(received) {
+                    if place.as_f64() != number("PlaceId").map(|id| id as f64) {
+                        return read_entry_property(world, id, key, entry);
+                    }
+                }
+            }
+            let value = match key {
+                "PlaceVersion" => number(key).filter(|v| *v <= i32::MAX as u64).map(Json::from),
+                "CreatorType" | "CreatorId" => number("CreatorId").filter(|id| *id > 0)
+                    .zip(number("CreatorType").filter(|k| *k <= 1))
+                    .and_then(|(id, kind)| if key == "CreatorType" {
+                        enum_item_for("DataModel", key, kind as i64)
+                    } else { Some(id.into()) }),
+                _ => number(key).map(Json::from),
+            };
+            if let Some(value) = value { return Ok(value); }
         }
     }
     if matches!(key,
@@ -5262,6 +5279,7 @@ fn client_omitted_default(class: &str, key: &str, complete: bool, local: bool) -
             // The joined server's place and universe (0 offline, as in Studio).
             "PlaceId" | "GameId" => Some(json!(0)),
             "PlaceVersion" => Some(json!(0)),
+            "ServerRegion" => Some(json!("")),
             "Genre" => Some(json!({"$enum":{"type":"Genre","name":"All","value":1}})),
             _ => None,
         };
