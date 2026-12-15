@@ -3456,6 +3456,12 @@ fn run_simulation(
                     );
                     if state == 12 { gait.grip = ctrl.grip; }
                     gait.base = ctrl.floor_velocity;
+                    // Anchored targets keep their pose during integration.
+                    // Moving assemblies still require a fresh pose at writeback.
+                    gait.destination = ctrl.move_to.as_ref()
+                        .filter(|goal| goal.part_id.as_deref().is_none_or(|part|
+                            read_bool(ctx, part, "Anchored") == Some(true)))
+                        .and_then(|goal| resolve_move_to_goal(ctx, &hid, goal));
                     gait.loose = ctrl.loose_support.is_some() && was_grounded;
                     gait.rotate = settings.rotate;
                     if can_swim {
@@ -5571,7 +5577,7 @@ fn finalize_humanoid_step(
                     } else {
                         (target[0] - asm.pos[0]).hypot(target[2] - asm.pos[2])
                     };
-                    if dist <= MOVE_TO_ARRIVAL_RADIUS {
+                    if dist <= MOVE_TO_ARRIVAL_RADIUS || asm.walk.as_ref().is_some_and(|w| w.passed_goal) {
                         arrival = Some(goal.sequence);
                         ctrl.move_to = None;
                         ctrl.swim_y = 0.;
@@ -5582,6 +5588,7 @@ fn finalize_humanoid_step(
     }
 
     let arrived_after_step = arrival.is_some();
+    let coasting = asm.walk.as_ref().is_some_and(|w| w.coasting);
     if let Some(sequence) = arrival {
         crate::rust_host::movement::finish_local_walk(ctx, hid, sequence)?;
         world::set_engine_property(
@@ -5592,13 +5599,18 @@ fn finalize_humanoid_step(
             None,
         )?;
         world::set_engine_property(ctx, hid, "__HumanoidMoveInput", json!([0.0, 0.0, 0.0]), None)?;
-        world::set_engine_property(
-            ctx,
-            &asm.root_id,
-            "AssemblyLinearVelocity",
-            json!({"$vector3": [0.0, if swimming { 0. } else { asm.lin_vel[1] }, 0.0]}),
-            None,
-        )?;
+        // Once a post-arrival substep has run, its resolved velocity already
+        // includes transport, gravity and any blocking contacts.
+        if !coasting {
+            let base = asm.walk.as_ref().map_or([0.; 3], |walk| walk.base);
+            world::set_engine_property(
+                ctx,
+                &asm.root_id,
+                "AssemblyLinearVelocity",
+                json!({"$vector3": [base[0], if swimming { 0. } else { asm.lin_vel[1] }, base[2]]}),
+                None,
+            )?;
+        }
         signals::fire(
             lua,
             ctx,
@@ -5636,7 +5648,7 @@ fn finalize_humanoid_step(
             if entered_running {
                 emit_humanoid_state_change(lua, ctx, hid, 8)?;
             }
-            let horiz_speed = if arrived_after_step {
+            let horiz_speed = if arrived_after_step && !coasting {
                 0.0
             } else {
                 let base = asm.walk.as_ref().map_or([0.; 3], |w| w.base);

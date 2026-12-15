@@ -154,6 +154,50 @@ fn disabled_running_does_not_emit_a_rejected_entry_speed() {
 }
 
 #[test]
+fn conveyor_carries_character_past_a_move_goal_without_losing_arrival() {
+    let (lua, ctx, sched) = tests::hero_world();
+    lua.load(r#"
+        local h=workspace.Hero.Humanoid
+        local root=workspace.Hero.HumanoidRootPart
+        workspace.Baseplate.AssemblyLinearVelocity=Vector3.new(36,0,0)
+        results={}
+        h.MoveToFinished:Connect(function(ok) table.insert(results,tostring(ok)) end)
+        h:MoveTo(Vector3.new(7,3,0))
+        workspace:StepPhysics(.5)
+        assert(root.Position.X>18 and root.Position.X<21,tostring(root.Position))
+        assert(h.MoveDirection==Vector3.zero,tostring(h.MoveDirection))
+        assert(math.abs(root.AssemblyLinearVelocity.X-36)<.01,tostring(root.AssemblyLinearVelocity))
+        assert(h:GetRelativeVelocityAtFloor().Magnitude<.01)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+    lua.load("assert(table.concat(results,',')=='true',table.concat(results,','))").exec().unwrap();
+}
+
+#[test]
+fn arrival_on_a_belt_does_not_restore_speed_blocked_by_a_wall() {
+    run(r#"
+        workspace.Baseplate.AssemblyLinearVelocity=v(36,0,0)
+        block(12,6,0,.5,12,12)
+        h:MoveTo(v(7,3,0), workspace.Baseplate)
+        workspace:StepPhysics(.5)
+        assert(h.MoveDirection==Vector3.zero,tostring(h.MoveDirection))
+        assert(math.abs(root.Position.X-11)<.02,tostring(root.Position))
+        assert(math.abs(root.AssemblyLinearVelocity.X)<.01,tostring(root.AssemblyLinearVelocity))
+        assert(math.abs(h:GetRelativeVelocityAtFloor().X+36)<.01)
+    "#);
+}
+
+#[test]
+fn conveyor_passing_beside_a_goal_does_not_finish_the_walk() {
+    run(r#"
+        workspace.Baseplate.AssemblyLinearVelocity=v(0,0,36)
+        h:MoveTo(v(7,3,0))
+        workspace:StepPhysics(.5)
+        assert(h.MoveDirection.Magnitude>.9,tostring(h.MoveDirection))
+    "#);
+}
+
+#[test]
 fn complete_jump_in_one_step_preserves_landing_events() {
     let (lua, ctx, sched) = tests::hero_world();
     lua.load(r#"
