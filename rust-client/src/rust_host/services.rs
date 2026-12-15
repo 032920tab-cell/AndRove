@@ -1699,17 +1699,17 @@ fn player_method(
         }
         "IsInGroup" => {
             let group_id = exact_i64_arg(&values, "IsInGroup", "groupId")?;
-            let (in_group, _, _) = player_group_info(ctx, id, group_id);
+            let (in_group, _, _) = player_group_info(lua, ctx, id, group_id, true)?;
             result.push_back(Value::Boolean(in_group));
         }
         "GetRankInGroup" => {
             let group_id = exact_i64_arg(&values, "GetRankInGroup", "groupId")?;
-            let (_, rank, _) = player_group_info(ctx, id, group_id);
+            let (_, rank, _) = player_group_info(lua, ctx, id, group_id, false)?;
             result.push_back(Value::Integer(rank));
         }
         "GetRoleInGroup" => {
             let group_id = exact_i64_arg(&values, "GetRoleInGroup", "groupId")?;
-            let (_, _, role) = player_group_info(ctx, id, group_id);
+            let (_, _, role) = player_group_info(lua, ctx, id, group_id, false)?;
             result.push_back(Value::String(lua.create_string(&role)?));
         }
         "HasAppearanceLoaded" => {
@@ -1810,29 +1810,12 @@ fn player_friend_override(lua: &Lua, ctx: &WorldRef, player_id: &str, own_uid: O
     Ok(legacy)
 }
 
-fn player_group_info(ctx: &WorldRef, player_id: &str, group_id: i64) -> (bool, i64, String) {
-    let world = ctx.borrow();
-    let key = group_id.to_string();
-    let group_entry = world
-        .nodes
-        .peek(player_id)
-        .and_then(|n| n.local_overrides.get("__Groups"))
-        .and_then(|g| g.get(&key))
-        .or_else(|| world.snapshot.get("groups").and_then(|g| g.get(&key)));
-    if let Some(entry) = group_entry {
-        let rank = entry
-            .get("rank")
-            .and_then(Json::as_i64)
-            .unwrap_or(1)
-            .clamp(0, 255);
-        let role = entry
-            .get("role")
-            .and_then(Json::as_str)
-            .unwrap_or(if rank > 0 { "Member" } else { "Guest" })
-            .to_owned();
-        return (rank > 0, rank, role);
-    }
-    (false, 0, "Guest".to_owned())
+fn player_group_info(
+    lua: &Lua, ctx: &WorldRef, player: &str, group: i64, membership_only: bool,
+) -> mlua::Result<(bool, i64, String)> {
+    let user = player_user_id(ctx, player);
+    Ok(super::web_lookup::known_group(lua, ctx, player, user, group, membership_only)?
+        .unwrap_or_else(|| (false, 0, "Guest".to_owned())))
 }
 
 fn is_character_appearance_class(ctx: &WorldRef, child_id: &str) -> bool {

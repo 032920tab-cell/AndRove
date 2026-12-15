@@ -356,24 +356,14 @@ fn values(items: Vec<Value>) -> MultiValue {
 
 // ---------- groups ----------
 
-/// Group data the session already has (a replicated or test-provided
-/// `groups` map). Used before asking Roblox.
-fn known_group(ctx: &WorldRef, player: &str, group: i64) -> Option<(bool, i64, String)> {
-    let world = ctx.borrow();
-    let key = group.to_string();
-    let entry = world
-        .nodes
-        .peek(player)
-        .and_then(|n| n.local_overrides.get("__Groups").cloned())
-        .and_then(|g| g.get(&key).cloned())
-        .or_else(|| world.snapshot.get("groups").and_then(|g| g.get(&key)).cloned())?;
+fn legacy_group(entry: &Json) -> (bool, i64, String) {
     let rank = entry.get("rank").and_then(Json::as_i64).unwrap_or(1).clamp(0, 255);
     let role = entry
         .get("role")
         .and_then(Json::as_str)
         .unwrap_or(if rank > 0 { "Member" } else { "Guest" })
         .to_owned();
-    Some((rank > 0, rank, role))
+    (rank > 0, rank, role)
 }
 
 fn group_roles_request(user_id: i64) -> Request {
@@ -423,18 +413,36 @@ impl Membership {
     }
 }
 
-fn group_starter(lua: &Lua, ctx: &WorldRef, player: &str, args: MultiValue, method: &'static str, pick: fn(&Lua, (bool, i64, String)) -> mlua::Result<Value>) -> mlua::Result<Start> {
-    let group = integer(&args, 0, method, "groupId")?;
-    if let Some(known) = known_group(ctx, player, group) {
-        return Ok(Start::Ready(values(vec![pick(lua, known)?])));
+pub(super) fn known_group(
+    lua: &Lua, ctx: &WorldRef, player: &str, user: i64, group: i64, membership_only: bool,
+) -> mlua::Result<Option<(bool, i64, String)>> {
+    let key = group.to_string();
+    if let Some(entry) = ctx.borrow().nodes.peek(player)
+        .and_then(|n| n.local_overrides.get("__Groups"))
+        .and_then(|g| g.get(&key))
+    {
+        return Ok(Some(legacy_group(entry)));
     }
-    let user = user_id_of(ctx, player)?;
-    let membership_only = method == "IsInGroup";
     let mut found = Membership::default();
     if super::client_data::visit_groups(lua, ctx, user, |row| {
         Ok(found.needs_more(row, group, membership_only))
     })? {
-        return Ok(Start::Ready(values(vec![pick(lua, found.result())?])));
+        return Ok(Some(found.result()));
+    }
+    // The legacy map is not keyed by user. It belongs to the joining player.
+    let world = ctx.borrow();
+    if world.snapshot["local_player"].as_str() != Some(player) {
+        return Ok(None);
+    }
+    Ok(world.snapshot["groups"].get(&key).map(legacy_group))
+}
+
+fn group_starter(lua: &Lua, ctx: &WorldRef, player: &str, args: MultiValue, method: &'static str, pick: fn(&Lua, (bool, i64, String)) -> mlua::Result<Value>) -> mlua::Result<Start> {
+    let group = integer(&args, 0, method, "groupId")?;
+    let user = user_id_of(ctx, player)?;
+    let membership_only = method == "IsInGroup";
+    if let Some(known) = known_group(lua, ctx, player, user, group, membership_only)? {
+        return Ok(Start::Ready(values(vec![pick(lua, known)?])));
     }
     if user <= 0 {
         return Ok(Start::Ready(values(vec![pick(lua, (false, 0, "Guest".into()))?])));

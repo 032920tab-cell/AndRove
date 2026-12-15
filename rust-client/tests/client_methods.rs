@@ -1887,6 +1887,34 @@ fn friend_checks_and_pages_follow_the_same_user_scoped_chunks() {
 }
 
 #[test]
+fn session_groups_are_local_fallbacks_not_other_players_roles() {
+    let mut initial = snapshot();
+    initial["groups"] = json!({"21":{"rank":255,"role":"Owner"}});
+    for (name, uid) in [("Artist", 8), ("Guest", 9)] {
+        initial["nodes"].as_array_mut().unwrap().push(json!({
+            "id":name,"name":name,"class_name":"Player","parent":"players","properties":{"UserId":uid}
+        }));
+    }
+    initial["client_api"]["groupRoles"] = json!({
+        "8":{"data":[{"group":{"id":21},"role":{"id":3,"rank":5,"name":"Artist"}}]},
+        "9":{"data":[]}
+    });
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    run(&mut vm, r#"
+        local p=game.Players
+        assert(p.LocalPlayer:GetRoleInGroupAsync(21)=="Owner")
+        assert(p.Artist:GetRankInGroupAsync(21)==5 and p.Artist:GetRoleInGroup(21)=="Artist")
+        assert(not p.Guest:IsInGroupAsync(21) and not p.Guest:IsInGroup(21))
+        assert(p.Guest:GetRankInGroup(21)==0 and p.Guest:GetRoleInGroupAsync(21)=="Guest")
+    "#);
+    vm.patch_client_data(json!({"groupRoles":{"4":{"data":[]}}})).unwrap();
+    run(&mut vm, r#"
+        local p=game.Players.LocalPlayer
+        assert(not p:IsInGroup(21) and p:GetRankInGroupAsync(21)==0 and p:GetRoleInGroup(21)=="Guest")
+    "#);
+}
+
+#[test]
 fn late_public_roles_fill_group_summaries_without_replacing_earlier_roles() {
     let mut initial = snapshot();
     initial["client_api"]["groupRoles"]=json!({"4":{"data":[
