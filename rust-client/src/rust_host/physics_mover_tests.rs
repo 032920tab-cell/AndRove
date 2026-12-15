@@ -235,6 +235,38 @@ fn sliding_box_edge_shares_friction_with_a_heavier_partner() {
 }
 
 #[test]
+fn separated_welded_feet_transfer_opposite_roll_on_impact() {
+    run(r#"
+        local function pair(y,sign)
+            local a,b=body(0),body(0)
+            for side,part in {[-1]=a,[1]=b} do
+                part.Size=v(1,2,2)
+                part.Position=v(side*1.5,y,0)
+                part.CanCollide=true
+                local bounce=if sign==0 then .5 elseif side==sign then 1 else 0
+                part.CustomPhysicalProperties=PhysicalProperties.new(1,0,bounce)
+            end
+            local weld=Instance.new("WeldConstraint",a)
+            weld.Part0,weld.Part1=a,b
+            return a,b
+        end
+        for _,sign in {-1,1} do
+            local a,c=pair(52.125,sign)
+            local b,d=pair(50,0)
+            a.AssemblyLinearVelocity=v(0,-15,0)
+            step()
+            -- At x=sign and x=-2*sign the relative separating speeds
+            -- are 11.25 and 3.75. Equal masses share the change equally.
+            near(a.AssemblyLinearVelocity,v(0,-3.125,0),"upper feet")
+            near(b.AssemblyLinearVelocity,v(0,-11.875,0),"lower feet")
+            near(c.AssemblyAngularVelocity,v(0,0,sign*1.25),"upper roll")
+            near(d.AssemblyAngularVelocity,v(0,0,-sign*1.25),"lower roll")
+            for _,part in {a,b,c,d} do part:Destroy() end
+        end
+    "#)
+}
+
+#[test]
 fn welded_boxes_exchange_impulses_across_both_halves() {
     run(r#"
         local function pair(y,sign)

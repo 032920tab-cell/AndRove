@@ -2585,6 +2585,7 @@ pub(super) struct Material {
     friction: f64,
     bounce: f64,
     extra_drag: f64,
+    mixed_bounce: bool,
 }
 
 impl Material {
@@ -2593,10 +2594,12 @@ impl Material {
             friction,
             bounce,
             extra_drag: friction * bounce,
+            mixed_bounce: false,
         }
     }
 
     pub(super) fn blend(&mut self, other: Self, share: f64) {
+        self.mixed_bounce |= other.mixed_bounce || self.bounce != other.bounce;
         self.friction += share * (other.friction - self.friction);
         self.bounce += share * (other.bounce - self.bounce);
         self.extra_drag += share * (other.extra_drag - self.extra_drag);
@@ -2612,6 +2615,26 @@ impl Material {
             (self.friction, 0.)
         }
     }
+}
+
+// Convex clipped polygons are disjoint if an edge of either polygon
+// separates their projections. A shared seam counts as continuous.
+fn separated_patches(a: &[[f64; 3]], b: &[[f64; 3]], n: [f64; 3]) -> bool {
+    let separates = |p: &[[f64; 3]], q: &[[f64; 3]]| {
+        p.iter().zip(p.iter().cycle().skip(1)).any(|(&u, &v)| {
+            let axis = cross3(n, sub3(v, u));
+            let margin = len3(axis) * 2e-6;
+            let span = |points: &[[f64; 3]]| points.iter().fold(
+                (f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &point| {
+                    let d = dot3(point, axis);
+                    (lo.min(d), hi.max(d))
+                });
+            let (lo, hi) = span(p);
+            let (other_lo, other_hi) = span(q);
+            hi + margin < other_lo || other_hi + margin < lo
+        })
+    };
+    separates(a, b) || separates(b, a)
 }
 
 // A centroid impulse cannot reverse relative tilt: one side of the
@@ -2634,11 +2657,15 @@ fn resolve_box_edges(
     a.ensure_inertia(ctx);
     b.ensure_inertia(ctx);
     let offset = sub3(a.center(), b.center());
+    let straight = len3(cross3(sub3(a.ang_vel, b.ang_vel), n)) <= 1e-8;
+    let mut footprints: Vec<(f64, Vec<[f64; 3]>)> = Vec::new();
     let mut add_patch = |i, j, props: &Material| {
         let p = precise::piece(a, i);
         let q = precise::piece(b, j);
         if p.shape != 1 || q.shape != 1 { return false; }
-        box_contact::face_points(a.center(), n, &p, &q, |arm| {
+        let mut points = Vec::new();
+        if !box_contact::face_points(a.center(), n, &p, &q, |arm| {
+            if straight { points.push(arm); }
             let left = ContactArm { arm, inverse: inverse[0] };
             let right = ContactArm { arm: add3(offset, arm), inverse: inverse[1] };
             let approach = dot3(sub3(right.velocity(b), left.velocity(a)), n).max(0.);
@@ -2646,7 +2673,15 @@ fn resolve_box_edges(
             let (friction, bounce) = props.response(approach);
             edges.push(Edge { left, right, gain, friction, target: approach * bounce,
                 normal: 0., drag: [0.; 3] });
-        })
+        }) { return false; }
+        if straight {
+            let target = edges.last().unwrap().target;
+            if footprints.iter().any(|(other, polygon)| {
+                (target - other).abs() > 1e-7 && !separated_patches(&points, polygon, n)
+            }) { return false; }
+            footprints.push((target, points));
+        }
+        true
     };
     if let Some(hit) = impact {
         for (i, j, face) in hit.patches() {
@@ -2655,6 +2690,9 @@ fn resolve_box_edges(
             if !add_patch(i, j, &props) { return false; }
         }
         if edges.is_empty() { return false; }
+        if straight && edges.iter().all(|e| (e.target - edges[0].target).abs() <= 1e-7) {
+            return false;
+        }
         edges.sort_unstable_by(|a,b| a.left.arm.partial_cmp(&b.left.arm).unwrap_or(std::cmp::Ordering::Equal));
         edges.dedup_by(|a,b| a.left.arm == b.left.arm && a.target == b.target && a.friction == b.friction);
     } else if !add_patch(0, 0, material) { return false; }
@@ -2763,7 +2801,8 @@ pub(super) fn resolve_material(
     let vn = dot3(sub3(left.velocity(a), right.velocity(b)), n);
     if face.area > 0. && (impact.is_some() || (!a.compound() && !b.compound() && a.shape == 1 && b.shape == 1))
         && a.local_mesh.is_none() && b.local_mesh.is_none()
-        && len3(cross3(sub3(a.ang_vel, b.ang_vel), n)) > 1e-8
+        && (len3(cross3(sub3(a.ang_vel, b.ang_vel), n)) > 1e-8
+            || (impact.is_some() && material.mixed_bounce && vn < 0.))
         && resolve_box_edges(ctx, a, b, n, &material, [left.inverse, right.inverse], impact)
     { return; }
     if vn >= 0. {
