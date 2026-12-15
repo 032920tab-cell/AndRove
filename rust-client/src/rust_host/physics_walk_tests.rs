@@ -1463,6 +1463,34 @@ fn moving_welded_platform_reports_the_deck_instead_of_the_chassis() {
 }
 
 #[test]
+fn sideways_push_stops_at_head_height_beam_and_respects_exclusions() {
+    run_after(r#"
+        local beam=block(2.5,4.3,0,.1,.3,10)
+        local ignored=block(1.6,4.3,0,.1,.3,10)
+        local rule=Instance.new("NoCollisionConstraint",ignored)
+        rule.Part0,rule.Part1=root,ignored
+        local above=block(1.3,5.2,0,.1,.2,10)
+        local wall=block(-4,3,0,.1,1.5,8)
+        wall.Anchored=false
+        wall.CustomPhysicalProperties=PhysicalProperties.new(20,0,0)
+        wall.AssemblyLinearVelocity=v(480,0,0)
+        h:Move(Vector3.zero,false)
+        beamEvents={}
+        root.Touched:Connect(function(p) if p==beam then table.insert(beamEvents,"begin") end end)
+        root.TouchEnded:Connect(function(p) if p==beam then table.insert(beamEvents,"end") end end)
+        steps(1)
+        assert(math.abs(root.Position.X-1.7)<.01,tostring(root.Position))
+        assert(math.abs(wall.AssemblyLinearVelocity.X)<.01)
+        local parts=root:GetTouchingParts()
+        assert(table.find(parts,beam),"head contact")
+        assert(not table.find(parts,above) and not table.find(parts,ignored))
+        beam.Position=v(8,4.3,0)
+        steps(1)
+        assert(not table.find(root:GetTouchingParts(),beam))
+    "#,r#"assert(table.concat(beamEvents,",")=="begin,end",table.concat(beamEvents,","))"#);
+}
+
+#[test]
 fn moving_wall_cannot_push_a_walker_through_a_fixed_wall() {
     run(r#"
         block(2.5,3,0,.1,6,10)

@@ -116,9 +116,40 @@ fn sphere_at(mut center: [f64; 3], root_half: [f64; 3]) -> ([f64; 3], f64) {
     (center, radius)
 }
 
-fn underside(c: Collider, center: [f64; 3], probe: f64) -> bool {
+fn head_contact(c: Collider, center: [f64; 3], probe: f64) -> bool {
     c.sphere_contact(center, probe)
-        .is_some_and(|(normal, depth)| normal[1] < -1e-6 && depth <= 2. * TOUCH_MARGIN)
+        .is_some_and(|(normal, depth)| normal[1] <= 1e-6 && depth <= 2. * TOUCH_MARGIN)
+}
+
+// A lateral correction happens after walking. The part clearance test
+// covers the root, but not a beam that crosses only the head.
+pub(super) fn head_clearance(
+    ctx: &world::WorldRef, rider: &mut SimulatedAssembly, cols: Colliders<'_>,
+    ignore: &CollisionFilter, dir: [f64; 3], mut distance: f64,
+    contacts: &mut BTreeSet<(String, String)>,
+) -> f64 {
+    if distance <= 1e-7 { return distance; }
+    let (center, radius) = head_sphere(rider);
+    let area = Aabb3::from_center_extents(center, [radius; 3]).swept(scale3(dir, distance));
+    let mut nearest = None;
+    for (_, col) in cols.nearby(area) {
+        if !col.can_collide || !col.bounds.overlaps(&area, 0.)
+            || (rider.character_id.is_some() && rider.character_id == col.character_ancestor)
+            || assembly_ignores_part(rider, &col.id, ignore)
+        { continue; }
+        if let Some((hit, _)) = shape(ctx, col).and_then(|c| c.sphere_impact(center, dir, radius, distance)) {
+            distance = hit;
+            nearest = Some(col);
+            if hit <= 1e-7 { break; }
+        }
+    }
+    if let Some(col) = nearest {
+        round::remember_support(rider, &col.id);
+        if rider.can_touch && col.can_touch {
+            insert_ordered_pair(contacts, &rider.root_id, &col.id);
+        }
+    }
+    distance
 }
 
 // Test one surface without building a temporary collision world. The main
@@ -177,7 +208,7 @@ impl ControllerContact {
             area
         } else { Aabb3::from_center_extents(center, [probe; 3]) };
         let touching = |c| {
-            if !self.floor { return underside(c, center, probe); }
+            if !self.floor { return head_contact(c, center, probe); }
             touches_feet(c, pos, root_half, leg, &settings.params)
         };
         let character = scan.characters.get(model.as_str()).copied();
@@ -253,7 +284,7 @@ pub(super) fn controller_contacts(
             let kind = ShapeKind::of("Part", Some(pose.shape));
             let Some(c) = Collider::new(kind, pose.position, pose.rotation, pose.size, false) else { continue };
             let floor = at_feet && rider.walk.as_ref().is_some_and(|w| touches_feet(c, rider.pos, half, rider.foot_clearance, &w.params));
-            if floor || (at_head && underside(c, center, probe)) {
+            if floor || (at_head && head_contact(c, center, probe)) {
                 if let Some(id) = ctx.borrow().nodes.shared_id(part.id) {
                     if record(&id, floor) { return; }
                 }
@@ -270,7 +301,7 @@ pub(super) fn controller_contacts(
             continue;
         }
         let Some(c) = shape(ctx, col) else { continue };
-        if at_head && underside(c, center, probe) && record(&col.id, false) { break; }
+        if at_head && head_contact(c, center, probe) && record(&col.id, false) { break; }
         if at_feet && rider.walk.as_ref().is_some_and(|w|
             touches_feet(c, rider.pos, half, rider.foot_clearance, &w.params))
             && record(&col.id, true) { break; }

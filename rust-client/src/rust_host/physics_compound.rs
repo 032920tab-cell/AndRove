@@ -80,7 +80,8 @@ impl BodyHit {
         if normal[1].abs() < 1e-6 {
             if let Some((ctx, cols, filter)) = limits {
                 let distance = depth / (inverse * rider.mass);
-                blocked = distance - round::clearance(ctx, rider, normal, distance, cols, filter);
+                let room = round::clearance(ctx, rider, normal, distance, cols, filter);
+                blocked = distance - physics_walk::head_clearance(ctx, rider, cols, filter, normal, room, contacts);
             }
         }
         rider.pos = add3(rider.pos, sub3(scale3(response, depth / inverse), scale3(normal, blocked)));
