@@ -266,21 +266,40 @@ fn operate(lua: &Lua, ctx: &WorldRef, args: MultiValue, op: Op) -> Result<MultiV
         Value::Boolean(v) => v,
         _ => return Err(err("Expected boolean SplitApart")),
     };
+    let mut inputs = Vec::with_capacity(parts.raw_len() + 1);
+    inputs.push(base);
+    for i in 1..=parts.raw_len() {
+        let id = world::instance_id_in(&parts.raw_get::<Value>(i)?, ctx)
+            .ok_or_else(|| err("Expected part"))?;
+        inputs.push(Input::new(ctx, &id)?);
+    }
+    // Keep the first positive part's coordinate frame and material. Every
+    // cutter acts on the completed union, independent of selection order.
+    let negative = |part: &Input| {
+        op == Op::Union
+            && (world::is_a(ctx, &part.id, "NegateOperation")
+                || ctx.borrow().nodes.has_tag(&part.id, "rbxNegate"))
+    };
+    if op == Op::Union {
+        inputs.sort_by_key(&negative);
+    }
+    let base = &inputs[0];
+    if negative(base) {
+        return Err(err("Union requires a positive part"));
+    }
     let mut out = base.surface(ctx)?;
     let mut mesh = world::is_a(ctx, &base.id, "MeshPart");
     let mut budget = Budget(6_000_000);
     let inverse = movement::inverse(&base.cf);
-    for i in 1..=parts.raw_len() {
-        let id = world::instance_id_in(&parts.raw_get::<Value>(i)?, ctx)
-            .ok_or_else(|| err("Expected part"))?;
-        let next = Input::new(ctx, &id)?;
-        mesh |= world::is_a(ctx, &id, "MeshPart");
+    for next in &inputs[1..] {
+        mesh |= world::is_a(ctx, &next.id, "MeshPart");
         let relative = movement::compose(&inverse, &next.cf);
         let mut b = next.surface(ctx)?;
         for p in b.iter_mut().flatten() {
             *p = transform(&relative, *p);
         }
-        out = combine(out, b, op, &mut budget)?;
+        let operation = if negative(next) { Op::Minus } else { op };
+        out = combine(out, b, operation, &mut budget)?;
     }
     let class = if mesh {
         "MeshPart"
@@ -291,7 +310,7 @@ fn operate(lua: &Lua, ctx: &WorldRef, args: MultiValue, op: Op) -> Result<MultiV
     };
     let groups = connected(out, split)?;
     let list = lua.create_table_with_capacity(groups.len(), 0)?;
-    append_groups(lua, ctx, &base, groups, opts, class, &list)?;
+    append_groups(lua, ctx, base, groups, opts, class, &list)?;
     Ok(MultiValue::from_vec(vec![Value::Table(list)]))
 }
 
@@ -321,9 +340,9 @@ fn append_groups(
     Ok(())
 }
 
-fn split_apart(lua: &Lua, ctx: &WorldRef, args: MultiValue) -> Result<Table> {
+fn batch(lua: &Lua, ctx: &WorldRef, args: MultiValue, negate: bool) -> Result<Table> {
     let parts = table(args.front())?;
-    let opts = options(args.get(1))?;
+    let opts = if negate { None } else { options(args.get(1))? };
     if !(1..=128).contains(&parts.raw_len()) {
         return Err(err("Expected 1..128 parts"));
     }
@@ -336,7 +355,9 @@ fn split_apart(lua: &Lua, ctx: &WorldRef, args: MultiValue) -> Result<Table> {
         let id = world::instance_id_in(&parts.raw_get::<Value>(i)?, ctx)
             .ok_or_else(|| err("Expected part"))?;
         let base = Input::new(ctx, &id)?;
-        let class = if world::is_a(ctx, &id, "MeshPart") {
+        let class = if negate {
+            "NegateOperation"
+        } else if world::is_a(ctx, &id, "MeshPart") {
             "MeshPart"
         } else if world::is_a(ctx, &id, "NegateOperation") {
             "NegateOperation"
@@ -347,7 +368,7 @@ fn split_apart(lua: &Lua, ctx: &WorldRef, args: MultiValue) -> Result<Table> {
         };
         let surface = base.surface(ctx)?;
         budget.spend(surface.iter().map(Vec::len).sum())?;
-        let groups = connected(surface, true)?;
+        let groups = connected(surface, !negate)?;
         count += groups.len();
         if count > 256 {
             return Err(err("Too many disjoint results"));
@@ -361,34 +382,39 @@ fn split_apart(lua: &Lua, ctx: &WorldRef, args: MultiValue) -> Result<Table> {
     Ok(list)
 }
 
-fn split_method(lua: &Lua, ctx: &WorldRef, _: &str, _: &str) -> Result<Option<Value>> {
-    const KEY: &str = "Rove.GeometrySplitApart";
-    if let Some(f) = lua.named_registry_value::<Option<mlua::Function>>(KEY)? {
+fn batch_method(lua: &Lua, ctx: &WorldRef, _: &str, name: &str) -> Result<Option<Value>> {
+    let negate = name == "NegateAsync";
+    let key = if negate {
+        "Rove.GeometryNegate"
+    } else {
+        "Rove.GeometrySplitApart"
+    };
+    if let Some(f) = lua.named_registry_value::<Option<mlua::Function>>(key)? {
         return Ok(Some(Value::Function(f)));
     }
     let weak = std::rc::Rc::downgrade(ctx);
-    let split = lua.create_function(move |lua, mut args: MultiValue| {
+    let run = lua.create_function(move |lua, mut args: MultiValue| {
         let ctx = weak.upgrade().ok_or_else(|| err("world was released"))?;
         args.pop_front()
             .and_then(|v| world::instance_id_in(&v, &ctx))
             .filter(|id| world::is_a(&ctx, id, SERVICE))
             .ok_or_else(|| err("Expected GeometryService"))?;
-        split_apart(lua, &ctx, args)
+        batch(lua, &ctx, args, negate)
     })?;
     let factory = lua
         .load(
-            r#"return function(split)
+            r#"return function(run)
         local wait, canYield = task and task.wait, coroutine.isyieldable
         return function(self, ...)
-            local parts = split(self, ...)
+            local parts = run(self, ...)
             if wait and canYield() then wait() end
             return parts
         end
     end"#,
         )
         .eval::<mlua::Function>()?;
-    let f = factory.call::<mlua::Function>(split)?;
-    lua.set_named_registry_value(KEY, &f)?;
+    let f = factory.call::<mlua::Function>(run)?;
+    lua.set_named_registry_value(key, &f)?;
     Ok(Some(Value::Function(f)))
 }
 
@@ -534,7 +560,9 @@ pub(super) fn install(ctx: &WorldRef) {
         });
     }
     world::register_method(ctx, SERVICE, "SweepPartAsync", sweep);
-    world::register_class_keyed_getter(ctx, SERVICE, "SplitApartAsync", split_method);
+    for name in ["SplitApartAsync", "NegateAsync"] {
+        world::register_class_keyed_getter(ctx, SERVICE, name, batch_method);
+    }
     world::register_method(ctx, "PartOperation", "SubstituteGeometry", substitute);
 }
 
@@ -628,6 +656,42 @@ mod tests {
             channel.Size=p(12,4,4)
             assert(math.abs(channel.Mass-176)<.001,tostring(channel.Mass))
             assert(math.abs(channel.CenterOfMass.X+2/11)<.001,tostring(channel.CenterOfMass))
+        "#,
+        )
+        .exec()
+    }
+
+    #[test]
+    fn negative_operands_cut_after_all_positive_inputs() -> Result<()> {
+        let (lua, _world) = crate::rust_host::editable_tests::setup()?;
+        lua.load(
+            r#"
+            local g=game:GetService("GeometryService")
+            local a=Instance.new("Part",workspace)
+            a.Size=p(4,4,4)
+            a.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            local b=a:Clone()
+            b.Position=p(2,0,0)
+            local cut=a:Clone()
+            cut.Size=p(2,2,2)
+            cut.Position=p(1,0,0)
+            local function check(tool)
+                local out=g:UnionAsync(a,{tool,b})
+                assert(#out==1 and math.abs(out[1].Mass-88)<.001,tostring(out[1].Mass))
+                local reverse=g:UnionAsync(tool,{b,a})
+                assert(#reverse==1 and math.abs(reverse[1].Mass-88)<.001)
+                assert(reverse[1].Position==p(1,0,0))
+            end
+            cut:AddTag("rbxNegate")
+            check(cut)
+            cut:RemoveTag("rbxNegate")
+            local neg=g:NegateAsync({cut,b})
+            assert(#neg==2 and neg[1]:IsA("NegateOperation") and not neg[1].Parent)
+            assert(neg[1].CFrame==cut.CFrame and neg[2].Size==b.Size)
+            cut.Position=p(30,0,0)
+            check(neg[1])
+            assert(a.Parent==workspace and cut.ClassName=="Part")
+            assert(not pcall(g.NegateAsync,g,{cut,workspace}))
         "#,
         )
         .exec()
