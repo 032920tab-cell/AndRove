@@ -32,6 +32,7 @@ pub(crate) enum Request {
     GroupRoles(i64),
     GroupInfo(i64),
     BadgeInfo(i64),
+    BadgeAwards(i64, Vec<i64>),
     Thumbnail(i64, String),
 }
 
@@ -47,6 +48,7 @@ impl Request {
             Request::GroupRoles(_) => "https://groups.roblox.com/v2/users",
             Request::GroupInfo(_) => "https://groups.roblox.com/v1/groups",
             Request::BadgeInfo(_) => "https://badges.roblox.com/v1/badges",
+            Request::BadgeAwards(..) => "https://badges.roblox.com/v1/users",
         }
     }
 }
@@ -69,7 +71,7 @@ impl Fetch for Https {
             return Err("refusing a request outside roblox.com".into());
         }
         let result = match request {
-            Request::Users(_) | Request::GroupRoles(_) | Request::GroupInfo(_) | Request::BadgeInfo(_) | Request::Thumbnail(..) =>
+            Request::Users(_) | Request::GroupRoles(_) | Request::GroupInfo(_) | Request::BadgeInfo(_) | Request::BadgeAwards(..) | Request::Thumbnail(..) =>
                 return Err("unexpanded lookup".into()),
             Request::Get(url) => self.0.get(url).set("Accept", "application/json").call(),
             Request::PostJson(url, body) => self
@@ -103,6 +105,33 @@ pub(super) type Finish = Rc<dyn Fn(&Lua, &Json) -> mlua::Result<MultiValue>>;
 pub(super) type Resolve = Rc<dyn Fn(&Lua, mlua::Result<&Json>) -> mlua::Result<MultiValue>>;
 
 fn fetch_request(fetch: &dyn Fetch, request: &Request) -> Result<Json, String> {
+    if let Request::BadgeAwards(user, ids) = request {
+        let mut awards = serde_json::Map::new();
+        let deadline = Instant::now() + REQUEST_DEADLINE;
+        for chunk in ids.chunks(100) {
+            if Instant::now() >= deadline { return Err("Badge lookup timed out".into()); }
+            let query = chunk.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+            let reply = fetch.fetch(&Request::Get(format!(
+                "{}/{user}/badges/awarded-dates?badgeIds={query}", request.url()
+            )))?;
+            let rows = reply["data"].as_array().ok_or("Invalid badge awards")?;
+            for row in rows {
+                let id = row["badgeId"].as_i64().filter(|id| chunk.contains(id))
+                    .ok_or("Unexpected badge award")?;
+                if ["userId", "UserId"].iter().any(|k| row.get(*k).is_some_and(|v| v.as_i64() != Some(*user)))
+                    || row.get("BadgeId").is_some_and(|v| v.as_i64() != Some(id))
+                { return Err("Mismatched badge award".into()); }
+                let value = match row.get("awardedDate") {
+                    Some(date) => Json::from(super::temporal::award_millis(date).ok_or("Invalid award date")?),
+                    None => Json::Bool(true),
+                };
+                if awards.insert(id.to_string(), value).is_some() {
+                    return Err("Duplicate badge award".into());
+                }
+            }
+        }
+        return Ok(Json::Object(awards));
+    }
     if let Request::Thumbnail(user, url) = request {
         let response = fetch.fetch(&Request::Get(url.clone()))?;
         let row = response["data"].as_array().and_then(|rows| match rows.as_slice() {
@@ -762,6 +791,19 @@ fn group_roles_request(user_id: i64) -> Request {
     Request::GroupRoles(user_id)
 }
 
+fn badge_awards(lua: &Lua, ctx: &WorldRef, service: &str, args: MultiValue, method: &str) -> mlua::Result<Start> {
+    let query = super::services::social_records::BadgeQuery::new(ctx, service, &args.into_vec(), method)?;
+    let (result, missing) = query.read(lua, ctx, None)?;
+    if missing.is_empty() { return Ok(Start::Ready(values(vec![result]))); }
+    let weak = Rc::downgrade(ctx);
+    Ok(Start::Fetch(Request::BadgeAwards(query.user, missing), Rc::new(move |lua, reply| {
+        let ctx = weak.upgrade().ok_or_else(|| err("world was released"))?;
+        let (result, pending) = query.read(lua, &ctx, reply.as_ref().ok().copied())?;
+        if !pending.is_empty() { reply?; }
+        Ok(values(vec![result]))
+    })))
+}
+
 fn badge_info(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<Start> {
     let id = integer(&args, 0, "GetBadgeInfoAsync", "badgeId")?;
     if !(1..=9_007_199_254_740_991).contains(&id) { return Err(err("Invalid badge id")); }
@@ -1301,6 +1343,10 @@ const METHODS: &[(&str, &str, Starter)] = &[
     ("GroupService", "GetGroupsAsync", group_list),
     ("GroupService", "GetGroupInfoAsync", group_info),
     ("BadgeService", "GetBadgeInfoAsync", badge_info),
+    ("BadgeService", "UserHasBadge", |l,c,s,a| badge_awards(l,c,s,a,"UserHasBadge")),
+    ("BadgeService", "UserHasBadgeAsync", |l,c,s,a| badge_awards(l,c,s,a,"UserHasBadgeAsync")),
+    ("BadgeService", "CheckUserBadgesAsync", |l,c,s,a| badge_awards(l,c,s,a,"CheckUserBadgesAsync")),
+    ("BadgeService", "GetUserBadgesAsync", |l,c,s,a| badge_awards(l,c,s,a,"GetUserBadgesAsync")),
     ("GroupService", "GetAlliesAsync", catalog_queries::allies),
     ("GroupService", "GetEnemiesAsync", catalog_queries::enemies),
     ("AssetService", "GetBundleDetailsAsync", catalog_queries::bundle),

@@ -704,6 +704,93 @@ fn thumbnail_lookup_retries_pending_and_isolates_scoped_users_and_variants() -> 
 }
 
 #[test]
+fn badge_readers_share_pending_requests_and_respect_late_host_denials() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
+    #[derive(Default)]
+    struct Awards(Mutex<()>, AtomicUsize);
+    impl Fetch for Awards {
+        fn fetch(&self, _: &Request) -> std::result::Result<serde_json::Value, String> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            let _guard = self.0.lock().unwrap();
+            Ok(json!({"data":[{"badgeId":7,"awardedDate":123}]}))
+        }
+    }
+    let (lua,w) = setup()?;
+    world::set_engine_property(&w, "player", "UserId", json!(19), None)?;
+    let s = scheduler_for(&lua)?;
+    let fetch = Arc::new(Awards::default());
+    let guard = fetch.0.lock().unwrap();
+    set_fetch(&lua,fetch.clone());
+    lua.load(r#"
+        local b=game:GetService("BadgeService")
+        task.spawn(function() owned=b:UserHasBadgeAsync(19,7) end)
+        task.spawn(function() rows=b:GetUserBadgesAsync(19,{7}) end)
+    "#).exec()?;
+    tick(&lua,&s);
+    assert_eq!(crate::rust_host::web_lookup::pending_count(&lua),2);
+    w.borrow_mut().snapshot["client_api"]["badges"]=json!({"19":{"7":false}});
+    drop(guard);
+    for _ in 0..200 {
+        tick(&lua,&s);
+        if lua.load("return owned~=nil and rows~=nil").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load("assert(owned==false and #rows==0)").exec()?;
+    assert_eq!(fetch.1.load(Ordering::Relaxed),1);
+    Ok(())
+}
+
+#[test]
+fn badge_awards_merge_local_and_public_dates_and_retry_missing_ids() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    struct Awards(AtomicUsize);
+    impl Fetch for Awards {
+        fn fetch(&self, req: &Request) -> std::result::Result<serde_json::Value, String> {
+            let count = self.0.fetch_add(1, Ordering::Relaxed);
+            let ids = req.url().strip_prefix("https://badges.roblox.com/v1/users/19/badges/awarded-dates?badgeIds=")
+                .ok_or("wrong user")?;
+            Ok(match (count, ids) {
+                (0, "2,4") => json!({"data":[{"badgeId":2,"userId":18,"awardedDate":123}]}),
+                (1, "2,4") => json!({"data":[{"badgeId":4,"awardedDate":"2020-01-01T00:00:00.125Z"}]}),
+                (2, "2") => json!({"data":[]}),
+                (3, "2") => json!({"data":[{"badgeId":2,"awardedDate":123}]}),
+                _ => return Err("unexpected request".into()),
+            })
+        }
+    }
+    let (lua,w) = setup()?;
+    world::set_engine_property(&w, "player", "UserId", json!(19), None)?;
+    w.borrow_mut().snapshot["client_api"]["badges"]=json!({"19":{"1":12,"3":false}});
+    let s = scheduler_for(&lua)?;
+    let fetch = Arc::new(Awards(AtomicUsize::new(0)));
+    set_fetch(&lua,fetch.clone());
+    lua.load(r#"
+        local b=game:GetService("BadgeService")
+        task.spawn(function()
+            rejected=not pcall(b.CheckUserBadgesAsync,b,19,{2,4})
+            rows=b:GetUserBadgesAsync(19,{4,3,1,2,4})
+            missing=b:UserHasBadgeAsync(19,2)
+            earned=b:UserHasBadge(19,2)
+        end)
+    "#).exec()?;
+    for _ in 0..200 {
+        tick(&lua,&s);
+        if lua.load("return earned~=nil").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load(r#"
+        assert(rejected and missing==false and earned)
+        assert(#rows==2 and rows[1].BadgeId==4 and rows[2].BadgeId==1)
+        assert(rows[1].AwardedDate.UnixTimestampMillis==1577836800125)
+        assert(rows[2].AwardedDate.UnixTimestamp==12)
+    "#).exec()?;
+    assert_eq!(fetch.0.load(Ordering::Relaxed),4);
+    Ok(())
+}
+
+#[test]
 fn badge_details_retry_mismatches_share_reads_and_prefer_session_data() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};

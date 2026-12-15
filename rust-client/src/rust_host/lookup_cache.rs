@@ -51,6 +51,9 @@ impl Cache {
         });
     }
     pub(super) fn insert(&mut self, q: Request, v: Arc<Json>) {
+        // Only share in-flight award queries. A missing badge may be
+        // awarded later in this same session.
+        if matches!(q, Request::BadgeAwards(..)) { return; }
         if matches!(q, Request::Thumbnail(..)) && v.is_null() { return; }
         self.remove(&q);
         let bytes = estimate(&v)

@@ -6191,14 +6191,6 @@ method_wrapper!(
     "PromptPremiumPurchase"
 );
 method_wrapper!(
-    badge_user_has_async,
-    badge_service_method,
-    "UserHasBadgeAsync"
-);
-method_wrapper!(badge_user_has, badge_service_method, "UserHasBadge");
-method_wrapper!(badge_check_many, badge_service_method, "CheckUserBadgesAsync");
-method_wrapper!(badge_get_many, badge_service_method, "GetUserBadgesAsync");
-method_wrapper!(
     lighting_get_minutes,
     lighting_service_method,
     "GetMinutesAfterMidnight"
@@ -7821,37 +7813,6 @@ fn marketplace_service_readonly_setter(
 #[path = "social_records.rs"]
 pub(super) mod social_records;
 
-fn badge_service_method(
-    lua: &Lua,
-    ctx: &WorldRef,
-    id: &str,
-    method: &str,
-    args: MultiValue,
-) -> mlua::Result<MultiValue> {
-    if !service_is_live(ctx, id, "BadgeService") {
-        return Err(expected("BadgeService", method));
-    }
-    let values = collect_args(args);
-    let mut out = MultiValue::new();
-    match method {
-        "UserHasBadgeAsync" | "UserHasBadge" => {
-            if values.len() != 2 {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "{method} expects (userId, badgeId)"
-                )));
-            }
-            let user_id = social_records::user(ctx, values.first(), method)?;
-            let badge_id = nonnegative_i64_arg(values.get(1), method, "badgeId")?;
-            let award = social_records::award(lua, ctx, id, user_id, badge_id);
-            out.push_back(Value::Boolean(!matches!(award, social_records::Award::Absent)));
-        }
-        "CheckUserBadgesAsync" | "GetUserBadgesAsync" => {
-            out.push_back(Value::Table(social_records::batch(lua, ctx, id, &values, method)?));
-        }
-        _ => return Err(expected("BadgeService", method)),
-    }
-    Ok(out)
-}
 
 fn parse_time_of_day(raw: &str) -> mlua::Result<f64> {
     let trimmed = raw.trim();
@@ -9280,14 +9241,6 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     ] {
         world::register_keyed_getter(ctx, key, marketplace_service_signal_getter);
         world::register_keyed_setter(ctx, key, marketplace_service_readonly_setter);
-    }
-    for (name, method) in [
-        ("UserHasBadgeAsync", badge_user_has_async as world::Method),
-        ("UserHasBadge", badge_user_has),
-        ("CheckUserBadgesAsync", badge_check_many),
-        ("GetUserBadgesAsync", badge_get_many),
-    ] {
-        world::register_method(ctx, "BadgeService", name, method);
     }
     for (name, method) in [
         ("GetMinutesAfterMidnight", lighting_get_minutes as world::Method),
