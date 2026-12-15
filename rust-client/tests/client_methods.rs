@@ -1010,6 +1010,40 @@ fn free_store_lists_validate_prices_types_and_resolve_asset_ids() {
 }
 
 #[test]
+fn store_chunks_sort_audio_globally_and_stop_after_one_free_page() {
+    let mut vm=Runtime::new(snapshot(),32).unwrap();
+    let models: Vec<_>=(1..=20).map(|id| json!({"Id":id,"AssetTypeId":10,"Name":"Tree","Price":0})).collect();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "audioCatalog":{"data":[7],"nextPageCursor":"next"},
+        "audioCatalogPages":{"next":{"data":[7,8]}},
+        "audioMetadata":{"7":{"Title":"Rain","Duration":6},"8":{"Title":"Wind","Duration":2}},
+        "freeModels":{"data":models,"nextPageCursor":"next"},
+        "freeModelsPages":{"next":{"data":[
+            {"Id":20,"Name":"Tree","Price":0,"AssetTypeId":10},
+            {"Id":21,"Name":"Tree","Price":1,"AssetTypeId":10},
+            {"Id":22,"Name":"Tree","Price":0,"AssetTypeId":10}],
+            "nextPageCursor":"missing"}},
+        "freeDecals":{"data":[{"Name":"Tree"}],"nextPageCursor":"next"},
+        "freeDecalsPages":{"next":{"data":[{"Id":23,"Name":"Tree","Price":0,"AssetTypeId":13}]}}
+    }))))).unwrap();
+    run(&mut vm,r#"
+        local p=Instance.new("AudioSearchParams")
+        p.SortType=Enum.AudioSortType.ShortestToLongest
+        p.MaxPageSize=1
+        local audio=game:GetService("AssetService"):SearchAudioAsync(p)
+        assert(audio:GetCurrentPage()[1].Title=="Wind" and not audio.IsFinished)
+        audio:AdvanceToNextPageAsync()
+        assert(audio:GetCurrentPage()[1].Title=="Rain" and audio.IsFinished)
+        local ins=game:GetService("InsertService")
+        local rows=ins:GetFreeModelsAsync("tree",0)[1].Results
+        assert(#rows==21 and rows[21].AssetId==22)
+        assert(not pcall(ins.GetFreeModelsAsync,ins,"tree",1),"missing page")
+        local decals=ins:GetFreeDecals("tree",0)[1].Results
+        assert(#decals==1 and decals[1].AssetId==23)
+    "#);
+}
+
+#[test]
 fn creator_store_host_rows_obey_type_price_and_metadata_identity() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     let audio = json!({"asset":{"id":7,"assetTypeId":3,"title":"Rain","durationSeconds":5}});

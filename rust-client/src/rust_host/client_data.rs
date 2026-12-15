@@ -119,7 +119,10 @@ pub trait Provider: 'static {
     /// filtering cover up to 10,000 input rows and 1,024 continuations.
     /// `audioCatalog`, `freeModels`
     /// and `freeDecals` return Creator Store asset/creator records; these
-    /// catalogs are unkeyed so searches stay local. `audioMetadata` takes
+    /// catalogs are unkeyed so searches stay local. For chunked lists
+    /// use the same data wrapper and limits as avatarCatalog, with
+    /// `audioCatalogPages`, `freeModelsPages`, or `freeDecalsPages`
+    /// keyed by cursor. `audioMetadata` takes
     /// a decimal asset ID and returns a single Creator Store record or
     /// a flat audio row. Audio catalogs may also list IDs into audioMetadata.
     /// Free model and decal lists can reference productInfo.Asset IDs
@@ -202,6 +205,9 @@ pub(super) fn lookup(
         | "avatarCatalog"
         | "avatarCatalogPages"
         | "audioCatalog"
+        | "audioCatalogPages"
+        | "freeModelsPages"
+        | "freeDecalsPages"
         | "freeModels"
         | "freeDecals"
         | "audioMetadata"

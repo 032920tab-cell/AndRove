@@ -248,34 +248,33 @@ fn audio_record(lua: &Lua, ctx: &WorldRef, id: i64) -> Result<Option<Value>> {
 }
 
 fn audio_list(lua: &Lua, ctx: &WorldRef, rows: &Json) -> Result<Start> {
-    let rows = rows
-        .as_array()
-        .filter(|a| a.len() <= 10000)
-        .ok_or_else(|| err("Invalid audio catalog"))?;
     let mut seen = std::collections::HashSet::new();
     let out = lua.create_table()?;
-    for row in rows {
-        let item = if let Some(id) = asset_reference(row) {
-            if seen.contains(&id) {
-                continue;
-            }
-            let Some(Value::Table(item)) = audio_record(lua, ctx, id)? else {
-                continue;
+    catalog_queries::visit_catalog(lua, ctx, rows, "audioCatalogPages", |rows| {
+        for row in rows {
+            let item = if let Some(id) = asset_reference(row) {
+                if seen.contains(&id) {
+                    continue;
+                }
+                let Some(Value::Table(item)) = audio_record(lua, ctx, id)? else {
+                    continue;
+                };
+                item
+            } else {
+                let Some(item) = local_audio(lua, row, None)? else {
+                    continue;
+                };
+                item
             };
-            item
-        } else {
-            let Some(item) = local_audio(lua, row, None)? else {
-                continue;
-            };
-            item
-        };
-        if let Some(id) = item.raw_get::<Option<i64>>("Id")? {
-            if !seen.insert(id) {
-                continue;
+            if let Some(id) = item.raw_get::<Option<i64>>("Id")? {
+                if !seen.insert(id) {
+                    continue;
+                }
             }
+            out.raw_push(item)?;
         }
-        out.raw_push(item)?;
-    }
+        Ok(true)
+    })?;
     Ok(Start::Ready(values(vec![
         Value::Table(out),
         Value::Nil,
@@ -393,10 +392,6 @@ fn free_list(
     legacy: bool,
     args: &MultiValue,
 ) -> Result<Start> {
-    let rows = data
-        .as_array()
-        .filter(|a| a.len() <= 10000)
-        .ok_or_else(|| err("Invalid Creator Store catalog"))?;
     let Some(Value::String(query)) = args.front() else {
         return Err(err("Search text required"));
     };
@@ -408,46 +403,55 @@ fn free_list(
     };
     let out = lua.create_table()?;
     let mut seen = std::collections::HashSet::new();
-    for (index, row) in rows.iter().enumerate() {
-        if skip >= rows.len() - index || out.raw_len() == 21 {
-            break;
-        }
-        let reference = asset_reference(row);
-        if reference.is_some_and(|id| seen.contains(&id)) {
-            continue;
-        }
-        let mut append = |record: &Json| -> Result<()> {
-            let Some(item) = free_row(record, expected, reference, legacy && reference.is_none())
-            else {
-                return Ok(());
+    let topic = if expected == 10 {
+        "freeModelsPages"
+    } else {
+        "freeDecalsPages"
+    };
+    catalog_queries::visit_catalog(lua, ctx, data, topic, |rows| {
+        for (index, row) in rows.iter().enumerate() {
+            if out.raw_len() == 21 || (data.is_array() && skip >= rows.len() - index) {
+                break;
+            }
+            let reference = asset_reference(row);
+            if reference.is_some_and(|id| seen.contains(&id)) {
+                continue;
+            }
+            let mut append = |record: &Json| -> Result<()> {
+                let Some(item) =
+                    free_row(record, expected, reference, legacy && reference.is_none())
+                else {
+                    return Ok(());
+                };
+                // First valid record wins even if a duplicate has a different name.
+                if item.id.is_some_and(|id| !seen.insert(id)) {
+                    return Ok(());
+                }
+                if !term.is_empty()
+                    && !item
+                        .name
+                        .as_bytes()
+                        .windows(term.len())
+                        .any(|w| w.eq_ignore_ascii_case(&term))
+                {
+                    return Ok(());
+                }
+                if skip > 0 {
+                    skip -= 1;
+                } else {
+                    out.raw_push(item.table(lua)?)?;
+                }
+                Ok(())
             };
-            // First valid record wins even if a duplicate has a different name.
-            if item.id.is_some_and(|id| !seen.insert(id)) {
-                return Ok(());
-            }
-            if !term.is_empty()
-                && !item
-                    .name
-                    .as_bytes()
-                    .windows(term.len())
-                    .any(|w| w.eq_ignore_ascii_case(&term))
-            {
-                return Ok(());
-            }
-            if skip > 0 {
-                skip -= 1;
+            if let Some(id) = reference {
+                crate::rust_host::services::product_info::metadata(lua, ctx, "Asset", id, append)
+                    .transpose()?;
             } else {
-                out.raw_push(item.table(lua)?)?;
+                append(row)?;
             }
-            Ok(())
-        };
-        if let Some(id) = reference {
-            crate::rust_host::services::product_info::metadata(lua, ctx, "Asset", id, append)
-                .transpose()?;
-        } else {
-            append(row)?;
         }
-    }
+        Ok(out.raw_len() < 21)
+    })?;
     Ok(Start::Ready(values(vec![
         Value::Table(out),
         Value::Nil,
@@ -476,8 +480,12 @@ fn search(
     if configured(ctx, topic) {
         let w = ctx.borrow();
         let rows = match w.snapshot["client_api"].get(topic) {
-            Some(v) if expected == 3 && v.is_array() => return audio_list(lua, ctx, v),
-            Some(v) if v.is_array() => return free_list(lua, ctx, v, expected, true, &args),
+            Some(v) if expected == 3 && (v.is_array() || v.is_object()) => {
+                return audio_list(lua, ctx, v)
+            }
+            Some(v) if v.is_array() || v.is_object() => {
+                return free_list(lua, ctx, v, expected, v.is_array(), &args)
+            }
             _ => Value::Table(lua.create_table()?),
         };
         return Ok(Start::Ready(values(vec![

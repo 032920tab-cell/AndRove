@@ -252,41 +252,63 @@ pub(in crate::rust_host) fn search_rows(lua: &Lua, ctx: &WorldRef) -> Result<Val
         None | Some(Json::Null) => Ok(Value::Table(lua.create_table()?)),
         Some(rows @ Json::Array(_)) => local_list(lua, ctx, rows, None),
         Some(first @ Json::Object(_)) => {
-            // Sorting is global. Resolve one host chunk at a time into a
-            // single frozen result, sharing identity and input limits.
-            let pages = world.snapshot["client_api"].get("avatarCatalogPages");
-            let mut cursors = std::collections::HashSet::new();
             let mut seen = std::collections::HashSet::new();
             let out = lua.create_table()?;
-            let mut remaining = 10_000;
-            let mut page = first;
-            let mut fetched;
-            loop {
-                let rows = page.get("data").and_then(Json::as_array)
-                    .filter(|rows| rows.len() <= remaining)
-                    .ok_or_else(|| err("Invalid catalog list"))?;
-                remaining -= rows.len();
+            visit_catalog(lua, ctx, first, "avatarCatalogPages", |rows| {
                 append_rows(lua, ctx, rows, None, &out, &mut seen)?;
-                let cursor = match page.get("nextPageCursor") {
-                    None | Some(Json::Null) => break,
-                    Some(Json::String(key)) if key.is_empty() => break,
-                    Some(Json::String(key)) if key.len() <= 512 => key,
-                    _ => return Err(err("Invalid avatar catalog cursor")),
-                };
-                if cursors.len() >= 1024 || !cursors.insert(cursor.clone()) {
-                    return Err(err("Invalid avatar catalog continuation"));
-                }
-                page = if let Some(records) = pages {
-                    records.get(cursor)
-                } else {
-                    fetched = client_data::lookup(lua, "avatarCatalogPages", Some(cursor), None);
-                    fetched.as_ref()
-                }.ok_or_else(|| err("Avatar catalog continuation unavailable"))?;
-            }
+                Ok(true)
+            })?;
             Ok(Value::Table(out))
         }
         _ => Err(err("Invalid avatar catalog")),
     }
+}
+
+// Keep one host chunk at a time. False stops traversal before requesting
+// another chunk, e.g. when a free model search has filled its result page.
+pub(super) fn visit_catalog(
+    lua: &Lua,
+    ctx: &WorldRef,
+    first: &Json,
+    topic: &str,
+    mut visit: impl FnMut(&[Json]) -> Result<bool>,
+) -> Result<()> {
+    let world = ctx.borrow();
+    let pages = world.snapshot["client_api"].get(topic);
+    let mut cursors = std::collections::HashSet::new();
+    let mut remaining = 10_000;
+    let mut page = first;
+    let mut fetched;
+    loop {
+        let rows = if page.is_array() && cursors.is_empty() {
+            page.as_array()
+        } else {
+            page.get("data").and_then(Json::as_array)
+        }
+        .filter(|rows| rows.len() <= remaining)
+        .ok_or_else(|| err("Invalid catalog list"))?;
+        remaining -= rows.len();
+        if !visit(rows)? {
+            break;
+        }
+        let cursor = match page.get("nextPageCursor") {
+            None | Some(Json::Null) => break,
+            Some(Json::String(key)) if key.is_empty() => break,
+            Some(Json::String(key)) if key.len() <= 512 => key,
+            _ => return Err(err("Invalid catalog cursor")),
+        };
+        if cursors.len() >= 1024 || !cursors.insert(cursor.clone()) {
+            return Err(err("Invalid catalog continuation"));
+        }
+        page = if let Some(records) = pages {
+            records.get(cursor)
+        } else {
+            fetched = client_data::lookup(lua, topic, Some(cursor), None);
+            fetched.as_ref()
+        }
+        .ok_or_else(|| err("Catalog continuation unavailable"))?;
+    }
+    Ok(())
 }
 
 fn host_item(lua: &Lua, key: &str, n: i64) -> Result<Option<Value>> {
