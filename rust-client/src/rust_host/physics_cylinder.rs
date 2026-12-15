@@ -41,6 +41,10 @@ pub(super) struct Spin {
 }
 
 impl Spin {
+    pub(super) fn has_stops(&self) -> bool {
+        self.limits.is_some()
+    }
+
     pub(super) fn read(ctx: &world::WorldRef, id: &str) -> Self {
         Self::settings(ctx, id, false)
     }

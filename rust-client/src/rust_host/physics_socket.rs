@@ -40,6 +40,10 @@ pub(super) struct Socket {
 }
 
 impl Socket {
+    pub(super) fn has_stops(self) -> bool {
+        self.universal || self.cone.is_some() || self.twist.is_some()
+    }
+
     pub(super) fn read(ctx: &world::WorldRef, id: &str, class: &str) -> Self {
         let universal = class == "UniversalConstraint";
         let angle = |name, default| {

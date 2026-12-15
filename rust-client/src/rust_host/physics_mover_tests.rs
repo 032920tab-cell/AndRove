@@ -2555,6 +2555,68 @@ fn angular_stops_and_brakes_use_support_spin_in_either_order() {
 }
 
 #[test]
+fn moving_rails_and_rotary_stops_engage_after_idle_short_frames() {
+    let simulate = |automatic: bool| {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=0
+            cases={}
+            local function pair(cls,reverse,slide,sign)
+                local base=Instance.new("Part",workspace)
+                base.Anchored,base.CanCollide=true,false
+                base.Position=Vector3.new(0,50,#cases*10)
+                local tip=Instance.new("Part",workspace)
+                tip.CanCollide=false
+                tip.Position=base.Position
+                local a,b=Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                local c=Instance.new(cls,workspace)
+                c.Attachment0,c.Attachment1=if reverse then b else a,if reverse then a else b
+                if slide then
+                    c.LimitsEnabled,c.LowerLimit,c.UpperLimit=true,-1,1
+                elseif cls=="TorsionSpringConstraint" then
+                    c.Stiffness,c.Damping,c.LimitsEnabled,c.MaxAngle=0,0,true,10
+                else
+                    local twist=cls=="BallSocketConstraint"
+                    local key=if twist then "Twist" else ""
+                    c[key.."LowerAngle"],c[key.."UpperAngle"]=-10,10
+                    c[if cls=="CylindricalConstraint" then "AngularLimitsEnabled" else key.."LimitsEnabled"]=true
+                end
+                table.insert(cases,{base,tip,if slide then "AssemblyLinearVelocity" else "AssemblyAngularVelocity",
+                    Vector3.new(sign*(if slide then 30 else 5),0,0),cls})
+            end
+            for _,reverse in {false,true} do
+                for _,sign in {-1,1} do
+                    for _,cls in {"PrismaticConstraint","CylindricalConstraint"} do pair(cls,reverse,true,sign) end
+                    for _,cls in {"HingeConstraint","CylindricalConstraint","BallSocketConstraint","TorsionSpringConstraint"} do
+                        pair(cls,reverse,false,sign)
+                    end
+                end
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 6, 1./60.);
+        lua.load("for _,t in cases do t[1][t[3]]=t[4] end").exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+        lua.load("for _,t in cases do assert(t[2][t[3]]==Vector3.zero,t[5]) end").exec().unwrap();
+        if automatic {
+            tests::pump_frames(&lua, &ctx, &sched, 1, 1./15.);
+        } else {
+            lua.load("workspace:StepPhysics(1/15)").exec().unwrap();
+        }
+        lua.load(r#"
+            local result={}
+            for i,t in cases do
+                local speed=t[2][t[3]]
+                assert(speed:Dot(t[4])>0,t[5].." "..i.." "..tostring(speed))
+                table.insert(result,speed)
+            end
+            return result
+        "#).eval::<Vec<mlua::Vector>>().unwrap()
+    };
+    let expected = simulate(false);
+    assert_eq!(simulate(true), expected);
+}
+
+#[test]
 fn moving_rails_engage_only_outward_stops_and_hold_locked_sliders() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

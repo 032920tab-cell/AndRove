@@ -2225,13 +2225,46 @@ fn moving_support_load(
     if non_zero_vec3(angular) && matches!(class, "HingeConstraint" | "CylindricalConstraint"
         | "BallSocketConstraint" | "UniversalConstraint" | "TorsionSpringConstraint") {
         let Some((_, other)) = read_attachment_world_frame(ctx, other_att) else { return false };
-        let (a, b, relative) = if reversed { (other, frame, angular) }
-            else { (frame, other, scale3(angular, -1.)) };
+        let relative = if reversed { angular } else { scale3(angular, -1.) };
+        // A free spin at the current sample can meet a cone or twist stop
+        // later in the frame. Decode each joint only once for the sweep.
+        let mut sweep = |limited: bool, test: &dyn Fn(&[f64; 9], &[f64; 9], bool) -> bool| {
+            let steps = if limited {
+                *idle_support_dt = Some(dt.max(MAX_SUBSTEP_DT));
+                substep_count(dt)
+            } else {
+                1
+            };
+            let mut basis = frame;
+            for step in 0..steps {
+                if step != 0 {
+                    advance_support(&mut basis, angular, None, dt / steps as f64);
+                }
+                let (a, b) = if reversed { (&other, &basis) } else { (&basis, &other) };
+                if test(a, b, step != 0) { return true; }
+            }
+            false
+        };
         let loaded = match class {
-            "HingeConstraint" => cylinder::Spin::hinge(ctx, id).spin_load(&a, &b, relative),
-            "CylindricalConstraint" => cylinder::Spin::read(ctx, id).spin_load(&a, &b, relative),
-            "TorsionSpringConstraint" => torsion::Spring::read(ctx, id).spin_load(&a, &b, relative),
-            _ => physics_socket::Socket::read(ctx, id, class).spin_load(&a, &b, relative),
+            "HingeConstraint" | "CylindricalConstraint" => {
+                let spin = if class == "HingeConstraint" { cylinder::Spin::hinge(ctx, id) }
+                    else { cylinder::Spin::read(ctx, id) };
+                sweep(spin.has_stops(), &|a, b, later| {
+                    spin.spin_load(a, b, relative) || (later && spin.wake(a, b))
+                })
+            }
+            "TorsionSpringConstraint" => {
+                let spring = torsion::Spring::read(ctx, id);
+                sweep(true, &|a, b, later| {
+                    spring.spin_load(a, b, relative) || (later && spring.wants_wake(a, b))
+                })
+            }
+            _ => {
+                let socket = physics_socket::Socket::read(ctx, id, class);
+                sweep(socket.has_stops(), &|a, b, later| {
+                    socket.spin_load(a, b, relative) || (later && socket.wants_wake(a, b))
+                })
+            }
         };
         if loaded { return true; }
     }
@@ -2253,7 +2286,13 @@ fn moving_support_load(
             if read_bool(ctx, id, "LimitsEnabled") == Some(true) {
                 let a = read_number(ctx, id, "LowerLimit").unwrap_or(0.);
                 let b = read_number(ctx, id, "UpperLimit").unwrap_or(5.);
-                let stop = slider::Stop::at(dot3(delta, axis), a.min(b), a.max(b));
+                // With no transverse motion the coordinate changes at a
+                // constant rate. Check the last sampled pose, not the end
+                // of the frame, which has not been solved yet.
+                *idle_support_dt = Some(dt.max(MAX_SUBSTEP_DT));
+                let steps = substep_count(dt);
+                let last = dt / steps as f64 * (steps - 1) as f64;
+                let stop = slider::Stop::at(dot3(delta, axis) + speed * last, a.min(b), a.max(b));
                 if stop.target(speed, 0.).is_some() { return true; }
             }
             match read_enum_val(ctx, id, "ActuatorType") {
