@@ -232,8 +232,8 @@ fn catalog_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Tabl
     }
     for (name, value) in [
         ("PriceInRobux", field("Price", "price")),
-        ("PriceInRobux", &product["priceInRobux"]),
-        ("ProductId", &product["id"]),
+        ("PriceInRobux", product.get("PriceInRobux").unwrap_or(&product["priceInRobux"])),
+        ("ProductId", product.get("Id").unwrap_or(&product["id"])),
     ] {
         if info[name].is_null() && value.is_i64() {
             info[name] = value.clone();
@@ -256,7 +256,14 @@ fn catalog_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Tabl
         ),
     ] {
         let v = field(flat, alias);
-        let v = if v.is_null() { &creator[nested] } else { v };
+        let v = if v.is_null() {
+            let title = match nested {
+                "id" => "Id",
+                "type" => "Type",
+                _ => key,
+            };
+            creator.get(key).or_else(|| creator.get(title)).unwrap_or(&creator[nested])
+        } else { v };
         if v.is_string() || v.is_boolean() || v.is_number() {
             info["Creator"][key] = v.clone();
         }
@@ -268,6 +275,17 @@ pub(super) fn matches_universe(row: &Json, game: i64) -> bool {
     ["UniverseId", "universeId"].iter().all(|key| {
         row.get(*key).is_none_or(|v| v.as_i64() == Some(game))
     })
+}
+
+pub(super) fn valid_experience_row(row: &Json, kind: &str, id: i64, game: i64) -> bool {
+    validate_target(row, kind, id).is_ok()
+        && matches_universe(row, game)
+        && (kind != "Asset" || (
+            ["PlaceId", "placeId", "assetId", "targetId"].iter()
+                .all(|key| row.get(*key).is_none_or(|v| v.as_i64() == Some(id)))
+            && ["AssetTypeId", "assetTypeId"].iter()
+                .all(|key| row.get(*key).is_none_or(|v| v.as_i64() == Some(9)))
+        ))
 }
 
 pub(super) fn lookup(
@@ -294,13 +312,38 @@ pub(super) fn lookup(
             return catalog_info(lua, &row, kind, id).map(Some);
         }
     }
+    // A place is an asset, but the experience list is not an inventory
+    // of all assets. Only a matching PlaceId can answer this lookup.
+    if kind == "Asset" && id > 0 {
+        let game = scoped_user::experience(ctx);
+        let mut found = None;
+        let mut matched = false;
+        client_data::visit_list(lua, ctx, game, "gamePlaces", |row| {
+            if row["PlaceId"].as_i64() != Some(id) && row.as_i64() != Some(id) {
+                return Ok(true);
+            }
+            matched = true;
+            if !valid_experience_row(row, kind, id, game)
+                || !row["Name"].as_str().is_some_and(|s| !s.is_empty())
+            {
+                return Ok(true);
+            }
+            let info = public_info(lua, row, kind, id)?;
+            info.raw_set("AssetTypeId", 9)?;
+            info.raw_set("UniverseId", game)?;
+            found = Some(info);
+            Ok(false)
+        })?;
+        if matched {
+            return found.ok_or_else(invalid).map(Some);
+        }
+    }
     if kind == "Product" {
         let game = scoped_user::experience(ctx);
         let mut found = None;
         if client_data::visit_list(lua, ctx, game, "developerProducts", |row| {
             if positive(row, "ProductId") == Some(id)
-                && matches_universe(row, game)
-                && validate_target(row, kind, id).is_ok()
+                && valid_experience_row(row, kind, id, game)
                 && row["Name"].as_str().is_some_and(|name| !name.is_empty())
             {
                 found = Some(public_info(lua, row, kind, id)?);

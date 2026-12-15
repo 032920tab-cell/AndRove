@@ -223,12 +223,7 @@ pub(super) fn experience(lua: &Lua, ctx: &WorldRef, topic: &str) -> mlua::Result
         let Some(id) = source.as_i64().or_else(|| source[field].as_i64()) else {
             return Ok(true);
         };
-        let valid = |row: &Json| {
-            product_info::validate_target(row, kind, id).is_ok()
-                && product_info::matches_universe(row, game)
-                && row.get(field).is_none_or(|v| v.as_i64() == Some(id))
-                && (!place || row.get("AssetTypeId").is_none_or(|v| v.as_i64() == Some(9)))
-        };
+        let valid = |row: &Json| product_info::valid_experience_row(row, kind, id, game);
         if seen.contains(&id) || !valid(source) {
             return Ok(true);
         }

@@ -246,7 +246,9 @@ pub trait Provider: 'static {
     /// `developerProductPages` by universe ID and cursor. Optional
     /// UniverseId/universeId fields must match the active experience.
     /// Supply ordered rows or IDs; bare IDs use productInfo.Asset (place
-    /// asset type 9 only) or productInfo.Product, respectively.
+    /// asset type 9 only) or productInfo.Product, respectively. Named
+    /// rows can also supply public marketplace metadata for that ID
+    /// when no typed product or catalog source is present.
     /// `playerLocales` maps decimal user IDs to locale tags. `translations`
     /// uses a lowercase locale and a "key:..." or "source:..." subkey.
     /// Return a string or a map keyed by instance path ("" for default).

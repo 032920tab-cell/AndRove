@@ -1124,6 +1124,36 @@ fn marketplace_metadata_separates_targets_and_scopes_developer_products() {
 }
 
 #[test]
+fn marketplace_reads_nested_catalog_and_scoped_place_pages() {
+    let mut initial = snapshot();
+    initial["client_api"].as_object_mut().unwrap().remove("items");
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "items":{"7":{"Id":7,"Name":"Hat","Product":{"Id":21,"PriceInRobux":0},
+            "Creator":{"Id":9,"Type":"Group","Name":"Studio","HasVerifiedBadge":false,"secret":123}}},
+        "gamePlaces":{"12":{"data":[{"PlaceId":18,"Name":"Wrong","UniverseId":99}],"nextPageCursor":"more"}},
+        "gamePlacePages":{"12":{"more":{"data":[
+            {"PlaceId":18,"Name":"Hub","Description":"Entry","Owned":true,"secret":123},
+            {"PlaceId":19,"Name":"Wrong ID","AssetId":20},
+            {"PlaceId":20,"Name":"Wrong type","AssetTypeId":8},
+            {"PlaceId":21,"Name":"Other","universeId":13}
+        ]}}}
+    }))))).unwrap();
+    run(&mut vm, r#"
+        local m=game:GetService("MarketplaceService")
+        local hat=m:GetProductInfo(7)
+        assert(hat.ProductId==21 and hat.PriceInRobux==0)
+        assert(hat.Creator.CreatorTargetId==9 and hat.Creator.CreatorType=="Group")
+        assert(hat.Creator.Name=="Studio" and hat.Creator.HasVerifiedBadge==false and hat.Creator.secret==nil)
+        local p=m:GetProductInfoAsync(18)
+        assert(p.Name=="Hub" and p.Description=="Entry" and p.AssetTypeId==9)
+        assert(p.AssetId==18 and p.TargetId==18 and p.UniverseId==12)
+        assert(p.Owned==nil and p.secret==nil and p.Creator==nil)
+        for id=19,21 do assert(not pcall(m.GetProductInfo,m,id)) end
+    "#);
+}
+
+#[test]
 fn marketplace_reads_public_catalog_fields_without_guessing_sale_status() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     vm.patch_client_data(json!({"items":null})).unwrap();
