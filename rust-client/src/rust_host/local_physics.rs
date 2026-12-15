@@ -50,6 +50,8 @@ mod physics_winch;
 mod springs;
 #[path = "physics_socket.rs"]
 mod physics_socket;
+#[path = "physics_pivots.rs"]
+mod pivots;
 #[path = "physics_joints.rs"]
 mod physics_joints;
 use physics_joints::{wake_connected, JointInputs};
@@ -3859,6 +3861,7 @@ fn run_simulation(
     let atmosphere = air::Air::simulation(ctx, world_root_id);
     let colliders = Colliders { scene: &scene, frozen, terrain: &terrain.cells, terrain_triggers: terrain.has_triggers };
     let linked_stops = physics_socket::linked(&mech_constraints, assemblies.len());
+    let mut pivots = pivots::System::prepare(&mech_constraints, &linked_stops, assemblies.len());
     let mut chains = chain::Chains::prepare(&mech_constraints, &linked_stops, &assemblies);
     let mut spring_system = springs::System::prepare(&mech_constraints, assemblies.len());
     let first_joint = readings.len();
@@ -4077,6 +4080,7 @@ fn run_simulation(
             loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
                 |b| project_mechanical_constraint(mc, b));
         }
+        pivots.solve(&mech_constraints, &mut assemblies, joint_loads, h);
         physics_socket::settle(&mech_constraints, &linked_stops, &mut assemblies, joint_loads, h);
         // Use both solved poses, independent of assembly writeback order.
         for (walker, target, offset, previous) in &mut moving_goals {

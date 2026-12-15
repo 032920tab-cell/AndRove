@@ -720,6 +720,64 @@ fn socket_follows_unstepped_attachment_velocity_without_moving_its_owner() {
 }
 
 #[test]
+fn socket_chain_transfers_an_oblique_impact_without_locking_spin() {
+    run(r#"
+        local parts,links = {p},{}
+        for i=2,10 do
+            local q,b = body(2*(i-1))
+            parts[i] = q
+            local tip = Instance.new("Attachment",parts[i-1])
+            tip.Position,b.Position = v(1,0,0),v(-1,0,0)
+            local j = Instance.new("BallSocketConstraint",workspace)
+            j.Attachment0,j.Attachment1 = tip,b
+            links[i] = j
+        end
+        p.AssemblyLinearVelocity = v(4,6,-3)
+        step()
+        local total = Vector3.zero
+        for _,q in parts do total += q.AssemblyLinearVelocity end
+        near(total,v(4,6,-3),"linear momentum")
+        assert(p.AssemblyAngularVelocity.Magnitude > 0.1,"free pivot must rotate")
+        for i,j in links do
+            local x,y = j.Attachment0,j.Attachment1
+            near(x.WorldPosition,y.WorldPosition,"pivot "..i)
+            near(x.Parent:GetVelocityAtPosition(x.WorldPosition),
+                y.Parent:GetVelocityAtPosition(y.WorldPosition),"speed "..i)
+        end
+    "#);
+}
+
+#[test]
+fn socket_chain_holds_a_heavy_load_through_distinct_pivots() {
+    run(r#"
+        workspace.Gravity = 60
+        p.Anchored = true
+        local bodies,top,bottom,links = {},{},{[0]=a},{}
+        for i=1,12 do
+            local q,b = body(0)
+            q.Position = p.Position-v(0,2*i-1,0)
+            if i==12 then q.CustomPhysicalProperties = PhysicalProperties.new(30,0,0) end
+            bodies[i],top[i],bottom[i] = q,b,Instance.new("Attachment",q)
+            b.Position,bottom[i].Position = v(0,1,0),v(0,-1,0)
+        end
+        for _,i in {7,2,5,8,12,1,3,10,9,4,11,6} do
+            local j = Instance.new("BallSocketConstraint",workspace)
+            j.Attachment0,j.Attachment1 = bottom[i-1],top[i]
+            if i%2==0 then j.Attachment0,j.Attachment1 = top[i],bottom[i-1] end
+            links[i] = j
+        end
+        step()
+        local weight = 0
+        for i=12,1,-1 do
+            weight += 60*bodies[i].AssemblyMass
+            near(bodies[i].AssemblyLinearVelocity,Vector3.zero,"velocity "..i)
+            near(top[i].WorldPosition,bottom[i-1].WorldPosition,"pivot "..i)
+            near(links[i]:GetDebugAppliedForce(i%2),v(0,weight,0),"reaction "..i)
+        end
+    "#);
+}
+
+#[test]
 fn mechanical_loads_isolate_gravity_and_accumulate_linked_socket_passes() {
     run(r#"
         local q,b = body(0)
