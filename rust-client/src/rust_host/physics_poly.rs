@@ -315,6 +315,71 @@ fn cap_centroid_handles_corners_and_tangencies() {
     }
 }
 
+// The overlap centroid is inside both convex faces. Cast tangent rays
+// from it to find load points bounded by both rims or by the tile edges.
+pub(super) fn cap_boundary(
+    center: V, radius: f64, face: summaries::Face, tile: &geometry::PosedPrimitive,
+    x: V, z: V, mut emit: impl FnMut(V),
+) -> Option<()> {
+    let n = normalize3(face.normal);
+    let circle = |origin: V, r: f64, dir: V| {
+        let d = sub3(face.point, origin);
+        let planar = sub3(d, scale3(n, dot3(d, n)));
+        let along = dot3(planar, dir);
+        (along * along + r*r - dot3(planar, planar)).max(0.).sqrt() - along
+    };
+    let hull = match tile.shape {
+        1 | 3 | 4 => Some(Hull::from_frame(tile.shape as u8, tile.rotation, scale3(tile.size, 0.5))),
+        2 => None,
+        _ => return None,
+    };
+    let offset = sub3(face.point, tile.position);
+    for axis in [x, z, normalize3(add3(x,z)), normalize3(sub3(x,z))] {
+        for dir in [axis, scale3(axis, -1.)] {
+            let mut limit = circle(center, radius, dir);
+            if let Some(hull) = &hull {
+                for (i, side) in hull.faces.iter().enumerate() {
+                    let normal = hull.normals[i];
+                    if dot3(normal, n).abs() > 1. - 1e-12 { continue; }
+                    let slope = dot3(normal, dir);
+                    if slope > 1e-8 {
+                        let gap = dot3(normal, sub3(hull.points[side[0]], offset));
+                        limit = limit.min(gap / slope);
+                    }
+                }
+            } else {
+                limit = limit.min(circle(tile.position, tile.size[1].min(tile.size[2])*0.5, dir));
+            }
+            if limit <= 1e-9 { return None; }
+            emit(add3(face.point, scale3(dir, limit)));
+        }
+    }
+    Some(())
+}
+
+#[test]
+fn offset_cap_points_stop_at_the_nearer_rim_or_tile_edge() {
+    let face = summaries::Face {
+        point: [0.5, 0., 0.], normal: [0., 1., 0.], area: 1., length: 0.,
+    };
+    for shape in [1, 2] {
+        let tile = geometry::PosedPrimitive {
+            position: [1., -1., 0.], size: [2.; 3], shape,
+            rotation: [0.,-1.,0., 1.,0.,0., 0.,0.,1.],
+        };
+        let mut count = 0;
+        cap_boundary([0., 1., 0.], 1., face, &tile, [1.,0.,0.], [0.,0.,1.], |p| {
+            let [x,y,z] = p;
+            let first = x*x + z*z;
+            let second = if shape == 2 { (x-1.).powi(2) + z*z } else { (x-1.).abs().max(z.abs()) };
+            assert_eq!(y, 0.);
+            assert!((first.max(second)-1.).abs() < 1e-10 && first <= 1.+1e-10 && second <= 1.+1e-10);
+            count += 1;
+        }).unwrap();
+        assert_eq!(count, 8);
+    }
+}
+
 pub(super) fn drum_face(
     pos: V,
     axis: V,

@@ -554,6 +554,41 @@ fn spinning_box_keeps_yaw_while_picking_up_floor_pitch() {
 }
 
 #[test]
+fn cylinder_cap_transfers_two_axis_tilt_on_clipped_faces() {
+    run(r#"
+        for _,rot in {CFrame.identity,CFrame.Angles(.31,.45,.76),CFrame.Angles(math.pi,0,0)} do
+            for i,width in {8,1.5,3,1.5} do
+                local wall,drum=body(0),body(0)
+                wall.Anchored=true
+                local origin=CFrame.new(0,50,0)*rot
+                local upright=CFrame.Angles(0,0,math.pi/2)
+                wall.CFrame=origin*CFrame.new(0,-2,0)
+                wall.Size=v(width,2,8)
+                if i>2 then
+                    wall.Shape=Enum.PartType.Cylinder
+                    wall.Size=v(2,width,width)
+                    wall.CFrame=wall.CFrame*upright
+                end
+                drum.Shape=Enum.PartType.Cylinder
+                drum.Size=v(2,2,2)
+                drum.CFrame=origin*CFrame.new(0,.125,0)*upright
+                for _,part in {wall,drum} do
+                    part.CanCollide=true
+                    part.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                end
+                wall.AssemblyAngularVelocity=rot*v(2,0,-3)
+                drum.AssemblyLinearVelocity=rot*v(0,-15,0)
+                step()
+                near(drum.AssemblyLinearVelocity,rot*v(0,7.5,0),"cap lift "..i)
+                near(drum.AssemblyAngularVelocity,rot*v(3,0,-4.5),"cap tilt "..i)
+                drum:Destroy()
+                wall:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
 fn cylinder_side_uses_both_ends_of_a_pitching_support() {
     run(r#"
         for _,rot in {CFrame.identity,CFrame.Angles(.31,.45,.76),CFrame.Angles(math.pi,0,0)} do

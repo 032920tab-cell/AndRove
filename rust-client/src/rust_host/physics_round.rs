@@ -2363,33 +2363,39 @@ fn transfer_twist(
     (next, delta.abs() * inverse)
 }
 
-// A cylinder resting on its side touches along a clipped segment. The
-// midpoint misses both relative pitch and unequal speeds along the rail.
-fn cylinder_line_impulse(
+// Resolve relative tilt across the supported segment or clipped end cap.
+fn cylinder_patch_impulse(
     ctx: &world::WorldRef, body: &mut SimulatedAssembly, colliders: Colliders<'_>,
     surfaces: &[SurfaceProps], first: Patch, ties: &[Patch],
 ) -> Option<f64> {
     let n = normalize3(first.2.normal);
     let axis = normalize3([body.rot[0], body.rot[3], body.rot[6]]);
-    if dot3(axis, n).abs() > 2e-6 { return None; }
-    let z = normalize3(cross3(axis, n));
+    let cap = first.2.area > 0.;
+    let seed = if cap {
+        if len3(cross3(axis, n)) > 2e-6 { return None; }
+        if n[0].abs() < 0.8 { [1.,0.,0.] } else { [0.,0.,1.] }
+    } else {
+        if dot3(axis, n).abs() > 2e-6 { return None; }
+        axis
+    };
+    let z = normalize3(cross3(seed, n));
     let x = cross3(n, z);
     let local = [x[0],x[1],x[2], n[0],n[1],n[2], z[0],z[1],z[2]];
     let linear = mul_mat_vec(&local, body.lin_vel);
     let center = body.center();
-    let pitch = dot3(z, body.ang_vel);
+    let tilting = |w| if cap { len3(cross3(n, w)) >= 1e-8 } else { dot3(z, w).abs() >= 1e-8 };
+    let moving = tilting(body.ang_vel);
     let mut contacts = Vec::new();
     let mut restitution = 0_f64;
     for &(_, index, face) in std::iter::once(&first).chain(ties) {
-        if face.length <= 1e-7 || face.area > 0. { return None; }
+        if (face.area > 0.) != cap || (!cap && face.length <= 1e-7) { return None; }
         let col = colliders.get(index);
         let motion = summaries::Motion::fixed(ctx, col);
-        if ties.is_empty() && pitch.abs() < 1e-8 && dot3(z, motion.angular).abs() < 1e-8 {
+        if ties.is_empty() && !moving && !tilting(motion.angular) {
             return None;
         }
         let (mu, bounce) = combine_surface_props(body.surface, col.surface(surfaces));
-        for sign in [-0.5, 0.5] {
-            let point = add3(face.point, scale3(x, sign * face.length));
+        let mut add = |point| {
             let arm = sub3(point, center);
             let mut target = mul_mat_vec(&local, motion.at(point));
             let speed = (target[1] - linear[1] - dot3(n, cross3(body.ang_vel, arm))).max(0.);
@@ -2397,11 +2403,21 @@ fn cylinder_line_impulse(
             restitution = restitution.max(e);
             target[1] = (target[1] + speed * e).max(0.);
             contacts.push((mul_mat_vec(&local, arm), mu, target));
+        };
+        if cap {
+            if col.shape & precise::MESH != 0 { return None; }
+            let tile = precise::posed(ctx, &col.id, col.shape, col.bounds)?;
+            let half = body.collision_half();
+            poly::cap_boundary(body.pos, half[1].min(half[2]), face, &tile, x, z, add)?;
+        } else {
+            for sign in [-0.5, 0.5] {
+                add(add3(face.point, scale3(x, sign * face.length)));
+            }
         }
     }
     contacts.sort_unstable_by(|a,b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     contacts.dedup();
-    if pitch.abs() < 1e-8 && contacts.iter().all(|c| (c.2[1] - contacts[0].2[1]).abs() < 1e-8) {
+    if !moving && contacts.iter().all(|c| (c.2[1] - contacts[0].2[1]).abs() < 1e-8) {
         return None;
     }
     body.ensure_inertia(ctx);
@@ -2424,10 +2440,10 @@ pub(super) fn fixed_impulse(
     first: Patch,
     ties: &[Patch],
 ) -> f64 {
-    if body.shape == 2 && !body.compound() && first.2.length > 1e-7
+    if body.shape == 2 && !body.compound() && (first.2.length > 1e-7 || first.2.area > 0.)
         && !body.horizontal_drive && body.local_mesh.is_none() && body.humanoid_id.is_none()
     {
-        if let Some(e) = cylinder_line_impulse(ctx, body, colliders, surfaces, first, ties) {
+        if let Some(e) = cylinder_patch_impulse(ctx, body, colliders, surfaces, first, ties) {
             return e;
         }
     }
