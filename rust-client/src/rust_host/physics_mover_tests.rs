@@ -1556,6 +1556,66 @@ fn tall_box_tips_about_the_loaded_edge_only_after_traction_exceeds_support() {
 }
 
 #[test]
+fn ball_rolls_without_slipping_on_both_faces_of_a_trough() {
+    run(r#"
+        workspace.Gravity=120
+        for _,angle in {30,45,60} do
+            local ball,left,right=body(0),body(0),body(0)
+            local props=PhysicalProperties.new(1,1,0)
+            for i,part in {left,right} do
+                part.Anchored,part.CanCollide=true,true
+                part.Size=v(20,2,20)
+                part.CFrame=CFrame.new(0,8,0)*CFrame.Angles(0,0,math.rad(angle*(2*i-3)))*CFrame.new(0,-2,0)
+                part.CustomPhysicalProperties=props
+            end
+            ball.Shape=Enum.PartType.Ball
+            ball.CanCollide=true
+            ball.CustomPhysicalProperties=props
+            ball.Position=v(0,8,0)
+            ball.AssemblyLinearVelocity=v(0,0,1)
+            workspace:StepPhysics(1/60,{ball})
+            -- Both friction forces have the same lever about the track.
+            -- v = 1 - J and omega = J*lever/.4; no slip at v = omega*lever.
+            local lever=math.cos(math.rad(angle))
+            local speed=lever^2/(lever^2+.4)
+            near(ball.AssemblyLinearVelocity,v(0,0,speed),"trough rolling speed")
+            near(ball.AssemblyAngularVelocity,v(speed/lever,0,0),"trough rolling spin")
+            for _,part in {ball,left,right} do part:Destroy() end
+        end
+    "#)
+}
+
+#[test]
+fn free_ball_shares_both_trough_normals_without_losing_axial_travel() {
+    run(r#"
+        for _,angle in {30,60,75} do
+            for _,sign in {-1,1} do
+                for _,bounce in {false,true} do
+                    local ball,left,right=body(0),body(0),body(0)
+                    local props=PhysicalProperties.new(1,0,if bounce then .5 else 0)
+                    for i,part in {left,right} do
+                        part.Anchored,part.CanCollide=true,true
+                        part.Size=v(20,2,20)
+                        part.CFrame=CFrame.new(0,8,0)*CFrame.Angles(0,0,math.rad(angle*sign*(2*i-3)))*CFrame.new(0,-2,0)
+                        part.CustomPhysicalProperties=props
+                    end
+                    workspace.Gravity=if bounce then 0 else 120
+                    ball.Shape=Enum.PartType.Ball
+                    ball.CanCollide=true
+                    ball.CustomPhysicalProperties=props
+                    ball.Position=v(0,if bounce then 8.125 else 8,0)
+                    ball.AssemblyLinearVelocity=v(0,if bounce then -15 else 0,6)
+                    workspace:StepPhysics(1/60,{ball})
+                    near(ball.AssemblyLinearVelocity,v(0,if bounce then 7.5 else 0,6),"trough velocity "..angle)
+                    near(ball.Position,v(0,if bounce then 8.0625 else 8,.1),"trough travel")
+                    for _,part in {ball,left,right} do part:Destroy() end
+                end
+            end
+        end
+    "#)
+}
+
+#[test]
 fn tripod_keeps_individual_ball_restitution_and_order_independent_pitch() {
     run(r#"
         for _,order in {{1,2,3},{3,2,1}} do

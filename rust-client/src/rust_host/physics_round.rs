@@ -1637,7 +1637,7 @@ pub(super) fn advance(
                 // Rotated panels authored in one plane can land a few
                 // float ulps apart. Don't truncate the next cast at the
                 // first panel before checking whether it shares the face.
-                let margin = if part.shape == 1 && selected.is_some() { 2e-6 } else { 1e-7 };
+                let margin = if (part.shape == 1 || ball) && selected.is_some() { 2e-6 } else { 1e-7 };
                 let limit = (best + margin).min(distance);
                 let Some((d, face, depth)) =
                     precise::fixed_cast(ctx, colliders.scene, body, member, &part, col, dir, limit)
@@ -1648,7 +1648,7 @@ pub(super) fn advance(
                     (depth - previous_depth).abs() <= margin
                         && dot3(normalize3(other.normal), normalize3(face.normal)) > 1. - 1e-12
                 });
-                let tolerance = if coplanar { margin } else { 1e-7 };
+                let tolerance = if coplanar || ball { margin } else { 1e-7 };
                 if d > best + tolerance {
                     continue;
                 }
@@ -1665,7 +1665,14 @@ pub(super) fn advance(
                 }
                 // Adjacent coplanar tiles form a single support patch. Taking
                 // just one tile's centroid tips a balanced crate at a seam.
-                if let Some((_, mut patch, _)) = selected {
+                if let Some((_, mut patch, previous_depth)) = selected {
+                    if ball && !closer && depth.max(previous_depth) <= margin
+                        && dot3(patch.normal, face.normal).abs() < 1. - 1e-6
+                    {
+                        ties.push((ordinal, index, face));
+                        best = best.min(d);
+                        continue;
+                    }
                     // A roller and a flat tile share a plane but not a
                     // measure. Keep both for the vertex solve without
                     // adding a length to an area in merge_support.
@@ -1717,6 +1724,10 @@ pub(super) fn advance(
             if end - remaining < step_end - 1e-12 {
                 spin::waypoint(body, end - remaining);
             }
+        }
+        if ball && !ties.is_empty() {
+            ball_corner(ctx, body, colliders, surfaces, (struck, index, face), &ties);
+            continue;
         }
         if let Some(support) = vertical_box_support(ctx, body, colliders, surfaces, (struck, index, face), &ties) {
             if support == Support::Rebound || body.lin_vel[1] > 1e-8 { continue; }
@@ -1780,6 +1791,59 @@ pub(super) fn advance(
 }
 
 type Patch = (usize, usize, summaries::Face);
+
+// Sample all closing speeds before applying any impulse. Sequential
+// reflections otherwise kick a centered ball sideways in a V-shaped track.
+fn ball_corner(
+    ctx: &world::WorldRef, body: &mut SimulatedAssembly, colliders: Colliders<'_>,
+    surfaces: &[SurfaceProps], first: Patch, ties: &[Patch],
+) {
+    let r = radius(body);
+    let mut rows = Vec::with_capacity(1 + ties.len());
+    for &(_, index, face) in std::iter::once(&first).chain(ties) {
+        let col = colliders.get(index);
+        let n = normalize3(face.normal);
+        let target = summaries::Motion::fixed(ctx, col).at(face.point);
+        let (mu, bounce) = combine_surface_props(body.surface, col.surface(surfaces));
+        let speed = dot3(sub3(target, body.lin_vel), n).max(0.);
+        let lift = (dot3(target, n) + speed * contact_restitution(speed, bounce)).max(0.);
+        rows.push((n, target, mu, lift, index, 0., [0.; 3]));
+    }
+    rows.sort_unstable_by(|a,b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    // Impulses are per unit mass. A solid sphere has I/m = 2r²/5.
+    for _ in 0..96 {
+        let mut change = 0_f64;
+        for (n, target, mu, lift, _, load, drag) in &mut rows {
+            let next = (*load + *lift - dot3(body.lin_vel, *n)).max(0.);
+            let delta = next - *load;
+            body.lin_vel = add3(body.lin_vel, scale3(*n, delta));
+            *load = next;
+            change = change.max(delta.abs());
+            if *mu <= 0. { continue; }
+            let slip = sub3(sub3(body.lin_vel, *target), scale3(cross3(body.ang_vel, *n), r));
+            let tangent = sub3(slip, scale3(*n, dot3(slip, *n)));
+            let trial = sub3(*drag, scale3(tangent, 1. / 3.5));
+            let limit = *mu * next;
+            let push = scale3(trial, (limit / len3(trial).max(1e-20)).min(1.));
+            let diff = sub3(push, *drag);
+            *drag = push;
+            body.lin_vel = add3(body.lin_vel, diff);
+            body.ang_vel = sub3(body.ang_vel, scale3(cross3(*n, diff), 2.5 / r));
+            change = change.max(len3(diff));
+        }
+        if change < 1e-11 { break; }
+    }
+    for (n, _, _, lift, index, load, _) in rows {
+        if load > 0. && n[1] > 0. && lift == 0. && dot3(body.lin_vel, n).abs() < 1e-7 {
+            if body.grounded {
+                remember_support(body, &colliders.get(index).id);
+            } else {
+                body.grounded = true;
+                body.floor_index = Some(index);
+            }
+        }
+    }
+}
 
 // Build the convex support polygon from clipped contact rectangles.
 // Only needed when no individual tile supports the center.
