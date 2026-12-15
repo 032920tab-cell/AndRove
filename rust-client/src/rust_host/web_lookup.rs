@@ -85,7 +85,8 @@ impl Fetch for Https {
     }
 }
 
-type Slot = Arc<OnceLock<Result<Arc<Json>, String>>>;
+type Reply = OnceLock<Result<Arc<Json>, String>>;
+type Slot = Arc<Reply>;
 pub(super) type Finish = Rc<dyn Fn(&Lua, &Json) -> mlua::Result<MultiValue>>;
 pub(super) type Resolve = Rc<dyn Fn(&Lua, mlua::Result<&Json>) -> mlua::Result<MultiValue>>;
 
@@ -144,6 +145,8 @@ struct State {
     fetch: Arc<dyn Fetch>,
     cache: lookup_cache::Cache,
     in_flight: HashMap<Request, Slot>,
+    // Invalidated lookups still consume a worker until the fetch ends.
+    detached: Vec<std::sync::Weak<Reply>>,
     waiting: HashMap<u64, Rc<Pending>>,
     next_token: u64,
     drivers: HashMap<&'static str, Function>,
@@ -164,6 +167,7 @@ fn state(lua: &Lua) -> StateRef {
         fetch: if cfg!(test) { Arc::new(Offline) } else { Arc::new(Https(agent)) },
         cache: lookup_cache::Cache::default(),
         in_flight: HashMap::new(),
+        detached: Vec::new(),
         waiting: HashMap::new(),
         next_token: 1,
         drivers: HashMap::new(),
@@ -246,7 +250,8 @@ fn begin(lua: &Lua, start: Start, can_wait: bool, revision: LookupRevision) -> m
         return Err(err("too many pending web queries"));
     }
     if !s.in_flight.contains_key(&request) {
-        if s.in_flight.len() >= MAX_IN_FLIGHT {
+        s.detached.retain(|slot| slot.upgrade().is_some_and(|reply| reply.get().is_none()));
+        if s.in_flight.len() + s.detached.len() >= MAX_IN_FLIGHT {
             return Err(err("too many Roblox web requests at once; try again shortly"));
         }
         let slot: Slot = Arc::new(OnceLock::new());
@@ -439,9 +444,22 @@ fn user_id_of(ctx: &WorldRef, player: &str) -> mlua::Result<i64> {
     Ok(super::services::player_user_id(ctx,player))
 }
 
-pub(super) fn clear_appearance(lua:&Lua, user:i64) {
-    if let Some(s)=lua.app_data_ref::<StateRef>() {
-        s.borrow_mut().cache.remove(&Request::Get(format!("https://avatar.roblox.com/v2/avatar/users/{user}/avatar")));
+pub(super) fn avatar_request(user: i64) -> Request {
+    Request::Get(format!("https://avatar.roblox.com/v2/avatar/users/{user}/avatar"))
+}
+
+pub(super) fn clear_appearance(lua: &Lua, user: i64) {
+    if let Some(state) = lua.app_data_ref::<StateRef>() {
+        let mut s = state.borrow_mut();
+        let request = avatar_request(user);
+        s.cache.remove(&request);
+        // Existing waiters own the old slot. Removing its key prevents
+        // new joins and poll's pointer check keeps stale replies out.
+        if let Some(slot) = s.in_flight.remove(&request) {
+            if slot.get().is_none() {
+                s.detached.push(Arc::downgrade(&slot));
+            }
+        }
     }
 }
 

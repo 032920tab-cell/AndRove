@@ -45,7 +45,7 @@ pub(super) fn lookup(
 pub(super) fn avatar_lookup(lua: &Lua, ctx: &WorldRef, id: i64, finish: Finish) -> Result<Start> {
     lookup(
         lua, ctx, move |lua, ctx| avatar_record(lua, ctx, "appearance", id),
-        || Request::Get(format!("https://avatar.roblox.com/v2/avatar/users/{id}/avatar")),
+        || avatar_request(id),
         finish,
     )
 }

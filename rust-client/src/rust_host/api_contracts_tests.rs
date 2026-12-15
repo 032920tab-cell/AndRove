@@ -606,6 +606,112 @@ fn individual_user_lookups_respect_masks_and_pending_host_updates() -> Result<()
 }
 
 #[test]
+fn group_override_finishes_one_waiter_and_preserves_the_shared_request() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
+    #[derive(Default)]
+    struct Delayed(Mutex<()>, AtomicUsize);
+    impl Fetch for Delayed {
+        fn fetch(&self, _: &Request) -> std::result::Result<serde_json::Value, String> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            let _guard = self.0.lock().unwrap();
+            Ok(json!({"data":[{"group":{"id":9},"role":{"name":"Builder","rank":12}}]}))
+        }
+    }
+    let (lua,w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    world::set_engine_property(&w, "player", "UserId", json!(71), None)?;
+    let fetch = Arc::new(Delayed::default());
+    let guard = fetch.0.lock().unwrap();
+    set_fetch(&lua,fetch.clone());
+    lua.load(r#"
+        local p=game.Players.LocalPlayer
+        task.spawn(function() rank=p:GetRankInGroupAsync(8) end)
+        task.spawn(function() role=p:GetRoleInGroupAsync(9) end)
+    "#).exec()?;
+    tick(&lua,&s);
+    world::set_engine_property(&w, "player", "__Groups", json!({"8":{"rank":42}}), None)?;
+    for _ in 0..4 { tick(&lua,&s); }
+    lua.load(r#"
+        assert(rank==42 and not role)
+        task.spawn(function() member=game.Players.LocalPlayer:IsInGroupAsync(9) end)
+    "#).exec()?;
+    tick(&lua,&s);
+    drop(guard);
+    for _ in 0..400 {
+        tick(&lua,&s);
+        if lua.load("return member~=nil and role~=nil").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load("assert(member and role=='Builder' and rank==42)").exec()?;
+    assert_eq!(fetch.1.load(Ordering::Relaxed),1);
+    Ok(())
+}
+
+#[test]
+fn avatar_clear_detaches_inflight_readers_without_recaching_old_reply() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::{Arc, Mutex, mpsc, atomic::{AtomicUsize, Ordering}};
+    struct Delayed {
+        calls: AtomicUsize,
+        started: mpsc::Sender<()>,
+        gate: Mutex<mpsc::Receiver<()>>,
+    }
+    impl Fetch for Delayed {
+        fn fetch(&self, _: &Request) -> std::result::Result<serde_json::Value, String> {
+            let first = self.calls.fetch_add(1, Ordering::Relaxed) == 0;
+            if first {
+                self.started.send(()).map_err(|_| "closed")?;
+                self.gate.lock().unwrap().recv_timeout(std::time::Duration::from_secs(5))
+                    .map_err(|_| "closed")?;
+            }
+            let rig = if first { "R6" } else { "R15" };
+            Ok(json!({"assets":[],"playerAvatarType":rig}))
+        }
+    }
+    let (lua,w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    world::set_engine_property(&w, "player", "UserId", json!(71), None)?;
+    let (started, ready) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let fetch = Arc::new(Delayed { calls: AtomicUsize::new(0), started, gate: Mutex::new(gate) });
+    set_fetch(&lua,fetch.clone());
+    lua.load(r#"
+        function read(key)
+            task.spawn(function()
+                _G[key]=game.Players:GetCharacterAppearanceInfoAsync(71).playerAvatarType
+            end)
+        end
+        read("oldA")
+        read("oldB")
+    "#).exec()?;
+    tick(&lua,&s);
+    ready.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    lua.load(r#"
+        game.Players.LocalPlayer:ClearCachedAvatarAppearance()
+        read("fresh")
+    "#).exec()?;
+    for _ in 0..100 {
+        tick(&lua,&s);
+        if lua.load("return _G.fresh~=nil").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load("assert(_G.fresh=='R15' and not _G.oldA and not _G.oldB)").exec()?;
+    release.send(()).unwrap();
+    for _ in 0..100 {
+        tick(&lua,&s);
+        if lua.load("return _G.oldA~=nil and _G.oldB~=nil").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load(r#"
+        assert(_G.oldA=="R6" and _G.oldB=="R6")
+        assert(game.Players:GetCharacterAppearanceInfoAsync(71).playerAvatarType=="R15")
+    "#).exec()?;
+    assert_eq!(fetch.calls.load(Ordering::Relaxed),2);
+    Ok(())
+}
+
+#[test]
 fn host_patch_completes_only_satisfied_lookups_before_public_reply() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::{Arc, Mutex};
