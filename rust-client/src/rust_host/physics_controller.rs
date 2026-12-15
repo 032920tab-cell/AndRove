@@ -174,7 +174,7 @@ impl Traction {
 pub(super) struct Drive {
     pub(super) root: String,
     arc: Option<(V, V)>,
-    sensor: Option<(String, String)>,
+    sensor: Option<Probe>,
     mode: Mode,
     up: V,
     facing: V,
@@ -184,6 +184,12 @@ pub(super) struct Drive {
     balance: f64,
     torque: f64,
 }
+struct Probe {
+    id: String,
+    mount: String,
+    filter: Option<Box<geometry::SensorFilter>>,
+}
+
 fn bounded(v: V, max: f64) -> V {
     let length = len3(v);
     if length > max && length > 0. {
@@ -408,7 +414,7 @@ impl Drive {
         Ok(Some(Self {
             root,
             arc: None,
-            sensor: automatic,
+            sensor: automatic.map(|(id, mount)| Probe { id, mount, filter: None }),
             mode,
             up,
             input: bounded(
@@ -451,7 +457,7 @@ impl Drive {
         lookup: &MemberLookup<'_>,
         moving: &geometry::SensorScene<'_>,
     ) -> mlua::Result<()> {
-        let Some((id, mount)) = &self.sensor else {
+        let Some(Probe { id, mount, filter }) = &mut self.sensor else {
             return Ok(());
         };
         match &mut self.mode {
@@ -463,7 +469,9 @@ impl Drive {
             return Ok(());
         };
         let (p, rot) = Self::frame(b, member);
-        let Some((hit, position)) = part_sensor::probe_at(ctx, id, scene, mount, p, rot, Some((moving, index)))?
+        let Some((hit, position)) = part_sensor::probe_at(
+            ctx, id, scene, mount, p, rot, Some((moving, index, filter)),
+        )?
         else {
             return Ok(());
         };
@@ -1309,6 +1317,43 @@ mod checks {
                 assert((p.Position-endPoint-tangent*.05).Magnitude<.004,tostring(p.Position))
             "#))
         }
+    }
+
+    #[test]
+    fn sensor_filter_tracks_weld_and_collision_group_edits_between_steps() {
+        run(r#"
+            workspace.Gravity=0
+            local physics=game:GetService("PhysicsService")
+            physics:RegisterCollisionGroup("SensorSkip")
+            local floor=workspace.Baseplate
+            floor.CollisionGroup="SensorSkip"
+            floor.AssemblyLinearVelocity=v(3,0,0)
+            local foot,link
+            for i=1,12 do
+                local piece=Instance.new("Part",workspace)
+                piece.Size=v(.2,.2,.2)
+                piece.Position=p.Position+v((i-1)*.4,-1.5,0)
+                piece.Massless=true
+                local weld=Instance.new("WeldConstraint",p)
+                weld.Part0,weld.Part1=p,piece
+                if i==1 then foot,link=piece,weld end
+            end
+            m.ActiveController=g
+            m.MovingDirection=Vector3.zero
+            workspace:StepPhysics(.1)
+            assert(s.SensedPart==floor and math.abs(p.Position.X-.3)<.01,tostring(p.Position))
+            physics:CollisionGroupSetCollidable("Default","SensorSkip",false)
+            p.AssemblyLinearVelocity=Vector3.zero
+            workspace:StepPhysics(.1)
+            assert(not s.SensedPart and not g.Active)
+            link:Destroy()
+            foot.Anchored=true
+            foot.Position=v(p.Position.X,.5,0)
+            g.GroundOffset=2.4
+            workspace:StepPhysics(.1)
+            assert(s.SensedPart==foot and g.Active,tostring(s.SensedPart))
+            assert(math.abs(p.Position.Y-3)<.01,tostring(p.Position))
+        "#)
     }
 
     #[test]

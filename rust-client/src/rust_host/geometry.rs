@@ -3345,28 +3345,44 @@ pub(crate) struct SensorScene<'a> {
     pub displaced: std::collections::HashSet<&'a str, foldhash::fast::RandomState>,
 }
 
-/// Share filtering, collision groups and the geometry work budget across a
-/// sensor's full footprint or vertical ladder scan.
-pub(crate) fn sensor_rays<'a>(
-    ctx: &'a WorldRef, root: &'a str, part: &str, length: f64,
-    moving: Option<(&'a SensorScene<'a>, usize)>,
-) -> mlua::Result<impl FnMut([f64; 3], [f64; 3]) -> mlua::Result<Option<RayPick<i64>>> + 'a> {
+// Owned only for the duration of a probe or a single controller solve.
+// No graph membership or collision masks survive edits between frames.
+pub(crate) struct SensorFilter {
+    filter: Filter,
+    groups: Rc<GroupTable>,
+}
+
+pub(crate) fn sensor_filter(ctx: &WorldRef, root: &str, part: &str) -> mlua::Result<SensorFilter> {
     let mut exclude = super::joint_graph::Graph::build(ctx, super::joint_graph::Scope::Rigid)?
         .connected(part, true)?;
     exclude.push(part.to_owned());
     let world = ctx.borrow();
     let group = read_collision_group_cow(&world, part, world.nodes.class_name(part).unwrap_or("Part"));
     let filter = Filter {
-        exclude: exclude.into(),
+        exclude: if exclude.len() > 8 {
+            FilterIds::Shared(exclude.into())
+        } else {
+            exclude.into()
+        },
         ignore_water: true,
         respect_collide: true,
-        collision_group: group.into_owned().into(),
+        collision_group: if group == "Default" { "Default".into() } else { group.into_owned().into() },
         ..Filter::default()
     };
     let groups = query_groups(&world, root)?;
+    Ok(SensorFilter { filter, groups })
+}
+
+/// Share the compiled filter and geometry budget across a sensor's full
+/// footprint or vertical ladder scan.
+pub(crate) fn sensor_rays<'a>(
+    ctx: &'a WorldRef, root: &'a str, query: &'a SensorFilter, length: f64,
+    moving: Option<(&'a SensorScene<'a>, usize)>,
+) -> mlua::Result<impl FnMut([f64; 3], [f64; 3]) -> mlua::Result<Option<RayPick<i64>>> + 'a> {
+    let world = ctx.borrow();
+    let cf = CompiledFilter::new(&query.filter, Some(&query.groups))?;
     let mut work = 0;
     Ok(move |origin, direction| {
-        let cf = CompiledFilter::new(&filter, Some(&groups))?;
         let mut hit = cast_ray_selected(ctx, &world, root, origin, direction, length.min(MAX_DISTANCE),
             &cf, &mut work, |p| moving.is_none_or(|(scene, _)| !scene.displaced.contains(p.id.as_ref())))?;
         if let Some((scene, owner)) = moving.filter(|_| !cf.impossible) {

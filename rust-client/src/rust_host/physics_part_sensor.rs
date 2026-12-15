@@ -86,13 +86,25 @@ pub(super) fn probe_at(
     part: &str,
     p: Point,
     rot: [f64; 9],
-    moving: Option<(&geometry::SensorScene<'_>, usize)>,
+    step: Option<(&geometry::SensorScene<'_>, usize, &mut Option<Box<geometry::SensorFilter>>)>,
 ) -> mlua::Result<Option<Hit>> {
     let reach = reach(ctx, id);
     if reach <= 0. {
         return Ok(None);
     }
-    let mut ray = geometry::sensor_rays(ctx, root, part, reach, moving)?;
+    // One-shot reads stay on the stack. Only allocate a reusable filter
+    // if an automatic controller actually resamples during a long step.
+    let local;
+    let (filter, moving) = if let Some((scene, owner, slot)) = step {
+        if slot.is_none() {
+            *slot = Some(Box::new(geometry::sensor_filter(ctx, root, part)?));
+        }
+        (slot.as_deref().unwrap(), Some((scene, owner)))
+    } else {
+        local = geometry::sensor_filter(ctx, root, part)?;
+        (&local, None)
+    };
+    let mut ray = geometry::sensor_rays(ctx, root, filter, reach, moving)?;
     let mut cast = |origin, dir| -> mlua::Result<Option<Hit>> {
         Ok(ray(origin, dir)?.map(|hit| {
             let pos = add3(origin, scale3(dir, hit.distance));
