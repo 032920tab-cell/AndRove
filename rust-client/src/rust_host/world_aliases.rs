@@ -1,5 +1,20 @@
 //! Wire names that project onto public engine properties.
 use serde_json::{json, Value};
+use super::world::class_is_a_pub as is_a;
+
+fn part_enum(value: &Value, ty: &str) -> Result<Option<Value>, String> {
+    if value.get("$enum").is_some_and(|item| item["type"] != ty) {
+        return Err(format!("expected {ty}"));
+    }
+    let kind = value.get("$enum").map_or(value, |item| &item["value"]);
+    let n = kind.as_i64().ok_or_else(|| format!("expected {ty}"))?;
+    let name = super::enums::catalog_name(ty, n).ok_or_else(|| format!("invalid {ty}"))?;
+    Ok(Some(json!({"$enum":{"type":ty,"name":name,"value":n}})))
+}
+
+fn has_mesh_size(class: &str) -> bool {
+    class == "MeshPart" || is_a(class, "PartOperation")
+}
 
 pub(crate) fn from_wire(class: &str, key: &str, value: &Value) -> Result<Option<Value>, String> {
     match (class, key) {
@@ -11,14 +26,16 @@ pub(crate) fn from_wire(class: &str, key: &str, value: &Value) -> Result<Option<
             .map(|name| Some(json!(name)))
             .ok_or_else(|| "received MaterialVariantSerialized must be a string".into()),
         ("Humanoid", "MoveDirectionInternal") => Ok(Some(value.clone())),
-        (_, "shape") if has_part_shape(class) => {
-            if value.get("$enum").is_some_and(|item| item["type"] != "PartType") {
-                return Err("received shape must be a PartType".into());
+        (_, "shape") if is_a(class, "Part") => part_enum(value, "PartType"),
+        (_, "formFactorRaw") if is_a(class, "FormFactorPart") => part_enum(value, "FormFactor"),
+        ("TrussPart", "style") => part_enum(value, "Style"),
+        (_, "FluidFidelityInternal") if is_a(class, "TriangleMeshPart") => part_enum(value, "FluidFidelity"),
+        (_, "InitialSize") if has_mesh_size(class) => {
+            if value["$vector3"].as_array().is_some_and(|v| v.len() == 3 && v.iter().all(Value::is_number)) {
+                Ok(Some(value.clone()))
+            } else {
+                Err("received InitialSize must be a Vector3".into())
             }
-            let kind = value.get("$enum").map_or(value, |item| &item["value"]);
-            let n = kind.as_i64().ok_or("received shape must be a PartType")?;
-            let name = super::enums::catalog_name("PartType", n).ok_or("invalid PartType")?;
-            Ok(Some(json!({"$enum":{"type":"PartType","name":name,"value":n}})))
         }
         ("BallSocketConstraint", "MaxFrictionTorqueXml") => {
             if value.is_number() || matches!(value["$number"].as_str(), Some("inf" | "-inf")) {
@@ -139,10 +156,6 @@ fn collision_group(value: &Value) -> Result<Value, String> {
     })
 }
 
-fn has_part_shape(class: &str) -> bool {
-    class == "Part" || super::world::class_is_a_pub(class, "Part")
-}
-
 fn is_part(class: &str) -> bool {
     matches!(
         class,
@@ -161,7 +174,14 @@ fn is_part(class: &str) -> bool {
         .any(|base| base == "BasePart")
 }
 pub(crate) fn canonical_key(class: &str, wire_key: &str) -> Option<&'static str> {
-    if wire_key == "shape" && has_part_shape(class) { return Some("Shape"); }
+    match wire_key {
+        "shape" if is_a(class, "Part") => return Some("Shape"),
+        "formFactorRaw" if is_a(class, "FormFactorPart") => return Some("FormFactor"),
+        "style" if class == "TrussPart" => return Some("Style"),
+        "FluidFidelityInternal" if is_a(class, "TriangleMeshPart") => return Some("FluidFidelity"),
+        "InitialSize" if has_mesh_size(class) => return Some("MeshSize"),
+        _ => {}
+    }
     if class == "BallSocketConstraint" && wire_key == "MaxFrictionTorqueXml" {
         return Some("MaxFrictionTorque");
     }
@@ -202,7 +222,14 @@ pub(crate) fn canonical_key(class: &str, wire_key: &str) -> Option<&'static str>
 /// `sub_1004E9A4C`), so another player's Humanoid reads the direction its
 /// owner (or, in server-authority places, the server) replicated.
 pub(crate) fn wire_key(class: &str, public_key: &str) -> Option<&'static str> {
-    if public_key == "Shape" && has_part_shape(class) { return Some("shape"); }
+    match public_key {
+        "Shape" if is_a(class, "Part") => return Some("shape"),
+        "FormFactor" if is_a(class, "FormFactorPart") => return Some("formFactorRaw"),
+        "Style" if class == "TrussPart" => return Some("style"),
+        "FluidFidelity" if is_a(class, "TriangleMeshPart") => return Some("FluidFidelityInternal"),
+        "MeshSize" if has_mesh_size(class) => return Some("InitialSize"),
+        _ => {}
+    }
     if class == "BallSocketConstraint" && public_key == "MaxFrictionTorque" {
         return Some("MaxFrictionTorqueXml");
     }

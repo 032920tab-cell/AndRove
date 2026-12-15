@@ -71,6 +71,75 @@ fn streamed_appearance_completion_updates_state_without_client_signal() {
 }
 
 #[test]
+fn received_mesh_and_part_fields_track_geometry_and_public_signals() {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    use std::collections::HashMap;
+    let schema = Schema {
+        version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![],
+        events: vec![], strings: vec![], names: vec![], lr_types: vec![],
+        parent_property_id: 0, decoded_bytes: 0,
+    };
+    let context = ProjectionContext::new(&schema, HashMap::new()).unwrap();
+    for shared in [false, true] {
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"m","class_name":"MeshPart","name":"M","parent":"ws","received_creation_complete":true,
+             "properties":{"InitialSize":{"$vector3":[2,3,4]},"FluidFidelityInternal":2,
+                "Size":{"$vector3":[4,3,4]},"UnscaledVolume":12,
+                "CustomPhysicalProperties":{"$physical_properties":[1,0.3,0.5,1,1]}}},
+            {"id":"u","class_name":"UnionOperation","name":"U","parent":"ws","received_creation_complete":true,
+             "properties":{"InitialSize":{"$vector3":[5,6,7]},"FluidFidelityInternal":1}},
+            {"id":"t","class_name":"TrussPart","name":"T","parent":"ws","received_creation_complete":true,
+             "properties":{"style":2}},
+            {"id":"p","class_name":"Part","name":"P","parent":"ws","received_creation_complete":true,
+             "properties":{"formFactorRaw":3}}
+        ]})).unwrap();
+        let view = SharedWorldView::projected(store.view(), context.clone());
+        let mut session = Session::new();
+        let mut snapshot = store.to_snapshot();
+        snapshot["services"] = json!({"Workspace":"ws"});
+        session.request_value_with_world(&json!({"op":"init","memory_mb":32,"snapshot":snapshot}), shared.then_some(&view)).unwrap();
+        let first = command(&mut session, json!({"op":"execute","source":r#"
+            m,u,t,p=workspace.M,workspace.U,workspace.T,workspace.P
+            assert(m.MeshSize==Vector3.new(2,3,4),tostring(m.MeshSize))
+            assert(m:GetMass()==24)
+            assert(m.FluidFidelity==Enum.FluidFidelity.UsePreciseGeometry)
+            assert(u.MeshSize==Vector3.new(5,6,7))
+            assert(u.FluidFidelity==Enum.FluidFidelity.UseCollisionGeometry)
+            assert(t.Style==Enum.Style.NoSupports)
+            assert(p.FormFactor==Enum.FormFactor.Custom)
+            changes=0
+            for _,pair in {{m,"MeshSize"},{m,"Mass"},{m,"FluidFidelity"},{t,"Style"},{p,"FormFactor"}} do
+                pair[1]:GetPropertyChangedSignal(pair[2]):Connect(function() changes+=1 end)
+            end
+            return changes
+        "#}));
+        assert_eq!(first["values"], json!([0.0]), "shared={shared}: {first}");
+        for seq in [2,5] {
+            let delta = json!({"version":1,"delta":true,"sequence":seq+2,"actions":[
+                {"kind":"set","sequence":seq,"id":"m","fields":{"InitialSize":{"$vector3":[4,3,4]},"FluidFidelityInternal":0}},
+                {"kind":"set","sequence":seq+1,"id":"t","fields":{"style":1}},
+                {"kind":"set","sequence":seq+2,"id":"p","fields":{"formFactorRaw":2}}
+            ]});
+            store.apply_delta(&delta).unwrap();
+            let next = SharedWorldView::projected(store.view(), context.clone());
+            let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":50,"delta":delta}), shared.then_some(&next)).unwrap();
+            assert_eq!(update["ok"], true, "{update}");
+            let result = command(&mut session, json!({"op":"execute","source":r#"
+                assert(m.MeshSize==m.Size and m:GetMass()==12)
+                assert(m.FluidFidelity==Enum.FluidFidelity.Automatic)
+                assert(t.Style==Enum.Style.BridgeStyleSupports)
+                assert(p.FormFactor==Enum.FormFactor.Plate)
+                return changes
+            "#}));
+            assert_eq!(result["values"], json!([5.0]), "shared={shared}: {result}");
+        }
+    }
+}
+
+#[test]
 fn serialized_material_variant_drives_density_and_mass_updates() {
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};
