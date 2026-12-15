@@ -49,7 +49,7 @@ pub(super) fn create(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Re
         }),
     )
 }
-fn host_pixels(lua: &Lua, ctx: &WorldRef, uri: &str) -> Result<MultiValue> {
+fn host_pixels(lua: &Lua, ctx: &WorldRef, uri: &str) -> Result<Option<Object>> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     let Value::Table(row) = crate::rust_host::engine_methods::image_content(lua, ctx, uri)? else {
         return Err(err("Image unavailable"));
@@ -71,21 +71,33 @@ fn host_pixels(lua: &Lua, ctx: &WorldRef, uri: &str) -> Result<MultiValue> {
     if invalid {
         return Err(err("Invalid RGBA image data"));
     }
-    result(lua, image)
+    Ok(image)
+}
+
+// URI records decode into fresh storage. Local objects and captures are
+// shared for reads, but need a copy before exposing a writable image.
+enum Source {
+    Shared(Image),
+    Decoded(Option<Object>),
+}
+
+fn source(lua: &Lua, ctx: &WorldRef, value: Option<&Value>) -> Result<Source> {
+    if let Some(uri) = misc_values::content_uri(lua, value)? {
+        let uri = uri.to_str()?;
+        if uri.starts_with("rbxtemp://capture/") {
+            return Ok(Source::Shared(Image(viewport::resolve(lua, &uri)?)));
+        }
+        return Ok(Source::Decoded(host_pixels(lua, ctx, &uri)?));
+    }
+    Ok(Source::Shared(Image(misc_values::local_asset(value, ctx)?)))
 }
 
 pub(super) fn copy(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<MultiValue> {
     options(args.get(1))?;
-    let im = Image(if let Some(uri) = misc_values::content_uri(lua, args.front())? {
-        let uri = uri.to_str()?;
-        if uri.starts_with("rbxtemp://capture/") {
-            viewport::resolve(lua, &uri)?
-        } else {
-            return host_pixels(lua, ctx, &uri);
-        }
-    } else {
-        misc_values::local_asset(args.front(), ctx)?
-    });
+    let im = match source(lua, ctx, args.front())? {
+        Source::Decoded(input) => return result(lua, input),
+        Source::Shared(im) => im,
+    };
     let copied = im.read(|pixels| {
         Ok(Object::new(ctx, "EditableImage", pixels.data.len(), || {
             Payload::Image(pixels.clone())

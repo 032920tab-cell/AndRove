@@ -1,11 +1,20 @@
 local _,set,_,_,_,read=...
 local M={}
 local maps={"ColorMap","RoughnessMap","MetalnessMap","NormalMap"}
-local function decal(class,content)
+local function decal(service,class,content)
     local fields={}
+    local resolved={}
     for _,key in maps do
         local v=content[key]
         if v~=nil then
+            if typeof(v)=="Content" and v.Uri then
+                local uri=v.Uri
+                if not resolved[uri] then
+                    local image=assert(service:CreateEditableImageAsync(v),"Image memory exhausted")
+                    resolved[uri]=Content.fromObject(image)
+                end
+                v=resolved[uri]
+            end
             assert(typeof(v)=="Content" and v.Object and v.Object:IsA("EditableImage"),"Expected EditableImage content for "..key)
             local _=v.Object.Size
             fields[key.."Content"]=v
@@ -16,8 +25,8 @@ local function decal(class,content)
     for name,value in fields do d[name]=value end
     return d
 end
-function M.CreateDecalAsync(_,content) return decal("Decal",content) end
-function M.CreateTextureAsync(_,content) return decal("Texture",content) end
+function M.CreateDecalAsync(service,content) return decal(service,"Decal",content) end
+function M.CreateTextureAsync(service,content) return decal(service,"Texture",content) end
 local function id(n)
     assert(type(n)=="number" and n%1==0 and n>0 and n<2^53,"Invalid asset id")
     return n

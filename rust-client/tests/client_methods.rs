@@ -649,6 +649,36 @@ fn audio_lists_and_metadata_share_validated_local_records() {
 }
 
 #[test]
+fn decal_layers_use_host_pixels_and_preserve_maps_on_failure() {
+    let mut initial = snapshot();
+    initial["client_api"]["imageAssets"] = json!({
+        "11":{"Width":1,"Height":1,"RgbaBase64":"/wAA/w=="},
+        "12":{"Width":1,"Height":1,"RgbaBase64":"AP8AAA=="}
+    });
+    initial["client_api"]["assetVersionHistory"] = json!({"11":{"2":77}});
+    initial["client_api"]["imageVersions"] = json!({"77":{"Width":1,"Height":1,"RgbaBase64":"AAD/gA=="}});
+    let mut vm = Runtime::new(initial,32).unwrap();
+    run(&mut vm,r#"
+        local a=game:GetService("AssetService")
+        local red,blue=Content.fromAssetId(11),Content.fromUri("rbxassetid://11?version=2")
+        local function bytes(map)
+            return buffer.tostring(map.Object:ReadPixelsBuffer(Vector2.zero,Vector2.one))
+        end
+        local base={ColorMap=red,MetalnessMap=red}
+        local d=a:CreateDecalAsync(base)
+        assert(bytes(d.ColorMapContent)==string.char(255,0,0,255))
+        local t=a:CreateTextureAsync({NormalMap=blue})
+        assert(bytes(t.NormalMapContent)==string.char(0,0,255,128))
+        a:ComposeDecalAsync(d,{base,{ColorMap=blue,MetalnessMap=Content.fromAssetId(12)}})
+        assert(bytes(d.ColorMapContent)==string.char(127,0,128,255))
+        assert(bytes(d.MetalnessMapContent)==string.char(127,128,0,255))
+        local before=d.ColorMapContent
+        assert(not pcall(a.ComposeDecalAsync,a,d,{base,{ColorMap=blue,NormalMap=Content.fromAssetId(99)}}))
+        assert(d.ColorMapContent==before)
+    "#);
+}
+
+#[test]
 fn editable_image_uri_resolves_independent_bounded_host_pixels() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({

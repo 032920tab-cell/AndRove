@@ -49,18 +49,29 @@ pub(in crate::rust_host::editable) fn compose(
         return Err(err("Expected 1 to 32 layers"));
     }
     let mut outputs: [Option<Image>; 4] = [None, None, None, None];
+    let resolve = |val: &Value| -> Result<Image> {
+        match source(lua, ctx, Some(val))? {
+            Source::Shared(image) => Ok(image),
+            Source::Decoded(Some(input)) => Ok(Image(input)),
+            Source::Decoded(None) => Err(err("Image memory exhausted")),
+        }
+    };
     let mut work = 0usize;
     for i in 1..=layers.raw_len() {
         let layer: Table = layers.raw_get(i)?;
         let val: Value = layer.raw_get("ColorMap")?;
-        let color = Image(misc_values::local_asset(Some(&val), ctx)?);
+        let color = resolve(&val)?;
         color.read(|mask| {
             for (slot, key) in MAPS.iter().enumerate() {
                 let val: Value = layer.raw_get(*key)?;
                 if val == Value::Nil {
                     continue;
                 }
-                let src = Image(misc_values::local_asset(Some(&val), ctx)?);
+                let src = if slot == 0 {
+                    Image(color.0.clone())
+                } else {
+                    resolve(&val)?
+                };
                 if outputs[slot].is_none() {
                     let size = mask.data.len();
                     let asset = Object::new(ctx, "EditableImage", size, || {
