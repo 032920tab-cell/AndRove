@@ -211,14 +211,23 @@ fn welded_mass_only_needs_root_ranking_when_every_part_is_massless() {
             node["properties"].as_object_mut().unwrap().remove("RootPriority");
         }
         q["properties"]["Size"] = json!({"$vector3":[4,2,2]});
-        let mut h = Harness::new(shared, vec![
+        let nodes = vec![
             p, q,
             json!({"id":"j","class_name":"WeldConstraint","name":"j","parent":"ws","properties":{"Enabled":true,"Part0":{"$ref":"p"},"Part1":{"$ref":"q"}}}),
-        ]);
+        ];
+        let mut h = Harness::new(shared, nodes.clone());
         let sample = "return workspace.p.AssemblyMass,workspace.q.AssemblyCenterOfMass.X";
+        let torque = r#"
+            local p,q=workspace.p,workspace.q
+            local t=q:AngularAccelerationToTorque(Vector3.yAxis)
+            assert((p:TorqueToAngularAcceleration(t)-Vector3.yAxis).Magnitude<.001)
+            return math.round(t.Y*3)
+        "#;
         assert_eq!(h.run(sample), json!([24., 4.]));
+        assert_eq!(h.run(torque), json!([672.]));
         h.update("q", json!({"Massless":true}));
         assert_eq!(h.run(sample), json!([8., 0.]));
+        assert_eq!(h.run(torque), json!([16.]));
         h.update("p", json!({"Massless":true}));
         assert_eq!(h.run("local ok=pcall(function() return workspace.p.AssemblyMass end);return ok"), json!([false]));
         h.update("q", json!({"Anchored":true}));
@@ -226,6 +235,14 @@ fn welded_mass_only_needs_root_ranking_when_every_part_is_massless() {
         h.update("q", json!({"Anchored":false,"RootPriority":10}));
         h.update("p", json!({"RootPriority":0}));
         assert_eq!(h.run(sample), json!([16., 6.]));
+        assert_eq!(h.run(torque), json!([80.]));
+
+        let mut motion = Harness::new(shared, nodes);
+        motion.update("q", json!({"Massless":true}));
+        assert_eq!(motion.run(r#"
+            workspace.q:ApplyAngularImpulse(Vector3.yAxis*(16/3))
+            return math.round(workspace.p.AssemblyAngularVelocity.Y*100)
+        "#), json!([100.]));
     }
 }
 

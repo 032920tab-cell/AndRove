@@ -4954,7 +4954,27 @@ pub(crate) fn root_score(ctx: &WorldRef, candidate: &str) -> mlua::Result<RootSc
 }
 
 pub(crate) fn mass_assembly_root(ctx: &WorldRef, members: &[String], id: &str) -> mlua::Result<String> {
-    choose_root(ctx, members, id, |part| root_score(ctx, part))
+    choose_root(ctx, members, id, |part| root_score(ctx, part)).or_else(|error| {
+        // Partial snapshots may lack tie-breakers such as priority or size.
+        // Only resolve a winner if the higher-ranking fields prove it.
+        let mut winner = None;
+        let mut tied = false;
+        for part in members.iter().map(String::as_str).chain(std::iter::once(id)) {
+            let anchored = part_mass_properties::anchored(ctx, part)?;
+            let massive = !world::get_property(ctx, part, "Massless")?
+                .as_bool().ok_or_else(|| err("assembly Massless state is unavailable"))?;
+            let rank = (anchored, massive);
+            match winner {
+                Some((best, _)) if rank < best => {}
+                Some((best, _)) if rank == best => tied = true,
+                _ => {
+                    winner = Some((rank, part));
+                    tied = false;
+                }
+            }
+        }
+        winner.filter(|_| !tied).map(|(_, part)| part.to_owned()).ok_or(error)
+    })
 }
 
 pub(crate) fn choose_root(
@@ -5153,6 +5173,33 @@ pub(crate) fn assembly_center_for_motion(ctx: &WorldRef, id: &str) -> Option<[f6
     part_velocity::motion_vector(&center, "AssemblyCenterOfMass").ok()
 }
 
+// Unanchored assemblies only need a ranked root when every part is massless.
+fn for_each_mass_contributor(
+    ctx: &WorldRef,
+    id: &str,
+    members: &[String],
+    known_root: Option<&str>,
+    mut visit: impl FnMut(&str) -> mlua::Result<()>,
+) -> mlua::Result<()> {
+    if members.is_empty() {
+        return visit(id);
+    }
+    let mut contributed = false;
+    for part in members.iter().map(String::as_str).chain(std::iter::once(id)) {
+        if Some(part) != known_root && world::get_property(ctx, part, "Massless")?
+            .as_bool().ok_or_else(|| err("assembly Massless state is unavailable"))?
+        {
+            continue;
+        }
+        visit(part)?;
+        contributed = true;
+    }
+    if !contributed {
+        visit(&mass_assembly_root(ctx, members, id)?)?;
+    }
+    Ok(())
+}
+
 fn mass_assembly_value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
     let is_center = key == "AssemblyCenterOfMass";
     let members = mass_assembly_members(ctx, id)?;
@@ -5166,8 +5213,7 @@ fn mass_assembly_value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json
     if is_center && members.is_empty() {
         return Ok(json!({"$vector3":mass_world_center(ctx, id)?}));
     }
-    let component = members.iter().map(String::as_str).chain(std::iter::once(id));
-    for part in component.clone() {
+    for part in members.iter().map(String::as_str).chain(std::iter::once(id)) {
         if part_mass_properties::anchored(ctx, part)? {
             if is_center {
                 return Ok(json!({"$vector3":mass_world_center(ctx, part)?}));
@@ -5178,7 +5224,7 @@ fn mass_assembly_value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json
     let mut total = 0.;
     let mut total32 = 0f32;
     let mut weighted = [0.; 3];
-    let mut accumulate = |part: &str| -> mlua::Result<()> {
+    for_each_mass_contributor(ctx, id, &members, None, |part| {
         let mass = part_mass_properties::read(ctx, part)?;
         total += mass;
         if is_center {
@@ -5191,22 +5237,7 @@ fn mass_assembly_value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json
             total32 += mass as f32;
         }
         Ok(())
-    };
-    // A non-massless member always outranks a massless one. The root
-    // contributes despite Massless only when the entire assembly is massless.
-    let mut contributed = false;
-    for part in component {
-        if !members.is_empty() && world::get_property(ctx, part, "Massless")?
-            .as_bool().ok_or_else(|| err("assembly Massless state is unavailable"))?
-        {
-            continue;
-        }
-        accumulate(part)?;
-        contributed = true;
-    }
-    if !contributed {
-        accumulate(&mass_assembly_root(ctx, &members, id)?)?;
-    }
+    })?;
     if !total.is_finite() || total <= 0. || total > f32::MAX as f64 || !total32.is_finite() {
         return Err(err("assembly mass exceeds finite range"));
     }

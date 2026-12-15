@@ -114,25 +114,21 @@ fn tensor(ctx: &WorldRef, id: &str) -> mlua::Result<Option<Matrix>> {
             return Ok(None);
         }
     }
-    let root = mass_assembly_root(ctx, &members, id)?;
-    Ok(Some(component(ctx, id, &members, &root)?.1.tensor))
+    Ok(Some(component_inertia(ctx, id, &members, None)?.1.tensor))
 }
 
 pub(super) fn component(ctx: &WorldRef, id: &str, members: &[String], root: &str) -> mlua::Result<(f64, Inertia)> {
+    component_inertia(ctx, id, members, Some(root))
+}
+
+fn component_inertia(ctx: &WorldRef, id: &str, members: &[String], root: Option<&str>) -> mlua::Result<(f64, Inertia)> {
     let mut combined = Accumulator::default();
-    for part in members
-        .iter()
-        .map(String::as_str)
-        .chain(std::iter::once(id))
-    {
-        if part != root && boolean(ctx, part, "Massless")? {
-            continue;
-        }
+    for_each_mass_contributor(ctx, id, members, root, |part| {
         let size = part_mass_properties::size(ctx, part)?;
         let shape = part_mass_properties::shape(ctx, part)?;
         let mass = part_mass_properties::read(ctx, part)?;
         if mass == 0. {
-            continue;
+            return Ok(());
         }
         let frame = read_frame(&world::get_property(ctx, part, "CFrame")?)?;
         if frame
@@ -143,8 +139,8 @@ pub(super) fn component(ctx: &WorldRef, id: &str, members: &[String], root: &str
         {
             return Err(err("assembly inertia requires a finite CFrame"));
         }
-        combined.add(mass, size, shape, frame.position, frame.rotation)?;
-    }
+        combined.add(mass, size, shape, frame.position, frame.rotation)
+    })?;
     Ok((combined.mass, combined.finish()?))
 }
 
