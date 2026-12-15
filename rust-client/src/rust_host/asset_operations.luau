@@ -38,7 +38,7 @@ end
 local function historicalVersion(asset,number)
     local record=read("assetVersionHistory",asset,number)
     local versionId,stored=versionFields(asset,record)
-    assert(versionId and (stored==nil or stored==number),"Mesh version unavailable")
+    assert(versionId and (stored==nil or stored==number),"Asset version unavailable")
     return id(versionId)
 end
 function M.GetLatestAssetVersionAsync(_,asset)
@@ -84,21 +84,31 @@ end
 function M.LoadAsset(_,n) return load("modelAssets",n) end
 function M.LoadAssetAsync(_,n) return load("modelAssets",n) end
 function M.LoadAssetVersion(_,n) return load("modelVersions",n) end
-local function meshSource(uri)
+local function assetSource(uri,topic,versions)
     local asset,pin=uri:match("^rbxassetid://(%d+)%?version=(%d+)$")
     if not asset then asset,pin=uri:match("^https://www%.roblox%.com/asset/%?id=(%d+)&version=(%d+)$") end
     local n=if asset then id(tonumber(asset)) else assetUri(uri)
-    local source=read("meshParts",n)
-    assert(source~=false,"Mesh unavailable")
+    local source=read(topic,n)
+    assert(source~=false,"Asset unavailable")
     if pin or source==nil then
         local versionId,number=version(n)
         if pin and id(tonumber(pin))~=number then
-            -- Never substitute the current mesh for an older pinned URI.
+            -- Never substitute the current asset for an older pinned URI.
             versionId=historicalVersion(n,tonumber(pin))
             source=nil
         end
-        if source==nil and versionId~=nil then source=admitted(read("modelVersions",id(versionId))) end
+        if source==nil and versionId~=nil then
+            source=read(versions,id(versionId))
+            if versions=="modelVersions" then admitted(source) end
+        end
     end
+    return source
+end
+function M.imageContent(uri)
+    return assetSource(uri,"imageAssets","imageVersions")
+end
+local function meshSource(uri)
+    local source=assetSource(uri,"meshParts","modelVersions")
     assert(typeof(source)=="Instance" and source:IsA("MeshPart"),"Mesh unavailable")
     return source
 end

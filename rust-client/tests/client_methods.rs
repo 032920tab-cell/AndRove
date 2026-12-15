@@ -649,6 +649,41 @@ fn audio_lists_and_metadata_share_validated_local_records() {
 }
 
 #[test]
+fn editable_image_uri_resolves_independent_bounded_host_pixels() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "imageAssets":{
+            "11":{"Width":2,"Height":1,"RgbaBase64":"/wAA/wD/AIA="},
+            "12":false,
+            "13":{"Width":1025,"Height":1,"RgbaBase64":"AAAAAA=="},
+            "14":{"Width":2,"Height":1,"RgbaBase64":"AAAAAA=="},
+            "15":{"Width":1,"Height":1,"RgbaBase64":"!!!!AA=="}
+        },
+        "assetVersions":{"11":{"VersionNumber":3,"AssetVersionId":100},"16":99},
+        "assetVersionHistory":{"11":{"2":99},"12":{"2":99}},
+        "imageVersions":{"99":{"Width":1,"Height":1,"RgbaBase64":"AAD//w=="}}
+    }))))).unwrap();
+    run(&mut vm,r#"
+        local a=game:GetService("AssetService")
+        local function image(uri) return a:CreateEditableImageAsync(Content.fromUri(uri)) end
+        local function bytes(im) return buffer.tostring(im:ReadPixelsBuffer(Vector2.zero,im.Size)) end
+        local red=image("rbxassetid://11")
+        assert(red.Size==Vector2.new(2,1) and bytes(red)==string.char(255,0,0,255,0,255,0,128))
+        red:WritePixelsBuffer(Vector2.zero,red.Size,buffer.create(8))
+        assert(bytes(image("rbxassetid://11?version=3"))~=bytes(red))
+        assert(bytes(image("rbxassetid://11?version=2"))==string.char(0,0,255,255))
+        assert(bytes(image("https://www.roblox.com/asset/?id=16"))==string.char(0,0,255,255))
+        local stats=game:GetService("Stats")
+        local before=stats:GetMemoryUsageMbForTag("GraphicsTexture")
+        for _,bad in {"11?version=99","12?version=2","13","14","15","99"} do
+            assert(not pcall(image,"rbxassetid://"..bad),bad)
+        end
+        assert(stats:GetMemoryUsageMbForTag("GraphicsTexture")<=before)
+        assert(bytes(red)==string.rep(string.char(0),8))
+    "#);
+}
+
+#[test]
 fn package_and_version_records_project_only_matching_asset_fields() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({

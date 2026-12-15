@@ -49,17 +49,43 @@ pub(super) fn create(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Re
         }),
     )
 }
-pub(super) fn copy(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<MultiValue> {
-    let uri = match args.front() {
-        Some(Value::UserData(u)) => misc_values::enc_content(u)?
-            .map(crate::rust_host::reflection::as_address),
-        _ => None,
+fn host_pixels(lua: &Lua, ctx: &WorldRef, uri: &str) -> Result<MultiValue> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let Value::Table(row) = crate::rust_host::engine_methods::image_content(lua, ctx, uri)? else {
+        return Err(err("Image unavailable"));
     };
-    let im = Image(match uri.as_ref().and_then(Json::as_str) {
-        Some(uri) if uri.starts_with("rbxtemp://capture/") => viewport::resolve(lua,uri)?,
-        _ => misc_values::local_asset(args.front(),ctx)?,
+    let [w, h] = dimensions([row.raw_get("Width")?, row.raw_get("Height")?])?;
+    let size = w * h * 4;
+    let Value::String(encoded) = row.raw_get("RgbaBase64")? else {
+        return Err(err("Missing RGBA image data"));
+    };
+    if encoded.as_bytes().len() != size.div_ceil(3) * 4 {
+        return Err(err("Image byte count does not match its dimensions"));
+    }
+    let mut invalid = false;
+    let image = Object::new(ctx, "EditableImage", size, || {
+        let mut data = vec![0; size];
+        invalid = STANDARD.decode_slice(encoded.as_bytes(), &mut data) != Ok(size);
+        Payload::Image(Pixels { w, h, data })
     });
+    if invalid {
+        return Err(err("Invalid RGBA image data"));
+    }
+    result(lua, image)
+}
+
+pub(super) fn copy(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<MultiValue> {
     options(args.get(1))?;
+    let im = Image(if let Some(uri) = misc_values::content_uri(lua, args.front())? {
+        let uri = uri.to_str()?;
+        if uri.starts_with("rbxtemp://capture/") {
+            viewport::resolve(lua, &uri)?
+        } else {
+            return host_pixels(lua, ctx, &uri);
+        }
+    } else {
+        misc_values::local_asset(args.front(), ctx)?
+    });
     let copied = im.read(|pixels| {
         Ok(Object::new(ctx, "EditableImage", pixels.data.len(), || {
             Payload::Image(pixels.clone())

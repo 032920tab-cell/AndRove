@@ -78,7 +78,10 @@ pub trait Provider: 'static {
     /// supply a version query when no explicit latestVersionUri is present.
     /// `assetVersionHistory` takes asset ID and version number as decimal
     /// key/subkey. Return a version ID or matching version record for a
-    /// pinned mesh. The template itself must be present in modelVersions.
+    /// pinned asset. Supply its template in modelVersions or imageVersions.
+    /// `imageAssets` and `imageVersions` take asset and asset version IDs
+    /// respectively. Supply {Width, Height, RgbaBase64} with 1–1024 pixels
+    /// per side and tightly packed row-major RGBA8 bytes (standard Base64).
     /// `modelAssets` and `modelVersions` map asset IDs and asset version
     /// IDs respectively to admitted template references. An absent asset
     /// can use its latest version template. Return false to deny fallback.
@@ -175,6 +178,8 @@ pub(super) fn lookup(
         | "modelAssets"
         | "modelVersions"
         | "meshParts"
+        | "imageAssets"
+        | "imageVersions"
         | "speech"
         | "video"
         | "favorites"

@@ -167,6 +167,12 @@ pub(super) fn catalog_search(lua: &Lua, ctx: &WorldRef, params: Value) -> Result
         .call((params, rows))
 }
 
+pub(super) fn image_content(lua: &Lua, ctx: &WorldRef, uri: &str) -> Result<Value> {
+    library(lua, ctx, "Rove.AssetOperations", include_str!("asset_operations.luau"))?
+        .raw_get::<Function>("imageContent")?
+        .call(uri)
+}
+
 pub(super) fn mesh_content(lua: &Lua, ctx: &WorldRef, uri: mlua::LuaString) -> Result<Value> {
     library(lua, ctx, "Rove.AssetOperations", include_str!("asset_operations.luau"))?
         .raw_get::<Function>("meshContent")?
