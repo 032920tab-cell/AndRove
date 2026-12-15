@@ -3112,6 +3112,29 @@ fn linked_springs_balance_an_offset_load_with_torsion() {
 }
 
 #[test]
+fn linked_springs_resolve_a_stiff_swing_on_a_long_beam() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(20)
+        q.Size=v(16,2,2)
+        local s=Instance.new("SpringConstraint",workspace)
+        s.Attachment0,s.Attachment1=a,b
+        s.FreeLength,s.Stiffness,s.Damping=19,240,0
+        local t=Instance.new("TorsionSpringConstraint",workspace)
+        t.Attachment0,t.Attachment1=a,b
+        t.Stiffness,t.Damping,t.MaxTorque=0,1000000,590
+        q.AssemblyAngularVelocity=v(.06,0,.001)
+        workspace:StepPhysics(1/240)
+        -- The linear spring acts at the center, so only the torsion
+        -- impulse changes angular momentum. Izz is 32.5 times Ixx.
+        local tau=t:GetDebugAppliedTorque(1)
+        local swing=v(.06+tau.X/10240,0,.001+tau.Z/332800)
+        assert(math.abs(tau.Magnitude-590)<.001)
+        near(tau,-swing.Unit*590,"beam damping")
+    "#);
+}
+
+#[test]
 fn linked_springs_limit_combined_swing_torque() {
     for damping in ["0", "320"] {
         run(&r#"

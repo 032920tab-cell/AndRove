@@ -248,14 +248,22 @@ impl System {
         bodies: &[SimulatedAssembly],
         h: f64,
     ) {
-        for r in &mut self.rows {
+        for k in 0..self.rows.len() {
+            let r = &self.rows[k];
             let mut diagonal = r.compliance;
+            let mut coupling = 0.;
             r.each(&joints[r.index], bodies, |i, axis, arm| {
-                diagonal +=
-                    h * (dot3(axis, axis) / bodies[i].mass + dot3(arm, bodies[i].spin(arm)));
+                let spin = bodies[i].spin(arm);
+                diagonal += h * (dot3(axis, axis) / bodies[i].mass + dot3(arm, spin));
+                if r.partner != 0 {
+                    // Both angular rows have the same endpoint signs.
+                    let sign = dot3(arm, r.axis).signum();
+                    coupling += h * sign * dot3(self.rows[r.partner].axis, spin);
+                }
             });
-            // Reuse CG scratch for the diagonal of the effective mass matrix.
-            r.product = diagonal;
+            // Reuse CG scratch for the symmetric swing response block.
+            self.rows[k].product = diagonal;
+            self.rows[k].direction = coupling;
         }
         for _ in 0..32 {
             let mut largest = 0_f64;
@@ -264,23 +272,19 @@ impl System {
                 let j = r.partner;
                 let residual =
                     |row: &Row| row.residual - h * row.project(joints, bodies, &self.motion);
-                let mut x;
-                let mut y = 0.;
-                if j == 0 {
-                    x = (r.force + residual(r) / r.product).clamp(-r.cap, r.cap);
+                let [x, y] = if j == 0 {
+                    [(r.force + residual(r) / r.product).clamp(-r.cap, r.cap), 0.]
                 } else {
                     let other = &self.rows[j];
-                    // The trace bounds the largest eigenvalue of this 2x2
-                    // block, so both axes can safely take the same step.
-                    let step = 1. / (r.product + other.product);
-                    x = r.force + residual(r) * step;
-                    y = other.force + residual(other) * step;
-                    let norm = x.hypot(y);
-                    if norm > r.cap {
-                        x *= r.cap / norm;
-                        y *= r.cap / norm;
-                    }
-                }
+                    // Remove this pair's contribution, keeping every other
+                    // spring fixed while solving both swing axes together.
+                    let coupling = r.direction;
+                    let drive = [
+                        residual(r) + r.product * r.force + coupling * other.force,
+                        residual(other) + other.product * other.force + coupling * r.force,
+                    ];
+                    torsion::swing_torque(r.product, other.product, coupling, drive, r.cap)
+                };
                 for (k, force) in [(i, x), (j, y)] {
                     let row = &mut self.rows[k];
                     let delta = force - row.force;

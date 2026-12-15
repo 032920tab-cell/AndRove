@@ -105,7 +105,7 @@ impl Spring {
             let coupling = h * drag * dot3(tangent, along);
             if coupling.abs() > 1e-12 * diagonal {
                 let transverse = 1. + h * drag * dot3(tangent, response(tangent));
-                let [x, y] = swing_torque(diagonal, transverse, coupling, drive, self.cap);
+                let [x, y] = swing_torque(diagonal, transverse, coupling, [drive, 0.], self.cap);
                 impulse = add3(scale3(n, h * x), scale3(tangent, h * y));
             }
         }
@@ -138,19 +138,24 @@ impl Spring {
 
 // Solve the implicit two-axis damper with a single circular torque limit.
 // A nonnegative diagonal shift keeps torque opposite the final swing even
-// when saturated. The unshifted matrix is identity plus a PSD response.
-fn swing_torque(a: f64, c: f64, b: f64, drive: f64, cap: f64) -> [f64; 2] {
+// when saturated. Both callers supply a positive definite response.
+pub(super) fn swing_torque(a: f64, c: f64, b: f64, drive: [f64; 2], cap: f64) -> [f64; 2] {
+    let magnitude = drive[0].hypot(drive[1]);
+    if b == 0. && a == c {
+        let scale = 1. / a.max(magnitude / cap);
+        return [drive[0] * scale, drive[1] * scale];
+    }
     let solve = |shift: f64| {
         let ratio = -b / (c + shift);
-        let x = drive / (a + shift + b * ratio);
-        [x, x * ratio]
+        let x = (drive[0] + ratio * drive[1]) / (a + shift + b * ratio);
+        [x, (drive[1] - b * x) / (c + shift)]
     };
     let [x, y] = solve(0.);
     if x.hypot(y) <= cap {
         return [x, y];
     }
     let mut lo = 0.;
-    let mut hi = drive.abs() / cap;
+    let mut hi = magnitude / cap;
     for _ in 0..40 {
         let mid = (lo + hi) * 0.5;
         let [x, y] = solve(mid);
