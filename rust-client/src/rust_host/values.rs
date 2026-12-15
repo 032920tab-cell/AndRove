@@ -291,7 +291,7 @@ fn json_number_tag(tag_val: &Json) -> mlua::Result<f64> {
 }
 
 #[inline]
-fn json_number(value: &Json) -> mlua::Result<f64> {
+pub(super) fn json_number(value: &Json) -> mlua::Result<f64> {
     if let Some(n) = value.as_f64() {
         return Ok(n);
     }

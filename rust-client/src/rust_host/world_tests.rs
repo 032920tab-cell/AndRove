@@ -16,6 +16,50 @@ fn fixture() -> WorldRef {
 }
 
 #[test]
+fn constrained_writes_apply_limits_after_numeric_conversion() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        events = {}
+        for _,class in {"IntConstrainedValue","DoubleConstrainedValue"} do
+            local v = Instance.new(class)
+            local values = {}
+            events[class] = values
+            v.Changed:Connect(function(n) table.insert(values,n) end)
+            v.Value = 20
+            assert(v.Value == v.MaxValue, class.." upper "..v.Value)
+            v.Value = 30
+            v.Value = -20
+            assert(v.Value == 0, class.." lower")
+            v.MinValue = -5
+            v.MaxValue = 10
+            v.Value = "3.75"
+            assert(v.Value == (class=="IntConstrainedValue" and 4 or 3.75))
+            v.MaxValue = 2
+            assert(v.Value == 2)
+            v.Value = -math.huge
+            assert(v.Value == -5)
+            v.MinValue = -1
+            assert(v.Value == -1)
+            local copy = v:Clone()
+            copy.Value = 40
+            assert(copy.Value == 2 and v.Value == -1)
+        end
+        local n = Instance.new("NumberValue")
+        n.Value = 123.25
+        assert(n.Value == 123.25)
+    "#).exec()?;
+    super::scheduler::step(&lua, &queue, std::time::Instant::now(), std::time::Duration::from_secs(1));
+    lua.load(r#"
+        assert(table.concat(events.IntConstrainedValue,",")=="10,0,4,2,-5,-1")
+        assert(table.concat(events.DoubleConstrainedValue,",")=="1,0,3.75,2,-5,-1")
+    "#).exec()
+}
+
+#[test]
 fn humanoid_rig_connects_only_reachable_parts_and_reuses_joints() -> mlua::Result<()> {
     let lua = Lua::new();
     let world = fixture();

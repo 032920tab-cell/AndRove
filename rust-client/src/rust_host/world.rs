@@ -5921,6 +5921,25 @@ fn set_property_value(
     set_property_value_watched(lua, ctx, id, key, value, true)
 }
 
+// Keep the bound's original representation (including int64) when clamping.
+fn constrained_limit(ctx: &WorldRef, id: &str, value: &Json) -> Option<Json> {
+    let n = super::values::json_number(value).ok()?;
+    let min = get_property(ctx, id, "MinValue").ok()?;
+    let max = get_property(ctx, id, "MaxValue").ok()?;
+    let lo = super::values::json_number(&min).ok()?;
+    let hi = super::values::json_number(&max).ok()?;
+    if lo > hi {
+        return None;
+    }
+    if n < lo {
+        Some(min)
+    } else if n > hi {
+        Some(max)
+    } else {
+        None
+    }
+}
+
 fn set_property_value_watched(
     lua: &Lua,
     ctx: &WorldRef,
@@ -5939,6 +5958,12 @@ fn set_property_value_watched(
         );
     }
     let class = ctx.borrow().nodes.class_name(id).map(str::to_owned);
+    let constrained = matches!(class.as_deref(), Some("IntConstrainedValue" | "DoubleConstrainedValue"));
+    let value = if constrained && key == "Value" {
+        constrained_limit(ctx, id, &value).unwrap_or(value)
+    } else {
+        value
+    };
     if class.as_deref() == Some("SurfaceAppearance") && matches!(
         key, "ColorMap" | "ColorMapContent" | "MetalnessMap" | "MetalnessMapContent"
             | "NormalMap" | "NormalMapContent" | "RoughnessMap" | "RoughnessMapContent"
@@ -6192,6 +6217,13 @@ fn set_property_value_watched(
     if character_property {
         super::player_lifecycle::local_character(lua, ctx, id, old_value.as_ref(), &value)?;
     } else if changed && key != "Parent" {
+        if constrained && matches!(key, "MinValue" | "MaxValue") {
+            if let Ok(current) = get_property(ctx, id, "Value") {
+                if let Some(limit) = constrained_limit(ctx, id, &current) {
+                    set_property(lua, ctx, id, "Value", limit)?;
+                }
+            }
+        }
         if rigid_anchor_change && (anchor_motion.is_some() || value == Json::Bool(false)) {
             // Resolve the new rigid components before property listeners run.
             super::joint_graph::invalidate_id(ctx, id);
