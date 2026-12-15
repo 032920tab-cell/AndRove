@@ -7,6 +7,9 @@ pub(crate) fn from_wire(class: &str, key: &str, value: &Value) -> Result<Option<
             .ok_or_else(|| "received archivable must be a boolean".into()),
         (_, "Color3uint8") if is_part(class) => Ok(Some(color3uint8(value)?)),
         (_, "CollisionGroupReplicate") if is_part(class) => Ok(Some(collision_group(value)?)),
+        (_, "MaterialVariantSerialized") if is_part(class) => value.as_str()
+            .map(|name| Some(json!(name)))
+            .ok_or_else(|| "received MaterialVariantSerialized must be a string".into()),
         ("Humanoid", "MoveDirectionInternal") => Ok(Some(value.clone())),
         (_, "shape") if has_part_shape(class) => {
             if value.get("$enum").is_some_and(|item| item["type"] != "PartType") {
@@ -189,6 +192,7 @@ pub(crate) fn canonical_key(class: &str, wire_key: &str) -> Option<&'static str>
     let key = match wire_key {
         "Color3uint8" => "Color",
         "CollisionGroupReplicate" => "CollisionGroup",
+        "MaterialVariantSerialized" => "MaterialVariant",
         _ => return None,
     };
     is_part(class).then_some(key)
@@ -233,6 +237,7 @@ pub(crate) fn wire_key(class: &str, public_key: &str) -> Option<&'static str> {
     let key = match public_key {
         "Color" => "Color3uint8",
         "CollisionGroup" => "CollisionGroupReplicate",
+        "MaterialVariant" => "MaterialVariantSerialized",
         _ => return None,
     };
     is_part(class).then_some(key)

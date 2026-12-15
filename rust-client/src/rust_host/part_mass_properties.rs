@@ -1,5 +1,6 @@
 //! Shared mass resolution and bounded per-receipt observations.
 use super::*;
+use crate::rust_host::world_aliases;
 use std::collections::BTreeMap;
 const KEYS: [&str; 9] = [
     "Mass",
@@ -16,11 +17,7 @@ const KEYS: [&str; 9] = [
 /// Every input but the received Mass itself.
 const SHAPE_INPUTS: u16 = (1 << KEYS.len()) - 2;
 pub(crate) fn is_input(key: &str) -> bool {
-    key == "shape" || KEYS.contains(&key)
-}
-
-fn stored_shape(class: &str, value: &Json) -> Option<Json> {
-    crate::rust_host::world_aliases::from_wire(class, "shape", value).ok().flatten()
+    matches!(key, "shape" | "MaterialVariantSerialized") || KEYS.contains(&key)
 }
 
 pub(crate) struct Observation {
@@ -67,10 +64,8 @@ impl Observation {
         let received = node["server_owned"].as_bool().unwrap_or(true);
         let values = std::array::from_fn(|i| {
             node["properties"].get(KEYS[i]).cloned().or_else(|| {
-                if KEYS[i] != "Shape" {
-                    return None;
-                }
-                stored_shape(&class, node["properties"].get("shape")?)
+                let wire = world_aliases::wire_key(&class, KEYS[i])?;
+                world_aliases::from_wire(&class, wire, node["properties"].get(wire)?).ok().flatten()
             }).or_else(|| {
                 (!received)
                     .then(|| {
@@ -82,28 +77,29 @@ impl Observation {
             })
         });
         Self {
-            class,
             world: None,
             received,
             local: 0,
             values,
             revisions: std::array::from_fn(|i| {
-                node["property_revisions"][KEYS[i]].as_u64().unwrap_or(0)
+                let revisions = &node["property_revisions"];
+                revisions[KEYS[i]].as_u64().or_else(|| {
+                    revisions[world_aliases::wire_key(&class, KEYS[i])?].as_u64()
+                }).unwrap_or(0)
             }),
+            class,
         }
     }
     pub(crate) fn update(&mut self, fields: &BTreeMap<&str, &Json>, sequence: Option<u64>) {
         for (i, key) in KEYS.iter().enumerate() {
             // Schema-typed wire size is projected into Size before the host.
             // An untyped raw field must not change a public mass observation.
-            let shape = if *key == "Shape" && !fields.contains_key(key) {
-                fields.get("shape").and_then(|value| stored_shape(&self.class, value))
-            } else {
-                None
-            };
-            let value = fields.get(key).copied().or(shape.as_ref());
+            let value = fields.get(key).copied().cloned().or_else(|| {
+                let wire = world_aliases::wire_key(&self.class, key)?;
+                world_aliases::from_wire(&self.class, wire, fields.get(wire)?).ok().flatten()
+            });
             if let Some(value) = value {
-                self.values[i] = Some(value.clone());
+                self.values[i] = Some(value);
                 if let Some(sequence) = sequence {
                     self.revisions[i] = sequence;
                     self.local &= !(1 << i);
