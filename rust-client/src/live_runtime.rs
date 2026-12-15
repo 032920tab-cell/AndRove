@@ -1388,6 +1388,7 @@ pub struct LiveRuntime {
     session_rtt: SessionRtt,
     last_session_stats: Option<Value>,
     private_server: Option<Value>,
+    roblox_locale: Option<String>,
 }
 impl LiveRuntime {
     pub(crate) fn stream_requests(&self) -> &crate::stream_prefetch::Prefetch {
@@ -1511,9 +1512,13 @@ impl LiveRuntime {
             session_rtt: SessionRtt::default(),
             last_session_stats: None,
             private_server: None,
+            roblox_locale: None,
         })
     }
     pub(crate) fn session_rtt(&self) -> SessionRtt { self.session_rtt.clone() }
+    pub(crate) fn set_roblox_locale(&mut self, locale: Option<&str>) {
+        self.roblox_locale = locale.and_then(session_locale);
+    }
     /// The join's private server id and owner, which a Roblox client shows as
     /// game.PrivateServerId / PrivateServerOwnerId. Set before the first world.
     pub(crate) fn set_private_server(&mut self, id: &str, owner_id: u64) {
@@ -1651,6 +1656,9 @@ impl LiveRuntime {
                        "GamepadEnabled":false,"AccelerometerEnabled":false,
                        "GyroscopeEnabled":false,"VREnabled":false}),
             );
+            if let Some(locale) = self.roblox_locale.take() {
+                install_session_locale(&mut snapshot, locale);
+            }
             if let Some(private_server) = &self.private_server {
                 snapshot
                     .as_object_mut()
@@ -2943,8 +2951,69 @@ fn vm_loop(
     report
 }
 
+// Only the account language tag belongs in the client settings. Do not
+// export the join document or infer device locale from account preferences.
+fn session_locale(raw: &str) -> Option<String> {
+    if !(2..=63).contains(&raw.len()) { return None; }
+    let mut parts = raw.split('-');
+    let language = parts.next()?;
+    if !(2..=3).contains(&language.len()) || !language.bytes().all(|b| b.is_ascii_alphabetic())
+        || !parts.all(|p| (1..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        return None;
+    }
+    Some(raw.to_ascii_lowercase())
+}
+
+fn install_session_locale(snapshot: &mut Value, locale: String) {
+    let Some(root) = snapshot.as_object_mut() else { return };
+    let Some(api) = root.entry("client_api").or_insert_with(|| json!({})).as_object_mut() else { return };
+    let Some(settings) = api.entry("clientSettings").or_insert_with(|| json!({})).as_object_mut() else { return };
+    settings.entry("RobloxLocaleId").or_insert(Value::String(locale));
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn session_locale_preserves_explicit_host_settings_and_rejects_invalid_tags() {
+        use super::*;
+        for raw in ["", "4x", "en--gb", "en/US", "en-123456789", "en_us", "en-US\n"] {
+            assert!(session_locale(raw).is_none());
+        }
+        assert_eq!(session_locale("zh-Hant-TW").as_deref(), Some("zh-hant-tw"));
+        let mut snapshot = json!({"client_api":{"clientSettings":{"RobloxLocaleId":"fr","SystemLocaleId":"de"}}});
+        let before = snapshot.clone();
+        install_session_locale(&mut snapshot, "es".into());
+        assert_eq!(snapshot, before);
+    }
+
+    #[test]
+    #[cfg(feature="rust-host")]
+    fn session_locale_reaches_service_player_and_translator() {
+        use super::*;
+        let mut snapshot = json!({
+            "version":1,"sequence":0,"offline_sandbox":true,"initial_replication_complete":true,
+            "services":{"Players":"players","Workspace":"ws"},"local_player":"p",
+            "nodes":[
+                {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+                {"id":"players","class_name":"Players","name":"Players","parent":"game"},
+                {"id":"p","class_name":"Player","name":"Tester","parent":"players","properties":{"UserId":7}}
+            ]
+        });
+        install_session_locale(&mut snapshot,session_locale("pt-BR").unwrap());
+        assert_eq!(snapshot["client_api"],json!({"clientSettings":{"RobloxLocaleId":"pt-br"}}));
+        let view = fixture_shared_view(&snapshot);
+        compact_snapshot(&mut snapshot, &view).unwrap();
+        let mut vm = Runtime::new_with_shared_world(snapshot, 32, &view).unwrap();
+        let reply=vm.call(json!({"op":"execute","timeout_ms":500,"source":r#"
+            local l=game:GetService("LocalizationService")
+            local p=game:GetService("Players").LocalPlayer
+            return l.RobloxLocaleId,p.LocaleId,l:GetTranslatorForPlayerAsync(p).LocaleId
+        "#})).unwrap();
+        successful(&reply).unwrap();
+        assert_eq!(reply["values"],json!(["pt-br","pt-br","pt-br"]));
+    }
     #[test]
     fn afk_pacing_sleeps_while_idle_and_wakes_to_the_normal_cadence() {
         use super::*;

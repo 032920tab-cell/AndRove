@@ -4526,6 +4526,7 @@ pub fn run_with_options(
                 issued.game_id.clone().ok_or("issued-job-id-missing")?,
                 integrity.clone(),
             )?;
+            engine.set_roblox_locale(issued.game_join_fields.get("RobloxLocale").and_then(serde_json::Value::as_str));
             if let Some(id) = issued.private_server_routing_id() {
                 engine.set_private_server(id, issued.private_server_owner_id.unwrap_or(0));
             }
