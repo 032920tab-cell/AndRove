@@ -1404,6 +1404,26 @@ mod tests {
     }
 
     #[test]
+    fn place_metadata_uses_only_matching_allocated_universe_ids() {
+        use crate::live_runtime::session_place_metadata;
+        let mut body = ready_body(123);
+        body["joinScript"]["UniverseId"] = json!("9000000001");
+        let (mut session, _) = mock_session(vec![wire(200, None, false, &body.to_string())]);
+        let AllocationResult::Ready(issued) = request_allocation(
+            &mut session, &target(123), None, "00000000-0000-4000-8000-000000000001", 42,
+        ).unwrap() else { panic!("expected fixture allocation") };
+        let fields = &issued.game_join_fields;
+        for universe in [0, 9000000001] {
+            assert_eq!(session_place_metadata((123, universe), fields)["GameId"], 9000000001_u64);
+        }
+        assert_eq!(session_place_metadata((124, 0), fields)["GameId"], 0);
+        assert_eq!(session_place_metadata((123, 99), fields)["GameId"], 0);
+        for raw in [json!("+12"), json!(" 12"), json!(0), json!("9007199254740992"), json!(1.2)] {
+            assert!(crate::login::public_place_id(&raw).is_none());
+        }
+    }
+
+    #[test]
     fn fresh_allocation_preserves_object_join_ticket_for_rust_login() {
         let ticket = format!(
             "a;b;{};{};1",

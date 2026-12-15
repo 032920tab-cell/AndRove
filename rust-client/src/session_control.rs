@@ -91,7 +91,7 @@ pub(crate) fn configure_session(
 ) -> Option<(i64, i64)> {
     let session = session_json.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
     let valid = |id: &u64| (1..=9_007_199_254_740_991).contains(id);
-    let number = |key: &str| session.as_ref()?.get(key)?.as_u64().filter(valid);
+    let number = |key: &str| crate::login::public_place_id(session.as_ref()?.get(key)?);
     let reported = number("PlaceId");
     let ids = allocated_place.or(reported).filter(valid).map(|place| {
         let universe = if reported == Some(place) { number("UniverseId").unwrap_or(0) } else { 0 };
@@ -129,6 +129,8 @@ mod tests {
     fn incomplete_join_does_not_inherit_previous_place_or_universe() {
         let data = Some(r#"{"PlaceId":17,"UniverseId":9000000001,"GameId":"job"}"#);
         assert_eq!(super::configure_session(data, None, Some(17)), Some((17,9000000001)));
+        let decimal = Some(r#"{"PlaceId":"17","UniverseId":"9000000001"}"#);
+        assert_eq!(super::configure_session(decimal, None, Some(17)), Some((17,9000000001)));
         assert_eq!(super::configure_session(data, None, Some(18)), Some((18,0)));
         assert_eq!(super::configure_session(None, None, Some(19)), Some((19,0)));
         assert!(super::roblox_headers().is_none());

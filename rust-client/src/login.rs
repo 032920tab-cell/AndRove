@@ -257,6 +257,11 @@ pub(crate) fn retain_issued_game_fields(join: &serde_json::Map<String, Value>) -
         if let Some(value)=join.get(key) {fields.insert(key.to_owned(),value.clone());}
     }
     // Public DataModel fields only. These are not packet-144 properties.
+    for key in ["PlaceId", "UniverseId"] {
+        if let Some(id) = join.get(key).and_then(public_place_id) {
+            fields.insert(key.into(), id.into());
+        }
+    }
     if let Some(version) = join.get("PlaceVersion").and_then(Value::as_u64)
         .filter(|v| *v <= i32::MAX as u64)
     {
@@ -275,6 +280,15 @@ pub(crate) fn retain_issued_game_fields(join: &serde_json::Map<String, Value>) -
         fields.insert("CreatorType".into(), kind.into());
     }
     Value::Object(fields)
+}
+
+// Public experience identifiers can arrive as decimal strings.
+pub(crate) fn public_place_id(value: &Value) -> Option<u64> {
+    let id = match value {
+        Value::String(s) if s.len() <= 16 && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok()?,
+        _ => value.as_u64()?,
+    };
+    (1..=9_007_199_254_740_991).contains(&id).then_some(id)
 }
 
 /// Build the native packet-144 fields from data in the current issued join.
@@ -741,6 +755,8 @@ mod tests {
         join["CreatorType"]=json!("Group");
         join["CreatorId"]=json!(9000000001_u64);
         join["PlaceVersion"]=json!(823);
+        join["PlaceId"]=json!(123);
+        join["UniverseId"]=json!("9000000001");
         let compact=retain_issued_game_fields(join.as_object().unwrap());
         assert_eq!(compact["CreatorType"],1);
         assert_eq!(compact["CreatorId"],9000000001_u64);
