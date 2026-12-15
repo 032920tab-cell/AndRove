@@ -7744,40 +7744,51 @@ pub(crate) mod terrain_voxels {
             return Err(err("WriteVoxels occupancies must be a 3D table"));
         };
 
-        let mut parsed = Vec::with_capacity(nx * ny * nz);
-        for ix in 0..nx {
-            let Value::Table(mx) = mats_tbl.raw_get::<Value>(ix + 1)? else {
-                return Err(err("WriteVoxels materials dimension mismatch"));
-            };
-            let Value::Table(ox) = occs_tbl.raw_get::<Value>(ix + 1)? else {
-                return Err(err("WriteVoxels occupancies dimension mismatch"));
-            };
-            for iy in 0..ny {
-                let Value::Table(mxy) = mx.raw_get::<Value>(iy + 1)? else {
+        // Compare complete voxels, including any liquid and custom slot
+        // that a legacy write would discard. Stage only actual changes.
+        let mut parsed = Vec::new();
+        with_grid(ctx, id, |grid| -> mlua::Result<()> {
+            let w = ctx.borrow();
+            let source = snapshot::Snapshot::read(&w, id);
+            for ix in 0..nx {
+                let Value::Table(mx) = mats_tbl.raw_get::<Value>(ix + 1)? else {
                     return Err(err("WriteVoxels materials dimension mismatch"));
                 };
-                let Value::Table(oxy) = ox.raw_get::<Value>(iy + 1)? else {
+                let Value::Table(ox) = occs_tbl.raw_get::<Value>(ix + 1)? else {
                     return Err(err("WriteVoxels occupancies dimension mismatch"));
                 };
-                for iz in 0..nz {
-                    let mv: Value = mxy.raw_get(iz + 1)?;
-                    let ov: Value = oxy.raw_get(iz + 1)?;
-                    let mat = read_material_arg(&mv, "WriteVoxels material")?;
-                    let occ_f = read_num_arg(&ov, "WriteVoxels occupancy")?.clamp(0.0, 1.0);
-                    let occ = if mat == MATERIAL_AIR {
-                        0
-                    } else {
-                        (occ_f * 255.0).round() as u8
+                for iy in 0..ny {
+                    let Value::Table(mxy) = mx.raw_get::<Value>(iy + 1)? else {
+                        return Err(err("WriteVoxels materials dimension mismatch"));
                     };
-                    parsed.push((
-                        [c_min[0] + ix as i32, c_min[1] + iy as i32, c_min[2] + iz as i32],
-                        Voxel::new(mat, occ),
-                    ));
+                    let Value::Table(oxy) = ox.raw_get::<Value>(iy + 1)? else {
+                        return Err(err("WriteVoxels occupancies dimension mismatch"));
+                    };
+                    for iz in 0..nz {
+                        let mv: Value = mxy.raw_get(iz + 1)?;
+                        let ov: Value = oxy.raw_get(iz + 1)?;
+                        let mat = read_material_arg(&mv, "WriteVoxels material")?;
+                        let occ_f = read_num_arg(&ov, "WriteVoxels occupancy")?.clamp(0.0, 1.0);
+                        let occ = if mat == MATERIAL_AIR {
+                            0
+                        } else {
+                            (occ_f * 255.0).round() as u8
+                        };
+                        let pos = [c_min[0]+ix as i32, c_min[1]+iy as i32, c_min[2]+iz as i32];
+                        let next = Voxel::new(mat, occ);
+                        let changed = match snapshot::lookup(grid, source.as_ref(), pos) {
+                            Some(old) => old != next,
+                            None => occ != 0,
+                        };
+                        if changed { parsed.push((pos, next)); }
+                    }
                 }
             }
+            Ok(())
+        })?;
+        if !parsed.is_empty() {
+            channels::commit_edits(ctx, id, parsed.iter().copied())?;
         }
-
-        channels::commit_edits(ctx, id, parsed.iter().copied())?;
         Ok(MultiValue::new())
     }
 

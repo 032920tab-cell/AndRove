@@ -317,78 +317,87 @@ fn write_block(
         ));
     }
     let mut slots = [None; 64];
-    let mut cells = Vec::with_capacity(region.len());
-    with_grid(ctx, id, |grid| {
+    // Visit all requested channels together. Validate every input before
+    // committing, but stage only changed cells: rewriting an unchanged
+    // received voxel would replace its native geometry with an averaged slab.
+    let mut edits = Vec::new();
+    with_grid(ctx, id, |grid| -> Result<()> {
         let w = ctx.borrow();
         let source = snapshot::Snapshot::read(&w, id);
+        let mut slabs = Vec::with_capacity(channels.len());
+        let mut rows = Vec::with_capacity(channels.len());
         for x in 0..nx {
+            slabs.clear();
+            for (channel, plane) in &channels {
+                slabs.push((*channel, array(plane.raw_get(x + 1)?, ny)?));
+            }
             for y in 0..ny {
+                rows.clear();
+                for (channel, slab) in &slabs {
+                    rows.push((*channel, array(slab.raw_get(y + 1)?, nz)?));
+                }
                 for z in 0..nz {
                     let pos = region.at(x, y, z);
-                    cells.push((
-                        pos,
-                        Cell::from_voxel(snapshot::lookup(grid, source.as_ref(), pos).as_ref()),
-                    ));
-                }
-            }
-        }
-    });
-    // Decode the whole request before editing the grid. A bad value in the
-    // last row must not leave the earlier rows modified.
-    for (channel, plane) in channels {
-        let mut out = cells.iter_mut();
-        for x in 1..=nx {
-            let slab = array(plane.raw_get(x)?, ny)?;
-            for y in 1..=ny {
-                let row = array(slab.raw_get(y)?, nz)?;
-                for z in 1..=nz {
-                    let (_, cell) = out.next().unwrap();
-                    let value: Value = row.raw_get(z)?;
-                    match channel {
-                        Channel::Material => {
-                            let mat = read_material_arg(&value, "SolidMaterial")?;
-                            if mat == MATERIAL_WATER || terrain_materials::slot_for(mat).is_none() {
-                                return Err(err("Expected a solid terrain material or Air"));
+                    let old = snapshot::lookup(grid, source.as_ref(), pos)
+                        .unwrap_or_else(|| Voxel::new(MATERIAL_AIR, 0));
+                    let mut cell = Cell::from_voxel(Some(&old));
+                    for (channel, row) in &rows {
+                        let value: Value = row.raw_get(z + 1)?;
+                        match channel {
+                            Channel::Material => {
+                                let mat = read_material_arg(&value, "SolidMaterial")?;
+                                if mat == MATERIAL_WATER
+                                    || terrain_materials::slot_for(mat).is_none()
+                                {
+                                    return Err(err("Expected a solid terrain material or Air"));
+                                }
+                                cell.material = mat;
+                                cell.custom_slot = 0;
                             }
-                            cell.material = mat;
-                            cell.custom_slot = 0;
-                        }
-                        Channel::Index => {
-                            let n = read_num_arg(&value, "SolidMaterialIndex")?;
-                            if n.fract() != 0.0
-                                || !(0.0..=f64::from(terrain_materials::LAST_SLOT)).contains(&n)
-                            {
-                                return Err(err("Invalid terrain material slot index"));
+                            Channel::Index => {
+                                let n = read_num_arg(&value, "SolidMaterialIndex")?;
+                                if n.fract() != 0.0
+                                    || !(0.0..=f64::from(terrain_materials::LAST_SLOT)).contains(&n)
+                                {
+                                    return Err(err("Invalid terrain material slot index"));
+                                }
+                                let index = n as u8;
+                                let material = match &mut slots[index as usize] {
+                                    Some(m) => *m,
+                                    entry @ None => *entry.insert(
+                                        terrain_materials::material_for_write(ctx, id, index)
+                                            .ok_or_else(|| {
+                                                err("Terrain material slot has not been set")
+                                            })?,
+                                    ),
+                                };
+                                cell.material = if material == MATERIAL_WATER {
+                                    MATERIAL_AIR
+                                } else {
+                                    material
+                                };
+                                cell.custom_slot = if index >= terrain_materials::FIRST_CUSTOM {
+                                    index
+                                } else {
+                                    0
+                                };
                             }
-                            let index = n as u8;
-                            let material = match &mut slots[index as usize] {
-                                Some(m) => *m,
-                                entry @ None => *entry.insert(
-                                    terrain_materials::material_for_write(ctx, id, index)
-                                        .ok_or_else(|| {
-                                            err("Terrain material slot has not been set")
-                                        })?,
-                                ),
-                            };
-                            cell.material = if material == MATERIAL_WATER {
-                                MATERIAL_AIR
-                            } else {
-                                material
-                            };
-                            cell.custom_slot = if index >= terrain_materials::FIRST_CUSTOM {
-                                index
-                            } else {
-                                0
-                            };
+                            Channel::Solid => cell.solid = occupancy(&value)?,
+                            Channel::Liquid => cell.liquid = occupancy(&value)?,
                         }
-                        Channel::Solid => cell.solid = occupancy(&value)?,
-                        Channel::Liquid => cell.liquid = occupancy(&value)?,
+                    }
+                    let next = cell.voxel();
+                    if next != old {
+                        edits.push((pos, next));
                     }
                 }
             }
         }
+        Ok(())
+    })?;
+    if !edits.is_empty() {
+        commit_edits(ctx, id, edits.iter().copied())?;
     }
-    commit_edits(ctx, id, cells.iter().map(|&(pos, c)| (pos, c.voxel())))?;
     Ok(MultiValue::new())
 }
 

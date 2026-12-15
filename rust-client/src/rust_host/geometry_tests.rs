@@ -1588,6 +1588,42 @@ fn terrain_thin_rotated_brushes_and_split_ball_conserve_volume() -> mlua::Result
 }
 
 #[test]
+fn terrain_round_trip_preserves_native_overhangs_and_spares_sparse_capacity() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[-8,0,0],"cell_size":[4,2,4],
+            "dimensions":[2,2,1],"occupancy":[false,true,false,true],
+            "materials":[896,896,1296,1296]
+        }}
+    })]);
+    lua.load(r#"
+        local t,m,v = workspace.Terrain,Enum.Material,Vector3.new
+        local r = Region3.new(v(-8,0,0),v(0,4,4))
+        local function check()
+            local hit=workspace:Raycast(v(-6,-1,2),v(0,8,0))
+            assert(hit and hit.Position.Y==2 and hit.Material==m.Rock,"overhang changed")
+        end
+        check()
+        local mats,occ=t:ReadVoxels(r,4)
+        t:WriteVoxels(r,4,mats,occ)
+        check()
+        t:FillRegion(Region3.new(Vector3.zero,v(256,128,128)),4,m.Grass)
+        local channels=t:ReadVoxelChannels(r,4,{"SolidMaterial","SolidOccupancy","LiquidOccupancy"})
+        t:WriteVoxelChannels(r,4,channels)
+        t:WriteVoxels(r,4,mats,occ)
+        check()
+        channels.SolidMaterial[2][1][1]=m.Brick
+        assert(not pcall(function() t:WriteVoxelChannels(r,4,channels) end))
+        assert(t:ReadVoxels(r,4)[2][1][1]==m.Sand)
+        t:FillRegion(Region3.new(Vector3.zero,v(4,4,4)),4,m.Air)
+        t:WriteVoxelChannels(r,4,channels)
+        assert(t:ReadVoxels(r,4)[2][1][1]==m.Brick)
+        check()
+    "#).exec()
+}
+
+#[test]
 fn terrain_snapshot_reads_resample_mixed_cells_and_preserve_unwritten_channels() -> mlua::Result<()> {
     let (lua, _world) = spatial_test_world(vec![json!({
         "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
