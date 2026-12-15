@@ -63,6 +63,10 @@ impl FloorMotion {
 pub(super) fn ride(rider: &mut SimulatedAssembly, platform: &SimulatedAssembly, height: f64) {
     let Some(walk) = &mut rider.walk else { return };
     walk.loose = true;
+    walk.turn = Turn {
+        yaw: platform.ang_vel[1],
+        drift: [platform.lin_vel[0], platform.lin_vel[2]],
+    };
     let point = [rider.pos[0], height, rider.pos[2]];
     walk.base = FloorMotion {
         linear: platform.lin_vel,
@@ -176,7 +180,14 @@ fn surface_motion(
     motion
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Turn {
+    yaw: f64,
+    drift: [f64; 2],
+}
+
 pub(super) struct Walk {
+    pub(super) turn: Turn,
     pub(super) motion: Motion,
     pub(super) base: [f64; 3],
     pub(super) loose: bool,
@@ -269,6 +280,7 @@ impl Walk {
             motion,
             base: [0.; 3],
             loose: false,
+            turn: Turn::default(),
             grip: None,
             rotate: true,
             params,
@@ -399,6 +411,13 @@ impl Nearby<'_> {
         // moves by a full body radius. Bound arc length, not axis length.
         let horizontal_sq = |v: [f64; 3]| v[0] * v[0] + v[2] * v[2];
         let mut transport_sq = horizontal_sq(walk.base);
+        if walk.loose && walk.turn.yaw != 0. {
+            // Bound the entire orbit even if the initial tangent nearly
+            // cancels translation at the point where the rider stands.
+            let [x,z] = walk.turn.drift;
+            let peak = x.hypot(z) + (walk.base[0]-x).hypot(walk.base[2]-z);
+            transport_sq = peak * peak;
+        }
         let max_speed = motion::TERMINAL_SPEED * 4. * std::f64::consts::SQRT_2;
         let reach = |transport: f64| r + h * (speed + transport).min(max_speed);
         // A fast stroke can end on dry land. Include the faster dry
@@ -499,6 +518,7 @@ impl Nearby<'_> {
             (stride.min(max_speed * h) / radius).ceil().max(1.) as usize
         };
         let mut loose = std::mem::take(&mut walk.loose);
+        let turn = std::mem::take(&mut walk.turn);
         let water = self.water.filter(|_| walk.can_swim);
         for step in 0..steps {
             walk.coasting = walk.outcome.is_some();
@@ -530,15 +550,18 @@ impl Nearby<'_> {
                     if let Some(floor) = floor
                         .filter(|f| !loose || f.height >= py - dims.root_half[1] - dims.leg - 1e-6)
                     {
+                        loose = false;
                         let index = indices[floor.collider as usize];
                         let motion = surface_motion(&mut self.velocity, ctx, cols, index);
                         walk.base = motion.at([px, floor.height, pz]);
                         if motion.angular[1] != 0. {
                             rotating = Some((motion, floor.height));
-                            return (walk.base, motion.angular[1]);
+                            return (walk.base, motion.angular[1], [0.; 2]);
                         }
+                        return (walk.base, 0., [0.; 2]);
                     }
-                    (walk.base, 0.)
+                    if loose { (walk.base, turn.yaw, turn.drift) }
+                    else { (walk.base, 0., [0.; 2]) }
                 },
                 &mut touch,
             );
@@ -546,6 +569,10 @@ impl Nearby<'_> {
                 // Use the actual destination after wall clipping for running
                 // feedback, relative velocity and subsequent takeoff.
                 walk.base = surface.at([m.position[0], height, m.position[2]]);
+            } else if loose && turn.yaw != 0. {
+                let dt = h / steps as f64;
+                walk.base[0] += turn.yaw * (m.position[2] - pz - turn.drift[1] * dt);
+                walk.base[2] -= turn.yaw * (m.position[0] - px - turn.drift[0] * dt);
             }
             if m.state != previous {
                 match m.state {

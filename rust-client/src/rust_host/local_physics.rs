@@ -200,6 +200,7 @@ struct HumanoidController {
     grip: Option<[f64; 2]>,
     // Velocity at the most recent point of support, retained in flight.
     floor_velocity: [f64; 3],
+    loose_turn: physics_walk::Turn,
     floor_world: Option<Arc<str>>,
     loose_support: Option<Arc<str>>,
     sampled_floor: bool,
@@ -3914,6 +3915,7 @@ fn run_simulation(
                         }
                     }
                     gait.loose = ctrl.loose_support.is_some() && was_grounded;
+                    if gait.loose { gait.turn = ctrl.loose_turn; }
                     gait.rotate = settings.rotate;
                     if can_swim {
                         gait.can_swim = true;
@@ -6517,6 +6519,7 @@ fn finalize_humanoid_step(
             ctrl.sliding = asm.walk.as_ref().is_some_and(|w| w.motion.sliding && !asm.grounded);
             ctrl.grip = asm.walk.as_ref().and_then(|w| w.grip);
             ctrl.loose_support = loose_support.cloned();
+            ctrl.loose_turn = asm.walk.as_ref().map(|walk| walk.turn).unwrap_or_default();
             ctrl.sampled_floor = asm.walk.is_some();
             if let Some(walk) = &asm.walk {
                 ctrl.floor_velocity = walk.base;

@@ -1465,6 +1465,36 @@ fn moving_floor_carries_a_stationary_character_and_is_cached_in_air() {
 }
 
 #[test]
+fn loose_turntable_preserves_orbit_while_translating() {
+    run(r#"
+        local turn=block(0,1,0,40,2,40)
+        turn.CustomPhysicalProperties=PhysicalProperties.new(5,0,0)
+        turn.Anchored=false
+        turn.AssemblyLinearVelocity=v(3,0,0)
+        turn.AssemblyAngularVelocity=v(0,math.pi,0)
+        root.CFrame=CFrame.new(6,5,0)
+        h:Move(Vector3.zero,false)
+        steps(2)
+        local horizontal=v(1,0,1)
+        local start=(root.Position-turn.Position)*horizontal
+        for quarter=1,4 do
+            steps(30)
+            local expected=CFrame.Angles(0,quarter*math.pi/2,0):VectorToWorldSpace(start)
+            local r=(root.Position-turn.Position)*horizontal
+            assert((expected-r).Magnitude<.01,tostring(r).." vs "..tostring(expected))
+            local tangent=turn.AssemblyLinearVelocity+turn.AssemblyAngularVelocity:Cross(r)
+            assert((root.AssemblyLinearVelocity-tangent).Magnitude<.02,tostring(root.AssemblyLinearVelocity))
+            assert(h:GetRelativeVelocityAtFloor().Magnitude<.02)
+        end
+        local launch=root.AssemblyLinearVelocity*horizontal
+        h.Jump=true
+        steps(6)
+        assert(root.Position.Y>7,tostring(root.Position))
+        assert((root.AssemblyLinearVelocity*horizontal-launch).Magnitude<.02,tostring(root.AssemblyLinearVelocity))
+    "#);
+}
+
+#[test]
 fn turntable_preserves_radius_and_tangent_velocity_across_full_turns() {
     run(r#"
         local turn=block(0,1,0,80,2,80)

@@ -191,7 +191,7 @@ impl Motion {
 
     /// One fixed step of `dt` seconds.
     pub(crate) fn step(&mut self, world: &CollisionWorld, dims: &Dimensions, params: &Params, input: &Input, dt: f64, scratch: &mut Vec<u32>) {
-        self.step_with_contacts(world, dims, params, input, dt, scratch, true, |_| ([0.; 3], 0.), |_| {});
+        self.step_with_contacts(world, dims, params, input, dt, scratch, true, |_| ([0.; 3], 0., [0.; 2]), |_| {});
     }
 
     /// Local simulation reports touches to scripts. Prediction needs only
@@ -200,7 +200,7 @@ impl Motion {
     pub(crate) fn step_with_contacts(
         &mut self, world: &CollisionWorld, dims: &Dimensions, params: &Params,
         input: &Input, dt: f64, scratch: &mut Vec<u32>, can_climb: bool,
-        support_velocity: impl FnOnce(Option<Floor>) -> (Vec3, f64), mut touch: impl FnMut(u32),
+        support_velocity: impl FnOnce(Option<Floor>) -> (Vec3, f64, [f64; 2]), mut touch: impl FnMut(u32),
     ) {
         if let Some(state) = input.forced {
             self.set_state(state);
@@ -319,8 +319,10 @@ impl Motion {
         // one. Height still follows the supporting surface, not the
         // vertical velocity of the belt.
         let mut yaw = 0.;
+        let mut drift = [0.; 2];
         if climb.is_none() && input.mover_velocity.is_none() && !input.keep_velocity && !self.sliding {
-            let (base, spin) = support_velocity(if grounded { floor } else { None });
+            let (base, spin, translation) = support_velocity(if grounded { floor } else { None });
+            drift = translation;
             yaw = spin * dt;
             v[0] += base[0];
             v[2] += base[2];
@@ -339,11 +341,23 @@ impl Motion {
             let (sin, cos) = yaw.sin_cos();
             let along = sin / yaw;
             let across = (1. - cos) / yaw;
-            let [x, _, z] = v;
-            p[0] = self.position[0] + (along * x + across * z) * dt;
-            p[2] = self.position[2] + (along * z - across * x) * dt;
-            v[0] = cos * x + sin * z;
-            v[2] = cos * z - sin * x;
+            // A moving platform translates its rotation center. Only
+            // the velocity relative to that center follows the arc.
+            let x = v[0] - drift[0];
+            let z = v[2] - drift[1];
+            p[0] = self.position[0] + (drift[0] + along * x + across * z) * dt;
+            p[2] = self.position[2] + (drift[1] + along * z - across * x) * dt;
+            v[0] = drift[0] + cos * x + sin * z;
+            v[2] = drift[1] + cos * z - sin * x;
+            // Opposing translation and spin can cancel at the initial
+            // point but exceed the movement sweep budget later in the arc.
+            if drift != [0.; 2] {
+                for axis in [0, 2] {
+                    let limit = speed_limit * dt;
+                    p[axis] = p[axis].clamp(self.position[axis] - limit, self.position[axis] + limit);
+                    v[axis] = v[axis].clamp(-speed_limit, speed_limit);
+                }
+            }
         }
         if let Some(y) = target_y {
             if self.position[1] <= y || !was_grounded {
