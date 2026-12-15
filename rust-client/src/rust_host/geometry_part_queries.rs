@@ -1088,6 +1088,14 @@ impl FixedGeometry {
     pub(in crate::rust_host) fn contact_triangles(
         &self, point: V3, normal: V3,
     ) -> impl Iterator<Item = [V3; 3]> + '_ {
+        self.face_triangles(Some(point), normal)
+    }
+
+    // With no specified contact plane, use each convex piece's own
+    // supporting plane. This preserves recessed faces on compound parts.
+    pub(super) fn face_triangles(
+        &self, plane: Option<V3>, normal: V3,
+    ) -> impl Iterator<Item = [V3; 3]> + '_ {
         // PhysicalConfigData supplies unordered convex vertices. Reconstruct
         // only the exposed face of each piece at this contact, never the
         // convex envelope of the whole union. Reuse scratch across pieces.
@@ -1113,6 +1121,7 @@ impl FixedGeometry {
             points.clear();
             boundary.clear();
             fan = 1;
+            let point = plane.unwrap_or_else(|| piece.support(normal));
             for &p in vertices {
                 let d = dot3(normal, sub3(p,point));
                 if d > 2e-7 {

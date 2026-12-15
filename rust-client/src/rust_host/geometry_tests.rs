@@ -2852,6 +2852,40 @@ fn shape_casts_skip_parts_they_start_overlapping() -> mlua::Result<()> {
 
 
 #[test]
+fn make_joints_matches_decoded_patches_not_empty_mesh_bounds() -> mlua::Result<()> {
+    let mesh=json!({"id":"panel","class_name":"MeshPart","name":"Panel","parent":"ws",
+        "server_owned":true,"received_creation_complete":true,
+        "properties":{"Anchored":true,"Size":{"$vector3":[2,8,8]},
+            "CFrame":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+            "CollisionGeometry":{"kind":"triangle_mesh","local_scaled":true,
+            "vertices":[[0.5,-0.5,-0.5],[0.5,-0.25,-0.5],[0.5,-0.25,0.5],[0.5,-0.5,0.5],
+                        [0.25,0.25,-0.5],[0.25,0.5,-0.5],[0.25,0.5,0.5],[0.25,0.25,0.5]],
+            "triangles":[[0,1,2],[0,3,2],[4,5,6],[4,6,7]]}}});
+    let (lua,_world)=spatial_test_world(vec![mesh]);
+    lua.load(r#"
+        local panel=workspace.Panel
+        local function probe(x,y)
+            local p=Instance.new("Part",workspace)
+            p.Size=Vector3.one
+            p.CFrame=panel.CFrame*CFrame.new(x,y,0)
+            p.LeftSurface=Enum.SurfaceType.Weld
+            return p
+        end
+        local gap,solid,inset=probe(1.5,0),probe(1.5,-3),probe(1,3)
+        panel:MakeJoints()
+        assert(#gap:GetJoints()==0,"empty space")
+        assert(#solid:GetJoints()==1,"outer face")
+        assert(#inset:GetJoints()==1,"recessed face")
+        panel:BreakJoints()
+        panel.CFrame=CFrame.new(10,5,20)*CFrame.Angles(.1,.7,.3)
+        panel.Size=Vector3.new(4,8,8)
+        local moved=probe(2.5,-3)
+        moved:MakeJoints({panel})
+        assert(#moved:GetJoints()==1,"rotated and resized")
+    "#).exec()
+}
+
+#[test]
 fn a_union_answers_spatial_queries_with_its_replicated_hulls_or_its_box() -> mlua::Result<()> {
     // weird strict dad's house hitbox: a 69 x 25 x 59 union whose
     // PhysicalConfigData holds six hulls with the garage (x 17..35, z 9..29
@@ -2928,6 +2962,17 @@ fn a_union_answers_spatial_queries_with_its_replicated_hulls_or_its_box() -> mlu
                 assert(west and west.Instance==hitbox and west.Distance>=lo and west.Distance<=hi+.01,
                     "west wall "..tostring(west and west.Distance).." probe "..hi)
                 assert(not workspace:Raycast(origin-axis*16,axis*40),"ignore exit from inside")
+                local pad=Instance.new("Part",workspace)
+                pad.Size=Vector3.one
+                pad.FrontSurface=Enum.SurfaceType.Weld
+                pad.CFrame=cf*CFrame.new(25,-9,hitbox.Size.Z*.5+.5)
+                pad:MakeJoints({hitbox})
+                assert(#pad:GetJoints()==0,"no weld over the garage opening")
+                pad.CFrame=cf*CFrame.new(25,-9,20-hit.Distance+.5)
+                pad:MakeJoints({hitbox})
+                assert(#pad:GetJoints()==1,"weld at recessed garage wall")
+                pad:BreakJoints()
+                pad:Destroy()
             end
             checkGarage()
             hitbox.CFrame=CFrame.new(80,40,30)*CFrame.Angles(.4,.7,.2)

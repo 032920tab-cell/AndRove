@@ -1607,6 +1607,15 @@ fn decode_part_class(code: u8) -> PartClass {
 }
 
 impl CachedPart {
+    fn prepared(id: &str, class: PartClass, prep: RayPrep) -> Self {
+        let mut part = Self {
+            id: id.into(), pos: [0.; 3], ext: [0.; 3], size: [0.; 3],
+            rot: None, shape: 0, strict_shape: -1, class: 0, flags: 0,
+        };
+        part.store(class, prep);
+        part
+    }
+
     #[inline]
     fn part_class(&self) -> PartClass {
         decode_part_class(self.class)
@@ -1709,6 +1718,10 @@ impl RayCache {
     }
 
     fn prep(world: &world::World, id: &str) -> Option<(PartClass, RayPrep)> {
+        Self::prepare_bounds(world, id, false)
+    }
+
+    fn prepare_bounds(world: &world::World, id: &str, include_mesh: bool) -> Option<(PartClass, RayPrep)> {
         let class_name = world.nodes.live_class_name(id)?;
         let part_class = part_class_info(class_name);
         let fallback = Some((part_class, RayPrep::Fallback));
@@ -1716,7 +1729,7 @@ impl RayCache {
             PartClass::NotPart => return None,
             PartClass::Terrain => return fallback,
             // Rays use the mesh's box unless it has real collision geometry.
-            PartClass::TriangleMesh if has_collision_geometry_fast(world, id) => return fallback,
+            PartClass::TriangleMesh if !include_mesh && has_collision_geometry_fast(world, id) => return fallback,
             _ => {}
         }
         let local = world.nodes.is_materialized(id);
@@ -1776,19 +1789,7 @@ impl RayCache {
             }
             (Some((part_class, prep)), None) => {
                 let Ok(row) = u32::try_from(self.parts.len()) else { return };
-                let mut part = CachedPart {
-                    id: id.into(),
-                    pos: [0.; 3],
-                    ext: [0.; 3],
-                    size: [0.; 3],
-                    rot: None,
-                    shape: 0,
-                    strict_shape: -1,
-                    class: 0,
-                    flags: 0,
-                };
-                part.store(part_class, prep);
-                self.parts.push(part);
+                self.parts.push(CachedPart::prepared(id, part_class, prep));
                 let (parts, hasher) = (&self.parts, &self.hasher);
                 self.index.insert_unique(hasher.hash_one(id), row, |&i| hasher.hash_one(&*parts[i as usize].id));
             }

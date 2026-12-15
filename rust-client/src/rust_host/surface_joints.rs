@@ -39,12 +39,22 @@ struct Face {
     kind: i64,
 }
 
-fn faces(w: &world::World, p: &CachedPart) -> Vec<Face> {
+fn faces(ctx: &WorldRef, w: &world::World, p: &CachedPart) -> Vec<Face> {
+    let mesh = if matches!(p.part_class(), PartClass::TriangleMesh) {
+        match FixedGeometry::query_mesh(ctx, &p.id, &mut 0) {
+            Ok(m) => m,
+            Err(_) => return vec![],
+        }
+    } else {
+        None
+    };
     let shape = simulation_shape(w, &p.id);
     if shape == 0 {
         return vec![];
     }
-    let axes = axes_rot(&p.rotation());
+    // Use the same orthonormal basis as FixedGeometry. A raw float32
+    // normal drifts off the hull support plane across wide rotated parts.
+    let axes = axes_rot(&orthonormal_rotation(p.rotation()));
     let half = p.size.map(|s| s * 0.5);
     let mut result = Vec::new();
     for (face, key) in KEYS.iter().enumerate() {
@@ -56,6 +66,32 @@ fn faces(w: &world::World, p: &CachedPart) -> Vec<Face> {
         let normal = scale3(axes[i], sign);
         let center = add3(p.pos, scale3(normal, half[i]));
         let tangent = axes[(i + 1) % 3];
+        let kind = joint_graph::property_in_world(w, &p.id, key)
+            .ok()
+            .and_then(|value| value.get("$enum")?.get("value")?.as_i64())
+            .unwrap_or(0);
+        if let Some(mesh) = &mesh {
+            for tri in mesh.face_triangles(None, normal) {
+                // Decoded triangle winding can be inconsistent. Only accept
+                // coplanar patches and project the axle onto the actual plane.
+                let depth = dot3(normal, sub3(tri[0], p.pos));
+                if depth < -EPS
+                    || tri[1..]
+                        .iter()
+                        .any(|&v| dot3(normal, sub3(v, tri[0])).abs() > EPS)
+                {
+                    continue;
+                }
+                result.push(Face {
+                    normal,
+                    center: add3(p.pos, scale3(normal, depth)),
+                    tangent,
+                    vertices: tri.to_vec(),
+                    kind,
+                });
+            }
+            continue;
+        }
         let mut vertices = Vec::new();
         if shape == 2 {
             for k in 0..32 {
@@ -84,10 +120,6 @@ fn faces(w: &world::World, p: &CachedPart) -> Vec<Face> {
         if vertices.len() < 3 {
             continue;
         }
-        let kind = joint_graph::property_in_world(w, &p.id, key)
-            .ok()
-            .and_then(|value| value.get("$enum")?.get("value")?.as_i64())
-            .unwrap_or(0);
         result.push(Face {
             normal,
             center,
@@ -126,7 +158,8 @@ fn overlaps(a: &Face, b: &Face) -> bool {
 }
 
 fn offset(part: &CachedPart, f: &Face) -> Json {
-    let local = |v| mul_t(part.rotation(), v);
+    let rotation = orthonormal_rotation(part.rotation());
+    let local = |v| mul_t(rotation, v);
     let [x, y, z] = [f.tangent, cross(f.normal, f.tangent), f.normal].map(local);
     let r = [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]];
     json!({"$cframe":{"position":local(sub3(f.center,part.pos)),"rotation":r}})
@@ -169,13 +202,28 @@ pub(crate) fn contacts(
 ) -> Vec<Contact> {
     let w = ctx.borrow();
     let cache = RayCache::navigation_rows(&w);
+    // Detailed meshes deliberately have no cached ray box. Keep their
+    // temporary bounds local to this query so rays still use exact geometry.
+    let mut meshes = Vec::new();
+    let expand = |p: &CachedPart| {
+        if p.flags & PREP_POSE != 0 || !matches!(p.part_class(), PartClass::TriangleMesh) {
+            return None;
+        }
+        let (class, prep) = RayCache::prepare_bounds(&w, &p.id, true)?;
+        if matches!(prep, RayPrep::Fallback) {
+            return None;
+        }
+        Some(CachedPart::prepared(&p.id, class, prep))
+    };
     let mut bounds = WorldAabb {
         low: [f64::INFINITY; 3],
         high: [f64::NEG_INFINITY; 3],
     };
     for id in targets {
         let Some(i) = cache.find(id) else { continue };
-        let p = &cache.parts[i];
+        let row = &cache.parts[i];
+        let detailed = expand(row);
+        let p = detailed.as_ref().unwrap_or(row);
         if p.flags & PREP_POSE == 0 {
             continue;
         }
@@ -187,9 +235,22 @@ pub(crate) fn contacts(
     if bounds.low[0] > bounds.high[0] {
         return Vec::new();
     }
+    for row in &cache.parts {
+        if filter
+            .is_some_and(|f| !f.contains(row.id.as_ref()) && !targets.contains(row.id.as_ref()))
+        {
+            continue;
+        }
+        if let Some(part) = expand(row) {
+            if bounds.overlaps_center_extents(part.pos, part.ext) {
+                meshes.push(part)
+            }
+        }
+    }
     let mut rows: Vec<_> = cache
         .parts
         .iter()
+        .chain(meshes.iter())
         .filter(|p| {
             p.flags & PREP_POSE != 0
                 && bounds.overlaps_center_extents(p.pos, p.ext)
@@ -214,8 +275,8 @@ pub(crate) fn contacts(
             if (1..3).any(|k| (a.pos[k] - b.pos[k]).abs() > a.ext[k] + b.ext[k] + EPS) {
                 continue;
             }
-            let fa = prepared[i].get_or_init(|| faces(&w, a));
-            let fb = prepared[j].get_or_init(|| faces(&w, b));
+            let fa = prepared[i].get_or_init(|| faces(ctx, &w, a));
+            let fb = prepared[j].get_or_init(|| faces(ctx, &w, b));
             if let Some(hit) = fa
                 .iter()
                 .find_map(|x| fb.iter().find_map(|y| pair(a, b, x, y)))
