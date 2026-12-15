@@ -191,6 +191,72 @@ fn received_effect_properties_replace_local_edits_and_deduplicate_events() {
 }
 
 #[test]
+fn stored_service_settings_select_r15_joints_and_track_updates() {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    use std::collections::HashMap;
+    let schema = Schema {
+        version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![],
+        events: vec![], strings: vec![], names: vec![], lr_types: vec![],
+        parent_property_id: 0, decoded_bytes: 0,
+    };
+    let context = ProjectionContext::new(&schema, HashMap::new()).unwrap();
+    for shared in [false, true] {
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"sp","class_name":"StarterPlayer","name":"StarterPlayer","parent":"game",
+             "properties":{"AvatarJointUpgrade_SerializedRollout":1}},
+            {"id":"ms","class_name":"MaterialService","name":"MaterialService","parent":"game",
+             "properties":{"Use2022MaterialsXml":true}},
+            {"id":"t","class_name":"Terrain","name":"Terrain","parent":"ws",
+             "properties":{"AcquisitionMethod":4}},
+            {"id":"p","class_name":"PackageLink","name":"Link","parent":"ws",
+             "properties":{"VersionIdSerialize":4294967297_i64}}
+        ]})).unwrap();
+        let view = SharedWorldView::projected(store.view(), context.clone());
+        let mut session = Session::new();
+        let mut snapshot = store.to_snapshot();
+        snapshot["services"] = json!({"Workspace":"ws"});
+        session.request_value_with_world(&json!({"op":"init","memory_mb":32,"snapshot":snapshot}), shared.then_some(&view)).unwrap();
+        let first = command(&mut session, json!({"op":"execute","source":r#"
+            function build()
+                local rig = Instance.new("Model",workspace)
+                local h = Instance.new("Humanoid",rig)
+                h.RigType,h.AutomaticScalingEnabled=Enum.HumanoidRigType.R15,false
+                local root,head=Instance.new("Part",rig),Instance.new("Part",rig)
+                root.Name,head.Name="HumanoidRootPart","Head"
+                local a,b=Instance.new("Attachment",root),Instance.new("Attachment",head)
+                a.Name,b.Name="NeckRigAttachment","NeckRigAttachment"
+                h:BuildRigFromAttachments()
+                return head.Neck.ClassName
+            end
+            return build()
+        "#}));
+        assert_eq!(first["values"], json!(["Motor6D"]), "shared={shared}: {first}");
+        let settings = |session: &mut Session| session.with_host_world(|_, ctx| {
+            let read = |id, key| world::get_property(ctx, id, key).unwrap();
+            Ok(json!([read("ms","Use2022Materials"),read("t","LastUsedModificationMethod")["$enum"]["name"],
+                read("p","VersionNumber"),read("sp","AvatarJointUpgrade")["$enum"]["name"]]))
+        }).unwrap().unwrap();
+        assert_eq!(settings(&mut session), json!([true,"Import",4294967297_i64,"Disabled"]));
+        let delta = json!({"version":1,"delta":true,"sequence":5,"actions":[
+            {"kind":"set","sequence":2,"id":"sp","fields":{"AvatarJointUpgrade_SerializedRollout":{"$enum":{"type":"RolloutState","value":2}}}},
+            {"kind":"set","sequence":3,"id":"ms","fields":{"Use2022MaterialsXml":false}},
+            {"kind":"set","sequence":4,"id":"t","fields":{"AcquisitionMethod":3}},
+            {"kind":"set","sequence":5,"id":"p","fields":{"VersionIdSerialize":4294967298_i64}}
+        ]});
+        store.apply_delta(&delta).unwrap();
+        let next = SharedWorldView::projected(store.view(), context.clone());
+        let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":50,"delta":delta}), shared.then_some(&next)).unwrap();
+        assert_eq!(update["ok"], true, "{update}");
+        assert_eq!(settings(&mut session), json!([false,"Generate",4294967298_i64,"Enabled"]));
+        let result = command(&mut session, json!({"op":"execute","source":"return build()"}));
+        assert_eq!(result["values"], json!(["AnimationConstraint"]), "shared={shared}: {result}");
+    }
+}
+
+#[test]
 fn stored_humanoid_health_preserves_intermediate_events_and_death() {
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};

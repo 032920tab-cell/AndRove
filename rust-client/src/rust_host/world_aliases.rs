@@ -2,7 +2,7 @@
 use serde_json::{json, Value};
 use super::world::class_is_a_pub as is_a;
 
-fn part_enum(value: &Value, ty: &str) -> Result<Option<Value>, String> {
+fn stored_enum(value: &Value, ty: &str) -> Result<Option<Value>, String> {
     if value.get("$enum").is_some_and(|item| item["type"] != ty) {
         return Err(format!("expected {ty}"));
     }
@@ -68,10 +68,18 @@ pub(crate) fn from_wire(class: &str, key: &str, value: &Value) -> Result<Option<
                 Err(format!("received {key} must be a number"))
             }
         }
-        (_, "shape") if is_a(class, "Part") => part_enum(value, "PartType"),
-        (_, "formFactorRaw") if is_a(class, "FormFactorPart") => part_enum(value, "FormFactor"),
-        ("TrussPart", "style") => part_enum(value, "Style"),
-        (_, "FluidFidelityInternal") if is_a(class, "TriangleMeshPart") => part_enum(value, "FluidFidelity"),
+        (_, "shape") if is_a(class, "Part") => stored_enum(value, "PartType"),
+        (_, "formFactorRaw") if is_a(class, "FormFactorPart") => stored_enum(value, "FormFactor"),
+        ("TrussPart", "style") => stored_enum(value, "Style"),
+        (_, "FluidFidelityInternal") if is_a(class, "TriangleMeshPart") => stored_enum(value, "FluidFidelity"),
+        ("StarterPlayer", "AvatarJointUpgrade_SerializedRollout") => stored_enum(value, "RolloutState"),
+        ("Terrain", "AcquisitionMethod") => stored_enum(value, "TerrainAcquisitionMethod"),
+        ("MaterialService", "Use2022MaterialsXml") => value.as_bool()
+            .map(|v| Some(json!(v)))
+            .ok_or_else(|| "received Use2022MaterialsXml must be a boolean".into()),
+        ("PackageLink", "VersionIdSerialize") => value.as_i64()
+            .map(|v| Some(json!(v)))
+            .ok_or_else(|| "received VersionIdSerialize must be an int64".into()),
         (_, "InitialSize") if has_mesh_size(class) => {
             if value["$vector3"].as_array().is_some_and(|v| v.len() == 3 && v.iter().all(Value::is_number)) {
                 Ok(Some(value.clone()))
@@ -215,6 +223,10 @@ pub(crate) fn canonical_key(class: &str, wire_key: &str) -> Option<&'static str>
         "style" if class == "TrussPart" => return Some("Style"),
         "FluidFidelityInternal" if is_a(class, "TriangleMeshPart") => return Some("FluidFidelity"),
         "InitialSize" if has_mesh_size(class) => return Some("MeshSize"),
+        "AvatarJointUpgrade_SerializedRollout" if class == "StarterPlayer" => return Some("AvatarJointUpgrade"),
+        "AcquisitionMethod" if class == "Terrain" => return Some("LastUsedModificationMethod"),
+        "Use2022MaterialsXml" if class == "MaterialService" => return Some("Use2022Materials"),
+        "VersionIdSerialize" if class == "PackageLink" => return Some("VersionNumber"),
         _ => {}
     }
     if class == "Players" {
@@ -260,6 +272,10 @@ pub(crate) fn wire_key(class: &str, public_key: &str) -> Option<&'static str> {
         "Style" if class == "TrussPart" => return Some("style"),
         "FluidFidelity" if is_a(class, "TriangleMeshPart") => return Some("FluidFidelityInternal"),
         "MeshSize" if has_mesh_size(class) => return Some("InitialSize"),
+        "AvatarJointUpgrade" if class == "StarterPlayer" => return Some("AvatarJointUpgrade_SerializedRollout"),
+        "LastUsedModificationMethod" if class == "Terrain" => return Some("AcquisitionMethod"),
+        "Use2022Materials" if class == "MaterialService" => return Some("Use2022MaterialsXml"),
+        "VersionNumber" if class == "PackageLink" => return Some("VersionIdSerialize"),
         _ => {}
     }
     if class == "Players" {

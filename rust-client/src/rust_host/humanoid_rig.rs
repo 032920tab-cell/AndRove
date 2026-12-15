@@ -379,13 +379,15 @@ fn rebuild(
         .filter(|s| s.old == root)
         .map_or(root.as_str(), |s| s.new.as_str());
     let r15 = enum_code(ctx, humanoid, "RigType") == Some(1);
-    let upgraded = r15
-        && ctx
-            .borrow()
-            .services
-            .get("StarterPlayer")
-            .and_then(|id| enum_code(ctx, id, "AvatarJointUpgrade"))
-            != Some(1);
+    let upgraded = r15 && {
+        // A received StarterPlayer can precede GetService or replace a local stub.
+        let w = ctx.borrow();
+        let received = world::replicated_service_id(&w, "StarterPlayer");
+        received.as_deref()
+            .or_else(|| w.services.get("StarterPlayer").map(String::as_str))
+            .filter(|id| w.nodes.is_live(id))
+            .and_then(|id| enum_code(ctx, id, "AvatarJointUpgrade")) != Some(1)
+    };
     let mut parts = collect(ctx, model, swap)?;
     let root = parts
         .iter()
