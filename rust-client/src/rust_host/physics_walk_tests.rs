@@ -1491,6 +1491,47 @@ fn fixed_floor_summary_tracks_ballistic_touchdown_on_a_corner_probe() {
 }
 
 #[test]
+fn ceiling_hit_integrates_remaining_fall_and_can_land_in_the_same_step() {
+    run(r#"
+        workspace.Gravity=180
+        block(0,6.25,0,8,.5,8)
+        walk()
+        h.JumpPower=180
+        h.UseJumpPower=true
+        h.Jump=true
+        steps(1)
+        local remaining=1/60-2/(180+math.sqrt(180^2-360))
+        assert(math.abs(root.AssemblyLinearVelocity.Y+180*remaining)<.001,tostring(root.AssemblyLinearVelocity))
+        assert(math.abs(root.Position.Y-(4-90*remaining^2))<.0001,tostring(root.Position))
+        assert(math.abs(root.Position.X-16/60)<.0001,tostring(root.Position))
+    "#);
+    run_after(r#"
+        workspace.Gravity=1800
+        local floor=block(0,19.5,0,8,1,8)
+        local roof=block(0,25.375,0,8,.5,8)
+        root.CFrame=CFrame.new(0,23,0)
+        root:BindToCollisionSummaries(function(rows)
+            for _,p in rows do
+                if p.Part1==roof then top=top or p end
+                if p.Part1==floor then bottom=bottom or p end
+            end
+        end)
+        h.JumpPower=120
+        h.UseJumpPower=true
+        h.Jump=true
+        steps(1)
+        assert(math.abs(root.Position.Y-23)<.0001,tostring(root.Position))
+        assert(math.abs(root.AssemblyLinearVelocity.Y)<.001,tostring(root.AssemblyLinearVelocity))
+    "#,r#"
+        assert(top and bottom,"missing roof or floor")
+        local t=.25/(120+math.sqrt(120^2-450))
+        assert(math.abs(top.Time-t)<1e-6,tostring(top.Time))
+        assert(math.abs(bottom.Time-t-math.sqrt(.25/1800))<1e-6,tostring(bottom.Time))
+        assert(math.abs(bottom.RelativeVelocity.Y-math.sqrt(450))<.001,tostring(bottom.RelativeVelocity))
+    "#);
+}
+
+#[test]
 fn walking_jump_reports_ballistic_ceiling_contact_even_on_short_rises() {
     for (power, gap) in [(180, 1.), (36, 0.25)] {
         run_after(&format!(r#"

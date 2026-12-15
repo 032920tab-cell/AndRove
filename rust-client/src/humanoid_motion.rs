@@ -261,16 +261,18 @@ impl Motion {
         // Floor under the root.
         let rising = v[1] > 1e-6 && !was_grounded;
         let reach = dims.leg + if was_grounded { GROUND_SNAP } else { LAND_TOLERANCE + fall };
-        let mut floor = if rising { None } else { probe_floor(world, self.position, dims, params, reach, scratch) };
-        if let Some((top, xz, half)) = input.floor_hint.filter(|_| !rising) {
-            let bottom = self.position[1] - dims.root_half[1];
-            let inside = (self.position[0] - xz[0]).abs() <= half && (self.position[2] - xz[1]).abs() <= half;
-            // Under the root (a step up at most) and within the floor rays' reach.
-            let reachable = top <= self.position[1] && bottom - dims.leg - top <= reach - dims.leg;
-            if top.is_finite() && inside && reachable && floor.is_none_or(|f| top > f.height) {
-                floor = Some(Floor { height: top, normal: [0.0, 1.0, 0.0], collider: u32::MAX, probe: 0 });
+        let support_at = |pos: Vec3, reach: f64, scratch: &mut Vec<u32>| {
+            let floor = probe_floor(world, pos, dims, params, reach, scratch);
+            if let Some((top, xz, half)) = input.floor_hint {
+                let inside = (pos[0] - xz[0]).abs() <= half && (pos[2] - xz[1]).abs() <= half;
+                let reachable = top <= pos[1] && pos[1] - dims.root_half[1] - top <= reach;
+                if top.is_finite() && inside && reachable && floor.is_none_or(|f| top > f.height) {
+                    return Some(Floor { height: top, normal: [0., 1., 0.], collider: u32::MAX, probe: 0 });
+                }
             }
-        }
+            floor
+        };
+        let mut floor = if rising { None } else { support_at(self.position, reach, scratch) };
         let bottom = self.position[1] - dims.root_half[1];
 
         // Climbing: a truss in front of the body, pushed toward.
@@ -460,13 +462,43 @@ impl Motion {
                 if let Some(initial) = airborne_vy {
                     velocity[1] = initial + (v[1] - initial) * fraction;
                 }
+                let position = [hit.position[0], hit.position[1] - offset, hit.position[2]];
                 touch(hit.collider, Some(BodyContact {
                     point: std::array::from_fn(|k| hit.position[k] - radius * hit.normal[k]),
                     normal: hit.normal, fraction, velocity,
-                    position: [hit.position[0], hit.position[1] - offset, hit.position[2]],
+                    position,
                 }));
-                p[1] = (hit.position[1] - offset).max(self.position[1]);
-                v[1] = v[1].min(0.);
+                p[1] = position[1].max(self.position[1]);
+                v[1] = 0.;
+                // Horizontal travel already covers the whole step. Restart
+                // only the vertical integrator from rest at the underside.
+                let remaining = dt * (1. - fraction);
+                if airborne_vy.is_some() && gravity > 0. && remaining > 0. {
+                    let end = (-gravity * remaining).max(-TERMINAL_SPEED);
+                    let drop = -0.5 * end * remaining;
+                    let feet = position[1] - dims.root_half[1] - dims.leg;
+                    let support = support_at(position, dims.leg + drop, scratch)
+                        .filter(|f| f.height <= feet + 1e-7);
+                    if let Some(surface) = support {
+                        if report_landing {
+                            let mut contact = surface.touchdown(position, dims, v, end, remaining);
+                            contact.fraction = fraction + (1. - fraction) * contact.fraction;
+                            landing = Some(contact);
+                        }
+                        floor = Some(surface);
+                        grounded = true;
+                        p[1] = surface.height + dims.root_half[1] + dims.leg;
+                        if !forced {
+                            self.set_state(LANDED);
+                        }
+                    } else {
+                        p[1] -= drop;
+                        v[1] = end;
+                        if !forced {
+                            self.set_state(FREEFALL);
+                        }
+                    }
+                }
             }
         }
         let (resolved, landed_on_body, steep) = resolve_body(world, p, &mut v, dims, params, grounded, scratch, touch);
@@ -987,6 +1019,20 @@ mod tests {
         inp.forced = Some(DEAD);
         run(&world, &mut m, inp, 0.5);
         assert_eq!(m.state, DEAD);
+    }
+
+    #[test]
+    fn predicted_jump_returns_to_hinted_floor_after_ceiling_hit() {
+        let world = CollisionWorld::new(vec![block([0., 5.375, 0.], [8., 0.5, 8.])]);
+        let mut m = Motion::new([0., 3., 0.], [0.; 3], true);
+        let mut inp = input([0.; 3]);
+        inp.floor_hint = Some((0., [0.; 2], 4.));
+        m.jump(120.);
+        m.step(&world, &r15(), &Params::new(16., 1800., 89.), &inp, 1./60., &mut Vec::new());
+        assert!(m.grounded && m.state == LANDED);
+        assert_eq!(m.floor.unwrap().collider, u32::MAX);
+        assert_eq!(m.position[1], 3.);
+        assert_eq!(m.velocity[1], 0.);
     }
 
     #[test]
