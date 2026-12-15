@@ -391,11 +391,14 @@ function M.reader(name,fetch)
             return pages("StandardPages",groups,50,get,cursor)
         end
     end
-    if name=="GetBatchItemDetailsAsync" or name=="GetBatchItemDetails" then
+    if name=="GetBatchItemDetailsAsync" then
         return function(o,ids,kind) return batch(fetch,o,ids,kind) end
     end
     if name=="GetBundlesByAssetIdAsync" then return M.bundleReader(fetch) end
     local method=if name=="SearchAudioAsync" then audioSearch elseif name=="GetAudioMetadataAsync" then metadata else free
     return function(o,...) return method(fetch,o,...) end
 end
+M.GetAssetIdsForPackage=M.GetAssetIdsForPackageAsync
+M.GetAnimations=M.GetAnimationsAsync
+M.CreateHumanoidModelFromUserId=M.CreateHumanoidModelFromUserIdAsync
 return M

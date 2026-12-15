@@ -266,4 +266,5 @@ for name,keys in layouts do
         emit("analytics",event)
     end
 end
+M.PromptLinkSharing=M.PromptLinkSharingAsync
 return M

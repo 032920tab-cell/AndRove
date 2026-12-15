@@ -743,11 +743,14 @@ fn creator_store_host_rows_obey_type_price_and_metadata_identity() {
         local p=Instance.new("AudioSearchParams")
         p.SearchKeyword="rain"
         assert(a:SearchAudioAsync(p):GetCurrentPage()[1].Id==7)
+        assert(a:SearchAudio(p):GetCurrentPage()[1].Id==7)
         local ins=game:GetService("InsertService")
         local models=ins:GetFreeModelsAsync("tree",0)[1].Results
         assert(#models==1 and models[1].AssetId==1)
         assert(#ins:GetFreeDecalsAsync("tree",0)[1].Results==1)
         assert(#ins:GetFreeDecalsAsync("lake",0)[1].Results==0)
+        assert(ins:GetFreeModels("tree",0)[1].Results[1].AssetId==1)
+        assert(ins:GetFreeDecals("tree",0)[1].Results[1].AssetId==4)
     "#);
 }
 
@@ -905,6 +908,7 @@ fn avatar_provider_drives_descriptions_rigs_and_outfit_details() {
         local rig=p:CreateHumanoidModelFromUserIdAsync(4)
         assert(rig.Humanoid.RigType==Enum.HumanoidRigType.R6)
         assert(rig.Humanoid:GetAppliedDescription():GetEmotes().Wave[1]==10)
+        assert(p:CreateHumanoidModelFromUserId(4).Humanoid.RigType==Enum.HumanoidRigType.R6)
         local outfit=p:GetHumanoidDescriptionFromOutfitIdAsync(7)
         local details=game:GetService("AvatarEditorService"):GetOutfitDetailsAsync(7)
         assert(outfit.Shirt==222 and math.abs(outfit.WidthScale-.8)<.001)
@@ -1530,6 +1534,7 @@ fn derived_records_respect_inventory_scope_and_universe() {
             local svc=game:GetService(class)
             local rows=svc:GetAnimationsAsync(p.UserId):GetCurrentPage()
             assert(#rows==2 and rows[1].Id==2 and rows[2].Id==3)
+            assert(svc:GetAnimations(p.UserId):GetCurrentPage()[2].Id==3)
             assert(#svc:GetAnimationsAsync(12):GetCurrentPage()==0)
         end
         local friends=p:GetFriendsInUniverseAsync()
@@ -1543,6 +1548,7 @@ fn derived_records_respect_inventory_scope_and_universe() {
         &mut vm,
         r#"
         assert(#game:GetService("AnimationClipProvider"):GetAnimationsAsync(4):GetCurrentPage()==0)
+        assert(#game:GetService("KeyframeSequenceProvider"):GetAnimations(4):GetCurrentPage()==0)
         local a=game:GetService("AvatarEditorService")
         assert(not pcall(a.GetFavoriteAsync,a,2,Enum.AvatarItemType.Asset))
     "#,
@@ -1590,6 +1596,9 @@ fn avatar_provider_controls_conformance_clothing_and_rig_collision() {
         assert(fixed.Head==14 and fixed.Face==0 and d.Head==12 and d.Face==13)
         local clothed=a:CheckApplyDefaultClothingAsync(d)
         assert(clothed.Shirt==41 and clothed.Pants==42 and d.Shirt==0)
+        assert(a:GetAvatarRules().Scales.Height.Max==.85)
+        assert(a:ConformToAvatarRules(d).HatAccessory=="21")
+        assert(a:CheckApplyDefaultClothing(d).Pants==42)
         local rig=game.Players:CreateHumanoidModelFromDescriptionAsync(Instance.new("HumanoidDescription"),Enum.HumanoidRigType.R15)
         rig.Humanoid:ApplyAvatarRulesAsync(nil)
         assert(rig.Humanoid.UsesAvatarCollider and rig.CollisionPart.Size==Vector3.new(2,4,2))
@@ -1715,6 +1724,7 @@ fn lookup_and_patch_are_session_local_and_preserve_consent() {
         local inv,items=pcall(a.GetInventoryAsync,a,{Enum.AvatarAssetType.Hat})
         local badges=game:GetService("BadgeService"):GetUserBadgesAsync(p.UserId,{3})
         local ids=game:GetService("AssetService"):GetAssetIdsForPackageAsync(17)
+        assert(game:GetService("AssetService"):GetAssetIdsForPackage(17)[1]==101)
         local region=game:GetService("LocalizationService"):GetCountryRegionForPlayerAsync(p)
         return region,game:GetService("TextChatService"):CanUserChatAsync(p.UserId),
                inv and items:GetCurrentPage()[1].Id or -1,badges[1].BadgeId,ids[2]

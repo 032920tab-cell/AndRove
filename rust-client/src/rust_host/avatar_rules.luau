@@ -303,4 +303,7 @@ function M.ApplyAvatarRulesAsync(h,config)
     else d:Destroy() end
     collision(h,model,rows.AvatarCollisionRules or {})
 end
+M.GetAvatarRules=M.GetAvatarRulesAsync
+M.ConformToAvatarRules=M.ConformToAvatarRulesAsync
+M.CheckApplyDefaultClothing=M.CheckApplyDefaultClothingAsync
 return M

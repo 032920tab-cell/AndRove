@@ -305,10 +305,17 @@ fn driver(lua: &Lua, ctx: &WorldRef, class: &'static str, name: &'static str, st
     let poll_fn = lua.create_function(|lua, token: f64| poll(lua, token as u64))?;
     let factory: Function = lua.load(DRIVER).eval()?;
     let function: Function = factory.call((name, start, poll_fn))?;
-    let function = if matches!(name, "GetBatchItemDetails" | "GetBatchItemDetailsAsync" | "GetBundlesByAssetIdAsync" | "SearchAudioAsync"
+    let reader = match name {
+        "GetBatchItemDetails" => "GetBatchItemDetailsAsync",
+        "GetFreeDecals" => "GetFreeDecalsAsync",
+        "GetFreeModels" => "GetFreeModelsAsync",
+        "SearchAudio" => "SearchAudioAsync",
+        _ => name,
+    };
+    let function = if matches!(reader, "GetBatchItemDetailsAsync" | "GetBundlesByAssetIdAsync" | "SearchAudioAsync"
         | "GetAudioMetadataAsync" | "GetFreeDecalsAsync" | "GetFreeModelsAsync"
         | "GetAlliesAsync" | "GetEnemiesAsync") {
-        super::engine_methods::catalog_reader(lua, ctx, name, function)?
+        super::engine_methods::catalog_reader(lua, ctx, reader, function)?
     } else {
         function
     };
@@ -709,9 +716,12 @@ const METHODS: &[(&str, &str, Starter)] = &[
     ("GroupService", "GetAlliesAsync", catalog_queries::allies),
     ("GroupService", "GetEnemiesAsync", catalog_queries::enemies),
     ("AssetService", "GetBundleDetailsAsync", catalog_queries::bundle),
+    ("AssetService", "SearchAudio", store_queries::audio),
     ("AssetService", "SearchAudioAsync", store_queries::audio),
     ("AssetService", "GetAudioMetadataAsync", store_queries::metadata),
+    ("InsertService", "GetFreeDecals", store_queries::decals),
     ("InsertService", "GetFreeDecalsAsync", store_queries::decals),
+    ("InsertService", "GetFreeModels", store_queries::models),
     ("InsertService", "GetFreeModelsAsync", store_queries::models),
     ("AvatarEditorService", "GetBundlesByAssetIdAsync", catalog_queries::bundles_by_asset),
     ("AvatarEditorService", "GetRecommendedBundlesAsync", catalog_queries::recommendations),

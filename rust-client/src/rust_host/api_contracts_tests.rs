@@ -126,6 +126,8 @@ fn notifications_and_offline_consent_have_terminal_events() -> Result<()> {
         s:PromptPhoneBook(me,"test")
         local accepted,why=s:PromptLinkSharingAsync(me,{})
         assert(accepted==false and #why>0)
+        local shared,reason=s:PromptLinkSharing(me,{})
+        assert(shared==false and #reason>0)
         assert(game:GetService("TeleportService"):PromptExperienceDetailsAsync(me,7)==Enum.PromptExperienceDetailsResult.PromptClosed)
         local group=game:GetService("GroupService")
         assert(group:PromptJoinAsync(9)==Enum.GroupMembershipStatus.AlreadyMember)

@@ -312,8 +312,8 @@ pub(super) fn install(ctx: &WorldRef) {
         "Rove.Catalog",
         include_str!("catalog.luau"),
         &[
-            ("AnimationClipProvider", &["GetAnimationsAsync"]),
-            ("KeyframeSequenceProvider", &["GetAnimationsAsync"]),
+            ("AnimationClipProvider", &["GetAnimations", "GetAnimationsAsync"]),
+            ("KeyframeSequenceProvider", &["GetAnimations", "GetAnimationsAsync"]),
         ],
     );
     world::register_class_keyed_getter(ctx, "Humanoid", "ApplyAvatarRulesAsync", avatar_rules);
@@ -324,8 +324,11 @@ pub(super) fn install(ctx: &WorldRef) {
         &[(
             "AvatarEditorService",
             &[
+                "GetAvatarRules",
                 "GetAvatarRulesAsync",
+                "ConformToAvatarRules",
                 "ConformToAvatarRulesAsync",
+                "CheckApplyDefaultClothing",
                 "CheckApplyDefaultClothingAsync",
             ],
         )],
@@ -374,9 +377,10 @@ pub(super) fn install(ctx: &WorldRef) {
                     "GetOutfits",
                 ],
             ),
-            ("AssetService", &["GetAssetIdsForPackageAsync"]),
+            ("AssetService", &["GetAssetIdsForPackage", "GetAssetIdsForPackageAsync"]),
         ],
     );
+    world::register_class_keyed_getter(ctx, "Players", "CreateHumanoidModelFromUserId", catalog);
     world::register_class_keyed_getter(
         ctx,
         "Players",
@@ -468,6 +472,7 @@ pub(super) fn install(ctx: &WorldRef) {
                 "SocialService",
                 &[
                     "PromptFeedbackSubmissionAsync",
+                    "PromptLinkSharing",
                     "PromptLinkSharingAsync",
                     "PromptPhoneBook",
                     "PromptRsvpToEventAsync",
