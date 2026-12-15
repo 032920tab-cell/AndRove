@@ -3979,7 +3979,7 @@ fn run_simulation(
         }
         // Include gravity and other external forces in the pivot and winch
         // solves so a motor holding its target can react in this substep.
-        chains.solve(&mech_constraints, &mut assemblies, joint_loads, h, true);
+        chains.solve(&mech_constraints, &mut assemblies, joint_loads, h, true, &pivots);
         for (index, mc) in mech_constraints.iter().enumerate() {
             if matches!(mc.kind, ConstraintKind::Rope { winch: Some(_), .. }) && chains.solved(index) {
                 continue;
@@ -4073,7 +4073,7 @@ fn run_simulation(
                 Some(colliders),
             );
         }
-        chains.solve(&mech_constraints, &mut assemblies, joint_loads, h, false);
+        chains.solve(&mech_constraints, &mut assemblies, joint_loads, h, false, &pivots);
         for (index, mc) in mech_constraints.iter().enumerate() {
             // Linked stops still get non-bouncing geometric cleanup below.
             if chains.solved(index) { continue; }

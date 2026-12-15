@@ -393,7 +393,7 @@ fn solve_branch(
     false
 }
 
-fn bounds(mc: &MechanicalConstraintSpec) -> Option<(f64, f64)> {
+pub(super) fn bounds(mc: &MechanicalConstraintSpec) -> Option<(f64, f64)> {
     match mc.kind {
         // Cone limits constrain transverse motion, not axial support.
         // The linked settling pass projects both cones after this solve.
@@ -411,7 +411,7 @@ fn bounds(mc: &MechanicalConstraintSpec) -> Option<(f64, f64)> {
 
 // Orient the axis into the forbidden region. A positive reaction then
 // pulls at a maximum and pushes at a minimum. Locked stops allow both.
-fn stop(mc: &MechanicalConstraintSpec, distance: f64) -> Option<(f64, f64, bool)> {
+pub(super) fn stop(mc: &MechanicalConstraintSpec, distance: f64) -> Option<(f64, f64, bool)> {
     let (lo, hi) = bounds(mc)?;
     if lo == hi {
         Some((hi, 1., false))
@@ -575,12 +575,18 @@ impl Chains {
         readings: &mut loads::Readings,
         h: f64,
         drive: bool,
+        pivots: &pivots::System,
     ) {
         if drive && !self.drives {
             return;
         }
         self.solved.fill(false);
         for group in &self.branches {
+            // The pivot network owns the entire connected component for
+            // geometric projection. Keep the earlier winch drive pass intact.
+            if !drive && pivots.deferred(group[0]) {
+                continue;
+            }
             self.selected.clear();
             for &i in group {
                 let mc = &joints[i];
@@ -611,6 +617,9 @@ impl Chains {
             }
         }
         for chain in &self.paths {
+            if !drive && pivots.deferred(chain[0]) {
+                continue;
+            }
             // A slack link cuts the system in two. Keep solving both taut
             // spans instead of reverting the entire chain to iteration.
             let mut path = chain.as_slice();

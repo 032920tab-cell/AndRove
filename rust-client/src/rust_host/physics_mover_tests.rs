@@ -720,6 +720,43 @@ fn socket_follows_unstepped_attachment_velocity_without_moving_its_owner() {
 }
 
 #[test]
+fn mixed_socket_and_distance_links_transfer_load_until_a_rope_releases() {
+    run(r#"
+        workspace.Gravity = 60
+        p.Anchored = true
+        local parts,links,points = {},{},{[0]=a}
+        local y = 50
+        for i=1,12 do
+            local q,b = body(0)
+            if i%2==0 then y -= 3 end
+            q.Position = v(0,y,0)
+            if i==12 then q.CustomPhysicalProperties = PhysicalProperties.new(30,0,0) end
+            parts[i],points[i] = q,b
+        end
+        for _,i in {7,2,5,8,12,1,3,10,9,4,11,6} do
+            local j = Instance.new(if i%2==1 then "BallSocketConstraint" elseif i%4==0 then "RodConstraint" else "RopeConstraint",workspace)
+            if i%2==0 then j.Length=3 end
+            j.Attachment0,j.Attachment1 = points[i-1],points[i]
+            if i%2==0 then j.Attachment0,j.Attachment1 = points[i],points[i-1] end
+            links[i] = j
+        end
+        step()
+        local load = 0
+        for i=12,1,-1 do
+            load += parts[i].AssemblyMass*60
+            near(parts[i].AssemblyLinearVelocity,Vector3.zero,"velocity "..i)
+            near(parts[i].Position,v(0,50-3*math.floor(i/2),0),"pose "..i)
+            near(links[i]:GetDebugAppliedForce(i%2),v(0,load,0),"load "..i)
+        end
+        links[6].Length = 4
+        step()
+        near(links[6]:GetDebugAppliedForce(0),Vector3.zero,"slack")
+        near(parts[5].AssemblyLinearVelocity,Vector3.zero,"supported")
+        near(parts[12].AssemblyLinearVelocity,v(0,-1,0),"released")
+    "#);
+}
+
+#[test]
 fn redundant_pivots_share_reactions_independently_of_link_order() {
     run(r#"
         workspace.Gravity = 60

@@ -52,12 +52,7 @@ impl System {
         count: usize,
     ) -> Self {
         let mut result = Self::default();
-        if linked
-            .iter()
-            .filter(|&&i| pivot(&joints[i]))
-            .nth(1)
-            .is_none()
-        {
+        if !linked.iter().any(|&i| pivot(&joints[i])) {
             return result;
         }
         let mut adjacent = vec![[None; 2]; count];
@@ -74,7 +69,15 @@ impl System {
             }
         }
         let mut seen = vec![false; joints.len()];
-        if degree.iter().any(|&n| n > 2) {
+        if degree.iter().any(|&n| n > 2)
+            || linked.iter().any(|&i| {
+                chain::bounds(&joints[i]).is_some()
+                    && ends(&joints[i], false)
+                        .iter()
+                        .filter_map(|e| e.body())
+                        .any(|id| degree[id] > 0)
+            })
+        {
             result.network.collect(joints, linked, &degree, &mut seen);
         }
         // Walk endpoints first. Unvisited degree-two components are cycles,
@@ -165,7 +168,11 @@ impl System {
                 for &i in group {
                     let mc = &joints[i];
                     loads::solve(readings.get_mut(i).map(|r| &mut r.1), mc, bodies, h, |b| {
-                        physics_socket::pin(mc, b)
+                        if pivot(mc) {
+                            physics_socket::pin(mc, b);
+                        } else {
+                            project_mechanical_constraint(mc, b);
+                        }
                     });
                 }
             }
@@ -243,6 +250,9 @@ struct Network {
 }
 
 struct Trial {
+    axis: Option<V>,
+    unilateral: bool,
+    gap: V,
     arms: [V; 2],
     speed: V,
     residual: V,
@@ -262,14 +272,14 @@ impl Network {
     ) {
         let mut incident = vec![Vec::new(); degree.len()];
         for &i in linked {
-            if pivot(&joints[i]) {
+            if pivot(&joints[i]) || chain::bounds(&joints[i]).is_some() {
                 for b in ends(&joints[i], false).iter().filter_map(|ep| ep.body()) {
                     incident[b].push(i);
                 }
             }
         }
         for (id, &n) in degree.iter().enumerate() {
-            if n < 3 || incident[id].is_empty() {
+            if n == 0 || incident[id].is_empty() || (n < 3 && incident[id].len() == n) {
                 continue;
             }
             let mut stack = vec![id];
@@ -305,10 +315,40 @@ fn balance(
             ep.body()
                 .map_or([0.; 3], |id| sub3(point, bodies[id].center()))
         };
+        let mut gap = sub3(q, p);
+        let mut speed = sub3(u, v);
+        let mut axis = None;
+        let mut unilateral = false;
+        if !pivot(&joints[i]) {
+            let d = len3(gap);
+            if let Some((target, sign, limited)) = chain::stop(&joints[i], d) {
+                if d < 1e-9 {
+                    return false;
+                }
+                let n = scale3(gap, sign / d);
+                axis = Some(n);
+                unilateral = limited;
+                gap = scale3(n, sign * (d - target));
+                let mut rate = dot3(speed, n);
+                if let ConstraintKind::Rope { restitution, .. } = joints[i].kind {
+                    if rate > BOUNCE_VELOCITY_THRESHOLD {
+                        rate *= 1. + restitution;
+                    }
+                }
+                speed = scale3(n, rate);
+            } else {
+                axis = Some([0.; 3]);
+                gap = [0.; 3];
+                speed = [0.; 3];
+            }
+        }
         work.push(Trial {
+            gap,
+            axis,
+            unilateral,
             arms: [arm(a, p), arm(b, q)],
-            residual: sub3(q, p),
-            speed: sub3(u, v),
+            residual: gap,
+            speed,
             direction: [0.; 3],
             product: [0.; 3],
             shift: [0.; 3],
@@ -318,78 +358,105 @@ fn balance(
     // Linear position correction and full velocity response are independent.
     // Each pass starts from zero and commits only after both converge.
     for velocity in [false, true] {
-        let mut norm = 0.;
-        for row in work.iter_mut() {
-            if velocity {
-                row.residual = row.speed;
+        let mut budget = (group.len() * 6 + 8).min(128);
+        loop {
+            let mut norm = 0.;
+            for row in work.iter_mut() {
+                row.residual = if velocity {
+                    row.impulse = [0.; 3];
+                    row.speed
+                } else {
+                    row.shift = [0.; 3];
+                    row.gap
+                };
+                row.direction = row.residual;
+                norm += dot3(row.residual, row.residual);
             }
-            row.direction = row.residual;
-            norm += dot3(row.residual, row.residual);
-        }
-        let tolerance = (norm * 1e-24).max(1e-26);
-        for _ in 0..(group.len() * 6 + 8).min(128) {
-            if norm <= tolerance {
-                break;
-            }
-            for &i in group {
-                for id in ends(&joints[i], false).iter().filter_map(|ep| ep.body()) {
-                    motion[id] = [[0.; 3]; 2];
+            let tolerance = (norm * 1e-24).max(1e-26);
+            while budget > 0 {
+                if norm <= tolerance {
+                    break;
                 }
-            }
-            for (&i, row) in group.iter().zip(work.iter()) {
-                for ((ep, arm), sign) in ends(&joints[i], false)
-                    .into_iter()
-                    .zip(row.arms)
-                    .zip([1., -1.])
-                {
-                    let Some(id) = ep.body() else { continue };
-                    let body = &bodies[id];
-                    let [v, w] = &mut motion[id];
-                    *v = add3(*v, scale3(row.direction, sign / body.mass));
-                    if velocity && arm != [0.; 3] {
-                        *w = add3(*w, scale3(body.spin(cross3(arm, row.direction)), sign));
+                budget -= 1;
+                for &i in group {
+                    for id in ends(&joints[i], false).iter().filter_map(|ep| ep.body()) {
+                        motion[id] = [[0.; 3]; 2];
                     }
                 }
-            }
-            let mut curvature = 0.;
-            for (&i, row) in group.iter().zip(work.iter_mut()) {
-                row.product = [0.; 3];
-                for ((ep, arm), sign) in ends(&joints[i], false)
-                    .into_iter()
-                    .zip(row.arms)
-                    .zip([1., -1.])
-                {
-                    let Some(id) = ep.body() else { continue };
-                    let [v, w] = motion[id];
-                    row.product = add3(row.product, scale3(add3(v, cross3(w, arm)), sign));
+                for (&i, row) in group.iter().zip(work.iter()) {
+                    for ((ep, arm), sign) in ends(&joints[i], false)
+                        .into_iter()
+                        .zip(row.arms)
+                        .zip([1., -1.])
+                    {
+                        let Some(id) = ep.body() else { continue };
+                        let body = &bodies[id];
+                        let [v, w] = &mut motion[id];
+                        *v = add3(*v, scale3(row.direction, sign / body.mass));
+                        if velocity && arm != [0.; 3] {
+                            *w = add3(*w, scale3(body.spin(cross3(arm, row.direction)), sign));
+                        }
+                    }
                 }
-                curvature += dot3(row.product, row.direction);
+                let mut curvature = 0.;
+                for (&i, row) in group.iter().zip(work.iter_mut()) {
+                    row.product = [0.; 3];
+                    for ((ep, arm), sign) in ends(&joints[i], false)
+                        .into_iter()
+                        .zip(row.arms)
+                        .zip([1., -1.])
+                    {
+                        let Some(id) = ep.body() else { continue };
+                        let [v, w] = motion[id];
+                        row.product = add3(row.product, scale3(add3(v, cross3(w, arm)), sign));
+                    }
+                    if let Some(n) = row.axis {
+                        row.product = scale3(n, dot3(n, row.product));
+                    }
+                    curvature += dot3(row.product, row.direction);
+                }
+                if curvature <= 0. || !curvature.is_finite() {
+                    return false;
+                }
+                let step = norm / curvature;
+                let mut next = 0.;
+                for row in work.iter_mut() {
+                    let x = if velocity {
+                        &mut row.impulse
+                    } else {
+                        &mut row.shift
+                    };
+                    *x = add3(*x, scale3(row.direction, step));
+                    row.residual = sub3(row.residual, scale3(row.product, step));
+                    next += dot3(row.residual, row.residual);
+                }
+                if !next.is_finite() {
+                    return false;
+                }
+                for row in work.iter_mut() {
+                    row.direction = add3(row.residual, scale3(row.direction, next / norm));
+                }
+                norm = next;
             }
-            if curvature <= 0. || !curvature.is_finite() {
+            if norm > tolerance {
                 return false;
             }
-            let step = norm / curvature;
-            let mut next = 0.;
-            for row in work.iter_mut() {
-                let x = if velocity {
-                    &mut row.impulse
-                } else {
-                    &mut row.shift
-                };
-                *x = add3(*x, scale3(row.direction, step));
-                row.residual = sub3(row.residual, scale3(row.product, step));
-                next += dot3(row.residual, row.residual);
+            // Release a one-sided stop instead of letting a rope push or a
+            // spring pull at its minimum. Rebalance the remaining rows.
+            let mut released = false;
+            for row in work.iter_mut().filter(|r| r.unilateral) {
+                let reaction = if velocity { row.impulse } else { row.shift };
+                if dot3(reaction, row.axis.unwrap()) < -1e-11 {
+                    row.axis = Some([0.; 3]);
+                    row.gap = [0.; 3];
+                    row.speed = [0.; 3];
+                    row.unilateral = false;
+                    released = true;
+                }
             }
-            if !next.is_finite() {
-                return false;
+            if !released {
+                break;
             }
-            for row in work.iter_mut() {
-                row.direction = add3(row.residual, scale3(row.direction, next / norm));
-            }
-            norm = next;
-        }
-        if norm > tolerance {
-            return false;
         }
     }
     true
