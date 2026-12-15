@@ -108,8 +108,9 @@ pub trait Provider: 'static {
     /// also supply marketplace details when productInfo is absent.
     /// Bundle Items or BundledItems accept public records or asset IDs.
     /// Missing asset names use items or typed productInfo.Asset metadata.
-    /// `bundlesByAsset` returns
-    /// bundle IDs or rows for an asset ID. `recommendedBundles` takes a
+    /// `bundlesByAsset` returns bundle IDs or rows for an asset ID.
+    /// For chunked lists use `bundlesByAssetPages` keyed by decimal
+    /// asset ID and cursor. `recommendedBundles` takes a
     /// bundle ID; `recommendedAssets` takes a type name and context ID
     /// ("0" for defaults). Both accept arrays of public rows or numeric
     /// references into the matching detail topic, or the data wrapper
@@ -216,6 +217,7 @@ pub(super) fn lookup(
         | "audioMetadata"
         | "bundles"
         | "bundlesByAsset"
+        | "bundlesByAssetPages"
         | "recommendedBundles"
         | "recommendedAssets"
         | "recommendedBundlePages"

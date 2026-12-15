@@ -208,7 +208,11 @@ fn append_rows(
             }
             continue;
         };
-        if !(1..=9_007_199_254_740_991).contains(&id) || seen.contains(&(kind, id)) {
+        if !(1..=9_007_199_254_740_991).contains(&id)
+            || seen.contains(&(kind, id))
+            || !product_info::catalog_fields_match(source, kind, id)
+            || (asset_rec && nested.is_some_and(|v| !product_info::catalog_fields_match(v, kind, id)))
+        {
             continue;
         }
         let reference = source.is_number()
@@ -229,7 +233,9 @@ fn append_rows(
                 host.as_ref()
             };
             if let Some(detail) = detail {
-                if identity(detail) != Some(id) || kind_of(detail).is_some_and(|v| v != kind) {
+                if !product_info::matches_catalog_item(detail, kind, id)
+                    || kind_of(detail).is_some_and(|v| v != kind)
+                {
                     continue;
                 }
                 row = detail;
@@ -559,7 +565,7 @@ pub(super) fn bundles_by_asset(
             client_data::lookup(lua, "bundlesByAsset", Some(&n.to_string()), None)
         };
         if let Some(input) = input {
-            let records = bundles::page(lua, ctx, &input)?;
+            let records = bundles::page(lua, ctx, &input, n)?;
             return Ok(Start::Ready(values(vec![Value::Table(records)])));
         }
     }

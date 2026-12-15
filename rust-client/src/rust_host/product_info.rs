@@ -127,16 +127,25 @@ pub(in crate::rust_host) fn metadata<T>(
 }
 
 pub(in crate::rust_host) fn matches_catalog_item(row: &Json, kind: &str, id: i64) -> bool {
+    row.get("Id").or_else(|| row.get("id")).and_then(Json::as_i64) == Some(id)
+        && catalog_fields_match(row, kind, id)
+}
+
+// Inline list entries may carry only an AssetId or a nested Item.
+pub(in crate::rust_host) fn catalog_fields_match(row: &Json, kind: &str, id: i64) -> bool {
     let (target, alias) = if kind == "Asset" {
         ("AssetId", "assetId")
     } else {
         ("BundleId", "bundleId")
     };
-    row.get("Id").or_else(|| row.get("id")).and_then(Json::as_i64) == Some(id)
-        && ["Id", "id", "TargetId", "targetId", target, alias]
-            .iter()
-            .all(|key| row.get(*key).is_none_or(|v| v.as_i64() == Some(id)))
-        && ["ItemType", "itemType", "InfoType", "infoType"]
+    let item_type = if kind == "Asset" { 1 } else { 2 };
+    ["Id", "id", "TargetId", "targetId", target, alias]
+        .iter()
+        .all(|key| row.get(*key).is_none_or(|v| v.as_i64() == Some(id)))
+        && ["ItemType", "itemType"].iter().all(|key| {
+            row.get(*key).is_none_or(|v| v == kind || v.as_i64() == Some(item_type))
+        })
+        && ["InfoType", "infoType"]
             .iter()
             .all(|key| row.get(*key).is_none_or(|v| v == kind))
 }

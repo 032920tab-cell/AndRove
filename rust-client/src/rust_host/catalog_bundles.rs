@@ -37,10 +37,7 @@ fn member(lua: &Lua, ctx: Option<&WorldRef>, source: &Json) -> Result<Table> {
         .unwrap_or("Asset");
     let detail = if kind == "Asset" && field(source, "Name", "name").is_null() {
         ctx.and_then(|ctx| record(lua, ctx, "items", id))
-            .filter(|row| {
-                let ty = field(row, "ItemType", "itemType");
-                record_id(row) == Some(id) && (ty.is_null() || ty == "Asset" || ty == 1)
-            })
+            .filter(|row| product_info::matches_catalog_item(row, "Asset", id))
     } else {
         None
     };
@@ -77,8 +74,9 @@ pub(super) fn view(
     id: i64,
     summary: bool,
 ) -> Result<Table> {
-    let kind = field(row, "ItemType", "itemType");
-    if record_id(row) != Some(id) || (!kind.is_null() && kind != "Bundle" && kind != 2) {
+    if !(1..=9_007_199_254_740_991).contains(&id)
+        || !product_info::matches_catalog_item(row, "Bundle", id)
+    {
         return Err(err("Unexpected bundle record"));
     }
     let out = lua.create_table()?;
@@ -154,21 +152,27 @@ pub(super) fn view(
     Ok(out)
 }
 
-pub(super) fn page(lua: &Lua, ctx: &WorldRef, input: &Json) -> Result<Table> {
-    let rows = input
-        .as_array()
-        .filter(|rows| rows.len() <= 10000)
-        .ok_or_else(|| err("Invalid bundle list"))?;
+pub(super) fn page(lua: &Lua, ctx: &WorldRef, input: &Json, asset: i64) -> Result<Table> {
     let out = lua.create_table()?;
-    for row in rows {
-        let Some(id) = record_id(row) else { continue };
-        if row.is_number() {
-            if let Some(detail) = record(lua, ctx, "bundles", id).filter(|v| !v.is_null()) {
-                out.raw_push(view(lua, Some(ctx), &detail, id, true)?)?;
+    let mut seen = std::collections::HashSet::new();
+    visit_scoped_catalog(lua, ctx, input, "bundlesByAssetPages", Some(&asset.to_string()), |rows| {
+        for row in rows {
+            let Some(id) = record_id(row) else { continue };
+            if seen.contains(&id) {
+                continue;
             }
-        } else {
+            let detail;
+            let row = if row.is_number() {
+                detail = record(lua, ctx, "bundles", id);
+                let Some(v) = detail.as_ref().filter(|v| !v.is_null()) else { continue };
+                v
+            } else {
+                row
+            };
             out.raw_push(view(lua, Some(ctx), row, id, true)?)?;
+            seen.insert(id);
         }
-    }
+        Ok(true)
+    })?;
     Ok(out)
 }

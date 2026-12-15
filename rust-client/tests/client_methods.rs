@@ -1174,6 +1174,37 @@ fn creator_store_host_rows_obey_type_price_and_metadata_identity() {
 }
 
 #[test]
+fn bundle_membership_pages_and_search_check_all_identity_fields() {
+    let mut initial=snapshot();
+    initial["client_api"]=json!({
+        "items":{"7":{"Id":7,"assetId":8,"Name":"Wrong"}},
+        "bundles":{
+            "3":{"Id":3,"itemType":2,"Name":"Set","Items":[7]},
+            "4":{"Id":4,"bundleId":5,"Name":"Bad"}
+        },
+        "avatarCatalog":[7,{"Id":4,"ItemType":"Bundle"},
+            {"Id":8,"id":9,"Name":"Conflict"},{"id":3,"itemType":2}],
+        "recommendedAssets":{"Hat":{"0":[7,{"Id":9,"TargetId":8,"Name":"Bad"}]}},
+        "bundlesByAsset":{"7":{"data":[3],"nextPageCursor":"more"}},
+        "bundlesByAssetPages":{"7":{"more":{"data":[3,{"Id":6,"Name":"Second"}]}}}
+    });
+    let mut vm=Runtime::new(initial,32).unwrap();
+    run(&mut vm,r#"
+        local a=game:GetService("AvatarEditorService")
+        local results=a:SearchCatalog():GetCurrentPage()
+        assert(#results==1 and results[1].Name=="Set")
+        assert(#a:GetRecommendedAssets(Enum.AvatarAssetType.Hat)==0)
+        local svc=game:GetService("AssetService")
+        assert(not pcall(svc.GetBundleDetailsAsync,svc,4))
+        assert(svc:GetBundleDetailsAsync(3).Items[1].Name==nil)
+        local p=a:GetBundlesByAssetIdAsync(7)
+        local rows=p:GetCurrentPage()
+        assert(p.IsFinished and #rows==2 and rows[1].Name=="Set" and rows[2].Id==6)
+        assert(rows[1].BundledItems[1].Name==nil)
+    "#);
+}
+
+#[test]
 fn bundle_details_and_pages_resolve_public_host_members_by_kind() {
     let mut vm=Runtime::new(snapshot(),32).unwrap();
     vm.patch_client_data(json!({"items":null})).unwrap();
