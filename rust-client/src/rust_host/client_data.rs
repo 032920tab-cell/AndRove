@@ -112,7 +112,10 @@ pub trait Provider: 'static {
     /// bundle IDs or rows for an asset ID. `recommendedBundles` takes a
     /// bundle ID; `recommendedAssets` takes a type name and context ID
     /// ("0" for defaults). Both accept arrays of public rows or numeric
-    /// references into the matching detail topic. `avatarCatalog` accepts
+    /// references into the matching detail topic, or the data wrapper
+    /// below. For `recommendedAssetPages` use "Type:context" (e.g.
+    /// "Hat:0") and cursor as key and subkey; `recommendedBundlePages`
+    /// uses the decimal bundle ID and cursor. `avatarCatalog` accepts
     /// public rows, numeric asset IDs, or {Id, ItemType} references into
     /// `items` or `bundles`. It can also return {data, nextPageCursor}
     /// with `avatarCatalogPages` keyed by cursor. Global sorting and
@@ -215,6 +218,8 @@ pub(super) fn lookup(
         | "bundlesByAsset"
         | "recommendedBundles"
         | "recommendedAssets"
+        | "recommendedBundlePages"
+        | "recommendedAssetPages"
         | "headShapes"
         | "badges"
         | "badgeInfo"

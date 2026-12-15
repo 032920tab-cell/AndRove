@@ -271,6 +271,17 @@ pub(super) fn visit_catalog(
     ctx: &WorldRef,
     first: &Json,
     topic: &str,
+    visit: impl FnMut(&[Json]) -> Result<bool>,
+) -> Result<()> {
+    visit_scoped_catalog(lua, ctx, first, topic, None, visit)
+}
+
+fn visit_scoped_catalog(
+    lua: &Lua,
+    ctx: &WorldRef,
+    first: &Json,
+    topic: &str,
+    scope: Option<&str>,
     mut visit: impl FnMut(&[Json]) -> Result<bool>,
 ) -> Result<()> {
     let world = ctx.borrow();
@@ -301,9 +312,15 @@ pub(super) fn visit_catalog(
             return Err(err("Invalid catalog continuation"));
         }
         page = if let Some(records) = pages {
-            records.get(cursor)
+            match scope {
+                Some(key) => records.get(key).and_then(|pages| pages.get(cursor)),
+                None => records.get(cursor),
+            }
         } else {
-            fetched = client_data::lookup(lua, topic, Some(cursor), None);
+            fetched = match scope {
+                Some(key) => client_data::lookup(lua, topic, Some(key), Some(cursor)),
+                None => client_data::lookup(lua, topic, Some(cursor), None),
+            };
             fetched.as_ref()
         }
         .ok_or_else(|| err("Catalog continuation unavailable"))?;
@@ -327,15 +344,28 @@ fn host_item(lua: &Lua, key: &str, n: i64) -> Result<Option<Value>> {
 fn recommendations_ready(
     lua: &Lua,
     ctx: &WorldRef,
-    kind: &'static str,
-    rows: Json,
+    asset_type: Option<&str>,
+    context: &str,
+    rows: &Json,
 ) -> Result<Start> {
-    Ok(Start::Ready(values(vec![local_list(
-        lua,
-        ctx,
-        &rows,
-        Some(kind),
-    )?])))
+    let kind = if asset_type.is_some() { "Asset" } else { "Bundle" };
+    if rows.is_array() {
+        return Ok(Start::Ready(values(vec![local_list(lua, ctx, rows, Some(kind))?])));
+    }
+    let key;
+    let (topic, scope) = if let Some(name) = asset_type {
+        key = format!("{name}:{context}");
+        ("recommendedAssetPages", key.as_str())
+    } else {
+        ("recommendedBundlePages", context)
+    };
+    let mut seen = std::collections::HashSet::new();
+    let out = lua.create_table()?;
+    visit_scoped_catalog(lua, ctx, rows, topic, Some(scope), |chunk| {
+        append_rows(lua, ctx, chunk, Some(kind), &out, &mut seen)?;
+        Ok(true)
+    })?;
+    Ok(Start::Ready(values(vec![Value::Table(out)])))
 }
 
 fn check(v: &Json, n: i64) -> Result<()> {
@@ -379,16 +409,12 @@ pub(super) fn recommendations(
     if !(0..=9_007_199_254_740_991).contains(&n) {
         return Err(err("Invalid bundle id"));
     }
-    if has_topic(ctx, "recommendedBundles") {
-        return recommendations_ready(
-            lua,
-            ctx,
-            "Bundle",
-            session(ctx, "recommendedBundles", n).unwrap_or(json!([])),
-        );
+    let key = n.to_string();
+    if let Some(data) = ctx.borrow().snapshot["client_api"].get("recommendedBundles") {
+        return recommendations_ready(lua, ctx, None, &key, data.get(&key).unwrap_or(&json!([])));
     }
-    if let Some(rows) = client_data::lookup(lua, "recommendedBundles", Some(&n.to_string()), None) {
-        return recommendations_ready(lua, ctx, "Bundle", rows);
+    if let Some(rows) = client_data::lookup(lua, "recommendedBundles", Some(&key), None) {
+        return recommendations_ready(lua, ctx, None, &key, &rows);
     }
     Ok(Start::Fetch(
         Request::Get(format!(
@@ -641,27 +667,20 @@ pub(super) fn asset_recommendations(
     if !(0..=9_007_199_254_740_991).contains(&n) {
         return Err(err("Invalid context asset id"));
     }
-    if let Some(data) = ctx
-        .borrow()
-        .snapshot
-        .get("client_api")
-        .and_then(|v| v.get("recommendedAssets"))
-    {
+    let key = n.to_string();
+    // Continuations belong to the selected list, including a default
+    // list selected when no exact context exists.
+    if let Some(data) = ctx.borrow().snapshot["client_api"].get("recommendedAssets") {
         let items = &data[name];
-        return recommendations_ready(
-            lua,
-            ctx,
-            "Asset",
-            items
-                .get(n.to_string())
-                .or_else(|| items.get("0"))
-                .cloned()
-                .unwrap_or_else(|| json!([])),
-        );
+        if let Some(rows) = items.get(&key) {
+            return recommendations_ready(lua, ctx, Some(name), &key, rows);
+        }
+        return recommendations_ready(lua, ctx, Some(name), "0", items.get("0").unwrap_or(&json!([])));
     }
-    let lookup = |key: &str| client_data::lookup(lua, "recommendedAssets", Some(name), Some(key));
-    if let Some(rows) = lookup(&n.to_string()).or_else(|| if n == 0 { None } else { lookup("0") }) {
-        return recommendations_ready(lua, ctx, "Asset", rows);
+    for context in [key.as_str(), "0"].into_iter().take(if n == 0 { 1 } else { 2 }) {
+        if let Some(rows) = client_data::lookup(lua, "recommendedAssets", Some(name), Some(context)) {
+            return recommendations_ready(lua, ctx, Some(name), context, &rows);
+        }
     }
     let url=format!("https://catalog.roblox.com/v2/recommendations/assets?assetTypeId={ty}&assetId={n}&numItems=10&details=true");
     Ok(Start::Fetch(

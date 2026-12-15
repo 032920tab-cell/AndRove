@@ -570,6 +570,41 @@ fn catalog_id_lists_resolve_by_kind_without_crossing_snapshot_topics() {
 }
 
 #[test]
+fn recommendation_chunks_follow_the_selected_context_and_deduplicate() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    let first = json!({"data":[{"Id":10,"Name":"First"}],"nextPageCursor":"same"});
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "recommendedAssets":{"Hat":{"0":first,"2":first},"Shirt":{"2":first}},
+        "recommendedAssetPages":{
+            "Hat:0":{"same":{"data":[{"Id":11,"Name":"Default"}]}},
+            "Hat:2":{"same":{"data":[{"Id":10,"Name":"Duplicate"},
+                {"Id":20,"Name":"Wrong","ItemType":"Bundle"},{"Id":12,"Name":"Hat","Owned":true}]}},
+            "Shirt:2":{"same":{"data":[{"Id":13,"Name":"Shirt"}]}}
+        },
+        "recommendedBundles":{"2":first},
+        "recommendedBundlePages":{"2":{"same":{"data":[{"Id":14,"Name":"Set"}]}}}
+    }))))).unwrap();
+    run(&mut vm,r#"
+        local a=game:GetService("AvatarEditorService")
+        local hats=a:GetRecommendedAssetsAsync(Enum.AvatarAssetType.Hat,2)
+        assert(#hats==2 and hats[1].Name=="First" and hats[2].Id==12 and hats[2].Owned==nil)
+        assert(a:GetRecommendedAssets(Enum.AvatarAssetType.Hat,99)[2].Id==11)
+        assert(a:GetRecommendedAssetsAsync(Enum.AvatarAssetType.Shirt,2)[2].Id==13)
+        assert(a:GetRecommendedBundlesAsync(2)[2].Id==14)
+    "#);
+    vm.patch_client_data(json!({
+        "recommendedAssets":{"Hat":{"0":first}},
+        "recommendedAssetPages":{"Hat:0":{"same":{"data":[{"Id":15,"Name":"Snapshot"}]}}},
+        "recommendedBundlePages":{}
+    })).unwrap();
+    run(&mut vm,r#"
+        local a=game.AvatarEditorService
+        assert(a:GetRecommendedAssetsAsync(Enum.AvatarAssetType.Hat,2)[2].Id==15)
+        assert(not pcall(a.GetRecommendedBundles,a,2))
+    "#);
+}
+
+#[test]
 fn catalog_search_combines_host_chunks_before_sorting_and_paging() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     let rows: Vec<_> = (1..=10).map(|id| json!({"Id":id,"Name":"Hat","Price":id})).collect();
