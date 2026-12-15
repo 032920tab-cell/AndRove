@@ -7048,6 +7048,89 @@ fn coincident_line_force_only_wakes_when_its_force_points_separate() {
 }
 
 #[test]
+fn preview_and_unparented_drives_cannot_wake_workspace_attachments() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=60
+        preview=Instance.new("WorldModel",workspace)
+        local fixed=Instance.new("Part",workspace)
+        fixed.Anchored=true
+        local b=Instance.new("Attachment",fixed)
+        cases={}
+        for _,class in {"VectorForce","LineForce","SpringConstraint"} do
+            for _,parent in {false,preview} do
+                local p=Instance.new("Part",workspace)
+                p.CanCollide=false
+                p.Position=Vector3.new(20,50,#cases*10)
+                local drive=Instance.new(class,parent or nil)
+                drive.Attachment0=Instance.new("Attachment",p)
+                if class=="VectorForce" then drive.Force=Vector3.new(60,0,0)
+                else
+                    drive.Attachment1=b
+                    if class=="SpringConstraint" then drive.Stiffness=10 end
+                end
+                table.insert(cases,{p,drive})
+            end
+        end
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+    lua.load(r#"
+        for _,row in cases do
+            assert(row[1].Position.Y==50,row[2].ClassName)
+            row[2].Parent=workspace
+        end
+    "#).exec().unwrap();
+    assert_eq!(ensure_state(&lua).borrow().runs, 0);
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+    lua.load(r#"
+        for _,row in cases do
+            assert(row[1].Position.Y<50 and row[2]:GetDebugAppliedForce(0).Magnitude>0)
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
+fn idle_line_readings_require_connected_endpoints_and_a_force_receiver() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=0
+        cases={}
+        for i=1,4 do
+            local p,q=Instance.new("Part",workspace),Instance.new("Part",workspace)
+            p.Position,q.Position=Vector3.new(0,50,i*10),Vector3.new(10,50,i*10)
+            local line=Instance.new("LineForce",workspace)
+            line.Attachment0=Instance.new("Attachment",p)
+            line.Attachment1=Instance.new("Attachment",q)
+            line.Magnitude=10
+            table.insert(cases,{p,q,line})
+        end
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+    lua.load(r#"
+        for i,row in cases do
+            local p,q,line=unpack(row)
+            assert(line:GetDebugAppliedForce(0).X>9)
+            p.Anchored=true
+            if i==2 then line.Attachment0=nil
+            elseif i==3 then line.Attachment1=nil
+            elseif i==4 then line.Parent=nil end
+        end
+    "#).exec().unwrap();
+    let before=ensure_state(&lua).borrow().runs;
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+    assert_eq!(ensure_state(&lua).borrow().runs,before);
+    lua.load(r#"
+        for i,row in cases do
+            assert(row[3]:GetDebugAppliedForce(0)==Vector3.zero,i)
+            assert(row[2].AssemblyLinearVelocity==Vector3.zero)
+        end
+        cases[1][3].ReactionForceEnabled=true
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+    lua.load("assert(cases[1][3]:GetDebugAppliedForce(1).X < -9)").exec().unwrap();
+}
+
+#[test]
 fn line_force_wakes_only_the_receiving_end_until_reaction_is_enabled() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(

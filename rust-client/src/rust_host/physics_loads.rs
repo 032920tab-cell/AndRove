@@ -117,6 +117,7 @@ fn read(
             st.world_uid == ctx.borrow().uid
                 && (!second || s.reaction)
                 && read_bool(ctx, id, "Enabled") != Some(false)
+                && joint_graph::world_root(ctx, id).is_some()
         })
         .map_or([0.; 3], |s| match (torque, second) {
             (true, true) => s.other_torque,

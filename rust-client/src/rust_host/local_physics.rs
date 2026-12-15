@@ -2118,7 +2118,7 @@ fn active_mover_target_part(
 ) -> Option<String> {
     let (class, server_mover, mover_local_rev) = {
         let w = ctx.borrow();
-        if !w.nodes.is_live(mover_id) {
+        if !in_world_root(&w, mover_id, world_root_id) {
             return None;
         }
         (
@@ -2173,15 +2173,23 @@ impl WakePins {
         let w = ctx.borrow();
         state.loads.retain(|id, _| {
             if !w.nodes.is_live(id) { return false; }
-            if !in_world_root(&w, id, root) { return true; }
-            let free = |pins: &mut Self, key| {
+            if !in_world_root(&w, id, root) {
+                return joint_graph::world_root(ctx, id).is_some();
+            }
+            if read_bool(ctx, id, "Enabled") == Some(false) { return false; }
+            let endpoint = |key| {
                 read_ref(ctx, id, key)
                     .and_then(|att| resolve_attachment_part(ctx, &att))
-                    .is_some_and(|part| in_world_root(&w, &part, root) && pins.free(ctx, &part))
+                    .filter(|part| in_world_root(&w, part, root))
             };
-            free(self, "Attachment0") || (w.nodes.class_name(id)
-                .is_some_and(|class| MECHANICAL_CONSTRAINT_CLASSES.contains(&class))
-                && free(self, "Attachment1"))
+            let Some(first) = endpoint("Attachment0") else { return false };
+            let Some(class) = w.nodes.class_name(id) else { return false };
+            if !MECHANICAL_CONSTRAINT_CLASSES.contains(&class) {
+                return self.free(ctx, &first);
+            }
+            let Some(second) = endpoint("Attachment1") else { return false };
+            first != second && (self.free(ctx, &first)
+                || (receives_reaction(ctx, id, class) && self.free(ctx, &second)))
         });
         state.positions.retain(|id, record| {
             if !w.nodes.is_live(id) { return false; }
@@ -2220,6 +2228,10 @@ impl WakePins {
     }
 }
 
+fn receives_reaction(ctx: &world::WorldRef, id: &str, class: &str) -> bool {
+    class != "LineForce" || read_bool(ctx, id, "ReactionForceEnabled") == Some(true)
+}
+
 fn active_mechanical_constraint_parts(
     ctx: &world::WorldRef,
     cid: &str,
@@ -2230,7 +2242,7 @@ fn active_mechanical_constraint_parts(
 ) -> Option<[Option<String>; 2]> {
     let (class, server_owned, local_rev) = {
         let w = ctx.borrow();
-        if !w.nodes.is_live(cid) {
+        if !in_world_root(&w, cid, world_root_id) {
             return None;
         }
         (
@@ -2266,8 +2278,7 @@ fn active_mechanical_constraint_parts(
         return None;
     }
     let u0 = pins.free(ctx, &part0);
-    let u1 = (class != "LineForce" || read_bool(ctx, cid, "ReactionForceEnabled") == Some(true))
-        && pins.free(ctx, &part1);
+    let u1 = receives_reaction(ctx, cid, &class) && pins.free(ctx, &part1);
     if !u0 && !u1 {
         return None;
     }
@@ -3331,7 +3342,7 @@ fn run_simulation(
                     ctx, id, cls, &joint.att0, &joint.att1,
                 ) {
                     mech_woken_parts.insert(joint.part0.to_owned());
-                    if cls != "LineForce" || read_bool(ctx, id, "ReactionForceEnabled") == Some(true) {
+                    if receives_reaction(ctx, id, cls) {
                         mech_woken_parts.insert(joint.part1.to_owned());
                     }
                 }
