@@ -430,23 +430,13 @@ pub(super) fn refresh_frames(bodies: &mut [SimulatedAssembly], previous_h: f64) 
                 };
                 let mover = &mut bodies[i].movers[k];
                 let Some(r) = mover.frame_mut().and_then(|f| f.reference.as_mut()) else { continue };
-                let speed = len3(angular);
-                let mut arc = [0.; 3];
-                if speed > 1e-8 {
-                    let axis = scale3(angular, 1. / speed);
-                    let rotation = axis_angle_matrix(axis, speed * previous_h);
-                    r.rotation = mul_mat(&rotation, &r.rotation);
-                    // Only an offset point orbits the support. World-space
-                    // linear and angular velocity references stay unchanged.
-                    if let Motion::Support { linear, .. } = motion {
-                        let tangent = sub3(r.velocity, linear);
-                        let next = mul_mat_vec(&rotation, tangent);
-                        arc = scale3(cross3(axis, sub3(tangent, next)), 1. / speed);
-                        r.velocity = add3(linear, next);
-                    }
-                }
-                if let (Motion::Support { linear, .. }, MoverSpec::AlignPosition(d)) = (motion, mover) {
-                    d.target = add3(d.target, add3(scale3(linear, previous_h), arc));
+                let point = match motion {
+                    Motion::Support { linear, .. } => Some((&mut r.velocity, linear)),
+                    _ => None,
+                };
+                let travel = advance_support(&mut r.rotation, angular, point, previous_h);
+                if let MoverSpec::AlignPosition(d) = mover {
+                    d.target = add3(d.target, travel);
                 }
                 continue;
             };

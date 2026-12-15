@@ -3776,6 +3776,8 @@ fn run_simulation(
 
     // Build mechanical constraint specs bound to simulated assemblies / static endpoints.
     let mut mech_constraints = Vec::<MechanicalConstraintSpec>::new();
+    let mut moving_pins = Vec::new();
+    let may_substep = dt > MAX_SUBSTEP_DT || !deadlines.is_empty();
     let mut member_lookup = MemberLookup::default();
     if !joints.is_empty() || drive_references > 3 || !goal_parts.is_empty() || !controllers.is_empty() {
         member_lookup.reserve(assemblies.len());
@@ -3786,14 +3788,24 @@ fn run_simulation(
             }
         }
         for joint in joints {
+            let parts = [joint.part0, joint.part1];
             if let Some(spec) = build_mechanical_constraint_spec(ctx, joint, &member_lookup, &assemblies) {
+                if may_substep {
+                    for (side, ep) in [&spec.ep0, &spec.ep1].into_iter().enumerate() {
+                        let ConstraintEndpoint::Static { velocity, angular, .. } = ep else { continue };
+                        if *angular == [0.; 3] && *velocity == [0.; 3] { continue; }
+                        let linear = if *angular == [0.; 3] { *velocity } else {
+                            read_vec3_prop(ctx, parts[side], "AssemblyLinearVelocity").unwrap_or_default()
+                        };
+                        moving_pins.push((mech_constraints.len(), side, linear));
+                    }
+                }
                 mech_constraints.push(spec);
             }
         }
     }
     if drive_references != 0 {
-        velocity::bind(ctx, &mut assemblies, &member_lookup,
-            dt > MAX_SUBSTEP_DT || !deadlines.is_empty());
+        velocity::bind(ctx, &mut assemblies, &member_lookup, may_substep);
     }
     let mut moving_goals = Vec::with_capacity(goal_parts.len());
     for (walker, part, point) in goal_parts {
@@ -3948,8 +3960,18 @@ fn run_simulation(
         }
         if drive_references != 0 {
             velocity::refresh_frames(&mut assemblies, previous_h);
-            previous_h = h;
         }
+        if previous_h > 0. {
+            for &(index, side, linear) in &moving_pins {
+                let mc = &mut mech_constraints[index];
+                let ep = if side == 0 { &mut mc.ep0 } else { &mut mc.ep1 };
+                if let ConstraintEndpoint::Static { world_pos, world_rot, velocity, angular } = ep {
+                    let travel = advance_support(world_rot, *angular, Some((velocity, linear)), previous_h);
+                    *world_pos = add3(*world_pos, travel);
+                }
+            }
+        }
+        previous_h = h;
         let (mover_loads, joint_loads) = readings.split_at_mut(first_joint);
         let joint_loads = if substep + 1 == substeps { joint_loads } else { &mut [] };
         for asm in &mut assemblies {
@@ -5258,6 +5280,29 @@ fn support_motion(
         add3(linear, cross3(angular, sub3(world_pos, center)))
     };
     (velocity, angular)
+}
+
+// Advance a virtual support between samples without writing the source
+// assembly. Integrate the rotating tangent exactly around its moving COM.
+fn advance_support(
+    rotation: &mut [f64; 9],
+    angular: [f64; 3],
+    point: Option<(&mut [f64; 3], [f64; 3])>,
+    h: f64,
+) -> [f64; 3] {
+    let speed = len3(angular);
+    if speed <= 1e-8 {
+        return point.map_or([0.; 3], |(v, _)| scale3(*v, h));
+    }
+    let axis = scale3(angular, 1. / speed);
+    let turn = axis_angle_matrix(axis, speed * h);
+    *rotation = mul_mat(&turn, rotation);
+    let Some((velocity, linear)) = point else { return [0.; 3] };
+    let tangent = sub3(*velocity, linear);
+    let next = mul_mat_vec(&turn, tangent);
+    *velocity = add3(linear, next);
+    let arc = scale3(cross3(axis, sub3(tangent, next)), 1. / speed);
+    add3(scale3(linear, h), arc)
 }
 
 fn eval_endpoint(

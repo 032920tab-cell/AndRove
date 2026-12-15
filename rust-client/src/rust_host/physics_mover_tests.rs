@@ -2533,6 +2533,59 @@ fn align_position_uses_attachment_torque_unless_centered() {
 }
 
 #[test]
+fn offset_socket_follows_rotating_support_without_advancing_its_body() {
+    run(r#"
+        for _,reverse in {true,false} do
+            local base,pin=body(2)
+            base.Anchored=reverse
+            pin.Position=v(-2,0,0)
+            local bob,tip=body(0)
+            local joint=Instance.new("BallSocketConstraint",workspace)
+            joint.Attachment0,joint.Attachment1=if reverse then tip else pin,if reverse then pin else tip
+            local drift,axis=v(1,2,3),v(0,3,0)
+            base.AssemblyLinearVelocity,base.AssemblyAngularVelocity=drift,axis
+            workspace:StepPhysics(1/15,{bob})
+            local t=3/60
+            local arm=CFrame.Angles(0,3*t,0)*pin.Position
+            near(bob.Position,base.Position+drift*t+arm,"orbit")
+            near(bob.AssemblyLinearVelocity,drift+axis:Cross(arm),"orbit speed")
+            near(base.Position,v(2,50,0),"support")
+            near(pin.WorldPosition,v(0,50,0),"pin")
+            joint:Destroy()
+            base:Destroy()
+            bob:Destroy()
+        end
+    "#);
+}
+
+#[test]
+fn mechanical_pins_resample_support_motion_between_substeps() {
+    run(r#"
+        for _,class in {"RodConstraint","BallSocketConstraint","HingeConstraint"} do
+            for _,reverse in {false,true} do
+                local base,pin=body(0)
+                base.Anchored=reverse
+                local offset=if class=="RodConstraint" then 4 else 0
+                local bob,tip=body(offset)
+                local joint=Instance.new(class,workspace)
+                joint.Attachment0,joint.Attachment1=if reverse then tip else pin,if reverse then pin else tip
+                if offset>0 then joint.Length=offset end
+                base.AssemblyLinearVelocity=v(6,0,0)
+                workspace:StepPhysics(1/15,{bob})
+                -- Projection uses the sampled support pose at the beginning
+                -- of each of four 1/60 s substeps.
+                near(bob.Position,v(offset+.3,50,0),class)
+                near(bob.AssemblyLinearVelocity,v(6,0,0),class)
+                near(base.Position,v(0,50,0),"excluded base")
+                joint:Destroy()
+                base:Destroy()
+                bob:Destroy()
+            end
+        end
+    "#);
+}
+
+#[test]
 fn rotating_unstepped_axes_drive_forces_and_velocities_without_rotating_world_speed() {
     run(r#"
         for _,anchored in {true,false} do
