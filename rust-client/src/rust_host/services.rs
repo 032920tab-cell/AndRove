@@ -1820,6 +1820,74 @@ fn visit_friend_ids(
     Ok(())
 }
 
+pub(super) struct SocialWatch {
+    topic: &'static str,
+    events: [Option<String>; 2],
+    members: std::collections::HashSet<i64>,
+}
+
+fn social_members(lua: &Lua, ctx: &WorldRef, topic: &str) -> Option<std::collections::HashSet<i64>> {
+    let player = local_player_id(ctx)?;
+    let owner = player_user_id(ctx, &player);
+    if owner <= 0 { return None; }
+    let mut members = std::collections::HashSet::new();
+    if topic == "friendPages" && ctx.borrow().nodes.peek(&player)
+        .is_some_and(|n| n.local_overrides.get("__Friends").is_some_and(Json::is_array)) {
+        return None;
+    }
+    let known = super::client_data::visit_social_list(lua, ctx, owner, topic, |row| {
+        let uid = service_pages::friend_id(row)
+            .ok_or_else(|| mlua::Error::runtime("Invalid relationship record"))?;
+        members.insert(uid);
+        Ok(true)
+    }).ok()?;
+    known.then_some(members)
+}
+
+pub(super) fn watch_social(lua: &Lua, ctx: &WorldRef, changed: impl Fn(&str) -> bool) -> Vec<SocialWatch> {
+    let mut before = Vec::new();
+    for (topic, chunks, names) in [
+        ("friendPages", "friendPageChunks", ["PlayerUnfriendedEvent", "PlayerFriendedEvent"]),
+        ("blockedUserIds", "blockedUserPages", ["PlayerUnblockedEvent", "PlayerBlockedEvent"]),
+        ("mutedUserIds", "mutedUserPages", ["PlayerUnmutedEvent", "PlayerMutedEvent"]),
+    ] {
+        if !changed(topic) && !changed(chunks) { continue; }
+        let events = names.map(|name| {
+            let value = lua.named_registry_value::<Value>(&format!("rove.getcore.{name}")).ok()?;
+            let id = world::instance_id_in(&value, ctx)?;
+            ctx.borrow().nodes.is_live(&id).then_some(id)
+        });
+        if events.iter().any(Option::is_some) {
+            if let Some(members) = social_members(lua, ctx, topic) {
+                before.push(SocialWatch { topic, events, members });
+            }
+        }
+    }
+    before
+}
+
+pub(super) fn notify_social(lua: &Lua, ctx: &WorldRef, before: Vec<SocialWatch>) -> Result<(), String> {
+    if before.is_empty() { return Ok(()); }
+    let Some(local) = local_player_id(ctx) else { return Ok(()) };
+    let Some(players) = ctx.borrow().nodes.live_parent(&local) else { return Ok(()) };
+    let roster: Vec<_> = world::children(ctx, &players).into_iter()
+        .filter(|id| id != &local && ctx.borrow().nodes.class_name(id) == Some("Player"))
+        .map(|id| (player_user_id(ctx, &id), id)).collect();
+    for watch in before {
+        let Some(now) = social_members(lua, ctx, watch.topic) else { continue };
+        for (uid, player) in &roster {
+            let present = now.contains(uid);
+            if present == watch.members.contains(uid) { continue; }
+            if let Some(event) = &watch.events[usize::from(present)] {
+                let arg = world::instance(lua, ctx, player).map_err(|e| e.to_string())?;
+                super::signals::fire(lua, ctx, event, "Event", MultiValue::from_vec(vec![arg]))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 // Intersect one host traversal with the roster, not one traversal per player.
 // Only stop early if the first requested roster slots are all confirmed.
 pub(super) fn server_friends(lua: &Lua, ctx: &WorldRef) -> mlua::Result<mlua::Function> {
@@ -3493,7 +3561,9 @@ fn starter_gui_method(
                 // CoreScripts' FriendingUtility registers these on every client: one
                 // BindableEvent each, kept for the session (it fires them from
                 // LocalPlayer.FriendStatusChanged).
-                "PlayerFriendedEvent" | "PlayerUnfriendedEvent" => {
+                "PlayerFriendedEvent" | "PlayerUnfriendedEvent" |
+                "PlayerBlockedEvent" | "PlayerUnblockedEvent" |
+                "PlayerMutedEvent" | "PlayerUnmutedEvent" => {
                     let slot = format!("rove.getcore.{key}");
                     let event = match lua.named_registry_value::<Value>(&slot)? {
                         Value::Nil => {

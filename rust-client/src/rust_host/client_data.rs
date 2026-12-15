@@ -257,8 +257,8 @@ pub trait Provider: 'static {
     /// profiles are omitted from pages, not from membership checks.
     /// For {data, nextPageCursor} lists use `friendPageChunks` keyed
     /// by user ID and cursor. Lowercase id/name/displayName are accepted.
-    /// `blockedUserIds` and `blockedUserPages` use the same paging format
-    /// for the local user's blocked IDs. `gameInvites` maps the local user
+    /// `blockedUserIds`/`blockedUserPages` and `mutedUserIds`/`mutedUserPages` use the same paging format
+    /// for the local user's blocked and muted IDs. `gameInvites` maps the local user
     /// ID to a general boolean or {userId,canInvite,recipients:{id:bool}}.
     /// Only explicit recipient entries answer targeted queries. These
     /// records never authorize sending an invitation.
@@ -362,6 +362,8 @@ pub(super) fn lookup(
         | "friendPageChunks"
         | "blockedUserIds"
         | "blockedUserPages"
+        | "mutedUserIds"
+        | "mutedUserPages"
         | "gameInvites"
         | "gamePlaces"
         | "gamePlacePages"
@@ -450,10 +452,25 @@ pub(super) fn visit_groups(
 }
 
 pub(super) fn visit_list(
+    lua: &Lua, ctx: &world::WorldRef, owner: i64, topic: &str,
+    visit: impl FnMut(&Value) -> mlua::Result<bool>,
+) -> mlua::Result<bool> {
+    visit_list_inner(lua, ctx, owner, topic, false, visit)
+}
+
+pub(super) fn visit_social_list(
+    lua: &Lua, ctx: &world::WorldRef, owner: i64, topic: &str,
+    visit: impl FnMut(&Value) -> mlua::Result<bool>,
+) -> mlua::Result<bool> {
+    visit_list_inner(lua, ctx, owner, topic, true, visit)
+}
+
+fn visit_list_inner(
     lua: &Lua,
     ctx: &world::WorldRef,
     owner: i64,
     topic: &str,
+    observing: bool,
     mut visit: impl FnMut(&Value) -> mlua::Result<bool>,
 ) -> mlua::Result<bool> {
     use mlua::Error;
@@ -461,6 +478,7 @@ pub(super) fn visit_list(
         "groupRoles" => ("groupRolePages", ["UserId", "userId"]),
         "friendPages" => ("friendPageChunks", ["UserId", "userId"]),
         "blockedUserIds" => ("blockedUserPages", ["UserId", "userId"]),
+        "mutedUserIds" => ("mutedUserPages", ["UserId", "userId"]),
         "gamePlaces" => ("gamePlacePages", ["UniverseId", "universeId"]),
         "developerProducts" => ("developerProductPages", ["UniverseId", "universeId"]),
         _ => return Err(Error::runtime("Unknown list topic")),
@@ -479,7 +497,8 @@ pub(super) fn visit_list(
         &host
     };
     if topic != "groupRoles" && page.is_null() {
-        return Ok(true);
+        // An explicit mask is not evidence of a social relationship change.
+        return Ok(!observing);
     }
     let mut seen = std::collections::HashSet::new();
     let mut remaining = 10_000;
@@ -803,6 +822,7 @@ impl Runtime {
     ) -> Result<(), String> {
         self.with_host_world(|lua, world| {
             let before = observed_properties(lua, world, |_| true);
+            let social = services::watch_social(lua, world, |_| true);
             match provider {
                 Some(p) => {
                     lua.set_app_data(Installed(p));
@@ -816,6 +836,7 @@ impl Runtime {
             w.snapshot.invalidate_media();
             w.snapshot.profile_index = std::rc::Rc::default();
             drop(w);
+            services::notify_social(lua, world, social)?;
             notify_properties(lua, world, before)
         })?
         .ok_or_else(|| "Client closed".to_owned())
@@ -851,10 +872,12 @@ impl Runtime {
                 return Err("Invalid client data snapshot".into());
             }
             let before = observed_properties(lua, world, |topic| patch.contains_key(topic));
+            let social = services::watch_social(lua, world, |topic| patch.contains_key(topic));
             let mut w = world.borrow_mut();
             w.note_snapshot_write();
             w.snapshot.patch_client_data(patch);
             drop(w);
+            services::notify_social(lua, world, social)?;
             notify_properties(lua, world, before)
         })?
         .ok_or_else(|| "Client closed".to_owned())

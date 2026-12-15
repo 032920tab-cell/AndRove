@@ -85,6 +85,47 @@ impl headless_luau::rust_host::client_data::Provider for LocalCatalog {
 }
 
 #[test]
+fn local_social_events_track_roster_deltas_without_fabricating_removals() {
+    let mut initial = snapshot();
+    initial["nodes"].as_array_mut().unwrap().push(json!({
+        "id":"other","name":"Other","class_name":"Player","parent":"players","properties":{"UserId":8}
+    }));
+    let mut vm = Runtime::new(initial,32).unwrap();
+    run(&mut vm,r#"
+        changes={}
+        local gui=game:GetService("StarterGui")
+        for _,k in {"Blocked","Unblocked","Muted","Unmuted","Friended","Unfriended"} do
+            local key="Player"..k.."Event"
+            local b=gui:GetCore(key)
+            assert(b:IsA("BindableEvent") and b==gui:GetCore(key))
+            b.Event:Connect(function(p)
+                assert(p==game.Players.Other)
+                changes[k]=(changes[k] or 0)+1
+            end)
+        end
+    "#);
+    let empty=json!({"friendPages":{"4":[]},"blockedUserIds":{"4":[]},"mutedUserIds":{"4":[]}});
+    let populated=json!({"friendPages":{"4":[8,8,99]},"blockedUserIds":{"4":{"data":[],"nextPageCursor":"tail"}},
+        "blockedUserPages":{"4":{"tail":{"data":[8,8,4,99]}}},"mutedUserIds":{"4":[8]}});
+    vm.patch_client_data(empty.clone()).unwrap();
+    vm.patch_client_data(populated.clone()).unwrap();
+    vm.patch_client_data(populated.clone()).unwrap();
+    vm.patch_client_data(json!({"friendPages":{"4":null},"blockedUserIds":{"4":null},"mutedUserIds":{"4":null}})).unwrap();
+    vm.patch_client_data(populated.clone()).unwrap();
+    run(&mut vm,r#"task.wait();assert(changes.Blocked==1 and changes.Muted==1 and changes.Friended==1)"#);
+    vm.patch_client_data(empty).unwrap();
+    vm.patch_client_data(json!({"friendPages":null,"blockedUserIds":null,"mutedUserIds":null})).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(populated)))).unwrap();
+    vm.set_client_data_provider(None).unwrap();
+    run(&mut vm,r#"
+        task.wait()
+        for _,k in {"Blocked","Unblocked","Muted","Unmuted","Friended","Unfriended"} do
+            assert(changes[k]==1,k.." "..tostring(changes[k]))
+        end
+    "#);
+}
+
+#[test]
 fn local_social_records_are_scoped_paged_and_replaceable() {
     let mut initial = snapshot();
     initial["nodes"].as_array_mut().unwrap().push(json!({
