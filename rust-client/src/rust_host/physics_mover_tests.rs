@@ -4056,6 +4056,63 @@ fn rigid_constraint_follows_nested_socket_and_rewires_on_frames() {
 }
 
 #[test]
+fn rolling_supports_wake_pins_and_transformed_animation_goals() {
+    let simulate = |automatic: bool| {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=0
+            cases={}
+            for _,class in {"AnimationConstraint","BallSocketConstraint","HingeConstraint"} do
+                for _,reverse in {false,true} do
+                    local base=Instance.new("Part",workspace)
+                    base.Anchored,base.CanCollide=true,false
+                    base.Position=Vector3.new(0,50,#cases*20)
+                    local tip=Instance.new("Part",workspace)
+                    tip.CanCollide=false
+                    tip.Position=base.Position+Vector3.new(0,5,0)
+                    local a,b=Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                    local joint=Instance.new(class,workspace)
+                    joint.Attachment0,joint.Attachment1=if reverse then b else a,if reverse then a else b
+                    a.Position=Vector3.new(0,5,0)
+                    if class=="AnimationConstraint" then
+                        joint.IsKinematic=false
+                        joint.AngularStrength=0
+                        if not reverse then
+                            a.Position=Vector3.new(0,2,0)
+                            joint.Transform=CFrame.new(0,3,0)
+                        end
+                    end
+                    table.insert(cases,{base,tip})
+                end
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 6, 1./60.);
+        lua.load(r#"
+            for _,pair in cases do
+                pair[1].AssemblyAngularVelocity=Vector3.new(2,0,0)
+                pair[1].AssemblyLinearVelocity=Vector3.new(0,0,-10)
+            end
+        "#).exec().unwrap();
+        if automatic {
+            tests::pump_frames(&lua, &ctx, &sched, 1, 1./15.);
+        } else {
+            lua.load("workspace:StepPhysics(1/15)").exec().unwrap();
+        }
+        lua.load(r#"
+            local result={}
+            for i,pair in cases do
+                local velocity=pair[2].AssemblyLinearVelocity
+                assert(velocity.Y<0,i.." "..tostring(velocity))
+                table.insert(result,velocity)
+            end
+            return result
+        "#).eval::<Vec<mlua::Vector>>().unwrap()
+    };
+    let expected = simulate(false);
+    assert_eq!(simulate(true), expected);
+}
+
+#[test]
 fn physical_animation_follows_moving_supports_and_offset_targets() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

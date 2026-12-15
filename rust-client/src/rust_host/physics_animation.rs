@@ -80,13 +80,14 @@ impl Drive {
         velocity: [f64; 3],
         angular: [f64; 3],
         reversed: bool,
+        point_moves: impl FnOnce([f64; 3]) -> bool,
     ) -> bool {
         if self.angular.active() && non_zero_vec3(angular) {
             return true;
         }
         // Transform offsets the goal on Attachment0 only. A spinning
         // support can therefore translate the goal even at a fixed socket.
-        self.linear.active() && non_zero_vec3(if reversed {
+        self.linear.active() && point_moves(if reversed {
             velocity
         } else {
             add3(velocity, cross3(angular, mul_mat_vec(&frame, self.pos)))
