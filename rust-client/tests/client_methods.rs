@@ -1386,6 +1386,39 @@ impl headless_luau::rust_host::client_data::Provider for Records {
 }
 
 #[test]
+fn avatar_provider_controls_conformance_clothing_and_rig_collision() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "avatarRules":{
+            "Scales":{"Height":{"Min":0.75,"Max":0.85,"Increment":0.05}},
+            "WearableAssetTypes":[{"Name":"Hat","MaxNumber":1}],
+            "DefaultClothingAssetLists":{"DefaultShirtAssetIds":[41],"DefaultPantAssetIds":[42]}
+        },
+        "dynamicHeads":{"12":{"13":{"Id":14}}},
+        "experienceAvatarRules":{"AvatarCollisionRules":{
+            "CollisionMode":"SingleCollider","SingleColliderSize":{"$vector3":[2,4,2]}}}
+    }))))).unwrap();
+    run(&mut vm,r#"
+        local a=game:GetService("AvatarEditorService")
+        local rules=a:GetAvatarRulesAsync()
+        assert(rules.Scales.Height.Max==.85)
+        rules.Scales.Height.Max=2
+        local d=Instance.new("HumanoidDescription")
+        d.Head,d.Face,d.HatAccessory=12,13,"21,22"
+        local fixed=a:ConformToAvatarRulesAsync(d)
+        assert(math.abs(fixed.HeightScale-.85)<.001 and fixed.HatAccessory=="21")
+        assert(fixed.Head==14 and fixed.Face==0 and d.Head==12 and d.Face==13)
+        local clothed=a:CheckApplyDefaultClothingAsync(d)
+        assert(clothed.Shirt==41 and clothed.Pants==42 and d.Shirt==0)
+        local rig=game.Players:CreateHumanoidModelFromDescriptionAsync(Instance.new("HumanoidDescription"),Enum.HumanoidRigType.R15)
+        rig.Humanoid:ApplyAvatarRulesAsync(nil)
+        assert(rig.Humanoid.UsesAvatarCollider and rig.AvatarCollider.Size==Vector3.new(2,4,2))
+        rig.Humanoid:ApplyAvatarRulesAsync({})
+        assert(not rig.Humanoid.UsesAvatarCollider and not rig:FindFirstChild("AvatarCollider"))
+    "#);
+}
+
+#[test]
 fn party_changes_notify_once_after_provider_and_snapshot_updates() {
     let mut world = snapshot();
     world["nodes"][1]["attributes"] = json!({"general":0,"specific":0});

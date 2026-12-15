@@ -59,6 +59,28 @@ fn catalog_clothing_is_typed_and_bad_download_preserves_current_appearance() {
             d.Shirt=451
             assert(not pcall(h.ApplyDescriptionAsync,h,d))
             assert(rig.Shirt.ShirtTemplate=="rbxassetid://234" and h:GetAppliedDescription().Shirt==123)
+            local layered=Instance.new("HumanoidDescription")
+            local rigid=Instance.new("AccessoryDescription",layered)
+            rigid.AccessoryType=Enum.AccessoryType.Hat
+            rigid.AssetId=456
+            layered:SetAccessories({{AssetId=456,AccessoryType=Enum.AccessoryType.Jacket,
+                IsLayered=true,Order=4,Puffiness=.5}},false)
+            local model=players:CreateHumanoidModelFromDescriptionAsync(layered,Enum.HumanoidRigType.R15)
+            local avatar=model.Humanoid
+            assert(#avatar:GetAccessories()==2)
+            avatar:ApplyAvatarRulesAsync({AvatarAccessoryRules={HeadAccessoryOverride=0},
+                AvatarClothingRules={JacketAccessoryOverride=456}})
+            assert(#avatar:GetAccessories()==1)
+            local layer=avatar:GetAppliedDescription():GetAccessories(false)[1]
+            assert(layer.Order==4 and layer.Puffiness==.5 and layer.AccessoryType==Enum.AccessoryType.Jacket)
+            avatar:ApplyAvatarRulesAsync({AvatarClothingRules={JacketAccessoryOverride=0,ShirtAccessoryOverride=456}})
+            local items=avatar:GetAppliedDescription():GetAccessories(false)
+            assert(#items==1 and items[1].AccessoryType==Enum.AccessoryType.Shirt and items[1].AssetId==456)
+            assert(avatar:GetAccessories()[1].AccessoryType==Enum.AccessoryType.Shirt)
+            assert(not pcall(avatar.ApplyAvatarRulesAsync,avatar,{AvatarClothingRules={ShirtAccessoryOverride=451}}))
+            assert(avatar:GetAccessories()[1].AccessoryType==Enum.AccessoryType.Shirt)
+            avatar:ApplyAvatarRulesAsync({AvatarClothingRules={ShirtAccessoryOverride=0}})
+            assert(#avatar:GetAccessories()==0 and #avatar:GetAppliedDescription():GetAccessories(false)==0)
             done=true
         end)
     "#).exec().unwrap();

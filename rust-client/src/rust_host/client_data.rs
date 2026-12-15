@@ -70,6 +70,9 @@ pub trait Provider: 'static {
     /// seconds, an ISO date or a {badgeId, awardedDate} award record.
     /// `allies` and `enemies` take the group ID and a decimal start index
     /// for a relatedGroups page, or just the group ID for a full array.
+    /// Unkeyed `avatarRules` supplies AvatarEditorService's public rules.
+    /// `experienceAvatarRules` supplies the experience's AvatarRules categories.
+    /// `dynamicHeads` maps decimal head and face asset IDs to {Id}.
     /// `appearance` takes a user ID and returns an avatar record;
     /// `outfitAvatar` takes an outfit ID and accepts a record or outfitModel wrapper.
     /// `items` and `bundles` take decimal IDs. `bundlesByAsset` returns
@@ -146,6 +149,9 @@ pub(super) fn lookup(
         | "inventory"
         | "outfits"
         | "appearance"
+        | "avatarRules"
+        | "experienceAvatarRules"
+        | "dynamicHeads"
         | "outfitAvatar"
         | "items"
         | "avatarCatalog"

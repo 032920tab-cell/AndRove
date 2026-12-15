@@ -80,7 +80,10 @@ function M.ConformToAvatarRulesAsync(_,d)
         end
     end
     local head=read("dynamicHeads",d.Head,d.Face)
-    if head then copy.Head=head.Id; copy.Face=0 end
+    if type(head)=="table" and type(head.Id)=="number" and head.Id>0 and head.Id<2^53 and head.Id%1==0 then
+        copy.Head=head.Id
+        copy.Face=0
+    end
     local limits,kept={},{}
     for _,row in rules.WearableAssetTypes or {} do
         local key=string.gsub(row.Name,"Accessory$","")
@@ -113,8 +116,47 @@ end
 for _,key in {"Back","Face","Front","Hair","Head","Neck","Shoulder","Waist"} do
     table.insert(categories.AvatarAccessoryRules,key.."AccessoryOverride")
 end
-for _,key in {"DressSkirt","Jacket","LeftShoe","Pants","RightShoe","Shirt","Shorts","Sweater","TShirt"} do
+local layers={"TShirt","Shirt","Pants","Shorts","DressSkirt","LeftShoe","RightShoe","Sweater","Jacket"}
+for _,key in layers do
     table.insert(categories.AvatarClothingRules,key.."AccessoryOverride")
+end
+
+local function applyLayers(d,clothes)
+    local overrides={}
+    for _,name in layers do
+        local value=clothes[name.."AccessoryOverride"]
+        if value and value>=0 then overrides[name]=value end
+    end
+    if not next(overrides) then return false end
+    local kept,order={},0
+    for _,entry in d:GetAccessories(false) do
+        local name=entry.AccessoryType.Name
+        local value=overrides[name]
+        if value~=0 then
+            if value then
+                -- Replace the first layer in place, preserving order and puffiness.
+                entry.AssetId=value
+                overrides[name]=0
+            end
+            table.insert(kept,entry)
+            order=math.max(order,entry.Order or 0)
+        end
+    end
+    for _,name in layers do
+        local value=overrides[name]
+        if value and value>0 then
+            order+=1
+            table.insert(kept,{AssetId=value,AccessoryType=Enum.AccessoryType[name],IsLayered=true,Order=order})
+        end
+    end
+    -- Child descriptions also contribute items when the rig is rebuilt.
+    for _,child in d:GetChildren() do
+        if child:IsA("AccessoryDescription") and overrides[child.AccessoryType.Name]~=nil then
+            child:Destroy()
+        end
+    end
+    d:SetAccessories(kept,false)
+    return true
 end
 local function rulesTable(config)
     if config==nil then config=read("experienceAvatarRules") or {} end
@@ -220,6 +262,7 @@ function M.ApplyAvatarRulesAsync(h,config)
         end
     end
     local clothes=rows.AvatarClothingRules or {}
+    if applyLayers(d,clothes) then dirty=true end
     change("Pants",clothes.ClassicPantsOverride)
     change("Shirt",clothes.ClassicShirtOverride)
     change("GraphicTShirt",clothes.ClassicTShirtOverride)
@@ -227,11 +270,20 @@ function M.ApplyAvatarRulesAsync(h,config)
         change(slot.."Animation",(rows.AvatarAnimationRules or {})[slot.."AnimationOverride"])
     end
     local slots={Head="Hat",Shoulder="Shoulders"}
+    local replaced={}
     for _,slot in {"Back","Face","Front","Hair","Head","Neck","Shoulder","Waist"} do
         local value=(rows.AvatarAccessoryRules or {})[slot.."AccessoryOverride"]
         if value and value>=0 then
+            replaced[if slot=="Head" then "Hat" else slot]=true
             d[(slots[slot] or slot).."Accessory"]=if value==0 then "" else tostring(value)
             dirty=true
+        end
+    end
+    if next(replaced) then
+        for _,child in d:GetChildren() do
+            if child:IsA("AccessoryDescription") and replaced[child.AccessoryType.Name] then
+                child:Destroy()
+            end
         end
     end
     if dirty then
