@@ -628,17 +628,19 @@ fn cancelled_profile_queries_release_capacity_without_cancelling_shared_fetch() 
             return game.Players:GetNameFromUserIdAsync(92)
         end
         task.spawn(function() first=lookup() end)
-        for i=1,300 do
+        for i=1,600 do
             local t=task.spawn(function()
                 local ok,value=pcall(lookup)
                 if not ok then problem=value end
                 unexpected=true
             end)
             assert(not problem,problem)
-            task.cancel(t)
+            if i<=300 then task.cancel(t) else assert(coroutine.close(t)) end
         end
         task.spawn(function() last=lookup() end)
     "#).exec()?;
+    for _ in 0..4 { tick(&lua,&s); }
+    assert_eq!(crate::rust_host::web_lookup::pending_count(&lua), 2);
     drop(guard);
     for _ in 0..400 {
         tick(&lua,&s);
@@ -646,6 +648,7 @@ fn cancelled_profile_queries_release_capacity_without_cancelling_shared_fetch() 
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     lua.load("assert(first=='Current' and last==first and not unexpected)").exec()?;
+    assert_eq!(crate::rust_host::web_lookup::pending_count(&lua), 0);
     assert_eq!(fetch.1.load(Ordering::Relaxed),1);
     Ok(())
 }

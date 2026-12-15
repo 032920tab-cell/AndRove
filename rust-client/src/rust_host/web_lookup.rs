@@ -212,6 +212,11 @@ pub(crate) fn set_fetch(lua: &Lua, fetch: Arc<dyn Fetch>) {
     state(lua).borrow_mut().fetch = fetch;
 }
 
+#[cfg(test)]
+pub(crate) fn pending_count(lua: &Lua) -> usize {
+    state(lua).borrow().waiting.len()
+}
+
 /// What a method needs: an answer now, or the reply to one web request.
 enum Start {
     Ready(MultiValue),
@@ -278,7 +283,10 @@ fn begin(lua: &Lua, start: Start, can_wait: bool, revision: LookupRevision) -> m
     // script starts a lookup earlier in the same scheduler frame.
     s.waiting.retain(|_, p| p.deadline + REQUEST_DEADLINE > now);
     if s.waiting.len() >= 256 {
-        s.waiting.retain(|_, p| p.deadline > now);
+        // Bound scratch space by the waiter limit, not the scheduler backlog.
+        let mut owners = s.waiting.values().map(|p| p.owner).collect();
+        super::scheduler::prune_closed_owners(lua, &mut owners);
+        s.waiting.retain(|_, p| p.deadline > now && owners.contains(&p.owner));
     }
     s.prune_abandoned();
     if s.waiting.len() >= 256 {

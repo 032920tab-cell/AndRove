@@ -689,6 +689,22 @@ fn thread_key(thread: &Thread) -> usize {
     thread.to_pointer() as usize
 }
 
+/// Direct coroutine.close leaves a queued task until its next scheduled
+/// resume. Inspect existing handles only under lookup backpressure.
+pub(super) fn prune_closed_owners(lua: &Lua, owners: &mut std::collections::HashSet<usize>) {
+    let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() else { return };
+    let Ok(state) = scheduler.try_borrow() else { return };
+    for item in state.ready.iter().chain(&state.late).chain(&state.sleeping) {
+        let key = thread_key(&item.thread);
+        if owners.contains(&key)
+            && matches!(item.thread.status(), ThreadStatus::Finished | ThreadStatus::Error)
+        {
+            owners.remove(&key);
+            if owners.is_empty() { break; }
+        }
+    }
+}
+
 /// Whether the scheduler still tracks this thread as a task (queued, sleeping,
 /// parked or running). `None` when the scheduler is busy or not installed.
 pub(super) fn tracks_thread(lua: &Lua, key: usize) -> Option<bool> {
@@ -2499,6 +2515,7 @@ fn step_with_limits_for(
         if !item.thread.is_resumable() {
             let mut state = scheduler.borrow_mut();
             if matches!(item.thread.status(), ThreadStatus::Finished | ThreadStatus::Error) {
+                super::web_lookup::cancel_waiter(lua, key);
                 state.set_diagnostic_state(key, TaskStateKind::Completed);
                 state.publish_outcome(key, TaskOutcome::Completed(MultiValue::new()));
                 state.remove_task(key);
