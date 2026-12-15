@@ -6030,6 +6030,51 @@ fn explosion_host_creates_notify_once_without_replaying_authoritative_physics() 
 }
 
 #[test]
+fn explosion_crater_clips_received_boundaries_and_only_the_solid_layer() {
+    let (lua,ctx,sched)=tests::setup_world(vec![json!({
+        "id":"land","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CollisionGeometry":{"kind":"voxel_grid","origin":[-4,8,0],
+            "cell_size":[4,4,4],"dimensions":[2,1,1],"occupancy":[true,true],
+            "materials":[896,896]}}
+    })]);
+    lua.load(r#"
+        local t,v,m=workspace.Terrain,Vector3.new,Enum.Material
+        local function crater(x,y,r)
+            local e=Instance.new("Explosion")
+            e.Position=v(x,y,2)
+            e.BlastRadius=r
+            e.Parent=workspace
+        end
+        -- Neither cell center lies inside the sphere.
+        crater(0,10,1)
+        for _,x in {10,18,26} do
+            t:FillBlock(CFrame.new(x,9,2),v(4,2,4),m.Rock)
+            t:FillBlock(CFrame.new(x,11,2),v(4,2,4),m.Water)
+        end
+        crater(10,10,1)
+        crater(18,11.5,.4)
+        crater(26,10,4)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
+    lua.load(r#"
+        local t,v,m=workspace.Terrain,Vector3.new,Enum.Material
+        local function check(x,solid,liquid)
+            local r=Region3.new(v(x,8,0),v(x+4,12,4))
+            local c=t:ReadVoxelChannels(r,4,{"SolidMaterial","SolidOccupancy","LiquidOccupancy"})
+            local s,l=c.SolidOccupancy[1][1][1],c.LiquidOccupancy[1][1][1]
+            assert(c.SolidMaterial[1][1][1]==(solid>0 and m.Rock or m.Air))
+            assert(math.abs(s-solid)<.004 and math.abs(l-liquid)<.004,x..": "..s.."/"..l)
+        end
+        local hemisphere=math.pi/96
+        check(-4,1-hemisphere,0)
+        check(0,1-hemisphere,0)
+        check(8,.5-hemisphere,.5)
+        check(16,.5,.5)
+        check(24,0,.5)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn explosion_craters_preserve_water_and_respect_mode() {
     let (lua,ctx,sched)=tests::setup_world(vec![json!({
         "id":"land","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,

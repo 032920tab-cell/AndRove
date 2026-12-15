@@ -7223,13 +7223,22 @@ pub(crate) mod terrain_voxels {
             for x in lo[0]..=hi[0] {
                 for y in lo[1]..=hi[1] {
                     for z in lo[2]..=hi[2] {
-                        let cell=[x,y,z];
-                        let d2:f64=(0..3).map(|k|((cell[k] as f64+0.5)*CELL_SIZE-center[k]).powi(2)).sum();
-                        if d2>radius*radius {continue}
-                        emit(cell,&|v| {
-                            if matches!(v.material,MATERIAL_WATER|MATERIAL_AIR) {return v}
-                            let material=if v.liquid==0 {MATERIAL_AIR} else {MATERIAL_WATER};
-                            Voxel::new(material,v.liquid)
+                        let cell = [x, y, z];
+                        let p = sub3(center, cell.map(|i| f64::from(i) * CELL_SIZE));
+                        let distance_sq: f64 = p.into_iter()
+                            .map(|c| (c - c.clamp(0., CELL_SIZE)).powi(2)).sum();
+                        if distance_sq >= radius * radius { continue; }
+                        emit(cell, &|v| {
+                            // A crater cuts the solid layer only. Preserve both
+                            // the liquid channel and any surviving custom solid.
+                            let height = v.solid_height();
+                            if height == 0. { return v; }
+                            let ball = water::Brush::new(0, p, &IDENTITY_ROT, [radius; 3]);
+                            let cut = ball.between(0., height);
+                            let occupancy = (f64::from(v.occupancy) - cut * 255.).round() as u8;
+                            if occupancy > 0 { return Voxel { occupancy, ..v }; }
+                            let material = if v.liquid == 0 { MATERIAL_AIR } else { MATERIAL_WATER };
+                            Voxel::new(material, v.liquid)
                         })?;
                     }
                 }
