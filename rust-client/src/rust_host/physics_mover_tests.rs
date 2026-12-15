@@ -3524,6 +3524,38 @@ fn spring_stops_carry_long_chains_in_compression_and_tension() {
 }
 
 #[test]
+fn linked_rod_cones_transmit_axial_load_through_a_heavy_chain() {
+    run(r#"
+        workspace.Gravity = 60
+        p.Anchored = true
+        local parts, links, points = {}, {}, {[0]=a}
+        for i=1,12 do
+            local q,b = body(0)
+            q.Position = p.Position - v(0,3*i,0)
+            if i == 12 then q.CustomPhysicalProperties = PhysicalProperties.new(30,0,0) end
+            parts[i],points[i] = q,b
+        end
+        for _,i in {7,2,5,8,12,1,3,10,9,4,11,6} do
+            local link = Instance.new("RodConstraint",workspace)
+            link.Length = 3
+            link.LimitsEnabled = true
+            link.LimitAngle0,link.LimitAngle1 = 100,100
+            link.Attachment0,link.Attachment1 = points[i-1],points[i]
+            if i%2 == 0 then link.Attachment0,link.Attachment1 = points[i],points[i-1] end
+            links[i] = link
+        end
+        step()
+        local weight = 0
+        for i=12,1,-1 do
+            weight += 60*parts[i].AssemblyMass
+            near(parts[i].AssemblyLinearVelocity,Vector3.zero,"velocity "..i)
+            near(parts[i].Position,p.Position-v(0,3*i,0),"position "..i)
+            near(links[i]:GetDebugAppliedForce(i%2),v(0,weight,0),"load "..i)
+        end
+    "#)
+}
+
+#[test]
 fn linked_rod_cone_supports_a_hanging_load_without_transverse_drift() {
     run(r#"
         workspace.Gravity = 60

@@ -395,10 +395,9 @@ fn solve_branch(
 
 fn bounds(mc: &MechanicalConstraintSpec) -> Option<(f64, f64)> {
     match mc.kind {
-        ConstraintKind::Rod {
-            length,
-            limits: None,
-        } if length > 1e-6 => Some((length, length)),
+        // Cone limits constrain transverse motion, not axial support.
+        // The linked settling pass projects both cones after this solve.
+        ConstraintKind::Rod { length, .. } if length > 1e-6 => Some((length, length)),
         ConstraintKind::Rope { length, .. } if length > 1e-6 => Some((0., length)),
         ConstraintKind::Spring {
             limits_enabled: true,
