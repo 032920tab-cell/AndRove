@@ -13,6 +13,15 @@ pub(super) struct Bounds {
 }
 
 impl Bounds {
+    const BOX_FACES: [[usize; 4]; 6] = [
+        [0, 1, 5, 4],
+        [2, 6, 7, 3],
+        [0, 2, 3, 1],
+        [4, 5, 7, 6],
+        [0, 4, 6, 2],
+        [1, 3, 7, 5],
+    ];
+
     // Faces index corners by positive X/Y/Z bits. A repeated last
     // index denotes a triangle. Normals point away from the solid.
     fn faces(self) -> &'static [[usize; 4]] {
@@ -31,14 +40,7 @@ impl Bounds {
                 [5, 3, 4, 4],
                 [4, 3, 0, 0],
             ],
-            _ => &[
-                [0, 1, 5, 4],
-                [2, 6, 7, 3],
-                [0, 2, 3, 1],
-                [4, 5, 7, 6],
-                [0, 4, 6, 2],
-                [1, 3, 7, 5],
-            ],
+            _ => &Self::BOX_FACES,
         }
     }
 
@@ -218,18 +220,119 @@ impl Cut {
             _ => 8.,
         };
         let total = factor * body.half.into_iter().product::<f64>();
+        self.result(body.center, total)
+    }
+
+    fn result(self, center: V, total: f64) -> Immersion {
         if self.volume <= total * 1e-12 {
             return Immersion::default();
         }
         Immersion {
             fraction: (self.volume / total).min(1.),
-            center: add3(body.center, scale3(self.moment, self.volume.recip())),
+            center: add3(center, scale3(self.moment, self.volume.recip())),
             gradient: self.slope.max(0.) / total,
             touches: true,
             submerged: false,
             shape_clipped: true,
         }
     }
+}
+
+fn cross(a: V, b: V) -> V {
+    std::array::from_fn(|i| {
+        let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+        a[j] * b[k] - a[k] * b[j]
+    })
+}
+
+// Each oriented triangle spans a signed tetrahedron with the part origin.
+// Intersect those solids with each cell; negative terms remove cavities.
+pub(super) fn mesh(
+    w: &crate::rust_host::world::World,
+    id: &str,
+    center: V,
+    rotation: [f64; 9],
+    half: V,
+    visit: impl FnOnce(&mut dyn FnMut(V, V, f64)),
+) -> Option<Immersion> {
+    let data = crate::rust_host::world::local_data(w, id)?;
+    let get = |key| {
+        data.local_overrides
+            .get(key)
+            .or_else(|| data.properties.get(key))
+    };
+    get("__MeshCovariance")?.as_array()?;
+    let geo = get("CollisionGeometry")?;
+    if geo["local_scaled"] != true {
+        return None;
+    }
+    let vertices = geo["vertices"].as_array()?;
+    let triangles = geo["triangles"].as_array()?;
+    let mut cells = Vec::new();
+    // Bound work for dense meshes and large snapshot/local edit overlaps.
+    let limit = 16384 / triangles.len().max(1);
+    visit(&mut |a, b, sign| {
+        if cells.len() <= limit && (0..3).all(|i| b[i] > a[i]) {
+            let cell = Bounds::cell(sub3(a, center), sub3(b, center));
+            let corners = cell.corners();
+            cells.push((corners, cell.planes(&corners), sign));
+        }
+    });
+    if cells.len() > limit {
+        return None;
+    }
+    let vertex = |index: &serde_json::Value| -> Option<V> {
+        let v = vertices.get(index.as_u64()? as usize)?;
+        let local = [v[0].as_f64()?, v[1].as_f64()?, v[2].as_f64()?];
+        Some(std::array::from_fn(|i| {
+            (0..3)
+                .map(|j| rotation[3 * i + j] * local[j] * half[j] * 2.)
+                .sum()
+        }))
+    };
+    let mut total = 0.;
+    let mut cut = Cut::default();
+    for tri in triangles {
+        let (a, b, c) = (vertex(&tri[0])?, vertex(&tri[1])?, vertex(&tri[2])?);
+        let dv = dot3(a, cross(b, c)) / 6.;
+        if dv == 0. {
+            continue;
+        }
+        total += dv;
+        let points = [[0.; 3], a, b, c];
+        let faces = [[1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1]];
+        let planes = faces.map(|face| {
+            let [p, q, r] = face.map(|i| points[i]);
+            let n = cross(sub3(q, p), sub3(r, p));
+            let normal = scale3(n, dv.signum() / length3(n));
+            (normal, dot3(normal, p))
+        });
+        let low = std::array::from_fn::<_, 3, _>(|i| a[i].min(b[i]).min(c[i]).min(0.));
+        let high = std::array::from_fn::<_, 3, _>(|i| a[i].max(b[i]).max(c[i]).max(0.));
+        for (corners, limits, weight) in &cells {
+            if (0..3).any(|i| high[i] <= corners[0][i] || low[i] >= corners[7][i]) {
+                continue;
+            }
+            let sign = weight * dv.signum();
+            for (face, (normal, _)) in faces.iter().zip(planes) {
+                let mut poly = [[0.; 3]; 10];
+                poly[..3].copy_from_slice(&face.map(|i| points[i]));
+                cut.face(poly, 3, normal, limits, sign, false);
+            }
+            for (face, &(normal, _)) in Bounds::BOX_FACES.iter().zip(limits) {
+                let mut poly = [[0.; 3]; 10];
+                poly[..4].copy_from_slice(&face.map(|i| corners[i]));
+                cut.face(poly, 4, normal, &planes, sign, true);
+            }
+        }
+    }
+    if total == 0. || !total.is_finite() {
+        return None;
+    }
+    cut.volume *= total.signum();
+    cut.moment = scale3(cut.moment, total.signum());
+    cut.slope *= total.signum();
+    Some(cut.result(center, total.abs()))
 }
 
 #[test]

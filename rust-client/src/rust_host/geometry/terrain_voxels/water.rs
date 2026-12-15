@@ -95,7 +95,7 @@ pub(crate) fn sample(
     max: [f64; 3],
     sensor: bool,
 ) -> Immersion {
-    sample_bounds(ctx, id, min, max, sensor, None, None, None)
+    sample_bounds(ctx, id, min, max, sensor, None, None, None, None)
 }
 
 pub(crate) fn sample_bounds(
@@ -107,6 +107,7 @@ pub(crate) fn sample_bounds(
     sphere: Option<([f64; 3], f64)>,
     cylinder_axis: Option<usize>,
     oriented: Option<([f64; 3], [f64; 9], [f64; 3], u8)>,
+    mesh: Option<(&str, [f64; 3], [f64; 9], [f64; 3])>,
 ) -> Immersion {
     with_grid(ctx, id, |grid| {
         let w = ctx.borrow();
@@ -280,7 +281,7 @@ pub(crate) fn sample_bounds(
                     return cut.finish(p, r);
                 }
             }
-            if !sensor && wet.fraction < 1. && (cylinder_axis.is_some() || oriented.is_some()) {
+            if !sensor && wet.fraction < 1. && (cylinder_axis.is_some() || oriented.is_some() || mesh.is_some()) {
                 let p = std::array::from_fn(|i| min[i] + size[i] * 0.5);
                 // A single planar shore already has a cheaper analytic solution
                 // in the controller. Revisit cells only for compound boundaries.
@@ -289,6 +290,11 @@ pub(crate) fn sample_bounds(
                     (offset - size[i] * 0.5 * (1. - wet.fraction)).abs() <= size[i] * 5e-9
                 }) {
                     return wet;
+                }
+                if let Some((part, center, rotation, half)) = mesh {
+                    if let Some(cut) = box_cut::mesh(&w, part, center, rotation, half, visit) {
+                        return cut;
+                    }
                 }
                 if let Some(axis) = cylinder_axis {
                     let mut cut = CylinderCut::default();
