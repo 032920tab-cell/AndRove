@@ -1731,7 +1731,8 @@ impl RayCache {
                 default_group = node_has_default_group(node);
                 solid = node.local_overrides.get("CanCollide")
                     .or_else(|| node.properties.get("CanCollide"))
-                    .and_then(Json::as_bool) != Some(false);
+                    .and_then(Json::as_bool) != Some(false)
+                    && node.local_overrides.get("__AvatarCollider") != Some(&Json::Bool(true));
                 read_node_size_and_frame(world, node, class_name)
             })
         } else {
@@ -2814,7 +2815,9 @@ fn filtered_in_world(
         if can_collide == Some(false) {
             return Ok(false);
         }
-    } else if can_collide == Some(false) && read_bool_prop_fast(world, id, "CanQuery") == Some(false) {
+    } else if (can_collide == Some(false)
+        || world::local_fields(world, id).is_some_and(|fields| fields.get("__AvatarCollider") == Some(&Json::Bool(true))))
+        && read_bool_prop_fast(world, id, "CanQuery") == Some(false) {
         return Ok(false);
     }
 

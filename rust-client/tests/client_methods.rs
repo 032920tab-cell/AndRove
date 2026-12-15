@@ -1412,9 +1412,9 @@ fn avatar_provider_controls_conformance_clothing_and_rig_collision() {
         assert(clothed.Shirt==41 and clothed.Pants==42 and d.Shirt==0)
         local rig=game.Players:CreateHumanoidModelFromDescriptionAsync(Instance.new("HumanoidDescription"),Enum.HumanoidRigType.R15)
         rig.Humanoid:ApplyAvatarRulesAsync(nil)
-        assert(rig.Humanoid.UsesAvatarCollider and rig.AvatarCollider.Size==Vector3.new(2,4,2))
+        assert(rig.Humanoid.UsesAvatarCollider and rig.CollisionPart.Size==Vector3.new(2,4,2))
         rig.Humanoid:ApplyAvatarRulesAsync({})
-        assert(not rig.Humanoid.UsesAvatarCollider and not rig:FindFirstChild("AvatarCollider"))
+        assert(not rig.Humanoid.UsesAvatarCollider and not rig:FindFirstChild("CollisionPart"))
     "#);
 }
 

@@ -778,15 +778,27 @@ pub(crate) fn warm_api_tables() {
     let _ = catalog();
 }
 
-/// Canonical enum name for a class property from the pinned API dump.
+// Public properties present in reflection.tsv but newer than the pinned
+// API dump. Keep the generated tables an exact representation of that dump.
+fn extra_property(class: &str, key: &str) -> Option<(&'static str, &'static str)> {
+    match (class, key) {
+        ("AvatarCollisionRules", "TouchAndQueryDetectionMode") =>
+            Some(("Enum", "AvatarSettingsTouchAndQueryDetectionMode")),
+        ("AvatarCollisionRules", "HitboxSize") => Some(("DataType", "Vector3")),
+        _ => None,
+    }
+}
+
+/// Canonical enum name for a class property.
 pub(crate) fn property_enum_ref(class: &str, key: &str) -> Option<&'static str> {
-    api::optional(api::member(class, key)?[4])
+    api::member(class, key).and_then(|m| api::optional(m[4]))
+        .or_else(|| extra_property(class,key).and_then(|(kind,name)| (kind=="Enum").then_some(name)))
 }
 
 /// Whether the API dump declares any member (property, function, event,
 /// callback) named `key` directly on `class`.
 pub(crate) fn api_declares(class: &str, key: &str) -> bool {
-    api::member(class, key).is_some()
+    api::member(class, key).is_some() || extra_property(class,key).is_some()
 }
 
 /// The API dump's MemberType ("Property", "Function", "Event", "Callback")
@@ -794,6 +806,7 @@ pub(crate) fn api_declares(class: &str, key: &str) -> bool {
 /// "ReadOnly".
 pub(crate) fn api_member_kind(class: &str, key: &str) -> Option<&'static str> {
     api::member(class, key).map(|member| api::KINDS[(member[1] & 255) as usize])
+        .or_else(|| extra_property(class,key).map(|_| "Property"))
 }
 
 pub(super) fn parallel_unsafe(class: &str, key: &str) -> Option<bool> {
@@ -845,7 +858,7 @@ pub(super) fn api_property_known(name: &str) -> bool {
 
 /// The API dump's declared ValueType (category, name) of `class.key`.
 pub(crate) fn api_property_type(class: &str, key: &str) -> Option<(&'static str, &'static str)> {
-    let member = api::member(class, key)?;
+    let Some(member) = api::member(class,key) else { return extra_property(class,key) };
     Some((api::optional(member[2])?, api::optional(member[3])?))
 }
 

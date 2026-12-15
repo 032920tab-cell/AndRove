@@ -104,7 +104,7 @@ end
 local body={"Head","LeftArm","RightArm","LeftLeg","RightLeg","Torso"}
 local categories={
     AvatarBodyRules={"BuildMode","ScaleMode","CustomBuildBodyType","CustomBuildHead","CustomBuildHeight","CustomBuildProportions","CustomBuildWidth","CustomWorldHeight","AvatarType"},
-    AvatarCollisionRules={"CollisionMode","SingleColliderSize","BodyPartsCollidableOnDeath"},
+    AvatarCollisionRules={"CollisionMode","SingleColliderSize","BodyPartsCollidableOnDeath","TouchAndQueryDetectionMode","HitboxSize"},
     AvatarAccessoryRules={"AccessoryMode","LimitBounds","LimitMethod","EnableEmissives","EnableSound","EnableVFX"},
     AvatarClothingRules={"ClothingMode","LimitBounds","ClassicPantsOverride","ClassicShirtOverride","ClassicTShirtOverride"},
     AvatarAnimationRules={"AnimationPacksMode"},
@@ -197,7 +197,7 @@ local function rulesTable(config)
                     elseif type(v)=="string" then v=default.EnumType:FromName(v) end
                     assert(v and v.EnumType==default.EnumType)
                 else assert(typeof(v)==typeof(default)) end
-                if k=="SingleColliderSize" then assert(v.X>0 and v.Y>0 and v.Z>0) end
+                if k=="SingleColliderSize" or k=="HitboxSize" then assert(v.X>0 and v.Y>0 and v.Z>0) end
                 checker[k]=v
                 row[k]=checker[k]
             end)
@@ -212,33 +212,53 @@ end
 
 local function collision(h,model,rule)
     local cache=state(h)
-    if cache.collider then
-        if cache.collider.Parent==model then cache.collider:Destroy() end
-        for part,canCollide in cache.original do
-            if part.Parent==model then part.CanCollide=canCollide end
-        end
-        cache.collider,cache.original=nil,nil
-    end
     local single=rule.CollisionMode==Enum.AvatarSettingsCollisionMode.SingleCollider
+    local root=model:FindFirstChild("HumanoidRootPart")
+    if single then assert(root and root:IsA("BasePart"),"Character has no root") end
+    if cache.collider then
+        if cache.collider.Parent==cache.rig then cache.collider:Destroy() end
+        for part,flags in cache.original do
+            if part.Parent then
+                part.CanTouch=flags[2]
+                part.CanQuery=flags[3]
+                part.CanCollide=flags[1]
+            end
+        end
+        cache.collider,cache.original,cache.rig=nil,nil,nil
+    end
     if single then
-        local root=assert(model:FindFirstChild("HumanoidRootPart"),"Character has no root")
+        local detect=rule.TouchAndQueryDetectionMode==Enum.AvatarSettingsTouchAndQueryDetectionMode.UseCollider
         local part=Instance.new("Part")
-        part.Name="AvatarCollider"
+        part.Name="CollisionPart"
         part.Size=rule.SingleColliderSize or Vector3.new(2,3,1)
         part.Transparency=1
         part.Massless=true
-        part.CFrame=root.CFrame
+        part.CanTouch=detect
+        part.CanQuery=detect
+        set(part,"__AvatarCollider",true)
         local original={}
-        for _,bodyPart in model:GetChildren() do
+        local top,bottom=-math.huge,math.huge
+        for _,bodyPart in model:GetDescendants() do
             if bodyPart:IsA("BasePart") then
-                original[bodyPart]=bodyPart.CanCollide
+                if bodyPart.Parent==model and h:GetBodyPartR15(bodyPart)~=Enum.BodyPartR15.Unknown then
+                    local cf=root.CFrame:ToObjectSpace(bodyPart.CFrame)
+                    local size=bodyPart.Size
+                    local half=(math.abs(cf.RightVector.Y)*size.X+math.abs(cf.UpVector.Y)*size.Y+math.abs(cf.LookVector.Y)*size.Z)/2
+                    top=math.max(top,cf.Position.Y+half)
+                    bottom=math.min(bottom,cf.Position.Y-half)
+                end
+                original[bodyPart]={bodyPart.CanCollide,bodyPart.CanTouch,bodyPart.CanQuery}
                 bodyPart.CanCollide=false
+                bodyPart.CanTouch=not detect
+                bodyPart.CanQuery=not detect
             end
         end
+        local half=part.Size.Y/2
+        part.CFrame=root.CFrame*CFrame.new(0,math.max(top-half,bottom+half),0)
         local weld=Instance.new("WeldConstraint",part)
         weld.Part0,weld.Part1=root,part
         part.Parent=model
-        cache.collider,cache.original=part,original
+        cache.collider,cache.original,cache.rig=part,original,model
     end
     set(h,"BodyPartsCollidableOnDeath",rule.BodyPartsCollidableOnDeath~=false)
     set(h,"UsesAvatarCollider",single)

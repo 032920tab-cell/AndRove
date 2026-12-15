@@ -726,6 +726,63 @@ fn versioned_asset_templates_are_cloned_and_can_create_mesh_parts() -> Result<()
 }
 
 #[test]
+fn single_collider_separates_physics_from_avatar_queries() -> Result<()> {
+    let (lua, _w) = setup()?;
+    let sched = scheduler_for(&lua)?;
+    lua.load(r#"
+        local rig=game.Players:CreateHumanoidModelFromDescriptionAsync(Instance.new("HumanoidDescription"),Enum.HumanoidRigType.R15)
+        rig.Parent=workspace
+        local h=rig.Humanoid
+        local tool=Instance.new("Tool",rig)
+        local handle=Instance.new("Part",tool)
+        handle.Name="Handle"
+        handle.CanTouch=false
+        local param=RaycastParams.new()
+        param.FilterType=Enum.RaycastFilterType.Include
+        local function ray(p,physical)
+            param.FilterDescendantsInstances={p}
+            param.RespectCanCollide=physical
+            return workspace:Raycast(p.Position+Vector3.new(0,0,10),Vector3.new(0,0,-20),param)
+        end
+        h:ApplyAvatarRulesAsync({AvatarCollisionRules={CollisionMode="SingleCollider"}})
+        local box=rig.CollisionPart
+        assert(box.CanCollide and not box.CanQuery and not box.CanTouch)
+        assert(math.abs(box.Position.Y+box.Size.Y/2-rig.Head.Position.Y-rig.Head.Size.Y/2)<.01)
+        assert(not handle.CanCollide)
+        assert(not ray(box,false) and ray(box,true).Instance==box)
+        assert(ray(rig.Head,false).Instance==rig.Head and not ray(rig.Head,true))
+        local rules=Instance.new("AvatarRules")
+        local c=Instance.new("AvatarCollisionRules",rules)
+        c.CollisionMode=Enum.AvatarSettingsCollisionMode.SingleCollider
+        c.TouchAndQueryDetectionMode=Enum.AvatarSettingsTouchAndQueryDetectionMode.UseCollider
+        h:ApplyAvatarRulesAsync(rules)
+        box=rig.CollisionPart
+        assert(box.CanTouch and ray(box,false).Instance==box)
+        assert(not rig.Head.CanTouch and not ray(rig.Head,false) and not ray(handle,false))
+        local trigger=Instance.new("Part",workspace)
+        trigger.Size=Vector3.new(8,8,8)
+        trigger.CFrame=box.CFrame
+        trigger.CanCollide=false
+        trigger.Anchored=true
+        hits=0
+        trigger.Touched:Connect(function(part)
+            if part:IsDescendantOf(rig) then
+                assert(part==box,part.Name)
+                hits+=1
+            end
+        end)
+        workspace:StepPhysics(.01)
+        cleanup=function()
+        h:ApplyAvatarRulesAsync({})
+        assert(handle.CanCollide and not handle.CanTouch and handle.CanQuery)
+        assert(rig.Head.CanTouch and rig.Head.CanQuery and box.Parent==nil)
+        end
+    "#).exec()?;
+    tick(&lua,&sched);
+    lua.load("assert(hits==1,tostring(hits)); cleanup()").exec()
+}
+
+#[test]
 fn avatar_death_collision_respects_rig_rules_and_manual_state_machines() -> Result<()> {
     let (lua, _w) = setup()?;
     let sched = scheduler_for(&lua)?;
@@ -742,7 +799,7 @@ fn avatar_death_collision_respects_rig_rules_and_manual_state_machines() -> Resu
         h:ApplyAvatarRulesAsync({AvatarCollisionRules={CollisionMode="SingleCollider"}})
         assert(h:GetCanCollideOnDeath(r.LeftHand,false))
         assert(not h:GetCanCollideOnDeath(r.HumanoidRootPart,true))
-        assert(not h:GetCanCollideOnDeath(r.AvatarCollider,false))
+        assert(not h:GetCanCollideOnDeath(r.CollisionPart,false))
         local other=Instance.new("Part",r)
         assert(not h:GetCanCollideOnDeath(other,false))
         other.Parent=Instance.new("Accessory",r)
@@ -812,11 +869,11 @@ fn avatar_rules_apply_atomically_and_makeup_tracks_the_rendered_decal() -> Resul
         assert(n==2 and rig.Head.Makeup~=decal)
         local before=rig.Head.CanCollide
         h:ApplyAvatarRulesAsync({AvatarRules={AvatarCollisionRules={CollisionMode="SingleCollider",SingleColliderSize=p(1,2,3)}}})
-        local collider=rig.AvatarCollider
+        local collider=rig.CollisionPart
         assert(h.UsesAvatarCollider and collider.Size==p(1,2,3) and not rig.Head.CanCollide)
         local ok,reason=pcall(h.ApplyAvatarRulesAsync,h,{AvatarCollisionRules={Typos=true,CollisionMode="bad"}})
         assert(not ok and reason:find("Typos") and reason:find("CollisionMode"))
-        assert(rig.AvatarCollider==collider)
+        assert(rig.CollisionPart==collider)
         h:ApplyAvatarRulesAsync(nil)
         assert(not h.UsesAvatarCollider and collider.Parent==nil and rig.Head.CanCollide==before)
     "#).exec()
