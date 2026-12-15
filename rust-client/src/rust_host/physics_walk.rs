@@ -432,6 +432,7 @@ impl Nearby<'_> {
                 }
             }
             let m = &mut walk.motion;
+            let previous = m.state;
             let [px, py, pz] = m.position;
             let mut rotating = None;
             m.step_with_contacts(
@@ -465,6 +466,16 @@ impl Nearby<'_> {
                 // Use the actual destination after wall clipping for running
                 // feedback, relative velocity and subsequent takeoff.
                 walk.base = surface.at([m.position[0], height, m.position[2]]);
+            }
+            if m.state != previous {
+                match m.state {
+                    motion::SWIMMING => m.record_entry_speed(len3(m.velocity)),
+                    motion::CLIMBING => m.record_entry_speed(m.velocity[1]),
+                    motion::RUNNING => m.record_entry_speed(
+                        (m.velocity[0] - walk.base[0]).hypot(m.velocity[2] - walk.base[2])
+                    ),
+                    _ => {}
+                }
             }
         }
         let m = &walk.motion;

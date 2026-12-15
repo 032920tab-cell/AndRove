@@ -784,7 +784,8 @@ fn pool_visit_between_dry_endpoints_reports_ordered_state_changes() {
         root.Position = v(-20,24,0)
         h.WalkSpeed = 240
         h:Move(v(1,0,0))
-        changes, falling = {}, {}
+        changes, falling, strokes = {}, {}, {}
+        h.Swimming:Connect(function(speed) table.insert(strokes,speed) end)
         h.StateChanged:Connect(function(old,new)
             table.insert(changes,old.Name..">"..new.Name)
         end)
@@ -799,6 +800,7 @@ fn pool_visit_between_dry_endpoints_reports_ordered_state_changes() {
         local log = table.concat(changes,",")
         assert(log=="Running>Freefall,Freefall>Swimming,Swimming>Freefall",log)
         assert(table.concat(falling,",")=="true,false,true",table.concat(falling,","))
+        assert(#strokes==1 and math.abs(strokes[1]-210)<.001, "swim speeds: "..table.concat(strokes,","))
     "#).exec().unwrap();
 }
 

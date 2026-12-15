@@ -115,7 +115,7 @@ pub(crate) struct Motion {
     pub floor: Option<Floor>,
     /// Ground contacts (touchdowns and supported steps) in the last call.
     pub contacts: usize,
-    transitions: Vec<u8>,
+    transitions: Vec<(u8, f32)>,
     /// The body is sliding on a surface too steep to stand on: the Humanoid's
     /// walk control does not hold it there.
     pub(crate) sliding: bool,
@@ -143,17 +143,24 @@ impl Motion {
             if self.transitions.len() >= MAX_TRANSITIONS {
                 self.transitions.remove(0);
             }
-            self.transitions.push(state);
+            self.transitions.push((state, 0.));
         }
     }
 
-    /// State changes since the last call, oldest first.
-    pub(crate) fn transitions(&self) -> &[u8] {
+    /// Entry speeds are sampled after collision resolution, before later
+    /// substeps can replace the velocity with another gait's speed.
+    pub(crate) fn transitions(&self) -> &[(u8, f32)] {
         &self.transitions
     }
 
+    pub(crate) fn record_entry_speed(&mut self, speed: f64) {
+        if let Some((_, value)) = self.transitions.last_mut() {
+            *value = speed as f32;
+        }
+    }
+
     pub(crate) fn take_transitions(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.transitions)
+        self.transitions.drain(..).map(|(state, _)| state).collect()
     }
 
     /// Jump at `speed` if the Humanoid can (standing, landed, climbing, seated,

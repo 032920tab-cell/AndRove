@@ -5576,10 +5576,13 @@ fn finalize_humanoid_step(
         // or land and leave a ledge. Preserve intermediate edges; the final
         // state below also accounts for contacts with moving assemblies.
         if let Some((_, prior)) = asm.walk.as_ref().and_then(|w| w.motion.transitions().split_last()) {
-            for &state in prior {
+            for &(state, speed) in prior {
                 if i32::from(state) != cur_state {
                     emit_humanoid_state_change(lua, ctx, hid, i32::from(state))?;
                     cur_state = read_humanoid_state(ctx, hid);
+                    if cur_state == i32::from(state) && matches!(state, 4 | 8 | 12) {
+                        emit_gait_speed(lua, ctx, state_rc, hid, state, f64::from(speed), true)?;
+                    }
                 }
             }
         }
@@ -5591,12 +5594,6 @@ fn finalize_humanoid_step(
             let entered_running = cur_state != 8;
             if entered_running {
                 emit_humanoid_state_change(lua, ctx, hid, 8)?;
-                // Roblox fires Running on entering the state even at the same
-                // speed (landing at 0 after a jump): the Animate script leaves
-                // its fall pose on that event.
-                if let Some(ctrl) = state_rc.borrow_mut().active_humanoids.get_mut(hid) {
-                    ctrl.last_speed = -1.0;
-                }
             }
             let horiz_speed = if arrived_after_step {
                 0.0
@@ -5604,52 +5601,20 @@ fn finalize_humanoid_step(
                 let base = asm.walk.as_ref().map_or([0.; 3], |w| w.base);
                 (asm.lin_vel[0] - base[0]).hypot(asm.lin_vel[2] - base[2])
             };
-            let prev_speed = state_rc
-                .borrow()
-                .active_humanoids
-                .get(hid)
-                .map_or(-1.0, |c| c.last_speed);
-            if (horiz_speed - prev_speed).abs() > 1.0e-3 {
-                if let Some(ctrl) = state_rc.borrow_mut().active_humanoids.get_mut(hid) {
-                    ctrl.last_speed = horiz_speed;
-                }
-                world::set_engine_property(
-                    ctx,
-                    hid,
-                    "__HumanoidRunningFeedback",
-                    json!(horiz_speed),
-                    None,
-                )?;
-                if signals::has_receivers(lua, ctx, hid, "Running")? {
-                    signals::fire(
-                        lua,
-                        ctx,
-                        hid,
-                        "Running",
-                        MultiValue::from_vec(vec![Value::Number(horiz_speed)]),
-                    )?;
-                }
-            }
+            // Re-entering Running at the same speed still ends the fall animation.
+            emit_gait_speed(lua, ctx, state_rc, hid, 8, horiz_speed, entered_running)?;
         } else if let Some(walk) = asm.walk.as_ref() {
             if matches!(walk.motion.state, 4 | 5 | 12) && cur_state != walk.motion.state as i32 {
                 emit_humanoid_state_change(lua, ctx, hid, walk.motion.state as i32)?;
             }
             if matches!(walk.motion.state, 4 | 12) {
-                let (event, speed) = if walk.motion.state == 4 {
-                    ("Swimming", if arrived_after_step { 0. } else { len3(asm.lin_vel) })
+                let speed = if walk.motion.state == 4 {
+                    if arrived_after_step { 0. } else { len3(asm.lin_vel) }
                 } else {
-                    ("Climbing", asm.lin_vel[1])
+                    asm.lin_vel[1]
                 };
-                let changed = state_rc.borrow_mut().active_humanoids.get_mut(hid)
-                    .is_some_and(|ctrl| {
-                        let changed = cur_state != walk.motion.state as i32 || (speed - ctrl.last_speed).abs() > 1.0e-3;
-                        ctrl.last_speed = speed;
-                        changed
-                    });
-                if changed && signals::has_receivers(lua, ctx, hid, event)? {
-                    signals::fire(lua, ctx, hid, event,
-                        MultiValue::from_vec(vec![Value::Number(speed)]))?;
-                }
+                let entered = cur_state != i32::from(walk.motion.state);
+                emit_gait_speed(lua, ctx, state_rc, hid, walk.motion.state, speed, entered)?;
             }
         } else if asm.lin_vel[1] <= 0.0 && cur_state != 5 {
             emit_humanoid_state_change(lua, ctx, hid, 5)?;
@@ -5682,6 +5647,36 @@ fn finalize_humanoid_step(
         st.active_roots.remove(asm.root_id.as_ref());
     }
 
+    Ok(())
+}
+
+fn emit_gait_speed(
+    lua: &Lua,
+    ctx: &world::WorldRef,
+    state_rc: &Rc<RefCell<LocalPhysicsState>>,
+    hid: &str,
+    state: u8,
+    speed: f64,
+    entered: bool,
+) -> mlua::Result<()> {
+    let event = match state {
+        4 => "Swimming",
+        8 => "Running",
+        12 => "Climbing",
+        _ => return Ok(()),
+    };
+    if let Some(ctrl) = state_rc.borrow_mut().active_humanoids.get_mut(hid) {
+        if !entered && (speed - ctrl.last_speed).abs() <= 1.0e-3 {
+            return Ok(());
+        }
+        ctrl.last_speed = speed;
+    }
+    if state == 8 {
+        world::set_engine_property(ctx, hid, "__HumanoidRunningFeedback", json!(speed), None)?;
+    }
+    if signals::has_receivers(lua, ctx, hid, event)? {
+        signals::fire(lua, ctx, hid, event, MultiValue::from_vec(vec![Value::Number(speed)]))?;
+    }
     Ok(())
 }
 

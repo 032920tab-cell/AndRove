@@ -321,6 +321,27 @@ fn floor_material_follows_the_actual_terrain_cell() {
 }
 
 #[test]
+fn climbing_speed_survives_passing_the_top_in_one_step() {
+    let (lua, ctx, sched) = tests::hero_world();
+    lua.load(r#"
+        local h=workspace.Hero.Humanoid
+        speeds={}
+        h.Climbing:Connect(function(s) table.insert(speeds,s) end)
+        local p=Instance.new("TrussPart", workspace)
+        p.Size=Vector3.new(2,8,2)
+        p.CFrame=CFrame.new(4,4,0)
+        p.Anchored=true
+        h:Move(Vector3.xAxis,false)
+        workspace:StepPhysics(1)
+        assert(h:GetState().Name~="Climbing")
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+    lua.load(r#"
+        assert(#speeds==1 and math.abs(speeds[1]-14)<.01,"climb speeds: "..table.concat(speeds,","))
+    "#).exec().unwrap();
+}
+
+#[test]
 fn climbing_signal_tracks_hanging_and_reversing() {
     let (lua, ctx, sched) = tests::hero_world();
     let step = |n| tests::pump_frames(&lua, &ctx, &sched, n, 1. / 60.);
