@@ -1775,7 +1775,7 @@ pub(super) fn box_support(
         friction = Some(mu);
         height = h;
         let start = points.len();
-        if !box_contact::floor_points(body.center(), &piece, &tile, |p| points.push(p)) {
+        if !box_contact::face_points(body.center(), [0.,1.,0.], &piece, &tile, |[x,_,z]| points.push([x,0.,z])) {
             return None;
         }
         if start == 0 { support_frame = piece.rotation; }
@@ -1880,6 +1880,16 @@ fn vertex_ledge(
     body: &mut SimulatedAssembly, contacts: impl ExactSizeIterator<Item = ([f64; 3], f64, [f64; 3])>,
     travel: [f64; 3], h: f64, load: f64,
 ) -> Option<Support> {
+    solve_face(body, contacts.map(|([x,_,z], mu, v)| ([x,-h,z],mu,v)),
+        [travel[0], -load, travel[2]], IDENTITY_ROT)
+}
+
+fn solve_face(
+    body: &mut SimulatedAssembly, contacts: impl ExactSizeIterator<Item = ([f64; 3], f64, [f64; 3])>,
+    mut linear: [f64; 3], frame: [f64; 9],
+) -> Option<Support> {
+    let local = transpose_mat(&frame);
+    let load = -linear[1];
     if body.inertia.is_none() { return None; }
     struct Vertex {
         mu: f64,
@@ -1891,12 +1901,14 @@ fn vertex_ledge(
         impulse: [f64; 3],
     }
     let mut vertices = Vec::with_capacity(contacts.len());
-    for ([x, _, z], mu, surface) in contacts {
-        let arm = [x, -h, z];
+    for (arm, mu, surface) in contacts {
         // Map unit velocity changes at the center to angular changes
         // once per vertex, outside the contact iterations.
         let spin = [[1.,0.,0.], [0.,1.,0.], [0.,0.,1.]]
-            .map(|axis| body.spin(scale3(cross3(arm, axis), body.mass)));
+            .map(|axis| {
+                let torque = scale3(cross3(arm, axis), body.mass);
+                mul_mat_vec(&local, body.spin(mul_mat_vec(&frame, torque)))
+            });
         let response = spin.map(|w| cross3(w, arm));
         let normal_gain = 1. / (1. + response[1][1]);
         // A shared tangent step preserves the direction of sliding
@@ -1904,8 +1916,7 @@ fn vertex_ledge(
         let tangent_gain = 1. / (1. + response[0][0].max(response[2][2]) + response[0][2].abs());
         vertices.push(Vertex { mu, surface, arm, spin, normal_gain, tangent_gain, impulse: [0.; 3] });
     }
-    let mut linear = [travel[0], -load, travel[2]];
-    let mut angular = body.ang_vel;
+    let mut angular = mul_mat_vec(&local, body.ang_vel);
     for _ in 0..64 {
         let mut largest = 0_f64;
         for v in &mut vertices {
@@ -1927,8 +1938,8 @@ fn vertex_ledge(
         }
         if largest <= 1e-18 * load * load { break; }
     }
-    body.lin_vel = linear;
-    body.ang_vel = angular;
+    body.lin_vel = mul_mat_vec(&frame, linear);
+    body.ang_vel = mul_mat_vec(&frame, angular);
     // A descending center is compatible with free flight only if
     // every point of the contact patch is moving away from the floor.
     Some(if vertices.iter().all(|v| linear[1] + cross3(angular, v.arm)[1] > 1e-7) {
@@ -1976,6 +1987,44 @@ fn sliding_ledge(
         return true;
     }
     false
+}
+
+// Express coplanar patches in a right-handed frame with local Y
+// pointing out of the obstacle. Inertia remains in world space.
+pub(super) fn rotating_face_support(
+    ctx: &world::WorldRef, body: &mut SimulatedAssembly, colliders: Colliders<'_>,
+    surfaces: &[SurfaceProps], first: Patch, ties: &[Patch],
+) -> Option<Support> {
+    let n = normalize3(first.2.normal);
+    if first.2.area <= 0. || body.horizontal_drive || body.local_mesh.is_some()
+        || body.humanoid_id.is_some() || len3(cross3(body.ang_vel, n)) < 1e-8
+    { return None; }
+    let seed = if n[0].abs() < 0.8 { [1.,0.,0.] } else { [0.,0.,1.] };
+    let z = normalize3(cross3(seed, n));
+    let x = cross3(n, z);
+    let local = [x[0],x[1],x[2], n[0],n[1],n[2], z[0],z[1],z[2]];
+    let linear = mul_mat_vec(&local, body.lin_vel);
+    let center = body.center();
+    let mut contacts = Vec::new();
+    for &(member, index, face) in std::iter::once(&first).chain(ties) {
+        let col = colliders.get(index);
+        if face.area <= 0. || col.shape & precise::MESH != 0 { return None; }
+        let (id, _, piece, _) = solids(body).nth(member)?;
+        let tile = precise::posed(ctx, &col.id, col.shape, col.bounds)?;
+        if piece.shape != 1 || tile.shape != 1 { return None; }
+        let props = if body.compound() { read_surface_props(ctx, id) } else { body.surface };
+        let (mu, bounce) = combine_surface_props(props, col.surface(surfaces));
+        let motion = summaries::Motion::fixed(ctx, col);
+        if !box_contact::face_points(center, n, &piece, &tile, |arm| {
+            let mut target = mul_mat_vec(&local, motion.at(add3(center, arm)));
+            let approach = (target[1] - linear[1] - dot3(n, cross3(body.ang_vel, arm))).max(0.);
+            target[1] = (target[1] + approach * contact_restitution(approach, bounce)).max(0.);
+            contacts.push((mul_mat_vec(&local, arm), mu, target));
+        }) { return None; }
+    }
+    contacts.sort_unstable_by(|a,b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    contacts.dedup();
+    solve_face(body, contacts.into_iter(), linear, transpose_mat(&local))
 }
 
 pub(super) fn vertical_box_support(

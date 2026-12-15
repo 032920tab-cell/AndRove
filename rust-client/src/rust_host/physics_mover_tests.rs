@@ -208,6 +208,37 @@ fn rotating_overhang_cannot_push_off_empty_space() {
 }
 
 #[test]
+fn rotating_edges_rebound_from_walls_ceilings_and_inclines() {
+    run(r#"
+        for _,rot in {CFrame.Angles(0,0,math.pi/2),CFrame.Angles(math.pi,0,0),
+                      CFrame.Angles(.31,.45,.76)} do
+            for _,speed in {0,2,-15} do
+                local wall,cube=body(0),body(0)
+                wall.Anchored,wall.CanCollide=true,true
+                wall.Size=v(8,2,8)
+                cube.CFrame=CFrame.new(0,50,0)*rot
+                wall.CFrame=cube.CFrame*CFrame.new(0,-2,0)
+                cube.CanCollide=true
+                for _,part in {wall,cube} do
+                    part.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                end
+                local rate=if speed<0 then 3 else 12
+                cube.AssemblyLinearVelocity=rot*v(0,speed,0)
+                cube.AssemblyAngularVelocity=rot*v(0,0,rate)
+                step()
+                local kick=1.5*(rate-speed)/2.5
+                local lift=if speed<0 then -.5*speed else speed+kick
+                local spin=if speed<0 then -.5*rate else rate-1.5*kick
+                near(cube.AssemblyLinearVelocity,rot*v(0,lift,0),"wall lift")
+                near(cube.AssemblyAngularVelocity,rot*v(0,0,spin),"wall spin")
+                cube:Destroy()
+                wall:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
 fn descending_edge_rebounds_even_when_the_center_is_rising() {
     run(r#"
         for _,speed in {0,2} do

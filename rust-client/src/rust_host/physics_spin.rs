@@ -492,14 +492,14 @@ fn cast(a: Flight, b: Flight, limit: f64, check_edges: bool) -> Result<Option<(f
                     b.velocity(time, face.point, wb),
                 );
                 if dot3(relative, face.normal) >= -1e-9 {
-                    // A flat box can rotate into a fixed floor even as
-                    // its centroid rises. Test only the clipped footprint.
+                    // A box can rotate into a fixed face even as its
+                    // centroid retreats. Test only the clipped footprint.
                     if check_edges && p.shape == 1 && q.shape == 1 && face.area > 0.
-                        && face.normal[1] > 1. - 1e-12 && (wa[0] != 0. || wa[2] != 0.)
+                        && len3(cross3(wa, face.normal)) > 1e-8
                     {
                         let mut closing = false;
-                        box_contact::floor_points(a.pivot(time), &p, &q, |arm| {
-                            closing |= a.linear[1] + cross3(wa, arm)[1] < -1e-8;
+                        box_contact::face_points(a.pivot(time), face.normal, &p, &q, |arm| {
+                            closing |= dot3(add3(a.linear, cross3(wa, arm)), face.normal) < -1e-8;
                         });
                         if closing { return Ok(Some((time, face))); }
                     }
@@ -606,6 +606,11 @@ impl Wall {
             }
         }
         body.ensure_inertia(ctx);
+        if self.face.normal[1] < 1. - 1e-12 && round::rotating_face_support(
+            ctx, body, colliders, surfaces, (self.member, self.collider, self.face), &self.tied,
+        ).is_some() {
+            return;
+        }
         if round::vertical_box_support(
             ctx, body, colliders, surfaces, (self.member, self.collider, self.face), &self.tied,
         ).is_some() {

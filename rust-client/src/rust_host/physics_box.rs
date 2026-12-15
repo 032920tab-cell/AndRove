@@ -254,23 +254,22 @@ fn clipped_face(reference: &BoxPose, k: usize, incident: &BoxPose, outward: V) -
     (origin, poly, count)
 }
 
-pub(super) fn floor_points(
-    center: V, member: &geometry::PosedPrimitive,
+pub(super) fn face_points(
+    center: V, normal: V, member: &geometry::PosedPrimitive,
     tile: &geometry::PosedPrimitive, mut visit: impl FnMut(V),
 ) -> bool {
     let floor = BoxPose::from_frame(tile.position, tile.rotation, scale3(tile.size, 0.5));
-    if !floor.axes.iter().any(|a| a[1].abs() > 1. - 1e-12) { return false; }
+    if !floor.axes.iter().any(|a| dot3(*a, normal).abs() > 1. - 1e-12) { return false; }
     let base = BoxPose::from_frame(member.position, member.rotation, scale3(member.size, 0.5));
-    let Some(k) = base.axes.iter().position(|a| a[1].abs() > 1. - 1e-12) else { return false };
+    let Some(k) = base.axes.iter().position(|a| dot3(*a, normal).abs() > 1. - 1e-12) else { return false };
     // Use the actual face normal so the clipping tolerance accounts
     // for float roundoff in quarter-turn CFrames on either part.
-    let outward = scale3(base.axes[k], -base.axes[k][1].signum());
+    let outward = scale3(base.axes[k], -dot3(base.axes[k], normal).signum());
     let (origin, poly, count) = clipped_face(&base, k, &floor, outward);
     if count < 3 { return false; }
     let offset = sub3(origin, center);
     for &p in &poly[..count] {
-        let [x, _, z] = add3(p, offset);
-        visit([x, 0., z]);
+        visit(add3(p, offset));
     }
     true
 }
