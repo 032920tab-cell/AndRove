@@ -1078,6 +1078,53 @@ fn audio_wiring_events_keep_the_previous_pin_and_peer_on_disconnect() -> mlua::R
 }
 
 #[test]
+fn custom_events_replay_committed_host_changes_in_order() -> mlua::Result<()> {
+    use std::time::{Duration, Instant};
+    let lua = Lua::new();
+    let world = fixture();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::install_bindings(&lua, &world)?;
+    let apply = |sequence: u64, actions: Json| super::world::apply_delta_with_lua(
+        &lua, &world, &json!({"version":1,"delta":true,"sequence":sequence,"actions":actions}), None
+    );
+    apply(6, json!([
+        {"sequence":4,"kind":"create","node":{"id":"a","name":"A","class_name":"CustomEvent","parent":"ws"}},
+        {"sequence":5,"kind":"create","node":{"id":"b","name":"B","class_name":"CustomEvent","parent":"ws"}},
+        {"sequence":6,"kind":"create","node":{"id":"r","name":"R","class_name":"CustomEventReceiver","parent":"ws","properties":{"Source":{"$ref":"a"}}}}
+    ]))?;
+    lua.load(r#"
+        r,a,b=workspace.R,workspace.A,workspace.B
+        log={}
+        r.EventConnected:Connect(function(e) table.insert(log,"+"..e.Name) end)
+        r.EventDisconnected:Connect(function(e) table.insert(log,"-"..e.Name) end)
+        r.SourceValueChanged:Connect(function(v) table.insert(log,tostring(v)) end)
+        a.ReceiverDisconnected:Connect(function(x) assert(x==r); removed=true end)
+        b.ReceiverConnected:Connect(function(x) assert(x==r); added=true end)
+    "#).exec()?;
+    assert!(apply(8,json!([
+        {"sequence":7,"kind":"set","id":"a","property":"PersistedCurrentValue","value":0.75},
+        {"sequence":8,"kind":"create","node":{"name":"MissingId"}}
+    ])).is_err());
+    let changes = json!([
+        {"sequence":7,"kind":"set","id":"a","fields":{"PersistedCurrentValue":0.25}},
+        {"sequence":8,"kind":"set","id":"r","property":"Source","value":{"$ref":"b"}},
+        {"sequence":9,"kind":"set","id":"a","property":"PersistedCurrentValue","value":0.75},
+        {"sequence":10,"kind":"set","id":"b","property":"PersistedCurrentValue","value":0.5},
+        {"sequence":11,"kind":"set","id":"b","property":"PersistedCurrentValue","value":0.5}
+    ]);
+    apply(11,changes.clone())?;
+    apply(11,changes)?;
+    let step=super::scheduler::step(&lua,&queue,Instant::now(),Duration::from_secs(1));
+    assert!(step.errors.is_empty(),"{:?}",step.errors);
+    lua.load(r#"
+        assert(r:GetCurrentValue()==.5 and r.Source==b)
+        assert(table.concat(log,",")=="0.25,-A,+B,0.5",table.concat(log,","))
+        assert(removed and added)
+    "#).exec()
+}
+
+#[test]
 fn audio_received_wires_resolve_late_endpoints_and_publish_after_commit() -> mlua::Result<()> {
     use std::time::{Duration, Instant};
 

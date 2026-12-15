@@ -2590,6 +2590,7 @@ pub fn apply_delta_with_lua(
         super::hierarchy_events::prepare(lua, ctx, actions, Some(starting_sequence))?;
     let seats = super::seats::prepare(ctx, actions, starting_sequence);
     let wiring = super::audio_wiring::before_delta(lua, ctx, actions, starting_sequence);
+    let mut custom = super::custom_events::Replay::prepare(lua, ctx, actions, starting_sequence);
     let mut destroyed_nodes = Vec::new();
     let collision = super::avatar_collision::prepare(lua,ctx,actions,starting_sequence);
     ctx.borrow_mut()
@@ -2650,6 +2651,9 @@ pub fn apply_delta_with_lua(
         collection_events.publish(lua, ctx, action_index)?;
         attribute_events.publish(lua, ctx, action_index)?;
         let destroyed = hierarchy_events.publish(lua, ctx, action_index)?;
+        if let Some(replay) = &mut custom {
+            replay.publish(lua, ctx, action)?;
+        }
         property_events.publish(lua, ctx, action_index)?;
         health_events.publish(lua, ctx, action_index)?;
         state_events.publish(lua, ctx, action_index)?;
@@ -2971,6 +2975,7 @@ pub fn sync_actor_fork_with_lua(
     };
     let mut attribute_events = super::attribute_events::prepare(actor_world, journal, None);
     let mut hierarchy_events = super::hierarchy_events::prepare(lua, actor_world, journal, None)?;
+    let mut custom = super::custom_events::Replay::prepare(lua, actor_world, journal, actor_world.borrow().sequence);
     let mut state_events = super::humanoid_state::prepare(actor_world, journal, None)?;
     let mut health_events = super::humanoid_health::prepare(actor_world, journal, None);
     let mut property_events =
@@ -3046,6 +3051,9 @@ pub fn sync_actor_fork_with_lua(
         attribute_events.publish(lua, actor_world, row_index)?;
         for id in hierarchy_events.publish(lua, actor_world, row_index)? {
             cleanup_destroyed_bindings(lua, actor_world, &id);
+        }
+        if let Some(replay) = &mut custom {
+            replay.publish(lua, actor_world, row)?;
         }
         property_events.publish(lua, actor_world, row_index)?;
         health_events.publish(lua, actor_world, row_index)?;
@@ -6438,6 +6446,7 @@ pub(crate) fn watch_property_signal(
     super::styling::query::watch(lua, ctx, id, key)?;
     super::styling::events::watch(lua, ctx, id, key)?;
     super::audio_wiring::watch_signal(lua, ctx, id, key);
+    super::custom_events::watch(lua, key);
     super::joint_graph::watch_signal(lua, ctx, id, key)?;
     super::geometry::mass_events::watch_signal(lua, ctx, id, key)
 }
