@@ -174,12 +174,7 @@ impl Plan {
             if size != old {
                 plan.sizes.push((part.id.clone(), size));
             }
-            let mut sockets = part
-                .sockets
-                .iter_mut()
-                .filter(|s| s.direct)
-                .map(|s| (s.id.as_str(), &mut s.frame))
-                .collect::<HashMap<_, _>>();
+            let mut moved = HashMap::new();
             for att in world::children(ctx, &part.id) {
                 if ctx.borrow().nodes.class_name(&att) != Some("Attachment") {
                     continue;
@@ -188,12 +183,22 @@ impl Plan {
                     cframe_from_json_lenient(&world::get_property(ctx, &att, "CFrame")?)?;
                 let pos = plan.scaled(ctx, &att, "OriginalPosition", frame.position, factor)?;
                 if pos != frame.position {
+                    moved.insert(att.clone(), (frame.position, pos));
                     frame.position = pos;
-                    if let Some(f) = sockets.get_mut(att.as_str()) {
-                        f.position = pos;
-                    }
                     let fields = attachments::local_fields(&encode_frame(&frame))?;
                     writes.push(world::PoseWrite { id: att, fields });
+                }
+            }
+            // The pose batch has not been published yet. Scaling translates a
+            // mount in part space without changing its children's local frames.
+            for socket in &mut part.sockets {
+                let mount = socket.mount.as_ref().unwrap_or(&socket.id);
+                if let Some(&(old, new)) = moved.get(mount) {
+                    socket.frame.position = if socket.mount.is_some() {
+                        std::array::from_fn(|i| socket.frame.position[i] + (new[i] - old[i]))
+                    } else {
+                        new
+                    };
                 }
             }
         }

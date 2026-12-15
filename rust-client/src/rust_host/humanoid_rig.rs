@@ -27,7 +27,8 @@ struct Socket {
     name: String,
     id: String,
     frame: CFrameValue,
-    direct: bool,
+    // A nested socket moves with its top-level attachment during scaling.
+    mount: Option<String>,
 }
 struct Part {
     id: String,
@@ -79,16 +80,18 @@ fn collect(ctx: &WorldRef, model: &str, swap: Option<&Swap>, animated: bool) -> 
         }
         let mut sockets = Vec::new();
         let mut direct = HashMap::new();
-        let mut bones = VecDeque::new();
+        let mut branches = Vec::new();
         for att in w.live_children(&id) {
             let Some(class) = w.nodes.class_name(&att) else {
                 continue;
             };
-            if class == "Bone" {
-                bones.push_back(att.clone());
-            }
             if !world::class_is_a_pub(class, "Attachment") {
                 continue;
+            }
+            if w.live_children(&att).iter().any(|id|
+                matches!(w.nodes.class_name(id), Some("Attachment" | "Bone")))
+            {
+                branches.push(att.clone());
             }
             let Some(name) = w.nodes.header_name(&att) else {
                 continue;
@@ -102,13 +105,13 @@ fn collect(ctx: &WorldRef, model: &str, swap: Option<&Swap>, animated: bool) -> 
                 name: name.into_owned(),
                 id: att,
                 frame,
-                direct: true,
+                mount: None,
             });
         }
-        // Extended skeletons can put either end of a link beneath a bone.
+        // Either end of a link can sit beneath bones or other attachments.
         // Use its transform relative to the part, not just the last local offset.
-        while let Some(bone) = bones.pop_front() {
-            let mut nested = vec![(bone, None::<CFrameValue>)];
+        for mount in branches {
+            let mut nested = vec![(mount.clone(), None::<CFrameValue>)];
             while let Some((node, offset)) = nested.pop() {
                 count += 1;
                 if count > 65_536 {
@@ -128,7 +131,7 @@ fn collect(ctx: &WorldRef, model: &str, swap: Option<&Swap>, animated: bool) -> 
                             name: name.to_string(),
                             id: node.clone(),
                             frame: frame.clone(),
-                            direct: false,
+                            mount: Some(mount.clone()),
                         };
                         if let Some(&i) = direct.get(name.as_ref()) {
                             sockets[i] = socket;

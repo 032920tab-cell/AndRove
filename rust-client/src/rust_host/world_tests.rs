@@ -203,6 +203,49 @@ fn humanoid_rig_scales_from_baseline_and_aligns_scaled_sockets() -> mlua::Result
 }
 
 #[test]
+fn scaled_nested_attachment_chains_align_on_first_rebuild_and_reset() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local rig=Instance.new("Model",workspace)
+        local h=Instance.new("Humanoid",rig)
+        h.RigType=Enum.HumanoidRigType.R15
+        local function add(parent,class,name,y)
+            local obj=Instance.new(class,parent)
+            obj.Name=name
+            if y then obj.Position=Vector3.yAxis*y end
+            return obj
+        end
+        local root=add(rig,"Part","HumanoidRootPart")
+        root.Anchored=true
+        local torso=add(rig,"Part","UpperTorso")
+        local head=add(rig,"Part","Head")
+        add(root,"Attachment","RootRigAttachment")
+        add(torso,"Attachment","RootRigAttachment",-1)
+        local base=add(torso,"Attachment","Plate")
+        base.CFrame=CFrame.new(0,1,0)*CFrame.Angles(0,0,0.4)
+        local a=add(base,"Attachment","NeckRigAttachment",0.25)
+        local mount=add(head,"Attachment","Mount",-0.5)
+        local b=add(mount,"Attachment",a.Name,-0.1)
+        local height=add(h,"NumberValue","BodyHeightScale")
+        local scale=add(h,"NumberValue","HeadScale")
+        local joint
+        for _,factor in {2,2,0.5,1} do
+            height.Value,scale.Value=factor,1/factor
+            h:BuildRigFromAttachments()
+            assert(head:FindFirstChild("Neck"),"missing nested joint")
+            assert(not joint or joint==head.Neck)
+            joint=head.Neck
+            assert(joint.Attachment0==a and joint.Attachment1==b)
+            assert(base.Position.Y==factor and mount.Position.Y==-0.5/factor)
+            assert((a.WorldPosition-b.WorldPosition).Magnitude<1e-4,"stale socket on scale "..factor)
+            assert((a.WorldAxis-b.WorldAxis).Magnitude<1e-4,"socket rotation")
+        end
+    "#).exec()
+}
+
+#[test]
 fn incoming_nested_rig_socket_connects_limb_and_descendants() -> mlua::Result<()> {
     let lua = Lua::new();
     let world = fixture();
