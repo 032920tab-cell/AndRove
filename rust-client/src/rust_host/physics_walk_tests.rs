@@ -61,6 +61,55 @@ fn disabled_state_machine_leaves_motion_and_collision_to_parts() {
 }
 
 #[test]
+fn unsampled_r6_floor_velocity_reaches_past_the_leg_and_ignores_decoration() {
+    let (lua, ctx, _) = tests::hero_world();
+    world::set_engine_property(&ctx, "hum", "RigType", json!(0), None).unwrap();
+    world::set_engine_property(&ctx, "hum", "FloorMaterial", json!(256), None).unwrap();
+    lua.load(r#"
+        local char=workspace.Hero
+        local h=char.Humanoid
+        h.HipHeight=0
+        local leg=Instance.new("Part",char)
+        leg.Name="Left Leg"
+        leg.Size=Vector3.new(1,2,1)
+        workspace.Baseplate.AssemblyLinearVelocity=Vector3.new(6,0,0)
+        local trim=Instance.new("Part",workspace)
+        trim.Anchored=true
+        trim.CanCollide=false
+        trim.Size=Vector3.new(8,0.2,8)
+        trim.Position=Vector3.new(0,1,0)
+        assert(h.FloorMaterial~=Enum.Material.Air and h.RigType==Enum.HumanoidRigType.R6)
+        local rel=h:GetRelativeVelocityAtFloor()
+        assert(math.abs(rel.X+6)<0.01,tostring(rel))
+        workspace.Baseplate.AssemblyAngularVelocity=Vector3.new(0,2,0)
+        char.HumanoidRootPart.CFrame=CFrame.new(0,3,2)
+        rel=h:GetRelativeVelocityAtFloor()
+        assert(math.abs(rel.X+10)<0.01,tostring(rel))
+    "#).exec().unwrap();
+}
+
+#[test]
+fn changing_hip_height_resettles_a_sleeping_rig() {
+    let (lua, ctx, sched) = tests::hero_world();
+    let step = |n| tests::pump_frames(&lua, &ctx, &sched, n, 1./60.);
+    lua.load(r#"
+        h=workspace.Hero.Humanoid
+        root=workspace.Hero.HumanoidRootPart
+        h:Move(Vector3.zero)
+    "#).exec().unwrap();
+    step(30);
+    let state = ensure_state(&lua);
+    let runs = state.borrow().runs;
+    step(10);
+    assert_eq!(state.borrow().runs, runs, "rig never slept");
+    lua.load("h.HipHeight=4").exec().unwrap();
+    step(30);
+    lua.load("assert(math.abs(root.Position.Y-5)<.01,tostring(root.Position)); h.HipHeight=1").exec().unwrap();
+    step(30);
+    lua.load("assert(math.abs(root.Position.Y-2)<.01,tostring(root.Position))").exec().unwrap();
+}
+
+#[test]
 fn toggling_evaluation_wakes_and_resettles_a_sleeping_rig() {
     let (lua, ctx, sched) = tests::hero_world();
     let step = |n| tests::pump_frames(&lua, &ctx, &sched, n, 1./60.);

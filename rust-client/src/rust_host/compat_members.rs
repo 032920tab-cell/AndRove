@@ -109,10 +109,31 @@ function M.GetRelativeVelocityAtFloor(humanoid)
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
     params.FilterDescendantsInstances = { humanoid.Parent }
-    local reach = humanoid.HipHeight + root.Size.Y / 2 + 1.5
+    params.RespectCanCollide = true
+    params.CollisionGroup = root.CollisionGroup
+    local reach = math.max(0, humanoid.HipHeight) + root.Size.Y / 2 + 1.5
+    if humanoid.RigType == Enum.HumanoidRigType.R6 and humanoid.Parent then
+        local leg = humanoid.Parent:FindFirstChild("Left Leg")
+        if leg and leg:IsA("BasePart") then
+            reach += leg.Size.Y
+        end
+    end
     local hit = workspace:Raycast(root.Position, Vector3.new(0, -reach, 0), params)
     if hit and hit.Instance then
         local ok, floor = pcall(hit.Instance.GetVelocityAtPosition, hit.Instance, hit.Position)
+        -- Partial snapshots can omit angular velocity or assembly mass data.
+        -- Match the walk solver's fallback to the collider center.
+        if not ok then
+            ok, floor = pcall(function() return hit.Instance.AssemblyLinearVelocity end)
+            local spinning, tangent = pcall(function()
+                local angular = hit.Instance.AssemblyAngularVelocity
+                return angular:Cross(hit.Position - hit.Instance.Position)
+            end)
+            if spinning then
+                floor = (ok and floor or Vector3.zero) + tangent
+                ok = true
+            end
+        end
         if ok and typeof(floor) == "Vector3" then
             return velocity - floor
         end
