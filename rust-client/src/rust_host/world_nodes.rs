@@ -74,7 +74,7 @@ type TrackedClasses = std::collections::HashMap<
 pub struct NodeMap {
     /// Changes on every mutation (see `NEXT_EPOCH`); copied by `clone`.
     epoch: u64,
-    /// Sparse terrain edits can wake loose bodies even without a property write.
+    /// Both received terrain and sparse edits can wake loose bodies.
     terrain_epoch: u64,
     /// Changes whenever a header (name, parent, class, lifecycle) or the set of
     /// records changes; property-only writes (`data_mut`, pruning) keep it. Drawn
@@ -575,6 +575,7 @@ impl NodeMap {
     /// A mutation that may touch any node.
     fn bump_epoch_all(&mut self) {
         self.bump_epoch();
+        self.terrain_epoch = self.epoch;
         if let Some(log) = self.sync_log.get_mut() {
             log.reset();
         }
@@ -877,6 +878,10 @@ impl NodeMap {
     pub(super) fn restore_entry(&mut self, id: &str, saved: SavedEntry) {
         self.bump_header_for(id);
         self.bump_epoch_for(id);
+        if saved.0.as_ref().is_some_and(|e| e.class_name() == "Terrain")
+            || self.class_name(id) == Some("Terrain") {
+            self.terrain_epoch = self.epoch;
+        }
         self.tracked_classes.get_mut().clear();
         self.tracked_version.set(self.tracked_version.get() + 1);
         self.invalidate_child_index();
@@ -948,6 +953,7 @@ impl NodeMap {
                 *self.children_cache.get_mut() = std::collections::VecDeque::new();
             }
         }
+        if entry.class_name() == "Terrain" { self.terrain_epoch = self.epoch; }
         self.forget_class(entry.class_name());
         if let Some(slot) = self.records.find_mut(hash, |e| e.id() == id) {
             *slot = entry;
@@ -981,6 +987,7 @@ impl NodeMap {
     ) {
         self.bump_header_for(projected.id());
         self.bump_epoch_for(projected.id());
+        if projected.class_name() == "Terrain" { self.terrain_epoch = self.epoch; }
         if !self.tracked_classes.get_mut().is_empty() {
             let old = self.class_name(projected.id()).map(str::to_owned);
             self.track_class_change(projected.id(), old.as_deref(), Some(projected.class_name()));
@@ -1002,6 +1009,7 @@ impl NodeMap {
     ) {
         self.bump_header_for(projected.id());
         self.bump_epoch_for(projected.id());
+        if projected.class_name() == "Terrain" { self.terrain_epoch = self.epoch; }
         if self.contains_key(projected.id()) {
             self.mark_child_index_dirty(projected.id());
         }
@@ -1040,6 +1048,7 @@ impl NodeMap {
             .records
             .find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)
         {
+            if projected.class_name() == "Terrain" { self.terrain_epoch = self.epoch; }
             Rc::make_mut(entry).update_stub_projected(projected);
         }
     }
@@ -1068,6 +1077,7 @@ impl NodeMap {
             .records
             .find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)
         {
+            if entry.class_name() == "Terrain" { self.terrain_epoch = self.epoch; }
             Rc::make_mut(entry).mark_stub_destroyed();
             return true;
         }
@@ -1107,9 +1117,9 @@ impl NodeMap {
     pub fn get_mut(&mut self, id: &str) -> Option<&mut Node> {
         self.note_header_write(id);
         self.note_mutation(id);
-        self.records
-            .find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)
-            .map(|entry| Rc::make_mut(entry).node_mut())
+        let entry = self.records.find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)?;
+        if entry.class_name() == "Terrain" { self.terrain_epoch = self.epoch; }
+        Some(Rc::make_mut(entry).node_mut())
     }
     /// Clear an orphan's parent without expanding its shared record (same
     /// cache bookkeeping as `get_mut`). False when `id` is unknown.
@@ -1118,6 +1128,7 @@ impl NodeMap {
         self.note_mutation(id);
         match self.records.find_mut(self.hashes.hash_one(id), |entry| entry.id() == id) {
             Some(entry) => {
+                if entry.class_name() == "Terrain" { self.terrain_epoch = self.epoch; }
                 Rc::make_mut(entry).detach_orphan();
                 true
             }
@@ -1130,9 +1141,9 @@ impl NodeMap {
     /// bookkeeping as `get_mut`.
     pub fn data_mut(&mut self, id: &str) -> Option<&mut super::NodeData> {
         self.note_mutation(id);
-        self.records
-            .find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)
-            .map(|entry| Rc::make_mut(entry).data_mut())
+        let entry = self.records.find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)?;
+        if entry.class_name() == "Terrain" { self.terrain_epoch = self.epoch; }
+        Some(Rc::make_mut(entry).data_mut())
     }
     /// Only for motion that leaves shape, rank, joint references and
     /// attachment offsets alone. Use data_mut for Attachment.CFrame.
@@ -1388,6 +1399,7 @@ impl NodeMap {
     pub fn insert(&mut self, id: String, node: Node) -> Option<Node> {
         self.bump_header_for(&id);
         self.bump_epoch_for(&id);
+        if node.class_name == "Terrain" { self.terrain_epoch = self.epoch; }
         // A brand-new id joins the child index when the order slice grows
         // (`ensure_child_index` extends it); a replacement may move parents.
         if self.contains_key(&id) {
@@ -1570,6 +1582,7 @@ impl NodeMap {
     fn remove_entry(&mut self, id: &str) -> Option<Rc<NodeEntry>> {
         self.bump_header_for(id);
         self.bump_epoch_for(id);
+        if self.class_name(id) == Some("Terrain") { self.terrain_epoch = self.epoch; }
         if !self.tracked_classes.get_mut().is_empty() {
             let old = self.class_name(id).map(str::to_owned);
             self.track_class_change(id, old.as_deref(), None);
@@ -2335,6 +2348,31 @@ impl NodeMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terrain_epoch_follows_host_updates_and_forks_but_not_other_parts() {
+        let mut map = NodeMap::default();
+        let mut terrain = node("lake", "ws");
+        terrain.class_name = "Terrain".into();
+        map.insert("lake".into(), terrain);
+        let initial = map.terrain_epoch();
+        assert_ne!(initial, 0);
+        let saved = map.save_entry("lake");
+        let mut fork = map.clone();
+        map.insert("other".into(), node("other", "ws"));
+        map.data_mut("other").unwrap();
+        assert_eq!(initial, map.terrain_epoch());
+        map.data_mut("lake").unwrap();
+        let updated = map.terrain_epoch();
+        assert_ne!(initial, updated);
+        fork.adopt_entry("lake", &map);
+        assert_ne!(fork.terrain_epoch(), initial);
+        map.restore_entry("lake", saved);
+        let restored = map.terrain_epoch();
+        assert_ne!(restored, updated);
+        map.remove("lake");
+        assert_ne!(map.terrain_epoch(), restored);
+    }
 
     #[test]
     fn terrain_regions_do_not_hide_general_writes_or_evicted_edits() {

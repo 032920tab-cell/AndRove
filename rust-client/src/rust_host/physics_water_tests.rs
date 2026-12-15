@@ -330,6 +330,34 @@ fn replacing_common_snapshot_material_updates_support_and_water_sensors() {
 }
 
 #[test]
+fn automatic_buoyancy_notices_initial_and_updated_snapshot_water() {
+    for wet in [true, false] {
+        let grid = |filled| json!({
+            "kind":"voxel_grid","origin":[-8,8,-8],"cell_size":[16,32,16],
+            "dimensions":[1,1,1],"occupancy":[filled],"materials":[2048]
+        });
+        let (lua, ctx, sched) = tests::setup_world(vec![json!({
+            "id":"lake","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+            "properties":{"CanCollide":true,"CollisionGeometry":grid(wet)}
+        })]);
+        lua.load(format!("{SETUP}\nfloat=part(0,24,.5); dry=part(20,24,.5)")).exec().unwrap();
+        let step = |n| tests::pump_frames(&lua, &ctx, &sched, n, 1./60.);
+        if !wet {
+            step(4);
+            lua.load("assert(float.Position.Y==24)").exec().unwrap();
+            world::set_engine_property(&ctx,"lake","CollisionGeometry",grid(true),None).unwrap();
+        }
+        step(4);
+        lua.load("assert(float.Position.Y>24,'motion missing'); assert(dry.Position.Y==24)").exec().unwrap();
+        step(270);
+        lua.load("assert(math.abs(float.Position.Y-40)<.01)").exec().unwrap();
+        world::set_engine_property(&ctx,"lake","CollisionGeometry",grid(false),None).unwrap();
+        step(6);
+        lua.load("assert(float.Position.Y<39.9,'stale snapshot support')").exec().unwrap();
+    }
+}
+
+#[test]
 fn snapshot_water_drives_buoyancy_drag_and_sensors() {
     let (lua, _ctx, _sched) = tests::setup_world(vec![json!({
         "id":"lake", "class_name":"Terrain", "name":"Terrain", "parent":"ws",

@@ -514,7 +514,9 @@ pub(super) fn wake(
             .class_ids("Terrain")
             .into_iter()
             .find(|tid| {
-                w.nodes.live_parent_str(tid).as_deref() == Some(root) && water::present(ctx, tid)
+                w.nodes.live_parent_str(tid).as_deref() == Some(root)
+                    && read_bool(ctx, tid, "CanCollide") != Some(false)
+                    && water::present(ctx, tid)
             })
             .and_then(|id| w.nodes.shared_id(&id));
     }

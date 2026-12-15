@@ -39,7 +39,8 @@ pub(crate) fn present(ctx: &WorldRef, id: &str) -> bool {
     thread_local! {
         static LAST: RefCell<Option<(u64,String,u64,bool)>> = const { RefCell::new(None) };
     }
-    let rev = world::get_property_revision(ctx, id, "CollisionGeometry").unwrap_or(0);
+    // Host writes can replace CollisionGeometry without a property revision.
+    let rev = w.nodes.terrain_epoch();
     LAST.with(|last| {
         let mut last = last.borrow_mut();
         if let Some((uid, key, r, wet)) = last.as_ref() {
