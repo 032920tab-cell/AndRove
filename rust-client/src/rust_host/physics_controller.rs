@@ -497,7 +497,7 @@ impl Drive {
                 accel,
                 brake,
                 ref traction,
-            } => {
+            } => 'ground: {
                 let Some(Contact {
                     normal,
                     point,
@@ -509,32 +509,40 @@ impl Drive {
                 let relative = sub3(b.lin_vel, base);
                 let alignment = dot3(normal, up);
                 let vertical = dot3(sub3(pos, point), normal) / alignment;
+                // A sensor can see the floor throughout a jump. Keep balance
+                // active but don't borrow the belt's speed or brake a fall
+                // until the foot reaches the support plane in this substep.
+                let gap = offset - vertical;
+                let approach = -dot3(relative, normal) / alignment;
+                let tolerance = 4. * f32::EPSILON as f64 * offset.max(1.);
+                if gap + approach * h < -tolerance {
+                    break 'ground (self.torque, false);
+                }
                 let time = if desired == [0.; 3] { brake } else { accel };
                 let limit = if time > 0. {
                     self.speed * h / time
                 } else {
                     f64::INFINITY
                 };
-                let change = bounded(
+                let mut change = bounded(
                     sub3(desired, plane(relative, up)),
                     limit.min(traction.coefficient * stand * h / b.mass),
                 );
+                if gap < -tolerance {
+                    // The solver advances position using the updated velocity.
+                    // Only the post-contact fraction contributes belt travel.
+                    let supported = (1. + gap / (approach * h)).clamp(0., 1.);
+                    change = scale3(change, supported);
+                }
                 // Predict the floor height under the next footprint, so
                 // climbing a ramp does not lag a full substep behind it.
                 let lateral = add3(plane(relative, up), change);
                 let slope_rate = -dot3(lateral, normal) / alignment;
-                // Choose a speed that can still stop at GroundOffset. On
-                // descent the stand force brakes against gravity; on ascent
-                // gravity alone brakes because the support can't pull down.
-                let gap = offset - vertical;
-                let down = gravity * up[1];
-                let braking = if gap < 0. {
-                    stand / b.mass - down
-                } else {
-                    down
-                };
+                // For a crossing, gap/h consumes the distance to contact.
+                // While lifting, only gravity can brake the ascent.
+                let braking = gravity * up[1];
                 let mut correction = gap / h;
-                if braking > 0. {
+                if gap > 0. && braking > 0. {
                     let half_step = 0.5 * braking * h;
                     let safe =
                         (half_step * half_step + 2. * braking * gap.abs()).sqrt() - half_step;
@@ -913,6 +921,45 @@ mod checks {
             ))
         }
     }
+    #[test]
+    fn ground_controller_does_not_catch_or_steer_above_hover_height() {
+        for (height, speed) in [(4., -50.), (4.9, -150.), (3., 12.)] {
+            run(&format!(r#"
+                workspace.Gravity=0
+                p.Position=v(0,{height},0)
+                p.AssemblyLinearVelocity=v(-2,{speed},0)
+                workspace.Baseplate.AssemblyLinearVelocity=v(10,0,0)
+                m.ActiveController=g
+                assert(s.SensedPart==workspace.Baseplate and g.Active)
+                workspace:StepPhysics(.01)
+                local expected=v(-2,{speed},0)
+                assert((p.AssemblyLinearVelocity-expected).Magnitude<.001,tostring(p.AssemblyLinearVelocity))
+                assert((p.Position-v(0,{height},0)-expected*.01).Magnitude<.001,tostring(p.Position))
+            "#))
+        }
+    }
+
+    #[test]
+    fn rising_platform_picks_up_rider_only_after_closing_the_gap() {
+        run(r#"
+            workspace.Gravity=0
+            local platform=Instance.new("Part",workspace)
+            platform.Size=v(30,1,12)
+            platform.Position=v(0,2,0)
+            platform.AssemblyLinearVelocity=v(4,10,0)
+            p.Position=v(0,6.5,0)
+            m.MovingDirection=Vector3.zero
+            m.ActiveController=g
+            assert(g.Active and s.SensedPart==platform)
+            workspace:StepPhysics(.05)
+            assert(p.AssemblyLinearVelocity.Magnitude<.001,tostring(p.AssemblyLinearVelocity))
+            workspace:StepPhysics(.2)
+            assert((p.AssemblyLinearVelocity-v(4,10,0)).Magnitude<.01,tostring(p.AssemblyLinearVelocity))
+            assert(math.abs(p.Position.Y-platform.Position.Y-3.5)<.03,tostring(p.Position))
+            assert(math.abs(p.Position.X-.6)<.05,tostring(p.Position))
+        "#)
+    }
+
     #[test]
     fn ground_controller_limits_slope_hold_by_surface_traction() {
         for (friction, input) in [(0., 0), (0.25, 0), (1., 0), (1., 1)] {
