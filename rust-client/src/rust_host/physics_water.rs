@@ -6,6 +6,52 @@ use geometry::terrain_voxels::water;
 pub(super) const SWIM_SPEED: f64 = 0.875;
 const LINEAR_DRAG: f64 = 10.;
 
+// A spinning round part must not change its waterline as the corners of
+// its local bounding box rotate. Cylinders run along the local X axis.
+fn extents(shape: u8, rot: &[f64; 9], half: [f64; 3]) -> [f64; 3] {
+    if !matches!(shape, 0 | 2) {
+        return world_extents(rot, half);
+    }
+    if shape == 0 && half[0] == half[1] && half[1] == half[2] {
+        return half;
+    }
+    std::array::from_fn(|i| {
+        let axis = rot[3 * i];
+        let x = axis * half[0];
+        if shape == 2 && half[1] == half[2] {
+            // Spin around X cannot change a circular rim. Avoid rounding
+            // the two radial columns independently at tangent contacts.
+            return x.abs() + half[1] * (1. - axis * axis).max(0.).sqrt();
+        }
+        let y = rot[3 * i + 1] * half[1];
+        let z = rot[3 * i + 2] * half[2];
+        let radial = y * y + z * z;
+        if shape == 2 { x.abs() + radial.sqrt() } else { (x * x + radial).sqrt() }
+    })
+}
+
+pub(super) fn bounds(ctx: &world::WorldRef, id: &str) -> Option<Aabb3> {
+    let (pos, rot) = read_part_frame(ctx, id)?;
+    let half = scale3(read_part_size(ctx, id)?, 0.5);
+    let shape = geometry::simulation_shape(&ctx.borrow(), id);
+    Some(Aabb3::from_center_extents(pos, extents(shape, &rot, half)))
+}
+
+// At a flat waterline the wet box occupies exactly its lowest f layers.
+// This is the minimum possible vertical centroid for that volume, so the
+// check excludes shorelines, holes and separated layers. Integrating the
+// circular sections gives the true displaced fraction and its derivative.
+fn sphere_cap(wet: &mut water::Immersion, pos: [f64; 3], radius: f64) {
+    let f = wet.fraction;
+    if f <= 0. || f >= 1. || radius <= 0. { return; }
+    let expected = pos[1] - radius * (1. - f);
+    if (wet.center[1] - expected).abs() > radius * 1e-8 { return; }
+    wet.fraction = f * f * (3. - 2. * f);
+    wet.gradient = 3. * f * (1. - f) / radius;
+    wet.center = pos;
+    wet.center[1] -= 3. * radius * (1. - f).powi(2) / (3. - 2. * f);
+}
+
 /// Under the implicit drag solve, starting from rest even an extremely
 /// light object cannot rise faster than gravity / LINEAR_DRAG.
 pub(super) fn rise_speed(gravity: f64) -> f64 {
@@ -111,10 +157,14 @@ impl<'a> Water<'a> {
                 } else {
                     compose_frame(body.pos, body.rot, *part.rel_pos, *part.rel_rot)
                 };
-                let bounds = Aabb3::from_center_extents(pos, world_extents(&rot, part.half_size));
-                let wet = water::sample(ctx, self.terrain, bounds.min, bounds.max, false);
+                let half = part.half_size;
+                let bounds = Aabb3::from_center_extents(pos, extents(part.shape, &rot, half));
+                let mut wet = water::sample(ctx, self.terrain, bounds.min, bounds.max, false);
                 if wet.fraction <= 0. {
                     continue;
+                }
+                if part.shape == 0 && half[0] == half[1] && half[1] == half[2] {
+                    sphere_cap(&mut wet, pos, half[0]);
                 }
                 if self.volumes.len() <= index {
                     self.volumes.resize(index + 1, 0.);
@@ -237,7 +287,7 @@ pub(super) fn wake(
         {
             return;
         }
-        if let Some(b) = part_world_aabb(ctx, id) {
+        if let Some(b) = bounds(ctx, id) {
             if water::sample(ctx, tid, b.min, b.max, false).fraction > 0. {
                 state.active_roots.insert(id.to_owned());
             }

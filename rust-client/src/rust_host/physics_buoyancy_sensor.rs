@@ -31,7 +31,7 @@ fn probe(ctx: &world::WorldRef, id: &str) -> Option<[bool; 2]> {
     if !world::is_a(ctx, &part, "BasePart") || w.nodes.class_name(&part) == Some("Terrain") {
         return None;
     }
-    let aabb = part_world_aabb(ctx, &part)?;
+    let aabb = physics_water::bounds(ctx, &part)?;
     let mut cur = part;
     for _ in 0..=w.nodes.len() {
         let (class, true, parent) = w.nodes.ancestry_header(&cur)? else {

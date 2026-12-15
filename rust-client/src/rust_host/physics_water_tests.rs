@@ -26,6 +26,32 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn round_waterlines_ignore_spin_and_spheres_displace_a_cap() {
+    run(r#"
+        fill()
+        for _,shape in {Enum.PartType.Ball, Enum.PartType.Cylinder} do
+            local p,s = part(0,41.1,1)
+            p.Shape = shape
+            p.CFrame = cf(0,41.1,0)*CFrame.Angles(math.pi/4,0,0)
+            assert(not s.TouchingSurface, "rotated dry rim")
+            p.CFrame = cf(0,41,0)*CFrame.Angles(math.pi/4,0,0)
+            assert(s.TouchingSurface, "tangent rim "..tostring(shape))
+            p:Destroy()
+        end
+        -- The bottom quarter of the diameter encloses 5/32 of the volume.
+        for _,angle in {0,math.pi/4} do
+            local p = part(0,40.5,5/32)
+            p.Shape = Enum.PartType.Ball
+            p.CFrame = cf(0,40.5,0)*CFrame.Angles(angle,0,0)
+            workspace:StepPhysics(.25,{p})
+            near(p.Position.Y,40.5)
+            near(p.AssemblyLinearVelocity.Y,0)
+            p:Destroy()
+        end
+    "#)
+}
+
+#[test]
 fn mixed_cell_replacements_preserve_unmatched_channels_and_water_counts() {
     let (lua,ctx,_sched)=tests::setup_world(vec![]);
     lua.load(format!("{SETUP}\n{}",r#"
