@@ -752,6 +752,42 @@ fn creator_store_host_rows_obey_type_price_and_metadata_identity() {
 }
 
 #[test]
+fn bundle_details_and_pages_resolve_public_host_members_by_kind() {
+    let mut vm=Runtime::new(snapshot(),32).unwrap();
+    vm.patch_client_data(json!({"items":null})).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "items":{"9":{"Id":9,"Name":"Head","AssetType":"DynamicHead","SupportsHeadShapes":true,"Private":true}},
+        "productInfo":{"Asset":{"8":{"Name":"Hat","AssetTypeId":8,"AssetId":8}},
+            "Bundle":{"6":{"Name":"Fallback","PriceInRobux":25}}},
+        "bundles":{"4":{"id":4,"name":"Look","bundleType":1,"private":"hidden",
+            "items":[8,{"Id":9},{"id":9,"type":"UserOutfit","name":"Style","private":1}],
+            "creator":{"name":"Maker","id":23},"product":{"priceInRobux":12}},
+            "5":{"Id":15,"Name":"Wrong"}},
+        "bundlesByAsset":{"8":[4,6,{"Id":7,"Name":"Inline","BundledItems":[8]}]}
+    }))))).unwrap();
+    run(&mut vm,r#"
+        local asset=game:GetService("AssetService")
+        local b=asset:GetBundleDetailsAsync(4)
+        assert(b.Id==4 and b.BundleType=="BodyParts" and b.Name=="Look" and b.Private==nil)
+        assert(#b.Items==3 and b.Items[1].Name=="Hat" and b.Items[1].AssetType=="Hat")
+        assert(b.Items[2].Type=="Asset" and b.Items[2].SupportsHeadShapes and b.Items[2].Private==nil)
+        assert(b.Items[3].Type=="UserOutfit" and b.Items[3].Name=="Style" and b.Items[3].Private==nil)
+        assert(not pcall(asset.GetBundleDetailsAsync,asset,5))
+        b.Items[1].Name="changed"
+        local rows=game:GetService("AvatarEditorService"):GetBundlesByAssetIdAsync(8):GetCurrentPage()
+        assert(#rows==3 and rows[1].ItemType=="Bundle" and rows[1].BundledItems[1].Name=="Hat")
+        assert(rows[1].CreatorName=="Maker" and rows[1].Price==12 and rows[1].Private==nil)
+        assert(rows[2].Name=="Fallback" and rows[2].Price==25 and rows[2].BundledItems==nil)
+        assert(rows[3].BundledItems[1].Id==8)
+    "#);
+    vm.patch_client_data(json!({"items":{},"bundles":{"4":{"Id":4,"BundledItems":[8,9]}}})).unwrap();
+    run(&mut vm,r#"
+        local b=game:GetService("AssetService"):GetBundleDetailsAsync(4)
+        assert(b.Items[1].Id==8 and b.Items[1].Name==nil and b.Items[2].Name==nil)
+    "#);
+}
+
+#[test]
 fn catalog_provider_resolves_items_pages_and_recommendations() {
     let mut world = snapshot();
     world["client_api"].as_object_mut().unwrap().remove("items");

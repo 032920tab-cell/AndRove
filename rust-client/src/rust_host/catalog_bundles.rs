@@ -1,0 +1,174 @@
+//! Bundle detail and catalog page views over the same host records.
+use super::*;
+use mlua::Table;
+
+fn field<'a>(row: &'a Json, key: &str, alias: &str) -> &'a Json {
+    row.get(key).unwrap_or(&row[alias])
+}
+
+fn number(v: &Json) -> Option<i64> {
+    v.as_i64()
+        .filter(|n| (1..=9_007_199_254_740_991).contains(n))
+}
+
+fn record_id(row: &Json) -> Option<i64> {
+    number(row).or_else(|| number(field(row, "Id", "id")))
+}
+
+fn type_name<'a>(kind: &str, v: &'a Json) -> Option<&'a str> {
+    v.as_str()
+        .or_else(|| enums::catalog_name(kind, v.as_i64()?))
+}
+
+fn record(lua: &Lua, ctx: &WorldRef, key: &str, id: i64) -> Option<Json> {
+    if has_topic(ctx, key) {
+        return session(ctx, key, id);
+    }
+    let kind = if key == "items" { "Asset" } else { "Bundle" };
+    client_data::lookup(lua, key, Some(&id.to_string()), None)
+        .or_else(|| product_detail(lua, ctx, kind, id))
+}
+
+fn member(lua: &Lua, ctx: Option<&WorldRef>, source: &Json) -> Result<Table> {
+    let id = record_id(source).ok_or_else(|| err("Invalid bundle member"))?;
+    let kind = field(source, "Type", "type")
+        .as_str()
+        .or_else(|| field(source, "ItemType", "itemType").as_str())
+        .unwrap_or("Asset");
+    let detail = if kind == "Asset" && field(source, "Name", "name").is_null() {
+        ctx.and_then(|ctx| record(lua, ctx, "items", id))
+            .filter(|row| {
+                let ty = field(row, "ItemType", "itemType");
+                record_id(row) == Some(id) && (ty.is_null() || ty == "Asset" || ty == 1)
+            })
+    } else {
+        None
+    };
+    let value = |key: &str, alias: &str| {
+        let v = field(source, key, alias);
+        if v.is_null() {
+            if let Some(row) = &detail {
+                return field(row, key, alias);
+            }
+        }
+        v
+    };
+    let out = lua.create_table()?;
+    out.raw_set("Id", id)?;
+    out.raw_set("Type", kind)?;
+    out.raw_set("Name", value("Name", "name").as_str())?;
+    if kind == "Asset" {
+        let ty = type_name("AssetType", value("AssetType", "assetType"));
+        out.raw_set("AssetType", ty)?;
+        if ty == Some("DynamicHead") {
+            out.raw_set(
+                "SupportsHeadShapes",
+                value("SupportsHeadShapes", "supportsHeadShapes").as_bool(),
+            )?;
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn view(
+    lua: &Lua,
+    ctx: Option<&WorldRef>,
+    row: &Json,
+    id: i64,
+    summary: bool,
+) -> Result<Table> {
+    let kind = field(row, "ItemType", "itemType");
+    if record_id(row) != Some(id) || (!kind.is_null() && kind != "Bundle" && kind != 2) {
+        return Err(err("Unexpected bundle record"));
+    }
+    let out = lua.create_table()?;
+    out.raw_set("Id", id)?;
+    out.raw_set("Name", field(row, "Name", "name").as_str())?;
+    out.raw_set(
+        "Description",
+        field(row, "Description", "description").as_str(),
+    )?;
+    out.raw_set(
+        "BundleType",
+        type_name("BundleType", field(row, "BundleType", "bundleType")),
+    )?;
+    let items = field(row, "Items", "items");
+    let items = if items.is_null() {
+        field(row, "BundledItems", "bundledItems")
+    } else {
+        items
+    };
+    if !items.is_null() {
+        let members = items
+            .as_array()
+            .filter(|rows| rows.len() <= 10000)
+            .ok_or_else(|| err("Invalid bundle contents"))?;
+        let list = lua.create_table_with_capacity(members.len(), 0)?;
+        for item in members {
+            list.raw_push(member(lua, ctx, item)?)?;
+        }
+        out.raw_set(if summary { "BundledItems" } else { "Items" }, list)?;
+    }
+    if summary {
+        out.raw_set("ItemType", "Bundle")?;
+        let creator = field(row, "Creator", "creator");
+        let product = field(row, "Product", "product");
+        for (key, alias, nested) in [
+            ("CreatorName", "creatorName", field(creator, "Name", "name")),
+            (
+                "CreatorTargetId",
+                "creatorTargetId",
+                field(creator, "Id", "id"),
+            ),
+            ("CreatorType", "creatorType", field(creator, "Type", "type")),
+            (
+                "CreatorHasVerifiedBadge",
+                "creatorHasVerifiedBadge",
+                field(creator, "HasVerifiedBadge", "hasVerifiedBadge"),
+            ),
+            ("ProductId", "productId", field(product, "Id", "id")),
+            (
+                "Price",
+                "price",
+                field(product, "PriceInRobux", "priceInRobux"),
+            ),
+            (
+                "PriceStatus",
+                "priceStatus",
+                field(product, "NoPriceText", "noPriceText"),
+            ),
+            (
+                "CollectibleItemId",
+                "collectibleItemId",
+                &row["collectibleItemDetail"]["collectibleItemId"],
+            ),
+            ("IsRecolorable", "isRecolorable", &Json::Null),
+        ] {
+            let v = field(row, key, alias);
+            let value = if v.is_null() { nested } else { v };
+            if value.is_string() || value.is_number() || value.is_boolean() {
+                out.raw_set(key, lua.to_value(value)?)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn page(lua: &Lua, ctx: &WorldRef, input: &Json) -> Result<Table> {
+    let rows = input
+        .as_array()
+        .filter(|rows| rows.len() <= 10000)
+        .ok_or_else(|| err("Invalid bundle list"))?;
+    let out = lua.create_table()?;
+    for row in rows {
+        let Some(id) = record_id(row) else { continue };
+        if row.is_number() {
+            if let Some(detail) = record(lua, ctx, "bundles", id).filter(|v| !v.is_null()) {
+                out.raw_push(view(lua, Some(ctx), &detail, id, true)?)?;
+            }
+        } else {
+            out.raw_push(view(lua, Some(ctx), row, id, true)?)?;
+        }
+    }
+    Ok(out)
+}

@@ -277,24 +277,25 @@ fn check(v: &Json, n: i64) -> Result<()> {
     Ok(())
 }
 
+#[path = "catalog_bundles.rs"]
+mod bundles;
+
 pub(super) fn bundle(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Start> {
     let n = id(&args, 0)?;
-    if has_topic(ctx, "bundles") {
-        return require(lua, ctx, "bundles", n);
-    }
-    if let Some(row) = host_item(lua, "bundles", n)? {
-        return Ok(Start::Ready(values(vec![row])));
+    let detail = if has_topic(ctx, "bundles") {
+        Some(session(ctx, "bundles", n).ok_or_else(|| err("Item not available in this session"))?)
+    } else {
+        client_data::lookup(lua, "bundles", Some(&n.to_string()), None)
+    };
+    if let Some(row) = detail {
+        let result = bundles::view(lua, Some(ctx), &row, n, false)?;
+        return Ok(Start::Ready(values(vec![Value::Table(result)])));
     }
     Ok(Start::Fetch(
         Request::Get(format!("https://catalog.roblox.com/v1/bundles/{n}/details")),
         Rc::new(move |lua, v| {
             check(v, n)?;
-            let t = lua.create_table()?;
-            for k in ["id", "name", "description", "bundleType", "items"] {
-                if let Some(value) = v.get(k) {
-                    t.raw_set(field_name(k), convert(lua, value, 0)?)?;
-                }
-            }
+            let t = bundles::view(lua, None, v, n, false)?;
             Ok(values(vec![Value::Table(t)]))
         }),
     ))
@@ -434,48 +435,6 @@ pub(super) fn outfit(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Re
     ))
 }
 
-// V1 returns bundle details rather than marketplace search rows. Project
-// only the documented fields present in the response. A public price does
-// not imply availability or ownership for the current player.
-fn bundle_summary(lua: &Lua, row: &Json) -> Result<mlua::Table> {
-    let id = row["id"]
-        .as_i64()
-        .filter(|id| *id > 0)
-        .ok_or_else(|| err("Invalid bundle"))?;
-    let entry = lua.create_table()?;
-    entry.raw_set("Id", id)?;
-    entry.raw_set("ItemType", "Bundle")?;
-    for key in ["name", "description", "bundleType", "isRecolorable"] {
-        if let Some(value) = row.get(key) {
-            entry.raw_set(field_name(key), convert(lua, value, 0)?)?;
-        }
-    }
-    for (source, key, target) in [
-        (row, "items", "BundledItems"),
-        (&row["creator"], "id", "CreatorTargetId"),
-        (&row["creator"], "name", "CreatorName"),
-        (&row["creator"], "type", "CreatorType"),
-        (
-            &row["creator"],
-            "hasVerifiedBadge",
-            "CreatorHasVerifiedBadge",
-        ),
-        (&row["product"], "id", "ProductId"),
-        (&row["product"], "priceInRobux", "Price"),
-        (&row["product"], "noPriceText", "PriceStatus"),
-        (
-            &row["collectibleItemDetail"],
-            "collectibleItemId",
-            "CollectibleItemId",
-        ),
-    ] {
-        if let Some(v) = source.get(key).filter(|v| !v.is_null()) {
-            entry.raw_set(target, convert(lua, v, 0)?)?;
-        }
-    }
-    Ok(entry)
-}
-
 pub(super) fn bundles_by_asset(
     lua: &Lua,
     ctx: &WorldRef,
@@ -495,25 +454,7 @@ pub(super) fn bundles_by_asset(
             client_data::lookup(lua, "bundlesByAsset", Some(&n.to_string()), None)
         };
         if let Some(input) = input {
-            let records = lua.create_table()?;
-            let local_bundles = has_topic(ctx, "bundles");
-            for row in input.as_array().ok_or_else(|| err("Invalid bundle list"))? {
-                if let Some(key) = row.as_i64() {
-                    if local_bundles {
-                        if let Some(bundle) = session(ctx, "bundles", key) {
-                            records.raw_push(codec::from_json(lua, &bundle)?)?;
-                        }
-                    } else if let Some(bundle) = host_item(lua, "bundles", key)? {
-                        records.raw_push(bundle)?;
-                    }
-                } else if row.is_object() {
-                    records.raw_push(if snapshot {
-                        codec::from_json(lua, row)?
-                    } else {
-                        convert(lua, row, 0)?
-                    })?;
-                }
-            }
+            let records = bundles::page(lua, ctx, &input)?;
             return Ok(Start::Ready(values(vec![Value::Table(records)])));
         }
     }
@@ -536,7 +477,8 @@ pub(super) fn bundles_by_asset(
                 .ok_or_else(|| err("Invalid bundle page"))?;
             let rows = lua.create_table_with_capacity(list.len(), 0)?;
             for row in list {
-                rows.raw_push(bundle_summary(lua, row)?)?
+                let id = row["id"].as_i64().ok_or_else(|| err("Invalid bundle"))?;
+                rows.raw_push(bundles::view(lua, None, row, id, true)?)?
             }
             let cursor = match &v["nextPageCursor"] {
                 Json::Null => Value::Nil,

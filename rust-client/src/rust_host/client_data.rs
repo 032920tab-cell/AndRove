@@ -77,6 +77,8 @@ pub trait Provider: 'static {
     /// `outfitAvatar` takes an outfit ID and accepts a record or outfitModel wrapper.
     /// `items` and `bundles` take decimal IDs. Their public catalog fields
     /// also supply marketplace details when productInfo is absent.
+    /// Bundle Items or BundledItems accept public records or asset IDs.
+    /// Missing asset names use items or typed productInfo.Asset metadata.
     /// `bundlesByAsset` returns
     /// bundle IDs or rows for an asset ID. `recommendedBundles` takes a
     /// bundle ID; `recommendedAssets` takes a type name and context ID
