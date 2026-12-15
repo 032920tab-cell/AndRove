@@ -1734,6 +1734,7 @@ pub(super) fn box_support(
     // A material seam may lie inside a straight hull edge, so the hull
     // alone cannot tell us where tangential impulses are allowed.
     let mut contacts: Vec<([f64; 3], f64, [f64; 3])> = Vec::new();
+    let mut support_frame = body.rot;
     let mut height: f64 = 0.;
     for (member, index, area) in patches {
         let floor = colliders.get(index);
@@ -1767,6 +1768,7 @@ pub(super) fn box_support(
         height = h;
         let start = points.len();
         if !box_contact::floor_points(body, &piece, &tile, &mut points) { return None; }
+        if start == 0 { support_frame = piece.rotation; }
         if targeted || !contacts.is_empty() {
             let origin = sub3(body.center(), [0., h, 0.]);
             contacts.extend(points[start..].iter().map(|&p| {
@@ -1809,12 +1811,10 @@ pub(super) fn box_support(
         // their resultant at the midline prevents iteration order from
         // assigning unequal friction torques to opposite ends of a rail.
         if balanced && contacts.len() <= 32 {
-            // Follow a colliding face rather than a potentially unrelated
-            // welded root. A planar response also requires the normal
+            // Only faces touching the floor define the support frame.
+            // A planar response also requires the normal
             // to be a principal axis of the whole assembly's inertia.
-            let frame = body.members.iter().find(|m| m.can_collide)
-                .map_or(body.rot, |m| mul_mat(&body.rot, &m.rel_rot));
-            for axis in transpose_mat(&frame).chunks_exact(3) {
+            for axis in transpose_mat(&support_frame).chunks_exact(3) {
                 if axis[1].abs() > 1e-6 { continue; }
                 let n = normalize3([axis[0], 0., axis[2]]);
                 if body.compound() {

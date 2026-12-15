@@ -111,6 +111,11 @@ fn welded_halves_preserve_planar_rebound_on_opposing_rails() {
             local rot=CFrame.Angles(0,angle,0)
             for _,sign in {-1,1} do
                 local left,right=body(0),body(0)
+                -- An angled, massless insert never touches either rail.
+                local insert=body(0)
+                insert.Size=v(.25,.25,.25)
+                insert.CFrame=rot*CFrame.new(0,50.125,0)*CFrame.Angles(0,.31,0)
+                insert.Massless,insert.CanCollide=true,true
                 local a,b=body(0),body(0)
                 for side,rail in {[-1]=left,[1]=right} do
                     rail.Anchored,rail.CanCollide=true,true
@@ -126,6 +131,8 @@ fn welded_halves_preserve_planar_rebound_on_opposing_rails() {
                 end
                 local weld=Instance.new("WeldConstraint",a)
                 weld.Part0,weld.Part1=a,b
+                local join=Instance.new("WeldConstraint",insert)
+                join.Part0,join.Part1=insert,a
                 a.AssemblyLinearVelocity=v(0,-15,0)
                 step()
                 -- Same mass distribution and contacts as one solid cube.
@@ -135,11 +142,46 @@ fn welded_halves_preserve_planar_rebound_on_opposing_rails() {
                 near(a.AssemblyLinearVelocity,velocity,"welded belt traction")
                 near(b.AssemblyAngularVelocity,rot*v(0,0,sign*5),"welded belt spin")
                 near((a.Position+b.Position)/2,v(0,50,0)+velocity/120,"welded flight")
+                insert:Destroy()
                 a:Destroy()
                 b:Destroy()
                 left:Destroy()
                 right:Destroy()
             end
+        end
+    "#)
+}
+
+#[test]
+fn tilted_ballast_couples_rebound_roll_to_yaw() {
+    run(r#"
+        for _,sign in {-1,1} do
+            local cube,weight=body(0),body(0)
+            cube.CanCollide=true
+            cube.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+            cube.CFrame=CFrame.new(0,50.125,0)
+            weight.Size=v(1,1.5,.5)
+            weight.CustomPhysicalProperties=PhysicalProperties.new(16,0,0)
+            weight.CFrame=cube.CFrame*CFrame.Angles(sign*math.pi/4,0,0)
+            local weld=Instance.new("WeldConstraint",cube)
+            weld.Part0,weld.Part1=cube,weight
+            local left,right=body(-1.5),body(1.5)
+            for _,rail in {left,right} do
+                rail.Anchored,rail.CanCollide=true,true
+                rail.Position=v(rail.Position.X,48,0)
+                rail.CustomPhysicalProperties=PhysicalProperties.new(1,0,if rail==right then 1 else 0)
+            end
+            cube.AssemblyLinearVelocity=v(0,-15,0)
+            step()
+            -- Only vertical impulses: angular momentum about Y stays zero.
+            -- Iyy = 8*2/3 + 12*(1+1.25)/12; Iyz = -sign.
+            local spin=cube.AssemblyAngularVelocity
+            assert(math.abs(spin.Z-5)<.01,tostring(spin))
+            assert(math.abs(spin.Y-sign*spin.Z/(16/3+2.25))<.01,tostring(spin))
+            cube:Destroy()
+            weight:Destroy()
+            left:Destroy()
+            right:Destroy()
         end
     "#)
 }
