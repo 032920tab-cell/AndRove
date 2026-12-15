@@ -26,6 +26,11 @@ pub(super) struct Passives<'a> {
 }
 
 impl PassiveIndex {
+    pub(super) fn storage_bytes(&self) -> usize {
+        (self.rows.capacity() + self.blocks.capacity()) * std::mem::size_of::<Aabb3>()
+            + self.members.capacity() * std::mem::size_of::<Member>()
+    }
+
     pub(super) fn prepare<'a>(
         scene: &Scene,
         ctx: &world::WorldRef,

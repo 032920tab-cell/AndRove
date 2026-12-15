@@ -5563,6 +5563,37 @@ fn active_part_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str, moving_o
     }
 }
 
+/// Retained solver storage, excluding temporary substep scratch and shared
+/// strings. Reading stats never creates a scene or rebuilds a spatial index.
+pub(crate) fn storage_bytes(lua: &Lua, ctx: &world::WorldRef) -> (usize, usize) {
+    use std::mem::size_of;
+    let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return (0, 0) };
+    let Ok(st) = state.0.try_borrow() else { return (0, 0) };
+    if st.world_uid != ctx.borrow().uid { return (0, 0); }
+    let mut parts = st.positions.capacity() * size_of::<(String, position::Record)>()
+        + st.loads.capacity() * size_of::<(Arc<str>, loads::Sample)>()
+        + st.sleeping.capacity() * size_of::<(String, SleepingBody)>();
+    if let Some(scan) = &st.scan {
+        parts += scan.parts.capacity() * size_of::<Arc<str>>()
+            + scan.set.capacity() * size_of::<(Arc<str>, usize)>()
+            + scan.controls.capacity() * size_of::<(Arc<str>, &str)>();
+    }
+    let mut collision = st.surfaces.rows.capacity() * size_of::<SurfaceProps>()
+        + st.surfaces.index.capacity() * size_of::<([u64; 6], u32)>()
+        + st.active_touches.values().map(|pairs| pairs.len()).sum::<usize>() * size_of::<TouchPair>();
+    if let Some(scene) = &st.scene {
+        parts += scene.dynamic.capacity() * size_of::<DynamicPart>()
+            + scene.slots.capacity() * size_of::<SlotIndex>()
+            + scene.pinned.capacity() * size_of::<usize>();
+        collision += scene.fixed.capacity() * size_of::<StaticCollider>()
+            + scene.blocks.capacity() * size_of::<Aabb3>()
+            + scene.triggers.capacity() * size_of::<(u32, u32)>()
+            + scene.meshes.try_borrow().map_or(0, |m| m.storage_bytes())
+            + scene.passive_bounds.try_borrow().map_or(0, |p| p.storage_bytes());
+    }
+    (parts, collision)
+}
+
 /// Each persistent pair is stored once. Contact callbacks can destroy or
 /// reparent either part before the next physics step refreshes the set.
 pub(crate) fn contact_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str) -> i64 {

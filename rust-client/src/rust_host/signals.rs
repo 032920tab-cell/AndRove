@@ -584,6 +584,17 @@ pub(crate) fn has_listeners(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> R
     Ok(has)
 }
 
+pub(crate) fn storage_bytes(lua: &Lua) -> usize {
+    use std::mem::size_of;
+    let Ok(hub) = app_hub(lua) else { return 0 };
+    let Ok(hub) = hub.try_borrow() else { return 0 };
+    hub.signals.capacity() * size_of::<(SignalKey, Vec<ConnectionRecord>)>()
+        + hub.signals.values().map(|v| v.capacity()).sum::<usize>() * size_of::<ConnectionRecord>()
+        + hub.keyed_instances.capacity() * size_of::<ClosedKey>()
+        + hub.closed_instances.capacity() * size_of::<(ClosedKey, ClosedEntry)>()
+        + hub.closed_order.capacity() * size_of::<ClosedKey>()
+}
+
 /// Counts registered local listeners and parked signal waiters. Fired
 /// callbacks are scheduler queue entries, not pending signal events.
 pub fn diagnostics(lua: &Lua) -> Result<SignalDiagnostics> {

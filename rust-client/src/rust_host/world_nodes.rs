@@ -811,6 +811,11 @@ impl NodeMap {
     pub fn capacity(&self) -> usize {
         self.records.capacity()
     }
+    /// Index slots and live entry payloads, excluding shared property pages.
+    pub(crate) fn record_bytes(&self) -> usize {
+        self.records.capacity() * std::mem::size_of::<Rc<NodeEntry>>()
+            + self.records.len() * std::mem::size_of::<NodeEntry>()
+    }
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
     }

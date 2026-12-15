@@ -124,6 +124,36 @@ fn bind_to_render_step_casts_arguments_like_reflection() {
 }
 
 #[test]
+fn memory_tags_track_owned_storage_instead_of_fixed_rss_shares() {
+    let (lua, _ctx, sched) = setup();
+    run(&lua, &sched, r#"
+        local stats = game:GetService("Stats")
+        local function mb(key) return stats:GetMemoryUsageMbForTag(key) end
+        local instances,signals,heap = mb("Instances"),mb("Signals"),mb("LuaHeap")
+        assert(stats:GetTotalMemoryUsageMb() >= heap and heap > 0)
+        assert(mb("GraphicsTexture") == 0, "no texture allocation")
+        local before = mb("PhysicsCollision")
+        local t = table.create(65536,123)
+        assert(mb("LuaHeap") > heap+.25)
+        assert(mb("Instances")==instances)
+        local parts = {}
+        for i=1,64 do
+            local p=Instance.new("Part",workspace)
+            p.Anchored=true
+            p.Position=Vector3.new(i*10,50,0)
+            p.Touched:Connect(function() end)
+            parts[i]=p
+        end
+        assert(mb("Instances")>instances and mb("Signals")>signals)
+        parts[1].Anchored=false
+        workspace:StepPhysics(1/60,{parts[1]})
+        assert(mb("PhysicsCollision")>before and mb("BaseParts")>0)
+        assert(mb(Enum.DeveloperMemoryTag.BaseParts)==mb(7))
+        assert(#t==65536)
+    "#);
+}
+
+#[test]
 fn stats_count_instances_and_workspace_parts_and_cast_memory_tags() {
     let (lua, _ctx, sched) = setup();
     run(&lua, &sched, r#"

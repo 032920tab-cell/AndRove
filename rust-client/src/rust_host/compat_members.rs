@@ -646,35 +646,28 @@ fn num_players(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value
 
 /// Resident memory of this client in MB (Stats:GetTotalMemoryUsageMb()).
 pub(super) fn resident_mb() -> f64 {
-    let pages = std::fs::read_to_string("/proc/self/statm")
-        .ok()
-        .and_then(|s| s.split_whitespace().nth(1).and_then(|v| v.parse::<f64>().ok()));
-    match pages {
-        Some(pages) => pages * 4096.0 / (1024.0 * 1024.0),
-        None => 512.0,
-    }
+    rove_client_core::memory::current_process_rss_bytes()
+        .map_or(0., |bytes| bytes as f64 / 1048576.)
 }
 fn stats_total_memory(_: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
     Ok(MultiValue::from_vec(vec![Value::Number(resident_mb())]))
 }
-/// Per-tag memory (Enum.DeveloperMemoryTag): Luau heap for LuaHeap, a share
-/// of the total for the rest.
+/// Report attributable storage only. Untagged process pages are not evidence
+/// of allocations in any specific subsystem.
 /// The tag is a reflection enum cast (checked on a server): an item, its value (2.5
 /// truncates) or its exact name; nil is "Argument 1 missing or nil", anything else
 /// "Unable to cast <type> to DeveloperMemoryTag".
-fn stats_memory_for_tag(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+fn stats_memory_for_tag(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     let value = super::enums::cast_enum_arg(lua, "DeveloperMemoryTag", args.front(), 1)?;
-    let name = super::enums::catalog_items("DeveloperMemoryTag")
-        .unwrap_or_default()
-        .into_iter()
-        .find(|(_, v)| *v == value)
-        .map(|(name, _)| name)
-        .unwrap_or_default();
-    let mb = match name.as_str() {
-        "LuaHeap" | "Script" => lua.used_memory() as f64 / (1024.0 * 1024.0),
-        "Internal" => resident_mb() * 0.4,
-        _ => resident_mb() * 0.05,
+    let bytes = match super::enums::catalog_name("DeveloperMemoryTag", value.into()) {
+        Some("LuaHeap") => lua.used_memory().saturating_add(super::actors::memory_used(lua)),
+        Some("Instances") => ctx.borrow().nodes.record_bytes(),
+        Some("Signals") => super::signals::storage_bytes(lua),
+        Some("BaseParts") => super::frame_phases::local_physics::storage_bytes(lua, ctx).0,
+        Some("PhysicsCollision") => super::frame_phases::local_physics::storage_bytes(lua, ctx).1,
+        _ => 0,
     };
+    let mb = bytes as f64 / 1048576.;
     Ok(MultiValue::from_vec(vec![Value::Number(mb)]))
 }
 

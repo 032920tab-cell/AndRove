@@ -23,6 +23,11 @@ pub(super) struct MeshCache {
 }
 
 impl MeshCache {
+    pub(super) fn storage_bytes(&self) -> usize {
+        self.bytes + self.entries.capacity()
+            * std::mem::size_of::<(Arc<str>, Option<Rc<geometry::FixedGeometry>>)>()
+    }
+
     pub(super) fn forget(&mut self, id: &str) {
         if let Some(Some(old)) = self.entries.remove(id) {
             self.bytes -= old.bytes();
