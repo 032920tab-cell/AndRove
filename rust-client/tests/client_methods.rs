@@ -2570,6 +2570,86 @@ fn avatar_provider_controls_conformance_clothing_and_rig_collision() {
 }
 
 #[test]
+fn locale_changes_notify_only_when_visible_values_change() {
+    let mut world = snapshot();
+    world["nodes"][1]["attributes"] = json!({"LocaleId":"","RobloxLocaleId":"","SystemLocaleId":""});
+    let mut vm = Runtime::new(world, 32).unwrap();
+    run(&mut vm, r#"
+        local l=game:GetService("LocalizationService")
+        local p=game.Players.LocalPlayer
+        local function watch(obj,key)
+            obj:GetPropertyChangedSignal(key):Connect(function()
+                workspace:SetAttribute(key,(workspace:GetAttribute(key) or "")..obj[key]..";")
+            end)
+            obj.Changed:Connect(function(name)
+                if name==key then
+                    workspace:SetAttribute("n"..key,(workspace:GetAttribute("n"..key) or 0)+1)
+                end
+            end)
+        end
+        watch(p,"LocaleId")
+        watch(l,"RobloxLocaleId")
+        watch(l,"SystemLocaleId")
+    "#);
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "clientSettings":{"RobloxLocaleId":"fr-FR","SystemLocaleId":"de-DE"}
+    }))))).unwrap();
+    let flush = |vm: &mut Runtime| run(vm, "task.wait()");
+    flush(&mut vm);
+    vm.patch_client_data(json!({"playerLocales":{"4":"fr-fr"}})).unwrap();
+    vm.patch_client_data(json!({"clientSettings":{"RobloxLocaleId":"es-MX","SystemLocaleId":"de-de"}})).unwrap();
+    flush(&mut vm);
+    vm.patch_client_data(json!({"playerLocales":null})).unwrap();
+    flush(&mut vm);
+    vm.set_client_data_provider(None).unwrap();
+    vm.patch_client_data(json!({"clientSettings":null})).unwrap();
+    run(&mut vm, r#"
+        task.wait()
+        for _,key in {"LocaleId","RobloxLocaleId"} do
+            assert(workspace:GetAttribute(key)=="fr-fr;es-mx;en-us;",key)
+            assert(workspace:GetAttribute("n"..key)==3)
+        end
+        assert(workspace:GetAttribute("SystemLocaleId")=="de-de;en-us;")
+        assert(workspace:GetAttribute("nSystemLocaleId")==2)
+    "#);
+}
+
+#[test]
+fn remote_locale_changes_reach_independent_signal_subscriptions() {
+    let mut world = snapshot();
+    world["nodes"][1]["attributes"] = json!({"remote":"","local":""});
+    world["nodes"].as_array_mut().unwrap().push(json!({
+        "id":"remote","class_name":"Player","name":"Guest","parent":"players",
+        "properties":{"UserId":5}
+    }));
+    let mut vm = Runtime::new(world, 32).unwrap();
+    run(&mut vm, r#"
+        local p=game.Players.LocalPlayer
+        local guest=game.Players.Guest
+        guest.Changed:Connect(function(key)
+            if key=="LocaleId" then
+                workspace:SetAttribute("remote",workspace:GetAttribute("remote")..guest.LocaleId)
+            end
+        end)
+        p:GetPropertyChangedSignal("LocaleId"):Connect(function()
+            workspace:SetAttribute("local",workspace:GetAttribute("local")..p.LocaleId)
+        end)
+    "#);
+    vm.patch_client_data(json!({"clientSettings":{"RobloxLocaleId":"ja-JP"}})).unwrap();
+    run(&mut vm, r#"
+        task.wait()
+        assert(workspace:GetAttribute("remote")=="")
+        assert(workspace:GetAttribute("local")=="ja-jp")
+    "#);
+    vm.patch_client_data(json!({"playerLocales":{"5":"it-IT"}})).unwrap();
+    run(&mut vm, r#"
+        task.wait()
+        assert(workspace:GetAttribute("remote")=="it-it")
+        assert(workspace:GetAttribute("local")=="ja-jp")
+    "#);
+}
+
+#[test]
 fn party_changes_notify_once_after_provider_and_snapshot_updates() {
     let mut world = snapshot();
     world["nodes"][1]["attributes"] = json!({"general":0,"specific":0});

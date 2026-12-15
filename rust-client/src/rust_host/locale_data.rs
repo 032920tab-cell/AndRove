@@ -151,21 +151,28 @@ pub(super) fn player_locale(lua: &Lua, ctx: &WorldRef, player: Option<&str>) -> 
         .unwrap_or_else(|| "en-us".into())
 }
 
+pub(in crate::rust_host) fn host_locale(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    key: &str,
+) -> Option<String> {
+    if world::stored_property(ctx, id, key).is_some() {
+        None
+    } else if key == "LocaleId" {
+        Some(player_locale(lua, ctx, Some(id)))
+    } else {
+        Some(setting(lua, ctx, key).unwrap_or_else(|| "en-us".into()))
+    }
+}
+
 pub(in crate::rust_host) fn locale_property(
     lua: &Lua,
     ctx: &WorldRef,
     id: &str,
     key: &str,
 ) -> mlua::Result<Option<Value>> {
-    if world::stored_property(ctx, id, key).is_some() {
-        return Ok(None);
-    }
-    let locale = if key == "LocaleId" {
-        Some(player_locale(lua, ctx, Some(id)))
-    } else {
-        setting(lua, ctx, key)
-    };
-    locale
+    host_locale(lua, ctx, id, key)
         .map(|s| lua.create_string(s).map(Value::String))
         .transpose()
 }

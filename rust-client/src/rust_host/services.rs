@@ -2086,7 +2086,7 @@ fn players_thumbnail(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> m
 mod localization_contents;
 #[path = "locale_data.rs"]
 mod locale_data;
-pub(super) use locale_data::locale_property;
+pub(super) use locale_data::{host_locale, locale_property};
 
 /// A LocalizationTable's entries as Roblox's GetEntries shape ({Key, Source,
 /// Context, Example, Values}): what SetEntries stored, else the server's

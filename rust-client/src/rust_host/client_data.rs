@@ -24,32 +24,63 @@ pub(super) fn party_id(lua: &Lua, ctx: &world::WorldRef, id: &str) -> String {
     }
 }
 
-fn observed_parties(lua: &Lua, ctx: &world::WorldRef) -> Vec<(String, String)> {
-    let mut watched = signals::observed_ids(lua, ctx, &["Changed", "property:PartyId"]);
-    let mut players = watched.remove("property:PartyId").unwrap_or_default();
-    players.extend(watched.remove("Changed").into_iter().flatten());
-    let mut before: Vec<_> = players
-        .into_iter()
-        .filter(|id| {
-            ctx.borrow().nodes.class_name(id) == Some("Player") && ctx.borrow().nodes.is_live(id)
-        })
-        .map(|id| {
-            let old = party_id(lua, ctx, &id);
-            (id, old)
-        })
-        .collect();
+type ObservedProperty = (String, &'static str, String);
+
+fn host_value(lua: &Lua, ctx: &world::WorldRef, id: &str, key: &str) -> Option<String> {
+    match key {
+        "PartyId" => Some(party_id(lua, ctx, id)),
+        _ => services::host_locale(lua, ctx, id, key),
+    }
+}
+
+fn observed_properties(
+    lua: &Lua,
+    ctx: &world::WorldRef,
+    changed: impl Fn(&str) -> bool,
+) -> Vec<ObservedProperty> {
+    let settings = changed("clientSettings");
+    let fields = [
+        ("Player", "PartyId", "property:PartyId", changed("partyId")),
+        ("Player", "LocaleId", "property:LocaleId", settings || changed("playerLocales")),
+        ("LocalizationService", "RobloxLocaleId", "property:RobloxLocaleId", settings),
+        ("LocalizationService", "SystemLocaleId", "property:SystemLocaleId", settings),
+    ];
+    let mut names: Vec<_> = fields.iter().filter(|f| f.3).map(|f| f.2).collect();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    names.push("Changed");
+    let mut watched = signals::observed_ids(lua, ctx, &names);
+    let general = watched.remove("Changed").unwrap_or_default();
+    let mut before = Vec::new();
+    for (class, key, signal, relevant) in fields {
+        if !relevant {
+            continue;
+        }
+        let specific = watched.remove(signal).unwrap_or_default();
+        for id in specific.union(&general) {
+            if ctx.borrow().nodes.class_name(id) != Some(class) || !ctx.borrow().nodes.is_live(id) {
+                continue;
+            }
+            if let Some(old) = host_value(lua, ctx, id, key) {
+                before.push((id.clone(), key, old));
+            }
+        }
+    }
     before.sort_unstable();
     before
 }
 
-fn notify_parties(
+fn notify_properties(
     lua: &Lua,
     ctx: &world::WorldRef,
-    before: Vec<(String, String)>,
+    before: Vec<ObservedProperty>,
 ) -> Result<(), String> {
-    for (id, old) in before {
-        if party_id(lua, ctx, &id) != old {
-            world::emit_property_changed_direct(lua, ctx, &id, "PartyId")
+    for (id, key, old) in before {
+        if ctx.borrow().nodes.is_live(&id)
+            && host_value(lua, ctx, &id, key).is_some_and(|new| new != old)
+        {
+            world::emit_property_changed_direct(lua, ctx, &id, key)
                 .map_err(|e| e.to_string())?;
         }
     }
@@ -654,7 +685,7 @@ impl Runtime {
         provider: Option<Box<dyn Provider>>,
     ) -> Result<(), String> {
         self.with_host_world(|lua, world| {
-            let before = observed_parties(lua, world);
+            let before = observed_properties(lua, world, |_| true);
             match provider {
                 Some(p) => {
                     lua.set_app_data(Installed(p));
@@ -667,7 +698,7 @@ impl Runtime {
             w.note_snapshot_write();
             w.snapshot.invalidate_media();
             drop(w);
-            notify_parties(lua, world, before)
+            notify_properties(lua, world, before)
         })?
         .ok_or_else(|| "Client closed".to_owned())
     }
@@ -698,16 +729,12 @@ impl Runtime {
             {
                 return Err("Invalid client data snapshot".into());
             }
-            let before = if patch.contains_key("partyId") {
-                observed_parties(lua, world)
-            } else {
-                Vec::new()
-            };
+            let before = observed_properties(lua, world, |topic| patch.contains_key(topic));
             let mut w = world.borrow_mut();
             w.note_snapshot_write();
             w.snapshot.patch_client_data(patch);
             drop(w);
-            notify_parties(lua, world, before)
+            notify_properties(lua, world, before)
         })?
         .ok_or_else(|| "Client closed".to_owned())
     }
