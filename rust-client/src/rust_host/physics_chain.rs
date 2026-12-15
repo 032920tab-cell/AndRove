@@ -161,7 +161,7 @@ fn large_branch(
 ) -> bool {
     storage.vectors.resize(path.len(), [0.; 3]);
     let mut budget = 160;
-    for _ in 0..24 {
+    'active_set: for _ in 0..24 {
         for (eq, x) in work.iter().zip(&mut storage.vectors) {
             x[0] = eq.value;
         }
@@ -180,8 +180,44 @@ fn large_branch(
             budget -= 1;
             product(path, joints, rows, storage, velocity);
             let curvature = storage.vectors.iter().map(|x| x[0] * x[1]).sum::<f64>();
-            if curvature <= 0. || !curvature.is_finite() {
+            if !curvature.is_finite() {
                 return false;
+            }
+            // Parallel stops can demand different corrections along the
+            // same axis. In a null direction the reactions can change
+            // without moving any body. Find the first finite bound along
+            // that direction, then solve again without that free row.
+            let scale = work
+                .iter()
+                .zip(&storage.vectors)
+                .map(|(eq, x)| eq.diagonal * x[0] * x[0])
+                .sum::<f64>();
+            if curvature <= 1e-14 * scale {
+                let mut bound = None;
+                let mut distance = f64::INFINITY;
+                for (i, (eq, x)) in work.iter().zip(&storage.vectors).enumerate() {
+                    if !eq.active || x[0] == 0. {
+                        continue;
+                    }
+                    let limit = if x[0] > 0. { eq.upper } else { eq.lower };
+                    if !limit.is_finite() {
+                        continue;
+                    }
+                    let step = (limit - eq.value) / x[0];
+                    if step < distance {
+                        distance = step;
+                        bound = Some((i, limit));
+                    }
+                }
+                let Some((i, limit)) = bound else {
+                    return false;
+                };
+                work[i].value = limit;
+                work[i].active = false;
+                for eq in work.iter_mut().filter(|eq| eq.active) {
+                    eq.value = 0.;
+                }
+                continue 'active_set;
             }
             let step = norm / curvature;
             let mut next = 0.;

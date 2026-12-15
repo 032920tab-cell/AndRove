@@ -4162,6 +4162,32 @@ fn expanding_rope_ring_shares_tension_across_the_closing_link() {
 }
 
 #[test]
+fn parallel_ropes_release_the_looser_stop_before_rebound() {
+    run(r#"
+        p.Anchored = true
+        local q,b = body(6)
+        local function rope(x,y)
+            local j = Instance.new("RopeConstraint",workspace)
+            j.Attachment0,j.Attachment1 = x,y
+            return j
+        end
+        local first,second = rope(a,b),rope(b,a)
+        for _,reverse in {false,true} do
+            local tight,loose = if reverse then first else second,if reverse then second else first
+            tight.Length,tight.Restitution = 4,.5
+            loose.Length,loose.Restitution = 5,1
+            q.Position = v(6,50,0)
+            q.AssemblyLinearVelocity = v(6,0,0)
+            step()
+            near(q.Position,v(4,50,0),"shorter stop")
+            near(q.AssemblyLinearVelocity,v(-3,0,0),"shorter rebound")
+            near(loose:GetDebugAppliedForce(0),Vector3.zero,"slack")
+            near(tight:GetDebugAppliedForce(if reverse then 1 else 0),v(-4320,0,0),"tight")
+        end
+    "#)
+}
+
+#[test]
 fn redundant_anchored_ropes_share_one_impact_without_duplicate_rebound() {
     run(r#"
         p.Anchored = true
@@ -4181,6 +4207,31 @@ fn redundant_anchored_ropes_share_one_impact_without_duplicate_rebound() {
         step()
         near(first:GetDebugAppliedForce(1),Vector3.zero,"first released")
         near(second:GetDebugAppliedForce(0),Vector3.zero,"second released")
+    "#)
+}
+
+#[test]
+fn parallel_winches_with_opposing_targets_respect_the_weaker_force_cap() {
+    run(r#"
+        p.Anchored = true
+        local q,b = body(5)
+        local function winch()
+            local j = Instance.new("RopeConstraint",workspace)
+            j.Attachment0,j.Attachment1 = a,b
+            j.Length,j.WinchSpeed,j.WinchEnabled = 10,2,true
+            return j
+        end
+        local first,second = winch(),winch()
+        for _,reverse in {false,true} do
+            local strong,weak = if reverse then second else first,if reverse then first else second
+            strong.WinchTarget,strong.WinchForce = 4,5000
+            weak.WinchTarget,weak.WinchForce = 6,120
+            q.Position,q.AssemblyLinearVelocity = v(5,50,0),Vector3.zero
+            step()
+            near(q.AssemblyLinearVelocity,v(-2,0,0),"strong command")
+            near(weak:GetDebugAppliedForce(1),v(120,0,0),"weak cap")
+            near(strong:GetDebugAppliedForce(1),v(-1080,0,0),"counterforce")
+        end
     "#)
 }
 
