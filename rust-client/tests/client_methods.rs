@@ -506,7 +506,10 @@ fn avatar_catalog_uses_typed_marketplace_rows_for_missing_details() {
         local rows=a:GetBatchItemDetailsAsync({7,8,9,10,7},ty.Asset)
         assert(#rows==2 and rows[1]~=rows[2] and rows[2].Name=="Blue Hat")
         assert(#a:SearchCatalogAsync({SearchKeyword="Blue"}):GetCurrentPage()==2)
-        assert(#a:GetRecommendedAssetsAsync(Enum.AvatarAssetType.Hat,0)==1)
+        local recs=a:GetRecommendedAssetsAsync(Enum.AvatarAssetType.Hat,0)
+        assert(#recs==1 and recs[1].Item.AssetId==7 and recs[1].Item.Name=="Blue Hat")
+        assert(recs[1].Creator.CreatorId==33 and recs[1].Creator.Name=="Studio")
+        assert(recs[1].Product.Id==41 and recs[1].Product.PriceInRobux==15)
     "#);
     vm.patch_client_data(json!({"items":{},"bundles":{}})).unwrap();
     run(&mut vm,r#"
@@ -566,6 +569,35 @@ fn catalog_id_lists_resolve_by_kind_without_crossing_snapshot_topics() {
         local page=a:SearchCatalog():GetCurrentPage()
         assert(#page==1 and page[1].Id==3)
         assert(#a:GetRecommendedBundlesAsync(2)==0)
+    "#);
+}
+
+#[test]
+fn host_asset_recommendations_match_the_public_item_creator_product_shape() {
+    let mut vm=Runtime::new(snapshot(),32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "recommendedAssets":{"Hat":{"0":{"data":[
+            {"id":81,"itemType":"Asset","name":"Hat","productId":101,"price":0,
+             "premiumPrice":0,"creatorName":"maker","creatorType":"Group","creatorTargetId":7,
+             "itemRestrictions":["LimitedUnique"],"owned":true,"isForSale":false},
+            {"Item":{"AssetId":82,"Name":"Cap","Owned":true},"Product":{"Id":102},"Creator":{"Name":"B"}}
+        ],"nextPageCursor":"tail"}}},
+        "recommendedAssetPages":{"Hat:0":{"tail":{"data":[
+            {"Item":{"AssetId":81,"Name":"Duplicate"}},{"Id":82,"Name":"Duplicate"},
+            {"Id":83,"Item":{"AssetId":84}},{"Id":85,"Name":"Unknown price"}
+        ]}}}
+    }))))).unwrap();
+    run(&mut vm,r#"
+        local a=game:GetService("AvatarEditorService")
+        local rows=a:GetRecommendedAssets(Enum.AvatarAssetType.Hat)
+        local x=rows[1]
+        assert(x.Item.AssetId==81 and x.Item.Name=="Hat" and x.Item.PremiumPrice==0)
+        assert(x.Creator.CreatorId==7 and x.Creator.CreatorType=="Group" and x.Creator.Name=="maker")
+        assert(x.Product.Id==101 and x.Product.IsFree and x.Product.IsForSale==false)
+        assert(x.Product.IsLimitedUnique and x.Product.IsLimited==false and x.Item.Owned==nil)
+        assert(#rows==3 and rows[2].Item.Name=="Cap" and rows[2].Item.Owned==nil)
+        assert(rows[2].Creator.Name=="B" and rows[2].Product.Id==102)
+        assert(rows[3].Item.AssetId==85 and rows[3].Product.IsFree==nil)
     "#);
 }
 

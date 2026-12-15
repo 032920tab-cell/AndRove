@@ -190,7 +190,24 @@ fn append_rows(
         if kind == "Invalid" || explicit.is_some_and(|v| v != kind) {
             continue;
         }
-        let Some(id) = source.as_i64().or_else(|| identity(source)) else {
+        let nested = source.get("Item").or_else(|| source.get("item"));
+        let nested_id = nested.and_then(|v| v.get("AssetId").or_else(|| v.get("assetId")));
+        let asset_rec = fixed == Some("Asset");
+        let id = source.as_i64().or_else(|| identity(source));
+        let id = if asset_rec {
+            let asset = source.get("AssetId").or_else(|| source.get("assetId"));
+            let id = id.or_else(|| asset.or(nested_id).and_then(Json::as_i64));
+            if asset.is_some_and(|v| v.as_i64() != id)
+                || (nested.is_some() && nested_id.and_then(Json::as_i64) != id)
+                || id.is_none()
+            {
+                continue;
+            }
+            id
+        } else {
+            id
+        };
+        let Some(id) = id else {
             // Recommendations may already have the nested Item/Creator/Product shape.
             if fixed.is_some() && source.is_object() {
                 out.raw_push(convert(lua, source, 1)?)?;
@@ -234,6 +251,9 @@ fn append_rows(
         };
         item.raw_set("Id", id)?;
         item.raw_set("ItemType", kind)?;
+        if asset_rec && nested.is_none() {
+            fill_recommendation(lua, &item, row, id)?;
+        }
         seen.insert((kind, id));
         out.raw_push(item)?;
     }
@@ -651,6 +671,44 @@ fn relationships(lua: &Lua, ctx: &WorldRef, args: MultiValue, kind: &'static str
     Ok(Start::Fetch(Request::Get(url), Rc::new(move |lua, v| parse(lua, v, "web"))))
 }
 
+// Both flat host details and public rows expose the same nested result.
+// Leave absent sale flags unset: missing pricing is not evidence of a free item.
+fn fill_recommendation(lua: &Lua, result: &mlua::Table, row: &Json, id: i64) -> Result<()> {
+    let field = |camel: &str, pascal: &str| {
+        row.get(pascal).or_else(|| row.get(camel)).unwrap_or(&Json::Null)
+    };
+    let item = lua.create_table_with_capacity(0, 4)?;
+    item.raw_set("AssetId", id)?;
+    item.raw_set("Name", field("name", "Name").as_str())?;
+    item.raw_set("Price", field("price", "Price").as_i64())?;
+    item.raw_set("PremiumPrice", field("premiumPrice", "PremiumPrice").as_i64())?;
+    let creator = lua.create_table_with_capacity(0, 3)?;
+    creator.raw_set("CreatorId", field("creatorTargetId", "CreatorTargetId").as_i64())?;
+    creator.raw_set("CreatorType", field("creatorType", "CreatorType").as_str())?;
+    creator.raw_set("Name", field("creatorName", "CreatorName").as_str())?;
+    let product = lua.create_table_with_capacity(0, 8)?;
+    product.raw_set("Id", field("productId", "ProductId").as_i64())?;
+    product.raw_set("PriceInRobux", field("price", "Price").as_i64())?;
+    product.raw_set("OffsaleDeadline", field("offSaleDeadline", "OffSaleDeadline").as_str())?;
+    if let Some(restrictions) = field("itemRestrictions", "ItemRestrictions").as_array() {
+        product.raw_set("IsLimited", restrictions.iter().any(|s| s == "Limited"))?;
+        product.raw_set(
+            "IsLimitedUnique",
+            restrictions.iter().any(|s| s == "LimitedUnique"),
+        )?;
+    }
+    if let Some(price) = field("price", "Price").as_i64() {
+        product.raw_set("IsFree", price == 0)?;
+    }
+    if let Some(sale) = field("isForSale", "IsForSale").as_bool() {
+        product.raw_set("IsForSale", sale)?;
+    }
+    result.raw_set("Item", item)?;
+    result.raw_set("Creator", creator)?;
+    result.raw_set("Product", product)?;
+    Ok(())
+}
+
 pub(super) fn asset_recommendations(
     lua: &Lua,
     ctx: &WorldRef,
@@ -692,39 +750,11 @@ pub(super) fn asset_recommendations(
                 .ok_or_else(|| err("Invalid recommended assets"))?;
             let out = lua.create_table_with_capacity(rows.len(), 0)?;
             for row in rows {
-                if row["itemType"] != "Asset" || !row["id"].as_i64().is_some_and(|v| v > 0) {
+                let Some(id) = row["id"].as_i64().filter(|&v| v > 0 && row["itemType"] == "Asset") else {
                     return Err(err("Unexpected asset recommendation"));
-                }
-                let item = lua.create_table_with_capacity(0, 4)?;
-                item.raw_set("AssetId", row["id"].as_i64())?;
-                item.raw_set("Name", row["name"].as_str())?;
-                item.raw_set("Price", row["price"].as_i64())?;
-                item.raw_set("PremiumPrice", row["premiumPrice"].as_i64())?;
-                let creator = lua.create_table_with_capacity(0, 3)?;
-                creator.raw_set("CreatorId", row["creatorTargetId"].as_i64())?;
-                creator.raw_set("CreatorType", row["creatorType"].as_str())?;
-                creator.raw_set("Name", row["creatorName"].as_str())?;
-                let product = lua.create_table_with_capacity(0, 8)?;
-                product.raw_set("Id", row["productId"].as_i64())?;
-                product.raw_set("PriceInRobux", row["price"].as_i64())?;
-                product.raw_set("OffsaleDeadline", row["offSaleDeadline"].as_str())?;
-                if let Some(restrictions) = row["itemRestrictions"].as_array() {
-                    product.raw_set("IsLimited", restrictions.iter().any(|s| s == "Limited"))?;
-                    product.raw_set(
-                        "IsLimitedUnique",
-                        restrictions.iter().any(|s| s == "LimitedUnique"),
-                    )?;
-                }
-                if let Some(price) = row["price"].as_i64() {
-                    product.raw_set("IsFree", price == 0)?;
-                }
-                if let Some(sale) = row["isForSale"].as_bool() {
-                    product.raw_set("IsForSale", sale)?;
-                }
+                };
                 let result = lua.create_table_with_capacity(0, 3)?;
-                result.raw_set("Item", item)?;
-                result.raw_set("Creator", creator)?;
-                result.raw_set("Product", product)?;
+                fill_recommendation(lua, &result, row, id)?;
                 out.raw_push(result)?;
             }
             Ok(values(vec![Value::Table(out)]))
