@@ -2156,9 +2156,9 @@ fn active_mechanical_constraint_parts(
     if !mechanical_constraint_wants_wake(ctx, cid, &class, &att0, &att1)
         && !(u0 != u1 && moving_support_load(ctx, cid, &class,
             if u0 { &part1 } else { &part0 }, [&att0, &att1], u0))
-        && !(class == "HingeConstraint" && u0 != u1
+        && !(u0 != u1 && matches!(class.as_str(), "HingeConstraint" | "BallSocketConstraint" | "UniversalConstraint")
             && read_gravity(ctx, world_root_id) > 0.
-            && hinge_gravity_load(ctx, if u0 {&part0} else {&part1}, if u0 {&att0} else {&att1})) {
+            && pivot_gravity_load(ctx, cid, &class, if u0 { &part0 } else { &part1 }, [&att0, &att1], u0)) {
         return None;
     }
     Some([u0.then_some(part0), u1.then_some(part1)])
@@ -2273,12 +2273,23 @@ fn moving_support_load(
     }
 }
 
-// Gravity only starts a fixed hinge if the offset produces torque
-// along its free axis. Centered wheels can remain asleep.
-fn hinge_gravity_load(ctx: &world::WorldRef, part: &str, att: &str) -> bool {
-    let Some((pivot, frame)) = read_attachment_world_frame(ctx, att) else { return false };
-    let Some((center, _)) = read_part_frame(ctx, part) else { return false };
-    cross3(col0(&frame), sub3(center, pivot))[1].abs() > 1e-4
+// Gravity acts at the assembly center, which may be far from a welded hub.
+// Joint stops use the motion of attachment 1 relative to attachment 0.
+fn pivot_gravity_load(
+    ctx: &world::WorldRef, id: &str, class: &str, part: &str, attachments: [&str; 2], reversed: bool,
+) -> bool {
+    let Some((p, a)) = read_attachment_world_frame(ctx, attachments[0]) else { return false };
+    let Some((q, b)) = read_attachment_world_frame(ctx, attachments[1]) else { return false };
+    let Some(center) = geometry::assembly_center_for_motion(ctx, part) else { return false };
+    let arm = if reversed { sub3(p, center) } else { sub3(center, q) };
+    let torque = [arm[2], 0., -arm[0]];
+    if len3(torque) <= 1e-4 { return false; }
+    if class == "HingeConstraint" {
+        let drive = dot3(col0(&a), torque);
+        return drive.abs() > 1e-4 && !cylinder::Spin::hinge(ctx, id)
+            .angular_stop(&a, &b).is_some_and(|stop| stop.blocks(drive));
+    }
+    physics_socket::Socket::read(ctx, id, class).gravity_load(&a, &b, torque)
 }
 
 fn mechanical_constraint_wants_wake(

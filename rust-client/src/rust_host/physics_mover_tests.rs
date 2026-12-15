@@ -2194,6 +2194,81 @@ fn slider_locks_an_initial_half_turn_about_an_oblique_axis() {
 }
 
 #[test]
+fn socket_gravity_respects_locked_axes_and_one_sided_stops() {
+    let a = IDENTITY_ROT;
+    let x = [1., 0., 0.];
+    let z = [0., 0., 1.];
+    let (lua, ctx, _) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        joint = Instance.new("BallSocketConstraint",workspace)
+        joint.TwistLimitsEnabled = true
+        joint.TwistLowerAngle,joint.TwistUpperAngle = 0,45
+        joint.LimitsEnabled,joint.UpperAngle = true,30
+    "#).exec().unwrap();
+    let id = ctx.borrow().nodes.class_ids_unordered(&["BallSocketConstraint"]).pop().unwrap();
+    let socket = physics_socket::Socket::read(&ctx, &id, "BallSocketConstraint");
+    assert!(socket.gravity_load(&a, &a, x));
+    assert!(!socket.gravity_load(&a, &a, scale3(x, -1.)));
+    let b = axis_angle_matrix(z, 30f64.to_radians());
+    assert!(!socket.gravity_load(&a, &b, z));
+    assert!(socket.gravity_load(&a, &b, scale3(z, -1.)));
+    lua.load("Instance.new('UniversalConstraint',workspace)").exec().unwrap();
+    let id = ctx.borrow().nodes.class_ids_unordered(&["UniversalConstraint"]).pop().unwrap();
+    let universal = physics_socket::Socket::read(&ctx, &id, "UniversalConstraint");
+    let b = axis_angle_matrix(x, std::f64::consts::FRAC_PI_2);
+    assert!(!universal.gravity_load(&a, &b, x));
+    assert!(universal.gravity_load(&a, &b, z));
+}
+
+#[test]
+fn gravity_starts_offset_sockets_and_welded_pendulums_in_both_orders() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 60
+        cases = {}
+        for _,cls in {"BallSocketConstraint","UniversalConstraint","HingeConstraint"} do
+            for _,reverse in {false,true} do
+                local function part(pos)
+                    local p = Instance.new("Part",workspace)
+                    p.Size = Vector3.one
+                    p.CanCollide = false
+                    p.Position = pos
+                    return p
+                end
+                local base = part(Vector3.new(0,50,#cases*10))
+                base.Anchored = true
+                local bob = part(base.Position + Vector3.xAxis * 3)
+                local hub = bob
+                if cls == "HingeConstraint" then
+                    hub = part(base.Position)
+                    local weld = Instance.new("WeldConstraint",hub)
+                    weld.Part0,weld.Part1 = hub,bob
+                end
+                local a,b = Instance.new("Attachment",base),Instance.new("Attachment",hub)
+                b.Position = base.Position - hub.Position
+                if cls == "UniversalConstraint" then
+                    b.SecondaryAxis = Vector3.zAxis
+                elseif cls == "HingeConstraint" then
+                    a.Axis,b.Axis = Vector3.zAxis,Vector3.zAxis
+                end
+                local c = Instance.new(cls,workspace)
+                c.Attachment0,c.Attachment1 = if reverse then b else a,if reverse then a else b
+                table.insert(cases,{bob,a,b,cls})
+            end
+        end
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 6, 1./60.);
+    lua.load(r#"
+        for i,t in cases do
+            local bob,a,b,cls = unpack(t)
+            assert(bob.Position.Y < 49.95 and bob.AssemblyAngularVelocity.Z < 0,
+                cls.." "..i.." "..tostring(bob.Position).." "..tostring(bob.AssemblyAngularVelocity))
+            assert((a.WorldPosition-b.WorldPosition).Magnitude < .001,cls)
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn hinge_offset_wakes_from_gravity_in_the_normal_frame_loop() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

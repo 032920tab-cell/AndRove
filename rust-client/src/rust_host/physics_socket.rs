@@ -84,6 +84,34 @@ impl Socket {
             })
     }
 
+    pub(super) fn gravity_load(self, a: &[f64; 9], b: &[f64; 9], mut torque: [f64; 3]) -> bool {
+        let primary = col0(b);
+        let free = |v| {
+            if !self.universal { return v; }
+            let locked = normalize3(cross3(col1(a), col1(b)));
+            sub3(v, scale3(locked, dot3(v, locked)))
+        };
+        torque = free(torque);
+        if let Some((lo, hi)) = self.twist {
+            let axial = dot3(torque, primary);
+            if AngularStop::at(twist(a, b), lo, hi).is_some_and(|stop| stop.blocks(axial)) {
+                torque = sub3(torque, scale3(primary, axial));
+            }
+        }
+        if let Some(max) = self.cone {
+            if max == 0. {
+                return !self.universal && dot3(torque, primary).abs() > 1e-4;
+            }
+            let (axis, angle) = swing(a, b);
+            if max < std::f64::consts::PI && angle >= max - 1e-7 {
+                // A cone reaction cannot restore a universal joint's locked axis.
+                let axis = normalize3(free(axis));
+                torque = sub3(torque, scale3(axis, dot3(torque, axis).max(0.)));
+            }
+        }
+        len3(torque) > 1e-4
+    }
+
     pub(super) fn spin_load(self, a: &[f64; 9], b: &[f64; 9], relative: [f64; 3]) -> bool {
         if self.universal && dot3(cross3(col1(a), col1(b)), relative).abs() > 1e-6 {
             return true;
