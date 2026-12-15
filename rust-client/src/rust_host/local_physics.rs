@@ -5457,6 +5457,15 @@ fn solve_dynamic_collisions(
             let linked = (has_hulls && (a.compound() || b.compound()))
                 || a.local_mesh.is_some() || b.local_mesh.is_some();
             let (ra, rb) = if first == i { (rank, next - 1) } else { (next - 1, rank) };
+            let head_hit = if a.walk.is_some() && b.humanoid_id.is_none() {
+                blocks.shapes.moving_ceiling(a, b, i, j, no_collide, substep_contacts)
+            } else if b.walk.is_some() && a.humanoid_id.is_none() {
+                blocks.shapes.moving_ceiling(b, a, j, i, no_collide, substep_contacts)
+            } else { false };
+            if head_hit {
+                blocks.moved(ra, i, a);
+                blocks.moved(rb, j, b);
+            }
             let (Aabb3 { min: min_a, max: max_a }, Aabb3 { min: min_b, max: max_b }, part_a, part_b) = if linked {
                 let Some(pair) = blocks.shapes.narrow(ctx, i, a, j, b, no_collide, substep_contacts, blocks.summaries.as_deref_mut()) else {
                     continue;

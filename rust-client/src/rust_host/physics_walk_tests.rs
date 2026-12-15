@@ -1390,6 +1390,38 @@ fn moving_welded_platform_reports_the_deck_instead_of_the_chassis() {
 }
 
 #[test]
+fn falling_platform_rests_on_controller_head_and_releases_on_departure() {
+    for welded in [false,true] {
+        run_after(&format!(r#"
+            local panel=block(0,7,0,4,.5,6)
+            panel.Anchored=false
+            if {welded} then
+                local beam=block(0,7.5,0,6,.5,6)
+                beam.RootPriority=100
+                beam.Anchored=false
+                local weld=Instance.new("WeldConstraint",beam)
+                weld.Part0,weld.Part1=beam,panel
+            end
+            h:Move(Vector3.zero,false)
+            hits={{}}
+            root.Touched:Connect(function(p) if p==panel then table.insert(hits,"begin") end end)
+            root.TouchEnded:Connect(function(p) if p==panel then table.insert(hits,"end") end end)
+            steps(15)
+            for i=1,8 do
+                steps(1)
+                assert(math.abs(panel.Position.Y-5.25)<.01,tostring(panel.Position))
+                assert(math.abs(root.Position.Y-3)<.01,tostring(root.Position))
+                assert(table.find(root:GetTouchingParts(),panel),"missing panel")
+            end
+            walk()
+            steps(22)
+            assert(panel.Position.Y<4,tostring(panel.Position))
+            assert(not table.find(root:GetTouchingParts(),panel))
+        "#),r#"assert(table.concat(hits,",")=="begin,end",table.concat(hits,","))"#);
+    }
+}
+
+#[test]
 fn rising_lift_stops_at_head_clearance_and_resumes_after_roof_removal() {
     run_after(r#"
         local lift=block(0,20,0,20,2,20)

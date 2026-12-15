@@ -105,7 +105,7 @@ fn shape(ctx: &world::WorldRef, part: &StaticCollider) -> Option<Collider> {
     )
 }
 
-fn head_sphere(rider: &SimulatedAssembly) -> ([f64; 3], f64) {
+pub(super) fn head_sphere(rider: &SimulatedAssembly) -> ([f64; 3], f64) {
     sphere_at(rider.pos, rider.collision_half())
 }
 
@@ -235,10 +235,14 @@ pub(super) fn controller_contacts(
     let sole = Aabb3::from_center_extents(feet, [half[0], TOUCH_MARGIN, half[2]]);
     // A dynamic support impulse chooses one member, even when several
     // panels share the same deck. Only retain panels under the final pose.
-    if rider.grounded && assemblies.len() > 1 {
+    let mut area = head;
+    if rider.grounded { area.include(sole); }
+    if assemblies.len() > 1 {
         let primary = rider.resting_on.map(|(i, member)| assemblies[i].support_id(member).as_ref());
-        for (_, part) in blocks.nearby_from(candidates, sole, 0) {
-            if !part.can_collide || !part.bounds.overlaps(&sole, 0.) || Some(part.id) == primary {
+        for (_, part) in blocks.nearby_from(candidates, area, 0) {
+            let at_head = part.bounds.overlaps(&head, 0.);
+            let at_feet = rider.grounded && part.bounds.overlaps(&sole, 0.);
+            if !part.can_collide || (!at_head && !at_feet) || Some(part.id) == primary {
                 continue;
             }
             let body = &assemblies[part.assembly_idx as usize];
@@ -248,15 +252,14 @@ pub(super) fn controller_contacts(
             let Some(pose) = precise::posed(ctx, part.id, part.shape, part.bounds) else { continue };
             let kind = ShapeKind::of("Part", Some(pose.shape));
             let Some(c) = Collider::new(kind, pose.position, pose.rotation, pose.size, false) else { continue };
-            if rider.walk.as_ref().is_some_and(|w| touches_feet(c, rider.pos, half, rider.foot_clearance, &w.params)) {
+            let floor = at_feet && rider.walk.as_ref().is_some_and(|w| touches_feet(c, rider.pos, half, rider.foot_clearance, &w.params));
+            if floor || (at_head && underside(c, center, probe)) {
                 if let Some(id) = ctx.borrow().nodes.shared_id(part.id) {
-                    if record(&id, true) { return; }
+                    if record(&id, floor) { return; }
                 }
             }
         }
     }
-    let mut area = head;
-    if rider.grounded { area.include(sole); }
     for (index, col) in cols.nearby(area) {
         let at_head = col.bounds.overlaps(&head, 0.);
         let at_feet = rider.grounded && rider.floor_index != Some(index) && col.bounds.overlaps(&sole, 0.);
