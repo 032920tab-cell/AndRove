@@ -80,6 +80,8 @@ mod physics_walk;
 mod velocity;
 #[path = "physics_buoyancy_sensor.rs"]
 mod buoyancy_sensor;
+#[path = "physics_part_sensor.rs"]
+mod part_sensor;
 #[path = "physics_water.rs"]
 mod physics_water;
 #[path = "physics_air.rs"]
@@ -910,6 +912,7 @@ fn err(msg: impl Into<String>) -> mlua::Error {
 
 pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
     buoyancy_sensor::init(lua);
+    part_sensor::init(lua);
     let state = Rc::new(RefCell::new(LocalPhysicsState::default()));
     lua.set_app_data(LocalPhysicsRef(state.clone()));
     let globals = lua.globals();
@@ -961,6 +964,7 @@ pub(crate) fn install_world(ctx: &world::WorldRef) {
         world::register_method(ctx, "WorldRoot", "StepPhysics", step_physics_method);
         world::register_method(ctx, "BasePart", "BindToCollisionSummaries", summaries::bind);
         buoyancy_sensor::install(ctx);
+        part_sensor::install(ctx);
         position::install(ctx);
         loads::install(ctx);
         air::install(ctx);

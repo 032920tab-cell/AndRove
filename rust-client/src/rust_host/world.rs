@@ -6131,6 +6131,12 @@ fn set_property_value_watched(
         derived_changed(lua, true)?;
         emit_property_changed(lua, ctx, id, key)?;
         derived_changed(lua, false)?;
+        if class.as_deref() == Some("ControllerPartSensor")
+            && matches!(key, "HitFrame" | "HitNormal" | "SensedMaterial" | "SensedPart")
+            && ctx.borrow().nodes.is_live(id)
+        {
+            super::signals::fire(lua, ctx, id, "OnSensorOutputChanged", MultiValue::new())?;
+        }
         if key == "CFrame" && class.as_deref() == Some("AlignOrientation") {
             let changed_listener = super::signals::has_receivers(lua, ctx, id, "Changed")?;
             for axis in ["PrimaryAxis", "SecondaryAxis"] {

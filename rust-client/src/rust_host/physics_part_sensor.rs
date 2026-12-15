@@ -1,0 +1,281 @@
+//! On-read controller sensors use the same world geometry as raycasts.
+use super::*;
+use crate::rust_host::values;
+
+const KEYS: [&str; 4] = ["SensedPart", "HitFrame", "HitNormal", "SensedMaterial"];
+type Point = [f64; 3];
+type Hit = (geometry::RayPick<i64>, Point);
+
+fn probe(ctx: &world::WorldRef, id: &str) -> mlua::Result<Option<Hit>> {
+    let Some(part) = ctx.borrow().nodes.live_parent(id) else {
+        return Ok(None);
+    };
+    if !world::is_a(ctx, &part, "BasePart") {
+        return Ok(None);
+    }
+    let Some(root) = joint_graph::world_root(ctx, &part) else {
+        return Ok(None);
+    };
+    let Some((p, rot)) = read_part_frame(ctx, &part) else {
+        return Ok(None);
+    };
+    let reach = read_number(ctx, id, "SearchDistance").unwrap_or_default();
+    if reach <= 0. {
+        return Ok(None);
+    }
+    let mut ray = geometry::sensor_rays(ctx, &root, &part, reach)?;
+    let mut cast = |origin, dir| -> mlua::Result<Option<Hit>> {
+        Ok(ray(origin, dir)?.map(|hit| {
+            let pos = add3(origin, scale3(dir, hit.distance));
+            (hit, pos)
+        }))
+    };
+    if matches!(read_enum_val(ctx, id, "SensorMode"), Some(1 | 3)) {
+        let dir = [-rot[2], -rot[5], -rot[8]];
+        let offset = read_number(ctx, id, "LadderSearchOffset")
+            .unwrap_or(5.)
+            .max(0.);
+        let height = read_number(ctx, id, "LadderSearchHeight")
+            .unwrap_or(6.)
+            .max(0.);
+        if height == 0. {
+            return Ok(None);
+        }
+        let count = (height / 0.25).ceil().clamp(1., 64.) as usize;
+        let mut first = None;
+        let mut gap = 0.;
+        for i in 0..count {
+            let y = p[1] - offset + height * (i as f64 + 0.5) / count as f64;
+            let Some(hit) = cast([p[0], y, p[2]], dir)?.filter(|(h, _)| h.normal[1].abs() < 0.5)
+            else {
+                if first.is_some() {
+                    gap += height / count as f64;
+                }
+                continue;
+            };
+            if world::is_a(ctx, &hit.0.id, "TrussPart") {
+                return Ok(Some(hit));
+            }
+            if gap > 0.3 && gap <= crate::humanoid_motion::LADDER_MAX_GAP * offset / 5. {
+                return Ok(first);
+            }
+            if first.is_none() || gap > 0.3 {
+                first = Some(hit);
+            }
+            gap = 0.;
+        }
+        return Ok(None);
+    }
+    let down = [0., -1., 0.];
+    if let Some(hit) = cast(p, down)? {
+        return Ok(Some(hit));
+    }
+    let Some(size) = read_part_size(ctx, &part) else {
+        return Ok(None);
+    };
+    let mut best: Option<Hit> = None;
+    for (x, z) in [(1., 1.), (1., -1.), (-1., 1.), (-1., -1.)] {
+        let offset = mul_mat_vec(&rot, [x * size[0] * 0.45, 0., z * size[2] * 0.45]);
+        if let Some(hit) = cast([p[0] + offset[0], p[1], p[2] + offset[2]], down)? {
+            if hit.0.distance >= size[1] * 0.5
+                && best.as_ref().is_none_or(|b| hit.0.distance < b.0.distance)
+            {
+                best = Some(hit);
+            }
+        }
+    }
+    Ok(best)
+}
+
+#[derive(Default)]
+struct Last(RefCell<Option<(u64, u64, Arc<str>)>>);
+
+fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
+    {
+        let w = ctx.borrow();
+        if lua.app_data_ref::<Last>().is_some_and(|last| {
+            last.0.borrow().as_ref().is_some_and(|(uid, epoch, key)| {
+                *uid == w.uid && *epoch == w.nodes.epoch() && key.as_ref() == id
+            })
+        }) {
+            return Ok(());
+        }
+    }
+    if read_enum_val(ctx, id, "UpdateType") == Some(1) {
+        return Ok(());
+    }
+    let (part, pos, normal, material) = match probe(ctx, id)? {
+        Some((hit, pos)) => (json!({"$ref":hit.id}), pos, hit.normal, hit.material),
+        None => (Json::Null, [0.; 3], [0., 1., 0.], 1792),
+    };
+    let outputs = [
+        part,
+        json!({"$cframe":{"position":pos,"rotation":IDENTITY_ROT}}),
+        json!({"$vector3":normal}),
+        json!({"$enum":{"type":"Material","value":material}}),
+    ];
+    let mut changed = [false; 4];
+    for (i, value) in outputs.into_iter().enumerate() {
+        if world::get_property(ctx, id, KEYS[i]).unwrap_or_default() != value {
+            world::set_engine_property(ctx, id, KEYS[i], value, None)?;
+            changed[i] = true;
+        }
+    }
+    if let Some(last) = lua.app_data_ref::<Last>() {
+        let w = ctx.borrow();
+        *last.0.borrow_mut() = w
+            .nodes
+            .shared_id(id)
+            .map(|key| (w.uid, w.nodes.epoch(), key));
+    }
+    for (key, dirty) in KEYS.into_iter().zip(changed) {
+        if dirty && ctx.borrow().nodes.is_live(id) {
+            world::emit_property_changed_direct(lua, ctx, id, key)?;
+        }
+    }
+    if changed.contains(&true) && ctx.borrow().nodes.is_live(id) {
+        signals::fire(lua, ctx, id, "OnSensorOutputChanged", MultiValue::new())?;
+    }
+    Ok(())
+}
+
+fn get(lua: &Lua, ctx: &world::WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
+    update(lua, ctx, id)?;
+    let value = world::get_property(ctx, id, key)?;
+    if key == "SensedPart" {
+        return Ok(Some(
+            match world::ref_id(&value).filter(|p| ctx.borrow().nodes.is_live(p)) {
+                Some(part) => world::instance(lua, ctx, &part)?,
+                None => Value::Nil,
+            },
+        ));
+    }
+    Ok(Some(values::from_json(lua, &value)?))
+}
+
+pub(super) fn install(ctx: &world::WorldRef) {
+    for key in KEYS {
+        world::register_class_keyed_getter(ctx, "ControllerPartSensor", key, get);
+    }
+    world::register_method(ctx, "ControllerPartSensor", "Sense", |lua, ctx, id, _| {
+        update(lua, ctx, id)?;
+        Ok(MultiValue::new())
+    });
+}
+
+pub(super) fn init(lua: &Lua) {
+    lua.set_app_data(Last::default());
+}
+
+#[cfg(test)]
+mod checks {
+    use super::*;
+    #[test]
+    fn controller_sensor_manual_and_automatic_changes_are_coherent() {
+        let (lua, ctx, sched) = tests::hero_world();
+        lua.load(
+            r#"
+            s=Instance.new("ControllerPartSensor",workspace.Hero.HumanoidRootPart)
+            s.SearchDistance=5
+            samples={}
+            s.OnSensorOutputChanged:Connect(function()
+                table.insert(samples,s.HitFrame.Position.Y)
+            end)
+            s:Sense()
+            s:Sense()
+        "#,
+        )
+        .exec()
+        .unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 2, 1. / 60.);
+        lua.load(
+            r#"
+            assert(#samples==1 and samples[1]==0,table.concat(samples,","))
+            s.UpdateType=Enum.SensorUpdateType.Manual
+            s.HitFrame=CFrame.new(0,7,0)
+            s.HitFrame=CFrame.new(0,7,0)
+            s:Sense()
+            assert(s.HitFrame.Position.Y==7)
+        "#,
+        )
+        .exec()
+        .unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 2, 1. / 60.);
+        lua.load(
+            r#"
+            assert(#samples==2 and samples[2]==7,table.concat(samples,","))
+            s.UpdateType=Enum.SensorUpdateType.OnRead
+            assert(s.HitFrame.Position.Y==0)
+        "#,
+        )
+        .exec()
+        .unwrap();
+    }
+
+    #[test]
+    fn controller_sensor_ignores_own_weld_and_recognizes_spaced_rungs() {
+        let (lua, _, _) = tests::hero_world();
+        lua.load(
+            r#"
+            local root=workspace.Hero.HumanoidRootPart
+            local s=Instance.new("ControllerPartSensor",root)
+            local function block(y,z,height)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.new(4,height,.5)
+                p.Position=Vector3.new(0,y,z)
+                p.Anchored=true
+                return p
+            end
+            local shoe=block(1,0,.5)
+            shoe.Anchored=false
+            local w=Instance.new("WeldConstraint",root)
+            w.Part0=root
+            w.Part1=shoe
+            s.SearchDistance=4
+            assert(s.SensedPart==workspace.Baseplate,tostring(s.SensedPart))
+            s.SensorMode=Enum.SensorMode.Ladder
+            local wall=block(3,-2,12)
+            assert(s.SensedPart==nil)
+            wall:Destroy()
+            local bottom=block(1,-2,.5)
+            block(2.5,-2,.5)
+            assert(s.SensedPart==bottom,tostring(s.SensedPart))
+            s.LadderSearchHeight=1
+            assert(s.SensedPart==nil)
+        "#,
+        )
+        .exec()
+        .unwrap();
+    }
+
+    #[test]
+    fn controller_sensor_tracks_floor_and_ladder() {
+        let (lua, _, _) = tests::hero_world();
+        lua.load(
+            r#"
+            local root=workspace.Hero.HumanoidRootPart
+            local s=Instance.new("ControllerPartSensor",root)
+            s.SearchDistance=4
+            workspace.Baseplate.Material=Enum.Material.Slate
+            s:Sense()
+            assert(s.SensedPart==workspace.Baseplate,tostring(s.SensedPart))
+            assert(s.SensedMaterial==Enum.Material.Slate,tostring(s.SensedMaterial))
+            assert(s.HitFrame.Position==Vector3.zero)
+            assert(s.HitNormal==Vector3.yAxis)
+            s.SearchDistance=2
+            assert(s.SensedPart==nil and s.SensedMaterial==Enum.Material.Air)
+            s.SensorMode=Enum.SensorMode.Ladder
+            local p=Instance.new("TrussPart",workspace)
+            p.Anchored=true
+            p.Size=Vector3.new(2,10,2)
+            p.CFrame=CFrame.new(0,5,-2.5)
+            assert(s.SensedPart==p,tostring(s.SensedPart))
+            assert(s.HitNormal==Vector3.zAxis)
+            p:Destroy()
+            assert(s.SensedPart==nil)
+        "#,
+        )
+        .exec()
+        .unwrap();
+    }
+}

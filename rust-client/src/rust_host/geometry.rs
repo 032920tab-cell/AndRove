@@ -3317,6 +3317,35 @@ fn raycast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::Res
     Ok(single_return(value))
 }
 
+/// Share filtering, collision groups and the geometry work budget across a
+/// sensor's full footprint or vertical ladder scan.
+pub(crate) fn sensor_rays<'a>(
+    ctx: &'a WorldRef, root: &'a str, part: &str, length: f64,
+) -> mlua::Result<impl FnMut([f64; 3], [f64; 3]) -> mlua::Result<Option<RayPick<i64>>> + 'a> {
+    let mut exclude = super::joint_graph::Graph::build(ctx, super::joint_graph::Scope::Rigid)?
+        .connected(part, true)?;
+    exclude.push(part.to_owned());
+    let world = ctx.borrow();
+    let group = read_collision_group_cow(&world, part, world.nodes.class_name(part).unwrap_or("Part"));
+    let filter = Filter {
+        exclude: exclude.into(),
+        ignore_water: true,
+        respect_collide: true,
+        collision_group: group.into_owned().into(),
+        ..Filter::default()
+    };
+    let groups = query_groups(&world, root)?;
+    let mut work = 0;
+    Ok(move |origin, direction| {
+        let hit = cast_ray_in_world(ctx, &world, root, origin, direction, length.min(MAX_DISTANCE),
+            &filter, Some(&groups), &mut work)?;
+        Ok(hit.map(|h| RayPick {
+            material: h.material_number(&world),
+            id: h.id, distance: h.distance, normal: h.normal,
+        }))
+    })
+}
+
 /// Pick the nearest part along a world ray without needing a Luau VM. Used by
 /// the local pointer/mouse pipeline. Returns `None` when nothing is hit.
 pub(crate) fn pick_ray(
