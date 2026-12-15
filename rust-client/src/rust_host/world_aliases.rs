@@ -35,6 +35,8 @@ macro_rules! numeric_aliases {
 }
 
 numeric_aliases! {
+    ("IntConstrainedValue", "value", "Value"),
+    ("DoubleConstrainedValue", "value", "Value"),
     ("Fire", "heat_xml", "Heat"),
     ("Fire", "size_xml", "Size"),
     ("Smoke", "opacity_xml", "Opacity"),
@@ -56,6 +58,9 @@ pub(crate) fn from_wire(class: &str, key: &str, value: &Value) -> Result<Option<
             .map(|name| Some(json!(name)))
             .ok_or_else(|| "received MaterialVariantSerialized must be a string".into()),
         ("Humanoid", "MoveDirectionInternal") => Ok(Some(value.clone())),
+        ("IntConstrainedValue", "value") => value.as_i64()
+            .map(|n| Some(json!(n)))
+            .ok_or_else(|| "received IntConstrainedValue.value must be an int64".into()),
         _ if numeric_public(class, key).is_some() => {
             if value.is_number() || matches!(value["$number"].as_str(), Some("inf" | "-inf")) {
                 Ok(Some(value.clone()))

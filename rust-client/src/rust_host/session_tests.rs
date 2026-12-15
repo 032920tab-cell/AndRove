@@ -71,6 +71,61 @@ fn streamed_appearance_completion_updates_state_without_client_signal() {
 }
 
 #[test]
+fn constrained_values_deliver_each_received_number_in_order() {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    use std::collections::HashMap;
+    let schema = Schema {
+        version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![],
+        events: vec![], strings: vec![], names: vec![], lr_types: vec![],
+        parent_property_id: 0, decoded_bytes: 0,
+    };
+    let context = ProjectionContext::new(&schema, HashMap::new()).unwrap();
+    for shared in [false, true] {
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"i","class_name":"IntConstrainedValue","name":"I","parent":"ws","received_creation_complete":true,
+             "properties":{"value":3}},
+            {"id":"d","class_name":"DoubleConstrainedValue","name":"D","parent":"ws","received_creation_complete":true,
+             "properties":{"value":0.25}},
+            {"id":"z","class_name":"IntConstrainedValue","name":"Z","parent":"ws","received_creation_complete":true}
+        ]})).unwrap();
+        let view = SharedWorldView::projected(store.view(), context.clone());
+        let mut session = Session::new();
+        let mut snapshot = store.to_snapshot();
+        snapshot["services"] = json!({"Workspace":"ws"});
+        session.request_value_with_world(&json!({"op":"init","memory_mb":32,"snapshot":snapshot}), shared.then_some(&view)).unwrap();
+        let first = command(&mut session, json!({"op":"execute","source":r#"
+            i,d,z=workspace.I,workspace.D,workspace.Z
+            ints,doubles,count={},{},0
+            i.Changed:Connect(function(v) table.insert(ints,v) end)
+            d.Changed:Connect(function(v) table.insert(doubles,v) end)
+            i:GetPropertyChangedSignal("Value"):Connect(function() count+=1 end)
+            return i.Value,d.Value,z.Value
+        "#}));
+        assert_eq!(first["values"], json!([3.0,0.25,0.0]), "shared={shared}: {first}");
+        let delta = json!({"version":1,"delta":true,"sequence":8,"actions":[
+            {"kind":"set","sequence":2,"id":"i","fields":{"value":5}},
+            {"kind":"set","sequence":3,"id":"d","fields":{"value":0.5}},
+            {"kind":"set","sequence":4,"id":"i","fields":{"value":5}},
+            {"kind":"set","sequence":5,"id":"d","fields":{"value":0.75}},
+            {"kind":"set","sequence":6,"id":"i","fields":{"value":8}},
+            {"kind":"set","sequence":7,"id":"z","fields":{"value":2}},
+            {"kind":"set","sequence":8,"id":"i","fields":{"Value":9,"value":4}}
+        ]});
+        store.apply_delta(&delta).unwrap();
+        let next = SharedWorldView::projected(store.view(), context.clone());
+        let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":50,"delta":delta}), shared.then_some(&next)).unwrap();
+        assert_eq!(update["ok"], true, "{update}");
+        let result = command(&mut session, json!({"op":"execute","source":r#"
+            return i.Value,d.Value,z.Value,table.concat(ints,","),table.concat(doubles,","),count
+        "#}));
+        assert_eq!(result["values"], json!([9.0,0.75,2.0,"5,8,9","0.5,0.75",3.0]), "shared={shared}: {result}");
+    }
+}
+
+#[test]
 fn received_effect_properties_replace_local_edits_and_deduplicate_events() {
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};

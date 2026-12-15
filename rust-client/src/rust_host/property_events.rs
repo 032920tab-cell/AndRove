@@ -15,7 +15,7 @@ pub(super) struct Receipt<'a>(HashMap<usize, Vec<Change<'a>>>);
 struct Change<'a> {
     id: String,
     key: String,
-    value: Option<&'a Json>,
+    value: Option<Cow<'a, Json>>,
 }
 impl Receipt<'_> {
     // A single collider replaces raw property receipts with the effective
@@ -36,7 +36,7 @@ impl Receipt<'_> {
     }
     pub(super) fn publish(&mut self, lua: &Lua, ctx: &WorldRef, index: usize) -> mlua::Result<()> {
         for change in self.0.remove(&index).unwrap_or_default() {
-            world::emit_property_changed_value(lua, ctx, &change.id, &change.key, change.value)?;
+            world::emit_property_changed_value(lua, ctx, &change.id, &change.key, change.value.as_deref())?;
         }
         Ok(())
     }
@@ -421,7 +421,7 @@ fn prepare_where<'a>(
                 changes.push(Change {
                     id: id.to_owned(),
                     key: key.to_owned(),
-                    value: Some(value),
+                    value: Some(Cow::Borrowed(value)),
                 });
             }
             *old = Some(Cow::Borrowed(value));
@@ -479,7 +479,9 @@ fn prepare_where<'a>(
                 changes.push(Change {
                     id: id.to_owned(),
                     key: public.to_owned(),
-                    value: None,
+                    // ValueBase.Changed delivers the number at this receipt,
+                    // not the final value after the entire batch is applied.
+                    value: if public == "Value" { alias.current.clone() } else { None },
                 });
             }
             if watch_brick && old_brick != alias.brick {
@@ -639,9 +641,9 @@ mod tests {
         let properties = prepare(&lua, &ctx, &actions, Some(0));
         assert_eq!(properties.0.len(), 1);
         assert_eq!(properties.0[&0][0].key, "Transparency");
-        assert_eq!(properties.0[&0][0].value, Some(&json!(0.5)));
+        assert_eq!(properties.0[&0][0].value.as_deref(), Some(&json!(0.5)));
         assert!(std::ptr::eq(
-            properties.0[&0][0].value.unwrap(),
+            properties.0[&0][0].value.as_deref().unwrap(),
             &actions[0]["fields"]["Transparency"]
         ));
         // Planning reads the old value through a temporary Node.

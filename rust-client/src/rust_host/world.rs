@@ -5479,7 +5479,7 @@ fn received_complete_create_defaults(
         ("Transparency", "Transparency"),
         ("HoldDuration", "HoldDuration"),
         ("Active", "Active"),
-        ("Value", "Value"),
+        ("Value", super::world_aliases::wire_key(class, "Value").unwrap_or("Value")),
     ] {
         if properties.contains_key(key) || properties.contains_key(wire_key) {
             continue;
