@@ -720,6 +720,46 @@ fn socket_follows_unstepped_attachment_velocity_without_moving_its_owner() {
 }
 
 #[test]
+fn socket_ring_shares_a_three_axis_impact_across_both_paths() {
+    run(r#"
+        local parts,points = {p},{a}
+        for i=2,32 do parts[i],points[i] = body(0) end
+        for i=1,32 do
+            local link = Instance.new("BallSocketConstraint",workspace)
+            link.Attachment0,link.Attachment1 = points[i],points[i%32+1]
+        end
+        p.AssemblyLinearVelocity = v(32,8,-16)
+        step()
+        local shared = v(1,.25,-.5)
+        for i,q in parts do
+            near(q.AssemblyLinearVelocity,shared,"velocity "..i)
+            near(q.Position,v(0,50,0)+shared/60,"position "..i)
+        end
+    "#);
+}
+
+#[test]
+fn socket_chain_between_two_anchors_holds_its_interior() {
+    run(r#"
+        workspace.Gravity = 60
+        p.Anchored = true
+        local parts,last = {},a
+        for i=1,24 do
+            local q,b = body(0)
+            q.Anchored = i==24
+            local link = Instance.new("BallSocketConstraint",workspace)
+            link.Attachment0,link.Attachment1 = last,b
+            last,parts[i] = b,q
+        end
+        step()
+        for i,q in parts do
+            near(q.AssemblyLinearVelocity,Vector3.zero,"velocity "..i)
+            near(q.Position,p.Position,"position "..i)
+        end
+    "#);
+}
+
+#[test]
 fn socket_branches_balance_heavy_offset_loads_across_a_shared_hub() {
     run(r#"
         workspace.Gravity = 60

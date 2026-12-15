@@ -1,4 +1,4 @@
-//! Open pivot chains: eliminate three translation equations per joint.
+//! Pivot networks: solve three translation equations per joint.
 //! The velocity blocks include the spin at one pivot induced by impulses
 //! at the other pivot on the same body. Angular freedoms stay unconstrained.
 use super::*;
@@ -77,35 +77,54 @@ impl System {
         if degree.iter().any(|&n| n > 2) {
             result.network.collect(joints, linked, &degree, &mut seen);
         }
-        for &start in linked {
-            if seen[start] || !pivot(&joints[start]) {
-                continue;
-            }
-            let [a, b] =
-                ends(&joints[start], false).map(|ep| ep.body().is_some_and(|id| degree[id] == 2));
-            if a == b {
-                continue;
-            }
-            let mut path = Vec::new();
-            let (mut i, mut reversed) = (start, a);
-            while !seen[i] {
-                seen[i] = true;
-                path.push((i, reversed));
-                let Some(id) = ends(&joints[i], reversed)[1].body() else {
-                    break;
-                };
-                if degree[id] != 2 {
-                    break;
+        // Walk endpoints first. Unvisited degree-two components are cycles,
+        // including pairs of redundant parallel pins.
+        for closed in [false, true] {
+            for &start in linked {
+                if seen[start] || !pivot(&joints[start]) {
+                    continue;
                 }
-                let Some(next) = adjacent[id].into_iter().flatten().find(|&n| n != i) else {
-                    break;
-                };
-                reversed = joints[next].ep1.body() == Some(id);
-                i = next;
+                let [a, b] = ends(&joints[start], false)
+                    .map(|ep| ep.body().is_some_and(|id| degree[id] == 2));
+                if (!a && !b) || closed != (a && b) {
+                    continue;
+                }
+                let mut path = Vec::new();
+                let (mut i, mut reversed) = (start, a);
+                while !seen[i] {
+                    seen[i] = true;
+                    path.push((i, reversed));
+                    let Some(id) = ends(&joints[i], reversed)[1].body() else {
+                        break;
+                    };
+                    if degree[id] != 2 {
+                        break;
+                    }
+                    let Some(next) = adjacent[id].into_iter().flatten().find(|&n| n != i) else {
+                        break;
+                    };
+                    reversed = joints[next].ep1.body() == Some(id);
+                    i = next;
+                }
+                if path.len() > 1 {
+                    // Two fixed ends impose a redundant translation equation,
+                    // so the last pivot in direct elimination would be singular.
+                    let anchored = |(index, reverse): (usize, bool), side: usize| {
+                        ends(&joints[index], reverse)[side].body().is_none()
+                    };
+                    if closed || (anchored(path[0], 0) && anchored(path[path.len() - 1], 1)) {
+                        result
+                            .network
+                            .groups
+                            .push(path.into_iter().map(|(i, _)| i).collect());
+                    } else {
+                        result.paths.push(path);
+                    }
+                }
             }
-            if path.len() > 1 {
-                result.paths.push(path);
-            }
+        }
+        if !result.network.groups.is_empty() {
+            result.network.motion.resize(count, [[0.; 3]; 2]);
         }
         result
     }
@@ -194,7 +213,7 @@ fn apply(
     );
 }
 
-// Branched components need coupling between every pair of joints sharing
+// Branches and loops need coupling between every pair of joints sharing
 // a moving body. Scatter trial reactions, then gather pivot motion instead
 // of materializing a dense 3N by 3N matrix.
 #[derive(Default)]
@@ -248,7 +267,6 @@ impl Network {
             }
             self.groups.push(group);
         }
-        self.motion.resize(degree.len(), [[0.; 3]; 2]);
     }
 }
 
