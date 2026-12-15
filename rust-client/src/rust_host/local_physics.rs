@@ -3676,7 +3676,7 @@ fn run_simulation(
     }
     let mut bound_controllers = Vec::with_capacity(controllers.len());
     for drive in controllers {
-        if let Some(&(index, _)) = member_lookup.get(drive.root.as_str()) {
+        if let Some(&(index, member)) = member_lookup.get(drive.root.as_str()) {
             let body = &mut assemblies[index];
             body.controller_driven = true;
             if drive.active() {
@@ -3684,7 +3684,7 @@ fn run_simulation(
                 body.humanoid_walk_vel = None;
             }
             body.ensure_inertia(ctx);
-            bound_controllers.push((index, drive));
+            bound_controllers.push((index, member, drive));
         }
     }
     let controller_lookup = (!bound_controllers.is_empty()).then_some(member_lookup);
@@ -3792,7 +3792,7 @@ fn run_simulation(
         if let Some(water) = &mut water {
             water.step(ctx, &mut assemblies, gravity, h);
         }
-        for (index, drive) in &mut bound_controllers {
+        for (index, member, drive) in &mut bound_controllers {
             if substep != 0 {
                 drive.refresh(ctx, world_root_id, *index, &assemblies,
                     controller_lookup.as_ref().unwrap())?;
@@ -3801,7 +3801,7 @@ fn run_simulation(
                 let body = &mut assemblies[*index];
                 body.walk = None;
                 body.humanoid_walk_vel = None;
-                drive.apply(body, h, gravity);
+                drive.apply(body, *member, h, gravity);
             }
         }
         for &(walker, _, _, point) in &moving_goals {

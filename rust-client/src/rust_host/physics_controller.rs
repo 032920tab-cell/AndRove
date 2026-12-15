@@ -101,7 +101,7 @@ enum Mode {
 }
 pub(super) struct Drive {
     pub(super) root: String,
-    sensor: Option<String>,
+    sensor: Option<(String, String)>,
     mode: Mode,
     up: V,
     facing: V,
@@ -124,6 +124,15 @@ fn plane(v: V, n: V) -> V {
 }
 
 impl Drive {
+    fn frame(body: &SimulatedAssembly, member: usize) -> (V, [f64; 9]) {
+        body.members.get(member).map_or((body.pos, body.rot), |m| {
+            (
+                add3(body.pos, mul_mat_vec(&body.rot, m.rel_pos)),
+                mul_mat(&body.rot, &m.rel_rot),
+            )
+        })
+    }
+
     pub(super) fn active(&self) -> bool {
         match self.mode {
             Mode::Ground { contact, .. } | Mode::Climb { contact, .. } => contact.is_some(),
@@ -144,6 +153,18 @@ impl Drive {
         if ctx.borrow().nodes.live_parent_str(&active).as_deref() != Some(id)
             || joint_graph::world_root(ctx, &root).as_ref() != Some(&scene)
             || read_bool(ctx, &root, "Anchored") != Some(false)
+        {
+            return Ok(None);
+        }
+        let graph = joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid)?;
+        let connected = if graph.incident.contains_key(&root) {
+            graph.connected(&root, true)?
+        } else {
+            Vec::new()
+        };
+        if connected
+            .iter()
+            .any(|part| read_bool(ctx, part, "Anchored") == Some(true))
         {
             return Ok(None);
         }
@@ -225,11 +246,15 @@ impl Drive {
                     base,
                 })
             });
-            if read_enum_val(ctx, &sensor, "UpdateType") != Some(1)
-                && ctx.borrow().nodes.live_parent_str(&sensor).as_deref() == Some(root.as_str())
-            {
-                automatic = Some(sensor);
-            } else if contact.is_none() {
+            if read_enum_val(ctx, &sensor, "UpdateType") != Some(1) {
+                automatic = ctx
+                    .borrow()
+                    .nodes
+                    .live_parent(&sensor)
+                    .filter(|mount| *mount == root || connected.contains(mount))
+                    .map(|mount| (sensor, mount));
+            }
+            if automatic.is_none() && contact.is_none() {
                 return Ok(None);
             }
             if climbing {
@@ -298,7 +323,7 @@ impl Drive {
         bodies: &[SimulatedAssembly],
         lookup: &MemberLookup<'_>,
     ) -> mlua::Result<()> {
-        let Some(id) = &self.sensor else {
+        let Some((id, mount)) = &self.sensor else {
             return Ok(());
         };
         match &mut self.mode {
@@ -306,13 +331,10 @@ impl Drive {
             _ => return Ok(()),
         }
         let b = &bodies[index];
-        let (_, member) = lookup[self.root.as_str()];
-        let (p, rot) = b.members.get(member).map_or((b.pos, b.rot), |m| {
-            (
-                add3(b.pos, mul_mat_vec(&b.rot, m.rel_pos)),
-                mul_mat(&b.rot, &m.rel_rot),
-            )
-        });
+        let Some(&(_, member)) = lookup.get(mount.as_str()) else {
+            return Ok(());
+        };
+        let (p, rot) = Self::frame(b, member);
         let mut moving = Vec::new();
         for (other, body) in bodies.iter().enumerate() {
             if index == other {
@@ -327,8 +349,7 @@ impl Drive {
                 });
             }
         }
-        let Some((hit, position)) =
-            part_sensor::probe_at(ctx, id, scene, &self.root, p, rot, &moving)?
+        let Some((hit, position)) = part_sensor::probe_at(ctx, id, scene, mount, p, rot, &moving)?
         else {
             return Ok(());
         };
@@ -359,7 +380,8 @@ impl Drive {
         Ok(())
     }
 
-    pub(super) fn apply(&self, b: &mut SimulatedAssembly, h: f64, gravity: f64) {
+    pub(super) fn apply(&self, b: &mut SimulatedAssembly, member: usize, h: f64, gravity: f64) {
+        let (pos, rot) = Self::frame(b, member);
         let up = self.up;
         let desired = scale3(plane(self.input, up), self.speed);
         let (turn_limit, keep_spin) = match self.mode {
@@ -374,7 +396,7 @@ impl Drive {
             }
             Mode::Swim { rates, torques } => {
                 b.lin_vel = scale3(self.input, self.speed);
-                self.swim_turn(b, h, rates, torques);
+                self.swim_turn(b, &rot, h, rates, torques);
                 return;
             }
             Mode::Air {
@@ -407,7 +429,7 @@ impl Drive {
                     return;
                 };
                 let relative = sub3(b.lin_vel, base);
-                let vertical = dot3(sub3(b.pos, point), normal) / dot3(normal, up);
+                let vertical = dot3(sub3(pos, point), normal) / dot3(normal, up);
                 let time = if desired == [0.; 3] { brake } else { accel };
                 let limit = if time > 0. {
                     self.speed * h / time
@@ -445,11 +467,11 @@ impl Drive {
                 (self.torque, false)
             }
         };
-        let current_up = [b.rot[1], b.rot[4], b.rot[7]];
+        let current_up = [rot[1], rot[4], rot[7]];
         let mut axis = cross3(current_up, up);
         let angle = len3(axis).atan2(dot3(current_up, up));
         if angle > 3. && len3(axis) < 1e-9 {
-            axis = [b.rot[0], b.rot[3], b.rot[6]];
+            axis = [rot[0], rot[3], rot[6]];
         }
         let tilt = scale3(normalize3(axis), (angle / h).min(self.balance));
         let mut impulse = bounded(
@@ -457,7 +479,7 @@ impl Drive {
             self.torque * h,
         );
         if !keep_spin || self.facing != [0.; 3] {
-            let look = normalize3(plane([-b.rot[2], -b.rot[5], -b.rot[8]], up));
+            let look = normalize3(plane([-rot[2], -rot[5], -rot[8]], up));
             let yaw = dot3(up, cross3(look, self.facing)).atan2(dot3(look, self.facing));
             let rate = (yaw / h).clamp(-self.turn, self.turn);
             let change = scale3(up, rate - dot3(b.ang_vel, up));
@@ -466,9 +488,9 @@ impl Drive {
         b.ang_vel = add3(b.ang_vel, b.spin(impulse));
     }
 
-    fn swim_turn(&self, b: &mut SimulatedAssembly, h: f64, rates: V, torques: V) {
+    fn swim_turn(&self, b: &mut SimulatedAssembly, rot: &[f64; 9], h: f64, rates: V, torques: V) {
         // Pitch and roll are limited in the root's local axes, not world X/Z.
-        let inverse = transpose_mat(&b.rot);
+        let inverse = transpose_mat(rot);
         let [x, y, z] = mul_mat_vec(&inverse, self.facing);
         let [ux, uy, _] = mul_mat_vec(&inverse, self.up);
         let yaw = if x.hypot(z) > 1e-9 {
@@ -483,10 +505,10 @@ impl Drive {
         };
         let angles = [y.atan2(x.hypot(z)), yaw, roll];
         let local: V = std::array::from_fn(|i| (angles[i] / h).clamp(-rates[i], rates[i]));
-        let change = sub3(mul_mat_vec(&b.rot, local), b.ang_vel);
+        let change = sub3(mul_mat_vec(rot, local), b.ang_vel);
         let impulse = mul_mat_vec(&inverse, b.momentum(change));
         let limited = std::array::from_fn(|i| impulse[i].clamp(-torques[i] * h, torques[i] * h));
-        b.ang_vel = add3(b.ang_vel, b.spin(mul_mat_vec(&b.rot, limited)));
+        b.ang_vel = add3(b.ang_vel, b.spin(mul_mat_vec(rot, limited)));
     }
 }
 
@@ -717,6 +739,65 @@ mod checks {
         lua.load("assert(not ground.Active and body.Position.Y<2,tostring(body.Position))")
             .exec()
             .unwrap();
+    }
+    #[test]
+    fn manager_ground_welded_sensor_leaves_ledge_before_root() {
+        run(r#"
+            local ledge=Instance.new("Part",workspace)
+            ledge.Size=v(6,1,6)
+            ledge.Anchored=true
+            ledge.Position=v(0,.5,0)
+            p.Position=v(0,4,0)
+            local foot=Instance.new("Part",workspace)
+            foot.Size=v(.2,.2,.2)
+            foot.Position=v(2,4,0)
+            foot.CanCollide=false
+            local weld=Instance.new("WeldConstraint",p)
+            weld.Part0,weld.Part1=p,foot
+            s.Parent=foot
+            s.SearchDistance=3.5
+            m.ActiveController=g
+            assert(g.Active and s.SensedPart==ledge)
+            workspace:StepPhysics(.28)
+            assert(p.Position.X<2 and p.Position.Y<3.6,tostring(p.Position))
+        "#)
+    }
+    #[test]
+    fn manager_ground_uses_selected_frame_on_rotated_weld() {
+        run(r#"
+            local q=Instance.new("Part",workspace)
+            q.Size=v(1,1,1)
+            q.RootPriority=100
+            q.CFrame=CFrame.new(0,5,0)*CFrame.Angles(0,math.pi/2,0)
+            local weld=Instance.new("WeldConstraint",p)
+            weld.Part0,weld.Part1=p,q
+            m.MovingDirection=Vector3.zero
+            m.ActiveController=g
+            assert(p.AssemblyRootPart==q and g.Active)
+            workspace:StepPhysics(.35)
+            assert((p.Position-v(0,3,0)).Magnitude<.01,tostring(p.Position))
+            assert((p.CFrame.LookVector-v(0,0,-1)).Magnitude<.01,tostring(p.CFrame))
+            q.Anchored=true
+            assert(not g.Active)
+            weld.Enabled=false
+            assert(g.Active)
+        "#)
+    }
+    #[test]
+    fn manager_swim_uses_selected_weld_axes() {
+        run(r#"
+            local q=Instance.new("Part",workspace)
+            q.Size=v(1,1,1)
+            q.RootPriority=100
+            q.CFrame=CFrame.new(0,5,0)*CFrame.Angles(0,0,math.pi/2)
+            local weld=Instance.new("WeldConstraint",p)
+            weld.Part0,weld.Part1=p,q
+            m.MovingDirection=Vector3.zero
+            m.ActiveController=Instance.new("SwimController",m)
+            workspace:StepPhysics(.2)
+            assert((p.CFrame.UpVector-Vector3.yAxis).Magnitude<.01,tostring(p.CFrame))
+            assert((p.Position-v(0,3,0)).Magnitude<.01,tostring(p.Position))
+        "#)
     }
     #[test]
     fn manager_ground_lands_and_walks_in_one_step() {
