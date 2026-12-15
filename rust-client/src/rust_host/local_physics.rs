@@ -1259,6 +1259,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
     // A newly overlapping fixed part need not be an existing contact or
     // support. Check only edited bounds, not every collider in the world.
     let mut nearby = Vec::new();
+    let mut terrain_edits = Vec::new();
     if known && !state.sleeping.is_empty() {
         // A welded sensor can be fixed without its own Anchored flag.
         // Preview steps may have replaced the scan, and a new weld can
@@ -1271,11 +1272,19 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
         let mut covered = HashSet::<&str, foldhash::fast::RandomState>::default();
         let mut pinned = HashSet::<&str, foldhash::fast::RandomState>::default();
         for id in &changed {
-            if !w.nodes.is_live(id) || matches!(w.nodes.class_name(id), Some("Terrain" | "Humanoid"))
+            if !w.nodes.is_live(id) || w.nodes.class_name(id) == Some("Humanoid")
                 || !in_world_root(&w, id, workspace)
                 || (read_bool(ctx, id, "CanCollide") == Some(false)
                     && read_bool(ctx, id, "CanTouch") == Some(false))
             {
+                continue;
+            }
+            if w.nodes.class_name(id) == Some("Terrain") {
+                // Terrain's instance bounds are not its occupied volume.
+                // A new cell can penetrate a body resting on a part.
+                if geometry::terrain_has_sparse_voxels(ctx, id) {
+                    terrain_edits.push(id.as_ref());
+                }
                 continue;
             }
             if read_bool(ctx, id, "Anchored") != Some(true) {
@@ -1311,6 +1320,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
             && body.humanoid.as_ref().is_none_or(|id| !changed.contains(id.as_str()))
             && !edits.nearby_from(&nearby, body.bounds, 0)
                 .any(|(_, bounds)| bounds.overlaps(&body.bounds, TOUCH_MARGIN))
+            && !terrain_edits.iter().any(|id| solid_terrain_near(ctx, id, body.bounds))
             && (same_hierarchy || (in_world_root(&w, root, workspace)
                 && in_world_root(&w, &body.support, workspace)))
         {
@@ -1341,6 +1351,13 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
     contacts && (rewired || !known || !same_hierarchy || state.active_touches[workspace].pairs.iter().any(|(a, b)| {
         changed.contains(a.as_str()) || changed.contains(b.as_str())
     }))
+}
+
+fn solid_terrain_near(ctx: &world::WorldRef, id: &str, bounds: Aabb3) -> bool {
+    geometry::terrain_voxels::any_solid_cell(
+        ctx, Some(id), sub3(bounds.min, [TOUCH_MARGIN; 3]),
+        add3(bounds.max, [TOUCH_MARGIN; 3]), |_, _, _, _| true,
+    )
 }
 
 pub(crate) fn physics_throttling(lua: &Lua, ctx: &world::WorldRef) -> i64 {
@@ -13891,6 +13908,70 @@ mod tests {
             workspace.Terrain:Clear()
             workspace:StepPhysics(0.3)
             assert(probe.Position.Y < 20 and crate.Position.Y < 24, "removed floors still collide")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn filtered_step_preserves_solid_terrain_wake_without_touch_events() {
+        let (lua,ctx,sched) = setup_world(Vec::new());
+        lua.load(r#"
+            t=workspace.Terrain
+            local function box(x)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one*2
+                p.Position=Vector3.new(x,4,2)
+                p.CanTouch=false
+                p.AssemblyLinearVelocity=-Vector3.yAxis
+                return p
+            end
+            a,b=box(3.5),box(-12)
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,40,1./60.);
+        let state=ensure_state(&lua);
+        assert_eq!(state.borrow().sleeping.len(),2);
+        lua.load(r#"
+            t:FillBlock(CFrame.new(6,2,2),Vector3.one*4,Enum.Material.Rock)
+            workspace:StepPhysics(1/60,{})
+            assert(math.abs(a.Position.X-3.5)<.01)
+        "#).exec().unwrap();
+        assert_eq!(state.borrow().sleeping.len(),1);
+        assert_eq!(state.borrow().active_roots.len(),1);
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        lua.load(r#"
+            assert(math.abs(a.Position.X-3)<.01,"embedded box "..tostring(a.Position))
+            assert(#a:GetTouchingParts()==0)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn new_terrain_wakes_only_nearby_sleepers_on_nonterrain_supports() {
+        let (lua,ctx,sched) = setup_world(Vec::new());
+        lua.load(r#"
+            t=workspace.Terrain
+            function box(x)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one*2
+                p.Position=Vector3.new(x,4,2)
+                p.AssemblyLinearVelocity=-Vector3.yAxis
+                return p
+            end
+            nearBox,farBox=box(3.5),box(-12)
+            touches=0
+            nearBox.Touched:Connect(function(p) if p==t then touches+=1 end end)
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,40,1./60.);
+        let state=ensure_state(&lua);
+        assert_eq!(state.borrow().sleeping.len(),2);
+        let before=state.borrow().runs;
+        lua.load("t:FillBlock(CFrame.new(42,2,2),Vector3.one*4,Enum.Material.Rock)").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,2,1./60.);
+        assert_eq!(state.borrow().runs,before,"distant edit woke sleepers");
+        lua.load("t:FillBlock(CFrame.new(6,2,2),Vector3.one*4,Enum.Material.Rock)").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        lua.load(r#"
+            assert(math.abs(nearBox.Position.X-3)<.01,"embedded box "..tostring(nearBox.Position))
+            assert(touches==1,"terrain contacts "..touches)
+            assert(math.abs(farBox.Position.X+12)<.01)
         "#).exec().unwrap();
     }
 
