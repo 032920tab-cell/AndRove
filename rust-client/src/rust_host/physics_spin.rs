@@ -502,8 +502,8 @@ fn cast(a: Flight, b: Flight, limit: f64, check_edges: bool) -> Result<Option<(f
                             let slip = sub3(a.velocity(time, point, wa), b.velocity(time, point, wb));
                             closing |= dot3(slip, face.normal) < -1e-8;
                         };
-                        if p.shape == 1 && q.shape == 1 {
-                            box_contact::face_points(a.pivot(time), face.normal, &p, &q,
+                        if p.shape != 2 && q.shape != 2 {
+                            poly::face_points(a.pivot(time), face.normal, &p, &q,
                                 |arm| check(add3(a.pivot(time), arm)));
                         } else {
                             drum::boundary(&p, &q, face, sub3(wa, wb), check);

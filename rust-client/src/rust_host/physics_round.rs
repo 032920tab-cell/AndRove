@@ -2018,7 +2018,7 @@ pub(super) fn rotating_face_support(
     surfaces: &[SurfaceProps], first: Patch, ties: &[Patch],
 ) -> Option<Support> {
     let n = normalize3(first.2.normal);
-    if first.2.area <= 0. || (!body.compound() && body.shape != 1) { return None; }
+    if first.2.area <= 0. || (!body.compound() && !matches!(body.shape, 1 | 3 | 4)) { return None; }
     let patches = std::iter::once(&first).chain(ties);
     // Swept casts number only collidable members; axis casts already
     // supply the member index including non-colliding welded parts.
@@ -2049,6 +2049,9 @@ pub(super) fn oriented_box_support(
     let x = cross3(n, z);
     let local = [x[0],x[1],x[2], n[0],n[1],n[2], z[0],z[1],z[2]];
     let linear = mul_mat_vec(&local, body.lin_vel);
+    // Wedges and welded parts can have an offset mass center even
+    // when the incoming motion is purely translational.
+    body.ensure_inertia(ctx);
     let center = body.center();
     let mut contacts = Vec::new();
     for (member, index, area) in std::iter::once(first).chain(patches) {
@@ -2056,11 +2059,10 @@ pub(super) fn oriented_box_support(
         if area <= 0. || col.shape & precise::MESH != 0 { return None; }
         let piece = precise::piece(body, member);
         let tile = precise::posed(ctx, &col.id, col.shape, col.bounds)?;
-        if piece.shape != 1 || tile.shape != 1 { return None; }
         let props = if body.compound() { read_surface_props(ctx, &body.members[member].id) } else { body.surface };
         let (mu, bounce) = combine_surface_props(props, col.surface(surfaces));
         let motion = summaries::Motion::fixed(ctx, col);
-        if !box_contact::face_points(center, n, &piece, &tile, |arm| {
+        if !poly::face_points(center, n, &piece, &tile, |arm| {
             let mut target = mul_mat_vec(&local, motion.at(add3(center, arm)));
             let approach = (target[1] - linear[1] - dot3(n, cross3(body.ang_vel, arm))).max(0.);
             target[1] = (target[1] + approach * contact_restitution(approach, bounce)).max(0.);
@@ -2073,7 +2075,6 @@ pub(super) fn oriented_box_support(
     }
     contacts.sort_unstable_by(|a,b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     contacts.dedup();
-    body.ensure_inertia(ctx);
     solve_face(body, contacts.into_iter(), linear, transpose_mat(&local))
 }
 
@@ -2085,7 +2086,13 @@ pub(super) fn vertical_box_support(
     if (vy >= 0. && body.ang_vel[0] == 0. && body.ang_vel[2] == 0.)
         || first.2.area <= 0. || first.2.normal[1] < 1. - 1e-12
     { return None; }
-    let resolved = if body.compound() {
+    let wedge = matches!(body.shape, 3 | 4)
+        || body.members.iter().any(|m| m.can_collide && matches!(m.shape, 3 | 4))
+        || matches!(colliders.get(first.1).shape & 7, 3 | 4)
+        || ties.iter().any(|&(_,i,_)| matches!(colliders.get(i).shape & 7, 3 | 4));
+    let resolved = if wedge {
+        rotating_face_support(ctx, body, colliders, surfaces, first, ties)
+    } else if body.compound() {
         // Swept contacts number colliding solids, not all welded members.
         let members: Vec<_> = body.members.iter().enumerate()
             .filter_map(|(i, m)| m.can_collide.then_some(i)).collect();
@@ -2802,8 +2809,7 @@ fn resolve_patch_edges(
             let corrected = summaries::Face { point, ..patch };
             if !drum::boundary(&p, &q, corrected, sub3(a.ang_vel, b.ang_vel),
                 |point| emit(sub3(point, a.center()))) { return false; }
-        } else if p.shape != 1 || q.shape != 1
-            || !box_contact::face_points(a.center(), n, &p, &q, emit)
+        } else if !poly::face_points(a.center(), n, &p, &q, emit)
         { return false; }
         if straight {
             let edge = edges.last().unwrap();
@@ -2946,7 +2952,7 @@ pub(super) fn resolve_material(
     } else if a.shape == 2 || b.shape == 2 {
         face.area > 0. || face.length > 1e-7
     } else {
-        face.area > 0. && a.shape == 1 && b.shape == 1
+        face.area > 0. && ((a.shape == 1 && b.shape == 1) || poly::pair(a, b))
     };
     if patch
         && a.local_mesh.is_none() && b.local_mesh.is_none()

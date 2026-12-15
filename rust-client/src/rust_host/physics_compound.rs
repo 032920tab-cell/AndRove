@@ -670,7 +670,7 @@ impl Shapes {
                 // Rechecking just the centroid would discard tip impacts.
                 if time <= 1e-9 && !closing(&face)
                     && !(angular && left_mesh.is_none() && right_mesh.is_none()
-                        && ((moving.shape == 1 && target_piece.shape == 1 && face.area > 0.)
+                        && ((matches!(moving.shape, 1 | 3 | 4) && matches!(target_piece.shape, 1 | 3 | 4) && face.area > 0.)
                             || ((moving.shape == 2 || target_piece.shape == 2)
                                 && (face.area > 0. || face.length > 1e-7))))
                 {

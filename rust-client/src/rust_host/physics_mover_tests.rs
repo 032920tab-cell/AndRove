@@ -693,6 +693,66 @@ fn spinning_box_keeps_yaw_while_picking_up_floor_pitch() {
 }
 
 #[test]
+fn wedge_base_rebounds_with_floor_pitch() {
+    run(r#"
+        for _,class in {"WedgePart","CornerWedgePart"} do
+            local wedge=Instance.new(class,workspace)
+            wedge.Size=v(2,2,2)
+            wedge.Position=v(0,50.25,0)
+            local center=wedge.AssemblyCenterOfMass
+            local floor=body(0)
+            floor.Anchored,floor.CanCollide=true,true
+            floor.Size=v(8,2,8)
+            floor.Position=v(center.X,48,center.Z)
+            for _,part in {floor,wedge} do
+                part.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+            end
+            floor.AssemblyAngularVelocity=v(1,0,2)
+            wedge.AssemblyLinearVelocity=v(0,-15,0)
+            step()
+            near(wedge.AssemblyLinearVelocity,v(0,7.5,0),class.." lift")
+            -- No torque about Y: 5*wy=wz for the prism, and
+            -- 19*wy=3*(wx-wz) for the square pyramid.
+            local yaw=if class=="WedgePart" then .6 else -4.5/19
+            near(wedge.AssemblyAngularVelocity,v(1.5,yaw,3),class.." pitch")
+            floor:Destroy()
+            wedge:Destroy()
+        end
+    "#)
+}
+
+#[test]
+fn pitching_plates_drive_clipped_wedge_faces_about_the_mass_center() {
+    run(r#"
+        for _,class in {"WedgePart","CornerWedgePart"} do
+            for _,width in {8,1.25} do
+                local wedge=Instance.new(class,workspace)
+                wedge.Size=v(2,2,2)
+                wedge.Position=v(-.25,50,0)
+                local center=wedge.AssemblyCenterOfMass
+                local plate=body(0)
+                plate.Anchored,plate.CanCollide=true,true
+                plate.Size=v(2,width,width)
+                plate.Position=v(2,center.Y,center.Z)
+                for _,part in {plate,wedge} do
+                    part.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                end
+                plate.AssemblyAngularVelocity=v(0,2,-1)
+                wedge.AssemblyLinearVelocity=v(15,0,0)
+                step()
+                near(wedge.AssemblyLinearVelocity,v(-7.5,0,0),class.." rebound")
+                -- Zero X angular momentum gives 31*wx=6*wy-3*wz
+                -- for the pyramid; X is a principal axis of the prism.
+                local twist=if class=="WedgePart" then 0 else 22.5/31
+                near(wedge.AssemblyAngularVelocity,v(twist,3,-1.5),class.." tilt")
+                plate:Destroy()
+                wedge:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
 fn welded_cylinder_supports_follow_pitch_and_member_restitution() {
     run(r#"
         for _,mode in {"side","cap","mixed"} do

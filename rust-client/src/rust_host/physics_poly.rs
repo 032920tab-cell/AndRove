@@ -587,7 +587,7 @@ fn sweep(
     }
     let origin = add3(pos, scale3(motion, enter));
     let separation = add3(delta, scale3(velocity, enter));
-    let (point, area) = patch(left, right, separation, normal, depth);
+    let (point, area) = patch(left, right, separation, normal, depth, None);
     Some((
         enter,
         summaries::Face {
@@ -600,7 +600,26 @@ fn sweep(
     ))
 }
 
-fn patch(a: &Hull, b: &Hull, delta: V, n: V, depth: f64) -> (V, f64) {
+pub(super) fn face_points(
+    center: V, n: V, p: &geometry::PosedPrimitive, q: &geometry::PosedPrimitive,
+    mut emit: impl FnMut(V),
+) -> bool {
+    if p.shape == 1 && q.shape == 1 {
+        return box_contact::face_points(center, n, p, q, emit);
+    }
+    if !matches!(p.shape, 1 | 3 | 4) || !matches!(q.shape, 1 | 3 | 4) { return false; }
+    let a = Hull::from_frame(p.shape as u8, p.rotation, scale3(p.size, 0.5));
+    let b = Hull::from_frame(q.shape as u8, q.rotation, scale3(q.size, 0.5));
+    let offset = sub3(p.position, center);
+    let mut found = false;
+    patch(&a, &b, sub3(p.position, q.position), n, 0., Some(&mut |point| {
+        emit(add3(offset, point));
+        found = true;
+    }));
+    found
+}
+
+fn patch(a: &Hull, b: &Hull, delta: V, n: V, depth: f64, visit: Option<&mut dyn FnMut(V)>) -> (V, f64) {
     let i = a.facing(scale3(n, -1.));
     let j = b.facing(n);
     if -dot3(a.normals[i], n) < 1. - 1e-9 && dot3(b.normals[j], n) < 1. - 1e-9 {
@@ -665,6 +684,15 @@ fn patch(a: &Hull, b: &Hull, delta: V, n: V, depth: f64) -> (V, f64) {
         let weight = dot3(outer, cross3(sub3(q, p), sub3(r, p))).abs() * 0.5;
         area += weight;
         sum = add3(sum, scale3(add3(p, add3(q, r)), weight / 3.));
+    }
+    // Only coplanar faces form a load-bearing polygon. A tilted edge
+    // can produce a thin sliver solely from the clipping tolerance.
+    if area > 1e-12 && tilt < 4e-6 {
+        if let Some(emit) = visit {
+            for &vertex in &poly[..count] {
+                emit(add3(base, add3(vertex, scale3(outer, plane - dot3(vertex, outer)))));
+            }
+        }
     }
     let p = if area > 1e-12 {
         scale3(sum, 1. / area)
