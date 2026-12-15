@@ -2197,6 +2197,53 @@ fn cylinder_angular_rebound_respects_free_and_locked_slide() {
 }
 
 #[test]
+fn angular_rebound_does_not_generate_a_second_rail_impact() {
+    run(r#"
+        p.Anchored=true
+        for _,fixed in {true,false} do
+            for _,d in {-1,1} do
+                for _,side in {-1,1} do
+                    local left,x=body(0)
+                    left.Anchored=fixed
+                    local right,y=body(0)
+                    right.Position=left.Position+v(0,0,-2)
+                    y.CFrame=CFrame.new(0,0,2)*CFrame.Angles(0,0,math.pi/2)
+                    local c=Instance.new("CylindricalConstraint",workspace)
+                    c.Attachment0,c.Attachment1=x,y
+                    c.InclinationAngle=90
+                    c.LimitsEnabled,c.AngularLimitsEnabled=true,true
+                    c.Restitution,c.AngularRestitution=1,.5
+                    c.LowerLimit,c.UpperLimit=math.min(0,-5*d*side),math.max(0,-5*d*side)
+                    c.LowerAngle,c.UpperAngle=math.min(0,45*d),math.max(0,45*d)
+                    -- Small penetration with separating motion is not a new impact.
+                    right.Position+=v(.01*d*side,0,0)
+                    local speed=(8-side)*d
+                    right.AssemblyLinearVelocity=v(speed,0,0)
+                    right.AssemblyAngularVelocity=v(0,-4*d,0)
+                    workspace:StepPhysics(1/240)
+                    local axis=x.WorldAxis
+                    local relative=right:GetVelocityAtPosition(y.WorldPosition)-left:GetVelocityAtPosition(y.WorldPosition)
+                    local spin=(right.AssemblyAngularVelocity-left.AssemblyAngularVelocity):Dot(y.WorldAxis)
+                    local label=tostring(fixed).." "..d.." "..side
+                    assert(math.abs(spin-2*d)<.001,label.." spin "..spin)
+                    if side==1 then
+                        near(relative,Vector3.zero,label.." resting rail")
+                    else
+                        assert(relative:Dot(axis)*d>1,label.." jammed")
+                    end
+                    if not fixed then
+                        near(left.AssemblyLinearVelocity+right.AssemblyLinearVelocity,v(speed,0,0),"momentum")
+                    end
+                    left:Destroy()
+                    right:Destroy()
+                    c:Destroy()
+                end
+            end
+        end
+    "#);
+}
+
+#[test]
 fn inclined_cylinder_simultaneous_impacts_use_both_incoming_speeds() {
     run(r#"
         p.Anchored=true

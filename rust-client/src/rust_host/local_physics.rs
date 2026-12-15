@@ -5600,7 +5600,10 @@ fn project_mechanical_constraint(
                     return None;
                 }
                 let slide = dot3(sub3(vel1, vel0), axis);
-                Some(slider::Impact { slide, rate, target: rail.target(slide, restitution)?, angular })
+                // A separating rail can become loaded by the twist impulse.
+                // It resists penetration but has no incident speed to bounce.
+                let target = rail.target(slide, restitution).unwrap_or(0.);
+                Some(slider::Impact { rail, slide, rate, target, angular })
             });
             if let Some(spin) = spin {
                 spin.project(mc, assemblies);

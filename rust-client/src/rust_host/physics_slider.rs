@@ -260,6 +260,7 @@ pub(super) fn drive_pair(
 
 #[derive(Clone, Copy)]
 pub(super) struct Impact {
+    pub rail: Stop,
     pub slide: f64,
     pub rate: f64,
     pub target: f64,
@@ -272,10 +273,14 @@ impl Impact {
     pub fn resolve(self, rebound: f64, mass: f64, coupling: f64, inertia: f64) -> (f64, f64) {
         let ds = self.target - self.slide;
         let dw = rebound - self.rate;
-        if inertia > 0. && !self.angular.blocks(-coupling * ds / inertia - dw) {
+        if !self.rail.permits(self.slide) && inertia > 0.
+            && !self.angular.blocks(-coupling * ds / inertia - dw)
+        {
             return (self.target, self.rate - coupling * ds / inertia);
         }
-        if mass > 0. && (-coupling * dw / mass - ds) * self.slide < 0. {
+        // The side of the rail, not the incoming speed, determines
+        // whether the angular impulse alone clears the linear stop.
+        if mass > 0. && self.rail.permits(-coupling * dw / mass - ds) {
             return (self.slide - coupling * dw / mass, rebound);
         }
         (self.target, rebound)
