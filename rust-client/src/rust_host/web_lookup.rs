@@ -305,7 +305,7 @@ fn driver(lua: &Lua, ctx: &WorldRef, class: &'static str, name: &'static str, st
     let poll_fn = lua.create_function(|lua, token: f64| poll(lua, token as u64))?;
     let factory: Function = lua.load(DRIVER).eval()?;
     let function: Function = factory.call((name, start, poll_fn))?;
-    let function = if matches!(name, "GetBatchItemDetailsAsync" | "GetBundlesByAssetIdAsync" | "SearchAudioAsync"
+    let function = if matches!(name, "GetBatchItemDetails" | "GetBatchItemDetailsAsync" | "GetBundlesByAssetIdAsync" | "SearchAudioAsync"
         | "GetAudioMetadataAsync" | "GetFreeDecalsAsync" | "GetFreeModelsAsync"
         | "GetAlliesAsync" | "GetEnemiesAsync") {
         super::engine_methods::catalog_reader(lua, ctx, name, function)?
@@ -558,6 +558,15 @@ fn enum_json(kind: &str, name: &str) -> Json {
     serde_json::json!({"$enum": {"type": kind, "name": name, "value": value}})
 }
 
+fn avatar_color(value: &Json) -> Option<Json> {
+    if let Some(rgb) = value.get("$color3").and_then(Json::as_array) {
+        if rgb.len()==3 && rgb.iter().all(|c|c.as_f64().is_some_and(|n|n.is_finite())) {
+            return Some(serde_json::json!({"$color3":rgb}));
+        }
+    }
+    color3_hex(value.as_str())
+}
+
 fn color3_hex(text: Option<&str>) -> Option<Json> {
     let text = text?.trim_start_matches('#');
     if text.len() != 6 || !text.is_ascii() {
@@ -603,7 +612,7 @@ fn humanoid_description(lua: &Lua, ctx: &WorldRef, json: &Json) -> mlua::Result<
     for (part, key, field) in parts {
         let hex = json.get("bodyColor3s").and_then(|v| v.get(field))
             .or_else(|| json.get("bodyColors").and_then(|v| v.get(field.trim_end_matches('3'))));
-        let color = color3_hex(hex.and_then(Json::as_str)).or_else(|| {
+        let color = hex.and_then(avatar_color).or_else(|| {
             let field = format!("{}Id", field.trim_end_matches('3'));
             let brick = json.get("bodyColors")?.get(field)?.as_i64()?;
             super::sequences::brick_color3_json(&serde_json::json!({"$brickcolor":brick})).ok()
@@ -695,6 +704,7 @@ const METHODS: &[(&str, &str, Starter)] = &[
     ("Player", "IsInGroupAsync", is_in_group),
     ("Players", "GetCharacterAppearanceInfoAsync", appearance_queries::appearance),
     ("Players", "GetHumanoidDescriptionFromOutfitIdAsync", appearance_queries::outfit),
+    ("Players", "GetHumanoidDescriptionFromOutfitId", appearance_queries::outfit),
     ("GroupService", "GetRolesInGroupAsync", appearance_queries::roles),
     ("GroupService", "GetAlliesAsync", catalog_queries::allies),
     ("GroupService", "GetEnemiesAsync", catalog_queries::enemies),
@@ -709,6 +719,11 @@ const METHODS: &[(&str, &str, Starter)] = &[
     ("AvatarEditorService", "GetItemDetailsAsync", catalog_queries::item),
     ("AvatarEditorService", "GetBatchItemDetailsAsync", catalog_queries::batch),
     ("AvatarEditorService", "GetOutfitDetailsAsync", catalog_queries::outfit),
+    ("AvatarEditorService", "GetOutfitDetails", catalog_queries::outfit),
+    ("AvatarEditorService", "GetItemDetails", catalog_queries::item),
+    ("AvatarEditorService", "GetBatchItemDetails", catalog_queries::batch),
+    ("AvatarEditorService", "GetRecommendedAssets", catalog_queries::asset_recommendations),
+    ("AvatarEditorService", "GetRecommendedBundles", catalog_queries::recommendations),
 ];
 
 fn getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {

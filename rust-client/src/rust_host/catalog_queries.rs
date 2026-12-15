@@ -83,7 +83,7 @@ fn convert(lua: &Lua, v: &Json, depth: u8) -> Result<Value> {
                 } else if field == "BodyColors" && value.is_object() {
                     let colors = lua.create_table()?;
                     for (k, hex) in value.as_object().unwrap() {
-                        if let Some(c) = color3_hex(hex.as_str()) {
+                        if let Some(c) = avatar_color(hex) {
                             colors.raw_set(field_name(k), codec::from_json(lua, &c)?)?;
                         }
                     }
@@ -414,9 +414,6 @@ pub(super) fn batch(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Res
 
 pub(super) fn outfit(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Start> {
     let n = id(&args, 0)?;
-    if has_topic(ctx, "outfitDetails") {
-        return require(lua, ctx, "outfitDetails", n);
-    }
     let finish: Finish = Rc::new(move |lua, v| {
         let data = v.get("outfitModel").unwrap_or(v);
         check(data, n)?;
@@ -426,7 +423,7 @@ pub(super) fn outfit(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Re
         }
         Ok(values(vec![t]))
     });
-    if let Some(row) = appearance_queries::avatar_record(lua, ctx, "outfitAvatar", n)? {
+    if let Some(row) = appearance_queries::outfit_record(lua, ctx, n)? {
         return Ok(Start::Ready(finish(lua, &row)?));
     }
     Ok(Start::Fetch(

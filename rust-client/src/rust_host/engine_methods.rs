@@ -366,9 +366,12 @@ pub(super) fn install(ctx: &WorldRef) {
                 "AvatarEditorService",
                 &[
                     "GetFavoriteAsync",
+                    "GetFavorite",
                     "GetHeadShapesAsync",
                     "GetInventoryAsync",
+                    "GetInventory",
                     "GetOutfitsAsync",
+                    "GetOutfits",
                 ],
             ),
             ("AssetService", &["GetAssetIdsForPackageAsync"]),

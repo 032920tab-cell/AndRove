@@ -142,6 +142,10 @@ function M.GetOutfitsAsync(_,source,kind)
     return pages("OutfitPages",rows)
 end
 
+M.GetFavorite=M.GetFavoriteAsync
+M.GetInventory=M.GetInventoryAsync
+M.GetOutfits=M.GetOutfitsAsync
+
 function M.CreateHumanoidModelFromUserIdAsync(players,id)
     assert(typeof(players)=="Instance" and players:IsA("Players"),"Expected Players")
     if typeof(id)~="User" then positive(id) end
@@ -387,7 +391,7 @@ function M.reader(name,fetch)
             return pages("StandardPages",groups,50,get,cursor)
         end
     end
-    if name=="GetBatchItemDetailsAsync" then
+    if name=="GetBatchItemDetailsAsync" or name=="GetBatchItemDetails" then
         return function(o,ids,kind) return batch(fetch,o,ids,kind) end
     end
     if name=="GetBundlesByAssetIdAsync" then return M.bundleReader(fetch) end

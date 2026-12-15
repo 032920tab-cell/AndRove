@@ -75,6 +75,7 @@ pub trait Provider: 'static {
     /// `dynamicHeads` maps decimal head and face asset IDs to {Id}.
     /// `appearance` takes a user ID and returns an avatar record;
     /// `outfitAvatar` takes an outfit ID and accepts a record or outfitModel wrapper.
+    /// `outfitDetails` uses the same key and accepts PascalCase outfit records.
     /// `items` and `bundles` take decimal IDs. Their public catalog fields
     /// also supply marketplace details when productInfo is absent.
     /// Bundle Items or BundledItems accept public records or asset IDs.
@@ -159,6 +160,7 @@ pub(super) fn lookup(
         | "experienceAvatarRules"
         | "dynamicHeads"
         | "outfitAvatar"
+        | "outfitDetails"
         | "items"
         | "avatarCatalog"
         | "audioCatalog"

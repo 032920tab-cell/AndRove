@@ -32,13 +32,8 @@ pub(super) fn avatar_record(lua: &Lua, ctx: &WorldRef, topic: &str, id: i64) -> 
     let Some(row) = crate::rust_host::client_data::keyed_record(lua, ctx, topic, &id.to_string()) else {
         return Ok(None);
     };
-    let (data, key) = if topic == "outfitAvatar" {
-        (row.get("outfitModel").unwrap_or(&row), "id")
-    } else {
-        (&row, "userId")
-    };
-    if !data.is_object() || data.get(key).is_some_and(|v| v.as_i64() != Some(id))
-        || data.get("assets").is_some_and(|v| !v.is_array())
+    if !row.is_object() || row.get("userId").is_some_and(|v| v.as_i64() != Some(id))
+        || row.get("assets").is_some_and(|v| !v.is_array())
     {
         return Err(err("Invalid avatar record"));
     }
@@ -82,12 +77,18 @@ pub(super) fn appearance(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -
     )
 }
 
+#[path = "outfit_records.rs"]
+mod outfit_records;
+pub(super) fn outfit_record(lua: &Lua, ctx: &WorldRef, id: i64) -> Result<Option<Json>> {
+    outfit_records::record(lua, ctx, id)
+}
+
 pub(super) fn outfit(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Start> {
     let id = positive(&args, 0, "outfitId")?;
     let weak = Rc::downgrade(ctx);
     lookup(
         lua,
-        avatar_record(lua, ctx, "outfitAvatar", id)?,
+        outfit_record(lua, ctx, id)?,
         format!("https://avatar.roblox.com/v4/outfits/{id}/details"),
         Rc::new(move |lua, json| {
             let ctx = weak.upgrade().ok_or_else(|| err("world released"))?;

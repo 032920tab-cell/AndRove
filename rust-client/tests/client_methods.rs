@@ -829,6 +829,55 @@ fn catalog_provider_resolves_items_pages_and_recommendations() {
 }
 
 #[test]
+fn outfit_views_share_host_data_and_legacy_catalog_methods() {
+    let mut vm=Runtime::new(snapshot(),32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "outfitDetails":{"7":{"Id":7,"Name":"Sky","IsEditable":true,
+            "Scale":{"Width":0.75},"BodyColors":{"HeadColor":"ff0000"},
+            "Assets":[{"Id":123,"AssetType":{"Id":11,"Name":"Shirt"}},
+                {"Id":90,"AssetType":"Hat"}]},
+            "8":{"Id":9,"Assets":[]}},
+        "outfitAvatar":{"10":{"assets":[],"name":"Keyed"}},
+        "recommendedAssets":{"Hat":{"0":[2]}},
+        "recommendedBundles":{"4":[{"id":5}]},
+        "inventory":[{"AssetType":"Hat","Id":2,"IsFavorite":true}],
+        "outfits":[{"Id":7,"Source":"Created","Type":"Avatar"}]
+    }))))).unwrap();
+    run(&mut vm,r#"
+        local a=game:GetService("AvatarEditorService")
+        local p=game.Players
+        local o=a:GetOutfitDetailsAsync(7)
+        assert(o.Id==7 and o.Name=="Sky" and o.IsEditable==false)
+        assert(o.BodyColors.HeadColor==Color3.new(1,0,0))
+        o.Assets[1].Id=99
+        assert(a:GetOutfitDetails(7).Assets[1].Id==123)
+        local d=p:GetHumanoidDescriptionFromOutfitId(7)
+        assert(d.Shirt==123 and d.HatAccessory=="90" and d.WidthScale==.75 and d.HeadColor==Color3.new(1,0,0))
+        assert(p:GetHumanoidDescriptionFromOutfitIdAsync(7).Shirt==123)
+        assert(a:GetOutfitDetailsAsync(10).Id==10)
+        assert(not pcall(a.GetOutfitDetails,a,8))
+        assert(not pcall(p.GetHumanoidDescriptionFromOutfitIdAsync,p,8))
+        local ty=Enum.AvatarItemType.Asset
+        assert(a:GetItemDetails(2,ty).Name=="Jacket")
+        assert(#a:GetBatchItemDetails({2,2},ty)==2)
+        assert(a:GetRecommendedAssets(Enum.AvatarAssetType.Hat)[1].Id==2)
+        assert(a:GetRecommendedBundles(4)[1].Id==5)
+        assert(a:GetInventory({}):GetCurrentPage()[1].Id==2)
+        assert(a:GetFavorite(2,ty))
+        assert(a:GetOutfits():GetCurrentPage()[1].Id==7)
+    "#);
+    vm.patch_client_data(json!({
+        "outfitDetails":{"7":{"Name":"Snapshot"}},
+        "outfitAvatar":{"7":{"assets":[],"bodyColors":{"headColor":{"$color3":[0,1,0]}}}}
+    })).unwrap();
+    run(&mut vm,r#"
+        local a=game:GetService("AvatarEditorService"):GetOutfitDetails(7)
+        assert(a.Name=="Snapshot" and #a.Assets==0 and a.BodyColors.HeadColor==Color3.new(0,1,0))
+        assert(game.Players:GetHumanoidDescriptionFromOutfitIdAsync(7).HeadColor==a.BodyColors.HeadColor)
+    "#);
+}
+
+#[test]
 fn avatar_provider_drives_descriptions_rigs_and_outfit_details() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     let data = json!({
