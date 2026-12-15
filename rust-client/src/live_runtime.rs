@@ -1389,7 +1389,7 @@ pub struct LiveRuntime {
     last_session_stats: Option<Value>,
     private_server: Option<Value>,
     roblox_locale: Option<String>,
-    session_region: Option<(u64, [u8; 2])>,
+    session_player: Option<SessionPlayer>,
 }
 impl LiveRuntime {
     pub(crate) fn stream_requests(&self) -> &crate::stream_prefetch::Prefetch {
@@ -1514,7 +1514,7 @@ impl LiveRuntime {
             last_session_stats: None,
             private_server: None,
             roblox_locale: None,
-            session_region: None,
+            session_player: None,
         })
     }
     pub(crate) fn session_rtt(&self) -> SessionRtt { self.session_rtt.clone() }
@@ -1522,8 +1522,8 @@ impl LiveRuntime {
         self.roblox_locale = locale.and_then(session_locale);
     }
 
-    pub(crate) fn set_session_region(&mut self, user: u64, code: Option<&str>) {
-        self.session_region = code.and_then(|s| session_region(user, s));
+    pub(crate) fn set_session_player(&mut self, user: u64, code: Option<&str>, party: Option<&str>) {
+        self.session_player = SessionPlayer::new(user, code, party);
     }
     /// The join's private server id and owner, which a Roblox client shows as
     /// game.PrivateServerId / PrivateServerOwnerId. Set before the first world.
@@ -1665,8 +1665,8 @@ impl LiveRuntime {
             if let Some(locale) = self.roblox_locale.take() {
                 install_session_locale(&mut snapshot, locale);
             }
-            if let Some(region) = self.session_region.take() {
-                install_session_region(&mut snapshot, region);
+            if let Some(player) = self.session_player.take() {
+                player.install(&mut snapshot);
             }
             if let Some(private_server) = &self.private_server {
                 snapshot
@@ -2960,23 +2960,37 @@ fn vm_loop(
     report
 }
 
-// Bind the issued country code to the joining account, not whichever
-// Player happens to be active when a script later asks for a region.
-fn session_region(user: u64, raw: &str) -> Option<(u64, [u8; 2])> {
-    let mut code: [u8; 2] = raw.as_bytes().try_into().ok()?;
-    if user == 0 || !code.iter().all(u8::is_ascii_alphabetic) {
-        return None;
-    }
-    code.make_ascii_uppercase();
-    Some((user, code))
+// Retain only validated public values, bound to the issued account.
+struct SessionPlayer {
+    user: u64,
+    region: Option<String>,
+    party: Option<String>,
 }
 
-fn install_session_region(snapshot: &mut Value, (user, code): (u64, [u8; 2])) {
-    let Ok(region) = std::str::from_utf8(&code) else { return };
-    let Some(root) = snapshot.as_object_mut() else { return };
-    let Some(api) = root.entry("client_api").or_insert_with(|| json!({})).as_object_mut() else { return };
-    let Some(regions) = api.entry("region").or_insert_with(|| json!({})).as_object_mut() else { return };
-    regions.entry(user.to_string()).or_insert_with(|| json!(region));
+impl SessionPlayer {
+    fn new(user: u64, code: Option<&str>, party: Option<&str>) -> Option<Self> {
+        if !(1..=9_007_199_254_740_991).contains(&user) {
+            return None;
+        }
+        let region = code
+            .filter(|s| s.len() == 2 && s.bytes().all(|c| c.is_ascii_alphabetic()))
+            .map(str::to_ascii_uppercase);
+        let party = party
+            .filter(|s| (1..=512).contains(&s.len()) && !s.chars().any(char::is_control))
+            .map(str::to_owned);
+        (region.is_some() || party.is_some()).then_some(Self { user, region, party })
+    }
+
+    fn install(self, snapshot: &mut Value) {
+        let Some(root) = snapshot.as_object_mut() else { return };
+        let Some(api) = root.entry("client_api").or_insert_with(|| json!({})).as_object_mut() else { return };
+        for (topic, value) in [("region", self.region), ("initialPartyId", self.party)] {
+            let Some(value) = value else { continue };
+            if let Some(rows) = api.entry(topic).or_insert_with(|| json!({})).as_object_mut() {
+                rows.entry(self.user.to_string()).or_insert(Value::String(value));
+            }
+        }
+    }
 }
 
 // Only the account language tag belongs in the client settings. Do not
@@ -3005,15 +3019,17 @@ mod tests {
     #[test]
     fn session_region_validates_input_and_preserves_host_overrides() {
         use super::*;
-        assert!(session_region(0, "US").is_none());
+        assert!(SessionPlayer::new(0, Some("US"), Some("team")).is_none());
         for invalid in ["", "x", "FR ", "US\n", "en-US", "é", "1A", "A!"] {
-            assert!(session_region(7, invalid).is_none());
+            assert!(SessionPlayer::new(7, Some(invalid), None).is_none());
         }
-        let region = session_region(7, "cA").unwrap();
+        for invalid in ["", "foo\n", "a\0b", &"x".repeat(513)] {
+            assert!(SessionPlayer::new(7, None, Some(invalid)).is_none());
+        }
         for value in [json!(null), json!("FR"), json!(false)] {
             let mut snapshot = json!({"client_api":{"region":{"7":value,"8":"GB"}}});
             let before = snapshot.clone();
-            install_session_region(&mut snapshot, region);
+            SessionPlayer::new(7, Some("cA"), None).unwrap().install(&mut snapshot);
             assert_eq!(snapshot, before);
         }
     }
@@ -3047,8 +3063,8 @@ mod tests {
             ]
         });
         install_session_locale(&mut snapshot,session_locale("pt-BR").unwrap());
-        install_session_region(&mut snapshot, session_region(7,"cA").unwrap());
-        assert_eq!(snapshot["client_api"],json!({"clientSettings":{"RobloxLocaleId":"pt-br"},"region":{"7":"CA"}}));
+        SessionPlayer::new(7, Some("cA"), Some("team")).unwrap().install(&mut snapshot);
+        assert_eq!(snapshot["client_api"],json!({"clientSettings":{"RobloxLocaleId":"pt-br"},"region":{"7":"CA"},"initialPartyId":{"7":"team"}}));
         let view = fixture_shared_view(&snapshot);
         compact_snapshot(&mut snapshot, &view).unwrap();
         let mut vm = Runtime::new_with_shared_world(snapshot, 32, &view).unwrap();
@@ -3058,10 +3074,22 @@ mod tests {
             local guest=game.Players.Guest
             assert(guest.UserId==8 and guest.LocaleId=="en-us")
             assert(not pcall(l.GetCountryRegionForPlayerAsync,l,guest))
+            local social=game:GetService("SocialService")
+            assert(p.PartyId=="team" and guest.PartyId=="")
+            local members=social:GetPlayersByPartyId("team")
+            assert(#members==1 and members[1]==p)
+            local roster=social:GetPartyAsync("team")
+            assert(#roster==1 and roster[1].UserId==7)
             return l.RobloxLocaleId,p.LocaleId,l:GetTranslatorForPlayerAsync(p).LocaleId,l:GetCountryRegionForPlayerAsync(p)
         "#})).unwrap();
         successful(&reply).unwrap();
         assert_eq!(reply["values"],json!(["pt-br","pt-br","pt-br","CA"]));
+        vm.patch_client_data(json!({"partyId":{"7":""}})).unwrap();
+        let reply=vm.call(json!({"op":"execute","timeout_ms":500,"source":r#"
+            return game.Players.LocalPlayer.PartyId,#game:GetService("SocialService"):GetPlayersByPartyId("team")
+        "#})).unwrap();
+        successful(&reply).unwrap();
+        assert_eq!(reply["values"],json!(["",0.0]));
     }
     #[test]
     fn afk_pacing_sleeps_while_idle_and_wakes_to_the_normal_cadence() {

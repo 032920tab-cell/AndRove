@@ -17,7 +17,13 @@ pub(super) fn party_id(lua: &Lua, ctx: &world::WorldRef, id: &str) -> String {
     let value = (user > 0)
         .then(|| keyed_record(lua, ctx, "partyId", &user.to_string()))
         .flatten()
-        .or_else(|| world::stored_property(ctx, id, "PartyId"));
+        .or_else(|| world::stored_property(ctx, id, "PartyId"))
+        // A later explicit empty party must override the join-time ID.
+        .or_else(|| {
+            let w = ctx.borrow();
+            let initial = w.snapshot["client_api"].get("initialPartyId")?;
+            initial.get(user.to_string()).cloned()
+        });
     match value {
         Some(Value::String(s)) if s.len() <= 512 => s,
         _ => String::new(),
@@ -40,7 +46,7 @@ fn observed_properties(
 ) -> Vec<ObservedProperty> {
     let settings = changed("clientSettings");
     let fields = [
-        ("Player", "PartyId", "property:PartyId", changed("partyId")),
+        ("Player", "PartyId", "property:PartyId", changed("partyId") || changed("initialPartyId")),
         ("Player", "LocaleId", "property:LocaleId", settings || changed("playerLocales")),
         ("LocalizationService", "RobloxLocaleId", "property:RobloxLocaleId", settings),
         ("LocalizationService", "SystemLocaleId", "property:SystemLocaleId", settings),
