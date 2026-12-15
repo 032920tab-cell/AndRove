@@ -6030,6 +6030,33 @@ fn explosion_host_creates_notify_once_without_replaying_authoritative_physics() 
 }
 
 #[test]
+fn terrain_pending_read_uses_less_vm_heap_than_expanded_channels() {
+    let (lua,ctx,sched)=tests::setup_world(vec![]);
+    lua.load(r#"
+        local t=workspace.Terrain
+        local region=Region3.new(Vector3.zero,Vector3.one*128)
+        local channels={"SolidMaterial","SolidMaterialIndex","SolidOccupancy","LiquidOccupancy"}
+        function pending() return t:ReadVoxelsAsync_beta(region,4,channels) end
+        function expanded() return t:ReadVoxelChannels(region,4,channels) end
+    "#).exec().unwrap();
+    lua.gc_collect().unwrap();
+    let base=lua.used_memory();
+    lua.load("op=pending()").exec().unwrap();
+    lua.gc_collect().unwrap();
+    let queued=lua.used_memory().saturating_sub(base);
+    let before=lua.used_memory();
+    lua.load("block=expanded()").exec().unwrap();
+    lua.gc_collect().unwrap();
+    let expanded=lua.used_memory().saturating_sub(before);
+    eprintln!("terrain VM heap: queued={queued} expanded={expanded}");
+    assert!(queued*2<expanded);
+    lua.load("block=nil").exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
+    lua.gc_collect().unwrap();
+    assert!(lua.used_memory().saturating_sub(base)<queued);
+}
+
+#[test]
 fn terrain_block_operations_deliver_once_and_validate_before_commit() {
     let (lua,ctx,sched)=tests::setup_world(vec![]);
     lua.load(r#"
@@ -6038,6 +6065,7 @@ fn terrain_block_operations_deliver_once_and_validate_before_commit() {
         local ids={"SolidMaterial","SolidOccupancy"}
         t:FillRegion(r,4,m.Sand)
         local read=t:ReadVoxelsAsync_beta(r,4,ids)
+        late=read.Ready
         assert(read:IsA("TerrainReadOperation") and read:IsA("Object"))
         seen=0
         read.Ready:Connect(function(block)
@@ -6073,7 +6101,11 @@ fn terrain_block_operations_deliver_once_and_validate_before_commit() {
         end)
     "#).exec().unwrap();
     tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
-    lua.load("assert(seen==3,tostring(seen))").exec().unwrap();
+    lua.load(r#"
+        assert(seen==3,tostring(seen))
+        assert(not late:Connect(function() error("late callback") end).Connected)
+        assert(not pcall(function() late:Wait() end))
+    "#).exec().unwrap();
 }
 
 #[test]

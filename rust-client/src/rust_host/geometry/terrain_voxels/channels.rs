@@ -192,68 +192,76 @@ fn read_block(
     region: &Region,
     requested: &[Channel],
 ) -> Result<MultiValue> {
-    let [nx, ny, nz] = region.size;
-    let result = lua.create_table_with_capacity(0, requested.len() + 1)?;
-    result.raw_set("Size", Vector::new(nx as f32, ny as f32, nz as f32))?;
-    let mut materials = HashMap::new();
-    with_grid(ctx, id, |grid| -> Result<()> {
+    with_grid(ctx, id, |grid| {
         let w = ctx.borrow();
         let source = snapshot::Snapshot::read(&w, id);
-        if requested.is_empty() {
-            return Ok(());
+        channel_tables(lua, region.size, requested, |x, y, z| {
+            Cell::from_voxel(snapshot::lookup(grid, source.as_ref(), region.at(x, y, z)).as_ref())
+        })
+    })
+}
+
+fn channel_tables(
+    lua: &Lua,
+    size: [usize; 3],
+    requested: &[Channel],
+    mut at: impl FnMut(usize, usize, usize) -> Cell,
+) -> Result<MultiValue> {
+    let [nx, ny, nz] = size;
+    let result = lua.create_table_with_capacity(0, requested.len() + 1)?;
+    result.raw_set("Size", Vector::new(nx as f32, ny as f32, nz as f32))?;
+    if requested.is_empty() {
+        return Ok(single_return(Value::Table(result)));
+    }
+    let mut materials = HashMap::new();
+    // Reuse four table handles per level. Read each voxel once even
+    // when all four channels need the same resampled snapshot cell.
+    let mut planes = Vec::with_capacity(requested.len());
+    let mut slabs = Vec::with_capacity(requested.len());
+    let mut rows = Vec::with_capacity(requested.len());
+    for channel in requested {
+        let plane = lua.create_table_with_capacity(nx, 0)?;
+        result.raw_set(channel.name(), &plane)?;
+        planes.push(plane);
+    }
+    for x in 0..nx {
+        slabs.clear();
+        for plane in &planes {
+            let slab = lua.create_table_with_capacity(ny, 0)?;
+            plane.raw_set(x + 1, &slab)?;
+            slabs.push(slab);
         }
-        // Reuse four table handles per level. Read each voxel once even
-        // when all four channels need the same resampled snapshot cell.
-        let mut planes = Vec::with_capacity(requested.len());
-        let mut slabs = Vec::with_capacity(requested.len());
-        let mut rows = Vec::with_capacity(requested.len());
-        for channel in requested {
-            let plane = lua.create_table_with_capacity(nx, 0)?;
-            result.raw_set(channel.name(), &plane)?;
-            planes.push(plane);
-        }
-        for x in 0..nx {
-            slabs.clear();
-            for plane in &planes {
-                let slab = lua.create_table_with_capacity(ny, 0)?;
-                plane.raw_set(x + 1, &slab)?;
-                slabs.push(slab);
+        for y in 0..ny {
+            rows.clear();
+            for slab in &slabs {
+                let row = lua.create_table_with_capacity(nz, 0)?;
+                slab.raw_set(y + 1, &row)?;
+                rows.push(row);
             }
-            for y in 0..ny {
-                rows.clear();
-                for slab in &slabs {
-                    let row = lua.create_table_with_capacity(nz, 0)?;
-                    slab.raw_set(y + 1, &row)?;
-                    rows.push(row);
-                }
-                for z in 0..nz {
-                    let cell = Cell::from_voxel(
-                        snapshot::lookup(grid, source.as_ref(), region.at(x, y, z)).as_ref(),
-                    );
-                    for (channel, row) in requested.iter().zip(&rows) {
-                        let value = match channel {
-                            Channel::Material => {
-                                let mat = cell.material;
-                                let cached = match materials.entry(mat) {
-                                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                                    std::collections::hash_map::Entry::Vacant(e) => e.insert(
-                                        enums::enum_item_by_value(lua, "Material", mat)?
-                                            .ok_or_else(|| err("Invalid terrain material"))?,
-                                    ),
-                                };
-                                Value::UserData(cached.clone())
-                            }
-                            Channel::Index => Value::Integer(cell.index().into()),
-                            Channel::Solid => Value::Number(f64::from(cell.solid) / 255.0),
-                            Channel::Liquid => Value::Number(f64::from(cell.liquid) / 255.0),
-                        };
-                        row.raw_set(z + 1, value)?;
-                    }
+            for z in 0..nz {
+                let cell = at(x, y, z);
+                for (channel, row) in requested.iter().zip(&rows) {
+                    let value = match channel {
+                        Channel::Material => {
+                            let mat = cell.material;
+                            let cached = match materials.entry(mat) {
+                                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                                std::collections::hash_map::Entry::Vacant(e) => e.insert(
+                                    enums::enum_item_by_value(lua, "Material", mat)?
+                                        .ok_or_else(|| err("Invalid terrain material"))?,
+                                ),
+                            };
+                            Value::UserData(cached.clone())
+                        }
+                        Channel::Index => Value::Integer(cell.index().into()),
+                        Channel::Solid => Value::Number(f64::from(cell.solid) / 255.0),
+                        Channel::Liquid => Value::Number(f64::from(cell.liquid) / 255.0),
+                    };
+                    row.raw_set(z + 1, value)?;
                 }
             }
         }
-        Ok(())
-    })?;
+    }
     Ok(single_return(Value::Table(result)))
 }
 

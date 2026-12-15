@@ -67,7 +67,7 @@ impl<const MODE: u8> UserData for Operation<MODE> {
                     Some(&this.channels),
                 )?;
                 this.committed = true;
-                signals::deferred_once(lua, &ctx, MultiValue::new())
+                signals::deferred_once(lua, &ctx, MultiValue::new(), |_, args| Ok(args))
             });
         }
     }
@@ -93,8 +93,54 @@ fn start<const MODE: u8>(
         committed: false,
     };
     let ready = if MODE != WRITE {
-        let block = read_block(lua, ctx, id, &op.region, &op.channels)?;
-        Some(signals::deferred_once(lua, ctx, block)?)
+        // Keep call-time contents without pinning a forest of Luau tables
+        // per pending operation. Charge the packed data to the VM heap.
+        let size = op.region.size;
+        let channels = op.channels.clone();
+        let packed = lua.create_buffer_with_capacity(7 * op.region.len())?;
+        with_grid(ctx, id, |grid| {
+            let w = ctx.borrow();
+            let source = snapshot::Snapshot::read(&w, id);
+            let mut offset = 0;
+            for x in 0..size[0] {
+                for y in 0..size[1] {
+                    for z in 0..size[2] {
+                        let cell = Cell::from_voxel(
+                            snapshot::lookup(grid, source.as_ref(), op.region.at(x, y, z)).as_ref(),
+                        );
+                        let [a, b, c, d] = cell.material.to_le_bytes();
+                        packed.write_bytes(
+                            offset,
+                            &[a, b, c, d, cell.custom_slot, cell.solid, cell.liquid],
+                        );
+                        offset += 7;
+                    }
+                }
+            }
+        });
+        Some(signals::deferred_once(
+            lua,
+            ctx,
+            single_return(Value::Buffer(packed)),
+            move |lua, args| {
+                let Some(Value::Buffer(packed)) = args.front() else {
+                    return Err(err("Missing voxel snapshot"));
+                };
+                if packed.len() != 7 * size.iter().product::<usize>() {
+                    return Err(err("Invalid voxel snapshot"));
+                }
+                channel_tables(lua, size, &channels, |x, y, z| {
+                    let [a, b, c, d, custom_slot, solid, liquid] =
+                        packed.read_bytes(7 * ((x * size[1] + y) * size[2] + z));
+                    Cell {
+                        material: i32::from_le_bytes([a, b, c, d]),
+                        custom_slot,
+                        solid,
+                        liquid,
+                    }
+                })
+            },
+        )?)
     } else {
         None
     };

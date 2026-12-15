@@ -171,6 +171,7 @@ struct SignalHandle {
     key: SignalKey,
     world: Weak<RefCell<World>>,
     hub: Weak<RefCell<SignalHub>>,
+    completed: Option<Rc<Cell<bool>>>,
 }
 
 struct ConnectionHandle {
@@ -678,21 +679,39 @@ fn normalize_executor_lua_errors(lua: &Lua, function: Function) -> Result<Functi
     Ok(wrapped)
 }
 
-/// Return a handle for an opaque, world-scoped local event identifier.
 /// A deferred, single-delivery signal for transient operations that have
 /// no Instance node. Drop the operation's indexes after scheduling listeners.
-pub(crate) fn deferred_once(lua: &Lua, ctx: &WorldRef, args: MultiValue) -> Result<Value> {
+pub(crate) fn deferred_once(
+    lua: &Lua, ctx: &WorldRef, args: MultiValue,
+    prepare: impl Fn(&Lua, MultiValue) -> Result<MultiValue> + 'static,
+) -> Result<Value> {
     let hub = app_hub(lua)?;
     let id = {
         let mut state = hub.borrow_mut();
         state.next_id = state.next_id.wrapping_add(1).max(1);
         format!("\0operation:{}", state.next_id)
     };
-    let signal = signal(lua, ctx, &id, "Ready")?;
+    let completed = Rc::new(Cell::new(false));
     let world = Rc::downgrade(ctx);
+    let signal = Value::UserData(lua.create_userdata(SignalHandle {
+        key: make_signal_key(ctx, &id, "Ready"),
+        world: world.clone(),
+        hub: Rc::downgrade(&hub),
+        completed: Some(completed.clone()),
+    })?);
     let deliver = lua.create_function(move |lua, args: MultiValue| {
+        completed.set(true);
         let Some(ctx) = world.upgrade() else { return Ok(()) };
-        let result = fire(lua, &ctx, &id, "Ready", args);
+        let result = if has_receivers(lua, &ctx, &id, "Ready")? {
+            match prepare(lua, args) {
+                Ok(values) => fire(lua, &ctx, &id, "Ready", values),
+                Err(error) => {
+                    // Don't strand a coroutine waiting for a failed conversion.
+                    let _ = fire(lua, &ctx, &id, "Ready", MultiValue::new());
+                    Err(error)
+                }
+            }
+        } else { Ok(()) };
         let mut state = hub.borrow_mut();
         let uid = world_key(&ctx);
         state.signals.remove(&SignalKeyRef(uid, &id, "Ready"));
@@ -707,12 +726,14 @@ pub(crate) fn deferred_once(lua: &Lua, ctx: &WorldRef, args: MultiValue) -> Resu
     Ok(signal)
 }
 
+/// Return a handle for an opaque, world-scoped local event identifier.
 pub fn signal(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> Result<Value> {
     let hub = app_hub(lua)?;
     Ok(Value::UserData(lua.create_userdata(SignalHandle {
         key: make_signal_key(ctx, id, key),
         world: Rc::downgrade(ctx),
         hub: Rc::downgrade(&hub),
+        completed: None,
     })?))
 }
 
@@ -1228,6 +1249,7 @@ fn signal_from_value(lua: &Lua, value: Value) -> Result<(SignalHandle, SignalHub
             key: handle.key.clone(),
             world: handle.world.clone(),
             hub: handle.hub.clone(),
+            completed: handle.completed.clone(),
         },
         hub,
     ))
@@ -1457,15 +1479,20 @@ impl UserData for SignalHandle {
                             )));
                         };
                         let signal = match &first {
-                            Value::UserData(ud) => ud.borrow::<SignalHandle>().ok().map(|h| (h.key.clone(), h.hub.clone(), h.world.clone())),
+                            Value::UserData(ud) => ud.borrow::<SignalHandle>().ok().map(|h| (h.key.clone(), h.hub.clone(), h.world.clone(), h.completed.as_ref().is_some_and(|c| c.get()))),
                             _ => None,
                         };
-                        let Some((signal_key, weak, world)) = signal else {
+                        let Some((signal_key, weak, world, completed)) = signal else {
                             return Err(mlua::Error::RuntimeError(format!(
                                 "invalid argument #1 to '{name}' (RBXScriptSignal expected, got {})",
                                 world::luau_typeof(lua, &first)
                             )));
                         };
+                        if completed {
+                            return lua.create_userdata(ConnectionHandle {
+                                key: signal_key, id: 0, hub: weak, foreign: None, gate: None,
+                            });
+                        }
                         let callback = match args.get(1) {
                             Some(Value::Function(f)) => Some(f.clone()),
                             _ => None,
@@ -1494,10 +1521,10 @@ impl UserData for SignalHandle {
                             )));
                         };
                         let signal = match &first {
-                            Value::UserData(ud) => ud.borrow::<SignalHandle>().ok().map(|h| (h.key.clone(), h.hub.clone(), h.world.clone())),
+                            Value::UserData(ud) => ud.borrow::<SignalHandle>().ok().map(|h| (h.key.clone(), h.hub.clone(), h.world.clone(), h.completed.as_ref().is_some_and(|c| c.get()))),
                             _ => None,
                         };
-                        let Some((key, weak, world)) = signal else {
+                        let Some((key, weak, world, completed)) = signal else {
                             return Err(mlua::Error::RuntimeError(format!(
                                 "invalid argument #1 to '{wname}' (RBXScriptSignal expected, got {})",
                                 world::luau_typeof(lua, &first)
@@ -1505,6 +1532,9 @@ impl UserData for SignalHandle {
                         };
                         if let Some(world) = world.upgrade() {
                             world::watch_property_signal(lua, &world, &key.1, &key.2)?;
+                        }
+                        if completed {
+                            return Err(mlua::Error::RuntimeError("Operation already completed".into()));
                         }
                         register_waiter(lua, key.clone(), weak.clone())
                     })?;
