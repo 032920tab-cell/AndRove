@@ -192,7 +192,7 @@ fn change_character(
     if player.character == new {
         return;
     }
-    if new.is_none() || available {
+    if player.announced.is_some() || available {
         events.push(Event::new(id, "property:Character", None));
     }
     if let Some(old) = player.announced.take() {
@@ -428,22 +428,36 @@ pub(super) fn prepare(
             }
             Some("event") if action["name"] == "CharacterAppearanceLoaded" => {
                 if let Some(player) = players.get_mut(id) {
-                    if player.character.is_some() && reference(&action["arguments"][0]) == player.character {
+                    if player.announced.is_some() && reference(&action["arguments"][0]) == player.announced {
                         player.appearance_loaded = true;
                     }
                 }
             }
             Some("remove" | "destroy") => {
-                let roots = action["ids"]
-                    .as_array()
-                    .map(|ids| ids.iter().filter_map(Json::as_str).collect())
-                    .unwrap_or_else(|| HashSet::from([id]));
+                // The world transaction gives a single id precedence over ids.
+                let roots = if let Some(root) = action["id"].as_str() {
+                    HashSet::from([root])
+                } else {
+                    action["ids"].as_array().into_iter().flatten().filter_map(Json::as_str).collect()
+                };
+                let mut lost_model = false;
                 for (id, present) in &mut available {
                     if *present && inside(ctx, &parents, id, &roots) {
                         *present = false;
-                        for player in players.values_mut().filter(|p| p.character.as_ref() == Some(id)) {
-                            player.appearance_loaded = false;
-                        }
+                        lost_model = true;
+                    }
+                }
+                if lost_model {
+                    // Retain the wire reference: a later create can satisfy it
+                    // without a second Player.Character property update.
+                    let mut affected: Vec<_> = players.iter_mut().filter(|(_, p)| {
+                        p.announced.as_ref().is_some_and(|id| available.get(id) == Some(&false))
+                    }).collect();
+                    affected.sort_unstable_by_key(|(id, _)| *id);
+                    for (id, player) in affected {
+                        player.appearance_loaded = false;
+                        events.push(Event::new(id, "property:Character", None));
+                        events.push(Event::new(id, "CharacterRemoving", player.announced.take()));
                     }
                 }
                 let mut removed = players

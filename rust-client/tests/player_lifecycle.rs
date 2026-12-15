@@ -148,6 +148,35 @@ fn unresolved_character_retargets_cancel_old_waits_and_do_not_fire_nil_events() 
 }
 
 #[test]
+fn removed_character_can_resolve_again_without_repeating_the_reference() {
+    let mut vm = Runtime::new(snapshot(json!({"$ref":"char"})), 32).unwrap();
+    execute(&mut vm, r#"
+        p=game.Players.LocalPlayer
+        events={}
+        changes=0
+        p:GetPropertyChangedSignal("Character"):Connect(function() changes+=1 end)
+        p.CharacterAdded:Connect(function(c) table.insert(events,"+"..c.Name) end)
+        p.CharacterRemoving:Connect(function(c) table.insert(events,"-"..c.Name) end)
+    "#);
+    let status = "return table.concat(events,','),p:HasAppearanceLoaded()";
+    let appearance = |n| json!({"kind":"event","sequence":n,"id":"p",
+        "name":"CharacterAppearanceLoaded","arguments":[{"$ref":"char"}]});
+    update(&mut vm, vec![model("char",1), appearance(2)]);
+    assert_eq!(execute(&mut vm,status),json!(["+char",true]));
+    update(&mut vm, vec![json!({"kind":"remove","id":"char","sequence":3})]);
+    assert_eq!(execute(&mut vm,status),json!(["+char,-char",false]));
+    assert_eq!(execute(&mut vm,"return p.Character==nil,changes"),json!([true,2.0]));
+    update(&mut vm, vec![appearance(4), model("char",5), model("char",6)]);
+    assert_eq!(execute(&mut vm,status),json!(["+char,-char,+char",false]));
+    assert_eq!(execute(&mut vm,"return p.Character.Name,changes"),json!(["char",3.0]));
+    update(&mut vm, vec![appearance(7)]);
+    assert_eq!(execute(&mut vm,status),json!(["+char,-char,+char",true]));
+    update(&mut vm, vec![json!({"kind":"destroy","id":"char","sequence":8}), character(None,9)]);
+    assert_eq!(execute(&mut vm,status),json!(["+char,-char,+char,-char",false]));
+    assert_eq!(execute(&mut vm,"return changes"),json!([4.0]));
+}
+
+#[test]
 fn received_membership_fires_once_and_removing_precedes_child_removed() {
     let mut vm = Runtime::new(snapshot(Value::Null), 32).unwrap();
     execute(

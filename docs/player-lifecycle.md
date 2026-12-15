@@ -28,6 +28,13 @@ if root then print(root.Position) end
   the same lifecycle rules. Registries and subscriptions remain separate per VM.
 - `CharacterAppearanceLoaded` is available as a signal but is not inferred from
   `CharacterAdded`; receiving a Model does not prove its appearance is loaded.
+- When a received removal takes away the current Model, `Player.Character`
+  reads as nil and `CharacterRemoving` receives the old handle. If the same
+  ID returns while still referenced, `CharacterAdded` fires once for that
+  return. Clearing the reference first cancels the pending return.
+- `HasAppearanceLoaded()` requires a live character and a received completion
+  flag or a matching completion event. An event received while the model
+  is absent cannot mark its replacement ready.
 
 `WaitForChild` checks direct children, returns an existing child immediately, and
 otherwise parks the coroutine. Received creation, local reparenting/renaming,

@@ -4430,6 +4430,25 @@ fn get_property_from_entry(
     key: &str,
     entry: &world_nodes::NodeEntry,
 ) -> mlua::Result<Json> {
+    if key != "Character" || entry.class_name() != "Player" {
+        return read_entry_property(world, id, key, entry);
+    }
+    let value = read_entry_property(world, id, key, entry)?;
+    // The lifecycle registry retains the wire id for a later streamed
+    // create. Don't expose a cached, destroyed instance as the current rig.
+    if value.get("$ref").and_then(Json::as_str)
+        .is_some_and(|target| world.nodes.entry(target).is_some_and(|node| node.destroyed())) {
+        return Ok(Json::Null);
+    }
+    Ok(value)
+}
+
+fn read_entry_property(
+    world: &World,
+    id: &str,
+    key: &str,
+    entry: &world_nodes::NodeEntry,
+) -> mlua::Result<Json> {
     let class_name = entry.class_name();
     if key == "IsLoaded" && matches!(class_name, "ImageLabel" | "ImageButton") && world.assets.image_loaded(id) {
         return Ok(Json::Bool(true));
