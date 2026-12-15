@@ -737,6 +737,51 @@ fn latest_asset_templates_use_version_ids_and_preserve_explicit_denials() -> Res
 }
 
 #[test]
+fn pinned_mesh_survives_latest_version_changes_without_substituting_other_assets() -> Result<()> {
+    let (lua, w) = setup()?;
+    lua.load(r#"
+        local mesh=assets:CreateEditableMesh()
+        mesh:AddTriangle(mesh:AddVertex(p(0,0,0)),mesh:AddVertex(p(3,0,0)),mesh:AddVertex(p(0,4,0)))
+        old=assets:CreateMeshPartAsync(Content.fromObject(mesh))
+        new=old:Clone()
+        new.Size=p(7,8,9)
+        function loadMesh(uri)
+            return game:GetService("InsertService"):CreateMeshPartAsync(uri,Enum.CollisionFidelity.Box,Enum.RenderFidelity.Performance)
+        end
+    "#).exec()?;
+    let old = super::world::instance_id(&lua.globals().get::<mlua::Value>("old")?).unwrap();
+    let new = super::world::instance_id(&lua.globals().get::<mlua::Value>("new")?).unwrap();
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({
+        "assetVersions":{"30":{"AssetVersionId":123,"VersionNumber":5}},
+        "modelVersions":{"123":{"$ref":old},"124":{"$ref":new}}
+    });
+    lua.load(r#"
+        pin=assets:GetLatestVersionUriAsync(Content.fromAssetId(30)).Uri
+        assert(loadMesh(pin).Size==old.Size)
+    "#).exec()?;
+    {
+        let mut state = w.borrow_mut();
+        let api = &mut state.snapshot["client_api"];
+        api["assetVersions"]["30"] = serde_json::json!({"AssetVersionId":124,"VersionNumber":6});
+        api["meshParts"] = serde_json::json!({"30":{"$ref":new},"31":false});
+        api["assetVersionHistory"] = serde_json::json!({
+            "30":{"5":{"AssetId":30,"VersionNumber":5,"AssetVersionId":123},
+                  "4":{"AssetId":31,"AssetVersionId":123},"3":{"VersionNumber":5,"AssetVersionId":123}},
+            "31":{"5":123},"32":{"5":123}
+        });
+    }
+    lua.load(r#"
+        assert(old.Size~=new.Size and loadMesh("rbxassetid://30").Size==new.Size)
+        assert(loadMesh(pin).Size==old.Size)
+        assert(loadMesh("rbxassetid://32?version=5").Size==old.Size)
+        assert(loadMesh("https://www.roblox.com/asset/?id=30&version=5").Size==old.Size)
+        for _,bad in {"30?version=4","30?version=3","30?version=123","31?version=5","33?version=5"} do
+            assert(not pcall(loadMesh,"rbxassetid://"..bad))
+        end
+    "#).exec()
+}
+
+#[test]
 fn versioned_asset_templates_are_cloned_and_can_create_mesh_parts() -> Result<()> {
     let (lua, w) = setup()?;
     lua.load(

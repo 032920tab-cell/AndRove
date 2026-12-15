@@ -26,12 +26,20 @@ local function assetUri(uri)
     assert(type(uri)=="string","Expected content URI")
     return id(tonumber(uri:match("^rbxassetid://(%d+)$") or uri:match("^https://www%.roblox%.com/asset/%?id=(%d+)$")))
 end
-local function version(asset)
-    local record=read("assetVersions",asset)
+local function versionFields(asset,record)
     if type(record)~="table" then return record,nil end
     assert((record.AssetId==nil or record.AssetId==asset)
         and (record.assetId==nil or record.assetId==asset),"Mismatched version asset")
     return record.AssetVersionId or record.assetVersionId,record.VersionNumber or record.versionNumber
+end
+local function version(asset)
+    return versionFields(asset,read("assetVersions",asset))
+end
+local function historicalVersion(asset,number)
+    local record=read("assetVersionHistory",asset,number)
+    local versionId,stored=versionFields(asset,record)
+    assert(versionId and (stored==nil or stored==number),"Mesh version unavailable")
+    return id(versionId)
 end
 function M.GetLatestAssetVersionAsync(_,asset)
     local versionId=version(id(asset))
@@ -78,12 +86,16 @@ function M.LoadAssetAsync(_,n) return load("modelAssets",n) end
 function M.LoadAssetVersion(_,n) return load("modelVersions",n) end
 function M.CreateMeshPartAsync(_,uri,collision,render)
     local asset,pin=uri:match("^rbxassetid://(%d+)%?version=(%d+)$")
+    if not asset then asset,pin=uri:match("^https://www%.roblox%.com/asset/%?id=(%d+)&version=(%d+)$") end
     local n=if asset then id(tonumber(asset)) else assetUri(uri)
     local source=read("meshParts",n)
+    assert(source~=false,"Mesh unavailable")
     if pin or source==nil then
         local versionId,number=version(n)
-        if pin then
-            assert(id(tonumber(pin))==number,"Mesh version unavailable")
+        if pin and id(tonumber(pin))~=number then
+            -- Never substitute the current mesh for an older pinned URI.
+            versionId=historicalVersion(n,tonumber(pin))
+            source=nil
         end
         if source==nil and versionId~=nil then source=admitted(read("modelVersions",id(versionId))) end
     end

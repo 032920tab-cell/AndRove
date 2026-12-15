@@ -76,6 +76,9 @@ pub trait Provider: 'static {
     /// `assetVersions` takes an asset ID and returns its latest version ID
     /// or {AssetId, AssetVersionId, VersionNumber}. Only VersionNumber can
     /// supply a version query when no explicit latestVersionUri is present.
+    /// `assetVersionHistory` takes asset ID and version number as decimal
+    /// key/subkey. Return a version ID or matching version record for a
+    /// pinned mesh. The template itself must be present in modelVersions.
     /// `modelAssets` and `modelVersions` map asset IDs and asset version
     /// IDs respectively to admitted template references. An absent asset
     /// can use its latest version template. Return false to deny fallback.
@@ -167,6 +170,7 @@ pub(super) fn lookup(
         | "animationPages"
         | "packages"
         | "assetVersions"
+        | "assetVersionHistory"
         | "latestVersionUri"
         | "modelAssets"
         | "modelVersions"
