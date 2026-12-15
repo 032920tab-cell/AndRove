@@ -3347,6 +3347,67 @@ fn line_force_wakes_only_the_receiving_end_until_reaction_is_enabled() {
 }
 
 #[test]
+fn passive_rope_keeps_impact_restitution_and_releases_inward_motion() {
+    run(r#"
+        p.Anchored = true
+        local q,b = body(5)
+        local rope = Instance.new("RopeConstraint",workspace)
+        rope.Attachment0,rope.Attachment1 = a,b
+        rope.Length,rope.Restitution = 5,.5
+        q.AssemblyLinearVelocity = v(6,0,0)
+        step()
+        near(q.AssemblyLinearVelocity,v(-3,0,0),"rebound")
+        step()
+        near(q.Position,p.Position+v(4.95,0,0),"slack")
+        near(rope:GetDebugAppliedForce(1),Vector3.zero,"no slack tension")
+    "#);
+}
+
+#[test]
+fn passive_pendulums_preserve_swing_energy_and_report_tension() {
+    for hz in [60, 240] {
+        let (lua, _ctx, _) = tests::setup_world(Vec::new());
+        lua.globals().set("hz",hz).unwrap();
+        let peak: f64 = lua.load(r#"
+            workspace.Gravity=60
+            local worst = 0
+            for _,cls in {"RodConstraint","RopeConstraint"} do
+                for _,reverse in {false,true} do
+                    local p = Instance.new("Part",workspace)
+                    p.Anchored,p.CanCollide = true,false
+                    p.Position = Vector3.new(0,50,0)
+                    local q = Instance.new("Part",workspace)
+                    q.CanCollide = false
+                    q.Position = p.Position + Vector3.new(4,-3,0)
+                    local a,b = Instance.new("Attachment",p),Instance.new("Attachment",q)
+                    local j = Instance.new(cls,workspace)
+                    j.Length = 5
+                    j.Attachment0,j.Attachment1 = if reverse then b else a,if reverse then a else b
+                    local peak = 0
+                    for i=1,hz do
+                        workspace:StepPhysics(1/hz,{q})
+                        local v = q.AssemblyLinearVelocity
+                        local r = q.Position-p.Position
+                        peak = math.max(peak,math.abs(v:Dot(v)/2+60*(r.Y+3))/120)
+                        assert(math.abs(r.Magnitude-5)<.0001,cls.." length")
+                        assert(math.abs(v:Dot(r.Unit))<.001,cls.." radial drift")
+                        local force = j:GetDebugAppliedForce(if reverse then 0 else 1)
+                        assert(force:Dot(r)<0,cls.." tension")
+                    end
+                    worst = math.max(worst,peak)
+                    assert(peak<.003,cls.." "..hz.." energy error "..peak)
+                    p:Destroy()
+                    q:Destroy()
+                    j:Destroy()
+                end
+            end
+            return worst
+        "#).eval().unwrap();
+        eprintln!("pendulum {hz} Hz peak relative energy error {peak}");
+    }
+}
+
+#[test]
 fn gravity_starts_pendulums_slack_ropes_and_unloaded_springs() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

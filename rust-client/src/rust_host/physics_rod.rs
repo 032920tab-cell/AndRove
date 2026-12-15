@@ -1,6 +1,45 @@
 //! Fixed separation and optional independent cones at the rod ends.
 use super::*;
 
+// RATTLE position impulse for a passive bob about a stationary support.
+// Preserve the tangential half-step velocity. The radial component must
+// put the end of the straight drift on the sphere, not on its tangent.
+pub(super) fn drift(
+    mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly], h: f64, gravity: f64,
+) {
+    let (length, rope) = match mc.kind {
+        ConstraintKind::Rod { length, limits: None } => (length, false),
+        ConstraintKind::Rope { length, winch: None, .. } => (length, true),
+        _ => return,
+    };
+    let (i, base) = match (&mc.ep0, &mc.ep1) {
+        (ConstraintEndpoint::Static { world_pos, .. }, ConstraintEndpoint::Assembly { asm_idx, .. })
+        | (ConstraintEndpoint::Assembly { asm_idx, .. }, ConstraintEndpoint::Static { world_pos, .. }) =>
+            (*asm_idx, *world_pos),
+        _ => return,
+    };
+    let body = &mut bodies[i];
+    let delta = sub3(body.center(), base);
+    let distance = len3(delta);
+    if distance < 1e-6 || (distance - length).abs() > 1e-5 { return; }
+    let axis = scale3(delta, distance.recip());
+    let radial = dot3(body.lin_vel, axis);
+    // Leave an actual outward impact to the restitution solver. A resting
+    // bob's first half-kick is not an impact, even at high gravity.
+    if matches!(mc.kind, ConstraintKind::Rope { restitution, .. } if restitution > 0.)
+        && radial + axis[1] * gravity * h * 0.5 > BOUNCE_VELOCITY_THRESHOLD {
+        return;
+    }
+    let tangent = sub3(body.lin_vel, scale3(axis, radial));
+    let travel2 = dot3(tangent, tangent) * h * h;
+    if travel2 >= length * length { return; }
+    // Rationalize sqrt(L² - travel²) - L for short steps.
+    let inward = travel2 / (length + (length * length - travel2).sqrt());
+    let target = (length - distance - inward) / h;
+    if rope && radial <= target { return; }
+    body.lin_vel = add3(body.lin_vel, scale3(axis, target - radial));
+}
+
 pub(super) fn limits(ctx: &world::WorldRef, id: &str) -> Option<[f64; 2]> {
     (read_bool(ctx, id, "LimitsEnabled") == Some(true)).then(|| {
         ["LimitAngle0", "LimitAngle1"].map(|key| {

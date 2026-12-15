@@ -2924,7 +2924,8 @@ struct SimulatedAssembly {
     humanoid_walk_vel: Option<[f64; 2]>,
     walk: Option<Box<physics_walk::Walk>>,
     horizontal_drive: bool,
-    plane_drift: bool,
+    split_gravity: bool,
+    joint_count: u8,
     movers: Vec<MoverSpec>,
     members: Vec<MemberInit>,
 }
@@ -3694,7 +3695,8 @@ fn run_simulation(
             humanoid_walk_vel,
             walk,
             horizontal_drive: false,
-            plane_drift: false,
+            split_gravity: false,
+            joint_count: 0,
             movers: combined_movers,
             members,
         });
@@ -3796,16 +3798,18 @@ fn run_simulation(
     // Only the bound endpoints need angular response. Unrelated boxes
     // should not start allocating tensors just because a joint exists.
     let mut plane_steps = Vec::new();
+    let mut pendulums = Vec::new();
     for (index, mc) in mech_constraints.iter().enumerate() {
         // Constraint impulses must not be overwritten by walking input.
         for i in [mc.ep0.body(), mc.ep1.body()].into_iter().flatten() {
             assemblies[i].walk = None;
+            assemblies[i].joint_count = assemblies[i].joint_count.saturating_add(1);
         }
         if gravity != 0. && matches!(mc.kind, ConstraintKind::Plane) {
             plane_steps.push(index);
             for i in [mc.ep0.body(), mc.ep1.body()].into_iter().flatten() {
                 let body = &mut assemblies[i];
-                body.plane_drift = body.movers.is_empty() && body.humanoid_id.is_none()
+                body.split_gravity = body.movers.is_empty() && body.humanoid_id.is_none()
                     && !body.controller_driven && !body.humanoid_flying;
             }
         }
@@ -3823,22 +3827,36 @@ fn run_simulation(
         {
             assemblies[i].ensure_inertia(ctx);
         }
+        if matches!(mc.kind, ConstraintKind::Rod { limits: None, .. }
+            | ConstraintKind::Rope { winch: None, .. }) {
+            let (fixed, moving) = if mc.ep0.body().is_none() { (&mc.ep0,&mc.ep1) } else { (&mc.ep1,&mc.ep0) };
+            if let (ConstraintEndpoint::Static { velocity, angular, .. }, Some(i)) = (fixed, moving.body()) {
+                let body = &assemblies[i];
+                if !non_zero_vec3(*velocity) && !non_zero_vec3(*angular)
+                    && body.movers.is_empty() && body.humanoid_id.is_none() && !body.controller_driven
+                    && len3(sub3(eval_endpoint(moving, &assemblies).0, body.center())) < 1e-8 {
+                    pendulums.push((index, i));
+                }
+            }
+        }
     }
 
-    // Split gravity only on passive plane bodies. Motors and other joint
+    // Split gravity only on passive bodies. Motors and other joint
     // solvers need the full gravitational impulse when budgeting forces.
     if !plane_steps.is_empty() {
         for mc in &mech_constraints {
             if matches!(mc.kind, ConstraintKind::Plane) { continue; }
             for i in [mc.ep0.body(), mc.ep1.body()].into_iter().flatten() {
-                assemblies[i].plane_drift = false;
+                assemblies[i].split_gravity = false;
             }
         }
         plane_steps.retain(|&index| {
             let mc = &mech_constraints[index];
-            [mc.ep0.body(), mc.ep1.body()].into_iter().flatten().any(|i| assemblies[i].plane_drift)
+            [mc.ep0.body(), mc.ep1.body()].into_iter().flatten().any(|i| assemblies[i].split_gravity)
         });
     }
+    pendulums.retain(|&(_, i)| assemblies[i].joint_count == 1);
+    for &(_, i) in &pendulums { assemblies[i].split_gravity = true; }
     let atmosphere = air::Air::simulation(ctx, world_root_id);
     let colliders = Colliders { scene: &scene, frozen, terrain: &terrain.cells, terrain_triggers: terrain.has_triggers };
     let linked_sockets = physics_socket::linked(&mech_constraints, assemblies.len());
@@ -3906,7 +3924,7 @@ fn run_simulation(
         for asm in &mut assemblies {
             asm.step_start = asm.pos;
             if let Some(path) = &mut asm.arcs { path.clear(); }
-            let acceleration = if asm.plane_drift { 0.5 * gravity } else { gravity };
+            let acceleration = if asm.split_gravity { 0.5 * gravity } else { gravity };
             accumulate_forces(ctx, asm, acceleration, h, mover_loads);
             if let Some(air) = &atmosphere {
                 air.apply(ctx, asm, h, start_time + elapsed);
@@ -3981,6 +3999,11 @@ fn run_simulation(
                     });
             }
         }
+        for &(index, _) in &pendulums {
+            let mc = &mech_constraints[index];
+            loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
+                |b| rod::drift(mc, b, h, gravity));
+        }
         // Enforce the normal velocity at the initial lever arm before
         // drifting. The final projection uses the rotated plane instead.
         for &index in &plane_steps {
@@ -4029,9 +4052,9 @@ fn run_simulation(
             flights.advance(ctx, &mut assemblies, colliders, &surface_rows, &no_collide,
                 h, &mut substep_contacts, blocks.summaries.as_deref_mut(), &mut nearby, &mut blocks.shapes, trace);
         }
-        if !plane_steps.is_empty() {
+        if !plane_steps.is_empty() || !pendulums.is_empty() {
             for asm in &mut assemblies {
-                if asm.plane_drift && !asm.grounded {
+                if asm.split_gravity && !asm.grounded {
                     asm.lin_vel[1] -= 0.5 * gravity * h;
                 }
             }
@@ -5352,7 +5375,7 @@ fn project_distance_constraint(
     let dist = len3(delta);
     // At the stop, relative speed can violate the limit even when the
     // position needs no correction. A zero lower bound cannot be crossed.
-    if only_when_greater && dist < target_len {
+    if only_when_greater && dist + 1e-12 < target_len {
         return;
     }
     if only_when_less && (target_len == 0. || dist > target_len) {
