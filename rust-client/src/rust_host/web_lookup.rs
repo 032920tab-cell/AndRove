@@ -1,7 +1,7 @@
 //! Client-side Roblox APIs that the real client answers from Roblox's web
 //! services: group membership, game pass and asset ownership, product info,
-//! user names and badges. Requests go only to Roblox's public HTTPS endpoints,
-//! carry no cookie or account data, are cached for the session and merged
+//! user names and badges. Public HTTPS lookups carry no credentials.
+//! Joined-player data uses separate session readers. Calls are merged
 //! when several scripts ask the same thing. The calling script waits (one
 //! frame at a time, like Roblox's yielding *Async calls) while a request is in
 //! flight.
@@ -23,6 +23,15 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 pub(crate) struct SessionFriends {
     pub user: u64,
     pub assets: Arc<crate::animation_assets::AnimationAssetBackend>,
+    pub recent: Arc<std::sync::Mutex<Option<(Instant, Vec<i64>)>>>,
+}
+
+impl SessionFriends {
+    pub(super) fn contains(&self, target: i64) -> Option<bool> {
+        let cache = self.recent.lock().ok()?;
+        let (when, ids) = cache.as_ref()?;
+        (when.elapsed() < Duration::from_secs(30)).then(|| ids.binary_search(&target).is_ok())
+    }
 }
 
 /// Fetches one Roblox web endpoint. Swappable so tests never use the network.
@@ -40,6 +49,7 @@ pub(crate) enum Request {
     BadgeInfo(i64),
     BadgeAwards(u64, i64, Vec<i64>),
     Friends(i64),
+    FriendIds(i64),
     Thumbnail(i64, String),
 }
 
@@ -56,7 +66,7 @@ impl Request {
             Request::GroupInfo(_) => "https://groups.roblox.com/v1/groups",
             Request::BadgeInfo(_) => "https://badges.roblox.com/v1/badges",
             Request::BadgeAwards(..) => "host:badge-awards",
-            Request::Friends(_) => "host:friends",
+            Request::Friends(_) | Request::FriendIds(_) => "host:friends",
         }
     }
 }
@@ -79,7 +89,7 @@ impl Fetch for Https {
             return Err("refusing a request outside roblox.com".into());
         }
         let result = match request {
-            Request::Friends(_) | Request::Users(_) | Request::GroupRoles(_) | Request::GroupInfo(_) | Request::BadgeInfo(_) | Request::BadgeAwards(..) | Request::Thumbnail(..) =>
+            Request::FriendIds(_) | Request::Friends(_) | Request::Users(_) | Request::GroupRoles(_) | Request::GroupInfo(_) | Request::BadgeInfo(_) | Request::BadgeAwards(..) | Request::Thumbnail(..) =>
                 return Err("unexpanded lookup".into()),
             Request::Get(url) => self.0.get(url).set("Accept", "application/json").call(),
             Request::PostJson(url, body) => self
@@ -218,6 +228,7 @@ fn lookup_revision(ctx: &WorldRef, name: &str) -> LookupRevision {
     let w = ctx.borrow();
     let roster = match name {
         "GetUserInfosByUserIdsAsync" | "GetFriendsAsync"
+        | "IsFriendsWith" | "IsFriendsWithAsync" | "isFriendsWith" | "IsBestFriendsWith"
         | "IsInGroup" | "IsInGroupAsync" | "GetRankInGroup" | "GetRankInGroupAsync"
         | "GetRoleInGroup" | "GetRoleInGroupAsync" => w.nodes.roster_epoch,
         _ => 0,
@@ -396,7 +407,7 @@ fn begin(lua: &Lua, start: Start, can_wait: bool, revision: LookupRevision) -> m
         let fetch = s.fetch.clone();
         let thread_slot = slot.clone();
         let thread_request = request.clone();
-        let friends = if matches!(request, Request::Friends(_)) {
+        let friends = if matches!(request, Request::Friends(_) | Request::FriendIds(_)) {
             lua.app_data_ref::<SessionFriends>().map(|s| s.clone())
         } else { None };
         let reader = if matches!(request, Request::BadgeAwards(..)) {
@@ -406,7 +417,8 @@ fn begin(lua: &Lua, start: Start, can_wait: bool, revision: LookupRevision) -> m
             .name("rove-web-lookup".into())
             .spawn(move || {
                 let result = match &thread_request {
-                    Request::Friends(user) => fetch_friends(friends, *user, fetch.as_ref()),
+                    Request::Friends(user) => fetch_friends(friends, *user, Some(fetch.as_ref())),
+                    Request::FriendIds(user) => fetch_friends(friends, *user, None),
                     Request::BadgeAwards(generation, user, ids) => match reader {
                         Some((current, reader)) if current == *generation => fetch_awards(reader.as_ref(), *user, ids),
                         _ => Err("Badge reader disconnected".into()),
@@ -1071,11 +1083,18 @@ fn role_in_group(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua:
 
 // ---------- users ----------
 
-fn fetch_friends(source: Option<SessionFriends>, user: i64, fetch: &dyn Fetch) -> Result<Json, String> {
+fn fetch_friends(source: Option<SessionFriends>, user: i64, fetch: Option<&dyn Fetch>) -> Result<Json, String> {
     let source = source.filter(|s| u64::try_from(user) == Ok(s.user)).ok_or("Friend reader unavailable")?;
+    let started = Instant::now();
     let ids = source.assets.friend_ids(source.user).map_err(|_| "Friend list unavailable")?;
     let mut sorted = ids.clone();
     sorted.sort_unstable();
+    if let Ok(mut cache) = source.recent.lock() {
+        if cache.as_ref().is_none_or(|(stamp, _)| *stamp < started) {
+            *cache = Some((started, sorted.clone()));
+        }
+    }
+    let Some(fetch) = fetch else { return Ok(serde_json::json!(ids)); };
     let profiles = fetch_request(fetch, &Request::Users(sorted))?;
     Ok(serde_json::json!({"ids": ids, "profiles": profiles}))
 }
@@ -1363,6 +1382,10 @@ mod store_queries;
 const METHODS: &[(&str, &str, Starter)] = &[
     ("UserService", "GetUserInfosByUserIdsAsync", user_infos),
     ("Players", "GetFriendsAsync", super::services::friend_pages),
+    ("Player", "IsFriendsWithAsync", super::services::friend_check),
+    ("Player", "IsFriendsWith", super::services::friend_check),
+    ("Player", "isFriendsWith", super::services::friend_check),
+    ("Player", "IsBestFriendsWith", super::services::friend_check),
     ("Player", "IsInGroup", is_in_group),
     ("Player", "GetRankInGroup", rank_in_group),
     ("Player", "GetRankInGroupAsync", rank_in_group),

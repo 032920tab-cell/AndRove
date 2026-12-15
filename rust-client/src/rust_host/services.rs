@@ -1670,27 +1670,6 @@ fn player_method(
             let ping_secs = resolve_network_ping_seconds(ctx) as f32 as f64;
             result.push_back(Value::Number(ping_secs));
         }
-        "IsFriendsWith" => {
-            let requested_uid = match super::scoped_user::argument(ctx, values.first())? {
-                Some(id) => id,
-                None => exact_i64_arg(&values, "IsFriendsWith", "userId")?,
-            };
-            let own_uid = world::get_property(ctx, id, "UserId")
-                .ok()
-                .and_then(|v| {
-                    v.as_i64().or_else(|| {
-                        v.as_f64()
-                            .filter(|n| n.is_finite() && n.fract() == 0.0)
-                            .map(|n| n as i64)
-                    })
-                });
-            let is_friend = if own_uid == Some(requested_uid) {
-                false
-            } else {
-                player_friend_override(lua, ctx, id, own_uid, requested_uid)?
-            };
-            result.push_back(Value::Boolean(is_friend));
-        }
         "IsInGroup" => {
             let group_id = exact_i64_arg(&values, "IsInGroup", "groupId")?;
             let (in_group, _, _) = player_group_info(lua, ctx, id, group_id, true)?;
@@ -1782,18 +1761,57 @@ fn resolve_network_ping_seconds(ctx: &WorldRef) -> f64 {
         .map_or(0.045, |ms| ms / 1000.)
 }
 
-fn player_friend_override(lua: &Lua, ctx: &WorldRef, player_id: &str, own_uid: Option<i64>, target_uid: i64) -> mlua::Result<bool> {
+pub(super) fn friend_check(lua: &Lua, ctx: &WorldRef, player: &str, args: MultiValue) -> mlua::Result<super::web_lookup::Start> {
+    use super::web_lookup::{Request, SessionFriends, Start};
+    let values = collect_args(args);
+    let scoped = super::scoped_user::argument(ctx, values.first())?;
+    let target = match scoped {
+        Some(id) => id,
+        None => exact_i64_arg(&values, "IsFriendsWith", "userId")?,
+    };
+    let owner = player_user_id(ctx, player);
+    let answer = |yes| MultiValue::from_vec(vec![Value::Boolean(yes)]);
+    if owner == target || !(1..=9_007_199_254_740_991).contains(&target) {
+        return Ok(Start::Ready(answer(false)));
+    }
+    if let Some(hit) = known_friend(lua, ctx, player, owner, target)? {
+        return Ok(Start::Ready(answer(hit)));
+    }
+    if scoped.is_some() || live_local_player(&ctx.borrow()) != Some(player)
+        || !service_pages::session_owner(lua, ctx, owner)
+    {
+        return Ok(Start::Ready(answer(false)));
+    }
+    if let Some(hit) = lua.app_data_ref::<SessionFriends>().and_then(|s| s.contains(target)) {
+        return Ok(Start::Ready(answer(hit)));
+    }
+    let weak = Rc::downgrade(ctx);
+    let player = player.to_owned();
+    Ok(Start::Fetch(Request::FriendIds(owner), Rc::new(move |lua, reply| {
+        let ctx = weak.upgrade().ok_or_else(|| mlua::Error::runtime("world released"))?;
+        if live_local_player(&ctx.borrow()) != Some(player.as_str()) || !service_pages::session_owner(lua, &ctx, owner) {
+            return Err(mlua::Error::runtime("Local player changed during friend lookup"));
+        }
+        if let Some(hit) = known_friend(lua, &ctx, &player, owner, target)? {
+            return Ok(answer(hit));
+        }
+        let ids = reply?.as_array().ok_or_else(|| mlua::Error::runtime("Friend list unavailable"))?;
+        Ok(answer(ids.iter().any(|n| n.as_i64() == Some(target))))
+    })))
+}
+
+fn known_friend(lua: &Lua, ctx: &WorldRef, player_id: &str, owner: i64, target_uid: i64) -> mlua::Result<Option<bool>> {
     let mut found = false;
-    visit_friend_ids(lua, ctx, player_id, own_uid, |id| {
+    let known = visit_friend_ids(lua, ctx, player_id, owner, |id| {
         found = id == target_uid;
         !found
     })?;
-    Ok(found)
+    Ok(known.then_some(found))
 }
 
 fn visit_friend_ids(
-    lua: &Lua, ctx: &WorldRef, player_id: &str, own_uid: Option<i64>, mut visit: impl FnMut(i64) -> bool,
-) -> mlua::Result<()> {
+    lua: &Lua, ctx: &WorldRef, player_id: &str, own_uid: i64, mut visit: impl FnMut(i64) -> bool,
+) -> mlua::Result<bool> {
     let world = ctx.borrow();
     if let Some(list) = world
         .nodes
@@ -1802,23 +1820,22 @@ fn visit_friend_ids(
         .and_then(Json::as_array)
     {
         list.iter().filter_map(service_pages::friend_id).all(visit);
-        return Ok(());
+        return Ok(true);
     }
     drop(world);
-    if let Some(uid) = own_uid {
-        if super::client_data::visit_list(lua, ctx, uid, "friendPages", |row| {
-            Ok(service_pages::friend_id(row).is_none_or(&mut visit))
-        })? {
-            return Ok(());
-        }
+    if super::client_data::visit_list(lua, ctx, own_uid, "friendPages", |row| {
+        Ok(service_pages::friend_id(row).is_none_or(&mut visit))
+    })? {
+        return Ok(true);
     }
     let world = ctx.borrow();
     if world.snapshot["local_player"].as_str() == Some(player_id) {
         if let Some(list) = world.snapshot["friends"].as_array() {
             list.iter().filter_map(service_pages::friend_id).all(visit);
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 pub(super) struct SocialWatch {
@@ -1917,7 +1934,7 @@ pub(super) fn server_friends(lua: &Lua, ctx: &WorldRef) -> mlua::Result<mlua::Fu
         let limit = limit.unwrap_or(roster.len()).min(roster.len());
         if limit == 0 { return Ok(out); }
         let mut prefix = 0;
-        visit_friend_ids(lua, &ctx, &player, Some(uid), |id| {
+        visit_friend_ids(lua, &ctx, &player, uid, |id| {
             if let Some(hit) = matched.get_mut(&id) {
                 *hit = true;
                 while prefix < limit && matched[&roster[prefix].0] { prefix += 1; }
@@ -6019,7 +6036,6 @@ fn player_kick(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::R
 }
 method_wrapper!(player_mouse, player_method, "GetMouse");
 method_wrapper!(player_network_ping, player_method, "GetNetworkPing");
-method_wrapper!(player_is_friends_with, player_method, "IsFriendsWith");
 method_wrapper!(player_is_in_group, player_method, "IsInGroup");
 method_wrapper!(player_get_rank_in_group, player_method, "GetRankInGroup");
 method_wrapper!(player_get_role_in_group, player_method, "GetRoleInGroup");
@@ -9517,10 +9533,6 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_method(ctx, "Player", "GetMouse", player_mouse);
     for (name, method) in [
         ("GetNetworkPing", player_network_ping as world::Method),
-        ("IsFriendsWith", player_is_friends_with),
-        ("IsBestFriendsWith", player_is_friends_with),
-        ("isFriendsWith", player_is_friends_with),
-        ("IsFriendsWithAsync", player_is_friends_with),
         ("IsInGroup", player_is_in_group),
         ("GetRankInGroup", player_get_rank_in_group),
         ("GetRoleInGroup", player_get_role_in_group),

@@ -125,7 +125,7 @@ pub(in crate::rust_host) fn friends(
     })))
 }
 
-fn session_owner(lua: &Lua, ctx: &WorldRef, id: i64) -> bool {
+pub(super) fn session_owner(lua: &Lua, ctx: &WorldRef, id: i64) -> bool {
     id > 0 && ctx.borrow().snapshot["offline_sandbox"] != true
         && local_player_id(ctx).is_some_and(|p| player_user_id(ctx, &p) == id)
         && lua.app_data_ref::<crate::rust_host::web_lookup::SessionFriends>()

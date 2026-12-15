@@ -74,6 +74,7 @@ impl RuntimeConfig {
                 lua.set_app_data(crate::rust_host::web_lookup::SessionFriends {
                     user: reader.user,
                     assets: reader.assets.clone(),
+                    recent: Default::default(),
                 });
                 Ok(())
             })?.ok_or_else(|| "Client closed".to_owned())?;
@@ -3124,6 +3125,8 @@ mod tests {
             }
         }
         let (session, log) = crate::allocation::scripted_web_session(vec![
+            (403, None, "{}".into()),
+            (200, None, json!({"PageItems":[{"id":31}]}).to_string()),
             (200, None, json!({"PageItems":[{"id":11,"presence":"hidden"}],"NextCursor":"a+/=&b"}).to_string()),
             (200, None, json!({"PageItems":[{"id":7}],"NextCursor":null}).to_string()),
             (403, None, "{}".into()),
@@ -3146,8 +3149,18 @@ mod tests {
             local p=game.Players
             assert(#p:GetFriendsAsync(20):GetCurrentPage()==0)
             assert(#p:GetFriendsAsync(User.fromId(19)):GetCurrentPage()==0)
+            local me=p.LocalPlayer
+            assert(not me:IsFriendsWithAsync(User.fromId(31)))
+            assert(not me:IsFriendsWithAsync(19))
+            assert(not pcall(me.IsFriendsWithAsync,me,31))
+            assert(me:IsFriendsWithAsync(31) and me:IsFriendsWith(31))
+            assert(not me:IsFriendsWithAsync(11))
             local rows=p:GetFriendsAsync(19):GetCurrentPage()
+            assert(not me:IsFriendsWithAsync(31))
             assert(rows[1].presence==nil and rows[1].DisplayName=="Sky")
+            assert(p.LocalPlayer:IsFriendsWithAsync(11) and p.LocalPlayer:IsFriendsWith(7))
+            assert(not p.LocalPlayer:IsFriendsWithAsync(20))
+            assert(not p.LocalPlayer:isFriendsWith(19))
             assert(not pcall(p.GetFriendsAsync,p,19))
             assert(not pcall(p.GetFriendsAsync,p,19))
             return #rows,rows[1].Id,rows[2].Username
@@ -3163,12 +3176,12 @@ mod tests {
         }
         assert_eq!(reply["values"], json!([2.,11.,"Seven"]), "{reply}");
         let calls = log.lock().unwrap();
-        assert_eq!(calls.len(), 4);
+        assert_eq!(calls.len(), 6);
         for (i, (host, method, path, _, body)) in calls.iter().enumerate() {
             assert_eq!(host, "friends.roblox.com");
             assert_eq!(method, "GET");
             assert!(body.is_none());
-            let suffix = if i == 1 { "&cursor=a%2B%2F%3D%26b" } else { "" };
+            let suffix = if i == 3 { "&cursor=a%2B%2F%3D%26b" } else { "" };
             assert_eq!(path, &format!("/v1/users/19/friends/find?limit=50{suffix}"));
         }
     }
