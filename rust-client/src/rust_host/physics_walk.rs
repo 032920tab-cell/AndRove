@@ -7,7 +7,7 @@ use crate::humanoid_motion::{self as motion, Dimensions, Input, Motion, Params};
 
 // Store just the curvature relative to the endpoint chord. The solved
 // endpoints include translation, support motion and positional corrections.
-pub(super) fn goal_arc(body: &SimulatedAssembly, offset: [f64; 3], h: f64, arc: &mut Vec<[f64; 3]>) {
+pub(super) fn goal_arc(body: &SimulatedAssembly, offset: [f64; 3], h: f64, arc: &mut Vec<(f64, [f64; 3])>) {
     arc.clear();
     let arm = sub3(offset, body.inertia.as_ref().map_or([0.; 3], |m| m.center));
     let speed = len3(body.ang_vel);
@@ -35,11 +35,11 @@ pub(super) fn goal_arc(body: &SimulatedAssembly, offset: [f64; 3], h: f64, arc: 
         let point = spin.as_ref().and_then(|s| s.sample_from(t, &mut cursor))
             .map_or_else(|| mul_mat_vec(&axis_angle_matrix(axis, speed * t), start),
                 |(rot, _)| mul_mat_vec(&rot, arm));
-        arc.push(sub3(point, start));
+        arc.push((i as f64 / count as f64, sub3(point, start)));
     }
-    let chord = arc.pop().unwrap();
-    for (i, point) in arc.iter_mut().enumerate() {
-        *point = sub3(*point, scale3(chord, (i + 1) as f64 / count as f64));
+    let chord = arc.pop().unwrap().1;
+    for (t, point) in arc {
+        *point = sub3(*point, scale3(chord, *t));
     }
 }
 
@@ -372,10 +372,9 @@ impl Walk {
         [direction[0], 0., direction[2]]
     }
 
-    pub(super) fn check_moving_goal(&mut self, from: [f64; 3], to: [f64; 3], arc: &[[f64; 3]]) {
+    pub(super) fn check_moving_goal(&mut self, from: [f64; 3], to: [f64; 3], arc: &[(f64, [f64; 3])]) {
         let mut last = from;
-        for (i, &bend) in arc.iter().enumerate() {
-            let t = (i + 1) as f64 / (arc.len() + 1) as f64;
+        for &(t, bend) in arc {
             let point = add3(add3(from, scale3(sub3(to, from), t)), bend);
             self.check_goal(last, point);
             if self.outcome.is_some() {

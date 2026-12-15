@@ -571,7 +571,7 @@ impl Sweep {
                             ignore,
                             dt,
                             contacts,
-                            trace.then_some((duration - remaining + dt, duration)),
+                            (trace || body.walk_target).then_some((duration - remaining + dt, duration)),
                         );
                     } else {
                         advance(
@@ -583,7 +583,7 @@ impl Sweep {
                             dt,
                             contacts,
                             summaries.as_deref_mut(),
-                            trace.then_some((duration - remaining + dt, duration)),
+                            (trace || body.walk_target).then_some((duration - remaining + dt, duration)),
                         );
                     }
                     if !rotating && dt < remaining {
@@ -617,7 +617,7 @@ impl Sweep {
                     &self.ties,
                     contacts,
                     summaries.as_deref_mut(),
-                    (trace && remaining > 1e-12).then_some(duration - remaining),
+                    (remaining > 1e-12).then_some((duration - remaining, trace)),
                 ) {
                     for &(x, y, _) in &self.ties {
                         Self::track_spin(&mut self.spinning, x, &bodies[x]);
@@ -632,9 +632,9 @@ impl Sweep {
             }
             let (left, right) = bodies.split_at_mut(j);
             let (a, b) = (&mut left[i], &mut right[0]);
-            if trace && remaining > 1e-12 {
-                spin::waypoint(a, duration - remaining);
-                spin::waypoint(b, duration - remaining);
+            if remaining > 1e-12 {
+                if trace || a.walk_target { spin::waypoint(a, duration - remaining); }
+                if trace || b.walk_target { spin::waypoint(b, duration - remaining); }
             }
             // A fixed obstacle can interrupt either flight before the
             // predicted time. Never transfer an impulse across a gap.
@@ -1125,7 +1125,7 @@ fn resolve_batch(
     pairs: &[(usize, usize, Option<compound::Impact>)],
     contacts: &mut BTreeSet<(String, String)>,
     mut summaries: Option<&mut summaries::Frame>,
-    waypoint: Option<f64>,
+    waypoint: Option<(f64, bool)>,
 ) -> bool {
     let BatchScratch {
         hits,
@@ -1194,9 +1194,9 @@ fn resolve_batch(
     for (hit, (_, _, member)) in hits.iter().zip(pairs) {
         let (l, r) = bodies.split_at_mut(hit.j);
         let (a, b) = (&mut l[hit.i], &mut r[0]);
-        if let Some(t) = waypoint {
-            spin::waypoint(a, t);
-            spin::waypoint(b, t);
+        if let Some((t, trace)) = waypoint {
+            if trace || a.walk_target { spin::waypoint(a, t); }
+            if trace || b.walk_target { spin::waypoint(b, t); }
         }
         if let Some(member) = member {
             member.report(a, b, contacts, summaries.as_deref_mut());

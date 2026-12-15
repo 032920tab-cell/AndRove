@@ -56,7 +56,7 @@ pub(super) fn traced(b: &SimulatedAssembly) -> bool {
 // Store straight travel lazily: the first impact closes the path from
 // step_start. Subsequent changes of direction close only the new segment.
 pub(super) fn waypoint(b: &mut SimulatedAssembly, time: f64) {
-    if !b.can_touch || b.humanoid_id.is_some() {
+    if (!b.can_touch && !b.walk_target) || b.humanoid_id.is_some() {
         return;
     }
     let (start, pos) = match b.arcs.as_ref().and_then(|path| path.last()) {
@@ -88,6 +88,39 @@ pub(super) fn waypoint(b: &mut SimulatedAssembly, time: f64) {
     b.arcs
         .get_or_insert_with(|| Box::new(Vec::with_capacity(2)))
         .push(step);
+}
+
+// Merge piecewise linear travel with the offset's rotational samples.
+// Both are relative to the chord between the solved endpoints.
+pub(super) fn goal_breakpoints(body: &SimulatedAssembly, h: f64, arc: &mut Vec<(f64, [f64; 3])>) {
+    let Some(path) = body.arcs.as_ref() else { return };
+    let chord = sub3(body.pos, body.step_start);
+    let mut index = 0;
+    let mut prev = (0., [0.; 3]);
+    let mut rotation = prev;
+    for step in path.iter() {
+        if step.angular != [0.; 3] { break; }
+        let t = (step.start + step.duration) / h;
+        if t >= 1. || t <= prev.0 { continue; }
+        let pos = add3(step.pos, scale3(step.linear, step.duration));
+        let bend = sub3(sub3(pos, body.step_start), scale3(chord, t));
+        while index < arc.len() && arc[index].0 < t {
+            rotation = arc[index];
+            let u = (rotation.0 - prev.0) / (t - prev.0);
+            arc[index].1 = add3(rotation.1, add3(prev.1, scale3(sub3(bend, prev.1), u)));
+            index += 1;
+        }
+        let next = arc.get(index).copied().unwrap_or((1., [0.; 3]));
+        let u = (t - rotation.0) / (next.0 - rotation.0);
+        rotation = (t, add3(rotation.1, scale3(sub3(next.1, rotation.1), u)));
+        let sample = (t, add3(rotation.1, bend));
+        if next.0 == t { arc[index] = sample; } else { arc.insert(index, sample); }
+        index += 1;
+        prev = (t, bend);
+    }
+    for (t, point) in &mut arc[index..] {
+        *point = add3(*point, scale3(prev.1, (1. - *t) / (1. - prev.0)));
+    }
 }
 
 // Axis sweeps run in solver order, not time order. Merge their breakpoints

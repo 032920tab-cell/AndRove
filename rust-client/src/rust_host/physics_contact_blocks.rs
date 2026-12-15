@@ -128,6 +128,7 @@ mod tests {
             humanoid_id: None,
             step_start: pos,
             arcs: None,
+            walk_target: false,
             step_extents: [1.; 3],
             pos,
             rot: IDENTITY_ROT,

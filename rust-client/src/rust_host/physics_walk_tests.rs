@@ -278,6 +278,27 @@ fn disabled_running_does_not_emit_a_rejected_entry_speed() {
 }
 
 #[test]
+fn moving_goal_follows_wall_rebound_even_without_touch_events() {
+    for shape in ["Block", "Ball"] {
+        run(&format!(r#"
+            workspace.Gravity=0
+            local target=block(4,20,0,1,1,1)
+            target.Shape=Enum.PartType.{shape}
+            target.Anchored=false
+            target.CanTouch=false
+            local wall=block(-3,20,0,1,6,12)
+            wall.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+            target.CustomPhysicalProperties=wall.CustomPhysicalProperties
+            target.AssemblyLinearVelocity=v(-720,0,0)
+            h:MoveTo(target.Position,target)
+            workspace:StepPhysics(1/60)
+            assert(math.abs(target.Position.X-4)<.01,tostring(target.Position))
+            assert(h.MoveDirection==Vector3.zero,"missed rebound crossing: {shape}")
+        "#));
+    }
+}
+
+#[test]
 fn moving_goal_checks_the_rotated_offset_not_the_chord() {
     run(r#"
         workspace.Gravity=0

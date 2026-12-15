@@ -2924,6 +2924,7 @@ struct SimulatedAssembly {
     humanoid_id: Option<String>,
     step_start: [f64; 3],
     arcs: Option<Box<Vec<spin::ArcStep>>>,
+    walk_target: bool,
     // Recomputed after angular integration, once per substep rather than
     // twice for each pair. Pair resolution changes position, not rotation.
     step_extents: [f64; 3],
@@ -3698,6 +3699,7 @@ fn run_simulation(
             humanoid_id,
             step_start: root_pos,
             arcs: None,
+            walk_target: false,
             step_extents: root_half,
             pos: root_pos,
             rot: root_rot,
@@ -3816,6 +3818,7 @@ fn run_simulation(
         let start = add3(body.pos, mul_mat_vec(&body.rot, offset));
         if let Some(walk) = &mut assemblies[walker].walk {
             walk.destination = None;
+            assemblies[target].walk_target = true;
             moving_goals.push((walker, target, offset, start, Vec::new()));
         }
     }
@@ -4109,7 +4112,7 @@ fn run_simulation(
                 &no_collide,
                 h,
                 &mut substep_contacts,
-                trace.then_some((h,h)),
+                (trace || asm.walk_target).then_some((h,h)),
             );
         }
         if sweep {
@@ -4152,6 +4155,7 @@ fn run_simulation(
         for (walker, target, offset, previous, arc) in &mut moving_goals {
             let body = &assemblies[*target];
             let current = add3(body.pos, mul_mat_vec(&body.rot, *offset));
+            spin::goal_breakpoints(body, h, arc);
             let rider = &mut assemblies[*walker];
             if let Some(walk) = &mut rider.walk {
                 if walk.outcome.is_none() {
@@ -4813,7 +4817,7 @@ fn integrate_assembly(
             let elapsed = if speed == 0. { 0. } else {
                 ((position - start) / speed).clamp(0., remaining)
             };
-            if trace_end.is_some() && asm.can_touch && elapsed > 1e-12 && remaining > elapsed {
+            if trace_end.is_some() && (asm.can_touch || asm.walk_target) && elapsed > 1e-12 && remaining > elapsed {
                 path.hit(axis, h - remaining + elapsed, position);
             }
             let floor = axis == 1 && speed <= 0.;
