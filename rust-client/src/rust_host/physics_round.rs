@@ -689,6 +689,7 @@ struct Hit {
     friction: f64,
     impulse: f64,
     drag: [f64; 3],
+    twist: f64,
 }
 #[derive(Default)]
 struct BatchScratch {
@@ -1192,6 +1193,7 @@ fn resolve_batch(
             friction,
             impulse: 0.,
             drag: [0.; 3],
+            twist: 0.,
         });
     }
     for (hit, (_, _, member)) in hits.iter().zip(pairs) {
@@ -1284,6 +1286,13 @@ fn resolve_batch(
                 hit.left.push(a, diff);
                 hit.right.push(b, scale3(diff, -1.));
                 hit.drag = drag;
+                if hit.face.area > 0. {
+                    let (twist, residual) = transfer_twist(
+                        a, b, hit.face, cap, magnitude, hit.twist, false, false,
+                    );
+                    hit.twist = twist;
+                    change = change.max(residual);
+                }
             }
         }
         if change < 1e-10 {
@@ -1633,6 +1642,29 @@ pub(super) fn twist_limit(area: f64, budget: f64, drag: f64) -> f64 {
     (2. / 3.) * (area / std::f64::consts::PI * (budget - drag) * (budget + drag)).sqrt()
 }
 
+// Project the total torque impulse, not just this iteration's increment.
+// A neighboring contact can take back load or consume more of it in drag.
+fn transfer_twist(
+    a: &mut SimulatedAssembly, b: &mut SimulatedAssembly, face: summaries::Face,
+    budget: f64, drag: f64, previous: f64, support_a: bool, support_b: bool,
+) -> (f64, f64) {
+    let n = face.normal;
+    let rate = dot3(sub3(b.ang_vel, a.ang_vel), n);
+    if previous == 0. && (rate.abs() <= 1e-8 || drag >= budget) {
+        return (0., 0.);
+    }
+    let wa = if support_a { [0.; 3] } else { a.spin(n) };
+    let wb = if support_b { [0.; 3] } else { b.spin(n) };
+    let inverse = dot3(n, add3(wa, wb));
+    if inverse <= 0. { return (previous, 0.); }
+    let cap = twist_limit(face.area, budget, drag);
+    let next = (previous + rate / inverse).clamp(-cap, cap);
+    let delta = next - previous;
+    a.ang_vel = add3(a.ang_vel, scale3(wa, delta));
+    b.ang_vel = sub3(b.ang_vel, scale3(wb, delta));
+    (next, delta.abs() * inverse)
+}
+
 pub(super) fn fixed_impulse(
     ctx: &world::WorldRef,
     body: &mut SimulatedAssembly,
@@ -1932,16 +1964,7 @@ pub(super) fn resolve_material(
         left.push(a, scale3(dir, -drag));
         right.push(b, scale3(dir, drag));
     }
-    let rate = dot3(sub3(b.ang_vel, a.ang_vel), n);
-    if face.area > 0. && rate.abs() > 1e-8 && drag < friction * impulse {
-        let wa = if support_a { [0.; 3] } else { a.spin(n) };
-        let wb = if support_b { [0.; 3] } else { b.spin(n) };
-        let inverse = dot3(n, add3(wa, wb));
-        if inverse > 0. {
-            let cap = twist_limit(face.area, friction * impulse, drag);
-            let twist = (rate / inverse).clamp(-cap, cap);
-            a.ang_vel = add3(a.ang_vel, scale3(wa, twist));
-            b.ang_vel = sub3(b.ang_vel, scale3(wb, twist));
-        }
+    if face.area > 0. {
+        transfer_twist(a, b, face, friction * impulse, drag, 0., support_a, support_b);
     }
 }

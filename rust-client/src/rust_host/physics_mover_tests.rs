@@ -89,6 +89,52 @@ fn sliding_and_twist_share_one_friction_limit() {
 }
 
 #[test]
+fn simultaneous_face_impacts_share_axial_spin_in_both_orders() {
+    run(r#"
+        for _,side in {-1,1} do
+            local function box(x)
+                local b=body(x)
+                b.CanCollide=true
+                b.CustomPhysicalProperties=PhysicalProperties.new(if x==0 then 2 else 1,1,.5)
+                b.AssemblyLinearVelocity=v(-x*40,0,0)
+                return b
+            end
+            local a,b,c=box(3*side),box(0),box(-3*side)
+            b.AssemblyAngularVelocity=v(6,0,0)
+            workspace:StepPhysics(1/60,{a,b,c})
+            -- Equal sizes, but the center has twice the moment of inertia.
+            for _,part in {a,b,c} do
+                near(part.AssemblyAngularVelocity,v(3,0,0),"shared twist")
+                part:Destroy()
+            end
+        end
+    "#);
+}
+
+#[test]
+fn simultaneous_face_impacts_do_not_reuse_the_torque_budget() {
+    run(r#"
+        local function box(x)
+            local b=body(x)
+            b.CanCollide=true
+            b.CustomPhysicalProperties=PhysicalProperties.new(1,.001,.5)
+            b.AssemblyLinearVelocity=v(-x*40,0,0)
+            return b
+        end
+        local a,b,c=box(-3),box(0),box(3)
+        b.AssemblyAngularVelocity=v(6,0,0)
+        workspace:StepPhysics(1/60,{a,b,c})
+        -- The outer bodies each change speed by 180. Even a full
+        -- four-stud contact face cannot transfer over .204 rad/s.
+        local w=a.AssemblyAngularVelocity.X
+        assert(w>.18 and w<.204,tostring(w))
+        near(c.AssemblyAngularVelocity,a.AssemblyAngularVelocity,"balanced loads")
+        near(a.AssemblyAngularVelocity+b.AssemblyAngularVelocity+c.AssemblyAngularVelocity,
+             v(6,0,0),"conserved axial momentum")
+    "#);
+}
+
+#[test]
 fn twisting_face_impact_shares_spin_without_reversing_slip() {
     run(r#"
         local q=body(0)
