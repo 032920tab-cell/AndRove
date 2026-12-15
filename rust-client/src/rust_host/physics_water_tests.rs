@@ -52,6 +52,28 @@ fn round_waterlines_ignore_spin_and_spheres_displace_a_cap() {
 }
 
 #[test]
+fn floating_cylinders_balance_at_the_segment_depth_and_right_themselves() {
+    run(r#"
+        fill()
+        local p = part(0,40.5,1/3-math.sqrt(3)/(4*math.pi))
+        p.Shape = Enum.PartType.Cylinder
+        p.Size = v(8,2,2)
+        workspace:StepPhysics(.25,{p})
+        near(p.Position.Y,40.5)
+        near(p.AssemblyLinearVelocity.Y,0)
+        p.CustomPhysicalProperties = PhysicalProperties.new(.5,0,0)
+        for _,sign in {-1,1} do
+            p.CFrame = cf(0,40,0)*CFrame.Angles(0,0,sign*.4)
+            p.AssemblyAngularVelocity = Vector3.zero
+            p.AssemblyLinearVelocity = Vector3.zero
+            workspace:StepPhysics(1/60,{p})
+            assert(sign*p.AssemblyAngularVelocity.Z < -.1,"lower end should rise")
+            near(p.AssemblyLinearVelocity.Y,0)
+        end
+    "#)
+}
+
+#[test]
 fn mixed_cell_replacements_preserve_unmatched_channels_and_water_counts() {
     let (lua,ctx,_sched)=tests::setup_world(vec![]);
     lua.load(format!("{SETUP}\n{}",r#"

@@ -39,17 +39,107 @@ pub(super) fn bounds(ctx: &world::WorldRef, id: &str) -> Option<Aabb3> {
 
 // At a flat waterline the wet box occupies exactly its lowest f layers.
 // This is the minimum possible vertical centroid for that volume, so the
-// check excludes shorelines, holes and separated layers. Integrating the
-// circular sections gives the true displaced fraction and its derivative.
+// check excludes shorelines, holes and separated layers.
+fn flat_surface(wet: &water::Immersion, pos: [f64; 3], extent: f64) -> bool {
+    let f = wet.fraction;
+    let expected = pos[1] - extent * (1. - f);
+    f > 0. && f < 1. && extent > 0. && (wet.center[1] - expected).abs() <= extent * 1e-8
+}
+
 fn sphere_cap(wet: &mut water::Immersion, pos: [f64; 3], radius: f64) {
     let f = wet.fraction;
-    if f <= 0. || f >= 1. || radius <= 0. { return; }
-    let expected = pos[1] - radius * (1. - f);
-    if (wet.center[1] - expected).abs() > radius * 1e-8 { return; }
     wet.fraction = f * f * (3. - 2. * f);
     wet.gradient = 3. * f * (1. - f) / radius;
     wet.center = pos;
     wet.center[1] -= 3. * radius * (1. - f).powi(2) / (3. - 2. * f);
+}
+
+// Area, first and second moments below t on a unit disk, divided by pi.
+fn disk(t: f64) -> [f64; 3] {
+    use std::f64::consts::FRAC_1_PI;
+    if t <= -1. { return [0.; 3]; }
+    if t >= 1. { return [1., 0., 0.25]; }
+    let chord = (1. - t * t).sqrt();
+    let area = ((-t).acos() + t * chord) * FRAC_1_PI;
+    let first = -(2. / 3.) * chord.powi(3) * FRAC_1_PI;
+    [area, first, (area + 3. * t * first) * 0.25]
+}
+
+fn cylinder_cap(
+    wet: &mut water::Immersion,
+    pos: [f64; 3],
+    rot: &[f64; 9],
+    half: [f64; 3],
+    extent: f64,
+) {
+    let a = half[0] * rot[3].abs();
+    let b = extent - a;
+    let height = (2. * wet.fraction - 1.) * extent;
+    // Coordinates along the uphill axis and the uphill radius. At each
+    // radial coordinate t, the wet length fraction is clamp(c - k*t, 0, 1).
+    let (fraction, axial, radial, gradient) = if b <= a * 1e-8 {
+        let f = wet.fraction;
+        (f, -f * (1. - f), 0., 0.5 / extent)
+    } else if a <= b * 1e-5 {
+        let t = (height / b).clamp(-1., 1.);
+        let [area, first, _] = disk(t);
+        let slope = 2. * (1. - t * t).sqrt() / (std::f64::consts::PI * b);
+        (area, -a * slope / 3., first, slope)
+    } else {
+        let lo = disk((height - a) / b);
+        let hi = disk((height + a) / b);
+        let [m0, m1, m2] = sub3(hi, lo);
+        let c = (height + a) / (2. * a);
+        let k = b / (2. * a);
+        let partial = c * m0 - k * m1;
+        let first = c * m1 - k * m2;
+        // Integral of q*(q-1) is the axial first moment of the wet length.
+        (lo[0] + partial, (c - 1.) * partial - k * first, lo[1] + first, m0 / (2. * a))
+    };
+    if fraction <= 1e-10 {
+        wet.fraction = 0.;
+        wet.gradient = 0.;
+        return;
+    }
+    let side = if radial == 0. { 0. } else { radial / b };
+    let offset = mul_mat_vec(rot, [
+        half[0] * rot[3].signum() * axial,
+        half[1].powi(2) * rot[4] * side,
+        half[2].powi(2) * rot[5] * side,
+    ]);
+    wet.fraction = fraction.min(1.);
+    wet.gradient = gradient.max(0.);
+    wet.center = add3(pos, scale3(offset, 1. / fraction));
+}
+
+#[cfg(test)]
+#[test]
+fn tilted_cylinder_matches_independent_axial_slices() {
+    for angle in [0_f64, 0.0001, 0.12, -0.7, 1.2, std::f64::consts::FRAC_PI_2] {
+        let (s, c) = angle.sin_cos();
+        let rot = [c, -s, 0., s, c, 0., 0., 0., 1.];
+        let extent = extents(2, &rot, [3., 1., 1.])[1];
+        for f in [0.03, 0.25, 0.5, 0.83, 0.99] {
+            let mut wet = water::Immersion { fraction: f, ..Default::default() };
+            cylinder_cap(&mut wet, [0.; 3], &rot, [3., 1., 1.], extent);
+            let mut expected = [0.; 3];
+            // Integrate vertical disk segments along the axis rather than
+            // clipping the axis at each radial coordinate.
+            let n = 20000;
+            for i in 0..n {
+                let x = 6. * (i as f64 + 0.5) / n as f64 - 3.;
+                let t = (((2. * f - 1.) * extent - x * s) / c).clamp(-1., 1.);
+                let d = (1. - t * t).sqrt();
+                let area = (t.asin() + t * d) / std::f64::consts::PI + 0.5;
+                let y = -2. * d.powi(3) / (3. * std::f64::consts::PI);
+                expected = add3(expected, [area, c*x*area - s*y, s*x*area + c*y]);
+            }
+            let actual = scale3([1., wet.center[0], wet.center[1]], wet.fraction);
+            let reference = scale3(expected, 1. / n as f64);
+            assert!(len3(sub3(actual, reference)) < 1e-6,
+                "angle {angle}, fill {f}: {actual:?} vs {reference:?}");
+        }
+    }
 }
 
 /// Under the implicit drag solve, starting from rest even an extremely
@@ -158,13 +248,18 @@ impl<'a> Water<'a> {
                     compose_frame(body.pos, body.rot, *part.rel_pos, *part.rel_rot)
                 };
                 let half = part.half_size;
-                let bounds = Aabb3::from_center_extents(pos, extents(part.shape, &rot, half));
+                let ext = extents(part.shape, &rot, half);
+                let bounds = Aabb3::from_center_extents(pos, ext);
                 let mut wet = water::sample(ctx, self.terrain, bounds.min, bounds.max, false);
                 if wet.fraction <= 0. {
                     continue;
                 }
-                if part.shape == 0 && half[0] == half[1] && half[1] == half[2] {
-                    sphere_cap(&mut wet, pos, half[0]);
+                if matches!(part.shape, 0 | 2) && flat_surface(&wet, pos, ext[1]) {
+                    if part.shape == 2 {
+                        cylinder_cap(&mut wet, pos, &rot, half, ext[1]);
+                    } else if half[0] == half[1] && half[1] == half[2] {
+                        sphere_cap(&mut wet, pos, half[0]);
+                    }
                 }
                 if self.volumes.len() <= index {
                     self.volumes.resize(index + 1, 0.);
