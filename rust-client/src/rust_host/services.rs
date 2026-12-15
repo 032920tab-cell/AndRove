@@ -6246,26 +6246,6 @@ fn ws_physics_throttling(lua: &Lua, ctx: &WorldRef, _: &str, _: MultiValue) -> m
 method_wrapper!(ws_real_physics_fps, workspace_method, "GetRealPhysicsFPS");
 method_wrapper!(ws_num_awake_parts, workspace_method, "GetNumAwakeParts");
 method_wrapper!(
-    mps_player_owns_asset,
-    marketplace_service_method,
-    "PlayerOwnsAsset"
-);
-method_wrapper!(
-    mps_player_owns_asset_async,
-    marketplace_service_method,
-    "PlayerOwnsAssetAsync"
-);
-method_wrapper!(
-    mps_player_owns_bundle,
-    marketplace_service_method,
-    "PlayerOwnsBundle"
-);
-method_wrapper!(
-    mps_player_owns_bundle_async,
-    marketplace_service_method,
-    "PlayerOwnsBundleAsync"
-);
-method_wrapper!(
     mps_get_dev_products,
     marketplace_service_method,
     "GetDeveloperProductsAsync"
@@ -7702,7 +7682,7 @@ fn legacy_pass_method(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> mlua::Re
             let uid = player_user_id(&ctx, &pid);
             Ok(ownership_record(lua, &ctx, "assetOwnership", uid, asset)
                 .map(|row| row["IsOwned"] == true && is_pass_asset(&row))
-                .unwrap_or_else(|| inventory_has_asset(lua, &ctx, &pid, uid, asset, true)))
+                .unwrap_or_else(|| inventory_has_asset(lua, &ctx, &pid, uid, asset, true) == Some(true)))
         })?;
         let t = lua.load(r#"
             local lookup = ...
@@ -7720,13 +7700,15 @@ fn legacy_pass_method(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> mlua::Re
 
 // Scan borrowed snapshot pages without cloning the inventory. The provider
 // can supply missing pages, but never inventory permission.
-fn inventory_has_asset(lua: &Lua, ctx: &WorldRef, player: &str, user: i64, asset: i64, pass_only: bool) -> bool {
+// None means no local source. Once a page was supplied, missing or invalid
+// continuations must not cause a switch to another source.
+fn inventory_has_asset(lua: &Lua, ctx: &WorldRef, player: &str, user: i64, asset: i64, pass_only: bool) -> Option<bool> {
     let world = ctx.borrow();
     let api = &world.snapshot["client_api"];
     if user <= 0 || asset <= 0 || live_local_player(&world) != Some(player)
         || api["inventoryAccess"] != true
     {
-        return false;
+        return None;
     }
     let mut cursor: Option<String> = None;
     let mut seen = HashSet::new();
@@ -7740,14 +7722,14 @@ fn inventory_has_asset(lua: &Lua, ctx: &WorldRef, player: &str, user: i64, asset
             page
         } else {
             provided = super::client_data::lookup(lua, topic, cursor.as_deref(), None);
-            let Some(page) = provided.as_ref() else { return false };
+            let Some(page) = provided.as_ref() else { return cursor.is_some().then_some(false) };
             page
         };
         if ["UserId", "userId"].iter().any(|k| page.get(*k).is_some_and(|v| v.as_i64() != Some(user))) {
-            return false;
+            return Some(false);
         }
         let rows = if cursor.is_none() && page.is_array() { page } else { &page["data"] };
-        let Some(rows) = rows.as_array() else { return false };
+        let Some(rows) = rows.as_array() else { return Some(false) };
         if rows.iter().any(|row| {
             if row.is_number() {
                 return !pass_only && row.as_i64() == Some(asset);
@@ -7765,15 +7747,70 @@ fn inventory_has_asset(lua: &Lua, ctx: &WorldRef, player: &str, user: i64, asset
                     && row.get("id").is_none_or(|id| id.as_i64() == Some(asset)));
             matches && (!pass_only || is_pass_asset(row))
         }) {
-            return true;
+            return Some(true);
         }
-        let Some(next) = page["nextPageCursor"].as_str() else { return false };
+        let Some(next) = page["nextPageCursor"].as_str() else { return Some(false) };
         if next.is_empty() || next.len() > 512 || !seen.insert(next.to_owned()) {
-            return false;
+            return Some(false);
         }
         cursor = Some(next.to_owned());
     }
-    false
+    Some(false)
+}
+
+fn check_ownership_player(ctx: &WorldRef, player: &str, user: i64) -> mlua::Result<()> {
+    if !ctx.borrow().nodes.is_live(player) || player_user_id(ctx, player) != user {
+        return Err(mlua::Error::runtime("Player changed during ownership lookup"));
+    }
+    Ok(())
+}
+
+pub(super) fn item_ownership(
+    lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue, method: &str,
+) -> mlua::Result<super::web_lookup::Start> {
+    use super::web_lookup::{Request, Start};
+    let (kind, topic, field) = match method {
+        "PlayerOwnsAsset" | "PlayerOwnsAssetAsync" => ("Asset", "assetOwnership", "assetId"),
+        _ => ("Bundle", "bundleOwnership", "bundleId"),
+    };
+    if args.len() != 2 {
+        return Err(mlua::Error::runtime(format!("{method} expects (player, {field})")));
+    }
+    if kind == "Asset" && args.front().is_none_or(Value::is_nil) {
+        return Err(mlua::Error::runtime("Argument 1 missing or nil"));
+    }
+    let player = live_player_arg(ctx, args.front(), method)?;
+    let user = player_user_id(ctx, &player);
+    let item = nonnegative_i64_arg(args.get(1), method, field)?;
+    let service = id.to_owned();
+    let answer = |flag| MultiValue::from_vec(vec![Value::Boolean(flag)]);
+    Start::session_first(lua, ctx, move |lua, ctx| {
+        check_ownership_player(ctx, &player, user)?;
+        if let Some(row) = ownership_record(lua, ctx, topic, user, item) {
+            return Ok(Some(answer(row["IsOwned"] == true)));
+        }
+        let inventory = if kind == "Asset" {
+            inventory_has_asset(lua, ctx, &player, user, item, false)
+        } else { None };
+        if inventory == Some(true) {
+            return Ok(Some(answer(true)));
+        }
+        if let Some(flag) = bool_attribute_override(ctx, &service,
+            &format!("{kind}_{user}_{item}"), &format!("{kind}_{item}"))
+        {
+            return Ok(Some(answer(flag)));
+        }
+        let valid = 1..(1_i64 << 53);
+        let w = ctx.borrow();
+        if inventory.is_some() || !valid.contains(&user) || !valid.contains(&item) || w.snapshot["offline_sandbox"] == true
+            || (live_local_player(&w) == Some(&player) && w.snapshot["client_api"]["inventoryAccess"] == false)
+        {
+            return Ok(Some(answer(false)));
+        }
+        Ok(None)
+    }, || Ok(Request::ItemOwnership(user, kind, item)), Rc::new(move |_, row| {
+        Ok(answer(row.as_bool().ok_or_else(|| mlua::Error::runtime("Item ownership unavailable"))?))
+    }))
 }
 
 pub(super) fn pass_ownership(
@@ -7788,8 +7825,9 @@ pub(super) fn pass_ownership(
     if args.front().is_none_or(Value::is_nil) {
         return Err(mlua::Error::runtime("Argument 1 missing or nil"));
     }
-    let user = if details {
-        player_user_id(ctx, &live_player_arg(ctx, args.front(), method)?)
+    let player = details.then(|| live_player_arg(ctx, args.front(), method)).transpose()?;
+    let user = if let Some(pid) = &player {
+        player_user_id(ctx, pid)
     } else {
         service_i64_arg(args.front(), method, "userId")?
     };
@@ -7810,6 +7848,9 @@ pub(super) fn pass_ownership(
     };
     let service = id.to_owned();
     Start::session_first(lua, ctx, move |lua, ctx| {
+        if let Some(pid) = &player {
+            check_ownership_player(ctx, pid, user)?;
+        }
         if let Some(row) = ownership_record(lua, ctx, "passOwnership", user, pass) {
             if details && row.is_object() {
                 return Ok(Some(MultiValue::from_vec(vec![values::from_json(lua, &row)?])));
@@ -7846,46 +7887,6 @@ fn marketplace_service_method(
     let values = collect_args(args);
     let mut out = MultiValue::new();
     match method {
-        "PlayerOwnsAsset" | "PlayerOwnsAssetAsync" => {
-            if values.len() != 2 {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "{method} expects (player, assetId)"
-                )));
-            }
-            // Roblox (checked): a nil player is a missing argument here.
-            if values.first().is_none_or(Value::is_nil) {
-                return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()));
-            }
-            let player_id = live_player_arg(ctx, values.first(), method)?;
-            let asset_id = nonnegative_i64_arg(values.get(1), method, "assetId")?;
-            let uid = player_user_id(ctx, &player_id);
-            let owned = ownership_record(lua, ctx, "assetOwnership", uid, asset_id)
-                .map(|row| row["IsOwned"] == true)
-                .unwrap_or_else(|| {
-                    inventory_has_asset(lua, ctx, &player_id, uid, asset_id, false)
-                        || bool_attribute_override(
-                            ctx, id, &format!("Asset_{uid}_{asset_id}"), &format!("Asset_{asset_id}"),
-                        ).unwrap_or(false)
-                });
-            out.push_back(Value::Boolean(owned));
-        }
-        "PlayerOwnsBundle" | "PlayerOwnsBundleAsync" => {
-            if values.len() != 2 {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "{method} expects (player, bundleId)"
-                )));
-            }
-            let player_id = live_player_arg(ctx, values.first(), method)?;
-            let bundle_id = nonnegative_i64_arg(values.get(1), method, "bundleId")?;
-            let uid = player_user_id(ctx, &player_id);
-            let owned = ownership_record(lua, ctx, "bundleOwnership", uid, bundle_id)
-                .map(|row| row["IsOwned"] == true)
-                .or_else(|| bool_attribute_override(
-                    ctx, id, &format!("Bundle_{uid}_{bundle_id}"), &format!("Bundle_{bundle_id}"),
-                ))
-                .unwrap_or(false);
-            out.push_back(Value::Boolean(owned));
-        }
         "GetDeveloperProductsAsync" => {
             if !values.is_empty() {
                 return Err(mlua::Error::RuntimeError(
@@ -9447,11 +9448,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_method(ctx, "DataModel", "GetJobsInfo", dm_get_jobs_info);
     world::register_class_keyed_getter(ctx, "GamePassService", "PlayerHasPass", legacy_pass_method);
     for (name, method) in [
-        ("PlayerOwnsAsset", mps_player_owns_asset as world::Method),
-        ("PlayerOwnsAssetAsync", mps_player_owns_asset_async),
-        ("PlayerOwnsBundle", mps_player_owns_bundle),
-        ("PlayerOwnsBundleAsync", mps_player_owns_bundle_async),
-        ("GetDeveloperProductsAsync", mps_get_dev_products),
+        ("GetDeveloperProductsAsync", mps_get_dev_products as world::Method),
         ("PromptPurchase", mps_prompt_purchase),
         ("PromptGamePassPurchase", mps_prompt_gamepass_purchase),
         ("PromptProductPurchase", mps_prompt_product_purchase),

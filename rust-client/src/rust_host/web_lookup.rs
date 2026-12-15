@@ -52,6 +52,7 @@ pub(crate) enum Request {
     GroupInfo(i64),
     BadgeInfo(i64),
     GamePass(i64, i64),
+    ItemOwnership(i64, &'static str, i64),
     BadgeAwards(u64, i64, Vec<i64>),
     Friends(i64),
     FriendIds(i64),
@@ -70,7 +71,7 @@ impl Request {
             Request::GroupRoles(_) => "https://groups.roblox.com/v2/users",
             Request::GroupInfo(_) => "https://groups.roblox.com/v1/groups",
             Request::BadgeInfo(_) => "https://badges.roblox.com/v1/badges",
-            Request::GamePass(..) => "https://inventory.roblox.com/v1/users",
+            Request::GamePass(..) | Request::ItemOwnership(..) => "https://inventory.roblox.com/v1/users",
             Request::BadgeAwards(..) => "host:badge-awards",
             Request::Friends(_) | Request::FriendIds(_) => "host:friends",
         }
@@ -95,7 +96,7 @@ impl Fetch for Https {
             return Err("refusing a request outside roblox.com".into());
         }
         let result = match request {
-            Request::GamePass(..) => return Err("unexpanded lookup".into()),
+            Request::GamePass(..) | Request::ItemOwnership(..) => return Err("unexpanded lookup".into()),
             Request::FriendIds(_) | Request::Friends(_) | Request::Users(_) | Request::GroupRoles(_) | Request::GroupInfo(_) | Request::BadgeInfo(_) | Request::BadgeAwards(..) | Request::Thumbnail(..) =>
                 return Err("unexpanded lookup".into()),
             Request::Get(url) => self.0.get(url).set("Accept", "application/json").call(),
@@ -160,6 +161,12 @@ fn fetch_awards(reader: &dyn super::client_data::BadgeAwardReader, user: i64, id
 }
 
 fn fetch_request(fetch: &dyn Fetch, request: &Request) -> Result<Json, String> {
+    if let Request::ItemOwnership(user, kind, item) = request {
+        let reply = fetch.fetch(&Request::Get(format!(
+            "{}/{user}/items/{kind}/{item}/is-owned", request.url()
+        )))?;
+        return reply.as_bool().map(Json::Bool).ok_or_else(|| "Invalid ownership response".into());
+    }
     if let Request::GamePass(user, pass) = request {
         let response = fetch.fetch(&Request::Get(format!(
             "{}/{user}/items/GamePass/{pass}", request.url()
@@ -261,6 +268,8 @@ fn lookup_revision(ctx: &WorldRef, name: &str) -> LookupRevision {
         "GetUserInfosByUserIdsAsync" | "GetFriendsAsync"
         | "IsFriendsWith" | "IsFriendsWithAsync" | "isFriendsWith" | "IsBestFriendsWith"
         | "GetFriendsInServerAsync"
+        | "GetPassOwnershipAsync" | "PlayerOwnsAsset" | "PlayerOwnsAssetAsync"
+        | "PlayerOwnsBundle" | "PlayerOwnsBundleAsync"
         | "IsInGroup" | "IsInGroupAsync" | "GetRankInGroup" | "GetRankInGroupAsync"
         | "GetRoleInGroup" | "GetRoleInGroupAsync" => w.nodes.roster_epoch,
         _ => 0,
@@ -1420,6 +1429,10 @@ pub(super) use catalog_queries::search_rows;
 mod store_queries;
 
 const METHODS: &[(&str, &str, Starter)] = &[
+    ("MarketplaceService", "PlayerOwnsAsset", |l,c,s,a| super::services::item_ownership(l,c,s,a,"PlayerOwnsAsset")),
+    ("MarketplaceService", "PlayerOwnsAssetAsync", |l,c,s,a| super::services::item_ownership(l,c,s,a,"PlayerOwnsAssetAsync")),
+    ("MarketplaceService", "PlayerOwnsBundle", |l,c,s,a| super::services::item_ownership(l,c,s,a,"PlayerOwnsBundle")),
+    ("MarketplaceService", "PlayerOwnsBundleAsync", |l,c,s,a| super::services::item_ownership(l,c,s,a,"PlayerOwnsBundleAsync")),
     ("MarketplaceService", "UserOwnsGamePassAsync", |l,c,s,a| super::services::pass_ownership(l,c,s,a,false)),
     ("MarketplaceService", "GetPassOwnershipAsync", |l,c,s,a| super::services::pass_ownership(l,c,s,a,true)),
     ("MarketplaceService", "GetProductInfo", |l,c,_,a| super::services::product_info::start(l,c,"GetProductInfo",a)),

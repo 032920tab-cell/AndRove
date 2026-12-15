@@ -1078,6 +1078,59 @@ fn replaced_badge_reader_cannot_supply_late_ownership() -> Result<()> {
 }
 
 #[test]
+fn item_ownership_separates_kinds_and_rejects_stale_players() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, pending_count, Fetch, Request};
+    use std::sync::{Arc, Mutex};
+    struct Canned(Mutex<()>);
+    impl Fetch for Canned {
+        fn fetch(&self, req: &Request) -> std::result::Result<serde_json::Value, String> {
+            match req.url() {
+                "https://inventory.roblox.com/v1/users/19/items/Asset/9/is-owned" => Ok(json!(true)),
+                "https://inventory.roblox.com/v1/users/19/items/Bundle/9/is-owned" => Ok(json!(false)),
+                "https://inventory.roblox.com/v1/users/19/items/Bundle/10/is-owned" => Ok(json!({"owned":true})),
+                "https://inventory.roblox.com/v1/users/19/items/Asset/11/is-owned" => {
+                    let _guard = self.0.lock().unwrap();
+                    Ok(json!(true))
+                }
+                _ => Err("unexpected lookup".into()),
+            }
+        }
+    }
+    let (lua, w) = setup()?;
+    world::set_engine_property(&w, "player", "UserId", json!(19), None)?;
+    let s = scheduler_for(&lua)?;
+    let fetch = Arc::new(Canned(Mutex::new(())));
+    let guard = fetch.0.lock().unwrap();
+    set_fetch(&lua,fetch.clone());
+    lua.load(r#"
+        m=game:GetService("MarketplaceService")
+        p=game.Players.LocalPlayer
+        task.spawn(function()
+            assert(m:PlayerOwnsAsset(p,9) and m:PlayerOwnsAssetAsync(p,9))
+            assert(not m:PlayerOwnsBundleAsync(p,9))
+            assert(not pcall(m.PlayerOwnsBundle,m,p,10))
+            waiting=true
+            success=pcall(m.PlayerOwnsAssetAsync,m,p,11)
+        end)
+    "#).exec()?;
+    for _ in 0..200 {
+        tick(&lua,&s);
+        if lua.load("return waiting==true").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(pending_count(&lua),1);
+    world::set_engine_property(&w, "player", "UserId", json!(20), None)?;
+    for _ in 0..4 { tick(&lua,&s); }
+    lua.load("assert(success==false)").exec()?;
+    drop(guard);
+    w.borrow_mut().snapshot["client_api"] = json!({
+        "inventoryAccess":true,"inventory":{"data":[8],"nextPageCursor":"missing"}
+    });
+    lua.load("assert(m:PlayerOwnsAsset(p,8) and not m:PlayerOwnsAssetAsync(p,9))").exec()?;
+    Ok(())
+}
+
+#[test]
 fn game_pass_rechecks_absence_and_prefers_host_denials_over_cached_results() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
