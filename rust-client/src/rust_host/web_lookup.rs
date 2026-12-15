@@ -28,9 +28,13 @@ pub(crate) struct SessionFriends {
 
 impl SessionFriends {
     pub(super) fn contains(&self, target: i64) -> Option<bool> {
+        self.with_recent(|ids| ids.binary_search(&target).is_ok())
+    }
+
+    pub(super) fn with_recent<T>(&self, read: impl FnOnce(&[i64]) -> T) -> Option<T> {
         let cache = self.recent.lock().ok()?;
         let (when, ids) = cache.as_ref()?;
-        (when.elapsed() < Duration::from_secs(30)).then(|| ids.binary_search(&target).is_ok())
+        (when.elapsed() < Duration::from_secs(30)).then(|| read(ids))
     }
 }
 
@@ -229,6 +233,7 @@ fn lookup_revision(ctx: &WorldRef, name: &str) -> LookupRevision {
     let roster = match name {
         "GetUserInfosByUserIdsAsync" | "GetFriendsAsync"
         | "IsFriendsWith" | "IsFriendsWithAsync" | "isFriendsWith" | "IsBestFriendsWith"
+        | "GetFriendsInServerAsync"
         | "IsInGroup" | "IsInGroupAsync" | "GetRankInGroup" | "GetRankInGroupAsync"
         | "GetRoleInGroup" | "GetRoleInGroupAsync" => w.nodes.roster_epoch,
         _ => 0,
@@ -633,6 +638,10 @@ const DRIVER: &str = r#"
 "#;
 
 type Starter = fn(&Lua, &WorldRef, &str, MultiValue) -> mlua::Result<Start>;
+
+pub(super) fn server_friends(lua: &Lua, ctx: &WorldRef) -> mlua::Result<Function> {
+    driver(lua, ctx, "Player", "GetFriendsInServerAsync", super::services::server_friends)
+}
 
 /// The Lua function a script gets for `receiver:Method`: one per method,
 /// created on first use.

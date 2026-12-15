@@ -3126,7 +3126,7 @@ mod tests {
         }
         let (session, log) = crate::allocation::scripted_web_session(vec![
             (403, None, "{}".into()),
-            (200, None, json!({"PageItems":[{"id":31}]}).to_string()),
+            (200, None, json!({"PageItems":[{"id":31},{"id":32}]}).to_string()),
             (200, None, json!({"PageItems":[{"id":11,"presence":"hidden"}],"NextCursor":"a+/=&b"}).to_string()),
             (200, None, json!({"PageItems":[{"id":7}],"NextCursor":null}).to_string()),
             (403, None, "{}".into()),
@@ -3141,7 +3141,10 @@ mod tests {
                 {"id":"game","class_name":"DataModel","name":"game"},
                 {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
                 {"id":"players","class_name":"Players","name":"Players","parent":"game"},
-                {"id":"p","class_name":"Player","name":"Tester","parent":"players","properties":{"UserId":19}}
+                {"id":"p","class_name":"Player","name":"Tester","parent":"players","properties":{"UserId":19}},
+                {"id":"stay","class_name":"Player","name":"Stay","parent":"players","properties":{"UserId":31}},
+                {"id":"leave","class_name":"Player","name":"Leave","parent":"players","properties":{"UserId":32}},
+                {"id":"next","class_name":"Player","name":"Next","parent":"players","properties":{"UserId":11,"DisplayName":"Sky"}}
             ]
         }), None).unwrap();
         vm.with_host_world(|lua, _| { set_fetch(lua, Arc::new(Profiles)); Ok(()) }).unwrap().unwrap();
@@ -3153,10 +3156,18 @@ mod tests {
             assert(not me:IsFriendsWithAsync(User.fromId(31)))
             assert(not me:IsFriendsWithAsync(19))
             assert(not pcall(me.IsFriendsWithAsync,me,31))
+            task.defer(function() p.Leave:Destroy() end)
+            local current=me:GetFriendsInServerAsync()
+            assert(#current==1 and current[1]==p.Stay, "unexpected roster size: "..#current)
+            assert(me:GetFriendsOnlineAsync(1)[1].VisitorId==31)
+            assert(me:GetFriendsInUniverseAsync()[1].VisitorId==31)
+            assert(me:GetFriendsWhoPlayedAsync()[1]==31)
             assert(me:IsFriendsWithAsync(31) and me:IsFriendsWith(31))
             assert(not me:IsFriendsWithAsync(11))
             local rows=p:GetFriendsAsync(19):GetCurrentPage()
             assert(not me:IsFriendsWithAsync(31))
+            local updated=me:GetFriendsInServerAsync()
+            assert(#updated==1 and updated[1]==p.Next)
             assert(rows[1].presence==nil and rows[1].DisplayName=="Sky")
             assert(p.LocalPlayer:IsFriendsWithAsync(11) and p.LocalPlayer:IsFriendsWith(7))
             assert(not p.LocalPlayer:IsFriendsWithAsync(20))

@@ -1908,21 +1908,25 @@ pub(super) fn notify_social(lua: &Lua, ctx: &WorldRef, before: Vec<SocialWatch>)
 
 // Intersect one host traversal with the roster, not one traversal per player.
 // Only stop early if the first requested roster slots are all confirmed.
-pub(super) fn server_friends(lua: &Lua, ctx: &WorldRef) -> mlua::Result<mlua::Function> {
-    let weak = Rc::downgrade(ctx);
-    lua.create_function(move |lua, (owner, players, seen, limit): (Value, Value, Option<mlua::Table>, Option<usize>)| {
-        let ctx = weak.upgrade().ok_or_else(|| mlua::Error::runtime("World released"))?;
-        let instance = |v: &Value| world::instance_id_in(v, &ctx)
-            .ok_or_else(|| mlua::Error::runtime("Expected Player"));
-        let player = instance(&owner)?;
-        let uid = player_user_id(&ctx, &player);
+pub(super) fn server_friends(lua: &Lua, ctx: &WorldRef, player: &str, args: MultiValue) -> mlua::Result<super::web_lookup::Start> {
+    use super::web_lookup::{Request, SessionFriends, Start};
+    use mlua::FromLuaMulti;
+    let (players, seen, limit): (Value, Option<mlua::Table>, Option<usize>) =
+        FromLuaMulti::from_lua_multi(args, lua)?;
+    let players = world::instance_id_in(&players, ctx)
+        .ok_or_else(|| mlua::Error::runtime("Expected Players"))?;
+    let uid = player_user_id(ctx, player);
+    let player = player.to_owned();
+    let read = move |lua: &Lua, ctx: &WorldRef| -> mlua::Result<Option<MultiValue>> {
+        let local = live_local_player(&ctx.borrow()) == Some(player.as_str())
+            && service_pages::session_owner(lua, ctx, uid);
         let mut roster = Vec::new();
         let mut matched = HashMap::new();
-        for item in world::children(&ctx, &instance(&players)?) {
+        for item in world::children(ctx, &players) {
             if item == player || ctx.borrow().nodes.class_name(&item) != Some("Player") {
                 continue;
             }
-            let id = player_user_id(&ctx, &item);
+            let id = player_user_id(ctx, &item);
             if let Some(seen) = &seen {
                 if seen.raw_get::<bool>(id)? { continue; }
             }
@@ -1932,20 +1936,43 @@ pub(super) fn server_friends(lua: &Lua, ctx: &WorldRef) -> mlua::Result<mlua::Fu
         }
         let out = lua.create_table()?;
         let limit = limit.unwrap_or(roster.len()).min(roster.len());
-        if limit == 0 { return Ok(out); }
+        let done = || Some(MultiValue::from_vec(vec![Value::Table(out.clone())]));
+        if limit == 0 { return Ok(done()); }
         let mut prefix = 0;
-        visit_friend_ids(lua, &ctx, &player, uid, |id| {
+        let known = visit_friend_ids(lua, ctx, &player, uid, |id| {
             if let Some(hit) = matched.get_mut(&id) {
                 *hit = true;
                 while prefix < limit && matched[&roster[prefix].0] { prefix += 1; }
             }
             prefix < limit
         })?;
-        for (_, item) in roster.into_iter().filter(|(id, _)| matched[id]).take(limit) {
-            out.raw_push(world::instance(lua, &ctx, &item)?)?;
+        if !known && local {
+            let cached = lua.app_data_ref::<SessionFriends>().and_then(|source| source.with_recent(|ids| {
+                for (id, hit) in &mut matched {
+                    *hit = ids.binary_search(id).is_ok();
+                }
+            }));
+            if cached.is_none() { return Ok(None); }
         }
-        Ok(out)
-    })
+        for (_, item) in roster.into_iter().filter(|(id, _)| matched[id]).take(limit) {
+            out.raw_push(world::instance(lua, ctx, &item)?)?;
+        }
+        Ok(done())
+    };
+    if let Some(rows) = read(lua, ctx)? { return Ok(Start::Ready(rows)); }
+    let weak = Rc::downgrade(ctx);
+    let owner = local_player_id(ctx);
+    Ok(Start::Fetch(Request::FriendIds(uid), Rc::new(move |lua, reply| {
+        let ctx = weak.upgrade().ok_or_else(|| mlua::Error::runtime("World released"))?;
+        if local_player_id(&ctx) != owner || !service_pages::session_owner(lua, &ctx, uid) {
+            return Err(mlua::Error::runtime("Local player changed during friend lookup"));
+        }
+        // Rebuild the roster after yielding; joins and departures can happen
+        // while the lookup worker is still reading the friend list.
+        if let Some(rows) = read(lua, &ctx)? { return Ok(rows); }
+        reply?;
+        Err(mlua::Error::runtime("Friend list unavailable"))
+    })))
 }
 
 fn player_group_info(

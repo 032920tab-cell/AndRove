@@ -517,6 +517,17 @@ pub(super) fn install(ctx: &WorldRef) {
             ),
         ],
     );
+    // These methods can wait for session friend IDs. Calling them through
+    // local_methods would put a non-yieldable Rust frame under the lookup.
+    for name in [
+        "GetFriendsInServerAsync", "GetFriendsInUniverseAsync", "GetFriendsOnlineAsync",
+        "GetFriendsOnline", "GetFriendsWhoPlayedAsync",
+    ] {
+        world::register_class_keyed_getter(ctx, "Player", name, |lua, ctx, _, key| {
+            yielding(lua, ctx, "Player", key,
+                library(lua, ctx, "Rove.SessionViews", include_str!("session_views.luau"))?)
+        });
+    }
     local_methods(
         ctx,
         "Rove.SessionViews",
@@ -525,11 +536,6 @@ pub(super) fn install(ctx: &WorldRef) {
             (
                 "Player",
                 &[
-                    "GetFriendsInServerAsync",
-                    "GetFriendsInUniverseAsync",
-                    "GetFriendsOnlineAsync",
-                    "GetFriendsOnline",
-                    "GetFriendsWhoPlayedAsync",
                     "GetJoinData",
                     "AddReplicationFocus",
                     "RemoveReplicationFocus",
@@ -892,7 +898,7 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
         } else if slot == "Rove.AvatarRules" {
             Some(super::avatar_collision::binding(lua,ctx)?)
         } else if slot == "Rove.SessionViews" {
-            Some(super::services::server_friends(lua, ctx)?)
+            Some(super::web_lookup::server_friends(lua, ctx)?)
         } else {
             None
         },
