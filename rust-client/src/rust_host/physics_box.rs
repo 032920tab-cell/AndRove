@@ -255,8 +255,8 @@ fn clipped_face(reference: &BoxPose, k: usize, incident: &BoxPose, outward: V) -
 }
 
 pub(super) fn floor_points(
-    body: &SimulatedAssembly, member: &geometry::PosedPrimitive,
-    tile: &geometry::PosedPrimitive, points: &mut Vec<V>,
+    center: V, member: &geometry::PosedPrimitive,
+    tile: &geometry::PosedPrimitive, mut visit: impl FnMut(V),
 ) -> bool {
     let floor = BoxPose::from_frame(tile.position, tile.rotation, scale3(tile.size, 0.5));
     if !floor.axes.iter().any(|a| a[1].abs() > 1. - 1e-12) { return false; }
@@ -267,10 +267,10 @@ pub(super) fn floor_points(
     let outward = scale3(base.axes[k], -base.axes[k][1].signum());
     let (origin, poly, count) = clipped_face(&base, k, &floor, outward);
     if count < 3 { return false; }
-    let offset = sub3(origin, body.center());
+    let offset = sub3(origin, center);
     for &p in &poly[..count] {
         let [x, _, z] = add3(p, offset);
-        points.push([x, 0., z]);
+        visit([x, 0., z]);
     }
     true
 }

@@ -187,6 +187,55 @@ fn tilted_ballast_couples_rebound_roll_to_yaw() {
 }
 
 #[test]
+fn rotating_overhang_cannot_push_off_empty_space() {
+    run(r#"
+        for _,sign in {-1,1} do
+            local floor,cube=body(0),body(0)
+            floor.Anchored,floor.CanCollide=true,true
+            floor.Position=v(sign*1.5,48,0)
+            cube.CanCollide=true
+            -- Only the ascending half of the face overlaps the ledge.
+            cube.AssemblyLinearVelocity=v(0,1,0)
+            cube.AssemblyAngularVelocity=v(0,0,sign*12)
+            step()
+            near(cube.AssemblyLinearVelocity,v(0,1,0),"free lift")
+            near(cube.AssemblyAngularVelocity,v(0,0,sign*12),"free spin")
+            near(cube.Position,v(0,50+1/60,0),"free flight")
+            cube:Destroy()
+            floor:Destroy()
+        end
+    "#)
+}
+
+#[test]
+fn descending_edge_rebounds_even_when_the_center_is_rising() {
+    run(r#"
+        for _,speed in {0,2} do
+            for _,rate in {-12,12} do
+                local floor,cube=body(0),body(0)
+                floor.Anchored,floor.CanCollide=true,true
+                floor.Size=v(8,2,8)
+                floor.Position=v(0,48,0)
+                cube.CanCollide=true
+                for _,part in {floor,cube} do
+                    part.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                end
+                cube.AssemblyLinearVelocity=v(0,speed,0)
+                cube.AssemblyAngularVelocity=v(0,0,rate)
+                step()
+                -- Only the descending edge loads. Its unit lever arm
+                -- and I/m=2/3 give a normal velocity gain of 2.5.
+                local kick=1.5*(math.abs(rate)-speed)/2.5
+                near(cube.AssemblyLinearVelocity,v(0,speed+kick,0),"edge lift")
+                near(cube.AssemblyAngularVelocity,v(0,0,rate-math.sign(rate)*1.5*kick),"edge spin")
+                cube:Destroy()
+                floor:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
 fn flat_impact_reverses_incoming_tilt_relative_to_floor() {
     run(r#"
         for _,rate in {-3,3} do

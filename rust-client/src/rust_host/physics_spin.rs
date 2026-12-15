@@ -403,7 +403,7 @@ fn sensor_crosses(a: Flight, b: Flight, dt: f64) -> bool {
             )
             .unwrap_or(false);
     }
-    matches!(cast(a, b, dt), Ok(Some(_)))
+    matches!(cast(a, b, dt, false), Ok(Some(_)))
 }
 
 impl Flight {
@@ -472,7 +472,7 @@ impl Flight {
     }
 }
 
-fn cast(a: Flight, b: Flight, limit: f64) -> Result<Option<(f64, summaries::Face)>, ()> {
+fn cast(a: Flight, b: Flight, limit: f64, check_edges: bool) -> Result<Option<(f64, summaries::Face)>, ()> {
     let bound = a.speed_bound() + b.speed_bound() + len3(sub3(a.linear, b.linear));
     if bound < 1e-10 {
         return Ok(None);
@@ -492,6 +492,17 @@ fn cast(a: Flight, b: Flight, limit: f64) -> Result<Option<(f64, summaries::Face
                     b.velocity(time, face.point, wb),
                 );
                 if dot3(relative, face.normal) >= -1e-9 {
+                    // A flat box can rotate into a fixed floor even as
+                    // its centroid rises. Test only the clipped footprint.
+                    if check_edges && p.shape == 1 && q.shape == 1 && face.area > 0.
+                        && face.normal[1] > 1. - 1e-12 && (wa[0] != 0. || wa[2] != 0.)
+                    {
+                        let mut closing = false;
+                        box_contact::floor_points(a.pivot(time), &p, &q, |arm| {
+                            closing |= a.linear[1] + cross3(wa, arm)[1] < -1e-8;
+                        });
+                        if closing { return Ok(Some((time, face))); }
+                    }
                     // A rebounding tip can be moving away while the opposite
                     // tip swings into the same wall later in this interval.
                     // Step outside contact tolerance, then resume the cast.
@@ -547,7 +558,7 @@ pub(super) fn members(
         right.angular = [0.; 3];
         right.tumble = None;
     }
-    cast(left, right, limit).ok().flatten()
+    cast(left, right, limit, false).ok().flatten()
 }
 
 pub(super) struct Wall {
@@ -832,7 +843,11 @@ pub(super) fn wall(
                 if let Some((_, mesh)) = body.local_geometry(ctx, id) {
                     cast_mesh(flight, mesh, limit, Some(fixed), None)?
                 } else {
-                    cast(flight, fixed, limit)?
+                    // A support impulse can itself start a pivot. Don't
+                    // count that pivot as a second landing on the same tile.
+                    let supported = body.grounded && (body.floor_index == Some(collider)
+                        || body.other_supports.as_ref().is_some_and(|ids| ids.contains(&col.id)));
+                    cast(flight, fixed, limit, !supported)?
                 }
             };
             if let Some((time, face)) = impact {

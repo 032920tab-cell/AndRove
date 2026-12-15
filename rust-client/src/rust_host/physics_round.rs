@@ -1775,7 +1775,9 @@ pub(super) fn box_support(
         friction = Some(mu);
         height = h;
         let start = points.len();
-        if !box_contact::floor_points(body, &piece, &tile, &mut points) { return None; }
+        if !box_contact::floor_points(body.center(), &piece, &tile, |p| points.push(p)) {
+            return None;
+        }
         if start == 0 { support_frame = piece.rotation; }
         if targeted || !contacts.is_empty() {
             let origin = sub3(body.center(), [0., h, 0.]);
@@ -1923,7 +1925,7 @@ fn vertex_ledge(
                 angular = add3(angular, scale3(*axis, amount));
             }
         }
-        if largest < 1e-18 * load * load { break; }
+        if largest <= 1e-18 * load * load { break; }
     }
     body.lin_vel = linear;
     body.ang_vel = angular;
@@ -1981,7 +1983,7 @@ pub(super) fn vertical_box_support(
     surfaces: &[SurfaceProps], first: Patch, ties: &[Patch],
 ) -> Option<Support> {
     let vy = body.lin_vel[1];
-    if vy >= 0.
+    if (vy >= 0. && body.ang_vel[0] == 0. && body.ang_vel[2] == 0.)
         || first.2.area <= 0. || first.2.normal[1] < 1. - 1e-12
     { return None; }
     let resolved = if body.compound() {
