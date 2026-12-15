@@ -714,8 +714,10 @@ fn group_starter(lua: &Lua, ctx: &WorldRef, player: &str, args: MultiValue, meth
                 return Ok(values(vec![pick(lua, known)?]));
             }
             let json = json?;
+            super::client_data::check_group_owner(json, user)?;
             let mut found = Membership::default();
             for row in json["data"].as_array().into_iter().flatten() {
+                super::client_data::check_membership(row, user)?;
                 if !found.needs_more(row, group, membership_only) {
                     break;
                 }

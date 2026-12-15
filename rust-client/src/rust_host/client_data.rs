@@ -367,15 +367,39 @@ pub(super) fn keyed_record(
     supplied.or_else(|| lookup(lua, topic, Some(key), None))
 }
 
+pub(super) fn check_group_owner(record: &Value, user: i64) -> mlua::Result<()> {
+    if ["UserId", "userId"].iter().any(|key|
+        record.get(*key).is_some_and(|id| id.as_i64() != Some(user))
+    ) {
+        return Err(mlua::Error::runtime("Unexpected group membership owner"));
+    }
+    Ok(())
+}
+
+pub(super) fn check_membership(row: &Value, user: i64) -> mlua::Result<()> {
+    check_group_owner(row, user)?;
+    let group = &row["group"];
+    let id = group["id"].as_i64();
+    for alias in [group.get("Id"), row.get("groupId"), row.get("GroupId")].into_iter().flatten() {
+        if id.is_none() || alias.as_i64() != id {
+            return Err(mlua::Error::runtime("Conflicting membership group IDs"));
+        }
+    }
+    Ok(())
+}
+
 /// Return false only when no local source exists. An incomplete local
 /// listing cannot establish non-membership or authorize a web fallback.
 pub(super) fn visit_groups(
     lua: &Lua,
     ctx: &world::WorldRef,
     user: i64,
-    visit: impl FnMut(&Value) -> mlua::Result<bool>,
+    mut visit: impl FnMut(&Value) -> mlua::Result<bool>,
 ) -> mlua::Result<bool> {
-    visit_list(lua, ctx, user, "groupRoles", visit)
+    visit_list(lua, ctx, user, "groupRoles", |row| {
+        check_membership(row, user)?;
+        visit(row)
+    })
 }
 
 pub(super) fn visit_list(

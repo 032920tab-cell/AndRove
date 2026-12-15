@@ -654,6 +654,40 @@ fn cancelled_profile_queries_release_capacity_without_cancelling_shared_fetch() 
 }
 
 #[test]
+fn public_membership_checks_validate_owner_on_both_page_and_row() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    struct Mixed(serde_json::Value);
+    impl Fetch for Mixed {
+        fn fetch(&self, _: &Request) -> std::result::Result<serde_json::Value, String> {
+            Ok(self.0.clone())
+        }
+    }
+    for page in [
+        json!({"userId":8,"data":[{"group":{"id":21}}]}),
+        json!({"userId":4,"data":[{"userId":8,"group":{"id":21}}]}),
+        json!({"data":[{"groupId":22,"group":{"id":21}}]}),
+    ] {
+        let (lua,w) = setup()?;
+        let s = scheduler_for(&lua)?;
+        world::set_engine_property(&w, "player", "UserId", json!(4), None)?;
+        set_fetch(&lua,std::sync::Arc::new(Mixed(page)));
+        lua.load(r#"
+            local p=game.Players.LocalPlayer
+            local g=game:GetService("GroupService")
+            task.spawn(function() membership=pcall(p.IsInGroupAsync,p,21) end)
+            task.spawn(function() roles=pcall(g.GetRolesInGroupAsync,g,4,21) end)
+        "#).exec()?;
+        for _ in 0..200 {
+            tick(&lua,&s);
+            if lua.load("return membership~=nil and roles~=nil").eval::<bool>()? { break; }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        lua.load("assert(membership==false and roles==false)").exec()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn group_override_finishes_one_waiter_and_preserves_the_shared_request() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};

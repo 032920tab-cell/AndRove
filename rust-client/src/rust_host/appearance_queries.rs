@@ -170,8 +170,10 @@ pub(super) fn roles(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Res
         },
         || Ok(group_roles_request(user)),
         Rc::new(move |lua, json| {
+            crate::rust_host::client_data::check_group_owner(json, user)?;
             let mut list = RoleList::new(lua)?;
             for row in json["data"].as_array().into_iter().flatten() {
+                crate::rust_host::client_data::check_membership(row, user)?;
                 list.visit(lua, group, row)?;
             }
             list.finish(lua)

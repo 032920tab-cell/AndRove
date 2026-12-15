@@ -1958,6 +1958,30 @@ fn session_groups_are_local_fallbacks_not_other_players_roles() {
 }
 
 #[test]
+fn group_membership_rejects_conflicting_identity_fields_inside_a_valid_page() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    for invalid in [
+        json!({"userId":4,"UserId":9,"group":{"id":21}}),
+        json!({"userId":9,"group":{"id":21}}),
+        json!({"groupId":22,"group":{"id":21}}),
+        json!({"group":{"id":21,"Id":22}}),
+    ] {
+        vm.patch_client_data(json!({
+            "groupRoles":{"4":{"userId":4,"data":[],"nextPageCursor":"more"}},
+            "groupRolePages":{"4":{"more":{"userId":4,"data":[invalid]}}}
+        })).unwrap();
+        run(&mut vm,r#"
+            local p=game.Players.LocalPlayer
+            local g=game:GetService("GroupService")
+            assert(not pcall(p.IsInGroupAsync,p,21))
+            assert(not pcall(p.GetRankInGroupAsync,p,21))
+            assert(not pcall(g.GetGroupsAsync,g,4))
+            assert(not pcall(g.GetRolesInGroupAsync,g,4,21))
+        "#);
+    }
+}
+
+#[test]
 fn group_role_visibility_is_consistent_across_summaries_and_pages() {
     let mut initial = snapshot();
     initial["client_api"]["groupRoles"]=json!({"4":{"data":[
