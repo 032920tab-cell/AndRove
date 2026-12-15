@@ -7090,11 +7090,11 @@ fn workspace_is_live(ctx: &WorldRef, id: &str) -> bool {
     world.nodes.class_name(id) == Some("Workspace") && world.nodes.is_live(id)
 }
 
-/// Stats.InstanceCount and Stats.PrimitivesCount from the world this client holds.
+/// Instance and physics counts from the world this client holds.
 /// Roblox (checked on a server): InstanceCount counts the instances in memory (4844 in
 /// a baseplate place) and PrimitivesCount the parts in the Workspace (3 there:
 /// Baseplate, SpawnLocation and Terrain); a constant 0 never happens in a game.
-fn stats_count_getter(_lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
+fn stats_count_getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
     let world = ctx.borrow();
     if world.nodes.class_name(id) != Some("Stats") {
         return Ok(None);
@@ -7104,36 +7104,21 @@ fn stats_count_getter(_lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::
             .nodes
             .matching_class_ids(|_| true)
             .filter(|node| world.nodes.is_live(node))
-            .count(),
-        "PrimitivesCount" => {
-            let Some(workspace) = world.services.get("Workspace").cloned() else {
+            .count() as i64,
+        "PrimitivesCount" | "MovingPrimitivesCount" | "ContactsCount" => {
+            use super::frame_phases::local_physics;
+            let Some(workspace) = world.services.get("Workspace") else {
                 return Ok(Some(Value::Integer(0)));
             };
-            world
-                .nodes
-                .matching_class_ids(|cls| crate::engine_classes::static_class_is_a(cls, "BasePart"))
-                .filter(|part| world.nodes.is_live(part) && is_live_descendant_of(&world, part, &workspace))
-                .count()
+            match key {
+                "ContactsCount" => local_physics::contact_count(lua, ctx, workspace),
+                "MovingPrimitivesCount" => local_physics::moving_part_count(lua, ctx, workspace),
+                _ => local_physics::primitive_count(lua, ctx, workspace),
+            }
         }
         _ => return Ok(None),
     };
-    Ok(Some(Value::Integer(count as i64)))
-}
-
-fn is_live_descendant_of(world: &world::World, node_id: &str, ancestor_id: &str) -> bool {
-    let mut current = world.nodes.live_parent(node_id);
-    let mut hops = 0usize;
-    while let Some(pid) = current {
-        if pid == ancestor_id {
-            return true;
-        }
-        hops += 1;
-        if hops > 128 {
-            return false;
-        }
-        current = world.nodes.live_parent(&pid);
-    }
-    false
+    Ok(Some(Value::Integer(count)))
 }
 
 // The configured cap is only a startup estimate. Once a frame completes,
@@ -9514,7 +9499,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         world::register_method(ctx, "StarterGui", name, method);
     }
     world::register_keyed_getter(ctx, "CoreGuiChangedSignal", starter_gui_signal_getter);
-    for key in ["InstanceCount", "PrimitivesCount"] {
+    for key in ["InstanceCount", "PrimitivesCount", "MovingPrimitivesCount", "ContactsCount"] {
         world::register_keyed_getter(ctx, key, stats_count_getter);
     }
     world::register_method(

@@ -5161,9 +5161,30 @@ pub(crate) fn relative_velocity(lua: &Lua, ctx: &world::WorldRef, id: &str) -> O
     Some(sub3(read_vec3_prop(ctx, &root, "AssemblyLinearVelocity")?, base))
 }
 
+pub(crate) fn primitive_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str) -> i64 {
+    let w = ctx.borrow();
+    if let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() {
+        if let Ok(st) = state.0.try_borrow() {
+            if let Some(scan) = st.scan.as_ref().filter(|s| s.root.as_ref() == workspace && s.current(&w)) {
+                return scan.parts.len() as i64;
+            }
+        }
+    }
+    w.nodes.matching_class_ids(|cls| crate::engine_classes::static_class_is_a(cls, "BasePart"))
+        .filter(|id| in_world_root(&w, id, workspace)).count() as i64
+}
+
 /// Count parts, not roots. A weld to an anchor immobilizes the entire
 /// component; likewise only the solver root has a sleep record.
 pub(crate) fn awake_part_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str) -> i64 {
+    active_part_count(lua, ctx, workspace, false)
+}
+
+pub(crate) fn moving_part_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str) -> i64 {
+    active_part_count(lua, ctx, workspace, true)
+}
+
+fn active_part_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str, moving_only: bool) -> i64 {
     let graph = joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid).ok();
     let w = ctx.borrow();
     let state = lua.app_data_ref::<LocalPhysicsRef>();
@@ -5172,6 +5193,11 @@ pub(crate) fn awake_part_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str
     let awake = |id: &str| {
         !state.as_ref().is_some_and(|st| st.sleeping.contains_key(id))
             && matches!(world::get_property_from_world(&w, id, "Anchored"), Ok(Json::Bool(false)))
+    };
+    // Snapshot velocities matter here even for parts we don't own locally.
+    let moving = |id: &str| {
+        ["AssemblyLinearVelocity", "AssemblyAngularVelocity"].iter().any(|key|
+            read_vec3_prop(ctx, id, key).is_some_and(non_zero_vec3))
     };
     // Reuse a validated solver scan without rebuilding or evicting another
     // WorldRoot's scene just to answer a read-only stats query.
@@ -5189,12 +5215,13 @@ pub(crate) fn awake_part_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str
         if let Some((key, graph)) = graph.as_ref().and_then(|g|
             g.incident.get_key_value(id).map(|(key, _)| (key.as_str(), g))) {
             if let Ok(parts) = graph.connected_ids(key, &mut covered) {
-                return if awake(id) && parts.iter().all(|p| member(p) && awake(p)) {
+                return if awake(id) && parts.iter().all(|p| member(p) && awake(p))
+                    && (!moving_only || moving(id) || parts.iter().any(|p| moving(p))) {
                     1 + parts.len() as i64
                 } else { 0 };
             }
         }
-        i64::from(awake(id))
+        i64::from(awake(id) && (!moving_only || moving(id)))
     };
     if let Some(scan) = scan {
         let mut terrain = scan.terrain.iter().copied().peekable();
@@ -5206,6 +5233,19 @@ pub(crate) fn awake_part_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str
             cls != "Terrain" && crate::engine_classes::static_class_is_a(cls, "BasePart")
         }).filter(|id| member(id)).map(component_count).sum()
     }
+}
+
+/// Each persistent pair is stored once. Contact callbacks can destroy or
+/// reparent either part before the next physics step refreshes the set.
+pub(crate) fn contact_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str) -> i64 {
+    let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return 0 };
+    let Ok(st) = state.0.try_borrow() else { return 0 };
+    let w = ctx.borrow();
+    if st.world_uid != w.uid { return 0; }
+    let Some(pairs) = st.active_touches.get(workspace) else { return 0 };
+    pairs.iter().filter(|(a, b)|
+        in_world_root(&w, a, workspace) && in_world_root(&w, b, workspace)
+    ).count() as i64
 }
 
 /// Snapshot of the most recent solver contacts for a live part. Validate
@@ -7182,6 +7222,55 @@ mod tests {
             p.AssemblyLinearVelocity=Vector3.new(24,-1,0)
             workspace:StepPhysics(1/240)
             assert((p.Position-Vector3.new(.1,12,0)).Magnitude<.001,tostring(p.Position))
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn stats_count_motion_and_live_workspace_contact_pairs() {
+        let (lua, _ctx, _sched) = setup_world(vec![json!({
+            "id":"remote","class_name":"Part","name":"Remote","parent":"ws","server_owned":true,
+            "properties":{"Anchored":false,"AssemblyLinearVelocity":{"$vector3":[8.,0.,0.]}}
+        })]);
+        lua.load(r#"
+            local stats = game:GetService("Stats")
+            assert(stats.MovingPrimitivesCount == 1, "missing snapshot motion")
+            workspace.Remote:Destroy()
+            workspace.Gravity = 0
+            local function box(parent,x)
+                local p = Instance.new("Part",parent)
+                p.Size = Vector3.one*2
+                p.Position = Vector3.new(x,20,0)
+                return p
+            end
+            local a,b = box(workspace,0), box(workspace,4)
+            local weld = Instance.new("WeldConstraint",a)
+            weld.Part0, weld.Part1 = a,b
+            assert(stats.MovingPrimitivesCount == 0, "still parts")
+            a.AssemblyAngularVelocity = Vector3.yAxis
+            assert(stats.MovingPrimitivesCount == 2, "rotating assembly")
+            a.AssemblyAngularVelocity = Vector3.zero
+            a.AssemblyLinearVelocity = Vector3.xAxis
+            assert(stats.MovingPrimitivesCount == 2, "moving assembly")
+            b.Anchored = true
+            assert(stats.MovingPrimitivesCount == 0, "anchored assembly")
+            local preview = Instance.new("WorldModel",workspace)
+            local x,y = box(preview,0),box(preview,0)
+            assert(stats.PrimitivesCount==3, "preview primitives")
+            x.CanCollide = false
+            y.Anchored = true
+            x.AssemblyLinearVelocity = Vector3.xAxis
+            preview:StepPhysics(.01,{x})
+            assert(#x:GetTouchingParts()==1 and stats.ContactsCount==0, "preview contacts")
+            assert(stats.MovingPrimitivesCount==0, "preview movement")
+            local sensor = box(workspace,2)
+            sensor.Size = Vector3.new(6,1,1)
+            sensor.CanCollide = false
+            workspace:StepPhysics(.01,{sensor})
+            assert(#sensor:GetTouchingParts()==2 and stats.ContactsCount==2, "two contacts")
+            assert(stats.PrimitivesCount==4, "workspace primitives")
+            sensor.Parent = preview
+            assert(stats.ContactsCount==0, "stale contacts")
+            assert(stats.PrimitivesCount==3, "stale primitives")
         "#).exec().unwrap();
     }
 
