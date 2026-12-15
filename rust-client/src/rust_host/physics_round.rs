@@ -1627,7 +1627,7 @@ pub(super) fn advance(
         let mut selected: Option<(usize, summaries::Face, f64)> = None;
         let mut struck = 0;
         let mut ties = Vec::new();
-        let mut paired_depth = 0.;
+        let mut depths = [0.; 2];
         for (ordinal, (member, touch, part, area)) in solids(body).enumerate() {
             let bounds = area.swept(path);
             let excluded = ignore.get(member);
@@ -1668,10 +1668,10 @@ pub(super) fn advance(
                 // just one tile's centroid tips a balanced crate at a seam.
                 if let Some((_, mut patch, previous_depth)) = selected {
                     if ball && !closer && (depth.max(previous_depth) <= margin
-                        || (d == 0. && best == 0. && ties.is_empty()))
+                        || (d == 0. && best == 0. && ties.len() < depths.len()))
                         && dot3(patch.normal, face.normal).abs() < 1. - 1e-6
                     {
-                        paired_depth = depth;
+                        if let Some(slot) = depths.get_mut(ties.len()) { *slot = depth; }
                         ties.push((ordinal, index, face));
                         best = best.min(d);
                         continue;
@@ -1720,12 +1720,17 @@ pub(super) fn advance(
         }
         body.pos = add3(body.pos, scale3(dir, best));
         let mut correction = scale3(n, depth);
-        if ball && best == 0. && ties.len() == 1 && depth.max(paired_depth) > 1e-7 {
-            let other = ties[0].2;
+        if ball && best == 0. && !ties.is_empty() && depth.max(depths[0]).max(depths[1]) > 1e-7 {
             let a = normalize3(n);
-            let b = normalize3(other.normal);
-            if let Some((u, v)) = paired_loads(dot3(a, b), depth, paired_depth) {
-                let shift = add3(scale3(a, u), scale3(b, v));
+            let b = normalize3(ties[0].2.normal);
+            let shift = match ties.len() {
+                1 => paired_loads(dot3(a, b), depth, depths[0])
+                    .map(|(u,v)| add3(scale3(a,u), scale3(b,v))),
+                2 => triple_loads([a,b,normalize3(ties[1].2.normal)], [depth,depths[0],depths[1]])
+                    .map(|(shift, _)| shift),
+                _ => None,
+            };
+            if let Some(shift) = shift {
                 // Near-opposed planes may intersect far outside the
                 // local track. Don't teleport across unchecked scenery.
                 if len3(shift) <= radius(body) { correction = shift; }
@@ -1822,6 +1827,42 @@ fn paired_loads(c: f64, da: f64, db: f64) -> Option<(f64, f64)> {
     })
 }
 
+// The minimum shift lies on either a pair of constraints (possibly
+// releasing one) or the intersection of all three planes. The same
+// projection applies to overlap depths and normal velocity deficits.
+fn triple_loads(n: [[f64; 3]; 3], d: [f64; 3]) -> Option<([f64; 3], [f64; 3])> {
+    for [i,j,k] in [[0,1,2], [1,2,0], [2,0,1]] {
+        let Some((u,v)) = paired_loads(dot3(n[i], n[j]), d[i], d[j]) else { continue };
+        let shift = add3(scale3(n[i], u), scale3(n[j], v));
+        if dot3(shift, n[k]) >= d[k] - 1e-10 {
+            let mut loads = [0.; 3];
+            loads[i] = u;
+            loads[j] = v;
+            return Some((shift, loads));
+        }
+    }
+    let dual = [cross3(n[1], n[2]), cross3(n[2], n[0]), cross3(n[0], n[1])];
+    let det = dot3(n[0], dual[0]);
+    if det.abs() < 1e-8 { return None; }
+    let shift = scale3(add3(add3(scale3(dual[0], d[0]), scale3(dual[1], d[1])),
+        scale3(dual[2], d[2])), 1. / det);
+    let loads = dual.map(|axis| dot3(axis, shift) / det);
+    loads.iter().all(|&load| load >= 0.).then_some((shift, loads))
+}
+
+#[test]
+fn three_plane_projection_releases_redundant_contacts_and_rejects_infeasible_gaps() {
+    let x = [1.,0.,0.];
+    let y = [0.,1.,0.];
+    let diagonal = normalize3([1.,1.,0.]);
+    for third in [diagonal, normalize3([1.,1.,1.])] {
+        let (shift, loads) = triple_loads([third,x,y], [0.5,1.,2.]).unwrap();
+        assert_eq!(shift, [1.,2.,0.]);
+        assert_eq!(loads, [0.,1.,2.]);
+    }
+    assert!(triple_loads([x,y,scale3(diagonal,-1.)], [1.;3]).is_none());
+}
+
 // Sample all closing speeds before applying any impulse. Sequential
 // reflections otherwise kick a centered ball sideways in a V-shaped track.
 fn ball_corner(
@@ -1840,10 +1881,14 @@ fn ball_corner(
     };
     // Keep the common two-wall case on the stack.
     let mut pair;
+    let mut triple;
     let mut many;
     let rows = if let [other] = ties {
         pair = [sample(&first), sample(other)];
         pair.as_mut_slice()
+    } else if let [second, third] = ties {
+        triple = [sample(&first), sample(second), sample(third)];
+        triple.as_mut_slice()
     } else {
         many = std::iter::once(&first).chain(ties).map(sample).collect::<Vec<_>>();
         many.as_mut_slice()
@@ -1861,6 +1906,14 @@ fn ball_corner(
             (a.5, b.5) = loads;
             body.lin_vel = add3(body.lin_vel, add3(scale3(a.0, a.5), scale3(b.0, b.5)));
             if a.2 == 0. && b.2 == 0. { iterations = 0; }
+        }
+    } else if let [a,b,c] = rows {
+        let deficits = [a.3 - dot3(body.lin_vel, a.0), b.3 - dot3(body.lin_vel, b.0),
+            c.3 - dot3(body.lin_vel, c.0)];
+        if let Some((shift, loads)) = triple_loads([a.0,b.0,c.0], deficits) {
+            [a.5,b.5,c.5] = loads;
+            body.lin_vel = add3(body.lin_vel, shift);
+            if a.2 == 0. && b.2 == 0. && c.2 == 0. { iterations = 0; }
         }
     }
     // Impulses are per unit mass. A solid sphere has I/m = 2r²/5.

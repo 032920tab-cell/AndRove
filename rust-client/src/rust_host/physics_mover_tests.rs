@@ -1586,6 +1586,40 @@ fn ball_rolls_without_slipping_on_both_faces_of_a_trough() {
 }
 
 #[test]
+fn ball_recovers_and_rebounds_in_three_sided_sockets() {
+    run(r#"
+        for _,angle in {45,85} do
+            for _,order in {{1,2,3},{3,1,2},{2,3,1}} do
+                for _,impact in {false,true} do
+                    local props=PhysicalProperties.new(1,0,if impact then .5 else 0)
+                    local parts={}
+                    for _,i in order do
+                        local part=body(0)
+                        part.Anchored,part.CanCollide=true,true
+                        part.Size=v(20,2,20)
+                        part.CFrame=CFrame.new(0,8,0)*CFrame.Angles(0,i*2*math.pi/3,0)
+                            *CFrame.Angles(0,0,math.rad(angle))*CFrame.new(0,-2,0)
+                        part.CustomPhysicalProperties=props
+                        table.insert(parts,part)
+                    end
+                    local ball=body(0)
+                    ball.Shape=Enum.PartType.Ball
+                    ball.CanCollide=true
+                    ball.CustomPhysicalProperties=props
+                    ball.Position=if impact then v(0,8.125,0) else v(.002,7.9,-.001)
+                    ball.AssemblyLinearVelocity=v(0,if impact then -60 else -3,0)
+                    workspace:StepPhysics(1/60,{ball})
+                    near(ball.Position,v(0,if impact then 8.4375 else 8,0),"socket position "..angle)
+                    near(ball.AssemblyLinearVelocity,v(0,if impact then 30 else 0,0),"socket velocity "..angle)
+                    ball:Destroy()
+                    for _,part in parts do part:Destroy() end
+                end
+            end
+        end
+    "#)
+}
+
+#[test]
 fn embedded_ball_recovers_both_track_planes_without_losing_travel() {
     run(r#"
         for _,angle in {30,60,85} do
