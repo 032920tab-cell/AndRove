@@ -103,6 +103,10 @@ impl Collider {
     /// Distance and outward normal for a sphere approaching an underside.
     /// The caller supplies a unit direction in the collider's rest frame.
     pub(crate) fn head_impact(&self, start: Vec3, dir: Vec3, radius: f64, limit: f64) -> Option<(f64, Vec3)> {
+        self.sphere_impact(start, dir, radius, limit).filter(|(_, n)| n[1] < -1e-6)
+    }
+
+    pub(crate) fn sphere_impact(&self, start: Vec3, dir: Vec3, radius: f64, limit: f64) -> Option<(f64, Vec3)> {
         let mut t = 0.0;
         for _ in 0..20 {
             let position = std::array::from_fn(|k| start[k] + dir[k] * t);
@@ -113,7 +117,7 @@ impl Collider {
             if approach <= EPS { return None; }
             let gap = probe - depth - radius;
             if gap <= 1e-7 {
-                return (normal[1] < -1e-6 && (t > 0.0 || gap >= -1e-6)).then_some((t, normal));
+                return (t > 0.0 || gap >= -1e-6).then_some((t, normal));
             }
             // Convex shapes cannot be hit before the supporting plane.
             t += gap / approach;

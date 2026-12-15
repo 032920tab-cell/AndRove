@@ -1463,6 +1463,50 @@ fn moving_welded_platform_reports_the_deck_instead_of_the_chassis() {
 }
 
 #[test]
+fn moving_wall_cannot_push_a_walker_through_a_fixed_wall() {
+    run(r#"
+        block(2.5,3,0,.1,6,10)
+        local wall=block(-4,3,0,.1,5,8)
+        wall.Anchored=false
+        wall.CustomPhysicalProperties=PhysicalProperties.new(20,0,0)
+        wall.AssemblyLinearVelocity=v(480,0,0)
+        h:Move(Vector3.zero,false)
+        steps(1)
+        assert(root.Position.X>1 and root.Position.X<1.71,tostring(root.Position))
+        assert(wall.Position.X+.79<root.Position.X,tostring(wall.Position))
+        assert(math.abs(wall.AssemblyLinearVelocity.X)<.01,tostring(wall.AssemblyLinearVelocity))
+    "#);
+}
+
+#[test]
+fn fast_side_impact_pushes_a_walker_instead_of_crossing_it() {
+    for welded in [false,true] {
+        run_after(&format!(r#"
+            local wall=block(-4,3,0,.1,5,8)
+            wall.Anchored=false
+            wall.CustomPhysicalProperties=PhysicalProperties.new(20,0,0)
+            local base=wall
+            if {welded} then
+                base=block(-4,3,6,1,1,1)
+                base.RootPriority=100
+                base.Anchored=false
+                local weld=Instance.new("WeldConstraint",base)
+                weld.Part0,weld.Part1=base,wall
+            end
+            base.AssemblyLinearVelocity=v(480,0,0)
+            h:Move(Vector3.zero,false)
+            hitWall=false
+            root.Touched:Connect(function(p) if p==wall then hitWall=true end end)
+            steps(1)
+            assert(root.Position.X>wall.Position.X+.79,tostring(root.Position).." "..tostring(wall.Position))
+            assert(root.AssemblyLinearVelocity.X>0,tostring(root.AssemblyLinearVelocity))
+            assert(math.abs(root.AssemblyLinearVelocity.X-wall.AssemblyLinearVelocity.X)<.1)
+            assert(math.abs(root.Position.Y-3)<.01)
+        "#),r#"assert(hitWall,"missed side impact")"#);
+    }
+}
+
+#[test]
 fn fast_jump_only_hits_first_moving_underside_even_with_offset_roots() {
     for welded in [false,true] {
         run_after(&format!(r#"

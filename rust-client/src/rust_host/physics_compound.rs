@@ -55,17 +55,18 @@ pub(super) struct Landing {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct CeilingHit {
+pub(super) struct BodyHit {
     pub time: f64,
     normal: [f64; 3],
     depth: f64,
     member: usize,
 }
 
-impl CeilingHit {
+impl BodyHit {
     pub(super) fn resolve(
         self, rider: &mut SimulatedAssembly, object: &mut SimulatedAssembly,
         rider_index: usize, contacts: &mut BTreeSet<(String, String)>,
+        limits: Option<(&world::WorldRef, Colliders<'_>, &CollisionFilter)>,
     ) {
         let Self { normal, depth, member, .. } = self;
         let (id, touch) = object.contact_id(member);
@@ -75,12 +76,24 @@ impl CeilingHit {
         if rider.grounded { response[1] = 0.; }
         let inverse = 1. / object.mass + dot3(normal, response);
         let push = scale3(normal, -1. / object.mass);
-        rider.pos = add3(rider.pos, scale3(response, depth / inverse));
-        object.pos = add3(object.pos, scale3(push, depth / inverse));
+        let mut blocked = 0.;
+        if normal[1].abs() < 1e-6 {
+            if let Some((ctx, cols, filter)) = limits {
+                let distance = depth / (inverse * rider.mass);
+                blocked = distance - round::clearance(ctx, rider, normal, distance, cols, filter);
+            }
+        }
+        rider.pos = add3(rider.pos, sub3(scale3(response, depth / inverse), scale3(normal, blocked)));
+        object.pos = add3(object.pos, sub3(scale3(push, depth / inverse), scale3(normal, blocked)));
         let speed = dot3(sub3(rider.lin_vel, object.lin_vel), normal);
         if speed < 0. {
             rider.lin_vel = add3(rider.lin_vel, scale3(response, -speed / inverse));
             object.lin_vel = add3(object.lin_vel, scale3(push, -speed / inverse));
+        }
+        if blocked > 1e-7 {
+            for v in [&mut rider.lin_vel, &mut object.lin_vel] {
+                *v = sub3(*v, scale3(normal, dot3(*v, normal).max(0.)));
+            }
         }
         if rider.grounded && normal[1] < -0.9999 {
             object.grounded = true;
@@ -280,19 +293,20 @@ impl Shapes {
         best
     }
 
-    // The controller head extends above the root box. Resolve a moving
-    // underside against that sphere, never the corners of its broad box.
-    pub(super) fn moving_ceiling(
+    // Sweep the controller's sphere column in the other body's frame.
+    pub(super) fn moving_body_hit(
         &self, rider: &SimulatedAssembly, object: &SimulatedAssembly,
         object_index: usize, ignore: &CollisionFilter,
-    ) -> Option<CeilingHit> {
+    ) -> Option<BodyHit> {
         use crate::collision_world::{Collider, ShapeKind};
         let (center, radius) = physics_walk::head_sphere(rider);
         // Trace the head relative to the object's final frame. A thin panel
         // may have crossed the entire sphere before the endpoint check.
         let relative = sub3(sub3(rider.pos, rider.step_start), sub3(object.pos, object.step_start));
-        let sweep = relative[1] > 1e-7;
+        let sideways = relative[0].abs().max(relative[2].abs()) > TOUCH_MARGIN;
+        let sweep = relative[1] > 1e-7 || sideways;
         let mut area = Aabb3::from_center_extents(center, [radius; 3]);
+        if sideways { area.min[1] = rider.pos[1] - rider.collision_half()[1]; }
         if sweep { area = area.swept(scale3(relative, -1.)); }
         if !area.overlaps(&self.bounds(object_index, object), 0.) { return None; }
         let travel = if sweep { len3(relative) } else { 0. };
@@ -304,6 +318,22 @@ impl Shapes {
             let pose = precise::piece(object, piece.index);
             let kind = ShapeKind::of("Part", Some(pose.shape));
             let Some(c) = Collider::new(kind, pose.position, pose.rotation, pose.size, false) else { continue };
+            if sideways {
+                use crate::humanoid_motion::{body_spheres, Dimensions};
+                let dims = Dimensions { root_half: rider.collision_half(), leg: rider.foot_clearance };
+                let (ys, count, _) = body_spheres(rider.pos, &dims);
+                let dir = scale3(relative, 1. / travel);
+                for &y in &ys[..count] {
+                    let start = sub3([center[0], y, center[2]], relative);
+                    let Some((distance, normal)) = c.sphere_impact(start, dir, radius, travel) else { continue };
+                    if normal[1].abs() > 1e-6 { continue; }
+                    let time = distance / travel;
+                    let depth = (travel - distance).max(0.) * -dot3(dir, normal);
+                    if best.is_none_or(|old: BodyHit| time < old.time) {
+                        best = Some(BodyHit { time, normal, depth, member: piece.index });
+                    }
+                }
+            }
             let swept = if sweep {
                 let dir = scale3(relative, 1. / travel);
                 c.head_impact(sub3(center, relative), dir, radius, travel)
@@ -312,8 +342,8 @@ impl Shapes {
             let Some((time, normal, depth)) = swept.or_else(||
                 c.sphere_contact(center, radius).map(|(n,d)| (1.,n,d))) else { continue };
             if normal[1] >= -1e-6 { continue; }
-            if best.is_none_or(|old: CeilingHit| time < old.time || (time == old.time && depth > old.depth)) {
-                best = Some(CeilingHit { time, normal, depth, member: piece.index });
+            if best.is_none_or(|old: BodyHit| time < old.time || (time == old.time && depth > old.depth)) {
+                best = Some(BodyHit { time, normal, depth, member: piece.index });
             }
         }
         best

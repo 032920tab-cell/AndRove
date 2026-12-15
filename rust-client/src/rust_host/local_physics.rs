@@ -5463,7 +5463,7 @@ fn solve_dynamic_collisions(
                 Some((j,i))
             } else { None };
             let mut landing = None;
-            let mut ceiling = None;
+            let mut body_hit = None;
             if let Some((r, d)) = walker {
                 let rider = &assemblies[r];
                 if let Some(hit) = blocks.shapes.landing(rider, &assemblies[d], d, no_collide) {
@@ -5481,20 +5481,19 @@ fn solve_dynamic_collisions(
                     } else {
                         (hit.bounds, rider.contact_bounds(), hit.member, 0, hit.depth, 1.)
                     });
-                } else if let Some(hit) = blocks.shapes.moving_ceiling(rider, &assemblies[d], d, no_collide) {
+                } else if let Some(hit) = blocks.shapes.moving_body_hit(rider, &assemblies[d], d, no_collide) {
                     // The root of a welded ceiling can sit above a later
                     // obstruction. Compare member impacts before dispatch.
-                    if hit.time > 1e-7 && order.len() > 2 && rider.pos[1] > rider.step_start[1] {
-                        let (center, radius) = physics_walk::head_sphere(rider);
-                        let path = Aabb3::from_center_extents(center, [radius; 3])
+                    if hit.time > 1e-7 && order.len() > 2 && rider.pos != rider.step_start {
+                        let path = blocks.shapes.bounds(r, rider)
                             .swept(sub3(rider.step_start, rider.pos));
                         if blocks.nearby_from(order, path, 0).any(|(_, &k)| {
                             k != d && assemblies[k].humanoid_id.is_none()
-                                && blocks.shapes.moving_ceiling(rider, &assemblies[k], k, no_collide)
+                                && blocks.shapes.moving_body_hit(rider, &assemblies[k], k, no_collide)
                                     .is_some_and(|other| other.time + 1e-7 < hit.time)
                         }) { continue; }
                     }
-                    ceiling = Some((r, hit));
+                    body_hit = Some((r, hit));
                 }
             }
             let (left, right) = assemblies.split_at_mut(j);
@@ -5504,11 +5503,13 @@ fn solve_dynamic_collisions(
             let linked = (has_hulls && (a.compound() || b.compound()))
                 || a.local_mesh.is_some() || b.local_mesh.is_some();
             let (ra, rb) = if first == i { (rank, next - 1) } else { (next - 1, rank) };
-            if let Some((r, hit)) = ceiling {
-                if r == i { hit.resolve(a,b,r,substep_contacts); }
-                else { hit.resolve(b,a,r,substep_contacts); }
+            if let Some((r, hit)) = body_hit {
+                let room = limits.map(|(cols,filter)| (ctx,cols,filter));
+                if r == i { hit.resolve(a,b,r,substep_contacts,room); }
+                else { hit.resolve(b,a,r,substep_contacts,room); }
                 blocks.moved(ra, i, a);
                 blocks.moved(rb, j, b);
+                continue;
             }
             let (Aabb3 { min: min_a, max: max_a }, Aabb3 { min: min_b, max: max_b }, part_a, part_b) = if let Some((ba,bb,ma,mb,_,_)) = landing {
                 (ba,bb,ma,mb)

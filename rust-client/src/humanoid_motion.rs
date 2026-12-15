@@ -524,7 +524,7 @@ pub(crate) fn body_radius(dims: &Dimensions) -> f64 {
 }
 
 /// Sphere centres along the body (root bottom to head top).
-fn body_spheres(p: Vec3, dims: &Dimensions) -> ([f64; 8], usize, f64) {
+pub(crate) fn body_spheres(p: Vec3, dims: &Dimensions) -> ([f64; 8], usize, f64) {
     let r = body_radius(dims);
     let bottom = p[1] - dims.root_half[1] + r;
     let top = (p[1] + dims.root_half[1] + HEAD_ABOVE_ROOT - r).max(bottom);
