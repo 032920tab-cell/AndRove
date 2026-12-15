@@ -5739,6 +5739,7 @@ fn hierarchy_changed(
     new: Option<String>,
 ) -> mlua::Result<()> {
     live_collections::refresh(lua, ctx)?;
+    super::avatar_collision::moved(lua,ctx,id,old.as_deref(),new.as_deref())?;
     super::player_lifecycle::local_parent(lua, ctx, id, old.clone(), new.clone())?;
     super::collection_events::parent_changed(lua, ctx, id, old.clone(), new.clone())?;
     super::styling::parent_changed(lua, ctx, id, old.as_deref(), new.as_deref())?;
@@ -7883,6 +7884,7 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
         &[json!({"kind":"destroy","id":root_id})],
         None,
     )?;
+    super::avatar_collision::destroying(lua,ctx,&selected)?;
     super::collection_events::destroying(lua, ctx, root_id)?;
     if let Some(ids) = character_candidates {
         super::player_lifecycle::local_destroy(lua, ctx, &ids)?;

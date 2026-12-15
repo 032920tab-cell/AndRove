@@ -1,4 +1,5 @@
 local _,set,owned,state,_,read=...
+local bindCollision=select(12,...)
 local M={}
 -- Offline defaults for https://avatar.roblox.com/v1/avatar-rules . The
 -- host can supply a fresher rule set without changing program code.
@@ -216,15 +217,9 @@ local function collision(h,model,rule)
     local root=model:FindFirstChild("HumanoidRootPart")
     if single then assert(root and root:IsA("BasePart"),"Character has no root") end
     if cache.collider then
+        bindCollision(cache.rig,h,nil)
         if cache.collider.Parent==cache.rig then cache.collider:Destroy() end
-        for part,flags in cache.original do
-            if part.Parent then
-                part.CanTouch=flags[2]
-                part.CanQuery=flags[3]
-                part.CanCollide=flags[1]
-            end
-        end
-        cache.collider,cache.original,cache.rig=nil,nil,nil
+        cache.collider,cache.rig=nil,nil
     end
     if single then
         local detect=rule.TouchAndQueryDetectionMode==Enum.AvatarSettingsTouchAndQueryDetectionMode.UseCollider
@@ -236,21 +231,14 @@ local function collision(h,model,rule)
         part.CanTouch=detect
         part.CanQuery=detect
         set(part,"__AvatarCollider",true)
-        local original={}
         local top,bottom=-math.huge,math.huge
-        for _,bodyPart in model:GetDescendants() do
-            if bodyPart:IsA("BasePart") then
-                if bodyPart.Parent==model and h:GetBodyPartR15(bodyPart)~=Enum.BodyPartR15.Unknown then
-                    local cf=root.CFrame:ToObjectSpace(bodyPart.CFrame)
-                    local size=bodyPart.Size
-                    local half=(math.abs(cf.RightVector.Y)*size.X+math.abs(cf.UpVector.Y)*size.Y+math.abs(cf.LookVector.Y)*size.Z)/2
-                    top=math.max(top,cf.Position.Y+half)
-                    bottom=math.min(bottom,cf.Position.Y-half)
-                end
-                original[bodyPart]={bodyPart.CanCollide,bodyPart.CanTouch,bodyPart.CanQuery}
-                bodyPart.CanCollide=false
-                bodyPart.CanTouch=not detect
-                bodyPart.CanQuery=not detect
+        for _,bodyPart in model:GetChildren() do
+            if bodyPart:IsA("BasePart") and h:GetBodyPartR15(bodyPart)~=Enum.BodyPartR15.Unknown then
+                local cf=root.CFrame:ToObjectSpace(bodyPart.CFrame)
+                local size=bodyPart.Size
+                local half=(math.abs(cf.RightVector.Y)*size.X+math.abs(cf.UpVector.Y)*size.Y+math.abs(cf.LookVector.Y)*size.Z)/2
+                top=math.max(top,cf.Position.Y+half)
+                bottom=math.min(bottom,cf.Position.Y-half)
             end
         end
         local half=part.Size.Y/2
@@ -258,7 +246,8 @@ local function collision(h,model,rule)
         local weld=Instance.new("WeldConstraint",part)
         weld.Part0,weld.Part1=root,part
         part.Parent=model
-        cache.collider,cache.original,cache.rig=part,original,model
+        bindCollision(model,h,part,detect)
+        cache.collider,cache.rig=part,model
     end
     set(h,"BodyPartsCollidableOnDeath",rule.BodyPartsCollidableOnDeath~=false)
     set(h,"UsesAvatarCollider",single)

@@ -726,6 +726,43 @@ fn versioned_asset_templates_are_cloned_and_can_create_mesh_parts() -> Result<()
 }
 
 #[test]
+fn avatar_collider_tracks_equipment_across_rigs_and_restores_detached_parts() -> Result<()> {
+    let (lua, _w) = setup()?;
+    lua.load(r#"
+        local function rig(mode)
+            local m=game.Players:CreateHumanoidModelFromDescriptionAsync(Instance.new("HumanoidDescription"),Enum.HumanoidRigType.R15)
+            m.Parent=workspace
+            m.Humanoid:ApplyAvatarRulesAsync({AvatarCollisionRules={CollisionMode="SingleCollider",TouchAndQueryDetectionMode=mode}})
+            return m
+        end
+        local a,b=rig("UseCollider"),rig("UseParts")
+        local tool=Instance.new("Tool")
+        local p=Instance.new("Part",tool)
+        p.Name="Handle"
+        p.CanTouch=false
+        tool.Parent=a
+        assert(not p.CanCollide and not p.CanTouch and not p.CanQuery,"equip")
+        local extra=Instance.new("Part",tool)
+        assert(not extra.CanCollide and not extra.CanTouch and not extra.CanQuery,"late part")
+        tool.Parent=b
+        assert(not p.CanCollide and p.CanTouch and p.CanQuery,"transfer")
+        a.Humanoid:ApplyAvatarRulesAsync({})
+        assert(not p.CanCollide and p.CanTouch,"old owner")
+        tool.Parent=nil
+        assert(p.CanCollide and not p.CanTouch and p.CanQuery,"unequip")
+        assert(extra.CanCollide and extra.CanTouch and extra.CanQuery)
+        p.CanTouch=true
+        b.Humanoid:ApplyAvatarRulesAsync({})
+        assert(p.CanTouch,"stale restore")
+        local c=rig("UseCollider")
+        tool.Parent=c
+        c.CollisionPart:Destroy()
+        assert(not c.Humanoid.UsesAvatarCollider and c.Head.CanCollide)
+        assert(p.CanCollide and p.CanTouch and p.CanQuery)
+    "#).exec()
+}
+
+#[test]
 fn single_collider_separates_physics_from_avatar_queries() -> Result<()> {
     let (lua, _w) = setup()?;
     let sched = scheduler_for(&lua)?;

@@ -8,6 +8,7 @@ mod utf8_ext;
 mod purchase_prompts;
 mod smooth_damp;
 mod avatar;
+mod avatar_collision;
 #[cfg(test)]
 mod stream_prefetch_tests;
 pub mod actor_shadow;
