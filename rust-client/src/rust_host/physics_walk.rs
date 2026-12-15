@@ -105,6 +105,39 @@ fn shape(ctx: &world::WorldRef, part: &StaticCollider) -> Option<Collider> {
     )
 }
 
+fn head_sphere(rider: &SimulatedAssembly) -> ([f64; 3], f64) {
+    let dims = Dimensions { root_half: rider.collision_half(), leg: rider.foot_clearance };
+    let radius = motion::body_radius(&dims);
+    let mut center = rider.pos;
+    center[1] += dims.root_half[1] + motion::HEAD_ABOVE_ROOT - radius;
+    (center, radius)
+}
+
+// The controller's head lies above the root part's bounds. A sweep only
+// records a transient hit; check the final pose for sustained contact.
+pub(super) fn head_contacts(
+    ctx: &world::WorldRef, cols: Colliders<'_>, rider: &SimulatedAssembly,
+    ignore: &CollisionFilter, contacts: &mut BTreeSet<(String, String)>,
+) {
+    let (center, radius) = head_sphere(rider);
+    let probe = radius + TOUCH_MARGIN;
+    let area = Aabb3::from_center_extents(center, [probe; 3]);
+    for (_, col) in cols.nearby(area) {
+        if contacts.len() >= MAX_ACTIVE_TOUCHES { break; }
+        if !col.can_collide || !col.can_touch || !col.bounds.overlaps(&area, 0.)
+            || (rider.character_id.is_some() && rider.character_id == col.character_ancestor)
+            || assembly_ignores_part(rider, &col.id, ignore)
+        {
+            continue;
+        }
+        if shape(ctx, col).and_then(|c| c.sphere_contact(center, probe))
+            .is_some_and(|(normal, depth)| normal[1] < -1e-6 && depth <= 2. * TOUCH_MARGIN)
+        {
+            insert_ordered_pair(contacts, &rider.root_id, &col.id);
+        }
+    }
+}
+
 impl Nearby<'_> {
     // Dynamic pairs separate after the normal walking sweep. Recheck
     // the head only along the additional upward displacement.
@@ -113,10 +146,7 @@ impl Nearby<'_> {
         rise: f64, ignore: &CollisionFilter, contacts: &mut BTreeSet<(String, String)>,
     ) -> f64 {
         if rise <= 1e-7 { return 0.; }
-        let dims = Dimensions { root_half: rider.collision_half(), leg: rider.foot_clearance };
-        let radius = motion::body_radius(&dims);
-        let mut end = rider.pos;
-        end[1] += dims.root_half[1] + motion::HEAD_ABOVE_ROOT - radius;
+        let (end, radius) = head_sphere(rider);
         let start = sub3(end, [0., rise, 0.]);
         let area = Aabb3::from_center_extents(start, [radius; 3]).swept([0., rise, 0.]);
         self.fill(ctx, cols, area, rider.character_id, |id| assembly_ignores_part(rider, id, ignore));

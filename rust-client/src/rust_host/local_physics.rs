@@ -4722,6 +4722,14 @@ fn run_simulation(
             }
         }
     }
+    // Sample controller contacts before moving exclusions into the sleep
+    // cache and before any callback can edit the scene.
+    let mut head_pairs = BTreeSet::new();
+    for rider in &assemblies {
+        if rider.walk.is_some() && rider.can_touch && !fallen_to_destroy.iter().any(|id| id == rider.root_id.as_ref()) {
+            physics_walk::head_contacts(ctx, colliders, rider, &no_collide, &mut head_pairs);
+        }
+    }
     if workspace_step {
         let mut st = state_rc.borrow_mut();
         let w = ctx.borrow();
@@ -4773,6 +4781,7 @@ fn run_simulation(
         &passive,
         &assemblies,
         &touch_candidates,
+        head_pairs,
         &substep_contacts,
         &visits,
         &no_collide,
@@ -6996,6 +7005,7 @@ fn process_touch_events(
     passive: &Passives<'_>,
     assemblies: &[SimulatedAssembly],
     candidates: &[TouchCandidate],
+    mut new_overlaps: BTreeSet<TouchPair>,
     substep_contacts: &BTreeSet<(String, String)>,
     visits: &SensorVisits,
     filter: &CollisionFilter,
@@ -7003,7 +7013,6 @@ fn process_touch_events(
     graph: &joint_graph::Graph,
     blocks: &mut ContactBlocks,
 ) -> mlua::Result<()> {
-    let mut new_overlaps = BTreeSet::<(String, String)>::new();
     // Recheck sleeping pairs. The main pass below already tests every
     // stepped part; don't build a hash map of all the scenery every frame.
     let mut st = state_rc.borrow_mut();

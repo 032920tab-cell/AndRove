@@ -1364,9 +1364,12 @@ fn rising_lift_stops_at_head_clearance_and_resumes_after_roof_removal() {
         exclusion.Part0,exclusion.Part1=root,ignored
         local sensor=block(0,26.75,0,12,.1,12)
         sensor.CanCollide=false
-        touched=false
+        roofEvents={}
         root.Touched:Connect(function(part)
-            if part==roof then touched=true end
+            if part==roof then table.insert(roofEvents,"begin") end
+        end)
+        root.TouchEnded:Connect(function(part)
+            if part==roof then table.insert(roofEvents,"end") end
         end)
         lift.Anchored=false
         lift.Material=Enum.Material.Slate
@@ -1384,11 +1387,39 @@ fn rising_lift_stops_at_head_clearance_and_resumes_after_roof_removal() {
             assert(math.abs(root.AssemblyLinearVelocity.Y)<.02,tostring(root.AssemblyLinearVelocity))
             assert(math.abs(lift.AssemblyLinearVelocity.Y)<.02,tostring(lift.AssemblyLinearVelocity))
             assert(h.FloorMaterial==Enum.Material.Slate,tostring(h.FloorMaterial))
+            assert(table.find(root:GetTouchingParts(),roof),"missing roof")
+            assert(table.find(roof:GetTouchingParts(),root),"missing rider")
         end
-        roof.CanCollide=false
+        roof.Position=v(0,40,0)
         steps(12)
+        assert(not table.find(root:GetTouchingParts(),roof))
         assert(root.Position.Y>26 and lift.Position.Y>22,tostring(root.Position))
-    "#, r#"assert(touched,"missing head contact")"#);
+    "#, r#"assert(table.concat(roofEvents,",")=="begin,end",table.concat(roofEvents,","))"#);
+}
+
+#[test]
+fn head_contacts_follow_roof_seams_and_touch_filters_without_a_lift() {
+    run(r#"
+        block(0,-1,0,20,2,20)
+        local left=block(-2,5.05,0,4,.1,4)
+        local right=block(2,5.05,0,4,.1,4)
+        local corner=block(.45,5.05,.45,.1,.1,.1)
+        local excluded=block(0,5.05,0,4,.1,4)
+        local constraint=Instance.new("NoCollisionConstraint",excluded)
+        constraint.Part0,constraint.Part1=root,excluded
+        h:Move(Vector3.zero,false)
+        steps(2)
+        local parts=root:GetTouchingParts()
+        assert(table.find(parts,left) and table.find(parts,right),"roof seam")
+        assert(not table.find(parts,corner),"outside sphere")
+        assert(not table.find(parts,excluded),"excluded roof")
+        left.CanTouch=false
+        right.Position=v(2,5.1,0)
+        steps(1)
+        parts=root:GetTouchingParts()
+        assert(not table.find(parts,left),"disabled touch")
+        assert(not table.find(parts,right),"separated roof")
+    "#);
 }
 
 #[test]
