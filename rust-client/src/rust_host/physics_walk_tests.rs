@@ -1463,6 +1463,34 @@ fn moving_welded_platform_reports_the_deck_instead_of_the_chassis() {
 }
 
 #[test]
+fn fixed_ceiling_report_uses_sphere_impact_point_time_and_jump_velocity() {
+    run_after(r#"
+        workspace.Gravity=0
+        local roof=block(0,6.25,0,8,.5,8)
+        roof.CanTouch=false
+        roof.AssemblyLinearVelocity=v(3,0,0)
+        root:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==roof then first=first or p end end
+        end)
+        roof:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==root then second=second or p end end
+        end)
+        h.JumpPower=180
+        h.UseJumpPower=true
+        h.Jump=true
+        steps(1)
+    "#,r#"
+        assert(first and second,"missing roof report")
+        assert(math.abs(first.Time-1/180)<.00001,tostring(first.Time))
+        assert(first.Area==0 and first.Point==second.Point)
+        assert((first.Point-Vector3.new(0,6,0)).Magnitude<.001,tostring(first.Point))
+        assert(first.Normal.Y<-.99 and second.Normal.Y>.99)
+        assert((first.RelativeVelocity-Vector3.new(3,-180,0)).Magnitude<.001,tostring(first.RelativeVelocity))
+        assert(second.RelativeVelocity==-first.RelativeVelocity)
+    "#);
+}
+
+#[test]
 fn landing_summary_uses_the_moving_deck_at_contact_not_frame_end() {
     run_after(r#"
         workspace.Gravity=0

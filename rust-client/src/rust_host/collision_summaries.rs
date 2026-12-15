@@ -69,6 +69,10 @@ pub(super) struct Motion {
     pub(super) angular: [f64; 3],
 }
 impl Motion {
+    pub(super) fn controller(mut self, delta: [f64; 3], velocity: [f64; 3]) -> Self {
+        self.linear = velocity;
+        self.translated(delta)
+    }
     pub(super) fn of(body: &SimulatedAssembly) -> Self {
         Self {
             center: body.center(),

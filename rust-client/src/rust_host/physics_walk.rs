@@ -710,11 +710,20 @@ impl Nearby<'_> {
         walk.motion.grounded = asm.grounded;
         walk.input.facing = walk.grip.unwrap_or([-asm.rot[2], -asm.rot[8]]);
         let indices = &self.indices;
-        let mut touch = |index: u32| {
+        let start = asm.pos;
+        let mut touch = |index: u32, hit: Option<motion::BodyContact>, remaining: f64| {
             let col = cols.get(indices[index as usize]);
             if let (Some(frame), Some((motion, bounds))) = (summaries.as_deref_mut(), sample) {
                 if asm.can_collide && col.can_collide {
-                    frame.fixed(&asm.root_id, motion, col, summaries::Face::nearest(bounds, col.bounds));
+                    if let Some(hit) = hit {
+                        let end = frame.time;
+                        frame.time -= remaining;
+                        frame.fixed(&asm.root_id, motion.controller(sub3(hit.position,start),hit.velocity), col,
+                            summaries::Face { point: hit.point, normal: hit.normal, area: 0., length: 0. });
+                        frame.time = end;
+                    } else {
+                        frame.fixed(&asm.root_id, motion, col, summaries::Face::nearest(bounds, col.bounds));
+                    }
                 }
             }
             if asm.can_touch && col.can_touch {
@@ -786,7 +795,11 @@ impl Nearby<'_> {
                     if loose { (walk.base, turn.yaw, turn.drift) }
                     else { (walk.base, 0., [0.; 2]) }
                 },
-                &mut touch,
+                |index, hit| {
+                    let fraction = hit.as_ref().map_or(1., |c| c.fraction);
+                    let remaining = (steps as f64 - step as f64 - fraction) * (h / steps as f64);
+                    touch(index, hit, remaining);
+                },
             );
             if let Some((surface, height)) = rotating {
                 // Use the actual destination after wall clipping for running
@@ -838,7 +851,7 @@ impl Nearby<'_> {
         if let Some(floor) = m.floor {
             asm.floor_index = Some(indices[floor.collider as usize]);
             if (asm.pos[1] - dims.root_half[1] - dims.leg - floor.height).abs() < TOUCH_MARGIN {
-                touch(floor.collider);
+                touch(floor.collider, None, 0.);
             }
         }
     }

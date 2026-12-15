@@ -123,6 +123,14 @@ pub(crate) struct Motion {
 
 const MAX_TRANSITIONS: usize = 64;
 
+pub(crate) struct BodyContact {
+    pub point: Vec3,
+    pub normal: Vec3,
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub fraction: f64,
+}
+
 impl Motion {
     pub(crate) fn new(position: Vec3, velocity: Vec3, grounded: bool) -> Self {
         Self {
@@ -191,7 +199,7 @@ impl Motion {
 
     /// One fixed step of `dt` seconds.
     pub(crate) fn step(&mut self, world: &CollisionWorld, dims: &Dimensions, params: &Params, input: &Input, dt: f64, scratch: &mut Vec<u32>) {
-        self.step_with_contacts(world, dims, params, input, dt, scratch, true, |_| ([0.; 3], 0., [0.; 2]), |_| {});
+        self.step_with_contacts(world, dims, params, input, dt, scratch, true, |_| ([0.; 3], 0., [0.; 2]), |_,_| {});
     }
 
     /// Local simulation reports touches to scripts. Prediction needs only
@@ -200,7 +208,7 @@ impl Motion {
     pub(crate) fn step_with_contacts(
         &mut self, world: &CollisionWorld, dims: &Dimensions, params: &Params,
         input: &Input, dt: f64, scratch: &mut Vec<u32>, can_climb: bool,
-        support_velocity: impl FnOnce(Option<Floor>) -> (Vec3, f64, [f64; 2]), mut touch: impl FnMut(u32),
+        support_velocity: impl FnOnce(Option<Floor>) -> (Vec3, f64, [f64; 2]), mut touch: impl FnMut(u32, Option<BodyContact>),
     ) {
         if let Some(state) = input.forced {
             self.set_state(state);
@@ -391,8 +399,8 @@ impl Motion {
                     let mut raised = center(p);
                     raised[1] += lift - 1e-6;
                     if let Some(roof) = world.sweep_head(center(p), raised, radius, scratch) {
-                        touch(step.collider);
-                        touch(roof.collider);
+                        touch(step.collider, None);
+                        touch(roof.collider, None);
                         p[0] = self.position[0];
                         p[2] = self.position[2];
                         v[0] = 0.;
@@ -406,7 +414,16 @@ impl Motion {
         let rise = p[1] - self.position[1];
         if !grounded && rise > radius {
             if let Some(hit) = world.sweep_head(center(self.position), center(p), radius, scratch) {
-                touch(hit.collider);
+                let fraction = ((hit.position[1] - offset - self.position[1]) / rise).clamp(0., 1.);
+                let mut velocity = v;
+                if let Some(initial) = airborne_vy {
+                    velocity[1] = initial + (v[1] - initial) * fraction;
+                }
+                touch(hit.collider, Some(BodyContact {
+                    point: std::array::from_fn(|k| hit.position[k] - radius * hit.normal[k]),
+                    normal: hit.normal, fraction, velocity,
+                    position: [hit.position[0], hit.position[1] - offset, hit.position[2]],
+                }));
                 p[1] = (hit.position[1] - offset).max(self.position[1]);
                 v[1] = v[1].min(0.);
             }
@@ -540,7 +557,7 @@ pub(crate) fn body_spheres(p: Vec3, dims: &Dimensions) -> ([f64; 8], usize, f64)
 /// Returns the new position, whether the body rests on a walkable surface and
 /// whether it touched one too steep to stand on.
 #[allow(clippy::too_many_arguments)]
-fn resolve_body(world: &CollisionWorld, mut p: Vec3, v: &mut Vec3, dims: &Dimensions, params: &Params, grounded: bool, scratch: &mut Vec<u32>, mut touch: impl FnMut(u32)) -> (Vec3, bool, bool) {
+fn resolve_body(world: &CollisionWorld, mut p: Vec3, v: &mut Vec3, dims: &Dimensions, params: &Params, grounded: bool, scratch: &mut Vec<u32>, mut touch: impl FnMut(u32, Option<BodyContact>)) -> (Vec3, bool, bool) {
     let mut supported = false;
     let mut steep = false;
     for _ in 0..4 {
@@ -549,7 +566,10 @@ fn resolve_body(world: &CollisionWorld, mut p: Vec3, v: &mut Vec3, dims: &Dimens
         for &y in &ys[..count] {
             let center = [p[0], y, p[2]];
             if let Some(contact) = world.sphere_contact(center, r, scratch) {
-                touch(contact.collider);
+                touch(contact.collider, Some(BodyContact {
+                    point: std::array::from_fn(|k| center[k] + (contact.depth - r) * contact.normal[k]),
+                    normal: contact.normal, position: p, velocity: *v, fraction: 1.,
+                }));
                 let mut n = contact.normal;
                 // The root is a flat-bottomed box: a walkable surface right under
                 // it holds it up. Edges and steep faces met while walking only stop
