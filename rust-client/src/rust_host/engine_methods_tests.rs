@@ -524,6 +524,80 @@ fn local_interactions_do_not_imply_consent_or_purchases() -> Result<()> {
 }
 
 #[test]
+fn custom_event_retargets_and_dispatches_to_current_receivers() -> Result<()> {
+    let (lua, _world) = setup()?;
+    let sched = scheduler_for(&lua)?;
+    lua.load(
+        r#"
+        a,b=Instance.new("CustomEvent"),Instance.new("CustomEvent")
+        r,q=Instance.new("CustomEventReceiver"),Instance.new("CustomEventReceiver")
+        assert(r:GetCurrentValue()==0)
+        log={}
+        local function watch(signal,expected,label)
+            signal:Connect(function(arg)
+                assert(arg==expected,label)
+                log[label]=(log[label] or 0)+1
+            end)
+        end
+        watch(b.ReceiverConnected,q,"added")
+        watch(a.ReceiverDisconnected,r,"removed")
+        watch(r.EventConnected,a,"source")
+        watch(r.EventDisconnected,a,"detached")
+        watch(r.SourceValueChanged,.75,"value")
+        r.Source=a
+        r.Source=a
+        local list=a:GetAttachedReceivers()
+        assert(#list==1 and list[1]==r)
+        table.clear(list)
+        assert(#a:GetAttachedReceivers()==1)
+        a:SetValue(.75)
+        assert(r:GetCurrentValue()==.75)
+        r.Source=nil
+        assert(#a:GetAttachedReceivers()==0 and r:GetCurrentValue()==0)
+        a:SetValue(.25)
+        local copy=a:Clone()
+        q.Source=copy
+        assert(q:GetCurrentValue()==.25)
+        q.Source=b
+        b:SetValue(.5)
+        assert(q:GetCurrentValue()==.5 and #a:GetAttachedReceivers()==0)
+        assert(not pcall(a.SetValue,a,{}))
+    "#,
+    ).exec()?;
+    tick(&lua, &sched);
+    lua.load(r#"
+        for _,key in {"added","removed","source","detached","value"} do
+            assert(log[key]==1,key)
+        end
+        b:Destroy()
+        assert(q:GetCurrentValue()==0 and not q.Source)
+        local group=Instance.new("Folder")
+        local t=Instance.new("CustomEvent",group)
+        local first=Instance.new("CustomEventReceiver",group)
+        local second=Instance.new("CustomEventReceiver",group)
+        first.Source=t
+        second.Source=t
+        local cloned=group:Clone()
+        local other=cloned:FindFirstChildOfClass("CustomEvent")
+        assert(#other:GetAttachedReceivers()==2)
+        assert(#t:GetAttachedReceivers()==2)
+        deliveries=0
+        for _,receiver in other:GetAttachedReceivers() do
+            receiver.SourceValueChanged:Connect(function(value)
+                assert(value==.125)
+                deliveries+=1
+            end)
+        end
+        other:SetValue(.125)
+        assert(first:GetCurrentValue()==0)
+        first:Destroy()
+        assert(#t:GetAttachedReceivers()==1 and t:GetAttachedReceivers()[1]==second)
+    "#).exec()?;
+    tick(&lua,&sched);
+    lua.load("assert(deliveries==2)").exec()
+}
+
+#[test]
 fn geometry_operations_suspend_independently_and_keep_call_time_inputs() -> Result<()> {
     let (lua, _world) = setup()?;
     let sched = scheduler_for(&lua)?;

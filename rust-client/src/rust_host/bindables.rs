@@ -478,6 +478,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
     world::register_getter(ctx, "OnInvoke", on_invoke_getter);
     world::register_setter(ctx, "OnInvoke", set_on_invoke);
     world::register_method(ctx, "BindableEvent", "Fire", fire_method);
+    super::custom_events::install(ctx);
     Ok(())
 }
 

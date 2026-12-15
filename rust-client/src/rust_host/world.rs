@@ -6243,6 +6243,9 @@ fn set_property_value_watched(
         }
         live_collections::refresh(lua, ctx)?;
         derived_changed(lua, true)?;
+        if key == "Source" && class.as_deref() == Some("CustomEventReceiver") {
+            super::custom_events::changed(lua, ctx, id, old_value.as_ref(), &value)?;
+        }
         emit_property_changed(lua, ctx, id, key)?;
         derived_changed(lua, false)?;
         if class.as_deref() == Some("ControllerPartSensor")
@@ -7990,6 +7993,7 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
             ));
         }
     }
+    super::custom_events::destroying(lua, ctx, &seen)?;
     let character_candidates = removes_model.then_some(seen);
     let wiring = super::audio_wiring::before_destroy(lua, ctx, &selected);
     let actor_internal_revision = journal && uses_actor_namespace(ctx);

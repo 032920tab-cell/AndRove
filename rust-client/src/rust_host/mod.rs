@@ -20,6 +20,7 @@ mod loggers;
 pub(crate) mod attribute_events;
 pub(crate) mod property_events;
 pub mod bindables;
+mod custom_events;
 pub mod camera;
 pub mod capture_host;
 pub mod client_data;
