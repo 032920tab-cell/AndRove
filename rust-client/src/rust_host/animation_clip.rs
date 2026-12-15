@@ -7,6 +7,8 @@ use std::rc::Rc;
 
 #[path = "animation_clip_cold.rs"]
 mod cold;
+#[path = "animation_storage.rs"]
+mod storage;
 
 pub(super) struct Clip {
     /// Clip fields other than `keyframes` and an array `rig_data`.
@@ -22,6 +24,7 @@ pub(super) struct Clip {
     poses: RefCell<Poses>,
     /// Playback clock time this clip was last seen in use (`Clip::sweep`).
     last_used: Cell<f64>,
+    storage: Cell<Option<usize>>,
 }
 /// A clip's channels, ready to sample.
 pub(super) struct PoseData {
@@ -752,6 +755,7 @@ impl Clip {
             times,
             poses: RefCell::new(Poses::Hot(poses)),
             last_used: Cell::new(f64::NEG_INFINITY),
+            storage: Cell::new(None),
         })
     }
 }
@@ -784,6 +788,7 @@ impl Clip {
                 // Checked when it was packed: it gives back exactly these channels.
                 let data = cold::decode(bytes, *len, &self.times).expect("a packed animation clip unpacks");
                 *poses = Poses::Hot(data);
+                self.storage.set(None);
             }
         }
         Ref::map(self.poses.borrow(), |poses| match poses {
@@ -793,7 +798,11 @@ impl Clip {
     }
     /// Notes that the clip is in use at playback clock `now`.
     pub fn touch(&self, now: f64) {
-        self.last_used.set(now);
+        // An immutable clip that failed the packing check cannot become
+        // more compressible by playing it again.
+        if self.last_used.get() != f64::INFINITY {
+            self.last_used.set(now);
+        }
     }
     /// Packs the channels of a clip not in use since `now - idle` (bytes of
     /// columns become a few compressed bytes). Reading it again unpacks it,
@@ -812,6 +821,7 @@ impl Clip {
         match cold::pack(data, &self.times) {
             Some((len, bytes)) => {
                 *poses = Poses::Cold { len, bytes };
+                self.storage.set(None);
                 true
             }
             None => {

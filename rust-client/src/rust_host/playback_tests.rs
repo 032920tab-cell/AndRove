@@ -383,6 +383,26 @@ fn animation_load_uses_received_content_when_legacy_id_is_empty() {
 }
 
 #[test]
+fn animation_tag_tracks_shared_clip_and_live_tracks() {
+    let (lua, _ctx) = animation_content_test_world("", "");
+    let bytes = || lua.load("return stats():GetMemoryUsageMbForTag('Animation') * 1048576")
+        .eval::<usize>().unwrap();
+    let baseline = bytes();
+    lua.load("t=animator:LoadAnimation(workspace.IncomingAnimation)").exec().unwrap();
+    let track = bytes();
+    assert!(track > baseline);
+    let clip = Rc::new(animation_clip::Clip::compile(&json!({
+        "length":1., "rig_data":[{"name":"a".repeat(4096)}],
+        "keyframes":[{"time":0.,"poses":[]}]
+    })).unwrap());
+    ensure_store(&lua).animation_clips.insert("one".into(), clip.clone());
+    let single = bytes();
+    assert!(single >= track + 4096);
+    ensure_store(&lua).animation_clips.insert("two".into(), clip);
+    assert!(bytes() - single < 4096);
+}
+
+#[test]
 fn animation_load_accepts_an_empty_reference_as_an_empty_track() {
     let (lua, ctx) = animation_content_test_world("", "");
     let reference: String = lua

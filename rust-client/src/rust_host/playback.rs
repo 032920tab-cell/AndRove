@@ -225,6 +225,29 @@ struct Store {
     next_tween_id: u64,
 }
 
+pub(super) fn animation_bytes(lua: &Lua) -> usize {
+    use std::mem::size_of;
+    let Some(store) = lua.app_data_ref::<Store>() else { return 0 };
+    let mut clips = std::collections::HashSet::new();
+    let mut rigs = std::collections::HashSet::new();
+    let mut bytes = store.animation_clips.capacity() * size_of::<(String, Rc<animation_clip::Clip>)>()
+        + store.tracks.capacity() * size_of::<Rc<RefCell<TrackState>>>();
+    for (name, clip) in &store.animation_clips {
+        bytes += name.capacity();
+        if clips.insert(Rc::as_ptr(clip)) {
+            bytes += clip.storage_bytes(&mut rigs);
+        }
+    }
+    for track in &store.tracks {
+        bytes += size_of::<RefCell<TrackState>>();
+        if let Ok(t) = track.try_borrow() {
+            bytes += t.id.capacity() + t.name.capacity() + t.animator.capacity()
+                + t.animation.capacity() + t.reference.capacity();
+        }
+    }
+    bytes
+}
+
 fn shrink_vec<T>(vec: &mut Vec<T>) {
     let len = vec.len();
     let cap = vec.capacity();

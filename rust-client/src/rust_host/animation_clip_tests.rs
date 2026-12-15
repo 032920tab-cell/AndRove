@@ -7,6 +7,15 @@ fn input() -> Json {
     ]})
 }
 #[test]
+fn replay_does_not_reenable_rejected_compression() {
+    let clip = Clip::compile(&input()).unwrap();
+    assert!(!clip.sweep(50., 30.));
+    clip.touch(60.);
+    assert_eq!(clip.last_used.get(), f64::INFINITY);
+    assert!(!clip.sweep(100., 30.));
+}
+
+#[test]
 fn sparse_pose_channels_lerp_positions_and_slerp_rotations() {
     let clip = Clip::compile(&input()).unwrap();
     let (f, w) = clip.poses().channels[0].sample(1.).unwrap();
@@ -253,13 +262,19 @@ fn cold_clips_read_back_exactly() {
         .collect::<Vec<_>>();
     let clip = Clip::compile(&json!({"length":3.,"keyframes":frames})).unwrap();
     let before = clip_readout(&clip);
+    let storage = || clip.storage_bytes(&mut Default::default());
+    let hot = storage();
     clip.touch(10.);
     assert!(!clip.sweep(20., 30.), "in use within the idle time");
     assert!(!clip.is_cold());
     assert!(clip.sweep(50., 30.));
+    let packed = storage();
+    assert!(packed < hot);
+    assert_eq!(packed, storage());
     assert!(clip.is_cold());
     assert_eq!(clip_readout(&clip), before);
     assert!(!clip.is_cold(), "read again: unpacked");
+    assert!(storage() > packed);
     // Packed and unpacked again, it reads the same again.
     clip.touch(f64::NEG_INFINITY);
     assert!(clip.sweep(0., 30.));
