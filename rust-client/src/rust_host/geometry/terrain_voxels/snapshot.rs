@@ -237,12 +237,19 @@ impl<'a> Snapshot<'a> {
         i32::try_from(code).unwrap_or(256)
     }
 
-    pub(super) fn outside_class(&self, point: [f64; 3], normal: [f64; 3], ignore_water: bool) -> u8 {
+    pub(super) fn outside_class(
+        &self,
+        point: [f64; 3],
+        normal: [f64; 3],
+        ignore_water: bool,
+    ) -> u8 {
         let g = &self.grid;
         let mut index = 0;
         for i in 0..3 {
             let cell = outside_index((point[i] - g.origin[i]) / g.cell_size[i], normal[i]);
-            if cell < 0. || cell >= g.shape[i] as f64 { return 0; }
+            if cell < 0. || cell >= g.shape[i] as f64 {
+                return 0;
+            }
             index = index * g.shape[i] + cell as usize;
         }
         match self.material(index) {
@@ -265,7 +272,10 @@ impl<'a> Snapshot<'a> {
         for x in xs {
             for y in ys.clone() {
                 let row = (x * height + y) * depth;
-                if zs.clone().any(|z| !matches!(self.material(row + z), MATERIAL_AIR | MATERIAL_WATER)) {
+                if zs
+                    .clone()
+                    .any(|z| !matches!(self.material(row + z), MATERIAL_AIR | MATERIAL_WATER))
+                {
                     return true;
                 }
             }
@@ -382,6 +392,52 @@ pub(super) fn lookup(
         .or_else(|| resample(snapshot?, pos))
 }
 
+pub(super) const MAX_INTERSECTIONS: u64 = 8_000_000;
+
+type Ranges = [std::ops::Range<i32>; 3];
+
+fn checked_ranges(source: &Snapshot, min: [i32; 3], max: [i32; 3]) -> mlua::Result<Option<Ranges>> {
+    let g = &source.grid;
+    let ranges: [std::ops::Range<i32>; 3] = std::array::from_fn(|i| {
+        let start = (g.origin[i] / CELL_SIZE).floor() as i32;
+        let end = ((g.origin[i] + g.shape[i] as f64 * g.cell_size[i]) / CELL_SIZE).ceil() as i32;
+        start.max(min[i])..end.min(max[i])
+    });
+    if ranges.iter().any(|r| r.is_empty()) {
+        return Ok(None);
+    }
+    // Bound the intersections, not just output cells. A thin stack of
+    // very wide source cells can overlap every cell in a wide flat read.
+    // Each axis has at most (input + output - 1) overlapping pairs.
+    let input = source.range(
+        std::array::from_fn(|i| f64::from(ranges[i].start) * CELL_SIZE),
+        std::array::from_fn(|i| f64::from(ranges[i].end) * CELL_SIZE),
+    );
+    if input.iter().any(|r| r.is_empty()) {
+        return Ok(None);
+    }
+    let work = ranges.iter().zip(input).fold(1_u64, |v, (r, source)| {
+        let output = (i64::from(r.end) - i64::from(r.start)) as u64;
+        v.saturating_mul(output + source.len() as u64 - 1)
+    });
+    if work > MAX_INTERSECTIONS {
+        return Err(err("Terrain snapshot expansion limit exceeded"));
+    }
+    Ok(Some(ranges))
+}
+
+pub(super) fn check_work(
+    ctx: &WorldRef,
+    id: &str,
+    min: [i32; 3],
+    max: [i32; 3],
+) -> mlua::Result<()> {
+    if let Some(source) = Snapshot::read(&ctx.borrow(), id) {
+        checked_ranges(&source, min, max)?;
+    }
+    Ok(())
+}
+
 // Visit only the decoded grid's intersection with the requested region,
 // never the volume of MaxExtents. Sparse overrides are emitted by the caller.
 pub(super) fn visit_unedited(
@@ -396,33 +452,9 @@ pub(super) fn visit_unedited(
     let Some(source) = Snapshot::read(&w, id) else {
         return Ok(());
     };
-    let g = &source.grid;
-    let ranges: [std::ops::Range<i32>; 3] = std::array::from_fn(|i| {
-        let start = (g.origin[i] / CELL_SIZE).floor() as i32;
-        let end = ((g.origin[i] + g.shape[i] as f64 * g.cell_size[i]) / CELL_SIZE).ceil() as i32;
-        start.max(min[i])..end.min(max[i])
-    });
-    if ranges.iter().any(|r| r.is_empty()) {
+    let Some([xs, ys, zs]) = checked_ranges(&source, min, max)? else {
         return Ok(());
-    }
-    // Bound the intersections, not just output cells. A thin stack of
-    // very wide source cells can overlap every cell in a wide flat read.
-    // Each axis has at most (input + output - 1) overlapping pairs.
-    let input = source.range(
-        std::array::from_fn(|i| f64::from(ranges[i].start) * CELL_SIZE),
-        std::array::from_fn(|i| f64::from(ranges[i].end) * CELL_SIZE),
-    );
-    if input.iter().any(|r| r.is_empty()) {
-        return Ok(());
-    }
-    let work = ranges.iter().zip(input).fold(1_u64, |v, (r, source)| {
-        let output = (i64::from(r.end) - i64::from(r.start)) as u64;
-        v.saturating_mul(output + source.len() as u64 - 1)
-    });
-    if work > 8_000_000 {
-        return Err(err("Terrain snapshot expansion limit exceeded"));
-    }
-    let [xs, ys, zs] = ranges;
+    };
     for x in xs {
         for y in ys.clone() {
             for z in zs.clone() {

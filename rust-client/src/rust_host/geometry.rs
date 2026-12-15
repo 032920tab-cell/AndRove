@@ -7209,6 +7209,7 @@ pub(crate) mod terrain_voxels {
         ctx: &WorldRef, id: &str, lo: [i32;3], hi: [i32;3],
         visit: impl FnOnce(&mut dyn FnMut([i32;3], &dyn Fn(Voxel) -> Voxel) -> mlua::Result<()>) -> mlua::Result<()>,
     ) -> mlua::Result<()> {
+        snapshot::check_work(ctx, id, lo, hi.map(|v| v+1))?;
         let volume = (0..3).map(|i| (hi[i]-lo[i]+1) as usize).product::<usize>();
         let stage = with_grid(ctx,id,|grid| {
             volume > MAX_TERRAIN_CELLS - grid.map_or(0,TerrainGrid::len)
@@ -7256,6 +7257,7 @@ pub(crate) mod terrain_voxels {
                 visit(&mut |cell,occ,coverage| emit(cell,&|old| coverage.paint(old,mat,occ)))
             });
         }
+        snapshot::check_work(ctx, id, lo, hi.map(|v| v+1))?;
         {
             let volume = (0..3).map(|i| (hi[i]-lo[i]+1) as usize).product::<usize>();
             with_grid(ctx,id,|grid| {
@@ -7549,6 +7551,7 @@ pub(crate) mod terrain_voxels {
             c_min[2] + dims[2] as i32,
         ];
         if src_mat == MATERIAL_AIR {
+            snapshot::check_work(ctx, id, c_min, c_max_excl)?;
             // Existing received solids do not consume a sparse slot when
             // replacing air. Count holes against the merged view.
             with_grid(ctx,id,|grid| {
@@ -7655,6 +7658,7 @@ pub(crate) mod terrain_voxels {
         check_resolution_four(&res_val, "ReadVoxels")?;
         let (c_min, dims) =
             parse_region_cells(&reg_val, "ReadVoxels", true, MAX_READ_WRITE_CELLS)?;
+        snapshot::check_work(ctx, id, c_min, std::array::from_fn(|i| c_min[i]+dims[i] as i32))?;
         let (nx, ny, nz) = (dims[0], dims[1], dims[2]);
 
         let air_val = Value::UserData(super::super::enums::enum_item(lua, "Material", "Air")?);
@@ -7736,6 +7740,7 @@ pub(crate) mod terrain_voxels {
         check_resolution_four(&res_val, "WriteVoxels")?;
         let (c_min, dims) =
             parse_region_cells(&reg_val, "WriteVoxels", true, MAX_READ_WRITE_CELLS)?;
+        snapshot::check_work(ctx, id, c_min, std::array::from_fn(|i| c_min[i]+dims[i] as i32))?;
         let (nx, ny, nz) = (dims[0], dims[1], dims[2]);
         let Value::Table(mats_tbl) = mats_val else {
             return Err(err("WriteVoxels materials must be a 3D table"));

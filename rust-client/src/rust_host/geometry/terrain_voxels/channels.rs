@@ -109,6 +109,17 @@ impl Region {
         Ok(Self { start, size })
     }
 
+    // Check when accessing the grid: a pending operation can outlive a
+    // change to the received terrain's dimensions or pitch.
+    fn check_work(&self, ctx: &WorldRef, id: &str) -> Result<()> {
+        snapshot::check_work(
+            ctx,
+            id,
+            self.start,
+            std::array::from_fn(|i| self.start[i] + self.size[i] as i32),
+        )
+    }
+
     fn at(&self, x: usize, y: usize, z: usize) -> [i32; 3] {
         [
             self.start[0] + x as i32,
@@ -192,6 +203,7 @@ fn read_block(
     region: &Region,
     requested: &[Channel],
 ) -> Result<MultiValue> {
+    region.check_work(ctx, id)?;
     with_grid(ctx, id, |grid| {
         let w = ctx.borrow();
         let source = snapshot::Snapshot::read(&w, id);
@@ -293,6 +305,7 @@ fn write_block(
     input: &Table,
     allowed: Option<&[Channel]>,
 ) -> Result<MultiValue> {
+    region.check_work(ctx, id)?;
     let [nx, ny, nz] = region.size;
     let mut channels = Vec::with_capacity(4);
     input.for_each::<Value, Value>(|key, plane| {

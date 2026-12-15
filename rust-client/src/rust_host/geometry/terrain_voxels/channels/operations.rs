@@ -158,6 +158,7 @@ fn start<const MODE: u8>(
         committed: false,
     };
     let ready = if MODE != WRITE {
+        op.region.check_work(ctx, id)?;
         // Keep call-time contents without pinning a forest of Luau tables
         // per pending operation. Charge the packed data to the VM heap.
         let size = op.region.size;

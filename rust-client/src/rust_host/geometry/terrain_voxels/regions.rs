@@ -125,23 +125,68 @@ pub(super) fn paste(
             return Err(invalid());
         }
     }
-    if replace_empty {
-        with_grid(ctx, id, |grid| {
-            if let Some(grid) = grid {
-                for_each_cell_in_grid_aabb(grid, world_point(min), world_point(max), |pos, _| {
-                    edits.entry(pos).or_insert(Voxel::new(MATERIAL_AIR, 0));
-                    true
-                });
-            }
-            snapshot::visit_unedited(ctx, id, grid, min, max, |pos, _| {
-                if edits.len() >= MAX_EDIT_SCAN_CELLS as usize && !edits.contains_key(&pos) {
-                    return Err(err("PasteRegion exceeds the terrain edit limit"));
+    with_grid(ctx, id, |grid| -> mlua::Result<()> {
+        if replace_empty {
+            // Visit each occupied destination once. A matching received
+            // cell must keep its native layers, not a resampled override.
+            let mut compare = |pos, current| {
+                if edits.get(&pos) == Some(&current) {
+                    edits.remove(&pos);
+                } else if !edits.contains_key(&pos) {
+                    if edits.len() >= MAX_EDIT_SCAN_CELLS as usize {
+                        return Err(err("PasteRegion exceeds the terrain edit limit"));
+                    }
+                    edits.insert(pos, Voxel::new(MATERIAL_AIR, 0));
                 }
-                edits.entry(pos).or_insert(Voxel::new(MATERIAL_AIR, 0));
                 Ok(())
-            })
-        })?;
+            };
+            if let Some(grid) = grid {
+                let mut result = Ok(());
+                for_each_cell_in_grid_aabb(grid, world_point(min), world_point(max), |pos, v| {
+                    result = compare(pos, v);
+                    result.is_ok()
+                });
+                result?;
+            }
+            snapshot::visit_unedited(ctx, id, grid, min, max, compare)?;
+        } else {
+            // Sparse pastes may span MaxExtents. Charge only positions
+            // actually present in the incoming region.
+            let w = ctx.borrow();
+            let source = snapshot::Snapshot::read(&w, id);
+            let mut budget = snapshot::MAX_INTERSECTIONS;
+            let mut exceeded = false;
+            edits.retain(|&pos, next| {
+                if exceeded {
+                    return true;
+                }
+                if let Some(old) = grid.and_then(|g| g.cells.get(&pos)) {
+                    return old != next;
+                }
+                let Some(source) = source.as_ref() else {
+                    return true;
+                };
+                let low = world_point(pos);
+                let n = source
+                    .range(low, low.map(|v| v + CELL_SIZE))
+                    .iter()
+                    .map(|r| r.len() as u64)
+                    .product::<u64>();
+                if n > budget {
+                    exceeded = true;
+                    return true;
+                }
+                budget -= n;
+                snapshot::lookup(None, Some(source), pos) != Some(*next)
+            });
+            if exceeded {
+                return Err(err("Terrain snapshot expansion limit exceeded"));
+            }
+        }
+        Ok(())
+    })?;
+    if !edits.is_empty() {
+        channels::commit_edits(ctx, id, edits.iter().map(|(&pos, &v)| (pos, v)))?;
     }
-    channels::commit_edits(ctx, id, edits.iter().map(|(&pos, &v)| (pos, v)))?;
     Ok(MultiValue::new())
 }

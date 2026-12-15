@@ -1609,6 +1609,11 @@ fn terrain_round_trip_preserves_native_overhangs_and_spares_sparse_capacity() ->
         t:WriteVoxels(r,4,mats,occ)
         check()
         t:FillRegion(Region3.new(Vector3.zero,v(256,128,128)),4,m.Grass)
+        local vi=Vector3int16.new
+        local copy=t:CopyRegion(Region3int16.new(vi(-2,0,0),vi(0,1,1)))
+        t:PasteRegion(copy,vi(-2,0,0),false)
+        t:PasteRegion(copy,vi(-2,0,0),true)
+        check()
         local channels=t:ReadVoxelChannels(r,4,{"SolidMaterial","SolidOccupancy","LiquidOccupancy"})
         t:WriteVoxelChannels(r,4,channels)
         t:WriteVoxels(r,4,mats,occ)
@@ -1919,6 +1924,19 @@ fn terrain_region_limits_cross_axis_expansion_before_copy() -> mlua::Result<()> 
         local t,vi = workspace.Terrain,Vector3int16.new
         local ok,msg=pcall(function() t:CopyRegion(t.MaxExtents) end)
         assert(not ok and string.find(msg,"expansion limit"))
+        local r=Region3.new(Vector3.zero,Vector3.new(40000,4,4))
+        for _,call in {
+            function() t:ReadVoxels(r,4) end,
+            function() t:WriteVoxels(r,4,{},{}) end,
+            function() t:WriteVoxelChannels(r,4,{}) end,
+            function() t:ReadVoxelChannels(r,4,{"SolidMaterial"}) end,
+            function() t:ReadVoxelsAsync_beta(r,4,{"SolidOccupancy"}) end,
+            function() t:FillRegion(r,4,Enum.Material.Air) end,
+            function() t:ReplaceMaterial(r,4,Enum.Material.Air,Enum.Material.Sand) end,
+        } do
+            local ok,msg=pcall(call)
+            assert(not ok and string.find(msg,"expansion limit"),tostring(msg))
+        end
         local small=t:CopyRegion(Region3int16.new(vi(0,0,0),vi(1,1,1)))
         t:Clear()
         t:PasteRegion(small,vi(0,0,0),true)
