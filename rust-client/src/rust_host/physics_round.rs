@@ -1781,14 +1781,10 @@ pub(super) fn box_support(
     let travel = [body.lin_vel[0], 0., body.lin_vel[2]];
     // Averaging unequal normal targets can leave one patch separating
     // too slowly and erase roll even on a balanced footprint.
-    // A common belt velocity gives one translating contact frame.
-    // Differential traction still needs the spinning solver's twist budget.
-    let split_rebound = contacts.first().is_some_and(|first| {
-        let mut belts = contacts.iter().filter(|c| c.1 > 0.).map(|c| [c.2[0], c.2[2]]);
-        contacts.iter().any(|c| c.2[1] != first.2[1])
-            && belts.next().is_none_or(|belt| belts.all(|other| other == belt))
-    });
-    if !split_rebound && boundary.windows(2).all(|pair| cross3(pair[0], pair[1])[1] <= 0.) {
+    let balanced = boundary.windows(2).all(|pair| cross3(pair[0], pair[1])[1] <= 0.);
+    let split_rebound = contacts.first().is_some_and(|first|
+        contacts.iter().any(|c| c.2[1] != first.2[1]));
+    if !split_rebound && balanced {
         if travel != [0.; 3] || contacts.iter().any(|c| c.2 != [0.; 3]) { return None; }
         body.lin_vel[1] = 0.;
         return Some(Support::Pivot);
@@ -1801,6 +1797,32 @@ pub(super) fn box_support(
                 .then(va[2].total_cmp(&vb[2]))
         });
         contacts.dedup();
+        // Separate rails can carry independent traction. At a shared
+        // vertex with two different belt velocities there is no single
+        // slip target; keep the patch solver's shared twist budget.
+        if balanced && contacts.windows(2).any(|pair| {
+            let (a, ma, va) = pair[0];
+            let (b, mb, vb) = pair[1];
+            ma > 0. && mb > 0. && a == b && (va[0] != vb[0] || va[2] != vb[2])
+        }) { return None; }
+        // Mirror pairs carry equal loads in a planar impact. Solving
+        // their resultant at the midline prevents iteration order from
+        // assigning unequal friction torques to opposite ends of a rail.
+        if balanced && !body.compound() && body.rot == IDENTITY_ROT && contacts.len() <= 32 {
+            for k in [0, 2] {
+                if travel[k] != 0. || !contacts.iter().all(|&(mut p, mu, target)| {
+                    p[k] = -p[k];
+                    target[k] == 0. && contacts.contains(&(p, mu, target))
+                }) { continue; }
+                contacts.retain_mut(|(p, _, _)| {
+                    let keep = p[k] >= 0.;
+                    p[k] = 0.;
+                    keep
+                });
+                contacts.dedup();
+                break;
+            }
+        }
         body.ensure_inertia(ctx);
         return vertex_ledge(body, contacts.into_iter(), travel, height, load);
     }
