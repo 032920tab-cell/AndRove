@@ -28,9 +28,7 @@ fn has_topic(ctx: &WorldRef, key: &str) -> bool {
         .and_then(|v| v.get(key))
         .is_some()
 }
-fn ready(lua: &Lua, v: Json) -> Result<Start> {
-    Ok(Start::Ready(values(vec![codec::from_json(lua, &v)?])))
-}
+
 fn field_name(key: &str) -> String {
     let mut s = key.to_string();
     if let Some(first) = s.get_mut(..1) {
@@ -657,31 +655,39 @@ fn relationships(lua: &Lua, ctx: &WorldRef, args: MultiValue, kind: &'static str
         Ok(values(vec![Value::Table(out), next, Value::String(lua.create_string(source)?)]))
     };
     // Pin a cursor to its original source even if the client data changes.
-    if source.as_deref() == Some("snapshot") || (source.is_none() && has_topic(ctx, kind)) {
-        let key = group.to_string();
-        let offset = start.to_string();
-        let w = ctx.borrow();
-        let entry = &w.snapshot["client_api"][kind][&key];
-        let page = entry.get(&offset).unwrap_or(entry);
-        if page.is_null() && start == 0 {
-            return ready(lua, json!([]));
-        }
-        return Ok(Start::Ready(parse(lua, page, "snapshot", Some(ctx))?));
-    }
-    if source.as_deref() != Some("web") {
-        let key = group.to_string();
-        let lookup = crate::rust_host::client_data::lookup;
-        let page = lookup(lua, kind, Some(&key), Some(&start.to_string()))
-            .or_else(|| if start == 0 { lookup(lua, kind, Some(&key), None) } else { None });
-        if let Some(v) = page {
-            return Ok(Start::Ready(parse(lua, &v, "host", Some(ctx))?));
-        }
-        if start != 0 {
-            return Err(err("Group relationship page unavailable"));
-        }
-    }
-    let url=format!("https://groups.roblox.com/v1/groups/{group}/relationships/{kind}?StartRowIndex={start}&MaxRows=50");
-    Ok(Start::public(Request::Get(url), Rc::new(move |lua, v| parse(lua, v, "web", None))))
+    let source = source.map(|s| s.to_string());
+    Start::session_first(
+        lua, ctx, move |lua, ctx| {
+            if source.as_deref() == Some("snapshot") || (source.is_none() && has_topic(ctx, kind)) {
+                let key = group.to_string();
+                let offset = start.to_string();
+                let w = ctx.borrow();
+                let entry = &w.snapshot["client_api"][kind][&key];
+                let page = entry.get(&offset).unwrap_or(entry);
+                if page.is_null() && start == 0 {
+                    return Ok(Some(values(vec![Value::Table(lua.create_table()?)])));
+                }
+                return Ok(Some(parse(lua, page, "snapshot", Some(ctx))?));
+            }
+            if source.as_deref() != Some("web") {
+                let key = group.to_string();
+                let lookup = crate::rust_host::client_data::lookup;
+                let page = lookup(lua, kind, Some(&key), Some(&start.to_string()))
+                    .or_else(|| if start == 0 { lookup(lua, kind, Some(&key), None) } else { None });
+                if let Some(v) = page {
+                    return Ok(Some(parse(lua, &v, "host", Some(ctx))?));
+                }
+                if start != 0 {
+                    return Err(err("Group relationship page unavailable"));
+                }
+            }
+            Ok(None)
+        },
+        || Ok(Request::Get(format!(
+            "https://groups.roblox.com/v1/groups/{group}/relationships/{kind}?StartRowIndex={start}&MaxRows=50"
+        ))),
+        Rc::new(move |lua, v| parse(lua, v, "web", None)),
+    )
 }
 
 // Both flat host details and public rows expose the same nested result.

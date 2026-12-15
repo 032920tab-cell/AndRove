@@ -692,6 +692,66 @@ fn public_user_batches_merge_only_requested_unmasked_profiles() -> Result<()> {
 }
 
 #[test]
+fn pending_store_searches_and_group_pages_follow_session_changes() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::{Arc, Mutex};
+    struct Store(Arc<Mutex<usize>>);
+    impl Fetch for Store {
+        fn fetch(&self, req: &Request) -> std::result::Result<serde_json::Value, String> {
+            *self.0.lock().unwrap() += 1;
+            if req.url().contains("relationships") { return Err("unavailable".into()); }
+            Ok(json!({"creatorStoreAssets":[]}))
+        }
+    }
+    let (lua,w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    w.borrow_mut().snapshot["client_api"] = json!({"publicStoreSearch":true});
+    let requests = Arc::new(Mutex::new(0));
+    let guard = requests.lock().unwrap();
+    set_fetch(&lua, Arc::new(Store(requests.clone())));
+    lua.load(r#"
+        replies={}
+        local ins=game:GetService("InsertService")
+        local g=game:GetService("GroupService")
+        for k,job in {
+            models=function() return ins:GetFreeModelsAsync("oak",0)[1].Results end,
+            decals=function() return ins:GetFreeDecalsAsync("oak",0)[1].Results end,
+            audio=function() return assets:SearchAudioAsync(Instance.new("AudioSearchParams")):GetCurrentPage() end,
+            allies=function() return g:GetAlliesAsync(5) end,
+            enemies=function() return g:GetEnemiesAsync(5) end,
+        } do task.spawn(function() replies[k]=table.pack(pcall(job)) end) end
+    "#).exec()?;
+    w.borrow_mut().snapshot.patch_client_data(serde_json::Map::from_iter([
+        ("freeModels".into(),json!([{"Name":"Oak tree","Id":10},{"Name":"Pine","Id":9}])),
+        ("freeDecals".into(),json!([{"Name":"Oak leaf","Id":11}])),
+        ("audioCatalog".into(),json!([{"Title":"Rain","Id":12,"Duration":5}])),
+        ("allies".into(),json!({"5":{"0":{"groupId":5,"relationshipType":"Allies","nextRowIndex":1,
+            "relatedGroups":[{"id":6,"name":"First"}]},"1":{"groupId":5,"relationshipType":"Allies",
+            "relatedGroups":[{"id":7,"name":"Next"}]}}})),
+        ("enemies".into(),json!({"5":[{"Id":8,"Name":"Other"}]})),
+    ]));
+    drop(guard);
+    for _ in 0..400 {
+        tick(&lua,&s);
+        if lua.load("local n=0 for _ in replies do n+=1 end return n==5").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load(r#"
+        for k,r in replies do assert(r[1],k..": "..tostring(r[2])) end
+        assert(#replies.models[2]==1 and replies.models[2][1].Name=="Oak tree")
+        assert(replies.decals[2][1].Name=="Oak leaf")
+        assert(replies.audio[2][1].Title=="Rain")
+        assert(replies.enemies[2]:GetCurrentPage()[1].Id==8)
+        local p=replies.allies[2]
+        assert(not p.IsFinished and p:GetCurrentPage()[1].Id==6)
+        p:AdvanceToNextPageAsync()
+        assert(p.IsFinished and p:GetCurrentPage()[1].Id==7)
+    "#).exec()?;
+    assert_eq!(*requests.lock().unwrap(),5);
+    Ok(())
+}
+
+#[test]
 fn catalog_queries_recheck_session_records_after_yielding() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::{Arc, Mutex};

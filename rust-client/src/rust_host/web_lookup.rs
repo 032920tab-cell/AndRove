@@ -191,10 +191,6 @@ impl Start {
         })))
     }
 
-    // Purely public lookups propagate transport errors without parsing.
-    fn public(request: Request, finish: Finish) -> Self {
-        Self::Fetch(request, Rc::new(move |lua, reply| finish(lua, reply?)))
-    }
 }
 
 fn err(message: impl Into<String>) -> mlua::Error {

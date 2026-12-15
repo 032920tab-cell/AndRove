@@ -247,7 +247,7 @@ fn audio_record(lua: &Lua, ctx: &WorldRef, id: i64) -> Result<Option<Value>> {
     ))
 }
 
-fn audio_list(lua: &Lua, ctx: &WorldRef, rows: &Json) -> Result<Start> {
+fn audio_list(lua: &Lua, ctx: &WorldRef, rows: &Json) -> Result<Option<MultiValue>> {
     let mut seen = std::collections::HashSet::new();
     let out = lua.create_table()?;
     catalog_queries::visit_catalog(lua, ctx, rows, "audioCatalogPages", |rows| {
@@ -275,7 +275,7 @@ fn audio_list(lua: &Lua, ctx: &WorldRef, rows: &Json) -> Result<Start> {
         }
         Ok(true)
     })?;
-    Ok(Start::Ready(values(vec![
+    Ok(Some(values(vec![
         Value::Table(out),
         Value::Nil,
         Value::Boolean(true),
@@ -391,17 +391,9 @@ fn free_list(
     data: &Json,
     expected: i64,
     legacy: bool,
-    args: &MultiValue,
-) -> Result<Start> {
-    let Some(Value::String(query)) = args.front() else {
-        return Err(err("Search text required"));
-    };
-    let term = query.as_bytes();
-    let mut skip = match args.get(2) {
-        Some(Value::Integer(n)) => *n as usize,
-        Some(Value::Number(n)) => *n as usize,
-        _ => 0,
-    };
+    term: &[u8],
+    mut skip: usize,
+) -> Result<Option<MultiValue>> {
     let out = lua.create_table()?;
     let mut seen = std::collections::HashSet::new();
     let topic = if expected == 10 {
@@ -433,7 +425,7 @@ fn free_list(
                         .name
                         .as_bytes()
                         .windows(term.len())
-                        .any(|w| w.eq_ignore_ascii_case(&term))
+                        .any(|w| w.eq_ignore_ascii_case(term))
                 {
                     return Ok(());
                 }
@@ -453,7 +445,7 @@ fn free_list(
         }
         Ok(out.raw_len() < 21)
     })?;
-    Ok(Start::Ready(values(vec![
+    Ok(Some(values(vec![
         Value::Table(out),
         Value::Nil,
         Value::Boolean(true),
@@ -464,60 +456,75 @@ fn search(
     lua: &Lua,
     ctx: &WorldRef,
     args: MultiValue,
-    topic: &str,
+    topic: &'static str,
     kind: &str,
     expected: i64,
 ) -> Result<Start> {
-    if !matches!(args.get(1), Some(Value::String(_)))
-        && ctx.borrow().snapshot["client_api"].get(topic).is_none()
-    {
-        if let Some(data) = client_data::lookup(lua, topic, None, None) {
-            if expected == 3 {
-                return audio_list(lua, ctx, &data);
-            }
-            return free_list(lua, ctx, &data, expected, false, &args);
-        }
-    }
-    if configured(ctx, topic) {
-        let w = ctx.borrow();
-        let rows = match w.snapshot["client_api"].get(topic) {
-            Some(v) if expected == 3 && (v.is_array() || v.is_object()) => {
-                return audio_list(lua, ctx, v)
-            }
-            Some(v) if v.is_array() || v.is_object() => {
-                return free_list(lua, ctx, v, expected, v.is_array(), &args)
-            }
-            _ => Value::Table(lua.create_table()?),
-        };
-        return Ok(Start::Ready(values(vec![
-            rows,
-            Value::Nil,
-            Value::Boolean(true),
-        ])));
-    }
     let Some(Value::String(query)) = args.front() else {
         return Err(err("Search text required"));
     };
     if query.as_bytes().len() > 256 {
         return Err(err("Search text too long"));
     }
-    let mut url =
-        url::Url::parse(&format!("{ROOT}/assets:search")).map_err(mlua::Error::external)?;
-    {
-        let mut fields = url.query_pairs_mut();
-        fields
-            .append_pair("searchCategoryType", kind)
-            .append_pair("query", &query.to_str()?)
-            .append_pair("maxPageSize", &PAGE.to_string());
-        if let Some(Value::String(token)) = args.get(1) {
-            if token.as_bytes().len() > 2048 {
-                return Err(err("Search cursor too long"));
+    let skip = match args.get(2) {
+        Some(Value::Integer(n)) => *n as usize,
+        Some(Value::Number(n)) => *n as usize,
+        _ => 0,
+    };
+    let term = query.as_bytes().to_vec();
+    let first = !matches!(args.get(1), Some(Value::String(_)));
+    Start::session_first(
+        lua, ctx, move |lua, ctx| {
+            // Never append a fresh local list to an existing public page,
+            // or continue a public search after the host disables it.
+            if !first {
+                return if configured(ctx, topic) {
+                    Err(err("Public search continuation unavailable"))
+                } else {
+                    Ok(None)
+                };
             }
-            fields.append_pair("pageToken", &token.to_str()?);
-        }
-    }
-    Ok(Start::public(
-        Request::Get(url.into()),
+            let world = ctx.borrow();
+            let snapshot = world.snapshot["client_api"].get(topic);
+            let provider;
+            let data = match snapshot {
+                Some(data) => Some(data),
+                None => {
+                    provider = client_data::lookup(lua, topic, None, None);
+                    provider.as_ref()
+                }
+            };
+            if let Some(rows) = data.filter(|r| r.is_array() || r.is_object()) {
+                if expected == 3 {
+                    return audio_list(lua, ctx, rows);
+                }
+                return free_list(lua, ctx, rows, expected, snapshot.is_some() && rows.is_array(), &term, skip);
+            }
+            if data.is_some() || configured(ctx, topic) {
+                return Ok(Some(values(vec![
+                    Value::Table(lua.create_table()?), Value::Nil, Value::Boolean(true),
+                ])));
+            }
+            Ok(None)
+        },
+        || {
+            let mut url =
+                url::Url::parse(&format!("{ROOT}/assets:search")).map_err(mlua::Error::external)?;
+            {
+                let mut fields = url.query_pairs_mut();
+                fields
+                    .append_pair("searchCategoryType", kind)
+                    .append_pair("query", &query.to_str()?)
+                    .append_pair("maxPageSize", &PAGE.to_string());
+                if let Some(Value::String(token)) = args.get(1) {
+                    if token.as_bytes().len() > 2048 {
+                        return Err(err("Search cursor too long"));
+                    }
+                    fields.append_pair("pageToken", &token.to_str()?);
+                }
+            }
+            Ok(Request::Get(url.into()))
+        },
         Rc::new(move |lua, v| {
             let rows = v["creatorStoreAssets"]
                 .as_array()
@@ -541,7 +548,7 @@ fn search(
                 Value::Boolean(false),
             ]))
         }),
-    ))
+    )
 }
 pub(super) fn audio(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Start> {
     search(lua, ctx, args, "audioCatalog", "Audio", 3)
