@@ -35,6 +35,31 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn rotated_ledges_preserve_gravity_and_support_balance() {
+    run(r#"
+        workspace.Gravity=120
+        local floor=body(0)
+        floor.Size=v(10,2,10)
+        floor.Anchored,floor.CanCollide=true,true
+        for _,angle in {.37,-1.2} do
+            local rot=CFrame.Angles(0,angle,0)
+            for _,d in {.5,-.25} do
+                floor.CFrame=rot*CFrame.new(-5-d,48,0)
+                local box=body(0)
+                box.CFrame=CFrame.new(0,50,0)*rot
+                box.CanCollide=true
+                workspace:StepPhysics(1/60,{box})
+                local r=math.max(d,0)
+                local n=2/(1+1.5*r*r)
+                near(box.AssemblyAngularVelocity,rot*v(0,0,-1.5*r*n),"rotated spin")
+                near(box.AssemblyLinearVelocity,v(0,n-2,0),"rotated support")
+                box:Destroy()
+            end
+        end
+    "#);
+}
+
+#[test]
 fn tiled_ledges_tip_about_the_common_support_line() {
     run(r#"
         workspace.Gravity=120

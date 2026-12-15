@@ -203,7 +203,7 @@ fn hull_support_uses_face_boundaries_not_vertex_order() {
     }
 }
 
-fn patch(reference: &BoxPose, k: usize, incident: &BoxPose, outward: V, depth: f64) -> (V, f64) {
+fn clipped_face(reference: &BoxPose, k: usize, incident: &BoxPose, outward: V) -> (V, [V; 10], usize) {
     let origin = add3(reference.center, scale3(outward, reference.half[k]));
     let facing = |i: usize| dot3(incident.axes[i], outward).abs();
     let mut j = 0;
@@ -251,6 +251,24 @@ fn patch(reference: &BoxPose, k: usize, incident: &BoxPose, outward: V, depth: f
         1e-7
     };
     count = clip(&mut poly, count, outward, tolerance);
+    (origin, poly, count)
+}
+
+pub(super) fn floor_points(body: &SimulatedAssembly, tile: &geometry::PosedPrimitive, points: &mut Vec<V>) -> bool {
+    let floor = BoxPose::from_frame(tile.position, tile.rotation, scale3(tile.size, 0.5));
+    if !floor.axes.iter().any(|a| a[1].abs() > 1. - 1e-12) { return false; }
+    let (_, poly, count) = clipped_face(&BoxPose::new(body), 1, &floor, [0., -1., 0.]);
+    if count < 3 { return false; }
+    let inverse = transpose_mat(&body.rot);
+    for &p in &poly[..count] {
+        let [x, _, z] = mul_mat_vec(&inverse, p);
+        points.push([x, 0., z]);
+    }
+    true
+}
+
+fn patch(reference: &BoxPose, k: usize, incident: &BoxPose, outward: V, depth: f64) -> (V, f64) {
+    let (origin, poly, count) = clipped_face(reference, k, incident, outward);
     let mut area = 0.;
     let mut sum = [0.; 3];
     for i in 2..count {
