@@ -31,6 +31,76 @@ local function id(n)
     assert(type(n)=="number" and n%1==0 and n>0 and n<2^53,"Invalid asset id")
     return n
 end
+-- Retired approval calls accept an integer but confer no permissions.
+function M.ApproveAssetId(_,n)
+    assert(type(n)=="number" and n%1==0,"Expected an integer asset ID")
+end
+M.ApproveAssetVersionId=M.ApproveAssetId
+function M.Insert(_,obj)
+    assert(typeof(obj)=="Instance","Expected Instance")
+    obj.Parent=workspace
+end
+
+local function userId(user)
+    if typeof(user)=="User" then
+        assert(user.DomainId==game.GameId,"User belongs to another experience")
+        user=user.Id
+    end
+    return id(user)
+end
+
+-- The old sets service no longer exists. Only use archived public rows.
+local function archive(topic,key,fallback)
+    local rows=read(topic,key)
+    if rows==nil and fallback then rows=read(fallback,key) end
+    if rows==nil then return {} end
+    assert(type(rows)=="table" and #rows<=10000,"Invalid archived list")
+    return rows
+end
+local function sets(topic,key,fallback)
+    local out={}
+    for i,row in ipairs(archive(topic,key,fallback)) do
+        assert(type(row)=="table","Invalid set record")
+        local item={}
+        for _,field in {"Name","Description","ImageAssetId","CreatorName","AssetSetId","CategoryId","SetType"} do
+            local value=row[field] or row[string.lower(field:sub(1,1))..field:sub(2)]
+            if type(value)=="string" then item[field]=value
+            elseif type(value)=="number" and value%1==0 then item[field]=string.format("%.0f",value) end
+        end
+        local key=item.AssetSetId or item.CategoryId
+        assert(key and (not item.CategoryId or item.CategoryId==key),"Invalid set identity")
+        item.AssetSetId,item.CategoryId=key,key
+        out[i]=item
+    end
+    return out
+end
+function M.GetBaseSets() return sets("baseSets") end
+function M.GetBaseCategories() return sets("baseCategories",nil,"baseSets") end
+function M.GetUserSets(_,user) return sets("userSets",userId(user)) end
+function M.GetUserCategories(_,user) return sets("userCategories",userId(user),"userSets") end
+function M.GetCollection(_,category)
+    local out={}
+    for _,source in ipairs(archive("assetCollections",id(category))) do
+        local ref=type(source)=="number"
+        local n=if ref then id(source) else id(source.AssetId or source.assetId or source.Id or source.id)
+        local row=if ref then read("productInfo","Asset",n) else source
+        if type(row)~="table" then continue end
+        local valid=true
+        for _,field in {"AssetId","assetId","Id","id","TargetId","targetId"} do
+            if row[field]~=nil and row[field]~=n then valid=false end
+        end
+        if not valid or (row.InfoType and row.InfoType~="Asset") then continue end
+        local item={AssetId=n}
+        local creator=row.CreatorName or row.creatorName or (type(row.Creator)=="table" and row.Creator.Name)
+        local name=row.Name or row.name or row.AssetName
+        if type(creator)=="string" then item.CreatorName=creator end
+        if type(name)=="string" then item.Name=name end
+        if type(row.AssetVersionId)=="number" then item.AssetVersionId=row.AssetVersionId end
+        table.insert(out,item)
+    end
+    return out
+end
+
 local function assetUri(uri)
     assert(type(uri)=="string","Expected content URI")
     return id(tonumber(uri:match("^rbxassetid://(%d+)$") or uri:match("^https://www%.roblox%.com/asset/%?id=(%d+)$")))

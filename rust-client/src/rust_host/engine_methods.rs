@@ -365,6 +365,14 @@ pub(super) fn install(ctx: &WorldRef) {
             (
                 "InsertService",
                 &[
+                    "ApproveAssetId",
+                    "ApproveAssetVersionId",
+                    "GetBaseCategories",
+                    "GetBaseSets",
+                    "GetUserCategories",
+                    "GetUserSets",
+                    "GetCollection",
+                    "Insert",
                     "GetLatestAssetVersionAsync",
                     "LoadAsset",
                     "loadAsset",

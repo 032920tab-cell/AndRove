@@ -75,6 +75,11 @@ pub trait Provider: 'static {
     /// Numeric IDs and ID-only entries resolve against local groupInfo;
     /// missing details preserve the listed ID without a network lookup.
     /// Unkeyed `avatarRules` supplies AvatarEditorService's public rules.
+    /// Archived InsertService sets: unkeyed `baseSets`, `baseCategories`
+    /// and user-ID keyed `userSets`, `userCategories` supply public set
+    /// rows. Categories default to sets if absent. `assetCollections`
+    /// takes a category ID and returns ordered asset rows or numeric IDs
+    /// referencing productInfo.Asset. These lists grant no asset access.
     /// `packages` takes a decimal package ID and returns an ordered array
     /// of asset IDs or asset rows, optionally under AssetIds, Items or data.
     /// `assetVersions` takes an asset ID and returns its latest version ID
@@ -188,6 +193,11 @@ pub(super) fn lookup(
         | "animations"
         | "animationPages"
         | "packages"
+        | "baseSets"
+        | "baseCategories"
+        | "userSets"
+        | "userCategories"
+        | "assetCollections"
         | "assetVersions"
         | "assetVersionHistory"
         | "latestVersionUri"

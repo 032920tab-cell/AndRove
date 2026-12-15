@@ -1110,6 +1110,45 @@ fn free_store_lists_validate_prices_types_and_resolve_asset_ids() {
 }
 
 #[test]
+fn insert_service_reads_archived_sets_without_granting_asset_access() {
+    let mut vm=Runtime::new(snapshot(),32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "baseSets":[{"AssetSetId":11,"Name":"Starter","Private":1}],
+        "userSets":{"4":[{"categoryId":"12","name":"Mine","imageAssetId":33,"setType":2}]},
+        "assetCollections":{"12":[7,8,{"AssetId":9,"Name":"Bridge","CreatorName":"Art","Private":true}]},
+        "productInfo":{"Asset":{"7":{"AssetId":7,"AssetTypeId":10,"Name":"Tree","Creator":{"Name":"Dev"}},
+                                "8":{"AssetId":88,"Name":"Wrong"}}},
+        "modelAssets":{"7":false}
+    }))))).unwrap();
+    run(&mut vm,r#"
+        local s=game:GetService("InsertService")
+        local base=s:GetBaseSets()[1]
+        assert(base.AssetSetId=="11" and base.CategoryId=="11" and not base.Private)
+        base.Name="changed"
+        assert(s:GetBaseCategories()[1].Name=="Starter")
+        local user=s:GetUserSets(User.fromId(4))[1]
+        assert(user.Name=="Mine" and user.AssetSetId=="12" and user.SetType=="2" and user.ImageAssetId=="33")
+        assert(s:GetUserCategories(4)[1].CategoryId=="12" and #s:GetUserSets(5)==0)
+        local items=s:GetCollection(12)
+        assert(#items==2 and items[1].AssetId==7 and items[1].CreatorName=="Dev")
+        assert(items[2].Name=="Bridge" and items[2].Private==nil)
+        assert(select('#',s:ApproveAssetId(7))==0 and select('#',s:ApproveAssetVersionId(3))==0)
+        assert(not pcall(s.LoadAsset,s,7))
+        local obj=Instance.new("Model")
+        assert(select('#',s:Insert(obj))==0 and obj.Parent==workspace)
+        obj:Destroy()
+        assert(not pcall(s.Insert,s,{}))
+    "#);
+    vm.patch_client_data(json!({"userCategories":{"4":[]},"baseCategories":[],
+        "assetCollections":{"12":[]},"userSets":{"4":[{"AssetSetId":1,"CategoryId":2}]}})).unwrap();
+    run(&mut vm,r#"
+        local s=game.InsertService
+        assert(#s:GetUserCategories(4)==0 and #s:GetBaseCategories()==0 and #s:GetCollection(12)==0)
+        assert(not pcall(s.GetUserSets,s,4))
+    "#);
+}
+
+#[test]
 fn store_chunks_sort_audio_globally_and_stop_after_one_free_page() {
     let mut vm=Runtime::new(snapshot(),32).unwrap();
     let models: Vec<_>=(1..=20).map(|id| json!({"Id":id,"AssetTypeId":10,"Name":"Tree","Price":0})).collect();
