@@ -3084,14 +3084,16 @@ fn linked_springs_balance_an_offset_load_with_torsion() {
 
 #[test]
 fn linked_springs_limit_combined_swing_torque() {
-    run(r#"
+    for damping in ["0", "320"] {
+        run(&r#"
+        local damping=DAMPING
         p.Anchored=true
         local q,b=body(0)
         q.Position=p.Position-v(0,10,0)
         a.Position,b.Position=v(1,0,0),v(1,0,0)
         local s=Instance.new("SpringConstraint",workspace)
         s.Attachment0,s.Attachment1=a,b
-        s.FreeLength,s.Stiffness,s.Damping=8,240,0
+        s.FreeLength,s.Stiffness,s.Damping=8,240,damping
         local t=Instance.new("TorsionSpringConstraint",workspace)
         t.Attachment0,t.Attachment1=a,b
         t.Stiffness,t.Damping,t.MaxTorque=0,1280,160
@@ -3101,7 +3103,14 @@ fn linked_springs_limit_combined_swing_torque() {
         assert(torque.X<0 and torque.Z<0 and math.abs(torque.Magnitude-160)<.001,tostring(torque))
         assert(math.abs(q.AssemblyAngularVelocity.Y-2)<.001)
         near(torque,-t:GetDebugAppliedTorque(0),"torque reaction")
-    "#);
+        -- Saturated damping must oppose the final swing, and the spring
+        -- must respond to that same final attachment speed.
+        local w=q.AssemblyAngularVelocity
+        near(torque,-v(w.X,0,w.Z).Unit*160,"saturated direction")
+        local speed=q.AssemblyLinearVelocity.Y+w.Z
+        near(s:GetDebugAppliedForce(1),v(0,480-(damping+1)*speed,0),"coupled force")
+    "#.replace("DAMPING", damping));
+    }
 }
 
 #[test]

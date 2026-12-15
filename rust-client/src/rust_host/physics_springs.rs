@@ -113,6 +113,7 @@ impl System {
                 };
                 if angle < 1e-10 {
                     let normal = normalize3(cross3(col1(&a), axis));
+                    self.rows[i].partner = self.rows.len();
                     self.rows.push(Row {
                         index,
                         axis: normal,
@@ -120,7 +121,6 @@ impl System {
                         compliance,
                         cap: t.cap,
                         residual: -dot3(normal, relative),
-                        partner: i,
                         ..Row::default()
                     });
                 }
@@ -172,19 +172,12 @@ impl System {
                 if r.direction != 0. {
                     bound = bound.min((r.cap.copysign(r.direction) - r.force) / r.direction);
                 }
-                r.each(&joints[r.index], bodies, |i, axis, arm| {
-                    let m = &mut self.motion[i];
-                    m.linear = add3(m.linear, scale3(axis, r.direction / bodies[i].mass));
-                    m.angular = add3(m.angular, bodies[i].spin(scale3(arm, r.direction)));
-                });
+                r.accumulate(r.direction, joints, bodies, &mut self.motion);
             }
             let mut quadratic = 0.;
             for r in &mut self.rows {
-                let mut product = r.compliance * r.direction;
-                r.each(&joints[r.index], bodies, |i, axis, arm| {
-                    let m = self.motion[i];
-                    product += h * (dot3(axis, m.linear) + dot3(arm, m.angular));
-                });
+                let product =
+                    r.compliance * r.direction + h * r.project(joints, bodies, &self.motion);
                 r.product = product;
                 quadratic += product * r.direction;
             }
@@ -214,15 +207,12 @@ impl System {
                 r.residual -= step * r.product;
             }
         }
-        // The two swing components share a single torque budget.
-        for i in self.primary..self.rows.len() {
-            let j = self.rows[i].partner;
-            let magnitude = self.rows[i].force.hypot(self.rows[j].force);
-            let cap = self.rows[i].cap;
-            if magnitude > cap {
-                self.rows[i].force *= cap / magnitude;
-                self.rows[j].force *= cap / magnitude;
-            }
+        if self.rows.len() > self.primary
+            && self.rows[..self.primary]
+                .iter()
+                .any(|r| r.partner != 0 && r.force.hypot(self.rows[r.partner].force) > r.cap)
+        {
+            self.resolve_swing_limits(joints, bodies, h);
         }
         for r in &self.rows {
             let mc = &joints[r.index];
@@ -248,9 +238,105 @@ impl System {
             );
         }
     }
+
+    // A clipped swing changes the point speeds seen by the other springs.
+    // Refine the box solution with projected block Gauss-Seidel. Scratch
+    // motion holds only changes since CG; residual tracks compliance changes.
+    fn resolve_swing_limits(
+        &mut self,
+        joints: &[MechanicalConstraintSpec],
+        bodies: &[SimulatedAssembly],
+        h: f64,
+    ) {
+        for r in &mut self.rows {
+            let mut diagonal = r.compliance;
+            r.each(&joints[r.index], bodies, |i, axis, arm| {
+                diagonal +=
+                    h * (dot3(axis, axis) / bodies[i].mass + dot3(arm, bodies[i].spin(arm)));
+            });
+            // Reuse CG scratch for the diagonal of the effective mass matrix.
+            r.product = diagonal;
+        }
+        for _ in 0..32 {
+            let mut largest = 0_f64;
+            for i in 0..self.primary {
+                let r = &self.rows[i];
+                let j = r.partner;
+                let residual =
+                    |row: &Row| row.residual - h * row.project(joints, bodies, &self.motion);
+                let mut x;
+                let mut y = 0.;
+                if j == 0 {
+                    x = (r.force + residual(r) / r.product).clamp(-r.cap, r.cap);
+                } else {
+                    let other = &self.rows[j];
+                    // The trace bounds the largest eigenvalue of this 2x2
+                    // block, so both axes can safely take the same step.
+                    let step = 1. / (r.product + other.product);
+                    x = r.force + residual(r) * step;
+                    y = other.force + residual(other) * step;
+                    let norm = x.hypot(y);
+                    if norm > r.cap {
+                        x *= r.cap / norm;
+                        y *= r.cap / norm;
+                    }
+                }
+                for (k, force) in [(i, x), (j, y)] {
+                    let row = &mut self.rows[k];
+                    let delta = force - row.force;
+                    if delta != 0. {
+                        largest = largest.max(delta.abs());
+                        row.force = force;
+                        row.residual -= row.compliance * delta;
+                        row.accumulate(delta, joints, bodies, &mut self.motion);
+                    }
+                    if j == 0 {
+                        break;
+                    }
+                }
+            }
+            if largest < 1e-9 {
+                break;
+            }
+        }
+        for r in &self.rows[..self.primary] {
+            let mc = &joints[r.index];
+            for i in [mc.ep0.body(), mc.ep1.body()].into_iter().flatten() {
+                self.motion[i] = Motion::default();
+            }
+        }
+    }
 }
 
 impl Row {
+    fn accumulate(
+        &self,
+        force: f64,
+        joints: &[MechanicalConstraintSpec],
+        bodies: &[SimulatedAssembly],
+        motion: &mut [Motion],
+    ) {
+        self.each(&joints[self.index], bodies, |i, axis, arm| {
+            let m = &mut motion[i];
+            m.linear = add3(m.linear, scale3(axis, force / bodies[i].mass));
+            m.angular = add3(m.angular, bodies[i].spin(scale3(arm, force)));
+        });
+    }
+
+    fn project(
+        &self,
+        joints: &[MechanicalConstraintSpec],
+        bodies: &[SimulatedAssembly],
+        motion: &[Motion],
+    ) -> f64 {
+        let mut sum = 0.;
+        self.each(&joints[self.index], bodies, |i, axis, arm| {
+            let m = motion[i];
+            sum += dot3(axis, m.linear) + dot3(arm, m.angular);
+        });
+        sum
+    }
+
     fn gradient(&self) -> f64 {
         if self.force.abs() >= self.cap && self.force * self.residual > 0. {
             0.
