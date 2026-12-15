@@ -96,9 +96,38 @@ enum Mode {
         lift: f64,
         accel: f64,
         brake: f64,
-        friction: f64,
+        traction: Traction,
     },
 }
+
+// One drive lives for one explicit step. Reuse the surface while successive
+// substeps hit the same part (or the same terrain material).
+struct Traction {
+    controller: SurfaceProps,
+    floor: String,
+    material: i64,
+    coefficient: f64,
+}
+
+impl Traction {
+    fn sample(&mut self, ctx: &world::WorldRef, floor: &str, material: i64) {
+        if self.floor == floor && self.material == material {
+            return;
+        }
+        let mut surface = if ctx.borrow().nodes.class_name(floor) == Some("Terrain") {
+            material_surface(material)
+        } else {
+            read_surface_props(ctx, floor)
+        };
+        // Even a default floor participates in the controller's weight blend.
+        surface.customized = true;
+        self.coefficient = combine_surface_props(self.controller, surface).0;
+        self.floor.clear();
+        self.floor.push_str(floor);
+        self.material = material;
+    }
+}
+
 pub(super) struct Drive {
     pub(super) root: String,
     sensor: Option<(String, String)>,
@@ -224,6 +253,17 @@ impl Drive {
                 return Ok(None);
             }
             part_sensor::update(lua, ctx, &sensor)?;
+            let mut traction = Traction {
+                controller: SurfaceProps {
+                    friction: prop("Friction", 2.),
+                    friction_weight: prop("FrictionWeight", 1.),
+                    customized: true,
+                    ..SurfaceProps::default()
+                },
+                floor: String::new(),
+                material: -1,
+                coefficient: 0.,
+            };
             let contact = read_ref(ctx, &sensor, "SensedPart").and_then(|floor| {
                 if floor == root || joint_graph::world_root(ctx, &floor).as_ref() != Some(&scene) {
                     return None;
@@ -238,6 +278,8 @@ impl Drive {
                     }
                 } else if dot3(normal, up) <= 1e-6 {
                     return None;
+                } else {
+                    traction.sample(ctx, &floor, read_enum_val(ctx, &sensor, "SensedMaterial").unwrap_or(-1));
                 }
                 let base = support_motion(ctx, &floor, point, point).0;
                 Some(Contact {
@@ -270,7 +312,7 @@ impl Drive {
                     lift: prop("StandSpeed", 100.),
                     accel: prop("AccelerationTime", 0.),
                     brake: prop("DecelerationTime", 0.),
-                    friction: prop("Friction", 2.),
+                    traction,
                 }
             }
         } else {
@@ -372,7 +414,8 @@ impl Drive {
                 self.facing = scale3(normalize3(plane(hit.normal, self.up)), -1.);
                 *contact = (self.facing != [0.; 3]).then_some(sample);
             }
-            Mode::Ground { contact, .. } => {
+            Mode::Ground { contact, traction, .. } => {
+                traction.sample(ctx, &hit.id, hit.material);
                 *contact = (dot3(hit.normal, self.up) > 1e-6).then_some(sample);
             }
             _ => {}
@@ -418,7 +461,7 @@ impl Drive {
                 lift,
                 accel,
                 brake,
-                friction,
+                ref traction,
             } => {
                 let Some(Contact {
                     normal,
@@ -438,7 +481,7 @@ impl Drive {
                 };
                 let change = bounded(
                     sub3(desired, plane(relative, up)),
-                    limit.min(friction * stand * h / b.mass),
+                    limit.min(traction.coefficient * stand * h / b.mass),
                 );
                 // Predict the floor height under the next footprint, so
                 // climbing a ramp does not lag a full substep behind it.
@@ -818,8 +861,29 @@ mod checks {
         }
     }
     #[test]
+    fn ground_controller_blends_conveyor_traction_by_weight() {
+        for (controller, floor, expected) in [(0, 1, 0.), (1, 3, 1.), (1, 0, 4.), (0, 0, 2.)] {
+            run(&format!(r#"
+                workspace.Gravity=10
+                local belt=workspace.Baseplate
+                belt.CustomPhysicalProperties=PhysicalProperties.new(1,0,0,{floor},1)
+                belt.AssemblyLinearVelocity=v(20,0,0)
+                m.MovingDirection=Vector3.zero
+                m.ActiveController=g
+                g.StandForce=p.AssemblyMass*20
+                g.Friction=2
+                g.FrictionWeight={controller}
+                workspace:StepPhysics(.1)
+                assert(math.abs(p.AssemblyLinearVelocity.X-{expected})<.01,tostring(p.AssemblyLinearVelocity))
+            "#))
+        }
+    }
+
+    #[test]
     fn manager_ground_releases_sliding_platform_and_follows_moving_support() {
-        for friction in [0, 2] {
+        // The platform itself slides freely over the baseplate. A controller
+        // needs sufficient weight to grip that same low-friction surface.
+        for (friction, weight) in [(0, 100), (2, 100), (2, 1)] {
             run(&format!(
                 r#"
                 local floor=Instance.new("Part",workspace)
@@ -833,11 +897,15 @@ mod checks {
                 m.MovingDirection=Vector3.zero
                 m.ActiveController=g
                 g.Friction={friction}
+                g.FrictionWeight={weight}
                 assert(g.Active and s.SensedPart==floor)
                 workspace:StepPhysics(.35)
                 assert(floor.Position.X>3.9,tostring(floor.Position))
                 if g.Friction==0 then
                     assert(p.Position.Y<3.6,tostring(p.Position))
+                elseif g.FrictionWeight==1 then
+                    assert(p.Position.X>0 and p.Position.X<floor.Position.X-1,tostring(p.Position))
+                    assert(s.SensedPart~=floor)
                 else
                     assert((p.Position-floor.Position-v(0,3.5,0)).Magnitude<.1,tostring(p.Position))
                 end

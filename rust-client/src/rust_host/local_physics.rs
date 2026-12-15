@@ -2739,12 +2739,7 @@ impl StaticCollider {
         match self.surface {
             ColliderSurface::Default => SurfaceProps::default(),
             ColliderSurface::Part(id) | ColliderSurface::Slot(_, id) => rows[id.0 as usize],
-            ColliderSurface::Terrain(code) => {
-                let Some(p) = crate::engine_physical_properties::PhysicalPropertiesValue::from_material(code.into())
-                    else { return SurfaceProps::default() };
-                let [density, friction, elasticity, friction_weight, elasticity_weight, _] = p.components().map(f64::from);
-                SurfaceProps { density, friction, elasticity, friction_weight, elasticity_weight, customized: true }
-            }
+            ColliderSurface::Terrain(code) => material_surface(code.into()),
         }
     }
 }
@@ -6092,6 +6087,13 @@ fn decode_surface_props(val: &Json) -> Option<SurfaceProps> {
         });
     }
     None
+}
+
+fn material_surface(code: i64) -> SurfaceProps {
+    let Some(p) = crate::engine_physical_properties::PhysicalPropertiesValue::from_material(code)
+        else { return SurfaceProps::default() };
+    let [density, friction, elasticity, friction_weight, elasticity_weight, _] = p.components().map(f64::from);
+    SurfaceProps { density, friction, elasticity, friction_weight, elasticity_weight, customized: true }
 }
 
 fn read_surface_props(ctx: &world::WorldRef, id: &str) -> SurfaceProps {
