@@ -105,6 +105,45 @@ fn welded_load_tips_about_the_support_independent_of_root() {
 }
 
 #[test]
+fn mixed_ledge_contacts_keep_friction_on_the_loaded_pad() {
+    run(r#"
+        workspace.Gravity=120
+        for _,angle in {0,.41} do
+            local rot=CFrame.Angles(0,angle,0)
+            for _,sign in {-1,1} do
+                for _,speed in {0,4} do
+                    local ice,grip=body(0),body(0)
+                    ice.Anchored,grip.Anchored=true,true
+                    ice.CanCollide,grip.CanCollide=true,true
+                    grip.CustomPhysicalProperties=PhysicalProperties.new(1,.6,0)
+                    ice.CFrame=rot*CFrame.new(-1.5,48,-1.5*sign)
+                    grip.CFrame=rot*CFrame.new(-1.5,48,1.5*sign)
+                    local box=body(0)
+                    box.CFrame=rot*CFrame.new(0,50,0)
+                    box.CanCollide=true
+                    box.AssemblyLinearVelocity=rot*v(speed,0,0)
+                    workspace:StepPhysics(1/60,{box})
+                    local u=rot:VectorToObjectSpace(box.AssemblyLinearVelocity)
+                    local w=rot:VectorToObjectSpace(box.AssemblyAngularVelocity)
+                    -- Only the rough pad can exert horizontal force. Both
+                    -- pads touch at x=-.5 but at opposite ends of the edge.
+                    local drag=u.X-speed
+                    assert(w.Z<-.01 and math.abs(w.X)<.001,"split pivot "..tostring(w))
+                    assert(math.abs(u.Y-.5*w.Z)<.001,"edge normal")
+                    assert(math.abs(w.Z*2/3-(drag-.5*(2+u.Y)))<.001,"torque")
+                    assert(math.abs(drag)>.01 and math.abs(drag)<.3*(2+u.Y),"traction")
+                    local z=(w.Y*2/3-.5*u.Z)/drag
+                    assert(z*sign>=.499 and z*sign<=1.001,"wrong friction arm "..z)
+                    box:Destroy()
+                    ice:Destroy()
+                    grip:Destroy()
+                end
+            end
+        end
+    "#);
+}
+
+#[test]
 fn sliding_welded_load_uses_the_combined_pivot_inertia() {
     run(r#"
         workspace.Gravity=120

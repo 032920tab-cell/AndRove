@@ -1715,7 +1715,10 @@ pub(super) fn box_support(
     { return false; }
     let mut points = Vec::new();
     let mut friction = None;
-    let mut mixed = false;
+    // Keep the common uniform case allocation-free beyond the footprint.
+    // A material seam may lie inside a straight hull edge, so the hull
+    // alone cannot tell us where tangential impulses are allowed.
+    let mut contacts: Vec<([f64; 3], f64)> = Vec::new();
     let mut height: f64 = 0.;
     for (member, index, area) in patches {
         let floor = colliders.get(index);
@@ -1734,52 +1737,68 @@ pub(super) fn box_support(
         };
         let (mu, bounce) = combine_surface_props(props, floor.surface(surfaces));
         if contact_restitution(load, bounce) != 0. { return false; }
-        mixed |= friction.is_some_and(|f| f != mu);
+        if let Some(previous) = friction {
+            if previous != mu && contacts.is_empty() {
+                contacts.extend(points.iter().map(|&p| (p, previous)));
+            }
+        }
         friction = Some(mu);
         height = h;
+        let start = points.len();
         if !box_contact::floor_points(body, &piece, &tile, &mut points) { return false; }
+        if !contacts.is_empty() {
+            contacts.extend(points[start..].iter().map(|&p| (p, mu)));
+        }
     }
     let boundary = convex_boundary(points);
     if boundary.len() < 4 { return false; }
     let travel = [body.lin_vel[0], 0., body.lin_vel[2]];
+    // With the center supported there is no tangential impulse, even
+    // if the feet have different friction coefficients, unless sliding.
+    if boundary.windows(2).all(|pair| cross3(pair[0], pair[1])[1] <= 0.) {
+        if travel != [0.; 3] { return false; }
+        body.lin_vel[1] = 0.;
+        return true;
+    }
+    if !contacts.is_empty() {
+        // Use geometric order, independent of the scene's insertion order.
+        contacts.sort_unstable_by(|(a, ma), (b, mb)| {
+            a[0].total_cmp(&b[0]).then(a[2].total_cmp(&b[2])).then(ma.total_cmp(mb))
+        });
+        contacts.dedup();
+        body.ensure_inertia(ctx);
+        return vertex_ledge(body, contacts.into_iter(), travel, height, load);
+    }
+    let mu = friction.unwrap_or_default();
     if travel != [0.; 3] {
-        if mixed { return false; }
-        let mu = friction.unwrap_or_default();
-        if !boundary.windows(2).any(|p| cross3(p[0], p[1])[1] > 1e-9) { return false; }
         if !body.compound() && sliding_ledge(body, &boundary, travel, height, load, mu) {
             return true;
         }
         body.ensure_inertia(ctx);
-        return oblique_ledge(body, &boundary, travel, height, load, mu);
+        return vertex_ledge(body, boundary[1..].iter().map(|&p| (p, mu)), travel, height, load);
     }
-    // With the center supported there is no tangential impulse, even
-    // if the feet have different friction coefficients.
-    if boundary.windows(2).all(|pair| cross3(pair[0], pair[1])[1] <= 0.) {
-        body.lin_vel[1] = 0.;
-        return true;
-    }
-    if mixed { return false; }
     body.ensure_inertia(ctx);
-    solve_ledge(body, [0.; 3], Some(&boundary), load, friction.unwrap_or_default(), height)
+    solve_ledge(body, [0.; 3], Some(&boundary), load, mu, height)
 }
 
 // For oblique motion the friction impulse can also cause yaw. Solve
 // normal and tangential impulses together at the support vertices.
 // Accumulate each impulse so a corner can unload as another takes over.
-fn oblique_ledge(
-    body: &mut SimulatedAssembly, boundary: &[[f64; 3]], travel: [f64; 3],
-    h: f64, load: f64, mu: f64,
+fn vertex_ledge(
+    body: &mut SimulatedAssembly, contacts: impl ExactSizeIterator<Item = ([f64; 3], f64)>,
+    travel: [f64; 3], h: f64, load: f64,
 ) -> bool {
     if body.inertia.is_none() { return false; }
     struct Vertex {
+        mu: f64,
         arm: [f64; 3],
         spin: [[f64; 3]; 3],
         normal_gain: f64,
         tangent_gain: f64,
         impulse: [f64; 3],
     }
-    let mut vertices = Vec::with_capacity(boundary.len() - 1);
-    for &[x, _, z] in &boundary[1..] {
+    let mut vertices = Vec::with_capacity(contacts.len());
+    for ([x, _, z], mu) in contacts {
         let arm = [x, -h, z];
         // Map unit velocity changes at the center to angular changes
         // once per vertex, outside the contact iterations.
@@ -1790,7 +1809,7 @@ fn oblique_ledge(
         // A shared tangent step preserves the direction of sliding
         // friction when projecting onto the circular Coulomb limit.
         let tangent_gain = 1. / (1. + response[0][0].max(response[2][2]) + response[0][2].abs());
-        vertices.push(Vertex { arm, spin, normal_gain, tangent_gain, impulse: [0.; 3] });
+        vertices.push(Vertex { mu, arm, spin, normal_gain, tangent_gain, impulse: [0.; 3] });
     }
     let mut linear = [travel[0], -load, travel[2]];
     let mut angular = [0.; 3];
@@ -1804,7 +1823,7 @@ fn oblique_ledge(
                 old[0] - velocity[0] * v.tangent_gain, 0.,
                 old[2] - velocity[2] * v.tangent_gain,
             ];
-            let fraction = (mu * normal / len3(tangent).max(1e-20)).min(1.);
+            let fraction = (v.mu * normal / len3(tangent).max(1e-20)).min(1.);
             v.impulse = [tangent[0]*fraction, normal, tangent[2]*fraction];
             let delta = sub3(v.impulse, old);
             largest = largest.max(dot3(delta, delta));
