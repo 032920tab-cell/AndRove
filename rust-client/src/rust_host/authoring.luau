@@ -191,11 +191,4 @@ function M.SetPrimaryPart(folder,p)
     assert(p==nil or (is(p,"BasePart") and p:IsDescendantOf(folder)),"Expected a part in the generated folder")
     internal(folder).primary=p
 end
-function M.GetSchema(o)
-    local out={Name=o.SchemaName,Fields={}}
-    for _,item in o:GetChildren() do
-        if item:IsA("ValueBase") then out.Fields[item.Name]=typeof(item.Value) end
-    end
-    return out
-end
 return M

@@ -76,6 +76,25 @@ fn collectgarbage_accepts_only_count_and_answers_whole_kilobytes() {
 }
 
 #[test]
+fn feature_sessions_recheck_capability_on_each_read() {
+    let (lua, _ctx, sched) = setup();
+    run(&lua, &sched, r#"
+        local svc=game:GetService("FeatureMatchingService")
+        local schema={Name="Single",Channels={{Name="X",Dimensions=1}}}
+        local b=buffer.create(4)
+        buffer.writef32(b,0,1)
+        local t=svc:CreateTable(schema,b,b,b)
+        local session=svc:Load(t)
+        local read=session.GetFeatureRow
+        setthreadidentity(2)
+        local ok,err=pcall(svc.Load,svc,t)
+        assert(not ok and tostring(err):find("lacking capability InternalTest",1,true),tostring(err))
+        ok,err=pcall(read,session,0)
+        assert(not ok and tostring(err):find("lacking capability InternalTest",1,true),tostring(err))
+    "#);
+}
+
+#[test]
 fn game_scripts_lack_plugin_and_internal_test_capabilities() {
     let (lua, _ctx, sched) = setup();
     run(&lua, &sched, r#"

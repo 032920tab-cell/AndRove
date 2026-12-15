@@ -64,6 +64,51 @@ fn restricted_methods_are_callable_but_reject_client_requests() -> Result<()> {
 }
 
 #[test]
+fn feature_tables_keep_authored_buffers_and_schema_across_clones() -> Result<()> {
+    let (lua, _w) = setup()?;
+    lua.load(r#"
+        local svc=game:GetService("FeatureMatchingService")
+        local function floats(...)
+            local b=buffer.create(select('#',...)*4)
+            for i,n in {...} do buffer.writef32(b,(i-1)*4,n) end
+            return b
+        end
+        local schema={Name="Motion",Channels={{Name="Speed",Dimensions=1},{Name="Turn",Dimensions=1}},
+            TagColumns={"Surface"}}
+        local raw=floats(3,8,5,2)
+        local columns={Surface={"Grass","Road"},Clip={10,20}}
+        local t=svc:CreateTable(schema,raw,floats(1,2),floats(2,3),columns)
+        assert(t:IsA("FeatureMatchingTable") and t.SchemaName=="Motion" and not t.Parent)
+        schema.Channels[1].Name="edited"
+        columns.Clip[1]=99
+        buffer.writef32(raw,0,0)
+        t:GetSchema().Channels[1].Name="changed"
+        local clone=t:Clone()
+        t:Destroy()
+        assert(clone:GetSchema().Channels[1].Name=="Speed")
+        local session=svc:Load(clone)
+        assert(session:IsA("Object") and session:IsA("FeatureMatchingSession"))
+        clone:Destroy()
+        assert(session:GetSchemaName()=="Motion" and session:GetDimensionCount()==2 and session:GetRowCount()==2)
+        assert(session:GetChannels()[2].Name=="Turn" and session:GetTagColumns()[1]=="Surface")
+        local rows=session:GetFeatureRows({1,0})
+        assert(buffer.readf32(rows[1],0)==5 and buffer.readf32(rows[2],0)==3)
+        buffer.writef32(rows[2],0,99)
+        assert(buffer.readf32(session:GetFeatureRow(0),0)==3)
+        assert(session:GetMetadataRow(0).Clip==10 and session:GetMetadataRow(1).Surface=="Road")
+        assert(not pcall(session.GetFeatureRow,session,2))
+        assert(not pcall(session.GetFeatureRows,session,{[1]=1,[3]=0}))
+        assert(not pcall(session.GetChannels,svc))
+        local cyclic={}
+        cyclic.Channels=cyclic
+        assert(not pcall(svc.CreateTable,svc,cyclic,raw,floats(1,2),floats(2,3)))
+        assert(not pcall(svc.Load,svc,Instance.new("Folder")))
+        assert(not pcall(svc.CreateTable,svc,schema,buffer.create(7),floats(1,2),floats(2,3)))
+        assert(not pcall(svc.CreateTable,svc,schema,raw,floats(1,2),floats(2,3),{Clip={1}}))
+    "#).exec()
+}
+
+#[test]
 fn feature_search_parameters_keep_independent_typed_snapshots() -> Result<()> {
     let (lua, _w) = setup()?;
     lua.load(r#"

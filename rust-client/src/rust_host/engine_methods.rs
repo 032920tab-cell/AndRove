@@ -231,6 +231,15 @@ pub(super) fn watch_generator(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<()>
 pub(super) fn install(ctx: &WorldRef) {
     commerce::install(ctx);
     feature_params::install(ctx);
+    local_methods(
+        ctx,
+        "Rove.FeatureTables",
+        include_str!("feature_tables.luau"),
+        &[
+            ("FeatureMatchingService", &["CreateTable", "Load"]),
+            ("FeatureMatchingTable", &["GetSchema"]),
+        ],
+    );
     const RECS: &str = include_str!("recommendations.luau");
     local_methods(ctx, "Rove.Recommendations", RECS, &[
         ("RecommendationService", &["LogActionEvent", "LogImpressionEvent", "LogPreferenceEvent"]),
@@ -740,7 +749,6 @@ pub(super) fn install(ctx: &WorldRef) {
                 &["GetUserIdAccessList", "SetUserIdAccessList"],
             ),
             ("GeneratedFolder", &["SetPrimaryPart"]),
-            ("FeatureMatchingTable", &["GetSchema"]),
         ],
     );
 }
@@ -760,15 +768,15 @@ fn local_methods(ctx: &WorldRef, slot: &'static str, source: &'static str, group
 
 const STATE: &str = "Rove.Engine.InstanceState";
 
-// Only the immutable key data follows a clone, never active playback.
-pub(super) fn clone_waveform(lua: &Lua, source: &str, target: &str) -> Result<()> {
+// Share immutable authored data, never active playback or session state.
+pub(super) fn clone_authored(lua: &Lua, source: &str, target: &str, key: &str) -> Result<()> {
     let Some(objects) = lua.named_registry_value::<Option<Table>>(STATE)? else {
         return Ok(());
     };
     if let Some(state) = objects.raw_get::<Option<Table>>(source)? {
-        if let Some(keys) = state.raw_get::<Option<Table>>("waveform")? {
+        if let Some(keys) = state.raw_get::<Option<Table>>(key)? {
             let copy = lua.create_table_with_capacity(0, 1)?;
-            copy.raw_set("waveform", keys)?;
+            copy.raw_set(key, keys)?;
             objects.raw_set(target, copy)?;
         }
     }
@@ -927,6 +935,10 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
             Some(super::avatar_collision::binding(lua,ctx)?)
         } else if slot == "Rove.SessionViews" {
             Some(super::web_lookup::server_friends(lua, ctx)?)
+        } else if slot == "Rove.FeatureTables" {
+            Some(lua.create_function(|lua, name: String| {
+                super::reflection::check_method_capability(lua, "FeatureMatchingSession", &name)
+            })?)
         } else {
             None
         },
