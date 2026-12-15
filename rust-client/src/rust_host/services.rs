@@ -3505,8 +3505,21 @@ fn starter_gui_method(
                     };
                     out.push_back(event);
                 }
-                // BlockPlayerPrompt's list of the user's blocked ids: none here.
-                "GetBlockedUserIds" => out.push_back(Value::Table(lua.create_table()?)),
+                "GetBlockedUserIds" => {
+                    let mut ids = Vec::new();
+                    if let Some(owner) = local_player_id(ctx).map(|p| player_user_id(ctx, &p)).filter(|u| *u > 0) {
+                        let mut seen = std::collections::HashSet::new();
+                        super::client_data::visit_list(lua, ctx, owner, "blockedUserIds", |row| {
+                            if let Some(uid) = service_pages::friend_id(row) {
+                                if uid != owner && seen.insert(uid) {
+                                    ids.push(uid);
+                                }
+                            }
+                            Ok(true)
+                        })?;
+                    }
+                    out.push_back(Value::Table(lua.create_sequence_from(ids)?));
+                }
                 _ => {
                     return Err(mlua::Error::RuntimeError(format!(
                         "GetCore: {key} has not been registered by the CoreScripts"
@@ -8388,6 +8401,26 @@ fn chat_readonly_setter(
     Ok(false)
 }
 
+fn can_invite(lua: &Lua, ctx: &WorldRef, player: &str, recipient: Option<i64>) -> bool {
+    if local_player_id(ctx).as_deref() != Some(player) {
+        return false;
+    }
+    let uid = player_user_id(ctx, player);
+    if uid <= 0 || recipient.is_some_and(|id| id <= 0 || id == uid) {
+        return false;
+    }
+    let Some(row) = super::client_data::keyed_record(lua, ctx, "gameInvites", &uid.to_string())
+        else { return false };
+    if ["UserId", "userId"].iter().any(|k| row.get(*k).is_some_and(|v| v.as_i64() != Some(uid))) {
+        return false;
+    }
+    match recipient {
+        None => row.as_bool().or_else(|| row["canInvite"].as_bool()) == Some(true),
+        Some(id) => row.get("canInvite").is_none_or(|v| v.as_bool() == Some(true))
+            && row["recipients"][id.to_string()].as_bool() == Some(true),
+    }
+}
+
 fn social_service_method(
     lua: &Lua,
     ctx: &WorldRef,
@@ -8407,13 +8440,12 @@ fn social_service_method(
                     "CanSendGameInviteAsync expects (player, recipientId?)".into(),
                 ));
             }
-            let _player_id = live_player_arg(ctx, values.first(), method)?;
-            if let Some(recipient_val) = values.get(1) {
-                if !matches!(recipient_val, Value::Nil) {
-                    let _ = service_i64_arg(Some(recipient_val), method, "recipientId")?;
-                }
-            }
-            out.push_back(Value::Boolean(false));
+            let player = live_player_arg(ctx, values.first(), method)?;
+            let recipient = match values.get(1) {
+                None | Some(Value::Nil) => None,
+                arg => Some(service_i64_arg(arg, method, "recipientId")?),
+            };
+            out.push_back(Value::Boolean(can_invite(lua, ctx, &player, recipient)));
         }
         "PromptGameInvite" => {
             if values.is_empty() || values.len() > 2 {

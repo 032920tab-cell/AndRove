@@ -85,6 +85,43 @@ impl headless_luau::rust_host::client_data::Provider for LocalCatalog {
 }
 
 #[test]
+fn local_social_records_are_scoped_paged_and_replaceable() {
+    let mut initial = snapshot();
+    initial["nodes"].as_array_mut().unwrap().push(json!({
+        "id":"other","name":"Other","class_name":"Player","parent":"players","properties":{"UserId":8}
+    }));
+    let mut vm = Runtime::new(initial,32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "gameInvites":{"4":{"userId":4,"canInvite":true,"recipients":{"8":true,"9":false}},"8":true},
+        "blockedUserIds":{"4":{"userId":4,"data":[9,4,-1,9,{"id":10,"name":"private"}],"nextPageCursor":"next"},"8":[44]},
+        "blockedUserPages":{"4":{"next":{"data":[{"id":11,"Id":12},12,10]}}}
+    }))))).unwrap();
+    run(&mut vm,r#"
+        social=game:GetService("SocialService")
+        player=game.Players.LocalPlayer
+        gui=game:GetService("StarterGui")
+        assert(social:CanSendGameInviteAsync(player))
+        assert(social:CanSendGameInviteAsync(player,8))
+        assert(not social:CanSendGameInviteAsync(player,9))
+        assert(not social:CanSendGameInviteAsync(player,99))
+        assert(not social:CanSendGameInviteAsync(game.Players.Other))
+        local blocked=gui:GetCore("GetBlockedUserIds")
+        assert(table.concat(blocked,",")=="9,10,12")
+        blocked[1]=88
+        assert(gui:GetCore("GetBlockedUserIds")[1]==9)
+    "#);
+    vm.patch_client_data(json!({"gameInvites":{"4":{"userId":8,"canInvite":true,"recipients":{"8":true}}},
+        "blockedUserIds":{"4":[]}})).unwrap();
+    run(&mut vm,r#"
+        assert(not social:CanSendGameInviteAsync(player))
+        assert(not social:CanSendGameInviteAsync(player,8))
+        assert(#gui:GetCore("GetBlockedUserIds")==0)
+    "#);
+    vm.patch_client_data(json!({"blockedUserIds":{"4":{"userId":8,"data":[44]}}})).unwrap();
+    run(&mut vm,r#"assert(not pcall(gui.GetCore,gui,"GetBlockedUserIds"))"#);
+}
+
+#[test]
 fn pass_ownership_tracks_session_changes_and_validates_both_ids() {
     let mut initial = snapshot();
     initial["client_api"]["passOwnership"] = json!({"4":{

@@ -257,6 +257,11 @@ pub trait Provider: 'static {
     /// profiles are omitted from pages, not from membership checks.
     /// For {data, nextPageCursor} lists use `friendPageChunks` keyed
     /// by user ID and cursor. Lowercase id/name/displayName are accepted.
+    /// `blockedUserIds` and `blockedUserPages` use the same paging format
+    /// for the local user's blocked IDs. `gameInvites` maps the local user
+    /// ID to a general boolean or {userId,canInvite,recipients:{id:bool}}.
+    /// Only explicit recipient entries answer targeted queries. These
+    /// records never authorize sending an invitation.
     /// `userInfo` uses decimal user IDs; `userIds` uses lowercase usernames.
     /// Snapshot userInfo rows also allow reverse lookup when unambiguous.
     /// Unkeyed teleportArrival is read once per world. Supply only client-
@@ -355,6 +360,9 @@ pub(super) fn lookup(
         | "friendsOnline"
         | "friendPages"
         | "friendPageChunks"
+        | "blockedUserIds"
+        | "blockedUserPages"
+        | "gameInvites"
         | "gamePlaces"
         | "gamePlacePages"
         | "developerProducts"
@@ -452,6 +460,7 @@ pub(super) fn visit_list(
     let (continuations, fields) = match topic {
         "groupRoles" => ("groupRolePages", ["UserId", "userId"]),
         "friendPages" => ("friendPageChunks", ["UserId", "userId"]),
+        "blockedUserIds" => ("blockedUserPages", ["UserId", "userId"]),
         "gamePlaces" => ("gamePlacePages", ["UniverseId", "universeId"]),
         "developerProducts" => ("developerProductPages", ["UniverseId", "universeId"]),
         _ => return Err(Error::runtime("Unknown list topic")),
