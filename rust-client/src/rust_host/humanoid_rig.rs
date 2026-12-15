@@ -387,7 +387,9 @@ pub(super) fn build(
         .filter(|p| world::is_a(ctx, p, "Model"))
         .ok_or_else(|| err("Humanoid has no character model"))?;
     crate::rust_host::humanoid_health::rebuilding(lua, humanoid, || {
-        rebuild(lua, ctx, humanoid, &model, None, None)
+        crate::rust_host::geometry::SplitMotion::during_rig_edit(lua, ctx, humanoid, || {
+            rebuild(lua, ctx, humanoid, &model, None, None)
+        })
     })?;
     Ok(MultiValue::new())
 }

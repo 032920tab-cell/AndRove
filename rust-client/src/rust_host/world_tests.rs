@@ -203,6 +203,48 @@ fn humanoid_rig_scales_from_baseline_and_aligns_scaled_sockets() -> mlua::Result
 }
 
 #[test]
+fn moving_rig_keeps_root_point_velocity_across_build_scale_and_reset() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        for _,movingBeforeBuild in {false,true} do
+            local rig=Instance.new("Model",workspace)
+            local h=Instance.new("Humanoid",rig)
+            h.RigType=Enum.HumanoidRigType.R15
+            local root=Instance.new("Part",rig)
+            root.Name,root.RootPriority="HumanoidRootPart",127
+            root.CFrame=CFrame.new(3,4,5)*CFrame.Angles(0,0,0.2)
+            local torso=Instance.new("Part",rig)
+            torso.Name="UpperTorso"
+            local a,b=Instance.new("Attachment",root),Instance.new("Attachment",torso)
+            a.Name,b.Name="RootRigAttachment","RootRigAttachment"
+            b.Position=-Vector3.yAxis
+            local height=Instance.new("NumberValue",h)
+            height.Name,height.Value="BodyHeightScale",1
+            if not movingBeforeBuild then h:BuildRigFromAttachments() end
+            local spin=Vector3.new(0,0,3)
+            root.AssemblyLinearVelocity=Vector3.new(4,5,6)
+            root.AssemblyAngularVelocity=spin
+            local point=root.Position
+            local speed=root:GetVelocityAtPosition(point)
+            local center=root.AssemblyCenterOfMass
+            for _,factor in {2,2,0.5,1} do
+                height.Value=factor
+                h:BuildRigFromAttachments()
+                assert(torso.AssemblyRootPart==root)
+                if factor==2 then assert((root.AssemblyCenterOfMass-center).Magnitude>0.01) end
+                for _,p in {root,torso} do
+                    local drift=(p:GetVelocityAtPosition(point)-speed).Magnitude
+                    assert(drift<0.001,p.Name.." drift "..drift.." initial "..tostring(movingBeforeBuild))
+                    assert((p.AssemblyAngularVelocity-spin).Magnitude<0.001,"spin")
+                end
+            end
+        end
+    "#).exec()
+}
+
+#[test]
 fn scaled_nested_attachment_chains_align_on_first_rebuild_and_reset() -> mlua::Result<()> {
     let lua = Lua::new();
     let world = fixture();

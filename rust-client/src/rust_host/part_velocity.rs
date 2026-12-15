@@ -506,7 +506,13 @@ impl SplitMotion {
             .ok().and_then(|v| world::ref_id(&v));
         let before = root_part().and_then(|id| {
             let model = ctx.borrow().nodes.live_parent(humanoid)?;
-            let motion = Self::from_part(ctx, &id, &[])?;
+            // The first BuildRigFromAttachments can start with a moving
+            // root that has no rigid links yet. Its velocity field still
+            // defines how the newly attached limbs should move.
+            let motion = Self::sample(ctx, &id, &[], true)?;
+            if motion.parts.len() == 1 && motion.linear == [0.; 3] && motion.angular == [0.; 3] {
+                return None;
+            }
             if motion.was_anchored || !motion.parts.iter().all(|p| world::is_inside(ctx, p, &model)) {
                 return None;
             }
