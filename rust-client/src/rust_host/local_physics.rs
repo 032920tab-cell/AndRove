@@ -2045,7 +2045,7 @@ fn active_mechanical_constraint_parts(
 fn moving_support_load(
     ctx: &world::WorldRef, id: &str, class: &str, part: &str, attachments: [&str; 2], reversed: bool,
 ) -> bool {
-    if !matches!(class, "PrismaticConstraint" | "HingeConstraint" | "BallSocketConstraint"
+    if !matches!(class, "PrismaticConstraint" | "CylindricalConstraint" | "HingeConstraint" | "BallSocketConstraint"
         | "RodConstraint" | "RopeConstraint" | "SpringConstraint" | "PlaneConstraint")
         || !part_has_active_local_velocity(ctx, part)
     {
@@ -2056,8 +2056,36 @@ fn moving_support_load(
     let Some((origin, _)) = read_part_frame(ctx, part) else { return false };
     let (velocity, angular) = support_motion(ctx, part, origin, point);
     match class {
-        "PrismaticConstraint" => non_zero_vec3(angular)
-            || non_zero_vec3(cross3(col0(&frame), velocity)),
+        "PrismaticConstraint" | "CylindricalConstraint" => {
+            let Some((tip, other)) = read_attachment_world_frame(ctx, other_att) else { return false };
+            let (rail, slider) = if reversed { (other, frame) } else { (frame, other) };
+            let axis = col0(&rail);
+            let delta = if reversed { sub3(point, tip) } else { sub3(tip, point) };
+            let relative = if reversed { velocity } else {
+                scale3(add3(velocity, cross3(angular, delta)), -1.)
+            };
+            if non_zero_vec3(cross3(axis, relative)) || (if class == "PrismaticConstraint" {
+                non_zero_vec3(angular)
+            } else {
+                non_zero_vec3(cross3(col0(&slider), angular))
+            }) {
+                return true;
+            }
+            let speed = dot3(relative, axis);
+            if speed.abs() <= 1e-6 { return false; }
+            if read_bool(ctx, id, "LimitsEnabled") == Some(true) {
+                let a = read_number(ctx, id, "LowerLimit").unwrap_or(0.);
+                let b = read_number(ctx, id, "UpperLimit").unwrap_or(5.);
+                let stop = slider::Stop::at(dot3(delta, axis), a.min(b), a.max(b));
+                if stop.target(speed, 0.).is_some() { return true; }
+            }
+            match read_enum_val(ctx, id, "ActuatorType") {
+                Some(1) => read_number_allow_inf(ctx, id, "MotorMaxForce").unwrap_or(0.) > 0.
+                    && read_number_allow_inf(ctx, id, "MotorMaxAcceleration").unwrap_or(f64::INFINITY) > 0.,
+                Some(2) => read_number_allow_inf(ctx, id, "ServoMaxForce").unwrap_or(0.) > 0.,
+                _ => false,
+            }
+        }
         "HingeConstraint" => non_zero_vec3(velocity)
             || non_zero_vec3(cross3(col0(&frame), angular)),
         "BallSocketConstraint" => non_zero_vec3(velocity),
@@ -5047,19 +5075,13 @@ fn project_mechanical_constraint(
             let delta = sub3(p1, p0);
             let s = dot3(delta, axis);
             let perp = sub3(delta, scale3(axis, s));
-            let mut total_pos_err = perp;
-
             let (lo, hi) = (lower_limit.min(upper_limit), lower_limit.max(upper_limit));
-            let mut limit_hit: Option<bool> = None;
-            if limits_enabled {
-                if s < lo {
-                    total_pos_err = add3(total_pos_err, scale3(axis, s - lo));
-                    limit_hit = Some(true);
-                } else if s > hi {
-                    total_pos_err = add3(total_pos_err, scale3(axis, s - hi));
-                    limit_hit = Some(false);
-                }
-            }
+            let (station, limit_hit) = if limits_enabled {
+                (s.clamp(lo, hi), slider::Stop::at(s, lo, hi))
+            } else {
+                (s, slider::Stop::Free)
+            };
+            let total_pos_err = add3(perp, scale3(axis, s - station));
 
             if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
                 assemblies[asm_idx].pos = add3(
@@ -5084,19 +5106,11 @@ fn project_mechanical_constraint(
             }
             // The rail carries the slider at its corrected station, not
             // the overshoot distance it had before the end stop.
-            let station = if limits_enabled { s.clamp(lo, hi) } else { s };
             let dv = sub3(sub3(v1, v0), cross3(w0, scale3(axis, station)));
             let vs = dot3(dv, axis);
             let mut vel_corr = sub3(dv, scale3(axis, vs));
-            if let Some(is_lower) = limit_hit {
-                if (is_lower && vs < 0.0) || (!is_lower && vs > 0.0) {
-                    let e = if vs.abs() > BOUNCE_VELOCITY_THRESHOLD {
-                        restitution
-                    } else {
-                        0.0
-                    };
-                    vel_corr = add3(vel_corr, scale3(axis, (1.0 + e) * vs));
-                }
+            if let Some(target) = limit_hit.target(vs, restitution) {
+                vel_corr = add3(vel_corr, scale3(axis, vs - target));
             }
             if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
                 assemblies[asm_idx].lin_vel = add3(

@@ -1,6 +1,40 @@
 //! A free prismatic pair has one common rotation and one relative slide.
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) enum Stop {
+    Free,
+    Lower,
+    Upper,
+    Locked,
+}
+
+impl Stop {
+    pub(super) fn at(position: f64, lo: f64, hi: f64) -> Self {
+        if lo == hi {
+            Self::Locked
+        } else if position <= lo {
+            Self::Lower
+        } else if position >= hi {
+            Self::Upper
+        } else {
+            Self::Free
+        }
+    }
+
+    // A zero-width rail has no travel in which to rebound.
+    pub(super) fn target(self, speed: f64, bounce: f64) -> Option<f64> {
+        match self {
+            Self::Locked => Some(0.),
+            Self::Free => None,
+            Self::Lower if speed >= 0. => None,
+            Self::Upper if speed <= 0. => None,
+            _ if speed.abs() > BOUNCE_VELOCITY_THRESHOLD => Some(-bounce * speed),
+            _ => Some(0.),
+        }
+    }
+}
+
 pub(super) fn align(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
     let (_, a, ..) = eval_endpoint(&mc.ep0, bodies);
     let (_, b, ..) = eval_endpoint(&mc.ep1, bodies);
@@ -44,7 +78,7 @@ pub(super) fn velocity(
     b: &mut SimulatedAssembly,
     axis: [f64; 3],
     position_error: [f64; 3],
-    stop: Option<bool>,
+    stop: Stop,
     bounce: f64,
 ) {
     let total = a.mass + b.mass;
@@ -74,12 +108,8 @@ pub(super) fn velocity(
         return;
     };
     let mut slide = axial - dot3(c, omega);
-    if stop.is_some_and(|lower| if lower { slide < 0. } else { slide > 0. }) {
-        slide = if slide.abs() > BOUNCE_VELOCITY_THRESHOLD {
-            -bounce * slide
-        } else {
-            0.
-        };
+    if let Some(target) = stop.target(slide, bounce) {
+        slide = target;
         let Ok(locked) =
             geometry::assembly_inertia::solve(inertia, sub3(momentum, scale3(c, mu * slide)))
         else {

@@ -204,6 +204,53 @@ fn hinge_uses_support_motion_and_motor_speed_relative_to_the_pivot() {
 }
 
 #[test]
+fn moving_rails_engage_only_outward_stops_and_hold_locked_sliders() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 0
+        cases = {}
+        local function pair(cls,reverse,x,speed,expected,locked)
+            local base = Instance.new("Part",workspace)
+            base.Anchored,base.CanCollide = true,false
+            base.Position = Vector3.new(0,50,#cases*10)
+            local tip = Instance.new("Part",workspace)
+            tip.Anchored,tip.CanCollide = false,false
+            tip.Position = base.Position+Vector3.new(x,0,0)
+            local a,b = Instance.new("Attachment",base),Instance.new("Attachment",tip)
+            local c = Instance.new(cls,workspace)
+            c.Attachment0,c.Attachment1 = if reverse then b else a,if reverse then a else b
+            c.LimitsEnabled,c.Restitution = true,.5
+            c.LowerLimit,c.UpperLimit = if locked then 0 else -3,if locked then 0 else 3
+            table.insert(cases,{base,tip,speed,expected,cls})
+            return c
+        end
+        for _,cls in {"PrismaticConstraint","CylindricalConstraint"} do
+            for _,reverse in {false,true} do
+                for _,sign in {-1,1} do
+                    pair(cls,reverse,3*sign,-4*sign,-6*sign,false)
+                    pair(cls,reverse,3*sign,4*sign,0,false)
+                    pair(cls,reverse,0,4*sign,4*sign,true)
+                    pair(cls,reverse,0,4*sign,0,false)
+                    local brake = pair(cls,reverse,0,4*sign,4*sign,false)
+                    brake.ActuatorType = Enum.ActuatorType.Motor
+                    brake.Velocity,brake.MotorMaxForce,brake.MotorMaxAcceleration = 0,1e6,1e6
+                end
+            end
+        end
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 6, 1./60.);
+    lua.load("for _,t in cases do t[1].AssemblyLinearVelocity = Vector3.new(t[3],0,0) end")
+        .exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+    lua.load(r#"
+        for i,t in cases do
+            local actual = t[2].AssemblyLinearVelocity.X
+            assert(math.abs(actual-t[4])<1e-4, i.." "..t[5].." got "..actual.." expected "..t[4])
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn rotating_plane_wakes_at_the_projected_point() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"
