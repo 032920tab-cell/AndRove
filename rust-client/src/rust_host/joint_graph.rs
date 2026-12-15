@@ -23,12 +23,12 @@ pub(crate) enum Scope {
     All,
     Rigid,
 }
+pub(crate) const RIGID_CLASSES: &[&str] = &[
+    "Weld", "Snap", "ManualWeld", "Motor", "Motor6D", "WeldConstraint",
+    "AnimationConstraint", "RigidConstraint",
+];
 pub(crate) fn rigid_class(class: &str) -> bool {
-    matches!(
-        class,
-        "Weld" | "Snap" | "ManualWeld" | "Motor" | "Motor6D" | "WeldConstraint"
-            | "AnimationConstraint" | "RigidConstraint"
-    )
+    RIGID_CLASSES.contains(&class)
 }
 /// Rigid joints without writable C0/C1. Socket joints take their offsets
 /// from the live attachment chains; weld constraints keep the captured pose.

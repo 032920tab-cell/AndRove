@@ -7847,6 +7847,7 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
     super::lifecycle::destroy_script_instances(lua, &script_ids)?;
     let mut splits = Vec::new();
     let mut sockets = std::collections::HashSet::new();
+    let mut rigid_graph = None;
     for id in &selected {
         let w = ctx.borrow();
         if w.nodes.server_owned(id) != Some(false) { continue; }
@@ -7855,15 +7856,17 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
             continue;
         }
         let joint = w.nodes.class_name(id).is_some_and(super::joint_graph::rigid_class);
-        // A part can be removed while its welds live elsewhere. Avoid
-        // building the graph for stationary parts or unrelated instances.
-        let spinning = local_fields(&w, id)
-            .and_then(|fields| fields.vector_or_raw("AssemblyAngularVelocity"))
-            .is_some_and(|value| value != Ok([0.; 3]));
+        // Removing even a stationary support can split a chain whose
+        // joints live outside this subtree. Resolve the graph once.
+        let endpoint = !joint && w.nodes.class_name(id).is_some_and(|c| class_is_a_pub(c, "BasePart"))
+            && w.nodes.static_class_count(super::joint_graph::RIGID_CLASSES) != 0;
         drop(w);
         let motion = if joint {
             super::geometry::SplitMotion::capture(ctx, id, &splits)
-        } else if spinning && is_a(ctx, id, "BasePart") {
+        } else if endpoint && rigid_graph.get_or_insert_with(|| {
+            use super::joint_graph::{Graph, Scope};
+            Graph::build(ctx, Scope::Rigid).ok()
+        }).as_ref().is_some_and(|g| g.incident.contains_key(id.as_str())) {
             super::geometry::SplitMotion::from_part(ctx, id, &splits)
         } else {
             None

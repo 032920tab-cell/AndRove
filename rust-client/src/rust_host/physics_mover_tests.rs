@@ -35,6 +35,42 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn releasing_stationary_anchored_chain_wakes_only_the_free_fragment() {
+    for release in ["joint.Enabled=false", "joint:Destroy()", "anchor:Destroy()", "joint.Parent=nil",
+        "joint.Parent=workspace; anchor:Destroy()"] {
+        let (lua,ctx,sched) = tests::setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 100
+            local function box(x)
+                local p = Instance.new("Part",workspace)
+                p.Size = Vector3.one*2
+                p.Position = Vector3.new(x,50,0)
+                return p
+            end
+            local function weld(a,b)
+                local w = Instance.new("WeldConstraint",a)
+                w.Part0,w.Part1 = a,b
+                return w
+            end
+            anchor,link,wall,untouched = box(0),box(4),box(8),box(12)
+            anchor.Anchored = true
+            joint = weld(anchor,link)
+            weld(link,wall)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
+        lua.load("assert(wall.Position.Y==50)").exec().unwrap();
+        lua.load(release).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+        lua.load(r#"
+            assert(wall.Position.Y<49.6,"fragment did not fall")
+            assert(math.abs(link.Position.Y-wall.Position.Y)<.001)
+            assert(untouched.Position.Y==50)
+            if anchor.Parent then assert(anchor.Position.Y==50) end
+        "#).set_name(release).exec().unwrap();
+    }
+}
+
+#[test]
 fn pinned_members_do_not_spend_manual_work_budget() {
     run(r#"
         local parts = {p}

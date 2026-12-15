@@ -1106,6 +1106,16 @@ fn step_physics_method(
     Ok(MultiValue::new())
 }
 
+/// A rigid split can release a stationary local body without a velocity
+/// write. Schedule it directly, without emitting a synthetic movement intent.
+pub(crate) fn wake_released(lua: &Lua, ctx: &world::WorldRef, root: &str) {
+    let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
+    let Ok(mut st) = state.0.try_borrow_mut() else { return };
+    st.ensure_world(ctx);
+    st.active_roots.insert(root.to_owned());
+    st.paused_activity = false;
+}
+
 pub(crate) fn position_goal_changed(lua: &Lua, ctx: &world::WorldRef, id: &str) {
     if let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() {
         let mut st = state.0.borrow_mut();

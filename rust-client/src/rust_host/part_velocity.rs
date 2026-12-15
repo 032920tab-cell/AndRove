@@ -456,6 +456,7 @@ impl JoinMotion {
 /// The new centers cannot be computed until the joint graph has refreshed.
 pub(crate) struct SplitMotion {
     parts: std::collections::BTreeSet<String>,
+    was_anchored: bool,
     center: [f64; 3],
     linear: [f64; 3],
     angular: [f64; 3],
@@ -495,10 +496,11 @@ impl SplitMotion {
         }
         let root = mass_assembly_root(ctx, &members, id).ok()?;
         let angular = current_motion_or_zero(ctx, &root, "AssemblyAngularVelocity").ok()?;
-        if !include_resting && angular == [0.; 3] {
+        let was_anchored = part_mass_properties::anchored(ctx, &root).ok()?;
+        if !include_resting && !was_anchored && angular == [0.; 3] {
             return None;
         }
-        if include_resting && part_mass_properties::anchored(ctx, &root).ok()? {
+        if include_resting && was_anchored {
             return None;
         }
         let linear = current_motion_or_zero(ctx, &root, "AssemblyLinearVelocity").ok()?;
@@ -509,6 +511,7 @@ impl SplitMotion {
             .collect();
         Some(Self {
             parts,
+            was_anchored,
             center,
             linear,
             angular,
@@ -532,6 +535,16 @@ impl SplitMotion {
             }
             if !subset || members.len() + 1 == original_count {
                 continue;
+            }
+            if self.was_anchored {
+                let Ok(root) = mass_assembly_root(ctx, &members, &id) else { continue };
+                if part_mass_properties::anchored(ctx, &root).ok() != Some(false) {
+                    continue;
+                }
+                crate::rust_host::frame_phases::local_physics::wake_released(lua, ctx, &root);
+                if self.angular == [0.; 3] {
+                    continue;
+                }
             }
             let Some(center) = assembly_center_for_motion(ctx, &id) else {
                 continue;
@@ -581,16 +594,7 @@ impl ParentMotion {
         if !socket {
             let w = ctx.borrow();
             if joint_graph::leaf_instance(&w, id)
-                || w.nodes.class_count(&[
-                    "Weld",
-                    "Snap",
-                    "ManualWeld",
-                    "Motor",
-                    "Motor6D",
-                    "WeldConstraint",
-                    "RigidConstraint",
-                    "AnimationConstraint",
-                ]) == 0
+                || w.nodes.static_class_count(joint_graph::RIGID_CLASSES) == 0
             {
                 return None;
             }
