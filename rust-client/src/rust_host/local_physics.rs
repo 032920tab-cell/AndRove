@@ -200,6 +200,7 @@ struct HumanoidController {
     grip: Option<[f64; 2]>,
     // Velocity at the most recent point of support, retained in flight.
     floor_velocity: [f64; 3],
+    floor_world: Option<Arc<str>>,
     loose_support: Option<Arc<str>>,
     sampled_floor: bool,
     last_speed: f64,
@@ -1405,6 +1406,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
         {
             if let Some(hid) = body.humanoid.filter(|id| w.nodes.is_live(id)) {
                 let ctrl = state.active_humanoids.entry(hid).or_default();
+                ctrl.floor_world = w.nodes.shared_id(workspace);
                 if w.nodes.class_name(&body.support) != Some("Terrain") {
                     ctrl.loose_support = w.nodes.shared_id(&body.support);
                 }
@@ -3828,6 +3830,15 @@ fn run_simulation(
                 let mut st = state_rc.borrow_mut();
                 st.local_owned_humanoids.insert(hid.clone());
                 let ctrl = st.active_humanoids.entry(hid.clone()).or_default();
+                if ctrl.floor_world.as_deref() != Some(world_root_id) {
+                    ctrl.floor_world = ctx.borrow().nodes.shared_id(world_root_id);
+                    ctrl.initialized = false;
+                    ctrl.sampled_floor = false;
+                    ctrl.floor_velocity = [0.; 3];
+                    ctrl.loose_support = None;
+                    ctrl.grip = None;
+                    ctrl.sliding = false;
+                }
                 let initially_grounded = if !ctrl.initialized || settings.jump {
                     let colliders = Colliders { scene: &scene, frozen, terrain: &terrain.cells, terrain_triggers: terrain.has_triggers };
                     let floor = nearby.standing(ctx, colliders, root_pos, root_half, foot_clearance,
@@ -6715,8 +6726,14 @@ pub(crate) fn relative_velocity(lua: &Lua, ctx: &world::WorldRef, id: &str) -> O
         return Some([0.; 3]);
     };
     let base = if let Some(ctrl) = st.active_humanoids.get(id).filter(|c| c.sampled_floor) {
+        if !in_world_root(&ctx.borrow(), &root, ctrl.floor_world.as_deref()?) {
+            return None;
+        }
         ctrl.floor_velocity
-    } else if st.sleeping.get(&root).is_some_and(|body| body.humanoid.as_deref() == Some(id)) {
+    } else if st.sleeping.get(&root).is_some_and(|body| {
+        body.humanoid.as_deref() == Some(id)
+            && st.scan.as_ref().is_some_and(|scan| in_world_root(&ctx.borrow(), &root, &scan.root))
+    }) {
         [0.; 3]
     } else {
         return None;
@@ -7422,6 +7439,14 @@ fn estimate_part_mass(ctx: &world::WorldRef, id: &str, size: [f64; 3], surface: 
     }
     let density = surface.unwrap_or_else(|| read_surface_props(ctx, id)).density;
     (size[0] * size[1] * size[2] * density).max(0.1)
+}
+
+pub(crate) fn floor_clearance(ctx: &world::WorldRef, hid: &str) -> f64 {
+    let w = ctx.borrow();
+    let Some((_, true, Some(parent))) = w.nodes.ancestry_header(hid) else {
+        return 0.;
+    };
+    compute_humanoid_foot_clearance(ctx, hid, &parent)
 }
 
 fn compute_humanoid_foot_clearance(ctx: &world::WorldRef, hid: &str, char_id: &str) -> f64 {

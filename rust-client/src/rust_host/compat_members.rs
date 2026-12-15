@@ -97,7 +97,7 @@ function M.Nothing() end
 
 -- Humanoid:GetRelativeVelocityAtFloor(): the root's velocity relative to the
 -- part it stands on (moving platforms), zero without a root.
-function M.GetRelativeVelocityAtFloor(humanoid)
+function M.GetRelativeVelocityAtFloor(humanoid, clearance)
     local root = humanoid.RootPart
     if not root then
         return Vector3.zero
@@ -106,19 +106,15 @@ function M.GetRelativeVelocityAtFloor(humanoid)
     if humanoid.FloorMaterial == Enum.Material.Air then
         return velocity
     end
+    local scene = root:FindFirstAncestorWhichIsA("WorldRoot")
+    if not scene then return velocity end
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
     params.FilterDescendantsInstances = { humanoid.Parent }
     params.RespectCanCollide = true
     params.CollisionGroup = root.CollisionGroup
-    local reach = math.max(0, humanoid.HipHeight) + root.Size.Y / 2 + 1.5
-    if humanoid.RigType == Enum.HumanoidRigType.R6 and humanoid.Parent then
-        local leg = humanoid.Parent:FindFirstChild("Left Leg")
-        if leg and leg:IsA("BasePart") then
-            reach += leg.Size.Y
-        end
-    end
-    local hit = workspace:Raycast(root.Position, Vector3.new(0, -reach, 0), params)
+    local reach = clearance + root.Size.Y / 2 + 1.5
+    local hit = scene:Raycast(root.Position, Vector3.new(0, -reach, 0), params)
     if hit and hit.Instance then
         local ok, floor = pcall(hit.Instance.GetVelocityAtPosition, hit.Instance, hit.Position)
         -- Partial snapshots can omit angular velocity or assembly mass data.
@@ -645,12 +641,13 @@ compat_method!(remove, "Remove");
 compat_method!(get_user_cframe, "GetUserCFrame");
 compat_method!(get_user_cframe_enabled, "GetUserCFrameEnabled");
 compat_method!(nothing, "Nothing");
-fn relative_velocity_at_floor(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+fn relative_velocity_at_floor(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> mlua::Result<MultiValue> {
     if let Some([x, y, z]) = super::frame_phases::local_physics::relative_velocity(lua, ctx, id) {
         let v = mlua::Vector::new(x as f32, y as f32, z as f32);
         return Ok(MultiValue::from_vec(vec![Value::Vector(v)]));
     }
-    call(lua, ctx, id, "GetRelativeVelocityAtFloor", args)
+    let clearance = super::frame_phases::local_physics::floor_clearance(ctx, id);
+    call(lua, ctx, id, "GetRelativeVelocityAtFloor", MultiValue::from_vec(vec![Value::Number(clearance)]))
 }
 compat_method!(get_camera_state, "GetCameraState");
 compat_method!(zero_speed, "ZeroSpeed");

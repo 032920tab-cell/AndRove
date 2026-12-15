@@ -61,6 +61,58 @@ fn disabled_state_machine_leaves_motion_and_collision_to_parts() {
 }
 
 #[test]
+fn moving_between_worlds_discards_the_last_conveyor_sample() {
+    run(r#"
+        local belt = block(0,-1,0,80,2,12)
+        belt.AssemblyLinearVelocity = v(6,0,0)
+        local scene = Instance.new("WorldModel",workspace)
+        local other = block(0,-1,0,80,2,12)
+        other.Parent = scene
+        other.AssemblyLinearVelocity = v(-4,0,0)
+        steps(3)
+        assert(h:GetRelativeVelocityAtFloor().Magnitude < .01)
+        rig.Parent = scene
+        local relative = h:GetRelativeVelocityAtFloor()
+        assert(math.abs(relative.X-root.AssemblyLinearVelocity.X-4)<.01,tostring(relative))
+        scene:StepPhysics(1/60)
+        assert(math.abs(root.AssemblyLinearVelocity.X+4)<.01,tostring(root.AssemblyLinearVelocity))
+        assert(h:GetRelativeVelocityAtFloor().Magnitude < .01)
+    "#);
+}
+
+#[test]
+fn unsampled_floor_velocity_uses_the_characters_own_world() {
+    let (lua, ctx, _) = tests::hero_world();
+    world::set_engine_property(&ctx, "hum", "FloorMaterial", json!(256), None).unwrap();
+    lua.load(r#"
+        local char = workspace.Hero
+        local h = char.Humanoid
+        local root = char.HumanoidRootPart
+        root.CFrame = CFrame.new(0,3,0)
+        root.AssemblyLinearVelocity = Vector3.new(3,0,0)
+        workspace.Baseplate.AssemblyLinearVelocity = Vector3.new(6,0,0)
+        local model = Instance.new("WorldModel", workspace)
+        local belt = Instance.new("Part", model)
+        belt.Anchored = true
+        belt.Size = Vector3.new(20,2,20)
+        belt.Position = Vector3.new(0,-1,0)
+        belt.AssemblyLinearVelocity = Vector3.new(-8,0,0)
+        char.Parent = model
+        local function check(x)
+            local rel = h:GetRelativeVelocityAtFloor()
+            assert(math.abs(rel.X-x)<.01,tostring(rel).." expected "..x)
+        end
+        check(11)
+        belt:Destroy()
+        check(3)
+        char.Parent = workspace
+        check(-3)
+        char.Parent = nil
+        check(3)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn unsampled_r6_floor_velocity_reaches_past_the_leg_and_ignores_decoration() {
     let (lua, ctx, _) = tests::hero_world();
     world::set_engine_property(&ctx, "hum", "RigType", json!(0), None).unwrap();
