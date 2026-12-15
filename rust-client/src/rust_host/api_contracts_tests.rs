@@ -427,6 +427,67 @@ fn recorder_capture_and_media_pin_contracts() -> Result<()> {
 }
 
 #[test]
+fn pending_avatar_and_group_queries_use_current_session_records() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::{Arc, Mutex};
+    struct Old(Arc<Mutex<()>>);
+    impl Fetch for Old {
+        fn fetch(&self, _: &Request) -> std::result::Result<serde_json::Value, String> {
+            let _gate = self.0.lock().unwrap();
+            Ok(json!({"data":[],"assets":[],"playerAvatarType":"R15","scales":{"height":1}}))
+        }
+    }
+    let (lua,w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    world::set_engine_property(&w, "player", "UserId", json!(71), None)?;
+    // The driver polls once before yielding. Keep even a fast mock from
+    // finishing synchronously before the session update.
+    let gate = Arc::new(Mutex::new(()));
+    let guard = gate.lock().unwrap();
+    set_fetch(&lua, Arc::new(Old(gate.clone())));
+    lua.load(r#"
+        replies={}
+        local p=game.Players.LocalPlayer
+        local g=game:GetService("GroupService")
+        local jobs={
+            member=function() return p:IsInGroupAsync(9) end,
+            role=function() return p:GetRoleInGroup(9) end,
+            rank=function() return p:GetRankInGroupAsync(9) end,
+            roles=function() return g:GetRolesInGroupAsync(71,9) end,
+            appearance=function() return game.Players:GetCharacterAppearanceInfoAsync(71) end,
+            desc=function() return game.Players:GetHumanoidDescriptionFromUserIdAsync(71) end,
+            outfit=function() return game.Players:GetHumanoidDescriptionFromOutfitId(73) end,
+            masked=function() return game.Players:GetCharacterAppearanceInfoAsync(72) end,
+        }
+        for key,job in jobs do
+            task.spawn(function() replies[key]=table.pack(pcall(job)) end)
+        end
+    "#).exec()?;
+    w.borrow_mut().snapshot.patch_client_data(serde_json::Map::from_iter([
+        ("appearance".into(),json!({"71":{"assets":[],"playerAvatarType":"R6","scales":{"height":0.9}},"72":null})),
+        ("outfitDetails".into(),json!({"73":{"assets":[],"scales":{"height":1.05}}})),
+        ("groupRoles".into(),json!({"71":{"data":[{"group":{"id":9},
+            "role":{"name":"Builder","rank":12,"id":900}}]}})),
+    ]));
+    drop(guard);
+    for _ in 0..400 {
+        tick(&lua,&s);
+        if lua.load("local n=0 for _ in replies do n+=1 end return n==8").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load(r#"
+        for key,r in replies do assert(r[1]==(key~="masked"),key..": "..tostring(r[2])) end
+        assert(replies.member[2] and replies.role[2]=="Builder" and replies.rank[2]==12,
+            tostring(replies.member[2])..":"..tostring(replies.role[2])..":"..tostring(replies.rank[2]))
+        local info=replies.roles[2]
+        assert(info.IsMember and info.Roles[1].Id==900)
+        assert(replies.appearance[2].playerAvatarType=="R6")
+        assert(math.abs(replies.desc[2].HeightScale-.9)<.001)
+        assert(math.abs(replies.outfit[2].HeightScale-1.05)<.001)
+    "#).exec()
+}
+
+#[test]
 fn individual_user_lookups_respect_masks_and_pending_host_updates() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::{Arc, Mutex};
@@ -453,6 +514,7 @@ fn individual_user_lookups_respect_masks_and_pending_host_updates() -> Result<()
     let (lua,w) = setup()?;
     let s = scheduler_for(&lua)?;
     let mock = Arc::new(Users::default());
+    let guard = mock.0.lock().unwrap();
     set_fetch(&lua, mock.clone());
     w.borrow_mut().snapshot["client_api"] = json!({
         "userInfo":{"11":null, "12":{"Id":99,"Username":"Wrong"}},
@@ -473,6 +535,7 @@ fn individual_user_lookups_respect_masks_and_pending_host_updates() -> Result<()
         ("userInfo".into(),json!({"13":{"Username":"New"},"14":null})),
         ("userIds".into(),json!({"updated":42,"hidden":null})),
     ]));
+    drop(guard);
     for _ in 0..400 {
         tick(&lua,&s);
         if lua.load("local n=0 for _ in results do n+=1 end return n==9").eval::<bool>()? { break; }

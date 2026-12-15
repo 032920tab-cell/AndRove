@@ -477,9 +477,18 @@ fn group_starter(lua: &Lua, ctx: &WorldRef, player: &str, args: MultiValue, meth
     if user <= 0 {
         return Ok(Start::Ready(values(vec![pick(lua, (false, 0, "Guest".into()))?])));
     }
+    let weak = Rc::downgrade(ctx);
+    let player = player.to_owned();
     Ok(Start::Fetch(
         group_roles_request(user),
         Rc::new(move |lua, json| {
+            let ctx = weak.upgrade().ok_or_else(|| err("world was released"))?;
+            if user_id_of(&ctx, &player)? != user {
+                return Err(err("Player changed during group lookup"));
+            }
+            if let Some(known) = known_group(lua, &ctx, &player, user, group, membership_only)? {
+                return Ok(values(vec![pick(lua, known)?]));
+            }
             let mut found = Membership::default();
             for row in json["data"].as_array().into_iter().flatten() {
                 if !found.needs_more(row, group, membership_only) {
@@ -578,17 +587,14 @@ fn humanoid_description_from_user_id(lua: &Lua, ctx: &WorldRef, _: &str, args: M
     if user <= 0 {
         return Err(err("Players:GetHumanoidDescriptionFromUserId() got invalid userId"));
     }
-    if let Some(data) = appearance_queries::avatar_record(lua, ctx, "appearance", user)? {
-        return Ok(Start::Ready(values(vec![humanoid_description(lua, ctx, &data)?])));
-    }
     let weak = Rc::downgrade(ctx);
-    Ok(Start::Fetch(
-        Request::Get(format!("https://avatar.roblox.com/v2/avatar/users/{user}/avatar")),
+    appearance_queries::avatar_lookup(
+        lua, ctx, user,
         Rc::new(move |lua, json| {
             let ctx = weak.upgrade().ok_or_else(|| err("world was released"))?;
             Ok(values(vec![humanoid_description(lua, &ctx, json)?]))
         }),
-    ))
+    )
 }
 
 #[path = "appearance_queries.rs"]

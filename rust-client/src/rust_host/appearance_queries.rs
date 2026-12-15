@@ -21,11 +21,30 @@ fn positive(args: &MultiValue, index: usize, name: &str) -> Result<i64> {
     Ok(n)
 }
 
-fn lookup(lua: &Lua, data: Option<Json>, url: String, finish: Finish) -> Result<Start> {
-    if let Some(data) = data {
+// Keep the shared HTTP cache independent of session overrides. A record
+// may arrive (or be masked) while a coroutine waits for the public reply.
+pub(super) fn lookup(
+    lua: &Lua, ctx: &WorldRef,
+    local: impl Fn(&Lua, &WorldRef) -> Result<Option<Json>> + 'static,
+    request: impl FnOnce() -> Request, finish: Finish,
+) -> Result<Start> {
+    if let Some(data) = local(lua, ctx)? {
         return Ok(Start::Ready(finish(lua, &data)?));
     }
-    Ok(Start::Fetch(Request::Get(url), finish))
+    let weak = Rc::downgrade(ctx);
+    Ok(Start::Fetch(request(), Rc::new(move |lua, public| {
+        let ctx = weak.upgrade().ok_or_else(|| err("world was released"))?;
+        let current = local(lua, &ctx)?;
+        finish(lua, current.as_ref().unwrap_or(public))
+    })))
+}
+
+pub(super) fn avatar_lookup(lua: &Lua, ctx: &WorldRef, id: i64, finish: Finish) -> Result<Start> {
+    lookup(
+        lua, ctx, move |lua, ctx| avatar_record(lua, ctx, "appearance", id),
+        || Request::Get(format!("https://avatar.roblox.com/v2/avatar/users/{id}/avatar")),
+        finish,
+    )
 }
 
 pub(super) fn avatar_record(lua: &Lua, ctx: &WorldRef, topic: &str, id: i64) -> Result<Option<Json>> {
@@ -42,10 +61,8 @@ pub(super) fn avatar_record(lua: &Lua, ctx: &WorldRef, topic: &str, id: i64) -> 
 
 pub(super) fn appearance(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Start> {
     let id = positive(&args, 0, "userId")?;
-    lookup(
-        lua,
-        avatar_record(lua, ctx, "appearance", id)?,
-        format!("https://avatar.roblox.com/v2/avatar/users/{id}/avatar"),
+    avatar_lookup(
+        lua, ctx, id,
         Rc::new(|lua, json| {
             let row = lua.create_table()?;
             for key in [
@@ -87,9 +104,8 @@ pub(super) fn outfit(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Re
     let id = positive(&args, 0, "outfitId")?;
     let weak = Rc::downgrade(ctx);
     lookup(
-        lua,
-        outfit_record(lua, ctx, id)?,
-        format!("https://avatar.roblox.com/v4/outfits/{id}/details"),
+        lua, ctx, move |lua, ctx| outfit_record(lua, ctx, id),
+        || Request::Get(format!("https://avatar.roblox.com/v4/outfits/{id}/details")),
         Rc::new(move |lua, json| {
             let ctx = weak.upgrade().ok_or_else(|| err("world released"))?;
             let json = json.get("outfitModel").unwrap_or(json);
@@ -150,16 +166,18 @@ pub(super) fn roles(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Res
             lua.to_value(&json!({"IsMember":member,"Roles":entries}))?
         ]))
     });
-    let mut matches = Vec::new();
-    if crate::rust_host::client_data::visit_groups(lua, ctx, user, |row| {
-        if row.pointer("/group/id").and_then(Json::as_i64) == Some(group) {
-            matches.push(row.clone());
-        }
-        Ok(true)
-    })? {
-        let mut data = json!({});
-        data["data"] = Json::Array(matches);
-        return Ok(Start::Ready(parse(lua, &data)?));
-    }
-    Ok(Start::Fetch(group_roles_request(user), parse))
+    lookup(lua, ctx, move |lua, ctx| {
+        let mut matches = Vec::new();
+        let supplied = crate::rust_host::client_data::visit_groups(lua, ctx, user, |row| {
+            if row.pointer("/group/id").and_then(Json::as_i64) == Some(group) {
+                matches.push(row.clone());
+            }
+            Ok(true)
+        })?;
+        Ok(supplied.then(|| {
+            let mut data = json!({});
+            data["data"] = Json::Array(matches);
+            data
+        }))
+    }, || group_roles_request(user), parse)
 }
