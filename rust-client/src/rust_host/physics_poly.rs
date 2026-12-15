@@ -25,6 +25,18 @@ const CORNER: &[&[usize]] = &[
     &[3, 0, 5],
 ];
 
+// Pressure queries only need oriented faces, not the edge axes used for SAT.
+pub(super) fn visit_faces(shape: u8, rot: [f64; 9], half: V, mut visit: impl FnMut(V, &[V])) {
+    let hull = Hull::faces_only(shape, rot, half);
+    for (face, normal) in hull.faces.iter().zip(hull.normals) {
+        let mut points = [[0.; 3]; 4];
+        for (p, &index) in points.iter_mut().zip(*face) {
+            *p = hull.points[index];
+        }
+        visit(normal, &points[..face.len()]);
+    }
+}
+
 struct Hull {
     points: [V; 8],
     faces: &'static [&'static [usize]],
@@ -36,7 +48,7 @@ impl Hull {
     fn new(body: &SimulatedAssembly) -> Self {
         Self::from_frame(body.shape, body.rot, body.collision_half())
     }
-    fn from_frame(shape: u8, rot: [f64; 9], [x, y, z]: V) -> Self {
+    fn faces_only(shape: u8, rot: [f64; 9], [x, y, z]: V) -> Self {
         let r = orthonormalize(rot);
         let points = [
             [-x, -y, -z],
@@ -61,13 +73,19 @@ impl Hull {
             edges: [[0.; 3]; 8],
             count: 0,
         };
+        // The origin is on the ramp itself. Use a point just above the base.
+        let interior = mul_mat_vec(&r, [0., -y * 0.5, 0.]);
         for (i, &face) in faces.iter().enumerate() {
             let p = points[face[0]];
             let n = normalize3(cross3(sub3(points[face[1]], p), sub3(points[face[2]], p)));
-            // The origin is on the ramp itself. Use the base center
-            // shifted slightly upward from the bottom as an interior point.
-            let interior = mul_mat_vec(&r, [0., -y * 0.5, 0.]);
             hull.normals[i] = scale3(n, dot3(n, sub3(p, interior)).signum());
+        }
+        hull
+    }
+    fn from_frame(shape: u8, rot: [f64; 9], half: V) -> Self {
+        let mut hull = Self::faces_only(shape, rot, half);
+        let points = &hull.points;
+        for &face in hull.faces {
             for j in 0..face.len() {
                 let edge = normalize3(sub3(points[face[j]], points[face[(j + 1) % face.len()]]));
                 if !hull.edges[..hull.count]

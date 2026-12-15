@@ -27,6 +27,13 @@ impl Load {
     }
     fn sample(&mut self, air: &Air, shape: u8, half: V, rot: [f64; 9], offset: V, v: V, w: V) {
         let flow = sub3(v, air.wind);
+        if matches!(shape, 3 | 4) {
+            let local_flow = add3(flow, cross3(w, offset));
+            poly::visit_faces(shape, rot, half, |normal, face| {
+                self.face(air.density, normal, face, offset, local_flow, w);
+            });
+            return;
+        }
         if shape == 2 {
             let axis = col0(&rot);
             let length = len3(axis);
@@ -88,6 +95,54 @@ impl Load {
                 }
             }
         }
+    }
+
+    fn face(&mut self, density: f64, normal: V, face: &[V], offset: V, flow: V, spin: V) {
+        // Normal speed is affine across a flat face. Clip at zero speed
+        // first; a tumbling face can be partly in the lee.
+        let base = dot3(flow, normal);
+        let slope = cross3(normal, spin);
+        let speed = |p| base + dot3(slope, p);
+        let mut polygon = [(ZERO, 0.); 5];
+        let mut n = 0;
+        let mut a = face[face.len() - 1];
+        let mut u = speed(a);
+        for &b in face {
+            let v = speed(b);
+            if (u > 0.) != (v > 0.) {
+                polygon[n] = (add3(a, scale3(sub3(b, a), u / (u - v))), 0.);
+                n += 1;
+            }
+            if v > 0. {
+                polygon[n] = (b, v);
+                n += 1;
+            }
+            a = b;
+            u = v;
+        }
+        if n < 3 {
+            return;
+        }
+        let mut weight = 0.;
+        let mut moment = ZERO;
+        let (p, x) = polygon[0];
+        for pair in polygon[1..n].windows(2) {
+            let [(q, y), (r, z)] = [pair[0], pair[1]];
+            let twice_area = dot3(normal, cross3(sub3(q, p), sub3(r, p))).abs();
+            // Exact barycentric integrals of speed² and position*speed².
+            let sum = x + y + z;
+            let square = x * x + y * y + z * z + x * y + y * z + z * x;
+            let scale = density * twice_area / 24.;
+            weight += scale * square;
+            for (point, s) in [(p, x), (q, y), (r, z)] {
+                moment = add3(moment, scale3(point, scale * (square + s * (sum + s)) / 5.));
+            }
+        }
+        moment = add3(moment, scale3(offset, weight));
+        self.force = sub3(self.force, scale3(normal, weight));
+        self.torque = add3(self.torque, cross3(normal, moment));
+        self.moment = add3(self.moment, moment);
+        self.weight += weight;
     }
 
     fn cylinder(&mut self, density: f64, half: V, axis: V, offset: V, velocity: V, spin: V) {
@@ -235,6 +290,11 @@ impl Air {
         h: f64,
         t: f64,
     ) {
+        // A translating wedge can reach the air pass before any other
+        // rotation code has initialized its offset center of mass.
+        if matches!(body.shape, 3 | 4) && body.inertia.is_none() {
+            body.ensure_inertia(ctx);
+        }
         let air = self.at(body.center(), t);
         air.apply_sample(ctx, body, h);
     }
@@ -675,6 +735,76 @@ mod checks {
         .exec()
         .unwrap();
     }
+    #[test]
+    fn spinning_face_clips_at_the_velocity_reversal() {
+        // z speed = x. Only the x>0 half carries pressure x², centered at x=3/4.
+        let mut load = Load::default();
+        load.face(
+            2.,
+            [0., 0., 1.],
+            &[[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]],
+            ZERO,
+            ZERO,
+            [0., -1., 0.],
+        );
+        assert!(len3(sub3(load.force, [0., 0., -2. / 3.])) < 1e-10);
+        assert!(len3(sub3(load.torque, [0., 0.5, 0.])) < 1e-10);
+        assert!(len3(sub3(load.center(), [0.75, 0., 0.])) < 1e-10);
+    }
+
+    #[test]
+    fn wedge_pressure_follows_slopes_and_triangular_face_centers() {
+        let (lua, ctx, _) = tests::setup_world(vec![]);
+        world::set_engine_property(
+            &ctx,
+            "ws",
+            "FluidForces",
+            json!({"$enum":{"type":"FluidForces","value":1}}),
+            None,
+        )
+        .unwrap();
+        lua.load(r#"
+            workspace.Gravity=0
+            local p=Instance.new("Part",workspace)
+            p.Size=Vector3.one*6
+            local f=Instance.new("FluidForceSensor",p)
+            local rho=Instance.new("AtmosphereSensor",p).AirDensity
+            local v=Vector3.new
+            local q=.5*rho*20^2
+            local function near(a,b)
+                assert((a-b).Magnitude<.0001,tostring(a).." vs "..tostring(b))
+            end
+            for _,pose in {CFrame.identity,CFrame.Angles(.3,.8,.1)} do
+                local function check(velocity,expected,center)
+                    local force,torque,point=f:EvaluateAsync(pose:VectorToWorldSpace(velocity),Vector3.zero,pose)
+                    near(force,pose:VectorToWorldSpace(expected))
+                    near(point,pose:VectorToWorldSpace(center))
+                    near(torque,point:Cross(force))
+                end
+                p.Shape=Enum.PartType.Wedge
+                check(v(0,0,-20),v(0,-18,18)*q,Vector3.zero)
+                check(v(20,0,0),v(-18,0,0)*q,v(3,-1,1))
+                p.Shape=Enum.PartType.CornerWedge
+                check(v(0,0,20),v(0,-9,-9)*q,v(1,-1,1))
+                check(v(-20,0,0),v(9,-9,0)*q,v(-1,-1,-1))
+            end
+            p.Shape=Enum.PartType.Wedge
+            p.CFrame=CFrame.new(0,20,0)
+            p.AssemblyLinearVelocity=v(0,0,-20)
+            local force=f.Force
+            local density=Instance.new("AtmosphereSensor",p).AirDensity
+            near(force,v(0,-18,18)*(.5*density*20^2))
+            near(f.Torque,Vector3.zero)
+            workspace:StepPhysics(1/240,{p})
+            near(p.AssemblyLinearVelocity,v(0,0,-20)+force/(240*p.Mass))
+            near(p.AssemblyAngularVelocity,Vector3.zero)
+            p.AssemblyLinearVelocity=v(0,0,40)
+            near(f.Torque,v(-36,0,0)*(.5*density*40^2))
+            workspace:StepPhysics(1/240,{p})
+            assert(p.AssemblyAngularVelocity.X<0)
+        "#).exec().unwrap();
+    }
+
     #[test]
     fn welded_orbiting_spheres_resist_rotation_without_net_translation() {
         let (lua, ctx, _) = tests::setup_world(vec![]);
