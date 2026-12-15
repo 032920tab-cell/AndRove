@@ -1586,9 +1586,39 @@ fn ball_rolls_without_slipping_on_both_faces_of_a_trough() {
 }
 
 #[test]
+fn glancing_trough_impact_releases_the_unloaded_wall() {
+    run(r#"
+        for _,sign in {-1,1} do
+            local ball,left,right=body(0),body(0),body(0)
+            local props=PhysicalProperties.new(1,0,.5)
+            for i,part in {left,right} do
+                part.Anchored,part.CanCollide=true,true
+                part.Size=v(20,2,20)
+                part.CFrame=CFrame.new(0,8,0)*CFrame.Angles(0,0,math.rad(30*(2*i-3)))*CFrame.new(0,-2,0)
+                part.CustomPhysicalProperties=props
+            end
+            ball.Shape=Enum.PartType.Ball
+            ball.CanCollide=true
+            ball.CustomPhysicalProperties=props
+            local velocity=v(sign*18,-15,6)
+            local normal=v(-sign*.5,math.sqrt(3)/2,0)
+            -- Both walls close initially, but the strong wall alone sends
+            -- the ball away from the other faster than its rebound target.
+            local expected=velocity-1.5*velocity:Dot(normal)*normal
+            ball.Position=v(0,8,0)-velocity/120
+            ball.AssemblyLinearVelocity=velocity
+            workspace:StepPhysics(1/60,{ball})
+            near(ball.AssemblyLinearVelocity,expected,"released wall")
+            near(ball.Position,v(0,8,0)+expected/120,"free travel")
+            for _,part in {ball,left,right} do part:Destroy() end
+        end
+    "#)
+}
+
+#[test]
 fn free_ball_shares_both_trough_normals_without_losing_axial_travel() {
     run(r#"
-        for _,angle in {30,60,75} do
+        for _,angle in {30,60,75,85,88} do
             for _,sign in {-1,1} do
                 for _,bounce in {false,true} do
                     local ball,left,right=body(0),body(0),body(0)
@@ -1604,10 +1634,12 @@ fn free_ball_shares_both_trough_normals_without_losing_axial_travel() {
                     ball.CanCollide=true
                     ball.CustomPhysicalProperties=props
                     ball.Position=v(0,if bounce then 8.125 else 8,0)
-                    ball.AssemblyLinearVelocity=v(0,if bounce then -15 else 0,6)
+                    -- Keep the normal rebound speed above the bounce threshold.
+                    local speed=if angle>75 then 90 else 15
+                    ball.AssemblyLinearVelocity=v(0,if bounce then -speed else 0,6)
                     workspace:StepPhysics(1/60,{ball})
-                    near(ball.AssemblyLinearVelocity,v(0,if bounce then 7.5 else 0,6),"trough velocity "..angle)
-                    near(ball.Position,v(0,if bounce then 8.0625 else 8,.1),"trough travel")
+                    near(ball.AssemblyLinearVelocity,v(0,if bounce then speed*.5 else 0,6),"trough velocity "..angle)
+                    near(ball.Position,v(0,if bounce then 8+(speed/60-.125)*.5 else 8,.1),"trough travel "..angle)
                     for _,part in {ball,left,right} do part:Destroy() end
                 end
             end

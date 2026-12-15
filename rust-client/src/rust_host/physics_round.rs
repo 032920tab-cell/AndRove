@@ -1799,21 +1799,51 @@ fn ball_corner(
     surfaces: &[SurfaceProps], first: Patch, ties: &[Patch],
 ) {
     let r = radius(body);
-    let mut rows = Vec::with_capacity(1 + ties.len());
-    for &(_, index, face) in std::iter::once(&first).chain(ties) {
+    let sample = |&(_, index, face): &Patch| {
         let col = colliders.get(index);
         let n = normalize3(face.normal);
         let target = summaries::Motion::fixed(ctx, col).at(face.point);
         let (mu, bounce) = combine_surface_props(body.surface, col.surface(surfaces));
         let speed = dot3(sub3(target, body.lin_vel), n).max(0.);
         let lift = (dot3(target, n) + speed * contact_restitution(speed, bounce)).max(0.);
-        rows.push((n, target, mu, lift, index, 0., [0.; 3]));
-    }
+        (n, target, mu, lift, index, 0., [0.; 3])
+    };
+    // Keep the common two-wall case on the stack.
+    let mut pair;
+    let mut many;
+    let rows = if let [other] = ties {
+        pair = [sample(&first), sample(other)];
+        pair.as_mut_slice()
+    } else {
+        many = std::iter::once(&first).chain(ties).map(sample).collect::<Vec<_>>();
+        many.as_mut_slice()
+    };
     rows.sort_unstable_by(|a,b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    // Alternating projections converge slowly between nearly parallel walls.
+    // Invert the two normal constraints together. If either solution would
+    // pull on a wall, only the other constraint is active.
+    let mut iterations = 96;
+    if let [a, b] = rows {
+        let c = dot3(a.0, b.0);
+        let det = 1. - c*c;
+        if det > 1e-10 {
+            let da = a.3 - dot3(body.lin_vel, a.0);
+            let db = b.3 - dot3(body.lin_vel, b.0);
+            (a.5, b.5) = if da <= c * db.max(0.) {
+                (0., db.max(0.))
+            } else if db <= c * da.max(0.) {
+                (da.max(0.), 0.)
+            } else {
+                ((da - c*db) / det, (db - c*da) / det)
+            };
+            body.lin_vel = add3(body.lin_vel, add3(scale3(a.0, a.5), scale3(b.0, b.5)));
+            if a.2 == 0. && b.2 == 0. { iterations = 0; }
+        }
+    }
     // Impulses are per unit mass. A solid sphere has I/m = 2r²/5.
-    for _ in 0..96 {
+    for _ in 0..iterations {
         let mut change = 0_f64;
-        for (n, target, mu, lift, _, load, drag) in &mut rows {
+        for (n, target, mu, lift, _, load, drag) in rows.iter_mut() {
             let next = (*load + *lift - dot3(body.lin_vel, *n)).max(0.);
             let delta = next - *load;
             body.lin_vel = add3(body.lin_vel, scale3(*n, delta));
@@ -1833,7 +1863,7 @@ fn ball_corner(
         }
         if change < 1e-11 { break; }
     }
-    for (n, _, _, lift, index, load, _) in rows {
+    for &(n, _, _, lift, index, load, _) in rows.iter() {
         if load > 0. && n[1] > 0. && lift == 0. && dot3(body.lin_vel, n).abs() < 1e-7 {
             if body.grounded {
                 remember_support(body, &colliders.get(index).id);
