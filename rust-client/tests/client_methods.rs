@@ -97,6 +97,65 @@ impl headless_luau::rust_host::client_data::Provider for LocalCatalog {
 }
 
 #[test]
+fn keyed_subscription_providers_notify_previously_read_plans() {
+    use headless_luau::rust_host::client_data::{Provider, Query};
+    struct Keyed(bool);
+    impl Provider for Keyed {
+        fn lookup(&self, query: Query<'_>) -> Option<Value> {
+            match (query.topic, query.key, query.subkey) {
+                ("subscription",Some("4"),Some("monthly")) =>
+                    Some(json!({"IsSubscribed":true,"IsRenewing":self.0})),
+                _ => None,
+            }
+        }
+    }
+    let mut vm = Runtime::new(snapshot(),32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(Keyed(true)))).unwrap();
+    run_to_completion(&mut vm,r#"
+        local p=game.Players.LocalPlayer
+        local m=game:GetService("MarketplaceService")
+        assert(m:GetUserSubscriptionStatusAsync(p,"monthly").IsRenewing)
+        changes=0
+        game.Players.UserSubscriptionStatusChanged:Connect(function(player,id)
+            assert(player==p and id=="monthly")
+            changes+=1
+        end)
+    "#);
+    vm.set_client_data_provider(Some(Box::new(Keyed(false)))).unwrap();
+    run_to_completion(&mut vm,"task.wait(); assert(changes==1,changes)");
+}
+
+#[test]
+fn provider_replacement_notifies_only_visible_subscription_changes() {
+    let mut initial = snapshot();
+    initial["client_api"]["subscription"]=json!({"4":{"masked":null}});
+    let mut vm = Runtime::new(initial,32).unwrap();
+    let provider = |active: bool| Box::new(LocalCatalog(json!({"subscription":{"4":{
+        "basic":{"IsSubscribed":active,"IsRenewing":active},
+        "masked":{"IsSubscribed":active,"IsRenewing":active},
+        "second":{"IsSubscribed":active,"IsRenewing":false}
+    }}})));
+    vm.set_client_data_provider(Some(provider(false))).unwrap();
+    run(&mut vm,r#"
+        local m=game:GetService("MarketplaceService")
+        local p=game.Players.LocalPlayer
+        assert(not m:GetUserSubscriptionStatusAsync(p,"basic").IsSubscribed)
+        updates={}
+        game.Players.UserSubscriptionStatusChanged:Connect(function(player,plan)
+            assert(player==p and plan~="masked")
+            local status=m:GetUserSubscriptionStatusAsync(player,plan)
+            assert(status.IsSubscribed)
+            updates[plan]=(updates[plan] or 0)+1
+        end)
+    "#);
+    vm.set_client_data_provider(Some(provider(true))).unwrap();
+    vm.set_client_data_provider(Some(provider(true))).unwrap();
+    run_to_completion(&mut vm,"task.wait(); task.wait(); assert(updates.basic==1 and updates.second==1)");
+    vm.set_client_data_provider(None).unwrap();
+    run_to_completion(&mut vm,"task.wait(); assert(updates.basic==1 and updates.second==1)");
+}
+
+#[test]
 fn subscription_events_follow_confirmed_roster_status_changes() {
     let mut initial = snapshot();
     initial["client_api"]["subscription"] = json!({"4":{

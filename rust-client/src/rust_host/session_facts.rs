@@ -369,6 +369,11 @@ pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
             }) else {
                 return Ok(Value::Nil);
             };
+            if topic == "subscription" && value["IsSubscribed"].is_boolean() && value["IsRenewing"].is_boolean() {
+                if let (Some(user), Some(plan)) = (a.as_deref(), b.as_deref()) {
+                    super::super::client_data::note_subscription(lua, &ctx, user, plan);
+                }
+            }
             values::from_json(lua, &value)
         },
     )

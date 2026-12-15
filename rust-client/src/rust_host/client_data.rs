@@ -128,13 +128,13 @@ fn notify_properties(
 const SUBSCRIPTION_EVENT: &str = "UserSubscriptionStatusChanged";
 
 fn subscription_status(
-    lua: &Lua, data: &Value, user: i64, key: &str, plan: &str,
+    provider: Option<&dyn Provider>, data: &Value, user: i64, key: &str, plan: &str,
 ) -> Option<(bool, bool)> {
     let provided;
     let row = if let Some(row) = data[key].get(plan) {
         row
     } else {
-        provided = lookup(lua, "subscription", Some(key), Some(plan))?;
+        provided = provider?.lookup(Query { topic: "subscription", key: Some(key), subkey: Some(plan) })?;
         &provided
     };
     if ["UserId","userId"].iter().any(|k| row.get(*k).is_some_and(|v| v.as_i64()!=Some(user)))
@@ -145,16 +145,44 @@ fn subscription_status(
     Some((row["IsSubscribed"].as_bool()?, row["IsRenewing"].as_bool()?))
 }
 
+// Key-only providers cannot enumerate plans. Remember successful queries
+// without retaining their contents or unbounded script-supplied strings.
+#[derive(Default)]
+struct ReadPlans {
+    world: u64,
+    plans: std::collections::BTreeSet<(i64, String)>,
+}
+
+pub(super) fn note_subscription(lua: &Lua, ctx: &world::WorldRef, user: &str, plan: &str) {
+    let Ok(user) = user.parse::<i64>() else { return };
+    if user <= 0 || plan.is_empty() || plan.len() > 512 { return; }
+    let world = ctx.borrow().uid;
+    if lua.app_data_ref::<ReadPlans>().is_none_or(|s| s.world != world) {
+        lua.set_app_data(ReadPlans { world, ..Default::default() });
+    }
+    if let Some(mut seen) = lua.app_data_mut::<ReadPlans>() {
+        if seen.plans.len() < 1024 { seen.plans.insert((user, plan.to_owned())); }
+    }
+}
+
 // Compare only roster members with listeners. A removed record can mean
 // the host lost visibility, not that the subscription was cancelled.
 fn subscription_changes(
-    lua: &Lua, ctx: &world::WorldRef, next: &Value,
+    lua: &Lua, ctx: &world::WorldRef, patch: Option<&Value>, replacement: Option<&dyn Provider>,
 ) -> Vec<(String, String, String)> {
     let mut changes = Vec::new();
     let observed = signals::observed_ids(lua, ctx, &[SUBSCRIPTION_EVENT]);
     let Some(ids) = observed.get(SUBSCRIPTION_EVENT) else { return changes };
     let w = ctx.borrow();
     let old = &w.snapshot["client_api"]["subscription"];
+    let installed = lua.app_data_ref::<Installed>();
+    let provider = installed.as_ref().map(|p| p.0.as_ref());
+    // Installing the first provider or dropping the last one cannot
+    // supply two confirmed statuses for an unmasked plan.
+    if patch.is_none() && (provider.is_none() || replacement.is_none()) { return changes; }
+    let next = patch.unwrap_or(old);
+    let after_provider = if patch.is_some() { provider } else { replacement };
+    let seen = lua.app_data_ref::<ReadPlans>().filter(|s| s.world == w.uid);
     for players in ids {
         if w.nodes.class_name(players) != Some("Players") || !w.nodes.is_live(players) { continue; }
         for player in world::children(ctx, players) {
@@ -162,16 +190,32 @@ fn subscription_changes(
             let user = services::player_user_id(ctx, &player);
             if user <= 0 { continue; }
             let key = user.to_string();
-            let previous = old[&key].as_object();
-            let plans = previous.into_iter().flat_map(|m| m.keys()).chain(
-                next[&key].as_object().into_iter().flat_map(|m| m.keys())
-                    .filter(|plan| !previous.is_some_and(|m| m.contains_key(*plan)))
-            );
+            let mut plans = std::collections::BTreeSet::new();
+            if patch.is_some() {
+                for data in [old, next] {
+                    if let Some(rows) = data[&key].as_object() {
+                        plans.extend(rows.keys().filter(|id| !id.is_empty() && id.len() <= 512).cloned());
+                    }
+                }
+            } else {
+                if let Some(seen) = &seen {
+                    plans.extend(seen.plans.range((user, String::new())..)
+                        .take_while(|(uid,_)| *uid == user).map(|(_,id)| id.clone()));
+                }
+                for source in [provider, after_provider].into_iter().flatten() {
+                    if let Some(Value::Object(rows)) = source.lookup(Query {
+                        topic: "subscription", key: Some(&key), subkey: None,
+                    }) {
+                        plans.extend(rows.into_iter().map(|(id,_)| id)
+                            .filter(|id| !id.is_empty() && id.len() <= 512));
+                    }
+                }
+                plans.retain(|plan| old[&key].get(plan).is_none());
+            }
             for plan in plans {
-                if plan.is_empty() || plan.len()>512 { continue; }
-                let Some(before) = subscription_status(lua, old, user, &key, plan) else { continue };
-                if subscription_status(lua, next, user, &key, plan).is_some_and(|after| after != before) {
-                    changes.push((players.clone(), player.clone(), plan.clone()));
+                let Some(before) = subscription_status(provider, old, user, &key, &plan) else { continue };
+                if subscription_status(after_provider, next, user, &key, &plan).is_some_and(|after| after != before) {
+                    changes.push((players.clone(), player.clone(), plan));
                 }
             }
         }
@@ -179,10 +223,23 @@ fn subscription_changes(
     changes
 }
 
+fn notify_subscriptions(lua: &Lua, world: &world::WorldRef, changes: Vec<(String,String,String)>) -> Result<(),String> {
+    for (players, player, plan) in changes {
+        let arg = world::instance(lua, world, &player).map_err(|e| e.to_string())?;
+        let id = lua.create_string(plan).map_err(|e| e.to_string())?;
+        signals::fire(lua, world, &players, SUBSCRIPTION_EVENT,
+            mlua::MultiValue::from_vec(vec![arg, mlua::Value::String(id)]))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub trait Provider: 'static {
     /// `subscription` maps decimal user ID and subscription ID to
     /// {IsSubscribed, IsRenewing}. Patches with two confirmed states
     /// notify Players.UserSubscriptionStatusChanged after the update.
+    /// With no subkey, optionally return a map keyed by subscription ID
+    /// to discover unqueried plans when replacing a provider.
     /// `playerPolicy` takes the local user's decimal ID and returns the
     /// complete PolicyService boolean dictionary for this session. Do not
     /// synthesize a policy when a host decision is unavailable.
@@ -951,6 +1008,7 @@ impl Runtime {
         self.with_host_world(|lua, world| {
             let before = observed_properties(lua, world, |_| true);
             let social = services::watch_social(lua, world, |_| true);
+            let subscriptions = subscription_changes(lua, world, None, provider.as_deref());
             match provider {
                 Some(p) => {
                     lua.set_app_data(Installed(p));
@@ -964,6 +1022,7 @@ impl Runtime {
             w.snapshot.invalidate_media();
             w.snapshot.profile_index = std::rc::Rc::default();
             drop(w);
+            notify_subscriptions(lua, world, subscriptions)?;
             services::notify_social(lua, world, social)?;
             notify_properties(lua, world, before)
         })?
@@ -1002,18 +1061,12 @@ impl Runtime {
             let before = observed_properties(lua, world, |topic| patch.contains_key(topic));
             let social = services::watch_social(lua, world, |topic| patch.contains_key(topic));
             let subscriptions = patch.get("subscription")
-                .map(|next| subscription_changes(lua, world, next)).unwrap_or_default();
+                .map(|next| subscription_changes(lua, world, Some(next), None)).unwrap_or_default();
             let mut w = world.borrow_mut();
             w.note_snapshot_write();
             w.snapshot.patch_client_data(patch);
             drop(w);
-            for (players, player, plan) in subscriptions {
-                let arg = world::instance(lua, world, &player).map_err(|e| e.to_string())?;
-                let id = lua.create_string(plan).map_err(|e| e.to_string())?;
-                signals::fire(lua, world, &players, SUBSCRIPTION_EVENT,
-                    mlua::MultiValue::from_vec(vec![arg, mlua::Value::String(id)]))
-                    .map_err(|e| e.to_string())?;
-            }
+            notify_subscriptions(lua, world, subscriptions)?;
             services::notify_social(lua, world, social)?;
             notify_properties(lua, world, before)
         })?
