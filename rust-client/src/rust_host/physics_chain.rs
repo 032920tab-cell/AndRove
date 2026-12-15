@@ -6,6 +6,75 @@ use super::*;
 pub(super) struct Chains {
     paths: Vec<Vec<usize>>,
     scratch: Vec<Row>,
+    work: Vec<Equation>,
+}
+
+struct Equation {
+    diagonal: f64,
+    coupling: f64,
+    rhs: f64,
+    pivot: f64,
+    value: f64,
+    rope: bool,
+    active: bool,
+}
+
+// A released rope has zero tension and a nonpositive remaining extension
+// (or separation speed). Solve the remaining tridiagonal blocks together,
+// rechecking released neighbors after each change of the active set.
+fn solve_stops(work: &mut [Equation]) -> bool {
+    for _ in 0..24 {
+        let mut previous = (0., 0.);
+        for eq in work.iter_mut() {
+            if !eq.active {
+                eq.value = 0.;
+                previous = (0., 0.);
+                continue;
+            }
+            eq.pivot = eq.diagonal - eq.coupling * eq.coupling * previous.0;
+            if eq.pivot <= eq.diagonal * 1e-10 {
+                return false;
+            }
+            eq.value = (eq.rhs - eq.coupling * previous.1) / eq.pivot;
+            previous = (eq.pivot.recip(), eq.value);
+        }
+        let mut next = 0.;
+        let mut changed = false;
+        for eq in work.iter_mut().rev() {
+            if !eq.active {
+                next = 0.;
+                continue;
+            }
+            eq.value -= next / eq.pivot;
+            next = eq.coupling * eq.value;
+            if eq.rope && eq.value < 0. {
+                eq.active = false;
+                changed = true;
+            }
+        }
+        if changed {
+            continue;
+        }
+        for i in 0..work.len() {
+            if work[i].active || !work[i].rope {
+                continue;
+            }
+            let left = if i == 0 {
+                0.
+            } else {
+                work[i].coupling * work[i - 1].value
+            };
+            let right = work.get(i + 1).map_or(0., |r| r.coupling * r.value);
+            if work[i].rhs - left - right > 1e-10 {
+                work[i].active = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return true;
+        }
+    }
+    false
 }
 
 struct Row {
@@ -18,6 +87,7 @@ struct Row {
     coupling: f64,
     shift: f64,
     impulse: f64,
+    slack: bool,
 }
 
 fn length(mc: &MechanicalConstraintSpec) -> Option<f64> {
@@ -134,7 +204,15 @@ impl Chains {
                     })
                     .unwrap_or(path.len());
                 if n >= 2 {
-                    Self::span(&path[..n], &mut self.scratch, joints, bodies, readings, h);
+                    Self::span(
+                        &path[..n],
+                        &mut self.scratch,
+                        &mut self.work,
+                        joints,
+                        bodies,
+                        readings,
+                        h,
+                    );
                 }
                 if n == path.len() {
                     break;
@@ -147,6 +225,7 @@ impl Chains {
     fn span(
         path: &[usize],
         rows: &mut Vec<Row>,
+        work: &mut Vec<Equation>,
         joints: &[MechanicalConstraintSpec],
         bodies: &mut [SimulatedAssembly],
         readings: &mut loads::Readings,
@@ -193,6 +272,7 @@ impl Chains {
                 coupling: 0.,
                 shift: error,
                 impulse: dot3(sub3(u, v), axis),
+                slack: false,
             };
             if let Some(last) = rows.last() {
                 // Reversing either attachment order reverses the shared
@@ -208,37 +288,54 @@ impl Chains {
                             row.coupling + sign * dot3(moments[side], last.spins[other]);
                     }
                 }
-                let factor = row.coupling / last.diagonal;
-                row.diagonal -= factor * row.coupling;
-                row.shift -= factor * last.shift;
-                let velocity_factor = row.velocity_coupling / last.velocity_diagonal;
-                row.velocity_diagonal -= velocity_factor * row.velocity_coupling;
-                row.impulse -= velocity_factor * last.impulse;
-            }
-            if row.diagonal <= (a + b) * 1e-10 || row.velocity_diagonal <= response * 1e-10 {
-                break;
             }
             rows.push(row);
             previous = current;
         }
-        // Leave singular paths and unilateral releases to the regular
-        // projection. No bodies or readings have been changed yet.
+        // Fall back to regular projection on singular paths or if a stop
+        // set does not converge. Do not apply a partial solution.
         if rows.len() != path.len() {
             return;
         }
-        let mut next = (0., 0.);
-        for (&i, row) in path.iter().zip(rows.iter_mut()).rev() {
-            row.shift = (row.shift - next.0) / row.diagonal;
-            row.impulse = (row.impulse - next.1) / row.velocity_diagonal;
-            if matches!(joints[i].kind, ConstraintKind::Rope { .. })
-                && (row.shift < 0. || row.impulse < 0.)
-            {
+        for velocity in [false, true] {
+            work.clear();
+            for (&i, row) in path.iter().zip(rows.iter()) {
+                let (diagonal, coupling, rhs) = if velocity {
+                    (row.velocity_diagonal, row.velocity_coupling, row.impulse)
+                } else {
+                    (row.diagonal, row.coupling, row.shift)
+                };
+                work.push(Equation {
+                    diagonal,
+                    coupling,
+                    rhs,
+                    pivot: 0.,
+                    value: 0.,
+                    rope: !row.slack && matches!(joints[i].kind, ConstraintKind::Rope { .. }),
+                    active: !row.slack,
+                });
+            }
+            if !solve_stops(work) {
                 return;
             }
-            next = (
-                row.coupling * row.shift,
-                row.velocity_coupling * row.impulse,
-            );
+            for (k, (eq, row)) in work.iter().zip(rows.iter_mut()).enumerate() {
+                if velocity {
+                    row.impulse = eq.value;
+                } else {
+                    row.shift = eq.value;
+                    // A neighboring correction can shorten a previously taut
+                    // rope. Keep it out of the velocity solve until contact.
+                    if !eq.active {
+                        let left = if k == 0 {
+                            0.
+                        } else {
+                            eq.coupling * work[k - 1].value
+                        };
+                        let right = work.get(k + 1).map_or(0., |r| r.coupling * r.value);
+                        row.slack = eq.rhs - left - right < -1e-10;
+                    }
+                }
+            }
         }
         for (&i, row) in path.iter().zip(rows.iter()) {
             let mc = &joints[i];

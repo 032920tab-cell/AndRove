@@ -3408,6 +3408,57 @@ fn offset_chains_transfer_tension_and_torque_through_distinct_attachments() {
 }
 
 #[test]
+fn rope_shortened_by_neighbor_pose_correction_exerts_no_impulse() {
+    run(r#"
+        p.Anchored = true
+        local mid,b = body(0)
+        local tip,c = body(0)
+        mid.Position = p.Position-v(0,5,0)
+        tip.Position = mid.Position+v(0,2,0)
+        local rod = Instance.new("RodConstraint",workspace)
+        rod.Attachment0,rod.Attachment1,rod.Length = a,b,4
+        local rope = Instance.new("RopeConstraint",workspace)
+        rope.Attachment0,rope.Attachment1,rope.Length = b,c,2
+        tip.AssemblyLinearVelocity = v(0,6,0)
+        step()
+        assert(math.abs(rope.CurrentDistance-1.1)<.001,rope.CurrentDistance)
+        near(tip.AssemblyLinearVelocity,v(0,6,0),"unopposed velocity")
+        near(rope:GetDebugAppliedForce(1),Vector3.zero,"slack force")
+    "#)
+}
+
+#[test]
+fn taut_rope_releases_without_unloading_the_supporting_chain() {
+    run(r#"
+        workspace.Gravity = 60
+        p.Anchored = true
+        local parts,links,prev = {},{},a
+        for i=1,12 do
+            local q,b = body(0)
+            q.Position = p.Position-v(0,i*3,0)
+            local j = Instance.new("RopeConstraint",workspace)
+            j.Attachment0,j.Attachment1,j.Length = prev,b,3
+            parts[i],links[i],prev = q,j,b
+        end
+        -- The last rope doubles back upwards. All ropes start at their
+        -- exact limit, but holding the last bob up would require compression.
+        local tip,c = body(0)
+        tip.Position = parts[12].Position+v(0,2,0)
+        local endLink = Instance.new("RopeConstraint",workspace)
+        endLink.Attachment0,endLink.Attachment1,endLink.Length = prev,c,2
+        step()
+        near(tip.AssemblyLinearVelocity,v(0,-1,0),"released tip")
+        near(endLink:GetDebugAppliedForce(1),Vector3.zero,"no compression")
+        assert(endLink.CurrentDistance<2,"rope stayed taut")
+        for i,q in parts do
+            near(q.AssemblyLinearVelocity,Vector3.zero,"support "..i)
+            near(q.Position,p.Position-v(0,i*3,0),"position "..i)
+            near(links[i]:GetDebugAppliedForce(1),v(0,480*(13-i),0),"load "..i)
+        end
+    "#)
+}
+
+#[test]
 fn long_distance_chains_support_unequal_weights_in_any_link_order() {
     run(r#"
         workspace.Gravity = 60
