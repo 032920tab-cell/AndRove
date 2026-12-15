@@ -301,7 +301,20 @@ struct IncomingBody {
     spin: [f64; 3],
 }
 
-pub(crate) struct JoinMotion([IncomingBody; 2]);
+pub(crate) struct JoinMotion(Option<[IncomingBody; 2]>);
+
+// A pinned body takes its motion from the anchor, never from the incoming
+// body's momentum. Only copy into components controlled entirely by this host.
+fn pinned_motion(ctx: &WorldRef, root: String, members: &[String]) -> Option<(String, [f64; 3], [f64; 3])> {
+    if !part_mass_properties::anchored(ctx, &root).ok()?
+        || members.iter().any(|p| ctx.borrow().nodes.server_owned(p) != Some(false))
+    {
+        return None;
+    }
+    let linear = current_motion_or_zero(ctx, &root, "AssemblyLinearVelocity").ok()?;
+    let angular = current_motion_or_zero(ctx, &root, "AssemblyAngularVelocity").ok()?;
+    Some((root, linear, angular))
+}
 
 impl JoinMotion {
     pub(crate) fn capture(
@@ -332,7 +345,7 @@ impl JoinMotion {
         if rewire && !matches!(key, "Part0" | "Part1" | "Attachment0" | "Attachment1") {
             return None;
         }
-        let body = |id: &str, other: &str| {
+        let component = |id: &str, other: &str| {
             let members = if rewire {
                 graph.without_joint(id, joint).ok()?
             } else {
@@ -345,9 +358,16 @@ impl JoinMotion {
                 return None;
             }
             let root = mass_assembly_root(ctx, &members, id).ok()?;
-            if part_mass_properties::anchored(ctx, &root).ok()? {
-                return None;
-            }
+            Some((members, root))
+        };
+        let left = component(&a, &b)?;
+        let right = component(&b, &a)?;
+        if part_mass_properties::anchored(ctx, &left.1).ok()?
+            || part_mass_properties::anchored(ctx, &right.1).ok()?
+        {
+            return Some(Self(None));
+        }
+        let body = |id: &str, (members, root): (Vec<String>, String)| {
             let (mass, inertia) = assembly_inertia::component(ctx, id, &members, &root).ok()?;
             // A direct endpoint swap has no intermediate property write.
             // Sample the old velocity field at the fragment's own center.
@@ -374,7 +394,7 @@ impl JoinMotion {
                 spin: assembly_inertia::multiply(inertia.tensor, angular),
             })
         };
-        Some(Self([body(&a, &b)?, body(&b, &a)?]))
+        Some(Self(Some([body(&a, left)?, body(&b, right)?])))
     }
 
     fn resolve(self, ctx: &WorldRef, joint: &str) -> Option<(String, [f64; 3], [f64; 3])> {
@@ -387,7 +407,10 @@ impl JoinMotion {
         let id = edge.a.as_deref()?;
         let members = graph.connected(id, true).ok()?;
         let root = mass_assembly_root(ctx, &members, id).ok()?;
-        Self::combine(ctx, id, &members, root, self.0)
+        match self.0 {
+            Some(bodies) => Self::combine(ctx, id, &members, root, bodies),
+            None => pinned_motion(ctx, root, &members),
+        }
     }
 
     fn combine(
@@ -725,8 +748,12 @@ impl ParentMotion {
                 complete = false;
             }
         }
-        // Never overwrite mixed ownership or anchored assemblies.
-        if !complete || (groups.len() == 1 && self.bodies[source].0 == members.len() + 1) {
+        // Anchored sources are tracked separately from the free bodies.
+        if !complete {
+            let root = mass_assembly_root(ctx, members, id).ok()?;
+            return pinned_motion(ctx, root, members);
+        }
+        if groups.len() == 1 && self.bodies[source].0 == members.len() + 1 {
             return None;
         }
         let mut incoming = Vec::new();

@@ -75,6 +75,10 @@ fn released_fragment_inherits_preexisting_anchor_motion_at_its_center() {
                 a.AssemblyAngularVelocity = v(1,0,0)
             end
             local cut = weld(pin,a)
+            for _,part in {a,b} do
+                near(part.AssemblyLinearVelocity,base,"welded translation")
+                near(part.AssemblyAngularVelocity,v(0,0,spin),"welded spin")
+            end
             local expected = pin:GetVelocityAtPosition(a.Position:Lerp(b.Position,.5))
             near(expected,base+v(0,6*spin,0),"anchor point velocity")
             if i==1 then cut.Enabled = false
@@ -86,6 +90,11 @@ fn released_fragment_inherits_preexisting_anchor_motion_at_its_center() {
                 near(part.AssemblyAngularVelocity,v(0,0,spin),"released spin")
             end
             near(pin.AssemblyLinearVelocity,base,"anchor unchanged")
+            if i==3 then
+                pin.Parent = workspace
+                near(b.AssemblyLinearVelocity,base,"reparented anchor")
+                near(b.AssemblyAngularVelocity,v(0,0,spin),"reparented spin")
+            end
         end
     "#);
 }
