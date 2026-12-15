@@ -6030,6 +6030,53 @@ fn explosion_host_creates_notify_once_without_replaying_authoritative_physics() 
 }
 
 #[test]
+fn terrain_block_operations_deliver_once_and_validate_before_commit() {
+    let (lua,ctx,sched)=tests::setup_world(vec![]);
+    lua.load(r#"
+        local t,m,v=workspace.Terrain,Enum.Material,Vector3.new
+        local r=Region3.new(v(-4,4,0),v(4,8,4))
+        local ids={"SolidMaterial","SolidOccupancy"}
+        t:FillRegion(r,4,m.Sand)
+        local read=t:ReadVoxelsAsync_beta(r,4,ids)
+        assert(read:IsA("TerrainReadOperation") and read:IsA("Object"))
+        seen=0
+        read.Ready:Connect(function(block)
+            assert(block.Size==v(2,1,1) and block.SolidMaterial[2][1][1]==m.Sand)
+            seen+=1
+        end)
+        local write=t:WriteVoxelsAsync_beta(r,4,ids)
+        ids[1]="LiquidOccupancy"
+        local b=write:GetBlock()
+        b.SolidMaterial[1][1][1]=m.Rock
+        b.SolidMaterial[2][1][1]=m.Water
+        assert(not pcall(function() write:CommitBlock(b) end))
+        assert(t:ReadVoxels(r,4)[1][1][1]==m.Sand)
+        b.SolidMaterial[2][1][1]=m.Grass
+        local done=write:CommitBlock(b)
+        done:Connect(function() seen+=1 end)
+        assert(not pcall(function() write:CommitBlock(b) end))
+        assert(seen==0)
+        task.spawn(function()
+            local op=t:ModifyVoxelsAsync_beta(r,4,{"SolidOccupancy"})
+            local data=op.Ready:Wait()
+            assert(data.SolidMaterial==nil)
+            data.SolidOccupancy[2][1][1]=.5
+            op:CommitBlock(data):Wait()
+            local iter=t:IterateVoxelsAsync_beta(r,4,{"SolidMaterial","SolidOccupancy"})
+            local nextBlock=iter.Ready:Wait()
+            assert(nextBlock.SolidMaterial[1][1][1]==m.Rock)
+            assert(math.abs(nextBlock.SolidOccupancy[2][1][1]-.5)<.005)
+            nextBlock.SolidMaterial[1][1][1]=m.Brick
+            iter:CommitBlock(nextBlock):Wait()
+            assert(t:ReadVoxels(r,4)[1][1][1]==m.Brick)
+            seen+=1
+        end)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+    lua.load("assert(seen==3,tostring(seen))").exec().unwrap();
+}
+
+#[test]
 fn explosion_crater_clips_received_boundaries_and_only_the_solid_layer() {
     let (lua,ctx,sched)=tests::setup_world(vec![json!({
         "id":"land","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,

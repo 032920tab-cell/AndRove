@@ -679,6 +679,34 @@ fn normalize_executor_lua_errors(lua: &Lua, function: Function) -> Result<Functi
 }
 
 /// Return a handle for an opaque, world-scoped local event identifier.
+/// A deferred, single-delivery signal for transient operations that have
+/// no Instance node. Drop the operation's indexes after scheduling listeners.
+pub(crate) fn deferred_once(lua: &Lua, ctx: &WorldRef, args: MultiValue) -> Result<Value> {
+    let hub = app_hub(lua)?;
+    let id = {
+        let mut state = hub.borrow_mut();
+        state.next_id = state.next_id.wrapping_add(1).max(1);
+        format!("\0operation:{}", state.next_id)
+    };
+    let signal = signal(lua, ctx, &id, "Ready")?;
+    let world = Rc::downgrade(ctx);
+    let deliver = lua.create_function(move |lua, args: MultiValue| {
+        let Some(ctx) = world.upgrade() else { return Ok(()) };
+        let result = fire(lua, &ctx, &id, "Ready", args);
+        let mut state = hub.borrow_mut();
+        let uid = world_key(&ctx);
+        state.signals.remove(&SignalKeyRef(uid, &id, "Ready"));
+        state.keyed_instances.remove(&ClosedKeyRef(uid, &id));
+        if let Some(set) = state.keys_by_name.get_mut("Ready") {
+            set.remove(&ClosedKeyRef(uid, &id));
+            if set.is_empty() { state.keys_by_name.remove("Ready"); }
+        }
+        result
+    })?;
+    scheduler::enqueue(lua, deliver, args)?;
+    Ok(signal)
+}
+
 pub fn signal(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> Result<Value> {
     let hub = app_hub(lua)?;
     Ok(Value::UserData(lua.create_userdata(SignalHandle {

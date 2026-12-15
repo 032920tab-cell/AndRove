@@ -3,6 +3,7 @@
 use super::*;
 use crate::rust_host::enums;
 use mlua::{Result, Table};
+pub(super) mod operations;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Channel {
@@ -181,6 +182,16 @@ pub(super) fn clear(_: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Resu
 pub(super) fn read(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result<MultiValue> {
     let region = Region::parse(ctx, id, &args, "ReadVoxelChannels")?;
     let requested = requested_channels(&args[2])?;
+    read_block(lua, ctx, id, &region, &requested)
+}
+
+fn read_block(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    region: &Region,
+    requested: &[Channel],
+) -> Result<MultiValue> {
     let [nx, ny, nz] = region.size;
     let result = lua.create_table_with_capacity(0, requested.len() + 1)?;
     result.raw_set("Size", Vector::new(nx as f32, ny as f32, nz as f32))?;
@@ -196,7 +207,7 @@ pub(super) fn read(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Res
         let mut planes = Vec::with_capacity(requested.len());
         let mut slabs = Vec::with_capacity(requested.len());
         let mut rows = Vec::with_capacity(requested.len());
-        for channel in &requested {
+        for channel in requested {
             let plane = lua.create_table_with_capacity(nx, 0)?;
             result.raw_set(channel.name(), &plane)?;
             planes.push(plane);
@@ -264,6 +275,16 @@ pub(super) fn write(_lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> R
     let Value::Table(input) = &args[2] else {
         return Err(err("Expected a voxel channel dictionary"));
     };
+    write_block(ctx, id, &region, input, None)
+}
+
+fn write_block(
+    ctx: &WorldRef,
+    id: &str,
+    region: &Region,
+    input: &Table,
+    allowed: Option<&[Channel]>,
+) -> Result<MultiValue> {
     let [nx, ny, nz] = region.size;
     let mut channels = Vec::with_capacity(4);
     input.for_each::<Value, Value>(|key, plane| {
@@ -271,6 +292,9 @@ pub(super) fn write(_lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> R
             return Ok(());
         }
         let channel = Channel::parse(&key)?;
+        if allowed.is_some_and(|names| !names.contains(&channel)) {
+            return Err(err("Voxel channel was not requested by this operation"));
+        }
         channels.push((channel, array(plane, nx)?));
         Ok(())
     })?;
