@@ -3347,6 +3347,48 @@ fn line_force_wakes_only_the_receiving_end_until_reaction_is_enabled() {
 }
 
 #[test]
+fn long_distance_chains_support_unequal_weights_in_any_link_order() {
+    run(r#"
+        workspace.Gravity = 60
+        p.Anchored = true
+        local parts, points = {},{[0]=a}
+        for i=1,12 do
+            local q,b = body(0)
+            q.CustomPhysicalProperties = PhysicalProperties.new(if i==12 then 30 else i%3+1,0,0)
+            parts[i],points[i] = q,b
+        end
+        for _,order in {{1,2,3,4,5,6,7,8,9,10,11,12},{7,2,5,8,12,1,3,10,9,4,11,6}} do
+            local links = {}
+            for _,i in order do
+                parts[i].Position = p.Position - v(0,3*i,0)
+                local j = Instance.new(if i%3==0 then "RodConstraint" else "RopeConstraint",workspace)
+                j.Length = 3
+                j.Attachment0,j.Attachment1 = points[i-1],points[i]
+                if i%2==0 then j.Attachment0,j.Attachment1 = points[i],points[i-1] end
+                links[i] = j
+            end
+            step()
+            local weight = 0
+            for i=12,1,-1 do
+                weight += 60*parts[i].AssemblyMass
+                near(parts[i].AssemblyLinearVelocity,Vector3.zero,"velocity "..i)
+                near(parts[i].Position,p.Position-v(0,3*i,0),"position "..i)
+                near(links[i]:GetDebugAppliedForce(i%2),v(0,weight,0),"load "..i)
+            end
+            links[10].Length = 5
+            step()
+            near(links[10]:GetDebugAppliedForce(0),Vector3.zero,"slack tension")
+            near(parts[9].AssemblyLinearVelocity,Vector3.zero,"upper span")
+            near(parts[12].AssemblyLinearVelocity,v(0,-1,0),"released span")
+            for i=1,12 do
+                links[i]:Destroy()
+                parts[i].AssemblyLinearVelocity = Vector3.zero
+            end
+        end
+    "#)
+}
+
+#[test]
 fn linked_distance_stops_transfer_the_full_load_to_the_anchor() {
     run(r#"
         workspace.Gravity = 60

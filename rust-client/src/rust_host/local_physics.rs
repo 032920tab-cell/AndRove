@@ -42,6 +42,8 @@ mod cylinder;
 mod slider;
 #[path = "physics_rod.rs"]
 mod rod;
+#[path = "physics_chain.rs"]
+mod chain;
 #[path = "physics_winch.rs"]
 mod physics_winch;
 #[path = "physics_springs.rs"]
@@ -3857,6 +3859,7 @@ fn run_simulation(
     let atmosphere = air::Air::simulation(ctx, world_root_id);
     let colliders = Colliders { scene: &scene, frozen, terrain: &terrain.cells, terrain_triggers: terrain.has_triggers };
     let linked_stops = physics_socket::linked(&mech_constraints, assemblies.len());
+    let mut chains = chain::Chains::prepare(&mech_constraints, &linked_stops, &assemblies);
     let mut spring_system = springs::System::prepare(&mech_constraints, assemblies.len());
     let first_joint = readings.len();
     readings.extend(mech_constraints.iter().map(|mc| (Arc::from(mc.id.as_str()), loads::Sample::default())));
@@ -4063,6 +4066,7 @@ fn run_simulation(
                 Some(colliders),
             );
         }
+        chains.solve(&mech_constraints, &mut assemblies, joint_loads, h);
         for (index, mc) in mech_constraints.iter().enumerate() {
             loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
                 |b| project_mechanical_constraint(mc, b));
