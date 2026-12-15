@@ -25,8 +25,37 @@ impl Load {
             ZERO
         }
     }
-    fn sample(&mut self, air: &Air, shape: u8, half: V, rot: [f64; 9], offset: V, v: V, w: V) {
+    fn sample(
+        &mut self,
+        ctx: &world::WorldRef,
+        id: &str,
+        air: &Air,
+        shape: u8,
+        half: V,
+        rot: [f64; 9],
+        offset: V,
+        v: V,
+        w: V,
+    ) {
         let flow = sub3(v, air.wind);
+        if shape == 1 && geometry::assembly_inertia::is_mesh(ctx, id) {
+            let world = ctx.borrow();
+            if let Some(surface) = geometry::fluid_surface::Surface::new(&world, id, rot, half) {
+                if let Some(load) = Self::mesh(
+                    surface,
+                    air.density,
+                    offset,
+                    add3(flow, cross3(w, offset)),
+                    w,
+                ) {
+                    self.force = add3(self.force, load.force);
+                    self.torque = add3(self.torque, load.torque);
+                    self.moment = add3(self.moment, load.moment);
+                    self.weight += load.weight;
+                    return;
+                }
+            }
+        }
         if matches!(shape, 3 | 4) {
             let local_flow = add3(flow, cross3(w, offset));
             poly::visit_faces(shape, rot, half, |normal, face| {
@@ -95,6 +124,46 @@ impl Load {
                 }
             }
         }
+    }
+
+    fn mesh(
+        surface: geometry::fluid_surface::Surface<'_>,
+        density: f64,
+        offset: V,
+        flow: V,
+        spin: V,
+    ) -> Option<Self> {
+        // Bound per-substep work. Invalid or oversized surfaces fall back to
+        // the box model without mixing a partial mesh load into the assembly.
+        if surface.triangles.len() > 2048 {
+            return None;
+        }
+        let mut volume = 0.;
+        let mut loads = [Self::default(), Self::default()];
+        for tri in surface.triangles {
+            let points = surface.triangle(tri)?;
+            let [a, b, c] = points;
+            let cross = cross3(sub3(b, a), sub3(c, a));
+            let area = len3(cross);
+            if area == 0. {
+                continue;
+            }
+            volume += dot3(a, cross);
+            let normal = scale3(cross, area.recip());
+            // Either winding is legal. A face with uniform flow contributes
+            // to only one orientation; a tumbling face can contribute to both.
+            for (index, n) in [normal, scale3(normal, -1.)].into_iter().enumerate() {
+                if !non_zero_vec3(spin) && dot3(n, flow) <= 0. {
+                    continue;
+                }
+                loads[index].face(density, n, &points, offset, flow, spin);
+            }
+        }
+        if !volume.is_finite() || volume == 0. {
+            return None;
+        }
+        let [positive, negative] = loads;
+        Some(if volume > 0. { positive } else { negative })
     }
 
     fn face(&mut self, density: f64, normal: V, face: &[V], offset: V, flow: V, spin: V) {
@@ -290,9 +359,12 @@ impl Air {
         h: f64,
         t: f64,
     ) {
-        // A translating wedge can reach the air pass before any other
+        // A translating wedge or mesh can reach the air pass before any other
         // rotation code has initialized its offset center of mass.
-        if matches!(body.shape, 3 | 4) && body.inertia.is_none() {
+        if body.inertia.is_none()
+            && (matches!(body.shape, 3 | 4)
+                || geometry::assembly_inertia::is_mesh(ctx, &body.root_id))
+        {
             body.ensure_inertia(ctx);
         }
         let air = self.at(body.center(), t);
@@ -311,6 +383,8 @@ impl Air {
             }
             let (pos, rot) = compose_frame(body.pos, body.rot, *p.rel_pos, *p.rel_rot);
             load.sample(
+                ctx,
+                p.id,
                 self,
                 p.shape,
                 p.half_size,
@@ -433,6 +507,8 @@ fn evaluate(
         .ok_or_else(|| err("No Workspace"))?;
     let mut load = Load::default();
     load.sample(
+        ctx,
+        &part,
         &Air::read(ctx, &ws).at(pos, time(lua)),
         geometry::simulation_shape(&ctx.borrow(), &part),
         half,
@@ -578,7 +654,7 @@ fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
                     let half = scale3(size, 0.5);
                     let shape = geometry::simulation_shape(&ctx.borrow(), &p);
                     if aerodynamic {
-                        load.sample(&air, shape, half, rot, sub3(pos, center), v, w);
+                        load.sample(ctx, &p, &air, shape, half, rot, sub3(pos, center), v, w);
                     }
                     if let Some(t) = &terrain {
                         let wet =
@@ -735,6 +811,66 @@ mod checks {
         .exec()
         .unwrap();
     }
+    #[test]
+    fn baked_mesh_pressure_matches_wedge_in_either_winding() {
+        let (lua, ctx, _) = tests::setup_world(vec![]);
+        world::set_engine_property(
+            &ctx,
+            "ws",
+            "FluidForces",
+            json!({"$enum":{"type":"FluidForces","value":1}}),
+            None,
+        )
+        .unwrap();
+        lua.load(r#"
+            workspace.Gravity=0
+            local assets=game:GetService("AssetService")
+            local v=Vector3.new
+            local wedge=Instance.new("WedgePart",workspace)
+            local reference=Instance.new("FluidForceSensor",wedge)
+            for _,flip in {false,true} do
+                local m=assets:CreateEditableMesh()
+                local a,b,c,d,e,f=m:AddVertex(v(-1,-1,-1)),m:AddVertex(v(1,-1,-1)),
+                    m:AddVertex(v(1,-1,1)),m:AddVertex(v(-1,-1,1)),m:AddVertex(v(1,1,1)),m:AddVertex(v(-1,1,1))
+                for _,t in {{a,b,c},{a,c,d},{a,f,e},{a,e,b},{b,e,c},{c,e,f},{c,f,d},{d,f,a}} do
+                    if flip then m:AddTriangle(t[3],t[2],t[1]) else m:AddTriangle(t[1],t[2],t[3]) end
+                end
+                local mesh=assets:CreateMeshPartAsync(Content.fromObject(m))
+                mesh.Parent=workspace
+                local sensor=Instance.new("FluidForceSensor",mesh)
+                for _,size in {v(2,2,2),v(3,5,7)} do
+                    wedge.Size=size
+                    mesh.Size=size
+                    for _,spin in {Vector3.zero,v(-9,8,3)} do
+                        local pose=CFrame.Angles(.5,.2,-.7)
+                        local speed=v(12,10,-30)
+                        local expected={reference:EvaluateAsync(speed,spin,pose)}
+                        local actual={sensor:EvaluateAsync(speed,spin,pose)}
+                        for i=1,3 do
+                            assert((actual[i]-expected[i]).Magnitude<.0001,tostring(actual[i]).." vs "..tostring(expected[i]))
+                        end
+                    end
+                end
+                wedge.CFrame=CFrame.new(-12,30,0)
+                mesh.CFrame=CFrame.new(12,30,0)
+                local velocity=v(0,0,50)
+                for _,p in {wedge,mesh} do
+                    p.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+                    p.AssemblyLinearVelocity=velocity
+                    p.AssemblyAngularVelocity=Vector3.zero
+                end
+                assert((sensor.Force-reference.Force).Magnitude<.0001)
+                assert((sensor.Torque-reference.Torque).Magnitude<.0001)
+                local force=sensor.Force
+                workspace:StepPhysics(1/240,{mesh,wedge})
+                assert((mesh.AssemblyLinearVelocity-velocity-force/(240*mesh.Mass)).Magnitude<.00001)
+                assert(mesh.AssemblyAngularVelocity.X<0)
+                assert((mesh.AssemblyAngularVelocity-wedge.AssemblyAngularVelocity).Magnitude<.00001)
+                mesh:Destroy()
+            end
+        "#).exec().unwrap();
+    }
+
     #[test]
     fn spinning_face_clips_at_the_velocity_reversal() {
         // z speed = x. Only the x>0 half carries pressure x², centered at x=3/4.

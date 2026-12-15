@@ -5866,6 +5866,9 @@ group_methods!(
     (g_set_collidable, "CollisionGroupSetCollidable")
 );
 
+#[path = "fluid_surface.rs"]
+pub(super) mod fluid_surface;
+
 pub(crate) mod terrain_voxels {
     use super::*;
     use std::collections::HashMap;
