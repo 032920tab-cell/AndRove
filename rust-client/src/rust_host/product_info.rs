@@ -8,6 +8,41 @@ fn invalid() -> mlua::Error {
     mlua::Error::runtime("Product information unavailable")
 }
 
+pub(in crate::rust_host) fn start(
+    lua: &Lua, ctx: &WorldRef, method: &str, args: MultiValue,
+) -> mlua::Result<crate::rust_host::web_lookup::Start> {
+    use crate::rust_host::web_lookup::{Request, Start};
+    if !(1..=2).contains(&args.len()) {
+        return Err(mlua::Error::runtime(format!("{method} expects (assetId, infoType?)")));
+    }
+    let id = nonnegative_i64_arg(args.front(), method, "assetId")?;
+    if !(1..=9_007_199_254_740_991).contains(&id) {
+        return Err(invalid());
+    }
+    let kind = match args.get(1) {
+        None | Some(Value::Nil) => "Asset".to_owned(),
+        Some(Value::UserData(ud)) if crate::rust_host::enums::enum_item_matches(ud, "InfoType")? =>
+            crate::rust_host::enums::enum_item_name(ud)?,
+        _ => return Err(mlua::Error::runtime(format!("{method} infoType must be an Enum.InfoType item"))),
+    };
+    let asset = kind == "Asset";
+    Start::session_first(
+        lua, ctx,
+        move |lua, ctx| Ok(lookup(lua, ctx, &kind, id)?
+            .map(|info| MultiValue::from_vec(vec![Value::Table(info)]))),
+        move || {
+            if !asset { return Err(invalid()); }
+            Ok(Request::Get(format!("https://economy.roblox.com/v2/assets/{id}/details")))
+        },
+        std::rc::Rc::new(move |lua, row| {
+            if positive(row, "AssetId") != Some(id) || !catalog_fields_match(row, "Asset", id) {
+                return Err(invalid());
+            }
+            Ok(MultiValue::from_vec(vec![Value::Table(public_info(lua, row, "Asset", id)?)]))
+        }),
+    )
+}
+
 fn positive(row: &Json, field: &str) -> Option<i64> {
     row[field]
         .as_i64()

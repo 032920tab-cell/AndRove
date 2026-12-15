@@ -6272,16 +6272,6 @@ method_wrapper!(
     "PlayerOwnsBundleAsync"
 );
 method_wrapper!(
-    mps_get_product_info,
-    marketplace_service_method,
-    "GetProductInfo"
-);
-method_wrapper!(
-    mps_get_product_info_async,
-    marketplace_service_method,
-    "GetProductInfoAsync"
-);
-method_wrapper!(
     mps_get_dev_products,
     marketplace_service_method,
     "GetDeveloperProductsAsync"
@@ -7894,59 +7884,6 @@ fn marketplace_service_method(
                 .unwrap_or(false);
             out.push_back(Value::Boolean(owned));
         }
-        "GetProductInfo" | "GetProductInfoAsync" => {
-            if values.is_empty() || values.len() > 2 {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "{method} expects (assetId, infoType?)"
-                )));
-            }
-            let asset_id = nonnegative_i64_arg(values.first(), method, "assetId")?;
-            let mut kind = String::from("Asset");
-            if let Some(info_type_val) = values.get(1) {
-                match info_type_val {
-                    Value::Nil => {}
-                    Value::UserData(ud) => {
-                        ensure_enums(lua)?;
-                        if !super::enums::enum_item_matches(ud, "InfoType")? {
-                            return Err(mlua::Error::RuntimeError(format!(
-                                "{method} infoType must be an Enum.InfoType item"
-                            )));
-                        }
-                        kind = super::enums::enum_item_name(ud)?;
-                    }
-                    _ => {
-                        return Err(mlua::Error::RuntimeError(format!(
-                            "{method} infoType must be an Enum.InfoType item"
-                        )))
-                    }
-                }
-            }
-            if let Some(info) = product_info::lookup(lua, ctx, &kind, asset_id)? {
-                return Ok(MultiValue::from_vec(vec![Value::Table(info)]));
-            }
-            // Preserve the standalone service's legacy fallback only when
-            // no matching metadata source was supplied.
-            let creator = lua.create_table_with_capacity(0, 4)?;
-            creator.raw_set("Id", 1i64)?;
-            creator.raw_set("Name", "Roblox")?;
-            creator.raw_set("CreatorType", "User")?;
-            creator.raw_set("HasVerifiedBadge", true)?;
-
-            let info = lua.create_table_with_capacity(0, 12)?;
-            info.raw_set("AssetId", asset_id)?;
-            info.raw_set("ProductId", asset_id)?;
-            info.raw_set("Name", format!("Asset_{asset_id}"))?;
-            info.raw_set("Description", "")?;
-            info.raw_set("AssetTypeId", 0i64)?;
-            info.raw_set("IsForSale", false)?;
-            info.raw_set("IsPublicDomain", false)?;
-            info.raw_set("IsLimited", false)?;
-            info.raw_set("IsLimitedUnique", false)?;
-            info.raw_set("PriceInRobux", 0i64)?;
-            info.raw_set("IconImageAssetId", 0i64)?;
-            info.raw_set("Creator", creator)?;
-            out.push_back(Value::Table(info));
-        }
         "GetDeveloperProductsAsync" => {
             if !values.is_empty() {
                 return Err(mlua::Error::RuntimeError(
@@ -9514,8 +9451,6 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         ("PlayerOwnsAssetAsync", mps_player_owns_asset_async),
         ("PlayerOwnsBundle", mps_player_owns_bundle),
         ("PlayerOwnsBundleAsync", mps_player_owns_bundle_async),
-        ("GetProductInfo", mps_get_product_info),
-        ("GetProductInfoAsync", mps_get_product_info_async),
         ("GetDeveloperProductsAsync", mps_get_dev_products),
         ("PromptPurchase", mps_prompt_purchase),
         ("PromptGamePassPurchase", mps_prompt_gamepass_purchase),

@@ -337,7 +337,7 @@ pub(super) enum Start {
 impl Start {
     // Session records can use a different schema from public replies.
     // Re-run only the local reader on completion, never the request itself.
-    fn session_first(
+    pub(super) fn session_first(
         lua: &Lua, ctx: &WorldRef,
         local: impl Fn(&Lua, &WorldRef) -> mlua::Result<Option<MultiValue>> + 'static,
         request: impl FnOnce() -> mlua::Result<Request>, public: Finish,
@@ -1396,6 +1396,8 @@ pub(super) use catalog_queries::search_rows;
 mod store_queries;
 
 const METHODS: &[(&str, &str, Starter)] = &[
+    ("MarketplaceService", "GetProductInfo", |l,c,_,a| super::services::product_info::start(l,c,"GetProductInfo",a)),
+    ("MarketplaceService", "GetProductInfoAsync", |l,c,_,a| super::services::product_info::start(l,c,"GetProductInfoAsync",a)),
     ("UserService", "GetUserInfosByUserIdsAsync", user_infos),
     ("Players", "GetFriendsAsync", super::services::friend_pages),
     ("Player", "IsFriendsWithAsync", super::services::friend_check),

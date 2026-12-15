@@ -2956,6 +2956,11 @@ fn marketplace_service_auto_provisions_ownership_overrides_product_info_pages_an
         "version": 1,
         "sequence": 1,
         "local_player": "plr",
+        "client_api": {"productInfo": {
+            "Asset": {"1818": {"Name":"Classic Sword","ProductId":54,"PriceInRobux":0,
+                "Creator":{"Id":1,"Name":"Roblox","CreatorType":"User","HasVerifiedBadge":true}}},
+            "GamePass": {"909":{"Name":"Access","ProductId":55}}
+        }},
         "services": { "Players": "players" },
         "nodes": [
             {"id": "game", "class_name": "DataModel", "name": "game", "parent": null, "properties": {}, "server_owned": true},
@@ -3011,20 +3016,16 @@ fn marketplace_service_auto_provisions_ownership_overrides_product_info_pages_an
 
         -- GetProductInfo with default and explicit Enum.InfoType
         local info = mps:GetProductInfo(1818)
-        assert(info.AssetId == 1818 and info.ProductId == 1818)
-        assert(info.Name == "Asset_1818" and info.Description == "")
-        assert(info.AssetTypeId == 0)
-        assert(info.IsForSale == false and info.IsPublicDomain == false)
-        assert(info.IsLimited == false and info.IsLimitedUnique == false)
-        assert(info.PriceInRobux == 0 and info.IconImageAssetId == 0)
+        assert(info.AssetId == 1818 and info.ProductId == 54)
+        assert(info.Name == "Classic Sword" and info.Description == nil)
+        assert(info.PriceInRobux == 0 and info.IsForSale == nil)
         assert(type(info.Creator) == "table")
         assert(info.Creator.Id == 1 and info.Creator.Name == "Roblox")
         assert(info.Creator.CreatorType == "User" and info.Creator.HasVerifiedBadge == true)
 
         local gp_info = mps:GetProductInfo(909, Enum.InfoType.GamePass)
-        assert(gp_info.AssetId == 909 and gp_info.Name == "Asset_909")
-        local zero_info = mps:GetProductInfo(0)
-        assert(zero_info.AssetId == 0 and zero_info.Name == "Asset_0")
+        assert(gp_info.GamePassId == 909 and gp_info.Name == "Access")
+        assert(not pcall(mps.GetProductInfo,mps,0))
 
         -- GetDeveloperProductsAsync returns Pages-like object
         local pages = mps:GetDeveloperProductsAsync()

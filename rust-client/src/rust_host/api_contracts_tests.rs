@@ -1078,6 +1078,40 @@ fn replaced_badge_reader_cannot_supply_late_ownership() -> Result<()> {
 }
 
 #[test]
+fn marketplace_patch_resolves_pending_assets_before_web_reply() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, pending_count, Fetch, Request};
+    use std::sync::{Arc, Mutex};
+    struct Delayed(Mutex<()>);
+    impl Fetch for Delayed {
+        fn fetch(&self, _: &Request) -> std::result::Result<serde_json::Value, String> {
+            let _guard = self.0.lock().unwrap();
+            Ok(json!({"AssetId":92,"Name":"Stale"}))
+        }
+    }
+    let (lua, w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    let fetch = Arc::new(Delayed(Mutex::new(())));
+    let guard = fetch.0.lock().unwrap();
+    set_fetch(&lua, fetch.clone());
+    lua.load(r#"
+        local m = game:GetService("MarketplaceService")
+        task.spawn(function() first = m:GetProductInfo(92) end)
+        task.spawn(function() second = m:GetProductInfoAsync(92) end)
+    "#).exec()?;
+    tick(&lua, &s);
+    assert_eq!(pending_count(&lua), 2);
+    w.borrow_mut().snapshot.patch_client_data(
+        json!({"productInfo":{"Asset":{"92":{"Name":"Current","AssetId":92}}}})
+            .as_object().unwrap().clone(),
+    );
+    for _ in 0..4 { tick(&lua, &s); }
+    assert_eq!(pending_count(&lua), 0);
+    lua.load("assert(first.Name=='Current' and second.Name=='Current' and first~=second)").exec()?;
+    drop(guard);
+    Ok(())
+}
+
+#[test]
 fn badge_readers_share_pending_requests_and_respect_late_host_denials() -> Result<()> {
     use crate::rust_host::client_data::{set_award_reader, BadgeAwardReader};
     use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
