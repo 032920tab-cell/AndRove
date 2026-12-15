@@ -3822,11 +3822,22 @@ fn run_simulation(
         }
         // Include gravity and other external forces in the fixed pivot solve.
         for (index, mc) in mech_constraints.iter().enumerate() {
-            if matches!(mc.kind, ConstraintKind::Animation(_) | ConstraintKind::Hinge(_)) {
+            let fixed_cylinder = matches!(mc.kind, ConstraintKind::Prismatic { spin: Some(_), .. })
+                && (mc.ep0.body().is_none() || mc.ep1.body().is_none());
+            if fixed_cylinder || matches!(mc.kind, ConstraintKind::Animation(_) | ConstraintKind::Hinge(_)) {
                 loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
                     |b| match &mc.kind {
                         ConstraintKind::Animation(drive) => drive.apply(mc, b, h),
-                        ConstraintKind::Hinge(spin) => spin.fixed_drive(mc, b, h),
+                        ConstraintKind::Hinge(spin) => spin.fixed_drive(mc, b, h, None),
+                        ConstraintKind::Prismatic { spin: Some(spin), limits_enabled,
+                            lower_limit, upper_limit, .. } => {
+                            let rail = if *limits_enabled && lower_limit == upper_limit {
+                                slider::Stop::Locked
+                            } else {
+                                slider::Stop::Free
+                            };
+                            spin.fixed_drive(mc, b, h, Some(rail));
+                        }
                         _ => unreachable!(),
                     });
             }
@@ -5125,7 +5136,7 @@ fn apply_constraint_actuators(
             target_position,
             ..
         } => {
-            if let Some(spin) = spin {
+            if let Some(spin) = spin.as_ref().filter(|_| inv_m0 > 0. && inv_m1 > 0.) {
                 spin.drive(mc, assemblies, h, &r0, &r1, sub3(w1, w0));
             }
             let inv_sum = inv_m0 + inv_m1;

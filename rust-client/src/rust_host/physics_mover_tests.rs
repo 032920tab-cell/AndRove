@@ -1608,6 +1608,73 @@ fn align_orientation_axis_modes_allow_twist_and_use_attachment_origin() {
 }
 
 #[test]
+fn cylinder_fixed_motor_uses_pivot_inertia_and_retains_slide() {
+    run(r#"
+        p.Anchored = true
+        local q,b = body(3)
+        b.Position = v(0,-2,0)
+        local c = Instance.new("CylindricalConstraint",workspace)
+        c.AngularActuatorType = Enum.ActuatorType.Motor
+        c.AngularVelocity,c.MotorMaxTorque = 10,112
+        for _,reverse in {false,true} do
+            c.Attachment0,c.Attachment1 = if reverse then b else a,if reverse then a else b
+            q.CFrame = p.CFrame*CFrame.new(3,2,0)
+            q.AssemblyAngularVelocity = Vector3.zero
+            q.AssemblyLinearVelocity = v(6,0,0)
+            step()
+            -- I = 16/3 + 8*4, angular impulse = 112/60.
+            near(q.AssemblyAngularVelocity,v(if reverse then -.05 else .05,0,0),"pivot inertia")
+            near(q:GetVelocityAtPosition(b.WorldPosition),v(6,0,0),"slide")
+            near(b.WorldPosition,p.Position+v(3.1,0,0),"rail")
+        end
+    "#);
+}
+
+#[test]
+fn cylinder_inclined_spin_distinguishes_locked_and_free_slide() {
+    run(r#"
+        p.Anchored = true
+        local q,b = body(3)
+        b.Position = v(-2,0,0)
+        local c = Instance.new("CylindricalConstraint",workspace)
+        c.Attachment0,c.Attachment1 = a,b
+        c.InclinationAngle = 90
+        c.AngularActuatorType = Enum.ActuatorType.Motor
+        c.AngularVelocity,c.MotorMaxTorque = 10,112
+        for _,locked in {true,false} do
+            c.LowerLimit,c.UpperLimit,c.LimitsEnabled = 3,3,locked
+            q.CFrame = p.CFrame*CFrame.new(3,0,-2)*CFrame.Angles(0,math.pi/2,0)
+            b.Axis = q.CFrame:VectorToObjectSpace(v(0,1,0))
+            q.AssemblyAngularVelocity = Vector3.zero
+            q.AssemblyLinearVelocity = Vector3.zero
+            step()
+            near(q.AssemblyAngularVelocity,v(0,if locked then .05 else .35,0),"inclined spin")
+            if locked then
+                near(q:GetVelocityAtPosition(b.WorldPosition),Vector3.zero,"locked pivot")
+            else
+                assert(math.abs(q.AssemblyLinearVelocity.X)<.001,"free translation")
+            end
+        end
+    "#);
+}
+
+#[test]
+fn cylinder_free_spin_responds_to_gravity_about_an_offset_rail() {
+    run(r#"
+        p.Anchored = true
+        workspace.Gravity = 60
+        local q,b = body(3)
+        q.Position = p.Position+v(3,0,2)
+        b.Position = v(0,0,-2)
+        local c = Instance.new("CylindricalConstraint",workspace)
+        c.Attachment0,c.Attachment1 = a,b
+        step()
+        near(q.AssemblyAngularVelocity,v(3/7,0,0),"gravity torque")
+        near(q:GetVelocityAtPosition(b.WorldPosition),Vector3.zero,"rail velocity")
+    "#);
+}
+
+#[test]
 fn cylinder_motor_slides_along_rail_and_spins_about_inclined_axis() {
     run(r#"
         p.Anchored = true

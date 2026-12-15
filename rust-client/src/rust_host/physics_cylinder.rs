@@ -142,11 +142,12 @@ impl Spin {
                 physics_socket::AngularStop::at(self.angle(a, b), lo, hi)
                     .is_some_and(|side| side.blocks(rate))
             })
-            || (self.torque > 0. && match self.mode {
-                1 => self.acceleration > 0. && (self.speed - rate).abs() > 1e-6,
-                2 => rate.abs() > 1e-6,
-                _ => false,
-            })
+            || (self.torque > 0.
+                && match self.mode {
+                    1 => self.acceleration > 0. && (self.speed - rate).abs() > 1e-6,
+                    2 => rate.abs() > 1e-6,
+                    _ => false,
+                })
     }
 
     pub(super) fn drive(
@@ -194,13 +195,14 @@ impl Spin {
         }
     }
 
-    // A fixed pivot leaves exactly one degree of freedom. Project the
-    // angular momentum about that pivot, including orbital momentum.
+    // A hinge has a fixed pivot; a cylinder can also slide along the rail.
+    // Eliminate the free slide before computing inertia about the pivot.
     pub(super) fn fixed_drive(
         &self,
         mc: &MechanicalConstraintSpec,
         bodies: &mut [SimulatedAssembly],
         h: f64,
+        rail_position: Option<slider::Stop>,
     ) {
         let (i, sign) = match (mc.ep0.body(), mc.ep1.body()) {
             (None, Some(i)) => (i, 1.),
@@ -211,16 +213,38 @@ impl Spin {
         let (q, b, v1, w1, ..) = eval_endpoint(&mc.ep1, bodies);
         let (pivot_velocity, support_spin) = if sign > 0. { (v0, w0) } else { (v1, w1) };
         let body = &mut bodies[i];
-        let axis = if sign > 0. { col0(&a) } else { col0(&b) };
-        let arm = sub3(body.center(), if sign > 0. { q } else { p });
+        let axis = if sign < 0. {
+            col0(&b)
+        } else {
+            col0(&mul_mat(&a, &self.incline))
+        };
+        let station = if rail_position.is_some() {
+            scale3(col0(&a), dot3(sub3(q, p), col0(&a)))
+        } else {
+            [0.; 3]
+        };
+        let rail = if matches!(rail_position, Some(slider::Stop::Free)) {
+            col0(&a)
+        } else {
+            [0.; 3]
+        };
+        // Spin is around Attachment1 even when the rail is the moving body.
+        let pivot = if sign > 0. { q } else { add3(p, station) };
+        let arm = sub3(body.center(), pivot);
         let tangent = cross3(axis, arm);
+        let tangent = sub3(tangent, scale3(rail, dot3(rail, tangent)));
         let inertia = dot3(axis, body.momentum(axis)) + body.mass * dot3(tangent, tangent);
         if inertia <= 0. {
             return;
         }
         // Project relative to the support's rigid motion. A passive hinge
         // transmits transverse spin but cannot drive the free axis.
-        let carried = add3(pivot_velocity, cross3(support_spin, arm));
+        let support_arm = if sign > 0. { add3(arm, station) } else { arm };
+        let carried = add3(pivot_velocity, cross3(support_spin, support_arm));
+        let carried = add3(
+            carried,
+            scale3(rail, dot3(rail, sub3(body.lin_vel, carried))),
+        );
         let momentum = dot3(axis, body.momentum(sub3(body.ang_vel, support_spin)))
             + body.mass * dot3(tangent, sub3(body.lin_vel, carried));
         let mut speed = sign * momentum / inertia;
@@ -251,7 +275,10 @@ impl Spin {
         let body = &mut bodies[i];
         body.pos = add3(body.pos, sub3(pivot, position));
         let axis = col0(&frame);
-        body.ang_vel = add3(angular, scale3(axis, dot3(axis, sub3(body.ang_vel, angular))));
+        body.ang_vel = add3(
+            angular,
+            scale3(axis, dot3(axis, sub3(body.ang_vel, angular))),
+        );
         body.lin_vel = add3(velocity, cross3(body.ang_vel, sub3(body.center(), pivot)));
     }
 
@@ -285,7 +312,13 @@ impl Spin {
         if let Some((lo, hi, bounce)) = self.limits {
             let angle = self.angle(&a, &b);
             if let Some(stop) = physics_socket::AngularStop::at(angle, lo, hi) {
-                Socket::correct(mc, bodies, axis, angle - angle.clamp(lo, hi), Some((stop, bounce)));
+                Socket::correct(
+                    mc,
+                    bodies,
+                    axis,
+                    angle - angle.clamp(lo, hi),
+                    Some((stop, bounce)),
+                );
             }
         }
     }
