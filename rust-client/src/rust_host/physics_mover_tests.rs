@@ -1621,6 +1621,46 @@ fn sliding_and_twist_share_one_friction_limit() {
 }
 
 #[test]
+fn simultaneous_rotating_faces_share_pitch_in_both_orders() {
+    run(r#"
+        for _,shape in {"box","cap","side","weld"} do
+            for _,sign in {-1,1} do
+                local function part(x)
+                    local p=body(x)
+                    if shape=="cap" or shape=="side" then p.Shape=Enum.PartType.Cylinder end
+                    if shape=="side" then p.CFrame=p.CFrame*CFrame.Angles(0,0,math.pi/2) end
+                    p.CanCollide=true
+                    p.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                    if shape=="weld" then
+                        p.Size=v(2,2,1)
+                        p.Position=v(x,50,-.5)
+                        local q=p:Clone()
+                        q.Position=v(x,50,.5)
+                        q.Parent=p
+                        local w=Instance.new("WeldConstraint",p)
+                        w.Part0,w.Part1=p,q
+                    end
+                    p.AssemblyLinearVelocity=v(-x*10,0,0)
+                    return p
+                end
+                local a,b,c=part(-2*sign),part(0),part(2*sign)
+                b.AssemblyAngularVelocity=v(0,0,6*sign)
+                workspace:StepPhysics(1/60,{a,b,c})
+                -- Each outer body gains w and the middle loses 2w.
+                -- Restitution reverses relative tilt: 6-3w=-3.
+                near(a.AssemblyAngularVelocity,v(0,0,3*sign),shape.." left pitch")
+                near(b.AssemblyAngularVelocity,Vector3.zero,shape.." center pitch")
+                near(c.AssemblyAngularVelocity,v(0,0,3*sign),shape.." right pitch")
+                near(a.AssemblyLinearVelocity,v(-10*sign,0,0),shape.." left rebound")
+                near(b.AssemblyLinearVelocity,Vector3.zero,shape.." center rebound")
+                near(c.AssemblyLinearVelocity,v(10*sign,0,0),shape.." right rebound")
+                for _,p in {a,b,c} do p:Destroy() end
+            end
+        end
+    "#)
+}
+
+#[test]
 fn simultaneous_face_impacts_share_axial_spin_in_both_orders() {
     run(r#"
         for _,side in {-1,1} do

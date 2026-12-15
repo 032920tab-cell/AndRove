@@ -690,6 +690,7 @@ struct Hit {
     impulse: f64,
     drag: [f64; 3],
     twist: f64,
+    distributed: bool,
 }
 #[derive(Default)]
 struct BatchScratch {
@@ -911,6 +912,18 @@ fn seed_island(edges: &[(usize, usize)], hits: &mut [Hit], bodies: &mut [Simulat
 impl Hit {
     // Distinct contact rows couple only through their common body.
     fn coupling(&self, other: &Self, bodies: &[SimulatedAssembly], angular: bool) -> f64 {
+        // Two samples on one footprint share both bodies, not just one.
+        if self.i == other.i && self.j == other.j {
+            let n = self.face.normal;
+            let m = other.face.normal;
+            let mut result = dot3(n, m) * (self.left.inverse + self.right.inverse);
+            if angular {
+                for (index, a, b) in [(self.i, &self.left, &other.left), (self.j, &self.right, &other.right)] {
+                    result += dot3(cross3(a.arm, n), bodies[index].spin(cross3(b.arm, m)));
+                }
+            }
+            return result;
+        }
         let shared = if self.i == other.i || self.i == other.j {
             self.i
         } else if self.j == other.i || self.j == other.j {
@@ -1141,7 +1154,7 @@ fn resolve_batch(
     } = scratch;
     hits.clear();
     hits.reserve(pairs.len());
-    for &(i, j, ref member) in pairs {
+    for (pair_index, &(i, j, ref member)) in pairs.iter().enumerate() {
         let (l, r) = bodies.split_at_mut(j);
         let (a, b) = (&mut l[i], &mut r[0]);
         let (face, depth, material) = if let Some(member) = member {
@@ -1175,26 +1188,70 @@ fn resolve_batch(
             arm: sub3(add3(face.point, half), b.center()),
             inverse: 1. / b.mass,
         };
-        let speed = -dot3(sub3(left.velocity(a), right.velocity(b)), n);
-        if speed <= 0. {
-            return false;
+        let start = hits.len();
+        let row = |left: ContactArm, right: ContactArm, props: &Material, distributed| {
+            let speed = dot3(sub3(right.velocity(b), left.velocity(a)), n).max(0.);
+            let (friction, bounce) = props.response(speed);
+            Hit {
+                i, j, face, distributed,
+                normal_response: left.response(a, n) + right.response(b, n),
+                separation: dot3(sub3(a.pos, b.pos), n) + depth.max(0.),
+                correction: 0.,
+                left, right,
+                target: speed * bounce,
+                friction,
+                impulse: 0.,
+                drag: [0.; 3],
+                twist: 0.,
+            }
+        };
+        let spin = sub3(a.ang_vel, b.ang_vel);
+        let mut expanded = false;
+        if (face.area > 0. || face.length > 1e-7) && len3(cross3(spin, n)) > 1e-8
+            && a.local_mesh.is_none() && b.local_mesh.is_none()
+        {
+            let mut sample = |x, y, patch: summaries::Face, props: &Material| {
+                let p = precise::piece(a, x);
+                let q = precise::piece(b, y);
+                let mut add = |point| {
+                    let offset = sub3(point, face.point);
+                    hits.push(row(
+                        ContactArm { arm: add3(left.arm, offset), inverse: left.inverse },
+                        ContactArm { arm: add3(right.arm, offset), inverse: right.inverse },
+                        props, true,
+                    ));
+                };
+                if p.shape == 2 || q.shape == 2 {
+                    drum::boundary(&p, &q, patch, spin, add)
+                } else {
+                    poly::face_points(a.center(), n, &p, &q, |arm| {
+                        let point = add3(a.center(), arm);
+                        // Project onto the bisecting plane before applying
+                        // each body's separate penetration offset.
+                        add(sub3(point, scale3(n, dot3(sub3(point, face.point), n))));
+                    })
+                }
+            };
+            expanded = if let Some(impact) = member {
+                impact.patches().all(|(x, y, patch)| {
+                    let point = add3(add3(a.center(), impact.relative_point(patch)), half);
+                    let props = compound::MemberContact::material(ctx, a, b, x, y);
+                    sample(x, y, summaries::Face { point, ..patch }, &props)
+                })
+            } else {
+                sample(0, 0, face, &material)
+            };
         }
-        let (friction, bounce) = material.response(speed);
-        hits.push(Hit {
-            i,
-            j,
-            face,
-            normal_response: left.response(a, n) + right.response(b, n),
-            separation: dot3(sub3(a.pos, b.pos), n) + depth.max(0.),
-            correction: 0.,
-            left,
-            right,
-            target: speed * bounce,
-            friction,
-            impulse: 0.,
-            drag: [0.; 3],
-            twist: 0.,
-        });
+        if !expanded || hits.len() == start {
+            if dot3(sub3(right.velocity(b), left.velocity(a)), n) <= 0. { return false; }
+            // A partially clipped patch may have emitted samples before
+            // failing. Keep only the fallback centroid for that pair.
+            hits.truncate(start);
+            hits.push(row(left, right, &material, false));
+        }
+        // Keep the first row of every pair in report order, with extra
+        // solver rows trailing the prefix consumed by zip(pairs).
+        if start != pair_index { hits.swap(start, pair_index); }
     }
     for (hit, (_, _, member)) in hits.iter().zip(pairs) {
         let (l, r) = bodies.split_at_mut(hit.j);
@@ -1238,7 +1295,8 @@ fn resolve_batch(
     }
     // Project accumulated impulses, so a later constraint can undo excess
     // normal force or reduce the friction budget of an earlier one.
-    for _ in 0..48 {
+    let iterations = if hits.len() > pairs.len() { 96 } else { 48 };
+    for _ in 0..iterations {
         let mut change = 0_f64;
         for hit in hits.iter_mut() {
             let (l, r) = bodies.split_at_mut(hit.j);
@@ -1286,7 +1344,7 @@ fn resolve_batch(
                 hit.left.push(a, diff);
                 hit.right.push(b, scale3(diff, -1.));
                 hit.drag = drag;
-                if hit.face.area > 0. {
+                if !hit.distributed && hit.face.area > 0. {
                     let (twist, residual) = transfer_twist(
                         a, b, hit.face, cap, magnitude, hit.twist, false, false,
                     );
