@@ -35,6 +35,77 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn diagonal_belt_tips_about_a_corner_with_one_friction_budget() {
+    run(r#"
+        workspace.Gravity=120
+        local floor=body(0)
+        floor.Size=v(50,2,50)
+        floor.Position=v(0,45,0)
+        floor.Anchored,floor.CanCollide=true,true
+        local props=PhysicalProperties.new(1,.5,0)
+        floor.CustomPhysicalProperties=props
+        for _,sign in {-1,1} do
+            local d=v(1,0,sign)
+            for _,speed in {.4,.6,10} do
+                local box=body(0)
+                box.Size=v(2,8,2)
+                box.CanCollide=true
+                box.CustomPhysicalProperties=props
+                floor.AssemblyLinearVelocity=d*speed
+                workspace:StepPhysics(1/60,{box})
+                -- Both tipping axes share N/m = 2 + 2*w. The friction
+                -- circle limits each component to mu*N/sqrt(2).
+                local slope=4*.5/math.sqrt(2)-1
+                local w=math.clamp((4*speed-2)/(17/3+2+16),0,2*slope/(17/3-2*slope))
+                local drag=math.min(speed-4*w,.5*(2+2*w)/math.sqrt(2))
+                near(box.AssemblyAngularVelocity,d:Cross(Vector3.yAxis)*w,"corner spin")
+                near(box.AssemblyLinearVelocity,d*drag+Vector3.yAxis*(2*w),"corner lift")
+                box:Destroy()
+            end
+        end
+    "#);
+}
+
+#[test]
+fn diagonal_belt_preserves_support_on_the_wide_axis_after_rotation() {
+    run(r#"
+        workspace.Gravity=120
+        local floor=body(0)
+        floor.Size=v(50,2,50)
+        floor.Position=v(0,45,0)
+        floor.Anchored,floor.CanCollide=true,true
+        local props=PhysicalProperties.new(1,.5,0)
+        floor.CustomPhysicalProperties=props
+        for _,angle in {0,.45,-1.2} do
+            local rot=CFrame.Angles(0,angle,0)
+            for _,speed in {.8,8} do
+                local box=body(0)
+                box.Size=v(2,8,6)
+                box.CFrame=CFrame.new(0,50,0)*rot
+                box.CanCollide=true
+                box.CustomPhysicalProperties=props
+                local belt=v(speed,0,-speed*.6)
+                floor.AssemblyLinearVelocity=rot*belt
+                workspace:StepPhysics(1/60,{box})
+                local w=rot:VectorToObjectSpace(box.AssemblyAngularVelocity)
+                local u=rot:VectorToObjectSpace(box.AssemblyLinearVelocity)
+                assert(w.Z>0 and math.abs(w.X)+math.abs(w.Y)<.001,tostring(w))
+                assert(math.abs(u.Y-w.Z)<.001,"edge penetration")
+                assert(math.abs(w.Z*17/3-(4*u.X-(2+u.Y)))<.001,"moment balance")
+                local push=v(u.X,0,u.Z)
+                local slip=belt-push-v(4*w.Z,0,0)
+                if speed<1 then
+                    near(slip,Vector3.zero,"sticking")
+                else
+                    near(push,slip.Unit*(.5*(2+u.Y)),"sliding")
+                end
+                box:Destroy()
+            end
+        end
+    "#);
+}
+
+#[test]
 fn tall_box_tips_about_the_loaded_edge_only_after_traction_exceeds_support() {
     run(r#"
         workspace.Gravity=120

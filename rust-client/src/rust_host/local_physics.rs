@@ -4910,12 +4910,12 @@ fn axis_response(
                 && body.ang_vel == [0.; 3] && body.local_mesh.is_none()
                 && patch.area >= 4. * body.half_size[0] * body.half_size[2] * (1. - 1e-6)
             {
-                if let Some((dir, drag, lift, rate)) =
+                if let Some((push, lift, tilt)) =
                     round::edge_tip(body.half_size, axis, slip, normal_delta, mu)
                 {
-                    body.lin_vel[dir] += drag;
+                    body.lin_vel = add3(body.lin_vel, push);
                     body.lin_vel[axis] = lift;
-                    body.ang_vel[2-dir] = if dir == 0 { rate } else { -rate };
+                    body.ang_vel = [-tilt[2], 0., tilt[0]];
                     return true;
                 }
             }

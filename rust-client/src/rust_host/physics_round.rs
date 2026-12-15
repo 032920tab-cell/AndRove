@@ -1640,11 +1640,13 @@ type Patch = (usize, usize, summaries::Face);
 // conditions together. All impulses here are per unit mass.
 pub(super) fn edge_tip(
     half: [f64; 3], normal: usize, slip: [f64; 3], load: f64, mu: f64,
-) -> Option<(usize, f64, f64, f64)> {
+) -> Option<([f64; 3], f64, [f64; 3])> {
     let u = (normal + 1) % 3;
     let v = (normal + 2) % 3;
     let axis = if slip[u].abs() > slip[v].abs() { u } else { v };
-    if slip[3 - normal - axis].abs() > 1e-7 { return None; }
+    if slip[3 - normal - axis].abs() > 1e-7 {
+        return diagonal_tip(half, normal, slip, load, mu);
+    }
     let (height, width) = (half[normal], half[axis]);
     let speed = slip[axis].abs();
     if height * speed.min(mu * load) <= width * load { return None; }
@@ -1660,7 +1662,75 @@ pub(super) fn edge_tip(
     let rate = stick.min(load * slope / denom);
     let drag = (speed - height * rate).min(mu * (load + width * rate));
     let sign = slip[axis].signum();
-    Some((axis, sign * drag, width * rate, sign * rate))
+    let mut push = [0.; 3];
+    let mut tilt = [0.; 3];
+    push[axis] = sign * drag;
+    tilt[axis] = sign * rate;
+    Some((push, width * rate, tilt))
+}
+
+fn diagonal_tip(
+    half: [f64; 3], normal: usize, mut slip: [f64; 3], load: f64, mu: f64,
+) -> Option<([f64; 3], f64, [f64; 3])> {
+    slip[normal] = 0.;
+    let axes = [(normal + 1) % 3, (normal + 2) % 3];
+    let h = half[normal];
+    let available = h * (mu * load / len3(slip)).min(1.);
+    if axes.iter().all(|&i| available * slip[i].abs() <= half[i] * load) {
+        return None;
+    }
+    // With a common traction fraction f, push = f*(slip - h*tilt).
+    // Eliminate the two tilt rates from N = load + sum(width*rate).
+    // If one pressure coordinate stays inside the face, only the other
+    // edge contributes to lift; recompute N with that coordinate removed.
+    let solve = |f: f64| {
+        let mut inv = [0.; 3];
+        let mut drive = [0.; 3];
+        let mut numerator = load;
+        let mut denominator = 1.;
+        for i in axes {
+            let width = half[i];
+            inv[i] = 1. / ((h*h + width*width) / 3. + f*h*h);
+            drive[i] = h * f * slip[i].abs();
+            numerator += width * drive[i] * inv[i];
+            denominator += width * width * inv[i];
+        }
+        let mut support = numerator / denominator;
+        for i in axes {
+            let width = half[i];
+            if drive[i] < width * support {
+                numerator -= width * drive[i] * inv[i];
+                denominator -= width * width * inv[i];
+                support = numerator / denominator;
+            }
+        }
+        support = support.max(load);
+        let mut tilt = [0.; 3];
+        for i in axes {
+            tilt[i] = slip[i].signum() * (drive[i] - half[i] * support).max(0.) * inv[i];
+        }
+        let push = scale3(sub3(slip, scale3(tilt, h)), f);
+        (push, support, tilt)
+    };
+    let (mut push, mut support, mut tilt) = solve(1.);
+    if len3(push) > mu * support {
+        // Sliding: find the common fraction on the friction circle.
+        let mut lo = (mu * load / len3(slip)).min(1.);
+        let mut hi = 1.;
+        (push, support, tilt) = solve(lo);
+        for _ in 0..40 {
+            if hi - lo <= 1e-9 * lo { break; }
+            let mid = (lo + hi) * 0.5;
+            let trial = solve(mid);
+            if len3(trial.0) > mu * trial.1 {
+                hi = mid;
+            } else {
+                lo = mid;
+                (push, support, tilt) = trial;
+            }
+        }
+    }
+    Some((push, support - load, tilt))
 }
 
 // Tiling a flat support must not replace one finite friction patch with
@@ -1841,15 +1911,12 @@ pub(super) fn fixed_impulse(
                     });
                     if let Some(k) = face {
                         let slip = mul_mat_vec(&rot, scale3(tangent, -1.));
-                        if let Some((dir, push, lift, rate)) = edge_tip(
+                        if let Some((push, lift, tilt)) = edge_tip(
                             body.half_size, k, slip, impulse * arm.inverse, budget / impulse,
                         ).filter(|_| dot3(surface, n).abs() < 1e-7)
                         {
-                            let mut unit = [0.; 3];
-                            unit[dir] = 1.;
-                            let along = mul_mat_vec(&body.rot, unit);
-                            body.lin_vel = add3(body.lin_vel, add3(scale3(along, push), scale3(n, lift)));
-                            body.ang_vel = add3(body.ang_vel, scale3(cross3(along, n), rate));
+                            body.lin_vel = add3(body.lin_vel, add3(mul_mat_vec(&body.rot, push), scale3(n, lift)));
+                            body.ang_vel = add3(body.ang_vel, cross3(mul_mat_vec(&body.rot, tilt), n));
                             body.grounded = false;
                             body.floor_index = None;
                             body.other_supports = None;
