@@ -98,6 +98,61 @@ fn toggling_evaluation_wakes_and_resettles_a_sleeping_rig() {
 }
 
 #[test]
+fn move_to_uses_only_the_remaining_time_before_its_deadline() {
+    for (target, expected, reached) in [(3., 3., true), (4.8, 4., true), (9., 4., false)] {
+        let (lua, ctx, sched) = tests::hero_world();
+        lua.load(r#"
+            h=workspace.Hero.Humanoid
+            root=workspace.Hero.HumanoidRootPart
+            h.WalkSpeed=0
+            results={}
+            h.MoveToFinished:Connect(function(ok) table.insert(results,ok) end)
+        "#).exec().unwrap();
+        lua.globals().set("goal",target).unwrap();
+        lua.load(r#"
+            h:MoveTo(Vector3.new(goal,3,0))
+            for i=1,7 do workspace:StepPhysics(1) end
+            workspace:StepPhysics(.8)
+            assert(root.Position.X==0)
+            h.WalkSpeed=20
+            workspace:StepPhysics(.5)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        lua.globals().set("expected",expected).unwrap();
+        lua.globals().set("reached",reached).unwrap();
+        lua.load(r#"
+            assert(math.abs(root.Position.X-expected)<.01,tostring(root.Position))
+            assert(#results==1 and results[1]==reached,tostring(results[1]))
+            assert(h.MoveDirection==Vector3.zero)
+            assert(root.AssemblyLinearVelocity.Magnitude<.01)
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
+fn fractional_deadline_stops_walking_but_not_conveyor_transport() {
+    let (lua, ctx, sched) = tests::hero_world();
+    lua.load(r#"
+        local h=workspace.Hero.Humanoid
+        local root=workspace.Hero.HumanoidRootPart
+        h.WalkSpeed=0
+        results={}
+        h.MoveToFinished:Connect(function(ok) table.insert(results,tostring(ok)) end)
+        h:MoveTo(Vector3.new(8,3,0))
+        for i=1,7 do workspace:StepPhysics(1) end
+        workspace:StepPhysics(.805)
+        h.WalkSpeed=20
+        workspace.Baseplate.AssemblyLinearVelocity=Vector3.new(10,0,0)
+        workspace:StepPhysics(.5)
+        -- Only .195s of walking, but the belt runs the entire .5s.
+        assert(math.abs(root.Position.X-8.9)<.01,tostring(root.Position))
+        assert(math.abs(root.AssemblyLinearVelocity.X-10)<.01,tostring(root.AssemblyLinearVelocity))
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+    lua.load("assert(table.concat(results,',')=='false',table.concat(results,','))").exec().unwrap();
+}
+
+#[test]
 fn passive_move_to_expires_without_driving_the_body() {
     let (lua, ctx, sched) = tests::hero_world();
     lua.load(r#"

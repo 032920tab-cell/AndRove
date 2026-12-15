@@ -194,7 +194,8 @@ pub(super) struct Walk {
     pub(super) destination: Option<[f64; 3]>,
     pub(super) goal_swimming: bool,
     pub(super) redirected: bool,
-    pub(super) passed_goal: bool,
+    pub(super) outcome: Option<bool>,
+    pub(super) moving_point: Option<[f64; 3]>,
     pub(super) coasting: bool,
 }
 
@@ -282,7 +283,8 @@ impl Walk {
             destination: None,
             goal_swimming: false,
             redirected: false,
-            passed_goal: false,
+            outcome: None,
+            moving_point: None,
             coasting: false,
         }
     }
@@ -345,15 +347,24 @@ impl Walk {
         if along > 0. && along <= length_sq {
             let miss = sub3(from, scale3(delta, along / length_sq));
             if dot3(miss, miss) <= MOVE_TO_ARRIVAL_RADIUS * MOVE_TO_ARRIVAL_RADIUS {
-                self.passed_goal = true;
-                self.destination = None;
-                self.input.move_dir = [0.; 3];
-                self.swim_y = 0.;
-                if self.motion.state == motion::SWIMMING {
-                    self.input.mover_velocity = Some([0.; 3]);
-                }
+                self.finish_goal(true);
             }
         }
+    }
+
+    // Clip only commanded displacement; gravity and belt motion continue.
+    pub(super) fn limit_input(&mut self, fraction: f64) {
+        self.input.move_dir = scale3(self.input.move_dir, fraction);
+        self.swim_y *= fraction;
+        if let Some(v) = &mut self.input.mover_velocity {
+            *v = scale3(*v, fraction);
+        }
+    }
+
+    pub(super) fn finish_goal(&mut self, reached: bool) {
+        self.outcome = Some(reached);
+        self.destination = None;
+        self.limit_input(0.);
     }
 
     pub(super) fn resting_in_water(&self) -> bool {
@@ -486,7 +497,7 @@ impl Nearby<'_> {
         let mut loose = std::mem::take(&mut walk.loose);
         let water = self.water.filter(|_| walk.can_swim);
         for step in 0..steps {
-            walk.coasting = walk.passed_goal;
+            walk.coasting = walk.outcome.is_some();
             // Water::step already sampled the initial footprint.
             if let Some(id) = water.filter(|_| step != 0) {
                 let bounds = Aabb3::from_center_extents(walk.motion.position, asm.half_size);

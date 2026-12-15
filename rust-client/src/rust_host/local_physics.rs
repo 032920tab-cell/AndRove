@@ -3191,6 +3191,7 @@ fn run_simulation(
     let surface_rows = state_rc.borrow().surfaces.rows.clone();
     let mut visited_members = HashSet::<String>::new();
     let mut goal_parts = Vec::new();
+    let mut deadlines = Vec::new();
     let mut assemblies = if graph.incident.is_empty() {
         Vec::with_capacity(unanchored_candidates.len().min(assembly_limit))
     } else {
@@ -3433,6 +3434,8 @@ fn run_simulation(
                 let swim_goal = can_swim && ctrl.move_to.is_some() && water.as_ref().is_some_and(|w| {
                     physics_water::deep_enough(cur_state, w.depth(ctx, root_pos, root_half))
                 });
+                let remaining = ctrl.move_to.as_ref().map_or(dt, |goal|
+                    (MOVE_TO_TIMEOUT_SECONDS - goal.elapsed).clamp(0., dt));
                 let (walk_vel, jump_v, finished) = prepare_humanoid_controls(
                     ctx,
                     &hid,
@@ -3442,6 +3445,7 @@ fn run_simulation(
                     dt,
                     initially_grounded || cur_state == 12,
                     swim_goal,
+                    walking && remaining > 0.,
                     &settings,
                 );
                 humanoid_walk_vel = walk_vel;
@@ -3458,6 +3462,9 @@ fn run_simulation(
                     if state == 12 { gait.grip = ctrl.grip; }
                     gait.base = ctrl.floor_velocity;
                     if let Some(goal) = ctrl.move_to.as_ref() {
+                        if goal.elapsed >= MOVE_TO_TIMEOUT_SECONDS - 1e-9 {
+                            deadlines.push((assemblies.len(), remaining));
+                        }
                         gait.goal_swimming = swim_goal;
                         gait.destination = resolve_move_to_goal(ctx, &hid, goal);
                         if let Some(part) = goal.part_id.as_deref().filter(|part|
@@ -3711,13 +3718,21 @@ fn run_simulation(
         }
         for &(walker, _, _, point) in &moving_goals {
             let rider = &mut assemblies[walker];
-            let Some(walk) = rider.walk.as_mut().filter(|w| !w.passed_goal) else { continue };
+            let Some(walk) = rider.walk.as_mut().filter(|w| w.outcome.is_none()) else { continue };
             let direction = walk.steer(sub3(point, rider.pos), h);
             // Only the final observation needs to cross into the script world.
             if substep + 1 == substeps && substep > 0 {
                 if let Some(hid) = &rider.humanoid_id {
                     world::set_engine_property(ctx, hid, "MoveDirection", json!({"$vector3": direction}), None)?;
                     world::set_engine_property(ctx, hid, "__HumanoidMoveInput", json!(direction), None)?;
+                }
+            }
+        }
+        for &(index, remaining) in &deadlines {
+            let fraction = remaining / h - substep as f64;
+            if fraction > 0. && fraction < 1. {
+                if let Some(walk) = &mut assemblies[index].walk {
+                    walk.limit_input(fraction);
                 }
             }
         }
@@ -3794,14 +3809,25 @@ fn run_simulation(
             let current = add3(body.pos, mul_mat_vec(&body.rot, *offset));
             let rider = &mut assemblies[*walker];
             if let Some(walk) = &mut rider.walk {
-                if !walk.passed_goal {
+                if walk.outcome.is_none() {
                     walk.check_goal(sub3(*previous, rider.step_start), sub3(current, rider.pos));
-                    if substep + 1 == substeps {
-                        walk.destination = Some(current);
-                    }
+                    walk.moving_point = Some(current);
                 }
             }
             *previous = current;
+        }
+        for &(index, remaining) in &deadlines {
+            let body = &mut assemblies[index];
+            if (substep + 1) as f64 * h + 1e-9 >= remaining {
+                if let Some(walk) = body.walk.as_mut().filter(|w| w.outcome.is_none()) {
+                    let reached = walk.destination.or(walk.moving_point).is_some_and(|point| {
+                        let mut delta = sub3(point, body.pos);
+                        if walk.motion.state != 4 { delta[1] = 0.; }
+                        len3(delta) <= MOVE_TO_ARRIVAL_RADIUS
+                    });
+                    walk.finish_goal(reached);
+                }
+            }
         }
         if trace {
             for body in assemblies.iter_mut().filter(|b| spin::traced(b)) {
@@ -5514,13 +5540,21 @@ fn prepare_humanoid_controls(
     dt: f64,
     grounded: bool,
     swim_goal: bool,
+    integrate_deadline: bool,
     settings: &physics_walk::Settings,
 ) -> (Option<[f64; 2]>, Option<f64>, Option<(u64, bool)>) {
     let walk_speed = settings.params.walk_speed;
     // Sitting or standing on a platform stops the walking controller. It
     // does not freeze gravity, BodyMovers or a free-physics character.
     let controller_stop = settings.enabled.then_some([0.; 2]);
-    if let Some(sequence) = advance_move_timeout(ctrl, dt) {
+    let mut stride_dt = dt;
+    if integrate_deadline {
+        if let Some(goal) = ctrl.move_to.as_mut() {
+            ctrl.swim_y = 0.;
+            stride_dt = dt.min(MOVE_TO_TIMEOUT_SECONDS - goal.elapsed);
+            goal.elapsed += dt;
+        }
+    } else if let Some(sequence) = advance_move_timeout(ctrl, dt) {
         return (controller_stop, None, Some((sequence, false)));
     }
     if !settings.enabled || settings.stopped {
@@ -5556,7 +5590,7 @@ fn prepare_humanoid_controls(
                 // This controller is sampled once for the full frame. Limit
                 // only a MoveTo's final stride, not free movement or movers.
                 let factor = if swim_goal { physics_water::SWIM_SPEED } else { 1. };
-                let speed = walk_speed.min(dist / (dt * factor));
+                let speed = walk_speed.min(dist / (stride_dt * factor));
                 if swim_goal && walk_speed > 0. {
                     ctrl.swim_y = (dy / dist) * (speed / walk_speed);
                 }
@@ -5616,18 +5650,21 @@ fn finalize_humanoid_step(
                 ctrl.floor_velocity = [0.; 3];
             }
             if let Some(ref goal) = ctrl.move_to {
-                if let Some(target) = asm.walk.as_ref().and_then(|w| w.destination)
-                    .or_else(|| resolve_move_to_goal(ctx, hid, goal)) {
+                let result = asm.walk.as_ref().and_then(|w| w.outcome);
+                let reached = result.or_else(|| {
+                    let target = asm.walk.as_ref().and_then(|w| w.destination.or(w.moving_point))
+                        .or_else(|| resolve_move_to_goal(ctx, hid, goal))?;
                     let dist = if swimming {
                         len3(sub3(target, asm.pos))
                     } else {
                         (target[0] - asm.pos[0]).hypot(target[2] - asm.pos[2])
                     };
-                    if dist <= MOVE_TO_ARRIVAL_RADIUS || asm.walk.as_ref().is_some_and(|w| w.passed_goal) {
-                        arrival = Some(goal.sequence);
-                        ctrl.move_to = None;
-                        ctrl.swim_y = 0.;
-                    }
+                    (dist <= MOVE_TO_ARRIVAL_RADIUS).then_some(true)
+                });
+                if let Some(ok) = reached {
+                    arrival = Some((goal.sequence, ok));
+                    ctrl.move_to = None;
+                    ctrl.swim_y = 0.;
                 }
             }
         }
@@ -5644,7 +5681,7 @@ fn finalize_humanoid_step(
         }
     }
     let coasting = asm.walk.as_ref().is_some_and(|w| w.coasting);
-    if let Some(sequence) = arrival {
+    if let Some((sequence, reached)) = arrival {
         crate::rust_host::movement::finish_local_walk(ctx, hid, sequence)?;
         world::set_engine_property(
             ctx,
@@ -5671,7 +5708,7 @@ fn finalize_humanoid_step(
             ctx,
             hid,
             "MoveToFinished",
-            MultiValue::from_vec(vec![Value::Boolean(true)]),
+            MultiValue::from_vec(vec![Value::Boolean(reached)]),
         )?;
     }
 
