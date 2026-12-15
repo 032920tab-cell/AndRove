@@ -3347,6 +3347,42 @@ fn line_force_wakes_only_the_receiving_end_until_reaction_is_enabled() {
 }
 
 #[test]
+fn linked_distance_stops_transfer_the_full_load_to_the_anchor() {
+    run(r#"
+        workspace.Gravity = 60
+        p.Anchored = true
+        local mid,b = body(0)
+        local bob,c = body(0)
+        for _,cls in {"RodConstraint","RopeConstraint","BallSocketConstraint","PlaneConstraint","SpringConstraint"} do
+            for _,reverse in {false,true} do
+                local offset = if cls=="BallSocketConstraint" or cls=="PlaneConstraint" then 0 else 4
+                mid.Position = p.Position-v(0,offset,0)
+                bob.Position = mid.Position-v(0,4,0)
+                mid.AssemblyLinearVelocity,bob.AssemblyLinearVelocity = Vector3.zero,Vector3.zero
+                a.Axis = Vector3.yAxis
+                local top = Instance.new(cls,workspace)
+                top.Attachment0,top.Attachment1 = a,b
+                if cls=="SpringConstraint" then
+                    top.LimitsEnabled,top.MaxLength,top.Stiffness,top.Damping = true,4,0,0
+                elseif offset>0 then top.Length = 4 end
+                local bottom = Instance.new(if reverse then "RodConstraint" else "RopeConstraint",workspace)
+                bottom.Attachment0,bottom.Attachment1 = if reverse then c else b,if reverse then b else c
+                bottom.Length = 4
+                step()
+                near(mid.Position,p.Position-v(0,offset,0),cls.." middle position")
+                near(bob.Position,mid.Position-v(0,4,0),cls.." lower position")
+                near(mid.AssemblyLinearVelocity,Vector3.zero,cls.." middle velocity")
+                near(bob.AssemblyLinearVelocity,Vector3.zero,cls.." lower velocity")
+                near(top:GetDebugAppliedForce(1),v(0,960,0),cls.." support")
+                near(bottom:GetDebugAppliedForce(if reverse then 0 else 1),v(0,480,0),cls.." lower load")
+                top:Destroy()
+                bottom:Destroy()
+            end
+        end
+    "#);
+}
+
+#[test]
 fn orbiting_passive_pairs_keep_relative_energy_and_fall_together() {
     run(r#"
         workspace.Gravity = 30

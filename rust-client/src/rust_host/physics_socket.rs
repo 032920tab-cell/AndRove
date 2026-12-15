@@ -423,7 +423,7 @@ pub(super) fn pin(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly
 
 // A single pass is exact for an isolated joint. With a chain the last
 // projection can separate a joint solved earlier. Revisit just those
-// sockets; never repeat motors, friction budgets, or limit bounces.
+// connected stops; never repeat motors, friction budgets, or limit bounces.
 pub(super) fn linked(joints: &[MechanicalConstraintSpec], body_count: usize) -> Vec<usize> {
     let mut out = Vec::new();
     if joints.len() < 2 {
@@ -438,15 +438,18 @@ pub(super) fn linked(joints: &[MechanicalConstraintSpec], body_count: usize) -> 
         overflow.as_mut_slice()
     };
     let ends = |mc: &MechanicalConstraintSpec| [mc.ep0.body(), mc.ep1.body()].into_iter().flatten();
+    let supported = |mc: &MechanicalConstraintSpec| matches!(mc.kind,
+        ConstraintKind::Socket(_) | ConstraintKind::Plane | ConstraintKind::Rod { .. }
+        | ConstraintKind::Rope { .. } | ConstraintKind::Spring { limits_enabled: true, .. });
     for mc in joints {
-        if matches!(mc.kind, ConstraintKind::Socket(_)) {
+        if supported(mc) {
             for i in ends(mc) {
                 counts[i] = counts[i].saturating_add(1);
             }
         }
     }
     for (rank, mc) in joints.iter().enumerate() {
-        if matches!(mc.kind, ConstraintKind::Socket(_)) && ends(mc).any(|i| counts[i] > 1) {
+        if supported(mc) && ends(mc).any(|i| counts[i] > 1) {
             out.push(rank);
         }
     }
@@ -463,12 +466,29 @@ pub(super) fn settle(
     if linked.is_empty() {
         return;
     }
-    for _ in 0..6 {
+    // Two equal masses hanging in series halve the residual each pass.
+    // Cap work on overconstrained graphs and stop early on resting ones.
+    for _ in 0..24 {
         let mut changed = false;
         for &index in linked {
             let mc = &joints[index];
             changed |= loads::solve(readings.get_mut(index).map(|r| &mut r.1), mc, bodies, h,
-                |b| pin(mc, b));
+                |b| match mc.kind {
+                    ConstraintKind::Socket(_) => pin(mc, b),
+                    ConstraintKind::Plane => project_plane(mc, b),
+                    ConstraintKind::Rod { length, .. } if length <= 1e-9 => pin(mc, b),
+                    ConstraintKind::Rod { length, .. } =>
+                        project_distance_constraint(&mc.ep0, &mc.ep1, b, length, 0., false, false),
+                    ConstraintKind::Rope { length: 0., .. }
+                    | ConstraintKind::Spring { max_length: 0., .. } => pin(mc, b),
+                    ConstraintKind::Rope { length, .. } =>
+                        project_distance_constraint(&mc.ep0, &mc.ep1, b, length, 0., true, false),
+                    ConstraintKind::Spring { min_length, max_length, .. } => {
+                        let lower = project_distance_constraint(&mc.ep0, &mc.ep1, b, min_length, 0., false, true);
+                        project_distance_constraint(&mc.ep0, &mc.ep1, b, max_length, 0., true, false) || lower
+                    }
+                    _ => false,
+                });
         }
         if !changed {
             break;

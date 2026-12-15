@@ -3856,7 +3856,7 @@ fn run_simulation(
     }
     let atmosphere = air::Air::simulation(ctx, world_root_id);
     let colliders = Colliders { scene: &scene, frozen, terrain: &terrain.cells, terrain_triggers: terrain.has_triggers };
-    let linked_sockets = physics_socket::linked(&mech_constraints, assemblies.len());
+    let linked_stops = physics_socket::linked(&mech_constraints, assemblies.len());
     let mut spring_system = springs::System::prepare(&mech_constraints, assemblies.len());
     let first_joint = readings.len();
     readings.extend(mech_constraints.iter().map(|mc| (Arc::from(mc.id.as_str()), loads::Sample::default())));
@@ -4067,7 +4067,7 @@ fn run_simulation(
             loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
                 |b| project_mechanical_constraint(mc, b));
         }
-        physics_socket::settle(&mech_constraints, &linked_sockets, &mut assemblies, joint_loads, h);
+        physics_socket::settle(&mech_constraints, &linked_stops, &mut assemblies, joint_loads, h);
         // Use both solved poses, independent of assembly writeback order.
         for (walker, target, offset, previous) in &mut moving_goals {
             let body = &assemblies[*target];
@@ -5361,22 +5361,22 @@ fn project_distance_constraint(
     restitution: f64,
     only_when_greater: bool,
     only_when_less: bool,
-) {
+) -> bool {
     let (p0, _, v0, _, inv_m0, _) = eval_endpoint(ep0, assemblies);
     let (p1, _, v1, _, inv_m1, _) = eval_endpoint(ep1, assemblies);
     let inv_sum = inv_m0 + inv_m1;
     if inv_sum <= 0.0 {
-        return;
+        return false;
     }
     let delta = sub3(p1, p0);
     let dist = len3(delta);
     // At the stop, relative speed can violate the limit even when the
     // position needs no correction. A zero lower bound cannot be crossed.
     if only_when_greater && dist + 1e-12 < target_len {
-        return;
+        return false;
     }
     if only_when_less && (target_len == 0. || dist > target_len) {
-        return;
+        return false;
     }
     let dir = if dist > 1.0e-6 {
         scale3(delta, 1.0 / dist)
@@ -5421,14 +5421,15 @@ fn project_distance_constraint(
         ep0.push(assemblies, q0, scale3(impulse, -1.));
         ep1.push(assemblies, q1, impulse);
     }
+    err.abs() > 1e-8 || (violates_vel && vn.abs() > 1e-8)
 }
 
-fn project_plane(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
+fn project_plane(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) -> bool {
     let (p0, r0, v0, w0, im0, _) = eval_endpoint(&mc.ep0, bodies);
     let (p1, _, v1, _, im1, _) = eval_endpoint(&mc.ep1, bodies);
     let sum = im0 + im1;
     if sum <= 0. {
-        return;
+        return false;
     }
     let normal = col0(&r0);
     let offset = sub3(p1, p0);
@@ -5446,7 +5447,7 @@ fn project_plane(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]
     // projected Attachment1, and exchange impulses at that same point.
     let speed = dot3(sub3(sub3(v1, v0), cross3(w0, offset)), normal);
     if speed == 0. {
-        return;
+        return distance.abs() > 1e-8;
     }
     let point = sub3(p1, scale3(normal, distance * im1 / sum));
     let response = mc.ep0.response(bodies, point, normal) + mc.ep1.response(bodies, point, normal);
@@ -5455,6 +5456,7 @@ fn project_plane(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]
         mc.ep0.push(bodies, point, impulse);
         mc.ep1.push(bodies, point, scale3(impulse, -1.));
     }
+    distance.abs() > 1e-8 || speed.abs() > 1e-8
 }
 
 fn project_mechanical_constraint(
@@ -5463,7 +5465,7 @@ fn project_mechanical_constraint(
 ) {
     match mc.kind {
         ConstraintKind::Torsion(spring) => spring.project(mc, assemblies),
-        ConstraintKind::Plane => project_plane(mc, assemblies),
+        ConstraintKind::Plane => { project_plane(mc, assemblies); }
         ConstraintKind::Socket(socket) => socket.project(mc, assemblies),
         ConstraintKind::Line(_) | ConstraintKind::Animation(_) => {}
         ConstraintKind::Spring {
