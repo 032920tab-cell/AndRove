@@ -535,8 +535,43 @@ const FLUID: &[&str] = &[
     "BuoyancyTorque",
 ];
 const WEATHER: &[&str] = &["AirDensity", "RelativeWindVelocity"];
+
+fn evaluator(lua: &Lua, ctx: &world::WorldRef, _: &str, _: &str) -> mlua::Result<Option<Value>> {
+    const KEY: &str = "Rove.FluidForceEvaluate";
+    if let Some(f) = lua.named_registry_value::<Option<mlua::Function>>(KEY)? {
+        return Ok(Some(Value::Function(f)));
+    }
+    let weak = Rc::downgrade(ctx);
+    let sample = lua.create_function(move |lua, mut args: MultiValue| {
+        let ctx = weak.upgrade().ok_or_else(|| err("world was released"))?;
+        let id = args
+            .pop_front()
+            .and_then(|v| world::instance_id_in(&v, &ctx))
+            .filter(|id| world::is_a(&ctx, id, "FluidForceSensor"))
+            .ok_or_else(|| err("expected FluidForceSensor"))?;
+        evaluate(lua, &ctx, &id, args)
+    })?;
+    // Snapshot the requested load before suspending. No part or world borrow
+    // crosses the scheduler boundary, and errors surface at the call site.
+    let factory = lua
+        .load(
+            r#"return function(sample)
+                local canYield, wait = coroutine.isyieldable, task and task.wait
+                return function(self, ...)
+                    local force, torque, center = sample(self, ...)
+                    if wait and canYield() then wait() end
+                    return force, torque, center
+                end
+            end"#,
+        )
+        .eval::<mlua::Function>()?;
+    let f = factory.call::<mlua::Function>(sample)?;
+    lua.set_named_registry_value(KEY, &f)?;
+    Ok(Some(Value::Function(f)))
+}
+
 pub(super) fn install(ctx: &world::WorldRef) {
-    world::register_method(ctx, "FluidForceSensor", "EvaluateAsync", evaluate);
+    world::register_class_keyed_getter(ctx, "FluidForceSensor", "EvaluateAsync", evaluator);
     for (class, keys) in [
         ("FluidForceSensor", FLUID),
         ("AtmosphereSensor", WEATHER),
@@ -763,6 +798,45 @@ mod checks {
         .unwrap();
     }
     #[test]
+    fn evaluation_yields_and_preserves_each_requested_load() {
+        let (lua, ctx, sched) = tests::setup_world(vec![]);
+        lua.load(
+            r#"
+            local p=Instance.new("Part",workspace)
+            p.Anchored=true
+            p.Size=Vector3.one*2
+            local f=Instance.new("FluidForceSensor",p)
+            local call=f.EvaluateAsync
+            assert(call==f.EvaluateAsync)
+            assert(not pcall(call,p,Vector3.one,Vector3.zero,CFrame.identity))
+            results={}
+            for i=1,2 do
+                task.spawn(function()
+                    results[i]=table.pack(call(f,Vector3.xAxis*10*i,Vector3.zero,CFrame.identity))
+                end)
+            end
+            assert(next(results)==nil,"returned without yielding")
+            p.Size=Vector3.one*4
+        "#,
+        )
+        .exec()
+        .unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 2, 1. / 60.);
+        lua.load(
+            r#"
+            for i=1,2 do
+                local result=results[i]
+                assert(result.n==3 and result[3]==Vector3.xAxis)
+                assert(result[2]==Vector3.zero)
+                assert(math.abs(result[1].X+200*i*i*workspace.AirDensity)<.00001)
+            end
+        "#,
+        )
+        .exec()
+        .unwrap();
+    }
+
+    #[test]
     fn idle_atmosphere_advances_without_running_physics() {
         let (lua, ctx, sched) = tests::setup_world(vec![]);
         lua.load(
@@ -806,10 +880,7 @@ mod checks {
         lua.load(
             r#"
             workspace.Gravity=2
-            local floor=Instance.new("Part",workspace)
-            floor.Anchored=true
-            floor.Size=Vector3.new(100,2,100)
-            floor.CFrame=CFrame.new(0,-1,0)
+            -- setup_world already supplies a baseplate with its top at y=0.
             p=Instance.new("Part",workspace)
             p.Size=Vector3.one*2
             p.CFrame=CFrame.new(0,1,0)
