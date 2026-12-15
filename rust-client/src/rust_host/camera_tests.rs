@@ -65,6 +65,39 @@ fn setup() -> (Vm, Vm) {
 }
 
 #[test]
+fn orthographic_points_and_parallel_rays_follow_the_selected_axis() {
+    let (root, _) = setup();
+    root.run(r#"
+        local function close(a,b) assert((a-b).Magnitude<0.001,tostring(a).." vs "..tostring(b)) end
+        c.ProjectionType=Enum.ProjectionType.Orthographic
+        c.OrthographicSize=20
+        for name,span in {Vertical=600,Horizontal=800,MaxAxis=800,Diagonal=1000} do
+            c.OrthographicMode=Enum.OrthographicMode[name]
+            local p,visible=c:WorldToViewportPoint(Vector3.new(2,1,-5))
+            assert(visible)
+            close(p,Vector3.new(400+span/10,300-span/20,5))
+            close(c:WorldToViewportPoint(Vector3.new(2,1,-50)),p+Vector3.new(0,0,45))
+            local ray=c:ViewportPointToRay(p.X,p.Y)
+            close(ray.Direction,c.CFrame.LookVector)
+            close(ray.Origin,Vector3.new(2,1,c.NearPlaneZ))
+            close(c:ViewportPointToRay(0,0).Direction,ray.Direction)
+        end
+        c.OrthographicMode=Enum.OrthographicMode.Vertical
+        c.OrthographicSize=10
+        c.CFrame=CFrame.new(3,5,7)*CFrame.Angles(.2,.7,-.45)
+        local target=c.CFrame*Vector3.new(1,2,-8)
+        local screen=c:WorldToScreenPoint(target)
+        local ray=c:ScreenPointToRay(screen.X,screen.Y)
+        close(ray.Origin+ray.Direction*(8+c.NearPlaneZ),target)
+        close(c:WorldToViewportPoint(target),Vector3.new(460,180,8))
+        assert(not select(2,c:WorldToViewportPoint(c.CFrame*Vector3.new(0,0,1))))
+        assert(not select(2,c:WorldToViewportPoint(c.CFrame*Vector3.new(0,6,-100))))
+        c.ProjectionType=Enum.ProjectionType.Perspective
+        close(c:WorldToViewportPoint(target),Vector3.new(437.5,225,8))
+    "#);
+}
+
+#[test]
 fn camera_subject_waits_for_the_local_rig_and_preserves_explicit_targets() {
     let root = Vm::new(world::World::from_snapshot(&json!({"version":1,"sequence":1,
         "services":{"Workspace":"ws","Players":"players"},"local_player":"p","nodes":[

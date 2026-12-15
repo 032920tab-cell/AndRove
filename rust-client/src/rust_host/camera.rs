@@ -81,8 +81,13 @@ struct Projection {
     position: [f64; 3],
     rotation: [f64; 9],
     surface: Surface,
-    focal: [f64; 2],
+    focal: Lens,
     near: Option<f64>,
+}
+#[derive(Clone, Copy)]
+enum Lens {
+    Perspective([f64; 2]),
+    Orthographic(f64), // pixels per stud, independent of depth
 }
 impl CameraState {
     pub(crate) fn sync_from_root(&mut self, root: &Self, local_namespace: &str) {
@@ -661,18 +666,32 @@ fn local_perspective_fov(ctx: &WorldRef, id: &str) -> Option<f64> {
     read("FieldOfView")?.as_f64().filter(|v| (1. ..=120.).contains(v))
 }
 
-fn lens(ctx: &WorldRef, id: &str, vp: Surface) -> mlua::Result<[f64; 2]> {
+fn lens(ctx: &WorldRef, id: &str, vp: Surface) -> mlua::Result<Lens> {
     let focal = |fov: f64| vp.size[1] / (2. * (fov.to_radians() / 2.).tan());
     if let Some(fov) = local_perspective_fov(ctx, id) {
-        return Ok([focal(fov); 2]);
+        return Ok(Lens::Perspective([focal(fov); 2]));
     }
-    // The pinned host supports perspective projection; do not interpret an
-    // explicitly supplied orthographic camera as a perspective camera.
+    let code = |v: &Json| v.as_i64().or_else(|| v["$enum"]["value"].as_i64());
     if let Ok(kind) = world::get_property(ctx, id, "ProjectionType") {
-        if kind.get("$enum").and_then(|v| v.get("name")).and_then(Json::as_str) != Some("Perspective")
-            && kind.as_i64() != Some(0)
-        {
-            return Err(error("orthographic camera projection is not implemented"));
+        match code(&kind) {
+            Some(0) => {}
+            Some(1) => {
+                let size = scalar(ctx, id, "OrthographicSize")?;
+                let [width, height] = vp.size;
+                let span = match code(&world::get_property(ctx, id, "OrthographicMode")?) {
+                    Some(0) => height,
+                    Some(1) => width,
+                    Some(2) => width.hypot(height),
+                    Some(3) => width.max(height),
+                    _ => return Err(error("invalid OrthographicMode")),
+                };
+                let scale = span / size;
+                if scale <= 0. || !scale.is_finite() {
+                    return Err(error("invalid orthographic camera scale"));
+                }
+                return Ok(Lens::Orthographic(scale));
+            }
+            _ => return Err(error("invalid ProjectionType")),
         }
     }
     let f = focal(vertical(ctx, id)?);
@@ -681,12 +700,12 @@ fn lens(ctx: &WorldRef, id: &str, vp: Surface) -> mlua::Result<[f64; 2]> {
         return Err(error("camera ViewStretch must be positive"));
     }
     if stretch == 1. {
-        return Ok([f, f]);
+        return Ok(Lens::Perspective([f, f]));
     }
     match mode(ctx, id)? {
-        0 => Ok([f * stretch, f]),
-        2 if vp.size[0] > vp.size[1] => Ok([f, f * stretch]),
-        2 => Ok([f * stretch, f]),
+        0 => Ok(Lens::Perspective([f * stretch, f])),
+        2 if vp.size[0] > vp.size[1] => Ok(Lens::Perspective([f, f * stretch])),
+        2 => Ok(Lens::Perspective([f * stretch, f])),
         _ => Err(error(
             "non-unit ViewStretch with Diagonal FieldOfViewMode is not implemented",
         )),
@@ -697,7 +716,7 @@ fn projection(
     ctx: &WorldRef,
     id: &str,
     ray: bool,
-) -> mlua::Result<(CFrameValue, Surface, [f64; 2], Option<f64>)> {
+) -> mlua::Result<(CFrameValue, Surface, Lens, Option<f64>)> {
     let (epoch, sequence) = {
         let w = ctx.borrow();
         let cache = w.camera_state.projection.borrow();
@@ -761,8 +780,12 @@ fn project(
         (0..3).map(|j| cf.rotation[j * 3 + i] * v[j]).sum::<f64>()
     });
     let depth = -local[2];
-    let x = vp.size[0] / 2. + focal[0] * local[0] / depth;
-    let y = vp.size[1] / 2. - focal[1] * local[1] / depth;
+    let (dx, dy) = match focal {
+        Lens::Perspective([fx, fy]) => (fx * local[0] / depth, fy * local[1] / depth),
+        Lens::Orthographic(scale) => (scale * local[0], scale * local[1]),
+    };
+    let x = vp.size[0] / 2. + dx;
+    let y = vp.size[1] / 2. - dy;
     // tan(pi/4) can land one ulp below 1. Don't reject an exact frustum
     // boundary because of f64 roundoff; this is much smaller than a pixel.
     let roundoff = 16. * f64::EPSILON * vp.size[0].max(vp.size[1]).max(1.);
@@ -795,14 +818,17 @@ pub(crate) fn screen_ray(
     let inset = if screen { vp.core } else { vp.device };
     let x = point[0] + inset[0];
     let y = point[1] + inset[1];
-    let mut direction = rotate(
-        cf.rotation,
-        [
-            (x - vp.size[0] / 2.) / focal[0],
-            (vp.size[1] / 2. - y) / focal[1],
-            -1.,
-        ],
-    );
+    let dx = x - vp.size[0] / 2.;
+    let dy = vp.size[1] / 2. - y;
+    let mut start = cf.position;
+    let mut direction = match focal {
+        Lens::Perspective([fx, fy]) => rotate(cf.rotation, [dx / fx, dy / fy, -1.]),
+        Lens::Orthographic(scale) => {
+            let offset = rotate(cf.rotation, [dx / scale, dy / scale, 0.]);
+            start = std::array::from_fn(|i| start[i] + offset[i]);
+            [-cf.rotation[2], -cf.rotation[5], -cf.rotation[8]]
+        }
+    };
     let length = direction[0].hypot(direction[1]).hypot(direction[2]);
     if !length.is_finite() || length == 0. {
         return Err(error("camera ray has no finite direction"));
@@ -827,7 +853,7 @@ pub(crate) fn screen_ray(
     if near > 0. || forward <= 0. {
         return Err(error("invalid camera near plane"));
     }
-    let origin = std::array::from_fn::<_, 3, _>(|i| cf.position[i] - (near / forward) * direction[i]);
+    let origin = std::array::from_fn::<_, 3, _>(|i| start[i] - (near / forward) * direction[i]);
     if origin
         .iter()
         .chain(&direction)
