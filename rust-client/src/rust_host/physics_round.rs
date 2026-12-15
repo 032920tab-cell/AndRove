@@ -1853,6 +1853,10 @@ pub(super) fn resolve_material(
     }
     a.pos = add3(a.pos, scale3(n, da));
     b.pos = sub3(b.pos, scale3(n, db));
+    if !support_a && !support_b {
+        a.shifted_by_contact |= da > 1e-4;
+        b.shifted_by_contact |= db > 1e-4;
+    }
     let vn = dot3(sub3(left.velocity(a), right.velocity(b)), n);
     if vn >= 0. {
         return;

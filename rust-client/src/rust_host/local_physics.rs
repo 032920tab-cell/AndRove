@@ -2780,6 +2780,8 @@ struct SimulatedAssembly {
     can_collide: bool,
     can_touch: bool,
     grounded: bool,
+    // Pair separation can reach a sleeper outside the initial velocity sweep.
+    shifted_by_contact: bool,
     floor_index: Option<usize>,
     other_supports: Option<Rc<[Arc<str>]>>,
     resting_on: Option<usize>,
@@ -3479,6 +3481,7 @@ fn run_simulation(
             can_collide: any_can_collide,
             can_touch: root_can_touch,
             grounded: was_grounded,
+            shifted_by_contact: false,
             floor_index: None,
             other_supports: None,
             resting_on: None,
@@ -3852,6 +3855,10 @@ fn run_simulation(
             + asm.ang_vel[2] * asm.ang_vel[2];
         let afloat = water.as_ref().and_then(|w| w.support(asm_idx));
         let awake = !asm.movers.is_empty()
+            // Opposing contacts in a tight gap can cancel. Only the net
+            // displacement can bring a new sleeper into the next sweep.
+            || (!explicit_call && asm.shifted_by_contact
+                && len3(sub3(asm.pos, asm.step_start)) > 1e-7)
             || constraint_awake_asm.contains(&asm_idx)
             || (!asm.grounded && afloat.is_none())
             || speed_sq > 1.0e-4
@@ -14026,7 +14033,40 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_corrections_in_a_confined_row_allow_sleep() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            local function box(x, anchored)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one*2
+                p.Position=Vector3.new(x,1,0)
+                p.Anchored=anchored
+                if not anchored then p.AssemblyLinearVelocity=-Vector3.yAxis end
+                return p
+            end
+            box(-4,true)
+            box(3.5,true)
+            a,b,c=box(-2,false),box(0,false),box(1.5,false)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 20, 1./60.);
+        lua.load(r#"
+            assert(a.Position.X>=-2.001 and c.Position.X<=1.501)
+            assert(a.Position.X<b.Position.X and b.Position.X<c.Position.X)
+        "#).exec().unwrap();
+        assert_eq!(ensure_state(&lua).borrow().sleeping.len(), 3);
+    }
+
+    #[test]
     fn crowded_terrain_displaces_touching_neighbors() {
+        check_terrain_row(2, 3);
+    }
+
+    #[test]
+    fn terrain_push_propagates_along_a_sleeping_row() {
+        check_terrain_row(5, 90);
+    }
+
+    fn check_terrain_row(count: usize, frames: usize) {
         for reverse in [false, true] {
             let grid = |solid| json!({
                 "kind":"voxel_grid","origin":[2.5,0,-2],"cell_size":[5,3,4],
@@ -14037,6 +14077,7 @@ mod tests {
                 "properties":{"CanCollide":true,"CanTouch":true,"CollisionGeometry":grid(false)}
             })]);
             lua.globals().set("reverse", reverse).unwrap();
+            lua.globals().set("count", count).unwrap();
             lua.load(r#"
                 local function box(x)
                     local p=Instance.new("Part",workspace)
@@ -14045,16 +14086,24 @@ mod tests {
                     p.AssemblyLinearVelocity=-Vector3.yAxis
                     return p
                 end
-                if reverse then right,left=box(2),box(0) else left,right=box(0),box(2) end
+                row={}
+                for i=1,count do
+                    local j=if reverse then count+1-i else i
+                    row[j]=box(4-2*j)
+                end
             "#).exec().unwrap();
             pump_frames(&lua, &ctx, &sched, 40, 1./60.);
-            assert_eq!(ensure_state(&lua).borrow().sleeping.len(), 2);
+            assert_eq!(ensure_state(&lua).borrow().sleeping.len(), count);
             world::set_engine_property(&ctx, "land", "CollisionGeometry", grid(true), None).unwrap();
-            pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+            pump_frames(&lua, &ctx, &sched, frames, 1./60.);
             lua.load(r#"
-                local a,b=left.Position.X,right.Position.X
-                assert(b<=1.501 and b-a>=1.999, a..", "..b)
+                local xs={}
+                for i,p in row do xs[i]=p.Position.X end
+                for i,x in xs do
+                    assert(math.abs(x-(3.5-2*i))<.001,table.concat(xs,", "))
+                end
             "#).exec().unwrap();
+            assert_eq!(ensure_state(&lua).borrow().sleeping.len(), count);
         }
     }
 

@@ -140,6 +140,7 @@ mod tests {
             can_collide: true,
             can_touch: true,
             grounded: false,
+            shifted_by_contact: false,
             floor_index: None,
             other_supports: None,
             resting_on: None,
