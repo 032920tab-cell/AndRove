@@ -45,9 +45,13 @@ pub(super) fn immersion(
     let ext = extents(shape, rot, half);
     let bounds = Aabb3::from_center_extents(pos, ext);
     let sphere = shape == 0;
+    let cylinder_axis = if shape == 2 {
+        (0..3).find(|&i| (rot[3*i].abs() - 1.).abs() < 1e-12
+            && (0..3).all(|j| j == i || rot[3*j].abs() < 1e-7))
+    } else { None };
     let mut wet = water::sample_bounds(ctx, terrain, bounds.min, bounds.max, sensor,
-        sphere.then_some((pos, half[0])));
-    if sensor || wet.fraction <= 0. || sphere { return wet; }
+        sphere.then_some((pos, half[0])), cylinder_axis);
+    if sensor || wet.fraction <= 0. || sphere || wet.cylinder_clipped { return wet; }
     if wet.fraction >= 1. || flat_surface(&wet, pos, ext[1]) {
         plane_cut(ctx, id, shape, &mut wet, pos, rot, half, ext[1]);
         return wet;

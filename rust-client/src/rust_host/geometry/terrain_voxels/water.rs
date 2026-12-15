@@ -63,6 +63,7 @@ pub(crate) fn only_water(ctx: &WorldRef, id: &str) -> bool {
 
 #[derive(Default, Debug)]
 pub(crate) struct Immersion {
+    pub cylinder_clipped: bool,
     pub fraction: f64,
     /// Loss in immersed fraction per stud of upward travel.
     pub gradient: f64,
@@ -92,7 +93,7 @@ pub(crate) fn sample(
     max: [f64; 3],
     sensor: bool,
 ) -> Immersion {
-    sample_bounds(ctx, id, min, max, sensor, None)
+    sample_bounds(ctx, id, min, max, sensor, None, None)
 }
 
 pub(crate) fn sample_bounds(
@@ -102,6 +103,7 @@ pub(crate) fn sample_bounds(
     max: [f64; 3],
     sensor: bool,
     sphere: Option<([f64; 3], f64)>,
+    cylinder_axis: Option<usize>,
 ) -> Immersion {
     with_grid(ctx, id, |grid| {
         let w = ctx.borrow();
@@ -172,6 +174,16 @@ pub(crate) fn sample_bounds(
             }
             if y1 >= y0 {
                 let mut touches = true;
+                if let Some(axis) = cylinder_axis.filter(|_| sensor) {
+                    let radial_distance = |i: usize| {
+                        let center = (min[i] + max[i]) * 0.5;
+                        (a[i] - center).max(center - b[i]).max(0.)
+                    };
+                    let u = (axis + 1) % 3;
+                    let v = (axis + 2) % 3;
+                    touches = radial_distance(u).powi(2) + radial_distance(v).powi(2)
+                        <= (size[u] * 0.5).powi(2);
+                }
                 if let Some((p, r)) = sphere.filter(|_| sensor || !intersects) {
                     let mut distance = 0.;
                     for i in 0..3 {
@@ -259,9 +271,79 @@ pub(crate) fn sample_bounds(
                     return cut.finish(p, r);
                 }
             }
+            if let Some(axis) = cylinder_axis.filter(|_| !sensor && wet.fraction < 1.) {
+                let mut cut = CylinderCut::default();
+                let p = std::array::from_fn(|i| min[i] + size[i] * 0.5);
+                // A single planar shore already has a cheaper analytic solution
+                // in the controller. Revisit cells only for compound boundaries.
+                if (0..3).any(|i| {
+                    let offset = (wet.center[i] - p[i]).abs();
+                    (offset - size[i] * 0.5 * (1. - wet.fraction)).abs() <= size[i] * 5e-9
+                }) {
+                    return wet;
+                }
+                visit(&mut |a, b, sign| cut.add(axis, p, size, a, b, sign));
+                return cut.finish(p);
+            }
         }
         wet
     })
+}
+
+// For a world-aligned cylinder each voxel clips a constant disk over
+// an axial interval. Accumulate fractional moments about the body center.
+#[derive(Default)]
+struct CylinderCut {
+    fraction: f64,
+    moment: [f64; 3],
+    slope: f64,
+}
+
+impl CylinderCut {
+    fn add(&mut self, axis: usize, p: [f64; 3], size: [f64; 3],
+           a: [f64; 3], b: [f64; 3], sign: f64) {
+        let u = (axis + 1) % 3;
+        let v = (axis + 2) % 3;
+        let r = size[u] * 0.5;
+        let local = |pt: [f64; 3]| [
+            ((pt[u] - p[u]) / r).clamp(-1., 1.),
+            ((pt[axis] - p[axis]) / size[axis]).clamp(-0.5, 0.5),
+            ((pt[v] - p[v]) / r).clamp(-1., 1.),
+        ];
+        let lo = local(a);
+        let hi = local(b);
+        if (0..3).any(|i| hi[i] <= lo[i]) { return; }
+        let [area, x, z] = sphere::disk_slice(lo, hi, 1.);
+        if area <= 0. { return; }
+        let weight = sign * std::f64::consts::FRAC_1_PI * (hi[1] - lo[1]);
+        self.fraction += weight * area;
+        self.moment[u] += weight * x * r;
+        self.moment[v] += weight * z * r;
+        self.moment[axis] += weight * area * size[axis] * (lo[1] + hi[1]) * 0.5;
+        if axis == 1 {
+            let ends = i32::from(lo[1] == -0.5) - i32::from(hi[1] == 0.5);
+            self.slope += sign * area * std::f64::consts::FRAC_1_PI * ends as f64 / size[axis];
+        } else {
+            let (y, side) = if u == 1 { (0, 2) } else { (2, 0) };
+            let chord = |height: f64| {
+                let span = (1. - height*height).max(0.).sqrt();
+                (hi[side].min(span) - lo[side].max(-span)).max(0.)
+            };
+            self.slope += weight * (chord(hi[y]) - chord(lo[y])) / r;
+        }
+    }
+
+    fn finish(self, p: [f64; 3]) -> Immersion {
+        if self.fraction <= 1e-12 { return Immersion::default(); }
+        Immersion {
+            cylinder_clipped: true,
+            fraction: self.fraction.min(1.),
+            gradient: self.slope.max(0.),
+            center: std::array::from_fn(|i| p[i] + self.moment[i] / self.fraction),
+            touches: true,
+            submerged: false,
+        }
+    }
 }
 
 // Split the vertical axis once for all 64 columns. Local edits and the
@@ -402,6 +484,7 @@ fn stratified(
     }
     let scale = 1. / (size[1] * (N * N) as f64);
     Immersion {
+        cylinder_clipped: false,
         fraction: (depth * scale).min(1.),
         gradient: (slope * scale).max(0.),
         center: center.map(|x| x / depth),

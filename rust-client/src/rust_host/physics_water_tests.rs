@@ -184,6 +184,36 @@ fn sphere_at_a_stepped_shore_uses_octant_moments() {
 }
 
 #[test]
+fn cylinders_at_water_corners_clip_the_disk_and_axial_span() {
+    run(r#"
+        t:FillBlock(cf(2,22,2),v(4,4,4),Enum.Material.Water)
+        local body,probe=part(0,24,1)
+        body.Shape=Enum.PartType.Cylinder
+        local s=Instance.new("FluidForceSensor",body)
+        local lift=workspace.Gravity*body.Mass/8
+        local disk=4/(3*math.pi)
+        for _,case in {
+            {CFrame.identity,.5,disk,v(0,24.8,-.8)},
+            {CFrame.Angles(0,0,math.pi/2),disk,disk,v(-.8,24,-.8)},
+            {CFrame.Angles(0,math.pi/2,0),disk,.5,v(-.8,24.8,0)},
+        } do
+            body.CFrame=cf(0,24,0)*case[1]
+            near(s.BuoyancyForce.Y,lift,.01)
+            near(s.BuoyancyTorque.X,-case[3]*lift,.01)
+            near(s.BuoyancyTorque.Z,case[2]*lift,.01)
+            body.CFrame=cf(case[4])*case[1]
+            assert(not probe.TouchingSurface)
+            near(s.BuoyancyForce.Y,0)
+        end
+        body.CFrame=cf(0,24,0)
+        t:FillBlock(cf(-2,26,2),v(4,4,4),Enum.Material.Water)
+        near(s.BuoyancyForce.Y,2*lift,.01)
+        near(s.BuoyancyTorque.X,-2*disk*lift,.01)
+        near(s.BuoyancyTorque.Z,0,.01)
+    "#)
+}
+
+#[test]
 fn dry_ball_beyond_water_corner_gets_no_lift() {
     run(r#"
         t:FillBlock(cf(2,22,2),v(4,4,4),Enum.Material.Water)

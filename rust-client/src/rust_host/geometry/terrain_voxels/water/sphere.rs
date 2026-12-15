@@ -52,7 +52,10 @@ fn quadrant(x: f64, z: f64, rr: f64) -> V {
 }
 
 fn slice(lo: V, hi: V, y: f64) -> V {
-    let rr = 1. - y * y;
+    disk_slice(lo, hi, 1. - y * y)
+}
+
+pub(super) fn disk_slice(lo: V, hi: V, rr: f64) -> V {
     if rr <= 0. {
         return [0.; 3];
     }
@@ -144,6 +147,7 @@ impl Cut {
         }
         let scale = 0.75 / PI;
         Immersion {
+            cylinder_clipped: false,
             fraction: (self.volume * scale).min(1.),
             gradient: self.slope.max(0.) * scale / r,
             center: std::array::from_fn(|i| p[i] + r * self.moment[i] / self.volume),
