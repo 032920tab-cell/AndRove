@@ -118,6 +118,10 @@ fn appearance_replacement_preserves_animated_neck_for_both_rigs() {
             torso[jointName].Transform=tilt
             h:BuildRigFromAttachments()
             local target=head.CFrame
+            local root=rig.HumanoidRootPart
+            root.AssemblyLinearVelocity=Vector3.new(7,2,1)
+            root.AssemblyAngularVelocity=Vector3.new(0,1,0)
+            local velocity=root:GetVelocityAtPosition(Vector3.zero)
             local custom=Instance.new("BodyPartDescription",desc)
             custom.BodyPart=Enum.BodyPart.Head
             local replacement=Instance.new("Part")
@@ -139,11 +143,21 @@ fn appearance_replacement_preserves_animated_neck_for_both_rigs() {
             assert(rig.Head~=head and h.Health>0)
             assert(rig.Head.Neck.Transform==pose,"lost neck pose "..kind.Name)
             assert(rig.Head.CFrame==target,"head moved "..kind.Name)
+            local function moving()
+                for _,p in {root,rig.Head,rig[torsoName]} do
+                    assert((p.AssemblyAngularVelocity-Vector3.yAxis).Magnitude<0.001,
+                        p.Name.." spin "..tostring(p.AssemblyAngularVelocity))
+                    assert((p:GetVelocityAtPosition(Vector3.zero)-velocity).Magnitude<0.001,
+                        p.Name.." drift "..tostring(p:GetVelocityAtPosition(Vector3.zero)))
+                end
+            end
+            moving()
             custom:Destroy()
             body:Destroy()
             h:ApplyDescriptionResetAsync(desc)
             assert(rig[torsoName][jointName].Transform==tilt)
             assert(rig.Head.Neck.Transform==pose and rig.Head.CFrame==target,"reset "..kind.Name)
+            moving()
         end
     "#).exec().unwrap();
 }

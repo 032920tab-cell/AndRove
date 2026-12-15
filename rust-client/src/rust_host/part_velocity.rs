@@ -487,6 +487,44 @@ pub(crate) struct SplitMotion {
 }
 
 impl SplitMotion {
+    // Appearance edits temporarily split and rejoin the same moving character.
+    // Do not treat a newly installed body part as a stationary incoming body.
+    pub(crate) fn during_rig_edit(
+        lua: &Lua,
+        ctx: &WorldRef,
+        humanoid: &str,
+        edit: impl FnOnce() -> mlua::Result<()>,
+    ) -> mlua::Result<()> {
+        let root_part = || world::get_property(ctx, humanoid, "RootPart")
+            .ok().and_then(|v| world::ref_id(&v));
+        let before = root_part().and_then(|id| {
+            let model = ctx.borrow().nodes.live_parent(humanoid)?;
+            let motion = Self::from_part(ctx, &id, &[])?;
+            if motion.was_anchored || !motion.parts.iter().all(|p| world::is_inside(ctx, p, &model)) {
+                return None;
+            }
+            Some((motion, model))
+        });
+        edit()?;
+        let Some((motion, model)) = before else { return Ok(()) };
+        let Some(id) = root_part() else { return Ok(()) };
+        let Ok(members) = mass_assembly_members(ctx, &id) else { return Ok(()) };
+        // Never transfer motion into an unrelated, pinned or replicated assembly.
+        if !members.iter().chain([&id]).any(|p| motion.parts.contains(p))
+            || members.iter().chain([&id]).any(|p| {
+                ctx.borrow().nodes.server_owned(p) != Some(false)
+                    || !world::is_inside(ctx, p, &model)
+            })
+        {
+            return Ok(());
+        }
+        let Ok(root) = mass_assembly_root(ctx, &members, &id) else { return Ok(()) };
+        if part_mass_properties::anchored(ctx, &root).ok() != Some(false) {
+            return Ok(());
+        }
+        motion.sync_motion(lua, ctx, &root, &id, &members)
+    }
+
     // Only the component containing the edited part changes its anchor.
     // A previously blocked weld can become active when one anchor is removed.
     pub(crate) fn anchor_changed(

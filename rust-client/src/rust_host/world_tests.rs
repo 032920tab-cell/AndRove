@@ -322,18 +322,30 @@ fn animated_torso_swap_keeps_pose_and_retargets_generated_neck() -> mlua::Result
             h:BuildRigFromAttachments()
             pose,headPose=torso.CFrame,head.CFrame
             oldNeck=head.Neck
+            root.AssemblyLinearVelocity=Vector3.new(5,-2,3)
+            root.AssemblyAngularVelocity=Vector3.new(0,0,2)
+            originVelocity=root:GetVelocityAtPosition(Vector3.zero)
         "#).exec()?;
         rollout(after)?;
         lua.globals().set("expected", if after==1 {"Motor6D"} else {"AnimationConstraint"})?;
         lua.load(r#"
             local next=part("UpperTorso",nil,"Root","Neck")
+            next.Size=torso.Size*1.5
+            local beforeCenter=root.AssemblyCenterOfMass
             assert(h:ReplaceBodyPartR15(Enum.BodyPartR15.UpperTorso,next))
+            assert((root.AssemblyCenterOfMass-beforeCenter).Magnitude>0.01,"center unchanged")
             assert(next.Root.Transform==torso.Root.Transform,"torso transform lost")
             assert(next.CFrame==pose and head.CFrame==headPose,"pose changed")
             assert(head.Neck.ClassName==expected and head.Neck.Part0==next,"neck still points to old torso")
             assert(head.Neck.Transform==CFrame.new(0,2,0))
             assert(oldNeck==head.Neck or oldNeck.Parent==nil)
             assert(h.Health>0 and torso.Parent==nil and torso.Root.Parent==torso)
+            for _,p in {root,next,head} do
+                assert((p.AssemblyAngularVelocity-Vector3.new(0,0,2)).Magnitude<0.001,
+                    p.Name.." spin "..tostring(p.AssemblyAngularVelocity))
+                assert((p:GetVelocityAtPosition(Vector3.zero)-originVelocity).Magnitude<0.001,
+                    p.Name.." drift "..tostring(p:GetVelocityAtPosition(Vector3.zero)))
+            end
         "#).exec()?;
     }
     Ok(())

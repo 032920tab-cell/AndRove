@@ -354,7 +354,9 @@ pub(super) fn replace(
         == Some(&old);
     let swap = Swap { old, new, primary };
     crate::rust_host::humanoid_health::rebuilding(lua, humanoid, || {
-        rebuild(lua, ctx, humanoid, &model, Some(&swap), None)
+        crate::rust_host::geometry::SplitMotion::during_rig_edit(lua, ctx, humanoid, || {
+            rebuild(lua, ctx, humanoid, &model, Some(&swap), None)
+        })
     })?;
     answer(true)
 }

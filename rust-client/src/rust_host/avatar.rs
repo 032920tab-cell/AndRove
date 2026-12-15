@@ -167,7 +167,9 @@ fn load(lua: &Lua, ctx: &WorldRef) -> mlua::Result<mlua::Table> {
             let id = world::instance_id_in(&h, &ctx)
                 .ok_or_else(|| mlua::Error::runtime("invalid Humanoid"))?;
             super::humanoid_health::rebuilding(lua, &id, || {
-                apply.call::<()>((model, h, plan, creating, reset))
+                super::geometry::SplitMotion::during_rig_edit(lua, &ctx, &id, || {
+                    apply.call::<()>((model, h, plan, creating, reset))
+                })
             })
         },
     )?;
