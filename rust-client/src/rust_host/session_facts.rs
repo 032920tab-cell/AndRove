@@ -48,6 +48,40 @@ pub(super) fn output(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
     })
 }
 
+fn friend_id(row: &Json, owner: i64) -> Option<i64> {
+    let id = row
+        .as_i64()
+        .or_else(|| row["VisitorId"].as_i64())
+        .or_else(|| row["Id"].as_i64())
+        .or_else(|| row["UserId"].as_i64())?;
+    ((1..=9_007_199_254_740_991).contains(&id)
+        && id != owner
+        && ["VisitorId", "Id", "UserId"]
+            .iter()
+            .all(|k| row.get(*k).is_none_or(|v| v.as_i64() == Some(id))))
+    .then_some(id)
+}
+
+fn friend_history(lua: &Lua, ctx: &WorldRef, owner: &str) -> Result<Value> {
+    let Some(data) =
+        crate::rust_host::client_data::keyed_record(lua, ctx, "friendsWhoPlayed", owner)
+    else {
+        // Only an absent result allows the session's current friends fallback.
+        return Ok(Value::Nil);
+    };
+    let out = lua.create_table()?;
+    let owner = owner.parse().unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(rows) = data.as_array() {
+        for id in rows.iter().filter_map(|row| friend_id(row, owner)) {
+            if seen.insert(id) {
+                out.raw_push(id)?;
+            }
+        }
+    }
+    Ok(Value::Table(out))
+}
+
 // Filter presence before resolving profiles: a short page should neither
 // query profiles for later rows nor materialize the full list in Luau.
 fn presence(lua: &Lua, ctx: &WorldRef, owner: &str, limit: usize, here: bool) -> Result<Value> {
@@ -78,25 +112,14 @@ fn presence(lua: &Lua, ctx: &WorldRef, owner: &str, limit: usize, here: bool) ->
         if selected.len() >= limit {
             break;
         }
-        let Some(id) = row
-            .as_i64()
-            .or_else(|| row["VisitorId"].as_i64())
-            .or_else(|| row["Id"].as_i64())
-            .or_else(|| row["UserId"].as_i64())
-        else {
+        let Some(id) = friend_id(row, owner) else {
             continue;
         };
-        if !(1..=9_007_199_254_740_991).contains(&id)
-            || id == owner
-            || ["VisitorId", "Id", "UserId"]
-                .iter()
-                .any(|k| row.get(*k).is_some_and(|v| v.as_i64() != Some(id)))
-            || row.get("IsOnline").is_some_and(|v| v != true)
-        {
+        if row.get("IsOnline").is_some_and(|v| v != true) {
             continue;
         }
         if here {
-            let universe = row.get("UniverseId").or_else(|| row.get("GameId"));
+            let universe = row.get("UniverseId");
             if derived && (game_id <= 0 || universe.is_none()) {
                 continue;
             }
@@ -181,6 +204,9 @@ pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
             }
             if topic == "speech" {
                 return super::super::playback::speech_clip(lua, &ctx, a, b);
+            }
+            if topic == "friendsWhoPlayed" {
+                return friend_history(lua, &ctx, a.as_deref().unwrap_or_default());
             }
             if matches!(topic.as_str(), "friendsOnline" | "friendsInUniverse") {
                 let limit = b

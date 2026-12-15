@@ -352,6 +352,38 @@ fn test_runner_allows_yielding_and_stops_waiters() -> Result<()> {
 }
 
 #[test]
+fn friend_history_projects_public_ids_and_distinguishes_server_from_universe() -> Result<()> {
+    use serde_json::json;
+    let (lua, w) = setup()?;
+    super::world::set_engine_property(&w, "player", "UserId", json!(10), None)?;
+    let game = w.borrow().nodes.first_live_id_of_class("DataModel").unwrap();
+    super::world::set_engine_property(&w, &game, "GameId", json!(12), None)?;
+    w.borrow_mut().snapshot["client_api"] = json!({
+        "friendsOnline":{"10":[{"VisitorId":9,"GameId":"server-instance"},
+            {"VisitorId":11,"GameId":12},{"VisitorId":12,"UniverseId":"12","GameId":"server-instance"}]},
+        "friendsWhoPlayed":{"10":[10,-1,0,{},{"VisitorId":18,"UserId":19},
+            {"UserId":20,"IsOnline":false,"Extra":true},20,{"Id":21},22,9007199254740992_i64]}
+    });
+    lua.load(r#"
+        p=game.Players.LocalPlayer
+        local history=p:GetFriendsWhoPlayedAsync()
+        assert(table.concat(history,",")=="20,21,22")
+        history[1]=99
+        assert(p:GetFriendsWhoPlayedAsync()[1]==20)
+        local here=p:GetFriendsInUniverseAsync()
+        assert(#here==1 and here[1].VisitorId==12)
+    "#).exec()?;
+    w.borrow_mut().snapshot["client_api"] = json!({
+        "friendsInUniverse":{"10":[{"VisitorId":9,"GameId":"server-instance"}]},
+        "friendsWhoPlayed":{"10":[]}
+    });
+    lua.load(r#"
+        assert(p:GetFriendsInUniverseAsync()[1].VisitorId==9)
+        assert(#p:GetFriendsWhoPlayedAsync()==0)
+    "#).exec()
+}
+
+#[test]
 fn session_results_follow_the_current_world() -> Result<()> {
     use serde_json::json;
     let (lua, w) = setup()?;

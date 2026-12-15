@@ -48,8 +48,11 @@ pub trait Provider: 'static {
     /// Return a string or a map keyed by instance path ("" for default).
     /// `friendsOnline` and `friendsInUniverse` take a decimal user ID and
     /// return ordered online friend IDs or presence records with VisitorId.
-    /// Missing names use public userInfo. Only explicit universe matches
-    /// may be derived from the general online list.
+    /// Missing names use public userInfo. Only explicit UniverseId matches
+    /// may be derived from the general online list; GameId identifies a session.
+    /// `friendsWhoPlayed` takes a decimal user ID and returns ordered friend
+    /// IDs or records with VisitorId, Id or UserId. Offline friends are valid.
+    /// An empty array overrides the current-universe fallback.
     /// `friendPages` takes a decimal user ID and returns an ordered array
     /// of public {Id, Username, DisplayName} records or friend IDs. For
     /// ID-only entries, supply public profiles through `userInfo`. Missing
