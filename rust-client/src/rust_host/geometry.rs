@@ -646,13 +646,21 @@ fn material_value(v: &Json) -> mlua::Result<i64> {
     }
     Ok(n)
 }
+#[cfg(test)]
 fn ray_voxel_grid(
+    data: &Json, o: [f64; 3], d: [f64; 3], limit: f64, ignore_water: bool, work: &mut usize,
+) -> mlua::Result<Option<(f64, [f64; 3], Json)>> {
+    ray_snapshot_with_edits(data, o, d, limit, ignore_water, work, |_, _| 0)
+}
+
+fn ray_snapshot_with_edits(
     data: &Json,
     o: [f64; 3],
     d: [f64; 3],
     limit: f64,
     ignore_water: bool,
     work: &mut usize,
+    edited_class: impl Fn([f64; 3], [f64; 3]) -> u8,
 ) -> mlua::Result<Option<(f64, [f64; 3], Json)>> {
     let grid = snapshot_grid(data)?;
     let indices = ray_indices(&grid, o, d, limit);
@@ -729,6 +737,7 @@ fn ray_voxel_grid(
             if dot3(n, d) < 0.
                 && class_at(from) < here
                 && best.as_ref().is_none_or(|h| t < h.0 || (t == h.0 && i < best_index))
+                && edited_class(add3(o, scale3(d, t)), n) < here
             {
                 best_index = i;
                 let material = match raw {
@@ -3107,13 +3116,16 @@ fn cast_ray_rows<'a>(
                     let snap_hit = match terrain_geometry(world, id)
                     {
                         Ok(data) => match data.get("kind").and_then(Json::as_str) {
-                            Some("voxel_grid") => ray_voxel_grid(
+                            Some("voxel_grid") => ray_snapshot_with_edits(
                                 &data,
                                 origin,
                                 direction,
                                 snap_limit,
                                 cf.ignore_water,
                                 work,
+                                |point, normal| terrain_voxels::edited_ray_class(
+                                    ctx, id, point, normal, cf.ignore_water,
+                                ),
                             )?.map(|(t, n, mat)| {
                                 let code = mat["$enum"]["value"].as_i64().unwrap_or(256);
                                 let resolved = terrain_materials::QuerySlots::read(world, id).snapshot_code(code);
@@ -6653,6 +6665,29 @@ pub(crate) mod terrain_voxels {
         0
     }
 
+    // Select the cell immediately outside the entry face, even when the
+    // received and edited terrain grids have different pitches. Snap only
+    // roundoff at the face; an arbitrary stud offset can skip thin layers.
+    fn outside_index(coord: f64, normal: f64) -> f64 {
+        let edge = coord.round();
+        if normal != 0. && (coord-edge).abs() <= 1e-9 {
+            if normal < 0. { edge - 1. } else { edge }
+        } else {
+            coord.floor()
+        }
+    }
+
+    pub(super) fn edited_ray_class(
+        ctx: &WorldRef, id: &str, point: [f64; 3], normal: [f64; 3], ignore_water: bool,
+    ) -> u8 {
+        with_grid(ctx, id, |grid| {
+            let Some(grid) = grid else { return 0 };
+            let cell = std::array::from_fn(|i| outside_index(point[i]/CELL_SIZE, normal[i]) as i32);
+            let height = (point[1] - f64::from(cell[1])*CELL_SIZE).clamp(0., CELL_SIZE);
+            terrain_ray_class(grid.cells.get(&cell), height, ignore_water)
+        })
+    }
+
     /// 3D Amanatides-Woo DDA voxel raycast over the sparse `4x4x4`-stud `TerrainGrid`.
     pub(super) fn raycast_terrain_grid(
         ctx: &WorldRef,
@@ -6773,7 +6808,13 @@ pub(crate) mod terrain_voxels {
                             && outside < here
                             && best.is_none_or(|(bt, _, _)| t < bt)
                         {
-                            let slots = terrain_materials::QuerySlots::read(&ctx.borrow(), terrain_id);
+                            let w = ctx.borrow();
+                            if snapshot::Snapshot::read(&w, terrain_id).is_some_and(|source| {
+                                source.outside_class(add3(origin, scale3(direction, t)), n, ignore_water) >= here
+                            }) {
+                                continue;
+                            }
+                            let slots = terrain_materials::QuerySlots::read(&w, terrain_id);
                             best = Some((t, n, grid.cells[&cur].query_material(&slots, material)));
                         }
                     }

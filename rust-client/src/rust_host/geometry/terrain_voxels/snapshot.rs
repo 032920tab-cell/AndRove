@@ -237,6 +237,21 @@ impl<'a> Snapshot<'a> {
         i32::try_from(code).unwrap_or(256)
     }
 
+    pub(super) fn outside_class(&self, point: [f64; 3], normal: [f64; 3], ignore_water: bool) -> u8 {
+        let g = &self.grid;
+        let mut index = 0;
+        for i in 0..3 {
+            let cell = outside_index((point[i] - g.origin[i]) / g.cell_size[i], normal[i]);
+            if cell < 0. || cell >= g.shape[i] as f64 { return 0; }
+            index = index * g.shape[i] + cell as usize;
+        }
+        match self.material(index) {
+            MATERIAL_AIR => 0,
+            MATERIAL_WATER => u8::from(!ignore_water),
+            _ => 2,
+        }
+    }
+
     pub(super) fn wet(&self, i: usize) -> bool {
         self.material(i) == MATERIAL_WATER
     }

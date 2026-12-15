@@ -2247,6 +2247,36 @@ fn raycast_cache_after_churn_matches_a_fresh_cache() -> mlua::Result<()> {
 /// the surface being left is not a hit, and faces between two filled voxels are
 /// not surfaces at all. Each line is `case: material distance normalY` or `nil`.
 #[test]
+fn terrain_rays_cross_received_and_edited_seams_in_both_directions() -> mlua::Result<()> {
+    let (lua,_world) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{"kind":"voxel_grid","origin":[-4,0,0],
+            "cell_size":[2,4,4],"dimensions":[4,1,1],"occupancy":[true,true,true,true],
+            "materials":[896,896,896,896]}}
+    })]);
+    lua.load(r#"
+        local t,m,v=workspace.Terrain,Enum.Material,Vector3.new
+        local dry=RaycastParams.new()
+        dry.IgnoreWater=true
+        local function ray(x,y,params)
+            return workspace:Raycast(v(x,y,2),v(-3*x,0,0),params)
+        end
+        t:FillBlock(CFrame.new(2,2,2),v(4,4,4),m.Sand)
+        assert(not ray(-1,1) and not ray(1,1),"internal solid seam")
+        t:FillBlock(CFrame.new(2,3,2),v(4,2,4),m.Air)
+        assert(not ray(-1,1) and not ray(1,1),"lower seam")
+        local hit=ray(1,3)
+        assert(hit.Material==m.Rock and hit.Distance==1,"exposed received wall")
+        t:FillBlock(CFrame.new(2,3,2),v(4,2,4),m.Water)
+        assert(not ray(-1,3),"leaving solid for water")
+        assert(ray(1,3).Material==m.Rock and ray(1,3,dry).Material==m.Rock)
+        t:FillBlock(CFrame.new(-2,2,2),v(4,4,4),m.Air)
+        assert(ray(-1,1).Material==m.Sand and ray(-1,3).Material==m.Water)
+        assert(not ray(-1,3,dry))
+    "#).exec()
+}
+
+#[test]
 fn raycast_starting_inside_terrain_skips_the_volume_it_starts_in() -> mlua::Result<()> {
     let (lua, _world) = spatial_test_world(vec![]);
     let got: String = lua
