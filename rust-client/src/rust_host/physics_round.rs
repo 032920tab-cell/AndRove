@@ -1154,6 +1154,7 @@ fn resolve_batch(
     } = scratch;
     hits.clear();
     hits.reserve(pairs.len());
+    let mut mixed_targets = false;
     for (pair_index, &(i, j, ref member)) in pairs.iter().enumerate() {
         let (l, r) = bodies.split_at_mut(j);
         let (a, b) = (&mut l[i], &mut r[0]);
@@ -1206,22 +1207,32 @@ fn resolve_batch(
             }
         };
         let spin = sub3(a.ang_vel, b.ang_vel);
+        let straight = len3(cross3(spin, n)) <= 1e-8;
         let mut expanded = false;
-        if (face.area > 0. || face.length > 1e-7) && len3(cross3(spin, n)) > 1e-8
+        if (face.area > 0. || face.length > 1e-7)
+            && (!straight || material.mixed_bounce || material.mixed_friction)
             && a.local_mesh.is_none() && b.local_mesh.is_none()
         {
+            let mut footprints = Vec::new();
+            let mut centers = Vec::new();
             let mut sample = |x, y, patch: summaries::Face, props: &Material| {
                 let p = precise::piece(a, x);
                 let q = precise::piece(b, y);
-                let mut add = |point| {
+                let contact = |point| {
                     let offset = sub3(point, face.point);
-                    hits.push(row(
+                    row(
                         ContactArm { arm: add3(left.arm, offset), inverse: left.inverse },
                         ContactArm { arm: add3(right.arm, offset), inverse: right.inverse },
                         props, true,
-                    ));
+                    )
                 };
-                if p.shape == 2 || q.shape == 2 {
+                let mut points = Vec::new();
+                let mut add = |point| {
+                    let hit = contact(point);
+                    if straight { points.push(hit.left.arm); }
+                    hits.push(hit);
+                };
+                let valid = if p.shape == 2 || q.shape == 2 {
                     drum::boundary(&p, &q, patch, spin, add)
                 } else {
                     poly::face_points(a.center(), n, &p, &q, |arm| {
@@ -1230,7 +1241,15 @@ fn resolve_batch(
                         // each body's separate penetration offset.
                         add(sub3(point, scale3(n, dot3(sub3(point, face.point), n))));
                     })
+                };
+                if valid && straight {
+                    let center = contact(patch.point);
+                    if !record_footprint(&mut footprints, center.target, center.friction, points, n) {
+                        return false;
+                    }
+                    centers.push(center);
                 }
+                valid
             };
             expanded = if let Some(impact) = member {
                 impact.patches().all(|(x, y, patch)| {
@@ -1241,6 +1260,18 @@ fn resolve_batch(
             } else {
                 sample(0, 0, face, &material)
             };
+            if straight && expanded {
+                if centers.iter().any(|c| (c.target - centers[0].target).abs() > 1e-7) {
+                    mixed_targets = true;
+                } else if material.mixed_friction {
+                    // Uniform pressure acts through each member's center;
+                    // vertex ordering must not decide the traction split.
+                    hits.truncate(start);
+                    hits.extend(centers);
+                } else {
+                    expanded = false;
+                }
+            }
         }
         if !expanded || hits.len() == start {
             if dot3(sub3(right.velocity(b), left.velocity(a)), n) <= 0. { return false; }
@@ -1295,7 +1326,7 @@ fn resolve_batch(
     }
     // Project accumulated impulses, so a later constraint can undo excess
     // normal force or reduce the friction budget of an earlier one.
-    let iterations = if hits.len() > pairs.len() { 96 } else { 48 };
+    let iterations = if mixed_targets { 192 } else if hits.len() > pairs.len() { 96 } else { 48 };
     for _ in 0..iterations {
         let mut change = 0_f64;
         for hit in hits.iter_mut() {
@@ -2820,6 +2851,22 @@ fn separated_patches(a: &[[f64; 3]], b: &[[f64; 3]], n: [f64; 3]) -> bool {
     separates(a, b) || separates(b, a)
 }
 
+type Footprint = (f64, f64, Vec<[f64; 3]>);
+
+// Adjacent panels share a seam and cannot impose different velocities
+// on the same point. Use the blended material there in both solvers.
+fn record_footprint(
+    footprints: &mut Vec<Footprint>, speed: f64, friction: f64,
+    points: Vec<[f64; 3]>, n: [f64; 3],
+) -> bool {
+    if footprints.iter().any(|(target, mu, polygon)| {
+        ((speed - target).abs() > 1e-7 || friction != *mu)
+            && !separated_patches(&points, polygon, n)
+    }) { return false; }
+    footprints.push((speed, friction, points));
+    true
+}
+
 // A centroid impulse cannot reverse relative tilt: one side of the
 // shared face may be closing while the other is already separating.
 fn resolve_patch_edges(
@@ -2842,7 +2889,7 @@ fn resolve_patch_edges(
     b.ensure_inertia(ctx);
     let offset = sub3(a.center(), b.center());
     let straight = len3(cross3(sub3(a.ang_vel, b.ang_vel), n)) <= 1e-8;
-    let mut footprints: Vec<(f64, f64, Vec<[f64; 3]>)> = Vec::new();
+    let mut footprints = Vec::new();
     let mut centers = Vec::new();
     let mut add_patch = |i, j, props: &Material, patch: summaries::Face| {
         let p = precise::piece(a, i);
@@ -2871,11 +2918,9 @@ fn resolve_patch_edges(
         { return false; }
         if straight {
             let edge = edges.last().unwrap();
-            if footprints.iter().any(|(target, mu, polygon)| {
-                ((edge.target - target).abs() > 1e-7 || edge.friction != *mu)
-                    && !separated_patches(&points, polygon, n)
-            }) { return false; }
-            footprints.push((edge.target, edge.friction, points));
+            if !record_footprint(&mut footprints, edge.target, edge.friction, points, n) {
+                return false;
+            }
             if let Some(arm) = center { centers.push(contact(arm)); }
         }
         true

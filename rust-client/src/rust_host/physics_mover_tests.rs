@@ -1621,6 +1621,86 @@ fn sliding_and_twist_share_one_friction_limit() {
 }
 
 #[test]
+fn simultaneous_welded_impacts_keep_traction_on_the_gripping_side() {
+    run(r#"
+        for _,sign in {-1,1} do
+            local function pair(offset)
+                local a,b=body(0),body(0)
+                for side,part in {[-1]=a,[1]=b} do
+                    part.Size=v(1,2,2)
+                    part.Position=v(side*1.5,50+offset,0)
+                    part.CanCollide=true
+                    local mu=if offset==0 and side==sign then .4 else 0
+                    part.CustomPhysicalProperties=PhysicalProperties.new(1,mu,.5)
+                end
+                local w=Instance.new("WeldConstraint",a)
+                w.Part0,w.Part1=a,b
+                a.AssemblyLinearVelocity=v(0,-math.sign(offset)*15,if offset==0 then 0 else 80)
+                return a,b
+            end
+            local a,d=pair(2)
+            local b,e=pair(0)
+            local c,f=pair(-2)
+            step()
+            -- Half of each 22.5 normal impulse carries friction .2.
+            local drag=2.25
+            near(a.AssemblyLinearVelocity,v(0,7.5,80-drag),"upper drag")
+            near(c.AssemblyLinearVelocity,v(0,-7.5,80-drag),"lower drag")
+            near(b.AssemblyLinearVelocity,v(0,0,2*drag),"center drag")
+            local function momentum(part)
+                local cf=part.CFrame
+                local spin=cf:VectorToObjectSpace(part.AssemblyAngularVelocity)
+                return cf:VectorToWorldSpace(spin*v(2/3,8/3,8/3))
+            end
+            local yaw=1.5*sign*drag
+            near(momentum(a),v(drag,yaw,0),"upper torque")
+            near(momentum(c),v(-drag,yaw,0),"lower torque")
+            near(momentum(b),v(0,-2*yaw,0),"center torque")
+            for _,part in {a,b,c,d,e,f} do part:Destroy() end
+        end
+    "#)
+}
+
+#[test]
+fn simultaneous_welded_impacts_preserve_member_restitution() {
+    run(r#"
+        for _,shape in {"box","cap","side"} do
+            for _,sign in {-1,1} do
+                local function pair(offset)
+                    local a,b=body(0),body(0)
+                    for side,part in {[-1]=a,[1]=b} do
+                        part.Position=v(side*1.5,50+offset,0)
+                        part.CanCollide=true
+                        if shape~="box" then part.Shape=Enum.PartType.Cylinder end
+                        part.Size=if shape=="cap" then v(2,1,1) else v(1,2,2)
+                        if shape=="cap" then part.CFrame=part.CFrame*CFrame.Angles(0,0,math.pi/2) end
+                        local e=if offset~=0 then .5 elseif side==sign then 1 else 0
+                        part.CustomPhysicalProperties=PhysicalProperties.new(1,0,e)
+                    end
+                    local w=Instance.new("WeldConstraint",a)
+                    w.Part0,w.Part1=a,b
+                    a.AssemblyLinearVelocity=v(0,-math.sign(offset)*15,0)
+                    return a,b
+                end
+                local a,d=pair(sign*2.125)
+                local b,e=pair(0)
+                local c,f=pair(-sign*2.125)
+                step()
+                -- Opposing loads cancel on the middle assembly. At the
+                -- inner and outer edges the targets are 11.25 and 3.75.
+                near(a.AssemblyAngularVelocity,v(0,0,2.5),shape.." first tilt")
+                near(b.AssemblyAngularVelocity,Vector3.zero,shape.." center tilt")
+                near(c.AssemblyAngularVelocity,v(0,0,-2.5),shape.." last tilt")
+                near(a.AssemblyLinearVelocity,v(0,sign*8.75,0),shape.." first rebound")
+                near(b.AssemblyLinearVelocity,Vector3.zero,shape.." center rebound")
+                near(c.AssemblyLinearVelocity,v(0,-sign*8.75,0),shape.." last rebound")
+                for _,part in {a,b,c,d,e,f} do part:Destroy() end
+            end
+        end
+    "#)
+}
+
+#[test]
 fn simultaneous_rotating_faces_share_pitch_in_both_orders() {
     run(r#"
         for _,shape in {"box","cap","side","weld"} do
