@@ -729,7 +729,22 @@ fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
         let old = world::get_property(ctx, id, key)
             .ok()
             .or_else(|| world::constructor_default(&class, key).ok().map(|x| x.0));
-        if old.as_ref() != Some(&value) {
+        // Constructor vectors use integer JSON components, while computed
+        // vectors use floats. Compare the output the script actually sees.
+        let unchanged = old.as_ref().is_some_and(|prior| {
+            if prior == &value {
+                return true;
+            }
+            if let (Some(a), Some(b)) = (prior.as_f64(), value.as_f64()) {
+                return a as f32 == b as f32;
+            }
+            if let (Some(a), Some(b)) = (parse_vec3_any(Some(prior)), parse_vec3_any(Some(&value)))
+            {
+                return a.map(|x| x as f32) == b.map(|x| x as f32);
+            }
+            false
+        });
+        if !unchanged {
             world::set_engine_property(ctx, id, key, value, None)?;
             changed.push(key);
         }
@@ -797,6 +812,60 @@ mod checks {
         .exec()
         .unwrap();
     }
+    #[test]
+    fn manual_writes_and_default_fluid_reads_signal_only_changed_outputs() {
+        let (lua, ctx, sched) = tests::setup_world(vec![]);
+        lua.load(
+            r#"
+            local p=Instance.new("Part",workspace)
+            p.Anchored=true
+            counts={}
+            for class,fields in {
+                AtmosphereSensor={AirDensity=2,RelativeWindVelocity=Vector3.xAxis},
+                FluidForceSensor={Force=Vector3.xAxis,Torque=Vector3.yAxis,
+                    CenterOfPressure=Vector3.zAxis,BuoyancyForce=Vector3.one,
+                    BuoyancyTorque=-Vector3.one},
+                PhysicsActivitySensor={Active=true},
+                BuoyancySensor={TouchingSurface=true,FullySubmerged=true},
+            } do
+                local s=Instance.new(class,p)
+                counts[class]=0
+                s.OnSensorOutputChanged:Connect(function(...)
+                    assert(select('#',...)==0)
+                    counts[class]+=1
+                end)
+                s.UpdateType=Enum.SensorUpdateType.Manual
+                s.Name="Custom"
+                for key,value in fields do
+                    local writable=class=="BuoyancySensor"
+                    local before=s[key]
+                    assert(pcall(function() s[key]=value end)==writable,key)
+                    if writable then s[key]=value end
+                    s:Sense()
+                    assert(s[key]==(writable and value or before),key)
+                end
+                s.UpdateType=Enum.SensorUpdateType.OnRead
+                if class=="FluidForceSensor" then
+                    assert(s.Force==Vector3.zero and s.Torque==Vector3.zero)
+                end
+            end
+        "#,
+        )
+        .exec()
+        .unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 2, 1. / 60.);
+        lua.load(
+            r#"
+            for class,n in {AtmosphereSensor=0,FluidForceSensor=0,
+                PhysicsActivitySensor=0,BuoyancySensor=2} do
+                assert(counts[class]==n,class.." events: "..counts[class])
+            end
+        "#,
+        )
+        .exec()
+        .unwrap();
+    }
+
     #[test]
     fn evaluation_yields_and_preserves_each_requested_load() {
         let (lua, ctx, sched) = tests::setup_world(vec![]);
