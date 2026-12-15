@@ -97,7 +97,7 @@ function M.Nothing() end
 
 -- Humanoid:GetRelativeVelocityAtFloor(): the root's velocity relative to the
 -- part it stands on (moving platforms), zero without a root.
-function M.GetRelativeVelocityAtFloor(humanoid, clearance)
+function M.GetRelativeVelocityAtFloor(humanoid, clearance, exclude)
     local root = humanoid.RootPart
     if not root then
         return Vector3.zero
@@ -110,7 +110,8 @@ function M.GetRelativeVelocityAtFloor(humanoid, clearance)
     if not scene then return velocity end
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
-    params.FilterDescendantsInstances = { humanoid.Parent }
+    table.insert(exclude, humanoid.Parent)
+    params.FilterDescendantsInstances = exclude
     params.RespectCanCollide = true
     params.CollisionGroup = root.CollisionGroup
     local reach = clearance + root.Size.Y / 2 + 1.5
@@ -647,7 +648,17 @@ fn relative_velocity_at_floor(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue
         return Ok(MultiValue::from_vec(vec![Value::Vector(v)]));
     }
     let clearance = super::frame_phases::local_physics::floor_clearance(ctx, id);
-    call(lua, ctx, id, "GetRelativeVelocityAtFloor", MultiValue::from_vec(vec![Value::Number(clearance)]))
+    let exclude = lua.create_table()?;
+    if let Some(part) = world::get_property(ctx, id, "RootPart").ok().as_ref().and_then(world::ref_id) {
+        if let Some(scene) = super::joint_graph::world_root(ctx, &part) {
+            for other in super::geometry::sensor_exclusions(ctx, &scene, &part)? {
+                exclude.raw_push(world::instance(lua, ctx, &other)?)?;
+            }
+        }
+    }
+    call(lua, ctx, id, "GetRelativeVelocityAtFloor", MultiValue::from_vec(vec![
+        Value::Number(clearance), Value::Table(exclude),
+    ]))
 }
 compat_method!(get_camera_state, "GetCameraState");
 compat_method!(zero_speed, "ZeroSpeed");

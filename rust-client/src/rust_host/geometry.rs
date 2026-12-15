@@ -3369,10 +3369,45 @@ pub(crate) struct SensorFilter {
     groups: Rc<GroupTable>,
 }
 
-pub(crate) fn sensor_filter(ctx: &WorldRef, root: &str, part: &str) -> mlua::Result<SensorFilter> {
+pub(super) fn sensor_exclusions(ctx: &WorldRef, root: &str, part: &str) -> mlua::Result<Vec<String>> {
     let mut exclude = super::joint_graph::Graph::build(ctx, super::joint_graph::Scope::Rigid)?
         .connected(part, true)?;
     exclude.push(part.to_owned());
+    let w = ctx.borrow();
+    if w.nodes.class_count(&["NoCollisionConstraint"]) != 0 {
+        // Only the original assembly participates in pair checks. Exclusions
+        // are not transitive through a second NoCollisionConstraint.
+        let members: std::collections::HashSet<_> = exclude.iter().map(String::as_str).collect();
+        let mut blocked = Vec::new();
+        let mut membership = std::collections::HashMap::new();
+        let mut work = 0;
+        for id in w.nodes.matching_class_ids(|c| c == "NoCollisionConstraint") {
+            if !in_root_fast(&w, id, root, &mut membership, &mut work)? {
+                continue;
+            }
+            let read = |key| world::get_property_from_world(&w, id, key).ok();
+            if read("Enabled").and_then(|v| v.as_bool()) == Some(false) {
+                continue;
+            }
+            let endpoint = |key| read(key).as_ref().and_then(world::ref_id);
+            if let (Some(a), Some(b)) = (endpoint("Part0"), endpoint("Part1")) {
+                let other = match (members.contains(a.as_str()), members.contains(b.as_str())) {
+                    (true, false) => b,
+                    (false, true) => a,
+                    _ => continue,
+                };
+                if w.nodes.is_live(&other) {
+                    blocked.push(other);
+                }
+            }
+        }
+        exclude.extend(blocked);
+    }
+    Ok(exclude)
+}
+
+pub(crate) fn sensor_filter(ctx: &WorldRef, root: &str, part: &str) -> mlua::Result<SensorFilter> {
+    let exclude = sensor_exclusions(ctx, root, part)?;
     let world = ctx.borrow();
     let group = read_collision_group_cow(&world, part, world.nodes.class_name(part).unwrap_or("Part"));
     let filter = Filter {

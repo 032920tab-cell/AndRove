@@ -81,6 +81,51 @@ fn moving_between_worlds_discards_the_last_conveyor_sample() {
 }
 
 #[test]
+fn unsampled_floor_and_controller_sensor_observe_enabled_collision_pairs() {
+    let (lua, ctx, _) = tests::hero_world();
+    world::set_engine_property(&ctx, "hum", "FloorMaterial", json!(256), None).unwrap();
+    lua.load(r#"
+        local root = workspace.Hero.HumanoidRootPart
+        local h = workspace.Hero.Humanoid
+        local sensor = Instance.new("ControllerPartSensor",root)
+        sensor.SearchDistance = 5
+        sensor.UpdateType = Enum.SensorUpdateType.OnRead
+        local belt = Instance.new("Part",workspace)
+        belt.Anchored = true
+        belt.Size = Vector3.new(20,1,20)
+        belt.Position = Vector3.new(0,.5,0)
+        belt.AssemblyLinearVelocity = Vector3.new(8,0,0)
+        workspace.Baseplate.AssemblyLinearVelocity = Vector3.new(-3,0,0)
+        local pair = Instance.new("NoCollisionConstraint",workspace)
+        pair.Part0,pair.Part1 = belt,root
+        local function check(part,velocity)
+            local rel = h:GetRelativeVelocityAtFloor()
+            assert(math.abs(rel.X-velocity)<.01,tostring(rel))
+            assert(sensor.SensedPart==part,tostring(sensor.SensedPart))
+        end
+        check(workspace.Baseplate,3)
+        pair.Enabled = false
+        check(belt,-8)
+        pair.Enabled = true
+        pair.Part0,pair.Part1 = root,belt
+        check(workspace.Baseplate,3)
+        pair.Parent = Instance.new("WorldModel",workspace)
+        check(belt,-8)
+        local foot = Instance.new("Part",workspace.Hero)
+        foot.Position = Vector3.new(4,3,0)
+        local weld = Instance.new("WeldConstraint",root)
+        weld.Part0,weld.Part1 = root,foot
+        pair.Part0 = foot
+        pair.Parent = workspace
+        local unrelated = Instance.new("NoCollisionConstraint",workspace)
+        unrelated.Part0,unrelated.Part1 = belt,workspace.Baseplate
+        check(workspace.Baseplate,3)
+        weld.Enabled = false
+        check(belt,-8)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn unsampled_floor_velocity_uses_the_characters_own_world() {
     let (lua, ctx, _) = tests::hero_world();
     world::set_engine_property(&ctx, "hum", "FloorMaterial", json!(256), None).unwrap();
