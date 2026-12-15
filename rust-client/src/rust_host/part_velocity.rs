@@ -565,11 +565,10 @@ impl SplitMotion {
         let root = mass_assembly_root(ctx, &members, id).ok()?;
         let angular = current_motion_or_zero(ctx, &root, "AssemblyAngularVelocity").ok()?;
         let was_anchored = part_mass_properties::anchored(ctx, &root).ok()?;
-        if !include_resting && !was_anchored && angular == [0.; 3] {
-            return None;
-        }
         let linear = current_motion_or_zero(ctx, &root, "AssemblyLinearVelocity").ok()?;
-        let center = assembly_center_for_motion(ctx, &root)?;
+        // A resting split still needs a contact pass, but only rotation
+        // needs a center to transfer momentum to the new fragments.
+        let center = if angular == [0.; 3] { [0.; 3] } else { assembly_center_for_motion(ctx, &root)? };
         let parts = members
             .into_iter()
             .chain(std::iter::once(id.to_owned()))
@@ -601,15 +600,16 @@ impl SplitMotion {
             if !subset || members.len() + 1 == original_count {
                 continue;
             }
+            let Ok(root) = mass_assembly_root(ctx, &members, &id) else { continue };
+            if part_mass_properties::anchored(ctx, &root).ok() != Some(false) {
+                continue;
+            }
+            crate::rust_host::frame_phases::local_physics::wake_released(lua, ctx, &root);
             if self.was_anchored {
-                let Ok(root) = mass_assembly_root(ctx, &members, &id) else { continue };
-                if part_mass_properties::anchored(ctx, &root).ok() != Some(false) {
-                    continue;
-                }
-                crate::rust_host::frame_phases::local_physics::wake_released(lua, ctx, &root);
                 self.sync_motion(lua, ctx, &root, &id, &members)?;
                 continue;
             }
+            if self.angular == [0.; 3] { continue; }
             let Some(center) = assembly_center_for_motion(ctx, &id) else {
                 continue;
             };
@@ -644,7 +644,7 @@ fn moving(ctx: &WorldRef, id: &str) -> bool {
 /// A single parent edit may simultaneously detach and attach many
 /// rigid links. Intersect the old and new components to count each piece once.
 pub(crate) struct ParentMotion {
-    anchored: Vec<SplitMotion>,
+    releases: Vec<SplitMotion>,
     bodies: Vec<(usize, SplitMotion)>,
     pending: std::collections::BTreeMap<String, usize>,
 }
@@ -718,20 +718,16 @@ impl ParentMotion {
             use crate::rust_host::joint_graph::{Graph, Scope};
             let graph = Graph::build(ctx, Scope::Rigid).ok()?;
             let mut visited = std::collections::HashSet::default();
-            let mut anchors = std::collections::BTreeSet::new();
+            let mut representatives = std::collections::BTreeSet::new();
             for p in &parts {
                 if visited.contains(p.as_str()) { continue; }
                 let Ok(members) = graph.connected_ids(p, &mut visited) else { continue };
                 if members.is_empty() { continue; }
-                if let Some(anchor) = std::iter::once(p.as_str()).chain(members)
-                    .find(|id| part_mass_properties::anchored(ctx, id).ok() == Some(true))
-                {
-                    anchors.insert(anchor.to_owned());
-                }
+                representatives.insert(p.clone());
             }
-            parts = anchors;
+            parts = representatives;
         }
-        let mut anchored = Vec::new();
+        let mut releases = Vec::new();
         let mut bodies = Vec::new();
         let mut pending = std::collections::BTreeMap::new();
         while let Some(p) = parts.pop_first() {
@@ -739,11 +735,11 @@ impl ParentMotion {
                 for member in &body.parts {
                     parts.remove(member);
                 }
-                // Parent edits can remove a support without editing the weld.
-                // Keep pinned components out of the momentum-merge calculation.
-                if body.was_anchored {
+                // Parent edits can split stationary bodies without editing
+                // the weld. No momentum merge is needed in this case.
+                if !transfer || body.was_anchored {
                     if body.parts.len() > 1 {
-                        anchored.push(body);
+                        releases.push(body);
                     }
                     continue;
                 }
@@ -753,7 +749,7 @@ impl ParentMotion {
                 bodies.push((len, body));
             }
         }
-        (!anchored.is_empty() || !pending.is_empty()).then_some(Self { anchored, bodies, pending })
+        (!releases.is_empty() || !pending.is_empty()).then_some(Self { releases, bodies, pending })
     }
 
     fn resolve(
@@ -805,7 +801,7 @@ impl ParentMotion {
     }
 
     pub(crate) fn apply(mut self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
-        for body in self.anchored.drain(..) {
+        for body in self.releases.drain(..) {
             body.apply(lua, ctx)?;
         }
         while let Some((id, source)) = self.pending.pop_first() {

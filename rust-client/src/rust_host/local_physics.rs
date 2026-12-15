@@ -10093,6 +10093,50 @@ mod tests {
     }
 
     #[test]
+    fn releasing_idle_welds_samples_new_contacts_without_manual_steps() {
+        for (fixed, release) in [
+            (true, "link.Enabled=false"),
+            (false, "link.Enabled=false"),
+            (false, "link:Destroy()"),
+            (false, "link.Part1=nil"),
+            (false, "folder.Parent=nil"),
+        ] {
+            let (lua, ctx, sched) = setup_world(Vec::new());
+            lua.globals().set("fixed",fixed).unwrap();
+            lua.load(r#"
+                workspace.Gravity = 0
+                local function box()
+                    local p = Instance.new("Part",workspace)
+                    p.Size = Vector3.one*2
+                    p.Position = Vector3.new(0,50,0)
+                    p.Anchored,p.CanCollide = false,false
+                    return p
+                end
+                a,b = box(),box()
+                a.Anchored = fixed
+                folder = Instance.new("Folder",workspace)
+                link = Instance.new("WeldConstraint",folder)
+                link.Part0,link.Part1 = a,b
+                backup = Instance.new("WeldConstraint",workspace)
+                backup.Part0,backup.Part1 = a,b
+                starts = 0
+                b.Touched:Connect(function(other) if other==a then starts+=1 end end)
+            "#).exec().unwrap();
+            pump_frames(&lua,&ctx,&sched,6,1./60.);
+            lua.load("backup:Destroy()").exec().unwrap();
+            pump_frames(&lua,&ctx,&sched,2,1./60.);
+            lua.load("assert(starts==0 and #b:GetTouchingParts()==0)").exec().unwrap();
+            lua.load(release).exec().unwrap();
+            pump_frames(&lua,&ctx,&sched,2,1./60.);
+            lua.load(r#"
+                assert(starts==1,"starts "..starts.." fixed "..tostring(fixed))
+                assert(b:GetTouchingParts()[1]==a and a:GetTouchingParts()[1]==b)
+                assert(a.AssemblyLinearVelocity==Vector3.zero and b.AssemblyLinearVelocity==Vector3.zero)
+            "#).exec().unwrap();
+        }
+    }
+
+    #[test]
     fn filtered_step_retires_contacts_inside_newly_pinned_weld_chains() {
         let (lua, ctx, sched) = setup_world(Vec::new());
         lua.load(r#"
