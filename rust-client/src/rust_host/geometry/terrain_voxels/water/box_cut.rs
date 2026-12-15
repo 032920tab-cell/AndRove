@@ -245,6 +245,121 @@ fn cross(a: V, b: V) -> V {
     })
 }
 
+struct Surface<'a> {
+    vertices: &'a [serde_json::Value],
+    triangles: &'a [serde_json::Value],
+    rotation: [f64; 9],
+    half: V,
+}
+
+impl<'a> Surface<'a> {
+    fn new(
+        w: &'a crate::rust_host::world::World,
+        id: &str,
+        rotation: [f64; 9],
+        half: V,
+    ) -> Option<Self> {
+        let data = crate::rust_host::world::local_data(w, id)?;
+        let get = |key| {
+            data.local_overrides
+                .get(key)
+                .or_else(|| data.properties.get(key))
+        };
+        get("__MeshCovariance")?.as_array()?;
+        let geo = get("CollisionGeometry")?;
+        if geo["local_scaled"] != true {
+            return None;
+        }
+        let vertices = geo["vertices"].as_array()?;
+        let triangles = geo["triangles"].as_array()?;
+        if triangles.is_empty() {
+            return None;
+        }
+        Some(Self {
+            vertices,
+            triangles,
+            rotation,
+            half,
+        })
+    }
+
+    fn vertex(&self, index: &serde_json::Value) -> Option<V> {
+        let v = self.vertices.get(index.as_u64()? as usize)?;
+        let local = [v[0].as_f64()?, v[1].as_f64()?, v[2].as_f64()?];
+        Some(std::array::from_fn(|i| {
+            (0..3)
+                .map(|j| self.rotation[3 * i + j] * local[j] * self.half[j] * 2.)
+                .sum()
+        }))
+    }
+
+    fn triangle(&self, tri: &serde_json::Value) -> Option<[V; 3]> {
+        Some([
+            self.vertex(&tri[0])?,
+            self.vertex(&tri[1])?,
+            self.vertex(&tri[2])?,
+        ])
+    }
+}
+
+pub(super) struct MeshProbe {
+    center: V,
+    triangles: Vec<[V; 3]>,
+}
+
+impl MeshProbe {
+    pub(super) fn new(
+        w: &crate::rust_host::world::World,
+        id: &str,
+        center: V,
+        rotation: [f64; 9],
+        half: V,
+        cost: u64,
+    ) -> Option<Self> {
+        let surface = Surface::new(w, id, rotation, half)?;
+        if cost.max(1).saturating_mul(surface.triangles.len() as u64) > 16384 {
+            return None;
+        }
+        let triangles = surface
+            .triangles
+            .iter()
+            .map(|tri| surface.triangle(tri))
+            .collect::<Option<_>>()?;
+        Some(Self { center, triangles })
+    }
+
+    pub(super) fn touches(&self, a: V, b: V, work: &mut usize) -> bool {
+        let cell = Bounds::cell(sub3(a, self.center), sub3(b, self.center));
+        // Triangle-box separating axes include the face normals and all
+        // edge cross products. Equality is contact, even at zero volume.
+        for tri in &self.triangles {
+            let points = tri.map(|p| sub3(p, cell.center));
+            let separate = |axis: V| {
+                let radius = dot3(axis.map(f64::abs), cell.half) + 1e-9 * length3(axis);
+                let d = points.map(|p| dot3(p, axis));
+                d.iter().all(|&v| v > radius) || d.iter().all(|&v| v < -radius)
+            };
+            if WORLD.into_iter().any(separate) {
+                continue;
+            }
+            let [p, q, r] = points;
+            let edges = [sub3(q, p), sub3(r, q), sub3(p, r)];
+            if separate(cross(edges[0], edges[1])) {
+                continue;
+            }
+            if !edges
+                .into_iter()
+                .any(|e| WORLD.into_iter().any(|axis| separate(cross(e, axis))))
+            {
+                return true;
+            }
+        }
+        // A cell entirely inside a solid never intersects its surface.
+        crate::rust_host::geometry::mesh_contains(&self.triangles, cell.center, work)
+            .unwrap_or(true)
+    }
+}
+
 // Each oriented triangle spans a signed tetrahedron with the part origin.
 // Intersect those solids with each cell; negative terms remove cavities.
 pub(super) fn mesh(
@@ -255,19 +370,8 @@ pub(super) fn mesh(
     half: V,
     visit: impl FnOnce(&mut dyn FnMut(V, V, f64)),
 ) -> Option<Immersion> {
-    let data = crate::rust_host::world::local_data(w, id)?;
-    let get = |key| {
-        data.local_overrides
-            .get(key)
-            .or_else(|| data.properties.get(key))
-    };
-    get("__MeshCovariance")?.as_array()?;
-    let geo = get("CollisionGeometry")?;
-    if geo["local_scaled"] != true {
-        return None;
-    }
-    let vertices = geo["vertices"].as_array()?;
-    let triangles = geo["triangles"].as_array()?;
+    let surface = Surface::new(w, id, rotation, half)?;
+    let triangles = surface.triangles;
     let mut cells = Vec::new();
     // Bound work for dense meshes and large snapshot/local edit overlaps.
     let limit = 16384 / triangles.len().max(1);
@@ -281,19 +385,10 @@ pub(super) fn mesh(
     if cells.len() > limit {
         return None;
     }
-    let vertex = |index: &serde_json::Value| -> Option<V> {
-        let v = vertices.get(index.as_u64()? as usize)?;
-        let local = [v[0].as_f64()?, v[1].as_f64()?, v[2].as_f64()?];
-        Some(std::array::from_fn(|i| {
-            (0..3)
-                .map(|j| rotation[3 * i + j] * local[j] * half[j] * 2.)
-                .sum()
-        }))
-    };
     let mut total = 0.;
     let mut cut = Cut::default();
     for tri in triangles {
-        let (a, b, c) = (vertex(&tri[0])?, vertex(&tri[1])?, vertex(&tri[2])?);
+        let [a, b, c] = surface.triangle(tri)?;
         let dv = dot3(a, cross(b, c)) / 6.;
         if dv == 0. {
             continue;

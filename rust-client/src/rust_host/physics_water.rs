@@ -52,7 +52,7 @@ pub(super) fn immersion(
     let oriented = ((shape == 2 && cylinder_axis.is_none()) || matches!(shape, 3 | 4) || (shape == 1
         && rot.iter().any(|v| v.abs() > 1e-7 && v.abs() < 1.-1e-7)
         && !geometry::assembly_inertia::is_mesh(ctx, id))).then_some((pos, *rot, half, shape));
-    let mesh = (!sensor && shape == 1 && oriented.is_none() && geometry::assembly_inertia::is_mesh(ctx, id))
+    let mesh = (shape == 1 && oriented.is_none() && geometry::assembly_inertia::is_mesh(ctx, id))
         .then_some((id, pos, *rot, half));
     let mut wet = water::sample_bounds(ctx, terrain, bounds.min, bounds.max, sensor,
         sphere.then_some((pos, half[0])), cylinder_axis, oriented, mesh);

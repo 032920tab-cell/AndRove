@@ -165,6 +165,8 @@ pub(crate) fn sample_bounds(
         // Keep box moments intact for the analytic plane cuts. Separately
         // reject water confined to empty corners of the bounding cube.
         let mut intersects = sphere.is_none();
+        let mesh_probe = std::cell::OnceCell::new();
+        let mut probe_work = 0;
         let mut add = |a: [f64; 3], b: [f64; 3], sign: f64| {
             let x0 = min[0].max(a[0]);
             let x1 = max[0].min(b[0]);
@@ -183,6 +185,14 @@ pub(crate) fn sample_bounds(
                 let mut touches = true;
                 if let Some(body) = oriented.filter(|_| sensor) {
                     touches = body.touches(a, b);
+                }
+                if let Some((part, center, rotation, half)) = mesh.filter(|_| sensor) {
+                    let probe = mesh_probe.get_or_init(|| {
+                        box_cut::MeshProbe::new(&w, part, center, rotation, half, cost)
+                    });
+                    if let Some(probe) = probe {
+                        touches = probe.touches(a, b, &mut probe_work);
+                    }
                 }
                 if let Some(axis) = cylinder_axis.filter(|_| sensor) {
                     let radial_distance = |i: usize| {
