@@ -3392,6 +3392,7 @@ fn run_simulation(
     let substeps = substep_count(dt);
     let h = dt / (substeps as f64);
     let mut substep_contacts = BTreeSet::<(String, String)>::new();
+    let mut visits = SensorVisits::default();
     let mut blocks = ContactBlocks::default();
     blocks.summaries = summaries::Frame::new(lua, ctx, world_root_id);
     let mut contact_order = Vec::new();
@@ -3406,6 +3407,7 @@ fn run_simulation(
     let touch_groups = if no_collide.filter_touches { None } else { no_collide.groups.as_ref() };
     let moving_sensor = touch_groups.is_some() || assemblies.iter().any(SimulatedAssembly::has_sensor);
     let trace = moving_sensor || colliders.has_triggers() || !passive.is_empty();
+    let track_visits = trace && substeps > 1 && signals::may_observe_touches(lua);
     for substep in 0..substeps {
         if let Some(frame) = blocks.summaries.as_deref_mut() {
             frame.time = start_time + (substep + 1) as f64 * h;
@@ -3506,9 +3508,13 @@ fn run_simulation(
         if has_positions {
             position::observe(&assemblies);
         }
+        let swept = if track_visits { &mut visits.current } else { &mut substep_contacts };
         swept_trigger_contacts(
-            ctx, &assemblies, colliders, &passive, &mut substep_contacts, &mut blocks, h, moving_sensor, touch_groups,
+            ctx, &assemblies, colliders, &passive, swept, &mut blocks, h, moving_sensor, touch_groups,
         );
+        if track_visits {
+            visits.finish(substep, &mut substep_contacts);
+        }
     }
 
     if !explicit_call && !full_gravity && mech_constraints.is_empty() {
@@ -3731,6 +3737,7 @@ fn run_simulation(
         &assemblies,
         &touch_candidates,
         &substep_contacts,
+        &visits,
         &no_collide,
         root_set,
         &mut blocks,
@@ -5612,6 +5619,34 @@ fn resting_terrain_contact(
         )
 }
 
+type TouchPair = (String, String);
+
+// A swept hit spanning adjacent substeps is one visit. A later sweep
+// after a gap closes and reopens the pair, even if both visits are over
+// by the time final contacts are published.
+#[derive(Default)]
+struct SensorVisits {
+    current: BTreeSet<TouchPair>,
+    last: HashMap<TouchPair, usize>,
+    repeated: Vec<TouchPair>,
+}
+
+impl SensorVisits {
+    fn finish(&mut self, step: usize, contacts: &mut BTreeSet<TouchPair>) {
+        for pair in std::mem::take(&mut self.current) {
+            if let Some(last) = self.last.get_mut(&pair) {
+                if step > *last + 1 && self.repeated.len() < MAX_ACTIVE_TOUCHES {
+                    self.repeated.push(pair);
+                }
+                *last = step;
+            } else if contacts.len() < MAX_ACTIVE_TOUCHES {
+                contacts.insert(pair.clone());
+                self.last.insert(pair, step);
+            }
+        }
+    }
+}
+
 fn process_touch_events(
     lua: &Lua,
     ctx: &world::WorldRef,
@@ -5622,6 +5657,7 @@ fn process_touch_events(
     assemblies: &[SimulatedAssembly],
     candidates: &[TouchCandidate],
     substep_contacts: &BTreeSet<(String, String)>,
+    visits: &SensorVisits,
     filter: &CollisionFilter,
     root_set: &RootSet,
     blocks: &mut ContactBlocks,
@@ -5743,6 +5779,12 @@ fn process_touch_events(
 
     for (a, b) in began {
         fire_pair_touch(lua, ctx, &a, &b, "Touched")?;
+    }
+    for pair @ (a, b) in &visits.repeated {
+        if substep_contacts.contains(pair) && !suppress(a,b) {
+            fire_pair_touch(lua, ctx, a, b, "TouchEnded")?;
+            fire_pair_touch(lua, ctx, a, b, "Touched")?;
+        }
     }
     for (a, b) in ended {
         fire_pair_touch(lua, ctx, &a, &b, "TouchEnded")?;
@@ -12166,6 +12208,42 @@ mod tests {
                 assert(table.concat(list,",")=="moving,wall",i..": "..table.concat(list,","))
             end
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn sensor_reentry_after_a_clear_substep_emits_both_visits() {
+        let (lua, ctx, sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local function part(x)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one*.5
+                p.Position=Vector3.new(x,40,0)
+                p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                return p
+            end
+            local box,gate,wall=part(0),part(2),part(6.5)
+            local region=part(3)
+            region.Anchored,region.CanCollide=true,false
+            region.Size=Vector3.new(10,2,2)
+            continuous={}
+            region.Touched:Connect(function(p) if p==box then table.insert(continuous,"in") end end)
+            region.TouchEnded:Connect(function(p) if p==box then table.insert(continuous,"out") end end)
+            wall.Anchored=true
+            gate.Anchored=true
+            gate.CanCollide=false
+            events={}
+            gate.Touched:Connect(function(p) if p==box then table.insert(events,"in") end end)
+            gate.TouchEnded:Connect(function(p) if p==box then table.insert(events,"out") end end)
+            box.AssemblyLinearVelocity=Vector3.xAxis*60
+            workspace:StepPhysics(.2,{box})
+            for _,other in gate:GetTouchingParts() do assert(other~=box) end
+            assert(table.find(region:GetTouchingParts(),box))
+            box.AssemblyLinearVelocity=Vector3.zero
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,1,1./60.);
+        lua.load("assert(table.concat(events,',')=='in,out,in,out',table.concat(events,','))").exec().unwrap();
+        lua.load("assert(table.concat(continuous,',')=='in',table.concat(continuous,','))").exec().unwrap();
     }
 
     #[test]
