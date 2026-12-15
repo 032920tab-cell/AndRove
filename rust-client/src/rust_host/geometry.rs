@@ -6070,20 +6070,6 @@ pub(crate) mod terrain_voxels {
             Ok(())
         }
 
-        fn fill_voxel(&mut self, cell: [i32; 3], material: i32, occupancy: u8) -> mlua::Result<()> {
-            if material == MATERIAL_AIR {
-                return self.set_voxel(cell, MATERIAL_AIR, 0);
-            }
-            if occupancy == 0 {
-                return Ok(());
-            }
-            let merged = self
-                .cells
-                .get(&cell)
-                .map_or(occupancy, |old| old.occupancy.max(occupancy));
-            self.set_voxel(cell, material, merged)
-        }
-
         fn refresh_bounds_if_dirty(&mut self) {
             if !self.bounds_dirty {
                 return;
@@ -7093,28 +7079,94 @@ pub(crate) mod terrain_voxels {
 
     const SUB_OFFSETS: [f64; 4] = [0.5, 1.5, 2.5, 3.5];
 
+    #[derive(Clone, Copy)]
+    enum Coverage {
+        Full,
+        Slab { bottom: f64, top: f64, area: f64 },
+        Samples([u8; 4]),
+    }
+
+    impl Coverage {
+        // Fraction of the voxel covered between two heights in cell-local studs.
+        fn between(self, lo: f64, hi: f64) -> f64 {
+            let overlap = |a: f64, b: f64| (hi.min(b) - lo.max(a)).max(0.);
+            match self {
+                Self::Full => (hi-lo)/CELL_SIZE,
+                Self::Slab {bottom,top,area} => overlap(bottom,top)*area/64.,
+                Self::Samples(rows) => rows.into_iter().enumerate()
+                    .map(|(i,n)| overlap(i as f64,i as f64+1.)*f64::from(n)/64.).sum(),
+            }
+        }
+
+        fn paint(self, old: Voxel, mat: i32, occ: u8) -> Voxel {
+            let solid = old.solid_height();
+            let liquid = water::layer(old).map_or(0., |(a,b)| b-a);
+            let retain = |lo,hi| ((hi-lo)/CELL_SIZE-self.between(lo,hi)).max(0.);
+            let mut s = retain(0.,solid);
+            let mut l = retain(solid,solid+liquid);
+            // Round once, after combining the retained and painted volumes.
+            let covered = self.between(0.,CELL_SIZE);
+            let added = if covered>0. {covered} else {f64::from(occ)/255.};
+            let mut result = old;
+            if mat == MATERIAL_WATER {
+                l += added;
+            } else if mat != MATERIAL_AIR {
+                s += added;
+                result.material = mat;
+                result.custom_slot = 0;
+            }
+            let s = (s*255.).round() as u8;
+            let l = (l*255.).round() as u8;
+            if s == 0 {
+                return Voxel::new(if l==0 { MATERIAL_AIR } else { MATERIAL_WATER },l);
+            }
+            result.occupancy=s;
+            result.liquid=l.min(255-s);
+            result
+        }
+    }
+
     // Shape scans visit each cell once. When the bounding box might exceed
     // capacity, count only actual insertions before changing any cell or
     // cutting the received grid. A second scan avoids a full edit buffer.
     fn fill_checked(
         ctx: &WorldRef, id: &str, mat: i32, lo: [i32;3], hi: [i32;3],
-        visit: impl Fn(&mut dyn FnMut([i32;3],u8) -> mlua::Result<()>) -> mlua::Result<()>,
+        visit: impl Fn(&mut dyn FnMut([i32;3],u8,Coverage) -> mlua::Result<()>) -> mlua::Result<()>,
     ) -> mlua::Result<()> {
-        if mat != MATERIAL_AIR {
+        // Partial air cuts can turn a received cell into a sparse remainder.
+        if mat != MATERIAL_AIR || snapshot::Snapshot::read(&ctx.borrow(),id).is_some() {
             let volume = (0..3).map(|i| (hi[i]-lo[i]+1) as usize).product::<usize>();
             with_grid(ctx,id,|grid| {
                 let mut free = MAX_TERRAIN_CELLS - grid.map_or(0,TerrainGrid::len);
                 if volume <= free {return Ok(())}
-                visit(&mut |cell,occ| {
-                    if occ != 0 && !grid.is_some_and(|g|g.cells.contains_key(&cell)) {
-                        free = free.checked_sub(1).ok_or_else(||err("Terrain sparse voxel cell limit (65536) exceeded"))?;
+                let w = ctx.borrow();
+                let source = snapshot::Snapshot::read(&w,id);
+                visit(&mut |cell,occ,coverage| {
+                    if grid.is_some_and(|g|g.cells.contains_key(&cell)) {return Ok(())}
+                    if occ == 255 {
+                        if mat == MATERIAL_AIR {return Ok(())}
+                    } else {
+                        let old = snapshot::lookup(None,source.as_ref(),cell)
+                            .unwrap_or_else(||Voxel::new(MATERIAL_AIR,0));
+                        let next = coverage.paint(old,mat,occ);
+                        if next==old || next.occupancy==0 {return Ok(())}
                     }
+                    free = free.checked_sub(1).ok_or_else(||err("Terrain sparse voxel cell limit (65536) exceeded"))?;
                     Ok(())
                 })
             })?;
         }
         mutate_grid(ctx,id,mat != MATERIAL_AIR,|grid| {
-            visit(&mut |cell,occ|grid.fill_voxel(cell,mat,occ))
+            let w = ctx.borrow();
+            let source = snapshot::Snapshot::read(&w,id);
+            visit(&mut |cell,occ,coverage| {
+                if occ==255 {return grid.set_voxel(cell,mat,if mat==MATERIAL_AIR {0} else {255})}
+                let old = snapshot::lookup(Some(grid),source.as_ref(),cell)
+                    .unwrap_or_else(||Voxel::new(MATERIAL_AIR,0));
+                let next = coverage.paint(old,mat,occ);
+                if next==old {return Ok(())}
+                grid.set_cell(cell,next)
+            })
         })?;
         Ok(())
     }
@@ -7188,11 +7240,14 @@ pub(crate) mod terrain_voxels {
                     let y0 = cy as f64 * CELL_SIZE;
                     for cz in lo[2]..=hi[2] {
                         let z0 = cz as f64 * CELL_SIZE;
+                        let mut rows=[0u8;4];
+                        let coverage;
                         let occ = if is_id {
                             let ox = (world_max[0].min(x0 + CELL_SIZE) - world_min[0].max(x0)).max(0.0);
                             let oy = (world_max[1].min(y0 + CELL_SIZE) - world_min[1].max(y0)).max(0.0);
                             let oz = (world_max[2].min(z0 + CELL_SIZE) - world_min[2].max(z0)).max(0.0);
                             let frac = (ox * oy * oz) / 64.0;
+                            coverage=Coverage::Slab{bottom:world_min[1]-y0,top:world_max[1]-y0,area:ox*oz};
                             if frac <= 1e-9 {
                                 continue;
                             }
@@ -7224,10 +7279,12 @@ pub(crate) mod terrain_voxels {
                                             && loc[2].abs() <= half[2] + 1e-9
                                         {
                                             hits += 1;
+                                            rows[sy as usize]+=1;
                                         }
                                     }
                                 }
                             }
+                            coverage=Coverage::Samples(rows);
                             if hits == 0 {
                                 let approx = (size[0].min(CELL_SIZE)
                                     * size[1].min(CELL_SIZE)
@@ -7238,7 +7295,7 @@ pub(crate) mod terrain_voxels {
                                 ((hits as f64 / 64.0) * 255.0).round().clamp(1.0, 255.0) as u8
                             }
                         };
-                        emit([cx, cy, cz], occ)?;
+                        emit([cx, cy, cz], occ,coverage)?;
                     }
                 }
             }
@@ -7290,6 +7347,7 @@ pub(crate) mod terrain_voxels {
                             continue;
                         }
                         let dz_max = (center[2] - z0).abs().max((center[2] - z1).abs()).powi(2);
+                        let mut rows=[0u8;4];
                         let occ = if dx_max + dy_max + dz_max <= r_sq {
                             255
                         } else {
@@ -7302,6 +7360,7 @@ pub(crate) mod terrain_voxels {
                                         let dzs = (z0 + sz - center[2]).powi(2);
                                         if dxs + dys + dzs <= r_sq {
                                             hits += 1;
+                                            rows[sy as usize]+=1;
                                         }
                                     }
                                 }
@@ -7313,7 +7372,7 @@ pub(crate) mod terrain_voxels {
                                 ((hits as f64 / 64.0) * 255.0).round().clamp(1.0, 255.0) as u8
                             }
                         };
-                        emit([cx, cy, cz], occ)?;
+                        emit([cx, cy, cz], occ,Coverage::Samples(rows))?;
                     }
                 }
             }
@@ -7380,6 +7439,7 @@ pub(crate) mod terrain_voxels {
                             }
                         }
                         let mut hits = 0u32;
+                        let mut rows=[0u8;4];
                         for sx in SUB_OFFSETS {
                             for sy in SUB_OFFSETS {
                                 for sz in SUB_OFFSETS {
@@ -7393,13 +7453,14 @@ pub(crate) mod terrain_voxels {
                                         && loc[0] * loc[0] + loc[2] * loc[2] <= r_sq + 1e-9
                                     {
                                         hits += 1;
+                                        rows[sy as usize]+=1;
                                     }
                                 }
                             }
                         }
                         if hits > 0 {
                             let occ = ((hits as f64 / 64.0) * 255.0).round().clamp(1.0, 255.0) as u8;
-                            emit([cx, cy, cz], occ)?;
+                            emit([cx, cy, cz], occ,Coverage::Samples(rows))?;
                         }
                     }
                 }
@@ -7464,6 +7525,7 @@ pub(crate) mod terrain_voxels {
                             }
                         }
                         let mut hits = 0u32;
+                        let mut rows=[0u8;4];
                         for sx in SUB_OFFSETS {
                             for sy in SUB_OFFSETS {
                                 for sz in SUB_OFFSETS {
@@ -7479,13 +7541,14 @@ pub(crate) mod terrain_voxels {
                                         && loc[1] * half[2] - loc[2] * half[1] <= 1e-9
                                     {
                                         hits += 1;
+                                        rows[sy as usize]+=1;
                                     }
                                 }
                             }
                         }
                         if hits > 0 {
                             let occ = ((hits as f64 / 64.0) * 255.0).round().clamp(1.0, 255.0) as u8;
-                            emit([cx, cy, cz], occ)?;
+                            emit([cx, cy, cz], occ,Coverage::Samples(rows))?;
                         }
                     }
                 }
@@ -7568,7 +7631,7 @@ pub(crate) mod terrain_voxels {
                             c_min[1] + iy as i32,
                             c_min[2] + iz as i32,
                         ];
-                        emit(cell, 255)?;
+                        emit(cell, 255,Coverage::Full)?;
                     }
                 }
             }

@@ -1450,6 +1450,44 @@ fn terrain_material_slots_colors_and_variants_use_the_current_world() -> mlua::R
 }
 
 #[test]
+fn terrain_partial_shapes_keep_uncovered_layers_from_host_and_local_edits() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[-4,0,0],"cell_size":[4,2,4],
+            "dimensions":[2,2,1],"occupancy":[true,true,true,true],
+            "materials":[896,2048,896,2048]
+        }}
+    })]);
+    lua.load(r#"
+        local t,m,v=workspace.Terrain,Enum.Material,Vector3.new
+        local function check(x,material,s,l)
+            local r=Region3.new(v(x,0,0),v(x+4,4,4))
+            local c=t:ReadVoxelChannels(r,4,{"SolidMaterial","SolidOccupancy","LiquidOccupancy"})
+            local solid,water=c.SolidOccupancy[1][1][1],c.LiquidOccupancy[1][1][1]
+            assert(c.SolidMaterial[1][1][1]==material,tostring(c.SolidMaterial[1][1][1]))
+            assert(math.abs(solid-s)<.006 and math.abs(water-l)<.006,solid.."/"..water)
+        end
+        t:FillBlock(CFrame.new(-2,3.5,2),v(4,1,4),m.Air)
+        check(-4,m.Rock,.5,.25)
+        t:FillBlock(CFrame.new(2,1,2),v(4,2,4),m.Sand)
+        check(0,m.Sand,.5,.5)
+        t:FillBlock(CFrame.new(-2,3,2),v(4,2,4),m.Water)
+        check(-4,m.Rock,.5,.5)
+        -- The four-by-four sample centers fit inside this radius without
+        -- touching any sample of the neighboring cell.
+        t:FillCylinder(CFrame.new(-2,3,2),2,2.2,m.Air)
+        check(-4,m.Rock,.5,0)
+        t:FillBall(v(2,3,2),1,m.Air)
+        check(0,m.Sand,.5,.375)
+        t:FillWedge(CFrame.new(2,3,2),v(4,2,4),m.Water)
+        -- The lower row of the wedge covers 3/4 of its layer; the
+        -- upper row adds water to 1/4 of the remaining half-stud gap.
+        check(0,m.Sand,.5,.40625)
+    "#).exec()
+}
+
+#[test]
 fn terrain_snapshot_reads_resample_mixed_cells_and_preserve_unwritten_channels() -> mlua::Result<()> {
     let (lua, _world) = spatial_test_world(vec![json!({
         "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
@@ -1619,6 +1657,10 @@ fn terrain_failed_fill_keeps_received_water_and_uses_only_real_air_slots() -> ml
         t:ReplaceMaterial(r,4,m.Air,m.Sand)
         local after=t:ReadVoxels(r,4)
         assert(after[1][1][1]==m.Water and after[2][1][1]==m.Sand,"water counted as air")
+        -- Repainting a fraction of the existing water needs no sparse slot.
+        t:FillBlock(CFrame.new(258,1,2),v(4,2,4),m.Water)
+        assert(not pcall(function() t:FillBlock(CFrame.new(258,1,2),v(4,2,4),m.Air) end))
+        assert(t:ReadVoxels(r,4)[1][1][1]==m.Water)
     "#).exec()
 }
 
