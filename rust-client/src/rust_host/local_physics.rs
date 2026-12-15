@@ -4860,8 +4860,8 @@ fn axis_response(
     if body.humanoid_id.is_some() || speed == 0. { return false; }
     if axis == 1 && speed < 0. && body.ang_vel == [0.; 3]
         && (body.compound()
-            || ((body.lin_vel != [0.; 3] || !hit.ties.is_empty()) && body.shape == 1
-            && hit.first.area < 4. * body.half_size[0] * body.half_size[2]))
+            || (body.shape == 1 && (!hit.ties.is_empty() || body.lin_vel != [0.; 3])
+                && hit.first.area < 4. * body.half_size[0] * body.half_size[2]))
         && round::box_support(ctx, body, colliders, surfaces, -speed,
             std::iter::once(&hit.first).chain(&hit.ties).map(|p| (p.member, p.index, p.area)))
     {
@@ -4909,11 +4909,15 @@ fn axis_response(
         let normal_delta = approach + rebound;
         if uniform && axis == 1 && speed < 0. && rebound == 0.
             && body.lin_vel == [0.; 3] && body.ang_vel == [0.; 3]
-            && surface == [0.; 3] && motion.angular == [0.; 3]
             && !body.horizontal_drive && body.shape == 1 && col.shape == 1
             && !body.compound() && body.rot == IDENTITY_ROT && body.local_mesh.is_none()
-            && patch.area > 0.
-            && round::ledge_tip(body, &hit, colliders, normal_delta, mu)
+            && patch.area > 0. && patch.area < 4. * body.half_size[0] * body.half_size[2]
+            && (if surface == [0.; 3] && motion.angular == [0.; 3] {
+                round::ledge_tip(body, &hit, colliders, normal_delta, mu)
+            } else {
+                hit.ties.is_empty() && round::box_support(ctx, body, colliders, surfaces,
+                    -speed, std::iter::once((patch.member, patch.index, patch.area)))
+            })
         {
             // The pivot is stationary vertically even though the center
             // descends. Recasting that descent would cancel the rotation.

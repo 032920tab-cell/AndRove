@@ -105,6 +105,67 @@ fn welded_load_tips_about_the_support_independent_of_root() {
 }
 
 #[test]
+fn split_belts_yaw_an_overhanging_box_while_it_tips() {
+    run(r#"
+        workspace.Gravity=120
+        local props=PhysicalProperties.new(1,.2,0)
+        for _,sign in {-1,1} do
+            local a,b=body(0),body(0)
+            a.Anchored,b.Anchored=true,true
+            a.CanCollide,b.CanCollide=true,true
+            a.Position,b.Position=v(-1.5,48,1.5),v(-1.5,48,-1.5)
+            a.CustomPhysicalProperties,b.CustomPhysicalProperties=props,props
+            a.AssemblyLinearVelocity=v(8*sign,0,0)
+            b.AssemblyLinearVelocity=v(-8*sign,0,0)
+            local box=body(0)
+            box.CanCollide=true
+            box.CustomPhysicalProperties=props
+            workspace:StepPhysics(1/60,{box})
+            local w=box.AssemblyAngularVelocity
+            local u=box.AssemblyLinearVelocity
+            assert(sign*w.Y>.1 and w.Z<-.1,"split belt spin "..tostring(w))
+            assert(math.abs(w.X)<.001 and math.abs(u.Y-.5*w.Z)<.001,"pivot")
+            assert(math.abs(w.Z*2/3-(u.X-.5*(2+u.Y)))<.001,"load balance")
+            box:Destroy()
+            a:Destroy()
+            b:Destroy()
+        end
+    "#);
+}
+
+#[test]
+fn overhanging_belt_uses_relative_velocity_at_the_pivot() {
+    run(r#"
+        workspace.Gravity=120
+        local floor=body(0)
+        floor.Anchored,floor.CanCollide=true,true
+        floor.Size=v(10,2,10)
+        local props=PhysicalProperties.new(1,.2,0)
+        floor.CustomPhysicalProperties=props
+        for _,angle in {0,.43} do
+            local rot=CFrame.Angles(0,angle,0)
+            floor.CFrame=rot*CFrame.new(-5.5,48,0)
+            for _,speed in {-5,5} do
+                floor.AssemblyLinearVelocity=rot*v(speed,0,0)
+                local box=body(0)
+                box.CFrame=rot*CFrame.new(0,50,0)
+                box.CanCollide=true
+                box.CustomPhysicalProperties=props
+                workspace:StepPhysics(1/60,{box})
+                -- N=2-.5*w, (2/3)*w=.5*N-beltImpulse.
+                local traction=math.sign(speed)*.2
+                local rate=(.5-traction)*2/(2/3+.5*(.5-traction))
+                local push=traction*(2-.5*rate)
+                near(box.AssemblyAngularVelocity,rot*v(0,0,-rate),"belt pivot")
+                near(box.AssemblyLinearVelocity,rot*v(push,-.5*rate,0),"belt push")
+                assert(math.abs(rot:VectorToObjectSpace(box.Position).X-push/60)<.001,"belt travel")
+                box:Destroy()
+            end
+        end
+    "#);
+}
+
+#[test]
 fn mixed_ledge_contacts_keep_friction_on_the_loaded_pad() {
     run(r#"
         workspace.Gravity=120

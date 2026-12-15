@@ -1600,9 +1600,8 @@ pub(super) fn advance(
                 spin::waypoint(body, end - remaining);
             }
         }
-        let sliding = body.lin_vel[0] != 0. || body.lin_vel[2] != 0.;
         if vertical_box_support(ctx, body, colliders, surfaces, (struck, index, face), &ties) {
-            if sliding {
+            if body.lin_vel[0] != 0. || body.lin_vel[2] != 0. {
                 // As in the axis solver, sweep the remaining horizontal
                 // travel now and integrate the new tilt on the next step.
                 // A straight downward recast would hit the same support.
@@ -1718,7 +1717,7 @@ pub(super) fn box_support(
     // Keep the common uniform case allocation-free beyond the footprint.
     // A material seam may lie inside a straight hull edge, so the hull
     // alone cannot tell us where tangential impulses are allowed.
-    let mut contacts: Vec<([f64; 3], f64)> = Vec::new();
+    let mut contacts: Vec<([f64; 3], f64, [f64; 3])> = Vec::new();
     let mut height: f64 = 0.;
     for (member, index, area) in patches {
         let floor = colliders.get(index);
@@ -1729,7 +1728,9 @@ pub(super) fn box_support(
         let h = body.center()[1] - tile.position[1] - world_extents(&tile.rotation, scale3(tile.size, 0.5))[1];
         if h <= 0. || (height > 0. && (h - height).abs() > 1e-6) { return false; }
         let motion = summaries::Motion::fixed(ctx, floor);
-        if motion.angular != [0.; 3] || motion.at(tile.position) != [0.; 3] { return false; }
+        let belt = motion.at(tile.position);
+        if motion.angular[0] != 0. || motion.angular[2] != 0. || belt[1] != 0. { return false; }
+        let moving = belt != [0.; 3] || motion.angular[1] != 0.;
         let props = if body.compound() {
             read_surface_props(ctx, &body.members[member].id)
         } else {
@@ -1738,16 +1739,17 @@ pub(super) fn box_support(
         let (mu, bounce) = combine_surface_props(props, floor.surface(surfaces));
         if contact_restitution(load, bounce) != 0. { return false; }
         if let Some(previous) = friction {
-            if previous != mu && contacts.is_empty() {
-                contacts.extend(points.iter().map(|&p| (p, previous)));
+            if (previous != mu || moving) && contacts.is_empty() {
+                contacts.extend(points.iter().map(|&p| (p, previous, [0.; 3])));
             }
         }
         friction = Some(mu);
         height = h;
         let start = points.len();
         if !box_contact::floor_points(body, &piece, &tile, &mut points) { return false; }
-        if !contacts.is_empty() {
-            contacts.extend(points[start..].iter().map(|&p| (p, mu)));
+        if moving || !contacts.is_empty() {
+            let origin = sub3(body.center(), [0., h, 0.]);
+            contacts.extend(points[start..].iter().map(|&p| (p, mu, motion.at(add3(origin, p)))));
         }
     }
     let boundary = convex_boundary(points);
@@ -1756,14 +1758,15 @@ pub(super) fn box_support(
     // With the center supported there is no tangential impulse, even
     // if the feet have different friction coefficients, unless sliding.
     if boundary.windows(2).all(|pair| cross3(pair[0], pair[1])[1] <= 0.) {
-        if travel != [0.; 3] { return false; }
+        if travel != [0.; 3] || contacts.iter().any(|c| c.2 != [0.; 3]) { return false; }
         body.lin_vel[1] = 0.;
         return true;
     }
     if !contacts.is_empty() {
         // Use geometric order, independent of the scene's insertion order.
-        contacts.sort_unstable_by(|(a, ma), (b, mb)| {
+        contacts.sort_unstable_by(|(a, ma, va), (b, mb, vb)| {
             a[0].total_cmp(&b[0]).then(a[2].total_cmp(&b[2])).then(ma.total_cmp(mb))
+                .then(va[0].total_cmp(&vb[0])).then(va[2].total_cmp(&vb[2]))
         });
         contacts.dedup();
         body.ensure_inertia(ctx);
@@ -1775,7 +1778,7 @@ pub(super) fn box_support(
             return true;
         }
         body.ensure_inertia(ctx);
-        return vertex_ledge(body, boundary[1..].iter().map(|&p| (p, mu)), travel, height, load);
+        return vertex_ledge(body, boundary[1..].iter().map(|&p| (p, mu, [0.; 3])), travel, height, load);
     }
     body.ensure_inertia(ctx);
     solve_ledge(body, [0.; 3], Some(&boundary), load, mu, height)
@@ -1785,12 +1788,13 @@ pub(super) fn box_support(
 // normal and tangential impulses together at the support vertices.
 // Accumulate each impulse so a corner can unload as another takes over.
 fn vertex_ledge(
-    body: &mut SimulatedAssembly, contacts: impl ExactSizeIterator<Item = ([f64; 3], f64)>,
+    body: &mut SimulatedAssembly, contacts: impl ExactSizeIterator<Item = ([f64; 3], f64, [f64; 3])>,
     travel: [f64; 3], h: f64, load: f64,
 ) -> bool {
     if body.inertia.is_none() { return false; }
     struct Vertex {
         mu: f64,
+        surface: [f64; 3],
         arm: [f64; 3],
         spin: [[f64; 3]; 3],
         normal_gain: f64,
@@ -1798,7 +1802,7 @@ fn vertex_ledge(
         impulse: [f64; 3],
     }
     let mut vertices = Vec::with_capacity(contacts.len());
-    for ([x, _, z], mu) in contacts {
+    for ([x, _, z], mu, surface) in contacts {
         let arm = [x, -h, z];
         // Map unit velocity changes at the center to angular changes
         // once per vertex, outside the contact iterations.
@@ -1809,7 +1813,7 @@ fn vertex_ledge(
         // A shared tangent step preserves the direction of sliding
         // friction when projecting onto the circular Coulomb limit.
         let tangent_gain = 1. / (1. + response[0][0].max(response[2][2]) + response[0][2].abs());
-        vertices.push(Vertex { mu, arm, spin, normal_gain, tangent_gain, impulse: [0.; 3] });
+        vertices.push(Vertex { mu, surface, arm, spin, normal_gain, tangent_gain, impulse: [0.; 3] });
     }
     let mut linear = [travel[0], -load, travel[2]];
     let mut angular = [0.; 3];
@@ -1817,7 +1821,7 @@ fn vertex_ledge(
         let mut largest = 0_f64;
         for v in &mut vertices {
             let old = v.impulse;
-            let velocity = add3(linear, cross3(angular, v.arm));
+            let velocity = sub3(add3(linear, cross3(angular, v.arm)), v.surface);
             let normal = (old[1] - velocity[1] * v.normal_gain).max(0.);
             let tangent = [
                 old[0] - velocity[0] * v.tangent_gain, 0.,
