@@ -3777,7 +3777,7 @@ fn run_simulation(
         let (mover_loads, joint_loads) = readings.split_at_mut(first_joint);
         let joint_loads = if substep + 1 == substeps { joint_loads } else { &mut [] };
         for (index, mc) in mech_constraints.iter().enumerate() {
-            if !matches!(mc.kind, ConstraintKind::Animation(_)) {
+            if !matches!(mc.kind, ConstraintKind::Animation(_) | ConstraintKind::Rope { .. }) {
                 loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
                     |b| apply_constraint_actuators(mc, b, h));
             }
@@ -3820,14 +3820,17 @@ fn run_simulation(
         if has_drives {
             velocity::solve(&mut assemblies, h, mover_loads);
         }
-        // Include gravity and other external forces in the fixed pivot solve.
+        // Include gravity and other external forces in the pivot and winch
+        // solves so a motor holding its target can react in this substep.
         for (index, mc) in mech_constraints.iter().enumerate() {
             let fixed_cylinder = matches!(mc.kind, ConstraintKind::Prismatic { spin: Some(_), .. })
                 && (mc.ep0.body().is_none() || mc.ep1.body().is_none());
-            if fixed_cylinder || matches!(mc.kind, ConstraintKind::Animation(_) | ConstraintKind::Hinge(_)) {
+            if fixed_cylinder || matches!(mc.kind, ConstraintKind::Animation(_) | ConstraintKind::Hinge(_)
+                | ConstraintKind::Rope { winch: Some(_), .. }) {
                 loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
                     |b| match &mc.kind {
                         ConstraintKind::Animation(drive) => drive.apply(mc, b, h),
+                        ConstraintKind::Rope { winch: Some(motor), .. } => motor.apply(mc, b, h),
                         ConstraintKind::Hinge(spin) => spin.fixed_drive(mc, b, h, None),
                         ConstraintKind::Prismatic { spin: Some(spin), limits_enabled,
                             lower_limit, upper_limit, .. } => {
@@ -5077,12 +5080,6 @@ fn apply_constraint_actuators(
     }
     if let ConstraintKind::Line(line) = mc.kind {
         line.apply(mc, assemblies, h);
-        return;
-    }
-    if let ConstraintKind::Rope { winch, .. } = mc.kind {
-        if let Some(motor) = winch {
-            motor.apply(mc, assemblies, h);
-        }
         return;
     }
     let (p0, r0, v0, _, inv_m0, _) = eval_endpoint(&mc.ep0, assemblies);

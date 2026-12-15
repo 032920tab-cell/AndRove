@@ -3121,6 +3121,70 @@ fn stiff_spring_converges_without_unbounded_force_or_speed() {
 }
 
 #[test]
+fn rope_winch_holds_gravity_and_respects_force_at_an_offset() {
+    run(r#"
+        workspace.Gravity=60
+        p.Anchored=true
+        local q,b=body(0)
+        local rope=Instance.new("RopeConstraint",workspace)
+        rope.Length,rope.WinchTarget,rope.WinchSpeed=15,10,6
+        rope.WinchEnabled=true
+        for _,reverse in {false,true} do
+            rope.Attachment0,rope.Attachment1=if reverse then b else a,if reverse then a else b
+            local side=if reverse then 0 else 1
+            q.CFrame=p.CFrame*CFrame.new(0,-10,0)
+            b.Position=Vector3.zero
+            q.AssemblyLinearVelocity,q.AssemblyAngularVelocity=Vector3.zero,Vector3.zero
+            rope.WinchForce=480
+            workspace:StepPhysics(1/240)
+            near(q.AssemblyLinearVelocity,Vector3.zero,"hold")
+            near(rope:GetDebugAppliedForce(side),v(0,480,0),"support")
+            near(rope:GetDebugAppliedForce(1-side),v(0,-480,0),"anchor")
+            rope.WinchForce=240
+            workspace:StepPhysics(1/240)
+            near(q.AssemblyLinearVelocity,v(0,-.125,0),"limited")
+            q.CFrame=p.CFrame*CFrame.new(-2,-10,0)
+            q.AssemblyLinearVelocity=Vector3.zero
+            b.Position=v(2,0,0)
+            rope.WinchForce=480
+            workspace:StepPhysics(1/240)
+            -- The inverse mass at the attachment is 1/8 + 4/(16/3).
+            near(q.AssemblyLinearVelocity,v(0,-1.5/7,0),"offset center")
+            near(q.AssemblyAngularVelocity,v(0,0,.75/7),"offset spin")
+            near(q:GetVelocityAtPosition(b.WorldPosition),Vector3.zero,"held attachment")
+            near(rope:GetDebugAppliedTorque(side),v(0,0,960/7),"lever torque")
+        end
+    "#);
+}
+
+#[test]
+fn rope_winch_transmits_external_load_without_canceling_shared_free_fall() {
+    run(r#"
+        workspace.Gravity=60
+        local q,b=body(10)
+        q.Size=v(4,2,2)
+        local rope=Instance.new("RopeConstraint",workspace)
+        rope.Attachment0,rope.Attachment1=a,b
+        rope.Length,rope.WinchTarget,rope.WinchForce=15,10,1000
+        rope.WinchEnabled=true
+        local force=Instance.new("VectorForce",q)
+        force.Attachment0=b
+        force.RelativeTo=Enum.ActuatorRelativeTo.World
+        force.Force=v(720,0,0)
+        workspace:StepPhysics(1/240)
+        -- Shared acceleration is 720/(8+16); the winch carries 8*30.
+        near(p.AssemblyLinearVelocity,v(.125,-.25,0),"light end")
+        near(q.AssemblyLinearVelocity,p.AssemblyLinearVelocity,"heavy end")
+        near(rope:GetDebugAppliedForce(0),v(240,0,0),"pull")
+        near(rope:GetDebugAppliedForce(1),v(-240,0,0),"reaction")
+        rope.WinchEnabled=false
+        workspace:StepPhysics(1/240)
+        near(q.AssemblyLinearVelocity-p.AssemblyLinearVelocity,v(.1875,0,0),"slack")
+        near(rope:GetDebugAppliedForce(0),Vector3.zero,"no stale reading")
+    "#);
+}
+
+#[test]
 fn rope_winch_reels_both_ways_and_preserves_slack_when_off() {
     run(r#"
         local q,b = body(10)
