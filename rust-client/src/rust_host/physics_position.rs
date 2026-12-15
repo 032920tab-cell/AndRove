@@ -16,7 +16,7 @@ pub(super) struct Servo {
 #[derive(Default)]
 pub(super) struct Record {
     pub goal: Option<[f64; 3]>,
-    force: [f64; 3],
+    pub force: [f64; 3],
 }
 
 impl Servo {

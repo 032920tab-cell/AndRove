@@ -1568,6 +1568,9 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
                     && in_world_root(&w, id, &workspace_id)
             });
         st.paused_activity = !run && !(st.active_roots.is_empty() && st.active_humanoids.is_empty());
+        if !run && (!st.loads.is_empty() || !st.positions.is_empty()) {
+            pins.retire_fixed_loads(ctx, &workspace_id, &mut st);
+        }
         run
     };
     // Release shared scene/graph handles before updating either cache.
@@ -2163,6 +2166,34 @@ struct WakePins {
 }
 
 impl WakePins {
+    // A new rigid link can suppress the entire automatic pass, including
+    // the normal reset of last-step readings. Keep reactions on a fixed
+    // support when the other endpoint is still a free (sleeping) body.
+    fn retire_fixed_loads(&mut self, ctx: &world::WorldRef, root: &str, state: &mut LocalPhysicsState) {
+        let w = ctx.borrow();
+        state.loads.retain(|id, _| {
+            if !w.nodes.is_live(id) { return false; }
+            if !in_world_root(&w, id, root) { return true; }
+            let free = |pins: &mut Self, key| {
+                read_ref(ctx, id, key)
+                    .and_then(|att| resolve_attachment_part(ctx, &att))
+                    .is_some_and(|part| in_world_root(&w, &part, root) && pins.free(ctx, &part))
+            };
+            free(self, "Attachment0") || (w.nodes.class_name(id)
+                .is_some_and(|class| MECHANICAL_CONSTRAINT_CLASSES.contains(&class))
+                && free(self, "Attachment1"))
+        });
+        state.positions.retain(|id, record| {
+            if !w.nodes.is_live(id) { return false; }
+            if record.force != [0.; 3] && in_world_root(&w, id, root)
+                && w.nodes.live_parent_str(id).is_none_or(|part| !self.free(ctx, &part))
+            {
+                record.force = [0.; 3];
+            }
+            true
+        });
+    }
+
     fn free(&mut self, ctx: &world::WorldRef, id: &str) -> bool {
         if read_bool(ctx, id, "Anchored") != Some(false) {
             return false;
@@ -3910,11 +3941,23 @@ fn run_simulation(
         });
     }
 
-    if !state_rc.borrow().loads.is_empty() {
+    if !state_rc.borrow().loads.is_empty() || !state_rc.borrow().positions.is_empty() {
         let w = ctx.borrow();
         let mut state = state_rc.borrow_mut();
         state.loads.retain(|id, _| w.nodes.is_live(id));
         for (id, class) in &scan.controls {
+            if *class == "BodyPosition" {
+                if let Some(record) = state.positions.get_mut(id.as_ref()) {
+                    if filter_parts.is_none_or(|filter| w.nodes.live_parent_str(id).is_some_and(|part|
+                        filter.contains(part.as_ref()) || visited_members.contains(part.as_ref())))
+                    {
+                        // The solver republishes selected free servos. Keep
+                        // the arrival latch even if a weld pinned this one.
+                        record.force = [0.; 3];
+                    }
+                }
+                continue;
+            }
             if !state.loads.contains_key(id) {
                 continue;
             }

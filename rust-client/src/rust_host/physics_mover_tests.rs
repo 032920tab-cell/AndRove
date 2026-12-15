@@ -4388,6 +4388,61 @@ fn welded_supports_wake_free_animation_and_distance_loads_in_both_orders() {
 }
 
 #[test]
+fn idle_welds_clear_applied_loads_without_erasing_preview_or_arrival_state() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=0
+        local function rig(root)
+            local p=Instance.new("Part",root)
+            p.Position=Vector3.new(0,50,0)
+            p.CanCollide=false
+            local a=Instance.new("Attachment",p)
+            local f=Instance.new("VectorForce",p)
+            f.Attachment0=a
+            f.Force=Vector3.new(10,0,0)
+            local t=Instance.new("Torque",p)
+            t.Attachment0=a
+            t.Torque=Vector3.new(0,1,0)
+            local m=Instance.new("BodyPosition",p)
+            m.Position=p.Position
+            return p,f,t,m
+        end
+        preview=Instance.new("WorldModel",workspace)
+        q,pf,pt,pm=rig(preview)
+        preview:StepPhysics(1/60)
+        p,f,t,m=rig(workspace)
+        arrived=0
+        m.ReachedTarget:Connect(function() arrived+=1 end)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+    lua.load(r#"
+        assert(f:GetDebugAppliedForce(0).Magnitude>9 and t:GetDebugAppliedTorque(0).Magnitude>0)
+        assert(m:GetLastForce().Magnitude>0 and arrived==1)
+        previous=pm:lastForce()
+        local base=Instance.new("Part",workspace)
+        base.Anchored=true
+        weld=Instance.new("WeldConstraint",workspace)
+        weld.Part0,weld.Part1=base,p
+    "#).exec().unwrap();
+    let before = ensure_state(&lua).borrow().runs;
+    tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+    assert_eq!(ensure_state(&lua).borrow().runs, before);
+    lua.load(r#"
+        assert(f:GetDebugAppliedForce(0)==Vector3.zero,"pinned force")
+        assert(t:GetDebugAppliedTorque(0)==Vector3.zero,"pinned torque")
+        assert(m:lastForce()==Vector3.zero,"pinned servo")
+        assert(pf:GetDebugAppliedForce(0).Magnitude>9 and pt:GetDebugAppliedTorque(0).Magnitude>0)
+        assert(pm:GetLastForce()==previous)
+        weld.Enabled=false
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+    lua.load(r#"
+        assert(f:GetDebugAppliedForce(0).Magnitude>9 and t:GetDebugAppliedTorque(0).Magnitude>0)
+        assert(m:GetLastForce().Magnitude>0 and arrived==1)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn pinned_movers_and_conveyor_motion_wait_for_release_without_stepping() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"
@@ -4616,6 +4671,29 @@ fn legacy_velocity_respects_gain_mass_and_lift_budget() {
         m.MaxForce = v(1e7,0,0)
         step()
         near(p.AssemblyLinearVelocity,v(1/6,0,0))
+    "#);
+}
+
+#[test]
+fn filtered_position_readings_clear_only_selected_fixed_servos() {
+    run(r#"
+        local q=body(20)
+        local function servo(part)
+            local m=Instance.new("BodyPosition",part)
+            m.MaxForce=v(120,0,0)
+            m.Position=part.Position+v(100,0,0)
+            return m
+        end
+        local first,second=servo(p),servo(q)
+        step()
+        near(first:GetLastForce(),v(120,0,0))
+        near(second:GetLastForce(),v(120,0,0))
+        p.Anchored,q.Anchored=true,true
+        workspace:StepPhysics(1/60,{q})
+        near(first:lastForce(),v(120,0,0),"unselected")
+        near(second:lastForce(),Vector3.zero,"selected fixed servo")
+        step()
+        near(first:GetLastForce(),Vector3.zero,"unfiltered fixed servo")
     "#);
 }
 
