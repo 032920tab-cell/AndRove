@@ -35,6 +35,40 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn authored_plastic_and_small_weights_match_reported_material_properties() {
+    run(r#"
+        local wall = body(2)
+        p.CanCollide,wall.CanCollide = true,true
+        wall.Anchored = true
+        wall.CustomPhysicalProperties = nil
+        wall.Material = Enum.Material.Plastic
+        local function impact()
+            local a,b = p.CurrentPhysicalProperties,wall.CurrentPhysicalProperties
+            local e = (a.Elasticity*a.ElasticityWeight+b.Elasticity*b.ElasticityWeight)
+                /(a.ElasticityWeight+b.ElasticityWeight)
+            local f = (a.Friction*a.FrictionWeight+b.Friction*b.FrictionWeight)
+                /(a.FrictionWeight+b.FrictionWeight)
+            p.CFrame = CFrame.new(0,50,0)
+            p.AssemblyAngularVelocity = Vector3.zero
+            -- Keep sliding even after the mesh contact converts some slip to spin.
+            p.AssemblyLinearVelocity = v(10,0,20)
+            step()
+            near(p.AssemblyLinearVelocity,v(-10*e,0,20-10*(1+e)*f),"weighted collision")
+        end
+        p.CustomPhysicalProperties = PhysicalProperties.new(1,.4,.1,3,1)
+        impact()
+        local baked = game:GetService("GeometryService"):BakeToMeshAsync(wall)
+        wall.Parent = nil
+        wall = baked
+        wall.Parent = workspace
+        impact()
+        wall.CustomPhysicalProperties = PhysicalProperties.new(1,.3,.5,1e-8,3e-8)
+        p.CustomPhysicalProperties = PhysicalProperties.new(1,.4,.1,3e-8,1e-8)
+        impact()
+    "#);
+}
+
+#[test]
 fn axis_contacts_use_relative_normal_speed_for_restitution_and_friction() {
     run(r#"
         for i,sign in {1,-1} do

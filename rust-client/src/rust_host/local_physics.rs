@@ -5105,9 +5105,9 @@ fn read_surface_props(ctx: &world::WorldRef, id: &str) -> SurfaceProps {
     } else {
         None
     };
-    // Retain the solver's inelastic fallback for ordinary Plastic. A
-    // catalog override or a measured surface still takes precedence.
-    if !received && material.unwrap_or(256) == 256
+    // Only an unspecified surface uses the legacy fallback. Explicit
+    // Plastic has real weights and elasticity, just like other materials.
+    if !received && material.is_none()
         && (effective.is_none() || effective == builtin(256)) {
         return SurfaceProps::default();
     }
@@ -5124,7 +5124,7 @@ fn combine_surface_props(a: SurfaceProps, b: SurfaceProps) -> (f64, f64) {
     let friction = match (a.customized, b.customized) {
         (true, true) => {
             let w = a.friction_weight + b.friction_weight;
-            if w > 1.0e-6 {
+            if w > 0. {
                 (a.friction * a.friction_weight + b.friction * b.friction_weight) / w
             } else {
                 0.5 * (a.friction + b.friction)
@@ -5137,7 +5137,7 @@ fn combine_surface_props(a: SurfaceProps, b: SurfaceProps) -> (f64, f64) {
     let elasticity = match (a.customized, b.customized) {
         (true, true) => {
             let w = a.elasticity_weight + b.elasticity_weight;
-            if w > 1.0e-6 {
+            if w > 0. {
                 (a.elasticity * a.elasticity_weight + b.elasticity * b.elasticity_weight) / w
             } else {
                 0.5 * (a.elasticity + b.elasticity)

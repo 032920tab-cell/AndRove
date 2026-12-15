@@ -170,6 +170,14 @@ fn fields(ctx: &WorldRef, id: &str) -> serde_json::Map<String, Json> {
         "Massless",
         "CustomPhysicalProperties",
     ] {
+        // Preserve an implicit surface across baking. Reading Material via
+        // the public getter would turn an absent field into authored Plastic.
+        if k == "Material" && ctx.borrow().nodes.get(id).is_some_and(|node| {
+            !node.server_owned && !node.local_overrides.contains_key(k)
+                && !node.properties.contains_key(k)
+        }) {
+            continue;
+        }
         if let Ok(v) = world::get_property(ctx, id, k) {
             out.insert(k.into(), v);
         }
