@@ -196,12 +196,23 @@ impl Motion {
         }
         let forced = input.forced.is_some();
         let gravity = if input.no_gravity || input.mover_velocity.is_some() { 0.0 } else { params.gravity };
-        let was_grounded = self.grounded;
-        let mut v = self.velocity;
+        let was_grounded = self.grounded && !input.mover_velocity.is_some_and(|mv| mv[1] > 1e-6);
+        let mut v = input.mover_velocity.unwrap_or(self.velocity);
+        let speed_limit = TERMINAL_SPEED * 4.0;
+        v[1] = v[1].clamp(-speed_limit, speed_limit);
+
+        // Probe exactly as far as the airborne integrator will move, including
+        // this frame's mover command, acceleration and terminal speed.
+        let end_vy = if !input.keep_velocity || gravity > 0.0 {
+            (v[1] - gravity * dt).max(-TERMINAL_SPEED)
+        } else {
+            v[1]
+        };
+        let fall = (-(v[1] + end_vy) * 0.5 * dt).max(0.0);
 
         // Floor under the root.
         let rising = v[1] > 1e-6 && !was_grounded;
-        let reach = dims.leg + if was_grounded { GROUND_SNAP } else { LAND_TOLERANCE } + (-v[1]).max(0.0) * dt;
+        let reach = dims.leg + if was_grounded { GROUND_SNAP } else { LAND_TOLERANCE + fall };
         let mut floor = if rising { None } else { probe_floor(world, self.position, dims, params, reach, scratch) };
         if let Some((top, xz, half)) = input.floor_hint.filter(|_| !rising) {
             let bottom = self.position[1] - dims.root_half[1];
@@ -223,9 +234,7 @@ impl Motion {
             .flatten();
 
         // Horizontal control.
-        if let Some(mv) = input.mover_velocity {
-            v = mv;
-        } else if !input.keep_velocity && !self.sliding {
+        if input.mover_velocity.is_none() && !input.keep_velocity && !self.sliding {
             let speed = if input.may_walk { params.walk_speed } else { 0.0 };
             let walk = matches!(self.state, RUNNING | LANDED | JUMPING | FREEFALL | CLIMBING | SWIMMING | SEATED | PLATFORM_STANDING)
                 || !forced;
@@ -242,7 +251,7 @@ impl Motion {
         if let Some(floor) = floor {
             let gap = bottom - (floor.height + dims.leg);
             // Airborne: touch down when this step's fall reaches the floor.
-            let gap = if was_grounded { gap } else { gap + v[1].min(0.0) * dt };
+            let gap = if was_grounded { gap } else { gap - fall };
             let limit = if was_grounded { GROUND_SNAP } else { LAND_TOLERANCE };
             if gap <= limit && (was_grounded || v[1] <= 1e-6) {
                 grounded = true;
@@ -279,9 +288,7 @@ impl Motion {
             }
         } else {
             airborne_vy = Some(v[1]);
-            if !input.keep_velocity || gravity > 0.0 {
-                v[1] = (v[1] - gravity * dt).max(-TERMINAL_SPEED);
-            }
+            v[1] = end_vy;
             if !forced {
                 // Jumping lasts until the body rises out of its floor's range
                 // (~30 ms at JumpPower 50): real clients' Jumping and Freefall
@@ -308,7 +315,7 @@ impl Motion {
             v[2] += base[2];
         }
         for c in &mut v {
-            *c = c.clamp(-TERMINAL_SPEED * 4.0, TERMINAL_SPEED * 4.0);
+            *c = c.clamp(-speed_limit, speed_limit);
         }
 
         // Move.
@@ -658,6 +665,31 @@ mod tests {
             states.extend(m.take_transitions());
         }
         states
+    }
+
+    #[test]
+    fn landing_uses_current_mover_command_not_previous_vertical_speed() {
+        let world = floor_world(vec![block([0., 4.95, 0.], [10., 0.1, 10.])]);
+        let mut cmd = input([0.; 3]);
+        cmd.mover_velocity = Some([0., -480., 0.]);
+        let mut m = Motion::new([0., 14., 0.], [0., 20., 0.], false);
+        m.step(&world, &r15(), &params(), &cmd, 1. / 60., &mut vec![]);
+        assert!(m.grounded && (m.position[1] - 8.).abs() < 1e-6, "{m:?}");
+        assert_eq!(m.velocity[1], 0.);
+        cmd.mover_velocity = Some([0., 60., 0.]);
+        m.step(&world, &r15(), &params(), &cmd, 1. / 60., &mut vec![]);
+        assert!(!m.grounded && (m.position[1] - 9.).abs() < 1e-6, "{m:?}");
+    }
+
+    #[test]
+    fn landing_uses_integrated_fall_distance() {
+        let world = floor_world(vec![]);
+        let mut m = Motion::new([0., 3.1, 0.], [0.; 3], false);
+        let mut gravity = params();
+        gravity.gravity = 900.;
+        m.step(&world, &r15(), &gravity, &input([0.; 3]), 1. / 60., &mut vec![]);
+        assert!(m.grounded && (m.position[1] - 3.).abs() < 1e-6, "{m:?}");
+        assert_eq!(m.velocity[1], 0.);
     }
 
     #[test]
