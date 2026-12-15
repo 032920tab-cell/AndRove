@@ -79,7 +79,7 @@ impl BadgeQuery {
             scoped: scoped_user::argument(ctx, args.first())?.is_some() })
     }
 
-    pub fn read(&self, lua: &Lua, ctx: &WorldRef, public: Option<&Json>) -> Result<(Value, Vec<i64>)> {
+    pub fn read(&self, lua: &Lua, ctx: &WorldRef, reply: Option<&Json>) -> Result<(Value, Vec<i64>)> {
         let uid = self.user;
         if self.local && local_player_id(ctx).is_none_or(|p| player_user_id(ctx, &p) != uid) {
             return Err(Error::runtime("Local player changed during badge lookup"));
@@ -91,20 +91,23 @@ impl BadgeQuery {
         let result = lua.create_table()?;
         for &badge in &self.ids {
             let award = lookup_award(lua, ctx, &self.service, uid, local_key.as_deref(), badge);
-            let award = if let Some(known) = award {
-                known
-            } else if online && (1..=9_007_199_254_740_991).contains(&badge) {
-                if let Some(data) = public {
+            // A positive flag settles ownership, but cannot supply a
+            // timestamp. An omitted row must not revoke that local flag.
+            let incomplete = award.is_none() || (self.details && matches!(award, Some(Award::Owned)));
+            let award = if incomplete && online && (1..=9_007_199_254_740_991).contains(&badge) {
+                if let Some(data) = reply {
                     match data.get(badge.to_string()) {
                         Some(Json::Bool(true)) => Award::Owned,
+                        Some(Json::Bool(false)) => award.unwrap_or(Award::Absent),
                         Some(ms) => Award::Dated(ms.as_i64().ok_or_else(|| Error::runtime("Invalid award date"))?),
-                        None => Award::Absent,
+                        None if data.is_null() => award.unwrap_or(Award::Absent),
+                        None => return Err(Error::runtime("Badge records changed during lookup; retry")),
                     }
                 } else {
                     missing.push(badge);
                     Award::Absent
                 }
-            } else { Award::Absent };
+            } else { award.unwrap_or(Award::Absent) };
             if self.single {
                 return Ok((Value::Boolean(!matches!(award, Award::Absent)), missing));
             }

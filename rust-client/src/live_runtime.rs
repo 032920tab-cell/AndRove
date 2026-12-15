@@ -3084,6 +3084,7 @@ mod tests {
         use super::*;
         let (session, log) = crate::allocation::scripted_web_session(vec![
             (200, None, json!({"data":[{"badgeId":7,"awardedDate":"2020-01-01T00:00:00.125Z"}]}).to_string()),
+            (200, None, json!({"data":[]}).to_string()),
             (403, None, "{}".into()),
         ]);
         let assets = Arc::new(crate::animation_assets::AnimationAssetBackend::authenticated(None, session));
@@ -3091,7 +3092,7 @@ mod tests {
         let mut vm = config.create_vm(json!({
             "version":1,"sequence":0,"initial_replication_complete":true,
             "services":{"Players":"players","Workspace":"ws"},"local_player":"p",
-            "client_api":{"badges":{"19":{"9":123,"10":false}}},
+            "client_api":{"badges":{"19":{"7":true,"9":123,"10":false,"12":true}}},
             "nodes":[
                 {"id":"game","class_name":"DataModel","name":"game"},
                 {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
@@ -3102,7 +3103,11 @@ mod tests {
         let reply = vm.call(json!({"op":"execute","timeout_ms":1000,"source":r#"
             local b=game:GetService("BadgeService")
             local uid=game.Players.LocalPlayer.UserId
+            assert(b:UserHasBadgeAsync(uid,7))
+            assert(table.concat(b:CheckUserBadgesAsync(uid,{7,10,12}),",")=="7,12")
             local rows=b:GetUserBadgesAsync(uid,{9,8,7,7,10})
+            assert(not pcall(b.GetUserBadgesAsync,b,uid,{12}))
+            assert(b:UserHasBadgeAsync(uid,12))
             local ok=pcall(b.UserHasBadgeAsync,b,uid,11)
             return rows[1].BadgeId,rows[2].BadgeId,rows[2].AwardedDate.UnixTimestampMillis,ok
         "#})).unwrap();
@@ -3118,9 +3123,10 @@ mod tests {
         assert_eq!(reply["completed"], true);
         assert_eq!(reply["values"], json!([9.,7.,1577836800125.,false]));
         let calls = log.lock().unwrap();
-        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.len(), 3);
         assert_eq!(calls[0].2, "/v1/users/19/badges/awarded-dates?badgeIds=7,8");
-        assert_eq!(calls[1].2, "/v1/users/19/badges/awarded-dates?badgeIds=11");
+        assert_eq!(calls[1].2, "/v1/users/19/badges/awarded-dates?badgeIds=12");
+        assert_eq!(calls[2].2, "/v1/users/19/badges/awarded-dates?badgeIds=11");
     }
 
     #[cfg(feature = "rust-host")]

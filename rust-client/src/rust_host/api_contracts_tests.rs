@@ -756,21 +756,23 @@ fn badge_readers_share_pending_requests_and_respect_late_host_denials() -> Resul
     let fetch = Arc::new(Awards::default());
     let guard = fetch.0.lock().unwrap();
     set_award_reader(&lua,Some(fetch.clone()));
+    w.borrow_mut().snapshot["client_api"]["badges"]=json!({"19":{"8":456}});
     lua.load(r#"
         local b=game:GetService("BadgeService")
         task.spawn(function() owned=b:UserHasBadgeAsync(19,7) end)
         task.spawn(function() rows=b:GetUserBadgesAsync(19,{7}) end)
+        task.spawn(function() complete,reason=pcall(b.GetUserBadgesAsync,b,19,{7,8}) end)
     "#).exec()?;
     tick(&lua,&s);
-    assert_eq!(crate::rust_host::web_lookup::pending_count(&lua),2);
+    assert_eq!(crate::rust_host::web_lookup::pending_count(&lua),3);
     w.borrow_mut().snapshot["client_api"]["badges"]=json!({"19":{"7":false}});
     drop(guard);
     for _ in 0..200 {
         tick(&lua,&s);
-        if lua.load("return owned~=nil and rows~=nil").eval::<bool>()? { break; }
+        if lua.load("return owned~=nil and rows~=nil and complete~=nil").eval::<bool>()? { break; }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    lua.load("assert(owned==false and #rows==0)").exec()?;
+    lua.load("assert(owned==false and #rows==0 and complete==false and tostring(reason):find('retry'))").exec()?;
     assert_eq!(fetch.1.load(Ordering::Relaxed),1);
     Ok(())
 }

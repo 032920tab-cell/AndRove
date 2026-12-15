@@ -126,6 +126,11 @@ fn fetch_awards(reader: &dyn super::client_data::BadgeAwardReader, user: i64, id
                 }
             }
         }
+        // Only an omitted ID that was actually requested means absent.
+        // Another local record may have disappeared during the fetch.
+        for id in ids {
+            awards.entry(id.to_string()).or_insert(Json::Bool(false));
+        }
         Ok(Json::Object(awards))
 }
 
