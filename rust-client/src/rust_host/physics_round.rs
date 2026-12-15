@@ -1509,7 +1509,8 @@ pub(super) fn advance(
                     if closer {
                         frame.rollback(mark);
                     }
-                    frame.fixed(member, summaries::Motion::of(body), col, face);
+                    let offset = add3(scale3(dir, d), scale3(face.normal, depth));
+                    frame.fixed(member, summaries::Motion::of(body).translated(offset), col, face);
                 }
                 // Adjacent coplanar tiles form a single support patch. Taking
                 // just one tile's centroid tips a balanced crate at a seam.

@@ -817,7 +817,9 @@ impl Shapes {
                     if closer {
                         frame.rollback(mark);
                     }
-                    frame.fixed(member, summaries::Motion::of(body), col, face);
+                    let mut offset = [0.; 3];
+                    offset[AXIS] = candidate - initial;
+                    frame.fixed(member, summaries::Motion::of(body).translated(offset), col, face);
                 }
                 next = if positive {
                     next.min(candidate)

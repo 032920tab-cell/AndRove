@@ -75,6 +75,12 @@ impl Motion {
             angular: body.ang_vel,
         }
     }
+    // Straight casts discover the contact before advancing the body. Evaluate
+    // angular velocity about the center at contact, not the start of the cast.
+    pub(super) fn translated(mut self, offset: [f64; 3]) -> Self {
+        self.center = add3(self.center, offset);
+        self
+    }
     pub(super) fn fixed(ctx: &world::WorldRef, b: &StaticCollider) -> Self {
         let angular = read_vec3_prop(ctx, &b.id, "AssemblyAngularVelocity").unwrap_or_default();
         let center = if angular == [0.; 3] {

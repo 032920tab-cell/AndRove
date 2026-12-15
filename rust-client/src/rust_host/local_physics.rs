@@ -9495,6 +9495,38 @@ mod tests {
     }
 
     #[test]
+    fn swept_ball_reports_relative_velocity_at_impact_not_launch() {
+        let (lua, _world, sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity = 0
+            local v = Vector3.new
+            local belt = Instance.new("Part",workspace)
+            belt.Anchored = true
+            belt.Size = v(40,2,40)
+            belt.Position = v(0,10,0)
+            belt.AssemblyLinearVelocity = v(3,0,0)
+            local ball = Instance.new("Part",workspace)
+            ball.Shape = Enum.PartType.Ball
+            ball.Size = v(2,2,2)
+            ball.Position = v(0,16,0)
+            ball.CustomPhysicalProperties = PhysicalProperties.new(1,0,1)
+            ball.AssemblyLinearVelocity = v(0,-300,0)
+            ball.AssemblyAngularVelocity = v(0,0,2)
+            ball:BindToCollisionSummaries(function(rows) impact = rows[1] end)
+            belt:BindToCollisionSummaries(function(rows) reaction = rows[1] end)
+            workspace:StepPhysics(1/60,{ball})
+        "#).exec().unwrap();
+        let result = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(30));
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        lua.load(r#"
+            assert((impact.Point-Vector3.new(0,11,0)).Magnitude<.001)
+            local relative = impact.RelativeVelocity
+            assert((relative-Vector3.new(1,300,0)).Magnitude<.001,tostring(relative))
+            assert(reaction.RelativeVelocity == -relative)
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn collision_summaries_batch_reciprocal_contacts_ignore_sensors_and_disconnect() {
         let (lua,_world,sched)=setup_world(vec![]);
         lua.load(r#"
