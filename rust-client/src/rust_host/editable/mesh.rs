@@ -155,21 +155,33 @@ pub(super) fn create(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Re
         }),
     )
 }
+fn source(lua: &Lua, ctx: &WorldRef, value: Option<&Value>) -> Result<(Mesh, bool)> {
+    if let Some(uri) = misc_values::content_uri(lua, value)? {
+        let content = crate::rust_host::engine_methods::mesh_content(lua, ctx, uri)?;
+        // A URI on the template itself is not geometry. Never recurse.
+        return Ok((Mesh(misc_values::local_asset(Some(&content), ctx)?), true));
+    }
+    Ok((Mesh(misc_values::local_asset(value, ctx)?), false))
+}
+
 pub(super) fn copy(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<MultiValue> {
-    let src = Mesh(misc_values::local_asset(args.front(), ctx)?);
+    let (src, _) = source(lua, ctx, args.front())?;
     let fixed = match option(options(args.get(1))?, "FixedSize")? {
         Value::Nil => true,
         Value::Boolean(f) => f,
         _ => return Err(err("FixedSize must be a boolean")),
     };
-    let cloned = src.read(|g| {
+    result(lua, duplicate(ctx, &src, fixed)?)
+}
+
+fn duplicate(ctx: &WorldRef, src: &Mesh, fixed: bool) -> Result<Option<Object>> {
+    src.read(|g| {
         Ok(Object::new(ctx, "EditableMesh", g.cost(), || {
             let mut out = g.clone();
             out.fixed = fixed;
             Payload::Mesh(Box::new(out))
         }))
-    })?;
-    result(lua, cloned)
+    })
 }
 impl Mesh {
     pub(super) fn each_triangle(
@@ -863,8 +875,13 @@ impl UserData for Mesh {
 /// Snapshot collision at part creation. Visual edits stay linked to the
 /// Content object; collision changes only when the script rebuilds a part.
 pub(super) fn make_part(lua: &Lua, ctx: &WorldRef, _: &str, a: MultiValue) -> Result<MultiValue> {
-    let mesh = Mesh(misc_values::local_asset(a.front(), ctx)?);
+    let (mesh, from_uri) = source(lua, ctx, a.front())?;
     let opts = options(a.get(1))?;
+    let mesh = if from_uri {
+        Mesh(duplicate(ctx, &mesh, true)?.ok_or_else(|| err("Mesh memory budget exceeded"))?)
+    } else {
+        mesh
+    };
     part_from_geometry(lua,ctx,mesh,opts,serde_json::Map::new())
 }
 

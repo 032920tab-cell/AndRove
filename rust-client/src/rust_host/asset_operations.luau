@@ -84,7 +84,7 @@ end
 function M.LoadAsset(_,n) return load("modelAssets",n) end
 function M.LoadAssetAsync(_,n) return load("modelAssets",n) end
 function M.LoadAssetVersion(_,n) return load("modelVersions",n) end
-function M.CreateMeshPartAsync(_,uri,collision,render)
+local function meshSource(uri)
     local asset,pin=uri:match("^rbxassetid://(%d+)%?version=(%d+)$")
     if not asset then asset,pin=uri:match("^https://www%.roblox%.com/asset/%?id=(%d+)&version=(%d+)$") end
     local n=if asset then id(tonumber(asset)) else assetUri(uri)
@@ -100,6 +100,13 @@ function M.CreateMeshPartAsync(_,uri,collision,render)
         if source==nil and versionId~=nil then source=admitted(read("modelVersions",id(versionId))) end
     end
     assert(typeof(source)=="Instance" and source:IsA("MeshPart"),"Mesh unavailable")
+    return source
+end
+function M.meshContent(uri)
+    return meshSource(uri).MeshContent
+end
+function M.CreateMeshPartAsync(_,uri,collision,render)
+    local source=meshSource(uri)
     local part=Instance.new("MeshPart")
     part:ApplyMesh(source)
     part.Size=source.Size

@@ -713,6 +713,12 @@ struct Content {
     editable: Option<super::editable::Object>,
     world: Weak<RefCell<World>>,
 }
+pub(super) fn content_uri(lua: &Lua, value: Option<&Value>) -> Result<Option<mlua::LuaString>> {
+    let Some(Value::UserData(u)) = value else { return Ok(None) };
+    let content = u.borrow::<Content>().map_err(|_| err("Content expected"))?;
+    (content.kind == 1).then(|| lua.create_string(&content.uri)).transpose()
+}
+
 pub(super) fn local_asset(value: Option<&Value>, ctx: &WorldRef) -> Result<super::editable::Object> {
     let Some(Value::UserData(u)) = value else { return Err(err("Content expected")) };
     let content = u.borrow::<Content>().map_err(|_| err("Content expected"))?;

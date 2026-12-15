@@ -737,6 +737,39 @@ fn latest_asset_templates_use_version_ids_and_preserve_explicit_denials() -> Res
 }
 
 #[test]
+fn editable_mesh_uri_copies_host_geometry_without_exposing_the_template() -> Result<()> {
+    let (lua, w) = setup()?;
+    lua.load(r#"
+        geometry=assets:CreateEditableMesh()
+        vertex=geometry:AddVertex(p(0,0,0))
+        geometry:AddTriangle(vertex,geometry:AddVertex(p(3,0,0)),geometry:AddVertex(p(0,4,0)))
+        original=assets:CreateMeshPartAsync(Content.fromObject(geometry))
+    "#).exec()?;
+    let node = super::world::instance_id(&lua.globals().get::<mlua::Value>("original")?).unwrap();
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({
+        "meshParts":{"41":{"$ref":node},"42":false},
+        "assetVersionHistory":{"40":{"2":555},"42":{"2":555}},
+        "modelVersions":{"555":{"$ref":node}}
+    });
+    lua.load(r#"
+        local pin=Content.fromUri("rbxassetid://40?version=2")
+        local a=assets:CreateEditableMeshAsync(pin)
+        assert(a.FixedSize and #a:GetFaces()==1)
+        a:SetPosition(vertex,p(5,0,0))
+        local b=assets:CreateEditableMeshAsync(Content.fromAssetId(41),{FixedSize=false})
+        assert(not b.FixedSize and b:GetPosition(vertex)==Vector3.zero)
+        local part=assets:CreateMeshPartAsync(pin,{CollisionFidelity=Enum.CollisionFidelity.Box})
+        assert(part.CollisionFidelity==Enum.CollisionFidelity.Box and part.Size==original.Size)
+        assert(part.MeshContent.Object~=geometry and #part.MeshContent.Object:GetFaces()==1)
+        part.MeshContent.Object:SetPosition(vertex,p(1,2,3))
+        assert(geometry:GetPosition(vertex)==Vector3.zero)
+        for _,uri in {"rbxassetid://42?version=2","rbxassetid://40?version=3","rbxassetid://555"} do
+            assert(not pcall(assets.CreateEditableMeshAsync,assets,Content.fromUri(uri)))
+        end
+    "#).exec()
+}
+
+#[test]
 fn pinned_mesh_survives_latest_version_changes_without_substituting_other_assets() -> Result<()> {
     let (lua, w) = setup()?;
     lua.load(r#"
