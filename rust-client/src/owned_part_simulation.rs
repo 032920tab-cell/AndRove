@@ -305,7 +305,7 @@ impl Simulation {
                 self.pose_changes = HashSet::new();
             }
             if self.scene.colliders.capacity() != 0 {
-                self.scene.colliders = Vec::new();
+                self.scene.discard_colliders();
             }
         }
     }
@@ -336,7 +336,8 @@ impl Simulation {
                             }
                         }
                         "Parent" | "Attachment0" | "Attachment1" | "Anchored" | "CanCollide" | "CanTouch" | "Size" | "size"
-                        | "Shape" | "shape" | "CollisionGroup" | "CollisionGroupId"
+                        | "Shape" | "shape" | "CollisionFidelity" | "PhysicalConfigData"
+                        | "CollisionGroup" | "CollisionGroupId"
                         | "CollisionGroupReplicate" | "CollisionGroupData" | "CollisionGroups" => self.dirty = true,
                         "Enabled" | "Part0" | "Part1"
                             if action["id"].as_str().is_some_and(|id| self.scene.is_pair_rule(id)) =>
@@ -4277,6 +4278,70 @@ mod scene_cache_tests {
             for i in 0..3 {
                 assert!(step.parts[0].linear[i].abs()<1e-5 && step.parts[0].angular[i].abs()<1e-5 &&
                     (step.parts[1].linear[i]-360.*n[i]).abs()<1e-5,"{class} {:?}",step.parts);
+            }
+        }
+    }
+
+    #[test]
+    fn owned_mesh_pieces_preserve_the_gap_between_platforms() {
+        // Version 8 explicit vertex tables for a pair of separate boxes.
+        let mut words=vec![3u32,0,0,0,3,0,24,48];
+        for x in [-3f32,1.] {
+            for i in 0..8 {
+                let p=[x+2.*(i&1) as f32,((i>>1)&1) as f32,2.*((i>>2)&1) as f32];
+                words.extend(p.map(f32::to_bits));
+            }
+        }
+        let mut data=vec![0u32,16,0,8,0,words.len() as u32*4,0,0,0];
+        data.extend([-3f32,0.,0.,3.,1.,2.].map(f32::to_bits));
+        data.extend(words);
+        let mut raw=b"CSGPHS\x08\0\0\0\x02\0".to_vec();
+        let bytes:Vec<_>=data.into_iter().flat_map(u32::to_le_bytes).collect();
+        raw.extend(zstd::stream::encode_all(bytes.as_slice(),1).unwrap());
+        assert_eq!(crate::physical_config::decode(&raw).unwrap().hulls.len(),2);
+        let hex:String=raw.iter().map(|b|format!("{b:02x}")).collect();
+        let parents=HashMap::from([("Part".into(),"BasePart".into()),
+            ("MeshPart".into(),"TriangleMeshPart".into()),("TriangleMeshPart".into(),"BasePart".into())]);
+        let mut store=created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
+            {"id":"floor","class_name":"MeshPart","parent":"ws","received_creation_complete":true,
+                "properties":{"Anchored":true,"CanCollide":true,"Size":{"$vector3":[24,2,8]},
+                    "PhysicalConfigData":{"$bytes_hex":hex},
+                    "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]},
+                    "CFrame":{"position":[0,-1,0],"rotation":[0,0,1,0,1,0,-1,0,0]}}},
+            {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"Shape":1,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,
+                    "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}}
+        ]));
+        let view=store.view();
+        for z in [-8,0,8] {
+            let mut owner=OwnedPartPoses::default();
+            owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":"1:1","received_sequence":view.sequence(),
+                "created_sequence":view.read_only_node("1:1").unwrap().created_sequence(),"received_owner":9,
+                "cframe":{"$cframe":{"position":[0,2,z],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            owner.advance(&view,&parents,9,true,0.);
+            let step=owner.advance(&view,&parents,9,true,0.2);
+            assert_eq!(step.parts.len(),1,"{z} {:?}",owner.simulation.skipped);
+            let p=&step.parts[0];
+            let (y,v)=if z==0 {(-0.4,-24.)} else {(1.,0.)};
+            assert!((p.position[1]-y).abs()<1e-6 && (p.linear[1]-v).abs()<1e-6,"{z} {p:?}");
+        }
+        let mut sim=Simulation::default();
+        sim.refresh_scene(&view,&parents);
+        let query=|sim:&Simulation,v:&WorldView|sim.scene.geometry_in(v,"1:1","ws",[2.;3],([0.;3],[0.;3]),&[]);
+        assert!(query(&sim,&view).unwrap().is_empty());
+        // Invalidate a cached decomposition, then switch to explicit Box.
+        for (seq,fields) in [(view.sequence()+1,json!({"PhysicalConfigData":{"$bytes_hex":"00"}})),
+            (view.sequence()+2,json!({"CollisionFidelity":2}))] {
+            let rows=vec![json!({"kind":"set","sequence":seq,"id":"floor","fields":fields})];
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":rows})).unwrap();
+            sim.observe_scene_actions(&rows);
+            let current=store.view();
+            sim.refresh_scene(&current,&parents);
+            if fields.get("CollisionFidelity").is_some() {
+                assert_eq!(query(&sim,&current).unwrap().len(),1);
+            } else {
+                assert_eq!(query(&sim,&current).unwrap_err(),"nearby_collision_geometry_unsupported");
             }
         }
     }

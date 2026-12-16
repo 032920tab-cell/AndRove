@@ -448,6 +448,54 @@ fn isa<'a>(mut class: &'a str, target: &str, parents: &'a HashMap<String, String
     }
     false
 }
+// Normalized to the parent box's half extents. Retain only the six
+// coordinates per piece, independent of pose and current part size.
+struct BoxPiece {
+    center:[f64;3],
+    half:[f64;3],
+}
+
+impl BoxPiece {
+    fn decode(node:&ReadOnlyNode)->Option<Vec<Self>> {
+        let hulls=crate::physical_config::hulls(&node.property("PhysicalConfigData")?)?;
+        let extent:[f64;3]=std::array::from_fn(|i|hulls.max[i]-hulls.min[i]);
+        if extent.iter().any(|&v|v<=1e-9) {return None;}
+        hulls.hulls.iter().map(|points|{
+            if points.len()<8 {return None;}
+            let mut lo=hulls.max;
+            let mut hi=hulls.min;
+            for p in points {
+                for i in 0..3 {
+                    if p[i]<hulls.min[i] || p[i]>hulls.max[i] {return None;}
+                    lo[i]=lo[i].min(p[i]);
+                    hi[i]=hi[i].max(p[i]);
+                }
+            }
+            // A convex hull equals its bounding box iff all eight corners
+            // are present. Extra face or interior vertices do not matter.
+            let mut mask=0u8;
+            for p in points {
+                if (0..3).all(|i|p[i]==lo[i] || p[i]==hi[i]) {
+                    let corner=(0..3).fold(0usize,|v,i|v*2+usize::from(p[i]==hi[i]));
+                    mask|=1<<corner;
+                }
+            }
+            if mask!=255 {return None;}
+            Some(Self{
+                center:std::array::from_fn(|i|((lo[i]-hulls.min[i])+(hi[i]-hulls.max[i]))/extent[i]),
+                half:std::array::from_fn(|i|(hi[i]-lo[i])/extent[i]),
+            })
+        }).collect()
+    }
+
+    fn placed(&self,parent:OrientedBox)->Option<OrientedBox> {
+        let center=std::array::from_fn(|i|parent.center[i]+(0..3)
+            .map(|j|parent.rotation[3*i+j]*parent.half_size[j]*self.center[j]).sum::<f64>());
+        let half=std::array::from_fn(|i|parent.half_size[i]*self.half[i]);
+        OrientedBox::new(center,half,parent.rotation).ok()
+    }
+}
+
 pub(crate) struct Item {
     group: Option<u8>,
     pub id: String,
@@ -972,6 +1020,7 @@ pub(crate) struct Scene {
     material_service: Option<Arc<str>>,
     variants: Vec<Arc<str>>,
     pub colliders: Vec<Item>,
+    mesh_pieces: HashMap<Arc<str>,OnceLock<Option<Vec<BoxPiece>>>>,
     pub listeners: Vec<Item>,
     pub forces: HashMap<Arc<str>, Vec<Arc<str>>>,
     pub unsupported_forces: HashSet<Arc<str>>,
@@ -995,6 +1044,11 @@ impl TouchFilter {
 }
 
 impl Scene {
+    pub fn discard_colliders(&mut self) {
+        self.colliders=Vec::new();
+        self.mesh_pieces=HashMap::new();
+    }
+
     pub(crate) fn touch_filter(&self, view: &WorldView, root: &str, id: &str) -> Option<TouchFilter> {
         if !field(view, id, "CanTouch")?.as_bool()? { return None; }
         if !field(view, root, "TouchesUseCollisionGroups")?.as_bool()? {
@@ -1167,6 +1221,10 @@ impl Scene {
                     out.overflow = true;
                     return;
                 }
+                if anchored && !supported && n.has_property("PhysicalConfigData")
+                    && isa(n.class_name(),"TriangleMeshPart",parents) {
+                    out.mesh_pieces.insert(n.shared_id(),OnceLock::new());
+                }
                 out.colliders.push(Item {
                     group,
                     id: n.id().into(),
@@ -1243,9 +1301,25 @@ impl Scene {
             }) {
                 continue;
             }
-            if !item.anchored || !item.supported || item.group.is_none() {
+            if !item.anchored || item.group.is_none() {
                 return Err("nearby_collision_geometry_unsupported");
             }
+            if !item.supported {
+                let unsupported="nearby_collision_geometry_unsupported";
+                let cache=self.mesh_pieces.get(item.id.as_str()).ok_or(unsupported)?;
+                let pieces=cache.get_or_init(||BoxPiece::decode(&view.read_only_node(&item.id)?))
+                    .as_ref().ok_or(unsupported)?;
+                for piece in pieces {
+                    let bounds=piece.placed(b).ok_or(unsupported)?;
+                    let span=Item::world_extent(&bounds);
+                    if (0..3).any(|i|bounds.center[i]+span[i]<low[i]-radius ||
+                        bounds.center[i]-span[i]>high[i]+radius) {continue;}
+                    if output.len()>=65536 {return Err("scene_geometry_budget");}
+                    output.push(OrientedSurface{node_id:item.id.clone(),bounds});
+                }
+                continue;
+            }
+            if output.len()>=65536 {return Err("scene_geometry_budget");}
             output.push(OrientedSurface {
                 node_id: item.id.clone(),
                 bounds: b,
@@ -1839,7 +1913,10 @@ impl Scene {
             }
             let other = read(&surface.node_id);
             let moving = view.read_only_node(&surface.node_id).and_then(|node| {
-                let motion = crate::live_physics::SurfaceMotion::received(view,&node,surface.bounds.center)?;
+                let origin=if self.mesh_pieces.contains_key(surface.node_id.as_str()) {
+                    node_bounds(view,&node)?.center
+                } else {surface.bounds.center};
+                let motion = crate::live_physics::SurfaceMotion::received(view,&node,origin)?;
                 (motion.linear != [0.;3] || motion.spin != [0.;3]).then_some(super::owned_part_dynamics::Belt {
                     index, center:motion.center, linear:motion.linear, angular:motion.spin,
                 })
