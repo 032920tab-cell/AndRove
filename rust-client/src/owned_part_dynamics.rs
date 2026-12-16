@@ -1304,10 +1304,15 @@ mod tests {
             assert!((rebound-12.).abs()<1e-5,"{friction} {rebound} {p:?}");
             assert!(j[0].hypot(j[2])<=friction*j[1]+1e-7);
             if friction>0. { assert!(j[0].hypot(j[2])>0.1); }
+            let vx = p.linear[0]+p.angular[1]*arm[2]-p.angular[2]*arm[1];
+            let vz = p.linear[2]+p.angular[0]*arm[1]-p.angular[1]*arm[0];
+            if friction == 0.2 {
+                assert!((j[0].hypot(j[2])-friction*j[1]).abs()<1e-6);
+                assert!(j[0]*vx+j[2]*vz < 0.);
+                assert!((j[0]*vz-j[2]*vx).abs()<1e-5,"slip {vx} {vz}, impulse {j:?}");
+            }
             if friction == 1. {
                 assert!(j[0].hypot(j[2]) < friction*j[1]-1e-6, "{j:?}");
-                let vx = p.linear[0]+p.angular[1]*arm[2]-p.angular[2]*arm[1];
-                let vz = p.linear[2]+p.angular[0]*arm[1]-p.angular[1]*arm[0];
                 assert!(vx.hypot(vz)<1e-5,"residual slip: {vx} {vz}");
             }
             for i in 0..3 {

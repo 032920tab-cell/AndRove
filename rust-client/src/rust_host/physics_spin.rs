@@ -831,7 +831,31 @@ fn owned_drag(frame: &mut crate::owned_part_poses::PartFrame, response:impl Fn([
     let mut length = 1.;
     if cross.abs()>1e-12 {
         let (side,twist,extra) = projected(across);
-        let ratio = -cross/(1.+dot3(cross3(arm,across),twist));
+        let lateral = 1.+dot3(cross3(arm,across),twist);
+        let sticking = -cross/lateral;
+        let mut ratio = sticking;
+        // Sliding friction must oppose the *remaining* slip. Simply
+        // shortening the sticking impulse leaves a sideways component.
+        // Parameterize the direction by ratio = sticking*t. Eliminating
+        // impulse magnitude using the friction cone leaves one scalar
+        // equation, bracketed by t=0 (free slip) and t=1 (sticking).
+        let budget = friction*normal_impulse;
+        let mut t = 1.;
+        let mut low = 0.;
+        let mut high = 1.;
+        for _ in 0..32 {
+            let norm = 1_f64.hypot(ratio);
+            let cone = norm+friction*(coupling+ratio*extra);
+            let along = resistance+ratio*cross;
+            let error = speed*t*cone-budget*(lateral*(1.-t)+t*along);
+            if (t == 1. && error <= 0.) || error.abs() <= 1e-12*speed { break; }
+            if error > 0. { high = t; } else { low = t; }
+            let slope = speed*(cone+ratio*(ratio/norm+friction*extra))
+                -budget*(along-lateral+ratio*cross);
+            let next = t-error/slope;
+            t = if low < next && next < high { next } else { (low+high)*0.5 };
+            ratio = sticking*t;
+        }
         axis = add3(axis,scale3(side,ratio));
         turn = add3(turn,scale3(twist,ratio));
         coupling += ratio*extra;
