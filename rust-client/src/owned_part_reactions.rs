@@ -83,7 +83,8 @@ pub(super) fn prepare(
     scope: u64,
     now: f64,
 ) -> HashMap<Arc<str>, Result<Solved, &'static str>> {
-    let mut pending = scene.reactions(view, bodies.keys(), |id| bodies.contains_key(id));
+    let mut pending = scene.reactions(view,bodies.keys(),|id|bodies.contains_key(id),
+        |id|bodies[id].at.max(now-0.25));
     if bodies.len()>1 {
         let active = |id:&str| bodies.get(id).is_some_and(|b| b.at < now
             && owner.frame(view, parents, scope, id, &b.intent).is_ok());
@@ -138,7 +139,7 @@ pub(super) fn prepare(
                     .ok_or("received_gravity_unavailable")?;
                 let size = scene::size(view, id).ok_or("body_size_unavailable")?;
                 let mass = scene.body_mass(view, id, size)?;
-                let loads = scene.independent_loads(view, id, size, &rows)?;
+                let loads = scene.independent_loads(view,id,size,&rows,now-dt)?;
                 let inverse = scene::moments(size,loads.primitive.unwrap_or(1)).map(|m| 1./(mass*m));
                 members.push(Member {
                     id: id.clone(),
@@ -542,7 +543,7 @@ fn solve(
             if let Some(scene::Alignment::Position(d)) = &row.alignment {
                 let [a,b] = members.get_disjoint_mut([i,j]).expect("distinct hinge ends");
                 d.drive_joint(&mut a.solved.frame,a.mass,a.inverse,
-                    Some((&mut b.solved.frame,b.mass,b.inverse)),0.,h);
+                    Some((&mut b.solved.frame,b.mass,b.inverse)),duration-dt,h);
             }
         }
         let mut remaining = h;

@@ -16,7 +16,7 @@ pub(crate) enum JointStops {
     AnimationLinear(AnimationSpring),
     AnimationAngular { axes:[f64;9],other_axes:[f64;9],spring:AnimationSpring },
     Rail { axes:[f64;9], other_axes:[f64;9], reversed:bool, rail:Rail },
-    Hinge { axes:[f64;9], other_axes:[f64;9], reversed:bool, drive:HingeSpin },
+    Hinge { axes:[f64;9], other_axes:[f64;9], reversed:bool, drive:HingeSpin, oscillator:Option<[f64;3]> },
     Torsion { axes:[f64;9], other_axes:[f64;9], spring:TorsionSpring },
     Rod([f64;9],[f64;9],[f64;2]),
     Socket { axes:[f64;9], other_axes:[f64;9], reversed:bool, socket:Socket },
@@ -160,10 +160,16 @@ impl OwnedPosition {
             Socket::torsion_stop(first,second,spring);
             return;
         }
+        let sampled;
         let pivot = match self.stops.as_deref() {
             Some(&JointStops::Socket {axes,other_axes,reversed,socket}) => Some((axes,other_axes,reversed,socket,None)),
-            Some(&JointStops::Hinge {axes,other_axes,reversed,ref drive}) =>
-                Some((axes,other_axes,reversed,Socket::hinge(drive),before.then_some(drive))),
+            Some(&JointStops::Hinge {axes,other_axes,reversed,ref drive,oscillator}) => {
+                let motor = if !before { None } else if let Some(params) = oscillator {
+                    sampled = drive.oscillating(params,time+h);
+                    Some(&sampled)
+                } else { Some(drive) };
+                Some((axes,other_axes,reversed,Socket::hinge(drive),motor))
+            }
             _ => None,
         };
         if let Some((axes,other_axes,reversed,socket,motor)) = pivot {

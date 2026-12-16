@@ -69,17 +69,31 @@ impl Spin {
     }
 
     pub(crate) fn received_surface(cls:&str,shape:u8,axis:[f64;3],base:f64,
-        field:impl Fn(&str)->Option<serde_json::Value>,time:impl FnOnce()->f64) -> Self {
-        if cls=="Rotate" { return Self::passive_hinge(); }
+        field:impl Fn(&str)->Option<serde_json::Value>,time:impl FnOnce()->Option<f64>,start:f64)
+        -> (Self,Option<[f64;3]>) {
+        if cls=="Rotate" { return (Self::passive_hinge(),None); }
         let face = ["Right","Top","Back","Left","Bottom","Front"][geometry::surface_joints::surface_axis(shape,axis)];
         let param = |suffix,default|field(&format!("{face}Param{suffix}")).and_then(|v|v.as_f64()).unwrap_or(default);
         let input = match field(&format!("{face}SurfaceInput")).and_then(|v|
             v.as_i64().or_else(||v["$enum"]["value"].as_i64()).or_else(||v["$enum"].as_i64())) {
             Some(12) => param("B",0.5),
-            Some(13) => param("A",-0.5)*(time()*param("B",0.5)).sin(),
-            _ => return Self::passive_hinge(),
+            Some(13) => {
+                let (a,b) = (param("A",-0.5),param("B",0.5));
+                // An explicit workspace clock is a fixed override. Otherwise
+                // keep the oscillator parameters for each physics substep.
+                let Some(t) = time() else {
+                    return (Self::surface_input(cls,0.,base),Some([a,b,start]));
+                };
+                a*(t*b).sin()
+            }
+            _ => return (Self::passive_hinge(),None),
         };
-        Self::surface_input(cls,input,base)
+        (Self::surface_input(cls,input,base),None)
+    }
+
+    pub(super) fn oscillating(&self,[a,b,start]:[f64;3],elapsed:f64) -> Self {
+        let cls = if self.mode==1 {"RotateV"} else {"RotateP"};
+        Self::surface_input(cls,a*((start+elapsed)*b).sin(),self.target)
     }
 
     fn surface_input(cls:&str,input:f64,base:f64) -> Self {

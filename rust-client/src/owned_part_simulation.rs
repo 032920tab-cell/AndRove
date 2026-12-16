@@ -662,7 +662,6 @@ impl Simulation {
             return output;
         }
         self.refresh_scene(view, parents);
-        self.scene.step_time = now;
         // Stream-out/recreation or changed listener authority does not invent
         // TouchEnded. A later supported step may establish a new contact.
         self.active.retain(|(a, b), (ga, gb)| {
@@ -724,7 +723,7 @@ impl Simulation {
                     let filter = self.scene.touch_filter(view,&root,&id);
                     return Ok((solved.frame,size,root,solved.loads,filter));
                 }
-                let mut loads = self.scene.loads(view, &id, size)?;
+                let mut loads = self.scene.independent_loads(view,&id,size,&[],now-dt)?;
                 let filter = self.scene.touch_filter(view, &root, &id);
                 let trace = filter.is_some() && !self.scene.listeners.is_empty();
                 let frame = step_in_scene(&self.scene,view,&id,&root,&body.frame,size,dt,gravity,
@@ -1085,6 +1084,45 @@ mod scene_cache_tests {
                     assert!((free.angular[0]-3.).abs()<1e-7 && free.angular[1].abs()<1e-7
                         && free.angular[2].abs()<1e-7,"{free:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn owned_surface_rotate_samples_each_substep_for_fixed_and_dynamic_axles() {
+        for anchored in [true,false] {
+            for class in ["RotateV","RotateP"] {
+                let parents = HashMap::from([("Part".into(),"BasePart".into()),(class.into(),"JointInstance".into())]);
+                let store = created(json!([
+                    {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
+                    {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                        "properties":{"Anchored":anchored,"NetworkOwnerV3":9,"CanCollide":false,"Mass":2.,
+                            "CFrame":{"position":[0,0,0],"rotation_id":2},"Size":{"$vector3":[2,2,2]},
+                            "BackSurfaceInput":13,"BackParamA":0.1,"BackParamB":std::f64::consts::TAU}},
+                    {"id":"1:2","class_name":"Part","parent":"ws","received_creation_complete":true,
+                        "properties":{"NetworkOwnerV3":9,"CanCollide":false,"Mass":2.,"Size":{"$vector3":[2,2,2]}}},
+                    {"id":"joint","class_name":class,"parent":"ws","received_creation_complete":true,
+                        "properties":{"Part0":{"$ref":"1:1"},"Part1":{"$ref":"1:2"}}}
+                ]));
+                let view = store.view();
+                let run = |count| {
+                    let mut owner = OwnedPartPoses::default();
+                    for id in ["1:1","1:2"] {
+                        if anchored && id=="1:1" { continue; }
+                        owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":4,
+                            "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                            "cframe":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+                    }
+                    owner.advance(&view,&parents,9,true,2.);
+                    for tick in 1..=count {
+                        owner.advance(&view,&parents,9,true,2.+0.25*tick as f64/count as f64);
+                    }
+                    owner.simulation.bodies["1:2"].frame.clone()
+                };
+                let short = run(60);
+                let long = run(1);
+                assert!(short.rotation[3]>0.03 && (short.rotation[3]-long.rotation[3]).abs()<1e-7
+                    && (short.angular[2]-long.angular[2]).abs()<1e-7,"{class} anchored={anchored}: {short:?} vs {long:?}");
             }
         }
     }

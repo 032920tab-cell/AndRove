@@ -837,16 +837,16 @@ fn distance_drive(view:&WorldView,id:&str,(offset,axes):crate::character_contact
             Some(v) => { let (_,r) = crate::character_contacts::parse_frame(&v)?; [r[2],r[5],r[8]] }
             None => [0.,0.,1.],
         };
-        let drive = HingeSpin::received_surface(class,touch_shape(view,part).unwrap_or(1) as u8,axis,
+        let (drive,oscillator) = HingeSpin::received_surface(class,touch_shape(view,part).unwrap_or(1) as u8,axis,
             view.get_property(id,"BaseAngle").and_then(|v|v.as_f64()).unwrap_or(0.),
             |key|view.get_property(part,key),||workspace(view,part)
-                .and_then(|w|view.get_property(&w,"DistributedGameTime")).and_then(|v|v.as_f64()).unwrap_or(time));
-        stops = Some(Box::new(JointStops::Hinge {axes,other_axes,reversed,drive}));
+                .and_then(|w|view.get_property(&w,"DistributedGameTime")).and_then(|v|v.as_f64()),time);
+        stops = Some(Box::new(JointStops::Hinge {axes,other_axes,reversed,drive,oscillator}));
         (None,f64::INFINITY)
     } else if view.class_name(id)==Some("HingeConstraint") {
         use crate::rust_host::frame_phases::local_physics::HingeSpin;
         let drive = HingeSpin::received_hinge(enum_field(view,id,"ActuatorType",0)?,|key|field(view,id,key));
-        stops = Some(Box::new(JointStops::Hinge {axes,other_axes,reversed,drive}));
+        stops = Some(Box::new(JointStops::Hinge {axes,other_axes,reversed,drive,oscillator:None}));
         (None,f64::INFINITY)
     } else if view.class_name(id)==Some("TorsionSpringConstraint") {
         let spring = TorsionSpring::received(|key|field(view,id,key));
@@ -937,7 +937,6 @@ pub(crate) struct ReactionDrive {
 
 #[derive(Default)]
 pub(crate) struct Scene {
-    pub step_time: f64,
     pub disjoint_flight: bool,
     // Only populated for the current physical step. Unresolved local
     // bodies still block nearby sweeps at their last authoritative pose.
@@ -1255,7 +1254,7 @@ impl Scene {
         }
     }
     pub fn reactions<'a>(&'a self,view: &WorldView, ids: impl Iterator<Item=&'a String>,
-        active: impl Fn(&str)->bool) -> Vec<Reaction> {
+        active: impl Fn(&str)->bool, start: impl Fn(&str)->f64) -> Vec<Reaction> {
         let mut rows = Vec::new();
         let candidates = ids.filter_map(|id| self.forces.get_key_value(id.as_str()))
             .flat_map(|(first,drives)| drives.iter().map(move |drive| (first,drive)));
@@ -1264,7 +1263,7 @@ impl Scene {
             if class.is_some_and(two_end_drive) {
                 let Some(Ok((a,b,settings))) = distance_ends(view,drive,Some(first)) else { continue };
                 if !active(&b.0) { continue; }
-                let Some(drives) = joint_drives(view,drive,a.1,b.1,false,settings,self.step_time) else { continue };
+                let Some(drives) = joint_drives(view,drive,a.1,b.1,false,settings,start(first)) else { continue };
                 let reacts = class!=Some("LineForce") || field(view,drive,"ReactionForceEnabled")==Some(json!(true));
                 for mut d in drives.into_iter().flatten() {
                     if d.centered { d.target = [0.;3]; }
@@ -1317,17 +1316,18 @@ impl Scene {
         rows
     }
 
+    #[cfg(test)]
     pub fn loads(
         &self,
         view: &WorldView,
         id: &str,
         size: [f64; 3],
     ) -> Result<Loads, &'static str> {
-        self.independent_loads(view,id,size,&[])
+        self.independent_loads(view,id,size,&[],0.)
     }
 
     pub fn independent_loads(&self, view: &WorldView, id: &str, size: [f64;3],
-        coupled: &[Reaction]) -> Result<Loads,&'static str> {
+        coupled: &[Reaction],start:f64) -> Result<Loads,&'static str> {
         if self.unsupported_forces.contains(id) {
             return Err("force_class_unsupported");
         }
@@ -1363,7 +1363,7 @@ impl Scene {
                     let missing = "distance_reference_unavailable";
                     let base = crate::character_contacts::received_frame(view,&b.0).ok_or(missing)?;
                     let goal = crate::character_contacts::mul(&base,&b.1);
-                    let drives = joint_drives(view,force,a.1,goal,reversed,settings,self.step_time).ok_or(missing)?;
+                    let drives = joint_drives(view,force,a.1,goal,reversed,settings,start).ok_or(missing)?;
                     let node = view.read_only_node(&b.0).ok_or(missing)?;
                     let motion = crate::live_physics::SurfaceMotion::received(view,&node,base.0);
                     for mut d in drives.into_iter().flatten() {
