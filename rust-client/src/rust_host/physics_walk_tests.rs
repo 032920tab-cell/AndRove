@@ -2092,6 +2092,44 @@ fn moving_wall_cannot_push_a_walker_through_a_fixed_wall() {
 }
 
 #[test]
+fn spinning_beam_strikes_head_before_passing_below_it() {
+    for grounded in [false, true] {
+        run_after(&format!(r#"
+            workspace.Gravity=0
+            root.CFrame=CFrame.new(0,53,0)
+            if {grounded} then block(0,49.5,0,40,1,40) end
+            local beam=block(4,54.25,0,10,.1,.1)
+            beam.CFrame=beam.CFrame*CFrame.Angles(0,0,-math.pi/4)
+            beam.Anchored=false
+            beam.AssemblyAngularVelocity=v(0,0,30*math.pi)
+            h:Move(Vector3.zero,false)
+            root:BindToCollisionSummaries(function(rows)
+                for _,hit in rows do if hit.Part1==beam then contact=contact or hit end end
+            end)
+            steps(1)
+            wasGrounded={grounded}
+            height=root.Position.Y
+            vertical=root.AssemblyLinearVelocity.Y
+            floorMaterial=h.FloorMaterial
+            spin=beam.AssemblyAngularVelocity.Z
+        "#),r#"
+            assert(contact,"missed rotating overhead beam")
+            local expected=(math.pi/4-math.asin(.8/4))/(30*math.pi)
+            assert(math.abs(contact.Time-expected)<.00001,tostring(contact.Time))
+            assert(contact.Normal.Y<-.97,tostring(contact.Normal))
+            assert(math.abs(contact.Point.Y-(54.25+.75*math.sqrt(.96)))<.001,tostring(contact.Point))
+            assert(spin<30*math.pi-.01,tostring(spin))
+            if wasGrounded then
+                assert(height>=52.999 and vertical>=-.001,tostring(height))
+            else
+                assert(floorMaterial==Enum.Material.Air,tostring(floorMaterial))
+                assert(vertical<0,tostring(vertical))
+            end
+        "#)
+    }
+}
+
+#[test]
 fn spinning_beam_hits_a_stationary_torso_between_clear_endpoints() {
     run_after(r#"
         workspace.Gravity=0

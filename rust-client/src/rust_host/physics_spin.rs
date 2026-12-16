@@ -239,7 +239,10 @@ pub(super) fn walker_impact(body: &SimulatedAssembly, member: MemberView<'_>, ri
                 let point = sub3([bottom[0], y, bottom[2]], scale3(normal, radius));
                 let surface = flight.velocity(t, point, angular);
                 let closing = dot3(sub3(surface, velocity), normal);
-                if normal[1].abs() > 1e-6 || closing <= 1e-7 || gap < -1e-5 { break; }
+                // Upward normals belong to the landing solver. A downward
+                // normal at the upper cap is a head strike, even when the
+                // part has already cleared the head at the end of the arc.
+                if normal[1] > 1e-6 || closing <= 1e-7 || gap < -1e-5 { break; }
                 return Some(WalkerImpact {
                     fraction: elapsed / duration, normal, arm: sub3(point, flight.pivot(t)),
                     velocity: surface, height: y + velocity[1] * (duration - elapsed),
