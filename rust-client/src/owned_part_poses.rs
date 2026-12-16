@@ -132,7 +132,8 @@ fn inactive_link(view:&WorldView,joint:&str,parts:&[Option<Arc<str>>;2],legacy:b
 }
 
 fn assembly_link(class:&str, parents:&HashMap<String,String>) -> bool {
-    matches!(class,"WeldConstraint"|"AnimationConstraint") || is_a(class,"JointInstance",parents)
+    matches!(class,"WeldConstraint"|"AnimationConstraint") || (is_a(class,"JointInstance",parents)
+        && !crate::rust_host::frame_phases::local_physics::legacy_axis(class))
         || (is_a(class,"Constraint",parents) && (class=="HingeConstraint" || !crate::owned_part_scene::two_end_drive(class)) && !matches!(class,
             "VectorForce" | "Torque" | "AngularVelocity" | "LinearVelocity" |
             "AlignOrientation" | "AlignPosition" | "NoCollisionConstraint"))

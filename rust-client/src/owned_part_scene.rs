@@ -702,8 +702,10 @@ pub(crate) fn kinematic(view:&WorldView,id:&str) -> bool {
     view.get_property(id,"IsKinematic").map_or_else(||!received::constructor_known(view,id),|v|v!=false)
 }
 
+use crate::rust_host::frame_phases::local_physics::{legacy_axis,rotate_basis};
+
 pub(crate) fn two_end_drive(class:&str) -> bool {
-    matches!(class,"SpringConstraint"|"RopeConstraint"|"RodConstraint"|"LineForce"|"PlaneConstraint"|
+    legacy_axis(class) || matches!(class,"SpringConstraint"|"RopeConstraint"|"RodConstraint"|"LineForce"|"PlaneConstraint"|"Plane"|
         "BallSocketConstraint"|"UniversalConstraint"|"TorsionSpringConstraint"|"HingeConstraint"|
         "PrismaticConstraint"|"CylindricalConstraint"|"AnimationConstraint")
 }
@@ -745,6 +747,24 @@ fn distance_ends(view:&WorldView,id:&str,first_only:Option<&str>)
     if field(view,id,"Enabled")==Some(json!(false)) { return None; }
     let animation = view.class_name(id)==Some("AnimationConstraint");
     if animation && kinematic(view,id) { return None; }
+    if view.class_name(id).is_some_and(legacy_axis) {
+        let first = view.get_property(id,"Part0")?;
+        let second = view.get_property(id,"Part1")?;
+        let a = first["$ref"].as_str()?;
+        let b = second["$ref"].as_str()?;
+        if a==b || first_only.is_some_and(|p|p!=a) { return None; }
+        let root = workspace(view,a)?;
+        if workspace(view,b)?!=root || (workspace(view,id).as_ref()!=Some(&root)
+            && view.parent(id).and_then(|p|view.class_name(p))!=Some("JointsService")) { return None; }
+        let frame = |key| match view.get_property(id,key) {
+            Some(v) => crate::character_contacts::parse_frame(&v).map(rotate_basis),
+            None => received::constructor_known(view,id).then(||rotate_basis(([0.;3],rove_client_core::physics::IDENTITY_ROTATION))),
+        };
+        return Some(match (frame("C0"),frame("C1")) {
+            (Some(x),Some(y)) => Ok(((a.to_owned(),x),(b.to_owned(),y),None)),
+            _ => Err("distance_reference_unavailable"),
+        });
+    }
     let root = workspace(view,id)?;
     let endpoint = |key| {
         let reference = view.get_property(id,key)?;
@@ -769,11 +789,11 @@ fn distance_ends(view:&WorldView,id:&str,first_only:Option<&str>)
 }
 
 fn joint_drives(view:&WorldView,id:&str,mut a:crate::character_contacts::Frame,
-    mut b:crate::character_contacts::Frame,reversed:bool,settings:Option<AnimationSettings>)
+    mut b:crate::character_contacts::Frame,reversed:bool,settings:Option<AnimationSettings>,time:f64)
     -> Option<[Option<crate::rust_host::frame_phases::local_physics::OwnedPosition>;2]> {
     use crate::rust_host::frame_phases::local_physics::{JointStops,OwnedPosition};
     let Some(settings) = settings else {
-        return Some([Some(distance_drive(view,id,a,b,reversed)?),None]);
+        return Some([Some(distance_drive(view,id,a,b,reversed,time)?),None]);
     };
     // Transform is relative to Attachment0 even when Attachment1 is the simulated end.
     if let Some(value) = view.get_property(id,"Transform") {
@@ -787,7 +807,7 @@ fn joint_drives(view:&WorldView,id:&str,mut a:crate::character_contacts::Frame,
 }
 
 fn distance_drive(view:&WorldView,id:&str,(offset,axes):crate::character_contacts::Frame,
-    (target,other_axes):crate::character_contacts::Frame,reversed:bool)
+    (target,other_axes):crate::character_contacts::Frame,reversed:bool,time:f64)
     -> Option<crate::rust_host::frame_phases::local_physics::OwnedPosition> {
     use crate::rust_host::frame_phases::local_physics::{DistanceDrive,Winch,JointStops,Socket,TorsionSpring};
     let number = |key,default:f64| match field(view,id,key) {
@@ -808,6 +828,21 @@ fn distance_drive(view:&WorldView,id:&str,(offset,axes):crate::character_contact
         let rail = Rail::received(enum_field(view,id,"ActuatorType",0)?,angular,|key|field(view,id,key));
         stops = Some(Box::new(JointStops::Rail {axes,other_axes,reversed,rail}));
         (None,f64::INFINITY)
+    } else if let Some(class) = view.class_name(id).filter(|c|legacy_axis(c)) {
+        use crate::rust_host::frame_phases::local_physics::HingeSpin;
+        let reference = view.get_property(id,"Part0")?;
+        let part = reference["$ref"].as_str()?;
+        // The anchored end may already have been transformed to world space.
+        let axis = match view.get_property(id,"C0") {
+            Some(v) => { let (_,r) = crate::character_contacts::parse_frame(&v)?; [r[2],r[5],r[8]] }
+            None => [0.,0.,1.],
+        };
+        let drive = HingeSpin::received_surface(class,touch_shape(view,part).unwrap_or(1) as u8,axis,
+            view.get_property(id,"BaseAngle").and_then(|v|v.as_f64()).unwrap_or(0.),
+            |key|view.get_property(part,key),||workspace(view,part)
+                .and_then(|w|view.get_property(&w,"DistributedGameTime")).and_then(|v|v.as_f64()).unwrap_or(time));
+        stops = Some(Box::new(JointStops::Hinge {axes,other_axes,reversed,drive}));
+        (None,f64::INFINITY)
     } else if view.class_name(id)==Some("HingeConstraint") {
         use crate::rust_host::frame_phases::local_physics::HingeSpin;
         let drive = HingeSpin::received_hinge(enum_field(view,id,"ActuatorType",0)?,|key|field(view,id,key));
@@ -817,7 +852,7 @@ fn distance_drive(view:&WorldView,id:&str,(offset,axes):crate::character_contact
         let spring = TorsionSpring::received(|key|field(view,id,key));
         stops = Some(Box::new(JointStops::Torsion {axes,other_axes,spring}));
         (None,f64::INFINITY)
-    } else if view.class_name(id)==Some("PlaneConstraint") {
+    } else if matches!(view.class_name(id),Some("PlaneConstraint"|"Plane")) {
         let basis = if reversed {other_axes} else {axes};
         let normal = [basis[0],basis[3],basis[6]];
         (Some(DistanceDrive::Plane {normal,reversed}),f64::INFINITY)
@@ -902,6 +937,7 @@ pub(crate) struct ReactionDrive {
 
 #[derive(Default)]
 pub(crate) struct Scene {
+    pub step_time: f64,
     pub disjoint_flight: bool,
     // Only populated for the current physical step. Unresolved local
     // bodies still block nearby sweeps at their last authoritative pose.
@@ -1010,6 +1046,16 @@ impl Scene {
                 if let ReadOnlyField::Value(p) = n.parent() {
                     listeners.insert(shared_node_id(view, p));
                 }
+            }
+            if legacy_axis(n.class_name()) {
+                out.pair_rules.insert(n.shared_id());
+                for key in ["Part0","Part1"] {
+                    let Some(reference) = n.property(key) else { continue };
+                    if let Some(part) = reference["$ref"].as_str() {
+                        out.forces.entry(shared_node_id(view,part)).or_default().push(n.shared_id());
+                    }
+                }
+                return;
             }
             if two_end_drive(n.class_name()) {
                 let Some(root) = node_workspace(view,&n) else { return };
@@ -1218,7 +1264,7 @@ impl Scene {
             if class.is_some_and(two_end_drive) {
                 let Some(Ok((a,b,settings))) = distance_ends(view,drive,Some(first)) else { continue };
                 if !active(&b.0) { continue; }
-                let Some(drives) = joint_drives(view,drive,a.1,b.1,false,settings) else { continue };
+                let Some(drives) = joint_drives(view,drive,a.1,b.1,false,settings,self.step_time) else { continue };
                 let reacts = class!=Some("LineForce") || field(view,drive,"ReactionForceEnabled")==Some(json!(true));
                 for mut d in drives.into_iter().flatten() {
                     if d.centered { d.target = [0.;3]; }
@@ -1317,7 +1363,7 @@ impl Scene {
                     let missing = "distance_reference_unavailable";
                     let base = crate::character_contacts::received_frame(view,&b.0).ok_or(missing)?;
                     let goal = crate::character_contacts::mul(&base,&b.1);
-                    let drives = joint_drives(view,force,a.1,goal,reversed,settings).ok_or(missing)?;
+                    let drives = joint_drives(view,force,a.1,goal,reversed,settings,self.step_time).ok_or(missing)?;
                     let node = view.read_only_node(&b.0).ok_or(missing)?;
                     let motion = crate::live_physics::SurfaceMotion::received(view,&node,base.0);
                     for mut d in drives.into_iter().flatten() {

@@ -662,6 +662,7 @@ impl Simulation {
             return output;
         }
         self.refresh_scene(view, parents);
+        self.scene.step_time = now;
         // Stream-out/recreation or changed listener authority does not invent
         // TouchEnded. A later supported step may establish a new contact.
         self.active.retain(|(a, b), (ga, gb)| {
@@ -1089,6 +1090,32 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_surface_rotate_uses_joint_z_and_part_zero_input() {
+        for (class,input,expected) in [("Rotate",12,3.),("RotateV",12,6.),("RotateV",13,-12.),
+            ("RotateV",0,3.),("RotateP",12,9.)] {
+            let parents = HashMap::from([("Part".into(),"BasePart".into()),(class.into(),"JointInstance".into())]);
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"DistributedGameTime":3.}},
+                {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
+                    "BackSurfaceInput":input,"BackParamB":if input==13 {std::f64::consts::FRAC_PI_2} else {0.1},
+                    "BackParamA":0.2,"CFrame":{"position":[0,0,0],"rotation_id":2}}},
+                {"id":"wheel","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+                {"id":"joint","class_name":class,"parent":"base","received_creation_complete":true,
+                    "properties":{"Part0":{"$ref":"base"},"Part1":{"$ref":"wheel"},"BaseAngle":0.05,
+                        "C0":{"position":[2,0,0],"rotation_id":2}}}
+            ]));
+            let view = store.view();
+            let scene = Scene::build(&view,&parents);
+            let loads = scene.loads(&view,"wheel",[2.;3]).unwrap();
+            let start = PartFrame {id:1,position:[2.,0.,0.],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[0.,1.,0.],angular:[1.,0.,3.]};
+            let out = dynamics::step_traced(&start,[2.;3],1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+            assert!(out.linear.iter().all(|v|v.abs()<1e-8) && out.angular[0].abs()<1e-8,"{class}: {out:?}");
+            assert!((out.angular[2]-expected).abs()<1e-6,"{class} {input}: {out:?}");
+        }
+    }
+
+    #[test]
     fn owned_rail_travel_stops_and_motors() {
         for class in ["PrismaticConstraint","CylindricalConstraint"] {
             let cylinder = class=="CylindricalConstraint";
@@ -1192,19 +1219,22 @@ mod scene_cache_tests {
 
     #[test]
     fn owned_joints_react_by_mass_and_inertia() {
-        for (class,a,b) in ["PlaneConstraint","BallSocketConstraint","TorsionSpringConstraint","HingeConstraint",
+        for (class,a,b) in ["Plane","PlaneConstraint","RotateV","BallSocketConstraint","TorsionSpringConstraint","HingeConstraint",
             "PrismaticConstraint","CylindricalConstraint","AnimationConstraint"].into_iter()
             .flat_map(|c|[(c,"a","b"),(c,"b","a")]) {
             let torsion = class=="TorsionSpringConstraint";
             let frame = if torsion {json!({"position":[0,1,0],"rotation":[0,-1,0,1,0,0,0,0,1]})}
                 else {json!({"position":[0,1,0],"rotation_id":2})};
-            let parents = HashMap::from([("Part".into(),"BasePart".into()),(class.into(),"Constraint".into())]);
+            let parent = if class=="RotateV" {"JointInstance"} else {"Constraint"};
+            let parents = HashMap::from([("Part".into(),"BasePart".into()),(class.into(),parent.into())]);
             let store = created(json!([
                 {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
                 {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
-                    "properties":{"Mass":2.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}},
+                    "properties":{"Mass":2.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false,
+                        "BackSurfaceInput":12,"BackParamB":0.1}},
                 {"id":"1:2","class_name":"Part","parent":"ws","received_creation_complete":true,
                     "properties":{"Mass":4.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false,
+                        "BackSurfaceInput":12,"BackParamB":0.1,
                         "CFrame":{"position":[4,0,0],"rotation_id":2}}},
                 {"id":"a","class_name":"Attachment","parent":"1:1","properties":{
                     "CFrame":{"position":[0,1,0],"rotation_id":2}}},
@@ -1212,6 +1242,8 @@ mod scene_cache_tests {
                     "CFrame":frame}},
                 {"id":"joint","class_name":class,"parent":"ws","received_creation_complete":true,
                     "properties":{"Enabled":true,"Attachment0":{"$ref":a},"Attachment1":{"$ref":b},
+                        "Part0":{"$ref":if a=="a" {"1:1"} else {"1:2"}},
+                        "Part1":{"$ref":if b=="b" {"1:2"} else {"1:1"}},
                         "MaxTorque":160.,"MaxForce":240.,"Stiffness":1000.,"ActuatorType":1,
                         "MotorMaxTorque":160.,"AngularVelocity":5.,"MotorMaxForce":240.,"Velocity":7.}}
             ]));
@@ -1242,6 +1274,12 @@ mod scene_cache_tests {
                 let x = if torsion {4.*i as f64} else {8./3.};
                 let spin = if torsion {[0.5,-0.25][i]} else {0.};
                 assert!((part.position[0]-x).abs()<1e-6,"{part:?}");
+                if class=="RotateV" {
+                    let rate = [-4.,2.][i] * if a=="a" {1.} else {-1.};
+                    assert!((part.angular[2]-rate).abs()<1e-7,"{part:?}");
+                    assert_eq!(part.linear,[0.;3]);
+                    continue;
+                }
                 if class=="HingeConstraint" {
                     // I_pivot = I_center + m*r^2. Each center must move
                     // opposite its socket velocity to keep the pin stationary.

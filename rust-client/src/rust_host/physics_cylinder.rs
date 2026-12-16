@@ -65,13 +65,31 @@ impl Spin {
             }
             _ => return Self::passive_hinge(),
         };
+        Self::surface_input(cls,input,read_number(ctx,id,"BaseAngle").unwrap_or(0.))
+    }
+
+    pub(crate) fn received_surface(cls:&str,shape:u8,axis:[f64;3],base:f64,
+        field:impl Fn(&str)->Option<serde_json::Value>,time:impl FnOnce()->f64) -> Self {
+        if cls=="Rotate" { return Self::passive_hinge(); }
+        let face = ["Right","Top","Back","Left","Bottom","Front"][geometry::surface_joints::surface_axis(shape,axis)];
+        let param = |suffix,default|field(&format!("{face}Param{suffix}")).and_then(|v|v.as_f64()).unwrap_or(default);
+        let input = match field(&format!("{face}SurfaceInput")).and_then(|v|
+            v.as_i64().or_else(||v["$enum"]["value"].as_i64()).or_else(||v["$enum"].as_i64())) {
+            Some(12) => param("B",0.5),
+            Some(13) => param("A",-0.5)*(time()*param("B",0.5)).sin(),
+            _ => return Self::passive_hinge(),
+        };
+        Self::surface_input(cls,input,base)
+    }
+
+    fn surface_input(cls:&str,input:f64,base:f64) -> Self {
         if !input.is_finite() { return Self::passive_hinge(); }
         if cls == "RotateV" {
             Self::wheel(input * 60., f64::INFINITY)
         } else {
             Self {
                 mode: 2,
-                target: read_number(ctx, id, "BaseAngle").unwrap_or(0.) + input,
+                target: base + input,
                 speed: f64::INFINITY,
                 torque: f64::INFINITY,
                 gain: 60.,

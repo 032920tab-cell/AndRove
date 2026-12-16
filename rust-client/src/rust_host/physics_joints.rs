@@ -2,15 +2,18 @@
 //! ids from this WorldRoot; cross-world joints never enter the solver.
 use super::*;
 
-pub(super) fn legacy_axis(cls: &str) -> bool {
+pub(crate) fn legacy_axis(cls: &str) -> bool {
     matches!(cls, "Rotate" | "RotateP" | "RotateV")
 }
 
 // Legacy surface hinges use the joint frame's Z axis (as in the Motor
 // pose path). Reorder Z,X,Y into the solver's X-axis hinge convention.
 pub(super) fn rotate_offset(ctx: &world::WorldRef, id: &str, key: &str) -> Option<AttachmentPose> {
-    let (pos, r) = read_cframe_prop(ctx, id, key)?;
-    Some((pos, [r[2],r[0],r[1],r[5],r[3],r[4],r[8],r[6],r[7]]))
+    Some(rotate_basis(read_cframe_prop(ctx, id, key)?))
+}
+
+pub(crate) fn rotate_basis((pos,r):([f64;3],[f64;9])) -> ([f64;3],[f64;9]) {
+    (pos, [r[2],r[0],r[1],r[5],r[3],r[4],r[8],r[6],r[7]])
 }
 
 pub(super) fn rotate_frames(ctx: &world::WorldRef, id: &str, a: &str, b: &str)

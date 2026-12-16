@@ -66,7 +66,8 @@ mod pivots;
 mod physics_joints;
 #[path = "physics_vehicle.rs"]
 mod vehicle;
-use physics_joints::{legacy_axis, wake_connected, JointInputs};
+pub(crate) use physics_joints::{legacy_axis,rotate_basis};
+use physics_joints::{wake_connected, JointInputs};
 #[path = "physics_contact_blocks.rs"]
 mod contact_blocks;
 #[path = "collision_summaries.rs"]
