@@ -523,6 +523,10 @@ fn cell_of(v: f64) -> i64 {
     (v / CELL).floor().clamp(-1.0e9, 1.0e9) as i64
 }
 
+fn grid_span(c: &Collider) -> (i64, i64, i64, i64) {
+    (cell_of(c.minimum[0]), cell_of(c.maximum[0]), cell_of(c.minimum[2]), cell_of(c.maximum[2]))
+}
+
 impl CollisionWorld {
     /// A small set already culled by a simulation's own broad phase. Keep
     /// the allocation for nearby queries without building another grid.
@@ -534,11 +538,47 @@ impl CollisionWorld {
 
     pub(crate) fn new(colliders: Vec<Collider>) -> Self {
         let mut world = Self { colliders, ..Self::default() };
-        let mut entries: Vec<((i32, i32), u32)> = Vec::new();
+        // Stop sampling early on widely spaced scenes. This only selects
+        // the builder; the sparse path still visits every collider.
+        let mut entries = Vec::new();
+        let mut sparse = false;
+        let (mut left, mut right, mut back, mut front) = (i64::MAX, i64::MIN, i64::MAX, i64::MIN);
+        let mut total = 0usize;
         for (index, c) in world.colliders.iter().enumerate() {
-            let (x0, x1, z0, z1) = (cell_of(c.minimum[0]), cell_of(c.maximum[0]), cell_of(c.minimum[2]), cell_of(c.maximum[2]));
+            let (x0, x1, z0, z1) = grid_span(c);
             let count = (x1 - x0 + 1).saturating_mul(z1 - z0 + 1);
             if count > MAX_CELLS_PER_COLLIDER || x0 < i32::MIN as i64 || x1 > i32::MAX as i64 || z0 < i32::MIN as i64 || z1 > i32::MAX as i64 {
+                world.large.push(index as u32);
+                continue;
+            }
+            total += count as usize;
+            left = left.min(x0);
+            right = right.max(x1);
+            back = back.min(z0);
+            front = front.max(z1);
+            if index == 1023 && (right - left + 1).saturating_mul(front - back + 1) > total as i64 * 4 {
+                sparse = true;
+                break;
+            }
+        }
+        if total == 0 {
+            world.large.shrink_to_fit();
+            world.cell_starts.push(0);
+            return world;
+        }
+        let area = (right - left + 1).saturating_mul(front - back + 1);
+        // A compact scene can count directly into the final offsets.
+        // Never allocate the bounding rectangle of a sparse world.
+        if !sparse && total >= 128 && area <= total as i64 {
+            world.large.shrink_to_fit();
+            world.build_dense(left, back, front - back + 1, area as usize);
+            return world;
+        }
+        if !sparse { entries.reserve_exact(total); }
+        world.large.clear();
+        for (index, c) in world.colliders.iter().enumerate() {
+            let (x0, x1, z0, z1) = grid_span(c);
+            if (x1 - x0 + 1).saturating_mul(z1 - z0 + 1) > MAX_CELLS_PER_COLLIDER {
                 world.large.push(index as u32);
                 continue;
             }
@@ -559,10 +599,55 @@ impl CollisionWorld {
             world.cell_items.push(*index);
         }
         world.cell_starts.push(entries.len() as u32);
+        drop(entries);
         world.large.shrink_to_fit();
         world.cell_keys.shrink_to_fit();
         world.cell_starts.shrink_to_fit();
         world
+    }
+
+    fn build_dense(&mut self, left: i64, back: i64, depth: i64, area: usize) {
+        let visit = |emit: &mut dyn FnMut(usize, u32)| {
+            let mut large = self.large.iter().copied().peekable();
+            for (index, c) in self.colliders.iter().enumerate() {
+                if large.next_if_eq(&(index as u32)).is_some() { continue; }
+                let (x0, x1, z0, z1) = grid_span(c);
+                for x in x0..=x1 {
+                    let base = (x - left) * depth - back;
+                    for z in z0..=z1 {
+                        emit((base + z) as usize, index as u32);
+                    }
+                }
+            }
+        };
+        let starts = &mut self.cell_starts;
+        starts.resize(area + 1, 0);
+        visit(&mut |cell, _| starts[cell] += 1);
+        let mut total = 0;
+        for count in &mut starts[..area] {
+            let n = *count;
+            *count = total;
+            total += n;
+        }
+        self.cell_items.resize(total as usize, 0);
+        visit(&mut |cell, id| {
+            self.cell_items[starts[cell] as usize] = id;
+            starts[cell] += 1;
+        });
+        // Cursors now mark run ends. Compact occupied cells in place
+        // while restoring starts and retaining insertion order per cell.
+        let mut previous = 0;
+        for i in 0..area {
+            let end = starts[i];
+            if end == previous { continue; }
+            starts[self.cell_keys.len()] = previous;
+            self.cell_keys.push(((left + i as i64 / depth) as i32, (back + i as i64 % depth) as i32));
+            previous = end;
+        }
+        starts.truncate(self.cell_keys.len() + 1);
+        starts[self.cell_keys.len()] = total;
+        starts.shrink_to_fit();
+        self.cell_keys.shrink_to_fit();
     }
 
     pub(crate) fn from_aabbs(surfaces: &[Aabb]) -> Self {
@@ -984,6 +1069,24 @@ mod tests {
                 .collect();
             assert_eq!(got, expected, "query {q}");
         }
+    }
+
+    #[test]
+    fn dense_grid_preserves_empty_cells_negative_coordinates_and_large_order() {
+        let a = Collider::new(ShapeKind::Block, [-24., 0., -24.], I, [8.; 3], false).unwrap();
+        let b = Collider::new(ShapeKind::Block, [16., 0., 16.], I, [8.; 3], false).unwrap();
+        let large = Collider::new(ShapeKind::Block, [0.; 3], I, [2000.; 3], false).unwrap();
+        let mut parts = vec![a, large, b, large];
+        parts.extend([a, b].into_iter().cycle().take(200));
+        let world = CollisionWorld::new(parts);
+        assert_eq!(world.cell_keys, [(-2,-2), (0,0), (0,1), (1,0), (1,1)]);
+        assert_eq!(world.cell_starts, [0, 101, 202, 303, 404, 505]);
+        let mut out = Vec::new();
+        world.query([-32.; 3], [32.; 3], &mut out);
+        assert_eq!(&out[..4], &[1, 3, 0, 2]);
+        assert!(out[4..].iter().copied().eq(4..204));
+        world.query([-8.; 3], [-8.; 3], &mut out);
+        assert_eq!(out, [1, 3]);
     }
 
     #[test]
