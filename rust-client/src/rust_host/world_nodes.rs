@@ -1064,9 +1064,14 @@ impl NodeMap {
         &mut self,
         id: &str,
         projected: crate::engine_world_projection::ProjectedNode,
+        visual_only: bool,
     ) {
-        self.note_header_write(id);
-        self.note_mutation(id);
+        if visual_only {
+            self.note_visual_write(id);
+        } else {
+            self.note_header_write(id);
+            self.note_mutation(id);
+        }
         if let Some(entry) = self
             .records
             .find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)
@@ -1164,7 +1169,7 @@ impl NodeMap {
         }
     }
     /// Visual part edits synchronize normally but leave spatial caches intact.
-    pub(crate) fn visual_data_mut(&mut self, id: &str) -> Option<&mut super::NodeData> {
+    fn note_visual_write(&mut self, id: &str) {
         self.bump_epoch();
         if let Some(log) = self.sync_log.get_mut() {
             // A pending pose or general edit must stay visible to physics.
@@ -1178,6 +1183,16 @@ impl NodeMap {
                 log.poses[i / 64] &= !(1 << (i % 64));
             }
         }
+    }
+
+    pub(super) fn visual_node_mut(&mut self, id: &str) -> Option<&mut Node> {
+        self.note_visual_write(id);
+        let entry = self.records.find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)?;
+        Some(Rc::make_mut(entry).node_mut())
+    }
+
+    pub(crate) fn visual_data_mut(&mut self, id: &str) -> Option<&mut super::NodeData> {
+        self.note_visual_write(id);
         self.edit_data(id)
     }
 
@@ -1589,15 +1604,15 @@ impl NodeMap {
     }
 
     pub fn compact_destroyed(&mut self, id: &str) {
+        // Delta cleanup probes every edited node, including live parts.
+        // A no-op must not turn a visual edit into a second, general write.
+        if !self.entry(id).is_some_and(NodeEntry::can_compact_destroyed) {
+            return;
+        }
         self.note_header_write(id);
         self.bump_epoch_for(id);
-        if let Some(entry) = self
-            .records
-            .find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)
-        {
-            if entry.can_compact_destroyed() {
-                Rc::make_mut(entry).compact_destroyed();
-            }
+        if let Some(entry) = self.records.find_mut(self.hashes.hash_one(id), |entry| entry.id() == id) {
+            Rc::make_mut(entry).compact_destroyed();
         }
     }
     pub fn remove(&mut self, id: &str) -> Option<Node> {

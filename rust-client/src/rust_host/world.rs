@@ -2002,6 +2002,13 @@ impl World {
                     }
 
                     let projected = shared.and_then(|v| v.lookup_node(&id));
+                    // Only skip spatial invalidation when every field is
+                    // cosmetic. A set can carry a map and a single property.
+                    let visual_only = (single_key.is_some() || set_fields.is_some_and(|m| !m.is_empty()))
+                        && single_key.is_none_or(visual_part_property)
+                        && set_fields.is_none_or(|m| m.keys().all(|key| visual_part_property(key)))
+                        && !a.contains_key("attribute_snapshot") && !a.contains_key("tag_snapshot")
+                        && self.nodes.class_name(&id).is_some_and(|c| class_is_a(c, "BasePart"));
                     // Fast path for live updates on untouched projected stubs: keep the
                     // entry as a 24-byte stub instead of expanding a full `Box<Node>`.
                     if a.get("attribute_snapshot").is_none() && a.get("tag_snapshot").is_none() {
@@ -2058,7 +2065,7 @@ impl World {
                                             }
                                             if headers_match {
                                                 remember_node(&self.nodes, before_nodes, &id);
-                                                self.nodes.update_stub_projected(&id, proj.clone());
+                                                self.nodes.update_stub_projected(&id, proj.clone(), visual_only);
                                                 continue;
                                             }
                                         }
@@ -2096,7 +2103,11 @@ impl World {
                     let keeps_local_pose =
                         fields.contains_key("ReplicationPV") && self.simulates_locally(&id);
                     remember_node(&self.nodes, before_nodes, &id);
-                    let node = self.nodes.get_mut(&id).unwrap();
+                    let node = if visual_only {
+                        self.nodes.visual_node_mut(&id)
+                    } else {
+                        self.nodes.get_mut(&id)
+                    }.unwrap();
                     super::movement::clear_received_attachment_overrides(
                         node,
                         fields,
@@ -2205,7 +2216,7 @@ impl World {
                                 proj.raw().metadata_field("attributes", &key).as_ref() == Some(value)
                             })
                         {
-                            self.nodes.update_stub_projected(&id, proj.clone());
+                            self.nodes.update_stub_projected(&id, proj.clone(), false);
                             continue;
                         }
                     }
@@ -5771,6 +5782,10 @@ pub fn set_engine_property(
             node.parent = ref_id(&value);
         }
         std::ops::DerefMut::deref_mut(node)
+    } else if visual_part_property(key)
+        && world.nodes.class_name(id).is_some_and(|c| class_is_a(c, "BasePart"))
+    {
+        world.nodes.visual_data_mut(id).ok_or_else(unknown)?
     } else {
         // Header fields are unchanged: keep an untouched record shared.
         world.nodes.data_mut(id).ok_or_else(unknown)?

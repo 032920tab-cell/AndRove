@@ -12707,6 +12707,38 @@ mod tests {
     }
 
     #[test]
+    fn received_visual_changes_keep_sleepers_idle_until_support_changes() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            box=Instance.new("Part",workspace)
+            box.Size=Vector3.new(2,2,2)
+            box.CFrame=CFrame.new(0,6,0)
+            box.AssemblyLinearVelocity=Vector3.new(0,-1,0)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 40, 1./60.);
+        let state = ensure_state(&lua);
+        assert!(state.borrow().active_roots.is_empty());
+        let before = state.borrow().runs;
+        let receive = |sequence: u64, fields: Json| {
+            ctx.borrow_mut().apply_delta(&json!({
+                "version":1,"delta":true,"sequence":sequence,"actions":[
+                    {"sequence":sequence,"kind":"set","id":"floor","fields":fields}
+                ]
+            }), None).unwrap();
+            pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+        };
+        receive(1, json!({"Transparency":0.5,"CastShadow":false}));
+        lua.load("assert(workspace.Baseplate.Transparency==0.5)").exec().unwrap();
+        world::set_engine_property(&ctx, "floor", "Reflectance", json!(0.25), Some(1)).unwrap();
+        pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+        lua.load("assert(workspace.Baseplate.Reflectance==0.25)").exec().unwrap();
+        let after = state.borrow().runs;
+        receive(2, json!({"Transparency":0.75,"CanCollide":false}));
+        lua.load("assert(box.Position.Y<0.95,box.Position.Y)").exec().unwrap();
+        assert_eq!(after, before, "received visual edit woke the resting box");
+    }
+
+    #[test]
     fn sleeping_box_tracks_mesh_replacement_but_not_visual_changes() {
         let (lua, ctx, sched) = setup_world(Vec::new());
         lua.load(r#"
