@@ -110,8 +110,13 @@ impl Collider {
         if self.kind == ShapeKind::Ball {
             return self.ball_impact(start, 0., dir, radius, limit).map(|(t, n, _)| (t, n));
         }
-        if self.horizontal_cylinder(dir, radius) {
-            return self.horizontal_cylinder_impact(start, 0., dir, radius, limit).map(|(t, n, _)| (t, n));
+        if self.upright_cylinder() && radius > 0. {
+            if dir[0] == 0. && dir[2] == 0. {
+                return self.vertical_cylinder_impact(start, 0., dir[1], radius, limit).map(|(t, n, _)| (t, n));
+            }
+            if dir[1] == 0. {
+                return self.horizontal_cylinder_impact(start, 0., dir, radius, limit).map(|(t, n, _)| (t, n));
+            }
         }
         let mut t = 0.0;
         for _ in 0..20 {
@@ -149,10 +154,33 @@ impl Collider {
         (dot(n, d) < -EPS).then_some((t, n))
     }
 
-    fn horizontal_cylinder(&self, dir: Vec3, radius: f64) -> bool {
-        self.kind == ShapeKind::Cylinder && radius > 0. && dir[1] == 0.
+    fn upright_cylinder(&self) -> bool {
+        self.kind == ShapeKind::Cylinder
             && self.rotation[0].abs() < EPS && self.rotation[6].abs() < EPS
             && self.rotation[3].abs() == 1.
+    }
+
+    // For straight jumps and falls the radial distance is constant. The
+    // leading endpoint reaches either the flat cap or its rounded rim.
+    fn vertical_cylinder_impact(&self, bottom: Vec3, height: f64, dy: f64, radius: f64, limit: f64)
+        -> Option<(f64, Vec3, f64)>
+    {
+        if dy.abs() <= EPS { return None; }
+        let x = bottom[0] - self.center[0];
+        let z = bottom[2] - self.center[2];
+        let radial = (x * x + z * z).sqrt();
+        let gap = (radial - self.half[1].min(self.half[2])).max(0.);
+        if gap >= radius { return None; }
+        let reach = ((radius - gap) * (radius + gap)).sqrt();
+        let (y, plane) = if dy > 0. {
+            (bottom[1] + height, self.minimum[1] - reach)
+        } else {
+            (bottom[1], self.maximum[1] + reach)
+        };
+        let t = (plane - y) / dy;
+        if t < -1e-6 || t > limit { return None; }
+        let scale = if gap > 0. { gap / (radius * radial) } else { 0. };
+        Some((t.max(0.), [x * scale, -dy.signum() * reach / radius, z * scale], y))
     }
 
     // Horizontal motion keeps the gap between the two vertical intervals
@@ -234,8 +262,13 @@ impl Collider {
         if self.kind == ShapeKind::Ball {
             return self.ball_impact(bottom, height, dir, radius, limit);
         }
-        if self.horizontal_cylinder(dir, radius) {
-            return self.horizontal_cylinder_impact(bottom, height, dir, radius, limit);
+        if self.upright_cylinder() && radius > 0. {
+            if dir[0] == 0. && dir[2] == 0. {
+                return self.vertical_cylinder_impact(bottom, height, dir[1], radius, limit);
+            }
+            if dir[1] == 0. {
+                return self.horizontal_cylinder_impact(bottom, height, dir, radius, limit);
+            }
         }
         let mut t = 0.;
         for _ in 0..20 {
@@ -1155,6 +1188,21 @@ impl CollisionWorld {
         let mut best = None;
         for &i in scratch.iter() {
             let shape = &self.colliders[i as usize];
+            if linear[0] == 0. && linear[2] == 0. && radius > 0. && shape.upright_cylinder() {
+                // Convert the exact rise at contact back to jump time.
+                let Some((rise, normal, _)) = shape.vertical_cylinder_impact(
+                    start, 0., 1., radius, at(limit)[1] - start[1],
+                ) else { continue };
+                let speed = (linear[1] * linear[1] + 4. * bend * rise).max(0.).sqrt();
+                if speed * -normal[1] > EPS && accept(normal) {
+                    let t = 2. * rise / (linear[1] + speed);
+                    if t <= limit {
+                        limit = t;
+                        best = Some((t, RayHit { position: at(t), normal, collider: i, distance: rise }));
+                    }
+                }
+                continue;
+            }
             let mut t = 0.;
             for _ in 0..20 {
                 let position = at(t);
@@ -1291,6 +1339,28 @@ mod tests {
         assert!(hit.normal[1] > 0.0 && hit.normal[2] < 0.0);
         let hit = wedge.raycast([0.0, 500.4, 50.0], [0.0, 0.0, -1.0], 100.0, &mut s).unwrap();
         assert!((hit.position[2] - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn vertical_cylinder_sweeps_and_jump_arcs_resolve_cap_and_rim() {
+        let rotation = [0., -1., 0., 1., 0., 0., 0., 0., 1.];
+        let c = Collider::new(ShapeKind::Cylinder, [0.; 3], rotation, [2., 2., 4.], false).unwrap();
+        for sign in [-1., 1.] {
+            let dir = [0., -sign, 0.];
+            let sweep = |x| c.capsule_impact([x, 9. * sign - 1., 0.], 2., dir, 0.75, 20.);
+            assert_eq!(sweep(0.), Some((6.25, [0., sign, 0.], 8. * sign)));
+            assert_eq!(sweep(1.75), None);
+            assert_eq!(sweep(1.75000001), None);
+            let (t, n, y) = sweep(1.45).unwrap();
+            assert!((t - 6.4).abs() < 1e-10 && y == 8. * sign);
+            assert!((n[0] - 0.6).abs() < 1e-10 && (n[1] - sign * 0.8).abs() < 1e-10);
+            assert!(c.sphere_impact([1.45, y, 0.], dir, 0.75, 6.39).is_none());
+        }
+        let world = CollisionWorld::new(vec![c]);
+        let jump = |x| world.jump_head([x, -8., 0.], [0., 16., 0.], -6.4, 0.75, &mut Vec::new());
+        let (t, hit) = jump(1.45).unwrap();
+        assert!((t - 0.5).abs() < 1e-10 && (hit.position[1] + 1.6).abs() < 1e-10);
+        assert!(jump(1.75).is_none());
     }
 
     #[test]
