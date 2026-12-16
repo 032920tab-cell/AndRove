@@ -3228,7 +3228,10 @@ fn cast_ray_rows<'a>(
                             if let Some((distance, normal)) = hit.filter(|(d, _)| better(*d, id, &best)) {
                                 cur_limit = distance;
                                 ray_aabb = WorldAabb::from_ray(origin, direction, cur_limit);
-                                best = Some((distance, id, normal, data.get("material").cloned()));
+                                let material = world::local_fields(world, id)
+                                    .and_then(|fields| fields.get("Material"))
+                                    .or_else(|| data.get("material")).cloned();
+                                best = Some((distance, id, normal, material));
                             }
                             continue;
                         }

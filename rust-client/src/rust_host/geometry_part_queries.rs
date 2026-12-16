@@ -17,6 +17,17 @@ const WORK_LIMIT: usize = 1_000_000;
 const MAX_SIDE: f64 = 512.0;
 const MAX_SWEEP: f64 = 1024.0;
 
+fn contact_material(world: &world::World, id: &str) -> mlua::Result<Json> {
+    let material = world::local_fields(world, id)
+        .and_then(|fields| fields.get("Material")).cloned()
+        .or_else(|| world::get_property_from_world(world, id, "CollisionGeometry")
+            .ok()?.get("material").cloned())
+        .or_else(|| world::get_property_from_world(world, id, "Material").ok())
+        .ok_or_else(|| err("hit material is unavailable"))?;
+    material_value(&material)?;
+    Ok(material)
+}
+
 fn charge(work: &mut usize, n: usize) -> mlua::Result<()> {
     *work = work.saturating_add(n);
     if *work > WORK_LIMIT {
@@ -2284,19 +2295,7 @@ fn sweep_world(
                         let target = Body::from_part_pose(pose);
                         if let Some(hit) = sweep(source, &target, motion, cur_limit, &mut work)? {
                             if better(hit.distance, candidate, &best) {
-                                let material = world::get_property_from_world(
-                                    &world,
-                                    candidate,
-                                    "CollisionGeometry",
-                                )
-                                .ok()
-                                .and_then(|v| v.get("material").cloned())
-                                .map(Ok)
-                                .unwrap_or_else(|| {
-                                    world::get_property_from_world(&world, candidate, "Material")
-                                })
-                                .map_err(|_| err("hit material is unavailable"))?;
-                                material_value(&material)?;
+                                let material = contact_material(&world, candidate)?;
                                 cur_limit = hit.distance;
                                 swept_aabb = source
                                     .bounds
@@ -2489,21 +2488,7 @@ fn sweep_world(
                             if let Some(hit) = sweep(source, &target, motion, cur_limit, &mut work)?
                             {
                                 if better(hit.distance, candidate, &best) {
-                                    let material = world::get_property_from_world(
-                                        &world,
-                                        candidate,
-                                        "CollisionGeometry",
-                                    )
-                                    .ok()
-                                    .and_then(|v| v.get("material").cloned())
-                                    .map(Ok)
-                                    .unwrap_or_else(|| {
-                                        world::get_property_from_world(
-                                            &world, candidate, "Material",
-                                        )
-                                    })
-                                    .map_err(|_| err("hit material is unavailable"))?;
-                                    material_value(&material)?;
+                                    let material = contact_material(&world, candidate)?;
                                     cur_limit = hit.distance;
                                     swept_aabb = source
                                         .bounds

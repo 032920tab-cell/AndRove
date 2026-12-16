@@ -482,6 +482,42 @@ fn mesh_source_can_be_swept_scaled_rotated_and_flattened() {
 }
 
 #[test]
+fn copied_mesh_reports_target_material_for_rays_and_shape_casts() {
+    let (v, f) = cube([10., 0., 0.], 1.);
+    let mut mesh = mesh_node("mesh", [10., 0., 0.], [2.; 3], v, f);
+    mesh["properties"]["CollisionGeometry"]["material"] =
+        json!({"$enum":{"type":"Material","value":1088}});
+    run_mesh(mesh, r#"
+        mesh.Position=Vector3.new(40,0,0)
+        local template=mesh:Clone()
+        local dst=Instance.new("MeshPart",workspace)
+        dst.Anchored=true
+        dst.CFrame=CFrame.new(10,0,0)
+        dst.Size=Vector3.new(2,2,2)
+        dst.Material=Enum.Material.Wood
+        dst:ApplyMesh(template)
+        local function check(part, expected)
+            local delta=Vector3.new(20,0,0)
+            local ray=workspace:Raycast(Vector3.new(3,0,0),delta)
+            local sweep=workspace:Shapecast(source,delta)
+            assert(ray.Instance==part and ray.Material==expected,tostring(ray.Material))
+            assert(sweep.Instance==part and sweep.Material==expected,tostring(sweep.Material))
+        end
+        check(dst,Enum.Material.Wood)
+        dst:Destroy()
+        template.CFrame=CFrame.new(10,0,0)
+        template.Parent=workspace
+        check(template,Enum.Material.Metal)
+        template.Material=Enum.Material.Glass
+        check(template,Enum.Material.Glass)
+        local duplicate=template:Clone()
+        template:Destroy()
+        duplicate.Parent=workspace
+        check(duplicate,Enum.Material.Glass)
+    "#);
+}
+
+#[test]
 fn open_meshes_remain_surfaces_and_can_supply_contact_material() {
     let mut mesh = mesh_node(
         "mesh",

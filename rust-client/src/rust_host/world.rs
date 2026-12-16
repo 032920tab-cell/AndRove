@@ -7930,6 +7930,11 @@ pub fn clone_instance_tree(
         // Flattening overrides discards the source pose and dimensions
         // needed to interpret world-space triangle vertices.
         if let Some(geometry) = properties.get_mut("CollisionGeometry") {
+            // A clone flattens local overrides into its base properties.
+            // Don't let the old contact material reappear after flattening.
+            if original.local_overrides.contains_key("Material") && geometry["kind"] == "triangle_mesh" {
+                geometry.as_object_mut().unwrap().remove("material");
+            }
             if original.local_overrides.contains_key("CFrame")
                 || original.local_overrides.contains_key("Size")
             {
