@@ -329,6 +329,29 @@ fn polling_contacts_needs_no_connections_and_does_not_consume_events() {
 }
 
 #[test]
+fn distant_listeners_do_not_starve_nearby_character_contacts() {
+    let mut extra: Vec<_> = (0..MAX_LISTENERS).map(|i|
+        part(&format!("away{i}"),"Far","ws",true,[1.;3],[500.,500.,500.])).collect();
+    extra.push(part("zznear","Near","ws",true,[0.5;3],[0.,4.5,0.]));
+    let (lua,ctx,_sched)=setup_with(true,extra);
+    let mut ids: Vec<_> = (0..MAX_LISTENERS).map(|i|format!("away{i}")).collect();
+    ids.push("zznear".to_owned());
+    let listeners = ids.iter().map(String::as_str).collect();
+    let pairs = sample(&lua,&ctx,&listeners,true).unwrap();
+    assert_eq!(pairs,BTreeSet::from([("head".to_owned(),"zznear".to_owned())]));
+    lua.load(r#"
+        workspace.Near.Position=Vector3.one*500
+        workspace.Far.CanQuery=false
+        workspace.Far.Position=Vector3.new(0,5.25,0)
+    "#).exec().unwrap();
+    let pairs = sample(&lua,&ctx,&listeners,true).unwrap();
+    assert_eq!(pairs.len(),1);
+    let (sensor,limb) = pairs.first().unwrap();
+    assert!(sensor.starts_with("away"));
+    assert_eq!(limb,"head");
+}
+
+#[test]
 fn terrain_only_listener_tracks_live_character_without_limb_listeners() {
     let (lua,ctx,sched) = setup(true);
     lua.load(r#"

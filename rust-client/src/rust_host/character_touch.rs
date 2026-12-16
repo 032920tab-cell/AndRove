@@ -25,7 +25,7 @@ use super::local_physics;
 use mlua::{Lua, MultiValue};
 use std::collections::BTreeSet;
 
-/// Listener parts tested a frame; beyond this the rest wait for a later frame.
+/// Above this threshold, cull direct listeners with cached world bounds.
 const MAX_LISTENERS: usize = 2_048;
 /// Contact pairs kept at once.
 const MAX_PAIRS: usize = 1_024;
@@ -380,8 +380,20 @@ fn sample(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>, prune: b
             }
             labels.get(a) == labels.get(b)
         };
-        let direct = listeners.iter().copied().take(MAX_LISTENERS).map(|id| (id,None));
+        // A fixed prefix of sorted IDs would starve later listeners on
+        // every frame. Drop the cache borrow before loading mesh data.
+        let candidates = (listeners.len() > MAX_LISTENERS).then(|| {
+            let w = ctx.borrow();
+            let rows = geometry::RayCache::navigation_rows(&w);
+            let low = min.map(|v| v - CONTACT_MARGIN);
+            let high = max.map(|v| v + CONTACT_MARGIN);
+            listeners.iter().copied().filter(|id| rows.may_touch_bounds(id,low,high))
+                .collect::<Vec<_>>()
+        });
+        let direct = listeners.iter().copied().take_while(|_| candidates.is_none())
+            .chain(candidates.iter().flatten().copied()).map(|id| (id,None));
         for (listener, passive) in direct.chain(nearby.iter().map(|(id,s)| (id.as_str(),Some(*s)))) {
+            if current.len() >= MAX_PAIRS { break; }
             if !ctx.borrow().nodes.is_live(listener)
                 || !can_touch(ctx, listener)
                 || !in_workspace(ctx, listener, &workspace)

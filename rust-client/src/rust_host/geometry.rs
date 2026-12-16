@@ -1717,6 +1717,15 @@ impl RayCache {
         world.ray_cache.borrow()
     }
 
+    /// Conservative bounds only: touch listeners need not be queryable
+    /// or collidable. Missing or unprepared poses require a full check.
+    pub(super) fn may_touch_bounds(&self, id: &str, low: [f64; 3], high: [f64; 3]) -> bool {
+        let Some(index) = self.find(id) else { return true };
+        let part = &self.parts[index];
+        part.flags & PREP_POSE == 0 ||
+            (WorldAabb { low, high }).overlaps_center_extents(part.pos, part.ext)
+    }
+
     pub(super) fn navigation_candidates(
         &self,
         low: [f64; 3],
