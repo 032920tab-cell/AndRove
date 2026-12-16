@@ -294,6 +294,7 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
         m.mass*(-predicted[i].1.linear[1]).max(0.)).collect();
     let mut count = vec![0;members.len()];
     for &(i,_,_,_) in &rows { count[i]+=1; }
+    let mut ceilings = Vec::new();
     if airborne {
         // A lifting base can carry several boxes or stay pinned beneath
         // their combined weight. Solve nonnegative normal impulses before
@@ -301,6 +302,11 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
         let mut velocity:Vec<_> = predicted.iter().map(|p|p.1.linear[1]).collect();
         let mut impulses = vec![0_f64;rows.len()];
         let mut floor_delta = vec![0_f64;members.len()];
+        for (i,m) in members.iter().enumerate() {
+            if count[i]>0 && !m.solved.loads.ceiling_patches.is_empty() {
+                ceilings.push((i,0_f64));
+            }
+        }
         for _ in 0..128 {
             let mut change = 0_f64;
             for (&(i,j,_,_),impulse) in rows.iter().zip(&mut impulses) {
@@ -318,6 +324,12 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
                     change = change.max(correction.abs());
                 }
                 change = change.max(delta.abs()*inv);
+            }
+            for (i,reaction) in &mut ceilings {
+                let delta = velocity[*i].max(-*reaction);
+                *reaction += delta;
+                velocity[*i] -= delta;
+                change = change.max(delta.abs());
             }
             if change<1e-13 { break; }
         }
@@ -356,13 +368,30 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
             undo[k] = start.linear[k]+dt*external[k]-predicted[i].1.linear[k];
         }
         for k in [0,2] { drag[i][k] = undo[k]; }
-        floors.push((i,((m.gravity-external[1]).max(0.)+pressure[i])*dt,undo,area,[0.;3]));
+        floors.push((i,((m.gravity-external[1]).max(0.)+pressure[i])*dt,undo,area,[0.;3],&loads.floor_patches));
+    }
+    for (i,reaction) in ceilings {
+        if reaction<=0. { continue; }
+        // Replay the upward push, leaving the fixed surface to apply
+        // the actual stopping force and tangential traction exactly once.
+        drag[i][1] += reaction;
+        let m = &members[i];
+        let patches = &m.solved.loads.ceiling_patches;
+        if !patches.iter().any(|p|p.1>0.) { continue; }
+        let external = external_acceleration(m);
+        let mut undo = [0.;3];
+        for k in [0,2] {
+            undo[k] = m.solved.frame.linear[k]+dt*external[k]-predicted[i].1.linear[k];
+            drag[i][k] = undo[k];
+        }
+        let area:f64 = patches.iter().map(|p|p.0).sum();
+        floors.push((i,(external[1]-m.gravity).max(0.)*dt+reaction,undo,area,[0.;3],patches));
     }
     for _ in 0..64 {
         let mut largest = 0_f64;
-        for &mut (i,load,_,area,ref mut impulse) in &mut floors {
+        for &mut (i,load,_,area,ref mut impulse,patches) in &mut floors {
             let mut next = [0.;3];
-            for &(patch,mu,surface) in &members[i].solved.loads.floor_patches {
+            for &(patch,mu,surface) in patches {
                 let mut slip = [0.;3];
                 for k in [0,2] { slip[k] = impulse[k]+surface[k]-predicted[i].1.linear[k]-drag[i][k]; }
                 let length = slip[0].hypot(slip[2]);
@@ -397,7 +426,7 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
         if largest<1e-10 { break; }
     }
     // The scene integrator applies the actual floor force on replay.
-    for (i,_,undo,_,impulse) in floors {
+    for (i,_,undo,_,impulse,_) in floors {
         for k in [0,2] { drag[i][k] -= undo[k]+impulse[k]; }
     }
     for d in drag { for x in d { *x /= dt; } }

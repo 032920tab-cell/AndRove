@@ -17,6 +17,7 @@ pub(crate) struct Loads {
     pub air: Option<(crate::rust_host::frame_phases::local_physics::OwnedAir,f64)>,
     /// Upward support patches (area, friction, surface velocity) for stacks.
     pub floor_patches: Vec<(f64,f64,[f64;3])>,
+    pub ceiling_patches: Vec<(f64,f64,[f64;3])>,
     /// Static side faces touching this box at the start of a shared solve.
     pub wall_normals: Vec<[f64;3]>,
     /// Downward load per unit mass from boxes above. Only affects traction

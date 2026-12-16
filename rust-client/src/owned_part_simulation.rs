@@ -26,6 +26,7 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
         path.truncate(start_len);
         scene.contacts(view,id,&geometry,loads);
         loads.floor_patches.clear();
+        loads.ceiling_patches.clear();
         loads.wall_normals.clear();
         if !loads.peers.is_empty() && loads.primitive.unwrap_or(1)==1 {
             let body = PosedPrimitive { position:frame.position,rotation:frame.rotation,size,shape:1 };
@@ -36,6 +37,8 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
                 if let Some((n,area,point)) = crate::rust_host::frame_phases::local_physics::owned_support_patch(&body,&floor) {
                     if n[1]>1.-1e-9 && frame.linear[1].abs()<1e-9 {
                         loads.floor_patches.push((area,loads.contacts[i].0,loads.belt(i,point,[0.,1.,0.])));
+                    } else if n[1]< -1.+1e-9 && frame.linear[1].abs()<1e-9 {
+                        loads.ceiling_patches.push((area,loads.contacts[i].0,loads.belt(i,point,[0.,-1.,0.])));
                     } else if n[1].abs()<1e-9 && (n[0]*frame.linear[0]+n[2]*frame.linear[2]).abs()<1e-9
                         && !loads.wall_normals.contains(&n) {
                         loads.wall_normals.push(n);
@@ -3055,17 +3058,24 @@ mod scene_cache_tests {
 
     #[test]
     fn owned_stack_transmits_wind_pressure_to_conveyor_without_sinking() {
-        stack_pressure_cases(None);
+        stack_pressure_cases(None,false);
     }
 
     #[test]
     fn owned_stack_transmits_scripted_pressure_to_conveyor_without_sinking() {
         for class in ["BodyForce","BodyThrust","VectorForce"] {
-            stack_pressure_cases(Some(class));
+            stack_pressure_cases(Some(class),false);
         }
     }
 
-    fn stack_pressure_cases(force:Option<&str>) {
+    #[test]
+    fn owned_stack_transmits_ceiling_pressure_and_releases() {
+        for force in [None,Some("BodyForce"),Some("BodyThrust"),Some("VectorForce")] {
+            stack_pressure_cases(force,true);
+        }
+    }
+
+    fn stack_pressure_cases(force:Option<&str>,ceiling:bool) {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("BodyForce".into(),"BodyMover".into()),("BodyThrust".into(),"BodyMover".into()),
             ("VectorForce".into(),"Constraint".into())]);
@@ -3089,6 +3099,15 @@ mod scene_cache_tests {
                         "properties":{"Mass":1.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,
                             "EnableFluidForces":force.is_none() && exposed=="1:3","CustomPhysicalProperties":{"$physical_properties":[1,0,0,0,1]}}}
                 ]);
+                if ceiling {
+                    nodes.as_array_mut().unwrap().push(json!({
+                        "id":"ceiling","class_name":"Part","parent":"ws","received_creation_complete":true,
+                        "properties":{"Anchored":true,"Size":{"$vector3":[40,2,40]},
+                            "CustomPhysicalProperties":{"$physical_properties":[1,0.5,0,1,1]},
+                            "AssemblyLinearVelocity":{"$vector3":[-20,0,0]},
+                            "CFrame":{"position":[0,7,0],"rotation_id":2}}
+                    }));
+                }
                 if let Some(class) = force {
                     nodes.as_array_mut().unwrap().extend([
                         json!({"id":"at","class_name":"Attachment","parent":exposed,"received_creation_complete":true,"properties":{}}),
@@ -3098,7 +3117,7 @@ mod scene_cache_tests {
                                 "Attachment0":{"$ref":"at"},"RelativeTo":2,"ApplyAtCenterOfMass":true}})
                     ]);
                 }
-                let store = created(nodes);
+                let mut store = created(nodes);
                 let view = store.view();
                 let mut owner = OwnedPartPoses::default();
                 let stack = [("1:1",5.),("1:2",3.),("1:3",1.)];
@@ -3119,12 +3138,27 @@ mod scene_cache_tests {
                 let lifted = stack.iter().position(|p|p.0==exposed).unwrap()+1;
                 let rise = (-pressure/lifted as f64-gravity).max(0.);
                 let speed = 0.25*(3.*gravity+pressure+rise*lifted as f64)*dt;
+                let top_speed = if ceiling {-0.25*rise*lifted as f64*dt} else {0.};
+                assert!((step.parts[0].linear[0]-top_speed).abs()<1e-7,
+                    "{force:?} {gravity} {exposed} expected ceiling speed {top_speed}: {:?}",step.parts);
                 assert!((step.parts[2].linear[0]-speed).abs()<1e-7,
                     "{force:?} {gravity} {exposed} expected {speed}: {:?}",step.parts);
                 for (i,(part,(_,y))) in step.parts.iter().zip(stack).enumerate() {
-                    let a = if i<lifted {rise} else {0.};
+                    let a = if !ceiling && i<lifted {rise} else {0.};
                     assert!((part.position[1]-y-0.5*a*dt*dt).abs()<1e-8 && (part.linear[1]-a*dt).abs()<1e-8,
                         "{force:?} {gravity} {exposed} expected acceleration {a}: {part:?}");
+                }
+                if ceiling && rise>0. && force==Some("BodyForce") {
+                    // Remove the upward force in place. The unloaded ceiling
+                    // must stop driving the top box on the very next step.
+                    store.apply_delta(&json!({"version":1,"delta":true,"sequence":9,"actions":[
+                        {"kind":"set","sequence":9,"id":"push","fields":{"Force":{"$vector3":[0,-100,0]}}}
+                    ]})).unwrap();
+                    let released = owner.advance(&store.view(),&parents,9,true,2.*dt);
+                    assert_eq!(released.parts.len(),3,"{:?}",owner.simulation.skipped);
+                    assert!((released.parts[0].linear[0]-top_speed).abs()<1e-7,"{:?}",released.parts);
+                    assert!((released.parts[2].linear[0]-speed-0.25*(3.*gravity+100.)*dt).abs()<1e-7,
+                        "{gravity} {exposed} {:?}",released.parts);
                 }
             }
         }
