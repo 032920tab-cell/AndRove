@@ -2588,7 +2588,10 @@ impl UserData for TrackHandle {
                 // bad asset can't kill the character's Animate script.
                 let failure = lua
                     .app_data_ref::<Store>()
-                    .and_then(|store| store.animation_errors.get(t.timeline()).cloned());
+                    .and_then(|store| {
+                        if store.animation_errors.is_empty() { return None; }
+                        t.clip_ids().find_map(|id| store.animation_errors.get(id).cloned())
+                    });
                 if let Some(failure) = failure {
                     let world = t.world.clone();
                     let reference = t.reference.clone();
@@ -3317,13 +3320,11 @@ fn complete_animation_entries(lua: &Lua, entries: &[Json], loaded: bool) -> mlua
             store.animation_errors.insert(reference.clone(), failure);
             for track in &store.tracks {
                 let mut t = track.borrow_mut();
-                if t.timeline() == reference {
-                    if t.playing {
-                        t.playing = false;
-                        t.active = false;
-                        if let Some(ctx) = &ctx {
-                            playback_event(lua, ctx, &t.id, "Stopped", vec![])?;
-                        }
+                if t.playing && t.clip_ids().any(|id| id == reference) {
+                    t.playing = false;
+                    t.active = false;
+                    if let Some(ctx) = &ctx {
+                        playback_event(lua, ctx, &t.id, "Stopped", vec![])?;
                     }
                 }
             }

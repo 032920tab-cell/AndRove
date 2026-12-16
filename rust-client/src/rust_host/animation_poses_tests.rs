@@ -118,9 +118,15 @@ fn complete(lua: &Lua, reference: &str, value: Json) {
 #[test]
 fn blend_graph_samples_adjacent_motion_and_clamps_position() {
     let (lua,ctx)=setup();
+    start_blend(&lua);
+    check_blend_samples(&lua, &ctx);
+}
+
+fn start_blend(lua: &Lua) {
     lua.load(r#"
         local g=Instance.new("AnimationGraphDefinition")
         g:SetAttribute("Travel",.25)
+        g:SetAttribute("Tempo",1)
         local function node(kind)
             local n=Instance.new("AnimationNodeDefinition",g)
             n.NodeType=kind
@@ -138,6 +144,10 @@ fn blend_graph_samples_adjacent_motion_and_clamps_position() {
         expr.NodeType=Enum.AnimationValueNodeType.Expression
         expr:SetAttribute("Expression","Travel")
         wire(blend,"Position",Instance.new("AnimationValueOutputDefinition",expr))
+        local speed=Instance.new("AnimationValueNodeDefinition",g)
+        speed.NodeType=Enum.AnimationValueNodeType.Expression
+        speed:SetAttribute("Expression","Tempo")
+        wire(blend,"Speed",Instance.new("AnimationValueOutputDefinition",speed))
         for _,pair in {{"Run",1},{"Idle",0},{"Walk",.5}} do
             local n=node(types.ClipNode)
             n:SetAttribute("AnimationId",pair[1])
@@ -147,6 +157,26 @@ fn blend_graph_samples_adjacent_motion_and_clamps_position() {
         movement=load(game:GetService("AnimationClipProvider"):RegisterAnimationClip(g))
         movement:Play(0)
     "#).exec().unwrap();
+}
+
+#[test]
+fn blend_input_failure_stops_only_dependent_tracks_and_blocks_replay() {
+    let (lua, _ctx)=setup();
+    start_blend(&lua);
+    lua.load("track:Play(0); assert(movement.IsPlaying)").exec().unwrap();
+    super::super::complete_loaded_animation_requests(&lua,&json!([
+        {"reference":"Run","error":"animation_download_failed"},
+        {"reference":"Idle","clip":clip(0.)},
+        {"reference":"test","clip":clip(2.)}
+    ])).unwrap();
+    lua.load(r#"
+        assert(not movement.IsPlaying and track.IsPlaying)
+        movement:Play(0)
+        assert(not movement.IsPlaying)
+    "#).exec().unwrap();
+}
+
+fn check_blend_samples(lua: &Lua, ctx: &WorldRef) {
     for (name,x) in [("Idle",0.),("Walk",4.),("Run",12.)] {
         let mut data = clip(x);
         if name == "Run" {
@@ -154,7 +184,7 @@ fn blend_graph_samples_adjacent_motion_and_clamps_position() {
                 key["poses"].as_array_mut().unwrap().push(pose(&["Root","Arm","Toe"],0.));
             }
         }
-        complete(&lua,name,data);
+        complete(lua,name,data);
     }
     lua.load(r#"
         local toe=Instance.new("Bone",arm)
@@ -166,11 +196,14 @@ fn blend_graph_samples_adjacent_motion_and_clamps_position() {
         movement:SetTargetInstance("Toe",nil)
         assert(movement:GetTargetInstance("Toe")==toe)
     "#).exec().unwrap();
-    step(&lua,&ctx,1.);
+    lua.load("movement:SetParameter('Tempo',2)").exec().unwrap();
+    step(lua,ctx,0.25);
+    lua.load("assert(movement.TimePosition==.5 and movement.Speed==1); movement:SetParameter('Tempo',nil)").exec().unwrap();
+    step(lua,ctx,0.5);
     lua.load("assert(math.abs(joint.Transform.X-1)<.001);movement:AdjustSpeed(0)").exec().unwrap();
     for (position,x) in [(0.75,4.),(-1.,0.),(2.,6.),(0.5,2.)] {
         lua.load(format!("movement:SetParameter('Travel',{position})")).exec().unwrap();
-        step(&lua,&ctx,0.01);
+        step(lua,ctx,0.01);
         lua.load(format!("assert(math.abs(joint.Transform.X-{x})<.001);assert(math.abs(bone.Transform.X-{})<.001)",x/2.)).exec().unwrap();
     }
 }

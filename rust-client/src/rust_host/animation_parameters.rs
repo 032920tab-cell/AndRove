@@ -118,13 +118,15 @@ impl LocalGraph {
                     for link in self.links[first..].iter().take_while(|l| l.target == source) {
                         let index = link.source?;
                         if index >= self.nodes.len() {
+                            // Speed was already compiled into the graph rate above.
+                            if link.name == "Speed" { continue; }
                             if link.name != "Position" || driver.is_some() { return None; }
                             driver = Some(self.formula(link)?);
                             continue;
                         }
                         let input = &self.nodes[index];
                         if kind(input)? != "ClipNode" || input.attributes.get("Speed").is_some_and(|s| s.as_f64()!=Some(1.))
-                            || self.links.iter().any(|l| l.target == index) { return None; }
+                            || self.links.binary_search_by_key(&index, |l| l.target).is_ok() { return None; }
                         let id = input.attributes.get("AnimationId")?.as_str().filter(|s| !s.is_empty())?;
                         stops.push((link.attributes.get("Position")?.as_f64()?, id.to_owned()));
                     }
