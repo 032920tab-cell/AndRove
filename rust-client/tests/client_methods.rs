@@ -3148,6 +3148,53 @@ fn client_metadata_and_wrap_content_preserve_supplied_values() {
 }
 
 #[test]
+fn fullscreen_changes_reach_event_only_listeners_and_follow_host_state() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    run(&mut vm,r#"
+        gs=UserSettings().GameSettings
+        assert(not gs:InFullScreen())
+        flips={}
+        gs.FullscreenChanged:Connect(function(...)
+            local args=table.pack(...)
+            assert(args.n==1 and type(args[1])=="boolean")
+            table.insert(flips,args[1])
+        end)
+    "#);
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({"clientSettings":{"Fullscreen":true}}))))).unwrap();
+    run_to_completion(&mut vm,r#"
+        task.wait()
+        assert(gs:InFullScreen() and #flips==1 and flips[1]==true)
+        general=0
+        gs.Changed:Connect(function(k) if k=="Fullscreen" then general+=1 end end)
+    "#);
+    for state in [true, false, false] {
+        vm.patch_client_data(json!({"clientSettings":{"Fullscreen":state}})).unwrap();
+    }
+    run_to_completion(&mut vm,r#"
+        task.wait()
+        assert(not gs:InFullScreen() and #flips==2 and flips[2]==false and general==1)
+    "#);
+    vm.patch_client_data(json!({"clientSettings":null})).unwrap();
+    run_to_completion(&mut vm,r#"
+        task.wait()
+        assert(gs:InFullScreen() and #flips==3 and flips[3]==true and general==2)
+    "#);
+    vm.set_client_data_provider(None).unwrap();
+    run_to_completion(&mut vm,r#"
+        task.wait()
+        assert(not gs:InFullScreen() and #flips==4 and flips[4]==false and general==3)
+        local original=getthreadidentity()
+        setthreadidentity(2)
+        assert(not pcall(function() gs.Fullscreen=true end))
+        setthreadidentity(original)
+        gs.Fullscreen=true
+        gs.Fullscreen=true
+        task.wait()
+        assert(gs:InFullScreen() and #flips==5 and flips[5]==true and general==4)
+    "#);
+}
+
+#[test]
 fn camera_and_graphics_preferences_follow_effective_host_changes() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     run(&mut vm,r#"

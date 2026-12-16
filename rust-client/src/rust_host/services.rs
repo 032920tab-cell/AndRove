@@ -5887,7 +5887,7 @@ pub(super) fn game_preference(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) ->
     if written.is_some() { return written; }
     let raw = super::client_data::keyed_record(lua, ctx, "clientSettings", key);
     let preference = raw.and_then(|v| match key {
-        "CameraYInverted" => v.as_bool().map(Json::Bool),
+        "CameraYInverted" | "Fullscreen" => v.as_bool().map(Json::Bool),
         "MouseSensitivity" | "GamepadCameraSensitivity" => v.as_f64()
             .filter(|n| *n >= 0. && *n <= if key == "MouseSensitivity" { 4. } else { f32::MAX as f64 })
             .map(|n| json!(n as f32 as f64)),
@@ -5909,7 +5909,7 @@ fn client_setting_getter(
 ) -> mlua::Result<Option<Value>> {
     if ctx.borrow().nodes.class_name(id) != Some("UserGameSettings") { return Ok(None); }
     let value = match key {
-        "CameraYInverted" | "MouseSensitivity" | "GamepadCameraSensitivity" | "SavedQualityLevel" =>
+        "CameraYInverted" | "MouseSensitivity" | "GamepadCameraSensitivity" | "SavedQualityLevel" | "Fullscreen" =>
             game_preference(lua, ctx, id, key),
         _ => world::stored_property(ctx, id, key),
     };
@@ -5992,8 +5992,14 @@ fn onboarding(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue, update: Opt
     let done = known.unwrap_or_else(|| super::client_data::thumbstick_preference(lua, user, None));
     Ok(MultiValue::from_vec(vec![Value::Boolean(done)]))
 }
-fn game_settings_fullscreen(_l: &Lua, _c: &WorldRef, _i: &str, _a: MultiValue) -> mlua::Result<MultiValue> {
-    Ok(MultiValue::from_vec(vec![Value::Boolean(false)]))
+fn game_settings_fullscreen(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> mlua::Result<MultiValue> {
+    user_game_settings(ctx, id)?;
+    let fullscreen = game_preference(lua, ctx, id, "Fullscreen") == Some(Json::Bool(true));
+    Ok(MultiValue::from_vec(vec![Value::Boolean(fullscreen)]))
+}
+
+pub(super) fn fullscreen_changed(lua: &Lua, ctx: &WorldRef, id: &str, state: bool) -> mlua::Result<()> {
+    fire_service_signal(lua, ctx, id, "FullscreenChanged", MultiValue::from_vec(vec![Value::Boolean(state)]))
 }
 fn game_settings_noop(_l: &Lua, _c: &WorldRef, _i: &str, _a: MultiValue) -> mlua::Result<MultiValue> {
     Ok(MultiValue::new())
@@ -6041,6 +6047,16 @@ fn client_setting_setter(
         return Err(mlua::Error::RuntimeError(format!(
             "invalid value type for UserGameSettings.{key}"
         )));
+    }
+    if key == "Fullscreen" {
+        let Value::Boolean(state) = value else { unreachable!() };
+        let changed = game_preference(lua, ctx, id, key) != Some(Json::Bool(state));
+        world::set_engine_property(ctx, id, key, Json::Bool(state), None)?;
+        if changed {
+            world::emit_property_changed(lua, ctx, id, key)?;
+            fullscreen_changed(lua, ctx, id, state)?;
+        }
+        return Ok(true);
     }
     if key == "RotationType" {
         // CameraRelative (shift lock, first person) turns the character to the camera.

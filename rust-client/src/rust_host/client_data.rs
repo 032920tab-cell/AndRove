@@ -55,18 +55,18 @@ pub(super) fn party_id(lua: &Lua, ctx: &world::WorldRef, id: &str) -> String {
     }
 }
 
-type ObservedProperty = (String, &'static str, String);
+type ObservedProperty = (String, &'static str, Value);
 
-fn host_value(lua: &Lua, ctx: &world::WorldRef, id: &str, key: &str) -> Option<String> {
+fn host_value(lua: &Lua, ctx: &world::WorldRef, id: &str, key: &str) -> Option<Value> {
     match key {
-        "PartyId" => Some(party_id(lua, ctx, id)),
-        "CameraYInverted" | "MouseSensitivity" | "GamepadCameraSensitivity" | "SavedQualityLevel" =>
-            services::game_preference(lua, ctx, id, key).map(|v| v.to_string()),
+        "PartyId" => Some(Value::String(party_id(lua, ctx, id))),
+        "CameraYInverted" | "MouseSensitivity" | "GamepadCameraSensitivity" | "SavedQualityLevel" | "Fullscreen" =>
+            services::game_preference(lua, ctx, id, key),
         "CreatorId" | "CreatorType" => {
             let (owner, kind) = services::product_info::place_creator(lua, ctx, id).unwrap_or((0, "User"));
-            Some(if key == "CreatorId" { owner.to_string() } else { kind.to_owned() })
+            Some(if key == "CreatorId" { owner.into() } else { kind.into() })
         }
-        _ => services::host_locale(lua, ctx, id, key),
+        _ => services::host_locale(lua, ctx, id, key).map(Value::String),
     }
 }
 
@@ -88,12 +88,14 @@ fn observed_properties(
         ("UserGameSettings", "MouseSensitivity", "property:MouseSensitivity", settings),
         ("UserGameSettings", "GamepadCameraSensitivity", "property:GamepadCameraSensitivity", settings),
         ("UserGameSettings", "SavedQualityLevel", "property:SavedQualityLevel", settings),
+        ("UserGameSettings", "Fullscreen", "property:Fullscreen", settings),
     ];
     let mut names: Vec<_> = fields.iter().filter(|f| f.3).map(|f| f.2).collect();
     if names.is_empty() {
         return Vec::new();
     }
     names.push("Changed");
+    if settings { names.push("FullscreenChanged"); }
     let mut watched = signals::observed_ids(lua, ctx, &names);
     let general = watched.remove("Changed").unwrap_or_default();
     let mut before = Vec::new();
@@ -101,7 +103,12 @@ fn observed_properties(
         if !relevant {
             continue;
         }
-        let specific = watched.remove(signal).unwrap_or_default();
+        let mut specific = watched.remove(signal).unwrap_or_default();
+        if key == "Fullscreen" {
+            if let Some(listeners) = watched.remove("FullscreenChanged") {
+                specific.extend(listeners);
+            }
+        }
         for id in specific.union(&general) {
             if ctx.borrow().nodes.class_name(id) != Some(class) || !ctx.borrow().nodes.is_live(id) {
                 continue;
@@ -111,7 +118,7 @@ fn observed_properties(
             }
         }
     }
-    before.sort_unstable();
+    before.sort_unstable_by(|a,b| a.0.cmp(&b.0).then(a.1.cmp(b.1)));
     before
 }
 
@@ -121,10 +128,13 @@ fn notify_properties(
     before: Vec<ObservedProperty>,
 ) -> Result<(), String> {
     for (id, key, old) in before {
-        if ctx.borrow().nodes.is_live(&id)
-            && host_value(lua, ctx, &id, key).is_some_and(|new| new != old)
-        {
-            world::emit_property_changed_direct(lua, ctx, &id, key)
+        if !ctx.borrow().nodes.is_live(&id) { continue; }
+        let Some(new) = host_value(lua, ctx, &id, key) else { continue };
+        if new == old { continue; }
+        world::emit_property_changed_direct(lua, ctx, &id, key)
+            .map_err(|e| e.to_string())?;
+        if key == "Fullscreen" {
+            services::fullscreen_changed(lua, ctx, &id, new == Value::Bool(true))
                 .map_err(|e| e.to_string())?;
         }
     }
@@ -449,7 +459,7 @@ pub trait Provider: 'static {
     /// a loaded cloud LocalizationTable as an array of GetEntries rows.
     /// `clientSettings.CorescriptLocalizations` lists world node IDs of
     /// public core LocalizationTables in lookup order (at most 4096).
-    /// The same topic accepts CameraYInverted (bool), MouseSensitivity
+    /// The same topic accepts Fullscreen and CameraYInverted (bool), MouseSensitivity
     /// and GamepadCameraSensitivity (numbers), and SavedQualityLevel
     /// (SavedQualitySetting code, 0 for automatic). Local edits win.
     /// `friendsOnline` and `friendsInUniverse` take a decimal user ID and
