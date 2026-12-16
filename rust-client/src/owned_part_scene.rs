@@ -962,6 +962,7 @@ pub(crate) struct ReactionDrive {
 
 #[derive(Default)]
 pub(crate) struct Scene {
+    pub water: Option<Arc<crate::save_game::terrain::Liquid>>,
     pub disjoint_flight: bool,
     // Only populated for the current physical step. Unresolved local
     // bodies still block nearby sweeps at their last authoritative pose.
@@ -1360,7 +1361,8 @@ impl Scene {
         let primitive = (shape!=1).then_some(shape);
         let air = atmosphere(view,id,start);
         let forces = self.forces.get(id).map(Vec::as_slice).unwrap_or_default();
-        if air.is_none() && forces.is_empty() {
+        let water=self.water.as_ref().filter(|w|!w.empty()).cloned();
+        if water.is_none() && air.is_none() && forces.is_empty() {
             return Ok(Loads { primitive, ..Default::default() });
         }
         let wedge = if matches!(shape,3|4) {
@@ -1597,7 +1599,7 @@ impl Scene {
                 _ => return Err("force_class_unsupported"),
             }
         }
-        if air.is_none() && motor.is_none() && angular_motor.is_none() && world_moments.is_empty() && spin_targets.is_empty()
+        if water.is_none() && air.is_none() && motor.is_none() && angular_motor.is_none() && world_moments.is_empty() && spin_targets.is_empty()
             && velocity_drives.is_empty() && orientations.is_empty() && positions.is_empty()
             && total == [0.; 3] && thrust == [0.; 3] && torque == [0.; 3] {
             return Ok(Loads { primitive, ..Default::default() });
@@ -1626,7 +1628,7 @@ impl Scene {
             if let Some(old) = angular.replace(drive) { extra_angular.push(old); }
         }
         Ok(Loads { primitive, floor_patches:Vec::new(), ceiling_patches:Vec::new(), wall_patches:Vec::new(), stack_pressure:0., peers:Vec::new(), shapes: Vec::new(), belts: Vec::new(), contacts: Vec::new(), acceleration, servo, extra_linear, local_linear, local_angular, angular,
-            air, extra_angular, inverse_moments, wedge, world_moments, velocity_drives, mass, orientations, positions })
+            water, air, extra_angular, inverse_moments, wedge, world_moments, velocity_drives, mass, orientations, positions })
     }
 
     fn read_alignment(view: &WorldView, force: &str, position: bool, arm: [f64;3],

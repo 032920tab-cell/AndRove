@@ -14,6 +14,7 @@ pub(crate) struct Belt {
 
 #[derive(Debug, Default)]
 pub(crate) struct Loads {
+    pub water: Option<std::sync::Arc<crate::save_game::terrain::Liquid>>,
     pub air: Option<(crate::rust_host::frame_phases::local_physics::OwnedAir,f64)>,
     /// Upward support patches (area, friction, surface velocity) for stacks.
     pub floor_patches: Vec<(f64,f64,[f64;3])>,
@@ -71,6 +72,34 @@ fn mean_rotated(v:[f64;3], spin:[f64;3], time:f64, h:f64) -> [f64;3] {
 }
 
 impl Loads {
+    pub(crate) fn water_step(&self, grid:&crate::save_game::terrain::Liquid,
+        p:&mut PartFrame,size:[f64;3],gravity:f64,h:f64) -> bool {
+        use crate::rust_host::geometry::{part_mass_properties,terrain_voxels::water};
+        let shape=self.primitive.unwrap_or(1);
+        let wet=water::received(grid,shape as u8,p.position,&p.rotation,size);
+        if wet.fraction<=0. || self.mass<=0. {return false;}
+        let volume=part_mass_properties::primitive_volume(size,shape);
+        let displaced=volume*wet.fraction;
+        let ratio=displaced/self.mass;
+        // Gravity is integrated later by the motion solver. Evaluate the
+        // implicit water drag after gravity, then remove that advance.
+        let mut velocity=p.linear;
+        velocity[1]+=gravity*h*(ratio-1.);
+        let drag=h*ratio*(10.+0.3*dot(velocity,velocity).sqrt().min(60.));
+        let stiffness=gravity*h*h*volume*wet.gradient/self.mass;
+        p.linear=velocity.map(|v|v/(1.+drag));
+        p.linear[1]=velocity[1]/(1.+drag+stiffness)+gravity*h;
+        let rotate=|v:[f64;3]| -> [f64;3] {
+            std::array::from_fn(|i|(0..3).map(|j|p.rotation[3*i+j]*v[j]).sum())
+        };
+        let offset=rotate(self.center_offset());
+        let arm:[f64;3]=std::array::from_fn(|i|wet.center[i]-p.position[i]-offset[i]);
+        let lift=gravity*displaced;
+        let torque=WorldMoment::Torque([-arm[2]*lift,0.,arm[0]*lift]);
+        let turn=rotate(self.resolve_moments(&[torque],[0.;3],&p.rotation,0.,h,&mut [0.;3]));
+        p.angular=std::array::from_fn(|i|(p.angular[i]+h*turn[i])/(1.+8.*h*ratio));
+        true
+    }
     pub(crate) fn joint_inertia(&self, diagonal:[f64;3]) -> JointInertia<'_> {
         JointInertia { diagonal, wedge:self.wedge.as_deref() }
     }
@@ -579,7 +608,7 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
     // existing face explicitly when another box supplies its normal load.
     if (loads.stack_pressure>0. && loads.acceleration[1] +
         (0..3).map(|j| frame.rotation[3+j]*loads.local_linear[j]).sum::<f64>() >= gravity-1e-9)
-        || loads.air.is_some() || loads.primitive.is_some() || split || !loads.shapes.is_empty() || loads.belts.iter().any(|b| b.angular != [0.;3])
+        || loads.water.is_some() || loads.air.is_some() || loads.primitive.is_some() || split || !loads.shapes.is_empty() || loads.belts.iter().any(|b| b.angular != [0.;3])
         || frame.angular != [0.; 3] || loads.local_angular != [0.; 3] || loads.angular.is_some()
         || !loads.world_moments.is_empty() || !loads.orientations.is_empty() || !loads.positions.is_empty() {
         let mut result = frame.clone();
@@ -594,11 +623,23 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
         let shared_stops = loads.positions.iter().filter(|d|d.chain_stop()).nth(1).is_some();
         let mut impulse_window = 0_f64;
         let mut steps = 0;
+        let mut buoyancy = 0.;
         while remaining > 1e-12 {
             let retry = impulse_window>1e-12;
             let h = if retry {remaining.min(impulse_window)} else {remaining.min(1. / 240.)};
             let end = start_time+dt-remaining+h;
             if !retry {
+                buoyancy = 0.;
+                if let Some(grid)=&loads.water {
+                    let vertical=result.linear[1];
+                    if loads.water_step(grid,&mut result,size,gravity,h) {
+                        // Apply lift over the same interval as gravity. Equal
+                        // forces must cancel in position as well as velocity.
+                        buoyancy=(result.linear[1]-vertical)/h;
+                        result.linear[1]=vertical;
+                        impulse_window=h;
+                    }
+                }
                 if let Some((air,epoch)) = loads.air {
                     air.apply_owned(&mut result,size,loads.primitive.unwrap_or(1) as u8,
                         loads.mass,loads.joint_inertia(loads.inverse_moments),h,epoch+start_time+(dt-remaining));
@@ -612,6 +653,7 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
                 &rotated
             } else { &loads.extra_angular };
             let mut external = loads.acceleration;
+            external[1]+=buoyancy;
             let torque_accel = loads.moments_at(&result.rotation,start_time+dt-remaining,h,&mut external);
             corrections.clear();
             for drive in loads.orientations.iter().filter(|_| !retry) {

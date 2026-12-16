@@ -140,6 +140,9 @@ fn assembly_link(class:&str, parents:&HashMap<String,String>) -> bool {
 }
 
 impl OwnedPartPoses {
+    pub(crate) fn receive_water(&mut self,packet:&[u8]) {
+        self.simulation.receive_water(packet);
+    }
     pub fn observe_replication(&mut self, record: &SessionRecord) {
         self.simulation.observe_replication(record);
         let t = self.topology.get_mut();

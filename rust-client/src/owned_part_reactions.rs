@@ -25,7 +25,8 @@ fn disjoint_flight(
     scene:&Scene, bodies:&BTreeMap<String,Body>, view:&WorldView, now:f64,
     active:impl Fn(&str)->bool,
 ) -> bool {
-    if scene.overflow || scene.colliders.len()<bodies.len() || !scene.forces.is_empty()
+    if scene.water.as_ref().is_some_and(|w|!w.empty())
+        || scene.overflow || scene.colliders.len()<bodies.len() || !scene.forces.is_empty()
         || !scene.unsupported_forces.is_empty() { return false; }
     let mut envelopes = Vec::with_capacity(bodies.len());
     let mut low = [f64::INFINITY;3];
@@ -689,12 +690,18 @@ fn solve(
             std::mem::take(&mut loads.local_linear),std::mem::take(&mut loads.local_angular),
             std::mem::take(&mut loads.world_moments)));
     }
+    let water:Vec<_>=members.iter_mut().enumerate().filter_map(|(i,m)|
+        m.solved.loads.water.take().map(|grid|(i,grid))).collect();
     let air: Vec<_> = members.iter_mut().enumerate().filter_map(|(index,m)|
         m.solved.loads.air.take().map(|(field,start)|(index,field,start,m.solved.loads.acceleration[1],coupled(index)))).collect();
     let mut stacked = if air.is_empty() { Vec::new() } else { vec![false;members.len()] };
     let duration = dt;
     while dt > 1e-12 {
         let h = dt.min(1. / 240.);
+        for (index,grid) in &water {
+            let m=&mut members[*index];
+            m.solved.loads.water_step(grid,&mut m.solved.frame,m.size,m.gravity,h);
+        }
         for (index,world,thrust,torque,moments) in &scripted {
             let Solved { frame,loads,.. } = &mut members[*index].solved;
             let mut linear = *world;

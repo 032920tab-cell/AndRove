@@ -187,6 +187,38 @@ pub(crate) fn sample(
     sample_bounds(ctx, id, min, max, sensor, None, None, None, None)
 }
 
+pub(crate) fn received(grid:&crate::save_game::terrain::Liquid, shape:u8, center:[f64;3],
+    rotation:&[f64;9], size:[f64;3]) -> Immersion {
+    let mut half=size.map(|v|v*0.5);
+    if shape==0 { half=[half[0].min(half[1]).min(half[2]);3]; }
+    if shape==2 { half[1]=half[1].min(half[2]); half[2]=half[1]; }
+    let axes=axes_rot(rotation);
+    let body=box_cut::Bounds {shape,center,axes,half};
+    let ext:[f64;3]=std::array::from_fn(|i| (0..3).map(|k|axes[k][i].abs()*half[k]).sum());
+    let Some((lo,hi))=aabb_cell_bounds(sub3(center,ext),add3(center,ext)) else { return Immersion::default() };
+    let count=(0..3).fold(1i64,|n,i|n.saturating_mul(i64::from(hi[i])-i64::from(lo[i])+1));
+    if count>512 { return Immersion::default(); }
+    let mut ball=sphere::Cut::default();
+    let mut drum=CylinderCut::default();
+    let mut poly=box_cut::Cut::default();
+    for y in lo[1]..=hi[1] { for z in lo[2]..=hi[2] { for x in lo[0]..=hi[0] {
+        let Some([base,top])=grid.cell([x,y,z]) else {continue};
+        let [x,y,z]=[x,y,z].map(|v|f64::from(v)*CELL_SIZE);
+        let a=[x,y+f64::from(base)*CELL_SIZE/255.,z];
+        let b=[x+CELL_SIZE,y+f64::from(top)*CELL_SIZE/255.,z+CELL_SIZE];
+        match shape {
+            0=>ball.add(center,half[0],a,b,1.),
+            2=>tilted::add(&mut drum,body,a,b,1.),
+            _=>poly.add(body,a,b,1.),
+        }
+    }}}
+    match shape {
+        0=>ball.finish(center,half[0]),
+        2=>drum.finish(center),
+        _=>poly.finish(body),
+    }
+}
+
 pub(crate) fn sample_bounds(
     ctx: &WorldRef,
     id: &str,

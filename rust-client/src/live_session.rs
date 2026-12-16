@@ -1635,6 +1635,7 @@ impl ReceivedWorld {
         match decode_received_cluster_packet(payload) {
             Ok(cluster) => {
                 crate::save_game::terrain::observe_cluster(payload);
+                self.owned_parts.receive_water(payload);
                 self.received_cluster_packets = self.received_cluster_packets.saturating_add(1);
                 self.received_cluster_bytes =
                     self.received_cluster_bytes.saturating_add(payload.len() as u64);

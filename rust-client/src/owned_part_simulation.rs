@@ -50,7 +50,7 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
         // Even with no initial contacts, a motor can leave the predicted
         // bounds and return before the end of the frame.
         let track_bounds = !geometry.is_empty() || (!scene.disjoint_flight &&
-            (loads.air.is_some() || !loads.positions.is_empty() || loads.servo.iter().chain(&loads.extra_linear)
+            (loads.water.is_some() || loads.air.is_some() || !loads.positions.is_empty() || loads.servo.iter().chain(&loads.extra_linear)
                 .any(|s| s.max_force.contains(&f64::INFINITY))));
         let result = dynamics::step_interval(frame,size,dt,gravity,loads,&geometry,&mut |start,end,duration| {
             if track_bounds {
@@ -255,9 +255,15 @@ impl Simulation {
         self.active=updated;
         output
     }
+    pub(super) fn receive_water(&mut self,packet:&[u8]) {
+        let water=self.scene.water.get_or_insert_with(Default::default);
+        if let Some(grid)=Arc::get_mut(water) { grid.receive(packet); }
+    }
     fn refresh_scene(&mut self, view: &WorldView, parents: &HashMap<String, String>) {
         if self.dirty {
+            let water=self.scene.water.take();
             self.scene = Scene::build(view, parents);
+            self.scene.water=water;
             self.scene_builds += 1;
             self.dirty = false;
         } else if !self.pose_changes.is_empty() {
@@ -1089,6 +1095,55 @@ mod scene_cache_tests {
                     assert!((free.angular[0]-3.).abs()<1e-7 && free.angular[1].abs()<1e-7
                         && free.angular[2].abs()<1e-7,"{free:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn received_water_displaces_owned_primitives_and_clears_on_stream_out() {
+        let packet=|raw:&[u8]| {
+            let frame=zstd::bulk::compress(raw,1).unwrap();
+            let mut out=vec![141,1,1,0,0,0];
+            out.extend((frame.len() as u32).to_le_bytes());
+            out.extend((raw.len() as u32).to_le_bytes());
+            out.extend(frame);
+            out
+        };
+        let parents=HashMap::from([("Part".into(),"BasePart".into())]);
+        for shape in 0..=4 {
+            let mass=crate::rust_host::geometry::part_mass_properties::primitive_volume([2.;3],shape);
+            let store=created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
+                {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Shape":shape,"Size":{"$vector3":[2,2,2]},"Mass":mass,"NetworkOwnerV3":9}}
+            ]));
+            let view=store.view();
+            let mut owner=OwnedPartPoses::default();
+            // Eight water cells at negative X, covering [-8,0] x [0,8] x [0,8].
+            owner.receive_water(&packet(&[1,255,0,0,0,129,7,0]));
+            owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":"1:1","received_sequence":view.sequence(),
+                "created_sequence":view.read_only_node("1:1").unwrap().created_sequence(),"received_owner":9,
+                "cframe":{"$cframe":{"position":[-4,4,4],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            owner.advance(&view,&parents,9,true,0.);
+            let dt=1./240.;
+            let out=owner.advance(&view,&parents,9,true,dt);
+            let p=&out.parts[0];
+            assert!((p.position[1]-4.).abs()<1e-7,"{shape} {p:?}");
+            assert!(p.linear[1].abs()<1e-6 && p.angular.iter().all(|v|v.abs()<1e-6),"{shape} {p:?}");
+            let frame=&mut owner.simulation.bodies.get_mut("1:1").unwrap().frame;
+            frame.linear[0]=4.;
+            let out=owner.advance(&view,&parents,9,true,2.*dt);
+            assert!((out.parts[0].linear[0]-4./(1.+11.2*dt)).abs()<1e-6,"{shape} {:?}",out.parts[0]);
+            owner.receive_water(&packet(&[1,255,0,0,1,0]));
+            let out=owner.advance(&view,&parents,9,true,3.*dt);
+            assert!((out.parts[0].linear[1]+0.5).abs()<1e-6);
+            if shape==1 {
+                owner.receive_water(&packet(&[1,255,0,0,0,129,7,0]));
+                let frame=&mut owner.simulation.bodies.get_mut("1:1").unwrap().frame;
+                frame.position=[0.,4.,4.];
+                frame.linear=[0.;3];
+                let out=owner.advance(&view,&parents,9,true,4.*dt);
+                assert!(out.parts[0].angular[2]< -0.17 && out.parts[0].linear[1]< -0.24);
             }
         }
     }

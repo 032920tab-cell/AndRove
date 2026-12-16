@@ -451,7 +451,7 @@ fn read_runs(data: &[u8], cells: usize, mut out: Option<&mut Vec<Voxel>>) -> Res
 
 /// Parse a decompressed cluster stream in the run layout, with or without the
 /// change-box list after each entry.
-fn parse_cluster_entries(data: &[u8], boxes: bool) -> Result<Vec<ClusterEntry>, String> {
+fn parse_cluster_entries(data: &[u8], boxes: bool, mut budget:usize) -> Result<Vec<ClusterEntry>, String> {
     let mut entries = Vec::new();
     let mut at = 0;
     let mut position = [0i32; 3];
@@ -481,6 +481,9 @@ fn parse_cluster_entries(data: &[u8], boxes: bool) -> Result<Vec<ClusterEntry>, 
         }
         let empty = *data.get(at).ok_or("truncated cluster chunk")?;
         at += 1;
+        if lod==0 {
+            budget = budget.checked_sub(1usize << (3*log2 as usize)).ok_or("cluster cell budget")?;
+        }
         let cells = if empty != 0 {
             None
         } else {
@@ -580,17 +583,24 @@ fn write_entry(grid: &mut Grid, entry: &ClusterEntry) {
 /// Apply one cluster packet (id 141) to `grid`. Only full-resolution (LOD 0)
 /// chunks are written; coarser LOD chunks are skipped.
 pub fn apply_cluster_packet(grid: &mut Grid, packet: &[u8]) -> Result<(), String> {
+    for entry in cluster_entries(packet,usize::MAX)?.iter().filter(|e|e.lod==0) {
+        write_entry(grid,entry);
+    }
+    Ok(())
+}
+
+fn cluster_entries(packet:&[u8], budget:usize) -> Result<Vec<ClusterEntry>,String> {
     let (frame, raw_len) = cluster_stream(packet)?;
     if raw_len == 0 {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let data = zstd::bulk::decompress(frame, raw_len).map_err(|e| format!("cluster zstd: {e}"))?;
     if data.len() != raw_len {
         return Err(format!("cluster stream is {} bytes, expected {raw_len}", data.len()));
     }
-    let entries = match parse_cluster_entries(&data, true) {
+    let entries = match parse_cluster_entries(&data, true,budget) {
         Ok(entries) => entries,
-        Err(error) => match parse_cluster_entries(&data, false) {
+        Err(error) => match parse_cluster_entries(&data, false,budget) {
             Ok(entries) => entries,
             Err(_) if is_fragment_stream(&data) => {
                 return Err("terrain sent as voxel-grid fragments, which are not decoded".into());
@@ -598,10 +608,69 @@ pub fn apply_cluster_packet(grid: &mut Grid, packet: &[u8]) -> Result<(), String
             Err(_) => return Err(error),
         },
     };
-    for entry in entries.iter().filter(|e| e.lod == 0) {
-        write_entry(grid, entry);
+    Ok(entries)
+}
+
+// Physics keeps only wet tiles. Uniform lakes use a single pair of
+// occupancy bytes per 8^3 tile; partial shorelines expand on demand.
+#[derive(Debug,Default)]
+pub(crate) struct Liquid {
+    tiles:std::collections::HashMap<[i32;3],Layer>,
+}
+#[derive(Debug)]
+enum Layer { Uniform([u8;2]), Cells(Box<[[u8;2];512]>) }
+impl Liquid {
+    pub(crate) fn empty(&self)->bool { self.tiles.is_empty() }
+    fn key(p:[i32;3])->([i32;3],usize) {
+        let [x,y,z]=p.map(|v|v.rem_euclid(8) as usize);
+        (p.map(|v|v.div_euclid(8)),x+8*z+64*y)
     }
-    Ok(())
+    pub(crate) fn cell(&self,p:[i32;3])->Option<[u8;2]> {
+        let (key,i)=Self::key(p);
+        let pair=match self.tiles.get(&key)? {
+            Layer::Uniform(v)=>*v,
+            Layer::Cells(c)=>c[i],
+        };
+        (pair[1]>pair[0]).then_some(pair)
+    }
+    pub(crate) fn receive(&mut self,packet:&[u8]) {
+        let Ok(entries)=cluster_entries(packet,1<<20) else {return};
+        for entry in entries.into_iter().filter(|e|e.lod==0) {
+            let side=1usize<<entry.log2;
+            let origin=entry.position.map(|v|i64::from(v)*side as i64);
+            if origin.iter().any(|&v|v<i32::MIN as i64 || v+side as i64>i32::MAX as i64) {continue;}
+            let origin=origin.map(|v|v as i32);
+            let block=side.min(8);
+            for y in (0..side).step_by(block) {
+                for z in (0..side).step_by(block) {
+                    for x in (0..side).step_by(block) {
+                        let (key,offset)=Self::key([origin[0]+x as i32,origin[1]+y as i32,origin[2]+z as i32]);
+                        if entry.cells.is_none() && block==8 { self.tiles.remove(&key); continue; }
+                        let mut tile=match self.tiles.remove(&key) {
+                            Some(Layer::Cells(c))=>*c,
+                            Some(Layer::Uniform(pair))=>[pair;512],
+                            None=>[[0;2];512],
+                        };
+                        for j in 0..block { for k in 0..block { for i in 0..block {
+                            let index=x+i+side*(z+k+side*(y+j));
+                            let v=entry.cells.as_ref().map_or(AIR,|c|c[index]);
+                            tile[offset+i+8*k+64*j]=match v.material {
+                                1=>[0,v.solid],
+                                _ if v.water>0=>[v.solid,v.solid.saturating_add(v.water)],
+                                _=>[0;2],
+                            };
+                        }}}
+                        if self.tiles.len()>=4096 { continue; }
+                        let layer=if tile.iter().all(|v|*v==tile[0]) {
+                            if tile[0]==[0;2] {continue;}
+                            Layer::Uniform(tile[0])
+                        } else {Layer::Cells(Box::new(tile))};
+                        self.tiles.insert(key,layer);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
