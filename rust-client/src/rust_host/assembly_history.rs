@@ -505,6 +505,26 @@ pub(crate) fn capture(w: &World, causes: &Causes) -> Snapshot {
     }))
 }
 impl AssemblyHistory {
+    // Once an attachment moves, its current ancestry no longer identifies
+    // the released part. Retire only reports up to the last received frame;
+    // later server measurements must still be accepted.
+    pub(crate) fn release_socket_parts(&mut self, parts: Vec<Arc<str>>, sequence: u64) {
+        if parts.is_empty() { return; }
+        let stamp = sequence.saturating_add(1);
+        let h = Rc::make_mut(&mut self.0);
+        for part in parts {
+            if !h.parts.contains_key(&part) {
+                if h.parts.len() + h.removed.len() >= MAX_PARTS || h.bytes + part.len() > ID_BYTES {
+                    h.overflow = h.overflow.max(stamp);
+                    break;
+                }
+                h.bytes += part.len();
+            }
+            let revision = h.parts.entry(part).or_default();
+            *revision = (*revision).max(stamp);
+        }
+    }
+
     fn tracks_id(&self, id: &str) -> bool {
         self.0.parts.contains_key(id) || self.0.removed.contains(id)
     }

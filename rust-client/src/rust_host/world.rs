@@ -6021,6 +6021,24 @@ fn visual_part_property(key: &str) -> bool {
         | "Color3uint8" | "RenderFidelity")
 }
 
+fn socket_report_parts(ctx: &WorldRef, sockets: &std::collections::HashSet<String>) -> Vec<Arc<str>> {
+    use super::joint_graph::{Graph, Scope};
+    let Ok(graph) = Graph::build(ctx, Scope::Rigid) else { return Vec::new() };
+    let mut joints = std::collections::HashSet::new();
+    graph.add_socket_targets(ctx, sockets, &mut joints);
+    let w = ctx.borrow();
+    let mut covered = std::collections::HashSet::default();
+    for id in joints {
+        if let Some(part) = graph.edge(&id).and_then(|e| e.a.as_deref()) {
+            let _ = graph.connected_ids(part, &mut covered);
+        }
+    }
+    covered.into_iter()
+        .filter(|id| w.nodes.server_owned(id) == Some(true))
+        .filter_map(|id| w.nodes.shared_id(id))
+        .collect()
+}
+
 fn set_property_value_watched(
     lua: &Lua,
     ctx: &WorldRef,
@@ -6124,6 +6142,11 @@ fn set_property_value_watched(
     {
         super::geometry::SplitMotion::from_part(ctx, id, &[])
     } else { None };
+    let socket_move = key == "Parent" && old_value.as_ref() != Some(&value)
+        && matches!(class.as_deref(), Some("Attachment" | "Bone"))
+        && ctx.borrow().nodes.static_class_count(&["RigidConstraint", "AnimationConstraint"]) != 0;
+    let released = (socket_move && ctx.borrow().nodes.server_owned(id) == Some(true))
+        .then(|| socket_report_parts(ctx, &[id.to_owned()].into()));
     let parent_motion = if key == "Parent" && old_value.as_ref() != Some(&value)
         && ctx.borrow().nodes.server_owned(id) == Some(false)
         && !class.as_deref().is_some_and(super::joint_graph::rigid_class)
@@ -6258,7 +6281,11 @@ fn set_property_value_watched(
     }
     // Capturing split/join motion can cache the pre-write graph again.
     // Observers, including live mass selectors, need the new components.
-    if rigid_edit || (matches!(key, "Part0" | "Part1" | "Attachment0" | "Attachment1")
+    if let Some(parts) = released {
+        let sequence = world.sequence;
+        world.assembly_history.release_socket_parts(parts, sequence);
+    }
+    if rigid_edit || socket_move || (matches!(key, "Part0" | "Part1" | "Attachment0" | "Attachment1")
         && class.as_deref().is_some_and(super::joint_graph::joint_class))
     {
         super::joint_graph::note_topology_ids(&mut world, [id]);
@@ -8185,14 +8212,19 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
     super::lifecycle::destroy_script_instances(lua, &script_ids)?;
     let mut splits = Vec::new();
     let mut sockets = std::collections::HashSet::new();
+    let mut received_sockets = std::collections::HashSet::new();
     let mut rigid_graph = None;
     for id in &selected {
         let w = ctx.borrow();
-        if w.nodes.server_owned(id) != Some(false) { continue; }
         if matches!(w.nodes.class_name(id), Some("Attachment"|"Bone")) {
-            sockets.insert(id.clone());
+            if w.nodes.server_owned(id) == Some(true) {
+                received_sockets.insert(id.clone());
+            } else {
+                sockets.insert(id.clone());
+            }
             continue;
         }
+        if w.nodes.server_owned(id) != Some(false) { continue; }
         let joint = w.nodes.class_name(id).is_some_and(super::joint_graph::rigid_class);
         // Removing even a stationary support can split a chain whose
         // joints live outside this subtree. Resolve the graph once.
@@ -8224,6 +8256,15 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
                 }
             }
         }
+    }
+    if !received_sockets.is_empty()
+        && ctx.borrow().nodes.static_class_count(&["RigidConstraint", "AnimationConstraint"]) != 0
+    {
+        let released = socket_report_parts(ctx, &received_sockets);
+        let mut w = ctx.borrow_mut();
+        let sequence = w.sequence;
+        w.assembly_history.release_socket_parts(released, sequence);
+        super::joint_graph::note_topology_ids(&mut w, received_sockets.iter().map(String::as_str));
     }
     // Preserve the old ancestry until every descendant's removal event has
     // been queued; detaching the root first loses its ancestors for children.

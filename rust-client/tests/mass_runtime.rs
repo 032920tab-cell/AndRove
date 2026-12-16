@@ -1699,6 +1699,32 @@ fn topology_nodes(actor: bool, chain: bool) -> Vec<Value> {
     nodes
 }
 #[test]
+fn moving_a_received_socket_releases_its_old_part() {
+    for shared in [false, true] {
+        let mut nodes = topology_nodes(false, false);
+        let joint = nodes.iter_mut().find(|n| n["id"] == "joint").unwrap();
+        joint["class_name"] = json!("RigidConstraint");
+        joint["properties"] = json!({"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"Enabled":true});
+        for (socket, parent, offset) in [("a","p",0.), ("b","q",-6.)] {
+            nodes.push(json!({"id":socket,"name":socket,"class_name":"Attachment","parent":parent,
+                "properties":{"CFrame":frame(offset)}}));
+        }
+        let mut removed = Harness::new(shared, nodes.clone());
+        let mut h = Harness::new(shared, nodes);
+        let sample = "return workspace.p.AssemblyMass,workspace.q.AssemblyMass,workspace.r.AssemblyMass,workspace.q.AssemblyCenterOfMass.X";
+        removed.run("workspace.q.b:Destroy()");
+        assert_eq!(removed.run(sample), json!([16.,8.,8.,6.]), "destroy shared={shared}");
+        assert_eq!(h.run(sample), json!([24.,24.,8.,2.]));
+        h.run("workspace.q.b.Parent=workspace.r");
+        assert_eq!(h.run(sample), json!([24.,8.,24.,6.]), "shared={shared}");
+        h.update("b", json!({"Parent":{"$ref":"r"}}));
+        assert_eq!(h.run(sample), json!([24.,8.,24.,6.]), "confirmed shared={shared}");
+        h.update("q", json!({"AssemblyMass":72}));
+        assert_eq!(h.run("return workspace.q.AssemblyMass"), json!([72.]));
+    }
+}
+
+#[test]
 fn socket_reports_follow_endpoint_and_kinematic_changes() {
     for shared in [false, true] {
         for class in ["RigidConstraint", "AnimationConstraint"] {
