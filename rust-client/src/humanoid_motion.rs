@@ -806,13 +806,15 @@ impl Motion {
         };
         // The chord of a turn can cross a central obstacle or miss an
         // outside rail. Bound the chord error by acceleration * dt² / 8.
-        let arc_steps = |(velocity, seconds, yaw, drift): (Vec3, f64, f64, [f64; 2])| {
+        let arc_plan = |(velocity, seconds, yaw, drift): (Vec3, f64, f64, [f64; 2])| {
             let relative = (velocity[0].clamp(-speed_limit, speed_limit) - drift[0])
                 .hypot(velocity[2].clamp(-speed_limit, speed_limit) - drift[1]);
             let error = relative * seconds * yaw.abs() / 8.;
-            ((error / (radius * 0.01)).sqrt().ceil() as usize).clamp(1, 32)
+            let steps = ((error / (radius * 0.01)).sqrt().ceil() as usize).clamp(1, 32);
+            (steps > 1).then_some((velocity, seconds, yaw, drift, steps, relative))
         };
-        let fast = sweep_stride || ride_arc.is_some_and(|arc| arc_steps(arc) > 1)
+        let mut ride_plan = ride_arc.and_then(arc_plan);
+        let fast = sweep_stride || ride_plan.is_some()
             || carry_start.is_some_and(|(at, _)| {
             [self.position, p].iter().any(|q| {
                 let lateral_sq = (q[0] - at[0]).powi(2) + (q[2] - at[2]).powi(2);
@@ -885,7 +887,7 @@ impl Motion {
                         base[1] - spin * (clipped[0] - self.position[0]),
                     ];
                     (p, v) = integrate(clipped, velocity, remaining, spin * remaining, drift);
-                    ride_arc = Some((velocity, remaining, spin * remaining, drift));
+                    ride_plan = arc_plan((velocity, remaining, spin * remaining, drift));
                 } else {
                     for axis in [0, 2] {
                         if passive {
@@ -907,12 +909,32 @@ impl Motion {
                 offset = fraction;
                 remaining_arc = None;
             }
-            if let Some(arc @ (velocity, seconds, yaw, drift)) = ride_arc.filter(|arc| arc_steps(*arc) > 1) {
-                let steps = arc_steps(arc);
+            if let Some((velocity, seconds, yaw, drift, steps, relative)) = ride_plan {
                 let origin = start;
                 let mut previous = origin;
                 let mut last_wall = None;
-                for i in 1..=steps {
+                // Bound the whole ride by its maximum travel. A clear
+                // box leaves the already integrated endpoint untouched.
+                // If blocked, query each segment normally: a slide may
+                // carry the body outside the original arc.
+                let mut lo = origin;
+                let mut hi = origin;
+                for axis in [0, 2] {
+                    let reach = seconds * (relative + drift[axis / 2].abs());
+                    let cap = speed_limit * dt;
+                    lo[axis] = (origin[axis] - reach).clamp(frame_origin[axis] - cap, frame_origin[axis] + cap)
+                        .min(origin[axis]) - radius;
+                    hi[axis] = (origin[axis] + reach).clamp(frame_origin[axis] - cap, frame_origin[axis] + cap)
+                        .max(origin[axis]) + radius;
+                }
+                let (bottom, top, _) = body_capsule(origin, dims);
+                lo[1] = bottom - radius + (p[1] - origin[1]).min(0.);
+                hi[1] = top + radius + (p[1] - origin[1]).max(0.);
+                #[cfg(test)]
+                SIDE_QUERIES.with(|n| n.set(n.get() + 1));
+                world.query(lo, hi, scratch);
+                let segments = if scratch.is_empty() { 0 } else { steps };
+                for i in 1..=segments {
                     let u = i as f64 / steps as f64;
                     let (mut target, mut tangent) = integrate(origin, velocity, seconds*u, yaw*u, drift);
                     target[1] = origin[1] + (p[1] - origin[1]) * u;
@@ -939,7 +961,7 @@ impl Motion {
                     previous = target;
                     v = tangent;
                 }
-                p = start;
+                if segments != 0 { p = start; }
             } else {
                 let probe = flight_probe.as_mut().filter(|q| carry_start.is_none() && start == self.position && q.end == p);
                 sweep_body_sides(world, start, &mut p, &mut v, dims, scratch, probe, &mut |id, hit| {
@@ -1399,6 +1421,21 @@ mod tests {
     }
 
     #[test]
+    fn unobstructed_rotating_rides_skip_segment_scans() {
+        let world = floor_world(vec![block([50., 3., 0.], [1., 5., 5.])]);
+        for yaw in [0.5, std::f64::consts::PI, std::f64::consts::TAU] {
+            let spin = yaw / DT;
+            let mut m = Motion::new([1., 3., 0.], [0.; 3], true);
+            SIDE_QUERIES.with(|n| n.set(0));
+            m.step_with_contacts(&world, &r15(), &params(), &input([0.; 3]), DT,
+                &mut vec![], false, true, |_| ([8., 0., -spin], spin, [8., 0.]), |_, _| {});
+            assert!((m.position[0] - yaw.cos() - 8.*DT).abs() < 1e-9);
+            assert!((m.position[2] + yaw.sin()).abs() < 1e-9);
+            assert_eq!(SIDE_QUERIES.with(|n| n.get()), 1);
+        }
+    }
+
+    #[test]
     fn spinning_floor_full_turn_checks_walls_but_slow_turns_skip_extra_queries() {
         let world = floor_world(vec![block([0., 3., -1.3], [12., 6., 0.1])]);
         for yaw in [0.01, std::f64::consts::TAU] {
@@ -1416,8 +1453,25 @@ mod tests {
             } else {
                 assert_eq!(hits.len(), 1);
                 assert!((hits[0] - 1./12.).abs() < 0.002);
-                assert!(queries <= 32 * MAX_SIDE_HITS);
+                assert!(queries <= 1 + 32 * MAX_SIDE_HITS);
             }
+        }
+    }
+
+    #[test]
+    fn moving_spinner_checks_walls_beyond_its_rotation_radius() {
+        for sign in [-1., 1.] {
+            let world = floor_world(vec![block([sign * 5., 3., 0.], [0.1, 6., 8.])]);
+            let mut m = Motion::new([0., 3., 0.], [0.; 3], true);
+            let spin = std::f64::consts::FRAC_PI_2 / DT;
+            let drift = 1440. * sign;
+            let mut hits = Vec::new();
+            m.step_with_contacts(&world, &r15(), &params(), &input([0.; 3]), DT,
+                &mut vec![], false, true, |_| ([drift, 0., spin], spin, [drift, 0.]),
+                |id, hit| if id == 1 { hits.push(hit.unwrap().fraction); });
+            assert_eq!(hits.len(), 1);
+            assert!((m.position[0] - sign * 4.2).abs() < 1e-5);
+            assert!(m.velocity[0].abs() < 1e-8);
         }
     }
 
