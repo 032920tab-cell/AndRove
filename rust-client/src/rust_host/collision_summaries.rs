@@ -228,7 +228,7 @@ impl Frame {
     // and both velocity origins back to the same instant before reporting.
     pub(super) fn swept_pair(
         &mut self, a: &SimulatedAssembly, b: &SimulatedAssembly, aid: &str, bid: &str,
-        fraction: f64, mut face: Face,
+        fraction: f64, mut face: Face, surface_velocity: Option<[f64; 3]>,
     ) {
         if !self.watched.contains(aid) && !self.watched.contains(bid) { return; }
         let end = self.time;
@@ -237,7 +237,14 @@ impl Frame {
         let db = scale3(sub3(b.step_start, b.pos), remaining);
         face.point = add3(face.point, da);
         self.time = end - self.substep * remaining;
-        self.pair(aid, bid, Motion::of(a).translated(da), Motion::of(b).translated(db), face);
+        // A spinning weld's root traces an arc around the mass center.
+        // Rewinding its endpoint translation cannot recover the velocity
+        // at the struck member. Use the solver's sample when available.
+        let other = match surface_velocity {
+            Some(linear) => Motion { center: face.point, linear, angular: [0.; 3] },
+            None => Motion::of(b).translated(db),
+        };
+        self.pair(aid, bid, Motion::of(a).translated(da), other, face);
         self.time = end;
     }
     pub(super) fn fixed(&mut self, a: &str, ma: Motion, b: &StaticCollider, face: Face) {

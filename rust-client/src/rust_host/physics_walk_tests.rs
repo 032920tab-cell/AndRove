@@ -2158,6 +2158,39 @@ fn spinning_beam_strikes_head_before_passing_below_it() {
 }
 
 #[test]
+fn rotating_weld_reports_velocity_about_the_mass_center_at_impact() {
+    run_after(r#"
+        workspace.Gravity=0
+        local beam=block(4,3.125,0,10,.1,.1)
+        beam.CFrame=beam.CFrame*CFrame.Angles(0,-math.pi/4,0)
+        local pivot=block(5,3.125,0,.2,.2,.2)
+        pivot.RootPriority=100
+        pivot.Massless=false
+        beam.Anchored=false
+        pivot.Anchored=false
+        local link=Instance.new("WeldConstraint",pivot)
+        link.Part0,link.Part1=pivot,beam
+        initial=pivot.AssemblyCenterOfMass
+        assert((initial-pivot.Position).Magnitude>.5,tostring(initial))
+        omega=v(0,30*math.pi,0)
+        pivot.AssemblyAngularVelocity=omega
+        h:Move(Vector3.zero,false)
+        root:BindToCollisionSummaries(function(rows)
+            for _,hit in rows do if hit.Part1==beam then contact=contact or hit end end
+        end)
+        beam:BindToCollisionSummaries(function(rows)
+            for _,hit in rows do if hit.Part1==root then reverse=reverse or hit end end
+        end)
+        steps(1)
+    "#,r#"
+        assert(contact and reverse,"missing rotating member contact")
+        local expected=omega:Cross(contact.Point-initial)
+        assert((contact.RelativeVelocity-expected).Magnitude<.01,tostring(contact.RelativeVelocity).." expected "..tostring(expected))
+        assert(reverse.RelativeVelocity==-contact.RelativeVelocity)
+    "#);
+}
+
+#[test]
 fn spinning_beam_hits_a_stationary_torso_between_clear_endpoints() {
     run_after(r#"
         workspace.Gravity=0

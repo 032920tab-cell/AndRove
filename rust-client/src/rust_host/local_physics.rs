@@ -5649,7 +5649,7 @@ fn solve_dynamic_collisions(
                     let shift = scale3(sub3(sub3(b.step_start,b.pos), sub3(a.step_start,a.pos)), 1.-time);
                     let other = Aabb3 { min: add3(bb.min,shift), max: add3(bb.max,shift) };
                     frame.swept_pair(a,b,a.contact_id(ma).0,b.contact_id(mb).0,time,
-                        summaries::Face::between(ba, other, axis, -sign));
+                        summaries::Face::between(ba, other, axis, -sign), None);
                 }
             } else if !linked {
                 if let Some(frame) = blocks.summaries.as_deref_mut() {

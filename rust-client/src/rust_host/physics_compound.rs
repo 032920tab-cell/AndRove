@@ -78,7 +78,7 @@ impl BodyHit {
             let center = [rider.pos[0], sphere_y, rider.pos[2]];
             frame.swept_pair(rider, object, &rider.root_id, id, time, summaries::Face {
                 point: sub3(center, scale3(normal, radius)), normal, area: 0., length: 0.,
-            });
+            }, rotating.map(|(_, velocity)| velocity));
         }
         if touch && rider.can_touch { insert_ordered_pair(contacts, &rider.root_id, id); }
         // A grounded walker can move sideways but not down through its floor.
