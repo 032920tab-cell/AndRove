@@ -41,7 +41,7 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
         // Even with no initial contacts, a motor can leave the predicted
         // bounds and return before the end of the frame.
         let track_bounds = !geometry.is_empty() || (!scene.disjoint_flight &&
-            (!loads.positions.is_empty() || loads.servo.iter().chain(&loads.extra_linear)
+            (loads.air.is_some() || !loads.positions.is_empty() || loads.servo.iter().chain(&loads.extra_linear)
                 .any(|s| s.max_force.contains(&f64::INFINITY))));
         let result = dynamics::step_interval(frame,size,dt,gravity,loads,&geometry,&mut |start,end,duration| {
             if track_bounds {
@@ -1082,6 +1082,70 @@ mod scene_cache_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn owned_air_pressure_tracks_shape_height_spin_and_opt_out() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        let mut store = created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{"FluidForces":{"$enum":{"value":1}},
+                "AirDensity":1.,"GlobalWind":{"$vector3":[12,0,0]}}},
+            {"id":"box","class_name":"Part","parent":"ws","properties":{"Mass":2.,"Shape":1}}
+        ]));
+        let scene = Scene::build(&store.view(),&parents);
+        let step = |store:&WorldStore,height,spin| {
+            let loads = scene.loads(&store.view(),"box",[2.;3]).unwrap();
+            let frame = PartFrame {id:1,position:[0.,height,0.],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[0.;3],angular:[0.,0.,spin]};
+            dynamics::step_traced(&frame,[2.;3],1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap()
+        };
+        let pi = std::f64::consts::PI;
+        for (seq,id,fields,expected) in [
+            // A shape edit invalidates a previous mass report. Hold mass
+            // constant to isolate the pressure integral for each primitive.
+            (3,"box",json!({"Shape":1,"Mass":2.}),0.6),
+            (4,"box",json!({"Shape":0,"Mass":2.}),0.075*pi),
+            (5,"box",json!({"Shape":2,"Mass":2.}),0.15*pi),
+            (6,"box",json!({"EnableFluidForces":false}),0.),
+            (7,"box",json!({"EnableFluidForces":true,"Shape":1,"Mass":2.}),0.6),
+            (8,"ws",json!({"FluidForces":0}),0.),
+            (9,"ws",json!({"FluidForces":1,"AirDensity":1e8}),12.),
+            (10,"ws",json!({"AirDensity":1.,"GlobalWind":{"$vector3":[0,0,0]}}),0.),
+        ] {
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":id,"fields":fields}
+            ]})).unwrap();
+            let out = step(&store,0.,0.);
+            assert!((out.linear[0]-expected).abs()<1e-8,"{seq}: {out:?}");
+            if seq==3 { assert!((step(&store,100000.,0.).linear[0]-0.03).abs()<1e-8); }
+        }
+        let spin = step(&store,0.,10.);
+        assert!((spin.angular[2]-(10.-100./320.)).abs()<1e-7,"{spin:?}");
+        assert!(spin.linear.iter().all(|x|x.abs()<1e-8));
+    }
+
+    #[test]
+    fn owned_air_pressure_rechecks_wind_driven_wall_contacts() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        let store = created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{"FluidForces":1,"AirDensity":1.,
+                "GlobalWind":{"$vector3":[100,0,0]}}},
+            {"id":"box","class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}},
+            {"id":"wall","class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"CanCollide":true,"Anchored":true,"Size":{"$vector3":[1,6,10]},
+                    "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]},
+                    "CFrame":{"position":[9,0,0],"rotation_id":2}}}
+        ]));
+        let view = store.view();
+        let scene = Scene::build(&view,&parents);
+        let mut loads = scene.loads(&view,"box",[2.;3]).unwrap();
+        let start = PartFrame {id:1,position:[0.;3],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+            linear:[0.;3],angular:[0.;3]};
+        let mut path = Vec::new();
+        let out = step_in_scene(&scene,&view,"box","ws",&start,[2.;3],0.25,0.,&mut loads,&mut path,true,0.).unwrap();
+        assert!((out.position[0]-7.5).abs()<1e-5 && out.linear[0].abs()<1e-5,"{out:?}");
+        assert!(path.iter().all(|(_,end,_)|end[0]<=7.50001));
     }
 
     #[test]

@@ -125,6 +125,7 @@ mod controller;
 mod physics_water;
 #[path = "physics_air.rs"]
 mod air;
+pub(crate) use air::Air as OwnedAir;
 
 const DEFAULT_GRAVITY: f64 = 196.2;
 const DEFAULT_WALK_SPEED: f64 = 16.0;

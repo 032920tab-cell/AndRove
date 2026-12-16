@@ -22,6 +22,21 @@ fn constructors() -> &'static Value {
     })
 }
 
+pub(crate) fn air_enabled(view:&WorldView,root:&str) -> bool {
+    view.get_property(root,"FluidForces").is_some_and(|v|
+        v.as_i64().or_else(||v["$enum"]["value"].as_i64()).or_else(||v["$enum"].as_i64())==Some(1))
+}
+
+fn atmosphere(view:&WorldView,id:&str,start:f64) -> Option<(crate::rust_host::frame_phases::local_physics::OwnedAir,f64)> {
+    let root = workspace(view,id)?;
+    if !air_enabled(view,&root) || view.get_property(id,"EnableFluidForces")==Some(json!(false)) { return None; }
+    let density = view.get_property(&root,"AirDensity").and_then(|v|v.as_f64()).unwrap_or(0.0012);
+    if density<=0. { return None; }
+    let wind = view.get_property(&root,"GlobalWind").as_ref().and_then(vec3_ref).unwrap_or_default();
+    let gust = view.get_property(&root,"AirTurbulenceIntensity").and_then(|v|v.as_f64()).unwrap_or_default();
+    Some((crate::rust_host::frame_phases::local_physics::OwnedAir::new(wind,density,gust),start))
+}
+
 pub(crate) fn gravity(view:&WorldView, root:&str) -> Option<f64> {
     received::property(view,root,"Gravity")?.as_f64()
         .filter(|g|(0.0..=crate::live_physics::MAX_LOCAL_GRAVITY).contains(g))
@@ -1338,9 +1353,11 @@ impl Scene {
         }
         let shape = moving_shape(view,id).unwrap_or(1);
         let primitive = (shape!=1).then_some(shape);
-        let Some(forces) = self.forces.get(id) else {
+        let air = atmosphere(view,id,start);
+        let forces = self.forces.get(id).map(Vec::as_slice).unwrap_or_default();
+        if air.is_none() && forces.is_empty() {
             return Ok(Loads { primitive, ..Default::default() });
-        };
+        }
         let mut motor = None;
         let mut other_linear = Vec::new();
         let mut angular_motor = None;
@@ -1567,7 +1584,7 @@ impl Scene {
                 _ => return Err("force_class_unsupported"),
             }
         }
-        if motor.is_none() && angular_motor.is_none() && world_moments.is_empty() && spin_targets.is_empty()
+        if air.is_none() && motor.is_none() && angular_motor.is_none() && world_moments.is_empty() && spin_targets.is_empty()
             && velocity_drives.is_empty() && orientations.is_empty() && positions.is_empty()
             && total == [0.; 3] && thrust == [0.; 3] && torque == [0.; 3] {
             return Ok(Loads { primitive, ..Default::default() });
@@ -1592,7 +1609,7 @@ impl Scene {
             if let Some(old) = angular.replace(drive) { extra_angular.push(old); }
         }
         Ok(Loads { primitive, floor_patches:Vec::new(), stack_pressure:0., peers:Vec::new(), shapes: Vec::new(), belts: Vec::new(), contacts: Vec::new(), acceleration, servo, extra_linear, local_linear, local_angular, angular,
-            extra_angular, inverse_moments, world_moments, velocity_drives, mass, orientations, positions })
+            air, extra_angular, inverse_moments, world_moments, velocity_drives, mass, orientations, positions })
     }
 
     fn read_alignment(view: &WorldView, force: &str, position: bool, arm: [f64;3],

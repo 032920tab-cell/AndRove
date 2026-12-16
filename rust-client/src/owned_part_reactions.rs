@@ -37,6 +37,7 @@ fn disjoint_flight(
         if scene::moving_shape(view,&item.id).is_none() || scene.body_mass(view,&item.id,size).is_err() {
             return false;
         }
+        if scene::air_enabled(view,&item.workspace) { return false; }
         let Some(g) = scene::gravity(view,&item.workspace) else { return false };
         let dt = (now-body.at).min(0.25);
         let (mut lo,mut hi) = dynamics::motion_bounds(body.frame.position,body.frame.linear,

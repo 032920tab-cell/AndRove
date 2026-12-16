@@ -14,6 +14,7 @@ pub(crate) struct Belt {
 
 #[derive(Debug, Default)]
 pub(crate) struct Loads {
+    pub air: Option<(crate::rust_host::frame_phases::local_physics::OwnedAir,f64)>,
     /// Upward support patches (area, friction, surface velocity) for stacks.
     pub floor_patches: Vec<(f64,f64,[f64;3])>,
     /// Downward load per unit mass from boxes above. Only affects traction
@@ -546,7 +547,7 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
             }
             outside >= 2
         }).nth(1).is_some());
-    if loads.primitive.is_some() || split || !loads.shapes.is_empty() || loads.belts.iter().any(|b| b.angular != [0.;3])
+    if loads.air.is_some() || loads.primitive.is_some() || split || !loads.shapes.is_empty() || loads.belts.iter().any(|b| b.angular != [0.;3])
         || frame.angular != [0.; 3] || loads.local_angular != [0.; 3] || loads.angular.is_some()
         || !loads.world_moments.is_empty() || !loads.orientations.is_empty() || !loads.positions.is_empty() {
         let mut result = frame.clone();
@@ -565,6 +566,13 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
             let retry = impulse_window>1e-12;
             let h = if retry {remaining.min(impulse_window)} else {remaining.min(1. / 240.)};
             let end = start_time+dt-remaining+h;
+            if !retry {
+                if let Some((air,epoch)) = loads.air {
+                    air.apply_owned(&mut result,size,loads.primitive.unwrap_or(1) as u8,
+                        loads.mass,loads.inverse_moments,h,epoch+start_time+(dt-remaining));
+                    impulse_window = h;
+                }
+            }
             let primary = loads.angular.map(|d| d.at_time(end));
             let extra = if rotate_extra {
                 rotated.clear();

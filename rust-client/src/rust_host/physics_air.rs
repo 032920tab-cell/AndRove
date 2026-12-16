@@ -4,8 +4,8 @@ use super::*;
 use crate::rust_host::values;
 type V = [f64; 3];
 const ZERO: V = [0.; 3];
-#[derive(Clone, Copy, PartialEq)]
-pub(super) struct Air {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Air {
     wind: V,
     density: f64,
     gust: f64,
@@ -56,10 +56,14 @@ impl Load {
                 }
             }
         }
+        self.primitive(air.density,shape,half,rot,offset,flow,w);
+    }
+
+    fn primitive(&mut self,density:f64,shape:u8,half:V,rot:[f64;9],offset:V,flow:V,w:V) {
         if matches!(shape, 3 | 4) {
             let local_flow = add3(flow, cross3(w, offset));
             poly::visit_faces(shape, rot, half, |normal, face| {
-                self.face(air.density, normal, face, offset, local_flow, w);
+                self.face(density, normal, face, offset, local_flow, w);
             });
             return;
         }
@@ -68,7 +72,7 @@ impl Load {
             let length = len3(axis);
             if length > 0. {
                 self.cylinder(
-                    air.density,
+                    density,
                     half,
                     scale3(axis, length.recip()),
                     offset,
@@ -89,7 +93,7 @@ impl Load {
             let r = half[0].min(half[1]).min(half[2]);
             // Integrate q*cos² over the leading hemisphere. The resultant
             // is 3/4 of the pressure weight and acts through the center.
-            let weight = air.density * std::f64::consts::FRAC_PI_3 * (r * speed).powi(2);
+            let weight = density * std::f64::consts::FRAC_PI_3 * (r * speed).powi(2);
             let force = scale3(velocity, -0.75 * weight / speed);
             self.force = add3(self.force, force);
             self.torque = add3(self.torque, cross3(offset, force));
@@ -100,7 +104,7 @@ impl Load {
         if w != ZERO {
             let local_flow = add3(flow, cross3(w, offset));
             poly::visit_faces(1, rot, half, |normal, face| {
-                self.face(air.density, normal, face, offset, local_flow, w);
+                self.face(density, normal, face, offset, local_flow, w);
             });
             return;
         }
@@ -113,7 +117,7 @@ impl Load {
                 continue;
             }
             let area = 4. * half[(i + 1) % 3] * half[(i + 2) % 3];
-            let weight = 0.5 * air.density * area * speed * speed;
+            let weight = 0.5 * density * area * speed * speed;
             let normal = scale3(axis, speed.signum());
             let force = scale3(normal, -weight);
             let center = add3(offset, scale3(normal, half[i]));
@@ -310,9 +314,11 @@ impl Load {
 impl Air {
     fn read(ctx: &world::WorldRef, root: &str) -> Self {
         let wind = read_vec3_prop(ctx, root, "GlobalWind").unwrap_or_default();
-        let intensity = read_number(ctx, root, "AirTurbulenceIntensity")
-            .unwrap_or_default()
-            .clamp(0., 1.);
+        Self::new(wind,read_number(ctx,root,"AirDensity").unwrap_or(0.0012),
+            read_number(ctx,root,"AirTurbulenceIntensity").unwrap_or_default())
+    }
+    pub(crate) fn new(wind:V,density:f64,intensity:f64) -> Self {
+        let intensity = intensity.clamp(0., 1.);
         let gust = if intensity == 0. {
             0.
         } else if non_zero_vec3(wind) {
@@ -323,9 +329,7 @@ impl Air {
         Self {
             wind,
             gust,
-            density: read_number(ctx, root, "AirDensity")
-                .unwrap_or(0.0012)
-                .max(0.),
+            density: density.max(0.),
         }
     }
     pub(super) fn simulation(ctx: &world::WorldRef, root: &str) -> Option<Self> {
@@ -350,6 +354,21 @@ impl Air {
         }
         self
     }
+    pub(crate) fn apply_owned(&self,body:&mut crate::owned_part_poses::PartFrame,
+        size:V,shape:u8,mass:f64,inverse:V,h:f64,t:f64) {
+        let air = self.at(body.position,t);
+        let flow = sub3(body.linear,air.wind);
+        if flow==ZERO && body.angular==ZERO { return; }
+        let mut load = Load::default();
+        load.primitive(air.density,shape,scale3(size,0.5),body.rotation,ZERO,flow,body.angular);
+        if !(load.weight>0. && load.weight.is_finite()) { return; }
+        let dv = scale3(load.force,h/mass);
+        let torque = mul_mat_vec(&transpose_mat(&body.rotation),load.torque);
+        let dw = mul_mat_vec(&body.rotation,std::array::from_fn(|i|torque[i]*inverse[i]*h));
+        let power = dot3(flow,load.force)+dot3(body.angular,load.torque);
+        Self::impulse(&mut body.linear,&mut body.angular,&load,dv,dw,power);
+    }
+
     pub(super) fn apply(
         &self,
         ctx: &world::WorldRef,
@@ -407,11 +426,15 @@ impl Air {
         // Bound the combined impulse by the work relative to each member's
         // local air. A gust can drive rotation even when the net force is zero.
         let power = dot3(body.lin_vel, load.force) + dot3(body.ang_vel, load.torque) - wind_power;
+        Self::impulse(&mut body.lin_vel,&mut body.ang_vel,&load,dv,dw,power);
+    }
+
+    fn impulse(linear:&mut V,angular:&mut V,load:&Load,dv:V,dw:V,power:f64) {
         let response = dot3(dv, load.force) + dot3(dw, load.torque);
         if power < 0. && response > 0. && response.is_finite() {
             let factor = (-power / response).min(1.);
-            body.lin_vel = add3(body.lin_vel, scale3(dv, factor));
-            body.ang_vel = add3(body.ang_vel, scale3(dw, factor));
+            *linear = add3(*linear, scale3(dv, factor));
+            *angular = add3(*angular, scale3(dw, factor));
         }
     }
 }
