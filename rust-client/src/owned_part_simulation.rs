@@ -12,6 +12,48 @@ use scene::PosedPrimitive;
 #[path = "owned_part_reactions.rs"]
 mod reactions;
 
+// A belt, ramp or rebound can redirect the body outside its free-flight
+// envelope. Grow the query monotonically and replay only when new colliders
+// enter it. Never publish touches from a discarded trajectory.
+fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
+    frame: &PartFrame, size: [f64;3], dt: f64, gravity: f64, loads: &mut dynamics::Loads,
+    path: &mut reactions::Path, trace: bool) -> Result<PartFrame,&'static str> {
+    let (mut low,mut high) = dynamics::motion_bounds(frame.position,frame.linear,dt,gravity,loads);
+    let mut geometry = scene.geometry_in(view,id,root,size,(low,high))?;
+    let start_len = path.len();
+    let padding = size.into_iter().fold(f64::INFINITY,f64::min).max(1.);
+    for _ in 0..8 {
+        path.truncate(start_len);
+        scene.contacts(view,id,&geometry,loads);
+        let (mut min,mut max) = (low,high);
+        let result = dynamics::step_traced(frame,size,dt,gravity,loads,&geometry,&mut |start,end,duration| {
+            if !geometry.is_empty() {
+                for i in 0..3 {
+                    min[i] = min[i].min(start.position[i]).min(end[i]);
+                    max[i] = max[i].max(start.position[i]).max(end[i]);
+                }
+            }
+            if trace && (start.position != end || start.angular != [0.;3]) {
+                path.push((start.clone(),end,duration));
+            }
+        })?;
+        if geometry.is_empty() || (0..3).all(|i|
+            min[i].min(result.position[i]) >= low[i]-padding &&
+            max[i].max(result.position[i]) <= high[i]+padding) {
+            return Ok(result);
+        }
+        for i in 0..3 {
+            low[i] = min[i].min(result.position[i]);
+            high[i] = max[i].max(result.position[i]);
+        }
+        let expanded = scene.geometry_in(view,id,root,size,(low,high))?;
+        if expanded.len()==geometry.len() { return Ok(result); }
+        geometry = expanded;
+    }
+    path.truncate(start_len);
+    Err("collision_path_budget")
+}
+
 /// How near a character part may come to a Seat and still touch it: a
 /// character standing or landing on a seat (a CanCollide one holds it on top,
 /// face to face) sits down in Roblox; Rove's controller can rest a hair above
@@ -636,29 +678,16 @@ impl Simulation {
                     return Ok((solved.frame,size,root,solved.loads,filter));
                 }
                 let mut loads = self.scene.loads(view, &id, size)?;
-                let geometry = self.scene.motion_geometry(
-                    view,
-                    &id,
-                    &root,
-                    body.frame.position,
-                    body.frame.linear,
-                    size,
-                    dt,
-                    gravity,
-                    &loads,
-                )?;
-                self.scene.contacts(view,&id,&geometry,&mut loads);
                 let filter = self.scene.touch_filter(view, &root, &id);
                 let trace = filter.is_some() && !self.scene.listeners.is_empty();
-                let frame = dynamics::step_traced(&body.frame, size, dt, gravity, &loads, &geometry,
-                    &mut |start, end, duration| {
-                        if !trace || (start.position == end && start.angular == [0.;3]) { return; }
-                        for i in 0..3 {
-                            low[i] = low[i].min(start.position[i]).min(end[i]);
-                            high[i] = high[i].max(start.position[i]).max(end[i]);
-                        }
-                        path.push((start.clone(), end, duration));
-                    })?;
+                let frame = step_in_scene(&self.scene,view,&id,&root,&body.frame,size,dt,gravity,
+                    &mut loads,&mut path,trace)?;
+                for (start,end,_) in &path {
+                    for i in 0..3 {
+                        low[i] = low[i].min(start.position[i]).min(end[i]);
+                        high[i] = high[i].max(start.position[i]).max(end[i]);
+                    }
+                }
                 Ok((frame, size, root, loads, filter))
             })();
             let step_start = body.frame.clone();
@@ -1606,6 +1635,45 @@ mod scene_cache_tests {
         for (value, want) in limited.linear.into_iter().zip([4.,-2.,-2.]) {
             assert!((value-want).abs()<1e-9, "{limited:?}");
         }
+    }
+
+    #[test]
+    fn owned_conveyor_reaches_wall_outside_free_motion_bounds() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        let store = created(json!([
+            {"id":"ws","class_name":"Workspace","received_creation_complete":true,"properties":{"Gravity":200.}},
+            {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+             "properties":{"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":true,
+                "CustomPhysicalProperties":{"$physical_properties":[1,1,0,1,1]}}},
+            {"id":"belt","class_name":"Part","parent":"ws","received_creation_complete":true,
+             "properties":{"CanCollide":true,"Anchored":true,"AssemblyLinearVelocity":{"$vector3":[60,0,0]},
+                "Size":{"$vector3":[60,2,10]},"CFrame":{"position":[0,-1,0],"rotation_id":2}}},
+            {"id":"wall","class_name":"Part","parent":"ws","received_creation_complete":true,
+             "properties":{"CanCollide":true,"Anchored":true,"Size":{"$vector3":[1,6,10]},
+                "CFrame":{"position":[6,2,0],"rotation_id":2}}}
+        ]));
+        let view = store.view();
+        let mut owner = OwnedPartPoses::default();
+        owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":"1:1","received_sequence":4,
+            "created_sequence":view.read_only_node("1:1").unwrap().created_sequence(),"received_owner":9,
+            "cframe":{"$cframe":{"position":[0,1,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+        owner.advance(&view,&parents,9,true,0.);
+        let step = owner.advance(&view,&parents,9,true,0.25);
+        assert_eq!(step.parts.len(),1,"{:?}",owner.simulation.skipped);
+        let out = &step.parts[0];
+        assert!((out.position[0]-4.5).abs()<1e-5 && out.linear[0].abs()<1e-5,"{out:?}");
+        let scene = Scene::build(&view,&parents);
+        let mut loads = scene.loads(&view,"1:1",[2.;3]).unwrap();
+        let start = PartFrame { position:[0.,1.,0.],linear:[0.;3],angular:[0.;3],
+            rotation:rove_client_core::physics::IDENTITY_ROTATION,id:out.id };
+        // The linked solver appends each substep to the same path. A retry
+        // must preserve earlier entries but discard the run through the wall.
+        let mut path = vec![(start.clone(),start.position,0.)];
+        step_in_scene(&scene,&view,"1:1","ws",&start,[2.;3],0.25,200.,&mut loads,&mut path,true).unwrap();
+        assert_eq!(path[0].2,0.);
+        assert!(path.len()>1);
+        assert!(path.iter().all(|(p,end,_)| p.position[0]<=4.50001 && end[0]<=4.50001));
+        assert!((path.iter().map(|(_,end,_)| end[0]).fold(0.,f64::max)-4.5).abs()<1e-5);
     }
 
     #[test]

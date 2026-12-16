@@ -258,31 +258,8 @@ fn solve(
         for (index, m) in members.iter_mut().enumerate() {
             *failed = index;
             let Solved { frame, path, loads } = &mut m.solved;
-            let geometry = scene.motion_geometry(
-                view,
-                &m.id,
-                &m.root,
-                frame.position,
-                frame.linear,
-                m.size,
-                h,
-                m.gravity,
-                loads,
-            )?;
-            scene.contacts(view, &m.id, &geometry, loads);
-            *frame = dynamics::step_traced(
-                frame,
-                m.size,
-                h,
-                m.gravity,
-                loads,
-                &geometry,
-                &mut |start, end, duration| {
-                    if !scene.listeners.is_empty() {
-                        path.push((start.clone(), end, duration));
-                    }
-                },
-            )?;
+            *frame = step_in_scene(scene, view, &m.id, &m.root, frame, m.size, h,
+                m.gravity, loads, path, !scene.listeners.is_empty())?;
         }
         dt -= h;
     }

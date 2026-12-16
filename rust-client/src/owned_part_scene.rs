@@ -873,6 +873,7 @@ impl Scene {
         out.groups.shrink_to_fit();
         out
     }
+    #[cfg(test)]
     pub fn motion_geometry(
         &self,
         view: &WorldView,
@@ -885,6 +886,12 @@ impl Scene {
         gravity: f64,
         loads: &Loads,
     ) -> Result<Vec<OrientedSurface>, &'static str> {
+        let bounds = super::owned_part_dynamics::motion_bounds(p,v,dt,gravity,loads);
+        self.geometry_in(view,id,root,size,bounds)
+    }
+
+    pub fn geometry_in(&self, view: &WorldView, id: &str, root: &str, size: [f64;3],
+        (low,high): ([f64;3],[f64;3])) -> Result<Vec<OrientedSurface>, &'static str> {
         if self.overflow {
             return Err("scene_geometry_budget");
         }
@@ -899,7 +906,6 @@ impl Scene {
         // A tilted corner can extend farther than the longest half-axis.
         let radius = size[0].hypot(size[1]).hypot(size[2]) * 0.5
             + size.into_iter().fold(f64::INFINITY, f64::min).max(1.);
-        let (low, high) = super::owned_part_dynamics::motion_bounds(p, v, dt, gravity, loads);
         let mut output = Vec::new();
         for item in &self.colliders {
             if item.id == id || item.workspace.as_ref() != root {
