@@ -4411,7 +4411,10 @@ fn deep_rigid_socket_tracks_ancestor_edits_and_reparenting() {
         base, other = anchor(50), anchor(80)
         tip = Instance.new("Part", workspace)
         tip.CanCollide = false
-        socket = Instance.new("Attachment", base)
+        carrier = Instance.new("Folder", base)
+        offset = Instance.new("Bone", base)
+        offset.Position = Vector3.yAxis*7
+        socket = Instance.new("Attachment", carrier)
         local last = socket
         for i=1,270 do
             last = Instance.new("Attachment", last)
@@ -4422,6 +4425,7 @@ fn deep_rigid_socket_tracks_ancestor_edits_and_reparenting() {
         joint.Attachment1 = Instance.new("Attachment", tip)
     "#).exec().unwrap();
     for (edit, y) in [("", 50), ("socket.Position = Vector3.yAxis*3", 53),
+                      ("carrier.Parent = offset", 60), ("carrier.Parent = base", 53),
                       ("socket.Parent = other", 83), ("socket.Position = Vector3.zero", 80)] {
         lua.load(edit).exec().unwrap();
         tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);

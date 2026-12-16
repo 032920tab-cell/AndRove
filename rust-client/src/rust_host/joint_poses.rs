@@ -352,8 +352,8 @@ pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     Ok(())
 }
 
-#[test]
-fn animation_frames_skip_stable_activation_scans_but_still_see_topology_changes() -> mlua::Result<()> {
+#[cfg(test)]
+fn pose_test_world() -> mlua::Result<(Lua, WorldRef)> {
     let lua = Lua::new();
     let snapshot = json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[
         {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{}},
@@ -361,6 +361,36 @@ fn animation_frames_skip_stable_activation_scans_but_still_see_topology_changes(
     ]});
     let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
     crate::rust_host::install_bindings(&lua, &ctx)?;
+    Ok((lua, ctx))
+}
+
+#[test]
+fn deep_joint_container_reparent_invalidates_only_moved_joint() -> mlua::Result<()> {
+    let (lua, ctx) = pose_test_world()?;
+    lua.load(r#"
+        container = Instance.new("Folder", workspace)
+        destination = Instance.new("Folder", workspace)
+        local parent = container
+        for i = 1, 270 do parent = Instance.new("Folder", parent) end
+        for _, target in {parent, workspace} do
+            local j = Instance.new("Motor6D", target)
+            j.Part0 = Instance.new("Part", workspace)
+            j.Part1 = Instance.new("Part", workspace)
+        end
+    "#).exec()?;
+    flush(&lua, &ctx)?;
+    let current = state(&lua, &ctx)?;
+    assert_eq!(current.borrow().active.len(), 2);
+    lua.load("container.Parent = destination").exec()?;
+    assert_eq!(current.borrow().active.len(), 1);
+    flush(&lua, &ctx)?;
+    assert_eq!(current.borrow().active.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn animation_frames_skip_stable_activation_scans_but_still_see_topology_changes() -> mlua::Result<()> {
+    let (lua, ctx) = pose_test_world()?;
     lua.load(r#"
         a, b = Instance.new("Part", workspace), Instance.new("Part", workspace)
         a.Anchored = true
