@@ -234,17 +234,31 @@ pub(crate) fn note_owned_mover(lua: &Lua, ctx: &world::WorldRef, id: &str) {
 /// The remembered movers that are still live, unanchored, touchable parts in
 /// Workspace and not part of `character`; the rest are forgotten.
 fn owned_movers(lua: &Lua, ctx: &world::WorldRef, workspace: &str, character: Option<&str>,
-    prune: bool) -> Vec<Arc<str>> {
+    poll: Option<&str>) -> Vec<Arc<str>> {
     let eligible = |id: &Arc<str>| {
         ctx.borrow().nodes.is_live(id)
             && local_physics::read_bool(ctx, id, "Anchored") != Some(true)
             && in_workspace(ctx, id, workspace)
             && character.is_none_or(|character| !in_workspace(ctx, id, character))
     };
-    if !prune {
-        return lua.app_data_ref::<OwnedMovers>().filter(|m|m.world == ctx.borrow().uid).map(|m|
-            m.ids.iter().filter(|id| eligible(id) && can_touch(ctx,id)).cloned().collect()
-        ).unwrap_or_default();
+    if let Some(target) = poll {
+        let Some(movers) = lua.app_data_ref::<OwnedMovers>()
+            .filter(|m| m.world == ctx.borrow().uid) else { return Vec::new() };
+        // One endpoint bounds every possible hit. Cull before reading
+        // ancestry and properties; never prune distant movers on a poll.
+        // Terrain can represent sparse cells outside its nominal box.
+        let region = if movers.ids.len() >= 32 && ctx.borrow().nodes.class_name(target) != Some("Terrain") {
+            Box3::of(ctx,target).map(|b| (
+                std::array::from_fn(|i| b.center[i]-b.extents[i]-CONTACT_MARGIN),
+                std::array::from_fn(|i| b.center[i]+b.extents[i]+CONTACT_MARGIN),
+            ))
+        } else { None };
+        let w = ctx.borrow();
+        let bounds = region.map(|(low,high)| (geometry::RayCache::navigation_rows(&w),low,high));
+        return movers.ids.iter().filter(|id| {
+            bounds.as_ref().is_none_or(|(rows,low,high)| rows.may_touch_bounds(id,*low,*high))
+                && eligible(id) && can_touch(ctx,id)
+        }).cloned().collect();
     }
     let Some(mut movers) = lua.remove_app_data::<OwnedMovers>()
         .filter(|m|m.world == ctx.borrow().uid) else { return Vec::new() };
@@ -319,7 +333,10 @@ fn sample(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>)
 
 fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
     mut current: Contacts<'_>) -> Option<()> {
-    let prune = matches!(current, Contacts::Events(_));
+    let poll = match &current {
+        Contacts::Events(_) => None,
+        Contacts::Poll(id,_) => Some(*id),
+    };
     let character = local_physics::live_driven_character(lua, ctx);
     let has_movers = lua.app_data_ref::<OwnedMovers>()
         .is_some_and(|movers| movers.world == ctx.borrow().uid && !movers.ids.is_empty());
@@ -337,7 +354,7 @@ fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
         .filter_map(|id| Box3::of(ctx, &id).map(|shape| (id.into(), shape, None)))
         .collect();
     let character_count = parts.len();
-    for id in owned_movers(lua, ctx, &workspace, character.as_deref(), prune) {
+    for id in owned_movers(lua, ctx, &workspace, character.as_deref(), poll) {
         if let Some(shape) = Box3::of(ctx, &id) {
             parts.push((id, shape, None));
         }

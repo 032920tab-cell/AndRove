@@ -290,11 +290,48 @@ fn owned_movers_are_unique_and_scoped_to_their_world() {
     let (lua,first,_) = setup_with(false,vec![body.clone()]);
     let (_other,second,_) = setup_with(false,vec![body]);
     for _ in 0..3 { note_owned_mover(&lua,&first,"body"); }
-    assert_eq!(owned_movers(&lua,&first,"ws",None,false).len(),1);
-    assert!(owned_movers(&lua,&second,"ws",None,false).is_empty());
+    assert_eq!(owned_movers(&lua,&first,"ws",None,Some("sensor")).len(),1);
+    assert!(owned_movers(&lua,&second,"ws",None,Some("sensor")).is_empty());
     note_owned_mover(&lua,&second,"body");
-    assert!(owned_movers(&lua,&first,"ws",None,false).is_empty());
-    assert_eq!(owned_movers(&lua,&second,"ws",None,true).len(),1);
+    assert!(owned_movers(&lua,&first,"ws",None,Some("sensor")).is_empty());
+    assert_eq!(owned_movers(&lua,&second,"ws",None,None).len(),1);
+}
+
+#[test]
+fn polling_one_sensor_tracks_movers_entering_and_leaving_cached_bounds() {
+    let extra = (0..512).map(|i| {
+        let mut p = part(&format!("moving{i}"),&format!("Moving{i}"),"ws",false,
+            [1.;3],[i as f64*3.,80.,0.]);
+        p["server_owned"] = json!(true);
+        p
+    }).collect();
+    let (lua,ctx,_) = setup_with(false,extra);
+    for i in 0..512 { note_owned_mover(&lua,&ctx,&format!("moving{i}")); }
+    let poll = || {
+        let mut hits = Vec::new();
+        append_contacts(&lua,&ctx,"sensor",&mut hits);
+        hits
+    };
+    assert!(poll().is_empty());
+    lua.load("workspace.Moving511.Position=workspace.Sensor.Position").exec().unwrap();
+    assert_eq!(poll(),["moving511"]);
+    let start = Instant::now();
+    for _ in 0..100 { assert_eq!(poll(),["moving511"]); }
+    eprintln!("100 sensor polls, 512 movers: {:?}",start.elapsed());
+    lua.load(r#"
+        workspace.Moving511.Position=Vector3.zero
+        workspace.Sensor.Position=workspace.Moving32.Position
+    "#).exec().unwrap();
+    assert_eq!(poll(),["moving32"]);
+    lua.load("workspace.Moving32.CanTouch=false").exec().unwrap();
+    assert!(poll().is_empty());
+    lua.load(r#"
+        local terrain = workspace.Terrain
+        terrain:FillBlock(CFrame.new(1502,82,2),Vector3.one*4,Enum.Material.Rock)
+        assert(table.find(terrain:GetTouchingParts(),workspace.Moving500))
+        terrain:Clear()
+        assert(not table.find(terrain:GetTouchingParts(),workspace.Moving500))
+    "#).exec().unwrap();
 }
 
 #[test]
