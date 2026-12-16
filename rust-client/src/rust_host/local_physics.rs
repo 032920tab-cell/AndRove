@@ -7428,6 +7428,12 @@ fn active_part_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str, moving_o
     };
     // Snapshot velocities matter here even for parts we don't own locally.
     let moving = |id: &str| {
+        // Local parts default to zero velocity. Read both packed overrides
+        // and stored properties without constructing default JSON vectors.
+        // Projected parts can also have velocity in the shared snapshot.
+        if w.nodes.server_owned(id) == Some(false) && w.nodes.projected(id).is_none() {
+            return w.nodes.local_data_matches(id, |data, _| has_velocity(data, false));
+        }
         ["AssemblyLinearVelocity", "AssemblyAngularVelocity"].iter().any(|key|
             read_vec3_prop(ctx, id, key).is_some_and(non_zero_vec3))
     };
@@ -9815,6 +9821,26 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual CPU benchmark"]
+    fn measure_local_motion_stats() {
+        let (lua, ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            for i = 1, 1000 do
+                local p = Instance.new("Part", workspace)
+                if i % 10 == 0 then p.AssemblyLinearVelocity = Vector3.xAxis end
+            end
+        "#).exec().unwrap();
+        assert_eq!(moving_part_count(&lua, &ctx, "ws"), 100);
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            for _ in 0..100 {
+                assert_eq!(moving_part_count(&lua, &ctx, "ws"), 100);
+            }
+            eprintln!("moving count, 1000 local parts: {:?}/query", start.elapsed() / 100);
+        }
+    }
+
+    #[test]
     fn stats_count_motion_and_live_workspace_contact_pairs() {
         let (lua, _ctx, _sched) = setup_world(vec![json!({
             "id":"remote","class_name":"Part","name":"Remote","parent":"ws","server_owned":true,
@@ -9824,6 +9850,12 @@ mod tests {
             local stats = game:GetService("Stats")
             assert(stats.MovingPrimitivesCount == 1, "missing snapshot motion")
             workspace.Remote:Destroy()
+            local solo = Instance.new("Part",workspace)
+            solo.AssemblyAngularVelocity = Vector3.xAxis
+            assert(stats.MovingPrimitivesCount == 1, "local angular motion")
+            solo.AssemblyAngularVelocity = Vector3.zero
+            assert(stats.MovingPrimitivesCount == 0, "cleared local angular motion")
+            solo:Destroy()
             workspace.Gravity = 0
             local function box(parent,x)
                 local p = Instance.new("Part",parent)
