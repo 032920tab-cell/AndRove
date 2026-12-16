@@ -690,17 +690,29 @@ fn solve(
             std::mem::take(&mut loads.local_linear),std::mem::take(&mut loads.local_angular),
             std::mem::take(&mut loads.world_moments)));
     }
-    let water:Vec<_>=members.iter_mut().enumerate().filter_map(|(i,m)|
-        m.solved.loads.water.take().map(|grid|(i,grid))).collect();
+    let mut water:Vec<_>=members.iter_mut().enumerate().filter_map(|(i,m)|
+        m.solved.loads.water.take().map(|grid|(i,grid,m.solved.loads.acceleration[1],coupled(i),0.))).collect();
     let air: Vec<_> = members.iter_mut().enumerate().filter_map(|(index,m)|
         m.solved.loads.air.take().map(|(field,start)|(index,field,start,m.solved.loads.acceleration[1],coupled(index)))).collect();
     let mut stacked = if air.is_empty() { Vec::new() } else { vec![false;members.len()] };
     let duration = dt;
     while dt > 1e-12 {
         let h = dt.min(1. / 240.);
-        for (index,grid) in &water {
+        // Clear the previous slice's continuous forces before composing
+        // water and air again. Neither should overwrite the other's lift.
+        for &(index,_,_,baseline,_) in &air {
+            members[index].solved.loads.acceleration[1]=baseline;
+        }
+        for (index,grid,baseline,jointed,lift) in &mut water {
             let m=&mut members[*index];
+            m.solved.loads.acceleration[1]=*baseline;
+            let before=m.solved.frame.linear[1];
             m.solved.loads.water_step(grid,&mut m.solved.frame,m.size,m.gravity,h);
+            *lift=m.solved.frame.linear[1]-before;
+            m.solved.frame.linear[1]=before;
+            if !*jointed {
+                m.solved.loads.acceleration[1]+=*lift/h;
+            }
         }
         for (index,world,thrust,torque,moments) in &scripted {
             let Solved { frame,loads,.. } = &mut members[*index].solved;
@@ -725,9 +737,8 @@ fn solve(
                 }
             }
         }
-        for &(index,field,start,baseline,coupled) in &air {
+        for &(index,field,start,_,coupled) in &air {
             let m = &mut members[index];
-            m.solved.loads.acceleration[1] = baseline;
             let shape = m.solved.loads.primitive.unwrap_or(1) as u8;
             let vertical = m.solved.frame.linear[1];
             field.apply_owned(&mut m.solved.frame,m.size,shape,m.mass,
@@ -738,6 +749,11 @@ fn solve(
                 m.solved.loads.acceleration[1] += (m.solved.frame.linear[1]-vertical)/h;
                 m.solved.frame.linear[1] = vertical;
             }
+        }
+        // Air samples actual body motion, not the temporary velocity
+        // change that lets joints react to differential buoyancy.
+        for &(index,_,_,jointed,lift) in &water {
+            if jointed { members[index].solved.frame.linear[1]+=lift; }
         }
         old.fill([0.; 3]);
         for _ in 0..96 {
@@ -837,6 +853,15 @@ fn solve(
                 let [a,b] = members.get_disjoint_mut([i,j]).expect("distinct hinge ends");
                 d.drive_joint(&mut a.solved.frame,a.mass,a.solved.loads.joint_inertia(a.inverse),
                     Some((&mut b.solved.frame,b.mass,b.solved.loads.joint_inertia(b.inverse))),duration-dt,h);
+            }
+        }
+        // Joints saw the full water impulse. Trade that impulse for the
+        // equivalent acceleration during flight, preserving their reactions.
+        for &(index,_,_,jointed,lift) in &water {
+            if jointed {
+                let m=&mut members[index];
+                m.solved.frame.linear[1]-=lift;
+                m.solved.loads.acceleration[1]+=lift/h;
             }
         }
         let mut remaining = h;

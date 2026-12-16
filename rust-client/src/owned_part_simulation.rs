@@ -1099,16 +1099,53 @@ mod scene_cache_tests {
         }
     }
 
+    fn water_packet(raw:&[u8])->Vec<u8> {
+        let frame=zstd::bulk::compress(raw,1).unwrap();
+        let mut out=vec![141,1,1,0,0,0];
+        out.extend((frame.len() as u32).to_le_bytes());
+        out.extend((raw.len() as u32).to_le_bytes());
+        out.extend(frame);
+        out
+    }
+
+    #[test]
+    fn received_water_neutral_pairs_do_not_drift_or_accumulate_lift() {
+        let parents=HashMap::from([("Part".into(),"BasePart".into()),("RodConstraint".into(),"Constraint".into())]);
+        for (wind,joint) in [(false,false),(true,false),(false,true),(true,true)] {
+            let store=created(json!([
+                {"id":"ws","class_name":"Workspace","received_creation_complete":true,
+                    "properties":{"Gravity":120.,"FluidForces":if wind {1} else {0},"AirDensity":0.01}},
+                {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Shape":1,"Size":{"$vector3":[2,2,2]},"Mass":8.,"NetworkOwnerV3":9,"CanCollide":!joint}},
+                {"id":"1:2","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Shape":1,"Size":{"$vector3":[2,2,2]},"Mass":8.,"NetworkOwnerV3":9,"CanCollide":!joint}},
+                {"id":"a","class_name":"Attachment","parent":"1:1","received_creation_complete":true,"properties":{}},
+                {"id":"b","class_name":"Attachment","parent":"1:2","received_creation_complete":true,"properties":{}},
+                {"id":"rod","class_name":"RodConstraint","parent":"ws","received_creation_complete":true,
+                    "properties":{"Enabled":joint,"Length":2.,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"}}}
+            ]));
+            let view=store.view();
+            let mut owner=OwnedPartPoses::default();
+            owner.receive_water(&water_packet(&[1,255,0,0,0,129,7,0]));
+            for (id,y) in [("1:1",3.),("1:2",5.)] {
+                owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":view.sequence(),
+                    "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                    "cframe":{"$cframe":{"position":[-4,y,4],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            }
+            owner.advance(&view,&parents,9,true,0.);
+            for i in 1..=3 {
+                let out=owner.advance(&view,&parents,9,true,i as f64/60.);
+                assert_eq!(out.parts.len(),2,"{:?}",owner.simulation.skipped);
+                for (p,y) in out.parts.iter().zip([3.,5.]) {
+                    assert!((p.position[1]-y).abs()<1e-7 && p.linear[1].abs()<1e-7,"{wind} {joint} {p:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn received_water_displaces_owned_primitives_and_clears_on_stream_out() {
-        let packet=|raw:&[u8]| {
-            let frame=zstd::bulk::compress(raw,1).unwrap();
-            let mut out=vec![141,1,1,0,0,0];
-            out.extend((frame.len() as u32).to_le_bytes());
-            out.extend((raw.len() as u32).to_le_bytes());
-            out.extend(frame);
-            out
-        };
+        let packet=water_packet;
         let parents=HashMap::from([("Part".into(),"BasePart".into())]);
         for shape in 0..=4 {
             let mass=crate::rust_host::geometry::part_mass_properties::primitive_volume([2.;3],shape);
