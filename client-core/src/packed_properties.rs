@@ -4625,7 +4625,12 @@ impl PackedProperties {
                         .filter(|(k, _)| k.as_ref() != key)
                         .cloned()
                         .collect();
-                    let encoded_small = if small.is_empty() {
+                    // A large -> typed replacement never owned an entry
+                    // in the small map. Its skipped decode is not an empty
+                    // map: preserve the backing and its property count.
+                    let encoded_small = if !in_small {
+                        ov.small.clone()
+                    } else if small.is_empty() {
                         None
                     } else {
                         let n = small.len();
@@ -4837,6 +4842,24 @@ mod tests {
             );
         }
         map
+    }
+
+    #[test]
+    fn large_to_typed_preserves_unrelated_overflow_fields() {
+        let frame = json!({"position":[0,-1,0],"rotation":[0,0,1,0,1,0,-1,0,0]});
+        let mut map = Map::new();
+        map.insert("CFrame".into(), frame.clone());
+        map.insert("PhysicalConfigData".into(), json!({"$bytes_hex":"ab".repeat(256)}));
+        let mut packed = PackedProperties::new(&map).unwrap();
+        assert!(packed.small_backing().is_some());
+        assert!(packed.large_entries().is_some());
+        let old = packed.clone();
+        packed.set("PhysicalConfigData", json!({"$bytes_hex":"00"})).unwrap();
+        assert_eq!(packed.get("CFrame"), Some(frame));
+        assert_eq!(packed.len(), 2);
+        assert_eq!(old.unpack(), map);
+        map.insert("PhysicalConfigData".into(), json!({"$bytes_hex":"00"}));
+        assert_eq!(packed.unpack(), map);
     }
 
     #[test]
