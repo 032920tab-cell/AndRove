@@ -627,11 +627,11 @@ impl Simulation {
                     size,
                     dt,
                     gravity,
-                    loads,
+                    &loads,
                 )?;
                 let filter = self.scene.touch_filter(view, &root, &id);
                 let trace = filter.is_some() && !self.scene.listeners.is_empty();
-                let frame = dynamics::step_traced(&body.frame, size, dt, gravity, loads, &geometry,
+                let frame = dynamics::step_traced(&body.frame, size, dt, gravity, &loads, &geometry,
                     &mut |start, end, duration| {
                         if !trace || (start.position == end && start.angular == [0.;3]) { return; }
                         for i in 0..3 {
@@ -845,6 +845,44 @@ mod scene_cache_tests {
     use rove_client_core::world::WorldStore;
 
     #[test]
+    fn owned_opposed_motors_balance_then_move_under_a_torque_cap_in_either_order() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("BodyAngularVelocity".into(),"BodyMover".into()), ("BodyGyro".into(),"BodyMover".into())]);
+        for reverse in [false,true] {
+            let mut nodes = json!([
+                {"id":"box","class_name":"Part","properties":{"Mass":2.}},
+                {"id":"spin","parent":"box","class_name":"BodyAngularVelocity",
+                    "properties":{"AngularVelocity":{"$vector3":[0.,0.,1.]},"P":320.,
+                        "MaxTorque":{"$vector3":[0.,0.,640.]}}},
+                {"id":"brake","parent":"box","class_name":"BodyGyro",
+                    "properties":{"P":320.,"D":320.,"MaxTorque":{"$vector3":[0.,0.,640.]},
+                        "CFrame":{"$cframe":{"position":[0,0,0],"rotation":[
+                            0.5403023058681398,0.8414709848078965,0.,
+                            -0.8414709848078965,0.5403023058681398,0.,0.,0.,1.]}}}}
+            ]);
+            if reverse { nodes.as_array_mut().unwrap().swap(1,2); }
+            let mut store = created(nodes);
+            let scene = Scene::build(&store.view(),&parents);
+            let advance = |view: &WorldView| {
+                let size = [2.;3];
+                let loads = scene.loads(view,"box",size).unwrap();
+                let frame = PartFrame { id:1, position:[0.;3],
+                    rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                    linear:[0.;3], angular:[0.;3] };
+                dynamics::step_traced(&frame,size,1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap()
+            };
+            let balanced = advance(&store.view());
+            assert!(balanced.angular[2].abs()<1e-8, "{balanced:?}");
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":[
+                {"kind":"set","sequence":4,"id":"brake","fields":{"MaxTorque":{"$vector3":[0.,0.,64.]}}}
+            ]})).unwrap();
+            let capped = advance(&store.view());
+            // 320*w = 320*(1-w) - 64.
+            assert!((capped.angular[2]-0.4).abs()<1e-8, "{capped:?}");
+        }
+    }
+
+    #[test]
     fn owned_angular_drives_respect_world_caps_inertia_and_gyro_half_turn() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("BodyAngularVelocity".into(),"BodyMover".into()), ("BodyGyro".into(),"BodyMover".into())]);
@@ -857,7 +895,7 @@ mod scene_cache_tests {
             let view = store.view();
             let loads = Scene::build(&view,&parents).loads(&view,"box",size).unwrap();
             let frame = PartFrame { id:1, position:[0.;3], rotation, linear:[0.;3], angular:[0.;3] };
-            dynamics::step_traced(&frame,size,1./240.,0.,loads,&[],&mut |_,_,_| {}).unwrap()
+            dynamics::step_traced(&frame,size,1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap()
         };
         let quarter = [0.,-1.,0.,1.,0.,0.,0.,0.,1.];
         // Local Y aligns with world X. Its inertia is 2*(4²+2²)/12.
@@ -887,7 +925,7 @@ mod scene_cache_tests {
             linear:[0.;3], angular:[0.;3] };
         let advance = |view: &WorldView| {
             let loads = Scene::build(view,&parents).loads(view,"box",size).unwrap();
-            dynamics::step_traced(&frame,size,0.2,0.,loads,&[],&mut |_,_,_| {}).unwrap()
+            dynamics::step_traced(&frame,size,0.2,0.,&loads,&[],&mut |_,_,_| {}).unwrap()
         };
         let centered = advance(&store.view());
         assert!((centered.linear[1]-0.8).abs()<1e-9 && centered.linear[0].abs()<1e-9);
@@ -920,7 +958,7 @@ mod scene_cache_tests {
         let h = 1./240.;
         let advance = |view: &WorldView, dt| {
             let loads = scene.loads(view,"box",[1.;3]).unwrap();
-            dynamics::step_traced(&frame,[1.;3],dt,10.,loads,&[],&mut |_,_,_| {}).unwrap()
+            dynamics::step_traced(&frame,[1.;3],dt,10.,&loads,&[],&mut |_,_,_| {}).unwrap()
         };
         let first = advance(&store.view(),h);
         let expected = (10000.*0.1 - 2.*10.)*h / (2. + h*(1250. + 10000.*h));
@@ -955,8 +993,8 @@ mod scene_cache_tests {
         let advance = |scene: &Scene, view: &WorldView| {
             let size = [1.;3];
             let loads = scene.loads(view,"box",size).unwrap();
-            let hits = scene.motion_geometry(view,"box","ws",frame.position,frame.linear,size,0.2,10.,loads).unwrap();
-            dynamics::step_traced(&frame,size,0.2,10.,loads,&hits,&mut |_,_,_| {}).unwrap()
+            let hits = scene.motion_geometry(view,"box","ws",frame.position,frame.linear,size,0.2,10.,&loads).unwrap();
+            dynamics::step_traced(&frame,size,0.2,10.,&loads,&hits,&mut |_,_,_| {}).unwrap()
         };
         let hit = advance(&scene,&store.view());
         assert!((hit.position[0]-5.).abs()<1e-6 && hit.position[1].abs()<1e-6, "{hit:?}");
@@ -1008,9 +1046,9 @@ mod scene_cache_tests {
             let gravity = if driven { 0. } else { 800. };
             let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
                 linear:if driven {[0.;3]} else {[0.,100.,0.]}, angular:[0.;3] };
-            let hits = scene.motion_geometry(&view,"box","ws",frame.position,frame.linear,size,0.25,gravity,loads).unwrap();
+            let hits = scene.motion_geometry(&view,"box","ws",frame.position,frame.linear,size,0.25,gravity,&loads).unwrap();
             assert_eq!(hits.len(),1,"driven={driven}");
-            let result = dynamics::step_traced(&frame,size,0.25,gravity,loads,&hits,&mut |_,_,_| {}).unwrap();
+            let result = dynamics::step_traced(&frame,size,0.25,gravity,&loads,&hits,&mut |_,_,_| {}).unwrap();
             if driven {
                 assert!((result.position[0]-5.).abs()<1e-6,"{result:?}");
             } else {
@@ -1050,7 +1088,7 @@ mod scene_cache_tests {
             let view = store.view();
             sim.refresh_scene(&view, &parents);
             assert!(sim.scene.loads(&view, "box", [2.;3]).unwrap().servo.is_none());
-            let hits = sim.scene.motion_geometry(&view,"box","ws",[0.;3],[0.;3],[2.;3],0.02,196.2,Default::default()).unwrap();
+            let hits = sim.scene.motion_geometry(&view,"box","ws",[0.;3],[0.;3],[2.;3],0.02,196.2,&Default::default()).unwrap();
             assert_eq!(hits.iter().map(|h| h.node_id.as_str()).collect::<Vec<_>>(), expected, "seq {seq}");
         }
     }

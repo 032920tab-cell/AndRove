@@ -4,8 +4,9 @@ use super::owned_part_poses::PartFrame;
 pub(crate) use crate::rust_host::frame_phases::local_physics::{AngularDrive, AngularTarget};
 use rove_client_core::physics::{sweep_aabb_oriented_records, OrientedBox, OrientedSurface};
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Loads {
+    pub extra_angular: Vec<AngularDrive>,
     pub angular: Option<AngularDrive>,
     pub local_linear: [f64; 3],
     pub local_angular: [f64; 3],
@@ -125,7 +126,7 @@ fn correction(p: [f64; 3], h: [f64; 3], b: OrientedBox) -> Option<(f64, [f64; 3]
 fn acceleration(
     position: [f64; 3],
     v: [f64; 3],
-    loads: Loads,
+    loads: &Loads,
     dt: f64,
     gravity: f64,
     normals: &[[f64; 3]],
@@ -169,7 +170,7 @@ fn acceleration(
 /// Envelope of the unimpeded center path, before the scene expands it
 /// by the body's rotation radius and overlap correction allowance.
 pub(crate) fn motion_bounds(
-    mut p: [f64;3], mut v: [f64;3], mut dt: f64, gravity: f64, loads: Loads,
+    mut p: [f64;3], mut v: [f64;3], mut dt: f64, gravity: f64, loads: &Loads,
 ) -> ([f64;3], [f64;3]) {
     let (mut low, mut high) = (p, p);
     if loads.local_linear != [0.; 3] {
@@ -221,7 +222,7 @@ fn step(
     frame: &PartFrame, size: [f64; 3], dt: f64, gravity: f64,
     servo: Option<Servo>, surfaces: &[OrientedSurface],
 ) -> Result<PartFrame, &'static str> {
-    step_traced(frame, size, dt, gravity, Loads { servo, ..Default::default() }, surfaces, &mut |_, _, _| {})
+    step_traced(frame, size, dt, gravity, &Loads { servo, ..Default::default() }, surfaces, &mut |_, _, _| {})
 }
 
 pub(crate) fn step_traced(
@@ -229,7 +230,7 @@ pub(crate) fn step_traced(
     size: [f64; 3],
     dt: f64,
     gravity: f64,
-    loads: Loads,
+    loads: &Loads,
     surfaces: &[OrientedSurface],
     trace: &mut impl FnMut(&PartFrame, [f64;3], f64),
 ) -> Result<PartFrame, &'static str> {
@@ -247,13 +248,16 @@ pub(crate) fn step_traced(
         let mut result = frame.clone();
         let mut remaining = dt;
         let mut stalled = 0;
+        let mut motor_scratch = Vec::new();
         let mut steps = 0;
         while remaining > 1e-12 {
             let h = remaining.min(1. / 240.);
-            let mut current = loads;
+            let mut current = Loads { acceleration: loads.acceleration, servo: loads.servo,
+                local_angular: loads.local_angular, ..Default::default() };
             if let Some(drive) = loads.angular {
                 current.local_angular = drive.local_acceleration(
-                    &result.rotation, result.angular, loads.local_angular, h)?;
+                    &result.rotation, result.angular, loads.local_angular, h,
+                    &loads.extra_angular, &mut motor_scratch)?;
             }
             let mut start = result.clone();
             for i in 0..3 {
@@ -263,7 +267,7 @@ pub(crate) fn step_traced(
                     start.angular[i] += 0.5 * h * axis[j] * current.local_angular[j];
                 }
             }
-            let accel = acceleration(result.position, result.linear, current, h, gravity, &[]);
+            let accel = acceleration(result.position, result.linear, &current, h, gravity, &[]);
             let elapsed = crate::rust_host::frame_phases::local_physics::owned_box_flight(
                 &mut result, size, accel, current.local_angular, h, surfaces)?;
             if elapsed > 0. { trace(&start, result.position, elapsed); }
@@ -292,7 +296,8 @@ pub(crate) fn step_traced(
     } else { v };
     let originals = surfaces;
     let original_loads = loads;
-    let mut loads = loads;
+    let mut loads = Loads { acceleration: loads.acceleration, servo: loads.servo,
+        local_linear: loads.local_linear, ..Default::default() };
     if loads.local_linear != [0.; 3] {
         // box_basis folds quarter turns into extents; forces still use
         // the original orientation, not the optimized collision basis.
@@ -388,7 +393,7 @@ pub(crate) fn step_traced(
         total -= left;
         let mut normals = resting_normals.clone();
         for index in 0..=4 {
-            let accel = acceleration(result.position, result.linear, loads, left, gravity, &normals);
+            let accel = acceleration(result.position, result.linear, &loads, left, gravity, &normals);
             let end = std::array::from_fn(|i| result.linear[i] + accel[i] * left);
             let delta = std::array::from_fn(|i| (result.linear[i] + end[i]) * 0.5 * left);
             if dot(delta, delta) <= 1e-28 {
@@ -419,7 +424,7 @@ pub(crate) fn step_traced(
                 n,
             );
             let a = if elapsed > 0. {
-                acceleration(result.position, result.linear, loads, elapsed, gravity, &normals)
+                acceleration(result.position, result.linear, &loads, elapsed, gravity, &normals)
             } else {
                 accel
             };
@@ -483,7 +488,7 @@ mod tests {
             mass: 2., gain: 1250.,
         };
         let loads = Loads { servo: Some(servo), ..Default::default() };
-        let (low, high) = motion_bounds([0.;3], [100.,0.,-4.], 0.25, 196.2, loads);
+        let (low, high) = motion_bounds([0.;3], [100.,0.,-4.], 0.25, 196.2, &loads);
         // The x-axis reverses at 0.125s; the y-axis holds against gravity
         // and the z-axis is unpowered, regardless of the requested speed.
         assert!((high[0]-6.25).abs()<1e-9 && low[0].abs()<1e-9);

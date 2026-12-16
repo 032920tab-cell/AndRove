@@ -810,7 +810,7 @@ impl Scene {
         size: [f64; 3],
         dt: f64,
         gravity: f64,
-        loads: Loads,
+        loads: &Loads,
     ) -> Result<Vec<OrientedSurface>, &'static str> {
         if self.overflow {
             return Err("scene_geometry_budget");
@@ -872,14 +872,15 @@ impl Scene {
         };
         let mut motor = None;
         let mut angular_motor = None;
+        let mut others = Vec::new();
         let mut total = [0.; 3];
         let mut thrust = [0.; 3];
         let mut torque = [0.; 3];
         for force in forces {
             match view.class_name(force) {
                 Some("BodyAngularVelocity" | "BodyGyro") => {
-                    if angular_motor.replace(force.as_ref()).is_some() {
-                        return Err("multiple_angular_drives_unsupported");
+                    if let Some(previous) = angular_motor.replace(force.as_ref()) {
+                        others.push(previous);
                     }
                 }
                 Some("BodyThrust") => {
@@ -948,7 +949,9 @@ impl Scene {
         }
         let servo = motor.map(|force| Self::read_servo(view, force, mass)).transpose()?;
         let angular = angular_motor.map(|id| Self::read_angular(view, id, size, mass)).transpose()?;
-        Ok(Loads { acceleration, servo, local_linear, local_angular, angular })
+        let extra_angular = others.into_iter().map(|id| Self::read_angular(view, id, size, mass))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Loads { acceleration, servo, local_linear, local_angular, angular, extra_angular })
     }
 
     fn read_angular(view: &WorldView, id: &str, size: [f64;3], mass: f64)
@@ -1066,7 +1069,7 @@ mod tests {
             ]})).unwrap();
             let view = store.view();
             let scene = Scene::build(&view, &parents);
-            let geometry = scene.motion_geometry(&view,"box","ws",[0.,1.,0.],[0.;3],[2.;3],0.02,196.2,Default::default());
+            let geometry = scene.motion_geometry(&view,"box","ws",[0.,1.,0.],[0.;3],[2.;3],0.02,196.2,&Default::default());
             if expected {
                 let surfaces = geometry.unwrap();
                 assert_eq!(surfaces.len(),1);

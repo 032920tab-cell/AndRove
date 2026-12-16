@@ -18,9 +18,7 @@ pub(crate) struct AngularDrive {
 }
 
 impl AngularDrive {
-    pub(crate) fn local_acceleration(
-        self, rot: &[f64; 9], speed: [f64; 3], external: [f64; 3], h: f64,
-    ) -> Result<[f64; 3], &'static str> {
+    fn motor(&self, rot: &[f64; 9], h: f64) -> LegacyMotor {
         let spec = match self.target {
             AngularTarget::Speed(ang_vel) => MoverSpec::BodyAngularVelocity {
                 ang_vel, p: self.gain, max_torque: self.limits,
@@ -29,8 +27,24 @@ impl AngularDrive {
                 target_rot, d, p: self.gain, max_torque: self.limits,
             },
         };
-        let motor = LegacyMotor::from_mover(rot, &spec, h);
+        LegacyMotor::from_mover(rot, &spec, h)
+    }
+
+    pub(crate) fn local_acceleration(
+        &self, rot: &[f64; 9], speed: [f64; 3], external: [f64; 3], h: f64,
+        others: &[Self], scratch: &mut Vec<LegacyMotor>,
+    ) -> Result<[f64; 3], &'static str> {
+        let motor = self.motor(rot, h);
         let free = add3(speed, scale3(mul_mat_vec(rot, external), h));
+        if !others.is_empty() {
+            let inertia = std::array::from_fn(|i| std::array::from_fn(|j| {
+                (0..3).map(|k| rot[3*i+k] * rot[3*j+k] / self.inverse_moments[k]).sum()
+            }));
+            scratch.clear();
+            scratch.extend(std::iter::once(motor).chain(others.iter().map(|d| d.motor(rot,h))));
+            let delta = combined_spin(scratch, inertia, free)?;
+            return Ok(add3(external, scale3(mul_mat_vec(&transpose_mat(rot), delta), 1./h)));
+        }
         // Rotate the diagonal inverse inertia into world axes for torque caps.
         let inverse = std::array::from_fn(|i| std::array::from_fn(|j| {
             (0..3).map(|k| rot[3*i+k] * self.inverse_moments[k] * rot[3*j+k]).sum()
@@ -41,7 +55,66 @@ impl AngularDrive {
     }
 }
 
-pub(super) struct LegacyMotor {
+// Each drive reacts to the same final angular speed. Solve in world space
+// because individual world-axis limits can couple all three local axes.
+fn combined_spin(motors: &[LegacyMotor], inertia: [[f64;3];3], free: [f64;3])
+    -> Result<[f64;3], &'static str> {
+    let residual = |delta: [f64;3]| {
+        let mut matrix = inertia;
+        let mut error = assembly_inertia::multiply(inertia, delta);
+        let speed = add3(free, delta);
+        for motor in motors {
+            let applied = motor.at_speed(speed);
+            error = sub3(error, applied);
+            for i in 0..3 {
+                if applied[i].abs() < motor.limits[i] {
+                    matrix[i][i] += motor.damping;
+                }
+            }
+        }
+        (error, matrix)
+    };
+    let mut delta = [0.;3];
+    for _ in 0..32 {
+        let (error, matrix) = residual(delta);
+        let step = assembly_inertia::solve(matrix, error).map_err(|_| "angular_drive_singular")?;
+        if len3(step) <= 1e-11 * (1. + len3(delta)) {
+            return Ok(sub3(delta, step));
+        }
+        // A Newton step can jump across both torque caps. Along this
+        // direction the residual projection is monotone, so bracket its zero.
+        let next = sub3(delta, step);
+        if dot3(residual(next).0, step) < -1e-12 * dot3(error, step) {
+            let (mut lo, mut hi) = (0., 1.);
+            for _ in 0..36 {
+                let mid = (lo + hi) * 0.5;
+                if dot3(residual(sub3(delta, scale3(step, mid))).0, step) > 0. {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            delta = sub3(delta, scale3(step, hi));
+        } else {
+            delta = next;
+        }
+    }
+    Err("angular_drive_unresolved")
+}
+
+#[test]
+fn owned_opposed_stiff_drives_cross_both_caps_without_oscillating() {
+    let motors = [1., 1., 1.].map(|target| LegacyMotor {
+        drive: [target*1e6,0.,0.], damping: 1e6, limits: [100.,0.,0.],
+    });
+    let inertia = [[2.,1.,0.],[1.,2.,0.],[0.,0.,3.]];
+    // No applied Y impulse: y = -x/2. The effective X inertia is 1.5.
+    let delta = combined_spin(&motors,inertia,[0.;3]).unwrap();
+    let expected = 3e6/(3e6+1.5);
+    assert!((delta[0]-expected).abs()<1e-10 && (delta[1]+0.5*expected).abs()<1e-10);
+}
+
+pub(crate) struct LegacyMotor {
     drive: [f64; 3],
     damping: f64,
     limits: [f64; 3],
