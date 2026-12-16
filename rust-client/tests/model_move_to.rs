@@ -230,6 +230,35 @@ fn placement_uses_slopes_of_wedges_and_corner_wedges() {
 }
 
 #[test]
+fn tilted_cylinder_side_cap_and_rim_in_either_order() {
+    run(r#"
+        local root=part(nil,CFrame.new(-40,0,0))
+        m.PrimaryPart=root
+        local ball=part(m,CFrame.new(-20,0,0),Vector3.new(4,4,4))
+        ball.Shape=Enum.PartType.Ball
+        local tilt=CFrame.Angles(0,0,math.pi/4)
+        local cylinder=part(workspace,tilt,Vector3.new(10,6,6))
+        cylinder.Shape=Enum.PartType.Cylinder
+        for _,reverse in {false,true} do
+            if reverse then
+                ball.Parent=workspace
+                ball.CFrame=CFrame.new()
+                cylinder.CFrame=root.CFrame*CFrame.new(20,0,0)*tilt
+                cylinder.Parent=m
+            end
+            for _,sample in {{0,5,0},{0,4,math.sqrt(18)},{3,0,7*math.sqrt(2)-3},
+                             {math.sqrt(2),0,4*math.sqrt(2)+2}} do
+                local x,z,y=table.unpack(sample)
+                m:MoveTo(Vector3.new(x-20,0,z))
+                same(root.CFrame,CFrame.new(x-20,y,z))
+                m:MoveTo(root.Position)
+                same(root.CFrame,CFrame.new(x-20,y,z))
+            end
+        end
+    "#);
+}
+
+#[test]
 fn horizontal_cylinder_rim_clearance_in_either_order() {
     run(r#"
         local root=part(nil,CFrame.new(-20,0,0))

@@ -247,18 +247,73 @@ fn sphere_cylinder_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
     let side = cylinder.half[1].min(cylinder.half[2]);
     let [x, y, z] = a.frame.relative_to(b.frame.p).p;
     let r = cylinder.frame.r;
-    let span = if r[3].abs() > 0.5 {
+    // CFrame.Angles rounds the quarter turn to single precision.
+    let epsilon = f32::EPSILON as f64;
+    let norm = r[0].hypot(r[6]);
+    let span = if norm <= epsilon {
         let gap = (x.hypot(z) - side).max(0.);
         if gap >= radius { return None; }
         half + ((radius - gap) * (radius + gap)).sqrt()
-    } else {
-        let norm = r[0].hypot(r[6]);
+    } else if r[3].abs() <= epsilon {
         let gap = ((x * r[0] + z * r[6]).abs() / norm - half).max(0.);
         if gap >= radius { return None; }
         let reach = side + ((radius - gap) * (radius + gap)).sqrt();
         let across = (x * r[6] - z * r[0]).abs() / norm;
         if across >= reach { return None; }
         ((reach - across) * (reach + across)).sqrt()
+    } else {
+        // In the vertical plane of the axis, rotate (along, height)
+        // into axial and radial coordinates. The perpendicular horizontal
+        // component stays constant. Squared distance to this convex solid
+        // has a monotone derivative, even across cap/side transitions.
+        let length = norm.hypot(r[3]);
+        let (cos, sin) = (norm / length, r[3] / length);
+        let along = (x * r[0] + z * r[6]) / norm;
+        let across = (x * r[6] - z * r[0]) / norm;
+        // Intersect the expanded infinite cylinder and cap slab first.
+        // Only the rounded rim can shorten this interval.
+        let reach = side + radius;
+        if across.abs() >= reach { return None; }
+        let width = ((reach - across) * (reach + across)).sqrt();
+        let base = sin * along;
+        let cap = -(cos * along) / sin;
+        let span = (half + radius) / sin.abs();
+        let low = ((base - width) / cos).max(cap - span);
+        let high = ((base + width) / cos).min(cap + span);
+        if high <= low || high <= y { return None; }
+        let at_rim = |h: f64| {
+            let radial = cos * h - base;
+            (cos * along + sin * h).abs() > half &&
+                across * across + radial * radial > side * side
+        };
+        let (trim_low, trim_high) = (at_rim(low), at_rim(high));
+        if !trim_low && !trim_high { return Some((low - y, high - y)); }
+        let distance = |height: f64| {
+            let axial = cos * along + sin * height;
+            let radial = cos * height - sin * along;
+            let rho = (across * across + radial * radial).sqrt();
+            let end_gap = axial - axial.clamp(-half, half);
+            let side_gap = (rho - side).max(0.);
+            let slope = if side_gap > 0. { radial * (side_gap / rho) } else { 0. };
+            (end_gap * end_gap + side_gap * side_gap, sin * end_gap + cos * slope)
+        };
+        fn bisect(mut lo: f64, mut hi: f64, left: impl Fn(f64) -> bool) -> f64 {
+            for _ in 0..48 {
+                let mid = (lo + hi) * 0.5;
+                if hi - lo < 1e-10 { break; }
+                if left(mid) { lo = mid; } else { hi = mid; }
+            }
+            (lo + hi) * 0.5
+        }
+        let limit = radius * radius;
+        let closest = if !trim_low { low } else if !trim_high { high } else {
+            let h = bisect(low, high, |h| distance(h).1 < 0.);
+            if distance(h).0 >= limit { return None; }
+            h
+        };
+        let low = if trim_low { bisect(low, closest, |h| distance(h).0 >= limit) } else { low };
+        let high = if trim_high { bisect(closest, high, |h| distance(h).0 < limit) } else { high };
+        return (high > y).then_some((low - y, high - y));
     };
     (span > y).then_some((-span - y, span - y))
 }
@@ -268,12 +323,7 @@ fn sphere_cylinder_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
 // faces are allowed, so a model on a floor does not move on every call.
 fn blocked_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
     if matches!((a.shape, b.shape), (0, 2) | (2, 0)) {
-        let r = if a.shape == 2 { a.frame.r } else { b.frame.r };
-        // CFrame.Angles rounds the quarter turn to single precision.
-        let epsilon = f32::EPSILON as f64;
-        if r[3].abs() <= epsilon || r[0].hypot(r[6]) <= epsilon {
-            return sphere_cylinder_heights(a, b);
-        }
+        return sphere_cylinder_heights(a, b);
     }
     if matches!((a.shape, b.shape), (0, 1) | (1, 0)) {
         return sphere_box_heights(a, b);
