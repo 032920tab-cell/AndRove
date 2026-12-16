@@ -1306,17 +1306,34 @@ pub(crate) fn owned_box_flight(
                 }
             }
         }
-        if shape==1 && speed>0. && len3(cross3(spin,n))<1e-8 {
+        let pivot = body.pivot(elapsed);
+        if matches!(shape,1|3|4) && speed>0. && len3(cross3(spin,n))<1e-8 {
             let local = mul_mat_vec(&transpose_mat(&frame.rotation),n);
-            if let Some(axis) = local.iter().position(|v| v.abs()>=1.-1e-10) {
-                let foot = sub3(frame.position,scale3(n,size[axis]*0.5));
+            let support = if shape==1 {
+                local.iter().position(|v| v.abs()>=1.-1e-10).map(|axis|
+                    (sub3(frame.position,scale3(n,size[axis]*0.5)),moments[axis]))
+            } else {
+                // A wedge can land on a sloped face. Project its mass
+                // center and measure inertia about that face's normal.
+                let foot = sub3(pivot,scale3(n,dot3(sub3(pivot,face.point),n)));
+                (face.area>0. && supports_foot(&pose,foot,2e-6)).then(||
+                    (foot,dot3(local,geometry::assembly_inertia::multiply(tensor,local))))
+            };
+            if let Some((foot,inertia)) = support {
                 let mut centered = false;
                 let mut hits = Vec::new();
                 let mut area = 0.;
                 for i in 0..surfaces.len() {
                     let fixed = obstacle(i);
-                    if !matches!(fixed.shape,1|3|4) { continue; }
-                    let Some((_,patch,_)) = poly::members(&pose,&fixed,scale3(n,-1.),2e-6) else { continue };
+                    let patch = if matches!(fixed.shape,1|3|4) {
+                        let Some((_,patch,_)) = poly::members(&pose,&fixed,scale3(n,-1.),2e-6) else { continue };
+                        patch
+                    } else if i==index {
+                        face
+                    } else if fixed.shape==2 {
+                        let Some((patch,_)) = round::member_contact(&pose,&fixed,frame.linear) else { continue };
+                        patch
+                    } else { continue };
                     if dot3(patch.normal,n)<1.-1e-8 || patch.area<=0.
                         || dot3(sub3(patch.point,foot),n).abs()>2e-6 { continue; }
                     centered |= supports_foot(&fixed,foot,2e-6);
@@ -1337,27 +1354,15 @@ pub(crate) fn owned_box_flight(
                         let drag = scale3(slide,-(normal*mu/len3(slide).max(1e-12)).min(1.));
                         let impulse = scale3(add3(scale3(n,normal),drag),patch.area/area);
                         let share = patch.area/area;
-                        twist.add(loads,i,n,patch.area,normal*mu*share,len3(drag)*share,moments[axis]);
+                        twist.add(loads,i,n,patch.area,normal*mu*share,len3(drag)*share,inertia);
                         dv = add3(dv,impulse);
-                        yaw += dot3(cross3(arm,impulse),n)/moments[axis];
+                        yaw += dot3(cross3(arm,impulse),n)/inertia;
                     }
                     frame.linear = add3(frame.linear,dv);
                     yaw += twist.correction(dot3(spin,n)+yaw,1.);
                     frame.angular = add3(spin,scale3(n,yaw));
                     return Ok(elapsed);
                 }
-            }
-        }
-        let pivot = body.pivot(elapsed);
-        if matches!(shape,3|4) && speed>0. && face.area>0. && len3(cross3(spin,n))<1e-8 {
-            let foot = sub3(pivot,scale3(n,dot3(sub3(pivot,face.point),n)));
-            if supports_foot(&fixed,foot,2e-6) && supports_foot(&pose,foot,2e-6) {
-                let (mu,e) = loads.contacts.get(index).copied().unwrap_or_default();
-                let normal = speed*(1.+super::contact_restitution(speed,e));
-                frame.linear = add3(frame.linear,scale3(n,normal));
-                let slide = sub3(sub3(frame.linear,scale3(n,dot3(frame.linear,n))),loads.belt(index,foot,n));
-                frame.linear = sub3(frame.linear,scale3(slide,(normal*mu/len3(slide).max(1e-12)).min(1.)));
-                return Ok(elapsed);
             }
         }
         let mut arm = sub3(face.point, pivot);

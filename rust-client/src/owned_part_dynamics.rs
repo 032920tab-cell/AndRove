@@ -1285,6 +1285,34 @@ mod tests {
     }
 
     #[test]
+    fn flat_wedge_impacts_share_turntable_grip_and_split_floor_rebound() {
+        let rotation = rove_client_core::physics::IDENTITY_ROTATION;
+        for (shape,x,z) in [(3,0.,1.),(4,0.75,-0.75)] {
+            for split in [false,true] {
+                let mut floors = Vec::new();
+                let mut loads = Loads { primitive:Some(shape), ..Default::default() };
+                for side in if split { vec![-1.,1.] } else { vec![0.] } {
+                    let center = [side*10.25,-1.,0.];
+                    loads.belts.push(Belt { index:floors.len(),center:[x,-1.,z],
+                        linear:[0.;3],angular:[0.,if split {0.} else {0.5},0.] });
+                    loads.contacts.push((0.5,if side<0. {0.} else if side>0. {1.} else {0.5}));
+                    floors.push(OrientedSurface {node_id:format!("tile{side}"),
+                        bounds:OrientedBox::new(center,[10.,1.,10.],rotation).unwrap()});
+                }
+                let mut p = PartFrame {id:1,position:[0.,3.05,0.],rotation,
+                    linear:[0.,-24.,0.],angular:[0.;3]};
+                crate::rust_host::frame_phases::local_physics::owned_box_flight(
+                    &mut p,[6.;3],[0.;3],[0.;3],None,1./240.,&floors,&loads).unwrap();
+                assert!((p.linear[1]-12.).abs()<1e-5,"{shape} {split} {p:?}");
+                let expected = if split {0.} else {0.5};
+                assert!((p.angular[1]-expected).abs()<1e-5,"{shape} {split} {p:?}");
+                assert!(p.angular[0].hypot(p.angular[2])<1e-6);
+                assert!(p.linear[0].hypot(p.linear[2])<1e-6);
+            }
+        }
+    }
+
+    #[test]
     fn owned_corner_wedge_tip_friction_preserves_rebound_and_angular_impulse() {
         let floor = OrientedSurface {node_id:"floor".into(),
             bounds:OrientedBox::new([0.,-1.,0.],[50.,1.,50.],rove_client_core::physics::IDENTITY_ROTATION).unwrap()};
