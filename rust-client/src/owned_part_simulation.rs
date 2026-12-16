@@ -583,6 +583,9 @@ impl Simulation {
         let mut bodies = std::mem::take(&mut self.bodies);
         let mut transitioned = self.active.clone();
         let mut transitions = Vec::new();
+        // Reuse one path buffer across bodies. Test listeners once per frame,
+        // and only sweep segments for candidates inside the path envelope.
+        let mut path = Vec::new();
         for (id, mut body) in std::mem::take(&mut bodies) {
             if let Err(reason) = owner.frame(view, parents, scope, &id, &body.intent) {
                 self.active.retain(|(a, _), _| a != &id);
@@ -594,6 +597,9 @@ impl Simulation {
             body.at = now;
             let dt = elapsed.clamp(0., 0.25);
             self.discarded_seconds += (elapsed - dt).max(0.);
+            path.clear();
+            let mut low = [f64::INFINITY;3];
+            let mut high = [f64::NEG_INFINITY;3];
             let physical = (|| {
                 if elapsed < 0. {
                     return Err("simulation_clock_moved_backward");
@@ -622,12 +628,22 @@ impl Simulation {
                     dt,
                     gravity,
                 )?;
-                let frame = dynamics::step(&body.frame, size, dt, gravity, servo, &geometry)?;
-                Ok((frame, size, root, servo.is_some()))
+                let filter = self.scene.touch_filter(view, &root, &id);
+                let trace = filter.is_some() && !self.scene.listeners.is_empty();
+                let frame = dynamics::step_traced(&body.frame, size, dt, gravity, servo, &geometry,
+                    &mut |start, end, duration| {
+                        if !trace || (start.position == end && start.angular == [0.;3]) { return; }
+                        for i in 0..3 {
+                            low[i] = low[i].min(start.position[i]).min(end[i]);
+                            high[i] = high[i].max(start.position[i]).max(end[i]);
+                        }
+                        path.push((start.clone(), end, duration));
+                    })?;
+                Ok((frame, size, root, servo.is_some(), filter))
             })();
             let step_start = body.frame.clone();
             match physical {
-                Ok((frame, size, root, servo)) => {
+                Ok((frame, size, root, servo, filter)) => {
                     body.frame = frame;
                     self.steps += 1;
                     self.seconds += dt;
@@ -647,7 +663,8 @@ impl Simulation {
                     // Re-establish only contacts backed by current listener
                     // and group data. Unknown policy is not a separation.
                     transitioned.retain(|(source, _), _| source != &id);
-                    if let Some(filter) = self.scene.touch_filter(view, &root, &id) {
+                    if let Some(filter) = filter {
+                        let radius = size.iter().map(|v| v*v).sum::<f64>().sqrt()*0.5 + 1e-6;
                         let query = PosedPrimitive {
                             position: body.frame.position,
                             rotation: body.frame.rotation,
@@ -688,19 +705,28 @@ impl Simulation {
                                 ..query
                             });
                             let was_active = self.active.contains_key(&pair);
+                            let swept = allowed && !was_active && !started_inside && !overlaps
+                                && !path.is_empty() && {
+                                    let reach = radius + bounds.half_size.iter().map(|v| v*v).sum::<f64>().sqrt();
+                                    (0..3).all(|i| bounds.center[i] >= low[i]-reach && bounds.center[i] <= high[i]+reach)
+                                } && path.iter().any(|(start, end, duration)|
+                                    crate::rust_host::frame_phases::local_physics::owned_sensor_crosses(
+                                        start, *end, size, *duration, target));
+                            let touched = started_inside || swept;
                             if let Some(other) = parse_guid(&target.id) {
                                 let first = ((body.frame.id >> 32) as u32, body.frame.id as u32);
                                 if self.contact_samples.len() < 8 &&
-                                    ((!was_active && started_inside) || overlaps != (was_active || started_inside)) {
+                                    ((!was_active && touched) || overlaps != (was_active || touched)) {
                                     self.contact_samples.push(json!({"source":id,"target":target.id,
                                         "at_seconds":now,"start":step_start.position,"end":body.frame.position,
                                         "target_center":bounds.center,"target_half_size":bounds.half_size,
                                         "source_size":size,"source_owner":scene::field(view,&id,"NetworkOwnerV3"),
                                         "client_scope":scope,"was_active":was_active,
-                                        "started_inside":started_inside,"ended_inside":overlaps}));
+                                        "started_inside":started_inside,"ended_inside":overlaps,
+                                        "swept":swept}));
                                 }
-                                if !was_active && started_inside { transitions.push((first,other,true)); }
-                                if overlaps != (was_active || started_inside) {
+                                if !was_active && touched { transitions.push((first,other,true)); }
+                                if overlaps != (was_active || touched) {
                                     transitions.push((first,other,overlaps));
                                 }
                             }

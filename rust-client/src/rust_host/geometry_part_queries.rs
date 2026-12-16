@@ -974,8 +974,7 @@ impl FixedGeometry {
         let motion = Motion { center:origin, direction, length:limit, gradient:0., margin:0. };
         Ok(sweep(&point,&body,motion,limit,work)?.map(|h|(h.distance,h.normal)))
     }
-    #[cfg(test)]
-    pub(in crate::rust_host) fn test_hulls(hulls: Vec<Vec<V3>>) -> Self {
+    pub(in crate::rust_host) fn from_hulls(hulls: Vec<Vec<V3>>) -> Self {
         let points: Vec<_> = hulls.iter().flatten().copied().collect();
         Self(Body {
             center: [0.; 3],

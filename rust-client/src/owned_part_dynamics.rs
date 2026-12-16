@@ -128,13 +128,22 @@ const ALLOWED_PENETRATION: f64 = 0.05;
 const EXCESS_LEFT_SCALE: f64 = 0.0264;
 const EXCESS_LEFT_POWER: f64 = 2.86;
 
-pub(crate) fn step(
+#[cfg(test)]
+fn step(
+    frame: &PartFrame, size: [f64; 3], dt: f64, gravity: f64,
+    servo: Option<Servo>, surfaces: &[OrientedSurface],
+) -> Result<PartFrame, &'static str> {
+    step_traced(frame, size, dt, gravity, servo, surfaces, &mut |_, _, _| {})
+}
+
+pub(crate) fn step_traced(
     frame: &PartFrame,
     size: [f64; 3],
     dt: f64,
     gravity: f64,
     servo: Option<Servo>,
     surfaces: &[OrientedSurface],
+    trace: &mut impl FnMut(&PartFrame, [f64;3], f64),
 ) -> Result<PartFrame, &'static str> {
     if !dt.is_finite() || dt <= 0. || dt > 0.25 || !gravity.is_finite() || gravity < 0. {
         return Err("invalid_simulation_interval");
@@ -164,8 +173,10 @@ pub(crate) fn step(
         while remaining > 1e-12 {
             let h = remaining.min(1. / 240.);
             let accel = acceleration(result.linear, servo, h, gravity, &[]);
+            let start = result.clone();
             let elapsed = crate::rust_host::frame_phases::local_physics::owned_box_flight(
                 &mut result, size, accel, h, surfaces)?;
+            if elapsed > 0. { trace(&start, result.position, elapsed); }
             // Sustained edge contact can advance in short, positive
             // intervals. Bound total work separately from zero-time hits.
             steps += 1;
@@ -290,6 +301,7 @@ pub(crate) fn step(
             let hit = sweep_aabb_oriented_records(local(result.position), half, local(delta), surfaces, "")
                 .map_err(|_| "invalid_collision_geometry")?;
             let Some(hit) = hit else {
+                trace(&result, std::array::from_fn(|i| result.position[i] + delta[i]), left);
                 for i in 0..3 {
                     result.position[i] += delta[i];
                 }
@@ -311,6 +323,7 @@ pub(crate) fn step(
                 accel
             };
             let velocity = std::array::from_fn(|i| result.linear[i] + a[i] * elapsed);
+            let start = result.clone();
             for i in 0..3 {
                 result.position[i] += (result.linear[i] + velocity[i]) * 0.5 * elapsed;
             }
@@ -318,6 +331,7 @@ pub(crate) fn step(
             for i in 0..3 {
                 result.position[i] += n[i] * error;
             }
+            if elapsed > 0. { trace(&start, result.position, elapsed); }
             result.linear = velocity;
             let original_index = if resting.is_empty() {
                 hit.surface_index
@@ -330,7 +344,7 @@ pub(crate) fn step(
             ) {
                 let remaining = total + (left - elapsed);
                 if remaining <= 1e-12 { break; }
-                return step(&result, size, remaining, gravity, servo, originals);
+                return step_traced(&result, size, remaining, gravity, servo, originals, trace);
             }
             result.linear = outward(velocity, &[n]);
             let fresh = !normals.iter().any(|old| dot(*old, n) > 1. - 1e-8);

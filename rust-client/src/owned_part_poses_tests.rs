@@ -421,6 +421,38 @@ fn owned_part_wire_matches_independent_python_and_constructor_catalog() {
 }
 
 #[test]
+fn owned_motion_reports_transient_sensor_passes_between_clear_poses() {
+    for (start, size, linear, spin, crosses) in [
+        ([-5.,0.,0.], [0.1;3], [2400.,0.,0.], 0., true),
+        ([0.,-2.,0.], [6.,0.1,0.1], [0.;3], std::f64::consts::PI*240., true),
+        ([0.,-3.2,0.], [6.,0.1,0.1], [0.;3], std::f64::consts::PI*240., false),
+    ] {
+        let mut store = contact_world();
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":17,"actions":[
+            {"kind":"set","sequence":15,"id":"workspace","fields":{"Gravity":0.}},
+            {"kind":"set","sequence":16,"id":"1:7","fields":{"Size":{"$vector3":size},
+                "ReplicationPV":{"decoded_velocities":[linear,[0.,0.,spin]]}}},
+            {"kind":"set","sequence":17,"id":"1:8","fields":{"CanCollide":false,"Size":{"$vector3":[0.1,0.1,0.1]}}}
+        ]})).unwrap();
+        let mut sender = OwnedPartPoses::default();
+        let mut command = contact_intent();
+        command["received_sequence"] = json!(17);
+        command["cframe"]["$cframe"]["position"] = json!(start);
+        sender.observe(&[command]);
+        assert!(sender.advance(&store.view(), &parents(), 9, true, 1.).contacts.is_empty());
+        let next = sender.advance(&store.view(), &parents(), 9, true, 1.+1./240.);
+        assert_eq!(next.parts.len(), 1, "{}", sender.report());
+        assert_eq!(sender.report()["local_dynamics"]["active_contacts"], 0);
+        if crosses {
+            assert_eq!(next.contacts, [rove_client_core::replication_out::contact_step_batch(&[
+                ((1,7),(1,8),true),((1,7),(1,8),false)]).unwrap()], "start={start:?}");
+        } else {
+            assert!(next.contacts.is_empty());
+        }
+    }
+}
+
+#[test]
 fn owned_contact_depenetration_and_separation_in_one_step_emits_both_transitions() {
     let mut store = contact_world();
     // A thin platform resolves the initial overlap vertically, then gravity

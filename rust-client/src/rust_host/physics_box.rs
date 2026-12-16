@@ -187,7 +187,7 @@ fn hull_support_uses_face_boundaries_not_vertex_order() {
         [-3., 2., -0.2],
         [0., 0., -1.],
     ]);
-    let mesh = geometry::FixedGeometry::test_hulls(supports);
+    let mesh = geometry::FixedGeometry::from_hulls(supports);
     let mut part = geometry::PosedPrimitive {
         position: [0., 0., 1.],
         rotation: IDENTITY_ROT,

@@ -487,6 +487,41 @@ pub(super) fn sensor_pair(
     false
 }
 
+pub(crate) fn owned_sensor_crosses(
+    start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: [f64;3], dt: f64,
+    target: &crate::owned_part_scene::Item,
+) -> bool {
+    let (Some(bounds), Some(shape)) = (target.bounds, target.shape) else { return false };
+    let reach = len3(size)*0.5 + len3(bounds.half_size) + 1e-6;
+    if (0..3).any(|i| bounds.center[i] < start.position[i].min(end[i]) - reach
+        || bounds.center[i] > start.position[i].max(end[i]) + reach) { return false; }
+    let part = Solid { position: start.position, rotation: start.rotation, size, shape: 1 };
+    let post = Solid { position: bounds.center, rotation: bounds.rotation,
+        size: scale3(bounds.half_size, 2.), shape };
+    let delta = sub3(end, start.position);
+    let tumble = if start.angular == [0.;3] {
+        if delta == [0.;3] { return false; }
+        None
+    } else {
+        let moments: [f64;3] = std::array::from_fn(|i|
+            (size[(i+1)%3].powi(2) + size[(i+2)%3].powi(2)) / 12.);
+        let tensor = std::array::from_fn(|i| std::array::from_fn(|j| if i == j { moments[i] } else { 0. }));
+        FreeSpin::from_tensor(start.rotation, start.angular, tensor, len3(start.angular))
+    };
+    let moving = Flight { part, center: start.position, angular: start.angular,
+        linear: scale3(delta, dt.recip()), offset: 0., tumble };
+    if let Some(hulls) = &target.hulls {
+        let mesh = geometry::FixedGeometry::from_hulls(hulls.scaled_to(post.size));
+        return mesh_interval(&mesh, None, dt, moving.speed_bound() + len3(moving.linear),
+            &mut 0, &mut 256, |time| {
+                precise::relative_to(&post, &moving.sample(time, &mut SpinCursor::default()).0)
+            });
+    }
+    let fixed = Flight { part: post, center: post.position, angular: [0.;3],
+        linear: [0.;3], offset: 0., tumble: None };
+    sensor_crosses(moving, fixed, dt)
+}
+
 fn sensor_crosses(a: Flight, b: Flight, dt: f64) -> bool {
     if a.angular == [0.; 3] && b.angular == [0.; 3] {
         return a

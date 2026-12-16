@@ -1105,6 +1105,19 @@ mod tests {
         assert!(!hitbox.overlaps(&torso(-110., 63.)));
         // Through the garage door into the house: touching.
         assert!(hitbox.overlaps(&torso(-117., 45.)));
+        // Sweep a small box in listener space. A point in the garage
+        // stays clear, but crossing the house must reach an actual hull.
+        let sweep = |x, z, end_z| {
+            let begin = torso(x, z);
+            let frame = crate::owned_part_poses::PartFrame {
+                id: 1, position: begin.position, rotation: begin.rotation,
+                linear: [0.,0.,end_z-z], angular: [0.;3],
+            };
+            crate::rust_host::frame_phases::local_physics::owned_sensor_crosses(
+                &frame, [x,5.25,end_z], begin.size, 1., hitbox)
+        };
+        assert!(!sweep(-110., 80., 63.));
+        assert!(sweep(-117., 80., 5.));
         // Outside the box entirely.
         assert!(!hitbox.overlaps(&torso(-85., 67.)));
         // Without hulls the box decides, as before.
