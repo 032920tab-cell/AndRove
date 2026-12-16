@@ -83,6 +83,43 @@ fn placement_follows_terrain_edits_under_a_secondary_part() {
 }
 
 #[test]
+fn sphere_placement_on_a_tilted_face_uses_perpendicular_clearance() {
+    run(r#"
+        local root=part(nil,CFrame.new(-20,0,0))
+        root.Shape=Enum.PartType.Ball
+        m.PrimaryPart=root
+        part(workspace,CFrame.Angles(0,0,math.pi/4),Vector3.new(20,2,20))
+        for _,x in {-2,0,2} do
+            m:MoveTo(Vector3.new(x,x,0))
+            same(root.CFrame,CFrame.new(x,x+2*math.sqrt(2),0))
+        end
+    "#);
+}
+
+#[test]
+fn sphere_grazing_a_box_corner_does_not_lift_in_either_order() {
+    run(r#"
+        local root=part(nil,CFrame.new(-20,0,0))
+        m.PrimaryPart=root
+        local obstacle=part(workspace,CFrame.new())
+        for _,reverse in {false,true} do
+            local ball,box=if reverse then root else obstacle,if reverse then obstacle else root
+            box.Shape=Enum.PartType.Block
+            box.Size=Vector3.new(2,6,2)
+            ball.Shape=Enum.PartType.Ball
+            ball.Size=Vector3.new(10,10,10)
+            -- The horizontal clearance to the corner is exactly 5.
+            m:MoveTo(Vector3.new(4,0,5))
+            same(root.CFrame,CFrame.new(4,0,5))
+            m:MoveTo(Vector3.new(4,0,4))
+            same(root.CFrame,CFrame.new(4,3+math.sqrt(7),4))
+            m:MoveTo(root.Position)
+            same(root.CFrame,CFrame.new(4,3+math.sqrt(7),4))
+        end
+    "#);
+}
+
+#[test]
 fn placement_uses_round_surfaces_in_both_orders() {
     run(r#"
         local root=part(nil,CFrame.new(-20,0,0))

@@ -122,10 +122,76 @@ fn optional_box_pose(ctx: &WorldRef, id: &str, frame: Frame) -> mlua::Result<Opt
     Ok(Some(BoxPose { frame, half, shape }))
 }
 
+// Sweep the sphere center along world Y in box space. Between crossings
+// of the six face planes, the closest feature stays fixed and squared
+// distance is quadratic. A tangent touches but never occupies the box.
+fn sphere_box_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
+    let (ball, block) = if a.shape == 0 { (a, b) } else { (b, a) };
+    let radius = ball.half.into_iter().fold(f64::INFINITY, f64::min);
+    let [x, y, z] = a.frame.relative_to(b.frame.p).p;
+    // Reversing the pair only negates the local point, leaving distance
+    // unchanged. Parameterize by center separation, not absolute altitude.
+    let r = block.frame.r;
+    let p = [0, 1, 2].map(|i| x * r[i] + z * r[6 + i]);
+    let v = [r[3], r[4], r[5]];
+    let extent = radius + (0..3).map(|i| block.half[i] * v[i].abs()).sum::<f64>();
+    let mut cuts = [-extent; 8];
+    cuts[1] = extent;
+    let mut count = 2;
+    for i in 0..3 {
+        if v[i] == 0. { continue; }
+        for face in [-block.half[i], block.half[i]] {
+            let t = (face - p[i]) / v[i];
+            if t > -extent && t < extent {
+                cuts[count] = t;
+                count += 1;
+            }
+        }
+    }
+    cuts[..count].sort_unstable_by(f64::total_cmp);
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    for pair in cuts[..count].windows(2) {
+        let (mut start, mut end) = (pair[0], pair[1]);
+        if start >= end { continue; }
+        let mid = (start + end) * 0.5;
+        let mut speed2 = 0.;
+        let mut dot = 0.;
+        let mut gap = [0.; 3];
+        let mut slope = [0.; 3];
+        for i in 0..3 {
+            let q = p[i] + v[i] * mid;
+            if q.abs() > block.half[i] {
+                gap[i] = q - block.half[i].copysign(q);
+                slope[i] = v[i];
+                speed2 += v[i] * v[i];
+                dot += gap[i] * v[i];
+            }
+        }
+        let offset = if speed2 > 0. { -dot / speed2 } else { 0. };
+        let distance2 = (0..3).map(|i| (gap[i] + slope[i] * offset).powi(2)).sum::<f64>();
+        let slack = radius * radius - distance2;
+        if slack <= 0. { continue; }
+        if speed2 > 0. {
+            let span = (slack / speed2).sqrt();
+            start = start.max(mid + offset - span);
+            end = end.min(mid + offset + span);
+        }
+        if start < end {
+            low = low.min(start);
+            high = high.max(end);
+        }
+    }
+    (high > y).then_some((low - y, high - y))
+}
+
 // Intersect all 15 separating-axis constraints to get the open interval of
 // upward translations that would intersect two oriented part bounds. Touching
 // faces are allowed, so a model on a floor does not move on every call.
 fn blocked_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
+    if matches!((a.shape, b.shape), (0, 1) | (1, 0)) {
+        return sphere_box_heights(a, b);
+    }
     if a.shape == 0 && b.shape == 0 {
         let radius = |p: &BoxPose| p.half.into_iter().fold(f64::INFINITY, f64::min);
         let r = radius(a) + radius(b);
@@ -404,6 +470,39 @@ fn move_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resul
     }
     world::pose_events(lua, ctx, changes)?;
     Ok(MultiValue::new())
+}
+
+#[test]
+fn sphere_box_intervals_match_point_distances_along_rotated_sweeps() {
+    for i in 0..32 {
+        let (s, c) = (i as f64 * 0.17).sin_cos();
+        let (u, v) = (i as f64 * 0.31).sin_cos();
+        let r = [c, -s*v, s*u, s, c*v, -c*u, 0., u, v];
+        let block = BoxPose {
+            frame: Frame { p: [0.; 3], r },
+            half: [1., 2., 3.],
+            shape: 1,
+        };
+        for x in -5..=5 {
+            let ball = BoxPose {
+                frame: Frame { p: [x as f64, -8., 1.5], ..Frame::identity() },
+                half: [1.25; 3],
+                shape: 0,
+            };
+            let interval = sphere_box_heights(&ball, &block);
+            for step in 0..=128 {
+                let t = step as f64 / 8.;
+                let distance2 = (0..3).map(|j| {
+                    let q = x as f64*r[j] + (t-8.)*r[3+j] + 1.5*r[6+j];
+                    (q.abs() - block.half[j]).max(0.).powi(2)
+                }).sum::<f64>();
+                if (distance2 - 1.25_f64.powi(2)).abs() > 1e-9 {
+                    assert_eq!(interval.is_some_and(|(lo,hi)| lo < t && t < hi),
+                        distance2 < 1.25_f64.powi(2), "rotation {i}, x {x}, lift {t}");
+                }
+            }
+        }
+    }
 }
 
 pub(super) fn install(ctx: &WorldRef) {
