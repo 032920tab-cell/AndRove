@@ -26,6 +26,7 @@ struct TopologyCache {
     idle_ticks: u16,
     characters: HashSet<Arc<str>>,
     connected: HashSet<Arc<str>>,
+    pending_enabled: Vec<String>,
 }
 
 #[derive(Default)]
@@ -87,14 +88,30 @@ fn is_a(class: &str, target: &str, parents: &HashMap<String, String>) -> bool {
     false
 }
 
+fn assembly_link(class:&str, parents:&HashMap<String,String>) -> bool {
+    class == "WeldConstraint" || is_a(class,"JointInstance",parents)
+        || (is_a(class,"Constraint",parents) && !matches!(class,
+            "VectorForce" | "Torque" | "AngularVelocity" | "LinearVelocity" |
+            "AlignOrientation" | "AlignPosition" | "NoCollisionConstraint"))
+}
+
 impl OwnedPartPoses {
     pub fn observe_replication(&mut self, record: &SessionRecord) {
         self.simulation.observe_replication(record);
+        let t = self.topology.get_mut();
         if record
             .world_delta
             .lifecycle_actions()
             .is_some_and(|actions| {
                 actions.iter().any(|a| {
+                    if t.ready && a["fields"].get("Enabled").is_some() {
+                        // Resolve class against the committed view. UI and
+                        // effect toggles must not trigger a world scan.
+                        if t.pending_enabled.len() >= 128 { return true; }
+                        if let Some(id) = a["id"].as_str() {
+                            t.pending_enabled.push(id.to_owned());
+                        }
+                    }
                     matches!(a["kind"].as_str(), Some("create" | "remove"))
                         || [
                             "Character",
@@ -111,8 +128,8 @@ impl OwnedPartPoses {
                 })
             })
         {
-            let t = self.topology.get_mut();
             t.ready = false;
+            t.pending_enabled.clear();
             if t.idle_ticks > 0 && (t.characters.capacity() > 0 || t.connected.capacity() > 0) {
                 *t = TopologyCache::default();
             }
@@ -123,7 +140,8 @@ impl OwnedPartPoses {
         let mut topology = self.topology.borrow_mut();
         topology.used_this_tick = true;
         topology.idle_ticks = 0;
-        if topology.ready {
+        if topology.ready && !topology.pending_enabled.drain(..).any(|id|
+            view.class_name(&id).is_some_and(|class| assembly_link(class,parents))) {
             return;
         }
         let TopologyCache {
@@ -141,9 +159,10 @@ impl OwnedPartPoses {
                     }
                 }
             }
-            if is_a(node.class_name(), "JointInstance", parents)
-                || node.class_name() == "WeldConstraint"
-            {
+            if !assembly_link(node.class_name(),parents) || node.property_bool("Enabled")==Some(false) {
+                return;
+            }
+            if node.class_name() == "WeldConstraint" || is_a(node.class_name(), "JointInstance", parents) {
                 // Use the same endpoint precedence as the received weld solver.
                 for (name, internal) in [("Part0","Part0Internal"),("Part1","Part1Internal")] {
                     let endpoint = |key| {
@@ -157,11 +176,7 @@ impl OwnedPartPoses {
                         connected.insert(id);
                     }
                 }
-            }
-            // Constraints can also make this a multi-body assembly. Until that
-            // solver exists, treat either endpoint as connected even if disabled.
-            if is_a(node.class_name(), "Constraint", parents)
-                && !matches!(node.class_name(), "VectorForce" | "Torque" | "AngularVelocity" | "LinearVelocity" | "AlignOrientation" | "AlignPosition") {
+            } else {
                 for name in ["Attachment0", "Attachment1"] {
                     if let Some(v) = node.property(name) {
                         if let Some(att_id) = v.get("$ref").and_then(Value::as_str) {
@@ -368,7 +383,7 @@ impl OwnedPartPoses {
         } else {
             t.idle_ticks = t.idle_ticks.saturating_add(1);
             if (!t.ready || t.idle_ticks >= TOPOLOGY_IDLE_RESET_TICKS)
-                && (t.characters.capacity() > 0 || t.connected.capacity() > 0)
+                && (t.characters.capacity() > 0 || t.connected.capacity() > 0 || t.pending_enabled.capacity()>0)
             {
                 *t = TopologyCache::default();
             }

@@ -269,6 +269,38 @@ fn owned_part_frames_reject_revoked_authority_new_receipts_and_generations() {
 }
 
 #[test]
+fn joint_enable_changes_release_and_reconnect_independent_parts() {
+    for (class, endpoints) in [
+        ("Weld",json!({"Part0":{"$ref":"1:7"}})),
+        ("WeldConstraint",json!({"Part0Internal":{"$ref":"1:7"}})),
+        ("HingeConstraint",json!({"Attachment0":{"$ref":"socket"}})),
+    ] {
+        let mut store = world();
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":12,"actions":[
+            {"sequence":11,"kind":"create","node":{"id":"socket","class_name":"Attachment","parent":"1:7","properties":{}}},
+            {"sequence":12,"kind":"create","node":{"id":"link","class_name":class,"parent":"1:7","properties":endpoints}}
+        ]})).unwrap();
+        let mut model = OwnedPartPoses::default();
+        let schema = parents();
+        let scene = crate::owned_part_scene::Scene::build(&store.view(),&schema);
+        for (seq,enabled) in [(13,true),(14,false),(15,true),(16,false)] {
+            let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":"link","fields":{"Enabled":enabled}}
+            ]});
+            store.apply_delta(&delta).unwrap();
+            model.observe_replication(&SessionRecord {
+                packet_kind:131,world_sequence:seq,world_delta:delta.into(),events:vec![],
+                pings:vec![],tags:vec![],regions:vec![],metadata:vec![],property_changes:vec![],
+            });
+            model.observe(&[intent()]);
+            let frames = model.prepare(&store.view(),&schema,9,true);
+            assert_eq!(frames.len(),usize::from(!enabled),"{class} {seq}: {}",model.report());
+            if !enabled { scene.loads(&store.view(),"1:7",[2.;3]).unwrap(); }
+        }
+    }
+}
+
+#[test]
 fn nested_constraint_and_internal_weld_endpoints_follow_rebinding() {
     let mut store = world();
     store.apply_delta(&json!({"version":1,"delta":true,"sequence":15,"actions":[

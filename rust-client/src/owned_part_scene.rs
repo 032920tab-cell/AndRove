@@ -836,7 +836,8 @@ impl Scene {
                 if let ReadOnlyField::Value(p) = n.parent() {
                     let parent_id = shared_node_id(view, p);
                     if matches!(n.class_name(), "BodyVelocity" | "BodyPosition" | "BodyForce"
-                        | "BodyThrust" | "BodyAngularVelocity" | "BodyGyro") {
+                        | "BodyThrust" | "BodyAngularVelocity" | "BodyGyro")
+                        || isa(n.class_name(),"Constraint",parents) {
                         out.forces.entry(parent_id).or_default().push(n.shared_id());
                     } else {
                         out.unsupported_forces.insert(parent_id);
@@ -1265,6 +1266,7 @@ impl Scene {
                         other_linear.push(previous);
                     }
                 }
+                _ if view.read_only_node(force).is_some_and(|n| n.property_bool("Enabled")==Some(false)) => {}
                 _ => return Err("force_class_unsupported"),
             }
         }
