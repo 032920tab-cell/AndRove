@@ -126,7 +126,7 @@ impl Collider {
         None
     }
 
-    fn axis_contact(&self, mut p: Vec3, height: f64, radius: f64) -> Option<(Vec3, f64, f64)> {
+    pub(crate) fn axis_contact(&self, mut p: Vec3, height: f64, radius: f64) -> Option<(Vec3, f64, f64)> {
         let probe = radius + height + 1e-6;
         let base = p[1];
         let (mut lo, mut hi) = (base, base + height);

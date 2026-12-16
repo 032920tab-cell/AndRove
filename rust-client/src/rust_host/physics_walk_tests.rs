@@ -2092,6 +2092,30 @@ fn moving_wall_cannot_push_a_walker_through_a_fixed_wall() {
 }
 
 #[test]
+fn spinning_beam_hits_a_stationary_torso_between_clear_endpoints() {
+    run_after(r#"
+        workspace.Gravity=0
+        local beam=block(4,3.125,0,10,.1,.1)
+        beam.CFrame=beam.CFrame*CFrame.Angles(0,-math.pi/4,0)
+        beam.Anchored=false
+        beam.CanTouch=false
+        beam.AssemblyAngularVelocity=v(0,30*math.pi,0)
+        h:Move(Vector3.zero,false)
+        root:BindToCollisionSummaries(function(rows)
+            for _,hit in rows do if hit.Part1==beam then contact=contact or hit end end
+        end)
+        steps(1)
+        pushed=root.AssemblyLinearVelocity.Z
+    "#,r#"
+        assert(contact,"spinning beam missed stationary character")
+        local expected=(math.pi/4-math.asin(.8/4))/(30*math.pi)
+        assert(math.abs(contact.Time-expected)<.00001,tostring(contact.Time))
+        assert(contact.Normal.Z>.95,tostring(contact.Normal))
+        assert(pushed>0,tostring(pushed))
+    "#);
+}
+
+#[test]
 fn moving_thin_rail_hits_between_torso_samples_at_the_actual_contact_height() {
     for ball in [false, true] {
         run_after(&format!(r#"

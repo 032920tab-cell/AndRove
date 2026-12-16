@@ -59,7 +59,7 @@ impl ContactBlocks {
         self.fill(order, |shapes, &idx| {
             let body = &bodies[idx];
             let bounds = shapes.bounds(idx, body);
-            if walking { bounds.swept(sub3(body.step_start, body.pos)) } else { bounds }
+            if walking { super::spin::walker_bounds(body, bounds) } else { bounds }
         });
         walking
     }

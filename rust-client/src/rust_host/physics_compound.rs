@@ -56,6 +56,7 @@ pub(super) struct Landing {
 
 #[derive(Clone, Copy)]
 pub(super) struct BodyHit {
+    rotating: Option<([f64; 3], [f64; 3])>,
     pub time: f64,
     sphere_y: f64,
     normal: [f64; 3],
@@ -70,7 +71,7 @@ impl BodyHit {
         limits: Option<(&world::WorldRef, Colliders<'_>, &CollisionFilter)>,
         frame: Option<&mut summaries::Frame>,
     ) {
-        let Self { normal, depth, member, time, sphere_y } = self;
+        let Self { normal, depth, member, time, sphere_y, rotating } = self;
         let (id, touch) = object.contact_id(member);
         if let Some(frame) = frame {
             let (_, radius) = physics_walk::head_sphere(rider);
@@ -95,8 +96,13 @@ impl BodyHit {
         }
         rider.pos = add3(rider.pos, sub3(scale3(response, depth / inverse), scale3(normal, blocked)));
         object.pos = add3(object.pos, sub3(scale3(push, depth / inverse), scale3(normal, blocked)));
-        let speed = dot3(sub3(rider.lin_vel, object.lin_vel), normal);
+        let (arm, surface) = rotating.unwrap_or(([0.; 3], object.lin_vel));
+        let speed = dot3(sub3(rider.lin_vel, surface), normal);
         if speed < 0. {
+            let torque = cross3(arm, normal);
+            let spin = object.spin(torque);
+            let inverse = inverse + dot3(torque, spin).max(0.);
+            object.ang_vel = add3(object.ang_vel, scale3(spin, speed / inverse));
             rider.lin_vel = add3(rider.lin_vel, scale3(response, -speed / inverse));
             object.lin_vel = add3(object.lin_vel, scale3(push, -speed / inverse));
         }
@@ -318,6 +324,27 @@ impl Shapes {
         let mut area = Aabb3::from_center_extents(center, [radius; 3]);
         if sideways { area.min[1] = rider.pos[1] - rider.collision_half()[1]; }
         if sweep { area = area.swept(scale3(relative, -1.)); }
+        if spin::traced(object) && object.walk_target {
+            let bottom = rider.pos[1] - rider.collision_half()[1] + radius;
+            let height = (center[1] - bottom).max(0.);
+            let mut path = Aabb3::from_center_extents(center, [radius; 3]);
+            path.min[1] = bottom - radius;
+            path = path.swept(sub3(rider.step_start, rider.pos));
+            let mut earliest = None;
+            for (index, m) in object.parts().enumerate() {
+                if !m.can_collide || assembly_ignores_part(rider, m.id, ignore)
+                    || !spin::sensor_bounds(object, m).is_some_and(|a| a.overlaps(&path, 0.)) { continue; }
+                if let Some(hit) = spin::walker_impact(object, m, rider, radius, height) {
+                    if earliest.is_none_or(|old: BodyHit| hit.fraction < old.time) {
+                        earliest = Some(BodyHit {
+                            time: hit.fraction, normal: hit.normal, depth: hit.depth,
+                            member: index, sphere_y: hit.height, rotating: Some((hit.arm, hit.velocity)),
+                        });
+                    }
+                }
+            }
+            if earliest.is_some() { return earliest; }
+        }
         if !area.overlaps(&self.bounds(object_index, object), 0.) { return None; }
         let travel = if sweep { len3(relative) } else { 0. };
         let mut best = None;
@@ -341,7 +368,7 @@ impl Shapes {
                             // swept_pair expects the endpoint frame, before it
                             // rewinds both bodies to the contact fraction.
                             let sphere_y = y + relative[1];
-                            best = Some(BodyHit { time, normal, depth, member: piece.index, sphere_y });
+                            best = Some(BodyHit { time, normal, depth, member: piece.index, sphere_y, rotating: None });
                         }
                     }
                 }
@@ -355,7 +382,7 @@ impl Shapes {
                 c.sphere_contact(center, radius).map(|(n,d)| (1.,n,d))) else { continue };
             if normal[1] >= -1e-6 { continue; }
             if best.is_none_or(|old: BodyHit| time < old.time || (time == old.time && depth > old.depth)) {
-                best = Some(BodyHit { time, normal, depth, member: piece.index, sphere_y: center[1] });
+                best = Some(BodyHit { time, normal, depth, member: piece.index, sphere_y: center[1], rotating: None });
             }
         }
         best

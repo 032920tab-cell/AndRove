@@ -187,6 +187,72 @@ impl ArcStep {
     }
 }
 
+pub(super) fn walker_bounds(body: &SimulatedAssembly, bounds: Aabb3) -> Aabb3 {
+    let mut area = bounds.swept(sub3(body.step_start, body.pos));
+    if body.walk.is_some() {
+        area.max[1] += crate::humanoid_motion::HEAD_ABOVE_ROOT;
+    } else if traced(body) {
+        for m in body.parts().filter(|m| m.can_collide) {
+            if let Some(path) = sensor_bounds(body, m) { area.include(path); }
+        }
+    }
+    area
+}
+
+pub(super) struct WalkerImpact {
+    pub fraction: f64,
+    pub normal: [f64; 3],
+    pub height: f64,
+    pub arm: [f64; 3],
+    pub velocity: [f64; 3],
+    pub depth: f64,
+}
+
+/// Advance by the gap divided by a bound on closing speed. Unlike a chord
+/// cast this also finds a beam that swings through and exits in one step.
+pub(super) fn walker_impact(body: &SimulatedAssembly, member: MemberView<'_>, rider: &SimulatedAssembly,
+    radius: f64, height: f64) -> Option<WalkerImpact> {
+    use crate::collision_world::{Collider, ShapeKind};
+    let path = body.arcs.as_ref()?;
+    let last = path.last()?;
+    let duration = last.start + last.duration;
+    if duration <= 1e-12 { return None; }
+    let velocity = scale3(sub3(rider.pos, rider.step_start), 1. / duration);
+    let mut base = rider.step_start;
+    base[1] += radius - rider.collision_half()[1];
+    for step in path.iter() {
+        let flight = step.flight(member);
+        let speed = flight.speed_bound() + len3(sub3(velocity, flight.linear));
+        if speed < 1e-9 { continue; }
+        let mut cursor = SpinCursor::default();
+        let mut t = 0.;
+        for _ in 0..64 {
+            let (pose, angular) = flight.sample(t, &mut cursor);
+            let shape = Collider::new(ShapeKind::of("Part", Some(pose.shape)), pose.position,
+                pose.rotation, pose.size, false)?;
+            let elapsed = step.start + t;
+            let bottom = add3(base, scale3(velocity, elapsed));
+            let reach = radius + speed * (step.duration - t) + 1e-6;
+            let Some((normal, depth, y)) = shape.axis_contact(bottom, height, reach) else { break };
+            let gap = reach - depth - radius;
+            if gap <= 1e-6 {
+                let point = sub3([bottom[0], y, bottom[2]], scale3(normal, radius));
+                let surface = flight.velocity(t, point, angular);
+                let closing = dot3(sub3(surface, velocity), normal);
+                if normal[1].abs() > 1e-6 || closing <= 1e-7 || gap < -1e-5 { break; }
+                return Some(WalkerImpact {
+                    fraction: elapsed / duration, normal, arm: sub3(point, flight.pivot(t)),
+                    velocity: surface, height: y + velocity[1] * (duration - elapsed),
+                    depth: closing * (duration - elapsed),
+                });
+            }
+            t += gap / speed;
+            if t > step.duration { break; }
+        }
+    }
+    None
+}
+
 pub(super) fn sensor_bounds(b: &SimulatedAssembly, m: MemberView<'_>) -> Option<Aabb3> {
     let mut areas = b.arcs.as_ref()?.iter().map(|s| {
         let f = s.flight(m);

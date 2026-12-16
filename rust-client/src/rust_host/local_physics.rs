@@ -4305,6 +4305,7 @@ fn run_simulation(
     let touch_groups = if no_collide.filter_touches { None } else { no_collide.groups.as_ref() };
     let moving_sensor = touch_groups.is_some() || assemblies.iter().any(SimulatedAssembly::has_sensor);
     let trace = moving_sensor || colliders.has_triggers() || !passive.is_empty();
+    let walkers = contact_order.iter().any(|&i| assemblies[i].walk.is_some());
     let track_visits = trace && substeps > 1 && signals::may_observe_touches(lua);
     let mut previous_h = 0.;
     for substep in 0..substeps {
@@ -4440,6 +4441,12 @@ fn run_simulation(
         flights.begin();
         for (index, asm) in assemblies.iter_mut().enumerate() {
             clamp_motion(asm);
+            // A solid rotating through a walker needs its actual flight,
+            // even when CanTouch is off and no sensor requested a trace.
+            if walkers && asm.can_collide && asm.humanoid_id.is_none()
+                && (asm.compound() || asm.shape != 0) && dot3(asm.ang_vel, asm.ang_vel) > 1e-16 {
+                asm.walk_target = true;
+            }
             // A sphere's orientation does not affect its swept geometry.
             // Integrate it along each flight instead, as friction may
             // change its spin at any impact within this substep.
@@ -5496,7 +5503,7 @@ fn solve_dynamic_collisions(
             if next % RUN == 0 && blocks.misses(next / RUN, {
                 let body = &assemblies[first];
                 let bounds = blocks.shapes.bounds(first, body);
-                if sweep_heads { bounds.swept(sub3(body.step_start, body.pos)) } else { bounds }
+                if sweep_heads { spin::walker_bounds(body, bounds) } else { bounds }
             }) {
                 next += RUN;
                 continue;
