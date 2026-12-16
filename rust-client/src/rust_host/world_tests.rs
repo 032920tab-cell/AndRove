@@ -1356,6 +1356,50 @@ fn sound_listener_round_trips_all_modes_and_rejects_invalid_targets_atomically()
 }
 
 #[test]
+#[ignore = "manual full Luau instance traversal benchmark"]
+fn measure_full_descendant_array() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    let query = lua.load(r#"
+        local root = Instance.new("Folder", workspace)
+        for i=1,4096 do Instance.new("IntValue", root) end
+        local keep = root:GetDescendants()
+        return function()
+            local result = root:GetDescendants()
+            assert(#result == 4096 and result[4096] == keep[4096])
+        end
+    "#).eval::<mlua::Function>()?;
+    for _ in 0..3 {
+        let start = std::time::Instant::now();
+        for _ in 0..100 { query.call::<()>(())?; }
+        eprintln!("full query: {:?}", start.elapsed()/100);
+    }
+    Ok(())
+}
+
+#[test]
+fn descendant_array_survives_reparenting_and_returns_fresh_tables() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local root = Instance.new("Folder", workspace)
+        local a = Instance.new("Folder", root)
+        local leaf = Instance.new("IntValue", a)
+        local b = Instance.new("Folder", root)
+        local before = root:GetDescendants()
+        assert(#before == 3 and before[1] == a and before[2] == b and before[3] == leaf)
+        before[1] = nil
+        leaf.Parent = b
+        a:Destroy()
+        local after = root:GetDescendants()
+        assert(#after == 2 and after[1] == b and after[2] == leaf)
+        assert(before[2] == b and before[3] == leaf)
+    "#).exec()
+}
+
+#[test]
 fn instance_query_descendants_compares_numbers_without_coercing_other_types() -> mlua::Result<()> {
     let lua = Lua::new();
     let world = fixture();

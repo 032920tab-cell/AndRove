@@ -3429,7 +3429,7 @@ fn instance_from_parts(
 /// An array of the instances `ids` (GetChildren, GetDescendants). Handles that
 /// already exist are placed by one native call; only the rest go through
 /// `instance_from_parts`.
-fn instance_array(lua: &Lua, ctx: &WorldRef, ids: &[String]) -> mlua::Result<mlua::Table> {
+fn instance_array(lua: &Lua, ctx: &WorldRef, ids: &[impl AsRef<str>]) -> mlua::Result<mlua::Table> {
     unsafe extern "C-unwind" {
         fn rove_vm_fill_cached_instances(
             state: *mut mlua::ffi::lua_State,
@@ -3446,8 +3446,8 @@ fn instance_array(lua: &Lua, ctx: &WorldRef, ids: &[String]) -> mlua::Result<mlu
         return Ok(table);
     }
     let cache = instance_cache_table(lua, ctx)?;
-    let pointers: Vec<*const std::os::raw::c_char> = ids.iter().map(|id| id.as_ptr().cast()).collect();
-    let lens: Vec<usize> = ids.iter().map(String::len).collect();
+    let pointers: Vec<*const std::os::raw::c_char> = ids.iter().map(|id| id.as_ref().as_ptr().cast()).collect();
+    let lens: Vec<usize> = ids.iter().map(|id| id.as_ref().len()).collect();
     let mut missing = vec![0usize; ids.len()];
     let count: usize = unsafe {
         lua.exec_raw::<usize>((cache.clone(), table.clone()), |state| {
@@ -3469,7 +3469,7 @@ fn instance_array(lua: &Lua, ctx: &WorldRef, ids: &[String]) -> mlua::Result<mlu
         let world = ctx.borrow();
         let weak = Rc::downgrade(ctx);
         for &i in &missing[..count.min(ids.len())] {
-            table.raw_set(i + 1, instance_from_parts(lua, &cache, &world, &weak, &ids[i])?)?;
+            table.raw_set(i + 1, instance_from_parts(lua, &cache, &world, &weak, ids[i].as_ref())?)?;
         }
     }
     Ok(table)
@@ -9326,7 +9326,13 @@ impl UserData for InstanceHandle {
         });
         methods.add_method("GetDescendants", |lua, this, ()| {
             let ctx = this.ctx()?;
-            let out = descendants(&ctx, &this.id);
+            // Hold shared IDs across Lua allocations without keeping the
+            // world borrowed or copying every descendant's string.
+            let out = {
+                let w = ctx.borrow();
+                w.nodes.map_descendants(&this.id, &w.node_order, |_| false, 400_000, Arc::clone)
+                    .unwrap_or_else(|| world_descendants(&w, &this.id).into_iter().map(Arc::from).collect())
+            };
             if out.len() > 400_000 {
                 return Err(mlua::Error::RuntimeError(
                     "descendant limit exceeded".into(),

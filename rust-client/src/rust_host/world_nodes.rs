@@ -2416,6 +2416,17 @@ impl NodeMap {
         skip: impl Fn(&str) -> bool,
         limit: usize,
     ) -> Option<Vec<String>> {
+        self.map_descendants(root, order, skip, limit, |s| s.as_ref().to_owned())
+    }
+
+    pub(super) fn map_descendants<S: AsRef<str>, T>(
+        &self,
+        root: &str,
+        order: &[S],
+        skip: impl Fn(&str) -> bool,
+        limit: usize,
+        map: impl Fn(&S) -> T,
+    ) -> Option<Vec<T>> {
         if !self.ensure_child_index(order, true) {
             return None;
         }
@@ -2441,7 +2452,7 @@ impl NodeMap {
         // A cycle guard only (the index is a tree); the fast hasher and a
         // presized set were a third of GetDescendants with SipHash growth.
         let mut seen = std::collections::HashSet::<&str, foldhash::fast::RandomState>::with_capacity_and_hasher(
-            (positions.len() * 4 + 16).min(limit.saturating_add(2)),
+            (positions.len() * 4 + 16).min(limit.saturating_add(2)).min(order.len().saturating_add(1)),
             Default::default(),
         );
         seen.insert(root);
@@ -2452,7 +2463,8 @@ impl NodeMap {
                 siblings = next;
                 continue;
             };
-            let id = order.get(position as usize)?.as_ref();
+            let key = order.get(position as usize)?;
+            let id = key.as_ref();
             let parent = siblings.0;
             let entry = self.records.find(self.hashes.hash_one(id), |entry| entry.id() == id);
             if !entry.is_some_and(|entry| entry.is_child(parent)) {
@@ -2463,7 +2475,7 @@ impl NodeMap {
             if skip(id) || !seen.insert(id) {
                 continue;
             }
-            result.push(id.to_owned());
+            result.push(map(key));
             if result.len() > limit {
                 break;
             }
